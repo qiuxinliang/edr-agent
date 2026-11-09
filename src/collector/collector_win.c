@@ -751,6 +751,16 @@ static int edr_map_type_and_tag(PEVENT_RECORD rec, EdrEventType *out_type,
     /* Keep only mutating registry operations. Open/read-style events are too noisy
      * and previously caused sensitive-policy false positives. */
     if (op == 1u) {
+      /* These v0 win:Start descriptors describe hive maintenance. Reject
+       * them before either inline decoding or asynchronous queue admission. */
+      if (rec->EventHeader.EventDescriptor.Version == 0u) {
+        switch (ev_id) {
+          case 16u: case 20u: case 22u:         /* mount, unload, flush */
+          case 32u: case 33u:                   /* shutdown */
+          case 37u: case 39u: case 41u:         /* load, restore, save */
+            return 0;
+        }
+      }
       *out_type = EDR_EVENT_REG_CREATE_KEY;
       return 1;
     }
