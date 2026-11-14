@@ -815,6 +815,7 @@ static int is_ransom_note_like_path(const char *path) {
   if (!ext) {
     return 0;
   }
+  if (strlen(base) == sizeof("README.txt") - 1u && ends_ci_ascii(base, "README.txt")) return 0;
   return has_ci_ascii(base, "readme") || has_ci_ascii(base, "read_me") ||
          has_ci_ascii(base, "read___me") || has_ci_ascii(base, "decrypt") ||
          has_ci_ascii(base, "encrypted") || has_ci_ascii(base, "recover") ||

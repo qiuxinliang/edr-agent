@@ -183,6 +183,27 @@ static void matrix(void) {
   assert(!edr_egress_frame_validate(frame,n,reason,sizeof(reason)));
   a.pid=43; n=edr_behavior_record_alert_encode_protobuf(r,&a,frame,EDR_EGRESS_FRAME_MAX);
   assert(!edr_egress_frame_validate(frame,n,reason,sizeof(reason)));
+  /* The Linux collector can send positive, typed syscall observations
+   * without shipping arguments, memory contents or a synthetic embedded alert. */
+  const struct {const char *name, *result; int type, target, eligible;} calls[] = {
+    {"process_vm_writev","1",EDR_EVENT_PROCESS_INJECT,77,1},
+    {"process_vm_readv","1",EDR_EVENT_PROCESS_INJECT,77,1},
+    {"memfd_create","0",EDR_EVENT_PROCESS_INJECT,0,1},
+    {"finit_module","0",EDR_EVENT_DRIVER_LOAD,0,1},
+    {"delete_module","0",EDR_EVENT_DRIVER_LOAD,0,0},
+    {"process_vm_readv","0",EDR_EVENT_PROCESS_INJECT,77,0},
+    {"process_vm_writev","1",EDR_EVENT_PROCESS_INJECT,42,0},
+    {"memfd_create","-1",EDR_EVENT_PROCESS_INJECT,0,0}};
+  for (size_t i=0;i<sizeof(calls)/sizeof(calls[0]);i++) {
+    make_record(r); r->type=calls[i].type;
+    snprintf(r->detection_context,sizeof(r->detection_context),
+      "{\"rule_id\":\"agent_decision_v1\",\"process\":{\"pid\":42},\"event_type\":\"%s\","
+      "\"engine_evidence\":{\"schema\":\"generic_engine_evidence_v1\",\"linux_syscall\":{"
+      "\"sensor\":\"auditd\",\"name\":\"%s\",\"success\":true,\"result\":\"%s\",\"target_pid\":%d}}}",
+      r->type==EDR_EVENT_DRIVER_LOAD?"driver_load":"process_inject",calls[i].name,calls[i].result,calls[i].target);
+    n=edr_behavior_record_encode_protobuf(r,frame,EDR_EGRESS_FRAME_MAX);
+    assert((edr_egress_frame_validate(frame,n,reason,sizeof(reason))!=0)==calls[i].eligible);
+  }
   /* No embedded alert is required when a typed local engine verdict contains
    * positive findings. A follow-up ID alone is insufficient. */
   make_record(r); r->type=EDR_EVENT_PMFE_SCAN_RESULT;

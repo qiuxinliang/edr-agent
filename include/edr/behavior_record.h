@@ -280,6 +280,10 @@ int edr_behavior_has_process_actor(const EdrBehaviorRecord *r);
 
 /* Operation evidence, not a malware verdict. Linux syscall entry/failed calls,
  * read-only access and memfd creation cannot become successful injection. */
+/* Exact Linux syscall outcomes consumed by the server detector. */
+int edr_linux_syscall_reportable(EdrEventType type, const char *name,
+                                 int64_t result, uint32_t actor, uint32_t target);
+int edr_behavior_linux_syscall_reportable(const EdrBehaviorRecord *r);
 int edr_behavior_is_injection_evidence(const EdrBehaviorRecord *r);
 
 /** Preserve the nanosecond representation used by process-generation edges.

@@ -97,6 +97,27 @@ if [[ "${EDR_ENABLE_STRONG_LINUX:-0}" == "1" ]]; then
         printf '%s\n' "-w $root -p wa -k edr_webroot" >> "$rules"
       fi
     done
+    # A directory watch also observes first creation and atomic replacement.
+    # Watching /etc for writes covers a previously absent ld.so.preload.
+    printf '%s\n' '-w /etc -p wa -k edr_system_config' >> "$rules"
+    for path in /usr/sbin/sshd /usr/lib*/libkeyutils.so* /usr/lib*/*/libkeyutils.so* \
+                /usr/lib*/security/pam_unix.so /usr/lib*/*/security/pam_unix.so; do
+      [[ -f "$path" && ! -L "$path" ]] || continue
+      printf '%s\n' "-w $path -p wa -k edr_login_binary" >> "$rules"
+    done
+    for path in /root/.ssh /root/.aws /root/.kube /home/*/.ssh /home/*/.aws /home/*/.kube; do
+      [[ -d "$path" && "$path" =~ ^/[a-zA-Z0-9._/-]+$ && "$(readlink -f -- "$path")" == "$path" ]] || continue
+      printf '%s\n' "-w $path -p rwa -k edr_credentials" >> "$rules"
+    done
+    # Business data roots are selected by the operator to bound audit volume.
+    if [[ -n "${EDR_AUDIT_DATA_DIRS:-}" ]]; then
+      [[ "$EDR_AUDIT_DATA_DIRS" =~ ^/[a-zA-Z0-9._/-]+(:/[a-zA-Z0-9._/-]+)*$ ]] || { echo "EDR_AUDIT_DATA_DIRS 需要冒号分隔的绝对目录" >&2; exit 1; }
+      IFS=: read -ra data_dirs <<< "$EDR_AUDIT_DATA_DIRS"
+      for path in "${data_dirs[@]}"; do
+        [[ -d "$path" && "$path" != / && "$(readlink -f -- "$path")" == "$path" ]] || { echo "无效的业务审计目录 $path" >&2; exit 1; }
+        printf '%s\n' "-w $path -p wa -k edr_business_data" >> "$rules"
+      done
+    fi
     chmod 0640 "$rules"
     mv -f -- "$rules" /etc/audit/rules.d/edr-agent.rules
     trap - EXIT

@@ -145,10 +145,53 @@ static void check_linux_chain(void) {
   assert(auparse_feed(au, file, strlen(file)) == 0 && auparse_flush_feed(au) == 0);
   edr_behavior_from_slot(&captured, &r);
   assert(r.type == EDR_EVENT_FILE_CREATE && r.pid == 42 && !strcmp(r.file_path, "/work/trace.txt"));
+  const struct { const char *flags, *exit; int emitted; EdrEventType type; } opens[] = {
+      {"0", "3", 1, EDR_EVENT_FILE_READ}, {"2", "3", 1, EDR_EVENT_FILE_READ},
+      {"201", "3", 1, EDR_EVENT_FILE_WRITE}, {"401", "3", 0, 0},
+      {"200000", "3", 0, 0}, {"4000", "3", 0, 0}, {"0", "-13", 0, 0},
+      {"badflags", "3", 0, 0}};
+  for (unsigned i = 0; i < sizeof(opens) / sizeof(opens[0]); ++i) {
+    char input[768];
+    snprintf(input, sizeof(input),
+        "type=SYSCALL msg=audit(1700000002.000:%u): arch=c00000b7 syscall=56 success=%s exit=%s a2=%s ppid=41 pid=42 exe=\"/bin/cat\"\n"
+        "type=PATH msg=audit(1700000002.000:%u): name=\"/root/.aws/credentials\" nametype=NORMAL\n"
+        "type=EOE msg=audit(1700000002.000:%u):\n", i+20, opens[i].exit[0]=='-' ? "no":"yes",
+        opens[i].exit, opens[i].flags, i+20, i+20);
+    before = captured_count;
+    assert(auparse_feed(au, input, strlen(input)) == 0 && auparse_flush_feed(au) == 0);
+    if (captured_count != before + opens[i].emitted) fprintf(stderr, "audit open flags=%s result=%s expected=%d observed=%u\n", opens[i].flags, opens[i].exit, opens[i].emitted, captured_count-before);
+    assert(captured_count == before + opens[i].emitted);
+    if (opens[i].emitted) {
+      edr_behavior_from_slot(&captured, &r);
+      assert(r.type == opens[i].type && r.pid == 42 && !strcmp(r.file_path, "/root/.aws/credentials"));
+    }
+  }
   auparse_destroy(au);
 }
 
+static void check_sensor_source(void) {
+  char path[] = "/tmp/edr-sensor-test-XXXXXX";
+  int file = mkstemp(path);
+  assert(file >= 0);
+  if (geteuid() == 0) {
+    int fifo = 1;
+    int fd = open_sensor_source(path, 1, &fifo);
+    assert(fd >= 0 && !fifo);
+    close(fd);
+  } else {
+    assert(open_sensor_source(path, 0, NULL) < 0 && errno == EPERM);
+  }
+  assert(fchmod(file, 0660) == 0);
+  assert(open_sensor_source(path, 0, NULL) < 0 && errno == EPERM);
+  close(file);
+  assert(unlink(path) == 0);
+  assert(symlink("/dev/null", path) == 0);
+  assert(open_sensor_source(path, 1, NULL) < 0 && errno == ELOOP);
+  assert(unlink(path) == 0);
+}
+
 int main(void) {
+  check_sensor_source();
   EdrEventBus bus;
   memset(&bus, 0, sizeof(bus));
   s_bus = &bus;

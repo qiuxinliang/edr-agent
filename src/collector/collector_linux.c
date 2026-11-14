@@ -515,8 +515,15 @@ static int audit_event_details(auparse_state_t *au, const LinuxAuditSyscallMap *
   char *payload = (char *)slot->data;
   size_t cap = sizeof(slot->data);
   int openat = strcmp(m->name, "openat") == 0;
-  unsigned long flags = openat ? audit_hex_field(line, "a2=", 0) : 0;
+  unsigned long flags = openat ? audit_hex_field(line, "a2=", ULONG_MAX) : 0;
   int successful = audit_long_field(line, "exit=", -1) >= 0;
+  /* An unsuccessful, path-only or directory open establishes no file access.
+   * -1 means deliberately omitted; 0 is a malformed/truncated record. */
+  /* auditd can replay either supported ABI; O_DIRECTORY is 0x4000 on
+   * AArch64 and 0x10000 on x86-64. O_PATH is 0x200000 on both. */
+  unsigned long directory = audit_hex_field(line, "arch=", 0) == AUDIT_ARCH_AARCH64 ? 0x4000UL : 0x10000UL;
+  if (openat && (!successful || flags == ULONG_MAX || (flags & (0x200000UL | directory)))) return -1;
+  int rename_target = m->event_type == EDR_EVENT_FILE_RENAME && successful;
   int got_args = 0;
   int got_path = 0;
   if (auparse_first_record(au) <= 0) return 0;
@@ -534,21 +541,23 @@ static int audit_event_details(auparse_state_t *au, const LinuxAuditSyscallMap *
         const char *port = auparse_interpret_sock_port(au);
         if (port && !audit_append_field(payload, cap, "dpt", port)) return 0;
       }
-    } else if (type == AUDIT_PATH && openat && !got_path) {
+    } else if (type == AUDIT_PATH && (openat || rename_target) && !got_path) {
       const char *kind = audit_record_value(au, "nametype");
       int created = kind && strcmp(kind, "CREATE") == 0;
+      if (rename_target && !created) continue;
       if (!created && (!kind || strcmp(kind, "NORMAL") != 0)) continue;
       if (!audit_record_value(au, "name")) continue;
       const char *path = auparse_interpret_realpath(au);
       if (!path || path[0] != '/') continue;
       /* A writable fd alone does not establish that a write occurred. */
-      if (successful && created) slot->type = EDR_EVENT_FILE_CREATE;
-      else if (successful && (flags & O_TRUNC)) slot->type = EDR_EVENT_FILE_WRITE;
+      if (openat && created) slot->type = EDR_EVENT_FILE_CREATE;
+      else if (openat && (flags & O_TRUNC)) slot->type = EDR_EVENT_FILE_WRITE;
+      else if (openat && (flags & O_ACCMODE) != O_RDONLY && (flags & O_ACCMODE) != O_RDWR) return -1;
       if (!audit_append_field(payload, cap, "file", path)) return 0;
       got_path = 1;
     }
   } while (auparse_next_record(au) > 0);
-  return 1;
+  return openat && !got_path ? -1 : 1;
 }
 
 static void push_audit_event(const char *line, auparse_state_t *event) {
@@ -603,9 +612,12 @@ static void push_audit_event(const char *line, auparse_state_t *event) {
     s_health.collector_dropped++;
     return;
   }
-  if (event && !audit_event_details(event, m, line, &slot)) {
-    s_health.collector_dropped++;
-    return;
+  if (event) {
+    int details = audit_event_details(event, m, line, &slot);
+    if (details <= 0) {
+      if (details == 0) s_health.collector_dropped++;
+      return;
+    }
   }
   slot.size = (uint32_t)strlen((char *)slot.data);
   s_health.auditd_events++;
@@ -870,6 +882,24 @@ static void *audit_thread_main(void *arg) {
   return NULL;
 }
 
+/* Validate the opened object before treating its records as kernel facts. */
+static int open_sensor_source(const char *path, int allow_fifo, int *is_fifo) {
+  int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) return -1;
+  struct stat st;
+  int error = 0;
+  if (fstat(fd, &st) < 0) error = errno;
+  else if (st.st_uid != 0 || (st.st_mode & (S_IWGRP | S_IWOTH)) ||
+           !(S_ISREG(st.st_mode) || (allow_fifo && S_ISFIFO(st.st_mode)))) error = EPERM;
+  if (error) {
+    close(fd);
+    errno = error;
+    return -1;
+  }
+  if (is_fifo) *is_fifo = S_ISFIFO(st.st_mode);
+  return fd;
+}
+
 static void *ebpf_trace_thread_main(void *arg) {
   (void)arg;
   char line[2048];
@@ -879,17 +909,13 @@ static void *ebpf_trace_thread_main(void *arg) {
   if (!path || !*path) path = "/run/edr-agent/ebpf-events.pipe";
   while (!s_stop) {
     if (!s_ebpf_fp) {
-      int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+      int fd = open_sensor_source(path, 1, &trusted_fifo);
       if (fd < 0) {
         snprintf(s_health.ebpf_last_error, sizeof(s_health.ebpf_last_error), "trace_pipe_open_failed:%s", strerror(errno));
         usleep(500000);
         continue;
       }
-      struct stat st;
-      int have_stat = fstat(fd, &st) == 0;
-      regular_file = have_stat && S_ISREG(st.st_mode);
-      trusted_fifo = have_stat && S_ISFIFO(st.st_mode) && st.st_uid == 0 &&
-                     !(st.st_mode & (S_IWGRP | S_IWOTH));
+      regular_file = !trusted_fifo;
       s_ebpf_fp = fdopen(fd, "r");
       if (!s_ebpf_fp) {
         close(fd);
@@ -1089,7 +1115,15 @@ EdrError edr_collector_start(EdrEventBus *bus, const EdrConfig *cfg) {
     if (ap && ap[0]) {
       snprintf(s_audit_path, sizeof(s_audit_path), "%s", ap);
     }
-    s_audit_fp = fopen(s_audit_path, "r");
+    int fd = open_sensor_source(s_audit_path, 0, NULL);
+    if (fd >= 0) {
+      s_audit_fp = fdopen(fd, "r");
+      if (!s_audit_fp) {
+        int error = errno;
+        close(fd);
+        errno = error;
+      }
+    }
     s_health.auditd_enabled = 1;
     if (!s_audit_fp) {
       snprintf(s_health.auditd_last_error, sizeof(s_health.auditd_last_error), "open_failed:%s", strerror(errno));

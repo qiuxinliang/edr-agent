@@ -19,6 +19,23 @@ void edr_behavior_record_init(EdrBehaviorRecord *r) {
   snprintf(r->endpoint_id, sizeof(r->endpoint_id), "ep-local");
 }
 
+int edr_linux_syscall_reportable(EdrEventType type, const char *name,
+                                 int64_t result, uint32_t actor, uint32_t target) {
+  if (!actor || !name) return 0;
+  if (type == EDR_EVENT_DRIVER_LOAD)
+    return result == 0 && (!strcmp(name, "init_module") || !strcmp(name, "finit_module"));
+  if (type != EDR_EVENT_PROCESS_INJECT) return 0;
+  if (!strcmp(name, "memfd_create")) return result >= 0 && result <= INT32_MAX;
+  return result > 0 && target && target != actor &&
+         (!strcmp(name, "process_vm_readv") || !strcmp(name, "process_vm_writev"));
+}
+
+int edr_behavior_linux_syscall_reportable(const EdrBehaviorRecord *r) {
+  return r && (!strcmp(r->syscall_sensor, "auditd") || !strcmp(r->syscall_sensor, "ebpf")) &&
+         r->syscall_success_known && r->syscall_success && r->syscall_result_known &&
+         edr_linux_syscall_reportable(r->type, r->syscall_name, r->syscall_result, r->pid, r->syscall_target_pid);
+}
+
 int edr_behavior_is_injection_evidence(const EdrBehaviorRecord *r) {
   if (!r || (r->type != EDR_EVENT_PROCESS_INJECT && r->type != EDR_EVENT_THREAD_CREATE_REMOTE))
     return 0;
