@@ -17,7 +17,7 @@
 
 | 能力 | Windows | Linux（默认 `EDR_WITH_LINUX_COLLECTOR=ON`） | 其它 POSIX |
 |------|---------|-----------------------------------------------|------------|
-| 采集主路径 | ETW（内核三通道 + TDH + 扩展 Provider，见下文「ETW 增强」） | **M1**：inotify 文件事件（`collector_linux.c`）；进程/网络等 **§3.2** 见路线图 **P7** | `collector_stub` |
+| 采集主路径 | ETW（内核三通道 + TDH + 扩展 Provider，见下文「ETW 增强」） | inotify 文件变化，可选 auditd 系统调用审计及 eBPF 进程、连接探针 | `collector_stub` |
 | 预处理 / 批次 / HTTP ingest / control 指令 | 是 | 是 | 是 |
 | §19 攻击面 HTTP `POST` | 是（监听/出站路径最完整） | 是（监听/出站依赖 `ss`，上传复用系统组选定的内置 ingest HTTP 通信路线，见 §19 长段） | 同 Linux |
 | §17 WinDivert Shellcode | AMD64 可选；正式 ARM64 包不含 WinDivert | 否 | 否 |
@@ -32,7 +32,7 @@
 `build_supported`、`policy_enabled`、`runtime_status` 和规则版本/来源；心跳在线不能证明传感器、告警及证据上传均正常。
 
 - 当前配置默认 `shellcode_mode/webshell_mode/pmfe_mode = 0`；`auto_profile = true` 不覆盖显式关闭。启用增强策略需要单独评估误报、资源和取证预算，不能为能力演示一次性全开。
-- Linux 默认 inotify 仅覆盖配置目录（未指定时 `/tmp`）；auditd/eBPF 默认关闭。eBPF 分支消费外部 pipe，不负责安装或加载 producer；pipe 可打开不等于持续有事件。
+- Linux 默认使用 inotify 监视配置目录（默认 `/tmp`）。auditd 和 eBPF 分别启用。随包的 systemd 服务加载 eBPF 探针，Agent 收到有效事件后才报告已加载。安装要求见 [Linux 安装说明](docs/AGENT_INSTALLER.md)。
 - 静态 AVE 的 `CLEAN / rules_only_no_match` 表示当前规则链未命中，不是未知文件安全证明，也不等同所有文件实时杀毒；YARA、按需扫描和专项检测须按各自路径验收。
 - 命令行出现注入 API 名称属于工具/命令迹象，不是观察到了实际内存注入。合成事件测试和 MITRE 标签不能代替真机传感覆盖证明。
 

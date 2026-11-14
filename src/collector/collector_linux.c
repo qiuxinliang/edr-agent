@@ -9,6 +9,10 @@
 #error "collector_linux.c is Linux-only; use collector_stub.c on other POSIX systems"
 #endif
 
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <auparse.h>
+#include <linux/audit.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <fcntl.h>
@@ -55,7 +59,7 @@ static int s_nwatch;
 static EdrEventBus *s_bus;
 static int s_ifd = -1;
 static int s_pipe[2] = {-1, -1};
-static volatile int s_stop;
+static _Atomic int s_stop;
 static pthread_t s_thread;
 static int s_started;
 
@@ -70,6 +74,19 @@ static char s_audit_path[PATH_MAX];
 static pthread_t s_ebpf_thread;
 static int s_ebpf_thread_valid;
 static FILE *s_ebpf_fp;
+static uint64_t s_boot_epoch_s;
+
+static uint64_t linux_boot_epoch(void) {
+  FILE *fp = fopen("/proc/stat", "r");
+  if (!fp) return 0;
+  char line[512];
+  uint64_t seconds = 0;
+  while (fgets(line, sizeof(line), fp)) {
+    if (sscanf(line, "btime %" SCNu64, &seconds) == 1) break;
+  }
+  fclose(fp);
+  return seconds;
+}
 
 static EdrCollectorHealth s_health;
 
@@ -82,6 +99,7 @@ typedef struct {
 
 static const LinuxAuditSyscallMap kAuditSyscalls[] = {
     {"execve", 59, 221, EDR_EVENT_PROCESS_CREATE},
+    {"execveat", 322, 281, EDR_EVENT_PROCESS_CREATE},
     {"connect", 42, 203, EDR_EVENT_NET_CONNECT},
     {"openat", 257, 56, EDR_EVENT_FILE_READ},
     {"rename", 82, -1, EDR_EVENT_FILE_RENAME},
@@ -268,27 +286,62 @@ static int audit_append_outcome(const char *line, char *buf, size_t cap) {
   return !known || audit_append_field(buf, cap, "syscall_success", succeeded ? "true" : "false");
 }
 
-static int ebpf_copy_text(const char *line, const char *hex_key, const char *legacy_key,
-                          const char *out_key, char *buf, size_t cap) {
-  char hex[PATH_MAX], value[PATH_MAX];
-  copy_between_quotes(line, hex_key, hex, sizeof(hex));
-  if (!hex[0]) return audit_copy_optional(line, legacy_key, out_key, buf, cap);
-  const char *p = hex;
-  size_t used = 0;
-  while (*p) {
-    while (*p == ' ') p++;
-    if (!*p) break;
-    char byte[3] = {p[0], p[1], '\0'};
-    if (!p[1] || (p[2] && p[2] != ' ') || used + 1u >= sizeof(value)) return 0;
-    char *end = NULL;
-    unsigned long decoded = strtoul(byte, &end, 16);
-    if (end != byte + 2 || decoded > 255u) return 0;
-    if (decoded == 0u) break;
-    value[used++] = (char)decoded;
+/* bpftrace %rh is hex bytes separated by spaces. Accept compact hex from
+ * older/newer producers as well; reject a partial byte or non-hex input. */
+static int ebpf_bytes(const char *line, const char *key, unsigned char *bytes, size_t cap) {
+  char hex[2048];
+  copy_between_quotes(line, key, hex, sizeof(hex));
+  size_t count = 0;
+  for (const char *p = hex; *p;) {
+    if (*p == ' ') { ++p; continue; }
+    if (count == cap || !isxdigit((unsigned char)p[0]) || !isxdigit((unsigned char)p[1]))
+      return -1;
+    char pair[3] = {p[0], p[1], 0};
+    bytes[count++] = (unsigned char)strtoul(pair, NULL, 16);
     p += 2;
   }
-  value[used] = '\0';
-  return audit_append_field(buf, cap, out_key, value);
+  return (int)count;
+}
+
+static int ebpf_copy_text(const char *line, const char *hex_key, const char *legacy_key,
+                          const char *out_key, char *buf, size_t cap) {
+  unsigned char bytes[512];
+  if (!audit_field(line, hex_key)) return audit_copy_optional(line, legacy_key, out_key, buf, cap);
+  int len = ebpf_bytes(line, hex_key, bytes, sizeof(bytes) - 1u);
+  if (len < 0) return 0;
+  /* str() reserves its last byte for NUL. A 63-byte path may be a prefix. */
+  if (strcmp(out_key, "img") == 0 && len >= 63 && !memchr(bytes, 0, 63u))
+    return audit_append_field(buf, cap, "source_truncated_fields", "source.exe_path,source.process_name");
+  bytes[len] = 0;
+  return audit_append_field(buf, cap, out_key, (const char *)bytes);
+}
+
+static int ebpf_exec_args(const char *line, char *buf, size_t cap) {
+  if (!audit_field(line, "argv_len=")) return 1;
+  unsigned char args[193];
+  int count = ebpf_bytes(line, "argv_hex=", args, sizeof(args) - 1u);
+  if (count <= 0 || count != audit_long_field(line, "argv_len=", -1) || args[count - 1] != 0)
+    return audit_append_field(buf, cap, "source_truncated_fields", "source.cmdline");
+  for (int i = 0; i < count - 1; ++i) if (!args[i]) args[i] = ' ';
+  return audit_append_field(buf, cap, "cmd", (const char *)args);
+}
+
+static int ebpf_socket(const char *line, char *buf, size_t cap) {
+  if (!audit_field(line, "sockaddr_hex=")) return 1;
+  struct sockaddr_storage storage = {0};
+  int n = ebpf_bytes(line, "sockaddr_hex=", (unsigned char *)&storage, sizeof(storage));
+  char addr[INET6_ADDRSTRLEN], port[8];
+  if (n < 0) return 0;
+  if (storage.ss_family == AF_INET && n >= (int)sizeof(struct sockaddr_in)) {
+    const struct sockaddr_in *sa = (const struct sockaddr_in *)&storage;
+    if (!inet_ntop(AF_INET, &sa->sin_addr, addr, sizeof(addr))) return 0;
+    snprintf(port, sizeof(port), "%u", ntohs(sa->sin_port));
+  } else if (storage.ss_family == AF_INET6 && n >= (int)sizeof(struct sockaddr_in6)) {
+    const struct sockaddr_in6 *sa = (const struct sockaddr_in6 *)&storage;
+    if (!inet_ntop(AF_INET6, &sa->sin6_addr, addr, sizeof(addr))) return 0;
+    snprintf(port, sizeof(port), "%u", ntohs(sa->sin6_port));
+  } else return 1;
+  return audit_append_field(buf, cap, "dst", addr) && audit_append_field(buf, cap, "dpt", port);
 }
 
 static int audit_append_unsigned(char *buf, size_t cap, const char *out_key, unsigned long value) {
@@ -333,7 +386,10 @@ static const LinuxAuditSyscallMap *audit_lookup_syscall(const char *line) {
   if (end == name || *end != '\0') {
     return NULL;
   }
-  int aarch64 = strstr(line, "arch=c00000b7") != NULL;
+  char arch[16];
+  copy_between_quotes(line, "arch=", arch, sizeof(arch));
+  int aarch64 = strcmp(arch, "c00000b7") == 0;
+  if (!aarch64 && strcmp(arch, "c000003e") != 0) return NULL;
   for (size_t i = 0; i < sizeof(kAuditSyscalls) / sizeof(kAuditSyscalls[0]); i++) {
     int expected = aarch64 ? kAuditSyscalls[i].aarch64_nr : kAuditSyscalls[i].x86_64_nr;
     if (expected >= 0 && nr == expected) {
@@ -393,15 +449,6 @@ static int edr_linux_map_inotify_mask(uint32_t mask, EdrEventType *out_type) {
   return 0;
 }
 
-static int build_etw1_payload(uint8_t *out, size_t cap, const char *fullpath) {
-  unsigned pid = (unsigned)getpid();
-  int n = snprintf((char *)out, cap, "ETW1\nprov=inotify\npid=%u\nfile=%s\n", pid, fullpath);
-  if (n < 0 || (size_t)n >= cap) {
-    return -1;
-  }
-  return n;
-}
-
 static void push_inotify_event(uint32_t mask, const char *fullpath) {
   if (!s_bus || !fullpath || !fullpath[0]) {
     return;
@@ -414,17 +461,97 @@ static void push_inotify_event(uint32_t mask, const char *fullpath) {
   }
   slot.consumed = false;
   slot.priority = 1;
-  int plen = build_etw1_payload(slot.data, EDR_MAX_EVENT_PAYLOAD, fullpath);
-  if (plen < 0) {
+  /* inotify reports the watched object, never its writer. Escape record
+   * separators even when a filename contains a newline followed by "pid=". */
+  memcpy(slot.data, "ETW1\nprov=inotify\n", sizeof("ETW1\nprov=inotify\n"));
+  if (!audit_append_field((char *)slot.data, sizeof(slot.data), "file", fullpath)) {
+    s_health.collector_dropped++;
     return;
   }
-  slot.size = (uint32_t)plen;
+  slot.size = (uint32_t)strlen((char *)slot.data);
   if (!edr_event_bus_try_push(s_bus, &slot)) {
     s_health.collector_dropped++;
   }
 }
 
-static void push_audit_event(const char *line) {
+/* auparse delivers one kernel event (timestamp/serial/node), even when the
+ * associated records are interleaved with records from other tasks. */
+static const char *audit_record_value(auparse_state_t *au, const char *key) {
+  if (auparse_first_field(au) <= 0) return NULL;
+  do {
+    const char *name = auparse_get_field_name(au);
+    if (name && strcmp(name, key) == 0) return auparse_interpret_field(au);
+  } while (auparse_next_field(au) > 0);
+  return NULL;
+}
+
+static int audit_append_exec_args(auparse_state_t *au, char *payload, size_t cap) {
+  /* Large or split argument lists cannot be represented by this slot. Mark
+   * the field incomplete rather than joining fragments from different args. */
+  const char *record = auparse_get_record_text(au);
+  long argc = audit_long_field(record, "argc=", -1);
+  char command[EDR_MAX_EVENT_PAYLOAD];
+  size_t used = 0;
+  if (argc > 0 && argc <= 128) {
+    for (long i = 0; i < argc; ++i) {
+      char key[16];
+      snprintf(key, sizeof(key), "a%u", (unsigned)i);
+      const char *arg = audit_record_value(au, key);
+      if (!arg) break;
+      size_t len = strlen(arg);
+      if (used + len + 2u >= sizeof(command)) break;
+      if (i) command[used++] = ' ';
+      memcpy(command + used, arg, len + 1u);
+      used += len;
+      if (i + 1 == argc && used + strlen(payload) + 8u < cap)
+        return audit_append_field(payload, cap, "cmd", command);
+    }
+  }
+  return audit_append_field(payload, cap, "source_truncated_fields", "source.cmdline");
+}
+
+static int audit_event_details(auparse_state_t *au, const LinuxAuditSyscallMap *m,
+                               const char *line, EdrEventSlot *slot) {
+  char *payload = (char *)slot->data;
+  size_t cap = sizeof(slot->data);
+  int openat = strcmp(m->name, "openat") == 0;
+  unsigned long flags = openat ? audit_hex_field(line, "a2=", 0) : 0;
+  int successful = audit_long_field(line, "exit=", -1) >= 0;
+  int got_args = 0;
+  int got_path = 0;
+  if (auparse_first_record(au) <= 0) return 0;
+  do {
+    int type = auparse_get_type(au);
+    if (type == AUDIT_EXECVE && m->event_type == EDR_EVENT_PROCESS_CREATE && !got_args) {
+      got_args = 1;
+      if (!audit_append_exec_args(au, payload, cap)) return 0;
+    } else if (type == AUDIT_SOCKADDR && m->event_type == EDR_EVENT_NET_CONNECT &&
+               audit_record_value(au, "saddr")) {
+      const char *addr = auparse_interpret_sock_address(au);
+      unsigned char ip[16];
+      if (addr && (inet_pton(AF_INET, addr, ip) || inet_pton(AF_INET6, addr, ip))) {
+        if (!audit_append_field(payload, cap, "dst", addr)) return 0;
+        const char *port = auparse_interpret_sock_port(au);
+        if (port && !audit_append_field(payload, cap, "dpt", port)) return 0;
+      }
+    } else if (type == AUDIT_PATH && openat && !got_path) {
+      const char *kind = audit_record_value(au, "nametype");
+      int created = kind && strcmp(kind, "CREATE") == 0;
+      if (!created && (!kind || strcmp(kind, "NORMAL") != 0)) continue;
+      if (!audit_record_value(au, "name")) continue;
+      const char *path = auparse_interpret_realpath(au);
+      if (!path || path[0] != '/') continue;
+      /* A writable fd alone does not establish that a write occurred. */
+      if (successful && created) slot->type = EDR_EVENT_FILE_CREATE;
+      else if (successful && (flags & O_TRUNC)) slot->type = EDR_EVENT_FILE_WRITE;
+      if (!audit_append_field(payload, cap, "file", path)) return 0;
+      got_path = 1;
+    }
+  } while (auparse_next_record(au) > 0);
+  return 1;
+}
+
+static void push_audit_event(const char *line, auparse_state_t *event) {
   if (!s_bus || !line || !line[0]) {
     return;
   }
@@ -440,7 +567,7 @@ static void push_audit_event(const char *line) {
   copy_between_quotes(line, "gid=", gid, sizeof(gid));
   copy_between_quotes(line, "ses=", ses, sizeof(ses));
   long pid = audit_long_field(line, "pid=", 0);
-  long ppid = audit_long_field(line, "ppid=", 0);
+
   unsigned long target_pid = 0;
   if (strcmp(m->name, "ptrace") == 0) {
     target_pid = audit_hex_field(line, "a1=", 0);
@@ -449,18 +576,20 @@ static void push_audit_event(const char *line) {
   }
   EdrEventSlot slot;
   memset(&slot, 0, sizeof(slot));
-  slot.timestamp_ns = edr_realtime_ns();
+  slot.timestamp_ns = event ? (uint64_t)auparse_get_time(event) * 1000000000u +
+      (uint64_t)auparse_get_milli(event) * 1000000u : edr_realtime_ns();
   slot.type = m->event_type;
   slot.priority = 0;
   slot.consumed = false;
   int n = snprintf((char *)slot.data, EDR_MAX_EVENT_PAYLOAD,
-                   "ETW1\nprov=auditd\nsensor=auditd\nsyscall=%s\nsyscall_name=%s\npid=%ld\nppid=%ld\nimg=%s\nprocess=%s\nauid=%s\nuid=%s\ngid=%s\nsession=%s\n",
-                   m->name, m->name, pid, ppid, exe[0] ? exe : "-", comm[0] ? comm : "-", auid[0] ? auid : "-",
+                   "ETW1\nprov=auditd\nsensor=auditd\nsyscall=%s\nsyscall_name=%s\npid=%ld\nimg=%s\nprocess=%s\nauid=%s\nuid=%s\ngid=%s\nsession=%s\n",
+                   m->name, m->name, pid, exe, comm, auid[0] ? auid : "-",
                    uid[0] ? uid : "-", gid[0] ? gid : "-", ses[0] ? ses : "-");
   if (n <= 0 || (size_t)n >= EDR_MAX_EVENT_PAYLOAD) {
     return;
   }
-  if (!audit_copy_optional(line, "cwd=", "cwd", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
+  if (!audit_copy_optional(line, "ppid=", "ppid", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
+      !audit_copy_optional(line, "cwd=", "cwd", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
       !audit_copy_optional(line, "name=", "file", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
       !audit_copy_optional(line, "addr=", "dst", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
       !audit_copy_optional(line, "family=", "family", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
@@ -471,6 +600,10 @@ static void push_audit_event(const char *line) {
        !audit_append_unsigned((char *)slot.data, EDR_MAX_EVENT_PAYLOAD, "target_pid", target_pid)) ||
       (env_truthy("EDR_LINUX_INCLUDE_RAW_AUDIT") &&
        !audit_append_raw_prefix((char *)slot.data, EDR_MAX_EVENT_PAYLOAD, line, 900u))) {
+    s_health.collector_dropped++;
+    return;
+  }
+  if (event && !audit_event_details(event, m, line, &slot)) {
     s_health.collector_dropped++;
     return;
   }
@@ -486,7 +619,7 @@ static void push_audit_event(const char *line) {
   }
 }
 
-static void push_ebpf_trace_event(const char *line) {
+static void push_ebpf_trace_event(const char *line, int trusted_fifo) {
   if (!s_bus || !line || !line[0]) {
     return;
   }
@@ -536,18 +669,34 @@ static void push_ebpf_trace_event(const char *line) {
   slot.type = type;
   slot.priority = 0;
   long pid = audit_long_field(line, "pid=", 0);
+  if (type == EDR_EVENT_PROCESS_CREATE && trusted_fifo && s_boot_epoch_s) {
+    long child = audit_long_field(line, "start_ns=", 0);
+    long parent = audit_long_field(line, "parent_start_ns=", 0);
+    if (child > 0 && parent > 0 && parent <= child &&
+        s_boot_epoch_s <= slot.timestamp_ns / UINT64_C(1000000000) &&
+        (uint64_t)child <= slot.timestamp_ns - s_boot_epoch_s * UINT64_C(1000000000)) {
+      slot.linux_child_start_ns = (uint64_t)child;
+      slot.linux_parent_start_ns = (uint64_t)parent;
+      slot.linux_boot_epoch_s = s_boot_epoch_s;
+    }
+  }
   int n = snprintf((char *)slot.data, EDR_MAX_EVENT_PAYLOAD,
                    "ETW1\nprov=ebpf\nsensor=ebpf\nsyscall=%s\nsyscall_name=%s\npid=%ld\n", op, op, pid);
   if (n <= 0 || (size_t)n >= EDR_MAX_EVENT_PAYLOAD) {
     return;
   }
   if (!audit_append_outcome(line, (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
+      (type == EDR_EVENT_PROCESS_CREATE &&
+       (!audit_copy_optional(line, "ppid=", "ppid", (char *)slot.data, sizeof(slot.data)) ||
+        !ebpf_copy_text(line, "parent_hex=", "parent=", "parent_comm", (char *)slot.data, sizeof(slot.data)) ||
+        !ebpf_exec_args(line, (char *)slot.data, sizeof(slot.data)))) ||
+      (type == EDR_EVENT_NET_CONNECT && !ebpf_socket(line, (char *)slot.data, sizeof(slot.data))) ||
       !ebpf_copy_text(line, "comm_hex=", "comm=", "process", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
       !ebpf_copy_text(line, "exe_hex=", "exe=", "img", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
       !audit_copy_optional(line, "file=", "file", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
       !audit_copy_optional(line, "path=", "file", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
       !audit_copy_optional(line, "dst=", "dst", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
-      !audit_copy_optional(line, "dport=", "dport", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
+      !audit_copy_optional(line, "dport=", "dpt", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
       !audit_copy_optional(line, "target_pid=", "target_pid", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
       !ebpf_copy_text(line, "name_hex=", "name=", "memfd_name", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
       (env_truthy("EDR_LINUX_INCLUDE_RAW_EBPF") &&
@@ -557,6 +706,8 @@ static void push_ebpf_trace_event(const char *line) {
   }
   slot.size = (uint32_t)strlen((char *)slot.data);
   s_health.ebpf_events++;
+  s_health.ebpf_loaded = 1;
+  s_health.ebpf_last_error[0] = 0;
   if (!edr_event_bus_try_push(s_bus, &slot)) {
     s_health.collector_dropped++;
   }
@@ -683,45 +834,87 @@ static void *inotify_thread_main(void *arg) {
   return NULL;
 }
 
+static void audit_event_ready(auparse_state_t *au, auparse_cb_event_t kind, void *user) {
+  (void)user;
+  if (kind != AUPARSE_CB_EVENT_READY || auparse_first_record(au) <= 0) return;
+  do {
+    if (auparse_get_type(au) == AUDIT_SYSCALL) {
+      push_audit_event(auparse_get_record_text(au), au);
+      return;
+    }
+  } while (auparse_next_record(au) > 0);
+}
+
 static void *audit_thread_main(void *arg) {
-  (void)arg;
-  char line[4096];
-  while (!s_stop && s_audit_fp) {
-    if (fgets(line, sizeof(line), s_audit_fp)) {
-      push_audit_event(line);
-      continue;
+  auparse_state_t *au = arg;
+  char data[8192];
+  while (!s_stop) {
+    size_t n = fread(data, 1u, sizeof(data), s_audit_fp);
+    if (n && auparse_feed(au, data, n) != 0) {
+      snprintf(s_health.auditd_last_error, sizeof(s_health.auditd_last_error), "parse_failed:%s", strerror(errno));
+      break;
+    }
+    if (ferror(s_audit_fp)) {
+      snprintf(s_health.auditd_last_error, sizeof(s_health.auditd_last_error), "read_failed:%s", strerror(errno));
+      break;
     }
     if (feof(s_audit_fp)) {
+      auparse_feed_age_events(au);
       clearerr(s_audit_fp);
       usleep(250000);
-      continue;
     }
-    snprintf(s_health.auditd_last_error, sizeof(s_health.auditd_last_error), "read_failed:%s", strerror(errno));
-    break;
   }
+  if (auparse_flush_feed(au) != 0) s_health.collector_dropped++;
+  auparse_destroy(au);
+  s_health.auditd_running = 0;
   return NULL;
 }
 
 static void *ebpf_trace_thread_main(void *arg) {
   (void)arg;
   char line[2048];
-  while (!s_stop && s_ebpf_fp) {
+  int trusted_fifo = 0;
+  int regular_file = 0;
+  const char *path = getenv("EDR_LINUX_EBPF_TRACE_PIPE_PATH");
+  if (!path || !*path) path = "/run/edr-agent/ebpf-events.pipe";
+  while (!s_stop) {
+    if (!s_ebpf_fp) {
+      int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+      if (fd < 0) {
+        snprintf(s_health.ebpf_last_error, sizeof(s_health.ebpf_last_error), "trace_pipe_open_failed:%s", strerror(errno));
+        usleep(500000);
+        continue;
+      }
+      struct stat st;
+      int have_stat = fstat(fd, &st) == 0;
+      regular_file = have_stat && S_ISREG(st.st_mode);
+      trusted_fifo = have_stat && S_ISFIFO(st.st_mode) && st.st_uid == 0 &&
+                     !(st.st_mode & (S_IWGRP | S_IWOTH));
+      s_ebpf_fp = fdopen(fd, "r");
+      if (!s_ebpf_fp) {
+        close(fd);
+        snprintf(s_health.ebpf_last_error, sizeof(s_health.ebpf_last_error), "trace_pipe_fdopen_failed:%s", strerror(errno));
+        usleep(500000);
+        continue;
+      }
+      snprintf(s_health.ebpf_last_error, sizeof(s_health.ebpf_last_error), "awaiting_probe_event");
+    }
     if (fgets(line, sizeof(line), s_ebpf_fp)) {
-      push_ebpf_trace_event(line);
+      push_ebpf_trace_event(line, trusted_fifo);
       continue;
     }
-    if (feof(s_ebpf_fp)) {
-      clearerr(s_ebpf_fp);
-      usleep(250000);
-      continue;
-    }
-    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+    if ((feof(s_ebpf_fp) && regular_file) ||
+        (!feof(s_ebpf_fp) && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))) {
       clearerr(s_ebpf_fp);
       usleep(100000);
       continue;
     }
-    snprintf(s_health.ebpf_last_error, sizeof(s_health.ebpf_last_error), "read_failed:%s", strerror(errno));
-    break;
+    s_health.ebpf_loaded = 0;
+    snprintf(s_health.ebpf_last_error, sizeof(s_health.ebpf_last_error), "%s",
+             feof(s_ebpf_fp) ? "probe_disconnected" : strerror(errno));
+    fclose(s_ebpf_fp);
+    s_ebpf_fp = NULL;
+    usleep(250000);
   }
   return NULL;
 }
@@ -903,8 +1096,16 @@ EdrError edr_collector_start(EdrEventBus *bus, const EdrConfig *cfg) {
     } else {
       s_health.auditd_running = 1;
       (void)fseek(s_audit_fp, 0, SEEK_END);
-      if (pthread_create(&s_audit_thread, NULL, audit_thread_main, NULL) != 0) {
-        snprintf(s_health.auditd_last_error, sizeof(s_health.auditd_last_error), "%s", "pthread_create_failed");
+      auparse_state_t *au = auparse_init(AUSOURCE_FEED, NULL);
+      if (au) {
+        auparse_set_escape_mode(au, AUPARSE_ESC_RAW);
+        auparse_add_callback(au, audit_event_ready, NULL, NULL);
+      }
+      if (!au || pthread_create(&s_audit_thread, NULL, audit_thread_main, au) != 0) {
+        snprintf(s_health.auditd_last_error, sizeof(s_health.auditd_last_error), "%s",
+                 au ? "pthread_create_failed" : "auparse_init_failed");
+        if (au) auparse_destroy(au);
+        s_health.auditd_running = 0;
         fclose(s_audit_fp);
         s_audit_fp = NULL;
       } else {
@@ -918,31 +1119,11 @@ EdrError edr_collector_start(EdrEventBus *bus, const EdrConfig *cfg) {
   const char *ebpf_trace = getenv("EDR_LINUX_EBPF_TRACE_PIPE");
   int ebpf_trace_on = cfg->collection.ebpf_enabled && !(ebpf_trace && ebpf_trace[0] == '0');
   if (ebpf_trace_on) {
-    const char *tp = getenv("EDR_LINUX_EBPF_TRACE_PIPE_PATH");
-    if (!tp || !tp[0]) {
-      tp = "/run/edr-agent/ebpf-events.pipe";
-    }
-    int trace_fd = open(tp, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (trace_fd < 0) {
-      snprintf(s_health.ebpf_last_error, sizeof(s_health.ebpf_last_error), "trace_pipe_open_failed:%s", strerror(errno));
+    s_boot_epoch_s = linux_boot_epoch();
+    if (pthread_create(&s_ebpf_thread, NULL, ebpf_trace_thread_main, NULL) != 0) {
+      snprintf(s_health.ebpf_last_error, sizeof(s_health.ebpf_last_error), "trace_pipe_thread_failed");
     } else {
-      s_ebpf_fp = fdopen(trace_fd, "r");
-      if (!s_ebpf_fp) {
-        close(trace_fd);
-        snprintf(s_health.ebpf_last_error, sizeof(s_health.ebpf_last_error), "trace_pipe_fdopen_failed:%s", strerror(errno));
-      }
-    }
-    if (s_ebpf_fp) {
-      s_health.ebpf_loaded = 1;
-      snprintf(s_health.ebpf_last_error, sizeof(s_health.ebpf_last_error), "%s", "");
-      if (pthread_create(&s_ebpf_thread, NULL, ebpf_trace_thread_main, NULL) != 0) {
-        snprintf(s_health.ebpf_last_error, sizeof(s_health.ebpf_last_error), "%s", "trace_pipe_thread_failed");
-        fclose(s_ebpf_fp);
-        s_ebpf_fp = NULL;
-        s_health.ebpf_loaded = 0;
-      } else {
-        s_ebpf_thread_valid = 1;
-      }
+      s_ebpf_thread_valid = 1;
     }
   }
 
@@ -980,7 +1161,6 @@ int edr_collector_stop(const EdrShutdownObserver *shutdown_observer) {
     s_audit_fp = NULL;
   }
   if (s_ebpf_thread_valid) {
-    (void)pthread_cancel(s_ebpf_thread);
     (void)pthread_join(s_ebpf_thread, NULL);
     s_ebpf_thread_valid = 0;
   }

@@ -95,6 +95,11 @@ typedef struct {
   uint64_t process_token_snapshot_start_key;
   uint64_t process_token_snapshot_creation_filetime_100ns;
   uint32_t process_token_snapshot_pid;
+#ifdef __linux__
+  /* One sched_process_exec observation of both group leaders, carried outside
+   * the text payload. start_boottime is nanoseconds since this kernel boot. */
+  uint64_t linux_child_start_ns, linux_parent_start_ns, linux_boot_epoch_s;
+#endif
   EdrEventType type;
   uint8_t priority;
   /* Explicit admission class for the in-process event bus.  This is not a

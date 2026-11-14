@@ -1279,6 +1279,7 @@ typedef struct {
   char creator_sid[256];
   char creator_logon_id[64];
   char parent_img[EDR_BR_STR_LONG];
+  char linux_parent_comm[16];
   char parent_cmdline[EDR_BR_STR_CMDLINE];
   char cwd[EDR_BR_STR_LONG];
   char integrity[64];
@@ -1796,6 +1797,8 @@ static void apply_kv(Etw1Fields *f, const char *key, const char *val) {
   } else if (strcmp(key, "creator_logon_id") == 0) {
     (void)etw1_copy_text(f, f->creator_logon_id, sizeof(f->creator_logon_id), val,
                          EDR_ETW_TRUNC_CREATOR_LOGON_ID);
+  } else if (strcmp(key, "parent_comm") == 0) {
+    (void)copy_text_exact(f->linux_parent_comm, sizeof(f->linux_parent_comm), val);
   } else if (strcmp(key, "parent_img") == 0 || strcmp(key, "parent_path") == 0) {
     f->has_parent_img = etw1_copy_text(f, f->parent_img, sizeof(f->parent_img), val,
                                        EDR_ETW_TRUNC_PARENT_IMAGE);
@@ -1857,9 +1860,13 @@ static void apply_kv(Etw1Fields *f, const char *key, const char *val) {
     (void)etw1_copy_text(f, f->source_completeness, sizeof(f->source_completeness), val,
                          EDR_ETW_TRUNC_SOURCE_COMPLETENESS);
   } else if (strcmp(key, "source_truncated_fields") == 0) {
-    (void)etw1_copy_text(f, f->source_truncated_fields,
-                         sizeof(f->source_truncated_fields), val,
-                         EDR_ETW_TRUNC_SOURCE_TRUNCATED_FIELDS);
+    size_t used = strlen(f->source_truncated_fields);
+    size_t available = sizeof(f->source_truncated_fields) - used;
+    int n = snprintf(f->source_truncated_fields + used, available, "%s%s", used ? "," : "", val);
+    if (n < 0 || (size_t)n >= available) {
+      f->source_truncated_fields[used] = 0;
+      f->truncation_mask |= EDR_ETW_TRUNC_SOURCE_TRUNCATED_FIELDS;
+    }
   } else if (strcmp(key, "file_key") == 0) {
     char *end = NULL;
     unsigned long long value = strtoull(val, &end, 0);
@@ -2367,6 +2374,8 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
       (void)copy_record_source_text(r, r->parent_name, sizeof(r->parent_name),
                                     basename_c(ef.parent_img), "parent_name");
     }
+    if (!ef.has_parent_img && strcmp(ef.prov, "ebpf") == 0 && ef.linux_parent_comm[0])
+      (void)copy_text_exact(r->parent_name, sizeof(r->parent_name), ef.linux_parent_comm);
     if (ef.has_parent_cmdline) {
       (void)copy_record_source_text(r, r->parent_cmdline, sizeof(r->parent_cmdline),
                                     ef.parent_cmdline, "parent_cmdline");
@@ -2590,5 +2599,23 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
   if (r->parent_pid_state == EDR_PARENT_PID_CONFLICT ||
       r->parent_pid_state == EDR_PARENT_PID_INVALID)
     edr_behavior_clear_parent_context(r);
+#ifdef __linux__
+  if (slot->type == EDR_EVENT_PROCESS_CREATE && !strcmp(r->syscall_sensor, "ebpf") &&
+      r->pid && edr_behavior_parent_pid_usable(r) && r->pid != r->ppid &&
+      slot->linux_parent_start_ns && slot->linux_parent_start_ns <= slot->linux_child_start_ns &&
+      slot->linux_boot_epoch_s && slot->linux_boot_epoch_s <= slot->timestamp_ns / UINT64_C(1000000000) &&
+      slot->linux_child_start_ns <= slot->timestamp_ns - slot->linux_boot_epoch_s * UINT64_C(1000000000)) {
+    /* /proc/stat btime supplies the kernel's UTC boot epoch to whole seconds.
+     * Keep the nanosecond generation keys intact for PID reuse comparisons. */
+    uint64_t epoch = (slot->linux_boot_epoch_s + UINT64_C(11644473600)) * UINT64_C(10000000);
+    r->process_start_key = slot->linux_child_start_ns;
+    r->process_creation_filetime_100ns = epoch + slot->linux_child_start_ns / 100u;
+    r->parent_process_start_key = slot->linux_parent_start_ns;
+    r->parent_process_creation_filetime_100ns = epoch + slot->linux_parent_start_ns / 100u;
+    snprintf(r->process_generation_source, sizeof(r->process_generation_source), "linux_task_start_boottime");
+    snprintf(r->parent_resolution_source, sizeof(r->parent_resolution_source), "live_parent_generation");
+    edr_behavior_bind_parent_context(r);
+  }
+#endif
   apply_mitre_hints(r);
 }

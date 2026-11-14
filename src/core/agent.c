@@ -917,6 +917,11 @@ static int edr_agent_write_config_snapshot(const char *path, const EdrConfig *cf
   fprintf(fp, "report_events_v2_enabled = %s\n", cfg->platform.report_events_v2_enabled ? "true" : "false");
   fprintf(fp, "\n[collection]\n");
   fprintf(fp, "etw_enabled = %s\n", cfg->collection.etw_enabled ? "true" : "false");
+#ifdef __linux__
+  fprintf(fp, "ebpf_enabled = %s\n", cfg->collection.ebpf_enabled ? "true" : "false");
+  fprintf(fp, "auditd_enabled = %s\n", cfg->collection.auditd_enabled ? "true" : "false");
+  edr_agent_write_toml_string(fp, "auditd_log_path", cfg->collection.auditd_log_path);
+#endif
   fprintf(fp, "etw_powershell_provider = %s\n", cfg->collection.etw_powershell_provider ? "true" : "false");
   fprintf(fp, "etw_amsi_provider = %s\n", cfg->collection.etw_amsi_provider ? "true" : "false");
   fprintf(fp, "etw_security_audit_provider = %s\n", cfg->collection.etw_security_audit_provider ? "true" : "false");

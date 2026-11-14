@@ -19,24 +19,26 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
-if [[ ! -f "$BIN_SRC" ]]; then
-  echo "未找到 ${BIN_SRC}。请在解压后的发布包目录内执行本脚本。" >&2
-  exit 1
-fi
-
-install -m 0755 -d "$(dirname "$INSTALL_BIN")"
-install -m 0755 "$BIN_SRC" "$INSTALL_BIN"
-
-install -m 0755 -d "$ETC_DIR"
-if [[ ! -f "${ETC_DIR}/agent.toml" ]]; then
-  if [[ -f "$EXAMPLE" ]]; then
-    install -m 0644 "$EXAMPLE" "${ETC_DIR}/agent.toml"
-    echo "已安装默认配置: ${ETC_DIR}/agent.toml"
-  else
-    echo "警告: 未找到 agent.toml.example，未创建 ${ETC_DIR}/agent.toml" >&2
+# Platform .run packages already own the executable/config and systemd unit.
+# They call this same asset installer when strong sources are requested.
+if [[ "${1:-}" == "--collector-assets" && $# == 3 ]]; then
+  INSTALL_BIN="$2"
+  CONFIG="$3"
+elif [[ $# == 0 ]]; then
+  CONFIG="${ETC_DIR}/agent.toml"
+  [[ -f "$BIN_SRC" ]] || { echo "缺少发布包中的 edr_agent" >&2; exit 1; }
+  if [[ ! -f "$CONFIG" && ! -f "$EXAMPLE" ]]; then
+    echo "缺少 agent.toml.example，无法创建 $CONFIG" >&2
+    exit 1
+  fi
+  install -m 0755 -d "$(dirname "$INSTALL_BIN")" "$ETC_DIR"
+  install -m 0755 "$BIN_SRC" "$INSTALL_BIN"
+  if [[ ! -f "$CONFIG" ]]; then
+    install -m 0644 "$EXAMPLE" "$CONFIG"
   fi
 else
-  echo "已存在 ${ETC_DIR}/agent.toml，未覆盖。"
+  echo "usage: $0 [--collector-assets <installed-agent> <config>]" >&2
+  exit 2
 fi
 
 install -m 0755 -d "$LIB_DIR"
@@ -57,29 +59,43 @@ fi
 if [[ -f "${ROOT}/edr-agent-ebpf.service" ]]; then
   install -m 0644 "${ROOT}/edr-agent-ebpf.service" /etc/systemd/system/edr-agent-ebpf.service
 fi
-if [[ -f "${ROOT}/edr-agent.rules" ]]; then
-  install -m 0755 -d /etc/audit/rules.d
-  install -m 0640 "${ROOT}/edr-agent.rules" /etc/audit/rules.d/edr-agent.rules
-fi
 if [[ -f "$STRONG_PROFILE" ]]; then
   install -m 0755 -d "${ETC_DIR}/profiles"
   install -m 0644 "$STRONG_PROFILE" "${ETC_DIR}/profiles/linux_detection_strong.toml"
 fi
 
 if [[ "${EDR_ENABLE_STRONG_LINUX:-0}" == "1" ]]; then
-  if command -v augenrules >/dev/null 2>&1; then
-    augenrules --load
-  else
-    echo "警告: augenrules 不可用，auditd 规则已安装但尚未加载。" >&2
+  # Use the Agent's TOML parser on the actual installed config. Never replace
+  # enrollment, trust or a pre-existing policy with a sample strong profile.
+  config_report="$("$INSTALL_BIN" --config "$CONFIG" --config-test)"
+  case "$config_report" in
+    'linux_collection inotify=1 auditd=1 ebpf=1') audit=1; ebpf=1 ;;
+    'linux_collection inotify=1 auditd=1 ebpf=0') audit=1; ebpf=0 ;;
+    'linux_collection inotify=1 auditd=0 ebpf=1') audit=0; ebpf=1 ;;
+    *) echo "请在 $CONFIG 的 [collection] 开启 etw_enabled，并选择 auditd_enabled 或 ebpf_enabled。" >&2; exit 1 ;;
+  esac
+  if (( audit )); then
+    command -v augenrules >/dev/null || { echo "auditd 采集缺少 augenrules" >&2; exit 1; }
+    [[ -f "${ROOT}/edr-agent.rules" ]] || { echo "缺少 edr-agent.rules" >&2; exit 1; }
   fi
-  if command -v systemctl >/dev/null 2>&1 && command -v bpftrace >/dev/null 2>&1; then
+  if (( ebpf )); then
+    command -v systemctl >/dev/null || { echo "eBPF 数据源需要 systemd" >&2; exit 1; }
+    for asset in edr-ebpf-trace.sh edr-linux.bt edr-agent-ebpf.service; do
+      [[ -f "${ROOT}/${asset}" ]] || { echo "eBPF 数据源缺少 $asset" >&2; exit 1; }
+    done
+    "${LIB_DIR}/edr-ebpf-trace.sh" --check
+  fi
+  if (( audit )); then
+    install -m 0755 -d /etc/audit/rules.d
+    install -m 0640 "${ROOT}/edr-agent.rules" /etc/audit/rules.d/edr-agent.rules
+    augenrules --load
+  fi
+  if (( ebpf )); then
     systemctl daemon-reload
     systemctl enable --now edr-agent-ebpf.service
-  else
-    echo "警告: systemd 或 bpftrace 不可用，eBPF 数据源未自动启用。" >&2
   fi
 fi
 
 echo "安装完成: ${INSTALL_BIN}"
-echo "注册/写全 agent.toml 见仓库 docs/AGENT_INSTALLER.md；启动示例: ${INSTALL_BIN} --config ${ETC_DIR}/agent.toml"
-echo "Linux 强检测资产已安装；设置 EDR_ENABLE_STRONG_LINUX=1 重新执行可加载 auditd 规则并启用 eBPF 数据源。"
+echo "注册/写全 agent.toml 见仓库 docs/AGENT_INSTALLER.md；启动示例: ${INSTALL_BIN} --config $CONFIG"
+echo "如需强采集，先按 profiles/linux_detection_strong.toml 配置采集项，再设置 EDR_ENABLE_STRONG_LINUX=1 安装数据源。"

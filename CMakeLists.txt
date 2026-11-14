@@ -650,6 +650,12 @@ if(WIN32)
     src/collector/ave_etw_feed_win.c
   )
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EDR_WITH_LINUX_COLLECTOR)
+  # Link the parser into the Agent so baseline endpoints do not need auditd
+  # libraries installed. auditd itself is only required for the audit source.
+  find_path(EDR_AUPARSE_INCLUDE auparse.h REQUIRED)
+  find_library(EDR_AUPARSE_ARCHIVE libauparse.a REQUIRED)
+  find_library(EDR_AUDIT_ARCHIVE libaudit.a REQUIRED)
+  find_library(EDR_CAPNG_ARCHIVE libcap-ng.a REQUIRED)
   list(APPEND EDR_AGENT_SOURCES src/collector/collector_linux.c)
 else()
   list(APPEND EDR_AGENT_SOURCES src/collector/collector_stub.c)
@@ -717,6 +723,10 @@ else()
 endif()
 
 add_executable(edr_agent ${EDR_AGENT_SOURCES})
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EDR_WITH_LINUX_COLLECTOR)
+  target_include_directories(edr_agent PRIVATE ${EDR_AUPARSE_INCLUDE})
+  target_link_libraries(edr_agent PRIVATE ${EDR_AUPARSE_ARCHIVE} ${EDR_AUDIT_ARCHIVE} ${EDR_CAPNG_ARCHIVE})
+endif()
 if(WIN32)
   set_target_properties(edr_agent PROPERTIES OUTPUT_NAME "FDSensor")
   if(MSVC)

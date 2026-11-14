@@ -9,10 +9,12 @@
 
 static EdrEventSlot captured;
 static unsigned captured_count;
+static EdrEventSlot previous;
 struct EdrEventBus { int unused; };
 
 bool edr_event_bus_try_push(EdrEventBus *bus, const EdrEventSlot *slot) {
   assert(bus == s_bus);
+  previous = captured;
   captured = *slot;
   captured_count++;
   return true;
@@ -23,8 +25,8 @@ void edr_isolate_auto_from_ransom_alarm(const EdrBehaviorRecord *record) { (void
 static void check_event(const char *line, int ebpf, const char *name, int known,
                          int success, int64_t result, uint32_t target) {
   unsigned before = captured_count;
-  if (ebpf) push_ebpf_trace_event(line);
-  else push_audit_event(line);
+  if (ebpf) push_ebpf_trace_event(line, 0);
+  else push_audit_event(line, NULL);
   assert(captured_count == before + 1u);
   EdrBehaviorRecord record;
   EdrDetectionDecision decision;
@@ -75,6 +77,77 @@ static void check_event(const char *line, int ebpf, const char *name, int known,
   cJSON_Delete(context);
 }
 
+static void check_linux_chain(void) {
+  static EdrBehaviorRecord r;
+  unsigned before = captured_count;
+  push_inotify_event(IN_CLOSE_WRITE, "/tmp/name\npid=999");
+  edr_behavior_from_slot(&captured, &r);
+  assert(captured_count == before + 1 && !r.pid && !strcmp(r.file_path, "/tmp/name_pid=999"));
+
+  push_ebpf_trace_event("edr syscall=execve pid=42 ppid=41 parent_hex=\"6e 67 69 6e 78 00\" "
+                        "exe_hex=\"2f 62 69 6e 2f 73 68 00\" argv_len=6 argv_hex=\"73 68 00 2d 69 00\"", 0);
+  edr_behavior_from_slot(&captured, &r);
+  assert(r.pid == 42 && r.ppid == 41 && !strcmp(r.parent_name, "nginx") && !r.parent_path[0]);
+  assert(!strcmp(r.cmdline, "sh -i") && !strcmp(r.exe_path, "/bin/sh"));
+  push_ebpf_trace_event("edr syscall=execve pid=42 argv_len=90 argv_hex=\"73 68 00\"", 0);
+  edr_behavior_from_slot(&captured, &r);
+  assert(!r.cmdline[0] && edr_behavior_source_field_truncated(&r, "source.cmdline") && !edr_behavior_p0_source_quality_hard_reject(&r));
+  s_boot_epoch_s = edr_realtime_ns() / UINT64_C(1000000000) - 10u;
+  const char *exec = "edr syscall=execve pid=42 ppid=41 start_ns=2500000 parent_start_ns=10000 parent_hex=\"6e67696e7800\"";
+  push_ebpf_trace_event(exec, 1);
+  edr_behavior_from_slot(&captured, &r);
+  assert(edr_behavior_parent_context_bound(&r) && r.process_start_key == 2500000u);
+  assert(r.parent_process_start_key == 10000u && !strcmp(r.parent_name, "nginx"));
+  push_ebpf_trace_event(exec, 0);
+  edr_behavior_from_slot(&captured, &r);
+  assert(!edr_behavior_parent_context_bound(&r) && !r.process_start_key);
+  char long_path[127];
+  memset(long_path, '6', sizeof(long_path) - 1u);
+  long_path[sizeof(long_path) - 1u] = 0;
+  char line[256];
+  snprintf(line, sizeof(line), "edr syscall=execve pid=42 argv_len=90 argv_hex=\"73 68 00\" exe_hex=\"%s00\"", long_path);
+  push_ebpf_trace_event(line, 0);
+  edr_behavior_from_slot(&captured, &r);
+  assert(!r.exe_path[0] && edr_behavior_source_field_truncated(&r, "source.exe_path"));
+  assert(edr_behavior_source_field_truncated(&r, "source.cmdline") && !edr_behavior_p0_source_quality_hard_reject(&r));
+  push_ebpf_trace_event("edr syscall=connect pid=42 exit=-111 sockaddr_hex=\"0a0001bb000000000000000000000000000000000000000100000000\"", 0);
+  edr_behavior_from_slot(&captured, &r);
+  assert(!strcmp(r.net_dst, "::1") && r.net_dport == 443 && r.syscall_success_known && !r.syscall_success);
+
+  auparse_state_t *au = auparse_init(AUSOURCE_FEED, NULL);
+  assert(au);
+  auparse_set_escape_mode(au, AUPARSE_ESC_RAW);
+  auparse_add_callback(au, audit_event_ready, NULL, NULL);
+  const char *events =
+      "type=SYSCALL msg=audit(1700000000.001:10): arch=c000003e syscall=59 success=yes exit=0 ppid=41 pid=42 comm=\"sh\" exe=\"/bin/sh\"\n"
+      "type=SYSCALL msg=audit(1700000000.002:11): arch=c00000b7 syscall=203 success=yes exit=0 ppid=51 pid=52 exe=\"/bin/client\"\n"
+      "type=EXECVE msg=audit(1700000000.001:10): argc=3 a0=\"sh\" a1=\"-c\" a2=6563686F206F6B\n"
+      "type=EOE msg=audit(1700000000.001:10):\n";
+  before = captured_count;
+  assert(auparse_feed(au, events, strlen(events)) == 0);
+  const char *network =
+      "type=SOCKADDR msg=audit(1700000000.002:11): saddr=020046A17F0000010000000000000000\n"
+      "type=EOE msg=audit(1700000000.002:11):\n";
+  assert(auparse_feed(au, network, strlen(network)) == 0);
+  assert(auparse_flush_feed(au) == 0);
+  edr_behavior_from_slot(&previous, &r);
+  assert(r.pid == 42 && r.ppid == 41 && !strcmp(r.cmdline, "sh -c echo ok"));
+  assert(r.event_time_ns == INT64_C(1700000000001000000));
+  edr_behavior_from_slot(&captured, &r);
+  assert(captured_count == before + 2 && r.pid == 52 && !r.cmdline[0]);
+  assert(!strcmp(r.net_dst, "127.0.0.1") && r.net_dport == 18081);
+  const char *file =
+      "type=SYSCALL msg=audit(1700000001.000:12): arch=c00000b7 syscall=56 success=yes exit=3 a2=241 ppid=41 pid=42 exe=\"/bin/sh\"\n"
+      "type=CWD msg=audit(1700000001.000:12): cwd=\"/work\"\n"
+      "type=PATH msg=audit(1700000001.000:12): item=0 name=\"/work/\" nametype=PARENT\n"
+      "type=PATH msg=audit(1700000001.000:12): item=1 name=\"/work/trace.txt\" nametype=CREATE\n"
+      "type=EOE msg=audit(1700000001.000:12):\n";
+  assert(auparse_feed(au, file, strlen(file)) == 0 && auparse_flush_feed(au) == 0);
+  edr_behavior_from_slot(&captured, &r);
+  assert(r.type == EDR_EVENT_FILE_CREATE && r.pid == 42 && !strcmp(r.file_path, "/work/trace.txt"));
+  auparse_destroy(au);
+}
+
 int main(void) {
   EdrEventBus bus;
   memset(&bus, 0, sizeof(bus));
@@ -101,8 +174,9 @@ int main(void) {
   check_event("edr syscall=memfd_create pid=501 ret=27 comm=\"connect process_vm_writev\"",
               1, "memfd_create", 1, 1, 27, 0);
   unsigned before = captured_count;
-  push_ebpf_trace_event("edr comm=\"process_vm_writev\" pid=501");
+  push_ebpf_trace_event("edr comm=\"process_vm_writev\" pid=501", 0);
   assert(captured_count == before);
+  check_linux_chain();
   puts("linux_syscall_evidence ok");
   return 0;
 }

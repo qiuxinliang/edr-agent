@@ -81,7 +81,7 @@ for attempt in 1 2 3 4 5; do
   sleep 8
 done
 
-BASE_PKGS="build-essential cmake ninja-build pkg-config ca-certificates curl git python3 libsqlite3-dev libssl-dev tar unzip zip"
+BASE_PKGS="build-essential libauparse-dev libaudit-dev libcap-ng-dev cmake ninja-build pkg-config ca-certificates curl git python3 libsqlite3-dev libssl-dev tar unzip zip"
 apt-get install -y -qq --no-install-recommends ${BASE_PKGS}
 
 case "$(uname -m)" in

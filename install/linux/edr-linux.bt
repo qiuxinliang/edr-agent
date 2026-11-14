@@ -1,16 +1,40 @@
-tracepoint:syscalls:sys_enter_execve
+// At successful exec, mm contains the new argv and current->real_parent is
+// the observed parent. Encode bytes before writing the line-oriented FIFO.
+tracepoint:sched:sched_process_exec
 {
-  printf("edr syscall=execve pid=%d comm_hex=\"%rh\" exe_hex=\"%rh\"\n", pid, buf(comm), buf(str(args->filename)));
+  $t = (struct task_struct *)curtask;
+  $parent = $t->real_parent->group_leader;
+  $n = $t->mm->arg_end - $t->mm->arg_start;
+  $size = $n > 64 ? 64 : $n;
+  printf("edr syscall=execve success=yes pid=%d ppid=%d start_ns=%llu parent_start_ns=%llu parent_hex=\"%rh\" exe_hex=\"%rh\" argv_len=%lu argv_hex=\"%rh\"\n",
+         pid, $parent->tgid, $t->group_leader->start_boottime, $parent->start_boottime,
+         buf($parent->comm, 16),
+         buf(str(args->filename, 64), 64), $n, buf(uptr($t->mm->arg_start), $size));
 }
 
+// Snapshot sockaddr while it belongs to the caller. Pair the return value
+// with that same thread. A negative return remains a failed attempt.
 tracepoint:syscalls:sys_enter_connect
 {
-  printf("edr syscall=connect pid=%d comm_hex=\"%rh\"\n", pid, buf(comm));
+  $len = args->addrlen;
+  if ($len >= 2 && $len <= 128) {
+    @connect_addr[tid] = buf(uptr(args->uservaddr), $len > 28 ? 28 : $len);
+    @connect_seen[tid] = 1;
+  }
+}
+
+tracepoint:syscalls:sys_exit_connect
+/@connect_seen[tid]/
+{
+  printf("edr syscall=connect pid=%d exit=%ld comm_hex=\"%rh\" sockaddr_hex=\"%rh\"\n",
+         pid, args->ret, buf(((struct task_struct *)curtask)->comm, 16), @connect_addr[tid]);
+  delete(@connect_addr[tid]);
+  delete(@connect_seen[tid]);
 }
 
 tracepoint:syscalls:sys_enter_ptrace
 {
-  printf("edr syscall=ptrace pid=%d target_pid=%d comm_hex=\"%rh\"\n", pid, args->pid, buf(comm));
+  printf("edr syscall=ptrace pid=%d target_pid=%d comm_hex=\"%rh\"\n", pid, args->pid, buf(((struct task_struct *)curtask)->comm, 16));
 }
 
 tracepoint:syscalls:sys_enter_process_vm_writev
@@ -22,26 +46,26 @@ tracepoint:syscalls:sys_enter_process_vm_writev
 tracepoint:syscalls:sys_exit_process_vm_writev
 /@writev_pending[tid]/
 {
-  printf("edr syscall=process_vm_writev pid=%d target_pid=%d exit=%ld comm_hex=\"%rh\"\n", pid, @writev_target[tid], args->ret, buf(comm));
+  printf("edr syscall=process_vm_writev pid=%d target_pid=%d exit=%ld comm_hex=\"%rh\"\n", pid, @writev_target[tid], args->ret, buf(((struct task_struct *)curtask)->comm, 16));
   delete(@writev_target[tid]);
   delete(@writev_pending[tid]);
 }
 
 tracepoint:syscalls:sys_enter_process_vm_readv
 {
-  printf("edr syscall=process_vm_readv pid=%d target_pid=%d comm_hex=\"%rh\"\n", pid, args->pid, buf(comm));
+  printf("edr syscall=process_vm_readv pid=%d target_pid=%d comm_hex=\"%rh\"\n", pid, args->pid, buf(((struct task_struct *)curtask)->comm, 16));
 }
 
 tracepoint:syscalls:sys_enter_memfd_create
 {
   @memfd_pending[tid] = 1;
-  @memfd_name[tid] = str(args->uname);
+  @memfd_name[tid] = str(args->uname, 64);
 }
 
 tracepoint:syscalls:sys_exit_memfd_create
 /@memfd_pending[tid]/
 {
-  printf("edr syscall=memfd_create pid=%d exit=%ld comm_hex=\"%rh\" name_hex=\"%rh\"\n", pid, args->ret, buf(comm), buf(@memfd_name[tid]));
+  printf("edr syscall=memfd_create pid=%d exit=%ld comm_hex=\"%rh\" name_hex=\"%rh\"\n", pid, args->ret, buf(((struct task_struct *)curtask)->comm, 16), buf(@memfd_name[tid], 64));
   delete(@memfd_pending[tid]);
   delete(@memfd_name[tid]);
 }
@@ -50,6 +74,8 @@ tracepoint:syscalls:sys_exit_memfd_create
 // a reused TID. Each syscall exit also deletes its own bounded map entries.
 tracepoint:sched:sched_process_exit
 {
+  delete(@connect_seen[tid]);
+  delete(@connect_addr[tid]);
   delete(@writev_target[tid]);
   delete(@writev_pending[tid]);
   delete(@memfd_pending[tid]);
@@ -60,5 +86,5 @@ tracepoint:syscalls:sys_enter_init_module,
 tracepoint:syscalls:sys_enter_finit_module,
 tracepoint:syscalls:sys_enter_delete_module
 {
-  printf("edr syscall=module_load pid=%d comm_hex=\"%rh\"\n", pid, buf(comm));
+  printf("edr syscall=module_load pid=%d comm_hex=\"%rh\"\n", pid, buf(((struct task_struct *)curtask)->comm, 16));
 }
