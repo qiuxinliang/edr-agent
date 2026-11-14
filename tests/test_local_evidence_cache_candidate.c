@@ -6114,6 +6114,20 @@ static void test_parent_text_requires_proved_lifetime_and_survives_cache_evictio
   assert(!strcmp(r->parent_resolution_status, "RESOLVED"));
   edr_local_evidence_cache_record_behavior(r);
 
+  /* auditd can report the same image, PID and PPID as a managed eBPF exec
+   * but lacks the kernel lifetime tuple. Its own arguments remain usable. */
+  assert(edr_pt_cache_put_generation(child_pid, parent_pid, r->process_name, NULL,
+      r->exe_path, NULL, c, 200u, test_unix_ns_to_filetime(c)) == 0);
+  EdrBehaviorRecord *audit = malloc(sizeof(*audit)); assert(audit);
+  *audit = *r;
+  edr_behavior_clear_parent_context(audit);
+  audit->process_start_key = audit->process_creation_filetime_100ns = 0;
+  strcpy(audit->cmdline, "curl --version");
+  edr_local_evidence_cache_enrich_behavior(audit);
+  assert(!audit->parent_name[0] && !audit->parent_path[0] && !audit->parent_cmdline[0]);
+  assert(!strcmp(audit->cmdline, "curl --version"));
+  free(audit);
+
   /* A retained proved tuple can be observed after the short PTC is evicted;
    * neither its source nor the next sparse exact-child event lose the edge. */
   edr_pt_cache_shutdown(); edr_pt_cache_init();

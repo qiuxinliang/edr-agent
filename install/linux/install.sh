@@ -87,7 +87,19 @@ if [[ "${EDR_ENABLE_STRONG_LINUX:-0}" == "1" ]]; then
   fi
   if (( audit )); then
     install -m 0755 -d /etc/audit/rules.d
-    install -m 0640 "${ROOT}/edr-agent.rules" /etc/audit/rules.d/edr-agent.rules
+    rules=$(mktemp /etc/audit/rules.d/.edr-agent.XXXXXX)
+    trap 'rm -f -- "$rules"' EXIT
+    cat "${ROOT}/edr-agent.rules" > "$rules"
+    # auditctl refuses watches on missing paths. Re-running the asset installer
+    # also picks up Web servers provisioned after the Agent.
+    for root in /var/www /usr/share/nginx/html /srv/www /opt/tomcat/webapps /var/lib/tomcat/webapps; do
+      if [[ -d "$root" ]]; then
+        printf '%s\n' "-w $root -p wa -k edr_webroot" >> "$rules"
+      fi
+    done
+    chmod 0640 "$rules"
+    mv -f -- "$rules" /etc/audit/rules.d/edr-agent.rules
+    trap - EXIT
     augenrules --load
   fi
   if (( ebpf )); then

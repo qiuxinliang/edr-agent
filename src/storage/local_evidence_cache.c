@@ -1040,7 +1040,10 @@ static int proc_parent_generation_matches_record(const ProcSlot *p,
    * not need the parent generation to remain in the short-lived process-tree
    * history.  Requiring another snapshot here made a valid edge disappear
    * after the parent exit grace, or change when that PID was reused. */
-  return p && edr_behavior_parent_pid_usable(r) && p->parent_pid_state == EDR_PARENT_PID_KNOWN &&
+  /* A PID/image/time cache hit can enrich actor display fields. Copying
+   * parent predicates also requires the source child's exact lifetime. */
+  return p && edr_behavior_parent_pid_usable(r) && r->process_start_key &&
+         r->process_creation_filetime_100ns && p->parent_pid_state == EDR_PARENT_PID_KNOWN &&
          strcmp(r->parent_resolution_source, "parent_generation_conflict") != 0 &&
          proc_generation_matches_record(p, r, NULL) &&
          generation_bound(&p->parent_generation) &&
