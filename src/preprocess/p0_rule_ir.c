@@ -1339,6 +1339,20 @@ int edr_p0_rule_ir_install_staged_bundle(const char *staged_path, const char *de
    * SensorInterest pairing and publish the already immutable candidate. */
   p0_ir_sensor_pair_write_lock();
   ir_write_lock();
+  /* A periodic download of the same verified rules still completed the
+   * durable install above. Keep its live generation and collector pairing. */
+  previous = s_active_candidate;
+  if (previous && previous->ready && next->plain_sha256[0] &&
+      strcmp(previous->source_label, destination_path) == 0 &&
+      strcmp(previous->plain_sha256, next->plain_sha256) == 0) {
+    p0_ir_clear_ir_artifact_terminal_unhealthy_locked();
+    ir_write_unlock();
+    p0_ir_sensor_pair_write_unlock();
+    p0_ir_publication_unlock();
+    p0_ir_candidate_destroy(next);
+    free(next);
+    return 1;
+  }
   snprintf(next->source_label, sizeof(next->source_label), "%s", destination_path);
   p0_ir_purpose_base_locked(destination_path);
   if (!s_inited) {
@@ -1348,7 +1362,6 @@ int edr_p0_rule_ir_install_staged_bundle(const char *staged_path, const char *de
   p0_ir_clear_ir_artifact_terminal_unhealthy_locked();
   p0_ir_sensor_pair_advance_locked();
   next->epoch = p0_ir_next_epoch_locked();
-  previous = s_active_candidate;
   s_active_candidate = next;
   s_inited = 1;
   p0_ir_snapshot_retire_locked(previous, &destroy_previous);

@@ -4908,10 +4908,17 @@ static void edr_agent_poll_p0_bundle(EdrAgent *agent, uint64_t *last_p0_bundle_n
   if (edr_agent_download_text_file(url, tmp, 4u * 1024u * 1024u, "P0 bundle", NULL) != 0) {
     return;
   }
+  EdrP0RuleIrBinding before = {0}, after = {0};
+  (void)edr_p0_rule_ir_get_binding(&before);
   if (!edr_p0_rule_ir_install_staged_bundle(tmp, dst)) {
     fprintf(stderr, "[p0_rule_ir] remote bundle rejected or install failed: %s\n", dst);
     (void)remove(tmp);
     return;
+  }
+  if (edr_p0_rule_ir_get_binding(&after) && before.snapshot_epoch != after.snapshot_epoch) {
+    /* The manifest may have polled just before this IR changed. Recheck it
+     * in its own maintenance slot; the normal cadence still bounds retries. */
+    agent->maintenance_schedule[3].next_ns = now;
   }
   {
     const char *source = "";
