@@ -308,6 +308,22 @@ int main(int argc, char **argv) {
   assert(edr_command_receive_envelope(id, type, (const uint8_t *)payload, strlen(payload), &meta) == 0);
   assert(edr_command_state_count_inbox() == 0);
 
+  /* Listener admission uses the real receive/dispatch owner. No valid request
+   * is executed here: unsigned, tampered and internal inputs never enter inbox. */
+  assert(test_env("EDR_COMMAND_ALLOW_UNSIGNED", "1") == 0);
+  assert(test_env("EDR_COMMAND_ALLOW_UNSIGNED_DANGEROUS", "1") == 0);
+  const char *listener_types[]={"get_listener_summary_v1","GET_LISTENER_SUMMARY_V1"};
+  const char *listener_payload="{\"schema_version\":1,\"scope\":\"listeners_minimal\"}";
+  for(unsigned i=0;i<2;i++) {
+    char lid[64];snprintf(lid,sizeof(lid),"listener-negative-%u",i);
+    EdrSoarCommandMeta lm={0};lm.issued_at_unix_ms=anchor/INT64_C(1000000);lm.deadline_ms=60000;
+    assert(edr_command_receive_envelope(lid,listener_types[i],(const uint8_t*)listener_payload,strlen(listener_payload),&lm)==0);
+    /* The existing signed alert request cannot authorize a different command. */
+    lm=meta;lm.issued_at_unix_ms=anchor/INT64_C(1000000);
+    assert(edr_command_receive_envelope(lid,listener_types[i],(const uint8_t*)listener_payload,strlen(listener_payload),&lm)==0);
+    edr_command_on_internal_envelope(lid,listener_types[i],(const uint8_t*)listener_payload,strlen(listener_payload),NULL);
+    assert(edr_command_state_count_inbox()==0 && !edr_command_state_has_final(lid,NULL));
+  }
   edr_command_result_json_free(http);
   cJSON_Delete(receipt);
   char fact_id[65];

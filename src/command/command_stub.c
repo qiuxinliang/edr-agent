@@ -617,6 +617,10 @@ static void soar_emit_ex_policy(const char *cmd_id, const EdrSoarCommandMeta *sm
   free(detail_json);
 }
 
+#ifdef __linux__
+#include "listener_summary_linux.h"
+#endif
+
 static void soar_emit_ex(const char *cmd_id, const EdrSoarCommandMeta *sm,
                          EdrCommandExecutionStatus st, int exit_code,
                          const char *detail, const char *response_status,
@@ -1831,11 +1835,17 @@ static void do_file_stat(const char *cmd_id, const uint8_t *pl, size_t len, cons
     soar_emit(cmd_id, sm, EdrCmdExecFailed, 3, "file not found or not regular");
     return;
   }
-  (void)file_sha256_hex(path, sha);
-  char detail[1800];
+  if (file_sha256_hex(path, sha) != 0) {
+    s_exec_fail++;
+    soar_emit(cmd_id, sm, EdrCmdExecFailed, 4, "file hash failed");
+    return;
+  }
+  char escaped_path[6146];
+  json_escape_to(escaped_path, sizeof(escaped_path), path);
+  char detail[6500];
   snprintf(detail, sizeof(detail),
-           "{\"path\":\"%s\",\"size\":%llu,\"mtime\":%lld,\"sha256\":\"%s\"}",
-           path, sz, mt, sha);
+           "{\"path\":%s,\"size\":%llu,\"mtime\":%lld,\"sha256\":\"%s\"}",
+           escaped_path, sz, mt, sha);
   s_handled++;
   s_exec_ok++;
   audit_both(cmd_id, "rtr_file_stat: ok");
@@ -5135,8 +5145,10 @@ static int command_lane_filter(const char *command_type, void *user) {
 static int command_signature_policy_for(const char *cmd_id, const char *cmd_type,
                                         const EdrSoarCommandMeta *sm, int internal_trusted,
                                         CommandSignaturePolicy *out, char *reason, size_t reason_cap) {
-  if (internal_trusted && !strcmp(cmd_type,ALERT_WINDOW_COMMAND)) {
-    snprintf(reason,reason_cap,"alert window requires an external signed request");
+  const EdrCommandDescriptor *listener_def = edr_command_registry_lookup(cmd_type);
+  if (internal_trusted && (!strcmp(cmd_type,ALERT_WINDOW_COMMAND) ||
+      (listener_def && listener_def->kind == EDR_COMMAND_KIND_LISTENER_SUMMARY_V1))) {
+    snprintf(reason,reason_cap,"read-only evidence command requires an external signed request");
     return 0;
   }
   int required = internal_trusted ? 0 : edr_command_contract_signature_required(cmd_id, cmd_type);
@@ -6557,6 +6569,39 @@ void edr_command_execute_received_envelope(const char *command_id, const char *c
                    lifecycle_rc == EDR_AGENT_LIFECYCLE_EXIT_UNSUPPORTED
                        ? "unsupported" : "failed",
                    NULL);
+      return;
+    }
+    case EDR_COMMAND_KIND_LISTENER_SUMMARY_V1: {
+      const EdrConfig *cfg = edr_command_get_config();
+      const char *allowed = getenv("EDR_MANUAL_LISTENER_ENDPOINT_ID");
+      cJSON *request = payload ? cJSON_ParseWithLength((const char *)payload, payload_len) : NULL;
+      const cJSON *version = cJSON_GetObjectItemCaseSensitive(request, "schema_version");
+      const cJSON *scope = cJSON_GetObjectItemCaseSensitive(request, "scope");
+      int valid = cJSON_IsObject(request) && cJSON_GetArraySize(request) == 2 &&
+          cJSON_IsNumber(version) && version->valuedouble == 1 && cJSON_IsString(scope) &&
+          !strcmp(scope->valuestring, "listeners_minimal");
+      cJSON_Delete(request);
+      int authorized = 0;
+#ifdef __linux__
+      authorized = cfg && listener_summary_authorized(allowed,cfg->agent.endpoint_id);
+#endif
+      if (!authorized || !valid) {
+        s_exec_fail++;
+        audit_both(id,"GET_LISTENER_SUMMARY_V1: denied");
+        edr_command_emit_always_typed(id,"get_listener_summary_v1",sm,EdrCmdExecRejected,1,"manual_listener_not_authorized");
+        return;
+      }
+      char *summary = NULL;
+#ifdef __linux__
+      summary = listener_summary_collect();
+#endif
+      audit_both(id,summary ? "GET_LISTENER_SUMMARY_V1: collected" : "GET_LISTENER_SUMMARY_V1: failed");
+      if (summary) { s_handled++; s_exec_ok++; }
+      else s_exec_fail++;
+      edr_command_emit_always_typed(id,"get_listener_summary_v1",sm,
+          summary ? EdrCmdExecOk : EdrCmdExecFailed, summary ? 0 : 3,
+          summary ? summary : "listener_summary_collection_failed");
+      free(summary);
       return;
     }
     case EDR_COMMAND_KIND_ATTACK_SURFACE: {

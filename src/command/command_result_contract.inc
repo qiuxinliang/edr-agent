@@ -109,11 +109,11 @@ int edr_command_result_bind_contract(EdrCommandResultAuthorization *a,const uint
   if(!cJSON_IsObject(request)){cJSON_Delete(request);return -1;}
   const char *kind=!strcmp(a->command_type,"rtq_execute")?"rtq":
       !strcmp(a->command_type,ALERT_WINDOW_COMMAND)?ALERT_WINDOW_COMMAND:
-      !strcmp(a->command_type,"rtq_query")?"cached_rtq":
+      result_member(a->command_type,"rtq_query|rtr_list_connections")?"cached_rtq":
       !strcmp(a->command_type,"rtr_process_tree") && !strcmp(result_text(request,"view"),"parent_context")?"parent_context":
       !strcmp(a->command_type,"shell_open")?"shell_stream":
       !strcmp(a->command_type,"rtr_shell")?"shell_output":
-      result_member(a->command_type,"kill_process|isolate_host|restore_host|isolate_status|pmfe_scan|yara_scan|collect_forensic|forensic|deep_forensic|targeted_forensic|memory_dump|velo_query")?"typed":
+      result_member(a->command_type,"get_listener_summary_v1|list_modules|host_process_tree|rtr_file_stat|kill_process|isolate_host|restore_host|isolate_status|pmfe_scan|yara_scan|collect_forensic|forensic|deep_forensic|targeted_forensic|memory_dump|velo_query")?"typed":
       result_member(a->command_type,"noop|echo|telemetry_profile_update|put_file|forensic_cancel|rtr_rm_file|quarantine_file|unquarantine_file|shell_open|shell_input|shell_close|update_server_address|result_delivery_renewal|agent_update|agent_restart_service|agent_offboard|agent_uninstall")?"status":"unsupported";
   if(!strcmp(kind,"parent_context") && !result_integer(request,"max_bytes",512,EDR_COMMAND_STATE_DETAIL_CAP-1u,NULL)) {
     cJSON_Delete(request);return -1; /* Keep the finite status-only rejection grant above. */
@@ -138,7 +138,13 @@ int edr_command_result_bind_contract(EdrCommandResultAuthorization *a,const uint
       if(!v && old && !cJSON_AddStringToObject(request,aliases[i][0],old->valuestring)){cJSON_Delete(contract);cJSON_Delete(request);return -1;}
       cJSON_DeleteItemFromObjectCaseSensitive(request,aliases[i][1]);
     }
+    if(!strcmp(a->command_type,"rtr_list_connections") && !*result_text(request,"event_type")) {
+      if(!cJSON_AddStringToObject(request,"event_type","network")){cJSON_Delete(contract);cJSON_Delete(request);return -1;}
+    }
     double n;rows=50;has_type=result_cached_type(request,&event_type);
+    if(!strcmp(a->command_type,"rtr_list_connections") && (has_type!=1 || event_type!=EDR_EVENT_NET_CONNECT)) {
+      cJSON_Delete(contract);cJSON_Delete(request);return -1;
+    }
     if(has_type<0){cJSON_Delete(contract);cJSON_Delete(request);return -1;}
     if(cJSON_HasObjectItem(request,"limit")) {
       if(!result_integer(request,"limit",1,1000,&n)){cJSON_Delete(contract);cJSON_Delete(request);return -1;}rows=(unsigned)n;
@@ -159,8 +165,8 @@ int edr_command_result_bind_contract(EdrCommandResultAuthorization *a,const uint
   if(ok && !strcmp(kind,"typed")) {
     cJSON *scope=cJSON_CreateObject();
     ok=scope && result_copy_fields(scope,request,
-        "process_creation_filetime_100ns|region_base|target_path|target_type|artifact|preset|mode|source",
-        "pid|region_size|max_files|max_depth|max_file_mb", "run_yara|extract_region");
+        "scope|path|process_creation_filetime_100ns|region_base|target_path|target_type|artifact|preset|mode|source",
+        "schema_version|pid|max_modules|max_procs|region_size|max_files|max_depth|max_file_mb", "run_yara|extract_region");
     if(ok){cJSON_Delete(request);request=scope;}else cJSON_Delete(scope);
   }
   if(ok && strcmp(kind,"status") && strcmp(kind,"unsupported")) {
@@ -674,7 +680,7 @@ int edr_command_result_project_detail(const EdrCommandResultAuthorization *a,con
         strlen(wire)<=(size_t)max_bytes && window_wire_valid((const uint8_t *)wire,strlen(wire)))
       projected=result_alert_window(body,contract,a);
   }
-  else if(status==1 && !strcmp(type,"rtq_query") && !strcmp(kind,"cached_rtq"))projected=result_query(body,contract,a,1);
+  else if(status==1 && result_member(type,"rtq_query|rtr_list_connections") && !strcmp(type,a->command_type) && !strcmp(kind,"cached_rtq"))projected=result_query(body,contract,a,1);
   else if(status==1 && !strcmp(type,"rtr_process_tree") && !strcmp(kind,"parent_context"))projected=result_parent_context(body,contract,a);
   else if(!strcmp(type,a->command_type) && !strcmp(kind,"typed")) {
     int rc=result_typed(type,a->command_id,body,cJSON_GetObjectItemCaseSensitive(contract,"request"),status,exit_code,&projected);

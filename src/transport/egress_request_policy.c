@@ -309,6 +309,8 @@ static const HealthField health_fields[] = {
   B("sensor_health.etw_or_inotify_enabled"), B("sensor_health.powershell_visible"),
   B("sensor_health.amsi_visible"), B("sensor_health.security_audit_visible"),
   B("sensor_health.security_subscription_ready"),
+  B("sensor_health.auditd_enabled"), B("sensor_health.auditd_running"), N("sensor_health.auditd_events"),
+  B("sensor_health.ebpf_enabled"), B("sensor_health.ebpf_loaded"), N("sensor_health.ebpf_events"),
   /* Runtime commitments support diagnostic-lease acceptance without sending
    * rule selectors, paths, command lines or collected event detail. */
   B("sensor_health.sensor_interest.enabled"), B("sensor_health.sensor_interest.loaded"),
@@ -531,7 +533,7 @@ static int capability_field(const char *path, HealthType *type) {
     "rtq_registry", "rtq_eventlog", "yara_scan", "memory_dump", "targeted_forensic", "targeted_forensic_file",
     "targeted_forensic_process", "targeted_forensic_registry", "targeted_forensic_memory", "agent_update_v1",
     "endpoint_lifecycle_v1", "endpoint_uninstall_attestation_v1", "velociraptor_query", "result_delivery_renewal",
-    "parent_context_query_v1", EDR_ALERT_WINDOW_COMMAND};
+    "parent_context_query_v1", "listener_summary_v1", EDR_ALERT_WINDOW_COMMAND};
   const char *p = NULL;
   const char *prefix = "engine_health.capability_manifest.features.";
   const char *const *names = features;
@@ -551,7 +553,7 @@ static int capability_field(const char *path, HealthType *type) {
     for (size_t i = 0; i < sizeof(upgrade_fields) / sizeof(upgrade_fields[0]); ++i)
       if (!strcmp(dot, upgrade_fields[i].path)) { *type = upgrade_fields[i].type; return 1; }
   }
-  if (names == commands && (!strcmp(name, "parent_context_query_v1") || !strcmp(name, EDR_ALERT_WINDOW_COMMAND)) &&
+  if (names == commands && (!strcmp(name, "parent_context_query_v1") || !strcmp(name, "listener_summary_v1") || !strcmp(name, EDR_ALERT_WINDOW_COMMAND)) &&
       strcmp(dot, "code_supported") && strcmp(dot, "build_supported") &&
       strcmp(dot, "policy_enabled") && strcmp(dot, "runtime_status")) return 0;
   if (strcmp(dot, "code_supported") == 0 || strcmp(dot, "build_supported") == 0 ||

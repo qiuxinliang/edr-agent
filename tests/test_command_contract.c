@@ -232,6 +232,8 @@ int main(void) {
   require_true(edr_command_contract_signature_required("auto-local-1", "pmfe_scan"),
                "transport cannot bypass signature by spoofing auto command id");
   test_setenv("EDR_COMMAND_ALLOW_UNSIGNED", "1");
+  require_true(edr_command_contract_signature_required("listener", "get_listener_summary_v1"), "listener cannot bypass signature in unsigned mode");
+  require_true(edr_command_contract_signature_required("listener", "GET_LISTENER_SUMMARY_V1"), "listener alias cannot bypass signature");
   require_true(!edr_command_contract_signature_required("cmd-2", "ping"),
                "explicit legacy escape allows unsigned read-only command");
   require_true(edr_command_contract_signature_required("cmd-3", "kill_process"),

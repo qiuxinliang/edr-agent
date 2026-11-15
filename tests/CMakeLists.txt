@@ -2609,3 +2609,11 @@ endif()
 # Opt-in synthetic pipeline cost probe; no default CTest registration.
 include(${CMAKE_CURRENT_SOURCE_DIR}/pipeline_stop_diag/Target.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/pipeline_stop_diag/ServiceTarget.cmake)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(test_listener_summary_linux test_listener_summary_linux.c
+    ${CMAKE_SOURCE_DIR}/third_party/cjson/cJSON.c)
+  target_include_directories(test_listener_summary_linux PRIVATE ${CMAKE_SOURCE_DIR}/third_party/cjson)
+  edr_apply_test_warnings(test_listener_summary_linux)
+  add_test(NAME listener_summary_linux COMMAND test_listener_summary_linux)
+endif()

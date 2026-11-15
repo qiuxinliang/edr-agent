@@ -1732,6 +1732,17 @@ static int edr_agent_capability_manifest_json(const EdrAgent *agent,
                                             sizeof(response_command_capability)) < 0) {
     response_command_capability[0] = '\0';
   }
+#ifdef __linux__
+  const char *listener_endpoint = getenv("EDR_MANUAL_LISTENER_ENDPOINT_ID");
+  if (agent && listener_endpoint && *listener_endpoint &&
+      strcmp(agent->cfg.agent.endpoint_id,"auto") &&
+      !strcmp(listener_endpoint,agent->cfg.agent.endpoint_id) &&
+      access("/proc/net/tcp", R_OK) == 0 && access("/proc/net/tcp6", R_OK) == 0) {
+    size_t used = strlen(response_command_capability);
+    snprintf(response_command_capability + used,sizeof(response_command_capability)-used,
+      "\"listener_summary_v1\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":true,\"runtime_status\":\"idle\"},");
+  }
+#endif
   const char *lifecycle_enabled_env = getenv("EDR_LIFECYCLE_MAINTENANCE_ENABLED");
   int lifecycle_policy = windows_native && agent && agent->cfg.command.allow_lifecycle_maintenance;
   if (lifecycle_enabled_env && lifecycle_enabled_env[0] == '1') lifecycle_policy = windows_native;
@@ -2692,7 +2703,7 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
         "\"p0_offline_queue_capacity\":{\"delivery\":{\"selected\":%llu,\"sent\":%llu,\"acked\":%llu,\"requeued\":%llu,\"failed\":%llu,\"resource_deferred\":%llu,\"receipt_failures\":%llu}},"
         "\"sensor_health\":{\"etw_or_inotify_enabled\":%s,"
         "\"powershell_visible\":%s,\"amsi_visible\":%s,"
-        "\"security_audit_visible\":%s,\"collector_thread_id\":%u,"
+        "\"security_audit_visible\":%s,\"auditd_enabled\":%s,\"auditd_running\":%s,\"auditd_events\":%llu,\"ebpf_enabled\":%s,\"ebpf_loaded\":%s,\"ebpf_events\":%llu,\"collector_thread_id\":%u,"
         "\"etw_callbacks\":{\"total\":%llu,\"process\":%llu,\"file\":%llu,"
         "\"network\":%llu,\"registry\":%llu,\"prefilter_dropped\":%llu},"
         "%s"
@@ -2898,6 +2909,10 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
         (unsigned long long)queue_capacity_metrics.delivery_receipt_failures,
         ch.etw_or_inotify_enabled ? "true" : "false", ch.powershell_visible ? "true" : "false",
         ch.amsi_visible ? "true" : "false", ch.security_audit_visible ? "true" : "false",
+        ch.auditd_enabled ? "true" : "false", ch.auditd_running ? "true" : "false",
+        (unsigned long long)ch.auditd_events,
+        ch.ebpf_enabled ? "true" : "false", ch.ebpf_loaded ? "true" : "false",
+        (unsigned long long)ch.ebpf_events,
         ch.collector_thread_id,
         (unsigned long long)ch.etw_callbacks_total,
         (unsigned long long)ch.etw_callbacks_process,

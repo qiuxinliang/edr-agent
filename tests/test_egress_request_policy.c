@@ -709,7 +709,51 @@ static void test_storage_health_is_numeric_and_bounded(void) {
   free(bad); cJSON_Delete(o); free(projected);
 }
 
+static void test_linux_sensor_projection(void) {
+  const char *body = "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p\",\"engine_health\":{\"sensor_health\":{\"auditd_enabled\":true,\"auditd_running\":false,\"auditd_events\":7,\"ebpf_enabled\":true,\"ebpf_loaded\":false,\"ebpf_events\":0,\"ebpf_last_error\":\"private detail\"}}}";
+  char reason[128];
+  char *wire = edr_egress_health_project(body, reason, sizeof(reason));
+  assert(wire);
+  cJSON *out = cJSON_Parse(wire);
+  cJSON *sensor = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(out, "engine_health"), "sensor_health");
+  assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(sensor, "auditd_enabled")));
+  assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(sensor, "auditd_running")));
+  assert(cJSON_GetObjectItemCaseSensitive(sensor, "auditd_events")->valuedouble == 7);
+  assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(sensor, "ebpf_enabled")));
+  assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(sensor, "ebpf_loaded")));
+  assert(cJSON_GetObjectItemCaseSensitive(sensor, "ebpf_events")->valuedouble == 0);
+  assert(!cJSON_GetObjectItemCaseSensitive(sensor, "ebpf_last_error"));
+  check_health_routes(out, 1);
+  cJSON_Delete(out); free(wire);
+}
+static void test_listener_capability_projection(void) {
+  const char *cases[] = {
+    "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p\",\"engine_health\":{\"capability_manifest\":{\"commands\":{\"listener_summary_v1\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":true,\"runtime_status\":\"idle\",\"rules_ready\":true},\"unknown_command\":{\"code_supported\":true}}}}}",
+    "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p\",\"engine_health\":{\"reported_at_unix_ms\":1}}"
+  };
+  for (size_t i = 0; i < 2; ++i) {
+    char reason[128];
+    char *wire = edr_egress_health_project(cases[i], reason, sizeof(reason));
+    assert(wire);
+    assert(!strstr(wire, "unknown_command"));
+    assert(!strstr(wire, "rules_ready"));
+    cJSON *out = cJSON_Parse(wire);
+    if (i == 0) {
+      cJSON *commands = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(out, "engine_health"), "capability_manifest"), "commands");
+      cJSON *cap = cJSON_GetObjectItemCaseSensitive(commands, "listener_summary_v1");
+      assert(cJSON_GetArraySize(cap) == 4);
+      assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(cap, "code_supported")));
+      assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(cap, "build_supported")));
+      assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(cap, "policy_enabled")));
+      assert(!strcmp(cJSON_GetObjectItemCaseSensitive(cap, "runtime_status")->valuestring, "idle"));
+    } else assert(!strstr(wire, "listener_summary_v1"));
+    check_health_routes(out, 1);
+    cJSON_Delete(out); free(wire);
+  }
+}
 int main(void) {
+  test_listener_capability_projection();
+  test_linux_sensor_projection();
   test_complete_cache_accounting_projection();
   test_capacity_health_producer_and_projection();
   test_capacity_instance_health_projection();

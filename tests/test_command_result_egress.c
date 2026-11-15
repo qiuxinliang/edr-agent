@@ -77,6 +77,22 @@ static void typed_owner_case(const char *id,const char *type,const char *request
   free(record);free(body);
 }
 static void typed_owner_tests(void) {
+  const char *listener="{\"schemaVersion\":1,\"sampledAt\":\"2026-11-15T00:00:00Z\",\"listeners\":[{\"port\":38471,\"protocol\":\"tcp\",\"scope\":\"loopback\"}],\"truncated\":false}";
+  typed_owner_case("listener-ok","get_listener_summary_v1","{\"schema_version\":1,\"scope\":\"listeners_minimal\"}",listener,1);
+  typed_owner_case("listener-wrong-scope","get_listener_summary_v1","{\"schema_version\":1,\"scope\":\"all\"}",listener,0);
+  typed_owner_case("listener-no-scope","get_listener_summary_v1","{}",listener,0);
+  const char *snapshot="{\"count\":1,\"inline_count\":1,\"processes\":[{\"pid\":42,\"ppid\":1,\"name\":\"agent\",\"cmdline\":\"UNRELATED-TEXT\"}],\"artifact_path\":\"UNRELATED-TEXT\"}";
+  typed_owner_case("snapshot-ok","host_process_tree","{\"max_procs\":2}",snapshot,1);
+  typed_owner_case("snapshot-over-limit","host_process_tree","{\"max_procs\":0}",snapshot,0);
+  const char *modules="{\"pid\":42,\"count\":1,\"inline_count\":1,\"modules\":[{\"path\":\"/lib/libc.so\",\"base\":\"0x1234\",\"perms\":\"r-xp\",\"stdout\":\"UNRELATED-TEXT\"}]}";
+  typed_owner_case("modules-ok","list_modules","{\"pid\":42,\"max_modules\":2}",modules,1);
+  typed_owner_case("modules-wrong-pid","list_modules","{\"pid\":43}",modules,0);
+  typed_owner_case("connections-empty","rtr_list_connections","{\"event_type\":\"network\",\"limit\":50,\"time_window_s\":600}","{\"rows\":[],\"partial\":false}",1);
+  const char *stat_result="{\"path\":\"/tmp/proof\",\"size\":20,\"mtime\":1794706828,\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"stdout\":\"UNRELATED-TEXT\"}";
+  typed_owner_case("rtr-stat-ok","rtr_file_stat","{\"path\":\"/tmp/proof\"}",stat_result,1);
+  typed_owner_case("rtr-stat-wrong-path","rtr_file_stat","{\"path\":\"/tmp/other\"}",stat_result,0);
+  typed_owner_case("rtr-stat-no-scope","rtr_file_stat","{}",stat_result,0);
+  typed_owner_case("rtr-stat-bad-hash","rtr_file_stat","{\"path\":\"/tmp/proof\"}","{\"path\":\"/tmp/proof\",\"size\":20,\"mtime\":1,\"sha256\":\"bad\"}",0);
   const char *process="{\"schema\":\"edr.process_response.v1\",\"action\":\"kill_process\",\"pid\":42,\"process_creation_filetime_100ns\":\"133700001\",\"reason\":\"process_exit_verified\",\"enforcement_verified\":true,\"stdout\":\"UNRELATED-TEXT\"}";
   typed_owner_case("typed-kill","kill_process","{\"pid\":42,\"process_creation_filetime_100ns\":\"133700001\"}",process,1);
   typed_owner_case("typed-kill-wrong","kill_process","{\"pid\":42,\"process_creation_filetime_100ns\":\"133700002\"}",process,0);
