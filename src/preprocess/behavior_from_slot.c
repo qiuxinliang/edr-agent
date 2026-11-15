@@ -1281,6 +1281,7 @@ typedef struct {
   char creator_logon_id[64];
   char parent_img[EDR_BR_STR_LONG];
   char linux_parent_comm[16];
+  char linux_exe_basename[64];
   char parent_cmdline[EDR_BR_STR_CMDLINE];
   char cwd[EDR_BR_STR_LONG];
   char integrity[64];
@@ -1798,6 +1799,8 @@ static void apply_kv(Etw1Fields *f, const char *key, const char *val) {
   } else if (strcmp(key, "creator_logon_id") == 0) {
     (void)etw1_copy_text(f, f->creator_logon_id, sizeof(f->creator_logon_id), val,
                          EDR_ETW_TRUNC_CREATOR_LOGON_ID);
+  } else if (strcmp(key, "linux_exe_basename") == 0) {
+    (void)copy_text_exact(f->linux_exe_basename, sizeof(f->linux_exe_basename), val);
   } else if (strcmp(key, "parent_comm") == 0) {
     (void)copy_text_exact(f->linux_parent_comm, sizeof(f->linux_parent_comm), val);
   } else if (strcmp(key, "parent_img") == 0 || strcmp(key, "parent_path") == 0) {
@@ -2261,6 +2264,10 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
       (void)copy_record_source_text(r, r->exe_path, sizeof(r->exe_path), ef.img, "exe_path");
       (void)copy_record_source_text(r, r->process_name, sizeof(r->process_name),
                                     basename_c(ef.img), "process_name");
+    } else if (slot->type == EDR_EVENT_NET_CONNECT && !strcmp(ef.prov, "ebpf") &&
+               !ef.img[0] && ef.linux_exe_basename[0]) {
+      (void)copy_record_source_text(r, r->process_name, sizeof(r->process_name),
+                                    ef.linux_exe_basename, "process_name");
     }
     if (ef.image_raw[0]) {
       (void)copy_record_source_text(r, r->image_path_raw, sizeof(r->image_path_raw),
@@ -2616,6 +2623,15 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
     snprintf(r->process_generation_source, sizeof(r->process_generation_source), "linux_task_start_boottime");
     snprintf(r->parent_resolution_source, sizeof(r->parent_resolution_source), "live_parent_generation");
     edr_behavior_bind_parent_context(r);
+    if (slot->linux_process_chain_depth_present && slot->linux_process_chain_depth <= 128) {
+      r->process_chain_depth_observed = 1;
+      if (slot->linux_process_chain_depth_complete)
+        r->process_chain_depth = slot->linux_process_chain_depth;
+      else if (slot->linux_process_chain_depth == 128) {
+        r->process_chain_depth_lower_bound = slot->linux_process_chain_depth;
+        edr_behavior_mark_source_truncated(r, EDR_LINUX_DEPTH_LIMIT_MARKER);
+      }
+    }
   }
 #endif
   apply_mitre_hints(r);

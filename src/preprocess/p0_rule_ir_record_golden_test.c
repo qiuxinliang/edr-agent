@@ -276,6 +276,24 @@ int main(void) {
     fprintf(stderr, "[p0_ir_record] enriched chain must not be pressure-shed\n");
     return 1;
   }
+  br.process_chain_depth = 0u;
+  br.process_chain_depth_observed = 1;
+  br.process_chain_depth_lower_bound = 128u;
+  snprintf(br.process_generation_source, sizeof(br.process_generation_source), "linux_task_start_boottime");
+  if (!check_br("ANOM trusted lower bound", &br, i_anom, 1)) return 1;
+  br.process_chain_depth = 81u;
+  if (!check_br("ANOM ambiguous exact and lower bound", &br, i_anom, 0)) return 1;
+  br.process_chain_depth = 0u;
+  br.process_chain_depth_lower_bound = 80u;
+  if (!check_br("ANOM lower bound cannot prove gt80", &br, i_anom, 0)) return 1;
+  br.process_chain_depth_lower_bound = 129u;
+  if (!check_br("ANOM unsupported producer bound", &br, i_anom, 0)) return 1;
+  br.process_chain_depth_lower_bound = 128u;
+  br.process_chain_depth_observed = 0;
+  if (!check_br("ANOM unobserved lower bound", &br, i_anom, 0)) return 1;
+  br.process_chain_depth_observed = 1;
+  br.process_generation_source[0] = '\0';
+  if (!check_br("ANOM untrusted lower bound", &br, i_anom, 0)) return 1;
   edr_behavior_record_init(&br);
   br.type = EDR_EVENT_FILE_WRITE;
   snprintf(br.file_path, sizeof(br.file_path), "C:\\safe\\ordinary.txt");

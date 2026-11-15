@@ -92,6 +92,14 @@ int edr_p0_deferred_snapshot_encode_facts(const EdrBehaviorRecord *r,
       !r->event_id[0] || !r->endpoint_id[0] || !r->tenant_id[0] ||
       (facts && (!command_fact_matches(r, facts->subject, 0) ||
                  !command_fact_matches(r, facts->parent, 1)))) return 0;
+  int limit_marker = edr_has_omission_span(r->source_truncated_fields, EDR_LINUX_DEPTH_LIMIT_MARKER,
+                                            sizeof(EDR_LINUX_DEPTH_LIMIT_MARKER)-1);
+  if (limit_marker != (r->process_chain_depth_lower_bound != 0)) return 0;
+  if (limit_marker &&
+      (r->process_chain_depth_lower_bound != 128 || r->process_chain_depth ||
+       !r->process_chain_depth_observed || !edr_behavior_parent_context_bound(r) ||
+       strcmp(r->syscall_sensor, "ebpf") || strcmp(r->process_generation_source, "linux_task_start_boottime") ||
+       strcmp(r->parent_resolution_source, "live_parent_generation"))) return 0;
   /* Ordinary P0 records still use the original format, including across an
    * installer rollback. Only actual new syscall facts need schema 2. */
   schema = r->syscall_name[0] || r->syscall_sensor[0] || r->syscall_result ||
@@ -218,6 +226,22 @@ int edr_p0_deferred_snapshot_decode_facts(const char *json, size_t length,
   if (!rule_id[0] || !r->event_id[0] || !r->endpoint_id[0] || !r->tenant_id[0] ||
       r->mitre_ttp_count<0 || r->mitre_ttp_count>(int)EDR_BR_MAX_MITRE) goto done;
   if (schema->valueint == 4 && !parent_pid_state_valid(r)) goto done;
+  /* Restore the bounded walk from the same authenticated source snapshot,
+   * including both generations. Existing schemas and exact-depth values do
+   * not change. A marker alone cannot supply parent identity. */
+  if (edr_has_omission_span(r->source_truncated_fields, EDR_LINUX_DEPTH_LIMIT_MARKER, sizeof(EDR_LINUX_DEPTH_LIMIT_MARKER)-1)) {
+    if (schema->valueint < 3 || r->type != EDR_EVENT_PROCESS_CREATE || !r->pid ||
+        !edr_behavior_parent_pid_usable(r) || r->pid == r->ppid ||
+        r->process_chain_depth || !r->parent_process_start_key ||
+        r->parent_process_start_key >= r->process_start_key ||
+        !r->parent_process_creation_filetime_100ns ||
+        r->parent_process_creation_filetime_100ns > r->process_creation_filetime_100ns ||
+        strcmp(r->syscall_sensor, "ebpf") ||
+        strcmp(r->process_generation_source, "linux_task_start_boottime") ||
+        strcmp(r->parent_resolution_source, "live_parent_generation")) goto done;
+    r->process_chain_depth_observed = 1;
+    r->process_chain_depth_lower_bound = 128;
+  }
   if (schema->valueint >= 3) {
     const cJSON *values = cJSON_GetObjectItemCaseSensitive(root, "command_facts");
     const char *names[] = {"subject", "parent"};

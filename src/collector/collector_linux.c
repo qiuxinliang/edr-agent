@@ -327,6 +327,21 @@ static int ebpf_exec_args(const char *line, char *buf, size_t cap) {
   return audit_append_field(buf, cap, "cmd", (const char *)args);
 }
 
+/* Only the managed producer snapshots d_name on the connecting task's
+ * executable object. comm and argv[0] are independently mutable. */
+static int ebpf_network_actor(const char *line, char *out, size_t cap) {
+  if (!audit_field(line, "actor_len=")) return 1;
+  long len = audit_long_field(line, "actor_len=", -1);
+  unsigned char name[64];
+  if (len <= 0 || len >= (long)sizeof(name) ||
+      ebpf_bytes(line, "actor_hex=", name, sizeof(name)-1) != len ||
+      memchr(name, 0, len) || memchr(name, '/', len) ||
+      memchr(name, '\n', len) || memchr(name, '\r', len))
+    return audit_append_field(out, cap, "source_truncated_fields", "source.process_name");
+  name[len] = 0;
+  return audit_append_field(out, cap, "linux_exe_basename", (char *)name);
+}
+
 static int ebpf_socket(const char *line, char *buf, size_t cap) {
   if (!audit_field(line, "sockaddr_hex=")) return 1;
   struct sockaddr_storage storage = {0};
@@ -692,6 +707,18 @@ static void push_ebpf_trace_event(const char *line, int trusted_fifo) {
       slot.linux_child_start_ns = (uint64_t)child;
       slot.linux_parent_start_ns = (uint64_t)parent;
       slot.linux_boot_epoch_s = s_boot_epoch_s;
+      /* Missing fields are an old producer. Present-but-invalid fields are
+       * an unknown new snapshot and must not regain a cache-derived depth. */
+      slot.linux_process_chain_depth_present =
+          audit_field(line, "ancestry_depth=") != NULL ||
+          audit_field(line, "ancestry_complete=") != NULL;
+      long depth = audit_long_field(line, "ancestry_depth=", -1);
+      long complete = audit_long_field(line, "ancestry_complete=", -1);
+      if (depth >= 0 && depth <= 128 && (complete == 0 || complete == 1)) {
+        slot.linux_process_chain_depth = (uint16_t)depth;
+        slot.linux_process_chain_depth_complete = (uint8_t)complete;
+        slot.linux_process_chain_depth_present = 1;
+      }
     }
   }
   int n = snprintf((char *)slot.data, EDR_MAX_EVENT_PAYLOAD,
@@ -704,6 +731,8 @@ static void push_ebpf_trace_event(const char *line, int trusted_fifo) {
        (!audit_copy_optional(line, "ppid=", "ppid", (char *)slot.data, sizeof(slot.data)) ||
         !ebpf_copy_text(line, "parent_hex=", "parent=", "parent_comm", (char *)slot.data, sizeof(slot.data)) ||
         !ebpf_exec_args(line, (char *)slot.data, sizeof(slot.data)))) ||
+      (type == EDR_EVENT_NET_CONNECT && trusted_fifo &&
+       !ebpf_network_actor(line, (char *)slot.data, sizeof(slot.data))) ||
       (type == EDR_EVENT_NET_CONNECT && !ebpf_socket(line, (char *)slot.data, sizeof(slot.data))) ||
       !ebpf_copy_text(line, "comm_hex=", "comm=", "process", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
       !ebpf_copy_text(line, "exe_hex=", "exe=", "img", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||

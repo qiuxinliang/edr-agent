@@ -97,28 +97,13 @@ static size_t bounded_cstr_len(const char *src, size_t cap);
  * omissions retain their historic unqualified names.  Do not silently retain
  * a prefix when the list itself fills: the explicit marker is evidence that
  * the named set is incomplete. */
-static int comma_list_has_exact_span(const char *list, const char *item,
-                                     size_t item_len) {
-  const char *start;
-  if (!list || !item || item_len == 0u) return 0;
-  start = list;
-  while (*start) {
-    const char *end = strchr(start, ',');
-    size_t len = end ? (size_t)(end - start) : strlen(start);
-    if (len == item_len && memcmp(start, item, len) == 0) return 1;
-    if (!end) break;
-    start = end + 1u;
-  }
-  return 0;
-}
-
 static void comma_list_mark_overflow(char *dst, size_t cap, const char *marker) {
   size_t used;
   size_t marker_len;
   if (!dst || cap == 0u || !marker || !marker[0]) return;
   used = bounded_cstr_len(dst, cap);
   marker_len = strlen(marker);
-  if (used < cap && comma_list_has_exact_span(dst, marker, marker_len)) return;
+  if (used < cap && edr_has_omission_span(dst, marker, marker_len)) return;
   if (marker_len >= cap) {
     dst[0] = '\0';
     return;
@@ -140,7 +125,7 @@ static int comma_list_append_unique_span(char *dst, size_t cap, const char *item
     comma_list_mark_overflow(dst, cap, overflow_marker);
     return 0;
   }
-  if (comma_list_has_exact_span(dst, item, item_len)) return 1;
+  if (edr_has_omission_span(dst, item, item_len)) return 1;
   if (used + (used ? 1u : 0u) + item_len >= cap) {
     comma_list_mark_overflow(dst, cap, overflow_marker);
     return 0;

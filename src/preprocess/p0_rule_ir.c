@@ -1465,7 +1465,12 @@ static int one_rule_match_process(
   ascii_lower_truncate(prlow, sizeof(prlow), par);
 
   if (r->chain_gt > 0) {
-    if (pchain == 0 || pchain <= r->chain_gt) {
+    if (br && br->process_chain_depth && br->process_chain_depth_lower_bound) return 0;
+    if ((pchain == 0 || pchain <= r->chain_gt) &&
+        (!br || !br->process_chain_depth_observed || br->process_chain_depth != 0u ||
+         br->process_chain_depth_lower_bound != 128u ||
+         strcmp(br->process_generation_source, "linux_task_start_boottime") != 0 ||
+         br->process_chain_depth_lower_bound <= (uint32_t)r->chain_gt)) {
       return 0;
     }
   }
@@ -2004,7 +2009,7 @@ static int p0_condition_keys_supported(const char *event_type, const cJSON *cond
 
 static int p0_ir_known_source_marker(const char *field, size_t length) {
   static const char *const known[] = {
-      "source.cmdline", "source.cmdline_quality_unknown", "source.command_line_origin",
+      EDR_LINUX_DEPTH_LIMIT_MARKER, "source.cmdline", "source.cmdline_quality_unknown", "source.command_line_origin",
       "source.creator_domain",
       "source.creator_logon_id", "source.creator_sid", "source.creator_username",
       "source.current_directory",

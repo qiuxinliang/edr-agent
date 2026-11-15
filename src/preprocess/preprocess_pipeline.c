@@ -1150,7 +1150,11 @@ static void enrich_process_integrity_context(EdrBehaviorRecord *br) {
         0u, &chain_depth, &provenance);
     if (provenance & EDR_PTC_RECORD_TRUNC_GRANDPARENT_PATH)
       edr_behavior_mark_source_truncated(br, "source.grandparent_path");
-    if (chain_depth > 0u) {
+    if (chain_depth > 0u
+#ifdef __linux__
+        && !br->process_chain_depth_observed
+#endif
+       ) {
       br->process_chain_depth = chain_depth;
     }
   }

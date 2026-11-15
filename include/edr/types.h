@@ -99,6 +99,9 @@ typedef struct {
   /* One sched_process_exec observation of both group leaders, carried outside
    * the text payload. start_boottime is nanoseconds since this kernel boot. */
   uint64_t linux_child_start_ns, linux_parent_start_ns, linux_boot_epoch_s;
+  uint16_t linux_process_chain_depth;
+  uint8_t linux_process_chain_depth_complete;
+  uint8_t linux_process_chain_depth_present;
 #endif
   EdrEventType type;
   uint8_t priority;

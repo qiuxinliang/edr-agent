@@ -118,6 +118,25 @@ static void check_linux_chain(void) {
   edr_behavior_from_slot(&captured, &r);
   assert(!strcmp(r.net_dst, "::1") && r.net_dport == 443 && r.syscall_success_known && !r.syscall_success);
 
+  push_ebpf_trace_event("edr syscall=connect pid=42 exit=0 actor_len=6 actor_hex=\"63 68 69 73 65 6c\" comm=worker sockaddr_hex=\"020004387f0000010000000000000000\"", 1);
+  edr_behavior_from_slot(&captured, &r);
+  assert(!strcmp(r.process_name,"chisel") && !r.exe_path[0]);
+  push_ebpf_trace_event("edr syscall=connect pid=42 exit=0 comm_hex=\"63 68 69 73 65 6c 00\" exe=\"/bin/maint\"", 1);
+  edr_behavior_from_slot(&captured, &r);
+  assert(!strcmp(r.process_name,"maint") && !strcmp(r.exe_path,"/bin/maint"));
+  push_ebpf_trace_event("edr syscall=connect pid=42 comm=\"123456789012345\"", 1);
+  edr_behavior_from_slot(&captured, &r);
+  assert(!r.process_name[0]); /* The old probe supplied only a thread name. */
+  push_ebpf_trace_event("edr syscall=connect pid=42 actor_len=128 actor_hex=\"6368\"", 1);
+  edr_behavior_from_slot(&captured, &r);
+  assert(!r.process_name[0] && edr_behavior_source_field_truncated(&r, "source.process_name"));
+  push_ebpf_trace_event("edr syscall=connect pid=42 actor_len=2 actor_hex=\"6e63\"", 0);
+  edr_behavior_from_slot(&captured, &r);
+  assert(!r.process_name[0]);
+  EdrEventSlot other={0};other.type=EDR_EVENT_NET_CONNECT;
+  snprintf((char*)other.data,sizeof(other.data),"ETW1\nprov=auditd\nsensor=auditd\nprocess=chisel\npid=42\n");
+  other.size=(uint32_t)strlen((char*)other.data);
+  edr_behavior_from_slot(&other,&r);assert(!r.process_name[0] && !r.exe_path[0]);
   auparse_state_t *au = auparse_init(AUSOURCE_FEED, NULL);
   assert(au);
   auparse_set_escape_mode(au, AUPARSE_ESC_RAW);
@@ -240,6 +259,109 @@ static void check_audit_rotation(void) {
   assert(unlink(path)==0 && unlink(oldpath)==0);
 }
 
+/* The shipped sources do not share an exec-occurrence identity. Audit serial
+ * is audit-only; task start is unchanged by same-PID re-exec. Keep each source
+ * observation rather than guessing equivalence from PID, argv or timestamps. */
+static void audit_exec_observation(unsigned serial) {
+  auparse_state_t *au = auparse_init(AUSOURCE_FEED, NULL);
+  assert(au);
+  auparse_add_callback(au, audit_event_ready, NULL, NULL);
+  char event[768];
+  int n = snprintf(event, sizeof(event),
+      "type=SYSCALL msg=audit(1700000000.001:%u): arch=c000003e syscall=59 success=yes exit=0 ppid=170 pid=171 comm=\"nmap\" exe=\"/sim/nmap\"\n"
+      "type=EXECVE msg=audit(1700000000.001:%u): argc=1 a0=\"nmap\"\n"
+      "type=EOE msg=audit(1700000000.001:%u):\n", serial, serial, serial);
+  assert(n > 0 && (size_t)n < sizeof(event));
+  assert(auparse_feed(au, event, (size_t)n) == 0);
+  auparse_flush_feed(au);
+  auparse_destroy(au);
+}
+
+static void check_independent_exec_sources(void) {
+  const char *trace = "edr syscall=execve success=yes pid=171 ppid=170 start_ns=2500000 parent_start_ns=10000 exe_hex=\"2f73696d2f6e6d617000\" argv_len=5 argv_hex=\"6e6d617000\"";
+  EdrCollectorHealth saved = s_health;
+  unsigned before = captured_count;
+  s_health.ebpf_loaded = 1;
+  audit_exec_observation(100);
+  assert(captured_count == before + 1);
+  assert(strstr((char *)captured.data, "sensor=auditd"));
+  push_ebpf_trace_event(trace, 0);
+  assert(captured_count == before + 2);
+  assert(strstr((char *)captured.data, "sensor=ebpf"));
+  /* Legitimate re-exec: same PID, same argv, even same audit millisecond. */
+  audit_exec_observation(101);
+  push_ebpf_trace_event(trace, 0);
+  assert(captured_count == before + 4);
+  /* Neither source's availability may suppress the independent fallback. */
+  s_health.ebpf_loaded = 0;
+  audit_exec_observation(102);
+  assert(captured_count == before + 5);
+  s_health.auditd_running = 0;
+  push_ebpf_trace_event(trace, 0);
+  assert(captured_count == before + 6);
+  s_health = saved;
+}
+
+/* Only a trusted same-exec snapshot can supply exact depth or a lower bound. */
+static void test_exec_depth(void) {
+  struct EdrEventBus bus;
+  EdrEventBus *saved_bus = s_bus;
+  uint64_t saved_boot_epoch = s_boot_epoch_s;
+  s_bus = &bus;
+  s_boot_epoch_s = edr_realtime_ns() / UINT64_C(1000000000) - 10u;
+  const struct {
+    int depth;
+    int complete;
+    int trusted;
+    uint32_t expected_depth;
+    uint32_t expected_lower_bound;
+  } cases[] = {
+      {80, 1, 1, 80, 0}, {81, 1, 1, 81, 0},
+      {128, 1, 1, 128, 0}, {3, 1, 1, 3, 0},
+      {128, 0, 1, 0, 128}, {129, 1, 1, 0, 0},
+      {-1, 1, 1, 0, 0}, {81, 0, 1, 0, 0}, {81, 2, 1, 0, 0},
+      {81, 1, 0, 0, 0},
+  };
+  for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    char line[512];
+    snprintf(line, sizeof(line),
+        "edr syscall=execve pid=42 ppid=41 start_ns=2500000 parent_start_ns=10000 "
+        "parent_hex=\"6e67696e7800\" ancestry_depth=%d ancestry_complete=%d",
+        cases[i].depth, cases[i].complete);
+    push_ebpf_trace_event(line, cases[i].trusted);
+    EdrBehaviorRecord record;
+    edr_behavior_from_slot(&captured, &record);
+    assert(record.process_chain_depth == cases[i].expected_depth);
+    assert(record.process_chain_depth_lower_bound == cases[i].expected_lower_bound);
+    assert(record.process_chain_depth_observed == (uint8_t)(cases[i].trusted != 0));
+    if (cases[i].expected_lower_bound) {
+      assert(record.process_chain_depth_observed);
+      assert(edr_behavior_source_field_truncated(&record, EDR_LINUX_DEPTH_LIMIT_MARKER));
+    }
+  }
+  /* An old producer has generation keys but no ancestry snapshot. Keep its
+   * original cache fallback eligible, rather than treating it as a failed walk. */
+  push_ebpf_trace_event(
+      "edr syscall=execve pid=42 ppid=41 start_ns=2500000 parent_start_ns=10000", 1);
+  EdrBehaviorRecord record;
+  edr_behavior_from_slot(&captured, &record);
+  assert(record.process_chain_depth == 0);
+  assert(!record.process_chain_depth_observed);
+  const char *invalid[] = {
+      "edr syscall=execve pid=42 ppid=42 start_ns=2500000 parent_start_ns=10000 ancestry_depth=81 ancestry_complete=1",
+      "edr syscall=execve pid=42 ppid=41 start_ns=2500000 parent_start_ns=3500000 ancestry_depth=81 ancestry_complete=1",
+      "edr syscall=execve pid=42 ppid=41 start_ns=999999999999999999 parent_start_ns=10000 ancestry_depth=81 ancestry_complete=1",
+  };
+  for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+    push_ebpf_trace_event(invalid[i], 1);
+    edr_behavior_from_slot(&captured, &record);
+    assert(record.process_chain_depth == 0);
+    assert(record.process_chain_depth_lower_bound == 0);
+  }
+  s_bus = saved_bus;
+  s_boot_epoch_s = saved_boot_epoch;
+}
+
 int main(void) {
 
   EdrCollectorHealth reported;
@@ -289,7 +411,9 @@ int main(void) {
   assert(object.type == EDR_EVENT_FILE_WRITE && !object.pid);
   assert(!object.process_name[0] && !object.exe_path[0]);
   assert(!strcmp(object.file_path, "/var/www/html/coverage.php"));
+  check_independent_exec_sources();
   check_linux_chain();
+  test_exec_depth();
   puts("linux_syscall_evidence ok");
   return 0;
 }

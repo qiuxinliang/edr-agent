@@ -695,6 +695,13 @@ static int parent_pid_fields_valid(const edr_v1_BehaviorEvent *ev) {
   if (ev->evidence_projection_version == EDR_EVIDENCE_PROJECTION_LEGACY_VERSION)
     return !ev->has_parent_pid_state;
   if (!ev->has_parent_pid_state) return 0;
+  if (edr_has_omission_span(ev->truncated_fields, EDR_LINUX_DEPTH_LIMIT_MARKER,
+                            sizeof(EDR_LINUX_DEPTH_LIMIT_MARKER)-1) &&
+      (ev->process_chain_depth || ev->type != EDR_EVENT_PROCESS_CREATE ||
+       ev->parent_pid_state != EDR_PARENT_PID_KNOWN || !ev->pid || ev->pid == ev->ppid ||
+       !ev->process_start_key || !ev->process_creation_filetime_100ns ||
+       strcmp(ev->process_generation_source, "linux_task_start_boottime") ||
+       strcmp(ev->parent_resolution_source, "live_parent_generation"))) return 0;
   /* A purpose authorizes available evidence; it is not a detection predicate.
    * An unavailable/conflicting edge may carry diagnostics, never borrowed
    * parent text or ancestry. This v3 check does not alter frozen v2 fields. */
@@ -732,7 +739,12 @@ static void project_evidence_fields(edr_v1_BehaviorEvent *ev) {
     memcpy(ev->identity_quality,identity_quality,sizeof(identity_quality));
   }
   if (!(mask & EDR_EVIDENCE_COMMAND)) ev->cmdline[0]=0;
-  if (!(mask & EDR_EVIDENCE_CHAIN_DEPTH)) ev->process_chain_depth=0;
+  if (!(mask & EDR_EVIDENCE_CHAIN_DEPTH)) {
+    ev->process_chain_depth=0;
+    if (edr_remove_omission(ev->truncated_fields, EDR_LINUX_DEPTH_LIMIT_MARKER) &&
+        !ev->truncated_fields[0] && !strcmp(ev->source_completeness, "TRUNCATED"))
+      strcpy(ev->source_completeness, "COALESCED");
+  }
   ev->parent_name[0]=ev->parent_path[0]=0;
   edr_v1_ProcessContext *c=&ev->process_context;
   ev->has_process_context=true; /* Authoritative even when intentionally empty. */

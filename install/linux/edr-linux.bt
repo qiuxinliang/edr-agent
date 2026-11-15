@@ -4,14 +4,31 @@ tracepoint:sched:sched_process_exec
 {
   $t = (struct task_struct *)curtask;
   $parent = $t->real_parent->group_leader;
+  // comm is settable by the parent. Use the executable dentry of the same
+  // parent whose PID and generation are recorded below. An overlong basename
+  // is unknown; a truncated prefix could otherwise impersonate a Web server.
+  $parent_dentry = $parent->mm->exe_file->f_path.dentry;
+  $parent_addr = $parent_dentry->d_name.len < 16 ? (uint64)$parent_dentry->d_name.name : 0;
+  // Numeric ancestry at the same trusted exec tracepoint. Bound work and
+  // expose completeness; no live /proc or parent-image inference is involved.
+  $ancestor = $t->group_leader;
+  $depth = 0;
+  while ($depth < 128 && $ancestor->tgid > 1) {
+    $next = $ancestor->real_parent->group_leader;
+    if ($next == $ancestor || $next->tgid == 0 ||
+        $next->start_boottime >= $ancestor->start_boottime) { break; }
+    $depth++;
+    $ancestor = $next;
+  }
+  $depth_complete = $ancestor->tgid == 1;
   $n = $t->mm->arg_end - $t->mm->arg_start;
   // Keep the bpftrace stack bounded. The consumer checks argv_len and the
   // trailing NUL before using the two chunks as a complete command.
   $first = $n > 64 ? 64 : $n;
   $second = $n > 128 ? 64 : ($n > 64 ? $n - 64 : 0);
-  printf("edr syscall=execve success=yes pid=%d ppid=%d start_ns=%llu parent_start_ns=%llu parent_hex=\"%rh\" exe_hex=\"%rh\" argv_len=%lu argv_hex=\"%rh%rh\"\n",
-         pid, $parent->tgid, $t->group_leader->start_boottime, $parent->start_boottime,
-         buf($parent->comm, 16),
+  printf("edr syscall=execve success=yes pid=%d ppid=%d start_ns=%llu parent_start_ns=%llu ancestry_depth=%u ancestry_complete=%u parent_hex=\"%rh\" exe_hex=\"%rh\" argv_len=%lu argv_hex=\"%rh%rh\"\n",
+         pid, $parent->tgid, $t->group_leader->start_boottime, $parent->start_boottime, $depth, $depth_complete,
+         buf(str($parent_addr, 16), 16),
          buf(str(args->filename, 64), 64), $n, buf(uptr($t->mm->arg_start), $first),
          buf(uptr($t->mm->arg_start + 64), $second));
 }
@@ -30,8 +47,11 @@ tracepoint:syscalls:sys_enter_connect
 tracepoint:syscalls:sys_exit_connect
 /@connect_seen[tid]/
 {
-  printf("edr syscall=connect pid=%d exit=%ld comm_hex=\"%rh\" sockaddr_hex=\"%rh\"\n",
-         pid, args->ret, buf(((struct task_struct *)curtask)->comm, 16), @connect_addr[tid]);
+  // A thread may rename its comm. Snapshot the executable object's basename.
+  $name = ((struct task_struct *)curtask)->mm->exe_file->f_path.dentry->d_name;
+  $count = $name.len < 64 ? $name.len : 0;
+  printf("edr syscall=connect pid=%d exit=%ld actor_len=%u actor_hex=\"%rh\" sockaddr_hex=\"%rh\"\n",
+         pid, args->ret, $name.len, buf($name.name, $count), @connect_addr[tid]);
   delete(@connect_addr[tid]);
   delete(@connect_seen[tid]);
 }
