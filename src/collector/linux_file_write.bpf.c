@@ -90,6 +90,7 @@ struct list_head {
 } CORE;
 struct mount {
   struct vfsmount mnt;
+  struct mount *mnt_parent;
   struct dentry *mnt_mountpoint;
   struct list_head mnt_mounts;
   struct list_head mnt_child;
@@ -248,6 +249,73 @@ static __always_inline int bound(struct task_struct *t, struct control *c) {
  * real mount_lock sequence sampled before/after construction and write.
  * This lookup runs only after the full path has matched a configured scope.
  */
+/* Accept only a single direct switch_root attachment below the hidden
+ * namespace root. The selected visible root remains the PID1-bound task root;
+ * namespace membership alone never authenticates an arbitrary descendant.
+ * Caller brackets this bounded traversal with the real mount_lock sequence.
+ */
+static __always_inline int direct_switch_root(struct mount *root,
+                                             struct mount *ns_root,
+                                             struct mnt_namespace *ns) {
+  struct mount *parent = NULL;
+  struct mnt_namespace *owner = NULL;
+  struct dentry *point = NULL;
+  struct dentry *parent_root = NULL;
+  if (!ns_root || BPF_CORE_READ_INTO(&parent, root, mnt_parent) ||
+      parent != ns_root ||
+      BPF_CORE_READ_INTO(&owner, ns_root, mnt_ns) || owner != ns ||
+      BPF_CORE_READ_INTO(&parent, ns_root, mnt_parent) || parent != ns_root ||
+      BPF_CORE_READ_INTO(&point, root, mnt_mountpoint) || !point ||
+      BPF_CORE_READ_INTO(&parent_root, ns_root, mnt.mnt_root) ||
+      point != parent_root) {
+    count(ROOT_QUERY_FAILED);
+    return 0;
+  }
+  struct list_head *head = __builtin_preserve_access_index(&ns_root->mnt_mounts);
+  struct list_head *node = NULL;
+  if (BPF_CORE_READ_INTO(&node, ns_root, mnt_mounts.next) || !node) {
+    count(ROOT_QUERY_FAILED);
+    return 0;
+  }
+  __u32 found = 0;
+  for (__u64 i = 0; i < 128; i++) {
+    asm volatile("" : "+r"(i));
+    if (node == head) {
+      if (found == 1)
+        return 1;
+      count(ROOT_QUERY_FAILED);
+      return 0;
+    }
+    struct mount *child = (void *)((char *)node - __builtin_preserve_field_info(
+        ((struct mount *)0)->mnt_child, BPF_FIELD_BYTE_OFFSET));
+    struct dentry *child_point = NULL;
+    struct mnt_namespace *child_owner = NULL;
+    struct mount *child_parent = NULL;
+    if (BPF_CORE_READ_INTO(&child_point, child, mnt_mountpoint) || !child_point ||
+        BPF_CORE_READ_INTO(&child_owner, child, mnt_ns) || child_owner != ns ||
+        BPF_CORE_READ_INTO(&child_parent, child, mnt_parent) ||
+        child_parent != ns_root) {
+      count(ROOT_QUERY_FAILED);
+      return 0;
+    }
+    if (child_point == point) {
+      if (child != root || found) {
+        count(ROOT_COVERED);
+        return 0;
+      }
+      found = 1;
+    }
+    if (BPF_CORE_READ_INTO(&node, node, next) || !node) {
+      count(ROOT_QUERY_FAILED);
+      return 0;
+    }
+  }
+  if (node == head && found == 1)
+    return 1;
+  count(ROOT_QUERY_LIMIT);
+  return 0;
+}
+
 static __always_inline int root_uncovered(struct pending *p) {
   struct dentry *d = (void *)p->root_dentry;
   __u32 flags;
@@ -255,8 +323,6 @@ static __always_inline int root_uncovered(struct pending *p) {
     count(ROOT_QUERY_FAILED);
     return 0;
   }
-  if (!(flags & 0x00010000))
-    return 1;
   struct vfsmount *vf = (void *)p->root_mnt;
   struct mount *root = (void *)((char *)vf - __builtin_preserve_field_info(
                                                  ((struct mount *)0)->mnt,
@@ -265,12 +331,16 @@ static __always_inline int root_uncovered(struct pending *p) {
   struct mount *ns_root = NULL;
   struct mnt_namespace *owner = NULL;
   struct dentry *mount_root = NULL;
-  if (BPF_CORE_READ_INTO(&ns_root, ns, root) || ns_root != root ||
+  if (BPF_CORE_READ_INTO(&ns_root, ns, root) || !ns_root ||
       BPF_CORE_READ_INTO(&owner, root, mnt_ns) || owner != ns ||
       BPF_CORE_READ_INTO(&mount_root, vf, mnt_root) || mount_root != d) {
     count(ROOT_QUERY_FAILED);
     return 0;
   }
+  if (ns_root != root && !direct_switch_root(root, ns_root, ns))
+    return 0;
+  if (!(flags & 0x00010000))
+    return 1;
   struct list_head *head = __builtin_preserve_access_index(&root->mnt_mounts);
   struct list_head *node = NULL;
   if (BPF_CORE_READ_INTO(&node, root, mnt_mounts.next) || !node) {
