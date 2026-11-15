@@ -723,6 +723,17 @@ else()
 endif()
 
 add_executable(edr_agent ${EDR_AGENT_SOURCES})
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set_property(TARGET edr_agent APPEND PROPERTY LINK_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/scripts/linux_isolate_host.sh"
+    "${CMAKE_CURRENT_SOURCE_DIR}/scripts/linux_isolate_iptables.sh")
+  add_custom_command(TARGET edr_agent POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      "${CMAKE_CURRENT_SOURCE_DIR}/scripts/linux_isolate_host.sh"
+      "${CMAKE_CURRENT_SOURCE_DIR}/scripts/linux_isolate_iptables.sh"
+      "$<TARGET_FILE_DIR:edr_agent>"
+    VERBATIM)
+endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EDR_WITH_LINUX_COLLECTOR)
   target_include_directories(edr_agent PRIVATE ${EDR_AUPARSE_INCLUDE})
   target_link_libraries(edr_agent PRIVATE ${EDR_AUPARSE_ARCHIVE} ${EDR_AUDIT_ARCHIVE} ${EDR_CAPNG_ARCHIVE})

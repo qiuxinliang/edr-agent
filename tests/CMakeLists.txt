@@ -16,6 +16,15 @@ endif()
 add_test(NAME edr_agent_help COMMAND edr_agent --help)
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
+if(UNIX)
+  add_test(NAME linux_isolation_nft_recovery_adapter
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_linux_isolation_recovery.py)
+  add_test(NAME linux_isolation_iptables_recovery_adapter
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_linux_isolation_iptables.py)
+  set_tests_properties(linux_isolation_nft_recovery_adapter linux_isolation_iptables_recovery_adapter
+    PROPERTIES TIMEOUT 30)
+endif()
+
 add_test(NAME evidence_storage_inventory
   COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_evidence_storage_inventory.py)
 set_tests_properties(evidence_storage_inventory PROPERTIES TIMEOUT 30)

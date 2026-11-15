@@ -71,6 +71,7 @@ static pthread_t s_audit_thread;
 static int s_audit_thread_valid;
 static FILE *s_audit_fp;
 static char s_audit_path[PATH_MAX];
+static int open_sensor_source(const char *path, int allow_fifo, int *is_fifo);
 static pthread_t s_ebpf_thread;
 static int s_ebpf_thread_valid;
 static FILE *s_ebpf_fp;
@@ -621,6 +622,7 @@ static void push_audit_event(const char *line, auparse_state_t *event) {
   }
   slot.size = (uint32_t)strlen((char *)slot.data);
   s_health.auditd_events++;
+  s_health.auditd_last_error[0] = 0;
   s_health.security_audit_visible = 1;
   if (m->event_type == EDR_EVENT_PROCESS_CREATE) {
     s_health.powershell_visible |= (strstr(comm, "powershell") || strstr(exe, "powershell") ||
@@ -857,6 +859,44 @@ static void audit_event_ready(auparse_state_t *au, auparse_cb_event_t kind, void
   } while (auparse_next_record(au) > 0);
 }
 
+/* Called only after the old stream reached EOF. Opening through the same
+ * trust boundary preserves ownership, mode and no-symlink requirements. */
+static int audit_refresh_source(auparse_state_t *au) {
+  struct stat old, next;
+  if (fstat(fileno(s_audit_fp), &old) != 0) return -1;
+  int fd = open_sensor_source(s_audit_path, 0, NULL);
+  if (fd < 0) {
+    snprintf(s_health.auditd_last_error, sizeof(s_health.auditd_last_error), "source_reopen_failed:%s", strerror(errno));
+    s_health.security_audit_visible = 0;
+    return 0;
+  }
+  if (fstat(fd, &next) != 0) { close(fd); return -1; }
+  if (old.st_dev == next.st_dev && old.st_ino == next.st_ino) {
+    close(fd);
+    off_t position = ftello(s_audit_fp);
+    if (position >= 0 && old.st_size < position) {
+      if (auparse_flush_feed(au) != 0 || fseeko(s_audit_fp, 0, SEEK_SET) != 0) return -1;
+      snprintf(s_health.auditd_last_error, sizeof(s_health.auditd_last_error), "source_truncated_restarted");
+      s_health.security_audit_visible = 0;
+      return 1;
+    }
+    return 0;
+  }
+  /* Recheck the old inode after acquiring the new trusted descriptor. Do not
+   * leave bytes already appended to the old stream unread. */
+  off_t position = ftello(s_audit_fp);
+  if (position < 0 || fstat(fileno(s_audit_fp), &old) != 0) { close(fd); return -1; }
+  if (old.st_size > position) { close(fd); return 1; }
+  FILE *replacement = fdopen(fd, "r");
+  if (!replacement) { close(fd); return -1; }
+  /* Preserve pending records: one kernel audit event can span both files. */
+  fclose(s_audit_fp);
+  s_audit_fp = replacement; /* starts at byte zero, including pre-open records */
+  s_health.security_audit_visible = 0;
+  snprintf(s_health.auditd_last_error, sizeof(s_health.auditd_last_error), "source_rotated_awaiting_event");
+  return 1;
+}
+
 static void *audit_thread_main(void *arg) {
   auparse_state_t *au = arg;
   char data[8192];
@@ -873,12 +913,19 @@ static void *audit_thread_main(void *arg) {
     if (feof(s_audit_fp)) {
       auparse_feed_age_events(au);
       clearerr(s_audit_fp);
+      int refresh = audit_refresh_source(au);
+      if (refresh < 0) {
+        snprintf(s_health.auditd_last_error, sizeof(s_health.auditd_last_error), "source_refresh_failed:%s", strerror(errno));
+        break;
+      }
+      if (refresh > 0) continue;
       usleep(250000);
     }
   }
   if (auparse_flush_feed(au) != 0) s_health.collector_dropped++;
   auparse_destroy(au);
   s_health.auditd_running = 0;
+  s_health.security_audit_visible = 0;
   return NULL;
 }
 
@@ -1161,6 +1208,11 @@ EdrError edr_collector_start(EdrEventBus *bus, const EdrConfig *cfg) {
     }
   }
 
+  if (!s_audit_thread_valid && !s_ebpf_thread_valid) {
+    fprintf(stderr, "[collector_linux] coverage=object_only source=inotify writer_identity=unavailable process_events=unavailable network_events=unavailable; trusted audit or eBPF source required\n");
+  } else {
+    fprintf(stderr, "[collector_linux] attribution_source_threads audit=%d ebpf=%d; readiness requires actual source events, not thread startup\n", s_audit_thread_valid, s_ebpf_thread_valid);
+  }
   s_started = 1;
   return EDR_OK;
 }
@@ -1233,6 +1285,13 @@ int edr_collector_get_health(EdrCollectorHealth *out_health) {
     return -1;
   }
   *out_health = s_health;
+  /* A configured collector is not a live collector after stop/failure. */
+  out_health->etw_or_inotify_enabled = s_started && s_ifd >= 0;
+  if (!s_started) {
+    out_health->auditd_running = 0;
+    out_health->ebpf_loaded = 0;
+    out_health->security_audit_visible = 0;
+  }
   if (s_bus) {
     out_health->queue_dropped = edr_event_bus_dropped_total(s_bus);
   }

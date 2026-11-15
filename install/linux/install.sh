@@ -19,6 +19,18 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
+# Previous Linux isolation scripts did not record ownership of kernel rules.
+# Keep their installed recovery code available until that isolation is lifted.
+recovery_state="${EDR_ISOLATE_STATE_PATH:-/var/lib/fdsecurity/isolation/state}"
+if [[ -e "$recovery_state" || -L "$recovery_state" ]]; then
+    if [[ -L "$recovery_state" || ! -f "$recovery_state" ]] ||
+       ! { { grep -qx 'version=2' "$recovery_state" && grep -qx 'engine=nftables' "$recovery_state"; } ||
+           { grep -qx 'version=3' "$recovery_state" && grep -qx 'engine=iptables_owned' "$recovery_state"; }; }; then
+        echo "[EDR Agent] 检测到旧版或无法识别的隔离恢复记录。请先用现有版本核验并恢复网络，再更新 Agent。" >&2
+        exit 1
+    fi
+fi
+
 # Platform .run packages already own the executable/config and systemd unit.
 # They call this same asset installer when strong sources are requested.
 if [[ "${1:-}" == "--collector-assets" && $# == 3 ]]; then
@@ -40,6 +52,19 @@ else
   echo "usage: $0 [--collector-assets <installed-agent> <config>]" >&2
   exit 2
 fi
+
+# Keep enforcement adjacent to the executable, matching its runtime resolver.
+for hook in linux_isolate_host.sh linux_isolate_iptables.sh; do
+  hook_src="${ROOT}/${hook}"
+  if [[ ! -f "$hook_src" && -f "${ROOT}/../../scripts/${hook}" ]]; then
+    hook_src="${ROOT}/../../scripts/${hook}"
+  fi
+  if [[ -f "$hook_src" ]]; then
+    install -m 0755 "$hook_src" "$(dirname "$INSTALL_BIN")/${hook}"
+  else
+    echo "隔离脚本缺失: ${hook}; 旧包保留已安装脚本，隔离命令将明确失败而非模拟成功。" >&2
+  fi
+done
 
 install -m 0755 -d "$LIB_DIR"
 install -m 0755 -d "$COLLECTOR_DIR"
@@ -127,6 +152,10 @@ if [[ "${EDR_ENABLE_STRONG_LINUX:-0}" == "1" ]]; then
     systemctl daemon-reload
     systemctl enable --now edr-agent-ebpf.service
   fi
+fi
+
+if ! command -v ss >/dev/null 2>&1; then
+  echo "提示: 实时 Linux 网络 RTQ 需要 iproute2 (ss)；将尝试 netstat，两者均缺失时该查询返回采样失败，其他能力不受影响。" >&2
 fi
 
 echo "安装完成: ${INSTALL_BIN}"

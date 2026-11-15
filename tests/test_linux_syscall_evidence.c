@@ -20,6 +20,10 @@ bool edr_event_bus_try_push(EdrEventBus *bus, const EdrEventSlot *slot) {
   return true;
 }
 
+uint64_t edr_event_bus_dropped_total(EdrEventBus *bus) {(void)bus;return 0;}
+void edr_sensor_interest_get_status(EdrSensorInterestStatus *out) {memset(out,0,sizeof(*out));}
+void edr_adaptive_collection_get_status(EdrAdaptiveCollectionStatus *out) {memset(out,0,sizeof(*out));}
+
 void edr_isolate_auto_from_ransom_alarm(const EdrBehaviorRecord *record) { (void)record; }
 
 static void check_event(const char *line, int ebpf, const char *name, int known,
@@ -190,11 +194,69 @@ static void check_sensor_source(void) {
   assert(unlink(path) == 0);
 }
 
+static void check_audit_rotation(void) {
+  if (geteuid() != 0) return; /* trusted audit sources must be root-owned */
+  char path[] = "/tmp/edr-audit-rotation-XXXXXX", oldpath[PATH_MAX], data[64];
+  int fd = mkstemp(path); assert(fd >= 0);
+  assert(write(fd, "old\n", 4) == 4); close(fd);
+  snprintf(s_audit_path,sizeof(s_audit_path),"%s",path);
+  s_audit_fp=fopen(path,"r"); assert(s_audit_fp);
+  assert(fgets(data,sizeof(data),s_audit_fp) && !strcmp(data,"old\n"));
+  auparse_state_t *au=auparse_init(AUSOURCE_FEED,NULL); assert(au);
+  snprintf(oldpath,sizeof(oldpath),"%s.old",path); assert(rename(path,oldpath)==0);
+  assert(audit_refresh_source(au)==0); /* missing new source retains old fd */
+  fd=open(oldpath,O_WRONLY|O_APPEND);assert(fd>=0);
+  assert(write(fd,"tail\n",5)==5);close(fd);
+  fd=open(path,O_CREAT|O_EXCL|O_WRONLY,0600);assert(fd>=0);
+  assert(write(fd,"new\n",4)==4);close(fd);
+  assert(audit_refresh_source(au)==1);
+  assert(fgets(data,sizeof(data),s_audit_fp) && !strcmp(data,"tail\n"));
+  assert(audit_refresh_source(au)==1);
+  assert(fgets(data,sizeof(data),s_audit_fp) && !strcmp(data,"new\n"));
+  /* Preserve a SYSCALL/EXECVE event split across a normal rotation. */
+  auparse_add_callback(au,audit_event_ready,NULL,NULL);
+  const char *begin="type=SYSCALL msg=audit(1700000099.000:99): arch=c00000b7 syscall=221 success=yes exit=0 ppid=41 pid=42 comm=\"sh\" exe=\"/bin/sh\"\n";
+  const char *end="type=EXECVE msg=audit(1700000099.000:99): argc=2 a0=\"sh\" a1=\"-c\"\ntype=EOE msg=audit(1700000099.000:99):\n";
+  assert(auparse_feed(au,begin,strlen(begin))==0);
+  assert(unlink(oldpath)==0 && rename(path,oldpath)==0);
+  fd=open(path,O_CREAT|O_EXCL|O_WRONLY,0600);assert(fd>=0);
+  assert(write(fd,end,strlen(end))==(ssize_t)strlen(end));close(fd);
+  assert(audit_refresh_source(au)==1);
+  char records[1024];size_t size=fread(records,1,sizeof(records),s_audit_fp);assert(size==strlen(end));
+  assert(auparse_feed(au,records,size)==0 && auparse_flush_feed(au)==0);
+  EdrBehaviorRecord merged;edr_behavior_from_slot(&captured,&merged);
+  assert(merged.pid==42 && !strcmp(merged.cmdline,"sh -c"));
+  /* copytruncate resets the same trusted inode, rather than waiting forever. */
+  fd=open(path,O_WRONLY|O_TRUNC);assert(fd>=0);assert(write(fd,"x\n",2)==2);close(fd);
+  assert(audit_refresh_source(au)==1);
+  assert(fgets(data,sizeof(data),s_audit_fp) && !strcmp(data,"x\n"));
+  /* A world-writable replacement cannot take over the trusted reader. */
+  assert(unlink(oldpath)==0 && rename(path,oldpath)==0);
+  fd=open(path,O_CREAT|O_EXCL|O_WRONLY,0600);assert(fd>=0);assert(fchmod(fd,0666)==0);close(fd);
+  assert(audit_refresh_source(au)==0);
+  assert(unlink(path)==0 && symlink(oldpath,path)==0);
+  assert(audit_refresh_source(au)==0);
+  fclose(s_audit_fp);s_audit_fp=NULL;auparse_destroy(au);
+  assert(unlink(path)==0 && unlink(oldpath)==0);
+}
+
 int main(void) {
+
+  EdrCollectorHealth reported;
+  s_health.etw_or_inotify_enabled = s_health.auditd_running = 1;
+  s_health.ebpf_loaded = s_health.security_audit_visible = 1;
+  s_started = 0;
+  assert(edr_collector_get_health(&reported) == 0);
+  assert(!reported.etw_or_inotify_enabled && !reported.auditd_running);
+  assert(!reported.ebpf_loaded && !reported.security_audit_visible);
+  s_started = 1; s_ifd = 99;
+  assert(edr_collector_get_health(&reported) == 0 && reported.etw_or_inotify_enabled);
+  s_started = 0; s_ifd = -1;
   check_sensor_source();
   EdrEventBus bus;
   memset(&bus, 0, sizeof(bus));
   s_bus = &bus;
+  check_audit_rotation();
   check_event("type=SYSCALL arch=c000003e syscall=311 success=yes exit=4294967297 "
               "a0=309 ppid=900 pid=501 uid=42 auid=1000 comm=\"fixture\" exe=\"/usr/bin/fixture\"",
               0, "process_vm_writev", 1, 1, INT64_C(4294967297), 777);
@@ -219,6 +281,14 @@ int main(void) {
   unsigned before = captured_count;
   push_ebpf_trace_event("edr comm=\"process_vm_writev\" pid=501", 0);
   assert(captured_count == before);
+
+  /* inotify is object-only even if a watched path resembles a process record. */
+  push_inotify_event(IN_CLOSE_WRITE, "/var/www/html/coverage.php");
+  EdrBehaviorRecord object;
+  edr_behavior_from_slot(&captured, &object);
+  assert(object.type == EDR_EVENT_FILE_WRITE && !object.pid);
+  assert(!object.process_name[0] && !object.exe_path[0]);
+  assert(!strcmp(object.file_path, "/var/www/html/coverage.php"));
   check_linux_chain();
   puts("linux_syscall_evidence ok");
   return 0;

@@ -1315,6 +1315,10 @@ static void isolate_autofill_allowlist(void) {
 /* 运行隔离 enforcement。返回 0=成功;-1=失败;-2=无可用 enforcement(无 hook 且无脚本)。
    优先 EDR_ISOLATE_HOOK/EDR_RESTORE_HOOK(运维自定义);否则随包脚本(ps1/sh)。 */
 static int isolate_run(int enable, const char *cmd_id) {
+#ifndef _WIN32
+  const char *dry_run=getenv("EDR_ISOLATE_DRY_RUN");
+  if(dry_run && !strcmp(dry_run,"1"))return -1;
+#endif
   isolate_setenv("EDR_CMD_ID", cmd_id ? cmd_id : "");
   const char *hook;
   if (enable) {
@@ -1337,7 +1341,7 @@ static int isolate_run(int enable, const char *cmd_id) {
   const char *parts[] = {"powershell -NoProfile -ExecutionPolicy Bypass -File \"", script,
                          "\" -Action ", enable ? "Enable" : "Remove"};
 #else
-  const char *parts[] = {"/bin/sh \"", script, "\" ", enable ? "enable" : "remove"};
+  const char *parts[] = {"/bin/bash \"", script, "\" ", enable ? "enable" : "remove"};
 #endif
   if (!command_join_cstrs(cmd, sizeof(cmd), parts, sizeof(parts) / sizeof(parts[0]))) {
     return -1;
@@ -1357,6 +1361,13 @@ static int isolate_run_status(char *evidence, size_t evidence_cap, int observati
   if (isolate_stamp_path(stamp, sizeof(stamp)) != 0) return -1;
   const char *out_parts[] = {stamp, ".status"};
   if (!command_join_cstrs(outpath, sizeof(outpath), out_parts, 2u)) return -1;
+#ifndef _WIN32
+  if (strlen(outpath)+7u >= sizeof(outpath)) return -1;
+  strcat(outpath,".XXXXXX");
+  int status_fd=mkstemp(outpath);
+  if(status_fd<0)return -1;
+  if(close(status_fd)!=0){remove(outpath);return -1;}
+#endif
   int formatted;
   if (hook && hook[0]) {
     formatted = snprintf(cmd, sizeof(cmd), "%s > \"%s\" 2>&1", hook, outpath);
@@ -1381,14 +1392,7 @@ static int isolate_run_status(char *evidence, size_t evidence_cap, int observati
 }
 
 static int isolate_status_reports_active(const char *evidence) {
-#ifdef _WIN32
   return response_isolation_status_verified(evidence, 1);
-#else
-  /* Existing Linux enforcement emits its actual rules, not the stamp. */
-  return evidence &&
-      ((strstr(evidence, "table inet edr_isolate") && strstr(evidence, "policy drop")) ||
-       (strstr(evidence, "-P INPUT DROP") && strstr(evidence, "-P OUTPUT DROP")));
-#endif
 }
 
 static int isolate_stamp_only_mode(void) {
@@ -1409,7 +1413,19 @@ static int do_isolate(const char *cmd_id, const EdrSoarCommandMeta *sm) {
     soar_emit(cmd_id, sm, EdrCmdExecFailed, 2, "isolation state path is too long");
     return -2;
   }
+#ifdef _WIN32
   FILE *f = fopen(path, "w");
+#else
+  int intent_fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0600);
+  struct stat intent_stat;
+  if (intent_fd >= 0 && (fstat(intent_fd, &intent_stat) != 0 || !S_ISREG(intent_stat.st_mode) ||
+      intent_stat.st_nlink != 1 || intent_stat.st_uid != geteuid() || ftruncate(intent_fd, 0) != 0)) {
+    close(intent_fd);
+    intent_fd = -1;
+  }
+  FILE *f = intent_fd < 0 ? NULL : fdopen(intent_fd, "w");
+  if (!f && intent_fd >= 0) close(intent_fd);
+#endif
   int written = f ? fprintf(f, "pending=1\ncommand_id=%s\nupdated_unix_ms=%lld\n",
                             cmd_id ? cmd_id : "", (long long)command_now_ms()) : -1;
   int closed = f ? fclose(f) : -1;
@@ -1451,11 +1467,9 @@ static void do_restore_host(const char *cmd_id, const EdrSoarCommandMeta *sm) {
     return;
   }
   int rc = isolate_run(0, cmd_id);
-#ifdef _WIN32
   char evidence[2048];
   if (rc == 0 && (isolate_run_status(evidence, sizeof(evidence), 0) != 0 ||
                  !response_isolation_status_verified(evidence, 0))) rc = -1;
-#endif
   if (rc != 0) {
     s_exec_fail++;
     audit_both(cmd_id, "restore: OS restoration not verified; recovery baseline retained");
@@ -1470,13 +1484,8 @@ static void do_restore_host(const char *cmd_id, const EdrSoarCommandMeta *sm) {
   s_handled++;
   s_exec_ok++;
   audit_both(cmd_id, "restore_host: completed");
-#ifdef _WIN32
   soar_emit(cmd_id, sm, EdrCmdExecOk, 0,
             "{\"schema\":\"edr.isolation.status.v1\",\"isolated\":false,\"restored\":true,\"enforcement_verified\":true}");
-#else
-  soar_emit(cmd_id, sm, EdrCmdExecOk, 0,
-            "{\"status\":\"restored\",\"verification\":\"enforcement_exit_code\"}");
-#endif
 }
 
 static void do_isolate_status(const char *cmd_id, const EdrSoarCommandMeta *sm) {
@@ -1486,7 +1495,6 @@ static void do_isolate_status(const char *cmd_id, const EdrSoarCommandMeta *sm) 
     soar_emit(cmd_id, sm, EdrCmdExecFailed, 5, "isolation state unknown; OS evidence unavailable");
     return;
   }
-#ifdef _WIN32
   if (!response_isolation_observation_valid(evidence) &&
       !response_isolation_status_verified(evidence, 1) &&
       !response_isolation_status_verified(evidence, 0)) {
@@ -1495,11 +1503,6 @@ static void do_isolate_status(const char *cmd_id, const EdrSoarCommandMeta *sm) 
     return;
   }
   soar_emit(cmd_id, sm, EdrCmdExecOk, 0, evidence);
-#else
-  soar_emit(cmd_id, sm, EdrCmdExecOk, 0, isolate_status_reports_active(evidence)
-            ? "{\"isolated\":true,\"enforcement_verified\":true}"
-            : "{\"isolated\":false,\"enforcement_verified\":false}");
-#endif
   s_handled++;
   s_exec_ok++;
 }

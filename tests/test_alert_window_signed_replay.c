@@ -21,6 +21,8 @@
 #ifdef _WIN32
 #define test_env(k, v) _putenv_s(k, v)
 #else
+#include <unistd.h>
+#include <sys/stat.h>
 #define test_env(k, v) setenv(k, v, 1)
 #endif
 
@@ -123,7 +125,7 @@ static EVP_PKEY *test_signer(void) {
   return key;
 }
 
-static void sign_command(EVP_PKEY *key, const char *id, EdrSoarCommandMeta *m) {
+static void sign_named_command(EVP_PKEY *key, const char *id, const char *type, const char *payload, EdrSoarCommandMeta *m) {
   char hash[65], wire[512];
   unsigned char signature[64], encoded[89];
   size_t size = sizeof(signature);
@@ -148,6 +150,10 @@ static void sign_command(EVP_PKEY *key, const char *id, EdrSoarCommandMeta *m) {
   }
   snprintf(m->idempotency_key, sizeof(m->idempotency_key), "%s|sigv2|ed25519|test|%s", id, encoded);
   snprintf(m->soar_correlation_id, sizeof(m->soar_correlation_id), "%s", id);
+}
+
+static void sign_command(EVP_PKEY *key, const char *id, EdrSoarCommandMeta *m) {
+ sign_named_command(key,id,type,payload,m);
 }
 
 /* The loopback receiver disappears once (old server), then returns a swapped
@@ -401,6 +407,45 @@ int main(int argc, char **argv) {
 
   edr_command_result_json_free(http);
   cJSON_Delete(receipt);
+#ifndef _WIN32
+  /* Real signed dispatcher/producer with hooks isolating only OS effects. */
+  cfg.command.allow_dangerous=1;edr_command_bind_config(&cfg);
+  assert(test_env("EDR_ISOLATE_STAMP_PATH","native-isolation-intent")==0);
+  assert(test_env("EDR_ISOLATE_HOOK","true")==0);
+  assert(test_env("EDR_RESTORE_HOOK","true")==0);
+  const char *active="printf '%s' '{\"schema\":\"edr.isolation.status.v1\",\"isolated\":true,\"restored\":false,\"enforcement_verified\":true}'";
+  const char *restored="printf '%s' '{\"schema\":\"edr.isolation.status.v1\",\"isolated\":false,\"restored\":true,\"enforcement_verified\":true}'";
+  assert(test_env("EDR_ISOLATE_STATUS_HOOK",active)==0);
+  const char *native_types[]={"isolate_host","restore_host","restore_host","isolate_status"};
+  for(unsigned i=0;i<4;i++) {
+    char native_id[64];snprintf(native_id,sizeof(native_id),"native-isolation-%u",i);
+    if(i>=2)assert(test_env("EDR_ISOLATE_STATUS_HOOK",restored)==0);
+    EdrSoarCommandMeta nm={0};nm.issued_at_unix_ms=anchor/INT64_C(1000000);nm.deadline_ms=60000;
+    sign_named_command(key,native_id,native_types[i],"{}",&nm);
+    assert(edr_command_receive_envelope(native_id,native_types[i],(const uint8_t*)"{}",2,&nm)==1);
+    assert(edr_command_replay_persisted_inbox_once()==1);
+    assert(edr_command_state_begin(native_id,native_types[i],&nm,NULL,r)==EDR_COMMAND_STATE_BEGIN_DUP_FINAL);
+    assert((r->execution_status==1)==(i!=1));
+    if(i!=1)assert(!r->report_policy_held && strstr(r->detail,"edr.isolation.status.v1"));
+    FILE *intent=fopen("native-isolation-intent","r");
+    assert((intent!=NULL)==(i<2));if(intent)fclose(intent);
+  }
+  FILE *sentinel=fopen("native-private","w");assert(sentinel);assert(fputs("UNCHANGED",sentinel)>=0);assert(fclose(sentinel)==0);
+  assert(symlink("native-private","native-symlink")==0);
+  assert(link("native-private","native-hardlink")==0);
+  assert(mkfifo("native-fifo",0600)==0);
+  const char *unsafe_paths[]={"native-symlink","native-hardlink","native-fifo"};
+  for(unsigned i=0;i<3;i++) {
+    char unsafe_id[64];snprintf(unsafe_id,sizeof(unsafe_id),"native-unsafe-%u",i);
+    assert(test_env("EDR_ISOLATE_STAMP_PATH",unsafe_paths[i])==0);
+    EdrSoarCommandMeta um={0};um.issued_at_unix_ms=anchor/INT64_C(1000000);um.deadline_ms=60000;
+    sign_named_command(key,unsafe_id,"isolate_host","{}",&um);
+    assert(edr_command_receive_envelope(unsafe_id,"isolate_host",(const uint8_t*)"{}",2,&um)==1);
+    assert(edr_command_replay_persisted_inbox_once()==1);
+    assert(edr_command_state_begin(unsafe_id,"isolate_host",&um,NULL,r)==EDR_COMMAND_STATE_BEGIN_DUP_FINAL && r->execution_status!=1);
+  }
+  char preserved[32]={0};sentinel=fopen("native-private","r");assert(sentinel);assert(fread(preserved,1,sizeof(preserved)-1,sentinel)==9);fclose(sentinel);assert(!strcmp(preserved,"UNCHANGED"));
+#endif
   free(r);
   EVP_PKEY_free(key);
   edr_local_evidence_cache_close();
