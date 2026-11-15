@@ -1,7 +1,9 @@
 /* Native successful-write evidence, tested against Ubuntu ARM64 5.15/6.8.
  *
- * Only initial /proc/1 mount-namespace/root identities configured by the loader
- * are eligible. A file must be on that same root mount: submounts, chroots,
+ * The loader anchors /proc/1 root and namespace identities. A private mount
+ * namespace is eligible only when its root is the identical host dentry, its
+ * active PID namespace and user namespace are the host namespaces, and both
+ * roots independently pass mount-cover checks. A file must be on that same root mount: submounts, chroots,
  * and covered dentries are intentionally unsupported. Full absolute paths are
  * reconstructed from at most 16 dentries; rename_lock, mount_lock, fs seqcount,
  * and each dentry seqcount must remain unchanged and even across the write.
@@ -77,8 +79,12 @@ struct mnt_namespace {
   struct ns_common ns;
   struct mount *root;
 } CORE;
+struct pid { unsigned int level; } CORE;
+struct pid_namespace { struct task_struct *child_reaper; } CORE;
+struct cred { void *user_ns; } CORE;
 struct nsproxy {
   struct mnt_namespace *mnt_ns;
+  struct pid_namespace *pid_ns_for_children;
 } CORE;
 struct vfsmount {
   struct dentry *mnt_root;
@@ -98,6 +104,9 @@ struct mount {
   int mnt_id;
 } CORE;
 struct task_struct {
+  int pid, tgid;
+  struct pid *thread_pid;
+  const struct cred *cred;
   struct mm_struct *mm;
   struct fs_struct *fs;
   struct nsproxy *nsproxy;
@@ -109,6 +118,8 @@ struct pending {
   __u64 file, inode, exe, root_mnt, root_dentry, namespace, since;
   __u64 dentries[16];
   __u32 sequences[16];
+  __u64 host_task, host_fs, writer_fs;
+  __u32 host_fs_seq;
   __u64 generation;
   __u32 rename_seq, mount_seq, fs_seq, root_seq, count, ready, depth, reason;
   char reverse[256], component[256];
@@ -225,7 +236,7 @@ static __always_inline __u32 dseq(struct dentry *d) {
     return 1;
   return v;
 }
-static __always_inline int bound(struct task_struct *t, struct control *c) {
+static __always_inline int host_bound(struct task_struct *t, struct control *c) {
   struct vfsmount *rm = BPF_CORE_READ(t, fs, root.mnt);
   if (!rm)
     return 0;
@@ -249,14 +260,13 @@ static __always_inline int bound(struct task_struct *t, struct control *c) {
  * real mount_lock sequence sampled before/after construction and write.
  * This lookup runs only after the full path has matched a configured scope.
  */
-/* Accept only a single direct switch_root attachment below the hidden
- * namespace root. The selected visible root remains the PID1-bound task root;
- * namespace membership alone never authenticates an arbitrary descendant.
- * Caller brackets this bounded traversal with the real mount_lock sequence.
- */
-static __always_inline int direct_switch_root(struct mount *root,
-                                             struct mount *ns_root,
-                                             struct mnt_namespace *ns) {
+/* Each ancestor attachment must occupy its parent's root dentry exclusively.
+ * No non-root attachment is inferred from matching inode or namespace. */
+__noinline int root_attachment(__u64 root_address, __u64 parent_address,
+                               __u64 namespace_address) {
+  struct mount *root = (void *)root_address;
+  struct mount *ns_root = (void *)parent_address;
+  struct mnt_namespace *ns = (void *)namespace_address;
   struct mount *parent = NULL;
   struct mnt_namespace *owner = NULL;
   struct dentry *point = NULL;
@@ -264,7 +274,6 @@ static __always_inline int direct_switch_root(struct mount *root,
   if (!ns_root || BPF_CORE_READ_INTO(&parent, root, mnt_parent) ||
       parent != ns_root ||
       BPF_CORE_READ_INTO(&owner, ns_root, mnt_ns) || owner != ns ||
-      BPF_CORE_READ_INTO(&parent, ns_root, mnt_parent) || parent != ns_root ||
       BPF_CORE_READ_INTO(&point, root, mnt_mountpoint) || !point ||
       BPF_CORE_READ_INTO(&parent_root, ns_root, mnt.mnt_root) ||
       point != parent_root) {
@@ -316,18 +325,45 @@ static __always_inline int direct_switch_root(struct mount *root,
   return 0;
 }
 
-static __always_inline int root_uncovered(struct pending *p) {
-  struct dentry *d = (void *)p->root_dentry;
+/* A bounded linear chain supports stacked root mounts without multiplying
+ * verifier paths. The global mount sequence protects all list/parent reads. */
+static __always_inline int visible_root_chain(__u64 root_address, __u64 ns_root_address,
+                                 __u64 namespace_address) {
+  struct mount *current = (void *)root_address;
+  struct mount *ns_root = (void *)ns_root_address;
+  struct mnt_namespace *ns = (void *)namespace_address;
+  if (!current || !ns_root || !ns)
+    return 0;
+  for (__u64 depth = 0; depth < 8; depth++) {
+    asm volatile("" : "+r"(depth));
+    struct mount *parent = NULL;
+    struct mnt_namespace *owner = NULL;
+    if (BPF_CORE_READ_INTO(&owner, current, mnt_ns) || owner != ns ||
+        BPF_CORE_READ_INTO(&parent, current, mnt_parent) || !parent)
+      return 0;
+    if (current == ns_root)
+      return parent == current;
+    if (parent == current ||
+        !root_attachment((__u64)current, (__u64)parent, namespace_address))
+      return 0;
+    current = parent;
+  }
+  count(ROOT_QUERY_LIMIT);
+  return 0;
+}
+
+__noinline int root_uncovered(__u64 root_mnt, __u64 root_dentry, __u64 namespace) {
+  struct dentry *d = (void *)root_dentry;
   __u32 flags;
   if (BPF_CORE_READ_INTO(&flags, d, d_flags)) {
     count(ROOT_QUERY_FAILED);
     return 0;
   }
-  struct vfsmount *vf = (void *)p->root_mnt;
+  struct vfsmount *vf = (void *)root_mnt;
   struct mount *root = (void *)((char *)vf - __builtin_preserve_field_info(
                                                  ((struct mount *)0)->mnt,
                                                  BPF_FIELD_BYTE_OFFSET));
-  struct mnt_namespace *ns = (void *)p->namespace;
+  struct mnt_namespace *ns = (void *)namespace;
   struct mount *ns_root = NULL;
   struct mnt_namespace *owner = NULL;
   struct dentry *mount_root = NULL;
@@ -337,7 +373,7 @@ static __always_inline int root_uncovered(struct pending *p) {
     count(ROOT_QUERY_FAILED);
     return 0;
   }
-  if (ns_root != root && !direct_switch_root(root, ns_root, ns))
+  if (ns_root != root && !visible_root_chain((__u64)root, (__u64)ns_root, (__u64)ns))
     return 0;
   if (!(flags & 0x00010000))
     return 1;
@@ -377,6 +413,76 @@ static __always_inline int root_uncovered(struct pending *p) {
   return 0;
 }
 
+/* The children namespace supplies only a candidate. Global PID identities,
+ * the loader's anchored PID1 contract and the task's active PID level prove it. */
+static __always_inline struct task_struct *host_task_impl(struct task_struct *t,
+                                                     struct control *c) {
+  struct pid *active = BPF_CORE_READ(t, thread_pid);
+  unsigned int level = ~0U;
+  if (!active || BPF_CORE_READ_INTO(&level, active, level) || level != 0)
+    return NULL;
+  struct task_struct *h = BPF_CORE_READ(t, nsproxy, pid_ns_for_children, child_reaper);
+  if (!h || BPF_CORE_READ(h, pid) != 1 || BPF_CORE_READ(h, tgid) != 1 ||
+      !host_bound(h, c))
+    return NULL;
+  active = BPF_CORE_READ(h, thread_pid);
+  level = ~0U;
+  if (!active || BPF_CORE_READ_INTO(&level, active, level) || level != 0)
+    return NULL;
+  return h;
+}
+/* Scalar arguments allow independent verifier proof without sharing caller
+ * pointer state. Kernel addresses are read only through probe-read helpers. */
+__noinline __u64 host_task_address(__u64 task_address) {
+  __u32 zero = 0;
+  struct control *c = bpf_map_lookup_elem(&config, &zero);
+  if (!c || !c->ready)
+    return 0;
+  return (__u64)host_task_impl((struct task_struct *)task_address, c);
+}
+static __always_inline struct task_struct *host_task(struct task_struct *t,
+                                                     struct control *c) {
+  (void)c;
+  return (struct task_struct *)host_task_address((__u64)t);
+}
+__noinline int identity_bound(__u64 writer_address, __u64 host_address) {
+  struct task_struct *writer = (void *)writer_address;
+  struct task_struct *host = (void *)host_address;
+  if (!writer || !host)
+    return 0;
+  void *user = BPF_CORE_READ(writer, cred, user_ns);
+  struct dentry *root = BPF_CORE_READ(writer, fs, root.dentry);
+  return user && root && user == BPF_CORE_READ(host, cred, user_ns) &&
+         root == BPF_CORE_READ(host, fs, root.dentry);
+}
+static __always_inline int bound(struct task_struct *t, struct control *c,
+                                 struct task_struct *h) {
+  (void)c;
+  return identity_bound((__u64)t, (__u64)h);
+}
+__noinline int roots_uncovered_address(__u64 writer_address, __u64 host_address) {
+  struct task_struct *t = (void *)writer_address;
+  struct task_struct *h = (void *)host_address;
+  struct dentry *d = BPF_CORE_READ(t, fs, root.dentry);
+  if (!h || !d || d != BPF_CORE_READ(h, fs, root.dentry))
+    return 0;
+  __u64 writer_mount = (__u64)BPF_CORE_READ(t, fs, root.mnt);
+  __u64 host_mount = (__u64)BPF_CORE_READ(h, fs, root.mnt);
+  __u64 writer_namespace = (__u64)BPF_CORE_READ(t, nsproxy, mnt_ns);
+  __u64 host_namespace = (__u64)BPF_CORE_READ(h, nsproxy, mnt_ns);
+  if (!writer_namespace || !host_namespace)
+    return 0;
+  if (writer_mount == host_mount && writer_namespace == host_namespace)
+    return root_uncovered(writer_mount, (__u64)d, writer_namespace);
+  return root_uncovered(writer_mount, (__u64)d, writer_namespace) &&
+         root_uncovered(host_mount, (__u64)d, host_namespace);
+}
+
+static __always_inline int roots_uncovered(struct task_struct *t,
+                                           struct task_struct *h) {
+  return roots_uncovered_address((__u64)t, (__u64)h);
+}
+
 static __always_inline void enter(struct file *f, __u32 op) {
   __u64 ids = bpf_get_current_pid_tgid();
   __u32 tid = ids, z = 0;
@@ -410,18 +516,25 @@ static __always_inline void enter(struct file *f, __u32 op) {
   if (!i || (BPF_CORE_READ(i, i_mode) & 0170000) != 0100000)
     return;
   struct task_struct *t = (void *)bpf_get_current_task();
+  p->rename_seq = global_seq(c->rename_addr, c->sequence_offset);
+  p->mount_seq = global_seq(c->mount_addr, c->sequence_offset);
+  p->writer_fs = (__u64)BPF_CORE_READ(t, fs);
+  p->fs_seq = fs_seq(t);
+  struct task_struct *host = host_task(t, c);
+  if (!host)
+    return;
+  p->host_task = (__u64)host;
+  p->host_fs = (__u64)BPF_CORE_READ(host, fs);
+  p->host_fs_seq = fs_seq(host);
   p->root_mnt = (__u64)BPF_CORE_READ(t, fs, root.mnt);
   p->root_dentry = (__u64)BPF_CORE_READ(t, fs, root.dentry);
   p->namespace = (__u64)BPF_CORE_READ(t, nsproxy, mnt_ns);
-  if (!bound(t, c) || (__u64)BPF_CORE_READ(f, f_path.mnt) != p->root_mnt)
+  if (!bound(t, c, host) || (__u64)BPF_CORE_READ(f, f_path.mnt) != p->root_mnt)
     return;
   p->reason = UNCLASSIFIED;
-  p->rename_seq = global_seq(c->rename_addr, c->sequence_offset);
-  p->mount_seq = global_seq(c->mount_addr, c->sequence_offset);
-  p->fs_seq = fs_seq(t);
   p->root_seq = dseq((void *)p->root_dentry);
-  if ((p->rename_seq | p->mount_seq | p->fs_seq | p->root_seq) & 1 ||
-      !bound(t, c) || (__u64)BPF_CORE_READ(f, f_path.mnt) != p->root_mnt)
+  if ((p->rename_seq | p->mount_seq | p->fs_seq | p->host_fs_seq | p->root_seq) & 1 ||
+      !bound(t, c, host) || (__u64)BPF_CORE_READ(f, f_path.mnt) != p->root_mnt)
     goto persist;
 
   struct file *exe = BPF_CORE_READ(t, mm, exe_file);
@@ -489,12 +602,12 @@ static __always_inline void enter(struct file *f, __u32 op) {
   p->event.path_len = length;
   if (!scoped(&p->event, c->scope_count))
     return;
-  if (!root_uncovered(p))
+  if (!roots_uncovered(t, host))
     goto persist;
   p->reason = GUARD_DROP;
   if (global_seq(c->rename_addr, c->sequence_offset) != p->rename_seq ||
       global_seq(c->mount_addr, c->sequence_offset) != p->mount_seq ||
-      fs_seq(t) != p->fs_seq || !bound(t, c))
+      fs_seq(t) != p->fs_seq || !bound(t, c, host))
     goto persist;
   p->event.pid = ids >> 32;
   p->event.tid = tid;
@@ -549,12 +662,16 @@ static __always_inline void leave(long ret, __u32 op) {
   int ok = call && call->active && call->generation == p->generation &&
            ret > 0 && p->ready && c && c->ready && p->event.operation == op &&
            bpf_ktime_get_boot_ns() - p->since < 5000000000ULL;
+  struct task_struct *host = ok ? host_task(t, c) : NULL;
   if (ok) {
-    ok = bound(t, c) && p->root_mnt == (__u64)BPF_CORE_READ(t, fs, root.mnt) &&
+    ok = host && (__u64)host == p->host_task &&
+         (__u64)BPF_CORE_READ(host, fs) == p->host_fs &&
+         fs_seq(host) == p->host_fs_seq && bound(t, c, host) && p->root_mnt == (__u64)BPF_CORE_READ(t, fs, root.mnt) &&
          p->root_dentry == (__u64)BPF_CORE_READ(t, fs, root.dentry) &&
          p->namespace == (__u64)BPF_CORE_READ(t, nsproxy, mnt_ns) &&
          global_seq(c->rename_addr, c->sequence_offset) == p->rename_seq &&
          global_seq(c->mount_addr, c->sequence_offset) == p->mount_seq &&
+         (__u64)BPF_CORE_READ(t, fs) == p->writer_fs &&
          fs_seq(t) == p->fs_seq &&
          p->event.start_ns == BPF_CORE_READ(t, group_leader, start_boottime) &&
          p->event.task_start_ns == BPF_CORE_READ(t, start_boottime) &&
@@ -571,11 +688,19 @@ static __always_inline void leave(long ret, __u32 op) {
     }
   }
   struct dentry *leaf = (void *)p->dentries[0];
-  if (ok && !c->check_only && root_uncovered(p) &&
+  struct task_struct *saved_host = (void *)p->host_task;
+  if (ok && !c->check_only && roots_uncovered(t, host) &&
       dseq((void *)p->root_dentry) == p->root_seq &&
       global_seq(c->mount_addr, c->sequence_offset) == p->mount_seq &&
       global_seq(c->rename_addr, c->sequence_offset) == p->rename_seq &&
       fs_seq(t) == p->fs_seq &&
+      (__u64)BPF_CORE_READ(t, fs) == p->writer_fs &&
+      (__u64)host_task(t, c) == p->host_task &&
+      (__u64)BPF_CORE_READ(saved_host, fs) == p->host_fs &&
+      fs_seq(saved_host) == p->host_fs_seq &&
+      bound(t, c, host) &&
+      global_seq(c->mount_addr, c->sequence_offset) == p->mount_seq &&
+      global_seq(c->rename_addr, c->sequence_offset) == p->rename_seq &&
       BPF_CORE_READ(f, f_path.dentry) == (void *)p->dentries[0] &&
       BPF_CORE_READ(leaf, d_hash.pprev) &&
       BPF_CORE_READ(leaf, d_inode) == (void *)p->inode) {

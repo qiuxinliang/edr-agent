@@ -63,6 +63,14 @@ def main():
         if not ready.wait(30):
             raise RuntimeError("helper did not report ready; inspect helper.stderr/events.jsonl")
         cases = [("inherited", "inherited.php", True), ("writev", "vectored.php", True),
+                 ("private-write", "private.php", True),
+                 ("private-stacked", "private-stacked.php", True),
+                 ("private-covered-root", "private-covered-root.php", False),
+                 ("private-inherited", "private-inherited.php", False),
+                 ("private-user", "private-user.php", False),
+                 ("private-pid", "private-pid.php", False),
+                 ("host-covered-file", "host-covered.php", False),
+                 ("private-covered-file", "private-covered.php", False),
                  ("zero", "zero.php", False), ("failed", "failed.php", False),
                  ("covered-dir", "covered/a.php", False),
                  ("covered-file", "covered.php", False),
@@ -74,9 +82,15 @@ def main():
             path.parent.mkdir(exist_ok=True)
             path.touch()
             command = [args.fixture, mode, str(path)]
-            if mode == "covered-file":
+            if mode in ("covered-file", "private-covered-file", "host-covered-file"):
                 command.append(str(replacement))
-            run = subprocess.run(command, check=True, capture_output=True, text=True, timeout=15)
+            run = subprocess.run(command, capture_output=True, text=True, timeout=15)
+            (output / (mode + "-" + name.replace("/", "_") + ".json")).write_text(
+                json.dumps(dict(case=mode, returncode=run.returncode,
+                                stdout=run.stdout, stderr=run.stderr), indent=2) + "\n")
+            if run.returncode:
+                raise RuntimeError("fixture %s failed (%d): %s" %
+                                   (mode, run.returncode, run.stderr.strip()))
             item = json.loads(run.stdout)
             item.update(path=str(path), expected=expected)
             truth.append(item)
@@ -85,9 +99,10 @@ def main():
         for case in truth:
             found = [e for e in records if e.get("schema") == "edr.linux.file_write.v1"
                      and e.get("pid") == case["pid"]
-                     and bytes.fromhex(e["path_hex"]).rstrip(b"\0").decode() == case["path"]]
+                     and (not case["expected"] or
+                          bytes.fromhex(e["path_hex"]).rstrip(b"\0").decode() == case["path"])]
             good = bool(found) == case["expected"]
-            if case["expected"]:
+            if case["expected"] and found:
                 good &= len(found) == 1 and found[0]["bytes"] == case["result"]
                 good &= int(found[0]["inode"]) == case["inode"]
                 good &= bytes.fromhex(found[0]["exe_name_hex"]).rstrip(b"\0").decode() == Path(args.fixture).name
