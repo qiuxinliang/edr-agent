@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/inotify.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -682,8 +683,14 @@ static void push_audit_event(const char *line, auparse_state_t *event) {
   }
 }
 
+#include "linux_file_write_decode.inc"
+
 static void push_ebpf_trace_event(const char *line, int trusted_fifo) {
   if (!s_bus || !line || !line[0]) {
+    return;
+  }
+  if (*line == '{') {
+    push_writer_message(line, trusted_fifo);
     return;
   }
   char syscall[64];
@@ -1013,6 +1020,8 @@ static int open_sensor_source(const char *path, int allow_fifo, int *is_fifo) {
 static void *ebpf_trace_thread_main(void *arg) {
   (void)arg;
   char line[2048];
+  size_t used = 0;
+  int discard_line = 0;
   int trusted_fifo = 0;
   int regular_file = 0;
   const char *path = getenv("EDR_LINUX_EBPF_TRACE_PIPE_PATH");
@@ -1035,8 +1044,20 @@ static void *ebpf_trace_thread_main(void *arg) {
       }
       snprintf(s_health.ebpf_last_error, sizeof(s_health.ebpf_last_error), "awaiting_probe_event");
     }
-    if (fgets(line, sizeof(line), s_ebpf_fp)) {
-      push_ebpf_trace_event(line, trusted_fifo);
+    if (fgets(line + used, sizeof(line) - used, s_ebpf_fp)) {
+      used += strlen(line + used);
+      int complete = used && line[used - 1] == '\n';
+      if (complete || regular_file) {
+        if (!discard_line) push_ebpf_trace_event(line, trusted_fifo);
+        discard_line = 0;
+        used = 0;
+      } else if (used == sizeof(line) - 1u) {
+        /* Consume the whole oversized FIFO record before accepting another.
+         * A suffix must not be interpreted as a new kernel observation. */
+        if (!discard_line) s_health.collector_dropped++;
+        discard_line = 1;
+        used = 0;
+      }
       continue;
     }
     if ((feof(s_ebpf_fp) && regular_file) ||
@@ -1045,11 +1066,14 @@ static void *ebpf_trace_thread_main(void *arg) {
       usleep(100000);
       continue;
     }
+    writer_status_reset("probe_disconnected");
     s_health.ebpf_loaded = 0;
     snprintf(s_health.ebpf_last_error, sizeof(s_health.ebpf_last_error), "%s",
              feof(s_ebpf_fp) ? "probe_disconnected" : strerror(errno));
     fclose(s_ebpf_fp);
     s_ebpf_fp = NULL;
+    used = 0;
+    discard_line = 0;
     usleep(250000);
   }
   return NULL;
@@ -1160,6 +1184,7 @@ EdrError edr_collector_start(EdrEventBus *bus, const EdrConfig *cfg) {
   s_bus = bus;
   s_stop = 0;
   memset(&s_health, 0, sizeof(s_health));
+  writer_status_reset("awaiting_status");
   s_health.etw_or_inotify_enabled = 1;
   s_health.ebpf_enabled = cfg->collection.ebpf_enabled ? 1 : 0;
   if (cfg->collection.ebpf_enabled) {
@@ -1348,6 +1373,7 @@ int edr_collector_get_health(EdrCollectorHealth *out_health) {
     return -1;
   }
   *out_health = s_health;
+  if (s_started && s_health.ebpf_enabled) writer_status_snapshot(&out_health->file_writer);
   /* A configured collector is not a live collector after stop/failure. */
   out_health->etw_or_inotify_enabled = s_started && s_ifd >= 0;
   if (!s_started) {

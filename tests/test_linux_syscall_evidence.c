@@ -372,6 +372,84 @@ static void test_exec_depth(void) {
   s_boot_epoch_s = saved_boot_epoch;
 }
 
+static void check_file_writer(void) {
+  const char *event =
+      "{\"schema\":\"edr.linux.file_write.v1\",\"pid\":42,\"tid\":43,"
+      "\"start_ns\":\"10000\",\"task_start_ns\":\"12000\",\"event_boot_ns\":\"14000\","
+      "\"bytes\":55,\"operation\":\"writev\",\"dev\":\"2\",\"inode\":\"1733\","
+      "\"path_hex\":\"2f7661722f7777772f612e70687000\",\"exe_name_hex\":\"6170616368653200\",\"complete\":true}";
+  const char *ready = "{\"schema\":\"edr.linux.file_write.status.v1\",\"state\":\"ready\","
+                      "\"cause\":\"ok\",\"events\":2,\"dropped\":0,\"scope_count\":1}";
+  uint64_t saved_epoch = s_boot_epoch_s;
+  s_boot_epoch_s = (edr_realtime_ns() - writer_boot_time_ns()) / UINT64_C(1000000000);
+  unsigned before = captured_count;
+  int core_ready = s_health.ebpf_loaded;
+  push_ebpf_trace_event(event, 0);
+  assert(captured_count == before);
+  push_ebpf_trace_event(event, 1);
+  assert(captured_count == before + 1 && captured.type == EDR_EVENT_FILE_WRITE);
+  EdrBehaviorRecord r;
+  edr_behavior_from_slot(&captured, &r);
+  assert(r.pid == 42 && r.process_start_key == 10000 && r.process_creation_filetime_100ns);
+  assert(!strcmp(r.process_name, "apache2") && !strcmp(r.file_path, "/var/www/a.php"));
+  assert(!r.exe_path[0] && !strcmp(r.syscall_name, "writev") && r.syscall_result == 55 && r.syscall_success);
+  assert(strstr(r.script_snippet, "linux_file_inode=1733") && strstr(r.script_snippet, "linux_writer_tid=43"));
+
+  cJSON *unicode = cJSON_Parse(event);
+  assert(cJSON_ReplaceItemInObjectCaseSensitive(unicode, "path_hex",
+      cJSON_CreateString("2f7661722f7777772fe6b8ac20e8a9a62e70687000")));
+  EdrEventSlot unicode_slot = {0};
+  assert(writer_event_slot(unicode, &unicode_slot));
+  edr_behavior_from_slot(&unicode_slot, &r);
+  assert(!strcmp(r.file_path, "/var/www/測 試.php"));
+  cJSON_Delete(unicode);
+
+  static const struct { const char *key, *invalid; } bad[] = {
+      {"complete","false"}, {"operation","\"open\""}, {"bytes","0"}, {"bytes","-9"},
+      {"pid","0"}, {"start_ns","\"-1\""}, {"task_start_ns","\"5000\""}, {"dev","\"02\""},
+      {"inode","\"18446744073709551616\""}, {"event_boot_ns","\"18446744073709551615\""},
+      {"path_hex","\"2f61006200\""}, {"path_hex","\"2f2e2e2f6100\""}, {"path_hex","\"2fff00\""},
+      {"path_hex","\"2ff490808000\""}, {"path_hex","\"2ff88880808000\""},
+      {"path_hex","\"2f780a00\""}, {"path_hex","\"2f6162\""}, {"exe_name_hex","\"612f6200\""}
+  };
+  for (size_t i = 0; i < sizeof(bad)/sizeof(bad[0]); i++) {
+    cJSON *copy = cJSON_Parse(event);
+    assert(cJSON_ReplaceItemInObjectCaseSensitive(copy, bad[i].key, cJSON_Parse(bad[i].invalid)));
+    char *line = cJSON_PrintUnformatted(copy);
+    push_ebpf_trace_event(line, 1);
+    assert(captured_count == before + 1);
+    cJSON_free(line); cJSON_Delete(copy);
+  }
+  assert(!writer_wire_tokens_valid("{\"pid\":42.000000000000000000001}"));
+  assert(!writer_wire_tokens_valid("{\"bytes\":55e0}"));
+  assert(!writer_wire_tokens_valid("{\"bytes\":055}"));
+  assert(!writer_wire_tokens_valid("{\"p\\u0069d\":42}"));
+  cJSON *duplicate = cJSON_Parse(event);
+  cJSON_AddNumberToObject(duplicate, "pid", 99);
+  char *dup = cJSON_PrintUnformatted(duplicate);
+  push_ebpf_trace_event(dup, 1);
+  assert(captured_count == before + 1);
+  cJSON_free(dup); cJSON_Delete(duplicate);
+
+  writer_status_reset("awaiting_status");
+  EdrLinuxFileWriterStatus state;
+  push_ebpf_trace_event(ready, 0);
+  writer_status_snapshot(&state);
+  assert(!strcmp(state.cause, "awaiting_status"));
+  push_ebpf_trace_event(ready, 1);
+  writer_status_snapshot(&state);
+  assert(!strcmp(state.state, "ready") && state.events == 2 && state.scope_count == 1);
+  s_writer_status_ns = writer_boot_time_ns() - UINT64_C(30000000001);
+  writer_status_snapshot(&state);
+  assert(!strcmp(state.state, "degraded") && !strcmp(state.cause, "status_stale") && state.dropped_unknown);
+  push_ebpf_trace_event("{\"schema\":\"edr.linux.file_write.status.v1\",\"state\":\"degraded\","
+                        "\"cause\":\"stats_unavailable\",\"events\":3,\"dropped\":null,\"scope_count\":1}", 1);
+  writer_status_snapshot(&state);
+  assert(state.dropped_unknown && !strcmp(state.cause, "stats_unavailable") && state.events == 3);
+  assert(s_health.ebpf_loaded == core_ready);
+  s_boot_epoch_s = saved_epoch;
+}
+
 int main(void) {
 
   EdrCollectorHealth reported;
@@ -388,6 +466,7 @@ int main(void) {
   EdrEventBus bus;
   memset(&bus, 0, sizeof(bus));
   s_bus = &bus;
+  check_file_writer();
   check_audit_rotation();
   check_event("type=SYSCALL arch=c000003e syscall=311 success=yes exit=4294967297 "
               "a0=309 ppid=900 pid=501 uid=42 auid=1000 comm=\"fixture\" exe=\"/usr/bin/fixture\"",

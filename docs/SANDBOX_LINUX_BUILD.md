@@ -6,12 +6,14 @@
 
 ```bash
 cd edr-agent
-chmod +x scripts/build_linux_native_docker.sh
+export EDR_PCRE2_VCPKG_ROOT=/path/to/clean-pinned-vcpkg
 ./scripts/build_linux_native_docker.sh
 ```
 
 - **前置**：宿主机已安装并启动 **Docker** 或 **Podman**（与 `docs/WINDOWS_CROSS_COMPILE.md` §0 一致）。
-- **默认**：产品主线 no-gRPC，仅安装 CMake/Ninja/g++/SQLite 等最小 Linux 构建依赖。
+- 构建使用 `dependencies.lock.json` 指定的 vcpkg 提交，产出当前架构的 `build-linux/edr-agent-linux-arm64.zip` 或 `edr-agent-linux-amd64.zip`。平台安装包生成器随后加入租户配置，Linux 规则包由策略服务签发和下发。
+- 包中含 Agent、内建取证工具、强采集安装资产、文件写者辅助程序和与其绑定的 BPF 对象。Clang 和静态 libbpf 在构建容器中使用。安装端沿用强采集配置和受管的 eBPF 服务。
+- 随包提供 Ubuntu 22.04 的运行库清单。参见[安装包运行条件](../install/linux/RUNTIME_REQUIREMENTS.md)。
 - **说明**：`EDR_WITH_GRPC` 已废弃；脚本会忽略旧环境变量并固定 `-DEDR_WITH_GRPC=OFF`，避免触发 CMake 的废弃选项硬错误。
 
 ## 环境变量（可选）

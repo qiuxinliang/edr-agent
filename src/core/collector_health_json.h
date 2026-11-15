@@ -28,6 +28,18 @@ static inline int edr_collector_health_json(const EdrCollectorHealth *health,
     if (n < 0 || (size_t)n >= capacity - used) { out[0] = '\0'; return -1; } \
     used += (size_t)n; \
   } while (0)
+#ifdef __linux__
+  if (health->file_writer.state[0]) {
+    const EdrLinuxFileWriterStatus *w = &health->file_writer;
+    EDR_COLLECTOR_JSON_APPEND(
+        "\"linux_file_writer\":{\"state\":\"%s\",\"cause\":\"%s\",\"scope_count\":%u,"
+        "\"events\":%llu",
+        w->state, w->cause, w->scope_count, (unsigned long long)w->events);
+    if (!w->dropped_unknown)
+      EDR_COLLECTOR_JSON_APPEND(",\"dropped\":%llu", (unsigned long long)w->dropped);
+    EDR_COLLECTOR_JSON_APPEND("},");
+  }
+#endif
   EDR_COLLECTOR_JSON_APPEND(
       "\"collector_dropped\":%llu,\"queue_dropped\":%llu,"
       "\"collector_drop_accounting\":{\"available\":%s,"

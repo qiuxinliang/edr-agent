@@ -66,6 +66,7 @@ endfunction()
 
 option(EDR_BUILD_TESTS "Build CTest smoke/regression targets" ON)
 option(EDR_WITH_LINUX_COLLECTOR "On Linux, build collector_linux.c instead of collector_stub.c" ON)
+option(EDR_WITH_LINUX_FILE_WRITE "Build the optional bounded native Linux file writer producer" OFF)
 set(EDR_AGENT_VERSION_STRING
   "${PROJECT_VERSION}"
   CACHE STRING "Agent version string reported to the platform")
@@ -1000,4 +1001,8 @@ endif()
 if(EDR_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)
+endif()
+
+if(EDR_WITH_LINUX_FILE_WRITE)
+  include(cmake/LinuxFileWrite.cmake)
 endif()

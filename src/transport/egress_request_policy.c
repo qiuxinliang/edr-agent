@@ -1,3 +1,4 @@
+#include "edr/linux_file_writer_status.h"
 #include <stdatomic.h>
 #include "edr/egress_request_policy.h"
 #include "edr/command_result_json.h"
@@ -66,7 +67,7 @@ int edr_egress_upload_preflight(const char *command_id, const char *upload_id,
 
 typedef enum { H_NUMBER, H_BOOL, H_TOKEN, H_STATUS, H_REASON, H_PROFILE,
   H_PROTOCOL, H_UINT, H_UPDATE_PROTOCOL, H_UPDATE_SOURCE, H_UPDATE_VERSION,
-  H_SHA256, H_UPDATE_ERROR, H_INSTALLER_REASON, H_ACCOUNTING_SCOPE } HealthType;
+  H_SHA256, H_UPDATE_ERROR, H_INSTALLER_REASON, H_ACCOUNTING_SCOPE, H_LINUX_WRITER_STATE, H_LINUX_WRITER_CAUSE } HealthType;
 typedef struct { const char *path; HealthType type; } HealthField;
 #define N(p) {"engine_health." p, H_NUMBER}
 #define B(p) {"engine_health." p, H_BOOL}
@@ -310,6 +311,10 @@ static const HealthField health_fields[] = {
   B("sensor_health.amsi_visible"), B("sensor_health.security_audit_visible"),
   B("sensor_health.security_subscription_ready"),
   B("sensor_health.auditd_enabled"), B("sensor_health.auditd_running"), N("sensor_health.auditd_events"),
+  {"engine_health.sensor_health.linux_file_writer.state", H_LINUX_WRITER_STATE},
+  {"engine_health.sensor_health.linux_file_writer.cause", H_LINUX_WRITER_CAUSE},
+  N("sensor_health.linux_file_writer.events"), N("sensor_health.linux_file_writer.dropped"),
+  N("sensor_health.linux_file_writer.scope_count"),
   B("sensor_health.ebpf_enabled"), B("sensor_health.ebpf_loaded"), N("sensor_health.ebpf_events"),
   /* Runtime commitments support diagnostic-lease acceptance without sending
    * rule selectors, paths, command lines or collected event detail. */
@@ -461,6 +466,8 @@ static int valid_value(const cJSON *v, HealthType type) {
     "degraded", "disabled", "unavailable", "idle", "unknown", "unsupported", "not_configured",
     "configured", "ready", "pending", "connected", "connected_pending_hello", "disconnected",
     "connecting_h2", "h2_failed", "h2_unavailable", "h2_unavailable_no_http1_fallback", "ok"};
+  if (type == H_LINUX_WRITER_STATE) return edr_linux_writer_state(cJSON_GetStringValue(v));
+  if (type == H_LINUX_WRITER_CAUSE) return edr_linux_writer_health_cause(cJSON_GetStringValue(v));
   if (type == H_PROFILE) return cJSON_IsString(v) && v->valuestring &&
       (!strcmp(v->valuestring, "basic") || !strcmp(v->valuestring, "diagnostic"));
   if (type == H_BOOL) return cJSON_IsBool(v);

@@ -31,6 +31,51 @@ if [[ -e "$recovery_state" || -L "$recovery_state" ]]; then
     fi
 fi
 
+# Never mutate an existing paired installation with a half-present candidate.
+if { [[ -e "${ROOT}/edr_linux_file_write" ]] && [[ ! -f "${ROOT}/edr-linux-file-write.bpf.o" ]]; } ||
+   { [[ -e "${ROOT}/edr-linux-file-write.bpf.o" ]] && [[ ! -f "${ROOT}/edr_linux_file_write" ]]; }; then
+  echo "incomplete native Linux file writer assets" >&2
+  exit 1
+fi
+
+# Read-only candidate preflight, also consumed by the platform .run before copy.
+ebpf_preflight_validated=0
+strong_preflight() {
+  local candidate="$1" config="$2" report
+  report=$("$candidate" --config "$config" --config-test) || return
+  config_report="$report"
+  case "$report" in
+    'linux_collection inotify=1 auditd=1 ebpf=0') return 0 ;;
+    'linux_collection inotify=1 auditd=1 ebpf=1'|'linux_collection inotify=1 auditd=0 ebpf=1')
+      [[ -f "${ROOT}/edr-ebpf-trace.sh" && -f "${ROOT}/edr-linux.bt" ]] || { echo "missing candidate Linux probe assets" >&2; return 1; }
+      EDR_EBPF_PROGRAM="${ROOT}/edr-linux.bt" bash "${ROOT}/edr-ebpf-trace.sh" --check || return
+      ebpf_preflight_validated=1 ;;
+    *) echo "strong collection configuration is not enabled" >&2; return 1 ;;
+  esac
+}
+if [[ "${1:-}" == --collector-preflight && $# == 3 ]]; then
+  strong_preflight "$2" "$3"
+  exit $?
+fi
+if [[ "${EDR_ENABLE_STRONG_LINUX:-0}" == 1 ]]; then
+  if [[ "${1:-}" == --collector-assets && $# == 3 ]]; then
+    strong_preflight "$2" "$3"
+  elif [[ $# == 0 ]]; then
+    preflight_config="${ETC_DIR}/agent.toml"
+    [[ -f "$preflight_config" ]] || preflight_config="$EXAMPLE"
+    strong_preflight "$BIN_SRC" "$preflight_config"
+  fi
+fi
+
+# A normal repair must not replace assets used by a managed strong source.
+# It keeps that supported source intact without requiring new tool dependencies.
+preserve_ebpf_assets=0
+if [[ "$ebpf_preflight_validated" == 0 ]] && command -v systemctl >/dev/null 2>&1; then
+  if systemctl is-active --quiet edr-agent-ebpf.service 2>/dev/null || systemctl is-enabled --quiet edr-agent-ebpf.service 2>/dev/null; then
+    preserve_ebpf_assets=1
+  fi
+fi
+
 # Platform .run packages already own the executable/config and systemd unit.
 # They call this same asset installer when strong sources are requested.
 if [[ "${1:-}" == "--collector-assets" && $# == 3 ]]; then
@@ -66,22 +111,29 @@ for hook in linux_isolate_host.sh linux_isolate_iptables.sh; do
   fi
 done
 
+web_roots=(/var/www /usr/share/nginx/html /srv/www /opt/tomcat/webapps /var/lib/tomcat/webapps)
 install -m 0755 -d "$LIB_DIR"
 install -m 0755 -d "$COLLECTOR_DIR"
 for asset in edr-ebpf-trace.sh edr-linux.bt; do
-  if [[ -f "${ROOT}/${asset}" ]]; then
+  if [[ "$preserve_ebpf_assets" == 0 && -f "${ROOT}/${asset}" ]]; then
     install -m 0755 "${ROOT}/${asset}" "${LIB_DIR}/${asset}"
   fi
 done
+# These paired assets are optional on older packages. The loader verifies the
+# exact object digest compiled into the helper before loading kernel programs.
+if [[ "$preserve_ebpf_assets" == 0 && -f "${ROOT}/edr_linux_file_write" && -f "${ROOT}/edr-linux-file-write.bpf.o" ]]; then
+  install -m 0755 "${ROOT}/edr_linux_file_write" "${LIB_DIR}/edr_linux_file_write"
+  install -m 0644 "${ROOT}/edr-linux-file-write.bpf.o" "${LIB_DIR}/edr-linux-file-write.bpf.o"
+fi
 for asset in forensic_collector forensic_collector_builtin velociraptor; do
   if [[ -f "${ROOT}/collector/${asset}" ]]; then
     install -m 0755 "${ROOT}/collector/${asset}" "${COLLECTOR_DIR}/${asset}"
   fi
 done
-if [[ -f "${ROOT}/edr-linux.bt" ]]; then
+if [[ "$preserve_ebpf_assets" == 0 && -f "${ROOT}/edr-linux.bt" ]]; then
   chmod 0644 "${LIB_DIR}/edr-linux.bt"
 fi
-if [[ -f "${ROOT}/edr-agent-ebpf.service" ]]; then
+if [[ "$preserve_ebpf_assets" == 0 && -f "${ROOT}/edr-agent-ebpf.service" ]]; then
   install -m 0644 "${ROOT}/edr-agent-ebpf.service" /etc/systemd/system/edr-agent-ebpf.service
 fi
 if [[ -f "$STRONG_PROFILE" ]]; then
@@ -92,7 +144,7 @@ fi
 if [[ "${EDR_ENABLE_STRONG_LINUX:-0}" == "1" ]]; then
   # Use the Agent's TOML parser on the actual installed config. Never replace
   # enrollment, trust or a pre-existing policy with a sample strong profile.
-  config_report="$("$INSTALL_BIN" --config "$CONFIG" --config-test)"
+  config_report="${config_report:-$("$INSTALL_BIN" --config "$CONFIG" --config-test)}"
   case "$config_report" in
     'linux_collection inotify=1 auditd=1 ebpf=1') audit=1; ebpf=1 ;;
     'linux_collection inotify=1 auditd=1 ebpf=0') audit=1; ebpf=0 ;;
@@ -108,7 +160,22 @@ if [[ "${EDR_ENABLE_STRONG_LINUX:-0}" == "1" ]]; then
     for asset in edr-ebpf-trace.sh edr-linux.bt edr-agent-ebpf.service; do
       [[ -f "${ROOT}/${asset}" ]] || { echo "eBPF 数据源缺少 $asset" >&2; exit 1; }
     done
-    "${LIB_DIR}/edr-ebpf-trace.sh" --check
+    # The early candidate preflight owns compilation before asset mutation.
+    :
+  fi
+  if (( ebpf )); then
+    # Reuse the existing selected Web roots. The native loader independently
+    # verifies each path in PID1's namespace and reports unsupported mounts.
+    install -d -m 0755 "$ETC_DIR"
+    writer_scopes=$(mktemp "${ETC_DIR}/.file-write.scopes.XXXXXX")
+    trap 'rm -f -- "$writer_scopes"' EXIT
+    for path in "${web_roots[@]}"; do
+      [[ -d "$path" ]] || continue
+      printf '%s\n' "$path" >> "$writer_scopes"
+    done
+    chmod 0600 "$writer_scopes"
+    mv -f -- "$writer_scopes" "${ETC_DIR}/file-write.scopes"
+    trap - EXIT
   fi
   if (( audit )); then
     install -m 0755 -d /etc/audit/rules.d
@@ -117,7 +184,7 @@ if [[ "${EDR_ENABLE_STRONG_LINUX:-0}" == "1" ]]; then
     cat "${ROOT}/edr-agent.rules" > "$rules"
     # auditctl refuses watches on missing paths. Re-running the asset installer
     # also picks up Web servers provisioned after the Agent.
-    for root in /var/www /usr/share/nginx/html /srv/www /opt/tomcat/webapps /var/lib/tomcat/webapps; do
+    for root in "${web_roots[@]}"; do
       if [[ -d "$root" ]]; then
         printf '%s\n' "-w $root -p wa -k edr_webroot" >> "$rules"
       fi

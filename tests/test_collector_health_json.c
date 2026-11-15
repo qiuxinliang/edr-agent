@@ -41,6 +41,12 @@ static void test_snapshot(int available, int diagnostic) {
   EdrCollectorHealth health = {0};
   health.disposition_accounting_available = available;
   health.queue_dropped = 7u;
+#ifdef __linux__
+  strcpy(health.file_writer.state, available ? "unsupported" : "degraded");
+  strcpy(health.file_writer.cause, available ? "kernel_hook_unavailable" : "stats_unavailable");
+  health.file_writer.dropped_unknown = !available;
+  health.file_writer.scope_count = 1;
+#endif
   health.file_write_path_resolved = 17u;
   health.file_write_payload_incomplete = 2u;
   for (size_t i = 0u; i < EDR_COLLECTOR_DROP_REASON_COUNT; ++i) {
@@ -70,6 +76,13 @@ static void test_snapshot(int available, int diagnostic) {
   assert(parsed && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(parsed, "end")));
   assert(number(parsed, "collector_dropped") == health.collector_dropped);
   assert(number(parsed, "queue_dropped") == 7u);
+#ifdef __linux__
+  const cJSON *writer = cJSON_GetObjectItemCaseSensitive(parsed, "linux_file_writer");
+  assert(cJSON_GetArraySize(writer) == (available ? 5 : 4) && number(writer, "scope_count") == 1);
+  assert((cJSON_GetObjectItemCaseSensitive(writer, "dropped") != NULL) == available);
+  assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(writer, "cause")),
+                 available ? "kernel_hook_unavailable" : "stats_unavailable"));
+#endif
   uint64_t total = reasons(cJSON_GetObjectItemCaseSensitive(parsed, "collector_drop_accounting"),
       available, "collector_rejections", drops, sizeof(drops) / sizeof(drops[0]));
   assert(total == (available ? health.collector_dropped : 0u));

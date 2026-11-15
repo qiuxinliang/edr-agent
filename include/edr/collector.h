@@ -4,6 +4,7 @@
 #ifndef EDR_COLLECTOR_H
 #define EDR_COLLECTOR_H
 
+#include "edr/linux_file_writer_status.h"
 #include "edr/error.h"
 #include "edr/shutdown_progress.h"
 #include <stdint.h>
@@ -102,6 +103,9 @@ typedef struct {
     int auditd_running;
     int ebpf_enabled;
     int ebpf_loaded;
+#ifdef __linux__
+    EdrLinuxFileWriterStatus file_writer;
+#endif
     uint64_t auditd_events;
     uint64_t ebpf_events;
     uint32_t collector_thread_id;

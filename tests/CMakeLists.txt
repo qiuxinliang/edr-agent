@@ -2626,3 +2626,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   edr_apply_test_warnings(test_listener_summary_linux)
   add_test(NAME listener_summary_linux COMMAND test_listener_summary_linux)
 endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_test(NAME linux_file_writer_launcher
+    COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_linux_file_writer_launcher.py)
+  set_tests_properties(linux_file_writer_launcher PROPERTIES TIMEOUT 20)
+endif()

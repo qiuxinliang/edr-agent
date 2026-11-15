@@ -710,12 +710,16 @@ static void test_storage_health_is_numeric_and_bounded(void) {
 }
 
 static void test_linux_sensor_projection(void) {
-  const char *body = "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p\",\"engine_health\":{\"sensor_health\":{\"auditd_enabled\":true,\"auditd_running\":false,\"auditd_events\":7,\"ebpf_enabled\":true,\"ebpf_loaded\":false,\"ebpf_events\":0,\"ebpf_last_error\":\"private detail\"}}}";
+  const char *body = "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p\",\"engine_health\":{\"sensor_health\":{\"auditd_enabled\":true,\"auditd_running\":false,\"auditd_events\":7,\"ebpf_enabled\":true,\"ebpf_loaded\":false,\"ebpf_events\":0,\"ebpf_last_error\":\"private detail\",\"linux_file_writer\":{\"state\":\"degraded\",\"cause\":\"status_stale\",\"scope_count\":1,\"events\":8,\"dropped\":2,\"file_path\":\"/private/forbidden\"}}}}";
   char reason[128];
   char *wire = edr_egress_health_project(body, reason, sizeof(reason));
   assert(wire);
   cJSON *out = cJSON_Parse(wire);
   cJSON *sensor = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(out, "engine_health"), "sensor_health");
+  cJSON *writer = cJSON_GetObjectItemCaseSensitive(sensor, "linux_file_writer");
+  assert(cJSON_GetArraySize(writer) == 5);
+  assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(writer, "cause")), "status_stale"));
+  assert(!strstr(wire, "/private/forbidden"));
   assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(sensor, "auditd_enabled")));
   assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(sensor, "auditd_running")));
   assert(cJSON_GetObjectItemCaseSensitive(sensor, "auditd_events")->valuedouble == 7);

@@ -1970,6 +1970,10 @@ static void apply_kv(Etw1Fields *f, const char *key, const char *val) {
   } else if (strcmp(key, "sha256") == 0 || strcmp(key, "file_sha256") == 0 || strcmp(key, "file_hash") == 0) {
     (void)etw1_copy_text(f, f->sha256, sizeof(f->sha256), val, EDR_ETW_TRUNC_EXE_HASH);
     append_sensor_kv(f, key, val);
+  } else if (strcmp(key, "linux_file_dev") == 0 || strcmp(key, "linux_file_inode") == 0 ||
+             strcmp(key, "linux_writer_tid") == 0 || strcmp(key, "linux_task_start_ns") == 0 ||
+             strcmp(key, "linux_event_boot_ns") == 0) {
+    append_sensor_kv(f, key, val);
   } else if (strcmp(key, "sensor") == 0 || strcmp(key, "provider") == 0 || strcmp(key, "scriptblock_id") == 0 ||
              strcmp(key, "amsi_result") == 0 || strcmp(key, "script_hash") == 0 ||
              strcmp(key, "module") == 0 ||
@@ -2632,6 +2636,14 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
         edr_behavior_mark_source_truncated(r, EDR_LINUX_DEPTH_LIMIT_MARKER);
       }
     }
+  }
+  if (slot->type == EDR_EVENT_FILE_WRITE && r->pid && slot->linux_child_start_ns &&
+      slot->linux_boot_epoch_s && !strcmp(r->syscall_sensor, "ebpf")) {
+    (void)copy_record_source_text(r, r->process_name, sizeof(r->process_name), ef.linux_exe_basename, "process_name");
+    r->process_start_key = slot->linux_child_start_ns;
+    r->process_creation_filetime_100ns = (slot->linux_boot_epoch_s + UINT64_C(11644473600)) *
+        UINT64_C(10000000) + slot->linux_child_start_ns / 100u;
+    (void)copy_text_exact(r->process_generation_source, sizeof(r->process_generation_source), "linux_task_start_boottime");
   }
 #endif
   apply_mitre_hints(r);

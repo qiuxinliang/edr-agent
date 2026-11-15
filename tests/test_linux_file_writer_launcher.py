@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""Root-only isolated launcher regression; no kernel probes or services run."""
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+
+@unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "Linux root fixture")
+class WriterLauncherTest(unittest.TestCase):
+    def run_case(self, writer):
+        with tempfile.TemporaryDirectory(prefix="edr-writer-launch-") as directory:
+            root = Path(directory)
+            (root / "bin").mkdir()
+            (root / "program").write_text("fixture")
+            core = root / "bin/bpftrace"
+            core.write_text("""#!/usr/bin/python3
+import sys,fcntl,os,time,json
+if '-e' in sys.argv: print('41 5a',end='');sys.exit(0)
+if '--help' in sys.argv: print('-d STAGE');sys.exit(0)
+time.sleep(.3)
+print(json.dumps({'core_nonblocking':bool(fcntl.fcntl(1,fcntl.F_GETFL)&os.O_NONBLOCK)}),flush=True)
+time.sleep(20)
+""")
+            core.chmod(0o755)
+            if writer is not None:
+                (root / "writer").write_text(writer)
+                (root / "writer").chmod(0o755)
+            launcher = Path(__file__).resolve().parents[1] / "install/linux/edr-ebpf-trace.sh"
+            # Isolate the installed absolute helper path, without adding a
+            # production option to select arbitrary privileged executables.
+            script = launcher.read_text().replace(
+                "WRITER=/usr/local/lib/edr-agent/edr_linux_file_write",
+                "WRITER=" + str(root / "writer"),
+            )
+            (root / "launch").write_text(script)
+            fifo = root / "fifo"
+            os.mkfifo(fifo, 0o600)
+            reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+            env = dict(os.environ, PATH=str(root / "bin") + ":" + os.environ["PATH"],
+                       EDR_EBPF_PROGRAM=str(root / "program"),
+                       EDR_LINUX_EBPF_TRACE_PIPE_PATH=str(fifo))
+            process = subprocess.Popen(["bash", str(root / "launch")], env=env,
+                                       start_new_session=True)
+            try:
+                rows, deadline = [], time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    try:
+                        data = os.read(reader, 8192)
+                    except BlockingIOError:
+                        data = b""
+                    if data:
+                        rows.extend(json.loads(line) for line in data.decode().splitlines())
+                    if len(rows) >= 2:
+                        break
+                    time.sleep(.05)
+                self.assertIsNone(process.poll(), "optional helper terminated core")
+                self.assertIn({"core_nonblocking": False}, rows)
+                return rows
+            finally:
+                os.killpg(process.pid, signal.SIGTERM)
+                process.wait(timeout=5)
+                os.close(reader)
+
+    def test_full_compile_preflight(self):
+        launcher = Path(__file__).resolve().parents[1] / "install/linux/edr-ebpf-trace.sh"
+        for modern in (False, True):
+            for code in (0, 134, 124, 99):
+                with self.subTest(modern=modern, code=code), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    fake = root / "bpftrace"
+                    fake.write_text("#!/usr/bin/python3\nimport sys,os\n"
+                        "if '-e' in sys.argv: print('41 5a',end='');sys.exit(0)\n"
+                        + "if '--help' in sys.argv: print(" + repr('--emit-elf FILE -d STAGE' if modern else '--emit-elf FILE -d debug') + ");sys.exit(0)\n"
+                        + "expected='--emit-elf'\n"
+                        + "assert sys.argv[1]==expected and len(sys.argv)==4,sys.argv\n"
+                        + "assert os.path.isfile(sys.argv[-1])\n"
+                        + ("open(sys.argv[2],'wb').write(bytes.fromhex('7f454c460001'))\n" if code==0 else "")
+                        + "sys.exit(" + str(0 if code==99 else code) + ")\n")
+                    fake.chmod(0o755)
+                    program = root / "probe.bt"
+                    program.write_text("BEGIN { exit(); }")
+                    env = dict(os.environ, PATH=str(root)+":"+os.environ['PATH'], EDR_EBPF_PROGRAM=str(program))
+                    result = subprocess.run(['bash', str(launcher), '--check'], env=env, capture_output=True, timeout=10)
+                    self.assertEqual(result.returncode, 0 if code==0 else 1, result.stderr)
+                    if code: self.assertIn(b'full Linux probe compile preflight', result.stderr)
+
+    def test_native_install_rejects_before_overwrite_and_skips_probe_for_audit(self):
+        source = Path(__file__).resolve().parents[1] / "install/linux/install.sh"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            etc = root / 'etc'
+            etc.mkdir()
+            config = etc / 'agent.toml'
+            config.write_text('preserved enrollment')
+            installed = root / 'installed-agent'
+            installed.write_text('old executable')
+            candidate = root / 'edr_agent'
+            candidate.write_text('#!/bin/sh\nprintf "%s\\n" "$TEST_COLLECTION_REPORT"\n')
+            candidate.chmod(0o755)
+            (root/'edr-linux.bt').write_text('candidate probe')
+            marker = root / 'probe-called'
+            (root/'edr-ebpf-trace.sh').write_text('#!/bin/sh\ntouch "'+str(marker)+'"\nexit 23\n')
+            script = source.read_text().replace('ETC_DIR="/etc/edr-agent"', 'ETC_DIR="'+str(etc)+'"').replace('INSTALL_BIN="/usr/local/bin/edr_agent"', 'INSTALL_BIN="'+str(installed)+'"')
+            (root/'install.sh').write_text(script)
+            env = dict(os.environ, EDR_ENABLE_STRONG_LINUX='1', TEST_COLLECTION_REPORT='linux_collection inotify=1 auditd=1 ebpf=1')
+            result = subprocess.run(['bash', str(root/'install.sh')], env=env, capture_output=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue(marker.exists())
+            self.assertEqual(installed.read_text(), 'old executable')
+            self.assertEqual(config.read_text(), 'preserved enrollment')
+            marker.unlink()
+            env['TEST_COLLECTION_REPORT']='linux_collection inotify=1 auditd=1 ebpf=0'
+            result = subprocess.run(['bash', str(root/'install.sh'), '--collector-preflight', str(candidate), str(config)], env=env, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(marker.exists())
+
+    def test_unvalidated_repair_preserves_managed_source_assets(self):
+        source = Path(__file__).resolve().parents[1] / "install/linux/install.sh"
+        for state, audit_only in (('active',False),('enabled',False),('none',False),('active',True),('enabled',True)):
+            with self.subTest(state=state,audit_only=audit_only), tempfile.TemporaryDirectory() as directory:
+                root=Path(directory); etc=root/'etc'; etc.mkdir(); lib=root/'lib'; lib.mkdir(); tools=root/'tools';tools.mkdir()
+                (etc/'agent.toml').write_text('existing enrollment')
+                (root/'edr_agent').write_text('#!/bin/sh\necho linux_collection inotify=1 auditd=1 ebpf=0\n')
+                (root/'edr_agent').chmod(0o755)
+                (root/'edr-agent.rules').write_text('# isolated audit fixture\n')
+                (tools/'augenrules').write_text('#!/bin/sh\nexit 0\n')
+                (tools/'augenrules').chmod(0o755)
+                assets=('edr-linux.bt','edr-ebpf-trace.sh','edr_linux_file_write','edr-linux-file-write.bpf.o')
+                for asset in assets:
+                    (root/asset).write_text('candidate '+asset)
+                    (lib/asset).write_text('old '+asset)
+                (tools/'systemctl').write_text('#!/bin/sh\n[ "$1" = "is-'+state+'" ]\n')
+                (tools/'systemctl').chmod(0o755)
+                script=source.read_text().replace('ETC_DIR="/etc/edr-agent"','ETC_DIR="'+str(etc)+'"').replace('LIB_DIR="/usr/local/lib/edr-agent"','LIB_DIR="'+str(lib)+'"').replace('INSTALL_BIN="/usr/local/bin/edr_agent"','INSTALL_BIN="'+str(root/'installed')+'"')
+                script=script.replace('/etc/audit/rules.d',str(root/'audit-rules'))
+                (root/'install.sh').write_text(script)
+                env=dict(os.environ, PATH=str(tools)+':'+os.environ['PATH'], EDR_ENABLE_STRONG_LINUX='1' if audit_only else '0')
+                result=subprocess.run(['bash',str(root/'install.sh')],env=env,capture_output=True,timeout=10)
+                self.assertEqual(result.returncode,0,result.stderr)
+                for asset in assets:
+                    self.assertEqual((lib/asset).read_text(),('candidate ' if state=='none' else 'old ')+asset)
+                self.assertEqual((etc/'agent.toml').read_text(),'existing enrollment')
+
+    def test_missing_helper_keeps_core(self):
+        rows = self.run_case(None)
+        self.assertTrue(any(row.get("cause") == "helper_missing" for row in rows))
+
+    def test_failed_helper_keeps_core_and_separate_output_description(self):
+        rows = self.run_case("""#!/usr/bin/python3
+import fcntl,os,json
+fcntl.fcntl(1,fcntl.F_SETFL,fcntl.fcntl(1,fcntl.F_GETFL)|os.O_NONBLOCK)
+print(json.dumps({'writer_nonblocking':True}),flush=True)
+raise SystemExit(77)
+""")
+        self.assertIn({"writer_nonblocking": True}, rows)
+
+
+if __name__ == "__main__":
+    unittest.main()

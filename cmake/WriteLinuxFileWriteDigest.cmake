@@ -1,0 +1,5 @@
+if(NOT DEFINED OBJECT OR NOT DEFINED OUTPUT)
+  message(FATAL_ERROR "Linux file writer object and output header are required")
+endif()
+file(SHA256 "${OBJECT}" object_sha)
+file(WRITE "${OUTPUT}" "#define EDR_LINUX_FILE_WRITE_OBJECT_SHA256 \"${object_sha}\"\n")

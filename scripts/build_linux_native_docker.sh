@@ -81,15 +81,17 @@ for attempt in 1 2 3 4 5; do
   sleep 8
 done
 
-BASE_PKGS="build-essential libauparse-dev libaudit-dev libcap-ng-dev cmake ninja-build pkg-config ca-certificates curl git python3 libsqlite3-dev libssl-dev tar unzip zip"
+BASE_PKGS="build-essential libauparse-dev libaudit-dev libcap-ng-dev cmake ninja-build pkg-config ca-certificates curl git python3 libsqlite3-dev libssl-dev libcurl4-openssl-dev libyara-dev libzstd-dev tar unzip zip clang libelf-dev zlib1g-dev flex bison autoconf autoconf-archive automake libtool gettext autopoint gawk"
 apt-get install -y -qq --no-install-recommends ${BASE_PKGS}
 
 case "$(uname -m)" in
   x86_64|amd64)
     PCRE2_TARGET="linux/amd64"
+    TRIPLET=x64-linux
     ;;
   aarch64|arm64)
     PCRE2_TARGET="linux/arm64"
+    TRIPLET=arm64-linux
     ;;
   *)
     echo "unsupported container CPU for native production matcher: $(uname -m)" >&2
@@ -97,11 +99,27 @@ case "$(uname -m)" in
     ;;
 esac
 
-# The mounted checkout remains read-only. vcpkg writes buildtrees/downloads
-# beside its checkout, so make a disposable clean copy before bootstrapping.
-cp -a /vcpkg-source /tmp/edr-pcre2-vcpkg
-rm -f /tmp/edr-pcre2-vcpkg/vcpkg /tmp/edr-pcre2-vcpkg/vcpkg.exe
+# Verify the mounted authority, then clone just its tracked source. Ignored
+# packages/buildtrees in a developer checkout must never supply a native probe.
+git config --global --add safe.directory /vcpkg-source
+PYTHONPATH=/work/scripts python3 -c "
+from pathlib import Path
+from produce_pcre2_matcher_contract import load_authority, verify_clean_pinned_vcpkg
+verify_clean_pinned_vcpkg(Path(\"/vcpkg-source\"), load_authority()[0])
+"
+git clone --quiet --no-hardlinks /vcpkg-source /tmp/edr-pcre2-vcpkg
+git -C /tmp/edr-pcre2-vcpkg remote set-url origin https://github.com/microsoft/vcpkg.git
 /tmp/edr-pcre2-vcpkg/bootstrap-vcpkg.sh -disableMetrics
+
+# Use the same locked checkout as the matcher. Only the producer needs a BPF
+# compiler and static libbpf. The managed probe is a separate executable.
+/tmp/edr-pcre2-vcpkg/vcpkg install pkgconf --classic --triplet "$TRIPLET" \
+  --x-install-root=/tmp/edr-file-write-libs
+# The locked libbpf port needs pkgconf --env-only (absent in Jammy pkg-config).
+VCPKG_KEEP_ENV_VARS=PKG_CONFIG PKG_CONFIG="/tmp/edr-file-write-libs/$TRIPLET/tools/pkgconf/pkgconf" \
+  /tmp/edr-pcre2-vcpkg/vcpkg install libbpf --classic --triplet "$TRIPLET" \
+  --x-install-root=/tmp/edr-file-write-libs
+export PKG_CONFIG_PATH="/tmp/edr-file-write-libs/$TRIPLET/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 
 BUILD_TESTS=OFF
 if [[ "${EDR_RUN_CTEST:-0}" == "1" ]]; then
@@ -109,6 +127,7 @@ if [[ "${EDR_RUN_CTEST:-0}" == "1" ]]; then
 fi
 
 cmake -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DEDR_WITH_LINUX_FILE_WRITE=ON \
   -DEDR_REQUIRE_PCRE2=ON \
   -DEDR_WITH_INGEST_HTTPS_OPENSSL=ON \
   -DEDR_REQUIRE_HTTPS_REST=ON \
@@ -121,8 +140,10 @@ if [[ "${EDR_RUN_CTEST:-0}" == "1" ]]; then
   cmake --build /build -j"$(nproc 2>/dev/null || echo 4)" 2>&1 | tee /build/build.log
   ctest --test-dir /build --output-on-failure -j"$(nproc 2>/dev/null || echo 4)" 2>&1 | tee /build/ctest.log
 else
-  cmake --build /build --target edr_agent -j"$(nproc 2>/dev/null || echo 4)" 2>&1 | tee /build/build.log
+  cmake --build /build --target edr_agent forensic_collector -j"$(nproc 2>/dev/null || echo 4)" 2>&1 | tee /build/build.log
 fi
+python3 /work/scripts/package_linux_native.py /build "${PCRE2_TARGET#linux/}" \
+  "/tmp/edr-file-write-libs/$TRIPLET/share/libbpf/copyright"
 '
 
 echo "OK: 本机 Linux 产物与已验证 matcher contract 见 ${BUILD_DIR}/（容器内原生目标）"

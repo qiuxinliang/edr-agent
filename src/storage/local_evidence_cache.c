@@ -1,3 +1,4 @@
+#include "edr/utf8_text.h"
 #include "edr/egress_request_policy.h"
 #include "edr/validation_trace.h"
 #include "edr/local_evidence_cache.h"
@@ -4111,39 +4112,10 @@ static int upsert_registry_sqlite(const EdrBehaviorRecord *r) {
   return rc == SQLITE_DONE ? 0 : -1;
 }
 
-static int manifest_utf8_bytes_valid(const char *text, size_t length) {
-  const unsigned char *p = (const unsigned char *)text;
-  const unsigned char *end;
-  if (!text && length != 0u) return 0;
-  end = p + length;
-  while (p < end) {
-    unsigned char c = *p++;
-    if (c == 0u) return 0;
-    if (c <= 0x7fu) continue;
-    if (c >= 0xc2u && c <= 0xdfu) {
-      if ((size_t)(end - p) < 1u || (p[0] & 0xc0u) != 0x80u) return 0;
-      p += 1;
-    } else if (c >= 0xe0u && c <= 0xefu) {
-      if ((size_t)(end - p) < 2u || (p[0] & 0xc0u) != 0x80u ||
-          (p[1] & 0xc0u) != 0x80u ||
-          (c == 0xe0u && p[0] < 0xa0u) || (c == 0xedu && p[0] > 0x9fu)) return 0;
-      p += 2;
-    } else if (c >= 0xf0u && c <= 0xf4u) {
-      if ((size_t)(end - p) < 3u || (p[0] & 0xc0u) != 0x80u ||
-          (p[1] & 0xc0u) != 0x80u ||
-          (p[2] & 0xc0u) != 0x80u || (c == 0xf0u && p[0] < 0x90u) ||
-          (c == 0xf4u && p[0] > 0x8fu)) return 0;
-      p += 3;
-    } else {
-      return 0;
-    }
-  }
-  return 1;
-}
 
 static int manifest_utf8_valid(const char *text) {
   const char *value = text ? text : "";
-  return manifest_utf8_bytes_valid(value, strlen(value));
+  return edr_utf8_text_valid(value, strlen(value));
 }
 
 static cJSON *manifest_create_object(void) {
@@ -5272,7 +5244,7 @@ static int sqlite_migrate_legacy_context_artifacts(void) {
     if (sqlite3_column_type(select_st, 4) != SQLITE_TEXT || !manifest_json ||
         manifest_bytes <= 0 ||
         (size_t)manifest_bytes > EDR_EVIDENCE_MANIFEST_MAX_BYTES ||
-        !manifest_utf8_bytes_valid(manifest_json, (size_t)manifest_bytes)) {
+        !edr_utf8_text_valid(manifest_json, (size_t)manifest_bytes)) {
       set_error("legacy context manifest invalid");
       goto row_done;
     }
