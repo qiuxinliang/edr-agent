@@ -21,15 +21,19 @@ tracepoint:sched:sched_process_exec
     $ancestor = $next;
   }
   $depth_complete = $ancestor->tgid == 1;
+  $actor = $t->mm->exe_file->f_path.dentry->d_name;
+  $actor_count = $actor.len < 64 ? $actor.len : 0;
   $n = $t->mm->arg_end - $t->mm->arg_start;
   // Keep the bpftrace stack bounded. The consumer checks argv_len and the
   // trailing NUL before using the two chunks as a complete command.
   $first = $n > 64 ? 64 : $n;
   $second = $n > 128 ? 64 : ($n > 64 ? $n - 64 : 0);
-  printf("edr syscall=execve success=yes pid=%d ppid=%d start_ns=%llu parent_start_ns=%llu ancestry_depth=%u ancestry_complete=%u parent_hex=\"%rh\" exe_hex=\"%rh\" argv_len=%lu argv_hex=\"%rh%rh\"\n",
+  // The tracepoint filename is not the executable image (notably for scripts).
+  // Keep its legacy field empty instead of allocating an untrusted extra buffer.
+  printf("edr syscall=execve success=yes pid=%d ppid=%d start_ns=%llu parent_start_ns=%llu ancestry_depth=%u ancestry_complete=%u parent_hex=\"%rh\" exe_hex=\"\" actor_len=%u actor_hex=\"%rh\" argv_len=%lu argv_hex=\"%rh%rh\"\n",
          pid, $parent->tgid, $t->group_leader->start_boottime, $parent->start_boottime, $depth, $depth_complete,
          buf(str($parent_addr, 16), 16),
-         buf(str(args->filename, 64), 64), $n, buf(uptr($t->mm->arg_start), $first),
+         $actor.len, buf($actor.name, $actor_count), $n, buf(uptr($t->mm->arg_start), $first),
          buf(uptr($t->mm->arg_start + 64), $second));
 }
 

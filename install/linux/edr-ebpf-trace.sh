@@ -20,23 +20,25 @@ if [[ ! -f "$PROGRAM" ]]; then
   exit 1
 fi
 
-# Older bpftrace accepts "%rh" but renders printable bytes verbatim. Such
-# output is ambiguous for filenames containing quotes and record separators.
-export BPFTRACE_MAX_STRLEN=64
+# Some bpftrace releases include the four-byte buffer header in this limit.
+# Each of the two exec argument chunks needs 64 usable bytes.
+export BPFTRACE_MAX_STRLEN=68
 hex_command=(bpftrace)
 if [[ "${1:-}" == "--check" ]]; then
   command -v timeout >/dev/null 2>&1 || { echo "full probe preflight requires timeout (coreutils)" >&2; exit 1; }
   hex_command=(timeout --kill-after=5s 60s bpftrace)
 fi
-if check=$("${hex_command[@]}" -q -e 'BEGIN { printf("%rh", buf("AZ", 2)); exit(); }'); then
+printf -v probe_text 'AZ%.0s' {1..32}
+printf -v expected_hex '41 5a %.0s' {1..32}
+if check=$("${hex_command[@]}" -q -e "BEGIN { printf(\"%rh\", buf(\"$probe_text\", 64)); exit(); }"); then
   :
 else
   result=$?
   echo "Linux probe hex-format preflight failed (exit=$result); check tool/kernel compatibility or timeout" >&2
   exit 1
 fi
-if [[ "$check" != "41 5a" ]]; then
-  echo "bpftrace must support %rh hex bytes (validated with 0.20.2); auditd is independently configurable" >&2
+if [[ "$check" != "${expected_hex% }" ]]; then
+  echo "bpftrace must emit all 64 bytes of a %rh buffer as hex; check its buffer limit and version" >&2
   exit 1
 fi
 if [[ "${1:-}" == "--check" ]]; then

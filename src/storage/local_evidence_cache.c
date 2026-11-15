@@ -1222,6 +1222,12 @@ static void repair_child_parent_edges(const EdrBehaviorRecord *parent,
   }
 }
 
+/* Linux task birth survives exec; self-image facts belong to the observed exec. */
+static int linux_exec_observation(const EdrBehaviorRecord *r) {
+  return r->type == EDR_EVENT_PROCESS_CREATE &&
+         (!strcmp(r->syscall_sensor, "ebpf") || !strcmp(r->syscall_sensor, "auditd"));
+}
+
 static void process_cache_update(const EdrBehaviorRecord *r) {
   if (!should_update_process_cache(r)) {
     return;
@@ -1292,6 +1298,11 @@ static void process_cache_update(const EdrBehaviorRecord *r) {
   } else if (incoming_generation_known) {
     p->generation = incoming_generation;
   }
+  /* exec changes the image without changing Linux task birth identity. */
+  const int linux_exec = linux_exec_observation(r) &&
+      edr_process_create_is_lifecycle_authoritative(r);
+  if ((!strcmp(r->syscall_sensor, "ebpf") || !strcmp(r->syscall_sensor, "auditd")) && p->last_seen_ns > 0 &&
+      (incoming_time_ns <= 0 || incoming_time_ns < p->last_seen_ns)) return;
   p->pid = r->pid;
   edr_parent_pid_merge(&p->ppid, &p->parent_pid_state, r->ppid, r->parent_pid_state);
   if (p->parent_pid_state == EDR_PARENT_PID_CONFLICT ||
@@ -1304,7 +1315,8 @@ static void process_cache_update(const EdrBehaviorRecord *r) {
     p->parent_process_generation_source[0] = '\0';
     incoming_parent_generation_known = 0;
   }
-  p->last_seen_ns = record_time_ns(r);
+  int64_t observed_time_ns = record_time_ns(r);
+  if (observed_time_ns > p->last_seen_ns) p->last_seen_ns = observed_time_ns;
   if (strcmp(r->parent_resolution_source, "parent_generation_conflict") == 0) {
     copy_s(p->parent_process_generation_source,
            sizeof(p->parent_process_generation_source), "parent_generation_conflict");
@@ -1334,6 +1346,10 @@ static void process_cache_update(const EdrBehaviorRecord *r) {
     }
     copy_s(p->tenant_id, sizeof(p->tenant_id), r->tenant_id);
   }
+  if (linux_exec) {
+    p->name[0] = p->path[0] = p->cmdline[0] = p->exe_hash[0] = 0;
+    p->path_truncated_fields[0] = p->cmdline_truncated_fields[0] = 0;
+  }
   if (r->process_name[0]) {
     copy_s(p->name, sizeof(p->name), r->process_name);
   } else if (r->exe_path[0] && !p->name[0]) {
@@ -1353,7 +1369,7 @@ static void process_cache_update(const EdrBehaviorRecord *r) {
 #if defined(EDR_HAVE_SQLITE)
   /* Hydrate once per cold lifetime, including an empty first command, not on
    * every ordinary event/cache miss. Sparse metadata must not mask SQL facts. */
-  if (command_cache_cold && !p->cmdline[0]) hydrate_process_command(p);
+  if (command_cache_cold && !linux_exec && !p->cmdline[0]) hydrate_process_command(p);
 #else
   (void)command_cache_cold;
 #endif
@@ -1458,6 +1474,7 @@ void edr_local_evidence_cache_enrich_behavior(EdrBehaviorRecord *r) {
     if (r) edr_validation_trace_event(r, "parent_cache", "cache_actor_unbound");
     return;
   }
+  const int use_cached_image = !linux_exec_observation(r);
   const char *cache_reason = "cache_miss";
   evidence_cache_lock();
   if (strcmp(r->parent_resolution_status, "CONFLICT") == 0 ||
@@ -1506,15 +1523,15 @@ void edr_local_evidence_cache_enrich_behavior(EdrBehaviorRecord *r) {
       if (r->parent_pid_state == EDR_PARENT_PID_CONFLICT ||
           r->parent_pid_state == EDR_PARENT_PID_INVALID)
         edr_behavior_clear_parent_context(r);
-      if (!r->process_name[0] && p->name[0]) {
+      if (use_cached_image && !r->process_name[0] && p->name[0]) {
         copy_s(r->process_name, sizeof(r->process_name), p->name);
       }
-      if (!r->exe_path[0] && p->path[0]) {
+      if (use_cached_image && !r->exe_path[0] && p->path[0]) {
         const int exact = copy_s(r->exe_path, sizeof(r->exe_path), p->path);
         apply_cached_field_provenance(r, p->path_truncated_fields);
         if (!exact) apply_cached_field_provenance(r, "source.exe_path");
       }
-      if (!r->cmdline[0] && p->cmdline[0] && command_quality_known(p)) {
+      if (use_cached_image && !r->cmdline[0] && p->cmdline[0] && command_quality_known(p)) {
         const int exact = copy_s(r->cmdline, sizeof(r->cmdline), p->cmdline);
         apply_cached_field_provenance(r, p->cmdline_truncated_fields);
         if (!exact) apply_cached_field_provenance(r, "source.cmdline");
@@ -1586,7 +1603,7 @@ void edr_local_evidence_cache_enrich_behavior(EdrBehaviorRecord *r) {
       if (r->token_elevation == 0u && p->token_elevation != 0u) {
         r->token_elevation = p->token_elevation;
       }
-      if (!r->exe_hash[0] && p->exe_hash[0]) {
+      if (use_cached_image && !r->exe_hash[0] && p->exe_hash[0]) {
         copy_s(r->exe_hash, sizeof(r->exe_hash), p->exe_hash);
       }
       if (!r->current_directory[0] && p->current_directory[0]) {
@@ -3850,6 +3867,7 @@ static int upsert_process_sqlite(const EdrBehaviorRecord *r) {
      * restarted lifetime in SQLite. */
     return 0;
   }
+  const int linux_exec = linux_exec_observation(r) && edr_process_create_is_lifecycle_authoritative(r);
   if (!sqlite_physical_write_allow(sizeof(*r))) return -1;
   parent_known = record_parent_snapshot(r, &parent_snapshot);
   command_record_provenance(r, command_fields);
@@ -3872,7 +3890,7 @@ static int upsert_process_sqlite(const EdrBehaviorRecord *r) {
   {
     sqlite3_stmt *identity_st = NULL;
     const char *identity_sql =
-        "SELECT identity_quality,cmdline,cmdline_truncated_fields,ppid,parent_pid_state FROM process_cache WHERE endpoint_id=? AND pid=? "
+        "SELECT identity_quality,cmdline,cmdline_truncated_fields,ppid,parent_pid_state,last_seen_ns FROM process_cache WHERE endpoint_id=? AND pid=? "
         "AND process_start_key=? AND process_creation_filetime_100ns=? AND tenant_id=? LIMIT 1;";
     if (sqlite3_prepare_v2(s_db, identity_sql, -1, &identity_st, NULL) !=
         SQLITE_OK) {
@@ -3886,6 +3904,10 @@ static int upsert_process_sqlite(const EdrBehaviorRecord *r) {
     bind_text(identity_st, 5, r->tenant_id);
     int read_rc = sqlite3_step(identity_st);
     if (read_rc == SQLITE_ROW) {
+      if ((!strcmp(r->syscall_sensor, "ebpf") || !strcmp(r->syscall_sensor, "auditd")) && (r->event_time_ns <= 0 || r->event_time_ns < sqlite3_column_int64(identity_st, 5))) {
+        sqlite3_finalize(identity_st);
+        return 0;
+      }
       uint32_t previous_ppid = (uint32_t)sqlite3_column_int64(identity_st, 3);
       uint8_t previous_state = (uint8_t)sqlite3_column_int(identity_st, 4);
       edr_parent_pid_merge(&previous_ppid, &previous_state, durable_ppid, durable_parent_state);
@@ -3896,7 +3918,7 @@ static int upsert_process_sqlite(const EdrBehaviorRecord *r) {
       preserve_stronger_identity =
           identity_quality_rank(current_quality) >
           identity_quality_rank(r->identity_quality);
-      replace_command = command_fact_should_replace(
+      replace_command = linux_exec || command_fact_should_replace(
           (const char *)sqlite3_column_text(identity_st, 1),
           (const char *)sqlite3_column_text(identity_st, 2), r->cmdline, command_fields);
     } else if (read_rc != SQLITE_DONE) {
@@ -3919,10 +3941,10 @@ static int upsert_process_sqlite(const EdrBehaviorRecord *r) {
       "ppid=CASE WHEN process_cache.process_start_key IS NOT excluded.process_start_key OR "
       "process_cache.process_creation_filetime_100ns IS NOT excluded.process_creation_filetime_100ns "
       "THEN excluded.ppid WHEN excluded.ppid<>0 THEN excluded.ppid ELSE process_cache.ppid END,"
-      "name=CASE WHEN process_cache.process_start_key IS NOT excluded.process_start_key OR "
+      "name=CASE WHEN ?28 OR process_cache.process_start_key IS NOT excluded.process_start_key OR "
       "process_cache.process_creation_filetime_100ns IS NOT excluded.process_creation_filetime_100ns "
       "THEN excluded.name WHEN excluded.name<>'' THEN excluded.name ELSE process_cache.name END,"
-      "path=CASE WHEN process_cache.process_start_key IS NOT excluded.process_start_key OR "
+      "path=CASE WHEN ?28 OR process_cache.process_start_key IS NOT excluded.process_start_key OR "
       "process_cache.process_creation_filetime_100ns IS NOT excluded.process_creation_filetime_100ns "
       "THEN excluded.path WHEN excluded.path<>'' THEN excluded.path ELSE process_cache.path END,"
       "cmdline=CASE WHEN process_cache.process_start_key IS NOT excluded.process_start_key OR "
@@ -3974,7 +3996,7 @@ static int upsert_process_sqlite(const EdrBehaviorRecord *r) {
       "logon_id=CASE WHEN process_cache.process_start_key IS NOT excluded.process_start_key OR process_cache.process_creation_filetime_100ns IS NOT excluded.process_creation_filetime_100ns THEN excluded.logon_id WHEN excluded.logon_id<>'' THEN excluded.logon_id ELSE process_cache.logon_id END,"
       "identity_source=CASE WHEN process_cache.process_start_key IS NOT excluded.process_start_key OR process_cache.process_creation_filetime_100ns IS NOT excluded.process_creation_filetime_100ns THEN excluded.identity_source WHEN excluded.identity_source<>'' THEN excluded.identity_source ELSE process_cache.identity_source END,"
       "identity_quality=CASE WHEN process_cache.process_start_key IS NOT excluded.process_start_key OR process_cache.process_creation_filetime_100ns IS NOT excluded.process_creation_filetime_100ns THEN excluded.identity_quality WHEN excluded.identity_quality<>'' THEN excluded.identity_quality ELSE process_cache.identity_quality END,"
-      "exe_hash=CASE WHEN process_cache.process_start_key IS NOT excluded.process_start_key OR process_cache.process_creation_filetime_100ns IS NOT excluded.process_creation_filetime_100ns THEN excluded.exe_hash WHEN excluded.exe_hash<>'' THEN excluded.exe_hash ELSE process_cache.exe_hash END "
+      "exe_hash=CASE WHEN ?28 OR process_cache.process_start_key IS NOT excluded.process_start_key OR process_cache.process_creation_filetime_100ns IS NOT excluded.process_creation_filetime_100ns THEN excluded.exe_hash WHEN excluded.exe_hash<>'' THEN excluded.exe_hash ELSE process_cache.exe_hash END "
       "WHERE process_cache.process_start_key IS NULL OR process_cache.process_start_key='' OR "
       "process_cache.process_creation_filetime_100ns IS NULL OR "
       "process_cache.process_creation_filetime_100ns='' OR "
@@ -4023,6 +4045,7 @@ static int upsert_process_sqlite(const EdrBehaviorRecord *r) {
   bind_text(st, 25, command_fields);
   sqlite3_bind_int(st, 26, replace_command);
   sqlite3_bind_int(st, 27, durable_parent_state);
+  sqlite3_bind_int(st, 28, linux_exec);
   int rc = sqlite3_step(st);
   if (rc != SQLITE_DONE) {
     set_error("upsert process_cache failed");

@@ -312,8 +312,8 @@ static int ebpf_copy_text(const char *line, const char *hex_key, const char *leg
   int len = ebpf_bytes(line, hex_key, bytes, sizeof(bytes) - 1u);
   if (len < 0) return 0;
   /* str() reserves its last byte for NUL. A 63-byte path may be a prefix. */
-  if (strcmp(out_key, "img") == 0 && len >= 63 && !memchr(bytes, 0, 63u))
-    return audit_append_field(buf, cap, "source_truncated_fields", "source.exe_path,source.process_name");
+  if ((strcmp(out_key, "img") == 0 || strcmp(out_key, "img_raw") == 0) && len >= 63 && !memchr(bytes, 0, 63u))
+    return audit_append_field(buf, cap, "source_truncated_fields", strcmp(out_key, "img") == 0 ? "source.exe_path,source.process_name" : "source.image_path_raw");
   bytes[len] = 0;
   return audit_append_field(buf, cap, out_key, (const char *)bytes);
 }
@@ -364,9 +364,9 @@ static int ebpf_exec_args(const char *line, char *buf, size_t cap) {
   return audit_append_field(buf, cap, "cmd", command);
 }
 
-/* Only the managed producer snapshots d_name on the connecting task's
+/* Only the managed producer snapshots d_name on the observed task's
  * executable object. comm and argv[0] are independently mutable. */
-static int ebpf_network_actor(const char *line, char *out, size_t cap) {
+static int ebpf_executable_actor(const char *line, char *out, size_t cap) {
   if (!audit_field(line, "actor_len=")) return 1;
   long len = audit_long_field(line, "actor_len=", -1);
   unsigned char name[64];
@@ -772,11 +772,14 @@ static void push_ebpf_trace_event(const char *line, int trusted_fifo) {
        (!audit_copy_optional(line, "ppid=", "ppid", (char *)slot.data, sizeof(slot.data)) ||
         !ebpf_copy_text(line, "parent_hex=", "parent=", "parent_comm", (char *)slot.data, sizeof(slot.data)) ||
         !ebpf_exec_args(line, (char *)slot.data, sizeof(slot.data)))) ||
-      (type == EDR_EVENT_NET_CONNECT && trusted_fifo &&
-       !ebpf_network_actor(line, (char *)slot.data, sizeof(slot.data))) ||
+      ((type == EDR_EVENT_NET_CONNECT || type == EDR_EVENT_PROCESS_CREATE) && trusted_fifo &&
+       !ebpf_executable_actor(line, (char *)slot.data, sizeof(slot.data))) ||
       (type == EDR_EVENT_NET_CONNECT && !ebpf_socket(line, (char *)slot.data, sizeof(slot.data))) ||
       !ebpf_copy_text(line, "comm_hex=", "comm=", "process", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
-      !ebpf_copy_text(line, "exe_hex=", "exe=", "img", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
+      !ebpf_copy_text(line, "exe_hex=", "exe=",
+                      type == EDR_EVENT_PROCESS_CREATE && trusted_fifo && audit_field(line, "actor_len=")
+                          ? "img_raw" : "img",
+                      (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
       !audit_copy_optional(line, "file=", "file", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
       !audit_copy_optional(line, "path=", "file", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
       !audit_copy_optional(line, "dst=", "dst", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||

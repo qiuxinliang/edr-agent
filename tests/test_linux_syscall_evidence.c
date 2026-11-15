@@ -93,6 +93,34 @@ static void check_linux_chain(void) {
   edr_behavior_from_slot(&captured, &r);
   assert(r.pid == 42 && r.ppid == 41 && !strcmp(r.parent_name, "nginx") && !r.parent_path[0]);
   assert(!strcmp(r.cmdline, "sh -i") && !strcmp(r.exe_path, "/bin/sh"));
+  /* The requested script and argv0 do not identify its kernel interpreter. */
+  push_ebpf_trace_event("edr syscall=execve pid=42 exe_hex=\"2f746d702f73637269707400\" actor_len=4 actor_hex=\"64617368\" argv_len=6 argv_hex=\"6e67696e7800\"", 1);
+  edr_behavior_from_slot(&captured, &r);
+  assert(!strcmp(r.process_name, "dash") && !r.exe_path[0]);
+  assert(!strcmp(r.image_path_resolution_source,"linux_task_exe_basename"));
+  push_ebpf_trace_event("edr syscall=execve pid=42 exe_hex=\"2f62696e2f6461736800\" actor_len=4 actor_hex=\"64617368\"", 1);
+  edr_behavior_from_slot(&captured, &r);
+  assert(!strcmp(r.process_name, "dash") && !r.exe_path[0] && !strcmp(r.image_path_raw, "/bin/dash"));
+  push_ebpf_trace_event("edr syscall=execve pid=42 exe_hex=\"2f62696e2f736800\" actor_len=64 actor_hex=\"64617368\" argv_len=6 argv_hex=\"6e67696e7800\"", 1);
+  edr_behavior_from_slot(&captured, &r);
+  assert(!r.process_name[0] && !r.exe_path[0] &&
+         edr_behavior_source_field_truncated(&r, "source.process_name"));
+  push_ebpf_trace_event("edr syscall=execve pid=42 exe_hex=\"2f62696e2f736800\" actor_len=4 actor_hex=\"64612f68\"", 1);
+  edr_behavior_from_slot(&captured, &r);
+  assert(!r.process_name[0] && !r.exe_path[0]);
+  /* Same basename scripts or symlinks cannot establish an executable path. */
+  push_ebpf_trace_event("edr syscall=execve pid=42 exe_hex=\"2f746d702f6461736800\" actor_len=4 actor_hex=\"64617368\"", 1);
+  edr_behavior_from_slot(&captured, &r);
+  assert(!r.exe_path[0] && !strcmp(r.process_name, "dash") && !strcmp(r.image_path_raw, "/tmp/dash"));
+  char requested_long[127];
+  memset(requested_long, '6', 126); requested_long[126] = 0;
+  char actor_line[400];
+  snprintf(actor_line, sizeof(actor_line), "edr syscall=execve pid=42 exe_hex=\"%s00\" actor_len=4 actor_hex=\"64617368\"", requested_long);
+  push_ebpf_trace_event(actor_line, 1);
+  edr_behavior_from_slot(&captured, &r);
+  assert(!r.exe_path[0] && !strcmp(r.process_name, "dash") &&
+         !edr_behavior_source_field_truncated(&r, "source.process_name") &&
+         edr_behavior_source_field_truncated(&r, "source.image_path_raw"));
   push_ebpf_trace_event("edr syscall=execve pid=42 argv_len=26 argv_hex=\"70777368002d46696c65002f746d702f4120422f702e70733100\"", 1);
   edr_behavior_from_slot(&captured, &r);
   assert(!strcmp(r.cmdline, "pwsh -File \"/tmp/A B/p.ps1\""));

@@ -2268,7 +2268,7 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
       (void)copy_record_source_text(r, r->exe_path, sizeof(r->exe_path), ef.img, "exe_path");
       (void)copy_record_source_text(r, r->process_name, sizeof(r->process_name),
                                     basename_c(ef.img), "process_name");
-    } else if (slot->type == EDR_EVENT_NET_CONNECT && !strcmp(ef.prov, "ebpf") &&
+    } else if ((slot->type == EDR_EVENT_NET_CONNECT || slot->type == EDR_EVENT_PROCESS_CREATE) && !strcmp(ef.prov, "ebpf") &&
                !ef.img[0] && ef.linux_exe_basename[0]) {
       (void)copy_record_source_text(r, r->process_name, sizeof(r->process_name),
                                     ef.linux_exe_basename, "process_name");
@@ -2321,7 +2321,8 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
       (void)copy_record_source_text(r, r->cmdline, sizeof(r->cmdline), ef.cmd, "cmdline");
       (void)copy_record_source_text(r, r->command_line_origin, sizeof(r->command_line_origin),
                                     ef.command_line_origin, "command_line_origin");
-      if (!r->exe_path[0]) {
+      if (!r->exe_path[0] && !(slot->type == EDR_EVENT_PROCESS_CREATE &&
+                              !strcmp(ef.prov, "ebpf"))) {
         char first[EDR_BR_STR_LONG];
         first_cmd_token(ef.cmd, first, sizeof(first));
         if (first[0]) {
@@ -2612,6 +2613,11 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
       r->parent_pid_state == EDR_PARENT_PID_INVALID)
     edr_behavior_clear_parent_context(r);
 #ifdef __linux__
+  if(slot->type==EDR_EVENT_PROCESS_CREATE && !strcmp(ef.prov,"ebpf") &&
+     !ef.has_img && ef.linux_exe_basename[0]) {
+    /* This identifies only the observed executable basename, not a resolved path. */
+    snprintf(r->image_path_resolution_source,sizeof(r->image_path_resolution_source),"linux_task_exe_basename");
+  }
   if (slot->type == EDR_EVENT_PROCESS_CREATE && !strcmp(r->syscall_sensor, "ebpf") &&
       r->pid && edr_behavior_parent_pid_usable(r) && r->pid != r->ppid &&
       slot->linux_parent_start_ns && slot->linux_parent_start_ns <= slot->linux_child_start_ns &&

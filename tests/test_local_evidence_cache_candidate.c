@@ -5475,6 +5475,78 @@ static void test_mutex_lock_observability_contract(void) {
 #undef EVIDENCE_CACHE_TEST_THREAD_MAIN
 #endif
 
+static void test_linux_same_generation_exec_image_reset(void) {
+  char db[640];
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  assert(edr_local_evidence_cache_open(db, 8u, 24u) == 0);
+  EdrBehaviorRecord first, second, later;
+  init_record(&first, EDR_EVENT_PROCESS_CREATE);
+  first.priority = 3u;
+  first.pid = 95401u;
+  struct timespec now;
+  assert(timespec_get(&now, TIME_UTC) == TIME_UTC);
+  first.event_time_ns = (int64_t)now.tv_sec * 1000000000LL + now.tv_nsec;
+  set_record_generation(&first, 95401u);
+  snprintf(first.endpoint_id, sizeof(first.endpoint_id), "ep-linux-exec");
+  snprintf(first.tenant_id, sizeof(first.tenant_id), "test");
+  snprintf(first.detection_context, sizeof(first.detection_context), "{\"severity\":\"P0\"}");
+  snprintf(first.syscall_sensor, sizeof(first.syscall_sensor), "ebpf");
+  snprintf(first.event_id, sizeof(first.event_id), "bash-exec");
+  snprintf(first.process_name, sizeof(first.process_name), "bash");
+  snprintf(first.exe_path, sizeof(first.exe_path), "/usr/bin/bash");
+  snprintf(first.cmdline, sizeof(first.cmdline), "bash old-command");
+  memset(first.exe_hash, 'a', 64); first.exe_hash[64] = 0;
+  edr_local_evidence_cache_observe_process(&first);
+  edr_local_evidence_cache_record_behavior(&first);
+#if defined(EDR_HAVE_SQLITE)
+  assert(sqlite_scalar_integer(db, "SELECT COUNT(*) FROM process_cache WHERE pid=95401 AND path='/usr/bin/bash'") == 1);
+#endif
+  second = first;
+  second.event_time_ns += 1000000;
+  snprintf(second.event_id, sizeof(second.event_id), "second-exec");
+  snprintf(second.process_name, sizeof(second.process_name), "python3.10 helper");
+  second.exe_path[0] = second.exe_hash[0] = second.cmdline[0] = 0;
+  edr_local_evidence_cache_observe_process(&second);
+  edr_local_evidence_cache_enrich_behavior(&second);
+  assert(!second.exe_path[0] && !second.exe_hash[0] && !second.cmdline[0]);
+  edr_local_evidence_cache_record_behavior(&second);
+
+  /* Each delayed observation must independently preserve the newer image. */
+  for (int file_write = 0; file_write < 2; ++file_write) {
+    first.type = file_write ? EDR_EVENT_FILE_WRITE : EDR_EVENT_PROCESS_CREATE;
+    snprintf(first.event_id, sizeof(first.event_id), "%s",
+             file_write ? "delayed-bash-file-write" : "delayed-bash-exec");
+    snprintf(first.syscall_sensor, sizeof(first.syscall_sensor), "auditd");
+    snprintf(first.file_path, sizeof(first.file_path), "%s",
+             file_write ? "/tmp/old-image-write" : "");
+    edr_local_evidence_cache_observe_process(&first);
+    edr_local_evidence_cache_record_behavior(&first);
+    later = second;
+    later.event_time_ns++;
+    later.type = EDR_EVENT_NET_CONNECT;
+    later.process_name[0] = 0;
+    edr_local_evidence_cache_enrich_behavior(&later);
+    assert(!later.exe_path[0] && !later.exe_hash[0] && !later.cmdline[0]);
+    assert(!strcmp(later.process_name, "python3.10 helper"));
+#if defined(EDR_HAVE_SQLITE)
+    assert(sqlite_scalar_integer(db, "SELECT COUNT(*) FROM process_cache WHERE pid=95401 AND "
+        "name='python3.10 helper' AND path='' AND cmdline='' AND exe_hash=''") == 1);
+#endif
+  }
+#if defined(EDR_HAVE_SQLITE)
+  /* Rejecting a stale cache update must not discard the original write fact. */
+  assert(sqlite_scalar_integer(db, "SELECT COUNT(*) FROM p0_candidates WHERE pid=95401 AND "
+      "process_name='bash' AND exe_path='/usr/bin/bash' AND cmdline='bash old-command' "
+      "AND file_path='/tmp/old-image-write'") == 1);
+#endif
+  edr_local_evidence_cache_close();
+#if defined(EDR_HAVE_SQLITE)
+  assert(sqlite_scalar_integer(db, "SELECT COUNT(*) FROM process_cache WHERE pid=95401 AND "
+      "name='python3.10 helper' AND path='' AND cmdline='' AND exe_hash=''") == 1);
+#endif
+  cleanup_test_sqlite_path(db);
+}
+
 static void test_identity_generation_match_delta(void) {
   assert(edr_local_evidence_cache_open(":memory:", 8u, 24u) == 0);
   struct timespec ts;
@@ -16042,6 +16114,7 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("context", test_concurrent_cache_lifecycle_snapshot_and_queries());
   RUN_CACHE_CASE("context", test_mutex_lock_observability_contract());
 #endif
+  RUN_CACHE_CASE("context", test_linux_same_generation_exec_image_reset());
   RUN_CACHE_CASE("context", test_identity_generation_match_delta());
   RUN_CACHE_CASE("context", test_unbound_network_actor_never_borrows_open_pid_interval());
   RUN_CACHE_CASE("context", test_sid_only_identity_enriches_same_generation());

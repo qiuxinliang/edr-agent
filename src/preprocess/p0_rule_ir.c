@@ -2118,6 +2118,49 @@ static int p0_ir_rule_fields_complete(const struct p0_ir_one *r,
 
 #include "p0_operation.inc"
 
+/* Linux argv[0] is caller-controlled. Only the matching view uses the
+ * observed executable basename; retained command evidence is never rewritten.
+ * The Linux collector quotes argv elements containing whitespace. */
+#ifdef __linux__
+static char *p0_ir_linux_actor_command(const EdrBehaviorRecord *br,const char *cmd) {
+  const char *actor=NULL,*end=cmd;
+  if(!strcmp(br->syscall_sensor,"auditd")) {
+    if(!br->syscall_success_known || !br->syscall_success ||
+       (strcmp(br->syscall_name,"execve") && strcmp(br->syscall_name,"execveat")) ||
+       br->image_path_raw[0]!='/' || edr_behavior_source_field_truncated(br,"source.image_path_raw"))return NULL;
+    actor=strrchr(br->image_path_raw,'/');actor=actor?actor+1:NULL;
+  } else {
+    if(strcmp(br->image_path_resolution_source,"linux_task_exe_basename") ||
+       strcmp(br->process_generation_source,"linux_task_start_boottime") ||
+       !br->process_start_key || !br->process_creation_filetime_100ns)return NULL;
+    actor=br->process_name;
+  }
+  if(!actor)return NULL;
+  size_t actor_n=strnlen(actor,sizeof(br->process_name));
+  if(!actor_n || actor_n==sizeof(br->process_name) ||
+     strpbrk(actor," \t\r\n\\/\"'`;$") ||
+     edr_behavior_source_field_truncated(br,"source.process_name")) return NULL;
+  if(*end=='\"' || *end=='\'') {
+    char quote=*end++;
+    while(*end && *end!=quote) { if(*end=='\\' || *end=='\r' || *end=='\n')return NULL;end++; }
+    if(*end!=quote)return NULL;
+    end++;
+    if(*end && *end!=' ' && *end!='\t')return NULL;
+  } else {
+    if(!*end || *end==' ' || *end=='\t')return NULL;
+    while(*end && *end!=' ' && *end!='\t') {
+      if(*end=='\"' || *end=='\'' || *end=='\\' || *end=='\r' || *end=='\n')return NULL;
+      end++;
+    }
+  }
+  size_t rest=strlen(end);
+  char *view=malloc(actor_n+rest+1u);
+  if(view){memcpy(view,actor,actor_n);memcpy(view+actor_n,end,rest+1u);}
+  return view;
+}
+
+#endif
+
 static int p0_ir_match_rule_to_br(const struct p0_ir_one *r, const EdrBehaviorRecord *br,
                                   const EdrCommandFacts *facts, int authoritative) {
   const char *cmd;
@@ -2138,10 +2181,22 @@ static int p0_ir_match_rule_to_br(const struct p0_ir_one *r, const EdrBehaviorRe
     } else if (!pn && br->type == EDR_EVENT_SCRIPT_WMI) {
       pn = "wmiprvse.exe";
     }
-    return one_rule_match_process(
+    char *actor_command=NULL;
+#ifdef __linux__
+    if(authoritative && br->type==EDR_EVENT_PROCESS_CREATE &&
+       (r->n_cmd_any || r->n_cmd_all || r->operation) &&
+       (!strcmp(br->syscall_sensor,"ebpf") || !strcmp(br->syscall_sensor,"auditd"))) {
+      actor_command=p0_ir_linux_actor_command(br,cmd);
+      if(!actor_command)return 0;
+      cmd=actor_command;
+    }
+#endif
+    int matched=one_rule_match_process(
         r, pn, br->exe_path[0] ? br->exe_path : NULL, cmd,
         br->parent_name[0] ? br->parent_name : NULL, (int)br->process_chain_depth, br
     );
+    free(actor_command);
+    return matched;
   }
   if (strcmp(r->event_type, "file_read") == 0 || strcmp(r->event_type, "file_write") == 0) {
     return one_rule_match_file(r, br, cmd);

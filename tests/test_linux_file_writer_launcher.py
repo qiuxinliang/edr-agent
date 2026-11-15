@@ -11,6 +11,18 @@ import time
 import unittest
 
 
+# Simulate a bpftrace buffer whose four-byte header shares the configured limit.
+HEX_PROBE = r'''
+if '-e' in sys.argv:
+    import re
+    match = re.search(r'buf\("([A-Z]+)", (\d+)\)', sys.argv[sys.argv.index('-e') + 1])
+    data = match.group(1).encode()
+    capacity = int(os.environ['BPFTRACE_MAX_STRLEN']) - 4
+    print(data[:min(int(match.group(2)), capacity)].hex(' '), end='')
+    sys.exit(0)
+'''
+
+
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "Linux root fixture")
 class WriterLauncherTest(unittest.TestCase):
     def run_case(self, writer):
@@ -19,9 +31,7 @@ class WriterLauncherTest(unittest.TestCase):
             (root / "bin").mkdir()
             (root / "program").write_text("fixture")
             core = root / "bin/bpftrace"
-            core.write_text("""#!/usr/bin/python3
-import sys,fcntl,os,time,json
-if '-e' in sys.argv: print('41 5a',end='');sys.exit(0)
+            core.write_text("#!/usr/bin/python3\nimport sys,fcntl,os,time,json\n" + HEX_PROBE + """
 if '--help' in sys.argv: print('-d STAGE');sys.exit(0)
 time.sleep(.3)
 print(json.dumps({'core_nonblocking':bool(fcntl.fcntl(1,fcntl.F_GETFL)&os.O_NONBLOCK)}),flush=True)
@@ -75,7 +85,7 @@ time.sleep(20)
                     root = Path(directory)
                     fake = root / "bpftrace"
                     fake.write_text("#!/usr/bin/python3\nimport sys,os\n"
-                        "if '-e' in sys.argv: print('41 5a',end='');sys.exit(0)\n"
+                        + HEX_PROBE
                         + "if '--help' in sys.argv: print(" + repr('--emit-elf FILE -d STAGE' if modern else '--emit-elf FILE -d debug') + ");sys.exit(0)\n"
                         + "expected='--emit-elf'\n"
                         + "assert sys.argv[1]==expected and len(sys.argv)==4,sys.argv\n"
@@ -89,6 +99,18 @@ time.sleep(20)
                     result = subprocess.run(['bash', str(launcher), '--check'], env=env, capture_output=True, timeout=10)
                     self.assertEqual(result.returncode, 0 if code==0 else 1, result.stderr)
                     if code: self.assertIn(b'full Linux probe compile preflight', result.stderr)
+
+    def test_truncated_hex_probe_rejected(self):
+        launcher = Path(__file__).resolve().parents[1] / "install/linux/edr-ebpf-trace.sh"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake = root / "bpftrace"
+            fake.write_text("#!/usr/bin/python3\nprint((b'AZ' * 30).hex(' '), end='')\n")
+            fake.chmod(0o755)
+            env = dict(os.environ, PATH=str(root) + ":" + os.environ['PATH'], EDR_EBPF_PROGRAM=str(fake))
+            result = subprocess.run(['bash', str(launcher), '--check'], env=env, capture_output=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b'64 bytes', result.stderr)
 
     def test_native_install_rejects_before_overwrite_and_skips_probe_for_audit(self):
         source = Path(__file__).resolve().parents[1] / "install/linux/install.sh"
