@@ -107,6 +107,29 @@ static int utf8_looks_text(const char *s) {
   return printable >= 2u ? 1 : 0;
 }
 
+/* Registry names are UTF-16 even when their byte size resembles an integer. */
+static int edr_registry_name_utf8(PEVENT_RECORD rec, PCWSTR name,
+                                  char *out, size_t cap) {
+  PROPERTY_DATA_DESCRIPTOR pdd;
+  ULONG cb = 0;
+  WCHAR raw[512];
+  memset(&pdd, 0, sizeof(pdd));
+  pdd.PropertyName = (ULONGLONG)(ULONG_PTR)name;
+  pdd.ArrayIndex = ULONG_MAX;
+  if (EDR_TDH_GET_PROPERTY_SIZE(rec, 0, NULL, 1, &pdd, &cb) != ERROR_SUCCESS ||
+      cb < sizeof(WCHAR) || cb > sizeof(raw) || cb % sizeof(WCHAR)) return 0;
+  if (EDR_TDH_GET_PROPERTY(rec, 0, NULL, 1, &pdd, cb, (BYTE *)raw) != ERROR_SUCCESS)
+    return 0;
+  size_t n = cb / sizeof(WCHAR);
+  if (raw[n - 1] != 0) return 0;
+  for (size_t i = 0; i + 1 < n; ++i) if (!raw[i] || raw[i] == L'\n' || raw[i] == L'\r') return 0;
+  int needed = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, raw, -1,
+                                    NULL, 0, NULL, NULL);
+  if (needed <= 0 || (size_t)needed > cap || needed > 512) return 0;
+  return WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, raw, -1,
+                             out, (int)cap, NULL, NULL) == needed;
+}
+
 static ULONG edr_prop_utf8(PEVENT_RECORD rec, PCWSTR prop_name, char *out,
                            size_t out_cap) {
   if (!rec || !prop_name || !out || out_cap == 0) {
@@ -756,8 +779,9 @@ int edr_tdh_build_sensor_interest_event(PEVENT_RECORD rec, EdrEventType type,
   return 1;
 }
 
-size_t edr_tdh_build_slot_payload(PEVENT_RECORD rec, const char *prov_tag,
-                                  uint8_t *out, size_t out_cap) {
+size_t edr_tdh_build_slot_payload_quality(PEVENT_RECORD rec, const char *prov_tag,
+                                  uint8_t *out, size_t out_cap, uint8_t *name_incomplete) {
+  if (name_incomplete) *name_incomplete = 0;
   if (!rec || !out || out_cap < 32) {
     return 0;
   }
@@ -987,8 +1011,28 @@ size_t edr_tdh_build_slot_payload(PEVENT_RECORD rec, const char *prov_tag,
   } else if (memcmp(g, &EDR_ETW_GUID_KERNEL_REGISTRY, sizeof(GUID)) == 0 ||
              memcmp(g, &EDR_ETW_GUID_SYSTEM_REGISTRY, sizeof(GUID)) == 0 ||
              memcmp(g, &EDR_ETW_GUID_LEGACY_REGISTRY, sizeof(GUID)) == 0) {
-    edr_try_append_all(rec, reg_try, sizeof(reg_try) / sizeof(reg_try[0]), line,
-                       sizeof(line), (char *)out, out_cap, &off);
+    if (!name_incomplete) {
+      edr_try_append_all(rec, reg_try, sizeof(reg_try) / sizeof(reg_try[0]), line,
+                        sizeof(line), (char *)out, out_cap, &off);
+    } else {
+      int name_complete = 0;
+      for (size_t i = 0; i < sizeof(reg_try) / sizeof(reg_try[0]); ++i) {
+        if (!strcmp(reg_try[i].key, "regname")) {
+          if (!name_complete && edr_registry_name_utf8(rec, reg_try[i].name,
+                                                       line, sizeof(line))) {
+            size_t required = strlen(line) + sizeof("regname=\n") - 1;
+            if (required < out_cap - off) {
+              append_utf8((char *)out, out_cap, &off, "regname=%s\n", line);
+              name_complete = 1;
+            }
+          }
+        } else {
+          edr_try_append_all(rec, reg_try + i, 1, line, sizeof(line),
+                             (char *)out, out_cap, &off);
+        }
+      }
+      *name_incomplete = !name_complete;
+    }
     if (memcmp(g, &EDR_ETW_GUID_LEGACY_REGISTRY, sizeof(GUID)) == 0 &&
         edr_legacy_registry_key_utf8(rec, line, sizeof(line))) {
       append_utf8((char *)out, out_cap, &off, "regkey=%s\n", line);
@@ -1089,4 +1133,9 @@ size_t edr_tdh_extract_ave_net_fields(PEVENT_RECORD rec, EdrEventType ty, char *
     }
   }
   return 1;
+}
+
+size_t edr_tdh_build_slot_payload(PEVENT_RECORD rec, const char *prov_tag,
+                                  uint8_t *out, size_t out_cap) {
+  return edr_tdh_build_slot_payload_quality(rec, prov_tag, out, out_cap, NULL);
 }

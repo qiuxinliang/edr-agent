@@ -4517,8 +4517,9 @@ static void edr_collector_decode_mapped_event(PEVENT_RECORD event_record, EdrEve
   size_t plen = is_file_io
                     ? edr_collector_build_file_io_slot_payload(
                           event_record, tag, slot.data, EDR_MAX_EVENT_PAYLOAD)
-                    : edr_tdh_build_slot_payload(event_record, tag, slot.data,
-                                                 EDR_MAX_EVENT_PAYLOAD);
+                    : edr_tdh_build_slot_payload_quality(event_record, tag, slot.data,
+                          EDR_MAX_EVENT_PAYLOAD, ty == EDR_EVENT_REG_SET_VALUE
+                              ? &slot.registry_value_name_incomplete : NULL);
   if (plen == 0) {
     edr_etw_observability_on_slot_payload_empty();
     if (is_file_io && ty != EDR_EVENT_FILE_READ && ty != EDR_EVENT_FILE_WRITE)

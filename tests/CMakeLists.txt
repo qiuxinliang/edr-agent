@@ -627,6 +627,18 @@ if(WIN32)
   target_link_libraries(test_etw_process_payload_windows PRIVATE tdh)
   edr_apply_test_warnings(test_etw_process_payload_windows)
   add_test(NAME etw_process_payload_identity_native COMMAND test_etw_process_payload_windows)
+  add_executable(test_registry_value_name_presence_windows
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_registry_value_name_presence_windows.c
+    ${CMAKE_SOURCE_DIR}/src/collector/etw_tdh_win.c
+    ${CMAKE_SOURCE_DIR}/src/preprocess/behavior_record.c
+    ${CMAKE_SOURCE_DIR}/src/preprocess/behavior_from_slot.c
+    ${CMAKE_SOURCE_DIR}/src/detection/policy_v2.c)
+  target_include_directories(test_registry_value_name_presence_windows PRIVATE ${CMAKE_SOURCE_DIR}/include)
+  target_compile_definitions(test_registry_value_name_presence_windows PRIVATE EDR_TDH_TESTING=1)
+  target_link_libraries(test_registry_value_name_presence_windows PRIVATE tdh)
+  edr_apply_test_warnings(test_registry_value_name_presence_windows)
+  add_test(NAME registry_value_name_presence_native COMMAND test_registry_value_name_presence_windows)
+
 
   # Keep the real collector decoder and discard unrelated service entry points.
   # MSVC needs packaged functions and non-incremental REF even in Debug builds.

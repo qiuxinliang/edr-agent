@@ -24,6 +24,8 @@
  * A3.3：可选 `EDR_TDH_LIGHT_PATH=1`（**仅** DNS-Client 省 `QueryType` Tdh 调用，见 `README`）；
  * 另 **`EDR_TDH_LIGHT_PATH_PS=1`**：PowerShell 先 `ScriptBlockText` 再全量，须 会签 v1.1+ / 白名单（见 Cauld）。
  */
+size_t edr_tdh_build_slot_payload_quality(PEVENT_RECORD rec, const char *prov_tag,
+    uint8_t *out, size_t out_cap, uint8_t *name_incomplete);
 size_t edr_tdh_build_slot_payload(PEVENT_RECORD rec, const char *prov_tag,
                                   uint8_t *out, size_t out_cap);
 
