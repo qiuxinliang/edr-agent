@@ -93,6 +93,9 @@ static void check_linux_chain(void) {
   edr_behavior_from_slot(&captured, &r);
   assert(r.pid == 42 && r.ppid == 41 && !strcmp(r.parent_name, "nginx") && !r.parent_path[0]);
   assert(!strcmp(r.cmdline, "sh -i") && !strcmp(r.exe_path, "/bin/sh"));
+  push_ebpf_trace_event("edr syscall=execve pid=42 argv_len=26 argv_hex=\"70777368002d46696c65002f746d702f4120422f702e70733100\"", 1);
+  edr_behavior_from_slot(&captured, &r);
+  assert(!strcmp(r.cmdline, "pwsh -File \"/tmp/A B/p.ps1\""));
   push_ebpf_trace_event("edr syscall=execve pid=42 argv_len=90 argv_hex=\"73 68 00\"", 0);
   edr_behavior_from_slot(&captured, &r);
   assert(!r.cmdline[0] && edr_behavior_source_field_truncated(&r, "source.cmdline") && !edr_behavior_p0_source_quality_hard_reject(&r));
@@ -159,6 +162,13 @@ static void check_linux_chain(void) {
   edr_behavior_from_slot(&captured, &r);
   assert(captured_count == before + 2 && r.pid == 52 && !r.cmdline[0]);
   assert(!strcmp(r.net_dst, "127.0.0.1") && r.net_dport == 18081);
+  const char *spaced =
+      "type=SYSCALL msg=audit(1700000001.010:83): arch=c00000b7 syscall=221 success=yes exit=0 pid=42 ppid=41 exe=\"/bin/pwsh\"\n"
+      "type=EXECVE msg=audit(1700000001.010:83): argc=3 a0=\"pwsh\" a1=\"-File\" a2=2f746d702f4120422f702e707331\n"
+      "type=EOE msg=audit(1700000001.010:83):\n";
+  assert(auparse_feed(au, spaced, strlen(spaced)) == 0 && auparse_flush_feed(au) == 0);
+  edr_behavior_from_slot(&captured, &r);
+  assert(!strcmp(r.cmdline, "pwsh -File \"/tmp/A B/p.ps1\""));
   const char *file =
       "type=SYSCALL msg=audit(1700000001.000:12): arch=c00000b7 syscall=56 success=yes exit=3 a2=241 ppid=41 pid=42 exe=\"/bin/sh\"\n"
       "type=CWD msg=audit(1700000001.000:12): cwd=\"/work\"\n"

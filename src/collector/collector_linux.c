@@ -317,14 +317,50 @@ static int ebpf_copy_text(const char *line, const char *hex_key, const char *leg
   return audit_append_field(buf, cap, out_key, (const char *)bytes);
 }
 
+/* Render one captured argv element at a time. Spaces in a path must not
+ * turn it into multiple operands. Shell command text following -c retains
+ * its existing representation for consumers that parse that language. */
+static int append_linux_argument(char *command, size_t cap, size_t *used,
+                                 const char *arg, int command_text) {
+  int quote = !command_text && (!*arg || strpbrk(arg, " \t") != NULL);
+  char delimiter = strchr(arg, '"') && !strchr(arg, '\'') ? '\'' : '"';
+  size_t n = strlen(arg), start = *used;
+  if (start && start < cap) command[start++] = ' ';
+  if (quote && start < cap) command[start++] = delimiter;
+  for (size_t i = 0; i < n; i++) {
+    if (quote && arg[i] == delimiter) {
+      if (start >= cap) return 0;
+      command[start++] = '\\';
+    }
+    if (start >= cap) return 0;
+    command[start++] = arg[i];
+  }
+  if (quote && start < cap) command[start++] = delimiter;
+  if (start >= cap) return 0;
+  command[start] = 0;
+  *used = start;
+  return 1;
+}
+
+static int linux_command_text_follows(const char *arg) {
+  return !strcmp(arg, "-c") || !strcasecmp(arg, "-command") || !strcasecmp(arg, "/c");
+}
+
 static int ebpf_exec_args(const char *line, char *buf, size_t cap) {
   if (!audit_field(line, "argv_len=")) return 1;
   unsigned char args[193];
   int count = ebpf_bytes(line, "argv_hex=", args, sizeof(args) - 1u);
   if (count <= 0 || count != audit_long_field(line, "argv_len=", -1) || args[count - 1] != 0)
     return audit_append_field(buf, cap, "source_truncated_fields", "source.cmdline");
-  for (int i = 0; i < count - 1; ++i) if (!args[i]) args[i] = ' ';
-  return audit_append_field(buf, cap, "cmd", (const char *)args);
+  char command[sizeof(args) * 3];
+  size_t used = 0;
+  int command_text = 0;
+  for (const char *arg = (const char *)args; arg < (const char *)args + count; arg += strlen(arg) + 1) {
+    if (!append_linux_argument(command, sizeof(command), &used, arg, command_text))
+      return audit_append_field(buf, cap, "source_truncated_fields", "source.cmdline");
+    command_text = linux_command_text_follows(arg);
+  }
+  return audit_append_field(buf, cap, "cmd", command);
 }
 
 /* Only the managed producer snapshots d_name on the connecting task's
@@ -508,17 +544,15 @@ static int audit_append_exec_args(auparse_state_t *au, char *payload, size_t cap
   long argc = audit_long_field(record, "argc=", -1);
   char command[EDR_MAX_EVENT_PAYLOAD];
   size_t used = 0;
+  int command_text = 0;
   if (argc > 0 && argc <= 128) {
     for (long i = 0; i < argc; ++i) {
       char key[16];
       snprintf(key, sizeof(key), "a%u", (unsigned)i);
       const char *arg = audit_record_value(au, key);
       if (!arg) break;
-      size_t len = strlen(arg);
-      if (used + len + 2u >= sizeof(command)) break;
-      if (i) command[used++] = ' ';
-      memcpy(command + used, arg, len + 1u);
-      used += len;
+      if (!append_linux_argument(command, sizeof(command), &used, arg, command_text)) break;
+      command_text = linux_command_text_follows(arg);
       if (i + 1 == argc && used + strlen(payload) + 8u < cap)
         return audit_append_field(payload, cap, "cmd", command);
     }
