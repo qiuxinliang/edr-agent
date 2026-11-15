@@ -3580,7 +3580,6 @@ typedef struct EdrCurlMultiJob {
   CURLcode result;
   long response_code;
   int h2;
-  EdrCurlStreamCtx *stream_ctx;
   struct EdrCurlMultiJob *next;
 } EdrCurlMultiJob;
 
@@ -3734,8 +3733,7 @@ static void curl_multi_complete_job(CURLM *multi, EdrCurlMultiJob *job, CURLcode
   }
   /* This worker is the HTTP/2 attempt. A successful HTTP/1.1 response must
    * return to the caller as a downgrade so fallback and health stay honest. */
-  ok = result == CURLE_OK && job->response_code >= 200 && job->response_code < 300 &&
-       (!job->stream_ctx || !job->stream_ctx->failed) && job->h2;
+  ok = result == CURLE_OK && job->response_code >= 200 && job->response_code < 300 && job->h2;
   job->status = ok ? 0 : -1;
   runtime_state_lock();
   if (ok) {
@@ -3747,16 +3745,16 @@ static void curl_multi_complete_job(CURLM *multi, EdrCurlMultiJob *job, CURLcode
   }
   runtime_state_unlock();
   if (!ok) {
-    note_http2_failure_reason(job->stream_ctx ? "stream-multiplex" : "request-multiplex",
+    note_http2_failure_reason("request-multiplex",
                               result, job->response_code, job->h2, NULL);
     if (curl_result_is_tls_cert_problem(result)) {
       note_http2_cert_problem(required);
     }
     fprintf(stderr,
             "[transport] HTTP/2 request failed result=%d(%s) http_status=%ld h2=%d "
-            "http2_required=%d stream=%d\n",
+            "http2_required=%d\n",
             (int)result, curl_easy_strerror(result), job->response_code, job->h2,
-            required, job->stream_ctx ? 1 : 0);
+            required);
   }
   curl_multi_lock();
   if (s_curl_multi_active_count > 0u) {
@@ -3880,14 +3878,13 @@ static int curl_multi_worker_start(void) {
   return 1;
 }
 
-static int curl_h2_multi_perform(CURL *curl, EdrCurlStreamCtx *stream_ctx) {
+static int curl_h2_multi_perform(CURL *curl) {
   EdrCurlMultiJob job;
   if (!curl || !curl_h2_multiplex_enabled() || !curl_multi_worker_start()) {
     return -2;
   }
   memset(&job, 0, sizeof(job));
   job.easy = curl;
-  job.stream_ctx = stream_ctx;
   curl_easy_setopt(curl, CURLOPT_PRIVATE, &job);
   curl_multi_lock();
   if (s_curl_multi_pending_tail) {
@@ -4277,7 +4274,7 @@ static int curl_h2_request(const char *method, const char *url, const char *cont
     }
   }
   {
-    int mrc = curl_h2_multi_perform(curl, NULL);
+    int mrc = curl_h2_multi_perform(curl);
     if (mrc != -2) {
       curl_slist_free_all(headers);
       curl_easy_cleanup(curl);
@@ -4425,14 +4422,8 @@ static int curl_h2_stream_loop(const char *url) {
   curl_easy_setopt(curl, CURLOPT_HEADERDATA, &ctx);
   curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
   curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, (long)env_ul_clamped("EDR_HTTP2_STREAM_LOW_SPEED_S", 120ul, 30ul, 3600ul));
-  {
-    int mrc = curl_h2_multi_perform(curl, &ctx);
-    if (mrc != -2) {
-      curl_slist_free_all(headers);
-      curl_easy_cleanup(curl);
-      return mrc;
-    }
-  }
+  /* Dispatch runs in the stream callback and synchronously posts command ACKs.
+   * Keep the stream on its control thread so the shared worker can send them. */
   cc = curl_easy_perform(curl);
   h2 = curl_note_http_version(curl);
   (void)curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
@@ -6293,7 +6284,7 @@ static int curl_upload_multipart_file(const char *command_id, const char *upload
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_buffer_cb);
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &out);
   if (!force_mtls_http1) {
-    int mrc = curl_h2_multi_perform(curl, NULL);
+    int mrc = curl_h2_multi_perform(curl);
     if (mrc != -2) {
       curl_slist_free_all(headers);
       curl_mime_free(mime);
