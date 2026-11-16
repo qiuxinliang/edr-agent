@@ -24,6 +24,8 @@
 #define EDR_GETPID() ((int)GetCurrentProcessId())
 #else
 #include <pthread.h>
+#include <sys/resource.h>
+#include <limits.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #define EDR_GETPID() ((int)getpid())
@@ -189,6 +191,15 @@ static FILE *open_ss_ltnp_reader(pid_t *child_out) {
   if (pipe(pfd) != 0) {
     return NULL;
   }
+  /* Resolve the descriptor bound before fork; child cleanup uses only close. */
+  struct rlimit fd_limit;
+  if (getrlimit(RLIMIT_NOFILE, &fd_limit) != 0 || fd_limit.rlim_max == RLIM_INFINITY ||
+      fd_limit.rlim_max > INT_MAX) {
+    close(pfd[0]);
+    close(pfd[1]);
+    return NULL;
+  }
+  int max_fd = (int)fd_limit.rlim_max;
   pid_t pid = fork();
   if (pid < 0) {
     close(pfd[0]);
@@ -197,8 +208,10 @@ static FILE *open_ss_ltnp_reader(pid_t *child_out) {
   }
   if (pid == 0) {
     close(pfd[0]);
-    (void)dup2(pfd[1], STDOUT_FILENO);
-    close(pfd[1]);
+    if (pfd[1] != STDOUT_FILENO && dup2(pfd[1], STDOUT_FILENO) < 0) _exit(127);
+    /* ss must not appear as an owner of Agent sockets inherited across fork. */
+    for (int fd = 3; fd < max_fd; ++fd) close(fd);
+    if (pfd[1] != STDOUT_FILENO && pfd[1] < 3) close(pfd[1]);
     execlp("ss", "ss", "-ltnp", (char *)NULL);
     _exit(127);
   }

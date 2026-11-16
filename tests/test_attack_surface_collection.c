@@ -8,6 +8,8 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
 
 static cJSON *inventory(const EdrConfig *cfg) {
   EdrAsurfInventorySummary summary;
@@ -41,7 +43,41 @@ static void executable(const char *path, const char *body) {
   assert(fclose(fp) == 0 && chmod(path, 0700) == 0);
 }
 
+static void real_socket_ownership(void) {
+#ifdef __linux__
+  if (access("/usr/bin/ss", X_OK) != 0 && access("/usr/sbin/ss", X_OK) != 0) return;
+  int listener = socket(AF_INET, SOCK_STREAM, 0);
+  assert(listener >= 0);
+  struct sockaddr_in addr = {0};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  assert(bind(listener, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+  assert(listen(listener, 1) == 0);
+  socklen_t len = sizeof(addr);
+  assert(getsockname(listener, (struct sockaddr *)&addr, &len) == 0);
+  int client = socket(AF_INET, SOCK_STREAM, 0);
+  assert(client >= 0 && connect(client, (struct sockaddr *)&addr, len) == 0);
+  int accepted = accept(listener, NULL, NULL);
+  assert(accepted >= 0 && dup2(client, 999) == 999);
+  EdrConfig cfg = {0};
+  cfg.attack_surface.egress_top_n = 512;
+  EdrAsurfEgressRow rows[512];
+  int count, suspicious, truncated, found = 0;
+  assert(edr_asurf_collect_egress(&cfg, rows, 512, &count, &suspicious, &truncated) == 0);
+  for (int i = 0; i < count; ++i) {
+    if (rows[i].remote_port == ntohs(addr.sin_port)) {
+      assert(rows[i].pid == (int)getpid());
+      assert(strcmp(rows[i].proc_name, "ss") != 0);
+      found = 1;
+    }
+  }
+  assert(found);
+  close(999); close(accepted); close(client); close(listener);
+#endif
+}
+
 int main(void) {
+  real_socket_ownership();
   EdrConfig cfg = {0};
   cfg.attack_surface.egress_top_n = 10;
   cJSON *root = inventory(&cfg);
