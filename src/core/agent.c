@@ -2669,7 +2669,7 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
         "\"cpu_max_60s_x100\":%u,\"cpu_p95_60s_x100\":%u,"
         "\"cpu_sample_window_ms\":%u,\"process_id\":%u,\"process_start_unix_ms\":%llu,\"logical_processors\":%u,"
         "\"process_cpu_delta_100ns\":%llu,\"wall_delta_100ns\":%llu,"
-        "\"rss_mb\":%llu,"
+        "\"peak_rss_mb\":%llu,\"memory_sample_valid\":%u,\"thread_sample_valid\":%u,\"rss_mb\":%llu,"
         "\"working_set_mb\":%llu,\"private_bytes_mb\":%llu,\"pagefile_mb\":%llu,"
         "\"thread_count\":%u,\"handle_count\":%u,"
         "\"hot_thread_id\":%u,\"hot_thread_cpu_percent\":%u,"
@@ -2852,6 +2852,7 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
         rs.process_id, (unsigned long long)rs.process_start_unix_ms, rs.logical_processor_count,
         (unsigned long long)rs.process_cpu_delta_100ns,
         (unsigned long long)rs.wall_delta_100ns,
+        (unsigned long long)rs.peak_rss_mb, rs.memory_sample_valid, rs.thread_sample_valid,
         (unsigned long long)rs.rss_mb,
         (unsigned long long)rs.working_set_mb,
         (unsigned long long)rs.private_bytes_mb,
@@ -3370,7 +3371,7 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
       "\"cpu_max_60s_x100\":%u,\"cpu_p95_60s_x100\":%u,"
       "\"cpu_sample_window_ms\":%u,\"process_id\":%u,\"process_start_unix_ms\":%llu,\"logical_processors\":%u,"
       "\"process_cpu_delta_100ns\":%llu,\"wall_delta_100ns\":%llu,"
-      "\"rss_mb\":%llu,"
+      "\"peak_rss_mb\":%llu,\"memory_sample_valid\":%u,\"thread_sample_valid\":%u,\"rss_mb\":%llu,"
       "\"working_set_mb\":%llu,\"private_bytes_mb\":%llu,\"pagefile_mb\":%llu,"
       "\"thread_count\":%u,\"handle_count\":%u,"
       "\"hot_thread_id\":%u,\"hot_thread_cpu_percent\":%u,"
@@ -3652,7 +3653,8 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
       rs.process_id, (unsigned long long)rs.process_start_unix_ms, rs.logical_processor_count,
       (unsigned long long)rs.process_cpu_delta_100ns,
       (unsigned long long)rs.wall_delta_100ns,
-      (unsigned long long)rs.rss_mb,
+      (unsigned long long)rs.peak_rss_mb, rs.memory_sample_valid, rs.thread_sample_valid,
+        (unsigned long long)rs.rss_mb,
       (unsigned long long)rs.working_set_mb,
       (unsigned long long)rs.private_bytes_mb,
       (unsigned long long)rs.pagefile_mb,

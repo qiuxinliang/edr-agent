@@ -10,6 +10,10 @@
 static void wait_for_sample_window(void) { Sleep(650); }
 #else
 #include <time.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#include <stdio.h>
+#endif
 static void wait_for_sample_window(void) {
   struct timespec delay = {0, 650000000L};
   nanosleep(&delay, NULL);
@@ -39,6 +43,10 @@ int main(void) {
   uint64_t ticks = ((uint64_t)created.dwHighDateTime << 32u) | created.dwLowDateTime;
   assert(first.process_start_unix_ms == (ticks - 116444736000000000ULL) / 10000ULL);
   assert(first.process_start_unix_ms != 0u);
+#elif defined(__linux__)
+  assert(first.process_start_unix_ms > 0u);
+  assert(first.memory_sample_valid && first.thread_sample_valid);
+  assert(first.thread_count >= 1u);
 #else
   assert(first.process_start_unix_ms == 0u); /* No guessed birth on this platform. */
 #endif
@@ -46,6 +54,36 @@ int main(void) {
   assert(first.cpu_sample_window_ms >= 500u);
   assert(first.cpu_avg_10s_x100 <= first.cpu_max_60s_x100);
   assert(first.cpu_avg_60s_x100 <= first.cpu_max_60s_x100);
+
+#ifdef __linux__
+  /* Current RSS must fall after releasing touched pages, unlike ru_maxrss. */
+  size_t bytes = 64u * 1024u * 1024u;
+  void *pages = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  assert(pages != MAP_FAILED);
+  memset(pages, 0x5a, bytes);
+  wait_for_sample_window(); edr_resource_poll();
+  EdrResourceSample loaded, released;
+  edr_resource_get_sample(&loaded);
+  assert(loaded.rss_mb >= first.rss_mb + 50u);
+  assert(munmap(pages, bytes) == 0);
+  wait_for_sample_window(); edr_resource_poll();
+  edr_resource_get_sample(&released);
+  assert(released.rss_mb + 50u <= loaded.rss_mb);
+  assert(released.peak_rss_mb >= loaded.peak_rss_mb);
+  FILE *status = fopen("/proc/self/status", "r");
+  assert(status);
+  char line[512]; unsigned threads = 0; unsigned long long kb = 0;
+  while (fgets(line, sizeof(line), status)) {
+    unsigned long long value;
+    if (sscanf(line, "VmRSS: %llu kB", &value) == 1) kb = value;
+    (void)sscanf(line, "Threads: %u", &threads);
+  }
+  fclose(status);
+  assert(released.thread_count == threads);
+  assert(released.rss_mb == kb / 1024u);
+  first = released;
+#endif
 
   edr_resource_reconfigure(&cfg);
   wait_for_sample_window();

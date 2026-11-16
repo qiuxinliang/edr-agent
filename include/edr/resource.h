@@ -34,6 +34,9 @@ typedef struct {
   uint32_t logical_processor_count;
   uint64_t process_cpu_delta_100ns;
   uint64_t wall_delta_100ns;
+  uint64_t peak_rss_mb;
+  uint32_t memory_sample_valid;
+  uint32_t thread_sample_valid;
   uint64_t rss_mb;
   uint64_t working_set_mb;
   uint64_t private_bytes_mb;
