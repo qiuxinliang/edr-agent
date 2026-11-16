@@ -17,9 +17,10 @@ typedef struct {
 
 /**
  * 按 (remote_ip, remote_port, pid) 聚合 ESTAB 连接，按 connection_count 降序取前 `egress_top_n` 条。
+ * Returns 0 on successful enumeration (including empty), -1 on failure.
  * `suspicious_conn_total`：每条匹配「公网远端且非 53/80/443/123/853」的流各计 1。
  */
-void edr_asurf_collect_egress(const struct EdrConfig *cfg, EdrAsurfEgressRow *out, int max_out, int *n_out,
+int edr_asurf_collect_egress(const struct EdrConfig *cfg, EdrAsurfEgressRow *out, int max_out, int *n_out,
                               int *suspicious_conn_total, int *truncated);
 
 #endif

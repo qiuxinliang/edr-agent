@@ -73,22 +73,25 @@ static void json_escape_str(FILE *f, const char *s) {
   fputc('"', f);
 }
 
-static void copy_text_file_to_stream(FILE *out, const char *path) {
+static int copy_text_file_to_stream(FILE *out, const char *path) {
   FILE *in = fopen(path, "rb");
-  if (!in) {
-    return;
-  }
+  if (!in) return -1;
   char buf[4096];
   for (;;) {
     size_t n = fread(buf, 1u, sizeof(buf), in);
     if (n > 0u) {
-      (void)fwrite(buf, 1u, n, out);
+      if (fwrite(buf, 1u, n, out) != n) {
+        fclose(in);
+        return -1;
+      }
     }
     if (n < sizeof(buf)) {
       break;
     }
   }
-  fclose(in);
+  int failed = ferror(in);
+  if (fclose(in) != 0) failed = 1;
+  return failed ? -1 : 0;
 }
 
 #ifdef __linux__
@@ -583,6 +586,7 @@ typedef struct {
   int *n_eg;
   int *susp;
   int *eg_trunc;
+  int eg_result;
 } AsurfGatherParallel;
 
 #ifdef _WIN32
@@ -594,7 +598,7 @@ static DWORD WINAPI asurf_thread_policy(void *arg) {
 
 static DWORD WINAPI asurf_thread_egress(void *arg) {
   AsurfGatherParallel *g = (AsurfGatherParallel *)arg;
-  edr_asurf_collect_egress(g->cfg, g->eg, g->eg_max, g->n_eg, g->susp, g->eg_trunc);
+  g->eg_result = edr_asurf_collect_egress(g->cfg, g->eg, g->eg_max, g->n_eg, g->susp, g->eg_trunc);
   return 0;
 }
 #else
@@ -606,13 +610,13 @@ static void *asurf_thread_policy(void *arg) {
 
 static void *asurf_thread_egress(void *arg) {
   AsurfGatherParallel *g = (AsurfGatherParallel *)arg;
-  edr_asurf_collect_egress(g->cfg, g->eg, g->eg_max, g->n_eg, g->susp, g->eg_trunc);
+  g->eg_result = edr_asurf_collect_egress(g->cfg, g->eg, g->eg_max, g->n_eg, g->susp, g->eg_trunc);
   return NULL;
 }
 #endif
 
 /** §19.4：出站与策略摘要互不依赖，并行采集以缩短快照延迟（失败则退回顺序）。 */
-static void asurf_gather_policy_and_egress(const EdrConfig *cfg, EdrSecurityPolicySnap *sp,
+static int asurf_gather_policy_and_egress(const EdrConfig *cfg, EdrSecurityPolicySnap *sp,
                                            EdrAsurfEgressRow *eg, int eg_max, int *n_eg, int *susp,
                                            int *eg_trunc) {
   AsurfGatherParallel ctx;
@@ -631,14 +635,14 @@ static void asurf_gather_policy_and_egress(const EdrConfig *cfg, EdrSecurityPoli
     HANDLE arr[2] = {tp, te};
     (void)WaitForMultipleObjects(2, arr, TRUE, INFINITE);
   } else if (tp) {
-    edr_asurf_collect_egress(cfg, eg, eg_max, n_eg, susp, eg_trunc);
+    ctx.eg_result = edr_asurf_collect_egress(cfg, eg, eg_max, n_eg, susp, eg_trunc);
     (void)WaitForSingleObject(tp, INFINITE);
   } else if (te) {
     edr_security_policy_snap_collect(cfg, sp);
     (void)WaitForSingleObject(te, INFINITE);
   } else {
     edr_security_policy_snap_collect(cfg, sp);
-    edr_asurf_collect_egress(cfg, eg, eg_max, n_eg, susp, eg_trunc);
+    ctx.eg_result = edr_asurf_collect_egress(cfg, eg, eg_max, n_eg, susp, eg_trunc);
   }
   if (tp) {
     CloseHandle(tp);
@@ -655,7 +659,7 @@ static void asurf_gather_policy_and_egress(const EdrConfig *cfg, EdrSecurityPoli
     edr_security_policy_snap_collect(cfg, sp);
   }
   if (!have_egress) {
-    edr_asurf_collect_egress(cfg, eg, eg_max, n_eg, susp, eg_trunc);
+    ctx.eg_result = edr_asurf_collect_egress(cfg, eg, eg_max, n_eg, susp, eg_trunc);
   }
   if (have_policy) {
     (void)pthread_join(tpol, NULL);
@@ -664,6 +668,7 @@ static void asurf_gather_policy_and_egress(const EdrConfig *cfg, EdrSecurityPoli
     (void)pthread_join(tegr, NULL);
   }
 #endif
+  return ctx.eg_result;
 }
 
 static int asurf_listeners_only_mode(const char *command_id, const uint8_t *payload,
@@ -749,13 +754,14 @@ static int write_snapshot_json(const char *path, const EdrConfig *cfg, const AsL
   int nEg = 0;
   int suspEg = 0;
   int egTrunc = 0;
+  int egResult = -1;
   memset(&sp, 0, sizeof(sp));
   if (mode == EDR_ASURF_FULL) {
-    asurf_gather_policy_and_egress(cfg, &sp, Eg, EDR_ASURF_EGRESS_OUT_MAX, &nEg, &suspEg, &egTrunc);
+    egResult = asurf_gather_policy_and_egress(cfg, &sp, Eg, EDR_ASURF_EGRESS_OUT_MAX, &nEg, &suspEg, &egTrunc);
   } else if (edr_asurf_samples_policy(mode)) {
     edr_security_policy_snap_collect(cfg, &sp);
   } else if (edr_asurf_samples_egress(mode)) {
-    edr_asurf_collect_egress(cfg, Eg, EDR_ASURF_EGRESS_OUT_MAX, &nEg, &suspEg, &egTrunc);
+    egResult = edr_asurf_collect_egress(cfg, Eg, EDR_ASURF_EGRESS_OUT_MAX, &nEg, &suspEg, &egTrunc);
   }
   if (!cfg->attack_surface.egress_enabled) { nEg = 0; suspEg = 0; egTrunc = 0; }
   if (!cfg->attack_surface.defender_enabled) memset(&sp, 0, sizeof(sp));
@@ -765,9 +771,19 @@ static int write_snapshot_json(const char *path, const EdrConfig *cfg, const AsL
   char inv_path[1100];
   snprintf(inv_path, sizeof(inv_path), "%s.inv", path);
   FILE *invf = fopen(inv_path, "wb");
-  if (invf) {
-    edr_asurf_inventory_write_json(invf, cfg, listeners_only, &inv);
-    fclose(invf);
+  if (!invf) {
+    fclose(f);
+    (void)remove(path);
+    return -1;
+  }
+  edr_asurf_inventory_write_json(invf, cfg, listeners_only, &inv);
+  int inventory_failed = ferror(invf);
+  if (fclose(invf) != 0) inventory_failed = 1;
+  if (inventory_failed) {
+    fclose(f);
+    (void)remove(inv_path);
+    (void)remove(path);
+    return -1;
   }
 
   int pub = 0;
@@ -931,14 +947,14 @@ static int write_snapshot_json(const char *path, const EdrConfig *cfg, const AsL
     }
   }
   fprintf(f, "],");
-  if (invf) {
-    copy_text_file_to_stream(f, inv_path);
-    (void)remove(inv_path);
-    fprintf(f, ",");
-  } else {
-    edr_asurf_inventory_write_json(f, cfg, listeners_only, &inv);
-    fprintf(f, ",");
+  int inventory_copy = copy_text_file_to_stream(f, inv_path);
+  (void)remove(inv_path);
+  if (inventory_copy != 0) {
+    fclose(f);
+    (void)remove(path);
+    return -1;
   }
+  fprintf(f, ",");
 
   fprintf(f, "\"policy\":{},\"firewall\":{");
   fprintf(f, "\"enabled\":");
@@ -990,11 +1006,31 @@ static int write_snapshot_json(const char *path, const EdrConfig *cfg, const AsL
     }
   }
   fprintf(f, "]}");
+#ifdef __linux__
+  const char *listener_status = "unknown";
+  const char *public_status = "unknown";
+  const char *egress_status = "unknown";
+  if (edr_asurf_samples_listeners(mode)) {
+    listener_status = cfg->attack_surface.listeners_enabled || cfg->attack_surface.public_service_enabled
+                          ? (truncated ? "partial" : "collected") : "disabled";
+    public_status = cfg->attack_surface.public_service_enabled ? listener_status : "disabled";
+  }
+  if (edr_asurf_samples_egress(mode)) {
+    if (!cfg->attack_surface.egress_enabled) egress_status = "disabled";
+    else if (egResult == 0) egress_status = egTrunc ? "partial" : "collected";
+  }
+  fprintf(f, ",\"collectionStatus\":{\"listeners\":\"%s\",\"publicListeners\":\"%s\",\"egress\":\"%s\"}",
+          listener_status, public_status, egress_status);
+#else
+  (void)egResult;
+#endif
   fprintf(f, ",\"securityPolicy\":");
   edr_security_policy_snap_write_policy_object(f, cfg, &sp);
   fprintf(f, "}");
-  fclose(f);
-  return 0;
+  int failed = ferror(f);
+  if (fclose(f) != 0) failed = 1;
+  if (failed) (void)remove(path);
+  return failed ? -1 : 0;
 }
 
 static char *read_text_file_alloc(const char *path, size_t max_bytes, size_t *out_len) {

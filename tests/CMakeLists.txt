@@ -804,6 +804,19 @@ endif()
 edr_apply_test_warnings(test_attack_surface_inventory_policy)
 add_test(NAME attack_surface_inventory_policy COMMAND test_attack_surface_inventory_policy)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(test_attack_surface_collection
+    test_attack_surface_collection.c
+    ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_inventory.c
+    ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_egress.c
+    ${CMAKE_SOURCE_DIR}/third_party/cjson/cJSON.c)
+  target_include_directories(test_attack_surface_collection PRIVATE
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party/cjson)
+  edr_apply_test_warnings(test_attack_surface_collection)
+  add_test(NAME attack_surface_collection_status COMMAND test_attack_surface_collection)
+  set_tests_properties(attack_surface_collection_status PROPERTIES TIMEOUT 15)
+endif()
+
 if(UNIX)
   add_executable(test_security_policy_linux
     ${CMAKE_CURRENT_SOURCE_DIR}/test_security_policy_linux.c

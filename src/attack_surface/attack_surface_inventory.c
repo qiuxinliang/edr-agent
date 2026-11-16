@@ -6,6 +6,7 @@
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
 #include <string.h>
 
 #ifdef _WIN32
@@ -460,9 +461,18 @@ static FILE *run_reader(const char *cmd, const char *arg1, const char *arg2, pid
   return fdopen(pfd[0], "r");
 }
 
-static void close_reader(FILE *fp, pid_t child) {
-  if (fp) fclose(fp);
-  if (child > 0) (void)waitpid(child, NULL, 0);
+static int close_reader(FILE *fp, pid_t child) {
+  int failed = !fp;
+  if (fp) {
+    failed = ferror(fp);
+    if (fclose(fp) != 0) failed = 1;
+  }
+  int status = 0;
+  pid_t waited;
+  do {
+    waited = child > 0 ? waitpid(child, &status, 0) : -1;
+  } while (waited < 0 && child > 0 && errno == EINTR);
+  return failed || waited < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0 ? -1 : 0;
 }
 
 static void emit_linux_services(FILE *f, EdrAsurfInventorySummary *s) {
@@ -488,15 +498,16 @@ static void emit_linux_services(FILE *f, EdrAsurfInventorySummary *s) {
       emitted++;
     }
   }
-  close_reader(fp, child);
+  int result = close_reader(fp, child);
   s->service_count = emitted;
-  fprintf(f, "],\"truncated\":%s},", truncated ? "true" : "false");
+  fprintf(f, "],\"truncated\":%s,\"collectionStatus\":\"%s\"},",
+          truncated ? "true" : "false", result == 0 ? "partial" : "unknown");
 }
 
 static void emit_linux_cron_tasks(FILE *f, EdrAsurfInventorySummary *s) {
   const char *paths[] = {"/etc/crontab", "/etc/cron.d", "/etc/cron.hourly", "/etc/cron.daily", "/etc/cron.weekly", "/etc/cron.monthly"};
   int emitted = 0, truncated = 0;
-  fprintf(f, "\"scheduledTasks\":{\"items\":[");
+  fprintf(f, "\"scheduledTasks\":{\"collectionStatus\":\"partial\",\"items\":[");
   for (size_t pi = 0; pi < sizeof(paths) / sizeof(paths[0]); pi++) {
     struct stat st;
     if (stat(paths[pi], &st) != 0) continue;
@@ -535,7 +546,7 @@ static void emit_linux_cron_tasks(FILE *f, EdrAsurfInventorySummary *s) {
 static void emit_linux_accounts_groups(FILE *f, EdrAsurfInventorySummary *s) {
   FILE *fp = fopen("/etc/passwd", "r");
   char line[1024];
-  int emitted = 0, trunc = 0;
+  int emitted = 0, trunc = 0, read_ok = 0;
   fprintf(f, "\"localAccounts\":{\"items\":[");
   if (fp) {
     while (fgets(line, sizeof(line), fp)) {
@@ -559,12 +570,14 @@ static void emit_linux_accounts_groups(FILE *f, EdrAsurfInventorySummary *s) {
       fprintf(f, "}");
       emitted++;
     }
-    fclose(fp);
+    read_ok = !ferror(fp);
+    if (fclose(fp) != 0) read_ok = 0;
   }
-  fprintf(f, "],\"truncated\":%s},", trunc ? "true" : "false");
+  fprintf(f, "],\"truncated\":%s,\"collectionStatus\":\"%s\"},",
+          trunc ? "true" : "false", read_ok ? "partial" : "unknown");
 
   fp = fopen("/etc/group", "r");
-  emitted = 0; trunc = 0;
+  emitted = 0; trunc = 0; read_ok = 0;
   fprintf(f, "\"localGroups\":{\"items\":[");
   if (fp) {
     while (fgets(line, sizeof(line), fp)) {
@@ -585,15 +598,17 @@ static void emit_linux_accounts_groups(FILE *f, EdrAsurfInventorySummary *s) {
       fprintf(f, "}");
       emitted++;
     }
-    fclose(fp);
+    read_ok = !ferror(fp);
+    if (fclose(fp) != 0) read_ok = 0;
   }
-  fprintf(f, "],\"truncated\":%s},", trunc ? "true" : "false");
+  fprintf(f, "],\"truncated\":%s,\"collectionStatus\":\"%s\"},",
+          trunc ? "true" : "false", read_ok ? "partial" : "unknown");
 }
 
 static void emit_linux_startup(FILE *f, EdrAsurfInventorySummary *s) {
   const char *paths[] = {"/etc/rc.local", "/etc/profile", "/etc/profile.d"};
   int emitted = 0, trunc = 0;
-  fprintf(f, "\"startupItems\":{\"items\":[");
+  fprintf(f, "\"startupItems\":{\"collectionStatus\":\"partial\",\"items\":[");
   for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
     struct stat st;
     if (stat(paths[i], &st) != 0) continue;
@@ -612,7 +627,7 @@ static void emit_linux_startup(FILE *f, EdrAsurfInventorySummary *s) {
 static void emit_linux_shares(FILE *f, EdrAsurfInventorySummary *s) {
   const char *paths[] = {"/etc/samba/smb.conf", "/etc/exports"};
   int emitted = 0;
-  fprintf(f, "\"shares\":{\"items\":[");
+  fprintf(f, "\"shares\":{\"collectionStatus\":\"partial\",\"items\":[");
   for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
     struct stat st;
     if (stat(paths[i], &st) != 0) continue;
@@ -633,35 +648,35 @@ void edr_asurf_inventory_write_json(FILE *f, const EdrConfig *cfg, int listeners
   if (!summary) summary = &zero;
   memset(summary, 0, sizeof(*summary));
   if (listeners_only) {
-    fprintf(f, "\"services\":{\"items\":[],\"truncated\":false},");
-    fprintf(f, "\"scheduledTasks\":{\"items\":[],\"truncated\":false},");
-    fprintf(f, "\"startupItems\":{\"items\":[],\"truncated\":false},");
-    fprintf(f, "\"localAccounts\":{\"items\":[],\"truncated\":false},");
-    fprintf(f, "\"localGroups\":{\"items\":[],\"truncated\":false},");
-    fprintf(f, "\"shares\":{\"items\":[],\"truncated\":false},");
-    fprintf(f, "\"browserExtensions\":{\"items\":[],\"truncated\":false},");
-    fprintf(f, "\"installedSoftware\":{\"items\":[],\"truncated\":false}");
+    fprintf(f, "\"services\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"disabled\"},");
+    fprintf(f, "\"scheduledTasks\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"disabled\"},");
+    fprintf(f, "\"startupItems\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"disabled\"},");
+    fprintf(f, "\"localAccounts\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"disabled\"},");
+    fprintf(f, "\"localGroups\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"disabled\"},");
+    fprintf(f, "\"shares\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"disabled\"},");
+    fprintf(f, "\"browserExtensions\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"disabled\"},");
+    fprintf(f, "\"installedSoftware\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"disabled\"}");
     return;
   }
 #ifdef _WIN32
   if (!cfg || cfg->attack_surface.services_enabled) { emit_windows_services(f, summary); emit_windows_tasks(f, summary); emit_windows_startup(f, summary); }
-  else fprintf(f, "\"services\":{\"items\":[],\"truncated\":false},\"scheduledTasks\":{\"items\":[],\"truncated\":false},\"startupItems\":{\"items\":[],\"truncated\":false},");
+  else fprintf(f, "\"services\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"disabled\"},\"scheduledTasks\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"disabled\"},\"startupItems\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"disabled\"},");
   if (!cfg || cfg->attack_surface.local_admins_enabled) emit_windows_accounts_groups(f, summary);
-  else fprintf(f, "\"localAccounts\":{\"items\":[],\"truncated\":false},\"localGroups\":{\"items\":[],\"truncated\":false},");
+  else fprintf(f, "\"localAccounts\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"disabled\"},\"localGroups\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"disabled\"},");
   if (!cfg || cfg->attack_surface.shares_enabled) emit_windows_shares(f, summary);
-  else fprintf(f, "\"shares\":{\"items\":[],\"truncated\":false},");
+  else fprintf(f, "\"shares\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"disabled\"},");
   if (!cfg || cfg->attack_surface.browser_enabled) emit_windows_browser_extensions(f, summary);
-  else fprintf(f, "\"browserExtensions\":{\"items\":[],\"truncated\":false},");
+  else fprintf(f, "\"browserExtensions\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"disabled\"},");
   if (!cfg || cfg->attack_surface.software_enabled) emit_windows_installed_software(f, summary);
-  else fprintf(f, "\"installedSoftware\":{\"items\":[],\"truncated\":false}");
+  else fprintf(f, "\"installedSoftware\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"disabled\"}");
 #else
   if (!cfg || cfg->attack_surface.services_enabled) { emit_linux_services(f, summary); emit_linux_cron_tasks(f, summary); emit_linux_startup(f, summary); }
-  else fprintf(f, "\"services\":{\"items\":[],\"truncated\":false},\"scheduledTasks\":{\"items\":[],\"truncated\":false},\"startupItems\":{\"items\":[],\"truncated\":false},");
+  else fprintf(f, "\"services\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"disabled\"},\"scheduledTasks\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"disabled\"},\"startupItems\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"disabled\"},");
   if (!cfg || cfg->attack_surface.local_admins_enabled) emit_linux_accounts_groups(f, summary);
-  else fprintf(f, "\"localAccounts\":{\"items\":[],\"truncated\":false},\"localGroups\":{\"items\":[],\"truncated\":false},");
+  else fprintf(f, "\"localAccounts\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"disabled\"},\"localGroups\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"disabled\"},");
   if (!cfg || cfg->attack_surface.shares_enabled) emit_linux_shares(f, summary);
-  else fprintf(f, "\"shares\":{\"items\":[],\"truncated\":false},");
-  fprintf(f, "\"browserExtensions\":{\"items\":[],\"truncated\":false},");
-  fprintf(f, "\"installedSoftware\":{\"items\":[],\"truncated\":false}");
+  else fprintf(f, "\"shares\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"disabled\"},");
+  fprintf(f, "\"browserExtensions\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"unsupported\"},");
+  fprintf(f, "\"installedSoftware\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"unsupported\"}");
 #endif
 }

@@ -4,6 +4,7 @@
 
 #include "edr/config.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -170,7 +171,8 @@ static FILE *open_ss_established_reader(pid_t *child_out) {
     close(pfd[0]);
     (void)dup2(pfd[1], STDOUT_FILENO);
     close(pfd[1]);
-    execlp("ss", "ss", "-tanp", "state", "established", (char *)NULL);
+    /* Keep the State column. ss suppresses it with a "state" filter. */
+    execlp("ss", "ss", "-tanp", (char *)NULL);
     _exit(127);
   }
   close(pfd[1]);
@@ -186,13 +188,13 @@ static FILE *open_ss_established_reader(pid_t *child_out) {
   return pf;
 }
 
-void edr_asurf_collect_egress(const EdrConfig *cfg, EdrAsurfEgressRow *out, int max_out, int *n_out,
+int edr_asurf_collect_egress(const EdrConfig *cfg, EdrAsurfEgressRow *out, int max_out, int *n_out,
                               int *suspicious_conn_total, int *truncated) {
   *n_out = 0;
   *suspicious_conn_total = 0;
   *truncated = 0;
   if (!cfg || !out || max_out <= 0) {
-    return;
+    return -1;
   }
   int cap = (int)cfg->attack_surface.egress_top_n;
   if (cap > max_out) {
@@ -204,7 +206,7 @@ void edr_asurf_collect_egress(const EdrConfig *cfg, EdrAsurfEgressRow *out, int 
 
   EgBucket *B = (EgBucket *)calloc((size_t)EDR_ASURF_EG_BUCKETS, sizeof(EgBucket));
   if (!B) {
-    return;
+    return -1;
   }
   int nb = 0;
 
@@ -212,7 +214,7 @@ void edr_asurf_collect_egress(const EdrConfig *cfg, EdrAsurfEgressRow *out, int 
   FILE *pf = open_ss_established_reader(&child);
   if (!pf) {
     free(B);
-    return;
+    return -1;
   }
   char line[2048];
   while (fgets(line, sizeof(line), pf)) {
@@ -220,7 +222,7 @@ void edr_asurf_collect_egress(const EdrConfig *cfg, EdrAsurfEgressRow *out, int 
     if (strncmp(line, "ESTAB", 5) != 0 && strncmp(line, "ESTABLISHED", 11) != 0) {
       continue;
     }
-    char work[1536];
+    char work[sizeof(line)];
     const char *u = strstr(line, " users:(");
     if (u) {
       size_t wn = (size_t)(u - line);
@@ -265,14 +267,23 @@ void edr_asurf_collect_egress(const EdrConfig *cfg, EdrAsurfEgressRow *out, int 
     }
     B[idx].cnt++;
   }
-  (void)fclose(pf);
-  if (child > 0) {
-    (void)waitpid(child, NULL, 0);
+  int failed = ferror(pf);
+  if (fclose(pf) != 0) failed = 1;
+  int status = 0;
+  pid_t waited;
+  do {
+    waited = waitpid(child, &status, 0);
+  } while (waited < 0 && errno == EINTR);
+  if (failed || waited < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    free(B);
+    *n_out = 0;
+    *suspicious_conn_total = 0;
+    return -1;
   }
 
   if (nb == 0) {
     free(B);
-    return;
+    return 0;
   }
   qsort(B, (size_t)nb, sizeof(B[0]), cmp_bucket_desc);
 
@@ -292,6 +303,7 @@ void edr_asurf_collect_egress(const EdrConfig *cfg, EdrAsurfEgressRow *out, int 
   }
   *n_out = emit;
   free(B);
+  return 0;
 }
 
 #elif defined(_WIN32)
@@ -401,13 +413,13 @@ static int cmp_bucket_desc(const void *a, const void *b) {
   return (y->cnt > x->cnt) - (x->cnt > y->cnt);
 }
 
-void edr_asurf_collect_egress(const EdrConfig *cfg, EdrAsurfEgressRow *out, int max_out, int *n_out,
+int edr_asurf_collect_egress(const EdrConfig *cfg, EdrAsurfEgressRow *out, int max_out, int *n_out,
                               int *suspicious_conn_total, int *truncated) {
   *n_out = 0;
   *suspicious_conn_total = 0;
   *truncated = 0;
   if (!cfg || !out || max_out <= 0) {
-    return;
+    return -1;
   }
   int cap = (int)cfg->attack_surface.egress_top_n;
   if (cap > max_out) {
@@ -419,7 +431,7 @@ void edr_asurf_collect_egress(const EdrConfig *cfg, EdrAsurfEgressRow *out, int 
 
   EgBucket *B = (EgBucket *)calloc((size_t)EDR_ASURF_EG_BUCKETS, sizeof(EgBucket));
   if (!B) {
-    return;
+    return -1;
   }
   int nb = 0;
 
@@ -524,7 +536,7 @@ void edr_asurf_collect_egress(const EdrConfig *cfg, EdrAsurfEgressRow *out, int 
 
   if (nb == 0) {
     free(B);
-    return;
+    return 0;
   }
   qsort(B, (size_t)nb, sizeof(B[0]), cmp_bucket_desc);
 
@@ -544,11 +556,12 @@ void edr_asurf_collect_egress(const EdrConfig *cfg, EdrAsurfEgressRow *out, int 
   }
   *n_out = emit;
   free(B);
+  return 0;
 }
 
 #else
 
-void edr_asurf_collect_egress(const EdrConfig *cfg, EdrAsurfEgressRow *out, int max_out, int *n_out,
+int edr_asurf_collect_egress(const EdrConfig *cfg, EdrAsurfEgressRow *out, int max_out, int *n_out,
                               int *suspicious_conn_total, int *truncated) {
   (void)cfg;
   (void)out;
@@ -556,6 +569,7 @@ void edr_asurf_collect_egress(const EdrConfig *cfg, EdrAsurfEgressRow *out, int 
   *n_out = 0;
   *suspicious_conn_total = 0;
   *truncated = 0;
+  return -1;
 }
 
 #endif
