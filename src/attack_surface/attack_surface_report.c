@@ -1149,8 +1149,14 @@ static int edr_attack_surface_execute_impl(const char *command_id, const uint8_t
 
 
   char jsonpath[512];
-  snprintf(jsonpath, sizeof(jsonpath), "/tmp/edr_asurf_%d_%lld.json", EDR_GETPID(),
-           (long long)time(NULL) * 1000LL);
+#ifndef _WIN32
+  char private_dir[] = "/tmp/edr_asurf_XXXXXX";
+  if (!mkdtemp(private_dir)) {
+    snprintf(detail, detail_cap, "private_temp_directory_failed");
+    return 3;
+  }
+  snprintf(jsonpath, sizeof(jsonpath), "%s/snapshot.json", private_dir);
+#endif
 #ifdef _WIN32
   {
     char td[MAX_PATH];
@@ -1165,6 +1171,13 @@ static int edr_attack_surface_execute_impl(const char *command_id, const uint8_t
   }
 #endif
   if (write_snapshot_json(jsonpath, cfg, L, nL, truncated, mode) != 0) {
+#ifndef _WIN32
+    char inv_cleanup[1100];
+    snprintf(inv_cleanup, sizeof(inv_cleanup), "%s.inv", jsonpath);
+    (void)remove(inv_cleanup);
+    (void)remove(jsonpath);
+    (void)rmdir(private_dir);
+#endif
     snprintf(detail, detail_cap, "write_json_failed");
     return 3;
   }
@@ -1172,6 +1185,12 @@ static int edr_attack_surface_execute_impl(const char *command_id, const uint8_t
   size_t body_len = 0u;
   char *body = read_text_file_alloc(jsonpath, 4u * 1024u * 1024u, &body_len);
   (void)remove(jsonpath);
+#ifndef _WIN32
+  char inv_cleanup[1100];
+  snprintf(inv_cleanup, sizeof(inv_cleanup), "%s.inv", jsonpath);
+  (void)remove(inv_cleanup);
+  (void)rmdir(private_dir);
+#endif
   if (!body || body_len == 0u) {
     free(body);
     snprintf(detail, detail_cap, "read_json_failed");
@@ -1268,8 +1287,8 @@ int edr_attack_surface_execute(const char *command_id, const uint8_t *payload,
                                char *detail, size_t detail_cap) {
   if (!detail || detail_cap == 0u) return 3;
   if (!asurf_execute_try_lock()) {
-    snprintf(detail, detail_cap, "%s", "coalesced_inflight");
-    return 0;
+    snprintf(detail, detail_cap, "%s", "collection_busy_retry");
+    return 3;
   }
   int rc = edr_attack_surface_execute_impl(command_id, payload, payload_len,
                                            cfg, detail, detail_cap);

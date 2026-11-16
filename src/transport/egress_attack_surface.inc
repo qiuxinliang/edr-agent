@@ -92,7 +92,7 @@ static int validate_attack_surface(const char *path,const char *ct,const void *b
   rc=EDR_EGRESS_REQUEST_DENIED;
   uint32_t mask=(uint32_t)m->valuedouble;
   if(strcmp(scope.tenant_id,tenant)||strcmp(scope.endpoint_id,endpoint)||(mask&~scope.collection_mask))goto done;
-  const char *required[]={"collectedAt","snapshotKind","stale","ttlSeconds","summary","listeners","webServices","egressTop","processHighlights","services","scheduledTasks","startupItems","localAccounts","localGroups","shares","browserExtensions","installedSoftware","policy","firewall","securityPolicy","groupTTLSeconds"};
+  const char *required[]={"collectedAt","snapshotKind","stale","ttlSeconds","summary","listeners","webServices","egressTop","processHighlights","services","scheduledTasks","startupItems","localAccounts","localGroups","shares","browserExtensions","installedSoftware","policy","firewall","securityPolicy","groupTTLSeconds","collectionStatus"};
   for(size_t i=0;i<sizeof(required)/sizeof(required[0]);i++)if(!cJSON_HasObjectItem(r,required[i]))goto done;
   const cJSON *v;cJSON_ArrayForEach(v,r) {
     const char *k=v->string;
@@ -104,7 +104,17 @@ static int validate_attack_surface(const char *path,const char *ct,const void *b
     else if(!strcmp(k,"summary")) {
       if(!as_fields(v,"","listenerCount|publicListenerCount|webInstanceCount|suspiciousEgressCount|serviceCount|autoStartServiceCount|scheduledTaskCount|enabledScheduledTaskCount|startupItemCount|privilegedAccountCount|adminGroupMemberCount|shareCount|riskyShareCount|persistenceFindingCount|browserExtensionCount|installedSoftwareCount","","",""))goto done;
     } else if(!strcmp(k,"groupTTLSeconds")){if(!as_fields(v,"","listeners|inventory|policy|egress","","",""))goto done;}
-    else if(!strcmp(k,"collectionStatus")){if(!as_fields(v,"listeners|publicListeners|egress","","","",""))goto done;}
+    else if(!strcmp(k,"collectionStatus")) {
+      const char *names[] = {"listeners", "publicListeners", "egress"};
+      const unsigned bits[] = {0, 1, 8};
+      if (!cJSON_IsObject(v) || cJSON_GetArraySize(v) != 3) goto done;
+      for (unsigned i = 0; i < 3; ++i) {
+        const cJSON *status = cJSON_GetObjectItemCaseSensitive(v, names[i]);
+        if (!as_string(status) || !as_member(status->valuestring,
+              "collected|partial|unknown|disabled|unsupported")) goto done;
+        if (!(mask & (1u << bits[i])) && strcmp(status->valuestring, "disabled")) goto done;
+      }
+    }
     else if(as_member(k,"listeners|services|scheduledTasks|startupItems|localAccounts|localGroups|shares|browserExtensions|installedSoftware")) {
       unsigned bit=6;
       if(!strcmp(k,"listeners"))bit=0;

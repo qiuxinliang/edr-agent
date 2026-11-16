@@ -13,6 +13,7 @@
 
 #include "cJSON.h"
 #include "edr/command_state.h"
+#include "edr/command_util.h"
 #include "edr/agent_update_command.h"
 #include "edr/command_util.h"
 #include "edr/event_batch.h"
@@ -1287,6 +1288,24 @@ void edr_ingest_http_configure_request_signing(const EdrRequestSigningConfig *cf
   runtime_state_unlock();
 }
 
+static int current_task_scope(const char *command_id, EdrEgressTaskScope *out) {
+  int rc = edr_command_state_task_scope(command_id, out);
+  if (rc || strcmp(out->operation, "attack_surface")) return rc;
+  const EdrConfig *cfg = edr_command_get_config();
+  if (!cfg || !cfg->attack_surface.enabled) return EDR_EGRESS_REQUEST_DENIED;
+  const int enabled[] = {
+    cfg->attack_surface.listeners_enabled, cfg->attack_surface.public_service_enabled,
+    cfg->attack_surface.local_admins_enabled, cfg->attack_surface.services_enabled,
+    cfg->attack_surface.shares_enabled, cfg->attack_surface.browser_enabled,
+    cfg->attack_surface.software_enabled, cfg->attack_surface.defender_enabled,
+    cfg->attack_surface.egress_enabled
+  };
+  for (unsigned bit = 0; bit < 9; ++bit) {
+    if (!enabled[bit]) out->collection_mask &= ~(1u << bit);
+  }
+  return 0;
+}
+
 void edr_ingest_http_configure(const char *rest_base, const char *tenant_id, const char *user_id,
                                 const char *bearer, const char *endpoint_id, const char *agent_version,
                                 const char *ca_file, const char *client_cert_file,
@@ -1296,7 +1315,7 @@ void edr_ingest_http_configure(const char *rest_base, const char *tenant_id, con
                                 const char *proxy_mode,
                                 const char *proxy_url, const char *relay_url) {
   edr_egress_set_command_result_validator(edr_command_state_result_authorized);
-  edr_egress_set_task_scope_lookup(edr_command_state_task_scope);
+  edr_egress_set_task_scope_lookup(current_task_scope);
   edr_egress_set_upgrade_log_validator(edr_agent_update_log_authorized);
   const char *relay_effective = getenv("EDR_RELAY_URL");
   const char *proxy_mode_effective = getenv("EDR_PROXY_MODE");

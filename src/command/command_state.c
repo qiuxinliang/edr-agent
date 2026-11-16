@@ -2040,7 +2040,8 @@ int edr_command_state_task_scope(const char *command_id,EdrEgressTaskScope *out)
     if(valid) {
       int64_t expiry=issued+(int64_t)inbox.meta.deadline_ms;
       if(a->expires_unix_ms<expiry)expiry=a->expires_unix_ms;
-      if(expiry<=state_now_ms())rc=EDR_EGRESS_AUTHORIZATION_EXPIRED;
+      if (state_now_ms() < issued) rc = EDR_EGRESS_REQUEST_DENIED;
+      else if(expiry<=state_now_ms())rc=EDR_EGRESS_AUTHORIZATION_EXPIRED;
       else {
         snprintf(out->operation,sizeof(out->operation),"attack_surface");
         snprintf(out->command_id,sizeof(out->command_id),"%s",command_id);
