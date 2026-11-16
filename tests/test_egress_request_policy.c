@@ -617,6 +617,13 @@ static void test_capacity_instance_health_projection(void) {
     assert(root);
     cJSON *health = cJSON_GetObjectItemCaseSensitive(root, "engine_health");
     assert(cJSON_AddStringToObject(cJSON_GetObjectItemCaseSensitive(health, "monitor"), "profile", profiles[i]));
+    cJSON *manifest = cJSON_AddObjectToObject(health, "capability_manifest");
+    cJSON *commands = cJSON_AddObjectToObject(manifest, "commands");
+    cJSON *surface = cJSON_AddObjectToObject(commands, "attack_surface_task_v1");
+    assert(cJSON_AddBoolToObject(surface, "code_supported", 1));
+    assert(cJSON_AddBoolToObject(surface, "build_supported", 1));
+    assert(cJSON_AddBoolToObject(surface, "policy_enabled", i == 0));
+    assert(cJSON_AddStringToObject(surface, "runtime_status", i == 0 ? "idle" : "disabled"));
     cJSON *metrics = cJSON_GetObjectItemCaseSensitive(health, "resource");
     assert(cJSON_AddBoolToObject(metrics, "memory_sample_valid", i == 0));
     assert(cJSON_AddBoolToObject(metrics, "thread_sample_valid", i != 0));

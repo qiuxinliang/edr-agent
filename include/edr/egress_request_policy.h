@@ -28,6 +28,7 @@ typedef struct EdrEgressTaskScope {
    * result-delivery renewals cannot extend download execution authority. */
   int execution_authorized;
   uint32_t collection_mask;
+  int64_t execution_issued_unix_ms;
   int64_t execution_expires_unix_ms;
 } EdrEgressTaskScope;
 /* Owner must resolve the signed, durable external agent_update inbox and its

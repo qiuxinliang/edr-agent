@@ -78,6 +78,31 @@ static int as_policy(const cJSON *o,int enabled) {
     } else return 0;
   }return 1;
 }
+static int as_timestamp(const cJSON *value, const EdrEgressTaskScope *scope) {
+  if (!as_string(value) || strlen(value->valuestring) != 20) return 0;
+  const char *s = value->valuestring;
+  for (unsigned i = 0; i < 20; ++i) {
+    char separator = i == 4 || i == 7 ? '-' : i == 10 ? 'T' :
+                     i == 13 || i == 16 ? ':' : i == 19 ? 'Z' : 0;
+    if (separator ? s[i] != separator : !isdigit((unsigned char)s[i])) return 0;
+  }
+  int year, month, day, hour, minute, second;
+  if (sscanf(s, "%4d-%2d-%2dT%2d:%2d:%2dZ", &year, &month, &day,
+             &hour, &minute, &second) != 6) return 0;
+  if (year < 1970 || month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return 0;
+  const int lengths[] = {31,28,31,30,31,30,31,31,30,31,30,31};
+  int leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+  if (day < 1 || day > lengths[month - 1] + (month == 2 && leap)) return 0;
+  int64_t days = 0;
+  for (int y = 1970; y < year; ++y)
+    days += 365 + (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0));
+  for (int m = 1; m < month; ++m) days += lengths[m - 1] + (m == 2 && leap);
+  int64_t timestamp = ((days + day - 1) * 86400 + hour * 3600 + minute * 60 + second) * 1000;
+  int64_t upper = (int64_t)time(NULL) * 1000 + 1000;
+  if (scope->execution_expires_unix_ms < upper) upper = scope->execution_expires_unix_ms;
+  return scope->execution_issued_unix_ms > 0 &&
+         timestamp >= scope->execution_issued_unix_ms / 1000 * 1000 && timestamp <= upper;
+}
 static int validate_attack_surface(const char *path,const char *ct,const void *body,size_t len,const char *tenant,const char *endpoint,char *reason,size_t cap) {
   char expected[512];
   if(!tenant||!*tenant||!endpoint||!*endpoint||!ct||strcmp(ct,"application/json")||!body||!len||len>4u*1024u*1024u)return deny(reason,cap,"attack_surface_body_invalid");
@@ -96,7 +121,8 @@ static int validate_attack_surface(const char *path,const char *ct,const void *b
   for(size_t i=0;i<sizeof(required)/sizeof(required[0]);i++)if(!cJSON_HasObjectItem(r,required[i]))goto done;
   const cJSON *v;cJSON_ArrayForEach(v,r) {
     const char *k=v->string;
-    if(as_member(k,"commandId|endpointId|collectedAt")){if(!as_string(v))goto done;}
+    if (!strcmp(k,"collectedAt")) {if (!as_timestamp(v, &scope)) goto done;}
+    else if(as_member(k,"commandId|endpointId")){if(!as_string(v))goto done;}
     else if(!strcmp(k,"snapshotKind")){if(!as_string(v)||strcmp(v->valuestring,"full"))goto done;}
     else if(!strcmp(k,"collectionMask"))continue;
     else if(!strcmp(k,"stale")){if(!cJSON_IsFalse(v))goto done;}

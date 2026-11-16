@@ -2047,7 +2047,7 @@ int edr_command_state_task_scope(const char *command_id,EdrEgressTaskScope *out)
         snprintf(out->command_id,sizeof(out->command_id),"%s",command_id);
         snprintf(out->tenant_id,sizeof(out->tenant_id),"%s",a->tenant_id);
         snprintf(out->endpoint_id,sizeof(out->endpoint_id),"%s",a->endpoint_id);
-        out->collection_mask=mask; out->execution_expires_unix_ms=expiry;
+        out->collection_mask=mask; out->execution_issued_unix_ms=issued; out->execution_expires_unix_ms=expiry;
         out->execution_authorized=1; rc=0;
       }
     }

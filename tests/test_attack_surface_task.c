@@ -14,7 +14,7 @@ static int lookup(const char *id,EdrEgressTaskScope *s) {
   if(strcmp(id,"signed-task"))return EDR_EGRESS_REQUEST_DENIED;
   memset(s,0,sizeof(*s));strcpy(s->tenant_id,"tenant");strcpy(s->endpoint_id,"ep");
   snprintf(s->command_id,sizeof(s->command_id),"%s",id);strcpy(s->operation,"attack_surface");
-  s->collection_mask=requested;s->execution_authorized=1;s->execution_expires_unix_ms=(int64_t)time(NULL)*1000+60000;return 0;
+  s->execution_issued_unix_ms=(int64_t)time(NULL)*1000-1000;s->collection_mask=requested;s->execution_authorized=1;s->execution_expires_unix_ms=(int64_t)time(NULL)*1000+60000;return 0;
 }
 int edr_ingest_http_get_suffix(const char *s,char *r,size_t n){(void)s;(void)r;(void)n;return -1;}
 int edr_ingest_http_post_json_suffix(const char *s,const char *body,char *r,size_t n) {
@@ -23,6 +23,17 @@ int edr_ingest_http_post_json_suffix(const char *s,const char *body,char *r,size
   if(rc)fprintf(stderr,"snapshot denied: %s\n%s\n",reason,body);
   assert(rc==0);posts++;
   cJSON *o=cJSON_Parse(body);assert(o);
+  const char *invalid_times[] = {"secret", "2026-02-30T00:00:00Z", "1970-01-01T00:00:00Z", "9999-12-31T23:59:59Z"};
+  cJSON *collected = cJSON_GetObjectItemCaseSensitive(o, "collectedAt");
+  char original_time[32];
+  snprintf(original_time, sizeof(original_time), "%s", collected->valuestring);
+  for (unsigned i = 0; i < sizeof(invalid_times)/sizeof(invalid_times[0]); ++i) {
+    cJSON_SetValuestring(collected, invalid_times[i]);
+    char *invalid = cJSON_PrintUnformatted(o);
+    assert(edr_egress_request_validate_for_scope("POST",s,"application/json",invalid,strlen(invalid),"tenant","ep",reason,sizeof(reason)) != 0);
+    cJSON_free(invalid);
+  }
+  cJSON_SetValuestring(collected, original_time);
   cJSON_AddStringToObject(o,"unrequested","secret");char *bad=cJSON_PrintUnformatted(o);
   assert(edr_egress_request_validate_for_scope("POST",s,"application/json",bad,strlen(bad),"tenant","ep",reason,sizeof(reason))!=0);
   cJSON_free(bad);
