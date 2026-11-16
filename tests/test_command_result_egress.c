@@ -1,4 +1,5 @@
 #include "edr/command_state.h"
+#include "edr/command_util.h"
 #include "edr/command_result_json.h"
 #include "edr/forensic_result_contract.h"
 #include "edr/egress_request_policy.h"
@@ -23,6 +24,7 @@ int edr_local_evidence_cache_record_command_result(const char *id,const char *ty
   (void)id;(void)type;(void)status;(void)execution;(void)code;(void)detail;(void)artifacts;
   return 0;
 }
+int edr_ingest_http_configured(void) { return 1; }
 static int allowed(const char *tenant,const char *endpoint,const char *body) {
   char why[128];
   return edr_egress_request_validate_for_scope("POST","ingest/report-command-result","application/json",
@@ -1036,6 +1038,13 @@ int main(int argc, char **argv) {
   CHECK(surface_scope.collection_mask==511 && !strcmp(surface_scope.operation,"attack_surface"));
   CHECK(surface_scope.execution_expires_unix_ms==surface.result_authorization.expires_unix_ms);
   edr_command_state_delete_inbox("cmd-surface");
+  edr_command_bind_worker_context(0, 1);
+  edr_command_emit_always_typed("cmd-surface", "REFRESH_ATTACK_SURFACE", &surface,
+      EdrCmdExecOk, 0, "{\"schema\":\"edr.command.status.v1\"}");
+  char *surface_body = persisted_body("cmd-surface", "REFRESH_ATTACK_SURFACE");
+  CHECK(allowed("tenant", "ep", surface_body));
+  CHECK(strstr(surface_body, "command_completed") != NULL);
+  free(surface_body);
   int64_t original_surface_issued = surface.issued_at_unix_ms;
   surface.issued_at_unix_ms += 2000;
   CHECK(edr_command_result_bind_contract(&surface.result_authorization,(const uint8_t*)surface_request,strlen(surface_request),surface.issued_at_unix_ms)==0);

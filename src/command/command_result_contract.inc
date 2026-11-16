@@ -673,7 +673,12 @@ int edr_command_result_project_detail(const EdrCommandResultAuthorization *a,con
     if(strcmp(result_text(raw,"task_id"),a->command_id))goto done;
     inner=edr_egress_parse_purpose_object(wrapper_raw->valuestring,strlen(wrapper_raw->valuestring));body=inner;}
   if(!strcmp(type,"REFRESH_ATTACK_SURFACE") && !strcmp(type,a->command_type) && !strcmp(kind,"attack_surface") &&
-      !strcmp(result_text(body,"schema"),"edr.command.status.v1") && cJSON_GetArraySize(body)==1)projected=result_status(status,exit_code);
+      !strcmp(result_text(body,"schema"),"edr.command.status.v1") &&
+      (cJSON_GetArraySize(body)==1 ||
+       (cJSON_GetArraySize(body)==4 && result_integer(body,"status",status,status,NULL) &&
+        result_integer(body,"exit_code",exit_code,exit_code,NULL) &&
+        !strcmp(result_text(body,"diagnostic"),status==1?"command_completed":status==2?"command_rejected":"command_failed"))))
+    projected=result_status(status,exit_code);
   else if(status!=1 && !strcmp(result_text(body,"schema"),"edr.command.status.v1")) {
     projected=result_status(status,exit_code);
     if(projected && status==2 && exit_code==19 && !strcmp(type,"agent_update") &&

@@ -2189,6 +2189,8 @@ target_link_libraries(test_egress_request_policy PRIVATE edr_egress_policy)
 edr_apply_test_warnings(test_egress_request_policy)
 add_test(NAME egress_request_policy COMMAND test_egress_request_policy)
 add_executable(test_command_result_egress test_command_result_egress.c
+  ${CMAKE_SOURCE_DIR}/src/command/shell_exec.c
+  ${CMAKE_SOURCE_DIR}/src/command/command_util.c
   ${CMAKE_SOURCE_DIR}/src/command/forensic_result_contract.c
   ${CMAKE_SOURCE_DIR}/src/command/command_state.c
   ${CMAKE_SOURCE_DIR}/src/command/command_cancel.c
