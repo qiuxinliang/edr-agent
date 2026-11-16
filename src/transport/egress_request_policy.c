@@ -124,7 +124,7 @@ static const HealthField health_fields[] = {
   /* Bind resource diagnostics to the observed Agent process, not a subject PID. */
   {"engine_health.resource.process_id", H_UINT},
   N("resource.process_start_unix_ms"),
-  N("resource.peak_rss_mb"), N("resource.memory_sample_valid"), N("resource.thread_sample_valid"), N("resource.rss_mb"), N("resource.current_rss_mb"), N("resource.thread_count"),
+  N("resource.peak_rss_mb"), B("resource.memory_sample_valid"), B("resource.thread_sample_valid"), N("resource.rss_mb"), N("resource.current_rss_mb"), N("resource.thread_count"),
   N("resource.handle_count"), B("resource.throttle_active"), B("resource.pressure"),
   N("resource.pressure_level"), R("resource.pressure_reason"),
   B("p0_rule.enabled"), B("p0_rule.ready"), B("p0_rule.artifact_healthy"),

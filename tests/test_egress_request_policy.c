@@ -617,6 +617,9 @@ static void test_capacity_instance_health_projection(void) {
     assert(root);
     cJSON *health = cJSON_GetObjectItemCaseSensitive(root, "engine_health");
     assert(cJSON_AddStringToObject(cJSON_GetObjectItemCaseSensitive(health, "monitor"), "profile", profiles[i]));
+    cJSON *metrics = cJSON_GetObjectItemCaseSensitive(health, "resource");
+    assert(cJSON_AddBoolToObject(metrics, "memory_sample_valid", i == 0));
+    assert(cJSON_AddBoolToObject(metrics, "thread_sample_valid", i != 0));
     check_health_routes(root, 1);
     cJSON *raw = cJSON_Duplicate(root, 1);
     cJSON *cache = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(
