@@ -6621,7 +6621,9 @@ void edr_command_execute_received_envelope(const char *command_id, const char *c
                                          edr_command_get_config(), detail, sizeof(detail));
       if (r != 0) {
         s_exec_fail++;
-        audit_both(id, "GET_ATTACK_SURFACE: failed");
+        char diagnostic[448];
+        snprintf(diagnostic, sizeof(diagnostic), "GET_ATTACK_SURFACE: failed rc=%d cause=%.384s", r, detail);
+        audit_both(id, diagnostic);
         edr_command_emit_always_typed(id,"REFRESH_ATTACK_SURFACE",sm,EdrCmdExecFailed,r,"{\"schema\":\"edr.command.status.v1\"}");
       } else {
         s_handled++;

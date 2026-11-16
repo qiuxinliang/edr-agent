@@ -119,6 +119,22 @@ static int64_t state_now_ms(void) {
   return (int64_t)time(NULL) * 1000LL;
 }
 
+/* Execution authority uses the signed envelope's millisecond precision. */
+static int64_t task_authority_now_ms(void) {
+#ifdef _WIN32
+  FILETIME ft;
+  ULARGE_INTEGER ticks;
+  GetSystemTimeAsFileTime(&ft);
+  ticks.LowPart = ft.dwLowDateTime;
+  ticks.HighPart = ft.dwHighDateTime;
+  return (int64_t)(ticks.QuadPart / 10000ULL - 11644473600000ULL);
+#else
+  struct timespec now;
+  if (clock_gettime(CLOCK_REALTIME, &now) != 0) return -1;
+  return (int64_t)now.tv_sec * 1000LL + now.tv_nsec / 1000000;
+#endif
+}
+
 static int64_t command_running_ttl_ms(const EdrSoarCommandMeta *meta) {
   long def_s = 10L * 60L;
   if (meta && meta->deadline_ms > 0u) {
@@ -2040,8 +2056,14 @@ int edr_command_state_task_scope(const char *command_id,EdrEgressTaskScope *out)
     if(valid) {
       int64_t expiry=issued+(int64_t)inbox.meta.deadline_ms;
       if(a->expires_unix_ms<expiry)expiry=a->expires_unix_ms;
-      if (state_now_ms() < issued) rc = EDR_EGRESS_REQUEST_DENIED;
-      else if(expiry<=state_now_ms())rc=EDR_EGRESS_AUTHORIZATION_EXPIRED;
+      int64_t now = task_authority_now_ms();
+      if (now < 0) rc = EDR_EGRESS_LOCAL_STATE_FAILURE;
+      else if (now < issued) {
+        fprintf(stderr, "[attack_surface] issued_in_future delta_ms=%lld\n",
+                (long long)(issued - now));
+        rc = EDR_EGRESS_REQUEST_DENIED;
+      }
+      else if(expiry<=now)rc=EDR_EGRESS_AUTHORIZATION_EXPIRED;
       else {
         snprintf(out->operation,sizeof(out->operation),"attack_surface");
         snprintf(out->command_id,sizeof(out->command_id),"%s",command_id);
@@ -2050,6 +2072,13 @@ int edr_command_state_task_scope(const char *command_id,EdrEgressTaskScope *out)
         out->collection_mask=mask; out->execution_issued_unix_ms=issued; out->execution_expires_unix_ms=expiry;
         out->execution_authorized=1; rc=0;
       }
+    }
+    if (!valid) {
+      fprintf(stderr, "[attack_surface] durable_scope_invalid contract_kind=%d request_valid=%d frozen_valid=%d masks_match=%d issued_match=%d deadline_valid=%d\n",
+          !strcmp(result_text(contract,"kind"),"attack_surface"),
+          result_attack_surface_request(payload,NULL), result_attack_surface_request(request,NULL),
+          mask == frozen_mask, issued_contract == (double)issued,
+          inbox.meta.deadline_ms > 0 && inbox.meta.deadline_ms <= 300000u);
     }
     cJSON_Delete(contract);cJSON_Delete(payload);
     edr_command_state_free_inbox_record(&inbox);return rc;

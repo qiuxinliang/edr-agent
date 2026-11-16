@@ -1290,9 +1290,17 @@ void edr_ingest_http_configure_request_signing(const EdrRequestSigningConfig *cf
 
 static int current_task_scope(const char *command_id, EdrEgressTaskScope *out) {
   int rc = edr_command_state_task_scope(command_id, out);
-  if (rc || strcmp(out->operation, "attack_surface")) return rc;
+  if (rc) {
+    fprintf(stderr, "[attack_surface] scope_owner_denied rc=%d\n", rc);
+    return rc;
+  }
+  if (strcmp(out->operation, "attack_surface")) return rc;
   const EdrConfig *cfg = edr_command_get_config();
-  if (!cfg || !cfg->attack_surface.enabled) return EDR_EGRESS_REQUEST_DENIED;
+  if (!cfg || !cfg->attack_surface.enabled) {
+    fprintf(stderr, "[attack_surface] current_config_denied present=%d enabled=%d\n",
+            cfg != NULL, cfg ? cfg->attack_surface.enabled : 0);
+    return EDR_EGRESS_REQUEST_DENIED;
+  }
   const int enabled[] = {
     cfg->attack_surface.listeners_enabled, cfg->attack_surface.public_service_enabled,
     cfg->attack_surface.local_admins_enabled, cfg->attack_surface.services_enabled,
