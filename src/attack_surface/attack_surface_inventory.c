@@ -676,7 +676,7 @@ void edr_asurf_inventory_write_json(FILE *f, const EdrConfig *cfg, int listeners
   else fprintf(f, "\"localAccounts\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"disabled\"},\"localGroups\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"disabled\"},");
   if (!cfg || cfg->attack_surface.shares_enabled) emit_linux_shares(f, summary);
   else fprintf(f, "\"shares\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"disabled\"},");
-  fprintf(f, "\"browserExtensions\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"unsupported\"},");
-  fprintf(f, "\"installedSoftware\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"unsupported\"}");
+  fprintf(f, "\"browserExtensions\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"%s\"},", cfg && !cfg->attack_surface.browser_enabled ? "disabled" : "unsupported");
+  fprintf(f, "\"installedSoftware\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"%s\"}", cfg && !cfg->attack_surface.software_enabled ? "disabled" : "unsupported");
 #endif
 }

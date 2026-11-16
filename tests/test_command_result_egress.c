@@ -1019,6 +1019,27 @@ int main(int argc, char **argv) {
   grant.result_authorization.expires_unix_ms+=1000;
   CHECK(renew(request,&grant)==EDR_EGRESS_REQUEST_DENIED);free(request); /* ACK cannot be reopened. */
   free(body);
+  const char *surface_request="{\"reason\":\"manual attack surface refresh\",\"schema_version\":1,\"scope\":\"attack_surface_full_v1\",\"collection_mask\":511}";
+  EdrSoarCommandMeta surface=task("cmd-surface","GET_ATTACK_SURFACE");
+  strcpy(surface.result_authorization.command_type,"REFRESH_ATTACK_SURFACE");
+  surface.issued_at_unix_ms=(int64_t)time(NULL)*1000;
+  surface.deadline_ms=300000;
+  CHECK(edr_command_result_bind_contract(&surface.result_authorization,(const uint8_t*)surface_request,strlen(surface_request),surface.issued_at_unix_ms)==0);
+  CHECK(edr_command_state_store_inbox("cmd-surface","REFRESH_ATTACK_SURFACE",(const uint8_t*)surface_request,strlen(surface_request),&surface)==0);
+  EdrEgressTaskScope surface_scope;
+  CHECK(edr_command_state_task_scope("cmd-surface",&surface_scope)==0);
+  CHECK(surface_scope.collection_mask==511 && !strcmp(surface_scope.operation,"attack_surface"));
+  CHECK(surface_scope.execution_expires_unix_ms==surface.result_authorization.expires_unix_ms);
+  edr_command_state_delete_inbox("cmd-surface");
+  /* The same frozen grant cannot turn an alias into the dedicated task. */
+  CHECK(edr_command_state_store_inbox("cmd-surface","GET_ATTACK_SURFACE",(const uint8_t*)surface_request,strlen(surface_request),&surface)==0);
+  CHECK(edr_command_state_task_scope("cmd-surface",&surface_scope)==EDR_EGRESS_REQUEST_DENIED);
+  edr_command_state_delete_inbox("cmd-surface");
+  surface.issued_at_unix_ms-=400000;
+  CHECK(edr_command_result_bind_contract(&surface.result_authorization,(const uint8_t*)surface_request,strlen(surface_request),surface.issued_at_unix_ms)==0);
+  CHECK(edr_command_state_store_inbox("cmd-surface","REFRESH_ATTACK_SURFACE",(const uint8_t*)surface_request,strlen(surface_request),&surface)==0);
+  CHECK(edr_command_state_task_scope("cmd-surface",&surface_scope)==EDR_EGRESS_AUTHORIZATION_EXPIRED);
+  edr_command_state_delete_inbox("cmd-surface");
   EdrSoarCommandMeta upgrade=task("cmd-upgrade","agent_update");
   upgrade.issued_at_unix_ms=(int64_t)time(NULL)*1000;upgrade.deadline_ms=42;
   upgrade.result_authorization.expires_unix_ms=(int64_t)time(NULL)*1000-1;

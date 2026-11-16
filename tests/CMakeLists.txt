@@ -291,6 +291,15 @@ if(NOT WIN32)
   target_link_libraries(test_attack_surface_policy PRIVATE edr_egress_policy Threads::Threads)
   edr_apply_test_warnings(test_attack_surface_policy)
   add_test(NAME attack_surface_policy_preflight COMMAND test_attack_surface_policy)
+  add_executable(test_attack_surface_task test_attack_surface_task.c
+    ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_report.c
+    ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_inventory.c
+    ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_egress.c
+    ${CMAKE_SOURCE_DIR}/src/attack_surface/security_policy_collect.c)
+  target_link_libraries(test_attack_surface_task PRIVATE edr_egress_policy Threads::Threads)
+  edr_apply_test_warnings(test_attack_surface_task)
+  add_test(NAME attack_surface_signed_task COMMAND test_attack_surface_task)
+  set_tests_properties(attack_surface_signed_task PROPERTIES TIMEOUT 30)
 endif()
 
 add_executable(test_agent_update_assets ${CMAKE_CURRENT_SOURCE_DIR}/test_agent_update_assets.c)

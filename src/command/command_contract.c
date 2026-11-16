@@ -50,6 +50,9 @@ static const CommandFieldRule k_listener_summary_rules[] = {
 };
 
 static const CommandFieldRule k_attack_surface_rules[] = {
+    RULE("schema_version", FIELD_NUMBER, 0, 1, 1, 0, 0),
+    RULE("scope", FIELD_STRING, 0, 0, 0, 32, 0),
+    RULE("collection_mask", FIELD_NUMBER, 0, 0, 511, 0, 0),
     RULE("collection_group", FIELD_STRING, 0, 0, 0, 32, 0),
 };
 

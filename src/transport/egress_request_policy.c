@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #ifdef EDR_HAVE_ZSTD
 #include <zstd.h>
 #endif
@@ -31,12 +32,21 @@ int edr_egress_task_preflight(EdrEgressPurpose purpose, const char *command_id,
   EdrEgressTaskScope scope = {0};
   if (out) memset(out, 0, sizeof(*out));
   if (purpose != EDR_EGRESS_UPGRADE_EVENT && purpose != EDR_EGRESS_UPGRADE_LOG &&
-      purpose != EDR_EGRESS_UPGRADE_DOWNLOAD)
+      purpose != EDR_EGRESS_UPGRADE_DOWNLOAD && purpose != EDR_EGRESS_ATTACK_SURFACE)
     return EDR_EGRESS_REQUEST_DENIED;
   EdrEgressTaskScopeLookup lookup=atomic_load(&task_scope_lookup);
   if (!command_id || !command_id[0] || !lookup) return EDR_EGRESS_REQUEST_DENIED;
   int rc = lookup(command_id, &scope);
   if (rc) return edr_egress_is_policy_hold(rc) ? rc : EDR_EGRESS_LOCAL_STATE_FAILURE;
+  if (purpose == EDR_EGRESS_ATTACK_SURFACE) {
+    if (!scope.tenant_id[0] || !scope.endpoint_id[0] || strcmp(scope.command_id,command_id) ||
+        strcmp(scope.operation,"attack_surface") || scope.collection_mask>511u)
+      return EDR_EGRESS_REQUEST_DENIED;
+    if (scope.execution_authorized!=1 || scope.execution_expires_unix_ms<=(int64_t)time(NULL)*1000)
+      return EDR_EGRESS_AUTHORIZATION_EXPIRED;
+    if(out)*out=scope;
+    return 0;
+  }
   if (!scope.tenant_id[0] || !scope.endpoint_id[0] || !scope.task_id[0] ||
       strcmp(scope.command_id, command_id) || !scope.artifact_id[0] ||
       strlen(scope.artifact_sha256) != 64u || !scope.target_version[0] ||
@@ -1197,6 +1207,8 @@ static int command_result_schema_valid(const cJSON *root) {
   return 1;
 }
 
+#include "egress_attack_surface.inc"
+
 int edr_egress_request_validate_for_scope(const char *method, const char *suffix_or_url,
                                 const char *content_type, const void *body,
                                 size_t len,const char *tenant,const char *endpoint,
@@ -1213,6 +1225,8 @@ int edr_egress_request_validate_for_scope(const char *method, const char *suffix
       return deny(reason,cap,"upgrade_event_body_invalid");
     return validate_upgrade_event(body,len,tenant,endpoint,reason,cap);
   }
+  if (!strcmp(method,"POST") && !strncmp(path,"endpoints/",10u))
+    return validate_attack_surface(path,content_type,body,len,tenant,endpoint,reason,cap);
   /* Explicitly authorized minimum controls: fixed routes/fields only, never
    * inventory, artifacts or diagnostic events. Task results require their durable owner. */
   if (!strcmp(method, "GET")) return !body && !len && control_get_valid(path) ? 0 : deny(reason, cap, "egress_control_field_or_route_denied");

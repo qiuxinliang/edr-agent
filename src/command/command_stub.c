@@ -6144,9 +6144,14 @@ static int command_receive_envelope_impl(const char *command_id, const char *com
     EdrCommandResultAuthorization *a = &normalized_meta.result_authorization;
     if (!command_copy_bounded_cstr_exact(a->command_id, sizeof(a->command_id), id, 128u) ||
         !command_copy_bounded_cstr_exact(a->command_type, sizeof(a->command_type),
-                                        result_owner->canonical_type, 64u)) return -1;
+                                        !strcmp(t,"REFRESH_ATTACK_SURFACE") ? t : result_owner->canonical_type, 64u)) return -1;
     memcpy(a->tenant_id, cfg->agent.tenant_id, sizeof(a->tenant_id));
     memcpy(a->endpoint_id, cfg->agent.endpoint_id, sizeof(a->endpoint_id));
+    if (!strcmp(t,"REFRESH_ATTACK_SURFACE") &&
+        (normalized_meta.deadline_ms>300000u || normalized_meta.issued_at_unix_ms>INT64_MAX-86400000LL)) {
+      audit_both(id,"attack surface execution deadline exceeds supported bound");
+      return 0;
+    }
     a->expires_unix_ms = normalized_meta.issued_at_unix_ms + 86400000LL;
     if (edr_command_result_bind_contract(a, payload, payload_len,
                                          normalized_meta.issued_at_unix_ms) != 0) {
@@ -6608,18 +6613,21 @@ void edr_command_execute_received_envelope(const char *command_id, const char *c
       return;
     }
     case EDR_COMMAND_KIND_ATTACK_SURFACE: {
+      if(!command_type || strcmp(command_type,"REFRESH_ATTACK_SURFACE") || strcmp(sm->result_authorization.command_type,"REFRESH_ATTACK_SURFACE")) {
+        edr_command_emit_always_typed(id,t,sm,EdrCmdExecRejected,19,"attack_surface_task_required");return;
+      }
       char detail[384];
       int r = edr_attack_surface_execute(id, payload, payload_len,
                                          edr_command_get_config(), detail, sizeof(detail));
       if (r != 0) {
         s_exec_fail++;
         audit_both(id, "GET_ATTACK_SURFACE: failed");
-        soar_emit(id, sm, EdrCmdExecFailed, r, detail[0] ? detail : "attack_surface_failed");
+        edr_command_emit_always_typed(id,"REFRESH_ATTACK_SURFACE",sm,EdrCmdExecFailed,r,"{\"schema\":\"edr.command.status.v1\"}");
       } else {
         s_handled++;
         s_exec_ok++;
         audit_both(id, "GET_ATTACK_SURFACE: ok");
-        soar_emit(id, sm, EdrCmdExecOk, 0, detail[0] ? detail : "attack_surface_ok");
+        edr_command_emit_always_typed(id,"REFRESH_ATTACK_SURFACE",sm,EdrCmdExecOk,0,"{\"schema\":\"edr.command.status.v1\"}");
       }
       return;
     }

@@ -2021,6 +2021,38 @@ int edr_command_state_task_scope(const char *command_id,EdrEgressTaskScope *out)
   state_lock_release(lock);
   if(rc)return rc<0 && saved_errno==ENOENT ? EDR_EGRESS_REQUEST_DENIED : EDR_EGRESS_LOCAL_STATE_FAILURE;
   const EdrCommandResultAuthorization *a=&inbox.meta.result_authorization;
+  if (!strcmp(inbox.command_type,"REFRESH_ATTACK_SURFACE")) {
+    cJSON *contract=edr_egress_parse_purpose_object(a->content_contract,strlen(a->content_contract));
+    cJSON *payload=edr_egress_parse_purpose_object(inbox.payload,inbox.payload_len);
+    const cJSON *request=cJSON_GetObjectItemCaseSensitive(contract,"request");
+    double issued_contract=0;
+    int64_t issued=inbox.meta.issued_at_unix_ms;
+    uint32_t mask=0, frozen_mask=0;
+    int valid=!strcmp(inbox.command_id,command_id) && !strcmp(a->command_id,command_id) &&
+      !strcmp(a->command_type,"REFRESH_ATTACK_SURFACE") && a->tenant_id[0] && a->endpoint_id[0] &&
+      !strcmp(result_text(contract,"schema"),"edr.command.result-purpose.v1") &&
+      !strcmp(result_text(contract,"kind"),"attack_surface") &&
+      result_attack_surface_request(payload,&mask) && result_attack_surface_request(request,&frozen_mask) && mask==frozen_mask &&
+      result_integer(contract,"issued_unix_ms",1,9007199254740991.0,&issued_contract) && issued_contract==(double)issued &&
+      issued>0 && inbox.meta.deadline_ms>0 && inbox.meta.deadline_ms<=300000u &&
+      issued<=INT64_MAX-(int64_t)inbox.meta.deadline_ms && a->expires_unix_ms>0;
+    rc=EDR_EGRESS_REQUEST_DENIED;
+    if(valid) {
+      int64_t expiry=issued+(int64_t)inbox.meta.deadline_ms;
+      if(a->expires_unix_ms<expiry)expiry=a->expires_unix_ms;
+      if(expiry<=state_now_ms())rc=EDR_EGRESS_AUTHORIZATION_EXPIRED;
+      else {
+        snprintf(out->operation,sizeof(out->operation),"attack_surface");
+        snprintf(out->command_id,sizeof(out->command_id),"%s",command_id);
+        snprintf(out->tenant_id,sizeof(out->tenant_id),"%s",a->tenant_id);
+        snprintf(out->endpoint_id,sizeof(out->endpoint_id),"%s",a->endpoint_id);
+        out->collection_mask=mask; out->execution_expires_unix_ms=expiry;
+        out->execution_authorized=1; rc=0;
+      }
+    }
+    cJSON_Delete(contract);cJSON_Delete(payload);
+    edr_command_state_free_inbox_record(&inbox);return rc;
+  }
   /* This protected receipt is created only after signature verification. The
    * updater retains its inbox until the terminal event is durably ACKed. */
   int valid=!strcmp(inbox.command_id,command_id) && !strcmp(inbox.command_type,"agent_update") &&

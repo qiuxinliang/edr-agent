@@ -47,6 +47,13 @@ int main(void) {
   cJSON *root = inventory(&cfg);
   expect_status(root, "services", "disabled");
   expect_status(root, "localAccounts", "disabled");
+  expect_status(root, "installedSoftware", "disabled");
+  expect_status(root, "browserExtensions", "disabled");
+  cJSON_Delete(root);
+
+  cfg.attack_surface.browser_enabled = 1;
+  cfg.attack_surface.software_enabled = 1;
+  root = inventory(&cfg);
   expect_status(root, "installedSoftware", "unsupported");
   expect_status(root, "browserExtensions", "unsupported");
   cJSON_Delete(root);

@@ -1743,6 +1743,14 @@ static int edr_agent_capability_manifest_json(const EdrAgent *agent,
       "\"listener_summary_v1\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":true,\"runtime_status\":\"idle\"},");
   }
 #endif
+#ifdef __linux__
+  {
+    size_t used=strlen(response_command_capability);
+    int enabled=agent && agent->cfg.attack_surface.enabled;
+    snprintf(response_command_capability+used,sizeof(response_command_capability)-used,
+      "\"attack_surface_task_v1\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":%s,\"runtime_status\":\"%s\"},",enabled?"true":"false",enabled?"idle":"disabled");
+  }
+#endif
   const char *lifecycle_enabled_env = getenv("EDR_LIFECYCLE_MAINTENANCE_ENABLED");
   int lifecycle_policy = windows_native && agent && agent->cfg.command.allow_lifecycle_maintenance;
   if (lifecycle_enabled_env && lifecycle_enabled_env[0] == '1') lifecycle_policy = windows_native;

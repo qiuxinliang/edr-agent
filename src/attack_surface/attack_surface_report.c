@@ -619,6 +619,10 @@ static void *asurf_thread_egress(void *arg) {
 static int asurf_gather_policy_and_egress(const EdrConfig *cfg, EdrSecurityPolicySnap *sp,
                                            EdrAsurfEgressRow *eg, int eg_max, int *n_eg, int *susp,
                                            int *eg_trunc) {
+  if (!cfg->attack_surface.defender_enabled || !cfg->attack_surface.egress_enabled) {
+    if(cfg->attack_surface.defender_enabled)edr_security_policy_snap_collect(cfg,sp);
+    return cfg->attack_surface.egress_enabled ? edr_asurf_collect_egress(cfg,eg,eg_max,n_eg,susp,eg_trunc) : 0;
+  }
   AsurfGatherParallel ctx;
   memset(&ctx, 0, sizeof(ctx));
   ctx.cfg = cfg;
@@ -1011,9 +1015,10 @@ static int write_snapshot_json(const char *path, const EdrConfig *cfg, const AsL
   const char *public_status = "unknown";
   const char *egress_status = "unknown";
   if (edr_asurf_samples_listeners(mode)) {
-    listener_status = cfg->attack_surface.listeners_enabled || cfg->attack_surface.public_service_enabled
+    listener_status = cfg->attack_surface.listeners_enabled
                           ? (truncated ? "partial" : "collected") : "disabled";
-    public_status = cfg->attack_surface.public_service_enabled ? listener_status : "disabled";
+    public_status = cfg->attack_surface.public_service_enabled
+                        ? (truncated ? "partial" : "collected") : "disabled";
   }
   if (edr_asurf_samples_egress(mode)) {
     if (!cfg->attack_surface.egress_enabled) egress_status = "disabled";
@@ -1098,11 +1103,36 @@ static int edr_attack_surface_execute_impl(const char *command_id, const uint8_t
     return 2;
   }
 
-  int admission=edr_egress_task_preflight(EDR_EGRESS_ATTACK_SURFACE,command_id,NULL);
+  EdrEgressTaskScope scope;
+  int admission=edr_egress_task_preflight(EDR_EGRESS_ATTACK_SURFACE,command_id,&scope);
   if (admission) {
     snprintf(detail,detail_cap,"%s",edr_egress_is_policy_hold(admission)?"attack_surface_policy_held":"attack_surface_admission_unavailable");
     return admission;
   }
+  if(!cfg->attack_surface.enabled || strcmp(scope.tenant_id,cfg->agent.tenant_id) || strcmp(scope.endpoint_id,cfg->agent.endpoint_id)) {
+    snprintf(detail,detail_cap,"attack_surface_config_or_identity_denied");return EDR_EGRESS_REQUEST_DENIED;
+  }
+  EdrConfig effective=*cfg;
+  uint32_t actual_mask=0;
+  effective.attack_surface.listeners_enabled=cfg->attack_surface.listeners_enabled && (scope.collection_mask&(1u<<0));
+  if(effective.attack_surface.listeners_enabled)actual_mask|=1u<<0;
+  effective.attack_surface.public_service_enabled=cfg->attack_surface.public_service_enabled && (scope.collection_mask&(1u<<1));
+  if(effective.attack_surface.public_service_enabled)actual_mask|=1u<<1;
+  effective.attack_surface.local_admins_enabled=cfg->attack_surface.local_admins_enabled && (scope.collection_mask&(1u<<2));
+  if(effective.attack_surface.local_admins_enabled)actual_mask|=1u<<2;
+  effective.attack_surface.services_enabled=cfg->attack_surface.services_enabled && (scope.collection_mask&(1u<<3));
+  if(effective.attack_surface.services_enabled)actual_mask|=1u<<3;
+  effective.attack_surface.shares_enabled=cfg->attack_surface.shares_enabled && (scope.collection_mask&(1u<<4));
+  if(effective.attack_surface.shares_enabled)actual_mask|=1u<<4;
+  effective.attack_surface.browser_enabled=cfg->attack_surface.browser_enabled && (scope.collection_mask&(1u<<5));
+  if(effective.attack_surface.browser_enabled)actual_mask|=1u<<5;
+  effective.attack_surface.software_enabled=cfg->attack_surface.software_enabled && (scope.collection_mask&(1u<<6));
+  if(effective.attack_surface.software_enabled)actual_mask|=1u<<6;
+  effective.attack_surface.defender_enabled=cfg->attack_surface.defender_enabled && (scope.collection_mask&(1u<<7));
+  if(effective.attack_surface.defender_enabled)actual_mask|=1u<<7;
+  effective.attack_surface.egress_enabled=cfg->attack_surface.egress_enabled && (scope.collection_mask&(1u<<8));
+  if(effective.attack_surface.egress_enabled)actual_mask|=1u<<8;
+  cfg=&effective;
   uint64_t started_ms = asurf_monotonic_ms();
   AsListener L[EDR_ASURF_LISTENERS_MAX];
   int truncated = 0;
@@ -1179,6 +1209,22 @@ static int edr_attack_surface_execute_impl(const char *command_id, const uint8_t
       snprintf(detail, detail_cap, "group_ttl_serialization_failed");
       return 3;
     }
+  }
+  if(!cJSON_AddStringToObject(projected,"commandId",command_id) || !cJSON_AddNumberToObject(projected,"collectionMask",actual_mask)) {
+    cJSON_Delete(projected);free(body);snprintf(detail,detail_cap,"task_binding_serialization_failed");return 3;
+  }
+  if(!cfg->attack_surface.listeners_enabled) {
+    cJSON *bucket=cJSON_GetObjectItemCaseSensitive(projected,"listeners");
+    cJSON_ReplaceItemInObjectCaseSensitive(bucket,"items",cJSON_CreateArray());
+    cJSON_ReplaceItemInObjectCaseSensitive(projected,"webServices",cJSON_CreateArray());
+    cJSON_ReplaceItemInObjectCaseSensitive(projected,"processHighlights",cJSON_CreateArray());
+    cJSON *summary=cJSON_GetObjectItemCaseSensitive(projected,"summary");
+    cJSON_SetNumberValue(cJSON_GetObjectItemCaseSensitive(summary,"listenerCount"),0);
+    cJSON_SetNumberValue(cJSON_GetObjectItemCaseSensitive(summary,"webInstanceCount"),0);
+  }
+  if(!cfg->attack_surface.defender_enabled) {
+    cJSON_ReplaceItemInObjectCaseSensitive(projected,"securityPolicy",cJSON_CreateObject());
+    cJSON_ReplaceItemInObjectCaseSensitive(projected,"firewall",cJSON_CreateObject());
   }
   char *sampled_body = cJSON_PrintUnformatted(projected);
   cJSON_Delete(projected);
