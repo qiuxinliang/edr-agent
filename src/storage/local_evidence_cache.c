@@ -5637,8 +5637,10 @@ static sqlite3_int64 sqlite_candidate_data_version(void) {
 /* The warm slot proposes an owner. The durable scope can veto a guess, but
  * cannot reconstruct a legacy cross-provider bridge or prove it was unused.
  * Read a bounded prefix of the existing index inside the candidate write
- * transaction. Any same-type owner with a possible generation is a competitor:
- * row time can be frozen at the first event and source semantics can be opaque. */
+ * transaction. An owner with a possible generation can compete in either
+ * direction. For a bound record selecting an unbound owner, every other
+ * same-type unbound row can also compete. The stored time can be frozen at the
+ * first event, and older owners may lack their original source semantics. */
 static int sqlite_anonymous_alias_scope(const EdrBehaviorRecord *r, const char *owner,
                                         int owner_bound) {
   /* A competing writer can erase earlier bridge history and leave the same
@@ -5692,7 +5694,7 @@ static int sqlite_anonymous_alias_scope(const EdrBehaviorRecord *r, const char *
       chosen_retained = strcmp(state, "retained") == 0 &&
           (owner_bound ? sqlite_decimal_u64(key, &start_key) &&
                          sqlite_decimal_u64(birth, &creation) : tuple_missing);
-    } else if (!tuple_missing) {
+    } else if ((owner && !owner_bound) || !tuple_missing) {
       result = 0;
       goto done;
     }

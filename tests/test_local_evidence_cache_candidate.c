@@ -3828,6 +3828,38 @@ static void test_candidate_anonymous_ambiguous_owner(void) {
   edr_local_evidence_cache_test_set_now_unix_ns(0);
 }
 
+static void test_candidate_anonymous_reverse_ambiguity(void) {
+  char db[512];
+  EdrBehaviorRecord known[2], later_unknown;
+  EdrEvidenceCacheStatus status;
+  init_anonymous_candidate_owners(known, &later_unknown);
+  EdrBehaviorRecord earlier_unknown = later_unknown;
+  --earlier_unknown.event_time_ns;
+  snprintf(earlier_unknown.username, sizeof(earlier_unknown.username), "earlier-unbound");
+  known[0].event_time_ns = later_unknown.event_time_ns + INT64_C(250000000);
+
+  for (unsigned reverse = 0; reverse < 2u; ++reverse) {
+    assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+    assert(edr_local_evidence_cache_open(db, 512u, 72u) == 0);
+    edr_local_evidence_cache_record_behavior(reverse ? &later_unknown : &earlier_unknown);
+    edr_local_evidence_cache_record_behavior(reverse ? &earlier_unknown : &later_unknown);
+    edr_local_evidence_cache_record_behavior(&known[0]);
+
+    edr_local_evidence_cache_get_status(&status);
+    assert(status.candidate_admitted == 3u && status.candidate_reused == 0u);
+    assert(status.candidate_rejected == 0u && sqlite_table_count(db, "p0_candidates") == 3u);
+    assert(sqlite_scalar_integer(db, "SELECT event_time_ns FROM p0_candidates "
+        "WHERE username='earlier-unbound' AND process_start_key='0';") == earlier_unknown.event_time_ns);
+    assert(sqlite_scalar_integer(db, "SELECT event_time_ns FROM p0_candidates "
+        "WHERE username='supplement' AND process_start_key='0';") == later_unknown.event_time_ns);
+    assert(sqlite_scalar_integer(db, "SELECT event_time_ns FROM p0_candidates "
+        "WHERE username='original' AND process_start_key='475399';") == known[0].event_time_ns);
+    edr_local_evidence_cache_close();
+    cleanup_test_sqlite_path(db);
+  }
+  edr_local_evidence_cache_test_set_now_unix_ns(0);
+}
+
 static void test_candidate_anonymous_unproven_alias(void) {
   char db[512];
   EdrBehaviorRecord known[2], unknown;
@@ -15907,6 +15939,9 @@ int main(int argc, char **argv) {
   if (argc == 2 && !strcmp(argv[1], "--candidate-anonymous-ambiguous-owner")) {
     test_candidate_anonymous_ambiguous_owner(); return 0;
   }
+  if (argc == 2 && !strcmp(argv[1], "--candidate-anonymous-reverse-ambiguity")) {
+    test_candidate_anonymous_reverse_ambiguity(); return 0;
+  }
   if (argc == 2 && !strcmp(argv[1], "--candidate-anonymous-unproven-alias")) {
     test_candidate_anonymous_unproven_alias(); return 0;
   }
@@ -16355,6 +16390,7 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("context", test_candidate_known_to_unknown_keeps_generation_and_completeness());
   RUN_CACHE_CASE("context", test_candidate_anonymous_exact_owner());
   RUN_CACHE_CASE("context", test_candidate_anonymous_ambiguous_owner());
+  RUN_CACHE_CASE("context", test_candidate_anonymous_reverse_ambiguity());
   RUN_CACHE_CASE("context", test_candidate_anonymous_unproven_alias());
   RUN_CACHE_CASE("context", test_candidate_distinct_source_ids_bridge_only_known_to_unknown());
   RUN_CACHE_CASE("context", test_candidate_source_generation_presence_ablation());
