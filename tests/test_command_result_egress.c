@@ -994,7 +994,48 @@ static void alert_file_metadata_receipt_tests(void) {
   CHECK(edr_command_result_bind_contract(auth, (const uint8_t *)invalid, strlen(invalid), now_ms) != 0);
 }
 
+
+static int reportable_fixture_owner(const EdrCommandStateRecord *record) {
+  return !strncmp(record->command_id,"cmd_",4);
+}
+
+static int fair_command_result_batch(void) {
+  char path[256];
+  snprintf(path,sizeof(path),"./command-egress-fair-%ld",(long)pid());
+  CHECK(env("EDR_COMMAND_STATE_DIR",path)==0);
+  edr_egress_set_command_result_validator(edr_command_state_result_authorized);
+  for (int i=0;i<16;i++) {
+    char id[96];
+    snprintf(id,sizeof(id),"auto-asurf-fixture-%02d",i);
+    CHECK(edr_command_state_finish_once(id,"GET_ATTACK_SURFACE",NULL,"denied",2,19,
+          "attack_surface_task_required","",1)==0);
+  }
+  const char *id="cmd_fixture_fair_batch";
+  EdrSoarCommandMeta owner=task(id,"rtq_execute");
+  const char *detail="{\"results\":[{\"type\":\"process\",\"pid\":12,\"name\":\"foo\"}],"
+                     "\"total\":1,\"truncated\":false,\"errors\":[],\"error\":null}";
+  CHECK(edr_command_state_finish_once(id,"rtq_execute",&owner,"ok",1,0,detail,"",1)==0);
+  EdrCommandStateRecord *batch=calloc(17,sizeof(*batch));
+  CHECK(batch);
+  CHECK(edr_command_state_collect_pending(batch,16)==16);
+  CHECK(!strncmp(batch[15].command_id,"auto-asurf-",11));
+  CHECK(edr_command_state_collect_pending_filtered(batch,16,reportable_fixture_owner)==1);
+  CHECK(!strcmp(batch[0].command_id,id));
+  char *body=persisted_body(id,"rtq_execute");
+  CHECK(allowed("tenant","ep",body));
+  CHECK(!allowed("tenant","other-ep",body));
+  free(body);
+  CHECK(edr_command_state_collect_pending(batch,17)==17);
+  for (int i=0;i<16;i++) {
+    CHECK(batch[i].report_pending && batch[i].report_attempts==0);
+    CHECK(!batch[i].result_authorization.expires_unix_ms);
+  }
+  free(batch);
+  return 0;
+}
+
 int main(int argc, char **argv) {
+  if(argc==2 && !strcmp(argv[1],"--fair-result-batch"))return fair_command_result_batch();
   if(argc==2 && !strcmp(argv[1],"--alert-window"))return alert_window_command_results();
   if(argc==4 && !strcmp(argv[1],"--project-recall"))return export_recall_projection(argv[2],argv[3]);
   CHECK(argc==1);

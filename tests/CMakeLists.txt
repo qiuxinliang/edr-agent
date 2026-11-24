@@ -2202,6 +2202,7 @@ if(WIN32)
 endif()
 edr_apply_test_warnings(test_command_result_egress)
 add_test(NAME command_result_egress COMMAND test_command_result_egress)
+add_test(NAME command_result_fair_batch COMMAND test_command_result_egress --fair-result-batch)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_executable(test_alert_file_metadata_linux test_alert_file_metadata_linux.c)
