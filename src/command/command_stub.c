@@ -5180,39 +5180,6 @@ static int command_signature_policy_for(const char *cmd_id, const char *cmd_type
   return 1;
 }
 
-#ifdef __linux__
-static int command_expired_legacy_periodic_shape(const EdrCommandInboxRecord *inbox) {
-  static const struct { const char *group; const char *payload; } periodic[] = {
-    {"", "{\"reason\":\"periodic_attack_surface\"}"},
-    {"networkOnly-", "{\"reason\":\"periodic_attack_surface\",\"collection_group\":\"networkOnly\"}"},
-    {"inventoryOnly-", "{\"reason\":\"periodic_attack_surface\",\"collection_group\":\"inventoryOnly\"}"}
-  };
-  const EdrSoarCommandMeta *meta = &inbox->meta;
-  const EdrCommandResultAuthorization *grant = &meta->result_authorization;
-  const char *prefix = "auto-asurf-";
-  if (strcmp(inbox->command_type, "GET_ATTACK_SURFACE") ||
-      strcmp(meta->initiated_by, "agent_auto") ||
-      strncmp(inbox->command_id, prefix, strlen(prefix)) ||
-      meta->issued_at_unix_ms <= 0 || meta->deadline_ms != 120000 ||
-      meta->idempotency_key[0] || meta->soar_correlation_id[0] ||
-      meta->playbook_run_id[0] || meta->playbook_step_id[0] ||
-      grant->command_id[0] || grant->command_type[0] || grant->tenant_id[0] ||
-      grant->endpoint_id[0] || grant->content_contract[0] || grant->expires_unix_ms)
-    return 0;
-
-  const char *suffix = inbox->command_id + strlen(prefix);
-  for (size_t i = 0; i < sizeof(periodic) / sizeof(periodic[0]); ++i) {
-    size_t group_len = strlen(periodic[i].group);
-    if (!strncmp(suffix, periodic[i].group, group_len) &&
-        suffix[group_len] && strspn(suffix + group_len, "0123456789") == strlen(suffix + group_len) &&
-        inbox->payload_len == strlen(periodic[i].payload) &&
-        !memcmp(inbox->payload, periodic[i].payload, inbox->payload_len))
-      return 1;
-  }
-  return 0;
-}
-#endif
-
 int edr_command_replay_persisted_inbox_once_for_lane(int lane) {
   EdrCommandInboxRecord *inbox = calloc(16u, sizeof(*inbox));
   if (!inbox) { audit_both("", "command inbox replay allocation failed; durable inbox retained"); return -1; }
@@ -5248,29 +5215,6 @@ int edr_command_replay_persisted_inbox_once_for_lane(int lane) {
       work_done = 1;
       break;
     }
-#ifdef __linux__
-    if (internal_trusted && command_expired_legacy_periodic_shape(&inbox[i]) &&
-        !command_should_report(inbox[i].command_id, inbox[i].command_type,
-                               &inbox[i].meta, EdrCmdExecFailed, 16)) {
-      char reason[180];
-      if (command_deadline_expired(&inbox[i].meta, reason, sizeof(reason))) {
-        int terminal = edr_command_state_finish_once(inbox[i].command_id,
-            inbox[i].command_type, &inbox[i].meta, "timeout", EdrCmdExecFailed,
-            16, reason, "", 0);
-        if (terminal >= 0) {
-          audit_both(inbox[i].command_id, reason);
-          edr_command_state_delete_inbox(inbox[i].command_id);
-          work_done = 1;
-        } else {
-          audit_both(inbox[i].command_id, "expired local command terminal unavailable; inbox retained");
-          saw_error = 1;
-        }
-        edr_command_cancel_end(inbox[i].command_id);
-        if (terminal >= 0) break;
-        continue;
-      }
-    }
-#endif
     if (strcmp(inbox[i].command_type, "agent_update") == 0) {
       EdrAgentUpdateRecovery recovery;
       int recovery_rc = edr_agent_update_recover(inbox[i].command_id, inbox[i].payload,
