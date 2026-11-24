@@ -5497,10 +5497,20 @@ static void record_command_result_delivery_failure(const EdrCommandStateRecord *
   }
 }
 
+static int command_outbox_should_report(const EdrCommandStateRecord *record) {
+  EdrSoarCommandMeta meta = {0};
+  snprintf(meta.soar_correlation_id, sizeof(meta.soar_correlation_id), "%s", record->soar_correlation_id);
+  snprintf(meta.playbook_run_id, sizeof(meta.playbook_run_id), "%s", record->playbook_run_id);
+  snprintf(meta.playbook_step_id, sizeof(meta.playbook_step_id), "%s", record->playbook_step_id);
+  meta.result_authorization = record->result_authorization;
+  return command_should_report(record->command_id, record->command_type, &meta,
+                               record->execution_status, record->exit_code);
+}
+
 static void flush_command_result_outbox(void) {
   EdrCommandStateRecord *pending = calloc(16u, sizeof(*pending));
   if (!pending) { audit_both("", "command result flush allocation failed; durable results retained"); return; }
-  int n = edr_command_state_collect_pending(pending, 16u);
+  int n = edr_command_state_collect_pending_filtered(pending, 16u, command_outbox_should_report);
   if (n <= 0) { free(pending); return; }
   for (int i = 0; i < n; i++) {
     EdrSoarCommandMeta sm;
@@ -5510,10 +5520,6 @@ static void flush_command_result_outbox(void) {
     snprintf(sm.playbook_step_id, sizeof(sm.playbook_step_id), "%s", pending[i].playbook_step_id);
     sm.result_authorization = pending[i].result_authorization;
     sm.result_finished_unix_ms = pending[i].result_finished_unix_ms;
-    if (!command_should_report(pending[i].command_id, pending[i].command_type, &sm,
-                               pending[i].execution_status, pending[i].exit_code)) {
-      continue;
-    }
     int rc = -1;
     if (edr_ingest_http_configured()) {
       rc = edr_transport_v2_command_result_typed(pending[i].command_id, pending[i].command_type, &sm,
