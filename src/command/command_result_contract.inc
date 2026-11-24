@@ -659,6 +659,7 @@ static cJSON *result_shell(const cJSON *root,const cJSON *contract,const EdrComm
   if(!ok){cJSON_Delete(out);return NULL;}return out;
 }
 #include "command_result_typed.inc"
+#include "command_result_file_metadata.inc"
 #include "command_result_alert_window.inc"
 
 int edr_command_result_project_detail(const EdrCommandResultAuthorization *a,const char *type,
@@ -679,6 +680,11 @@ int edr_command_result_project_detail(const EdrCommandResultAuthorization *a,con
         result_integer(body,"exit_code",exit_code,exit_code,NULL) &&
         !strcmp(result_text(body,"diagnostic"),status==1?"command_completed":status==2?"command_rejected":"command_failed"))))
     projected=result_status(status,exit_code);
+  else if (!strcmp(type, "alert_file_metadata_v1") &&
+           !strcmp(a->command_type, type) && !strcmp(kind, type)) {
+    projected = result_file_metadata(body,
+        cJSON_GetObjectItemCaseSensitive(contract, "request"), status, exit_code);
+  }
   else if(status!=1 && !strcmp(result_text(body,"schema"),"edr.command.status.v1")) {
     projected=result_status(status,exit_code);
     if(projected && status==2 && exit_code==19 && !strcmp(type,"agent_update") &&

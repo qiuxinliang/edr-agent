@@ -566,7 +566,8 @@ static int url_uses_control_http2_policy(const char *url) {
   return strstr(url, "/ingest/control/") != NULL ||
          strstr(url, "/ingest/poll-commands") != NULL ||
          strstr(url, "/ingest/report-command-result") != NULL ||
-         strstr(url, "/" EDR_ALERT_WINDOW_RESULT_SUFFIX) != NULL;
+         strstr(url, "/" EDR_ALERT_WINDOW_RESULT_SUFFIX) != NULL ||
+         strstr(url, "/" EDR_ALERT_FILE_METADATA_RESULT_SUFFIX) != NULL;
 }
 
 static int http2_enabled_for_url(const char *url) {
@@ -4034,7 +4035,8 @@ static struct curl_slist *curl_append_signature_headers(struct curl_slist *heade
 /* libcurl does not enforce application request signatures. Require all
  * generated fields before sending this protected body on either HTTP version. */
 static int window_curl_headers_ready(const char *url, const struct curl_slist *headers) {
-  if (!strstr(url, "/" EDR_ALERT_WINDOW_RESULT_SUFFIX)) return 1;
+  if (!strstr(url, "/" EDR_ALERT_WINDOW_RESULT_SUFFIX) &&
+      !strstr(url, "/" EDR_ALERT_FILE_METADATA_RESULT_SUFFIX)) return 1;
   static const char *const keys[] = {"Authorization: Bearer ", "X-EDR-Signature-Version: ", "X-EDR-Key-ID: ",
      "X-EDR-Timestamp-Ms: ", "X-EDR-Nonce: ", "X-EDR-Content-SHA256: ", "X-EDR-Signature: "};
   for (size_t i = 0; i < sizeof(keys)/sizeof(keys[0]); i++) {
@@ -4603,6 +4605,14 @@ static int native_request_ex(const char *method, const char *url, const char *co
     runtime_state_unlock();
     if (!ready) return record_egress_decision(EDR_EGRESS_REQUEST_DENIED, "alert_window_secure_transport_required");
   }
+  if (!strcmp(path, "/api/v1/" EDR_ALERT_FILE_METADATA_RESULT_SUFFIX) ||
+      !strcmp(path, "/" EDR_ALERT_FILE_METADATA_RESULT_SUFFIX)) {
+    runtime_state_lock();
+    int ready = https && !strcmp(path, "/api/v1/" EDR_ALERT_FILE_METADATA_RESULT_SUFFIX) &&
+        alert_window_transport_configured();
+    runtime_state_unlock();
+    if (!ready) return record_egress_decision(EDR_EGRESS_REQUEST_DENIED, "file_metadata_secure_transport_required");
+  }
   if (https && http2_enabled_for_url(url)) {
 #ifdef EDR_HAVE_CURL_HTTP2
     int h2rc = curl_h2_request(method, url, content_type, body, body_len, resp_body, resp_body_cap, timeout_s);
@@ -4765,7 +4775,8 @@ static int request_to_suffix_ex(const char *method, const char *suffix, const ch
   }
   char last_error[sizeof(s_last_error)];
   runtime_string_copy(last_error, sizeof(last_error), s_last_error);
-  if (!strcmp(suffix, EDR_ALERT_WINDOW_RESULT_SUFFIX)) {
+  if (!strcmp(suffix, EDR_ALERT_WINDOW_RESULT_SUFFIX) ||
+      !strcmp(suffix, EDR_ALERT_FILE_METADATA_RESULT_SUFFIX)) {
     /* A proxy may echo request bytes. Never copy its body to diagnostics. */
     if (out_body && out_cap) out_body[0] = 0;
   }
@@ -5898,7 +5909,7 @@ static long command_result_http_status_from_error(const char *error) {
   return status ? strtol(status + strlen("status="), NULL, 10) : 0;
 }
 
-static void command_result_note_delivery_failure(const char *response, int window) {
+static void command_result_note_delivery_failure(const char *response, int window, int file_metadata) {
   char transport_error[sizeof(s_last_error)];
   runtime_string_copy(transport_error, sizeof(transport_error), s_last_error);
   long status = command_result_http_status_from_error(transport_error);
@@ -5920,7 +5931,8 @@ static void command_result_note_delivery_failure(const char *response, int windo
   s_last_command_result_retryable =
       strncmp(transport_error, "egress_denied:", 14u) != 0 &&
       !(status >= 400 && status < 500 && status != 408 && status != 429 &&
-        !(window && (status == 404 || status == 405)));
+        !(window && (status == 404 || status == 405)) &&
+        !(file_metadata && status == 404));
   if (status > 0 || code[0] || message[0]) {
     snprintf(s_last_command_result_error, sizeof(s_last_command_result_error),
              "HTTP %ld %s%s%s", status,
@@ -5954,6 +5966,10 @@ int edr_ingest_http_post_command_result_typed(const char *command_id, const char
   int rc;
   int application_ack_missing = 0;
   int window = command_type && !strcmp(command_type, EDR_ALERT_WINDOW_COMMAND);
+  int file_metadata = command_type && !strcmp(command_type, "alert_file_metadata_v1");
+  int scoped_receipt = window || file_metadata;
+  const char *result_suffix = file_metadata ? EDR_ALERT_FILE_METADATA_RESULT_SUFFIX :
+      window ? EDR_ALERT_WINDOW_RESULT_SUFFIX : "ingest/report-command-result";
   if (!edr_ingest_http_configured() || !command_id || !command_id[0]) {
     return -1;
   }
@@ -5962,7 +5978,7 @@ int edr_ingest_http_post_command_result_typed(const char *command_id, const char
    * path remains disabled until it has an equivalent result_ack protocol. */
   body = edr_command_result_http_json(
       s_endpoint, s_agent_ver, command_id, command_type, execution_status,
-      exit_code, detail_utf8, window && meta ? meta->result_finished_unix_ms : unix_ms_now(),
+      exit_code, detail_utf8, scoped_receipt && meta ? meta->result_finished_unix_ms : unix_ms_now(),
       meta ? meta->soar_correlation_id : "",
       meta ? meta->playbook_run_id : "",
       meta ? meta->playbook_step_id : "");
@@ -5971,13 +5987,13 @@ int edr_ingest_http_post_command_result_typed(const char *command_id, const char
   }
   /* The transport bounds copies and appends NUL. A full buffer or an
    * embedded NUL must never turn a prefix into an authoritative ACK. */
-  if (window) memset(response, 0xa5, sizeof(response));
+  if (scoped_receipt) memset(response, 0xa5, sizeof(response));
   response[0] = '\0';
-  rc = request_to_suffix("POST", window ? EDR_ALERT_WINDOW_RESULT_SUFFIX : "ingest/report-command-result", "application/json",
+  rc = request_to_suffix("POST", result_suffix, "application/json",
                          body, strlen(body), response, sizeof(response));
   if (rc == 0) {
     int ack;
-    if (window) {
+    if (scoped_receipt) {
       size_t end = strlen(response);
       int complete = end < sizeof(response) - 1;
       for (size_t i = end + 1; complete && i < sizeof(response); ++i)
@@ -6016,7 +6032,7 @@ int edr_ingest_http_post_command_result_typed(const char *command_id, const char
   if (rc == EDR_EGRESS_AUTHORIZATION_EXPIRED || rc == EDR_EGRESS_LOCAL_STATE_FAILURE) return rc;
   if (rc != 0) {
     if (!application_ack_missing) {
-      command_result_note_delivery_failure(window ? NULL : response, window);
+      command_result_note_delivery_failure(scoped_receipt ? NULL : response, window, file_metadata);
     }
     runtime_state_lock();
     int retryable = s_last_command_result_retryable;

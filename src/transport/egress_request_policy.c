@@ -1232,7 +1232,8 @@ int edr_egress_request_validate_for_scope(const char *method, const char *suffix
   if (!strcmp(method, "GET")) return !body && !len && control_get_valid(path) ? 0 : deny(reason, cap, "egress_control_field_or_route_denied");
   if (strcmp(method, "POST")) return deny(reason, cap, "egress_method_denied");
   int window_result = !strcmp(path, EDR_ALERT_WINDOW_RESULT_SUFFIX);
-  int command_result = window_result || !strcmp(path, "ingest/report-command-result");
+  int file_metadata_result = !strcmp(path, EDR_ALERT_FILE_METADATA_RESULT_SUFFIX);
+  int command_result = window_result || file_metadata_result || !strcmp(path, "ingest/report-command-result");
   int batch = strcmp(path, "ingest/report-events") == 0;
   int heartbeat = strcmp(path, "ingest/heartbeat") == 0;
   int health = strcmp(path, "ingest/engine-health") == 0;
@@ -1262,6 +1263,8 @@ int edr_egress_request_validate_for_scope(const char *method, const char *suffix
     const char *type = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(result, "command_type"));
     const char *detail = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(result, "detail_utf8"));
     if (!type || window_result != (!strcmp(type, EDR_ALERT_WINDOW_COMMAND)) ||
+        file_metadata_result != (!strcmp(type, "alert_file_metadata_v1")) ||
+        (file_metadata_result && (!detail || strlen(detail) > 1024u)) ||
         !strcmp(type,"alert_window_query_v1") ||
         (window_result && (!detail || strlen(detail) > EDR_ALERT_WINDOW_RESULT_LIMIT)))
       rc = deny(reason, cap, "command_result_destination_mismatch");
