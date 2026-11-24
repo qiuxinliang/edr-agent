@@ -2202,6 +2202,7 @@ if(WIN32)
 endif()
 edr_apply_test_warnings(test_command_result_egress)
 add_test(NAME command_result_egress COMMAND test_command_result_egress)
+add_test(NAME command_result_fair_batch COMMAND test_command_result_egress --fair-result-batch)
 add_test(NAME alert_window_private_result_egress COMMAND test_command_result_egress --alert-window)
 
 add_executable(test_command_result_compaction test_command_result_compaction.c
