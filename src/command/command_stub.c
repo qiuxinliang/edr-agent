@@ -5215,6 +5215,29 @@ int edr_command_replay_persisted_inbox_once_for_lane(int lane) {
       work_done = 1;
       break;
     }
+#ifdef __linux__
+    if (internal_trusted && !strcmp(inbox[i].command_type, "GET_ATTACK_SURFACE") &&
+        !command_should_report(inbox[i].command_id, inbox[i].command_type,
+                               &inbox[i].meta, EdrCmdExecFailed, 16)) {
+      char reason[180];
+      if (command_deadline_expired(&inbox[i].meta, reason, sizeof(reason))) {
+        int terminal = edr_command_state_finish_once(inbox[i].command_id,
+            inbox[i].command_type, &inbox[i].meta, "timeout", EdrCmdExecFailed,
+            16, reason, "", 0);
+        if (terminal == 0) {
+          audit_both(inbox[i].command_id, reason);
+          edr_command_state_delete_inbox(inbox[i].command_id);
+          work_done = 1;
+        } else {
+          audit_both(inbox[i].command_id, "expired local command terminal unavailable; inbox retained");
+          saw_error = 1;
+        }
+        edr_command_cancel_end(inbox[i].command_id);
+        if (terminal == 0) break;
+        continue;
+      }
+    }
+#endif
     if (strcmp(inbox[i].command_type, "agent_update") == 0) {
       EdrAgentUpdateRecovery recovery;
       int recovery_rc = edr_agent_update_recover(inbox[i].command_id, inbox[i].payload,
@@ -6684,6 +6707,12 @@ void edr_command_on_internal_envelope(const char *command_id, const char *comman
     audit_both(command_id, "trusted internal command rejected: command_id must use auto- prefix");
     return;
   }
+#ifdef __linux__
+  if (command_type && !strcmp(command_type, "GET_ATTACK_SURFACE")) {
+    audit_both(command_id, "periodic attack surface skipped; signed REFRESH_ATTACK_SURFACE required");
+    return;
+  }
+#endif
   EdrSoarCommandMeta internal_meta;
   memset(&internal_meta, 0, sizeof(internal_meta));
   if (soar_meta) {
