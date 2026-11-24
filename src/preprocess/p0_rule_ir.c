@@ -3034,20 +3034,34 @@ int edr_p0_rule_ir_evaluation_get_match(const EdrP0RuleIrEvaluation *evaluation,
   return 1;
 }
 
-static int p0_ir_projection_in(const p0_ir_candidate *snapshot,const char *rule_id,const char *sha,uint64_t fields,const char *operation) {
-  if(snapshot && snapshot->ready && rule_id && sha && operation && !strcmp(sha,snapshot->plain_sha256))
-    for(int i=0;i<snapshot->n;++i){const struct p0_ir_one *r=&snapshot->rule[i];
-      if(r->in_use && !r->retired_credential_predicate && r->effect==EDR_P0_EFFECT_SECURITY_ALERT && !strcmp(r->id,rule_id) &&
-         r->required_evidence_fields==fields && !strcmp(operation,p0_operation_evidence(r->operation)))return 1;
-    }
+static int p0_ir_projection_in(const p0_ir_candidate *snapshot, const char *rule_id,
+    const char *sha, uint64_t fields, const char *operation,
+    const char *bundle_version, const EdrBehaviorRecord *object) {
+  if (!snapshot || !snapshot->ready || strcmp(sha,snapshot->plain_sha256) ||
+      (object && strcmp(bundle_version,snapshot->rules_bundle_version))) return 0;
+  for (int i=0;i<snapshot->n;++i) {
+    const struct p0_ir_one *r=&snapshot->rule[i];
+    if (!r->in_use || r->retired_credential_predicate || r->effect!=EDR_P0_EFFECT_SECURITY_ALERT ||
+        strcmp(r->id,rule_id) || r->required_evidence_fields!=fields ||
+        strcmp(operation,p0_operation_evidence(r->operation))) continue;
+    return !object || (!strcmp(r->event_type,"file_write") &&
+        p0_ir_match_rule_to_br(r,object,NULL,0));
+  }
   return 0;
 }
-int edr_p0_rule_ir_projection_matches(const char *rule_id,const char *bundle_sha,uint64_t fields,const char *operation) {
+
+static int p0_ir_validate_projection(const char *rule_id, const char *bundle_sha,
+    uint64_t fields, const char *operation, const char *bundle_version,
+    const EdrBehaviorRecord *object) {
   char base[1024],path[1200];int ok;
+  if (!rule_id || !bundle_sha || !operation || (object && !bundle_version)) return 0;
   edr_p0_rule_ir_lazy_init();
   p0_ir_candidate *snapshot=p0_ir_snapshot_acquire();
-  ok=p0_ir_projection_in(snapshot,rule_id,bundle_sha,fields,operation);
-  p0_ir_snapshot_release(snapshot);if(ok)return 1;
+  int active_object_authority = object && snapshot && snapshot->ready &&
+      !strcmp(bundle_sha,snapshot->plain_sha256);
+  ok=p0_ir_projection_in(snapshot,rule_id,bundle_sha,fields,operation,bundle_version,object);
+  p0_ir_snapshot_release(snapshot);
+  if (ok || active_object_authority) return ok;
   ir_write_lock();snprintf(base,sizeof(base),"%s",s_purpose_archive_base);ir_write_unlock();
   if(!p0_ir_purpose_path(path,sizeof(path),base,bundle_sha))return 0;
   p0_ir_candidate *archived=calloc(1,sizeof(*archived));if(!archived)return -1;
@@ -3056,8 +3070,28 @@ int edr_p0_rule_ir_projection_matches(const char *rule_id,const char *bundle_sha
 #if !defined(EDR_P0_RULE_IR_TESTING) && !defined(EDR_P0_DIRECT_EMIT_TESTING)
   ok=ok && edr_p0_encrypt_is_edr1(archived->source_envelope,archived->source_envelope_size);
 #endif
-  ok=ok ? p0_ir_projection_in(archived,rule_id,bundle_sha,fields,operation) : (s_purpose_read_temporary ? -1 : 0);
+  ok=ok ? p0_ir_projection_in(archived,rule_id,bundle_sha,fields,operation,bundle_version,object)
+        : ((object || s_purpose_read_temporary) ? -1 : 0);
   p0_ir_publication_unlock();p0_ir_candidate_destroy(archived);free(archived);return ok;
+}
+
+int edr_p0_rule_ir_projection_matches(const char *rule_id,const char *bundle_sha,uint64_t fields,const char *operation) {
+  return p0_ir_validate_projection(rule_id,bundle_sha,fields,operation,NULL,NULL);
+}
+
+int edr_p0_rule_ir_object_path_matches(const char *rule_id, const char *bundle_version,
+    const char *bundle_sha, uint32_t event_type, const char *object_path) {
+  if ((event_type!=EDR_EVENT_FILE_WRITE && event_type!=EDR_EVENT_FILE_CREATE) ||
+      !object_path || object_path[0]!='/' ||
+      strlen(object_path)>=sizeof(((EdrBehaviorRecord *)0)->file_path)) return 0;
+  EdrBehaviorRecord *object=calloc(1,sizeof(*object));
+  if (!object) return -1;
+  object->type=(EdrEventType)event_type;
+  memcpy(object->file_path,object_path,strlen(object_path)+1u);
+  int ok=p0_ir_validate_projection(rule_id,bundle_sha,EDR_EVIDENCE_FILE,
+                                   "",bundle_version,object);
+  free(object);
+  return ok;
 }
 
 void edr_p0_rule_ir_evaluation_free(EdrP0RuleIrEvaluation *evaluation) {

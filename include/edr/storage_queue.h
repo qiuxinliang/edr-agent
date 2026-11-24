@@ -228,7 +228,7 @@ int edr_storage_queue_p0_deferred_contains(const char *key_hex);
 int edr_storage_queue_p0_deferred_peek(
     uint32_t healthy_family_mask,
     char key_out[EDR_STORAGE_QUEUE_P0_DEFERRED_KEY_BUFSIZE],
-    uint8_t **payload_out, size_t *payload_len_out);
+    uint8_t **payload_out, size_t *payload_len_out, uint32_t *family_out);
 /* Atomically hands a replay result to severity-1 event_queue storage and
  * replaces the large snapshot with a completed dedup tombstone.  batch_id and
  * wire must either both be supplied or both be NULL.  A no-wire completion

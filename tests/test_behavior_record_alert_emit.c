@@ -15,18 +15,20 @@
 #include <assert.h>
 
 static int s_queue_open;
+static int s_policy_denied;
 static EdrError s_enqueue_result;
 static unsigned s_enqueue_calls;
 static int s_enqueue_severity;
 static char s_batch_id[128];
 static uint8_t s_wire[edr_v1_BehaviorEvent_size];
 static size_t s_wire_len;
+static uint8_t s_header[16];
 static unsigned s_snapshot_calls, s_deferred_calls;
 
 int edr_policy_v2_alert_allowed(const char *triggered_tactics, const char *subject_json) {
   (void)triggered_tactics;
   (void)subject_json;
-  return 1;
+  return !s_policy_denied;
 }
 
 int edr_pt_cache_snapshot_generation_at(uint32_t pid, uint64_t key,
@@ -81,11 +83,43 @@ EdrError edr_storage_queue_enqueue(const char *batch_id, const uint8_t *wire,
     uint32_t n = (uint32_t)wire[12] | ((uint32_t)wire[13] << 8) |
                  ((uint32_t)wire[14] << 16) | ((uint32_t)wire[15] << 24);
     if ((size_t)n == wire_len - 16u) {
+      memcpy(s_header,wire,sizeof(s_header));
       memcpy(s_wire, wire + 16u, n);
       s_wire_len = n;
     }
   }
   return s_enqueue_result;
+}
+
+static int frozen_gate(void *context) { return *(const int *)context; }
+
+static void test_frozen_owner_handoff(void) {
+  static const uint8_t wire[]={'B','A','T','1',1,0,0,0,8,0,0,0,4,0,0,0,0x71,0x72,0x73,0x74};
+  const char *owner="frozen-owner-key";
+  AVEBehaviorAlert alert={0};
+  alert.timestamp_ns=1700000000000000000LL;
+  strcpy(alert.user_subject_json,"{\"rule_id\":\"frozen-handoff-fixture\"}");
+  unsigned baseline=s_deferred_calls;
+  int gate=0;
+  edr_alert_governor_reset_for_test();
+  assert(edr_behavior_alert_replay_frozen(&alert,owner,wire,sizeof(wire),frozen_gate,&gate)==
+         EDR_BEHAVIOR_RECORD_ALERT_EMIT_PREPARE_OR_QUEUE_FAILED);
+  assert(s_deferred_calls==baseline);
+  gate=1;
+  s_policy_denied=1;
+  assert(edr_behavior_alert_replay_frozen(&alert,owner,wire,sizeof(wire),frozen_gate,&gate)==
+         EDR_BEHAVIOR_RECORD_ALERT_EMIT_POLICY_DENIED);
+  assert(s_deferred_calls==baseline);
+  s_policy_denied=0;
+  s_enqueue_result=EDR_ERR_SQLITE_WRITE;
+  assert(edr_behavior_alert_replay_frozen(&alert,owner,wire,sizeof(wire),frozen_gate,&gate)==
+         EDR_BEHAVIOR_RECORD_ALERT_EMIT_PREPARE_OR_QUEUE_FAILED);
+  assert(s_deferred_calls==baseline+1u);
+  s_enqueue_result=EDR_OK;
+  assert(edr_behavior_alert_replay_frozen(&alert,owner,wire,sizeof(wire),frozen_gate,&gate)==
+         EDR_BEHAVIOR_RECORD_ALERT_EMIT_ACCEPTED);
+  assert(s_deferred_calls==baseline+2u && s_wire_len==sizeof(wire)-16u);
+  assert(!memcmp(s_header,wire,16u) && !memcmp(s_wire,wire+16u,s_wire_len));
 }
 
 int main(void) {
@@ -208,5 +242,6 @@ int main(void) {
     fprintf(stderr,"deferred wire lost captured source or parent fields\n");
     return 12;
   }
+  test_frozen_owner_handoff();
   return 0;
 }

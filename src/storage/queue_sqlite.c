@@ -4854,12 +4854,13 @@ int edr_storage_queue_p0_deferred_contains(const char *key_hex) {
 
 int edr_storage_queue_p0_deferred_peek(uint32_t healthy_family_mask,
                                        char key_out[65], uint8_t **payload_out,
-                                       size_t *payload_len_out) {
+                                       size_t *payload_len_out, uint32_t *family_out) {
   unsigned inspected = 0u;
   if (!key_out || !payload_out || !payload_len_out) return -1;
   key_out[0] = '\0';
   *payload_out = NULL;
   *payload_len_out = 0u;
+  if (family_out) *family_out = 0u;
   if (healthy_family_mask == 0u) return 0;
   if ((healthy_family_mask & ~UINT32_C(0x0f)) != 0u) return -1;
   queue_state_lock();
@@ -4946,6 +4947,7 @@ int edr_storage_queue_p0_deferred_peek(uint32_t healthy_family_mask,
     memcpy(*payload_out, stored_payload, (size_t)stored_bytes);
     memcpy(key_out, normalized_key, sizeof(normalized_key));
     *payload_len_out = (size_t)stored_bytes;
+    if (family_out) *family_out = (uint32_t)stored_family;
     sqlite3_finalize(st);
     queue_state_unlock();
     return 1;
@@ -7432,11 +7434,12 @@ int edr_storage_queue_p0_deferred_contains(const char *key_hex) {
 
 int edr_storage_queue_p0_deferred_peek(uint32_t healthy_family_mask,
                                        char key_out[65], uint8_t **payload_out,
-                                       size_t *payload_len_out) {
+                                       size_t *payload_len_out, uint32_t *family_out) {
   (void)healthy_family_mask;
   if (key_out) key_out[0] = '\0';
   if (payload_out) *payload_out = NULL;
   if (payload_len_out) *payload_len_out = 0u;
+  if (family_out) *family_out = 0u;
   return -1;
 }
 

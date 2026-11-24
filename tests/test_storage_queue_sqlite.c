@@ -2903,6 +2903,7 @@ static void test_p0_deferred_match_durable_lifecycle(void) {
   const uint8_t snapshot_f[] = "{\"schema\":1,\"rule\":\"R-F\",\"binding\":\"bad-family\"}";
   char key_a[65], key_b[65], key_c[65], key_d[65], key_e[65], key_f[65];
   char selected_key[65];
+  uint32_t selected_family = 0u;
   uint8_t *selected_payload = NULL;
   size_t selected_len = 0u;
   const int64_t retry_now = (int64_t)time(NULL);
@@ -2928,7 +2929,7 @@ static void test_p0_deferred_match_durable_lifecycle(void) {
   assert(edr_storage_queue_p0_deferred_retain(
              key_a, 16u, snapshot_a, sizeof(snapshot_a) - 1u) == EDR_ERR_INVALID_ARG);
   assert(edr_storage_queue_p0_deferred_peek(
-             16u, selected_key, &selected_payload, &selected_len) == -1);
+             16u, selected_key, &selected_payload, &selected_len,NULL) == -1);
   edr_storage_queue_test_fail_next_p0_deferred_commits(1u);
   assert(edr_storage_queue_p0_deferred_retain(
              key_a, 4u, snapshot_a, sizeof(snapshot_a) - 1u) == EDR_ERR_SQLITE_WRITE);
@@ -2947,9 +2948,10 @@ static void test_p0_deferred_match_durable_lifecycle(void) {
   assert(metrics.p0_deferred_pending_rows == 1u);
   assert(metrics.p0_deferred_failed_rows == 0u);
   assert(edr_storage_queue_p0_deferred_peek(
-             2u, selected_key, &selected_payload, &selected_len) == 0);
+             2u, selected_key, &selected_payload, &selected_len,NULL) == 0);
   assert(edr_storage_queue_p0_deferred_peek(
-             4u, selected_key, &selected_payload, &selected_len) == 1);
+             4u, selected_key, &selected_payload, &selected_len, &selected_family) == 1);
+  assert(selected_family == 4u);
   assert(strcmp(selected_key, key_a) == 0);
   assert(selected_len == sizeof(snapshot_a) - 1u);
   assert(memcmp(selected_payload, snapshot_a, selected_len) == 0);
@@ -2996,7 +2998,7 @@ static void test_p0_deferred_match_durable_lifecycle(void) {
     assert(retry_count == 1 && next_retry_at == retry_now + 1);
   }
   assert(edr_storage_queue_p0_deferred_peek(
-             4u, selected_key, &selected_payload, &selected_len) == 0);
+             4u, selected_key, &selected_payload, &selected_len,NULL) == 0);
   assert(selected_key[0] == '\0' && selected_payload == NULL && selected_len == 0u);
   edr_storage_queue_test_fail_next_p0_deferred_commits(1u);
   assert(edr_storage_queue_p0_deferred_retry(key_a, "failed_retry_commit") == EDR_ERR_SQLITE_WRITE);
@@ -3012,10 +3014,10 @@ static void test_p0_deferred_match_durable_lifecycle(void) {
                                      "family_still_unhealthy"));
   }
   assert(edr_storage_queue_p0_deferred_peek(
-             4u, selected_key, &selected_payload, &selected_len) == 0);
+             4u, selected_key, &selected_payload, &selected_len,NULL) == 0);
   edr_storage_queue_test_set_p0_deferred_time(retry_now + 1);
   assert(edr_storage_queue_p0_deferred_peek(
-             4u, selected_key, &selected_payload, &selected_len) == 1);
+             4u, selected_key, &selected_payload, &selected_len,NULL) == 1);
   assert(strcmp(selected_key, key_a) == 0);
   assert(selected_len == sizeof(snapshot_a) - 1u);
   assert(memcmp(selected_payload, snapshot_a, selected_len) == 0);
@@ -3032,10 +3034,10 @@ static void test_p0_deferred_match_durable_lifecycle(void) {
   }
   edr_storage_queue_test_set_p0_deferred_time(retry_now + 60);
   assert(edr_storage_queue_p0_deferred_peek(
-             4u, selected_key, &selected_payload, &selected_len) == 0);
+             4u, selected_key, &selected_payload, &selected_len,NULL) == 0);
   edr_storage_queue_test_set_p0_deferred_time(retry_now + 61);
   assert(edr_storage_queue_p0_deferred_peek(
-             4u, selected_key, &selected_payload, &selected_len) == 1);
+             4u, selected_key, &selected_payload, &selected_len,NULL) == 1);
   assert(strcmp(selected_key, key_a) == 0);
   free(selected_payload);
   selected_payload = NULL;
@@ -3102,7 +3104,7 @@ static void test_p0_deferred_match_durable_lifecycle(void) {
   assert(edr_storage_queue_p0_deferred_retain(
              key_e, 4u, snapshot_e, sizeof(snapshot_e) - 1u) == EDR_OK);
   assert(edr_storage_queue_p0_deferred_peek(
-             4u, selected_key, &selected_payload, &selected_len) == 1);
+             4u, selected_key, &selected_payload, &selected_len,NULL) == 1);
   assert(strcmp(selected_key, key_e) == 0);
   assert(memcmp(selected_payload, snapshot_e, selected_len) == 0);
   free(selected_payload);

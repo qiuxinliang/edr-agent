@@ -191,7 +191,7 @@ static void deferred_parent_state_restart(void) {
     assert(edr_storage_queue_p0_deferred_retain(key, 1u, (const uint8_t *)snapshot, size) == EDR_OK);
     edr_storage_queue_close();
     assert(edr_storage_queue_open(path) == EDR_OK);
-    assert(edr_storage_queue_p0_deferred_peek(1u, selected, &retained, &retained_size) == 1);
+    assert(edr_storage_queue_p0_deferred_peek(1u, selected, &retained, &retained_size,NULL) == 1);
     assert(!strcmp(key, selected) && retained_size == size && !memcmp(retained, snapshot, size));
     assert(edr_p0_deferred_snapshot_decode((const char *)retained, retained_size,
         restored, &decoded_binding, rule, sizeof(rule)));
@@ -211,7 +211,7 @@ static void deferred_parent_state_restart(void) {
     assert(sql_number(path, "SELECT COUNT(*) FROM p0_deferred_match WHERE state='failed' AND "
         "last_error='snapshot_invalid_or_unsupported' AND key_sha256=payload_sha256 AND "
         "completed_at=0 AND terminal_reason='';") == 1);
-    assert(edr_storage_queue_p0_deferred_peek(1u, selected, &retained, &retained_size) == 0);
+    assert(edr_storage_queue_p0_deferred_peek(1u, selected, &retained, &retained_size,NULL) == 0);
     assert(!retained && !retained_size && !selected[0]);
     unsigned before = delivered;
     edr_storage_queue_poll_drain();
@@ -576,7 +576,7 @@ int main(int argc, char **argv) {
     assert(edr_storage_queue_pending_count() == 0);
     uint8_t *retained = NULL; size_t retained_size = 0;
     char selected_key[65], restored_rule[64];
-    assert(edr_storage_queue_p0_deferred_peek(1u, selected_key, &retained, &retained_size) == 1);
+    assert(edr_storage_queue_p0_deferred_peek(1u, selected_key, &retained, &retained_size,NULL) == 1);
     assert(!strcmp(selected_key, deferred_key));
     EdrBehaviorRecord *restored = calloc(1, sizeof(*restored)); assert(restored);
     EdrCommandFacts recovered = {0}; EdrP0RuleIrBinding restored_binding;

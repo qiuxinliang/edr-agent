@@ -736,6 +736,9 @@ static void fill_behavior_alert_fields(edr_v1_BehaviorEvent *msg, const AVEBehav
 
 static size_t encode_behavior_event(edr_v1_BehaviorEvent *msg, uint8_t *out, size_t out_cap,
                                     int outbound, const EdrBehaviorRecord *source) {
+  /* Historical BAT1 frames are read directly from storage. This is only
+   * the fresh encoder, including new materialization of deferred alerts. */
+  if (msg->has_behavior_alert && !msg->pid) return 0;
   if (outbound && !edr_egress_event_project(msg,NULL,0)) return 0;
   if (outbound) {
     /* Complete facts have already replaced bounded previews. Minimize only

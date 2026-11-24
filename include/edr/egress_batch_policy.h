@@ -37,6 +37,10 @@ int edr_egress_event_project(struct _edr_v1_BehaviorEvent *event,
 typedef int (*EdrEgressRuleProjectionValidator)(const char *rule_id,
     const char *bundle_sha, uint64_t mask, const char *operation, void *user);
 void edr_egress_set_rule_projection_validator(EdrEgressRuleProjectionValidator validator, void *user);
+/* Replay authority for a file_write with an unknown writer. */
+typedef int (*EdrEgressObjectPathValidator)(const char *rule_id, const char *bundle_version,
+    const char *bundle_sha, uint32_t event_type, const char *object_path);
+void edr_egress_set_object_path_validator(EdrEgressObjectPathValidator validator);
 
 /* Explicit maintenance only: decode the whole historical batch, verify every
  * frame's tenant/endpoint, and select proven alerts/their original required
@@ -47,6 +51,16 @@ void edr_egress_set_rule_projection_validator(EdrEgressRuleProjectionValidator v
  * 1 = understood (including zero selected frames);
  * 0 = unsupported/corrupt/foreign scope, with no output. The caller owns the
  * output and must assign a NEW batch identity. Neither result means ACK. */
+struct AVEBehaviorAlert;
+typedef struct {
+  uint32_t event_type;
+  char source_id[96];
+  char rule_id[64];
+} EdrFrozenObjectAlertIdentity;
+int edr_egress_read_unknown_writer_alert(const uint8_t *wire,size_t length,
+    const char *tenant,const char *endpoint,struct AVEBehaviorAlert *out,EdrFrozenObjectAlertIdentity *identity,
+    char *reason,size_t cap);
+
 int edr_egress_batch_project_alerts(const uint8_t *header, size_t header_len,
     const uint8_t *payload, size_t payload_len,
     const char *tenant_id, const char *endpoint_id,

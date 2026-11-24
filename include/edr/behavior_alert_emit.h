@@ -61,6 +61,10 @@ EdrBehaviorRecordAlertEmitOutcome edr_behavior_record_alert_emit_deferred(
     const char *deferred_key, const EdrCommandFacts *facts);
 
 /* Compatibility boolean wrapper for callers that only need durable success. */
+EdrBehaviorRecordAlertEmitOutcome edr_behavior_alert_replay_frozen(
+    const AVEBehaviorAlert *alert,const char *key,const uint8_t *wire,size_t length,
+    EdrBehaviorRecordAlertPrepareFn prepare,void *prepare_context);
+
 int edr_behavior_record_alert_emit_to_batch_with_prepare(
     const EdrBehaviorRecord *record, const AVEBehaviorAlert *alert,
     EdrBehaviorRecordAlertPrepareFn prepare, void *prepare_context);

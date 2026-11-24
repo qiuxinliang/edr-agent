@@ -3616,7 +3616,20 @@ int main(void) {
 
 /* This fixture owns exactly the same single immutable purpose returned by
  * its fake evaluator above; it cannot authorize arbitrary masks or rules. */
+int edr_p0_rule_ir_object_path_matches(const char *rule_id, const char *bundle_version,
+                                      const char *bundle_sha, uint32_t event_type, const char *object_path) {
+  (void)rule_id; (void)bundle_version; (void)bundle_sha; (void)event_type; (void)object_path;
+  return 0;
+}
+
 int edr_p0_rule_ir_projection_matches(const char *r,const char *s,uint64_t m,const char *o) {
   return r && s && o && g_ir_ready && !strcmp(r,g_test_rule_identity) &&
     !strcmp(s,g_bundle_sha256) && m==(EDR_EVIDENCE_USER|EDR_EVIDENCE_COMMAND) && !o[0];
+}
+
+EdrBehaviorRecordAlertEmitOutcome edr_behavior_alert_replay_frozen(
+    const AVEBehaviorAlert *alert,const char *key,const uint8_t *wire,size_t length,
+    EdrBehaviorRecordAlertPrepareFn prepare,void *prepare_context) {
+  (void)alert; (void)key; (void)wire; (void)length; (void)prepare; (void)prepare_context;
+  return EDR_BEHAVIOR_RECORD_ALERT_EMIT_PREPARE_OR_QUEUE_FAILED;
 }

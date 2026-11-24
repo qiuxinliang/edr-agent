@@ -2117,7 +2117,7 @@ static void p0_dedup_claim(p0_dedup_reservation *reservation) {
 static int p0_dedup_reserve(const char *rule_id, const EdrBehaviorRecord *br,
                             p0_dedup_reservation *reservation,
                             int *out_pending_backpressure,
-                            uint32_t *out_exact_replay_count) {
+                            uint32_t *out_exact_replay_count, const char *frozen_semantic) {
   const char *v = getenv("EDR_P0_DEDUP_SEC");
   unsigned long window_s;
   uint64_t window_ms;
@@ -2138,7 +2138,8 @@ static int p0_dedup_reserve(const char *rule_id, const EdrBehaviorRecord *br,
   char source_semantic_sha256[65];
   uint64_t now = p0_monotonic_ms();
   p0_source_event_id(br, source_event_id, sizeof(source_event_id));
-  if (!p0_source_semantic_sha256(br, source_semantic_sha256,
+  if (frozen_semantic) snprintf(source_semantic_sha256,sizeof(source_semantic_sha256),"%s",frozen_semantic);
+  else if (!p0_source_semantic_sha256(br, source_semantic_sha256,
                                  sizeof(source_semantic_sha256))) {
     return 0;
   }
@@ -3760,7 +3761,7 @@ static int emit_for_rule(const EdrBehaviorRecord *br, const char *rule_id, int s
                                 known_fp_reason, 0u);
     return 0;
   } else if (!p0_dedup_reserve(rule_id, br, &dedup_reservation,
-                               &dedup_pending_backpressure, &exact_replay_count)) {
+                               &dedup_pending_backpressure, &exact_replay_count,NULL)) {
     if (!enforcement.requested) {
       p0_rate_rollback(&rate_reservation);
     }
@@ -4331,10 +4332,128 @@ static void p0_deferred_storage_result(EdrError result, const char *operation) {
         operation,(int)result,(unsigned long long)delay_ms);
 }
 
+/* Binary payload discriminator cannot be confused with a historical JSON object. */
+#define P0_DEFERRED_V5_TAG "P0D5\r\n\032\n"
+#define P0_DEFERRED_V5_TAG_BYTES 8u
+#define P0_DEFERRED_V5_PREFIX_BYTES (P0_DEFERRED_V5_TAG_BYTES + 128u)
+_Static_assert(P0_DEFERRED_V5_PREFIX_BYTES + 16u + EDR_EGRESS_FRAME_MAX <=
+               EDR_STORAGE_QUEUE_P0_DEFERRED_MAX_PAYLOAD_BYTES,
+               "one deferred object frame must fit the existing payload cap");
+
+typedef struct {
+  EdrEventType event_type;
+  char tenant[sizeof(s_p0_source_only_runtime_tenant)];
+  char endpoint[sizeof(s_p0_source_only_runtime_endpoint)];
+} P0FrozenObjectScope;
+
+static int p0_frozen_object_gate_open(void *context) {
+  const P0FrozenObjectScope *scope=context;
+  if (p0_delivery_gate_reason(scope ? scope->event_type : EDR_EVENT_FILE_WRITE)) return 0;
+  if (!scope) return 1;
+  p0_state_lock();
+  int matches=!strcmp(scope->tenant,s_p0_source_only_runtime_tenant) &&
+              !strcmp(scope->endpoint,s_p0_source_only_runtime_endpoint);
+  p0_state_unlock();
+  return matches;
+}
+
+static int p0_replay_frozen_object(const char *key,uint32_t family,const uint8_t *payload,size_t length) {
+  char digest[65], semantic[65], reason[128] = {0};
+  EdrFrozenObjectAlertIdentity identity;
+  P0FrozenObjectScope scope;
+  AVEBehaviorAlert alert;
+  if (family!=p0_source_only_family_for_event(EDR_EVENT_FILE_WRITE)) {
+    p0_deferred_storage_result(edr_storage_queue_p0_deferred_fail(key,"deferred_object_family_invalid"),"fail_object_family");
+    return 0;
+  }
+  if (length<=P0_DEFERRED_V5_PREFIX_BYTES ||
+      length>EDR_STORAGE_QUEUE_P0_DEFERRED_MAX_PAYLOAD_BYTES ||
+      edr_sha256_hex(payload+P0_DEFERRED_V5_PREFIX_BYTES,length-P0_DEFERRED_V5_PREFIX_BYTES,digest)!=0 ||
+      memcmp(payload+P0_DEFERRED_V5_TAG_BYTES,digest,64u)!=0) {
+    p0_deferred_storage_result(edr_storage_queue_p0_deferred_fail(key,"deferred_object_frame_digest_invalid"),
+                              "fail_object_digest");
+    return 0;
+  }
+  memcpy(semantic,payload+P0_DEFERRED_V5_TAG_BYTES+64u,64u);
+  semantic[64]='\0';
+  if (!p0_valid_sha256_hex(semantic)) {
+    p0_deferred_storage_result(edr_storage_queue_p0_deferred_fail(key,"deferred_object_source_digest_invalid"),
+                              "fail_object_source_digest");
+    return 0;
+  }
+  if (!p0_frozen_object_gate_open(NULL)) {
+    p0_deferred_storage_result(edr_storage_queue_p0_deferred_retry(key,"file_write_gate_closed"),"retry_object_gate");
+    return 0;
+  }
+  p0_state_lock();
+  snprintf(scope.tenant,sizeof(scope.tenant),"%s",s_p0_source_only_runtime_tenant);
+  snprintf(scope.endpoint,sizeof(scope.endpoint),"%s",s_p0_source_only_runtime_endpoint);
+  p0_state_unlock();
+  const uint8_t *wire=payload+P0_DEFERRED_V5_PREFIX_BYTES;
+  const size_t wire_length=length-P0_DEFERRED_V5_PREFIX_BYTES;
+  if (!edr_egress_read_unknown_writer_alert(wire,wire_length,scope.tenant,scope.endpoint,&alert,&identity,reason,sizeof(reason))) {
+    int retry = !strcmp(reason,"rule_projection_authority_unavailable") ||
+                !strcmp(reason,"egress_validation_allocation_failed") || !strcmp(reason,"egress_scope_mismatch");
+    p0_deferred_storage_result(retry ? edr_storage_queue_p0_deferred_retry(key,reason)
+                                     : edr_storage_queue_p0_deferred_fail(key,reason),
+                              retry ? "retry_object_validation" : "fail_object_validation");
+    return 0;
+  }
+  scope.event_type=(EdrEventType)identity.event_type;
+  EdrBehaviorRecord *record=calloc(1,sizeof(*record));
+  if (!record) {
+    p0_deferred_storage_result(edr_storage_queue_p0_deferred_retry(key,"snapshot_allocation_failed"),"retry_object_allocation");
+    return 0;
+  }
+  snprintf(record->event_id,sizeof(record->event_id),"%s",identity.source_id);
+  snprintf(record->tenant_id,sizeof(record->tenant_id),"%s",scope.tenant);
+  snprintf(record->endpoint_id,sizeof(record->endpoint_id),"%s",scope.endpoint);
+  p0_rate_reservation rate={0};
+  p0_dedup_reservation dedup={0};
+  uint32_t already_emitted=0;
+  p0_state_lock();
+  int reserved=p0_rate_reserve(scope.tenant,scope.endpoint,&rate);
+  if (reserved && !p0_dedup_reserve(identity.rule_id,record,&dedup,NULL,&already_emitted,semantic)) {
+    p0_rate_rollback(&rate);
+    reserved=0;
+  }
+  p0_state_unlock();
+  free(record);
+  if (!reserved) {
+    p0_deferred_storage_result(already_emitted ?
+        edr_storage_queue_p0_deferred_complete(key,NULL,NULL,0u,"exact_replay_dedup") :
+        edr_storage_queue_p0_deferred_retry(key,"object_rate_or_dedup_pending"),"object_rate_or_dedup");
+    return 0;
+  }
+
+  EdrBehaviorRecordAlertEmitOutcome outcome = edr_behavior_alert_replay_frozen(
+      &alert,key,wire,wire_length,p0_frozen_object_gate_open,&scope);
+  int accepted=outcome==EDR_BEHAVIOR_RECORD_ALERT_EMIT_ACCEPTED;
+  int suppressed=outcome==EDR_BEHAVIOR_RECORD_ALERT_EMIT_GOVERNOR_SUPPRESSED;
+  EdrError stored=EDR_OK;
+  if (suppressed || outcome==EDR_BEHAVIOR_RECORD_ALERT_EMIT_POLICY_DENIED)
+    stored=edr_storage_queue_p0_deferred_complete(key,NULL,NULL,0u,
+        suppressed ? "alert_governor" : "policy_denied");
+  else if (!accepted)
+    stored=edr_storage_queue_p0_deferred_retry(key,"object_alert_handoff_retry");
+
+  p0_state_lock();
+  if (accepted || (suppressed && stored==EDR_OK)) {
+    p0_dedup_commit(&dedup);
+    if (suppressed) s_p0_emit_governor_suppressed++;
+  } else {
+    p0_dedup_rollback(&dedup);
+    p0_rate_rollback(&rate);
+  }
+  p0_state_unlock();
+  p0_deferred_storage_result(stored,accepted ? "complete_object_alert" : "resolve_object_alert");
+  return accepted;
+}
+
 int edr_p0_rule_poll_deferred_match(void) {
   static const EdrEventType family_types[] = {EDR_EVENT_PROCESS_CREATE,
       EDR_EVENT_FILE_WRITE, EDR_EVENT_NET_CONNECT, EDR_EVENT_REG_SET_VALUE};
-  uint32_t healthy = 0u;
+  uint32_t healthy = 0u, family = 0u;
   uint8_t *json = NULL;
   size_t length = 0u;
   char key[65], expected_key[65], rule_id[64];
@@ -4359,10 +4478,16 @@ int edr_p0_rule_poll_deferred_match(void) {
     if (edr_p0_rule_source_only_capability_healthy_for_event(family_types[i],NULL,0u))
       healthy |= p0_source_only_family_for_event(family_types[i]);
   if (!healthy || !edr_p0_rule_ir_is_ready()) return 0;
-  selected = edr_storage_queue_p0_deferred_peek(healthy,key,&json,&length);
+  selected = edr_storage_queue_p0_deferred_peek(healthy,key,&json,&length,&family);
   if (selected <= 0) {
     if (selected < 0) p0_deferred_storage_result(EDR_ERR_SQLITE_WRITE,"peek");
     return 0;
+  }
+  if (length>=P0_DEFERRED_V5_TAG_BYTES &&
+      memcmp(json,P0_DEFERRED_V5_TAG,P0_DEFERRED_V5_TAG_BYTES)==0) {
+    int result=p0_replay_frozen_object(key,family,json,length);
+    free(json);
+    return result;
   }
   record = malloc(sizeof(*record));
   if (!record) {
@@ -4503,6 +4628,7 @@ static int p0_projection_validator(const char *rule, const char *sha, uint64_t m
 
 void edr_p0_rule_register_projection_authority(void) {
   edr_egress_set_rule_projection_validator(p0_projection_validator,NULL);
+  edr_egress_set_object_path_validator(edr_p0_rule_ir_object_path_matches);
 }
 
 int edr_p0_rule_try_emit_with_command_facts_status(
@@ -4510,6 +4636,7 @@ int edr_p0_rule_try_emit_with_command_facts_status(
     int *proven_miss) {
   int emitted_count = 0;
   edr_egress_set_rule_projection_validator(p0_projection_validator,NULL);
+  edr_egress_set_object_path_validator(edr_p0_rule_ir_object_path_matches);
   if (proven_miss) *proven_miss = 0;
   if (!br || !provided_facts) {
     return 0;
