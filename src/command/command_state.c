@@ -1231,8 +1231,10 @@ static void fill_record_from_line(const char *line, EdrCommandStateRecord *out) 
   /* A v2 receipt remains pending and reserved while a supported old Agent
    * owns the machine. Old senders honor their generic hold; only the private
    * sender understands the independently persisted window hold. */
-  if (!strcmp(out->command_type, ALERT_WINDOW_COMMAND)) {
+  int window = !strcmp(out->command_type, ALERT_WINDOW_COMMAND);
+  if (window || !strcmp(out->command_type, "alert_file_metadata_v1"))
     out->result_finished_unix_ms = parse_json_int64_field_line(line, "result_finished_unix_ms", 0);
+  if (window) {
     out->report_policy_held = parse_json_int_field_line(line, "window_report_held", 1);
   } else {
     out->report_policy_held = parse_json_int_field_line(line, "report_policy_held", 0);
@@ -3426,7 +3428,8 @@ int edr_command_state_result_authorized(const char *tenant, const char *endpoint
   const cJSON *exit_code = cJSON_GetObjectItemCaseSensitive(result, "exit_code");
   valid = valid && cJSON_IsNumber(status) && status->valuedouble == latest->execution_status &&
       cJSON_IsNumber(exit_code) && exit_code->valuedouble == latest->exit_code;
-  if (valid && !strcmp(latest->command_type, ALERT_WINDOW_COMMAND)) {
+  if (valid && (!strcmp(latest->command_type, ALERT_WINDOW_COMMAND) ||
+                !strcmp(latest->command_type, "alert_file_metadata_v1"))) {
     const cJSON *finished = cJSON_GetObjectItemCaseSensitive(result, "finished_unix_ms");
     valid = latest->result_finished_unix_ms > 0 && !latest->report_policy_held &&
             cJSON_IsNumber(finished) && finished->valuedouble == (double)latest->result_finished_unix_ms;
@@ -3500,6 +3503,9 @@ static int mark_report_waiting(const EdrCommandStateRecord *record,
   if (window)
     snprintf(finished_field, sizeof(finished_field), "\"result_finished_unix_ms\":%lld,\"window_report_held\":%d,",
              (long long)record->result_finished_unix_ms, held);
+  if (!strcmp(record->command_type, "alert_file_metadata_v1"))
+    snprintf(finished_field, sizeof(finished_field), "\"result_finished_unix_ms\":%lld,",
+             (long long)record->result_finished_unix_ms);
   char auth[EDR_COMMAND_STATE_AUTH_CAP];
   if (authorization_json(&record->result_authorization, auth, sizeof(auth)) != 0) return -1;
   snprintf(line, sizeof(line),
