@@ -1030,6 +1030,19 @@ static int fair_command_result_batch(void) {
     CHECK(batch[i].report_pending && batch[i].report_attempts==0);
     CHECK(!batch[i].result_authorization.expires_unix_ms);
   }
+  const EdrCommandStateRecord *deliverable = &batch[16];
+  char digest[65], ack[512];
+  CHECK(edr_sha256_hex((const uint8_t *)deliverable->detail,strlen(deliverable->detail),digest)==0);
+  CHECK(!edr_alert_window_result_acked("{\"data\":{\"accepted\":true,\"complete\":false}}",
+        id,"ep",deliverable->detail));
+  snprintf(ack,sizeof(ack),"{\"code\":\"OK\",\"data\":{\"accepted\":true,\"complete\":true,"
+      "\"command_id\":\"%s\",\"endpoint_id\":\"ep\",\"result_sha256\":\"%s\"}}",id,digest);
+  CHECK(!edr_alert_window_result_acked(ack,id,"wrong-endpoint",deliverable->detail));
+  CHECK(!edr_alert_window_result_acked(ack,id,"ep","changed"));
+  CHECK(edr_alert_window_result_acked(ack,id,"ep",deliverable->detail));
+  CHECK(edr_command_state_mark_reported(deliverable)==0);
+  CHECK(edr_command_state_collect_pending_filtered(batch,16,reportable_fixture_owner)==0);
+  CHECK(edr_command_state_collect_pending(batch,17)==16);
   free(batch);
   return 0;
 }
