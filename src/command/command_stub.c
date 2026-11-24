@@ -5257,7 +5257,7 @@ int edr_command_replay_persisted_inbox_once_for_lane(int lane) {
         int terminal = edr_command_state_finish_once(inbox[i].command_id,
             inbox[i].command_type, &inbox[i].meta, "timeout", EdrCmdExecFailed,
             16, reason, "", 0);
-        if (terminal == 0) {
+        if (terminal >= 0) {
           audit_both(inbox[i].command_id, reason);
           edr_command_state_delete_inbox(inbox[i].command_id);
           work_done = 1;
@@ -5266,7 +5266,7 @@ int edr_command_replay_persisted_inbox_once_for_lane(int lane) {
           saw_error = 1;
         }
         edr_command_cancel_end(inbox[i].command_id);
-        if (terminal == 0) break;
+        if (terminal >= 0) break;
         continue;
       }
     }
