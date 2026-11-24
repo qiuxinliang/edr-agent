@@ -109,6 +109,8 @@ static int result_attack_surface_request(const cJSON *r, uint32_t *mask) {
   return 1;
 }
 
+static int file_metadata_request_valid(const cJSON *request);
+
 int edr_command_result_bind_contract(EdrCommandResultAuthorization *a,const uint8_t *payload,
                                       size_t len,int64_t issued_ms) {
   if(!a||!a->command_id[0]||!a->command_type[0]||issued_ms<=0)return -1;
@@ -120,7 +122,12 @@ int edr_command_result_bind_contract(EdrCommandResultAuthorization *a,const uint
   cJSON *request=payload && len ? edr_egress_parse_purpose_object(payload,len) : cJSON_CreateObject();
   if(!cJSON_IsObject(request)){cJSON_Delete(request);return -1;}
   if (!strcmp(a->command_type,"REFRESH_ATTACK_SURFACE") && !result_attack_surface_request(request,NULL)) { cJSON_Delete(request); return -1; }
-  const char *kind=!strcmp(a->command_type,"REFRESH_ATTACK_SURFACE")?"attack_surface":
+  int file_metadata = !strcmp(a->command_type, "alert_file_metadata_v1");
+  if (file_metadata && (len > 2048 || !file_metadata_request_valid(request))) {
+    cJSON_Delete(request);
+    return -1;
+  }
+  const char *kind=file_metadata ? "alert_file_metadata_v1" : !strcmp(a->command_type,"REFRESH_ATTACK_SURFACE")?"attack_surface":
       !strcmp(a->command_type,"rtq_execute")?"rtq":
       !strcmp(a->command_type,ALERT_WINDOW_COMMAND)?ALERT_WINDOW_COMMAND:
       result_member(a->command_type,"rtq_query|rtr_list_connections")?"cached_rtq":
@@ -169,7 +176,7 @@ int edr_command_result_bind_contract(EdrCommandResultAuthorization *a,const uint
   }
   if(ok)ok=cJSON_AddStringToObject(contract,"schema","edr.command.result-purpose.v1") &&
       cJSON_AddStringToObject(contract,"kind",kind) &&
-      cJSON_AddNumberToObject(contract,"max_bytes",!strcmp(kind,"status")?1024:
+      cJSON_AddNumberToObject(contract,"max_bytes",file_metadata || !strcmp(kind,"status")?1024:
           (!strcmp(kind,"parent_context") || !strcmp(kind,ALERT_WINDOW_COMMAND))?cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(request,"max_bytes")):16383) &&
       cJSON_AddNumberToObject(contract,"max_rows",rows) &&
       cJSON_AddNumberToObject(contract,"max_chunks",63) &&

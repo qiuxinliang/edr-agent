@@ -8,6 +8,7 @@
 #include "http_budget.h"
 
 #include "edr/command.h"
+#include "edr/config.h"
 #include "edr/command_executor.h"
 #include "edr/command_result_json.h"
 
@@ -1469,6 +1470,30 @@ static int alert_window_transport_configured(void) {
   return !strncmp(s_rest, "https://", 8) && s_endpoint[0] && s_bearer[0] &&
          s_request_signing.enabled && s_request_signing.secret[0] && s_request_signing.key_id[0] &&
          (!strcmp(s_mtls_status, "schannel_store_ready") || !strcmp(s_mtls_status, "pem_ready"));
+}
+
+static int alert_file_metadata_delivery_header(const char *method, const char *target) {
+#ifdef __linux__
+  if (!method || strcmp(method, "GET") || !target) return 0;
+  const char *path = target;
+  if (!strncmp(target, "https://", 8)) path = strchr(target + 8, '/');
+  if (!path) return 0;
+  const char *query = strchr(path, '?');
+  size_t length = query ? (size_t)(query - path) : strlen(path);
+  static const char poll[] = "/api/v1/ingest/poll-commands";
+  static const char stream[] = "/api/v1/ingest/control/stream";
+  if (!((length == sizeof(poll) - 1 && !memcmp(path, poll, length)) ||
+        (length == sizeof(stream) - 1 && !memcmp(path, stream, length)))) return 0;
+  const EdrConfig *cfg = edr_command_get_config();
+  const char *allow_unsigned = getenv("EDR_COMMAND_ALLOW_UNSIGNED");
+  return cfg && (!allow_unsigned || allow_unsigned[0] != '1') &&
+      (cfg->command.signing_public_key_pem[0] || cfg->command.signing_public_key_path[0]) &&
+      alert_window_transport_configured();
+#else
+  (void)method;
+  (void)target;
+  return 0;
+#endif
 }
 
 int edr_ingest_http_configured(void) {
@@ -2973,6 +2998,7 @@ static int append_request_headers(char *req, size_t cap, const char *method, con
   spec.bearer_token = s_bearer;
   spec.permission_set = "telemetry:write,endpoint:attack_surface_report";
   spec.keepalive = http_keepalive_enabled();
+  spec.alert_file_metadata = alert_file_metadata_delivery_header(method, path);
   return edr_http_build_request_headers(&spec, unix_ms_now(), req, cap);
 }
 
@@ -4280,6 +4306,8 @@ static int curl_h2_request(const char *method, const char *url, const char *cont
   rb.cap = resp_body_cap;
   headers = curl_common_headers(content_type);
   headers = curl_append_signature_headers(headers, method, url, body, body_len);
+  if (alert_file_metadata_delivery_header(method, url))
+    headers = curl_slist_append(headers, "X-EDR-Alert-File-Metadata-V1: 1");
   if (!window_curl_headers_ready(url,headers)) {
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
@@ -4368,6 +4396,8 @@ static int curl_h1_request(const char *method, const char *url, const char *cont
   rb.cap = resp_body_cap;
   headers = curl_common_headers(content_type);
   headers = curl_append_signature_headers(headers, method, url, body, body_len);
+  if (alert_file_metadata_delivery_header(method, url))
+    headers = curl_slist_append(headers, "X-EDR-Alert-File-Metadata-V1: 1");
   if (!window_curl_headers_ready(url,headers)) {
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
@@ -4442,6 +4472,8 @@ static int curl_h2_stream_loop(const char *url) {
   headers = curl_common_headers(NULL);
   headers = curl_append_signature_headers(headers, "GET", url, NULL, 0u);
   headers = curl_slist_append(headers, "Accept: application/x-ndjson");
+  if (alert_file_metadata_delivery_header("GET", url))
+    headers = curl_slist_append(headers, "X-EDR-Alert-File-Metadata-V1: 1");
   headers = curl_slist_append(headers, "Cache-Control: no-cache");
   curl_apply_common_options(curl, url, headers, 0L);
   curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
@@ -4504,6 +4536,8 @@ static int curl_h1_stream_loop(const char *url) {
   headers = curl_common_headers(NULL);
   headers = curl_append_signature_headers(headers, "GET", url, NULL, 0u);
   headers = curl_slist_append(headers, "Accept: application/x-ndjson");
+  if (alert_file_metadata_delivery_header("GET", url))
+    headers = curl_slist_append(headers, "X-EDR-Alert-File-Metadata-V1: 1");
   headers = curl_slist_append(headers, "Cache-Control: no-cache");
   http_version = (long)CURL_HTTP_VERSION_1_1;
   curl_apply_common_options_ex(curl, url, headers, 0L, http_version);
@@ -4685,6 +4719,7 @@ static int native_request_ex(const char *method, const char *url, const char *co
   request_spec.bearer_token = s_bearer;
   request_spec.permission_set = "telemetry:write,endpoint:attack_surface_report";
   request_spec.keepalive = http_keepalive_enabled();
+  request_spec.alert_file_metadata = https && alert_file_metadata_delivery_header(method, path);
   http_lock();
   EdrHttpAttemptOutcome outcome =
       edr_http_execute_request_attempts(&request_spec, 2u,

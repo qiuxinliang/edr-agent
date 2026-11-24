@@ -1782,6 +1782,15 @@ static int edr_agent_capability_manifest_json(const EdrAgent *agent,
   const char *signing_runtime = !signing_build ? "unavailable"
                                 : !signing_policy ? "disabled"
                                 : signing_key_configured ? "healthy" : "degraded";
+#ifdef __linux__
+  if (signing_build && signing_policy && signing_key_configured &&
+      http_rt && http_rt->alert_window_transport_ready) {
+    size_t used = strlen(response_command_capability);
+    snprintf(response_command_capability + used, sizeof(response_command_capability) - used,
+        "\"alert_file_metadata_v1\":{\"code_supported\":true,\"build_supported\":true,"
+        "\"policy_enabled\":true,\"runtime_status\":\"idle\"},");
+  }
+#endif
   int window_build = sqlite_build && signing_build;
   int window_policy = agent && edr_command_rtq_readonly_enabled() && signing_policy;
   const char *window_runtime = !window_build ? "unavailable" : !window_policy ? "disabled" :

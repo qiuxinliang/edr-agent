@@ -1,3 +1,7 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 /* §8 响应指令执行器 — HTTPS control 分发；高危操作需 EDR_CMD_ENABLED=1；AVE 见 ave_* */
 
 #ifdef _MSC_VER
@@ -28,6 +32,7 @@
 #include "edr/ave_sdk.h"
 #include "edr/config.h"
 #include "edr/error.h"
+#include "edr/egress_request_policy.h"
 #include "edr/event_batch.h"
 #include "edr/forensic_result_contract.h"
 #include "edr/ingest_http.h"
@@ -1821,6 +1826,10 @@ static void quarantine_failure(const char *cmd_id, const EdrSoarCommandMeta *sm,
   audit_both(cmd_id, detail);
   soar_emit(cmd_id, sm, EdrCmdExecFailed, code, detail);
 }
+
+#ifdef __linux__
+#include "command_file_metadata_linux.inc"
+#endif
 
 static void do_file_stat(const char *cmd_id, const uint8_t *pl, size_t len, const EdrSoarCommandMeta *sm) {
   char path[1024];
@@ -6119,6 +6128,12 @@ static int command_receive_envelope_impl(const char *command_id, const char *com
     return 0;
   }
 
+  if (!strcmp(t, "alert_file_metadata_v1") &&
+      (!signature_policy.required || internal_trusted)) {
+    audit_both(id, "file metadata requires signed remote authorization");
+    return 0;
+  }
+
   int existing_final=edr_command_state_has_final(id,sm);
   if(existing_final) {
     audit_both(id,existing_final>0 ? "duplicate command suppressed before admission; original durable result retained" : "command duplicate check unavailable; receipt deferred");
@@ -6451,6 +6466,11 @@ void edr_command_execute_received_envelope(const char *command_id, const char *c
       }
       do_velo_query(id, payload, payload_len, sm);
       return;
+#ifdef __linux__
+    case EDR_COMMAND_KIND_ALERT_FILE_METADATA_V1:
+      do_alert_file_metadata(id, payload, payload_len, sm);
+      return;
+#endif
     case EDR_COMMAND_KIND_FILE_STAT:
       do_file_stat(id, payload, payload_len, sm);
       return;

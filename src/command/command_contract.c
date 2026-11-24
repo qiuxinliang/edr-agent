@@ -103,6 +103,11 @@ static const CommandFieldRule k_memory_rules[] = {
     RULE("timeout_ms", FIELD_NUMBER, 0, 1, 3600000, 0, 0),
 };
 
+static const CommandFieldRule k_alert_file_metadata_rules[] = {
+    RULE("schema", FIELD_STRING, 1, 0, 0, 64, 0),
+    RULE("path", FIELD_STRING, 1, 0, 0, 1023, 0),
+};
+
 static const CommandFieldRule k_path_rules[] = {
     RULE("path", FIELD_STRING, 1, 0, 0, 4096, 0),
 };
@@ -418,6 +423,8 @@ static void command_rules(EdrCommandKind kind, const CommandFieldRule **rules,
       *rules = k_pmfe_rules; *count = COUNT_OF(k_pmfe_rules); break;
     case EDR_COMMAND_KIND_MEMORY_DUMP:
       *rules = k_memory_rules; *count = COUNT_OF(k_memory_rules); break;
+    case EDR_COMMAND_KIND_ALERT_FILE_METADATA_V1:
+      *rules = k_alert_file_metadata_rules; *count = COUNT_OF(k_alert_file_metadata_rules); break;
     case EDR_COMMAND_KIND_FILE_STAT:
     case EDR_COMMAND_KIND_REMOVE_FILE:
     case EDR_COMMAND_KIND_QUARANTINE_FILE:

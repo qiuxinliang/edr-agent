@@ -944,6 +944,56 @@ static void upgrade_denial_projection_tests(void) {
 
 #include "alert_window_command_result_cases.h"
 
+
+static void alert_file_metadata_receipt_tests(void) {
+  const char *type = "alert_file_metadata_v1";
+  const char *id = "cmd-fixture-alert-file-metadata";
+  const char *request = "{\"schema\":\"edr.alert_file_metadata.request.v1\",\"path\":\"/tmp/verified-source\"}";
+  const char *receipt = "{\"schema\":\"edr.alert_file_metadata.result.v1\","
+      "\"observation\":\"current_path\",\"status\":\"observed\",\"reason\":\"ok\","
+      "\"observed_unix_ms\":1795500000000,\"size_bytes\":3,\"mtime_unix_ms\":1795500000000}";
+  EdrSoarCommandMeta meta = {0};
+  EdrCommandResultAuthorization *auth = &meta.result_authorization;
+  snprintf(auth->command_id, sizeof(auth->command_id), "%s", id);
+  snprintf(auth->command_type, sizeof(auth->command_type), "%s", type);
+  snprintf(auth->tenant_id, sizeof(auth->tenant_id), "tenant");
+  snprintf(auth->endpoint_id, sizeof(auth->endpoint_id), "ep");
+  const int64_t now_ms = (int64_t)time(NULL) * 1000;
+  auth->expires_unix_ms = now_ms + 60000;
+  CHECK(edr_command_result_bind_contract(auth, (const uint8_t *)request, strlen(request), now_ms) == 0);
+  char projected[1024];
+  CHECK(edr_command_result_project_detail(auth, type, 1, 0, receipt, projected, sizeof(projected)) == 0);
+  CHECK(edr_command_result_project_detail(auth, type, 1, 3, receipt, projected, sizeof(projected)) != 0);
+  char mutated[1024];
+  snprintf(mutated, sizeof(mutated), "%.*s,\"path\":\"/tmp/secret\"}", (int)strlen(receipt) - 1, receipt);
+  CHECK(edr_command_result_project_detail(auth, type, 1, 0, mutated, projected, sizeof(projected)) != 0);
+  CHECK(edr_command_state_finish_once(id, type, &meta, "ok", 1, 0, receipt, "", 1) == 0);
+  EdrCommandStateRecord *record = calloc(1, sizeof(*record));
+  CHECK(record);
+  CHECK(edr_command_state_begin(id, type, NULL, NULL, record) == EDR_COMMAND_STATE_BEGIN_DUP_FINAL);
+  int64_t finished = record->result_finished_unix_ms;
+  CHECK(finished >= now_ms);
+  CHECK(edr_command_state_mark_report_retry(record, "route unavailable", now_ms) == 0);
+  CHECK(edr_command_state_begin(id, type, NULL, NULL, record) == EDR_COMMAND_STATE_BEGIN_DUP_FINAL);
+  CHECK(record->result_finished_unix_ms == finished);
+  char *result = edr_command_result_http_json("ep", "test", id, type, record->execution_status,
+      record->exit_code, record->detail, record->result_finished_unix_ms, "", "", "");
+  CHECK(result);
+  char reason[128];
+  CHECK(!allowed("tenant", "ep", result)); /* Generic endpoint must not acknowledge this purpose. */
+  CHECK(edr_egress_request_validate_for_scope("POST", EDR_ALERT_FILE_METADATA_RESULT_SUFFIX, "application/json",
+      result, strlen(result), "tenant", "ep", reason, sizeof(reason)) == 0);
+  CHECK(edr_egress_request_validate_for_scope("POST", EDR_ALERT_FILE_METADATA_RESULT_SUFFIX, "application/json",
+      result, strlen(result), "tenant-other", "ep", reason, sizeof(reason)) != 0);
+  CHECK(edr_egress_request_validate_for_scope("POST", EDR_ALERT_FILE_METADATA_RESULT_SUFFIX, "application/json",
+      result, strlen(result), "tenant", "other-endpoint", reason, sizeof(reason)) != 0);
+  free(result);
+  CHECK(edr_command_state_mark_reported(record) == 0);
+  free(record);
+  const char *invalid = "{\"schema\":\"edr.alert_file_metadata.request.v1\",\"path\":\"/tmp/../tmp/verified-source\"}";
+  CHECK(edr_command_result_bind_contract(auth, (const uint8_t *)invalid, strlen(invalid), now_ms) != 0);
+}
+
 int main(int argc, char **argv) {
   if(argc==2 && !strcmp(argv[1],"--alert-window"))return alert_window_command_results();
   if(argc==4 && !strcmp(argv[1],"--project-recall"))return export_recall_projection(argv[2],argv[3]);
@@ -956,6 +1006,7 @@ int main(int argc, char **argv) {
   char *body=wire("cmd-query","rtq_execute",detail,"");
   CHECK(!allowed("tenant","ep",body));
   edr_egress_set_command_result_validator(edr_command_state_result_authorized);
+  alert_file_metadata_receipt_tests();
   CHECK(!allowed("tenant","ep",body)); /* A plausible ID is not authority. */
   CHECK(edr_command_state_finish("cmd-legacy","rtq_execute",NULL,"ok",1,0,detail,"",0)==0);
   CHECK(!allowed("tenant","ep",body)); /* Legacy/unsigned terminal remains local. */

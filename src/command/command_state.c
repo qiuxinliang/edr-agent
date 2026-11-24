@@ -3179,6 +3179,10 @@ static int command_state_finish(const char *command_id, const char *command_type
       strcpy(det, "\"\"");
     }
   }
+  if (command_type && !strcmp(command_type, "alert_file_metadata_v1")) {
+    finished = task_authority_now_ms();
+    snprintf(finished_field, sizeof(finished_field), "\"result_finished_unix_ms\":%lld,", (long long)finished);
+  }
   char auth[EDR_COMMAND_STATE_AUTH_CAP];
   if (authorization_json(&final_authority, auth, sizeof(auth)) != 0) {state_lock_release(lock);return -1;}
   snprintf(line, sizeof(line),

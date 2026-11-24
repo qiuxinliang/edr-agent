@@ -98,6 +98,12 @@ int edr_http_build_request_headers(const EdrHttpRequestAttemptSpec *spec,
     return -1;
   }
   used = (size_t)n;
+  if (spec->alert_file_metadata) {
+    n = snprintf(out + used, out_cap - used, "X-EDR-Alert-File-Metadata-V1: 1\r\n");
+    if (n <= 0 || (size_t)n >= out_cap - used) return -1;
+    used += (size_t)n;
+  }
+
   if (spec->content_type && spec->content_type[0]) {
     n = snprintf(out + used, out_cap - used, "Content-Type: %s\r\n",
                  spec->content_type);

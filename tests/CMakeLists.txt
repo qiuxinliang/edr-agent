@@ -2202,6 +2202,13 @@ if(WIN32)
 endif()
 edr_apply_test_warnings(test_command_result_egress)
 add_test(NAME command_result_egress COMMAND test_command_result_egress)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(test_alert_file_metadata_linux test_alert_file_metadata_linux.c)
+  target_include_directories(test_alert_file_metadata_linux PRIVATE ${CMAKE_SOURCE_DIR}/include)
+  edr_apply_test_warnings(test_alert_file_metadata_linux)
+  add_test(NAME alert_file_metadata_linux COMMAND test_alert_file_metadata_linux)
+endif()
 add_test(NAME alert_window_private_result_egress COMMAND test_command_result_egress --alert-window)
 
 add_executable(test_command_result_compaction test_command_result_compaction.c
