@@ -3320,8 +3320,7 @@ static int pending_compare_owner(const void *a,const void *b) {
   const CommandPendingOffset *x=a,*y=b;int order=strcmp(x->command_id,y->command_id);
   return order?order:(x->offset<y->offset?-1:x->offset>y->offset);
 }
-int edr_command_state_collect_pending_filtered(EdrCommandStateRecord *out, size_t cap,
-                                               EdrCommandResultSelector selector) {
+int edr_command_state_collect_pending(EdrCommandStateRecord *out, size_t cap) {
   if (!out || !cap) return 0;
   char path[1024];state_default_path(path,sizeof(path));
   EdrCommandStateFileInfo info;
@@ -3374,7 +3373,6 @@ int edr_command_state_collect_pending_filtered(EdrCommandStateRecord *out, size_
        * Releasing a policy hold changes the durable owner or the executable. */
       if(rec->report_policy_held && !strcmp(rec->report_policy_version,EDR_EGRESS_POLICY_VERSION))continue;
       pending_exists=1;
-      if(selector && !selector(rec))continue;
       if(rec->report_next_retry_unix_ms<=0 || rec->report_next_retry_unix_ms<=now_ms)out[n++]=*rec;
     }
   }
@@ -3384,10 +3382,6 @@ int edr_command_state_collect_pending_filtered(EdrCommandStateRecord *out, size_
   if(ok && !n && !pending_exists){s_collect_cache_info=info;s_collect_cache_pending_zero=1;}
   else s_collect_cache_pending_zero=0;
   return (int)n;
-}
-
-int edr_command_state_collect_pending(EdrCommandStateRecord *out, size_t cap) {
-  return edr_command_state_collect_pending_filtered(out, cap, NULL);
 }
 
 static int result_string_equal(const cJSON *result, const char *name, const char *expected) {
