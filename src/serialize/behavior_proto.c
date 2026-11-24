@@ -738,7 +738,11 @@ static size_t encode_behavior_event(edr_v1_BehaviorEvent *msg, uint8_t *out, siz
                                     int outbound, const EdrBehaviorRecord *source) {
   /* Historical BAT1 frames are read directly from storage. This is only
    * the fresh encoder, including new materialization of deferred alerts. */
-  if (msg->has_behavior_alert && !msg->pid) return 0;
+  if (msg->has_behavior_alert && !msg->pid &&
+      (!outbound || !source || !source->is_linux_inotify_object ||
+       (source->type!=EDR_EVENT_FILE_WRITE && source->type!=EDR_EVENT_FILE_CREATE) ||
+       source->ppid || source->process_start_key || source->process_creation_filetime_100ns ||
+       source->required_evidence_fields!=EDR_EVIDENCE_FILE || !source->file_path[0])) return 0;
   if (outbound && !edr_egress_event_project(msg,NULL,0)) return 0;
   if (outbound) {
     /* Complete facts have already replaced bounded previews. Minimize only

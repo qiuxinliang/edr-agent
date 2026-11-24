@@ -2229,6 +2229,9 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
 
   Etw1Fields ef;
   if (slot->size > 0 && etw1_parse(slot->data, slot->size, &ef) == 0) {
+    r->is_linux_inotify_object = slot->is_linux_inotify_object &&
+        (slot->type == EDR_EVENT_FILE_WRITE || slot->type == EDR_EVENT_FILE_CREATE) &&
+        strcmp(ef.prov, "inotify") == 0;
     /* These facts originate in the Linux collector envelope, never in script
      * or command text. Older enter-only producers keep an unknown outcome. */
     if (strcmp(ef.prov, "auditd") == 0 || strcmp(ef.prov, "ebpf") == 0)

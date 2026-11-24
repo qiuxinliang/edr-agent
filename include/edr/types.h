@@ -118,6 +118,8 @@ typedef struct {
    * Keep the original bounded payload and its other facts intact. */
   uint8_t registry_key_incomplete;
   uint8_t registry_value_name_incomplete;
+  /* Collector-owned inotify object observation; never a writer identity. */
+  uint8_t is_linux_inotify_object;
 } EdrEventSlot;
 
 #endif

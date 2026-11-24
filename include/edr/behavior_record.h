@@ -98,6 +98,8 @@ typedef struct {
   /* Internal source provenance. Never serialized: Security EventLog 4688 must
    * not become authoritative process-tree lifecycle evidence. */
   uint8_t is_security_4688;
+  /* In-memory provenance only; not a process or action authority. */
+  uint8_t is_linux_inotify_object;
   uint32_t priority;
 
   /* Linux collector facts, kept separate from command/script text. Missing

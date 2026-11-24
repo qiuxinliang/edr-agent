@@ -49,6 +49,31 @@ static int process_name_is_placeholder(const char *name) {
   return *p == '\0';
 }
 
+/* The P0 rule already matched the monitored object. A real inotify write
+ * can carry that observation even when no writer identity is available. */
+static int is_unattributed_p0_file_alert(const EdrBehaviorRecord *record,
+                                         const AVEBehaviorAlert *alert) {
+  if (!record->is_linux_inotify_object ||
+      (record->type != EDR_EVENT_FILE_WRITE && record->type != EDR_EVENT_FILE_CREATE) ||
+      !record->file_path[0] || record->pid || record->ppid || alert->pid || alert->ppid ||
+      record->process_start_key || record->process_creation_filetime_100ns ||
+      record->process_name[0] || record->exe_path[0] || record->cmdline[0] ||
+      alert->process_name[0] || alert->process_path[0] || alert->cmdline[0]) {
+    return 0;
+  }
+  cJSON *subject = cJSON_ParseWithOpts(alert->user_subject_json, NULL, 1);
+  const cJSON *type = cJSON_GetObjectItemCaseSensitive(subject, "subject_type");
+  const cJSON *enforcement = cJSON_GetObjectItemCaseSensitive(subject, "enforcement");
+  int valid = cJSON_IsString(type) && strcmp(type->valuestring, "edr_dynamic_rule") == 0 &&
+      !cJSON_GetObjectItemCaseSensitive(subject, "captured_process") &&
+      !cJSON_GetObjectItemCaseSensitive(subject, "enforcement_terminal") &&
+      cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(enforcement, "requested")) &&
+      cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(enforcement, "attempted")) &&
+      cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(enforcement, "succeeded"));
+  cJSON_Delete(subject);
+  return valid;
+}
+
 static int enrich_alert_process_snapshot(AVEBehaviorAlert *alert) {
   if (!alert || alert->pid == 0u) return 0;
   EdrAveProcessIdentity capture;
@@ -450,7 +475,8 @@ static EdrBehaviorRecordAlertEmitOutcome emit_combined_outcome(
   AVEBehaviorAlert enriched = *alert;
   /* Deferred sources already own their captured generation. A later cache
    * lookup by PID/time alone cannot fill an exact-generation record safely. */
-  if (!deferred_key && !enrich_alert_process_snapshot(&enriched))
+  if (!deferred_key && !(prepare && is_unattributed_p0_file_alert(record, &enriched)) &&
+      !enrich_alert_process_snapshot(&enriched))
     return EDR_BEHAVIOR_RECORD_ALERT_EMIT_PREPARE_OR_QUEUE_FAILED;
   combined.record = record;
   combined.alert = &enriched;

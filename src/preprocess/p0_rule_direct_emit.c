@@ -3642,11 +3642,20 @@ static int p0_prepare_local_alert_context(void *opaque) {
   return 1;
 }
 
+typedef enum {
+  P0_FROZEN_UNSUPPORTED = -2,
+  P0_FROZEN_POLICY_DENIED = -1,
+  P0_FROZEN_ERROR = 0,
+  P0_FROZEN_READY = 1
+} P0FrozenObjectResult;
+
+/* Only freeze callers receive a negative return for an intentional refusal. */
 static int emit_for_rule(const EdrBehaviorRecord *br, const char *rule_id, int severity, const char *title,
                         const char *mitre_comma, const EdrP0RuleIrBinding *binding,
                         const EdrP0RuleIrMatch *match, const char *known_fp_reason, const char *deferred_key,
                         const char **terminal_reason, int *delivery_gated,
-                        const EdrCommandFacts *command_facts) {
+                        const EdrCommandFacts *command_facts,
+                        uint8_t **frozen_wire,size_t *frozen_length) {
   /* Copy authority from the same retained snapshot before any immutable frame
    * or terminal intent is produced. Full local evidence stays intact. */
   EdrBehaviorRecord authorized;
@@ -3667,7 +3676,7 @@ static int emit_for_rule(const EdrBehaviorRecord *br, const char *rule_id, int s
   /* A gate may close between matching and delivery, including during replay.
    * Return retryable without consuming an owner, dedup slot or action intent. */
   if (delivery_gated) *delivery_gated = 0;
-  if (p0_delivery_gate_reason(br->type)) {
+  if (!frozen_wire && p0_delivery_gate_reason(br->type)) {
     if (delivery_gated) *delivery_gated = 1;
     return 0;
   }
@@ -3708,7 +3717,7 @@ static int emit_for_rule(const EdrBehaviorRecord *br, const char *rule_id, int s
     p0_observe_rule_disposition(br, rule_id, "rejected", "policy_below_alert",
                                 known_fp_reason, 0u);
     if (terminal_reason) *terminal_reason = "policy_below_alert";
-    return 0;
+    return frozen_wire ? P0_FROZEN_POLICY_DENIED : 0;
   }
   if (!binding || !binding->rules_bundle_version[0] ||
       !p0_valid_sha256_hex(binding->artifact_sha256) || binding->snapshot_epoch == 0u) {
@@ -3723,6 +3732,7 @@ static int emit_for_rule(const EdrBehaviorRecord *br, const char *rule_id, int s
   /* Planning has no side effect.  The owner claim and durable intent below
    * must happen before a block policy is allowed to touch the process. */
   edr_policy_enforcement_plan(br, mitre_comma, rule_id, &enforcement);
+  if (frozen_wire && enforcement.requested) return P0_FROZEN_UNSUPPORTED;
   if (match->required_evidence_fields & EDR_EVIDENCE_OPERATION) {
     if (enforcement.requested) {
       enforcement.requested=0;
@@ -3745,41 +3755,43 @@ static int emit_for_rule(const EdrBehaviorRecord *br, const char *rule_id, int s
              "block action withheld: only post-event path snapshot is available");
   }
 
-  p0_state_lock();
-  if (enforcement.requested) {
-    /* Block policy uses an explicitly metered critical lane.  It has no
-     * suppressing token because a decoy ordinary alert must never prevent the
-     * durable intent that owns an irreversible action.  Its owner claim is
-     * the terminal journal's durable unique precreate below: do not consume
-     * a slot from the bounded, ordinary in-memory replay table first. */
-    s_p0_emit_critical_reservations++;
-    p0_state_unlock();
-  } else if (!p0_rate_reserve(br->tenant_id, br->endpoint_id, &rate_reservation)) {
-    p0_state_unlock();
-    if (s_debug_enabled) fprintf(stderr, "[P0 DEBUG] emit blocked: rate limit\n");
-    p0_observe_rule_disposition(br, rule_id, "rejected", "rate_limit",
-                                known_fp_reason, 0u);
-    return 0;
-  } else if (!p0_dedup_reserve(rule_id, br, &dedup_reservation,
-                               &dedup_pending_backpressure, &exact_replay_count,NULL)) {
-    if (!enforcement.requested) {
-      p0_rate_rollback(&rate_reservation);
+  if (!frozen_wire) {
+    p0_state_lock();
+    if (enforcement.requested) {
+      /* Block policy uses an explicitly metered critical lane.  It has no
+       * suppressing token because a decoy ordinary alert must never prevent the
+       * durable intent that owns an irreversible action.  Its owner claim is
+       * the terminal journal's durable unique precreate below: do not consume
+       * a slot from the bounded, ordinary in-memory replay table first. */
+      s_p0_emit_critical_reservations++;
+      p0_state_unlock();
+    } else if (!p0_rate_reserve(br->tenant_id, br->endpoint_id, &rate_reservation)) {
+      p0_state_unlock();
+      if (s_debug_enabled) fprintf(stderr, "[P0 DEBUG] emit blocked: rate limit\n");
+      p0_observe_rule_disposition(br, rule_id, "rejected", "rate_limit",
+                                  known_fp_reason, 0u);
+      return 0;
+    } else if (!p0_dedup_reserve(rule_id, br, &dedup_reservation,
+                                 &dedup_pending_backpressure, &exact_replay_count,NULL)) {
+      if (!enforcement.requested) {
+        p0_rate_rollback(&rate_reservation);
+      }
+      p0_state_unlock();
+      if (dedup_pending_backpressure) {
+        (void)p0_emit_source_only_not_evaluable(br, rule_id,
+                                                 "p0_dedup_pending_backpressure", binding);
+      }
+      if (s_debug_enabled) fprintf(stderr, "[P0 DEBUG] emit blocked: dedup (rule=%s pid=%u)\n", rule_id, br->pid);
+      p0_observe_rule_disposition(
+          br, rule_id, dedup_pending_backpressure ? "source_only" : "rejected",
+          dedup_pending_backpressure ? "p0_dedup_pending_backpressure" : "exact_replay_dedup",
+          known_fp_reason, exact_replay_count);
+      if (terminal_reason && !dedup_pending_backpressure)
+        *terminal_reason = "exact_replay_dedup";
+      return 0;
+    } else {
+      p0_state_unlock();
     }
-    p0_state_unlock();
-    if (dedup_pending_backpressure) {
-      (void)p0_emit_source_only_not_evaluable(br, rule_id,
-                                               "p0_dedup_pending_backpressure", binding);
-    }
-    if (s_debug_enabled) fprintf(stderr, "[P0 DEBUG] emit blocked: dedup (rule=%s pid=%u)\n", rule_id, br->pid);
-    p0_observe_rule_disposition(
-        br, rule_id, dedup_pending_backpressure ? "source_only" : "rejected",
-        dedup_pending_backpressure ? "p0_dedup_pending_backpressure" : "exact_replay_dedup",
-        known_fp_reason, exact_replay_count);
-    if (terminal_reason && !dedup_pending_backpressure)
-      *terminal_reason = "exact_replay_dedup";
-    return 0;
-  } else {
-    p0_state_unlock();
   }
 
   /* The intent must be durable before an irreversible action.  Execute it
@@ -3792,7 +3804,7 @@ static int emit_for_rule(const EdrBehaviorRecord *br, const char *rule_id, int s
   enforcement_prepare.rule_id = rule_id;
   enforcement_prepare.result = &enforcement;
   enforcement_prepare.binding = *binding;
-  if (p0_delivery_gate_reason(br->type)) {
+  if (!frozen_wire && p0_delivery_gate_reason(br->type)) {
     p0_state_lock();
     p0_dedup_rollback(&dedup_reservation);
     p0_rate_rollback(&rate_reservation);
@@ -4172,6 +4184,10 @@ static int emit_for_rule(const EdrBehaviorRecord *br, const char *rule_id, int s
       emitted_metrics.user_subject_full++;
     }
   }
+  if (frozen_wire) {
+    *frozen_wire=edr_behavior_record_alloc_outbound_wire_facts(br,&a,command_facts,frozen_length);
+    return *frozen_wire!=NULL;
+  }
   /* Building the full envelope can be expensive. Recheck immediately before
    * its queue handoff; no-effect refusals leave/recreate the durable owner.
    * A committed action intent instead remains owned by the terminal journal. */
@@ -4256,20 +4272,74 @@ static int emit_for_rule(const EdrBehaviorRecord *br, const char *rule_id, int s
   return 1;
 }
 
+/* Binary payload discriminator cannot be confused with a historical JSON object. */
+#define P0_DEFERRED_V5_TAG "P0D5\r\n\032\n"
+#define P0_DEFERRED_V5_TAG_BYTES 8u
+#define P0_DEFERRED_V5_PREFIX_BYTES (P0_DEFERRED_V5_TAG_BYTES + 128u)
+_Static_assert(P0_DEFERRED_V5_PREFIX_BYTES + 16u + EDR_EGRESS_FRAME_MAX <=
+               EDR_STORAGE_QUEUE_P0_DEFERRED_MAX_PAYLOAD_BYTES,
+               "one deferred object frame must fit the existing payload cap");
+
+static int p0_deferred_object_source(const EdrBehaviorRecord *record) {
+  return record->is_linux_inotify_object &&
+         (record->type==EDR_EVENT_FILE_WRITE || record->type==EDR_EVENT_FILE_CREATE) &&
+         record->parent_pid_state==EDR_PARENT_PID_UNKNOWN && !record->pid && !record->ppid &&
+         !record->process_start_key && !record->process_creation_filetime_100ns;
+}
+
+static P0FrozenObjectResult p0_encode_frozen_object(const EdrBehaviorRecord *record,const EdrP0RuleIrBinding *binding,
+    const EdrP0RuleIrMatch *match,char **output,size_t *length) {
+  uint8_t *wire=NULL;
+  size_t wire_length=0;
+  char digest[65], semantic[65], reason[128]={0};
+  AVEBehaviorAlert alert;
+  if (match->effect!=EDR_P0_EFFECT_SECURITY_ALERT ||
+      match->required_evidence_fields!=EDR_EVIDENCE_FILE || match->operation_evidence[0])
+    return P0_FROZEN_UNSUPPORTED;
+  int frozen=emit_for_rule(record,match->rule_id,match->severity,match->title,match->mitre_csv,
+      binding,match,"",NULL,NULL,NULL,NULL,&wire,&wire_length);
+  if (frozen<=0) return frozen;
+  int valid=wire_length<=EDR_STORAGE_QUEUE_P0_DEFERRED_MAX_PAYLOAD_BYTES-P0_DEFERRED_V5_PREFIX_BYTES &&
+      edr_sha256_hex(wire,wire_length,digest)==0 &&
+      p0_source_semantic_sha256(record,semantic,sizeof(semantic)) &&
+      edr_egress_read_unknown_writer_alert(wire,wire_length,record->tenant_id,record->endpoint_id,
+          &alert,NULL,reason,sizeof(reason));
+  if (valid) {
+    *length=P0_DEFERRED_V5_PREFIX_BYTES+wire_length;
+    *output=malloc(*length);
+    if (*output) {
+      memcpy(*output,P0_DEFERRED_V5_TAG,P0_DEFERRED_V5_TAG_BYTES);
+      memcpy(*output+P0_DEFERRED_V5_TAG_BYTES,digest,64u);
+      memcpy(*output+P0_DEFERRED_V5_TAG_BYTES+64u,semantic,64u);
+      memcpy(*output+P0_DEFERRED_V5_PREFIX_BYTES,wire,wire_length);
+    }
+  }
+  free(wire);
+  if (!valid && !strcmp(reason,"rule_projection_authority_unproven")) return P0_FROZEN_UNSUPPORTED;
+  return valid && *output ? P0_FROZEN_READY : P0_FROZEN_ERROR;
+}
+
 /* A gate withholds authority, not the already matched evidence. Ownership
  * remains in the normal queue database until a healthy-family replay atomically
  * converts this exact snapshot into a wire, or records an explicit terminal
  * disposition. No process or SQLite access is performed under s_p0_state_lock. */
 static int p0_defer_or_already_owned(const EdrBehaviorRecord *br,
-    const EdrP0RuleIrBinding *binding, const char *rule_id, int gate_closed,
+    const EdrP0RuleIrBinding *binding, const EdrP0RuleIrMatch *match, int gate_closed,
     const EdrCommandFacts *facts) {
+  const char *rule_id=match->rule_id;
   char *json = NULL;
   size_t length = 0u;
   char key[65];
   int owned = -1;
   int source_unowned = 0;
-  if (edr_p0_deferred_snapshot_encode_facts(br,binding,rule_id,facts,&json,&length) &&
-      edr_sha256_hex((const uint8_t *)json,length,key)==0) {
+  int snapshot=p0_deferred_object_source(br) ? p0_encode_frozen_object(br,binding,match,&json,&length) :
+      edr_p0_deferred_snapshot_encode_facts(br,binding,rule_id,facts,&json,&length);
+  if (snapshot==P0_FROZEN_UNSUPPORTED) {
+    p0_observe_rule_disposition(br,rule_id,"rejected","unknown_writer_object_rule_unsupported","",0u);
+    return 1;
+  }
+  if (snapshot==P0_FROZEN_POLICY_DENIED) return 1;
+  if (snapshot && edr_sha256_hex((const uint8_t *)json,length,key)==0) {
     owned = gate_closed
         ? (edr_storage_queue_p0_deferred_retain(key,p0_source_only_family_for_event(br->type),
                (const uint8_t *)json,length)==EDR_OK ? 1 : -1)
@@ -4331,14 +4401,6 @@ static void p0_deferred_storage_result(EdrError result, const char *operation) {
     fprintf(stderr,"[P0] deferred recovery degraded: operation=%s error=%d retry_ms=%llu; retained owner unchanged\n",
         operation,(int)result,(unsigned long long)delay_ms);
 }
-
-/* Binary payload discriminator cannot be confused with a historical JSON object. */
-#define P0_DEFERRED_V5_TAG "P0D5\r\n\032\n"
-#define P0_DEFERRED_V5_TAG_BYTES 8u
-#define P0_DEFERRED_V5_PREFIX_BYTES (P0_DEFERRED_V5_TAG_BYTES + 128u)
-_Static_assert(P0_DEFERRED_V5_PREFIX_BYTES + 16u + EDR_EGRESS_FRAME_MAX <=
-               EDR_STORAGE_QUEUE_P0_DEFERRED_MAX_PAYLOAD_BYTES,
-               "one deferred object frame must fit the existing payload cap");
 
 typedef struct {
   EdrEventType event_type;
@@ -4540,7 +4602,7 @@ int edr_p0_rule_poll_deferred_match(void) {
     if (edr_p0_rule_ir_evaluation_get_match(&evaluation,i,&match) && !strcmp(match.rule_id,rule_id)) {
       found=1;
       emitted=emit_for_rule(record,rule_id,match.severity,match.title,match.mitre_csv,
-          &evaluation.binding,&match,"",key,&terminal,NULL,&facts);
+          &evaluation.binding,&match,"",key,&terminal,NULL,&facts,NULL,NULL);
       if (emitted) {
         const char *name = record->process_name;
         if (!name[0] && record->type == EDR_EVENT_SCRIPT_POWERSHELL) name = "powershell.exe";
@@ -4787,7 +4849,7 @@ int edr_p0_rule_try_emit_with_command_facts_status(
           continue;
         }
         gate_closed = gate_closed || p0_delivery_gate_reason(br->type) != NULL;
-        if (p0_defer_or_already_owned(br,&evaluation.binding,rid,gate_closed,
+        if (p0_defer_or_already_owned(br,&evaluation.binding,&match,gate_closed,
                                       provided_facts)) continue;
         const char *known_fp_reason = "";
         if (!p0_should_suppress_known_false_positive(
@@ -4802,7 +4864,7 @@ int edr_p0_rule_try_emit_with_command_facts_status(
         int rule_emitted = emit_for_rule(br, rid, match.severity,
                           match.title[0] ? match.title : rid,
                           match.mitre_csv, &evaluation.binding,
-                          &match, known_fp_reason, NULL, NULL, &delivery_gated, provided_facts);
+                          &match, known_fp_reason, NULL, NULL, &delivery_gated, provided_facts, NULL, NULL);
         if (rule_emitted) {
           emitted_count++;
           edr_adaptive_collection_raise(match.severity, rid, br->pid, br->ppid,
@@ -4811,7 +4873,7 @@ int edr_p0_rule_try_emit_with_command_facts_status(
         } else if (delivery_gated) {
           /* A late gate closure must not lose a record which did not own a
            * durable snapshot when matching started. */
-          (void)p0_defer_or_already_owned(br,&evaluation.binding,rid,1,
+          (void)p0_defer_or_already_owned(br,&evaluation.binding,&match,1,
                                           provided_facts);
         }
       }

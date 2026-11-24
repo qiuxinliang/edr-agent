@@ -514,6 +514,7 @@ static void push_inotify_event(uint32_t mask, const char *fullpath) {
   }
   slot.consumed = false;
   slot.priority = 1;
+  slot.is_linux_inotify_object = 1u;
   /* inotify reports the watched object, never its writer. Escape record
    * separators even when a filename contains a newline followed by "pid=". */
   memcpy(slot.data, "ETW1\nprov=inotify\n", sizeof("ETW1\nprov=inotify\n"));
