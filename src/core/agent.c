@@ -2049,7 +2049,9 @@ EdrError edr_agent_run(EdrAgent *agent, const EdrShutdownObserver *shutdown_obse
         uint64_t now_ns = edr_monotonic_ns();
         edr_agent_queue_attack_surface("agent_start", now_ns);
         agent->asurf_enrolled_posted = 1;
+#ifndef __linux__
         fprintf(stderr, "[attack_surface] startup snapshot queued\n");
+#endif
       } else if (agent->cfg.attack_surface.enabled) {
         fprintf(stderr, "[attack_surface] startup pending: endpoint_id is not valid yet\n");
       } else {
