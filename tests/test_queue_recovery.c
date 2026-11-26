@@ -52,7 +52,9 @@ static void test_path(char *out,size_t cap,const char *name,int suffix) {
   assert(n>0 && n<sizeof(directory));
   int used=snprintf(out,cap,"%sedr-%s-%ld-%d.db",directory,name,(long)TEST_PID,suffix);
 #else
-  int used=snprintf(out,cap,"/private/tmp/edr-%s-%ld-%d.db",name,(long)TEST_PID,suffix);
+  const char *directory=getenv("TMPDIR");
+  if(!directory || !directory[0])directory="/tmp";
+  int used=snprintf(out,cap,"%s/edr-%s-%ld-%d.db",directory,name,(long)TEST_PID,suffix);
 #endif
   assert(used>0 && (size_t)used<cap);
 }

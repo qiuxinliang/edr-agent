@@ -561,6 +561,15 @@ static int read_full_file(const char *path, char **out, size_t *out_len) {
     s_purpose_read_temporary = errno != ENOENT;
     return 0;
   }
+#if !defined(_WIN32)
+  struct stat st;
+  /* Seeking on a directory can return a position unrelated to its size. */
+  if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode)) {
+    s_purpose_read_temporary = 1;
+    fclose(f);
+    return 0;
+  }
+#endif
   if (fseek(f, 0, SEEK_END) != 0) {
     s_purpose_read_temporary=1;
     fclose(f);

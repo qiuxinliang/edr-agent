@@ -20,13 +20,15 @@ static int create_fixture(void) {
   DWORD size = GetTempPathA(sizeof(directory), directory);
   if (!size || size >= sizeof(directory) ||
       !GetTempFileNameA(directory, "p0x", 0u, s_path)) return 0;
-  return _putenv_s("EDR_P0_IR_PATH", s_path) == 0;
+  return _putenv_s("EDR_P0_IR_PATH", s_path) == 0 &&
+         _putenv_s("EDR_P0_PURPOSE_ARCHIVE_BASE", s_path) == 0;
 #else
   snprintf(s_path, sizeof(s_path), "/tmp/edr-p0-exclusions-XXXXXX");
   int fd = mkstemp(s_path);
   if (fd < 0) return 0;
   close(fd);
-  return setenv("EDR_P0_IR_PATH", s_path, 1) == 0;
+  return setenv("EDR_P0_IR_PATH", s_path, 1) == 0 &&
+         setenv("EDR_P0_PURPOSE_ARCHIVE_BASE", s_path, 1) == 0;
 #endif
 }
 

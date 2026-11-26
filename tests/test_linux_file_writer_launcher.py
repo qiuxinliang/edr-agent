@@ -10,6 +10,8 @@ import tempfile
 import time
 import unittest
 
+PYTHON_SHEBANG = "#!" + sys.executable + "\n"
+
 
 # Simulate a bpftrace buffer whose four-byte header shares the configured limit.
 HEX_PROBE = r'''
@@ -31,7 +33,7 @@ class WriterLauncherTest(unittest.TestCase):
             (root / "bin").mkdir()
             (root / "program").write_text("fixture")
             core = root / "bin/bpftrace"
-            core.write_text("#!/usr/bin/python3\nimport sys,fcntl,os,time,json\n" + HEX_PROBE + """
+            core.write_text(PYTHON_SHEBANG + "import sys,fcntl,os,time,json\n" + HEX_PROBE + """
 if '--help' in sys.argv: print('-d STAGE');sys.exit(0)
 time.sleep(.3)
 print(json.dumps({'core_nonblocking':bool(fcntl.fcntl(1,fcntl.F_GETFL)&os.O_NONBLOCK)}),flush=True)
@@ -84,7 +86,7 @@ time.sleep(20)
                 with self.subTest(modern=modern, code=code), tempfile.TemporaryDirectory() as directory:
                     root = Path(directory)
                     fake = root / "bpftrace"
-                    fake.write_text("#!/usr/bin/python3\nimport sys,os\n"
+                    fake.write_text(PYTHON_SHEBANG + "import sys,os\n"
                         + HEX_PROBE
                         + "if '--help' in sys.argv: print(" + repr('--emit-elf FILE -d STAGE' if modern else '--emit-elf FILE -d debug') + ");sys.exit(0)\n"
                         + "expected='--emit-elf'\n"
@@ -105,7 +107,7 @@ time.sleep(20)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             fake = root / "bpftrace"
-            fake.write_text("#!/usr/bin/python3\nprint((b'AZ' * 30).hex(' '), end='')\n")
+            fake.write_text(PYTHON_SHEBANG + "print((b'AZ' * 30).hex(' '), end='')\n")
             fake.chmod(0o755)
             env = dict(os.environ, PATH=str(root) + ":" + os.environ['PATH'], EDR_EBPF_PROGRAM=str(fake))
             result = subprocess.run(['bash', str(launcher), '--check'], env=env, capture_output=True, timeout=10)
@@ -174,8 +176,7 @@ time.sleep(20)
         self.assertTrue(any(row.get("cause") == "helper_missing" for row in rows))
 
     def test_failed_helper_keeps_core_and_separate_output_description(self):
-        rows = self.run_case("""#!/usr/bin/python3
-import fcntl,os,json
+        rows = self.run_case(PYTHON_SHEBANG + """import fcntl,os,json
 fcntl.fcntl(1,fcntl.F_SETFL,fcntl.fcntl(1,fcntl.F_GETFL)|os.O_NONBLOCK)
 print(json.dumps({'writer_nonblocking':True}),flush=True)
 raise SystemExit(77)
