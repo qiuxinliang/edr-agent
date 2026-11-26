@@ -119,6 +119,9 @@ $env:EDR_RTR_SHELL_ALLOWLIST="whoami,hostname,ipconfig,tasklist,netstat,dir,powe
 Linux 新建任务必须绑定对应架构的受管 Release，再经配置注入、校验和有期限的
 下载流程生成 `.run`；已有 Agent 应走已验证的升级路径，不能用全新安装器覆盖。
 双架构基础包准备和签名要求见 [Linux 构建说明](SANDBOX_LINUX_BUILD.md#管理台正式-release-bundle)。
+该入口复用 Python 注册器的 `--managed-linux-bootstrap` 模式，需要 Python 3、
+OpenSSL 和 unzip。终端本地生成私钥，严格校验 HTTPS、签发身份和证书后写入
+配置，保留租户通信/验签设置并使用 Linux 数据目录。注册请求不自动重发。
 独立注册脚本仍为本目录的 `scripts/edr_agent_install.{py,ps1,sh}`。
 
 ## Release 一键安装（GitHub Actions `edr-agent-client-release`）
