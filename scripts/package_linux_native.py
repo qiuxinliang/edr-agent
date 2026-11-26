@@ -6,7 +6,8 @@ import tempfile
 import zipfile
 
 
-def package(build: Path, arch: str, copyright_file: Path) -> Path:
+def native_members(build: Path, copyright_file: Path) -> dict[str, Path]:
+    """The asset contract shared by native ZIP and managed-release producers."""
     root = Path(__file__).resolve().parents[1]
     assets = root / "install" / "linux"
     members = {
@@ -23,14 +24,22 @@ def package(build: Path, arch: str, copyright_file: Path) -> Path:
         members[name] = assets / name
     for name in ("linux_isolate_host.sh", "linux_isolate_iptables.sh"):
         members[name] = root / "scripts" / name
+    return members
 
-    machine = {"amd64": 62, "arm64": 183}[arch]
-    for name, expected in (("edr_agent", machine), ("edr_linux_file_write", machine),
-                           ("collector/forensic_collector_builtin", machine), ("edr-linux-file-write.bpf.o", 247)):
+
+def validate_elf(header: bytes, name: str, arch: str) -> None:
+    machine = 247 if name == "edr-linux-file-write.bpf.o" else {"amd64": 62, "arm64": 183}[arch]
+    if header[:6] != b"\x7fELF\x02\x01" or int.from_bytes(header[18:20], "little") != machine:
+        raise ValueError(f"{name} is not the expected {arch} ELF or BPF object")
+
+
+def package(build: Path, arch: str, copyright_file: Path) -> Path:
+    members = native_members(build, copyright_file)
+
+    for name in ("edr_agent", "edr_linux_file_write", "collector/forensic_collector_builtin",
+                 "edr-linux-file-write.bpf.o"):
         with members[name].open("rb") as binary:
-            header = binary.read(20)
-        if header[:6] != b"\x7fELF\x02\x01" or int.from_bytes(header[18:20], "little") != expected:
-            raise ValueError(f"{name} is not the expected {arch} ELF or BPF object")
+            validate_elf(binary.read(20), name, arch)
 
     archive = build / f"edr-agent-linux-{arch}.zip"
     with tempfile.TemporaryDirectory(dir=build) as staging:

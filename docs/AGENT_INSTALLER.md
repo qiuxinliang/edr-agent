@@ -115,7 +115,11 @@ $env:EDR_RTR_SHELL_ALLOWLIST="whoami,hostname,ipconfig,tasklist,netstat,dir,powe
 
 ## 与平台「安装包构建」接口的关系
 
-`POST /admin/tenants/:id/installers` 当前可能返回占位脚本；**权威安装逻辑**以本目录 **`scripts/edr_agent_install.{py,ps1,sh}`** 为准，发布时可随 Windows **`FDSensor.exe`** 或 Linux **`edr_agent`** 二进制一并打包。
+`POST /admin/tenants/:id/installers` 根据明确选定并验证的 Release 和基础包生成租户安装器。
+Linux 新建任务必须绑定对应架构的受管 Release，再经配置注入、校验和有期限的
+下载流程生成 `.run`；已有 Agent 应走已验证的升级路径，不能用全新安装器覆盖。
+双架构基础包准备和签名要求见 [Linux 构建说明](SANDBOX_LINUX_BUILD.md#管理台正式-release-bundle)。
+独立注册脚本仍为本目录的 `scripts/edr_agent_install.{py,ps1,sh}`。
 
 ## Release 一键安装（GitHub Actions `edr-agent-client-release`）
 

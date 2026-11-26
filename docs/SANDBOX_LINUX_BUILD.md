@@ -16,6 +16,46 @@ export EDR_PCRE2_VCPKG_ROOT=/path/to/clean-pinned-vcpkg
 - 随包提供 Ubuntu 22.04 的运行库清单。参见[安装包运行条件](../install/linux/RUNTIME_REQUIREMENTS.md)。
 - **说明**：`EDR_WITH_GRPC` 已废弃；脚本会忽略旧环境变量并固定 `-DEDR_WITH_GRPC=OFF`，避免触发 CMake 的废弃选项硬错误。
 
+## 管理台正式 Release Bundle
+
+两个架构分别在对应 Linux 环境中编译，使用不同的空构建目录。显式提供
+`VCPKG_DOWNLOADS` 时，各架构的 `tools` 缓存也必须分开；其中的 CMake、Ninja
+不能跨架构复用。不要把同一 ELF 改名作为另一架构的制品。
+
+对每个已完成的原生 ZIP 执行（ARM64 对应改为 `arm64`）：
+
+```bash
+python3 scripts/prepare_linux_managed_release.py \
+  /absolute/build/edr-agent-linux-amd64.zip amd64 /absolute/release/amd64 \
+  --source /absolute/source-snapshot
+```
+
+`--source` 指向实际构建的源码快照。版本取自其 `CMakeLists.txt`，这是发布者对
+构建来源的声明，不是在服务端执行 ELF 探测版本。输出目录必须尚不存在。
+每个目录包含 `edr_agent`、该架构带版本号的 ZIP 和 `manifest.json`。
+生产者检查完整资产集合、ELF 架构、文件类型、执行权限和大小边界，保留原文件
+字节及权限，并从同一源码示例添加 `0600` 的 `agent.toml`，供平台注入配置；
+不会把已有租户配置打进可复用基础包。
+
+在管理台配置管理的 Agent 正式版本入口选择 Linux 和对应架构，提交该目录的
+原始 `edr_agent`、`manifest.json` 和 Headless ZIP。沿用预检、上传原始制品、
+验证启用、ZIP 绑定 Release 的流程。租户安装页须明确选择该版本，再生成含租户
+注册信息的 `.run`，不再从未受管的“最新 ZIP”隐式选包。
+
+清单绑定原始 ELF 的 SHA-256/大小及完整 ZIP 字节的 SHA-256；平台在租户注入前
+重验原包。版本、架构、Release/包修订、有效期、下载次数和撤销沿用现有流程。
+`installer_required` 表示安装器类别，不代表支持 Linux OTA。
+
+默认输出明确标记为 **unsigned integrity**，只允许现有签名策略本身为 optional
+的环境接收；它不是发布者签名。要求 CMS 的环境须走既有可信签名流程，先生成
+声明 `cms-detached-sha256`、`signed` 和真实签名者身份的最终清单，再对其原始
+字节签名；不能直接给 `format=none` 的清单附加签名或修改服务端策略。
+
+新的受管 `.run` 用于全新安装。已有 Agent、原生安装布局、遗留数据或相关链接
+会在修改前被拒绝；应使用该来源版本已验证的过渡升级和回退流程，不能直接覆盖。
+独立原生 ZIP 的安装入口保持原有用途。Ubuntu 构建或安装通过不代表麒麟、统信
+已认证，仍须按目标发行版、CPU、系统库、内核和采集模式分别验收。
+
 ## 环境变量（可选）
 
 | 变量 | 说明 |
