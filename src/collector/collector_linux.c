@@ -28,6 +28,7 @@
 #include <sys/inotify.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/timerfd.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
@@ -45,6 +46,12 @@
 #include "edr/pmfe.h"
 #include "edr/sensor_interest.h"
 #include "edr/types.h"
+#include "linux_audit_process.h"
+
+/* Linux 3.10 supports this UAPI flag, but glibc 2.17 omits it. */
+#ifndef TFD_TIMER_CANCEL_ON_SET
+#define TFD_TIMER_CANCEL_ON_SET (1 << 1)
+#endif
 
 #define MAX_WATCHES 32
 #define INOTIFY_READ_BUF 16384
@@ -71,6 +78,8 @@ static int s_nl_sock = -1;
 static pthread_t s_audit_thread;
 static int s_audit_thread_valid;
 static FILE *s_audit_fp;
+static int s_audit_clock_fd = -1;
+static uint64_t s_audit_clock_since_ns;
 static char s_audit_path[PATH_MAX];
 static int open_sensor_source(const char *path, int allow_fifo, int *is_fifo);
 static pthread_t s_ebpf_thread;
@@ -612,6 +621,30 @@ static int audit_event_details(auparse_state_t *au, const LinuxAuditSyscallMap *
   return openat && !got_path ? -1 : 1;
 }
 
+/* Audit uses wall-clock timestamps. Never bind an old audit record to the
+ * current PID after a discontinuous clock adjustment. The poller owns this
+ * nonblocking timer; unsupported kernels still retain ordinary audit facts. */
+static int arm_audit_clock_guard(void) {
+  struct timespec now;
+  if (s_audit_clock_fd < 0 || clock_gettime(CLOCK_REALTIME, &now) != 0) return 0;
+  struct itimerspec deadline = {0};
+  deadline.it_value.tv_sec = now.tv_sec + 86400;
+  if (timerfd_settime(s_audit_clock_fd, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET,
+                     &deadline, NULL) != 0) return 0;
+  s_audit_clock_since_ns = edr_realtime_ns();
+  return s_audit_clock_since_ns != 0;
+}
+
+static int audit_clock_covers(uint64_t timestamp) {
+  if (s_audit_clock_fd < 0 || !s_audit_clock_since_ns) return 0;
+  uint64_t expired;
+  if (read(s_audit_clock_fd, &expired, sizeof(expired)) < 0 && errno == EAGAIN)
+    return timestamp >= s_audit_clock_since_ns;
+  /* Expiry, ECANCELED, and any other error invalidate this observation. */
+  if (!arm_audit_clock_guard()) s_audit_clock_since_ns = 0;
+  return 0;
+}
+
 static void push_audit_event(const char *line, auparse_state_t *event) {
   if (!s_bus || !line || !line[0]) {
     return;
@@ -669,6 +702,26 @@ static void push_audit_event(const char *line, auparse_state_t *event) {
     if (details <= 0) {
       if (details == 0) s_health.collector_dropped++;
       return;
+    }
+  }
+  if (event && m->event_type == EDR_EVENT_PROCESS_CREATE &&
+      pid > 0 && (unsigned long)pid <= UINT32_MAX) {
+    char success[8];
+    copy_between_quotes(line, "success=", success, sizeof(success));
+    long ppid = audit_long_field(line, "ppid=", 0);
+    uint32_t parent = ppid > 0 && (unsigned long)ppid <= UINT32_MAX ? (uint32_t)ppid : 0u;
+    char parent_image[PATH_MAX];
+    if (!strcmp(success, "yes") && audit_clock_covers(slot.timestamp_ns) &&
+        edr_linux_audit_live_context((uint32_t)pid, parent, exe, slot.timestamp_ns,
+            s_boot_epoch_s, &slot.linux_child_start_ns, &slot.linux_parent_start_ns,
+            parent_image, sizeof(parent_image)) && audit_clock_covers(slot.timestamp_ns)) {
+      slot.linux_boot_epoch_s = s_boot_epoch_s;
+      if (slot.linux_parent_start_ns) {
+        size_t room = sizeof(slot.data) - strlen((const char *)slot.data);
+        if (room < sizeof("parent_img=\n") + strlen(parent_image) ||
+            !audit_append_field((char *)slot.data, sizeof(slot.data), "parent_img", parent_image))
+          slot.linux_parent_start_ns = 0;
+      }
     }
   }
   slot.size = (uint32_t)strlen((char *)slot.data);
@@ -973,6 +1026,14 @@ static int audit_refresh_source(auparse_state_t *au) {
 
 static void *audit_thread_main(void *arg) {
   auparse_state_t *au = arg;
+  if (env_truthy("EDR_LINUX_AUDIT_PROCFS_IDENTITY")) {
+    s_audit_clock_fd = timerfd_create(CLOCK_REALTIME, TFD_NONBLOCK | TFD_CLOEXEC);
+    if (!arm_audit_clock_guard()) {
+      if (s_audit_clock_fd >= 0) close(s_audit_clock_fd);
+      s_audit_clock_fd = -1;
+      fprintf(stderr, "[collector_linux] audit process identity clock guard unavailable\n");
+    }
+  }
   char data[8192];
   while (!s_stop) {
     size_t n = fread(data, 1u, sizeof(data), s_audit_fp);
@@ -998,6 +1059,9 @@ static void *audit_thread_main(void *arg) {
   }
   if (auparse_flush_feed(au) != 0) s_health.collector_dropped++;
   auparse_destroy(au);
+  if (s_audit_clock_fd >= 0) close(s_audit_clock_fd);
+  s_audit_clock_fd = -1;
+  s_audit_clock_since_ns = 0;
   s_health.auditd_running = 0;
   s_health.security_audit_visible = 0;
   return NULL;
@@ -1247,6 +1311,7 @@ EdrError edr_collector_start(EdrEventBus *bus, const EdrConfig *cfg) {
   if (ae && ae[0]) {
     audit_on = (ae[0] == '1') ? 1 : 0;
   }
+  s_boot_epoch_s = linux_boot_epoch();
   if (audit_on) {
     snprintf(s_audit_path, sizeof(s_audit_path), "%s",
              cfg->collection.auditd_log_path[0] ? cfg->collection.auditd_log_path : "/var/log/audit/audit.log");
@@ -1292,7 +1357,6 @@ EdrError edr_collector_start(EdrEventBus *bus, const EdrConfig *cfg) {
   const char *ebpf_trace = getenv("EDR_LINUX_EBPF_TRACE_PIPE");
   int ebpf_trace_on = cfg->collection.ebpf_enabled && !(ebpf_trace && ebpf_trace[0] == '0');
   if (ebpf_trace_on) {
-    s_boot_epoch_s = linux_boot_epoch();
     if (pthread_create(&s_ebpf_thread, NULL, ebpf_trace_thread_main, NULL) != 0) {
       snprintf(s_health.ebpf_last_error, sizeof(s_health.ebpf_last_error), "trace_pipe_thread_failed");
     } else {

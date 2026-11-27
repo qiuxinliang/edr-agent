@@ -96,8 +96,9 @@ typedef struct {
   uint64_t process_token_snapshot_creation_filetime_100ns;
   uint32_t process_token_snapshot_pid;
 #ifdef __linux__
-  /* One sched_process_exec observation of both group leaders, carried outside
-   * the text payload. start_boottime is nanoseconds since this kernel boot. */
+  /* Collector-attested Linux lifetimes, carried outside the text payload.
+   * eBPF uses task start_boottime; auditd uses validated live /proc start
+   * ticks converted to nanoseconds since this boot. */
   uint64_t linux_child_start_ns, linux_parent_start_ns, linux_boot_epoch_s;
   uint16_t linux_process_chain_depth;
   uint8_t linux_process_chain_depth_complete;

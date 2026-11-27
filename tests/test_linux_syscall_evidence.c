@@ -315,6 +315,42 @@ static void audit_exec_observation(unsigned serial) {
   auparse_destroy(au);
 }
 
+/* Compare the same source fact before and after collector-owned identity
+ * evidence arrives. A PPID and parent pathname alone never prove a tuple. */
+static void check_audit_process_identity_projection(void) {
+  static EdrBehaviorRecord record;
+  EdrEventSlot slot = {0};
+  slot.type = EDR_EVENT_PROCESS_CREATE;
+  const uint64_t boot = UINT64_C(1700000000);
+  slot.timestamp_ns = (boot + 6u) * UINT64_C(1000000000);
+  (void)snprintf((char *)slot.data, sizeof(slot.data),
+                 "ETW1\nprov=auditd\nsensor=auditd\nsyscall_name=execve\n"
+                 "pid=642\nppid=641\nimg=/usr/bin/child\nparent_img=/usr/bin/parent\n");
+  slot.size = (uint32_t)strlen((char *)slot.data);
+  edr_behavior_from_slot(&slot, &record);
+  assert(record.pid == 642u && record.ppid == 641u);
+  assert(record.process_start_key == 0u && !edr_behavior_parent_context_bound(&record));
+
+  slot.linux_boot_epoch_s = boot;
+  slot.linux_child_start_ns = UINT64_C(5000000000);
+  slot.linux_parent_start_ns = UINT64_C(2000000000);
+  edr_behavior_from_slot(&slot, &record);
+  assert(record.process_start_key == slot.linux_child_start_ns);
+  assert(record.process_creation_filetime_100ns == (boot + UINT64_C(11644473605)) * UINT64_C(10000000));
+  assert(!strcmp(record.image_path_canonical, "/usr/bin/child"));
+  assert(!strcmp(record.process_generation_source, "linux_procfs_start_ticks"));
+  assert(edr_behavior_parent_context_bound(&record));
+  assert(!strcmp(record.parent_name, "parent"));
+  assert(!strcmp(record.parent_resolution_status, "RESOLVED"));
+
+  slot.linux_parent_start_ns = slot.linux_child_start_ns + 1u;
+  edr_behavior_from_slot(&slot, &record);
+  assert(record.process_start_key && !edr_behavior_parent_context_bound(&record));
+  slot.linux_child_start_ns = UINT64_C(7000000000);
+  edr_behavior_from_slot(&slot, &record);
+  assert(!record.process_start_key && !edr_behavior_parent_context_bound(&record));
+}
+
 static void check_independent_exec_sources(void) {
   const char *trace = "edr syscall=execve success=yes pid=171 ppid=170 start_ns=2500000 parent_start_ns=10000 exe_hex=\"2f73696d2f6e6d617000\" argv_len=5 argv_hex=\"6e6d617000\"";
   EdrCollectorHealth saved = s_health;
@@ -529,6 +565,7 @@ int main(void) {
   assert(!object.process_name[0] && !object.exe_path[0]);
   assert(!strcmp(object.file_path, "/var/www/html/coverage.php"));
   check_independent_exec_sources();
+  check_audit_process_identity_projection();
   check_linux_chain();
   test_exec_depth();
   puts("linux_syscall_evidence ok");

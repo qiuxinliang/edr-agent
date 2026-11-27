@@ -1333,6 +1333,7 @@ add_test(NAME detection_sensor_bridge COMMAND test_detection_sensor_bridge WORKI
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EDR_WITH_LINUX_COLLECTOR)
   add_executable(test_linux_syscall_evidence
     ${CMAKE_CURRENT_SOURCE_DIR}/test_linux_syscall_evidence.c
+    ${CMAKE_SOURCE_DIR}/src/collector/linux_audit_process.c
     ${CMAKE_SOURCE_DIR}/src/preprocess/behavior_record.c
     ${CMAKE_SOURCE_DIR}/src/preprocess/behavior_from_slot.c
     ${CMAKE_SOURCE_DIR}/src/preprocess/detection_decision.c
@@ -2210,6 +2211,12 @@ add_test(NAME command_result_egress COMMAND test_command_result_egress)
 add_test(NAME command_result_fair_batch COMMAND test_command_result_egress --fair-result-batch)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(test_linux_audit_process test_linux_audit_process.c
+    ${CMAKE_SOURCE_DIR}/src/collector/linux_audit_process.c)
+  target_include_directories(test_linux_audit_process PRIVATE ${CMAKE_SOURCE_DIR}/src/collector)
+  edr_apply_test_warnings(test_linux_audit_process)
+  add_test(NAME linux_audit_process_identity COMMAND test_linux_audit_process)
+
   add_executable(test_alert_file_metadata_linux test_alert_file_metadata_linux.c)
   target_include_directories(test_alert_file_metadata_linux PRIVATE ${CMAKE_SOURCE_DIR}/include)
   edr_apply_test_warnings(test_alert_file_metadata_linux)

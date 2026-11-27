@@ -2621,6 +2621,35 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
     /* This identifies only the observed executable basename, not a resolved path. */
     snprintf(r->image_path_resolution_source,sizeof(r->image_path_resolution_source),"linux_task_exe_basename");
   }
+  if (slot->type == EDR_EVENT_PROCESS_CREATE && r->pid &&
+      !strcmp(r->syscall_sensor, "auditd") && slot->linux_child_start_ns &&
+      slot->linux_boot_epoch_s &&
+      slot->linux_boot_epoch_s <= slot->timestamp_ns / UINT64_C(1000000000) &&
+      slot->linux_child_start_ns <= slot->timestamp_ns -
+          slot->linux_boot_epoch_s * UINT64_C(1000000000)) {
+    uint64_t epoch = (slot->linux_boot_epoch_s + UINT64_C(11644473600)) * UINT64_C(10000000);
+    r->process_start_key = slot->linux_child_start_ns;
+    r->process_creation_filetime_100ns = epoch + slot->linux_child_start_ns / 100u;
+    snprintf(r->process_generation_source, sizeof(r->process_generation_source), "linux_procfs_start_ticks");
+    if (r->exe_path[0] && !edr_behavior_source_field_truncated(r, "source.exe_path")) {
+      (void)copy_record_source_text(r, r->image_path_canonical,
+                                    sizeof(r->image_path_canonical), r->exe_path, "image_path_canonical");
+      snprintf(r->image_path_namespace, sizeof(r->image_path_namespace), "posix");
+      snprintf(r->image_path_resolution_status, sizeof(r->image_path_resolution_status), "RESOLVED");
+      snprintf(r->image_path_resolution_source, sizeof(r->image_path_resolution_source), "linux_audit_procfs_exe");
+    }
+    if (r->evidence_revision == 0u) r->evidence_revision = 1u;
+    if (edr_behavior_parent_pid_usable(r) && r->pid != r->ppid && r->parent_path[0] &&
+        slot->linux_parent_start_ns && slot->linux_parent_start_ns < slot->linux_child_start_ns) {
+      r->parent_process_start_key = slot->linux_parent_start_ns;
+      r->parent_process_creation_filetime_100ns = epoch + slot->linux_parent_start_ns / 100u;
+      edr_behavior_format_time_ns((int64_t)(slot->linux_boot_epoch_s * UINT64_C(1000000000) +
+          slot->linux_parent_start_ns), r->parent_creation_time, sizeof(r->parent_creation_time));
+      snprintf(r->parent_resolution_status, sizeof(r->parent_resolution_status), "RESOLVED");
+      snprintf(r->parent_resolution_source, sizeof(r->parent_resolution_source), "live_parent_generation");
+      edr_behavior_bind_parent_context(r);
+    }
+  }
   if (slot->type == EDR_EVENT_PROCESS_CREATE && !strcmp(r->syscall_sensor, "ebpf") &&
       r->pid && edr_behavior_parent_pid_usable(r) && r->pid != r->ppid &&
       slot->linux_parent_start_ns && slot->linux_parent_start_ns <= slot->linux_child_start_ns &&
