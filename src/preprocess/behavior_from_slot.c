@@ -2640,7 +2640,7 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
     }
     if (r->evidence_revision == 0u) r->evidence_revision = 1u;
     if (edr_behavior_parent_pid_usable(r) && r->pid != r->ppid && r->parent_path[0] &&
-        slot->linux_parent_start_ns && slot->linux_parent_start_ns < slot->linux_child_start_ns) {
+        slot->linux_parent_start_ns && slot->linux_parent_start_ns <= slot->linux_child_start_ns) {
       r->parent_process_start_key = slot->linux_parent_start_ns;
       r->parent_process_creation_filetime_100ns = epoch + slot->linux_parent_start_ns / 100u;
       edr_behavior_format_time_ns((int64_t)(slot->linux_boot_epoch_s * UINT64_C(1000000000) +

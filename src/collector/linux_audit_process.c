@@ -142,8 +142,10 @@ int edr_linux_audit_live_context(uint32_t pid, uint32_t parent_pid, const char *
   int match = read_stat_at(child, pid, &first) && read_exe_at(child, image, sizeof(image)) &&
       !strcmp(image, audit_exe) && read_stat_at(child, pid, &last) && same_stat(&first, &last) &&
       edr_linux_audit_birth_in_event(first.start_ticks, (unsigned)hz, upper, event_ns, child_ns);
+  /* Fork can fall in the parent's USER_HZ tick. The kernel PPID and
+   * the stable /proc observations identify the distinct parent task. */
   if (match && parent >= 0 && first.parent_pid == parent_pid &&
-      read_stat_at(parent, parent_pid, &pfirst) && pfirst.start_ticks < first.start_ticks &&
+      read_stat_at(parent, parent_pid, &pfirst) && pfirst.start_ticks <= first.start_ticks &&
       read_exe_at(parent, parent_image, sizeof(parent_image)) &&
       read_stat_at(child, pid, &last) && same_stat(&first, &last) &&
       read_exe_at(child, last_image, sizeof(last_image)) && !strcmp(image, last_image) &&

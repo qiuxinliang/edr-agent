@@ -343,6 +343,12 @@ static void check_audit_process_identity_projection(void) {
   assert(!strcmp(record.parent_name, "parent"));
   assert(!strcmp(record.parent_resolution_status, "RESOLVED"));
 
+  slot.linux_parent_start_ns = slot.linux_child_start_ns;
+  edr_behavior_from_slot(&slot, &record);
+  assert(edr_behavior_parent_context_bound(&record));
+  assert(record.parent_process_start_key == record.process_start_key);
+  assert(!strcmp(record.parent_name, "parent"));
+
   slot.linux_parent_start_ns = slot.linux_child_start_ns + 1u;
   edr_behavior_from_slot(&slot, &record);
   assert(record.process_start_key && !edr_behavior_parent_context_bound(&record));
