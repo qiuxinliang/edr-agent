@@ -100,6 +100,8 @@ typedef struct {
   uint8_t is_security_4688;
   /* In-memory provenance only; not a process or action authority. */
   uint8_t is_linux_inotify_object;
+  uint8_t linux_audit_truncate;
+  uint8_t linux_canary_truncate;
   uint32_t priority;
 
   /* Linux collector facts, kept separate from command/script text. Missing

@@ -3,6 +3,7 @@
 #include "../src/collector/collector_linux.c"
 #include "edr/behavior_from_slot.h"
 #include "edr/detection_decision.h"
+#include "edr/policy_v2.h"
 #include "cJSON.h"
 
 #include <assert.h>
@@ -342,6 +343,52 @@ static void check_audit_file_operation(unsigned serial, const char *syscall,
   assert(record.type == expected && record.pid == 641u && !strcmp(record.file_path, path));
 }
 
+static void check_audit_canary_decision(void) {
+  static EdrBehaviorRecord record;
+  static EdrConfig config;
+  EdrDetectionDecision decision;
+  const char *fixture =
+      "item=0 name=\"/tmp/fixture.txt\" inode=669 dev=fd:03 mode=0100600 objtype=NORMAL";
+  const char *other_case =
+      "item=0 name=\"/tmp/FIXTURE.txt\" inode=670 dev=fd:03 mode=0100600 objtype=NORMAL";
+  const char *fifo =
+      "item=0 name=\"/tmp/fixture.txt\" inode=671 dev=fd:03 mode=010600 objtype=NORMAL";
+
+  assert(setenv("EDR_RANSOM_CANARY_PATH", "/tmp/fixture.txt", 1) == 0);
+  config.policy_v2.ransomware_honey = 1;
+  config.policy_v2.impact_mode = EDR_POLICY_MODE_ALERT;
+  edr_policy_v2_configure(&config);
+  check_audit_file_operation(310, "arch=c000003e syscall=2 success=yes exit=0 a1=201",
+      fixture, EDR_EVENT_FILE_WRITE, "/tmp/fixture.txt");
+  edr_behavior_from_slot(&captured, &record);
+  edr_behavior_enrich_file_activity(&record);
+  edr_detection_decision_evaluate(&record, &decision);
+  assert(record.linux_canary_truncate && !strcmp(decision.selection_action, "emit_alert"));
+  assert(strstr(record.detection_context, "\"schema\":\"linux_canary_truncate_v1\""));
+  assert(strstr(record.detection_context, "\"confirmation_basis\":\"canary_mutation\""));
+
+  config.policy_v2.impact_mode = EDR_POLICY_MODE_OBSERVE;
+  edr_policy_v2_configure(&config);
+  edr_detection_decision_evaluate(&record, &decision);
+  assert(!strstr(record.detection_context, "linux_canary_truncate_v1"));
+
+  config.policy_v2.impact_mode = EDR_POLICY_MODE_ALERT;
+  edr_policy_v2_configure(&config);
+  check_audit_file_operation(311, "arch=c000003e syscall=257 success=yes exit=3 a2=201",
+      other_case, EDR_EVENT_FILE_WRITE, "/tmp/FIXTURE.txt");
+  edr_behavior_from_slot(&captured, &record);
+  edr_behavior_enrich_file_activity(&record);
+  edr_detection_decision_evaluate(&record, &decision);
+  assert(record.linux_audit_truncate && !record.linux_canary_truncate);
+  assert(!strstr(record.detection_context, "linux_canary_truncate_v1"));
+  check_audit_file_operation(312, "arch=c000003e syscall=2 success=yes exit=3 a1=201",
+      fifo, EDR_EVENT_FILE_WRITE, "/tmp/fixture.txt");
+  edr_behavior_from_slot(&captured, &record);
+  edr_behavior_enrich_file_activity(&record);
+  assert(!record.linux_audit_truncate && !record.linux_canary_truncate);
+  unsetenv("EDR_RANSOM_CANARY_PATH");
+}
+
 static void check_legacy_audit_file_records(void) {
   const char *object_created =
       "item=0 name=\"/tmp/fixture.txt\" inode=669 dev=fd:03 mode=0100600 objtype=CREATE";
@@ -627,6 +674,7 @@ int main(void) {
   assert(!strcmp(object.file_path, "/var/www/html/coverage.php"));
   check_independent_exec_sources();
   check_legacy_audit_file_records();
+  check_audit_canary_decision();
   check_audit_process_identity_projection();
   check_linux_chain();
   test_exec_depth();

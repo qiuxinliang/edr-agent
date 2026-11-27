@@ -325,6 +325,18 @@ static const JsonField linux_syscall_engine[]={E("schema",64,"generic_engine_evi
 static const JsonField standalone_linux_context[]={E("rule_id",64,"agent_decision_v1"),
   E("event_type",32,"driver_load|process_inject"),O("process",standalone_actor_fields),
   O("engine_evidence",linux_syscall_engine),END};
+static const JsonField linux_canary_syscall[]={E("name",8,"open|openat"),
+  E("sensor",8,"auditd"),B("success"),S("result",12),END};
+static const JsonField linux_canary_engine[]={E("schema",64,"linux_canary_truncate_v1"),
+  S("source_event_id",64),D("source_time_ns"),S("endpoint_id",64),S("tenant_id",64),
+  O("linux_syscall",linux_canary_syscall),END};
+static const JsonField linux_canary_file[]={S("path",EDR_BR_STR_LONG-1u),END};
+static const JsonField linux_canary_control[]={E("phase",8,"p0"),E("kind",32,"CANARY_MUTATION"),
+  U("severity"),B("canary"),U("evidence_version"),
+  E("confirmation_basis",32,"canary_mutation"),END};
+static const JsonField standalone_linux_canary_context[]={E("rule_id",64,"agent_decision_v1"),
+  O("process",standalone_actor_fields),O("file",linux_canary_file),O("ransom_control",linux_canary_control),
+  O("engine_evidence",linux_canary_engine),END};
 static const JsonField standalone_pmfe_context[]={E("rule_id",64,"agent_decision_v1"),
   O("process",standalone_actor_fields),O("engine_evidence",pmfe_fields),END};
 static const JsonField standalone_shellcode_context[]={E("rule_id",64,"agent_decision_v1"),
@@ -458,10 +470,36 @@ static int linux_syscall_observed(const edr_v1_BehaviorEvent *ev,const cJSON *ct
   return edr_linux_syscall_reportable((EdrEventType)ev->type,string(call,"name"),(int64_t)n,
                                       ev->pid,target ? (uint32_t)target->valuedouble : 0);
 }
+/* Heuristic ransom markers and ordinary file frames do not authorize this
+ * projection. Existing process-action identity checks remain authoritative. */
+static int linux_canary_truncate_observed(const edr_v1_BehaviorEvent *ev,const cJSON *ctx) {
+  const cJSON *engine=cJSON_GetObjectItemCaseSensitive(ctx,"engine_evidence");
+  const cJSON *call=cJSON_GetObjectItemCaseSensitive(engine,"linux_syscall");
+  const cJSON *control=cJSON_GetObjectItemCaseSensitive(ctx,"ransom_control");
+  const char *path=string(cJSON_GetObjectItemCaseSensitive(ctx,"file"),"path");
+  const char *result=string(call,"result");
+  uint64_t time_ns=0,result_fd=0;
+  return ev->type==EDR_EVENT_FILE_WRITE && path[0]=='/' && path[1] &&
+    strpbrk(path,"\r\n")==NULL &&
+    equal_uint(cJSON_GetObjectItemCaseSensitive(ctx,"process"),"pid",ev->pid) &&
+    same(engine,"schema","linux_canary_truncate_v1") &&
+    same(engine,"source_event_id",ev->event_id) &&
+    same(engine,"endpoint_id",ev->endpoint_id) && same(engine,"tenant_id",ev->tenant_id) &&
+    positive_decimal(string(engine,"source_time_ns"),&time_ns) && time_ns==(uint64_t)ev->event_time_ns &&
+    same(call,"sensor","auditd") && (same(call,"name","open") || same(call,"name","openat")) &&
+    cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(call,"success")) &&
+    (!strcmp(result,"0") || positive_decimal(result,&result_fd)) && result_fd<=INT_MAX &&
+    same(control,"phase","p0") && same(control,"kind","CANARY_MUTATION") &&
+    equal_uint(control,"severity",4u) && equal_uint(control,"evidence_version",3u) &&
+    same(control,"confirmation_basis","canary_mutation") &&
+    cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(control,"canary"));
+}
+
 static const JsonField *standalone_fields(const edr_v1_BehaviorEvent *ev,const cJSON *ctx) {
   const cJSON *engine=cJSON_GetObjectItemCaseSensitive(ctx,"engine_evidence");
   if (!same(ctx,"rule_id","agent_decision_v1")) return NULL;
   if (linux_syscall_observed(ev,ctx)) return standalone_linux_context;
+  if (linux_canary_truncate_observed(ev,ctx)) return standalone_linux_canary_context;
   if (ev->type==EDR_EVENT_PMFE_SCAN_RESULT && same(engine,"schema","pmfe_result_v1"))
     return standalone_pmfe_context;
   if (ev->type==EDR_EVENT_PROTOCOL_SHELLCODE && same(engine,"schema","shellcode_result_v1"))
@@ -555,7 +593,7 @@ static int standalone_engine(const edr_v1_BehaviorEvent *ev, const cJSON *ctx,
   const cJSON *engine=cJSON_GetObjectItemCaseSensitive(ctx,"engine_evidence");
   if (!same(ctx,"rule_id","agent_decision_v1") || !equal_uint(process,"pid",ev->pid) ||
       !ev->event_id[0] || !ev->endpoint_id[0] || !ev->tenant_id[0] || ev->event_time_ns<=0) return 0;
-  if (linux_syscall_observed(ev,ctx)) return 1;
+  if (linux_syscall_observed(ev,ctx) || linux_canary_truncate_observed(ev,ctx)) return 1;
   if (ev->type == EDR_EVENT_PMFE_SCAN_RESULT && same(engine,"schema","pmfe_result_v1") &&
       same(engine,"detector","pmfe")) {
     const char *status=string(engine,"status"), *verdict=string(engine,"verdict");
@@ -1094,7 +1132,8 @@ static int event_fields_valid(const edr_v1_BehaviorEvent *ev,cJSON *ctx,int *res
   const cJSON *engine=cJSON_GetObjectItemCaseSensitive(ctx,"engine_evidence");
   if (!(ev->type==EDR_EVENT_PMFE_SCAN_RESULT && !pmfe_independent_positive(engine)) &&
       !projected_evidence_valid(ev,0,resource_unavailable)) return 0;
-  if (fields==standalone_linux_context && (ev->which_detail || ev->cmdline[0])) return 0;
+  if ((fields==standalone_linux_context || fields==standalone_linux_canary_context) &&
+      (ev->which_detail || ev->cmdline[0])) return 0;
   if (ev->which_detail==edr_v1_BehaviorEvent_script_tag ||
       ev->which_detail==edr_v1_BehaviorEvent_dns_tag ||
       (ev->type==EDR_EVENT_PMFE_SCAN_RESULT && (ev->cmdline[0] ||
@@ -1197,7 +1236,7 @@ int edr_egress_event_project(edr_v1_BehaviorEvent *ev,char *reason,size_t cap) {
       else ev->ave_result_json[0]=0; /* Redundant generic score/context stays local. */
     } else if (ctx_text) {
       strcpy(ev->ave_result_json,ctx_text);
-      if (fields==standalone_linux_context) {
+      if (fields==standalone_linux_context || fields==standalone_linux_canary_context) {
         ev->which_detail=0; memset(&ev->detail,0,sizeof(ev->detail)); ev->cmdline[0]=0;
       }
       if (ev->which_detail==edr_v1_BehaviorEvent_script_tag ||

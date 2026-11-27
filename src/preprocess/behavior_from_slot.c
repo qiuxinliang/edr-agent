@@ -276,7 +276,7 @@ static int ransom_ci_equal(const char *a, const char *b) {
   return *a == '\0' && *b == '\0';
 }
 
-static int token_list_has_exact_ci_ascii(const char *list, const char *value) {
+static int token_list_has_exact(const char *list, const char *value, int case_sensitive) {
   if (!list || !list[0] || !value || !value[0]) {
     return 0;
   }
@@ -290,6 +290,7 @@ static int token_list_has_exact_ci_ascii(const char *list, const char *value) {
     while (*p && *p != ',' && *p != ';' && *p != '\n' && *p != '\r' && n + 1u < sizeof(tok)) {
       tok[n++] = *p++;
     }
+    int complete = !*p || *p == ',' || *p == ';' || *p == '\n' || *p == '\r';
     while (*p && *p != ',' && *p != ';' && *p != '\n' && *p != '\r') {
       p++;
     }
@@ -297,16 +298,17 @@ static int token_list_has_exact_ci_ascii(const char *list, const char *value) {
       n--;
     }
     tok[n] = '\0';
-    if (tok[0] && ransom_ci_equal(tok, value)) {
+    if (tok[0] && (case_sensitive ? complete && strcmp(tok, value) == 0 : ransom_ci_equal(tok, value))) {
       return 1;
     }
   }
   return 0;
 }
 
-static int policy_exact_value_match(const char *env_inline, const char *env_file, const char *value) {
+static int policy_exact_value_match(const char *env_inline, const char *env_file,
+                                    const char *value, int case_sensitive) {
   const char *list = getenv(env_inline);
-  if (list && list[0] && token_list_has_exact_ci_ascii(list, value)) {
+  if (list && list[0] && token_list_has_exact(list, value, case_sensitive)) {
     return 1;
   }
   const char *file = getenv(env_file);
@@ -315,9 +317,11 @@ static int policy_exact_value_match(const char *env_inline, const char *env_file
     if (f) {
       char buf[8192];
       size_t n = fread(buf, 1u, sizeof(buf) - 1u, f);
+      int complete = feof(f) || fgetc(f) == EOF;
+      int usable = !case_sensitive || (complete && !ferror(f) && !memchr(buf, '\0', n));
       fclose(f);
       buf[n] = '\0';
-      if (token_list_has_exact_ci_ascii(buf, value)) {
+      if (usable && token_list_has_exact(buf, value, case_sensitive)) {
         return 1;
       }
     }
@@ -334,7 +338,7 @@ static int ransom_process_identity_match(const char *list, const EdrBehaviorReco
   const char *ids[] = {r->process_name, r->exe_path, basename_c(r->process_name), basename_c(r->exe_path),
                        basename_c(first_cmd), r->exe_hash};
   for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
-    if (ids[i][0] && token_list_has_exact_ci_ascii(list, ids[i])) {
+    if (ids[i][0] && token_list_has_exact(list, ids[i], 0)) {
       return 1;
     }
   }
@@ -833,8 +837,15 @@ static int is_ransom_canary_path(const char *path) {
     return 0;
   }
   /* Canary 必须由每台设备下发唯一完整路径；未配置时关闭确定性判定。 */
-  return policy_exact_value_match("EDR_RANSOM_CANARY_PATH", "EDR_RANSOM_CANARY_PATH_FILE", path) ||
-         policy_exact_value_match("EDR_RANSOM_CANARY_TOKENS", "EDR_RANSOM_CANARY_TOKENS_FILE", path);
+#ifdef __linux__
+  const int case_sensitive = 1;
+#else
+  const int case_sensitive = 0;
+#endif
+  return policy_exact_value_match("EDR_RANSOM_CANARY_PATH", "EDR_RANSOM_CANARY_PATH_FILE", path,
+                                  case_sensitive) ||
+         policy_exact_value_match("EDR_RANSOM_CANARY_TOKENS", "EDR_RANSOM_CANARY_TOKENS_FILE", path,
+                                  case_sensitive);
 }
 
 static int ransom_signature_trusted(const EdrBehaviorRecord *r) {
@@ -853,13 +864,13 @@ static int ransom_signer_allowlisted(const EdrBehaviorRecord *r) {
     return 0;
   }
   int signer_ok = policy_exact_value_match("EDR_RANSOM_SIGNER_ALLOWLIST",
-                                           "EDR_RANSOM_SIGNER_ALLOWLIST_FILE", signer);
+                                           "EDR_RANSOM_SIGNER_ALLOWLIST_FILE", signer, 0);
   if (!signer_ok) {
     return 0;
   }
   const char *path = r->exe_path[0] ? r->exe_path : r->process_name;
   int path_ok = policy_exact_value_match("EDR_RANSOM_SIGNED_PATH_ALLOWLIST",
-                                         "EDR_RANSOM_SIGNED_PATH_ALLOWLIST_FILE", path);
+                                         "EDR_RANSOM_SIGNED_PATH_ALLOWLIST_FILE", path, 0);
   if (!path_ok) {
     return 0;
   }
@@ -1044,6 +1055,8 @@ void edr_behavior_enrich_file_activity(EdrBehaviorRecord *r) {
       (is_ransom_canary_path(r->file_path) ||
        (r->type == EDR_EVENT_FILE_RENAME && is_ransom_canary_path(r->file_old_path)));
   if (canary) {
+    r->linux_canary_truncate = r->linux_audit_truncate && r->pid && r->file_path[0] == '/' &&
+        !edr_behavior_source_field_truncated(r, "source.file_path");
     append_record_kv(r, "ransom_canary=1 ransomware_kind=DETERMINISTIC_ENCRYPTION ransomware_severity=4");
   }
   if (!mass_write_enabled && !canary) {
@@ -2250,6 +2263,11 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
         r->syscall_success = 0u;
       }
     }
+    r->linux_audit_truncate = slot->linux_audit_truncate && slot->type == EDR_EVENT_FILE_WRITE &&
+        strcmp(r->syscall_sensor, "auditd") == 0 &&
+        (strcmp(r->syscall_name, "open") == 0 || strcmp(r->syscall_name, "openat") == 0) &&
+        r->syscall_result_known && r->syscall_result >= 0 &&
+        r->syscall_success_known && r->syscall_success;
     r->kernel_file_write = slot->type == EDR_EVENT_FILE_WRITE &&
                            strcmp(ef.prov, "kfile") == 0;
     r->kernel_file_activity = is_file_activity_event(slot->type) &&

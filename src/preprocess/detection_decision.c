@@ -1597,6 +1597,9 @@ static void build_detection_context_full(EdrBehaviorRecord *r, const EdrDetectio
                                          const EdrDetectionTrigger *t, char *context,
                                          size_t context_capacity, int complete_record_text) {
   context[0] = '\0';
+  int linux_canary_alert = r->linux_canary_truncate &&
+      strcmp(d->selection_action, "emit_alert") == 0 &&
+      edr_policy_v2_mode_for_category("impact") >= EDR_POLICY_MODE_ALERT;
   char evidence_detector[48];
   char evidence_rule[96];
   char evidence_score[32];
@@ -1980,7 +1983,9 @@ static void build_detection_context_full(EdrBehaviorRecord *r, const EdrDetectio
            ransom_canary ? "p0" : (ransom_chain.score >= chain_p0_score ? "p0" :
            (ransom_chain.score >= chain_candidate_score ? "candidate" :
             (ransom_note ? "single_note_observed" : "baseline"))));
-  if (ransomware_kind_buf[0]) {
+  if (linux_canary_alert) {
+    json_str(context, context_capacity, "CANARY_MUTATION", 64u);
+  } else if (ransomware_kind_buf[0]) {
     json_str(context, context_capacity, ransomware_kind_buf, 64u);
   } else if (ransom_canary) {
     json_str(context, context_capacity, "DETERMINISTIC_ENCRYPTION", 64u);
@@ -1996,7 +2001,7 @@ static void build_detection_context_full(EdrBehaviorRecord *r, const EdrDetectio
            ",\"severity\":%ld,\"canary\":%s,\"allowlisted\":%s,\"counter_suppressed\":%s,"
            "\"file_rate_per_min\":%.0f,\"ext_count\":%ld,\"dir_count\":%ld,"
            "\"extension_changed\":%s,\"old_ext\":",
-           ransomware_severity_buf[0] ? strtol(ransomware_severity_buf, NULL, 10) :
+           linux_canary_alert ? 4L : ransomware_severity_buf[0] ? strtol(ransomware_severity_buf, NULL, 10) :
            (ransom_canary || ransom_chain.score >= chain_p0_score ? 4L :
             (ransom_burst || ransom_chain.score >= chain_candidate_score ? 3L : 0L)),
            ransom_canary ? "true" : "false",
@@ -2013,14 +2018,14 @@ static void build_detection_context_full(EdrBehaviorRecord *r, const EdrDetectio
            ",\"evidence_version\":%ld,\"file_event_count\":%ld,\"unique_file_count\":%ld,"
            "\"sampled_file_count\":%ld,\"content_changed_file_count\":%ld,"
            "\"tracking_saturated\":%s,\"content_entropy_deferred\":%s,\"confirmation_basis\":",
-           evidence_version_buf[0] ? strtol(evidence_version_buf, NULL, 10) : 0L,
+           linux_canary_alert ? 3L : evidence_version_buf[0] ? strtol(evidence_version_buf, NULL, 10) : 0L,
            file_event_count_buf[0] ? strtol(file_event_count_buf, NULL, 10) : 0L,
            unique_file_count_buf[0] ? strtol(unique_file_count_buf, NULL, 10) : 0L,
            sampled_file_count_buf[0] ? strtol(sampled_file_count_buf, NULL, 10) : 0L,
            content_changed_file_count_buf[0] ? strtol(content_changed_file_count_buf, NULL, 10) : 0L,
            has_ci(r->script_snippet, "ransom_tracking_saturated=1") ? "true" : "false",
            has_ci(r->script_snippet, "content_entropy_deferred=1") ? "true" : "false");
-  json_str(context, context_capacity, confirmation_basis_buf, 32u);
+  json_str(context, context_capacity, linux_canary_alert ? "canary_mutation" : confirmation_basis_buf, 32u);
   if (content_sample_regions_buf[0]) {
     json_cat(context, context_capacity, ",\"content_sample_regions\":%ld,\"content_sample_file_bytes\":",
              strtol(content_sample_regions_buf, NULL, 10));
@@ -2199,6 +2204,16 @@ static void build_detection_context_full(EdrBehaviorRecord *r, const EdrDetectio
     json_cat(context, context_capacity, "},\"evidence\":{\"pmfe_snapshot\":");
     json_record_str(context, context_capacity, r->pmfe_snapshot, 360u, complete_record_text);
     json_cat(context, context_capacity, "},");
+  } else if (linux_canary_alert) {
+    json_cat(context, context_capacity,
+             "\"schema\":\"linux_canary_truncate_v1\",\"source_time_ns\":\"%lld\",\"source_event_id\":",
+             (long long)r->event_time_ns);
+    json_str(context, context_capacity, r->event_id, sizeof(r->event_id) - 1u);
+    json_cat(context, context_capacity, ",\"endpoint_id\":");
+    json_str(context, context_capacity, r->endpoint_id, sizeof(r->endpoint_id) - 1u);
+    json_cat(context, context_capacity, ",\"tenant_id\":");
+    json_str(context, context_capacity, r->tenant_id, sizeof(r->tenant_id) - 1u);
+    json_cat(context, context_capacity, ",");
   } else {
     json_cat(context, context_capacity, "\"schema\":\"generic_engine_evidence_v1\",");
   }

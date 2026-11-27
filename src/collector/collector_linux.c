@@ -621,6 +621,15 @@ static int audit_event_details(auparse_state_t *au, const LinuxAuditSyscallMap *
       else if (flags_field && (flags & O_TRUNC)) slot->type = EDR_EVENT_FILE_WRITE;
       else if (flags_field && (flags & O_ACCMODE) != O_RDONLY && (flags & O_ACCMODE) != O_RDWR) return -1;
       if (!audit_append_field(payload, cap, "file", path)) return 0;
+      /* The line-oriented envelope rewrites CR/LF. Such a path cannot
+       * establish an exact configured canary match. */
+      if (flags_field && !created && (flags & O_TRUNC) && !strpbrk(path, "\r\n")) {
+        const char *mode = audit_record_value(au, "mode") ? auparse_get_field_str(au) : NULL;
+        char *end;
+        unsigned long bits = mode ? strtoul(mode, &end, 8) : 0;
+        slot->linux_audit_truncate = mode && end != mode && !*end &&
+            bits <= 0177777UL && S_ISREG(bits);
+      }
       got_path = 1;
     }
   } while (auparse_next_record(au) > 0);

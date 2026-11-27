@@ -57,6 +57,44 @@ static void make_alert(AVEBehaviorAlert *a, const EdrBehaviorRecord *r) {
     "\"context\":{\"pid\":42,\"event_type\":%d,\"source_event_id\":\"synthetic-source\","
     "\"endpoint_id\":\"synthetic-endpoint\",\"tenant_id\":\"synthetic-tenant\"}}",1,(int)r->type);
 }
+static void check_canary_egress(EdrBehaviorRecord *r, uint8_t *frame, char *reason, size_t reason_cap) {
+  make_record(r);
+  r->type=EDR_EVENT_FILE_WRITE;
+  r->syscall_success_known=r->syscall_success=r->syscall_result_known=1;
+  strcpy(r->syscall_name,"openat");
+  strcpy(r->syscall_sensor,"auditd");
+  strcpy(r->file_path,"/tmp/edr-owned-canary");
+  strcpy(r->script_snippet,"ransom_canary=1 confirmation_basis=canary_mutation ransomware_severity=4");
+  EdrDetectionDecision decision;
+  edr_detection_decision_evaluate(r,&decision);
+  size_t n=edr_behavior_record_encode_protobuf(r,frame,EDR_EGRESS_FRAME_MAX);
+  assert(n && !edr_egress_frame_validate(frame,n,reason,reason_cap));
+
+  r->linux_canary_truncate=1;
+  edr_detection_decision_evaluate(r,&decision);
+  assert(!strcmp(decision.selection_action,"emit_alert"));
+  n=edr_behavior_record_encode_protobuf(r,frame,EDR_EGRESS_FRAME_MAX);
+  assert(n && edr_egress_frame_validate(frame,n,reason,reason_cap));
+  edr_v1_BehaviorEvent *event=decode_frame(frame,n);
+  assert(!event->has_behavior_alert && !event->which_detail && !event->cmdline[0]);
+  assert(event->pid==r->pid && strstr(event->ave_result_json,r->file_path));
+  assert(strstr(event->ave_result_json,"\"evidence_version\":3"));
+  assert(!strstr(event->ave_result_json,"synthetic.exe"));
+
+  event->type=EDR_EVENT_FILE_CREATE;
+  n=immutable_encode(event,frame);
+  assert(!edr_egress_frame_validate(frame,n,reason,reason_cap));
+  event->type=EDR_EVENT_FILE_WRITE;
+  event->event_time_ns++;
+  n=immutable_encode(event,frame);
+  assert(!edr_egress_frame_validate(frame,n,reason,reason_cap));
+  event->event_time_ns--;
+  event->pid++;
+  n=immutable_encode(event,frame);
+  assert(!edr_egress_frame_validate(frame,n,reason,reason_cap));
+  free(event);
+}
+
 static void matrix(void) {
   EdrBehaviorRecord *r=calloc(1,sizeof(*r)); AVEBehaviorAlert a;
   uint8_t *frame=malloc(EDR_EGRESS_FRAME_MAX), *body=malloc(EDR_EGRESS_BATCH_MAX);
@@ -204,6 +242,7 @@ static void matrix(void) {
     n=edr_behavior_record_encode_protobuf(r,frame,EDR_EGRESS_FRAME_MAX);
     assert((edr_egress_frame_validate(frame,n,reason,sizeof(reason))!=0)==calls[i].eligible);
   }
+  check_canary_egress(r,frame,reason,sizeof(reason));
   /* No embedded alert is required when a typed local engine verdict contains
    * positive findings. A follow-up ID alone is insufficient. */
   make_record(r); r->type=EDR_EVENT_PMFE_SCAN_RESULT;
