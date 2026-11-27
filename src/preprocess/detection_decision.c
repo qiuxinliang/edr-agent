@@ -1597,7 +1597,7 @@ static void build_detection_context_full(EdrBehaviorRecord *r, const EdrDetectio
                                          const EdrDetectionTrigger *t, char *context,
                                          size_t context_capacity, int complete_record_text) {
   context[0] = '\0';
-  int linux_canary_alert = r->linux_canary_truncate &&
+  int linux_canary_alert = r->linux_canary_mutation &&
       strcmp(d->selection_action, "emit_alert") == 0 &&
       edr_policy_v2_mode_for_category("impact") >= EDR_POLICY_MODE_ALERT;
   char evidence_detector[48];
@@ -1903,7 +1903,8 @@ static void build_detection_context_full(EdrBehaviorRecord *r, const EdrDetectio
            ",\"parent_pid\":%u,\"parent_name\":", r->ppid);
   json_record_str(context, context_capacity, r->parent_name, 96u, complete_record_text);
   json_cat(context, context_capacity, "},\"file\":{\"path\":");
-  json_record_str(context, context_capacity, r->file_path[0] ? r->file_path : r->exe_path,
+  json_record_str(context, context_capacity, r->linux_canary_old_path ? r->file_old_path :
+                  (r->file_path[0] ? r->file_path : r->exe_path),
                   220u, complete_record_text);
   if (r->file_old_path[0]) {
     json_cat(context, context_capacity, ",\"old_path\":");
@@ -2205,14 +2206,27 @@ static void build_detection_context_full(EdrBehaviorRecord *r, const EdrDetectio
     json_record_str(context, context_capacity, r->pmfe_snapshot, 360u, complete_record_text);
     json_cat(context, context_capacity, "},");
   } else if (linux_canary_alert) {
+    int display_parent = edr_behavior_parent_context_bound(r) && r->parent_name[0] &&
+        strlen(r->parent_name) <= 128u && !strpbrk(r->parent_name, "/\r\n") &&
+        json_utf8_valid(r->parent_name) &&
+        !edr_behavior_source_field_truncated(r, "source.parent_name") &&
+        !strcmp(r->parent_resolution_status, "RESOLVED") &&
+        !strcmp(r->parent_resolution_source, "live_parent_generation") &&
+        !strcmp(r->process_generation_source, "linux_procfs_start_ticks");
     json_cat(context, context_capacity,
-             "\"schema\":\"linux_canary_truncate_v1\",\"source_time_ns\":\"%lld\",\"source_event_id\":",
+             "\"schema\":\"linux_canary_mutation_v1\",\"source_time_ns\":\"%lld\",\"source_event_id\":",
              (long long)r->event_time_ns);
     json_str(context, context_capacity, r->event_id, sizeof(r->event_id) - 1u);
     json_cat(context, context_capacity, ",\"endpoint_id\":");
     json_str(context, context_capacity, r->endpoint_id, sizeof(r->endpoint_id) - 1u);
     json_cat(context, context_capacity, ",\"tenant_id\":");
     json_str(context, context_capacity, r->tenant_id, sizeof(r->tenant_id) - 1u);
+    if (display_parent) {
+      json_cat(context, context_capacity, ",\"parent\":{\"pid\":%u,\"start_key\":\"%llu\",\"name\":",
+               r->ppid, (unsigned long long)r->parent_process_start_key);
+      json_str(context, context_capacity, r->parent_name, 128u);
+      json_cat(context, context_capacity, "}");
+    }
     json_cat(context, context_capacity, ",");
   } else {
     json_cat(context, context_capacity, "\"schema\":\"generic_engine_evidence_v1\",");
@@ -2397,8 +2411,10 @@ static void build_detection_context(EdrBehaviorRecord *r, const EdrDetectionDeci
   PROJECT("process", "path", r->exe_path, "process.path", "source.exe_path");
   PROJECT("process", "cmdline", r->cmdline, "process.cmdline", "source.cmdline");
   PROJECT("process", "parent_name", r->parent_name, "process.parent_name", "source.parent_name");
-  PROJECT("file", "path", r->file_path[0] ? r->file_path : r->exe_path, "file.path",
-          r->file_path[0] ? "source.file_path" : "source.exe_path");
+  PROJECT("file", "path", r->linux_canary_old_path ? r->file_old_path :
+          (r->file_path[0] ? r->file_path : r->exe_path), "file.path",
+          r->linux_canary_old_path ? "source.file_old_path" :
+          (r->file_path[0] ? "source.file_path" : "source.exe_path"));
   PROJECT("file", "old_path", r->file_old_path, "file.old_path", "source.file_old_path");
   PROJECT("file", "sha256", r->exe_hash, "file.sha256", "source.exe_hash");
   PROJECT("network", "remote_url", r->dns_query, "network.remote_url", "source.dns_query");

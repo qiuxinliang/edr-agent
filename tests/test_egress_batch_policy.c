@@ -70,7 +70,7 @@ static void check_canary_egress(EdrBehaviorRecord *r, uint8_t *frame, char *reas
   size_t n=edr_behavior_record_encode_protobuf(r,frame,EDR_EGRESS_FRAME_MAX);
   assert(n && !edr_egress_frame_validate(frame,n,reason,reason_cap));
 
-  r->linux_canary_truncate=1;
+  r->linux_canary_mutation=EDR_LINUX_AUDIT_MUTATION_TRUNCATE;
   edr_detection_decision_evaluate(r,&decision);
   assert(!strcmp(decision.selection_action,"emit_alert"));
   n=edr_behavior_record_encode_protobuf(r,frame,EDR_EGRESS_FRAME_MAX);
@@ -80,6 +80,15 @@ static void check_canary_egress(EdrBehaviorRecord *r, uint8_t *frame, char *reas
   assert(event->pid==r->pid && strstr(event->ave_result_json,r->file_path));
   assert(strstr(event->ave_result_json,"\"evidence_version\":3"));
   assert(!strstr(event->ave_result_json,"synthetic.exe"));
+  cJSON *legacy=cJSON_Parse(event->ave_result_json); assert(legacy);
+  cJSON *legacy_engine=cJSON_GetObjectItemCaseSensitive(legacy,"engine_evidence");
+  assert(cJSON_ReplaceItemInObjectCaseSensitive(legacy_engine,"schema",cJSON_CreateString("linux_canary_truncate_v1")));
+  char *legacy_text=cJSON_PrintUnformatted(legacy); assert(legacy_text);
+  assert(strlen(legacy_text)<sizeof(event->ave_result_json));
+  strcpy(event->ave_result_json,legacy_text);
+  free(legacy_text); cJSON_Delete(legacy);
+  n=immutable_encode(event,frame);
+  assert(edr_egress_frame_validate(frame,n,reason,reason_cap));
 
   event->type=EDR_EVENT_FILE_CREATE;
   n=immutable_encode(event,frame);
@@ -93,6 +102,38 @@ static void check_canary_egress(EdrBehaviorRecord *r, uint8_t *frame, char *reas
   n=immutable_encode(event,frame);
   assert(!edr_egress_frame_validate(frame,n,reason,reason_cap));
   free(event);
+
+  const struct { EdrEventType type; const char *name; unsigned mutation; } cases[] = {
+    {EDR_EVENT_FILE_WRITE,"truncate",EDR_LINUX_AUDIT_MUTATION_TRUNCATE},
+    {EDR_EVENT_FILE_RENAME,"renameat",EDR_LINUX_AUDIT_MUTATION_RENAME},
+    {EDR_EVENT_FILE_DELETE,"unlinkat",EDR_LINUX_AUDIT_MUTATION_UNLINK},
+  };
+  for (size_t i=0;i<sizeof(cases)/sizeof(cases[0]);i++) {
+    r->type=cases[i].type;
+    r->linux_canary_mutation=cases[i].mutation;
+    strcpy(r->syscall_name,cases[i].name);
+    r->syscall_result=0;
+    r->parent_pid_state=EDR_PARENT_PID_KNOWN;
+    r->process_start_key=200;
+    r->process_creation_filetime_100ns=132000000000000002ULL;
+    r->parent_process_start_key=100;
+    r->parent_process_creation_filetime_100ns=132000000000000001ULL;
+    strcpy(r->parent_name,"fixture-parent");
+    strcpy(r->parent_resolution_status,"RESOLVED");
+    strcpy(r->parent_resolution_source,"live_parent_generation");
+    strcpy(r->process_generation_source,"linux_procfs_start_ticks");
+    edr_behavior_bind_parent_context(r);
+    edr_detection_decision_evaluate(r,&decision);
+    n=edr_behavior_record_encode_protobuf(r,frame,EDR_EGRESS_FRAME_MAX);
+    assert(n && edr_egress_frame_validate(frame,n,reason,reason_cap));
+    event=decode_frame(frame,n);
+    assert(!event->parent_name[0] && !event->cmdline[0]);
+    assert(strstr(event->ave_result_json,"\"name\":\"fixture-parent\""));
+    event->ppid++;
+    n=immutable_encode(event,frame);
+    assert(!edr_egress_frame_validate(frame,n,reason,reason_cap));
+    free(event);
+  }
 }
 
 static void matrix(void) {

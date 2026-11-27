@@ -96,6 +96,10 @@ void edr_isolate_auto_from_ransom_alarm(const EdrBehaviorRecord *record) {
   snprintf(meta.initiated_by, sizeof(meta.initiated_by), "%s", "agent_auto");
   meta.deadline_ms = 30000u;
   uint64_t creation = record->process_creation_filetime_100ns;
+  /* The Linux file audit parent snapshot qualifies display evidence only. */
+  if (record->linux_audit_mutation &&
+      strcmp(record->process_generation_source, "linux_procfs_start_ticks") == 0)
+    creation = 0u;
   /* Missing identity gets a rejection tied to this evidence occurrence, never
    * a live PID lookup that could silently bind to a replacement process. */
   uint64_t identity = creation ? creation : (uint64_t)record->event_time_ns;

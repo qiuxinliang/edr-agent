@@ -325,11 +325,12 @@ static const JsonField linux_syscall_engine[]={E("schema",64,"generic_engine_evi
 static const JsonField standalone_linux_context[]={E("rule_id",64,"agent_decision_v1"),
   E("event_type",32,"driver_load|process_inject"),O("process",standalone_actor_fields),
   O("engine_evidence",linux_syscall_engine),END};
-static const JsonField linux_canary_syscall[]={E("name",8,"open|openat"),
+static const JsonField linux_canary_syscall[]={E("name",16,"open|openat|truncate|rename|renameat|renameat2|unlink|unlinkat"),
   E("sensor",8,"auditd"),B("success"),S("result",12),END};
-static const JsonField linux_canary_engine[]={E("schema",64,"linux_canary_truncate_v1"),
+static const JsonField linux_canary_parent[]={U("pid"),D("start_key"),S("name",128),END};
+static const JsonField linux_canary_engine[]={E("schema",64,"linux_canary_truncate_v1|linux_canary_mutation_v1"),
   S("source_event_id",64),D("source_time_ns"),S("endpoint_id",64),S("tenant_id",64),
-  O("linux_syscall",linux_canary_syscall),END};
+  O("linux_syscall",linux_canary_syscall),O("parent",linux_canary_parent),END};
 static const JsonField linux_canary_file[]={S("path",EDR_BR_STR_LONG-1u),END};
 static const JsonField linux_canary_control[]={E("phase",8,"p0"),E("kind",32,"CANARY_MUTATION"),
   U("severity"),B("canary"),U("evidence_version"),
@@ -472,23 +473,44 @@ static int linux_syscall_observed(const edr_v1_BehaviorEvent *ev,const cJSON *ct
 }
 /* Heuristic ransom markers and ordinary file frames do not authorize this
  * projection. Existing process-action identity checks remain authoritative. */
-static int linux_canary_truncate_observed(const edr_v1_BehaviorEvent *ev,const cJSON *ctx) {
+static int linux_canary_mutation_observed(const edr_v1_BehaviorEvent *ev,const cJSON *ctx) {
   const cJSON *engine=cJSON_GetObjectItemCaseSensitive(ctx,"engine_evidence");
   const cJSON *call=cJSON_GetObjectItemCaseSensitive(engine,"linux_syscall");
   const cJSON *control=cJSON_GetObjectItemCaseSensitive(ctx,"ransom_control");
   const char *path=string(cJSON_GetObjectItemCaseSensitive(ctx,"file"),"path");
   const char *result=string(call,"result");
+  const char *name=string(call,"name");
+  int legacy=same(engine,"schema","linux_canary_truncate_v1");
+  if (!legacy && !same(engine,"schema","linux_canary_mutation_v1")) return 0;
   uint64_t time_ns=0,result_fd=0;
-  return ev->type==EDR_EVENT_FILE_WRITE && path[0]=='/' && path[1] &&
+  int open_truncate=ev->type==EDR_EVENT_FILE_WRITE && enum_value(name,"open|openat");
+  if (open_truncate) {
+    if ((strcmp(result,"0") && !positive_decimal(result,&result_fd)) || result_fd>INT_MAX) return 0;
+  } else if (legacy || strcmp(result,"0") ||
+             !((ev->type==EDR_EVENT_FILE_WRITE && !strcmp(name,"truncate")) ||
+               (ev->type==EDR_EVENT_FILE_RENAME && enum_value(name,"rename|renameat|renameat2")) ||
+               (ev->type==EDR_EVENT_FILE_DELETE && enum_value(name,"unlink|unlinkat")))) return 0;
+  const cJSON *parent=cJSON_GetObjectItemCaseSensitive(engine,"parent");
+  if (parent) {
+    const char *parent_name=string(parent,"name");
+    uint64_t start_key=0;
+    if (legacy || ev->pid==ev->ppid || !equal_uint(parent,"pid",ev->ppid) ||
+        (ev->has_parent_pid_state && ev->parent_pid_state!=EDR_PARENT_PID_KNOWN) ||
+        strcmp(ev->parent_resolution_status,"RESOLVED") ||
+        strcmp(ev->parent_resolution_source,"live_parent_generation") ||
+        strcmp(ev->process_generation_source,"linux_procfs_start_ticks") ||
+        !ev->process_creation_filetime_100ns ||
+        !positive_decimal(string(parent,"start_key"),&start_key) || start_key>ev->process_start_key ||
+        !parent_name[0] || strpbrk(parent_name,"/\r\n")) return 0;
+  }
+  return path[0]=='/' && path[1] &&
     strpbrk(path,"\r\n")==NULL &&
     equal_uint(cJSON_GetObjectItemCaseSensitive(ctx,"process"),"pid",ev->pid) &&
-    same(engine,"schema","linux_canary_truncate_v1") &&
     same(engine,"source_event_id",ev->event_id) &&
     same(engine,"endpoint_id",ev->endpoint_id) && same(engine,"tenant_id",ev->tenant_id) &&
     positive_decimal(string(engine,"source_time_ns"),&time_ns) && time_ns==(uint64_t)ev->event_time_ns &&
-    same(call,"sensor","auditd") && (same(call,"name","open") || same(call,"name","openat")) &&
+    same(call,"sensor","auditd") &&
     cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(call,"success")) &&
-    (!strcmp(result,"0") || positive_decimal(result,&result_fd)) && result_fd<=INT_MAX &&
     same(control,"phase","p0") && same(control,"kind","CANARY_MUTATION") &&
     equal_uint(control,"severity",4u) && equal_uint(control,"evidence_version",3u) &&
     same(control,"confirmation_basis","canary_mutation") &&
@@ -499,7 +521,7 @@ static const JsonField *standalone_fields(const edr_v1_BehaviorEvent *ev,const c
   const cJSON *engine=cJSON_GetObjectItemCaseSensitive(ctx,"engine_evidence");
   if (!same(ctx,"rule_id","agent_decision_v1")) return NULL;
   if (linux_syscall_observed(ev,ctx)) return standalone_linux_context;
-  if (linux_canary_truncate_observed(ev,ctx)) return standalone_linux_canary_context;
+  if (linux_canary_mutation_observed(ev,ctx)) return standalone_linux_canary_context;
   if (ev->type==EDR_EVENT_PMFE_SCAN_RESULT && same(engine,"schema","pmfe_result_v1"))
     return standalone_pmfe_context;
   if (ev->type==EDR_EVENT_PROTOCOL_SHELLCODE && same(engine,"schema","shellcode_result_v1"))
@@ -593,7 +615,7 @@ static int standalone_engine(const edr_v1_BehaviorEvent *ev, const cJSON *ctx,
   const cJSON *engine=cJSON_GetObjectItemCaseSensitive(ctx,"engine_evidence");
   if (!same(ctx,"rule_id","agent_decision_v1") || !equal_uint(process,"pid",ev->pid) ||
       !ev->event_id[0] || !ev->endpoint_id[0] || !ev->tenant_id[0] || ev->event_time_ns<=0) return 0;
-  if (linux_syscall_observed(ev,ctx) || linux_canary_truncate_observed(ev,ctx)) return 1;
+  if (linux_syscall_observed(ev,ctx) || linux_canary_mutation_observed(ev,ctx)) return 1;
   if (ev->type == EDR_EVENT_PMFE_SCAN_RESULT && same(engine,"schema","pmfe_result_v1") &&
       same(engine,"detector","pmfe")) {
     const char *status=string(engine,"status"), *verdict=string(engine,"verdict");

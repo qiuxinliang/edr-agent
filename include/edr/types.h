@@ -121,8 +121,15 @@ typedef struct {
   uint8_t registry_value_name_incomplete;
   /* Collector-owned inotify object observation; never a writer identity. */
   uint8_t is_linux_inotify_object;
-  /* Successful audit open/openat with O_TRUNC on an existing path. */
-  uint8_t linux_audit_truncate;
+  /* Collector-owned successful mutation of a regular audit PATH object. */
+  uint8_t linux_audit_mutation;
 } EdrEventSlot;
+
+enum {
+  EDR_LINUX_AUDIT_MUTATION_NONE,
+  EDR_LINUX_AUDIT_MUTATION_TRUNCATE,
+  EDR_LINUX_AUDIT_MUTATION_RENAME,
+  EDR_LINUX_AUDIT_MUTATION_UNLINK
+};
 
 #endif

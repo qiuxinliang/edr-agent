@@ -1051,12 +1051,25 @@ void edr_behavior_enrich_file_activity(EdrBehaviorRecord *r) {
   extension_c(r->file_path, ext, sizeof(ext));
   int ext_changed = has_ci_ascii(r->script_snippet, "ext_changed=1");
   int mutation = r->type == EDR_EVENT_FILE_WRITE || r->type == EDR_EVENT_FILE_RENAME;
-  int canary = honey_enabled && (mutation || r->type == EDR_EVENT_FILE_DELETE) &&
-      (is_ransom_canary_path(r->file_path) ||
-       (r->type == EDR_EVENT_FILE_RENAME && is_ransom_canary_path(r->file_old_path)));
+  int exact_rename = r->type == EDR_EVENT_FILE_RENAME && r->file_old_path[0] &&
+      strcmp(r->file_path, r->file_old_path) != 0 &&
+      !edr_behavior_source_field_truncated(r, "source.file_old_path") &&
+      !edr_behavior_source_field_truncated(r, "source.old_file_path");
+  int rename_qualified = r->type != EDR_EVENT_FILE_RENAME || strcmp(r->syscall_sensor, "auditd") != 0 ||
+      (exact_rename && r->linux_audit_mutation == EDR_LINUX_AUDIT_MUTATION_RENAME);
+  int canary = honey_enabled && rename_qualified && (mutation || r->type == EDR_EVENT_FILE_DELETE) &&
+      is_ransom_canary_path(r->file_path);
+  int old_canary = !canary && honey_enabled && rename_qualified && r->type == EDR_EVENT_FILE_RENAME &&
+      is_ransom_canary_path(r->file_old_path);
+  canary |= old_canary;
   if (canary) {
-    r->linux_canary_truncate = r->linux_audit_truncate && r->pid && r->file_path[0] == '/' &&
-        !edr_behavior_source_field_truncated(r, "source.file_path");
+    const char *target = old_canary ? r->file_old_path : r->file_path;
+    if (r->linux_audit_mutation && r->pid && target[0] == '/' &&
+        !edr_behavior_source_field_truncated(r, "source.file_path") &&
+        (r->type != EDR_EVENT_FILE_RENAME || exact_rename)) {
+      r->linux_canary_mutation = r->linux_audit_mutation;
+      r->linux_canary_old_path = old_canary;
+    }
     append_record_kv(r, "ransom_canary=1 ransomware_kind=DETERMINISTIC_ENCRYPTION ransomware_severity=4");
   }
   if (!mass_write_enabled && !canary) {
@@ -2263,11 +2276,9 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
         r->syscall_success = 0u;
       }
     }
-    r->linux_audit_truncate = slot->linux_audit_truncate && slot->type == EDR_EVENT_FILE_WRITE &&
-        strcmp(r->syscall_sensor, "auditd") == 0 &&
-        (strcmp(r->syscall_name, "open") == 0 || strcmp(r->syscall_name, "openat") == 0) &&
-        r->syscall_result_known && r->syscall_result >= 0 &&
-        r->syscall_success_known && r->syscall_success;
+    if (!strcmp(r->syscall_sensor, "auditd") && r->syscall_result_known && r->syscall_result >= 0 &&
+        r->syscall_success_known && r->syscall_success)
+      r->linux_audit_mutation = slot->linux_audit_mutation;
     r->kernel_file_write = slot->type == EDR_EVENT_FILE_WRITE &&
                            strcmp(ef.prov, "kfile") == 0;
     r->kernel_file_activity = is_file_activity_event(slot->type) &&
@@ -2639,7 +2650,7 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
     /* This identifies only the observed executable basename, not a resolved path. */
     snprintf(r->image_path_resolution_source,sizeof(r->image_path_resolution_source),"linux_task_exe_basename");
   }
-  if (slot->type == EDR_EVENT_PROCESS_CREATE && r->pid &&
+  if ((slot->type == EDR_EVENT_PROCESS_CREATE || r->linux_audit_mutation) && r->pid &&
       !strcmp(r->syscall_sensor, "auditd") && slot->linux_child_start_ns &&
       slot->linux_boot_epoch_s &&
       slot->linux_boot_epoch_s <= slot->timestamp_ns / UINT64_C(1000000000) &&

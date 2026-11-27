@@ -363,14 +363,14 @@ static void check_audit_canary_decision(void) {
   edr_behavior_from_slot(&captured, &record);
   edr_behavior_enrich_file_activity(&record);
   edr_detection_decision_evaluate(&record, &decision);
-  assert(record.linux_canary_truncate && !strcmp(decision.selection_action, "emit_alert"));
-  assert(strstr(record.detection_context, "\"schema\":\"linux_canary_truncate_v1\""));
+  assert(record.linux_canary_mutation && !strcmp(decision.selection_action, "emit_alert"));
+  assert(strstr(record.detection_context, "\"schema\":\"linux_canary_mutation_v1\""));
   assert(strstr(record.detection_context, "\"confirmation_basis\":\"canary_mutation\""));
 
   config.policy_v2.impact_mode = EDR_POLICY_MODE_OBSERVE;
   edr_policy_v2_configure(&config);
   edr_detection_decision_evaluate(&record, &decision);
-  assert(!strstr(record.detection_context, "linux_canary_truncate_v1"));
+  assert(!strstr(record.detection_context, "linux_canary_mutation_v1"));
 
   config.policy_v2.impact_mode = EDR_POLICY_MODE_ALERT;
   edr_policy_v2_configure(&config);
@@ -379,13 +379,57 @@ static void check_audit_canary_decision(void) {
   edr_behavior_from_slot(&captured, &record);
   edr_behavior_enrich_file_activity(&record);
   edr_detection_decision_evaluate(&record, &decision);
-  assert(record.linux_audit_truncate && !record.linux_canary_truncate);
-  assert(!strstr(record.detection_context, "linux_canary_truncate_v1"));
+  assert(record.linux_audit_mutation && !record.linux_canary_mutation);
+  assert(!strstr(record.detection_context, "linux_canary_mutation_v1"));
   check_audit_file_operation(312, "arch=c000003e syscall=2 success=yes exit=3 a1=201",
       fifo, EDR_EVENT_FILE_WRITE, "/tmp/fixture.txt");
   edr_behavior_from_slot(&captured, &record);
   edr_behavior_enrich_file_activity(&record);
-  assert(!record.linux_audit_truncate && !record.linux_canary_truncate);
+  assert(!record.linux_audit_mutation && !record.linux_canary_mutation);
+  check_audit_file_operation(313, "arch=c000003e syscall=76 success=yes exit=0",
+      fixture, EDR_EVENT_FILE_WRITE, "/tmp/fixture.txt");
+  edr_behavior_from_slot(&captured, &record);
+  edr_behavior_enrich_file_activity(&record);
+  edr_detection_decision_evaluate(&record, &decision);
+  assert(record.linux_canary_mutation == EDR_LINUX_AUDIT_MUTATION_TRUNCATE);
+  assert(strstr(record.detection_context, "\"schema\":\"linux_canary_mutation_v1\""));
+  check_audit_file_operation(314, "arch=c000003e syscall=87 success=yes exit=0",
+      "item=0 name=\"/tmp/fixture.txt\" inode=669 mode=0100600 objtype=DELETE",
+      EDR_EVENT_FILE_DELETE, "/tmp/fixture.txt");
+  edr_behavior_from_slot(&captured, &record);
+  edr_behavior_enrich_file_activity(&record);
+  assert(record.linux_canary_mutation == EDR_LINUX_AUDIT_MUTATION_UNLINK);
+
+  check_audit_file_operation(315, "arch=c000003e syscall=82 success=yes exit=0",
+      "item=0 name=\"/tmp/fixture.txt\" inode=669 mode=0100600 objtype=DELETE\n"
+      "type=PATH msg=audit(1700000000.001:315): item=1 name=\"/tmp/destination.txt\" inode=669 mode=0100600 objtype=CREATE",
+      EDR_EVENT_FILE_RENAME, "/tmp/destination.txt");
+  edr_behavior_from_slot(&captured, &record);
+  edr_behavior_enrich_file_activity(&record);
+  edr_detection_decision_evaluate(&record, &decision);
+  assert(record.linux_canary_mutation == EDR_LINUX_AUDIT_MUTATION_RENAME);
+  assert(record.linux_canary_old_path && !strcmp(record.file_old_path, "/tmp/fixture.txt"));
+  assert(strstr(record.detection_context, "\"file\":{\"path\":\"/tmp/fixture.txt\""));
+  check_audit_file_operation(316, "arch=c000003e syscall=82 success=yes exit=0",
+      "item=0 name=\"/tmp/source.txt\" inode=669 mode=0100600 objtype=DELETE\n"
+      "type=PATH msg=audit(1700000000.001:316): item=1 name=\"/tmp/fixture.txt\" inode=669 mode=0100600 objtype=CREATE",
+      EDR_EVENT_FILE_RENAME, "/tmp/fixture.txt");
+  edr_behavior_from_slot(&captured, &record);
+  edr_behavior_enrich_file_activity(&record);
+  assert(record.linux_canary_mutation == EDR_LINUX_AUDIT_MUTATION_RENAME && !record.linux_canary_old_path);
+  check_audit_file_operation(317, "arch=c000003e syscall=82 success=yes exit=0",
+      "item=2 name=\"/tmp/source.txt\" inode=669 mode=0100600 objtype=DELETE\n"
+      "type=PATH msg=audit(1700000000.001:317): item=3 name=\"/tmp/fixture.txt\" inode=671 mode=0100600 objtype=DELETE",
+      EDR_EVENT_FILE_RENAME, "/tmp/fixture.txt");
+  edr_behavior_from_slot(&captured, &record);
+  edr_behavior_enrich_file_activity(&record);
+  assert(record.linux_canary_mutation == EDR_LINUX_AUDIT_MUTATION_RENAME && !record.linux_canary_old_path);
+  check_audit_file_operation(318, "arch=c000003e syscall=82 success=yes exit=0",
+      "item=0 name=\"/tmp/fixture.txt\" inode=669 mode=0100600 objtype=CREATE",
+      EDR_EVENT_FILE_RENAME, "/tmp/fixture.txt");
+  edr_behavior_from_slot(&captured, &record);
+  edr_behavior_enrich_file_activity(&record);
+  assert(!record.linux_canary_mutation && !strstr(record.script_snippet, "ransom_canary=1"));
   unsetenv("EDR_RANSOM_CANARY_PATH");
 }
 
@@ -457,6 +501,21 @@ static void check_audit_process_identity_projection(void) {
   slot.linux_child_start_ns = UINT64_C(7000000000);
   edr_behavior_from_slot(&slot, &record);
   assert(!record.process_start_key && !edr_behavior_parent_context_bound(&record));
+
+  slot.type = EDR_EVENT_FILE_WRITE;
+  slot.linux_audit_mutation = EDR_LINUX_AUDIT_MUTATION_TRUNCATE;
+  slot.linux_child_start_ns = UINT64_C(5000000000);
+  slot.linux_parent_start_ns = UINT64_C(4000000000);
+  snprintf((char *)slot.data, sizeof(slot.data),
+           "ETW1\nprov=auditd\nsensor=auditd\nsyscall_name=truncate\n"
+           "syscall_success=true\nsyscall_result=0\npid=642\nppid=641\n"
+           "img=/usr/bin/child\nparent_img=/usr/bin/parent\nfile=/tmp/fixture.txt\n");
+  slot.size = (uint32_t)strlen((char *)slot.data);
+  edr_behavior_from_slot(&slot, &record);
+  assert(edr_behavior_parent_context_bound(&record) && !strcmp(record.parent_name, "parent"));
+  slot.linux_parent_start_ns = UINT64_C(7000000000);
+  edr_behavior_from_slot(&slot, &record);
+  assert(!edr_behavior_parent_context_bound(&record));
 }
 
 static void check_independent_exec_sources(void) {

@@ -114,6 +114,7 @@ static const LinuxAuditSyscallMap kAuditSyscalls[] = {
     {"connect", 42, 203, EDR_EVENT_NET_CONNECT},
     {"open", 2, -1, EDR_EVENT_FILE_READ},
     {"openat", 257, 56, EDR_EVENT_FILE_READ},
+    {"truncate", 76, 45, EDR_EVENT_FILE_WRITE},
     {"rename", 82, -1, EDR_EVENT_FILE_RENAME},
     {"renameat", 264, 38, EDR_EVENT_FILE_RENAME},
     {"renameat2", 316, 276, EDR_EVENT_FILE_RENAME},
@@ -572,6 +573,13 @@ static int audit_append_exec_args(auparse_state_t *au, char *payload, size_t cap
   return audit_append_field(payload, cap, "source_truncated_fields", "source.cmdline");
 }
 
+static int audit_path_regular(auparse_state_t *au) {
+  const char *mode = audit_record_value(au, "mode") ? auparse_get_field_str(au) : NULL;
+  char *end;
+  unsigned long bits = mode ? strtoul(mode, &end, 8) : 0;
+  return mode && end != mode && !*end && bits <= 0177777UL && S_ISREG(bits);
+}
+
 static int audit_event_details(auparse_state_t *au, const LinuxAuditSyscallMap *m,
                                const char *line, EdrEventSlot *slot) {
   char *payload = (char *)slot->data;
@@ -580,16 +588,23 @@ static int audit_event_details(auparse_state_t *au, const LinuxAuditSyscallMap *
       strcmp(m->name, "openat") == 0 ? "a2=" : NULL;
   unsigned long flags = flags_field ? audit_hex_field(line, flags_field, ULONG_MAX) : 0;
   int successful = audit_long_field(line, "exit=", -1) >= 0;
+  int direct_truncate = strcmp(m->name, "truncate") == 0;
   /* An unsuccessful, path-only or directory open establishes no file access.
    * -1 means deliberately omitted; 0 is a malformed/truncated record. */
   /* auditd can replay either supported ABI; O_DIRECTORY is 0x4000 on
    * AArch64 and 0x10000 on x86-64. O_PATH is 0x200000 on both. */
   unsigned long directory = audit_hex_field(line, "arch=", 0) == AUDIT_ARCH_AARCH64 ? 0x4000UL : 0x10000UL;
-  if (flags_field && (!successful || flags == ULONG_MAX || (flags & (0x200000UL | directory)))) return -1;
+  if ((flags_field && (!successful || flags == ULONG_MAX || (flags & (0x200000UL | directory)))) ||
+      (direct_truncate && !successful)) return -1;
   int rename_target = m->event_type == EDR_EVENT_FILE_RENAME && successful;
   int delete_target = m->event_type == EDR_EVENT_FILE_DELETE && successful;
   int got_args = 0;
   int got_path = 0;
+  int rename_source_count = 0;
+  int rename_destination_count = 0;
+  int rename_source_regular = 0;
+  int rename_target_exact = 0;
+  int rename_replacement_exact = 0;
   if (auparse_first_record(au) <= 0) return 0;
   do {
     int type = auparse_get_type(au);
@@ -605,14 +620,37 @@ static int audit_event_details(auparse_state_t *au, const LinuxAuditSyscallMap *
         const char *port = auparse_interpret_sock_port(au);
         if (port && !audit_append_field(payload, cap, "dpt", port)) return 0;
       }
-    } else if (type == AUDIT_PATH && (flags_field || rename_target || delete_target) && !got_path) {
+    } else if (type == AUDIT_PATH && (flags_field || direct_truncate || rename_target || delete_target) &&
+               (!got_path || rename_target)) {
       const char *kind = audit_record_value(au, "nametype");
       /* Legacy kernels call the PATH role objtype. */
       if (!kind) kind = audit_record_value(au, "objtype");
       if (!kind) continue;
       int created = strcmp(kind, "CREATE") == 0;
+      int deleted = strcmp(kind, "DELETE") == 0;
+      if (rename_target && created) ++rename_destination_count;
+      if (rename_target && deleted) {
+        ++rename_source_count;
+        int regular = audit_path_regular(au);
+        if (!audit_record_value(au, "name")) continue;
+        const char *old_path = auparse_interpret_realpath(au);
+        if (!old_path || old_path[0] != '/' || strpbrk(old_path, "\r\n")) continue;
+        if (rename_source_count == 1) {
+          if (!audit_append_field(payload, cap, "old_file", old_path)) return 0;
+          rename_source_regular = regular;
+        } else if (rename_source_count == 2 && regular && !got_path) {
+          /* The kernel audits both existing objects as DELETE when a rename
+           * replaces a destination. Either exact pathname can be a canary. */
+          if (!audit_append_field(payload, cap, "file", old_path)) return 0;
+          rename_replacement_exact = got_path = 1;
+        }
+        continue;
+      }
+      if (got_path) continue;
       if (delete_target ? strcmp(kind, "DELETE") != 0 :
-          (!created && (rename_target || strcmp(kind, "NORMAL") != 0))) continue;
+          ((!created && (rename_target || strcmp(kind, "NORMAL") != 0)) ||
+           (direct_truncate && created))) continue;
+      int regular = audit_path_regular(au);
       if (!audit_record_value(au, "name")) continue;
       const char *path = auparse_interpret_realpath(au);
       if (!path || path[0] != '/') continue;
@@ -621,19 +659,20 @@ static int audit_event_details(auparse_state_t *au, const LinuxAuditSyscallMap *
       else if (flags_field && (flags & O_TRUNC)) slot->type = EDR_EVENT_FILE_WRITE;
       else if (flags_field && (flags & O_ACCMODE) != O_RDONLY && (flags & O_ACCMODE) != O_RDWR) return -1;
       if (!audit_append_field(payload, cap, "file", path)) return 0;
-      /* The line-oriented envelope rewrites CR/LF. Such a path cannot
-       * establish an exact configured canary match. */
-      if (flags_field && !created && (flags & O_TRUNC) && !strpbrk(path, "\r\n")) {
-        const char *mode = audit_record_value(au, "mode") ? auparse_get_field_str(au) : NULL;
-        char *end;
-        unsigned long bits = mode ? strtoul(mode, &end, 8) : 0;
-        slot->linux_audit_truncate = mode && end != mode && !*end &&
-            bits <= 0177777UL && S_ISREG(bits);
+      if (!strpbrk(path, "\r\n")) {
+        if (regular && (direct_truncate || (flags_field && !created && (flags & O_TRUNC))))
+          slot->linux_audit_mutation = EDR_LINUX_AUDIT_MUTATION_TRUNCATE;
+        if (regular && delete_target) slot->linux_audit_mutation = EDR_LINUX_AUDIT_MUTATION_UNLINK;
+        if (rename_target) rename_target_exact = 1;
       }
       got_path = 1;
     }
   } while (auparse_next_record(au) > 0);
-  return flags_field && !got_path ? -1 : 1;
+  if (rename_source_regular &&
+      ((rename_target_exact && rename_source_count == 1 && rename_destination_count == 1) ||
+       (rename_replacement_exact && rename_source_count == 2 && rename_destination_count == 0)))
+    slot->linux_audit_mutation = EDR_LINUX_AUDIT_MUTATION_RENAME;
+  return (flags_field || direct_truncate) && !got_path ? -1 : 1;
 }
 
 /* Audit uses wall-clock timestamps. Never bind an old audit record to the
@@ -719,7 +758,10 @@ static void push_audit_event(const char *line, auparse_state_t *event) {
       return;
     }
   }
-  if (event && m->event_type == EDR_EVENT_PROCESS_CREATE &&
+  int canary_configured = getenv("EDR_RANSOM_CANARY_PATH") || getenv("EDR_RANSOM_CANARY_PATH_FILE") ||
+      getenv("EDR_RANSOM_CANARY_TOKENS") || getenv("EDR_RANSOM_CANARY_TOKENS_FILE");
+  if (event && (m->event_type == EDR_EVENT_PROCESS_CREATE ||
+                (canary_configured && slot.linux_audit_mutation)) &&
       pid > 0 && (unsigned long)pid <= UINT32_MAX) {
     char success[8];
     copy_between_quotes(line, "success=", success, sizeof(success));
