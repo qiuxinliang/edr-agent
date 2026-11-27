@@ -315,6 +315,61 @@ static void audit_exec_observation(unsigned serial) {
   auparse_destroy(au);
 }
 
+static void check_audit_file_operation(unsigned serial, const char *syscall,
+                                       const char *path_record, EdrEventType expected,
+                                       const char *path) {
+  auparse_state_t *au = auparse_init(AUSOURCE_FEED, NULL);
+  assert(au);
+  auparse_add_callback(au, audit_event_ready, NULL, NULL);
+  char event[2048];
+  int len = snprintf(event, sizeof(event),
+      "type=SYSCALL msg=audit(1700000000.001:%u): %s ppid=640 pid=641 exe=\"/usr/bin/fixture\"\n"
+      "type=CWD msg=audit(1700000000.001:%u): cwd=\"/tmp\"\n"
+      "type=PATH msg=audit(1700000000.001:%u): %s\n"
+      "type=EOE msg=audit(1700000000.001:%u):\n", serial, syscall, serial, serial, path_record, serial);
+  assert(len > 0 && (size_t)len < sizeof(event));
+  unsigned before = captured_count;
+  assert(auparse_feed(au, event, (size_t)len) == 0);
+  auparse_flush_feed(au);
+  auparse_destroy(au);
+  if (!path) {
+    assert(captured_count == before);
+    return;
+  }
+  assert(captured_count == before + 1u);
+  static EdrBehaviorRecord record;
+  edr_behavior_from_slot(&captured, &record);
+  assert(record.type == expected && record.pid == 641u && !strcmp(record.file_path, path));
+}
+
+static void check_legacy_audit_file_records(void) {
+  const char *object_created =
+      "item=0 name=\"/tmp/fixture.txt\" inode=669 dev=fd:03 mode=0100600 objtype=CREATE";
+  const char *object_normal =
+      "item=0 name=\"/tmp/fixture.txt\" inode=669 dev=fd:03 mode=0100600 objtype=NORMAL";
+  const char *name_created =
+      "item=0 name=\"/tmp/fixture.txt\" inode=669 dev=fd:03 mode=0100600 nametype=CREATE";
+  check_audit_file_operation(201, "arch=c000003e syscall=2 success=yes exit=3 a1=800c1 a2=180",
+      object_created, EDR_EVENT_FILE_CREATE, "/tmp/fixture.txt");
+  check_audit_file_operation(202, "arch=c000003e syscall=2 success=yes exit=3 a1=80201 a2=180",
+      object_normal, EDR_EVENT_FILE_WRITE, "/tmp/fixture.txt");
+  check_audit_file_operation(203, "arch=c000003e syscall=257 success=yes exit=3 a1=80000 a2=c1",
+      object_created, EDR_EVENT_FILE_CREATE, "/tmp/fixture.txt");
+  check_audit_file_operation(204, "arch=c00000b7 syscall=56 success=yes exit=3 a1=80000 a2=c1",
+      name_created, EDR_EVENT_FILE_CREATE, "/tmp/fixture.txt");
+  check_audit_file_operation(205, "arch=c000003e syscall=82 success=yes exit=0",
+      object_created, EDR_EVENT_FILE_RENAME, "/tmp/fixture.txt");
+  check_audit_file_operation(206, "arch=c000003e syscall=87 success=yes exit=0",
+      "item=0 name=\"/tmp/fixture.txt\" inode=669 dev=fd:03 mode=0100600 objtype=DELETE",
+      EDR_EVENT_FILE_DELETE, "/tmp/fixture.txt");
+  check_audit_file_operation(207, "arch=c000003e syscall=2 success=yes exit=3 a1=1",
+      object_normal, EDR_EVENT_FILE_WRITE, NULL);
+  check_audit_file_operation(208, "arch=c000003e syscall=2 success=no exit=-13 a1=201",
+      object_normal, EDR_EVENT_FILE_WRITE, NULL);
+  check_audit_file_operation(209, "arch=c000003e syscall=2 success=yes exit=3 a1=10000",
+      object_normal, EDR_EVENT_FILE_READ, NULL);
+}
+
 /* Compare the same source fact before and after collector-owned identity
  * evidence arrives. A PPID and parent pathname alone never prove a tuple. */
 static void check_audit_process_identity_projection(void) {
@@ -571,6 +626,7 @@ int main(void) {
   assert(!object.process_name[0] && !object.exe_path[0]);
   assert(!strcmp(object.file_path, "/var/www/html/coverage.php"));
   check_independent_exec_sources();
+  check_legacy_audit_file_records();
   check_audit_process_identity_projection();
   check_linux_chain();
   test_exec_depth();

@@ -112,6 +112,7 @@ static const LinuxAuditSyscallMap kAuditSyscalls[] = {
     {"execve", 59, 221, EDR_EVENT_PROCESS_CREATE},
     {"execveat", 322, 281, EDR_EVENT_PROCESS_CREATE},
     {"connect", 42, 203, EDR_EVENT_NET_CONNECT},
+    {"open", 2, -1, EDR_EVENT_FILE_READ},
     {"openat", 257, 56, EDR_EVENT_FILE_READ},
     {"rename", 82, -1, EDR_EVENT_FILE_RENAME},
     {"renameat", 264, 38, EDR_EVENT_FILE_RENAME},
@@ -575,16 +576,18 @@ static int audit_event_details(auparse_state_t *au, const LinuxAuditSyscallMap *
                                const char *line, EdrEventSlot *slot) {
   char *payload = (char *)slot->data;
   size_t cap = sizeof(slot->data);
-  int openat = strcmp(m->name, "openat") == 0;
-  unsigned long flags = openat ? audit_hex_field(line, "a2=", ULONG_MAX) : 0;
+  const char *flags_field = strcmp(m->name, "open") == 0 ? "a1=" :
+      strcmp(m->name, "openat") == 0 ? "a2=" : NULL;
+  unsigned long flags = flags_field ? audit_hex_field(line, flags_field, ULONG_MAX) : 0;
   int successful = audit_long_field(line, "exit=", -1) >= 0;
   /* An unsuccessful, path-only or directory open establishes no file access.
    * -1 means deliberately omitted; 0 is a malformed/truncated record. */
   /* auditd can replay either supported ABI; O_DIRECTORY is 0x4000 on
    * AArch64 and 0x10000 on x86-64. O_PATH is 0x200000 on both. */
   unsigned long directory = audit_hex_field(line, "arch=", 0) == AUDIT_ARCH_AARCH64 ? 0x4000UL : 0x10000UL;
-  if (openat && (!successful || flags == ULONG_MAX || (flags & (0x200000UL | directory)))) return -1;
+  if (flags_field && (!successful || flags == ULONG_MAX || (flags & (0x200000UL | directory)))) return -1;
   int rename_target = m->event_type == EDR_EVENT_FILE_RENAME && successful;
+  int delete_target = m->event_type == EDR_EVENT_FILE_DELETE && successful;
   int got_args = 0;
   int got_path = 0;
   if (auparse_first_record(au) <= 0) return 0;
@@ -602,23 +605,26 @@ static int audit_event_details(auparse_state_t *au, const LinuxAuditSyscallMap *
         const char *port = auparse_interpret_sock_port(au);
         if (port && !audit_append_field(payload, cap, "dpt", port)) return 0;
       }
-    } else if (type == AUDIT_PATH && (openat || rename_target) && !got_path) {
+    } else if (type == AUDIT_PATH && (flags_field || rename_target || delete_target) && !got_path) {
       const char *kind = audit_record_value(au, "nametype");
-      int created = kind && strcmp(kind, "CREATE") == 0;
-      if (rename_target && !created) continue;
-      if (!created && (!kind || strcmp(kind, "NORMAL") != 0)) continue;
+      /* Legacy kernels call the PATH role objtype. */
+      if (!kind) kind = audit_record_value(au, "objtype");
+      if (!kind) continue;
+      int created = strcmp(kind, "CREATE") == 0;
+      if (delete_target ? strcmp(kind, "DELETE") != 0 :
+          (!created && (rename_target || strcmp(kind, "NORMAL") != 0))) continue;
       if (!audit_record_value(au, "name")) continue;
       const char *path = auparse_interpret_realpath(au);
       if (!path || path[0] != '/') continue;
       /* A writable fd alone does not establish that a write occurred. */
-      if (openat && created) slot->type = EDR_EVENT_FILE_CREATE;
-      else if (openat && (flags & O_TRUNC)) slot->type = EDR_EVENT_FILE_WRITE;
-      else if (openat && (flags & O_ACCMODE) != O_RDONLY && (flags & O_ACCMODE) != O_RDWR) return -1;
+      if (flags_field && created) slot->type = EDR_EVENT_FILE_CREATE;
+      else if (flags_field && (flags & O_TRUNC)) slot->type = EDR_EVENT_FILE_WRITE;
+      else if (flags_field && (flags & O_ACCMODE) != O_RDONLY && (flags & O_ACCMODE) != O_RDWR) return -1;
       if (!audit_append_field(payload, cap, "file", path)) return 0;
       got_path = 1;
     }
   } while (auparse_next_record(au) > 0);
-  return openat && !got_path ? -1 : 1;
+  return flags_field && !got_path ? -1 : 1;
 }
 
 /* Audit uses wall-clock timestamps. Never bind an old audit record to the
