@@ -208,7 +208,9 @@ typedef struct JsonField {
   ND("process_start_key"),ND("process_creation_filetime_100ns"),S("file_identity",255), \
   S("exe_path_hash",128),S("powershell_script_block",1024),S("command_line_origin",96), \
   S("encoded_command_type",64),S("registry_source",48),S("registry_attribution",32), \
-  S("registry_detail_status",48),S("registry_old_data",1024),B("context_degraded"),S("context_error",128)
+  S("registry_detail_status",48),S("registry_old_data",1024),B("context_degraded"),S("context_error",128), \
+  S("fork_creator_name",EDR_LINUX_FORK_CREATOR_NAME_CAP-1), \
+  E("fork_creator_source",32,EDR_LINUX_FORK_CREATOR_SOURCE)
 static const JsonField dynamic_context_fields[]={DYNAMIC_CORE_FIELDS,END};
 /* The current paired P0 journal assigns its immutable wire/ACK identity before
  * sending. Its declared scalar source snapshot is retained only when the
@@ -802,6 +804,29 @@ static int dynamic_context_purpose(cJSON *subject,uint64_t mask,int project) {
     }
   return 1;
 }
+static int fork_creator_context_valid(const edr_v1_BehaviorEvent *ev,const cJSON *subject,
+                                      int terminal) {
+  const cJSON *context=cJSON_GetObjectItemCaseSensitive(subject,"context");
+  if (!cJSON_GetObjectItemCaseSensitive(context,"fork_creator_name") &&
+      !cJSON_GetObjectItemCaseSensitive(context,"fork_creator_source")) return 1;
+  const char *name=string(context,"fork_creator_name");
+  const cJSON *enforcement=cJSON_GetObjectItemCaseSensitive(subject,"enforcement");
+  return !terminal && same(subject,"rule_id",EDR_LINUX_FORK_CREATOR_RULE_ID) &&
+      same(context,"fork_creator_source",EDR_LINUX_FORK_CREATOR_SOURCE) &&
+      ev->type==EDR_EVENT_PROCESS_CREATE && ev->evidence_projection_version==EDR_EVIDENCE_PROJECTION_VERSION &&
+      (ev->required_evidence_fields&EDR_EVIDENCE_PARENT_NAME) &&
+      ev->has_parent_pid_state && ev->parent_pid_state==EDR_PARENT_PID_KNOWN &&
+      ev->ppid && ev->ppid!=ev->pid && !ev->process_start_key &&
+      !ev->process_creation_filetime_100ns &&
+      !ev->parent_name[0] && !ev->parent_path[0] &&
+      !ev->process_context.has_parent_name && !ev->process_context.has_parent_path &&
+      !ev->process_context.has_parent_cmdline &&
+      name[0] && strcmp(name,".") && strcmp(name,"..") &&
+      !strchr(name,'/') && !strchr(name,'\\') &&
+      cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(enforcement,"requested")) &&
+      cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(enforcement,"attempted")) &&
+      cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(enforcement,"succeeded"));
+}
 /* Native target identity owners, not arbitrary display labels. This content
  * purpose check never substitutes for rule authority or exact frame ownership. */
 static int target_identity_qualified(const edr_v1_BehaviorEvent *ev) {
@@ -1163,7 +1188,8 @@ static int event_fields_valid(const edr_v1_BehaviorEvent *ev,cJSON *ctx,int *res
        * terminals also enforce the captured rule evidence purpose. */
       valid=((terminal && ev->evidence_projection_version==0) || dynamic_context_purpose(subject,ev->required_evidence_fields,0)) &&
         generation_matches(context,"process_start_key",ev->process_start_key) &&
-        generation_matches(context,"process_creation_filetime_100ns",ev->process_creation_filetime_100ns);
+        generation_matches(context,"process_creation_filetime_100ns",ev->process_creation_filetime_100ns) &&
+        fork_creator_context_valid(ev,subject,terminal);
     }
     if (valid && ev->behavior_alert.related_iocs_json[0]) {
       cJSON *iocs=document(ev->behavior_alert.related_iocs_json);
@@ -1289,7 +1315,8 @@ int edr_egress_event_project(edr_v1_BehaviorEvent *ev,char *reason,size_t cap) {
       strcpy(ev->behavior_alert.user_subject_json,subject_text);
       if (ioc_text) strcpy(ev->behavior_alert.related_iocs_json,ioc_text);
       if (dynamic) {
-        if (valid) valid=project_p0_snapshot_context(ev,subject,ctx);
+        if (valid) valid=fork_creator_context_valid(ev,subject,0) &&
+            project_p0_snapshot_context(ev,subject,ctx);
         if (valid && !ev->pid)
           valid=dynamic_alert_source_tuple(ev,subject) && unknown_writer_file_alert(ev,subject);
       }

@@ -51,6 +51,7 @@ typedef struct {
   EdrP0RuleEffect effect;
   uint64_t required_evidence_fields;
   char operation_evidence[512];
+  uint8_t uses_fork_creator;
 } EdrP0RuleIrMatch;
 
 /* Exact immutable authority: current snapshot or authenticated archived bundle.
@@ -68,11 +69,14 @@ int edr_p0_rule_ir_projection_matches(const char *rule_id, const char *bundle_sh
 typedef struct {
   EdrP0RuleIrBinding binding;
   uint16_t match_indices[EDR_P0_RULE_IR_MAX_MATCHES];
+  uint8_t match_uses_fork_creator[EDR_P0_RULE_IR_MAX_MATCHES];
   uint32_t match_count;
   /* Opaque retained immutable snapshot; release only through
    * edr_p0_rule_ir_evaluation_free(). */
   void *snapshot;
 } EdrP0RuleIrEvaluation;
+
+int edr_p0_rule_ir_fork_child_candidate(const char *process_name);
 
 enum {
   EDR_P0_IR_FULL_ADMISSION_FILE_READ = 1u << 0,

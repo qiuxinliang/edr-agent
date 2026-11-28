@@ -1715,6 +1715,15 @@ static void poll_p0_source_only_durable_retry(void) {
 static void process_one_slot(const EdrEventSlot *slot) {
   EdrBehaviorRecord br;
   edr_behavior_from_slot(slot, &br);
+#ifdef __linux__
+  if (br.linux_audit_fork_creator[0]) {
+    /* The original observation already traversed the ordinary pipeline.
+     * Follow up only the signed creator-aware rule using the same event ID. */
+    apply_agent_ids_to_record(&br);
+    (void)edr_p0_rule_try_emit(&br);
+    return;
+  }
+#endif
   edr_validation_trace_event(&br, "normalized", "decoded");
   if (br.collector_evidence_gate[0]) {
     process_one_record(br, slot);

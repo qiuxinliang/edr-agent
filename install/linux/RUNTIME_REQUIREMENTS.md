@@ -19,3 +19,26 @@ apt-get install libc6 libssl3 libcurl4 libzstd1 libsqlite3-0 libyara8 libelf1 zl
 仅在 Agent 直接读取本机 auditd 日志、并与该日志使用同一宿主机 PID 命名空间时，可在 Agent 的服务环境设置 `EDR_LINUX_AUDIT_PROCFS_IDENTITY=1`。默认关闭。此项补充已经启用的 auditd 采集，Linux 内核与 auditd 守护进程仍需加载进程执行审计规则。不要将此项用于接收转发日志的采集器。
 
 Agent 仅关联仍可通过 `/proc` 读取、启动时间早于审计事件且可执行文件与该事件一致的进程。父信息还要求 PPID 前后一致、父进程启动时间早于子进程。采集后的镜像路径表示同一进程在采样时的视图。短命进程已退出、时钟跳变、启动时间精度不足或身份冲突时，保留原审计事件而省略无法证明的关系。已有 eBPF 路径及签名规则的字段上报范围不受此项影响。
+
+### 已在读取本机 auditd 的终端启用网络连接采集
+
+适用于 Linux x86_64 或 ARM64 的原生 64 位进程。管理员可在已有终端或新装终端运行发布 ZIP 内的 `install.sh --network-audit status`，再按需运行 `enable` 或 `disable`。Agent 需要实际读取同一宿主机的 auditd 日志。启动时由 `augenrules --load` 管理审计源的系统支持此模式。该入口可在现役 Agent 3.2.649 上使用。
+
+开启后，同步成功的 `connect` 留下返回值 0。非阻塞发起的 `connect` 留下返回值 -115（EINPROGRESS），是否最终建立连接需要后续套接字状态或通信双方的证据。新规则在内核排除拒绝连接等其他返回值，并覆盖服务账号、普通账号及回环流量。已有完整的未限定 connect 审计时可沿用现有来源。受管片段为 `/etc/audit/rules.d/50-edr-network-connect.rules`，运行时使用私有键 `edr_net_connect` 单独加载和撤销。原审计规则及服务保持运行，开机时由已有加载器从片段重新生成配置。独立禁用只撤销此入口所拥有的规则。出现配置冲突会报告具体原因。
+
+CentOS 7 的 syscall 过滤器无法读取 sockaddr 指针中的目的端口。此源还会增加同主机 Unix socket 等连接调用的内核审计量，开销随主机的连接频率变化。启用前后应比较同长度时段内的审计日志增量、Agent CPU、审计积压与丢失增量，留意审计分区的剩余容量。`status` 返回内核已启用的受管项、外部覆盖、队列和丢失计数。出现新增丢失或队列持续增长时可立即禁用此源。规则包继续决定哪些端口仅本地观察，连接审计本身不确认远程会话或横向移动。
+
+### CentOS 7.9 x86_64 的进程创建者审计
+
+此入口用于支持进程创建者关联的 Agent，要求 Agent 直接读取本机的 `/var/log/audit/audit.log`，内核允许订阅进程连接器（CN_PROC），并已启用进程执行审计。它采集原生 64 位进程成功的 `clone`、`fork`、`vfork`。内核会同时记录创建线程的系统调用，开销随创建频率变化。启用前后需在相同时长内比较日志增长、审计队列和丢失增量。
+
+1. 在发布 ZIP 中运行 `sudo bash install.sh --process-birth-audit status` 并记录内核计数。运行 `sudo bash install.sh --process-birth-audit enable`，复查 `managed_fragment=1 active_success=1`。此入口独立管理 `/etc/audit/rules.d/51-edr-process-fork.rules` 和键 `edr_proc_fork` 的精确内核规则。若已有冲突的规则，按提示核对其所有者。
+2. 由部署方检查 `edr-agent.service` 当前合并配置中该变量的赋值，以及专用文件 `/etc/systemd/system/edr-agent.service.d/51-edr-process-fork.conf` 的归属。已有由管理员配置的相同赋值可沿用，冲突的配置应交给所有者处理。如需创建，使用 root 所有、不可由普通用户写入的专用文件，写入以下两行，并记录创建前状态。该文件独立于审计入口。
+
+   ```ini
+   [Service]
+   Environment=EDR_LINUX_AUDIT_FORK_IDENTITY=1
+   ```
+
+3. 仅在变更 Agent 服务配置时执行 `systemctl daemon-reload` 并重启 `edr-agent.service`。核对新进程该变量、近期服务日志及终端心跳，并以受控父子进程核对告警证据。审计 `status` 只描述规则的装载状态。进程连接器确认、时钟和内核生命周期证据齐备后，Agent 才可给符合规则的执行事件补充创建者。
+4. 如需恢复，仅移除本次新建且内容一致的 Agent 专用文件，保留原有赋值和其他单元配置。若发生了变更，重新加载 systemd 并重启 Agent。仅在本次新启用了审计源时执行 `sudo bash install.sh --process-birth-audit disable`，再用 `status` 核对恢复到原先记录的状态。两个审计入口均不重启 auditd，网络采集可独立启停。

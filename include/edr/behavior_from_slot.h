@@ -7,6 +7,7 @@
 #include <stdint.h>
 
 void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r);
+void edr_behavior_assign_event_id(char *out, size_t cap, int64_t time_ns);
 /* Bounded pre-queue observation: -1 unrelated/disabled, 0 protected canary or
  * active mass-write burst, 1 ordinary mass-write input. May attach an internal
  * content snapshot to r; it never emits a detection or response action. */

@@ -107,6 +107,75 @@ static int live_cases(void) {
   return 0;
 }
 
+static int witness(EdrLinuxLifecycleProof *proof, unsigned cpu, uint32_t seq, uint64_t stamp,
+                   EdrLinuxLifecycleKind kind, uint32_t pid, uint32_t parent) {
+  EdrLinuxLifecycleWitness event = {stamp, pid, parent, kind};
+  return edr_linux_lifecycle_observe(proof, cpu, seq, &event);
+}
+
+static void begin_proof(EdrLinuxLifecycleProof *proof) {
+  memset(proof, 0, sizeof(*proof));
+  proof->cpu[0].online = proof->cpu[1].online = 1;
+}
+
+static int lifecycle_cases(void) {
+  EdrLinuxLifecycleProof proof;
+  /* The parent audit may be read after the child's exec record. Evidence
+   * must follow the kernel chronology and both CPUs' complete watermarks. */
+  const EdrLinuxLifecycleWindow fork_receipt = {25, 60};
+  const EdrLinuxLifecycleWindow exec_receipt = {35, 56};
+  begin_proof(&proof);
+  REQUIRE(witness(&proof, 0, 7, 10, EDR_LINUX_LIFECYCLE_OTHER, 0, 0));
+  REQUIRE(witness(&proof, 1, 12, 12, EDR_LINUX_LIFECYCLE_OTHER, 0, 0));
+  REQUIRE(witness(&proof, 0, 8, 30, EDR_LINUX_LIFECYCLE_FORK, 42, 11));
+  REQUIRE(witness(&proof, 0, 9, 34, EDR_LINUX_LIFECYCLE_OTHER, 0, 0));
+  REQUIRE(witness(&proof, 1, 13, 40, EDR_LINUX_LIFECYCLE_EXEC, 42, 0));
+  REQUIRE(!edr_linux_lifecycle_creator(&proof, 42, 11, fork_receipt, exec_receipt));
+  REQUIRE(witness(&proof, 0, 10, 68, EDR_LINUX_LIFECYCLE_OTHER, 0, 0));
+  REQUIRE(!edr_linux_lifecycle_creator(&proof, 42, 11, fork_receipt, exec_receipt));
+  REQUIRE(witness(&proof, 1, 14, 69, EDR_LINUX_LIFECYCLE_OTHER, 0, 0));
+  REQUIRE(edr_linux_lifecycle_creator(&proof, 42, 11, fork_receipt, exec_receipt));
+  REQUIRE(!edr_linux_lifecycle_creator(&proof, 42, 12, fork_receipt, exec_receipt));
+  REQUIRE(!witness(&proof, 1, 16, 70, EDR_LINUX_LIFECYCLE_OTHER, 0, 0));
+  REQUIRE(!edr_linux_lifecycle_creator(&proof, 42, 11, fork_receipt, exec_receipt));
+
+  for (unsigned conflict = 0; conflict < 7; ++conflict) {
+    begin_proof(&proof);
+    REQUIRE(witness(&proof, 0, 7, 10, EDR_LINUX_LIFECYCLE_OTHER, 0, 0));
+    REQUIRE(witness(&proof, 1, 12, 12, EDR_LINUX_LIFECYCLE_OTHER, 0, 0));
+    /* A prior child lifetime stays distinct from the witnessed birth. */
+    REQUIRE(witness(&proof, 0, 8, 20, EDR_LINUX_LIFECYCLE_EXIT, 42, 0));
+    REQUIRE(witness(&proof, 0, 9, 30, EDR_LINUX_LIFECYCLE_FORK, 42, 11));
+    if (conflict == 1)
+      REQUIRE(witness(&proof, 0, 10, 38, EDR_LINUX_LIFECYCLE_FORK, 43, 11));
+    else if (conflict == 2)
+      REQUIRE(witness(&proof, 0, 10, 38, EDR_LINUX_LIFECYCLE_EXIT, 42, 0));
+    else if (conflict == 3)
+      REQUIRE(witness(&proof, 0, 10, 38, EDR_LINUX_LIFECYCLE_EXIT, 11, 0));
+    else if (conflict == 4)
+      REQUIRE(witness(&proof, 0, 10, 38, EDR_LINUX_LIFECYCLE_EXEC, 42, 0));
+    else if (conflict == 5)
+      REQUIRE(witness(&proof, 0, 10, 38, EDR_LINUX_LIFECYCLE_EXEC, 11, 0));
+    else
+      REQUIRE(witness(&proof, 0, 10, 38, EDR_LINUX_LIFECYCLE_OTHER, 0, 0));
+    REQUIRE(witness(&proof, 1, 13, 40, EDR_LINUX_LIFECYCLE_EXEC, 42, 0));
+    if (conflict == 6) {
+      REQUIRE(witness(&proof, 0, 11, 59, EDR_LINUX_LIFECYCLE_EXEC, 11, 0));
+      REQUIRE(witness(&proof, 0, 12, 68, EDR_LINUX_LIFECYCLE_OTHER, 0, 0));
+    } else {
+      REQUIRE(witness(&proof, 0, 11, 68, EDR_LINUX_LIFECYCLE_OTHER, 0, 0));
+    }
+    REQUIRE(witness(&proof, 1, 14, 69, EDR_LINUX_LIFECYCLE_OTHER, 0, 0));
+    REQUIRE(edr_linux_lifecycle_creator(&proof, 42, 11, fork_receipt, exec_receipt) ==
+            (conflict == 0));
+  }
+  /* History eviction cannot certify a now-unrepresented prior lifetime. */
+  for (unsigned i = 0; i <= EDR_LINUX_LIFECYCLE_WITNESSES; ++i)
+    REQUIRE(witness(&proof, 0, 13 + i, 80 + i, EDR_LINUX_LIFECYCLE_EXEC, 3, 0));
+  REQUIRE(!edr_linux_lifecycle_window_ready(&proof, fork_receipt));
+  return 0;
+}
+
 int main(void) {
-  return stat_and_clock_cases() || live_cases();
+  return stat_and_clock_cases() || live_cases() || lifecycle_cases();
 }

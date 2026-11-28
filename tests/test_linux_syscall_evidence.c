@@ -26,6 +26,7 @@ bool edr_event_bus_try_push(EdrEventBus *bus, const EdrEventSlot *slot) {
 }
 
 uint64_t edr_event_bus_dropped_total(EdrEventBus *bus) {(void)bus;return 0;}
+int edr_p0_rule_ir_fork_child_candidate(const char *name) {(void)name;return 0;}
 void edr_sensor_interest_get_status(EdrSensorInterestStatus *out) {memset(out,0,sizeof(*out));}
 void edr_adaptive_collection_get_status(EdrAdaptiveCollectionStatus *out) {memset(out,0,sizeof(*out));}
 
@@ -85,6 +86,8 @@ static void check_event(const char *line, int ebpf, const char *name, int known,
   }
   cJSON_Delete(context);
 }
+
+#include "linux_network_audit_cases.h"
 
 static void check_linux_chain(void) {
   static EdrBehaviorRecord r;
@@ -781,6 +784,9 @@ int main(void) {
   assert(object.type == EDR_EVENT_FILE_WRITE && !object.pid);
   assert(!object.process_name[0] && !object.exe_path[0]);
   assert(!strcmp(object.file_path, "/var/www/html/coverage.php"));
+  check_audit_network_result("yes", 0, 3389u);
+  check_audit_network_result("no", -EINPROGRESS, 5985u);
+  check_audit_network_result("no", -ECONNREFUSED, 5986u);
   check_independent_exec_sources();
   check_legacy_audit_file_records();
   check_audit_canary_decision();

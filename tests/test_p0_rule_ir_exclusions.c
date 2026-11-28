@@ -32,7 +32,8 @@ static int create_fixture(void) {
 #endif
 }
 
-static int write_bundle_effect(unsigned schema, const char *event, const char *condition, const char *effect) {
+static int write_bundle_rule(unsigned schema, const char *event, const char *condition,
+                             const char *effect, const char *id) {
   FILE *file = fopen(s_path, "wb");
   if (!file) return 0;
   int wrote = fprintf(file,
@@ -40,10 +41,14 @@ static int write_bundle_effect(unsigned schema, const char *event, const char *c
       "\"rules_bundle_version\":\"exclusion-contract\",\"rule_count\":1,"
       "\"sensor_interest_manifest_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
       "\"sensor_interest_manifest_hash_mode\":\"raw-json-v1-p0-artifact-sha256-zeroed\","
-      "\"rules\":[{\"effect\":\"%s\",\"id\":\"test\",\"event_type\":\"%s\",\"condition\":%s}]}",
-      schema, effect, event, condition);
+      "\"rules\":[{\"effect\":\"%s\",\"id\":\"%s\",\"event_type\":\"%s\",\"condition\":%s}]}",
+      schema, effect, id, event, condition);
   int closed = fclose(file);
   return wrote > 0 && closed == 0;
+}
+
+static int write_bundle_effect(unsigned schema, const char *event, const char *condition, const char *effect) {
+  return write_bundle_rule(schema, event, condition, effect, "test");
 }
 
 static int write_bundle(unsigned schema, const char *event, const char *condition) {
@@ -491,10 +496,55 @@ static int linux_actor_command_contract(void) {
  return 1;
 }
 
+static int linux_fork_creator_contract(void) {
+#ifdef __linux__
+  static const char condition[] =
+      "{\"process_name_regex_any\":[\"^sh$\"],\"parent_name_regex_any\":[\"^nginx$\"]}";
+  if (!write_bundle_rule(EDR_P0_RULE_IR_SCHEMA_VERSION, "process_create", condition,
+                         "security_alert", EDR_LINUX_FORK_CREATOR_RULE_ID) ||
+      !edr_p0_rule_ir_validate_candidate_path(s_path)) return 0;
+  edr_p0_rule_ir_reload();
+  if (!edr_p0_rule_ir_fork_child_candidate("sh") ||
+      edr_p0_rule_ir_fork_child_candidate("nginx")) return 0;
+  EdrBehaviorRecord r;
+  record_init(&r, EDR_EVENT_PROCESS_CREATE);
+  r.pid = 22;
+  r.parent_name[0] = '\0';
+  strcpy(r.process_name, "sh");
+  strcpy(r.syscall_sensor, "auditd");
+  strcpy(r.syscall_name, "execve");
+  r.syscall_success = r.syscall_success_known = 1;
+  if (!matches(&r, 0, "ordinary child with unknown parent image")) return 0;
+  strcpy(r.linux_audit_fork_creator, "nginx");
+  EdrP0RuleIrEvaluation evaluation;
+  EdrP0RuleIrMatch match;
+  if (!edr_p0_rule_ir_evaluate_record(&r, NULL, &evaluation)) return 0;
+  int scoped = evaluation.match_count == 1u &&
+      edr_p0_rule_ir_evaluation_get_match(&evaluation, 0, &match) &&
+      match.uses_fork_creator && !strcmp(match.rule_id, EDR_LINUX_FORK_CREATOR_RULE_ID);
+  edr_p0_rule_ir_evaluation_free(&evaluation);
+  if (!scoped || r.parent_name[0] || r.process_start_key) return 0;
+  r.syscall_success = 0;
+  if (!matches(&r, 0, "failed exec cannot hold creator observation")) return 0;
+  r.syscall_success = 1;
+  strcpy(r.linux_audit_fork_creator, "ordinary-parent");
+  if (!matches(&r, 0, "fork creator does not meet signed parent condition")) return 0;
+  strcpy(r.linux_audit_fork_creator, "nginx");
+  if (!load_rule("process_create", condition) ||
+      edr_p0_rule_ir_fork_child_candidate("sh") ||
+      !matches(&r, 0, "unrelated rule cannot borrow fork creator")) return 0;
+  r.linux_audit_fork_creator[0] = '\0';
+  strcpy(r.parent_name, "nginx");
+  if (!matches(&r, 1, "unrelated rule still uses its ordinary parent fact")) return 0;
+#endif
+  return 1;
+}
+
 int main(void) {
   int okay = create_fixture() && name_exclusions() && empty_and_path_exclusions() &&
              network_positive_path_quality() && unknown_source_quality_exclusions() &&
-             script_exclusions_require_observed_names() && file_process_paths() && candidate_contract() && parent_predicate_states() && evidence_purposes() && subject_command_purpose() && linux_actor_command_contract();
+             script_exclusions_require_observed_names() && file_process_paths() && candidate_contract() && parent_predicate_states() && evidence_purposes() && subject_command_purpose() && linux_actor_command_contract() &&
+             linux_fork_creator_contract();
   edr_p0_rule_ir_shutdown();
   if (s_path[0]) remove(s_path);
   if (!okay) fprintf(stderr, "P0 exclusion/actor-path contract failed\n");

@@ -19,13 +19,16 @@
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/inotify.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/timerfd.h>
@@ -39,11 +42,13 @@
 
 #include "edr/collector.h"
 #include "edr/adaptive_collection.h"
+#include "edr/behavior_from_slot.h"
 #include "edr/config.h"
 #include "edr/error.h"
 #include "edr/event_bus.h"
 #include "edr/heartbeat.h"
 #include "edr/pmfe.h"
+#include "edr/p0_rule_ir.h"
 #include "edr/sensor_interest.h"
 #include "edr/types.h"
 #include "linux_audit_process.h"
@@ -80,6 +85,7 @@ static int s_audit_thread_valid;
 static FILE *s_audit_fp;
 static int s_audit_clock_fd = -1;
 static uint64_t s_audit_clock_since_ns;
+static int s_audit_live_identity_on;
 static char s_audit_path[PATH_MAX];
 static int open_sensor_source(const char *path, int allow_fifo, int *is_fifo);
 static pthread_t s_ebpf_thread;
@@ -712,6 +718,8 @@ static int audit_clock_covers(uint64_t timestamp) {
   return 0;
 }
 
+#include "linux_audit_fork.inc"
+
 static bool audit_uid(const char *line, const char *key, uint32_t *out) {
   char value[16];
   copy_between_quotes(line, key, value, sizeof(value));
@@ -788,7 +796,7 @@ static void push_audit_event(const char *line, auparse_state_t *event) {
     slot.linux_audit_users.has_effective_uid = audit_uid(line, "euid=", &slot.linux_audit_users.effective_uid);
     slot.linux_audit_users.has_login_uid = audit_uid(line, "auid=", &slot.linux_audit_users.login_uid);
   }
-  if (event && (m->event_type == EDR_EVENT_PROCESS_CREATE ||
+  if (s_audit_live_identity_on && event && (m->event_type == EDR_EVENT_PROCESS_CREATE ||
                 (canary_configured && slot.linux_audit_mutation)) &&
       pid > 0 && (unsigned long)pid <= UINT32_MAX) {
     char success[8];
@@ -824,9 +832,22 @@ static void push_audit_event(const char *line, auparse_state_t *event) {
     s_health.powershell_visible |= (strstr(comm, "powershell") || strstr(exe, "powershell") ||
                                     strstr(comm, "pwsh") || strstr(exe, "pwsh")) ? 1 : 0;
   }
-  if (!edr_event_bus_try_push(s_bus, &slot)) {
-    s_health.collector_dropped++;
+  if (event && m->event_type == EDR_EVENT_PROCESS_CREATE && !slot.linux_child_start_ns &&
+      pid > 0 && (unsigned long)pid <= UINT32_MAX && s_audit_fork.ack) {
+    char success[8];
+    copy_between_quotes(line, "success=", success, sizeof(success));
+    long ppid = audit_long_field(line, "ppid=", 0);
+    const char *basename = exe[0] == '/' ? strrchr(exe, '/') + 1 : "";
+    if (!strcmp(success, "yes") && ppid > 0 && (unsigned long)ppid <= UINT32_MAX &&
+        edr_p0_rule_ir_fork_child_candidate(basename)) {
+      edr_behavior_assign_event_id(slot.linux_audit_fork_event_id,
+                                   sizeof(slot.linux_audit_fork_event_id), (int64_t)slot.timestamp_ns);
+      if (publish_audit_slot(&slot))
+        (void)audit_fork_defer_child(&slot, (uint32_t)ppid, (uint32_t)pid);
+      return;
+    }
   }
+  publish_audit_slot(&slot);
 }
 
 #include "linux_file_write_decode.inc"
@@ -1072,7 +1093,11 @@ static void audit_event_ready(auparse_state_t *au, auparse_cb_event_t kind, void
   if (kind != AUPARSE_CB_EVENT_READY || auparse_first_record(au) <= 0) return;
   do {
     if (auparse_get_type(au) == AUDIT_SYSCALL) {
-      push_audit_event(auparse_get_record_text(au), au);
+      const char *line = auparse_get_record_text(au);
+      if (line && s_audit_fork.ack)
+        audit_fork_parent_record(line, (uint64_t)auparse_get_time(au) * UINT64_C(1000000000) +
+                                         (uint64_t)auparse_get_milli(au) * UINT64_C(1000000));
+      push_audit_event(line, au);
       return;
     }
   } while (auparse_next_record(au) > 0);
@@ -1118,7 +1143,13 @@ static int audit_refresh_source(auparse_state_t *au) {
 
 static void *audit_thread_main(void *arg) {
   auparse_state_t *au = arg;
-  if (env_truthy("EDR_LINUX_AUDIT_PROCFS_IDENTITY")) {
+  s_audit_live_identity_on = env_truthy("EDR_LINUX_AUDIT_PROCFS_IDENTITY");
+  int fork_identity = 0;
+#ifndef EDR_LINUX_AUDIT_FORK_READER_ONLY
+  fork_identity = env_truthy("EDR_LINUX_AUDIT_FORK_IDENTITY") &&
+      !strcmp(s_audit_path, "/var/log/audit/audit.log");
+#endif
+  if (s_audit_live_identity_on || fork_identity) {
     s_audit_clock_fd = timerfd_create(CLOCK_REALTIME, TFD_NONBLOCK | TFD_CLOEXEC);
     if (!arm_audit_clock_guard()) {
       if (s_audit_clock_fd >= 0) close(s_audit_clock_fd);
@@ -1126,8 +1157,10 @@ static void *audit_thread_main(void *arg) {
       fprintf(stderr, "[collector_linux] audit process identity clock guard unavailable\n");
     }
   }
+  if (fork_identity && s_audit_clock_fd >= 0) audit_fork_start();
   char data[8192];
   while (!s_stop) {
+    audit_fork_drain_connector();
     size_t n = fread(data, 1u, sizeof(data), s_audit_fp);
     if (n && auparse_feed(au, data, n) != 0) {
       snprintf(s_health.auditd_last_error, sizeof(s_health.auditd_last_error), "parse_failed:%s", strerror(errno));
@@ -1137,8 +1170,10 @@ static void *audit_thread_main(void *arg) {
       snprintf(s_health.auditd_last_error, sizeof(s_health.auditd_last_error), "read_failed:%s", strerror(errno));
       break;
     }
+    if (fork_identity) audit_fork_publish_pending(0);
     if (feof(s_audit_fp)) {
       auparse_feed_age_events(au);
+      if (fork_identity) audit_fork_publish_pending(0);
       clearerr(s_audit_fp);
       int refresh = audit_refresh_source(au);
       if (refresh < 0) {
@@ -1150,6 +1185,10 @@ static void *audit_thread_main(void *arg) {
     }
   }
   if (auparse_flush_feed(au) != 0) s_health.collector_dropped++;
+  if (fork_identity) {
+    audit_fork_publish_pending(1);
+    audit_fork_disable();
+  }
   auparse_destroy(au);
   if (s_audit_clock_fd >= 0) close(s_audit_clock_fd);
   s_audit_clock_fd = -1;

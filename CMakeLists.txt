@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.19)
 cmake_policy(SET CMP0091 NEW)
 project(edr_agent
-  VERSION 3.2.647
+  VERSION 3.2.651
   DESCRIPTION "EDR endpoint agent"
   LANGUAGES C CXX
 )
@@ -66,6 +66,7 @@ endfunction()
 
 option(EDR_BUILD_TESTS "Build CTest smoke/regression targets" ON)
 option(EDR_WITH_LINUX_COLLECTOR "On Linux, build collector_linux.c instead of collector_stub.c" ON)
+option(EDR_LINUX_AUDIT_FORK_READER_ONLY "Disable live fork-creator capture while retaining its durable reader" OFF)
 option(EDR_WITH_LINUX_FILE_WRITE "Build the optional bounded native Linux file writer producer" OFF)
 set(EDR_AGENT_VERSION_STRING
   "${PROJECT_VERSION}"
@@ -724,6 +725,9 @@ else()
 endif()
 
 add_executable(edr_agent ${EDR_AGENT_SOURCES})
+if(EDR_LINUX_AUDIT_FORK_READER_ONLY AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_compile_definitions(edr_agent PRIVATE EDR_LINUX_AUDIT_FORK_READER_ONLY=1)
+endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set_property(TARGET edr_agent APPEND PROPERTY LINK_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/scripts/linux_isolate_host.sh"

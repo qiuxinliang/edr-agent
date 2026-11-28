@@ -112,7 +112,7 @@ static int identity_logon_present(const char *s) {
          strcmp(s, "0x0") != 0 && strcmp(s, "0X0") != 0;
 }
 
-static void edr_gen_event_id(char *out, size_t cap, int64_t time_ns) {
+void edr_behavior_assign_event_id(char *out, size_t cap, int64_t time_ns) {
   uint64_t s = atomic_fetch_add_explicit(&g_event_seq, 1u, memory_order_relaxed) + 1u;
   uint64_t nonce = atomic_load_explicit(&g_event_boot_nonce, memory_order_acquire);
   if (nonce == 0u) {
@@ -2251,7 +2251,13 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
   r->ransom_sample_process_start_key = slot->ransom_sample_process_start_key;
   r->ransom_content = slot->ransom_content;
   r->ransom_content_sampled = slot->ransom_content_sampled;
-  edr_gen_event_id(r->event_id, sizeof(r->event_id), r->event_time_ns);
+#ifdef __linux__
+  if (slot->linux_audit_fork_event_id[0] &&
+      memchr(slot->linux_audit_fork_event_id, '\0', sizeof(slot->linux_audit_fork_event_id)))
+    snprintf(r->event_id, sizeof(r->event_id), "%s", slot->linux_audit_fork_event_id);
+  else
+#endif
+    edr_behavior_assign_event_id(r->event_id, sizeof(r->event_id), r->event_time_ns);
 
   Etw1Fields ef;
   if (slot->size > 0 && etw1_parse(slot->data, slot->size, &ef) == 0) {
@@ -2652,6 +2658,16 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
       r->parent_pid_state == EDR_PARENT_PID_INVALID)
     edr_behavior_clear_parent_context(r);
 #ifdef __linux__
+  if (slot->type == EDR_EVENT_PROCESS_CREATE && !strcmp(r->syscall_sensor, "auditd") &&
+      r->pid && r->pid != r->ppid && edr_behavior_parent_pid_usable(r) &&
+      slot->linux_audit_fork_creator[0] &&
+      slot->linux_audit_fork_event_id[0] &&
+      memchr(slot->linux_audit_fork_event_id, '\0', sizeof(slot->linux_audit_fork_event_id)) &&
+      memchr(slot->linux_audit_fork_creator, '\0', sizeof(slot->linux_audit_fork_creator)) &&
+      !strpbrk(slot->linux_audit_fork_creator, "/\r\n")) {
+    snprintf(r->linux_audit_fork_creator, sizeof(r->linux_audit_fork_creator), "%s",
+             slot->linux_audit_fork_creator);
+  }
   if(slot->type==EDR_EVENT_PROCESS_CREATE && !strcmp(ef.prov,"ebpf") &&
      !ef.has_img && ef.linux_exe_basename[0]) {
     /* This identifies only the observed executable basename, not a resolved path. */

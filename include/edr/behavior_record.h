@@ -16,7 +16,7 @@
 #define EDR_BR_STR_LONG 4096u
 #define EDR_BR_STR_CMDLINE 8192u
 #define EDR_BR_STR_MID 512u
-#define EDR_BR_ID_LEN 48u
+#define EDR_BR_ID_LEN EDR_EVENT_ID_CAP
 #define EDR_BR_MAX_MITRE 8u
 /* Existing omission-list contract. This capped walk proves a minimum only. */
 #define EDR_LINUX_DEPTH_LIMIT_MARKER "source.process_chain_depth.limit128"
@@ -106,6 +106,7 @@ typedef struct {
 #ifdef __linux__
   EdrLinuxAuditUserObservation linux_audit_users;
   uint64_t linux_audit_parent_start_key;
+  char linux_audit_fork_creator[EDR_LINUX_FORK_CREATOR_NAME_CAP];
 #endif
   uint32_t priority;
 
@@ -286,6 +287,24 @@ static inline int edr_behavior_parent_pid_usable(const EdrBehaviorRecord *r) {
   return r && r->ppid != 0u &&
       edr_parent_pid_effective_state(r->ppid, r->parent_pid_state) == EDR_PARENT_PID_KNOWN;
 }
+
+#ifdef __linux__
+/* A typed collector observation or the closed, hash-checked deferred
+ * snapshot created for the same scoped rule. This grants no lifetime key. */
+static inline const char *edr_behavior_audit_fork_parent_name(const EdrBehaviorRecord *r) {
+  if (!r || r->type != EDR_EVENT_PROCESS_CREATE || !r->pid || r->pid == r->ppid ||
+      !edr_behavior_parent_pid_usable(r) || strcmp(r->syscall_sensor, "auditd") ||
+      !r->syscall_success_known || !r->syscall_success ||
+      (strcmp(r->syscall_name, "execve") && strcmp(r->syscall_name, "execveat")) ||
+      r->process_start_key || r->process_creation_filetime_100ns ||
+      r->parent_process_start_key || r->parent_process_creation_filetime_100ns) return NULL;
+  if (!r->linux_audit_fork_creator[0] ||
+      !memchr(r->linux_audit_fork_creator, '\0', sizeof(r->linux_audit_fork_creator)) ||
+      !strcmp(r->linux_audit_fork_creator, ".") || !strcmp(r->linux_audit_fork_creator, "..") ||
+      strpbrk(r->linux_audit_fork_creator, "/\\\r\n")) return NULL;
+  return r->linux_audit_fork_creator;
+}
+#endif
 
 /* Call only at a verified parent adoption boundary, never on decoded labels. */
 static inline void edr_behavior_bind_parent_context(EdrBehaviorRecord *r) {

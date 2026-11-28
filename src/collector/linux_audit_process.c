@@ -199,3 +199,103 @@ int edr_linux_audit_live_context(uint32_t pid, uint32_t parent_pid, const char *
   if (parent >= 0) close(parent);
   return match;
 }
+
+void edr_linux_lifecycle_reset(EdrLinuxLifecycleProof *proof) {
+  for (unsigned i = 0; i < EDR_LINUX_LIFECYCLE_CPUS; ++i) {
+    unsigned online = proof->cpu[i].online;
+    proof->cpu[i] = (EdrLinuxLifecycleCpu){0};
+    proof->cpu[i].online = online;
+  }
+  proof->next = proof->count = 0;
+  proof->discarded_through_ns = 0;
+}
+
+int edr_linux_lifecycle_observe(EdrLinuxLifecycleProof *proof, unsigned cpu, uint32_t sequence,
+                                const EdrLinuxLifecycleWitness *event) {
+  if (cpu >= EDR_LINUX_LIFECYCLE_CPUS || !proof->cpu[cpu].online || !event->monotonic_ns) {
+    edr_linux_lifecycle_reset(proof);
+    return 0;
+  }
+  EdrLinuxLifecycleCpu *lane = &proof->cpu[cpu];
+  if (lane->first_ns && (sequence != lane->sequence + UINT32_C(1) ||
+                         event->monotonic_ns < lane->last_ns)) {
+    edr_linux_lifecycle_reset(proof);
+    return 0;
+  }
+  if (!lane->first_ns) lane->first_ns = event->monotonic_ns;
+  lane->sequence = sequence;
+  lane->last_ns = event->monotonic_ns;
+  if (event->kind == EDR_LINUX_LIFECYCLE_OTHER) return 1;
+  if (proof->count == EDR_LINUX_LIFECYCLE_WITNESSES) {
+    uint64_t discarded = proof->event[proof->next].monotonic_ns;
+    if (discarded > proof->discarded_through_ns) proof->discarded_through_ns = discarded;
+  } else {
+    ++proof->count;
+  }
+  proof->event[proof->next] = *event;
+  proof->next = (proof->next + 1u) % EDR_LINUX_LIFECYCLE_WITNESSES;
+  return 1;
+}
+
+int edr_linux_lifecycle_window_ready(const EdrLinuxLifecycleProof *proof,
+                                     EdrLinuxLifecycleWindow window) {
+  int online = 0;
+  if (window.lower_ns <= proof->discarded_through_ns || window.upper_ns < window.lower_ns)
+    return 0;
+  for (unsigned i = 0; i < EDR_LINUX_LIFECYCLE_CPUS; ++i) {
+    const EdrLinuxLifecycleCpu *lane = &proof->cpu[i];
+    if (!lane->online) continue;
+    online = 1;
+    /* Connector drops are discoverable only after a later packet from that
+     * CPU. A just-seen matching event cannot itself certify the other CPUs. */
+    if (!lane->first_ns || lane->first_ns >= window.lower_ns ||
+        lane->last_ns <= window.upper_ns) return 0;
+  }
+  return online;
+}
+
+static int lifecycle_contains(EdrLinuxLifecycleWindow window, uint64_t stamp) {
+  return window.lower_ns <= stamp && stamp <= window.upper_ns;
+}
+
+int edr_linux_lifecycle_creator(const EdrLinuxLifecycleProof *proof, uint32_t child_pid,
+                                 uint32_t creator_pid, EdrLinuxLifecycleWindow audited_fork,
+                                 EdrLinuxLifecycleWindow audited_exec) {
+  if (!child_pid || !creator_pid || child_pid == creator_pid ||
+      !edr_linux_lifecycle_window_ready(proof, audited_fork) ||
+      !edr_linux_lifecycle_window_ready(proof, audited_exec)) return 0;
+  uint64_t fork_ns = 0, exec_ns = 0;
+  for (size_t i = 0; i < proof->count; ++i) {
+    const EdrLinuxLifecycleWitness *event = &proof->event[i];
+    if (event->kind == EDR_LINUX_LIFECYCLE_FORK && event->parent_pid == creator_pid &&
+        lifecycle_contains(audited_fork, event->monotonic_ns)) {
+      /* The audit syscall return is expressed in the caller's namespace.
+       * Reject overlap with another birth even when its host PID differs. */
+      if (fork_ns || event->pid != child_pid) return 0;
+      fork_ns = event->monotonic_ns;
+    }
+    if (event->pid == child_pid && event->kind == EDR_LINUX_LIFECYCLE_EXEC &&
+        lifecycle_contains(audited_exec, event->monotonic_ns)) {
+      if (exec_ns) return 0;
+      exec_ns = event->monotonic_ns;
+    }
+  }
+  if (!fork_ns || exec_ns <= fork_ns) return 0;
+  uint64_t receipt_end = audited_fork.upper_ns > audited_exec.upper_ns
+      ? audited_fork.upper_ns : audited_exec.upper_ns;
+  for (size_t i = 0; i < proof->count; ++i) {
+    const EdrLinuxLifecycleWitness *event = &proof->event[i];
+    if (event->pid == creator_pid && event->monotonic_ns >= fork_ns &&
+        event->monotonic_ns <= receipt_end) {
+      /* An observed transition makes this creator correlation ambiguous.
+       * Even a complete connector window certifies a fork-time creator only. */
+      return 0;
+    }
+    if (event->pid == child_pid &&
+        (event->kind == EDR_LINUX_LIFECYCLE_FORK || event->kind == EDR_LINUX_LIFECYCLE_EXIT) &&
+        event->monotonic_ns >= fork_ns && event->monotonic_ns <= exec_ns &&
+        !(event->pid == child_pid && event->kind == EDR_LINUX_LIFECYCLE_FORK &&
+          event->parent_pid == creator_pid && event->monotonic_ns == fork_ns)) return 0;
+  }
+  return 1;
+}

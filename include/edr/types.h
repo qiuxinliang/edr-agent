@@ -87,6 +87,11 @@ typedef struct {
   bool has_effective_uid, has_login_uid, has_parent_effective_uid;
 } EdrLinuxAuditUserObservation;
 #endif
+#define EDR_LINUX_FORK_CREATOR_NAME_CAP 256u
+#define EDR_LINUX_FORK_CREATOR_SOURCE "linux_audit_fork_creator"
+#define EDR_LINUX_FORK_CREATOR_RULE_ID "R-WS-LINUX-EXEC-001"
+
+#define EDR_EVENT_ID_CAP 48u
 
 typedef struct {
   uint8_t data[EDR_MAX_EVENT_PAYLOAD];
@@ -109,6 +114,10 @@ typedef struct {
    * ticks converted to nanoseconds since this boot. */
   uint64_t linux_child_start_ns, linux_parent_start_ns, linux_boot_epoch_s;
   EdrLinuxAuditUserObservation linux_audit_users;
+  /* Executable basename in the uniquely associated successful fork audit.
+   * This is creator evidence at birth and carries no process start key. */
+  char linux_audit_fork_creator[EDR_LINUX_FORK_CREATOR_NAME_CAP];
+  char linux_audit_fork_event_id[EDR_EVENT_ID_CAP];
   uint16_t linux_process_chain_depth;
   uint8_t linux_process_chain_depth_complete;
   uint8_t linux_process_chain_depth_present;

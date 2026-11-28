@@ -26,4 +26,50 @@ int edr_linux_audit_live_context(uint32_t pid, uint32_t parent_pid, const char *
                                  char *parent_exe, size_t parent_exe_cap,
                                  uint32_t *parent_effective_uid);
 
+#define EDR_LINUX_LIFECYCLE_CPUS 256u
+#define EDR_LINUX_LIFECYCLE_WITNESSES 1024u
+
+typedef enum {
+  EDR_LINUX_LIFECYCLE_OTHER,
+  EDR_LINUX_LIFECYCLE_FORK,
+  EDR_LINUX_LIFECYCLE_EXEC,
+  EDR_LINUX_LIFECYCLE_EXIT
+} EdrLinuxLifecycleKind;
+
+typedef struct {
+  uint64_t monotonic_ns;
+  uint32_t pid;
+  uint32_t parent_pid;
+  EdrLinuxLifecycleKind kind;
+} EdrLinuxLifecycleWitness;
+
+typedef struct {
+  uint64_t first_ns;
+  uint64_t last_ns;
+  uint32_t sequence;
+  unsigned online;
+} EdrLinuxLifecycleCpu;
+
+typedef struct {
+  EdrLinuxLifecycleCpu cpu[EDR_LINUX_LIFECYCLE_CPUS];
+  EdrLinuxLifecycleWitness event[EDR_LINUX_LIFECYCLE_WITNESSES];
+  size_t next, count;
+  uint64_t discarded_through_ns;
+} EdrLinuxLifecycleProof;
+
+typedef struct {
+  uint64_t lower_ns;
+  uint64_t upper_ns;
+} EdrLinuxLifecycleWindow;
+
+void edr_linux_lifecycle_reset(EdrLinuxLifecycleProof *proof);
+int edr_linux_lifecycle_observe(EdrLinuxLifecycleProof *proof, unsigned cpu, uint32_t sequence,
+                                const EdrLinuxLifecycleWitness *event);
+int edr_linux_lifecycle_window_ready(const EdrLinuxLifecycleProof *proof,
+                                     EdrLinuxLifecycleWindow window);
+/* Bind only occurrence witnesses. The fork timestamp is never a start key. */
+int edr_linux_lifecycle_creator(const EdrLinuxLifecycleProof *proof, uint32_t child_pid,
+                                 uint32_t creator_pid, EdrLinuxLifecycleWindow audited_fork,
+                                 EdrLinuxLifecycleWindow audited_exec);
+
 #endif
