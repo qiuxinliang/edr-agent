@@ -26,6 +26,13 @@ int edr_linux_audit_live_context(uint32_t pid, uint32_t parent_pid, const char *
                                  char *parent_exe, size_t parent_exe_cap,
                                  uint32_t *parent_effective_uid);
 
+/* Capture a same-tick candidate. The caller must prove continuity of both
+ * process generations from the audit events through the entire read. */
+int edr_linux_audit_recent_pair(uint32_t pid, uint32_t parent_pid, const char *audit_exe,
+                                uint64_t event_ns, uint64_t kernel_boot_s,
+                                uint64_t *child_ns, uint64_t *parent_ns,
+                                char *parent_exe, size_t parent_exe_cap);
+
 #define EDR_LINUX_LIFECYCLE_CPUS 256u
 #define EDR_LINUX_LIFECYCLE_WITNESSES 1024u
 
@@ -67,9 +74,12 @@ int edr_linux_lifecycle_observe(EdrLinuxLifecycleProof *proof, unsigned cpu, uin
                                 const EdrLinuxLifecycleWitness *event);
 int edr_linux_lifecycle_window_ready(const EdrLinuxLifecycleProof *proof,
                                      EdrLinuxLifecycleWindow window);
-/* Bind only occurrence witnesses. The fork timestamp is never a start key. */
+/* Bind occurrence witnesses. If supplied, report whether their continuity
+ * also authenticates the procfs read window. Occurrence times are not keys. */
 int edr_linux_lifecycle_creator(const EdrLinuxLifecycleProof *proof, uint32_t child_pid,
                                  uint32_t creator_pid, EdrLinuxLifecycleWindow audited_fork,
-                                 EdrLinuxLifecycleWindow audited_exec);
+                                 EdrLinuxLifecycleWindow audited_exec,
+                                 const EdrLinuxLifecycleWindow *snapshot,
+                                 int *snapshot_verified);
 
 #endif

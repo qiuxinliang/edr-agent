@@ -805,18 +805,17 @@ static void push_audit_event(const char *line, auparse_state_t *event) {
     uint32_t parent = ppid > 0 && (unsigned long)ppid <= UINT32_MAX ? (uint32_t)ppid : 0u;
     char parent_image[PATH_MAX];
     uint32_t parent_uid = UINT32_MAX;
+    uint64_t child_start, parent_start;
     if (!strcmp(success, "yes") && audit_clock_covers(slot.timestamp_ns) &&
         edr_linux_audit_live_context((uint32_t)pid, parent, exe, slot.timestamp_ns,
-            s_boot_epoch_s, &slot.linux_child_start_ns, &slot.linux_parent_start_ns,
+            s_boot_epoch_s, &child_start, &parent_start,
             parent_image, sizeof(parent_image), slot.linux_audit_mutation ? &parent_uid : NULL) &&
         audit_clock_covers(slot.timestamp_ns)) {
       slot.linux_boot_epoch_s = s_boot_epoch_s;
-      if (slot.linux_parent_start_ns) {
-        size_t room = sizeof(slot.data) - strlen((const char *)slot.data);
-        if (room < sizeof("parent_img=\n") + strlen(parent_image) ||
-            !audit_append_field((char *)slot.data, sizeof(slot.data), "parent_img", parent_image))
-          slot.linux_parent_start_ns = 0;
-        if (slot.linux_parent_start_ns && parent_uid != UINT32_MAX) {
+      slot.linux_child_start_ns = child_start;
+      if (parent_start && audit_append_parent_image(&slot, parent_image)) {
+        slot.linux_parent_start_ns = parent_start;
+        if (parent_uid != UINT32_MAX) {
           slot.linux_audit_users.parent_pid = parent;
           slot.linux_audit_users.parent_effective_uid = parent_uid;
           slot.linux_audit_users.has_parent_effective_uid = true;
@@ -842,9 +841,7 @@ static void push_audit_event(const char *line, auparse_state_t *event) {
         edr_p0_rule_ir_fork_child_candidate(basename)) {
       edr_behavior_assign_event_id(slot.linux_audit_fork_event_id,
                                    sizeof(slot.linux_audit_fork_event_id), (int64_t)slot.timestamp_ns);
-      if (publish_audit_slot(&slot))
-        (void)audit_fork_defer_child(&slot, (uint32_t)ppid, (uint32_t)pid);
-      return;
+      if (audit_fork_defer_child(&slot, (uint32_t)ppid, (uint32_t)pid, exe)) return;
     }
   }
   publish_audit_slot(&slot);

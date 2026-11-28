@@ -571,6 +571,94 @@ static void check_audit_process_identity_projection(void) {
   assert(!edr_behavior_parent_context_bound(&record));
 }
 
+static void observe_lifecycle(unsigned cpu, uint32_t seq, uint64_t time,
+                              EdrLinuxLifecycleKind kind, uint32_t pid, uint32_t ppid) {
+  EdrLinuxLifecycleWitness event = {time, pid, ppid, kind};
+  assert(edr_linux_lifecycle_observe(&s_audit_fork.connector, cpu, seq, &event));
+}
+
+static void check_recent_audit_publish(int reused, int stopping) {
+  unsigned char cpus[EDR_LINUX_LIFECYCLE_CPUS];
+  assert(audit_fork_cpu_mask(cpus));
+  memset(&s_audit_fork, 0, sizeof(s_audit_fork));
+  s_audit_fork.fd = -1;
+  s_audit_fork.ack = 1;
+  s_audit_clock_fd = timerfd_create(CLOCK_REALTIME, TFD_NONBLOCK | TFD_CLOEXEC);
+  assert(s_audit_clock_fd >= 0 && arm_audit_clock_guard());
+
+  AuditForkPending *entry = &s_audit_fork.pending[0];
+  EdrEventSlot *slot = &entry->slot;
+  slot->type = EDR_EVENT_PROCESS_CREATE;
+  slot->timestamp_ns = edr_realtime_ns();
+  s_boot_epoch_s = slot->timestamp_ns / UINT64_C(1000000000) - 10u;
+  snprintf((char *)slot->data, sizeof(slot->data),
+           "ETW1\nprov=auditd\nsensor=auditd\nsyscall_name=execve\n"
+           "syscall_success=true\nsyscall_result=0\npid=642\nppid=641\nimg=/fixture/sh\n");
+  slot->size = (uint32_t)strlen((char *)slot->data);
+  strcpy(slot->linux_audit_fork_event_id, "recent-exec-sample");
+  uint64_t now = audit_fork_clock(CLOCK_MONOTONIC);
+  uint64_t base = now - (reused ? AUDIT_FORK_SNAPSHOT_WAIT_NS : 0u) - 1000u;
+  entry->child = 642;
+  entry->creator = 641;
+  entry->clock_epoch = s_audit_clock_since_ns;
+  entry->interval = (EdrLinuxLifecycleWindow){base + 20, base + 40};
+  entry->snapshot = (EdrLinuxLifecycleWindow){base + 50, base + 70};
+  entry->child_start_ns = UINT64_C(4800000000);
+  entry->parent_start_ns = UINT64_C(4800000000); /* distinct PIDs, same tick */
+  strcpy(entry->parent_exe, "/fixture/nginx");
+  AuditForkSource *fork = &s_audit_fork.forks[0];
+  *fork = (AuditForkSource){.interval = {base + 5, base + 35}, .creator = 641,
+                            .child = 642, .name = "nginx"};
+  unsigned witness_cpu = EDR_LINUX_LIFECYCLE_CPUS;
+  for (unsigned i = 0; i < EDR_LINUX_LIFECYCLE_CPUS; ++i) {
+    s_audit_fork.connector.cpu[i].online = cpus[i];
+    if (!cpus[i]) continue;
+    observe_lifecycle(i, 1, base, EDR_LINUX_LIFECYCLE_OTHER, 0, 0);
+    if (witness_cpu == EDR_LINUX_LIFECYCLE_CPUS) witness_cpu = i;
+    else observe_lifecycle(i, 2, base + 90, EDR_LINUX_LIFECYCLE_OTHER, 0, 0);
+  }
+  assert(witness_cpu < EDR_LINUX_LIFECYCLE_CPUS);
+  observe_lifecycle(witness_cpu, 2, base + 12, EDR_LINUX_LIFECYCLE_FORK, 642, 641);
+  observe_lifecycle(witness_cpu, 3, base + 30, EDR_LINUX_LIFECYCLE_EXEC, 642, 0);
+  if (reused) {
+    observe_lifecycle(witness_cpu, 4, base + 43, EDR_LINUX_LIFECYCLE_EXIT, 642, 0);
+    observe_lifecycle(witness_cpu, 5, base + 46, EDR_LINUX_LIFECYCLE_FORK, 642, 641);
+  }
+  observe_lifecycle(witness_cpu, reused ? 6 : 4, base + 90, EDR_LINUX_LIFECYCLE_OTHER, 0, 0);
+  s_audit_fork.last_watermark_ns = now;
+  unsigned original = captured_count;
+  audit_fork_publish_pending(stopping);
+  assert(!entry->child && captured_count == original + (reused && !stopping ? 2u : 1u));
+
+  EdrBehaviorRecord record;
+  edr_behavior_from_slot(&captured, &record);
+  assert(!strcmp(record.event_id, "recent-exec-sample"));
+  if (reused || stopping) {
+    assert(record.process_start_key == 0 && !edr_behavior_parent_context_bound(&record));
+    assert(!strcmp(record.linux_audit_fork_creator, stopping ? "" : "nginx"));
+    if (reused && !stopping) {
+      edr_behavior_from_slot(&previous, &record);
+      assert(!strcmp(record.event_id, "recent-exec-sample"));
+      assert(!record.process_start_key && !record.linux_audit_fork_creator[0]);
+    }
+  } else {
+    assert(record.process_start_key == entry->child_start_ns);
+    assert(record.process_creation_filetime_100ns && edr_behavior_parent_context_bound(&record));
+    assert(!strcmp(record.parent_path, "/fixture/nginx") && !record.linux_audit_fork_creator[0]);
+    uint8_t encoded[8192];
+    size_t length = edr_behavior_record_encode_protobuf(&record, encoded, sizeof(encoded));
+    edr_v1_BehaviorEvent wire = edr_v1_BehaviorEvent_init_zero;
+    pb_istream_t stream = pb_istream_from_buffer(encoded, length);
+    assert(length && pb_decode(&stream, edr_v1_BehaviorEvent_fields, &wire));
+    assert(wire.process_start_key == record.process_start_key &&
+           wire.process_creation_filetime_100ns == record.process_creation_filetime_100ns);
+  }
+  audit_fork_disable();
+  close(s_audit_clock_fd);
+  s_audit_clock_fd = -1;
+  s_audit_clock_since_ns = 0;
+}
+
 static void check_independent_exec_sources(void) {
   const char *trace = "edr syscall=execve success=yes pid=171 ppid=170 start_ns=2500000 parent_start_ns=10000 exe_hex=\"2f73696d2f6e6d617000\" argv_len=5 argv_hex=\"6e6d617000\"";
   EdrCollectorHealth saved = s_health;
@@ -791,6 +879,9 @@ int main(void) {
   check_legacy_audit_file_records();
   check_audit_canary_decision();
   check_audit_process_identity_projection();
+  check_recent_audit_publish(0, 0);
+  check_recent_audit_publish(1, 0);
+  check_recent_audit_publish(0, 1);
   check_linux_chain();
   test_exec_depth();
   puts("linux_syscall_evidence ok");

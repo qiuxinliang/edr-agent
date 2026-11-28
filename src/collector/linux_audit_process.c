@@ -147,11 +147,19 @@ static int clock_for_event(uint64_t event_ns, uint64_t boot_s, uint64_t *upper) 
   return 1;
 }
 
-int edr_linux_audit_live_context(uint32_t pid, uint32_t parent_pid, const char *audit_exe,
-                                 uint64_t event_ns, uint64_t kernel_boot_s,
-                                 uint64_t *child_ns, uint64_t *parent_ns,
-                                 char *parent_exe, size_t parent_exe_cap,
-                                 uint32_t *parent_effective_uid) {
+static int snapshot_start(uint64_t ticks, unsigned hz, uint64_t upper, uint64_t event,
+                          int require_aged, uint64_t *start) {
+  if (require_aged) return edr_linux_audit_birth_in_event(ticks, hz, upper, event, start);
+  if (!ticks || ticks > UINT64_MAX / NS_PER_S) return 0;
+  *start = ticks * NS_PER_S / hz;
+  return *start != 0;
+}
+
+static int read_live_context(uint32_t pid, uint32_t parent_pid, const char *audit_exe,
+                             uint64_t event_ns, uint64_t kernel_boot_s, int require_aged,
+                             uint64_t *child_ns, uint64_t *parent_ns,
+                             char *parent_exe, size_t parent_exe_cap,
+                             uint32_t *parent_effective_uid) {
   if (!child_ns || !parent_ns || !parent_exe || !parent_exe_cap) return 0;
   *child_ns = *parent_ns = 0u;
   if (parent_effective_uid) *parent_effective_uid = UINT32_MAX;
@@ -178,7 +186,7 @@ int edr_linux_audit_live_context(uint32_t pid, uint32_t parent_pid, const char *
   char image[PROC_EXE_LIMIT], last_image[PROC_EXE_LIMIT], parent_image[PROC_EXE_LIMIT];
   int match = read_stat_at(child, pid, &first) && read_exe_at(child, image, sizeof(image)) &&
       !strcmp(image, audit_exe) && read_stat_at(child, pid, &last) && same_stat(&first, &last) &&
-      edr_linux_audit_birth_in_event(first.start_ticks, (unsigned)hz, upper, event_ns, child_ns);
+      snapshot_start(first.start_ticks, (unsigned)hz, upper, event_ns, require_aged, child_ns);
   /* Fork can fall in the parent's USER_HZ tick. The kernel PPID and
    * the stable /proc observations identify the distinct parent task. */
   uint32_t first_uid = UINT32_MAX, last_uid = UINT32_MAX;
@@ -191,13 +199,31 @@ int edr_linux_audit_live_context(uint32_t pid, uint32_t parent_pid, const char *
                         parent_effective_uid ? &last_uid : NULL) &&
       same_stat(&pfirst, &plast) && !strcmp(parent_image, last_image) &&
       strlen(parent_image) < parent_exe_cap &&
-      edr_linux_audit_birth_in_event(pfirst.start_ticks, (unsigned)hz, upper, event_ns, parent_ns)) {
+      snapshot_start(pfirst.start_ticks, (unsigned)hz, upper, event_ns, require_aged, parent_ns)) {
     memcpy(parent_exe, parent_image, strlen(parent_image) + 1u);
     if (parent_effective_uid && first_uid == last_uid) *parent_effective_uid = first_uid;
   }
   close(child);
   if (parent >= 0) close(parent);
   return match;
+}
+
+int edr_linux_audit_live_context(uint32_t pid, uint32_t parent_pid, const char *audit_exe,
+                                 uint64_t event_ns, uint64_t kernel_boot_s,
+                                 uint64_t *child_ns, uint64_t *parent_ns,
+                                 char *parent_exe, size_t parent_exe_cap,
+                                 uint32_t *parent_effective_uid) {
+  return read_live_context(pid, parent_pid, audit_exe, event_ns, kernel_boot_s, 1,
+                           child_ns, parent_ns, parent_exe, parent_exe_cap, parent_effective_uid);
+}
+
+int edr_linux_audit_recent_pair(uint32_t pid, uint32_t parent_pid, const char *audit_exe,
+                                uint64_t event_ns, uint64_t kernel_boot_s,
+                                uint64_t *child_ns, uint64_t *parent_ns,
+                                char *parent_exe, size_t parent_exe_cap) {
+  return read_live_context(pid, parent_pid, audit_exe, event_ns, kernel_boot_s, 0,
+                           child_ns, parent_ns, parent_exe, parent_exe_cap, NULL) &&
+         *parent_ns != 0;
 }
 
 void edr_linux_lifecycle_reset(EdrLinuxLifecycleProof *proof) {
@@ -260,7 +286,10 @@ static int lifecycle_contains(EdrLinuxLifecycleWindow window, uint64_t stamp) {
 
 int edr_linux_lifecycle_creator(const EdrLinuxLifecycleProof *proof, uint32_t child_pid,
                                  uint32_t creator_pid, EdrLinuxLifecycleWindow audited_fork,
-                                 EdrLinuxLifecycleWindow audited_exec) {
+                                 EdrLinuxLifecycleWindow audited_exec,
+                                 const EdrLinuxLifecycleWindow *snapshot,
+                                 int *snapshot_verified) {
+  if (snapshot_verified) *snapshot_verified = 0;
   if (!child_pid || !creator_pid || child_pid == creator_pid ||
       !edr_linux_lifecycle_window_ready(proof, audited_fork) ||
       !edr_linux_lifecycle_window_ready(proof, audited_exec)) return 0;
@@ -283,8 +312,14 @@ int edr_linux_lifecycle_creator(const EdrLinuxLifecycleProof *proof, uint32_t ch
   if (!fork_ns || exec_ns <= fork_ns) return 0;
   uint64_t receipt_end = audited_fork.upper_ns > audited_exec.upper_ns
       ? audited_fork.upper_ns : audited_exec.upper_ns;
+  int continuous = snapshot && snapshot_verified && exec_ns < snapshot->lower_ns &&
+      snapshot->lower_ns <= snapshot->upper_ns &&
+      edr_linux_lifecycle_window_ready(proof, (EdrLinuxLifecycleWindow){fork_ns, snapshot->upper_ns});
   for (size_t i = 0; i < proof->count; ++i) {
     const EdrLinuxLifecycleWitness *event = &proof->event[i];
+    if (continuous && event->monotonic_ns <= snapshot->upper_ns &&
+        ((event->pid == child_pid && event->monotonic_ns > exec_ns) ||
+         (event->pid == creator_pid && event->monotonic_ns >= fork_ns))) continuous = 0;
     if (event->pid == creator_pid && event->monotonic_ns >= fork_ns &&
         event->monotonic_ns <= receipt_end) {
       /* An observed transition makes this creator correlation ambiguous.
@@ -297,5 +332,6 @@ int edr_linux_lifecycle_creator(const EdrLinuxLifecycleProof *proof, uint32_t ch
         !(event->pid == child_pid && event->kind == EDR_LINUX_LIFECYCLE_FORK &&
           event->parent_pid == creator_pid && event->monotonic_ns == fork_ns)) return 0;
   }
+  if (snapshot_verified) *snapshot_verified = continuous;
   return 1;
 }

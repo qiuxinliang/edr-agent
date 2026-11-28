@@ -3,6 +3,7 @@
 #define AUDIT_FORK_SLOTS 128u
 #define AUDIT_FORK_PENDING 16u
 #define AUDIT_FORK_TIMEOUT_NS UINT64_C(8000000000)
+#define AUDIT_FORK_SNAPSHOT_WAIT_NS UINT64_C(1250000000)
 #define AUDIT_FORK_CLOCK_MARGIN_NS UINT64_C(2000000)
 #define AUDIT_FORK_WATERMARK_INTERVAL_NS UINT64_C(500000000)
 #define AUDIT_FORK_COVERAGE_ATTEMPTS 8u
@@ -17,6 +18,9 @@ typedef struct {
 typedef struct {
   EdrEventSlot slot;
   EdrLinuxLifecycleWindow interval;
+  EdrLinuxLifecycleWindow snapshot;
+  uint64_t child_start_ns, parent_start_ns;
+  char parent_exe[PATH_MAX];
   uint32_t creator, child;
   uint64_t clock_epoch;
 } AuditForkPending;
@@ -267,7 +271,14 @@ static int publish_audit_slot(const EdrEventSlot *slot) {
   return 0;
 }
 
-static int audit_fork_defer_child(const EdrEventSlot *slot, uint32_t creator, uint32_t child) {
+static int audit_append_parent_image(EdrEventSlot *slot, const char *parent_exe) {
+  size_t room = sizeof(slot->data) - strlen((const char *)slot->data);
+  return room >= sizeof("parent_img=\n") + strlen(parent_exe) &&
+      audit_append_field((char *)slot->data, sizeof(slot->data), "parent_img", parent_exe);
+}
+
+static int audit_fork_defer_child(const EdrEventSlot *slot, uint32_t creator, uint32_t child,
+                                  const char *exe) {
   EdrLinuxLifecycleWindow interval;
   if (!creator || !child || creator == child || !audit_fork_interval(slot->timestamp_ns, &interval)) return 0;
   for (unsigned i = 0; i < AUDIT_FORK_PENDING; ++i) {
@@ -276,6 +287,21 @@ static int audit_fork_defer_child(const EdrEventSlot *slot, uint32_t creator, ui
     pending->slot = *slot;
     pending->interval = interval;
     pending->clock_epoch = s_audit_clock_since_ns;
+    pending->snapshot = (EdrLinuxLifecycleWindow){0};
+    if (s_audit_live_identity_on) {
+      uint64_t before = audit_fork_clock(CLOCK_MONOTONIC);
+      if (before && edr_linux_audit_recent_pair(child, creator, exe, slot->timestamp_ns,
+              s_boot_epoch_s, &pending->child_start_ns, &pending->parent_start_ns,
+              pending->parent_exe, sizeof(pending->parent_exe))) {
+        uint64_t after = audit_fork_clock(CLOCK_MONOTONIC);
+        if (after >= before && audit_clock_covers(slot->timestamp_ns) &&
+            pending->clock_epoch == s_audit_clock_since_ns)
+          pending->snapshot = (EdrLinuxLifecycleWindow){before, after};
+      }
+    }
+    /* The normal record has one owner. Wait briefly only if a complete
+     * procfs read is available for validation. Keep the creator-only path. */
+    if (!pending->snapshot.lower_ns && !publish_audit_slot(slot)) return 1;
     pending->creator = creator;
     pending->child = child;
     return 1;
@@ -356,22 +382,49 @@ static void audit_fork_publish_pending(int stop) {
         audit_clock_covers(pending->slot.timestamp_ns) &&
         pending->clock_epoch == s_audit_clock_since_ns;
     const AuditForkSource *creator = NULL;
+    int snapshot_verified = 0;
+    int held = pending->snapshot.lower_ns != 0;
     if (healthy) {
       for (unsigned j = 0; j < AUDIT_FORK_SLOTS; ++j) {
         const AuditForkSource *fork = &s_audit_fork.forks[j];
         if (fork->child != pending->child || fork->creator != pending->creator) continue;
         may_need_watermark = 1;
+        int continuous = 0;
         if (!edr_linux_lifecycle_creator(&s_audit_fork.connector, pending->child,
-                                         pending->creator, fork->interval, pending->interval)) continue;
+                pending->creator, fork->interval, pending->interval,
+                held ? &pending->snapshot : NULL, &continuous)) continue;
         if (creator) {
           creator = NULL;
           healthy = 0;
           break;
         }
         creator = fork;
+        snapshot_verified = continuous;
       }
     }
-    if (creator && audit_fork_verify_cpu_map()) {
+    int creator_verified = creator && audit_fork_verify_cpu_map();
+    if (creator_verified && held && snapshot_verified &&
+        !strcmp(strrchr(pending->parent_exe, '/') + 1, creator->name) &&
+        audit_append_parent_image(&pending->slot, pending->parent_exe)) {
+      pending->slot.size = (uint32_t)strlen((const char *)pending->slot.data);
+      pending->slot.linux_child_start_ns = pending->child_start_ns;
+      pending->slot.linux_parent_start_ns = pending->parent_start_ns;
+      pending->slot.linux_boot_epoch_s = s_boot_epoch_s;
+      (void)publish_audit_slot(&pending->slot);
+      pending->child = 0;
+      continue;
+    }
+    healthy = healthy && s_audit_fork.ack;
+    if (held) {
+      if (healthy && !snapshot_verified && now >= pending->snapshot.lower_ns &&
+          now - pending->snapshot.lower_ns < AUDIT_FORK_SNAPSHOT_WAIT_NS) continue;
+      pending->snapshot = (EdrLinuxLifecycleWindow){0};
+      if (!publish_audit_slot(&pending->slot)) {
+        pending->child = 0;
+        continue;
+      }
+    }
+    if (creator_verified) {
       memcpy(pending->slot.linux_audit_fork_creator, creator->name, strlen(creator->name) + 1u);
       (void)publish_audit_slot(&pending->slot);
       pending->child = 0;

@@ -90,6 +90,23 @@ static int live_cases(void) {
   REQUIRE(edr_linux_audit_live_context((uint32_t)child, (uint32_t)getpid(), exe, event, boot,
                                       &kid, &dad, parent, sizeof(parent), &parent_uid));
   REQUIRE(kid && dad && kid > dad && !strcmp(parent, expected_parent) && parent_uid == geteuid());
+  const uint64_t child_start = kid, parent_start = dad;
+  struct timespec uptime;
+  REQUIRE(clock_gettime(CLOCK_BOOTTIME, &uptime) == 0);
+  uint64_t boot_time = realtime_ns() - ((uint64_t)uptime.tv_sec * UINT64_C(1000000000) +
+                                          (uint64_t)uptime.tv_nsec);
+  /* Use the real start tick with a same-tick audit timestamp. The aged
+   * check must still reject it. A lifecycle proof is required to use the read. */
+  uint64_t same_tick = boot_time + child_start;
+  REQUIRE(!edr_linux_audit_live_context((uint32_t)child, (uint32_t)getpid(), exe, same_tick,
+                                       boot, &kid, &dad, parent, sizeof(parent), NULL));
+  REQUIRE(edr_linux_audit_recent_pair((uint32_t)child, (uint32_t)getpid(), exe, same_tick,
+                                     boot, &kid, &dad, parent, sizeof(parent)));
+  REQUIRE(kid == child_start && dad == parent_start && !strcmp(parent, expected_parent));
+  REQUIRE(!edr_linux_audit_recent_pair((uint32_t)child, (uint32_t)child, exe, same_tick,
+                                      boot, &kid, &dad, parent, sizeof(parent)));
+  REQUIRE(!edr_linux_audit_recent_pair((uint32_t)child, (uint32_t)getpid(), "/wrong/exe", same_tick,
+                                      boot, &kid, &dad, parent, sizeof(parent)));
   REQUIRE(!edr_linux_audit_live_context((uint32_t)child, (uint32_t)getpid(), exe, old_event, boot,
                                        &kid, &dad, parent, sizeof(parent), &parent_uid));
   REQUIRE(kid == 0 && dad == 0 && !parent[0] && parent_uid == UINT32_MAX);
@@ -104,6 +121,8 @@ static int live_cases(void) {
   REQUIRE(!edr_linux_audit_live_context((uint32_t)child, (uint32_t)getpid(), exe, event, boot,
                                       &kid, &dad, parent, sizeof(parent), &parent_uid));
   REQUIRE(kid == 0 && dad == 0 && !parent[0] && parent_uid == UINT32_MAX);
+  REQUIRE(!edr_linux_audit_recent_pair((uint32_t)child, (uint32_t)getpid(), exe, same_tick,
+                                      boot, &kid, &dad, parent, sizeof(parent)));
   return 0;
 }
 
@@ -130,14 +149,33 @@ static int lifecycle_cases(void) {
   REQUIRE(witness(&proof, 0, 8, 30, EDR_LINUX_LIFECYCLE_FORK, 42, 11));
   REQUIRE(witness(&proof, 0, 9, 34, EDR_LINUX_LIFECYCLE_OTHER, 0, 0));
   REQUIRE(witness(&proof, 1, 13, 40, EDR_LINUX_LIFECYCLE_EXEC, 42, 0));
-  REQUIRE(!edr_linux_lifecycle_creator(&proof, 42, 11, fork_receipt, exec_receipt));
+  REQUIRE(!edr_linux_lifecycle_creator(&proof, 42, 11, fork_receipt, exec_receipt, NULL, NULL));
   REQUIRE(witness(&proof, 0, 10, 68, EDR_LINUX_LIFECYCLE_OTHER, 0, 0));
-  REQUIRE(!edr_linux_lifecycle_creator(&proof, 42, 11, fork_receipt, exec_receipt));
+  REQUIRE(!edr_linux_lifecycle_creator(&proof, 42, 11, fork_receipt, exec_receipt, NULL, NULL));
   REQUIRE(witness(&proof, 1, 14, 69, EDR_LINUX_LIFECYCLE_OTHER, 0, 0));
-  REQUIRE(edr_linux_lifecycle_creator(&proof, 42, 11, fork_receipt, exec_receipt));
-  REQUIRE(!edr_linux_lifecycle_creator(&proof, 42, 12, fork_receipt, exec_receipt));
-  REQUIRE(!witness(&proof, 1, 16, 70, EDR_LINUX_LIFECYCLE_OTHER, 0, 0));
-  REQUIRE(!edr_linux_lifecycle_creator(&proof, 42, 11, fork_receipt, exec_receipt));
+  REQUIRE(edr_linux_lifecycle_creator(&proof, 42, 11, fork_receipt, exec_receipt, NULL, NULL));
+  REQUIRE(!edr_linux_lifecycle_creator(&proof, 42, 12, fork_receipt, exec_receipt, NULL, NULL));
+  int verified = 0;
+  EdrLinuxLifecycleWindow snapshot = {42, 72};
+  REQUIRE(edr_linux_lifecycle_creator(&proof, 42, 11, fork_receipt, exec_receipt, &snapshot, &verified));
+  REQUIRE(!verified);
+  REQUIRE(witness(&proof, 0, 11, 73, EDR_LINUX_LIFECYCLE_OTHER, 0, 0));
+  REQUIRE(witness(&proof, 1, 15, 74, EDR_LINUX_LIFECYCLE_OTHER, 0, 0));
+  REQUIRE(edr_linux_lifecycle_creator(&proof, 42, 11, fork_receipt, exec_receipt, &snapshot, &verified));
+  REQUIRE(verified);
+  snapshot.lower_ns = 39;
+  REQUIRE(edr_linux_lifecycle_creator(&proof, 42, 11, fork_receipt, exec_receipt, &snapshot, &verified));
+  REQUIRE(!verified);
+  snapshot = (EdrLinuxLifecycleWindow){80, 90};
+  REQUIRE(witness(&proof, 0, 12, 79, EDR_LINUX_LIFECYCLE_EXIT, 42, 0));
+  REQUIRE(witness(&proof, 1, 16, 85, EDR_LINUX_LIFECYCLE_FORK, 42, 11));
+  REQUIRE(witness(&proof, 0, 13, 91, EDR_LINUX_LIFECYCLE_OTHER, 0, 0));
+  REQUIRE(witness(&proof, 1, 17, 92, EDR_LINUX_LIFECYCLE_OTHER, 0, 0));
+  REQUIRE(edr_linux_lifecycle_creator(&proof, 42, 11, fork_receipt, exec_receipt, &snapshot, &verified));
+  REQUIRE(!verified);
+  REQUIRE(!witness(&proof, 1, 19, 94, EDR_LINUX_LIFECYCLE_OTHER, 0, 0));
+  REQUIRE(!edr_linux_lifecycle_creator(&proof, 42, 11, fork_receipt, exec_receipt, &snapshot, &verified));
+  REQUIRE(!verified);
 
   for (unsigned conflict = 0; conflict < 7; ++conflict) {
     begin_proof(&proof);
@@ -166,7 +204,7 @@ static int lifecycle_cases(void) {
       REQUIRE(witness(&proof, 0, 11, 68, EDR_LINUX_LIFECYCLE_OTHER, 0, 0));
     }
     REQUIRE(witness(&proof, 1, 14, 69, EDR_LINUX_LIFECYCLE_OTHER, 0, 0));
-    REQUIRE(edr_linux_lifecycle_creator(&proof, 42, 11, fork_receipt, exec_receipt) ==
+    REQUIRE(edr_linux_lifecycle_creator(&proof, 42, 11, fork_receipt, exec_receipt, NULL, NULL) ==
             (conflict == 0));
   }
   /* History eviction cannot certify a now-unrepresented prior lifetime. */
