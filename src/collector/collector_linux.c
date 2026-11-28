@@ -604,7 +604,9 @@ static int audit_event_details(auparse_state_t *au, const LinuxAuditSyscallMap *
   int rename_destination_count = 0;
   int rename_source_regular = 0;
   int rename_target_exact = 0;
-  int rename_replacement_exact = 0;
+  char rename_replacement_path[PATH_MAX];
+  rename_replacement_path[0] = '\0';
+  int rename_create_matches_replacement = 0;
   if (auparse_first_record(au) <= 0) return 0;
   do {
     int type = auparse_get_type(au);
@@ -628,7 +630,15 @@ static int audit_event_details(auparse_state_t *au, const LinuxAuditSyscallMap *
       if (!kind) continue;
       int created = strcmp(kind, "CREATE") == 0;
       int deleted = strcmp(kind, "DELETE") == 0;
-      if (rename_target && created) ++rename_destination_count;
+      if (rename_target && created) {
+        ++rename_destination_count;
+        if (rename_replacement_path[0]) {
+          if (!audit_record_value(au, "name")) continue;
+          const char *path = auparse_interpret_realpath(au);
+          rename_create_matches_replacement = path && !strcmp(path, rename_replacement_path);
+          continue;
+        }
+      }
       if (rename_target && deleted) {
         ++rename_source_count;
         int regular = audit_path_regular(au);
@@ -638,11 +648,13 @@ static int audit_event_details(auparse_state_t *au, const LinuxAuditSyscallMap *
         if (rename_source_count == 1) {
           if (!audit_append_field(payload, cap, "old_file", old_path)) return 0;
           rename_source_regular = regular;
-        } else if (rename_source_count == 2 && regular && !got_path) {
+        } else if (rename_source_count == 2 && regular && !got_path &&
+                   strlen(old_path) < sizeof(rename_replacement_path)) {
           /* The kernel audits both existing objects as DELETE when a rename
            * replaces a destination. Either exact pathname can be a canary. */
           if (!audit_append_field(payload, cap, "file", old_path)) return 0;
-          rename_replacement_exact = got_path = 1;
+          snprintf(rename_replacement_path, sizeof(rename_replacement_path), "%s", old_path);
+          got_path = 1;
         }
         continue;
       }
@@ -670,7 +682,8 @@ static int audit_event_details(auparse_state_t *au, const LinuxAuditSyscallMap *
   } while (auparse_next_record(au) > 0);
   if (rename_source_regular &&
       ((rename_target_exact && rename_source_count == 1 && rename_destination_count == 1) ||
-       (rename_replacement_exact && rename_source_count == 2 && rename_destination_count == 0)))
+       (rename_replacement_path[0] && rename_source_count == 2 &&
+        (rename_destination_count == 0 || (rename_destination_count == 1 && rename_create_matches_replacement)))))
     slot->linux_audit_mutation = EDR_LINUX_AUDIT_MUTATION_RENAME;
   return (flags_field || direct_truncate) && !got_path ? -1 : 1;
 }

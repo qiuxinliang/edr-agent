@@ -430,6 +430,26 @@ static void check_audit_canary_decision(void) {
   edr_behavior_from_slot(&captured, &record);
   edr_behavior_enrich_file_activity(&record);
   assert(!record.linux_canary_mutation && !strstr(record.script_snippet, "ransom_canary=1"));
+  /* CentOS 7 auditd emits a CREATE referring to the replaced path as
+   * well as the two DELETE records. An unrelated CREATE is ambiguous. */
+  check_audit_file_operation(319, "arch=c000003e syscall=82 success=yes exit=0",
+      "item=2 name=\"/tmp/source.txt\" inode=669 mode=0100600 nametype=DELETE\n"
+      "type=PATH msg=audit(1700000000.001:319): item=3 name=\"/tmp/fixture.txt\" inode=671 mode=0100600 nametype=DELETE\n"
+      "type=PATH msg=audit(1700000000.001:319): item=4 name=\"/tmp/fixture.txt\" inode=669 mode=0100600 nametype=CREATE",
+      EDR_EVENT_FILE_RENAME, "/tmp/fixture.txt");
+  edr_behavior_from_slot(&captured, &record);
+  edr_behavior_enrich_file_activity(&record);
+  edr_detection_decision_evaluate(&record, &decision);
+  assert(record.linux_canary_mutation == EDR_LINUX_AUDIT_MUTATION_RENAME && !record.linux_canary_old_path);
+  assert(strstr(record.detection_context, "\"schema\":\"linux_canary_mutation_v1\""));
+  check_audit_file_operation(320, "arch=c000003e syscall=82 success=yes exit=0",
+      "item=2 name=\"/tmp/source.txt\" inode=669 mode=0100600 nametype=DELETE\n"
+      "type=PATH msg=audit(1700000000.001:320): item=3 name=\"/tmp/fixture.txt\" inode=671 mode=0100600 nametype=DELETE\n"
+      "type=PATH msg=audit(1700000000.001:320): item=4 name=\"/tmp/unrelated.txt\" inode=669 mode=0100600 nametype=CREATE",
+      EDR_EVENT_FILE_RENAME, "/tmp/fixture.txt");
+  edr_behavior_from_slot(&captured, &record);
+  edr_behavior_enrich_file_activity(&record);
+  assert(!record.linux_canary_mutation && !strstr(record.script_snippet, "ransom_canary=1"));
   unsetenv("EDR_RANSOM_CANARY_PATH");
 }
 
