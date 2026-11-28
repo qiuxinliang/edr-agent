@@ -80,6 +80,22 @@ static void check_canary_egress(EdrBehaviorRecord *r, uint8_t *frame, char *reas
   assert(event->pid==r->pid && strstr(event->ave_result_json,r->file_path));
   assert(strstr(event->ave_result_json,"\"evidence_version\":3"));
   assert(!strstr(event->ave_result_json,"synthetic.exe"));
+  event->has_linux_audit_users=true;
+  event->linux_audit_users.has_effective_uid=true;
+  event->linux_audit_users.effective_uid=0;
+  strcpy(event->linux_audit_users.local_name,"root");
+  event->linux_audit_users.has_login_uid=true;
+  event->linux_audit_users.login_uid=1000;
+  n=immutable_encode(event,frame);
+  assert(edr_egress_frame_validate(frame,n,reason,reason_cap));
+  event->linux_audit_users.has_parent_effective_uid=true;
+  n=immutable_encode(event,frame);
+  assert(!edr_egress_frame_validate(frame,n,reason,reason_cap));
+  event->linux_audit_users.has_parent_effective_uid=false;
+  event->linux_audit_users.login_uid=UINT32_MAX;
+  n=immutable_encode(event,frame);
+  assert(!edr_egress_frame_validate(frame,n,reason,reason_cap));
+  event->linux_audit_users.login_uid=1000;
   cJSON *legacy=cJSON_Parse(event->ave_result_json); assert(legacy);
   cJSON *legacy_engine=cJSON_GetObjectItemCaseSensitive(legacy,"engine_evidence");
   assert(cJSON_ReplaceItemInObjectCaseSensitive(legacy_engine,"schema",cJSON_CreateString("linux_canary_truncate_v1")));
@@ -87,6 +103,10 @@ static void check_canary_egress(EdrBehaviorRecord *r, uint8_t *frame, char *reas
   assert(strlen(legacy_text)<sizeof(event->ave_result_json));
   strcpy(event->ave_result_json,legacy_text);
   free(legacy_text); cJSON_Delete(legacy);
+  n=immutable_encode(event,frame);
+  assert(!edr_egress_frame_validate(frame,n,reason,reason_cap));
+  assert(edr_egress_event_project(event,reason,reason_cap));
+  assert(!event->has_linux_audit_users);
   n=immutable_encode(event,frame);
   assert(edr_egress_frame_validate(frame,n,reason,reason_cap));
 

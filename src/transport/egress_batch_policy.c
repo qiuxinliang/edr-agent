@@ -517,6 +517,31 @@ static int linux_canary_mutation_observed(const edr_v1_BehaviorEvent *ev,const c
     cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(control,"canary"));
 }
 
+static int local_account_label_valid(const char *name) {
+  for (const unsigned char *p=(const unsigned char *)name; *p; ++p) {
+    if (*p<=32 || *p>=127 || *p==':') return 0;
+  }
+  return 1;
+}
+
+static int linux_audit_users_valid(const edr_v1_BehaviorEvent *ev,const cJSON *ctx) {
+  if (!ev->has_linux_audit_users) return 1;
+  const cJSON *engine=cJSON_GetObjectItemCaseSensitive(ctx,"engine_evidence");
+  const edr_v1_LinuxAuditUsers *users=&ev->linux_audit_users;
+  if (ev->has_behavior_alert || cJSON_GetObjectItemCaseSensitive(ctx,"enforcement_terminal") ||
+      !same(ctx,"rule_id","agent_decision_v1") || !same(engine,"schema","linux_canary_mutation_v1") ||
+      !linux_canary_mutation_observed(ev,ctx)) return 0;
+  return (users->has_effective_uid || users->has_login_uid || users->has_parent_effective_uid) &&
+      (!users->has_effective_uid || users->effective_uid!=UINT32_MAX) &&
+      (!users->has_login_uid || users->login_uid!=UINT32_MAX) &&
+      (!users->has_parent_effective_uid ||
+        (users->parent_effective_uid!=UINT32_MAX && ev->has_parent_pid_state &&
+         ev->parent_pid_state==EDR_PARENT_PID_KNOWN && cJSON_HasObjectItem(engine,"parent"))) &&
+      (!users->local_name[0] || (users->has_effective_uid && local_account_label_valid(users->local_name))) &&
+      (!users->parent_local_name[0] ||
+        (users->has_parent_effective_uid && local_account_label_valid(users->parent_local_name)));
+}
+
 static const JsonField *standalone_fields(const edr_v1_BehaviorEvent *ev,const cJSON *ctx) {
   const cJSON *engine=cJSON_GetObjectItemCaseSensitive(ctx,"engine_evidence");
   if (!same(ctx,"rule_id","agent_decision_v1")) return NULL;
@@ -1121,6 +1146,7 @@ static int terminal_projection_valid(const edr_v1_BehaviorEvent *ev,int *resourc
     !strcmp(ev->exe_path,ev->image_path_canonical) && projected_evidence_valid(ev,1,resource_unavailable);
 }
 static int event_fields_valid(const edr_v1_BehaviorEvent *ev,cJSON *ctx,int *resource_unavailable) {
+  if (!linux_audit_users_valid(ev,ctx)) return 0;
   if (ev->has_behavior_alert) {
     cJSON *subject=object(ev->behavior_alert.user_subject_json);
     const JsonField *fields=subject_fields(subject);
@@ -1165,6 +1191,10 @@ static int event_fields_valid(const edr_v1_BehaviorEvent *ev,cJSON *ctx,int *res
 int edr_egress_event_project(edr_v1_BehaviorEvent *ev,char *reason,size_t cap) {
   if (!ev) return deny(reason,cap,"projection_arguments_invalid");
   cJSON *ctx=ev->ave_result_json[0]?object(ev->ave_result_json):NULL;
+  if (!linux_audit_users_valid(ev,ctx)) {
+    ev->has_linux_audit_users=false;
+    memset(&ev->linux_audit_users,0,sizeof(ev->linux_audit_users));
+  }
   /* Preserve complete local source evidence and malformed/unknown records.
    * They are subsequently held by admission, never repackaged as alerts. */
   if ((ev->ave_result_json[0] && !ctx) || same(ctx,"p0_disposition","NOT_EVALUABLE")) {
