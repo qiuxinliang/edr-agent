@@ -4728,6 +4728,10 @@ int edr_p0_rule_try_emit_with_command_facts_status(
   if (!br || !provided_facts) {
     return 0;
   }
+  int fork_supplement = 0;
+#ifdef __linux__
+  fork_supplement = br->linux_audit_fork_creator[0] != '\0';
+#endif
   const char *p0_env = getenv("EDR_P0_DIRECT_EMIT");
   if (!getenv_int01_disabled_on_zero("EDR_P0_DIRECT_EMIT")) {
     static int s_logged_once = 0;
@@ -4746,7 +4750,8 @@ int edr_p0_rule_try_emit_with_command_facts_status(
    * authority was unavailable. */
   if (edr_p0_source_only_ruleset_event_type(br->type) && !edr_p0_rule_ir_is_ready()) {
     edr_p0_rule_observe_validation_stage(br, "ruleset", "p0_ir_not_ready");
-    (void)edr_p0_rule_emit_ruleset_evaluation_gate(br, "p0_ir_not_ready");
+    if (!fork_supplement)
+      (void)edr_p0_rule_emit_ruleset_evaluation_gate(br, "p0_ir_not_ready");
     return 0;
   }
 
@@ -4823,10 +4828,7 @@ int edr_p0_rule_try_emit_with_command_facts_status(
     int gate_closed = 0;
     const char *delivery_gate;
     memset(&evaluation, 0, sizeof(evaluation));
-    const char *matcher_stage = "matcher";
-#ifdef __linux__
-    if (br->linux_audit_fork_creator[0]) matcher_stage = "fork_creator_matcher";
-#endif
+    const char *matcher_stage = fork_supplement ? "fork_creator_matcher" : "matcher";
     if (edr_p0_rule_ir_evaluate_record(br, provided_facts, &evaluation)) {
       edr_p0_rule_observe_validation_stage(
           br, matcher_stage,
@@ -4920,6 +4922,10 @@ int edr_p0_rule_try_emit_with_command_facts_status(
      * pressure) is fail-closed: never mix a legacy rule with unknown active
      * authority.  Record the registered source-only gate before returning;
      * it intentionally has no rule/bundle/action claim. */
+    if (fork_supplement) {
+      edr_p0_rule_observe_validation_stage(br, matcher_stage, "p0_ir_evaluation_unavailable");
+      return 0;
+    }
     if (edr_p0_source_only_ruleset_event_type(br->type) && edr_p0_rule_ir_is_ready()) {
       edr_p0_rule_observe_validation_stage(br, "matcher", "p0_ir_evaluation_unavailable");
       (void)edr_p0_rule_emit_ruleset_evaluation_gate(br, "p0_ir_evaluation_unavailable");
