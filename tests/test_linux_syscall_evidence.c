@@ -3,6 +3,10 @@
 #include "../src/collector/collector_linux.c"
 #include "edr/behavior_from_slot.h"
 #include "edr/detection_decision.h"
+#include "edr/behavior_proto.h"
+#include "edr/egress_batch_policy.h"
+#include "edr/v1/event.pb.h"
+#include <pb_decode.h>
 #include "edr/policy_v2.h"
 #include "cJSON.h"
 
@@ -358,14 +362,39 @@ static void check_audit_canary_decision(void) {
   config.policy_v2.ransomware_honey = 1;
   config.policy_v2.impact_mode = EDR_POLICY_MODE_ALERT;
   edr_policy_v2_configure(&config);
-  check_audit_file_operation(310, "arch=c000003e syscall=2 success=yes exit=0 a1=201",
+  check_audit_file_operation(310, "arch=c000003e syscall=2 success=yes exit=0 a1=201 uid=1001 auid=1001 euid=0",
       fixture, EDR_EVENT_FILE_WRITE, "/tmp/fixture.txt");
   edr_behavior_from_slot(&captured, &record);
   edr_behavior_enrich_file_activity(&record);
   edr_detection_decision_evaluate(&record, &decision);
   assert(record.linux_canary_mutation && !strcmp(decision.selection_action, "emit_alert"));
+  assert(record.linux_audit_users.has_effective_uid && record.linux_audit_users.effective_uid == 0);
+  assert(record.linux_audit_users.has_login_uid && record.linux_audit_users.login_uid == 1001);
+  assert(!record.linux_audit_users.has_parent_effective_uid);
   assert(strstr(record.detection_context, "\"schema\":\"linux_canary_mutation_v1\""));
   assert(strstr(record.detection_context, "\"confirmation_basis\":\"canary_mutation\""));
+
+  char reason[128];
+  static uint8_t frame[EDR_EGRESS_FRAME_MAX];
+  static edr_v1_BehaviorEvent wire;
+  strcpy(record.event_id, "linux-audit-users");
+  strcpy(record.endpoint_id, "ep");
+  strcpy(record.tenant_id, "t");
+  edr_detection_decision_evaluate(&record, &decision);
+  size_t size = edr_behavior_record_encode_protobuf(&record, frame, sizeof(frame));
+  assert(size && edr_egress_frame_validate(frame, size, reason, sizeof(reason)));
+  pb_istream_t stream = pb_istream_from_buffer(frame, size);
+  assert(pb_decode(&stream, edr_v1_BehaviorEvent_fields, &wire));
+  assert(wire.has_linux_audit_users && wire.linux_audit_users.has_effective_uid &&
+         wire.linux_audit_users.effective_uid == 0 &&
+         wire.linux_audit_users.has_login_uid && wire.linux_audit_users.login_uid == 1001 &&
+         !wire.linux_audit_users.has_parent_effective_uid);
+  record.linux_audit_users.pid++;
+  size = edr_behavior_record_encode_protobuf(&record, frame, sizeof(frame));
+  assert(size && edr_egress_frame_validate(frame, size, reason, sizeof(reason)));
+  stream = pb_istream_from_buffer(frame, size);
+  assert(pb_decode(&stream, edr_v1_BehaviorEvent_fields, &wire));
+  assert(!wire.has_linux_audit_users);
 
   config.policy_v2.impact_mode = EDR_POLICY_MODE_OBSERVE;
   edr_policy_v2_configure(&config);
@@ -386,12 +415,13 @@ static void check_audit_canary_decision(void) {
   edr_behavior_from_slot(&captured, &record);
   edr_behavior_enrich_file_activity(&record);
   assert(!record.linux_audit_mutation && !record.linux_canary_mutation);
-  check_audit_file_operation(313, "arch=c000003e syscall=76 success=yes exit=0",
+  check_audit_file_operation(313, "arch=c000003e syscall=76 success=yes exit=0 uid=1001 auid=4294967295 euid=-1",
       fixture, EDR_EVENT_FILE_WRITE, "/tmp/fixture.txt");
   edr_behavior_from_slot(&captured, &record);
   edr_behavior_enrich_file_activity(&record);
   edr_detection_decision_evaluate(&record, &decision);
   assert(record.linux_canary_mutation == EDR_LINUX_AUDIT_MUTATION_TRUNCATE);
+  assert(!record.linux_audit_users.has_effective_uid && !record.linux_audit_users.has_login_uid);
   assert(strstr(record.detection_context, "\"schema\":\"linux_canary_mutation_v1\""));
   check_audit_file_operation(314, "arch=c000003e syscall=87 success=yes exit=0",
       "item=0 name=\"/tmp/fixture.txt\" inode=669 mode=0100600 objtype=DELETE",

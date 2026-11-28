@@ -86,23 +86,24 @@ static int live_cases(void) {
   REQUIRE(kernel_image((uint32_t)child, exe, sizeof(exe)));
   REQUIRE(kernel_image((uint32_t)getpid(), expected_parent, sizeof(expected_parent)));
   uint64_t event = realtime_ns(), kid = 0, dad = 0;
+  uint32_t parent_uid = UINT32_MAX;
   REQUIRE(edr_linux_audit_live_context((uint32_t)child, (uint32_t)getpid(), exe, event, boot,
-                                      &kid, &dad, parent, sizeof(parent)));
-  REQUIRE(kid && dad && kid > dad && !strcmp(parent, expected_parent));
+                                      &kid, &dad, parent, sizeof(parent), &parent_uid));
+  REQUIRE(kid && dad && kid > dad && !strcmp(parent, expected_parent) && parent_uid == geteuid());
   REQUIRE(!edr_linux_audit_live_context((uint32_t)child, (uint32_t)getpid(), exe, old_event, boot,
-                                       &kid, &dad, parent, sizeof(parent)));
-  REQUIRE(kid == 0 && dad == 0 && !parent[0]);
+                                       &kid, &dad, parent, sizeof(parent), &parent_uid));
+  REQUIRE(kid == 0 && dad == 0 && !parent[0] && parent_uid == UINT32_MAX);
   REQUIRE(!edr_linux_audit_live_context((uint32_t)child, (uint32_t)getpid(), "/wrong/exe", event, boot,
-                                       &kid, &dad, parent, sizeof(parent)));
+                                       &kid, &dad, parent, sizeof(parent), &parent_uid));
   REQUIRE(edr_linux_audit_live_context((uint32_t)child, (uint32_t)child, exe, event, boot,
-                                      &kid, &dad, parent, sizeof(parent)));
-  REQUIRE(kid && !dad && !parent[0]);
+                                      &kid, &dad, parent, sizeof(parent), &parent_uid));
+  REQUIRE(kid && !dad && !parent[0] && parent_uid == UINT32_MAX);
   close(hold[1]);
   int status;
   REQUIRE(waitpid(child, &status, 0) == child && WIFEXITED(status));
   REQUIRE(!edr_linux_audit_live_context((uint32_t)child, (uint32_t)getpid(), exe, event, boot,
-                                      &kid, &dad, parent, sizeof(parent)));
-  REQUIRE(kid == 0 && dad == 0 && !parent[0]);
+                                      &kid, &dad, parent, sizeof(parent), &parent_uid));
+  REQUIRE(kid == 0 && dad == 0 && !parent[0] && parent_uid == UINT32_MAX);
   return 0;
 }
 

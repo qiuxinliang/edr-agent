@@ -712,6 +712,16 @@ static int audit_clock_covers(uint64_t timestamp) {
   return 0;
 }
 
+static bool audit_uid(const char *line, const char *key, uint32_t *out) {
+  char value[16];
+  copy_between_quotes(line, key, value, sizeof(value));
+  if (!value[0] || strspn(value, "0123456789") != strlen(value)) return false;
+  unsigned long long uid = strtoull(value, NULL, 10);
+  if (uid >= UINT32_MAX) return false;
+  *out = (uint32_t)uid;
+  return true;
+}
+
 static void push_audit_event(const char *line, auparse_state_t *event) {
   if (!s_bus || !line || !line[0]) {
     return;
@@ -773,6 +783,11 @@ static void push_audit_event(const char *line, auparse_state_t *event) {
   }
   int canary_configured = getenv("EDR_RANSOM_CANARY_PATH") || getenv("EDR_RANSOM_CANARY_PATH_FILE") ||
       getenv("EDR_RANSOM_CANARY_TOKENS") || getenv("EDR_RANSOM_CANARY_TOKENS_FILE");
+  if (canary_configured && slot.linux_audit_mutation && pid > 0 && (unsigned long)pid <= UINT32_MAX) {
+    slot.linux_audit_users.pid = (uint32_t)pid;
+    slot.linux_audit_users.has_effective_uid = audit_uid(line, "euid=", &slot.linux_audit_users.effective_uid);
+    slot.linux_audit_users.has_login_uid = audit_uid(line, "auid=", &slot.linux_audit_users.login_uid);
+  }
   if (event && (m->event_type == EDR_EVENT_PROCESS_CREATE ||
                 (canary_configured && slot.linux_audit_mutation)) &&
       pid > 0 && (unsigned long)pid <= UINT32_MAX) {
@@ -781,16 +796,23 @@ static void push_audit_event(const char *line, auparse_state_t *event) {
     long ppid = audit_long_field(line, "ppid=", 0);
     uint32_t parent = ppid > 0 && (unsigned long)ppid <= UINT32_MAX ? (uint32_t)ppid : 0u;
     char parent_image[PATH_MAX];
+    uint32_t parent_uid = UINT32_MAX;
     if (!strcmp(success, "yes") && audit_clock_covers(slot.timestamp_ns) &&
         edr_linux_audit_live_context((uint32_t)pid, parent, exe, slot.timestamp_ns,
             s_boot_epoch_s, &slot.linux_child_start_ns, &slot.linux_parent_start_ns,
-            parent_image, sizeof(parent_image)) && audit_clock_covers(slot.timestamp_ns)) {
+            parent_image, sizeof(parent_image), slot.linux_audit_mutation ? &parent_uid : NULL) &&
+        audit_clock_covers(slot.timestamp_ns)) {
       slot.linux_boot_epoch_s = s_boot_epoch_s;
       if (slot.linux_parent_start_ns) {
         size_t room = sizeof(slot.data) - strlen((const char *)slot.data);
         if (room < sizeof("parent_img=\n") + strlen(parent_image) ||
             !audit_append_field((char *)slot.data, sizeof(slot.data), "parent_img", parent_image))
           slot.linux_parent_start_ns = 0;
+        if (slot.linux_parent_start_ns && parent_uid != UINT32_MAX) {
+          slot.linux_audit_users.parent_pid = parent;
+          slot.linux_audit_users.parent_effective_uid = parent_uid;
+          slot.linux_audit_users.has_parent_effective_uid = true;
+        }
       }
     }
   }

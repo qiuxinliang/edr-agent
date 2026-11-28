@@ -2277,8 +2277,15 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
       }
     }
     if (!strcmp(r->syscall_sensor, "auditd") && r->syscall_result_known && r->syscall_result >= 0 &&
-        r->syscall_success_known && r->syscall_success)
+        r->syscall_success_known && r->syscall_success) {
       r->linux_audit_mutation = slot->linux_audit_mutation;
+#ifdef __linux__
+      if (r->linux_audit_mutation) {
+        r->linux_audit_users = slot->linux_audit_users;
+        r->linux_audit_users.has_parent_effective_uid = false;
+      }
+#endif
+    }
     r->kernel_file_write = slot->type == EDR_EVENT_FILE_WRITE &&
                            strcmp(ef.prov, "kfile") == 0;
     r->kernel_file_activity = is_file_activity_event(slot->type) &&
@@ -2677,6 +2684,10 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
       snprintf(r->parent_resolution_status, sizeof(r->parent_resolution_status), "RESOLVED");
       snprintf(r->parent_resolution_source, sizeof(r->parent_resolution_source), "live_parent_generation");
       edr_behavior_bind_parent_context(r);
+      if (r->linux_audit_mutation && slot->linux_audit_users.has_parent_effective_uid) {
+        r->linux_audit_users.has_parent_effective_uid = true;
+        r->linux_audit_parent_start_key = slot->linux_parent_start_ns;
+      }
     }
   }
   if (slot->type == EDR_EVENT_PROCESS_CREATE && !strcmp(r->syscall_sensor, "ebpf") &&

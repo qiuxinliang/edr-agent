@@ -1191,6 +1191,14 @@ static int event_fields_valid(const edr_v1_BehaviorEvent *ev,cJSON *ctx,int *res
 int edr_egress_event_project(edr_v1_BehaviorEvent *ev,char *reason,size_t cap) {
   if (!ev) return deny(reason,cap,"projection_arguments_invalid");
   cJSON *ctx=ev->ave_result_json[0]?object(ev->ave_result_json):NULL;
+  if (ev->has_linux_audit_users && ev->linux_audit_users.has_parent_effective_uid) {
+    const cJSON *engine=cJSON_GetObjectItemCaseSensitive(ctx,"engine_evidence");
+    if (!cJSON_IsObject(cJSON_GetObjectItemCaseSensitive(engine,"parent"))) {
+      ev->linux_audit_users.has_parent_effective_uid=false;
+      ev->linux_audit_users.parent_effective_uid=0;
+      ev->linux_audit_users.parent_local_name[0]=0;
+    }
+  }
   if (!linux_audit_users_valid(ev,ctx)) {
     ev->has_linux_audit_users=false;
     memset(&ev->linux_audit_users,0,sizeof(ev->linux_audit_users));

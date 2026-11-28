@@ -80,6 +80,14 @@ typedef struct {
   uint8_t region_count;
 } EdrRansomContentSample;
 
+#ifdef __linux__
+typedef struct {
+  uint32_t pid, parent_pid;
+  uint32_t effective_uid, login_uid, parent_effective_uid;
+  bool has_effective_uid, has_login_uid, has_parent_effective_uid;
+} EdrLinuxAuditUserObservation;
+#endif
+
 typedef struct {
   uint8_t data[EDR_MAX_EVENT_PAYLOAD];
   uint32_t size;
@@ -100,6 +108,7 @@ typedef struct {
    * eBPF uses task start_boottime; auditd uses validated live /proc start
    * ticks converted to nanoseconds since this boot. */
   uint64_t linux_child_start_ns, linux_parent_start_ns, linux_boot_epoch_s;
+  EdrLinuxAuditUserObservation linux_audit_users;
   uint16_t linux_process_chain_depth;
   uint8_t linux_process_chain_depth_complete;
   uint8_t linux_process_chain_depth_present;

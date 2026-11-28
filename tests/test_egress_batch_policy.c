@@ -91,7 +91,9 @@ static void check_canary_egress(EdrBehaviorRecord *r, uint8_t *frame, char *reas
   event->linux_audit_users.has_parent_effective_uid=true;
   n=immutable_encode(event,frame);
   assert(!edr_egress_frame_validate(frame,n,reason,reason_cap));
-  event->linux_audit_users.has_parent_effective_uid=false;
+  assert(edr_egress_event_project(event,reason,reason_cap));
+  assert(event->has_linux_audit_users && event->linux_audit_users.has_effective_uid &&
+         !event->linux_audit_users.has_parent_effective_uid);
   event->linux_audit_users.login_uid=UINT32_MAX;
   n=immutable_encode(event,frame);
   assert(!edr_egress_frame_validate(frame,n,reason,reason_cap));

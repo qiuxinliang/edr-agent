@@ -21,7 +21,7 @@ static int read_uint(const char *text, const char **end, uint64_t *out) {
   errno = 0;
   char *tail;
   unsigned long long v = strtoull(text, &tail, 10);
-  if (errno || (*tail != ' ' && *tail != '\n' && *tail != '\0')) return 0;
+  if (errno || (*tail != ' ' && *tail != '\t' && *tail != '\n' && *tail != '\0')) return 0;
   *out = (uint64_t)v;
   *end = tail;
   return 1;
@@ -72,6 +72,28 @@ static int read_stat_at(int dir, uint32_t pid, EdrLinuxProcStat *out) {
   return edr_linux_audit_parse_stat(text, pid, out);
 }
 
+static uint32_t read_effective_uid_at(int dir) {
+  char text[4096];
+  int fd = openat(dir, "status", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) return UINT32_MAX;
+  ssize_t n = read(fd, text, sizeof(text) - 1u);
+  close(fd);
+  if (n <= 0) return UINT32_MAX;
+  text[n] = '\0';
+  const char *cursor = strstr(text, "\nUid:");
+  if (!cursor) return UINT32_MAX;
+  const char *end = strchr(cursor + 1, '\n');
+  if (!end) return UINT32_MAX;
+  cursor += 5;
+  uint64_t real_uid, effective_uid;
+  cursor += strspn(cursor, " \t");
+  if (!read_uint(cursor, &cursor, &real_uid) || cursor >= end) return UINT32_MAX;
+  cursor += strspn(cursor, " \t");
+  if (!read_uint(cursor, &cursor, &effective_uid) || cursor >= end ||
+      effective_uid >= UINT32_MAX) return UINT32_MAX;
+  return (uint32_t)effective_uid;
+}
+
 static int read_exe_at(int dir, char *path, size_t cap) {
   if (cap < 2u) return 0;
   ssize_t n = readlinkat(dir, "exe", path, cap - 1u);
@@ -79,6 +101,19 @@ static int read_exe_at(int dir, char *path, size_t cap) {
   path[n] = '\0';
   /* These characters cannot survive this collector's text field encoding. */
   return !strpbrk(path, "\r\n");
+}
+
+static int read_parent_initial(int dir, uint32_t pid, EdrLinuxProcStat *stat, char *path,
+                               size_t cap, uint32_t *uid) {
+  if (!read_stat_at(dir, pid, stat) || !read_exe_at(dir, path, cap)) return 0;
+  if (uid) *uid = read_effective_uid_at(dir);
+  return 1;
+}
+
+static int read_parent_final(int dir, uint32_t pid, EdrLinuxProcStat *stat, char *path,
+                             size_t cap, uint32_t *uid) {
+  if (uid) *uid = read_effective_uid_at(dir);
+  return read_stat_at(dir, pid, stat) && read_exe_at(dir, path, cap);
 }
 
 static int open_pid_dir(int proc, uint32_t pid) {
@@ -115,9 +150,11 @@ static int clock_for_event(uint64_t event_ns, uint64_t boot_s, uint64_t *upper) 
 int edr_linux_audit_live_context(uint32_t pid, uint32_t parent_pid, const char *audit_exe,
                                  uint64_t event_ns, uint64_t kernel_boot_s,
                                  uint64_t *child_ns, uint64_t *parent_ns,
-                                 char *parent_exe, size_t parent_exe_cap) {
+                                 char *parent_exe, size_t parent_exe_cap,
+                                 uint32_t *parent_effective_uid) {
   if (!child_ns || !parent_ns || !parent_exe || !parent_exe_cap) return 0;
   *child_ns = *parent_ns = 0u;
+  if (parent_effective_uid) *parent_effective_uid = UINT32_MAX;
   parent_exe[0] = '\0';
   uint64_t upper;
   long hz = sysconf(_SC_CLK_TCK);
@@ -144,16 +181,19 @@ int edr_linux_audit_live_context(uint32_t pid, uint32_t parent_pid, const char *
       edr_linux_audit_birth_in_event(first.start_ticks, (unsigned)hz, upper, event_ns, child_ns);
   /* Fork can fall in the parent's USER_HZ tick. The kernel PPID and
    * the stable /proc observations identify the distinct parent task. */
+  uint32_t first_uid = UINT32_MAX, last_uid = UINT32_MAX;
   if (match && parent >= 0 && first.parent_pid == parent_pid &&
-      read_stat_at(parent, parent_pid, &pfirst) && pfirst.start_ticks <= first.start_ticks &&
-      read_exe_at(parent, parent_image, sizeof(parent_image)) &&
+      read_parent_initial(parent, parent_pid, &pfirst, parent_image, sizeof(parent_image),
+                          parent_effective_uid ? &first_uid : NULL) && pfirst.start_ticks <= first.start_ticks &&
       read_stat_at(child, pid, &last) && same_stat(&first, &last) &&
       read_exe_at(child, last_image, sizeof(last_image)) && !strcmp(image, last_image) &&
-      read_stat_at(parent, parent_pid, &plast) && same_stat(&pfirst, &plast) &&
-      read_exe_at(parent, last_image, sizeof(last_image)) && !strcmp(parent_image, last_image) &&
+      read_parent_final(parent, parent_pid, &plast, last_image, sizeof(last_image),
+                        parent_effective_uid ? &last_uid : NULL) &&
+      same_stat(&pfirst, &plast) && !strcmp(parent_image, last_image) &&
       strlen(parent_image) < parent_exe_cap &&
       edr_linux_audit_birth_in_event(pfirst.start_ticks, (unsigned)hz, upper, event_ns, parent_ns)) {
     memcpy(parent_exe, parent_image, strlen(parent_image) + 1u);
+    if (parent_effective_uid && first_uid == last_uid) *parent_effective_uid = first_uid;
   }
   close(child);
   if (parent >= 0) close(parent);

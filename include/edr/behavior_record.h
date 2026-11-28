@@ -103,6 +103,10 @@ typedef struct {
   uint8_t linux_audit_mutation;
   uint8_t linux_canary_mutation;
   uint8_t linux_canary_old_path;
+#ifdef __linux__
+  EdrLinuxAuditUserObservation linux_audit_users;
+  uint64_t linux_audit_parent_start_key;
+#endif
   uint32_t priority;
 
   /* Linux collector facts, kept separate from command/script text. Missing

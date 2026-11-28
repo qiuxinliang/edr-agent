@@ -18,10 +18,12 @@ int edr_linux_audit_birth_in_event(uint64_t ticks, unsigned hz, uint64_t upper_b
                                    uint64_t event_ns, uint64_t *start_ns);
 
 /* Snapshot a live /proc process only after its successful audit exec. The
- * executable names in the outputs are /proc observations. */
+ * executable names in the outputs are /proc observations. If requested,
+ * parent_effective_uid reports the stable live snapshot, or UINT32_MAX. */
 int edr_linux_audit_live_context(uint32_t pid, uint32_t parent_pid, const char *audit_exe,
                                  uint64_t event_ns, uint64_t kernel_boot_s,
                                  uint64_t *child_ns, uint64_t *parent_ns,
-                                 char *parent_exe, size_t parent_exe_cap);
+                                 char *parent_exe, size_t parent_exe_cap,
+                                 uint32_t *parent_effective_uid);
 
 #endif
