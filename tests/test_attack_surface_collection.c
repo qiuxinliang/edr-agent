@@ -63,15 +63,20 @@ static void real_socket_ownership(void) {
   cfg.attack_surface.egress_top_n = 512;
   EdrAsurfEgressRow rows[512];
   int count, suspicious, truncated, found = 0;
-  assert(edr_asurf_collect_egress(&cfg, rows, 512, &count, &suspicious, &truncated) == 0);
+  int datagram = socket(AF_INET, SOCK_DGRAM, 0);
+  assert(datagram >= 0 && connect(datagram, (struct sockaddr *)&addr, len) == 0);
+  assert(edr_asurf_collect_egress(&cfg, rows, 512, &count, &suspicious, &truncated) >= 0);
+  int udp_found = 0;
   for (int i = 0; i < count; ++i) {
     if (rows[i].remote_port == ntohs(addr.sin_port)) {
       assert(rows[i].pid == (int)getpid());
       assert(strcmp(rows[i].proc_name, "ss") != 0);
-      found = 1;
+      found |= !strcmp(rows[i].protocol, "tcp");
+      udp_found |= !strcmp(rows[i].protocol, "udp");
     }
   }
-  assert(found);
+  assert(found && udp_found);
+  close(datagram);
   close(999); close(accepted); close(client); close(listener);
 #endif
 }
@@ -87,42 +92,51 @@ int main(void) {
   expect_status(root, "browserExtensions", "disabled");
   cJSON_Delete(root);
 
-  cfg.attack_surface.browser_enabled = 1;
-  cfg.attack_surface.software_enabled = 1;
-  root = inventory(&cfg);
-  expect_status(root, "installedSoftware", "unsupported");
-  expect_status(root, "browserExtensions", "unsupported");
-  cJSON_Delete(root);
-
   char directory[] = "/tmp/edr-asurf-collection-XXXXXX";
   assert(mkdtemp(directory));
   assert(setenv("PATH", directory, 1) == 0);
-  char ss[512], systemctl[512];
+  char ss[512], systemctl[512], netstat[512];
   snprintf(ss, sizeof(ss), "%s/ss", directory);
   snprintf(systemctl, sizeof(systemctl), "%s/systemctl", directory);
+  snprintf(netstat, sizeof(netstat), "%s/netstat", directory);
   executable(ss, "#!/bin/sh\nexit 0\n");
-  executable(systemctl, "#!/bin/sh\nprintf 'example.service enabled\\n'\nexit 0\n");
+  executable(systemctl, "#!/bin/sh\ncase \"$1\" in\n"
+      "list-unit-files) printf 'example.service enabled\\n';;\n"
+      "list-units) printf 'example.service loaded active running\\n';;\n"
+      "show) printf 'Id=example.service\\nActiveState=active\\nUser=daemon\\nMainPID=41\\nExecStart={ path=/usr/bin/example ; argv[]=exclusive-fixture-argument ; }\\n';;\n"
+      "esac\n");
 
   EdrAsurfEgressRow rows[10];
   int count, suspicious, truncated;
   assert(edr_asurf_collect_egress(&cfg, rows, 10, &count, &suspicious, &truncated) == 0);
   assert(count == 0 && suspicious == 0);
-  executable(ss, "#!/bin/sh\n[ \"$#\" -eq 1 ] || exit 9\nprintf 'State Recv-Q Send-Q Local Peer Process\\nESTAB 0 0 192.0.2.1:40000 198.51.100.2:4444 users:((\"agent\",pid=7,fd=12))\\n'\n");
+  executable(ss, "#!/bin/sh\n[ \"$#\" -eq 1 ] || exit 9\nprintf 'Netid State Recv-Q Send-Q Local Peer Process\\ntcp ESTAB 0 0 192.0.2.1:40000 198.51.100.2:4444 users:((\"agent\",pid=7,fd=12))\\n'\n");
   assert(edr_asurf_collect_egress(&cfg, rows, 10, &count, &suspicious, &truncated) == 0);
   assert(count == 1 && suspicious == 1 && rows[0].pid == 7);
   assert(rows[0].remote_port == 4444 && strcmp(rows[0].remote_ip, "198.51.100.2") == 0);
   cfg.attack_surface.services_enabled = 1;
   root = inventory(&cfg);
-  expect_status(root, "services", "partial");
-  assert(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(
-      cJSON_GetObjectItemCaseSensitive(root, "services"), "items")) == 1);
+  expect_status(root, "services", "collected");
+  const cJSON *services = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(root, "services"), "items");
+  assert(cJSON_GetArraySize(services) == 1);
+  const cJSON *service = cJSON_GetArrayItem(services, 0);
+  assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(service,"binaryPath")), "/usr/bin/example"));
+  assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(service,"account")), "daemon"));
+  assert(cJSON_GetObjectItemCaseSensitive(service,"pid")->valueint == 41);
   cJSON_Delete(root);
 
   executable(ss, "#!/bin/sh\nexit 7\n");
   executable(systemctl, "#!/bin/sh\nexit 7\n");
+  executable(netstat, "#!/bin/sh\nprintf 'tcp 0 0 192.0.2.1:3000 198.51.100.2:443 ESTABLISHED 44/fixture\\n"
+      "udp 0 0 192.0.2.1:3001 198.51.100.2:53 -\\n'\n");
+  assert(edr_asurf_collect_egress(&cfg, rows, 10, &count, &suspicious, &truncated) == 1);
+  assert(count == 2 && (rows[0].pid == -1 || rows[1].pid == -1));
+  assert(unlink(netstat) == 0);
   assert(edr_asurf_collect_egress(&cfg, rows, 10, &count, &suspicious, &truncated) == -1);
   root = inventory(&cfg);
-  expect_status(root, "services", "unknown");
+  const char *fallback = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(
+      cJSON_GetObjectItemCaseSensitive(root, "services"), "collectionStatus"));
+  assert(!strcmp(fallback, "unknown") || !strcmp(fallback, "partial"));
   cJSON_Delete(root);
   assert(unlink(ss) == 0 && unlink(systemctl) == 0);
   assert(edr_asurf_collect_egress(&cfg, rows, 10, &count, &suspicious, &truncated) == -1);

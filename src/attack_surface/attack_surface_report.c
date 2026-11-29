@@ -97,226 +97,48 @@ static int copy_text_file_to_stream(FILE *out, const char *path) {
 }
 
 #ifdef __linux__
-static void trim_crlf(char *s) {
-  size_t n = strlen(s);
-  while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r')) {
-    s[--n] = 0;
+#include "attack_surface_linux.h"
+
+static const char *scope_for_bind(const char *bind) {
+  if (!strncmp(bind, "127.", 4) || !strcmp(bind, "::1") || !strncmp(bind, "::ffff:127.", 11)) {
+    return "loopback";
   }
+  if (!strcmp(bind, "0.0.0.0") || !strcmp(bind, "*") || !strcmp(bind, "::")) {
+    return "public";
+  }
+  return "lan";
 }
 
-static const char *skip_ws(const char *p) {
-  while (*p == ' ' || *p == '\t') {
-    p++;
-  }
-  return p;
-}
+typedef struct {
+  AsListener *out;
+  int capacity;
+  int count;
+  int truncated;
+} LinuxListenerSample;
 
-static const char *next_tok_end(const char *p) {
-  while (*p && *p != ' ' && *p != '\t') {
-    p++;
-  }
-  return p;
-}
-
-static const char *skip_fields(const char *p, int n) {
-  p = skip_ws(p);
-  for (int i = 0; i < n; i++) {
-    p = next_tok_end(p);
-    p = skip_ws(p);
-    if (!*p) {
-      return p;
-    }
-  }
-  return p;
-}
-
-static int parse_local_addr(const char *tok, char *bind_out, size_t bind_cap, int *port_out) {
-  const char *colon = strrchr(tok, ':');
-  if (!colon || colon == tok) {
-    return -1;
-  }
-  if (tok[0] == '[') {
-    const char *br = strchr(tok + 1, ']');
-    if (!br || br >= colon) {
-      return -1;
-    }
-    size_t n = (size_t)(br - (tok + 1));
-    if (n >= bind_cap) {
-      n = bind_cap - 1u;
-    }
-    memcpy(bind_out, tok + 1, n);
-    bind_out[n] = 0;
-  } else {
-    size_t n = (size_t)(colon - tok);
-    if (n >= bind_cap) {
-      n = bind_cap - 1u;
-    }
-    memcpy(bind_out, tok, n);
-    bind_out[n] = 0;
-  }
-  return sscanf(colon + 1, "%d", port_out) == 1 ? 0 : -1;
-}
-
-static void scope_for_bind(const char *bind, char *scope, size_t cap) {
-  if (!bind[0]) {
-    snprintf(scope, cap, "lan");
+static void collect_listener(const EdrSurfaceSocket *socket, void *user) {
+  LinuxListenerSample *sample = user;
+  if (!socket->listening) return;
+  if (sample->count >= sample->capacity) {
+    sample->truncated = 1;
     return;
   }
-  if (strcmp(bind, "127.0.0.1") == 0 || strcmp(bind, "::1") == 0) {
-    snprintf(scope, cap, "loopback");
-    return;
-  }
-  if (strcmp(bind, "0.0.0.0") == 0 || strcmp(bind, "*") == 0 || strcmp(bind, "::") == 0 ||
-      strcmp(bind, "[::]") == 0) {
-    snprintf(scope, cap, "public");
-    return;
-  }
-  snprintf(scope, cap, "lan");
-}
-
-static int parse_pid_users(const char *proc, int *pid_out) {
-  const char *p = strstr(proc, "pid=");
-  if (!p) {
-    *pid_out = -1;
-    return -1;
-  }
-  return sscanf(p + 4, "%d", pid_out) == 1 ? 0 : -1;
-}
-
-static FILE *open_ss_ltnp_reader(pid_t *child_out) {
-  if (child_out) {
-    *child_out = -1;
-  }
-  int pfd[2];
-  if (pipe(pfd) != 0) {
-    return NULL;
-  }
-  /* Resolve the descriptor bound before fork; child cleanup uses only close. */
-  struct rlimit fd_limit;
-  if (getrlimit(RLIMIT_NOFILE, &fd_limit) != 0 || fd_limit.rlim_max == RLIM_INFINITY ||
-      fd_limit.rlim_max > INT_MAX) {
-    close(pfd[0]);
-    close(pfd[1]);
-    return NULL;
-  }
-  int max_fd = (int)fd_limit.rlim_max;
-  pid_t pid = fork();
-  if (pid < 0) {
-    close(pfd[0]);
-    close(pfd[1]);
-    return NULL;
-  }
-  if (pid == 0) {
-    close(pfd[0]);
-    if (pfd[1] != STDOUT_FILENO && dup2(pfd[1], STDOUT_FILENO) < 0) _exit(127);
-    /* ss must not appear as an owner of Agent sockets inherited across fork. */
-    for (int fd = 3; fd < max_fd; ++fd) close(fd);
-    if (pfd[1] != STDOUT_FILENO && pfd[1] < 3) close(pfd[1]);
-    execlp("ss", "ss", "-ltnp", (char *)NULL);
-    _exit(127);
-  }
-  close(pfd[1]);
-  FILE *pf = fdopen(pfd[0], "r");
-  if (!pf) {
-    close(pfd[0]);
-    (void)waitpid(pid, NULL, 0);
-    return NULL;
-  }
-  if (child_out) {
-    *child_out = pid;
-  }
-  return pf;
-}
-
-static void proc_name_from_users(const char *proc, char *name, size_t cap) {
-  name[0] = 0;
-  const char *q = strstr(proc, "((\"");
-  if (!q) {
-    return;
-  }
-  q += 3;
-  const char *end = strchr(q, '"');
-  if (!end || end <= q) {
-    return;
-  }
-  size_t n = (size_t)(end - q);
-  if (n >= cap) {
-    n = cap - 1u;
-  }
-  memcpy(name, q, n);
-  name[n] = 0;
+  AsListener *entry = &sample->out[sample->count];
+  memset(entry, 0, sizeof(*entry));
+  entry->pid = socket->pid;
+  entry->port = socket->local_port;
+  snprintf(entry->id, sizeof(entry->id), "l-%d", sample->count++);
+  snprintf(entry->bind, sizeof(entry->bind), "%s", socket->local);
+  snprintf(entry->proto, sizeof(entry->proto), "%s", socket->protocol);
+  snprintf(entry->scope, sizeof(entry->scope), "%s", scope_for_bind(socket->local));
+  snprintf(entry->proc, sizeof(entry->proc), "%s", socket->process);
 }
 
 static int collect_listeners_linux(AsListener *out, int max_out, int *truncated) {
-  pid_t child = -1;
-  FILE *pf = open_ss_ltnp_reader(&child);
-  if (!pf) {
-    return -1;
-  }
-  char line[2048];
-  int n = 0;
-  *truncated = 0;
-  while (fgets(line, sizeof(line), pf)) {
-    trim_crlf(line);
-    /* `ss`：可能是 `LISTEN ...` 或 `tcp/tcp6 LISTEN ...` */
-    if (strstr(line, "LISTEN") == NULL) {
-      continue;
-    }
-    const char *p;
-    if (line[0] == 't' || line[0] == 'u') {
-      p = skip_fields(line, 4);
-    } else {
-      p = skip_fields(line, 3);
-    }
-    if (!*p) {
-      continue;
-    }
-    char local[256];
-    const char *e = next_tok_end(p);
-    size_t ln = (size_t)(e - p);
-    if (ln >= sizeof(local)) {
-      ln = sizeof(local) - 1u;
-    }
-    memcpy(local, p, ln);
-    local[ln] = 0;
-    p = skip_ws(e);
-    char proc[512];
-    proc[0] = 0;
-    if (*p) {
-      snprintf(proc, sizeof(proc), "%s", p);
-    }
-    if (n >= max_out) {
-      *truncated = 1;
-      break;
-    }
-    AsListener *L = &out[n];
-    memset(L, 0, sizeof(*L));
-    if (strncmp(line, "tcp6", 4) == 0) {
-      snprintf(L->proto, sizeof(L->proto), "%s", "tcp6");
-    } else {
-      snprintf(L->proto, sizeof(L->proto), "%s", "tcp");
-    }
-    if (parse_local_addr(local, L->bind, sizeof(L->bind), &L->port) != 0) {
-      continue;
-    }
-    scope_for_bind(L->bind, L->scope, sizeof(L->scope));
-    if (parse_pid_users(proc, &L->pid) != 0) {
-      L->pid = -1;
-    }
-    proc_name_from_users(proc, L->proc, sizeof(L->proc));
-    snprintf(L->id, sizeof(L->id), "l-%d", n);
-    n++;
-  }
-  int close_rc = fclose(pf);
-  if (child > 0) {
-    int child_status = 0;
-    if (waitpid(child, &child_status, 0) < 0 || !WIFEXITED(child_status) ||
-        WEXITSTATUS(child_status) != 0) {
-      return -1;
-    }
-  }
-  if (close_rc != 0) return -1;
-  return n;
+  LinuxListenerSample sample = {.out = out, .capacity = max_out};
+  EdrSurfaceRead result = edr_surface_read_sockets(collect_listener, &sample);
+  *truncated = sample.truncated || result == EDR_SURFACE_READ_PARTIAL;
+  return result == EDR_SURFACE_READ_OK || result == EDR_SURFACE_READ_PARTIAL ? sample.count : -1;
 }
 #elif defined(_WIN32)
 
@@ -530,6 +352,7 @@ static int build_emit_listeners(const EdrConfig *cfg, const AsListener *L, int n
 
 /** §19 关键对外服务：由常见 Web 端口 + 进程名启发式推导（完整 §18 Web 缓存后续再接）。 */
 static int web_listener_heuristic(const AsListener *L) {
+  if (strncmp(L->proto, "tcp", 3) != 0) return 0;
   int p = L->port;
   if (p != 80 && p != 443 && p != 8080 && p != 8443 && p != 8000 && p != 8888) {
     return 0;
@@ -884,7 +707,7 @@ static int write_snapshot_json(const char *path, const EdrConfig *cfg, const AsL
     fprintf(f, ",\"remoteIp\":");
     json_escape_str(f, Eg[i].remote_ip);
     fprintf(f, ",\"remotePort\":%d,\"protocol\":", Eg[i].remote_port);
-    json_escape_str(f, "tcp");
+    json_escape_str(f, Eg[i].protocol[0] ? Eg[i].protocol : "tcp");
     fprintf(f, ",\"pid\":");
     if (Eg[i].pid >= 0) {
       fprintf(f, "%d", Eg[i].pid);
@@ -1028,14 +851,21 @@ static int write_snapshot_json(const char *path, const EdrConfig *cfg, const AsL
   const char *public_status = "unknown";
   const char *egress_status = "unknown";
   if (edr_asurf_samples_listeners(mode)) {
-    listener_status = cfg->attack_surface.listeners_enabled
-                          ? (truncated ? "partial" : "collected") : "disabled";
-    public_status = cfg->attack_surface.public_service_enabled
-                        ? (truncated ? "partial" : "collected") : "disabled";
+    const char *sample_status = nL < 0 ? "unknown" : truncated ? "partial" : "collected";
+    listener_status = cfg->attack_surface.listeners_enabled ? sample_status : "disabled";
+    public_status = cfg->attack_surface.public_service_enabled ? sample_status : "disabled";
+    if (cfg->attack_surface.listeners_enabled && nL >= 0) {
+      for (int i = 0; i < nE; ++i) {
+        if (E[i].pid <= 0 || !E[i].proc[0]) {
+          listener_status = "partial";
+          break;
+        }
+      }
+    }
   }
   if (edr_asurf_samples_egress(mode)) {
     if (!cfg->attack_surface.egress_enabled) egress_status = "disabled";
-    else if (egResult == 0) egress_status = egTrunc ? "partial" : "collected";
+    else if (egResult >= 0) egress_status = egTrunc || egResult > 0 ? "partial" : "collected";
   }
   fprintf(f, ",\"collectionStatus\":{\"listeners\":\"%s\",\"publicListeners\":\"%s\",\"egress\":\"%s\"}",
           listener_status, public_status, egress_status);
@@ -1154,10 +984,6 @@ static int edr_attack_surface_execute_impl(const char *command_id, const uint8_t
   int nL = edr_asurf_samples_listeners(mode) &&
            (cfg->attack_surface.listeners_enabled || cfg->attack_surface.public_service_enabled)
              ? collect_listeners_platform(L, EDR_ASURF_LISTENERS_MAX, &truncated) : 0;
-  if (nL < 0) {
-    snprintf(detail, detail_cap, "listener_collection_failed");
-    return 3;
-  }
   uint64_t listeners_done_ms = asurf_monotonic_ms();
 
 
@@ -1269,7 +1095,13 @@ static int edr_attack_surface_execute_impl(const char *command_id, const uint8_t
   uint64_t snapshot_done_ms = asurf_monotonic_ms();
 
   char suffix[512];
-  snprintf(suffix, sizeof(suffix), "endpoints/%s/attack-surface", cfg->agent.endpoint_id);
+  const size_t id_size = strlen(cfg->agent.endpoint_id);
+  if (id_size >= sizeof(suffix) - sizeof("endpoints//attack-surface")) {
+    free(body);
+    snprintf(detail, detail_cap, "endpoint_route_too_long");
+    return 3;
+  }
+  snprintf(suffix, sizeof(suffix), "endpoints/%.*s/attack-surface", (int)id_size, cfg->agent.endpoint_id);
   int ur = edr_ingest_http_post_json_suffix(suffix, body, NULL, 0u);
   free(body);
   if (ur != 0) {
