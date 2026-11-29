@@ -50,16 +50,12 @@ static void check(const char *status, const char *exit_code, int blocked,
 int main(void) {
   char dir[] = "/tmp/edr-ufw-test-XXXXXX";
   assert(mkdtemp(dir));
-  const char *commands[] = {"sh", "wc", "grep"};
-  const char *paths[] = {"/bin/sh", "/usr/bin/wc", "/usr/bin/grep"};
   char path[1024];
-  for (int i=0;i<3;i++) {
-    snprintf(path,sizeof(path),"%s/%s",dir,commands[i]);
-    assert(symlink(paths[i],path)==0);
-  }
   script(dir,"ufw","[ \"$LC_ALL\" = C ] || exit 2\nprintf '%s\\n' \"$TEST_UFW_STATUS\"\ni=0; while [ $i -lt 1000 ]; do printf 'rule line\\n'; i=$((i+1)); done\nexit \"$TEST_UFW_EXIT\"");
-  script(dir,"iptables","[ \"$TEST_IPTABLES_BLOCK\" = 1 ] || exit 1\nprintf '%s\\n' '-P INPUT DROP' '-P OUTPUT ACCEPT'");
-  script(dir,"iptables-save","exit 1");
+  script(dir,"iptables-save",
+      "[ \"$TEST_IPTABLES_BLOCK\" = 1 ] || exit 1\n"
+      "printf '%s\\n' '*filter' ':INPUT DROP [0:0]' ':OUTPUT ACCEPT [0:0]' '-A INPUT -j ACCEPT' COMMIT");
+  script(dir,"ip6tables-save","exit 1");
   assert(setenv("PATH",dir,1)==0);
   check("Status: active","0",0,1,1,"ufw:active");
   check("Status: inactive","0",0,1,0,"ufw:inactive");
@@ -71,9 +67,28 @@ int main(void) {
   snprintf(path,sizeof(path),"%s/ufw",dir);
   assert(unlink(path)==0);
   check("Status: active","0",0,0,0,"");
-  script(dir,"nft","exit 0");
-  check("","0",0,0,0,"nftables:present");
-  const char *cleanup[] = {"sh","wc","grep","iptables","iptables-save","nft"};
+  script(dir,"nft","exit 1");
+  check("","0",0,0,0,"");
+  EdrSecurityPolicySnap snapshot;
+  snap_clear(&snapshot);
+  collect_linux_fw(&snapshot);
+  assert(!snapshot.top_rule_count_known && !snapshot.sp_in_allow_known);
+
+  script(dir,"nft","printf '%s\\n' '{\"nftables\":[{\"chain\":{\"type\":\"filter\",\"hook\":\"input\"}},{\"rule\":{}},{\"rule\":{}}]}'");
+  snap_clear(&snapshot);
+  collect_linux_fw(&snapshot);
+  assert(snapshot.top_fw_enabled_known && snapshot.top_fw_enabled);
+  assert(strcmp(snapshot.top_fw_profile, "nftables") == 0);
+  assert(snapshot.top_rule_count_known && snapshot.top_rule_count == 2);
+
+  script(dir,"nft","exit 1");
+  script(dir,"firewall-cmd","printf 'running\\n'");
+  snap_clear(&snapshot);
+  collect_linux_fw(&snapshot);
+  assert(snapshot.top_fw_enabled_known && snapshot.top_fw_enabled);
+  assert(!strcmp(snapshot.top_fw_profile, "firewalld:running"));
+  assert(!snapshot.top_rule_count_known);
+  const char *cleanup[] = {"iptables-save","ip6tables-save","nft","firewall-cmd"};
   for (unsigned i=0;i<sizeof(cleanup)/sizeof(cleanup[0]);i++) {
     snprintf(path,sizeof(path),"%s/%s",dir,cleanup[i]);
     assert(unlink(path)==0);

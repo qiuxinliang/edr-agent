@@ -287,12 +287,14 @@ endif()
 
 if(NOT WIN32)
   add_executable(test_attack_surface_policy test_attack_surface_policy.c
-    ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_report.c)
+    ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_report.c
+    ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_linux.c)
   target_link_libraries(test_attack_surface_policy PRIVATE edr_egress_policy Threads::Threads)
   edr_apply_test_warnings(test_attack_surface_policy)
   add_test(NAME attack_surface_policy_preflight COMMAND test_attack_surface_policy)
   add_executable(test_attack_surface_task test_attack_surface_task.c
     ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_report.c
+    ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_linux.c
     ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_inventory.c
     ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_egress.c
     ${CMAKE_SOURCE_DIR}/src/attack_surface/security_policy_collect.c)
@@ -804,6 +806,7 @@ set_tests_properties(windows_a44_collector_contract PROPERTIES
 add_executable(test_attack_surface_inventory_policy
   ${CMAKE_CURRENT_SOURCE_DIR}/test_attack_surface_inventory_policy.c
   ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_inventory.c
+  ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_linux.c
   ${CMAKE_SOURCE_DIR}/third_party/cjson/cJSON.c)
 target_include_directories(test_attack_surface_inventory_policy PRIVATE
   ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party/cjson)
@@ -817,6 +820,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_executable(test_attack_surface_collection
     test_attack_surface_collection.c
     ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_inventory.c
+    ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_linux.c
     ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_egress.c
     ${CMAKE_SOURCE_DIR}/third_party/cjson/cJSON.c)
   target_include_directories(test_attack_surface_collection PRIVATE
@@ -829,6 +833,7 @@ endif()
 if(UNIX)
   add_executable(test_security_policy_linux
     ${CMAKE_CURRENT_SOURCE_DIR}/test_security_policy_linux.c
+    ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_linux.c
     ${CMAKE_SOURCE_DIR}/third_party/cjson/cJSON.c)
   target_include_directories(test_security_policy_linux PRIVATE
     ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party/cjson)

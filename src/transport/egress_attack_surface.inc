@@ -50,7 +50,9 @@ static int as_rows(const cJSON *rows,const char *name) {
   else if(!strcmp(name,"webServices")){s="id|serviceName|configPath";n="listenPort|pid";a="rootDirs";}
   else if(!strcmp(name,"egressTop")){s="id|remoteIp|protocol|processName|lastSeen|riskTag";n="remotePort|pid|connectionCount";}
   else if(!strcmp(name,"processHighlights")){s="id|name|path|reason|severity|observedAt";n="pid";}
-  else return cJSON_GetArraySize(rows)==0; /* Linux unimplemented software/extensions. */
+  else if(!strcmp(name,"browserExtensions")){s="id|browser|profile|path";b="enabled";}
+  else if(!strcmp(name,"installedSoftware")){s="id|name|version|publisher|installLocation";}
+  else return 0;
   const cJSON *row;cJSON_ArrayForEach(row,rows)if(!as_fields(row,s,n,b,a,nullable))return 0;
   return 1;
 }

@@ -584,6 +584,7 @@ set(EDR_AGENT_SOURCES
   src/pmfe/pmfe_etw_preprocess.c
   src/pmfe/pid_history_pmfe.c
   src/attack_surface/attack_surface_report.c
+  src/attack_surface/attack_surface_linux.c
   src/attack_surface/attack_surface_egress.c
   src/attack_surface/attack_surface_inventory.c
   src/attack_surface/security_policy_collect.c

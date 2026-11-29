@@ -17,8 +17,8 @@
 #include <winsvc.h>
 #else
 #include <dirent.h>
+#include <strings.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -438,209 +438,11 @@ static void emit_windows_installed_software(FILE *f, EdrAsurfInventorySummary *s
 }
 
 #else
-static FILE *run_reader(const char *cmd, const char *arg1, const char *arg2, pid_t *child_out) {
-  int pfd[2];
-  pid_t pid;
-  if (child_out) *child_out = -1;
-  if (pipe(pfd) != 0) return NULL;
-  pid = fork();
-  if (pid < 0) {
-    close(pfd[0]); close(pfd[1]); return NULL;
-  }
-  if (pid == 0) {
-    close(pfd[0]);
-    (void)dup2(pfd[1], STDOUT_FILENO);
-    close(pfd[1]);
-    if (arg2) execlp(cmd, cmd, arg1, arg2, (char *)NULL);
-    else if (arg1) execlp(cmd, cmd, arg1, (char *)NULL);
-    else execlp(cmd, cmd, (char *)NULL);
-    _exit(127);
-  }
-  close(pfd[1]);
-  if (child_out) *child_out = pid;
-  return fdopen(pfd[0], "r");
-}
+#include "attack_surface_inventory_linux_assets.inc"
 
-static int close_reader(FILE *fp, pid_t child) {
-  int failed = !fp;
-  if (fp) {
-    failed = ferror(fp);
-    if (fclose(fp) != 0) failed = 1;
-  }
-  int status = 0;
-  pid_t waited;
-  do {
-    waited = child > 0 ? waitpid(child, &status, 0) : -1;
-  } while (waited < 0 && child > 0 && errno == EINTR);
-  return failed || waited < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0 ? -1 : 0;
-}
+#include "attack_surface_inventory_linux_system.inc"
 
-static void emit_linux_services(FILE *f, EdrAsurfInventorySummary *s) {
-  pid_t child = -1;
-  FILE *fp = run_reader("systemctl", "list-unit-files", "--type=service", &child);
-  char line[1024];
-  int emitted = 0, truncated = 0;
-  fprintf(f, "\"services\":{\"items\":[");
-  if (fp) {
-    while (fgets(line, sizeof(line), fp)) {
-      char unit[256], state[80];
-      trim_line(line);
-      if (!strstr(line, ".service")) continue;
-      if (sscanf(line, "%255s %79s", unit, state) != 2) continue;
-      if (emitted >= AS_INV_SERVICES_MAX) { truncated = 1; break; }
-      if (strcmp(state, "enabled") == 0 || strcmp(state, "static") == 0) s->auto_start_service_count++;
-      if (emitted) fputc(',', f);
-      fprintf(f, "{\"id\":"); inv_json_escape(f, unit);
-      fprintf(f, ",\"name\":"); inv_json_escape(f, unit);
-      fprintf(f, ",\"displayName\":"); inv_json_escape(f, unit);
-      fprintf(f, ",\"state\":\"unknown\",\"startType\":"); inv_json_escape(f, state);
-      fprintf(f, ",\"account\":\"\",\"binaryPath\":\"\",\"pid\":null,\"riskLevel\":0,\"riskReason\":\"\"}");
-      emitted++;
-    }
-  }
-  int result = close_reader(fp, child);
-  s->service_count = emitted;
-  fprintf(f, "],\"truncated\":%s,\"collectionStatus\":\"%s\"},",
-          truncated ? "true" : "false", result == 0 ? "partial" : "unknown");
-}
 
-static void emit_linux_cron_tasks(FILE *f, EdrAsurfInventorySummary *s) {
-  const char *paths[] = {"/etc/crontab", "/etc/cron.d", "/etc/cron.hourly", "/etc/cron.daily", "/etc/cron.weekly", "/etc/cron.monthly"};
-  int emitted = 0, truncated = 0;
-  fprintf(f, "\"scheduledTasks\":{\"collectionStatus\":\"partial\",\"items\":[");
-  for (size_t pi = 0; pi < sizeof(paths) / sizeof(paths[0]); pi++) {
-    struct stat st;
-    if (stat(paths[pi], &st) != 0) continue;
-    if (S_ISDIR(st.st_mode)) {
-      DIR *d = opendir(paths[pi]);
-      struct dirent *de;
-      if (!d) continue;
-      while ((de = readdir(d)) != NULL) {
-        if (de->d_name[0] == '.') continue;
-        if (emitted >= AS_INV_TASKS_MAX) { truncated = 1; break; }
-        if (emitted) fputc(',', f);
-        char id[512]; snprintf(id, sizeof(id), "%s/%s", paths[pi], de->d_name);
-        fprintf(f, "{\"id\":"); inv_json_escape(f, id);
-        fprintf(f, ",\"path\":"); inv_json_escape(f, id);
-        fprintf(f, ",\"name\":"); inv_json_escape(f, de->d_name);
-        fprintf(f, ",\"enabled\":true,\"principal\":\"root\",\"triggers\":[\"cron\"],\"actions\":[],\"riskLevel\":1,\"riskReason\":\"Cron/system periodic task present\"}");
-        emitted++;
-      }
-      closedir(d);
-    } else if (S_ISREG(st.st_mode)) {
-      if (emitted >= AS_INV_TASKS_MAX) { truncated = 1; break; }
-      if (emitted) fputc(',', f);
-      fprintf(f, "{\"id\":"); inv_json_escape(f, paths[pi]);
-      fprintf(f, ",\"path\":"); inv_json_escape(f, paths[pi]);
-      fprintf(f, ",\"name\":"); inv_json_escape(f, paths[pi]);
-      fprintf(f, ",\"enabled\":true,\"principal\":\"root\",\"triggers\":[\"cron\"],\"actions\":[],\"riskLevel\":1,\"riskReason\":\"System crontab present\"}");
-      emitted++;
-    }
-    if (truncated) break;
-  }
-  s->scheduled_task_count = emitted;
-  s->enabled_scheduled_task_count = emitted;
-  fprintf(f, "],\"truncated\":%s},", truncated ? "true" : "false");
-}
-
-static void emit_linux_accounts_groups(FILE *f, EdrAsurfInventorySummary *s) {
-  FILE *fp = fopen("/etc/passwd", "r");
-  char line[1024];
-  int emitted = 0, trunc = 0, read_ok = 0;
-  fprintf(f, "\"localAccounts\":{\"items\":[");
-  if (fp) {
-    while (fgets(line, sizeof(line), fp)) {
-      char *name, *x, *uid_s, *gid_s, *gecos, *home, *shell;
-      int uid = -1, priv = 0;
-      trim_line(line);
-      name = strtok(line, ":"); x = strtok(NULL, ":"); uid_s = strtok(NULL, ":"); gid_s = strtok(NULL, ":");
-      gecos = strtok(NULL, ":"); home = strtok(NULL, ":"); shell = strtok(NULL, ":");
-      (void)x; (void)gid_s; (void)gecos;
-      if (!name || !uid_s) continue;
-      if (emitted >= AS_INV_ACCOUNTS_MAX) { trunc = 1; break; }
-      uid = atoi(uid_s);
-      priv = uid == 0;
-      if (priv) s->privileged_account_count++;
-      if (emitted) fputc(',', f);
-      fprintf(f, "{\"name\":"); inv_json_escape(f, name);
-      fprintf(f, ",\"sid\":\"\",\"enabled\":true,\"uid\":%d,\"home\":", uid); inv_json_escape(f, home ? home : "");
-      fprintf(f, ",\"shell\":"); inv_json_escape(f, shell ? shell : "");
-      fprintf(f, ",\"privileged\":%s,\"groups\":[],\"riskLevel\":%d,\"riskReason\":", priv ? "true" : "false", priv ? 3 : 0);
-      inv_json_escape(f, priv ? "UID 0 account" : "");
-      fprintf(f, "}");
-      emitted++;
-    }
-    read_ok = !ferror(fp);
-    if (fclose(fp) != 0) read_ok = 0;
-  }
-  fprintf(f, "],\"truncated\":%s,\"collectionStatus\":\"%s\"},",
-          trunc ? "true" : "false", read_ok ? "partial" : "unknown");
-
-  fp = fopen("/etc/group", "r");
-  emitted = 0; trunc = 0; read_ok = 0;
-  fprintf(f, "\"localGroups\":{\"items\":[");
-  if (fp) {
-    while (fgets(line, sizeof(line), fp)) {
-      char *name, *x, *gid_s, *members;
-      int priv = 0;
-      trim_line(line);
-      name = strtok(line, ":"); x = strtok(NULL, ":"); gid_s = strtok(NULL, ":"); members = strtok(NULL, ":");
-      (void)x; (void)gid_s;
-      if (!name) continue;
-      if (emitted >= AS_INV_GROUPS_MAX) { trunc = 1; break; }
-      priv = strcmp(name, "sudo") == 0 || strcmp(name, "wheel") == 0 || strcmp(name, "docker") == 0 || strcmp(name, "lxd") == 0;
-      if (priv && members && members[0]) s->admin_group_member_count++;
-      if (emitted) fputc(',', f);
-      fprintf(f, "{\"name\":"); inv_json_escape(f, name);
-      fprintf(f, ",\"sid\":\"\",\"memberCount\":%d,\"membersRaw\":", members && members[0] ? 1 : 0); inv_json_escape(f, members ? members : "");
-      fprintf(f, ",\"privileged\":%s,\"riskLevel\":%d,\"riskReason\":", priv ? "true" : "false", priv ? 2 : 0);
-      inv_json_escape(f, priv ? "Privileged local group" : "");
-      fprintf(f, "}");
-      emitted++;
-    }
-    read_ok = !ferror(fp);
-    if (fclose(fp) != 0) read_ok = 0;
-  }
-  fprintf(f, "],\"truncated\":%s,\"collectionStatus\":\"%s\"},",
-          trunc ? "true" : "false", read_ok ? "partial" : "unknown");
-}
-
-static void emit_linux_startup(FILE *f, EdrAsurfInventorySummary *s) {
-  const char *paths[] = {"/etc/rc.local", "/etc/profile", "/etc/profile.d"};
-  int emitted = 0, trunc = 0;
-  fprintf(f, "\"startupItems\":{\"collectionStatus\":\"partial\",\"items\":[");
-  for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
-    struct stat st;
-    if (stat(paths[i], &st) != 0) continue;
-    if (emitted >= AS_INV_STARTUP_MAX) { trunc = 1; break; }
-    if (emitted) fputc(',', f);
-    fprintf(f, "{\"id\":"); inv_json_escape(f, paths[i]);
-    fprintf(f, ",\"source\":\"linux-startup\",\"name\":"); inv_json_escape(f, paths[i]);
-    fprintf(f, ",\"command\":"); inv_json_escape(f, paths[i]);
-    fprintf(f, ",\"enabled\":true,\"riskLevel\":1,\"riskReason\":\"Startup path present\"}");
-    emitted++;
-  }
-  s->startup_item_count = emitted;
-  fprintf(f, "],\"truncated\":%s},", trunc ? "true" : "false");
-}
-
-static void emit_linux_shares(FILE *f, EdrAsurfInventorySummary *s) {
-  const char *paths[] = {"/etc/samba/smb.conf", "/etc/exports"};
-  int emitted = 0;
-  fprintf(f, "\"shares\":{\"collectionStatus\":\"partial\",\"items\":[");
-  for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
-    struct stat st;
-    if (stat(paths[i], &st) != 0) continue;
-    if (emitted) fputc(',', f);
-    fprintf(f, "{\"name\":"); inv_json_escape(f, i == 0 ? "samba-config" : "nfs-exports");
-    fprintf(f, ",\"path\":"); inv_json_escape(f, paths[i]);
-    fprintf(f, ",\"type\":"); inv_json_escape(f, i == 0 ? "smb" : "nfs");
-    fprintf(f, ",\"remark\":\"share configuration present\",\"adminShare\":false,\"riskLevel\":1,\"riskReason\":\"Review share configuration for guest/write/no_root_squash exposure\"}");
-    emitted++;
-  }
-  s->share_count = emitted;
-  fprintf(f, "],\"truncated\":false},");
-}
 #endif
 
 void edr_asurf_inventory_write_json(FILE *f, const EdrConfig *cfg, int listeners_only, EdrAsurfInventorySummary *summary) {
@@ -676,7 +478,11 @@ void edr_asurf_inventory_write_json(FILE *f, const EdrConfig *cfg, int listeners
   else fprintf(f, "\"localAccounts\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"disabled\"},\"localGroups\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"disabled\"},");
   if (!cfg || cfg->attack_surface.shares_enabled) emit_linux_shares(f, summary);
   else fprintf(f, "\"shares\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"disabled\"},");
-  fprintf(f, "\"browserExtensions\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"%s\"},", cfg && !cfg->attack_surface.browser_enabled ? "disabled" : "unsupported");
-  fprintf(f, "\"installedSoftware\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"%s\"}", cfg && !cfg->attack_surface.software_enabled ? "disabled" : "unsupported");
+  if (cfg && !cfg->attack_surface.browser_enabled)
+    fprintf(f, "\"browserExtensions\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"disabled\"},");
+  else emit_linux_browser_extensions(f, summary);
+  if (cfg && !cfg->attack_surface.software_enabled)
+    fprintf(f, "\"installedSoftware\":{\"items\":[],\"truncated\":false,\"collectionStatus\":\"disabled\"}");
+  else emit_linux_installed_software(f, summary);
 #endif
 }
