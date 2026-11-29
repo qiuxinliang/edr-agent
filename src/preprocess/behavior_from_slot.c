@@ -2683,7 +2683,8 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
     r->process_start_key = slot->linux_child_start_ns;
     r->process_creation_filetime_100ns = epoch + slot->linux_child_start_ns / 100u;
     snprintf(r->process_generation_source, sizeof(r->process_generation_source), "linux_procfs_start_ticks");
-    if (r->exe_path[0] && !edr_behavior_source_field_truncated(r, "source.exe_path")) {
+    if (!slot->linux_audit_birth_only && r->exe_path[0] &&
+        !edr_behavior_source_field_truncated(r, "source.exe_path")) {
       (void)copy_record_source_text(r, r->image_path_canonical,
                                     sizeof(r->image_path_canonical), r->exe_path, "image_path_canonical");
       snprintf(r->image_path_namespace, sizeof(r->image_path_namespace), "posix");

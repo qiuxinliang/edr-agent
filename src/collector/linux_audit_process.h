@@ -33,6 +33,10 @@ int edr_linux_audit_recent_pair(uint32_t pid, uint32_t parent_pid, const char *a
                                 uint64_t *child_ns, uint64_t *parent_ns,
                                 char *parent_exe, size_t parent_exe_cap);
 
+/* Observe the child before it can be reaped. A lifecycle match must prove
+ * that this procfs read belongs to the fork that preceded the audit exec. */
+uint64_t edr_linux_audit_read_birth(uint32_t child_pid, uint32_t creator_pid);
+
 #define EDR_LINUX_LIFECYCLE_CPUS 256u
 #define EDR_LINUX_LIFECYCLE_WITNESSES 1024u
 
@@ -48,6 +52,8 @@ typedef struct {
   uint32_t pid;
   uint32_t parent_pid;
   EdrLinuxLifecycleKind kind;
+  uint64_t start_ns;
+  uint64_t birth_observed_ns;
 } EdrLinuxLifecycleWitness;
 
 typedef struct {
@@ -74,8 +80,12 @@ int edr_linux_lifecycle_observe(EdrLinuxLifecycleProof *proof, unsigned cpu, uin
                                 const EdrLinuxLifecycleWitness *event);
 int edr_linux_lifecycle_window_ready(const EdrLinuxLifecycleProof *proof,
                                      EdrLinuxLifecycleWindow window);
-/* Bind occurrence witnesses. If supplied, report whether their continuity
- * also authenticates the procfs read window. Occurrence times are not keys. */
+/* Confirm an exec actor's actual start tick by the unique kernel exec and
+ * latest fork of that PID. Sibling forks have distinct actor PIDs. */
+uint64_t edr_linux_lifecycle_exec_start(const EdrLinuxLifecycleProof *proof, uint32_t child_pid,
+                                        uint32_t creator_pid, EdrLinuxLifecycleWindow audited_exec);
+/* Bind the unique audited fork and exec. Completed lifecycle coverage can
+ * also authenticate a matched live procfs pair. */
 int edr_linux_lifecycle_creator(const EdrLinuxLifecycleProof *proof, uint32_t child_pid,
                                  uint32_t creator_pid, EdrLinuxLifecycleWindow audited_fork,
                                  EdrLinuxLifecycleWindow audited_exec,

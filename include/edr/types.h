@@ -113,6 +113,9 @@ typedef struct {
    * eBPF uses task start_boottime; auditd uses validated live /proc start
    * ticks converted to nanoseconds since this boot. */
   uint64_t linux_child_start_ns, linux_parent_start_ns, linux_boot_epoch_s;
+  /* A stat-only observation at fork establishes lifetime, and has no
+   * procfs observation of the executable installed by the later exec. */
+  bool linux_audit_birth_only;
   EdrLinuxAuditUserObservation linux_audit_users;
   /* Executable basename in the uniquely associated successful fork audit.
    * This is creator evidence at birth and carries no process start key. */

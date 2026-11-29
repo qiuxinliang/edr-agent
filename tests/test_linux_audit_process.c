@@ -103,6 +103,8 @@ static int live_cases(void) {
   REQUIRE(edr_linux_audit_recent_pair((uint32_t)child, (uint32_t)getpid(), exe, same_tick,
                                      boot, &kid, &dad, parent, sizeof(parent)));
   REQUIRE(kid == child_start && dad == parent_start && !strcmp(parent, expected_parent));
+  REQUIRE(edr_linux_audit_read_birth((uint32_t)child, (uint32_t)getpid()) == child_start);
+  REQUIRE(!edr_linux_audit_read_birth((uint32_t)child, (uint32_t)child));
   REQUIRE(!edr_linux_audit_recent_pair((uint32_t)child, (uint32_t)child, exe, same_tick,
                                       boot, &kid, &dad, parent, sizeof(parent)));
   REQUIRE(!edr_linux_audit_recent_pair((uint32_t)child, (uint32_t)getpid(), "/wrong/exe", same_tick,
@@ -123,18 +125,55 @@ static int live_cases(void) {
   REQUIRE(kid == 0 && dad == 0 && !parent[0] && parent_uid == UINT32_MAX);
   REQUIRE(!edr_linux_audit_recent_pair((uint32_t)child, (uint32_t)getpid(), exe, same_tick,
                                       boot, &kid, &dad, parent, sizeof(parent)));
+  REQUIRE(!edr_linux_audit_read_birth((uint32_t)child, (uint32_t)getpid()));
   return 0;
 }
 
 static int witness(EdrLinuxLifecycleProof *proof, unsigned cpu, uint32_t seq, uint64_t stamp,
                    EdrLinuxLifecycleKind kind, uint32_t pid, uint32_t parent) {
-  EdrLinuxLifecycleWitness event = {stamp, pid, parent, kind};
+  EdrLinuxLifecycleWitness event = {.monotonic_ns=stamp, .pid=pid, .parent_pid=parent, .kind=kind};
   return edr_linux_lifecycle_observe(proof, cpu, seq, &event);
 }
 
 static void begin_proof(EdrLinuxLifecycleProof *proof) {
   memset(proof, 0, sizeof(*proof));
   proof->cpu[0].online = proof->cpu[1].online = 1;
+}
+
+static int early_exec_cases(void) {
+  EdrLinuxLifecycleProof proof;
+  const EdrLinuxLifecycleWindow execution = {40, 66};
+  for (int which = 0; which < 6; ++which) {
+    begin_proof(&proof);
+    REQUIRE(witness(&proof, 0, 9, 9, EDR_LINUX_LIFECYCLE_OTHER, 0, 0));
+    REQUIRE(witness(&proof, 1, 9, 9, EDR_LINUX_LIFECYCLE_OTHER, 0, 0));
+    EdrLinuxLifecycleWitness birth = {.monotonic_ns=30, .pid=42, .parent_pid=11,
+        .kind=EDR_LINUX_LIFECYCLE_FORK, .start_ns=1000, .birth_observed_ns=36};
+    if (which == 2) birth.birth_observed_ns = 61; /* Read after exiting. */
+    if (which == 3) birth.start_ns = 0;
+    if (which == 4) birth.parent_pid = 12;
+    REQUIRE(edr_linux_lifecycle_observe(&proof, 0, 10, &birth));
+    REQUIRE(witness(&proof, 0, 11, 38, EDR_LINUX_LIFECYCLE_FORK, 43, 11));
+    REQUIRE(witness(&proof, 1, 10, 48, EDR_LINUX_LIFECYCLE_EXEC, 42, 0));
+    if (which == 1) {
+      /* Recycled PID. The later incarnation was never read successfully. */
+      REQUIRE(witness(&proof, 0, 12, 51, EDR_LINUX_LIFECYCLE_EXIT, 42, 0));
+      REQUIRE(witness(&proof, 0, 13, 53, EDR_LINUX_LIFECYCLE_FORK, 42, 11));
+      REQUIRE(witness(&proof, 0, 14, 62, EDR_LINUX_LIFECYCLE_EXEC, 42, 0));
+      REQUIRE(witness(&proof, 0, 15, 70, EDR_LINUX_LIFECYCLE_OTHER, 0, 0));
+    } else {
+      REQUIRE(witness(&proof, 0, 12, 55, EDR_LINUX_LIFECYCLE_EXIT, 42, 0));
+      REQUIRE(witness(&proof, 0, 13, 70, EDR_LINUX_LIFECYCLE_OTHER, 0, 0));
+    }
+    REQUIRE(edr_linux_lifecycle_exec_start(&proof, 42, 11, execution)==0);
+    REQUIRE(witness(&proof, 1, 11, 71, EDR_LINUX_LIFECYCLE_OTHER, 0, 0));
+    if (which == 5)
+      REQUIRE(!witness(&proof, 1, 13, 72, EDR_LINUX_LIFECYCLE_OTHER, 0, 0));
+    REQUIRE(edr_linux_lifecycle_exec_start(&proof, 42, 11, execution)==(which == 0 ? 1000u : 0u));
+    if (which == 1)
+      REQUIRE(!edr_linux_lifecycle_exec_start(&proof, 42, 11, (EdrLinuxLifecycleWindow){58,66}));
+  }
+  return 0;
 }
 
 static int lifecycle_cases(void) {
@@ -215,5 +254,5 @@ static int lifecycle_cases(void) {
 }
 
 int main(void) {
-  return stat_and_clock_cases() || live_cases() || lifecycle_cases();
+  return stat_and_clock_cases() || live_cases() || lifecycle_cases() || early_exec_cases();
 }

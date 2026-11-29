@@ -837,11 +837,12 @@ static void push_audit_event(const char *line, auparse_state_t *event) {
     copy_between_quotes(line, "success=", success, sizeof(success));
     long ppid = audit_long_field(line, "ppid=", 0);
     const char *basename = exe[0] == '/' ? strrchr(exe, '/') + 1 : "";
+    int creator_fallback = edr_p0_rule_ir_fork_child_candidate(basename);
     if (!strcmp(success, "yes") && ppid > 0 && (unsigned long)ppid <= UINT32_MAX &&
-        edr_p0_rule_ir_fork_child_candidate(basename)) {
+        (s_audit_live_identity_on || creator_fallback)) {
       edr_behavior_assign_event_id(slot.linux_audit_fork_event_id,
                                    sizeof(slot.linux_audit_fork_event_id), (int64_t)slot.timestamp_ns);
-      if (audit_fork_defer_child(&slot, (uint32_t)ppid, (uint32_t)pid, exe)) return;
+      if (audit_fork_defer_child(&slot, (uint32_t)ppid, (uint32_t)pid, exe, creator_fallback)) return;
     }
   }
   publish_audit_slot(&slot);
@@ -1178,7 +1179,7 @@ static void *audit_thread_main(void *arg) {
         break;
       }
       if (refresh > 0) continue;
-      usleep(250000);
+      audit_fork_wait_for_next_audit_read();
     }
   }
   if (auparse_flush_feed(au) != 0) s_health.collector_dropped++;

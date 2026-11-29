@@ -123,6 +123,15 @@ static int open_pid_dir(int proc, uint32_t pid) {
   return openat(proc, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
 }
 
+static int open_proc_dir(void) {
+  int proc = open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  if (proc < 0) return -1;
+  struct statfs fs;
+  if (fstatfs(proc, &fs) == 0 && fs.f_type == PROC_SUPER_MAGIC) return proc;
+  close(proc);
+  return -1;
+}
+
 static int same_stat(const EdrLinuxProcStat *a, const EdrLinuxProcStat *b) {
   return a->start_ticks == b->start_ticks && a->parent_pid == b->parent_pid;
 }
@@ -155,6 +164,22 @@ static int snapshot_start(uint64_t ticks, unsigned hz, uint64_t upper, uint64_t 
   return *start != 0;
 }
 
+uint64_t edr_linux_audit_read_birth(uint32_t child_pid, uint32_t creator_pid) {
+  long hz = sysconf(_SC_CLK_TCK);
+  if (!child_pid || !creator_pid || child_pid == creator_pid || hz <= 0 || hz > 1000000) return 0;
+  int proc = open_proc_dir();
+  if (proc < 0) return 0;
+  int child = open_pid_dir(proc, child_pid);
+  close(proc);
+  if (child < 0) return 0;
+  EdrLinuxProcStat stat;
+  uint64_t start = 0;
+  if (read_stat_at(child, child_pid, &stat) && stat.parent_pid == creator_pid)
+    (void)snapshot_start(stat.start_ticks, (unsigned)hz, 0, 0, 0, &start);
+  close(child);
+  return start;
+}
+
 static int read_live_context(uint32_t pid, uint32_t parent_pid, const char *audit_exe,
                              uint64_t event_ns, uint64_t kernel_boot_s, int require_aged,
                              uint64_t *child_ns, uint64_t *parent_ns,
@@ -168,13 +193,8 @@ static int read_live_context(uint32_t pid, uint32_t parent_pid, const char *audi
   long hz = sysconf(_SC_CLK_TCK);
   if (!audit_exe || audit_exe[0] != '/' || !pid || hz <= 0 || hz > 1000000 ||
       !clock_for_event(event_ns, kernel_boot_s, &upper)) return 0;
-  int proc = open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  int proc = open_proc_dir();
   if (proc < 0) return 0;
-  struct statfs fs;
-  if (fstatfs(proc, &fs) != 0 || fs.f_type != PROC_SUPER_MAGIC) {
-    close(proc);
-    return 0;
-  }
   int child = open_pid_dir(proc, pid);
   int parent = parent_pid != pid ? open_pid_dir(proc, parent_pid) : -1;
   close(proc);
@@ -284,6 +304,46 @@ static int lifecycle_contains(EdrLinuxLifecycleWindow window, uint64_t stamp) {
   return window.lower_ns <= stamp && stamp <= window.upper_ns;
 }
 
+static uint64_t lifecycle_exec(const EdrLinuxLifecycleProof *proof, uint32_t pid,
+                               EdrLinuxLifecycleWindow audited_exec) {
+  if (!edr_linux_lifecycle_window_ready(proof, audited_exec)) return 0;
+  uint64_t exec_ns = 0;
+  for (size_t i = 0; i < proof->count; ++i) {
+    const EdrLinuxLifecycleWitness *event = &proof->event[i];
+    if (event->pid != pid || event->kind != EDR_LINUX_LIFECYCLE_EXEC ||
+        !lifecycle_contains(audited_exec, event->monotonic_ns)) continue;
+    if (exec_ns) return 0;
+    exec_ns = event->monotonic_ns;
+  }
+  return exec_ns;
+}
+
+uint64_t edr_linux_lifecycle_exec_start(const EdrLinuxLifecycleProof *proof, uint32_t child_pid,
+                                        uint32_t creator_pid, EdrLinuxLifecycleWindow audited_exec) {
+  if (!child_pid || !creator_pid || child_pid == creator_pid) return 0;
+  uint64_t exec_ns = lifecycle_exec(proof, child_pid, audited_exec);
+  if (!exec_ns) return 0;
+  const EdrLinuxLifecycleWitness *birth = NULL;
+  for (size_t i = 0; i < proof->count; ++i) {
+    const EdrLinuxLifecycleWitness *event = &proof->event[i];
+    if (event->pid != child_pid || event->kind != EDR_LINUX_LIFECYCLE_FORK ||
+        event->monotonic_ns >= exec_ns) continue;
+    if (!birth || event->monotonic_ns > birth->monotonic_ns) birth = event;
+  }
+  if (!birth || birth->parent_pid != creator_pid || !birth->start_ns ||
+      birth->birth_observed_ns < birth->monotonic_ns) return 0;
+  uint64_t end = birth->birth_observed_ns > exec_ns ? birth->birth_observed_ns : exec_ns;
+  EdrLinuxLifecycleWindow lifetime = {birth->monotonic_ns, end};
+  if (!edr_linux_lifecycle_window_ready(proof, lifetime)) return 0;
+  for (size_t i = 0; i < proof->count; ++i) {
+    const EdrLinuxLifecycleWitness *event = &proof->event[i];
+    if (event != birth && event->pid == child_pid &&
+        (event->kind == EDR_LINUX_LIFECYCLE_FORK || event->kind == EDR_LINUX_LIFECYCLE_EXIT) &&
+        lifecycle_contains(lifetime, event->monotonic_ns)) return 0;
+  }
+  return birth->start_ns;
+}
+
 int edr_linux_lifecycle_creator(const EdrLinuxLifecycleProof *proof, uint32_t child_pid,
                                  uint32_t creator_pid, EdrLinuxLifecycleWindow audited_fork,
                                  EdrLinuxLifecycleWindow audited_exec,
@@ -291,9 +351,10 @@ int edr_linux_lifecycle_creator(const EdrLinuxLifecycleProof *proof, uint32_t ch
                                  int *snapshot_verified) {
   if (snapshot_verified) *snapshot_verified = 0;
   if (!child_pid || !creator_pid || child_pid == creator_pid ||
-      !edr_linux_lifecycle_window_ready(proof, audited_fork) ||
-      !edr_linux_lifecycle_window_ready(proof, audited_exec)) return 0;
-  uint64_t fork_ns = 0, exec_ns = 0;
+      !edr_linux_lifecycle_window_ready(proof, audited_fork)) return 0;
+  uint64_t exec_ns = lifecycle_exec(proof, child_pid, audited_exec);
+  if (!exec_ns) return 0;
+  uint64_t fork_ns = 0;
   for (size_t i = 0; i < proof->count; ++i) {
     const EdrLinuxLifecycleWitness *event = &proof->event[i];
     if (event->kind == EDR_LINUX_LIFECYCLE_FORK && event->parent_pid == creator_pid &&
@@ -302,11 +363,6 @@ int edr_linux_lifecycle_creator(const EdrLinuxLifecycleProof *proof, uint32_t ch
        * Reject overlap with another birth even when its host PID differs. */
       if (fork_ns || event->pid != child_pid) return 0;
       fork_ns = event->monotonic_ns;
-    }
-    if (event->pid == child_pid && event->kind == EDR_LINUX_LIFECYCLE_EXEC &&
-        lifecycle_contains(audited_exec, event->monotonic_ns)) {
-      if (exec_ns) return 0;
-      exec_ns = event->monotonic_ns;
     }
   }
   if (!fork_ns || exec_ns <= fork_ns) return 0;

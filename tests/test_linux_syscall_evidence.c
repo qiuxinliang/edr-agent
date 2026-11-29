@@ -573,11 +573,11 @@ static void check_audit_process_identity_projection(void) {
 
 static void observe_lifecycle(unsigned cpu, uint32_t seq, uint64_t time,
                               EdrLinuxLifecycleKind kind, uint32_t pid, uint32_t ppid) {
-  EdrLinuxLifecycleWitness event = {time, pid, ppid, kind};
+  EdrLinuxLifecycleWitness event = {.monotonic_ns=time, .pid=pid, .parent_pid=ppid, .kind=kind};
   assert(edr_linux_lifecycle_observe(&s_audit_fork.connector, cpu, seq, &event));
 }
 
-static void check_recent_audit_publish(int reused, int stopping) {
+static void check_recent_audit_publish(int reused, int stopping, int stat_only) {
   unsigned char cpus[EDR_LINUX_LIFECYCLE_CPUS];
   assert(audit_fork_cpu_mask(cpus));
   memset(&s_audit_fork, 0, sizeof(s_audit_fork));
@@ -601,8 +601,10 @@ static void check_recent_audit_publish(int reused, int stopping) {
   entry->child = 642;
   entry->creator = 641;
   entry->clock_epoch = s_audit_clock_since_ns;
+  entry->source_held = 1;
+  entry->creator_fallback = !stat_only;
   entry->interval = (EdrLinuxLifecycleWindow){base + 20, base + 40};
-  entry->snapshot = (EdrLinuxLifecycleWindow){base + 50, base + 70};
+  if (!stat_only) entry->snapshot = (EdrLinuxLifecycleWindow){base + 50, base + 70};
   entry->child_start_ns = UINT64_C(4800000000);
   entry->parent_start_ns = UINT64_C(4800000000); /* distinct PIDs, same tick */
   strcpy(entry->parent_exe, "/fixture/nginx");
@@ -618,7 +620,10 @@ static void check_recent_audit_publish(int reused, int stopping) {
     else observe_lifecycle(i, 2, base + 90, EDR_LINUX_LIFECYCLE_OTHER, 0, 0);
   }
   assert(witness_cpu < EDR_LINUX_LIFECYCLE_CPUS);
-  observe_lifecycle(witness_cpu, 2, base + 12, EDR_LINUX_LIFECYCLE_FORK, 642, 641);
+  EdrLinuxLifecycleWitness birth = {.monotonic_ns=base+12, .pid=642, .parent_pid=641,
+      .kind=EDR_LINUX_LIFECYCLE_FORK, .start_ns=entry->child_start_ns,
+      .birth_observed_ns=base+15};
+  assert(edr_linux_lifecycle_observe(&s_audit_fork.connector, witness_cpu, 2, &birth));
   observe_lifecycle(witness_cpu, 3, base + 30, EDR_LINUX_LIFECYCLE_EXEC, 642, 0);
   if (reused) {
     observe_lifecycle(witness_cpu, 4, base + 43, EDR_LINUX_LIFECYCLE_EXIT, 642, 0);
@@ -643,8 +648,10 @@ static void check_recent_audit_publish(int reused, int stopping) {
     }
   } else {
     assert(record.process_start_key == entry->child_start_ns);
-    assert(record.process_creation_filetime_100ns && edr_behavior_parent_context_bound(&record));
-    assert(!strcmp(record.parent_path, "/fixture/nginx") && !record.linux_audit_fork_creator[0]);
+    assert(record.process_creation_filetime_100ns && !record.linux_audit_fork_creator[0]);
+    assert(!!edr_behavior_parent_context_bound(&record) == !stat_only);
+    assert(!strcmp(record.parent_path, stat_only ? "" : "/fixture/nginx"));
+    assert(!strcmp(record.image_path_canonical, stat_only ? "" : "/fixture/sh"));
     uint8_t encoded[8192];
     size_t length = edr_behavior_record_encode_protobuf(&record, encoded, sizeof(encoded));
     edr_v1_BehaviorEvent wire = edr_v1_BehaviorEvent_init_zero;
@@ -879,9 +886,10 @@ int main(void) {
   check_legacy_audit_file_records();
   check_audit_canary_decision();
   check_audit_process_identity_projection();
-  check_recent_audit_publish(0, 0);
-  check_recent_audit_publish(1, 0);
-  check_recent_audit_publish(0, 1);
+  check_recent_audit_publish(0, 0, 0);
+  check_recent_audit_publish(1, 0, 0);
+  check_recent_audit_publish(0, 1, 0);
+  check_recent_audit_publish(0, 0, 1);
   check_linux_chain();
   test_exec_depth();
   puts("linux_syscall_evidence ok");
