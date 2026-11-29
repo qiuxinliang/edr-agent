@@ -3,6 +3,7 @@
 #include "edr/behavior_proto.h"
 #include "edr/detection_decision.h"
 #include "edr/ave_sdk.h"
+#include "edr/linux_security_observation.h"
 #include "edr/types.h"
 #include "edr/transport_sink.h"
 #include "edr/v1/event.pb.h"
@@ -1191,5 +1192,38 @@ static void unknown_writer_object_replay(EdrEventType event_type,int expected) {
   free(record);
 }
 
-int main(void) { engine_parent_alias_contract(); edr_egress_set_rule_projection_validator(synthetic_projection_owner,NULL); unknown_writer_object_replay(EDR_EVENT_FILE_WRITE,1); unknown_writer_object_replay(EDR_EVENT_FILE_CREATE,1); unknown_writer_object_replay(EDR_EVENT_FILE_READ,0); unknown_writer_object_replay(EDR_EVENT_FILE_DELETE,0); unknown_writer_object_replay(EDR_EVENT_FILE_RENAME,0); unknown_writer_object_replay(EDR_EVENT_REG_SET_VALUE,0); process_snapshot_egress(); terminal_snapshot_bytes_unchanged(); parent_relation_projection(); quoted_parent_command_egress(); unavailable_parent_purpose(); parent_resolution_diagnostics(); network_detail_competition(); evidence_projection_v2(); operation_without_user_purpose(); matrix(); purpose_masks(); historical_projection(); association_boundary(); paired_batch_classification();
+static void linux_remote_port_observation_egress(void) {
+  EdrBehaviorRecord record = {0};
+  record.type = EDR_EVENT_NET_CONNECT;
+  record.pid = 42;
+  record.priority = 1;
+  record.event_time_ns = INT64_C(1700000000000000000);
+  strcpy(record.event_id, "fixture-source");
+  strcpy(record.tenant_id, "fixture-tenant");
+  strcpy(record.endpoint_id, "fixture-endpoint");
+  snprintf(record.detection_context, sizeof(record.detection_context),
+      "{\"schema\":\"" EDR_LINUX_OBSERVATION_SCHEMA "\",\"sensor\":\"auditd\","
+      "\"kind\":\"remote_port\",\"peer\":\"192.0.2.12\",\"port\":3389,\"outcome\":\"in_progress\","
+      "\"signal\":\"R-LMOVE-002\",\"bundle\":\"edr-linux-p0-v1-fixture\",\"sha256\":\"%064d\"}", 1);
+  uint8_t *frame = malloc(EDR_EGRESS_FRAME_MAX);
+  assert(frame);
+  size_t n = edr_behavior_record_encode_protobuf(&record, frame, EDR_EGRESS_FRAME_MAX);
+  assert(n && edr_egress_frame_validate(frame, n, NULL, 0));
+  edr_v1_BehaviorEvent *event = decode_frame(frame, n);
+  assert(!event->has_behavior_alert && !event->which_detail && !event->required_evidence_fields);
+
+  strcpy(event->cmdline, "fixture-private-command");
+  n = immutable_encode(event, frame);
+  assert(!edr_egress_frame_validate(frame, n, NULL, 0));
+  event->cmdline[0] = '\0';
+  char *rule = strstr(event->ave_result_json, "R-LMOVE-002");
+  assert(rule);
+  rule[10] = '1'; // This signal is not an observation for the 3389 tuple.
+  n = immutable_encode(event, frame);
+  assert(!edr_egress_frame_validate(frame, n, NULL, 0));
+  free(event);
+  free(frame);
+}
+
+int main(void) { linux_remote_port_observation_egress(); engine_parent_alias_contract(); edr_egress_set_rule_projection_validator(synthetic_projection_owner,NULL); unknown_writer_object_replay(EDR_EVENT_FILE_WRITE,1); unknown_writer_object_replay(EDR_EVENT_FILE_CREATE,1); unknown_writer_object_replay(EDR_EVENT_FILE_READ,0); unknown_writer_object_replay(EDR_EVENT_FILE_DELETE,0); unknown_writer_object_replay(EDR_EVENT_FILE_RENAME,0); unknown_writer_object_replay(EDR_EVENT_REG_SET_VALUE,0); process_snapshot_egress(); terminal_snapshot_bytes_unchanged(); parent_relation_projection(); quoted_parent_command_egress(); unavailable_parent_purpose(); parent_resolution_diagnostics(); network_detail_competition(); evidence_projection_v2(); operation_without_user_purpose(); matrix(); purpose_masks(); historical_projection(); association_boundary(); paired_batch_classification();
   puts("egress batch policy: synthetic matrix passed"); return 0; }

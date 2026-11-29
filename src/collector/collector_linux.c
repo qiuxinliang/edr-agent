@@ -12,6 +12,7 @@
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <auparse.h>
+#include <libaudit.h>
 #include <linux/audit.h>
 #include <errno.h>
 #include <inttypes.h>
@@ -47,6 +48,7 @@
 #include "edr/error.h"
 #include "edr/event_bus.h"
 #include "edr/heartbeat.h"
+#include "edr/linux_security_observation.h"
 #include "edr/pmfe.h"
 #include "edr/p0_rule_ir.h"
 #include "edr/sensor_interest.h"
@@ -730,6 +732,65 @@ static bool audit_uid(const char *line, const char *key, uint32_t *out) {
   return true;
 }
 
+/* USER_LOGIN establishes the session after successful authentication.
+ * Only failed USER_AUTH records provide additional evidence. */
+static void push_audit_ssh_session(auparse_state_t *au, int type) {
+  if (!s_bus || !s_boot_epoch_s) return;
+  const char *line = auparse_get_record_text(au);
+  uint32_t pid, session = 0;
+  if (!line || !audit_uid(line, "pid=", &pid) || !pid) return;
+  const char *value = audit_record_value(au, "exe");
+  if (!value || (strcmp(value, "/usr/sbin/sshd") &&
+                 strcmp(value, "/usr/libexec/openssh/sshd-session") &&
+                 strcmp(value, "/usr/lib/openssh/sshd-session") &&
+                 strcmp(value, "/usr/libexec/sshd-session"))) return;
+  value = audit_record_value(au, "terminal");
+  if (!value || (strcmp(value, "ssh") && strncmp(value, "/dev/pts/", 9))) return;
+  value = audit_record_value(au, "res");
+  int failed = type == AUDIT_USER_AUTH;
+  if (!value || (failed ? strcmp(value, "failed") && strcmp(value, "failure")
+                        : strcmp(value, "success"))) return;
+  if (!failed && !audit_uid(line, "ses=", &session)) return;
+  char account[65] = {0}, peer[INET6_ADDRSTRLEN], login_uid_field[40] = {0};
+  value = audit_record_value(au, "acct");
+  if (value && value[0] && strlen(value) < sizeof(account) &&
+      strspn(value, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.@$-") == strlen(value))
+    snprintf(account, sizeof(account), "%s", value);
+  if (!failed) {
+    uint32_t login_uid;
+    if (audit_uid(line, "auid=", &login_uid))
+      snprintf(login_uid_field, sizeof(login_uid_field), ",\"login_uid\":%u", login_uid);
+  }
+  if (!account[0] && !login_uid_field[0]) return;
+  value = audit_record_value(au, "addr");
+  if (!edr_linux_observation_peer(value, peer)) return;
+
+  uint64_t seconds = (uint64_t)auparse_get_time(au);
+  if (seconds < s_boot_epoch_s) return;
+  EdrEventSlot slot = {0};
+  slot.timestamp_ns = seconds * UINT64_C(1000000000) +
+      (uint64_t)auparse_get_milli(au) * UINT64_C(1000000);
+  slot.type = failed ? EDR_EVENT_AUTH_FAILED :
+      type == AUDIT_USER_END ? EDR_EVENT_AUTH_LOGOUT : EDR_EVENT_AUTH_LOGIN;
+  slot.priority = 1;
+  int n = snprintf((char *)slot.data, sizeof(slot.data),
+      "ETW1\nprov=auditd\npid=%u\nlinux_observation="
+      "{\"schema\":\"" EDR_LINUX_OBSERVATION_SCHEMA "\",\"kind\":\"%s\","
+      "\"sensor\":\"auditd\",\"peer\":\"%s\",\"account\":\"%s\","
+      "\"boot\":%" PRIu64 ",\"session\":%u%s}\n",
+      pid, failed ? "ssh_failure" : type == AUDIT_USER_END ? "ssh_end" : "ssh_login",
+      peer, account, s_boot_epoch_s, session, login_uid_field);
+  if (n <= 0 || (size_t)n >= sizeof(slot.data)) {
+    s_health.collector_dropped++;
+    return;
+  }
+  slot.size = (uint32_t)n;
+  s_health.auditd_events++;
+  s_health.auditd_last_error[0] = 0;
+  s_health.security_audit_visible = 1;
+  if (!edr_event_bus_try_push(s_bus, &slot)) s_health.collector_dropped++;
+}
+
 static void push_audit_event(const char *line, auparse_state_t *event) {
   if (!s_bus || !line || !line[0]) {
     return;
@@ -1090,12 +1151,17 @@ static void audit_event_ready(auparse_state_t *au, auparse_cb_event_t kind, void
   (void)user;
   if (kind != AUPARSE_CB_EVENT_READY || auparse_first_record(au) <= 0) return;
   do {
-    if (auparse_get_type(au) == AUDIT_SYSCALL) {
+    int type = auparse_get_type(au);
+    if (type == AUDIT_SYSCALL) {
       const char *line = auparse_get_record_text(au);
       if (line && s_audit_fork.ack)
         audit_fork_parent_record(line, (uint64_t)auparse_get_time(au) * UINT64_C(1000000000) +
                                          (uint64_t)auparse_get_milli(au) * UINT64_C(1000000));
       push_audit_event(line, au);
+      return;
+    }
+    if (type == AUDIT_USER_AUTH || type == AUDIT_USER_LOGIN || type == AUDIT_USER_END) {
+      push_audit_ssh_session(au, type);
       return;
     }
   } while (auparse_next_record(au) > 0);

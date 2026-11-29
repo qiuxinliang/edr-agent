@@ -22,6 +22,20 @@ if args == ["-s"]:
     print("enabled " + os.getenv("ENABLED", "1") + "\nlost 4\nbacklog 1"); sys.exit(0)
 if args == ["-l"]:
     print("\n".join(lines)); sys.exit(0)
+if args[0] in ("-w", "-W"):
+    assert len(args) == 6 and args[2] == "-p" and args[4:] == ["-k", "edr_file_coverage"]
+    if args[0]+args[1] == os.getenv("FAIL_ONCE"):
+        flag = ledger.with_suffix(".injected")
+        if not flag.exists(): flag.touch(); sys.exit(8)
+    line = f"-w {args[1]} -p {args[3]} -k edr_file_coverage"
+    if args[0] == "-w" and line not in lines:
+        lines.append(line)
+    elif args[0] == "-W" and line in lines:
+        lines.remove(line)
+    else:
+        sys.exit(1)
+    ledger.write_text(json.dumps(lines))
+    sys.exit(0)
 assert args[0] in ("-a","-d") and args[1:5] == ["always,exit","-F","arch=b64","-S"]
 assert len(args) == 10 and args[6] == "-F" and args[8] == "-k"
 assert (args[5],args[7],args[9]) in (
@@ -69,6 +83,48 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(result.returncode==0,ok,result.stdout);return result.stdout
 
     def rules(self):return json.loads(self.state.read_text())
+
+    def test_file_coverage_plan_lifecycle_and_recovery(self):
+        root = self.audit.parent / "fixture"
+        for name in ("etc", "var/www", "root/.ssh", "home/testuser/.aws", "data"):
+            (root / name).mkdir(parents=True, exist_ok=True)
+        script = self.install.read_text()
+        start = script.index("web_roots=(")
+        end = script.index("# Cover selected file targets", start)
+        profile = script[start:end]
+        for prefix in ("/etc", "/var", "/usr", "/srv", "/opt", "/root", "/home"):
+            profile = profile.replace(prefix, str(root) + prefix)
+        self.install.write_text(script[:start] + profile + script[end:])
+        source = "--configure-asset-coverage"
+        data = str(root / "data")
+        frag = self.audit / "52-edr-file-coverage.rules"
+        expected = {str(root / name): mask for name, mask in
+                    (("etc", "wa"), ("var/www", "wa"), ("root/.ssh", "rwa"),
+                     ("home/testuser/.aws", "rwa"), ("data", "wa"))}
+        plan = self.invoke("plan", source=source, EDR_AUDIT_DATA_DIRS=data)
+        self.assertEqual(dict(line.split() for line in plan.splitlines()), expected)
+        self.assertFalse(frag.exists())
+        saved = self.other.read_bytes()
+        self.invoke("enable", False, source=source, EDR_AUDIT_DATA_DIRS=data, FAIL_ONCE="-w"+data)
+        self.assertEqual(self.rules(), [EXEC, WATCH])
+        self.assertFalse(frag.exists())
+        self.state.with_suffix(".injected").unlink()
+        self.invoke("enable", source=source, EDR_AUDIT_DATA_DIRS=data)
+        disk = frag.read_bytes()
+        before = self.rules()
+        self.assertEqual(len(before), 2 + len(expected))
+        self.invoke("enable", source=source, EDR_AUDIT_DATA_DIRS=data)
+        self.assertEqual(self.rules(), before)
+        self.assertIn("active_watches=5", self.invoke("status", source=source))
+        # Reload the persistent set as auditd would at boot.
+        self.state.write_text(json.dumps([EXEC, WATCH] + disk.decode().splitlines()[1:]))
+        self.invoke("disable", False, source=source, FAIL_ONCE="-W"+data)
+        self.assertEqual(sorted(self.rules()), sorted(before))
+        self.assertEqual(frag.read_bytes(), disk)
+        self.invoke("disable", source=source)
+        self.assertFalse(frag.exists())
+        self.assertEqual(self.rules(), [EXEC, WATCH])
+        self.assertEqual(self.other.read_bytes(), saved)
 
     def test_global_success_and_pending_idempotent_boot_and_disable(self):
         before=self.other.read_bytes();self.invoke("enable")

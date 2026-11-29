@@ -1,6 +1,7 @@
 #include "edr/behavior_from_slot.h"
 
 #include "edr/command.h"
+#include "edr/linux_security_observation.h"
 #include "edr/policy_v2.h"
 #include "edr/p0_source_only_contract.h"
 
@@ -1233,6 +1234,9 @@ void edr_behavior_enrich_file_activity(EdrBehaviorRecord *r) {
 
 typedef struct {
   char prov[48];
+#ifdef __linux__
+  char linux_observation[EDR_LINUX_OBSERVATION_CAP];
+#endif
   char syscall_name[64];
   char syscall_sensor[16];
   int64_t syscall_result;
@@ -1769,6 +1773,10 @@ static void apply_kv(Etw1Fields *f, const char *key, const char *val) {
   }
   if (strcmp(key, "prov") == 0) {
     snprintf(f->prov, sizeof(f->prov), "%s", val);
+#ifdef __linux__
+  } else if (strcmp(key, "linux_observation") == 0) {
+    (void)copy_text_exact(f->linux_observation, sizeof(f->linux_observation), val);
+#endif
   } else if (strcmp(key, "syscall_name") == 0) {
     (void)copy_text_exact(f->syscall_name, sizeof(f->syscall_name), val);
     append_sensor_kv(f, key, val);
@@ -2261,6 +2269,12 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
 
   Etw1Fields ef;
   if (slot->size > 0 && etw1_parse(slot->data, slot->size, &ef) == 0) {
+#ifdef __linux__
+    if ((r->type == EDR_EVENT_AUTH_LOGIN || r->type == EDR_EVENT_AUTH_LOGOUT ||
+         r->type == EDR_EVENT_AUTH_FAILED) && !strcmp(ef.prov, "auditd")) {
+      (void)copy_text_exact(r->detection_context, sizeof(r->detection_context), ef.linux_observation);
+    }
+#endif
     r->is_linux_inotify_object = slot->is_linux_inotify_object &&
         (slot->type == EDR_EVENT_FILE_WRITE || slot->type == EDR_EVENT_FILE_CREATE) &&
         strcmp(ef.prov, "inotify") == 0;

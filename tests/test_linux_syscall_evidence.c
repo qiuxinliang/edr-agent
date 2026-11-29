@@ -829,6 +829,68 @@ static void check_file_writer(void) {
   s_boot_epoch_s = saved_epoch;
 }
 
+static void check_audit_ssh_sessions(void) {
+  const uint64_t previous_boot = s_boot_epoch_s;
+  s_boot_epoch_s = 1699999900;
+  auparse_state_t *au = auparse_init(AUSOURCE_FEED, NULL);
+  assert(au);
+  auparse_set_escape_mode(au, AUPARSE_ESC_RAW);
+  auparse_add_callback(au, audit_event_ready, NULL, NULL);
+  const struct {
+    const char *input;
+    EdrEventType type;
+    const char *kind;
+  } cases[] = {
+    {"type=USER_AUTH msg=audit(1700000000.001:1): pid=510 uid=0 auid=4294967295 ses=4294967295 msg='op=PAM:authentication acct=\"audit-fixture\" exe=\"/usr/sbin/sshd\" hostname=? addr=192.0.2.20 terminal=ssh res=failed'\n",
+     EDR_EVENT_AUTH_FAILED, "ssh_failure"},
+    {"type=USER_AUTH msg=audit(1700000000.002:2): pid=511 uid=0 auid=4294967295 ses=4294967295 msg='op=PAM:authentication acct=\"audit-fixture\" exe=\"/usr/sbin/sshd\" hostname=? addr=192.0.2.20 terminal=ssh res=success'\n",
+     0, NULL},
+    {"type=USER_LOGIN msg=audit(1700000000.003:3): pid=511 uid=0 auid=1000 ses=0 msg='op=login id=1000 exe=\"/usr/sbin/sshd\" hostname=? addr=192.0.2.20 terminal=/dev/pts/0 res=success'\n",
+     EDR_EVENT_AUTH_LOGIN, "ssh_login"},
+    {"type=USER_END msg=audit(1700000000.004:4): pid=511 uid=0 auid=1000 ses=0 msg='op=PAM:session_close acct=\"audit-fixture\" exe=\"/usr/sbin/sshd\" hostname=? addr=192.0.2.20 terminal=ssh res=success'\n",
+     EDR_EVENT_AUTH_LOGOUT, "ssh_end"},
+    {"type=USER_LOGIN msg=audit(1700000000.005:5): pid=512 uid=0 auid=1000 ses=7 msg='op=login id=1000 exe=\"/usr/bin/login\" hostname=? addr=192.0.2.20 terminal=/dev/pts/0 res=success'\n",
+     0, NULL},
+    {"type=USER_LOGIN msg=audit(1700000000.006:6): pid=512 uid=0 auid=1000 ses=4294967295 msg='op=login id=1000 exe=\"/usr/sbin/sshd\" hostname=? addr=192.0.2.20 terminal=ssh res=success'\n",
+     0, NULL},
+    {"type=USER_LOGIN msg=audit(1699999899.999:7): pid=512 uid=0 auid=1000 ses=7 msg='op=login id=1000 exe=\"/usr/sbin/sshd\" hostname=? addr=192.0.2.20 terminal=ssh res=success'\n",
+     0, NULL},
+    {"type=USER_LOGIN msg=audit(1700000000.007:8): pid=512 uid=0 auid=1000 ses=7 msg='op=login id=1000 exe=\"/usr/sbin/sshd\" hostname=? addr=::ffff:127.0.0.1 terminal=ssh res=success'\n",
+     0, NULL},
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    unsigned before = captured_count;
+    assert(auparse_feed(au, cases[i].input, strlen(cases[i].input)) == 0 && auparse_flush_feed(au) == 0);
+    assert(captured_count == before + (cases[i].type != 0));
+    if (!cases[i].type) continue;
+    EdrBehaviorRecord r;
+    edr_behavior_from_slot(&captured, &r);
+    assert(r.type == cases[i].type && (r.pid == 510 || r.pid == 511));
+    assert(!strcmp(r.syscall_sensor, "auditd"));
+    cJSON *j = cJSON_Parse(r.detection_context);
+    assert(j && !strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(j, "kind")), cases[i].kind));
+    assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItem(j, "peer")), "192.0.2.20"));
+    if (r.type == EDR_EVENT_AUTH_LOGIN)
+      assert(cJSON_GetObjectItem(j, "session")->valueint == 0 && cJSON_GetObjectItem(j, "login_uid")->valueint == 1000);
+    cJSON_Delete(j);
+
+    strcpy(r.tenant_id, "fixture-tenant");
+    strcpy(r.endpoint_id, "fixture-endpoint");
+    uint8_t frame[8192];
+    char reason[96];
+    size_t n = edr_behavior_record_encode_protobuf(&r, frame, sizeof(frame));
+    assert(n > 0 && edr_egress_frame_validate(frame, n, reason, sizeof(reason)));
+    edr_v1_BehaviorEvent *decoded = calloc(1, sizeof(*decoded));
+    assert(decoded);
+    pb_istream_t stream = pb_istream_from_buffer(frame, n);
+    assert(pb_decode(&stream, edr_v1_BehaviorEvent_fields, decoded));
+    assert(!decoded->has_behavior_alert && !decoded->which_detail && !decoded->cmdline[0]);
+    free(decoded);
+  }
+  auparse_destroy(au);
+  s_boot_epoch_s = previous_boot;
+}
+
 int main(void) {
 
   EdrCollectorHealth reported;
@@ -892,6 +954,7 @@ int main(void) {
   check_recent_audit_publish(0, 0, 1);
   check_linux_chain();
   test_exec_depth();
+  check_audit_ssh_sessions();
   puts("linux_syscall_evidence ok");
   return 0;
 }

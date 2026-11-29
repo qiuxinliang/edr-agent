@@ -18,6 +18,7 @@
 #include "edr/event_batch.h"
 #include "edr/event_bus.h"
 #include "edr/heartbeat.h"
+#include "edr/linux_security_observation.h"
 #include "edr/net_fanout_detector.h"
 #include "edr/ave_cross_engine_feed.h"
 #include "edr/ave_sdk.h"
@@ -1282,6 +1283,70 @@ static void emit_behavior_record(const EdrBehaviorRecord *br) {
   free(buf);
 }
 
+#ifdef __linux__
+static int linux_observations_enabled(void) {
+  const char *value = getenv("EDR_LINUX_SECURITY_OBSERVATIONS");
+  return value && !strcmp(value, "1");
+}
+
+static void emit_linux_observation(const EdrBehaviorRecord *source, const char *context) {
+  /* Reserve a separate, bounded allowance for incoming session records. A
+   * noisy connect source must not consume the authentication allowance. */
+  static struct { uint64_t minute; unsigned sent; } allowance[2];
+  const unsigned lane = source->type != EDR_EVENT_NET_CONNECT;
+  uint64_t minute = edr_monotonic_ns() / UINT64_C(60000000000);
+  if (edr_emit_rules_evaluate(source) == 0) return;
+  if (allowance[lane].minute != minute) {
+    allowance[lane].minute = minute;
+    allowance[lane].sent = 0;
+  }
+  if (allowance[lane].sent >= 64u) {
+    if (allowance[lane].sent == 64u) {
+      allowance[lane].sent++;
+      fprintf(stderr, "[preprocess] Linux %s observation rate exceeded (64/minute)\n",
+              lane ? "SSH session" : "connect");
+    }
+    edr_p0_rule_observe_validation_stage(source, "telemetry_disposition", "linux_observation_rate_limited");
+    return;
+  }
+  allowance[lane].sent++;
+  EdrBehaviorRecord event = {0};
+  event.type = source->type;
+  event.pid = source->pid;
+  event.priority = 1;
+  event.event_time_ns = source->event_time_ns;
+  snprintf(event.event_id, sizeof(event.event_id), "%s", source->event_id);
+  snprintf(event.endpoint_id, sizeof(event.endpoint_id), "%s", source->endpoint_id);
+  snprintf(event.tenant_id, sizeof(event.tenant_id), "%s", source->tenant_id);
+  snprintf(event.detection_context, sizeof(event.detection_context), "%s", context);
+  emit_behavior_record(&event);
+}
+
+static void emit_linux_connect_observation(const EdrBehaviorRecord *source,
+                                            const EdrP0NetworkObservation *match) {
+  const int ssh = source->net_dport == 22 &&
+      (!strcmp(source->exe_path, "/usr/bin/ssh") || !strcmp(source->exe_path, "/bin/ssh"));
+  const int in_progress = source->syscall_result == -115;
+  if ((!ssh && !match->rule_id[0]) || !source->pid ||
+      strcmp(source->syscall_sensor, "auditd") || strcmp(source->syscall_name, "connect") ||
+      !source->syscall_result_known || source->source_truncated_fields[0] ||
+      (!in_progress && (source->syscall_result != 0 || !source->syscall_success_known ||
+                        !source->syscall_success))) return;
+  char peer[INET6_ADDRSTRLEN];
+  if (!edr_linux_observation_peer(source->net_dst, peer)) return;
+  char context[EDR_LINUX_OBSERVATION_CAP];
+  int n = snprintf(context, sizeof(context),
+      "{\"schema\":\"" EDR_LINUX_OBSERVATION_SCHEMA "\",\"kind\":\"%s\","
+      "\"sensor\":\"auditd\",\"peer\":\"%s\",\"port\":%u,\"outcome\":\"%s\","
+      "\"signal\":\"%s\",\"bundle\":\"%s\",\"sha256\":\"%s\"}",
+      ssh ? "ssh_connect" : "remote_port", peer, (unsigned)source->net_dport,
+      in_progress ? "in_progress" : "completed", match->rule_id,
+      match->rule_id[0] ? match->binding.rules_bundle_version : "",
+      match->rule_id[0] ? match->binding.artifact_sha256 : "");
+  if (n > 0 && (size_t)n < sizeof(context)) emit_linux_observation(source, context);
+}
+#endif
+
 /* 节流的行为簇摘要 flush：最多每 ~30s 扫描一次已关闭窗口的聚合槽。 */
 static void poll_summary_flush(void) {
   static uint64_t s_last_flush_mono_ns;
@@ -1481,6 +1546,14 @@ static void process_one_record(EdrBehaviorRecord br, const EdrEventSlot *slot) {
   }
 #endif
   apply_agent_ids_to_record(&br);
+#ifdef __linux__
+  if ((br.type == EDR_EVENT_AUTH_LOGIN || br.type == EDR_EVENT_AUTH_LOGOUT ||
+       br.type == EDR_EVENT_AUTH_FAILED) && br.detection_context[0] &&
+      !strcmp(br.syscall_sensor, "auditd")) {
+    if (linux_observations_enabled()) emit_linux_observation(&br, br.detection_context);
+    return;
+  }
+#endif
   (void)edr_local_evidence_cache_pmfe_apply_scope(&br);
   if (p0_process_collector_evidence_gate(&br)) {
     /* A collector capability assertion is intentionally source-only.  It may
@@ -1600,9 +1673,20 @@ static void process_ready_record(EdrBehaviorRecord br, const EdrEventSlot *slot,
    * policy guards. Evaluate before generic admission so a local-only source
    * can still be represented by one combined source+alert frame. */
   int p0_proven_miss = 0;
+#ifdef __linux__
+  const int linux_connect = br.type == EDR_EVENT_NET_CONNECT && linux_observations_enabled();
+  EdrP0NetworkObservation observation;
+  int p0_emitted;
+  if (linux_connect)
+    p0_emitted = edr_p0_rule_try_emit_network_observation(&br, facts, &p0_proven_miss, &observation);
+  else p0_emitted = facts ? edr_p0_rule_try_emit_with_command_facts_status(
+                               &br, facts, &p0_proven_miss)
+                         : edr_p0_rule_try_emit_status(&br, &p0_proven_miss);
+#else
   int p0_emitted = facts ? edr_p0_rule_try_emit_with_command_facts_status(
                                &br, facts, &p0_proven_miss)
                          : edr_p0_rule_try_emit_status(&br, &p0_proven_miss);
+#endif
   edr_validation_trace_event(&br, "p0_evaluation", p0_emitted > 0 ? "emitted" :
       p0_proven_miss ? "proven_miss" : "not_proven_miss");
   edr_correlation_evaluate(&br); /* 集成点 B：序列/合流关联（总开关默认关时为 no-op） */
@@ -1610,7 +1694,12 @@ static void process_ready_record(EdrBehaviorRecord br, const EdrEventSlot *slot,
   EdrDetectionDecision dd;
   edr_detection_decision_evaluate_after_p0(&br, &dd, p0_proven_miss);
   int pmfe_associated=edr_local_evidence_cache_pmfe_result_pending(&br);
-  if (!edr_preprocess_admit_telemetry(&br, &dd) && !pmfe_associated) {
+  const int admit = edr_preprocess_admit_telemetry(&br, &dd);
+#ifdef __linux__
+  if (linux_connect && !dd.drop && p0_emitted == 0)
+    emit_linux_connect_observation(&br, &observation);
+#endif
+  if (!admit && !pmfe_associated) {
     edr_p0_rule_observe_validation_stage(&br, "telemetry_disposition",
           dd.drop ? "decision_drop" : strcmp(dd.selection_action, "local_only") == 0
               ? "local_only" : "emit_filter_rejected");

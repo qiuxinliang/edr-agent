@@ -4718,9 +4718,20 @@ void edr_p0_rule_register_projection_authority(void) {
   edr_egress_set_object_path_validator(edr_p0_rule_ir_object_path_matches);
 }
 
-int edr_p0_rule_try_emit_with_command_facts_status(
+#ifdef __linux__
+static int network_observation_rule(const char *rule_id) {
+  return !strcmp(rule_id, "R-LMOVE-001") || !strcmp(rule_id, "R-LMOVE-002") ||
+         !strcmp(rule_id, "R-LMOVE-003");
+}
+#endif
+
+static int try_emit_with_command_facts(
     const EdrBehaviorRecord *br, const EdrCommandFacts *provided_facts,
-    int *proven_miss) {
+    int *proven_miss
+#ifdef __linux__
+    , EdrP0NetworkObservation *observation
+#endif
+    ) {
   int emitted_count = 0;
   edr_egress_set_rule_projection_validator(p0_projection_validator,NULL);
   edr_egress_set_object_path_validator(edr_p0_rule_ir_object_path_matches);
@@ -4874,6 +4885,13 @@ int edr_p0_rule_try_emit_with_command_facts_status(
           /* The pipeline admission owner retains every record once before
            * local-only/drop decisions. A rule match must not write it twice. */
           edr_p0_rule_observe_validation_stage(br,"local_observation",rid);
+#ifdef __linux__
+          if (observation && !gate_closed && br->type == EDR_EVENT_NET_CONNECT &&
+              network_observation_rule(rid)) {
+            snprintf(observation->rule_id, sizeof(observation->rule_id), "%s", rid);
+            observation->binding = evaluation.binding;
+          }
+#endif
           continue;
         }
         if (registry_best_index >= 0 && i != registry_best_index) {
@@ -4917,6 +4935,9 @@ int edr_p0_rule_try_emit_with_command_facts_status(
       if (!descriptor_failure) {
         return emitted_count;
       }
+#ifdef __linux__
+      if (observation) observation->rule_id[0] = '\0';
+#endif
     }
     /* A currently-ready IR which could not be copied (for example, memory
      * pressure) is fail-closed: never mix a legacy rule with unknown active
@@ -4937,6 +4958,15 @@ int edr_p0_rule_try_emit_with_command_facts_status(
     }
   }
   return emitted_count;
+}
+
+int edr_p0_rule_try_emit_with_command_facts_status(
+    const EdrBehaviorRecord *br, const EdrCommandFacts *facts, int *proven_miss) {
+  return try_emit_with_command_facts(br, facts, proven_miss
+#ifdef __linux__
+      , NULL
+#endif
+      );
 }
 
 int edr_p0_rule_try_emit_with_command_facts(const EdrBehaviorRecord *br,
@@ -4966,3 +4996,18 @@ int edr_p0_rule_try_emit_status(const EdrBehaviorRecord *br,
 int edr_p0_rule_try_emit(const EdrBehaviorRecord *br) {
   return edr_p0_rule_try_emit_status(br, NULL);
 }
+
+#ifdef __linux__
+int edr_p0_rule_try_emit_network_observation(const EdrBehaviorRecord *br,
+    const EdrCommandFacts *facts, int *proven_miss, EdrP0NetworkObservation *observation) {
+  EdrCommandFacts resolved = {0};
+  memset(observation, 0, sizeof(*observation));
+  if (!facts && getenv_int01_disabled_on_zero("EDR_P0_DIRECT_EMIT") &&
+      !edr_behavior_p0_source_quality_hard_reject(br) && edr_p0_rule_ir_is_ready())
+    edr_local_evidence_cache_resolve_commands(br, &resolved.subject, &resolved.parent);
+  int emitted = try_emit_with_command_facts(br, facts ? facts : &resolved, proven_miss, observation);
+  free(resolved.subject);
+  free(resolved.parent);
+  return emitted;
+}
+#endif

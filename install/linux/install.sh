@@ -19,6 +19,160 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
+web_roots=(/var/www /usr/share/nginx/html /srv/www /opt/tomcat/webapps /var/lib/tomcat/webapps)
+
+asset_audit_rules() {
+  local path
+  local -a data_dirs
+  for path in "${web_roots[@]}"; do
+    if [[ -d "$path" ]]; then printf '%s\n' "-w $path -p wa -k edr_webroot"; fi
+  done
+  # Watching /etc for changes also covers first creation of ld.so.preload.
+  printf '%s\n' '-w /etc -p wa -k edr_system_config'
+  for path in /usr/sbin/sshd /usr/lib*/libkeyutils.so* /usr/lib*/*/libkeyutils.so* \
+              /usr/lib*/security/pam_unix.so /usr/lib*/*/security/pam_unix.so; do
+    if [[ -f "$path" && ! -L "$path" ]]; then printf '%s\n' "-w $path -p wa -k edr_login_binary"; fi
+  done
+  for path in /root/.ssh /root/.aws /root/.kube /home/*/.ssh /home/*/.aws /home/*/.kube; do
+    if [[ -d "$path" && "$path" =~ ^/[a-zA-Z0-9._/-]+$ && "$(readlink -f -- "$path")" == "$path" ]]; then
+      printf '%s\n' "-w $path -p rwa -k edr_credentials"
+    fi
+  done
+  if [[ -n "${EDR_AUDIT_DATA_DIRS:-}" ]]; then
+    [[ "$EDR_AUDIT_DATA_DIRS" =~ ^/[a-zA-Z0-9._/-]+(:/[a-zA-Z0-9._/-]+)*$ ]] ||
+      { echo "EDR_AUDIT_DATA_DIRS 需要冒号分隔的绝对目录" >&2; return 1; }
+    IFS=: read -ra data_dirs <<< "$EDR_AUDIT_DATA_DIRS"
+    for path in "${data_dirs[@]}"; do
+      [[ -d "$path" && "$path" != / && "$(readlink -f -- "$path")" == "$path" ]] ||
+        { echo "无效的业务审计目录 $path" >&2; return 1; }
+      printf '%s\n' "-w $path -p wa -k edr_business_data"
+    done
+  fi
+}
+
+# Cover selected file targets without altering the host's existing audit policy.
+manage_file_coverage() (
+  set -eu
+  export LC_ALL=C
+  local mode="$1" dir=/etc/audit/rules.d key=edr_file_coverage
+  local file="$dir/52-edr-file-coverage.rules" temp="" created=0
+  local header='## Managed by edr-agent install.sh --configure-asset-coverage'
+  local plan="" boot="" active="" before="" raw file_rule health
+  case "$mode" in plan|enable|disable|status) ;; *) echo "expected plan, enable, disable or status" >&2; exit 2 ;; esac
+
+  # Auditctl may print the legacy watch with either spelling for its key.
+  normalize_owned() {
+    awk -v key="$key" '
+      ($0 ~ "(^|[ =])" key "($| )") {
+        if(NF!=6 || $1!="-w" || $2!~/^\/[a-zA-Z0-9._\/-]+$/ || $2=="/" || $2~/\/\.\.?\/|\/\.\.?$/ ||
+           $3!="-p" || $4!~/^(wa|aw|rwa|raw|war|wra|awr|arw)$/ ||
+           !(($5=="-k" && $6==key) || ($5=="-F" && $6=="key=" key))) exit 1
+        sub(/\/+$/, "", $2)
+        if(seen[$2]++) exit 1
+        print $2, (length($4)==2 ? "wa" : "rwa")
+      }' | sort
+  }
+  read_active() {
+    local lines
+    lines=$(auditctl -l) || return 1
+    active=$(normalize_owned <<<"$lines") || { echo "reserved audit key collision: $key" >&2; return 1; }
+  }
+  apply_watches() {
+    local want="$1" changes path perm rc=0
+    read_active || return 1
+    changes=$(comm -23 <(printf '%s\n' "$active") <(printf '%s\n' "$want"))
+    while read -r path perm; do
+      [[ -n "$path" ]] || continue
+      auditctl -W "$path" -p "$perm" -k "$key" || rc=1
+    done <<<"$changes"
+    [[ "$rc" == 0 ]] || return 1
+    changes=$(comm -13 <(printf '%s\n' "$active") <(printf '%s\n' "$want"))
+    while read -r path perm; do
+      [[ -n "$path" ]] || continue
+      auditctl -w "$path" -p "$perm" -k "$key" || rc=1
+    done <<<"$changes"
+    read_active && [[ "$active" == "$want" && "$rc" == 0 ]]
+  }
+  if [[ "$mode" == plan || "$mode" == enable ]]; then
+    raw=$(asset_audit_rules) || exit 1
+    plan=$(awk '
+      NF!=6 || $1!="-w" || $2!~/^\/[a-zA-Z0-9._\/-]+$/ || $2=="/" || $3!="-p" ||
+        $4!~/^(wa|rwa)$/ || $5!="-k" {exit 1}
+      !seen[$2] || $4=="rwa" {seen[$2]=$4}
+      END {for(p in seen) print p,seen[p]}' <<<"$raw" | sort) ||
+      { echo "invalid file scope in audit plan" >&2; exit 1; }
+    if [[ "$mode" == plan ]]; then printf '%s\n' "$plan"; exit 0; fi
+  fi
+  [[ -d "$dir" && ! -L "$dir" && "$(stat -c %u "$dir")" == 0 &&
+     $((8#$(stat -c %a "$dir") & 0022)) == 0 ]] ||
+    { echo "expected an administrator-owned audit rules directory" >&2; exit 1; }
+  exec 9<"$dir"
+  flock -n 9 || { echo "audit configuration is busy" >&2; exit 1; }
+  trap '[[ -z "$temp" ]] || rm -f -- "$temp"' EXIT
+  if [[ -e "$file" || -L "$file" ]]; then
+    [[ -f "$file" && ! -L "$file" && "$(stat -c %u "$file")" == 0 &&
+       $((8#$(stat -c %a "$file") & 0022)) == 0 && "$(head -n 1 "$file")" == "$header" ]] ||
+      { echo "existing audit fragment is unrecognized; preserving $file" >&2; exit 1; }
+    boot=$(normalize_owned <"$file") || exit 1
+    [[ -n "$boot" ]] && cmp -s "$file" <(printf '%s\n' "$header"; awk -v k="$key" '{print "-w "$1" -p "$2" -k "k}' <<<"$boot") ||
+      { echo "unexpected entries in audit fragment; preserving $file" >&2; exit 1; }
+  fi
+  for file_rule in "$dir"/*.rules; do
+    [[ -f "$file_rule" && "$file_rule" != "$file" ]] || continue
+    if grep -Eq "(^|[[:space:]=])$key([[:space:]]|$)" "$file_rule"; then
+      echo "reserved file coverage key is declared in $file_rule" >&2; exit 1
+    fi
+  done
+  read_active || exit 1
+  before="$active"
+  if [[ -n "$(comm -23 <(printf '%s\n' "$active") <(printf '%s\n' "$boot"))" ]]; then
+    echo "active file coverage has no owned boot fragment" >&2; exit 1
+  fi
+  if [[ "$mode" == status ]]; then
+    awk 'NF {n++} END {print "persistent_watches=" n+0}' <<<"$boot"
+    awk 'NF {n++} END {print "active_watches=" n+0}' <<<"$active"
+    auditctl -s
+    exit
+  fi
+  if [[ "$mode" == disable && -z "$boot" ]]; then exit 0; fi
+  if [[ "$mode" == enable && -n "$boot" && "$boot" != "$plan" ]]; then
+    echo "selected paths changed; disable the existing file coverage before applying the new plan" >&2; exit 1
+  fi
+  if [[ "$mode" == enable && "$active" == "$plan" ]]; then exit 0; fi
+  health=$(auditctl -s) || exit 1
+  [[ "$(awk '$1=="enabled" {print $2}' <<<"$health")" == 1 ]] ||
+    { echo "audit configuration must be enabled and mutable to change file coverage" >&2; exit 1; }
+  if [[ "$mode" == enable ]]; then
+    systemctl is-active --quiet auditd.service && systemctl show -p ExecStartPost auditd.service |
+      grep -Eq 'augenrules[[:space:]]+--load([[:space:];}]|$)' ||
+      { echo "active auditd with an augenrules boot source is required" >&2; exit 1; }
+    if [[ -z "$boot" ]]; then
+      temp=$(mktemp "$dir/.edr-file-coverage.XXXXXX")
+      printf '%s\n' "$header" >"$temp"
+      awk -v k="$key" '{print "-w "$1" -p "$2" -k "k}' <<<"$plan" >>"$temp"
+      chmod 0640 "$temp" && ln "$temp" "$file" || exit 1
+      created=1
+    fi
+  fi
+  if apply_watches "$plan" && { [[ "$mode" == enable ]] || rm -- "$file"; }; then
+    printf 'managed file audit %s complete\n' "$mode"
+    exit 0
+  fi
+  echo "file audit $mode failed; restoring prior kernel watches" >&2
+  if apply_watches "$before" && { (( ! created )) || rm -- "$file"; }; then
+    echo "prior file audit watches restored" >&2
+  else
+    echo "file audit recovery failed; inspect $file and auditctl -l before retry" >&2
+  fi
+  exit 1
+)
+
+if [[ "${1:-}" == --configure-asset-coverage ]]; then
+  [[ $# == 2 ]] || { echo "usage: install.sh --configure-asset-coverage {plan|status|enable|disable}" >&2; exit 2; }
+  manage_file_coverage "$2"
+  exit $?
+fi
+
 # An existing Agent may already read auditd without owning the rest of the host's
 # kernel audit policy. This mode is also usable directly from the native ZIP.
 manage_audit_source() (
@@ -302,7 +456,6 @@ for hook in linux_isolate_host.sh linux_isolate_iptables.sh; do
   fi
 done
 
-web_roots=(/var/www /usr/share/nginx/html /srv/www /opt/tomcat/webapps /var/lib/tomcat/webapps)
 install -m 0755 -d "$LIB_DIR"
 install -m 0755 -d "$COLLECTOR_DIR"
 for asset in edr-ebpf-trace.sh edr-linux.bt; do
@@ -373,34 +526,7 @@ if [[ "${EDR_ENABLE_STRONG_LINUX:-0}" == "1" ]]; then
     rules=$(mktemp /etc/audit/rules.d/.edr-agent.XXXXXX)
     trap 'rm -f -- "$rules"' EXIT
     cat "${ROOT}/edr-agent.rules" > "$rules"
-    # auditctl refuses watches on missing paths. Re-running the asset installer
-    # also picks up Web servers provisioned after the Agent.
-    for root in "${web_roots[@]}"; do
-      if [[ -d "$root" ]]; then
-        printf '%s\n' "-w $root -p wa -k edr_webroot" >> "$rules"
-      fi
-    done
-    # A directory watch also observes first creation and atomic replacement.
-    # Watching /etc for writes covers a previously absent ld.so.preload.
-    printf '%s\n' '-w /etc -p wa -k edr_system_config' >> "$rules"
-    for path in /usr/sbin/sshd /usr/lib*/libkeyutils.so* /usr/lib*/*/libkeyutils.so* \
-                /usr/lib*/security/pam_unix.so /usr/lib*/*/security/pam_unix.so; do
-      [[ -f "$path" && ! -L "$path" ]] || continue
-      printf '%s\n' "-w $path -p wa -k edr_login_binary" >> "$rules"
-    done
-    for path in /root/.ssh /root/.aws /root/.kube /home/*/.ssh /home/*/.aws /home/*/.kube; do
-      [[ -d "$path" && "$path" =~ ^/[a-zA-Z0-9._/-]+$ && "$(readlink -f -- "$path")" == "$path" ]] || continue
-      printf '%s\n' "-w $path -p rwa -k edr_credentials" >> "$rules"
-    done
-    # Business data roots are selected by the operator to bound audit volume.
-    if [[ -n "${EDR_AUDIT_DATA_DIRS:-}" ]]; then
-      [[ "$EDR_AUDIT_DATA_DIRS" =~ ^/[a-zA-Z0-9._/-]+(:/[a-zA-Z0-9._/-]+)*$ ]] || { echo "EDR_AUDIT_DATA_DIRS 需要冒号分隔的绝对目录" >&2; exit 1; }
-      IFS=: read -ra data_dirs <<< "$EDR_AUDIT_DATA_DIRS"
-      for path in "${data_dirs[@]}"; do
-        [[ -d "$path" && "$path" != / && "$(readlink -f -- "$path")" == "$path" ]] || { echo "无效的业务审计目录 $path" >&2; exit 1; }
-        printf '%s\n' "-w $path -p wa -k edr_business_data" >> "$rules"
-      done
-    fi
+    asset_audit_rules >> "$rules"
     chmod 0640 "$rules"
     mv -f -- "$rules" /etc/audit/rules.d/edr-agent.rules
     trap - EXIT
