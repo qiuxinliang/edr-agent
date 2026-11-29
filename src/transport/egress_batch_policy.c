@@ -877,6 +877,15 @@ static int fork_creator_context_valid(const edr_v1_BehaviorEvent *ev,const cJSON
  * purpose check never substitutes for rule authority or exact frame ownership. */
 static int target_identity_qualified(const edr_v1_BehaviorEvent *ev) {
   if (!ev->username[0]) return 0;
+  if (!strcmp(ev->identity_source,"linux_audit_euid")) {
+    if (ev->type != EDR_EVENT_PROCESS_CREATE || !ev->pid || ev->exe_path[0] != '/' ||
+        ev->evidence_projection_version != EDR_EVIDENCE_PROJECTION_VERSION ||
+        strcmp(ev->identity_quality,"effective_uid") || strncmp(ev->username,"UID ",4)) return 0;
+    const char *digits = ev->username + 4;
+    size_t count = strspn(digits,"0123456789");
+    return count > 0 && count <= 10 && !digits[count] &&
+        (count == 1 || digits[0] != '0') && strtoul(digits,NULL,10) < UINT32_MAX;
+  }
   if (!strcmp(ev->identity_source,"target_4688") && !strcmp(ev->identity_quality,"target_4688")) return 1;
   if (strcmp(ev->identity_quality,"token_sid")) return 0;
   static const char *sources[]={"kernel_process_token","token_query","token_cache",

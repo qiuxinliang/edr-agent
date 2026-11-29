@@ -642,6 +642,7 @@ static int synthetic_projection_owner(const char *rule,const char *bundle,uint64
   if (!strcmp(rule,"synthetic-network")) return mask==EDR_EVIDENCE_NETWORK;
   if (!strcmp(rule,"synthetic-parent")) return mask==(EDR_EVIDENCE_NETWORK|EDR_EVIDENCE_PARENT_NAME|EDR_EVIDENCE_PARENT_PATH|EDR_EVIDENCE_PARENT_COMMAND);
   if (!strcmp(rule,"synthetic-user")) return mask==EDR_EVIDENCE_USER;
+  if (!strcmp(rule,"synthetic-zero")) return mask==0;
   if (!strcmp(rule,"synthetic-process-file")) return mask==UINT64_C(2063);
   return !strcmp(rule,"synthetic-rule") &&
     mask==(EDR_EVIDENCE_COMMAND|EDR_EVIDENCE_PARENT_COMMAND|EDR_EVIDENCE_NETWORK);
@@ -905,6 +906,37 @@ static void evidence_projection_v2(void) {
  size_t user=edr_behavior_record_alert_encode_protobuf(r,&a,rich,EDR_EGRESS_FRAME_MAX);ev=decode_frame(rich,user);
  assert(!strcmp(ev->username,r->username)&&!strcmp(ev->identity_source,r->identity_source)&&!strcmp(ev->identity_quality,r->identity_quality));
  assert(!ev->domain[0]&&!ev->user_sid[0]&&!ev->creator_username[0]);free(ev);
+ r->type=EDR_EVENT_PROCESS_CREATE;
+ strcpy(r->exe_path,"/usr/bin/fixture");
+ make_alert(&a,r);
+ contract=cJSON_Parse(a.user_subject_json);assert(contract);
+ cJSON_ReplaceItemInObjectCaseSensitive(contract,"rule_id",cJSON_CreateString("synthetic-user"));
+ overwrite_json(a.user_subject_json,sizeof(a.user_subject_json),contract);cJSON_Delete(contract);
+ strcpy(r->identity_source,"linux_audit_euid");strcpy(r->identity_quality,"effective_uid");
+ const char *uids[]={"UID 0","UID 1000","UID 4294967294","UID 4294967295","UID 00","root","UID 0 forged"};
+ for (size_t i=0;i<sizeof(uids)/sizeof(uids[0]);i++) {
+   strcpy(r->username,uids[i]);
+   size_t n=edr_behavior_record_alert_encode_protobuf(r,&a,rich,EDR_EGRESS_FRAME_MAX);
+   ev=decode_frame(rich,n);
+   assert(edr_egress_frame_validate(rich,n,why,sizeof(why)));
+   if (i<3) {
+     assert(!strcmp(ev->username,uids[i])&&!strcmp(ev->identity_quality,"effective_uid"));
+     assert(!ev->has_linux_audit_users);
+   } else {
+     assert(!ev->username[0]&&!ev->identity_source[0]&&!ev->identity_quality[0]);
+     strcpy(ev->username,uids[i]);strcpy(ev->identity_source,"linux_audit_euid");strcpy(ev->identity_quality,"effective_uid");
+     assert(!edr_egress_frame_validate(rich,immutable_encode(ev,rich),why,sizeof(why)));
+   }
+   free(ev);
+ }
+ strcpy(r->username,"UID 0");r->required_evidence_fields=0;
+ contract=cJSON_Parse(a.user_subject_json);assert(contract);
+ cJSON_ReplaceItemInObjectCaseSensitive(contract,"rule_id",cJSON_CreateString("synthetic-zero"));
+ overwrite_json(a.user_subject_json,sizeof(a.user_subject_json),contract);cJSON_Delete(contract);
+ size_t no_purpose=edr_behavior_record_alert_encode_protobuf(r,&a,rich,EDR_EGRESS_FRAME_MAX);
+ ev=decode_frame(rich,no_purpose);
+ assert(!ev->username[0]&&!ev->identity_source[0]&&!ev->identity_quality[0]);
+ assert(edr_egress_frame_validate(rich,no_purpose,why,sizeof(why)));free(ev);
  printf("evidence v2 minimal=%zu unrelated_injection=%zu computed_zero=%zu\n",minimum,injected,calculated);
  free(r);free(plain);free(rich);
 }
