@@ -549,13 +549,17 @@ static void push_inotify_event(uint32_t mask, const char *fullpath) {
 
 /* auparse delivers one kernel event (timestamp/serial/node), even when the
  * associated records are interleaved with records from other tasks. */
-static const char *audit_record_value(auparse_state_t *au, const char *key) {
-  if (auparse_first_field(au) <= 0) return NULL;
+static bool audit_record_find_field(auparse_state_t *au, const char *key) {
+  if (auparse_first_field(au) <= 0) return false;
   do {
     const char *name = auparse_get_field_name(au);
-    if (name && strcmp(name, key) == 0) return auparse_interpret_field(au);
+    if (name && strcmp(name, key) == 0) return true;
   } while (auparse_next_field(au) > 0);
-  return NULL;
+  return false;
+}
+
+static const char *audit_record_value(auparse_state_t *au, const char *key) {
+  return audit_record_find_field(au, key) ? auparse_interpret_field(au) : NULL;
 }
 
 static int audit_append_exec_args(auparse_state_t *au, char *payload, size_t cap) {
@@ -722,14 +726,18 @@ static int audit_clock_covers(uint64_t timestamp) {
 
 #include "linux_audit_fork.inc"
 
-static bool audit_uid(const char *line, const char *key, uint32_t *out) {
-  char value[16];
-  copy_between_quotes(line, key, value, sizeof(value));
-  if (!value[0] || strspn(value, "0123456789") != strlen(value)) return false;
+static bool parse_audit_uid(const char *value, uint32_t *out) {
+  if (!value || !value[0] || strspn(value, "0123456789") != strlen(value)) return false;
   unsigned long long uid = strtoull(value, NULL, 10);
   if (uid >= UINT32_MAX) return false;
   *out = (uint32_t)uid;
   return true;
+}
+
+static bool audit_uid(const char *line, const char *key, uint32_t *out) {
+  char value[16];
+  copy_between_quotes(line, key, value, sizeof(value));
+  return parse_audit_uid(value, out);
 }
 
 /* USER_LOGIN establishes the session after successful authentication.
@@ -844,6 +852,13 @@ static void push_audit_event(const char *line, auparse_state_t *event) {
     return;
   }
   if (event) {
+    if (slot.type == EDR_EVENT_PROCESS_CREATE && pid > 0 && (unsigned long)pid <= UINT32_MAX &&
+        audit_record_find_field(event, "euid")) {
+      // Preserve the kernel's numeric identity without resolving the account.
+      slot.linux_audit_users.pid = (uint32_t)pid;
+      slot.linux_audit_users.has_effective_uid =
+          parse_audit_uid(auparse_get_field_str(event), &slot.linux_audit_users.effective_uid);
+    }
     int details = audit_event_details(event, m, line, &slot);
     if (details <= 0) {
       if (details == 0) s_health.collector_dropped++;
@@ -857,20 +872,30 @@ static void push_audit_event(const char *line, auparse_state_t *event) {
     slot.linux_audit_users.has_effective_uid = audit_uid(line, "euid=", &slot.linux_audit_users.effective_uid);
     slot.linux_audit_users.has_login_uid = audit_uid(line, "auid=", &slot.linux_audit_users.login_uid);
   }
-  if (s_audit_live_identity_on && event && (m->event_type == EDR_EVENT_PROCESS_CREATE ||
-                (canary_configured && slot.linux_audit_mutation)) &&
+  bool managed_file_actor = false;
+  if (s_audit_live_identity_on && event &&
+      (slot.type == EDR_EVENT_FILE_READ || slot.type == EDR_EVENT_FILE_WRITE ||
+       slot.type == EDR_EVENT_FILE_CREATE)) {
+    // Only the installer's bounded file-audit source gets this extra lookup.
+    char key[32];
+    copy_between_quotes(line, "key=", key, sizeof(key));
+    managed_file_actor = !strcmp(key, "edr_file_coverage");
+  }
+  bool has_existing_live_scope = m->event_type == EDR_EVENT_PROCESS_CREATE ||
+      (canary_configured && slot.linux_audit_mutation);
+  if (s_audit_live_identity_on && event && (has_existing_live_scope || managed_file_actor) &&
       pid > 0 && (unsigned long)pid <= UINT32_MAX) {
     char success[8];
     copy_between_quotes(line, "success=", success, sizeof(success));
     long ppid = audit_long_field(line, "ppid=", 0);
-    uint32_t parent = ppid > 0 && (unsigned long)ppid <= UINT32_MAX ? (uint32_t)ppid : 0u;
+    uint32_t parent = has_existing_live_scope && ppid > 0 && (unsigned long)ppid <= UINT32_MAX ? (uint32_t)ppid : 0u;
     char parent_image[PATH_MAX];
     uint32_t parent_uid = UINT32_MAX;
     uint64_t child_start, parent_start;
     if (!strcmp(success, "yes") && audit_clock_covers(slot.timestamp_ns) &&
         edr_linux_audit_live_context((uint32_t)pid, parent, exe, slot.timestamp_ns,
             s_boot_epoch_s, &child_start, &parent_start,
-            parent_image, sizeof(parent_image), slot.linux_audit_mutation ? &parent_uid : NULL) &&
+            parent_image, sizeof(parent_image), has_existing_live_scope && slot.linux_audit_mutation ? &parent_uid : NULL) &&
         audit_clock_covers(slot.timestamp_ns)) {
       slot.linux_boot_epoch_s = s_boot_epoch_s;
       slot.linux_child_start_ns = child_start;

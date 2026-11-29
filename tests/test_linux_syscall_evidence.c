@@ -1,6 +1,32 @@
 /* Exercise the actual audit/eBPF text boundary without starting collectors or
  * attaching probes. Link-time section GC removes unrelated lifecycle I/O. */
+#include "../src/collector/linux_audit_process.h"
+#include <assert.h>
+#include <string.h>
+
+static int file_actor_fixture;
+static unsigned file_actor_lookups;
+
+static int audit_live_context_for_test(uint32_t pid, uint32_t parent_pid, const char *exe,
+                                      uint64_t timestamp, uint64_t boot,
+                                      uint64_t *child_start, uint64_t *parent_start,
+                                      char *parent_image, size_t parent_cap, uint32_t *parent_uid) {
+  if (!file_actor_fixture)
+    return edr_linux_audit_live_context(pid, parent_pid, exe, timestamp, boot,
+                                      child_start, parent_start, parent_image, parent_cap, parent_uid);
+  // The kernel proof reader has its own tests. Here, require the collector
+  // to request the exact audited actor without trying to enrich its parent.
+  assert(pid == 641u && parent_pid == 0u && !strcmp(exe, "/usr/bin/fixture") && boot && !parent_uid);
+  file_actor_lookups++;
+  *child_start = file_actor_fixture == 1 ? UINT64_C(1000000000) : 0u;
+  *parent_start = 0u;
+  parent_image[0] = '\0';
+  return *child_start != 0;
+}
+
+#define edr_linux_audit_live_context audit_live_context_for_test
 #include "../src/collector/collector_linux.c"
+#undef edr_linux_audit_live_context
 #include "edr/behavior_from_slot.h"
 #include "edr/detection_decision.h"
 #include "edr/behavior_proto.h"
@@ -9,8 +35,6 @@
 #include <pb_decode.h>
 #include "edr/policy_v2.h"
 #include "cJSON.h"
-
-#include <assert.h>
 
 static EdrEventSlot captured;
 static unsigned captured_count;
@@ -308,19 +332,46 @@ static void check_audit_rotation(void) {
 /* The shipped sources do not share an exec-occurrence identity. Audit serial
  * is audit-only; task start is unchanged by same-PID re-exec. Keep each source
  * observation rather than guessing equivalence from PID, argv or timestamps. */
-static void audit_exec_observation(unsigned serial) {
+static void audit_exec_observation(unsigned serial, const char *result, const char *actor) {
   auparse_state_t *au = auparse_init(AUSOURCE_FEED, NULL);
   assert(au);
   auparse_add_callback(au, audit_event_ready, NULL, NULL);
   char event[768];
   int n = snprintf(event, sizeof(event),
-      "type=SYSCALL msg=audit(1700000000.001:%u): arch=c000003e syscall=59 success=yes exit=0 ppid=170 pid=171 comm=\"nmap\" exe=\"/sim/nmap\"\n"
+      "type=SYSCALL msg=audit(1700000000.001:%u): arch=c000003e syscall=59 %s ppid=170 pid=171 %s comm=\"nmap\" exe=\"/sim/nmap\"\n"
       "type=EXECVE msg=audit(1700000000.001:%u): argc=1 a0=\"nmap\"\n"
-      "type=EOE msg=audit(1700000000.001:%u):\n", serial, serial, serial);
+      "type=EOE msg=audit(1700000000.001:%u):\n", serial, result, actor, serial, serial);
   assert(n > 0 && (size_t)n < sizeof(event));
   assert(auparse_feed(au, event, (size_t)n) == 0);
   auparse_flush_feed(au);
   auparse_destroy(au);
+}
+
+static void check_audit_exec_user(void) {
+  const struct { const char *result, *actor, *want; } cases[] = {
+      {"success=yes exit=0", "auid=1001 uid=1002 euid=0", "UID 0"},
+      {"success=yes exit=0", "auid=1001 uid=1002 euid=1003", "UID 1003"},
+      {"success=yes exit=0", "auid=1001 uid=1002", ""},
+      {"success=yes exit=0", "euid=4294967295", ""},
+      {"success=yes exit=0", "euid=invalid", ""},
+      {"success=no exit=-13", "euid=1003", ""},
+  };
+  static EdrBehaviorRecord record;
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    unsigned before = captured_count;
+    audit_exec_observation(2000u + (unsigned)i, cases[i].result, cases[i].actor);
+    assert(captured_count == before + 1u);
+    edr_behavior_from_slot(&captured, &record);
+    assert(record.type == EDR_EVENT_PROCESS_CREATE && record.pid == 171u && record.ppid == 170u);
+    assert(!strcmp(record.username, cases[i].want));
+    assert(!strcmp(record.identity_source, cases[i].want[0] ? "linux_audit_euid" : ""));
+    assert(!strcmp(record.identity_quality, cases[i].want[0] ? "effective_uid" : ""));
+    assert(!record.linux_audit_users.has_effective_uid);
+  }
+  audit_exec_observation(2010u, "success=yes exit=0", "euid=1003");
+  captured.linux_audit_users.pid++;
+  edr_behavior_from_slot(&captured, &record);
+  assert(!record.username[0]);
 }
 
 static void check_audit_file_operation(unsigned serial, const char *syscall,
@@ -571,6 +622,56 @@ static void check_audit_process_identity_projection(void) {
   assert(!edr_behavior_parent_context_bound(&record));
 }
 
+static void check_managed_audit_file_actor(void) {
+  const uint64_t saved_boot = s_boot_epoch_s;
+  s_boot_epoch_s = edr_realtime_ns() / UINT64_C(1000000000) - 10u;
+  s_audit_live_identity_on = 1;
+  s_audit_clock_fd = timerfd_create(CLOCK_REALTIME, TFD_NONBLOCK | TFD_CLOEXEC);
+  assert(s_audit_clock_fd >= 0 && arm_audit_clock_guard());
+  // Allow the audit timestamp to follow the clock guard at millisecond precision.
+  struct timespec delay = {0, 5000000};
+  assert(nanosleep(&delay, NULL) == 0);
+  const struct { const char *key, *flags; EdrEventType type; int fresh, expect_lookup, prove; } cases[] = {
+      {"edr_file_coverage", "0", EDR_EVENT_FILE_READ, 1, 1, 1},
+      {"edr_file_coverage", "201", EDR_EVENT_FILE_WRITE, 1, 1, 1},
+      {"other_audit", "0", EDR_EVENT_FILE_READ, 1, 0, 0},
+      {"edr_file_coverage", "0", EDR_EVENT_FILE_READ, 0, 0, 0},
+      {"edr_file_coverage", "0", EDR_EVENT_FILE_READ, 1, 1, 0},
+  };
+  static EdrBehaviorRecord record;
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    uint64_t now = edr_realtime_ns() / UINT64_C(1000000);
+    if (!cases[i].fresh) now -= 30000u;
+    char id[64], input[768];
+    snprintf(id, sizeof(id), "%llu.%03llu:%u", (unsigned long long)(now / 1000u),
+             (unsigned long long)(now % 1000u), 2100u + (unsigned)i);
+    int size = snprintf(input, sizeof(input),
+        "type=SYSCALL msg=audit(%s): arch=c000003e syscall=257 success=yes exit=3 a2=%s ppid=640 pid=641 exe=\"/usr/bin/fixture\" key=\"%s\"\n"
+        "type=PATH msg=audit(%s): item=0 name=\"/tmp/fixture.txt\" mode=0100600 nametype=NORMAL\n"
+        "type=EOE msg=audit(%s):\n", id, cases[i].flags, cases[i].key, id, id);
+    assert(size > 0 && (size_t)size < sizeof(input));
+    auparse_state_t *au = auparse_init(AUSOURCE_FEED, NULL);
+    assert(au);
+    auparse_add_callback(au, audit_event_ready, NULL, NULL);
+    unsigned before = captured_count;
+    file_actor_fixture = cases[i].prove ? 1 : 2;
+    file_actor_lookups = 0;
+    assert(auparse_feed(au, input, (size_t)size) == 0 && auparse_flush_feed(au) == 0);
+    auparse_destroy(au);
+    assert(captured_count == before + 1u && file_actor_lookups == (unsigned)cases[i].expect_lookup);
+    edr_behavior_from_slot(&captured, &record);
+    assert(record.type == cases[i].type && record.ppid == 640u);
+    assert((record.process_start_key != 0 && record.process_creation_filetime_100ns != 0) ==
+           cases[i].prove);
+    assert(!record.parent_process_start_key && !record.username[0]);
+  }
+  close(s_audit_clock_fd);
+  s_audit_clock_fd = -1;
+  file_actor_fixture = 0;
+  s_boot_epoch_s = saved_boot;
+  s_audit_live_identity_on = 0;
+}
+
 static void observe_lifecycle(unsigned cpu, uint32_t seq, uint64_t time,
                               EdrLinuxLifecycleKind kind, uint32_t pid, uint32_t ppid) {
   EdrLinuxLifecycleWitness event = {.monotonic_ns=time, .pid=pid, .parent_pid=ppid, .kind=kind};
@@ -671,19 +772,19 @@ static void check_independent_exec_sources(void) {
   EdrCollectorHealth saved = s_health;
   unsigned before = captured_count;
   s_health.ebpf_loaded = 1;
-  audit_exec_observation(100);
+  audit_exec_observation(100, "success=yes exit=0", "");
   assert(captured_count == before + 1);
   assert(strstr((char *)captured.data, "sensor=auditd"));
   push_ebpf_trace_event(trace, 0);
   assert(captured_count == before + 2);
   assert(strstr((char *)captured.data, "sensor=ebpf"));
   /* Legitimate re-exec: same PID, same argv, even same audit millisecond. */
-  audit_exec_observation(101);
+  audit_exec_observation(101, "success=yes exit=0", "");
   push_ebpf_trace_event(trace, 0);
   assert(captured_count == before + 4);
   /* Neither source's availability may suppress the independent fallback. */
   s_health.ebpf_loaded = 0;
-  audit_exec_observation(102);
+  audit_exec_observation(102, "success=yes exit=0", "");
   assert(captured_count == before + 5);
   s_health.auditd_running = 0;
   push_ebpf_trace_event(trace, 0);
@@ -945,9 +1046,11 @@ int main(void) {
   check_audit_network_result("no", -EINPROGRESS, 5985u);
   check_audit_network_result("no", -ECONNREFUSED, 5986u);
   check_independent_exec_sources();
+  check_audit_exec_user();
   check_legacy_audit_file_records();
   check_audit_canary_decision();
   check_audit_process_identity_projection();
+  check_managed_audit_file_actor();
   check_recent_audit_publish(0, 0, 0);
   check_recent_audit_publish(1, 0, 0);
   check_recent_audit_publish(0, 1, 0);

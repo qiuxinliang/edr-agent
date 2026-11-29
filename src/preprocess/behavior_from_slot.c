@@ -2440,6 +2440,19 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
       snprintf(r->identity_source, sizeof(r->identity_source), "%s", "creator_fallback");
       snprintf(r->identity_quality, sizeof(r->identity_quality), "%s", "creator_fallback");
     }
+#ifdef __linux__
+    const EdrLinuxAuditUserObservation *audit_users = &slot->linux_audit_users;
+    if (r->type == EDR_EVENT_PROCESS_CREATE && r->pid && r->pid == audit_users->pid &&
+        r->exe_path[0] == '/' && !strcmp(r->syscall_sensor, "auditd") &&
+        (!strcmp(r->syscall_name, "execve") || !strcmp(r->syscall_name, "execveat")) &&
+        r->syscall_result_known && r->syscall_result == 0 &&
+        r->syscall_success_known && r->syscall_success &&
+        audit_users->has_effective_uid && audit_users->effective_uid != UINT32_MAX) {
+      snprintf(r->username, sizeof(r->username), "UID %lu", (unsigned long)audit_users->effective_uid);
+      snprintf(r->identity_source, sizeof(r->identity_source), "%s", "linux_audit_euid");
+      snprintf(r->identity_quality, sizeof(r->identity_quality), "%s", "effective_uid");
+    }
+#endif
     if (ef.has_parent_img) {
       (void)copy_record_source_text(r, r->parent_path, sizeof(r->parent_path),
                                     ef.parent_img, "parent_path");
@@ -2687,7 +2700,10 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
     /* This identifies only the observed executable basename, not a resolved path. */
     snprintf(r->image_path_resolution_source,sizeof(r->image_path_resolution_source),"linux_task_exe_basename");
   }
-  if ((slot->type == EDR_EVENT_PROCESS_CREATE || r->linux_audit_mutation) && r->pid &&
+  const bool scoped_file_actor = (slot->type == EDR_EVENT_FILE_READ || slot->type == EDR_EVENT_FILE_WRITE ||
+      slot->type == EDR_EVENT_FILE_CREATE) && r->syscall_success_known && r->syscall_success &&
+      r->syscall_result_known && r->syscall_result >= 0;
+  if ((slot->type == EDR_EVENT_PROCESS_CREATE || r->linux_audit_mutation || scoped_file_actor) && r->pid &&
       !strcmp(r->syscall_sensor, "auditd") && slot->linux_child_start_ns &&
       slot->linux_boot_epoch_s &&
       slot->linux_boot_epoch_s <= slot->timestamp_ns / UINT64_C(1000000000) &&
