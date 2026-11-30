@@ -811,7 +811,9 @@ add_executable(test_attack_surface_inventory_policy
 target_include_directories(test_attack_surface_inventory_policy PRIVATE
   ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party/cjson)
 if(WIN32)
-  target_link_libraries(test_attack_surface_inventory_policy PRIVATE netapi32 advapi32)
+  target_sources(test_attack_surface_inventory_policy PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_win_util.c)
+  target_link_libraries(test_attack_surface_inventory_policy PRIVATE netapi32 advapi32 ws2_32)
 endif()
 edr_apply_test_warnings(test_attack_surface_inventory_policy)
 add_test(NAME attack_surface_inventory_policy COMMAND test_attack_surface_inventory_policy)

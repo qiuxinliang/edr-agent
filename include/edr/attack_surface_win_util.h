@@ -29,6 +29,9 @@ void edr_asurf_win_ipv6_to_string(const unsigned char addr[16], char *buf, size_
 /** IPv6 绑定 scope：::1 loopback；:: / [::] 全网；fe80:: 链路本地；其余多为 lan */
 void edr_asurf_win_bind_scope_v6(const char *bind_str, char *scope, size_t cap);
 
+/** Converts a Windows string to UTF-8. Returns 0 on failure or truncation, leaving valid UTF-8 in out. */
+int edr_asurf_win_utf8_text(const wchar_t *text, char *out, size_t cap);
+
 /** 进程映像文件名（不含路径）；失败则 `out[0]=0`。 */
 void edr_asurf_win_pid_exe_name(DWORD pid, char *out, size_t cap);
 
