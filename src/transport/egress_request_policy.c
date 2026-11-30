@@ -326,6 +326,14 @@ static const HealthField health_fields[] = {
   N("sensor_health.linux_file_writer.events"), N("sensor_health.linux_file_writer.dropped"),
   N("sensor_health.linux_file_writer.scope_count"),
   B("sensor_health.ebpf_enabled"), B("sensor_health.ebpf_loaded"), N("sensor_health.ebpf_events"),
+  {"engine_health.sensor_health.linux_collectors.policy_hash", H_SHA256},
+#define LINUX_COLLECTOR(source) \
+  B("sensor_health.linux_collectors.sources." source ".enabled"), \
+  B("sensor_health.linux_collectors.sources." source ".running"), \
+  N("sensor_health.linux_collectors.sources." source ".events"), \
+  R("sensor_health.linux_collectors.sources." source ".reason")
+  LINUX_COLLECTOR("inotify"), LINUX_COLLECTOR("auditd"), LINUX_COLLECTOR("ebpf"),
+#undef LINUX_COLLECTOR
   /* Runtime commitments support diagnostic-lease acceptance without sending
    * rule selectors, paths, command lines or collected event detail. */
   B("sensor_health.sensor_interest.enabled"), B("sensor_health.sensor_interest.loaded"),
@@ -437,6 +445,12 @@ static int health_reason(const char *value) {
    * cause word does not qualify: arbitrary detail is retained locally. */
   static const char *const causes[] = {
     "", "detail_available_locally", "artifact_journal_recovery_failed",
+    "shutdown_pipe_failed", "inotify_open_failed", "no_watch_directories",
+    "thread_start_failed", "thread_stop_failed", "open_failed", "pthread_create_failed", "auparse_init_failed",
+    "source_reopen_failed", "source_truncated_restarted", "source_rotated_awaiting_event",
+    "parse_failed", "read_failed", "source_refresh_failed", "trace_pipe_open_failed", "trace_pipe_fdopen_failed",
+    "trace_pipe_thread_failed", "trace_pipe_read_failed", "awaiting_probe_event", "probe_disconnected",
+    "disabled_by_local_configuration", "managed_probe_unit_unavailable", "managed_probe_start_failed", "managed_probe_stop_failed",
     "source_only_restart_recovery_required", "source_only_durable_unavailable",
     "source_only_identity_unavailable", "source_only_latch_prepare_failed",
     "source_only_latch_state_unavailable", "source_only_legacy_ack_compatibility_pending",

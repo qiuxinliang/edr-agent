@@ -169,11 +169,19 @@ static void push_writer_message(const char *line, int trusted_fifo) {
   const char *schema = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(object, "schema"));
   EdrEventSlot slot = {0};
   if (schema && !strcmp(schema, "edr.linux.file_write.status.v1")) {
-    if (!writer_status_update(object)) s_health.collector_dropped++;
+    if (!writer_status_update(object)) atomic_fetch_add(&s_dropped, 1u);
   } else if (schema && !strcmp(schema, "edr.linux.file_write.v1") && writer_event_slot(object, &slot)) {
-    if (!edr_event_bus_try_push(s_bus, &slot)) s_health.collector_dropped++;
+    if (edr_event_bus_try_push(s_bus, &slot)) {
+      pthread_mutex_lock(&s_health_lock);
+      s_health.ebpf_session_events++;
+      s_health.ebpf_loaded = 1;
+      s_health.ebpf_last_error[0] = 0;
+      pthread_mutex_unlock(&s_health_lock);
+    } else {
+      atomic_fetch_add(&s_dropped, 1u);
+    }
   } else {
-    s_health.collector_dropped++;
+    atomic_fetch_add(&s_dropped, 1u);
   }
   cJSON_Delete(object);
 }

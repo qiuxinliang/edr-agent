@@ -19,7 +19,10 @@
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,6 +32,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -48,6 +52,9 @@
 
 #define MAX_WATCHES 32
 #define INOTIFY_READ_BUF 16384
+#define EDR_EBPF_PIPE "/run/edr-agent/ebpf-events.pipe"
+#define EDR_EBPF_UNIT "edr-agent-ebpf.service"
+#define EDR_EBPF_FRAGMENT "/etc/systemd/system/" EDR_EBPF_UNIT
 
 typedef struct {
   int wd;
@@ -60,9 +67,17 @@ static int s_nwatch;
 static EdrEventBus *s_bus;
 static int s_ifd = -1;
 static int s_pipe[2] = {-1, -1};
-static _Atomic int s_stop;
+static _Atomic int s_stop_inotify, s_stop_audit, s_stop_ebpf, s_stop_proc;
+static _Atomic int s_inotify_running;
+static _Atomic uint64_t s_inotify_events;
+static _Atomic uint64_t s_dropped;
 static pthread_t s_thread;
+static int s_inotify_thread_valid;
 static int s_started;
+static unsigned s_sources;
+static int s_ebpf_override = -1;
+static pthread_mutex_t s_lifecycle = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t s_health_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /** 可选：内核 proc connector（NETLINK），`EDR_LINUX_PROC_CONNECTOR=1` 时启用，用于 `edr_pmfe_on_process_lifecycle_hint` 去抖刷新监听表 */
 static pthread_t s_proc_thread;
@@ -519,12 +534,14 @@ static void push_inotify_event(uint32_t mask, const char *fullpath) {
    * separators even when a filename contains a newline followed by "pid=". */
   memcpy(slot.data, "ETW1\nprov=inotify\n", sizeof("ETW1\nprov=inotify\n"));
   if (!audit_append_field((char *)slot.data, sizeof(slot.data), "file", fullpath)) {
-    s_health.collector_dropped++;
+    atomic_fetch_add(&s_dropped, 1u);
     return;
   }
   slot.size = (uint32_t)strlen((char *)slot.data);
   if (!edr_event_bus_try_push(s_bus, &slot)) {
-    s_health.collector_dropped++;
+    atomic_fetch_add(&s_dropped, 1u);
+  } else {
+    atomic_fetch_add(&s_inotify_events, 1u);
   }
 }
 
@@ -661,27 +678,29 @@ static void push_audit_event(const char *line, auparse_state_t *event) {
        !audit_append_unsigned((char *)slot.data, EDR_MAX_EVENT_PAYLOAD, "target_pid", target_pid)) ||
       (env_truthy("EDR_LINUX_INCLUDE_RAW_AUDIT") &&
        !audit_append_raw_prefix((char *)slot.data, EDR_MAX_EVENT_PAYLOAD, line, 900u))) {
-    s_health.collector_dropped++;
+    atomic_fetch_add(&s_dropped, 1u);
     return;
   }
   if (event) {
     int details = audit_event_details(event, m, line, &slot);
     if (details <= 0) {
-      if (details == 0) s_health.collector_dropped++;
+      if (details == 0) atomic_fetch_add(&s_dropped, 1u);
       return;
     }
   }
   slot.size = (uint32_t)strlen((char *)slot.data);
+  int admitted = edr_event_bus_try_push(s_bus, &slot);
+  if (!admitted) atomic_fetch_add(&s_dropped, 1u);
+  pthread_mutex_lock(&s_health_lock);
   s_health.auditd_events++;
+  if (admitted) s_health.auditd_session_events++;
   s_health.auditd_last_error[0] = 0;
   s_health.security_audit_visible = 1;
   if (m->event_type == EDR_EVENT_PROCESS_CREATE) {
     s_health.powershell_visible |= (strstr(comm, "powershell") || strstr(exe, "powershell") ||
                                     strstr(comm, "pwsh") || strstr(exe, "pwsh")) ? 1 : 0;
   }
-  if (!edr_event_bus_try_push(s_bus, &slot)) {
-    s_health.collector_dropped++;
-  }
+  pthread_mutex_unlock(&s_health_lock);
 }
 
 #include "linux_file_write_decode.inc"
@@ -789,16 +808,18 @@ static void push_ebpf_trace_event(const char *line, int trusted_fifo) {
       !ebpf_copy_text(line, "name_hex=", "name=", "memfd_name", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
       (env_truthy("EDR_LINUX_INCLUDE_RAW_EBPF") &&
        !audit_append_raw_prefix((char *)slot.data, EDR_MAX_EVENT_PAYLOAD, line, 1100u))) {
-    s_health.collector_dropped++;
+    atomic_fetch_add(&s_dropped, 1u);
     return;
   }
   slot.size = (uint32_t)strlen((char *)slot.data);
+  int admitted = edr_event_bus_try_push(s_bus, &slot);
+  if (!admitted) atomic_fetch_add(&s_dropped, 1u);
+  pthread_mutex_lock(&s_health_lock);
   s_health.ebpf_events++;
+  if (admitted) s_health.ebpf_session_events++;
   s_health.ebpf_loaded = 1;
   s_health.ebpf_last_error[0] = 0;
-  if (!edr_event_bus_try_push(s_bus, &slot)) {
-    s_health.collector_dropped++;
-  }
+  pthread_mutex_unlock(&s_health_lock);
 }
 
 static void process_inotify_buffer(const char *buf, ssize_t len) {
@@ -877,7 +898,7 @@ static void *inotify_thread_main(void *arg) {
   (void)arg;
   char buf[INOTIFY_READ_BUF] __attribute__((aligned(sizeof(struct inotify_event))));
 
-  while (!s_stop) {
+  while (!s_stop_inotify) {
     /* inotify poll 超时 1s，空闲也会跳动，不会误报“卡死” */
     edr_health_beat(EDR_HEALTH_COLLECTOR);
     struct pollfd fds[2];
@@ -892,7 +913,7 @@ static void *inotify_thread_main(void *arg) {
       }
       break;
     }
-    if (s_stop) {
+    if (s_stop_inotify) {
       break;
     }
     if ((fds[1].revents & (POLLIN | POLLHUP)) != 0) {
@@ -905,7 +926,7 @@ static void *inotify_thread_main(void *arg) {
     if ((fds[0].revents & POLLIN) == 0) {
       continue;
     }
-    for (;;) {
+    while (!s_stop_inotify) {
       ssize_t n = read(s_ifd, buf, sizeof(buf));
       if (n < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -919,6 +940,7 @@ static void *inotify_thread_main(void *arg) {
       process_inotify_buffer(buf, n);
     }
   }
+  atomic_store(&s_inotify_running, 0);
   return NULL;
 }
 
@@ -940,8 +962,10 @@ static int audit_refresh_source(auparse_state_t *au) {
   if (fstat(fileno(s_audit_fp), &old) != 0) return -1;
   int fd = open_sensor_source(s_audit_path, 0, NULL);
   if (fd < 0) {
+    pthread_mutex_lock(&s_health_lock);
     snprintf(s_health.auditd_last_error, sizeof(s_health.auditd_last_error), "source_reopen_failed:%s", strerror(errno));
     s_health.security_audit_visible = 0;
+    pthread_mutex_unlock(&s_health_lock);
     return 0;
   }
   if (fstat(fd, &next) != 0) { close(fd); return -1; }
@@ -950,8 +974,10 @@ static int audit_refresh_source(auparse_state_t *au) {
     off_t position = ftello(s_audit_fp);
     if (position >= 0 && old.st_size < position) {
       if (auparse_flush_feed(au) != 0 || fseeko(s_audit_fp, 0, SEEK_SET) != 0) return -1;
+      pthread_mutex_lock(&s_health_lock);
       snprintf(s_health.auditd_last_error, sizeof(s_health.auditd_last_error), "source_truncated_restarted");
       s_health.security_audit_visible = 0;
+      pthread_mutex_unlock(&s_health_lock);
       return 1;
     }
     return 0;
@@ -966,22 +992,29 @@ static int audit_refresh_source(auparse_state_t *au) {
   /* Preserve pending records: one kernel audit event can span both files. */
   fclose(s_audit_fp);
   s_audit_fp = replacement; /* starts at byte zero, including pre-open records */
+  pthread_mutex_lock(&s_health_lock);
   s_health.security_audit_visible = 0;
   snprintf(s_health.auditd_last_error, sizeof(s_health.auditd_last_error), "source_rotated_awaiting_event");
+  pthread_mutex_unlock(&s_health_lock);
   return 1;
 }
 
 static void *audit_thread_main(void *arg) {
   auparse_state_t *au = arg;
   char data[8192];
-  while (!s_stop) {
+  while (!s_stop_audit) {
+    edr_health_beat(EDR_HEALTH_COLLECTOR);
     size_t n = fread(data, 1u, sizeof(data), s_audit_fp);
     if (n && auparse_feed(au, data, n) != 0) {
+      pthread_mutex_lock(&s_health_lock);
       snprintf(s_health.auditd_last_error, sizeof(s_health.auditd_last_error), "parse_failed:%s", strerror(errno));
+      pthread_mutex_unlock(&s_health_lock);
       break;
     }
     if (ferror(s_audit_fp)) {
+      pthread_mutex_lock(&s_health_lock);
       snprintf(s_health.auditd_last_error, sizeof(s_health.auditd_last_error), "read_failed:%s", strerror(errno));
+      pthread_mutex_unlock(&s_health_lock);
       break;
     }
     if (feof(s_audit_fp)) {
@@ -989,17 +1022,21 @@ static void *audit_thread_main(void *arg) {
       clearerr(s_audit_fp);
       int refresh = audit_refresh_source(au);
       if (refresh < 0) {
+        pthread_mutex_lock(&s_health_lock);
         snprintf(s_health.auditd_last_error, sizeof(s_health.auditd_last_error), "source_refresh_failed:%s", strerror(errno));
+        pthread_mutex_unlock(&s_health_lock);
         break;
       }
       if (refresh > 0) continue;
       usleep(250000);
     }
   }
-  if (auparse_flush_feed(au) != 0) s_health.collector_dropped++;
+  if (auparse_flush_feed(au) != 0) atomic_fetch_add(&s_dropped, 1u);
   auparse_destroy(au);
+  pthread_mutex_lock(&s_health_lock);
   s_health.auditd_running = 0;
   s_health.security_audit_visible = 0;
+  pthread_mutex_unlock(&s_health_lock);
   return NULL;
 }
 
@@ -1029,12 +1066,15 @@ static void *ebpf_trace_thread_main(void *arg) {
   int trusted_fifo = 0;
   int regular_file = 0;
   const char *path = getenv("EDR_LINUX_EBPF_TRACE_PIPE_PATH");
-  if (!path || !*path) path = "/run/edr-agent/ebpf-events.pipe";
-  while (!s_stop) {
+  if (!path || !*path) path = EDR_EBPF_PIPE;
+  while (!s_stop_ebpf) {
+    edr_health_beat(EDR_HEALTH_COLLECTOR);
     if (!s_ebpf_fp) {
       int fd = open_sensor_source(path, 1, &trusted_fifo);
       if (fd < 0) {
+        pthread_mutex_lock(&s_health_lock);
         snprintf(s_health.ebpf_last_error, sizeof(s_health.ebpf_last_error), "trace_pipe_open_failed:%s", strerror(errno));
+        pthread_mutex_unlock(&s_health_lock);
         usleep(500000);
         continue;
       }
@@ -1042,11 +1082,15 @@ static void *ebpf_trace_thread_main(void *arg) {
       s_ebpf_fp = fdopen(fd, "r");
       if (!s_ebpf_fp) {
         close(fd);
+        pthread_mutex_lock(&s_health_lock);
         snprintf(s_health.ebpf_last_error, sizeof(s_health.ebpf_last_error), "trace_pipe_fdopen_failed:%s", strerror(errno));
+        pthread_mutex_unlock(&s_health_lock);
         usleep(500000);
         continue;
       }
+      pthread_mutex_lock(&s_health_lock);
       snprintf(s_health.ebpf_last_error, sizeof(s_health.ebpf_last_error), "awaiting_probe_event");
+      pthread_mutex_unlock(&s_health_lock);
     }
     if (fgets(line + used, sizeof(line) - used, s_ebpf_fp)) {
       used += strlen(line + used);
@@ -1058,7 +1102,7 @@ static void *ebpf_trace_thread_main(void *arg) {
       } else if (used == sizeof(line) - 1u) {
         /* Consume the whole oversized FIFO record before accepting another.
          * A suffix must not be interpreted as a new kernel observation. */
-        if (!discard_line) s_health.collector_dropped++;
+        if (!discard_line) atomic_fetch_add(&s_dropped, 1u);
         discard_line = 1;
         used = 0;
       }
@@ -1071,9 +1115,14 @@ static void *ebpf_trace_thread_main(void *arg) {
       continue;
     }
     writer_status_reset("probe_disconnected");
+    pthread_mutex_lock(&s_health_lock);
     s_health.ebpf_loaded = 0;
-    snprintf(s_health.ebpf_last_error, sizeof(s_health.ebpf_last_error), "%s",
-             feof(s_ebpf_fp) ? "probe_disconnected" : strerror(errno));
+    if (feof(s_ebpf_fp)) {
+      snprintf(s_health.ebpf_last_error, sizeof(s_health.ebpf_last_error), "%s", "probe_disconnected");
+    } else {
+      snprintf(s_health.ebpf_last_error, sizeof(s_health.ebpf_last_error), "trace_pipe_read_failed:%s", strerror(errno));
+    }
+    pthread_mutex_unlock(&s_health_lock);
     fclose(s_ebpf_fp);
     s_ebpf_fp = NULL;
     used = 0;
@@ -1137,7 +1186,7 @@ static void *proc_connector_thread_main(void *arg) {
   char buf[8192];
   uint64_t last_hint_ns = 0;
   struct timespec ts;
-  while (!s_stop) {
+  while (!s_stop_proc) {
     struct pollfd pfd;
     pfd.fd = s_nl_sock;
     pfd.events = POLLIN;
@@ -1148,7 +1197,7 @@ static void *proc_connector_thread_main(void *arg) {
       }
       break;
     }
-    if (s_stop) {
+    if (s_stop_proc) {
       break;
     }
     if (pr == 0) {
@@ -1174,193 +1223,322 @@ static void *proc_connector_thread_main(void *arg) {
   return NULL;
 }
 
-EdrError edr_collector_start(EdrEventBus *bus, const EdrConfig *cfg) {
-  if (!bus) {
-    return EDR_ERR_INVALID_ARG;
-  }
-  if (!cfg || !cfg->collection.etw_enabled) {
-    return EDR_OK;
-  }
-  if (s_started) {
-    return EDR_OK;
-  }
-
-  s_bus = bus;
-  s_stop = 0;
-  memset(&s_health, 0, sizeof(s_health));
-  writer_status_reset("awaiting_status");
-  s_health.etw_or_inotify_enabled = 1;
-  s_health.ebpf_enabled = cfg->collection.ebpf_enabled ? 1 : 0;
-  if (cfg->collection.ebpf_enabled) {
-    snprintf(s_health.ebpf_last_error, sizeof(s_health.ebpf_last_error), "%s", "loader_not_configured");
-  }
-
-  if (pipe(s_pipe) != 0) {
-    s_bus = NULL;
-    return EDR_ERR_INTERNAL;
-  }
-
-  s_ifd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
-  if (s_ifd < 0) {
-    close_pipe_pair();
-    s_bus = NULL;
-    fprintf(stderr, "[collector_linux] inotify_init1: %s\n", strerror(errno));
-    return EDR_ERR_INTERNAL;
-  }
-
-  if (add_watches(s_ifd) != 0) {
-    fprintf(stderr, "[collector_linux] no valid watch directories; set EDR_INOTIFY_PATHS (comma-separated), default /tmp\n");
-    close(s_ifd);
-    s_ifd = -1;
-    close_pipe_pair();
-    s_bus = NULL;
-    return EDR_ERR_INVALID_ARG;
-  }
-
-  if (pthread_create(&s_thread, NULL, inotify_thread_main, NULL) != 0) {
-    close(s_ifd);
-    s_ifd = -1;
-    close_pipe_pair();
-    s_bus = NULL;
-    return EDR_ERR_INTERNAL;
-  }
-
-  s_proc_thread_valid = 0;
-  const char *pc = getenv("EDR_LINUX_PROC_CONNECTOR");
-  if (pc && pc[0] == '1') {
-    if (proc_connector_register() == 0) {
-      if (pthread_create(&s_proc_thread, NULL, proc_connector_thread_main, NULL) != 0) {
-        fprintf(stderr, "[collector_linux] proc_connector pthread_create failed\n");
-        (void)proc_send_mcast_op(s_nl_sock, PROC_CN_MCAST_IGNORE);
-        close(s_nl_sock);
-        s_nl_sock = -1;
-      } else {
-        s_proc_thread_valid = 1;
-      }
-    }
-  }
-
-  s_audit_thread_valid = 0;
-  s_audit_fp = NULL;
-  int audit_on = cfg->collection.auditd_enabled ? 1 : 0;
-  const char *ae = getenv("EDR_LINUX_AUDITD");
-  if (ae && ae[0]) {
-    audit_on = (ae[0] == '1') ? 1 : 0;
-  }
-  if (audit_on) {
-    snprintf(s_audit_path, sizeof(s_audit_path), "%s",
-             cfg->collection.auditd_log_path[0] ? cfg->collection.auditd_log_path : "/var/log/audit/audit.log");
-    const char *ap = getenv("EDR_LINUX_AUDITD_LOG");
-    if (ap && ap[0]) {
-      snprintf(s_audit_path, sizeof(s_audit_path), "%s", ap);
-    }
-    int fd = open_sensor_source(s_audit_path, 0, NULL);
-    if (fd >= 0) {
-      s_audit_fp = fdopen(fd, "r");
-      if (!s_audit_fp) {
-        int error = errno;
-        close(fd);
-        errno = error;
-      }
-    }
-    s_health.auditd_enabled = 1;
-    if (!s_audit_fp) {
-      snprintf(s_health.auditd_last_error, sizeof(s_health.auditd_last_error), "open_failed:%s", strerror(errno));
-    } else {
-      s_health.auditd_running = 1;
-      (void)fseek(s_audit_fp, 0, SEEK_END);
-      auparse_state_t *au = auparse_init(AUSOURCE_FEED, NULL);
-      if (au) {
-        auparse_set_escape_mode(au, AUPARSE_ESC_RAW);
-        auparse_add_callback(au, audit_event_ready, NULL, NULL);
-      }
-      if (!au || pthread_create(&s_audit_thread, NULL, audit_thread_main, au) != 0) {
-        snprintf(s_health.auditd_last_error, sizeof(s_health.auditd_last_error), "%s",
-                 au ? "pthread_create_failed" : "auparse_init_failed");
-        if (au) auparse_destroy(au);
-        s_health.auditd_running = 0;
-        fclose(s_audit_fp);
-        s_audit_fp = NULL;
-      } else {
-        s_audit_thread_valid = 1;
-      }
-    }
-  }
-
-  s_ebpf_thread_valid = 0;
-  s_ebpf_fp = NULL;
-  const char *ebpf_trace = getenv("EDR_LINUX_EBPF_TRACE_PIPE");
-  int ebpf_trace_on = cfg->collection.ebpf_enabled && !(ebpf_trace && ebpf_trace[0] == '0');
-  if (ebpf_trace_on) {
-    s_boot_epoch_s = linux_boot_epoch();
-    if (pthread_create(&s_ebpf_thread, NULL, ebpf_trace_thread_main, NULL) != 0) {
-      snprintf(s_health.ebpf_last_error, sizeof(s_health.ebpf_last_error), "trace_pipe_thread_failed");
-    } else {
-      s_ebpf_thread_valid = 1;
-    }
-  }
-
-  if (!s_audit_thread_valid && !s_ebpf_thread_valid) {
-    fprintf(stderr, "[collector_linux] coverage=object_only source=inotify writer_identity=unavailable process_events=unavailable network_events=unavailable; trusted audit or eBPF source required\n");
+static void start_proc_connector(void) {
+  if (s_proc_thread_valid) return;
+  const char *configured = getenv("EDR_LINUX_PROC_CONNECTOR");
+  if (!configured || configured[0] != '1' || proc_connector_register() != 0) return;
+  s_stop_proc = 0;
+  if (pthread_create(&s_proc_thread, NULL, proc_connector_thread_main, NULL) == 0) {
+    s_proc_thread_valid = 1;
   } else {
-    fprintf(stderr, "[collector_linux] attribution_source_threads audit=%d ebpf=%d; readiness requires actual source events, not thread startup\n", s_audit_thread_valid, s_ebpf_thread_valid);
+    fprintf(stderr, "[collector_linux] proc_connector pthread_create failed\n");
+    (void)proc_send_mcast_op(s_nl_sock, PROC_CN_MCAST_IGNORE);
+    close(s_nl_sock);
+    s_nl_sock = -1;
   }
-  s_started = 1;
-  return EDR_OK;
 }
 
-int edr_collector_stop(const EdrShutdownObserver *shutdown_observer) {
-  (void)shutdown_observer;
-  if (!s_started) {
-    return 1;
+static int stop_proc_connector(void) {
+  if (!s_proc_thread_valid) return 1;
+  s_stop_proc = 1;
+  if (pthread_join(s_proc_thread, NULL) != 0) return 0;
+  s_proc_thread_valid = 0;
+  (void)proc_send_mcast_op(s_nl_sock, PROC_CN_MCAST_IGNORE);
+  close(s_nl_sock);
+  s_nl_sock = -1;
+  return 1;
+}
+
+static void release_inotify(void) {
+  if (s_ifd >= 0) {
+    for (int i = 0; i < s_nwatch; i++) (void)inotify_rm_watch(s_ifd, s_watches[i].wd);
+    close(s_ifd);
+    s_ifd = -1;
   }
-  s_stop = 1;
-  if (s_pipe[1] >= 0) {
+  s_nwatch = 0;
+  close_pipe_pair();
+}
+
+static void start_inotify(void) {
+  s_stop_inotify = 0;
+  atomic_store(&s_inotify_events, 0);
+  s_health.inotify_last_error[0] = '\0';
+  const char *failure = "shutdown_pipe_failed";
+  if (pipe2(s_pipe, O_CLOEXEC | O_NONBLOCK) == 0) {
+    failure = "inotify_open_failed";
+    s_ifd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+    if (s_ifd >= 0) {
+      failure = "no_watch_directories";
+      if (add_watches(s_ifd) == 0) {
+        failure = "thread_start_failed";
+        atomic_store(&s_inotify_running, 1);
+        if (pthread_create(&s_thread, NULL, inotify_thread_main, NULL) == 0) {
+          s_inotify_thread_valid = 1;
+          return;
+        }
+        atomic_store(&s_inotify_running, 0);
+      }
+    }
+  }
+  snprintf(s_health.inotify_last_error, sizeof(s_health.inotify_last_error), "%s", failure);
+  fprintf(stderr, "[collector_linux] inotify unavailable: %s\n", failure);
+  release_inotify();
+}
+
+static int stop_inotify(void) {
+  s_stop_inotify = 1;
+  if (s_inotify_thread_valid && s_pipe[1] >= 0) {
     char b = 0;
     if (write(s_pipe[1], &b, 1) != 1 && errno != EAGAIN && errno != EINTR) {
-      fprintf(stderr, "[collector] shutdown pipe write failed: %s\n", strerror(errno));
+      fprintf(stderr, "[collector_linux] inotify shutdown pipe write failed: %s\n", strerror(errno));
     }
   }
-  if (s_proc_thread_valid) {
-    (void)pthread_join(s_proc_thread, NULL);
-    s_proc_thread_valid = 0;
-    if (s_nl_sock >= 0) {
-      (void)proc_send_mcast_op(s_nl_sock, PROC_CN_MCAST_IGNORE);
-      close(s_nl_sock);
-      s_nl_sock = -1;
+  if (s_inotify_thread_valid && pthread_join(s_thread, NULL) != 0) return 0;
+  s_inotify_thread_valid = 0;
+  atomic_store(&s_inotify_running, 0);
+  release_inotify();
+  s_health.inotify_last_error[0] = '\0';
+  return 1;
+}
+
+static void start_audit(const EdrConfig *cfg) {
+  s_stop_audit = 0;
+  s_health.auditd_enabled = 1;
+  s_health.auditd_last_error[0] = '\0';
+  s_health.auditd_session_events = 0;
+  const char *path = getenv("EDR_LINUX_AUDITD_LOG");
+  if (!path || !path[0]) {
+    path = cfg->collection.auditd_log_path[0] ? cfg->collection.auditd_log_path : "/var/log/audit/audit.log";
+  }
+  snprintf(s_audit_path, sizeof(s_audit_path), "%s", path);
+  int fd = open_sensor_source(s_audit_path, 0, NULL);
+  if (fd >= 0) {
+    s_audit_fp = fdopen(fd, "r");
+    if (!s_audit_fp) {
+      int error = errno;
+      close(fd);
+      errno = error;
     }
   }
-  if (s_audit_thread_valid) {
-    (void)pthread_join(s_audit_thread, NULL);
-    s_audit_thread_valid = 0;
+  if (!s_audit_fp) {
+    snprintf(s_health.auditd_last_error, sizeof(s_health.auditd_last_error), "open_failed:%s", strerror(errno));
+    return;
   }
+
+  (void)fseek(s_audit_fp, 0, SEEK_END);
+  auparse_state_t *au = auparse_init(AUSOURCE_FEED, NULL);
+  if (au) {
+    auparse_set_escape_mode(au, AUPARSE_ESC_RAW);
+    auparse_add_callback(au, audit_event_ready, NULL, NULL);
+    s_health.auditd_running = 1;
+    if (pthread_create(&s_audit_thread, NULL, audit_thread_main, au) == 0) {
+      s_audit_thread_valid = 1;
+      return;
+    }
+    auparse_destroy(au);
+  }
+  snprintf(s_health.auditd_last_error, sizeof(s_health.auditd_last_error), "%s",
+           au ? "pthread_create_failed" : "auparse_init_failed");
+  s_health.auditd_running = 0;
+  fclose(s_audit_fp);
+  s_audit_fp = NULL;
+}
+
+static int stop_audit(void) {
+  s_stop_audit = 1;
+  if (s_audit_thread_valid && pthread_join(s_audit_thread, NULL) != 0) return 0;
+  s_audit_thread_valid = 0;
   if (s_audit_fp) {
     fclose(s_audit_fp);
     s_audit_fp = NULL;
   }
-  if (s_ebpf_thread_valid) {
-    (void)pthread_join(s_ebpf_thread, NULL);
-    s_ebpf_thread_valid = 0;
+  s_health.auditd_enabled = 0;
+  s_health.auditd_running = 0;
+  s_health.security_audit_visible = 0;
+  s_health.auditd_last_error[0] = '\0';
+  return 1;
+}
+
+/* The producer belongs to the strong Linux installation. Never invoke a
+ * policy-supplied executable/unit or manage an externally configured source. */
+static int ebpf_systemctl(const char *action, const char *option, char *output, size_t capacity) {
+  const char *timeout = access("/usr/bin/timeout", X_OK) == 0 ? "/usr/bin/timeout" : "/bin/timeout";
+  const char *systemctl = access("/usr/bin/systemctl", X_OK) == 0 ? "/usr/bin/systemctl" : "/bin/systemctl";
+  char *const args[] = {(char *)timeout, "--kill-after=1s", "3s", (char *)systemctl, "--no-ask-password",
+                        "--no-pager", (char *)action, EDR_EBPF_UNIT, (char *)option, NULL};
+  char *const env[] = {"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", NULL};
+  FILE *capture = output ? tmpfile() : NULL;
+  if (output && !capture) return 0;
+  posix_spawn_file_actions_t actions;
+  int rc = posix_spawn_file_actions_init(&actions);
+  if (rc != 0) {
+    if (capture) fclose(capture);
+    return 0;
   }
+  rc = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+  if (rc == 0) rc = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+  if (rc == 0) {
+    rc = capture ? posix_spawn_file_actions_adddup2(&actions, fileno(capture), STDOUT_FILENO)
+                 : posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+  }
+  pid_t child;
+  if (rc == 0) rc = posix_spawn(&child, timeout, &actions, NULL, args, env);
+  posix_spawn_file_actions_destroy(&actions);
+  int status = 0;
+  pid_t waited = -1;
+  if (rc == 0) {
+    do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+  }
+  int ok = waited >= 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  if (capture) {
+    if (ok && fseek(capture, 0, SEEK_SET) == 0) {
+      size_t count = fread(output, 1, capacity - 1, capture);
+      output[count] = '\0';
+    } else {
+      ok = 0;
+    }
+    fclose(capture);
+  }
+  return ok;
+}
+
+static void reconcile_managed_ebpf(int enabled) {
+  const char *path = getenv("EDR_LINUX_EBPF_TRACE_PIPE_PATH");
+  const char *trace = getenv("EDR_LINUX_EBPF_TRACE_PIPE");
+  s_health.ebpf_probe_error[0] = '\0';
+  if ((path && *path && strcmp(path, EDR_EBPF_PIPE) != 0) || (trace && trace[0] == '0')) return;
+  int fd = open_sensor_source(EDR_EBPF_FRAGMENT, 0, NULL);
+  if (fd < 0) return;
+  FILE *unit = fdopen(fd, "r");
+  if (!unit) { close(fd); return; }
+  char line[512];
+  int ours = 0;
+  while (fgets(line, sizeof(line), unit)) {
+    if (strcmp(line, "ExecStart=/usr/local/lib/edr-agent/edr-ebpf-trace.sh\n") == 0) {
+      ours = 1;
+      break;
+    }
+  }
+  fclose(unit);
+  if (!ours) return;
+  char fragment[192];
+  const char *error = NULL;
+  if (!ebpf_systemctl("show", "--property=FragmentPath", fragment, sizeof(fragment)) ||
+      strcmp(fragment, "FragmentPath=" EDR_EBPF_FRAGMENT "\n") != 0) {
+    error = "managed_probe_unit_unavailable";
+  } else if (!ebpf_systemctl(enabled ? "start" : "stop", NULL, NULL, 0)) {
+    error = enabled ? "managed_probe_start_failed" : "managed_probe_stop_failed";
+  }
+  if (error) snprintf(s_health.ebpf_probe_error, sizeof(s_health.ebpf_probe_error), "%s", error);
+}
+
+static void start_ebpf(void) {
+  s_stop_ebpf = 0;
+  s_health.ebpf_enabled = 1;
+  s_health.ebpf_loaded = 0;
+  s_health.ebpf_session_events = 0;
+  writer_status_reset("awaiting_status");
+  const char *trace = getenv("EDR_LINUX_EBPF_TRACE_PIPE");
+  if (trace && trace[0] == '0') {
+    snprintf(s_health.ebpf_last_error, sizeof(s_health.ebpf_last_error), "%s", "disabled_by_local_configuration");
+  } else if (pthread_create(&s_ebpf_thread, NULL, ebpf_trace_thread_main, NULL) != 0) {
+    snprintf(s_health.ebpf_last_error, sizeof(s_health.ebpf_last_error), "%s", "trace_pipe_thread_failed");
+  } else {
+    s_ebpf_thread_valid = 1;
+  }
+}
+
+static int stop_ebpf(void) {
+  s_stop_ebpf = 1;
+  if (s_ebpf_thread_valid && pthread_join(s_ebpf_thread, NULL) != 0) return 0;
+  s_ebpf_thread_valid = 0;
   if (s_ebpf_fp) {
     fclose(s_ebpf_fp);
     s_ebpf_fp = NULL;
   }
-  (void)pthread_join(s_thread, NULL);
-  s_started = 0;
-  s_stop = 0;
-
-  if (s_ifd >= 0) {
-    for (int i = 0; i < s_nwatch; i++) {
-      (void)inotify_rm_watch(s_ifd, s_watches[i].wd);
-    }
-    s_nwatch = 0;
-    close(s_ifd);
-    s_ifd = -1;
-  }
-  close_pipe_pair();
-  s_bus = NULL;
+  s_health.ebpf_enabled = 0;
+  s_health.ebpf_loaded = 0;
+  s_health.ebpf_last_error[0] = '\0';
+  writer_status_reset("disabled");
   return 1;
+}
+
+EdrError edr_collector_apply_linux_policy(EdrEventBus *bus, const EdrConfig *cfg) {
+  if (!bus || !cfg) return EDR_ERR_INVALID_ARG;
+  pthread_mutex_lock(&s_lifecycle);
+  if (!s_started) {
+    s_bus = bus;
+    s_boot_epoch_s = linux_boot_epoch();
+    memset(&s_health, 0, sizeof(s_health));
+    atomic_store(&s_dropped, 0);
+    s_started = 1;
+  } else if (s_bus != bus) {
+    pthread_mutex_unlock(&s_lifecycle);
+    return EDR_ERR_INVALID_ARG;
+  }
+
+  unsigned requested = edr_config_linux_collector_mask(cfg);
+  unsigned changed = s_sources ^ requested;
+  unsigned failed = 0;
+  int proc_stopped = 1;
+  if (cfg->collection.etw_enabled) start_proc_connector();
+  else proc_stopped = stop_proc_connector();
+  if (s_ebpf_override != cfg->linux_collectors.ebpf ||
+      (cfg->linux_collectors.ebpf >= 0 && (changed & EDR_LINUX_COLLECT_EBPF))) {
+    reconcile_managed_ebpf((requested & EDR_LINUX_COLLECT_EBPF) != 0);
+    s_ebpf_override = cfg->linux_collectors.ebpf;
+  }
+  if (changed & EDR_LINUX_COLLECT_INOTIFY) {
+    if (requested & EDR_LINUX_COLLECT_INOTIFY) start_inotify();
+    else if (!stop_inotify()) {
+      failed |= EDR_LINUX_COLLECT_INOTIFY;
+      snprintf(s_health.inotify_last_error, sizeof(s_health.inotify_last_error), "%s", "thread_stop_failed");
+    }
+  }
+  if (changed & EDR_LINUX_COLLECT_AUDITD) {
+    if (requested & EDR_LINUX_COLLECT_AUDITD) start_audit(cfg);
+    else if (!stop_audit()) {
+      failed |= EDR_LINUX_COLLECT_AUDITD;
+      pthread_mutex_lock(&s_health_lock);
+      snprintf(s_health.auditd_last_error, sizeof(s_health.auditd_last_error), "%s", "thread_stop_failed");
+      pthread_mutex_unlock(&s_health_lock);
+    }
+  }
+  if (changed & EDR_LINUX_COLLECT_EBPF) {
+    if (requested & EDR_LINUX_COLLECT_EBPF) start_ebpf();
+    else if (!stop_ebpf()) {
+      failed |= EDR_LINUX_COLLECT_EBPF;
+      pthread_mutex_lock(&s_health_lock);
+      snprintf(s_health.ebpf_last_error, sizeof(s_health.ebpf_last_error), "%s", "thread_stop_failed");
+      pthread_mutex_unlock(&s_health_lock);
+    }
+  }
+
+  s_sources = requested | failed;
+  pthread_mutex_unlock(&s_lifecycle);
+  return failed || !proc_stopped ? EDR_ERR_INTERNAL : EDR_OK;
+}
+
+EdrError edr_collector_start(EdrEventBus *bus, const EdrConfig *cfg) {
+  return edr_collector_apply_linux_policy(bus, cfg);
+}
+
+int edr_collector_stop(const EdrShutdownObserver *shutdown_observer) {
+  (void)shutdown_observer;
+  pthread_mutex_lock(&s_lifecycle);
+  int inotify_stopped = stop_inotify();
+  int audit_stopped = stop_audit();
+  int ebpf_stopped = stop_ebpf();
+  int proc_stopped = stop_proc_connector();
+  int stopped = inotify_stopped && audit_stopped && ebpf_stopped && proc_stopped;
+  if (stopped) {
+    s_started = 0;
+    s_sources = 0;
+    s_ebpf_override = -1;
+    s_bus = NULL;
+  }
+  pthread_mutex_unlock(&s_lifecycle);
+  return stopped;
 }
 
 void edr_collector_stop_orphan_etw_session(void) {}
@@ -1376,10 +1554,20 @@ int edr_collector_get_health(EdrCollectorHealth *out_health) {
   if (!out_health) {
     return -1;
   }
+  pthread_mutex_lock(&s_lifecycle);
+  pthread_mutex_lock(&s_health_lock);
   *out_health = s_health;
-  if (s_started && s_health.ebpf_enabled) writer_status_snapshot(&out_health->file_writer);
+  pthread_mutex_unlock(&s_health_lock);
+  out_health->collector_dropped = atomic_load(&s_dropped);
+  out_health->linux_collector_control = 1;
+  out_health->inotify_enabled = (s_sources & EDR_LINUX_COLLECT_INOTIFY) != 0;
+  out_health->inotify_events = out_health->inotify_enabled ? atomic_load(&s_inotify_events) : 0;
+  out_health->ebpf_running = s_ebpf_thread_valid && out_health->ebpf_loaded;
+  if (!out_health->auditd_enabled) out_health->auditd_session_events = 0;
+  if (!out_health->ebpf_enabled) out_health->ebpf_session_events = 0;
+  if (s_started && out_health->ebpf_enabled) writer_status_snapshot(&out_health->file_writer);
   /* A configured collector is not a live collector after stop/failure. */
-  out_health->etw_or_inotify_enabled = s_started && s_ifd >= 0;
+  out_health->etw_or_inotify_enabled = atomic_load(&s_inotify_running);
   if (!s_started) {
     out_health->auditd_running = 0;
     out_health->ebpf_loaded = 0;
@@ -1388,6 +1576,7 @@ int edr_collector_get_health(EdrCollectorHealth *out_health) {
   if (s_bus) {
     out_health->queue_dropped = edr_event_bus_dropped_total(s_bus);
   }
+  pthread_mutex_unlock(&s_lifecycle);
   memset(&si, 0, sizeof(si));
   edr_sensor_interest_get_status(&si);
   out_health->sensor_interest_enabled = si.enabled;

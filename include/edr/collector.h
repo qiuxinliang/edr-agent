@@ -105,6 +105,14 @@ typedef struct {
     int ebpf_loaded;
 #ifdef __linux__
     EdrLinuxFileWriterStatus file_writer;
+    int linux_collector_control;
+    int inotify_enabled;
+    int ebpf_running;
+    uint64_t inotify_events;
+    uint64_t auditd_session_events;
+    uint64_t ebpf_session_events;
+    char inotify_last_error[96];
+    char ebpf_probe_error[96];
 #endif
     uint64_t auditd_events;
     uint64_t ebpf_events;
@@ -308,6 +316,10 @@ void edr_collector_file_read_metadata_gate_restart_timeout(void);
  * `cfg` 为空视为未启用采集。失败返回 EDR_ERR_ETW_*（常见原因：权限不足、会话名冲突）。
  */
 EdrError edr_collector_start(struct EdrEventBus *bus, const struct EdrConfig *cfg);
+
+#ifdef __linux__
+EdrError edr_collector_apply_linux_policy(struct EdrEventBus *bus, const struct EdrConfig *cfg);
+#endif
 
 /**
  * 停止会话并 join 消费线程（可重复调用）。仅在线程和 A4.4 已全部 join

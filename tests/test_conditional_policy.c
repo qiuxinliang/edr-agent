@@ -78,7 +78,13 @@ int main(int argc, char **argv) {
   assert(agent->health_schedule.interval_s == 120u);
   /* A real synthetic SQLite cache clears the unavailable-cache pressure flag;
    * both profiles must preserve that false value through projection and HTTPS. */
-  assert(edr_local_evidence_cache_open(":memory:", 8u, 24u) == 0);
+  int cache_open = edr_local_evidence_cache_open(":memory:", 8u, 24u);
+  if (cache_open != 0) {
+    EdrEvidenceCacheStatus status;
+    edr_local_evidence_cache_get_status(&status);
+    fprintf(stderr, "fixture evidence cache open failed: %s\n", status.last_error);
+  }
+  assert(cache_open == 0);
   assert(!edr_resource_preprocess_throttle_active());
   agent->cfg.health_monitor.enabled = false;
   edr_agent_poll_engine_health(agent, &last_health_ns, 1);
