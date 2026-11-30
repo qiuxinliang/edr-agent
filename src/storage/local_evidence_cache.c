@@ -8051,7 +8051,7 @@ static int sqlite_compact_capacity_rollback_valid(void) {
 
 /* Add only the mixed-layout schema. Historical rows are not migrated here;
  * normal writers keep existing legacy identities in their original layout. */
-static int sqlite_enable_compact_context_writes(void) {
+static int sqlite_enable_compact_context_writes(int encode_fresh) {
   sqlite3_stmt *st = NULL;
   uint64_t logical = 0u, page_size = 0u, ceiling = 0u;
   const uint64_t limit = (uint64_t)s_status.max_db_mb * UINT64_C(1048576);
@@ -8087,7 +8087,9 @@ static int sqlite_enable_compact_context_writes(void) {
     }
     return -1;
   }
-  if (edr_context_store_begin_upgrade(&s_context_store) != 0) {
+  const int begin = encode_fresh ? edr_context_store_begin_status_experiment(&s_context_store) :
+      edr_context_store_begin_upgrade(&s_context_store);
+  if (begin != 0) {
     const int original_code = s_context_store.sqlite_error_code;
     if ((original_code & 0xff) == SQLITE_FULL) {
       if (!sqlite_compact_capacity_rollback_valid()) {
@@ -8117,7 +8119,7 @@ static int sqlite_enable_compact_context_writes(void) {
     set_error("compact context startup retention guards unavailable"); return -1;
   }
   sqlite3_finalize(st);
-  s_status.storage_format = (uint32_t)s_context_store.format;
+  s_status.storage_format = s_context_store.encoded_status ? 6u : (uint32_t)s_context_store.format;
   return 0;
 }
 #endif
@@ -8206,7 +8208,7 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
     return -1;
   }
   s_status.db_open = 1;
-  s_status.storage_format = (uint32_t)s_context_store.format;
+  s_status.storage_format = s_context_store.encoded_status ? 6u : (uint32_t)s_context_store.format;
   if (!sqlite_startup_schema_write_allow()) {
     sqlite3_close(s_db); s_db=NULL; s_status.db_open=0;
     evidence_cache_unlock(); return -1;
@@ -8216,6 +8218,10 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
     sqlite3_close(s_db); s_db=NULL; s_status.db_open=0;
     evidence_cache_unlock(); return -1;
   }
+  int encode_fresh = 0;
+#if defined(EDR_EVIDENCE_STATUS_CODEC_EXPERIMENT)
+  encode_fresh = !startup_bytes && !startup_wal_bytes && !startup_logical;
+#endif
   /* The fixed reclaim page quotas assume 4 KiB for newly created caches.
    * Check the opened connection as well as the earlier file samples: another
    * connection may already have initialized the file or committed to WAL. */
@@ -8329,7 +8335,7 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
     goto startup_failed;
   }
   const int was_legacy_context = s_context_store.format == 0;
-  if (sqlite_enable_compact_context_writes() != 0) goto startup_failed;
+  if (sqlite_enable_compact_context_writes(encode_fresh) != 0) goto startup_failed;
   const int enabled_compact_context = was_legacy_context && s_context_store.format == 1;
   if (!sqlite_database_write_allow(EDR_EVIDENCE_MANIFEST_MAX_BYTES) ||
       exec_sql("UPDATE artifacts SET upload_status='scheduled' WHERE artifact_type='pmfe_followup_local_v1' AND upload_status='running';") != 0) {

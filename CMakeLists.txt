@@ -76,6 +76,8 @@ option(EDR_CREATE_LEGACY_AGENT_ALIAS "Create legacy edr_agent.exe alias next to 
 option(EDR_WITH_YARA "Enable libyara for known exploit rules" ON)
 option(EDR_REQUIRE_YARA "Fail configure when libyara is unavailable" OFF)
 option(EDR_REQUIRE_SQLITE "Fail configure when SQLite3 is unavailable" OFF)
+option(EDR_EVIDENCE_STATUS_CODEC_EXPERIMENT
+  "Enable experimental short status encoding for isolated fresh evidence caches" OFF)
 option(EDR_REQUIRE_PCRE2 "Fail configure when PCRE2 is unavailable for the P0 matcher" ON)
 set(EDR_PCRE2_PRODUCER_TARGET "" CACHE STRING
   "Fresh static PCRE2 target (linux/amd64, linux/arm64, windows/amd64, windows/arm64)")
@@ -912,8 +914,11 @@ if(SQLite3_FOUND)
     target_link_libraries(edr_agent PRIVATE SQLite::SQLite3)
   endif()
   target_compile_definitions(edr_agent PRIVATE EDR_HAVE_SQLITE=1)
-elseif(EDR_REQUIRE_SQLITE)
-  message(FATAL_ERROR "EDR_REQUIRE_SQLITE=ON but SQLite3 was not found")
+  if(EDR_EVIDENCE_STATUS_CODEC_EXPERIMENT)
+    target_compile_definitions(edr_agent PRIVATE EDR_EVIDENCE_STATUS_CODEC_EXPERIMENT=1)
+  endif()
+elseif(EDR_REQUIRE_SQLITE OR EDR_EVIDENCE_STATUS_CODEC_EXPERIMENT)
+  message(FATAL_ERROR "Evidence cache requires SQLite3 but it was not found")
 endif()
 message(STATUS "SQLite local storage support: ${SQLite3_FOUND}")
 

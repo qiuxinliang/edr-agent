@@ -33,6 +33,8 @@ on:
         required: false
         default: false
   push:
+    branches-ignore:
+      - codex/cache-753-whole-agent-lab
     paths:
       - tests/evidence_retention_comparison.c
       - tests/queue_retention_comparison.c

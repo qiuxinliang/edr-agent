@@ -58,13 +58,24 @@ jobs:
       EDR_CMAKE_PROCESSOR: ${{ inputs.architecture == 'arm64' && 'ARM64' || 'AMD64' }}
       EDR_INCLUDE_WINDIVERT: ${{ inputs.architecture == 'arm64' && 'false' || 'true' }}
       EDR_RETENTION_COST_DIAGNOSTIC_ONLY: ${{ inputs.retention_cost_diagnostic_only && 'true' || 'false' }}
+      EDR_EVIDENCE_STATUS_CODEC_EXPERIMENT: ${{ github.ref == 'refs/heads/codex/cache-753-whole-agent-lab' && 'ON' || 'OFF' }}
     steps:
       - name: Validate selected architecture
         shell: pwsh
         run: |
           if ($env:EDR_RELEASE_ARCH -cnotin @('amd64', 'arm64')) { throw 'Unsupported Windows product architecture' }
           if ($env:EDR_RETENTION_COST_DIAGNOSTIC_ONLY -eq 'true' -and $env:EDR_RELEASE_ARCH -cne 'arm64') { throw 'Retention cost diagnosis requires the native ARM64 build owner' }
+          if ($env:EDR_EVIDENCE_STATUS_CODEC_EXPERIMENT -eq 'ON' -and
+              ($env:EDR_RELEASE_ARCH -cne 'arm64' -or $env:EDR_RETENTION_COST_DIAGNOSTIC_ONLY -eq 'true')) {
+            throw 'Short status experiment requires the full ARM64 client build'
+          }
       - uses: actions/checkout@v6
+      - name: Verify short status experiment source
+        if: ${{ env.EDR_EVIDENCE_STATUS_CODEC_EXPERIMENT == 'ON' }}
+        shell: pwsh
+        run: |
+          $source = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $source -cne $env:GITHUB_SHA) { throw 'Experiment checkout differs from the dispatched source SHA' }
       # Canonical backend rules are immutable integration-test inputs only;
       # keep this private checkout outside every product/package staging path.
       - name: Validate canonical P0 test input configuration
@@ -287,6 +298,8 @@ jobs:
             -DEDR_WITH_INGEST_HTTPS_OPENSSL=ON `
             -DEDR_WITH_P0_RULES_OPENSSL=ON `
             -DEDR_REQUIRE_SQLITE=ON `
+            "-DEDR_EVIDENCE_STATUS_CODEC_EXPERIMENT=$env:EDR_EVIDENCE_STATUS_CODEC_EXPERIMENT" `
+            "-DCMAKE_EXPORT_COMPILE_COMMANDS=$env:EDR_EVIDENCE_STATUS_CODEC_EXPERIMENT" `
             "-DVCPKG_INSTALLED_DIR=$env:GITHUB_WORKSPACE/vcpkg_installed" `
             -DEDR_WITH_YARA=ON `
             -DEDR_REQUIRE_YARA=ON `
@@ -304,6 +317,21 @@ jobs:
             if (Select-String -Path $p -SimpleMatch "EDR_HAVE_YARA=1" -Quiet) { $hasYara = $true; break }
           }
           if (-not $hasYara) { throw "Generated build files do not contain EDR_HAVE_YARA=1" }
+
+      - name: Verify short status experiment compile definitions
+        if: ${{ env.EDR_EVIDENCE_STATUS_CODEC_EXPERIMENT == 'ON' }}
+        shell: pwsh
+        run: |
+          $commands = Get-Content -LiteralPath 'build/compile_commands.json' -Raw | ConvertFrom-Json
+          foreach ($name in @('local_evidence_cache.c', 'evidence_context_store.c')) {
+            $compile = @($commands | Where-Object {
+              (Split-Path $_.file -Leaf) -ceq $name -and $_.command -match 'edr_agent\.dir[\\/]'
+            })
+            if ($compile.Count -ne 1 -or $compile[0].command -notmatch 'EDR_EVIDENCE_STATUS_CODEC_EXPERIMENT=1' -or
+                $compile[0].command -match 'EDR_LOCAL_EVIDENCE_CACHE_TESTING') {
+              throw "Unexpected product compile definitions for $name"
+            }
+          }
 
       - name: Verify release gate build dependencies
         if: ${{ !inputs.retention_cost_diagnostic_only }}

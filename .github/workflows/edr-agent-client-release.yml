@@ -83,6 +83,7 @@ env:
 jobs:
   prepare-release:
     name: Prepare immutable GitHub Release
+    if: ${{ github.ref != 'refs/heads/codex/cache-753-whole-agent-lab' }}
     runs-on: ubuntu-latest
     outputs:
       published: ${{ steps.prepare.outputs.published }}

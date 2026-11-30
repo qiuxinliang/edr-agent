@@ -35,17 +35,56 @@ static void reset(sqlite3_stmt *st) {
   sqlite3_clear_bindings(st);
 }
 
+enum { STATUS_APPLICATION_ID = 0x45445254, STATUS_LAYOUT = 6, STATUS_FENCED = 7 };
+
+#define LOCAL_STATUS "local_manifest"
+/* Status bytes have one meaning for every compact row. An identity mutation
+ * cannot reinterpret the default marker as an unescaped legacy BLOB. */
+#define STATUS_DECODE "(CASE WHEN typeof(r.upload_status)='blob' " \
+    "THEN CASE WHEN length(r.upload_status)=0 THEN '" LOCAL_STATUS "' " \
+    "WHEN substr(r.upload_status,1,1)=X'00' THEN substr(r.upload_status,2) " \
+    "ELSE json_extract('invalid context status prefix','$') END ELSE r.upload_status END)"
+#define INVALID_STATUS(row) "typeof(" row ".upload_status)='blob' " \
+    "AND length(" row ".upload_status)>0 AND substr(" row ".upload_status,1,1)!=X'00'"
+
 static int version(EdrContextStore *s) {
   sqlite3_stmt *st = NULL;
   int v = -1;
   if (prepare(s, &st, "PRAGMA user_version") == 0 && sqlite3_step(st) == SQLITE_ROW)
     v = sqlite3_column_int(st, 0);
   sqlite3_finalize(st);
-  if (v < 0 || v > 5) {
+#if defined(EDR_EVIDENCE_STATUS_CODEC_EXPERIMENT)
+  const int encoded = v == STATUS_LAYOUT || v == STATUS_FENCED;
+#else
+  const int encoded = 0;
+#endif
+  if (v < 0 || (v > 5 && !encoded)) {
     snprintf(s->error, sizeof(s->error), "unsupported evidence cache format %d", v);
     return -1;
   }
-  if (v >= 3) {
+  int app = 0, read_app = 0;
+  st = NULL;
+  if (prepare(s, &st, "PRAGMA main.application_id") == 0 && sqlite3_step(st) == SQLITE_ROW) {
+    app = sqlite3_column_int(st, 0);
+    read_app = sqlite3_column_type(st, 0) == SQLITE_INTEGER;
+  }
+  sqlite3_finalize(st);
+  if (!read_app || encoded != (app == STATUS_APPLICATION_ID)) {
+    snprintf(s->error, sizeof(s->error), "unsupported evidence cache format %d or application ID", v);
+    return -1;
+  }
+  if (v == STATUS_LAYOUT) {
+    int step = SQLITE_ERROR;
+    st = NULL;
+    if (prepare(s,&st,"SELECT 1 FROM context_retirement_progress WHERE phase=2 LIMIT 1;") == 0)
+      step = sqlite3_step(st);
+    sqlite3_finalize(st);
+    if (step != SQLITE_DONE) {
+      snprintf(s->error,sizeof(s->error),"unfenced evidence cache retirement or missing encoding schema");
+      return -1;
+    }
+  }
+  if (v == STATUS_FENCED || (v >= 3 && !encoded)) {
     /* An unsupported reader rejects user_version before replacing views.
      * Never interpret an arbitrary future/corrupt marker as a supported store. */
     int valid = 0;
@@ -58,9 +97,10 @@ static int version(EdrContextStore *s) {
       snprintf(s->error,sizeof(s->error),"unsupported evidence cache retirement fence %d",v);
       return -1;
     }
-    v -= 3;
+    if (!encoded) v -= 3;
   }
-  return v;
+  s->encoded_status = encoded;
+  return encoded ? 1 : v;
 }
 
 static const char legacy_schema[] =
@@ -138,18 +178,33 @@ done:
   return result;
 }
 
+#define COMPACT_PROJECTION(status) \
+    "CREATE VIEW context_reference_projection AS " \
+    "SELECT artifact_id,candidate_id,fact_id,candidate_id_json,created_ns,upload_status,minio_key " \
+    "FROM candidate_context_refs UNION ALL " \
+    "SELECT COALESCE(r.artifact_override,c.candidate_id||':post_context:'||lower(hex(r.source_identity)))," \
+    "c.candidate_id,f.fact_id,COALESCE(r.candidate_json_override,c.candidate_id_json)," \
+    "r.created_ns," status ",r.minio_key FROM compact_context_refs r " \
+    "JOIN context_candidates c ON c.id=r.candidate_key JOIN context_fact_keys f ON f.id=r.fact_key;"
+
+static int status_guards(EdrContextStore *s) {
+  if (!s->encoded_status) return 0;
+  if (edr_context_store_ensure_schema_object(s,"trigger","context_status_encoding_insert",
+      "CREATE TRIGGER context_status_encoding_insert BEFORE INSERT ON compact_context_refs "
+      "WHEN " INVALID_STATUS("NEW") " BEGIN SELECT RAISE(ABORT,'invalid context status prefix'); END;") != 0)
+    return -1;
+  return edr_context_store_ensure_schema_object(s,"trigger","context_status_encoding_update",
+      "CREATE TRIGGER context_status_encoding_update BEFORE UPDATE OF upload_status ON compact_context_refs "
+      "WHEN " INVALID_STATUS("NEW") " BEGIN SELECT RAISE(ABORT,'invalid context status prefix'); END;");
+}
+
 static int views(EdrContextStore *s) {
-  const char *projection = s->format ?
-      "CREATE VIEW context_reference_projection AS "
-      "SELECT artifact_id,candidate_id,fact_id,candidate_id_json,created_ns,upload_status,minio_key "
-      "FROM candidate_context_refs UNION ALL "
-      "SELECT COALESCE(r.artifact_override,c.candidate_id||':post_context:'||lower(hex(r.source_identity))),"
-      "c.candidate_id,f.fact_id,COALESCE(r.candidate_json_override,c.candidate_id_json),"
-      "r.created_ns,r.upload_status,r.minio_key FROM compact_context_refs r "
-      "JOIN context_candidates c ON c.id=r.candidate_key JOIN context_fact_keys f ON f.id=r.fact_key;"
-      : "CREATE VIEW context_reference_projection AS SELECT artifact_id,candidate_id,fact_id,"
-        "candidate_id_json,created_ns,upload_status,minio_key FROM candidate_context_refs;";
-  if (edr_context_store_ensure_schema_object(s,"view","context_reference_projection",projection) != 0) return -1;
+  const char *projection = s->encoded_status ? COMPACT_PROJECTION(STATUS_DECODE " AS upload_status") :
+      s->format ? COMPACT_PROJECTION("r.upload_status") :
+      "CREATE VIEW context_reference_projection AS SELECT artifact_id,candidate_id,fact_id,"
+      "candidate_id_json,created_ns,upload_status,minio_key FROM candidate_context_refs;";
+  if (edr_context_store_ensure_schema_object(s,"view","context_reference_projection",projection) != 0 ||
+      status_guards(s) != 0) return -1;
   return edr_context_store_ensure_schema_object(s,"view","materialized_artifacts",
       "CREATE VIEW materialized_artifacts AS "
       "SELECT artifact_id,endpoint_id,tenant_id,candidate_id,artifact_type,path,sha256,"
@@ -399,9 +454,11 @@ int edr_context_store_sync_retirement_fence(EdrContextStore *s) {
   if (prepare(s,&st,"PRAGMA user_version;")==0 && sqlite3_step(st)==SQLITE_ROW)
     current=sqlite3_column_int(st,0);
   sqlite3_finalize(st); if(current<0)return -1;
-  if (current==s->format+(pending ? 3 : 0)) return 0;
+  const int target=s->encoded_status ? (pending ? STATUS_FENCED : STATUS_LAYOUT) :
+      s->format+(pending ? 3 : 0);
+  if (current==target) return 0;
   char statement[64];
-  snprintf(statement,sizeof(statement),"PRAGMA user_version=%d;",s->format+(pending ? 3 : 0));
+  snprintf(statement,sizeof(statement),"PRAGMA user_version=%d;",target);
   return sql(s,statement);
 }
 
@@ -414,6 +471,13 @@ static int set_layout_version(EdrContextStore *s, int layout) {
   snprintf(statement,sizeof(statement),"PRAGMA user_version=%d;",layout+(raw>=3 ? 3 : 0));
   return sql(s,statement);
 }
+
+#define COMPACT_LEGACY_DELETE_GUARD(status) "CREATE TRIGGER context_legacy_ref_retention_delete BEFORE DELETE ON candidate_context_refs " \
+      "WHEN EXISTS(SELECT 1 FROM p0_candidates WHERE candidate_id=OLD.candidate_id AND local_retention_state!='retirement_eligible') " \
+      "AND NOT EXISTS(SELECT 1 FROM compact_context_refs r JOIN context_candidates c ON c.id=r.candidate_key JOIN context_fact_keys f ON f.id=r.fact_key " \
+      "WHERE c.candidate_id=OLD.candidate_id AND f.fact_id=OLD.fact_id AND COALESCE(r.artifact_override,c.candidate_id||':post_context:'||lower(hex(r.source_identity)))=OLD.artifact_id " \
+      "AND COALESCE(r.candidate_json_override,c.candidate_id_json) IS OLD.candidate_id_json AND r.created_ns IS OLD.created_ns AND " status " IS OLD.upload_status AND r.minio_key IS OLD.minio_key) " \
+      "BEGIN SELECT RAISE(ABORT,'retained candidate context reference'); END;"
 
 int edr_context_store_install_retention_guards(EdrContextStore *s) {
   if (retirement_progress_schema(s) != 0) return -1;
@@ -435,13 +499,8 @@ int edr_context_store_install_retention_guards(EdrContextStore *s) {
   /* A migration first writes the exact replacement in the compact layout.
    * The old row then has two identical projected identities in one transaction.
    * No migration or old maintenance can remove the final retained reference. */
-  if (edr_context_store_ensure_schema_object(s,"trigger","context_legacy_ref_retention_delete",s->format ?
-      "CREATE TRIGGER context_legacy_ref_retention_delete BEFORE DELETE ON candidate_context_refs "
-      "WHEN EXISTS(SELECT 1 FROM p0_candidates WHERE candidate_id=OLD.candidate_id AND local_retention_state!='retirement_eligible') "
-      "AND NOT EXISTS(SELECT 1 FROM compact_context_refs r JOIN context_candidates c ON c.id=r.candidate_key JOIN context_fact_keys f ON f.id=r.fact_key "
-      "WHERE c.candidate_id=OLD.candidate_id AND f.fact_id=OLD.fact_id AND COALESCE(r.artifact_override,c.candidate_id||':post_context:'||lower(hex(r.source_identity)))=OLD.artifact_id "
-      "AND COALESCE(r.candidate_json_override,c.candidate_id_json) IS OLD.candidate_id_json AND r.created_ns IS OLD.created_ns AND r.upload_status IS OLD.upload_status AND r.minio_key IS OLD.minio_key) "
-      "BEGIN SELECT RAISE(ABORT,'retained candidate context reference'); END;" :
+  if (edr_context_store_ensure_schema_object(s,"trigger","context_legacy_ref_retention_delete",s->encoded_status ?
+      COMPACT_LEGACY_DELETE_GUARD(STATUS_DECODE) : s->format ? COMPACT_LEGACY_DELETE_GUARD("r.upload_status") :
       "CREATE TRIGGER context_legacy_ref_retention_delete BEFORE DELETE ON candidate_context_refs "
       "WHEN EXISTS(SELECT 1 FROM p0_candidates WHERE candidate_id=OLD.candidate_id AND local_retention_state!='retirement_eligible') "
       "BEGIN SELECT RAISE(ABORT,'retained candidate context reference'); END;") != 0) return -1;
@@ -458,24 +517,35 @@ int edr_context_store_install_retention_guards(EdrContextStore *s) {
       "BEGIN SELECT RAISE(ABORT,'referenced context candidate key'); END;");
 }
 
-int edr_context_store_begin_upgrade(EdrContextStore *s) {
+static int begin_upgrade(EdrContextStore *s, int encoded) {
   s->sqlite_error_code = SQLITE_OK;
   if (s->format) return 0;
   if (sql(s, "BEGIN IMMEDIATE;") != 0) return -1;
   if (sql(s, compact_schema) != 0) goto rollback;
   s->format = 1;
+  s->encoded_status = encoded;
+  if (encoded) {
+    char marker[100];
+    snprintf(marker,sizeof(marker),"PRAGMA main.application_id=%d;PRAGMA main.user_version=%d;",
+             STATUS_APPLICATION_ID,STATUS_LAYOUT);
+    if (sql(s,marker) != 0) goto rollback;
+  }
   if (views(s) != 0) goto rollback;
   sqlite3_stmt *guard=NULL;
   if (prepare(s,&guard,"SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='candidate_retention_delete';") != 0) goto rollback;
   int guarded=sqlite3_step(guard)==SQLITE_ROW; sqlite3_finalize(guard);
   if ((guarded && edr_context_store_install_retention_guards(s)!=0) ||
-      set_layout_version(s,1)!=0 || sql(s,"COMMIT;")!=0) goto rollback;
+      (!encoded && set_layout_version(s,1)!=0) || sql(s,"COMMIT;")!=0) goto rollback;
   return 0;
 rollback:
   sqlite3_exec(s->db, "ROLLBACK", NULL, NULL, NULL);
   s->format = 0;
+  s->encoded_status = 0;
   return -1;
 }
+
+int edr_context_store_begin_upgrade(EdrContextStore *s) { return begin_upgrade(s, 0); }
+int edr_context_store_begin_status_experiment(EdrContextStore *s) { return begin_upgrade(s, 1); }
 
 /* Only byte-exact lowercase identities use the compact representation. All
  * other historical artifact IDs retain their original text without guessing. */
@@ -668,7 +738,9 @@ int edr_context_writer_put(EdrContextWriter *w, const char *artifact, const char
       (canonical ? sqlite3_bind_blob(st, 3, source, 32, SQLITE_TRANSIENT) : text(st, 4, artifact)) != SQLITE_OK ||
       text(st, 5, override) != SQLITE_OK ||
       (created_null ? sqlite3_bind_null(st, 6) : sqlite3_bind_int64(st, 6, created)) != SQLITE_OK ||
-      text(st, 7, upload) != SQLITE_OK || text(st, 8, key) != SQLITE_OK)
+      ((s->encoded_status && upload && !strcmp(upload, LOCAL_STATUS)) ?
+       sqlite3_bind_zeroblob(st, 7, 0) : text(st, 7, upload)) != SQLITE_OK ||
+      text(st, 8, key) != SQLITE_OK)
     return fail(s, "bind compact context reference failed");
   if (sqlite3_step(st) != SQLITE_DONE) return fail(s, "write compact context reference failed");
   /* Only explicit migration moves an existing legacy row. */
@@ -687,7 +759,7 @@ int edr_context_store_migrate_batch(EdrContextStore *s, unsigned limit,
   EdrContextWriter writer;
   sqlite3_stmt *read = NULL;
   *moved = 0; *complete = 0;
-  if (!s->format || !limit || limit > 64) {
+  if (!s->format || s->encoded_status || !limit || limit > 64) {
     snprintf(s->error, sizeof(s->error), "context migration requires format 1/2 and 1..64 rows"); return -1;
   }
   if (sql(s, "BEGIN IMMEDIATE;") != 0) return -1;
@@ -875,13 +947,13 @@ static int retirement_equal(sqlite3_stmt *st, const char *column, const char *va
  * No SQLite page/index/WAL size is inferred from these literal byte counts. */
 static int retirement_charge(sqlite3_stmt *st, unsigned *rows, uint64_t *bytes,
                               unsigned max_rows, uint64_t max_bytes,
-                              int literal_bytes_column) {
+                              int literal_bytes_column, uint64_t literal_bytes) {
   if (*rows >= max_rows) return 1;
   ++*rows;
   uint64_t added = 0;
   for (int i = 0; i < sqlite3_column_count(st); ++i) {
     int type = sqlite3_column_type(st, i);
-    uint64_t n = i == literal_bytes_column ? (uint64_t)sqlite3_column_int64(st, i) :
+    uint64_t n = i == literal_bytes_column ? literal_bytes :
         type == SQLITE_NULL ? 0u :
         type == SQLITE_INTEGER || type == SQLITE_FLOAT ? 8u :
         (uint64_t)sqlite3_column_bytes(st, i);
@@ -969,7 +1041,7 @@ int edr_context_store_retire_candidate(EdrContextStore *s,
     else retirement_error(s, "retirement candidate identity unavailable", -1);
     goto done;
   }
-  if (retirement_charge(st, &rows, &bytes, max_rows, max_bytes,-1)) goto unfinished;
+  if (retirement_charge(st, &rows, &bytes, max_rows, max_bytes,-1,0u)) goto unfinished;
   int policy = retirement_column(st, "retention_policy_version");
   if (policy < 0 || sqlite3_column_type(st, policy) != SQLITE_INTEGER ||
       sqlite3_column_int64(st, policy) != 1 ||
@@ -998,7 +1070,7 @@ int edr_context_store_retire_candidate(EdrContextStore *s,
   unsigned bundles = 0;
   while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
     if (yield_required && yield_required(yield_context)) { goto unfinished; }
-    if (retirement_charge(st, &rows, &bytes, max_rows, max_bytes,-1)) goto unfinished;
+    if (retirement_charge(st, &rows, &bytes, max_rows, max_bytes,-1,0u)) goto unfinished;
     if (!retirement_equal(st, "artifact_type", "p0_context_bundle") ||
         !retirement_equal(st, "artifact_id", bundle) ||
         !retirement_equal(st, "upload_status", "local_manifest") ||
@@ -1027,7 +1099,7 @@ int edr_context_store_retire_candidate(EdrContextStore *s,
     if (text(st, 1, candidate_id) != SQLITE_OK) { fail(s, "bind retirement dictionary failed"); goto done; }
     rc = sqlite3_step(st);
     if (rc == SQLITE_ROW) {
-      if (retirement_charge(st, &rows, &bytes, max_rows, max_bytes,-1)) goto unfinished;
+      if (retirement_charge(st, &rows, &bytes, max_rows, max_bytes,-1,0u)) goto unfinished;
       candidate_key = sqlite3_column_int64(st, retirement_column(st, "id"));
       if (candidate_key <= 0) {
         retirement_error(s, "retirement candidate dictionary identity invalid", -1);
@@ -1082,7 +1154,20 @@ int edr_context_store_retire_candidate(EdrContextStore *s,
       continue;
     }
     if (rc!=SQLITE_ROW) goto storage_failed;
-    if (retirement_charge(ref,&rows,&bytes,max_rows,max_bytes,-1)) goto unfinished;
+    int status_default = 0, status_charge_column = -1;
+    uint64_t status_bytes = 0u;
+    const int status_column = retirement_column(ref,"upload_status");
+    if (compact && s->encoded_status && sqlite3_column_type(ref,status_column)==SQLITE_BLOB) {
+      const int size = sqlite3_column_bytes(ref,status_column);
+      const unsigned char *value = sqlite3_column_blob(ref,status_column);
+      if (size && (!value || value[0]!=0u)) {
+        retirement_error(s,"invalid context status prefix",-1); goto done;
+      }
+      status_default = !size;
+      status_charge_column = status_column;
+      status_bytes = size ? (uint64_t)(size-1) : sizeof(LOCAL_STATUS)-1u;
+    }
+    if (retirement_charge(ref,&rows,&bytes,max_rows,max_bytes,status_charge_column,status_bytes)) goto unfinished;
     if (!compact) {
       const char *artifact=retirement_text(ref,retirement_column(ref,"artifact_id"));
       if (!artifact || !artifact[0]) { retirement_error(s,"retirement reference artifact identity invalid",-1); goto done; }
@@ -1095,7 +1180,8 @@ int edr_context_store_retire_candidate(EdrContextStore *s,
         retirement_error(s,"retirement compact reference identity invalid",-1); goto done;
       }
     }
-    if (!retirement_equal(ref,"upload_status","local_manifest") || !retirement_equal(ref,"minio_key","")) {
+    if ((!status_default && !retirement_equal(ref,"upload_status",LOCAL_STATUS)) ||
+        !retirement_equal(ref,"minio_key","")) {
       result=retirement_error(s,"candidate reference delivery state is protected",1); goto done;
     }
     int json=retirement_column(ref,compact ? "candidate_json_override" : "candidate_id_json");
@@ -1122,7 +1208,8 @@ int edr_context_store_retire_candidate(EdrContextStore *s,
       retirement_error(s,"retirement fact byte length unavailable",-1); goto done;
     }
     if (retirement_charge(fact_read,&rows,&bytes,max_rows,max_bytes,
-        s->use_fact_octet_length ? 3 : -1)) goto unfinished;
+        s->use_fact_octet_length ? 3 : -1,
+        s->use_fact_octet_length ? (uint64_t)sqlite3_column_int64(fact_read,3) : 0u)) goto unfinished;
     if (!retirement_equal(fact_read,"endpoint_id",endpoint) || !retirement_equal(fact_read,"tenant_id",tenant)) {
       result=retirement_error(s,"retirement fact belongs to another scope",1); goto done;
     }
@@ -1133,7 +1220,7 @@ int edr_context_store_retire_candidate(EdrContextStore *s,
       if (text(key_read,1,fact)!=SQLITE_OK) goto storage_failed;
       rc=sqlite3_step(key_read);
       if (rc==SQLITE_ROW) {
-        if (retirement_charge(key_read,&rows,&bytes,max_rows,max_bytes,-1)) goto unfinished;
+        if (retirement_charge(key_read,&rows,&bytes,max_rows,max_bytes,-1,0u)) goto unfinished;
       } else if (rc!=SQLITE_DONE) goto storage_failed;
       reset(key_read);
     }

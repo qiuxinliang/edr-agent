@@ -56,7 +56,7 @@ typedef struct {
   /* Process-local counter epoch. Zero means unknown, including exhaustion;
    * compare counters only with the same process identity and nonzero epoch. */
   uint64_t accounting_generation;
-  uint32_t storage_format; /* 0 legacy, 1 mixed compact writes, 2 fully compact */
+  uint32_t storage_format; /* 0 legacy, 1 mixed compact, 2 fully compact, 6 experimental */
   uint32_t compact_startup_deferred; /* 0/1: this open retained legacy for capacity. */
   uint64_t records_written;
   uint64_t records_dropped;

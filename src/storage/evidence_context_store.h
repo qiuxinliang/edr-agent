@@ -10,6 +10,7 @@
 typedef struct {
   sqlite3 *db;
   int format;
+  int encoded_status; /* Experimental application-id layout 6 or its fence 7. */
   int use_fact_octet_length; /* UTF-8 stores on SQLite with native octet_length. */
   int sqlite_error_code; /* Original SQLite failure; rollback does not overwrite it. */
   char error[192];
@@ -32,6 +33,7 @@ typedef struct {
 int edr_context_store_check_format(EdrContextStore *store, sqlite3 *db);
 int edr_context_store_open(EdrContextStore *store, sqlite3 *db);
 int edr_context_store_begin_upgrade(EdrContextStore *store);
+int edr_context_store_begin_status_experiment(EdrContextStore *store);
 /* Installed by the cache owner after its additive retention metadata exists.
  * Durable SQL guards keep older maintenance from independently breaking groups. */
 int edr_context_store_install_retention_guards(EdrContextStore *store);
