@@ -520,6 +520,14 @@ static void evidence_cache_unlock(void) {
 #if defined(EDR_HAVE_SQLITE)
 static sqlite3 *s_db;
 static EdrContextStore s_context_store;
+/* A failed shared-context transaction remains private until its owner confirms
+ * rollback. Both normal DB aliases stay detached under the cache lock. */
+static struct {
+  sqlite3 *db;
+  int64_t budget_minute;
+  uint32_t reserved_units;
+  int closing;
+} s_context_rollback;
 #ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
 static unsigned s_test_commit_failures;
 static unsigned s_test_live_size_query_failures;
@@ -589,6 +597,7 @@ static int context_ref_write_sources_json_from_status(
 
 static void set_error(const char *msg) {
 #if defined(EDR_HAVE_SQLITE)
+  if (s_context_rollback.db) return; /* Keep the original write failure visible. */
   if (s_db && sqlite3_errcode(s_db) == SQLITE_NOMEM)
     s_persistence_failure = EDR_EVIDENCE_FAILURE_RESOURCE;
 #endif
@@ -3680,12 +3689,12 @@ static EvidenceWriteBudgetLimits sqlite_write_budget_limits(void) {
   return limits;
 }
 
-static int sqlite_write_budget_allow(uint32_t units, int64_t ts,
-                                     EvidenceWriteClass write_class) {
+static int sqlite_write_budget_allow(uint32_t units, EvidenceWriteClass write_class,
+                                     uint32_t *reservation) {
   /* This budget protects work performed now.  Event time is attacker- and
    * transport-influenced and may arrive late or out of order; using it here
    * allowed an older event to reset the live write budget backwards. */
-  (void)ts;
+  if (reservation) *reservation = 0u;
   int64_t minute = (now_unix_ns() / 1000000000LL) / 60LL;
   if (minute != s_write_budget_minute) {
     s_write_budget_minute = minute;
@@ -3717,33 +3726,34 @@ static int sqlite_write_budget_allow(uint32_t units, int64_t ts,
   }
   s_write_budget_count += units;
   s_write_budget_ordinary_context_count += units;
+  if (reservation) *reservation = units;
   return 1;
 }
 
-/* A context reservation becomes consumption only when its artifact transaction
- * commits. An injected/disk failure therefore cannot exhaust the pool for a
- * later context record. */
-static void sqlite_write_budget_release(uint32_t units, int64_t ts,
-                                        EvidenceWriteClass write_class) {
-  if (write_class == EVIDENCE_WRITE_CRITICAL_CONTEXT) {
-    return;
-  }
-  EvidenceWriteBudgetLimits limits = sqlite_write_budget_limits();
-  if (limits.base == 0u) {
-    return;
-  }
-  if (units == 0u) {
-    units = 1u;
-  }
-  (void)ts;
-  int64_t minute = (now_unix_ns() / 1000000000LL) / 60LL;
-  if (minute == s_write_budget_minute && s_write_budget_count >= units) {
+/* Only an ordinary, budgeted write reserves units. While its connection is
+ * detached no other producer can reserve from or roll over this bucket. */
+static void sqlite_write_budget_release(uint32_t units, int64_t minute) {
+  if (minute == s_write_budget_minute && s_write_budget_ordinary_context_count >= units &&
+      s_write_budget_count >= units) {
     s_write_budget_count -= units;
-    if (write_class == EVIDENCE_WRITE_ORDINARY_CONTEXT &&
-        s_write_budget_ordinary_context_count >= units) {
-      s_write_budget_ordinary_context_count -= units;
-    }
+    s_write_budget_ordinary_context_count -= units;
   }
+}
+
+static void sqlite_context_rollback_settled(void) {
+  sqlite_write_budget_release(s_context_rollback.reserved_units,
+                              s_context_rollback.budget_minute);
+  memset(&s_context_rollback, 0, sizeof(s_context_rollback));
+}
+
+static int sqlite_recover_context_rollback(void) {
+  sqlite3 *db = s_context_rollback.db;
+  if (sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL) != SQLITE_OK ||
+      !sqlite3_get_autocommit(db)) return -1;
+  sqlite_context_rollback_settled();
+  s_context_store.db = s_db = db;
+  s_status.db_open = 1;
+  return 0;
 }
 
 static void bind_text(sqlite3_stmt *st, int idx, const char *s) {
@@ -5223,8 +5233,7 @@ static int sqlite_record_context_artifacts(const EdrBehaviorRecord *r,
   if (prepared->ref_count > EDR_EVIDENCE_CONTEXT_WINDOWS) {
     s_persistence_failure = EDR_EVIDENCE_FAILURE_INVALID;
     set_error("context retained-owner set exceeds window bound; fanout rejected");
-    sqlite_rollback_silent();
-    return -1;
+    goto rollback;
   }
   int owner_sql_bytes = snprintf(owner_sql, sizeof(owner_sql),
       "SELECT COUNT(*) FROM p0_candidates WHERE local_retention_state='retained' "
@@ -5238,8 +5247,7 @@ static int sqlite_record_context_artifacts(const EdrBehaviorRecord *r,
       s_persistence_failure = EDR_EVIDENCE_FAILURE_INVALID;
       set_error("context retained-owner identity unavailable; fanout rejected");
       sqlite3_finalize(owner);
-      sqlite_rollback_silent();
-      return -1;
+      goto rollback;
     }
     owner_sql_bytes = snprintf(owner_sql + owner_sql_used, sizeof(owner_sql) - owner_sql_used,
         "%s?%u", i ? "," : "", i + 3u);
@@ -5262,15 +5270,13 @@ static int sqlite_record_context_artifacts(const EdrBehaviorRecord *r,
     if (rc != SQLITE_ROW) {
       set_error("read context retained-owner validation failed");
       sqlite3_finalize(owner);
-      sqlite_rollback_silent();
-      return -1;
+      goto rollback;
     }
     if (sqlite3_column_int64(owner, 0) != (sqlite3_int64)prepared->ref_count) {
       s_persistence_failure = EDR_EVIDENCE_FAILURE_INVALID;
       set_error("context candidate missing, retired, duplicated or scope changed; fanout rejected");
       sqlite3_finalize(owner);
-      sqlite_rollback_silent();
-      return -1;
+      goto rollback;
     }
     if (sqlite3_step(owner) != SQLITE_DONE) goto owner_prepare_failed;
   }
@@ -5283,8 +5289,7 @@ static int sqlite_record_context_artifacts(const EdrBehaviorRecord *r,
     sqlite3_stmt *st = NULL;
     if (sqlite3_prepare_v2(s_db, fact_sql, -1, &st, NULL) != SQLITE_OK) {
       set_error("prepare context fact upsert failed");
-      sqlite_rollback_silent();
-      return -1;
+      goto rollback;
     }
     bind_text(st, 1, prepared->fact_id);
     bind_text(st, 2, r->endpoint_id);
@@ -5295,16 +5300,14 @@ static int sqlite_record_context_artifacts(const EdrBehaviorRecord *r,
     if (sqlite3_step(st) != SQLITE_DONE) {
       set_error("upsert context fact failed");
       sqlite3_finalize(st);
-      sqlite_rollback_silent();
-      return -1;
+      goto rollback;
     }
     sqlite3_finalize(st);
   }
   EdrContextWriter writer;
   if (edr_context_writer_open(&s_context_store, &writer, 0) != 0) {
     set_error(s_context_store.error);
-    sqlite_rollback_silent();
-    return -1;
+    goto rollback;
   }
   for (uint32_t i = 0u; i < prepared->ref_count; ++i) {
     const PreparedContextRef *ref = &prepared->refs[i];
@@ -5313,27 +5316,34 @@ static int sqlite_record_context_artifacts(const EdrBehaviorRecord *r,
           ref->candidate_id_json, written_ns, 0, "local_manifest", "") != 0) {
       set_error(s_context_store.error);
       edr_context_writer_close(&writer);
-      sqlite_rollback_silent();
-      return -1;
+      goto rollback;
     }
   }
   edr_context_writer_close(&writer);
   if (sqlite_commit_candidate_transaction() != 0) {
-    sqlite_rollback_silent();
-    return -1;
+    goto rollback;
   }
   return 0;
 owner_prepare_failed:
   set_error("prepare context retained-owner validation failed");
   sqlite3_finalize(owner);
+rollback:
   sqlite_rollback_silent();
+  if (!sqlite3_get_autocommit(s_db)) {
+    char cause[sizeof(s_status.last_error)];
+    snprintf(cause, sizeof(cause), "context rollback failed after: %.128s", s_status.last_error);
+    set_error(cause);
+    s_context_rollback.db = s_db;
+    s_context_store.db = s_db = NULL;
+    s_status.db_open = 0;
+    sqlite_maintenance_park(MAINTENANCE_BACKOFF);
+  }
   return -1;
 }
 
 static int sqlite_record_budgeted_context_artifacts(const EdrBehaviorRecord *r,
                                                     char candidate_ids[][160],
                                                     uint32_t candidate_count,
-                                                    int64_t ts,
                                                     EvidenceWriteClass write_class,
                                                     uint32_t *written) {
   s_persistence_failure = EDR_EVIDENCE_FAILURE_STORAGE;
@@ -5370,14 +5380,20 @@ static int sqlite_record_budgeted_context_artifacts(const EdrBehaviorRecord *r,
       return 0;
     }
   }
-  if (!sqlite_write_budget_allow(budget_units, ts, write_class)) {
+  uint32_t reservation;
+  if (!sqlite_write_budget_allow(budget_units, write_class, &reservation)) {
     s_persistence_failure = EDR_EVIDENCE_FAILURE_WRITE_BUDGET;
     sqlite_free_prepared_context_artifacts(&prepared);
     return -1;
   }
   s_persistence_failure = EDR_EVIDENCE_FAILURE_STORAGE;
   if (sqlite_record_context_artifacts(r, candidate_ids, &prepared) != 0) {
-    sqlite_write_budget_release(budget_units, ts, write_class);
+    if (s_context_rollback.db) {
+      s_context_rollback.reserved_units = reservation;
+      s_context_rollback.budget_minute = s_write_budget_minute;
+    } else {
+      sqlite_write_budget_release(reservation, s_write_budget_minute);
+    }
     sqlite_free_prepared_context_artifacts(&prepared);
     return -1;
   }
@@ -7930,8 +7946,21 @@ void edr_local_evidence_cache_resolve_commands(const EdrBehaviorRecord *r,
   }
 }
 
-static void evidence_cache_close_locked(void) {
+static int evidence_cache_close_locked(void) {
 #if defined(EDR_HAVE_SQLITE)
+  int rolled_back_on_close = 0;
+  if (s_context_rollback.db &&
+      (s_context_rollback.closing || sqlite_recover_context_rollback() != 0)) {
+    /* sqlite3_close (not close_v2) returns BUSY without taking ownership if
+     * a statement is outstanding. Only success confirms implicit rollback. */
+    s_context_rollback.closing = 1;
+    if (sqlite3_close(s_context_rollback.db) != SQLITE_OK) {
+      sqlite_maintenance_park(MAINTENANCE_BACKOFF);
+      return -1;
+    }
+    sqlite_context_rollback_settled();
+    rolled_back_on_close = 1;
+  }
   /* Completed slices are SQLite commits; remaining free pages are discovered
    * by normal startup maintenance, with no durable scheduler state to replay. */
   s_maintenance_reclaim_pages = 0u;
@@ -7945,8 +7974,22 @@ static void evidence_cache_close_locked(void) {
   s_maintenance_stage=0;
   memset(s_retirement_cursor, 0, sizeof(s_retirement_cursor));
   memset(&s_command_retirement_cursor, 0, sizeof(s_command_retirement_cursor));
-  if (s_db) {
-    if (sqlite_flush_metrics(1) != 0) {
+  if (s_db || rolled_back_on_close) {
+    int metrics_unflushed = rolled_back_on_close || sqlite_flush_metrics(1) != 0;
+    if (s_db) {
+      (void)sqlite_maintenance_checkpoint(SQLITE_CHECKPOINT_TRUNCATE);
+      if (sqlite3_close(s_db) != SQLITE_OK) {
+        set_error("evidence cache close deferred: connection still in use");
+        s_context_rollback.db = s_db;
+        s_context_rollback.closing = 1;
+        s_context_store.db = s_db = NULL;
+        s_status.db_open = 0;
+        sqlite_maintenance_park(MAINTENANCE_BACKOFF);
+        return -1;
+      }
+      s_context_store.db = s_db = NULL;
+    }
+    if (metrics_unflushed) {
       uint64_t lost = 0u;
       for (size_t i = 0; i < EDR_EVIDENCE_METRIC_SLOTS; ++i) {
         MetricSlot *m = &s_metrics[i];
@@ -7961,15 +8004,13 @@ static void evidence_cache_close_locked(void) {
       evidence_cache_add_saturating(&s_status.metric_unrecorded, lost);
       /* A closed volatile metrics ring cannot retry after reopen. Keep this
        * terminal loss visible even when startup resets the health counters. */
-      fprintf(stderr, "[evidence-cache] closing with %llu uncommitted diagnostic counts: %s\n",
-              (unsigned long long)lost, s_status.last_error);
+      if (lost) fprintf(stderr, "[evidence-cache] closing with %llu uncommitted diagnostic counts: %s\n",
+                        (unsigned long long)lost, s_status.last_error);
     }
-    (void)sqlite_maintenance_checkpoint(SQLITE_CHECKPOINT_TRUNCATE);
-    sqlite3_close(s_db);
-    s_db = NULL;
   }
 #endif
   s_status.db_open = 0;
+  return 0;
 }
 
 #if defined(EDR_HAVE_SQLITE)
@@ -8134,7 +8175,10 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
   if (retention_hours > (uint32_t)(INT64_MAX/3600000000000LL) ||
       selected_hours > (uint32_t)(INT64_MAX/3600000000000LL)) return -1;
   evidence_cache_lock();
-  evidence_cache_close_locked();
+  if (evidence_cache_close_locked() != 0) {
+    evidence_cache_unlock();
+    return -1;
+  }
   memset(&s_status, 0, sizeof(s_status));
   s_status.accounting_generation = evidence_cache_next_accounting_generation(&s_accounting_generation);
 #if defined(EDR_HAVE_SQLITE)
@@ -8400,6 +8444,9 @@ void edr_local_evidence_cache_close(void) {
 }
 
 #if defined(EDR_HAVE_SQLITE) && defined(EDR_LOCAL_EVIDENCE_CACHE_TESTING)
+sqlite3 *edr_local_evidence_cache_test_connection(void) {
+  return s_db;
+}
 void edr_local_evidence_cache_test_set_window_recovery_identity(int matches) {
   evidence_cache_lock(); s_test_window_recovery_identity = matches; evidence_cache_unlock();
 }
@@ -9604,7 +9651,7 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
     if (context_candidate_count > 0u) {
       uint32_t context_artifacts_written = 0u;
       if (sqlite_record_budgeted_context_artifacts(
-              r, context_candidate_ids, context_candidate_count, ts,
+              r, context_candidate_ids, context_candidate_count,
               context_write_class, &context_artifacts_written) != 0) {
         record_persistence_failure(r, ts, 0, s_persistence_failure);
         s_status.records_dropped++;
@@ -9619,7 +9666,7 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
     ring_record(r);
     uint32_t context_artifacts_written = 0u;
     if (sqlite_record_budgeted_context_artifacts(
-            r, context_candidate_ids, context_candidate_count, ts,
+            r, context_candidate_ids, context_candidate_count,
             context_write_class, &context_artifacts_written) != 0) {
       record_persistence_failure(r, ts, 0, s_persistence_failure);
       s_status.records_dropped++;
@@ -9758,7 +9805,7 @@ int edr_local_evidence_cache_record_alert_context(const EdrBehaviorRecord *r,
   if (!sqlite_size_budget_allow_mode(!exists)) {
     s_persistence_failure = EDR_EVIDENCE_FAILURE_CAPACITY; goto rejected;
   }
-  if (!sqlite_write_budget_allow(1u, ts, EVIDENCE_WRITE_CRITICAL_CONTEXT)) {
+  if (!sqlite_write_budget_allow(1u, EVIDENCE_WRITE_CRITICAL_CONTEXT, NULL)) {
     s_persistence_failure = EDR_EVIDENCE_FAILURE_WRITE_BUDGET; goto rejected;
   }
   int activation_gap = 0;
@@ -9802,6 +9849,19 @@ void edr_local_evidence_cache_poll_maintenance(void) {
   int runnable = 0;
   evidence_cache_lock();
 #if defined(EDR_HAVE_SQLITE)
+  if (s_context_rollback.db) {
+    if (now >= s_last_maintenance_ns && now - s_last_maintenance_ns >= 60000000000ULL) {
+      /* One attempt on the existing maintenance cadence; spend this poll only
+       * on recovery and leave maintenance work for the next normal turn. */
+      if (s_context_rollback.closing) {
+        (void)evidence_cache_close_locked();
+      } else if (sqlite_recover_context_rollback() != 0) {
+        sqlite_maintenance_park(MAINTENANCE_BACKOFF);
+      }
+    }
+    evidence_cache_unlock();
+    return;
+  }
   if (s_db && s_maintenance_reclaim_pages != 0u) {
     (void)sqlite_maintenance_reclaim_poll();
     evidence_cache_unlock();
@@ -9853,7 +9913,7 @@ void edr_local_evidence_cache_get_status(EdrEvidenceCacheStatus *out) {
 #if defined(EDR_HAVE_SQLITE)
   EvidenceWriteBudgetLimits write_limits = sqlite_write_budget_limits();
   st.maintenance_state = s_maintenance_work_state;
-  st.maintenance_pending = s_maintenance_pressure_pending || s_retirement_drain_pending || s_maintenance_reclaim_pages != 0u;
+  st.maintenance_pending = s_context_rollback.db || s_maintenance_pressure_pending || s_retirement_drain_pending || s_maintenance_reclaim_pages != 0u;
   st.write_budget_base_limit = write_limits.base;
   st.write_budget_limit = write_limits.ordinary_context;
   st.write_budget_critical_context_used = 0u;
@@ -10393,6 +10453,14 @@ static int evidence_cache_query_file_hash_json_locked(const char *file_sha256,
     return -1;
   }
   out[0] = '\0';
+#if defined(EDR_HAVE_SQLITE)
+  if (s_context_rollback.db) {
+    if (returned) *returned = 0u;
+    if (scanned) *scanned = 0u;
+    if (truncated) *truncated = 0;
+    return -1;
+  }
+#endif
   uint32_t ret = 0;
   uint32_t scan = 0;
   int partial = 0;
@@ -12073,6 +12141,13 @@ int edr_local_evidence_cache_query_json(const char *payload_json, char *out, siz
   RtqFilter f;
   if (parse_rtq_filter(payload_json, &f) != 0) { out[0]=0; return -1; }
   evidence_cache_lock();
+#if defined(EDR_HAVE_SQLITE)
+  if (s_context_rollback.db) {
+    out[0] = '\0';
+    evidence_cache_unlock();
+    return -1;
+  }
+#endif
   size_t off = 0;
   int first = 1;
   uint32_t returned = 0;

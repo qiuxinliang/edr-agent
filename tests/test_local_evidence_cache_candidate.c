@@ -15950,6 +15950,25 @@ static void test_cache_page_size_contract(int emulate_default) {
 }
 #endif
 
+#if defined(EDR_HAVE_SQLITE)
+#include "context_confirmed_rollback_cases.h"
+
+static void test_context_confirmed_rollback(void) {
+  static const char *const modes[]={"commit-rollback","close","rollover","busy-denied","busy-allowed","healthy"};
+  for (unsigned i=0;i<sizeof(modes)/sizeof(modes[0]);++i) {
+    char db[640];
+    assert(make_test_sqlite_path(db,sizeof(db))==0);
+    test_context_confirmed_rollback_case(db,modes[i],1);
+    const size_t trace_cap=sizeof(db)+32u;
+    char trace[sizeof(db)+32u];
+    int len=snprintf(trace,trace_cap,"%s-pending-replay.ndjson",db);
+    assert(len>0 && (size_t)len<trace_cap);
+    (void)remove(trace);
+    cleanup_test_sqlite_path(db);
+  }
+}
+#endif
+
 int main(int argc, char **argv) {
 #if defined(EDR_HAVE_SQLITE)
   if (argc == 2 && strcmp(argv[1], "--startup-page-size-contract") == 0) {
@@ -16066,6 +16085,10 @@ int main(int argc, char **argv) {
   }
   if (argc==2 && !strcmp(argv[1],"--phase2-scheduling-benchmark")) {
     test_phase2_continues_across_ttl(1); return 0;
+  }
+  if (argc == 2 && !strcmp(argv[1], "--context-confirmed-rollback")) {
+    test_context_confirmed_rollback();
+    return 0;
   }
   if (argc == 2 && !strcmp(argv[1], "--context-writer-reuse")) {
     test_context_writer_transaction_reuse();
@@ -16414,6 +16437,7 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("retention", test_context_write_budget_cannot_starve_later_candidate());
   RUN_CACHE_CASE("retention", test_post_context_exact_replay_charges_only_durable_changes());
   RUN_CACHE_CASE("retention", test_context_fanout_owner_set_is_atomic());
+  RUN_CACHE_CASE("retention", test_context_confirmed_rollback());
   RUN_CACHE_CASE("retention", test_context_fanout_owner_set_maximum());
   RUN_CACHE_CASE("retention", test_critical_context_high_fanout_is_atomically_bounded());
   RUN_CACHE_CASE("migration", test_incremental_cache_migration_recovers_from_blockers());
