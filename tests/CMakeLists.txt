@@ -862,6 +862,17 @@ target_include_directories(test_http_budget PRIVATE ${CMAKE_SOURCE_DIR}/src/tran
 edr_apply_test_warnings(test_http_budget)
 add_test(NAME http_telemetry_budget COMMAND test_http_budget)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(test_http_recovery_clock test_http_recovery_clock.c)
+  target_include_directories(test_http_recovery_clock PRIVATE
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party/cjson)
+  target_compile_options(test_http_recovery_clock PRIVATE -ffunction-sections -fdata-sections)
+  target_link_options(test_http_recovery_clock PRIVATE -Wl,--gc-sections)
+  target_link_libraries(test_http_recovery_clock PRIVATE Threads::Threads)
+  edr_apply_test_warnings(test_http_recovery_clock)
+  add_test(NAME http_recovery_clock COMMAND test_http_recovery_clock)
+endif()
+
 add_executable(test_socket_connect ${CMAKE_CURRENT_SOURCE_DIR}/test_socket_connect.c)
 target_include_directories(test_socket_connect PRIVATE ${CMAKE_SOURCE_DIR}/src/transport)
 if(WIN32)
