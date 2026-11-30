@@ -330,7 +330,7 @@ int main(void) {
                          "System.Security.AccessControl.RegistryAuditRule",
                          "headless enrollment must add an audit SACL to monitored Run keys");
   ok &= require_contains(installer_ps,
-                         "[Microsoft.Win32.RegistryRights]::SetValue",
+                         "[System.Security.AccessControl.RegistryRights]::SetValue",
                          "registry SACL must be scoped to successful value writes");
   ok &= require_contains(installer_ps,
                          "if ($StrictHealthCheck) { throw }",

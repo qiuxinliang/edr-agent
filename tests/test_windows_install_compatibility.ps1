@@ -1,7 +1,8 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-  [Parameter(Mandatory = $true)][string]$RepositoryRoot
+  [Parameter(Mandatory = $true)][string]$RepositoryRoot,
+  [switch]$RegistryAuditOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -35,6 +36,94 @@ if (@($parseErrors).Count -gt 0) {
 foreach ($functionAst in @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] }, $true))) {
   Invoke-Expression $functionAst.Extent.Text
 }
+
+function Get-RegistryFixtureSecurity {
+  param([Microsoft.Win32.RegistryKey]$Root, [string]$Name)
+  $key = $Root.OpenSubKey($Name)
+  try {
+    return $key.GetAccessControl([Security.AccessControl.AccessControlSections]::All)
+  } finally {
+    $key.Dispose()
+  }
+}
+
+function Test-RegistryValueAuditRule {
+  $fixturePath = "SOFTWARE\FDSRegistryAuditTest-" + [guid]::NewGuid().ToString("N")
+  $providerPath = "Registry::HKEY_LOCAL_MACHINE\$fixturePath"
+  $targetPath = "$providerPath\Target"
+  $all = [Security.AccessControl.AccessControlSections]::All
+  $accessOwnerGroup = [Security.AccessControl.AccessControlSections]"Access, Owner, Group"
+  $sidType = [Security.Principal.SecurityIdentifier]
+  $world = $sidType::new("S-1-1-0")
+  $users = $sidType::new("S-1-5-32-545")
+  $setValue = [Security.AccessControl.RegistryRights]::SetValue
+  $writeKey = [Security.AccessControl.RegistryRights]::WriteKey
+  $queryValues = [Security.AccessControl.RegistryRights]::QueryValues
+  $hklm = [Microsoft.Win32.Registry]::LocalMachine
+  $fixture = $hklm.CreateSubKey($fixturePath)
+  try {
+    foreach ($name in @("Target", "Probe1", "Probe[1]")) {
+      $fixture.CreateSubKey($name).Dispose()
+    }
+    $seed = Get-RegistryFixtureSecurity $fixture "Target"
+    $seed.AddAccessRule([Security.AccessControl.RegistryAccessRule]::new($users, $queryValues, "Allow"))
+    $seed.AddAuditRule([Security.AccessControl.RegistryAuditRule]::new($world, $writeKey, "ContainerInherit", "InheritOnly", "Success"))
+    $seed.AddAuditRule([Security.AccessControl.RegistryAuditRule]::new($users, $queryValues, "None", "None", "Failure"))
+    Set-Acl -Path $targetPath -AclObject $seed -ErrorAction Stop
+
+    $before = Get-RegistryFixtureSecurity $fixture "Target"
+    $neighborBefore = (Get-RegistryFixtureSecurity $fixture "Probe1").GetSecurityDescriptorSddlForm($all)
+    $literalBefore = (Get-RegistryFixtureSecurity $fixture "Probe[1]").GetSecurityDescriptorSddlForm($all)
+    $beforeAudit = @($before.GetAuditRules($true, $false, $sidType))
+    Assert-InstallTestEqual $beforeAudit.Count 2 "fixture starts with an inherit-only and an unrelated audit rule"
+    $explicitAccess = @($before.GetAccessRules($true, $false, $sidType) | Where-Object {
+      $_.IdentityReference.Value -eq $users.Value -and ($_.RegistryRights -band $queryValues) -ne 0
+    })
+    Assert-InstallTestEqual $explicitAccess.Count 1 "fixture starts with a custom DACL rule"
+
+    Push-Location -LiteralPath ([IO.Path]::GetTempPath())
+    try {
+      Assert-InstallTest (Add-RegistrySetValueAuditRule -LiteralPath $targetPath) "existing key resolves from a filesystem location and receives a direct success audit"
+      $after = Get-RegistryFixtureSecurity $fixture "Target"
+      Assert-InstallTestEqual ($after.GetSecurityDescriptorSddlForm($accessOwnerGroup)) ($before.GetSecurityDescriptorSddlForm($accessOwnerGroup)) "DACL, owner and group are preserved"
+      $afterAudit = @($after.GetAuditRules($true, $false, $sidType))
+      Assert-InstallTestEqual $afterAudit.Count 3 "only one explicit audit rule is added"
+      foreach ($rule in $beforeAudit) {
+        $matches = @($afterAudit | Where-Object {
+          $_.IdentityReference.Value -eq $rule.IdentityReference.Value -and
+          $_.RegistryRights -eq $rule.RegistryRights -and $_.AuditFlags -eq $rule.AuditFlags -and
+          $_.InheritanceFlags -eq $rule.InheritanceFlags -and $_.PropagationFlags -eq $rule.PropagationFlags
+        })
+        Assert-InstallTestEqual $matches.Count 1 "each original explicit audit rule is preserved"
+      }
+      $direct = @($afterAudit | Where-Object {
+        $_.IdentityReference.Value -eq $world.Value -and $_.RegistryRights -eq $setValue -and
+        $_.AuditFlags -eq "Success" -and $_.InheritanceFlags -eq "None" -and $_.PropagationFlags -eq "None"
+      })
+      Assert-InstallTestEqual $direct.Count 1 "success audit is scoped to SetValue on the exact key"
+      Assert-InstallTest (-not (Add-RegistrySetValueAuditRule -LiteralPath $targetPath)) "existing effective rule is idempotent"
+      Assert-InstallTestEqual ((Get-RegistryFixtureSecurity $fixture "Target").GetSecurityDescriptorSddlForm($all)) ($after.GetSecurityDescriptorSddlForm($all)) "idempotence preserves the full descriptor"
+
+      $rejected = $false
+      try { [void](Add-RegistrySetValueAuditRule -LiteralPath "$providerPath\Probe[1]") }
+      catch { $rejected = $_.Exception.Message -match 'wildcard-free' }
+      Assert-InstallTest $rejected "wildcard syntax is rejected before a registry write"
+      Assert-InstallTestEqual ((Get-RegistryFixtureSecurity $fixture "Probe1").GetSecurityDescriptorSddlForm($all)) $neighborBefore "wildcard-matching sibling is untouched"
+      Assert-InstallTestEqual ((Get-RegistryFixtureSecurity $fixture "Probe[1]").GetSecurityDescriptorSddlForm($all)) $literalBefore "rejected literal key is untouched"
+      Assert-InstallTest (-not (Add-RegistrySetValueAuditRule -LiteralPath "$providerPath\Absent")) "absent optional key is skipped"
+      Assert-InstallTest (-not (Test-Path -LiteralPath "$providerPath\Absent")) "absent optional key is not created"
+    } finally {
+      Pop-Location
+    }
+  } finally {
+    $fixture.Dispose()
+    $hklm.DeleteSubKeyTree($fixturePath)
+  }
+  Write-Host "PASS: registry value auditing writes the exact key and preserves existing security descriptors"
+}
+
+Test-RegistryValueAuditRule
+if ($RegistryAuditOnly) { return }
 
 $diagnosticRoot = Join-Path ([IO.Path]::GetTempPath()) ("fds-install-compat-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $diagnosticRoot -Force | Out-Null

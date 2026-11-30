@@ -1195,27 +1195,34 @@ function Invoke-AgentPreflightIfNeeded {
 
 function Add-RegistrySetValueAuditRule {
   param([Parameter(Mandatory = $true)][string]$LiteralPath)
+  # Windows PowerShell 5.1 can misresolve a registry path passed to Get-Acl -LiteralPath.
+  # Restrict -Path to absolute registry paths whose components cannot expand as patterns.
+  if ($LiteralPath -notmatch '\ARegistry::HKEY_(?:LOCAL_MACHINE|USERS)\\[a-z0-9 _-]+(?:\\[a-z0-9 _-]+)*\z') {
+    throw "registry value audit requires an absolute, wildcard-free HKLM or HKEY_USERS key path"
+  }
   if (-not (Test-Path -LiteralPath $LiteralPath)) { return $false }
 
-  $security = Get-Acl -LiteralPath $LiteralPath -Audit -ErrorAction Stop
+  $security = Get-Acl -Path $LiteralPath -Audit -ErrorAction Stop
   $worldSid = New-Object System.Security.Principal.SecurityIdentifier -ArgumentList "S-1-1-0"
+  $setValue = [System.Security.AccessControl.RegistryRights]::SetValue
   $rules = @($security.GetAuditRules($true, $false, [System.Security.Principal.SecurityIdentifier]))
   foreach ($existing in $rules) {
     if ($existing.IdentityReference.Value -eq $worldSid.Value -and
-        (($existing.RegistryRights -band [Microsoft.Win32.RegistryRights]::SetValue) -ne 0) -and
+        (($existing.RegistryRights -band $setValue) -ne 0) -and
+        (($existing.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -eq 0) -and
         (($existing.AuditFlags -band [System.Security.AccessControl.AuditFlags]::Success) -ne 0)) {
       return $false
     }
   }
   $rule = New-Object System.Security.AccessControl.RegistryAuditRule -ArgumentList @(
     $worldSid,
-    [Microsoft.Win32.RegistryRights]::SetValue,
+    $setValue,
     [System.Security.AccessControl.InheritanceFlags]::None,
     [System.Security.AccessControl.PropagationFlags]::None,
     [System.Security.AccessControl.AuditFlags]::Success
   )
   $security.AddAuditRule($rule)
-  Set-Acl -LiteralPath $LiteralPath -AclObject $security -ErrorAction Stop
+  Set-Acl -Path $LiteralPath -AclObject $security -ErrorAction Stop
   return $true
 }
 
@@ -1231,7 +1238,7 @@ function Enable-RegistryValueAuditing {
   }
   foreach ($profile in @(Get-ChildItem -LiteralPath "Registry::HKEY_USERS" -ErrorAction SilentlyContinue)) {
     $sid = [string]$profile.PSChildName
-    if ($sid -notmatch '^S-1-5-' -or $sid -like '*_Classes') { continue }
+    if ($sid -notmatch '\AS-1-5(?:-[0-9]+)+\z') { continue }
     $paths.Add("Registry::HKEY_USERS\$sid\Software\Microsoft\Windows\CurrentVersion\Run") | Out-Null
     $paths.Add("Registry::HKEY_USERS\$sid\Software\Microsoft\Windows\CurrentVersion\RunOnce") | Out-Null
   }
