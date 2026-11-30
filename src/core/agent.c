@@ -1733,6 +1733,11 @@ static int edr_agent_capability_manifest_json(const EdrAgent *agent,
     response_command_capability[0] = '\0';
   }
 #ifdef __linux__
+  if (edr_command_linux_containment_observation_available()) {
+    size_t used = strlen(response_command_capability);
+    snprintf(response_command_capability + used, sizeof(response_command_capability) - used,
+      "\"containment_observation_v2\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":true,\"runtime_status\":\"idle\"},");
+  }
   const char *listener_endpoint = getenv("EDR_MANUAL_LISTENER_ENDPOINT_ID");
   if (agent && listener_endpoint && *listener_endpoint &&
       strcmp(agent->cfg.agent.endpoint_id,"auto") &&

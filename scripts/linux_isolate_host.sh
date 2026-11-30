@@ -1,4 +1,208 @@
 #!/usr/bin/env bash
+# edr.isolation.observation.v2
+if [[ ${1:-} == observe ]]; then
+ shift
+ # Observe the product's current firewall enforcement. Recovery belongs to the
+ # action scripts and must never run as part of a status observation.
+ set -euo pipefail
+ export LC_ALL=C
+ umask 077
+
+ report() {
+  printf '{"schema":"edr.isolation.observation.v2","state":"%s","restoration_verified":false,"reason":"%s"}\n' "$1" "$2"
+ }
+ unknown() { report unknown os_state_unverified; exit 0; }
+
+ [[ $# = 0 && $(id -u) = 0 && ${EDR_ISOLATE_DRY_RUN:-0} != 1 ]] || unknown
+ state=${EDR_ISOLATE_STATE_PATH:-/var/lib/fdsecurity/isolation/state}
+ prefix=${EDR_ISOLATE_RULE_PREFIX:-EDR-Isolate}
+ table=$(printf '%s' "$prefix" | tr '[:upper:]-' '[:lower:]_')
+ chain=$(printf '%s' "$prefix" | tr '[:lower:]-' '[:upper:]_')
+ [[ $state = /* && $state != *$'\n'* && $table =~ ^[a-z_][a-z0-9_]{0,62}$ && $chain =~ ^[A-Z_][A-Z0-9_]{0,18}$ ]] || unknown
+ input=${chain}_IN
+ output=${chain}_OUT
+
+ safe_owner() {
+  local mode
+  [[ $(stat -c %u "$1") = 0 ]] || return 1
+  mode=$(stat -c %a "$1") || return 1
+  [[ $mode =~ ^[0-7]{1,4}$ ]] && (( (8#$mode & 0022) == 0 ))
+ }
+ ancestor=$state
+ while :; do
+  ancestor=$(dirname "$ancestor")
+  [[ $ancestor != / ]] || break
+  [[ ! -L $ancestor ]] || unknown
+  if [[ -e $ancestor ]]; then [[ -d $ancestor ]] && safe_owner "$ancestor" || unknown; fi
+ done
+ for file in "$state" "$state.lock"; do
+  [[ ! -L $file ]] || unknown
+  if [[ -e $file ]]; then
+   [[ -f $file && $(stat -c %h "$file") = 1 ]] && safe_owner "$file" || unknown
+  fi
+ done
+ # Existing actions take the exclusive lock before inspecting or changing rules.
+ # A never-isolated installation has no lock. Observe without creating one and
+ # reject the sample if a concurrent action creates its first lock.
+ locked=0
+ if [[ -e $state.lock ]]; then
+  exec 9<"$state.lock" || unknown
+  flock -sn 9 || unknown
+  locked=1
+ else
+  [[ ! -e $state ]] || unknown
+ fi
+ work=$(mktemp -d) || unknown
+ trap 'rm -rf -- "$work"' EXIT
+ field() { if [[ -f $state ]]; then sed -n "s/^$1=//p" "$state"; fi; }
+ if [[ -e $state ]]; then
+  size=$(stat -c %s "$state") || unknown
+  [[ $size =~ ^[0-9]+$ ]] && (( size <= 16384 )) || unknown
+ fi
+ engine=$(field engine) || unknown
+ phase=$(field phase) || unknown
+
+ # Bound output even on hosts with unusually large administrator rulesets.
+ capture() { local file=$1; shift; (ulimit -f 4096; "$@") >"$file" 2>/dev/null; }
+ module_inactive() {
+  local config="/boot/config-$(uname -r)"
+  [[ -r /proc/modules && -d /sys/module && ! -e /sys/module/$1 && -r $config ]] &&
+   grep -Eq "^CONFIG_$2=m$|^# CONFIG_$2 is not set$" "$config"
+ }
+ if module_inactive nf_tables NF_TABLES; then
+  : >"$work/nft"
+ elif command -v nft >/dev/null; then
+  capture "$work/nft" nft -s list ruleset || unknown
+ else
+  unknown
+ fi
+ scopes=$(awk -v table="$table" -v in_chain="$input" -v out_chain="$output" '
+  $1 == "table" {
+    owned = ($2 == "inet" && $3 == table)
+    if (owned) ++native
+  }
+  !owned && /comment "fdsecurity:/ { alternate=1 }
+  !owned && ($1 == "chain" || $1 == "jump" || $1 == "goto") && ($2 == in_chain || $2 == out_chain) { compat=1 }
+  END { print native+0, compat+0, alternate+0 }
+ ' "$work/nft") || unknown
+ read -r native compat alternate <<<"$scopes" || unknown
+ [[ $alternate = 0 && $native -le 1 ]] || unknown
+
+ iptables_markers() {
+  awk -v in_chain="$input" -v out_chain="$output" '
+  $1 == (":" in_chain) || $1 == (":" out_chain) { found=1 }
+  ($1 == "-N" || $1 == "-A") && ($2 == in_chain || $2 == out_chain) { found=1 }
+  $1 == "-A" { for (i=3; i<NF; i++)
+   if ($i ~ /^(-j|-g|--jump|--goto)$/ && ($(i+1) == in_chain || $(i+1) == out_chain)) found=1 }
+  END { print found+0 }' "$1"
+ }
+ capture_iptables_save() {
+  # With no table selector, *-save only dumps loaded tables. Asking -S for
+  # an absent filter table can initialize it through the kernel module loader.
+  capture "$1" "$2"-save || return 1
+  awk '
+  /^\*/ { if (name) exit 1; name=substr($0,2); input=0; output=0; next }
+  /^:INPUT (ACCEPT|DROP) / { input=1 }
+  /^:OUTPUT (ACCEPT|DROP) / { output=1 }
+  /^COMMIT$/ { if (!name || (name=="filter" && !(input && output))) exit 1; name=""; next }
+  NF && !name && $1 !~ /^#/ { exit 1 }
+  END { if (name) exit 1 }' "$1"
+ }
+ capture_iptables() {
+  local name=$1 proc=$2 module=$3 flag=$4 tool=$1 version tables markers
+  if ! command -v "$tool" >/dev/null; then
+   tool=$name-legacy
+   if ! command -v "$tool" >/dev/null; then
+    if [[ -e $proc ]]; then
+     tables=$(cat "$proc") || return 1
+     [[ $'\n'"$tables"$'\n' != *$'\nfilter\n'* ]] || return 1
+    else
+     module_inactive "$module" "$flag" || return 1
+    fi
+   : >"$work/$name.save"
+    return 0
+   fi
+  fi
+  version=$("$tool" --version 2>/dev/null) || return 1
+  [[ $version = "$name v"* ]] || return 1
+  capture_iptables_save "$work/$name.save" "$tool" || return 1
+  markers=$(iptables_markers "$work/$name.save") || return 1
+  if [[ $markers = 1 ]]; then
+   grep -Fxq '*filter' "$work/$name.save" && capture "$work/$name" "$tool" -S || return 1
+  fi
+  if [[ $version = *'(nf_tables)' ]]; then
+   : >"$work/$name.nft"
+   if [[ -e $proc ]]; then
+    tables=$(cat "$proc") || return 1
+    if [[ $'\n'"$tables"$'\n' = *$'\nfilter\n'* ]]; then
+     capture_iptables_save "$work/$name.legacy" "$name-legacy" || return 1
+     grep -Fxq '*filter' "$work/$name.legacy" || return 1
+     [[ $(iptables_markers "$work/$name.legacy") = 0 ]] || return 1
+    fi
+   else
+    module_inactive "$module" "$flag" || return 1
+   fi
+  elif [[ -e $proc ]]; then
+   tables=$(cat "$proc") || return 1
+   if [[ $'\n'"$tables"$'\n' = *$'\nfilter\n'* ]]; then
+    grep -Fxq '*filter' "$work/$name.save" || return 1
+   fi
+  fi
+ }
+ capture_iptables iptables /proc/net/ip_tables_names ip_tables IP_NF_IPTABLES || unknown
+ capture_iptables ip6tables /proc/net/ip6_tables_names ip6_tables IP6_NF_IPTABLES || unknown
+ markers4=$(iptables_markers "$work/iptables.save") || unknown
+ markers6=$(iptables_markers "$work/ip6tables.save") || unknown
+
+ chain_verified() {
+  local tool=$1 chain_name=$2 builtin=$3 actual first expected
+  expected=$(field "${tool}_${chain_name}") || return 1
+  [[ $expected =~ ^[a-f0-9]{64}$ ]] || return 1
+  actual=$(awk -v chain_name="$chain_name" '($1=="-N" || $1=="-A") && $2==chain_name' "$work/$tool" | sha256sum) || return 1
+  first=$(awk -v builtin="$builtin" '$1=="-A" && $2==builtin { print; exit }' "$work/$tool") || return 1
+  [[ ${actual%% *} = "$expected" && $first = "-A $builtin -j $chain_name" ]]
+ }
+ verified=normal
+ if [[ $native = 1 ]]; then
+  [[ $compat = 0 && $markers4 = 0 && $markers6 = 0 && $engine = nftables && -z $phase && $(field version) = 2 && $(field table) = "$table" ]] || unknown
+  owner=$(field owner) || unknown
+  expected=$(field rules_sha256) || unknown
+  [[ $owner =~ ^[.a-zA-Z0-9_-]+$ && $expected =~ ^[a-f0-9]{64}$ ]] || unknown
+  capture "$work/owned" nft -s list table inet "$table" || unknown
+  grep -Fq "comment \"fdsecurity:$owner\"" "$work/owned" &&
+   grep -q 'hook input .*policy drop;' "$work/owned" && grep -q 'hook output .*policy drop;' "$work/owned" || unknown
+  actual=$(sha256sum "$work/owned") || unknown
+  [[ ${actual%% *} = "$expected" ]] || unknown
+  verified=isolated
+ elif [[ $compat = 1 || $markers4 = 1 || $markers6 = 1 ]]; then
+  [[ $markers4 = 1 && $markers6 = 1 && $engine = iptables_owned && -z $phase && $(field version) = 3 && $(field prefix) = "$chain" ]] || unknown
+  [[ -z $(field restore_pending) ]] || unknown
+  if [[ $compat = 1 ]]; then
+   [[ -e $work/iptables.nft && -e $work/ip6tables.nft ]] || unknown
+  else
+   [[ ! -e $work/iptables.nft && ! -e $work/ip6tables.nft ]] || unknown
+  fi
+  for tool in iptables ip6tables; do
+   chain_verified "$tool" "$input" INPUT && chain_verified "$tool" "$output" OUTPUT || unknown
+  done
+  verified=isolated
+ elif [[ -e $state ]]; then
+  [[ $phase = restored ]] || unknown
+  case $engine in
+   nftables) [[ $(field version) = 2 && $(field table) = "$table" ]] || unknown ;;
+   iptables_owned) [[ $(field version) = 3 && $(field prefix) = "$chain" ]] || unknown ;;
+   *) unknown ;;
+  esac
+ fi
+ if [[ $locked = 1 ]]; then
+  [[ $state.lock -ef /proc/$$/fd/9 ]] || unknown
+ else
+  [[ ! -e $state.lock && ! -L $state.lock && ! -e $state && ! -L $state ]] || unknown
+ fi
+ report "$verified" ""
+ exit 0
+fi
+
 # nft ownership and recovery are deliberately separate from Agent intent.
 set -euo pipefail
 umask 077

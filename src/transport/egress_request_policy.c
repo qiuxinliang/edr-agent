@@ -550,7 +550,8 @@ static int capability_field(const char *path, HealthType *type) {
     "rtq_registry", "rtq_eventlog", "yara_scan", "memory_dump", "targeted_forensic", "targeted_forensic_file",
     "targeted_forensic_process", "targeted_forensic_registry", "targeted_forensic_memory", "agent_update_v1",
     "endpoint_lifecycle_v1", "endpoint_uninstall_attestation_v1", "velociraptor_query", "result_delivery_renewal",
-    "parent_context_query_v1", "listener_summary_v1", "attack_surface_task_v1", EDR_ALERT_WINDOW_COMMAND, "alert_file_metadata_v1"};
+    "parent_context_query_v1", "listener_summary_v1", "attack_surface_task_v1", "containment_observation_v2",
+    EDR_ALERT_WINDOW_COMMAND, "alert_file_metadata_v1"};
   const char *p = NULL;
   const char *prefix = "engine_health.capability_manifest.features.";
   const char *const *names = features;
@@ -571,7 +572,7 @@ static int capability_field(const char *path, HealthType *type) {
       if (!strcmp(dot, upgrade_fields[i].path)) { *type = upgrade_fields[i].type; return 1; }
   }
   if (names == commands && (!strcmp(name, "parent_context_query_v1") || !strcmp(name, "listener_summary_v1") || !strcmp(name, "attack_surface_task_v1") || !strcmp(name, EDR_ALERT_WINDOW_COMMAND) ||
-      !strcmp(name, "alert_file_metadata_v1")) &&
+      !strcmp(name, "alert_file_metadata_v1") || !strcmp(name, "containment_observation_v2")) &&
       strcmp(dot, "code_supported") && strcmp(dot, "build_supported") &&
       strcmp(dot, "policy_enabled") && strcmp(dot, "runtime_status")) return 0;
   if (strcmp(dot, "code_supported") == 0 || strcmp(dot, "build_supported") == 0 ||

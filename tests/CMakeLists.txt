@@ -25,6 +25,12 @@ if(UNIX)
     PROPERTIES TIMEOUT 30)
 endif()
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_test(NAME linux_isolation_readonly_observation
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_linux_isolation_observation.py)
+  set_tests_properties(linux_isolation_readonly_observation PROPERTIES TIMEOUT 60)
+endif()
+
 add_test(NAME evidence_storage_inventory
   COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_evidence_storage_inventory.py)
 set_tests_properties(evidence_storage_inventory PROPERTIES TIMEOUT 30)

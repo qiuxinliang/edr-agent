@@ -1239,6 +1239,43 @@ static int isolate_resolve_script(char *out, size_t cap) {
   return -1;
 }
 
+#ifdef __linux__
+static int isolate_has_custom_backend(void) {
+  const char *const names[] = {"EDR_ISOLATE_SCRIPT", "EDR_ISOLATE_HOOK", "EDR_RESTORE_HOOK",
+                               "EDR_ISOLATE_RESTORE_HOOK", "EDR_ISOLATE_STATUS_HOOK"};
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+    const char *value = getenv(names[i]);
+    if (value && *value) return 1;
+  }
+  return 0;
+}
+
+static int isolate_resolve_linux_observer(char *path, size_t cap) {
+  const char marker[] = "#!/usr/bin/env bash\n# edr.isolation.observation.v2\n";
+  const char *mode = getenv("EDR_ISOLATE_MODE");
+  const char *dry_run = getenv("EDR_ISOLATE_DRY_RUN");
+  if (geteuid() != 0 || isolate_has_custom_backend() || (mode && !strcmp(mode, "stamp")) ||
+      (dry_run && !strcmp(dry_run, "1")) || access("/usr/bin/timeout", X_OK) != 0 ||
+      isolate_resolve_script(path, cap) != 0 || strchr(path, '\'')) return -1;
+
+  /* A newer executable can be installed alongside an older packaged script. */
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) return -1;
+  struct stat st;
+  char header[sizeof(marker) - 1u];
+  int ready = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == 0 &&
+              !(st.st_mode & 0022) && read(fd, header, sizeof(header)) == (ssize_t)sizeof(header) &&
+              memcmp(header, marker, sizeof(header)) == 0;
+  close(fd);
+  return ready ? 0 : -1;
+}
+
+int edr_command_linux_containment_observation_available(void) {
+  char path[1024];
+  return isolate_resolve_linux_observer(path, sizeof(path)) == 0;
+}
+#endif
+
 /* 隔离前自动放行管理通道:若运维未显式设 EDR_ISOLATE_ALLOW_REMOTE_ADDRS,
    则从后端 rest_base 解析 host→IP 并注入,确保隔离后 agent↔后端 仍可达
    (否则收不到 restore 命令,主机将永久失联)。 */
@@ -1357,11 +1394,23 @@ static int isolate_run(int enable, const char *cmd_id) {
 /* Status is a second signal from the enforcement backend, not a restatement
  * of the agent stamp. Built-in scripts are required to report an active rule
  * set; custom hooks may provide EDR_ISOLATE_STATUS_HOOK for the same check. */
-static int isolate_run_status(char *evidence, size_t evidence_cap, int observation) {
+typedef enum IsolationStatusMode {
+  IsolationStatusActionProof,
+  IsolationStatusLegacyQuery,
+  IsolationStatusLinuxObservation,
+} IsolationStatusMode;
+
+static int isolate_run_status(char *evidence, size_t evidence_cap, IsolationStatusMode mode) {
   if (!evidence || evidence_cap < 2u) return -1;
   evidence[0] = '\0';
   const char *hook = getenv("EDR_ISOLATE_STATUS_HOOK");
   char script[1024], stamp[512], outpath[700], cmd[1800];
+#ifdef __linux__
+  const int linux_observe = mode == IsolationStatusLinuxObservation;
+  if (linux_observe) {
+    if (isolate_resolve_linux_observer(script, sizeof(script)) != 0) return -2;
+  } else
+#endif
   if ((!hook || !hook[0]) && isolate_resolve_script(script, sizeof(script)) != 0) return -2;
   if (isolate_stamp_path(stamp, sizeof(stamp)) != 0) return -1;
   const char *out_parts[] = {stamp, ".status"};
@@ -1378,13 +1427,26 @@ static int isolate_run_status(char *evidence, size_t evidence_cap, int observati
     formatted = snprintf(cmd, sizeof(cmd), "%s > \"%s\" 2>&1", hook, outpath);
   } else {
 #ifdef _WIN32
-    formatted = snprintf(cmd, sizeof(cmd), "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%s\" -Action %s > \"%s\" 2>&1", script, observation ? "Observe" : "Status", outpath);
+    formatted = snprintf(cmd, sizeof(cmd), "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%s\" -Action %s > \"%s\" 2>&1", script, mode == IsolationStatusLegacyQuery ? "Observe" : "Status", outpath);
+#elif defined(__linux__)
+    if (linux_observe) {
+      if (strchr(outpath, '\'')) { remove(outpath); return -1; }
+      formatted = snprintf(cmd, sizeof(cmd), "/usr/bin/timeout -k 1s 25s /bin/bash '%s' observe > '%s' 2>&1",
+                           script, outpath);
+    } else {
+      formatted = snprintf(cmd, sizeof(cmd), "/bin/bash \"%s\" status > \"%s\" 2>&1", script, outpath);
+    }
 #else
-    (void)observation;
+    (void)mode;
     formatted = snprintf(cmd, sizeof(cmd), "/bin/bash \"%s\" status > \"%s\" 2>&1", script, outpath);
 #endif
   }
-  if (formatted < 0 || (size_t)formatted >= sizeof(cmd)) return -1;
+  if (formatted < 0 || (size_t)formatted >= sizeof(cmd)) {
+#ifndef _WIN32
+    remove(outpath);
+#endif
+    return -1;
+  }
   int rc = system(cmd) == 0 ? 0 : -1;
   FILE *f = fopen(outpath, "rb");
   if (!f) return -1;
@@ -1442,7 +1504,7 @@ static int do_isolate(const char *cmd_id, const EdrSoarCommandMeta *sm) {
   isolate_autofill_allowlist();
   int rc = isolate_run(1, cmd_id);
   char evidence[2048];
-  if (rc != 0 || isolate_run_status(evidence, sizeof(evidence), 0) != 0 ||
+  if (rc != 0 || isolate_run_status(evidence, sizeof(evidence), IsolationStatusActionProof) != 0 ||
       !isolate_status_reports_active(evidence)) {
     /* Keep the intent on uncertainty; the OS script retains its recovery
      * baseline. A failed command may have partially changed enforcement. */
@@ -1473,7 +1535,7 @@ static void do_restore_host(const char *cmd_id, const EdrSoarCommandMeta *sm) {
   }
   int rc = isolate_run(0, cmd_id);
   char evidence[2048];
-  if (rc == 0 && (isolate_run_status(evidence, sizeof(evidence), 0) != 0 ||
+  if (rc == 0 && (isolate_run_status(evidence, sizeof(evidence), IsolationStatusActionProof) != 0 ||
                  !response_isolation_status_verified(evidence, 0))) rc = -1;
   if (rc != 0) {
     s_exec_fail++;
@@ -1493,9 +1555,9 @@ static void do_restore_host(const char *cmd_id, const EdrSoarCommandMeta *sm) {
             "{\"schema\":\"edr.isolation.status.v1\",\"isolated\":false,\"restored\":true,\"enforcement_verified\":true}");
 }
 
-static void do_isolate_status(const char *cmd_id, const EdrSoarCommandMeta *sm) {
+static void do_isolate_status(const char *cmd_id, const EdrSoarCommandMeta *sm, IsolationStatusMode mode) {
   char evidence[2048];
-  if (isolate_stamp_only_mode() || isolate_run_status(evidence, sizeof(evidence), 1) != 0) {
+  if (isolate_stamp_only_mode() || isolate_run_status(evidence, sizeof(evidence), mode) != 0) {
     s_exec_fail++;
     soar_emit(cmd_id, sm, EdrCmdExecFailed, 5, "isolation state unknown; OS evidence unavailable");
     return;
@@ -5158,7 +5220,7 @@ static int command_signature_policy_for(const char *cmd_id, const char *cmd_type
                                         const EdrSoarCommandMeta *sm, int internal_trusted,
                                         CommandSignaturePolicy *out, char *reason, size_t reason_cap) {
   const EdrCommandDescriptor *listener_def = edr_command_registry_lookup(cmd_type);
-  if (internal_trusted && (!strcmp(cmd_type,ALERT_WINDOW_COMMAND) ||
+  if (internal_trusted && (!strcmp(cmd_type,ALERT_WINDOW_COMMAND) || !strcmp(cmd_type,"containment_observation_v2") ||
       (listener_def && listener_def->kind == EDR_COMMAND_KIND_LISTENER_SUMMARY_V1))) {
     snprintf(reason,reason_cap,"read-only evidence command requires an external signed request");
     return 0;
@@ -6315,7 +6377,8 @@ void edr_command_execute_received_envelope(const char *command_id, const char *c
       do_restore_host(id, sm);
       return;
     case EDR_COMMAND_KIND_ISOLATE_STATUS:
-      do_isolate_status(id, sm);
+      do_isolate_status(id, sm, !strcmp(command_type, "containment_observation_v2")
+        ? IsolationStatusLinuxObservation : IsolationStatusLegacyQuery);
       return;
     case EDR_COMMAND_KIND_KILL_PROCESS: {
       EdrCommandExecutionStatus status = edr_command_kill_process(id, payload, payload_len, sm);

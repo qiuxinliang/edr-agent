@@ -31,6 +31,10 @@ static const EdrCommandAlias k_commands[] = {
             EDR_COMMAND_PAYLOAD_NONE_OR_OBJECT),
     COMMAND("host_isolation_status", EDR_COMMAND_KIND_ISOLATE_STATUS, "isolate_status", 0,
             EDR_COMMAND_PAYLOAD_NONE_OR_OBJECT),
+#ifdef __linux__
+    COMMAND("containment_observation_v2", EDR_COMMAND_KIND_ISOLATE_STATUS, "isolate_status", 0,
+            EDR_COMMAND_PAYLOAD_NONE_OR_OBJECT),
+#endif
     COMMAND("kill_process", EDR_COMMAND_KIND_KILL_PROCESS, "kill_process",
             EDR_COMMAND_FLAG_DANGEROUS, EDR_COMMAND_PAYLOAD_PID),
     COMMAND("kill", EDR_COMMAND_KIND_KILL_PROCESS, "kill_process",

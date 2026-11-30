@@ -744,9 +744,12 @@ static void test_linux_sensor_projection(void) {
   check_health_routes(out, 1);
   cJSON_Delete(out); free(wire);
 }
-static void test_listener_capability_projection(void) {
-  const char *cases[] = {
-    "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p\",\"engine_health\":{\"capability_manifest\":{\"commands\":{\"listener_summary_v1\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":true,\"runtime_status\":\"idle\",\"rules_ready\":true},\"unknown_command\":{\"code_supported\":true}}}}}",
+static void test_readonly_capability_projection(const char *capability) {
+  char advertised[1024];
+  int written = snprintf(advertised, sizeof(advertised),
+    "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p\",\"engine_health\":{\"capability_manifest\":{\"commands\":{\"%s\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":true,\"runtime_status\":\"idle\",\"rules_ready\":true},\"unknown_command\":{\"code_supported\":true}}}}}", capability);
+  assert(written > 0 && (size_t)written < sizeof(advertised));
+  const char *cases[] = {advertised,
     "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p\",\"engine_health\":{\"reported_at_unix_ms\":1}}"
   };
   for (size_t i = 0; i < 2; ++i) {
@@ -758,19 +761,20 @@ static void test_listener_capability_projection(void) {
     cJSON *out = cJSON_Parse(wire);
     if (i == 0) {
       cJSON *commands = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(out, "engine_health"), "capability_manifest"), "commands");
-      cJSON *cap = cJSON_GetObjectItemCaseSensitive(commands, "listener_summary_v1");
+      cJSON *cap = cJSON_GetObjectItemCaseSensitive(commands, capability);
       assert(cJSON_GetArraySize(cap) == 4);
       assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(cap, "code_supported")));
       assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(cap, "build_supported")));
       assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(cap, "policy_enabled")));
       assert(!strcmp(cJSON_GetObjectItemCaseSensitive(cap, "runtime_status")->valuestring, "idle"));
-    } else assert(!strstr(wire, "listener_summary_v1"));
+    } else assert(!strstr(wire, capability));
     check_health_routes(out, 1);
     cJSON_Delete(out); free(wire);
   }
 }
 int main(void) {
-  test_listener_capability_projection();
+  test_readonly_capability_projection("listener_summary_v1");
+  test_readonly_capability_projection("containment_observation_v2");
   test_linux_sensor_projection();
   test_complete_cache_accounting_projection();
   test_capacity_health_producer_and_projection();

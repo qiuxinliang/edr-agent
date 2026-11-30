@@ -873,6 +873,7 @@ int edr_command_contract_signature_required(const char *command_id, const char *
   const EdrCommandDescriptor *listener_def = edr_command_registry_lookup(command_type);
   if ((listener_def && listener_def->kind == EDR_COMMAND_KIND_LISTENER_SUMMARY_V1) ||
       !strcmp(command_type ? command_type : "", ALERT_WINDOW_COMMAND) ||
+      !strcmp(command_type ? command_type : "", "containment_observation_v2") ||
       !strcmp(command_type ? command_type : "", "result_delivery_renewal") ||
       edr_command_registry_is_shell(command_type)) {
     return 1;

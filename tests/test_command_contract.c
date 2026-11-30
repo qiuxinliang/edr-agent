@@ -234,6 +234,15 @@ int main(void) {
   test_setenv("EDR_COMMAND_ALLOW_UNSIGNED", "1");
   require_true(edr_command_contract_signature_required("listener", "get_listener_summary_v1"), "listener cannot bypass signature in unsigned mode");
   require_true(edr_command_contract_signature_required("listener", "GET_LISTENER_SUMMARY_V1"), "listener alias cannot bypass signature");
+#ifdef __linux__
+  require_true(edr_command_contract_signature_required("observe", "containment_observation_v2"),
+               "Linux containment observation requires a signature in unsigned compatibility mode");
+  const char *probe = "{\"initiated_by\":\"system\",\"reason\":\"containment observation: {}\"}";
+  char probe_reason[128];
+  require_true(edr_command_contract_validate("containment_observation_v2", (const uint8_t *)probe,
+                                            strlen(probe), probe_reason, sizeof(probe_reason)),
+               "Linux observation accepts the signed scheduler's audit fields");
+#endif
   require_true(!edr_command_contract_signature_required("cmd-2", "ping"),
                "explicit legacy escape allows unsigned read-only command");
   require_true(edr_command_contract_signature_required("cmd-3", "kill_process"),
