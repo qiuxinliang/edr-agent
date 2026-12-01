@@ -93,6 +93,11 @@ conservatively reject a timely worker exit after observer scheduling delay.
 It does not measure the worker's exact exit time. The selected consumer accepts only the version-2/128, version-3/135 or version-4/138 callsite tuple with 13 phase buckets, and checks each bucket and both sums; duplicate histogram lines fail instead of expanding
 metadata. The original 45-second SCM verdict cannot be promoted by these samples.
 
+Phase 2 covers the interval from PMFE recovery through pending process expiry
+and the next dequeue attempt. During shutdown with an empty bus it also covers
+the partial-tail flush before the batch phase is recorded. The phase is the
+last stored marker and cannot identify the active call or prove the worker ran.
+
 Version 3 adds only 27 wrapped existing expressions within the context
 transaction: 128 BEGIN IMMEDIATE; 129 retained-owner SQL (11 expressions);
 130 fact SQL (10); 131 writer statement preparation; 132 reference puts;

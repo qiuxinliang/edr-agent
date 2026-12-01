@@ -70,7 +70,9 @@ static int s_preprocess_joined;
 typedef enum {
   PREPROCESS_PHASE_NOT_STARTED = 0,
   PREPROCESS_PHASE_PENDING_EVIDENCE = 1,
-  PREPROCESS_PHASE_PMFE_RECOVERY = 2,
+  /* Covers PMFE recovery, pending process expiry, and taking the next slot.
+   * The empty-bus stop flush also runs before the next phase is stored. */
+  PREPROCESS_PHASE_PRE_DEQUEUE = 2,
   PREPROCESS_PHASE_SLOT = 3,
   PREPROCESS_PHASE_PENDING_CREATE = 4,
   PREPROCESS_PHASE_P0_RETRY = 5,
@@ -1845,7 +1847,7 @@ static void *preprocess_main(void *arg) {
     edr_health_beat(EDR_HEALTH_PREPROCESS);
     atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_PENDING_EVIDENCE, memory_order_relaxed);
     poll_pending_process_evidence();
-    atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_PMFE_RECOVERY, memory_order_relaxed);
+    atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_PRE_DEQUEUE, memory_order_relaxed);
     poll_pmfe_followup_recovery();
     if(edr_p0_rule_source_only_stop_group_failed()) goto source_unconfirmed;
     /* Expire old process generations before taking the arriving bus owner.
