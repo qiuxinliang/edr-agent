@@ -452,6 +452,11 @@ int edr_local_evidence_cache_accounting_json(const EdrEvidenceCacheStatus *statu
                                             char *out, size_t cap);
 
 #ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
+#if defined(EDR_HAVE_SQLITE)
+/* A single-threaded fixture may install SQLite callbacks before submitting records. */
+struct sqlite3;
+struct sqlite3 *edr_local_evidence_cache_test_sqlite_connection(void);
+#endif
 /* Exercise the saturating epoch transition without changing the live epoch. */
 uint64_t edr_local_evidence_cache_test_next_accounting_generation(uint64_t *counter);
 /* Explicit legacy-layout fixtures only; default zero exercises normal startup. */

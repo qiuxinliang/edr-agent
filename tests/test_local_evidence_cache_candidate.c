@@ -8772,6 +8772,7 @@ static void test_candidate_retirement_cursor_skips_protected_prefix(void) {
 
 static void test_candidate_retention_writer_does_not_promote_legacy(void) {
   const int64_t now = INT64_C(1700007200000000000);
+  const int64_t until = now + INT64_C(60000000000);
   char path[512], candidate_id[160]; sqlite3 *db = NULL; sqlite3_stmt *st = NULL;
   EdrBehaviorRecord r;
   assert(make_test_sqlite_path(path, sizeof(path)) == 0);
@@ -8791,13 +8792,20 @@ static void test_candidate_retention_writer_does_not_promote_legacy(void) {
   sqlite_exec_create_legacy_cache(path);
   assert(sqlite3_open(path, &db) == SQLITE_OK);
   char *sql=sqlite3_mprintf("INSERT INTO p0_candidates(candidate_id,event_time_ns,created_ns,context_post_until_ns) VALUES(%Q,%lld,%lld,%lld);",
-      candidate_id,(long long)now,(long long)now,(long long)now);
+      candidate_id,(long long)now,(long long)now,(long long)until);
   assert(sql); compact_exec(db,sql); sqlite3_free(sql); assert(sqlite3_close(db)==SQLITE_OK);
   assert(edr_local_evidence_cache_open(path,16,1)==0);
+  EdrEvidenceCacheStatus before, after;
+  edr_local_evidence_cache_get_status(&before);
   edr_local_evidence_cache_record_behavior(&r);
+  edr_local_evidence_cache_get_status(&after);
+  if (after.p0_candidates_written != before.p0_candidates_written + 1)
+    fprintf(stderr, "legacy retained candidate replay failed: %s\n", after.last_error);
+  assert(after.p0_candidates_written == before.p0_candidates_written + 1);
   assert(sqlite3_open(path,&db)==SQLITE_OK);
   assert(compact_scalar(db,"SELECT COUNT(*) FROM p0_candidates")==1);
   assert(compact_scalar(db,"SELECT COUNT(*) FROM p0_candidates WHERE retention_policy_version=0 AND local_retention_state='retained'")==1);
+  assert(compact_scalar(db, "SELECT context_post_until_ns FROM p0_candidates") == until);
   assert(sqlite3_close(db)==SQLITE_OK); edr_local_evidence_cache_close(); cleanup_test_sqlite_path(path);
   edr_local_evidence_cache_test_set_now_unix_ns(0);
 }
@@ -15637,6 +15645,205 @@ static int test_window_native_terminated_process(const char *path) {
 }
 #endif
 
+typedef enum {
+  CANDIDATE_READ_OK,
+  CANDIDATE_READ_PREPARE_DENIED,
+  CANDIDATE_READ_BIND_TOO_BIG,
+  CANDIDATE_READ_STEP_INTERRUPTED,
+  CANDIDATE_READ_ROLLBACK_DENIED
+} CandidateReadFault;
+
+typedef struct {
+  sqlite3 *owner;
+  CandidateReadFault fault;
+  unsigned before_transaction, in_transaction, after_write;
+  int original_length_limit;
+} CandidateReadTrace;
+
+static int trace_candidate_read(unsigned event, void *opaque, void *statement, void *detail) {
+  (void)detail;
+  if (event != SQLITE_TRACE_STMT) return 0;
+  CandidateReadTrace *trace = opaque;
+  const char *sql = sqlite3_sql(statement);
+  if (!sql) return 0;
+  if (trace->fault == CANDIDATE_READ_BIND_TOO_BIG && !strcmp(sql, "BEGIN IMMEDIATE;")) {
+    /* Apply the length limit after the caller's separate admission lookup. */
+    trace->original_length_limit = sqlite3_limit(trace->owner, SQLITE_LIMIT_LENGTH, 32);
+  }
+  int state_read = !strcmp(sql,
+      "SELECT context_post_until_ns,local_retention_state FROM p0_candidates WHERE candidate_id=?;");
+  if (state_read || !strcmp(sql, "SELECT 1 FROM p0_candidates WHERE candidate_id=? LIMIT 1;")) {
+    if (sqlite3_get_autocommit(trace->owner)) ++trace->before_transaction;
+    else ++trace->in_transaction;
+    if (state_read && trace->fault == CANDIDATE_READ_STEP_INTERRUPTED)
+      sqlite3_interrupt(trace->owner);
+  }
+  if (!strcmp(sql, "SELECT context_window_state,event_time_ns,context_post_until_ns "
+                   "FROM p0_candidates WHERE candidate_id=? AND local_retention_state='retained';"))
+    ++trace->after_write;
+  return 0;
+}
+
+static int authorize_candidate_read(void *opaque, int action, const char *table,
+    const char *column, const char *database, const char *trigger) {
+  (void)database; (void)trigger;
+  CandidateReadTrace *trace = opaque;
+  if (trace->fault != CANDIDATE_READ_PREPARE_DENIED && trace->fault != CANDIDATE_READ_ROLLBACK_DENIED)
+    return SQLITE_OK;
+  if (action == SQLITE_READ && table && column && !strcmp(table, "p0_candidates") &&
+      !strcmp(column, "local_retention_state") && !sqlite3_get_autocommit(trace->owner))
+    return SQLITE_DENY;
+  if (trace->fault == CANDIDATE_READ_ROLLBACK_DENIED && action == SQLITE_TRANSACTION &&
+      table && !strcmp(table, "ROLLBACK"))
+    return SQLITE_DENY;
+  return SQLITE_OK;
+}
+
+static void check_candidate_read_counts(CandidateReadTrace *trace, const char *operation) {
+  printf("candidate_read operation=%s before_transaction=%u in_transaction=%u after_write=%u\n",
+         operation, trace->before_transaction, trace->in_transaction, trace->after_write);
+  fflush(stdout);
+  assert(trace->before_transaction == 1 && trace->in_transaction == 1 && trace->after_write == 1);
+  trace->before_transaction = trace->in_transaction = trace->after_write = 0;
+}
+
+static void test_candidate_state_read_once(void) {
+  const int64_t base = INT64_C(1793100000000000000);
+  char path[640], before_hash[65], after_hash[65];
+  sqlite3 *reader = NULL;
+  EdrBehaviorRecord record, other;
+  EdrEvidenceCacheStatus before, after;
+  assert(make_test_sqlite_path(path, sizeof(path)) == 0);
+  edr_local_evidence_cache_test_set_now_unix_ns(base);
+  edr_local_evidence_cache_test_set_retention_monotonic_ms(1000);
+  test_setenv("EDR_EVIDENCE_CONTEXT_WINDOW_S", "60");
+  assert(edr_local_evidence_cache_open(path, 8u, 24u) == 0);
+  CandidateReadTrace trace = {.owner = edr_local_evidence_cache_test_sqlite_connection()};
+  assert(trace.owner && sqlite3_open(path, &reader) == SQLITE_OK);
+  assert(sqlite3_trace_v2(trace.owner, SQLITE_TRACE_STMT, trace_candidate_read, &trace) == SQLITE_OK);
+  assert(sqlite3_set_authorizer(trace.owner, authorize_candidate_read, &trace) == SQLITE_OK);
+
+  init_window_replacement_candidate(&record, 0u, base);
+  edr_local_evidence_cache_record_behavior(&record);
+  check_candidate_read_counts(&trace, "new");
+  assert(compact_scalar(reader, "SELECT COUNT(*) FROM p0_candidates WHERE context_window_state='active'") == 1);
+  int64_t until = compact_scalar(reader, "SELECT context_post_until_ns FROM p0_candidates");
+  int64_t freeze = compact_scalar(reader, "SELECT context_window_protect_until_active_ms FROM p0_candidates");
+  assert(until == base + INT64_C(60000000000) && freeze > 0);
+
+  test_setenv("EDR_EVIDENCE_CONTEXT_WINDOW_S", "120");
+  edr_local_evidence_cache_test_set_now_unix_ns(base + INT64_C(1000000000));
+  edr_local_evidence_cache_record_behavior(&record);
+  check_candidate_read_counts(&trace, "same_source");
+  assert(compact_scalar(reader, "SELECT COUNT(*) FROM p0_candidates") == 1);
+  assert(compact_scalar(reader, "SELECT context_post_until_ns FROM p0_candidates") == until);
+  assert(compact_scalar(reader, "SELECT context_window_protect_until_active_ms FROM p0_candidates") == freeze);
+
+  init_floor_parent(&other, base);
+  EdrCommandFacts facts = {other.cmdline, other.parent_cmdline};
+  assert(edr_local_evidence_cache_record_alert_context(&other, &facts) == 0);
+  check_candidate_read_counts(&trace, "explicit_alert");
+  int64_t alert_freeze = compact_scalar(reader,
+      "SELECT MAX(alert_context_protect_until_active_ms) FROM p0_candidates");
+  assert(alert_freeze > 0);
+
+  init_window_replacement_candidate(&other, 1u, base);
+  other.process_start_key = other.process_creation_filetime_100ns = 0;
+  edr_local_evidence_cache_record_behavior(&other);
+  check_candidate_read_counts(&trace, "no_generation");
+  compact_exec(reader,
+      "BEGIN IMMEDIATE;"
+      "INSERT INTO context_retirement_progress(candidate_id,phase,reason) "
+      "SELECT candidate_id,2,0 FROM p0_candidates WHERE pid=97001;"
+      "UPDATE p0_candidates SET local_retention_state='retirement_eligible' WHERE pid=97001;"
+      "COMMIT;");
+  const char *owners = "SELECT * FROM p0_candidates ORDER BY candidate_id";
+  compact_startup_rowset_hash(reader, owners, before_hash);
+  edr_local_evidence_cache_get_status(&before);
+  edr_local_evidence_cache_record_behavior(&other);
+  edr_local_evidence_cache_get_status(&after);
+  assert(trace.before_transaction == 1 && trace.in_transaction == 1 && trace.after_write == 0);
+  assert(after.candidate_rejected == before.candidate_rejected + 1 &&
+         after.context_windows_used == before.context_windows_used && strstr(after.last_error, "already retiring"));
+  compact_startup_rowset_hash(reader, owners, after_hash);
+  assert(!strcmp(before_hash, after_hash));
+
+  static const struct { CandidateReadFault fault; const char *stage; int rc; } failures[] = {
+    {CANDIDATE_READ_PREPARE_DENIED, "prepare", SQLITE_AUTH},
+    {CANDIDATE_READ_BIND_TOO_BIG, "bind", SQLITE_TOOBIG},
+    {CANDIDATE_READ_STEP_INTERRUPTED, "step", SQLITE_INTERRUPT},
+    {CANDIDATE_READ_ROLLBACK_DENIED, "prepare", SQLITE_AUTH},
+  };
+  init_window_replacement_candidate(&other, 2u, base);
+  for (unsigned i = 0; i < sizeof(failures) / sizeof(failures[0]); ++i) {
+    int rollback_denied = failures[i].fault == CANDIDATE_READ_ROLLBACK_DENIED;
+    if (rollback_denied) {
+      /* Saturate the existing metric slots, then require a new key on rejection. */
+      int64_t minute = base / INT64_C(60000000000);
+      edr_local_evidence_cache_get_status(&before);
+      for (unsigned slot = before.metrics_minutes; slot < before.metrics_capacity; ++slot)
+        metric_test_record(minute - 180 + slot, "candidate-secondary-failure");
+      strcpy(other.endpoint_id, "candidate-rollback-owner");
+    }
+    trace.before_transaction = trace.in_transaction = trace.after_write = 0;
+    trace.original_length_limit = -1;
+    trace.fault = failures[i].fault;
+    edr_local_evidence_cache_get_status(&before);
+    edr_local_evidence_cache_record_behavior(i == 0 ? &record : &other);
+    trace.fault = CANDIDATE_READ_OK;
+    if (trace.original_length_limit >= 0)
+      (void)sqlite3_limit(trace.owner, SQLITE_LIMIT_LENGTH, trace.original_length_limit);
+    edr_local_evidence_cache_get_status(&after);
+    char failure[64];
+    snprintf(failure, sizeof(failure), "%s failed: sqlite=%d", failures[i].stage, failures[i].rc);
+    printf("candidate_read failure=%s autocommit=%d error=%s\n",
+           failure, sqlite3_get_autocommit(trace.owner), after.last_error);
+    fflush(stdout);
+    assert(strstr(after.last_error, failure));
+    assert((strstr(after.last_error, "rollback did not finish") != NULL) == rollback_denied);
+    assert(sqlite3_get_autocommit(trace.owner) != rollback_denied);
+    assert(trace.before_transaction == 1 && trace.after_write == 0);
+    if (rollback_denied) {
+      assert(before.metrics_minutes == before.metrics_capacity &&
+             after.metric_write_failures == before.metric_write_failures + 1 &&
+             after.metric_unrecorded == before.metric_unrecorded + 1);
+      puts("candidate_read metric_handoff_failed=1 primary_lookup_error_preserved=1");
+    }
+    assert(after.candidate_transaction_failures == before.candidate_transaction_failures + 1 &&
+           after.candidate_failure_reasons[EDR_EVIDENCE_FAILURE_STORAGE] ==
+               before.candidate_failure_reasons[EDR_EVIDENCE_FAILURE_STORAGE] + 1 &&
+           after.p0_candidates_written == before.p0_candidates_written &&
+           after.artifacts_written == before.artifacts_written &&
+           after.context_windows_used == before.context_windows_used);
+    compact_startup_rowset_hash(reader, owners, after_hash);
+    assert(!strcmp(before_hash, after_hash));
+  }
+  edr_local_evidence_cache_record_behavior(&other);
+  assert(!sqlite3_get_autocommit(trace.owner));
+  assert(compact_scalar(reader, "SELECT COUNT(*) FROM p0_candidates WHERE pid=97002") == 0);
+  assert(sqlite3_trace_v2(trace.owner, 0, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_set_authorizer(trace.owner, NULL, NULL) == SQLITE_OK);
+  edr_local_evidence_cache_close();
+  edr_local_evidence_cache_test_set_window_recovery_identity(1);
+  assert(edr_local_evidence_cache_open(path, 8u, 24u) == 0);
+  edr_local_evidence_cache_record_behavior(&other);
+  assert(compact_scalar(reader, "SELECT COUNT(*) FROM p0_candidates WHERE pid=97002 AND context_window_state='active'") == 1);
+  assert(compact_scalar(reader, "SELECT context_post_until_ns FROM p0_candidates WHERE pid=97000") == until);
+  assert(compact_scalar(reader, "SELECT context_window_protect_until_active_ms FROM p0_candidates WHERE pid=97000") == freeze);
+  assert(compact_scalar(reader, "SELECT MAX(alert_context_protect_until_active_ms) FROM p0_candidates") == alert_freeze);
+  printf("candidate_read retained_deadline=%lld window_freeze=%lld alert_freeze=%lld "
+         "retiring_refused=1 next_candidate_after_reopen=1\n",
+         (long long)until, (long long)freeze, (long long)alert_freeze);
+
+  assert(sqlite3_close(reader) == SQLITE_OK);
+  edr_local_evidence_cache_close();
+  cleanup_test_sqlite_path(path);
+  test_unsetenv("EDR_EVIDENCE_CONTEXT_WINDOW_S");
+  edr_local_evidence_cache_test_set_window_recovery_identity(-1);
+  edr_local_evidence_cache_test_set_retention_monotonic_ms(-1);
+  edr_local_evidence_cache_test_set_now_unix_ns(0);
+}
+
 static void test_window_recovery_failures_and_frozen_policy(void) {
   const int64_t base = INT64_C(1793100000000000000);
   for (unsigned mode = 0; mode < 5; ++mode) {
@@ -15694,6 +15901,17 @@ static void test_window_recovery_failures_and_frozen_policy(void) {
     assert(compact_scalar(db, query) == 1);
     assert(compact_scalar(db, "SELECT context_post_until_ns FROM p0_candidates") == until);
     assert(compact_scalar(db, "SELECT context_window_protect_until_active_ms FROM p0_candidates") == floor);
+    if (mode == 1u || mode == 3u) {
+      EdrEvidenceCacheStatus before, after;
+      edr_local_evidence_cache_get_status(&before);
+      edr_local_evidence_cache_record_behavior(&candidate);
+      edr_local_evidence_cache_get_status(&after);
+      assert(after.p0_candidates_written == before.p0_candidates_written + 1 &&
+             after.context_windows_used == before.context_windows_used);
+      assert(compact_scalar(db, query) == 1);
+      assert(compact_scalar(db, "SELECT context_post_until_ns FROM p0_candidates") == until);
+      assert(compact_scalar(db, "SELECT context_window_protect_until_active_ms FROM p0_candidates") == floor);
+    }
     context = candidate; context.type = EDR_EVENT_FILE_WRITE; context.net_dport = 0;
     context.net_dst[0] = '\0'; context.event_time_ns = base + INT64_C(3000000000);
     snprintf(context.event_id, sizeof(context.event_id), "recovery-post");
@@ -15969,6 +16187,9 @@ int main(int argc, char **argv) {
 #if defined(EDR_HAVE_SQLITE)
   if (argc == 2 && strcmp(argv[1], "--startup-page-size-contract") == 0) {
     test_cache_page_size_contract(1); return 0;
+  }
+  if (argc == 2 && !strcmp(argv[1], "--candidate-state-read-once")) {
+    test_candidate_state_read_once(); return 0;
   }
   if (argc == 2 && strcmp(argv[1], "--reclaim-nondefault-page-size") == 0) {
     assert(sqlite3_auto_extension((void (*)(void))test_nondefault_page_size) == SQLITE_OK);
@@ -16308,6 +16529,7 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("context", test_context_writer_transaction_reuse());
   RUN_CACHE_CASE("context", test_accounting_generation_reopen());
   RUN_CACHE_CASE("context", test_window_entry_order_and_recovery(1));
+  RUN_CACHE_CASE("context", test_candidate_state_read_once());
   RUN_CACHE_CASE("context", test_window_activation_gap(1));
   RUN_CACHE_CASE("context", test_window_recovery_failures_and_frozen_policy());
   RUN_CACHE_CASE("context", test_window_recovery_budget(1));

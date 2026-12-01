@@ -5767,6 +5767,18 @@ static int candidate_command_reference(const EdrBehaviorRecord *r, char key[80])
   return step == SQLITE_ROW || step == SQLITE_DONE ? 0 : -1;
 }
 
+enum { CANDIDATE_STATE_LOOKUP_REJECTED = -2 };
+
+static void record_candidate_write_failure(const EdrBehaviorRecord *r, int64_t ts, int result) {
+  char first_error[sizeof(s_status.last_error)];
+  if (result == CANDIDATE_STATE_LOOKUP_REJECTED)
+    memcpy(first_error, s_status.last_error, sizeof(first_error));
+  record_persistence_failure(r, ts, 1, s_persistence_failure);
+  /* Recording a new metric slot can fail separately after this lookup. */
+  if (result == CANDIDATE_STATE_LOOKUP_REJECTED)
+    memcpy(s_status.last_error, first_error, sizeof(first_error));
+}
+
 static int sqlite_record_candidate(const EdrBehaviorRecord *r, const char *candidate_id,
                                    uint32_t pre_count, int64_t post_until_ns, int activation_gap,
                                    RetainedAlertParentContext *alert_parent) {
@@ -5796,25 +5808,49 @@ static int sqlite_record_candidate(const EdrBehaviorRecord *r, const char *candi
   if (exec_sql("BEGIN IMMEDIATE;") != 0) {
     return -1;
   }
-  int candidate_existing = sqlite_candidate_exists(candidate_id);
-  ContextWindowPlan window_plan = {0};
   sqlite3_stmt *prior = NULL;
-  if (candidate_existing < 0 || sqlite3_prepare_v2(s_db,
+  const char *prior_stage = "prepare";
+  int prior_rc = sqlite3_prepare_v2(s_db,
       "SELECT context_post_until_ns,local_retention_state FROM p0_candidates WHERE candidate_id=?;",
-      -1, &prior, NULL) != SQLITE_OK) { sqlite_rollback_silent(); return -1; }
-  bind_text(prior, 1, candidate_id);
-  int prior_rc = sqlite3_step(prior);
-  if (prior_rc == SQLITE_ROW) {
-    const char *state = (const char *)sqlite3_column_text(prior, 1);
-    if (!state || strcmp(state, "retained")) {
-      sqlite3_finalize(prior); sqlite_rollback_silent();
-      set_error("candidate already retiring; replay cannot reactivate context"); return -1;
-    }
-    post_until_ns = sqlite3_column_int64(prior, 0);
-  } else if (prior_rc != SQLITE_DONE) {
-    sqlite3_finalize(prior); sqlite_rollback_silent(); return -1;
+      -1, &prior, NULL);
+  if (prior_rc == SQLITE_OK) {
+    prior_stage = "bind";
+    prior_rc = sqlite3_bind_text(prior, 1, candidate_id, -1, SQLITE_TRANSIENT);
   }
+  if (prior_rc == SQLITE_OK) {
+    prior_stage = "step";
+    prior_rc = sqlite3_step(prior);
+  }
+  const int candidate_existing = prior_rc == SQLITE_ROW;
+  int prior_retained = 0;
+  if (candidate_existing) {
+    const char *state = (const char *)sqlite3_column_text(prior, 1);
+    prior_retained = state && !strcmp(state, "retained");
+  }
+  if (!prior_retained && prior_rc != SQLITE_DONE) {
+    if (candidate_existing) {
+      set_error("candidate already retiring; replay cannot reactivate context");
+    } else {
+      char error[sizeof(s_status.last_error)];
+      snprintf(error, sizeof(error), "candidate state lookup %s failed: sqlite=%d (%s)",
+               prior_stage, prior_rc, sqlite3_errstr(prior_rc));
+      set_error(error);
+      if ((prior_rc & 0xff) == SQLITE_NOMEM) s_persistence_failure = EDR_EVIDENCE_FAILURE_RESOURCE;
+    }
+    sqlite3_finalize(prior);
+    sqlite_rollback_silent();
+    if (!sqlite3_get_autocommit(s_db)) {
+      s_persistence_failure = EDR_EVIDENCE_FAILURE_STORAGE;
+      sqlite_maintenance_park(MAINTENANCE_BACKOFF);
+      size_t used = strlen(s_status.last_error);
+      snprintf(s_status.last_error + used, sizeof(s_status.last_error) - used,
+               "; rollback did not finish");
+    }
+    return CANDIDATE_STATE_LOOKUP_REJECTED;
+  }
+  if (candidate_existing) post_until_ns = sqlite3_column_int64(prior, 0);
   sqlite3_finalize(prior);
+  ContextWindowPlan window_plan = {0};
   if (sqlite_retention_clock_stage() != 0) {
     sqlite_rollback_silent();
     return -1;
@@ -8401,6 +8437,10 @@ void edr_local_evidence_cache_close(void) {
 }
 
 #if defined(EDR_HAVE_SQLITE) && defined(EDR_LOCAL_EVIDENCE_CACHE_TESTING)
+sqlite3 *edr_local_evidence_cache_test_sqlite_connection(void) {
+  return s_db;
+}
+
 void edr_local_evidence_cache_test_set_window_recovery_identity(int matches) {
   evidence_cache_lock(); s_test_window_recovery_identity = matches; evidence_cache_unlock();
 }
@@ -9577,8 +9617,9 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
       goto done;
     }
     s_persistence_failure = EDR_EVIDENCE_FAILURE_STORAGE;
-    if (sqlite_record_candidate(r, candidate_id, pre_count, post_until_ns, activation_gap, NULL) != 0) {
-      record_persistence_failure(r, ts, 1, s_persistence_failure);
+    int candidate_result = sqlite_record_candidate(r, candidate_id, pre_count, post_until_ns, activation_gap, NULL);
+    if (candidate_result != 0) {
+      record_candidate_write_failure(r, ts, candidate_result);
       s_status.candidate_rejected++;
       s_status.candidate_transaction_failures++;
       s_status.records_dropped++;
@@ -9752,6 +9793,7 @@ int edr_local_evidence_cache_record_alert_context(const EdrBehaviorRecord *r,
   int64_t ts = record_time_ns(r);
   char candidate[160]; candidate_id_for(r, candidate, sizeof(candidate));
   s_status.candidate_requests++;
+  int candidate_result = -1;
   int exists = s_db ? sqlite_candidate_exists(candidate) : -1;
   s_persistence_failure = !s_db ? EDR_EVIDENCE_FAILURE_NO_DATABASE : EDR_EVIDENCE_FAILURE_STORAGE;
   if (!s_db || exists < 0) goto rejected;
@@ -9765,8 +9807,8 @@ int edr_local_evidence_cache_record_alert_context(const EdrBehaviorRecord *r,
   int activation_gap = 0;
   int64_t post_until_ns = context_window_until(ts);
   uint32_t pre_count = context_before_count(r, ts, post_until_ns, &activation_gap);
-  if (sqlite_record_candidate(r, candidate, pre_count,
-        post_until_ns, activation_gap, context) != 0) {
+  candidate_result = sqlite_record_candidate(r, candidate, pre_count, post_until_ns, activation_gap, context);
+  if (candidate_result != 0) {
     s_status.candidate_transaction_failures++; goto rejected;
   }
   command_failed |= context->command_dependency_missing;
@@ -9779,7 +9821,7 @@ int edr_local_evidence_cache_record_alert_context(const EdrBehaviorRecord *r,
   result = command_failed ? 1 : 0;
   goto finished;
 rejected:
-  record_persistence_failure(r, ts, 1, s_persistence_failure);
+  record_candidate_write_failure(r, ts, candidate_result);
   s_status.candidate_rejected++;
   s_status.records_dropped++;
 finished:
