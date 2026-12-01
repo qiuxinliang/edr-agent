@@ -7705,6 +7705,7 @@ int edr_local_evidence_cache_pmfe_apply_scope(EdrBehaviorRecord *r) {
 }
 
 int edr_local_evidence_cache_pmfe_result_pending(const EdrBehaviorRecord *r) {
+  if (!r || r->type != EDR_EVENT_PMFE_SCAN_RESULT) return 0;
   int rc=0; evidence_cache_lock();
 #if defined(EDR_HAVE_SQLITE)
   char key[80],state[32]; cJSON *root=pmfe_result_root_locked(r,key,state);

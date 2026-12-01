@@ -11071,12 +11071,27 @@ static void test_pmfe_durable_followup_binding_and_receipt_lifecycle(void) {
   strcpy(result->tenant_id,"foreign-tenant"); assert(!edr_local_evidence_cache_pmfe_result_pending(result));
   strcpy(result->tenant_id,original->tenant_id);
   assert(edr_local_evidence_cache_pmfe_result_pending(result));
+
+  /* Keep unrelated events off the cache mutex, even with an active PMFE association. */
+  EdrEvidenceCacheStatus health;
+  edr_local_evidence_cache_test_reset_mutex_timing();
+  result->type = EDR_EVENT_NET_CONNECT;
+  assert(!edr_local_evidence_cache_pmfe_result_pending(result));
+  result->type = EDR_EVENT_PROCESS_CREATE;
+  assert(!edr_local_evidence_cache_pmfe_result_pending(result));
+  assert(!edr_local_evidence_cache_pmfe_result_pending(NULL));
+  result->type = EDR_EVENT_PMFE_SCAN_RESULT;
+  edr_local_evidence_cache_get_status(&health);
+  fprintf(stderr, "pmfe_result_pending_non_pmfe_lock_samples=%llu\n",
+          (unsigned long long)health.mutex_lock_samples);
+  assert(health.mutex_lock_samples == 0u);
+
   edr_local_evidence_cache_test_fail_next_commits(1u);
   assert(edr_local_evidence_cache_pmfe_bind_result(result,frame,n)<0);
   assert(!edr_egress_frame_validate(frame,n,reason,sizeof(reason)));
   assert(edr_local_evidence_cache_pmfe_bind_result(result,frame,n)==0);
   assert(edr_egress_frame_validate(frame,n,reason,sizeof(reason)));
-  EdrEvidenceCacheStatus health; edr_local_evidence_cache_get_status(&health);
+  edr_local_evidence_cache_get_status(&health);
   assert(health.pmfe_active==1u && health.pmfe_result_bound==1u && health.pmfe_running==0u);
   result->event_time_ns++;
   size_t changed_n=edr_behavior_record_encode_protobuf(result,changed,EDR_EGRESS_FRAME_MAX); assert(changed_n);
