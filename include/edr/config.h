@@ -147,6 +147,7 @@ typedef struct EdrConfig {
     bool ransomware_vss;
     bool ransomware_spread;
     bool ransomware_honey;
+    bool ransomware_managed_bait;
     bool ransomware_forensic;
   } policy_v2;
 

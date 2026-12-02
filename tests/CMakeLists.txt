@@ -164,6 +164,15 @@ target_include_directories(test_forensic_path_lifecycle PRIVATE ${CMAKE_SOURCE_D
 edr_apply_test_warnings(test_forensic_path_lifecycle)
 add_test(NAME forensic_path_lifecycle COMMAND test_forensic_path_lifecycle)
 
+add_executable(test_managed_ransom_bait
+  ${CMAKE_CURRENT_SOURCE_DIR}/test_managed_ransom_bait.c
+  ${CMAKE_SOURCE_DIR}/src/detection/managed_ransom_bait.c
+  ${CMAKE_SOURCE_DIR}/src/forensic/forensic_path.c
+  ${CMAKE_SOURCE_DIR}/src/command/sha256.c)
+target_include_directories(test_managed_ransom_bait PRIVATE ${CMAKE_SOURCE_DIR}/include)
+edr_apply_test_warnings(test_managed_ransom_bait)
+add_test(NAME managed_ransom_bait COMMAND test_managed_ransom_bait)
+
 add_executable(test_response_forensic_paths
   ${CMAKE_CURRENT_SOURCE_DIR}/test_response_forensic_paths.c
   ${CMAKE_SOURCE_DIR}/src/response/response_utils.c

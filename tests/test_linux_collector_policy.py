@@ -26,6 +26,7 @@ class Receiver(http.server.BaseHTTPRequestHandler):
     calls = []
     receipts = []
     health = []
+    bait = []
 
     def log_message(self, *_):
         pass
@@ -49,6 +50,8 @@ class Receiver(http.server.BaseHTTPRequestHandler):
             text += "\n[linux_collectors]\n"
             for bit, source in enumerate(SOURCES):
                 text += f"{source}_enabled = {str(bool(mode & (1 << bit))).lower()}\n"
+        if index in (2, 3):
+            text += "\n[policy_v2]\nransomware_managed_bait = true\n"
         body = text.encode()
         digest = hashlib.sha256(body).hexdigest()
         self.calls.append(digest)
@@ -74,6 +77,7 @@ class Receiver(http.server.BaseHTTPRequestHandler):
             self.receipts.append(data)
         elif self.path == "/api/v1/ingest/engine-health":
             self.health.append(data["engine_health"]["sensor_health"]["linux_collectors"])
+            self.bait.append(data["engine_health"]["managed_ransom_bait"])
         else:
             raise AssertionError(self.path)
         self.reply(b'{"data":{"accepted":true}}')
@@ -109,6 +113,7 @@ def main():
                        EDR_REMOTE_CONFIG_URL=f"{base}/agent/runtime-policy.toml", EDR_REMOTE_CONFIG_POLL_S="60",
                        EDR_AGENT_CONFIG_SIGNATURE_REQUIRED="0", EDR_LINUX_AUDITD="0", EDR_LINUX_EBPF_TRACE_PIPE="1",
                        EDR_INOTIFY_PATHS=str(root / "watch"), EDR_LINUX_AUDITD_LOG=str(root / "audit.log"),
+                       EDR_MANAGED_RANSOM_BAIT_PATH=str(root / "independent-test-document.txt"),
                        EDR_LINUX_EBPF_TRACE_PIPE_PATH=str(root / "probe.fifo"))
             try:
                 subprocess.run([args.client, base, str(root / "ca.pem"), str(root / "client.pem"),
@@ -121,9 +126,16 @@ def main():
         assert len(Receiver.calls) == len(OVERRIDES)
         assert len(Receiver.receipts) == len(OVERRIDES)
         assert len(Receiver.health) == len(OVERRIDES)
+        assert len(Receiver.bait) == len(OVERRIDES)
         for index, (receipt, payload) in enumerate(zip(Receiver.receipts, Receiver.health)):
             digest = Receiver.calls[index if index != 4 else 3]
             assert payload["policy_hash"] == digest
+            bait = Receiver.bait[index]
+            assert bait["policy_hash"] == digest
+            assert bait["status"] == {2: "monitoring", 3: "modified", 4: "modified"}.get(index, "disabled"), bait
+            assert (bait["last_trigger_unix_ms"] > 0) == (index in (3, 4))
+            if index == 4:
+                assert bait["last_trigger_unix_ms"] == Receiver.bait[3]["last_trigger_unix_ms"]
             if index == 4:
                 assert receipt["apply_status"] == "failed"
                 assert receipt["reject_reason"] == "config_validation_failed" and not receipt["verified"]

@@ -79,6 +79,7 @@ int main(int argc, char **argv) {
     EdrConfig persisted;
     assert(edr_config_load(agent->config_path, &persisted) == EDR_OK);
     assert(edr_config_linux_collector_mask(&persisted) == (i == 8u ? 7 : expected[i]));
+    assert(persisted.policy_v2.ransomware_managed_bait == (i >= 2u && i <= 4u));
     if (i == 7u) {
       assert(persisted.linux_collectors.inotify == -1 && persisted.linux_collectors.auditd == -1 &&
              persisted.linux_collectors.ebpf == -1);
@@ -103,6 +104,10 @@ int main(int argc, char **argv) {
     if ((previous & expected[i]) & EDR_LINUX_COLLECT_EBPF) assert(health.ebpf_session_events > prior.ebpf_session_events);
     if (i == 8u) assert(health.auditd_enabled && !health.auditd_running && health.auditd_last_error[0] &&
                         health.ebpf_enabled && !health.ebpf_running && health.ebpf_last_error[0]);
+    if (i == 3u) {
+      FILE *bait = fopen(getenv("EDR_MANAGED_RANSOM_BAIT_PATH"), "wb");
+      assert(bait && fputs("harmless test file change\n", bait) >= 0 && fclose(bait) == 0);
+    }
     edr_agent_poll_engine_health(agent, &last_health, 1);
     prior = health;
     previous = expected[i];

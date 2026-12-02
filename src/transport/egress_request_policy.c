@@ -77,7 +77,8 @@ int edr_egress_upload_preflight(const char *command_id, const char *upload_id,
 
 typedef enum { H_NUMBER, H_BOOL, H_TOKEN, H_STATUS, H_REASON, H_PROFILE,
   H_PROTOCOL, H_UINT, H_UPDATE_PROTOCOL, H_UPDATE_SOURCE, H_UPDATE_VERSION,
-  H_SHA256, H_UPDATE_ERROR, H_INSTALLER_REASON, H_ACCOUNTING_SCOPE, H_LINUX_WRITER_STATE, H_LINUX_WRITER_CAUSE } HealthType;
+  H_SHA256, H_UPDATE_ERROR, H_INSTALLER_REASON, H_ACCOUNTING_SCOPE, H_LINUX_WRITER_STATE, H_LINUX_WRITER_CAUSE,
+  H_MANAGED_BAIT_STATUS, H_MANAGED_BAIT_MUTATION } HealthType;
 typedef struct { const char *path; HealthType type; } HealthField;
 #define N(p) {"engine_health." p, H_NUMBER}
 #define B(p) {"engine_health." p, H_BOOL}
@@ -89,6 +90,11 @@ typedef struct { const char *path; HealthType type; } HealthField;
  * deliberately absent. Diagnostic detail remains in the existing local owner. */
 static const HealthField health_fields[] = {
   N("reported_at_unix_ms"),
+  {"engine_health.managed_ransom_bait.status", H_MANAGED_BAIT_STATUS},
+  {"engine_health.managed_ransom_bait.policy_hash", H_SHA256},
+  {"engine_health.managed_ransom_bait.bait_id", H_SHA256},
+  {"engine_health.managed_ransom_bait.last_mutation", H_MANAGED_BAIT_MUTATION},
+  N("managed_ransom_bait.checked_at_unix_ms"), N("managed_ransom_bait.last_trigger_unix_ms"),
   B("evidence_cache.pressure_active"),
   B("config_recovery.active"), B("config_recovery.safe_mode"),
   B("config_recovery.last_good_used"), B("config_recovery.auto_repaired"),
@@ -492,6 +498,16 @@ static int valid_value(const cJSON *v, HealthType type) {
     "connecting_h2", "h2_failed", "h2_unavailable", "h2_unavailable_no_http1_fallback", "ok"};
   if (type == H_LINUX_WRITER_STATE) return edr_linux_writer_state(cJSON_GetStringValue(v));
   if (type == H_LINUX_WRITER_CAUSE) return edr_linux_writer_health_cause(cJSON_GetStringValue(v));
+  if (type == H_MANAGED_BAIT_STATUS) {
+    static const char *const bait_statuses[] = {"disabled", "policy_pending", "not_configured",
+      "invalid_location", "state_unavailable", "check_unavailable", "location_conflict",
+      "create_failed", "monitoring", "modified", "missing"};
+    return cJSON_IsString(v) && v->valuestring && listed(v->valuestring, bait_statuses, sizeof(bait_statuses) / sizeof(bait_statuses[0]));
+  }
+  if (type == H_MANAGED_BAIT_MUTATION) {
+    static const char *const bait_mutations[] = {"", "modified", "missing"};
+    return cJSON_IsString(v) && v->valuestring && listed(v->valuestring, bait_mutations, sizeof(bait_mutations) / sizeof(bait_mutations[0]));
+  }
   if (type == H_PROFILE) return cJSON_IsString(v) && v->valuestring &&
       (!strcmp(v->valuestring, "basic") || !strcmp(v->valuestring, "diagnostic"));
   if (type == H_BOOL) return cJSON_IsBool(v);
