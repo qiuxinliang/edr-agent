@@ -1046,6 +1046,7 @@ add_executable(generate_agent_update_manifest
   ${CMAKE_SOURCE_DIR}/third_party/cjson/cJSON.c)
 target_include_directories(generate_agent_update_manifest PRIVATE
   ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party/cjson)
+target_link_libraries(generate_agent_update_manifest PRIVATE edr_egress_policy)
 if(NOT WIN32)
   target_compile_definitions(generate_agent_update_manifest PRIVATE EDR_OS_POSIX=1)
 endif()

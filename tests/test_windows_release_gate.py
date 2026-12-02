@@ -78,8 +78,13 @@ RUNTIME_EXPECTED = {
     "runtime_rule_cold_start_schedule",
 }
 NON_WINDOWS_RUNTIME_EXPECTED = {"ave_parent_integrity_mutex"}
-EXPECTED = WINDOWS_EXPECTED | RUNTIME_EXPECTED | (
-    NON_WINDOWS_RUNTIME_EXPECTED if os.name != "nt" else set())
+LINUX_RUNTIME_EXPECTED = {"linux_syscall_evidence"}
+HOST_RUNTIME_EXPECTED = RUNTIME_EXPECTED.copy()
+if os.name != "nt":
+    HOST_RUNTIME_EXPECTED.update(NON_WINDOWS_RUNTIME_EXPECTED)
+if sys.platform.startswith("linux"):
+    HOST_RUNTIME_EXPECTED.update(LINUX_RUNTIME_EXPECTED)
+EXPECTED = WINDOWS_EXPECTED | HOST_RUNTIME_EXPECTED
 PREVIOUSLY_UNBUILT = {
     "test_process_generation_windows", "test_response_file_security",
     "test_response_forensic_paths",
@@ -460,14 +465,9 @@ class WindowsReleaseGateTests(unittest.TestCase):
         runtime_pairs = re.findall(r'^\s*edr_agent_runtime_gate\((\w+) (\w+)\)$',
                                    RUNTIME_GATE.read_text(encoding="utf-8"), re.MULTILINE)
         self.assertEqual({name for name, _ in runtime_pairs},
-                         RUNTIME_EXPECTED | NON_WINDOWS_RUNTIME_EXPECTED)
-        # The declarations include a real NOT WIN32 owner. Keep its mutex
-        # coverage on host fixtures without selecting a nonexistent Windows
-        # test/target in native release gates.
-        if os.name == "nt":
-            runtime_pairs = [(name, target) for name, target in runtime_pairs
-                             if name not in NON_WINDOWS_RUNTIME_EXPECTED]
-        pairs += runtime_pairs
+                         RUNTIME_EXPECTED | NON_WINDOWS_RUNTIME_EXPECTED | LINUX_RUNTIME_EXPECTED)
+        # Model the host's registered tests after checking the full declaration list.
+        pairs.extend((name, target) for name, target in runtime_pairs if name in HOST_RUNTIME_EXPECTED)
         source = Path(directory)
         (source / "main.c").write_text("int main(void) { return 0; }\n", encoding="utf-8")
         if failing_executable:
