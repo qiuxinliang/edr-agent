@@ -11,8 +11,27 @@ if len(sys.argv) != 3:
 template_base = Path(__file__).resolve().parent
 root = Path(sys.argv[1]).resolve()
 output = Path(sys.argv[2]).resolve()
+# This temporary mapping is reviewed only for the fixed 755 source. A matching
+# call count is not a source closure: reject any other edit, including outside
+# the instrumented bodies, before creating output. LF/CRLF are the sole allowed
+# representation difference; all inverse proofs below still use the raw bytes.
+reviewed_source_commit = '141e9d53b3673a730cc8fd7b579b762639f8d42b'
+reviewed_sources = {
+ 'src/preprocess/preprocess_pipeline.c':'f986bd07585e320d8bcdc601073e8c40d39dc50d32b78d33e2f5fb0b7565ae26',
+ 'src/storage/local_evidence_cache.c':'e537355933c668736cf47c5e70aeb08efe1d506035716fbf74d1e469d0a85b7e'}
 source = root/'src/preprocess/preprocess_pipeline.c'
+cache_source = root/'src/storage/local_evidence_cache.c'
 raw = source.read_bytes()
+cache_raw = cache_source.read_bytes()
+for relative, content in zip(reviewed_sources, (raw, cache_raw)):
+ normalized = content.replace(b'\r\n', b'\n')
+ assert b'\r' not in normalized, 'unsupported bare CR: '+relative
+ assert b'\r\n' not in content or content.count(b'\n') == content.count(b'\r\n'), 'unsupported mixed line endings: '+relative
+ observed = hashlib.sha256(normalized).hexdigest()
+ if observed != reviewed_sources[relative]:
+  raise SystemExit('unreviewed service diagnostic source: '+relative+
+                   '; expected LF SHA256 '+reviewed_sources[relative]+'; observed '+observed+
+                   '; review the complete source and call inventory before changing this gate')
 s = raw.decode('utf-8')
 source_newline = '\r\n' if '\r\n' in s else '\n'
 assert '\r' not in s.replace('\r\n', ''), 'unsupported bare carriage return in source'
@@ -162,8 +181,6 @@ manifest = {
                     'non-Windows generated code does not publish Windows callsite frontiers']}
 # The second owner is generated independently. Only this public void body is
 # renamed; the original ABI wrapper restores every return/goto through one scope.
-cache_source = root/'src/storage/local_evidence_cache.c'
-cache_raw = cache_source.read_bytes()
 cache_text = cache_raw.decode('utf-8')
 assert '\r' not in cache_text.replace('\r\n', ''), 'unsupported cache bare CR'
 assert not ('\r\n' in cache_text and cache_text.count('\n') != cache_text.count('\r\n')), 'unsupported mixed cache line endings'
@@ -203,14 +220,99 @@ for name, (kind, semantic) in cache_mapping.items():
                         'kind':kind, 'semantic':semantic, 'owner':'edr_local_evidence_cache_record_behavior',
                         'line':cache_text.count('\n', 0, m.start())+1})
 cache_changes.sort(key=lambda c:c['start'])
-assert len(cache_changes) == 44, 'review the fixed direct-call cache inventory'
+# Explicit semantic IDs, NOT 81 + physical offset. The 9169292 inventory had
+# 44 expressions. 755 moves 84 after 98, extends 86/102's arguments, replaces
+# direct 103 by an envelope-only helper, and removes 106. Never recycle holes.
+cache_direct_review = [
+ (81, 'evidence_cache_lock()'),
+ (82, 'evidence_should_store_record(r)'),
+ (83, 'evidence_is_low_value_file_noise(r)'),
+ (85, 'context_window_matches(r, ts, context_candidate_ids, EDR_EVIDENCE_CONTEXT_WINDOWS)'),
+ (86, 'context_before_count(r, ts, post_until_ns, &activation_gap)'),
+ (87, 'record_metric_drop(r, ts, EDR_EVIDENCE_POLICY_FILTERED)'),
+ (88, 'evidence_cache_pressure_active()'),
+ (89, 'record_metric_drop(r, ts, EDR_EVIDENCE_PRESSURE_SKIPPED)'),
+ (90, 'ordinary_aggregate_should_coalesce(r, ts)'),
+ (91, 'record_metric_drop(r, ts, EDR_EVIDENCE_COALESCED)'),
+ (92, 'context_ring_capture(r)'),
+ (93, 'record_metric_drop(r, ts, EDR_EVIDENCE_HOT_RING_ONLY)'),
+ (94, 'record_persistence_failure(r, ts, 1, EDR_EVIDENCE_FAILURE_NO_DATABASE)'),
+ (95, 'context_ring_capture(r)'),
+ (96, 'sqlite_candidate_exists(candidate_id)'),
+ (97, 'record_persistence_failure(r, ts, 1, s_persistence_failure)'),
+ (98, 'context_ring_capture(r)'),
+ (84, 'candidate_dedupe_reuse(r, ts, candidate_id, sizeof(candidate_id))'),
+ (99, 'sqlite_size_budget_allow_mode(!candidate_existing)'),
+ (100, 'record_persistence_failure(r, ts, 1, EDR_EVIDENCE_FAILURE_CAPACITY)'),
+ (101, 'context_ring_capture(r)'),
+ (102, 'sqlite_record_candidate(r, candidate_id, pre_count, post_until_ns, activation_gap, NULL)'),
+ (104, 'context_ring_capture(r)'),
+ (105, 'promote_context_before_window(r, ts)'),
+ (107, 'candidate_dedupe_admit(r, ts, candidate_id)'),
+ (108, 'context_ring_capture(r)'),
+ (109, 'ring_record(r)'),
+ (110, 'sqlite_record_budgeted_context_artifacts( r, context_candidate_ids, context_candidate_count, ts, context_write_class, &context_artifacts_written)'),
+ (111, 'record_persistence_failure(r, ts, 0, s_persistence_failure)'),
+ (112, 'context_ring_capture(r)'),
+ (113, 'ring_record(r)'),
+ (114, 'sqlite_record_budgeted_context_artifacts( r, context_candidate_ids, context_candidate_count, ts, context_write_class, &context_artifacts_written)'),
+ (115, 'record_persistence_failure(r, ts, 0, s_persistence_failure)'),
+ (116, 'record_persistence_failure(r, ts, 0, EDR_EVIDENCE_FAILURE_NO_DATABASE)'),
+ (117, 'context_ring_capture(r)'),
+ (118, 'ring_record(r)'),
+ (119, 'record_persistence_failure(r, ts, 1, EDR_EVIDENCE_FAILURE_NO_DATABASE)'),
+ (120, 'context_ring_capture(r)'),
+ (121, 'record_persistence_failure(r, ts, 0, EDR_EVIDENCE_FAILURE_NO_DATABASE)'),
+ (122, 'context_ring_capture(r)'),
+ (123, 'ring_record(r)'),
+ (124, 'evidence_cache_unlock()')]
+retired_cache_calls = {
+ 103:'record_persistence_failure(r, ts, 1, s_persistence_failure)',
+ 106:'mark_context_window(r, post_until_ns, candidate_id)'}
+# These are real direct expressions too. They deliberately inherit envelope80,
+# not a recycled old ID or an invented measurement. Keep every occurrence, in
+# source order, including new owner filtering and the failure-preserving helper.
+cache_envelope_review = [
+ 'record_time_ns(r)',
+ 'candidate_id_for(r, candidate_id, sizeof(candidate_id))',
+ 'candidate_id_for(r, candidate_id, sizeof(candidate_id))',
+ 'context_exclude_trigger_owner( context_candidate_ids, context_candidate_count, candidate_id)',
+ 'evidence_context_write_class(r)',
+ 'context_window_until(ts)',
+ 'engine_from_context(r->detection_context)',
+ 'copy_s(s_status.last_engine, sizeof(s_status.last_engine), eng)',
+ 'context_exclude_trigger_owner( context_candidate_ids, context_candidate_count, candidate_id)',
+ 'record_candidate_write_failure(r, ts, candidate_result)',
+ 'edr_validation_trace_event(r, "local_retention", "candidate_committed")',
+ 'edr_validation_trace_event(r, "local_retention", "context_committed")',
+ 'edr_validation_trace_event(r, "local_retention", "context_committed")']
+normalize_call = lambda text: re.sub(r'\s+', ' ', text)
+assert len(cache_changes) == len(cache_direct_review) == 42, 'review the fixed direct-call cache inventory'
+assert [normalize_call(c['old']) for c in cache_changes] == [text for _,text in cache_direct_review], 'cache direct expression/order changed'
+assert sorted(site for site,_ in cache_direct_review) == [site for site in range(81,125) if site not in retired_cache_calls]
 assert all(a['end'] <= c['start'] for a,c in zip(cache_changes, cache_changes[1:]))
-for index,c in enumerate(cache_changes):
- site = 81 + index
- assert site < 128, 'fixed namespace exhausted; stop instead of growing it'
+for index,(c,(site,_)) in enumerate(zip(cache_changes, cache_direct_review)):
+ assert site < 125, 'fixed direct namespace exhausted; stop instead of growing it'
  c.update(callsite_id=site, stage=8, previous=f'cache_previous[{index}]')
  c['new'] = f"SERVICE_CACHE_{c['kind']}({site}u, {c['previous']}, {c['old']})"
-cache_declaration = '\n  uint64_t cache_previous[44];'
+# Exhaustive expression closure, independent of the eligible-name selector:
+# control keywords/preprocessor defined/sizeof are not runtime function calls.
+cache_direct_coverage = []
+wrapped_by_offset = {c['start']:c for c in cache_changes}
+for match in re.finditer(r'\b([A-Za-z_]\w*)\s*\(', cache_masked):
+ if not cache_open < match.start() < cache_end: continue
+ if match[1] in {'if','else','for','while','switch','return','sizeof','defined','_Alignof'}: continue
+ depth, end = 1, match.end()
+ while depth:
+  depth += (cache_masked[end] == '(') - (cache_masked[end] == ')');end += 1
+ wrapped = wrapped_by_offset.get(match.start())
+ cache_direct_coverage.append({'start':match.start(), 'end':end,
+     'old':cache_text[match.start():end], 'line':cache_text.count('\n',0,match.start())+1,
+     'callsite_id':wrapped['callsite_id'] if wrapped else 80, 'transformed':wrapped is not None})
+assert len(cache_direct_coverage) == 55, 'review every direct runtime cache expression'
+assert [c['start'] for c in cache_direct_coverage if c['transformed']] == [c['start'] for c in cache_changes]
+assert [normalize_call(c['old']) for c in cache_direct_coverage if not c['transformed']] == cache_envelope_review, 'unreviewed envelope-only cache call'
+cache_declaration = '\n  uint64_t cache_previous[42];'
 cache_bridge = '''/* Test-only cross-TU bridge: the pipeline owns the sole frontier state. */
 extern uint64_t preprocess_substage_enter(unsigned substage, unsigned callsite);
 extern void preprocess_substage_leave(uint64_t previous);
@@ -269,6 +371,8 @@ transaction_end = transaction_owner['end']
 owner_begin = cache_text.index('  sqlite3_stmt *owner = NULL;', transaction_open, transaction_end)
 fact_begin = cache_text.index('  if (prepared->fact_insert) {', owner_begin, transaction_end)
 writer_begin = cache_text.index('  EdrContextWriter writer;', fact_begin, transaction_end)
+owner_failure_begin = cache_text.index('\nowner_prepare_failed:', writer_begin, transaction_end)
+assert cache_text[owner_failure_begin:transaction_end].count('sqlite3_finalize(owner)') == 1
 transaction_changes = []
 transaction_names = {
  'exec_sql':('INT',128,'begin_immediate'),
@@ -287,9 +391,13 @@ for name,(kind,site,semantic) in transaction_names.items():
   while depth:
    depth += (cache_masked[end] == '(') - (cache_masked[end] == ')');end += 1
   if site is None:
-   assert owner_begin <= match.start() < writer_begin
-   actual_site = 129 if match.start() < fact_begin else 130
-   actual_semantic = 'retained_owner_sql' if actual_site == 129 else 'fact_sql'
+   if owner_failure_begin <= match.start() < transaction_end:
+    assert name == 'sqlite3_finalize' and cache_text[match.start():end] == 'sqlite3_finalize(owner)', 'unreviewed owner failure-tail SQL expression'
+    actual_site, actual_semantic = 129, 'retained_owner_sql'
+   else:
+    assert owner_begin <= match.start() < writer_begin
+    actual_site = 129 if match.start() < fact_begin else 130
+    actual_semantic = 'retained_owner_sql' if actual_site == 129 else 'fact_sql'
   else:
    actual_site, actual_semantic = site, semantic
   old = cache_text[match.start():end]
@@ -412,9 +520,19 @@ namespace = {'phase_bins':13, 'callsite_bins':138, 'unknown':0,
              'pipeline_range':[1,79], 'cache_envelope':80, 'cache_direct_range':[81,124],
              'cache_nested_range':[125,127], 'cache_transaction_range':[128,134],
              'cache_wal_envelope':135, 'cache_wal_range':[136,137], 'max_assigned_id':137, 'unassigned_range':[],
+             'retired_ids':sorted(retired_cache_calls),
              'single_frontier_owner':'generated pipeline registered preprocess worker',
              'sampling_version':4}
 manifest['namespace'] = namespace
+source_review = {'source_commit':reviewed_source_commit,
+                 'normalization':'CRLF to LF only; raw-byte inverse/hash remains authoritative for each invocation',
+                 'lf_sha256':reviewed_sources}
+manifest['source_inventory_review'] = source_review
+historical_cache_review = dict(cache_direct_review)
+historical_cache_review.update(retired_cache_calls)
+historical_cache_review[86] = 'context_before_count(r, ts)'
+historical_cache_review[102] = 'sqlite_record_candidate(r, candidate_id, pre_count, post_until_ns, NULL)'
+assert sorted(historical_cache_review) == list(range(81,125))
 cache_manifest = {
  'schema':'edr.test.service-cache-source.v2', 'source':str(cache_source), 'output':str(cache_target),
  'source_sha256':hashlib.sha256(cache_raw).hexdigest(),
@@ -422,6 +540,13 @@ cache_manifest = {
  'reversed_sha256':hashlib.sha256(cache_restored.encode('utf-8')).hexdigest(),
  'inverse_raw_exact':True, 'generator_sha256':manifest['generator_sha256'],
  'template_sha256':manifest['template_sha256'], 'namespace':namespace,
+ 'source_inventory_review':source_review,
+ 'direct_call_review':{'historical_source_commit':'9169292100dffd2fde944943f1a797cda3b3ac4d',
+     'historical_cache_lf_sha256':'f21536e014e889a917c9fa046f42328ddb957a9d42626a10af3ea7c566a175dc',
+     'historical_calls':[{'callsite_id':site,'expression':text} for site,text in sorted(historical_cache_review.items())],
+     'retired_calls':[{'callsite_id':site,'expression':text} for site,text in sorted(retired_cache_calls.items())],
+     'moved_ids':[84], 'changed_argument_ids':[86,102],
+     'coverage':cache_direct_coverage},
  'changes':cache_changes,
  'nested_envelopes':nested_envelopes, 'transaction_changes':transaction_changes,
  'wal_envelope':wal_envelope, 'wal_changes':wal_changes,
@@ -434,6 +559,8 @@ cache_manifest = {
  'limitations':['unshipped diagnostic only; production cache source and API unchanged',
                 'same pipeline thread gate and state; non-owner calls publish nothing',
                 'envelope80 means cache-internal work not covered by a direct-call probe',
+                'retired103/106 are never published; 13 reviewed direct calls inherit80, including record_candidate_write_failure',
+                'IDs retain boundary labels, not historical helper behavior or timing equivalence;84 moved and86/102 arguments changed',
                 'site54 also covers work after record_behavior, including should_emit',
                 'metric/failure helpers may flush SQL; budget may run maintenance',
                 'context helper includes reads/budget/transaction and exact replay may not write',
@@ -485,7 +612,7 @@ cache_manifest['positive_cache_proof'] = dict(proof_contract, remove_append=proo
 for filename, proof in [('SERVICE-SOURCE-TRANSFORM-v2.json',manifest),
                         ('SERVICE-CACHE-SOURCE-TRANSFORM-v2.json',cache_manifest)]:
  (output/filename).write_bytes((json.dumps(proof, indent=2)+'\n').encode('utf-8'))
-print(json.dumps({'source_count':2,'pipeline_call_transforms':79,'cache_call_transforms':44,
+print(json.dumps({'source_count':2,'pipeline_call_transforms':79,'cache_call_transforms':42,
                   'cache_nested_envelopes':3, 'cache_transaction_calls':27,
                   'cache_wal_envelopes':1, 'cache_wal_calls':2,
                   'inverse_raw_exact':True, 'max_assigned_id':137, 'callsite_bins':138,

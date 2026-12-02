@@ -299,10 +299,10 @@ static void service_diag_record_behavior_impl(const EdrBehaviorRecord *r) {
 
 class ServiceSampling(unittest.TestCase):
     def generate(self, output, source_root=ROOT):
-        done = subprocess.run([sys.executable, '-B', str(HERE / 'generate_service_source.py'), str(source_root), str(output)], capture_output=True, text=True)
+        done = subprocess.run([sys.executable, '-I', '-B', str(HERE / 'generate_service_source.py'), str(source_root), str(output)], capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stderr)
         receipt = json.loads(done.stdout)
-        self.assertEqual((receipt['source_count'], receipt['cache_call_transforms'], receipt['cache_nested_envelopes'], receipt['max_assigned_id'], receipt['callsite_bins']), (2, 44, 3, 137, 138))
+        self.assertEqual((receipt['source_count'], receipt['cache_call_transforms'], receipt['cache_nested_envelopes'], receipt['max_assigned_id'], receipt['callsite_bins']), (2, 42, 3, 137, 138))
         self.assertEqual(receipt['cache_transaction_calls'], 27)
         self.assertEqual((receipt['cache_wal_envelopes'],receipt['cache_wal_calls']),(1,2))
         return [json.loads((output / name).read_bytes()) for name in ('SERVICE-SOURCE-TRANSFORM-v2.json', 'SERVICE-CACHE-SOURCE-TRANSFORM-v2.json')]
@@ -323,10 +323,50 @@ class ServiceSampling(unittest.TestCase):
                 proofs = self.generate(output, source_root)
                 pipeline, cache = proofs
                 self.assertEqual([c['callsite_id'] for c in pipeline['changes']], list(range(1, 80)))
-                self.assertEqual([c['callsite_id'] for c in cache['changes']], list(range(81, 125)))
+                # Physical order changed, but all surviving semantic IDs stay
+                # fixed. In particular, never shift 114/125..137 into the holes.
+                expected_ids = [81,82,83] + list(range(85,99)) + [84] + list(range(99,103)) + [104,105] + list(range(107,125))
+                self.assertEqual([c['callsite_id'] for c in cache['changes']], expected_ids)
                 self.assertEqual(pipeline['namespace'], cache['namespace'])
                 self.assertEqual(pipeline['namespace']['cache_envelope'], 80)
                 self.assertEqual(pipeline['namespace']['unassigned_range'], [])
+                self.assertEqual(pipeline['namespace']['retired_ids'], [103,106])
+                self.assertEqual(pipeline['namespace']['cache_direct_range'], [81,124])
+                self.assertEqual(pipeline['source_inventory_review'], cache['source_inventory_review'])
+                self.assertEqual(pipeline['source_inventory_review']['source_commit'], '141e9d53b3673a730cc8fd7b579b762639f8d42b')
+                for relative, raw in zip(paths, inputs):
+                    self.assertEqual(pipeline['source_inventory_review']['lf_sha256'][relative], hashlib.sha256(raw.replace(b'\r\n', b'\n')).hexdigest())
+                review = cache['direct_call_review']
+                historical = {c['callsite_id']:c['expression'] for c in review['historical_calls']}
+                self.assertEqual(sorted(historical), list(range(81,125)))
+                self.assertEqual(review['historical_source_commit'], '9169292100dffd2fde944943f1a797cda3b3ac4d')
+                self.assertEqual(review['historical_cache_lf_sha256'], 'f21536e014e889a917c9fa046f42328ddb957a9d42626a10af3ea7c566a175dc')
+                self.assertEqual(review['retired_calls'], [
+                    {'callsite_id':103,'expression':'record_persistence_failure(r, ts, 1, s_persistence_failure)'},
+                    {'callsite_id':106,'expression':'mark_context_window(r, post_until_ns, candidate_id)'}])
+                self.assertEqual(review['moved_ids'], [84])
+                self.assertEqual(review['changed_argument_ids'], [86,102])
+                normalize = lambda text: re.sub(r'\s+', ' ', text)
+                for call in cache['changes']:
+                    if call['callsite_id'] not in (86,102):
+                        self.assertEqual(normalize(call['old']), historical[call['callsite_id']])
+                self.assertEqual({c['callsite_id']:normalize(c['old']) for c in cache['changes'] if c['callsite_id'] in (86,102)}, {
+                    86:'context_before_count(r, ts, post_until_ns, &activation_gap)',
+                    102:'sqlite_record_candidate(r, candidate_id, pre_count, post_until_ns, activation_gap, NULL)'})
+                coverage = review['coverage']
+                self.assertEqual(len(coverage), 55)
+                self.assertEqual([c['start'] for c in coverage], sorted({c['start'] for c in coverage}))
+                self.assertEqual([(c['start'],c['end'],c['old'],c['callsite_id']) for c in coverage if c['transformed']],
+                                 [(c['start'],c['end'],c['old'],c['callsite_id']) for c in cache['changes']])
+                gaps = [c for c in coverage if not c['transformed']]
+                self.assertEqual(len(gaps), 13)
+                self.assertEqual({c['callsite_id'] for c in gaps}, {80})
+                self.assertIn('record_candidate_write_failure(r, ts, candidate_result)', [c['old'] for c in gaps])
+                for call in coverage:
+                    self.assertEqual(inputs[1].decode()[call['start']:call['end']], call['old'])
+                generated_cache = (output / 'cache.service.instrumented.c').read_text()
+                self.assertIn('uint64_t cache_previous[42];', generated_cache)
+                self.assertNotRegex(generated_cache, r'SERVICE_CACHE_\w+\((?:103|106)u,')
                 self.assertEqual(pipeline['namespace']['cache_nested_range'], [125, 127])
                 self.assertEqual(pipeline['namespace']['cache_transaction_range'], [128, 134])
                 self.assertEqual(pipeline['namespace']['cache_wal_envelope'],135)
@@ -334,6 +374,13 @@ class ServiceSampling(unittest.TestCase):
                 self.assertEqual([(c['callsite_id'],c['kind']) for c in cache['wal_changes']],[(136,'INT'),(137,'INT')])
                 self.assertEqual(pipeline['namespace']['sampling_version'], 4)
                 self.assertEqual({site:sum(c['callsite_id']==site for c in cache['transaction_changes']) for site in range(128,135)}, {128:1,129:11,130:10,131:1,132:1,133:2,134:1})
+                owner_finalizers = [c for c in cache['transaction_changes'] if c['old'] == 'sqlite3_finalize(owner)']
+                self.assertEqual(len(owner_finalizers), 5)
+                self.assertEqual({c['callsite_id'] for c in owner_finalizers}, {129})
+                owner_failure_label = inputs[1].decode().index('\nowner_prepare_failed:')
+                tail_finalizers = [c for c in owner_finalizers if c['start'] > owner_failure_label]
+                self.assertEqual(len(tail_finalizers), 1)
+                self.assertEqual(tail_finalizers[0]['semantic'], 'retained_owner_sql')
                 self.assertEqual([(c['callsite_id'], c['name']) for c in cache['nested_envelopes']], [
                     (125, 'sqlite_prepare_context_artifacts'), (126, 'sqlite_size_budget_allow'),
                     (127, 'sqlite_record_context_artifacts')])
@@ -405,6 +452,67 @@ class ServiceSampling(unittest.TestCase):
                 inventories.append(case_inventory)
             self.assertEqual(inventories[0], inventories[1])
             self.assertEqual(inventories[0], inventories[2])
+
+    def test_unreviewed_whole_source_is_rejected_before_output(self):
+        paths = ['src/preprocess/preprocess_pipeline.c', 'src/storage/local_evidence_cache.c']
+        originals = [(ROOT / path).read_bytes().replace(b'\r\n', b'\n') for path in paths]
+        # Counts can stay 79/42 while SQL, waits, unwrapped code or even a
+        # non-probed comment changes. None is an implicitly reviewed source.
+        cases = [
+            (0, originals[0] + b'\n/* unreviewed pipeline tail */\n'),
+            (1, originals[1] + b'\n/* unreviewed cache tail */\n'),
+            (0, originals[0].replace(b'WaitForSingleObject(s_thread, 60000)', b'WaitForSingleObject(s_thread, 60001)', 1)),
+            (1, originals[1].replace(b'BEGIN IMMEDIATE;', b'BEGIN DEFERRED;', 1)),
+            (1, originals[1].replace(b'engine_from_context(r->detection_context)', b'unreviewed_engine(r->detection_context)', 1)),
+            (1, originals[1].replace(b'context_before_count(r, ts, post_until_ns, &activation_gap)', b'context_before_count(r, ts, post_until_ns, NULL)', 1)),
+            (1, originals[1].replace(b'\n', b'\r\n', 1)),
+            (0, originals[0] + b'\r')]
+        with tempfile.TemporaryDirectory() as temporary:
+            for number, (owner, changed) in enumerate(cases):
+                with self.subTest(case=number):
+                    self.assertNotEqual(changed, originals[owner])
+                    root = Path(temporary) / str(number)
+                    for index, relative in enumerate(paths):
+                        path = root / relative
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_bytes(changed if index == owner else originals[index])
+                    output = root / 'generated'
+                    done = subprocess.run([sys.executable, '-I', '-B', str(HERE / 'generate_service_source.py'), str(root), str(output)], capture_output=True, text=True)
+                    self.assertNotEqual(done.returncode, 0)
+                    self.assertRegex(done.stderr, 'unreviewed service diagnostic source|unsupported mixed line endings|unsupported bare CR')
+                    self.assertFalse(output.exists(), 'source rejection must precede any generated source')
+
+    def test_inventory_rejects_drift_even_with_explicit_hash_test_seam(self):
+        paths = ['src/preprocess/preprocess_pipeline.c', 'src/storage/local_evidence_cache.c']
+        originals = [(ROOT / path).read_bytes().replace(b'\r\n', b'\n') for path in paths]
+        cache = originals[1]
+        # Explicitly replace ONLY the source hash in a private generator copy to
+        # exercise the second, independent expression/coverage gate. No real
+        # allowlist, product source, template, protocol or inverse is changed.
+        cases = [
+            (cache.replace(b'context_before_count(r, ts, post_until_ns, &activation_gap)', b'context_before_count(r, ts, post_until_ns, NULL)', 1), 'cache direct expression/order changed'),
+            (cache.replace(b'evidence_cache_lock();\n  int64_t ts', b'evidence_cache_lock();\n  unexpected_cache_call();\n  int64_t ts', 1), 'review every direct runtime cache expression'),
+            (cache.replace(b'engine_from_context(r->detection_context)', b'unreviewed_engine(r->detection_context)', 1), 'unreviewed envelope-only cache call'),
+            (cache.replace(b'record_metric_drop(r, ts, EDR_EVIDENCE_POLICY_FILTERED)', b'record_metric_drop(r, ts, EDR_EVIDENCE_PRESSURE_SKIPPED)', 1), 'cache direct expression/order changed')]
+        generator = (HERE / 'generate_service_source.py').read_text()
+        original_hash = hashlib.sha256(cache).hexdigest()
+        self.assertEqual(generator.count(original_hash), 1)
+        with tempfile.TemporaryDirectory() as temporary:
+            for number, (changed, cause) in enumerate(cases):
+                with self.subTest(case=number):
+                    self.assertNotEqual(changed, cache)
+                    root = Path(temporary) / str(number)
+                    for relative, raw in zip(paths, (originals[0], changed)):
+                        path = root / relative
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_bytes(raw)
+                    script = root / 'qa' / 'generate_service_source.py'
+                    script.parent.mkdir()
+                    script.write_text(generator.replace(original_hash, hashlib.sha256(changed).hexdigest(), 1))
+                    shutil.copyfile(HERE / 'service_substage_frontier.inc', script.parent / 'service_substage_frontier.inc')
+                    done = subprocess.run([sys.executable, '-I', '-B', str(script), str(root), str(root / 'generated')], capture_output=True, text=True)
+                    self.assertNotEqual(done.returncode, 0)
+                    self.assertIn(cause, done.stderr)
 
     def cache_shim(self, cache):
         reversal = cache['raw_reversal']

@@ -66,7 +66,9 @@ at a nominal 10 ms cadence, using an absolute monotonic 60-second deadline and a
 most 6001 samples. It adds no thread or event logging. A single bounded numeric
 version-4 line contains 13 phase buckets and 138 callsite buckets, including
 unknown zero. Two raw-byte source proofs bind the unchanged pipeline IDs 1..79,
-cache envelope 80, and 44 direct cache calls 81..124. IDs 125, 126 and 127
+cache envelope 80, and the fixed 755 mapping's 42 direct cache expressions in
+reserved range 81..124. Retired IDs 103/106 are never reassigned; direct IDs are
+not computed from source offsets. IDs 125, 126 and 127
 are nested function envelopes for `sqlite_prepare_context_artifacts`,
 `sqlite_size_budget_allow` and `sqlite_record_context_artifacts`, respectively.
 They restore their caller ID after every normal return, including error returns,
@@ -92,6 +94,64 @@ the observer resumes at or after its deadline remains a timeout; this can
 conservatively reject a timely worker exit after observer scheduling delay.
 It does not measure the worker's exact exit time. The selected consumer accepts only the version-2/128, version-3/135 or version-4/138 callsite tuple with 13 phase buckets, and checks each bucket and both sums; duplicate histogram lines fail instead of expanding
 metadata. The original 45-second SCM verdict cannot be promoted by these samples.
+
+### Fixed 755 QA mapping review
+
+This temporary generator accepts only source commit
+`141e9d53b3673a730cc8fd7b579b762639f8d42b`'s two complete translation units,
+allowing only LF/CRLF representation differences. Before creating output it checks
+the complete LF-normalized SHA-256, not merely the wrapped function or call count:
+
+- pipeline: `f986bd07585e320d8bcdc601073e8c40d39dc50d32b78d33e2f5fb0b7565ae26`
+- cache: `e537355933c668736cf47c5e70aeb08efe1d506035716fbf74d1e469d0a85b7e`
+
+Every invocation still records its actual raw input/generated/reversed hashes
+and independently reverses every probe, envelope and positive-proof delta to
+byte-identical input. These pins close the two replaced owners, not every Agent
+source, header, dependency or binary. Product/workflow byte preservation must
+also be checked against the fixed checkout; this is not a product source review
+or an attestation of an entire executable. Any further source change is rejected
+until explicitly reviewed, including changes outside instrumented bodies.
+
+The old 44 expressions were checked against historical source
+`9169292100dffd2fde944943f1a797cda3b3ac4d` (cache LF SHA-256
+`f21536e014e889a917c9fa046f42328ddb957a9d42626a10af3ea7c566a175dc`).
+The cache manifest's `direct_call_review` records all 44 old expressions and
+all 55 actual runtime direct-call expressions in the 755 `record_behavior`
+body, each with its exact source slice and disposition. Of these, 42 retain a
+direct probe and 13 explicitly inherit envelope 80. Control keywords,
+preprocessor `defined` and `sizeof` are not function calls. Both the eligible
+expression sequence and the remaining envelope-only sequence are closed lists;
+an added, missing, changed, duplicated or reordered eligible expression cannot
+pass on count alone. The migration is:
+
+| Old ID(s) | 755 disposition |
+| --- | --- |
+| 81..83, 85, 87..101, 104..105, 107..124 | Same direct expression and ID; no offset-based renumbering. Repeated helper occurrences remain distinct. |
+| 84 | Same dedupe expression and ID, now after 98, inside the SQLite branch after exact durable-owner lookup. Invocation conditions are not equivalent to the old source. |
+| 86 | Same context-before-count boundary and ID, now with `post_until_ns` and `&activation_gap` arguments. |
+| 102 | Same candidate-transaction boundary and ID, now with the `activation_gap` argument and a saved `candidate_result`. |
+| 103 | Retired direct `record_persistence_failure(r, ts, 1, s_persistence_failure)`. Its replacement `record_candidate_write_failure(r, ts, candidate_result)` inherits 80, preserving the original failure-handling body in the generated copy; it is not called 103. |
+| 106 | Retired `mark_context_window(r, post_until_ns, candidate_id)`; no such direct call exists in 755. No synthetic window publication is inserted. |
+
+In physical source order the 42 published direct IDs are
+`81,82,83,85..98,84,99..102,104,105,107..124`.
+The other 13 direct expressions are: `record_time_ns`; two `candidate_id_for`;
+two `context_exclude_trigger_owner`; `evidence_context_write_class`;
+`context_window_until`; `engine_from_context`; `copy_s`;
+`record_candidate_write_failure`; and three `edr_validation_trace_event` calls.
+They are explicitly envelope-only, not separately timed or silently omitted from
+coverage. Failure recording can flush SQL; envelope 80 is not necessarily cheap.
+IDs 1..79 and 125..137, 13 phase bins, 138 callsite bins and sampling version 4
+remain unchanged. Manifest review metadata is not a new log/parser protocol.
+The reserved direct range still includes the two retired holes;
+`retired_ids=[103,106]` distinguishes them from an unallocated trailing range.
+
+The historical run 39426352395/1 is not 755 sampling, a matching-input replay,
+or evidence that these changed helper bodies have the same cost. The mapping
+review makes no new runtime result. Run 46918039107 was cancelled during
+dependency builds; it supplied no Service samples. This QA-only correction
+changes no product SQL, synchronization, budgets, stop behavior or workflow.
 
 Phase 2 covers the interval from PMFE recovery through pending process expiry
 and the next dequeue attempt. During shutdown with an empty bus it also covers
