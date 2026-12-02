@@ -2,7 +2,7 @@
 #
 # 使用说明、HTTPS/TLS 采集与控制面、SQLite 队列与环境变量：见同目录 README.md
 # 与平台 REST 联调时的 `endpoint_id` / `tenant_id` / `rest_base_url` 语义与启动 [config] WARN：见 docs/WP3_CONFIG_VALIDATION.md
-# HTTPS/TLS 传输、`EDR_EVENT_INGEST_SPLIT`、ingest 排障：见 docs/WP4_HTTP_TRANSPORT_OPS.md
+# HTTPS/TLS、耐久批次交接与排障：见 docs/AGENT_PIPELINE_P1_P2_REPAIR_2026-09-14.md
 # 规则母版 → 预处理 TOML / P0 IR / 版本对账（WP-5）：见 docs/WP5_RULES_ENGINEERING.md；TOML 子串规则：见 docs/PREPROCESS_RULES.md
 # 批处理/上送先量化后调优（WP-6）：见 docs/WP6_TRANSPORT_BATCH_QUANTIFIED_OPS.md
 # 离线队列、失败落盘与出队重试/退避（WP-7）：见 docs/WP7_OFFLINE_QUEUE_RETRY.md
@@ -100,10 +100,9 @@ adaptive_enabled = true
 adaptive_boost_seconds = 180
 adaptive_min_severity = 3
 #
-ebpf_enabled         = true
-# Linux：auditd 采集 execve/connect/openat/rename/unlink/chmod/chown/setuid/ptrace/module load。
-# 需要 auditd 已启用并授予读取 audit.log 的权限；eBPF 作为后续内核直连采集路径，健康度会独立上报 loaded 状态。
-# eBPF 联调可设置 EDR_LINUX_EBPF_TRACE_PIPE=1 读取 trace_pipe 中外部 BPF 程序输出的 execve/connect/openat 等事件。
+ebpf_enabled         = false
+# Linux eBPF 从 /run/edr-agent/ebpf-events.pipe 读取随包探针的输出，收到有效事件后报告 loaded。
+# auditd 按已加载的审计规则记录系统调用，Agent 需要能读取下方日志。
 auditd_enabled       = false
 auditd_log_path      = "/var/log/audit/audit.log"
 poll_interval_s      = 1
@@ -133,7 +132,7 @@ sampling_rate_whitelist = 0.02
 #                                          # 非门控进程名保留千分比（默认30=3%）；告警判定仍走完整规则
 #   EDR_PREPROCESS_STRICT_BEHAVIOR_GATE=1    # 严格前置门控：仅 PROCESS_CREATE/PROCESS_INJECT 进入后续处理（用于压测验证）
 # 内置默认动态规则版本（与平台 `dynamic_rules_v1.json` 对齐）
-rules_version = "edr-dynamic-rules-v1-r276-89b04a96"
+rules_version = "edr-dynamic-rules-v1-r285-1802f979"
 # 若本文件未显式配置 [[preprocessing.rules]]，Agent 会尝试从与 agent.toml 同目录的
 # agent_preprocess_rules_v1.toml 自动加载第一版动态前置规则（可用 EDR_PREPROCESS_RULES_BUNDLE_PATH 覆盖路径）。
 
@@ -204,7 +203,7 @@ batch_max_size_mb    = 2
 batch_timeout_s      = 2
 max_upload_mbps      = 1
 
-# 须与 EDR_PERSIST_STRATEGY / EDR_PERSIST_QUEUE / EDR_QUEUE_* 一起理解，见 docs/WP7_OFFLINE_QUEUE_RETRY.md
+# 批次先耐久入队，再由传输线程发送；EDR_QUEUE_* 控制既有重试/容量边界。
 [offline]
 queue_db_path        = "C:\\Program Files\\FDSecurity\\queue\\edr_queue.db"
 max_queue_size_mb    = 512

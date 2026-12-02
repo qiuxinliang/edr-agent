@@ -1,4 +1,5 @@
 #include "edr/response.h"
+#include "edr/forensic_limits.h"
 #include "edr/command_cancel.h"
 #include "edr/command_util.h"
 #include "edr/config.h"
@@ -23,6 +24,7 @@
 
 #ifdef _WIN32
 #include <direct.h>
+#include <io.h>
 #include <process.h>
 #include <windows.h>
 #include <dbghelp.h>
@@ -39,6 +41,11 @@
 #endif
 
 #include "edr/response_utils.h"
+#include "edr/forensic_path.h"
+#include "edr/forensic_worker.h"
+#include "edr/command_executor.h"
+#include "../command/command_upload_outbox.h"
+#include "edr/storage_physical_guard.h"
 
 static void response_json_escape(const char *in, char *out, size_t cap);
 
@@ -158,7 +165,7 @@ static void fy_compiler_error_cb(int level, const char *fn, int line, const YR_R
   }
 }
 
-#if defined(YR_VERSION_HEX) && YR_VERSION_HEX >= 0x040500
+#if defined(YR_VERSION_HEX) && YR_VERSION_HEX >= 0x040000
 static int fy_scan_cb(YR_SCAN_CONTEXT *ctx, int message, void *message_data, void *user_data) {
   (void)ctx;
 #else
@@ -600,18 +607,57 @@ static int forensic_cancel_check(void *user) {
   return edr_command_cancel_requested((const char *)user);
 }
 
+/* Async job state is later used for cancellation, terminal reporting, and
+ * collector arguments.  It is exact-or-empty: retaining a prefix would turn a
+ * failed request into a differently scoped action. */
+static int forensic_copy_exact(char *dst, size_t dst_cap, const char *src) {
+  size_t len = 0u;
+  if (!dst || dst_cap == 0u || !src) {
+    return -1;
+  }
+  while (len < dst_cap && src[len]) {
+    len++;
+  }
+  if (len == dst_cap) {
+    dst[0] = '\0';
+    return -1;
+  }
+  memcpy(dst, src, len + 1u);
+  return 0;
+}
+
+static int forensic_join_path_exact(char *dst, size_t dst_cap, const char *base,
+                                    char separator, const char *leaf) {
+  int written;
+  if (!dst || dst_cap == 0u) {
+    return -1;
+  }
+  dst[0] = '\0';
+  if (!base || !base[0] || !leaf || !leaf[0]) {
+    return -1;
+  }
+  written = snprintf(dst, dst_cap, "%s%c%s", base, separator, leaf);
+  if (written < 0 || (size_t)written >= dst_cap) {
+    dst[0] = '\0';
+    return -1;
+  }
+  return 0;
+}
+
 /* P1/P2 共享:跑外部 collector 生成产物,成功后由 agent 经 transport v2 上传(通信只走 agent)。
  * 统一契约:把命令 payload 写成 .req 文件交给 collector;collector 读 --request、落 --out-file;agent 上传 out-file。
- * 返回 0=成功(do_upload 时 minio_key 已填);>0=collector 非0退出;<0=启动/超时/崩溃;-100=本地准备失败。 */
+ * 返回 0=成功(do_upload 时 minio_key 已填);>0=collector 非0退出;<0=启动/超时/崩溃;
+ * -100=可回退的本地准备失败;-101=路径/元数据无法完整表达，必须 fail-closed。 */
 static int forensic_external_run(const char *cmd_id, const char *scope, const uint8_t *payload,
                                  size_t payload_len, const char *artifact_ext, int do_upload,
                                  char *minio_key, size_t key_cap, char *detail, size_t detail_cap) {
-  const char *outdir = forensic_output_dir();
-  if (response_mkdir_p(outdir) != 0) {
-    if (detail) snprintf(detail, detail_cap, "mkdir output dir failed");
-    return -100;
-  }
+  const char *base = forensic_output_dir();
+  char outdir[1000];
   char job[96];
+  if (forensic_copy_exact(job, sizeof(job), cmd_id ? cmd_id : "job") != 0) {
+    if (detail) snprintf(detail, detail_cap, "forensic collector command id exceeds bounded limit");
+    return EDR_FORENSIC_EXTERNAL_ERR_BOUNDS;
+  }
   response_sanitize_job_name(cmd_id ? cmd_id : "job", job, sizeof(job));
   long long ts = (long long)time(NULL);
 #ifdef _WIN32
@@ -621,9 +667,22 @@ static int forensic_external_run(const char *cmd_id, const char *scope, const ui
 #endif
   char reqpath[900];
   char artifact[900];
-  snprintf(reqpath, sizeof(reqpath), "%s%c%s_%s_%lld.req", outdir, sep, scope, job, ts);
-  snprintf(artifact, sizeof(artifact), "%s%c%s_%s_%lld.%s", outdir, sep, scope, job, ts,
-           artifact_ext ? artifact_ext : "bin");
+  char extra[2048];
+  if (response_forensic_build_collector_paths(
+          base, sep, scope, job, ts, artifact_ext ? artifact_ext : "bin",
+          reqpath, sizeof(reqpath), artifact, sizeof(artifact), extra, sizeof(extra)) != 0) {
+    if (detail) snprintf(detail, detail_cap, "forensic collector paths exceed bounded limits");
+    return EDR_FORENSIC_EXTERNAL_ERR_BOUNDS;
+  }
+  int work_len = snprintf(outdir, sizeof(outdir), "%s.work", artifact);
+  if (work_len < 0 || (size_t)work_len >= sizeof(outdir)) {
+    if (detail) snprintf(detail, detail_cap, "forensic workspace path exceeds bounded limit");
+    return EDR_FORENSIC_EXTERNAL_ERR_BOUNDS;
+  }
+  if (response_mkdir_p(outdir) != 0) {
+    if (detail) snprintf(detail, detail_cap, "mkdir output dir failed");
+    return -100;
+  }
 
   FILE *rf = fopen(reqpath, "wb");
   if (!rf) {
@@ -636,8 +695,6 @@ static int forensic_external_run(const char *cmd_id, const char *scope, const ui
   fclose(rf);
 
   /* 注意:路径不加引号,collector 参数走空格分词(POSIX)/cmdline(Windows);取证目录约定无空格。 */
-  char extra[2048];
-  snprintf(extra, sizeof(extra), "--request=%s --out-file=%s", reqpath, artifact);
 
   EdrCollectorRunSpec spec = {0};
   spec.scope = scope;
@@ -654,7 +711,7 @@ static int forensic_external_run(const char *cmd_id, const char *scope, const ui
 
   /* 第二级兜底:velo 不可用(rc==5,collector exitNoVelo)或启动/超时/崩溃(rc<0),
    * 且非 STRICT 时,改调 C baseline(forensic_collector_builtin)。仍失败则由调用方回退 in-process。 */
-  if ((rc == 5 || (rc < 0 && rc != EDR_DC_ERR_CANCELLED)) && !forensic_external_required()) {
+  if ((rc == 5 || (rc < 0 && rc != EDR_DC_ERR_CANCELLED && rc != EDR_DC_ERR_TIMEOUT)) && !forensic_external_required()) {
     const char *bbin = getenv("EDR_FORENSIC_COLLECTOR_BUILTIN_BIN");
     if (!bbin || !bbin[0]) {
 #ifdef _WIN32
@@ -665,6 +722,7 @@ static int forensic_external_run(const char *cmd_id, const char *scope, const ui
     }
     spec.collector_bin = bbin;
     spec.needs_velociraptor = 0; /* builtin 兜底不依赖 velo,勿在其前拉取 */
+    spec.fixed_local_binary = 1; /* C baseline 必须来自安装包，严禁 adapter manifest 覆盖 */
     char bdetail[512];
     bdetail[0] = '\0';
     int rc2 = edr_deep_collector_run_blocking(&spec, bdetail, sizeof(bdetail));
@@ -675,6 +733,7 @@ static int forensic_external_run(const char *cmd_id, const char *scope, const ui
   }
 
   (void)remove(reqpath);
+  if (rc != 0 && rc != 2) (void)remove(artifact);
 
   if (rc == 0 && do_upload) {
     if (minio_key && key_cap) minio_key[0] = '\0';
@@ -732,7 +791,7 @@ typedef struct {
   char scope[64];
   char reqpath[900];
   char artifact[900];
-  char outdir[512];
+  char outdir[1000];
   char extra[2048];
 } ForensicAsyncJob;
 static ForensicAsyncJob g_fx; /* 受 g_fx_lock 保护 */
@@ -774,10 +833,6 @@ static int fx_start_monitor(void) {
 static int fx_spawn_locked(const char *scope, const uint8_t *payload, size_t payload_len,
                            const char *artifact_ext, char *detail, size_t detail_cap) {
   const char *outdir = forensic_output_dir();
-  if (response_mkdir_p(outdir) != 0) {
-    if (detail) snprintf(detail, detail_cap, "mkdir output dir failed");
-    return -100;
-  }
   char job[96];
   response_sanitize_job_name(g_fx.cmd_id[0] ? g_fx.cmd_id : "job", job, sizeof(job));
   long long ts = (long long)time(NULL);
@@ -786,15 +841,28 @@ static int fx_spawn_locked(const char *scope, const uint8_t *payload, size_t pay
 #else
   const char sep = '/';
 #endif
-  snprintf(g_fx.outdir, sizeof(g_fx.outdir), "%s", outdir);
-  snprintf(g_fx.reqpath, sizeof(g_fx.reqpath), "%s%c%s_%s_%lld.req", outdir, sep, scope, job, ts);
-  snprintf(g_fx.artifact, sizeof(g_fx.artifact), "%s%c%s_%s_%lld.%s", outdir, sep, scope, job, ts,
-           artifact_ext ? artifact_ext : "bin");
+  if (forensic_copy_exact(g_fx.outdir, sizeof(g_fx.outdir), outdir) != 0 ||
+      response_forensic_build_collector_paths(
+          g_fx.outdir, sep, scope, job, ts, artifact_ext ? artifact_ext : "bin",
+          g_fx.reqpath, sizeof(g_fx.reqpath), g_fx.artifact, sizeof(g_fx.artifact),
+          g_fx.extra, sizeof(g_fx.extra)) != 0) {
+    (void)memset(g_fx.outdir, 0, sizeof(g_fx.outdir));
+    if (detail) snprintf(detail, detail_cap, "forensic collector paths exceed bounded limits");
+    return EDR_FORENSIC_EXTERNAL_ERR_BOUNDS;
+  }
+  int work_len = snprintf(g_fx.outdir, sizeof(g_fx.outdir), "%s.work", g_fx.artifact);
+  if (work_len < 0 || (size_t)work_len >= sizeof(g_fx.outdir)) {
+    if (detail) snprintf(detail, detail_cap, "forensic workspace path exceeds bounded limit");
+    return EDR_FORENSIC_EXTERNAL_ERR_BOUNDS;
+  }
+  if (response_mkdir_p(g_fx.outdir) != 0) {
+    if (detail) snprintf(detail, detail_cap, "mkdir output dir failed");
+    return -100;
+  }
   FILE *rf = fopen(g_fx.reqpath, "wb");
   if (!rf) { if (detail) snprintf(detail, detail_cap, "write request file failed"); return -100; }
   if (payload && payload_len) fwrite(payload, 1, payload_len, rf);
   fclose(rf);
-  snprintf(g_fx.extra, sizeof(g_fx.extra), "--request=%s --out-file=%s", g_fx.reqpath, g_fx.artifact);
 
   EdrCollectorRunSpec spec = {0};
   spec.scope = scope;
@@ -812,6 +880,7 @@ static int fx_spawn_locked(const char *scope, const uint8_t *payload, size_t pay
 #endif
     }
     spec.collector_bin = bbin;
+    spec.fixed_local_binary = 1;
   }
   return edr_deep_collector_spawn(&spec, detail, detail_cap);
 }
@@ -824,18 +893,23 @@ int edr_response_forensic_async_accept(const char *cmd_id, const char *command_t
   fx_lock();
   if (g_fx.active) { fx_unlock(); if (detail) snprintf(detail, detail_cap, "collector busy"); return 1; }
   (void)memset(&g_fx, 0, sizeof(g_fx));
-  snprintf(g_fx.cmd_id, sizeof(g_fx.cmd_id), "%s", cmd_id ? cmd_id : "");
-  snprintf(g_fx.command_type, sizeof(g_fx.command_type), "%s", command_type ? command_type : "collect_forensic");
+  if (forensic_copy_exact(g_fx.cmd_id, sizeof(g_fx.cmd_id), cmd_id ? cmd_id : "") != 0 ||
+      forensic_copy_exact(g_fx.command_type, sizeof(g_fx.command_type),
+                          command_type ? command_type : "collect_forensic") != 0 ||
+      forensic_copy_exact(g_fx.scope, sizeof(g_fx.scope), scope ? scope : "standard") != 0) {
+    (void)memset(&g_fx, 0, sizeof(g_fx));
+    fx_unlock();
+    if (detail) snprintf(detail, detail_cap, "forensic collector request metadata exceeds bounded limit");
+    return EDR_FORENSIC_EXTERNAL_ERR_BOUNDS;
+  }
   if (sm) g_fx.sm = *sm;
-  snprintf(g_fx.scope, sizeof(g_fx.scope), "%s", scope ? scope : "standard");
   g_fx.do_upload = do_upload;
   g_fx.strict = forensic_external_required();
   g_fx.phase = 0; /* velo */
-  snprintf(g_fx.artifact, sizeof(g_fx.artifact), "%s", ""); /* 由 fx_spawn_locked 填 */
-  char art_ext[16];
-  snprintf(art_ext, sizeof(art_ext), "%s", artifact_ext ? artifact_ext : "bin");
+  g_fx.artifact[0] = '\0'; /* 由 fx_spawn_locked 填 */
   /* spawn(含首次 manifest 下载,持锁;首跑较慢,后续即时) */
-  int rc = fx_spawn_locked(g_fx.scope, payload, payload_len, art_ext, detail, detail_cap);
+  int rc = fx_spawn_locked(g_fx.scope, payload, payload_len,
+                           artifact_ext ? artifact_ext : "bin", detail, detail_cap);
   if (rc != EDR_DC_OK) { (void)memset(&g_fx, 0, sizeof(g_fx)); fx_unlock(); return rc < 0 ? rc : -3; }
   /* 复用 artifact_ext 供 phase2 同名约定:重存 ext 到 scope 后缀不需要;artifact 路径已定 */
   g_fx.active = 1;
@@ -854,10 +928,11 @@ int edr_response_forensic_async_accept(const char *cmd_id, const char *command_t
 /* 终态上报(poll 线程):成功/失败/已取消。do_upload 时先上传。 */
 static void fx_report_terminal(const char *cmd_id, const EdrSoarCommandMeta *sm, int do_upload,
                                const char *command_type, const char *artifact, int rc, const char *tier,
-                               int cancelled) {
+                               int cancelled, const char *collector_detail) {
   char minio_key[1024];
   minio_key[0] = '\0';
   if (cancelled) {
+    if (artifact && artifact[0]) (void)remove(artifact);
     char result[1200];
     if (command_type && strcmp(command_type, "yara_scan") == 0) {
       yara_artifact_result_json(result, sizeof(result), "cancelled", "external_collector", "", "", "",
@@ -911,8 +986,12 @@ static void fx_report_terminal(const char *cmd_id, const EdrSoarCommandMeta *sm,
     edr_command_emit_always_typed(cmd_id, command_type, sm, EdrCmdExecOk, 0, result);
   } else {
     edr_cmd_inc_exec_fail();
+    if (artifact && artifact[0]) (void)remove(artifact);
     char fail[1200], error[300];
-    snprintf(error, sizeof(error), "forensic external failed(%s) rc=%d", tier ? tier : "unknown", rc);
+    snprintf(error, sizeof(error), "forensic external failed(%s) rc=%d%s%s",
+             tier ? tier : "unknown", rc,
+             collector_detail && collector_detail[0] ? " detail=" : "",
+             collector_detail && collector_detail[0] ? collector_detail : "");
     if (command_type && strcmp(command_type, "yara_scan") == 0) {
       yara_artifact_result_json(fail, sizeof(fail), "failed",
                                 tier && strcmp(tier, "velo") == 0 ? "velociraptor" : "builtin",
@@ -926,12 +1005,22 @@ static void fx_report_terminal(const char *cmd_id, const EdrSoarCommandMeta *sm,
   }
 }
 
-void edr_response_forensic_complete_queued_upload(
+int edr_response_forensic_complete_queued_upload(
     const char *command_id, const char *command_type, const EdrSoarCommandMeta *soar_meta,
     const char *artifact_path, const char *sha256, const char *object_key,
     const char *source, int partial, int upload_ok, const char *upload_error) {
   char result[2600];
   const char *type = command_type && command_type[0] ? command_type : "collect_forensic";
+  EdrSoarCommandMeta owned_meta;
+  int owner_meta=edr_command_state_artifact_meta(command_id,type,&owned_meta);
+  if(owner_meta<0)return -1;
+  if(owner_meta>0) {
+    if(!soar_meta || strcmp(owned_meta.idempotency_key,soar_meta->idempotency_key) ||
+        strcmp(owned_meta.soar_correlation_id,soar_meta->soar_correlation_id) ||
+        strcmp(owned_meta.playbook_run_id,soar_meta->playbook_run_id) ||
+        strcmp(owned_meta.playbook_step_id,soar_meta->playbook_step_id))return -1;
+    soar_meta=&owned_meta;
+  }
   const char *actual_source = source && source[0] ? source : "builtin";
   if (upload_ok && object_key && object_key[0]) {
     if (strcmp(type, "yara_scan") == 0) {
@@ -941,10 +1030,13 @@ void edr_response_forensic_complete_queued_upload(
       forensic_result_json(result, sizeof(result), partial ? "partial_success" : "success",
                            actual_source, artifact_path, sha256, object_key, 0, "ok", "");
     }
-    edr_cmd_inc_handled();
-    edr_cmd_inc_exec_ok();
-    edr_command_emit_always_typed(command_id, type, soar_meta, EdrCmdExecOk, 0, result);
-    return;
+    int persisted = edr_command_emit_always_typed_status_once(
+        command_id, type, soar_meta, EdrCmdExecOk, 0, result, NULL);
+    if (persisted == 0) {
+      edr_cmd_inc_handled();
+      edr_cmd_inc_exec_ok();
+    }
+    return persisted < 0 ? persisted : 0;
   }
   const char *error = upload_error && upload_error[0]
                           ? upload_error
@@ -956,8 +1048,10 @@ void edr_response_forensic_complete_queued_upload(
     forensic_result_json(result, sizeof(result), "failed", actual_source, artifact_path,
                          sha256, "", 0, "failed", error);
   }
-  edr_cmd_inc_exec_fail();
-  edr_command_emit_always_typed(command_id, type, soar_meta, EdrCmdExecFailed, 9, result);
+  int persisted = edr_command_emit_always_typed_status_once(
+      command_id, type, soar_meta, EdrCmdExecFailed, 9, result, NULL);
+  if (persisted == 0) edr_cmd_inc_exec_fail();
+  return persisted < 0 ? persisted : 0;
 }
 
 void edr_response_forensic_async_poll(void) {
@@ -967,14 +1061,15 @@ void edr_response_forensic_async_poll(void) {
   /* 取消优先:kill 由 poll 线程统一执行,避免与 spawn 跨线程争用句柄。 */
   if (g_fx.cancel_requested) {
     edr_deep_collector_kill();
-    char cmd_id[96]; char command_type[64]; EdrSoarCommandMeta sm; char req[900];
+    char cmd_id[96]; char command_type[64]; EdrSoarCommandMeta sm; char req[900]; char artifact[900];
     snprintf(cmd_id, sizeof(cmd_id), "%s", g_fx.cmd_id); sm = g_fx.sm;
     snprintf(command_type, sizeof(command_type), "%s", g_fx.command_type);
     snprintf(req, sizeof(req), "%s", g_fx.reqpath);
+    snprintf(artifact, sizeof(artifact), "%s", g_fx.artifact);
     (void)memset(&g_fx, 0, sizeof(g_fx));
     fx_unlock();
     (void)remove(req);
-    fx_report_terminal(cmd_id, &sm, 0, command_type, "", 0, "cancelled", 1);
+    fx_report_terminal(cmd_id, &sm, 0, command_type, artifact, 0, "cancelled", 1, "");
     return;
   }
 
@@ -988,7 +1083,7 @@ void edr_response_forensic_async_poll(void) {
   const char *tier = (g_fx.phase == 1) ? "builtin" : "velo";
 
   /* velo 段:无 velo(5)/启动崩溃(<0) 且非 strict → 切 builtin 第二段(单槽串行)。 */
-  if (g_fx.phase == 0 && (rc == 5 || rc < 0) && !g_fx.strict) {
+  if (g_fx.phase == 0 && (rc == 5 || (rc < 0 && rc != EDR_DC_ERR_TIMEOUT)) && !g_fx.strict) {
     g_fx.phase = 1;
     char bd[256]; bd[0] = '\0';
     /* 复用同一 req/artifact 路径(artifact_ext 已含在 artifact 名里);仅换 collector_bin。 */
@@ -1006,9 +1101,11 @@ void edr_response_forensic_async_poll(void) {
 #endif
     }
     spec.collector_bin = bbin;
+    spec.fixed_local_binary = 1;
     int sr = edr_deep_collector_spawn(&spec, bd, sizeof(bd));
     if (sr == EDR_DC_OK) { fx_unlock(); return; } /* builtin 已起,下轮 poll 收割 */
     rc = sr; tier = "builtin"; /* builtin 也起不来 → 失败终态 */
+    snprintf(pd, sizeof(pd), "%s", bd);
   }
 
   /* 终态:快照后出锁上报+上传 */
@@ -1022,7 +1119,7 @@ void edr_response_forensic_async_poll(void) {
   (void)memset(&g_fx, 0, sizeof(g_fx));
   fx_unlock();
   (void)remove(req);
-  fx_report_terminal(cmd_id, &sm, do_upload, command_type, artifact, rc, tier_final, 0);
+  fx_report_terminal(cmd_id, &sm, do_upload, command_type, artifact, rc, tier_final, 0, pd);
 }
 
 int edr_response_forensic_async_cancel(const char *target_cmd_id) {
@@ -1042,14 +1139,15 @@ void edr_response_forensic_async_abort_shutdown(void) {
   fx_lock();
   if (!g_fx.active) { fx_unlock(); return; }
   edr_deep_collector_kill();
-  char cmd_id[96]; char command_type[64]; EdrSoarCommandMeta sm; char req[900];
+  char cmd_id[96]; char command_type[64]; EdrSoarCommandMeta sm; char req[900]; char artifact[900];
   snprintf(cmd_id, sizeof(cmd_id), "%s", g_fx.cmd_id); sm = g_fx.sm;
   snprintf(command_type, sizeof(command_type), "%s", g_fx.command_type);
   snprintf(req, sizeof(req), "%s", g_fx.reqpath);
+  snprintf(artifact, sizeof(artifact), "%s", g_fx.artifact);
   (void)memset(&g_fx, 0, sizeof(g_fx));
   fx_unlock();
   (void)remove(req);
-  fx_report_terminal(cmd_id, &sm, 0, command_type, "", 0, "shutdown", 1);
+  fx_report_terminal(cmd_id, &sm, 0, command_type, artifact, 0, "shutdown", 1, "");
 }
 
 int edr_response_forensic_async_active(void) {
@@ -1061,8 +1159,9 @@ int edr_response_forensic_async_active(void) {
 }
 
 
-void edr_response_collect_forensic(const char *cmd_id, const uint8_t *pl, size_t len,
-                                    const EdrSoarCommandMeta *sm) {
+static void forensic_collect_owned(const char *cmd_id, const uint8_t *pl, size_t len,
+                                    const EdrSoarCommandMeta *sm,EdrForensicPath **publication_guard,
+                                    const char *endpoint_id,const char *tenant_id) {
   if (!edr_command_dangerous_enabled()) {
     edr_cmd_inc_rejected();
     edr_command_audit_both(cmd_id, "reject forensic: 设置 EDR_CMD_ENABLED=1 或 TOML [command] allow_dangerous=true");
@@ -1070,35 +1169,30 @@ void edr_response_collect_forensic(const char *cmd_id, const uint8_t *pl, size_t
     return;
   }
 
-  /* 外移:由独立 collector 异步生成 triage bundle,完成由主循环 poll 上传+上报。 */
+  /* The installed external baseline helpers cannot prove the common 64 MiB
+   * write-time output bound. Respect STRICT, otherwise reuse the bounded
+   * isolated built-in worker before creating any external workspace/request/owner. */
   if (forensic_external_enabled()) {
-    char dc_detail[512];
-    dc_detail[0] = '\0';
-    int ar = edr_response_forensic_async_accept(cmd_id, "collect_forensic", sm, "collect_forensic",
-                                                pl, len, "tar.gz", 1, dc_detail, sizeof(dc_detail));
-    if (ar == 0) {
-      edr_command_audit_both(cmd_id, "collect_forensic: accepted(async velo); poll 上报终态");
-      return;
-    }
-    if (ar == 1) {
-      edr_cmd_inc_exec_fail();
-      edr_command_emit_always(cmd_id, sm, EdrCmdExecFailed, 7, "forensic busy: another collection running");
-      return;
-    }
     if (forensic_external_required()) {
       edr_cmd_inc_exec_fail();
-      char fail[600];
-      snprintf(fail, sizeof(fail), "collect_forensic external failed rc=%d: %.460s", ar, dc_detail);
-      edr_command_emit_always(cmd_id, sm, EdrCmdExecFailed, 6, fail);
+      edr_command_audit_both(cmd_id, "collect_forensic: baseline_output_limit_unsupported");
+      edr_command_emit_always(cmd_id, sm, EdrCmdExecFailed, 6,
+                              "baseline_output_limit_unsupported: strict external collection has no bounded output contract");
       return;
     }
-    edr_command_audit_both(cmd_id, "collect_forensic: external unavailable, fallback in-process");
+    edr_command_audit_both(cmd_id, "collect_forensic: bounded_builtin_fallback; external baseline_output_limit_unsupported");
   }
 
   char base[512];
   const char *o = getenv("EDR_FORENSIC_OUT");
   if (o && o[0]) {
-    snprintf(base, sizeof(base), "%s", o);
+    if (forensic_copy_exact(base, sizeof(base), o) != 0) {
+      edr_cmd_inc_exec_fail();
+      edr_command_audit_both(cmd_id, "collect_forensic: output path exceeds bounded limit");
+      edr_command_emit_always(cmd_id, sm, EdrCmdExecFailed, 2,
+                              "forensic output path exceeds bounded limit");
+      return;
+    }
   } else {
 #ifdef _WIN32
     const char *tmp = getenv("TEMP");
@@ -1108,101 +1202,183 @@ void edr_response_collect_forensic(const char *cmd_id, const uint8_t *pl, size_t
     if (!tmp || !tmp[0]) {
       tmp = ".";
     }
-    snprintf(base, sizeof(base), "%s\\edr_forensic", tmp);
+    if (forensic_join_path_exact(base, sizeof(base), tmp, '\\', "edr_forensic") != 0) {
+      edr_cmd_inc_exec_fail();
+      edr_command_audit_both(cmd_id, "collect_forensic: output path exceeds bounded limit");
+      edr_command_emit_always(cmd_id, sm, EdrCmdExecFailed, 2,
+                              "forensic output path exceeds bounded limit");
+      return;
+    }
 #else
-    snprintf(base, sizeof(base), "%s", "/tmp/edr_forensic");
+    memcpy(base, "/tmp/edr_forensic", sizeof("/tmp/edr_forensic"));
 #endif
   }
   char job[96];
+  if (forensic_copy_exact(job, sizeof(job), cmd_id ? cmd_id : "job") != 0) {
+    edr_cmd_inc_exec_fail();
+    edr_command_audit_both(cmd_id, "collect_forensic: command id exceeds bounded limit");
+    edr_command_emit_always(cmd_id, sm, EdrCmdExecFailed, 2,
+                            "forensic command id exceeds bounded limit");
+    return;
+  }
   response_sanitize_job_name(cmd_id, job, sizeof(job));
+  char workspace[110];
+  snprintf(workspace, sizeof(workspace), "%s.work", job);
   char dir[700];
 #ifdef _WIN32
-  snprintf(dir, sizeof(dir), "%s\\%s", base, job);
+  if (forensic_join_path_exact(dir, sizeof(dir), base, '\\', workspace) != 0) {
 #else
-  snprintf(dir, sizeof(dir), "%s/%s", base, job);
+  if (forensic_join_path_exact(dir, sizeof(dir), base, '/', workspace) != 0) {
 #endif
-  if (response_mkdir_p(dir) != 0) {
     edr_cmd_inc_exec_fail();
-    edr_command_audit_both(cmd_id, "forensic: 创建输出目录失败");
-    edr_command_emit_always(cmd_id, sm, EdrCmdExecFailed, 2, "mkdir failed");
+    edr_command_audit_both(cmd_id, "collect_forensic: output path exceeds bounded limit");
+    edr_command_emit_always(cmd_id, sm, EdrCmdExecFailed, 2,
+                            "forensic output path exceeds bounded limit");
     return;
   }
-  char manifest[800];
+  EdrCommandArtifactStage stage={0};
+  snprintf(stage.command_id,sizeof(stage.command_id),"%s",cmd_id);
+  snprintf(stage.command_type,sizeof(stage.command_type),"collect_forensic");
+  snprintf(stage.workspace,sizeof(stage.workspace),"%s",dir);
+  if(sm)stage.meta=*sm;
 #ifdef _WIN32
-  snprintf(manifest, sizeof(manifest), "%s\\manifest.txt", dir);
+  const char stage_sep='\\';
 #else
-  snprintf(manifest, sizeof(manifest), "%s/manifest.txt", dir);
+  const char stage_sep='/';
 #endif
-  FILE *f = fopen(manifest, "w");
-  if (!f) {
+  int stage_path=snprintf(stage.artifact,sizeof(stage.artifact),"%s%c%s.tgz",base,stage_sep,job);
+  int staging_path=snprintf(stage.staging,sizeof(stage.staging),"%s.staging",stage.artifact);
+  stage.peak_bytes=129u*1024u*1024u;stage.phase=1;
+  if(stage_path<0 || (size_t)stage_path>=sizeof(stage.artifact) || staging_path<0 ||
+      (size_t)staging_path>=sizeof(stage.staging)) {
+    edr_command_emit_always(cmd_id,sm,EdrCmdExecFailed,2,"forensic staging path exceeds bounded limit");return;
+  }
+  int stage_begin=edr_command_state_artifact_begin(&stage);
+  if(stage_begin==1) {
+    edr_command_audit_both(cmd_id,"forensic staging owner already exists; recovery retains original evidence");return;
+  }
+  if(stage_begin<0) {
+    edr_command_emit_always(cmd_id,sm,EdrCmdExecFailed,2,"forensic staging reservation unavailable");return;
+  }
+  if(edr_forensic_path_acquire(stage.staging,1,publication_guard)) {
+    (void)edr_command_state_artifact_abandon(cmd_id);
+    edr_command_emit_always(cmd_id,sm,EdrCmdExecFailed,2,"forensic directory unavailable; local evidence retained");return;
+  }
+  edr_forensic_path_pin(*publication_guard);
+  EdrForensicIoRequest *request=calloc(1,sizeof(*request));
+  if(!request || len>=sizeof(request->payload)) {
+    free(request);(void)edr_command_state_artifact_abandon(cmd_id);
+    edr_command_emit_always(cmd_id,sm,EdrCmdExecFailed,2,"baseline forensic request exceeds bounded limit");return;
+  }
+  request->version=EDR_FORENSIC_IO_VERSION;request->operation=1;request->timeout_ms=300000u;
+  if(sm && sm->issued_at_unix_ms>0 && sm->deadline_ms>0 && sm->issued_at_unix_ms<=INT64_MAX-sm->deadline_ms) {
+    int64_t remaining=sm->issued_at_unix_ms+sm->deadline_ms-(int64_t)time(NULL)*1000LL;
+    request->timeout_ms=remaining<=0 ? 0u : remaining<300000 ? (uint32_t)remaining : 300000u;
+  }
+  snprintf(request->workspace,sizeof(request->workspace),"%s",dir);
+  snprintf(request->staging,sizeof(request->staging),"%s",stage.staging);
+  if(pl && len){memcpy(request->payload,pl,len);request->payload_len=(uint32_t)len;}
+  char payload_sha[65]="",hostname[256]="";
+  if(pl && len)(void)edr_sha256_hex(pl,len,payload_sha);
+#ifdef _WIN32
+  DWORD hostname_len=sizeof(hostname);(void)GetComputerNameA(hostname,&hostname_len);
+  const char *platform="windows";
+#else
+  (void)gethostname(hostname,sizeof(hostname)-1);
+  const char *platform="posix";
+#endif
+  hostname[sizeof(hostname)-1]=0;
+  int manifest_len=snprintf(request->manifest,sizeof(request->manifest),
+      "command_id=%s\npayload_len=%zu\npayload_sha256=%s\nplatform=%s\nhostname=%s\nendpoint_id=%s\ntenant_id=%s\n",
+      cmd_id,len,payload_sha,platform,hostname,endpoint_id,tenant_id);
+  EdrStoragePhysicalSnapshot space;EdrForensicIoResult receipt={0};
+  int io_rc=manifest_len<0 || (size_t)manifest_len>=sizeof(request->manifest) ||
+      edr_storage_physical_admit_owned(stage.staging,stage.peak_bytes,0,stage.peak_bytes,&space)
+      ? -1 : edr_forensic_io_run(request,&receipt,forensic_cancel_check,(void *)cmd_id);
+  free(request);
+  if(io_rc) {
+    if(io_rc!=EDR_RESPONSE_WRITER_UNCONFIRMED)(void)edr_command_state_artifact_abandon(cmd_id);
     edr_cmd_inc_exec_fail();
-    edr_command_audit_both(cmd_id, "forensic: 写 manifest 失败");
-    edr_command_emit_always(cmd_id, sm, EdrCmdExecFailed, 2, "manifest write failed");
-    return;
+    const char *cause=io_rc==EDR_DC_ERR_CANCELLED ? "baseline forensic copy cancelled; local evidence retained" :
+        io_rc==EDR_DC_ERR_TIMEOUT ? "baseline forensic I/O deadline exceeded; local evidence retained" :
+        io_rc==EDR_RESPONSE_WRITER_UNCONFIRMED ? "baseline forensic writer termination unconfirmed; evidence and reservation retained" :
+        io_rc==EDR_RESPONSE_BYTE_BUDGET_EXCEEDED ? "baseline forensic byte budget exceeded; local evidence retained" :
+        io_rc==EDR_RESPONSE_COPY_IDENTITY_CHANGED ? "baseline forensic source identity changed; local evidence retained" :
+        io_rc==EDR_RESPONSE_COPY_SOURCE_UNAVAILABLE ? "baseline forensic source unavailable or unsupported; local evidence retained" :
+        io_rc==EDR_RESPONSE_COPY_DESTINATION_FAILED ? "baseline forensic destination conflict or write failed; local evidence retained" :
+        "baseline forensic worker, directory, seal or hash unavailable; local evidence retained";
+    edr_command_audit_both(cmd_id,cause);edr_command_emit_always(cmd_id,sm,EdrCmdExecFailed,2,cause);return;
   }
-  fprintf(f, "command_id=%s\npayload_len=%zu\n", cmd_id ? cmd_id : "", len);
-  {
-    char shahex[65];
-    if (pl && len > 0u) {
-      (void)edr_sha256_hex(pl, len, shahex);
-      fprintf(f, "payload_sha256=%s\n", shahex);
-    } else {
-      fprintf(f, "payload_sha256=\n");
-    }
+  snprintf(stage.sha256,sizeof(stage.sha256),"%s",receipt.sha256);
+  if(edr_command_state_artifact_ready_at(cmd_id,stage.sha256,receipt.directory_identity)) {
+    (void)edr_command_state_artifact_abandon(cmd_id);
+    edr_command_emit_always(cmd_id,sm,EdrCmdExecFailed,2,"forensic publication intent failed; local evidence retained");return;
   }
-#ifdef _WIN32
-  fprintf(f, "platform=windows\n");
-  {
-    char hn[256];
-    DWORD hnl = sizeof(hn);
-    if (GetComputerNameA(hn, &hnl)) {
-      fprintf(f, "hostname=%s\n", hn);
-    }
+  stage.phase=2;
+  snprintf(stage.directory_identity,sizeof(stage.directory_identity),"%s",receipt.directory_identity);
+  if(edr_command_upload_outbox_publish_stage(&stage)) {
+    edr_command_audit_both(cmd_id,"forensic publication deferred; durable intent and evidence retained");return;
   }
-#else
-  fprintf(f, "platform=posix\n");
-  {
-    char hn[256];
-    if (gethostname(hn, sizeof(hn)) == 0) {
-      hn[sizeof(hn) - 1] = '\0';
-      fprintf(f, "hostname=%s\n", hn);
-    }
+  edr_command_audit_both(cmd_id,"forensic artifact published to existing durable outbox; delivery pending");
+}
+
+static int forensic_command_worker(const EdrForensicIoRequest *q,EdrForensicIoResult *r) {
+  if(!memchr(q->command_id,0,sizeof(q->command_id)) || !q->command_id[0] ||
+      !memchr(q->endpoint_id,0,sizeof(q->endpoint_id)) || !memchr(q->tenant_id,0,sizeof(q->tenant_id)) ||
+      q->allow_dangerous>1 || q->report_pending>1)return -1;
+  /* The complete already-admitted command stays inside one killable job:
+   * audit, owner reservation, content, sealing, outbox and terminal persistence.
+   * No transport or executor is initialized in this process. */
+  edr_command_bind_worker_context(q->allow_dangerous,q->report_pending);
+  edr_command_set_active_type("collect_forensic");
+  EdrForensicPath *guard=NULL;
+  if(q->preflight_failure) {
+    const char *cause=q->preflight_failure==EDR_DC_ERR_CANCELLED ? "baseline forensic copy cancelled; local evidence retained" :
+      q->preflight_failure==EDR_DC_ERR_TIMEOUT ? "baseline forensic I/O deadline exceeded; local evidence retained" :
+      "baseline forensic request exceeds bounded limit";
+    edr_command_emit_always(q->command_id,&q->meta,EdrCmdExecFailed,2,cause);
+  } else forensic_collect_owned(q->command_id,q->payload,q->payload_len,&q->meta,&guard,q->endpoint_id,q->tenant_id);
+  edr_forensic_path_release(guard);
+  r->command_failed=(uint32_t)g_cmd_exec_fail;r->command_rejected=(uint32_t)g_cmd_rejected;return 0;
+}
+
+void edr_response_forensic_register_worker(void) {
+  edr_forensic_io_set_command_worker(forensic_command_worker);
+}
+
+void edr_response_collect_forensic(const char *cmd_id,const uint8_t *pl,size_t len,
+                                  const EdrSoarCommandMeta *sm) {
+  if(!cmd_id || !*cmd_id || strlen(cmd_id)>=128u)return;
+  EdrForensicIoRequest *q=calloc(1,sizeof(*q));if(!q){edr_cmd_inc_exec_fail();return;}
+  q->version=EDR_FORENSIC_IO_VERSION;q->operation=4;q->timeout_ms=300000u;
+  snprintf(q->command_id,sizeof(q->command_id),"%s",cmd_id);
+  if(sm)q->meta=*sm;
+  q->allow_dangerous=edr_command_dangerous_enabled()!=0;
+  q->report_pending=edr_ingest_http_configured()!=0;
+  const EdrConfig *cfg=edr_command_get_config();
+  if(cfg && (forensic_copy_exact(q->endpoint_id,sizeof(q->endpoint_id),cfg->agent.endpoint_id) ||
+             forensic_copy_exact(q->tenant_id,sizeof(q->tenant_id),cfg->agent.tenant_id)))q->preflight_failure=-1;
+  if(sm && sm->issued_at_unix_ms>0 && sm->deadline_ms>0 && sm->issued_at_unix_ms<=INT64_MAX-sm->deadline_ms) {
+    int64_t remaining=sm->issued_at_unix_ms+sm->deadline_ms-(int64_t)time(NULL)*1000LL;
+    q->timeout_ms=remaining<=0 ? 0u : remaining<300000 ? (uint32_t)remaining : 300000u;
   }
-#endif
-  {
-    const EdrConfig *cfg = edr_command_get_config();
-    if (cfg) {
-      fprintf(f, "endpoint_id=%s\ntenant_id=%s\n", cfg->agent.endpoint_id[0] ? cfg->agent.endpoint_id : "",
-              cfg->agent.tenant_id[0] ? cfg->agent.tenant_id : "");
-    }
-  }
-  fclose(f);
-  response_forensic_copy_lines(dir, pl, len);
-#ifdef _WIN32
-  char bundle[1100];
-  snprintf(bundle, sizeof(bundle), "%s\\bundle.tgz", dir);
-#else
-  char bundle[1000];
-  snprintf(bundle, sizeof(bundle), "%s/bundle.tgz", dir);
-#endif
-  if (response_make_tar_bundle(dir, bundle) == 0) {
-    edr_cmd_inc_exec_ok();
-    edr_command_audit_both(cmd_id, "forensic: manifest + bundle.tgz");
-    char minio_key[512];
-    minio_key[0] = '\0';
-    edr_transport_v2_upload_file(cmd_id, bundle, NULL, minio_key, sizeof(minio_key));
-    char result[1024];
-    if (minio_key[0]) {
-      snprintf(result, sizeof(result), "forensic bundle ok minio_key=%s", minio_key);
-    } else {
-      snprintf(result, sizeof(result), "forensic bundle ok");
-    }
-    edr_command_emit_always(cmd_id, sm, EdrCmdExecOk, 0, result);
-  } else {
-    edr_cmd_inc_exec_fail();
-    edr_command_audit_both(cmd_id, "forensic: tar bundle 失败");
-    edr_command_emit_always(cmd_id, sm, EdrCmdExecFailed, 2, "tar bundle failed");
-  }
+  if(!q->timeout_ms)q->preflight_failure=EDR_DC_ERR_TIMEOUT;
+  if(edr_command_cancel_requested(cmd_id))q->preflight_failure=EDR_DC_ERR_CANCELLED;
+  if(len>=sizeof(q->payload) || (len && !pl))q->preflight_failure=-1;
+  else {if(len)memcpy(q->payload,pl,len);q->payload_len=(uint32_t)len;}
+  /* A rejected/expired operation may only persist its terminal result, in a
+   * bounded one-second completion interval; it never starts a content writer. */
+  if(q->preflight_failure)q->timeout_ms=1000u;
+  int registered=edr_command_cancel_begin(cmd_id);
+  if(!registered && !edr_command_cancel_active(cmd_id)){free(q);edr_cmd_inc_exec_fail();return;}
+  EdrForensicIoResult receipt={0};
+  int rc=edr_forensic_io_run(q,&receipt,q->preflight_failure ? NULL : forensic_cancel_check,(void *)cmd_id);
+  free(q);if(registered)edr_command_cancel_end(cmd_id);
+  /* Never do synchronous filesystem/audit I/O after the deadline. Existing
+   * durable inbox/owner recovery reports interruption when storage is usable;
+   * an unconfirmed writer retains its complete reservation. */
+  if(rc)edr_cmd_inc_exec_fail();
+  else {g_cmd_exec_fail+=receipt.command_failed;g_cmd_rejected+=receipt.command_rejected;}
 }
 
 void edr_response_pmfe_scan(const char *cmd_id, const uint8_t *pl, size_t len, const EdrSoarCommandMeta *sm) {
@@ -1339,6 +1515,13 @@ void edr_response_targeted_forensic(const char *cmd_id, const uint8_t *pl, size_
       edr_command_emit_always(cmd_id, sm, EdrCmdExecFailed, 7, "forensic busy: another collection running");
       return;
     }
+    if (response_forensic_external_failure_must_not_fallback(ar)) {
+      edr_cmd_inc_exec_fail();
+      edr_command_audit_both(cmd_id, "targeted_forensic: external request exceeds bounded path or metadata limit");
+      edr_command_emit_always(cmd_id, sm, EdrCmdExecFailed, 2,
+                              "forensic request exceeds bounded path or metadata limit");
+      return;
+    }
     if (forensic_external_required()) {
       edr_cmd_inc_exec_fail();
       char fail[600];
@@ -1392,7 +1575,10 @@ void edr_response_targeted_forensic(const char *cmd_id, const uint8_t *pl, size_
       if (!fbname) fbname = strrchr(path->valuestring, '\\');
       if (!fbname) fbname = path->valuestring; else fbname++;
       char dest[800];
-      snprintf(dest, sizeof(dest), "files/%s", fbname);
+      if (forensic_join_path_exact(dest, sizeof(dest), "files", '/', fbname) != 0) {
+        copy_failures++;
+        continue;
+      }
       if (response_forensic_copy_one_file(path->valuestring, dest) == 0) {
         count++;
       } else {
@@ -1474,6 +1660,13 @@ void edr_response_memory_dump(const char *cmd_id, const uint8_t *pl, size_t len,
     if (ar == 1) {
       edr_cmd_inc_exec_fail();
       edr_command_emit_always(cmd_id, sm, EdrCmdExecFailed, 7, "forensic busy: another collection running");
+      return;
+    }
+    if (response_forensic_external_failure_must_not_fallback(ar)) {
+      edr_cmd_inc_exec_fail();
+      edr_command_audit_both(cmd_id, "memory_dump: external request exceeds bounded path or metadata limit");
+      edr_command_emit_always(cmd_id, sm, EdrCmdExecFailed, 2,
+                              "forensic request exceeds bounded path or metadata limit");
       return;
     }
     if (forensic_external_required()) {
@@ -1943,6 +2136,13 @@ void edr_response_yara_scan(const char *cmd_id, const uint8_t *pl, size_t len, c
     if (ar == 1) {
       edr_cmd_inc_exec_fail();
       edr_command_emit_always(cmd_id, sm, EdrCmdExecFailed, 7, "forensic busy: another collection running");
+      return;
+    }
+    if (response_forensic_external_failure_must_not_fallback(ar)) {
+      edr_cmd_inc_exec_fail();
+      edr_command_audit_both(cmd_id, "yara_scan: external request exceeds bounded path or metadata limit");
+      edr_command_emit_always(cmd_id, sm, EdrCmdExecFailed, 2,
+                              "forensic request exceeds bounded path or metadata limit");
       return;
     }
     if (forensic_external_required()) {

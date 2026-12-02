@@ -46,11 +46,15 @@ void edr_ingest_http_get_rest_base(char *out, size_t cap);
 /** 当前 native HTTP circuit 是否仍处于打开状态；到期时自动复位。 */
 int edr_ingest_http_circuit_open(void);
 
+/** Telemetry budget wait only; does not disable heartbeat/control or discard queued evidence. */
+int edr_ingest_http_telemetry_deferred(void);
+
 typedef struct {
   int configured;
   int http_fallback_available;
   int insecure_http;
   int mtls_configured;
+  int alert_window_transport_ready;
   int websocket_ready;
   int http2_enabled;
   int http2_required;
@@ -105,7 +109,10 @@ typedef struct {
   unsigned long control_ack_retry_ok_count;
   unsigned long control_ack_retry_fail_count;
   unsigned long control_ack_outbox_persist_fail_count;
+  /* Last count from one fully observed traversal. It is not an atomic view
+   * across concurrent ACK mutations; complete=false means stale/unknown. */
   unsigned long control_ack_pending_count;
+  int control_ack_pending_count_complete;
   int64_t last_command_ack_unix_ms;
   int64_t last_command_ack_failure_unix_ms;
   int64_t next_control_ack_retry_unix_ms;
@@ -118,6 +125,13 @@ typedef struct {
   unsigned long http2_cert_error_count;
   unsigned long report_events_v2_ok_count;
   unsigned long report_events_v2_fail_count;
+  /* Process-lifetime HTTP request-body bytes. Attempts include requests
+   * rejected before network I/O; successful bytes exclude TLS/header cost. */
+  unsigned long report_events_post_ok_count;
+  uint64_t report_events_post_ok_body_bytes;
+  uint64_t report_events_post_attempt_body_bytes;
+  unsigned long egress_denied_count;
+  char egress_last_reason[128];
   unsigned long zstd_compress_ok_count;
   unsigned long zstd_compress_fail_count;
   unsigned long http2_multiplex_ok_count;
@@ -190,6 +204,7 @@ void edr_ingest_http_apply_control_transport_flags(int http2_enabled, int http2_
                                                    int http1_fallback);
 
 typedef struct {
+  char policy_version[128];
   char config_hash[65];
   char sequence[32];
   char previous_hash[65];
@@ -215,6 +230,18 @@ int edr_ingest_http_get_url_to_file_meta_bounded(const char *url,
                                                  EdrAgentConfigHeaders *headers,
                                                  int timeout_ms,
                                                  int max_attempts);
+
+/** Conditional maintenance GET. Return 1 for a header-only 304, 0 for a
+ * downloaded body, negative on failure. Only a SHA-256 hash is accepted as the
+ * validator; callers must authenticate fresh response metadata against their
+ * locally retained body before treating a 304 as accepted policy. */
+int edr_ingest_http_get_url_to_file_conditional(const char *url,
+                                                 const char *file_path,
+                                                 size_t max_bytes,
+                                                 EdrAgentConfigHeaders *headers,
+                                                 int timeout_ms,
+                                                 int max_attempts,
+                                                 const char *cached_sha256);
 
 int edr_ingest_http_post_config_status(const char *tenant_id,
                                        const char *endpoint_id,
@@ -249,6 +276,11 @@ int edr_ingest_http_post_json_suffix(const char *suffix, const char *body_json,
 /** 复用当前 REST/mTLS/proxy 栈读取 API suffix；suffix 不带前导 /。 */
 int edr_ingest_http_get_suffix(const char *suffix, char *resp_body, size_t resp_body_cap);
 
+/* Downloads only an exact artifact/runtime URL owned by this signed durable
+ * agent_update command. Uses the existing bounded HTTPS/mTLS file transport. */
+int edr_ingest_http_get_agent_update_url_to_file(const char *command_id,
+    const char *url, const char *file_path, size_t max_bytes);
+
 /** 发送轻量在线心跳；独立于详细健康监控开关。 */
 int edr_ingest_http_post_heartbeat(void);
 
@@ -273,6 +305,12 @@ void edr_ingest_http_get_last_command_result_delivery_error(char *out, size_t ca
 int edr_ingest_http_upload_file_multipart(const char *upload_id, const char *file_path,
                                           const char *sha256_hex, char *out_minio_key,
                                           size_t out_minio_key_cap);
+int edr_ingest_http_upload_file_multipart_for_command(const char *command_id,
+                                                      const char *upload_id,
+                                                      const char *file_path,
+                                                      const char *sha256_hex,
+                                                      char *out_minio_key,
+                                                      size_t out_minio_key_cap);
 
 /** HTTPS h2 control stream 优先；stream 不可用时由 long-poll 接管命令面。 */
 void edr_ingest_http_start_command_poll(void);

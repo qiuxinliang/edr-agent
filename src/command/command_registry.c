@@ -1,4 +1,5 @@
 #include "edr/command_registry.h"
+#include "edr/command_result_json.h"
 
 #include <string.h>
 
@@ -30,6 +31,10 @@ static const EdrCommandAlias k_commands[] = {
             EDR_COMMAND_PAYLOAD_NONE_OR_OBJECT),
     COMMAND("host_isolation_status", EDR_COMMAND_KIND_ISOLATE_STATUS, "isolate_status", 0,
             EDR_COMMAND_PAYLOAD_NONE_OR_OBJECT),
+#ifdef __linux__
+    COMMAND("containment_observation_v2", EDR_COMMAND_KIND_ISOLATE_STATUS, "isolate_status", 0,
+            EDR_COMMAND_PAYLOAD_NONE_OR_OBJECT),
+#endif
     COMMAND("kill_process", EDR_COMMAND_KIND_KILL_PROCESS, "kill_process",
             EDR_COMMAND_FLAG_DANGEROUS, EDR_COMMAND_PAYLOAD_PID),
     COMMAND("kill", EDR_COMMAND_KIND_KILL_PROCESS, "kill_process",
@@ -78,6 +83,7 @@ static const EdrCommandAlias k_commands[] = {
             EDR_COMMAND_PAYLOAD_OBJECT),
     COMMAND("rtq_execute", EDR_COMMAND_KIND_RTQ_EXECUTE, "rtq_execute", 0, EDR_COMMAND_PAYLOAD_OBJECT),
     COMMAND("RTQ_EXECUTE", EDR_COMMAND_KIND_RTQ_EXECUTE, "rtq_execute", 0, EDR_COMMAND_PAYLOAD_OBJECT),
+    COMMAND(EDR_ALERT_WINDOW_COMMAND, EDR_COMMAND_KIND_ALERT_WINDOW_QUERY, EDR_ALERT_WINDOW_COMMAND, 0, EDR_COMMAND_PAYLOAD_OBJECT),
     COMMAND("rtq_query", EDR_COMMAND_KIND_RTQ_QUERY, "rtq_query", 0, EDR_COMMAND_PAYLOAD_OBJECT),
     COMMAND("RTQ_QUERY", EDR_COMMAND_KIND_RTQ_QUERY, "rtq_query", 0, EDR_COMMAND_PAYLOAD_OBJECT),
     COMMAND("rtr_process_tree", EDR_COMMAND_KIND_PROCESS_TREE, "rtr_process_tree", 0,
@@ -110,6 +116,10 @@ static const EdrCommandAlias k_commands[] = {
             EDR_COMMAND_FLAG_DANGEROUS | EDR_COMMAND_FLAG_OPERATOR_ONLY, EDR_COMMAND_PAYLOAD_OBJECT),
     COMMAND("RTR_VELO_QUERY", EDR_COMMAND_KIND_VELO_QUERY, "velo_query",
             EDR_COMMAND_FLAG_DANGEROUS | EDR_COMMAND_FLAG_OPERATOR_ONLY, EDR_COMMAND_PAYLOAD_OBJECT),
+#ifdef __linux__
+    COMMAND("alert_file_metadata_v1", EDR_COMMAND_KIND_ALERT_FILE_METADATA_V1,
+            "alert_file_metadata_v1", 0, EDR_COMMAND_PAYLOAD_PATH),
+#endif
     COMMAND("rtr_file_stat", EDR_COMMAND_KIND_FILE_STAT, "rtr_file_stat", 0, EDR_COMMAND_PAYLOAD_PATH),
     COMMAND("file_stat", EDR_COMMAND_KIND_FILE_STAT, "rtr_file_stat", 0, EDR_COMMAND_PAYLOAD_PATH),
     COMMAND("RTR_FILE_STAT", EDR_COMMAND_KIND_FILE_STAT, "rtr_file_stat", 0, EDR_COMMAND_PAYLOAD_PATH),
@@ -204,6 +214,8 @@ static const EdrCommandAlias k_commands[] = {
             EDR_COMMAND_PAYLOAD_UPDATE_SERVER),
     COMMAND("set_server_address", EDR_COMMAND_KIND_UPDATE_SERVER_ADDRESS, "update_server_address", 0,
             EDR_COMMAND_PAYLOAD_UPDATE_SERVER),
+    COMMAND("result_delivery_renewal", EDR_COMMAND_KIND_RESULT_DELIVERY_RENEWAL, "result_delivery_renewal",
+            EDR_COMMAND_FLAG_OPERATOR_ONLY, EDR_COMMAND_PAYLOAD_OBJECT),
     COMMAND("agent_update", EDR_COMMAND_KIND_AGENT_UPDATE, "agent_update",
             EDR_COMMAND_FLAG_DANGEROUS | EDR_COMMAND_FLAG_OPERATOR_ONLY,
             EDR_COMMAND_PAYLOAD_AGENT_UPDATE),
@@ -217,6 +229,10 @@ static const EdrCommandAlias k_commands[] = {
     COMMAND("agent_uninstall", EDR_COMMAND_KIND_AGENT_UNINSTALL, "agent_uninstall",
             EDR_COMMAND_FLAG_DANGEROUS | EDR_COMMAND_FLAG_OPERATOR_ONLY,
             EDR_COMMAND_PAYLOAD_ENDPOINT_LIFECYCLE),
+    COMMAND("get_listener_summary_v1", EDR_COMMAND_KIND_LISTENER_SUMMARY_V1, "get_listener_summary_v1", 0,
+            EDR_COMMAND_PAYLOAD_NONE_OR_OBJECT),
+    COMMAND("GET_LISTENER_SUMMARY_V1", EDR_COMMAND_KIND_LISTENER_SUMMARY_V1, "get_listener_summary_v1", 0,
+            EDR_COMMAND_PAYLOAD_NONE_OR_OBJECT),
     COMMAND("GET_ATTACK_SURFACE", EDR_COMMAND_KIND_ATTACK_SURFACE, "GET_ATTACK_SURFACE", 0,
             EDR_COMMAND_PAYLOAD_NONE_OR_OBJECT),
     COMMAND("get_attack_surface", EDR_COMMAND_KIND_ATTACK_SURFACE, "GET_ATTACK_SURFACE", 0,
@@ -261,6 +277,7 @@ EdrCommandExecutionLane edr_command_registry_execution_lane(const char *command_
     case EDR_COMMAND_KIND_QUARANTINE_FILE:
     case EDR_COMMAND_KIND_RESTORE_FILE:
     case EDR_COMMAND_KIND_AGENT_UPDATE:
+    case EDR_COMMAND_KIND_RESULT_DELIVERY_RENEWAL:
     case EDR_COMMAND_KIND_AGENT_RESTART_SERVICE:
     case EDR_COMMAND_KIND_AGENT_OFFBOARD:
     case EDR_COMMAND_KIND_AGENT_UNINSTALL:
@@ -306,6 +323,7 @@ EdrCommandCancelMode edr_command_registry_cancel_mode(const char *command_type) 
     case EDR_COMMAND_KIND_LIST_AUTORUNS:
     case EDR_COMMAND_KIND_EVENTLOG_VIEW:
     case EDR_COMMAND_KIND_AGENT_UPDATE:
+    case EDR_COMMAND_KIND_RESULT_DELIVERY_RENEWAL:
     case EDR_COMMAND_KIND_AGENT_RESTART_SERVICE:
     case EDR_COMMAND_KIND_AGENT_OFFBOARD:
     case EDR_COMMAND_KIND_AGENT_UNINSTALL:
@@ -326,6 +344,7 @@ EdrCommandReplayPolicy edr_command_registry_replay_policy(const char *command_ty
     case EDR_COMMAND_KIND_SHELL_CLOSE:
     case EDR_COMMAND_KIND_RTR_SHELL:
     case EDR_COMMAND_KIND_AGENT_UPDATE:
+    case EDR_COMMAND_KIND_RESULT_DELIVERY_RENEWAL:
     case EDR_COMMAND_KIND_AGENT_RESTART_SERVICE:
     case EDR_COMMAND_KIND_AGENT_OFFBOARD:
     case EDR_COMMAND_KIND_AGENT_UNINSTALL:

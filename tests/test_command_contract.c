@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define COUNT_OF(values) (sizeof(values) / sizeof((values)[0]))
+
 #ifdef _WIN32
 static void test_setenv(const char *name, const char *value) { _putenv_s(name, value); }
 #else
@@ -24,7 +26,110 @@ static int validate(const char *type, const char *payload, char *reason, size_t 
                                        reason, reason_cap);
 }
 
+static void test_alert_window_contract(void) {
+  const char *payload = "{\"tenant_id\":\"tenant\",\"endpoint_id\":\"ep\",\"alert_id\":\"alert\","
+      "\"source_event_id\":\"evt\",\"pid\":42,\"process_start_key\":\"18446744073709551615\","
+      "\"process_creation_filetime_100ns\":\"133700000000000001\",\"source_time_ns\":\"1700000000000000001\","
+      "\"kind\":\"registry\",\"from_ns\":\"1699999880000000001\",\"until_ns\":\"1700000120000000001\","
+      "\"limit\":50,\"max_bytes\":8192}";
+  char reason[192];
+  require_true(validate("alert_window_query_v2",payload,reason,sizeof(reason)), "signed alert window scope accepted");
+  test_setenv("EDR_COMMAND_ALLOW_UNSIGNED","1");
+  require_true(edr_command_contract_signature_required("test","alert_window_query_v2"), "window reads always require a signature");
+  test_setenv("EDR_COMMAND_ALLOW_UNSIGNED","0");
+  const char *changes[][2] = {
+    {"18446744073709551615","18446744073709551616"}, {"133700000000000001","0133700000000000001"},
+    {"1699999880000000001","1700000000000000002"}, {"1700000120000000001","1700000120000000002"},
+    {"8192}","8193}"}, {"50,","51,"}, {"registry","process"}, {"evt","evt\\u0000other"},
+    {"8192}","8192,\"fields\":[\"cmdline\"]}"}, {"8192}","8192,\"max_bytes\":8}"},
+    {"42,","0,"}, {"42,","42.0000000000000000001,"}, {"42,","42e0,"}
+  };
+  for (size_t i=0;i<COUNT_OF(changes);i++) {
+    char modified[1024]; const char *at=strstr(payload,changes[i][0]);
+    snprintf(modified,sizeof(modified),"%.*s%s%s",(int)(at-payload),payload,changes[i][1],at+strlen(changes[i][0]));
+    require_true(!validate("alert_window_query_v2",modified,reason,sizeof(reason)), "invalid window scope denied");
+  }
+}
+
+static void test_cached_query_identity(void) {
+  char reason[256], payload[512];
+  require_true(validate("rtq_query", "{\"endpoint_id\":\"ep-1\",\"pid\":42,"
+      "\"process_start_key\":\"18446744073709551615\","
+      "\"process_creation_filetime_100ns\":\"133700000000000001\","
+      "\"time_window_s\":600,\"limit\":1}", reason, sizeof(reason)),
+      "cached query accepts exact endpoint and lossless generation scope");
+  const char *fields[] = {"process_start_key", "process_creation_filetime_100ns"};
+  const char *invalid_values[] = {"0", "1", "null", "true", "{}", "[]", "\"\"",
+      "\"0\"", "\"01\"", "\"-1\"", "\"+1\"", "\" 1\"", "\"1 \"",
+      "\"1e3\"", "\"1.0\"", "\"18446744073709551616\"",
+      "\"184467440737095516150\"", "\"1\\u00002\""};
+  for (size_t field = 0; field < COUNT_OF(fields); ++field) {
+    snprintf(payload, sizeof(payload), "{\"%s\":\"1\"}", fields[field]);
+    require_true(validate("RTQ_QUERY", payload, reason, sizeof(reason)),
+        "cached query accepts optional positive generation identity");
+    require_true(!validate("list_connections", payload, reason, sizeof(reason)),
+        "cached generation scope does not expand another command contract");
+    for (size_t value = 0; value < COUNT_OF(invalid_values); ++value) {
+      snprintf(payload, sizeof(payload), "{\"%s\":%s}", fields[field], invalid_values[value]);
+      require_true(!validate("rtq_query", payload, reason, sizeof(reason)) && reason[0],
+          "cached query rejects unsafe generation identity with a cause");
+    }
+  }
+  const char *invalid_queries[] = {"{\"endpoint_id\":\"\"}", "{\"endpoint_id\":1}",
+      "{\"endpoint_id\":\"ep\\u0000other\"}", "{\"endpoint_id\":\"bad\xc0\xaf\"}",
+      "{\"process_start_key\":\"1\",\"process_start_key\":\"2\"}",
+      "{\"pid\":42,\"unknown_scope\":1}", "{\"fields\":[\"pid\"]}", "{\"max_bytes\":512}"};
+  for (size_t i = 0; i < COUNT_OF(invalid_queries); ++i)
+    require_true(!validate("rtq_query", invalid_queries[i], reason, sizeof(reason)) && reason[0],
+        "cached query retains strict endpoint and unknown-field rejection");
+  char endpoint[129]; memset(endpoint, 'e', sizeof(endpoint)); endpoint[127] = 0;
+  snprintf(payload, sizeof(payload), "{\"endpoint_id\":\"%s\"}", endpoint);
+  require_true(validate("rtq_query", payload, reason, sizeof(reason)), "cached endpoint fits exact scope buffer");
+  endpoint[127] = 'e'; endpoint[128] = 0;
+  snprintf(payload, sizeof(payload), "{\"endpoint_id\":\"%s\"}", endpoint);
+  require_true(!validate("rtq_query", payload, reason, sizeof(reason)), "cached endpoint cannot be truncated");
+}
+
+static void test_parent_context_contract(void) {
+  const char *payload = "{\"pid\":42,\"endpoint_id\":\"ep-1\",\"source_event_id\":\"source-1\","
+      "\"process_start_key\":\"18446744073709551615\",\"process_creation_filetime_100ns\":\"133700000000000001\","
+      "\"view\":\"parent_context\",\"fields\":[\"name\"],\"max_bytes\":2048,\"from_ns\":\"100\",\"until_ns\":\"200\"}";
+  char reason[256]; EdrParentContextRequest request;
+  require_true(validate("rtr_process_tree", payload, reason, sizeof(reason)), "bounded generation-bound parent context accepted");
+  require_true(edr_command_parent_context_request_parse((const uint8_t *)payload, strlen(payload), &request, reason, sizeof(reason)) &&
+      request.child_pid == 42 && request.child_process_start_key == UINT64_MAX && request.fields == 1 && request.max_bytes == 2048 &&
+      !strcmp(request.source_event_id, "source-1"), "executor receives exact parsed scope");
+  const char *changes[][2] = {
+      {"\"fields\":[\"name\"]", "\"fields\":[\"name\",\"cmdline\"]"},
+      {"\"max_bytes\":2048", "\"max_bytes\":16383"},
+  };
+  for (size_t i=0;i<COUNT_OF(changes);i++) {
+    char modified[1024]; const char *at=strstr(payload,changes[i][0]);
+    snprintf(modified,sizeof(modified),"%.*s%s%s",(int)(at-payload),payload,changes[i][1],at+strlen(changes[i][0]));
+    require_true(validate("rtr_process_tree",modified,reason,sizeof(reason)),"explicit fields and real detail cap supported");
+  }
+  const char *invalid[][2] = {
+      {"\"source_event_id\":\"source-1\"", "\"source_event_id\":\"\""},
+      {"\"process_start_key\":\"18446744073709551615\"", "\"process_start_key\":\"18446744073709551616\""},
+      {"\"process_start_key\":\"18446744073709551615\"", "\"process_start_key\":18446744073709551615"},
+      {"\"fields\":[\"name\"]", "\"fields\":[\"name\",\"name\"]"},
+      {"\"fields\":[\"name\"]", "\"fields\":[\"name\",\"body\"]"},
+      {"\"fields\":[\"name\"]", "\"fields\":[\"cmdline\"]"},
+      {"\"max_bytes\":2048", "\"max_bytes\":16384"},
+      {"\"until_ns\":\"200\"", "\"until_ns\":\"600000000101\""},
+      {"\"view\":\"parent_context\"", "\"view\":\"tree\""},
+  };
+  for (size_t i=0;i<COUNT_OF(invalid);i++) {
+    char modified[1024]; const char *at=strstr(payload,invalid[i][0]);
+    snprintf(modified,sizeof(modified),"%.*s%s%s",(int)(at-payload),payload,invalid[i][1],at+strlen(invalid[i][0]));
+    require_true(!validate("rtr_process_tree",modified,reason,sizeof(reason)) && reason[0],"parent context rejects scope widening with a cause");
+  }
+  require_true(!validate("rtr_process_tree","{\"pid\":42,\"endpoint_id\":\"ep-1\"}",reason,sizeof(reason)),"no PID-only fallback");
+}
+
 int main(void) {
+  test_alert_window_contract();
+  test_parent_context_contract();
   char reason[256];
   const EdrCommandDescriptor *descriptor = edr_command_registry_lookup("RTR_GET_FILE");
   require_true(descriptor != NULL, "registered alias lookup");
@@ -127,6 +232,17 @@ int main(void) {
   require_true(edr_command_contract_signature_required("auto-local-1", "pmfe_scan"),
                "transport cannot bypass signature by spoofing auto command id");
   test_setenv("EDR_COMMAND_ALLOW_UNSIGNED", "1");
+  require_true(edr_command_contract_signature_required("listener", "get_listener_summary_v1"), "listener cannot bypass signature in unsigned mode");
+  require_true(edr_command_contract_signature_required("listener", "GET_LISTENER_SUMMARY_V1"), "listener alias cannot bypass signature");
+#ifdef __linux__
+  require_true(edr_command_contract_signature_required("observe", "containment_observation_v2"),
+               "Linux containment observation requires a signature in unsigned compatibility mode");
+  const char *probe = "{\"initiated_by\":\"system\",\"reason\":\"containment observation: {}\"}";
+  char probe_reason[128];
+  require_true(edr_command_contract_validate("containment_observation_v2", (const uint8_t *)probe,
+                                            strlen(probe), probe_reason, sizeof(probe_reason)),
+               "Linux observation accepts the signed scheduler's audit fields");
+#endif
   require_true(!edr_command_contract_signature_required("cmd-2", "ping"),
                "explicit legacy escape allows unsigned read-only command");
   require_true(edr_command_contract_signature_required("cmd-3", "kill_process"),
@@ -135,8 +251,18 @@ int main(void) {
                "shell command can never be unsigned");
   test_setenv("EDR_COMMAND_ALLOW_UNSIGNED", "0");
 
-  require_true(validate("kill_process", "{\"pid\":42}", reason, sizeof(reason)),
-               "valid pid contract");
+  require_true(validate("kill_process", "{\"pid\":42,\"process_creation_filetime_100ns\":\"134330000000000001\"}", reason, sizeof(reason)),
+               "valid generation-pinned pid contract");
+  const char *bad_identity[] = {
+    "{\"pid\":42}",
+    "{\"pid\":42,\"process_creation_filetime_100ns\":134330000000000001}",
+    "{\"pid\":42,\"process_creation_filetime_100ns\":\"0\"}",
+    "{\"pid\":42,\"process_creation_filetime_100ns\":\"01\"}",
+    "{\"pid\":42,\"process_creation_filetime_100ns\":\"18446744073709551616\"}",
+    "{\"pid\":42,\"process_creation_filetime_100ns\":\"1e17\"}"
+  };
+  for (size_t i = 0; i < sizeof(bad_identity)/sizeof(bad_identity[0]); ++i)
+    require_true(!validate("kill_process", bad_identity[i], reason, sizeof(reason)), "reject missing or lossy generation identity");
   require_true(!validate("kill_process", "{\"pid\":0}", reason, sizeof(reason)),
                "reject non-positive pid");
   require_true(!validate("kill_process", "{\"pid\":\"42\"}", reason, sizeof(reason)),
@@ -191,6 +317,56 @@ int main(void) {
   require_true(!validate("rtq_execute", "{\"file_sha256\":\"abc\"}",
                          reason, sizeof(reason)),
                "reject malformed RTQ SHA256");
+  const char *invalid_rtq[] = {
+    "{\"process_name\":\"powershell\",\"network_remote_port\":443}",
+    "{\"process_pid_min\":200,\"process_pid_max\":100}",
+    "{\"process_pid_max\":2147483648}",
+    "{\"process_pid_min\":4294967295}",
+    "{\"process_pid_min\":-1}",
+    "{\"process_pid_max\":1.5}",
+    "{\"network_proto\":\"T\"}",
+    "{\"network_state\":\"EST\"}",
+    "{\"network_proto\":\"UDP\",\"network_state\":\"ESTABLISHED\"}",
+    "{\"script_content\":\"download\",\"process_cmdline\":\"hidden\"}",
+    "{\"registry_value\":\"Updater\"}",
+    "{\"registry_path\":\"Software\"}",
+    "{\"registry_path\":\" HKLM\\\\Software\"}",
+    "{\"file_sha256\":\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"}",
+    "{\"process_name\":\"\"}",
+    "{\"process_name\":\"   \"}",
+    "{\"process_pid_min\":0}",
+    "{\"network_remote_port\":0}",
+    "{\"process_name\":\"power\\u0000shell\"}",
+    "{\"process_name\":\"bad\xc0\xaf\"}"
+  };
+  for (size_t i = 0; i < COUNT_OF(invalid_rtq); i++) {
+    if (validate("rtq_execute", invalid_rtq[i], reason, sizeof(reason))) {
+      fprintf(stderr, "FAIL: semantically invalid RTQ sample %zu was accepted\n", i);
+      return 1;
+    }
+    require_true(reason[0] != '\0', "invalid RTQ must report an actionable reason");
+  }
+  const char *valid_rtq[] = {
+    "{\"process_pid_min\":10,\"process_pid_max\":20}",
+    "{\"process_pid_min\":1,\"process_pid_max\":2147483647}",
+    "{\"process_name\":\"powershell\",\"process_pid_min\":0,\"process_pid_max\":0}",
+    "{\"script_content\":\"download\",\"process_cmdline\":\"download\",\"script_engine\":\"powershell\"}",
+    "{\"script_engine\":\"powershell\",\"process_name\":\"pwsh\"}",
+    "{\"network_proto\":\"tcp\",\"network_state\":\"SYN-RECV\",\"network_remote_port\":0}",
+    "{\"network_proto\":\"udp\",\"network_state\":\"UNCONN\"}",
+    "{\"registry_path\":\"HKLM\\\\Software\",\"registry_mode\":\"SUBTREE\"}",
+    "{\"registry_path\":\"HKEY_CURRENT_USER\"}",
+    "{\"file_sha256\":\"ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789\"}",
+    "{\"process_name\":\"powershell\",\"registry_path\":\"\",\"registry_mode\":\"\"}",
+    "{\"process_cmdline\":\"literal \\\\u0000 text\"}"
+  };
+  for (size_t i = 0; i < COUNT_OF(valid_rtq); i++) {
+    if (!validate("rtq_execute", valid_rtq[i], reason, sizeof(reason))) {
+      fprintf(stderr, "FAIL: valid RTQ sample %zu: %s\n", i, reason);
+      return 1;
+    }
+  }
+  test_cached_query_identity();
   require_true(validate("velo_query", "{\"scope\":\"inspect_process\",\"pid\":42,\"limit\":100,\"backend\":\"local_collector\",\"provider_requested\":\"auto\",\"fallback_reason\":\"\",\"initiated_by\":\"operator\"}", reason, sizeof(reason)),
                "current backend velo payload satisfies strict contract");
   require_true(validate("REFRESH_ATTACK_SURFACE", "{\"reason\":\"manual attack surface refresh\"}",
@@ -199,6 +375,32 @@ int main(void) {
   require_true(!validate("REFRESH_ATTACK_SURFACE", "{\"reason\":\"manual\",\"requested_at\":\"now\"}",
                          reason, sizeof(reason)),
                "reject the retired attack surface requested_at field");
+  const char *asurf_aliases[] = {"GET_ATTACK_SURFACE", "get_attack_surface", "REFRESH_ATTACK_SURFACE"};
+  const char *asurf_groups[] = {"full", "networkOnly", "inventoryOnly", "policyOnly"};
+  const char *invalid_asurf[] = {
+      "{\"collection_group\":\"listenersOnly\"}", "{\"collection_group\":\"networkonly\"}",
+      "{\"collection_group\":\"\"}", "{\"collection_group\":null}",
+      "{\"collection_group\":1}", "{\"collection_group\":true}",
+      "{\"collection_group\":[]}", "{\"collection_group\":{}}",
+      "{\"collection_group\":\"full\",\"collection_group\":\"policyOnly\"}",
+      "{\"collection_group\":\"networkOnly\",\"unknown\":true}",
+      "{\"collection_group\":\"networkOnly\"} trailing"
+  };
+  for (size_t alias = 0; alias < COUNT_OF(asurf_aliases); ++alias) {
+    require_true(validate(asurf_aliases[alias], "{}", reason, sizeof(reason)),
+                 "legacy attack surface object remains valid");
+    for (size_t group = 0; group < COUNT_OF(asurf_groups); ++group) {
+      char payload[160];
+      snprintf(payload, sizeof(payload), "{\"reason\":\"periodic_attack_surface\",\"collection_group\":\"%s\"}", asurf_groups[group]);
+      require_true(validate(asurf_aliases[alias], payload, reason, sizeof(reason)),
+                   "attack surface periodic group satisfies strict admission");
+    }
+    for (size_t sample = 0; sample < COUNT_OF(invalid_asurf); ++sample)
+      require_true(!validate(asurf_aliases[alias], invalid_asurf[sample], reason, sizeof(reason)),
+                   "invalid attack surface selector remains rejected");
+  }
+  require_true(!validate("noop", "{\"collection_group\":\"networkOnly\"}", reason, sizeof(reason)),
+               "collection_group is specific to attack surface commands");
   require_true(validate("forensic_deep", "{\"scope\":2,\"initiated_by\":\"operator\"}", reason, sizeof(reason)),
                "current deep-forensic payload satisfies strict contract");
   require_true(validate("forensic_targeted", "{\"scope\":\"targeted\",\"reason\":\"triage\",\"timeout_ms\":60000,\"items\":[{\"type\":\"file\",\"path\":\"C:\\\\Temp\\\\a.bin\"}],\"initiated_by\":\"operator\"}", reason, sizeof(reason)),
@@ -215,6 +417,11 @@ int main(void) {
                "reject trailing JSON data");
   require_true(!validate("not_registered", "{}", reason, sizeof(reason)),
                "reject unknown command type");
+  const char *renew="{\"schema\":\"edr.result_delivery_renewal.v1\",\"tenant_id\":\"tenant\",\"endpoint_id\":\"ep\",\"target_command_id\":\"original\",\"target_command_type\":\"rtq_execute\",\"target_kind\":\"result\",\"target_sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"expires_unix_ms\":2000000000000,\"initiated_by\":\"operator\"}";
+  require_true(validate("result_delivery_renewal",renew,reason,sizeof(reason)),"strict scoped renewal contract");
+  test_setenv("EDR_COMMAND_ALLOW_UNSIGNED","1");test_setenv("EDR_COMMAND_ALLOW_UNSIGNED_DANGEROUS","1");
+  require_true(edr_command_contract_signature_required("renew","result_delivery_renewal"),"renewal never accepts unsigned compatibility input");
+  require_true(!validate("result_delivery_renewal","{}",reason,sizeof(reason)),"renewal scope required");
   printf("ok\n");
   return 0;
 }

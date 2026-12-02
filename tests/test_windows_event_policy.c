@@ -57,6 +57,114 @@ static void test_initial_access_artifact_is_suspicious(void) {
   assert(strstr(r.script_snippet, "script_temp_staging") != NULL);
 }
 
+static void test_staging_file_read_is_not_a_drop(void) {
+  static const char *const paths[] = {
+      "C:\\Users\\alice\\AppData\\Local\\Temp\\payload.exe",
+      "C:\\Users\\alice\\AppData\\Local\\Temp\\payload.ps1",
+      "C:\\Users\\Public\\payload.exe",
+      "C:\\Users\\Public\\payload.ps1",
+  };
+  static const char *const processes[] = {"MicrosoftEdgeUpdate.exe", "reader.exe"};
+  for (size_t i = 0u; i < sizeof(paths) / sizeof(paths[0]); ++i) {
+    for (size_t j = 0u; j < sizeof(processes) / sizeof(processes[0]); ++j) {
+      EdrBehaviorRecord r;
+      EdrWindowsEventPolicy p;
+      init_record(&r, EDR_EVENT_FILE_READ);
+      snprintf(r.process_name, sizeof(r.process_name), "%s", processes[j]);
+      snprintf(r.file_path, sizeof(r.file_path), "%s", paths[i]);
+      edr_windows_event_policy_apply(&r);
+      edr_windows_event_policy_evaluate(&r, &p);
+      assert(!p.suspicious && !p.high_value);
+      assert(!p.should_emit && !p.should_persist);
+      assert(r.priority != 0u);
+      assert(strstr(r.script_snippet, "staging") == NULL);
+    }
+  }
+}
+
+static void test_staging_mutations_remain_high_signal(void) {
+  static const EdrEventType types[] = {
+      EDR_EVENT_FILE_CREATE, EDR_EVENT_FILE_WRITE, EDR_EVENT_FILE_RENAME,
+      EDR_EVENT_FILE_DELETE, EDR_EVENT_FILE_PERMISSION_CHANGE,
+  };
+  static const char *const paths[] = {
+      "C:\\Users\\alice\\AppData\\Local\\Temp\\payload.exe",
+      "C:\\Users\\alice\\AppData\\Local\\Temp\\payload.ps1",
+      "C:\\Users\\Public\\payload.exe",
+      "C:\\Users\\Public\\payload.ps1",
+  };
+  for (size_t i = 0u; i < sizeof(types) / sizeof(types[0]); ++i) {
+    for (size_t j = 0u; j < sizeof(paths) / sizeof(paths[0]); ++j) {
+      EdrBehaviorRecord r;
+      EdrWindowsEventPolicy p;
+      init_record(&r, types[i]);
+      snprintf(r.process_name, sizeof(r.process_name), "MicrosoftEdgeUpdate.exe");
+      snprintf(r.file_path, sizeof(r.file_path), "%s", paths[j]);
+      edr_windows_event_policy_apply(&r);
+      edr_windows_event_policy_evaluate(&r, &p);
+      assert(p.suspicious && p.high_value);
+      assert(p.should_emit && p.should_persist);
+      assert(r.priority == 0u);
+    }
+  }
+}
+
+static void test_sensitive_file_reads_remain_high_signal(void) {
+  static const char *const paths[] = {
+      "C:\\Windows\\System32\\config\\SAM",
+      "C:\\Windows\\System32\\config\\SYSTEM",
+      "C:\\Windows\\NTDS\\ntds.dit",
+      "C:\\Users\\alice\\AppData\\Local\\Temp\\lsass.dmp",
+      "C:\\Users\\Public\\sam.save",
+  };
+  for (size_t i = 0u; i < sizeof(paths) / sizeof(paths[0]); ++i) {
+    EdrBehaviorRecord r;
+    EdrWindowsEventPolicy p;
+    init_record(&r, EDR_EVENT_FILE_READ);
+    snprintf(r.process_name, sizeof(r.process_name), "MicrosoftEdgeUpdate.exe");
+    snprintf(r.file_path, sizeof(r.file_path), "%s", paths[i]);
+    edr_windows_event_policy_apply(&r);
+    edr_windows_event_policy_evaluate(&r, &p);
+    assert(p.suspicious && p.high_value);
+    assert(p.should_emit && p.should_persist);
+    assert(r.priority == 0u);
+    assert(strstr(p.tags, "credential_access") != NULL);
+  }
+}
+
+static void test_explicit_priority_file_read_is_preserved(void) {
+  static const char *const paths[] = {
+      "C:\\Users\\alice\\AppData\\Local\\Temp\\payload.exe",
+      "C:\\Users\\Public\\payload.ps1",
+  };
+  static const char *const processes[] = {"MicrosoftEdgeUpdate.exe", "reader.exe"};
+  static const char *const confidence[] = {
+      "", "{\"confidence\":0.7}", "{\"confidence\":0.8}",
+      "{\"confidence\":0.9}", "{\"confidence\":1}",
+  };
+  for (size_t i = 0u; i < sizeof(paths) / sizeof(paths[0]); ++i) {
+    for (size_t j = 0u; j < sizeof(processes) / sizeof(processes[0]); ++j) {
+      for (size_t k = 0u; k < sizeof(confidence) / sizeof(confidence[0]); ++k) {
+        EdrBehaviorRecord r;
+        EdrWindowsEventPolicy p;
+        init_record(&r, EDR_EVENT_FILE_READ);
+        snprintf(r.process_name, sizeof(r.process_name), "%s", processes[j]);
+        snprintf(r.file_path, sizeof(r.file_path), "%s", paths[i]);
+        snprintf(r.detection_context, sizeof(r.detection_context), "%s", confidence[k]);
+        if (k == 0u) r.priority = 0u;
+        edr_windows_event_policy_apply(&r);
+        edr_windows_event_policy_evaluate(&r, &p);
+        assert(p.should_emit && p.should_persist);
+        assert(p.high_value && !p.suspicious && !p.noisy);
+        assert(strstr(p.tags, "prioritized_file_read") != NULL);
+        assert(strstr(r.script_snippet, "drop_in") == NULL);
+        assert(strstr(r.script_snippet, "public_staging") == NULL);
+        if (k == 0u) assert(r.priority == 0u);
+      }
+    }
+  }
+}
+
 static void test_localservice_tfs_dav_cache_is_not_emitted(void) {
   EdrBehaviorRecord r;
   EdrWindowsEventPolicy p;
@@ -108,7 +216,7 @@ static void test_registry_noise_is_not_emitted(void) {
   assert(r.priority == 2u);
 }
 
-static void test_agent_forensic_bundle_is_not_emitted(void) {
+static void test_agent_forensic_marker_preserves_file_classification(void) {
   EdrBehaviorRecord r;
   EdrWindowsEventPolicy p;
   init_record(&r, EDR_EVENT_FILE_WRITE);
@@ -118,10 +226,26 @@ static void test_agent_forensic_bundle_is_not_emitted(void) {
   edr_windows_event_policy_apply(&r);
   edr_windows_event_policy_evaluate(&r, &p);
   assert(p.applies);
-  assert(p.noisy);
+  assert(!p.noisy);
   assert(!p.should_emit);
   assert(!p.should_persist);
-  assert(strstr(p.reason, "agent_internal_forensic") != NULL);
+  assert(strstr(p.reason, "agent_internal_forensic") == NULL);
+  assert(strcmp(p.reason, "ordinary_windows_metadata_only") == 0);
+  assert(strstr(p.tags, "agent_internal_marker") != NULL);
+
+  /* The same path label must not hide an executable/script artifact. */
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Users\\alice\\AppData\\Local\\Temp\\edr_forensic\\cmd_forensic_1\\payload.ps1");
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(p.suspicious && p.should_emit && p.should_persist);
+  assert(strstr(p.tags, "agent_internal_marker") != NULL);
+
+  /* A marker elsewhere in the event must not drop a known webshell path. */
+  snprintf(r.file_path, sizeof(r.file_path), "C:\\inetpub\\wwwroot\\upload\\shell.aspx");
+  snprintf(r.cmdline, sizeof(r.cmdline), "%s", "cmd_forensic_1 source=agent_internal");
+  snprintf(r.detection_context, sizeof(r.detection_context), "%s", "{\"edr_internal\":true}");
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(p.suspicious && p.should_emit && p.should_persist);
 }
 
 static void test_cleanmgr_temp_xml_is_not_emitted(void) {
@@ -488,15 +612,59 @@ static void test_policy_status_counts_drop_reasons(void) {
   assert(strstr(st.last_drop_path, "xml_file_42.xml") != NULL);
 }
 
+static void test_policy_status_marks_overlong_drop_context(void) {
+  EdrBehaviorRecord r;
+  EdrWindowsEventFilterStatus st;
+  edr_windows_event_policy_configure(NULL);
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  memset(r.process_name, 'p', sizeof(r.process_name) - 1u);
+  r.process_name[sizeof(r.process_name) - 1u] = '\0';
+  memset(r.cmdline, 'c', sizeof(r.cmdline) - 1u);
+  r.cmdline[sizeof(r.cmdline) - 1u] = '\0';
+  memset(r.file_path, 'x', sizeof(r.file_path) - 1u);
+  memcpy(r.file_path, "C:\\", 3u);
+  memcpy(r.file_path + sizeof(r.file_path) - 5u, ".tmp", 5u);
+  assert(edr_windows_event_policy_should_emit(&r) == 0);
+  edr_windows_event_policy_get_status(&st);
+  assert(strcmp(st.last_drop_process, "<overlong>") == 0);
+  assert(strcmp(st.last_drop_path, "<overlong>") == 0);
+  assert(strcmp(st.last_drop_cmdline, "<overlong>") == 0);
+}
+
+static void test_registry_hive_path_boundary(void) {
+  static const char *const paths[] = {
+      "C:\\WINDOWS\\system32\\config\\systemprofile\\AppData\\Local\\Microsoft\\Windows\\PowerShell\\StartupProfileData-NonInteractive",
+      "C:\\Windows\\System32\\config\\SYSTEM",
+      "C:/Windows/System32/config/SYSTEM.LOG1",
+      "\\Device\\HarddiskVolume3\\Windows\\System32\\config\\SAM",
+      "C:\\Windows\\System32\\config\\SECURITY.sav",
+      "C:\\Windows\\System32\\config\\SOFTWARE:stream",
+      "C:\\Windows\\System32\\config\\SAMple\\data.txt",
+  };
+  for (size_t i=0; i<sizeof(paths)/sizeof(paths[0]); i++) {
+    EdrBehaviorRecord r; EdrWindowsEventPolicy p;
+    init_record(&r, EDR_EVENT_FILE_WRITE);
+    snprintf(r.file_path,sizeof(r.file_path),"%s",paths[i]);
+    edr_windows_event_policy_evaluate(&r,&p);
+    if (i==0 || i==6) { assert(!p.high_value); assert(!p.suspicious); }
+    else { assert(p.high_value); assert(p.suspicious); assert(p.should_persist); }
+  }
+}
+
 int main(void) {
   edr_windows_event_policy_configure(NULL);
+  test_registry_hive_path_boundary();
   test_webshell_path_is_high_signal();
   test_browser_cache_stays_ring_only();
   test_initial_access_artifact_is_suspicious();
+  test_staging_file_read_is_not_a_drop();
+  test_staging_mutations_remain_high_signal();
+  test_sensitive_file_reads_remain_high_signal();
+  test_explicit_priority_file_read_is_preserved();
   test_localservice_tfs_dav_cache_is_not_emitted();
   test_autorun_registry_is_high_signal();
   test_registry_noise_is_not_emitted();
-  test_agent_forensic_bundle_is_not_emitted();
+  test_agent_forensic_marker_preserves_file_classification();
   test_cleanmgr_temp_xml_is_not_emitted();
   test_system_driver_enumeration_is_not_emitted();
   test_powershell_policy_probe_is_not_emitted();
@@ -517,6 +685,7 @@ int main(void) {
   test_search_protocolhost_cmdline_file_noise_is_not_emitted();
   test_policy_can_be_disabled_by_runtime_config();
   test_policy_status_counts_drop_reasons();
+  test_policy_status_marks_overlong_drop_context();
   puts("windows_event_policy ok");
   return 0;
 }

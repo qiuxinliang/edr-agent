@@ -28,6 +28,8 @@ extern void edr_pmfe_host_policy_shutdown(void);
 #include "edr/config.h"
 #include "edr/edr_log.h"
 #include "edr/error.h"
+#include "edr/process_generation.h"
+#include "pmfe_evidence.h"
 #include "edr/sha256.h"
 #include "edr/response.h"
 #include "pmfe_pe_arch.h"
@@ -48,10 +50,6 @@ extern void edr_pmfe_host_policy_shutdown(void);
 static const EdrConfig *s_pmfe_cfg;
 static EdrPmfeServerScanResultCallback s_server_scan_result_callback;
 static unsigned pmfe_detail_u(const char *d, const char *key);
-
-void edr_pmfe_bind_config(const EdrConfig *cfg) {
-  s_pmfe_cfg = cfg;
-}
 
 const EdrConfig *edr_pmfe_current_config(void) {
   return s_pmfe_cfg;
@@ -85,11 +83,14 @@ typedef struct {
   uint8_t dns_path;
   uint8_t peek_cap;
   uint8_t server_requested;
+  uint32_t cooldown_ms;
   /** Windows：`VirtualQueryEx` 精扫窗口中心（用户态 VA）；0 表示未指定（全空间候选逻辑不变）。 */
   uint64_t vad_hint_va;
+  EdrPmfeFollowupTask followup;
 } EdrPmfeTask;
 
 static EdrPmfeTask s_task_buf[PMFE_TASK_CAP];
+static EdrPmfeTask s_active_tasks[PMFE_NUM_WORKERS];
 static unsigned s_task_head;
 static unsigned s_task_tail;
 static unsigned s_task_count;
@@ -132,7 +133,10 @@ static HANDLE s_listen_thread;
 static volatile LONG s_listen_stop; /* 1 = exit listen poller */
 static volatile LONG s_shutdown;
 static volatile LONG s_inited;
+static INIT_ONCE s_sync_once = INIT_ONCE_STATIC_INIT;
+static SRWLOCK s_lifecycle_mu = SRWLOCK_INIT;
 #else
+static pthread_mutex_t s_lifecycle_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t s_q_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t s_etw_cd_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t s_q_nonempty = PTHREAD_COND_INITIALIZER;
@@ -146,6 +150,82 @@ static volatile int s_linux_listen_stop;
 static volatile uint64_t s_defer_listen_refresh_at_ms_linux;
 #endif
 #endif
+
+/* Admission, queue state, and publication of ready are owned by s_q_mu.
+ * Synchronizers outlive hot policy restarts, including delayed submitters. */
+static int s_admission_enabled;
+static uint64_t s_run_epoch; /* queue-lock owned; rejects waiters from a prior run */
+#ifdef EDR_PMFE_LIFECYCLE_TESTING
+static void (*s_lifecycle_test_hook)(int phase);
+void edr_pmfe_set_lifecycle_test_hook(void (*hook)(int phase)) {
+  s_lifecycle_test_hook = hook;
+}
+static void pmfe_lifecycle_checkpoint(int phase) {
+  if (s_lifecycle_test_hook) s_lifecycle_test_hook(phase);
+}
+#else
+#define pmfe_lifecycle_checkpoint(phase) ((void)0)
+#endif
+
+#ifdef _WIN32
+static BOOL CALLBACK pmfe_sync_init(PINIT_ONCE once, PVOID parameter, PVOID *context) {
+  (void)once; (void)parameter; (void)context;
+  InitializeCriticalSection(&s_q_mu);
+  InitializeCriticalSection(&s_etw_cd_mu);
+  InitializeConditionVariable(&s_q_nonempty);
+  InitializeConditionVariable(&s_q_nonfull);
+  return TRUE;
+}
+static void pmfe_sync_ensure(void) {
+  (void)InitOnceExecuteOnce(&s_sync_once, pmfe_sync_init, NULL, NULL);
+}
+static void pmfe_lifecycle_lock(void) {
+  pmfe_sync_ensure();
+  AcquireSRWLockExclusive(&s_lifecycle_mu);
+}
+static void pmfe_lifecycle_unlock(void) { ReleaseSRWLockExclusive(&s_lifecycle_mu); }
+static void pmfe_queue_lock(void) { EnterCriticalSection(&s_q_mu); }
+static void pmfe_queue_unlock(void) { LeaveCriticalSection(&s_q_mu); }
+#else
+static void pmfe_sync_ensure(void) {}
+static void pmfe_lifecycle_lock(void) { pthread_mutex_lock(&s_lifecycle_mu); }
+static void pmfe_lifecycle_unlock(void) { pthread_mutex_unlock(&s_lifecycle_mu); }
+static void pmfe_queue_lock(void) { pthread_mutex_lock(&s_q_mu); }
+static void pmfe_queue_unlock(void) { pthread_mutex_unlock(&s_q_mu); }
+#endif
+
+static int pmfe_policy_enabled(const EdrConfig *cfg) {
+  const char *en = getenv("EDR_PMFE_ENABLED");
+  if (en) return en[0] == '1';
+  return cfg && cfg->detection.pmfe_mode != 0 && cfg->resource_limit.pmfe_scans_per_min != 0u;
+}
+
+void edr_pmfe_bind_config(const EdrConfig *cfg) {
+  pmfe_sync_ensure();
+  pmfe_queue_lock();
+  s_pmfe_cfg = cfg;
+  s_admission_enabled = pmfe_policy_enabled(cfg);
+  pmfe_queue_unlock();
+}
+
+static void pmfe_stop_admission(void) {
+  pmfe_queue_lock();
+#ifdef _WIN32
+  InterlockedExchange(&s_inited, 0);
+#else
+  __atomic_store_n(&s_inited, 0, __ATOMIC_RELEASE);
+#endif
+  s_admission_enabled = 0;
+  s_shutdown = 1;
+#ifdef _WIN32
+  WakeAllConditionVariable(&s_q_nonempty);
+  WakeAllConditionVariable(&s_q_nonfull);
+#else
+  pthread_cond_broadcast(&s_q_nonempty);
+  pthread_cond_broadcast(&s_q_nonfull);
+#endif
+  pmfe_queue_unlock();
+}
 
 static EdrEventBus *s_pmfe_bus;
 
@@ -175,9 +255,17 @@ static int pmfe_task_pending_equiv_locked(const EdrPmfeTask *src) {
   }
   for (unsigned i = 0, idx = s_task_head; i < s_task_count; i++, idx = (idx + 1u) % PMFE_TASK_CAP) {
     const EdrPmfeTask *t = &s_task_buf[idx];
+    if (src->followup.association_id[0] || t->followup.association_id[0]) {
+      if (src->followup.association_id[0] && !strcmp(src->followup.association_id,t->followup.association_id)) return 1;
+      continue;
+    }
     if (t->pid == src->pid && t->band == src->band && t->vad_hint_va == src->vad_hint_va && !t->force_deep) {
       return 1;
     }
+  }
+  if (src->followup.association_id[0]) {
+    for (unsigned i=0;i<PMFE_NUM_WORKERS;++i)
+      if (!strcmp(src->followup.association_id,s_active_tasks[i].followup.association_id)) return 1;
   }
   return 0;
 }
@@ -752,23 +840,8 @@ static void pmfe_map_thread_starts(uint32_t pid, EdrPmfeScanResult *result) {
       result->thread_query_failures++;
       continue;
     }
-    uint64_t address = (uint64_t)(uintptr_t)start;
-    for (uint8_t i = 0; i < result->region_count; i++) {
-      EdrPmfeRegionResult *region = &result->regions[i];
-      if (address < region->base || address >= region->base + region->size_bytes) continue;
-      if (region->thread_start_count < EDR_PMFE_MAX_THREAD_STARTS) {
-        EdrPmfeThreadStart *thread_start = &region->thread_starts[region->thread_start_count++];
-        thread_start->tid = entry.th32ThreadID;
-        thread_start->start_address = address;
-      }
-      result->thread_start_matches++;
-      if (!strstr(region->reason, "thread_start")) {
-        strncat(region->reason, ",thread_start",
-                sizeof(region->reason) - strlen(region->reason) - 1u);
-      }
-      if (region->score < 0.92f) region->score = 0.92f;
-      break;
-    }
+    (void)edr_pmfe_region_note_thread(result, entry.th32ThreadID,
+                                      (uint64_t)(uintptr_t)start);
   } while (Thread32Next(snapshot, &entry));
   CloseHandle(snapshot);
 }
@@ -1211,6 +1284,22 @@ static void pmfe_win_vad_deep_scan(HANDLE proc, uint32_t pid, unsigned peek_cap_
                                    uint64_t vad_hint_va, char *extra, size_t extra_cap,
                                    const EdrPmfeTask *task, EdrPmfeScanResult *result) {
   extra[0] = '\0';
+  const char *ave_tmp = getenv("EDR_PMFE_AVE_TEMPFILE");
+  const int do_ave = (ave_tmp && ave_tmp[0] == '1' && s_pmfe_cfg);
+  const char *yara_disabled = getenv("EDR_PMFE_YARA");
+  const int yara_requested = task && task->server_requested && task->cmd_id[0] &&
+                             task->command_context.yara_mode != 2u &&
+                             !(yara_disabled && yara_disabled[0] == '0');
+  const char *dns_disabled = getenv("EDR_PMFE_DNS_DISABLED");
+  const int dns_requested = dns_path && !(dns_disabled && dns_disabled[0] == '1');
+  if (result) {
+    snprintf(result->yara_status, sizeof(result->yara_status), "%s",
+             yara_requested ? "no_candidate" : "disabled");
+    snprintf(result->ave_status, sizeof(result->ave_status), "%s",
+             do_ave ? "no_candidate" : "disabled");
+    snprintf(result->dns_status, sizeof(result->dns_status), "%s",
+             dns_requested ? "no_candidate" : "disabled");
+  }
   const char *peek_ev = getenv("EDR_PMFE_VAD_PEEK");
   int peek_n = (int)peek_cap_req;
   if (peek_ev && peek_ev[0]) {
@@ -1284,10 +1373,9 @@ static void pmfe_win_vad_deep_scan(HANDLE proc, uint32_t pid, unsigned peek_cap_
 
   int mz = 0;
   float ent_max = 0.f;
+  int ave_candidates = 0;
   int ave_probes = 0;
   float ave_max_score = 0.f;
-  const char *ave_tmp = getenv("EDR_PMFE_AVE_TEMPFILE");
-  int do_ave = (ave_tmp && ave_tmp[0] == '1' && s_pmfe_cfg);
 
   size_t sample_max = 64u * 1024u;
   const char *sample_ev = getenv("EDR_PMFE_REGION_SAMPLE_MAX");
@@ -1300,15 +1388,19 @@ static void pmfe_win_vad_deep_scan(HANDLE proc, uint32_t pid, unsigned peek_cap_
     sample_max = (size_t)task->command_context.requested_region_size;
   }
   EdrForensicYaraSession *yara_session = NULL;
-  const char *yara_disabled = getenv("EDR_PMFE_YARA");
-  if (task && task->server_requested && task->cmd_id[0] && task->command_context.yara_mode != 2u &&
-      !(yara_disabled && yara_disabled[0] == '0')) {
+  if (yara_requested) {
     char yara_error[160];
     yara_session = edr_response_yara_session_open(yara_error, sizeof(yara_error));
     if (!yara_session && result && !result->warning[0]) {
       snprintf(result->warning, sizeof(result->warning), "YARA not available: %.180s", yara_error);
     }
+    if (result) {
+      snprintf(result->yara_status, sizeof(result->yara_status), "%s",
+               yara_session ? "running" : "unavailable");
+    }
   }
+  int yara_failed = 0;
+  int ave_failed = 0;
   for (int i = 0; i < peek_n; i++) {
     EdrPmfeRegionResult *region = NULL;
     if (result && result->region_count < EDR_PMFE_MAX_REGIONS) {
@@ -1319,6 +1411,8 @@ static void pmfe_win_vad_deep_scan(HANDLE proc, uint32_t pid, unsigned peek_cap_
       region->size_bytes = (uint64_t)pool[i].size;
       region->protection = (uint32_t)pool[i].protect;
       region->memory_type = (uint32_t)pool[i].type;
+      region->private_executable = (uint8_t)edr_pmfe_windows_private_executable(
+          region->memory_type, region->protection);
       region->score = pool[i].score >= 100.f ? 1.f : pool[i].score / 100.f;
       pmfe_win_protection_name(pool[i].protect, region->protection_name,
                                sizeof(region->protection_name));
@@ -1366,10 +1460,11 @@ static void pmfe_win_vad_deep_scan(HANDLE proc, uint32_t pid, unsigned peek_cap_
       region->bytes_sampled = (uint64_t)br;
       region->entropy = ent;
       region->mz_found = (buf[0] == 'M' && buf[1] == 'Z') ? 1u : 0u;
+      edr_pmfe_region_note_sample(result, region, buf, (size_t)br);
       pmfe_sha256_bytes(buf, (size_t)br, region->sha256);
       if (region->mz_found) {
         strncat(region->reason, ",mz_header", sizeof(region->reason) - strlen(region->reason) - 1u);
-        pmfe_peek_pe_metadata(buf, (size_t)br, region);
+        if (region->image_header_valid) pmfe_peek_pe_metadata(buf, (size_t)br, region);
       }
       if (ent >= 7.2f) {
         strncat(region->reason, ",high_entropy", sizeof(region->reason) - strlen(region->reason) - 1u);
@@ -1381,6 +1476,9 @@ static void pmfe_win_vad_deep_scan(HANDLE proc, uint32_t pid, unsigned peek_cap_
             yara_session, task->cmd_id, buf, (size_t)br, region->yara_hits,
             EDR_PMFE_MAX_YARA_HITS, &yara_count, yara_error, sizeof(yara_error));
         region->yara_hit_count = (uint8_t)yara_count;
+        if (yara_rc != 0) {
+          yara_failed = 1;
+        }
         if (yara_count > 0u) {
           strncat(region->reason, ",yara_match", sizeof(region->reason) - strlen(region->reason) - 1u);
           if (region->score < 0.95f) region->score = 0.95f;
@@ -1394,6 +1492,7 @@ static void pmfe_win_vad_deep_scan(HANDLE proc, uint32_t pid, unsigned peek_cap_
       }
     }
     if (do_ave && buf[0] == 'M' && buf[1] == 'Z' && ave_probes < 3) {
+      ave_candidates++;
       char td[MAX_PATH];
       char tp[MAX_PATH + 80];
       DWORD tdl = GetTempPathA((DWORD)sizeof(td), td);
@@ -1413,13 +1512,28 @@ static void pmfe_win_vad_deep_scan(HANDLE proc, uint32_t pid, unsigned peek_cap_
           ave_probes++;
           if (ar == AVE_OK && avr.final_confidence > ave_max_score) {
             ave_max_score = avr.final_confidence;
+          } else if (ar != AVE_OK) {
+            ave_failed = 1;
           }
+        } else {
+          ave_failed = 1;
         }
+      } else {
+        ave_failed = 1;
       }
     }
     free(buf);
   }
   edr_response_yara_session_close(yara_session);
+  if (result && strcmp(result->yara_status, "running") == 0) {
+    snprintf(result->yara_status, sizeof(result->yara_status), "%s",
+             yara_failed ? "failed" : "completed");
+  }
+  if (result) {
+    snprintf(result->ave_status, sizeof(result->ave_status), "%s",
+             !do_ave ? "disabled" : (ave_failed ? "failed" : (ave_probes > 0 ? "completed" :
+                                                                 (ave_candidates > 0 ? "failed" : "no_candidate"))));
+  }
 
   unsigned dns_ascii_hits = 0;
   unsigned dns_utf16_hits = 0;
@@ -1429,8 +1543,7 @@ static void pmfe_win_vad_deep_scan(HANDLE proc, uint32_t pid, unsigned peek_cap_
   char dns_owner[200];
   dns_sample[0] = '\0';
   dns_owner[0] = '\0';
-  const char *dns_dis = getenv("EDR_PMFE_DNS_DISABLED");
-  if (dns_path && !(dns_dis && dns_dis[0] == '1')) {
+  if (dns_requested) {
     PmfeModuleRange modmap[512];
     int nmod = 0;
     (void)pmfe_module_map_build(proc, modmap, 512, &nmod);
@@ -1440,8 +1553,12 @@ static void pmfe_win_vad_deep_scan(HANDLE proc, uint32_t pid, unsigned peek_cap_
                            nmod);
     }
   }
+  if (result) {
+    snprintf(result->dns_status, sizeof(result->dns_status), "%s",
+             dns_requested ? "completed" : "disabled");
+  }
 
-  if (dns_path && !(dns_dis && dns_dis[0] == '1')) {
+  if (dns_requested) {
     snprintf(extra, extra_cap,
              "vad_peek=%d mz_hits=%d ent_max=%.2f ave_probes=%d ave_max_score=%.3f full_vad=%d | "
              "dns_ascii_hits=%u dns_utf16_hits=%u dns_wire_hits=%u dns_best=%.2f dns_sample=%.80s dns_owner=%.80s",
@@ -1461,7 +1578,8 @@ static void pmfe_win_vad_deep_scan(HANDLE proc, uint32_t pid, unsigned peek_cap_
 }
 
 static int pmfe_scan_windows(const EdrPmfeTask *task, char *detail, size_t detail_cap,
-                             EdrPmfeScanResult *result) {
+                             EdrPmfeScanResult *result,
+                             EdrLiveProcessGeneration *scan_generation) {
   uint32_t pid = task->pid;
   int do_mod = task->module_integrity != 0u;
   unsigned peek_cap = task->peek_cap == 0u ? 4u : (unsigned)task->peek_cap;
@@ -1469,6 +1587,30 @@ static int pmfe_scan_windows(const EdrPmfeTask *task, char *detail, size_t detai
   HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, (DWORD)pid);
   if (!h) {
     snprintf(detail, detail_cap, "pid=%u open_process=failed err=%lu", pid, (unsigned long)GetLastError());
+    return -1;
+  }
+  if (scan_generation) {
+    EdrLiveProcessGeneration observed;
+    FILETIME created, exited, kernel, user;
+    ULARGE_INTEGER created_value;
+    char generation_reason[64];
+    memset(&observed, 0, sizeof(observed));
+    if (edr_process_generation_query_live(h, &observed, generation_reason,
+                                          sizeof(generation_reason)) &&
+        observed.pid == pid && GetProcessTimes(h, &created, &exited, &kernel, &user)) {
+      created_value.LowPart = created.dwLowDateTime;
+      created_value.HighPart = created.dwHighDateTime;
+      if (created_value.QuadPart == observed.creation_filetime_100ns) {
+        *scan_generation = observed;
+      }
+    }
+  }
+  if (task->followup.association_id[0] && (!scan_generation ||
+      scan_generation->process_start_key!=task->followup.process_start_key ||
+      scan_generation->creation_filetime_100ns!=task->followup.process_creation_filetime_100ns)) {
+    snprintf(detail,detail_cap,"pid=%u scan_target_generation=unverified_or_mismatched",pid);
+    if (scan_generation) memset(scan_generation,0,sizeof(*scan_generation));
+    CloseHandle(h);
     return -1;
   }
   if (result) {
@@ -1481,6 +1623,8 @@ static int pmfe_scan_windows(const EdrPmfeTask *task, char *detail, size_t detai
   (void)pmfe_coarse_vad_windows_handle(h, &regions, &cand);
   char vad_extra[896];
   if (result) {
+    snprintf(result->module_integrity_scope, sizeof(result->module_integrity_scope),
+             "%s", do_mod ? "module_header_prefix" : "not_requested");
     result->regions_total = regions;
     result->private_exec = cand;
   }
@@ -1498,16 +1642,17 @@ static int pmfe_scan_windows(const EdrPmfeTask *task, char *detail, size_t detai
 
   if (bm.enum_failed) {
     snprintf(detail, detail_cap,
-             "pid=%u prio=%u band=%u baseline=enum_failed regions=%u private_exec=%u vad_hint=%.64s%s%.240s", pid,
+             "pid=%u private_exec_image_hits=%u prio=%u band=%u baseline=enum_failed regions=%u private_exec=%u vad_hint=%.64s%s%.240s", pid,
+             result ? result->private_exec_image_hits : 0u,
              (unsigned)task->priority, (unsigned)task->band, regions, cand, vh, vad_extra[0] ? " | " : "",
              vad_extra[0] ? vad_extra : "");
   } else {
     const char *stomp_path = bm.first_stomp_path[0] ? bm.first_stomp_path : "-";
     snprintf(detail, detail_cap,
-             "pid=%u prio=%u band=%u baseline_mods=%u stomp_suspicious=%u disk_hash_ok=%u regions=%u private_exec=%u "
+             "pid=%u private_exec_image_hits=%u prio=%u band=%u baseline_mods=%u stomp_suspicious=%u disk_hash_ok=%u regions=%u private_exec=%u "
              "first_stomp=%.200s thread_start=unknown executable_private_page=%u private_page_origin=unknown "
              "cross_process_write=unknown module_path_consistency=%s module_signature=unknown vad_hint=%.64s%s%.240s",
-             pid, (unsigned)task->priority, (unsigned)task->band, bm.module_count, bm.stomp_suspicious, bm.disk_hash_ok,
+             pid, result ? result->private_exec_image_hits : 0u, (unsigned)task->priority, (unsigned)task->band, bm.module_count, bm.stomp_suspicious, bm.disk_hash_ok,
              regions, cand, stomp_path, cand ? 1u : 0u, bm.stomp_suspicious ? "mismatch" : "ok", vh,
              vad_extra[0] ? " | " : "", vad_extra[0] ? vad_extra : "");
     if (result) result->stomp_suspicious = bm.stomp_suspicious;
@@ -1519,6 +1664,7 @@ typedef struct {
   uint64_t lo;
   uint64_t hi;
   float score;
+  uint8_t private_executable;
 } PmfeLinuxMapCand;
 
 typedef struct {
@@ -1526,6 +1672,31 @@ typedef struct {
   uint64_t lo;
   uint64_t hi;
 } PmfeLinuxImod;
+
+/* PMFE detail fields are narrower than a captured domain or module path.
+ * A raw prefix would falsely look like a complete indicator, so preserve a
+ * full value only when it fits and otherwise expose an explicitly labelled
+ * stable digest. */
+static int pmfe_linux_copy_detail_value(char *out, size_t out_cap, const char *value,
+                                        size_t value_len) {
+  char digest[65];
+  if (!out || out_cap == 0u || !value) {
+    return 0;
+  }
+  if (value_len < out_cap) {
+    memcpy(out, value, value_len);
+    out[value_len] = '\0';
+    return 1;
+  }
+  if (sizeof("sha256:") - 1u + sizeof(digest) > out_cap ||
+      edr_sha256_hex((const uint8_t *)value, value_len, digest) != 0) {
+    out[0] = '\0';
+    return 0;
+  }
+  memcpy(out, "sha256:", sizeof("sha256:") - 1u);
+  memcpy(out + sizeof("sha256:") - 1u, digest, sizeof(digest));
+  return 1;
+}
 
 static float pmfe_linux_entropy_bytes(const uint8_t *b, size_t n) {
   if (n == 0u) {
@@ -1658,8 +1829,9 @@ static void pmfe_linux_scan_dns_ascii_buf(const uint8_t *buf, size_t len, unsign
     }
     (*hits)++;
     if (sc > *best_score) {
-      *best_score = sc;
-      snprintf(best_dom, best_cap, "%s", tmp);
+      if (pmfe_linux_copy_detail_value(best_dom, best_cap, tmp, dlen)) {
+        *best_score = sc;
+      }
     }
   }
 }
@@ -1682,16 +1854,61 @@ static int pmfe_linux_map_cand_cmp(const void *a, const void *b) {
   return 0;
 }
 
-static ssize_t pmfe_linux_read_vm(pid_t pid, uint64_t addr, void *buf, size_t len, unsigned *vm_read_failures) {
+static int pmfe_linux_read_start_ticks(int proc_fd, uint64_t *out) {
+  char stat_buf[4096];
+  ssize_t nr;
+  char *p;
+  unsigned field;
+  int fd;
+  if (proc_fd < 0 || !out) {
+    return 0;
+  }
+  *out = 0u;
+  fd = openat(proc_fd, "stat", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return 0;
+  }
+  nr = read(fd, stat_buf, sizeof(stat_buf) - 1u);
+  close(fd);
+  if (nr <= 0) {
+    return 0;
+  }
+  stat_buf[nr] = '\0';
+  p = strrchr(stat_buf, ')');
+  if (!p) {
+    return 0;
+  }
+  p++;
+  for (field = 3u; field <= 22u; field++) {
+    char *end;
+    while (*p == ' ' || *p == '\t') {
+      p++;
+    }
+    if (!*p) {
+      return 0;
+    }
+    if (field != 22u) {
+      p += strcspn(p, " \t\r\n");
+      continue;
+    }
+    *out = (uint64_t)strtoull(p, &end, 10);
+    return end != p && (*end == '\0' || *end == ' ' || *end == '\t' ||
+                        *end == '\r' || *end == '\n') &&
+           *out != 0u;
+  }
+  return 0;
+}
+
+static ssize_t pmfe_linux_read_vm(pid_t pid, int proc_fd, uint64_t addr,
+                                  void *buf, size_t len,
+                                  unsigned *vm_read_failures) {
   struct iovec local = {.iov_base = buf, .iov_len = len};
   struct iovec remote = {.iov_base = (void *)(uintptr_t)addr, .iov_len = len};
   ssize_t r = process_vm_readv(pid, &local, 1, &remote, 1, 0);
   if (r >= 0) {
     return r;
   }
-  char mempath[64];
-  snprintf(mempath, sizeof(mempath), "/proc/%d/mem", (int)pid);
-  int fd = open(mempath, O_RDONLY);
+  int fd = openat(proc_fd, "mem", O_RDONLY | O_CLOEXEC);
   if (fd < 0) {
     if (vm_read_failures) {
       (*vm_read_failures)++;
@@ -1709,7 +1926,8 @@ static ssize_t pmfe_linux_read_vm(pid_t pid, uint64_t addr, void *buf, size_t le
   return pr;
 }
 
-static void pmfe_linux_dns_scan_region(pid_t pid, uint64_t base, uint64_t region_sz, int full_vad,
+static void pmfe_linux_dns_scan_region(pid_t pid, int proc_fd, uint64_t base,
+                                       uint64_t region_sz, int full_vad,
                                        unsigned *ascii_hits, float *dns_best, char *dns_sample, size_t dns_sample_cap,
                                        unsigned *vm_read_failures) {
   size_t cap_kb = full_vad ? PMFE_LINUX_DNS_CAP_FULL : PMFE_LINUX_DNS_CAP;
@@ -1721,7 +1939,8 @@ static void pmfe_linux_dns_scan_region(pid_t pid, uint64_t base, uint64_t region
     if (want > region_sz - off) {
       want = (size_t)(region_sz - off);
     }
-    ssize_t r = pmfe_linux_read_vm(pid, base + (uint64_t)off, chunk, want, vm_read_failures);
+    ssize_t r = pmfe_linux_read_vm(pid, proc_fd, base + (uint64_t)off, chunk,
+                                   want, vm_read_failures);
     if (r <= 0) {
       break;
     }
@@ -1733,7 +1952,8 @@ static void pmfe_linux_dns_scan_region(pid_t pid, uint64_t base, uint64_t region
   }
 }
 
-static void pmfe_linux_run_module_integrity(pid_t pid, const PmfeLinuxImod *mods, int nmods, unsigned *stomp_out,
+static void pmfe_linux_run_module_integrity(pid_t pid, int proc_fd,
+                                            const PmfeLinuxImod *mods, int nmods, unsigned *stomp_out,
                                             unsigned *disk_ok_out, char *first_stomp, size_t first_cap,
                                             unsigned *vm_read_failures) {
   *stomp_out = 0;
@@ -1765,7 +1985,8 @@ static void pmfe_linux_run_module_integrity(pid_t pid, const PmfeLinuxImod *mods
     }
     uint8_t mem_head[4096];
     uint8_t disk_head[4096];
-    ssize_t br = pmfe_linux_read_vm(pid, lo, mem_head, want_read, vm_read_failures);
+    ssize_t br = pmfe_linux_read_vm(pid, proc_fd, lo, mem_head, want_read,
+                                    vm_read_failures);
     if (br < 4) {
       continue;
     }
@@ -1782,7 +2003,11 @@ static void pmfe_linux_run_module_integrity(pid_t pid, const PmfeLinuxImod *mods
       if (memcmp(mem_head, disk_head, cmp) != 0) {
         (*stomp_out)++;
         if (!first_stomp[0]) {
-          snprintf(first_stomp, first_cap, "%s", modpath);
+          size_t modpath_len = strnlen(modpath, sizeof(mods[i].path));
+          if (modpath_len == sizeof(mods[i].path) ||
+              !pmfe_linux_copy_detail_value(first_stomp, first_cap, modpath, modpath_len)) {
+            snprintf(first_stomp, first_cap, "%s", "unavailable:module_path");
+          }
         }
       }
     }
@@ -1794,7 +2019,8 @@ static void pmfe_linux_run_module_integrity(pid_t pid, const PmfeLinuxImod *mods
   }
 }
 
-static int pmfe_scan_linux(const EdrPmfeTask *task, char *detail, size_t detail_cap) {
+static int pmfe_scan_linux(const EdrPmfeTask *task, char *detail, size_t detail_cap,
+                           EdrPmfeScanResult *result) {
   uint32_t pid_u = task->pid;
   pid_t pid = (pid_t)pid_u;
   unsigned peek_cap_req = task->peek_cap == 0u ? 4u : (unsigned)task->peek_cap;
@@ -1804,10 +2030,32 @@ static int pmfe_scan_linux(const EdrPmfeTask *task, char *detail, size_t detail_
   const char *anon_env = getenv("EDR_PMFE_LINUX_ANON_EXEC_ONLY");
   int anon_exec_only = (anon_env && anon_env[0] == '1') ? 1 : 0;
 
-  char mpath[64];
-  snprintf(mpath, sizeof(mpath), "/proc/%u/maps", pid_u);
-  FILE *f = fopen(mpath, "r");
+  char proc_path[64];
+  uint64_t start_ticks = 0u;
+  uint64_t finish_ticks = 0u;
+  snprintf(proc_path, sizeof(proc_path), "/proc/%u", pid_u);
+  int proc_fd = open(proc_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (proc_fd < 0 || !pmfe_linux_read_start_ticks(proc_fd, &start_ticks)) {
+    if (proc_fd >= 0) {
+      close(proc_fd);
+    }
+    snprintf(detail, detail_cap, "pid=%u process_generation_unavailable", pid_u);
+    return -1;
+  }
+  if (result) {
+    ssize_t image_len = readlinkat(proc_fd, "exe", result->image_path,
+                                   sizeof(result->image_path) - 1u);
+    if (image_len > 0) {
+      result->image_path[image_len] = '\0';
+    }
+  }
+  int maps_fd = openat(proc_fd, "maps", O_RDONLY | O_CLOEXEC);
+  FILE *f = maps_fd >= 0 ? fdopen(maps_fd, "r") : NULL;
   if (!f) {
+    if (maps_fd >= 0) {
+      close(maps_fd);
+    }
+    close(proc_fd);
     snprintf(detail, detail_cap, "pid=%u maps_open_failed", pid_u);
     return -1;
   }
@@ -1851,6 +2099,12 @@ static int pmfe_scan_linux(const EdrPmfeTask *task, char *detail, size_t detail_
       pool[np].lo = lo;
       pool[np].hi = hi;
       pool[np].score = sc;
+      /* Linux private file mappings are normal executable images. Only
+       * anonymous/deleted/memfd executable mappings correspond to this signal. */
+      pool[np].private_executable = (uint8_t)(strlen(perms) >= 4u &&
+          perms[2] == 'x' && perms[3] == 'p' &&
+          (!mpathline[0] || edr_pmfe_linux_path_is_memfd(mpathline) ||
+           edr_pmfe_linux_path_is_deleted(mpathline)));
       np++;
     }
     if (do_integrity && strlen(perms) >= 4u && perms[2] == 'x' && perms[3] == 'p' && strchr(mpathline, '/') != NULL &&
@@ -1877,7 +2131,7 @@ static int pmfe_scan_linux(const EdrPmfeTask *task, char *detail, size_t detail_
   char first_stomp[260];
   first_stomp[0] = '\0';
   if (do_integrity && nimods > 0) {
-    pmfe_linux_run_module_integrity(pid, imods, nimods, &stomp, &disk_ok, first_stomp, sizeof(first_stomp),
+    pmfe_linux_run_module_integrity(pid, proc_fd, imods, nimods, &stomp, &disk_ok, first_stomp, sizeof(first_stomp),
                                     &vm_read_failures);
   }
 
@@ -1908,9 +2162,25 @@ static int pmfe_scan_linux(const EdrPmfeTask *task, char *detail, size_t detail_
     if (rsz > 0u && rsz < want) {
       want = (size_t)rsz;
     }
-    ssize_t nr = pmfe_linux_read_vm(pid, base, buf, want, &vm_read_failures);
+    ssize_t nr = pmfe_linux_read_vm(pid, proc_fd, base, buf, want,
+                                    &vm_read_failures);
     if (nr <= 0) {
       continue;
+    }
+    if (result) {
+      EdrPmfeRegionResult sample;
+      memset(&sample, 0, sizeof(sample));
+      sample.base = base;
+      sample.size_bytes = rsz;
+      sample.read_ok = 1u;
+      sample.bytes_sampled = (uint64_t)nr;
+      sample.private_executable = pool[i].private_executable;
+      snprintf(sample.kind, sizeof(sample.kind), "%s",
+               sample.private_executable ? "private_exec" : "mapped");
+      edr_pmfe_region_note_sample(result, &sample, buf, (size_t)nr);
+      if (result->region_count < EDR_PMFE_MAX_REGIONS) {
+        result->regions[result->region_count++] = sample;
+      }
     }
     if ((size_t)nr >= 4u && buf[0] == 0x7f && buf[1] == 'E' && buf[2] == 'L' && buf[3] == 'F') {
       elf++;
@@ -1922,13 +2192,22 @@ static int pmfe_scan_linux(const EdrPmfeTask *task, char *detail, size_t detail_
       }
     }
     if (dns_path && !(dns_dis && dns_dis[0] == '1')) {
-      pmfe_linux_dns_scan_region(pid, base, rsz, full_vad, &dns_ascii_hits, &dns_best_score, dns_sample,
+      pmfe_linux_dns_scan_region(pid, proc_fd, base, rsz, full_vad,
+                                 &dns_ascii_hits, &dns_best_score, dns_sample,
                                  sizeof(dns_sample), &vm_read_failures);
     }
   }
 
   unsigned baseline_mods_u = do_integrity ? (unsigned)nimods : file_exec_maps;
   const char *stomp_disp = first_stomp[0] ? first_stomp : "-";
+
+  if (!pmfe_linux_read_start_ticks(proc_fd, &finish_ticks) ||
+      finish_ticks != start_ticks) {
+    close(proc_fd);
+    snprintf(detail, detail_cap, "pid=%u process_generation_changed", pid_u);
+    return -1;
+  }
+  close(proc_fd);
 
   char extra[720];
   extra[0] = '\0';
@@ -1945,10 +2224,10 @@ static int pmfe_scan_linux(const EdrPmfeTask *task, char *detail, size_t detail_
   }
 
   snprintf(detail, detail_cap,
-           "pid=%u prio=%u band=%u baseline_mods=%u stomp_suspicious=%u disk_hash_ok=%u regions=%u private_exec=%u "
+           "pid=%u private_exec_image_hits=%u prio=%u band=%u baseline_mods=%u stomp_suspicious=%u disk_hash_ok=%u regions=%u private_exec=%u "
            "memfd_exec=%u deleted_exec=%u file_exec_maps=%u first_stomp=%.200s thread_start=unknown executable_private_page=%u "
            "private_page_origin=%s cross_process_write=unknown module_path_consistency=%s module_signature=unknown | %s",
-           pid_u, (unsigned)task->priority, (unsigned)task->band, baseline_mods_u, stomp, disk_ok, regions,
+           pid_u, result ? result->private_exec_image_hits : 0u, (unsigned)task->priority, (unsigned)task->band, baseline_mods_u, stomp, disk_ok, regions,
            private_exec, memfd_exec, deleted_exec, file_exec_maps, stomp_disp, private_exec ? 1u : 0u,
            private_exec > file_exec_maps ? "anonymous_or_memfd" : "file_backed",
            stomp ? "mismatch" : "ok", extra);
@@ -1964,15 +2243,29 @@ static int pmfe_scan_stub(uint32_t pid, char *detail, size_t detail_cap) {
 #endif
 
 static int pmfe_run_scan(const EdrPmfeTask *task, char *detail, size_t detail_cap,
-                         EdrPmfeScanResult *result) {
+                         EdrPmfeScanResult *result,
+                         EdrLiveProcessGeneration *scan_generation) {
+  if (scan_generation) {
+    memset(scan_generation, 0, sizeof(*scan_generation));
+  }
 #ifdef _WIN32
-  return pmfe_scan_windows(task, detail, detail_cap, result);
+  return pmfe_scan_windows(task, detail, detail_cap, result, scan_generation);
 #elif defined(__linux__)
-  int rc = pmfe_scan_linux(task, detail, detail_cap);
+  if (task->followup.association_id[0]) {
+    snprintf(detail,detail_cap,"pid=%u scan_target_generation=unsupported_platform",task->pid);
+    return -1;
+  }
+  int rc = pmfe_scan_linux(task, detail, detail_cap, result);
   if (result) {
+    snprintf(result->yara_status, sizeof(result->yara_status), "%s", "unsupported");
+    snprintf(result->ave_status, sizeof(result->ave_status), "%s", "unsupported");
+    snprintf(result->dns_status, sizeof(result->dns_status), "%s",
+             task->dns_path != 0u ? "completed" : "disabled");
     result->regions_total = pmfe_detail_u(detail, "regions=");
     result->regions_read = pmfe_detail_u(detail, "maps_peek=");
     result->read_failures = pmfe_detail_u(detail, "vm_read_failures=");
+    snprintf(result->module_integrity_scope, sizeof(result->module_integrity_scope),
+             "%s", task->module_integrity ? "file_header_prefix" : "not_requested");
     result->private_exec = pmfe_detail_u(detail, "private_exec=");
     result->memfd_exec = pmfe_detail_u(detail, "memfd_exec=");
     result->deleted_exec = pmfe_detail_u(detail, "deleted_exec=");
@@ -1981,6 +2274,11 @@ static int pmfe_run_scan(const EdrPmfeTask *task, char *detail, size_t detail_ca
   }
   return rc;
 #else
+  if (result) {
+    snprintf(result->yara_status, sizeof(result->yara_status), "%s", "unsupported");
+    snprintf(result->ave_status, sizeof(result->ave_status), "%s", "unsupported");
+    snprintf(result->dns_status, sizeof(result->dns_status), "%s", "unsupported");
+  }
   return pmfe_scan_stub(task->pid, detail, detail_cap);
 #endif
 }
@@ -2057,38 +2355,13 @@ static uint64_t pmfe_wall_time_ns(void) {
 #endif
 }
 
-static void pmfe_query_target_image(uint32_t pid, char *out, size_t cap) {
-  out[0] = '\0';
-#ifdef _WIN32
-  HANDLE ph = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
-  if (!ph) {
-    return;
-  }
-  wchar_t w[1024];
-  DWORD n = 1024u;
-  if (QueryFullProcessImageNameW(ph, 0, w, &n)) {
-    WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)cap, NULL, NULL);
-  }
-  CloseHandle(ph);
-#elif defined(__linux__)
-  char path[64];
-  snprintf(path, sizeof(path), "/proc/%u/exe", pid);
-  ssize_t nr = readlink(path, out, cap - 1u);
-  if (nr > 0) {
-    out[nr] = '\0';
-  }
-#else
-  (void)pid;
-#endif
-}
-
 static uint8_t pmfe_emit_priority(unsigned stomp, unsigned dns_hits, float ave_max,
-                                  unsigned private_exec, unsigned mz_hits, unsigned memfd_exec,
+                                  unsigned private_exec_image_hits, unsigned memfd_exec,
                                   unsigned deleted_exec,
-                                  unsigned thread_start_matches, int injection_observed) {
+                                  unsigned private_exec_thread_starts, int injection_observed) {
   if (stomp > 0u || dns_hits > 0u || ave_max >= 0.65f ||
-      (private_exec > 0u && mz_hits > 0u) ||
-      (thread_start_matches > 0u && private_exec > 0u) || memfd_exec > 0u || deleted_exec > 0u ||
+      private_exec_image_hits > 0u ||
+      private_exec_thread_starts > 0u || memfd_exec > 0u || deleted_exec > 0u ||
       injection_observed) {
     return 0u;
   }
@@ -2101,7 +2374,8 @@ static uint8_t pmfe_emit_priority(unsigned stomp, unsigned dns_hits, float ave_m
  * Linux：`elf_hits=` 仅由 `EDR_PMFE_EMIT_ELF=1` 控制上报，与 `EDR_PMFE_EMIT_MZ` 无关。
  */
 static void pmfe_try_emit_scan_result(const EdrPmfeTask *task, const char *detail,
-                                      const EdrPmfeScanResult *scan_result) {
+                                      const EdrPmfeScanResult *scan_result,
+                                      const EdrLiveProcessGeneration *scan_generation) {
   if (!task || !detail || !detail[0]) {
     return;
   }
@@ -2131,6 +2405,8 @@ static void pmfe_try_emit_scan_result(const EdrPmfeTask *task, const char *detai
   unsigned deleted_exec = scan_result ? scan_result->deleted_exec : pmfe_detail_u(detail, "deleted_exec=");
   unsigned mz_hits = scan_result ? scan_result->mz_hits : (unsigned)(mz > 0 ? mz : (elf > 0 ? elf : 0));
   unsigned thread_start_matches = scan_result ? scan_result->thread_start_matches : 0u;
+  unsigned private_exec_image_hits = scan_result ? scan_result->private_exec_image_hits : 0u;
+  unsigned private_exec_thread_starts = scan_result ? scan_result->private_exec_thread_starts : 0u;
   unsigned read_failures = scan_result ? scan_result->read_failures : pmfe_detail_u(detail, "vm_read_failures=");
   int injection_observed = scan_result && scan_result->injection_observed != 0u;
   char dns_sample[256];
@@ -2146,8 +2422,8 @@ static void pmfe_try_emit_scan_result(const EdrPmfeTask *task, const char *detai
   if (ave_max >= 0.5f) {
     want = 1;
   }
-  if ((private_exec > 0u && mz_hits > 0u) ||
-      (thread_start_matches > 0u && private_exec > 0u) || injection_observed) {
+  if (private_exec_image_hits > 0u ||
+      private_exec_thread_starts > 0u || injection_observed) {
     want = 1;
   }
   if (memfd_exec > 0u || deleted_exec > 0u) {
@@ -2165,8 +2441,9 @@ static void pmfe_try_emit_scan_result(const EdrPmfeTask *task, const char *detai
     return;
   }
 
-  char img[1024];
-  pmfe_query_target_image(task->pid, img, sizeof(img));
+  const char *img = scan_result && scan_result->image_path[0]
+                        ? scan_result->image_path
+                        : "-";
 
   /* 长摘要走 `cmd=` → `cmdline`；`detector`/`score` 仍写入 script_snippet（见 behavior_from_slot 合并逻辑） */
   char cmdline_buf[832];
@@ -2182,37 +2459,9 @@ static void pmfe_try_emit_scan_result(const EdrPmfeTask *task, const char *detai
     }
   }
 
-  float score = 0.f;
-  if (stomp > 0u) {
-    score = 0.92f;
-  }
-  if (dns_hits > 0u) {
-    float s = 0.55f + 0.08f * (float)dns_hits;
-    if (s > score) {
-      score = s;
-    }
-    if (dns_best > score) {
-      score = dns_best;
-    }
-  }
-  if (ave_max > score) {
-    score = ave_max;
-  }
-  if (private_exec > 0u && mz_hits > 0u && score < 0.90f) {
-    score = 0.90f;
-  }
-  if (thread_start_matches > 0u && private_exec > 0u && score < 0.92f) {
-    score = 0.92f;
-  }
-  if (injection_observed && score < 0.94f) {
-    score = 0.94f;
-  }
-  if (memfd_exec > 0u && score < 0.92f) {
-    score = 0.92f;
-  }
-  if (deleted_exec > 0u && score < 0.88f) {
-    score = 0.88f;
-  }
+  float score = edr_pmfe_evidence_score(stomp, dns_hits, dns_best, ave_max,
+      private_exec_image_hits, private_exec_thread_starts, injection_observed,
+      memfd_exec, deleted_exec);
   int clean_followup = shellcode_followup && scan_result && strcmp(scan_result->verdict, "clean") == 0;
   if (clean_followup) {
     score = 0.05f;
@@ -2228,25 +2477,59 @@ static void pmfe_try_emit_scan_result(const EdrPmfeTask *task, const char *detai
   memset(&slot, 0, sizeof(slot));
   slot.timestamp_ns = pmfe_wall_time_ns();
   slot.type = EDR_EVENT_PMFE_SCAN_RESULT;
-  slot.priority = pmfe_emit_priority(stomp, dns_hits, ave_max, private_exec, mz_hits, memfd_exec, deleted_exec,
-                                     thread_start_matches, injection_observed);
+  slot.priority = pmfe_emit_priority(stomp, dns_hits, ave_max, private_exec_image_hits, memfd_exec, deleted_exec,
+                                     private_exec_thread_starts, injection_observed);
   slot.consumed = false;
   slot.attack_surface_hint = 0u;
 
   const char *cid = task->cmd_id[0] ? task->cmd_id : "-";
-  const char *source_alert_id = shellcode_followup ? task->cmd_id + 14u : "";
+  const char *source_alert_id = task->followup.association_id[0] ? task->followup.source_alert_id :
+                              (shellcode_followup ? task->cmd_id + 14u : "");
   const char *status = scan_result && scan_result->status[0] ? scan_result->status : "unknown";
   const char *verdict = scan_result && scan_result->verdict[0] ? scan_result->verdict : "inconclusive";
   int suspicious = strcmp(verdict, "suspicious") == 0;
+  char generation_lines[512];
+  generation_lines[0] = '\0';
+  EdrLiveProcessGeneration expected;
+  const char *generation_source="etw_start_key_live_telemetry";
+  if (task->followup.association_id[0] && (!scan_generation || !scan_generation->process_start_key)) {
+    memset(&expected,0,sizeof(expected)); expected.pid=task->pid;
+    expected.process_start_key=task->followup.process_start_key;
+    expected.creation_filetime_100ns=task->followup.process_creation_filetime_100ns;
+    scan_generation=&expected;
+    generation_source="pmfe_followup_expected_generation";
+  }
+  if (scan_generation && scan_generation->pid == task->pid &&
+      scan_generation->process_start_key != 0u &&
+      scan_generation->creation_filetime_100ns != 0u) {
+    (void)snprintf(generation_lines, sizeof(generation_lines),
+                   "process_start_key=%llu\n"
+                   "process_creation_filetime_100ns=%llu\n"
+                   "process_generation_source=%s\n",
+                   (unsigned long long)scan_generation->process_start_key,
+                   (unsigned long long)scan_generation->creation_filetime_100ns,generation_source);
+  }
+  if (task->followup.association_id[0]) {
+    size_t off=strlen(generation_lines);
+    (void)snprintf(generation_lines+off,sizeof(generation_lines)-off,
+                  "pmfe_association_id=%s\n",task->followup.association_id);
+  }
   int n = snprintf((char *)slot.data, sizeof(slot.data),
                    "ETW1\nprov=pmfe\npid=%u\ncmd_id=%.63s\nfollowup_only=%u\nsource_alert_id=%.63s\n"
+                   "%s"
                    "pmfe_status=%s\npmfe_verdict=%s\nprivate_exec=%u\nmemfd_exec=%u\ndeleted_exec=%u\nmz_hits=%u\n"
                    "stomp_suspicious=%u\nthread_start_matches=%u\nread_failures=%u\n"
+                   "private_exec_image_hits=%u\nprivate_exec_thread_starts=%u\n"
+                   "module_integrity_scope=%s\ninjection_status=%s\n"
                    "injection_observed=%u\nimg=%s\ncmd=%s\nqname=%s\nscore=%.4f\nmitre=%s\n"
                    "detector=pmfe\n",
-                   task->pid, cid, (unsigned)shellcode_followup, source_alert_id, status, verdict,
+                   task->pid, cid, (unsigned)shellcode_followup, source_alert_id,
+                   generation_lines, status, verdict,
                    private_exec, memfd_exec, deleted_exec, mz_hits, stomp, thread_start_matches, read_failures,
-                   (unsigned)injection_observed, img[0] ? img : "-", cmdline_buf,
+                   private_exec_image_hits, private_exec_thread_starts,
+                   scan_result ? scan_result->module_integrity_scope : "unknown",
+                   scan_result ? scan_result->injection_status : "unknown",
+                   (unsigned)injection_observed, img, cmdline_buf,
                    dns_sample[0] ? dns_sample : "-", score,
                    suspicious ? "T1055" : "-");
   if (n < 0 || (size_t)n >= sizeof(slot.data)) {
@@ -2281,7 +2564,7 @@ static uint64_t pmfe_result_unix_ms(void) {
 #endif
 }
 
-static void pmfe_worker_body(void) {
+static void pmfe_worker_body(unsigned worker_index) {
   for (;;) {
     EdrPmfeTask task;
     memset(&task, 0, sizeof(task));
@@ -2295,6 +2578,7 @@ static void pmfe_worker_body(void) {
       break;
     }
     task = s_task_buf[s_task_head];
+    s_active_tasks[worker_index]=task;
     s_task_head = (s_task_head + 1u) % PMFE_TASK_CAP;
     s_task_count--;
     WakeConditionVariable(&s_q_nonfull);
@@ -2309,6 +2593,7 @@ static void pmfe_worker_body(void) {
       break;
     }
     task = s_task_buf[s_task_head];
+    s_active_tasks[worker_index]=task;
     s_task_head = (s_task_head + 1u) % PMFE_TASK_CAP;
     s_task_count--;
     pthread_cond_signal(&s_q_nonfull);
@@ -2317,11 +2602,15 @@ static void pmfe_worker_body(void) {
 
     char detail[1024];
     EdrPmfeScanResult scan_result;
+    EdrLiveProcessGeneration scan_generation;
     memset(&scan_result, 0, sizeof(scan_result));
+    memset(&scan_generation, 0, sizeof(scan_generation));
     snprintf(scan_result.schema, sizeof(scan_result.schema), "%s", EDR_PMFE_RESULT_SCHEMA);
     scan_result.pid = task.pid;
     scan_result.started_unix_ms = pmfe_result_unix_ms();
     scan_result.injection_age_ms = -1;
+    snprintf(scan_result.injection_status, sizeof(scan_result.injection_status),
+             "%s", "unsupported_platform");
     snprintf(scan_result.cross_process_write_status,
              sizeof(scan_result.cross_process_write_status), "%s", "not_observed");
     uint64_t started_clock_ms = pmfe_result_clock_ms();
@@ -2330,7 +2619,8 @@ static void pmfe_worker_body(void) {
 #else
     (void)__atomic_add_fetch(&s_stat_active, 1ul, __ATOMIC_RELAXED);
 #endif
-    int sr = pmfe_run_scan(&task, detail, sizeof(detail), &scan_result);
+    int sr = pmfe_run_scan(&task, detail, sizeof(detail), &scan_result,
+                           &scan_generation);
     (void)sr;
     if (detail[0] == '\0') {
       snprintf(detail, sizeof(detail), "pid=%u scan_failed", task.pid);
@@ -2378,31 +2668,30 @@ static void pmfe_worker_body(void) {
 #ifdef _WIN32
     {
       EdrCorrelationInjectionObservation observation;
-      if (edr_correlation_latest_injection(task.pid, &observation)) {
-        int64_t age_ms = -1;
-        if (observation.event_time_ns > 0) {
-          int64_t event_ms = observation.event_time_ns / 1000000ll;
-          age_ms = (int64_t)scan_result.started_unix_ms - event_ms;
+      int64_t correlation_window_ms = 15ll * 60ll * 1000ll;
+      const char *window_env = getenv("EDR_PMFE_INJECTION_CORRELATION_MS");
+      if (window_env && window_env[0]) {
+        long long configured = strtoll(window_env, NULL, 10);
+        if (configured >= 1000ll && configured <= 24ll * 60ll * 60ll * 1000ll) {
+          correlation_window_ms = configured;
         }
-        int64_t correlation_window_ms = 15ll * 60ll * 1000ll;
-        const char *window_env = getenv("EDR_PMFE_INJECTION_CORRELATION_MS");
-        if (window_env && window_env[0]) {
-          long long configured = strtoll(window_env, NULL, 10);
-          if (configured >= 1000ll && configured <= 24ll * 60ll * 60ll * 1000ll) {
-            correlation_window_ms = configured;
-          }
-        }
-        if (age_ms >= -60000ll && age_ms <= correlation_window_ms) {
-          scan_result.injection_observed = 1u;
-          scan_result.injection_event_time_ns = observation.event_time_ns;
-          scan_result.injection_age_ms = age_ms;
-          snprintf(scan_result.injection_technique,
-                   sizeof(scan_result.injection_technique), "%s",
-                   observation.technique);
-          snprintf(scan_result.injection_source,
-                   sizeof(scan_result.injection_source), "%s",
-                   observation.source);
-        }
+      }
+      snprintf(scan_result.injection_status, sizeof(scan_result.injection_status), "%s",
+               scan_generation.process_start_key && scan_generation.creation_filetime_100ns
+                   ? "not_observed" : "generation_unavailable");
+      if (scan_result.started_unix_ms <= (uint64_t)INT64_MAX / 1000000u &&
+          edr_correlation_latest_injection(&scan_generation,
+              (int64_t)scan_result.started_unix_ms * 1000000ll,
+              correlation_window_ms * 1000000ll, &observation)) {
+        scan_result.injection_observed = 1u;
+        snprintf(scan_result.injection_status, sizeof(scan_result.injection_status), "%s", "observed");
+        scan_result.injection_event_time_ns = observation.event_time_ns;
+        scan_result.injection_age_ms = (int64_t)scan_result.started_unix_ms -
+                                        observation.event_time_ns / 1000000ll;
+        snprintf(scan_result.injection_technique, sizeof(scan_result.injection_technique),
+                 "%s", observation.technique);
+        snprintf(scan_result.injection_source, sizeof(scan_result.injection_source),
+                 "%s", observation.source);
       }
     }
 #endif
@@ -2437,16 +2726,24 @@ static void pmfe_worker_body(void) {
     }
     EDR_LOGV("[pmfe] scan_done %s\n", detail);
     audit_pmfe_line(task.cmd_id[0] ? task.cmd_id : "-", detail);
-    edr_pid_history_pmfe_ingest_scan_detail(task.pid, detail);
-    pmfe_try_emit_scan_result(&task, detail, &scan_result);
+    edr_pid_history_pmfe_ingest_scan_detail(
+        task.pid, scan_generation.process_start_key,
+        scan_generation.creation_filetime_100ns, detail);
+    pmfe_try_emit_scan_result(&task, detail, &scan_result, &scan_generation);
     if (task.server_requested && task.cmd_id[0] && s_server_scan_result_callback) {
       s_server_scan_result_callback(task.cmd_id, task.pid, sr, detail, &scan_result,
                                     &task.command_context);
     }
 
 #ifdef _WIN32
+    EnterCriticalSection(&s_q_mu);
+    memset(&s_active_tasks[worker_index],0,sizeof(s_active_tasks[worker_index]));
+    LeaveCriticalSection(&s_q_mu);
     InterlockedIncrement(&s_stat_completed);
 #else
+    pthread_mutex_lock(&s_q_mu);
+    memset(&s_active_tasks[worker_index],0,sizeof(s_active_tasks[worker_index]));
+    pthread_mutex_unlock(&s_q_mu);
     (void)__atomic_add_fetch(&s_stat_completed, 1ul, __ATOMIC_RELAXED);
 #endif
   }
@@ -2454,14 +2751,12 @@ static void pmfe_worker_body(void) {
 
 #ifdef _WIN32
 static DWORD WINAPI pmfe_worker_main(void *arg) {
-  (void)arg;
-  pmfe_worker_body();
+  pmfe_worker_body((unsigned)(uintptr_t)arg);
   return 0;
 }
 #else
 static void *pmfe_worker_main(void *arg) {
-  (void)arg;
-  pmfe_worker_body();
+  pmfe_worker_body((unsigned)(uintptr_t)arg);
   return NULL;
 }
 #endif
@@ -2549,13 +2844,13 @@ static void *pmfe_linux_listen_poll_main(void *arg) {
   __atomic_store_n(&s_defer_listen_refresh_at_ms_linux, 0, __ATOMIC_RELEASE);
   for (;;) {
     for (int i = 0; i < 60; i++) {
-      if (s_linux_listen_stop) {
+      if (__atomic_load_n(&s_linux_listen_stop, __ATOMIC_ACQUIRE)) {
         return NULL;
       }
       pmfe_linux_try_deferred_listen_refresh();
       sleep(1);
     }
-    if (s_linux_listen_stop) {
+    if (__atomic_load_n(&s_linux_listen_stop, __ATOMIC_ACQUIRE)) {
       break;
     }
     edr_pmfe_listen_table_refresh();
@@ -2579,170 +2874,150 @@ void edr_pmfe_on_process_lifecycle_hint(void) {
 void edr_pmfe_on_process_lifecycle_hint(void) {}
 #endif
 
-EdrError edr_pmfe_init(void) {
-  const char *en = getenv("EDR_PMFE_ENABLED");
-  if (en && en[0] == '0') {
-    EDR_LOGV("%s", "[pmfe] disabled (EDR_PMFE_ENABLED=0)\n");
+static EdrError pmfe_init_locked(void) {
+  pmfe_queue_lock();
+  if (edr_pmfe_is_running()) {
+    pmfe_queue_unlock();
     return EDR_OK;
   }
-  if (en && en[0] != '1') {
-    EDR_LOGV("%s", "[pmfe] disabled (EDR_PMFE_ENABLED must be 0 or 1)\n");
+  if (!pmfe_policy_enabled(s_pmfe_cfg)) {
+    s_admission_enabled = 0;
+    pmfe_queue_unlock();
+    EDR_LOGV("%s", "[pmfe] disabled by endpoint policy or environment\n");
     return EDR_OK;
   }
-  if (!en && (!s_pmfe_cfg || s_pmfe_cfg->detection.pmfe_mode == 0 ||
-              s_pmfe_cfg->resource_limit.pmfe_scans_per_min == 0u)) {
-    EDR_LOGV("%s", "[pmfe] disabled by endpoint policy or zero scan budget\n");
-    return EDR_OK;
-  }
+  s_admission_enabled = 1;
+  s_shutdown = 0;
+  ++s_run_epoch;
+  s_task_head = s_task_tail = s_task_count = 0;
+  memset(s_active_tasks, 0, sizeof(s_active_tasks));
+  pmfe_queue_unlock();
 #ifdef _WIN32
-  if (InterlockedCompareExchange(&s_inited, 1, 0) != 0) {
-    return EDR_OK;
-  }
+  EnterCriticalSection(&s_etw_cd_mu);
+  InterlockedExchange(&s_stat_deduped, 0);
+  InterlockedExchange(&s_stat_cooldown_skipped, 0);
+#else
+  pthread_mutex_lock(&s_etw_cd_mu);
+  __atomic_store_n(&s_stat_deduped, 0ul, __ATOMIC_RELAXED);
+  __atomic_store_n(&s_stat_cooldown_skipped, 0ul, __ATOMIC_RELAXED);
+#endif
+  memset(s_etw_cd_pid, 0, sizeof(s_etw_cd_pid));
+  memset(s_etw_cd_ms, 0, sizeof(s_etw_cd_ms));
+#ifdef _WIN32
+  LeaveCriticalSection(&s_etw_cd_mu);
   edr_pmfe_host_policy_init();
   edr_pmfe_listen_table_refresh();
   InterlockedExchange(&s_listen_stop, 0);
   s_listen_thread = CreateThread(NULL, 0, pmfe_listen_poll_main, NULL, 0, NULL);
   if (!s_listen_thread) {
+    pmfe_stop_admission();
     edr_pmfe_host_policy_shutdown();
-    InterlockedExchange(&s_inited, 0);
     return EDR_ERR_INTERNAL;
   }
-  InitializeCriticalSection(&s_q_mu);
-  InitializeCriticalSection(&s_etw_cd_mu);
-  InitializeConditionVariable(&s_q_nonempty);
-  InitializeConditionVariable(&s_q_nonfull);
-  s_shutdown = 0;
-  s_task_head = s_task_tail = s_task_count = 0;
-  InterlockedExchange(&s_stat_deduped, 0);
-  InterlockedExchange(&s_stat_cooldown_skipped, 0);
-  memset(s_etw_cd_pid, 0, sizeof(s_etw_cd_pid));
-  memset(s_etw_cd_ms, 0, sizeof(s_etw_cd_ms));
-  for (int i = 0; i < PMFE_NUM_WORKERS; i++) {
-    s_workers[i] = CreateThread(NULL, 0, pmfe_worker_main, NULL, 0, NULL);
-    if (!s_workers[i]) {
-      s_shutdown = 1;
-      InterlockedExchange(&s_listen_stop, 1);
-      if (s_listen_thread) {
-        WaitForSingleObject(s_listen_thread, 120000);
-        CloseHandle(s_listen_thread);
-        s_listen_thread = NULL;
-      }
-      edr_pmfe_host_policy_shutdown();
-      WakeAllConditionVariable(&s_q_nonempty);
-      for (int j = 0; j < i; j++) {
-        WaitForSingleObject(s_workers[j], INFINITE);
-        CloseHandle(s_workers[j]);
-        s_workers[j] = NULL;
-      }
-      DeleteCriticalSection(&s_etw_cd_mu);
-      DeleteCriticalSection(&s_q_mu);
-      InterlockedExchange(&s_inited, 0);
-      return EDR_ERR_INTERNAL;
-    }
-  }
 #else
-  {
-    int expected = 0;
-    if (!__atomic_compare_exchange_n(&s_inited, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-      return EDR_OK;
-    }
-  }
+  pthread_mutex_unlock(&s_etw_cd_mu);
 #if defined(__linux__)
   edr_pmfe_host_policy_init();
   edr_pmfe_listen_table_refresh();
-  s_linux_listen_stop = 0;
+  __atomic_store_n(&s_linux_listen_stop, 0, __ATOMIC_RELEASE);
   __atomic_store_n(&s_defer_listen_refresh_at_ms_linux, 0, __ATOMIC_RELEASE);
   if (pthread_create(&s_linux_listen_thread, NULL, pmfe_linux_listen_poll_main, NULL) != 0) {
+    pmfe_stop_admission();
     edr_pmfe_host_policy_shutdown();
-    __atomic_store_n(&s_inited, 0, __ATOMIC_RELEASE);
     return EDR_ERR_INTERNAL;
   }
 #endif
-  s_shutdown = 0;
-  s_task_head = s_task_tail = s_task_count = 0;
-  __atomic_store_n(&s_stat_deduped, 0ul, __ATOMIC_RELAXED);
-  __atomic_store_n(&s_stat_cooldown_skipped, 0ul, __ATOMIC_RELAXED);
-  memset(s_etw_cd_pid, 0, sizeof(s_etw_cd_pid));
-  memset(s_etw_cd_ms, 0, sizeof(s_etw_cd_ms));
+#endif
+  pmfe_lifecycle_checkpoint(EDR_PMFE_TEST_INIT_WORKERS);
   for (int i = 0; i < PMFE_NUM_WORKERS; i++) {
-    int pr = pthread_create(&s_workers[i], NULL, pmfe_worker_main, NULL);
-    if (pr != 0) {
-      s_shutdown = 1;
-      pthread_cond_broadcast(&s_q_nonempty);
+#ifdef _WIN32
+    s_workers[i] = CreateThread(NULL, 0, pmfe_worker_main, (void *)(uintptr_t)i, 0, NULL);
+    int created = s_workers[i] != NULL;
+#else
+    int created = pthread_create(&s_workers[i], NULL, pmfe_worker_main, (void *)(uintptr_t)i) == 0;
+#endif
+    if (!created) {
+      pmfe_stop_admission();
       for (int j = 0; j < i; j++) {
+#ifdef _WIN32
+        WaitForSingleObject(s_workers[j], INFINITE);
+        CloseHandle(s_workers[j]);
+        s_workers[j] = NULL;
+#else
         pthread_join(s_workers[j], NULL);
+#endif
       }
-#if defined(__linux__)
-      s_linux_listen_stop = 1;
+#ifdef _WIN32
+      InterlockedExchange(&s_listen_stop, 1);
+      WaitForSingleObject(s_listen_thread, INFINITE);
+      CloseHandle(s_listen_thread);
+      s_listen_thread = NULL;
+      edr_pmfe_host_policy_shutdown();
+#elif defined(__linux__)
+      __atomic_store_n(&s_linux_listen_stop, 1, __ATOMIC_RELEASE);
       pthread_join(s_linux_listen_thread, NULL);
       edr_pmfe_host_policy_shutdown();
 #endif
-      __atomic_store_n(&s_inited, 0, __ATOMIC_RELEASE);
-      (void)pr;
       return EDR_ERR_INTERNAL;
     }
   }
-#endif
   edr_pid_history_pmfe_init();
+  pmfe_queue_lock();
+#ifdef _WIN32
+  InterlockedExchange(&s_inited, 1);
+#else
+  __atomic_store_n(&s_inited, 1, __ATOMIC_RELEASE);
+#endif
+  pmfe_queue_unlock();
   EDR_LOGV("[pmfe] init workers=%d queue=%d (listen_table: 60s + deferred; Windows/Linux)\n", PMFE_NUM_WORKERS,
            PMFE_TASK_CAP);
   return EDR_OK;
 }
 
+EdrError edr_pmfe_init(void) {
+  pmfe_lifecycle_lock();
+  EdrError result = pmfe_init_locked();
+  pmfe_lifecycle_unlock();
+  return result;
+}
+
 void edr_pmfe_shutdown(void) {
-#ifdef _WIN32
-  if (!pmfe_atomic_load_long(&s_inited)) {
+  pmfe_lifecycle_lock();
+  if (!edr_pmfe_is_running()) {
+    pmfe_lifecycle_unlock();
     return;
   }
-  EnterCriticalSection(&s_q_mu);
-  s_shutdown = 1;
-  WakeAllConditionVariable(&s_q_nonempty);
-  WakeAllConditionVariable(&s_q_nonfull);
-  LeaveCriticalSection(&s_q_mu);
+  /* Revoke admission before host-policy locks or worker state are dismantled.
+   * A delayed submitter must observe this again under the same queue lock. */
+  pmfe_stop_admission();
   for (int i = 0; i < PMFE_NUM_WORKERS; i++) {
-    if (s_workers[i]) {
-      WaitForSingleObject(s_workers[i], INFINITE);
-      CloseHandle(s_workers[i]);
-      s_workers[i] = NULL;
-    }
-  }
-  InterlockedExchange(&s_listen_stop, 1);
-  if (s_listen_thread) {
-    WaitForSingleObject(s_listen_thread, 120000);
-    CloseHandle(s_listen_thread);
-    s_listen_thread = NULL;
-  }
-  edr_pmfe_host_policy_shutdown();
-  DeleteCriticalSection(&s_etw_cd_mu);
-  DeleteCriticalSection(&s_q_mu);
-  InterlockedExchange(&s_inited, 0);
+#ifdef _WIN32
+    WaitForSingleObject(s_workers[i], INFINITE);
+    CloseHandle(s_workers[i]);
+    s_workers[i] = NULL;
 #else
-  if (!__atomic_load_n(&s_inited, __ATOMIC_ACQUIRE)) {
-    return;
-  }
-  pthread_mutex_lock(&s_q_mu);
-  s_shutdown = 1;
-  pthread_cond_broadcast(&s_q_nonempty);
-  pthread_cond_broadcast(&s_q_nonfull);
-  pthread_mutex_unlock(&s_q_mu);
-  for (int i = 0; i < PMFE_NUM_WORKERS; i++) {
     pthread_join(s_workers[i], NULL);
+#endif
   }
-#if defined(__linux__)
-  s_linux_listen_stop = 1;
-  pthread_join(s_linux_listen_thread, NULL);
-  edr_pmfe_host_policy_shutdown();
-#endif
-  __atomic_store_n(&s_inited, 0, __ATOMIC_RELEASE);
-#endif
 #ifdef _WIN32
+  InterlockedExchange(&s_listen_stop, 1);
+  WaitForSingleObject(s_listen_thread, INFINITE);
+  CloseHandle(s_listen_thread);
+  s_listen_thread = NULL;
+  edr_pmfe_host_policy_shutdown();
   EDR_LOGV("[pmfe] shutdown submitted=%ld completed=%ld dropped=%ld\n", (long)s_stat_submitted,
           (long)s_stat_completed, (long)s_stat_dropped);
 #else
+#if defined(__linux__)
+  __atomic_store_n(&s_linux_listen_stop, 1, __ATOMIC_RELEASE);
+  pthread_join(s_linux_listen_thread, NULL);
+  edr_pmfe_host_policy_shutdown();
+#endif
   EDR_LOGV("[pmfe] shutdown submitted=%lu completed=%lu dropped=%lu\n", (unsigned long)s_stat_submitted,
            (unsigned long)s_stat_completed, (unsigned long)s_stat_dropped);
 #endif
   edr_pid_history_pmfe_shutdown();
+  pmfe_lifecycle_unlock();
 }
 
 int edr_pmfe_is_running(void) {
@@ -2860,20 +3135,45 @@ static int pmfe_enqueue_task(const EdrPmfeTask *src) {
   if (!src || src->pid == 0u) {
     return -1;
   }
-#ifdef _WIN32
-  if (!pmfe_atomic_load_long(&s_inited)) {
+  if (!edr_pmfe_is_running()) {
     return -1;
   }
-  EnterCriticalSection(&s_q_mu);
+  pmfe_lifecycle_checkpoint(EDR_PMFE_TEST_SUBMIT_LOCK);
+  pmfe_queue_lock();
+  if (!edr_pmfe_is_running() || !s_admission_enabled || s_shutdown) {
+    pmfe_queue_unlock();
+    return -1;
+  }
+  /* Host policy owns a listening-table lock that is recreated on restart.
+   * Shutdown must first obtain this queue lock to revoke readiness, so no
+   * priority computation can overlap host-policy teardown. */
+  EdrPmfeTask task = *src;
+  task.priority = (uint8_t)edr_pmfe_compute_priority(task.pid);
+  if (task.priority == EDR_PMFE_PRIO_IGNORE) {
+    pmfe_queue_unlock();
+    return -1;
+  }
+  if (!pmfe_etw_cooldown_pass(task.pid, task.cooldown_ms)) {
+    pmfe_queue_unlock();
+    pmfe_stat_inc_cooldown_skipped();
+    return 1;
+  }
+  pmfe_task_fill_scope(&task);
+  if (task.server_requested && task.command_context.requested_region_base != 0ull) {
+    task.vad_hint_va = task.command_context.requested_region_base;
+    task.full_vad = 0u;
+    task.peek_cap = 1u;
+  }
+  src = &task;
+  uint64_t run_epoch = s_run_epoch;
   if (pmfe_task_pending_equiv_locked(src)) {
-    LeaveCriticalSection(&s_q_mu);
+    pmfe_queue_unlock();
     pmfe_stat_inc_deduped();
     return 1;
   }
-  while (s_task_count >= PMFE_TASK_CAP && !s_shutdown) {
-    SleepConditionVariableCS(&s_q_nonfull, &s_q_mu, 2000);
-  }
-  if (s_shutdown || s_task_count >= PMFE_TASK_CAP) {
+#ifdef _WIN32
+  if (s_shutdown || !s_admission_enabled || !edr_pmfe_is_running() ||
+      s_run_epoch != run_epoch || s_task_count >= PMFE_TASK_CAP) {
     LeaveCriticalSection(&s_q_mu);
     InterlockedIncrement(&s_stat_dropped);
     return -1;
@@ -2885,22 +3185,8 @@ static int pmfe_enqueue_task(const EdrPmfeTask *src) {
   WakeAllConditionVariable(&s_q_nonempty);
   LeaveCriticalSection(&s_q_mu);
 #else
-  if (!__atomic_load_n(&s_inited, __ATOMIC_ACQUIRE)) {
-    return -1;
-  }
-  pthread_mutex_lock(&s_q_mu);
-  if (pmfe_task_pending_equiv_locked(src)) {
-    pthread_mutex_unlock(&s_q_mu);
-    pmfe_stat_inc_deduped();
-    return 1;
-  }
-  while (s_task_count >= PMFE_TASK_CAP && !s_shutdown) {
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += 2;
-    (void)pthread_cond_timedwait(&s_q_nonfull, &s_q_mu, &ts);
-  }
-  if (s_shutdown || s_task_count >= PMFE_TASK_CAP) {
+  if (s_shutdown || !s_admission_enabled || !edr_pmfe_is_running() ||
+      s_run_epoch != run_epoch || s_task_count >= PMFE_TASK_CAP) {
     pthread_mutex_unlock(&s_q_mu);
     (void)__atomic_add_fetch(&s_stat_dropped, 1ul, __ATOMIC_RELAXED);
     return -1;
@@ -2929,10 +3215,6 @@ int edr_pmfe_submit_server_scan_ex(const char *command_id, uint32_t pid,
     return -1;
   }
 #endif
-  EdrPmfeScanPriority pr = edr_pmfe_compute_priority(pid);
-  if (pr == EDR_PMFE_PRIO_IGNORE) {
-    return -1;
-  }
   EdrPmfeTask t;
   memset(&t, 0, sizeof(t));
   t.pid = pid;
@@ -2942,16 +3224,9 @@ int edr_pmfe_submit_server_scan_ex(const char *command_id, uint32_t pid,
   if (context) {
     t.command_context = *context;
   }
-  t.priority = (uint8_t)pr;
   t.band = (uint8_t)EDR_PMFE_BAND_P0;
   t.force_deep = 1u;
   t.server_requested = 1u;
-  pmfe_task_fill_scope(&t);
-  if (context && context->requested_region_base != 0ull) {
-    t.vad_hint_va = context->requested_region_base;
-    t.full_vad = 0u;
-    t.peek_cap = 1u;
-  }
   return pmfe_enqueue_task(&t);
 }
 
@@ -2980,14 +3255,6 @@ int edr_pmfe_submit_etw_scan_ex(const char *reason, uint32_t pid, EdrPmfeTrigger
       cd_ms = (uint32_t)v;
     }
   }
-  if (!pmfe_etw_cooldown_pass(pid, cd_ms)) {
-    pmfe_stat_inc_cooldown_skipped();
-    return 1;
-  }
-  EdrPmfeScanPriority pr = edr_pmfe_compute_priority(pid);
-  if (pr == EDR_PMFE_PRIO_IGNORE) {
-    return -1;
-  }
   EdrPmfeTask t;
   memset(&t, 0, sizeof(t));
   t.pid = pid;
@@ -2995,15 +3262,33 @@ int edr_pmfe_submit_etw_scan_ex(const char *reason, uint32_t pid, EdrPmfeTrigger
     const char *r = reason && reason[0] ? reason : "evt";
     snprintf(t.cmd_id, sizeof(t.cmd_id), "etw:%.48s", r);
   }
-  t.priority = (uint8_t)pr;
+  t.cooldown_ms = cd_ms;
   t.band = (uint8_t)band;
   if ((unsigned)band > (unsigned)EDR_PMFE_BAND_P2) {
     t.band = (uint8_t)EDR_PMFE_BAND_P0;
   }
   t.force_deep = 0u;
   t.vad_hint_va = vad_hint_va;
-  pmfe_task_fill_scope(&t);
   return pmfe_enqueue_task(&t);
+}
+
+int edr_pmfe_submit_associated_scan(const EdrPmfeFollowupTask *followup) {
+  if (!followup || !followup->association_id[0] || !followup->source_alert_id[0] ||
+      !followup->pid || !followup->process_start_key || !followup->process_creation_filetime_100ns ||
+      followup->source_event_time_ns<=0 || followup->band>(uint32_t)EDR_PMFE_BAND_P2) return -1;
+#ifdef _WIN32
+  if (!pmfe_atomic_load_long(&s_inited)) return -1;
+#else
+  if (!__atomic_load_n(&s_inited,__ATOMIC_ACQUIRE)) return -1;
+#endif
+  EdrPmfeTask task; memset(&task,0,sizeof(task));
+  task.pid=followup->pid; task.followup=*followup;
+  /* Retain the complete source alert identifier; legacy reason truncation
+   * cannot establish association identity. */
+  snprintf(task.cmd_id,sizeof(task.cmd_id),"etw:shellcode:%s",followup->source_alert_id);
+  task.band=(uint8_t)followup->band;
+  task.vad_hint_va=followup->vad_hint_va;
+  return pmfe_enqueue_task(&task);
 }
 
 int edr_pmfe_submit_etw_scan(const char *reason, uint32_t pid) {

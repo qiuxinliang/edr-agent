@@ -3,8 +3,10 @@
 #include "edr/security_policy_collect.h"
 
 #include "edr/config.h"
+#include "edr/windows_spawn_lock.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -137,10 +139,15 @@ static int run_command_capture_timeout(const char *cmdline, char *out, size_t ca
   sa.nLength = sizeof(sa);
   sa.bInheritHandle = TRUE;
   HANDLE rd = NULL, wr = NULL;
-  if (!CreatePipe(&rd, &wr, &sa, 0)) {
+  EdrWindowsSpawnLock spawn_lock = { 0 };
+  if (!edr_windows_spawn_lock_acquire(&spawn_lock) ||
+      !CreatePipe(&rd, &wr, &sa, 0) ||
+      !SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0)) {
+    edr_windows_spawn_lock_release(&spawn_lock);
+    if (wr) CloseHandle(wr);
+    if (rd) CloseHandle(rd);
     return -1;
   }
-  (void)SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
   STARTUPINFOA si;
   PROCESS_INFORMATION pi;
   memset(&si, 0, sizeof(si));
@@ -166,6 +173,11 @@ static int run_command_capture_timeout(const char *cmdline, char *out, size_t ca
   BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE,
                            CREATE_NO_WINDOW | CREATE_SUSPENDED,
                            NULL, NULL, &si, &pi);
+  if (ok && !SetHandleInformation(wr, HANDLE_FLAG_INHERIT, 0)) {
+    TerminateProcess(pi.hProcess, ERROR_CANCELLED);
+    ok = FALSE;
+  }
+  edr_windows_spawn_lock_release(&spawn_lock);
   CloseHandle(wr);
   if (!ok) {
     CloseHandle(rd);
@@ -268,7 +280,10 @@ static void collect_win_firewall_rule_summary(const EdrConfig *cfg,
   snprintf(
       cmd, sizeof(cmd),
       "powershell.exe -NoProfile -NoLogo -NonInteractive -Command \""
-      "$ErrorActionPreference='Stop';$wanted=@(%s);"
+      /* Stop recording this short-lived inventory helper's JIT profile before
+       * loading modules. This reduces its cache writes without filtering events. */
+      "$ErrorActionPreference='Stop';[System.Runtime.ProfileOptimization]::StartProfile($null);"
+      "$wanted=@(%s);"
       "$all=@(Get-NetFirewallRule -PolicyStore ActiveStore -ErrorAction Stop);"
       "$enabled=@($all|Where-Object {$_.Enabled -eq $true});"
       "$ia=@($enabled|Where-Object {$_.Direction -eq 'Inbound' -and $_.Action -eq 'Allow'});"
@@ -471,6 +486,8 @@ static void collect_impl(const EdrConfig *cfg, EdrSecurityPolicySnap *o) {
 }
 
 #elif defined(__linux__)
+#include "attack_surface_linux.h"
+#include "cJSON.h"
 
 static int read_small_file(const char *path, char *buf, size_t cap) {
   FILE *fp = fopen(path, "rb");
@@ -484,159 +501,121 @@ static int read_small_file(const char *path, char *buf, size_t cap) {
   return 0;
 }
 
-static FILE *run_cmd_reader(char *const argv[], pid_t *child_out) {
-  if (child_out) {
-    *child_out = -1;
-  }
-  int pfd[2];
-  if (pipe(pfd) != 0) {
-    return NULL;
-  }
-  pid_t pid = fork();
-  if (pid < 0) {
-    close(pfd[0]);
-    close(pfd[1]);
-    return NULL;
-  }
-  if (pid == 0) {
-    close(pfd[0]);
-    (void)dup2(pfd[1], STDOUT_FILENO);
-    close(pfd[1]);
-    execvp(argv[0], argv);
-    _exit(127);
-  }
-  close(pfd[1]);
-  FILE *pf = fdopen(pfd[0], "r");
-  if (!pf) {
-    close(pfd[0]);
-    (void)waitpid(pid, NULL, 0);
-    return NULL;
-  }
-  if (child_out) {
-    *child_out = pid;
-  }
-  return pf;
+typedef struct {
+  unsigned int rules;
+  int filter_active;
+  char inbound[24];
+  char outbound[24];
+} LinuxFirewallRead;
+
+static void record_linux_firewall(EdrSecurityPolicySnap *out, const char *source,
+                                  int enabled, int count_known, unsigned int rules) {
+  out->sp_fw_enabled_known = out->top_fw_enabled_known = 1;
+  out->sp_fw_enabled = out->top_fw_enabled = enabled;
+  snprintf(out->top_fw_profile, sizeof(out->top_fw_profile), "%s", source);
+  out->top_rule_count_known = count_known;
+  if (count_known) out->top_rule_count = (int)rules;
 }
 
-static int popen_one_line(const char *cmd, char *buf, size_t cap) {
-  char *const argv[] = {"sh", "-c", (char *)cmd, NULL};
-  pid_t child = -1;
-  FILE *pf = run_cmd_reader(argv, &child);
-  if (!pf) {
-    return -1;
+static int read_nftables(char *buffer, size_t cap, LinuxFirewallRead *read) {
+  const char *const argv[] = {"nft", "-j", "list", "ruleset", NULL};
+  if (edr_surface_capture(argv, buffer, cap) != EDR_SURFACE_READ_OK) return 0;
+  cJSON *json = cJSON_ParseWithLengthOpts(buffer, strlen(buffer) + 1, NULL, 1);
+  const cJSON *items = cJSON_GetObjectItemCaseSensitive(json, "nftables");
+  int valid = cJSON_IsArray(items);
+  const cJSON *entry;
+  cJSON_ArrayForEach(entry, items) {
+    const cJSON *rule = cJSON_GetObjectItemCaseSensitive(entry, "rule");
+    const cJSON *chain = cJSON_GetObjectItemCaseSensitive(entry, "chain");
+    const char *hook = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(chain, "hook"));
+    const char *type = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(chain, "type"));
+    if (!cJSON_IsObject(entry) || (rule && !cJSON_IsObject(rule))) valid = 0;
+    if (cJSON_IsObject(rule)) ++read->rules;
+    if (hook && type && strcmp(type, "filter") == 0) read->filter_active = 1;
   }
-  if (!fgets(buf, (int)cap, pf)) {
-    buf[0] = 0;
-    (void)fclose(pf);
-    if (child > 0) {
-      (void)waitpid(child, NULL, 0);
-    }
-    return -1;
-  }
-  (void)fclose(pf);
-  if (child > 0) {
-    (void)waitpid(child, NULL, 0);
-  }
-  trim_crlf(buf);
-  return 0;
+  cJSON_Delete(json);
+  return valid;
 }
 
-static int popen_count_lines(const char *cmd) {
-  char *const argv[] = {"sh", "-c", (char *)cmd, NULL};
-  pid_t child = -1;
-  FILE *pf = run_cmd_reader(argv, &child);
-  if (!pf) {
-    return -1;
-  }
-  char line[64];
-  if (!fgets(line, sizeof(line), pf)) {
-    (void)fclose(pf);
-    if (child > 0) {
-      (void)waitpid(child, NULL, 0);
-    }
-    return -1;
-  }
-  (void)fclose(pf);
-  if (child > 0) {
-    (void)waitpid(child, NULL, 0);
-  }
-  trim_crlf(line);
-  return (int)strtol(line, NULL, 10);
+static const char *linux_chain_policy(const char *policy) {
+  if (strcmp(policy, "ACCEPT") == 0) return "ALLOW";
+  if (strcmp(policy, "DROP") == 0) return "BLOCK";
+  return "UNKNOWN";
 }
 
-static void collect_linux_fw(EdrSecurityPolicySnap *o) {
-  int nlines = -1;
-  char ufw[256];
-  if (popen_one_line("sh -c 'command -v ufw >/dev/null && ufw status 2>/dev/null | head -n1'", ufw,
-                     sizeof(ufw)) == 0 &&
-      strstr(ufw, "active")) {
-    o->top_fw_enabled_known = o->sp_fw_enabled_known = 1;
-    o->top_fw_enabled = o->sp_fw_enabled = 1;
-    snprintf(o->top_fw_profile, sizeof(o->top_fw_profile), "%s", "ufw:active");
-    snprintf(o->sp_default_inbound, sizeof(o->sp_default_inbound), "%s", "UNKNOWN");
-    snprintf(o->sp_default_outbound, sizeof(o->sp_default_outbound), "%s", "UNKNOWN");
-  }
-  char pol_in[24] = "UNKNOWN";
-  char pol_out[24] = "UNKNOWN";
-  char *const argv[] = {"iptables", "-S", NULL};
-  pid_t child = -1;
-  FILE *pf = run_cmd_reader(argv, &child);
-  if (pf) {
-    char line[256];
-    while (fgets(line, sizeof(line), pf)) {
-      trim_crlf(line);
-      if (strncmp(line, "-P INPUT ", 9) == 0) {
-        if (strstr(line, "DROP")) {
-          snprintf(pol_in, sizeof(pol_in), "%s", "BLOCK");
-        } else if (strstr(line, "ACCEPT")) {
-          snprintf(pol_in, sizeof(pol_in), "%s", "ALLOW");
-        }
-      } else if (strncmp(line, "-P OUTPUT ", 10) == 0) {
-        if (strstr(line, "DROP")) {
-          snprintf(pol_out, sizeof(pol_out), "%s", "BLOCK");
-        } else if (strstr(line, "ACCEPT")) {
-          snprintf(pol_out, sizeof(pol_out), "%s", "ALLOW");
-        }
+static int read_iptables(const char *program, char *buffer, size_t cap, LinuxFirewallRead *read) {
+  const char *const argv[] = {program, NULL};
+  if (edr_surface_capture(argv, buffer, cap) != EDR_SURFACE_READ_OK) return 0;
+  int valid = 1, filter = 0;
+  char *next = NULL;
+  for (char *line = strtok_r(buffer, "\n", &next); line; line = strtok_r(NULL, "\n", &next)) {
+    if (*line == '*') filter = strcmp(line, "*filter") == 0;
+    else if (strncmp(line, "-A ", 3) == 0) {
+      ++read->rules;
+      if (filter) read->filter_active = 1;
+    } else if (filter && line[0] == ':') {
+      char chain[64], policy[24];
+      if (sscanf(line + 1, "%63s %23s", chain, policy) != 2) {
+        valid = 0;
+        continue;
       }
+      const char *kind = linux_chain_policy(policy);
+      if (strcmp(chain, "INPUT") == 0) snprintf(read->inbound, sizeof(read->inbound), "%s", kind);
+      if (strcmp(chain, "OUTPUT") == 0) snprintf(read->outbound, sizeof(read->outbound), "%s", kind);
+      if (strcmp(kind, "BLOCK") == 0) read->filter_active = 1;
+    } else if (strcmp(line, "COMMIT") == 0) filter = 0;
+    else if (*line && *line != '#' && *line != ':' && strncmp(line, "-P ", 3)) valid = 0;
+  }
+  return valid;
+}
+
+static void collect_linux_fw(EdrSecurityPolicySnap *out) {
+  enum { FIREWALL_OUTPUT_MAX = 512 * 1024 };
+  char *buffer = malloc(FIREWALL_OUTPUT_MAX);
+  if (!buffer) return;
+  LinuxFirewallRead nft = {0}, ipv4 = {0}, ipv6 = {0};
+  int nft_known = read_nftables(buffer, FIREWALL_OUTPUT_MAX, &nft);
+  if (nft_known && nft.filter_active) {
+    record_linux_firewall(out, "nftables", 1, 1, nft.rules);
+    free(buffer);
+    return;
+  }
+  int v4_known = read_iptables("iptables-save", buffer, FIREWALL_OUTPUT_MAX, &ipv4);
+  int v6_known = read_iptables("ip6tables-save", buffer, FIREWALL_OUTPUT_MAX, &ipv6);
+  if (v4_known && ipv4.inbound[0] && (!v6_known || strcmp(ipv4.inbound, ipv6.inbound) == 0)) {
+    snprintf(out->sp_default_inbound, sizeof(out->sp_default_inbound), "%s", ipv4.inbound);
+  }
+  if (v4_known && ipv4.outbound[0] && (!v6_known || strcmp(ipv4.outbound, ipv6.outbound) == 0)) {
+    snprintf(out->sp_default_outbound, sizeof(out->sp_default_outbound), "%s", ipv4.outbound);
+  }
+  if ((v4_known && ipv4.filter_active) || (v6_known && ipv6.filter_active)) {
+    record_linux_firewall(out, "iptables", 1, v4_known && v6_known, ipv4.rules + ipv6.rules);
+    free(buffer);
+    return;
+  }
+  const char *const firewalld[] = {"firewall-cmd", "--state", NULL};
+  const char *const ufw[] = {"/usr/bin/env", "LC_ALL=C", "ufw", "status", NULL};
+  if (edr_surface_capture(firewalld, buffer, FIREWALL_OUTPUT_MAX) == EDR_SURFACE_READ_OK &&
+      strcmp(buffer, "running\n") == 0) {
+    record_linux_firewall(out, "firewalld:running", 1, v4_known && v6_known, ipv4.rules + ipv6.rules);
+  } else {
+    EdrSurfaceRead status = edr_surface_capture(ufw, buffer, FIREWALL_OUTPUT_MAX);
+    char *newline = strchr(buffer, '\n');
+    if (newline) *newline = 0;
+    if ((status == EDR_SURFACE_READ_OK || status == EDR_SURFACE_READ_PARTIAL) &&
+        (!strcmp(buffer, "Status: active") || !strcmp(buffer, "Status: inactive"))) {
+      int active = !strcmp(buffer, "Status: active");
+      record_linux_firewall(out, active ? "ufw:active" : "ufw:inactive", active,
+                            v4_known && v6_known, ipv4.rules + ipv6.rules);
+    } else if (v4_known && v6_known && nft_known) {
+      record_linux_firewall(out, "netfilter", 0, 1, ipv4.rules + ipv6.rules);
+    } else if (nft_known) {
+      snprintf(out->top_fw_profile, sizeof(out->top_fw_profile), "%s", "nftables read successfully");
+      out->top_rule_count_known = 1;
+      out->top_rule_count = (int)nft.rules;
     }
-    (void)fclose(pf);
-    if (child > 0) {
-      (void)waitpid(child, NULL, 0);
-    }
   }
-  nlines = popen_count_lines("sh -c \"iptables-save 2>/dev/null | wc -l\"");
-  if (nlines >= 0) {
-    o->top_rule_count_known = 1;
-    o->top_rule_count = nlines;
-  }
-  if (strcmp(pol_in, "UNKNOWN") != 0 || strcmp(pol_out, "UNKNOWN") != 0 || nlines > 0) {
-    if (!o->sp_fw_enabled_known) {
-      /* 有 iptables 表即认为主机具备包过滤栈；是否“等同 Windows 防火墙开启”不强行等同 */
-      o->sp_fw_enabled_known = 1;
-      o->sp_fw_enabled = (strcmp(pol_in, "BLOCK") == 0 || strcmp(pol_out, "BLOCK") == 0 || nlines > 8);
-      o->top_fw_enabled_known = 1;
-      o->top_fw_enabled = o->sp_fw_enabled;
-      if (!o->top_fw_profile[0]) {
-        snprintf(o->top_fw_profile, sizeof(o->top_fw_profile), "%s", "iptables");
-      }
-    }
-    snprintf(o->sp_default_inbound, sizeof(o->sp_default_inbound), "%s", pol_in);
-    snprintf(o->sp_default_outbound, sizeof(o->sp_default_outbound), "%s", pol_out);
-  }
-  int ac = popen_count_lines("sh -c \"iptables-save 2>/dev/null | grep -c '^-A' || true\"");
-  if (ac >= 0) {
-    o->sp_in_allow_known = o->sp_out_allow_known = 1;
-    o->sp_in_allow = (uint32_t)ac;
-    o->sp_out_allow = 0;
-  }
-  /* nft 存在但 iptables 空时给提示性 profile */
-  if (!o->top_fw_profile[0]) {
-    char nftc[8];
-    if (popen_one_line("sh -c 'command -v nft >/dev/null && echo y || echo n'", nftc, sizeof(nftc)) == 0 &&
-        nftc[0] == 'y') {
-      snprintf(o->top_fw_profile, sizeof(o->top_fw_profile), "%s", "nftables:present");
-    }
-  }
+  free(buffer);
 }
 
 static void collect_linux_os(EdrSecurityPolicySnap *o) {
@@ -667,8 +646,10 @@ static void collect_linux_os(EdrSecurityPolicySnap *o) {
       trim_crlf(o->os_patch);
     }
   }
-  char un[64];
-  if (popen_one_line("uname -r", un, sizeof(un)) == 0 && un[0]) {
+  char un[96];
+  const char *const kernel[] = {"uname", "-r", NULL};
+  if (edr_surface_capture(kernel, un, sizeof(un)) == EDR_SURFACE_READ_OK && un[0]) {
+    trim_crlf(un);
     size_t L = strlen(o->os_patch);
     if (L > 0 && L + strlen(un) + 12u < sizeof(o->os_patch)) {
       snprintf(o->os_patch + L, sizeof(o->os_patch) - L, " (kernel %s)", un);

@@ -7,7 +7,16 @@
 #define EDR_EVENT_FILTER_VERSION_DEFAULT "agent-event-filter-v1"
 
 static EdrWindowsEventFilterConfig g_event_filter_cfg = {
-    1u, 1u, 1u, 1u, 1u, EDR_EVENT_FILTER_VERSION_DEFAULT,
+    .enabled = 1u,
+    .agent_internal_forensic = 1u,
+    .low_value_file_process = 1u,
+    .low_value_file_suffix = 1u,
+    .temp_xml = 1u,
+    .version = EDR_EVENT_FILTER_VERSION_DEFAULT,
+    .low_value_process_names = "",
+    .low_value_suffixes = "",
+    .temp_xml_patterns = "",
+    .agent_internal_patterns = "",
 };
 static uint64_t g_event_filter_evaluated = 0u;
 static uint64_t g_event_filter_dropped = 0u;
@@ -302,7 +311,7 @@ static void mark_noisy(EdrWindowsEventPolicy *p, const char *reason, const char 
   add_tag(p, tag);
 }
 
-static int agent_internal_forensic_activity(const EdrBehaviorRecord *r) {
+static int agent_internal_forensic_marker(const EdrBehaviorRecord *r) {
   if (!r) {
     return 0;
   }
@@ -384,6 +393,30 @@ static void mark_suspicious(EdrWindowsEventPolicy *p, const char *reason, const 
   p->suspicious = 1u;
 }
 
+static int registry_hive_file_path(const char *path) {
+  static const char *const hives[] = {
+      "\\config\\sam", "\\config\\system", "\\config\\security", "\\config\\software"};
+  if (!path) return 0;
+  for (size_t i=0; i<sizeof(hives)/sizeof(hives[0]); i++) {
+    size_t n=strlen(hives[i]);
+    for (const char *at=path; *at; at++) {
+      size_t j=0;
+      while (j<n && at[j] && fold_char(at[j])==hives[i][j]) j++;
+      /* SYSTEMprofile and SAMple are directories, not hive files. Retain
+       * hive logs, backups and alternate streams as sensitive evidence. */
+      if (j==n && (!at[n] || at[n]=='.' || at[n]==':')) return 1;
+    }
+  }
+  return 0;
+}
+
+static int record_has_priority_signal(const EdrBehaviorRecord *r) {
+  return r->priority == 0u || has_ci_path(r->detection_context, "\"confidence\":0.7") ||
+         has_ci_path(r->detection_context, "\"confidence\":0.8") ||
+         has_ci_path(r->detection_context, "\"confidence\":0.9") ||
+         has_ci_path(r->detection_context, "\"confidence\":1");
+}
+
 static void classify_file(const EdrBehaviorRecord *r, EdrWindowsEventPolicy *p) {
   const char *path = r->file_path[0] ? r->file_path : r->exe_path;
   static const char *const web_roots[] = {
@@ -427,8 +460,7 @@ static void classify_file(const EdrBehaviorRecord *r, EdrWindowsEventPolicy *p) 
       "\\windowsapps\\",
   };
   static const char *const cred_files[] = {
-      "\\ntds.dit", "\\config\\sam", "\\config\\system", "\\config\\security",
-      "\\config\\software", "lsass.dmp", "\\lsass", "\\sam.save", "\\system.save",
+      "\\ntds.dit", "lsass.dmp", "\\lsass", "\\sam.save", "\\system.save",
   };
   if (r->file_path[0] && !file_path_usable_for_policy(r->file_path)) {
     mark_noisy(p, "invalid_file_path_metadata", "metadata_only");
@@ -442,9 +474,11 @@ static void classify_file(const EdrBehaviorRecord *r, EdrWindowsEventPolicy *p) 
     mark_noisy(p, "empty_file_metadata", "metadata_only");
     return;
   }
-  if (g_event_filter_cfg.agent_internal_forensic && agent_internal_forensic_activity(r)) {
-    mark_noisy(p, "agent_internal_forensic", "agent_internal");
-    return;
+  if (g_event_filter_cfg.agent_internal_forensic && agent_internal_forensic_marker(r)) {
+    /* Paths and command/context labels can be supplied by any process. Keep
+     * the configured diagnostic hint without granting a telemetry or P0
+     * exemption; the ordinary file classification still runs below. */
+    add_tag(p, "agent_internal_marker");
   }
   if (has_ci_path(path, "__PSScriptPolicyTest_")) {
     mark_noisy(p, "powershell_script_policy_probe", "noise_powershell_policy");
@@ -498,7 +532,7 @@ static void classify_file(const EdrBehaviorRecord *r, EdrWindowsEventPolicy *p) 
     return;
   }
 
-  if (any_contains(path, cred_files, sizeof(cred_files) / sizeof(cred_files[0]))) {
+  if (registry_hive_file_path(path) || any_contains(path, cred_files, sizeof(cred_files) / sizeof(cred_files[0]))) {
     mark_suspicious(p, "credential_store_or_dump_path", "credential_access");
   }
   if (any_contains(path, web_roots, sizeof(web_roots) / sizeof(web_roots[0]))) {
@@ -531,7 +565,15 @@ static void classify_file(const EdrBehaviorRecord *r, EdrWindowsEventPolicy *p) 
     return;
   }
   if (any_contains(path, user_temp_dirs, sizeof(user_temp_dirs) / sizeof(user_temp_dirs[0]))) {
-    if (any_ends(path, script_exts, sizeof(script_exts) / sizeof(script_exts[0]))) {
+    /* Reading an existing staging artifact does not establish a file drop.
+     * Preserve an independent priority signal before ordinary noise filters. */
+    if (r->type == EDR_EVENT_FILE_READ) {
+      if (record_has_priority_signal(r) &&
+          (any_ends(path, script_exts, sizeof(script_exts) / sizeof(script_exts[0])) ||
+           any_ends(path, executable_exts, sizeof(executable_exts) / sizeof(executable_exts[0])))) {
+        mark_high(p, "prioritized_staging_file_read", "prioritized_file_read");
+      }
+    } else if (any_ends(path, script_exts, sizeof(script_exts) / sizeof(script_exts[0]))) {
       mark_suspicious(p, "script_drop_in_user_temp_path", "script_temp_staging");
     } else if (any_ends(path, executable_exts, sizeof(executable_exts) / sizeof(executable_exts[0]))) {
       mark_suspicious(p, "executable_drop_in_user_temp_path", "executable_temp_staging");
@@ -541,7 +583,7 @@ static void classify_file(const EdrBehaviorRecord *r, EdrWindowsEventPolicy *p) 
       has_ci_path(r->script_snippet, "ransom_note_burst=1")) {
     mark_suspicious(p, "ransomware_note_or_file_burst", "ransomware_behavior");
   }
-  if (has_ci_path(path, "\\users\\public\\") &&
+  if (r->type != EDR_EVENT_FILE_READ && has_ci_path(path, "\\users\\public\\") &&
       (any_ends(path, executable_exts, sizeof(executable_exts) / sizeof(executable_exts[0])) ||
        any_ends(path, script_exts, sizeof(script_exts) / sizeof(script_exts[0])))) {
     mark_suspicious(p, "public_directory_execution_artifact", "public_staging");
@@ -673,10 +715,7 @@ void edr_windows_event_policy_evaluate(const EdrBehaviorRecord *r,
     return;
   }
 
-  if (!out->noisy && (r->priority == 0u || has_ci_path(r->detection_context, "\"confidence\":0.7") ||
-      has_ci_path(r->detection_context, "\"confidence\":0.8") ||
-      has_ci_path(r->detection_context, "\"confidence\":0.9") ||
-      has_ci_path(r->detection_context, "\"confidence\":1"))) {
+  if (!out->noisy && record_has_priority_signal(r)) {
     out->should_emit = 1u;
     out->should_persist = 1u;
   }
@@ -731,6 +770,32 @@ static const char *event_filter_record_path(const EdrBehaviorRecord *r) {
   return "";
 }
 
+/* Filter status is an operator-facing explanation, not a second evidence
+ * payload.  Retaining an arbitrary prefix here would make a long path or
+ * command look complete, so surface a stable omission marker instead. */
+static void copy_event_filter_status_text(char *dst, size_t cap, const char *src) {
+  static const char overlong[] = "<overlong>";
+  size_t len;
+  if (!dst || cap == 0u) {
+    return;
+  }
+  dst[0] = '\0';
+  if (!src) {
+    return;
+  }
+  len = strlen(src);
+  if (len >= cap) {
+    if (sizeof(overlong) <= cap) {
+      memcpy(dst, overlong, sizeof(overlong));
+    }
+    return;
+  }
+  if (len > 0u) {
+    memcpy(dst, src, len);
+  }
+  dst[len] = '\0';
+}
+
 static void record_event_filter_decision(const EdrBehaviorRecord *r,
                                          const EdrWindowsEventPolicy *p) {
   if (!p || !p->applies) {
@@ -758,14 +823,17 @@ static void record_event_filter_decision(const EdrBehaviorRecord *r,
              has_ci_path(p->reason, "invalid_file_path_metadata")) {
     g_event_filter_metadata_only++;
   }
-  snprintf(g_event_filter_last_drop_reason, sizeof(g_event_filter_last_drop_reason), "%s",
-           p->reason);
-  snprintf(g_event_filter_last_drop_process, sizeof(g_event_filter_last_drop_process), "%s",
-           r ? r->process_name : "");
-  snprintf(g_event_filter_last_drop_path, sizeof(g_event_filter_last_drop_path), "%s",
-           event_filter_record_path(r));
-  snprintf(g_event_filter_last_drop_cmdline, sizeof(g_event_filter_last_drop_cmdline), "%s",
-           r ? r->cmdline : "");
+  copy_event_filter_status_text(g_event_filter_last_drop_reason,
+                                sizeof(g_event_filter_last_drop_reason), p->reason);
+  copy_event_filter_status_text(g_event_filter_last_drop_process,
+                                sizeof(g_event_filter_last_drop_process),
+                                r ? r->process_name : "");
+  copy_event_filter_status_text(g_event_filter_last_drop_path,
+                                sizeof(g_event_filter_last_drop_path),
+                                event_filter_record_path(r));
+  copy_event_filter_status_text(g_event_filter_last_drop_cmdline,
+                                sizeof(g_event_filter_last_drop_cmdline),
+                                r ? r->cmdline : "");
 }
 
 int edr_windows_event_policy_should_emit(const EdrBehaviorRecord *r) {

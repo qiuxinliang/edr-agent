@@ -60,6 +60,12 @@ int main(void) {
   if (!hit || rule[0] == '\0') {
     return fail("EternalBlue doublepulsar pattern should match (yara or builtin)");
   }
+#ifdef EDR_HAVE_YARA
+  edr_shellcode_known_get_status(&st);
+  if (rules_dir[0] && strcmp(st.last_match_source, "yara") != 0) {
+    return fail("loaded YARA rules must report the positive match");
+  }
+#endif
   printf("ok: shellcode known-exploit match rule=%s source=%s files=%u\n", rule, st.source, st.files_loaded);
 
   edr_shellcode_known_shutdown();

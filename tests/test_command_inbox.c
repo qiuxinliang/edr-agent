@@ -1,4 +1,5 @@
 #include "edr/command_state.h"
+#include "edr/local_evidence_cache.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -7,16 +8,20 @@
 
 #ifdef _WIN32
 #include <process.h>
+#include <windows.h>
 #define TEST_PID _getpid()
 static void test_setenv(const char *name, const char *value) { _putenv_s(name, value); }
 #else
 #include <sys/stat.h>
 #include <unistd.h>
+#include <pthread.h>
 #define TEST_PID getpid()
 static void test_setenv(const char *name, const char *value) { setenv(name, value, 1); }
 #endif
 
-void edr_local_evidence_cache_record_command_result(
+static int s_copy_outcome;
+static unsigned s_copy_calls;
+int edr_local_evidence_cache_record_command_result(
     const char *command_id, const char *command_type, const char *status,
     int execution_status, int exit_code, const char *detail, const char *artifacts) {
   (void)command_id;
@@ -26,6 +31,8 @@ void edr_local_evidence_cache_record_command_result(
   (void)exit_code;
   (void)detail;
   (void)artifacts;
+  ++s_copy_calls;
+  return s_copy_outcome;
 }
 
 static void require_true(int ok, const char *msg) {
@@ -59,19 +66,133 @@ static int only_velo(const char *command_type, void *user) {
   return command_type && strcmp(command_type, "velo_query") == 0;
 }
 
+typedef struct OnceProbe { int rc; } OnceProbe;
+#ifdef _WIN32
+static DWORD WINAPI once_probe(void *opaque) {
+#else
+static void *once_probe(void *opaque) {
+#endif
+  OnceProbe *probe = (OnceProbe *)opaque;
+  probe->rc = edr_command_state_finish_once("cmd-once-concurrent", "collect_forensic", NULL,
+      "ok", 1, 0, "same durable artifact hash and key", "", 1);
+#ifdef _WIN32
+  return 0;
+#else
+  return NULL;
+#endif
+}
+
+static void verify_once_terminals(void) {
+  const char *detail = "artifact sha and object key";
+  require_true(edr_command_state_finish_once("cmd-once", "collect_forensic", NULL,
+      "ok", 1, 0, detail, "", 1) == 0, "first terminal once commit");
+  require_true(edr_command_state_finish_once("cmd-once", "collect_forensic", NULL,
+      "ok", 1, 0, detail, "", 1) == 1, "identical terminal is recognized");
+  EdrCommandStateRecord *pending = calloc(16u, sizeof(*pending));
+  require_true(pending != NULL, "allocate terminal fixture");
+  int n = edr_command_state_collect_pending(pending, 16u), found = -1;
+  for (int i = 0; i < n; ++i) if (!strcmp(pending[i].command_id, "cmd-once")) found = i;
+  require_true(found >= 0, "new once terminal is pending");
+  EdrCommandStateRecord once = pending[found];
+  require_true(edr_command_state_mark_report_retry(&once, "bounded retry", ((int64_t)time(NULL) + 600LL) * 1000LL) == 0,
+      "persist terminal delivery backoff");
+  require_true(edr_command_state_finish_once("cmd-once", "collect_forensic", NULL,
+      "ok", 1, 0, detail, "", 1) == 1, "duplicate does not reset retry state");
+  n = edr_command_state_collect_pending(pending, 16u);
+  for (int i = 0; i < n; ++i)
+    require_true(strcmp(pending[i].command_id, "cmd-once") != 0, "duplicate preserves future backoff");
+  require_true(edr_command_state_mark_reported(&once) == 0, "persist terminal ACK");
+  require_true(edr_command_state_finish_once("cmd-once", "collect_forensic", NULL,
+      "ok", 1, 0, detail, "", 1) == 1, "duplicate keeps ACKed terminal");
+  require_true(edr_command_state_finish_once("cmd-once", "collect_forensic", NULL,
+      "ok", 1, 0, "different hash or key", "", 1) == -2, "conflicting terminal is rejected");
+  require_true(edr_command_state_finish_once("cmd-once", "yara_scan", NULL,
+      "ok", 1, 0, detail, "", 1) == -2, "command type cannot change after final");
+  n = edr_command_state_collect_pending(pending, 16u);
+  for (int i = 0; i < n; ++i)
+    require_true(strcmp(pending[i].command_id, "cmd-once") != 0, "ACK remains authoritative after duplicate/conflict");
+  free(pending);
+  OnceProbe probes[2] = {{-9}, {-9}};
+#ifdef _WIN32
+  HANDLE threads[2];
+  for (int i = 0; i < 2; ++i) {
+    threads[i] = CreateThread(NULL, 0, once_probe, &probes[i], 0, NULL);
+    require_true(threads[i] != NULL, "start competing terminal writer");
+  }
+  require_true(WaitForMultipleObjects(2, threads, TRUE, 10000) == WAIT_OBJECT_0, "join terminal writers");
+  CloseHandle(threads[0]); CloseHandle(threads[1]);
+#else
+  pthread_t threads[2];
+  for (int i = 0; i < 2; ++i) require_true(pthread_create(&threads[i], NULL, once_probe, &probes[i]) == 0,
+      "start competing terminal writer");
+  for (int i = 0; i < 2; ++i) require_true(pthread_join(threads[i], NULL) == 0, "join terminal writer");
+#endif
+  require_true((probes[0].rc == 0 && probes[1].rc == 1) ||
+               (probes[0].rc == 1 && probes[1].rc == 0), "one atomic terminal commit under contention");
+}
+
+typedef struct CapacityProbe { const char *id; int rc; } CapacityProbe;
+#ifdef _WIN32
+static DWORD WINAPI capacity_probe(void *opaque) {
+#else
+static void *capacity_probe(void *opaque) {
+#endif
+  CapacityProbe *probe=opaque;
+  probe->rc=edr_command_state_begin(probe->id,"shell_open",NULL,NULL,NULL);
+#ifdef _WIN32
+  return 0;
+#else
+  return NULL;
+#endif
+}
+static void verify_capacity_contention(const char *state_dir,const char *original) {
+  char path[1024],lock[1100],limit[64];snprintf(path,sizeof(path),"%s/capacity.jsonl",state_dir);
+  snprintf(limit,sizeof(limit),"%llu",(unsigned long long)(5u*EDR_COMMAND_STATE_SERIALIZED_RECORD_CAP));
+  test_setenv("EDR_COMMAND_STATE_DB",path);test_setenv("EDR_COMMAND_STATE_OWNER_BUDGET_BYTES",limit);
+  CapacityProbe probes[2]={{"parallel-a",-9},{"parallel-b",-9}};
+#ifdef _WIN32
+  HANDLE threads[2];
+  for(unsigned i=0;i<2;i++){threads[i]=CreateThread(NULL,0,capacity_probe,&probes[i],0,NULL);require_true(threads[i]!=NULL,"create capacity contender");}
+  require_true(WaitForMultipleObjects(2,threads,TRUE,10000)==WAIT_OBJECT_0,"join capacity contenders");
+  for(unsigned i=0;i<2;i++)CloseHandle(threads[i]);
+#else
+  pthread_t threads[2];
+  for(unsigned i=0;i<2;i++)require_true(pthread_create(&threads[i],NULL,capacity_probe,&probes[i])==0,"create capacity contender");
+  for(unsigned i=0;i<2;i++)require_true(pthread_join(threads[i],NULL)==0,"join capacity contender");
+#endif
+  require_true((probes[0].rc==EDR_COMMAND_STATE_BEGIN_READY && probes[1].rc==EDR_COMMAND_STATE_BEGIN_ERROR) ||
+      (probes[1].rc==EDR_COMMAND_STATE_BEGIN_READY && probes[0].rc==EDR_COMMAND_STATE_BEGIN_ERROR),
+      "one budget reservation wins under concurrent pre-action admission");
+  EdrCommandStateCapacityStats stats;require_true(edr_command_state_get_capacity_stats(&stats)==0,"read capacity ledger");
+  require_true(stats.reserved_owner_count==1 && stats.reserved_bytes==3u*EDR_COMMAND_STATE_SERIALIZED_RECORD_CAP &&
+      stats.new_record_bytes+stats.reserved_bytes+stats.update_headroom_bytes<=stats.budget_bytes,
+      "concurrent owner reservations cannot overcommit");
+  remove(path);snprintf(lock,sizeof(lock),"%s.lock",path);remove(lock);
+  test_setenv("EDR_COMMAND_STATE_DB",original);test_setenv("EDR_COMMAND_STATE_OWNER_BUDGET_BYTES","0");
+}
+
 int main(void) {
   char state_dir[512];
-  char state_path[512];
+  char state_path[sizeof(state_dir) + sizeof("/command_state.jsonl")];
   char inbox_dir[512];
   char ack_dir[512];
   long long suffix = ((long long)time(NULL) * 100000LL) + (long long)TEST_PID;
   snprintf(state_dir, sizeof(state_dir), "./test_command_state_%lld", suffix);
-  snprintf(state_path, sizeof(state_path), "%s/command_state.jsonl", state_dir);
+  {
+    static const char state_filename[] = "/command_state.jsonl";
+    size_t state_dir_len = strlen(state_dir);
+    require_true(state_dir_len + sizeof(state_filename) <= sizeof(state_path),
+                 "state path fixture fits exactly");
+    memcpy(state_path, state_dir, state_dir_len);
+    memcpy(state_path + state_dir_len, state_filename, sizeof(state_filename));
+  }
   snprintf(inbox_dir, sizeof(inbox_dir), "./test_command_inbox_%lld", suffix);
   snprintf(ack_dir, sizeof(ack_dir), "./test_command_ack_%lld", suffix);
   test_setenv("EDR_COMMAND_STATE_DB", state_path);
   test_setenv("EDR_COMMAND_INBOX_DIR", inbox_dir);
   test_setenv("EDR_COMMAND_ACK_DIR", ack_dir);
+  verify_once_terminals();
+  verify_capacity_contention(state_dir,state_path);
 
   EdrSoarCommandMeta meta;
   memset(&meta, 0, sizeof(meta));
@@ -144,11 +265,20 @@ int main(void) {
   require_true(edr_command_state_store_inbox("cmd-inbox-final", "echo",
                                             payload, sizeof(payload) - 1u, &meta) == 0,
                "store final inbox");
+  s_copy_outcome = EDR_EVIDENCE_COMMAND_RESULT_CAPACITY;
+  unsigned copy_calls_before = s_copy_calls;
   require_true(edr_command_state_finish("cmd-inbox-final", "echo", &meta, "ok", 1, 0,
                                         "done", NULL, 0) == 0,
                "persist final command state");
+  require_true(s_copy_calls == copy_calls_before + 1u, "terminal owner attempted detailed local copy");
+  s_copy_outcome = EDR_EVIDENCE_COMMAND_RESULT_STORED;
   n = edr_command_state_collect_inbox(records, 4);
-  require_true(n == 0, "final command is not replayed from inbox");
+  require_true(n == 0, "copy capacity rejection does not replay completed inbox action");
+  EdrCommandStateRecord copy_rejected_owner;
+  int copy_rejected_retries = 0;
+  require_true(edr_command_state_begin("cmd-inbox-final", "echo", &meta,
+      &copy_rejected_retries, &copy_rejected_owner) == EDR_COMMAND_STATE_BEGIN_DUP_FINAL,
+      "copy capacity rejection preserves durable idempotency owner");
 
   EdrSoarCommandMeta replay_meta = meta;
   snprintf(replay_meta.idempotency_key, sizeof(replay_meta.idempotency_key), "%s", "idem-replay|sigv1|placeholder");
@@ -224,6 +354,146 @@ int main(void) {
   edr_command_state_delete_pending_ack("cmd-ack-1");
   n = edr_command_state_collect_pending_acks(pending, 4);
   require_true(n == 0, "delete pending ACK after server receipt");
+
+  {
+    static const int64_t scan_now = 1783000100000LL;
+    char ack_ids[24][64];
+    unsigned int due_seen = 0u;
+    EdrControlAckScanStats scan_stats;
+    for (int i = 0; i < 24; i++) {
+      EdrControlAckRecord queued;
+      memset(&queued, 0, sizeof(queued));
+      snprintf(ack_ids[i], sizeof(ack_ids[i]),
+               i < 16 ? "ack-a-future-%02d" : "ack-z-due-%02d", i);
+      snprintf(queued.command_id, sizeof(queued.command_id), "%s", ack_ids[i]);
+      snprintf(queued.transport, sizeof(queued.transport), "%s", "https_control_stream");
+      queued.last_seq = i;
+      queued.attempts = 1u;
+      queued.first_failure_unix_ms = scan_now - 5000LL;
+      queued.last_failure_unix_ms = scan_now - 1000LL;
+      queued.next_retry_unix_ms = i < 16 ? scan_now + 3600000LL : scan_now - 1LL;
+      require_true(edr_command_state_upsert_pending_ack(&queued) == 0,
+                   "store ACK fairness backlog");
+    }
+
+    for (int round = 0; round < 16 && due_seen != 0xffu; round++) {
+      memset(&scan_stats, 0, sizeof(scan_stats));
+      n = edr_command_state_collect_due_pending_acks(
+          pending, 4u, scan_now, 8u, &scan_stats);
+      require_true(n >= 0 && n <= 4, "due ACK selection respects attempt cap");
+      require_true(scan_stats.scanned_entry_count <= 8u,
+                   "due ACK traversal respects scan budget");
+      require_true(scan_stats.selected_due_count == (size_t)n,
+                   "selected due count is distinct and accurate");
+      for (int i = 0; i < n; i++) {
+        int suffix = -1;
+        require_true(pending[i].next_retry_unix_ms <= scan_now,
+                     "future ACK is never selected for transmission");
+        require_true(sscanf(pending[i].command_id, "ack-z-due-%d", &suffix) == 1 &&
+                         suffix >= 16 && suffix < 24,
+                     "selected ACK belongs to the due suffix backlog");
+        due_seen |= 1u << (unsigned)(suffix - 16);
+        pending[i].attempts++;
+        pending[i].last_failure_unix_ms = scan_now;
+        pending[i].next_retry_unix_ms = scan_now - 1LL;
+        require_true(edr_command_state_upsert_pending_ack(&pending[i]) == 0,
+                     "continued ACK failure remains durably retryable");
+      }
+    }
+    require_true(due_seen == 0xffu,
+                 "later due ACKs are served within bounded fair traversal rounds");
+    /* Finish the mutation-overlapped pass, then measure one quiet complete
+     * traversal so atomic replacements cannot make the count a mixed view. */
+    int pass_complete = 0;
+    for (int round = 0; round < 16 && !pass_complete; round++) {
+      memset(&scan_stats, 0, sizeof(scan_stats));
+      (void)edr_command_state_collect_due_pending_acks(
+          pending, 4u, scan_now, 8u, &scan_stats);
+      pass_complete = scan_stats.traversal_complete;
+    }
+    require_true(pass_complete, "mutation-overlapped ACK traversal terminates");
+    pass_complete = 0;
+    for (int round = 0; round < 16 && !pass_complete; round++) {
+      memset(&scan_stats, 0, sizeof(scan_stats));
+      (void)edr_command_state_collect_due_pending_acks(
+          pending, 4u, scan_now, 8u, &scan_stats);
+      pass_complete = scan_stats.traversal_complete;
+    }
+    require_true(pass_complete, "quiet ACK traversal terminates");
+    require_true(scan_stats.pending_record_count_observed == 24u,
+                 "completed quiet traversal reports total pending separately from selection");
+
+    memset(&scan_stats, 0, sizeof(scan_stats));
+    (void)edr_command_state_collect_due_pending_acks(
+        pending, 4u, scan_now, 8u, &scan_stats);
+    require_true(!scan_stats.traversal_complete,
+                 "new ACK traversal remains open before concurrent insert");
+
+    EdrControlAckRecord inserted;
+    memset(&inserted, 0, sizeof(inserted));
+    snprintf(inserted.command_id, sizeof(inserted.command_id), "%s", "cmd-ack-inserted");
+    snprintf(inserted.transport, sizeof(inserted.transport), "%s", "https_control_stream");
+    inserted.last_seq = 99;
+    inserted.attempts = 1u;
+    inserted.first_failure_unix_ms = scan_now;
+    inserted.last_failure_unix_ms = scan_now;
+    inserted.next_retry_unix_ms = scan_now - 1LL;
+    require_true(edr_command_state_upsert_pending_ack(&inserted) == 0,
+                 "insert ACK while fair traversal is active");
+
+    char corrupt_fair_path[1024];
+    snprintf(corrupt_fair_path, sizeof(corrupt_fair_path),
+             "%s/corrupt-fair-ack.json", ack_dir);
+    write_corrupt_record(corrupt_fair_path);
+    int inserted_seen = 0;
+    int complete_25_seen = 0;
+    for (int round = 0; round < 40 && (!inserted_seen || !complete_25_seen); round++) {
+      memset(&scan_stats, 0, sizeof(scan_stats));
+      n = edr_command_state_collect_due_pending_acks(
+          pending, 4u, scan_now, 8u, &scan_stats);
+      for (int i = 0; i < n; i++) {
+        if (strcmp(pending[i].command_id, "cmd-ack-inserted") == 0) {
+          inserted_seen = 1;
+        }
+      }
+      if (scan_stats.traversal_complete &&
+          scan_stats.pending_record_count_observed == 25u) {
+        complete_25_seen = 1;
+      }
+    }
+    require_true(inserted_seen,
+                 "ACK inserted during traversal is discovered after bounded wrap");
+    require_true(!file_exists(corrupt_fair_path),
+                 "corrupt ACK encountered by fair traversal is quarantined");
+    require_true(complete_25_seen,
+                 "post-insert traversal reports all valid pending ACKs");
+
+    /* Reaching end closes the native enumeration handle. The next calls start
+     * a fresh pass, matching process-restart cursor semantics without relying
+     * on an inherited POSIX DIR* or Windows find handle. */
+    int reopened_due_seen = 0;
+    for (int round = 0; round < 8 && !reopened_due_seen; round++) {
+      memset(&scan_stats, 0, sizeof(scan_stats));
+      n = edr_command_state_collect_due_pending_acks(
+          pending, 4u, scan_now, 8u, &scan_stats);
+      reopened_due_seen = n > 0;
+    }
+    require_true(reopened_due_seen,
+                 "fresh traversal after close/restart reaches due ACKs again");
+
+    for (int i = 0; i < 24; i++) {
+      edr_command_state_delete_pending_ack(ack_ids[i]);
+    }
+    edr_command_state_delete_pending_ack("cmd-ack-inserted");
+    for (int round = 0; round < 16; round++) {
+      memset(&scan_stats, 0, sizeof(scan_stats));
+      (void)edr_command_state_collect_due_pending_acks(
+          pending, 4u, scan_now, 8u, &scan_stats);
+      if (scan_stats.traversal_complete) {
+        break;
+      }
+    }
+  }
 
   EdrSoarCommandMeta result_meta = meta;
   snprintf(result_meta.idempotency_key, sizeof(result_meta.idempotency_key), "%s",
@@ -337,6 +607,15 @@ int main(void) {
   test_setenv("EDR_COMMAND_ACK_DIR", bad_ack_dir);
   require_true(edr_command_state_upsert_pending_ack(&ack) != 0,
                "reject group/world writable ACK outbox dir");
+  {
+    EdrControlAckScanStats failed_scan;
+    memset(&failed_scan, 0, sizeof(failed_scan));
+    n = edr_command_state_collect_due_pending_acks(
+        pending, 4u, 1783000100000LL, 8u, &failed_scan);
+    require_true(n == 0 && failed_scan.traversal_error &&
+                     !failed_scan.traversal_complete,
+                 "ACK scan permission failure cannot publish an empty completed traversal");
+  }
   (void)chmod(bad_ack_dir, 0700);
   (void)rmdir(bad_ack_dir);
 #endif

@@ -1,6 +1,9 @@
 #ifndef EDR_DETECTION_DECISION_H
 #define EDR_DETECTION_DECISION_H
 
+/* Exact target/process matching, counterexamples and empty-policy revocation. */
+#define EDR_DETECTION_SUPPRESSION_CONTRACT "2"
+
 #include "edr/behavior_record.h"
 
 #include <stdint.h>
@@ -17,6 +20,9 @@ typedef struct EdrDetectionDecision {
   uint8_t persistence_change;
   uint8_t trigger_pmfe_scan;
   uint8_t trigger_single_process_minidump;
+  /* A proved P0 miss on a complete ordinary baseline. Local consumers must
+   * still run before the standalone-upload gate; scheduling is independent. */
+  uint8_t p0_miss_local_only;
   char detection_profile[32];
   char suppression_reason[96];
   char suppression_policy_version[64];
@@ -34,5 +40,8 @@ typedef struct EdrDetectionDecision {
 } EdrDetectionDecision;
 
 void edr_detection_decision_evaluate(EdrBehaviorRecord *r, EdrDetectionDecision *out);
+/* Only the active authenticated matcher may supply p0_proven_miss. */
+void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
+    EdrDetectionDecision *out, int p0_proven_miss);
 
 #endif

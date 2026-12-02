@@ -22,6 +22,23 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <wchar.h>
+
+#if defined(EDR_TDH_TESTING)
+ULONG WINAPI edr_test_tdh_get_property_size(
+    PEVENT_RECORD rec, ULONG context_count, PTDH_CONTEXT context,
+    ULONG property_count, PPROPERTY_DATA_DESCRIPTOR properties,
+    PULONG property_size);
+ULONG WINAPI edr_test_tdh_get_property(
+    PEVENT_RECORD rec, ULONG context_count, PTDH_CONTEXT context,
+    ULONG property_count, PPROPERTY_DATA_DESCRIPTOR properties,
+    ULONG buffer_size, PBYTE buffer);
+#define EDR_TDH_GET_PROPERTY_SIZE edr_test_tdh_get_property_size
+#define EDR_TDH_GET_PROPERTY edr_test_tdh_get_property
+#else
+#define EDR_TDH_GET_PROPERTY_SIZE TdhGetPropertySize
+#define EDR_TDH_GET_PROPERTY TdhGetProperty
+#endif
 
 /* Kept at the TDH boundary so the observability path can distinguish an
  * expected missing property from a failed TDH call without inspecting event
@@ -101,9 +118,10 @@ static ULONG edr_prop_utf8(PEVENT_RECORD rec, PCWSTR prop_name, char *out,
   pdd.ArrayIndex = ULONG_MAX;
 
   ULONG cb = 0;
-  ULONG st = TdhGetPropertySize(rec, 0, NULL, 1, &pdd, &cb);
+  ULONG st = EDR_TDH_GET_PROPERTY_SIZE(rec, 0, NULL, 1, &pdd, &cb);
   if (st != ERROR_SUCCESS || cb == 0 || cb > 65536) {
-    ULONG result = st != ERROR_SUCCESS ? st : ERROR_NOT_FOUND;
+    ULONG result = st != ERROR_SUCCESS ? st
+                                      : (cb > 65536 ? ERROR_INSUFFICIENT_BUFFER : ERROR_NOT_FOUND);
     edr_tdh_note_property_status(result);
     return result;
   }
@@ -121,7 +139,7 @@ static ULONG edr_prop_utf8(PEVENT_RECORD rec, PCWSTR prop_name, char *out,
     memset(stack_tmp, 0, cb);
   }
 
-  st = TdhGetProperty(rec, 0, NULL, 1, &pdd, cb, tmp);
+  st = EDR_TDH_GET_PROPERTY(rec, 0, NULL, 1, &pdd, cb, tmp);
   if (st != ERROR_SUCCESS) {
     edr_tdh_note_property_status(st);
     if (heap_tmp) {
@@ -160,6 +178,11 @@ static ULONG edr_prop_utf8(PEVENT_RECORD rec, PCWSTR prop_name, char *out,
       }
       return ERROR_SUCCESS;
     }
+    if (GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+      if (heap_tmp) HeapFree(GetProcessHeap(), 0, tmp);
+      edr_tdh_note_property_status(ERROR_INSUFFICIENT_BUFFER);
+      return ERROR_INSUFFICIENT_BUFFER;
+    }
   }
 
   if (heap_tmp) {
@@ -169,16 +192,230 @@ static ULONG edr_prop_utf8(PEVENT_RECORD rec, PCWSTR prop_name, char *out,
   return ERROR_NOT_FOUND;
 }
 
+static int edr_kernel_network_port_property(PEVENT_RECORD rec,
+                                            PCWSTR prop_name) {
+  return rec && prop_name &&
+         memcmp(&rec->EventHeader.ProviderId, &EDR_ETW_GUID_KERNEL_NETWORK,
+                sizeof(GUID)) == 0 &&
+         (wcscmp(prop_name, L"dport") == 0 ||
+          wcscmp(prop_name, L"sport") == 0);
+}
+
+/* Microsoft-Windows-Kernel-Network declares dport/sport as UInt16/Port.
+ * TdhGetProperty returns the two payload bytes, which remain in network byte
+ * order.  Decode that provider contract at the TDH boundary; other providers
+ * may expose host-order integers or text and must retain the generic path. */
+static ULONG edr_network_prop_utf8(PEVENT_RECORD rec, PCWSTR prop_name,
+                                   char *out, size_t out_cap) {
+  PROPERTY_DATA_DESCRIPTOR pdd;
+  BYTE raw[sizeof(uint16_t)];
+  ULONG cb = 0u;
+  ULONG st;
+  uint16_t port;
+  if (!edr_kernel_network_port_property(rec, prop_name)) {
+    return edr_prop_utf8(rec, prop_name, out, out_cap);
+  }
+  if (!out || out_cap == 0u) {
+    return ERROR_INVALID_PARAMETER;
+  }
+  out[0] = '\0';
+  memset(&pdd, 0, sizeof(pdd));
+  pdd.PropertyName = (ULONGLONG)(ULONG_PTR)prop_name;
+  pdd.ArrayIndex = ULONG_MAX;
+  st = EDR_TDH_GET_PROPERTY_SIZE(rec, 0, NULL, 1, &pdd, &cb);
+  if (st != ERROR_SUCCESS || cb != sizeof(raw)) {
+    st = st != ERROR_SUCCESS ? st : ERROR_NOT_FOUND;
+    edr_tdh_note_property_status(st);
+    return st;
+  }
+  st = EDR_TDH_GET_PROPERTY(rec, 0, NULL, 1, &pdd, cb, raw);
+  if (st != ERROR_SUCCESS) {
+    edr_tdh_note_property_status(st);
+    return st;
+  }
+  port = (uint16_t)(((uint16_t)raw[0] << 8u) | (uint16_t)raw[1]);
+  snprintf(out, out_cap, "%u", (unsigned)port);
+  edr_tdh_note_property_status(ERROR_SUCCESS);
+  return ERROR_SUCCESS;
+}
+
+/* Typed extraction is intentionally separate from the UTF-8 helper: a
+ * two-character string also occupies eight bytes, so generic size-based
+ * conversion would corrupt normal ETW text fields. */
+static ULONG edr_prop_u64(PEVENT_RECORD rec, PCWSTR prop_name, uint64_t *out) {
+  PROPERTY_DATA_DESCRIPTOR pdd;
+  BYTE raw[sizeof(uint64_t)];
+  uint64_t value = 0u;
+  ULONG cb = 0u;
+  ULONG st;
+  if (out) *out = 0u;
+  if (!rec || !prop_name || !out) return ERROR_INVALID_PARAMETER;
+  memset(&pdd, 0, sizeof(pdd));
+  pdd.PropertyName = (ULONGLONG)(ULONG_PTR)prop_name;
+  pdd.ArrayIndex = ULONG_MAX;
+  st = EDR_TDH_GET_PROPERTY_SIZE(rec, 0, NULL, 1, &pdd, &cb);
+  /* FileKey is a win:Pointer, so it is four bytes on 32-bit ETW consumers
+   * and eight bytes on x64/ARM64.  Accept only those exact typed widths. */
+  if (st != ERROR_SUCCESS || (cb != sizeof(uint32_t) && cb != sizeof(uint64_t))) {
+    st = st != ERROR_SUCCESS ? st : ERROR_NOT_FOUND;
+    edr_tdh_note_property_status(st);
+    return st;
+  }
+  memset(raw, 0, sizeof(raw));
+  st = EDR_TDH_GET_PROPERTY(rec, 0, NULL, 1, &pdd, cb, raw);
+  if (st == ERROR_SUCCESS) {
+    if (cb == sizeof(uint32_t)) {
+      uint32_t value32 = 0u;
+      memcpy(&value32, raw, sizeof(value32));
+      value = value32;
+    } else {
+      memcpy(&value, raw, sizeof(value));
+    }
+  }
+  if (st != ERROR_SUCCESS || value == 0u) {
+    st = st != ERROR_SUCCESS ? st : ERROR_NOT_FOUND;
+    edr_tdh_note_property_status(st);
+    return st;
+  }
+  *out = (uint64_t)value;
+  edr_tdh_note_property_status(ERROR_SUCCESS);
+  return ERROR_SUCCESS;
+}
+
+int edr_tdh_kernel_file_extract_file_key(PEVENT_RECORD rec, uint64_t *out_file_key) {
+  return edr_prop_u64(rec, L"FileKey", out_file_key) == ERROR_SUCCESS;
+}
+
+int edr_tdh_kernel_file_extract_file_object(PEVENT_RECORD rec, uint64_t *out_file_object) {
+  return edr_prop_u64(rec, L"FileObject", out_file_object) == ERROR_SUCCESS;
+}
+
+int edr_tdh_kernel_file_extract_mutation_path(PEVENT_RECORD rec,
+                                              char *path_out, size_t path_cap) {
+  if (!rec || !path_out || !path_cap) return 0;
+  path_out[0] = '\0';
+  const EVENT_DESCRIPTOR *d = &rec->EventHeader.EventDescriptor;
+  if (memcmp(&rec->EventHeader.ProviderId, &EDR_ETW_GUID_KERNEL_FILE, sizeof(GUID)) ||
+      d->Task != d->Id || d->Opcode != 0u || d->Version > 1u ||
+      !((d->Id == 26u && (d->Keyword & 0x400u)) ||
+        (d->Id == 27u && (d->Keyword & 0x800u)))) return 0;
+  return edr_prop_utf8(rec, L"FilePath", path_out, path_cap) == ERROR_SUCCESS &&
+         path_out[0] != '\0';
+}
+
+int edr_tdh_kernel_file_extract_create_binding(PEVENT_RECORD rec, uint64_t *out_file_object,
+                                               char *path_out, size_t path_cap) {
+  if (out_file_object) *out_file_object = 0u;
+  if (!rec || !out_file_object || !path_out || path_cap == 0u) return 0;
+  path_out[0] = '\0';
+  return edr_tdh_kernel_file_extract_file_object(rec, out_file_object) &&
+         edr_prop_utf8(rec, L"FileName", path_out, path_cap) == ERROR_SUCCESS &&
+         path_out[0] != '\0';
+}
+
+int edr_tdh_kernel_file_extract_name_binding(PEVENT_RECORD rec, uint64_t *out_file_key,
+                                             char *path_out, size_t path_cap) {
+  if (out_file_key) *out_file_key = 0u;
+  if (!rec || !out_file_key || !path_out || path_cap == 0u) return 0;
+  path_out[0] = '\0';
+  return edr_tdh_kernel_file_extract_file_key(rec, out_file_key) &&
+         edr_prop_utf8(rec, L"FileName", path_out, path_cap) == ERROR_SUCCESS &&
+         path_out[0] != '\0';
+}
+
 typedef struct {
   PCWSTR name;
   const char *key;
 } EdrPropTry;
+
+/* An ETW1 field is a fact, not a preview: never write a partial line. Process
+ * identity precedes text, and loss metadata has its own bounded reservation. */
+static int edr_append_process_kv(char *out, size_t cap, size_t *off,
+                                 const char *key, char *value) {
+  size_t key_len = strlen(key), value_len = strlen(value);
+  if (*off >= cap || key_len + value_len + 2u >= cap - *off) return 0;
+  for (size_t i = 0u; i < value_len; ++i)
+    if (value[i] == '\r' || value[i] == '\n') value[i] = ' ';
+  return append_utf8(out, cap, off, "%s=%s\n", key, value) != 0u;
+}
+
+static void edr_process_loss(char *lost, size_t cap, const char *field) {
+  size_t used = strlen(lost), len = strlen(field);
+  if (used + (used ? 1u : 0u) + len >= cap) {
+    snprintf(lost, cap, "%s", "source.list_overflow");
+    return;
+  }
+  if (used) lost[used++] = ',';
+  memcpy(lost + used, field, len + 1u);
+}
+
+static int edr_append_process_alias(PEVENT_RECORD rec, const EdrPropTry *tries,
+                                    size_t n, char *line, size_t line_cap,
+                                    char *out, size_t cap, size_t *off,
+                                    char *lost, size_t lost_cap,
+                                    const char *field) {
+  for (size_t i = 0u; i < n; ++i) {
+    ULONG status = edr_prop_utf8(rec, tries[i].name, line, line_cap);
+    if (status == ERROR_INSUFFICIENT_BUFFER) {
+      edr_process_loss(lost, lost_cap, field);
+      return 1;
+    }
+    if (status == ERROR_SUCCESS && line[0]) {
+      /* The first available provider alias owns the canonical key. A later
+       * zero/empty alias cannot overwrite its process relationship. */
+      if (!edr_append_process_kv(out, cap, off, tries[i].key, line)) {
+        edr_process_loss(lost, lost_cap, field);
+        return 0;
+      }
+      return 1;
+    }
+  }
+  return 1;
+}
+
+static void edr_append_process_text(PEVENT_RECORD rec, const EdrPropTry *tries,
+                                     size_t n, char *line, size_t line_cap,
+                                     char *out, size_t cap, size_t *off,
+                                     char *lost, size_t lost_cap) {
+  for (size_t i = 0u; i < n;) {
+    size_t end = i + 1u;
+    const char *key = tries[i].key;
+    const char *field;
+    while (end < n && strcmp(key, tries[end].key) == 0) ++end;
+    if (strcmp(key, "img") == 0)
+      field = "source.exe_path,source.process_name,source.image_path_raw";
+    else if (strcmp(key, "cmd") == 0) field = "source.cmdline";
+    else if (strcmp(key, "parent_img") == 0)
+      field = "source.parent_path,source.parent_name";
+    else if (strcmp(key, "parent_cmdline") == 0) field = "source.parent_cmdline";
+    else if (strcmp(key, "cwd") == 0) field = "source.current_directory";
+    else if (strcmp(key, "user") == 0) field = "source.username";
+    else if (strcmp(key, "ip") == 0) field = "source.net_dst_ip";
+    else field = "source.sensor_detail";
+    (void)edr_append_process_alias(rec, tries + i, end - i, line, line_cap,
+                                   out, cap, off, lost, lost_cap, field);
+    i = end;
+  }
+}
 
 static void edr_try_append_all(PEVENT_RECORD rec, const EdrPropTry *tries, size_t n,
                                char *line_buf, size_t line_cap, char *out, size_t out_cap,
                                size_t *off) {
   for (size_t i = 0; i < n; i++) {
     if (edr_prop_utf8(rec, tries[i].name, line_buf, line_cap) == ERROR_SUCCESS &&
+        line_buf[0]) {
+      append_utf8(out, out_cap, off, "%s=%s\n", tries[i].key, line_buf);
+    }
+  }
+}
+
+static void edr_try_append_network_all(PEVENT_RECORD rec,
+                                       const EdrPropTry *tries, size_t n,
+                                       char *line_buf, size_t line_cap,
+                                       char *out, size_t out_cap, size_t *off) {
+  for (size_t i = 0; i < n; i++) {
+    if (edr_network_prop_utf8(rec, tries[i].name, line_buf, line_cap) ==
+            ERROR_SUCCESS &&
         line_buf[0]) {
       append_utf8(out, out_cap, off, "%s=%s\n", tries[i].key, line_buf);
     }
@@ -193,6 +430,21 @@ static int edr_prop_first_utf8(PEVENT_RECORD rec, const PCWSTR *names, size_t n,
   out[0] = '\0';
   for (size_t i = 0; i < n; i++) {
     if (edr_prop_utf8(rec, names[i], out, out_cap) == ERROR_SUCCESS && out[0]) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int edr_prop_first_network_utf8(PEVENT_RECORD rec, const PCWSTR *names,
+                                       size_t n, char *out, size_t out_cap) {
+  if (!out || out_cap == 0u) {
+    return 0;
+  }
+  out[0] = '\0';
+  for (size_t i = 0; i < n; i++) {
+    if (edr_network_prop_utf8(rec, names[i], out, out_cap) == ERROR_SUCCESS &&
+        out[0]) {
       return 1;
     }
   }
@@ -279,6 +531,85 @@ static uint32_t edr_parse_u32_ascii(const char *s) {
   return v;
 }
 
+/* TCPIP 1123 v0/v1 is ListenerActivated. SocketAddress is a binary
+ * SOCKADDR, not UTF-16 text. Its payload ProcessId owns the socket; the ETW
+ * logger/header is not a substitute. Confirmed against native provider metadata. */
+static int edr_tcpip_listener_descriptor(PEVENT_RECORD rec) {
+  return rec && memcmp(&rec->EventHeader.ProviderId, &EDR_ETW_GUID_MICROSOFT_TCPIP, sizeof(GUID)) == 0 &&
+      rec->EventHeader.EventDescriptor.Id == 1123u;
+}
+static int edr_prop_exact(PEVENT_RECORD rec, PCWSTR name, void *out, ULONG size) {
+  PROPERTY_DATA_DESCRIPTOR p = {0}; ULONG actual = 0;
+  p.PropertyName = (ULONGLONG)(ULONG_PTR)name; p.ArrayIndex = ULONG_MAX;
+  ULONG rc = EDR_TDH_GET_PROPERTY_SIZE(rec, 0, NULL, 1, &p, &actual);
+  if (rc == ERROR_SUCCESS && actual != size) rc = ERROR_INVALID_DATA;
+  if (rc == ERROR_SUCCESS) rc = EDR_TDH_GET_PROPERTY(rec, 0, NULL, 1, &p, size, out);
+  edr_tdh_note_property_status(rc); return rc == ERROR_SUCCESS;
+}
+
+int edr_tdh_kernel_process_stop(PEVENT_RECORD rec, EdrKernelProcessStop *out,
+                                 const char **reason) {
+  EdrKernelProcessStop parsed = {0};
+  uint64_t exit_filetime = 0u;
+  const uint64_t epoch = UINT64_C(116444736000000000);
+  if (out) memset(out, 0, sizeof(*out));
+  if (reason) *reason = "stop_descriptor_unavailable";
+  /* Native provider metadata for ProcessStop v0/v1/v2 declares ProcessID as
+   * UInt32 and CreateTime/ExitTime as FILETIME. v2's ProcessSequenceNumber is
+   * not a ProcessStartKey. Unknown schemas and generic aliases cannot grant
+   * lifecycle authority. TDH handles each version's distinct field offsets. */
+  if (!out || !rec ||
+      memcmp(&rec->EventHeader.ProviderId, &EDR_ETW_GUID_KERNEL_PROCESS, sizeof(GUID)) != 0 ||
+      rec->EventHeader.EventDescriptor.Id != 2u ||
+      rec->EventHeader.EventDescriptor.Task != 2u ||
+      rec->EventHeader.EventDescriptor.Opcode != 2u ||
+      rec->EventHeader.EventDescriptor.Version > 2u) return 0;
+  if (reason) *reason = "stop_target_pid_unavailable";
+  if (!edr_prop_exact(rec, L"ProcessID", &parsed.pid, sizeof(parsed.pid)) || !parsed.pid) return 0;
+  if (reason) *reason = "stop_target_birth_unavailable";
+  if (!edr_prop_exact(rec, L"CreateTime", &parsed.creation_filetime_100ns,
+                       sizeof(parsed.creation_filetime_100ns)) ||
+      parsed.creation_filetime_100ns <= epoch) return 0;
+  if (reason) *reason = "stop_exit_time_unavailable";
+  if (!edr_prop_exact(rec, L"ExitTime", &exit_filetime, sizeof(exit_filetime)) ||
+      exit_filetime <= epoch) return 0;
+  if (reason) *reason = "stop_lifetime_invalid";
+  if (exit_filetime < parsed.creation_filetime_100ns ||
+      exit_filetime - epoch > (uint64_t)INT64_MAX / 100u) return 0;
+  parsed.exit_time_ns = (exit_filetime - epoch) * 100u;
+  *out = parsed;
+  if (reason) *reason = "stop_target_lifetime_captured";
+  return 1;
+}
+static int edr_tcpip_listener_fields(PEVENT_RECORD rec, uint32_t *pid, uint64_t *key,
+                                      char address[64], unsigned *port) {
+  uint32_t status = 0, family = 0, size = 0; BYTE raw[28] = {0};
+  *pid = 0; *key = 0; *port = 0; address[0] = '\0';
+  if (rec->EventHeader.EventDescriptor.Version > 1u || rec->EventHeader.EventDescriptor.Opcode != 0u ||
+      !edr_prop_exact(rec, L"Status", &status, 4u) || status != 0u ||
+      !edr_prop_exact(rec, L"ProcessId", pid, 4u) || !*pid ||
+      !edr_prop_exact(rec, L"AddressFamily", &family, 4u) ||
+      !edr_prop_exact(rec, L"AddressLength", &size, 4u) ||
+      !(size == 16u || size == 28u) ||
+      !edr_prop_exact(rec, L"SocketAddress", raw, size)) return 0;
+  /* Native ListenerActivated can report outer AF_UNSPEC. The typed binary
+   * SOCKADDR still supplies its family; require an exact family/length pair
+   * and reject any explicit outer-family conflict. Never infer from size. */
+  unsigned socket_family = (unsigned)raw[0] | (unsigned)raw[1] << 8u;
+  if (!((socket_family == 2u && size == 16u) || (socket_family == 23u && size == 28u)) ||
+      (family != 0u && family != socket_family)) return 0;
+  family = socket_family;
+  if (rec->EventHeader.EventDescriptor.Version == 1u &&
+      (!edr_prop_exact(rec, L"ProcessStartKey", key, 8u) || !*key)) return 0;
+  *port = (unsigned)raw[2] * 256u + raw[3];
+  if (!*port) return 0;
+  if (family == 2u) snprintf(address, 64u, "%u.%u.%u.%u", raw[4], raw[5], raw[6], raw[7]);
+  else snprintf(address, 64u, "%x:%x:%x:%x:%x:%x:%x:%x",
+      raw[8]*256u+raw[9], raw[10]*256u+raw[11], raw[12]*256u+raw[13], raw[14]*256u+raw[15],
+      raw[16]*256u+raw[17], raw[18]*256u+raw[19], raw[20]*256u+raw[21], raw[22]*256u+raw[23]);
+  return 1;
+}
+
 int edr_tdh_build_sensor_interest_event(PEVENT_RECORD rec, EdrEventType type,
                                         const char *prov_tag,
                                         EdrSensorInterestEvent *out_event) {
@@ -288,10 +619,25 @@ int edr_tdh_build_sensor_interest_event(PEVENT_RECORD rec, EdrEventType type,
     return 0;
   }
   memset(out_event, 0, sizeof(*out_event));
+  if (edr_tcpip_listener_descriptor(rec)) {
+    char address[64]; unsigned port;
+    if (type != EDR_EVENT_NET_LISTEN || !edr_tcpip_listener_fields(rec, &out_event->pid,
+        &out_event->process_start_key, address, &port)) return 0;
+    out_event->type = type; out_event->event_id = 1123u;
+    snprintf(out_event->provider, sizeof(out_event->provider), "tcpip");
+    /* No remote endpoint exists for a listen. Do not manufacture one merely
+     * to satisfy a remote-port signal or an outbound connection rule. */
+    return 1;
+  }
+
   out_event->type = type;
   out_event->event_id = rec->EventHeader.EventDescriptor.Id;
   out_event->opcode = rec->EventHeader.EventDescriptor.Opcode;
   out_event->pid = rec->EventHeader.ProcessId;
+  /* Kernel-Network's header names the logger, not necessarily the socket
+   * owner. A missing payload PID must remain unknown, never header fallback. */
+  if (memcmp(&rec->EventHeader.ProviderId, &EDR_ETW_GUID_KERNEL_NETWORK, sizeof(GUID)) == 0)
+    out_event->pid = 0u;
   snprintf(out_event->provider, sizeof(out_event->provider), "%s", prov_tag ? prov_tag : "unknown");
 
   static const PCWSTR proc_try[] = {
@@ -303,7 +649,7 @@ int edr_tdh_build_sensor_interest_event(PEVENT_RECORD rec, EdrEventType type,
       L"CreatorProcessName",
   };
   static const PCWSTR file_try[] = {
-      L"FileName", L"OpenPath", L"Path", L"FileObject",
+      L"FileName", L"OpenPath", L"Path",
   };
   static const PCWSTR reg_try[] = {
       L"KeyName", L"RelativeName", L"ValueName", L"CapturedValueName",
@@ -341,6 +687,37 @@ int edr_tdh_build_sensor_interest_event(PEVENT_RECORD rec, EdrEventType type,
     out_event->parent_pid = edr_parse_u32_ascii(tmp);
   }
   g = &rec->EventHeader.ProviderId;
+  if (memcmp(g, &EDR_ETW_GUID_KERNEL_PROCESS, sizeof(GUID)) == 0) {
+    uint32_t target_pid = 0u;
+    uint64_t target_birth = 0u;
+    if (type == EDR_EVENT_PROCESS_CREATE &&
+        edr_prop_exact(rec, L"ProcessID", &target_pid, sizeof(target_pid)) &&
+        target_pid && target_pid == out_event->pid &&
+        edr_prop_exact(rec, L"CreateTime", &target_birth, sizeof(target_birth))) {
+      out_event->process_creation_filetime_100ns = target_birth;
+    }
+    if (type != EDR_EVENT_PROCESS_TERMINATE) {
+      static const PCWSTR process_key_names[] = {
+          L"ProcessStartKey", L"UniqueProcessKey", L"ProcessKey"};
+      for (size_t i = 0u; i < sizeof(process_key_names) / sizeof(process_key_names[0]); ++i) {
+        if (edr_prop_u64(rec, process_key_names[i], &out_event->process_start_key) ==
+            ERROR_SUCCESS) {
+          break;
+        }
+      }
+    }
+    if (type == EDR_EVENT_PROCESS_TERMINATE) {
+      /* Even diagnostics/AVE must not substitute the logger or a generic
+       * payload alias for the process named by the native Stop schema. */
+      out_event->pid = 0u;
+      out_event->process_start_key = 0u;
+      out_event->process_creation_filetime_100ns = 0u;
+      if (edr_prop_exact(rec, L"ProcessID", &target_pid, sizeof(target_pid)))
+        out_event->pid = target_pid;
+      if (target_pid && edr_prop_exact(rec, L"CreateTime", &target_birth, sizeof(target_birth)))
+        out_event->process_creation_filetime_100ns = target_birth;
+    }
+  }
   if (memcmp(g, &EDR_ETW_GUID_KERNEL_FILE, sizeof(GUID)) == 0) {
     (void)edr_prop_first_utf8(rec, file_try, sizeof(file_try) / sizeof(file_try[0]),
                               out_event->path, sizeof(out_event->path));
@@ -357,7 +734,9 @@ int edr_tdh_build_sensor_interest_event(PEVENT_RECORD rec, EdrEventType type,
     }
   } else if (type == EDR_EVENT_NET_CONNECT || type == EDR_EVENT_NET_LISTEN ||
              type == EDR_EVENT_NET_DNS_QUERY || type == EDR_EVENT_NET_TLS_HANDSHAKE) {
-    if (edr_prop_first_utf8(rec, port_try, sizeof(port_try) / sizeof(port_try[0]), tmp, sizeof(tmp))) {
+    if (edr_prop_first_network_utf8(
+            rec, port_try, sizeof(port_try) / sizeof(port_try[0]), tmp,
+            sizeof(tmp))) {
       out_event->remote_port = edr_parse_u32_ascii(tmp);
     }
     /* DNS 查询：优先把查询名填入 path，供关联引擎按查询名做隧道检测；取不到再回退 cmd_try。 */
@@ -383,6 +762,14 @@ size_t edr_tdh_build_slot_payload(PEVENT_RECORD rec, const char *prov_tag,
     return 0;
   }
 
+  if (edr_tcpip_listener_descriptor(rec)) {
+    char address[64]; unsigned port; uint32_t pid; uint64_t key;
+    if (!edr_tcpip_listener_fields(rec, &pid, &key, address, &port)) return 0;
+    int n = snprintf((char *)out, out_cap,
+        "ETW1\nprov=tcpip\npid=%lu\nepid=%lu\neid=1123\nop=0\nsrc=%s\nspt=%u\nproto=tcp\nprocess_start_key=%llu\n",
+        (unsigned long)pid, (unsigned long)pid, address, port, (unsigned long long)key);
+    return n > 0 && (size_t)n < out_cap ? (size_t)n : 0u;
+  }
   char line[8192];
   size_t off = 0;
 
@@ -398,6 +785,12 @@ size_t edr_tdh_build_slot_payload(PEVENT_RECORD rec, const char *prov_tag,
 
   const size_t off_after_hdr = off;
 
+  static const EdrPropTry proc_identity_try[] = {
+      {L"ParentProcessId", "ppid"}, {L"ParentProcessID", "ppid"},
+      {L"ParentID", "ppid"}, {L"ParentId", "ppid"}, {L"CreatorProcessId", "ppid"},
+      {L"ProcessId", "epid"}, {L"ProcessID", "epid"}, {L"PID", "epid"},
+      {L"NewProcessId", "epid"}, {L"NewProcessID", "epid"},
+  };
   static const EdrPropTry proc_try[] = {
       {L"ImageFileName", "img"}, {L"ImageName", "img"}, {L"Filename", "img"},
       {L"ProcessName", "img"}, {L"NewProcessName", "img"}, {L"ApplicationName", "img"},
@@ -410,14 +803,11 @@ size_t edr_tdh_build_slot_payload(PEVENT_RECORD rec, const char *prov_tag,
       {L"ParentProcessCommandLine", "parent_cmdline"},
       {L"CreatorCommandLine", "parent_cmdline"},
       {L"CurrentDirectory", "cwd"}, {L"WorkingDirectory", "cwd"},
-      {L"ParentProcessId", "ppid"}, {L"ParentProcessID", "ppid"},
-      {L"ParentID", "ppid"}, {L"ParentId", "ppid"}, {L"CreatorProcessId", "ppid"},
-      {L"ProcessId", "epid"}, {L"ProcessID", "epid"}, {L"PID", "epid"},
-      {L"NewProcessId", "epid"}, {L"NewProcessID", "epid"},
   };
   static const EdrPropTry file_try[] = {
       {L"FileName", "file"},
-      {L"FileObject", "file"},
+      {L"FilePath", "file"},
+      {L"Path", "file"},
       {L"OpenPath", "file"},
   };
   static const EdrPropTry net_try[] = {
@@ -485,6 +875,11 @@ size_t edr_tdh_build_slot_payload(PEVENT_RECORD rec, const char *prov_tag,
       {L"IssuerName", "cert_issuer"},
       {L"CertIssuerName", "cert_issuer"},
   };
+  static const EdrPropTry sec_identity_try[] = {
+      {L"CreatorProcessId", "ppid"}, {L"ParentProcessId", "ppid"},
+      {L"NewProcessId", "epid"}, {L"NewProcessID", "epid"},
+      {L"ProcessId", "epid"}, {L"ProcessID", "epid"},
+  };
   static const EdrPropTry sec_try[] = {
       {L"SubjectUserName", "user"},
       {L"NewProcessName", "img"},
@@ -500,12 +895,6 @@ size_t edr_tdh_build_slot_payload(PEVENT_RECORD rec, const char *prov_tag,
       {L"CreatorCommandLine", "parent_cmdline"},
       {L"CurrentDirectory", "cwd"},
       {L"WorkingDirectory", "cwd"},
-      {L"NewProcessId", "epid"},
-      {L"NewProcessID", "epid"},
-      {L"ProcessId", "epid"},
-      {L"ProcessID", "epid"},
-      {L"CreatorProcessId", "ppid"},
-      {L"ParentProcessId", "ppid"},
       {L"IpAddress", "ip"},
       {L"WorkstationName", "ws"},
   };
@@ -532,14 +921,69 @@ size_t edr_tdh_build_slot_payload(PEVENT_RECORD rec, const char *prov_tag,
   const GUID *g = &rec->EventHeader.ProviderId;
 
   if (memcmp(g, &EDR_ETW_GUID_KERNEL_PROCESS, sizeof(GUID)) == 0) {
-    edr_try_append_all(rec, proc_try, sizeof(proc_try) / sizeof(proc_try[0]), line,
-                       sizeof(line), (char *)out, out_cap, &off);
+    char lost[192] = {0};
+    /* Numeric actor/parent facts and the exact target generation must survive
+     * large command text. Keep one value per canonical provider property. */
+    for (size_t i = 0u; i < sizeof(proc_identity_try) / sizeof(proc_identity_try[0]);) {
+      size_t end = i + 1u;
+      while (end < sizeof(proc_identity_try) / sizeof(proc_identity_try[0]) &&
+             strcmp(proc_identity_try[i].key, proc_identity_try[end].key) == 0) ++end;
+      if (!edr_append_process_alias(rec, proc_identity_try + i, end - i, line,
+            sizeof(line), (char *)out, out_cap, &off, lost, sizeof(lost),
+            strcmp(proc_identity_try[i].key, "ppid") == 0 ? "source.ppid" : "source.pid"))
+        return 0u;
+      i = end;
+    }
+    {
+      static const PCWSTR process_key_names[] = {
+          L"ProcessStartKey", L"UniqueProcessKey", L"ProcessKey"};
+      static const PCWSTR create_time_names[] = {
+          L"CreateTime", L"ProcessCreateTime", L"CreationTime"};
+      uint64_t process_key = 0u;
+      uint64_t create_time = 0u;
+      for (size_t i = 0u; i < sizeof(process_key_names) / sizeof(process_key_names[0]); ++i) {
+        if (edr_prop_u64(rec, process_key_names[i], &process_key) == ERROR_SUCCESS) {
+          /* This is the target process key from the Kernel-Process payload.
+           * EVENT_HEADER_EXT_TYPE_PROCESS_START_KEY identifies the process
+           * that logged the event and must never replace this value. */
+          append_utf8((char *)out, out_cap, &off, "process_start_key=%llu\n",
+                      (unsigned long long)process_key);
+          break;
+        }
+      }
+      for (size_t i = 0u; i < sizeof(create_time_names) / sizeof(create_time_names[0]); ++i) {
+        if (edr_prop_u64(rec, create_time_names[i], &create_time) == ERROR_SUCCESS) {
+          append_utf8((char *)out, out_cap, &off,
+                      "process_creation_filetime_100ns=%llu\n",
+                      (unsigned long long)create_time);
+          break;
+        }
+      }
+      append_utf8((char *)out, out_cap, &off, "process_generation_source=%s\n",
+                  process_key != 0u && create_time != 0u
+                      ? "kernel_process_payload"
+                      : (process_key != 0u ? "kernel_process_payload_key_only"
+                                           : "kernel_process_payload_unavailable"));
+    }
+    /* The loss envelope is at most 246 bytes including its terminating NUL.
+     * Reserve it before optional text, rather than trying to append it after
+     * the event payload has already filled its fixed capacity. */
+    if (out_cap <= off + 256u) return 0u;
+    const size_t text_cap = out_cap - 256u;
+    edr_append_process_text(rec, proc_try, sizeof(proc_try) / sizeof(proc_try[0]),
+                             line, sizeof(line), (char *)out, text_cap, &off,
+                             lost, sizeof(lost));
+    if (lost[0]) {
+      append_utf8((char *)out, out_cap, &off, "source_completeness=TRUNCATED\n");
+      append_utf8((char *)out, out_cap, &off, "source_truncated_fields=%s\n", lost);
+    }
   } else if (memcmp(g, &EDR_ETW_GUID_KERNEL_FILE, sizeof(GUID)) == 0) {
     edr_try_append_all(rec, file_try, sizeof(file_try) / sizeof(file_try[0]), line,
                        sizeof(line), (char *)out, out_cap, &off);
   } else if (memcmp(g, &EDR_ETW_GUID_KERNEL_NETWORK, sizeof(GUID)) == 0) {
-    edr_try_append_all(rec, net_try, sizeof(net_try) / sizeof(net_try[0]), line,
-                       sizeof(line), (char *)out, out_cap, &off);
+    edr_try_append_network_all(rec, net_try,
+                               sizeof(net_try) / sizeof(net_try[0]), line,
+                               sizeof(line), (char *)out, out_cap, &off);
   } else if (memcmp(g, &EDR_ETW_GUID_KERNEL_REGISTRY, sizeof(GUID)) == 0 ||
              memcmp(g, &EDR_ETW_GUID_SYSTEM_REGISTRY, sizeof(GUID)) == 0 ||
              memcmp(g, &EDR_ETW_GUID_LEGACY_REGISTRY, sizeof(GUID)) == 0) {
@@ -569,8 +1013,25 @@ size_t edr_tdh_build_slot_payload(PEVENT_RECORD rec, const char *prov_tag,
     edr_try_append_all(rec, schannel_try, sizeof(schannel_try) / sizeof(schannel_try[0]), line,
                        sizeof(line), (char *)out, out_cap, &off);
   } else if (memcmp(g, &EDR_ETW_GUID_SECURITY_AUDIT, sizeof(GUID)) == 0) {
-    edr_try_append_all(rec, sec_try, sizeof(sec_try) / sizeof(sec_try[0]), line,
-                       sizeof(line), (char *)out, out_cap, &off);
+    char lost[192] = {0};
+    for (size_t i = 0u; i < sizeof(sec_identity_try) / sizeof(sec_identity_try[0]);) {
+      size_t end = i + 1u;
+      while (end < sizeof(sec_identity_try) / sizeof(sec_identity_try[0]) &&
+             strcmp(sec_identity_try[i].key, sec_identity_try[end].key) == 0) ++end;
+      if (!edr_append_process_alias(rec, sec_identity_try + i, end - i, line,
+            sizeof(line), (char *)out, out_cap, &off, lost, sizeof(lost),
+            strcmp(sec_identity_try[i].key, "ppid") == 0 ? "source.ppid" : "source.pid"))
+        return 0u;
+      i = end;
+    }
+    if (out_cap <= off + 256u) return 0u;
+    edr_append_process_text(rec, sec_try, sizeof(sec_try) / sizeof(sec_try[0]),
+                             line, sizeof(line), (char *)out, out_cap - 256u, &off,
+                             lost, sizeof(lost));
+    if (lost[0]) {
+      append_utf8((char *)out, out_cap, &off, "source_completeness=TRUNCATED\n");
+      append_utf8((char *)out, out_cap, &off, "source_truncated_fields=%s\n", lost);
+    }
   } else if (memcmp(g, &EDR_ETW_GUID_WMI_ACTIVITY, sizeof(GUID)) == 0) {
     edr_try_append_all(rec, wmi_try, sizeof(wmi_try) / sizeof(wmi_try[0]), line,
                        sizeof(line), (char *)out, out_cap, &off);

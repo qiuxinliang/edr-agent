@@ -1,3 +1,7 @@
+#include "edr/validation_trace.h"
+#include "edr/forensic_worker.h"
+#include "edr/response.h"
+#include "core/storage_space_preflight.h"
 #ifdef _MSC_VER
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
@@ -8,6 +12,8 @@
 #endif
 
 #include "edr/agent.h"
+#include "edr/edr_log.h"
+#include "edr/time_util.h"
 #include "edr/ave_sdk.h"
 #include "edr/collector.h"
 #include "edr/config.h"
@@ -21,12 +27,14 @@
 #include "edr/self_protect.h"
 #include "edr/watchdog.h"
 #include "edr/storage_queue.h"
+#include "edr/queue_maintenance.h"
 #include "edr/transport_sink.h"
 #include "edr/pmfe.h"
 #include "edr/net_fanout_detector.h"
 #include "edr/shellcode_detector.h"
 #include "edr/webshell_detector.h"
 #include "edr/preprocess.h"
+#include "edr/p0_rule_direct_emit.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,6 +55,9 @@ static void edr_on_sigint(int s) {
 static EdrAgent *g_agent_for_ctrl;
 static SERVICE_STATUS_HANDLE g_service_status_handle;
 static SERVICE_STATUS g_service_status;
+static SRWLOCK g_service_status_lock = SRWLOCK_INIT;
+/* Dispatcher success does not imply the service callback completed cleanly. */
+static volatile LONG g_service_exit_code = 1;
 static const char *g_service_name = "FDSecurityAgent";
 static const char *g_service_config_path;
 
@@ -426,6 +437,12 @@ static int edr_windows_install(const EdrWindowsInstallOptions *opt) {
 #endif
 
 static void print_usage(const char *argv0) {
+  fprintf(stderr, "       %s --evidence-cache-format-capabilities\n", argv0);
+  fprintf(stderr, "       %s --storage-space-preflight (--config <path>|--defaults) --output <new file>\n", argv0);
+#ifdef _WIN32
+  fprintf(stderr, "       %s --evidence-cache-migrate --config <absolute path> "
+                  "--evidence-cache-rollback-exe <absolute path> [--migration-timeout-ms <1..600000>]\n", argv0);
+#endif
   fprintf(stderr,
           "Usage: %s [--config <path>] [--config-test] [--service] [--service-name <name>] "
           "[--etw-uninstall-cleanup]\n",
@@ -441,9 +458,29 @@ static void print_usage(const char *argv0) {
 
 #ifdef _WIN32
 static void edr_service_set_status(DWORD state, DWORD win32_exit, DWORD wait_hint_ms);
+static void edr_service_shutdown_progress(void *context, EdrShutdownStage stage);
 #endif
 
 static int edr_agent_run_main(const char *config) {
+  const EdrShutdownObserver *shutdown_observer = NULL;
+#ifdef _WIN32
+  EdrShutdownObserver service_shutdown_observer = {edr_service_shutdown_progress, NULL};
+  if (g_service_status_handle) {
+    shutdown_observer = &service_shutdown_observer;
+  }
+#endif
+  /* Bind logs before subsystem initialization so startup failures survive the
+   * next service/task restart. --help and --test-config keep their CLI output. */
+  if (config && config[0]) {
+    EdrConfig logging_config;
+    memset(&logging_config, 0, sizeof(logging_config));
+    if (edr_config_load(config, &logging_config) == EDR_OK) {
+      if (edr_log_configure(&logging_config) != 0)
+        fprintf(stderr, "[logging] cannot open configured log directory; retaining inherited diagnostic streams\n");
+      edr_log_poll(edr_monotonic_ns());
+    }
+    edr_config_free_heap(&logging_config);
+  }
   EdrAgent *agent = edr_agent_create();
   if (!agent) {
     return 1;
@@ -466,6 +503,8 @@ static int edr_agent_run_main(const char *config) {
     const EdrConfig *ac = edr_agent_get_config(agent);
     if (ac) {
       edr_storage_queue_configure(ac->offline.max_queue_size_mb, ac->offline.retention_hours);
+      edr_p0_rule_source_only_set_runtime_identity(ac->agent.tenant_id,
+                                                    ac->agent.endpoint_id);
     }
     if ((!qpath || !qpath[0]) && ac && ac->offline.queue_db_path[0]) {
       qpath = ac->offline.queue_db_path;
@@ -474,6 +513,7 @@ static int edr_agent_run_main(const char *config) {
     edr_ensure_parent_dirs_win(qpath);
 #endif
     const char *queue_error_path = (qpath && qpath[0]) ? qpath : "edr_queue.db";
+    edr_p0_rule_register_projection_authority();
     EdrError sq = edr_storage_queue_open(qpath);
     if (sq != EDR_OK) {
 #ifdef _WIN32
@@ -506,9 +546,20 @@ static int edr_agent_run_main(const char *config) {
         return 1;
       }
     }
+    /* A process restart starts P0 source-only capability fused. A historic
+     * latch first writes its deterministic loss audit through event_queue;
+     * only that commit plus queue/IR health can re-enable direct P0 work. */
+    if (!edr_p0_rule_source_only_recover_after_queue_open()) {
+      fprintf(stderr,
+              "[p0] source-only durable recovery pending; P0 enforcement remains disabled\n");
+    }
   }
   {
     const EdrConfig *ac = edr_agent_get_config(agent);
+    uint32_t recent_hours = ac ? ac->offline.evidence_cache_retention_hours : 24u;
+    uint32_t selected_hours = ac ? ac->offline.evidence_cache_selected_retention_hours : 0u;
+    if (!selected_hours) selected_hours = ac ? ac->offline.retention_hours : 72u;
+    if (selected_hours < recent_hours) selected_hours = recent_hours;
     const char *epath = getenv("EDR_EVIDENCE_CACHE_PATH");
     if ((!epath || !epath[0]) && ac && ac->offline.evidence_cache_path[0]) {
       epath = ac->offline.evidence_cache_path;
@@ -516,18 +567,18 @@ static int edr_agent_run_main(const char *config) {
 #ifdef _WIN32
     edr_ensure_parent_dirs_win(epath);
 #endif
-    if (edr_local_evidence_cache_open(epath,
+    if (edr_local_evidence_cache_open_with_policy(epath,
                                       ac ? ac->offline.evidence_cache_max_size_mb : 128u,
-                                      ac ? ac->offline.evidence_cache_retention_hours : 24u) != 0) {
+                                      recent_hours, selected_hours) != 0) {
 #ifdef _WIN32
       if (epath && epath[0] && !edr_path_is_absolute_win(epath)) {
         char fallback[MAX_PATH * 4];
         snprintf(fallback, sizeof(fallback), "%s",
                  "C:\\Program Files\\FDSecurity\\evidence\\local_evidence_cache.db");
         edr_ensure_parent_dirs_win(fallback);
-        if (edr_local_evidence_cache_open(fallback,
+        if (edr_local_evidence_cache_open_with_policy(fallback,
                                           ac ? ac->offline.evidence_cache_max_size_mb : 128u,
-                                          ac ? ac->offline.evidence_cache_retention_hours : 24u) == 0) {
+                                          recent_hours, selected_hours) == 0) {
           fprintf(stderr, "[local_evidence_cache] using install-dir path (%s)\n", fallback);
         } else {
           EdrEvidenceCacheStatus st;
@@ -558,7 +609,10 @@ static int edr_agent_run_main(const char *config) {
       fprintf(stderr, "edr_pmfe_init failed: %d\n", (int)pe);
     }
   }
-  edr_transport_init_from_config(edr_agent_get_config(agent));
+  if (!edr_transport_init_from_config(edr_agent_get_config(agent))) {
+    fprintf(stderr, "[transport] initialization failed; Agent cannot run without durable delivery\n");
+    return 1;
+  }
   {
     EdrError se =
         edr_shellcode_detector_init(edr_agent_get_config(agent), edr_agent_event_bus(agent));
@@ -581,7 +635,32 @@ static int edr_agent_run_main(const char *config) {
 #ifdef _WIN32
   edr_service_set_status(SERVICE_RUNNING, NO_ERROR, 0);
 #endif
-  e = edr_agent_run(agent);
+  e = edr_agent_run(agent, shutdown_observer);
+  if (e != EDR_OK) {
+    fprintf(stderr, "[shutdown] Agent run/collector stop failed; retaining dependencies for process exit\n");
+    return 1;
+  }
+  edr_shutdown_progress(shutdown_observer, EDR_SHUTDOWN_AGENT_RUN_DRAIN_DONE);
+  if (!edr_ingest_http_stop_command_poll_timeout(10000u)) {
+    fprintf(stderr, "[shutdown] command transport threads are still active; preserving dependencies for process exit\n");
+    return 1;
+  }
+  edr_shutdown_progress(shutdown_observer, EDR_SHUTDOWN_CONTROL_TRANSPORT_STOPPED);
+  if (!edr_command_delivery_shutdown_timeout(10000u)) {
+    fprintf(stderr, "[shutdown] result delivery thread is still active; preserving dependencies for process exit\n");
+    return 1;
+  }
+  edr_shutdown_progress(shutdown_observer, EDR_SHUTDOWN_RESULT_DELIVERY_STOPPED);
+  if (!edr_command_executor_shutdown_timeout(30000u)) {
+    fprintf(stderr, "[shutdown] command workers did not stop after cancellation; preserving dependencies for process exit\n");
+    return 1;
+  }
+  edr_shutdown_progress(shutdown_observer, EDR_SHUTDOWN_COMMAND_WORKERS_STOPPED);
+  if (!edr_preprocess_stop()) {
+    fprintf(stderr, "[shutdown] preprocessing did not finish; retaining dependencies for process exit\n");
+    return 1;
+  }
+  edr_shutdown_progress(shutdown_observer, EDR_SHUTDOWN_PREPROCESS_STOPPED);
   {
     uint64_t dd = 0, rr = 0;
     edr_dedup_get_stats(&dd, &rr);
@@ -633,26 +712,28 @@ static int edr_agent_run_main(const char *config) {
       }
     }
   }
-  if (!edr_ingest_http_stop_command_poll_timeout(10000u)) {
-    fprintf(stderr, "[shutdown] command transport threads are still active; preserving dependencies for process exit\n");
-    return 1;
-  }
-  if (!edr_command_delivery_shutdown_timeout(10000u)) {
-    fprintf(stderr, "[shutdown] result delivery thread is still active; preserving dependencies for process exit\n");
-    return 1;
-  }
-  if (!edr_command_executor_shutdown_timeout(30000u)) {
-    fprintf(stderr, "[shutdown] command workers did not stop after cancellation; preserving dependencies for process exit\n");
-    return 1;
-  }
+  edr_shutdown_progress(shutdown_observer, EDR_SHUTDOWN_SHUTDOWN_STATS_DONE);
   edr_pmfe_shutdown();
+  edr_shutdown_progress(shutdown_observer, EDR_SHUTDOWN_PMFE_STOP_RETURNED);
   edr_shellcode_detector_shutdown();
+  edr_shutdown_progress(shutdown_observer, EDR_SHUTDOWN_SHELLCODE_STOP_RETURNED);
   edr_webshell_detector_shutdown();
+  edr_shutdown_progress(shutdown_observer, EDR_SHUTDOWN_WEBSHELL_STOP_RETURNED);
   edr_net_fanout_shutdown();
-  edr_transport_shutdown();
+  edr_shutdown_progress(shutdown_observer, EDR_SHUTDOWN_NET_FANOUT_STOP_RETURNED);
+  if (!edr_transport_shutdown()) {
+    fprintf(stderr, "[shutdown] telemetry worker remains active; retaining queue dependencies for process exit\n");
+    return 1;
+  }
+  edr_shutdown_progress(shutdown_observer, EDR_SHUTDOWN_TELEMETRY_STOPPED);
+  edr_validation_trace_stop();
+  edr_shutdown_progress(shutdown_observer, EDR_SHUTDOWN_VALIDATION_TRACE_STOP_RETURNED);
   edr_local_evidence_cache_close();
+  edr_shutdown_progress(shutdown_observer, EDR_SHUTDOWN_EVIDENCE_CACHE_CLOSE_RETURNED);
   edr_storage_queue_close();
+  edr_shutdown_progress(shutdown_observer, EDR_SHUTDOWN_QUEUE_CLOSE_RETURNED);
   edr_agent_destroy(agent);
+  edr_shutdown_progress(shutdown_observer, EDR_SHUTDOWN_AGENT_DESTROY_RETURNED);
   return e == EDR_OK ? 0 : 1;
 }
 
@@ -665,6 +746,11 @@ static int edr_agent_config_test_main(const char *config) {
     edr_config_free_heap(&cfg);
     return 1;
   }
+#ifdef __linux__
+  printf("linux_collection inotify=%d auditd=%d ebpf=%d\n", cfg.collection.etw_enabled,
+         cfg.collection.etw_enabled && cfg.collection.auditd_enabled,
+         cfg.collection.etw_enabled && cfg.collection.ebpf_enabled);
+#endif
   edr_config_free_heap(&cfg);
   fprintf(stderr, "config test ok\n");
   return 0;
@@ -672,21 +758,68 @@ static int edr_agent_config_test_main(const char *config) {
 
 #ifdef _WIN32
 static void edr_service_set_status(DWORD state, DWORD win32_exit, DWORD wait_hint_ms) {
+  DWORD status_error = NO_ERROR;
+  int status_failed = 0;
   if (!g_service_status_handle) {
+    return;
+  }
+  AcquireSRWLockExclusive(&g_service_status_lock);
+  /* Repeated controls do not manufacture progress or rewind a real phase. */
+  if (state == SERVICE_STOP_PENDING &&
+      g_service_status.dwCurrentState == SERVICE_STOP_PENDING) {
+    ReleaseSRWLockExclusive(&g_service_status_lock);
     return;
   }
   g_service_status.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
   g_service_status.dwCurrentState = state;
   g_service_status.dwWin32ExitCode = win32_exit;
+  g_service_status.dwServiceSpecificExitCode = win32_exit == ERROR_SERVICE_SPECIFIC_ERROR
+      ? (DWORD)InterlockedCompareExchange(&g_service_exit_code, 0, 0) : 0;
   g_service_status.dwWaitHint = wait_hint_ms;
   g_service_status.dwControlsAccepted =
       (state == SERVICE_RUNNING) ? (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN) : 0;
-  if (state == SERVICE_START_PENDING || state == SERVICE_STOP_PENDING) {
+  if (state == SERVICE_STOP_PENDING) {
+    g_service_status.dwCheckPoint = EDR_SHUTDOWN_STOP_REQUESTED;
+  } else if (state == SERVICE_START_PENDING) {
     g_service_status.dwCheckPoint++;
   } else {
     g_service_status.dwCheckPoint = 0;
   }
-  SetServiceStatus(g_service_status_handle, &g_service_status);
+  if (!SetServiceStatus(g_service_status_handle, &g_service_status)) {
+    status_error = GetLastError();
+    status_failed = 1;
+  }
+  ReleaseSRWLockExclusive(&g_service_status_lock);
+  if (status_failed) {
+    fprintf(stderr, "[shutdown] SCM status publication failed error=%lu\n",
+            (unsigned long)status_error);
+  }
+}
+
+static void edr_service_shutdown_progress(void *context, EdrShutdownStage stage) {
+  DWORD status_error = NO_ERROR;
+  int status_failed = 0;
+  (void)context;
+  if (!g_service_status_handle || stage < EDR_SHUTDOWN_MAIN_LOOP_EXITED ||
+      stage > EDR_SHUTDOWN_AGENT_DESTROY_RETURNED) {
+    return;
+  }
+  AcquireSRWLockExclusive(&g_service_status_lock);
+  if (g_service_status.dwCurrentState == SERVICE_STOP_PENDING &&
+      (DWORD)stage > g_service_status.dwCheckPoint) {
+    /* The API may reject this diagnostic. Never change drain/exit semantics,
+     * retry a stage, or claim that an attempted checkpoint was accepted. */
+    g_service_status.dwCheckPoint = (DWORD)stage;
+    if (!SetServiceStatus(g_service_status_handle, &g_service_status)) {
+      status_error = GetLastError();
+      status_failed = 1;
+    }
+  }
+  ReleaseSRWLockExclusive(&g_service_status_lock);
+  if (status_failed) {
+    fprintf(stderr, "[shutdown] SCM stage publication failed stage=%u error=%lu\n",
+            (unsigned)stage, (unsigned long)status_error);
+  }
 }
 
 static void WINAPI edr_service_ctrl_handler(DWORD ctrl) {
@@ -704,15 +837,38 @@ static void WINAPI edr_service_main(DWORD argc, LPSTR *argv) {
   g_service_status_handle =
       RegisterServiceCtrlHandlerA(g_service_name, edr_service_ctrl_handler);
   if (!g_service_status_handle) {
+    DWORD err = GetLastError();
+    fprintf(stderr, "[service] control handler registration failed error=%lu\n",
+            (unsigned long)err);
     return;
   }
   edr_service_set_status(SERVICE_START_PENDING, NO_ERROR, 30000);
   int rc = edr_agent_run_main(g_service_config_path);
+  InterlockedExchange(&g_service_exit_code, (LONG)rc);
   edr_service_set_status(SERVICE_STOPPED, rc == 0 ? NO_ERROR : ERROR_SERVICE_SPECIFIC_ERROR, 0);
 }
 #endif
 
 int main(int argc, char **argv) {
+  edr_response_forensic_register_worker();
+  if(argc>=2 && !strcmp(argv[1],EDR_FORENSIC_WORKER_ARG))
+    return argc==3 ? edr_forensic_io_worker_main(argv[2]) : 2;
+  if (argc >= 2 && !strcmp(argv[1], "--storage-space-preflight"))
+    return edr_storage_space_preflight_main(argc, argv);
+  if (argc>=2 && !strcmp(argv[1],"--queue-recover-v1"))
+    return edr_storage_queue_maintenance_main(argc,argv);
+  if (argc == 2 && !strcmp(argv[1], "--evidence-cache-format-capabilities")) {
+#if defined(EDR_HAVE_SQLITE)
+    puts("{\"protocol\":1,\"read_min\":0,\"read_max\":2,\"write_min\":0,\"write_max\":2}");
+    return 0;
+#else
+    fprintf(stderr, "SQLite evidence cache is unavailable\n"); return 2;
+#endif
+  }
+#ifdef _WIN32
+  if (argc >= 2 && !strcmp(argv[1], "--evidence-cache-migrate"))
+    return edr_local_evidence_cache_maintenance_main(argc, argv);
+#endif
   const char *config = NULL;
   int run_as_service = 0;
   int config_test = 0;
@@ -861,12 +1017,13 @@ int main(int argc, char **argv) {
         {NULL, NULL},
     };
     g_service_config_path = config;
+    InterlockedExchange(&g_service_exit_code, 1);
     if (!StartServiceCtrlDispatcherA(table)) {
       DWORD err = GetLastError();
       fprintf(stderr, "StartServiceCtrlDispatcher failed: %lu\n", (unsigned long)err);
       return 1;
     }
-    return 0;
+    return (int)InterlockedCompareExchange(&g_service_exit_code, 0, 0);
   }
 #else
   (void)run_as_service;

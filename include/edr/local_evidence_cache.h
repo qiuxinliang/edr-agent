@@ -8,22 +8,132 @@
 #define EDR_LOCAL_EVIDENCE_CACHE_H
 
 #include "edr/behavior_record.h"
+#include "edr/pmfe.h"
 
 #include <stddef.h>
 #include <stdint.h>
 
+/* Fixed-width counters keep health payloads deterministic while covering all
+ * wire event values currently assigned by types.h and future values. */
+#define EDR_LOCAL_EVIDENCE_EVENT_TYPE_BUCKETS 256u
+/* Feature discovery for the existing baseline/current comparison harness. */
+#define EDR_PARENT_CONTEXT_ACTIVE_RETENTION_V1 1
+
+/* Disjoint decisions for ordinary inputs that did not request durable storage. */
+typedef enum {
+  EDR_EVIDENCE_POLICY_FILTERED, EDR_EVIDENCE_PRESSURE_SKIPPED,
+  EDR_EVIDENCE_COALESCED, EDR_EVIDENCE_HOT_RING_ONLY,
+  EDR_EVIDENCE_ORDINARY_REASON_COUNT
+} EdrEvidenceOrdinaryReason;
+
+/* One reason per failed candidate or context persistence operation. */
+typedef enum {
+  EDR_EVIDENCE_FAILURE_NO_DATABASE, EDR_EVIDENCE_FAILURE_CAPACITY,
+  EDR_EVIDENCE_FAILURE_WRITE_BUDGET, EDR_EVIDENCE_FAILURE_RESOURCE,
+  EDR_EVIDENCE_FAILURE_INVALID, EDR_EVIDENCE_FAILURE_STORAGE,
+  EDR_EVIDENCE_FAILURE_UNCLASSIFIED, EDR_EVIDENCE_FAILURE_REASON_COUNT
+} EdrEvidenceFailureReason;
+
+/* Subdivide CAPACITY persistence failures, not unique events or lost alerts.
+ * DB_WAL_LIMIT does not assert that every remaining owner is protected.
+ * Codes are stable diagnostics; no admission or retirement authority. */
+typedef enum {
+  EDR_EVIDENCE_CAPACITY_UNKNOWN,
+  EDR_EVIDENCE_CAPACITY_DB_WAL_LIMIT,
+  EDR_EVIDENCE_CAPACITY_WAL_BUSY,
+  EDR_EVIDENCE_CAPACITY_WAL_ERROR,
+  EDR_EVIDENCE_CAPACITY_PHYSICAL_GUARD,
+  EDR_EVIDENCE_CAPACITY_MAINTENANCE_DEFERRED,
+  EDR_EVIDENCE_CAPACITY_MAINTENANCE_FAILED,
+  EDR_EVIDENCE_CAPACITY_POSTWRITE_PAGE_LIMIT,
+  EDR_EVIDENCE_CAPACITY_CAUSE_COUNT
+} EdrEvidenceCapacityCause;
+
+#define EDR_EVIDENCE_ACCOUNTING_JSON_BYTES 4096u
+
 typedef struct {
   int db_open;
+  /* Process-local counter epoch. Zero means unknown, including exhaustion;
+   * compare counters only with the same process identity and nonzero epoch. */
+  uint64_t accounting_generation;
+  uint32_t storage_format; /* 0 legacy, 1 mixed compact writes, 2 fully compact */
+  uint32_t compact_startup_deferred; /* 0/1: this open retained legacy for capacity. */
   uint64_t records_written;
   uint64_t records_dropped;
   uint64_t records_skipped;
   uint64_t hot_ring_ingested;
   uint64_t p0_candidates_written;
   uint64_t artifacts_written;
+  /* Physical normalized local-context writes. `artifacts_written` remains the
+   * count of candidate-visible materialized artifacts changed. */
+  uint64_t context_facts_written;
+  uint64_t context_refs_written;
+  /* Number of committed candidate-context reference write operations grouped
+   * by the source behavior event type. This is attribution telemetry only; it
+   * does not change admission, retention, or upload behavior. */
+  uint64_t context_ref_writes_by_event_type[EDR_LOCAL_EVIDENCE_EVENT_TYPE_BUCKETS];
   uint64_t command_results_written;
+  uint64_t command_results_capacity_rejected;
+  uint64_t command_results_failed;
+  /* Durable PMFE ownership counts contain no event identifiers or evidence.
+   * The ACK count remains active until its original queue row is removed. */
+  uint32_t pmfe_scheduled;
+  uint32_t pmfe_running;
+  uint32_t pmfe_result_bound;
+  uint32_t pmfe_result_acked;
+  uint32_t pmfe_active;
+  uint32_t pmfe_expired;
+  uint64_t pmfe_failures; /* Current-process operation failures. */
+  uint32_t pmfe_cause_code; /* 0 none, 1 storage, 2 integrity, 3 capacity,
+                            * 4 binding mismatch, 5 retry/expiry, 6 conflict,
+                            * 7 worker admission unavailable. */
+  /* Candidate operations: requests = records_written + candidate_rejected.
+   * records_written counts successful insert/update transactions, not unique
+   * evidence. Reuse and first-admission counters overlap failure outcomes;
+   * database replay/enrichment can bypass first-admission accounting. */
+  uint64_t candidate_requests;
+  /* Current-process, short-window local evidence reuse only. It is neither
+   * alert suppression nor a persistent/cross-restart cache-hit metric. */
+  uint64_t candidate_reused;
+  uint64_t candidate_admission_attempts;
+  uint64_t candidate_admitted;
+  uint64_t candidate_rejected;
+  uint64_t candidate_transaction_failures;
+  /* A fixed in-memory field received a longer source value. The retained
+   * prefix is explicitly counted so evidence degradation is observable. */
+  uint64_t bounded_string_truncations;
+  /* A bounded pre/post context manifest was rejected before any artifact row
+   * committed (invalid UTF-8, allocation failure, or insufficient buffer). */
+  uint64_t manifest_rejections;
   uint64_t candidate_deduped;
+  /* Rejection reasons count comparable dedupe-slot checks, not candidate
+   * requests. A single rejected check may increment more than one reason so
+   * compound guard failures remain observable without per-event logging. */
+  uint64_t candidate_dedup_generation_conflict_rejects;
+  uint64_t candidate_dedup_source_shape_rejects;
+  uint64_t candidate_dedup_semantic_mismatch_rejects;
+  uint64_t candidate_dedup_skew_rejects;
   uint64_t write_budget_dropped;
+  uint64_t write_budget_candidate_dropped;
+  uint64_t write_budget_context_dropped;
+  /* Critical action/ancestry context is capacity-bound rather than governed by
+   * a fixed per-minute counter: used/limit/dropped stay zero. Database size,
+   * retention, bounded context windows, generation/tenant scope, and transaction
+   * failures remain authoritative. The aggregate used/limit fields describe
+   * ordinary context. */
+  uint64_t write_budget_critical_context_dropped;
+  uint64_t write_budget_ordinary_context_dropped;
+  uint32_t write_budget_used;
+  uint32_t write_budget_limit;
+  uint32_t write_budget_base_limit;
+  uint32_t write_budget_critical_context_used;
+  uint32_t write_budget_critical_context_limit;
+  uint32_t write_budget_ordinary_context_used;
+  uint32_t write_budget_ordinary_context_limit;
   uint64_t db_budget_dropped;
+  uint64_t physical_refusals, physical_guard_failures, query_pin_exhausted;
+  /* 0 none, 1 volume floor, 2 guard/config query failure, 3 size overflow. */
+  uint32_t physical_cause_code;
   uint64_t pressure_dropped;
   uint64_t ordinary_coalesced;
   uint64_t file_coalesced;
@@ -34,7 +144,73 @@ typedef struct {
   uint64_t metric_registry_drops;
   uint64_t metric_network_drops;
   uint64_t metric_other_drops;
+  uint64_t ordinary_reasons[EDR_EVIDENCE_ORDINARY_REASON_COUNT];
+  uint64_t candidate_failure_reasons[EDR_EVIDENCE_FAILURE_REASON_COUNT];
+  uint64_t context_failure_reasons[EDR_EVIDENCE_FAILURE_REASON_COUNT];
+  /* Each CAPACITY failure increments exactly one cause for the same owner.
+   * Current-open counters; minute metrics use the existing bounded TTL store. */
+  uint64_t candidate_capacity_causes[EDR_EVIDENCE_CAPACITY_CAUSE_COUNT];
+  uint64_t context_capacity_causes[EDR_EVIDENCE_CAPACITY_CAUSE_COUNT];
+  uint32_t capacity_last_cause;
+  uint32_t capacity_last_sqlite_rc; /* 0 when no SQLite result was captured. */
+  uint32_t capacity_last_owner; /* 0 none, 1 candidate, 2 context. */
   uint64_t maintenance_runs;
+  uint32_t maintenance_state; /* 0 idle, 1 runnable, 2 parked, 3 backoff. */
+  uint32_t maintenance_pending; /* RAM work intent, not a database row count. */
+  uint64_t identity_observations_total;
+  uint64_t identity_none;
+  uint64_t process_cache_hits;
+  uint64_t process_cache_misses;
+  uint64_t identity_cache_hits;
+  uint64_t identity_cache_misses;
+  uint64_t identity_upgrades;
+  uint64_t identity_stale_rejects;
+  uint64_t process_cache_evictions;
+  uint64_t ring_evictions;
+  uint64_t hot_ring_evictions;
+  uint64_t context_window_evictions;
+  /* The total above remains compatible. These disjoint replacement classes
+   * describe capacity decisions, not proven lost-event counts. A nominally
+   * ended window can still have late events; protected includes young windows
+   * whose event-time end has passed but monotonic residence has not. */
+  uint64_t context_window_nominal_ended_replacements;
+  uint64_t context_window_protected_replacements;
+  uint64_t metric_slot_evictions;
+  uint64_t metric_write_failures;
+  uint64_t metric_unrecorded;
+  uint64_t candidate_dedup_evictions;
+  uint64_t aggregate_slot_evictions;
+  uint64_t db_retention_evicted;
+  uint64_t db_capacity_evicted;
+  /* Current-process group decisions. Held counts are decisions, not distinct
+   * groups. Retirement never acknowledges a delivery or an action. */
+  uint64_t retention_groups_retired;
+  uint64_t retention_groups_held;
+  uint64_t retention_failures;
+  /* Startup inventory of legacy candidates that this policy cannot retire. */
+  uint64_t retention_legacy_candidates;
+  /* Minimum parent-snapshot residence uses committed, cache-open monotonic
+   * elapsed time. Offline time is not credited; this is not an investigation
+   * command lease or a guarantee that every new snapshot can be admitted. */
+  uint64_t retention_active_ms;
+  uint64_t retention_parent_protections;
+  uint64_t retention_floor_held;
+  uint64_t retention_clock_failures;
+  uint32_t retention_clock_valid;
+  /* 0 none, 1 missing, 2 invalid, 3 monotonic unavailable/regressed,
+   * 4 overflow, 5 storage/commit state unavailable. */
+  uint32_t retention_clock_cause_code;
+  uint64_t identity_target_4688;
+  uint64_t identity_creator_fallback;
+  uint64_t identity_cache;
+  uint64_t identity_token_sid;
+  uint64_t identity_enrich_attempts;
+  uint64_t identity_generation_unknown_rejects;
+  uint64_t identity_generation_mismatch_rejects;
+  uint64_t generation_resets;
+  uint64_t late_generation_rejects;
+  uint64_t generation_unknown_update_rejects;
+  uint64_t generation_mismatch_update_rejects;
   uint32_t process_slots_used;
   uint32_t process_slots_capacity;
   uint32_t ring_events;
@@ -45,35 +221,215 @@ typedef struct {
   uint32_t metrics_capacity;
   uint32_t aggregate_slots_used;
   uint32_t aggregate_slots_capacity;
+  uint32_t context_windows_used;
   uint32_t context_windows_capacity;
+  uint32_t candidate_dedup_slots_used;
   uint32_t candidate_dedup_capacity;
+  uint32_t process_slots_utilization_bps;
+  uint32_t ring_utilization_bps;
+  uint32_t hot_ring_utilization_bps;
+  uint32_t metrics_utilization_bps;
+  uint32_t aggregate_utilization_bps;
+  uint32_t context_windows_utilization_bps;
+  uint32_t candidate_dedup_utilization_bps;
+  uint32_t db_utilization_bps;
+  /* Health-only snapshot: durable store unavailable or resource throttle active.
+   * Ingestion admission uses its own predicate, not this field. */
   uint32_t pressure_active;
+  /* Completed module-mutex samples for this process. Wait/hold percentiles
+   * are conservative upper bounds from a fixed 64-bucket log2(ns)
+   * histogram; every percentile is 0 when there are no completed samples. */
+  uint64_t mutex_lock_samples;
+  uint64_t mutex_wait_total_ns;
+  uint64_t mutex_wait_max_ns;
+  uint64_t mutex_wait_p95_ns;
+  uint64_t mutex_wait_p99_ns;
+  uint64_t mutex_hold_total_ns;
+  uint64_t mutex_hold_max_ns;
+  uint64_t mutex_hold_p95_ns;
+  uint64_t mutex_hold_p99_ns;
   uint64_t static_bytes;
   uint32_t max_db_mb;
   uint32_t retention_hours;
+  uint32_t selected_retention_hours;
   uint64_t db_bytes;
   uint64_t wal_bytes;
+  uint64_t shm_bytes;
+  uint64_t physical_bytes;
+  uint32_t physical_accounting_available; /* DB/WAL/SHM lengths only. */
+  uint64_t p0_candidate_rows;
+  int64_t oldest_process_last_seen_ns;
+  int64_t oldest_ring_event_time_ns;
+  int64_t oldest_hot_ring_event_time_ns;
+  int64_t oldest_candidate_dedup_ns;
+  int64_t oldest_p0_candidate_event_time_ns;
   char path[512];
   char last_engine[32];
   int64_t last_event_time_ns;
   char last_error[160];
 } EdrEvidenceCacheStatus;
 
+/* SQLite readers must use this view for artifact delivery. It preserves the
+ * historical artifacts projection while materializing normalized post-context
+ * facts with their candidate attribution. */
+#define EDR_LOCAL_EVIDENCE_MATERIALIZED_ARTIFACTS_VIEW "materialized_artifacts"
+
+typedef struct {
+  uint64_t moved_refs;
+  uint64_t batches;
+  uint64_t peak_physical_bytes;
+  uint64_t elapsed_ms;
+  uint32_t format;
+  uint32_t complete;
+  char error[192];
+} EdrEvidenceMigrationResult;
+
+/* Read-only, bounded installer check for the known full pre-clock schema.
+ * Returns 1 when missing clock/guards have no free or budgeted growth pages,
+ * -1 when inspection fails, 0 otherwise (not a guarantee of full migration).
+ * Missing/empty stores are fresh installs. No cleanup or capacity change. */
+int edr_local_evidence_cache_startup_preflight(const char *path, uint32_t max_db_mb);
+
+/* Finite, exclusive maintenance operation for the installed updater/operator.
+ * The Agent must be stopped and the selected rollback binary must support
+ * formats 1 and 2. No collection, retention cleanup, or whole-file replacement
+ * runs here. On cancellation/failure, committed batches remain readable and
+ * the next invocation resumes from remaining legacy references. */
+int edr_local_evidence_cache_migrate(const char *path, uint32_t max_db_mb,
+                                    uint32_t timeout_ms,
+                                    int (*cancelled)(void *), void *cancel_context,
+                                    EdrEvidenceMigrationResult *result);
+#ifdef _WIN32
+int edr_local_evidence_cache_maintenance_main(int argc, char **argv);
+#endif
+
 int edr_local_evidence_cache_open(const char *path, uint32_t max_db_mb,
                                   uint32_t retention_hours);
+/* Policy is installed before startup maintenance. Legacy/unclassified groups
+ * are protected; selected applies only to explicitly classified new groups. */
+int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_mb,
+                                              uint32_t recent_hours,
+                                              uint32_t selected_hours);
 void edr_local_evidence_cache_close(void);
+
+/* Existing bounded artifacts partition owns immutable original/result wire,
+ * exact endpoint/tenant/process-generation and the scan lifecycle. All saves
+ * commit FULL before granting authority; no operation implies server ACK. */
+int edr_local_evidence_cache_pmfe_prepare(const EdrBehaviorRecord *original,
+    const char *source_alert_id, const uint8_t *original_frame, size_t frame_len,
+    uint32_t band, uint64_t vad_hint_va, EdrPmfeFollowupTask *out);
+int edr_local_evidence_cache_pmfe_result_pending(const EdrBehaviorRecord *result);
+/* Restore only the original durable job scope after applying current agent
+ * IDs; policy/tenant changes cannot rename an in-flight scan result. */
+int edr_local_evidence_cache_pmfe_apply_scope(EdrBehaviorRecord *result);
+int edr_local_evidence_cache_pmfe_bind_result(const EdrBehaviorRecord *result,
+    const uint8_t *frame, size_t frame_len);
+/* One lease/retry per invocation; at most three attempts and one hour from
+ * original scheduling. Restart resets RAM ownership, never durable identity. */
+int edr_local_evidence_cache_pmfe_take_task(EdrPmfeFollowupTask *out);
+/* Record an actual worker admission failure for a currently leased job. Its
+ * existing lease/backoff/attempt cap remains authoritative. */
+void edr_local_evidence_cache_pmfe_note_submit_failure(const EdrPmfeFollowupTask *task);
+/* 1=result needs queue handoff; 2=ACKed tombstone needs queue-absence check. */
+int edr_local_evidence_cache_pmfe_replay_result(uint8_t **frame, size_t *length);
+int edr_local_evidence_cache_pmfe_ack_frame(const uint8_t *frame, size_t length);
+/* Only after the queue's own FULL removal commit; ACK tombstones stay pinned
+ * across the two-database crash window until this transition succeeds. */
+int edr_local_evidence_cache_pmfe_queue_removed(const uint8_t *frame,size_t length);
+
+/* Long commands live once in the existing bounded artifacts store, keyed by
+ * tenant/endpoint/PID/StartKey/birth. Never infer ownership from PID alone.
+ * Save returns zero only for committed, hash-verified, non-conflicting facts.
+ * Read returns owned memory (free), or NULL when unavailable/invalid. */
+int edr_local_evidence_cache_save_command_fact(const EdrBehaviorRecord *identity,
+                                               const char *command);
+char *edr_local_evidence_cache_read_command_fact(const EdrBehaviorRecord *identity);
+void edr_local_evidence_cache_resolve_commands(const EdrBehaviorRecord *record,
+                                               char **subject, char **parent);
 
 /** 用已缓存的进程元数据补全 pid/ppid/name/path/cmdline/parent。 */
 void edr_local_evidence_cache_enrich_behavior(EdrBehaviorRecord *r);
 
+/** Observe process metadata before rule/P0 evaluation. Never persists evidence. */
+void edr_local_evidence_cache_observe_process(const EdrBehaviorRecord *r);
+
 /** 记录一条行为元数据；函数内部会维护内存环与 SQLite。 */
 void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r);
+
+/* Matched normal alerts retain their original local context before outbound
+ * projection. Admission is best effort, never delivery or action authority:
+ * a refusal must not prevent the alert queue handoff. A newly frozen context
+ * ref receives selected_retention_hours of minimum committed active-clock
+ * residence. Replays/queries do not renew it; offline time is not credited.
+ * Returns 0 on commit, 1 when the snapshot committed but a command fact was
+ * refused, and negative when the snapshot could not be retained. */
+int edr_local_evidence_cache_record_alert_context(const EdrBehaviorRecord *record,
+                                                  const EdrCommandFacts *facts);
+
+enum {
+  EDR_PARENT_CONTEXT_FIELD_NAME = 1u,
+  EDR_PARENT_CONTEXT_FIELD_PATH = 2u,
+  EDR_PARENT_CONTEXT_FIELD_CMDLINE = 4u
+};
+enum {
+  EDR_PARENT_CONTEXT_ERROR_INVALID = -1,
+  EDR_PARENT_CONTEXT_ERROR_STORAGE = -2,
+  EDR_PARENT_CONTEXT_ERROR_BUDGET = -3,
+  EDR_PARENT_CONTEXT_ERROR_EXPIRED = -4,
+  EDR_PARENT_CONTEXT_ERROR_INTEGRITY = -5,
+  EDR_PARENT_CONTEXT_ERROR_BUSY = -6
+};
+
+typedef struct {
+  const char *tenant_id;
+  const char *endpoint_id;
+  const char *source_event_id;
+  uint32_t child_pid;
+  uint64_t child_process_start_key;
+  uint64_t child_creation_filetime_100ns;
+  int64_t from_ns, until_ns;
+  int64_t expires_unix_ms;
+  uint32_t fields;
+} EdrParentContextQuery;
+
+/* Existing signed parent-context request consumer only. Exact source and
+ * child lifetime select a retained immutable fact, never a current PID or a
+ * live process. fields uses the enum above; identity is always included.
+ * Returns 0 for a bounded edr.parent-context.v1 result (including explicit
+ * unavailable_or_expired); negative for invalid scope, expiry, storage or
+ * output-budget failure. Caller owns the signed-purpose/authorization check. */
+int edr_local_evidence_cache_query_parent_context_json(
+    const EdrParentContextQuery *query, char *out, size_t cap);
+
+/* The command layer supplies the authenticated, frozen alert scope. This
+ * on-demand reader never searches the endpoint ring, queue or another owner. */
+typedef struct {
+  const char *tenant_id, *endpoint_id, *alert_id, *source_event_id, *kind;
+  uint32_t pid, limit, max_bytes;
+  uint64_t process_start_key, process_creation_filetime_100ns;
+  int64_t source_time_ns, from_ns, until_ns, expires_unix_ms;
+  uint32_t pre_start_slot;
+  /* NULL selects the original mixed window. An empty digest starts a frozen registry page. */
+  const char *pre_snapshot_sha256, *previous_task_id, *previous_result_sha256;
+} EdrAlertWindowQuery;
+int edr_local_evidence_cache_query_alert_window_json(
+    const EdrAlertWindowQuery *query, char *out, size_t cap);
 
 /** 是否属于可落库/可上传的告警候选。普通 ETW 只进入 hot ring 与滑动指标。 */
 int edr_local_evidence_cache_is_candidate(const EdrBehaviorRecord *r);
 
-/** 命令结果分区镜像，供本地可靠投递和运维诊断使用。 */
-void edr_local_evidence_cache_record_command_result(
+/* This detailed local copy is not the command delivery/idempotency owner.
+ * It may contain evidence absent from the projected owner, so rejection is
+ * explicit. A caller that already persisted the terminal owner must not retry
+ * execution merely because this copy failed. */
+typedef enum {
+  EDR_EVIDENCE_COMMAND_RESULT_STORED = 0,
+  EDR_EVIDENCE_COMMAND_RESULT_UNAVAILABLE = 1,
+  EDR_EVIDENCE_COMMAND_RESULT_CAPACITY = 2,
+  EDR_EVIDENCE_COMMAND_RESULT_STORAGE = 3,
+  EDR_EVIDENCE_COMMAND_RESULT_INVALID = 4
+} EdrEvidenceCommandResultOutcome;
+int edr_local_evidence_cache_record_command_result(
     const char *command_id, const char *command_type, const char *status,
     int execution_status, int exit_code, const char *detail, const char *artifacts);
 
@@ -82,24 +438,83 @@ void edr_local_evidence_cache_poll_maintenance(void);
 
 /**
  * Flush 已关闭窗口（早于当前分钟）且计数达到阈值（EDR_SUMMARY_MIN_COUNT，默认 5）的
- * 普通事件聚合槽，为每个槽构造一条 EDR_EVENT_BEHAVIOR_SUMMARY 记录并通过 emit 回调上报，
- * 用一条摘要替代被 coalesce 丢弃的重复明细。emit 由调用方提供（编码 + 入批次）。
+ * 普通事件聚合槽。emit 为 NULL 时只清空过期槽位，保留本地聚合计数而不上报；
+ * 非 NULL 时为测试或显式消费者构造 EDR_EVENT_BEHAVIOR_SUMMARY 记录。
  */
 void edr_local_evidence_cache_flush_summaries(int64_t now_ns,
                                               void (*emit)(const EdrBehaviorRecord *));
 
 void edr_local_evidence_cache_get_status(EdrEvidenceCacheStatus *out);
+/* Shared by basic and diagnostic health; returns -1 on insufficient output. */
+int edr_local_evidence_cache_accounting_json(const EdrEvidenceCacheStatus *status,
+                                            char *out, size_t cap);
+
+#ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
+/* Exercise the saturating epoch transition without changing the live epoch. */
+uint64_t edr_local_evidence_cache_test_next_accounting_generation(uint64_t *counter);
+/* Explicit legacy-layout fixtures only; default zero exercises normal startup. */
+void edr_local_evidence_cache_test_set_legacy_context_writes(int enabled);
+/* Test-only wall clock for historical replay and retention checks. Survives
+ * cache close/open; pass zero to restore the real clock after the scenario. */
+void edr_local_evidence_cache_test_set_now_unix_ns(int64_t now_ns);
+/* -1 restores the real clock; 0 simulates an unavailable monotonic clock. */
+void edr_local_evidence_cache_test_set_retention_monotonic_ms(int64_t now_ms);
+/* One-shot sample override after a successful owner commit; -1 disables it. */
+void edr_local_evidence_cache_test_set_retention_after_commit_monotonic_ms(int64_t now_ms);
+/* Aborts the next candidate-cache transaction commits from SQLite's commit
+ * hook. This is test-only evidence that counters and dedupe state move only
+ * after the durable boundary succeeds. */
+void edr_local_evidence_cache_test_fail_next_commits(unsigned count);
+void edr_local_evidence_cache_test_fail_next_manifest_allocations(unsigned count);
+/* Denies the next live-page SELECT through SQLite's authorizer. */
+void edr_local_evidence_cache_test_fail_next_live_size_queries(unsigned count);
+/* Denies an actual post-capacity ROLLBACK through SQLite's authorizer. */
+void edr_local_evidence_cache_test_fail_next_capacity_rollbacks(unsigned count);
+/* Historical counterfactual only; persists across close/open until disabled. */
+void edr_local_evidence_cache_test_force_original_memory_trim(int enabled);
+typedef struct {
+  uint64_t queries;
+  uint64_t vm_steps;
+  uint64_t fullscan_steps;
+} EdrEvidenceCacheQueryCost;
+/* Real PMFE selector statements only: result_query=0 leases, 1 result replay.
+ * Test builds observe SQLite instruction counts before statement finalization. */
+/* Test-only live-generation boundary; -1 restores native verification. */
+void edr_local_evidence_cache_test_set_window_recovery_identity(int matches);
+/* Set before starting/joining test workers. Pauses only the unlocked alert
+ * preparation boundary; production builds contain no callback. */
+void edr_local_evidence_cache_test_set_alert_prepare_hook(void (*hook)(void *),
+                                                         void *context);
+void edr_local_evidence_cache_test_pmfe_query_cost(int result_query,
+                                                  EdrEvidenceCacheQueryCost *out,
+                                                  int reset);
+/* Test-only mutex timing controls. They never exist in production builds. */
+void edr_local_evidence_cache_test_reset_mutex_timing(void);
+void edr_local_evidence_cache_test_record_mutex_timing(uint64_t wait_ns,
+                                                        uint64_t hold_ns);
+void edr_local_evidence_cache_test_hold_mutex(uint32_t hold_ms);
+#endif
 
 /** 追加 engine_health JSON 片段，形如 `"evidence_cache":{...}`。 */
 void edr_local_evidence_cache_status_json(char *out, size_t cap);
 
+/** Read-only compact JSON map of context-reference writes keyed by event type. */
+int edr_local_evidence_cache_context_ref_write_sources_json(char *out, size_t cap);
+
 /**
  * RTQ/RTR 轻量查询：payload_json 支持 event_type/type、pid、endpoint_id、
  * process_name_contains、cmdline_contains、file_path/file_path_contains、
- * file_sha256、file_ext、remote_ip、registry_key_contains、limit、time_window_s。
+ * file_sha256、file_ext、remote_ip、registry_key_contains、pid、
+ * process_start_key、process_creation_filetime_100ns、limit、time_window_s。
  * 优先返回内存 ring，SQLite 可用时补历史。file_sha256 只查缓存，不触发文件系统扫描。
  */
 int edr_local_evidence_cache_query_json(const char *payload_json, char *out, size_t cap);
+struct EdrSoarCommandMeta;
+/* Existing signed rtq_query consumer only. Reads its frozen result purpose,
+ * checks execution expiry and exact scope, and never accepts a caller-supplied
+ * replacement request. The bounded synchronous export holds the cache owner. */
+int edr_local_evidence_cache_query_authorized_json(const char *command_id,
+    const struct EdrSoarCommandMeta *meta, char *out, size_t cap);
 
 /**
  * RTQ file hash cache lookup. Returns a JSON array of file rows from local
@@ -115,8 +530,19 @@ int edr_local_evidence_cache_query_file_hash_json(const char *file_sha256,
                                                   uint32_t *scanned,
                                                   int *truncated);
 
-/** 用进程缓存返回 pid 的父进程和直接子进程，供 RTR 进程树查看。 */
+/** 用进程缓存返回 pid 的父进程和直接子进程，供 RTR 进程树查看。
+ * Returns -2 when absent; -3 with empty output on serialization/budget failure.
+ * A successful result preserves the selected command and its field quality.
+ */
 int edr_local_evidence_cache_process_tree_json(uint32_t pid, const char *endpoint_id,
                                                char *out, size_t cap);
+
+/** Generation-bound process tree lookup.  PID is only a routing hint; both
+ * generation values must match the cached process row and its parent edge.
+ * Returns -2 when the exact process generation is absent and -3 when the
+ * response cannot be serialized within the supplied budget. */
+int edr_local_evidence_cache_process_tree_generation_json(
+    uint32_t pid, const char *endpoint_id, uint64_t process_start_key,
+    uint64_t process_creation_filetime_100ns, char *out, size_t cap);
 
 #endif

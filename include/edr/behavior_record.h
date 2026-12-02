@@ -5,14 +5,44 @@
 #define EDR_BEHAVIOR_RECORD_H
 
 #include "types.h"
+#include "evidence_projection.h"
+#include "parent_pid.h"
 
 #include <stdint.h>
+#include <stddef.h>
+#include <string.h>
 
 #define EDR_BR_STR_SHORT 256u
 #define EDR_BR_STR_LONG 4096u
+#define EDR_BR_STR_CMDLINE 8192u
 #define EDR_BR_STR_MID 512u
 #define EDR_BR_ID_LEN 48u
 #define EDR_BR_MAX_MITRE 8u
+/* Existing omission-list contract. This capped walk proves a minimum only. */
+#define EDR_LINUX_DEPTH_LIMIT_MARKER "source.process_chain_depth.limit128"
+/* Source-side omissions are named explicitly before any protobuf projection.
+ * Keep this below the wire field capacity so a complete bounded list can be
+ * carried alongside independently detected transport clipping. */
+#define EDR_BR_SOURCE_TRUNCATED_FIELDS_LEN 384u
+
+/* Owned separately from copied hot records. A deferred queue snapshot owns
+ * these complete strings until its wire handoff; callers free both members. */
+typedef struct EdrCommandFacts {
+  char *subject;
+  char *parent;
+} EdrCommandFacts;
+
+/* Internal proof binding, written only after a parent lifetime is validated.
+ * This travels with hot-record copies; neither ETW decoding nor wire decoding
+ * may manufacture it from display text or a RESOLVED label. */
+typedef struct {
+  uint32_t child_pid;
+  uint32_t parent_pid;
+  uint64_t child_start_key;
+  uint64_t child_creation_filetime_100ns;
+  uint64_t parent_start_key;
+  uint64_t parent_creation_filetime_100ns;
+} EdrParentContextBinding;
 
 typedef struct {
   char event_id[EDR_BR_ID_LEN];
@@ -21,24 +51,103 @@ typedef struct {
   int64_t event_time_ns;
   uint32_t pid;
   uint32_t ppid;
+  uint8_t parent_pid_state;
   char process_name[EDR_BR_STR_SHORT];
-  char cmdline[EDR_BR_STR_LONG];
+  /* Command lines are the only long fact whose authoritative Windows query
+   * routinely exceeds the generic 4 KiB field.  Keep this capacity separate
+   * from paths and other long fields so their memory/transport contracts do
+   * not grow as a side effect. */
+  char cmdline[EDR_BR_STR_CMDLINE];
   char exe_hash[65];
   char exe_path[EDR_BR_STR_LONG];
+  /* Original Windows path and its resolution state are retained separately.
+   * An unresolved device namespace path is not safe for path-rule evaluation. */
+  char image_path_raw[EDR_BR_STR_LONG];
+  char image_path_canonical[EDR_BR_STR_LONG];
+  char image_path_namespace[32];
+  char image_path_resolution_status[32];
+  char image_path_resolution_source[32];
+  char source_completeness[32];
+  /* Comma-delimited `source.<field>` names withheld before rule evaluation.
+   * This is source provenance, distinct from encoder-side clipping. */
+  char source_truncated_fields[EDR_BR_SOURCE_TRUNCATED_FIELDS_LEN];
+  uint32_t evidence_revision;
+  /* Producer-only authority copied from the detector's immutable decision.
+   * Full local snapshots retain it; only the outbound encoder applies it. */
+  uint32_t evidence_projection_version;
+  uint64_t required_evidence_fields;
+  uint8_t tactic_probability_state; /* 0 unknown, 1 owner did not compute, 2 computed. */
+  char operation_evidence[512];
   char username[EDR_BR_STR_SHORT];
+  /* effective process identity; username/domain retain their legacy meaning. */
+  char user_sid[EDR_BR_STR_SHORT];
+  char logon_id[64];
+  char creator_username[EDR_BR_STR_SHORT];
+  char creator_domain[EDR_BR_STR_SHORT];
+  char creator_sid[EDR_BR_STR_SHORT];
+  char creator_logon_id[64];
+  /* target_4688 > token_sid > cache > creator_fallback > none */
+  char identity_source[32];
+  char identity_quality[32];
   uint32_t session_id;
   /** 自根向上的父链跳数（与平台 `process_chain_depth` / R-ANOM-001 对齐）；0=未算 */
   uint32_t process_chain_depth;
+  uint32_t process_chain_depth_lower_bound;
+  uint8_t process_chain_depth_observed;
   EdrEventType type;
+  /* Internal source provenance. Never serialized: Security EventLog 4688 must
+   * not become authoritative process-tree lifecycle evidence. */
+  uint8_t is_security_4688;
+  /* In-memory provenance only; not a process or action authority. */
+  uint8_t is_linux_inotify_object;
   uint32_t priority;
+
+  /* Linux collector facts, kept separate from command/script text. Missing
+   * outcome is unknown; a zero result is meaningful (for example fd 0). */
+  char syscall_name[64];
+  char syscall_sensor[16];
+  int64_t syscall_result;
+  uint32_t syscall_target_pid;
+  uint8_t syscall_result_known;
+  uint8_t syscall_success;
+  uint8_t syscall_success_known;
 
   char parent_name[EDR_BR_STR_SHORT];
   char parent_path[EDR_BR_STR_MID];
+  char parent_resolution_status[32];
+  char parent_resolution_source[32];
 
   char file_op[32];
   /** 《11》§5.3 维 35：文件类事件 MOTW；上报 `FileDetail.target_has_motw` */
   uint8_t file_target_has_motw;
   char file_path[EDR_BR_STR_LONG];
+  char file_old_path[EDR_BR_STR_LONG];
+  /* Kernel-File FileKey is meaningful only with the event-time NameCreate
+   * binding.  It is retained internally so a collector evidence gate can
+   * report precisely which binding could not be held; it is not a rule
+   * predicate. It is serialized in typed gate or FileWrite provenance only. */
+  uint64_t file_key;
+  /* Internal provenance: never accepted from an ETW1 key or serialized. */
+  uint8_t kernel_file_write;
+  uint8_t kernel_file_activity;
+  uint8_t file_actor_generation_validated;
+  uint8_t file_activity_enriched;
+  /* Internal collector snapshot. The ransomware counter may consume it only
+   * after exact process-generation validation succeeds. */
+  uint64_t ransom_sample_process_start_key;
+  EdrRansomContentSample ransom_content;
+  /* Persisted schema 1-4 rows retain these legacy prefix measurements exactly
+   * across upgrade/rollback. They are not a multi-region sample and must never
+   * feed the ransomware counter. Deferred P0 replay only evaluates rule facts;
+   * it does not replay live collector content measurements. */
+  float ransom_content_entropy;
+  uint32_t ransom_content_sample_bytes;
+  uint8_t ransom_content_sampled;
+  /* A collector capability gate is source-only metadata, never a rule hit.
+   * The reason is constrained by p0_source_only_contract.h before it crosses
+   * the durable queue. */
+  char collector_evidence_gate[64];
+  char collector_evidence_reason[96];
   char net_src[64];
   char net_dst[64];
   uint32_t net_sport;
@@ -84,7 +193,7 @@ typedef struct {
   char integrity_level[32];
   uint32_t token_elevation;
   char process_path_hash[65];
-  char parent_cmdline[EDR_BR_STR_LONG];
+  char parent_cmdline[EDR_BR_STR_CMDLINE];
   uint32_t grandparent_pid;
   char grandparent_name[EDR_BR_STR_SHORT];
   char grandparent_path[EDR_BR_STR_MID];
@@ -92,6 +201,19 @@ typedef struct {
   char child_pids[256];
   char network_isolation_level[32];
   char process_creation_time[64];
+  /* Target process generation key. For Kernel-Process Start this comes from
+   * the event payload; for actor events it may come from the ETW extended
+   * header. The two sources are never interchangeable. */
+  uint64_t process_start_key;
+  /* Raw Windows FILETIME from the target process payload or a validated live
+   * ProcessTelemetryIdInformation query. */
+  uint64_t process_creation_filetime_100ns;
+  /* Bound parent identity, not the current occupant of ppid. Carries the
+   * command-fact reference through asynchronous record copies. */
+  uint64_t parent_process_start_key;
+  uint64_t parent_process_creation_filetime_100ns;
+  EdrParentContextBinding parent_context_binding;
+  char process_generation_source[64];
   char parent_creation_time[64];
   char command_line_origin[64];
   char encoded_command_type[32];
@@ -100,8 +222,118 @@ typedef struct {
   char scheduled_task_path[1024];
 } EdrBehaviorRecord;
 
+static inline int edr_has_omission_span(const char *list, const char *item,
+                                        size_t item_len) {
+  const char *start;
+  if (!list || !item || item_len == 0u) return 0;
+  start = list;
+  while (*start) {
+    const char *end = strchr(start, ',');
+    size_t len = end ? (size_t)(end - start) : strlen(start);
+    if (len == item_len && memcmp(start, item, len) == 0) return 1;
+    if (!end) break;
+    start = end + 1u;
+  }
+  return 0;
+}
+
+/* All callers own NUL-terminated comma lists. Preserve unrelated omissions. */
+static inline int edr_remove_omission(char *list, const char *item) {
+  size_t len = strlen(item);
+  char *entry = list;
+  int removed = 0;
+  while (*entry) {
+    char *end = strchr(entry, ',');
+    size_t size = end ? (size_t)(end - entry) : strlen(entry);
+    if (size == len && !memcmp(entry, item, size)) {
+      removed = 1;
+      if (end) { memmove(entry, end + 1, strlen(end + 1) + 1); continue; }
+      if (entry > list) --entry;
+      *entry = 0;
+      break;
+    }
+    if (!end) break;
+    entry = end + 1;
+  }
+  return removed;
+}
+
+/* Relationship conflict/invalidity withholds borrowed parent facts, without
+ * erasing the original PPID or the child's exact process identity. */
+static inline void edr_behavior_clear_parent_context(EdrBehaviorRecord *r) {
+  if (r->process_chain_depth_lower_bound &&
+      edr_remove_omission(r->source_truncated_fields, EDR_LINUX_DEPTH_LIMIT_MARKER) &&
+      !r->source_truncated_fields[0] && !strcmp(r->source_completeness, "TRUNCATED"))
+    strcpy(r->source_completeness, "COALESCED");
+  r->parent_name[0] = r->parent_path[0] = r->parent_cmdline[0] = '\0';
+  r->parent_creation_time[0] = '\0';
+  r->parent_process_start_key = r->parent_process_creation_filetime_100ns = 0u;
+  r->parent_context_binding = (EdrParentContextBinding){0};
+  r->grandparent_pid = r->process_chain_depth = r->process_chain_depth_lower_bound = 0u;
+  r->grandparent_name[0] = r->grandparent_path[0] = '\0';
+  r->sibling_names[0] = '\0';
+  r->parent_resolution_status[0] = r->parent_resolution_source[0] = '\0';
+}
+
+static inline int edr_behavior_parent_pid_usable(const EdrBehaviorRecord *r) {
+  return r && r->ppid != 0u &&
+      edr_parent_pid_effective_state(r->ppid, r->parent_pid_state) == EDR_PARENT_PID_KNOWN;
+}
+
+/* Call only at a verified parent adoption boundary, never on decoded labels. */
+static inline void edr_behavior_bind_parent_context(EdrBehaviorRecord *r) {
+  r->parent_context_binding = (EdrParentContextBinding){
+      r->pid, r->ppid, r->process_start_key, r->process_creation_filetime_100ns,
+      r->parent_process_start_key, r->parent_process_creation_filetime_100ns};
+}
+
+static inline int edr_behavior_parent_context_bound(const EdrBehaviorRecord *r) {
+  return edr_behavior_parent_pid_usable(r) && r->pid != r->ppid &&
+      r->pid && r->process_start_key && r->process_creation_filetime_100ns &&
+      r->parent_process_start_key && r->parent_process_creation_filetime_100ns &&
+      r->parent_process_creation_filetime_100ns <= r->process_creation_filetime_100ns &&
+      r->parent_context_binding.child_pid == r->pid &&
+      r->parent_context_binding.parent_pid == r->ppid &&
+      r->parent_context_binding.child_start_key == r->process_start_key &&
+      r->parent_context_binding.child_creation_filetime_100ns == r->process_creation_filetime_100ns &&
+      r->parent_context_binding.parent_start_key == r->parent_process_start_key &&
+      r->parent_context_binding.parent_creation_filetime_100ns == r->parent_process_creation_filetime_100ns &&
+      strcmp(r->parent_resolution_status, "CONFLICT") != 0 &&
+      (strcmp(r->parent_resolution_source, "live_parent_generation") == 0 ||
+       strcmp(r->parent_resolution_source, "process_tree_cache_verified") == 0);
+}
+
 void edr_behavior_record_init(EdrBehaviorRecord *r);
 
+int edr_behavior_source_field_truncated(const EdrBehaviorRecord *r, const char *field);
+/* A source-quality status that cannot be projected onto individual IR
+ * predicates remains source-only even when complete command facts exist. */
+int edr_behavior_p0_source_quality_hard_reject(const EdrBehaviorRecord *r);
+void edr_behavior_mark_source_truncated(EdrBehaviorRecord *r, const char *field);
+/* Only after replacing this field from a verified complete fact. Does not
+ * clear other loss markers, list overflow, or NOT_EVALUABLE. */
+void edr_behavior_resolve_source_truncated(EdrBehaviorRecord *r, const char *field);
+
 void edr_behavior_record_enrich_system_context(EdrBehaviorRecord *r);
+
+/** Security EventLog process-create observations carry useful identity but are
+ * not authoritative process lifecycle evidence for process_tree_cache. */
+int edr_process_create_is_lifecycle_authoritative(const EdrBehaviorRecord *r);
+
+/** Event families whose PID denotes the process actor. This selects context
+ * work only; callers must independently validate the process generation. */
+int edr_behavior_has_process_actor(const EdrBehaviorRecord *r);
+
+/* Operation evidence, not a malware verdict. Linux syscall entry/failed calls,
+ * read-only access and memfd creation cannot become successful injection. */
+/* Exact Linux syscall outcomes consumed by the server detector. */
+int edr_linux_syscall_reportable(EdrEventType type, const char *name,
+                                 int64_t result, uint32_t actor, uint32_t target);
+int edr_behavior_linux_syscall_reportable(const EdrBehaviorRecord *r);
+int edr_behavior_is_injection_evidence(const EdrBehaviorRecord *r);
+
+/** Preserve the nanosecond representation used by process-generation edges.
+ * Output is empty when the input or destination cannot represent it. */
+void edr_behavior_format_time_ns(int64_t ns, char *out, size_t cap);
 
 #endif

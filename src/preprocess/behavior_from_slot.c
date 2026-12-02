@@ -2,27 +2,56 @@
 
 #include "edr/command.h"
 #include "edr/policy_v2.h"
+#include "edr/p0_source_only_contract.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <string.h>
+#include <time.h>
 
-static uint64_t g_event_seq;
+#ifndef ATOMIC_VAR_INIT
+#define ATOMIC_VAR_INIT(value) (value)
+#endif
+
+static atomic_uint_fast64_t g_event_seq = ATOMIC_VAR_INIT(0);
+static atomic_uint_fast64_t g_event_boot_nonce = ATOMIC_VAR_INIT(0);
 
 #define RANSOM_COUNTER_BUCKETS 128u
 #define RANSOM_COUNTER_EXTS 24u
 #define RANSOM_COUNTER_DIRS 16u
+#define RANSOM_COUNTER_FILES 2048u
+#define RANSOM_ADMISSION_BUCKETS 128u
+#define RANSOM_ADMISSION_FILES 256u
+#define RANSOM_ADMISSION_SAMPLE_FILES 64u
 #define RANSOM_NOTE_BUCKETS 128u
 #define RANSOM_NOTE_FILES 16u
 
 typedef struct {
+  uint64_t identity;
+  uint16_t alias_index;
+  int64_t last_sample_ns;
+  EdrRansomContentSample baseline;
+  uint8_t sampled;
+  uint8_t counted;
+  uint8_t content_changed;
+  uint8_t high_entropy;
+} RansomFileObservation;
+
+typedef struct {
   uint32_t pid;
+  uint64_t process_start_key;
+  uint64_t process_creation_time;
   char dir[256];
   int64_t window_start_ns;
   uint32_t file_events;
+  uint32_t unique_files;
+  uint32_t sampled_files;
+  uint32_t content_changed_files;
   uint32_t high_entropy_events;
   char exts[RANSOM_COUNTER_EXTS][16];
   char dirs[RANSOM_COUNTER_DIRS][128];
@@ -31,8 +60,27 @@ typedef struct {
   uint8_t emitted_level;
   int64_t last_signal_ns;
   uint32_t coalesced_events;
-  double entropy_avg;
+  RansomFileObservation files[RANSOM_COUNTER_FILES];
 } RansomCounterBucket;
+
+typedef struct {
+  uint64_t identity;
+  int64_t last_sample_ns;
+  uint8_t sample_count;
+  uint8_t sample_inflight;
+  uint8_t sample_eligible;
+} RansomAdmissionFile;
+
+typedef struct {
+  uint32_t pid;
+  uint64_t process_start_key;
+  int64_t window_start_ns;
+  uint32_t file_events;
+  uint32_t unique_files;
+  uint16_t sample_files;
+  uint8_t promoted;
+  RansomAdmissionFile files[RANSOM_ADMISSION_FILES];
+} RansomAdmissionBucket;
 
 typedef struct {
   uint32_t pid;
@@ -42,14 +90,41 @@ typedef struct {
 } RansomNoteBucket;
 
 static RansomCounterBucket g_ransom_buckets[RANSOM_COUNTER_BUCKETS];
+static RansomAdmissionBucket g_ransom_admission_buckets[RANSOM_ADMISSION_BUCKETS];
 static RansomNoteBucket g_ransom_note_buckets[RANSOM_NOTE_BUCKETS];
+static atomic_flag g_ransom_admission_lock = ATOMIC_FLAG_INIT;
 
 static int detail_token_value(const char *text, const char *key, char *out, size_t cap);
 
+static int identity_value_present(const char *s) {
+  if (!s) return 0;
+  while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+  if (*s == '-' && (s[1] == '\0' || s[1] == ' ' || s[1] == '\t' || s[1] == '\r' || s[1] == '\n')) return 0;
+  return *s != '\0';
+}
+
+static int identity_sid_present(const char *s) {
+  return identity_value_present(s) && strcmp(s, "S-1-0-0") != 0;
+}
+
+static int identity_logon_present(const char *s) {
+  return identity_value_present(s) && strcmp(s, "0") != 0 &&
+         strcmp(s, "0x0") != 0 && strcmp(s, "0X0") != 0;
+}
+
 static void edr_gen_event_id(char *out, size_t cap, int64_t time_ns) {
-  uint64_t s = ++g_event_seq;
-  snprintf(out, cap, "e-%llx-%llx", (unsigned long long)(uint64_t)time_ns,
-           (unsigned long long)s);
+  uint64_t s = atomic_fetch_add_explicit(&g_event_seq, 1u, memory_order_relaxed) + 1u;
+  uint64_t nonce = atomic_load_explicit(&g_event_boot_nonce, memory_order_acquire);
+  if (nonce == 0u) {
+    uint64_t candidate = ((uint64_t)clock() << 32u) ^ (uint64_t)(uintptr_t)&g_event_seq ^
+                         ((uint64_t)time(NULL) << 17u);
+    if (candidate == 0u) candidate = 1u;
+    (void)atomic_compare_exchange_strong_explicit(&g_event_boot_nonce, &nonce, candidate,
+                                                   memory_order_release, memory_order_acquire);
+    nonce = atomic_load_explicit(&g_event_boot_nonce, memory_order_acquire);
+  }
+  snprintf(out, cap, "e-%llx-%llx-%llx", (unsigned long long)nonce,
+           (unsigned long long)(uint64_t)time_ns, (unsigned long long)s);
 }
 
 static const char *basename_c(const char *path) {
@@ -92,6 +167,26 @@ static void first_cmd_token(const char *cmd, char *out, size_t cap) {
     out[n++] = *cmd++;
   }
   out[n] = '\0';
+}
+
+/* cmd.exe is the actor.  A batch file supplied to /c is a separate artifact;
+ * never overwrite process_name/exe_path with it or P0 process identity drifts. */
+static void cmd_script_artifact(const char *cmd, char *out, size_t cap) {
+  const char *hit = NULL;
+  if (!out || cap == 0u) return;
+  out[0] = '\0';
+  if (!cmd) return;
+  for (const char *p = cmd; p[0] && p[1] && p[2] && p[3]; ++p) {
+    if (p[0] == '.' && (p[1] == 'c' || p[1] == 'C') &&
+        (p[2] == 'm' || p[2] == 'M') && (p[3] == 'd' || p[3] == 'D') &&
+        (p[4] == '\0' || p[4] == ' ' || p[4] == '\t' || p[4] == '"')) { hit = p + 4; break; }
+  }
+  if (!hit) return;
+  const char *begin = hit;
+  while (begin > cmd && begin[-1] != ' ' && begin[-1] != '\t' && begin[-1] != '"') --begin;
+  size_t n = (size_t)(hit - begin);
+  if (n >= cap) n = cap - 1u;
+  memcpy(out, begin, n); out[n] = '\0';
 }
 
 static int is_file_activity_event(EdrEventType t) {
@@ -390,60 +485,75 @@ static double path_entropy_score(const char *path) {
   return ((double)uniq / (double)len) * 8.0;
 }
 
-static int file_content_entropy_sample(const char *path, double *out_entropy, size_t *out_bytes) {
-  if (out_entropy) {
-    *out_entropy = 0.0;
+static int ransom_sample_seek(FILE *f, int64_t offset, int origin) {
+#ifdef _WIN32
+  return _fseeki64(f, offset, origin);
+#else
+  return fseeko(f, (off_t)offset, origin);
+#endif
+}
+
+static int64_t ransom_sample_position(FILE *f) {
+#ifdef _WIN32
+  return _ftelli64(f);
+#else
+  return (int64_t)ftello(f);
+#endif
+}
+
+static int ransom_sample_valid(const EdrRansomContentSample *sample) {
+  if (!sample || (sample->region_count != 1u && sample->region_count != EDR_RANSOM_CONTENT_REGIONS) ||
+      sample->region_bytes < 512u || sample->region_bytes > 8192u / sample->region_count ||
+      sample->file_bytes < (uint64_t)sample->region_bytes * sample->region_count) return 0;
+  for (unsigned i = 0; i < sample->region_count; ++i) {
+    if (!isfinite(sample->entropy[i]) || sample->entropy[i] < 0.0f || sample->entropy[i] > 8.0f) return 0;
   }
-  if (out_bytes) {
-    *out_bytes = 0u;
-  }
-  if (!path || !path[0]) {
-    return 0;
-  }
+  return 1;
+}
+
+static int file_content_entropy_sample(const char *path, EdrRansomContentSample *out) {
+  memset(out, 0, sizeof(*out));
   int cap = env_int_clamped("EDR_RANSOM_CONTENT_ENTROPY_SAMPLE_BYTES", 65536, 0, 1048576);
-  if (cap <= 0) {
-    return 0;
-  }
+  /* Preserve the collector's existing 8 KiB per-snapshot I/O ceiling. Spread
+   * those bytes across the file instead of spending them all on its prefix. */
+  if (cap > 8192) cap = 8192;
+  if (!path || !path[0] || cap < 512) return 0;
   FILE *f = fopen(path, "rb");
-  if (!f) {
-    return 0;
-  }
-  unsigned long counts[256];
-  memset(counts, 0, sizeof(counts));
-  unsigned char buf[4096];
-  size_t total = 0u;
-  while (total < (size_t)cap) {
-    size_t want = sizeof(buf);
-    if ((size_t)cap - total < want) {
-      want = (size_t)cap - total;
+  if (!f) return 0;
+  EdrRansomContentSample sample;
+  memset(&sample, 0, sizeof(sample));
+  if (ransom_sample_seek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
+  int64_t length = ransom_sample_position(f);
+  if (length < 512) { fclose(f); return 0; }
+  sample.file_bytes = (uint64_t)length;
+  sample.region_count = length > cap && cap >= 2048 ? EDR_RANSOM_CONTENT_REGIONS : 1u;
+  sample.region_bytes = (uint32_t)(length < cap ? length : cap) / sample.region_count;
+  unsigned char buf[8192];
+  for (unsigned region = 0; region < sample.region_count; ++region) {
+    /* Division before multiplication keeps offsets bounded even for sparse files. */
+    uint64_t span = sample.file_bytes - sample.region_bytes;
+    uint64_t offset = sample.region_count == 1u ? 0u :
+        (span / (sample.region_count - 1u)) * region +
+        ((span % (sample.region_count - 1u)) * region) / (sample.region_count - 1u);
+    if (ransom_sample_seek(f, (int64_t)offset, SEEK_SET) != 0 ||
+        fread(buf, 1u, sample.region_bytes, f) != sample.region_bytes || ferror(f)) {
+      fclose(f); return 0;
     }
-    size_t n = fread(buf, 1u, want, f);
-    if (n == 0u) {
-      break;
+    unsigned counts[256] = {0};
+    for (unsigned i = 0; i < sample.region_bytes; ++i) counts[buf[i]]++;
+    double entropy = 0.0;
+    for (unsigned i = 0; i < 256u; ++i) {
+      if (!counts[i]) continue;
+      double probability = (double)counts[i] / sample.region_bytes;
+      entropy -= probability * (log(probability) / log(2.0));
     }
-    for (size_t i = 0; i < n; i++) {
-      counts[buf[i]]++;
-    }
-    total += n;
+    sample.entropy[region] = (float)entropy;
   }
-  fclose(f);
-  if (out_bytes) {
-    *out_bytes = total;
-  }
-  if (total == 0u) {
-    return 0;
-  }
-  double entropy = 0.0;
-  for (size_t i = 0; i < 256u; i++) {
-    if (counts[i] == 0ul) {
-      continue;
-    }
-    double p = (double)counts[i] / (double)total;
-    entropy -= p * (log(p) / log(2.0));
-  }
-  if (out_entropy) {
-    *out_entropy = entropy;
-  }
+  /* A resize during sampling invalidates its geometry, not a partial success. */
+  int stable = ransom_sample_seek(f, 0, SEEK_END) == 0 && ransom_sample_position(f) == length;
+  int closed = fclose(f) == 0;
+  if (!stable || !closed || !ransom_sample_valid(&sample)) return 0;
+  *out = sample;
   return 1;
 }
 
@@ -465,16 +575,19 @@ static int64_t ransom_counter_summary_interval_ns(void) {
   return (int64_t)env_int_clamped("EDR_RANSOM_COUNTER_SUMMARY_S", 30, 5, 600) * 1000000000LL;
 }
 
-static RansomCounterBucket *ransom_bucket_for(uint32_t pid, const char *dir, int64_t now_ns, int64_t window_ns) {
+static RansomCounterBucket *ransom_bucket_for(const EdrBehaviorRecord *r, const char *dir, int64_t now_ns, int64_t window_ns) {
   RansomCounterBucket *empty = NULL;
   RansomCounterBucket *oldest = &g_ransom_buckets[0];
-  uint32_t key_pid = pid ? pid : 1u;
+  uint32_t key_pid = r->pid ? r->pid : 1u;
   for (size_t i = 0; i < RANSOM_COUNTER_BUCKETS; i++) {
     RansomCounterBucket *b = &g_ransom_buckets[i];
     if (b->pid == key_pid) {
-      if (b->window_start_ns <= 0 || now_ns - b->window_start_ns > window_ns) {
+      if (b->window_start_ns <= 0 || now_ns < b->window_start_ns || now_ns - b->window_start_ns > window_ns ||
+          b->process_start_key != r->process_start_key || b->process_creation_time != r->process_creation_filetime_100ns) {
         memset(b, 0, sizeof(*b));
         b->pid = key_pid;
+        b->process_start_key = r->process_start_key;
+        b->process_creation_time = r->process_creation_filetime_100ns;
         snprintf(b->dir, sizeof(b->dir), "%s", dir);
         b->window_start_ns = now_ns;
       }
@@ -490,9 +603,113 @@ static RansomCounterBucket *ransom_bucket_for(uint32_t pid, const char *dir, int
   RansomCounterBucket *b = empty ? empty : oldest;
   memset(b, 0, sizeof(*b));
   b->pid = key_pid;
+  b->process_start_key = r->process_start_key;
+  b->process_creation_time = r->process_creation_filetime_100ns;
   snprintf(b->dir, sizeof(b->dir), "%s", dir);
   b->window_start_ns = now_ns;
   return b;
+}
+
+static uint64_t ransom_path_identity(const char *path) {
+  uint64_t hash = 1469598103934665603ULL;
+  int windows_path = path[0] == '\\' || (path[0] && path[1] == ':');
+  for (const unsigned char *p = (const unsigned char *)path; *p; ++p) {
+    unsigned char c = *p;
+    if (windows_path) {
+      if (c == '/') c = '\\';
+      if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+    }
+    hash = (hash ^ c) * 1099511628211ULL;
+  }
+  return hash ? hash : 1u;
+}
+
+static void ransom_admission_lock(void) {
+  while (atomic_flag_test_and_set_explicit(&g_ransom_admission_lock, memory_order_acquire)) {
+  }
+}
+
+static void ransom_admission_unlock(void) {
+  atomic_flag_clear_explicit(&g_ransom_admission_lock, memory_order_release);
+}
+
+static RansomAdmissionBucket *ransom_admission_bucket_for(const EdrBehaviorRecord *r,
+                                                          int64_t now_ns,
+                                                          int64_t window_ns) {
+  RansomAdmissionBucket *empty = NULL;
+  RansomAdmissionBucket *oldest = &g_ransom_admission_buckets[0];
+  for (size_t i = 0; i < RANSOM_ADMISSION_BUCKETS; ++i) {
+    RansomAdmissionBucket *b = &g_ransom_admission_buckets[i];
+    if (b->pid == r->pid && b->process_start_key == r->process_start_key) {
+      if (b->window_start_ns <= 0 || now_ns < b->window_start_ns ||
+          now_ns - b->window_start_ns > window_ns) {
+        memset(b, 0, sizeof(*b));
+        b->pid = r->pid;
+        b->process_start_key = r->process_start_key;
+        b->window_start_ns = now_ns;
+      }
+      return b;
+    }
+    if (b->pid == 0u && !empty) empty = b;
+    if (b->window_start_ns < oldest->window_start_ns) oldest = b;
+  }
+  RansomAdmissionBucket *b = empty ? empty : oldest;
+  memset(b, 0, sizeof(*b));
+  b->pid = r->pid;
+  b->process_start_key = r->process_start_key;
+  b->window_start_ns = now_ns;
+  return b;
+}
+
+static RansomAdmissionFile *ransom_admission_file_for(RansomAdmissionBucket *b,
+                                                      uint64_t identity,
+                                                      int *added) {
+  if (added) *added = 0;
+  for (size_t i = 0; i < RANSOM_ADMISSION_FILES; ++i) {
+    RansomAdmissionFile *f = &b->files[(identity + i) % RANSOM_ADMISSION_FILES];
+    if (f->identity == identity) return f;
+    if (!f->identity) {
+      f->identity = identity;
+      if (added) *added = 1;
+      return f;
+    }
+  }
+  return NULL;
+}
+
+static RansomAdmissionFile *ransom_admission_file_find(RansomAdmissionBucket *b,
+                                                       uint64_t identity) {
+  if (!b || !identity) return NULL;
+  for (size_t i = 0; i < RANSOM_ADMISSION_FILES; ++i) {
+    RansomAdmissionFile *f = &b->files[(identity + i) % RANSOM_ADMISSION_FILES];
+    if (f->identity == identity) return f;
+    if (!f->identity) return NULL;
+  }
+  return NULL;
+}
+
+static RansomFileObservation *ransom_file_observation(RansomCounterBucket *b, const EdrBehaviorRecord *r) {
+  /* Create has no FileKey and the kernel can reuse a key after close. Only
+   * an attributed Rename with a source path may join two path observations. */
+  uint64_t hash = ransom_path_identity(r->file_path);
+  for (size_t i = 0; i < RANSOM_COUNTER_FILES; ++i) {
+    RansomFileObservation *f = &b->files[(hash + i) % RANSOM_COUNTER_FILES];
+    if (!f->identity || f->identity == hash) {
+      if (!f->identity && r->type == EDR_EVENT_FILE_RENAME && r->file_old_path[0]) {
+        uint64_t old_hash = ransom_path_identity(r->file_old_path);
+        for (size_t j = 0; j < RANSOM_COUNTER_FILES; ++j) {
+          if (b->files[j].identity == old_hash) {
+            f->alias_index = b->files[j].alias_index ? b->files[j].alias_index : (uint16_t)(j + 1u);
+            break;
+          }
+        }
+      }
+      f->identity = hash;
+      if (f->alias_index) f = &b->files[f->alias_index - 1u];
+      return f;
+    }
+  }
+  return NULL;
 }
 
 static int ext_seen_or_add(RansomCounterBucket *b, const char *ext) {
@@ -598,6 +815,7 @@ static int is_ransom_note_like_path(const char *path) {
   if (!ext) {
     return 0;
   }
+  if (strlen(base) == sizeof("README.txt") - 1u && ends_ci_ascii(base, "README.txt")) return 0;
   return has_ci_ascii(base, "readme") || has_ci_ascii(base, "read_me") ||
          has_ci_ascii(base, "read___me") || has_ci_ascii(base, "decrypt") ||
          has_ci_ascii(base, "encrypted") || has_ci_ascii(base, "recover") ||
@@ -702,10 +920,101 @@ static void append_record_kv(EdrBehaviorRecord *r, const char *fmt, ...) {
   va_end(ap);
 }
 
-static void enrich_ransom_file_counters(EdrBehaviorRecord *r) {
+int edr_behavior_file_activity_priority(EdrBehaviorRecord *r) {
+  if (!r || !file_path_usable_for_ransom(r->file_path)) return -1;
+  int mutation = r->type == EDR_EVENT_FILE_WRITE || r->type == EDR_EVENT_FILE_RENAME;
+  if ((mutation || r->type == EDR_EVENT_FILE_DELETE) &&
+      edr_policy_v2_ransomware_enabled("honey") &&
+      (is_ransom_canary_path(r->file_path) ||
+       (r->type == EDR_EVENT_FILE_RENAME && is_ransom_canary_path(r->file_old_path)))) {
+    return 0;
+  }
+  if (!(mutation || r->type == EDR_EVENT_FILE_CREATE) ||
+      !edr_policy_v2_ransomware_enabled("mass_write")) {
+    return -1;
+  }
+  /* The real counter remains preprocess-owned. This small admission tracker
+   * only protects a generation-bound candidate burst from the ordinary queue
+   * reservation and captures bounded event-adjacent content snapshots. */
+  if (!mutation || !r->pid || !r->process_start_key ||
+      known_low_value_ransom_counter_process(r) || ransom_counter_allowlisted(r)) {
+    return 1;
+  }
+  const char *window_value = getenv("EDR_RANSOM_COUNTER_WINDOW_S");
+  long window_s = window_value && window_value[0] ? strtol(window_value, NULL, 10) : 60L;
+  if (window_s <= 0L) window_s = 60L;
+  if (window_s > 600L) window_s = 600L;
+  int64_t now_ns = r->event_time_ns > 0 ? r->event_time_ns : 1;
+  int64_t window_ns = (int64_t)window_s * 1000000000LL;
+  uint64_t path_identity = ransom_path_identity(r->file_path);
+  int should_sample = 0;
+  int promoted = 0;
+
+  ransom_admission_lock();
+  RansomAdmissionBucket *b = ransom_admission_bucket_for(r, now_ns, window_ns);
+  int added = 0;
+  RansomAdmissionFile *file = ransom_admission_file_for(b, path_identity, &added);
+  if (b->file_events < UINT32_MAX) b->file_events++;
+  if (added) {
+    if (b->unique_files < UINT32_MAX) b->unique_files++;
+  }
+  double elapsed_s = (double)(now_ns - b->window_start_ns) / 1000000000.0;
+  if (elapsed_s < 1.0) elapsed_s = 1.0;
+  if (!b->promoted && b->unique_files >= 20u &&
+      ((double)b->unique_files * 60.0) / elapsed_s >= 120.0) {
+    b->promoted = 1u;
+  }
+  if (added && b->promoted && file && b->sample_files < RANSOM_ADMISSION_SAMPLE_FILES) {
+    file->sample_eligible = 1u;
+    b->sample_files++;
+  }
+  if (file && file->sample_eligible && !file->sample_inflight && file->sample_count < 4u &&
+      (file->last_sample_ns <= 0 || now_ns < file->last_sample_ns ||
+       now_ns - file->last_sample_ns >= 1000000000LL)) {
+    file->sample_inflight = 1u;
+    file->last_sample_ns = now_ns;
+    should_sample = 1;
+  }
+  promoted = b->promoted != 0u;
+  ransom_admission_unlock();
+
+  if (should_sample) {
+    EdrRansomContentSample sample;
+    int sampled = file_content_entropy_sample(r->file_path, &sample);
+    ransom_admission_lock();
+    b = ransom_admission_bucket_for(r, now_ns, window_ns);
+    file = ransom_admission_file_find(b, path_identity);
+    if (file) {
+      file->sample_inflight = 0u;
+      if (sampled) {
+        if (file->sample_count < UINT8_MAX) file->sample_count++;
+      } else {
+        file->last_sample_ns = 0;
+      }
+    }
+    ransom_admission_unlock();
+    if (sampled) {
+      r->ransom_content_sampled = 1u;
+      r->ransom_content = sample;
+      r->ransom_sample_process_start_key = r->process_start_key;
+    }
+  }
+  return promoted ? 0 : 1;
+}
+
+void edr_behavior_enrich_file_activity(EdrBehaviorRecord *r) {
   int mass_write_enabled = edr_policy_v2_ransomware_enabled("mass_write");
   int honey_enabled = edr_policy_v2_ransomware_enabled("honey");
   if (!r || !is_file_activity_event(r->type) || !r->file_path[0]) {
+    return;
+  }
+  if (r->file_activity_enriched) return;
+  r->file_activity_enriched = 1u;
+  if (r->kernel_file_activity &&
+      (!r->file_actor_generation_validated || !r->pid || !r->process_start_key ||
+       !r->process_creation_filetime_100ns || !r->exe_path[0])) {
+    append_record_kv(r, "ransom_counter_suppressed=1 file_actor_unverified=1%s",
+                     r->kernel_file_write ? " file_write_actor_unverified=1" : "");
     return;
   }
   if (!mass_write_enabled && !honey_enabled) {
@@ -713,10 +1022,6 @@ static void enrich_ransom_file_counters(EdrBehaviorRecord *r) {
   }
   if (!file_path_usable_for_ransom(r->file_path)) {
     append_record_kv(r, "invalid_file_path=1 ransom_counter_suppressed=1");
-    return;
-  }
-  if (known_low_value_ransom_counter_process(r)) {
-    append_record_kv(r, "ransom_counter_suppressed=1 low_value_ransom_process=1");
     return;
   }
   const char *env = getenv("EDR_RANSOM_COUNTER_WINDOW_S");
@@ -734,86 +1039,159 @@ static void enrich_ransom_file_counters(EdrBehaviorRecord *r) {
   dirname_c(r->file_path, dir, sizeof(dir));
   extension_c(r->file_path, ext, sizeof(ext));
   int ext_changed = has_ci_ascii(r->script_snippet, "ext_changed=1");
-  int canary = honey_enabled && is_ransom_canary_path(r->file_path);
+  int mutation = r->type == EDR_EVENT_FILE_WRITE || r->type == EDR_EVENT_FILE_RENAME;
+  int canary = honey_enabled && (mutation || r->type == EDR_EVENT_FILE_DELETE) &&
+      (is_ransom_canary_path(r->file_path) ||
+       (r->type == EDR_EVENT_FILE_RENAME && is_ransom_canary_path(r->file_old_path)));
   if (canary) {
     append_record_kv(r, "ransom_canary=1 ransomware_kind=DETERMINISTIC_ENCRYPTION ransomware_severity=4");
   }
   if (!mass_write_enabled && !canary) {
     return;
   }
+  if (!canary && known_low_value_ransom_counter_process(r)) {
+    append_record_kv(r, "ransom_counter_suppressed=1 low_value_ransom_process=1");
+    return;
+  }
   if (!canary && ransom_counter_allowlisted(r)) {
     append_record_kv(r, "ransom_counter_allowlisted=1%s", ransom_signer_allowlisted(r) ? " ransom_signer_allowlisted=1" : "");
     return;
   }
-  RansomCounterBucket *b = ransom_bucket_for(r->pid ? r->pid : 1u, dir, now_ns, window_ns);
-  double path_entropy = path_entropy_score(r->file_path);
+  if ((mutation || r->type == EDR_EVENT_FILE_CREATE) && is_ransom_note_like_path(r->file_path)) {
+    RansomNoteBucket *nb = ransom_note_bucket_for(r->pid ? r->pid : 1u, now_ns, ransom_note_window_ns());
+    (void)note_file_seen_or_add(nb, r->file_path);
+    append_record_kv(r, "ransom_note_count=%u%s", nb->note_count,
+                     nb->note_count >= (uint32_t)ransom_note_threshold() ? " ransom_note_burst=1" : "");
+  }
+  if (r->type == EDR_EVENT_FILE_DELETE && !canary) {
+    append_record_kv(r, "ransom_operation_context=1");
+    return;
+  }
+  RansomCounterBucket *b = ransom_bucket_for(r, dir, now_ns, window_ns);
+  RansomFileObservation *file = ransom_file_observation(b, r);
+  if (!file && !canary) {
+    append_record_kv(r, "ransom_tracking_saturated=1");
+    return;
+  }
   double content_entropy = 0.0;
   size_t content_sample = 0u;
-  double prev = b->entropy_avg;
-  b->file_events++;
-  (void)ext_seen_or_add(b, ext);
-  (void)dir_seen_or_add(b, dir);
-  int content_deferred = !should_sample_ransom_content_entropy(b, ext_changed, canary);
-  int content_ok = content_deferred ? 0 : file_content_entropy_sample(r->file_path, &content_entropy, &content_sample);
-  double entropy = content_ok ? content_entropy : path_entropy;
-  if (b->file_events == 1u || prev <= 0.0) {
-    b->entropy_avg = entropy;
-  } else {
-    b->entropy_avg = (prev * 0.85) + (entropy * 0.15);
+  if (mutation) {
+    if (b->file_events < UINT32_MAX) b->file_events++;
+    if (file && !file->counted) {
+      file->counted = 1;
+      b->unique_files++;
+      (void)ext_seen_or_add(b, ext);
+      (void)dir_seen_or_add(b, dir);
+    }
+  }
+  int admission_content_ok = r->ransom_content_sampled &&
+      ransom_sample_valid(&r->ransom_content) && r->file_actor_generation_validated &&
+      r->ransom_sample_process_start_key != 0u &&
+      r->ransom_sample_process_start_key == r->process_start_key;
+  int content_deferred = !file || r->type == EDR_EVENT_FILE_DELETE ||
+      (!mutation && file->sampled) ||
+      (!admission_content_ok && !should_sample_ransom_content_entropy(b, ext_changed, canary)) ||
+      (!admission_content_ok && file->last_sample_ns > 0 &&
+       now_ns - file->last_sample_ns < 1000000000LL && !ext_changed);
+  EdrRansomContentSample sample;
+  memset(&sample, 0, sizeof(sample));
+  int content_ok = 0;
+  if (!content_deferred && admission_content_ok) {
+    sample = r->ransom_content;
+    content_ok = 1;
+  } else if (!content_deferred) {
+    content_ok = file_content_entropy_sample(r->file_path, &sample);
+  }
+  double entropy_delta = 0.0;
+  if (!content_deferred && (mutation || content_ok)) file->last_sample_ns = now_ns;
+  if (content_ok) {
+    int comparable = file->sampled && sample.file_bytes == file->baseline.file_bytes &&
+        sample.region_bytes == file->baseline.region_bytes && sample.region_count == file->baseline.region_count;
+    unsigned selected = 0u;
+    for (unsigned i = 0; i < sample.region_count; ++i) {
+      double delta = comparable ? sample.entropy[i] - file->baseline.entropy[i] : 0.0;
+      if ((sample.entropy[i] >= 7.20f && delta > entropy_delta) ||
+          (entropy_delta == 0.0 && sample.entropy[i] > sample.entropy[selected])) {
+        selected = i;
+        if (sample.entropy[i] >= 7.20f && delta > entropy_delta) entropy_delta = delta;
+      }
+    }
+    content_entropy = sample.entropy[selected];
+    content_sample = sample.region_bytes;
+    if (!file->sampled) { file->sampled = 1; b->sampled_files++; }
+    /* Never compare different offsets/lengths, including resize or budget changes. */
+    if (!comparable) file->baseline = sample;
+    if (content_entropy >= 7.20 && !file->high_entropy) {
+      file->high_entropy = 1;
+      b->high_entropy_events++;
+    }
+    if (mutation && content_entropy >= 7.20 && entropy_delta >= 1.5 && !file->content_changed) {
+      file->content_changed = 1;
+      b->content_changed_files++;
+    }
+  }
+  int content_high = content_ok && content_entropy >= 7.20 && content_sample >= 512u;
+  if (!mutation && !canary) {
+    append_record_kv(r, "ransom_operation_context=1");
+    return;
   }
   double elapsed_s = (double)(now_ns - b->window_start_ns) / 1000000000.0;
   if (elapsed_s < 1.0) {
     elapsed_s = 1.0;
   }
-  double file_rate = ((double)b->file_events * 60.0) / elapsed_s;
-  double entropy_delta = entropy - prev;
-  if (entropy_delta < 0.0) {
-    entropy_delta = 0.0;
-  }
-  int content_high = content_ok && content_entropy >= 7.20 && content_sample >= 512u;
-  if (content_high || entropy >= 4.0 || entropy_delta >= 1.5) {
-    b->high_entropy_events++;
-  }
+  double file_rate = ((double)b->unique_files * 60.0) / elapsed_s;
   int warn_files = env_int_clamped("EDR_RANSOM_RATE_WARN_FILES", 60, 8, 500);
   int confirm_files = env_int_clamped("EDR_RANSOM_RATE_CONFIRM_FILES", 200, 20, 2000);
   int warn_dirs = env_int_clamped("EDR_RANSOM_RATE_WARN_DIRS", 4, 1, 32);
   int confirm_dirs = env_int_clamped("EDR_RANSOM_RATE_CONFIRM_DIRS", 8, 1, 64);
-  int enough_volume = b->file_events >= 20u;
+  int enough_volume = b->unique_files >= 20u;
   int suspicious = (enough_volume && file_rate >= 120.0) ||
-                   (b->file_events >= 12u && b->ext_count >= 8u) ||
-                   (b->file_events >= 8u && entropy_delta >= 1.5) ||
+                   (b->unique_files >= 12u && b->ext_count >= 8u) ||
+                   (b->unique_files >= 8u && entropy_delta >= 1.5) ||
                    (ext_changed && content_high) ||
-                   ((int)b->file_events >= warn_files &&
+                   ((int)b->unique_files >= warn_files &&
                     ((int)b->dir_count >= warn_dirs || b->ext_count >= 8u));
-  double high_entropy_ratio = b->file_events > 0u ? (double)b->high_entropy_events / (double)b->file_events : 0.0;
+  double high_entropy_ratio = b->sampled_files > 0u ? (double)b->high_entropy_events / (double)b->sampled_files : 0.0;
+  int content_changed = mutation && content_high && entropy_delta >= 1.5;
   int confirmed = canary ||
-                  ((int)b->file_events >= confirm_files &&
-                   ((int)b->dir_count >= confirm_dirs || b->ext_count >= 12u || high_entropy_ratio >= 0.70)) ||
-                  (suspicious && file_rate >= 300.0 && b->ext_count >= 12u) ||
-                  (suspicious && ext_changed && content_high && b->file_events >= 20u);
+                  (content_changed && b->content_changed_files >= 20u &&
+                   ((int)b->unique_files >= confirm_files || ext_changed || (int)b->dir_count >= confirm_dirs));
   uint8_t level = confirmed ? 2u : (suspicious ? 1u : 0u);
-  int state_changed = level > 0u && level != b->emitted_level;
+  /* Missing follow-up samples must not re-arm automatic response in the
+   * same process-generation window after confirmation. */
+  int state_changed = level > b->emitted_level;
   int periodic_summary = level > 0u && !state_changed && b->last_signal_ns > 0 &&
                          now_ns >= b->last_signal_ns &&
                          now_ns - b->last_signal_ns >= ransom_counter_summary_interval_ns();
   int emit_signal = state_changed || periodic_summary;
   if (emit_signal) {
     uint32_t coalesced = b->coalesced_events;
-    b->emitted_level = level;
+    if (level > b->emitted_level) b->emitted_level = level;
     b->last_signal_ns = now_ns;
     b->coalesced_events = 0u;
     append_record_kv(r,
                      "file_rate=%.0f ext_burst=%u dir_burst=%u entropy_delta=%.2f high_entropy_ratio=%.2f "
                      "path_entropy=%.2f content_entropy=%.2f content_sample_bytes=%u content_entropy_ok=%d "
+                     "ransom_evidence_version=3 file_event_count=%u unique_file_count=%u sampled_file_count=%u "
+                     "content_changed_file_count=%u confirmation_basis=%s "
                      "ransom_counter=1 ransom_counter_level=%u coalesced_events=%u%s%s%s%s",
                      file_rate, (unsigned)b->ext_count, (unsigned)b->dir_count, entropy_delta,
-                     high_entropy_ratio, path_entropy, content_entropy, (unsigned)content_sample, content_ok ? 1 : 0,
+                     high_entropy_ratio, path_entropy_score(r->file_path), content_entropy, (unsigned)content_sample, content_ok ? 1 : 0,
+                     b->file_events, b->unique_files, b->sampled_files, b->content_changed_files,
+                     canary ? "canary_mutation" : (confirmed ? "content_change" : "none"),
                      (unsigned)level, (unsigned)coalesced,
                      content_deferred ? " content_entropy_deferred=1" : "",
                      state_changed ? " ransom_counter_transition=1" : "",
                      periodic_summary ? " ransom_counter_summary=1" : "",
                      confirmed ? " ransomware_kind=ENCRYPTION_CONFIRMED ransomware_severity=4" :
                      " ransomware_kind=ENCRYPTION_SUSPECTED ransomware_severity=3");
+    if (content_ok) {
+      append_record_kv(r, "content_sample_regions=%u content_sample_file_bytes=%llu",
+                       (unsigned)sample.region_count, (unsigned long long)sample.file_bytes);
+    }
+    if (admission_content_ok) {
+      append_record_kv(r, "content_sample_source=collector_admission");
+    }
     if (canary) {
       append_record_kv(r, "canary_counter_bypass=1");
     }
@@ -823,19 +1201,20 @@ static void enrich_ransom_file_counters(EdrBehaviorRecord *r) {
 
   if (confirmed && state_changed) {
     /* 确诊勒索:端侧处置(默认关,需显式启用自动隔离策略)。 */
-    edr_isolate_auto_from_ransom_alarm(r->pid);
-  }
-
-  if (is_ransom_note_like_path(r->file_path)) {
-    RansomNoteBucket *nb = ransom_note_bucket_for(r->pid ? r->pid : 1u, now_ns, ransom_note_window_ns());
-    (void)note_file_seen_or_add(nb, r->file_path);
-    append_record_kv(r, "ransom_note_count=%u%s", nb->note_count,
-                     nb->note_count >= (uint32_t)ransom_note_threshold() ? " ransom_note_burst=1" : "");
+    edr_isolate_auto_from_ransom_alarm(r);
   }
 }
 
 typedef struct {
   char prov[48];
+  char syscall_name[64];
+  char syscall_sensor[16];
+  int64_t syscall_result;
+  uint32_t syscall_target_pid;
+  uint8_t syscall_result_known;
+  uint8_t syscall_success;
+  uint8_t syscall_success_known;
+  unsigned long eid;
   char img[EDR_BR_STR_LONG];
   char cmd[EDR_BR_STR_LONG];
   char file[EDR_BR_STR_LONG];
@@ -894,12 +1273,37 @@ typedef struct {
   char regstatus[48];
   char user[256];
   char domain[256];
+  char user_sid[256];
+  char logon_id[64];
+  char creator_user[256];
+  char creator_domain[256];
+  char creator_sid[256];
+  char creator_logon_id[64];
   char parent_img[EDR_BR_STR_LONG];
-  char parent_cmdline[EDR_BR_STR_LONG];
+  char linux_parent_comm[16];
+  char linux_exe_basename[64];
+  char parent_cmdline[EDR_BR_STR_CMDLINE];
   char cwd[EDR_BR_STR_LONG];
   char integrity[64];
   char token_elevation[64];
   char process_creation_time[96];
+  uint64_t process_start_key;
+  uint64_t process_creation_filetime_100ns;
+  uint64_t file_key;
+  char process_generation_source[64];
+  char command_line_origin[64];
+  char image_raw[EDR_BR_STR_LONG];
+  char image_canonical[EDR_BR_STR_LONG];
+  char image_namespace[32];
+  char image_resolution_status[32];
+  char image_resolution_source[32];
+  char source_completeness[32];
+  char source_truncated_fields[EDR_BR_SOURCE_TRUNCATED_FIELDS_LEN];
+  char collector_evidence_gate[64];
+  char collector_evidence_reason[96];
+  char collector_event_id[EDR_BR_ID_LEN];
+  unsigned long evidence_revision;
+  uint64_t truncation_mask;
   int has_fw;
   unsigned long forensic_frames;
   int has_forensic_frames;
@@ -909,6 +1313,8 @@ typedef struct {
   unsigned long pid;
   unsigned long epid;
   unsigned long ppid;
+  uint8_t parent_pid_state;
+  uint8_t has_ppid;
   unsigned long dport;
   unsigned long sport;
   int has_img;
@@ -921,9 +1327,272 @@ typedef struct {
   int has_integrity;
   int has_token_elevation;
   int has_process_creation_time;
+  int has_process_start_key;
+  int has_process_creation_filetime;
+  int has_process_generation_source;
+  int has_file_key;
 } Etw1Fields;
 
 static void etw1_clear(Etw1Fields *f) { memset(f, 0, sizeof(*f)); }
+
+/* These are uint64_t mask values, not C enum members. MSVC's C enum
+ * representation narrows bits 32+ to zero and sign-extends bit 31 even
+ * when the initializer uses 1ull. Keep the constants wide before any OR. */
+#define EDR_ETW_TRUNC_IMAGE (UINT64_C(1) << 0)
+#define EDR_ETW_TRUNC_IMAGE_RAW (UINT64_C(1) << 1)
+#define EDR_ETW_TRUNC_IMAGE_CANONICAL (UINT64_C(1) << 2)
+#define EDR_ETW_TRUNC_CMDLINE (UINT64_C(1) << 3)
+#define EDR_ETW_TRUNC_USERNAME (UINT64_C(1) << 4)
+#define EDR_ETW_TRUNC_DOMAIN (UINT64_C(1) << 5)
+#define EDR_ETW_TRUNC_USER_SID (UINT64_C(1) << 6)
+#define EDR_ETW_TRUNC_LOGON_ID (UINT64_C(1) << 7)
+#define EDR_ETW_TRUNC_CREATOR_USERNAME (UINT64_C(1) << 8)
+#define EDR_ETW_TRUNC_CREATOR_DOMAIN (UINT64_C(1) << 9)
+#define EDR_ETW_TRUNC_CREATOR_SID (UINT64_C(1) << 10)
+#define EDR_ETW_TRUNC_CREATOR_LOGON_ID (UINT64_C(1) << 11)
+#define EDR_ETW_TRUNC_PARENT_IMAGE (UINT64_C(1) << 12)
+#define EDR_ETW_TRUNC_PARENT_CMDLINE (UINT64_C(1) << 13)
+#define EDR_ETW_TRUNC_CURRENT_DIRECTORY (UINT64_C(1) << 14)
+#define EDR_ETW_TRUNC_INTEGRITY (UINT64_C(1) << 15)
+#define EDR_ETW_TRUNC_TOKEN_ELEVATION (UINT64_C(1) << 16)
+#define EDR_ETW_TRUNC_PROCESS_CREATION_TIME (UINT64_C(1) << 17)
+#define EDR_ETW_TRUNC_PROCESS_GENERATION_SOURCE (UINT64_C(1) << 18)
+#define EDR_ETW_TRUNC_SOURCE_COMPLETENESS (UINT64_C(1) << 19)
+#define EDR_ETW_TRUNC_FILE_PATH (UINT64_C(1) << 20)
+#define EDR_ETW_TRUNC_OLD_FILE_PATH (UINT64_C(1) << 21)
+#define EDR_ETW_TRUNC_EXE_HASH (UINT64_C(1) << 22)
+#define EDR_ETW_TRUNC_NET_PROTO (UINT64_C(1) << 23)
+#define EDR_ETW_TRUNC_REG_OP (UINT64_C(1) << 24)
+#define EDR_ETW_TRUNC_IMAGE_NAMESPACE (UINT64_C(1) << 25)
+#define EDR_ETW_TRUNC_IMAGE_RESOLUTION_STATUS (UINT64_C(1) << 26)
+#define EDR_ETW_TRUNC_IMAGE_RESOLUTION_SOURCE (UINT64_C(1) << 27)
+#define EDR_ETW_TRUNC_REG_KEY_PATH (UINT64_C(1) << 28)
+#define EDR_ETW_TRUNC_REG_VALUE_NAME (UINT64_C(1) << 29)
+#define EDR_ETW_TRUNC_REG_OLD_VALUE_DATA (UINT64_C(1) << 30)
+#define EDR_ETW_TRUNC_DNS_QUERY (UINT64_C(1) << 31)
+#define EDR_ETW_TRUNC_SOURCE_TRUNCATED_FIELDS (UINT64_C(1) << 32)
+#define EDR_ETW_TRUNC_COMMAND_LINE_ORIGIN (UINT64_C(1) << 33)
+
+_Static_assert(EDR_ETW_TRUNC_DNS_QUERY == UINT64_C(0x80000000),
+               "DNS truncation bit must not sign-extend");
+_Static_assert(EDR_ETW_TRUNC_SOURCE_TRUNCATED_FIELDS == UINT64_C(0x100000000),
+               "truncation-list overflow bit must survive above bit 31");
+_Static_assert(EDR_ETW_TRUNC_COMMAND_LINE_ORIGIN == UINT64_C(0x200000000),
+               "command origin truncation bit must survive above bit 31");
+
+static int copy_text_exact(char *dst, size_t cap, const char *src) {
+  size_t len;
+  if (!dst || cap == 0u) {
+    return 0;
+  }
+  dst[0] = '\0';
+  if (!src) {
+    return 1;
+  }
+  len = strlen(src);
+  if (len >= cap) {
+    return 0;
+  }
+  if (len > 0u) {
+    memcpy(dst, src, len);
+  }
+  dst[len] = '\0';
+  return 1;
+}
+
+static int etw1_copy_text(Etw1Fields *f, char *dst, size_t cap, const char *src,
+                          uint64_t truncation_bit) {
+  if (copy_text_exact(dst, cap, src)) {
+    return 1;
+  }
+  if (f) {
+    f->truncation_mask |= truncation_bit;
+  }
+  return 0;
+}
+
+static int comma_list_has_exact(const char *list, const char *item) {
+  const char *start;
+  size_t item_len;
+  if (!list || !item || !item[0]) {
+    return 0;
+  }
+  item_len = strlen(item);
+  start = list;
+  while (*start) {
+    const char *end = strchr(start, ',');
+    size_t len = end ? (size_t)(end - start) : strlen(start);
+    if (len == item_len && memcmp(start, item, len) == 0) {
+      return 1;
+    }
+    if (!end) {
+      break;
+    }
+    start = end + 1;
+  }
+  return 0;
+}
+
+static void mark_source_truncation(EdrBehaviorRecord *r, const char *field) {
+  static const char prefix[] = "source.";
+  static const char overflow[] = "source.list_overflow";
+  char item[64];
+  size_t field_len;
+  size_t item_len;
+  size_t used;
+  if (!r || !field || !field[0]) {
+    return;
+  }
+  (void)copy_text_exact(r->source_completeness, sizeof(r->source_completeness), "TRUNCATED");
+  field_len = strlen(field);
+  if (field_len + sizeof(prefix) > sizeof(item)) {
+    (void)copy_text_exact(r->source_truncated_fields,
+                          sizeof(r->source_truncated_fields), overflow);
+    return;
+  }
+  memcpy(item, prefix, sizeof(prefix) - 1u);
+  memcpy(item + sizeof(prefix) - 1u, field, field_len + 1u);
+  if (comma_list_has_exact(r->source_truncated_fields, item)) {
+    return;
+  }
+  item_len = strlen(item);
+  used = strlen(r->source_truncated_fields);
+  if (used + (used ? 1u : 0u) + item_len < sizeof(r->source_truncated_fields)) {
+    if (used > 0u) {
+      r->source_truncated_fields[used++] = ',';
+    }
+    memcpy(r->source_truncated_fields + used, item, item_len + 1u);
+    return;
+  }
+  if (comma_list_has_exact(r->source_truncated_fields, overflow)) {
+    return;
+  }
+  item_len = sizeof(overflow) - 1u;
+  if (used + (used ? 1u : 0u) + item_len < sizeof(r->source_truncated_fields)) {
+    if (used > 0u) {
+      r->source_truncated_fields[used++] = ',';
+    }
+    memcpy(r->source_truncated_fields + used, overflow, item_len + 1u);
+  } else {
+    /* A bounded list must never look complete after it runs out of room. */
+    (void)copy_text_exact(r->source_truncated_fields,
+                          sizeof(r->source_truncated_fields), overflow);
+  }
+}
+
+static int copy_record_source_text(EdrBehaviorRecord *r, char *dst, size_t cap,
+                                   const char *src, const char *field) {
+  if (copy_text_exact(dst, cap, src)) {
+    return 1;
+  }
+  mark_source_truncation(r, field);
+  return 0;
+}
+
+static int copy_record_username(EdrBehaviorRecord *r, const char *domain, const char *user) {
+  size_t domain_len;
+  size_t user_len;
+  if (!r || !user) {
+    return 0;
+  }
+  if (!domain || !domain[0]) {
+    return copy_record_source_text(r, r->username, sizeof(r->username), user, "username");
+  }
+  domain_len = strlen(domain);
+  user_len = strlen(user);
+  r->username[0] = '\0';
+  if (domain_len + 1u >= sizeof(r->username) ||
+      user_len >= sizeof(r->username) - domain_len - 1u) {
+    mark_source_truncation(r, "username");
+    return 0;
+  }
+  memcpy(r->username, domain, domain_len);
+  r->username[domain_len] = '\\';
+  memcpy(r->username + domain_len + 1u, user, user_len + 1u);
+  return 1;
+}
+
+static void mark_etw1_input_truncations(EdrBehaviorRecord *r, uint64_t mask) {
+  if (mask & EDR_ETW_TRUNC_COMMAND_LINE_ORIGIN) mark_source_truncation(r, "command_line_origin");
+  if (mask & EDR_ETW_TRUNC_IMAGE) {
+    mark_source_truncation(r, "exe_path");
+    mark_source_truncation(r, "process_name");
+    mark_source_truncation(r, "image_path_raw");
+  }
+  if (mask & EDR_ETW_TRUNC_IMAGE_RAW) mark_source_truncation(r, "image_path_raw");
+  if (mask & EDR_ETW_TRUNC_IMAGE_CANONICAL) mark_source_truncation(r, "image_path_canonical");
+  if (mask & EDR_ETW_TRUNC_IMAGE_NAMESPACE) mark_source_truncation(r, "image_path_namespace");
+  if (mask & EDR_ETW_TRUNC_IMAGE_RESOLUTION_STATUS) {
+    mark_source_truncation(r, "image_path_resolution_status");
+  }
+  if (mask & EDR_ETW_TRUNC_IMAGE_RESOLUTION_SOURCE) {
+    mark_source_truncation(r, "image_path_resolution_source");
+  }
+  if (mask & EDR_ETW_TRUNC_CMDLINE) mark_source_truncation(r, "cmdline");
+  if (mask & EDR_ETW_TRUNC_USERNAME) mark_source_truncation(r, "username");
+  if (mask & EDR_ETW_TRUNC_DOMAIN) mark_source_truncation(r, "domain");
+  if (mask & EDR_ETW_TRUNC_USER_SID) mark_source_truncation(r, "user_sid");
+  if (mask & EDR_ETW_TRUNC_LOGON_ID) mark_source_truncation(r, "logon_id");
+  if (mask & EDR_ETW_TRUNC_CREATOR_USERNAME) mark_source_truncation(r, "creator_username");
+  if (mask & EDR_ETW_TRUNC_CREATOR_DOMAIN) mark_source_truncation(r, "creator_domain");
+  if (mask & EDR_ETW_TRUNC_CREATOR_SID) mark_source_truncation(r, "creator_sid");
+  if (mask & EDR_ETW_TRUNC_CREATOR_LOGON_ID) mark_source_truncation(r, "creator_logon_id");
+  if (mask & EDR_ETW_TRUNC_PARENT_IMAGE) {
+    mark_source_truncation(r, "parent_path");
+    mark_source_truncation(r, "parent_name");
+  }
+  if (mask & EDR_ETW_TRUNC_PARENT_CMDLINE) mark_source_truncation(r, "parent_cmdline");
+  if (mask & EDR_ETW_TRUNC_CURRENT_DIRECTORY) mark_source_truncation(r, "current_directory");
+  if (mask & EDR_ETW_TRUNC_INTEGRITY) mark_source_truncation(r, "integrity_level");
+  if (mask & EDR_ETW_TRUNC_TOKEN_ELEVATION) mark_source_truncation(r, "token_elevation");
+  if (mask & EDR_ETW_TRUNC_PROCESS_CREATION_TIME) {
+    mark_source_truncation(r, "process_creation_time");
+  }
+  if (mask & EDR_ETW_TRUNC_PROCESS_GENERATION_SOURCE) {
+    mark_source_truncation(r, "process_generation_source");
+  }
+  if (mask & EDR_ETW_TRUNC_SOURCE_COMPLETENESS) {
+    mark_source_truncation(r, "source_completeness");
+  }
+  if (mask & EDR_ETW_TRUNC_FILE_PATH) mark_source_truncation(r, "file_path");
+  if (mask & EDR_ETW_TRUNC_OLD_FILE_PATH) mark_source_truncation(r, "old_file_path");
+  if (mask & EDR_ETW_TRUNC_EXE_HASH) mark_source_truncation(r, "exe_hash");
+  if (mask & EDR_ETW_TRUNC_NET_PROTO) mark_source_truncation(r, "net_proto");
+  if (mask & EDR_ETW_TRUNC_REG_OP) mark_source_truncation(r, "reg_op");
+  if (mask & EDR_ETW_TRUNC_REG_KEY_PATH) mark_source_truncation(r, "reg_key_path");
+  if (mask & EDR_ETW_TRUNC_REG_VALUE_NAME) mark_source_truncation(r, "reg_value_name");
+  if (mask & EDR_ETW_TRUNC_REG_OLD_VALUE_DATA) {
+    mark_source_truncation(r, "reg_old_value_data");
+  }
+  if (mask & EDR_ETW_TRUNC_DNS_QUERY) mark_source_truncation(r, "dns_query");
+  if (mask & EDR_ETW_TRUNC_SOURCE_TRUNCATED_FIELDS) {
+    mark_source_truncation(r, "list_overflow");
+  }
+}
+
+static void merge_explicit_source_truncations(EdrBehaviorRecord *r, const char *list) {
+  const char *start;
+  if (!r || !list || !list[0]) return;
+  start = list;
+  while (*start) {
+    static const char prefix[] = "source.";
+    const char *end = strchr(start, ',');
+    size_t len = end ? (size_t)(end - start) : strlen(start);
+    if (len > sizeof(prefix) - 1u &&
+        memcmp(start, prefix, sizeof(prefix) - 1u) == 0 &&
+        len - (sizeof(prefix) - 1u) < 56u) {
+      char field[56];
+      size_t field_len = len - (sizeof(prefix) - 1u);
+      memcpy(field, start + sizeof(prefix) - 1u, field_len);
+      field[field_len] = '\0';
+      mark_source_truncation(r, field);
+    } else {
+      mark_source_truncation(r, "list_overflow");
+    }
+    if (!end) break;
+    start = end + 1u;
+  }
+}
 
 static void append_sensor_kv(Etw1Fields *f, const char *key, const char *val) {
   if (!f || !key || !key[0] || !val || !val[0]) {
@@ -957,6 +1626,30 @@ static unsigned long parse_ulong_auto(const char *val) {
     return 0ul;
   }
   return strtoul(val, NULL, 0);
+}
+
+static void parse_parent_pid(Etw1Fields *f, const char *value) {
+  char *end = NULL;
+  unsigned long long parsed;
+  uint8_t state;
+  if (!value || !value[0] || value[0] == '-' || value[0] == '+' ||
+      isspace((unsigned char)value[0])) {
+    parsed = 0u; state = EDR_PARENT_PID_INVALID;
+  } else {
+    errno = 0;
+    parsed = strtoull(value, &end, 0);
+    state = errno || !end || end == value || *end || parsed > UINT32_MAX
+        ? EDR_PARENT_PID_INVALID
+        : parsed ? EDR_PARENT_PID_KNOWN : EDR_PARENT_PID_EXPLICIT_ZERO;
+    if (state == EDR_PARENT_PID_INVALID) parsed = 0u;
+  }
+  if (!f->has_ppid) {
+    f->ppid = (unsigned long)parsed; f->parent_pid_state = state; f->has_ppid = 1u;
+  } else if (f->parent_pid_state != state || f->ppid != parsed) {
+    /* Preserve the first complete fact; conflicting aliases do not win by
+     * payload ordering and cannot authorize parent predicates. */
+    f->parent_pid_state = EDR_PARENT_PID_CONFLICT;
+  }
 }
 
 static int detail_token_value(const char *text, const char *key, char *out, size_t cap) {
@@ -1050,6 +1743,34 @@ static void apply_kv(Etw1Fields *f, const char *key, const char *val) {
   }
   if (strcmp(key, "prov") == 0) {
     snprintf(f->prov, sizeof(f->prov), "%s", val);
+  } else if (strcmp(key, "syscall_name") == 0) {
+    (void)copy_text_exact(f->syscall_name, sizeof(f->syscall_name), val);
+    append_sensor_kv(f, key, val);
+  } else if (strcmp(key, "syscall_success") == 0) {
+    f->syscall_success_known = strcmp(val, "true") == 0 || strcmp(val, "false") == 0;
+    f->syscall_success = strcmp(val, "true") == 0;
+    if (f->syscall_success_known) append_sensor_kv(f, key, val);
+  } else if (strcmp(key, "syscall_result") == 0) {
+    char *end = NULL;
+    errno = 0;
+    long long result = strtoll(val, &end, 10);
+    f->syscall_result_known = val[0] && end && *end == '\0' && errno != ERANGE;
+    if (f->syscall_result_known) {
+      f->syscall_result = (int64_t)result;
+      append_sensor_kv(f, key, val);
+    }
+  } else if (strcmp(key, "sensor") == 0) {
+    (void)copy_text_exact(f->syscall_sensor, sizeof(f->syscall_sensor), val);
+    append_sensor_kv(f, key, val);
+  } else if (strcmp(key, "target_pid") == 0) {
+    char *end = NULL;
+    errno = 0;
+    unsigned long long target = strtoull(val, &end, 10);
+    if (val[0] && val[0] != '-' && end && *end == '\0' && errno != ERANGE && target <= UINT32_MAX)
+      f->syscall_target_pid = (uint32_t)target;
+    append_sensor_kv(f, key, val);
+  } else if (strcmp(key, "eid") == 0) {
+    f->eid = parse_ulong_auto(val);
   } else if (strcmp(key, "pid") == 0) {
     f->pid = parse_ulong_auto(val);
   } else if (strcmp(key, "epid") == 0) {
@@ -1057,63 +1778,153 @@ static void apply_kv(Etw1Fields *f, const char *key, const char *val) {
   } else if (strcmp(key, "hint_pid") == 0) {
     f->epid = parse_ulong_auto(val);
   } else if (strcmp(key, "ppid") == 0) {
-    f->ppid = parse_ulong_auto(val);
+    parse_parent_pid(f, val);
   } else if (strcmp(key, "user") == 0 || strcmp(key, "username") == 0) {
-    snprintf(f->user, sizeof(f->user), "%s", val);
+    (void)etw1_copy_text(f, f->user, sizeof(f->user), val, EDR_ETW_TRUNC_USERNAME);
+  } else if (strcmp(key, "user_sid") == 0 || strcmp(key, "target_user_sid") == 0) {
+    (void)etw1_copy_text(f, f->user_sid, sizeof(f->user_sid), val, EDR_ETW_TRUNC_USER_SID);
+  } else if (strcmp(key, "logon_id") == 0 || strcmp(key, "target_logon_id") == 0) {
+    (void)etw1_copy_text(f, f->logon_id, sizeof(f->logon_id), val, EDR_ETW_TRUNC_LOGON_ID);
   } else if (strcmp(key, "user_domain") == 0 || strcmp(key, "subject_domain") == 0) {
-    snprintf(f->domain, sizeof(f->domain), "%s", val);
+    (void)etw1_copy_text(f, f->domain, sizeof(f->domain), val, EDR_ETW_TRUNC_DOMAIN);
+  } else if (strcmp(key, "creator_user") == 0) {
+    (void)etw1_copy_text(f, f->creator_user, sizeof(f->creator_user), val,
+                         EDR_ETW_TRUNC_CREATOR_USERNAME);
+  } else if (strcmp(key, "creator_domain") == 0) {
+    (void)etw1_copy_text(f, f->creator_domain, sizeof(f->creator_domain), val,
+                         EDR_ETW_TRUNC_CREATOR_DOMAIN);
+  } else if (strcmp(key, "creator_sid") == 0) {
+    (void)etw1_copy_text(f, f->creator_sid, sizeof(f->creator_sid), val,
+                         EDR_ETW_TRUNC_CREATOR_SID);
+  } else if (strcmp(key, "creator_logon_id") == 0) {
+    (void)etw1_copy_text(f, f->creator_logon_id, sizeof(f->creator_logon_id), val,
+                         EDR_ETW_TRUNC_CREATOR_LOGON_ID);
+  } else if (strcmp(key, "linux_exe_basename") == 0) {
+    (void)copy_text_exact(f->linux_exe_basename, sizeof(f->linux_exe_basename), val);
+  } else if (strcmp(key, "parent_comm") == 0) {
+    (void)copy_text_exact(f->linux_parent_comm, sizeof(f->linux_parent_comm), val);
   } else if (strcmp(key, "parent_img") == 0 || strcmp(key, "parent_path") == 0) {
-    snprintf(f->parent_img, sizeof(f->parent_img), "%s", val);
-    f->has_parent_img = 1;
+    f->has_parent_img = etw1_copy_text(f, f->parent_img, sizeof(f->parent_img), val,
+                                       EDR_ETW_TRUNC_PARENT_IMAGE);
   } else if (strcmp(key, "parent_cmdline") == 0 || strcmp(key, "parent_cmd") == 0) {
-    snprintf(f->parent_cmdline, sizeof(f->parent_cmdline), "%s", val);
-    f->has_parent_cmdline = 1;
+    f->has_parent_cmdline = etw1_copy_text(f, f->parent_cmdline, sizeof(f->parent_cmdline), val,
+                                           EDR_ETW_TRUNC_PARENT_CMDLINE);
   } else if (strcmp(key, "current_directory") == 0 || strcmp(key, "cwd") == 0) {
-    snprintf(f->cwd, sizeof(f->cwd), "%s", val);
-    f->has_cwd = 1;
+    f->has_cwd = etw1_copy_text(f, f->cwd, sizeof(f->cwd), val,
+                                 EDR_ETW_TRUNC_CURRENT_DIRECTORY);
   } else if (strcmp(key, "integrity") == 0 || strcmp(key, "mandatory_label") == 0) {
-    snprintf(f->integrity, sizeof(f->integrity), "%s", val);
-    f->has_integrity = 1;
+    f->has_integrity = etw1_copy_text(f, f->integrity, sizeof(f->integrity), val,
+                                       EDR_ETW_TRUNC_INTEGRITY);
   } else if (strcmp(key, "token_elevation") == 0 || strcmp(key, "token_elevation_type") == 0) {
-    snprintf(f->token_elevation, sizeof(f->token_elevation), "%s", val);
-    f->has_token_elevation = 1;
+    f->has_token_elevation = etw1_copy_text(f, f->token_elevation, sizeof(f->token_elevation), val,
+                                             EDR_ETW_TRUNC_TOKEN_ELEVATION);
+  } else if (strcmp(key, "process_start_key") == 0) {
+    char *end = NULL;
+    unsigned long long value = strtoull(val, &end, 0);
+    if (end && *end == '\0' && value != 0u) {
+      f->process_start_key = (uint64_t)value;
+      f->has_process_start_key = 1;
+    }
+  } else if (strcmp(key, "process_creation_filetime_100ns") == 0 ||
+             strcmp(key, "create_filetime_100ns") == 0) {
+    char *end = NULL;
+    unsigned long long value = strtoull(val, &end, 0);
+    if (end && *end == '\0' && value != 0u) {
+      f->process_creation_filetime_100ns = (uint64_t)value;
+      f->has_process_creation_filetime = 1;
+    }
   } else if (strcmp(key, "process_creation_time") == 0 || strcmp(key, "create_time") == 0) {
-    snprintf(f->process_creation_time, sizeof(f->process_creation_time), "%s", val);
-    f->has_process_creation_time = 1;
+    f->has_process_creation_time = etw1_copy_text(
+        f, f->process_creation_time, sizeof(f->process_creation_time), val,
+        EDR_ETW_TRUNC_PROCESS_CREATION_TIME);
+  } else if (strcmp(key, "process_generation_source") == 0) {
+    f->has_process_generation_source = etw1_copy_text(
+        f, f->process_generation_source, sizeof(f->process_generation_source), val,
+        EDR_ETW_TRUNC_PROCESS_GENERATION_SOURCE);
+  } else if (strcmp(key, "command_line_origin") == 0) {
+    (void)etw1_copy_text(f, f->command_line_origin, sizeof(f->command_line_origin), val,
+                         EDR_ETW_TRUNC_COMMAND_LINE_ORIGIN);
   } else if (strcmp(key, "img") == 0) {
-    snprintf(f->img, sizeof(f->img), "%s", val);
-    f->has_img = 1;
+    f->has_img = etw1_copy_text(f, f->img, sizeof(f->img), val, EDR_ETW_TRUNC_IMAGE);
+  } else if (strcmp(key, "img_raw") == 0) {
+    (void)etw1_copy_text(f, f->image_raw, sizeof(f->image_raw), val, EDR_ETW_TRUNC_IMAGE_RAW);
+  } else if (strcmp(key, "img_canonical") == 0) {
+    (void)etw1_copy_text(f, f->image_canonical, sizeof(f->image_canonical), val,
+                         EDR_ETW_TRUNC_IMAGE_CANONICAL);
+  } else if (strcmp(key, "img_namespace") == 0) {
+    (void)etw1_copy_text(f, f->image_namespace, sizeof(f->image_namespace), val,
+                         EDR_ETW_TRUNC_IMAGE_NAMESPACE);
+  } else if (strcmp(key, "img_resolution_status") == 0) {
+    (void)etw1_copy_text(f, f->image_resolution_status, sizeof(f->image_resolution_status), val,
+                         EDR_ETW_TRUNC_IMAGE_RESOLUTION_STATUS);
+  } else if (strcmp(key, "img_resolution_source") == 0) {
+    (void)etw1_copy_text(f, f->image_resolution_source, sizeof(f->image_resolution_source), val,
+                         EDR_ETW_TRUNC_IMAGE_RESOLUTION_SOURCE);
+  } else if (strcmp(key, "source_completeness") == 0) {
+    (void)etw1_copy_text(f, f->source_completeness, sizeof(f->source_completeness), val,
+                         EDR_ETW_TRUNC_SOURCE_COMPLETENESS);
+  } else if (strcmp(key, "source_truncated_fields") == 0) {
+    size_t used = strlen(f->source_truncated_fields);
+    size_t available = sizeof(f->source_truncated_fields) - used;
+    int n = snprintf(f->source_truncated_fields + used, available, "%s%s", used ? "," : "", val);
+    if (n < 0 || (size_t)n >= available) {
+      f->source_truncated_fields[used] = 0;
+      f->truncation_mask |= EDR_ETW_TRUNC_SOURCE_TRUNCATED_FIELDS;
+    }
+  } else if (strcmp(key, "file_key") == 0) {
+    char *end = NULL;
+    unsigned long long value = strtoull(val, &end, 0);
+    if (end && *end == '\0' && value != 0u) {
+      f->file_key = (uint64_t)value;
+      f->has_file_key = 1;
+    }
+  } else if (strcmp(key, "collector_evidence_gate") == 0) {
+    snprintf(f->collector_evidence_gate, sizeof(f->collector_evidence_gate), "%s", val);
+  } else if (strcmp(key, "collector_evidence_reason") == 0) {
+    snprintf(f->collector_evidence_reason, sizeof(f->collector_evidence_reason), "%s", val);
+  } else if (strcmp(key, "collector_event_id") == 0) {
+    snprintf(f->collector_event_id, sizeof(f->collector_event_id), "%s", val);
+  } else if (strcmp(key, "evidence_revision") == 0) {
+    f->evidence_revision = parse_ulong_auto(val);
   } else if (strcmp(key, "cmd") == 0) {
-    snprintf(f->cmd, sizeof(f->cmd), "%s", val);
-    f->has_cmd = 1;
+    f->has_cmd = etw1_copy_text(f, f->cmd, sizeof(f->cmd), val, EDR_ETW_TRUNC_CMDLINE);
   } else if (strcmp(key, "cmd_id") == 0 || strcmp(key, "alert_id") == 0 ||
              strcmp(key, "pmfe_recommended") == 0 || strcmp(key, "pmfe_trigger") == 0 ||
-             strcmp(key, "followup_only") == 0 ||
+             strcmp(key, "followup_only") == 0 || strcmp(key,"pmfe_association_id")==0 ||
              strcmp(key, "source_alert_id") == 0 || strcmp(key, "pmfe_status") == 0 ||
              strcmp(key, "pmfe_verdict") == 0 || strcmp(key, "private_exec") == 0 ||
+             strcmp(key, "private_exec_image_hits") == 0 ||
+             strcmp(key, "private_exec_thread_starts") == 0 ||
+             strcmp(key, "module_integrity_scope") == 0 ||
+             strcmp(key, "injection_status") == 0 ||
              strcmp(key, "mz_hits") == 0 || strcmp(key, "stomp_suspicious") == 0 ||
              strcmp(key, "thread_start_matches") == 0 || strcmp(key, "read_failures") == 0 ||
              strcmp(key, "injection_observed") == 0 || strcmp(key, "syscall") == 0 ||
              strcmp(key, "memfd_exec") == 0 || strcmp(key, "deleted_exec") == 0 ||
-             strcmp(key, "target_pid") == 0 || strcmp(key, "memfd_name") == 0 ||
-             strcmp(key, "sensor") == 0) {
+             strcmp(key, "memfd_name") == 0) {
     append_sensor_kv(f, key, val);
   } else if (strcmp(key, "path") == 0 && !f->file[0]) {
-    snprintf(f->file, sizeof(f->file), "%s", val);
+    (void)etw1_copy_text(f, f->file, sizeof(f->file), val, EDR_ETW_TRUNC_FILE_PATH);
   } else if (strcmp(key, "old_file") == 0 || strcmp(key, "old_path") == 0 ||
              strcmp(key, "source_file") == 0 || strcmp(key, "source_path") == 0 ||
              strcmp(key, "previous_file") == 0 || strcmp(key, "previous_path") == 0 ||
              strcmp(key, "rename_from") == 0) {
-    snprintf(f->old_file, sizeof(f->old_file), "%s", val);
+    (void)etw1_copy_text(f, f->old_file, sizeof(f->old_file), val,
+                         EDR_ETW_TRUNC_OLD_FILE_PATH);
   } else if (strcmp(key, "new_file") == 0 || strcmp(key, "new_path") == 0 ||
              strcmp(key, "target_file") == 0 || strcmp(key, "target_path") == 0 ||
              strcmp(key, "rename_to") == 0) {
-    snprintf(f->file, sizeof(f->file), "%s", val);
+    (void)etw1_copy_text(f, f->file, sizeof(f->file), val, EDR_ETW_TRUNC_FILE_PATH);
   } else if (strcmp(key, "cert_revoked_ancestor") == 0 || strcmp(key, "cert_ra") == 0) {
     f->cert_revoked_ancestor = (strtoul(val, NULL, 10) != 0u) ? 1u : 0u;
     f->has_cert_revoked_ancestor = 1;
+  } else if (strcmp(key, "file_write_binding_quality") == 0 ||
+             strcmp(key, "file_write_file_object") == 0 ||
+             strcmp(key, "file_read_binding_quality") == 0 ||
+             strcmp(key, "file_read_file_object") == 0) {
+    append_sensor_kv(f, key, val);
   } else if (strcmp(key, "file") == 0) {
-    snprintf(f->file, sizeof(f->file), "%s", val);
+    (void)etw1_copy_text(f, f->file, sizeof(f->file), val, EDR_ETW_TRUNC_FILE_PATH);
   } else if (strcmp(key, "signer") == 0 || strcmp(key, "publisher") == 0 ||
              strcmp(key, "signature_publisher") == 0 || strcmp(key, "cert_subject") == 0) {
     snprintf(f->signer, sizeof(f->signer), "%s", val);
@@ -1123,7 +1934,7 @@ static void apply_kv(Etw1Fields *f, const char *key, const char *val) {
     snprintf(f->signature_status, sizeof(f->signature_status), "%s", val);
     append_sensor_kv(f, "signature_status", val);
   } else if (strcmp(key, "qname") == 0) {
-    snprintf(f->qname, sizeof(f->qname), "%s", val);
+    (void)etw1_copy_text(f, f->qname, sizeof(f->qname), val, EDR_ETW_TRUNC_DNS_QUERY);
   } else if ((strcmp(key, "ip") == 0 || strcmp(key, "dest_ip") == 0 ||
               strcmp(key, "dst_ip") == 0 || strcmp(key, "remote_ip") == 0 ||
               strcmp(key, "remote_addr") == 0) && !f->dst[0]) {
@@ -1150,15 +1961,18 @@ static void apply_kv(Etw1Fields *f, const char *key, const char *val) {
     append_sensor_kv(f, key, val);
   } else if (strcmp(key, "app_name") == 0) {
     if (!f->has_img && val[0]) {
-      snprintf(f->img, sizeof(f->img), "%s", val);
-      f->has_img = 1;
+      f->has_img = etw1_copy_text(f, f->img, sizeof(f->img), val, EDR_ETW_TRUNC_IMAGE);
     }
     append_sensor_kv(f, key, val);
   } else if (strcmp(key, "url") == 0 || strcmp(key, "remote_url") == 0 || strcmp(key, "domain") == 0) {
-    snprintf(f->url, sizeof(f->url), "%s", val);
+    (void)etw1_copy_text(f, f->url, sizeof(f->url), val, EDR_ETW_TRUNC_DNS_QUERY);
     append_sensor_kv(f, key, val);
   } else if (strcmp(key, "sha256") == 0 || strcmp(key, "file_sha256") == 0 || strcmp(key, "file_hash") == 0) {
-    snprintf(f->sha256, sizeof(f->sha256), "%s", val);
+    (void)etw1_copy_text(f, f->sha256, sizeof(f->sha256), val, EDR_ETW_TRUNC_EXE_HASH);
+    append_sensor_kv(f, key, val);
+  } else if (strcmp(key, "linux_file_dev") == 0 || strcmp(key, "linux_file_inode") == 0 ||
+             strcmp(key, "linux_writer_tid") == 0 || strcmp(key, "linux_task_start_ns") == 0 ||
+             strcmp(key, "linux_event_boot_ns") == 0) {
     append_sensor_kv(f, key, val);
   } else if (strcmp(key, "sensor") == 0 || strcmp(key, "provider") == 0 || strcmp(key, "scriptblock_id") == 0 ||
              strcmp(key, "amsi_result") == 0 || strcmp(key, "script_hash") == 0 ||
@@ -1225,7 +2039,7 @@ static void apply_kv(Etw1Fields *f, const char *key, const char *val) {
   } else if (strcmp(key, "score") == 0) {
     snprintf(f->score, sizeof(f->score), "%s", val);
   } else if (strcmp(key, "proto") == 0) {
-    snprintf(f->proto, sizeof(f->proto), "%s", val);
+    (void)etw1_copy_text(f, f->proto, sizeof(f->proto), val, EDR_ETW_TRUNC_NET_PROTO);
   } else if (strcmp(key, "detector") == 0) {
     snprintf(f->detector, sizeof(f->detector), "%s", val);
   } else if (strcmp(key, "rule") == 0) {
@@ -1291,21 +2105,25 @@ static void apply_kv(Etw1Fields *f, const char *key, const char *val) {
     snprintf(f->shellcode_json, sizeof(f->shellcode_json), "%s", val);
   } else if (strcmp(key, "regkey") == 0 || strcmp(key, "registry_key") == 0 ||
              strcmp(key, "registry_path") == 0 || strcmp(key, "target_object") == 0) {
-    snprintf(f->regkey, sizeof(f->regkey), "%s", val);
+    (void)etw1_copy_text(f, f->regkey, sizeof(f->regkey), val,
+                         EDR_ETW_TRUNC_REG_KEY_PATH);
   } else if ((strcmp(key, "regpath") == 0 || strcmp(key, "key_path") == 0) && !f->regkey[0]) {
-    snprintf(f->regkey, sizeof(f->regkey), "%s", val);
+    (void)etw1_copy_text(f, f->regkey, sizeof(f->regkey), val,
+                         EDR_ETW_TRUNC_REG_KEY_PATH);
   } else if (strcmp(key, "regname") == 0 || strcmp(key, "registry_value") == 0 ||
              strcmp(key, "value_name") == 0) {
-    snprintf(f->regname, sizeof(f->regname), "%s", val);
+    (void)etw1_copy_text(f, f->regname, sizeof(f->regname), val,
+                         EDR_ETW_TRUNC_REG_VALUE_NAME);
   } else if (strcmp(key, "regdata") == 0 || strcmp(key, "registry_data") == 0 ||
              strcmp(key, "value_data") == 0 || strcmp(key, "details") == 0) {
     snprintf(f->regdata, sizeof(f->regdata), "%s", val);
   } else if (strcmp(key, "regold") == 0 || strcmp(key, "registry_old_data") == 0 ||
              strcmp(key, "old_value_data") == 0) {
-    snprintf(f->regold, sizeof(f->regold), "%s", val);
+    (void)etw1_copy_text(f, f->regold, sizeof(f->regold), val,
+                         EDR_ETW_TRUNC_REG_OLD_VALUE_DATA);
   } else if (strcmp(key, "regop") == 0 || strcmp(key, "registry_op") == 0 ||
              strcmp(key, "operation") == 0) {
-    snprintf(f->regop, sizeof(f->regop), "%s", val);
+    (void)etw1_copy_text(f, f->regop, sizeof(f->regop), val, EDR_ETW_TRUNC_REG_OP);
   } else if (strcmp(key, "registry_source") == 0) {
     snprintf(f->regsource, sizeof(f->regsource), "%s", val);
   } else if (strcmp(key, "registry_attribution") == 0) {
@@ -1404,68 +2222,238 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
   r->event_time_ns = (int64_t)slot->timestamp_ns;
   r->type = slot->type;
   r->priority = slot->priority;
+  r->ransom_sample_process_start_key = slot->ransom_sample_process_start_key;
+  r->ransom_content = slot->ransom_content;
+  r->ransom_content_sampled = slot->ransom_content_sampled;
   edr_gen_event_id(r->event_id, sizeof(r->event_id), r->event_time_ns);
 
   Etw1Fields ef;
   if (slot->size > 0 && etw1_parse(slot->data, slot->size, &ef) == 0) {
+    r->is_linux_inotify_object = slot->is_linux_inotify_object &&
+        (slot->type == EDR_EVENT_FILE_WRITE || slot->type == EDR_EVENT_FILE_CREATE) &&
+        strcmp(ef.prov, "inotify") == 0;
+    /* These facts originate in the Linux collector envelope, never in script
+     * or command text. Older enter-only producers keep an unknown outcome. */
+    if (strcmp(ef.prov, "auditd") == 0 || strcmp(ef.prov, "ebpf") == 0)
+      (void)copy_text_exact(r->syscall_sensor, sizeof(r->syscall_sensor), ef.prov);
+    if ((strcmp(ef.prov, "auditd") == 0 || strcmp(ef.prov, "ebpf") == 0) &&
+        strcmp(ef.prov, ef.syscall_sensor) == 0 && ef.syscall_name[0]) {
+      (void)copy_text_exact(r->syscall_name, sizeof(r->syscall_name), ef.syscall_name);
+      (void)copy_text_exact(r->syscall_sensor, sizeof(r->syscall_sensor), ef.syscall_sensor);
+      r->syscall_target_pid = ef.syscall_target_pid;
+      r->syscall_result = ef.syscall_result;
+      r->syscall_result_known = ef.syscall_result_known;
+      r->syscall_success = ef.syscall_success;
+      r->syscall_success_known = ef.syscall_success_known;
+      if (r->syscall_result_known && r->syscall_result < 0) {
+        r->syscall_success_known = 1u;
+        r->syscall_success = 0u;
+      }
+    }
+    r->kernel_file_write = slot->type == EDR_EVENT_FILE_WRITE &&
+                           strcmp(ef.prov, "kfile") == 0;
+    r->kernel_file_activity = is_file_activity_event(slot->type) &&
+                              strcmp(ef.prov, "kfile") == 0;
+    mark_etw1_input_truncations(r, ef.truncation_mask);
+    merge_explicit_source_truncations(r, ef.source_truncated_fields);
+    if (strcmp(ef.prov, "sec") == 0 && ef.eid == 4688u) {
+      r->is_security_4688 = 1u;
+    }
     if (ef.pid) {
       r->pid = (uint32_t)ef.pid;
     }
     if (ef.epid) {
       r->pid = (uint32_t)ef.epid;
     }
-    if (ef.ppid) {
-      r->ppid = (uint32_t)ef.ppid;
-    }
+    r->ppid = (uint32_t)ef.ppid;
+    r->parent_pid_state = ef.parent_pid_state;
     if (ef.has_img) {
-      snprintf(r->exe_path, sizeof(r->exe_path), "%s", ef.img);
-      snprintf(r->process_name, sizeof(r->process_name), "%s", basename_c(ef.img));
+      (void)copy_record_source_text(r, r->exe_path, sizeof(r->exe_path), ef.img, "exe_path");
+      (void)copy_record_source_text(r, r->process_name, sizeof(r->process_name),
+                                    basename_c(ef.img), "process_name");
+    } else if ((slot->type == EDR_EVENT_NET_CONNECT || slot->type == EDR_EVENT_PROCESS_CREATE) && !strcmp(ef.prov, "ebpf") &&
+               !ef.img[0] && ef.linux_exe_basename[0]) {
+      (void)copy_record_source_text(r, r->process_name, sizeof(r->process_name),
+                                    ef.linux_exe_basename, "process_name");
+    }
+    if (ef.image_raw[0]) {
+      (void)copy_record_source_text(r, r->image_path_raw, sizeof(r->image_path_raw),
+                                    ef.image_raw, "image_path_raw");
+    } else if (ef.img[0]) {
+      (void)copy_record_source_text(r, r->image_path_raw, sizeof(r->image_path_raw), ef.img,
+                                    "image_path_raw");
+    }
+    (void)copy_record_source_text(r, r->image_path_canonical,
+                                  sizeof(r->image_path_canonical), ef.image_canonical,
+                                  "image_path_canonical");
+    (void)copy_record_source_text(r, r->image_path_namespace,
+                                  sizeof(r->image_path_namespace), ef.image_namespace,
+                                  "image_path_namespace");
+    (void)copy_record_source_text(r, r->image_path_resolution_status,
+                                  sizeof(r->image_path_resolution_status),
+                                  ef.image_resolution_status, "image_path_resolution_status");
+    (void)copy_record_source_text(r, r->image_path_resolution_source,
+                                  sizeof(r->image_path_resolution_source),
+                                  ef.image_resolution_source, "image_path_resolution_source");
+    (void)copy_record_source_text(r, r->source_completeness,
+                                  sizeof(r->source_completeness), ef.source_completeness,
+                                  "source_completeness");
+    if (ef.has_file_key) {
+      r->file_key = ef.file_key;
+    }
+    if (strcmp(ef.collector_evidence_gate, EDR_P0_FILE_READ_METADATA_GATE) == 0) {
+      snprintf(r->collector_evidence_gate, sizeof(r->collector_evidence_gate), "%s",
+               ef.collector_evidence_gate);
+      snprintf(r->collector_evidence_reason, sizeof(r->collector_evidence_reason), "%s",
+               ef.collector_evidence_reason);
+      /* This identifier originates only in the collector's synthetic
+       * NameCreate capacity gate.  Reusing it across retries lets the
+       * existing durable queue apply its normal exact-idempotency behavior. */
+      if (strncmp(ef.collector_event_id, "filemeta-", 9u) == 0) {
+        snprintf(r->event_id, sizeof(r->event_id), "%s", ef.collector_event_id);
+      }
+    }
+    r->evidence_revision = (uint32_t)ef.evidence_revision;
+    if (ef.image_canonical[0] && strcmp(ef.image_resolution_status, "RESOLVED") == 0) {
+      (void)copy_record_source_text(r, r->exe_path, sizeof(r->exe_path),
+                                    ef.image_canonical, "exe_path");
+      (void)copy_record_source_text(r, r->process_name, sizeof(r->process_name),
+                                    basename_c(ef.image_canonical), "process_name");
     }
     if (ef.has_cmd) {
-      snprintf(r->cmdline, sizeof(r->cmdline), "%s", ef.cmd);
-      if (!r->exe_path[0]) {
+      (void)copy_record_source_text(r, r->cmdline, sizeof(r->cmdline), ef.cmd, "cmdline");
+      (void)copy_record_source_text(r, r->command_line_origin, sizeof(r->command_line_origin),
+                                    ef.command_line_origin, "command_line_origin");
+      if (!r->exe_path[0] && !(slot->type == EDR_EVENT_PROCESS_CREATE &&
+                              !strcmp(ef.prov, "ebpf"))) {
         char first[EDR_BR_STR_LONG];
         first_cmd_token(ef.cmd, first, sizeof(first));
         if (first[0]) {
-          snprintf(r->exe_path, sizeof(r->exe_path), "%s", first);
-          snprintf(r->process_name, sizeof(r->process_name), "%s", basename_c(first));
+          (void)copy_record_source_text(r, r->exe_path, sizeof(r->exe_path), first, "exe_path");
+          (void)copy_record_source_text(r, r->process_name, sizeof(r->process_name),
+                                        basename_c(first), "process_name");
         }
       }
     }
-    if (ef.user[0]) {
+    if (has_ci_ascii(r->process_name, "cmd.exe") || has_ci_ascii(r->exe_path, "cmd.exe")) {
+      char artifact[EDR_BR_STR_LONG];
+      cmd_script_artifact(r->cmdline, artifact, sizeof(artifact));
+      if (artifact[0]) snprintf(r->file_path, sizeof(r->file_path), "%s", artifact);
+    }
+    if (identity_value_present(ef.creator_user) || identity_value_present(ef.creator_domain) ||
+        identity_value_present(ef.creator_sid) || identity_value_present(ef.creator_logon_id)) {
+      (void)copy_record_source_text(r, r->creator_username, sizeof(r->creator_username),
+                                    ef.creator_user, "creator_username");
+      (void)copy_record_source_text(r, r->creator_domain, sizeof(r->creator_domain),
+                                    ef.creator_domain, "creator_domain");
+      (void)copy_record_source_text(r, r->creator_sid, sizeof(r->creator_sid),
+                                    ef.creator_sid, "creator_sid");
+      (void)copy_record_source_text(r, r->creator_logon_id, sizeof(r->creator_logon_id),
+                                    ef.creator_logon_id, "creator_logon_id");
+    }
+    /* TargetUserSid=S-1-0-0 and TargetLogonId=0x0 are Security 4688
+     * placeholders, not a created-process identity.  Only the complete
+     * SID/logon tuple may request target-4688 validation; otherwise the live
+     * token query remains the authority. */
+    int target_present = identity_sid_present(ef.user_sid) &&
+                         identity_logon_present(ef.logon_id);
+    if (identity_value_present(ef.user)) {
       if (ef.domain[0]) {
-        snprintf(r->username, sizeof(r->username), "%s\\%s", ef.domain, ef.user);
+        (void)copy_record_username(r, ef.domain, ef.user);
       } else {
-        snprintf(r->username, sizeof(r->username), "%s", ef.user);
+        (void)copy_record_source_text(r, r->username, sizeof(r->username), ef.user, "username");
       }
     }
-    if (ef.domain[0]) {
-      snprintf(r->domain, sizeof(r->domain), "%s", ef.domain);
+    if (identity_value_present(ef.domain)) {
+      (void)copy_record_source_text(r, r->domain, sizeof(r->domain), ef.domain, "domain");
+    }
+    if (identity_sid_present(ef.user_sid)) {
+      (void)copy_record_source_text(r, r->user_sid, sizeof(r->user_sid), ef.user_sid, "user_sid");
+    }
+    if (identity_logon_present(ef.logon_id)) {
+      (void)copy_record_source_text(r, r->logon_id, sizeof(r->logon_id), ef.logon_id, "logon_id");
+    }
+    if (target_present) {
+      snprintf(r->identity_source, sizeof(r->identity_source), "%s", "target_4688");
+      snprintf(r->identity_quality, sizeof(r->identity_quality), "%s", "target_4688");
+    } else if (identity_value_present(r->creator_username) || identity_value_present(r->creator_domain) ||
+               identity_value_present(r->creator_sid) || identity_value_present(r->creator_logon_id)) {
+      /* Security 4688 Creator Subject is the launching principal, not the
+       * created process token.  Preserve it only in creator_* fields; never
+       * promote it into the effective process identity. */
+      snprintf(r->identity_source, sizeof(r->identity_source), "%s", "creator_fallback");
+      snprintf(r->identity_quality, sizeof(r->identity_quality), "%s", "creator_fallback");
     }
     if (ef.has_parent_img) {
-      snprintf(r->parent_path, sizeof(r->parent_path), "%s", ef.parent_img);
-      snprintf(r->parent_name, sizeof(r->parent_name), "%s", basename_c(ef.parent_img));
+      (void)copy_record_source_text(r, r->parent_path, sizeof(r->parent_path),
+                                    ef.parent_img, "parent_path");
+      (void)copy_record_source_text(r, r->parent_name, sizeof(r->parent_name),
+                                    basename_c(ef.parent_img), "parent_name");
     }
+    if (!ef.has_parent_img && strcmp(ef.prov, "ebpf") == 0 && ef.linux_parent_comm[0])
+      (void)copy_text_exact(r->parent_name, sizeof(r->parent_name), ef.linux_parent_comm);
     if (ef.has_parent_cmdline) {
-      snprintf(r->parent_cmdline, sizeof(r->parent_cmdline), "%s", ef.parent_cmdline);
+      (void)copy_record_source_text(r, r->parent_cmdline, sizeof(r->parent_cmdline),
+                                    ef.parent_cmdline, "parent_cmdline");
     }
     if (ef.has_cwd) {
-      snprintf(r->current_directory, sizeof(r->current_directory), "%s", ef.cwd);
+      (void)copy_record_source_text(r, r->current_directory, sizeof(r->current_directory),
+                                    ef.cwd, "current_directory");
     }
     if (ef.has_integrity) {
-      snprintf(r->integrity_level, sizeof(r->integrity_level), "%s", ef.integrity);
+      (void)copy_record_source_text(r, r->integrity_level, sizeof(r->integrity_level),
+                                    ef.integrity, "integrity_level");
     }
     if (ef.has_token_elevation) {
       r->token_elevation = parse_token_elevation_type(ef.token_elevation);
     }
     if (ef.has_process_creation_time) {
-      snprintf(r->process_creation_time, sizeof(r->process_creation_time), "%s", ef.process_creation_time);
+      (void)copy_record_source_text(r, r->process_creation_time,
+                                    sizeof(r->process_creation_time), ef.process_creation_time,
+                                    "process_creation_time");
+    }
+    if (ef.has_process_start_key) {
+      r->process_start_key = ef.process_start_key;
+    }
+    if (ef.has_process_creation_filetime) {
+      r->process_creation_filetime_100ns = ef.process_creation_filetime_100ns;
+    }
+    if (ef.has_process_generation_source) {
+      (void)copy_record_source_text(r, r->process_generation_source,
+                                    sizeof(r->process_generation_source),
+                                    ef.process_generation_source, "process_generation_source");
+    }
+    /* Only the collector's private slot binding can attest an early token
+     * query. A textual identity_source/quality or 4688 tuple cannot grant it.
+     * This startup fact remains valid after the target exits; later I/O uses
+     * its own identity rules and must not inherit this authority. */
+    if (r->type == EDR_EVENT_PROCESS_CREATE && !r->is_security_4688 &&
+        strcmp(ef.prov, "kproc") == 0) {
+      if (slot->process_token_snapshot_truncated) {
+        edr_behavior_mark_source_truncated(r, "source.user_sid");
+        edr_behavior_mark_source_truncated(r, "source.logon_id");
+      } else if (target_present && r->pid == slot->process_token_snapshot_pid &&
+          r->process_start_key != 0u &&
+          r->process_start_key == slot->process_token_snapshot_start_key &&
+          r->process_creation_filetime_100ns != 0u &&
+          r->process_creation_filetime_100ns ==
+              slot->process_token_snapshot_creation_filetime_100ns) {
+        snprintf(r->identity_source, sizeof(r->identity_source), "%s", "kernel_process_token");
+        snprintf(r->identity_quality, sizeof(r->identity_quality), "%s", "token_sid");
+      }
     }
     if (ef.file[0]) {
-      snprintf(r->file_path, sizeof(r->file_path), "%s", ef.file);
-      snprintf(r->file_op, sizeof(r->file_op), "event");
+      (void)copy_record_source_text(r, r->file_path, sizeof(r->file_path), ef.file, "file_path");
+      snprintf(r->file_op, sizeof(r->file_op), "%s",
+               r->type == EDR_EVENT_FILE_READ ? "read" :
+               r->type == EDR_EVENT_FILE_WRITE ? "write" :
+               r->type == EDR_EVENT_FILE_CREATE ? "create" :
+               r->type == EDR_EVENT_FILE_RENAME ? "rename" :
+               r->type == EDR_EVENT_FILE_DELETE ? "delete" : "event");
     }
     if (ef.old_file[0]) {
+      (void)copy_record_source_text(r, r->file_old_path, sizeof(r->file_old_path),
+                                    ef.old_file, "file_old_path");
       char old_ext[16];
       char new_ext[16];
       extension_c(ef.old_file, old_ext, sizeof(old_ext));
@@ -1474,13 +2462,16 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
                        old_ext, new_ext, strcmp(old_ext, new_ext) != 0 ? 1 : 0);
     }
     if (ef.qname[0]) {
-      snprintf(r->dns_query, sizeof(r->dns_query), "%s", ef.qname);
+      (void)copy_record_source_text(r, r->dns_query, sizeof(r->dns_query), ef.qname,
+                                    "dns_query");
     }
     if (ef.url[0] && !r->dns_query[0]) {
-      snprintf(r->dns_query, sizeof(r->dns_query), "%s", ef.url);
+      (void)copy_record_source_text(r, r->dns_query, sizeof(r->dns_query), ef.url,
+                                    "dns_query");
     }
     if (ef.sha256[0]) {
-      snprintf(r->exe_hash, sizeof(r->exe_hash), "%s", ef.sha256);
+      (void)copy_record_source_text(r, r->exe_hash, sizeof(r->exe_hash), ef.sha256,
+                                    "exe_hash");
     }
     if (ef.script[0]) {
       snprintf(r->script_snippet, sizeof(r->script_snippet), "%s", ef.script);
@@ -1504,25 +2495,31 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
       snprintf(r->file_op, sizeof(r->file_op), "%s", "firewall_etw");
     }
     if (ef.proto[0]) {
-      snprintf(r->net_proto, sizeof(r->net_proto), "%s", ef.proto);
+      (void)copy_record_source_text(r, r->net_proto, sizeof(r->net_proto), ef.proto,
+                                    "net_proto");
     }
     if (ef.has_cert_revoked_ancestor) {
       r->cert_revoked_ancestor = ef.cert_revoked_ancestor;
     }
     if (ef.regkey[0]) {
-      snprintf(r->reg_key_path, sizeof(r->reg_key_path), "%s", ef.regkey);
+      (void)copy_record_source_text(r, r->reg_key_path, sizeof(r->reg_key_path), ef.regkey,
+                                    "reg_key_path");
     }
     if (ef.regname[0]) {
-      snprintf(r->reg_value_name, sizeof(r->reg_value_name), "%s", ef.regname);
+      (void)copy_record_source_text(r, r->reg_value_name, sizeof(r->reg_value_name),
+                                    ef.regname, "reg_value_name");
     }
     if (ef.regdata[0]) {
       snprintf(r->reg_value_data, sizeof(r->reg_value_data), "%s", ef.regdata);
     }
     if (ef.regold[0]) {
-      snprintf(r->reg_old_value_data, sizeof(r->reg_old_value_data), "%s", ef.regold);
+      (void)copy_record_source_text(r, r->reg_old_value_data,
+                                    sizeof(r->reg_old_value_data), ef.regold,
+                                    "reg_old_value_data");
     }
     if (ef.regop[0]) {
-      snprintf(r->reg_op, sizeof(r->reg_op), "%s", ef.regop);
+      (void)copy_record_source_text(r, r->reg_op, sizeof(r->reg_op), ef.regop,
+                                    "reg_op");
     }
     snprintf(r->reg_source, sizeof(r->reg_source), "%s",
              ef.regsource[0] ? ef.regsource : ef.prov);
@@ -1530,6 +2527,11 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
              ef.regattribution[0] ? ef.regattribution : (r->pid ? "process_id" : "unavailable"));
     if (ef.regstatus[0]) {
       snprintf(r->reg_detail_status, sizeof(r->reg_detail_status), "%s", ef.regstatus);
+    }
+    if ((r->type == EDR_EVENT_REG_SET_VALUE || r->type == EDR_EVENT_REG_DELETE_KEY) &&
+        !strcmp(ef.regsource, "security_4657")) {
+      if (slot->registry_key_incomplete) edr_behavior_mark_source_truncated(r, "source.reg_key_path");
+      if (slot->registry_value_name_incomplete) edr_behavior_mark_source_truncated(r, "source.reg_value_name");
     }
     if (r->type == EDR_EVENT_REG_CREATE_KEY && !r->reg_op[0]) {
       snprintf(r->reg_op, sizeof(r->reg_op), "create_key");
@@ -1591,6 +2593,16 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
       snprintf(r->script_snippet + L, sizeof(r->script_snippet) - L, "%s%s",
                L > 0u ? " " : "", ef.sensor_detail);
     }
+    if (r->kernel_file_write && r->file_key) {
+      append_record_kv(r, "file_write_file_key=0x%llx", (unsigned long long)r->file_key);
+    }
+    /* Later ETW metadata can describe a normal source state, but it cannot
+     * erase a field omission detected while parsing this same record. */
+    if ((ef.truncation_mask != 0u || r->source_truncated_fields[0] != '\0') &&
+        strcmp(r->source_completeness, "NOT_EVALUABLE") != 0) {
+      (void)copy_text_exact(r->source_completeness, sizeof(r->source_completeness),
+                            "TRUNCATED");
+    }
   } else if (slot->size > 0) {
     size_t n = slot->size;
     if (n >= sizeof(r->cmdline)) {
@@ -1600,6 +2612,48 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
     r->cmdline[n] = '\0';
   }
 
-  enrich_ransom_file_counters(r);
+  if (r->parent_pid_state == EDR_PARENT_PID_CONFLICT ||
+      r->parent_pid_state == EDR_PARENT_PID_INVALID)
+    edr_behavior_clear_parent_context(r);
+#ifdef __linux__
+  if(slot->type==EDR_EVENT_PROCESS_CREATE && !strcmp(ef.prov,"ebpf") &&
+     !ef.has_img && ef.linux_exe_basename[0]) {
+    /* This identifies only the observed executable basename, not a resolved path. */
+    snprintf(r->image_path_resolution_source,sizeof(r->image_path_resolution_source),"linux_task_exe_basename");
+  }
+  if (slot->type == EDR_EVENT_PROCESS_CREATE && !strcmp(r->syscall_sensor, "ebpf") &&
+      r->pid && edr_behavior_parent_pid_usable(r) && r->pid != r->ppid &&
+      slot->linux_parent_start_ns && slot->linux_parent_start_ns <= slot->linux_child_start_ns &&
+      slot->linux_boot_epoch_s && slot->linux_boot_epoch_s <= slot->timestamp_ns / UINT64_C(1000000000) &&
+      slot->linux_child_start_ns <= slot->timestamp_ns - slot->linux_boot_epoch_s * UINT64_C(1000000000)) {
+    /* /proc/stat btime supplies the kernel's UTC boot epoch to whole seconds.
+     * Keep the nanosecond generation keys intact for PID reuse comparisons. */
+    uint64_t epoch = (slot->linux_boot_epoch_s + UINT64_C(11644473600)) * UINT64_C(10000000);
+    r->process_start_key = slot->linux_child_start_ns;
+    r->process_creation_filetime_100ns = epoch + slot->linux_child_start_ns / 100u;
+    r->parent_process_start_key = slot->linux_parent_start_ns;
+    r->parent_process_creation_filetime_100ns = epoch + slot->linux_parent_start_ns / 100u;
+    snprintf(r->process_generation_source, sizeof(r->process_generation_source), "linux_task_start_boottime");
+    snprintf(r->parent_resolution_source, sizeof(r->parent_resolution_source), "live_parent_generation");
+    edr_behavior_bind_parent_context(r);
+    if (slot->linux_process_chain_depth_present && slot->linux_process_chain_depth <= 128) {
+      r->process_chain_depth_observed = 1;
+      if (slot->linux_process_chain_depth_complete)
+        r->process_chain_depth = slot->linux_process_chain_depth;
+      else if (slot->linux_process_chain_depth == 128) {
+        r->process_chain_depth_lower_bound = slot->linux_process_chain_depth;
+        edr_behavior_mark_source_truncated(r, EDR_LINUX_DEPTH_LIMIT_MARKER);
+      }
+    }
+  }
+  if (slot->type == EDR_EVENT_FILE_WRITE && r->pid && slot->linux_child_start_ns &&
+      slot->linux_boot_epoch_s && !strcmp(r->syscall_sensor, "ebpf")) {
+    (void)copy_record_source_text(r, r->process_name, sizeof(r->process_name), ef.linux_exe_basename, "process_name");
+    r->process_start_key = slot->linux_child_start_ns;
+    r->process_creation_filetime_100ns = (slot->linux_boot_epoch_s + UINT64_C(11644473600)) *
+        UINT64_C(10000000) + slot->linux_child_start_ns / 100u;
+    (void)copy_text_exact(r->process_generation_source, sizeof(r->process_generation_source), "linux_task_start_boottime");
+  }
+#endif
   apply_mitre_hints(r);
 }

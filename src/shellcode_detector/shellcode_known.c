@@ -346,7 +346,7 @@ static void fill_yara_attribution_from_metadata(const YR_RULE *rule, YaraScanRes
   }
 }
 
-#if defined(YR_VERSION_HEX) && YR_VERSION_HEX >= 0x040500
+#if defined(YR_VERSION_HEX) && YR_VERSION_HEX >= 0x040000
 static int scan_cb(YR_SCAN_CONTEXT *context, int message, void *message_data, void *user_data) {
   (void)context;
 #else

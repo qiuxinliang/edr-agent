@@ -66,7 +66,9 @@ int main(void) {
       contains(source, "static int64_t control_stream_lease_ms(void)") &&
       contains(source, "static int control_stream_ready_lease_valid(void)") &&
       contains(source, "s_control_stream_status, sizeof(s_control_stream_status), \"%s\", \"lease_expired\"") &&
-      contains(source, "if (control_stream_ready_lease_valid() || runtime_int_get(&s_ws_ready))") &&
+      contains(source, "if (control_stream_ready_lease_valid())") &&
+      !contains(source, "runtime_int_get(&s_ws_ready)") &&
+      contains(source, "out->websocket_ready = stream_lease_valid ? 1 : 0") &&
       contains(source, "control_stream_ready_lease_valid() ? \"https_control_stream\" : \"https_long_poll\"") &&
       contains(source, "out->control_stream_lease_valid = stream_lease_valid") &&
       contains(source, "out->control_stream_lease_expired_count = s_control_stream_lease_expired") &&
@@ -74,7 +76,7 @@ int main(void) {
       contains(source, "curl_easy_getinfo(curl, CURLINFO_HTTP_VERSION, &version)") &&
       !contains(source, "#ifdef CURLINFO_HTTP_VERSION") &&
       !contains(source, "#ifdef CURL_HTTP_VERSION_2_0") &&
-      contains(source, "(!job->stream_ctx || !job->stream_ctx->failed) && job->h2") &&
+      contains(source, "job->response_code < 300 && job->h2") &&
       contains(source, "code >= 200 && code < 300 && h2") &&
       contains(source, "code < 300 && !ctx.failed && h2") &&
       !contains(source, "(h2 || !control_http2_required())") &&

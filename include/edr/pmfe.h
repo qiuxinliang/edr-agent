@@ -5,7 +5,7 @@
  * 并由 **`pmfe_try_emit_scan_result`** 推 **ETW1 槽**；**不写 `AVE_FeedEvent`**。预处理线程在 **`edr_behavior_from_slot`**
  * 之后调用 **`edr_ave_cross_engine_feed_from_record`**，将 PMFE / Shellcode / Webshell 标量统一送入 **`EdrPidHistory`**（E 组 53–54 等）。
  *
- * 开关：`EDR_PMFE_DNS_*`、`EDR_PMFE_EMIT_*`（`EDR_PMFE_EMIT_MZ` 仅 PE MZ；`EDR_PMFE_EMIT_ELF` 仅 Linux ELF，互不影响）、`EDR_PMFE_PID_HISTORY`（=0 关闭按 PID 的 PMFE 摘要写回 `EdrBehaviorRecord.pmfe_snapshot`）
+ * 开关：`EDR_PMFE_DNS_*`、`EDR_PMFE_EMIT_*`（`EDR_PMFE_EMIT_MZ` 仅 PE MZ；`EDR_PMFE_EMIT_ELF` 仅 Linux ELF，互不影响）、`EDR_PMFE_PID_HISTORY`（=0 关闭按 PID + 精确进程 generation 的 PMFE 摘要写回 `EdrBehaviorRecord.pmfe_snapshot`）
  * Linux：`EDR_PMFE_LINUX_ANON_EXEC_ONLY=1` 时 maps 候选池仅匿名/`[vdso]` 等可执行段；详情含 `vm_read_failures=`；模块完整性/stomp 与 Windows 共用 `EDR_PMFE_STOMP_BYTES`、`EDR_PMFE_DISK_HASH_MAX`。
  * Linux 采集器：可选 **`EDR_LINUX_PROC_CONNECTOR=1`**（见 `collector_linux.c`）用内核 proc connector 驱动 **`edr_pmfe_on_process_lifecycle_hint`**。
  * 宿主筛选与优先级见 ../Cauld Design/07_进程内存取证引擎PMFE设计-1.md §2.2
@@ -69,6 +69,8 @@ typedef struct EdrPmfeRegionResult {
   float entropy;
   uint8_t read_ok;
   uint8_t mz_found;
+  uint8_t image_header_valid;
+  uint8_t private_executable;
   uint8_t yara_hit_count;
   uint8_t thread_start_count;
   char protection_name[48];
@@ -109,6 +111,8 @@ typedef struct EdrPmfeScanResult {
   uint32_t thread_start_matches;
   uint32_t thread_query_failures;
   uint32_t private_exec;
+  uint32_t private_exec_image_hits;
+  uint32_t private_exec_thread_starts;
   uint32_t memfd_exec;
   uint32_t deleted_exec;
   uint32_t stomp_suspicious;
@@ -116,11 +120,16 @@ typedef struct EdrPmfeScanResult {
   uint32_t dns_hits;
   float entropy_max;
   float ave_max_score;
+  char yara_status[24];
+  char ave_status[24];
+  char dns_status[24];
   float dns_best;
   char dns_sample[200];
   char dns_owner[200];
   char module_consistency[24];
+  char module_integrity_scope[32];
   uint8_t injection_observed;
+  char injection_status[32];
   int64_t injection_event_time_ns;
   int64_t injection_age_ms;
   char injection_technique[32];
@@ -131,6 +140,27 @@ typedef struct EdrPmfeScanResult {
   char warning[256];
   EdrPmfeRegionResult regions[EDR_PMFE_MAX_REGIONS];
 } EdrPmfeScanResult;
+
+/* Shared by the scan producer and protobuf AVE projection. Aggregate region
+ * totals and signature-only MZ/ELF counts deliberately do not enter scoring. */
+static inline float edr_pmfe_evidence_score(unsigned stomp, unsigned dns_hits,
+    float dns_best, float ave_max, unsigned private_exec_image_hits,
+    unsigned private_exec_thread_starts, int injection_observed,
+    unsigned memfd_exec, unsigned deleted_exec) {
+  float score = stomp ? 0.92f : 0.f;
+  if (dns_hits) {
+    float dns_score = 0.55f + 0.08f * (float)dns_hits;
+    if (dns_score > score) score = dns_score;
+  }
+  if (dns_best > score) score = dns_best;
+  if (ave_max > score) score = ave_max;
+  if (private_exec_image_hits && score < 0.90f) score = 0.90f;
+  if (private_exec_thread_starts && score < 0.92f) score = 0.92f;
+  if (injection_observed && score < 0.94f) score = 0.94f;
+  if (memfd_exec && score < 0.92f) score = 0.92f;
+  if (deleted_exec && score < 0.88f) score = 0.88f;
+  return score > 1.f ? 1.f : score;
+}
 
 typedef void (*EdrPmfeServerScanResultCallback)(const char *command_id, uint32_t pid,
                                                 int scan_status, const char *detail,
@@ -175,6 +205,13 @@ void edr_pmfe_shutdown(void);
 /** 返回 PMFE worker/queue 是否已经启动。 */
 int edr_pmfe_is_running(void);
 
+#ifdef EDR_PMFE_LIFECYCLE_TESTING
+/* Timing checkpoints for real-worker concurrency tests; absent from runtime
+ * builds. Hooks are installed only while all test threads are stopped. */
+enum { EDR_PMFE_TEST_INIT_WORKERS = 1, EDR_PMFE_TEST_SUBMIT_LOCK = 2 };
+void edr_pmfe_set_lifecycle_test_hook(void (*hook)(int phase));
+#endif
+
 /**
  * 将服务端触发的扫描请求入队（`PMFE_TRIGGER_SERVER_CMD`，设计 P0，不参与同 PID 冷却）。
  * @param command_id 用于审计日志（可为空）
@@ -197,6 +234,22 @@ int edr_pmfe_submit_etw_scan(const char *reason, uint32_t pid);
  * 同 `edr_pmfe_submit_etw_scan`，可指定 **触发档位**（影响 `pmfe_task_fill_scope` 中 peek/DNS/full_vad）与 **Windows VAD 精扫 hint**（用户态 VA；仅 Windows 深扫使用，0 表示未指定）。
  */
 int edr_pmfe_submit_etw_scan_ex(const char *reason, uint32_t pid, EdrPmfeTriggerBand band, uint64_t vad_hint_va);
+
+/* Durable shellcode follow-up ownership. PID alone never selects a target;
+ * both generation identifiers are verified on the same scan handle. */
+typedef struct EdrPmfeFollowupTask {
+  char association_id[80];
+  char source_alert_id[64];
+  char endpoint_id[48];
+  char tenant_id[64];
+  uint32_t pid;
+  uint64_t process_start_key;
+  uint64_t process_creation_filetime_100ns;
+  int64_t source_event_time_ns;
+  uint32_t band;
+  uint64_t vad_hint_va;
+} EdrPmfeFollowupTask;
+int edr_pmfe_submit_associated_scan(const EdrPmfeFollowupTask *task);
 
 /** 预处理线程：在 `edr_behavior_from_slot` 之后调用（Windows：`EDR_PMFE_ETW_AUTO=1` 时按事件入队）。 */
 void edr_pmfe_on_preprocess_slot(const EdrEventSlot *slot, const EdrBehaviorRecord *br);

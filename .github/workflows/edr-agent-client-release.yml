@@ -26,6 +26,25 @@ on:
         options:
           - unsigned
           - signed
+          - usb
+      candidate:
+        description: Publish as prerelease without changing latest after all gates pass
+        required: true
+        default: false
+        type: boolean
+      validation_only:
+        description: Run all native build and lifecycle gates, retain the candidate draft without publishing
+        required: false
+        default: false
+        type: boolean
+      package_scope:
+        description: Headless publishes only runtime, Agent and manifest; currently requires unsigned candidate
+        required: true
+        default: full
+        type: choice
+        options:
+          - full
+          - headless
       upgrade_class:
         description: Upgrade path classification; binary_hot additionally requires post-build identity proof against the previous immutable Release
         required: true
@@ -36,13 +55,18 @@ on:
           - binary_hot
           - runtime_bundle
           - installer_required
+      p0_test_inputs_ref:
+        description: Fixed private P0 test-input commit (40 hex); defaults to P0_TEST_INPUTS_REF repository variable
+        required: false
+        type: string
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
-  group: edr-agent-release-${{ github.ref }}
-  cancel-in-progress: true
+  group: edr-agent-release-${{ github.event_name == 'workflow_dispatch' && format('win_{0}', inputs.version) || github.ref_name }}
+  cancel-in-progress: false
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
@@ -50,53 +74,123 @@ env:
   VCPKG_BINARY_SOURCES: "clear;files,${{ github.workspace }}/.cache/vcpkg-bincache,readwrite"
   EDR_AGENT_RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && format('win_{0}', inputs.version) || github.ref_name }}
   WINDOWS_RELEASE_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.release_mode || vars.WINDOWS_RELEASE_MODE || 'unsigned' }}
+  EDR_RELEASE_CANDIDATE: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate || false }}
+  EDR_RELEASE_VALIDATION_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.validation_only || false }}
+  EDR_RELEASE_PACKAGE_SCOPE: ${{ github.event_name == 'workflow_dispatch' && inputs.package_scope || 'full' }}
   EDR_UPGRADE_CLASS_OVERRIDE: ${{ github.event_name == 'workflow_dispatch' && inputs.upgrade_class || 'auto' }}
+  P0_TEST_INPUTS_REF: ${{ inputs.p0_test_inputs_ref || vars.P0_TEST_INPUTS_REF }}
 
 jobs:
   prepare-release:
     name: Prepare immutable GitHub Release
     runs-on: ubuntu-latest
+    outputs:
+      published: ${{ steps.prepare.outputs.published }}
+      baseline_tag: ${{ steps.baseline.outputs.baseline_tag }}
+      p0_test_inputs_ref: ${{ steps.freeze-inputs.outputs.ref }}
+      p0_test_inputs_sha256: ${{ steps.p0-inputs.outputs.sha256 }}
     steps:
-      - name: Create draft release
+      - uses: actions/checkout@v6
+      - name: Validate supported package scope before release operations
+        run: python3 scripts/windows_release_checkpoint.py validate-scope
+      - uses: actions/setup-dotnet@v5
+        with:
+          global-json-file: global.json
+      - name: Rebuild and verify embedded installer owner before release operations
+        shell: bash
+        run: |
+          set -euo pipefail
+          inputs=$(mktemp -d "$RUNNER_TEMP/installer-owner.XXXXXXXX")
+          pkg="$inputs/references.nupkg"
+          curl --fail --silent --show-error --location --connect-timeout 10 --max-time 120 \
+            https://api.nuget.org/v3-flatcontainer/microsoft.netframework.referenceassemblies.net462/1.0.3/microsoft.netframework.referenceassemblies.net462.1.0.3.nupkg -o "$pkg"
+          echo "ee692a845743500910855d4c330ca6e9ef87c16e16f740e4474d187185d66e21  $pkg" | sha256sum --check --status
+          unzip -j "$pkg" 'build/.NETFramework/v4.6.2/mscorlib.dll' 'build/.NETFramework/v4.6.2/System.dll' -d "$inputs"
+          python3 -I -B scripts/installer_job/embed.py --dotnet-root "$DOTNET_ROOT" --references "$inputs"
+      - name: Freeze private P0 test input commit
+        id: freeze-inputs
+        env:
+          P0_TEST_INPUTS_SSH_KEY: ${{ secrets.P0_TEST_INPUTS_SSH_KEY }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, re
+          ref = os.environ.get('P0_TEST_INPUTS_REF', '').strip().lower()
+          if not re.fullmatch('[0-9a-f]{40}', ref):
+              raise SystemExit('P0_TEST_INPUTS_REF must name a fixed 40-hex private test-input commit')
+          if not os.environ.get('P0_TEST_INPUTS_SSH_KEY', '').strip():
+              raise SystemExit('P0_TEST_INPUTS_SSH_KEY read-only deploy key is required')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write(f'ref={ref}\n')
+          with open(os.environ['GITHUB_ENV'], 'a') as out:
+              out.write(f'P0_TEST_INPUTS_REF={ref}\n')
+          PY
+      - name: Read fixed private P0 test inputs
+        uses: actions/checkout@v6
+        env:
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: "false"
+        with:
+          repository: qiuxinliang/EDRAI
+          ref: ${{ steps.freeze-inputs.outputs.ref }}
+          ssh-key: ${{ secrets.P0_TEST_INPUTS_SSH_KEY }}
+          path: .p0-test-inputs
+          persist-credentials: false
+      - name: Install pinned P0 test verification dependency
+        run: |
+          python3 -m pip install --disable-pip-version-check --only-binary=:all: --requirement requirements-release.txt
+      - name: Verify private P0 input identity and pair
+        id: p0-inputs
+        run: python3 scripts/windows_release_checkpoint.py verify-p0-inputs --directory .p0-test-inputs
+      - name: Verify release ownership and checkpoint contracts
+        run: |
+          python3 tests/test_windows_release_checkpoint.py
+          python3 tests/test_windows_release_workflow.py
+          python3 tests/test_windows_lifecycle_workflow.py
+          python3 tests/test_windows_usb_bundle.py
+          cc -std=c11 -Wall -Wextra -Werror tests/test_agent_update_assets.c -o "$RUNNER_TEMP/test_agent_update_assets"
+          EDR_SOURCE_DIR="$GITHUB_WORKSPACE" "$RUNNER_TEMP/test_agent_update_assets"
+      - name: Bind draft release to source and run
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: python3 scripts/windows_release_checkpoint.py prepare
+      - name: Select published baseline for this run
+        if: steps.prepare.outputs.published != 'true'
+        id: baseline
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
-          tag="${EDR_AGENT_RELEASE_TAG}"
-          if gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            draft="$(gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" --json isDraft --jq .isDraft)"
-            test "${draft}" = "true" || {
-              echo "::error::release ${tag} is already published and is immutable"
-              exit 1
-            }
-            echo "Reusing existing draft release ${tag}"
-            exit 0
-          fi
-          args=(release create "${tag}" --repo "${GITHUB_REPOSITORY}" --draft)
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-            args+=(--target "${GITHUB_SHA}")
-          else
-            args+=(--verify-tag)
-          fi
-          if [[ "${WINDOWS_RELEASE_MODE}" == "signed" ]]; then
-            args+=(--title "edr-agent ${tag} (Windows AMD64 + ARM64)")
-          else
-            args+=(--title "edr-agent ${tag} (UNSIGNED Windows AMD64 + ARM64)")
-          fi
-          gh "${args[@]}"
+          baseline_json="$(python3 scripts/windows_release_checkpoint.py select-baseline --target-tag "$EDR_AGENT_RELEASE_TAG")"
+          baseline_tag="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["tag"])' <<< "$baseline_json")"
+          printf 'baseline_tag=%s\n' "$baseline_tag" >> "$GITHUB_OUTPUT"
+      - name: Fail early for missing USB configuration
+        if: env.WINDOWS_RELEASE_MODE == 'usb'
+        env:
+          USB_TOKEN: ${{ secrets.USB_SIGNING_TOKEN }}
+          USB_THUMBPRINT: ${{ vars.WINDOWS_USB_THUMBPRINT }}
+          USB_SUBJECT: ${{ vars.WINDOWS_USB_SIGNER_SUBJECT }}
+        shell: bash
+        run: |
+          test -n "$USB_TOKEN" && test -n "$USB_SUBJECT" && [[ "$USB_THUMBPRINT" =~ ^[A-F0-9]{40}$ ]] || { echo 'USB signing credential or pinned publisher is not configured'; exit 1; }
 
   windows-build:
     name: Build Windows ${{ matrix.arch }} (FDSensor.exe + runtime DLLs, fast no-gRPC)
     needs: prepare-release
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && startsWith(github.ref_name, 'win_')) }}
+    if: needs.prepare-release.outputs.published != 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 360
     strategy:
       fail-fast: false
-      # A source-cache miss contacts GitHub archive endpoints. Serialize the
-      # two architectures until their immutable pre-built packages are restored.
-      max-parallel: 1
+      # AMD64 and ARM64 use separate runners, triplets, cache keys, build
+      # directories, and architecture-qualified release asset names.  Build
+      # both rows concurrently; bounded vcpkg retry still protects the rare
+      # source-cache fallback from transient GitHub archive throttling.
+      max-parallel: 2
       matrix:
         include:
           - arch: amd64
@@ -107,7 +201,7 @@ jobs:
             cmake_processor: AMD64
             include_windivert: "true"
           - arch: arm64
-            runner: windows-11-arm
+            runner: windows-11-vs2026-arm
             msvc_arch: arm64
             triplet: arm64-windows
             runtime_identifier: win-arm64
@@ -117,10 +211,13 @@ jobs:
       VCPKG_ROOT: ${{ github.workspace }}/vcpkg
       VCPKG_DEFAULT_TRIPLET: ${{ matrix.triplet }}
       EDR_RELEASE_ARCH: ${{ matrix.arch }}
+      EDR_PREVIOUS_RELEASE_TAG: ${{ needs.prepare-release.outputs.baseline_tag }}
       EDR_VCPKG_TRIPLET: ${{ matrix.triplet }}
       EDR_RUNTIME_IDENTIFIER: ${{ matrix.runtime_identifier }}
       EDR_CMAKE_PROCESSOR: ${{ matrix.cmake_processor }}
       EDR_INCLUDE_WINDIVERT: ${{ matrix.include_windivert }}
+      P0_TEST_INPUTS_REF: ${{ needs.prepare-release.outputs.p0_test_inputs_ref }}
+      P0_TEST_INPUTS_SHA256: ${{ needs.prepare-release.outputs.p0_test_inputs_sha256 }}
       WINDOWS_SIGNING_PFX_BASE64: ${{ secrets.WINDOWS_SIGNING_PFX_BASE64 }}
       WINDOWS_SIGNING_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PFX_PASSWORD }}
       WINDOWS_SIGNING_SUBJECT: ${{ secrets.WINDOWS_SIGNING_SUBJECT }}
@@ -129,43 +226,112 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
-      - uses: actions/setup-dotnet@v5
-        with:
-          global-json-file: global.json
+      - name: Verify lifecycle preflight before native build
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          & .\tests\test_windows_lifecycle_first_hop.ps1
+          & .\tests\test_windows_immutable_download.ps1
       # P0 encryption produces architecture-independent artifacts.  Pin it to
       # x64 CPython before any workflow Python invocation: the selected
       # cryptography release has an x64 Windows wheel but no native ARM64 one.
+      - name: Restore pinned ARM64-host Python tool cache
+        if: matrix.arch == 'arm64'
+        id: python-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ${{ runner.tool_cache }}/Python/3.12.10/x64
+            ${{ runner.tool_cache }}/Python/3.12.10/x64.complete
+          key: python-tool-${{ runner.os }}-${{ runner.arch }}-3.12.10-x64-v1
       - name: Set up pinned Python for release tools
         uses: actions/setup-python@v6
         with:
           python-version: '3.12.10'
           architecture: x64
-      - name: Install pinned P0 encryption dependency
+      - name: Save pinned ARM64-host Python tool cache
+        if: matrix.arch == 'arm64' && steps.python-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ${{ runner.tool_cache }}/Python/3.12.10/x64
+            ${{ runner.tool_cache }}/Python/3.12.10/x64.complete
+          key: ${{ steps.python-cache.outputs.cache-primary-key }}
+      - name: Test private P0 checkout security and cleanup
+        timeout-minutes: 2
         shell: pwsh
         run: |
-          python --version
+          & .\tests\test_private_p0_checkout.ps1
+      - name: Read frozen private P0 test inputs
+        timeout-minutes: 5
+        env:
+          P0_TEST_INPUTS_SSH_KEY: ${{ secrets.P0_TEST_INPUTS_SSH_KEY }}
+        shell: pwsh
+        run: |
+          & .\scripts\checkout_private_p0_inputs.ps1 -Directory .p0-test-inputs -Ref $env:P0_TEST_INPUTS_REF
+      - name: Install pinned P0 test verification dependency
+        shell: pwsh
+        run: |
           python -m pip install --disable-pip-version-check --only-binary=:all: --requirement .\requirements-release.txt
-          python -c "from cryptography.hazmat.primitives.ciphers.aead import AESGCM; print('cryptography AESGCM ready')"
+          if ($LASTEXITCODE -ne 0) { throw 'P0 test verification dependency installation failed' }
+      - name: Verify frozen private P0 input identity and pair
+        shell: pwsh
+        run: |
+          python scripts/windows_release_checkpoint.py verify-p0-inputs --directory .p0-test-inputs
+          if ($LASTEXITCODE -ne 0) { throw 'P0 test inputs differ from the frozen prepare job' }
+      - name: Restore verified same-run package checkpoint
+        id: resume
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $command = if ($env:WINDOWS_RELEASE_MODE -eq 'usb') { 'restore-input' } else { 'restore' }
+          python scripts/windows_release_checkpoint.py $command --arch $env:EDR_RELEASE_ARCH
+          if ($LASTEXITCODE -ne 0) { throw 'Release checkpoint verification failed; refusing unsafe reuse' }
+      - uses: actions/setup-dotnet@v5
+        if: steps.resume.outputs.restored != 'true' && env.EDR_RELEASE_PACKAGE_SCOPE == 'full'
+        with:
+          global-json-file: global.json
       - name: Validate release scripts with Windows PowerShell 5.1
+        if: steps.resume.outputs.restored != 'true'
         shell: powershell
         run: .\scripts\validate_windows_powershell_syntax.ps1
+      - name: Verify hosted release workflow contract
+        if: steps.resume.outputs.restored != 'true'
+        shell: pwsh
+        run: |
+          python tests/test_windows_release_workflow.py
+          if ($LASTEXITCODE -ne 0) { throw 'Release workflow contract failed' }
+          & .\tests\test_native_gate_runner.ps1
+          & .\tests\test_windows_build_tools.ps1
+      - name: Verify USB response integrity regressions
+        if: steps.resume.outputs.restored != 'true'
+        shell: powershell
+        run: .\tests\test_windows_usb_signatures.ps1
       - name: Verify locked Setup UI NuGet closure and publish before native dependency build
+        if: steps.resume.outputs.restored != 'true' && env.EDR_RELEASE_PACKAGE_SCOPE == 'full'
         shell: pwsh
         run: .\scripts\Restore-SetupUiLocked.ps1 -RuntimeIdentifier $env:EDR_RUNTIME_IDENTIFIER -SelfContained true -PublishReadyToRun false -Configuration Release -VerifyPublish
       - name: Round-trip Windows package capabilities for AMD64 and ARM64
+        if: steps.resume.outputs.restored != 'true'
         shell: pwsh
         run: .\scripts\test_windows_package_capabilities_contract.ps1
+      - name: Verify Headless installer manifest contract
+        if: steps.resume.outputs.restored != 'true' && env.EDR_RELEASE_PACKAGE_SCOPE == 'headless'
+        shell: powershell
+        run: .\tests\test_headless_installer_manifest.ps1
       - name: Resolve Windows release signing mode
+        if: steps.resume.outputs.restored != 'true'
         shell: pwsh
         run: |
           $mode = $env:WINDOWS_RELEASE_MODE.Trim().ToLowerInvariant()
-          if ($mode -notin @('signed', 'unsigned')) {
-            throw "WINDOWS_RELEASE_MODE must be signed or unsigned"
+          if ($mode -notin @('signed', 'unsigned', 'usb')) {
+            throw "WINDOWS_RELEASE_MODE must be signed, unsigned or usb"
           }
-          if ($mode -eq 'unsigned') {
+          if ($mode -in @('unsigned','usb')) {
             "WINDOWS_RELEASE_UNSIGNED=true" | Out-File -FilePath $env:GITHUB_ENV -Append
             "WINDOWS_RELEASE_SIGNED=false" | Out-File -FilePath $env:GITHUB_ENV -Append
-            Write-Host "::warning title=Unsigned Windows release::Authenticode and CMS signing are disabled for tag $env:EDR_AGENT_RELEASE_TAG. The complete SHA-256-pinned update bundle will still be published."
+            Write-Host "::warning title=Unsigned Windows release::Authenticode and CMS signing are disabled for tag $env:EDR_AGENT_RELEASE_TAG. USB mode retains these inputs only; signed finalization is mandatory before publication."
             exit 0
           }
           "WINDOWS_RELEASE_UNSIGNED=false" | Out-File -FilePath $env:GITHUB_ENV -Append
@@ -224,12 +390,14 @@ jobs:
           Write-Host "Release signing certificate validated: subject and thumbprint match; private key is available."
 
       - name: AVE / behavior chain invariants (no vcpkg, bash)
+        if: steps.resume.outputs.restored != 'true'
         shell: bash
         run: |
           chmod +x ./scripts/verify_ave_behavior_chain_invariants.sh
           ./scripts/verify_ave_behavior_chain_invariants.sh
 
       - name: Extract version from tag & update source files
+        if: steps.resume.outputs.restored != 'true'
         shell: pwsh
         run: |
           $tag = $env:EDR_AGENT_RELEASE_TAG
@@ -254,44 +422,45 @@ jobs:
           Write-Host "Version update completed successfully"
 
       - name: Classify supported upgrade path
+        if: steps.resume.outputs.restored != 'true'
         shell: pwsh
         run: |
-          $currentTag = $env:EDR_AGENT_RELEASE_TAG
-          $previousTag = @(git tag --list 'win_*' --sort=-version:refname | Where-Object { $_ -ne $currentTag } | Select-Object -First 1)
-          if ($previousTag.Count -eq 0) {
-            Write-Warning 'No previous Windows release tag is available; classification will fail closed to installer_required.'
-            if ($env:EDR_UPGRADE_CLASS_OVERRIDE -eq 'auto') {
-              $upgradeClass = 'installer_required'
-            } else {
-              $upgradeClass = & python .\scripts\classify_windows_upgrade.py --override $env:EDR_UPGRADE_CLASS_OVERRIDE
-            }
-          } else {
-            $upgradeClass = & python .\scripts\classify_windows_upgrade.py --previous-ref $previousTag[0] --current-ref HEAD --override $env:EDR_UPGRADE_CLASS_OVERRIDE
-            "EDR_PREVIOUS_RELEASE_TAG=$($previousTag[0])" | Out-File -FilePath $env:GITHUB_ENV -Append
-          }
+          $previousTag = $env:EDR_PREVIOUS_RELEASE_TAG
+          if (-not $previousTag) { throw 'prepared published Windows baseline is missing' }
+          $upgradeClass = & python .\scripts\classify_windows_upgrade.py --previous-ref $previousTag --current-ref HEAD --override $env:EDR_UPGRADE_CLASS_OVERRIDE
           if ($LASTEXITCODE -ne 0 -or $upgradeClass -notin @('binary_hot','runtime_bundle','installer_required')) {
             throw "invalid Windows release upgrade classification: $upgradeClass"
           }
           "EDR_UPGRADE_CLASS=$upgradeClass" | Out-File -FilePath $env:GITHUB_ENV -Append
           Write-Host "Windows release upgrade class: $upgradeClass"
 
-      - name: Initialize pinned Visual Studio 2022 environment
+      - name: Initialize pinned Visual Studio environment
+        if: steps.resume.outputs.restored != 'true'
         shell: pwsh
-        run: .\scripts\Initialize-VS2022Environment.ps1 -Architecture '${{ matrix.msvc_arch }}'
+        run: .\scripts\Initialize-VSEnvironment.ps1 -Architecture '${{ matrix.msvc_arch }}'
+      - name: Preflight native P0 test compiler before dependencies
+        if: steps.resume.outputs.restored != 'true'
+        shell: pwsh
+        run: |
+          python tests/test_windows_release_gate.py WindowsReleaseGateTests.test_p0_direct_emit_windows_compiler_surface -v
+          if ($LASTEXITCODE -ne 0) { throw 'Native P0 compiler preflight failed before dependency installation' }
       - name: Install build tools
+        if: steps.resume.outputs.restored != 'true'
         shell: pwsh
-        run: choco install ninja innosetup -y --no-progress
+        run: .\scripts\Ensure-WindowsBuildTools.ps1
+      - name: Verify native silent installer failure returns diagnostics
+        if: steps.resume.outputs.restored != 'true'
+        shell: powershell
+        run: .\tests\test_windows_setup_failure.ps1
       - name: Prepare vcpkg cache directories
+        if: steps.resume.outputs.restored != 'true'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path (Join-Path $env:GITHUB_WORKSPACE '.cache/vcpkg-downloads') | Out-Null
           New-Item -ItemType Directory -Force -Path (Join-Path $env:GITHUB_WORKSPACE '.cache/vcpkg-bincache') | Out-Null
 
-      - name: Prepare P0 rule bundle
-        shell: pwsh
-        run: python .\scripts\prepare_p0_release_bundle.py
-
       - name: Validate release tag (semver)
+        if: steps.resume.outputs.restored != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -309,58 +478,43 @@ jobs:
 
       # Do not restore vcpkg_installed across jobs: its status file can make
       # vcpkg skip validation after a runner/compiler image change. Downloads
-      # and the ABI-keyed binary cache are safe to reuse; a complete installed
-      # tree must come from the immutable pre-built Release or this job.
+      # and ABI-keyed binary packages are reused; installed state is always
+      # materialized by this job through mandatory vcpkg ABI validation.
+      - name: Identify vcpkg cache toolchain
+        if: steps.resume.outputs.restored != 'true'
+        id: vcpkg-key
+        shell: pwsh
+        run: |
+          python -m unittest discover -s tests -p 'test_vcpkg_*cache*.py' -v
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg cache regression failed' }
+          & .\tests\test_vcpkg_install_retry.ps1
+          & .\tests\test_vs_host_architecture.ps1
+          python .\scripts\vcpkg_cache_key.py --triplet '${{ matrix.triplet }}'
       - name: Cache vcpkg source and binary downloads
-        uses: actions/cache@v5
+        if: steps.resume.outputs.restored != 'true'
+        id: vcpkg-cache
+        uses: actions/cache/restore@v5
         with:
           path: |
             .cache/vcpkg-downloads
             .cache/vcpkg-bincache
-          key: vcpkg-${{ matrix.triplet }}-release-yara-fast-nogrpc-${{ hashFiles('vcpkg.json') }}-${{ runner.os }}
+          key: ${{ steps.vcpkg-key.outputs.key }}
           restore-keys: |
+            ${{ steps.vcpkg-key.outputs.restore-prefix }}
             vcpkg-${{ matrix.triplet }}-release-yara-fast-nogrpc-
+            vcpkg-prebuild-yara-${{ matrix.triplet }}-
 
-      - name: Restore vcpkg from pre-built packages (if cache miss)
+      - name: Restore shared vcpkg dependency cache
+        if: steps.resume.outputs.restored != 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $installedRoot = Join-Path $env:GITHUB_WORKSPACE "vcpkg_installed\$env:EDR_VCPKG_TRIPLET"
-          $installed_marker = Join-Path $installedRoot "installed\vcpkg\status"
-          if (Test-Path $installed_marker) {
-            Write-Host "[pre-build-packages] vcpkg cache hit, skip download"
-            "VCPKG_SOURCE=cache" | Out-File -FilePath $env:GITHUB_ENV -Append
-            return
-          }
-          $hash = (Get-FileHash vcpkg.json -Algorithm SHA256).Hash.Substring(0, 12)
-          $release_tag = "prebuild-yara-$env:EDR_VCPKG_TRIPLET-$hash"
-          $archive = "vcpkg-installed-$env:EDR_VCPKG_TRIPLET.7z"
-          Write-Host "[pre-build-packages] Cache miss, trying authenticated pre-built release: $release_tag/$archive"
-          try {
-            & gh release download $release_tag --repo $env:GITHUB_REPOSITORY --pattern $archive --dir $env:GITHUB_WORKSPACE --clobber
-            if ($LASTEXITCODE -ne 0) { throw "gh release download failed with exit code $LASTEXITCODE" }
-            Write-Host "[pre-build-packages] Download OK, extracting..."
-            7z x $archive -o"$env:GITHUB_WORKSPACE" -y
-            if ($LASTEXITCODE -ne 0) { throw "7z extract failed" }
-            Remove-Item $archive -Force
-            if (Test-Path $installed_marker) {
-              Write-Host "[pre-build-packages] Pre-built packages restored from $release_tag"
-              "VCPKG_SOURCE=prebuilt:$release_tag" | Out-File -FilePath $env:GITHUB_ENV -Append
-            } else {
-              throw "Extracted but marker not found"
-            }
-          } catch {
-            Write-Host "[pre-build-packages] Download/extract failed: $_"
-            Write-Host "[pre-build-packages] Falling back to source build"
-            "VCPKG_SOURCE=source" | Out-File -FilePath $env:GITHUB_ENV -Append
-            if (Test-Path $archive) { Remove-Item $archive -Force -ErrorAction SilentlyContinue }
-            # A missing pre-built release is an expected cache miss. Native
-            # tools leave LASTEXITCODE non-zero even when the miss is handled.
-            $global:LASTEXITCODE = 0
-          }
+          python .\scripts\vcpkg_release_cache.py restore --key '${{ steps.vcpkg-key.outputs.key }}' --actions-cache-hit '${{ steps.vcpkg-cache.outputs.cache-hit }}'
+          if ($LASTEXITCODE -ne 0) { throw 'Shared dependency cache restore failed' }
 
       - name: "[Timing] Build start"
+        if: steps.resume.outputs.restored != 'true'
         shell: pwsh
         run: |
           $start = Get-Date
@@ -368,17 +522,19 @@ jobs:
           Write-Host "Build started at $($start.ToString('HH:mm:ss'))"
 
       - name: Bootstrap pinned vcpkg
+        if: steps.resume.outputs.restored != 'true'
         working-directory: ${{ github.workspace }}
         shell: pwsh
         run: .\scripts\bootstrap_pinned_vcpkg.ps1
 
       - name: vcpkg install (manifest)
+        if: steps.resume.outputs.restored != 'true'
         working-directory: ${{ github.workspace }}
         shell: pwsh
         run: |
           if (-not (Test-Path "vcpkg.json")) { throw "missing vcpkg.json" }
           $installedRoot = Join-Path $env:GITHUB_WORKSPACE "vcpkg_installed\$env:EDR_VCPKG_TRIPLET"
-          $installed_marker = Join-Path $installedRoot "installed\vcpkg\status"
+          $installed_marker = Join-Path $env:GITHUB_WORKSPACE "vcpkg_installed\vcpkg\status"
           if (Test-Path $installed_marker) {
             Write-Host "[vcpkg] Packages already installed (from $env:VCPKG_SOURCE), verifying..."
           }
@@ -407,7 +563,36 @@ jobs:
 
           "VCPKG_INSTALLED_ROOT=$installedRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
 
+      - name: Publish shared vcpkg dependency cache
+        if: steps.resume.outputs.restored != 'true'
+        id: shared-vcpkg-publish
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python .\scripts\vcpkg_release_cache.py publish --key '${{ steps.vcpkg-key.outputs.key }}'
+          if ($LASTEXITCODE -ne 0) { throw 'Shared dependency cache publication failed' }
+
+      - name: Report shared cache publication failure
+        if: (steps.shared-vcpkg-publish.outcome == 'failure') && steps.resume.outputs.restored != 'true'
+        shell: pwsh
+        run: Write-Warning 'Shared dependency cache was not published; this build may continue, but a later tag may rebuild dependencies. See the publication step.'
+
+      # Persist the completed local closure even if the immutable shared Release
+      # already existed. Downloading a snapshot is not proof of an ABI cache hit;
+      # rebuilt packages must remain available to reruns of this ref.
+      - name: Save completed vcpkg dependencies
+        if: (steps.vcpkg-cache.outputs.cache-hit != 'true' && hashFiles('.cache/vcpkg-bincache/**/*.zip') != '') && steps.resume.outputs.restored != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            .cache/vcpkg-downloads
+            .cache/vcpkg-bincache
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
+
       - name: Configure (Ninja, Release, no-gRPC)
+        if: steps.resume.outputs.restored != 'true'
         env:
           VCPKG_ROOT: ${{ github.workspace }}/vcpkg
         shell: pwsh
@@ -422,17 +607,20 @@ jobs:
             "-DEDR_WINDOWS_TARGET_ARCH=$env:EDR_RELEASE_ARCH" `
             "-DVCPKG_MANIFEST_FEATURES=yara" `
             "-DEDR_AGENT_VERSION_STRING=$env:EDR_AGENT_VERSION" `
-            -DEDR_WITH_GRPC=OFF `
+            "-DEDR_PCRE2_PRODUCER_TARGET=windows/$env:EDR_RELEASE_ARCH" `
+            "-DEDR_PCRE2_VCPKG_ROOT=$env:VCPKG_ROOT" `
             -DEDR_WITH_INGEST_HTTPS_OPENSSL=ON `
             -DEDR_WITH_P0_RULES_OPENSSL=ON `
             -DEDR_REQUIRE_SQLITE=ON `
             -DEDR_WITH_YARA=ON `
             -DEDR_REQUIRE_YARA=ON `
             -DEDR_ENABLE_IPO=ON `
+            "-DEDR_P0_TEST_CONFIG_DIR=$env:EDR_BACKEND_CONFIG_DIR" `
             -DEDR_BUILD_TESTS=ON
           if (-not $?) { throw "cmake configure failed" }
 
       - name: Verify YARA compile definition generated
+        if: steps.resume.outputs.restored != 'true'
         shell: pwsh
         run: |
           $generated = @("build\build.ninja", "build\CMakeFiles\edr_agent.dir\flags.make") | Where-Object { Test-Path -LiteralPath $_ }
@@ -443,29 +631,37 @@ jobs:
           }
           if (-not $hasYara) { throw "Generated build files do not contain EDR_HAVE_YARA=1" }
 
+      - name: Verify release gate build dependencies
+        if: steps.resume.outputs.restored != 'true'
+        env:
+          # Keep the selected AMD64/ARM64 prefix available to nested CMake probes.
+          CMAKE_PREFIX_PATH: ${{ env.VCPKG_INSTALLED_ROOT }}
+        shell: pwsh
+        run: |
+          python tests/test_windows_release_gate.py --parallel 2
+          if ($LASTEXITCODE -ne 0) { throw "Windows release gate dependency regression failed" }
+          python tests/test_pcre2_cmake_gate.py PCRE2CMakeGateTests.test_static_matcher_header_wins_over_shared_dependency_prefix -v
+          if ($LASTEXITCODE -ne 0) { throw "Windows PCRE2 header isolation regression failed" }
+
       - name: Build (Ninja)
+        if: steps.resume.outputs.restored != 'true'
         shell: pwsh
         run: |
           $releaseTargets = @(
             'edr_agent',
-            'test_command_contract',
-            'test_agent_update_contract',
-            'test_agent_update_assets',
-            'test_windows_headless_runtime_contract',
-            'test_pmfe_pe_arch'
+            'forensic_collector',
+            'fd_installer_worker',
+            'fd_headless_uninstaller',
+            'windows_release_gate_tests'
           )
-          cmake --build build --target $releaseTargets --parallel $env:NUMBER_OF_PROCESSORS --verbose
+          # Report independent build failures together; Ninja still exits nonzero.
+          cmake --build build --config Release --target $releaseTargets --parallel $env:NUMBER_OF_PROCESSORS --verbose -- -k 0
           if ($LASTEXITCODE -ne 0) {
-            throw "Windows release product or gate-test build failed with exit code $LASTEXITCODE"
-          }
-          foreach ($nativeTarget in @('fd_installer_worker', 'fd_headless_uninstaller')) {
-            cmake --build build --target $nativeTarget --parallel $env:NUMBER_OF_PROCESSORS --verbose
-            if ($LASTEXITCODE -ne 0) {
-              throw "Windows release native target $nativeTarget failed with exit code $LASTEXITCODE"
-            }
+            throw "Windows release product, installer or gate-test build failed with exit code $LASTEXITCODE"
           }
 
       - name: Verify native uninstall attestation capabilities
+        if: steps.resume.outputs.restored != 'true'
         shell: pwsh
         run: |
           $outDir = @("build\Release", "build") | Where-Object {
@@ -486,15 +682,17 @@ jobs:
           $uninstaller = & $probeRunner `
             -ExecutablePath $uninstallerExe `
             -ProbePath $uninstallerProbe `
-            -ComponentName "headless uninstaller"
-          if ($worker.uninstall_attestation -ne "v2" -or $worker.token_handoff -ne $true) {
-            throw "installer worker does not implement uninstall attestation v2 token handoff"
+            -ComponentName "headless uninstaller" `
+            -RequireSelfContainedMsvcRuntime
+          if ($worker.uninstall_attestation -ne "v3" -or $worker.native_in_memory_token_handoff -ne $true) {
+            throw "installer worker does not implement native in-memory uninstall attestation v3 handoff"
           }
-          if ($uninstaller.uninstall_attestation -ne "v2" -or $uninstaller.powershell_token_handoff -ne $true) {
-            throw "headless uninstaller does not implement uninstall attestation v2 PowerShell handoff"
+          if ($uninstaller.uninstall_attestation -ne "v3" -or $uninstaller.native_in_memory_token_handoff -ne $true) {
+            throw "headless uninstaller does not implement native in-memory uninstall attestation v3 handoff"
           }
 
       - name: Verify HTTPS REST and SQLite compiled in
+        if: steps.resume.outputs.restored != 'true'
         shell: pwsh
         run: |
           $exe = @("build\FDSensor.exe", "build\Release\FDSensor.exe") | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
@@ -517,6 +715,7 @@ jobs:
           }
 
       - name: Authenticode sign release executables
+        if: steps.resume.outputs.restored != 'true'
         shell: pwsh
         run: |
           if ($env:WINDOWS_RELEASE_SIGNED -ne 'true') {
@@ -538,6 +737,7 @@ jobs:
           }
 
       - name: Stage vcpkg + MSVC runtime DLLs
+        if: steps.resume.outputs.restored != 'true'
         shell: pwsh
         run: |
           ./scripts/stage_vcpkg_runtime_dlls_build_release.ps1
@@ -556,30 +756,29 @@ jobs:
           }
 
       - name: Test
+        if: steps.resume.outputs.restored != 'true'
         shell: pwsh
         run: |
-          $listed = & ctest --test-dir build -N
-          if ($LASTEXITCODE -ne 0 -or (($listed -join "`n") -match 'Total Tests:\s*0')) {
-            throw "Release test configuration has no discoverable tests"
-          }
-          $required = @(
-            'agent_update_command_contract',
-            'agent_update_packaging_contract',
-            'windows_headless_runtime_contract',
-            'command_registry_and_payload_contract',
-            'pmfe_pe_architectures'
-          )
-          $listedText = $listed -join "`n"
-          foreach ($name in $required) {
-            if ($listedText -notmatch [regex]::Escape($name)) {
-              throw "Required release test was not configured: $name"
-            }
-          }
-          & ctest --test-dir build --output-on-failure --tests-regex '^(agent_update_command_contract|agent_update_packaging_contract|windows_headless_runtime_contract|command_registry_and_payload_contract|pmfe_pe_architectures)$'
-          if ($LASTEXITCODE -ne 0) { throw "Release tests failed on native $env:EDR_RELEASE_ARCH runner" }
+          $opensslTools = Join-Path $env:VCPKG_INSTALLED_ROOT 'tools\openssl'
+          if (-not (Test-Path -LiteralPath (Join-Path $opensslTools 'openssl.exe') -PathType Leaf)) { throw 'Pinned vcpkg OpenSSL executable is required for isolated TLS gate fixtures' }
+          $env:PATH = "$opensslTools;$env:PATH"
+          $telemetryArgs = @{ BuildDir = 'build'; Configuration = 'Release' }
+          $telemetryArgs.OpenSslBin = $opensslTools
+          $telemetryArgs.IncludeReleaseGate = $true
+          & .\tests\run_telemetry_windows_native.ps1 @telemetryArgs
+          if ($LASTEXITCODE -ne 0) { throw 'Native telemetry release gate failed' }
+
+      - name: Save native Windows rule validation evidence
+        if: (always()) && steps.resume.outputs.restored != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-rule-validation-${{ matrix.arch }}
+          path: build/windows-rule-audit-result.json
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: "[Timing] Build summary"
-        if: always()
+        if: (always()) && steps.resume.outputs.restored != 'true'
         shell: pwsh
         run: |
           if ($env:BUILD_TIMING_START) {
@@ -588,7 +787,7 @@ jobs:
             Write-Host "========================================"
             Write-Host "Total elapsed build time: $($elapsed.TotalMinutes.ToString('F1')) minutes ($($elapsed.TotalSeconds)s)"
             Write-Host "vcpkg source : $env:VCPKG_SOURCE"
-            $installed_marker = Join-Path $env:VCPKG_INSTALLED_ROOT "installed\vcpkg\status"
+            $installed_marker = Join-Path $env:GITHUB_WORKSPACE "vcpkg_installed\vcpkg\status"
             if (Test-Path $installed_marker) {
               $size = [math]::Round(((Get-ChildItem -Path "vcpkg_installed" -Recurse -File | Measure-Object -Property Length -Sum).Sum / 1MB), 1)
               Write-Host "vcpkg installed size: ${size} MB"
@@ -597,6 +796,7 @@ jobs:
           }
 
       - name: Package (setup exe + runtime zip)
+        if: steps.resume.outputs.restored != 'true'
         shell: pwsh
         run: |
           $zip = "edr-agent-$env:EDR_AGENT_RELEASE_TAG-windows-$env:EDR_RELEASE_ARCH-exe.zip"
@@ -611,6 +811,15 @@ jobs:
             }
           }
           if (-not $outDir -or -not $agentExe) { throw "missing FDSensor.exe under build\Release or build" }
+          $builtinCollectorSource = Join-Path $outDir "forensic_collector_builtin.exe"
+          if (-not (Test-Path -LiteralPath $builtinCollectorSource -PathType Leaf)) {
+            throw "forensic_collector CMake target did not produce $builtinCollectorSource"
+          }
+          $collectorPackageDir = Join-Path $outDir "collector"
+          New-Item -ItemType Directory -Path $collectorPackageDir -Force | Out-Null
+          $builtinCollectorPackagePath = Join-Path $collectorPackageDir "forensic_collector_builtin.exe"
+          Copy-Item -LiteralPath $builtinCollectorSource -Destination $builtinCollectorPackagePath -Force
+          & .\scripts\Assert-WindowsPeArchitecture.ps1 -Path $builtinCollectorPackagePath -Architecture $env:EDR_RELEASE_ARCH
           $workerExe = Join-Path $outDir "FDSecurityInstallerWorker.exe"
           if (-not (Test-Path -LiteralPath $workerExe)) {
             $foundWorker = Get-ChildItem -Path build -Recurse -Filter "FDSecurityInstallerWorker.exe" -File -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName -First 1
@@ -623,6 +832,59 @@ jobs:
           [System.IO.File]::WriteAllText((Join-Path $env:GITHUB_WORKSPACE "VERSION"), $env:EDR_AGENT_VERSION)
           [System.IO.File]::WriteAllText((Join-Path $outDir "VERSION"), $env:EDR_AGENT_VERSION)
           $packageCapabilitiesPath = Join-Path $env:GITHUB_WORKSPACE "package-capabilities.json"
+          $cmakeCache = Join-Path $env:GITHUB_WORKSPACE 'build\CMakeCache.txt'
+          if (-not (Test-Path -LiteralPath $cmakeCache)) {
+            throw 'release package has no CMake matcher audit cache'
+          }
+          function Get-CMakeInternal([string]$name) {
+            $prefix = "$name`:INTERNAL="
+            $matches = @(
+              Get-Content -LiteralPath $cmakeCache |
+                Where-Object { $_.StartsWith($prefix, [System.StringComparison]::Ordinal) }
+            )
+            if ($matches.Count -ne 1) {
+              throw "CMake cache must contain exactly one internal $name binding"
+            }
+            return $matches[0].Substring($prefix.Length)
+          }
+          $pcre2Contract = Get-CMakeInternal 'EDR_PCRE2_MATCHER_CONTRACT_AUDIT_PATH'
+          $pcre2Prefix = Get-CMakeInternal 'EDR_PCRE2_STATIC_PREFIX_AUDIT_PATH'
+          $pcre2ProducerRoot = Get-CMakeInternal 'EDR_PCRE2_PRODUCER_ROOT_AUDIT_PATH'
+          $pcre2BoundSha256 = Get-CMakeInternal 'EDR_PCRE2_MATCHER_CONTRACT_SHA256'
+          $targetPrefix = 'EDR_PCRE2_PRODUCER_TARGET:STRING='
+          $targetMatches = @(
+            Get-Content -LiteralPath $cmakeCache |
+              Where-Object { $_.StartsWith($targetPrefix, [System.StringComparison]::Ordinal) }
+          )
+          $pcre2Target = "windows/$env:EDR_RELEASE_ARCH"
+          if ($targetMatches.Count -ne 1 -or $targetMatches[0] -ne "$targetPrefix$pcre2Target") {
+            throw 'CMake cache does not bind the expected Windows PCRE2 producer target'
+          }
+          $buildRoot = (Resolve-Path -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'build')).Path
+          $expectedProducerRoot = Join-Path $buildRoot 'edr-pcre2-producer'
+          $resolvedProducerRoot = (Resolve-Path -LiteralPath $pcre2ProducerRoot).Path
+          if (-not [string]::Equals($resolvedProducerRoot, $expectedProducerRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw 'CMake matcher producer audit root is not the build-owned root'
+          }
+          $producerRootPrefix = $resolvedProducerRoot.TrimEnd([char[]]@('\', '/')) + [IO.Path]::DirectorySeparatorChar
+          foreach ($candidate in @($pcre2Contract, $pcre2Prefix)) {
+            $resolvedCandidate = (Resolve-Path -LiteralPath $candidate).Path
+            if (-not $resolvedCandidate.StartsWith($producerRootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+              throw 'CMake matcher audit artifact escapes the build-owned producer root'
+            }
+          }
+          python .\scripts\produce_pcre2_matcher_contract.py `
+            --verify-contract $pcre2Contract `
+            --prefix $pcre2Prefix `
+            --target $pcre2Target `
+            --vcpkg-root $env:VCPKG_ROOT
+          if ($LASTEXITCODE -ne 0) { throw 'release package PCRE2 matcher contract re-verification failed' }
+          $pcre2ContractSha256 = (Get-FileHash -LiteralPath $pcre2Contract -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($pcre2ContractSha256 -ne $pcre2BoundSha256) {
+            throw 'CMake cache does not bind this exact verified PCRE2 matcher contract'
+          }
+          $pcre2ContractPackagePath = Join-Path $outDir 'p0_matcher_contract.json'
+          Copy-Item -LiteralPath $pcre2Contract -Destination $pcre2ContractPackagePath -Force
           $signatureStatus = if ($env:WINDOWS_RELEASE_SIGNED -eq 'true') { 'signed' } else { 'unsigned' }
           & ".\scripts\write_windows_package_capabilities.ps1" `
             -OutputPath $packageCapabilitiesPath `
@@ -641,17 +903,18 @@ jobs:
           }
           if (-not (Test-Path -LiteralPath $uninstallerExe)) { throw "headless uninstall.exe not found after build" }
           $null = $items.Add($uninstallerExe)
-          $uninstallScript = Join-Path $outDir "uninstall.ps1"
-          Copy-Item -LiteralPath "scripts\edr_agent_uninstall.ps1" -Destination $uninstallScript -Force
-          $null = $items.Add($uninstallScript)
           $nativeIntegrityPath = Join-Path $outDir "native-package-integrity.json"
           $nativeIntegrityFiles = New-Object System.Collections.Generic.List[object]
-          foreach ($componentPath in @($workerExe, $uninstallerExe, $uninstallScript)) {
+          foreach ($componentPath in @($workerExe, $uninstallerExe)) {
             $null = $nativeIntegrityFiles.Add([ordered]@{
               name = [System.IO.Path]::GetFileName($componentPath)
               sha256 = (Get-FileHash -LiteralPath $componentPath -Algorithm SHA256).Hash.ToLowerInvariant()
             })
           }
+          $null = $nativeIntegrityFiles.Add([ordered]@{
+            name = "collector/forensic_collector_builtin.exe"
+            sha256 = (Get-FileHash -LiteralPath $builtinCollectorPackagePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          })
           Get-ChildItem -LiteralPath $outDir -Filter "*.dll" -File -ErrorAction SilentlyContinue |
             Sort-Object Name | ForEach-Object {
               $null = $nativeIntegrityFiles.Add([ordered]@{
@@ -663,7 +926,7 @@ jobs:
           # List[object] is expanded with @($list) inside an ordered hashtable.
           # Materialize the generic collection before constructing the manifest.
           [object[]]$nativeIntegrityFileArray = $nativeIntegrityFiles.ToArray()
-          if ($nativeIntegrityFileArray.Count -lt 3) {
+          if ($nativeIntegrityFileArray.Count -lt 2) {
             throw "native Runtime integrity manifest is incomplete: expected lifecycle components"
           }
           $nativeIntegrityManifest = [ordered]@{
@@ -673,12 +936,15 @@ jobs:
           $nativeIntegrityManifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $nativeIntegrityPath -Encoding UTF8
 
           $null = $items.Add($nativeIntegrityPath)
+          $null = $items.Add($collectorPackageDir)
+          $null = $items.Add($pcre2ContractPackagePath)
           $null = $items.Add((Join-Path $env:GITHUB_WORKSPACE "VERSION"))
           $null = $items.Add($packageCapabilitiesPath)
           Get-ChildItem $outDir -Filter "*.dll" -File -ErrorAction SilentlyContinue | ForEach-Object { $null = $items.Add($_.FullName) }
           $runtimePeFiles = @(Get-ChildItem -LiteralPath $outDir -File -ErrorAction Stop | Where-Object {
               $_.Extension -ieq '.exe' -or $_.Extension -ieq '.dll'
             })
+          $runtimePeFiles += Get-Item -LiteralPath $builtinCollectorPackagePath
           if ($runtimePeFiles.Count -lt 1) { throw "Runtime PE closure is empty: $outDir" }
           foreach ($runtimePeFile in $runtimePeFiles) {
             & .\scripts\Assert-WindowsPeArchitecture.ps1 -Path $runtimePeFile.FullName -Architecture $env:EDR_RELEASE_ARCH
@@ -693,19 +959,15 @@ jobs:
           }
           foreach ($p in @(
             "scripts\edr_agent_install.ps1",
+            "install\windows-inno\edr_windows_autorun.ps1",
             "scripts\edr_agent_preflight.ps1",
             "scripts\edr_agent_inplace_update.ps1",
             "scripts\edr_agent_zip_deploy.ps1",
             "scripts\windows_service_install.ps1",
             "scripts\windows_isolate_host.ps1",
-            "config\agent_windows_production.example.toml",
-            "config\p0_rule_bundle_ir_v1.json.enc",
-            "config\sensor_interest_manifest.json"
+            "config\agent_windows_production.example.toml"
           )) {
             if (Test-Path $p) { $null = $items.Add($p) }
-          }
-          if (-not (Test-Path "config\p0_rule_bundle_ir_v1.json.enc")) {
-            throw "missing encrypted P0 rule bundle: config\p0_rule_bundle_ir_v1.json.enc"
           }
           $forensicRulesDir = "rules\forensic"
           $requiredForensicRules = @(
@@ -731,7 +993,8 @@ jobs:
             -BinDir (Resolve-Path $outDir).Path `
             -AppVersion $env:EDR_AGENT_VERSION `
             -TargetArch $env:EDR_RELEASE_ARCH `
-            -SignatureStatus $signatureStatus
+            -SignatureStatus $signatureStatus `
+            -SkipForensicCollectorBuild
           if ($LASTEXITCODE -ne 0) { throw "Inno setup build failed" }
           $setupSrc = Join-Path $innoOut "FDSecuritySetup-bundled.exe"
           if (-not (Test-Path -LiteralPath $setupSrc)) {
@@ -754,24 +1017,59 @@ jobs:
             Write-Host "::warning::Bundled setup is intentionally unsigned for this release."
           }
           $null = $items.Add($setupDest)
-          $releasePackageDir = Join-Path $env:GITHUB_WORKSPACE "build\Release"
-          New-Item -ItemType Directory -Path $releasePackageDir -Force | Out-Null
-          $releaseSetup = Join-Path $releasePackageDir "FDSecuritySetup.exe"
-          Copy-Item -LiteralPath $setupDest -Destination $releaseSetup -Force
-          Copy-Item -LiteralPath ($setupDest + ".arch") -Destination ($releaseSetup + ".arch") -Force
 
-          $setupUiZip = Join-Path $env:GITHUB_WORKSPACE "edr_agent_setup_ui.zip"
-          if ($env:WINDOWS_RELEASE_SIGNED -eq 'true') {
-            $env:EDR_WINDOWS_SIGNING_CERT_BASE64 = $env:WINDOWS_SIGNING_PFX_BASE64
-            $env:EDR_WINDOWS_SIGNING_CERT_PASSWORD = $env:WINDOWS_SIGNING_PFX_PASSWORD
-          }
           $agentBinarySha256 = (Get-FileHash -LiteralPath (Join-Path $outDir "FDSensor.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
           $runtimeIdentitySha256 = (Get-FileHash -LiteralPath $nativeIntegrityPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          & ".\install\windows-setup-ui\Build-SetupUi.ps1" -SetupExe $setupDest -AppVersion $env:EDR_AGENT_VERSION -AgentBinarySha256 $agentBinarySha256 -RuntimeIdentitySha256 $runtimeIdentitySha256 -RuntimeIdentifier $env:EDR_RUNTIME_IDENTIFIER -SetupTargetArch $env:EDR_RELEASE_ARCH -OutputZip $setupUiZip
-          if ($LASTEXITCODE -ne 0) { throw "Setup UI build failed" }
-          if (-not (Test-Path -LiteralPath $setupUiZip)) { throw "missing setup UI package: $setupUiZip" }
-          Copy-Item -LiteralPath $setupUiZip -Destination (Join-Path $releasePackageDir "FDSecuritySetupUI.zip") -Force
-          Write-Host "Setup UI package is uploaded as a separate release asset and is not nested into the runtime zip."
+          if ($env:EDR_RELEASE_PACKAGE_SCOPE -eq 'headless') {
+            $manifestDest = Join-Path $env:GITHUB_WORKSPACE 'full-installer-manifest.json'
+            & .\scripts\Write-HeadlessInstallerManifest.ps1 `
+              -SetupExe $setupDest `
+              -AppVersion $env:EDR_AGENT_VERSION `
+              -TargetArch $env:EDR_RELEASE_ARCH `
+              -AgentBinarySha256 $agentBinarySha256 `
+              -RuntimeIdentitySha256 $runtimeIdentitySha256 `
+              -PackageCapabilitiesPath $packageCapabilitiesPath `
+              -OutputPath $manifestDest
+            if (-not $?) { throw 'Headless full installer manifest generation failed' }
+            if (-not (Test-Path -LiteralPath $manifestDest -PathType Leaf)) { throw 'missing Headless full installer manifest' }
+            $null = $items.Add($manifestDest)
+          } else {
+            $releasePackageDir = Join-Path $env:GITHUB_WORKSPACE "build\Release"
+            New-Item -ItemType Directory -Path $releasePackageDir -Force | Out-Null
+            $releaseSetup = Join-Path $releasePackageDir "FDSecuritySetup.exe"
+            Copy-Item -LiteralPath $setupDest -Destination $releaseSetup -Force
+            Copy-Item -LiteralPath ($setupDest + ".arch") -Destination ($releaseSetup + ".arch") -Force
+            $setupUiZip = Join-Path $env:GITHUB_WORKSPACE "edr_agent_setup_ui.zip"
+            if ($env:WINDOWS_RELEASE_SIGNED -eq 'true') {
+              $env:EDR_WINDOWS_SIGNING_CERT_BASE64 = $env:WINDOWS_SIGNING_PFX_BASE64
+              $env:EDR_WINDOWS_SIGNING_CERT_PASSWORD = $env:WINDOWS_SIGNING_PFX_PASSWORD
+            }
+            & ".\install\windows-setup-ui\Build-SetupUi.ps1" -SetupExe $setupDest -AppVersion $env:EDR_AGENT_VERSION -AgentBinarySha256 $agentBinarySha256 -RuntimeIdentitySha256 $runtimeIdentitySha256 -RuntimeIdentifier $env:EDR_RUNTIME_IDENTIFIER -SetupTargetArch $env:EDR_RELEASE_ARCH -ExpectedSignatureStatus $signatureStatus -OutputZip $setupUiZip
+            if ($LASTEXITCODE -ne 0) { throw "Setup UI build failed" }
+            if (-not (Test-Path -LiteralPath $setupUiZip)) { throw "missing setup UI package: $setupUiZip" }
+            Copy-Item -LiteralPath $setupUiZip -Destination (Join-Path $releasePackageDir "FDSecuritySetupUI.zip") -Force
+            Write-Host "Setup UI package is uploaded as a separate release asset and is not nested into the runtime zip."
+
+            # Full bundles retain the existing shared installer manifest/CMS.
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $setupUiArchive = [System.IO.Compression.ZipFile]::OpenRead($setupUiZip)
+            try {
+              foreach ($extension in @('json', 'p7s')) {
+                $entry = $setupUiArchive.GetEntry("setup-ui-manifest.$extension")
+                if ($null -eq $entry) {
+                  if ($extension -eq 'json' -or $env:WINDOWS_RELEASE_SIGNED -eq 'true') {
+                    throw "missing full installer manifest component: $extension"
+                  }
+                  continue
+                }
+                $manifestDest = Join-Path $env:GITHUB_WORKSPACE "full-installer-manifest.$extension"
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $manifestDest, $true)
+                $null = $items.Add($manifestDest)
+              }
+            } finally {
+              $setupUiArchive.Dispose()
+            }
+          }
 
           Compress-Archive -Path $items.ToArray() -DestinationPath $zip -Force
           if (-not (Test-Path -LiteralPath $zip)) { throw "package was not created: $zip" }
@@ -779,14 +1077,70 @@ jobs:
           $zipObj = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip))
           try {
             $entries = $zipObj.Entries.FullName
-            if ($entries -match '(^|/|\\)p0_rule_bundle_ir_v1\.json$') {
-              throw "plaintext P0 rule bundle must not be packaged"
+            $normalizedEntries = @($entries | ForEach-Object { $_.Replace('\', '/') })
+            if ($env:EDR_RELEASE_PACKAGE_SCOPE -eq 'headless' -and
+                $normalizedEntries -match '(?i)(^|/)(FDSecuritySetupUI\.exe|(?:edr_agent_setup_ui|FDSecuritySetupUI)\.zip|setup-ui-manifest\.(?:json|p7s))$') {
+              throw 'Headless runtime package contains a Setup UI component'
             }
-            if ($entries -match '(^|/|\\)p0_rule_bundle_manifest\.json$') {
-              throw "plaintext P0 rule manifest must not be packaged"
+            if ($normalizedEntries -match '(^|/)p0_rule_[^/]*$' -or
+                $normalizedEntries -match '(^|/)sensor_interest_manifest\.json$' -or
+                $normalizedEntries -match '(^|/)agent_preprocess_rules_v1[^/]*$') {
+              throw "platform-owned rule data must not be packaged"
             }
-            if (-not ($entries -match '(^|/|\\)p0_rule_bundle_ir_v1\.json\.enc$')) {
-              throw "encrypted P0 rule bundle missing from package"
+            $builtinCollectorEntries = @($zipObj.Entries | Where-Object {
+              $_.FullName.Replace('\', '/') -ceq 'collector/forensic_collector_builtin.exe'
+            })
+            if ($builtinCollectorEntries.Count -ne 1) {
+              throw "package must contain exactly one collector/forensic_collector_builtin.exe; found $($builtinCollectorEntries.Count)"
+            }
+            $nativeIntegrityEntries = @($zipObj.Entries | Where-Object {
+              $_.FullName.Replace('\', '/') -eq 'native-package-integrity.json'
+            })
+            if ($nativeIntegrityEntries.Count -ne 1) {
+              throw "package root must contain exactly one native-package-integrity.json; found $($nativeIntegrityEntries.Count)"
+            }
+            $nativeIntegrityReader = New-Object System.IO.StreamReader($nativeIntegrityEntries[0].Open())
+            try {
+              $packagedNativeIntegrity = $nativeIntegrityReader.ReadToEnd() | ConvertFrom-Json
+            } finally {
+              $nativeIntegrityReader.Dispose()
+            }
+            $builtinCollectorIdentity = @($packagedNativeIntegrity.files | Where-Object {
+              $_.name -ceq 'collector/forensic_collector_builtin.exe'
+            })
+            if ($packagedNativeIntegrity.schema -ne 'edr.windows.native-package-integrity.v1' -or
+                $builtinCollectorIdentity.Count -ne 1) {
+              throw "native package integrity must bind collector/forensic_collector_builtin.exe exactly once"
+            }
+            $builtinCollectorStream = $builtinCollectorEntries[0].Open()
+            $builtinCollectorHasher = [System.Security.Cryptography.SHA256]::Create()
+            try {
+              $packagedBuiltinCollectorSha256 = -join ($builtinCollectorHasher.ComputeHash($builtinCollectorStream) | ForEach-Object { $_.ToString('x2') })
+            } finally {
+              $builtinCollectorHasher.Dispose()
+              $builtinCollectorStream.Dispose()
+            }
+            if ($packagedBuiltinCollectorSha256 -cne ([string]$builtinCollectorIdentity[0].sha256).ToLowerInvariant()) {
+              throw "packaged forensic builtin hash does not match native-package-integrity.json"
+            }
+            $pcre2ContractEntries = @($zipObj.Entries | Where-Object { $_.FullName.Replace('\', '/') -eq 'p0_matcher_contract.json' })
+            if ($pcre2ContractEntries.Count -ne 1) {
+              throw "package root must contain exactly one verified p0_matcher_contract.json; found $($pcre2ContractEntries.Count)"
+            }
+            $pcre2ContractStream = $pcre2ContractEntries[0].Open()
+            $pcre2ContractHasher = [System.Security.Cryptography.SHA256]::Create()
+            try {
+              $packagedPcre2ContractSha256 = -join ($pcre2ContractHasher.ComputeHash($pcre2ContractStream) | ForEach-Object { $_.ToString('x2') })
+            }
+            finally {
+              $pcre2ContractHasher.Dispose()
+              $pcre2ContractStream.Dispose()
+            }
+            if ($packagedPcre2ContractSha256 -ne $pcre2ContractSha256) {
+              throw "packaged PCRE2 matcher contract hash does not match the CMake-bound producer contract"
+            }
+            if ($entries -match '(?i)(^|/|\\)(lib)?pcre2-8\.dll$') {
+              throw "static PCRE2 release must not package a dynamic pcre2-8 DLL"
             }
             $forensicEntries = @($entries | Where-Object { $_ -match '(?i)^rules[/\\]forensic[/\\][^/\\]+\.yar(a)?$' })
             if ($forensicEntries.Count -lt 1) {
@@ -815,6 +1169,12 @@ jobs:
             if ($packagedVersion -ne $env:EDR_AGENT_VERSION) {
               throw "VERSION mismatch in package: expected '$env:EDR_AGENT_VERSION', got '$packagedVersion'"
             }
+            foreach ($requiredRootScript in @('edr_agent_install.ps1', 'edr_windows_autorun.ps1')) {
+              $rootScriptEntries = @($zipObj.Entries | Where-Object { $_.FullName.Replace('\', '/') -eq $requiredRootScript })
+              if ($rootScriptEntries.Count -ne 1) {
+                throw "package root must contain exactly one $requiredRootScript; found $($rootScriptEntries.Count)"
+              }
+            }
             $capabilityEntries = @($zipObj.Entries | Where-Object { $_.FullName.Replace('\', '/') -eq 'package-capabilities.json' })
             if ($capabilityEntries.Count -ne 1) {
               throw "package root must contain exactly one package-capabilities.json; found $($capabilityEntries.Count)"
@@ -826,13 +1186,19 @@ jobs:
               $capabilityReader.Dispose()
             }
             $expectedNetworkPacketCapture = ($env:EDR_RELEASE_ARCH -eq 'amd64')
+            $expectedVelociraptorMode = if ($env:EDR_RELEASE_ARCH -eq 'arm64') { 'windows_x64_emulation' } else { 'native' }
             if ($packagedCapabilities.schema -ne 'edr.windows.package-capabilities.v1' -or
                 $packagedCapabilities.target_arch -ne $env:EDR_RELEASE_ARCH -or
                 $packagedCapabilities.arm64_emulation_supported -ne $false -or
                 $packagedCapabilities.arm64_emulation_network_packet_capture -ne $false -or
                 $packagedCapabilities.network_packet_capture -ne $expectedNetworkPacketCapture -or
                 $packagedCapabilities.windows_firewall_isolation -ne $true -or
-                $packagedCapabilities.signature_status -ne $signatureStatus) {
+                $packagedCapabilities.signature_status -ne $signatureStatus -or
+                $packagedCapabilities.components.velociraptor.delivery -ne 'platform_autofetch' -or
+                $packagedCapabilities.components.velociraptor.binary_arch -ne 'amd64' -or
+                $packagedCapabilities.components.velociraptor.execution_mode -ne $expectedVelociraptorMode -or
+                $packagedCapabilities.components.velociraptor.optional -ne $true -or
+                $packagedCapabilities.components.velociraptor.network_packet_capture -ne $false) {
               throw "package-capabilities.json does not match the native release contract"
             }
 
@@ -854,6 +1220,7 @@ jobs:
             }
             $requiredEntries = @(
               'edr_agent_install\.ps1',
+              'edr_windows_autorun\.ps1',
               'edr_agent_preflight\.ps1',
               'edr_agent_inplace_update\.ps1',
               'edr_agent_zip_deploy\.ps1',
@@ -861,10 +1228,11 @@ jobs:
               'windows_isolate_host\.ps1',
               'FDSecurityInstallerWorker\.exe',
               'uninstall\.exe',
-              'uninstall\.ps1',
+              'collector[/\\]forensic_collector_builtin\.exe',
               'native-package-integrity\.json',
-              'agent_windows_production\.example\.toml',
-              'sensor_interest_manifest\.json'
+              'full-installer-manifest\.json',
+              'p0_matcher_contract\.json',
+              'agent_windows_production\.example\.toml'
             )
             if ($env:EDR_INCLUDE_WINDIVERT -eq 'true') {
               $requiredEntries += @('WinDivert\.dll', 'WinDivert64\.sys', 'WinDivert-LICENSE\.txt')
@@ -882,6 +1250,7 @@ jobs:
           }
 
       - name: Prove explicit binary-hot compatibility
+        if: steps.resume.outputs.restored != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
@@ -906,25 +1275,28 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'binary_hot runtime component identity proof failed' }
 
       - name: Prepare release assets
+        if: steps.resume.outputs.restored != 'true'
         shell: pwsh
         run: |
           $ref = $env:EDR_AGENT_RELEASE_TAG
           $src = "edr-agent-$ref-windows-$env:EDR_RELEASE_ARCH-exe.zip"
           if (-not (Test-Path -LiteralPath $src)) { throw "missing $src" }
           if (-not (Test-Path -LiteralPath "edr_agent_setup.exe")) { throw "missing edr_agent_setup.exe" }
-          if (-not (Test-Path -LiteralPath "edr_agent_setup_ui.zip")) { throw "missing edr_agent_setup_ui.zip" }
 
           $dist = Join-Path $env:GITHUB_WORKSPACE "dist"
           New-Item -ItemType Directory -Path $dist -Force | Out-Null
           $runtimeAsset = Join-Path $dist "edr-agent-$ref-windows-$env:EDR_RELEASE_ARCH-exe.zip"
 
-          $setupAsset = Join-Path $dist "edr-agent-$ref-windows-$env:EDR_RELEASE_ARCH-setup.exe"
-          $setupUiAsset = Join-Path $dist "edr-agent-$ref-windows-$env:EDR_RELEASE_ARCH-setup-ui.zip"
           $agentAsset = Join-Path $dist "edr-agent-$ref-windows-$env:EDR_RELEASE_ARCH-FDSensor.exe"
           Copy-Item -LiteralPath $src -Destination $runtimeAsset -Force
 
-          Copy-Item -LiteralPath "edr_agent_setup.exe" -Destination $setupAsset -Force
-          Copy-Item -LiteralPath "edr_agent_setup_ui.zip" -Destination $setupUiAsset -Force
+          if ($env:EDR_RELEASE_PACKAGE_SCOPE -eq 'full') {
+            if (-not (Test-Path -LiteralPath "edr_agent_setup_ui.zip")) { throw "missing edr_agent_setup_ui.zip" }
+            $setupAsset = Join-Path $dist "edr-agent-$ref-windows-$env:EDR_RELEASE_ARCH-setup.exe"
+            $setupUiAsset = Join-Path $dist "edr-agent-$ref-windows-$env:EDR_RELEASE_ARCH-setup-ui.zip"
+            Copy-Item -LiteralPath "edr_agent_setup.exe" -Destination $setupAsset -Force
+            Copy-Item -LiteralPath "edr_agent_setup_ui.zip" -Destination $setupUiAsset -Force
+          }
           $agentBinary = @("build\Release\FDSensor.exe", "build\FDSensor.exe") | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
           if (-not $agentBinary) { throw "FDSensor.exe not found for raw update asset" }
           if ($env:WINDOWS_RELEASE_SIGNED -eq 'true') {
@@ -939,15 +1311,20 @@ jobs:
           $zipObj = [System.IO.Compression.ZipFile]::OpenRead($runtimeAsset)
           try {
             $entries = @($zipObj.Entries.FullName | ForEach-Object { $_.Replace('\', '/') })
-            if ($entries -match '(^|/)(p0_rule_bundle_ir_v1\.json|p0_rule_bundle_manifest\.json)$') {
-              throw "plaintext P0 rules must not be published"
-            }
-            if (-not ($entries -match '(^|/)p0_rule_bundle_ir_v1\.json\.enc$')) {
-              throw "encrypted P0 rule bundle missing from release asset"
+            if ($entries -match '(^|/)p0_rule_[^/]*$' -or
+                $entries -match '(^|/)sensor_interest_manifest\.json$' -or
+                $entries -match '(^|/)agent_preprocess_rules_v1[^/]*$') {
+              throw "platform-owned rule data must not be packaged"
             }
             $rootVersionEntries = @($entries | Where-Object { $_ -eq 'VERSION' })
             if ($rootVersionEntries.Count -ne 1) {
               throw "release asset root must contain exactly one VERSION file; found $($rootVersionEntries.Count)"
+            }
+            foreach ($requiredRootScript in @('edr_agent_install.ps1', 'edr_windows_autorun.ps1')) {
+              $rootScriptEntries = @($entries | Where-Object { $_ -eq $requiredRootScript })
+              if ($rootScriptEntries.Count -ne 1) {
+                throw "release asset root must contain exactly one $requiredRootScript; found $($rootScriptEntries.Count)"
+              }
             }
             $runtimeIdentityEntries = @($zipObj.Entries | Where-Object { $_.FullName.Replace('\', '/') -eq 'native-package-integrity.json' })
             if ($runtimeIdentityEntries.Count -ne 1) {
@@ -978,7 +1355,10 @@ jobs:
               reason = 'temporary_no_code_signing_certificate'
             }
           }
+          $provenance = python scripts/windows_release_checkpoint.py source
+          if ($LASTEXITCODE -ne 0) { throw 'Release source identity is invalid' }
           $manifest = [ordered]@{
+            build_provenance = ($provenance | ConvertFrom-Json)
             schema_version = 1
             version = $env:EDR_AGENT_VERSION
             signature = $signatureMetadata
@@ -1044,51 +1424,143 @@ jobs:
           }
           Get-ChildItem -LiteralPath $dist | Select-Object Name,Length
 
+      - name: Seal verified package checkpoint
+        if: steps.resume.outputs.restored != 'true'
+        shell: pwsh
+        run: |
+          if ($env:WINDOWS_RELEASE_MODE -eq 'usb') {
+            python scripts/windows_release_checkpoint.py seal-input --arch $env:EDR_RELEASE_ARCH
+          } else {
+            python scripts/windows_release_checkpoint.py seal --arch $env:EDR_RELEASE_ARCH
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot checkpoint invalid release assets' }
+      - name: Retain verified package for upload retry
+        if: steps.resume.outputs.restored != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ env.WINDOWS_RELEASE_MODE == 'usb' && 'input' || 'checkpoint' }}-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
       - name: Upload ${{ matrix.arch }} release bundle
+        if: env.WINDOWS_RELEASE_MODE != 'usb'
         env:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          $assets = @(Get-ChildItem -LiteralPath dist -File)
-          if ($assets.Count -lt 5) { throw "incomplete $env:EDR_RELEASE_ARCH release bundle" }
-          gh release upload $env:EDR_AGENT_RELEASE_TAG --repo $env:GITHUB_REPOSITORY `
-            @($assets.FullName) --clobber
-          if ($LASTEXITCODE -ne 0) { throw "GitHub Release asset upload failed" }
+          python scripts/windows_release_checkpoint.py upload --arch $env:EDR_RELEASE_ARCH
+          if ($LASTEXITCODE -ne 0) { throw 'Release upload failed; rerun failed jobs to reuse the verified checkpoint' }
+
+  usb-finalize:
+    name: Finalize USB release (one private handoff)
+    needs: [prepare-release, windows-build]
+    env:
+      P0_TEST_INPUTS_REF: ${{ needs.prepare-release.outputs.p0_test_inputs_ref }}
+      P0_TEST_INPUTS_SHA256: ${{ needs.prepare-release.outputs.p0_test_inputs_sha256 }}
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        if: env.WINDOWS_RELEASE_MODE == 'usb'
+      - uses: actions/setup-python@v6
+        if: env.WINDOWS_RELEASE_MODE == 'usb'
+        with:
+          python-version: '3.12.10'
+      - uses: actions/download-artifact@v4
+        if: env.WINDOWS_RELEASE_MODE == 'usb'
+        with:
+          pattern: release-input-*
+          path: inputs
+      - name: Restore same-run signed final checkpoint
+        if: env.WINDOWS_RELEASE_MODE == 'usb'
+        id: final-resume
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          python scripts/windows_release_checkpoint.py restore-usb-final --directory finalized
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot safely resume signed release' }
+      - name: Dispatch one private finalization job and wait with a deadline
+        if: env.WINDOWS_RELEASE_MODE == 'usb' && steps.final-resume.outputs.restored != 'true'
+        id: signer
+        env:
+          GH_TOKEN: ${{ secrets.USB_SIGNING_TOKEN }}
+        shell: pwsh
+        run: |
+          $version=$env:EDR_AGENT_RELEASE_TAG.Substring(4)
+          python scripts/private_signing_bridge.py dispatch --run $env:GITHUB_RUN_ID --attempt $env:GITHUB_RUN_ATTEMPT --commit $env:GITHUB_SHA --version $version
+          if ($LASTEXITCODE -ne 0) { throw 'USB finalization failed; rerun failed jobs, not the native build' }
+      - uses: actions/download-artifact@v4
+        if: env.WINDOWS_RELEASE_MODE == 'usb' && steps.final-resume.outputs.restored != 'true'
+        with:
+          repository: qiuxinliang/edr-agent-signing
+          run-id: ${{ steps.signer.outputs.signing_run_id }}
+          github-token: ${{ secrets.USB_SIGNING_TOKEN }}
+          name: usb-finalized
+          path: finalized
+      - name: Independently verify signed payloads before uploading
+        if: env.WINDOWS_RELEASE_MODE == 'usb'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          USB_THUMBPRINT: ${{ vars.WINDOWS_USB_THUMBPRINT }}
+          USB_SUBJECT: ${{ vars.WINDOWS_USB_SIGNER_SUBJECT }}
+        shell: pwsh
+        run: |
+          foreach ($arch in @('amd64','arm64')) {
+            python scripts/windows_usb_bundle.py verify --input "inputs/release-input-$arch" --signed "finalized/$arch" --output "verify/$arch" --arch $arch --thumbprint $env:USB_THUMBPRINT --subject $env:USB_SUBJECT
+            if ($LASTEXITCODE -ne 0) { throw 'Final USB bundle contract failed' }
+            .\scripts\Verify-WindowsUsbSignatures.ps1 -Original "$PWD\verify\$arch\original" -Signed "$PWD\verify\$arch\signed" -Thumbprint $env:USB_THUMBPRINT
+            python scripts/windows_release_checkpoint.py seal --directory "finalized/$arch" --arch $arch
+            if ($LASTEXITCODE -ne 0) { throw 'Final USB checkpoint failed' }
+          }
+      - name: Retain final signed bundle before network upload
+        if: env.WINDOWS_RELEASE_MODE == 'usb' && steps.final-resume.outputs.restored != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: usb-verified-final
+          path: finalized/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+      - name: Upload verified USB bundles
+        if: env.WINDOWS_RELEASE_MODE == 'usb'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          foreach ($arch in @('amd64','arm64')) {
+            python scripts/windows_release_checkpoint.py upload --directory "finalized/$arch" --arch $arch
+            if ($LASTEXITCODE -ne 0) { throw 'Upload failed; preserve the signed final checkpoint' }
+          }
 
   publish-release:
     name: Publish combined Windows Release Bundle
     needs:
+      - prepare-release
       - windows-build
       - windows-lifecycle
+      - usb-finalize
+    env:
+      P0_TEST_INPUTS_REF: ${{ needs.prepare-release.outputs.p0_test_inputs_ref }}
+      P0_TEST_INPUTS_SHA256: ${{ needs.prepare-release.outputs.p0_test_inputs_sha256 }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
     steps:
+      - uses: actions/checkout@v6
+      - name: Recheck release ownership before publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/windows_release_checkpoint.py verify-owner
       - name: Verify combined AMD64/ARM64 asset set
         env:
           GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          mapfile -t assets < <(
-            gh release view "${EDR_AGENT_RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" \
-              --json assets --jq '.assets[].name'
-          )
-          has_asset() {
-            local expected="$1"
-            printf '%s\n' "${assets[@]}" | grep -Fxq "${expected}"
-          }
-          for arch in amd64 arm64; do
-            for suffix in exe.zip setup.exe setup-ui.zip FDSensor.exe artifact-manifest.json; do
-              name="edr-agent-${EDR_AGENT_RELEASE_TAG}-windows-${arch}-${suffix}"
-              has_asset "${name}" || { echo "::error::missing combined release asset: ${name}"; exit 1; }
-            done
-            if [[ "${WINDOWS_RELEASE_MODE}" == "signed" ]]; then
-              name="edr-agent-${EDR_AGENT_RELEASE_TAG}-windows-${arch}-artifact-manifest.json.p7s"
-              has_asset "${name}" || { echo "::error::missing signed manifest: ${name}"; exit 1; }
-            fi
-          done
+        run: python3 scripts/windows_release_checkpoint.py verify-assets
 
       - name: Publish signed Windows release
-        if: env.WINDOWS_RELEASE_MODE == 'signed'
+        if: env.EDR_RELEASE_VALIDATION_ONLY != 'true' && env.EDR_RELEASE_CANDIDATE != 'true' && (env.WINDOWS_RELEASE_MODE == 'signed' || env.WINDOWS_RELEASE_MODE == 'usb')
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -1098,30 +1570,46 @@ jobs:
             --title "edr-agent ${EDR_AGENT_RELEASE_TAG} (Windows AMD64 + ARM64)"
 
       - name: Publish unsigned Windows release
-        if: env.WINDOWS_RELEASE_MODE == 'unsigned'
+        if: env.EDR_RELEASE_VALIDATION_ONLY != 'true' && env.EDR_RELEASE_CANDIDATE != 'true' && env.WINDOWS_RELEASE_MODE == 'unsigned'
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          body="$(mktemp)"
-          cat >"${body}" <<'EOF'
-          WARNING: This temporary Windows build is unsigned.
-          Windows will show an unknown-publisher warning. Platform publication and Agent update require
-          EDR_AGENT_RELEASE_SIGNATURE_POLICY=optional and remain pinned to the manifest and task SHA-256.
-          The standalone FDSensor.exe and manifest update metadata are published so an optional-signature
-          platform can verify and promote the exact SHA-256-pinned artifact.
-          EOF
           gh release edit "${EDR_AGENT_RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" \
             --draft=false --prerelease=false --latest \
-            --title "edr-agent ${EDR_AGENT_RELEASE_TAG} (UNSIGNED Windows AMD64 + ARM64)" \
-            --notes-file "${body}"
+            --title "edr-agent ${EDR_AGENT_RELEASE_TAG} (UNSIGNED Windows AMD64 + ARM64)"
+
+      - name: Publish candidate without promoting latest
+        if: env.EDR_RELEASE_VALIDATION_ONLY != 'true' && env.EDR_RELEASE_CANDIDATE == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh release edit "${EDR_AGENT_RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" \
+            --draft=false --prerelease=true --latest=false \
+            --title "edr-agent ${EDR_AGENT_RELEASE_TAG} (${WINDOWS_RELEASE_MODE} candidate AMD64 + ARM64)"
+
+      - name: Retire published-run CI checkpoints
+        if: env.EDR_RELEASE_VALIDATION_ONLY != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/windows_release_checkpoint.py cleanup-published
+
+      - name: Confirm validation candidate remains a draft
+        if: env.EDR_RELEASE_VALIDATION_ONLY == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/windows_release_checkpoint.py verify-owner
 
   windows-lifecycle:
     name: Validate Windows install, upgrade, rollback, and embedded updater
-    needs: windows-build
+    needs: [prepare-release, usb-finalize]
     permissions:
       contents: write
+      actions: read
     uses: ./.github/workflows/windows-install-upgrade-rollback.yml
     with:
       target_tag: ${{ github.event_name == 'workflow_dispatch' && format('win_{0}', inputs.version) || github.ref_name }}
-      baseline_tag: ''
+      baseline_tag: ${{ needs.prepare-release.outputs.baseline_tag }}
+      package_scope: ${{ github.event_name == 'workflow_dispatch' && inputs.package_scope || 'full' }}
+      installer_timeout_recovery: ${{ github.event_name == 'workflow_dispatch' && inputs.validation_only || false }}

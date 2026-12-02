@@ -1,7 +1,9 @@
 #include "edr/deep_collector.h"
 
 #include "edr/ingest_http.h"
+#include "edr/egress_request_policy.h"
 #include "edr/sha256.h"
+#include "edr/forensic_limits.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +13,7 @@
 /* 平台头(供下方共享段的 dc_download 直起 curl 用;平台分支后会重复 include,有头文件 guard 无碍)。 */
 #ifdef _WIN32
 #include <windows.h>
+#include "edr/windows_spawn_lock.h"
 #else
 #include <pthread.h>
 #include <signal.h>
@@ -20,6 +23,113 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
+
+/* Enforce wall time in the parent; --timeout is only advisory to a child. */
+static uint64_t g_collector_deadline_ms;
+static uint64_t dc_monotonic_ms(void) {
+#ifdef _WIN32
+  return GetTickCount64();
+#else
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+  return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+#endif
+}
+
+/* Child collectors share the local-only forensic contract.  Validate before
+ * resolving/downloading binaries, and use the same bounded tokens on POSIX. */
+typedef struct DcLocalArgs {
+  char text[2048];
+  char *tokens[16];
+  size_t count;
+} DcLocalArgs;
+
+static int dc_baseline_collection_scope(const char *scope) {
+  return scope && (!strcmp(scope,"collect_forensic") || !strcmp(scope,"triage") ||
+      !strcmp(scope,"standard") || !strcmp(scope,"full") || !strcmp(scope,"all") ||
+      !strcmp(scope,"collector") || !strcmp(scope,"deep_forensic") || !strcmp(scope,"collector:start"));
+}
+
+static int dc_local_path(const char *path) {
+  if (!path || !path[0] || strlen(path) >= 1024u || strstr(path, "://") ||
+      !strncmp(path, "//", 2u) || !strncmp(path, "\\\\", 2u)) return 0;
+  for (const unsigned char *p = (const unsigned char *)path; *p; ++p)
+    if (*p < 0x20u || *p == 0x7fu || *p == '"') return 0;
+#ifdef _WIN32
+  /* A trailing backslash would escape the enclosing command-line quote. */
+  if (path[strlen(path) - 1u] == '\\') return 0;
+#endif
+  return 1;
+}
+
+static int dc_positive_number(const char *s, unsigned long maximum) {
+  unsigned long n = 0;
+  if (!s || !*s) return 0;
+  for (; *s; ++s) {
+    if (*s < '0' || *s > '9' || n > (maximum - (unsigned)(*s - '0')) / 10u) return 0;
+    n = n * 10u + (unsigned)(*s - '0');
+  }
+  return n > 0 && n <= maximum;
+}
+
+static int dc_local_arguments(const char *scope, const char *output_dir,
+                              const char *extra, DcLocalArgs *args,
+                              char *detail, size_t detail_cap) {
+  unsigned seen = 0;
+  memset(args, 0, sizeof(*args));
+  if (!scope || !scope[0] || strlen(scope) >= 80u ||
+      !dc_local_path(output_dir ? output_dir : ".")) goto denied;
+  for (const unsigned char *p = (const unsigned char *)scope; *p; ++p)
+    if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+          (*p >= '0' && *p <= '9') || *p == '-' || *p == '_')) goto denied;
+  if (!extra || !*extra) goto parsed;
+  if (strlen(extra) >= sizeof(args->text)) goto denied;
+  char *out = args->text;
+  const char *in = extra;
+  while (*in) {
+    while (*in == ' ' || *in == '\t') ++in;
+    if (!*in) break;
+    if (args->count >= sizeof(args->tokens) / sizeof(args->tokens[0])) goto denied;
+    args->tokens[args->count++] = out;
+    int quoted = 0;
+    while (*in && (quoted || (*in != ' ' && *in != '\t'))) {
+      if (*in == '"') {
+        if (in > extra && in[-1] == '\\') goto denied;
+        quoted = !quoted; ++in; continue;
+      }
+      if ((unsigned char)*in < 0x20u || (unsigned char)*in == 0x7fu) goto denied;
+      *out++ = *in++;
+    }
+    if (quoted) goto denied;
+    *out++ = '\0';
+    const char *token = args->tokens[args->count - 1u];
+    unsigned bit = 0;
+    if (!strcmp(token, "--mode=query")) bit = 1u;
+    else if (!strncmp(token, "--request=", 10u) && dc_local_path(token + 10u)) bit = 2u;
+    else if (!strncmp(token, "--out-file=", 11u) && dc_local_path(token + 11u)) bit = 4u;
+    else if (!strncmp(token, "--limit=", 8u) && dc_positive_number(token + 8u, 5000u)) bit = 8u;
+    else if (!strncmp(token, "--pid=", 6u) && dc_positive_number(token + 6u, 0xfffffffful)) bit = 16u;
+    else if (!strcmp(token, "--full")) bit = 32u;
+    if (!bit || (seen & bit)) goto denied;
+    seen |= bit;
+  }
+parsed:
+  /* Neither the pinned unmodified Velociraptor nor the old external builtin
+   * has a write-time archive ceiling. Reject before resolving/downloading or
+   * spawning either helper; the command owner may use its bounded in-process
+   * baseline, while strict external requests remain failed. Query purposes
+   * and explicit memory/targeted commands retain their existing contracts. */
+  if (!(seen & 1u) && dc_baseline_collection_scope(scope)) {
+    if (detail && detail_cap) snprintf(detail, detail_cap,
+        "baseline_output_limit_unsupported: external helper cannot enforce %u bytes",
+        (unsigned)EDR_FORENSIC_BASELINE_MAX_BYTES);
+    return 0;
+  }
+  return 1;
+denied:
+  if (detail && detail_cap) snprintf(detail, detail_cap, "collector_arguments_purpose_denied");
+  return 0;
+}
 
 /* P3:下载 + SHA256 验签的平台无关辅助(放在平台分支之前,两端共用)。 */
 
@@ -42,13 +152,6 @@ static int dc_sha256_file(const char *path, char out65[65]) {
   return rc;
 }
 
-/* 文件是否存在。 */
-static int dc_file_exists(const char *path) {
-  FILE *f = fopen(path, "rb");
-  if (f) { fclose(f); return 1; }
-  return 0;
-}
-
 /* 文件大小(字节);不存在/不可读返回 -1。可移植(fseek/ftell),无平台分支。 */
 static long dc_file_size(const char *path) {
   FILE *f = fopen(path, "rb");
@@ -59,7 +162,7 @@ static long dc_file_size(const char *path) {
   return sz;
 }
 
-/* 非空文件视为"就绪"。下载失败/中断常留 0 字节坏件,若仅用 dc_file_exists 会被当成已装而永不自愈。 */
+/* 非空文件视为"就绪"。下载失败/中断常留 0 字节坏件,仅检查存在会使其被当成已装而永不自愈。 */
 static int dc_file_nonempty(const char *path) { return dc_file_size(path) > 0; }
 
 /* url 基本合法性:必须 http(s):// 开头,且不含控制字符/引号/shell 元字符(纵深防御)。 */
@@ -99,6 +202,41 @@ static void dc_set_download_detail(const char *fmt, const char *a, unsigned long
   } else {
     snprintf(g_dc_download_detail, sizeof(g_dc_download_detail), fmt, b);
   }
+}
+
+/* The download detail is audit evidence.  Preserve an exit status even when
+ * the preceding diagnostic fills the bounded field; a labelled digest is
+ * preferable to silently dropping or prefix-truncating that diagnostic. */
+static void dc_note_curl_exit(unsigned long exit_code) {
+  const char *end = (const char *)memchr(g_dc_download_detail, '\0',
+                                         sizeof(g_dc_download_detail));
+  size_t previous_len = end ? (size_t)(end - g_dc_download_detail)
+                            : sizeof(g_dc_download_detail);
+  char suffix[32];
+  int suffix_len = snprintf(suffix, sizeof(suffix), "; curl exit=%lu", exit_code);
+  if (suffix_len <= 0 || (size_t)suffix_len >= sizeof(suffix)) {
+    dc_set_download_detail("curl exit=%lu", NULL, exit_code);
+    return;
+  }
+  if (previous_len == 0u) {
+    dc_set_download_detail("curl exit=%lu", NULL, exit_code);
+    return;
+  }
+  if (end && previous_len + (size_t)suffix_len < sizeof(g_dc_download_detail)) {
+    memcpy(g_dc_download_detail + previous_len, suffix, (size_t)suffix_len + 1u);
+    return;
+  }
+  {
+    char digest[65];
+    if (edr_sha256_hex((const uint8_t *)g_dc_download_detail, previous_len, digest) == 0) {
+      int n = snprintf(g_dc_download_detail, sizeof(g_dc_download_detail),
+                       "previous_download_detail_sha256=%s; curl exit=%lu", digest, exit_code);
+      if (n > 0 && (size_t)n < sizeof(g_dc_download_detail)) {
+        return;
+      }
+    }
+  }
+  dc_set_download_detail("curl exit=%lu", NULL, exit_code);
 }
 
 static const char *dc_last_download_detail(void) {
@@ -198,6 +336,12 @@ static int dc_tls_ca_ok(const char *p) {
 
 static int dc_download(const char *url, const char *dest) {
   g_dc_download_detail[0] = '\0';
+  char admission_reason[128];
+  if (edr_egress_request_validate("GET", url, NULL, NULL, 0u,
+      admission_reason, sizeof(admission_reason)) != 0) {
+    dc_set_download_detail("egress purpose denied: %s", admission_reason, 0);
+    return EDR_EGRESS_REQUEST_DENIED;
+  }
   if (!dc_url_ok(url) || !dc_path_ok(dest)) {
     dc_set_download_detail("invalid url or destination", NULL, 0);
     return -1;
@@ -231,22 +375,21 @@ static int dc_download(const char *url, const char *dest) {
   }
   const char *ca = getenv("EDR_FORENSIC_CA_CERT");
   const char *insec = getenv("EDR_FORENSIC_COLLECTOR_INSECURE_TLS");
-  int use_insecure = insec && insec[0] == '1';
-  int use_ca = !use_insecure && dc_tls_ca_ok(ca);
+  if (insec && insec[0] == '1') {
+    dc_set_download_detail("TLS verification required by egress policy", NULL, 0);
+    return -1;
+  }
+  int use_ca = dc_tls_ca_ok(ca);
 #ifdef _WIN32
   char cmd[4096];
   char tlsopt[1200];
   tlsopt[0] = '\0';
-  if (use_insecure) {
-    snprintf(tlsopt, sizeof(tlsopt), " -k");
-  } else if (use_ca) {
+  if (use_ca) {
     snprintf(tlsopt, sizeof(tlsopt), " --cacert \"%s\"", ca);
   }
   /* 直起 curl.exe(lpApplicationName=NULL → 按 PATH 解析首 token);不走 cmd.exe,故无 shell 解释。
-   * url/dest/ca 已过字符护栏,引号包裹安全。
-   * --ssl-no-revoke:Windows 自带 curl 用 Schannel 后端,对私有 CA(mkcert/企业自签,无 CRL/OCSP)会因
-   * "revocation status unknown" 拒绝(curl: (60));跳过吊销检查(仍校验证书链),这是私有 CA 的标准做法。 */
-  snprintf(cmd, sizeof(cmd), "curl.exe -fsSL --ssl-no-revoke%s \"%s\" -o \"%s\"", tlsopt, url, dest);
+   * url/dest/ca 已过字符护栏,引号包裹安全。保留正常证书链、身份及吊销校验。 */
+  snprintf(cmd, sizeof(cmd), "curl.exe -fsS%s \"%s\" -o \"%s\"", tlsopt, url, dest);
   STARTUPINFOA si = { sizeof(si) };
   si.dwFlags = STARTF_USESHOWWINDOW;
   si.wShowWindow = SW_HIDE;
@@ -277,10 +420,7 @@ static int dc_download(const char *url, const char *dest) {
   CloseHandle(pi.hThread);
   CloseHandle(pi.hProcess);
   if (ec != 0) {
-    char prev[sizeof(g_dc_download_detail)];
-    snprintf(prev, sizeof(prev), "%s", g_dc_download_detail);
-    dc_set_download_detail(prev[0] ? "%s; curl exit=%lu" : "curl exit=%lu",
-                           prev[0] ? prev : NULL, (unsigned long)ec);
+    dc_note_curl_exit((unsigned long)ec);
   }
   return ec == 0 ? 0 : -1;
 #else
@@ -294,10 +434,8 @@ static int dc_download(const char *url, const char *dest) {
     const char *argv[12];
     int n = 0;
     argv[n++] = "curl";
-    argv[n++] = "-fsSL";
-    if (use_insecure) {
-      argv[n++] = "-k";
-    } else if (use_ca) {
+    argv[n++] = "-fsS";
+    if (use_ca) {
       argv[n++] = "--cacert";
       argv[n++] = ca;
     }
@@ -318,10 +456,7 @@ static int dc_download(const char *url, const char *dest) {
     return 0;
   }
   if (WIFEXITED(st)) {
-    char prev[sizeof(g_dc_download_detail)];
-    snprintf(prev, sizeof(prev), "%s", g_dc_download_detail);
-    dc_set_download_detail(prev[0] ? "%s; curl exit=%lu" : "curl exit=%lu",
-                           prev[0] ? prev : NULL, (unsigned long)WEXITSTATUS(st));
+    dc_note_curl_exit((unsigned long)WEXITSTATUS(st));
   } else if (WIFSIGNALED(st)) {
     dc_set_download_detail("curl signal=%lu", NULL, (unsigned long)WTERMSIG(st));
   }
@@ -334,68 +469,110 @@ static int dc_hex64_ieq(const char *a, const char *b);
 /* 从小型 manifest JSON 中提取字符串字段 "key":"value"，并做标准 JSON 反转义。成功返回 0。
  * 关键:Go 的 json 编码默认把 URL 里的 '&' 转义成 &(还有 </>),
  * 若按字面照抄会得到含反斜杠的坏 URL(下载失败)。这里解码 \"、\\、\/、\n\t\r\b\f 及 \uXXXX(ASCII 直出/UTF-8)。 */
+static int dc_json_append(char *out, size_t cap, size_t *used, const char *data, size_t data_len) {
+  if (!out || !used || !data || *used >= cap || data_len >= cap - *used) {
+    return -1;
+  }
+  memcpy(out + *used, data, data_len);
+  *used += data_len;
+  return 0;
+}
+
 static int dc_json_str(const char *json, const char *key, char *out, size_t cap) {
   if (!json || !key || !out || cap == 0) return -1;
   out[0] = '\0';
   char needle[64];
-  snprintf(needle, sizeof(needle), "\"%s\"", key);
+  int needle_len = snprintf(needle, sizeof(needle), "\"%s\"", key);
+  if (needle_len <= 0 || (size_t)needle_len >= sizeof(needle)) goto invalid;
   const char *p = strstr(json, needle);
-  if (!p) return -1;
+  if (!p) goto invalid;
   p += strlen(needle);
   while (*p == ' ' || *p == ':' || *p == '\t') p++;
-  if (*p != '"') return -1; /* 仅取字符串值 */
+  if (*p != '"') goto invalid; /* 仅取字符串值 */
   p++;
   size_t i = 0;
-  while (*p && *p != '"' && i + 1 < cap) {
+  while (*p && *p != '"') {
     if (*p != '\\') {
-      out[i++] = *p++;
+      if (dc_json_append(out, cap, &i, p, 1u) != 0) goto invalid;
+      p++;
       continue;
     }
     /* 转义序列 */
     p++;
     char e = *p;
-    if (e == '\0') break;
+    if (e == '\0') goto invalid;
     switch (e) {
-      case '"': out[i++] = '"'; p++; break;
-      case '\\': out[i++] = '\\'; p++; break;
-      case '/': out[i++] = '/'; p++; break;
-      case 'n': out[i++] = '\n'; p++; break;
-      case 't': out[i++] = '\t'; p++; break;
-      case 'r': out[i++] = '\r'; p++; break;
-      case 'b': out[i++] = '\b'; p++; break;
-      case 'f': out[i++] = '\f'; p++; break;
+      case '"':
+        if (dc_json_append(out, cap, &i, "\"", 1u) != 0) goto invalid;
+        p++;
+        break;
+      case '\\':
+        if (dc_json_append(out, cap, &i, "\\", 1u) != 0) goto invalid;
+        p++;
+        break;
+      case '/':
+        if (dc_json_append(out, cap, &i, "/", 1u) != 0) goto invalid;
+        p++;
+        break;
+      case 'n':
+        if (dc_json_append(out, cap, &i, "\n", 1u) != 0) goto invalid;
+        p++;
+        break;
+      case 't':
+        if (dc_json_append(out, cap, &i, "\t", 1u) != 0) goto invalid;
+        p++;
+        break;
+      case 'r':
+        if (dc_json_append(out, cap, &i, "\r", 1u) != 0) goto invalid;
+        p++;
+        break;
+      case 'b':
+        if (dc_json_append(out, cap, &i, "\b", 1u) != 0) goto invalid;
+        p++;
+        break;
+      case 'f':
+        if (dc_json_append(out, cap, &i, "\f", 1u) != 0) goto invalid;
+        p++;
+        break;
       case 'u': {
         p++; /* 跳过 'u' */
         int v = 0, ok = 1;
         for (int k = 0; k < 4; k++) {
           char h = p[k];
           int d;
+          if (h == '\0') { ok = 0; break; }
           if (h >= '0' && h <= '9') d = h - '0';
           else if (h >= 'a' && h <= 'f') d = h - 'a' + 10;
           else if (h >= 'A' && h <= 'F') d = h - 'A' + 10;
           else { ok = 0; break; }
           v = v * 16 + d;
         }
-        if (!ok) { out[i++] = 'u'; break; } /* 非法 \u,退化保留 */
+        if (!ok || v == 0 || (v >= 0xD800 && v <= 0xDFFF)) goto invalid;
         p += 4;
         if (v < 0x80) {
-          out[i++] = (char)v;
+          char byte = (char)v;
+          if (dc_json_append(out, cap, &i, &byte, 1u) != 0) goto invalid;
         } else if (v < 0x800) {
-          if (i + 2 < cap) { out[i++] = (char)(0xC0 | (v >> 6)); out[i++] = (char)(0x80 | (v & 0x3F)); }
+          char bytes[2] = {(char)(0xC0 | (v >> 6)), (char)(0x80 | (v & 0x3F))};
+          if (dc_json_append(out, cap, &i, bytes, sizeof(bytes)) != 0) goto invalid;
         } else {
-          if (i + 3 < cap) {
-            out[i++] = (char)(0xE0 | (v >> 12));
-            out[i++] = (char)(0x80 | ((v >> 6) & 0x3F));
-            out[i++] = (char)(0x80 | (v & 0x3F));
-          }
+          char bytes[3] = {(char)(0xE0 | (v >> 12)),
+                           (char)(0x80 | ((v >> 6) & 0x3F)), (char)(0x80 | (v & 0x3F))};
+          if (dc_json_append(out, cap, &i, bytes, sizeof(bytes)) != 0) goto invalid;
         }
         break;
       }
-      default: out[i++] = e; p++; break;
+      default:
+        goto invalid;
     }
   }
+  if (*p != '"') goto invalid;
   out[i] = '\0';
-  return out[0] ? 0 : -1;
+  if (out[0]) return 0;
+
+invalid:
+  out[0] = '\0';
+  return -1;
 }
 
 /* manifest 是否标记 enabled:true(粗匹配,容忍空格)。 */
@@ -407,6 +584,139 @@ static int dc_json_enabled(const char *json) {
   while (*p == ' ' || *p == ':' || *p == '\t') p++;
   return strncmp(p, "true", 4) == 0 ? 1 : 0;
 }
+
+#ifdef _WIN32
+enum {
+  DC_IMAGE_FILE_MACHINE_I386 = 0x014c,
+  DC_IMAGE_FILE_MACHINE_AMD64 = 0x8664,
+  DC_IMAGE_FILE_MACHINE_ARM64 = 0xaa64,
+  DC_MACHINE_ATTRIBUTE_USER_ENABLED = 0x00000001
+};
+
+static int dc_windows_pe_machine(const char *path, unsigned short *machine) {
+  if (machine) *machine = 0;
+  if (!path || !path[0]) return -1;
+  FILE *f = fopen(path, "rb");
+  if (!f) return -1;
+  unsigned char dos[64];
+  if (fread(dos, 1, sizeof(dos), f) != sizeof(dos) || dos[0] != 'M' || dos[1] != 'Z') {
+    fclose(f);
+    return -1;
+  }
+  unsigned long pe_offset = (unsigned long)dos[0x3c] |
+                            ((unsigned long)dos[0x3d] << 8) |
+                            ((unsigned long)dos[0x3e] << 16) |
+                            ((unsigned long)dos[0x3f] << 24);
+  if (pe_offset > 16u * 1024u * 1024u || fseek(f, (long)pe_offset, SEEK_SET) != 0) {
+    fclose(f);
+    return -1;
+  }
+  unsigned char pe[6];
+  size_t n = fread(pe, 1, sizeof(pe), f);
+  fclose(f);
+  if (n != sizeof(pe) || pe[0] != 'P' || pe[1] != 'E' || pe[2] != 0 || pe[3] != 0) return -1;
+  if (machine) *machine = (unsigned short)(pe[4] | ((unsigned short)pe[5] << 8));
+  return 0;
+}
+
+static const char *dc_windows_machine_arch(unsigned short machine) {
+  switch (machine) {
+    case DC_IMAGE_FILE_MACHINE_AMD64: return "amd64";
+    case DC_IMAGE_FILE_MACHINE_ARM64: return "arm64";
+    case DC_IMAGE_FILE_MACHINE_I386: return "x86";
+    default: return "unknown";
+  }
+}
+
+static unsigned short dc_windows_native_machine(void) {
+  SYSTEM_INFO info;
+  memset(&info, 0, sizeof(info));
+  GetNativeSystemInfo(&info);
+  switch (info.wProcessorArchitecture) {
+    case PROCESSOR_ARCHITECTURE_AMD64: return DC_IMAGE_FILE_MACHINE_AMD64;
+    case PROCESSOR_ARCHITECTURE_ARM64: return DC_IMAGE_FILE_MACHINE_ARM64;
+    case PROCESSOR_ARCHITECTURE_INTEL: return DC_IMAGE_FILE_MACHINE_I386;
+    default: return 0;
+  }
+}
+
+static int dc_windows_amd64_guest_supported(void) {
+  unsigned short native_machine = dc_windows_native_machine();
+  if (native_machine == DC_IMAGE_FILE_MACHINE_AMD64) return 1;
+  if (native_machine != DC_IMAGE_FILE_MACHINE_ARM64) return 0;
+  HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+  if (!kernel) return 0;
+
+  /* Windows 11 exposes the preferred component-level machine capability API.
+   * Resolve it dynamically so the native ARM64 Agent still starts on an older
+   * OS; an unavailable API fails closed and the collector falls back builtin. */
+  typedef LONG(WINAPI *PFN_GetMachineTypeAttributes)(USHORT, DWORD *);
+  PFN_GetMachineTypeAttributes get_attributes =
+      (PFN_GetMachineTypeAttributes)GetProcAddress(kernel, "GetMachineTypeAttributes");
+  if (get_attributes) {
+    DWORD attributes = 0;
+    LONG hr = get_attributes(DC_IMAGE_FILE_MACHINE_AMD64, &attributes);
+    if (hr >= 0) return (attributes & DC_MACHINE_ATTRIBUTE_USER_ENABLED) != 0;
+  }
+
+  typedef LONG(WINAPI *PFN_IsWow64GuestMachineSupported)(USHORT, PBOOL);
+  PFN_IsWow64GuestMachineSupported is_supported =
+      (PFN_IsWow64GuestMachineSupported)GetProcAddress(kernel, "IsWow64GuestMachineSupported");
+  if (is_supported) {
+    BOOL supported = FALSE;
+    LONG hr = is_supported(DC_IMAGE_FILE_MACHINE_AMD64, &supported);
+    if (hr >= 0) return supported ? 1 : 0;
+  }
+  return 0;
+}
+
+static int dc_validate_windows_runtime_manifest(const char *manifest_json, const char *path,
+                                                char *detail, size_t detail_cap) {
+  char binary_arch[32];
+  char execution_mode[64];
+  binary_arch[0] = '\0';
+  execution_mode[0] = '\0';
+  if (dc_json_str(manifest_json, "binaryArch", binary_arch, sizeof(binary_arch)) != 0 ||
+      dc_json_str(manifest_json, "executionMode", execution_mode, sizeof(execution_mode)) != 0) {
+    return EDR_DC_OK; /* immutable legacy manifests remain readable */
+  }
+  unsigned short machine = 0;
+  if (dc_windows_pe_machine(path, &machine) != 0) {
+    if (detail) snprintf(detail, detail_cap, "downloaded collector is not a valid Windows PE");
+    return EDR_DC_ERR_SIGNATURE;
+  }
+  const char *actual_arch = dc_windows_machine_arch(machine);
+  if (strcmp(binary_arch, actual_arch) != 0) {
+    if (detail) snprintf(detail, detail_cap, "collector PE architecture mismatch declared=%s actual=%s", binary_arch, actual_arch);
+    return EDR_DC_ERR_SIGNATURE;
+  }
+  unsigned short native_machine = dc_windows_native_machine();
+  if (strcmp(execution_mode, "native") == 0) {
+    if (machine != native_machine) {
+      if (detail) snprintf(detail, detail_cap, "native collector does not match host architecture");
+      return EDR_DC_ERR_SIGNATURE;
+    }
+    return EDR_DC_OK;
+  }
+  if (strcmp(execution_mode, "windows_x64_emulation") == 0) {
+    if (machine != DC_IMAGE_FILE_MACHINE_AMD64 || native_machine != DC_IMAGE_FILE_MACHINE_ARM64) {
+      if (detail) snprintf(detail, detail_cap, "x64 emulation contract requires ARM64 host and AMD64 PE");
+      return EDR_DC_ERR_SIGNATURE;
+    }
+    if (strstr(manifest_json, "\"networkPacketCapture\":true") != NULL) {
+      if (detail) snprintf(detail, detail_cap, "emulated collector cannot declare network packet capture");
+      return EDR_DC_ERR_SIGNATURE;
+    }
+    if (!dc_windows_amd64_guest_supported()) {
+      if (detail) snprintf(detail, detail_cap, "Windows x64 emulation is unavailable on this ARM64 host");
+      return EDR_DC_ERR_DISABLED;
+    }
+    return EDR_DC_OK;
+  }
+  if (detail) snprintf(detail, detail_cap, "unsupported collector execution mode: %.48s", execution_mode);
+  return EDR_DC_ERR_SIGNATURE;
+}
+#endif
 
 static int dc_replace_file(const char *tmp, const char *dest) {
   if (!tmp || !tmp[0] || !dest || !dest[0]) return -1;
@@ -500,6 +810,15 @@ static int dc_autofetch_via_manifest(const char *manifest_url, const char *dest,
       return EDR_DC_ERR_SIGNATURE;
     }
   }
+#ifdef _WIN32
+  {
+    int runtime_rc = dc_validate_windows_runtime_manifest(buf, part_path, detail, detail_cap);
+    if (runtime_rc != EDR_DC_OK) {
+      (void)remove(part_path);
+      return runtime_rc;
+    }
+  }
+#endif
   if (dc_replace_file(part_path, dest) != 0) {
     (void)remove(part_path);
     if (detail) snprintf(detail, detail_cap, "artifact install failed");
@@ -730,12 +1049,14 @@ static const char *dc_posix_default_velociraptor_path(void) {
 }
 #endif
 
-/* 解析适配器(forensic_collector)路径并校验。返回 0 可执行;否则 <0。
+/* 解析 collector 路径并校验。返回 0 可执行;否则 <0。
  * 路径来源:spec_bin > EDR_FORENSIC_COLLECTOR_BIN > platform_default(由调用方传入)。
+ * fixed_local_binary 只接受已存在的显式路径，不访问 adapter manifest、不继承 adapter pin。
  * 适配器为小体积件,随安装包内置:缺失即返回 EDR_DC_ERR_DOWNLOAD(调用方回退 builtin),
  *   **不**经 velo manifest 误下载(velo 由 dc_ensure_velociraptor 拉到独立槽位)。
  * 验签:EDR_FORENSIC_ADAPTER_SHA256 或 legacy EDR_FORENSIC_COLLECTOR_SHA256(env pin)配置时校验,不匹配拒绝执行。 */
-static int dc_resolve_verify(const char *spec_bin, const char *platform_default, char *out_path,
+static int dc_resolve_verify(const char *spec_bin, const char *platform_default,
+                             int fixed_local_binary, char *out_path,
                              size_t cap, char *detail, size_t detail_cap) {
   const char *bin = (spec_bin && spec_bin[0]) ? spec_bin : NULL;
   if (!bin) {
@@ -744,6 +1065,16 @@ static int dc_resolve_verify(const char *spec_bin, const char *platform_default,
   }
   if (!bin) bin = platform_default;
   snprintf(out_path, cap, "%s", bin ? bin : "");
+
+  if (fixed_local_binary) {
+    if (!spec_bin || !spec_bin[0] || !dc_file_nonempty(out_path)) {
+      if (detail) {
+        snprintf(detail, detail_cap, "fixed local collector missing: %.300s", out_path);
+      }
+      return EDR_DC_ERR_DOWNLOAD;
+    }
+    return EDR_DC_OK;
+  }
 
   if (!dc_file_nonempty(out_path)) {
     /* 适配器缺失/0 字节坏件 → 经平台 manifest(kind=adapter)按需自动下发到该路径,再复检。 */
@@ -805,6 +1136,12 @@ static int dc_ensure_velociraptor_unlocked(int refresh_existing, char *detail, s
       static time_t s_velo_last_check = 0;
       (void)dc_maybe_refresh(path, mf, want, &s_velo_last_check, detail, detail_cap);
     }
+    EdrVelociraptorRuntime runtime;
+    edr_deep_collector_get_velociraptor_runtime(&runtime);
+    if (!runtime.ready) {
+      if (detail) snprintf(detail, detail_cap, "velociraptor runtime unavailable: %.96s", runtime.detail);
+      return EDR_DC_ERR_DISABLED;
+    }
     return EDR_DC_OK;
   }
 
@@ -829,12 +1166,61 @@ static int dc_ensure_velociraptor(int refresh_existing, char *detail, size_t det
 }
 
 static int dc_velociraptor_ready(void) {
-  const char *velo = getenv("EDR_VELOCIRAPTOR_BIN");
-  if (velo && velo[0]) return dc_file_nonempty(velo);
+  EdrVelociraptorRuntime runtime;
+  edr_deep_collector_get_velociraptor_runtime(&runtime);
+  return runtime.ready;
+}
+
+void edr_deep_collector_get_velociraptor_runtime(EdrVelociraptorRuntime *out) {
+  if (!out) return;
+  memset(out, 0, sizeof(*out));
+  snprintf(out->binary_arch, sizeof(out->binary_arch), "%s", "unavailable");
+  snprintf(out->execution_mode, sizeof(out->execution_mode), "%s", "unavailable");
+  char path[1024];
+  const char *configured = getenv("EDR_VELOCIRAPTOR_BIN");
+  if (configured && configured[0]) {
+    snprintf(path, sizeof(path), "%s", configured);
+  } else {
 #ifdef _WIN32
-  return dc_file_nonempty("C:\\Program Files\\FDSecurity\\collector\\velociraptor.exe");
+    snprintf(path, sizeof(path), "%s", "C:\\Program Files\\FDSecurity\\collector\\velociraptor.exe");
 #else
-  return dc_file_nonempty(dc_posix_default_velociraptor_path());
+    snprintf(path, sizeof(path), "%s", dc_posix_default_velociraptor_path());
+#endif
+  }
+  if (!dc_file_nonempty(path)) {
+    snprintf(out->detail, sizeof(out->detail), "%s", "binary_missing");
+    return;
+  }
+#ifdef _WIN32
+  unsigned short machine = 0;
+  if (dc_windows_pe_machine(path, &machine) != 0) {
+    snprintf(out->detail, sizeof(out->detail), "%s", "invalid_pe");
+    return;
+  }
+  snprintf(out->binary_arch, sizeof(out->binary_arch), "%s", dc_windows_machine_arch(machine));
+  unsigned short native_machine = dc_windows_native_machine();
+  if (machine == native_machine) {
+    snprintf(out->execution_mode, sizeof(out->execution_mode), "%s", "native");
+    out->emulation_supported = 1;
+    out->ready = 1;
+    snprintf(out->detail, sizeof(out->detail), "%s", "ready");
+    return;
+  }
+  if (native_machine == DC_IMAGE_FILE_MACHINE_ARM64 && machine == DC_IMAGE_FILE_MACHINE_AMD64) {
+    snprintf(out->execution_mode, sizeof(out->execution_mode), "%s", "windows_x64_emulation");
+    out->emulation_supported = dc_windows_amd64_guest_supported();
+    out->ready = out->emulation_supported;
+    snprintf(out->detail, sizeof(out->detail), "%s",
+             out->ready ? "ready" : "x64_emulation_unavailable");
+    return;
+  }
+  snprintf(out->detail, sizeof(out->detail), "%s", "host_binary_arch_mismatch");
+#else
+  snprintf(out->binary_arch, sizeof(out->binary_arch), "%s", "native");
+  snprintf(out->execution_mode, sizeof(out->execution_mode), "%s", "native");
+  out->emulation_supported = 1;
+  out->ready = 1;
+  snprintf(out->detail, sizeof(out->detail), "%s", "ready");
 #endif
 }
 
@@ -922,9 +1308,22 @@ static HANDLE g_collector_process = NULL;
 static HANDLE g_collector_job = NULL;
 static int g_running = 0;
 static char g_detail[512];
+static char g_collector_stderr_path[1100];
+
+static void dc_async_stderr_cleanup(void) {
+  if (g_collector_stderr_path[0]) {
+    (void)remove(g_collector_stderr_path);
+    g_collector_stderr_path[0] = '\0';
+  }
+}
 
 int edr_deep_collector_launch(const EdrDeepCollectorParams *params) {
   if (!params) return EDR_DC_ERR_DISABLED;
+  DcLocalArgs local_args;
+  if ((params->upload_url && params->upload_url[0]) ||
+      !dc_local_arguments(params->scope ? params->scope : "standard",
+                          params->output_dir ? params->output_dir : ".",
+                          NULL, &local_args, NULL, 0u)) return EDR_DC_ERR_DISABLED;
 
   if (g_collector_process) {
     DWORD ec = 0;
@@ -946,6 +1345,7 @@ int edr_deep_collector_launch(const EdrDeepCollectorParams *params) {
            "%s", "C:\\Program Files\\FDSecurity\\collector\\forensic_collector.exe");
 
   HANDLE job = CreateJobObject(NULL, NULL);
+  if (!job) return EDR_DC_ERR_SPAWN;
   if (job) {
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli = {0};
     jeli.BasicLimitInformation.LimitFlags =
@@ -953,8 +1353,11 @@ int edr_deep_collector_launch(const EdrDeepCollectorParams *params) {
         JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
     jeli.BasicLimitInformation.PerProcessUserTimeLimit.QuadPart =
         (int64_t)params->timeout_s * 10000000LL;
-    SetInformationJobObject(job, JobObjectExtendedLimitInformation,
-                            &jeli, sizeof(jeli));
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation,
+                                 &jeli, sizeof(jeli))) {
+      CloseHandle(job);
+      return EDR_DC_ERR_SPAWN;
+    }
 
     JOBOBJECT_CPU_RATE_CONTROL_INFORMATION cpu = {0};
     cpu.ControlFlags =
@@ -989,8 +1392,10 @@ int edr_deep_collector_launch(const EdrDeepCollectorParams *params) {
     return EDR_DC_ERR_SPAWN;
   }
 
-  if (job) {
-    AssignProcessToJobObject(job, pi.hProcess);
+  if (!AssignProcessToJobObject(job, pi.hProcess)) {
+    TerminateProcess(pi.hProcess, 1u);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(job);
+    return EDR_DC_ERR_SPAWN;
   }
 
   SetPriorityClass(pi.hProcess, IDLE_PRIORITY_CLASS);
@@ -1000,6 +1405,7 @@ int edr_deep_collector_launch(const EdrDeepCollectorParams *params) {
 
   g_collector_process = pi.hProcess;
   g_collector_job = job;
+  g_collector_deadline_ms = dc_monotonic_ms() + (uint64_t)(params->timeout_s ? params->timeout_s : 300u) * 1000u;
   g_running = 1;
   return EDR_DC_OK;
 }
@@ -1007,6 +1413,12 @@ int edr_deep_collector_launch(const EdrDeepCollectorParams *params) {
 int edr_deep_collector_poll(int *out_exit_code, char *out_detail,
                             size_t detail_cap) {
   if (!g_collector_process || !g_running) return 0;
+  if (g_collector_deadline_ms && dc_monotonic_ms() >= g_collector_deadline_ms) {
+    edr_deep_collector_kill();
+    if (out_exit_code) *out_exit_code = EDR_DC_ERR_TIMEOUT;
+    if (out_detail) snprintf(out_detail, detail_cap, "collector wall-time limit exceeded; process tree terminated");
+    return EDR_DC_ERR_TIMEOUT;
+  }
 
   DWORD ec = 0;
   if (!GetExitCodeProcess(g_collector_process, &ec)) {
@@ -1017,25 +1429,34 @@ int edr_deep_collector_poll(int *out_exit_code, char *out_detail,
     CloseHandle(g_collector_process);
     g_collector_process = NULL;
     g_running = 0;
+    if (g_collector_job) { CloseHandle(g_collector_job); g_collector_job = NULL; }
+    dc_async_stderr_cleanup();
     return EDR_DC_ERR_CRASH;
   }
 
   if (ec != STILL_ACTIVE) {
     if (out_exit_code) *out_exit_code = (int)ec;
     if (out_detail) {
-      snprintf(out_detail, detail_cap, "%s", g_detail[0] ? g_detail : "completed");
+      snprintf(out_detail, detail_cap, "collector exit=%lu", (unsigned long)ec);
+      if (ec != 0) {
+        dc_append_stderr_tail(g_collector_stderr_path, out_detail, detail_cap);
+      }
     }
     CloseHandle(g_collector_process);
     g_collector_process = NULL;
     g_running = 0;
+    if (g_collector_job) { CloseHandle(g_collector_job); g_collector_job = NULL; }
+    dc_async_stderr_cleanup();
     return 0;
   }
   return 1;
 }
 
 void edr_deep_collector_kill(void) {
+  if (g_collector_job) TerminateJobObject(g_collector_job, 9u);
   if (g_collector_process) {
     TerminateProcess(g_collector_process, 9);
+    (void)WaitForSingleObject(g_collector_process, 5000u);
     CloseHandle(g_collector_process);
     g_collector_process = NULL;
   }
@@ -1044,6 +1465,7 @@ void edr_deep_collector_kill(void) {
     g_collector_job = NULL;
   }
   g_running = 0;
+  dc_async_stderr_cleanup();
 }
 
 int edr_deep_collector_is_running(void) {
@@ -1053,13 +1475,15 @@ int edr_deep_collector_is_running(void) {
 int edr_deep_collector_run_blocking(const EdrCollectorRunSpec *spec, char *out_detail,
                                     size_t detail_cap) {
   if (out_detail && detail_cap) out_detail[0] = '\0';
-  if (!spec || !spec->scope || !spec->scope[0]) {
-    return EDR_DC_ERR_DISABLED;
-  }
+  if (!spec || !spec->scope || !spec->scope[0]) return EDR_DC_ERR_DISABLED;
+  DcLocalArgs local_args;
+  if (!dc_local_arguments(spec->scope, spec->output_dir, spec->extra_args,
+                          &local_args, out_detail, detail_cap)) return EDR_DC_ERR_DISABLED;
   char binpath[1024];
   int vr = dc_resolve_verify(spec->collector_bin,
                              "C:\\Program Files\\FDSecurity\\collector\\forensic_collector.exe",
-                             binpath, sizeof(binpath), out_detail, detail_cap);
+                             spec->fixed_local_binary, binpath, sizeof(binpath),
+                             out_detail, detail_cap);
   if (vr != EDR_DC_OK) return vr;
   if (spec->needs_velociraptor) {
     char vd[256]; vd[0] = '\0';
@@ -1069,15 +1493,20 @@ int edr_deep_collector_run_blocking(const EdrCollectorRunSpec *spec, char *out_d
   }
   const char *bin = binpath;
   uint32_t to = spec->timeout_s ? spec->timeout_s : 300u;
+  EdrWindowsSpawnLock spawn_lock = { 0 };
 
   /* NOTE: 通信硬约束 — 不拼 --upload-url;collector 只写本地 output-dir。 */
   char cmdline[2048];
-  snprintf(cmdline, sizeof(cmdline),
+  int cmdline_len = snprintf(cmdline, sizeof(cmdline),
            "\"%s\" --scope=\"%s\" --output-dir=\"%s\" --timeout=%u %s", bin, spec->scope,
            spec->output_dir ? spec->output_dir : ".", to, spec->extra_args ? spec->extra_args : "");
+  if (cmdline_len < 0 || (size_t)cmdline_len >= sizeof(cmdline)) {
+    if (out_detail && detail_cap) snprintf(out_detail, detail_cap, "collector command line exceeds limit");
+    return EDR_DC_ERR_SPAWN;
+  }
 
   HANDLE job = CreateJobObject(NULL, NULL);
-  if (!job && spec->cpu_limit_percent) {
+  if (!job) {
     if (out_detail) {
       snprintf(out_detail, detail_cap, "collector CPU quota job creation failed: %lu",
                (unsigned long)GetLastError());
@@ -1097,7 +1526,7 @@ int edr_deep_collector_run_blocking(const EdrCollectorRunSpec *spec, char *out_d
     cpu.CpuRate = cpu_percent * 100u;
     BOOL cpu_ok = SetInformationJobObject(job, JobObjectCpuRateControlInformation,
                                          &cpu, sizeof(cpu));
-    if (spec->cpu_limit_percent && (!limits_ok || !cpu_ok)) {
+    if (!limits_ok || (spec->cpu_limit_percent && !cpu_ok)) {
       DWORD error = GetLastError();
       CloseHandle(job);
       if (out_detail) {
@@ -1118,6 +1547,11 @@ int edr_deep_collector_run_blocking(const EdrCollectorRunSpec *spec, char *out_d
   snprintf(errpath, sizeof(errpath), "%s\\fc_stderr_%lu.log",
            spec->output_dir ? spec->output_dir : ".", (unsigned long)GetCurrentProcessId());
   SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
+  if (!edr_windows_spawn_lock_acquire(&spawn_lock)) {
+    if (job) CloseHandle(job);
+    if (out_detail) snprintf(out_detail, detail_cap, "child launch lock unavailable");
+    return EDR_DC_ERR_SPAWN;
+  }
   HANDLE herr = CreateFileA(errpath, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
   BOOL inherit = FALSE;
@@ -1132,6 +1566,11 @@ int edr_deep_collector_run_blocking(const EdrCollectorRunSpec *spec, char *out_d
   }
   PROCESS_INFORMATION pi = {0};
   BOOL cr = CreateProcess(bin, cmdline, NULL, NULL, inherit, flags, NULL, NULL, &si, &pi);
+  if (cr && inherit && !SetHandleInformation(herr, HANDLE_FLAG_INHERIT, 0)) {
+    TerminateProcess(pi.hProcess, ERROR_CANCELLED);
+    cr = FALSE;
+  }
+  edr_windows_spawn_lock_release(&spawn_lock);
   if (!cr) {
     if (out_detail) {
       snprintf(out_detail, detail_cap, "CreateProcess failed: %lu", (unsigned long)GetLastError());
@@ -1140,7 +1579,7 @@ int edr_deep_collector_run_blocking(const EdrCollectorRunSpec *spec, char *out_d
     if (job) CloseHandle(job);
     return EDR_DC_ERR_SPAWN;
   }
-  if (job && !AssignProcessToJobObject(job, pi.hProcess) && spec->cpu_limit_percent) {
+  if (job && !AssignProcessToJobObject(job, pi.hProcess)) {
     DWORD error = GetLastError();
     TerminateProcess(pi.hProcess, 1u);
     (void)WaitForSingleObject(pi.hProcess, 5000u);
@@ -1207,6 +1646,9 @@ int edr_deep_collector_run_blocking(const EdrCollectorRunSpec *spec, char *out_d
 int edr_deep_collector_spawn(const EdrCollectorRunSpec *spec, char *out_detail, size_t detail_cap) {
   if (out_detail && detail_cap) out_detail[0] = '\0';
   if (!spec || !spec->scope || !spec->scope[0]) return EDR_DC_ERR_DISABLED;
+  DcLocalArgs local_args;
+  if (!dc_local_arguments(spec->scope, spec->output_dir, spec->extra_args,
+                          &local_args, out_detail, detail_cap)) return EDR_DC_ERR_DISABLED;
 
   /* 单槽:已有采集在跑则忙。 */
   if (g_collector_process) {
@@ -1221,11 +1663,13 @@ int edr_deep_collector_spawn(const EdrCollectorRunSpec *spec, char *out_detail, 
   if (g_collector_job) { CloseHandle(g_collector_job); g_collector_job = NULL; }
   g_running = 0;
   g_detail[0] = '\0';
+  dc_async_stderr_cleanup();
 
   char binpath[1024];
   int vr = dc_resolve_verify(spec->collector_bin,
                              "C:\\Program Files\\FDSecurity\\collector\\forensic_collector.exe",
-                             binpath, sizeof(binpath), out_detail, detail_cap);
+                             spec->fixed_local_binary, binpath, sizeof(binpath),
+                             out_detail, detail_cap);
   if (vr != EDR_DC_OK) return vr;
   if (spec->needs_velociraptor) {
     char vd[256]; vd[0] = '\0';
@@ -1234,14 +1678,20 @@ int edr_deep_collector_spawn(const EdrCollectorRunSpec *spec, char *out_detail, 
     }
   }
   uint32_t to = spec->timeout_s ? spec->timeout_s : 300u;
+  EdrWindowsSpawnLock spawn_lock = {0};
 
   char cmdline[2048];
-  snprintf(cmdline, sizeof(cmdline),
-           "\"%s\" --scope=\"%s\" --output-dir=\"%s\" --timeout=%u %s", binpath, spec->scope,
-           spec->output_dir ? spec->output_dir : ".", to, spec->extra_args ? spec->extra_args : "");
+  int cmdline_len = snprintf(
+      cmdline, sizeof(cmdline),
+      "\"%s\" --scope=\"%s\" --output-dir=\"%s\" --timeout=%u %s", binpath, spec->scope,
+      spec->output_dir ? spec->output_dir : ".", to, spec->extra_args ? spec->extra_args : "");
+  if (cmdline_len < 0 || (size_t)cmdline_len >= sizeof(cmdline)) {
+    if (out_detail) snprintf(out_detail, detail_cap, "collector command line exceeds limit");
+    return EDR_DC_ERR_SPAWN;
+  }
 
   HANDLE job = CreateJobObject(NULL, NULL);
-  if (!job && spec->cpu_limit_percent) {
+  if (!job) {
     if (out_detail) {
       snprintf(out_detail, detail_cap, "collector CPU quota job creation failed: %lu",
                (unsigned long)GetLastError());
@@ -1261,7 +1711,7 @@ int edr_deep_collector_spawn(const EdrCollectorRunSpec *spec, char *out_detail, 
     cpu.CpuRate = cpu_percent * 100u;
     BOOL cpu_ok = SetInformationJobObject(job, JobObjectCpuRateControlInformation,
                                          &cpu, sizeof(cpu));
-    if (spec->cpu_limit_percent && (!limits_ok || !cpu_ok)) {
+    if (!limits_ok || (spec->cpu_limit_percent && !cpu_ok)) {
       DWORD error = GetLastError();
       CloseHandle(job);
       if (out_detail) {
@@ -1275,21 +1725,61 @@ int edr_deep_collector_spawn(const EdrCollectorRunSpec *spec, char *out_detail, 
   STARTUPINFO si = {sizeof(si)};
   si.dwFlags = STARTF_USESHOWWINDOW;
   si.wShowWindow = SW_HIDE;
+  char errpath[1100];
+  int errpath_len = snprintf(errpath, sizeof(errpath), "%s\\fc_async_stderr_%lu.log",
+                             spec->output_dir ? spec->output_dir : ".",
+                             (unsigned long)GetCurrentProcessId());
+  if (errpath_len < 0 || (size_t)errpath_len >= sizeof(errpath)) {
+    if (job) CloseHandle(job);
+    if (out_detail) snprintf(out_detail, detail_cap, "collector stderr path exceeds limit");
+    return EDR_DC_ERR_SPAWN;
+  }
+  SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
+  if (!edr_windows_spawn_lock_acquire(&spawn_lock)) {
+    if (job) CloseHandle(job);
+    if (out_detail) snprintf(out_detail, detail_cap, "child launch lock unavailable");
+    return EDR_DC_ERR_SPAWN;
+  }
+  HANDLE herr = CreateFileA(errpath, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+  BOOL inherit = FALSE;
+  DWORD flags = CREATE_NEW_CONSOLE | CREATE_SUSPENDED;
+  if (herr != INVALID_HANDLE_VALUE) {
+    si.dwFlags |= STARTF_USESTDHANDLES;
+    si.hStdOutput = herr;
+    si.hStdError = herr;
+    si.hStdInput = NULL;
+    inherit = TRUE;
+    flags = CREATE_NO_WINDOW | CREATE_SUSPENDED;
+  }
   PROCESS_INFORMATION pi = {0};
-  BOOL cr = CreateProcess(binpath, cmdline, NULL, NULL, FALSE,
-                          CREATE_NEW_CONSOLE | CREATE_SUSPENDED, NULL, NULL, &si, &pi);
+  BOOL cr = CreateProcess(binpath, cmdline, NULL, NULL, inherit, flags, NULL, NULL, &si, &pi);
+  DWORD create_error = cr ? ERROR_SUCCESS : GetLastError();
+  if (cr && inherit && !SetHandleInformation(herr, HANDLE_FLAG_INHERIT, 0)) {
+    create_error = GetLastError();
+    TerminateProcess(pi.hProcess, ERROR_CANCELLED);
+    (void)WaitForSingleObject(pi.hProcess, 5000u);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    cr = FALSE;
+  }
+  edr_windows_spawn_lock_release(&spawn_lock);
   if (!cr) {
     if (out_detail) snprintf(out_detail, detail_cap, "CreateProcess failed: %lu",
-                             (unsigned long)GetLastError());
+                             (unsigned long)create_error);
+    if (herr != INVALID_HANDLE_VALUE) CloseHandle(herr);
+    (void)remove(errpath);
     if (job) CloseHandle(job);
     return EDR_DC_ERR_SPAWN;
   }
-  if (job && !AssignProcessToJobObject(job, pi.hProcess) && spec->cpu_limit_percent) {
+  if (herr != INVALID_HANDLE_VALUE) CloseHandle(herr);
+  if (job && !AssignProcessToJobObject(job, pi.hProcess)) {
     DWORD error = GetLastError();
     TerminateProcess(pi.hProcess, 1u);
     (void)WaitForSingleObject(pi.hProcess, 5000u);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
+    (void)remove(errpath);
     CloseHandle(job);
     if (out_detail) {
       snprintf(out_detail, detail_cap,
@@ -1303,6 +1793,10 @@ int edr_deep_collector_spawn(const EdrCollectorRunSpec *spec, char *out_detail, 
   CloseHandle(pi.hThread);
   g_collector_process = pi.hProcess;
   g_collector_job = job;
+  g_collector_deadline_ms = dc_monotonic_ms() + (uint64_t)to * 1000u;
+  if (herr != INVALID_HANDLE_VALUE) {
+    snprintf(g_collector_stderr_path, sizeof(g_collector_stderr_path), "%s", errpath);
+  }
   g_running = 1;
   return EDR_DC_OK;
 }
@@ -1329,6 +1823,11 @@ static const char *find_collector_bin(void) {
 
 int edr_deep_collector_launch(const EdrDeepCollectorParams *params) {
   if (!params) return EDR_DC_ERR_DISABLED;
+  DcLocalArgs local_args;
+  if ((params->upload_url && params->upload_url[0]) ||
+      !dc_local_arguments(params->scope ? params->scope : "standard",
+                          params->output_dir ? params->output_dir : ".",
+                          NULL, &local_args, NULL, 0u)) return EDR_DC_ERR_DISABLED;
 
   if (g_collector_pid && g_running) {
     int st = 0;
@@ -1348,7 +1847,7 @@ int edr_deep_collector_launch(const EdrDeepCollectorParams *params) {
   }
 
   if (pid == 0) {
-    char scope_str[32];
+    char scope_str[80];
     snprintf(scope_str, sizeof(scope_str), "%s", params->scope ? params->scope : "standard");
 
     char timeout_str[32];
@@ -1368,6 +1867,7 @@ int edr_deep_collector_launch(const EdrDeepCollectorParams *params) {
 
   (void)setpgid(pid, pid);
   g_collector_pid = pid;
+  g_collector_deadline_ms = dc_monotonic_ms() + (uint64_t)(params->timeout_s ? params->timeout_s : 300u) * 1000u;
   g_running = 1;
   snprintf(g_detail, sizeof(g_detail), "collector pid=%d started", (int)pid);
   return EDR_DC_OK;
@@ -1376,6 +1876,12 @@ int edr_deep_collector_launch(const EdrDeepCollectorParams *params) {
 int edr_deep_collector_poll(int *out_exit_code, char *out_detail,
                             size_t detail_cap) {
   if (!g_collector_pid || !g_running) return 0;
+  if (g_collector_deadline_ms && dc_monotonic_ms() >= g_collector_deadline_ms) {
+    edr_deep_collector_kill();
+    if (out_exit_code) *out_exit_code = EDR_DC_ERR_TIMEOUT;
+    if (out_detail) snprintf(out_detail, detail_cap, "collector wall-time limit exceeded; process tree terminated");
+    return EDR_DC_ERR_TIMEOUT;
+  }
 
   int st = 0;
   pid_t w = waitpid(g_collector_pid, &st, WNOHANG);
@@ -1431,11 +1937,13 @@ int edr_deep_collector_is_running(void) {
 int edr_deep_collector_run_blocking(const EdrCollectorRunSpec *spec, char *out_detail,
                                     size_t detail_cap) {
   if (out_detail && detail_cap) out_detail[0] = '\0';
-  if (!spec || !spec->scope || !spec->scope[0]) {
-    return EDR_DC_ERR_DISABLED;
-  }
+  if (!spec || !spec->scope || !spec->scope[0]) return EDR_DC_ERR_DISABLED;
+  DcLocalArgs local_args;
+  if (!dc_local_arguments(spec->scope, spec->output_dir, spec->extra_args,
+                          &local_args, out_detail, detail_cap)) return EDR_DC_ERR_DISABLED;
   char binpath[1024];
-  int vr = dc_resolve_verify(spec->collector_bin, find_collector_bin(), binpath, sizeof(binpath),
+  int vr = dc_resolve_verify(spec->collector_bin, find_collector_bin(),
+                             spec->fixed_local_binary, binpath, sizeof(binpath),
                              out_detail, detail_cap);
   if (vr != EDR_DC_OK) return vr;
   if (spec->needs_velociraptor) {
@@ -1459,31 +1967,24 @@ int edr_deep_collector_run_blocking(const EdrCollectorRunSpec *spec, char *out_d
   }
   if (pid == 0) {
     dc_child_prepare_limits();
-    /* child:组装 argv(不含 --upload-url),透传 extra_args(空格分词) */
+    /* Only validated local tokens reach execv; quoted paths remain intact. */
     int efd = open(errpath, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (efd >= 0) {
       dup2(efd, 1);
       dup2(efd, 2);
       if (efd > 2) close(efd);
     }
-    char scope_buf[80], out_buf[1024], to_buf[40], extra[2048];
+    char scope_buf[80], out_buf[1100], to_buf[40];
     snprintf(scope_buf, sizeof(scope_buf), "--scope=%s", spec->scope);
     snprintf(out_buf, sizeof(out_buf), "--output-dir=%s", spec->output_dir ? spec->output_dir : ".");
     snprintf(to_buf, sizeof(to_buf), "--timeout=%u", to);
-    extra[0] = '\0';
-    if (spec->extra_args) snprintf(extra, sizeof(extra), "%s", spec->extra_args);
     char *argv[32];
     int ai = 0;
     argv[ai++] = (char *)bin;
     argv[ai++] = scope_buf;
     argv[ai++] = out_buf;
     argv[ai++] = to_buf;
-    char *save = NULL;
-    char *tok = strtok_r(extra, " ", &save);
-    while (tok && ai < 31) {
-      argv[ai++] = tok;
-      tok = strtok_r(NULL, " ", &save);
-    }
+    for (size_t i = 0; i < local_args.count; ++i) argv[ai++] = local_args.tokens[i];
     argv[ai] = NULL;
     execv(bin, argv);
     _exit(127);
@@ -1534,6 +2035,9 @@ int edr_deep_collector_run_blocking(const EdrCollectorRunSpec *spec, char *out_d
 int edr_deep_collector_spawn(const EdrCollectorRunSpec *spec, char *out_detail, size_t detail_cap) {
   if (out_detail && detail_cap) out_detail[0] = '\0';
   if (!spec || !spec->scope || !spec->scope[0]) return EDR_DC_ERR_DISABLED;
+  DcLocalArgs local_args;
+  if (!dc_local_arguments(spec->scope, spec->output_dir, spec->extra_args,
+                          &local_args, out_detail, detail_cap)) return EDR_DC_ERR_DISABLED;
 
   /* 单槽:已有采集在跑则忙。 */
   if (g_collector_pid && g_running) {
@@ -1549,7 +2053,8 @@ int edr_deep_collector_spawn(const EdrCollectorRunSpec *spec, char *out_detail, 
   g_detail[0] = '\0';
 
   char binpath[1024];
-  int vr = dc_resolve_verify(spec->collector_bin, find_collector_bin(), binpath, sizeof(binpath),
+  int vr = dc_resolve_verify(spec->collector_bin, find_collector_bin(),
+                             spec->fixed_local_binary, binpath, sizeof(binpath),
                              out_detail, detail_cap);
   if (vr != EDR_DC_OK) return vr;
   if (spec->needs_velociraptor) {
@@ -1567,27 +2072,24 @@ int edr_deep_collector_spawn(const EdrCollectorRunSpec *spec, char *out_detail, 
   }
   if (pid == 0) {
     dc_child_prepare_limits();
-    char scope_buf[80], out_buf[1024], to_buf[40], extra[2048];
+    char scope_buf[80], out_buf[1100], to_buf[40];
     snprintf(scope_buf, sizeof(scope_buf), "--scope=%s", spec->scope);
     snprintf(out_buf, sizeof(out_buf), "--output-dir=%s", spec->output_dir ? spec->output_dir : ".");
     snprintf(to_buf, sizeof(to_buf), "--timeout=%u", to);
-    extra[0] = '\0';
-    if (spec->extra_args) snprintf(extra, sizeof(extra), "%s", spec->extra_args);
     char *argv[32];
     int ai = 0;
     argv[ai++] = (char *)binpath;
     argv[ai++] = scope_buf;
     argv[ai++] = out_buf;
     argv[ai++] = to_buf;
-    char *save = NULL;
-    char *tok = strtok_r(extra, " ", &save);
-    while (tok && ai < 31) { argv[ai++] = tok; tok = strtok_r(NULL, " ", &save); }
+    for (size_t i = 0; i < local_args.count; ++i) argv[ai++] = local_args.tokens[i];
     argv[ai] = NULL;
     execv(binpath, argv);
     _exit(127);
   }
   (void)setpgid(pid, pid);
   g_collector_pid = pid;
+  g_collector_deadline_ms = dc_monotonic_ms() + (uint64_t)to * 1000u;
   g_running = 1;
   snprintf(g_detail, sizeof(g_detail), "collector pid=%d started(async)", (int)pid);
   return EDR_DC_OK;

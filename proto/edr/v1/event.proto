@@ -79,6 +79,10 @@ message BehaviorAlert {
   // 进程快照冗余：同时写入 BehaviorEvent.ppid/cmdline，兼容只解析外层事件的旧平台。
   uint32 ppid = 12;
   string cmdline = 13;
+  // user_subject_json is the sole subject JSON authority. Its availability is
+  // explicit for pure alerts that have no subject context to serialize.
+  string user_subject_status = 14;
+  string user_subject_withheld_reason = 15;
 }
 
 // BehaviorEvent.type 与 Agent `include/edr/types.h` 中 EdrEventType 数值对齐（示例：66 = PMFE 扫描结果 EDR_EVENT_PMFE_SCAN_RESULT）。
@@ -91,6 +95,9 @@ message BehaviorEvent {
   uint32 pid = 6;
   uint32 ppid = 7;
   string process_name = 8;
+  // Complete command fact. The nanopb wire bound covers Windows UTF-16
+  // command strings after UTF-8 conversion; hot-record previews stay bounded
+  // independently and retain typed omissions when the fact is unavailable.
   string cmdline = 9;
   string exe_hash = 10;
   string exe_path = 11;
@@ -118,6 +125,69 @@ message BehaviorEvent {
 
   // 《11》§4.1：与 `AVEBehaviorEvent` 对齐的行为特征载荷（与 `detail` oneof 并存；平台检索优先读本消息）
   optional AveBehaviorEventFeed ave_behavior_feed = 41;
+
+  // Additive process identity evidence. username remains the effective display
+  // identity for compatibility; SID is intentionally a separate field.
+  string domain = 42;
+  string user_sid = 43;
+  string logon_id = 44;
+  string creator_username = 45;
+  string creator_domain = 46;
+  string creator_sid = 47;
+  string creator_logon_id = 48;
+  string identity_source = 49;
+  string identity_quality = 50;
+
+  // Lossless process-generation and image-resolution evidence. These mirror
+  // EdrBehaviorRecord directly so ordinary alerts and source-only P0 records
+  // carry the same event-time provenance.
+  uint64 process_start_key = 51;
+  uint64 process_creation_filetime_100ns = 52;
+  string process_generation_source = 53;
+  string image_path_raw = 54;
+  string image_path_canonical = 55;
+  string image_path_namespace = 56;
+  string image_path_resolution_status = 57;
+  string image_path_resolution_source = 58;
+  string source_completeness = 59;
+  uint32 evidence_revision = 60;
+  string parent_resolution_status = 61;
+  string parent_resolution_source = 62;
+  // Parent creation time is a captured string only. No parent StartKey or
+  // FILETIME is implied when the Agent did not observe one.
+  string parent_creation_time = 63;
+
+  // Transport completeness is separate from source collection completeness.
+  // `truncated_fields` is a bounded, de-duplicated comma list: source-side
+  // withheld fields are qualified as `source.<field>`, while encoder-side
+  // projection clips keep their historic field names. An explicit `*.list_overflow`
+  // marker means the list of named fields is itself incomplete.
+  string transport_completeness = 64;
+  string truncated_fields = 65;
+
+  // Raw parent identity remains top-level so a file/network/registry detail
+  // does not displace it through the detail oneof. ProcessDetail remains the
+  // explicit legacy location for older producers and consumers.
+  string parent_name = 66;
+  string parent_path = 67;
+
+  // Event-local process context shared by every detail variant. Presence is
+  // authoritative per field: consumers must not fill an absent value from a
+  // different event/process generation. ProcessDetail remains the legacy
+  // compatibility projection when this message is absent.
+  ProcessContext process_context = 68;
+  // Versioned producer projection. It never changes an already hashed frame.
+  uint32 evidence_projection_version = 69;
+  uint64 required_evidence_fields = 70;
+  // Bounded operation proof without credential values or arbitrary commands.
+  string operation_evidence_json = 71;
+  // Absent means legacy/unknown. False means the owner did not compute these
+  // probabilities; an empty repeated field must not be interpreted as zeros.
+  optional bool tactic_probs_computed = 72;
+  // Parent relationship validity, independent of optional parent text:
+  // 0 unknown, 1 known nonzero, 2 explicit zero, 3 invalid, 4 conflicting.
+  // Absent on old frames; a nonzero legacy ppid remains a known observation.
+  optional uint32 parent_pid_state = 73;
 }
 
 message ProcessDetail {
@@ -126,6 +196,7 @@ message ProcessDetail {
   string integrity_level = 3;
   // 取证增强字段（与 EdrBehaviorRecord / 平台 alerts_analysis_snapshot 必需字段对齐）：
   // 端侧已采集，补齐上报供服务端进程链/研判使用。
+  // Legacy bounded preview. ProcessContext is authoritative for long parent facts.
   string parent_cmdline = 4;
   string current_directory = 5;
   string process_creation_time = 6;
@@ -169,4 +240,19 @@ message DnsDetail {
 
 message ScriptDetail {
   string snippet = 1;
+}
+
+message ProcessContext {
+  optional string parent_name = 1;
+  optional string parent_path = 2;
+  optional string integrity_level = 3;
+  // Complete parent command; nanopb wire bound follows the Windows UTF-16
+  // command maximum. Hot record previews are not the transport authority.
+  optional string parent_cmdline = 4;
+  optional string current_directory = 5;
+  optional string process_creation_time = 6;
+  optional uint32 token_elevation = 7;
+  optional uint32 grandparent_pid = 8;
+  optional string grandparent_name = 9;
+  optional string grandparent_path = 10;
 }

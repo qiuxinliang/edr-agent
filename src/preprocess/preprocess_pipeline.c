@@ -1,35 +1,45 @@
+#include "edr/validation_trace.h"
 #include "edr/preprocess.h"
 
 #include "edr/resource.h"
 #include "edr/attack_surface_report.h"
 #include "edr/config.h"
+#include "edr/collector.h"
 #include "edr/behavior_from_slot.h"
+#include "edr/behavior_alert_emit.h"
 #include "edr/behavior_proto.h"
 #include "edr/behavior_proto_c.h"
 #include "edr/behavior_wire.h"
 #include "edr/command.h"
 #include "edr/dedup.h"
 #include "edr/detection_decision.h"
+#include "edr/egress_batch_policy.h"
 #include "edr/emit_rules.h"
 #include "edr/event_batch.h"
 #include "edr/event_bus.h"
 #include "edr/heartbeat.h"
 #include "edr/net_fanout_detector.h"
 #include "edr/ave_cross_engine_feed.h"
+#include "edr/ave_sdk.h"
 #include "edr/local_evidence_cache.h"
 #include "edr/pid_history_pmfe.h"
 #include "edr/correlation_engine.h"
 #include "edr/p0_rule_direct_emit.h"
 #include "edr/p0_rule_ir.h"
+#include "edr/p0_source_only_contract.h"
 #include "edr/pmfe.h"
 #include "edr/process_tree_cache.h"
-#include "edr/sha256.h"
 #include "edr/storage_queue.h"
 #include "edr/time_util.h"
 #include "edr/transport_sink.h"
 #include "edr/types.h"
 #include "edr/windows_event_policy.h"
-#include "edr/enrich_parent_info.h"
+#include "edr/process_create_coalescer.h"
+#include "edr/process_evidence_worker.h"
+#include "edr/process_evidence_pending.h"
+#include "edr/process_generation.h"
+#include "edr/windows_file_identity.h"
+#include "parent_context_snapshot.h"
 
 #include <stddef.h>
 #include <stdio.h>
@@ -37,28 +47,71 @@
 #include <string.h>
 #include <sys/types.h>
 #include <time.h>
+#include <stdatomic.h>
 
 #ifdef _WIN32
 #include <windows.h>
+#include <sddl.h>
 static HANDLE s_thread;
-static volatile LONG s_stop_preprocess;
 #else
 #include <pthread.h>
 #include <unistd.h>
 static pthread_t s_thread;
-static volatile int s_stop_preprocess;
-#endif
-
-#ifndef EDR_P0_RULES_BUNDLE_VERSION
-#define EDR_P0_RULES_BUNDLE_VERSION "unknown"
 #endif
 
 static int s_preprocess_active;
+static atomic_int s_stop_preprocess;
+static atomic_int s_preprocess_exited = 1;
+static atomic_int s_stop_source_unconfirmed;
+static int s_preprocess_joined;
+
+/* Diagnostic owner only: independent relaxed loads describe a coarse frontier,
+ * never an atomic stack snapshot or a successful shutdown. No per-event clock. */
+typedef enum {
+  PREPROCESS_PHASE_NOT_STARTED = 0,
+  PREPROCESS_PHASE_PENDING_EVIDENCE = 1,
+  PREPROCESS_PHASE_PMFE_RECOVERY = 2,
+  PREPROCESS_PHASE_SLOT = 3,
+  PREPROCESS_PHASE_PENDING_CREATE = 4,
+  PREPROCESS_PHASE_P0_RETRY = 5,
+  PREPROCESS_PHASE_BATCH = 6,
+  PREPROCESS_PHASE_CACHE = 7,
+  PREPROCESS_PHASE_CORRELATION = 8,
+  PREPROCESS_PHASE_SUMMARY = 9,
+  PREPROCESS_PHASE_EVENT_WAIT = 10,
+  PREPROCESS_PHASE_STOP_DRAIN = 11,
+  PREPROCESS_PHASE_WORKER_EXIT = 12
+} PreprocessWorkerPhase;
+static atomic_uint s_worker_phase;
+static atomic_uint_fast64_t s_worker_completed_loops;
+static atomic_uint_fast64_t s_worker_completed_slots;
 
 static EdrEventBus *s_bus;
 static unsigned s_telemetry_sampling_pct = 100u;
 static uint64_t s_sampling_dropped;
 static uint64_t s_sampling_kept;
+
+#ifdef _WIN32
+#define EDR_P0_TOKEN_IDENTITY_CACHE 128u
+#include "process_token_permissions_win.h"
+#include "process_sid_account_win.h"
+#include "process_cached_generation.h"
+typedef struct {
+  uint32_t pid;
+  uint64_t process_start_key;
+  uint64_t process_creation_filetime_100ns;
+  char canonical_path[EDR_BR_STR_LONG];
+  char username[EDR_BR_STR_SHORT];
+  char domain[EDR_BR_STR_SHORT];
+  char user_sid[EDR_BR_STR_SHORT];
+  char logon_id[64];
+  char integrity_level[32];
+  uint32_t token_elevation;
+  uint8_t valid;
+} EdrP0TokenIdentityCacheEntry;
+static EdrP0TokenIdentityCacheEntry s_p0_token_identity_cache[EDR_P0_TOKEN_IDENTITY_CACHE];
+static uint32_t s_p0_token_identity_next;
+#endif
 
 /** 与 [agent] 对齐，写入每条 BehaviorRecord（线格式 / nanopb 与 endpoint_id 一致） */
 static char s_cfg_endpoint_id[128];
@@ -78,6 +131,18 @@ static void copy_trunc(char *dst, size_t cap, const char *src) {
   }
   dst[i] = '\0';
 }
+
+#ifdef _WIN32
+static void copy_command_preview(char *out, size_t cap, const char *full) {
+  size_t n = strlen(full);
+  if (n >= cap) {
+    n = cap - 1u;
+    while (n && ((unsigned char)full[n] & 0xc0u) == 0x80u) --n;
+  }
+  memcpy(out, full, n);
+  out[n] = 0;
+}
+#endif
 
 static void sync_agent_ids_from_cfg(const EdrConfig *cfg) {
   if (!cfg) {
@@ -206,198 +271,1015 @@ static int p0_direct_emit_enabled(void) {
   return 1;
 }
 
-static void format_record_time_ns(int64_t ns, char *out, size_t cap) {
-  if (!out || cap == 0u) {
-    return;
-  }
-  out[0] = '\0';
-  if (ns <= 0) {
-    return;
-  }
-  time_t sec = (time_t)(ns / 1000000000LL);
-  struct tm tmv;
+static uint64_t filetime_100ns_to_unix_ns(uint64_t filetime_100ns) {
+  const uint64_t unix_epoch_100ns = 116444736000000000ULL;
+  if (filetime_100ns <= unix_epoch_100ns ||
+      filetime_100ns - unix_epoch_100ns > UINT64_MAX / 100u) return 0u;
+  return (filetime_100ns - unix_epoch_100ns) * 100u;
+}
+
 #ifdef _WIN32
-  if (gmtime_s(&tmv, &sec) != 0) {
-    return;
+static int evidence_json_escape(const char *in, char *out, size_t cap) {
+  static const char hex[] = "0123456789abcdef";
+  size_t used = 0u;
+  if (!out || cap == 0u) return 0;
+  if (!in) in = "";
+  for (const unsigned char *p = (const unsigned char *)in; *p; ++p) {
+    size_t need = 1u;
+    if (*p == '"' || *p == '\\') need = 2u;
+    else if (*p < 0x20u) need = 6u;
+    if (used + need >= cap) {
+      out[0] = '\0';
+      return 0;
+    }
+    if (*p == '"' || *p == '\\') {
+      out[used++] = '\\';
+      out[used++] = (char)*p;
+    } else if (*p < 0x20u) {
+      out[used++] = '\\'; out[used++] = 'u'; out[used++] = '0'; out[used++] = '0';
+      out[used++] = hex[*p >> 4u]; out[used++] = hex[*p & 0x0fu];
+    } else {
+      out[used++] = (char)*p;
+    }
   }
-#else
-  if (!gmtime_r(&sec, &tmv)) {
-    return;
-  }
+  out[used] = '\0';
+  return 1;
+}
 #endif
-  (void)strftime(out, cap, "%Y-%m-%dT%H:%M:%SZ", &tmv);
-}
 
-static int process_hash_enabled(void) {
-  const char *v = getenv("EDR_PROCESS_EXE_HASH");
-  if (!v || !v[0]) {
-    return 1;
-  }
-  return !(v[0] == '0' || v[0] == 'n' || v[0] == 'N' || v[0] == 'o' || v[0] == 'O');
-}
-
-static uint64_t process_hash_max_bytes(void) {
-  const char *v = getenv("EDR_PROCESS_EXE_HASH_MAX_MB");
-  long mb = v && v[0] ? strtol(v, NULL, 10) : 64L;
-  if (mb < 1L) {
-    mb = 1L;
-  }
-  if (mb > 512L) {
-    mb = 512L;
-  }
-  return (uint64_t)mb * 1024ULL * 1024ULL;
-}
-
-static int is_drive_path(const char *path) {
-  return path && ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) &&
-         path[1] == ':' && (path[2] == '\\' || path[2] == '/');
-}
-
-static int file_size_within_limit(FILE *f, uint64_t limit) {
-  if (!f) {
+#ifdef _WIN32
+static int p0_token_identity_cache_same_generation(const EdrP0TokenIdentityCacheEntry *entry,
+                                                    const EdrBehaviorRecord *br) {
+  const char *path;
+  EdrWindowsUtf8PathCompareResult path_compare;
+  if (!entry || !entry->valid || !br || entry->pid != br->pid ||
+      !br->process_start_key || !br->process_creation_filetime_100ns ||
+      entry->process_start_key != br->process_start_key ||
+      entry->process_creation_filetime_100ns != br->process_creation_filetime_100ns) {
     return 0;
   }
-#ifdef _WIN32
-  if (_fseeki64(f, 0, SEEK_END) != 0) {
-    rewind(f);
-    return 1;
+  path = br->image_path_canonical[0] ? br->image_path_canonical : br->exe_path;
+  if (!path[0] || !entry->canonical_path[0]) {
+    return 0;
   }
-  __int64 sz = _ftelli64(f);
-  rewind(f);
-  if (sz < 0) {
-    return 1;
+  path_compare = edr_windows_utf8_path_compare_ci(entry->canonical_path, path);
+  if (path_compare != EDR_WINDOWS_UTF8_PATH_COMPARE_MATCH) {
+    return 0;
   }
-  return (uint64_t)sz <= limit;
-#else
-  if (fseeko(f, 0, SEEK_END) != 0) {
-    rewind(f);
-    return 1;
-  }
-  off_t sz = ftello(f);
-  rewind(f);
-  if (sz < 0) {
-    return 1;
-  }
-  return (uint64_t)sz <= limit;
-#endif
+  return 1;
 }
 
-static int hash_file_sha256_bounded(const char *path, char out65[65]) {
-  if (!out65) {
-    return -1;
+static void p0_mark_file_read_collector_evidence(EdrBehaviorRecord *br, const char *reason) {
+  const EdrP0SourceOnlyReason *contract;
+  if (!br || br->type != EDR_EVENT_FILE_READ || !reason || !reason[0]) return;
+  /* A missing file path cannot support a truthful target-path assertion.  The
+   * one registered nullable-path reason retains the source identity without
+   * fabricating a filename. */
+  if (!br->file_path[0]) reason = EDR_P0_FILE_READ_REASON_CANONICAL_PATH_UNRESOLVED;
+  contract = edr_p0_source_only_reason_find(reason);
+  if (!contract || contract->stage != EDR_P0_SOURCE_ONLY_STAGE_COLLECTOR_EVIDENCE_GATE ||
+      strcmp(contract->gate_id, EDR_P0_FILE_READ_METADATA_GATE) != 0) {
+    return;
   }
-  out65[0] = '\0';
-  if (!process_hash_enabled() || !is_drive_path(path)) {
-    return -1;
+  snprintf(br->source_completeness, sizeof(br->source_completeness), "%s",
+           "NOT_EVALUABLE");
+  snprintf(br->collector_evidence_gate, sizeof(br->collector_evidence_gate), "%s",
+           EDR_P0_FILE_READ_METADATA_GATE);
+  snprintf(br->collector_evidence_reason, sizeof(br->collector_evidence_reason), "%s",
+           reason);
+}
+
+static const char *p0_file_read_live_generation_reason(const char *live_reason) {
+  if (!live_reason || !live_reason[0] ||
+      strcmp(live_reason, "etw_process_start_key_unavailable") == 0) {
+    return EDR_P0_FILE_READ_REASON_START_KEY_MISSING;
   }
-  FILE *f = fopen(path, "rb");
-  if (!f) {
-    return -1;
+  if (strcmp(live_reason, "process_start_key_mismatch") == 0 ||
+      strcmp(live_reason, "telemetry_pid_mismatch") == 0 ||
+      strcmp(live_reason, "live_creation_filetime_mismatch") == 0) {
+    return EDR_P0_FILE_READ_REASON_GENERATION_MISMATCH;
   }
-  if (!file_size_within_limit(f, process_hash_max_bytes())) {
-    fclose(f);
-    return -1;
+  return EDR_P0_FILE_READ_REASON_LIVE_GENERATION_UNAVAILABLE;
+}
+
+/* A live target query validates the target PID generation.  Kernel-Process
+ * Start supplies the target key in its payload; EVENT_HEADER extended data is
+ * intentionally not used here because it identifies the logging process.
+ * Kernel-File actor events use that key when the provider exposes it; the
+ * ARM64 schema may omit it. EventHeader.TimeStamp remains event time and is
+ * never a creation surrogate. */
+static const char *p0_process_path_basename(const char *path);
+
+/* The child handle and event lifetime have already been validated. Keep the
+ * numeric edge independent of optional parent image/command enrichment: a
+ * missed ProcessStart event must not leave a live, proven actor UNKNOWN. */
+static void p0_enrich_bound_parent_pid(EdrBehaviorRecord *br, HANDLE process,
+                                       const EdrLiveProcessGeneration *live) {
+  ProcessTreeEntry cached;
+  uint64_t event_ns = (uint64_t)br->event_time_ns;
+  const char *cause = "source_parent_preserved";
+  char reason[64];
+  uint32_t parent_pid = 0u;
+  uint8_t parent_state = EDR_PARENT_PID_UNKNOWN;
+  if (edr_pt_cache_snapshot_generation_at(br->pid, live->process_start_key,
+      event_ns, &cached) == 0 &&
+      cached.creation_filetime_100ns == live->creation_filetime_100ns) {
+    edr_parent_pid_merge(&br->ppid, &br->parent_pid_state,
+                         cached.ppid, cached.parent_pid_state);
+    switch (edr_parent_pid_effective_state(cached.ppid, cached.parent_pid_state)) {
+      case EDR_PARENT_PID_KNOWN: cause = "cache_parent_known"; break;
+      case EDR_PARENT_PID_EXPLICIT_ZERO: cause = "cache_parent_explicit_zero"; break;
+      case EDR_PARENT_PID_INVALID: cause = "cache_parent_invalid"; break;
+      case EDR_PARENT_PID_CONFLICT: cause = "cache_parent_conflict"; break;
+      default: break;
+    }
   }
-  EdrSha256Ctx ctx;
-  edr_sha256_init(&ctx);
-  uint8_t buf[32768];
-  size_t n;
-  while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
-    edr_sha256_update(&ctx, buf, n);
+  if (edr_parent_pid_effective_state(br->ppid, br->parent_pid_state) ==
+      EDR_PARENT_PID_UNKNOWN) {
+    (void)edr_process_parent_pid_query_live(process, live, &parent_pid,
+                                           &parent_state, reason, sizeof(reason));
+    edr_parent_pid_merge(&br->ppid, &br->parent_pid_state, parent_pid, parent_state);
+    cause = reason;
   }
-  if (ferror(f)) {
-    fclose(f);
-    out65[0] = '\0';
-    return -1;
+  if (edr_parent_pid_effective_state(br->ppid, br->parent_pid_state) !=
+      EDR_PARENT_PID_UNKNOWN) {
+    /* Retain only this proven child's numeric fact. Existing owner merge
+     * makes disagreements sticky; it never changes birth or resurrects exit.
+     * This path reads no parent process or optional sensitive context. */
+    if (edr_pt_cache_put_generation_with_parent_state(br->pid, br->ppid,
+        br->process_name, NULL, br->exe_path, NULL, event_ns,
+        live->process_start_key, live->creation_filetime_100ns,
+        edr_behavior_source_field_truncated(br, "source.exe_path") ||
+        edr_behavior_source_field_truncated(br, "source.image_path_canonical")
+            ? EDR_PTC_SOURCE_TRUNC_EXE_PATH : 0u, br->parent_pid_state) != 0) {
+      cause = "live_parent_cache_unavailable";
+    } else if (edr_pt_cache_snapshot_generation_at(br->pid, live->process_start_key,
+        event_ns, &cached) == 0 &&
+        cached.creation_filetime_100ns == live->creation_filetime_100ns) {
+      edr_parent_pid_merge(&br->ppid, &br->parent_pid_state,
+                           cached.ppid, cached.parent_pid_state);
+    }
   }
-  fclose(f);
-  uint8_t d[EDR_SHA256_DIGEST_LEN];
-  edr_sha256_final(&ctx, d);
-  static const char hx[] = "0123456789abcdef";
-  for (size_t i = 0; i < EDR_SHA256_DIGEST_LEN; i++) {
-    out65[i * 2u] = hx[(d[i] >> 4) & 0xfu];
-    out65[i * 2u + 1u] = hx[d[i] & 0xfu];
+  if (br->parent_pid_state == EDR_PARENT_PID_CONFLICT ||
+      br->parent_pid_state == EDR_PARENT_PID_INVALID)
+    edr_behavior_clear_parent_context(br);
+  edr_validation_trace_event(br, "parent_query", cause);
+}
+
+static int p0_bind_process_generation(EdrBehaviorRecord *br) {
+  apply_agent_ids_to_record(br);
+  HANDLE process = NULL;
+  FILETIME created, exited, kernel, user;
+  ULARGE_INTEGER observed;
+  EdrLiveProcessGeneration live;
+  uint64_t source_start_key;
+  uint64_t source_creation;
+  uint64_t event_unix_ns;
+  uint64_t creation_unix_ns;
+  char reason[64];
+  if (!edr_behavior_has_process_actor(br) ||
+      (br->type == EDR_EVENT_PROCESS_CREATE &&
+       !edr_process_create_is_lifecycle_authoritative(br))) {
+    return 0;
   }
-  out65[64] = '\0';
-  return 0;
+  source_start_key = br->process_start_key;
+  source_creation = br->process_creation_filetime_100ns;
+  if (!br->pid) {
+    snprintf(br->process_generation_source, sizeof(br->process_generation_source), "%s",
+             "live_process_pid_unavailable");
+    p0_mark_file_read_collector_evidence(
+        br, EDR_P0_FILE_READ_REASON_LIVE_GENERATION_UNAVAILABLE);
+    return 0;
+  }
+  process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, br->pid);
+  if (!process) {
+    if (p0_bind_file_read_cached_generation(br, source_start_key,
+                                            source_creation)) {
+      return 1;
+    }
+    snprintf(br->process_generation_source, sizeof(br->process_generation_source), "%s",
+             "live_process_open_failed");
+    p0_mark_file_read_collector_evidence(br,
+                                         EDR_P0_FILE_READ_REASON_LIVE_GENERATION_UNAVAILABLE);
+    return 0;
+  }
+  reason[0] = '\0';
+  memset(&live, 0, sizeof(live));
+  if (!edr_process_generation_query_live(process, &live, reason, sizeof(reason)) ||
+      live.pid != br->pid ||
+      (source_start_key != 0u && live.process_start_key != source_start_key) ||
+      !GetProcessTimes(process, &created, &exited, &kernel, &user)) {
+    const char *failure_reason =
+        live.pid != 0u && live.pid != br->pid ? "telemetry_pid_mismatch" :
+        (source_start_key != 0u && live.process_start_key != 0u &&
+         live.process_start_key != source_start_key ? "process_start_key_mismatch" :
+         (reason[0] ? reason : "live_generation_query_failed"));
+    CloseHandle(process);
+    if (p0_bind_file_read_cached_generation(br, source_start_key,
+                                            source_creation)) {
+      return 1;
+    }
+    snprintf(br->process_generation_source, sizeof(br->process_generation_source), "%s",
+             failure_reason);
+    p0_mark_file_read_collector_evidence(
+        br, p0_file_read_live_generation_reason(failure_reason));
+    return 0;
+  }
+  observed.LowPart = created.dwLowDateTime;
+  observed.HighPart = created.dwHighDateTime;
+  if (!live.creation_filetime_100ns || observed.QuadPart != live.creation_filetime_100ns ||
+      (source_creation != 0u && source_creation != live.creation_filetime_100ns)) {
+    CloseHandle(process);
+    if (p0_bind_file_read_cached_generation(br, source_start_key,
+                                            source_creation)) {
+      return 1;
+    }
+    snprintf(br->process_generation_source, sizeof(br->process_generation_source), "%s",
+             "live_creation_filetime_mismatch");
+    p0_mark_file_read_collector_evidence(br,
+                                         EDR_P0_FILE_READ_REASON_GENERATION_MISMATCH);
+    return 0;
+  }
+  creation_unix_ns = filetime_100ns_to_unix_ns(live.creation_filetime_100ns);
+  event_unix_ns = br->event_time_ns > 0 ? (uint64_t)br->event_time_ns : 0u;
+  /* A process-start event may be delivered late, but its recorded timestamp
+   * must stay close to and never materially predate the queried creation. A
+   * five-second bound covers observed Security/Kernel delivery skew without
+   * accepting an arbitrary current occupant of a reused PID. */
+  if (br->type == EDR_EVENT_PROCESS_CREATE &&
+      (!event_unix_ns || !creation_unix_ns ||
+       event_unix_ns + 100000000ULL < creation_unix_ns ||
+       event_unix_ns > creation_unix_ns + 5000000000ULL)) {
+    CloseHandle(process);
+    snprintf(br->process_generation_source, sizeof(br->process_generation_source), "%s",
+             "live_generation_event_time_mismatch");
+    return 0;
+  }
+  /* Kernel-File Read does not carry ProcessStartKey on every supported
+   * provider architecture. A live query is still generation-safe when the
+   * ETW event timestamp proves the current PID lifetime already existed at
+   * the time of the Read. A reused PID necessarily has a later creation
+   * FILETIME and is rejected here. */
+  if (br->type != EDR_EVENT_PROCESS_CREATE &&
+      !edr_process_generation_contains_event(live.creation_filetime_100ns, event_unix_ns)) {
+    CloseHandle(process);
+    if (p0_bind_file_read_cached_generation(br, source_start_key,
+                                            source_creation)) {
+      return 1;
+    }
+    snprintf(br->process_generation_source, sizeof(br->process_generation_source), "%s",
+             br->kernel_file_activity ? "file_activity_live_generation_event_time_mismatch"
+             : br->type == EDR_EVENT_FILE_READ ? "file_read_live_generation_event_time_mismatch"
+                                               : "network_live_generation_event_time_mismatch");
+    p0_mark_file_read_collector_evidence(
+        br, EDR_P0_FILE_READ_REASON_GENERATION_MISMATCH);
+    return 0;
+  }
+  if (p0_command_line_is_cached_preview(br)) {
+    /* A live actor may still have a truncated collector command. Consume the
+     * already captured fact first; do not force an extra OS query for it. */
+    (void)p0_bind_file_read_cached_generation(br, live.process_start_key,
+                                               live.creation_filetime_100ns);
+  }
+  if (!br->cmdline[0] || edr_behavior_source_field_truncated(br, "source.cmdline")) {
+    reason[0] = '\0';
+    char *command_line = edr_process_command_line_query_alloc(process, reason, sizeof(reason));
+    if (command_line) {
+      if (strlen(command_line) < sizeof(br->cmdline)) {
+        (void)p0_adopt_generation_command_fact(br, command_line, 0, "live_same_generation");
+      } else if (!br->cmdline[0] || strncmp(command_line, br->cmdline, strlen(br->cmdline)) == 0) {
+        br->process_start_key = live.process_start_key;
+        br->process_creation_filetime_100ns = live.creation_filetime_100ns;
+        int stored = edr_local_evidence_cache_save_command_fact(br, command_line) == 0;
+        copy_command_preview(br->cmdline, sizeof(br->cmdline), command_line);
+        /* Preview is never evaluable as the entire command. The uploader
+         * resolves the generation-bound fact, not this bounded field. */
+        edr_behavior_mark_source_truncated(br, "source.cmdline");
+        snprintf(br->command_line_origin, sizeof(br->command_line_origin), "%s",
+                 stored ? "live_same_generation_fact_preview" : "live_command_fact_store_failed");
+      }
+      free(command_line);
+    } else if (!br->cmdline[0]) {
+      /* The process may exit between ETW delivery and this bounded query.
+       * Keep the raw source, but never borrow a PID-only command line from a
+       * new process occupant or present an incomplete string as evaluable. */
+      snprintf(br->command_line_origin, sizeof(br->command_line_origin), "%s",
+               "live_same_generation_unavailable");
+    }
+  }
+  if (br->type != EDR_EVENT_PROCESS_CREATE) {
+    char actor_path[EDR_BR_STR_LONG];
+    /* The same handle already proved PID, StartKey, FILETIME and event-time
+     * order. A collector-cache miss must not leave a valid actor unnamed,
+     * nor may the target file path be substituted for its executable. */
+    if (!edr_windows_process_image_path_utf8(process, actor_path, sizeof(actor_path)) ||
+        !actor_path[0]) {
+      CloseHandle(process);
+      if (p0_bind_file_read_cached_generation(br, source_start_key,
+                                              source_creation)) {
+        return 1;
+      }
+      snprintf(br->process_generation_source, sizeof(br->process_generation_source),
+               "%s", "actor_image_unresolved");
+      p0_mark_file_read_collector_evidence(br, EDR_P0_FILE_READ_REASON_ACTOR_IMAGE_UNRESOLVED);
+      return 0;
+    }
+    copy_trunc(br->exe_path, sizeof(br->exe_path), actor_path);
+    copy_trunc(br->image_path_raw, sizeof(br->image_path_raw), actor_path);
+    copy_trunc(br->image_path_canonical, sizeof(br->image_path_canonical), actor_path);
+    copy_trunc(br->image_path_namespace, sizeof(br->image_path_namespace),
+               edr_windows_image_path_namespace(actor_path));
+    copy_trunc(br->process_name, sizeof(br->process_name), p0_process_path_basename(actor_path));
+    copy_trunc(br->image_path_resolution_status, sizeof(br->image_path_resolution_status), "RESOLVED");
+    copy_trunc(br->image_path_resolution_source, sizeof(br->image_path_resolution_source), "live_same_generation");
+  }
+  br->process_start_key = live.process_start_key;
+  br->process_creation_filetime_100ns = live.creation_filetime_100ns;
+  p0_enrich_bound_parent_pid(br, process, &live);
+  CloseHandle(process);
+  snprintf(br->process_generation_source, sizeof(br->process_generation_source), "%s",
+           br->type == EDR_EVENT_PROCESS_CREATE
+               ? (source_start_key != 0u ? "kernel_payload_live_telemetry"
+                                         : "target_live_telemetry")
+               : (source_start_key != 0u
+                      ? "etw_start_key_live_telemetry"
+                      : (br->kernel_file_activity ? "file_activity_pid_event_time_live_telemetry"
+                         : br->type == EDR_EVENT_FILE_READ ? "file_read_pid_event_time_live_telemetry"
+                                                        : "network_pid_event_time_live_telemetry")));
+  if (br->type == EDR_EVENT_FILE_READ || br->kernel_file_activity) {
+    br->file_actor_generation_validated = 1u;
+  }
+  return 1;
+}
+
+static const char *p0_process_path_basename(const char *path) {
+  const char *base = path;
+  if (!path) return "";
+  for (const char *cursor = path; *cursor; ++cursor) {
+    if (*cursor == '\\' || *cursor == '/') base = cursor + 1;
+  }
+  return base;
+}
+
+/* A parent which predates Agent startup has only a Toolhelp PID/name warmup
+ * entry.  Recover its generation from one live process handle, never from the
+ * PID alone: telemetry StartKey, telemetry/CreateProcess FILETIME and the
+ * queried image path all belong to that handle.  A replacement which reused
+ * the PID after the child was created is rejected by the creation-time order. */
+static int p0_resolve_live_parent_generation(EdrBehaviorRecord *child,
+                                             ProcessTreeEntry *out_parent) {
+  HANDLE process = NULL;
+  FILETIME created, exited, kernel, user;
+  ULARGE_INTEGER observed;
+  EdrLiveProcessGeneration live;
+  char path[EDR_BR_STR_LONG];
+  char *cmdline = NULL;
+  char reason[64];
+  uint64_t parent_creation_ns;
+  uint64_t child_event_ns;
+  uint64_t child_birth_ns;
+  uint64_t parent_exit_ns;
+  uint64_t verified_at_ns;
+  FILETIME verified_at;
+  if (out_parent) memset(out_parent, 0, sizeof(*out_parent));
+  if (!child || !out_parent || child->type != EDR_EVENT_PROCESS_CREATE ||
+      child->ppid == 0u || child->process_creation_filetime_100ns == 0u) {
+    return 0;
+  }
+  process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, child->ppid);
+  if (!process) return 0;
+  GetSystemTimeAsFileTime(&verified_at);
+  memset(&live, 0, sizeof(live));
+  reason[0] = '\0';
+  if (!edr_process_generation_query_live(process, &live, reason, sizeof(reason)) ||
+      live.pid != child->ppid || live.process_start_key == 0u ||
+      live.creation_filetime_100ns == 0u ||
+      !GetProcessTimes(process, &created, &exited, &kernel, &user)) {
+    CloseHandle(process);
+    return 0;
+  }
+  observed.LowPart = created.dwLowDateTime;
+  observed.HighPart = created.dwHighDateTime;
+  if (observed.QuadPart != live.creation_filetime_100ns ||
+      live.creation_filetime_100ns > child->process_creation_filetime_100ns ||
+      !edr_windows_process_image_path_utf8(process, path, sizeof(path)) || !path[0]) {
+    CloseHandle(process);
+    return 0;
+  }
+  parent_creation_ns = filetime_100ns_to_unix_ns(live.creation_filetime_100ns);
+  child_birth_ns = filetime_100ns_to_unix_ns(child->process_creation_filetime_100ns);
+  parent_exit_ns = filetime_100ns_to_unix_ns(
+      ((uint64_t)exited.dwHighDateTime << 32u) | exited.dwLowDateTime);
+  verified_at_ns = filetime_100ns_to_unix_ns(
+      ((uint64_t)verified_at.dwHighDateTime << 32u) | verified_at.dwLowDateTime);
+  child_event_ns = child->event_time_ns > 0 ? (uint64_t)child->event_time_ns : 0u;
+  if (parent_creation_ns == 0u || child_event_ns == 0u || child_birth_ns == 0u ||
+      (parent_exit_ns && parent_exit_ns < child_birth_ns) ||
+      parent_creation_ns > child_event_ns + 100000000ULL) {
+    CloseHandle(process);
+    return 0;
+  }
+  if (!parent_exit_ns && verified_at_ns < child_birth_ns) {
+    /* A clock-discontinuous future birth cannot acquire a fabricated alive
+     * witness. Preserve PPID and leave parent text explicitly unproved. */
+    edr_validation_trace_event(child, "parent_context", "parent_clock_order_unproven");
+    CloseHandle(process);
+    return 0;
+  }
+  reason[0] = '\0';
+  cmdline = edr_process_command_line_query_alloc(process, reason, sizeof(reason));
+  CloseHandle(process);
+  memset(out_parent, 0, sizeof(*out_parent));
+  out_parent->pid = child->ppid;
+  out_parent->process_start_key = live.process_start_key;
+  out_parent->creation_filetime_100ns = live.creation_filetime_100ns;
+  out_parent->start_time_ns = parent_creation_ns;
+  out_parent->last_seen_ns = child_event_ns;
+  out_parent->exit_time_ns = parent_exit_ns;
+  out_parent->exit_time_observed = parent_exit_ns != 0u;
+  out_parent->verified_alive_until_ns = parent_exit_ns ? 0u : verified_at_ns;
+  snprintf(out_parent->process_name, sizeof(out_parent->process_name), "%s",
+           p0_process_path_basename(path));
+  copy_command_preview(out_parent->cmdline, sizeof(out_parent->cmdline), cmdline ? cmdline : "");
+  if (cmdline && strlen(cmdline) >= sizeof(out_parent->cmdline)) {
+    EdrBehaviorRecord *identity = (EdrBehaviorRecord *)calloc(1u, sizeof(*identity));
+    int stored = 0;
+    out_parent->source_truncation_mask |= EDR_PTC_SOURCE_TRUNC_CMDLINE;
+    if (identity) {
+      copy_trunc(identity->endpoint_id, sizeof(identity->endpoint_id), child->endpoint_id);
+      copy_trunc(identity->tenant_id, sizeof(identity->tenant_id), child->tenant_id);
+      identity->pid = child->ppid;
+      identity->process_start_key = live.process_start_key;
+      identity->process_creation_filetime_100ns = live.creation_filetime_100ns;
+      stored = edr_local_evidence_cache_save_command_fact(identity, cmdline) == 0;
+      free(identity);
+    }
+    /* A failed conflict write must not resolve this observation to an older
+     * full tail merely because both command previews match. */
+    if (!stored) edr_behavior_mark_source_truncated(child, "source.parent_command_fact");
+  }
+  snprintf(out_parent->exe_path, sizeof(out_parent->exe_path), "%s", path);
+  (void)edr_pt_cache_put_generation(
+      child->ppid, 0u, p0_process_path_basename(path), cmdline, path, NULL,
+      parent_creation_ns, live.process_start_key, live.creation_filetime_100ns);
+  if (parent_exit_ns)
+    (void)edr_pt_cache_mark_exit_generation(child->ppid, live.process_start_key,
+                                            parent_exit_ns);
+  else
+    (void)edr_pt_cache_mark_alive_generation(child->ppid, live.process_start_key,
+        live.creation_filetime_100ns, out_parent->verified_alive_until_ns);
+  {
+    ProcessTreeEntry retained;
+    if (edr_pt_cache_snapshot_generation_at(child->ppid, live.process_start_key,
+            parent_creation_ns, &retained) == 0 && retained.generation_conflict)
+      out_parent->generation_conflict = 1u;
+  }
+  free(cmdline);
+  /* The current record is already bound by the validated live handle. Cache
+   * pressure or an older same-generation timestamp must not erase that fact;
+   * insertion is best-effort only for later descendants. */
+  return 1;
+}
+
+static int enrich_process_token_identity(EdrBehaviorRecord *br) {
+  HANDLE process = NULL;
+  HANDLE token = NULL;
+  TOKEN_USER *token_user = NULL;
+  DWORD required = 0u;
+  TOKEN_STATISTICS statistics;
+  DWORD statistics_size = 0u;
+  LPSTR sid = NULL;
+  char account[EDR_BR_STR_SHORT];
+  char domain[EDR_BR_STR_SHORT];
+  DWORD account_cap = (DWORD)sizeof(account);
+  DWORD domain_cap = (DWORD)sizeof(domain);
+  SID_NAME_USE sid_use;
+  int resolved = 0;
+  uint64_t actual_creation_filetime = 0u;
+  char live_path[EDR_BR_STR_LONG];
+  char correlated_target_sid[EDR_BR_STR_SHORT];
+  char correlated_target_logon[64];
+  DWORD open_error = ERROR_SUCCESS;
+  int validate_4688_target = 0;
+  int target_4688_mismatch = 0;
+  int path_invalid_utf8 = 0;
+  int preserve_identity;
+
+  if (!edr_behavior_has_process_actor(br) || br->pid == 0u) {
+    return 0;
+  }
+  preserve_identity = strcmp(br->identity_quality, "target_4688") != 0 &&
+                      (br->username[0] || br->user_sid[0]);
+  memset(correlated_target_sid, 0, sizeof(correlated_target_sid));
+  memset(correlated_target_logon, 0, sizeof(correlated_target_logon));
+  validate_4688_target = strcmp(br->identity_quality, "target_4688") == 0;
+  if (validate_4688_target) {
+    /* A 4688 has no raw ProcessStartKey.  It is only advisory until the live
+     * token of the already StartKey/FILETIME/path-bound process agrees
+     * with both Target Subject values.  This prevents delayed A/then-PID-reuse
+     * B 4688 records from lending B an A identity. */
+    snprintf(correlated_target_sid, sizeof(correlated_target_sid), "%s", br->user_sid);
+    snprintf(correlated_target_logon, sizeof(correlated_target_logon), "%s", br->logon_id);
+    /* Do not let raw Security data survive a failed live validation.  The
+     * fields below are repopulated only from the exact-bound process token. */
+    br->username[0] = '\0';
+    br->domain[0] = '\0';
+    br->user_sid[0] = '\0';
+    br->logon_id[0] = '\0';
+    if (!correlated_target_sid[0] || !correlated_target_logon[0]) {
+      snprintf(br->identity_source, sizeof(br->identity_source), "%s",
+               "target_4688_incomplete");
+      snprintf(br->identity_quality, sizeof(br->identity_quality), "%s", "unavailable");
+      snprintf(br->source_completeness, sizeof(br->source_completeness), "%s",
+               "NOT_EVALUABLE");
+      return 0;
+    }
+  }
+  if (br->image_path_canonical[0] &&
+      edr_windows_utf8_path_compare_ci(br->image_path_canonical,
+                                        br->image_path_canonical) ==
+          EDR_WINDOWS_UTF8_PATH_COMPARE_INVALID_UTF8) {
+    path_invalid_utf8 = 1;
+    goto done;
+  }
+  if (preserve_identity) {
+    DWORD account_error = ERROR_SUCCESS;
+    if (edr_process_snapshot_account_name(br, &account_error) < 0) {
+      /* Retain SID/LUID and provenance on name-service failure. */
+      static uint64_t account_name_failures;
+      uint64_t count = ++account_name_failures;
+      if (count <= 4u || (count & (count - 1u)) == 0u) {
+        fprintf(stderr, "[preprocess] startup account name unavailable event=%s error=%lu count=%llu\n",
+                br->event_id, (unsigned long)account_error, (unsigned long long)count);
+      }
+    }
+  }
+  if (preserve_identity && br->integrity_level[0] && br->token_elevation != 0u) {
+    return 0;
+  }
+  if (!br->process_start_key || !br->process_creation_filetime_100ns ||
+      !br->image_path_canonical[0]) {
+    open_error = ERROR_INVALID_PARAMETER;
+    goto done;
+  }
+  process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, br->pid);
+  if (!process) {
+    open_error = GetLastError();
+    goto done;
+  }
+  {
+    FILETIME created, exited, kernel, user;
+    ULARGE_INTEGER created_value;
+    uint64_t telemetry_creation = 0u;
+    char generation_reason[64];
+    generation_reason[0] = '\0';
+    if (!edr_process_generation_validate_live(process, br->pid, br->process_start_key,
+                                              &telemetry_creation, generation_reason,
+                                              sizeof(generation_reason)) ||
+        !GetProcessTimes(process, &created, &exited, &kernel, &user)) {
+      open_error = GetLastError();
+      goto done;
+    }
+    created_value.LowPart = created.dwLowDateTime;
+    created_value.HighPart = created.dwHighDateTime;
+    actual_creation_filetime = created_value.QuadPart;
+    if (!actual_creation_filetime || actual_creation_filetime != telemetry_creation ||
+        actual_creation_filetime != br->process_creation_filetime_100ns) {
+      open_error = ERROR_INVALID_PARAMETER;
+      goto done;
+    }
+    if (!edr_windows_process_image_path_utf8(process, live_path, sizeof(live_path))) {
+      open_error = GetLastError();
+      path_invalid_utf8 = open_error == ERROR_NO_UNICODE_TRANSLATION;
+      goto done;
+    }
+    {
+      EdrWindowsUtf8PathCompareResult path_compare =
+          edr_windows_utf8_path_compare_ci(live_path, br->image_path_canonical);
+      if (path_compare != EDR_WINDOWS_UTF8_PATH_COMPARE_MATCH) {
+        path_invalid_utf8 = path_compare == EDR_WINDOWS_UTF8_PATH_COMPARE_INVALID_UTF8;
+        open_error = path_invalid_utf8 ? ERROR_NO_UNICODE_TRANSLATION : ERROR_INVALID_PARAMETER;
+        goto done;
+      }
+    }
+  }
+  for (uint32_t i = 0u; i < EDR_P0_TOKEN_IDENTITY_CACHE; i++) {
+    /* Permissions can change during a lifetime. Reuse this startup snapshot
+     * only for the corresponding ProcessCreate enrichment, not later I/O. */
+    if (br->type != EDR_EVENT_PROCESS_CREATE || preserve_identity) break;
+    EdrP0TokenIdentityCacheEntry *entry = &s_p0_token_identity_cache[i];
+    if (!p0_token_identity_cache_same_generation(entry, br)) {
+      continue;
+    }
+    if (validate_4688_target &&
+        (strcmp(entry->user_sid, correlated_target_sid) != 0 ||
+         strcmp(entry->logon_id, correlated_target_logon) != 0)) {
+      target_4688_mismatch = 1;
+      open_error = ERROR_INVALID_DATA;
+      goto done;
+    }
+    snprintf(br->username, sizeof(br->username), "%s", entry->username);
+    snprintf(br->domain, sizeof(br->domain), "%s", entry->domain);
+    snprintf(br->user_sid, sizeof(br->user_sid), "%s", entry->user_sid);
+    snprintf(br->logon_id, sizeof(br->logon_id), "%s", entry->logon_id);
+    snprintf(br->integrity_level, sizeof(br->integrity_level), "%s", entry->integrity_level);
+    br->token_elevation = entry->token_elevation;
+    snprintf(br->identity_source, sizeof(br->identity_source), "%s",
+             validate_4688_target ? "token_cache_4688_validated" : "token_cache");
+    snprintf(br->identity_quality, sizeof(br->identity_quality), "%s", "token_sid");
+    resolved = 1;
+    goto done;
+  }
+  if (!OpenProcessToken(process, TOKEN_QUERY, &token)) {
+    open_error = GetLastError();
+    goto done;
+  }
+  if (preserve_identity) {
+    char level[sizeof(br->integrity_level)];
+    uint32_t elevation;
+    /* An existing account field must not suppress independently available
+     * permissions, nor may enrichment replace source identity on failure. */
+    if (edr_token_permissions_query(token, level, sizeof(level), &elevation)) {
+      if (!br->integrity_level[0])
+        snprintf(br->integrity_level, sizeof(br->integrity_level), "%s", level);
+      if (!br->token_elevation) br->token_elevation = elevation;
+      resolved = 1;
+    }
+    goto done;
+  }
+  (void)GetTokenInformation(token, TokenUser, NULL, 0u, &required);
+  if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || required == 0u) {
+    goto done;
+  }
+  token_user = (TOKEN_USER *)malloc(required);
+  if (!token_user || !GetTokenInformation(token, TokenUser, token_user, required, &required) ||
+      !ConvertSidToStringSidA(token_user->User.Sid, &sid) || !sid || !sid[0]) {
+    goto done;
+  }
+  snprintf(br->user_sid, sizeof(br->user_sid), "%s", sid);
+  if (LookupAccountSidA(NULL, token_user->User.Sid, account, &account_cap, domain, &domain_cap,
+                        &sid_use)) {
+    snprintf(br->domain, sizeof(br->domain), "%s", domain);
+    if (domain[0]) {
+      snprintf(br->username, sizeof(br->username), "%s\\%s", domain, account);
+    } else {
+      snprintf(br->username, sizeof(br->username), "%s", account);
+    }
+  }
+  if (GetTokenInformation(token, TokenStatistics, &statistics, sizeof(statistics), &statistics_size)) {
+    snprintf(br->logon_id, sizeof(br->logon_id), "0x%08lx%08lx",
+             (unsigned long)statistics.AuthenticationId.HighPart,
+             (unsigned long)statistics.AuthenticationId.LowPart);
+  }
+  /* Capture permissions from the same validated token while the actor is
+   * alive. A later 4688 join is enrichment, not a prerequisite for these
+   * independently available facts. */
+  {
+    char level[sizeof(br->integrity_level)];
+    uint32_t elevation;
+    if (edr_token_permissions_query(token, level, sizeof(level), &elevation)) {
+      snprintf(br->integrity_level, sizeof(br->integrity_level), "%s", level);
+      br->token_elevation = elevation;
+    }
+  }
+  if (validate_4688_target &&
+      (strcmp(br->user_sid, correlated_target_sid) != 0 ||
+       strcmp(br->logon_id, correlated_target_logon) != 0)) {
+    target_4688_mismatch = 1;
+    open_error = ERROR_INVALID_DATA;
+    goto done;
+  }
+  snprintf(br->identity_source, sizeof(br->identity_source), "%s",
+           validate_4688_target ? "token_query_4688_validated" : "token_query");
+  snprintf(br->identity_quality, sizeof(br->identity_quality), "%s", "token_sid");
+  resolved = 1;
+done:
+  if (sid) {
+    LocalFree(sid);
+  }
+  free(token_user);
+  if (token) {
+    CloseHandle(token);
+  }
+  if (process) {
+    CloseHandle(process);
+  }
+  if (resolved && !preserve_identity) {
+    EdrP0TokenIdentityCacheEntry *entry =
+        &s_p0_token_identity_cache[s_p0_token_identity_next++ % EDR_P0_TOKEN_IDENTITY_CACHE];
+    memset(entry, 0, sizeof(*entry));
+    entry->pid = br->pid;
+    entry->process_start_key = br->process_start_key;
+    entry->process_creation_filetime_100ns = actual_creation_filetime;
+    snprintf(entry->canonical_path, sizeof(entry->canonical_path), "%s", br->image_path_canonical);
+    snprintf(entry->username, sizeof(entry->username), "%s", br->username);
+    snprintf(entry->domain, sizeof(entry->domain), "%s", br->domain);
+    snprintf(entry->user_sid, sizeof(entry->user_sid), "%s", br->user_sid);
+    snprintf(entry->logon_id, sizeof(entry->logon_id), "%s", br->logon_id);
+    snprintf(entry->integrity_level, sizeof(entry->integrity_level), "%s", br->integrity_level);
+    entry->token_elevation = br->token_elevation;
+    entry->valid = 1u;
+  } else if (!preserve_identity) {
+    if (path_invalid_utf8) {
+      br->username[0] = '\0';
+      br->domain[0] = '\0';
+      br->user_sid[0] = '\0';
+      br->logon_id[0] = '\0';
+      snprintf(br->identity_source, sizeof(br->identity_source), "%s",
+               validate_4688_target ? "target_4688_live_path_invalid_utf8" :
+                                      "token_path_invalid_utf8");
+      snprintf(br->identity_quality, sizeof(br->identity_quality), "%s", "unavailable");
+      snprintf(br->image_path_resolution_source, sizeof(br->image_path_resolution_source),
+               "%s", "invalid_utf8");
+      snprintf(br->image_path_resolution_status, sizeof(br->image_path_resolution_status),
+               "%s", "NOT_EVALUABLE");
+      snprintf(br->source_completeness, sizeof(br->source_completeness), "%s",
+               "NOT_EVALUABLE");
+    } else if (validate_4688_target) {
+      br->username[0] = '\0';
+      br->domain[0] = '\0';
+      br->user_sid[0] = '\0';
+      br->logon_id[0] = '\0';
+      snprintf(br->identity_source, sizeof(br->identity_source), "%s",
+               target_4688_mismatch ? "target_4688_live_mismatch" :
+                                       "target_4688_live_unavailable");
+      snprintf(br->identity_quality, sizeof(br->identity_quality), "%s", "unavailable");
+      snprintf(br->source_completeness, sizeof(br->source_completeness), "%s",
+               "NOT_EVALUABLE");
+    } else {
+      snprintf(br->identity_source, sizeof(br->identity_source), "%s",
+               open_error == ERROR_ACCESS_DENIED ? "token_access_denied" : "token_query");
+      snprintf(br->identity_quality, sizeof(br->identity_quality), "%s",
+               open_error == ERROR_ACCESS_DENIED ? "access_denied" : "unavailable");
+    }
+  }
+  return resolved;
+}
+#endif
+
+static const char *p0_process_create_not_evaluable_reason(const EdrBehaviorRecord *br) {
+#ifdef _WIN32
+  if (!br || br->type != EDR_EVENT_PROCESS_CREATE) {
+    return NULL;
+  }
+  if (br->is_security_4688) {
+    return "security_4688_enrichment";
+  }
+  /* The current authenticated IR has no artifact hash/signature/file-id
+   * predicates.  A background pathname-snapshot timeout therefore cannot
+   * suppress an otherwise complete chain/cmd/user detection.  Terminal block
+   * authority is separately rejected in the direct emitter and policy layer. */
+  if (strcmp(br->identity_source, "target_4688_live_mismatch") == 0) {
+    return "target_4688_live_identity_mismatch";
+  }
+  if (strcmp(br->identity_source, "target_4688_incomplete") == 0) {
+    return "target_4688_identity_incomplete";
+  }
+  if (strcmp(br->identity_source, "target_4688_live_unavailable") == 0) {
+    return "target_4688_live_identity_unavailable";
+  }
+  if (strcmp(br->identity_source, "target_4688_live_path_invalid_utf8") == 0) {
+    return "target_4688_live_identity_unavailable";
+  }
+  if (strcmp(br->identity_source, "token_path_invalid_utf8") == 0) {
+    return "image_path_not_resolved";
+  }
+  /* A parser or record-boundary omission is named in source_truncated_fields.
+   * It remains authoritative even if a later coalescer stage records a
+   * correlation status in source_completeness. */
+  if (strcmp(br->source_completeness, "TRUNCATED") == 0 ||
+      br->source_truncated_fields[0] != '\0') {
+    return "source_fields_truncated";
+  }
+  if (strcmp(br->source_completeness, "NOT_EVALUABLE") == 0) {
+    return "process_generation_or_correlation_unavailable";
+  }
+  if (strcmp(br->source_completeness, "COALESCE_BACKPRESSURE") == 0) {
+    return "coalescer_backpressure";
+  }
+  if (!br->process_creation_filetime_100ns) {
+    return "missing_process_generation";
+  }
+  if ((br->image_path_raw[0] && strcmp(br->image_path_resolution_status, "RESOLVED") != 0) ||
+      strcmp(br->image_path_resolution_status, "NOT_EVALUABLE") == 0) {
+    return "image_path_not_resolved";
+  }
+  if (!br->process_name[0] || !br->exe_path[0]) {
+    return "missing_process_identity";
+  }
+  if (!br->cmdline[0]) {
+    return "missing_cmdline";
+  }
+  if (br->ppid == 0u || strcmp(br->parent_resolution_status, "RESOLVED") != 0 ||
+      !br->parent_path[0] || !br->parent_creation_time[0]) {
+    return "missing_parent_generation";
+  }
+  if (strcmp(br->identity_quality, "target_4688") != 0 &&
+      strcmp(br->identity_quality, "token_sid") != 0) {
+    return strcmp(br->identity_quality, "creator_fallback") == 0
+        ? "creator_only_identity" : "missing_target_identity";
+  }
+  if (!br->username[0] && !br->user_sid[0]) {
+    return "missing_target_identity";
+  }
+#else
+  (void)br;
+#endif
+  return NULL;
+}
+
+static void p0_mark_not_evaluable(EdrBehaviorRecord *br, const char *reason) {
+  EdrBehaviorRecord built;
+  if (!br || !reason) return;
+  if (!edr_p0_source_only_build_pre_evaluation_record(br, reason, &built)) {
+    fprintf(stderr, "[P0] unregistered or malformed pre-evaluation reason rejected: %s\n",
+            reason);
+    return;
+  }
+  *br = built;
 }
 
 static void enrich_process_integrity_context(EdrBehaviorRecord *br) {
-  if (!br || br->type != EDR_EVENT_PROCESS_CREATE || br->pid == 0u) {
+  if (!edr_behavior_has_process_actor(br) || br->pid == 0u) {
     return;
   }
-  if (!br->parent_name[0] && br->ppid > 0u) {
-    (void)enrich_parent_info_by_pid(br->ppid, br->parent_name, sizeof(br->parent_name),
-                                    br->parent_path, sizeof(br->parent_path));
+#ifdef _WIN32
+  if (!br->process_start_key || !br->process_creation_filetime_100ns) {
+    (void)p0_enrich_parent_context(br, NULL);
+    return;
   }
-  (void)edr_pt_cache_put(br->pid, br->ppid, br->process_name, br->cmdline, br->exe_path,
-                         br->parent_name, (uint64_t)(br->event_time_ns > 0 ? br->event_time_ns : 0));
-  {
+#else
+  if (br->type != EDR_EVENT_PROCESS_CREATE) return;
+#endif
+  uint64_t child_birth_ns = filetime_100ns_to_unix_ns(br->process_creation_filetime_100ns);
+  uint64_t parent_selector_ns = child_birth_ns != 0u ? child_birth_ns
+      : (uint64_t)(br->event_time_ns > 0 ? br->event_time_ns : 0);
+#ifdef _WIN32
+  int parent_verified = p0_enrich_parent_context(br, p0_resolve_live_parent_generation);
+#else
+  int parent_verified = p0_enrich_parent_context(br, NULL);
+#endif
+  if (edr_process_create_is_lifecycle_authoritative(br) && br->process_start_key != 0u &&
+      br->process_creation_filetime_100ns != 0u) {
+    uint8_t provenance = (edr_behavior_source_field_truncated(br, "source.cmdline")
+                              ? EDR_PTC_SOURCE_TRUNC_CMDLINE : 0u) |
+                         ((edr_behavior_source_field_truncated(br, "source.exe_path") ||
+                           edr_behavior_source_field_truncated(br, "source.image_path_canonical"))
+                              ? EDR_PTC_SOURCE_TRUNC_EXE_PATH : 0u);
+    (void)edr_pt_cache_put_generation_with_parent_state(
+        br->pid, br->ppid, br->process_name, br->cmdline, br->exe_path, br->parent_name,
+        (uint64_t)(br->event_time_ns > 0 ? br->event_time_ns : 0), br->process_start_key,
+        br->process_creation_filetime_100ns, provenance, br->parent_pid_state);
+    ProcessTreeEntry own;
+    if (edr_pt_cache_snapshot_generation_at(br->pid, br->process_start_key,
+        (uint64_t)(br->event_time_ns > 0 ? br->event_time_ns : 0), &own) == 0 &&
+        own.creation_filetime_100ns == br->process_creation_filetime_100ns) {
+      edr_parent_pid_merge(&br->ppid, &br->parent_pid_state, own.ppid, own.parent_pid_state);
+      if (br->parent_pid_state == EDR_PARENT_PID_CONFLICT ||
+          br->parent_pid_state == EDR_PARENT_PID_INVALID)
+        edr_behavior_clear_parent_context(br);
+    }
+  }
+  if (parent_verified && edr_behavior_parent_pid_usable(br)) {
     uint32_t chain_depth = 0u;
-    edr_pt_cache_fill_record(br->pid,
-                             br->grandparent_name, sizeof(br->grandparent_name),
-                             br->grandparent_path, sizeof(br->grandparent_path),
-                             &br->grandparent_pid,
-                             br->parent_cmdline, sizeof(br->parent_cmdline),
-                             &chain_depth);
-    if (chain_depth > 0u) {
+    uint8_t provenance = 0u;
+    edr_pt_cache_fill_record_at_with_provenance(
+        br->pid, parent_selector_ns,
+        br->grandparent_name, sizeof(br->grandparent_name), br->grandparent_path,
+        sizeof(br->grandparent_path), &br->grandparent_pid, NULL,
+        0u, &chain_depth, &provenance);
+    if (provenance & EDR_PTC_RECORD_TRUNC_GRANDPARENT_PATH)
+      edr_behavior_mark_source_truncated(br, "source.grandparent_path");
+    if (chain_depth > 0u
+#ifdef __linux__
+        && !br->process_chain_depth_observed
+#endif
+       ) {
       br->process_chain_depth = chain_depth;
     }
   }
   if (!br->process_creation_time[0]) {
-    format_record_time_ns(br->event_time_ns, br->process_creation_time, sizeof(br->process_creation_time));
+    edr_behavior_format_time_ns((int64_t)(br->process_creation_filetime_100ns
+                                        ? filetime_100ns_to_unix_ns(
+                                              br->process_creation_filetime_100ns)
+                                        : (uint64_t)(br->event_time_ns > 0 ?
+                                                         br->event_time_ns : 0)),
+                          br->process_creation_time, sizeof(br->process_creation_time));
   }
-  if (!br->exe_hash[0] && br->exe_path[0]) {
-    (void)hash_file_sha256_bounded(br->exe_path, br->exe_hash);
-  }
+  /* Hashing and Authenticode verification run in process_evidence_worker.
+   * This worker is also used by the coalescer deadline, never by an ETW
+   * callback or this hot preprocess path. */
+#ifdef _WIN32
+  (void)enrich_process_token_identity(br);
+#endif
 }
 
 static void log_p0_runtime_state(void) {
+  EdrP0RuleIrBinding binding;
   edr_p0_rule_ir_lazy_init();
+  edr_p0_rule_register_projection_authority();
   const char *ir_source = "";
   const char *ir_sha256 = "";
   size_t ir_plain_size = 0u;
   (void)edr_p0_rule_ir_get_bundle_info(&ir_source, &ir_plain_size, &ir_sha256);
+  memset(&binding, 0, sizeof(binding));
+  (void)edr_p0_rule_ir_get_binding(&binding);
   fprintf(stderr, "[P0] direct_emit=%s ir_ready=%d rules=%d bundle=%s ir_plain_size=%zu ir_sha256=%s ir_source=%s\n",
           p0_direct_emit_enabled() ? "on" : "off",
           edr_p0_rule_ir_is_ready(),
           edr_p0_rule_ir_rule_count(),
-          EDR_P0_RULES_BUNDLE_VERSION,
+          binding.rules_bundle_version[0] ? binding.rules_bundle_version : "unknown",
           ir_plain_size,
           (ir_sha256 && ir_sha256[0]) ? ir_sha256 : "unknown",
           (ir_source && ir_source[0]) ? ir_source : "unknown");
+}
+
+static uint8_t *pmfe_result_wire(const uint8_t *frame,size_t length,char batch_id[128]) {
+  if (!frame || !length || length>EDR_EGRESS_FRAME_MAX) return NULL;
+  uint8_t *wire=malloc(length+16u);
+  if (!wire) return NULL;
+  uint32_t words[4]={EDR_TRANSPORT_BATCH_MAGIC_RAW,1u,(uint32_t)length+4u,(uint32_t)length};
+  for (size_t i=0;i<4u;++i) for (size_t j=0;j<4u;++j) wire[4u*i+j]=(uint8_t)(words[i]>>(8u*j));
+  memcpy(wire+16u,frame,length);
+  if (!edr_behavior_durable_wire_batch_id("pmfe-result-v1",wire,length+16u,batch_id,128u)) {
+    free(wire); return NULL;
+  }
+  return wire;
+}
+static int pmfe_enqueue_result_frame(const uint8_t *frame,size_t length) {
+  char batch_id[128]; uint8_t *wire=pmfe_result_wire(frame,length,batch_id);
+  int ok=wire &&
+      edr_storage_queue_enqueue(batch_id,wire,length+16u,0,1)==EDR_OK;
+  free(wire); return ok;
+}
+
+static void poll_pmfe_followup_recovery(void) {
+  EdrPmfeFollowupTask task;
+  /* One bounded scan lease and one result handoff per preprocess turn. No
+   * evidence-owner mutex is held while entering the PMFE or queue owners. */
+  if (edr_local_evidence_cache_pmfe_take_task(&task) &&
+      edr_pmfe_submit_associated_scan(&task)<0)
+    edr_local_evidence_cache_pmfe_note_submit_failure(&task);
+  uint8_t *frame=NULL; size_t length=0;
+  int recovery=edr_local_evidence_cache_pmfe_replay_result(&frame,&length);
+  if (recovery==1) {
+    char reason[96];
+    if (edr_egress_frame_validate(frame,length,reason,sizeof(reason)) &&
+        !pmfe_enqueue_result_frame(frame,length))
+      fprintf(stderr,"[pmfe] durable result handoff failed; exact local wire retained\n");
+  } else if (recovery==2) {
+    char batch_id[128]; uint8_t *wire=pmfe_result_wire(frame,length,batch_id);
+    if (wire && edr_storage_queue_batch_presence(batch_id,wire,length+16u)==0)
+      (void)edr_local_evidence_cache_pmfe_queue_removed(frame,length);
+    free(wire);
+  }
+  free(frame);
 }
 
 static void emit_behavior_record(const EdrBehaviorRecord *br) {
   if (!br) {
     return;
   }
-  uint8_t buf[16384];
+  uint8_t *buf = (uint8_t *)malloc(EDR_EVENT_BATCH_CAP);
+  if (!buf) {
+    fprintf(stderr, "[preprocess] event encoding allocation failed event=%s\n", br->event_id);
+    return;
+  }
   size_t n = 0;
   const char *enc = getenv("EDR_BEHAVIOR_ENCODING");
   if (!enc || enc[0] == '\0' || strcmp(enc, "protobuf") == 0) {
 #ifdef EDR_HAVE_NANOPB
-    n = edr_behavior_record_encode_protobuf(br, buf, sizeof(buf));
+    n = edr_behavior_record_encode_frame(br, NULL, buf, EDR_EVENT_BATCH_CAP);
 #endif
-    if (n == 0) {
-      n = edr_behavior_wire_encode(br, buf, sizeof(buf));
-    }
   } else if (enc && strcmp(enc, "protobuf_c") == 0) {
-    n = edr_behavior_record_encode_protobuf_c(br, buf, sizeof(buf));
-    if (n == 0) {
-      n = edr_behavior_wire_encode(br, buf, sizeof(buf));
-    }
+    n = edr_behavior_record_encode_frame(br, NULL, buf, EDR_EVENT_BATCH_CAP);
   } else {
-    n = edr_behavior_wire_encode(br, buf, sizeof(buf));
+    n = edr_behavior_wire_encode(br, buf, EDR_EVENT_BATCH_CAP);
   }
   if (n > 0) {
-    (void)edr_event_batch_push(buf, n);
+    if (edr_local_evidence_cache_pmfe_result_pending(br)) {
+      int bound=edr_local_evidence_cache_pmfe_bind_result(br,buf,n)==0;
+      /* Even a binding fault retains the complete frame with the immutable
+       * queue owner; the send guard holds it and cannot infer an ACK. */
+      if (!pmfe_enqueue_result_frame(buf,n))
+        fprintf(stderr,"[pmfe] result queue handoff failed; durable association recovery pending\n");
+      else if (!bound)
+        fprintf(stderr,"[pmfe] result association commit failed; complete queued wire held locally\n");
+      free(buf); return;
+    }
+    char reason[96];
+    if (!edr_egress_frame_validate(buf, n, reason, sizeof(reason))) {
+      /* Detectors, generation-bound cache, AVE and local forensic consumers
+       * ran above. Only actual source+alert frames enter the sending batch;
+       * plain heuristic candidates stay with their existing local owner. */
+      edr_p0_rule_observe_validation_stage(br, "telemetry_disposition", reason);
+    } else if (edr_event_batch_push(buf, n) != 0) {
+      fprintf(stderr, "[preprocess] batch admission failed event=%s; local evidence retained where eligible\n",
+              br->event_id);
+    }
   }
-}
-
-/* behavior_summary flush 的 emit 回调：直接复用统一编码 + 入批次路径。 */
-static void emit_summary_record(const EdrBehaviorRecord *br) {
-  emit_behavior_record(br);
+  if (!n) fprintf(stderr, "[preprocess] event encoding failed event=%s; no lossy fallback\n", br->event_id);
+  free(buf);
 }
 
 /* 节流的行为簇摘要 flush：最多每 ~30s 扫描一次已关闭窗口的聚合槽。 */
@@ -409,15 +1291,186 @@ static void poll_summary_flush(void) {
   }
   s_last_flush_mono_ns = mono;
   int64_t now_ns = (int64_t)time(NULL) * 1000000000LL;
-  edr_local_evidence_cache_flush_summaries(now_ns, emit_summary_record);
+  edr_local_evidence_cache_flush_summaries(now_ns, NULL);
 }
 
-static void process_one_slot(const EdrEventSlot *slot) {
-  /* AGT-010：资源压力下跳过低优先级槽位；保留 priority==0 与 §19.10 attack_surface_hint */
-  if (edr_resource_preprocess_throttle_active() && slot && slot->priority != 0u &&
-      slot->attack_surface_hint == 0u) {
+static int p0_process_evidence_candidate(const EdrBehaviorRecord *br) {
+#ifdef _WIN32
+  if (!br || br->type != EDR_EVENT_PROCESS_CREATE) return 0;
+  /* Keep optional hash/signature work on its existing interest surface.
+   * Waiting for an incomplete command must not itself start a file scan. */
+  if (edr_p0_rule_ir_br_matches_any(br)) return 1;
+  return edr_p0_rule_ir_is_interesting_process_name(br->process_name) ||
+         edr_p0_rule_ir_is_interesting_process_name(br->exe_path) ||
+         edr_p0_rule_ir_is_interesting_process_name(br->image_path_canonical);
+#else
+  (void)br;
+  return 0;
+#endif
+}
+
+static int p0_process_create_candidate(const EdrBehaviorRecord *br) {
+#ifdef _WIN32
+  return edr_p0_rule_ir_process_create_command_pending(br) ||
+         p0_process_evidence_candidate(br);
+#else
+  (void)br;
+  return 0;
+#endif
+}
+
+#ifdef _WIN32
+static void apply_process_evidence_result(EdrBehaviorRecord *br, const EdrProcessEvidence *result) {
+  EdrProcessEvidence evidence = *result;
+  int identity_evaluable;
+  const char *artifact_quality, *artifact_reason;
+  char file_identity[EDR_WINDOWS_FILE_IDENTITY_V1_CAP * 2u];
+  char hash_value[96], hash_quality[64], hash_reason[160], signature_status[64], signature_source[96];
+  char signer[1024], thumbprint[192], revocation[64], signature_quality[64], signature_reason[160];
+  int n;
+  /* The worker owns one handle for this pathname snapshot, but that handle is
+   * first opened after the ProcessCreate event.  Do not promote its hash into
+   * the process image field: A may already be running while path P now names
+   * B.  Keep the snapshot only in explicitly non-authoritative evidence. */
+  identity_evaluable = edr_windows_file_identity_valid(evidence.file_identity);
+  if (!evidence.file_identity[0]) {
+    artifact_quality = "NOT_EVALUABLE";
+    artifact_reason = "file_identity_unavailable";
+  } else if (!identity_evaluable) {
+    /* Retain an old XOR-shaped value only as telemetry. It cannot become
+     * image/action authority or an evaluable artifact identity. */
+    artifact_quality = "NOT_EVALUABLE";
+    artifact_reason = "legacy_file_identity_non_authoritative";
+  } else {
+    artifact_quality = "non_authoritative";
+    artifact_reason = "process_image_section_unavailable";
+  }
+  if (!evidence_json_escape(evidence.file_identity, file_identity, sizeof(file_identity)) ||
+      !evidence_json_escape(evidence.sha256, hash_value, sizeof(hash_value)) ||
+      !evidence_json_escape(evidence.hash_quality, hash_quality, sizeof(hash_quality)) ||
+      !evidence_json_escape(evidence.hash_reason, hash_reason, sizeof(hash_reason)) ||
+      !evidence_json_escape(evidence.signature_status, signature_status, sizeof(signature_status)) ||
+      !evidence_json_escape(evidence.signature_source, signature_source, sizeof(signature_source)) ||
+      !evidence_json_escape(evidence.signer, signer, sizeof(signer)) ||
+      !evidence_json_escape(evidence.thumbprint, thumbprint, sizeof(thumbprint)) ||
+      !evidence_json_escape(evidence.revocation, revocation, sizeof(revocation)) ||
+      !evidence_json_escape(evidence.signature_quality, signature_quality, sizeof(signature_quality)) ||
+      !evidence_json_escape(evidence.signature_reason, signature_reason, sizeof(signature_reason))) {
+    snprintf(br->detection_context, sizeof(br->detection_context),
+             "%s", "{\"evidence\":{\"omitted\":true,\"reason\":\"evidence_json_escape_overflow\"}}");
     return;
   }
+  n = snprintf(br->detection_context, sizeof(br->detection_context),
+               "{\"evidence\":{\"artifact\":{\"source\":\"post_event_path_snapshot\",\"quality\":\"%s\",\"reason\":\"%s\"},\"file_identity\":\"%s\",\"hash\":{\"value\":\"%s\",\"source\":\"background_file_hash\",\"quality\":\"%s\",\"reason\":\"%s\"},"
+               "\"signature\":{\"status\":\"%s\",\"source\":\"%s\",\"signer\":\"%s\",\"thumbprint\":\"%s\",\"revocation\":\"%s\",\"quality\":\"%s\",\"reason\":\"%s\"}}}",
+               artifact_quality, artifact_reason, file_identity, hash_value, hash_quality,
+               hash_reason, signature_status,
+               signature_source, signer, thumbprint, revocation, signature_quality, signature_reason);
+  if (n < 0 || (size_t)n >= sizeof(br->detection_context)) {
+    snprintf(br->detection_context, sizeof(br->detection_context),
+             "%s", "{\"evidence\":{\"omitted\":true,\"reason\":\"evidence_json_capacity\"}}");
+  }
+}
+#endif
+
+static int apply_process_evidence(EdrBehaviorRecord *br, const EdrEventSlot *slot) {
+#ifdef _WIN32
+  EdrProcessEvidence evidence;
+  if (!edr_behavior_has_process_actor(br)) return 1;
+  if ((br->type == EDR_EVENT_PROCESS_CREATE && !p0_process_evidence_candidate(br)) ||
+      (br->type != EDR_EVENT_PROCESS_CREATE && !edr_p0_rule_ir_br_matches_any(br))) return 1;
+  uint64_t now = edr_monotonic_ns();
+  int ready = edr_process_evidence_request(
+      br->image_path_canonical[0] ? br->image_path_canonical : br->exe_path,
+      br->process_start_key, now, &evidence);
+  if (!ready && (strcmp(evidence.hash_reason, "queued") == 0 ||
+                 strcmp(evidence.hash_reason, "identity_revalidation_pending") == 0)) {
+    if (!atomic_load(&s_stop_preprocess) &&
+        edr_process_evidence_pending_add(br, slot, &evidence, now)) return 0;
+    const char *reason = atomic_load(&s_stop_preprocess)
+        ? "shutdown_cancelled" : "preprocess_evidence_backpressure";
+    snprintf(evidence.hash_reason, sizeof(evidence.hash_reason), "%s", reason);
+    snprintf(evidence.signature_reason, sizeof(evidence.signature_reason), "%s", reason);
+    fprintf(stderr, "[preprocess] optional evidence unavailable reason=%s event=%s\n", reason, br->event_id);
+  }
+  apply_process_evidence_result(br, &evidence);
+#else
+  (void)br; (void)slot;
+#endif
+  return 1;
+}
+
+/* Resource pressure may shed ordinary telemetry, but it is never authority to
+ * discard a potential P0 input.  A drop is safe only after the active,
+ * verified IR has evaluated the actual record and proved it matches no rule.
+ * If the IR is unavailable, preserving the record is the fail-closed choice:
+ * a legacy/process fallback or a later ruleset-not-evaluable disposition must
+ * still be able to observe it. */
+static int p0_resource_throttle_proven_miss(const EdrBehaviorRecord *br) {
+  if (!br) {
+    return 0;
+  }
+  edr_p0_rule_ir_lazy_init();
+  edr_p0_rule_register_projection_authority();
+  if (!edr_p0_rule_ir_is_ready()) {
+    return 0;
+  }
+  /* A bounded command preview can miss a predicate in the retained tail.
+   * This is an unknown result, never a proven miss for pressure shedding. */
+  if (edr_behavior_source_field_truncated(br, "source.cmdline") ||
+      edr_behavior_source_field_truncated(br, "source.cmdline_quality_unknown")) return 0;
+  if (edr_p0_rule_ir_process_create_command_pending(br)) return 0;
+  return edr_p0_rule_ir_br_matches_any(br) ? 0 : 1;
+}
+
+/* Collector evidence gates are an authority boundary, not ordinary telemetry:
+ * once marked, they bypass rule matching, generic admission and enforcement.
+ * The return value is intentionally ignored here because the common durable
+ * source-only owner latches unhealthy/retry state on failure. */
+static int p0_process_collector_evidence_gate(EdrBehaviorRecord *br) {
+  int outcome;
+  if (!br || !br->collector_evidence_gate[0]) return 0;
+  outcome = edr_p0_rule_emit_collector_evidence_gate(br);
+#ifdef _WIN32
+  edr_collector_file_read_metadata_gate_delivery_result(br->event_id, outcome);
+#else
+  (void)outcome;
+#endif
+  return 1;
+}
+
+#ifdef _WIN32
+static const char *p0_file_read_unavailable_reason(const EdrBehaviorRecord *br) {
+  if (!br || br->type != EDR_EVENT_FILE_READ || br->collector_evidence_gate[0]) return NULL;
+  if (!br->file_path[0]) {
+    return EDR_P0_FILE_READ_REASON_CANONICAL_PATH_UNRESOLVED;
+  }
+  if (!br->image_path_canonical[0] || strcmp(br->image_path_resolution_status, "RESOLVED") != 0)
+    return EDR_P0_FILE_READ_REASON_ACTOR_IMAGE_UNRESOLVED;
+  if (!br->process_start_key) return EDR_P0_FILE_READ_REASON_START_KEY_MISSING;
+  if (!br->process_creation_filetime_100ns ||
+      (strcmp(br->process_generation_source, "etw_start_key_live_telemetry") != 0 &&
+       strcmp(br->process_generation_source,
+              "file_read_pid_event_time_live_telemetry") != 0 &&
+       strcmp(br->process_generation_source,
+              "file_read_process_tree_cache_generation") != 0)) {
+    return p0_file_read_live_generation_reason(br->process_generation_source);
+  }
+  return NULL;
+}
+
+static int p0_file_read_evaluation_ready(void) {
+  return edr_collector_file_read_p0_capability_healthy() &&
+         edr_p0_rule_source_only_capability_healthy_for_event(EDR_EVENT_FILE_READ, NULL, 0u);
+}
+
+#endif
+
+static void process_ready_record(EdrBehaviorRecord br, const EdrEventSlot *slot,
+                                 const EdrCommandFacts *facts);
+static void process_enriched_record(EdrBehaviorRecord br, const EdrEventSlot *slot);
+
+static void process_one_record(EdrBehaviorRecord br, const EdrEventSlot *slot) {
   if (slot && slot->attack_surface_hint) {
     edr_attack_surface_etw_signal();
   }
@@ -427,51 +1480,356 @@ static void process_one_slot(const EdrEventSlot *slot) {
     edr_pmfe_on_process_lifecycle_hint();
   }
 #endif
-  EdrBehaviorRecord br;
-  edr_behavior_from_slot(slot, &br);
   apply_agent_ids_to_record(&br);
+  (void)edr_local_evidence_cache_pmfe_apply_scope(&br);
+  if (p0_process_collector_evidence_gate(&br)) {
+    /* A collector capability assertion is intentionally source-only.  It may
+     * not flow through matching, alert admission, correlation, or action. */
+    return;
+  }
+  /* Token identity is bound to the same live ProcessStartKey/FILETIME handle,
+   * not to a pathname artifact reopened after ProcessCreate. */
+  uint32_t previous_ppid = br.ppid;
+  uint8_t previous_parent_state = br.parent_pid_state;
   enrich_process_integrity_context(&br);
+  edr_validation_trace_parent_change(&br, previous_ppid, previous_parent_state,
+                                     "identity_enriched");
+  edr_local_evidence_cache_observe_process(&br);
+  if (!apply_process_evidence(&br, slot)) return;
+  process_enriched_record(br, slot);
+}
+
+/* Continue from the original captured actor, not a fresh PID/path lookup. */
+static void process_enriched_record(EdrBehaviorRecord br, const EdrEventSlot *slot) {
+  EdrCommandFacts command_facts = {0};
+  int command_facts_resolved = 0;
+  uint32_t previous_ppid = br.ppid;
+  uint8_t previous_parent_state = br.parent_pid_state;
   edr_local_evidence_cache_enrich_behavior(&br);
+  edr_behavior_enrich_file_activity(&br);
   edr_windows_event_policy_apply(&br);
+  /* The history owner validates the exact generation for every event family. */
   edr_pid_history_pmfe_fill_record(&br);
+  edr_validation_trace_parent_change(&br, previous_ppid, previous_parent_state, "enriched");
+#ifdef _WIN32
+  {
+    const char *file_read_reason = p0_file_read_unavailable_reason(&br);
+    if (file_read_reason) p0_mark_file_read_collector_evidence(&br, file_read_reason);
+  }
+#endif
+  if (p0_process_collector_evidence_gate(&br)) {
+    goto facts_cleanup;
+  }
+  {
+    const char *not_evaluable_reason = p0_process_create_not_evaluable_reason(&br);
+    edr_p0_rule_observe_validation_stage(
+        &br, "process_evidence",
+        not_evaluable_reason ? not_evaluable_reason : "complete");
+    /* A rule whose complete predicate already matched the authenticated IR
+     * does not become unevaluable merely because unrelated enrichment (for
+     * example user, parent, or asynchronous artifact evidence) was lost when
+     * a short-lived process exited.  Preserve the missing-field provenance on
+     * the combined source+alert frame.  Records which only look interesting,
+     * but do not yet satisfy a rule, still take the durable source-only gate.
+     * Block/action authority remains independently fail-closed on an exact
+     * generation and action-authoritative file identity. */
+    if (not_evaluable_reason && p0_process_create_candidate(&br)) {
+      int source_only = edr_p0_rule_process_create_hard_reject(&br);
+      if (!source_only) {
+        EdrP0RuleIrEvaluation evaluation;
+        edr_local_evidence_cache_resolve_commands(
+            &br, &command_facts.subject, &command_facts.parent);
+        command_facts_resolved = 1;
+        if (!edr_p0_rule_ir_evaluate_record(&br, &command_facts, &evaluation)) {
+          /* Failure is not a predicate miss or evidence invalidity. Preserve
+           * the source and report the first failure without evaluating again. */
+          edr_local_evidence_cache_record_behavior(&br);
+          (void)edr_p0_rule_emit_ruleset_evaluation_gate(
+              &br, edr_p0_rule_ir_is_ready() ? "p0_ir_evaluation_unavailable"
+                                           : "p0_ir_not_ready");
+          goto facts_cleanup;
+        }
+        source_only = evaluation.match_count == 0u;
+        edr_p0_rule_ir_evaluation_free(&evaluation);
+      }
+      if (source_only) {
+        p0_mark_not_evaluable(&br, not_evaluable_reason);
+        edr_local_evidence_cache_record_behavior(&br);
+        /* Required Windows P0 evidence is absent: retain a source-only,
+         * high-priority record through the one bounded retry handoff rather
+         * than matching a partial record or silently dropping a SQLite fault. */
+        (void)edr_p0_rule_emit_pre_evaluation_gate(&br, not_evaluable_reason);
+        goto facts_cleanup;
+      }
+    }
+  }
+#ifdef _WIN32
+  if (br.type == EDR_EVENT_FILE_READ && !p0_file_read_evaluation_ready()) {
+    /* Own metadata/actor validation above is still mandatory. Matching is
+     * side-effect-free: the P0 owner retains exact matches in its existing
+     * durable queue while either collector or ACK authority is unavailable.
+     * Never substitute a short RAM wait for restart-safe ownership. */
+    if (!edr_p0_rule_ir_file_read_path_may_match(br.file_path, NULL)) {
+      edr_local_evidence_cache_record_behavior(&br);
+      goto facts_cleanup;
+    }
+    (void)edr_p0_rule_try_emit(&br);
+    edr_local_evidence_cache_record_behavior(&br);
+    goto facts_cleanup;
+  }
+#endif
+  process_ready_record(br, slot, command_facts_resolved ? &command_facts : NULL);
+facts_cleanup:
+  free(command_facts.subject); free(command_facts.parent);
+}
+
+/* Records reach this path only with their original validated actor/path tuple. */
+static void process_ready_record(EdrBehaviorRecord br, const EdrEventSlot *slot,
+                                 const EdrCommandFacts *facts) {
+  /* AGT-010: low-priority records can be shed only after all fields on which
+   * P0 matching depends have been enriched and the active IR has proved a
+   * miss.  Inotify intentionally uses priority=1; doing this before parent
+   * or chain enrichment would silently erase valid file/process P0 inputs. */
+  if (edr_resource_preprocess_throttle_active() && slot && slot->priority != 0u &&
+      slot->attack_surface_hint == 0u && p0_resource_throttle_proven_miss(&br)) {
+    edr_local_evidence_cache_record_behavior(&br);
+    edr_p0_rule_observe_validation_stage(&br, "telemetry_disposition", "resource_throttle_proven_miss");
+    return;
+  }
+  /* P0 owns its hard-invalid, registry-attribution, and
+   * policy guards. Evaluate before generic admission so a local-only source
+   * can still be represented by one combined source+alert frame. */
+  int p0_proven_miss = 0;
+  int p0_emitted = facts ? edr_p0_rule_try_emit_with_command_facts_status(
+                               &br, facts, &p0_proven_miss)
+                         : edr_p0_rule_try_emit_status(&br, &p0_proven_miss);
+  edr_validation_trace_event(&br, "p0_evaluation", p0_emitted > 0 ? "emitted" :
+      p0_proven_miss ? "proven_miss" : "not_proven_miss");
   edr_correlation_evaluate(&br); /* 集成点 B：序列/合流关联（总开关默认关时为 no-op） */
   edr_net_fanout_on_event(&br);
-  {
-    EdrDetectionDecision dd;
-    edr_detection_decision_evaluate(&br, &dd);
-    if (dd.drop) {
-      edr_local_evidence_cache_record_behavior(&br);
-      return;
-    }
-    /* EQS enforcement：低上传价值（local_only）不投递平台，仅进本地证据缓存
-     * （普通事件在缓存内 coalesce → 由 behavior_summary 周期性以一条摘要替代逐条）。
-     * 仅 emit_context / emit_alert 继续走候选与上传路径。drop 已在上面拦下。 */
-    if (dd.selection_action[0] != '\0' && strcmp(dd.selection_action, "local_only") == 0) {
-      edr_local_evidence_cache_record_behavior(&br);
-      return;
-    }
-  }
-  if (!edr_preprocess_should_emit(&br)) {
+  EdrDetectionDecision dd;
+  edr_detection_decision_evaluate_after_p0(&br, &dd, p0_proven_miss);
+  int pmfe_associated=edr_local_evidence_cache_pmfe_result_pending(&br);
+  if (!edr_preprocess_admit_telemetry(&br, &dd) && !pmfe_associated) {
+    edr_p0_rule_observe_validation_stage(&br, "telemetry_disposition",
+          dd.drop ? "decision_drop" : strcmp(dd.selection_action, "local_only") == 0
+              ? "local_only" : "emit_filter_rejected");
     return;
   }
-  /* P0 direct emit must honor detection admission and preprocessing
-   * drop/emit rules.  Calling it earlier allowed dropped registry events to
-   * create alerts even though their telemetry was rejected. */
-  edr_p0_rule_try_emit(&br);
-  edr_local_evidence_cache_record_behavior(&br);
   edr_pmfe_on_preprocess_slot(slot, &br);
-  /* P2 T9：Shellcode / Webshell / PMFE → AVE 行为槽（E 组 46–47、53–54） */
-  if (edr_windows_event_policy_should_emit(&br)) {
-    edr_ave_cross_engine_feed_from_record(&br);
-  }
-  (void)edr_command_dispatch_recommended_forensics(&br);
-  if (!edr_local_evidence_cache_is_candidate(&br)) {
+  /* P2 T9: keep local AVE and forensic consumers before the upload filter. */
+  edr_ave_cross_engine_feed_from_record(&br);
+  int local_forensics_dispatched = edr_command_dispatch_recommended_forensics(&br);
+  edr_validation_trace_event(&br, "local_consumers", "dispatched");
+  if (!edr_local_evidence_cache_is_candidate(&br) && !pmfe_associated &&
+      !edr_behavior_linux_syscall_reportable(&br)) {
+    edr_p0_rule_observe_validation_stage(&br, "telemetry_disposition", "not_retention_candidate");
     return;
   }
-  if (!edr_preprocess_sampling_allow(&br)) {
+  if (!edr_preprocess_sampling_allow(&br) && !pmfe_associated) {
+    edr_p0_rule_observe_validation_stage(&br, "telemetry_disposition", "sampling_rejected");
     return;
   }
+  if (p0_emitted > 0) {
+    edr_p0_rule_observe_validation_stage(&br, "telemetry_disposition", "p0_already_emitted");
+    return;
+  }
+  if (!edr_preprocess_upload_admit(&br, &dd, p0_proven_miss,
+                                   local_forensics_dispatched)) {
+    edr_p0_rule_observe_validation_stage(&br, "telemetry_disposition", "baseline_upload_suppressed");
+    return;
+  }
+  edr_p0_rule_observe_validation_stage(&br, "telemetry_disposition", "ordinary_emit_requested");
   emit_behavior_record(&br);
+}
+
+static void poll_pending_process_evidence(void) {
+  if(edr_p0_rule_source_only_stop_group_failed()) return;
+#ifdef _WIN32
+  EdrBehaviorRecord record;
+  EdrEventSlot slot;
+  EdrProcessEvidence evidence;
+  int has_slot;
+  while (edr_process_evidence_pending_take(edr_monotonic_ns(),
+      atomic_load(&s_stop_preprocess), &record, &slot, &has_slot, &evidence)) {
+    apply_process_evidence_result(&record, &evidence);
+    process_enriched_record(record, has_slot ? &slot : NULL);
+    if(edr_p0_rule_source_only_stop_group_failed()) return;
+  }
+#endif
+}
+
+static void process_pending_process_creates(void) {
+  if(edr_p0_rule_source_only_stop_group_failed()) return;
+#ifdef _WIN32
+  EdrBehaviorRecord ready;
+  while (edr_process_coalescer_poll(edr_monotonic_ns(), &ready)) {
+    /* Deadline represents one candidate generation; this is the sole
+     * NOT_EVALUABLE path when Security 4688 never arrives. */
+    process_one_record(ready, NULL);
+    if(edr_p0_rule_source_only_stop_group_failed()) return;
+  }
+#endif
+}
+
+static void drain_stopping_process_creates(void) {
+  if(edr_p0_rule_source_only_stop_group_failed()) return;
+#ifdef _WIN32
+  EdrBehaviorRecord ready;
+  while (edr_process_coalescer_drain_stopping(&ready)) {
+    process_one_record(ready, NULL);
+    if(edr_p0_rule_source_only_stop_group_failed()) return;
+  }
+#endif
+}
+
+static void poll_p0_source_only_durable_retry(void) {
+  if(edr_p0_rule_source_only_stop_group_failed()) return;
+  EdrBehaviorRecord committed;
+  /* Startup may see the queue before the authenticated IR becomes ready; run
+   * the idempotent lifecycle recovery on each preprocess turn so it can emit
+   * the required loss audit later without reopening a P0 action window. */
+  (void)edr_p0_rule_source_only_recover_after_queue_open();
+  /* The retry lane is bounded to eight records; draining all immediately
+   * avoids a recovered SQLite queue unnecessarily holding FileRead P0 paused.
+   * Each attempt still occurs outside collector/A4.4 locks. */
+  while (edr_p0_rule_poll_source_only_durable_retry(&committed)) {
+#ifdef _WIN32
+    if (strcmp(committed.collector_evidence_gate,
+               EDR_P0_FILE_READ_METADATA_GATE) == 0) {
+      edr_collector_file_read_metadata_gate_delivery_result(committed.event_id, 1);
+    }
+#endif
+  }
+#ifdef _WIN32
+  /* Staged FileKey-capacity records use the existing event bus and arrive
+   * back here for the one SQLite durable write above. */
+  edr_collector_file_read_metadata_gate_retry();
+#endif
+  /* A retry may have just committed the restart-loss audit (or the final
+   * retained source assertion). Re-evaluate the latch only after that commit. */
+  (void)edr_p0_rule_source_only_recover_after_queue_open();
+  (void)edr_p0_rule_poll_deferred_match();
+}
+
+static void process_one_slot(const EdrEventSlot *slot) {
+  EdrBehaviorRecord br;
+  edr_behavior_from_slot(slot, &br);
+  edr_validation_trace_event(&br, "normalized", "decoded");
+  if (br.collector_evidence_gate[0]) {
+    process_one_record(br, slot);
+    return;
+  }
+#ifdef _WIN32
+  if (br.type == EDR_EVENT_PROCESS_CREATE) {
+    EdrBehaviorRecord ready;
+    if (!br.is_security_4688) {
+      /* Revision one identifies the initial kernel observation, including
+       * partial evidence. A later 4688 join increments it independently. */
+      if (br.evidence_revision == 0u) br.evidence_revision = 1u;
+      (void)p0_bind_process_generation(&br);
+      edr_validation_trace_event(&br, "actor_binding", br.process_generation_source);
+      /* Capture the target token while the newly-created process is most
+       * likely still alive.  Waiting for the bounded 4688 correlation window
+       * made short-lived processes lose user identity even when their target
+       * generation was valid.  The later enrichment call is idempotent. */
+      if (br.process_start_key != 0u &&
+          br.process_creation_filetime_100ns != 0u) {
+        (void)enrich_process_token_identity(&br);
+      }
+      /* Publish already verified lightweight context before the correlation
+       * wait. File/network events need not wait for this process's alert. */
+      apply_agent_ids_to_record(&br);
+      uint32_t previous_ppid = br.ppid;
+      uint8_t previous_parent_state = br.parent_pid_state;
+      enrich_process_integrity_context(&br);
+      edr_validation_trace_parent_change(&br, previous_ppid, previous_parent_state,
+                                         "identity_enriched");
+      edr_local_evidence_cache_observe_process(&br);
+    }
+    int evidence_candidate = p0_process_evidence_candidate(&br);
+    int candidate = evidence_candidate ||
+        edr_p0_rule_ir_process_create_command_pending(&br);
+    /* Start bounded evidence work before waiting for an out-of-order 4688. */
+    if (evidence_candidate && !br.is_security_4688) {
+      EdrProcessEvidence ignored;
+      (void)edr_process_evidence_request(br.image_path_canonical[0] ? br.image_path_canonical : br.exe_path,
+                                         br.process_start_key,
+                                         edr_monotonic_ns(), &ignored);
+    }
+    switch (edr_process_coalescer_submit(&br, candidate, edr_monotonic_ns(), &ready)) {
+      case EDR_PROCESS_COALESCE_HOLD: return;
+      case EDR_PROCESS_COALESCE_READY: process_one_record(ready, slot); return;
+      default: break;
+    }
+  } else if (br.type == EDR_EVENT_NET_CONNECT || br.type == EDR_EVENT_NET_LISTEN) {
+    /* Use the decoded actor PID and the original event time, never the
+     * Kernel-Network callback/logger identity. Failure preserves the source
+     * observation but cannot authorize cross-process context borrowing. */
+    if (!p0_bind_process_generation(&br)) {
+      edr_validation_trace_event(&br, "actor_binding", br.process_generation_source);
+      /* Keep a network rule's independent endpoint facts; don't add a new
+       * suppression gate merely because process attribution failed. Make
+       * the missing context explicit, and prohibit stale tuple enrichment. */
+      br.process_start_key = 0u;
+      br.process_creation_filetime_100ns = 0u;
+      snprintf(br.source_completeness, sizeof(br.source_completeness), "%s", "NOT_EVALUABLE");
+      edr_p0_rule_observe_validation_stage(&br, "network_actor", br.process_generation_source);
+    } else {
+      edr_validation_trace_event(&br, "actor_binding", br.process_generation_source);
+    }
+  } else if (br.type == EDR_EVENT_FILE_READ) {
+    /* Use the authenticated path projection before opening the actor: an
+     * exited reader of a proven unrelated file must not create a P0 source
+     * failure or pause the family. Unknown paths/unavailable IR stay in the
+     * existing fail-closed path; collector assertions were handled above. */
+    if (br.file_path[0] &&
+        !edr_p0_rule_ir_file_read_path_may_match(br.file_path, NULL)) {
+      /* Detection interest is not a retention-identity requirement. Reuse
+       * an already captured historical actor when available, without a live
+       * query or a new P0 gate for an unrelated/expired reader. */
+      uint32_t previous_ppid = br.ppid;
+      uint8_t previous_parent_state = br.parent_pid_state;
+      (void)p0_bind_file_read_cached_generation(
+          &br, br.process_start_key, br.process_creation_filetime_100ns);
+      edr_validation_trace_parent_change(&br, previous_ppid, previous_parent_state, "enriched");
+      apply_agent_ids_to_record(&br);
+      edr_p0_rule_observe_validation_stage(&br, "file_read_interest", "verified_path_miss");
+      edr_local_evidence_cache_record_behavior(&br);
+      return;
+    }
+    /* File reads are tied to the actor only after a live StartKey/creation
+     * tuple agrees with an available ETW StartKey, the event timestamp proves
+     * that the queried live PID generation already existed, or the same event
+     * time selects an exact retained StartKey/FILETIME generation. */
+    (void)p0_bind_process_generation(&br);
+    edr_validation_trace_event(&br, "actor_binding", br.process_generation_source);
+  } else if (br.kernel_file_activity) {
+    const char *actor_stage = br.kernel_file_write ? "file_write_actor" : "file_activity_actor";
+    if (!p0_bind_process_generation(&br)) {
+      edr_validation_trace_event(&br, "actor_binding", br.process_generation_source);
+      /* Preserve the real writer PID/path and failure reason locally, but
+       * never evaluate or act using a different occupant of that PID. */
+      snprintf(br.source_completeness, sizeof(br.source_completeness), "%s", "NOT_EVALUABLE");
+      static uint64_t actor_unavailable;
+      uint64_t count = ++actor_unavailable;
+      if (count <= 3u || (count & (count - 1u)) == 0u) {
+        fprintf(stderr, "[preprocess] file actor unavailable pid=%u type=%u count=%llu reason=%s\n",
+                br.pid, (unsigned)br.type, (unsigned long long)count, br.process_generation_source);
+      }
+      apply_agent_ids_to_record(&br);
+      edr_p0_rule_observe_validation_stage(&br, actor_stage, br.process_generation_source);
+      edr_local_evidence_cache_record_behavior(&br);
+      return;
+    }
+    edr_validation_trace_event(&br, "actor_binding", br.process_generation_source);
+    edr_behavior_format_time_ns((int64_t)filetime_100ns_to_unix_ns(br.process_creation_filetime_100ns),
+                         br.process_creation_time, sizeof(br.process_creation_time));
+    (void)enrich_process_token_identity(&br);
+    edr_p0_rule_observe_validation_stage(&br, actor_stage, "complete");
+  }
+#endif
+  process_one_record(br, slot);
 }
 
 #ifdef _WIN32
@@ -481,46 +1839,144 @@ static void *preprocess_main(void *arg) {
 #endif
   (void)arg;
   for (;;) {
+    if(atomic_load(&s_stop_preprocess)) {
+      /* The busy try_pop/continue path is also the shutdown drain. Do not
+       * defer ownership on healthy-IR evaluation or change action semantics. */
+      if(edr_p0_rule_ir_is_ready()) {
+        if(!edr_p0_rule_source_only_flush_stop_group()) goto source_unconfirmed;
+        edr_p0_rule_source_only_set_stop_group(0);
+      } else edr_p0_rule_source_only_set_stop_group(1);
+    }
     edr_health_beat(EDR_HEALTH_PREPROCESS);
+    atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_PENDING_EVIDENCE, memory_order_relaxed);
+    poll_pending_process_evidence();
+    atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_PMFE_RECOVERY, memory_order_relaxed);
+    poll_pmfe_followup_recovery();
+    if(edr_p0_rule_source_only_stop_group_failed()) goto source_unconfirmed;
+    /* Expire old process generations before taking the arriving bus owner.
+     * If expiry cannot commit, that next slot must remain on the bus. */
+    process_pending_process_creates();
+    if(edr_p0_rule_source_only_stop_group_failed()) goto source_unconfirmed;
     EdrEventSlot slot;
     if (edr_event_bus_try_pop(s_bus, &slot)) {
+      atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_SLOT, memory_order_relaxed);
       process_one_slot(&slot);
+      atomic_fetch_add_explicit(&s_worker_completed_slots, 1u, memory_order_relaxed);
+      if(edr_p0_rule_source_only_stop_group_failed()) goto source_unconfirmed;
+      atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_PENDING_CREATE, memory_order_relaxed);
+      process_pending_process_creates();
+      atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_P0_RETRY, memory_order_relaxed);
+      poll_p0_source_only_durable_retry();
+      atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_BATCH, memory_order_relaxed);
       edr_event_batch_poll_timeout();
-      edr_storage_queue_poll_drain();
+      atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_CACHE, memory_order_relaxed);
       edr_local_evidence_cache_poll_maintenance();
+      atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_CORRELATION, memory_order_relaxed);
       edr_correlation_poll_maintenance(0); /* 内部节流；同预处理线程，满足契约 */
+      atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_SUMMARY, memory_order_relaxed);
       poll_summary_flush();
+      if(edr_p0_rule_source_only_stop_group_failed()) goto source_unconfirmed;
+      atomic_fetch_add_explicit(&s_worker_completed_loops, 1u, memory_order_relaxed);
       continue;
     }
+    /* A partial tail has no next slot that could fill its group. */
+    if(atomic_load(&s_stop_preprocess) &&
+        !edr_p0_rule_source_only_flush_stop_group()) goto source_unconfirmed;
+    atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_BATCH, memory_order_relaxed);
     edr_event_batch_poll_timeout();
-    edr_storage_queue_poll_drain();
+    atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_PENDING_CREATE, memory_order_relaxed);
+    process_pending_process_creates();
+    atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_P0_RETRY, memory_order_relaxed);
+    poll_p0_source_only_durable_retry();
+    atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_CACHE, memory_order_relaxed);
     edr_local_evidence_cache_poll_maintenance();
+    atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_CORRELATION, memory_order_relaxed);
     edr_correlation_poll_maintenance(0); /* 空闲期兜底排空注入 + 定期清扫 */
+    atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_SUMMARY, memory_order_relaxed);
     poll_summary_flush();
+    atomic_fetch_add_explicit(&s_worker_completed_loops, 1u, memory_order_relaxed);
 #ifdef _WIN32
     if (s_stop_preprocess) {
-      while (edr_event_bus_try_pop(s_bus, &slot)) {
+      atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_STOP_DRAIN, memory_order_relaxed);
+      for (;;) {
+        process_pending_process_creates();
+        if(edr_p0_rule_source_only_stop_group_failed()) goto source_unconfirmed;
+        if(!edr_event_bus_try_pop(s_bus,&slot)) break;
         process_one_slot(&slot);
+        atomic_fetch_add_explicit(&s_worker_completed_slots, 1u, memory_order_relaxed);
+        if(edr_p0_rule_source_only_stop_group_failed()) goto source_unconfirmed;
       }
-      edr_storage_queue_poll_drain();
+      if(!edr_p0_rule_source_only_flush_stop_group()) goto source_unconfirmed;
+      atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_P0_RETRY, memory_order_relaxed);
+      poll_p0_source_only_durable_retry();
+      atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_CACHE, memory_order_relaxed);
       edr_local_evidence_cache_poll_maintenance();
       break;
     }
+    atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_EVENT_WAIT, memory_order_relaxed);
     (void)edr_event_bus_wait(s_bus, 25u);
 #else
     if (s_stop_preprocess) {
-      while (edr_event_bus_try_pop(s_bus, &slot)) {
+      atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_STOP_DRAIN, memory_order_relaxed);
+      for (;;) {
+        process_pending_process_creates();
+        if(edr_p0_rule_source_only_stop_group_failed()) goto source_unconfirmed;
+        if(!edr_event_bus_try_pop(s_bus,&slot)) break;
         process_one_slot(&slot);
+        atomic_fetch_add_explicit(&s_worker_completed_slots, 1u, memory_order_relaxed);
+        if(edr_p0_rule_source_only_stop_group_failed()) goto source_unconfirmed;
       }
-      edr_storage_queue_poll_drain();
+      if(!edr_p0_rule_source_only_flush_stop_group()) goto source_unconfirmed;
+      atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_P0_RETRY, memory_order_relaxed);
+      poll_p0_source_only_durable_retry();
+      atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_CACHE, memory_order_relaxed);
       edr_local_evidence_cache_poll_maintenance();
       break;
     }
+    atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_EVENT_WAIT, memory_order_relaxed);
     (void)edr_event_bus_wait(s_bus, 10u);
 #endif
   }
+  /* Stop may have arrived after this iteration's first completion poll. */
+  atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_STOP_DRAIN, memory_order_relaxed);
+  drain_stopping_process_creates();
+  atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_PENDING_EVIDENCE, memory_order_relaxed);
+  poll_pending_process_evidence();
+  if(!edr_p0_rule_source_only_flush_stop_group()) goto source_unconfirmed;
+  edr_p0_rule_source_only_set_stop_group(0);
+  atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_P0_RETRY, memory_order_relaxed);
+  poll_p0_source_only_durable_retry();
+  EdrP0EmitMetrics source_state={0};
+  edr_p0_rule_get_emit_metrics(&source_state);
+  if(source_state.source_only_retry_pending || edr_event_bus_used_approx(s_bus) ||
+      edr_p0_rule_source_only_stop_group_failed()) goto source_unconfirmed;
 #ifdef _WIN32
+  atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_WORKER_EXIT, memory_order_relaxed);
+  atomic_store(&s_preprocess_exited, 1);
   return 0;
+#else
+  atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_WORKER_EXIT, memory_order_relaxed);
+  atomic_store(&s_preprocess_exited, 1);
+  return NULL;
+#endif
+source_unconfirmed:
+  atomic_store(&s_stop_source_unconfirmed,1);
+  {
+    EdrP0EmitMetrics failed_state={0};
+    edr_p0_rule_get_emit_metrics(&failed_state);
+    fprintf(stderr,"[preprocess] shutdown failed: local source commit unconfirmed; retaining worker dependencies; reason=%s pending=%llu failed=%llu exhausted=%llu loss=%d stop_group_failed=%d bus_used=%llu\n",
+        failed_state.source_only_terminal_reason,
+        (unsigned long long)failed_state.source_only_retry_pending,
+        (unsigned long long)failed_state.source_only_backpressure_failed,
+        (unsigned long long)failed_state.source_only_retry_capacity_exhausted,
+        failed_state.source_only_loss_detected,
+        edr_p0_rule_source_only_stop_group_failed(),
+        (unsigned long long)edr_event_bus_used_approx(s_bus));
+  }
+  atomic_store_explicit(&s_worker_phase,PREPROCESS_PHASE_WORKER_EXIT,memory_order_relaxed);
+  atomic_store(&s_preprocess_exited,1);
+#ifdef _WIN32
+  return 1;
 #else
   return NULL;
 #endif
@@ -532,7 +1988,7 @@ EdrError edr_preprocess_start(EdrEventBus *bus, const EdrConfig *cfg) {
     return EDR_ERR_INVALID_ARG;
   }
   if (s_preprocess_active) {
-    return EDR_OK;
+    return atomic_load(&s_stop_preprocess) ? EDR_ERR_INTERNAL : EDR_OK;
   }
   if (!cfg) {
     edr_config_apply_defaults(&defaults);
@@ -557,13 +2013,26 @@ EdrError edr_preprocess_start(EdrEventBus *bus, const EdrConfig *cfg) {
   edr_dedup_init();
   edr_pt_cache_init();
   (void)edr_pt_cache_warmup();
+  edr_process_coalescer_reset();
+  if (!edr_process_evidence_worker_start()) {
+    edr_pt_cache_shutdown();
+    edr_event_batch_shutdown();
+    return EDR_ERR_INTERNAL;
+  }
   sync_agent_ids_from_cfg(cfg);
   s_bus = bus;
+  s_preprocess_joined = 0;
+  atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_NOT_STARTED, memory_order_relaxed);
+  atomic_store_explicit(&s_worker_completed_loops, 0u, memory_order_relaxed);
+  atomic_store_explicit(&s_worker_completed_slots, 0u, memory_order_relaxed);
+  atomic_store(&s_preprocess_exited, 0);
+  atomic_store(&s_stop_source_unconfirmed, 0);
 #ifdef _WIN32
   s_stop_preprocess = 0;
   s_thread = CreateThread(NULL, 0, preprocess_main, NULL, 0, NULL);
   if (!s_thread) {
     s_bus = NULL;
+    edr_process_evidence_worker_stop();
     edr_event_batch_shutdown();
     return EDR_ERR_INTERNAL;
   }
@@ -571,6 +2040,7 @@ EdrError edr_preprocess_start(EdrEventBus *bus, const EdrConfig *cfg) {
   s_stop_preprocess = 0;
   if (pthread_create(&s_thread, NULL, preprocess_main, NULL) != 0) {
     s_bus = NULL;
+    edr_process_evidence_worker_stop();
     edr_event_batch_shutdown();
     return EDR_ERR_INTERNAL;
   }
@@ -598,27 +2068,93 @@ void edr_preprocess_copy_agent_ids(char *endpoint_id, size_t endpoint_cap, char 
   }
 }
 
-void edr_preprocess_stop(void) {
+int edr_preprocess_stop(void) {
   if (!s_preprocess_active) {
-    return;
+    return 1;
   }
 #ifdef _WIN32
-  InterlockedExchange(&s_stop_preprocess, 1);
+  const unsigned phase_before = atomic_load_explicit(&s_worker_phase, memory_order_relaxed);
+  const uint64_t loops_before = atomic_load_explicit(&s_worker_completed_loops, memory_order_relaxed);
+  const uint64_t slots_before = atomic_load_explicit(&s_worker_completed_slots, memory_order_relaxed);
+  EdrEventBusSnapshot bus_before = {0};
+  const int bus_before_known = edr_event_bus_try_snapshot(s_bus, &bus_before);
+  const int pmfe_running_before = edr_pmfe_is_running();
+  unsigned long pmfe_submitted_before, pmfe_completed_before, pmfe_dropped_before;
+  EdrPmfeRuntimeStats pmfe_before;
+  edr_pmfe_get_stats(&pmfe_submitted_before, &pmfe_completed_before, &pmfe_dropped_before);
+  edr_pmfe_get_runtime_stats(&pmfe_before);
+
+#endif
+  atomic_store(&s_stop_preprocess, 1);
   edr_event_bus_wake(s_bus);
-  if (s_thread) {
-    WaitForSingleObject(s_thread, 60000);
+  if (!s_preprocess_joined) {
+#ifdef _WIN32
+    const DWORD wait_result = WaitForSingleObject(s_thread, 60000);
+    if (wait_result != WAIT_OBJECT_0) {
+      const DWORD wait_error = wait_result == WAIT_FAILED ? GetLastError() : 0u;
+      EdrEventBusSnapshot bus_after = {0};
+      const int bus_after_known = edr_event_bus_try_snapshot(s_bus, &bus_after);
+      const int pmfe_running_after = edr_pmfe_is_running();
+      unsigned long pmfe_submitted_after, pmfe_completed_after, pmfe_dropped_after;
+      EdrPmfeRuntimeStats pmfe_after;
+      edr_pmfe_get_stats(&pmfe_submitted_after, &pmfe_completed_after, &pmfe_dropped_after);
+      edr_pmfe_get_runtime_stats(&pmfe_after);
+
+      fprintf(stderr, "[preprocess] shutdown timed out; retaining worker dependencies\n");
+      /* Independent atomic reads, not an atomic all-stack snapshot. */
+      fprintf(stderr, "[preprocess] worker join diagnostic wait_rc=%lu error=%lu phase_before=%u phase_after=%u loops_before=%llu loops_after=%llu slots_before=%llu slots_after=%llu stop=%u exited=%u\n",
+              (unsigned long)wait_result, (unsigned long)wait_error,
+              phase_before, atomic_load_explicit(&s_worker_phase, memory_order_relaxed),
+              (unsigned long long)loops_before,
+              (unsigned long long)atomic_load_explicit(&s_worker_completed_loops, memory_order_relaxed),
+              (unsigned long long)slots_before,
+              (unsigned long long)atomic_load_explicit(&s_worker_completed_slots, memory_order_relaxed),
+              (unsigned)atomic_load(&s_stop_preprocess), (unsigned)atomic_load(&s_preprocess_exited));
+      /* Diagnostic reads only: busy bus snapshots are unknown, PMFE queue
+       * depth is deliberately omitted because its getter waits on a lock. */
+      fprintf(stderr, "[preprocess] stop queue diagnostic bus_before_known=%u bus_after_known=%u bus_before_used=%u bus_after_used=%u bus_before_pushed=%llu bus_after_pushed=%llu bus_before_dropped=%llu bus_after_dropped=%llu pmfe_before_running=%u pmfe_after_running=%u pmfe_before_active=%lu pmfe_after_active=%lu pmfe_before_submitted=%lu pmfe_after_submitted=%lu pmfe_before_completed=%lu pmfe_after_completed=%lu pmfe_before_dropped=%lu pmfe_after_dropped=%lu\n",
+              (unsigned)bus_before_known, (unsigned)bus_after_known,
+              bus_before.used, bus_after.used,
+              (unsigned long long)bus_before.pushed, (unsigned long long)bus_after.pushed,
+              (unsigned long long)bus_before.dropped, (unsigned long long)bus_after.dropped,
+              (unsigned)pmfe_running_before, (unsigned)pmfe_running_after,
+              pmfe_before.active, pmfe_after.active,
+              pmfe_submitted_before, pmfe_submitted_after,
+              pmfe_completed_before, pmfe_completed_after,
+              pmfe_dropped_before, pmfe_dropped_after);
+
+      return 0;
+    }
     CloseHandle(s_thread);
     s_thread = NULL;
-  }
 #else
-  s_stop_preprocess = 1;
-  edr_event_bus_wake(s_bus);
-  pthread_join(s_thread, NULL);
+    uint64_t deadline = edr_monotonic_ns() + 60000000000ULL;
+    while (!atomic_load(&s_preprocess_exited) && edr_monotonic_ns() < deadline) {
+      struct timespec delay = {0, 1000000L};
+      nanosleep(&delay, NULL);
+    }
+    if (!atomic_load(&s_preprocess_exited) || pthread_join(s_thread, NULL) != 0) {
+      fprintf(stderr, "[preprocess] shutdown timed out; retaining worker dependencies\n");
+      return 0;
+    }
 #endif
+    s_preprocess_joined = 1;
+  }
+  if(atomic_load(&s_stop_source_unconfirmed)) return 0;
+  if (AVE_DrainBehaviorMonitor(30000u) != AVE_OK) {
+    fprintf(stderr, "[preprocess] shutdown timed out: AVE still owns the batch sink\n");
+    return 0;
+  }
+  if (edr_event_batch_shutdown() != 0) {
+    fprintf(stderr, "[preprocess] shutdown failed: pending batch has no durable owner\n");
+    return 0;
+  }
   s_bus = NULL;
+  edr_process_evidence_worker_stop();
+  edr_process_coalescer_reset();
   s_preprocess_active = 0;
   edr_pt_cache_shutdown();
-  edr_event_batch_shutdown();
   edr_emit_rules_configure(NULL);
   edr_dedup_reset();
+  return 1;
 }
