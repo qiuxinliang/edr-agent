@@ -715,6 +715,8 @@ struct EdrAgent {
   uint64_t remote_config_unchanged_count;
   uint64_t remote_config_last_unchanged_log_ns;
   EdrManagedRansomBait managed_bait;
+  EdrManagedBaitLocation managed_bait_locations[EDR_BAIT_LOCATIONS_MAX];
+  size_t managed_bait_location_count;
   char managed_bait_policy_hash[65];
   uint64_t managed_bait_last_check_ns;
   int managed_bait_policy_pending;
@@ -962,6 +964,11 @@ static int edr_agent_write_config_snapshot(const char *path, const EdrConfig *cf
   fprintf(fp, "ransomware_spread = %s\n", cfg->policy_v2.ransomware_spread ? "true" : "false");
   fprintf(fp, "ransomware_honey = %s\n", cfg->policy_v2.ransomware_honey ? "true" : "false");
   fprintf(fp, "ransomware_managed_bait = %s\n", cfg->policy_v2.ransomware_managed_bait ? "true" : "false");
+  if (cfg->policy_v2.ransomware_managed_bait_locations[0]) {
+    char locations[EDR_BAIT_LOCATIONS_CAP * 2u];
+    edr_agent_toml_escape(cfg->policy_v2.ransomware_managed_bait_locations, locations, sizeof(locations));
+    fprintf(fp, "ransomware_managed_bait_locations = \"%s\"\n", locations);
+  }
   fprintf(fp, "ransomware_forensic = %s\n", cfg->policy_v2.ransomware_forensic ? "true" : "false");
   fprintf(fp, "\n[offline]\n");
   edr_agent_write_toml_string(fp, "queue_db_path", cfg->offline.queue_db_path);
@@ -2036,6 +2043,19 @@ static int edr_linux_collectors_explicit(const EdrConfig *config) {
 static int edr_agent_restart_collector(EdrAgent *agent, const char *reason);
 #endif
 
+#ifdef _WIN32
+static char *edr_agent_managed_bait_mapping_utf8(const wchar_t *mapping) {
+  int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, mapping, -1, NULL, 0, NULL, NULL);
+  if (size <= 0 || (size_t)size > EDR_BAIT_LOCAL_MAPPINGS_MAX * (1024u + EDR_BAIT_LOCATION_ID_MAX + 1u)) return NULL;
+  char *utf8 = malloc((size_t)size);
+  if (utf8 && !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, mapping, -1, utf8, size, NULL, NULL)) {
+    free(utf8);
+    return NULL;
+  }
+  return utf8;
+}
+#endif
+
 static void edr_agent_poll_managed_bait(EdrAgent *agent) {
 #if defined(_WIN32) || defined(__linux__)
   const char *hash = agent->cfg.applied_remote_policy.hash;
@@ -2048,6 +2068,7 @@ static void edr_agent_poll_managed_bait(EdrAgent *agent) {
     inactive = "policy_pending";
   if (inactive) {
     agent->managed_bait = (EdrManagedRansomBait){.status = inactive, .last_mutation = ""};
+    agent->managed_bait_location_count = 0;
     agent->managed_bait_last_check_ns = 0;
     snprintf(agent->managed_bait_policy_hash, sizeof(agent->managed_bait_policy_hash), "%s", hash);
     return;
@@ -2057,10 +2078,33 @@ static void edr_agent_poll_managed_bait(EdrAgent *agent) {
       strcmp(hash, agent->managed_bait_policy_hash) == 0) return;
   agent->managed_bait_last_check_ns = now;
   char state_path[1024];
-  edr_agent_state_file_path(agent->config_path, "managed-ransom-bait.v1", state_path, sizeof(state_path));
-  edr_managed_ransom_bait_check(&agent->managed_bait, getenv("EDR_MANAGED_RANSOM_BAIT_PATH"), state_path,
-                              agent->cfg.agent.tenant_id, agent->cfg.agent.endpoint_id,
-                              (uint64_t)time(NULL) * 1000ULL);
+  const uint64_t wall_ms = (uint64_t)time(NULL) * 1000ULL;
+  const char *selection = agent->cfg.policy_v2.ransomware_managed_bait_locations;
+  if (selection[0]) {
+    edr_agent_state_file_path(agent->config_path, "managed-ransom-bait", state_path, sizeof(state_path));
+#ifdef _WIN32
+    const wchar_t *wide_mapping = _wgetenv(L"EDR_MANAGED_RANSOM_BAIT_LOCATIONS");
+    char *utf8_mapping = wide_mapping ? edr_agent_managed_bait_mapping_utf8(wide_mapping) : NULL;
+    const char *mapping = wide_mapping && !utf8_mapping ? "-" : utf8_mapping;
+#else
+    const char *mapping = getenv("EDR_MANAGED_RANSOM_BAIT_LOCATIONS");
+#endif
+    agent->managed_bait_location_count = edr_managed_bait_locations_check(
+        agent->managed_bait_locations, selection, mapping, state_path,
+        agent->cfg.agent.tenant_id, agent->cfg.agent.endpoint_id, wall_ms);
+#ifdef _WIN32
+    free(utf8_mapping);
+#endif
+    /* The legacy fields describe only the single-location mode. */
+    agent->managed_bait = (EdrManagedRansomBait){
+        .status = agent->managed_bait_location_count ? "disabled" : "invalid_location",
+        .last_mutation = "", .checked_at_ms = wall_ms};
+  } else {
+    agent->managed_bait_location_count = 0;
+    edr_agent_state_file_path(agent->config_path, "managed-ransom-bait.v1", state_path, sizeof(state_path));
+    edr_managed_ransom_bait_check(&agent->managed_bait, getenv("EDR_MANAGED_RANSOM_BAIT_PATH"), state_path,
+                                agent->cfg.agent.tenant_id, agent->cfg.agent.endpoint_id, wall_ms);
+  }
   snprintf(agent->managed_bait_policy_hash, sizeof(agent->managed_bait_policy_hash), "%s", hash);
 #else
   (void)agent;
@@ -2398,16 +2442,34 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
   }
   uint64_t wall_ms = (uint64_t)time(NULL) * 1000ULL;
   edr_agent_poll_managed_bait(agent);
-  char managed_bait_json[512] = "{}";
+  char managed_bait_json[512 + EDR_BAIT_LOCATIONS_MAX * 288u] = "{}";
   if (agent->managed_bait.status) {
     const EdrManagedRansomBait *bait = &agent->managed_bait;
     char hash[80];
     json_escape_small(agent->managed_bait_policy_hash, hash, sizeof(hash));
-    snprintf(managed_bait_json, sizeof(managed_bait_json),
+    int used = snprintf(managed_bait_json, sizeof(managed_bait_json),
         "{\"status\":\"%s\",\"policy_hash\":\"%s\",\"bait_id\":\"%s\","
-        "\"checked_at_unix_ms\":%llu,\"last_trigger_unix_ms\":%llu,\"last_mutation\":\"%s\"}",
+        "\"checked_at_unix_ms\":%llu,\"last_trigger_unix_ms\":%llu,\"last_mutation\":\"%s\"",
         bait->status, hash, bait->bait_id, (unsigned long long)bait->checked_at_ms,
         (unsigned long long)bait->last_trigger_ms, bait->last_mutation);
+    for (size_t i = 0; i < agent->managed_bait_location_count &&
+         used > 0 && (size_t)used < sizeof(managed_bait_json); ++i) {
+      const EdrManagedBaitLocation *location = &agent->managed_bait_locations[i];
+      const EdrManagedRansomBait *observation = &location->bait;
+      int n = snprintf(managed_bait_json + used, sizeof(managed_bait_json) - (size_t)used,
+          "%s{\"location_id\":\"%s\",\"status\":\"%s\",\"bait_id\":\"%s\","
+          "\"checked_at_unix_ms\":%llu,\"last_trigger_unix_ms\":%llu,\"last_mutation\":\"%s\"}",
+          i ? "," : ",\"locations\":[", location->id, observation->status, observation->bait_id,
+          (unsigned long long)observation->checked_at_ms, (unsigned long long)observation->last_trigger_ms,
+          observation->last_mutation);
+      used = n < 0 ? -1 : used + n;
+    }
+    if (used > 0 && (size_t)used + 3u <= sizeof(managed_bait_json)) {
+      strcpy(managed_bait_json + used, agent->managed_bait_location_count ? "]}" : "}");
+    } else {
+      fprintf(stderr, "[health] managed bait report exceeds its bounded buffer\n");
+      strcpy(managed_bait_json, "{}");
+    }
   }
   /* Diagnostic monitoring is leased; the capability/communication baseline is not. */
   const int monitor_lease_active = agent->cfg.health_monitor.enabled &&
@@ -4455,6 +4517,7 @@ static int edr_agent_apply_remote_policy(EdrAgent *agent, const EdrConfig *remot
     (void)edr_policy_v2_apply_remote(&agent->cfg, remote);
   } else {
     agent->cfg.policy_v2.ransomware_managed_bait = false;
+    agent->cfg.policy_v2.ransomware_managed_bait_locations[0] = 0;
   }
   if (edr_agent_toml_has_section(tmp, "correlation")) {
     agent->cfg.correlation = remote->correlation;
@@ -4782,7 +4845,8 @@ static void edr_agent_poll_remote_config(EdrAgent *agent, uint64_t *last_remote_
   }
   {
     const int managed_bait_requires_signature = remote.policy_v2.ransomware_managed_bait ||
-        agent->cfg.policy_v2.ransomware_managed_bait;
+        agent->cfg.policy_v2.ransomware_managed_bait || remote.policy_v2.ransomware_managed_bait_locations[0] ||
+        agent->cfg.policy_v2.ransomware_managed_bait_locations[0];
     int collector_requires_signature = 0;
 #ifdef EDR_HAVE_LINUX_COLLECTOR
     collector_requires_signature = edr_linux_collectors_explicit(&remote) || edr_linux_collectors_explicit(&agent->cfg);

@@ -17,8 +17,9 @@ from test_egress_tls_receiver import openssl_certificates
 
 SOURCES = ("inotify", "auditd", "ebpf")
 # None restores the local baseline. Step 4 attempts unsigned removal.
-OVERRIDES = (7, 6, 5, 3, None, 0, 7, None, 7)
-RUNNING = (7, 6, 5, 3, 3, 0, 7, 1, 1)
+OVERRIDES = (7, 6, 5, 3, None, 0, 7, None, 7, 1, 1, 1, 1)
+RUNNING = (7, 6, 5, 3, 3, 0, 7, 1, 1, 1, 1, 1, 1)
+UNSIGNED = {4: 3, 11: 10}
 
 
 class Receiver(http.server.BaseHTTPRequestHandler):
@@ -50,12 +51,15 @@ class Receiver(http.server.BaseHTTPRequestHandler):
             text += "\n[linux_collectors]\n"
             for bit, source in enumerate(SOURCES):
                 text += f"{source}_enabled = {str(bool(mode & (1 << bit))).lower()}\n"
-        if index in (2, 3):
+        if index in (2, 3, 9, 10, 12):
             text += "\n[policy_v2]\nransomware_managed_bait = true\n"
+        if index in (9, 10):
+            text += 'ransomware_managed_bait_locations = "docs,projects"\n'
+        text += f"\n# policy iteration {index}\n"
         body = text.encode()
         digest = hashlib.sha256(body).hexdigest()
         self.calls.append(digest)
-        if index == 4:
+        if index in UNSIGNED:
             self.reply(body)
             return
         identity = dict(schema="agent-config-signature-v1", version=f"collector-test-{index}", sequence=index + 1,
@@ -94,6 +98,8 @@ def main():
         root = Path(temp)
         openssl_certificates(root)
         (root / "watch").mkdir()
+        (root / "shares").mkdir()
+        (root / "backups").mkdir()
         (root / "audit.log").touch(mode=0o600)
         os.mkfifo(root / "probe.fifo", 0o600)
         config = root / "agent.toml"
@@ -114,6 +120,8 @@ def main():
                        EDR_AGENT_CONFIG_SIGNATURE_REQUIRED="0", EDR_LINUX_AUDITD="0", EDR_LINUX_EBPF_TRACE_PIPE="1",
                        EDR_INOTIFY_PATHS=str(root / "watch"), EDR_LINUX_AUDITD_LOG=str(root / "audit.log"),
                        EDR_MANAGED_RANSOM_BAIT_PATH=str(root / "independent-test-document.txt"),
+                       EDR_MANAGED_RANSOM_BAIT_LOCATIONS=f"docs={root / 'shares' / 'docs.txt'};"
+                                                       f"projects={root / 'backups' / 'projects.txt'}",
                        EDR_LINUX_EBPF_TRACE_PIPE_PATH=str(root / "probe.fifo"))
             try:
                 subprocess.run([args.client, base, str(root / "ca.pem"), str(root / "client.pem"),
@@ -128,15 +136,24 @@ def main():
         assert len(Receiver.health) == len(OVERRIDES)
         assert len(Receiver.bait) == len(OVERRIDES)
         for index, (receipt, payload) in enumerate(zip(Receiver.receipts, Receiver.health)):
-            digest = Receiver.calls[index if index != 4 else 3]
+            digest = Receiver.calls[UNSIGNED.get(index, index)]
             assert payload["policy_hash"] == digest
             bait = Receiver.bait[index]
             assert bait["policy_hash"] == digest
-            assert bait["status"] == {2: "monitoring", 3: "modified", 4: "modified"}.get(index, "disabled"), bait
-            assert (bait["last_trigger_unix_ms"] > 0) == (index in (3, 4))
-            if index == 4:
+            assert bait["status"] == {2: "monitoring", 3: "modified", 4: "modified", 12: "modified"}.get(index, "disabled"), bait
+            assert (bait["last_trigger_unix_ms"] > 0) == (index in (3, 4, 12))
+            if index in (4, 12):
                 assert bait["last_trigger_unix_ms"] == Receiver.bait[3]["last_trigger_unix_ms"]
-            if index == 4:
+            if index in (9, 10, 11):
+                placements = {entry["location_id"]: entry for entry in bait["locations"]}
+                assert set(placements) == {"docs", "projects"}
+                assert placements["docs"]["status"] == ("monitoring" if index == 9 else "modified")
+                assert placements["projects"]["status"] == ("monitoring" if index == 9 else "missing")
+                if index == 11:
+                    assert bait["locations"] == Receiver.bait[10]["locations"]
+            else:
+                assert "locations" not in bait
+            if index in UNSIGNED:
                 assert receipt["apply_status"] == "failed"
                 assert receipt["reject_reason"] == "config_validation_failed" and not receipt["verified"]
             else:
@@ -150,6 +167,8 @@ def main():
             if index == 8:
                 assert payload["sources"]["auditd"]["reason"] == "open_failed"
                 assert payload["sources"]["ebpf"]["reason"] == "trace_pipe_open_failed"
+        assert (root / "shares" / "docs.txt").read_text() == "dedicated bait mutation\n"
+        assert not (root / "backups" / "projects.txt").exists()
     return 0
 
 

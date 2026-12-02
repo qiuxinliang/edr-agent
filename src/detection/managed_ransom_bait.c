@@ -5,6 +5,7 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -19,12 +20,13 @@ static const char bait_contents[] = "Office supplies\nPaper, envelopes, folders\
 
 typedef struct {
   char bait_id[65];
+  char file_id[65];
   uint64_t last_trigger_ms;
   unsigned last_mutation;
   unsigned active_mutation;
 } BaitState;
 
-enum { BAIT_INTACT, BAIT_MODIFIED, BAIT_MISSING };
+enum { BAIT_INTACT, BAIT_MODIFIED, BAIT_MISSING, BAIT_REPLACED };
 
 static int local_absolute_path(const char *path) {
   if (!path || !path[0] || strlen(path) >= 1024u) return 0;
@@ -49,11 +51,11 @@ static int finish_write(FILE *file, int written) {
 
 /* Returns 1 for absent state, 0 for a valid record and -1 on I/O or an
  * invalid record. A corrupt record must never authorize redeployment. */
-static int read_state(EdrForensicPath *path, BaitState *state) {
+static int read_state(EdrForensicPath *path, BaitState *state, int track_identity) {
   uint64_t size;
   int rc = edr_forensic_path_size(path, &size);
   if (rc != 0) return rc;
-  char data[128];
+  char data[200];
   if (!size || size >= sizeof(data)) return -1;
   FILE *file = edr_forensic_path_file(path, "rb");
   if (!file) return -1;
@@ -62,10 +64,15 @@ static int read_state(EdrForensicPath *path, BaitState *state) {
   if (fclose(file) != 0 || !ok) return -1;
   data[read] = 0;
   int parsed = 0;
-  if (sscanf(data, "v1 %64[0-9a-f] %" SCNu64 " %u %u\n%n", state->bait_id,
-             &state->last_trigger_ms, &state->last_mutation, &state->active_mutation, &parsed) != 4 ||
-      (size_t)parsed != read || strlen(state->bait_id) != 64u ||
-      state->last_mutation > BAIT_MISSING || state->active_mutation > BAIT_MISSING ||
+  int count = track_identity
+      ? sscanf(data, "v2 %64[0-9a-f] %64[0-9a-f] %" SCNu64 " %u %u\n%n", state->bait_id, state->file_id,
+               &state->last_trigger_ms, &state->last_mutation, &state->active_mutation, &parsed)
+      : sscanf(data, "v1 %64[0-9a-f] %" SCNu64 " %u %u\n%n", state->bait_id,
+               &state->last_trigger_ms, &state->last_mutation, &state->active_mutation, &parsed);
+  unsigned last_kind = track_identity ? BAIT_REPLACED : BAIT_MISSING;
+  if (count != (track_identity ? 5 : 4) || (size_t)parsed != read ||
+      strlen(state->bait_id) != 64u || (track_identity && strlen(state->file_id) != 64u) ||
+      state->last_mutation > last_kind || state->active_mutation > last_kind ||
       (state->last_trigger_ms == 0u) != (state->last_mutation == BAIT_INTACT) ||
       (state->active_mutation && state->active_mutation != state->last_mutation)) return -1;
   return 0;
@@ -81,35 +88,58 @@ static int save_state(EdrForensicPath *path, const char *state_path, const BaitS
   (void)edr_forensic_path_remove_temp(temporary);
   FILE *file = edr_forensic_path_file(temporary, "wbx");
   const int created = file != NULL;
-  int ok = file && finish_write(file, fprintf(file, "v1 %s %" PRIu64 " %u %u\n", state->bait_id,
-                                state->last_trigger_ms, state->last_mutation, state->active_mutation) > 0);
+  int ok = 0;
+  if (file) {
+    const int header = state->file_id[0] ? fprintf(file, "v2 %s %s", state->bait_id, state->file_id)
+                                        : fprintf(file, "v1 %s", state->bait_id);
+    const int tail = fprintf(file, " %" PRIu64 " %u %u\n", state->last_trigger_ms,
+                             state->last_mutation, state->active_mutation);
+    ok = finish_write(file, header > 0 && tail > 0);
+  }
   if (ok) ok = edr_forensic_path_move(temporary, path, 1) == 0;
   if (!ok && created) (void)edr_forensic_path_remove_temp(temporary);
   edr_forensic_path_release(temporary);
   return ok;
 }
 
-static int inspect_bait(EdrForensicPath *target) {
+static int fingerprint_file(FILE *file, char id[65]) {
+  uint64_t identity[2];
+#ifdef _WIN32
+  BY_HANDLE_FILE_INFORMATION info;
+  if (!GetFileInformationByHandle((HANDLE)_get_osfhandle(_fileno(file)), &info)) return -1;
+  identity[0] = info.dwVolumeSerialNumber;
+  identity[1] = ((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow;
+#else
+  struct stat info;
+  if (fstat(fileno(file), &info) != 0) return -1;
+  identity[0] = (uint64_t)info.st_dev;
+  identity[1] = (uint64_t)info.st_ino;
+#endif
+  return edr_sha256_hex((const uint8_t *)identity, sizeof(identity), id);
+}
+
+static int inspect_bait(EdrForensicPath *target, char *file_id) {
   uint64_t bytes;
   int rc = edr_forensic_path_size(target, &bytes);
   if (rc != 0) return rc == 1 ? BAIT_MISSING : -1;
-  if (bytes != sizeof(bait_contents) - 1u) return BAIT_MODIFIED;
+  if (!file_id && bytes != sizeof(bait_contents) - 1u) return BAIT_MODIFIED;
   FILE *file = edr_forensic_path_file(target, "rb");
   if (!file) return -1;
   char data[sizeof(bait_contents)];
   size_t n = fread(data, 1, sizeof(data), file);
-  int ok = !ferror(file);
+  int ok = !ferror(file) && (!file_id || fingerprint_file(file, file_id) == 0);
   if (fclose(file) != 0 || !ok) return -1;
   return n == sizeof(bait_contents) - 1u && !memcmp(data, bait_contents, n) ? BAIT_INTACT : BAIT_MODIFIED;
 }
 
 static const char *mutation_name(unsigned mutation) {
+  if (mutation == BAIT_REPLACED) return "replaced";
   return mutation == BAIT_MISSING ? "missing" : mutation == BAIT_MODIFIED ? "modified" : "";
 }
 
-void edr_managed_ransom_bait_check(EdrManagedRansomBait *result, const char *path,
-                                 const char *state_path, const char *tenant_id,
-                                 const char *endpoint_id, uint64_t now_ms) {
+static void check_bait(EdrManagedRansomBait *result, const char *path, const char *state_path,
+                       const char *tenant_id, const char *endpoint_id, uint64_t now_ms,
+                       int track_identity) {
   *result = (EdrManagedRansomBait){.status = "not_configured", .last_mutation = "", .checked_at_ms = now_ms};
   if (!path || !path[0]) return;
   result->status = "invalid_location";
@@ -132,17 +162,24 @@ void edr_managed_ransom_bait_check(EdrManagedRansomBait *result, const char *pat
 #ifdef _WIN32
   int reserved = _stricmp(target_path, receipt_path) == 0 ||
       (_strnicmp(target_path, receipt_path, receipt_len) == 0 && _stricmp(target_path + receipt_len, ".tmp") == 0);
+  const char *separator = strrchr(receipt_path, '\\');
+  if (track_identity && separator && _strnicmp(target_path, receipt_path, (size_t)(separator - receipt_path) + 1u) == 0)
+    reserved = 1;
 #else
   int reserved = strcmp(target_path, receipt_path) == 0 ||
       (strncmp(target_path, receipt_path, receipt_len) == 0 && strcmp(target_path + receipt_len, ".tmp") == 0);
+  const char *separator = strrchr(receipt_path, '/');
+  if (track_identity && separator && strncmp(target_path, receipt_path, (size_t)(separator - receipt_path) + 1u) == 0)
+    reserved = 1;
 #endif
   if (reserved) goto done;
   BaitState state = {0};
-  int state_rc = read_state(receipt, &state);
+  int state_rc = read_state(receipt, &state, track_identity);
   if (state_rc < 0) goto done;
   int new_location = state_rc == 1 || strcmp(id, state.bait_id) != 0;
   result->status = "check_unavailable";
-  int observed = inspect_bait(target);
+  char file_id[65] = "";
+  int observed = inspect_bait(target, track_identity ? file_id : NULL);
   if (observed < 0) goto done;
   if (new_location) {
     result->status = "location_conflict";
@@ -152,11 +189,15 @@ void edr_managed_ransom_bait_check(EdrManagedRansomBait *result, const char *pat
       FILE *file = edr_forensic_path_file(target, "wbx");
       if (!file || !finish_write(file, fwrite(bait_contents, 1, sizeof(bait_contents) - 1, file) ==
                                  sizeof(bait_contents) - 1) ||
-          edr_forensic_path_sync_parent(target) != 0 || inspect_bait(target) != BAIT_INTACT) goto done;
+          edr_forensic_path_sync_parent(target) != 0 ||
+          inspect_bait(target, track_identity ? file_id : NULL) != BAIT_INTACT) goto done;
       observed = BAIT_INTACT;
     }
     memset(&state, 0, sizeof(state));
     memcpy(state.bait_id, id, sizeof(id));
+    memcpy(state.file_id, file_id, sizeof(file_id));
+  } else if (track_identity && observed != BAIT_MISSING && strcmp(file_id, state.file_id) != 0) {
+    observed = BAIT_REPLACED;
   }
   int changed = state.active_mutation != (unsigned)observed;
   if (changed && observed != BAIT_INTACT) {
@@ -175,4 +216,83 @@ void edr_managed_ransom_bait_check(EdrManagedRansomBait *result, const char *pat
 done:
   edr_forensic_path_release(receipt);
   edr_forensic_path_release(target);
+}
+
+void edr_managed_ransom_bait_check(EdrManagedRansomBait *result, const char *path,
+                                 const char *state_path, const char *tenant_id,
+                                 const char *endpoint_id, uint64_t now_ms) {
+  check_bait(result, path, state_path, tenant_id, endpoint_id, now_ms, 0);
+}
+
+static size_t parse_selection(EdrManagedBaitLocation *results, const char *selection) {
+  size_t count = 0;
+  while (selection && *selection) {
+    size_t len = strcspn(selection, ",");
+    if (count == EDR_BAIT_LOCATIONS_MAX || !edr_bait_location_id_valid(selection, len)) return 0;
+    for (size_t i = 0; i < count; ++i)
+      if (strlen(results[i].id) == len && memcmp(results[i].id, selection, len) == 0) return 0;
+    memcpy(results[count].id, selection, len);
+    results[count++].id[len] = '\0';
+    selection += len;
+    if (!*selection) return count;
+    ++selection;
+  }
+  return 0;
+}
+
+/* Keep the administrator's path mapping bounded. Unknown IDs cannot create
+ * files, and an ambiguous mapping cannot arm any placement. */
+static int selected_paths(const char *mapping, const EdrManagedBaitLocation *results,
+                          size_t count, char paths[EDR_BAIT_LOCATIONS_MAX][1024]) {
+  for (unsigned n = 0; mapping && *mapping; ++n) {
+    const size_t len = strcspn(mapping, ";");
+    const char *equals = memchr(mapping, '=', len);
+    if (n == EDR_BAIT_LOCAL_MAPPINGS_MAX || !equals ||
+        !edr_bait_location_id_valid(mapping, (size_t)(equals - mapping))) return 0;
+    const size_t id_len = (size_t)(equals - mapping);
+    const size_t path_len = len - id_len - 1u;
+    if (!path_len || path_len >= sizeof(paths[0])) return 0;
+    for (size_t i = 0; i < count; ++i) {
+      if (strlen(results[i].id) != id_len || memcmp(results[i].id, mapping, id_len) != 0) continue;
+      if (paths[i][0]) return 0;
+      memcpy(paths[i], equals + 1, path_len);
+      paths[i][path_len] = '\0';
+    }
+    mapping += len + (mapping[len] == ';');
+  }
+  for (size_t i = 0; i < count; ++i) {
+    if (!paths[i][0]) continue;
+#ifdef _WIN32
+    for (char *p = paths[i]; *p; ++p) if (*p == '/') *p = '\\';
+#endif
+    for (size_t j = 0; j < i; ++j) {
+#ifdef _WIN32
+      if (_stricmp(paths[i], paths[j]) == 0) return 0;
+#else
+      if (strcmp(paths[i], paths[j]) == 0) return 0;
+#endif
+    }
+  }
+  return 1;
+}
+
+size_t edr_managed_bait_locations_check(EdrManagedBaitLocation results[EDR_BAIT_LOCATIONS_MAX],
+                                       const char *selection, const char *local_mapping,
+                                       const char *state_prefix,
+                                       const char *tenant_id, const char *endpoint_id, uint64_t now_ms) {
+  const size_t count = parse_selection(results, selection);
+  if (!count) return 0;
+  char paths[EDR_BAIT_LOCATIONS_MAX][1024] = {{0}};
+  const int valid = selected_paths(local_mapping, results, count, paths);
+  for (size_t i = 0; i < count; ++i) {
+    char state_path[1024];
+    int len = snprintf(state_path, sizeof(state_path), "%s.%s.v2", state_prefix, results[i].id);
+    if (!valid || len < 0 || (size_t)len >= sizeof(state_path)) {
+      results[i].bait = (EdrManagedRansomBait){.status = valid ? "state_unavailable" : "invalid_location",
+                                             .last_mutation = "", .checked_at_ms = now_ms};
+      continue;
+    }
+    check_bait(&results[i].bait, paths[i], state_path, tenant_id, endpoint_id, now_ms, 1);
+  }
+  return count;
 }

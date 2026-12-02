@@ -868,6 +868,33 @@ int main(void) {
   assert(check("POST", "ingest/engine-health", "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p1\",\"engine_health\":{}}") != 0);
   assert(check("POST", "ingest/engine-health", "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p1\",\"engine_health\":{\"resource\":{\"rss_mb\":\"synthetic-secret\"}}}") != 0);
   {
+    const char *receipt = "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p1\","
+      "\"engine_health\":{\"managed_ransom_bait\":{\"status\":\"disabled\",\"locations\":["
+      "{\"location_id\":\"share-documents\",\"status\":\"monitoring\","
+      "\"bait_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+      "\"checked_at_unix_ms\":1700000000001,\"last_trigger_unix_ms\":0,\"last_mutation\":\"\"}]}}}";
+    assert(check("POST", "ingest/engine-health", receipt) == 0);
+    char *projected = edr_egress_health_project(receipt, reason, sizeof(reason));
+    assert(projected && strstr(projected, "\"location_id\":\"share-documents\""));
+    free(projected);
+    cJSON *raw = cJSON_Parse(receipt);
+    cJSON *health = cJSON_GetObjectItemCaseSensitive(raw, "engine_health");
+    cJSON *bait = cJSON_GetObjectItemCaseSensitive(health, "managed_ransom_bait");
+    cJSON *locations = cJSON_GetObjectItemCaseSensitive(bait, "locations");
+    assert(cJSON_AddStringToObject(locations->child, "path", "/private/bait.txt"));
+    char *unsafe = cJSON_PrintUnformatted(raw);
+    assert(unsafe && check("POST", "ingest/engine-health", unsafe) != 0);
+    projected = edr_egress_health_project(unsafe, reason, sizeof(reason));
+    assert(projected && !strstr(projected, "/private/bait.txt"));
+    free(projected);
+    free(unsafe);
+    cJSON_Delete(raw);
+    const char *removed = "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p1\","
+      "\"engine_health\":{},\"engine_health_update\":{\"version\":2,\"base\":\"rev\","
+      "\"removed\":[\"/managed_ransom_bait/locations\"]}}";
+    assert(check("POST", "ingest/engine-health/delta", removed) == 0);
+  }
+  {
     const char *causes = "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p1\",\"engine_health\":{\"p0_source_only_durability\":{\"reason\":\"source_only_legacy_ack_compatibility_pending\"},\"sensor_health\":{\"file_read_collection\":{\"metadata_gate\":{\"reason\":\"file_read_canonical_path_unresolved\"}}},\"p0_rule\":{\"last_degrade_reason\":\"p0_ir_not_ready\"},\"egress\":{\"capacity_limit_defaulted\":true}}}";
     char *projected = edr_egress_health_project(causes, reason, sizeof(reason));
     assert(projected && strstr(projected, "source_only_legacy_ack_compatibility_pending") &&

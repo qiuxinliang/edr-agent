@@ -306,8 +306,7 @@ cmake --build build
 | `EDR_ISOLATE_ALLOW_REMOTE_ADDRS` / `EDR_ISOLATE_ALLOW_REMOTE_PORTS` | 隔离时放行的管理服务器 IP/CIDR 与端口（默认端口 `443,50051`）。**未设置时 agent 自动用后端 rest_base 解析出的 IP 与端口填充**,确保隔离后 agent↔后端 管理通道仍可达（否则收不到 `restore_host`，主机将永久失联）。 |
 | `EDR_RANSOM_CANARY_PATH` / `EDR_RANSOM_CANARY_PATH_FILE` | 勒索 Canary 的**每设备唯一完整路径**，或逐行列出路径的文件；未配置时不启用确定性 Canary，普通 `canary.docx` 等文件不会触发 P0。旧 `EDR_RANSOM_CANARY_TOKENS*` 也仅按完整路径精确匹配。 |
 | `EDR_MANAGED_RANSOM_BAIT_PATH` | 在 Windows 或 Linux 的 Agent 服务中配置一个本机诱饵文件的绝对路径，父目录由管理员提前准备。策略中心开启「文件诱饵检测」和「托管诱饵」后，Agent 会在空闲文件名下创建无业务数据的测试文档。选择适合该资产组的目录和独立文件名，避免与已配置的传统 Canary 重合。 |
-
-托管诱饵定期核验文件内容和在位情况。发布检查会显示布设状态、最近核验和最近触发。文件变化或缺失时上报观察结果，由管理服务生成告警，执行用户与进程归属需结合其他端侧遥测核验。停用策略后保留文件及本地回执，便于调查。Linux 上新文件默认由 Agent 服务账号拥有，应按资产组确认测试账户所需的文件权限。
+| `EDR_MANAGED_RANSOM_BAIT_LOCATIONS` | 由终端管理员在 Agent 服务环境配置位置映射，格式为 `标识=绝对文件路径;标识=绝对文件路径`。每条记录对应一个本机文件，最多登记 16 个位置。本机路径中避免分号。 |
 | `EDR_RANSOM_AUTO_ISOLATE` | `=1` 或有效 impact=block 时，将隔离写入现有持久化命令队列；执行时仍检查高危策略。通过 `auto-ransom-*` 分别回传终止/隔离结果，同一进程代际重复确认不重复执行。删除旧的进程内重试计数路径，不再使用 `EDR_RANSOM_AUTO_ISOLATE_MAX_ATTEMPTS` / `EDR_RANSOM_AUTO_ISOLATE_RETRY_S`；终态失败不自动反复执行，回执上传由既有 outbox 重试。 |
 | `EDR_RANSOM_AUTO_TERMINATE` | `=1` 且自动隔离已开启时，将终止与隔离分别排队；默认关闭，终止必须有事件中观测到的进程创建 FILETIME，并受 `EDR_CMD_KILL_ALLOWLIST`、自保护/关键进程和高危策略约束。同一 OS 句柄校验身份、终止和验证退出；身份缺失/复用、目标已退出、验证失败均不计为成功阻断。 |
 | `EDR_SHELLCODE_AUTO_ISOLATE` | `=1` 时，若已允许高危指令且 WinDivert 分数 ≥ **`auto_isolate_threshold`**，执行与 **`isolate`** 等价的隔离（每进程最多一次）。亦可由 TOML **`[shellcode_detector] auto_isolate_execute = true`** 开启（仍须高危策略）。 |
@@ -357,6 +356,16 @@ cmake --build build
 **§19.8 TOML `[attack_surface]`**（与《EDR_端点详细设计》§19.8 对齐）：已在 **`EdrConfig`** 中解析 **`enabled`**、各 **`_interval_s`**、**`outbound_top_n`**、**`outbound_exclude_loopback`**、**`geoip_db_path`**、**`high_risk_immediate_ports`**（**内联整型数组**，最多 256 项）、**`firewall_rule_detail_max`**、**`win_listen_cache_ttl_ms`**（**Windows**，监听表进程内缓存毫秒，`0` 关闭；钳 **≤300000**）；默认值见 **`edr_config_apply_defaults`**，钳位见 **`edr_config_clamp`**。**`high_risk_immediate_ports` 为堆数组**，由 **`edr_config_free_heap`** 释放。**周期采集**：全量、网络、资源清单与安全策略独立调度。网络组按 `min(port_interval_s, conn_interval_s)`，清单组按 `service_interval_s`，策略组按 `policy_interval_s`，全量按 `full_snapshot_interval_s`（均钳 60～604800 秒）；同一轮全量优先并重置分组计时。JSON `snapshotKind` 为 `full`、`networkOnly`、`inventoryOnly`、`policyOnly`，ETW 快照沿用 `listenersOnly`。`groupTTLSeconds` 仅给本次采集组提供 `max(300, 3 × min(分组周期, 全量周期))`，最大 86400 秒；服务器按各组实际采集时间判断新鲜度。默认开关仍为关闭；手工查询保持全量。 **`outbound_top_n`** 暂作写入 JSON 的**监听条数上限**（出站 TOP 采集落地后改为仅约束 egress）；**`outbound_exclude_loopback`** 为 true 时丢弃 **`scope=loopback`** 监听行；端口命中 **`high_risk_immediate_ports`** 时写入 **`processHighlights`**；**`firewall_rule_detail_max`** 与 **`geoip_db_path`** 可读性写入 **`firewall.notes`**；常见 Web 端口启发式写入 **`webServices`**。指令 **`GET_ATTACK_SURFACE`** 仍**不**检查 **`enabled`**（与周期开关解耦）。**`edr_agent_run`**：启用攻击面周期采集后，启动及注册完成时经现有指令队列采集全量；周期采集同样通过队列执行，不在主循环枚举系统资源。配置热重载或远程 TOML 成功应用后重置周期计时；可选 `EDR_ATTACK_SURFACE_POST_ON_CONFIG_RELOAD=1` 立即采集一次全量。
 
 ---
+
+### 托管勒索诱饵
+
+1. 为资产组准备专用诱饵文件名和现有父目录。文件服务器应选择由本机导出的目录。Linux 上新文件默认归 Agent 服务账号所有，请核对测试账号的访问权限。
+2. 在 Agent 服务环境登记映射，例如 Linux 的 `share-documents=/srv/share/Office-supplies.txt;share-projects=/srv/projects/Office-supplies.txt`。位置标识使用小写字母开头，可含小写字母、数字、下划线或连字符，最长 32 字符。为每个位置使用不同的文件。
+3. 在「策略 → 防护内容 → 勒索防护 → 托管诱饵」选择模板或填写最多四个位置标识，并启用「按策略布设」和「文件诱饵检测」。发布检查显示每个位置的布设和最近触发。
+
+多位置 Agent 定期核验文件内容、身份及在位情况。替换同内容文件时会报告文件被替换，重命名和删除会报告原位置缺失。仅读取或复制到其他位置不会触发。回执携带位置标识和核验时间，执行用户、进程和共享会话需结合其他遥测核验。停用后保留诱饵和本地回执。
+
+未选择位置时使用已有单位置配置。旧 Agent 按单位置运行，发布检查以实际收到的位置回执为准。旧 API 下发的策略使用单位置契约。多位置回执使用独立的 `state/managed-ransom-bait.<标识>.v2`，回退后的旧 Agent 继续读取原单位置回执。
 
 ## HTTP ingest / control 使用说明（§7）
 

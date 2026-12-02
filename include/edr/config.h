@@ -7,6 +7,7 @@
 
 #include "edr/error.h"
 #include "edr/emit_rules.h"
+#include "edr/managed_ransom_bait.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -148,6 +149,7 @@ typedef struct EdrConfig {
     bool ransomware_spread;
     bool ransomware_honey;
     bool ransomware_managed_bait;
+    char ransomware_managed_bait_locations[EDR_BAIT_LOCATIONS_CAP];
     bool ransomware_forensic;
   } policy_v2;
 

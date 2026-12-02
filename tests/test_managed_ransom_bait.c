@@ -9,8 +9,11 @@
 #include <windows.h>
 #include <direct.h>
 #define rmdir _rmdir
+#define test_mkdir(path) _mkdir(path)
 #else
 #include <unistd.h>
+#include <sys/stat.h>
+#define test_mkdir(path) mkdir(path, 0700)
 #endif
 
 static void write_contents(const char *path, const char *contents) {
@@ -18,6 +21,71 @@ static void write_contents(const char *path, const char *contents) {
   assert(file);
   assert(fputs(contents, file) >= 0);
   assert(fclose(file) == 0);
+}
+
+static void test_locations(const char *root) {
+  char state_dir[860], state_prefix[900], state_docs[950], state_projects[950];
+  char docs[900], projects[900], copy[900], moved[900], reserved[900], mapping[3700];
+  snprintf(state_dir, sizeof(state_dir), "%s/private", root);
+  assert(test_mkdir(state_dir) == 0);
+  snprintf(state_prefix, sizeof(state_prefix), "%s/bait", state_dir);
+  snprintf(state_docs, sizeof(state_docs), "%s.docs.v2", state_prefix);
+  snprintf(state_projects, sizeof(state_projects), "%s.projects.v2", state_prefix);
+  snprintf(docs, sizeof(docs), "%s/document.txt", root);
+  snprintf(projects, sizeof(projects), "%s/projects.txt", root);
+  snprintf(copy, sizeof(copy), "%s/copied.txt", root);
+  snprintf(moved, sizeof(moved), "%s/moved.txt", root);
+  snprintf(reserved, sizeof(reserved), "%s/no-bait.txt", state_dir);
+  EdrManagedBaitLocation locations[EDR_BAIT_LOCATIONS_MAX];
+  snprintf(mapping, sizeof(mapping), "docs=%s;projects=%s;private=%s;unselected=%s", docs, projects, reserved, moved);
+
+  assert(edr_managed_bait_locations_check(locations, "docs,../bad", mapping, state_prefix, "t", "e", 1000) == 0);
+  assert(fopen(docs, "rb") == NULL);
+  assert(edr_managed_bait_locations_check(locations, "docs,docs", mapping, state_prefix, "t", "e", 1000) == 0);
+  assert(edr_managed_bait_locations_check(locations, "docs,projects,unknown,private", mapping, state_prefix, "t", "e", 1000) == 4u);
+  assert(strcmp(locations[0].bait.status, "monitoring") == 0);
+  assert(strcmp(locations[1].bait.status, "monitoring") == 0);
+  assert(strcmp(locations[0].bait.bait_id, locations[1].bait.bait_id) != 0);
+  assert(strcmp(locations[2].bait.status, "not_configured") == 0);
+  assert(strcmp(locations[3].bait.status, "state_unavailable") == 0);
+  assert(fopen(reserved, "rb") == NULL && fopen(moved, "rb") == NULL);
+
+  /* A normal read and a backup copy leave the monitored object intact. */
+  char original[128] = {0};
+  FILE *reader = fopen(docs, "rb");
+  assert(reader && fread(original, 1, sizeof(original) - 1u, reader) > 0 && fclose(reader) == 0);
+  write_contents(copy, original);
+  assert(edr_managed_bait_locations_check(locations, "docs,projects", mapping, state_prefix, "t", "e", 2000) == 2u);
+  assert(!locations[0].bait.last_trigger_ms && !locations[1].bait.last_trigger_ms);
+
+  /* An atomic replacement with identical bytes still changes file identity. */
+#ifdef _WIN32
+  assert(MoveFileExA(copy, docs, MOVEFILE_REPLACE_EXISTING));
+#else
+  assert(rename(copy, docs) == 0);
+#endif
+  write_contents(projects, "only the dedicated test file changed");
+  assert(edr_managed_bait_locations_check(locations, "docs,projects", mapping, state_prefix, "t", "e", 3000) == 2u);
+  assert(strcmp(locations[0].bait.status, "replaced") == 0 && locations[0].bait.last_trigger_ms == 3000);
+  assert(strcmp(locations[1].bait.status, "modified") == 0 && locations[1].bait.last_trigger_ms == 3000);
+  assert(rename(projects, moved) == 0);
+  assert(edr_managed_bait_locations_check(locations, "docs,projects", mapping, state_prefix, "t", "e", 4000) == 2u);
+  assert(locations[0].bait.last_trigger_ms == 3000);
+  assert(strcmp(locations[1].bait.status, "missing") == 0 && locations[1].bait.last_trigger_ms == 4000);
+  assert(rename(moved, projects) == 0);
+  write_contents(projects, original);
+  assert(edr_managed_bait_locations_check(locations, "docs,projects", mapping, state_prefix, "t", "e", 5000) == 2u);
+  assert(strcmp(locations[1].bait.status, "monitoring") == 0 && locations[1].bait.last_trigger_ms == 4000);
+  assert(remove(projects) == 0);
+  assert(edr_managed_bait_locations_check(locations, "projects", mapping, state_prefix, "t", "e", 6000) == 1u);
+  assert(strcmp(locations[0].bait.status, "missing") == 0 && locations[0].bait.last_trigger_ms == 6000);
+  assert(fopen(projects, "rb") == NULL);
+
+  snprintf(mapping, sizeof(mapping), "docs=%s;projects=%s", docs, docs);
+  assert(edr_managed_bait_locations_check(locations, "docs,projects", mapping, state_prefix, "t", "e", 7000) == 2u);
+  assert(strcmp(locations[0].bait.status, "invalid_location") == 0 && !locations[0].bait.last_trigger_ms);
+  assert(strcmp(locations[1].bait.status, "invalid_location") == 0 && !locations[1].bait.last_trigger_ms);
+  assert(remove(docs) == 0 && remove(state_docs) == 0 && remove(state_projects) == 0 && rmdir(state_dir) == 0);
 }
 
 int main(void) {
@@ -90,7 +158,9 @@ int main(void) {
   write_contents(state, "invalid receipt");
   edr_managed_ransom_bait_check(&report, bait, state, "tenant", "endpoint", 12000);
   assert(strcmp(report.status, "state_unavailable") == 0 && fopen(bait, "rb") == NULL);
-  assert(remove(state) == 0 && remove(conflict) == 0 && rmdir(root) == 0);
-  puts("PASS: authorized placement, no overwrite, real content change, missing file, durable receipt, invalid path and state");
+  assert(remove(state) == 0 && remove(conflict) == 0);
+  test_locations(root);
+  assert(rmdir(root) == 0);
+  puts("PASS: single and multiple placements, real file changes, same-byte replacement, backup read, durable receipts");
   return 0;
 }

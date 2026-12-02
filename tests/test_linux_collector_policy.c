@@ -63,7 +63,7 @@ int main(int argc, char **argv) {
   assert(agent->event_bus && edr_collector_start(agent->event_bus, &agent->cfg) == EDR_OK);
   agent->collector_started = 1;
 
-  const unsigned expected[] = {7, 6, 5, 3, 3, 0, 7, 1, 1};
+  const unsigned expected[] = {7, 6, 5, 3, 3, 0, 7, 1, 1, 1, 1, 1, 1};
   unsigned previous = 0;
   EdrCollectorHealth prior = {0};
   int probe = -1;
@@ -79,7 +79,9 @@ int main(int argc, char **argv) {
     EdrConfig persisted;
     assert(edr_config_load(agent->config_path, &persisted) == EDR_OK);
     assert(edr_config_linux_collector_mask(&persisted) == (i == 8u ? 7 : expected[i]));
-    assert(persisted.policy_v2.ransomware_managed_bait == (i >= 2u && i <= 4u));
+    assert(persisted.policy_v2.ransomware_managed_bait == ((i >= 2u && i <= 4u) || i >= 9u));
+    assert(strcmp(persisted.policy_v2.ransomware_managed_bait_locations,
+                  i >= 9u && i <= 11u ? "docs,projects" : "") == 0);
     if (i == 7u) {
       assert(persisted.linux_collectors.inotify == -1 && persisted.linux_collectors.auditd == -1 &&
              persisted.linux_collectors.ebpf == -1);
@@ -107,6 +109,16 @@ int main(int argc, char **argv) {
     if (i == 3u) {
       FILE *bait = fopen(getenv("EDR_MANAGED_RANSOM_BAIT_PATH"), "wb");
       assert(bait && fputs("harmless test file change\n", bait) >= 0 && fclose(bait) == 0);
+    }
+    if (i == 10u) {
+      char root[1024], docs[1100], projects[1100];
+      edr_agent_config_dir(agent->config_path, root, sizeof(root));
+      snprintf(docs, sizeof(docs), "%s/shares/docs.txt", root);
+      snprintf(projects, sizeof(projects), "%s/backups/projects.txt", root);
+      assert(access(docs, F_OK) == 0 && access(projects, F_OK) == 0);
+      FILE *bait = fopen(docs, "wb");
+      assert(bait && fputs("dedicated bait mutation\n", bait) >= 0 && fclose(bait) == 0);
+      assert(unlink(projects) == 0);
     }
     edr_agent_poll_engine_health(agent, &last_health, 1);
     prior = health;
