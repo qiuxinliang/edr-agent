@@ -2300,6 +2300,7 @@ static void json_escape_small(const char *in, char *out, size_t cap) {
   out[o] = '\0';
 }
 
+#ifdef __linux__
 static void edr_agent_linux_collector_reason(const char *diagnostic, char *out, size_t capacity) {
   char code[96];
   /* The egress contract accepts closed reason codes. OS error text stays local. */
@@ -2331,6 +2332,7 @@ static void edr_agent_linux_collectors_json(const EdrAgent *agent, const EdrColl
       (unsigned long long)health->ebpf_session_events, ebpf_reason);
   if (n < 0 || (size_t)n >= capacity) out[0] = '\0';
 }
+#endif
 
 static void edr_agent_config_recovery_json(const EdrAgent *agent, char *out, size_t cap) {
   char mode[80];
@@ -2601,8 +2603,12 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
   edr_resource_get_sample(&rs);
   (void)edr_collector_get_health(&ch);
   char collector_health_json[4096];
+#ifdef __linux__
   char linux_collectors_json[1152];
   edr_agent_linux_collectors_json(agent, &ch, linux_collectors_json, sizeof(linux_collectors_json));
+#else
+  const char linux_collectors_json[] = "";
+#endif
   edr_parent_enrichment_get_metrics(&parent_metrics);
   edr_pt_cache_get_metrics(&process_cache_metrics);
   edr_process_coalescer_get_metrics(&process_coalescer_metrics);
