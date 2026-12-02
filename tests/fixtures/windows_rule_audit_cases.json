@@ -1,0 +1,1710 @@
+{
+  "schema": "edr.windows-rule-audit.v1",
+  "scope": "inert matcher inputs; context_required hits are signals, not confirmed attacks; no commands execute",
+  "cases": [
+    {
+      "case_id": "authorized_smb",
+      "rule_id": "R-LMOVE-001",
+      "expect_match": true,
+      "scope": "context_required",
+      "event": {
+        "event_type": "network_connect",
+        "process_name": "explorer.exe",
+        "dest_port": 445,
+        "dest_ip": "10.1.2.3"
+      }
+    },
+    {
+      "case_id": "authorized_rdp",
+      "rule_id": "R-LMOVE-002",
+      "expect_match": true,
+      "scope": "context_required",
+      "event": {
+        "event_type": "network_connect",
+        "process_name": "mstsc.exe",
+        "dest_port": 3389,
+        "dest_ip": "10.1.2.3"
+      }
+    },
+    {
+      "case_id": "authorized_winrm",
+      "rule_id": "R-LMOVE-003",
+      "expect_match": true,
+      "scope": "context_required",
+      "event": {
+        "event_type": "network_connect",
+        "process_name": "powershell.exe",
+        "dest_port": 5985,
+        "dest_ip": "10.1.2.3"
+      }
+    },
+    {
+      "case_id": "browser_own_credentials",
+      "rule_id": "R-CRED-003",
+      "expect_match": true,
+      "scope": "context_required",
+      "event": {
+        "event_type": "file_read",
+        "process_name": "msedge.exe",
+        "file_path": "C:\\Users\\alice\\AppData\\Local\\Microsoft\\Edge\\User Data\\Default\\Login Data"
+      }
+    },
+    {
+      "case_id": "normal_npm_config_read",
+      "rule_id": "R-DEV-CREDENTIAL-READ-001",
+      "expect_match": true,
+      "scope": "context_required",
+      "event": {
+        "event_type": "file_read",
+        "process_name": "node.exe",
+        "file_path": "C:\\Users\\alice\\.npmrc"
+      }
+    },
+    {
+      "case_id": "normal_mcp_config_write",
+      "rule_id": "R-AI-CONFIG-WRITE-001",
+      "expect_match": true,
+      "scope": "context_required",
+      "event": {
+        "event_type": "file_write",
+        "process_name": "node.exe",
+        "file_path": "C:\\Users\\alice\\.cursor\\mcp.json"
+      }
+    },
+    {
+      "case_id": "normal_cloud_token",
+      "rule_id": "R-IDENTITY-CLI-TOKEN-001",
+      "expect_match": true,
+      "scope": "context_required",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "az.exe",
+        "cmdline": "az account get-access-token"
+      }
+    },
+    {
+      "case_id": "normal_hidden_inventory",
+      "rule_id": "R-EXEC-002",
+      "expect_match": true,
+      "scope": "context_required",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -NoProfile -WindowStyle Hidden -File Inventory.ps1"
+      }
+    },
+    {
+      "case_id": "uac_enabled_dword",
+      "rule_id": "R-DEFENSE-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+        "registry_value_name": "EnableLUA",
+        "registry_value_data": "1 (0x00000001)"
+      }
+    },
+    {
+      "case_id": "defender_restored",
+      "rule_id": "R-DEFENSE-004",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender",
+        "registry_value_name": "DisableAntiSpyware",
+        "registry_value_data": "0"
+      }
+    },
+    {
+      "case_id": "normal_marshal_sizeof",
+      "rule_id": "R-INJECT-004",
+      "expect_match": true,
+      "scope": "context_required",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -Command '[Runtime.InteropServices.Marshal]::SizeOf([int])'"
+      }
+    },
+    {
+      "case_id": "local_excel_com",
+      "rule_id": "R-LMOVE-014",
+      "expect_match": true,
+      "scope": "context_required",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -Command 'New-Object -ComObject Excel.Application'"
+      }
+    },
+    {
+      "case_id": "approved_msi_install",
+      "rule_id": "R-LOLBIN-006",
+      "expect_match": true,
+      "scope": "context_required",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "msiexec.exe",
+        "cmdline": "msiexec.exe /i C:\\Windows\\Temp\\approved.msi"
+      }
+    },
+    {
+      "case_id": "add_blocking_firewall_rule",
+      "rule_id": "R-DEFENSE-005",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "netsh.exe",
+        "cmdline": "netsh.exe advfirewall firewall add rule name=BlockInbound dir=in action=block"
+      }
+    },
+    {
+      "case_id": "user_add_with_password_argument",
+      "rule_id": "R-ACCT-001",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "net.exe",
+        "cmdline": "net.exe user audituser SyntheticPassword /add"
+      }
+    },
+    {
+      "case_id": "aws_standard_s3_copy",
+      "rule_id": "R-EXFIL-003",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "aws.exe",
+        "cmdline": "aws.exe s3 cp report.txt s3://example-bucket/report.txt"
+      }
+    },
+    {
+      "case_id": "icacls_standard_grant",
+      "rule_id": "R-MITRE-WIN-T1044",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "icacls.exe",
+        "cmdline": "icacls C:\\Data /grant user:R"
+      }
+    },
+    {
+      "case_id": "rundll32_standard_path",
+      "rule_id": "R-MITRE-WIN-T1073",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "rundll32.exe",
+        "cmdline": "rundll32.exe C:\\Users\\alice\\plugin.dll,Entry"
+      }
+    },
+    {
+      "case_id": "powershell_registry_provider_colon",
+      "rule_id": "R-FILELESS-007",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe Get-ItemProperty HKCU:\\Software\\Demo; Write-Output $env:TEMP"
+      }
+    },
+    {
+      "case_id": "uac_disabled_dword",
+      "rule_id": "R-DEFENSE-001",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+        "registry_value_name": "EnableLUA",
+        "registry_value_data": "0 (0x00000000)"
+      }
+    },
+    {
+      "case_id": "uac_decimal_enabled",
+      "rule_id": "R-DEFENSE-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+        "registry_value_name": "EnableLUA",
+        "registry_value_data": "1"
+      }
+    },
+    {
+      "case_id": "defender_disabled",
+      "rule_id": "R-DEFENSE-004",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender",
+        "registry_value_name": "DisableAntiSpyware",
+        "registry_value_data": "1"
+      }
+    },
+    {
+      "case_id": "firewall_enabled",
+      "rule_id": "R-DEFENSE-004",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\StandardProfile",
+        "registry_value_name": "EnableFirewall",
+        "registry_value_data": "1"
+      }
+    },
+    {
+      "case_id": "firewall_disabled",
+      "rule_id": "R-DEFENSE-004",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\StandardProfile",
+        "registry_value_name": "EnableFirewall",
+        "registry_value_data": "0"
+      }
+    },
+    {
+      "case_id": "inbound_allow",
+      "rule_id": "R-DEFENSE-005",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "netsh.exe",
+        "cmdline": "netsh.exe advfirewall firewall add rule name=AllowInbound dir=in action=allow"
+      }
+    },
+    {
+      "case_id": "outbound_block",
+      "rule_id": "R-DEFENSE-005",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "netsh.exe",
+        "cmdline": "netsh.exe advfirewall firewall add rule name=BlockOutbound dir=out action=block"
+      }
+    },
+    {
+      "case_id": "user_add_without_password",
+      "rule_id": "R-ACCT-001",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "net.exe",
+        "cmdline": "net.exe user audituser /add"
+      }
+    },
+    {
+      "case_id": "user_query",
+      "rule_id": "R-ACCT-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "net.exe",
+        "cmdline": "net.exe user audituser"
+      }
+    },
+    {
+      "case_id": "aws_s3_list",
+      "rule_id": "R-EXFIL-003",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "aws.exe",
+        "cmdline": "aws.exe s3 ls s3://example-bucket/"
+      }
+    },
+    {
+      "case_id": "icacls_query",
+      "rule_id": "R-MITRE-WIN-T1044",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "icacls.exe",
+        "cmdline": "icacls C:\\Data"
+      }
+    },
+    {
+      "case_id": "rundll32_system_library",
+      "rule_id": "R-MITRE-WIN-T1073",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "rundll32.exe",
+        "cmdline": "rundll32.exe C:\\Windows\\System32\\shell32.dll,Control_RunDLL"
+      }
+    },
+    {
+      "case_id": "firewall_outbound_allow",
+      "rule_id": "R-DEFENSE-005",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "netsh.exe",
+        "cmdline": "netsh.exe advfirewall firewall add rule name=Outbound dir=out action=allow"
+      }
+    },
+    {
+      "case_id": "firewall_quoted_allow",
+      "rule_id": "R-DEFENSE-005",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "netsh.exe",
+        "cmdline": "netsh.exe advfirewall firewall add rule name=\"Support Channel\" dir=\"in\" action=\"allow\""
+      }
+    },
+    {
+      "case_id": "firewall_allow_in_quoted_name",
+      "rule_id": "R-DEFENSE-005",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "netsh.exe",
+        "cmdline": "netsh.exe advfirewall firewall add rule name=\"action=allow dir=in\" dir=in action=block"
+      }
+    },
+    {
+      "case_id": "user_add_quoted_arguments",
+      "rule_id": "R-ACCT-001",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "net1.exe",
+        "cmdline": "net1.exe user \"audit user\" \"Synthetic Password\" /add /expires:never"
+      }
+    },
+    {
+      "case_id": "user_password_containing_add",
+      "rule_id": "R-ACCT-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "net.exe",
+        "cmdline": "net.exe user audituser \"password /add value\""
+      }
+    },
+    {
+      "case_id": "user_add_suffix",
+      "rule_id": "R-ACCT-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "net.exe",
+        "cmdline": "net.exe user audituser /addition"
+      }
+    },
+    {
+      "case_id": "aws_bare_s3_sync",
+      "rule_id": "R-EXFIL-003",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "aws.exe",
+        "cmdline": "aws s3 sync C:\\Data s3://example-bucket/"
+      }
+    },
+    {
+      "case_id": "aws_profile_before_service",
+      "rule_id": "R-EXFIL-003",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "aws.exe",
+        "cmdline": "aws.exe --profile \"audit profile\" s3 cp report.txt s3://example-bucket/report.txt"
+      }
+    },
+    {
+      "case_id": "aws_flag_before_service",
+      "rule_id": "R-EXFIL-003",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "aws.exe",
+        "cmdline": "aws.exe --no-sign-request s3 cp report.txt s3://example-bucket/report.txt"
+      }
+    },
+    {
+      "case_id": "aws_quoted_executable",
+      "rule_id": "R-EXFIL-003",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "aws.exe",
+        "cmdline": "\"C:\\Program Files\\Amazon\\AWSCLIV2\\aws.exe\" s3 sync C:\\Data s3://example-bucket/"
+      }
+    },
+    {
+      "case_id": "icacls_quoted_target_grant_replace",
+      "rule_id": "R-MITRE-WIN-T1044",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "icacls.exe",
+        "cmdline": "\"C:\\Windows\\System32\\icacls.exe\" \"C:\\Shared Data\" /grant:r user:R"
+      }
+    },
+    {
+      "case_id": "icacls_integrity_change",
+      "rule_id": "R-MITRE-WIN-T1044",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "icacls.exe",
+        "cmdline": "icacls.exe C:\\Data /setintegritylevel L"
+      }
+    },
+    {
+      "case_id": "icacls_grant_suffix",
+      "rule_id": "R-MITRE-WIN-T1044",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "icacls.exe",
+        "cmdline": "icacls.exe C:\\Data /grantfake user:R"
+      }
+    },
+    {
+      "case_id": "rundll32_programdata_quoted",
+      "rule_id": "R-MITRE-WIN-T1073",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "rundll32.exe",
+        "cmdline": "rundll32.exe \"C:\\ProgramData\\Demo App\\plugin.dll\",Entry"
+      }
+    },
+    {
+      "case_id": "rundll32_dll_txt_suffix",
+      "rule_id": "R-MITRE-WIN-T1073",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "rundll32.exe",
+        "cmdline": "rundll32.exe C:\\Users\\alice\\plugin.dll.txt,Entry"
+      }
+    },
+    {
+      "case_id": "powershell_registry_hklm_colon",
+      "rule_id": "R-FILELESS-007",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe Get-ItemPropertyValue HKLM:\\Software\\Demo; IEX $value"
+      }
+    },
+    {
+      "case_id": "powershell_registry_without_execution_hint",
+      "rule_id": "R-FILELESS-007",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe Get-ItemProperty HKCU:\\Software\\Demo"
+      }
+    },
+    {
+      "case_id": "uac_hex_zero",
+      "rule_id": "R-DEFENSE-001",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+        "registry_value_name": "EnableLUA",
+        "registry_value_data": "0x00000000"
+      }
+    },
+    {
+      "case_id": "uac_whitespace_zero",
+      "rule_id": "R-DEFENSE-001",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+        "registry_value_name": "EnableLUA",
+        "registry_value_data": " \t0 \r\n"
+      }
+    },
+    {
+      "case_id": "uac_decimal_ten",
+      "rule_id": "R-DEFENSE-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+        "registry_value_name": "EnableLUA",
+        "registry_value_data": "10"
+      }
+    },
+    {
+      "case_id": "uac_hex_sixteen",
+      "rule_id": "R-DEFENSE-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+        "registry_value_name": "EnableLUA",
+        "registry_value_data": "0x00000010"
+      }
+    },
+    {
+      "case_id": "uac_inconsistent_display",
+      "rule_id": "R-DEFENSE-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+        "registry_value_name": "EnableLUA",
+        "registry_value_data": "0 (0x00000001)"
+      }
+    },
+    {
+      "case_id": "uac_trailing_junk",
+      "rule_id": "R-DEFENSE-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+        "registry_value_name": "EnableLUA",
+        "registry_value_data": "0 ignored"
+      }
+    },
+    {
+      "case_id": "uac_negative",
+      "rule_id": "R-DEFENSE-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+        "registry_value_name": "EnableLUA",
+        "registry_value_data": "-0"
+      }
+    },
+    {
+      "case_id": "uac_overflow",
+      "rule_id": "R-DEFENSE-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+        "registry_value_name": "EnableLUA",
+        "registry_value_data": "4294967296"
+      }
+    },
+    {
+      "case_id": "uac_unknown_data",
+      "rule_id": "R-DEFENSE-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+        "registry_value_name": "EnableLUA",
+        "registry_value_data": ""
+      }
+    },
+    {
+      "case_id": "uac_similar_key",
+      "rule_id": "R-DEFENSE-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\SystemBackup",
+        "registry_value_name": "EnableLUA",
+        "registry_value_data": "0"
+      }
+    },
+    {
+      "case_id": "mpssvc_disabled",
+      "rule_id": "R-DEFENSE-004",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\SYSTEM\\CurrentControlSet\\Services\\MpsSvc",
+        "registry_value_name": "Start",
+        "registry_value_data": "4 (0x00000004)"
+      }
+    },
+    {
+      "case_id": "mpssvc_running_start",
+      "rule_id": "R-DEFENSE-004",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\SYSTEM\\CurrentControlSet\\Services\\MpsSvc",
+        "registry_value_name": "Start",
+        "registry_value_data": "2"
+      }
+    },
+    {
+      "case_id": "mpssvc_wrong_name",
+      "rule_id": "R-DEFENSE-004",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\SYSTEM\\CurrentControlSet\\Services\\MpsSvc",
+        "registry_value_name": "EnableFirewall",
+        "registry_value_data": "0"
+      }
+    },
+    {
+      "case_id": "defender_wrong_service_value",
+      "rule_id": "R-DEFENSE-004",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender",
+        "registry_value_name": "Start",
+        "registry_value_data": "4"
+      }
+    },
+    {
+      "case_id": "defender_realtime_disabled",
+      "rule_id": "R-DEFENSE-004",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Real-Time Protection",
+        "registry_value_name": "DisableRealtimeMonitoring",
+        "registry_value_data": "0x00000001"
+      }
+    },
+    {
+      "case_id": "defender_realtime_restored",
+      "rule_id": "R-DEFENSE-004",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Real-Time Protection",
+        "registry_value_name": "DisableRealtimeMonitoring",
+        "registry_value_data": "0"
+      }
+    },
+    {
+      "case_id": "defender_similar_value_name",
+      "rule_id": "R-DEFENSE-004",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender",
+        "registry_value_name": "DisableAntiSpywareBackup",
+        "registry_value_data": "1"
+      }
+    },
+    {
+      "case_id": "firewall_group_policy_disabled",
+      "rule_id": "R-DEFENSE-004",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\SOFTWARE\\Policies\\Microsoft\\WindowsFirewall\\DomainProfile",
+        "registry_value_name": "EnableFirewall",
+        "registry_value_data": "0"
+      }
+    },
+    {
+      "case_id": "firewall_wrong_value_name",
+      "rule_id": "R-DEFENSE-004",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\StandardProfile",
+        "registry_value_name": "DisableAntiSpyware",
+        "registry_value_data": "1"
+      }
+    },
+    {
+      "case_id": "uac_distinct_key_trailing_space",
+      "rule_id": "R-DEFENSE-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System ",
+        "registry_value_name": "EnableLUA",
+        "registry_value_data": "0"
+      }
+    },
+    {
+      "case_id": "uac_distinct_value_trailing_space",
+      "rule_id": "R-DEFENSE-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+        "registry_value_name": "EnableLUA ",
+        "registry_value_data": "0"
+      }
+    },
+    {
+      "case_id": "user_password_containing_nested_user_add",
+      "rule_id": "R-ACCT-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "net.exe",
+        "cmdline": "net.exe user bob \"fake user jane /add text\""
+      }
+    },
+    {
+      "case_id": "user_add_quoted_switch",
+      "rule_id": "R-ACCT-001",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "net.exe",
+        "cmdline": "net.exe user audituser \"Synthetic Password\" \"/add\""
+      }
+    },
+    {
+      "case_id": "firewall_quoted_complete_parameters",
+      "rule_id": "R-DEFENSE-005",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "netsh.exe",
+        "cmdline": "netsh.exe advfirewall firewall add rule name=Test \"dir=in\" \"action=allow\""
+      }
+    },
+    {
+      "case_id": "archive_file_write",
+      "rule_id": "R-EXFIL-006",
+      "expect_match": true,
+      "event": {
+        "event_type": "file_write",
+        "process_name": "powershell.exe",
+        "file_path": "C:\\ProgramData\\app\\diagnostics.zip"
+      }
+    },
+    {
+      "case_id": "archive_file_create",
+      "rule_id": "R-EXFIL-006",
+      "expect_match": true,
+      "event": {
+        "event_type": "file_create",
+        "process_name": "powershell.exe",
+        "file_path": "C:\\ProgramData\\app\\diagnostics.zip"
+      }
+    },
+    {
+      "case_id": "archive_file_delete",
+      "rule_id": "R-EXFIL-006",
+      "expect_match": false,
+      "event": {
+        "event_type": "file_delete",
+        "process_name": "powershell.exe",
+        "file_path": "C:\\ProgramData\\app\\diagnostics.zip"
+      }
+    },
+    {
+      "case_id": "archive_file_rename",
+      "rule_id": "R-EXFIL-006",
+      "expect_match": false,
+      "event": {
+        "event_type": "file_rename",
+        "process_name": "powershell.exe",
+        "file_path": "C:\\ProgramData\\app\\diagnostics.zip"
+      }
+    },
+    {
+      "case_id": "archive_file_permission_change",
+      "rule_id": "R-EXFIL-006",
+      "expect_match": false,
+      "event": {
+        "event_type": "file_permission_change",
+        "process_name": "powershell.exe",
+        "file_path": "C:\\ProgramData\\app\\diagnostics.zip"
+      }
+    },
+    {
+      "case_id": "archive_command_enumerate_downloads",
+      "rule_id": "R-EXFIL-001",
+      "expect_match": false,
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -Command Get-ChildItem C:\\Users\\user\\Downloads\\MinGit"
+      }
+    },
+    {
+      "case_id": "archive_command_list_archive",
+      "rule_id": "R-EXFIL-001",
+      "expect_match": false,
+      "event": {
+        "event_type": "process_create",
+        "process_name": "7z.exe",
+        "cmdline": "7z.exe l C:\\Users\\user\\Downloads\\a.zip"
+      }
+    },
+    {
+      "case_id": "archive_command_extract_archive",
+      "rule_id": "R-EXFIL-001",
+      "expect_match": false,
+      "event": {
+        "event_type": "process_create",
+        "process_name": "7z.exe",
+        "cmdline": "7z.exe e C:\\Users\\user\\Downloads\\a.zip"
+      }
+    },
+    {
+      "case_id": "archive_command_pack_archive",
+      "rule_id": "R-EXFIL-001",
+      "expect_match": true,
+      "event": {
+        "event_type": "process_create",
+        "process_name": "7z.exe",
+        "cmdline": "\"C:\\Program Files\\7-Zip\\7z.exe\" a C:\\Users\\user\\Downloads\\a.zip C:\\Users\\user\\Documents"
+      }
+    },
+    {
+      "case_id": "archive_command_compress_archive",
+      "rule_id": "R-EXFIL-001",
+      "expect_match": true,
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -Command Compress-Archive -Path C:\\Users\\user\\Documents -DestinationPath C:\\Temp\\a.zip"
+      }
+    },
+    {
+      "case_id": "p0_precision_disc_and",
+      "rule_id": "R-DISC-001",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "cmd.exe",
+        "parent_name": "",
+        "cmdline": "cmd.exe /c whoami && hostname"
+      }
+    },
+    {
+      "case_id": "p0_precision_disc_reversed",
+      "rule_id": "R-DISC-001",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "cmd.exe",
+        "parent_name": "",
+        "cmdline": "cmd.exe /c ipconfig /all & whoami /all"
+      }
+    },
+    {
+      "case_id": "p0_precision_disc_uppercase",
+      "rule_id": "R-DISC-001",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "cmd.exe",
+        "parent_name": "",
+        "cmdline": "CMD.EXE /C WHOAMI.EXE & HOSTNAME.EXE"
+      }
+    },
+    {
+      "case_id": "p0_precision_disc_quoted_command",
+      "rule_id": "R-DISC-001",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "cmd.exe",
+        "parent_name": "",
+        "cmdline": "cmd.exe /c \"whoami.exe && hostname.exe\""
+      }
+    },
+    {
+      "case_id": "p0_precision_disc_quoted_images",
+      "rule_id": "R-DISC-001",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "cmd.exe",
+        "parent_name": "",
+        "cmdline": "cmd.exe /c \"\"C:\\Windows\\System32\\whoami.exe\" & \"C:\\Windows\\System32\\hostname.exe\"\""
+      }
+    },
+    {
+      "case_id": "p0_precision_disc_ps_newline",
+      "rule_id": "R-DISC-001",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "parent_name": "",
+        "cmdline": "powershell.exe -Command \"whoami\nhostname\""
+      }
+    },
+    {
+      "case_id": "p0_precision_disc_ps_call_operator",
+      "rule_id": "R-DISC-001",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "parent_name": "",
+        "cmdline": "powershell.exe -Command \"& whoami; & hostname\""
+      }
+    },
+    {
+      "case_id": "p0_precision_disc_ps_semicolon",
+      "rule_id": "R-DISC-001",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "parent_name": "",
+        "cmdline": "powershell.exe -Command \"whoami; ipconfig /all\""
+      }
+    },
+    {
+      "case_id": "p0_precision_disc_inventory",
+      "rule_id": "R-DISC-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "cmd.exe",
+        "parent_name": "",
+        "cmdline": "cmd.exe /c systeminfo"
+      }
+    },
+    {
+      "case_id": "p0_precision_disc_repeat",
+      "rule_id": "R-DISC-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "cmd.exe",
+        "parent_name": "",
+        "cmdline": "cmd.exe /c whoami & whoami /all"
+      }
+    },
+    {
+      "case_id": "p0_precision_disc_two_names_in_echo",
+      "rule_id": "R-DISC-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "cmd.exe",
+        "parent_name": "",
+        "cmdline": "cmd.exe /c echo \"whoami hostname\""
+      }
+    },
+    {
+      "case_id": "p0_precision_disc_ps_literal",
+      "rule_id": "R-DISC-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "parent_name": "",
+        "cmdline": "powershell.exe -Command \"Write-Output 'notice; whoami; hostname'\""
+      }
+    },
+    {
+      "case_id": "p0_precision_disc_ps_literal_assignment",
+      "rule_id": "R-DISC-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "parent_name": "",
+        "cmdline": "powershell.exe -Command \"$message='notice; whoami; hostname'; Write-Output $message\""
+      }
+    },
+    {
+      "case_id": "p0_precision_disc_output_filename",
+      "rule_id": "R-DISC-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "cmd.exe",
+        "parent_name": "",
+        "cmdline": "cmd.exe /c echo hi > hostname-whoami.txt"
+      }
+    },
+    {
+      "case_id": "p0_precision_disc_first_suffix",
+      "rule_id": "R-DISC-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "cmd.exe",
+        "parent_name": "",
+        "cmdline": "cmd.exe /c whoami-helper.exe & hostname"
+      }
+    },
+    {
+      "case_id": "p0_precision_disc_second_suffix",
+      "rule_id": "R-DISC-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "cmd.exe",
+        "parent_name": "",
+        "cmdline": "cmd.exe /c whoami & hostname-helper.exe"
+      }
+    },
+    {
+      "case_id": "p0_precision_reg_direct",
+      "rule_id": "R-MITRE-WIN-T1012",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "reg.exe",
+        "parent_name": "",
+        "cmdline": "reg.exe query HKLM\\SAM /s"
+      }
+    },
+    {
+      "case_id": "p0_precision_reg_direct_quoted",
+      "rule_id": "R-MITRE-WIN-T1012",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "reg.exe",
+        "parent_name": "",
+        "cmdline": "\"C:\\Windows\\System32\\reg.exe\" query HKLM\\SECURITY"
+      }
+    },
+    {
+      "case_id": "p0_precision_reg_shell",
+      "rule_id": "R-MITRE-WIN-T1012",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "cmd.exe",
+        "parent_name": "",
+        "cmdline": "cmd.exe /c reg.exe query \"HKLM\\SECURITY\\Policy\""
+      }
+    },
+    {
+      "case_id": "p0_precision_reg_shell_quoted_image",
+      "rule_id": "R-MITRE-WIN-T1012",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "cmd.exe",
+        "parent_name": "",
+        "cmdline": "cmd.exe /c \"\"C:\\Windows\\System32\\reg.exe\" query HKLM\\SAM\""
+      }
+    },
+    {
+      "case_id": "p0_precision_reg_ps_path",
+      "rule_id": "R-MITRE-WIN-T1012",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "parent_name": "",
+        "cmdline": "powershell.exe -Command \"Get-ItemProperty -Path HKLM:\\SAM\""
+      }
+    },
+    {
+      "case_id": "p0_precision_reg_ps_literalpath",
+      "rule_id": "R-MITRE-WIN-T1012",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "parent_name": "",
+        "cmdline": "powershell.exe -c Get-ChildItem -LiteralPath 'HKLM:\\SECURITY\\Policy'"
+      }
+    },
+    {
+      "case_id": "p0_precision_reg_ps_call_operator",
+      "rule_id": "R-MITRE-WIN-T1012",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "parent_name": "",
+        "cmdline": "powershell.exe -Command \"& 'C:\\Windows\\System32\\reg.exe' query HKLM\\SAM\""
+      }
+    },
+    {
+      "case_id": "p0_precision_reg_remote",
+      "rule_id": "R-MITRE-WIN-T1012",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "cmd.exe",
+        "parent_name": "",
+        "cmdline": "cmd.exe /c reg query \\\\server\\HKLM\\SAM"
+      }
+    },
+    {
+      "case_id": "p0_precision_reg_inventory",
+      "rule_id": "R-MITRE-WIN-T1012",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "cmd.exe",
+        "parent_name": "",
+        "cmdline": "cmd.exe /c reg query HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+      }
+    },
+    {
+      "case_id": "p0_precision_reg_suffix",
+      "rule_id": "R-MITRE-WIN-T1012",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "reg.exe",
+        "parent_name": "",
+        "cmdline": "reg.exe query HKLM\\SAMBackup"
+      }
+    },
+    {
+      "case_id": "p0_precision_reg_value_search",
+      "rule_id": "R-MITRE-WIN-T1012",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "cmd.exe",
+        "parent_name": "",
+        "cmdline": "cmd.exe /c reg query HKLM\\Software /f SAM"
+      }
+    },
+    {
+      "case_id": "p0_precision_reg_ps_literal",
+      "rule_id": "R-MITRE-WIN-T1012",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "parent_name": "",
+        "cmdline": "powershell.exe -Command \"Write-Output 'notice; reg query HKLM\\SAM'\""
+      }
+    },
+    {
+      "case_id": "p0_precision_reg_ps_assignment",
+      "rule_id": "R-MITRE-WIN-T1012",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "parent_name": "",
+        "cmdline": "powershell.exe -Command \"$s='notice; Get-ItemProperty -Path HKLM:\\SAM'; Write-Output $s\""
+      }
+    },
+    {
+      "case_id": "p0_precision_reg_ps_inventory",
+      "rule_id": "R-MITRE-WIN-T1012",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "parent_name": "",
+        "cmdline": "powershell.exe -c Get-ChildItem -Path HKLM:\\Software"
+      }
+    },
+    {
+      "case_id": "p0_precision_reg_echo",
+      "rule_id": "R-MITRE-WIN-T1012",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "cmd.exe",
+        "parent_name": "",
+        "cmdline": "cmd.exe /c echo reg query HKLM\\SAM"
+      }
+    },
+    {
+      "case_id": "p0_precision_disc_collector_name_no_bypass",
+      "rule_id": "R-DISC-001",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "cmd.exe",
+        "parent_name": "forensic_collector_builtin.exe",
+        "cmdline": "cmd.exe /c whoami & hostname"
+      }
+    },
+    {
+      "case_id": "p0_precision_reg_collector_name_no_bypass",
+      "rule_id": "R-MITRE-WIN-T1012",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "cmd.exe",
+        "parent_name": "forensic_collector_builtin.exe",
+        "cmdline": "cmd.exe /c reg query HKLM\\SAM"
+      }
+    },
+    {
+      "case_id": "p0_precision_cookie_read_msedge.exe",
+      "rule_id": "R-LMOVE-012",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "file_read",
+        "process_name": "msedge.exe",
+        "file_path": "C:\\Users\\x\\AppData\\Local\\Microsoft\\Edge\\User Data\\Default\\Network\\Cookies"
+      }
+    },
+    {
+      "case_id": "p0_precision_cookie_read_powershell.exe",
+      "rule_id": "R-LMOVE-012",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "file_read",
+        "process_name": "powershell.exe",
+        "file_path": "C:\\Users\\x\\AppData\\Local\\Microsoft\\Edge\\User Data\\Default\\Network\\Cookies"
+      }
+    },
+    {
+      "case_id": "p0_precision_disc_ps_literal_trailing_space",
+      "rule_id": "R-DISC-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -NoProfile -Command \"Write-Output 'notice; whoami; hostname '\""
+      }
+    },
+    {
+      "case_id": "p0_precision_disc_ps_assignment_trailing_space",
+      "rule_id": "R-DISC-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -NoProfile -Command \"$s='notice; whoami; hostname '; Write-Output $s\""
+      }
+    },
+    {
+      "case_id": "p0_precision_disc_ps_comment",
+      "rule_id": "R-DISC-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -NoProfile -Command \"# whoami; hostname\""
+      }
+    },
+    {
+      "case_id": "p0_precision_disc_ps_escaped_separator",
+      "rule_id": "R-DISC-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -NoProfile -Command \"whoami `; hostname\""
+      }
+    },
+    {
+      "case_id": "p0_precision_disc_ps_quoted_names_not_called",
+      "rule_id": "R-DISC-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -NoProfile -Command \"'whoami'; 'hostname'\""
+      }
+    },
+    {
+      "case_id": "p0_precision_disc_ps_quoted_call",
+      "rule_id": "R-DISC-001",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -NoProfile -Command \"& 'C:\\Windows\\System32\\whoami.exe'; & 'C:\\Windows\\System32\\hostname.exe'\""
+      }
+    },
+    {
+      "case_id": "p0_precision_disc_ps_after_assignment",
+      "rule_id": "R-DISC-001",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -NoProfile -Command \"$label='notice; whoami; hostname'; whoami; hostname\""
+      }
+    },
+    {
+      "case_id": "p0_precision_disc_ps_after_comment",
+      "rule_id": "R-DISC-001",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -NoProfile -Command \"# inventory label\nwhoami\nhostname\""
+      }
+    },
+    {
+      "case_id": "p0_precision_disc_ps_literal_fake_flag",
+      "rule_id": "R-DISC-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -NoProfile -Command \"Write-Output '-Command whoami; hostname '\""
+      }
+    },
+    {
+      "case_id": "p0_precision_disc_cmd_quoted_text",
+      "rule_id": "R-DISC-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "cmd.exe",
+        "cmdline": "cmd.exe /c echo \"notice & whoami & hostname \""
+      }
+    },
+    {
+      "case_id": "p0_precision_disc_cmd_escaped_separator",
+      "rule_id": "R-DISC-001",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "cmd.exe",
+        "cmdline": "cmd.exe /c echo notice ^& whoami ^& hostname"
+      }
+    },
+    {
+      "case_id": "p0_precision_disc_cmd_single_quote_is_not_quote",
+      "rule_id": "R-DISC-001",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "cmd.exe",
+        "cmdline": "cmd.exe /c echo 'notice & whoami & hostname"
+      }
+    },
+    {
+      "case_id": "p0_precision_disc_cmd_flags_quoted_paths",
+      "rule_id": "R-DISC-001",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "cmd.exe",
+        "cmdline": "\"C:\\Windows\\System32\\cmd.exe\" /d /s /c \"\"C:\\Windows\\System32\\whoami.exe\" & \"C:\\Windows\\System32\\hostname.exe\"\""
+      }
+    },
+    {
+      "case_id": "p0_precision_reg_ps_after_assignment",
+      "rule_id": "R-MITRE-WIN-T1012",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -NoProfile -Command \"$s='notice; reg query HKLM\\SAM'; reg query HKLM\\SECURITY\""
+      }
+    },
+    {
+      "case_id": "p0_precision_reg_ps_comment",
+      "rule_id": "R-MITRE-WIN-T1012",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -NoProfile -Command \"# reg query HKLM\\SAM\""
+      }
+    },
+    {
+      "case_id": "p0_precision_reg_ps_literal_fake_flag",
+      "rule_id": "R-MITRE-WIN-T1012",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -NoProfile -Command \"Write-Output '-Command reg query HKLM\\SAM'\""
+      }
+    },
+    {
+      "case_id": "p0_precision_reg_ps_after_comment",
+      "rule_id": "R-MITRE-WIN-T1012",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -NoProfile -Command \"# registry inventory\nreg query HKLM\\SAM\""
+      }
+    },
+    {
+      "case_id": "p0_precision_reg_ps_doubled_quote_literal",
+      "rule_id": "R-MITRE-WIN-T1012",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -NoProfile -Command \"Write-Output 'notice''; reg query HKLM\\SAM'\""
+      }
+    },
+    {
+      "case_id": "p0_precision_reg_ps_literal_cmdlet",
+      "rule_id": "R-MITRE-WIN-T1012",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -NoProfile -Command \"'Get-ItemProperty'; 'HKLM:\\SAM'\""
+      }
+    },
+    {
+      "case_id": "p0_precision_reg_ps_cmdlet_call",
+      "rule_id": "R-MITRE-WIN-T1012",
+      "expect_match": true,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -NoProfile -Command \"& 'Get-ItemProperty' -Path HKLM:\\SAM\""
+      }
+    },
+    {
+      "case_id": "p0_precision_reg_cmd_literal",
+      "rule_id": "R-MITRE-WIN-T1012",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "cmd.exe",
+        "cmdline": "cmd.exe /c echo \"notice & reg query HKLM\\SAM\""
+      }
+    },
+    {
+      "case_id": "p0_precision_reg_script_args_not_code",
+      "rule_id": "R-MITRE-WIN-T1012",
+      "expect_match": false,
+      "scope": "rule_semantics",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -File report.ps1 -Command \"reg query HKLM\\SAM\""
+      }
+    },
+    {
+      "rule_id": "R-MITRE-WIN-T1089",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -NoProfile -Command \"Add-MpPreference -ExclusionPath C:\\Owned -WhatIf\""
+      },
+      "expect_match": true,
+      "case_id": "defender_attempt",
+      "scope": "command_invocation"
+    },
+    {
+      "rule_id": "R-MITRE-WIN-T1089",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "pwsh.exe -Command \"Set-MpPreference -DisableRealtimeMonitoring $true\""
+      },
+      "expect_match": true,
+      "case_id": "defender_set",
+      "scope": "command_invocation"
+    },
+    {
+      "rule_id": "R-MITRE-WIN-T1089",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -Command \"Write-Output ok; Add-MpPreference -ExclusionPath C:\\Owned\""
+      },
+      "expect_match": true,
+      "case_id": "defender_after_statement",
+      "scope": "command_invocation"
+    },
+    {
+      "rule_id": "R-MITRE-WIN-T1089",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "pwsh.exe -Command & 'Add-MpPreference' -ExclusionPath C:\\Owned"
+      },
+      "expect_match": true,
+      "case_id": "defender_call_operator",
+      "scope": "command_invocation"
+    },
+    {
+      "rule_id": "R-MITRE-WIN-T1089",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -Command \"Write-Output 'Add-MpPreference -ExclusionPath C:\\Owned'\""
+      },
+      "expect_match": false,
+      "case_id": "defender_literal",
+      "scope": "command_invocation"
+    },
+    {
+      "rule_id": "R-MITRE-WIN-T1089",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -Command \"$s='Add-MpPreference -ExclusionPath C:\\Owned'; Write-Output $s\""
+      },
+      "expect_match": false,
+      "case_id": "defender_assignment",
+      "scope": "command_invocation"
+    },
+    {
+      "rule_id": "R-MITRE-WIN-T1089",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -Command \"Write-Output ok # Add-MpPreference -ExclusionPath C:\\Owned\""
+      },
+      "expect_match": false,
+      "case_id": "defender_comment",
+      "scope": "command_invocation"
+    },
+    {
+      "rule_id": "R-MITRE-WIN-T1089",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "python.exe run.py \"Add-MpPreference -ExclusionPath C:\\Owned\""
+      },
+      "expect_match": false,
+      "case_id": "defender_argument",
+      "scope": "command_invocation"
+    },
+    {
+      "rule_id": "R-MITRE-WIN-T1089",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -Command \"$p.Arguments='-Command Add-MpPreference -ExclusionPath C:\\Owned';$p.Start()\""
+      },
+      "expect_match": false,
+      "case_id": "defender_wrapper",
+      "scope": "command_invocation"
+    },
+    {
+      "rule_id": "R-MITRE-WIN-T1089",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -Command \"function f { Add-MpPreference -ExclusionPath C:\\Owned }\""
+      },
+      "expect_match": false,
+      "case_id": "defender_function_not_invoked",
+      "scope": "command_invocation"
+    },
+    {
+      "rule_id": "R-MITRE-WIN-T1089",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -Command \"$Add-MpPreference = 'ExclusionPath'\""
+      },
+      "expect_match": false,
+      "case_id": "defender_variable_name",
+      "scope": "command_invocation"
+    }
+  ]
+}

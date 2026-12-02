@@ -1,5 +1,6 @@
 /**
- * MPMC 无锁入队 + 单消费线程 + PID 状态；行为分数由本地启发式计算。
+ * MPMC 队列 + 单消费线程 + PID 状态；入队与停机标记使用短临界区同步。
+ * 行为分数由本地启发式计算，关停先排空已接收事件。
  */
 
 #include "ave_behavior_pipeline.h"
@@ -20,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdatomic.h>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -47,6 +49,39 @@ static EdrBpMetric64 s_bp_queue_full_dropped;
 static EdrBpMetric64 s_bp_feed_sync_bypass;
 static EdrBpMetric64 s_bp_worker_dequeued;
 static EdrBpMetric64 s_bp_pressure_feed_dropped;
+
+/* `pid:<id>` is already the pipeline's explicit no-name sentinel.  Preserve
+ * that state when a path basename cannot be represented rather than emitting
+ * a partial name as if it were complete. */
+static void bp_copy_path_basename_or_pid(char *out, size_t out_cap, const char *path,
+                                         size_t path_cap, uint32_t pid) {
+  char fallback[16];
+  size_t base = 0u;
+  size_t length = 0u;
+  if (!out || out_cap == 0u) {
+    return;
+  }
+  out[0] = '\0';
+  if (path && path_cap > 0u) {
+    while (length < path_cap && path[length]) {
+      if (path[length] == '/' || path[length] == '\\') {
+        base = length + 1u;
+      }
+      length++;
+    }
+    if (length < path_cap && length > base && length - base < out_cap) {
+      memcpy(out, path + base, length - base);
+      out[length - base] = '\0';
+      return;
+    }
+  }
+  {
+    int written = snprintf(fallback, sizeof(fallback), "pid:%u", (unsigned)pid);
+    if (written > 0 && (size_t)written < out_cap) {
+      memcpy(out, fallback, (size_t)written + 1u);
+    }
+  }
+}
 
 static void bp_reset_metrics(void) {
   bp_metric_store(&s_bp_feed_total, 0u);
@@ -137,7 +172,8 @@ static void ave_fill_related_iocs_json(AVEBehaviorAlert *al, const char *remote_
   }
 }
 
-static void ave_fill_detection_context(AVEBehaviorAlert *al, AVEEventType event_type, uint32_t parent_pid,
+static void ave_fill_detection_context(AVEBehaviorAlert *al, AVEEventType event_type,
+                                       const EdrAveProcessIdentity *capture,
                                        const char *cmdline, const char *target_path, const char *file_sha256, const char *remote_ip,
                                        const char *remote_domain, uint16_t remote_port, float shellcode_score,
                                        float webshell_score, float pmfe_confidence, float pmfe_dns_tunnel,
@@ -146,7 +182,8 @@ static void ave_fill_detection_context(AVEBehaviorAlert *al, AVEEventType event_
                                        float ransom_counter_score, uint8_t script_block_present,
                                        uint8_t amsi_content_present, uint8_t ja3_anomaly, uint8_t sni_anomaly,
                                        uint8_t cert_anomaly, uint8_t suspicious_extension_burst,
-                                       uint8_t shadow_copy_delete) {
+                                       uint8_t shadow_copy_delete, uint32_t event_count,
+                                       uint32_t behavior_flags) {
   if (!al) {
     return;
   }
@@ -166,8 +203,8 @@ static void ave_fill_detection_context(AVEBehaviorAlert *al, AVEEventType event_
     forensics = "[\"timeline_window\",\"targeted_files\",\"process_tree\"]";
   }
 
-  char proc_name[256], proc_path[512], cmdline_esc[1024], target_path_esc[512], file_sha_esc[80], remote_ip_esc[64], remote_domain_esc[300];
-  char policy_ver[64], policy_esc[96];
+  char proc_name[512], proc_path[1024], cmdline_esc[2048], target_path_esc[1024], file_sha_esc[80], remote_ip_esc[92], remote_domain_esc[512];
+  char policy_ver[64], policy_esc[128];
   json_escape_copy(al->process_name, proc_name, sizeof(proc_name));
   json_escape_copy(al->process_path, proc_path, sizeof(proc_path));
   json_escape_copy(cmdline, cmdline_esc, sizeof(cmdline_esc));
@@ -178,13 +215,13 @@ static void ave_fill_detection_context(AVEBehaviorAlert *al, AVEEventType event_
   edr_ingest_http_copy_policy_version(policy_ver, sizeof(policy_ver));
   json_escape_copy(policy_ver, policy_esc, sizeof(policy_esc));
 
-  char network[512] = "";
+  char network[720] = "";
   if (remote_ip_esc[0] || remote_domain_esc[0] || remote_port != 0u) {
     snprintf(network, sizeof(network),
              ",\"network\":{\"remote_ip\":\"%s\",\"remote_url\":\"%s\",\"dst_port\":%u}",
              remote_ip_esc, remote_domain_esc, (unsigned)remote_port);
   }
-  char file[720] = "";
+  char file[1232] = "";
   if (target_path_esc[0] || file_sha_esc[0]) {
     snprintf(file, sizeof(file),
              ",\"file\":{\"path\":\"%s\",\"sha256\":\"%s\",\"signed\":false,"
@@ -196,10 +233,34 @@ static void ave_fill_detection_context(AVEBehaviorAlert *al, AVEEventType event_
     snprintf(policy, sizeof(policy), ",\"policy_version\":\"%s\"", policy_esc);
   }
 
-  snprintf(al->user_subject_json, sizeof(al->user_subject_json),
-           "{\"subject_type\":\"detection_context\",\"detection_context\":{\"engine\":\"%s\","
-           "\"rule_id\":\"%s\",\"confidence\":%.3f,\"process\":{\"pid\":%u,\"name\":\"%s\","
-           "\"path\":\"%s\",\"parent_pid\":%u,\"cmdline\":\"%s\"}%s%s%s,"
+  /* These process display fields already have lossless ABI owners on the
+   * alert. If their duplicate JSON projections overflow, retain unique file,
+   * network and detector facts and disclose the omitted duplicates. */
+  char process[2200];
+  char source_event_id[96];
+  json_escape_copy(capture->source_event_id, source_event_id, sizeof(source_event_id));
+  for (unsigned compact = 0; compact < 2u; ++compact) {
+    int process_written;
+    if (compact) {
+      process_written = snprintf(process, sizeof(process), "{\"pid\":%u,\"parent_pid\":%u}",
+                                 (unsigned)al->pid, (unsigned)capture->parent_pid);
+    } else {
+      process_written = snprintf(process, sizeof(process),
+                                 "{\"pid\":%u,\"name\":\"%s\",\"path\":\"%s\",\"parent_pid\":%u,\"cmdline\":\"%s\"}",
+                                 (unsigned)al->pid, proc_name, proc_path, (unsigned)capture->parent_pid, cmdline_esc);
+    }
+    if (process_written < 0 || (size_t)process_written >= sizeof(process)) continue;
+    int written = snprintf(al->user_subject_json, sizeof(al->user_subject_json),
+           "{\"subject_type\":\"detection_context\",\"captured_process\":{"
+           "\"pid\":%u,\"parent_pid\":%u,\"parent_pid_state\":%u,"
+           "\"process_start_key\":\"%llu\",\"process_creation_filetime_100ns\":\"%llu\","
+           "\"source_event_id\":\"%s\"},\"evaluation_basis\":{"
+           "\"schema\":\"agent_detection_basis_v1\",\"owner\":\"ave_behavior_pipeline\",\"tactic_probs_computed\":false,"
+           "\"predicate_matched\":true,\"threshold_met\":true,\"pid\":%u,"
+           "\"timestamp_ns\":\"%lld\",\"threshold\":%.6f,\"event_count\":%u,"
+           "\"behavior_flags\":%u,\"last_event_type\":%u},"
+           "\"detection_context\":{\"engine\":\"%s\","
+           "\"rule_id\":\"%s\",\"confidence\":%.3f,\"process\":%s%s%s%s%s,"
            "\"engine_signals\":{\"shellcode_score\":%.3f,\"webshell_score\":%.3f,"
            "\"pmfe_confidence\":%.3f,\"pmfe_dns_tunnel\":%.3f,\"pmfe_pe_found\":%s,"
            "\"script_content_score\":%.3f,\"tls_anomaly_score\":%.3f,\"ransom_counter_score\":%.3f,"
@@ -208,8 +269,15 @@ static void ave_fill_detection_context(AVEBehaviorAlert *al, AVEEventType event_
            "\"shadow_copy_delete\":%s,\"ioc_ip_hit\":%s,\"ioc_domain_hit\":%s,\"ioc_sha256_hit\":%s},"
            "\"suppression\":{\"applied\":false,\"policy_version\":\"%s\"},"
            "\"recommended_forensics\":%s}}",
-           engine, rule_id, (double)al->anomaly_score, (unsigned)al->pid, proc_name, proc_path,
-           (unsigned)parent_pid, cmdline_esc, file, network, policy, (double)shellcode_score, (double)webshell_score,
+           (unsigned)capture->pid, (unsigned)capture->parent_pid, (unsigned)capture->parent_pid_state,
+           (unsigned long long)capture->process_start_key,
+           (unsigned long long)capture->process_creation_filetime_100ns,
+           source_event_id,
+           (unsigned)al->pid, (long long)al->timestamp_ns, (double)EDR_AVE_BEH_SCORE_HIGH,
+           (unsigned)event_count, (unsigned)behavior_flags, (unsigned)event_type,
+           engine, rule_id, (double)al->anomaly_score, process, file, network, policy,
+           compact ? ",\"context_degraded\":true,\"projection_omissions\":[\"process.name\",\"process.path\",\"process.cmdline\"],\"omission_source\":\"behavior_alert_fields\"" : "",
+           (double)shellcode_score, (double)webshell_score,
            (double)pmfe_confidence, (double)pmfe_dns_tunnel, pmfe_pe_found ? "true" : "false",
            (double)script_content_score, (double)tls_anomaly_score, (double)ransom_counter_score,
            script_block_present ? "true" : "false", amsi_content_present ? "true" : "false",
@@ -217,6 +285,10 @@ static void ave_fill_detection_context(AVEBehaviorAlert *al, AVEEventType event_
            suspicious_extension_burst ? "true" : "false", shadow_copy_delete ? "true" : "false",
            ioc_ip_hit ? "true" : "false", ioc_domain_hit ? "true" : "false", ioc_sha256_hit ? "true" : "false",
            policy_esc, forensics);
+    if (written >= 0 && (size_t)written < sizeof(al->user_subject_json)) return;
+  }
+  al->user_subject_json[0] = '\0';
+  fprintf(stderr, "[ave] alert context serialization failed pid=%u reason=context_capacity\n", al->pid);
 }
 
 static int bp_str_eq_ci(const char *a, const char *b) {
@@ -305,15 +377,22 @@ static AveMpmcQueue *s_q;
 static uint32_t s_q_capacity;
 
 #ifdef _WIN32
-static CRITICAL_SECTION s_mu;
+static SRWLOCK s_mu = SRWLOCK_INIT;
 static HANDLE s_thread;
+static SRWLOCK s_feed_mu = SRWLOCK_INIT;
+static void lock_feed(void) { AcquireSRWLockExclusive(&s_feed_mu); }
+static void unlock_feed(void) { ReleaseSRWLockExclusive(&s_feed_mu); }
 #else
 static pthread_mutex_t s_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t s_thread;
+static pthread_mutex_t s_feed_mu = PTHREAD_MUTEX_INITIALIZER;
+static void lock_feed(void) { pthread_mutex_lock(&s_feed_mu); }
+static void unlock_feed(void) { pthread_mutex_unlock(&s_feed_mu); }
 #endif
 
-static volatile int s_worker_stop;
-static volatile int s_monitor_started;
+static atomic_int s_worker_stop;
+static atomic_int s_monitor_started;
+static atomic_int s_worker_exited = 1;
 
 static int bp_hist_ensure(void) {
   if (s_hist) {
@@ -359,7 +438,7 @@ static uint32_t bp_queue_capacity_from_env(void) {
 
 static void lock_bp(void) {
 #ifdef _WIN32
-  EnterCriticalSection(&s_mu);
+  AcquireSRWLockExclusive(&s_mu);
 #else
   (void)pthread_mutex_lock(&s_mu);
 #endif
@@ -367,7 +446,7 @@ static void lock_bp(void) {
 
 static void unlock_bp(void) {
 #ifdef _WIN32
-  LeaveCriticalSection(&s_mu);
+  ReleaseSRWLockExclusive(&s_mu);
 #else
   (void)pthread_mutex_unlock(&s_mu);
 #endif
@@ -721,17 +800,16 @@ static void ph_reset_lifecycle_for_pid_reuse(EdrPidHistory *sl, const AVEBehavio
   if (e->process_name[0]) {
     snprintf(sl->process_name, sizeof(sl->process_name), "%s", e->process_name);
   } else if (e->process_path[0]) {
-    const char *base = e->process_path;
-    for (const char *p = e->process_path; *p; p++) {
-      if (*p == '/' || *p == '\\') base = p + 1;
-    }
-    snprintf(sl->process_name, sizeof(sl->process_name), "%s", base);
+    bp_copy_path_basename_or_pid(sl->process_name, sizeof(sl->process_name), e->process_path,
+                                 sizeof(e->process_path), e->pid);
   } else {
     snprintf(sl->process_name, sizeof(sl->process_name), "pid:%u", e->pid);
   }
 }
 
-static void process_one_event(const AVEBehaviorEvent *e) {
+static void process_one_event(const EdrAveQueuedEvent *queued) {
+  const AVEBehaviorEvent *e = &queued->event;
+  const EdrAveProcessIdentity *capture = &queued->process;
   int64_t now = e->timestamp_ns > 0 ? e->timestamp_ns : wall_ns();
 
   lock_bp();
@@ -745,6 +823,13 @@ static void process_one_event(const AVEBehaviorEvent *e) {
     }
   }
   EdrPidHistory *sl = &s_hist[si];
+  if (sl->valid && ((capture->process_start_key && sl->process_start_key &&
+                      capture->process_start_key != sl->process_start_key) ||
+                     (capture->process_creation_filetime_100ns && sl->process_creation_filetime_100ns &&
+                      capture->process_creation_filetime_100ns != sl->process_creation_filetime_100ns))) {
+    /* A reused PID may first be observed through file/network input. */
+    ph_reset_lifecycle_for_pid_reuse(sl, e, now);
+  }
   if (sl->valid && e->event_type == AVE_EVT_PROCESS_CREATE && sl->pid == e->pid) {
     ph_reset_lifecycle_for_pid_reuse(sl, e, now);
   }
@@ -770,11 +855,8 @@ static void process_one_event(const AVEBehaviorEvent *e) {
     if (e->process_name[0]) {
       snprintf(sl->process_name, sizeof(sl->process_name), "%s", e->process_name);
     } else if (e->process_path[0]) {
-      const char *base = e->process_path;
-      for (const char *p = e->process_path; *p; p++) {
-        if (*p == '/' || *p == '\\') base = p + 1;
-      }
-      snprintf(sl->process_name, sizeof(sl->process_name), "%s", base);
+      bp_copy_path_basename_or_pid(sl->process_name, sizeof(sl->process_name), e->process_path,
+                                   sizeof(e->process_path), e->pid);
     } else {
       snprintf(sl->process_name, sizeof(sl->process_name), "pid:%u", e->pid);
     }
@@ -786,6 +868,10 @@ static void process_one_event(const AVEBehaviorEvent *e) {
     snprintf(sl->process_path, sizeof(sl->process_path), "%s", e->process_path);
   }
   sl->ppid = e->ppid;
+  if (capture->process_start_key) sl->process_start_key = capture->process_start_key;
+  if (capture->process_creation_filetime_100ns)
+    sl->process_creation_filetime_100ns = capture->process_creation_filetime_100ns;
+  if (!e->ppid) sl->parent_chain_depth = 0u;
   sl->events_since_last_inference++;
 
   uint32_t ec_prev = sl->event_count;
@@ -906,8 +992,9 @@ static void process_one_event(const AVEBehaviorEvent *e) {
   float last_tactic_probs[14];
   memset(last_tactic_probs, 0, sizeof(last_tactic_probs));
   {
-    float sev = (float)e->severity_hint / 255.0f;
-    float bump = sev * 0.12f + (float)popcount_u32(e->behavior_flags) * 0.04f;
+    /* Collector priority schedules work; repetition does not turn it into
+     * evidence. Only the detector-owned behavior facts affect anomaly. */
+    float bump = (float)popcount_u32(e->behavior_flags) * 0.04f;
     if (e->event_type == AVE_EVT_LSASS_ACCESS || e->event_type == AVE_EVT_MEM_ALLOC_EXEC) {
       bump += 0.08f;
     }
@@ -923,8 +1010,9 @@ static void process_one_event(const AVEBehaviorEvent *e) {
 
   float an_copy = sl->anomaly;
   uint32_t fl_copy = sl->flags;
+  uint32_t event_count_copy = sl->event_count;
   uint32_t pid_copy = e->pid;
-  uint32_t ppid_copy = e->ppid;
+  EdrAveProcessIdentity capture_copy = *capture;
   AVEEventType evt_copy = e->event_type;
   AVEBehaviorCallback cb = s_callbacks.on_behavior_alert;
   void *ud = s_callbacks.user_data;
@@ -932,8 +1020,8 @@ static void process_one_event(const AVEBehaviorEvent *e) {
   memcpy(tactic_copy, last_tactic_probs, sizeof(tactic_copy));
   char sl_proc_name[256];
   memcpy(sl_proc_name, sl->process_name, sizeof(sl_proc_name));
-  char ev_tgt_path[1024];
-  snprintf(ev_tgt_path, sizeof(ev_tgt_path), "%s", e->target_path);
+  char ev_tgt_path[sizeof(e->target_path)];
+  memcpy(ev_tgt_path, e->target_path, sizeof(ev_tgt_path));
   char ev_proc_path[512];
   snprintf(ev_proc_path, sizeof(ev_proc_path), "%s", e->process_path);
   char ev_cmdline[1024];
@@ -970,7 +1058,7 @@ static void process_one_event(const AVEBehaviorEvent *e) {
     AVEBehaviorAlert al;
     memset(&al, 0, sizeof(al));
     al.pid = pid_copy;
-    al.ppid = ppid_copy;
+    al.ppid = capture_copy.parent_pid;
     snprintf(al.cmdline, sizeof(al.cmdline), "%s", ev_cmdline);
     al.anomaly_score = an_copy;
     memcpy(al.tactic_probs, tactic_copy, sizeof(al.tactic_probs));
@@ -982,37 +1070,25 @@ static void process_one_event(const AVEBehaviorEvent *e) {
     if (sl_proc_name[0] && strncmp(sl_proc_name, "pid:", 4) != 0) {
       snprintf(al.process_name, sizeof(al.process_name), "%s", sl_proc_name);
     } else if (ev_tgt_path[0]) {
-      const char *bn = ev_tgt_path;
-      for (const char *c = ev_tgt_path; *c; c++) {
-        if (*c == '\\' || *c == '/') bn = c + 1;
-      }
-      snprintf(al.process_name, sizeof(al.process_name), "%s", bn);
+      bp_copy_path_basename_or_pid(al.process_name, sizeof(al.process_name), ev_tgt_path,
+                                   sizeof(ev_tgt_path), pid_copy);
     } else {
       snprintf(al.process_name, sizeof(al.process_name), "pid:%u", (unsigned)pid_copy);
     }
     if (ev_proc_path[0]) {
       snprintf(al.process_path, sizeof(al.process_path), "%s", ev_proc_path);
     } else if (ev_tgt_path[0] && evt_copy == AVE_EVT_PROCESS_CREATE) {
-      snprintf(al.process_path, sizeof(al.process_path), "%s", ev_tgt_path);
+      memcpy(al.process_path, ev_tgt_path, sizeof(al.process_path));
     }
-    /* 可选：与平台 alerts.user_subject_json 对齐的 JSON 真源（调试用/专线注入；生产建议由策略填 AVEBehaviorAlert） */
+    /* Only the actual local evaluation owns outbound alert identity. */
     {
-      const char *ujs = getenv("EDR_BEHAVIOR_USER_SUBJECT_JSON");
-      if (ujs && ujs[0] == '{') {
-        size_t n = strlen(ujs);
-        if (n < sizeof(al.user_subject_json)) {
-          memcpy(al.user_subject_json, ujs, n + 1u);
-        }
-      }
-    }
-    if (!al.user_subject_json[0]) {
-      ave_fill_detection_context(&al, evt_copy, ppid_copy, ev_cmdline, ev_tgt_path, ev_file_sha, ev_tgt_ip, ev_tgt_domain,
+      ave_fill_detection_context(&al, evt_copy, &capture_copy, ev_cmdline, ev_tgt_path, ev_file_sha, ev_tgt_ip, ev_tgt_domain,
                                  ev_tgt_port, ev_shellcode_score, ev_webshell_score, ev_pmfe_confidence,
                                  ev_pmfe_dns_tunnel, ev_pmfe_pe_found, ev_ioc_ip_hit, ev_ioc_domain_hit,
                                  ev_ioc_sha256_hit, ev_script_content_score, ev_tls_anomaly_score,
                                  ev_ransom_counter_score, ev_script_block_present, ev_amsi_content_present,
                                  ev_ja3_anomaly, ev_sni_anomaly, ev_cert_anomaly, ev_suspicious_extension_burst,
-                                 ev_shadow_copy_delete);
+                                 ev_shadow_copy_delete, event_count_copy, fl_copy);
     }
     if (!al.related_iocs_json[0]) {
       ave_fill_related_iocs_json(&al, ev_tgt_ip, ev_tgt_domain, ev_file_sha, ev_ioc_ip_hit, ev_ioc_domain_hit,
@@ -1025,8 +1101,8 @@ static void process_one_event(const AVEBehaviorEvent *e) {
 #ifdef _WIN32
 static DWORD WINAPI worker_main(LPVOID arg) {
   (void)arg;
-  while (!s_worker_stop) {
-    AVEBehaviorEvent ev;
+  for (;;) {
+    EdrAveQueuedEvent ev;
     int drained = 0;
     if (s_q) {
       while (ave_mpmc_try_pop(s_q, &ev) == 0) {
@@ -1035,17 +1111,19 @@ static DWORD WINAPI worker_main(LPVOID arg) {
         drained = 1;
       }
     }
+    if (atomic_load(&s_worker_stop) && (!s_q || ave_mpmc_approx_depth(s_q) == 0u)) break;
     if (!drained) {
       Sleep(20);
     }
   }
+  atomic_store(&s_worker_exited, 1);
   return 0;
 }
 #else
 static void *worker_main(void *arg) {
   (void)arg;
-  while (!s_worker_stop) {
-    AVEBehaviorEvent ev;
+  for (;;) {
+    EdrAveQueuedEvent ev;
     int drained = 0;
     if (s_q) {
       while (ave_mpmc_try_pop(s_q, &ev) == 0) {
@@ -1054,10 +1132,12 @@ static void *worker_main(void *arg) {
         drained = 1;
       }
     }
+    if (atomic_load(&s_worker_stop) && (!s_q || ave_mpmc_approx_depth(s_q) == 0u)) break;
     if (!drained) {
       usleep(20000);
     }
   }
+  atomic_store(&s_worker_exited, 1);
   return NULL;
 }
 #endif
@@ -1069,37 +1149,55 @@ void edr_ave_bp_init(void) {
   }
   s_q_capacity = 0u;
 #ifdef _WIN32
-  InitializeCriticalSection(&s_mu);
   s_thread = NULL;
 #endif
   s_worker_stop = 0;
   s_monitor_started = 0;
+  atomic_store(&s_worker_exited, 1);
   bp_hist_free();
   memset(&s_callbacks, 0, sizeof(s_callbacks));
   s_callbacks_set = 0;
   bp_reset_metrics();
 }
 
-void edr_ave_bp_shutdown(void) {
-  s_worker_stop = 1;
+int edr_ave_bp_drain_stop(uint32_t timeout_ms) {
+  /* Serialize the last admitted producer with the stop marker. The worker
+   * drains everything already admitted before observing the terminal state. */
+  lock_feed();
+  atomic_store(&s_worker_stop, 1);
+  unlock_feed();
+  if (!atomic_load(&s_monitor_started)) return AVE_OK;
 #ifdef _WIN32
   if (s_thread) {
-    WaitForSingleObject(s_thread, INFINITE);
+    if (WaitForSingleObject(s_thread, timeout_ms) != WAIT_OBJECT_0) return AVE_ERR_TIMEOUT;
     CloseHandle(s_thread);
     s_thread = NULL;
   }
-  DeleteCriticalSection(&s_mu);
 #else
-  if (s_monitor_started) {
-    (void)pthread_join(s_thread, NULL);
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  uint64_t deadline = (uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u + timeout_ms;
+  while (!atomic_load(&s_worker_exited)) {
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if ((uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u >= deadline)
+      return AVE_ERR_TIMEOUT;
+    struct timespec delay = {0, 1000000L};
+    nanosleep(&delay, NULL);
   }
+  if (pthread_join(s_thread, NULL) != 0) return AVE_ERR_INTERNAL;
 #endif
-  s_monitor_started = 0;
+  atomic_store(&s_monitor_started, 0);
+  return AVE_OK;
+}
+
+int edr_ave_bp_shutdown(void) {
+  if (edr_ave_bp_drain_stop(30000u) != AVE_OK) return 0;
   if (s_q) {
     ave_mpmc_destroy(s_q);
     s_q = NULL;
   }
   edr_ave_bp_init();
+  return 1;
 }
 
 void edr_ave_bp_set_callbacks(const AVECallbacks *callbacks) {
@@ -1113,6 +1211,7 @@ void edr_ave_bp_set_callbacks(const AVECallbacks *callbacks) {
 }
 
 int edr_ave_bp_start_monitor(const struct EdrConfig *cfg) {
+  if (atomic_load(&s_worker_stop)) return AVE_ERR_INTERNAL;
   if (!cfg) {
     return AVE_ERR_INVALID_PARAM;
   }
@@ -1141,6 +1240,7 @@ int edr_ave_bp_start_monitor(const struct EdrConfig *cfg) {
     return AVE_OK;
   }
   s_worker_stop = 0;
+  atomic_store(&s_worker_exited, 0);
 #ifdef _WIN32
   s_thread = CreateThread(NULL, 0, worker_main, NULL, 0, NULL);
   if (!s_thread) {
@@ -1155,30 +1255,60 @@ int edr_ave_bp_start_monitor(const struct EdrConfig *cfg) {
   return AVE_OK;
 }
 
-void edr_ave_bp_feed(const AVEBehaviorEvent *event) {
+int edr_ave_bp_feed(const AVEBehaviorEvent *event,
+                    const EdrAveProcessIdentity *process) {
   if (!event) {
-    return;
+    return AVE_ERR_INVALID_PARAM;
   }
+  EdrAveQueuedEvent queued = {0};
+  queued.event = *event;
+  if (process) {
+    queued.process = *process;
+    if (process->pid != event->pid || process->parent_pid_state > EDR_PARENT_PID_CONFLICT ||
+        (process->parent_pid_state == EDR_PARENT_PID_KNOWN && !process->parent_pid) ||
+        ((process->parent_pid_state == EDR_PARENT_PID_UNKNOWN ||
+          process->parent_pid_state == EDR_PARENT_PID_EXPLICIT_ZERO ||
+          process->parent_pid_state == EDR_PARENT_PID_INVALID) && process->parent_pid))
+      return AVE_ERR_INVALID_PARAM;
+  } else {
+    queued.process.pid = event->pid;
+    queued.process.parent_pid = event->ppid;
+    queued.process.parent_pid_state = event->ppid ? EDR_PARENT_PID_KNOWN : EDR_PARENT_PID_UNKNOWN;
+  }
+  queued.event.ppid = queued.process.parent_pid_state == EDR_PARENT_PID_KNOWN ?
+                       queued.process.parent_pid : 0u;
   (void)bp_metric_inc(&s_bp_feed_total);
+  lock_feed();
+  if (atomic_load(&s_worker_stop)) {
+    (void)bp_metric_inc(&s_bp_feed_sync_bypass);
+    unlock_feed();
+    return AVE_ERR_NOT_INITIALIZED;
+  }
   if (s_monitor_started && bp_pressure_active() && !bp_event_high_value_under_pressure(event)) {
     (void)bp_metric_inc(&s_bp_pressure_feed_dropped);
-    return;
+    unlock_feed();
+    return AVE_OK; /* Existing resource-pressure policy, not queue admission. */
   }
   if (!s_monitor_started) {
     (void)bp_metric_inc(&s_bp_feed_sync_bypass);
-    return;
+    unlock_feed();
+    return AVE_ERR_NOT_INITIALIZED;
   }
   if (s_q) {
-    if (ave_mpmc_try_push(s_q, event) != 0) {
+    if (ave_mpmc_try_push(s_q, &queued) != 0) {
       (void)bp_metric_inc(&s_bp_queue_full_dropped);
-      return;
+      unlock_feed();
+      return AVE_ERR_QUEUE_FULL;
     } else {
       (void)bp_metric_inc(&s_bp_queue_enqueued);
     }
   } else {
     (void)bp_metric_inc(&s_bp_feed_sync_bypass);
-    return;
+    unlock_feed();
+    return AVE_ERR_NOT_INITIALIZED;
   }
+  unlock_feed();
+  return AVE_OK;
 }
 
 int edr_ave_bp_get_flags(uint32_t pid, AVEBehaviorFlags *flags_out) {

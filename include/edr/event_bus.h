@@ -13,11 +13,23 @@
 
 typedef struct EdrEventBus EdrEventBus;
 
+/* Numeric EdrEventType keys; bucket 0 includes out-of-range types. Counters
+ * measure rejected push attempts, not distinct events or durable loss. */
+#define EDR_EVENT_BUS_REJECTION_TYPES (EDR_EVENT_CAPABILITY_AUDIT + 1u)
+typedef struct {
+  uint64_t ordinary[EDR_EVENT_BUS_REJECTION_TYPES];
+  uint64_t p0[EDR_EVENT_BUS_REJECTION_TYPES];
+} EdrEventBusRejections;
+void edr_event_bus_rejection_snapshot(EdrEventBus *bus, EdrEventBusRejections *out);
+
 EdrEventBus *edr_event_bus_create(uint32_t slot_count);
 void edr_event_bus_destroy(EdrEventBus *bus);
 
 /**
- * 非阻塞推送。满则返回 false，调用方应累计 dropped（§2.3 背压）。
+ * Nonblocking push.  Slots marked `p0_critical` use the logical P0 reserve;
+ * ordinary producers cannot consume that reserve.  A false result always
+ * means the caller must account for the rejected subject rather than silently
+ * treating it as an ordinary sample drop.
  */
 bool edr_event_bus_try_push(EdrEventBus *bus, const EdrEventSlot *slot);
 
@@ -44,6 +56,21 @@ uint32_t edr_event_bus_try_pop_many(EdrEventBus *bus, EdrEventSlot *out_slots, u
 
 uint32_t edr_event_bus_capacity(const EdrEventBus *bus);
 uint32_t edr_event_bus_used_approx(EdrEventBus *bus);
+
+/* Stop-failure diagnostics only. Windows uses one non-waiting try-lock;
+ * POSIX reads existing relaxed atomics and is approximate across fields.
+ * False means unavailable (including lock busy), never an empty queue.
+ * On false, out is untouched. This does not seal or alter admission. */
+typedef struct {
+  uint32_t used;
+  uint64_t pushed;
+  uint64_t dropped;
+} EdrEventBusSnapshot;
+bool edr_event_bus_try_snapshot(EdrEventBus *bus, EdrEventBusSnapshot *out);
+
+uint32_t edr_event_bus_p0_reserved_slots(const EdrEventBus *bus);
+uint64_t edr_event_bus_ordinary_reserve_rejected_total(EdrEventBus *bus);
+uint64_t edr_event_bus_p0_reserve_rejected_total(EdrEventBus *bus);
 uint64_t edr_event_bus_dropped_total(EdrEventBus *bus);
 uint64_t edr_event_bus_static_bytes(const EdrEventBus *bus);
 

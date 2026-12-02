@@ -12,6 +12,8 @@ extern "C" {
 struct EdrConfig;
 
 void edr_command_bind_config(const struct EdrConfig *cfg);
+/* Frozen policy/reporting intent for the isolated local worker; no transport init. */
+void edr_command_bind_worker_context(int allow_dangerous,int report_pending);
 const struct EdrConfig *edr_command_get_config(void);
 
 int edr_command_dangerous_enabled(void);
@@ -27,10 +29,16 @@ void edr_command_soar_emit(const char *cmd_id, const EdrSoarCommandMeta *sm,
 void edr_command_emit_always_typed(const char *cmd_id, const char *command_type,
                                    const EdrSoarCommandMeta *sm,
                                    EdrCommandExecutionStatus st, int exit_code, const char *detail);
-void edr_command_emit_always_typed_status(const char *cmd_id, const char *command_type,
+int edr_command_emit_always_typed_status(const char *cmd_id, const char *command_type,
                                           const EdrSoarCommandMeta *sm,
                                           EdrCommandExecutionStatus st, int exit_code,
                                           const char *detail, const char *response_status);
+/* Same normalization/cancellation owner, with atomic duplicate terminal handling.
+ * Return values match edr_command_state_finish_once. */
+int edr_command_emit_always_typed_status_once(const char *cmd_id, const char *command_type,
+    const EdrSoarCommandMeta *sm, EdrCommandExecutionStatus st, int exit_code,
+    const char *detail, const char *response_status);
+
 void edr_command_emit_always(const char *cmd_id, const EdrSoarCommandMeta *sm,
                              EdrCommandExecutionStatus st, int exit_code, const char *detail);
 
@@ -39,6 +47,13 @@ int edr_command_parse_path_json(const uint8_t *p, size_t len, char *out, size_t 
 int edr_command_parse_server_address_json(const uint8_t *p, size_t len, char *out, size_t outcap);
 
 int edr_command_streq(const char *a, const char *b);
+
+/* A task terminal already acknowledged by its authoritative lifecycle stream
+ * is immutable.  A late cancel may still override an ordinary in-flight
+ * command result, but must not rewrite that acknowledged terminal. */
+int edr_command_terminal_allows_cancel_override(
+    int authoritative_terminal_acked, int exit_code,
+    const char *response_status);
 
 extern unsigned long g_cmd_handled;
 extern unsigned long g_cmd_rejected;

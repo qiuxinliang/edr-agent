@@ -4,6 +4,10 @@
 
 **改进任务单（按 AGT-xxx 编号，可拆 issue）**：[docs/CLIENT_IMPROVEMENT_TASKS.md](docs/CLIENT_IMPROVEMENT_TASKS.md)。
 
+## 正式发布边界
+
+本独立仓库的 [`.github/workflows/edr-agent-client-release.yml`](.github/workflows/edr-agent-client-release.yml) 是 Windows Agent 唯一正式构建与 Release 入口。`win_<SemVer>` 必须由该工作流产出同一源码提交的 AMD64/ARM64 Runtime、Setup、Setup UI 和 Artifact Manifest，并通过两个原生 Windows 架构的安装、升级、回滚、卸载门禁后才能发布。主仓库只固定本仓库的 gitlink，不得重新编译或用当前 HEAD 覆盖已发布版本资产。
+
 **线程模型（M2）**：[docs/AGENT_THREAD_MODEL.md](docs/AGENT_THREAD_MODEL.md)（**AGT-003**）。**取证 UploadFile 联调**：[docs/AGT009_FORENSIC_UPLOAD_E2E.md](docs/AGT009_FORENSIC_UPLOAD_E2E.md)。**Linux P7 eBPF 路线图**：[docs/AGT012_LINUX_EBPF_P7.md](docs/AGT012_LINUX_EBPF_P7.md)。
 
 ### 工程文档与 Windows / Linux 能力对齐（AGT-011）
@@ -16,10 +20,23 @@
 | 采集主路径 | ETW（内核三通道 + TDH + 扩展 Provider，见下文「ETW 增强」） | **M1**：inotify 文件事件（`collector_linux.c`）；进程/网络等 **§3.2** 见路线图 **P7** | `collector_stub` |
 | 预处理 / 批次 / HTTP ingest / control 指令 | 是 | 是 | 是 |
 | §19 攻击面 HTTP `POST` | 是（监听/出站路径最完整） | 是（监听/出站依赖 `ss`，上传复用系统组选定的内置 ingest HTTP 通信路线，见 §19 长段） | 同 Linux |
-| §17 WinDivert Shellcode | 是 | 否 | 否 |
+| §17 WinDivert Shellcode | AMD64 可选；正式 ARM64 包不含 WinDivert | 否 | 否 |
 | §1.2 API / IAT 用户态 Hook | **本期不做**（**`docs/AGT004_API_MONITOR_DESCope.md`**，AGT-004 descope） | — | — |
 
 **AVE 规则、IOC、证书信任与行为启发式**：行为链、ingest 与告警语义见 **[docs/WP9_BEHAVIOR_AVE.md](docs/WP9_BEHAVIOR_AVE.md)**。端点不再包含 ONNX Runtime、端侧模型或联邦训练链；与平台 + 前端的租户约定仍见 **edr-backend/docs/LOCAL_STACK_INTEGRATION.md**。**管控指令与控制台展示边界**见 **[docs/AVE_PLATFORM_FRONTEND.md](docs/AVE_PLATFORM_FRONTEND.md)**（与 **`docs/SOAR_CONTRACT.md`** 配套）。
+
+#### 检测能力与验收口径
+
+上表描述代码路径，不表示所有发布包或默认策略均开启。以终端上报的
+`edr.agent.capabilities.v1` 为事实源，分别核对 `code_supported`、
+`build_supported`、`policy_enabled`、`runtime_status` 和规则版本/来源；心跳在线不能证明传感器、告警及证据上传均正常。
+
+- 当前配置默认 `shellcode_mode/webshell_mode/pmfe_mode = 0`；`auto_profile = true` 不覆盖显式关闭。启用增强策略需要单独评估误报、资源和取证预算，不能为能力演示一次性全开。
+- Linux 默认 inotify 仅覆盖配置目录（未指定时 `/tmp`）；auditd/eBPF 默认关闭。eBPF 分支消费外部 pipe，不负责安装或加载 producer；pipe 可打开不等于持续有事件。
+- 静态 AVE 的 `CLEAN / rules_only_no_match` 表示当前规则链未命中，不是未知文件安全证明，也不等同所有文件实时杀毒；YARA、按需扫描和专项检测须按各自路径验收。
+- 命令行出现注入 API 名称属于工具/命令迹象，不是观察到了实际内存注入。合成事件测试和 MITRE 标签不能代替真机传感覆盖证明。
+
+采用 [真机行为 E2E 验收](docs/REAL_DEVICE_BEHAVIOR_E2E.md) 的逐段证据标准；可移植 CTest、发布包原生生命周期门禁、受控真机检测实验分别报告，不据单测数量推算实战检出率。
 
 **平台 ingest → `alerts` 先验（WP-1，不依赖本机先跑 Agent）**：**[edr-backend/docs/WP1_ALERT_INGEST_E2E.md](../edr-backend/docs/WP1_ALERT_INGEST_E2E.md)**；脚本 **`edr-backend/scripts/verify_ingest_alert_e2e.sh`** / **`verify_ingest_alert_e2e.ps1`**。真机 P0/告警直出仍见 **`docs/EDR_P0_DIRECT_EMIT_E2E.md`**。
 
@@ -27,13 +44,13 @@
 
 **配置语义与启动 WARN（WP-3）**：**[docs/WP3_CONFIG_VALIDATION.md](docs/WP3_CONFIG_VALIDATION.md)**（`EDR_PLATFORM_REST_BASE` / `[platform].rest_base_url`、**`endpoint_id` / `tenant_id` 在启用平台 REST 时** 的误配提示）。
 
-**HTTP ingest 传输与 `EDR_EVENT_INGEST_SPLIT` 排障（WP-4）**：**[docs/WP4_HTTP_TRANSPORT_OPS.md](docs/WP4_HTTP_TRANSPORT_OPS.md)**（`[transport]` / `[ingest-http]`、回退与队列相关环境变量）。
+**HTTP ingest 与耐久交接**：[Agent 流程 P1/P2 修复说明](docs/AGENT_PIPELINE_P1_P2_REPAIR_2026-09-14.md)（单一 SQLite 所有者、失败退避和关停契约）。
 
 **规则工程化：母版 → 预处理 TOML + P0 IR + 版本对账（WP-5）**：**[docs/WP5_RULES_ENGINEERING.md](docs/WP5_RULES_ENGINEERING.md)**；预处理 **`[[preprocessing.rules]]`** 见 **`[docs/PREPROCESS_RULES.md](docs/PREPROCESS_RULES.md)`**（与 P0 包**并列**）。
 
-**批处理与上送「先量化再调参」（WP-6）**：**[docs/WP6_TRANSPORT_BATCH_QUANTIFIED_OPS.md](docs/WP6_TRANSPORT_BATCH_QUANTIFIED_OPS.md)**（`[upload]` / `EDR_AGENT_SHUTDOWN_LOG`、`EDR_TRANSPORT_SEND_QUEUE_CAP` 与 **shutdown** 指标）。
+**批处理与上送**：配置使用 `[upload]`；实际耐久积压查看 `offline_queue_pending`，交接失败查看 `batch_admission_failed`。内存发送队列已移除。
 
-**SQLite 离线队列与重试/退避（WP-7）**：**[docs/WP7_OFFLINE_QUEUE_RETRY.md](docs/WP7_OFFLINE_QUEUE_RETRY.md)**（`EDR_PERSIST_STRATEGY` / `EDR_PERSIST_QUEUE`、`EDR_QUEUE_*`、与 HTTP 补传）。
+**SQLite 队列与重试/退避**：见下文「SQLite 离线队列」。所有批次先耐久入队，再由传输线程发送，不再提供“只在失败后落盘”的分支。
 
 **ETW/采集 profile 与 P0 合规底线（WP-8）**：**[docs/WP8_ETW_COLLECTION_PROFILE.md](docs/WP8_ETW_COLLECTION_PROFILE.md)**；合规基线环境示例 **`config/profiles/wp8_compliance_baseline.env.example`**（与 `Cauld Design/EDR_P0_Field_Matrix_Signoff.md` 对表）。
 
@@ -82,11 +99,12 @@ cmake --build build
 - **CMake Presets**（`CMakePresets.json`）：在仓库内 `edr-agent` 目录执行 `cmake --list-presets`；典型用法  
   - 本机已装 vcpkg：在 `edr-agent` 下 **`vcpkg install`** 默认安装产品主线依赖（HTTPS REST/SQLite 等）。`cmake --preset w-vcpkg-ninja-dev` 用于日常快编；`w-vcpkg-ninja-ort-yara` 与 `w-vcpkg-ninja-grpc-ort` 是历史兼容别名，实际均为不含 ONNX Runtime、无 gRPC 的产品构建。
   - **Linux 快编**：`cmake --preset l-ninja-dev`（依赖最少）；可用 `CC="ccache gcc" CXX="ccache g++"` 配合 ccache。
-  - **跨平台快编预设**：`any-ninja-fast-dev`（默认开 `EDR_ENABLE_COMPILER_CACHE=ON`），`any-ninja-fast-release-lto`（额外开 `EDR_ENABLE_IPO=ON`，工具链不支持时自动降级并告警）。
+  - **跨平台 Ninja 预设**：`any-ninja-fast-dev` 与 `any-ninja-fast-release-lto`；其中遗留的 `EDR_ENABLE_COMPILER_CACHE`、`EDR_ENABLE_IPO` 变量当前不被 CMake 消费，预设名称不代表已启用缓存或 LTO。
 - **vcpkg 二进制缓存**（本机/团队）：例如 PowerShell 中  
   `$env:VCPKG_BINARY_SOURCES="clear;files,$HOME\.vcpkg-bincache,readwrite"` 后再 `vcpkg install`，curl/OpenSSL/SQLite 等命中缓存时冷启动明显变短；或参考 **`scripts/vcpkg_binary_cache_env.example.ps1`**。CI 中已用 `VCPKG_BINARY_SOURCES` + 缓存目录，与本地思路一致。
-- **Ninja / 并行 / sccache（Windows 本机）**：与 Preset 或 `cmake -G Ninja` 一致；可安装 [sccache](https://github.com/mozilla/sccache) 后运行 **`scripts/sccache_env_windows.ps1`** 设 `SCCACHE_DIR`（默认 `%LOCALAPPDATA%\sccache-edr-agent`），再于 CMake 中加 `-DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache`（须已进 **vcvars / x64 本机工具** 环境）。GitHub Actions 上 `edr-agent-ci` / `edr-agent-client-release` 已启用 Ninja 与 sccache（Windows）或 ccache（Linux 快编 job）。
-- **统一加速开关**（可显式覆盖）：`EDR_ENABLE_COMPILER_CACHE`（默认 `ON`，自动探测 `sccache` 优先于 `ccache`）、`EDR_ENABLE_UNITY_BUILD`（默认 `OFF`）、`EDR_ENABLE_IPO`（默认 `OFF`）。
+- **Ninja / 并行 / sccache（Windows 本机）**：与 Preset 或 `cmake -G Ninja` 一致；可安装 [sccache](https://github.com/mozilla/sccache) 后运行 **`scripts/sccache_env_windows.ps1`** 设 `SCCACHE_DIR`（默认 `%LOCALAPPDATA%\sccache-edr-agent`），再于 CMake 中加 `-DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache`（须先初始化目标架构的 Visual Studio 环境）。当前 Windows release 使用 Ninja 并行编译与 vcpkg 依赖缓存，没有配置 sccache；CMake 也没有实现 `EDR_ENABLE_COMPILER_CACHE`、`EDR_ENABLE_UNITY_BUILD`、`EDR_ENABLE_IPO` 这三个自定义开关。
+- **ARM64 发布缓存**：共享依赖 Release 只创建、不覆盖；缓存身份包含架构、锁文件、编译工具、PowerShell 与 runner 镜像版本。镜像升级后创建新缓存，避免旧缓存反复导致 OpenSSL 等依赖重编；相同镜像下不同产品 tag 仍可复用。缓存仅传输 ABI 二进制包与原始下载，始终运行 `vcpkg install` 校验 ABI，不恢复 `vcpkg_installed`。
+- **预热与验收**：发布前可对同一代码 ref 运行 `Build Pre-built vcpkg Packages`。首次换键需要预热或源码构建一次；后续查看 job summary 的 `Binary packages restored`、`Source builds started` 和分包耗时。下载到共享缓存不代表 ABI 命中。ARM64 保留原生编译、原生测试和安装生命周期门禁，静态 PCRE2 来源验证也保持独立构建。
 
 **终端监测小工具 `edr_monitor`**：与主程序独立，用于联调阶段快速核对「管控地址是否可达、REST 根是否健康、离线库文件是否存在、本机是否已有 Agent 进程」。详见源码头注释；Windows 安装包/zip 在构建出 `edr_monitor.exe` 时会一并带上（可选）。
 
@@ -102,7 +120,6 @@ cmake --build build
 
 | 选项 | 含义 |
 |------|------|
-| `EDR_WITH_GRPC` | 已废弃。设为 `ON` 会在 CMake 阶段失败；端侧产品构建统一使用 HTTPS REST ingest/control。 |
 | `EDR_WITH_INGEST_HTTPS_OPENSSL` | 启用 native HTTPS REST 上报路径；Windows 产品构建默认要求可用。 |
 | `EDR_WITH_HTTP2_CURL` / `EDR_REQUIRE_CURL_HTTP2` | 启用 libcurl HTTP/2 控制/上报能力；需要 curl headers 暴露 `CURL_VERSION_HTTP2`。 |
 | `EDR_WITH_LINUX_COLLECTOR`（默认 `ON`，**仅 Linux**） | 为 `ON` 时编入 `src/collector/collector_linux.c`；为 `OFF` 时在 Linux 上退回 `collector_stub.c`（与其它 POSIX 一致）。**Windows 不受影响**（始终使用 `collector_win.c`）。 |
@@ -257,19 +274,15 @@ cmake --build build
 | 变量 | 说明（详情见下文对应章节） |
 |------|---------------------------|
 | `EDR_QUEUE_PATH` | 覆盖 TOML 中的 `offline.queue_db_path`。 |
-| `EDR_PERSIST_QUEUE` | `=1` 且策略为 **always** 时，flush 同时将批次写入 SQLite。 |
-| `EDR_PERSIST_STRATEGY` | `always`（默认）或 `on_fail`：见「SQLite」与 HTTP 补传小节。 |
 | `EDR_QUEUE_MAX_RETRIES` | 单条补传最大重试次数，默认 `100`；`0` 表示不限制。 |
 | `EDR_QUEUE_MAX_DB_MB` | 队列库文件大小上限（MB，粗粒度 `stat`），超出则拒绝新入队；未设置则不限制。（当前非 Windows 生效） |
 | `EDR_BEHAVIOR_ENCODING` | 见「Protobuf（nanopb）」：`protobuf` / `protobuf_c` / 默认 BER1。 |
-| `EDR_BEHAVIOR_USER_SUBJECT_JSON` | 若设为以 `{` 开头的 JSON 串且长度 < 1KiB，行为告警触发时写入 **`AVEBehaviorAlert.user_subject_json`**，经 ingest 入平台 `alerts.user_subject_json`（**调试用/专线**；与 `edr-backend` 000057 对账）。 |
 | `EDR_P0_DIRECT_EMIT` | `=0` 时禁用 P0 直出；**默认启用**（未设置或设置为1），见 **`docs/EDR_P0_DIRECT_EMIT_E2E.md`**。 |
 | `EDR_P0_DEDUP_SEC` | P0 直出对同一 `(rule_id,endpoint_id,pid)` 的**秒级去重**；默认 `2`；`0` 关。 |
 | `EDR_P0_MAX_EMITS_PER_MIN` | P0 直出**全进程**滑动 60s 内条数上限；`0` 或未设=不限制。 |
 | `EDR_P0_MAX_EMITS_PER_MIN_PER_TENANT` | 按 **tenant_id** 独立滑动 60s 内条数上限；**默认 60/分**；`0` 为关闭**每租户**限流（仍受上项全局限制，若有）。`tenant_id` 空串视为同桶。 |
 | `EDR_P0_MAX_EMITS_PER_MIN_PER_ENDPOINT` | 按 **endpoint_id** 独立滑动 60s 内条数上限；**默认 0=关闭**；与上两项叠加。`endpoint_id` 空串同桶。 |
-| （编译期）`EDR_P0_RULES_BUNDLE_VERSION` | 由 **CMake** `-D` / 默认串 注入 `p0_rule_direct_emit.c`，须与 `config/p0_rule_bundle_manifest.json`、**`p0_rule_bundle_ir_v1.json`** 及平台 `dynamic_rules_v1.json` 根 `version` **一致**；发版前跑 **`edr-backend/scripts/verify_p0_bundle_version_alignment.sh`**（四处对账）。 |
-| （CMake）`EDR_P0_IR_EMBED` | 默认 **ON**（需 **Python3**）：构建时从 `config/p0_rule_bundle_ir_v1.json` 生成 `edr_p0_rule_ir_embed.c` 并入链接；运行期**先**读外置 JSON（`EDR_P0_IR_PATH` / `edr_config/`），读失败或**无可求值** P0 规则时再 **回退** 到嵌入字节。`p0_rule_bundle_ir_v1` 中 `event_type` 与 Go `dynamicrules` 同构（如 `process_create` / `file_write` / `network_connect` / `registry_set`）。设为 **OFF** 可跳过生成（无 Python 的极简环境）。 |
+| P0 rule-bundle identity | 不使用环境变量或编译期常量。P0 直出在一次保留的、已验证 IR 快照中同时取得匹配规则、`rules_bundle_version`、SHA-256 与 epoch；同一帧链只使用该副本，避免规则重载时混用不同代际。 |
 | （开发）P0 C 对拍 | 改 `p0_golden_vectors.json` 后 **`python3 edr-agent/scripts/gen_p0_golden_vectors_inc.py`**（**仅** `process_create` 写入 `p0_golden_vectors_data.inc`；其它 event 由 Go 金线 + **`edr_p0_ir_record_golden_test`** 覆盖，需 **PCRE2**）。`ctest -R edr_p0_` 或跑 `edr_p0_golden_test` / `edr_p0_ir_record_golden_test`。无 PCRE2 时 PC 行仍 **legacy** 与 Go 对拍。 |
 | （开发）A4.1 总线 | **`ctest -R test_event_bus_mpmc_stress`** 或 **`bash scripts/run_event_bus_mpmc_stress.sh`**；长 soak 见 `docs/OPS_PROFILE_AND_RELEASE.md` 与测试源 `tests/test_event_bus_mpmc_stress.c`（`[ms] [producers] [cap]`）。 |
 | （monorepo）合并前**推荐** | 仓库根 **`bash edr-backend/scripts/recommended_p0_pr_gates.sh`**：六段**机读**（version、金线、TDH try-order、ETW1 槽文本、**A2.3 P3 UserData 十六进制金体**、**Go P0 manifest**）。`edr-agent` **CI** Ubuntu **precheck** 与上式 **6/6** 一致（另含 preprocess gray-release 预检）。全量 B2.4 留档用 **`bash edr-backend/scripts/collect_p0_b24_evidence.sh`** 或一键 **`bash edr-backend/scripts/p0_pack_machine_gates.sh`**。 |
@@ -292,8 +305,8 @@ cmake --build build
 | `EDR_ISOLATE_SCRIPT` | 覆盖随包隔离脚本路径;默认在 agent 可执行同目录或其 `scripts/` 下查找 `windows_isolate_host.ps1`（Win）/ `linux_isolate_host.sh`（Linux）。 |
 | `EDR_ISOLATE_ALLOW_REMOTE_ADDRS` / `EDR_ISOLATE_ALLOW_REMOTE_PORTS` | 隔离时放行的管理服务器 IP/CIDR 与端口（默认端口 `443,50051`）。**未设置时 agent 自动用后端 rest_base 解析出的 IP 与端口填充**,确保隔离后 agent↔后端 管理通道仍可达（否则收不到 `restore_host`，主机将永久失联）。 |
 | `EDR_RANSOM_CANARY_PATH` / `EDR_RANSOM_CANARY_PATH_FILE` | 勒索 Canary 的**每设备唯一完整路径**，或逐行列出路径的文件；未配置时不启用确定性 Canary，普通 `canary.docx` 等文件不会触发 P0。旧 `EDR_RANSOM_CANARY_TOKENS*` 也仅按完整路径精确匹配。 |
-| `EDR_RANSOM_AUTO_ISOLATE` | `=1` 且高危策略开启时，确认勒索后执行端侧网络隔离；默认关闭，失败按 `EDR_RANSOM_AUTO_ISOLATE_MAX_ATTEMPTS` / `EDR_RANSOM_AUTO_ISOLATE_RETRY_S` 重试，并通过 `cmd_auto_ransom_*` 回传结果。 |
-| `EDR_RANSOM_AUTO_TERMINATE` | `=1` 且自动隔离已开启时，先终止确认事件归属的进程并确认其退出；默认关闭，受 `EDR_CMD_KILL_ALLOWLIST`、自保护 PID 保护和高危策略约束。 |
+| `EDR_RANSOM_AUTO_ISOLATE` | `=1` 或有效 impact=block 时，将隔离写入现有持久化命令队列；执行时仍检查高危策略。通过 `auto-ransom-*` 分别回传终止/隔离结果，同一进程代际重复确认不重复执行。删除旧的进程内重试计数路径，不再使用 `EDR_RANSOM_AUTO_ISOLATE_MAX_ATTEMPTS` / `EDR_RANSOM_AUTO_ISOLATE_RETRY_S`；终态失败不自动反复执行，回执上传由既有 outbox 重试。 |
+| `EDR_RANSOM_AUTO_TERMINATE` | `=1` 且自动隔离已开启时，将终止与隔离分别排队；默认关闭，终止必须有事件中观测到的进程创建 FILETIME，并受 `EDR_CMD_KILL_ALLOWLIST`、自保护/关键进程和高危策略约束。同一 OS 句柄校验身份、终止和验证退出；身份缺失/复用、目标已退出、验证失败均不计为成功阻断。 |
 | `EDR_SHELLCODE_AUTO_ISOLATE` | `=1` 时，若已允许高危指令且 WinDivert 分数 ≥ **`auto_isolate_threshold`**，执行与 **`isolate`** 等价的隔离（每进程最多一次）。亦可由 TOML **`[shellcode_detector] auto_isolate_execute = true`** 开启（仍须高危策略）。 |
 | `EDR_CONFIG_RELOAD_S` | 非 `0` 时每隔 N 秒检测配置文件 mtime，变更则热更 **preprocessing + resource_limit + self_protect**（见 §11.2 初版）。 |
 | `EDR_REMOTE_CONFIG_URL` | 若与 **`EDR_REMOTE_CONFIG_POLL_S`**（秒，≥1）同时设置，则周期性用 **`curl`** 下载 TOML 到临时文件并 **`edr_config_load`**，再应用 **preprocessing + resource_limit + self_protect**（**不**重初始化传输层，需重启进程才能对齐证书与批次参数）。URL 勿含未转义引号（Windows `cmd` 限制）。 |
@@ -338,7 +351,7 @@ cmake --build build
 
 **监听端口 `riskLevel` / `riskReason`（启发式）**：`attack_surface_report.c` 按 **`scope`**（`public` / `lan` / `loopback`）、绑定是否为全网卡（`0.0.0.0`、`::`、`*`、`[::]`）、端口是否命中内置敏感端口表或 **`[attack_surface].high_risk_immediate_ports`**，为 **`listeners.items[]`** 可选写入 **`riskLevel`（1–3）** 与英文 **`riskReason`**（与控制台 UI 字段对齐）；**`loopback`** 默认不写入风险字段。
 
-**§19.8 TOML `[attack_surface]`**（与《EDR_端点详细设计》§19.8 对齐）：已在 **`EdrConfig`** 中解析 **`enabled`**、各 **`_interval_s`**、**`outbound_top_n`**、**`outbound_exclude_loopback`**、**`geoip_db_path`**、**`high_risk_immediate_ports`**（**内联整型数组**，最多 256 项）、**`firewall_rule_detail_max`**、**`win_listen_cache_ttl_ms`**（**Windows**，监听表进程内缓存毫秒，`0` 关闭；钳 **≤300000**）；默认值见 **`edr_config_apply_defaults`**，钳位见 **`edr_config_clamp`**。**`high_risk_immediate_ports` 为堆数组**，由 **`edr_config_free_heap`** 释放。**周期 POST 与 JSON `ttlSeconds`**：使用 **`edr_attack_surface_effective_periodic_interval_s`**，即 **`min(port_interval_s, service_interval_s, policy_interval_s, full_snapshot_interval_s)`**（钳 60～604800；**`conn_interval_s`** 仅用于 **`refresh-request`** 轮询，不参与）。默认 **`port_interval_s`=300** 时周期约 **300s**；若希望接近「仅按全量间隔」可把这四项都设为相同较大值（如 1800）。**`outbound_top_n`** 暂作写入 JSON 的**监听条数上限**（出站 TOP 采集落地后改为仅约束 egress）；**`outbound_exclude_loopback`** 为 true 时丢弃 **`scope=loopback`** 监听行；端口命中 **`high_risk_immediate_ports`** 时写入 **`processHighlights`**；**`firewall_rule_detail_max`** 与 **`geoip_db_path`** 可读性写入 **`firewall.notes`**；常见 Web 端口启发式写入 **`webServices`**。指令 **`GET_ATTACK_SURFACE`** 仍**不**检查 **`enabled`**（与周期开关解耦）。**`edr_agent_run`**：collector 启动后 **`enabled=true`** 时先 **`agent_start`** 全量上报一次；主循环内按 **`conn_interval_s`**（钳 15～120s）轮询 **`refresh-request`** 并在 **`refreshPending`** 时 **`refresh_request`** 上报；再按上述有效间隔 **`periodic_attack_surface`**。整包快照尚未按维度拆分并行采集线程（见 **`docs/ATTACK_SURFACE_DESIGN_ALIGNMENT.md`**）。配置**热重载**或**远程 TOML** 成功应用后会将攻击面周期与待轮询计时**重置为当前时刻**（避免旧计时导致突发连打）；可选 **`EDR_ATTACK_SURFACE_POST_ON_CONFIG_RELOAD=1`** 立即 **`POST`** 一次。
+**§19.8 TOML `[attack_surface]`**（与《EDR_端点详细设计》§19.8 对齐）：已在 **`EdrConfig`** 中解析 **`enabled`**、各 **`_interval_s`**、**`outbound_top_n`**、**`outbound_exclude_loopback`**、**`geoip_db_path`**、**`high_risk_immediate_ports`**（**内联整型数组**，最多 256 项）、**`firewall_rule_detail_max`**、**`win_listen_cache_ttl_ms`**（**Windows**，监听表进程内缓存毫秒，`0` 关闭；钳 **≤300000**）；默认值见 **`edr_config_apply_defaults`**，钳位见 **`edr_config_clamp`**。**`high_risk_immediate_ports` 为堆数组**，由 **`edr_config_free_heap`** 释放。**周期采集**：全量、网络、资源清单与安全策略独立调度。网络组按 `min(port_interval_s, conn_interval_s)`，清单组按 `service_interval_s`，策略组按 `policy_interval_s`，全量按 `full_snapshot_interval_s`（均钳 60～604800 秒）；同一轮全量优先并重置分组计时。JSON `snapshotKind` 为 `full`、`networkOnly`、`inventoryOnly`、`policyOnly`，ETW 快照沿用 `listenersOnly`。`groupTTLSeconds` 仅给本次采集组提供 `max(300, 3 × min(分组周期, 全量周期))`，最大 86400 秒；服务器按各组实际采集时间判断新鲜度。默认开关仍为关闭；手工查询保持全量。 **`outbound_top_n`** 暂作写入 JSON 的**监听条数上限**（出站 TOP 采集落地后改为仅约束 egress）；**`outbound_exclude_loopback`** 为 true 时丢弃 **`scope=loopback`** 监听行；端口命中 **`high_risk_immediate_ports`** 时写入 **`processHighlights`**；**`firewall_rule_detail_max`** 与 **`geoip_db_path`** 可读性写入 **`firewall.notes`**；常见 Web 端口启发式写入 **`webServices`**。指令 **`GET_ATTACK_SURFACE`** 仍**不**检查 **`enabled`**（与周期开关解耦）。**`edr_agent_run`**：启用攻击面周期采集后，启动及注册完成时经现有指令队列采集全量；周期采集同样通过队列执行，不在主循环枚举系统资源。配置热重载或远程 TOML 成功应用后重置周期计时；可选 `EDR_ATTACK_SURFACE_POST_ON_CONFIG_RELOAD=1` 立即采集一次全量。
 
 ---
 
@@ -367,7 +380,7 @@ cmake --build build
 
 ## SQLite 离线队列（§10）— 落盘与出队补传
 
-SRE 口径（磁盘上限、重试丢弃、平台 4xx/5xx 解读、**`enqueue_wire_on_fail`**）：**`edr-backend/docs/AGENT_EVENT_QUEUE_SRE.md`**。
+批次完成本地交接后由 SQLite 持有不可变 wire；HTTP 发送成功和本地交接成功是不同状态。
 
 依赖：编译时 `find_package(SQLite3)` 成功，定义 **`EDR_HAVE_SQLITE`**，并链接 `queue_sqlite.c`。
 
@@ -377,8 +390,7 @@ SRE 口径（磁盘上限、重试丢弃、平台 4xx/5xx 解读、**`enqueue_wi
 |------|------|
 | `EDR_QUEUE_PATH` | 若设置且非空，**优先于** TOML 中的 `offline.queue_db_path`，作为队列库文件路径。 |
 | `offline.queue_db_path` | 未设置 `EDR_QUEUE_PATH` 时使用；均未设置时 `edr_storage_queue_open` 默认打开当前目录下 **`edr_queue.db`**。 |
-| `EDR_PERSIST_QUEUE=1` | 与 **`EDR_PERSIST_STRATEGY=always`**（或未设置策略）配合：每次 flush 将完整 wire **INSERT**（与当次 HTTP 成败无关）。 |
-| `EDR_PERSIST_STRATEGY` | **`always`**（默认）：见上，需 `EDR_PERSIST_QUEUE=1`。**`on_fail`**：flush 时**不写**库；仅在 HTTP `ReportEvents` 失败且队列已打开时，由传输层把该批写入队列（适合「平时不落盘、失败才缓存」）。 |
+| 固定耐久交接 | 每次 flush 先写完整 wire；写失败则保留聚合器中的原批次和 ID，并进行有界间隔重试。旧的可选落盘环境变量不再生效。 |
 
 ### 库内数据格式
 
@@ -387,19 +399,22 @@ SRE 口径（磁盘上限、重试丢弃、平台 4xx/5xx 解读、**`enqueue_wi
 
 ### 出队补传行为
 
-- 在**预处理线程**中周期性调用 `edr_storage_queue_poll_drain()`（与入队同线程，无需额外线程锁）。
-- 约 **每 200ms** 最多尝试一轮；单轮内连续成功最多 **32** 条；若某次 HTTP 上传失败，则对该行 `retry_count++` 并**结束本轮**（避免在不可用通道上狂重试）。
+- 由**传输线程**周期性调用 `edr_storage_queue_poll_drain()`；预处理线程不执行网络排空。SQLite 状态由既有队列锁保护，网络 I/O 不占用该状态锁。
+- 默认轮询间隔 **1000ms**，单轮普通队列最多 **8** 条；可通过 `EDR_QUEUE_DRAIN_INTERVAL_MS` / `EDR_QUEUE_DRAIN_MAX_ROWS` 在既有边界内调整。失败沿用队列重试、退避与结束当前轮次的处理。
 - 成功上传后删除对应行；**`retry_count` 达到 `EDR_QUEUE_MAX_RETRIES`（默认 100，`0` 表示不限制）** 时丢弃该条并打日志（死信式处理）。
 - **无法识别魔数**的旧数据（仅历史 body、无 12 字节头）会打日志后删除，避免堵塞队列。
 
 ### 无 SQLite 或未链接
 
-`edr_storage_queue_*` 为空实现：不落盘、不补传，`edr_storage_queue_pending_count()` 恒为 0。
+队列无法打开时 Agent 启动失败，不能把无耐久存储状态当作正常运行。显式非生产测试配置不用于发布。
 
 ---
 
 ## 运行与日志
 
+- `[logging] log_dir` 下的 `agent.log` 由进程内追加写入 stdout/stderr，重启保留已有内容。`max_log_size_mb` 达到阈值后轮转；主循环每秒检查一次，因此突发输出可超过阈值约一个检查周期。`max_log_files` 为含当前文件的总保留数量（1～100）；减少数量时清理超额备份。打开或轮转失败保留已有诊断流并限频报告原因。Windows 任务启动器另保留上一份 `startup-agent.stdout/stderr.log.previous`，用于配置加载前的启动失败诊断。
+- 心跳与基础健康首次立即发送，之后按终端和任务固定错相；不会增加配置周期的最大间隔。健康消息的 `monitor.interval_s` 表示实际生效周期，包括 `EDR_ENGINE_HEALTH_INTERVAL_S` 覆盖。维护拉取首次有界错相；P0 未就绪或 sensor-interest 未加载时首次立即拉取，已有已验证缓存才错相，签名协议保持不变。
+- 运行策略仅在本地仍有已接受的原始签名内容时携带 `If-None-Match`。304 必须提供新签名元数据并重新验证缓存哈希、签名、有效期和序列；缓存或验证失败后清除条件并重新拉取完整内容。已验证且内容相同的预处理规则跳过重复加载。
 - 退出时 stderr 汇总含：`wire_events`、`batches`、`batch_lz4`、`batch_timeout_flushes`、`bus_hw80`、`bus_dropped`、去重丢弃、`queue_pending`、HTTP 上报统计与 **`[command] handled` / `unknown`**。
 - 启动时若配置了 `[platform].rest_base_url`，传输层会打印 HTTP ingest/control 目标；旧 `server.address` 只作为兼容字段读取。
 - 成功加载配置文件路径时，stderr 会打印 **`[config] fingerprint=…`**（FNV-1a 十六进制）；热重载成功后再打一行 **`热重载 fingerprint=…`**。
@@ -469,3 +484,33 @@ SRE 口径（磁盘上限、重试丢弃、平台 4xx/5xx 解读、**`enqueue_wi
 | **P7（末段）** | **§3.2 Linux 内核态采集** | 路线图：**`docs/AGT012_LINUX_EBPF_P7.md`**（**AGT-012** 已关闭文档交付；**探针代码** 按 P7.x PR）。当前 Linux 主路径仍为 **inotify M1**。 |
 
 **原则**：**Linux 内核态采集（P7）最后投入**；其余在 `edr-agent/README.md` 与实现保持同步迭代。
+
+P0 rule data is owned by the backend and is not checked into or compiled into
+this Agent, and is not carried in installers or update ZIPs. The Agent obtains
+its verified P0 bundle and paired SensorInterest manifest through authenticated
+runtime delivery and retains the last good cache under `edr_config/` for offline
+recovery. Without a validated IR cache, a cold installation reports the IR engine
+as unready. The runtime controller verifies the paired SensorInterest manifest
+separately. Installer runtime rollback excludes this mutable cache.
+
+Real-rule integration tests require an explicit external backend config directory:
+`-DEDR_P0_TEST_CONFIG_DIR=/path/to/edr-backend/platform/config` for CMake, or
+`EDR_BACKEND_CONFIG_DIR` for the standalone real-IR runner. Windows release gates
+require these inputs. No such inputs are part of production build targets or packages.
+
+The independent Windows release reads the three canonical files from a fixed commit
+in private `qiuxinliang/EDRAI` into `.p0-test-inputs/` for tests:
+`p0_rule_bundle_ir_v1.json`, `p0_rule_bundle_ir_v1.json.enc`, and
+`sensor_interest_manifest.json` at the snapshot root. Configure repository
+variable `P0_TEST_INPUTS_REF` and dedicated read-only deploy-key secret
+`P0_TEST_INPUTS_SSH_KEY`; manual releases can pin `p0_test_inputs_ref` explicitly.
+Preparation freezes that commit and verifies encrypted/plaintext equality plus
+the IR/SensorInterest pair. The input commit and combined SHA256 are retained in
+existing release provenance and checkpoints. Missing or changed inputs fail the
+release; the checkout is never included in installer or update assets.
+Linux preparation uses `actions/checkout` without persisting credentials. Windows
+uses the CI-only `checkout_private_p0_inputs.ps1` owner: it creates protected
+current-user ACLs, pins GitHub's official Ed25519 host key, fetches only the frozen
+commit with bounded retries, and deletes temporary SSH credentials in `finally`.
+Its native Windows security regression runs before the private checkout. Neither
+this helper nor the test inputs are included in runtime packages.

@@ -10,6 +10,7 @@
 #endif
 
 #include <errno.h>
+#include <inttypes.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
@@ -37,6 +38,7 @@
 #include "edr/event_bus.h"
 #include "edr/heartbeat.h"
 #include "edr/pmfe.h"
+#include "edr/sensor_interest.h"
 #include "edr/types.h"
 
 #define MAX_WATCHES 32
@@ -129,16 +131,33 @@ static void trim_spaces(char *s) {
   }
 }
 
+/* Only complete top-level fields are authoritative. In particular pid= must
+ * never match ppid=/target_pid= or text inside a quoted comm/exe value. */
+static const char *audit_field(const char *line, const char *key) {
+  const size_t key_len = strlen(key);
+  const char *p = line;
+  while (p && *p) {
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (strncmp(p, key, key_len) == 0) return p + key_len;
+    int quoted = 0;
+    while (*p) {
+      if (*p == '"') quoted = !quoted;
+      else if (!quoted && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) break;
+      p++;
+    }
+  }
+  return NULL;
+}
+
 static void copy_between_quotes(const char *line, const char *key, char *out, size_t cap) {
   if (!out || cap == 0u) {
     return;
   }
   out[0] = '\0';
-  const char *p = strstr(line, key);
+  const char *p = audit_field(line, key);
   if (!p) {
     return;
   }
-  p += strlen(key);
   if (*p == '"') {
     p++;
     size_t i = 0;
@@ -147,36 +166,34 @@ static void copy_between_quotes(const char *line, const char *key, char *out, si
       i++;
     }
     out[i] = '\0';
+    if (p[i] != '"') out[0] = '\0';
   } else {
     size_t i = 0;
-    while (p[i] && p[i] != ' ' && p[i] != '\n' && i + 1u < cap) {
+    while (p[i] && p[i] != ' ' && p[i] != '\t' && p[i] != '\r' && p[i] != '\n' && i + 1u < cap) {
       out[i] = p[i];
       i++;
     }
     out[i] = '\0';
+    if (p[i] && p[i] != ' ' && p[i] != '\t' && p[i] != '\r' && p[i] != '\n') out[0] = '\0';
   }
 }
 
 static long audit_long_field(const char *line, const char *key, long defv) {
-  const char *p = strstr(line, key);
-  if (!p) {
-    return defv;
-  }
-  p += strlen(key);
+  char value[32];
+  copy_between_quotes(line, key, value, sizeof(value));
   char *end = NULL;
-  long v = strtol(p, &end, 10);
-  return end != p ? v : defv;
+  errno = 0;
+  long v = strtol(value, &end, 10);
+  return value[0] && end && *end == '\0' && errno != ERANGE ? v : defv;
 }
 
 static unsigned long audit_hex_field(const char *line, const char *key, unsigned long defv) {
-  const char *p = strstr(line, key);
-  if (!p) {
-    return defv;
-  }
-  p += strlen(key);
+  char text[32];
+  copy_between_quotes(line, key, text, sizeof(text));
   char *end = NULL;
-  unsigned long value = strtoul(p, &end, 16);
-  return end != p ? value : defv;
+  errno = 0;
+  unsigned long value = strtoul(text, &end, 16);
+  return text[0] && text[0] != '-' && end && *end == '\0' && errno != ERANGE ? value : defv;
 }
 
 static int env_truthy(const char *key) {
@@ -184,14 +201,120 @@ static int env_truthy(const char *key) {
   return v && (v[0] == '1' || v[0] == 'y' || v[0] == 'Y' || v[0] == 't' || v[0] == 'T');
 }
 
-static void audit_copy_optional(const char *line, const char *key, const char *out_key,
-                                char *buf, size_t cap) {
+static int audit_append_field(char *buf, size_t cap, const char *out_key, const char *value) {
+  if (!buf || !out_key || !value || cap == 0u) {
+    return 0;
+  }
+  size_t used = strnlen(buf, cap);
+  if (used == cap) {
+    return 0;
+  }
+  size_t remaining = cap - used;
+  size_t key_len = strlen(out_key);
+  size_t value_len = strlen(value);
+  if (key_len >= remaining) {
+    return 0;
+  }
+  memcpy(buf + used, out_key, key_len);
+  used += key_len;
+  remaining -= key_len;
+  if (remaining < 3u || value_len > remaining - 3u) {
+    return 0;
+  }
+  buf[used++] = '=';
+  for (size_t i = 0; i < value_len; ++i) {
+    char c = value[i];
+    buf[used++] = c == '\r' || c == '\n' ? '_' : c;
+  }
+  buf[used++] = '\n';
+  buf[used] = '\0';
+  return 1;
+}
+
+static int audit_copy_optional(const char *line, const char *key, const char *out_key,
+                               char *buf, size_t cap) {
   char val[PATH_MAX];
   copy_between_quotes(line, key, val, sizeof(val));
-  if (val[0]) {
-    size_t used = strlen(buf);
-    (void)snprintf(buf + used, used < cap ? cap - used : 0u, "%s=%s\n", out_key, val);
+  if (!val[0]) {
+    return 1;
   }
+  return audit_append_field(buf, cap, out_key, val);
+}
+
+static int audit_append_outcome(const char *line, char *buf, size_t cap) {
+  char success[16], result[32], canonical[32];
+  copy_between_quotes(line, "success=", success, sizeof(success));
+  copy_between_quotes(line, "exit=", result, sizeof(result));
+  if (!result[0]) copy_between_quotes(line, "ret=", result, sizeof(result));
+  int known = 0;
+  int succeeded = 0;
+  if (strcmp(success, "yes") == 0 || strcmp(success, "true") == 0 || strcmp(success, "1") == 0) {
+    known = 1;
+    succeeded = 1;
+  } else if (strcmp(success, "no") == 0 || strcmp(success, "false") == 0 || strcmp(success, "0") == 0) {
+    known = 1;
+  }
+  char *end = NULL;
+  errno = 0;
+  intmax_t value = strtoimax(result, &end, 10);
+  if (result[0] && end && *end == '\0' && errno != ERANGE && value >= INT64_MIN && value <= INT64_MAX) {
+    snprintf(canonical, sizeof(canonical), "%" PRId64, (int64_t)value);
+    if (!audit_append_field(buf, cap, "syscall_result", canonical)) return 0;
+    if (!known || value < 0) {
+      known = 1;
+      succeeded = value >= 0;
+    }
+  }
+  return !known || audit_append_field(buf, cap, "syscall_success", succeeded ? "true" : "false");
+}
+
+static int ebpf_copy_text(const char *line, const char *hex_key, const char *legacy_key,
+                          const char *out_key, char *buf, size_t cap) {
+  char hex[PATH_MAX], value[PATH_MAX];
+  copy_between_quotes(line, hex_key, hex, sizeof(hex));
+  if (!hex[0]) return audit_copy_optional(line, legacy_key, out_key, buf, cap);
+  const char *p = hex;
+  size_t used = 0;
+  while (*p) {
+    while (*p == ' ') p++;
+    if (!*p) break;
+    char byte[3] = {p[0], p[1], '\0'};
+    if (!p[1] || (p[2] && p[2] != ' ') || used + 1u >= sizeof(value)) return 0;
+    char *end = NULL;
+    unsigned long decoded = strtoul(byte, &end, 16);
+    if (end != byte + 2 || decoded > 255u) return 0;
+    if (decoded == 0u) break;
+    value[used++] = (char)decoded;
+    p += 2;
+  }
+  value[used] = '\0';
+  return audit_append_field(buf, cap, out_key, value);
+}
+
+static int audit_append_unsigned(char *buf, size_t cap, const char *out_key, unsigned long value) {
+  char text[32];
+  int n = snprintf(text, sizeof(text), "%lu", value);
+  if (n < 0 || (size_t)n >= sizeof(text)) {
+    return 0;
+  }
+  return audit_append_field(buf, cap, out_key, text);
+}
+
+static int audit_append_raw_prefix(char *buf, size_t cap, const char *line, size_t limit) {
+  char raw[1101];
+  if (!line || limit >= sizeof(raw)) {
+    return 0;
+  }
+  size_t len = 0u;
+  while (len < limit && line[len]) {
+    len++;
+  }
+  memcpy(raw, line, len);
+  raw[len] = '\0';
+  if (!audit_append_field(buf, cap, "raw", raw)) {
+    return 0;
+  }
+  return line[len] == '\0' || audit_append_field(buf, cap, "raw_truncated", "true");
 }
 
 static const LinuxAuditSyscallMap *audit_lookup_syscall(const char *line) {
@@ -207,7 +330,7 @@ static const LinuxAuditSyscallMap *audit_lookup_syscall(const char *line) {
   }
   char *end = NULL;
   long nr = strtol(name, &end, 10);
-  if (end == name) {
+  if (end == name || *end != '\0') {
     return NULL;
   }
   int aarch64 = strstr(line, "arch=c00000b7") != NULL;
@@ -331,27 +454,25 @@ static void push_audit_event(const char *line) {
   slot.priority = 0;
   slot.consumed = false;
   int n = snprintf((char *)slot.data, EDR_MAX_EVENT_PAYLOAD,
-                   "ETW1\nprov=auditd\nsensor=auditd\nsyscall=%s\npid=%ld\nppid=%ld\nimg=%s\nprocess=%s\nauid=%s\nuid=%s\ngid=%s\nsession=%s\n",
-                   m->name, pid, ppid, exe[0] ? exe : "-", comm[0] ? comm : "-", auid[0] ? auid : "-",
+                   "ETW1\nprov=auditd\nsensor=auditd\nsyscall=%s\nsyscall_name=%s\npid=%ld\nppid=%ld\nimg=%s\nprocess=%s\nauid=%s\nuid=%s\ngid=%s\nsession=%s\n",
+                   m->name, m->name, pid, ppid, exe[0] ? exe : "-", comm[0] ? comm : "-", auid[0] ? auid : "-",
                    uid[0] ? uid : "-", gid[0] ? gid : "-", ses[0] ? ses : "-");
   if (n <= 0 || (size_t)n >= EDR_MAX_EVENT_PAYLOAD) {
     return;
   }
-  audit_copy_optional(line, "cwd=", "cwd", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD);
-  audit_copy_optional(line, "name=", "file", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD);
-  audit_copy_optional(line, "addr=", "dst", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD);
-  audit_copy_optional(line, "family=", "family", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD);
-  audit_copy_optional(line, "success=", "success", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD);
-  audit_copy_optional(line, "exit=", "exit", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD);
-  if (target_pid > 0) {
-    size_t used = strlen((char *)slot.data);
-    (void)snprintf((char *)slot.data + used, used < EDR_MAX_EVENT_PAYLOAD ? EDR_MAX_EVENT_PAYLOAD - used : 0u,
-                   "target_pid=%lu\n", target_pid);
-  }
-  if (env_truthy("EDR_LINUX_INCLUDE_RAW_AUDIT")) {
-    size_t used = strlen((char *)slot.data);
-    (void)snprintf((char *)slot.data + used, used < EDR_MAX_EVENT_PAYLOAD ? EDR_MAX_EVENT_PAYLOAD - used : 0u,
-                   "raw=%.900s\n", line);
+  if (!audit_copy_optional(line, "cwd=", "cwd", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
+      !audit_copy_optional(line, "name=", "file", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
+      !audit_copy_optional(line, "addr=", "dst", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
+      !audit_copy_optional(line, "family=", "family", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
+      !audit_copy_optional(line, "success=", "success", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
+      !audit_copy_optional(line, "exit=", "exit", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
+      !audit_append_outcome(line, (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
+      (target_pid > 0 &&
+       !audit_append_unsigned((char *)slot.data, EDR_MAX_EVENT_PAYLOAD, "target_pid", target_pid)) ||
+      (env_truthy("EDR_LINUX_INCLUDE_RAW_AUDIT") &&
+       !audit_append_raw_prefix((char *)slot.data, EDR_MAX_EVENT_PAYLOAD, line, 900u))) {
+    s_health.collector_dropped++;
+    return;
   }
   slot.size = (uint32_t)strlen((char *)slot.data);
   s_health.auditd_events++;
@@ -369,42 +490,44 @@ static void push_ebpf_trace_event(const char *line) {
   if (!s_bus || !line || !line[0]) {
     return;
   }
+  char syscall[64];
+  copy_between_quotes(line, "syscall=", syscall, sizeof(syscall));
   EdrEventType type = EDR_EVENT_PROCESS_CREATE;
   const char *op = "execve";
-  if (strstr(line, "connect")) {
+  if (strcmp(syscall, "connect") == 0) {
     type = EDR_EVENT_NET_CONNECT;
     op = "connect";
-  } else if (strstr(line, "openat")) {
+  } else if (strcmp(syscall, "openat") == 0) {
     type = EDR_EVENT_FILE_READ;
     op = "openat";
-  } else if (strstr(line, "rename")) {
+  } else if (strcmp(syscall, "rename") == 0 || strcmp(syscall, "renameat") == 0 || strcmp(syscall, "renameat2") == 0) {
     type = EDR_EVENT_FILE_RENAME;
     op = "rename";
-  } else if (strstr(line, "unlink")) {
+  } else if (strcmp(syscall, "unlink") == 0 || strcmp(syscall, "unlinkat") == 0) {
     type = EDR_EVENT_FILE_DELETE;
     op = "unlink";
-  } else if (strstr(line, "chmod") || strstr(line, "chown")) {
+  } else if (strcmp(syscall, "chmod") == 0 || strcmp(syscall, "chown") == 0) {
     type = EDR_EVENT_FILE_PERMISSION_CHANGE;
-    op = strstr(line, "chown") ? "chown" : "chmod";
-  } else if (strstr(line, "setuid")) {
+    op = strcmp(syscall, "chown") == 0 ? "chown" : "chmod";
+  } else if (strcmp(syscall, "setuid") == 0) {
     type = EDR_EVENT_AUTH_PRIVILEGE_ESC;
     op = "setuid";
-  } else if (strstr(line, "ptrace")) {
+  } else if (strcmp(syscall, "ptrace") == 0) {
     type = EDR_EVENT_PROCESS_INJECT;
     op = "ptrace";
-  } else if (strstr(line, "process_vm_writev")) {
+  } else if (strcmp(syscall, "process_vm_writev") == 0) {
     type = EDR_EVENT_PROCESS_INJECT;
     op = "process_vm_writev";
-  } else if (strstr(line, "process_vm_readv")) {
+  } else if (strcmp(syscall, "process_vm_readv") == 0) {
     type = EDR_EVENT_PROCESS_INJECT;
     op = "process_vm_readv";
-  } else if (strstr(line, "memfd_create")) {
+  } else if (strcmp(syscall, "memfd_create") == 0) {
     type = EDR_EVENT_PROCESS_INJECT;
     op = "memfd_create";
-  } else if (strstr(line, "module")) {
+  } else if (strcmp(syscall, "module_load") == 0) {
     type = EDR_EVENT_DRIVER_LOAD;
     op = "module_load";
-  } else if (!strstr(line, "execve")) {
+  } else if (strcmp(syscall, "execve") != 0) {
     return;
   }
   EdrEventSlot slot;
@@ -414,22 +537,23 @@ static void push_ebpf_trace_event(const char *line) {
   slot.priority = 0;
   long pid = audit_long_field(line, "pid=", 0);
   int n = snprintf((char *)slot.data, EDR_MAX_EVENT_PAYLOAD,
-                   "ETW1\nprov=ebpf\nsensor=ebpf\nsyscall=%s\npid=%ld\n", op, pid);
+                   "ETW1\nprov=ebpf\nsensor=ebpf\nsyscall=%s\nsyscall_name=%s\npid=%ld\n", op, op, pid);
   if (n <= 0 || (size_t)n >= EDR_MAX_EVENT_PAYLOAD) {
     return;
   }
-  audit_copy_optional(line, "comm=", "process", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD);
-  audit_copy_optional(line, "exe=", "img", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD);
-  audit_copy_optional(line, "file=", "file", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD);
-  audit_copy_optional(line, "path=", "file", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD);
-  audit_copy_optional(line, "dst=", "dst", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD);
-  audit_copy_optional(line, "dport=", "dport", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD);
-  audit_copy_optional(line, "target_pid=", "target_pid", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD);
-  audit_copy_optional(line, "name=", "memfd_name", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD);
-  if (env_truthy("EDR_LINUX_INCLUDE_RAW_EBPF")) {
-    size_t used = strlen((char *)slot.data);
-    (void)snprintf((char *)slot.data + used, used < EDR_MAX_EVENT_PAYLOAD ? EDR_MAX_EVENT_PAYLOAD - used : 0u,
-                   "raw=%.1100s\n", line);
+  if (!audit_append_outcome(line, (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
+      !ebpf_copy_text(line, "comm_hex=", "comm=", "process", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
+      !ebpf_copy_text(line, "exe_hex=", "exe=", "img", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
+      !audit_copy_optional(line, "file=", "file", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
+      !audit_copy_optional(line, "path=", "file", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
+      !audit_copy_optional(line, "dst=", "dst", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
+      !audit_copy_optional(line, "dport=", "dport", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
+      !audit_copy_optional(line, "target_pid=", "target_pid", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
+      !ebpf_copy_text(line, "name_hex=", "name=", "memfd_name", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
+      (env_truthy("EDR_LINUX_INCLUDE_RAW_EBPF") &&
+       !audit_append_raw_prefix((char *)slot.data, EDR_MAX_EVENT_PAYLOAD, line, 1100u))) {
+    s_health.collector_dropped++;
+    return;
   }
   slot.size = (uint32_t)strlen((char *)slot.data);
   s_health.ebpf_events++;
@@ -534,7 +658,9 @@ static void *inotify_thread_main(void *arg) {
     }
     if ((fds[1].revents & (POLLIN | POLLHUP)) != 0) {
       char drain[16];
-      (void)read(s_pipe[0], drain, sizeof(drain));
+      if (read(s_pipe[0], drain, sizeof(drain)) < 0 && errno != EAGAIN && errno != EINTR) {
+        fprintf(stderr, "[collector] shutdown pipe read failed: %s\n", strerror(errno));
+      }
       break;
     }
     if ((fds[0].revents & POLLIN) == 0) {
@@ -824,14 +950,17 @@ EdrError edr_collector_start(EdrEventBus *bus, const EdrConfig *cfg) {
   return EDR_OK;
 }
 
-void edr_collector_stop(void) {
+int edr_collector_stop(const EdrShutdownObserver *shutdown_observer) {
+  (void)shutdown_observer;
   if (!s_started) {
-    return;
+    return 1;
   }
   s_stop = 1;
   if (s_pipe[1] >= 0) {
     char b = 0;
-    (void)write(s_pipe[1], &b, 1);
+    if (write(s_pipe[1], &b, 1) != 1 && errno != EAGAIN && errno != EINTR) {
+      fprintf(stderr, "[collector] shutdown pipe write failed: %s\n", strerror(errno));
+    }
   }
   if (s_proc_thread_valid) {
     (void)pthread_join(s_proc_thread, NULL);
@@ -873,6 +1002,7 @@ void edr_collector_stop(void) {
   }
   close_pipe_pair();
   s_bus = NULL;
+  return 1;
 }
 
 void edr_collector_stop_orphan_etw_session(void) {}
@@ -884,6 +1014,7 @@ void edr_collector_register_policy_canary_process(uint32_t pid, const char *comm
 
 int edr_collector_get_health(EdrCollectorHealth *out_health) {
   EdrAdaptiveCollectionStatus adaptive;
+  EdrSensorInterestStatus si;
   if (!out_health) {
     return -1;
   }
@@ -891,6 +1022,47 @@ int edr_collector_get_health(EdrCollectorHealth *out_health) {
   if (s_bus) {
     out_health->queue_dropped = edr_event_bus_dropped_total(s_bus);
   }
+  memset(&si, 0, sizeof(si));
+  edr_sensor_interest_get_status(&si);
+  out_health->sensor_interest_enabled = si.enabled;
+  out_health->sensor_interest_loaded = si.loaded;
+  out_health->sensor_interest_file_read_full_admission = si.file_read_full_admission;
+  out_health->sensor_interest_file_write_full_admission = si.file_write_full_admission;
+  out_health->sensor_interest_registry_set_full_admission = si.registry_set_full_admission;
+  out_health->sensor_interest_full_admission_contract_valid = si.full_admission_contract_valid;
+  out_health->sensor_interest_p0_binding_valid = si.p0_binding_valid;
+  snprintf(out_health->sensor_interest_version, sizeof(out_health->sensor_interest_version), "%s", si.version);
+  snprintf(out_health->sensor_interest_rules_version, sizeof(out_health->sensor_interest_rules_version), "%s", si.rules_version);
+  snprintf(out_health->sensor_interest_p0_artifact_sha256,
+           sizeof(out_health->sensor_interest_p0_artifact_sha256), "%s", si.p0_artifact_sha256);
+  snprintf(out_health->sensor_interest_p0_rule_coverage_sha256,
+           sizeof(out_health->sensor_interest_p0_rule_coverage_sha256), "%s", si.p0_rule_coverage_sha256);
+  snprintf(out_health->sensor_interest_manifest_sha256,
+           sizeof(out_health->sensor_interest_manifest_sha256), "%s", si.sensor_interest_manifest_sha256);
+  snprintf(out_health->sensor_interest_manifest_hash_mode,
+           sizeof(out_health->sensor_interest_manifest_hash_mode), "%s", si.sensor_interest_manifest_hash_mode);
+  out_health->sensor_interest_p0_artifact_rule_count = si.p0_artifact_rule_count;
+  out_health->sensor_interest_snapshot_epoch = si.snapshot_epoch;
+  out_health->sensor_interest_process_names = si.process_name_count;
+  out_health->sensor_interest_process_prefixes = si.process_prefix_count;
+  out_health->sensor_interest_ports = si.port_count;
+  out_health->sensor_interest_file_prefixes = si.file_prefix_count;
+  out_health->sensor_interest_file_contains = si.file_contains_count;
+  out_health->sensor_interest_registry_prefixes = si.registry_prefix_count;
+  out_health->sensor_interest_registry_contains = si.registry_contains_count;
+  out_health->sensor_interest_cmd_tokens = si.cmd_token_count;
+  out_health->sensor_interest_parent_child_pairs = si.parent_child_pair_count;
+  out_health->sensor_interest_required_fields = si.attack_stage_required_field_count;
+  out_health->sensor_interest_checked = si.checked;
+  out_health->sensor_interest_matched = si.matched;
+  out_health->sensor_interest_dropped = si.dropped;
+  out_health->sensor_interest_provider_hits = si.provider_hits;
+  out_health->sensor_interest_adaptive_hits = si.adaptive_hits;
+  out_health->sensor_interest_process_hits = si.process_hits;
+  out_health->sensor_interest_port_hits = si.port_hits;
+  out_health->sensor_interest_path_hits = si.path_hits;
+  out_health->sensor_interest_registry_hits = si.registry_hits;
+  out_health->sensor_interest_parent_child_hits = si.parent_child_hits;
   memset(&adaptive, 0, sizeof(adaptive));
   edr_adaptive_collection_get_status(&adaptive);
   out_health->adaptive_collection_enabled = adaptive.enabled;

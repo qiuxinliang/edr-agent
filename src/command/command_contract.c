@@ -1,9 +1,15 @@
+#include "edr/rtq_contract.h"
+#include "alert_window_scope.h"
 #include "edr/command_contract.h"
 
 #include "edr/command_registry.h"
+#include "edr/agent_update_command.h"
+#include "edr/command_state.h"
 #include "cJSON.h"
+#include "../attack_surface/attack_surface_groups.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -36,6 +42,10 @@ static const CommandFieldRule k_common_rules[] = {
     RULE("initiated_by", FIELD_STRING, 0, 0, 0, 32, 0),
     RULE("reason", FIELD_STRING, 0, 0, 0, 1024, 0),
     RULE("manual", FIELD_BOOL, 0, 0, 0, 0, 0),
+};
+
+static const CommandFieldRule k_attack_surface_rules[] = {
+    RULE("collection_group", FIELD_STRING, 0, 0, 0, 32, 0),
 };
 
 static const CommandFieldRule k_echo_rules[] = {
@@ -72,6 +82,11 @@ static const CommandFieldRule k_pmfe_rules[] = {
     RULE("region_size", FIELD_NUMBER, 0, 1, 1048576, 0, 0),
     RULE("extract_region", FIELD_BOOL, 0, 0, 0, 0, 0),
     RULE("run_yara", FIELD_BOOL, 0, 0, 0, 0, 0),
+};
+
+static const CommandFieldRule k_kill_rules[] = {
+    RULE("pid", FIELD_NUMBER, 1, 1, 4294967295.0, 0, 0),
+    RULE("process_creation_filetime_100ns", FIELD_STRING, 1, 0, 0, 20, 0),
 };
 
 static const CommandFieldRule k_memory_rules[] = {
@@ -137,10 +152,10 @@ static const CommandFieldRule k_rtq_rules[] = {
     RULE("process_path", FIELD_STRING, 0, 0, 0, 519, 0),
     RULE("process_cmdline", FIELD_STRING, 0, 0, 0, 4095, 0),
     RULE("process_user", FIELD_STRING, 0, 0, 0, 127, 0),
-    RULE("process_pid_min", FIELD_NUMBER, 0, 0, 4294967295.0, 0, 0),
-    RULE("process_pid_max", FIELD_NUMBER, 0, 1, 4294967295.0, 0, 0),
+    RULE("process_pid_min", FIELD_NUMBER, 0, 0, 2147483647.0, 0, 0),
+    RULE("process_pid_max", FIELD_NUMBER, 0, 0, 2147483647.0, 0, 0),
     RULE("network_remote_ip", FIELD_STRING, 0, 0, 0, 63, 0),
-    RULE("network_remote_port", FIELD_NUMBER, 0, 1, 65535, 0, 0),
+    RULE("network_remote_port", FIELD_NUMBER, 0, 0, 65535, 0, 0),
     RULE("network_state", FIELD_STRING, 0, 0, 0, 31, 0),
     RULE("network_proto", FIELD_STRING, 0, 0, 0, 15, 0),
     RULE("file_path", FIELD_STRING, 0, 0, 0, 519, 0),
@@ -170,9 +185,25 @@ static const CommandFieldRule k_cached_query_rules[] = {
     RULE("file_sha256", FIELD_STRING, 0, 0, 0, 64, 0),
 };
 
+/* list_connections shares the cached filter rules, but does not consume this
+ * cached-evidence identity scope. */
+static const CommandFieldRule k_cached_query_identity_rules[] = {
+    RULE("endpoint_id", FIELD_STRING, 0, 0, 0, 127, 0),
+    RULE("process_start_key", FIELD_STRING, 0, 0, 0, 20, 0),
+    RULE("process_creation_filetime_100ns", FIELD_STRING, 0, 0, 0, 20, 0),
+};
+
 static const CommandFieldRule k_process_tree_rules[] = {
     RULE("pid", FIELD_NUMBER, 1, 1, 4294967295.0, 0, 0),
-    RULE("endpoint_id", FIELD_STRING, 0, 0, 0, 128, 0),
+    RULE("endpoint_id", FIELD_STRING, 1, 0, 0, 127, 0),
+    RULE("source_event_id", FIELD_STRING, 1, 0, 0, 95, 0),
+    RULE("process_start_key", FIELD_STRING, 1, 0, 0, 20, 0),
+    RULE("process_creation_filetime_100ns", FIELD_STRING, 1, 0, 0, 20, 0),
+    RULE("view", FIELD_STRING, 1, 0, 0, 32, 0),
+    RULE("fields", FIELD_ARRAY, 1, 0, 0, 0, 3),
+    RULE("max_bytes", FIELD_NUMBER, 1, 512, EDR_COMMAND_STATE_DETAIL_CAP - 1u, 0, 0),
+    RULE("from_ns", FIELD_STRING, 1, 0, 0, 19, 0),
+    RULE("until_ns", FIELD_STRING, 1, 0, 0, 19, 0),
 };
 
 static const CommandFieldRule k_modules_rules[] = {
@@ -238,6 +269,18 @@ static const CommandFieldRule k_update_server_rules[] = {
     RULE("address", FIELD_STRING, 0, 0, 0, 512, 0),
 };
 
+static const CommandFieldRule k_delivery_renewal_rules[] = {
+    RULE("schema", FIELD_STRING, 1, 0, 0, 63, 0),
+    RULE("tenant_id", FIELD_STRING, 1, 0, 0, 127, 0),
+    RULE("endpoint_id", FIELD_STRING, 1, 0, 0, 127, 0),
+    RULE("target_command_id", FIELD_STRING, 1, 0, 0, 127, 0),
+    RULE("target_command_type", FIELD_STRING, 1, 0, 0, 63, 0),
+    RULE("target_kind", FIELD_STRING, 1, 0, 0, 31, 0),
+    RULE("target_sha256", FIELD_STRING, 1, 0, 0, 64, 0),
+    RULE("expires_unix_ms", FIELD_NUMBER, 1, 1, 9007199254740991.0, 0, 0),
+    RULE("initiated_by", FIELD_STRING, 1, 0, 0, 31, 0),
+};
+
 static const CommandFieldRule k_agent_update_rules[] = {
     RULE("schema", FIELD_STRING, 1, 0, 0, 31, 0),
     RULE("task_id", FIELD_STRING, 1, 0, 0, 128, 0),
@@ -251,7 +294,8 @@ static const CommandFieldRule k_agent_update_rules[] = {
     RULE("arch", FIELD_STRING, 1, 0, 0, 15, 0),
     RULE("internal_name", FIELD_STRING, 1, 0, 0, 64, 0),
     RULE("publisher_thumbprint", FIELD_STRING, 1, 0, 0, 128, 0),
-    RULE("publisher_subject", FIELD_STRING, 1, 0, 0, 256, 0),
+    RULE("publisher_subject", FIELD_STRING, 1, 0, 0, EDR_AGENT_UPDATE_PUBLISHER_SUBJECT_MAX_BYTES, 0),
+    RULE("publisher_subject_der_sha256", FIELD_STRING, 0, 0, 0, 64, 0),
     RULE("min_current_version", FIELD_STRING, 0, 0, 0, 64, 0),
     RULE("max_current_version", FIELD_STRING, 0, 0, 0, 64, 0),
     RULE("runtime_manifest_url", FIELD_STRING, 0, 0, 0, 2048, 0),
@@ -352,11 +396,14 @@ static void command_rules(EdrCommandKind kind, const CommandFieldRule **rules,
   *rules = NULL;
   *count = 0u;
   switch (kind) {
+    case EDR_COMMAND_KIND_ATTACK_SURFACE:
+      *rules = k_attack_surface_rules; *count = COUNT_OF(k_attack_surface_rules); break;
     case EDR_COMMAND_KIND_ECHO:
       *rules = k_echo_rules; *count = COUNT_OF(k_echo_rules); break;
     case EDR_COMMAND_KIND_TELEMETRY_PROFILE_UPDATE:
       *rules = k_telemetry_rules; *count = COUNT_OF(k_telemetry_rules); break;
     case EDR_COMMAND_KIND_KILL_PROCESS:
+      *rules = k_kill_rules; *count = COUNT_OF(k_kill_rules); break;
     case EDR_COMMAND_KIND_PMFE_SCAN:
       *rules = k_pmfe_rules; *count = COUNT_OF(k_pmfe_rules); break;
     case EDR_COMMAND_KIND_MEMORY_DUMP:
@@ -412,6 +459,8 @@ static void command_rules(EdrCommandKind kind, const CommandFieldRule **rules,
       *rules = k_rtr_shell_rules; *count = COUNT_OF(k_rtr_shell_rules); break;
     case EDR_COMMAND_KIND_UPDATE_SERVER_ADDRESS:
       *rules = k_update_server_rules; *count = COUNT_OF(k_update_server_rules); break;
+    case EDR_COMMAND_KIND_RESULT_DELIVERY_RENEWAL:
+      *rules = k_delivery_renewal_rules; *count = COUNT_OF(k_delivery_renewal_rules); break;
     case EDR_COMMAND_KIND_AGENT_UPDATE:
       *rules = k_agent_update_rules; *count = COUNT_OF(k_agent_update_rules); break;
     case EDR_COMMAND_KIND_AGENT_RESTART_SERVICE:
@@ -428,35 +477,194 @@ static int has_nonempty_string(const cJSON *root, const char *name) {
   return cJSON_IsString(value) && value->valuestring && value->valuestring[0];
 }
 
+static const char *contract_string(const cJSON *root, const char *name) {
+  const cJSON *value = cJSON_GetObjectItemCaseSensitive(root, name);
+  return cJSON_IsString(value) && value->valuestring ? value->valuestring : "";
+}
+
+static int contract_equals_icase(const char *left, const char *right) {
+  while (*left && *right) {
+    if (tolower((unsigned char)*left++) != tolower((unsigned char)*right++)) return 0;
+  }
+  return *left == *right;
+}
+
+static int rtq_registry_path_valid(const char *path) {
+  static const char *const hives[] = {
+    "HKLM", "HKCU", "HKCR", "HKU", "HKEY_LOCAL_MACHINE", "HKEY_CURRENT_USER",
+    "HKEY_CLASSES_ROOT", "HKEY_USERS"
+  };
+  const char *slash = strchr(path, '\\');
+  size_t length = slash ? (size_t)(slash - path) : strlen(path);
+  char hive[32];
+  if (length >= sizeof(hive)) return 0;
+  memcpy(hive, path, length);
+  hive[length] = '\0';
+  for (size_t i = 0; i < COUNT_OF(hives); i++) {
+    if (contract_equals_icase(hive, hives[i])) return 1;
+  }
+  return 0;
+}
+
+static int validate_rtq_semantics(const cJSON *root, char *reason, size_t reason_cap) {
+  int collector = 0;
+  for (const cJSON *item = root->child; item; item = item->next) {
+    if (!find_rule(k_rtq_rules, COUNT_OF(k_rtq_rules), item->string)) continue;
+    int active = 0;
+    if (cJSON_IsString(item) && item->valuestring && item->valuestring[0]) {
+      const char *p = item->valuestring;
+      while (*p && isspace((unsigned char)*p)) p++;
+      if (!*p) return contract_fail(reason, reason_cap, "RTQ text filters must not contain only whitespace");
+      active = 1;
+    } else if (cJSON_IsNumber(item) && item->valuedouble > 0) {
+      active = 1;
+    }
+    if (!active) continue;
+    int source = !strncmp(item->string, "process_", 8u) || !strncmp(item->string, "script_", 7u) ? 1 :
+                 !strncmp(item->string, "network_", 8u) ? 2 :
+                 !strncmp(item->string, "file_", 5u) ? 3 :
+                 !strncmp(item->string, "registry_", 9u) ? 4 : 5;
+    if (collector && collector != source) {
+      return contract_fail(reason, reason_cap, "mixed RTQ collectors cannot be combined with AND; run separate queries");
+    }
+    collector = source;
+  }
+  if (!collector) return contract_fail(reason, reason_cap, "rtq_execute requires at least one effective query field");
+  const cJSON *pid_min = cJSON_GetObjectItemCaseSensitive(root, "process_pid_min");
+  const cJSON *pid_max = cJSON_GetObjectItemCaseSensitive(root, "process_pid_max");
+  if (pid_min && pid_max && pid_max->valuedouble > 0 && pid_min->valuedouble > pid_max->valuedouble) {
+    return contract_fail(reason, reason_cap, "process_pid_min must not exceed process_pid_max");
+  }
+  const char *proto = contract_string(root, "network_proto");
+  const char *state = contract_string(root, "network_state");
+  if (*proto && !contract_equals_icase(proto, "TCP") && !contract_equals_icase(proto, "UDP")) {
+    return contract_fail(reason, reason_cap, "network_proto must be TCP or UDP");
+  }
+  if (*state && !edr_rtq_network_state_supported(state)) {
+    return contract_fail(reason, reason_cap, "network_state must be a complete supported connection state");
+  }
+  if (contract_equals_icase(proto, "UDP") && *state &&
+      !contract_equals_icase(state, "UNCONN") && !contract_equals_icase(state, "UNKNOWN")) {
+    return contract_fail(reason, reason_cap, "UDP does not expose TCP connection states");
+  }
+  const char *registry_mode = contract_string(root, "registry_mode");
+  const char *registry_path = contract_string(root, "registry_path");
+  if (*registry_mode && !contract_equals_icase(registry_mode, "exact") &&
+      !contract_equals_icase(registry_mode, "subtree")) {
+    return contract_fail(reason, reason_cap, "registry_mode must be exact or subtree");
+  }
+  if ((*registry_mode || has_nonempty_string(root, "registry_value")) && !*registry_path) {
+    return contract_fail(reason, reason_cap, "registry_path is required with registry_value or registry_mode");
+  }
+  if (*registry_path && !rtq_registry_path_valid(registry_path)) {
+    return contract_fail(reason, reason_cap, "registry_path must start with a supported Windows hive");
+  }
+  const char *sha = contract_string(root, "file_sha256");
+  if (*sha && (strlen(sha) != 64u || strspn(sha, "0123456789abcdefABCDEF") != 64u)) {
+    return contract_fail(reason, reason_cap, "file_sha256 must contain 64 hex characters");
+  }
+  const char *content = contract_string(root, "script_content");
+  const char *cmdline = contract_string(root, "process_cmdline");
+  if (*content && *cmdline && strcmp(content, cmdline)) {
+    return contract_fail(reason, reason_cap, "script_content and process_cmdline cannot carry different predicates");
+  }
+  return 1;
+}
+
+static int parent_context_decimal(const cJSON *root, const char *key, uint64_t max,
+                                  uint64_t *out) {
+  const cJSON *item = cJSON_GetObjectItemCaseSensitive(root, key);
+  const char *s = cJSON_IsString(item) ? item->valuestring : "";
+  if (!s || !*s || *s == '0' || strlen(s) > 20u || strspn(s, "0123456789") != strlen(s)) return 0;
+  errno = 0;
+  unsigned long long n = strtoull(s, NULL, 10);
+  if (errno || n == 0 || n > max) return 0;
+  *out = (uint64_t)n;
+  return 1;
+}
+
+static int parent_context_request(const cJSON *root, EdrParentContextRequest *out,
+                                   char *reason, size_t reason_cap) {
+  EdrParentContextRequest q = {0};
+  uint64_t from, until;
+  const char *endpoint = contract_string(root, "endpoint_id");
+  const char *source = contract_string(root, "source_event_id");
+  if (strcmp(contract_string(root, "view"), "parent_context") || !*endpoint || strlen(endpoint) >= sizeof(q.endpoint_id) ||
+      !*source || strlen(source) >= sizeof(q.source_event_id) || strspn(source, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.:-") != strlen(source) ||
+      !parent_context_decimal(root, "process_start_key", UINT64_MAX, &q.child_process_start_key) ||
+      !parent_context_decimal(root, "process_creation_filetime_100ns", UINT64_MAX, &q.child_creation_filetime_100ns) ||
+      !parent_context_decimal(root, "from_ns", INT64_MAX, &from) ||
+      !parent_context_decimal(root, "until_ns", INT64_MAX, &until) ||
+      until < from || until - from > 600000000000ULL)
+    return contract_fail(reason, reason_cap, "parent_context requires exact child generation and a window of at most 600 seconds");
+  const cJSON *fields = cJSON_GetObjectItemCaseSensitive(root, "fields");
+  if (!cJSON_IsArray(fields) || cJSON_GetArraySize(fields) < 1)
+    return contract_fail(reason, reason_cap, "parent_context requires explicit fields");
+  for (const cJSON *field = fields->child; field; field = field->next) {
+    const char *s = cJSON_IsString(field) ? field->valuestring : "";
+    uint32_t bit = !strcmp(s, "name") ? 1u : !strcmp(s, "path") ? 2u : !strcmp(s, "cmdline") ? 4u : 0u;
+    if (!bit || (q.fields & bit)) return contract_fail(reason, reason_cap, "parent_context fields must be unique name/path/cmdline values");
+    q.fields |= bit;
+  }
+  if (!(q.fields & 1u)) return contract_fail(reason, reason_cap, "parent_context requires the name identity field");
+  q.child_pid = (uint32_t)cJSON_GetObjectItemCaseSensitive(root, "pid")->valuedouble;
+  q.max_bytes = (uint32_t)cJSON_GetObjectItemCaseSensitive(root, "max_bytes")->valuedouble;
+  q.from_ns = (int64_t)from; q.until_ns = (int64_t)until;
+  memcpy(q.endpoint_id, endpoint, strlen(endpoint) + 1u);
+  memcpy(q.source_event_id, source, strlen(source) + 1u);
+  if (out) *out = q;
+  return 1;
+}
+
 static int validate_semantics(EdrCommandKind kind, const cJSON *root,
                               char *reason, size_t reason_cap) {
+  if (kind == EDR_COMMAND_KIND_PROCESS_TREE) return parent_context_request(root, NULL, reason, reason_cap);
+  if (kind == EDR_COMMAND_KIND_ATTACK_SURFACE) {
+    const cJSON *group = cJSON_GetObjectItemCaseSensitive(root, "collection_group");
+    if (group && !edr_asurf_periodic_group_mode(group->valuestring, NULL))
+      return contract_fail(reason, reason_cap, "attack surface collection_group is invalid");
+  }
+  if (kind == EDR_COMMAND_KIND_RESULT_DELIVERY_RENEWAL) {
+    const char *schema=cJSON_GetObjectItemCaseSensitive(root,"schema")->valuestring;
+    const char *mode=cJSON_GetObjectItemCaseSensitive(root,"target_kind")->valuestring;
+    const char *type=cJSON_GetObjectItemCaseSensitive(root,"target_command_type")->valuestring;
+    const char *sha=cJSON_GetObjectItemCaseSensitive(root,"target_sha256")->valuestring;
+    const char *by=cJSON_GetObjectItemCaseSensitive(root,"initiated_by")->valuestring;
+    if (strcmp(schema,"edr.result_delivery_renewal.v1") || strcmp(by,"operator") ||
+        (strcmp(mode,"result") && strcmp(mode,"upgrade_payload")) ||
+        (!strcmp(mode,"upgrade_payload") && strcmp(type,"agent_update")) ||
+        !edr_command_registry_lookup(type) || !strcmp(type,"result_delivery_renewal") ||
+        strlen(sha)!=64u || strspn(sha,"0123456789abcdef")!=64u)
+      return contract_fail(reason,reason_cap,"invalid scoped result delivery renewal");
+  }
+  if (kind == EDR_COMMAND_KIND_KILL_PROCESS) {
+    const cJSON *creation = cJSON_GetObjectItemCaseSensitive(root, "process_creation_filetime_100ns");
+    const char *value = cJSON_IsString(creation) ? creation->valuestring : "";
+    if (!value[0] || value[0] == '0' || strspn(value, "0123456789") != strlen(value)) {
+      return contract_fail(reason, reason_cap, "process creation time must be a positive decimal uint64 string");
+    }
+    errno = 0;
+    unsigned long long n = strtoull(value, NULL, 10);
+    if (errno || !n) return contract_fail(reason, reason_cap, "process creation time overflows uint64");
+  }
+  if (kind == EDR_COMMAND_KIND_RTQ_QUERY) {
+    const cJSON *endpoint = cJSON_GetObjectItemCaseSensitive(root, "endpoint_id");
+    if (endpoint && !endpoint->valuestring[0])
+      return contract_fail(reason, reason_cap, "cached query endpoint_id must not be empty");
+    const char *generation_fields[] = {"process_start_key", "process_creation_filetime_100ns"};
+    for (size_t i = 0; i < COUNT_OF(generation_fields); ++i) {
+      const cJSON *generation = cJSON_GetObjectItemCaseSensitive(root, generation_fields[i]);
+      if (!generation) continue;
+      const char *value = generation->valuestring;
+      if (!value[0] || value[0] == '0' || strspn(value, "0123456789") != strlen(value))
+        return contract_fail(reason, reason_cap, "cached query generation must be a positive decimal uint64 string");
+      errno = 0;
+      unsigned long long n = strtoull(value, NULL, 10);
+      if (errno || !n) return contract_fail(reason, reason_cap, "cached query generation overflows uint64");
+    }
+  }
   if (kind == EDR_COMMAND_KIND_RTQ_EXECUTE) {
-    const cJSON *registry_mode = cJSON_GetObjectItemCaseSensitive(root, "registry_mode");
-    if (registry_mode) {
-      if (!cJSON_IsString(registry_mode) || !registry_mode->valuestring ||
-          (strcmp(registry_mode->valuestring, "exact") != 0 &&
-           strcmp(registry_mode->valuestring, "subtree") != 0)) {
-        return contract_fail(reason, reason_cap,
-                             "registry_mode must be exact or subtree");
-      }
-      if (!has_nonempty_string(root, "registry_path")) {
-        return contract_fail(reason, reason_cap,
-                             "registry_mode requires registry_path");
-      }
-    }
-    const cJSON *sha = cJSON_GetObjectItemCaseSensitive(root, "file_sha256");
-    if (sha && cJSON_IsString(sha) && sha->valuestring && sha->valuestring[0]) {
-      if (strlen(sha->valuestring) != 64u) {
-        return contract_fail(reason, reason_cap,
-                             "file_sha256 must contain 64 hex characters");
-      }
-      for (const char *p = sha->valuestring; *p; p++) {
-        if (!isxdigit((unsigned char)*p)) {
-          return contract_fail(reason, reason_cap,
-                               "file_sha256 must contain 64 hex characters");
-        }
-      }
-    }
+    return validate_rtq_semantics(root, reason, reason_cap);
   }
   if (kind == EDR_COMMAND_KIND_PUT_FILE) {
     const cJSON *data = cJSON_GetObjectItemCaseSensitive(root, "data_b64");
@@ -640,24 +848,14 @@ static int validate_semantics(EdrCommandKind kind, const cJSON *root,
       }
     }
   }
-  if (kind == EDR_COMMAND_KIND_RTQ_EXECUTE) {
-    int query_fields = 0;
-    for (const cJSON *item = root->child; item; item = item->next) {
-      if (item->string && strcmp(item->string, "initiated_by") != 0 &&
-          strcmp(item->string, "reason") != 0 && strcmp(item->string, "manual") != 0) {
-        query_fields++;
-      }
-    }
-    if (query_fields == 0) {
-      return contract_fail(reason, reason_cap, "rtq_execute requires at least one query field");
-    }
-  }
   return 1;
 }
 
 int edr_command_contract_signature_required(const char *command_id, const char *command_type) {
   (void)command_id;
-  if (edr_command_registry_is_shell(command_type)) {
+  if (!strcmp(command_type ? command_type : "", ALERT_WINDOW_COMMAND) ||
+      !strcmp(command_type ? command_type : "", "result_delivery_renewal") ||
+      edr_command_registry_is_shell(command_type)) {
     return 1;
   }
   const char *require = getenv("EDR_COMMAND_REQUIRE_SIGNATURE");
@@ -698,6 +896,14 @@ int edr_command_contract_validate(const char *command_type, const uint8_t *paylo
   if (payload_len > 0u && !payload) {
     return contract_fail(reason, reason_cap, "command payload pointer is null");
   }
+  if (descriptor->kind == EDR_COMMAND_KIND_ALERT_WINDOW_QUERY &&
+      (payload_len > 4096u || !window_wire_valid(payload,payload_len)))
+    return contract_fail(reason,reason_cap,"invalid alert window request size or encoding");
+  if ((descriptor->kind == EDR_COMMAND_KIND_RTQ_EXECUTE || descriptor->kind == EDR_COMMAND_KIND_RTQ_QUERY ||
+       descriptor->kind == EDR_COMMAND_KIND_PROCESS_TREE) && payload_len > 0u &&
+      !rtq_payload_text_valid(payload, payload_len)) {
+    return contract_fail(reason, reason_cap, "RTQ payload must contain valid UTF-8 text without NUL");
+  }
   if (payload_len == 0u) {
     return descriptor->payload_schema == EDR_COMMAND_PAYLOAD_NONE_OR_OBJECT
                ? 1
@@ -722,6 +928,13 @@ int edr_command_contract_validate(const char *command_type, const uint8_t *paylo
   }
   free(json);
 
+  if (descriptor->kind == EDR_COMMAND_KIND_ALERT_WINDOW_QUERY) {
+    EdrAlertWindowQuery query = {0};
+    int valid = window_scope(root,&query);
+    cJSON_Delete(root);
+    return valid || contract_fail(reason,reason_cap,"invalid alert window scope or budget");
+  }
+
   const CommandFieldRule *rules = NULL;
   size_t rule_count = 0u;
   command_rules(descriptor->kind, &rules, &rule_count);
@@ -740,6 +953,8 @@ int edr_command_contract_validate(const char *command_type, const uint8_t *paylo
       }
     }
     const CommandFieldRule *rule = find_rule(rules, rule_count, field->string);
+    if (!rule && descriptor->kind == EDR_COMMAND_KIND_RTQ_QUERY)
+      rule = find_rule(k_cached_query_identity_rules, COUNT_OF(k_cached_query_identity_rules), field->string);
     if (!rule && descriptor->kind != EDR_COMMAND_KIND_AGENT_UPDATE) {
       rule = find_rule(k_common_rules, COUNT_OF(k_common_rules), field->string);
     }
@@ -766,4 +981,13 @@ int edr_command_contract_validate(const char *command_type, const uint8_t *paylo
   int valid = validate_semantics(descriptor->kind, root, reason, reason_cap);
   cJSON_Delete(root);
   return valid;
+}
+
+int edr_command_parent_context_request_parse(const uint8_t *payload, size_t payload_len,
+    EdrParentContextRequest *out, char *reason, size_t reason_cap) {
+  if (!out || !edr_command_contract_validate("rtr_process_tree", payload, payload_len, reason, reason_cap)) return 0;
+  cJSON *root = cJSON_ParseWithLength((const char *)payload, payload_len);
+  int ok = root && parent_context_request(root, out, reason, reason_cap);
+  cJSON_Delete(root);
+  return ok;
 }

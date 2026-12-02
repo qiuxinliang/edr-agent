@@ -19,6 +19,13 @@ unsigned long g_cmd_exec_ok;
 unsigned long g_cmd_exec_fail;
 
 static const EdrConfig *s_bound_cfg;
+static int s_worker_reporting = -1, s_worker_dangerous = -1;
+void edr_command_bind_worker_context(int allow_dangerous,int report_pending) {
+  s_worker_dangerous=allow_dangerous!=0;s_worker_reporting=report_pending!=0;
+}
+static int command_report_configured(void) {
+  return s_worker_reporting<0 ? edr_ingest_http_configured() : s_worker_reporting;
+}
 #ifdef _MSC_VER
 static __declspec(thread) char s_active_command_type[64];
 #else
@@ -58,7 +65,15 @@ const struct EdrConfig *edr_command_get_config(void) { return s_bound_cfg; }
 
 int edr_command_streq(const char *a, const char *b) { return a && b && strcmp(a, b) == 0; }
 
+int edr_command_terminal_allows_cancel_override(
+    int authoritative_terminal_acked, int exit_code,
+    const char *response_status) {
+  if (authoritative_terminal_acked || exit_code == 130) return 0;
+  return !response_status || strcmp(response_status, "cancelled") != 0;
+}
+
 int edr_command_dangerous_enabled(void) {
+  if(s_worker_dangerous>=0)return s_worker_dangerous;
   const char *e = getenv("EDR_CMD_ENABLED");
   if (e && e[0] == '1') {
     return 1;
@@ -182,7 +197,7 @@ void edr_command_soar_emit(const char *cmd_id, const EdrSoarCommandMeta *sm,
   if (edr_command_state_finish(cmd_id, s_active_command_type, sm,
                                response_status ? response_status : command_response_status_label(st),
                                (int)st, exit_code, detail ? detail : "", "",
-                               should_report && edr_ingest_http_configured()) == 0) {
+                               should_report && command_report_configured()) == 0) {
     edr_command_state_delete_inbox(cmd_id);
   }
 }
@@ -202,26 +217,54 @@ static const char *command_response_status_label(EdrCommandExecutionStatus st) {
   }
 }
 
-void edr_command_emit_always_typed_status(const char *cmd_id, const char *command_type,
+static int command_emit_always_typed_status(const char *cmd_id, const char *command_type,
                                           const EdrSoarCommandMeta *sm,
                                           EdrCommandExecutionStatus st, int exit_code,
-                                          const char *detail, const char *response_status) {
+                                          const char *detail, const char *response_status, int once) {
   char cancel_detail[1536];
-  command_apply_cancel_override(cmd_id, &st, &exit_code, &detail,
-                                &response_status, cancel_detail,
-                                sizeof(cancel_detail));
+  /* kill_process owns its pre-action cancellation check and structured OS
+   * receipt. A late cancellation cannot undo a verified process exit or erase
+   * the target identity from that receipt. */
+  if (!edr_command_streq(command_type, "kill_process")) {
+    command_apply_cancel_override(cmd_id, &st, &exit_code, &detail,
+                                  &response_status, cancel_detail,
+                                  sizeof(cancel_detail));
+  }
   char forensic_detail[8192];
   detail = edr_command_normalize_forensic_result(command_type, st, exit_code, detail,
                                                  forensic_detail, sizeof(forensic_detail));
   edr_command_audit_both(cmd_id, detail);
-  if (edr_command_state_finish(cmd_id, command_type ? command_type : "", sm,
+  int (*finish)(const char *, const char *, const EdrSoarCommandMeta *, const char *,
+                int, int, const char *, const char *, int) =
+      once ? edr_command_state_finish_once : edr_command_state_finish;
+  int state_rc = finish(cmd_id, command_type ? command_type : "", sm,
                                response_status && response_status[0]
                                    ? response_status
                                    : command_response_status_label(st),
                                (int)st, exit_code,
-                               detail ? detail : "", "", edr_ingest_http_configured()) == 0) {
+                               detail ? detail : "", "", command_report_configured());
+  if (state_rc >= 0) {
     edr_command_state_delete_inbox(cmd_id);
+  } else {
+    edr_command_audit_both(cmd_id, state_rc == -2
+        ? "conflicting durable terminal command state; existing result and inbox preserved"
+        : "terminal command state persist failed; durable inbox retained");
   }
+  return state_rc;
+}
+
+int edr_command_emit_always_typed_status(const char *cmd_id, const char *command_type,
+    const EdrSoarCommandMeta *sm, EdrCommandExecutionStatus st, int exit_code,
+    const char *detail, const char *response_status) {
+  return command_emit_always_typed_status(cmd_id, command_type, sm, st, exit_code,
+                                         detail, response_status, 0);
+}
+
+int edr_command_emit_always_typed_status_once(const char *cmd_id, const char *command_type,
+    const EdrSoarCommandMeta *sm, EdrCommandExecutionStatus st, int exit_code,
+    const char *detail, const char *response_status) {
+  return command_emit_always_typed_status(cmd_id, command_type, sm, st, exit_code,
+                                         detail, response_status, 1);
 }
 
 void edr_command_emit_always_typed(const char *cmd_id, const char *command_type,

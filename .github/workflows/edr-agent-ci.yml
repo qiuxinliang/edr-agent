@@ -1,15 +1,15 @@
-# 与 monorepo 根目录 `.github/workflows/edr-agent-ci.yml` 逻辑一致；本仓库**根**即 `edr-agent/`，无 `edr-agent/` 路径前缀。
-# 无 gRPC 快编：vcpkg 清单**默认只 `curl`** + 工具链；`build-linux` 关闭（仅跑 Windows）— 要恢复则去掉 `if: false`。
+# Agent 子仓 PR 验证；Windows 与正式发布共用 CMake 门禁，不维护第二份测试白名单。
+# 本仓库根即 edr-agent/；Linux 非生产 stub 检查仍显式关闭。
 # `build-windows` 首步：`./scripts/verify_ave_behavior_chain_invariants.sh`（**无**编译，与根目录 `precheck` 中同名检查同源）。
 
 name: edr-agent build
 
 on:
-  push:
-    tags:
-      - 'win_*.*.*'
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
@@ -19,25 +19,100 @@ jobs:
     runs-on: windows-2022
     env:
       VCPKG_ROOT: ${{ github.workspace }}\vcpkg
+      VCPKG_DOWNLOADS: ${{ github.workspace }}/.cache/vcpkg-downloads
+      VCPKG_BINARY_SOURCES: "clear;files,${{ github.workspace }}/.cache/vcpkg-bincache,readwrite"
+      # Match the source rule matrix and retention comparison for this baseline.
+      P0_TEST_INPUTS_REF: '1190a89c39c0fcf675626afe040ed11b93670f09'
     steps:
       - uses: actions/checkout@v6
+      - name: Set up pinned Python for rule audit
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12.10'
+          architecture: x64
+      - name: Install pinned P0 encryption dependency
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary=:all: --requirement .\requirements-release.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to install the pinned Python rule audit dependency' }
+          python -c "from cryptography.hazmat.primitives.ciphers.aead import AESGCM; print('cryptography AESGCM ready')"
+      # Canonical backend rules are immutable integration-test inputs only;
+      # keep this private checkout outside every product/package staging path.
+      - name: Validate canonical P0 test input configuration
+        shell: pwsh
+        env:
+          P0_TEST_INPUTS_SSH_KEY: ${{ secrets.P0_TEST_INPUTS_SSH_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:P0_TEST_INPUTS_REF -cnotmatch '^[0-9a-f]{40}$') { throw 'Configure P0_TEST_INPUTS_REF as the full immutable canonical input commit SHA' }
+          if ([string]::IsNullOrWhiteSpace($env:P0_TEST_INPUTS_SSH_KEY)) { throw 'Configure the read-only P0_TEST_INPUTS_SSH_KEY for canonical integration tests' }
+      - name: Verify private P0 checkout ACL contract
+        shell: pwsh
+        run: .\tests\test_private_p0_checkout.ps1
+      - name: Checkout canonical P0 test inputs
+        shell: pwsh
+        env:
+          P0_TEST_INPUTS_SSH_KEY: ${{ secrets.P0_TEST_INPUTS_SSH_KEY }}
+        run: .\scripts\checkout_private_p0_inputs.ps1 -Directory canonical-p0-test-inputs -Ref $env:P0_TEST_INPUTS_REF
+      - name: Bind canonical P0 test input directory
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $inputs = Join-Path $env:GITHUB_WORKSPACE 'canonical-p0-test-inputs'
+          $actualRef = & git -C $inputs rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actualRef -cne $env:P0_TEST_INPUTS_REF) { throw 'Canonical P0 input checkout does not match the configured immutable commit' }
+          foreach ($name in @('p0_rule_bundle_ir_v1.json', 'p0_rule_bundle_ir_v1.json.enc', 'sensor_interest_manifest.json')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $inputs $name) -PathType Leaf)) { throw "Missing canonical P0 integration test input: $name" }
+          }
+          "EDR_BACKEND_CONFIG_DIR=$inputs" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Validate release scripts with Windows PowerShell 5.1
+        shell: powershell
+        run: .\scripts\validate_windows_powershell_syntax.ps1
       - name: AVE / behavior chain invariants (no vcpkg, bash)
         shell: bash
         run: |
           chmod +x ./scripts/verify_ave_behavior_chain_invariants.sh
           ./scripts/verify_ave_behavior_chain_invariants.sh
-      - name: Prepare vcpkg download cache
+      - name: Initialize pinned Visual Studio environment
         shell: pwsh
-        run: New-Item -ItemType Directory -Force -Path (Join-Path $env:GITHUB_WORKSPACE '.cache/vcpkg-downloads') | Out-Null
-      - name: Cache vcpkg (manifest：curl)
-        uses: actions/cache@v5
+        run: .\scripts\Initialize-VSEnvironment.ps1 -Architecture x64
+      - name: Preflight native P0 test compiler before dependencies
+        shell: pwsh
+        run: |
+          python tests/test_windows_release_gate.py WindowsReleaseGateTests.test_p0_direct_emit_windows_compiler_surface -v
+          if ($LASTEXITCODE -ne 0) { throw 'Native P0 compiler preflight failed before dependency installation' }
+      - name: Prepare vcpkg cache directories
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path (Join-Path $env:GITHUB_WORKSPACE '.cache/vcpkg-downloads') | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $env:GITHUB_WORKSPACE '.cache/vcpkg-bincache') | Out-Null
+      - name: Identify vcpkg cache toolchain
+        id: vcpkg-key
+        shell: pwsh
+        run: |
+          python -m unittest discover -s tests -p 'test_vcpkg_*cache*.py' -v
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg cache regression failed' }
+          & .\tests\test_vcpkg_install_retry.ps1
+          & .\tests\test_vs_host_architecture.ps1
+          python .\scripts\vcpkg_cache_key.py --triplet x64-windows
+      - name: Cache vcpkg source and binary downloads
+        id: vcpkg-cache
+        uses: actions/cache/restore@v5
         with:
           path: |
             .cache/vcpkg-downloads
-            vcpkg_installed
-          key: vcpkg-x64-win-https-sqlite-yara-nogrpc-${{ hashFiles('vcpkg.json', 'CMakeLists.txt') }}-${{ runner.os }}
+            .cache/vcpkg-bincache
+          key: ${{ steps.vcpkg-key.outputs.key }}
           restore-keys: |
-            vcpkg-x64-win-https-sqlite-yara-nogrpc-${{ hashFiles('vcpkg.json') }}-
+            ${{ steps.vcpkg-key.outputs.restore-prefix }}
+      - name: Restore shared vcpkg dependency cache
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python .\scripts\vcpkg_release_cache.py restore --key '${{ steps.vcpkg-key.outputs.key }}' --actions-cache-hit '${{ steps.vcpkg-cache.outputs.cache-hit }}'
+          if ($LASTEXITCODE -ne 0) { throw 'Shared dependency cache restore failed' }
+
       - name: Bootstrap pinned vcpkg
         shell: pwsh
         run: .\scripts\bootstrap_pinned_vcpkg.ps1
@@ -66,12 +141,17 @@ jobs:
           }
 
           Pop-Location
-      - name: Initialize pinned Visual Studio 2022 environment
-        shell: pwsh
-        run: .\scripts\Initialize-VS2022Environment.ps1 -Architecture x64
+      - name: Save completed vcpkg dependencies
+        if: steps.vcpkg-cache.outputs.cache-hit != 'true' && hashFiles('.cache/vcpkg-bincache/**/*.zip') != ''
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            .cache/vcpkg-downloads
+            .cache/vcpkg-bincache
+          key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
       - name: Install Ninja
         shell: pwsh
-        run: choco install ninja -y --no-progress
+        run: .\scripts\Ensure-WindowsBuildTools.ps1 -NinjaOnly
       - name: Configure (vcpkg HTTPS + SQLite + YARA, no gRPC, Ninja)
         env:
           VCPKG_ROOT: ${{ github.workspace }}/vcpkg
@@ -84,21 +164,26 @@ jobs:
             "-DCMAKE_PREFIX_PATH=$env:GITHUB_WORKSPACE/vcpkg_installed/x64-windows" `
             "-DVCPKG_MANIFEST_FEATURES=yara" `
             "-DVCPKG_INSTALLED_DIR=$env:GITHUB_WORKSPACE/vcpkg_installed" `
-            -DEDR_WITH_GRPC=OFF `
+            "-DEDR_PCRE2_PRODUCER_TARGET=windows/amd64" `
+            "-DEDR_PCRE2_VCPKG_ROOT=$env:VCPKG_ROOT" `
             -DEDR_WITH_INGEST_HTTPS_OPENSSL=ON `
             -DEDR_REQUIRE_SQLITE=ON `
             -DEDR_WITH_YARA=ON `
             -DEDR_REQUIRE_YARA=ON `
+            "-DEDR_P0_TEST_CONFIG_DIR=$env:EDR_BACKEND_CONFIG_DIR" `
             -DEDR_BUILD_TESTS=ON
       - name: Build
+        env:
+          CMAKE_PREFIX_PATH: ${{ github.workspace }}/vcpkg_installed/x64-windows
         shell: pwsh
         run: |
+          python -m unittest discover -s tests -p test_windows_release_gate.py -v
+          if ($LASTEXITCODE -ne 0) { throw "CI gate scheduling contract failed" }
+          python tests/test_pcre2_cmake_gate.py PCRE2CMakeGateTests.test_static_matcher_header_wins_over_shared_dependency_prefix -v
+          if ($LASTEXITCODE -ne 0) { throw "Windows PCRE2 header isolation regression failed" }
           $windowsTargets = @(
             'edr_agent',
-            'test_command_contract',
-            'test_agent_update_contract',
-            'test_agent_update_assets',
-            'test_windows_headless_runtime_contract'
+            'windows_release_gate_tests'
           )
           cmake --build build --target $windowsTargets --parallel $env:NUMBER_OF_PROCESSORS
           if ($LASTEXITCODE -ne 0) { throw "Windows product or gate-test build failed with exit code $LASTEXITCODE" }
@@ -118,23 +203,10 @@ jobs:
       - name: Test
         shell: pwsh
         run: |
-          $listed = & ctest --test-dir build -N
-          if ($LASTEXITCODE -ne 0 -or (($listed -join "`n") -match 'Total Tests:\s*0')) {
-            throw "CI test configuration has no discoverable tests"
-          }
-          $required = @(
-            'agent_update_command_contract',
-            'agent_update_packaging_contract',
-            'windows_headless_runtime_contract',
-            'command_registry_and_payload_contract'
-          )
-          $listedText = $listed -join "`n"
-          foreach ($name in $required) {
-            if ($listedText -notmatch [regex]::Escape($name)) {
-              throw "Required Windows CI test was not configured: $name"
-            }
-          }
-          & ctest --test-dir build --output-on-failure --tests-regex '^(agent_update_command_contract|agent_update_packaging_contract|windows_headless_runtime_contract|command_registry_and_payload_contract)$'
+          $opensslTools = Join-Path $env:GITHUB_WORKSPACE 'vcpkg_installed\x64-windows\tools\openssl'
+          if (-not (Test-Path -LiteralPath (Join-Path $opensslTools 'openssl.exe') -PathType Leaf)) { throw 'Pinned vcpkg OpenSSL executable is required for isolated TLS gate fixtures' }
+          $env:PATH = "$opensslTools;$env:PATH"
+          & ctest --test-dir build -C Release --output-on-failure --no-tests=error --label-regex '^windows-release-gate$'
           if ($LASTEXITCODE -ne 0) { throw "CI tests failed" }
 
   build-linux:
@@ -146,15 +218,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake ninja-build ccache
-      - name: Configure
+      - name: Configure explicit non-production stub check
         env:
           CC: ccache gcc
           CXX: ccache g++
         run: |
-          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DEDR_WITH_GRPC=OFF \
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug \
             -DEDR_WITH_YARA=ON \
-            -DEDR_BUILD_TESTS=OFF
+            -DEDR_BUILD_TESTS=ON \
+            "-DEDR_P0_TEST_CONFIG_DIR=$EDR_BACKEND_CONFIG_DIR" \
+            -DEDR_REQUIRE_PCRE2=OFF \
+            -DEDR_P0_RULE_IR_ALLOW_TEST_STUB=ON
       - name: Build
         run: cmake --build build --parallel $(nproc)
       - name: ccache stats

@@ -24,6 +24,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <pthread.h>
 #endif
 
 /* ------------------------------------------------------------------ 常量 */
@@ -148,15 +150,25 @@ static volatile long s_inject_write_seq; /* 单调递增，取模定位槽 */
 
 #define CORR_INJECT_HISTORY_SLOTS 128u
 typedef struct {
-  volatile uint32_t ready;
-  uint64_t sequence;
+  uint8_t ready;
   uint32_t pid;
+  uint64_t process_start_key;
+  uint64_t creation_filetime_100ns;
   int64_t event_time_ns;
   char process_name[256];
   char technique[32];
 } CorrInjectHistory;
 static CorrInjectHistory s_inject_history[CORR_INJECT_HISTORY_SLOTS];
 static volatile long s_inject_history_seq;
+#ifdef _WIN32
+static SRWLOCK s_inject_history_lock = SRWLOCK_INIT;
+#define INJECT_HISTORY_LOCK() AcquireSRWLockExclusive(&s_inject_history_lock)
+#define INJECT_HISTORY_UNLOCK() ReleaseSRWLockExclusive(&s_inject_history_lock)
+#else
+static pthread_mutex_t s_inject_history_lock = PTHREAD_MUTEX_INITIALIZER;
+#define INJECT_HISTORY_LOCK() pthread_mutex_lock(&s_inject_history_lock)
+#define INJECT_HISTORY_UNLOCK() pthread_mutex_unlock(&s_inject_history_lock)
+#endif
 
 /* ------------------------------------------------------------ 运行态/指标 */
 
@@ -773,7 +785,9 @@ static int corr_distinct_add(CorrStateSlot *s, uint32_t fp) {
 }
 
 static void corr_evidence_push(CorrStateSlot *s, uint32_t type, uint32_t pid,
-                               int64_t ns, const char *key_field) {
+                               int64_t ns, const char *key_field, size_t key_field_cap) {
+  const char *end;
+  size_t key_field_len;
   if (s->ev_count >= CORR_EVIDENCE_MAX) {
     return;
   }
@@ -781,8 +795,27 @@ static void corr_evidence_push(CorrStateSlot *s, uint32_t type, uint32_t pid,
   e->type = type;
   e->pid = pid;
   e->event_time_ns = ns;
-  if (key_field && key_field[0]) {
-    snprintf(e->key_field, sizeof(e->key_field), "%s", key_field);
+  if (!key_field || key_field_cap == 0u || key_field[0] == '\0') {
+    return;
+  }
+  end = (const char *)memchr(key_field, '\0', key_field_cap);
+  if (!end) {
+    snprintf(e->key_field, sizeof(e->key_field), "%s", "unavailable:unterminated");
+    return;
+  }
+  key_field_len = (size_t)(end - key_field);
+  if (key_field_len < sizeof(e->key_field)) {
+    memcpy(e->key_field, key_field, key_field_len + 1u);
+    return;
+  }
+  {
+    char digest[65];
+    if (edr_sha256_hex((const uint8_t *)key_field, key_field_len, digest) == 0) {
+      memcpy(e->key_field, "sha256:", sizeof("sha256:") - 1u);
+      memcpy(e->key_field + sizeof("sha256:") - 1u, digest, sizeof(digest));
+    } else {
+      snprintf(e->key_field, sizeof(e->key_field), "%s", "unavailable:oversize");
+    }
   }
 }
 
@@ -923,12 +956,13 @@ done:
 
 /* 构造证据链 JSON 到 user_subject_json（≤4KiB）。 */
 static void corr_build_subject_json(const CorrRule *rule, const CorrStateSlot *s,
-                                    char *out, size_t cap) {
+                                    uint32_t pid, char *out, size_t cap) {
   char rule_id[96];
   char bundle[192];
   char title[384];
   uint32_t count;
   uint32_t distinct;
+  uint32_t matched_count = 0u;
   int n;
   if (!out || cap == 0 || !rule || !s) {
     return;
@@ -938,17 +972,32 @@ static void corr_build_subject_json(const CorrRule *rule, const CorrStateSlot *s
   corr_json_escape(rule->title, title, sizeof(title), 0);
   distinct = s->n_distinct;
   count = distinct > 0 ? distinct : s->count;
+  if (rule->kind == CORR_KIND_THRESHOLD) matched_count = rule->th_distinct ? s->n_distinct : s->count;
+  else if (rule->ordered) matched_count = s->step;
+  else {
+    for (uint32_t bits = s->count; bits; bits >>= 1u) matched_count += bits & 1u;
+  }
+  if (rule->kind == CORR_KIND_SEQUENCE) count = matched_count;
   n = snprintf(out, cap,
                "{\"subject_type\":\"edr_correlation\",\"rule_id\":\"%s\","
                "\"rules_bundle_version\":\"%s\",\"display_title\":\"%s\","
+               "\"evaluation_basis\":{\"schema\":\"agent_detection_basis_v1\","
+               "\"owner\":\"correlation_engine\",\"tactic_probs_computed\":false,\"predicate_matched\":true,"
+               "\"pid\":%u,\"timestamp_ns\":\"%lld\",\"kind\":\"%s\","
+               "\"threshold\":%u,\"matched_count\":%u,\"window_ms\":%lld,\"ordered\":%s},"
                "\"window_ms\":%lld,\"count\":%u,\"distinct\":%u,\"evidence_chain\":[",
-               rule_id, bundle, title, (long long)rule->window_ms, count, distinct);
+               rule_id, bundle, title, pid, (long long)s->last_seen_ns,
+               rule->kind == CORR_KIND_THRESHOLD ? "threshold" : "sequence",
+               rule->kind == CORR_KIND_THRESHOLD ? rule->th_threshold : (uint32_t)rule->n_steps,
+               matched_count, (long long)rule->window_ms, rule->ordered ? "true" : "false",
+               (long long)rule->window_ms, count, distinct);
   for (uint8_t i = 0; i < s->ev_count && n > 0 && (size_t)n < cap; i++) {
     char detail[256];
     corr_json_escape(s->ev[i].key_field, detail, sizeof(detail), 80);
     n += snprintf(out + n, cap - (size_t)n,
-                  "%s{\"type\":%u,\"pid\":%u,\"detail\":\"%s\"}",
-                  i ? "," : "", s->ev[i].type, s->ev[i].pid, detail);
+                  "%s{\"type\":%u,\"pid\":%u,\"event_time_ns\":\"%lld\",\"detail\":\"%s\"}",
+                  i ? "," : "", s->ev[i].type, s->ev[i].pid,
+                  (long long)s->ev[i].event_time_ns, detail);
   }
   if (n > 0 && (size_t)n < cap) {
     snprintf(out + n, cap - (size_t)n, "]}");
@@ -996,7 +1045,7 @@ static void corr_emit(const CorrRule *rule, CorrStateSlot *s, uint32_t pid,
   a.skip_ai_analysis = false;
   a.timestamp_ns = s->last_seen_ns;
   snprintf(a.triggered_tactics, sizeof(a.triggered_tactics), "%s", rule->mitre_csv);
-  corr_build_subject_json(rule, s, a.user_subject_json, sizeof(a.user_subject_json));
+  corr_build_subject_json(rule, s, pid, a.user_subject_json, sizeof(a.user_subject_json));
   edr_behavior_alert_emit_to_batch(&a);
   corr_inc64(&s_stat_fired);
 }
@@ -1094,7 +1143,7 @@ void edr_correlation_observe_interest(const EdrSensorInterestEvent *ev) {
       hit = slot->count;
     }
     if (is_new) {
-      corr_evidence_push(slot, (uint32_t)ev->type, ev->pid, now_ns, dim);
+      corr_evidence_push(slot, (uint32_t)ev->type, ev->pid, now_ns, dim, sizeof(dim));
     }
     if (hit >= rule->th_threshold) {
       corr_emit(rule, slot, ev->pid, ev->process_name);
@@ -1441,6 +1490,10 @@ static int corr_dns_is_tunnel_like(const char *qname) {
 
 /* 步谓词是否满足（event_type 之外的附加约束）。 */
 static int corr_step_predicate_ok(const CorrStep *step, const EdrBehaviorRecord *br) {
+  if ((br->type == EDR_EVENT_PROCESS_INJECT || br->type == EDR_EVENT_THREAD_CREATE_REMOTE) &&
+      !edr_behavior_is_injection_evidence(br)) {
+    return 0;
+  }
   if (step->flags & CORR_STEP_REQUIRE_EXTERNAL) {
     if (!corr_ip_is_external(br->net_dst)) {
       return 0;
@@ -1488,8 +1541,9 @@ static uint32_t corr_popcount(uint32_t v) {
 /* 对一条记录跑所有序列规则的推进/命中。仅由预处理线程调用（含排空注入 pending 时）。
  * evidence_detail 非空时作为本记录各步的证据 detail（用于注入回灌携带子技法）；否则用进程名。 */
 static void corr_run_sequences(const EdrBehaviorRecord *br, int64_t now_ns,
-                               const char *evidence_detail) {
+                               const char *evidence_detail, size_t evidence_detail_cap) {
   const char *detail = (evidence_detail && evidence_detail[0]) ? evidence_detail : br->process_name;
+  size_t detail_cap = (evidence_detail && evidence_detail[0]) ? evidence_detail_cap : sizeof(br->process_name);
   for (uint32_t r = 0; r < s_rule_count; r++) {
     CorrRule *rule = &s_rules[r];
     CorrStateSlot *slot = NULL;
@@ -1518,7 +1572,7 @@ static void corr_run_sequences(const EdrBehaviorRecord *br, int64_t now_ns,
       if (corr_seq_step_matches(rule, (int)slot->step, br)) {
         slot->last_seen_ns = now_ns;
         slot->step++;
-        corr_evidence_push(slot, (uint32_t)br->type, br->pid, now_ns, detail);
+        corr_evidence_push(slot, (uint32_t)br->type, br->pid, now_ns, detail, detail_cap);
         if (slot->step >= (uint16_t)rule->n_steps) {
           corr_emit(rule, slot, br->pid, br->process_name);
         }
@@ -1534,7 +1588,7 @@ static void corr_run_sequences(const EdrBehaviorRecord *br, int64_t now_ns,
       slot->last_seen_ns = now_ns;
       if ((slot->count & (1u << mi)) == 0u) {
         slot->count |= (1u << mi);
-        corr_evidence_push(slot, (uint32_t)br->type, br->pid, now_ns, detail);
+        corr_evidence_push(slot, (uint32_t)br->type, br->pid, now_ns, detail, detail_cap);
       }
       if (corr_popcount(slot->count) >= (uint32_t)rule->n_steps) {
         corr_emit(rule, slot, br->pid, br->process_name);
@@ -1549,7 +1603,7 @@ static void corr_drain_injections(int64_t now_ns) {
   for (uint32_t i = 0; i < CORR_INJECT_PENDING_SLOTS; i++) {
     CorrInjectPending *p = &s_inject_pending[i];
     EdrBehaviorRecord br;
-    char detail[CORR_EV_FIELD];
+    char detail[EDR_BR_STR_SHORT + sizeof("credaccess:")];
     const char *tech;
     if (p->ready == 0u) {
       continue;
@@ -1571,7 +1625,7 @@ static void corr_drain_injections(int64_t now_ns) {
       snprintf(detail, sizeof(detail), "inject:%s", tech);
     }
     p->ready = 0u; /* 先清可读位再处理，避免重复消费 */
-    corr_run_sequences(&br, br.event_time_ns, detail);
+    corr_run_sequences(&br, br.event_time_ns, detail, sizeof(detail));
     corr_inc64(&s_stat_inject_fed);
   }
 }
@@ -1588,7 +1642,7 @@ void edr_correlation_evaluate(const EdrBehaviorRecord *br) {
   }
   now_ns = br->event_time_ns > 0 ? br->event_time_ns : (int64_t)edr_monotonic_ns();
   corr_drain_injections(now_ns); /* 先并入 AVE 注入回灌，再处理本事件 */
-  corr_run_sequences(br, now_ns, NULL);
+  corr_run_sequences(br, now_ns, NULL, 0u);
 }
 
 /* AVE 裁决回灌的共用写入器：原子领取 pending 槽并发布。由 AVE 裁决线程调用。 */
@@ -1630,56 +1684,85 @@ static void corr_note_ave_signal(CorrSignalKind kind, uint32_t pid, const char *
 
 void edr_correlation_note_injection(uint32_t pid, const char *process_name, int64_t event_time_ns,
                                     const char *technique) {
-  corr_note_ave_signal(CORR_SIG_INJECT, pid, process_name, event_time_ns, technique);
-  if (pid != 0u) {
-    long sequence = corr_fetch_inc_long(&s_inject_history_seq);
-    CorrInjectHistory *slot = &s_inject_history[(uint32_t)sequence % CORR_INJECT_HISTORY_SLOTS];
-    slot->ready = 0u;
-    slot->sequence = (uint64_t)(unsigned long)sequence;
-    slot->pid = pid;
-    slot->event_time_ns = event_time_ns;
-    snprintf(slot->process_name, sizeof(slot->process_name), "%s",
-             process_name ? process_name : "");
-    snprintf(slot->technique, sizeof(slot->technique), "%s",
-             technique ? technique : "");
-#if defined(_WIN32)
-    MemoryBarrier();
-#elif defined(__GNUC__) || defined(__clang__)
-    __sync_synchronize();
-#endif
-    slot->ready = 1u;
+  EdrLiveProcessGeneration generation;
+  memset(&generation, 0, sizeof(generation));
+#ifdef _WIN32
+  /* AVE's ABI currently has no StartKey. Bind its timestamp to the same live
+   * OS object here; a delayed verdict from before this birth cannot bind to a
+   * reused PID. Failure deliberately leaves the observation unbound. */
+  HANDLE process = pid ? OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : NULL;
+  if (process) {
+    EdrLiveProcessGeneration observed;
+    FILETIME created, exited, kernel, user;
+    ULARGE_INTEGER creation;
+    char reason[64];
+    memset(&observed, 0, sizeof(observed));
+    if (edr_process_generation_query_live(process, &observed, reason, sizeof(reason)) &&
+        observed.pid == pid && GetProcessTimes(process, &created, &exited, &kernel, &user)) {
+      creation.LowPart = created.dwLowDateTime;
+      creation.HighPart = created.dwHighDateTime;
+      if (creation.QuadPart == observed.creation_filetime_100ns && event_time_ns > 0 &&
+          edr_process_generation_contains_event(creation.QuadPart, (uint64_t)event_time_ns)) {
+        generation = observed;
+      }
+    }
+    CloseHandle(process);
   }
+#endif
+  edr_correlation_note_injection_for_generation(pid, &generation, process_name,
+                                                event_time_ns, technique);
 }
 
-int edr_correlation_latest_injection(uint32_t pid,
+void edr_correlation_note_injection_for_generation(
+    uint32_t pid, const EdrLiveProcessGeneration *generation,
+    const char *process_name, int64_t event_time_ns, const char *technique) {
+  corr_note_ave_signal(CORR_SIG_INJECT, pid, process_name, event_time_ns, technique);
+  if (!generation || pid == 0u || generation->pid != pid ||
+      generation->process_start_key == 0u || event_time_ns <= 0 ||
+      !edr_process_generation_contains_event(generation->creation_filetime_100ns,
+                                             (uint64_t)event_time_ns)) return;
+  INJECT_HISTORY_LOCK();
+  long sequence = corr_fetch_inc_long(&s_inject_history_seq);
+  CorrInjectHistory *slot = &s_inject_history[(uint32_t)sequence % CORR_INJECT_HISTORY_SLOTS];
+  slot->pid = pid;
+  slot->process_start_key = generation->process_start_key;
+  slot->creation_filetime_100ns = generation->creation_filetime_100ns;
+  slot->event_time_ns = event_time_ns;
+  snprintf(slot->process_name, sizeof(slot->process_name), "%s", process_name ? process_name : "");
+  snprintf(slot->technique, sizeof(slot->technique), "%s", technique ? technique : "");
+  slot->ready = 1u;
+  INJECT_HISTORY_UNLOCK();
+}
+
+int edr_correlation_latest_injection(const EdrLiveProcessGeneration *generation,
+                                     int64_t scan_time_ns, int64_t max_age_ns,
                                      EdrCorrelationInjectionObservation *out) {
-  if (!out || pid == 0u) return 0;
+  if (!out) return 0;
   memset(out, 0, sizeof(*out));
-  uint64_t best_sequence = 0u;
+  if (!generation || generation->pid == 0u || generation->process_start_key == 0u ||
+      scan_time_ns <= 0 || max_age_ns < 0 ||
+      !edr_process_generation_contains_event(generation->creation_filetime_100ns,
+                                             (uint64_t)scan_time_ns)) return 0;
   int found = 0;
+  INJECT_HISTORY_LOCK();
   for (uint32_t i = 0; i < CORR_INJECT_HISTORY_SLOTS; i++) {
-    CorrInjectHistory *slot = &s_inject_history[i];
-    if (slot->ready == 0u || slot->pid != pid) continue;
-    uint64_t sequence = slot->sequence;
-    EdrCorrelationInjectionObservation candidate;
-    memset(&candidate, 0, sizeof(candidate));
-    candidate.pid = slot->pid;
-    candidate.event_time_ns = slot->event_time_ns;
-    snprintf(candidate.process_name, sizeof(candidate.process_name), "%s", slot->process_name);
-    snprintf(candidate.technique, sizeof(candidate.technique), "%s", slot->technique);
-    snprintf(candidate.source, sizeof(candidate.source), "%s", "ave_behavior");
-#if defined(_WIN32)
-    MemoryBarrier();
-#elif defined(__GNUC__) || defined(__clang__)
-    __sync_synchronize();
-#endif
-    if (slot->ready == 0u || slot->sequence != sequence || slot->pid != pid) continue;
-    if (!found || sequence >= best_sequence) {
-      *out = candidate;
-      best_sequence = sequence;
-      found = 1;
-    }
+    const CorrInjectHistory *slot = &s_inject_history[i];
+    if (!slot->ready || slot->pid != generation->pid ||
+        slot->process_start_key != generation->process_start_key ||
+        slot->creation_filetime_100ns != generation->creation_filetime_100ns ||
+        slot->event_time_ns > scan_time_ns ||
+        scan_time_ns - slot->event_time_ns > max_age_ns ||
+        (found && slot->event_time_ns <= out->event_time_ns)) continue;
+    out->pid = slot->pid;
+    out->process_start_key = slot->process_start_key;
+    out->creation_filetime_100ns = slot->creation_filetime_100ns;
+    out->event_time_ns = slot->event_time_ns;
+    snprintf(out->process_name, sizeof(out->process_name), "%s", slot->process_name);
+    snprintf(out->technique, sizeof(out->technique), "%s", slot->technique);
+    snprintf(out->source, sizeof(out->source), "%s", "ave_behavior");
+    found = 1;
   }
+  INJECT_HISTORY_UNLOCK();
   return found;
 }
 

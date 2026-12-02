@@ -6,6 +6,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 
 /** 单条事件载荷上限（§2.3） */
 #define EDR_MAX_EVENT_PAYLOAD 4096u
@@ -62,20 +63,69 @@ typedef enum {
   EDR_EVENT_BEHAVIOR_ONNX_ALERT = 70,
   /** 行为簇摘要：端侧把被 coalesce 压制的同类低价值事件聚合成一条上报，替代重复明细。 */
   EDR_EVENT_BEHAVIOR_SUMMARY = 71,
+  /* Non-rule source-only capability audit. Never matches P0 rules or
+   * authorizes alerting/enforcement. */
+  EDR_EVENT_CAPABILITY_AUDIT = 72,
 } EdrEventType;
 
 /** 优先级：0=高 1=中 2=低（§2.3） */
 typedef uint8_t EdrEventPriority;
 
+/* Bounded content snapshot: small files use one region, large files use four
+ * equally spaced regions. Geometry must match before comparing entropy. */
+#define EDR_RANSOM_CONTENT_REGIONS 4u
+typedef struct {
+  uint64_t file_bytes;
+  uint32_t region_bytes;
+  float entropy[EDR_RANSOM_CONTENT_REGIONS];
+  uint8_t region_count;
+} EdrRansomContentSample;
+
+enum {
+  EDR_REG_NAME_UNKNOWN = 0,
+  EDR_REG_NAME_OBSERVED = 1,
+  EDR_REG_NAME_DEFAULT = 2,
+  EDR_REG_NAME_CONFLICT = 3,
+  EDR_REG_NAME_LOSS = 4
+};
 typedef struct {
   uint8_t data[EDR_MAX_EVENT_PAYLOAD];
   uint32_t size;
+  /* Collector-only registry SetValue observation; never parsed from ETW1. */
+  uint8_t registry_name_observation;
   uint64_t timestamp_ns;
+  /* Collector-owned, in-memory snapshot captured before queueing a file
+   * mutation. It is accepted only after preprocess proves the same immutable
+   * ProcessStartKey generation; it is never parsed from producer payload. */
+  uint64_t ransom_sample_process_start_key;
+  EdrRansomContentSample ransom_content;
+  /* Collector-owned binding for a token tuple captured from the validated
+   * ProcessStart handle. Never accepted from an ETW1 payload or copied to
+   * another process generation. The SID/LUID remain in the bounded payload. */
+  uint64_t process_token_snapshot_start_key;
+  uint64_t process_token_snapshot_creation_filetime_100ns;
+  uint32_t process_token_snapshot_pid;
   EdrEventType type;
   uint8_t priority;
+  /* Explicit admission class for the in-process event bus.  This is not a
+   * wire priority: ordinary producers may never consume the bus capacity
+   * reserved for a P0-capable record. */
+  uint8_t p0_critical;
+  uint8_t ransom_content_sampled;
   /** §19.10：来自 Microsoft-Windows-TCPIP / WFAS 的 ETW，供攻击面增量刷新去抖联动 */
   uint8_t attack_surface_hint;
+  uint8_t process_token_snapshot_truncated;
   bool consumed;
+  /* Collector-owned loss at the Security 4657 XML-to-ETW1 boundary.
+   * Keep the original bounded payload and its other facts intact. */
+  uint8_t registry_key_incomplete;
+  uint8_t registry_value_name_incomplete;
 } EdrEventSlot;
+#if defined(_WIN64) && !defined(__cplusplus)
+_Static_assert(sizeof(EdrEventSlot) == 4184u, "event slot memory budget");
+_Static_assert(offsetof(EdrEventSlot, registry_name_observation) == 4100u,
+               "registry observation occupies existing slot padding");
+_Static_assert(offsetof(EdrEventSlot, timestamp_ns) == 4104u, "slot ABI unchanged");
+#endif
 
 #endif

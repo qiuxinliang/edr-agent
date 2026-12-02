@@ -22,6 +22,8 @@ param(
     [string] $AppVersion = "0.0.0",
     [string] $Configuration = "Release",
     [string] $OutputZip = "",
+    # Only for a hash-verified CI publish tree; never runs MSBuild on the signer.
+    [string] $PrebuiltPublishDir = "",
     [string] $PreconfigJson = "",
     [string] $BootstrapTrustPublicKeyPem = "",
     [ValidateSet("", "self-contained", "compact", "framework-dependent")]
@@ -30,10 +32,19 @@ param(
     [string] $RuntimeIdentifier = "",
     [ValidateSet("", "amd64", "arm64")]
     [string] $SetupTargetArch = "",
+    [Parameter(Mandatory = $true)]
+    [ValidateSet("signed", "unsigned")]
+    [string] $ExpectedSignatureStatus,
+    # USB finalization keeps both GUI entry points unsigned while a detached
+    # publisher CMS still authenticates this package's hashes and provenance.
+    [switch] $SkipExecutableSigning,
     [switch] $AllowMissingSetupArchMetadata
 )
 
 $ErrorActionPreference = "Stop"
+if ($SkipExecutableSigning -and (-not $PrebuiltPublishDir -or $ExpectedSignatureStatus -ne 'unsigned')) {
+    throw 'SkipExecutableSigning requires a verified prebuilt UI and unsigned entry-point status'
+}
 if ($AgentBinarySha256 -cnotmatch '\A[0-9A-Fa-f]{64}\z') {
     throw "AgentBinarySha256 must be exactly 64 hexadecimal characters"
 }
@@ -49,6 +60,7 @@ if (-not (Test-Path -LiteralPath $project)) {
     throw "Missing setup UI project: $project"
 }
 $repositoryRoot = (Resolve-Path -LiteralPath (Join-Path $scriptDir "..\..")).Path
+. (Join-Path $repositoryRoot 'scripts\WindowsStoreSigning.ps1')
 $nugetConfig = Join-Path $repositoryRoot "NuGet.Config"
 if (-not (Test-Path -LiteralPath $nugetConfig -PathType Leaf)) {
     throw "Missing repository NuGet source policy: $nugetConfig"
@@ -104,6 +116,10 @@ function Invoke-SignIfConfigured([string] $Path) {
     if (-not (Test-Path -LiteralPath $Path)) {
         throw "Cannot sign missing file: $Path"
     }
+    if ($env:EDR_WINDOWS_SIGNING_STORE_THUMBPRINT) {
+        Invoke-EdRStoreAuthenticodeSign -Path $Path -Thumbprint $env:EDR_WINDOWS_SIGNING_STORE_THUMBPRINT
+        return $true
+    }
     $custom = [string]$env:EDR_WINDOWS_SIGN_COMMAND
     if ($custom) {
         $cmd = $custom.Replace('{path}', $Path)
@@ -118,7 +134,14 @@ function Invoke-SignIfConfigured([string] $Path) {
 
     $certB64 = [string]$env:EDR_WINDOWS_SIGNING_CERT_BASE64
     if (-not $certB64) {
-        return $false
+        # Immutable Release consumers may pass an already signed Setup binary.
+        # Report its real Authenticode state instead of equating "no signing
+        # secret in this process" with "unsigned artifact".
+        $existing = Get-AuthenticodeSignature -LiteralPath $Path
+        if ($existing.Status -notin @('Valid', 'NotSigned')) {
+            throw "Executable has an invalid Authenticode state: ${Path}: $($existing.Status) $($existing.StatusMessage)"
+        }
+        return ($existing.Status -eq 'Valid')
     }
     $signtool = Resolve-SignToolPath
     if (-not $signtool) {
@@ -148,6 +171,9 @@ function Invoke-SignIfConfigured([string] $Path) {
 }
 
 function Get-ManifestPublisherThumbprint {
+    if ($env:EDR_WINDOWS_SIGNING_STORE_THUMBPRINT) {
+        return (Get-EdRStoreSigningCertificate -Thumbprint $env:EDR_WINDOWS_SIGNING_STORE_THUMBPRINT).Thumbprint
+    }
     $custom = [string]$env:EDR_AGENT_RELEASE_MANIFEST_SIGN_COMMAND
     if ($custom) {
         $thumbprint = ([string]$env:EDR_AGENT_RELEASE_MANIFEST_SIGNER_THUMBPRINT -replace '[\s:-]', '').ToUpperInvariant()
@@ -173,6 +199,10 @@ function Get-ManifestPublisherThumbprint {
 }
 
 function Write-DetachedManifestSignature([string] $ManifestPath, [string] $SignaturePath) {
+    if ($env:EDR_WINDOWS_SIGNING_STORE_THUMBPRINT) {
+        Write-EdRStoreDetachedCms -ContentPath $ManifestPath -SignaturePath $SignaturePath -Thumbprint $env:EDR_WINDOWS_SIGNING_STORE_THUMBPRINT
+        return $true
+    }
     $custom = [string]$env:EDR_AGENT_RELEASE_MANIFEST_SIGN_COMMAND
     if ($custom) {
         $cmd = $custom.Replace('{content}', $ManifestPath).Replace('{signature}', $SignaturePath)
@@ -314,9 +344,9 @@ $publishDirCandidates = @(
     (Join-Path $scriptDir "bin\$Configuration\$targetFramework\$runtime\publish"),
     (Join-Path $scriptDir "bin\$platformDir\$Configuration\$targetFramework\$runtime\publish")
 )
-foreach ($candidate in $publishDirCandidates) {
+if (-not $PrebuiltPublishDir) { foreach ($candidate in $publishDirCandidates) {
     Remove-Item -LiteralPath $candidate -Recurse -Force -ErrorAction SilentlyContinue
-}
+} }
 
 $resolvedRuntimeMode = if ($RuntimeMode) { $RuntimeMode } elseif ($env:EDR_SETUP_UI_RUNTIME_MODE) { [string]$env:EDR_SETUP_UI_RUNTIME_MODE } else { "compact" }
 if ($resolvedRuntimeMode -notin @("self-contained", "compact", "framework-dependent")) {
@@ -331,6 +361,7 @@ if ($readyToRun -notin @("true", "false")) {
 }
 Write-Host "Setup UI runtime mode: $resolvedRuntimeMode (self-contained=$selfContained, readyToRun=$readyToRun)"
 
+if (-not $PrebuiltPublishDir) {
 $lockedRestoreScript = Join-Path $repositoryRoot "scripts\Restore-SetupUiLocked.ps1"
 if (-not (Test-Path -LiteralPath $lockedRestoreScript -PathType Leaf)) {
     throw "Missing Setup UI locked-restore gate: $lockedRestoreScript"
@@ -377,6 +408,17 @@ foreach ($candidate in $publishDirCandidates) {
 if (-not $publishDir) {
     throw "Publish directory not found. Checked: $($publishDirCandidates -join '; ')"
 }
+} else {
+    $publishDir = (Resolve-Path -LiteralPath $PrebuiltPublishDir -ErrorAction Stop).Path
+    $prebuiltManifest = Get-Content -LiteralPath (Join-Path $publishDir 'setup-ui-manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($prebuiltManifest.version -cne $AppVersion -or $prebuiltManifest.runtime_identifier -cne $runtime -or
+        $prebuiltManifest.target_arch -cne $targetArch -or $prebuiltManifest.runtime_mode -cne $resolvedRuntimeMode) {
+        throw 'Prebuilt Setup UI version/architecture/runtime mode mismatch'
+    }
+    $uiHash = Get-FileSha256Hex (Join-Path $publishDir 'FDSecuritySetupUI.exe')
+    if ($uiHash -cne $prebuiltManifest.ui_exe_sha256) { throw 'Prebuilt Setup UI hash mismatch' }
+    Write-Host 'Using verified prebuilt Setup UI; no NuGet restore or dotnet publish'
+}
 
 $requiredPublishFiles = @(
     "FDSecuritySetupUI.exe",
@@ -404,8 +446,25 @@ if (-not (Test-Path -LiteralPath $installerBootstrapArchVerifier)) {
 }
 & $archVerifier -Path $uiExe -Architecture $targetArch
 & $installerBootstrapArchVerifier -Path $bundledSetupExe -PayloadArchitecture $targetArch
-$uiSigned = Invoke-SignIfConfigured $uiExe
-$setupSigned = Invoke-SignIfConfigured $bundledSetupExe
+if ($SkipExecutableSigning) {
+    foreach ($entryPoint in @($uiExe, $bundledSetupExe)) {
+        if ((Get-AuthenticodeSignature -LiteralPath $entryPoint).Status -ne 'NotSigned') {
+            throw "Unsigned Setup UI entry point unexpectedly has a signature: $entryPoint"
+        }
+    }
+    $uiSigned = $false
+    $setupSigned = $false
+} else {
+    $uiSigned = Invoke-SignIfConfigured $uiExe
+    $setupSigned = Invoke-SignIfConfigured $bundledSetupExe
+}
+$actualSignatureStatus = if ($uiSigned -and $setupSigned) { "signed" } elseif (-not $uiSigned -and -not $setupSigned) { "unsigned" } else { "mixed" }
+if ($actualSignatureStatus -eq "mixed") {
+    throw "Setup UI signature closure is inconsistent: setup_exe_signed=$setupSigned ui_exe_signed=$uiSigned"
+}
+if ($actualSignatureStatus -ne $ExpectedSignatureStatus) {
+    throw "Setup UI signature status mismatch: expected=$ExpectedSignatureStatus actual=$actualSignatureStatus"
+}
 
 if ($PreconfigJson) {
     if (-not (Test-Path -LiteralPath $PreconfigJson)) {
@@ -427,7 +486,9 @@ if ($BootstrapTrustPublicKeyPem) {
 }
 
 $versionFile = Join-Path (Resolve-Path (Join-Path $scriptDir "..\..")).Path "VERSION"
-if (Test-Path -LiteralPath $versionFile) {
+if ($PrebuiltPublishDir) {
+    if (([IO.File]::ReadAllText((Join-Path $publishDir 'VERSION'))).Trim() -cne $AppVersion) { throw 'Prebuilt Setup UI VERSION mismatch' }
+} elseif (Test-Path -LiteralPath $versionFile) {
     Copy-Item -LiteralPath $versionFile -Destination (Join-Path $publishDir "VERSION") -Force
 } else {
     [System.IO.File]::WriteAllText((Join-Path $publishDir "VERSION"), $AppVersion)
@@ -448,7 +509,19 @@ $manifest = @{
         arm64_emulation_supported = $false
         arm64_emulation_network_packet_capture = $false
         windows_firewall_isolation = $true
-        signature_status = if ($uiSigned -and $setupSigned) { "signed" } else { "unsigned" }
+        # v1 semantics: signed means every executable entry point in this
+        # outer package has a valid Authenticode signature; unsigned means none
+        # is signed. Mixed closures are rejected above and never serialized.
+        signature_status = $actualSignatureStatus
+        components = @{
+            velociraptor = @{
+                delivery = "platform_autofetch"
+                binary_arch = "amd64"
+                execution_mode = if ($targetArch -eq "arm64") { "windows_x64_emulation" } else { "native" }
+                optional = $true
+                network_packet_capture = $false
+            }
+        }
     }
     setup_exe = "FDSecuritySetup.exe"
     ui_exe = "FDSecuritySetupUI.exe"

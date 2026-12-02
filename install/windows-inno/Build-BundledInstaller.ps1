@@ -1,6 +1,6 @@
 ﻿#Requires -Version 5.1
 <#
-  Builds FDSecuritySetup-bundled.exe (full layout: staged exe/DLLs + preprocess TOML + scripts).
+  Builds FDSecuritySetup-bundled.exe (full layout: staged exe/DLLs + scripts).
   Run on Windows from the monorepo root OR from this directory.
 
   Default staging folder (relative to this .iss file): ..\..\..\edr-agent-win_2-2
@@ -190,6 +190,52 @@ function Build-AndStageForensicCollector {
     Write-Host "Staged forensic_collector.exe: arch=$Arch sha256=$sha path=$dest"
 }
 
+function Stage-AndAssertForensicCollectorFallback {
+    param(
+        [string] $BinDir,
+        [string] $ArchCheck,
+        [string] $TargetArch
+    )
+    $collectorDir = Join-Path $BinDir "collector"
+    New-Item -ItemType Directory -Force -Path $collectorDir | Out-Null
+    $builtinCandidates = @(
+        (Join-Path $BinDir "forensic_collector_builtin.exe")
+    )
+    $parentBuildDir = Split-Path -Parent $BinDir
+    if (-not [string]::IsNullOrWhiteSpace($parentBuildDir)) {
+        $builtinCandidates += Join-Path $parentBuildDir "forensic_collector_builtin.exe"
+    }
+    $builtinCandidates = @($builtinCandidates | Select-Object -Unique)
+    $builtinSource = $null
+    foreach ($candidate in $builtinCandidates) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            $builtinSource = $candidate
+            break
+        }
+    }
+    $builtinDest = Join-Path $collectorDir "forensic_collector_builtin.exe"
+    if (-not [string]::IsNullOrWhiteSpace($builtinSource)) {
+        Copy-Item -LiteralPath $builtinSource -Destination $builtinDest -Force
+    }
+    if (-not (Test-Path -LiteralPath $builtinDest -PathType Leaf)) {
+        $checkedLocations = $builtinCandidates -join ", "
+        throw "Required C forensic fallback is missing: $builtinDest. Build the forensic_collector CMake target before packaging. Checked CMake output locations: $checkedLocations"
+    }
+    & $ArchCheck -Path $builtinDest -Architecture $TargetArch
+
+    $adapter = Join-Path $collectorDir "forensic_collector.exe"
+    if (Test-Path -LiteralPath $adapter -PathType Leaf) {
+        $adapterSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $adapter).Hash.ToLowerInvariant()
+        $builtinSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $builtinDest).Hash.ToLowerInvariant()
+        if ($adapterSha -eq $builtinSha) {
+            throw "Forensic fallback must be an independent C binary; adapter and builtin SHA-256 are identical: $builtinSha"
+        }
+        Write-Host "Verified independent forensic collectors: adapter_sha256=$adapterSha builtin_sha256=$builtinSha"
+    } else {
+        Write-Host "Verified native C forensic fallback: path=$builtinDest (adapter delivered by platform autofetch)"
+    }
+}
+
 $workerExe = Join-Path $BinDir "FDSecurityInstallerWorker.exe"
 if (-not (Test-Path -LiteralPath $workerExe)) {
     $message = "FDSecurityInstallerWorker.exe not found in $BinDir. Release installers require the native worker; pass -AllowPowerShellFallback only for development/lab builds."
@@ -227,10 +273,13 @@ $capabilityWriter = Join-Path $agentRoot "scripts\write_windows_package_capabili
 if (-not (Test-Path -LiteralPath $capabilityWriter -PathType Leaf)) {
     throw "Missing package capability writer: $capabilityWriter"
 }
+$stagedVelociraptor = Join-Path $BinDir "collector\velociraptor.exe"
+$velociraptorDelivery = if (Test-Path -LiteralPath $stagedVelociraptor -PathType Leaf) { "bundled" } else { "platform_autofetch" }
 & $capabilityWriter `
     -OutputPath (Join-Path $BinDir "package-capabilities.json") `
     -TargetArch $TargetArch `
-    -SignatureStatus $SignatureStatus
+    -SignatureStatus $SignatureStatus `
+    -VelociraptorDelivery $velociraptorDelivery
 
 $collectorArchInput = if ($CollectorArch) { $CollectorArch } else { $TargetArch }
 $resolvedCollectorArch = Resolve-CollectorArch $collectorArchInput
@@ -238,19 +287,72 @@ if ($resolvedCollectorArch -ne $TargetArch) {
     throw "CollectorArch '$resolvedCollectorArch' must match TargetArch '$TargetArch'"
 }
 Build-AndStageForensicCollector -RepoRoot $repoRoot -BinDir $BinDir -Arch $resolvedCollectorArch -Skip:$SkipForensicCollectorBuild
+Stage-AndAssertForensicCollectorFallback -BinDir $BinDir -ArchCheck $archCheck -TargetArch $TargetArch
 
 $runtimePeFiles = @(Get-ChildItem -LiteralPath $BinDir -File -ErrorAction Stop | Where-Object {
     $_.Extension -ieq ".exe" -or $_.Extension -ieq ".dll"
 })
+$collectorDir = Join-Path $BinDir "collector"
+if (Test-Path -LiteralPath $collectorDir -PathType Container) {
+    $runtimePeFiles += @(Get-ChildItem -LiteralPath $collectorDir -File -ErrorAction Stop | Where-Object {
+        $_.Extension -ieq ".exe" -or $_.Extension -ieq ".dll"
+    })
+}
 if ($runtimePeFiles.Count -lt 1) { throw "No Runtime EXE/DLL files found for architecture validation: $BinDir" }
 foreach ($runtimePeFile in $runtimePeFiles) {
-    & $archCheck -Path $runtimePeFile.FullName -Architecture $TargetArch
+    $isEmulatedVelociraptor = $TargetArch -eq "arm64" -and
+        $runtimePeFile.FullName -ieq $stagedVelociraptor
+    if ($isEmulatedVelociraptor) {
+        # The only cross-architecture launch item in an ARM64 package. It is a
+        # user-mode child process and never extends to the Agent/service,
+        # updater, uninstaller, PMFE or any kernel driver.
+        & $archCheck -Path $runtimePeFile.FullName -Architecture "amd64"
+        Write-Host "Verified isolated Velociraptor emulation component: host=arm64 binary=amd64 mode=windows_x64_emulation"
+    } else {
+        & $archCheck -Path $runtimePeFile.FullName -Architecture $TargetArch
+    }
 }
 Write-Host "Verified Runtime PE closure: arch=$TargetArch files=$($runtimePeFiles.Count)"
 
-$pre = Join-Path $repoRoot "edr-backend\platform\config\agent_preprocess_rules_v1.toml"
-if (-not (Test-Path -LiteralPath $pre)) {
-    Write-Warning "Preprocess TOML missing: $pre — run edr-backend/platform/config/generate_agent_preprocess_rules.py first."
+# package-capabilities.v1 describes the executable launch closure, not whether
+# this particular build process happened to receive a signing secret. Bind the
+# declared value to every executable the installer can launch, including an
+# optional staged forensic collector.
+$signatureClosure = @(
+    $binExe,
+    (Join-Path $BinDir "uninstall.exe")
+)
+if (Test-Path -LiteralPath $workerExe -PathType Leaf) {
+    $signatureClosure += $workerExe
+}
+if (Test-Path -LiteralPath $collectorDir -PathType Container) {
+    $signatureClosure += @(Get-ChildItem -LiteralPath $collectorDir -Filter "*.exe" -File -ErrorAction Stop |
+        Where-Object { $_.Name -ine "velociraptor.exe" } |
+        ForEach-Object { $_.FullName })
+}
+foreach ($signaturePath in $signatureClosure) {
+    if (-not (Test-Path -LiteralPath $signaturePath -PathType Leaf)) {
+        throw "Signature closure is missing required executable: $signaturePath"
+    }
+    $signature = Get-AuthenticodeSignature -LiteralPath $signaturePath
+    if ($signature.Status -notin @("Valid", "NotSigned")) {
+        throw "Executable has an invalid Authenticode state: path=$signaturePath authenticode=$($signature.Status) $($signature.StatusMessage)"
+    }
+    $actualSignatureStatus = if ($signature.Status -eq "Valid") { "signed" } else { "unsigned" }
+    if ($actualSignatureStatus -ne $SignatureStatus) {
+        throw "Executable signature status mismatch: path=$signaturePath expected=$SignatureStatus actual=$actualSignatureStatus authenticode=$($signature.Status)"
+    }
+}
+Write-Host "Verified executable signature closure: status=$SignatureStatus files=$($signatureClosure.Count)"
+if (Test-Path -LiteralPath $stagedVelociraptor -PathType Leaf) {
+    # Velociraptor is an independently versioned upstream component pinned by
+    # SHA-256. Its Authenticode state is observed, but does not change the
+    # first-party Agent launch-closure signature_status.
+    $velociraptorSignature = Get-AuthenticodeSignature -LiteralPath $stagedVelociraptor
+    if ($velociraptorSignature.Status -notin @("Valid", "NotSigned")) {
+        throw "Velociraptor has an invalid Authenticode state: $($velociraptorSignature.Status) $($velociraptorSignature.StatusMessage)"
+    }
+    Write-Host "Verified upstream Velociraptor signature state: authenticode=$($velociraptorSignature.Status)"
 }
 
 if (-not (Test-Path -LiteralPath $Inno)) {

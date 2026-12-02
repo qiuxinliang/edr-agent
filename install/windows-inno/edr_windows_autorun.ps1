@@ -121,8 +121,7 @@ function Repair-UninstallerAcls {
   $entries = @(
     @{ Name = "unins000.exe"; Grant = "*S-1-5-32-545:RX" },
     @{ Name = "unins000.dat"; Grant = "*S-1-5-32-545:R" },
-    @{ Name = "uninstall.exe"; Grant = "*S-1-5-32-545:RX" },
-    @{ Name = "uninstall.ps1"; Grant = "*S-1-5-32-545:R" }
+    @{ Name = "uninstall.exe"; Grant = "*S-1-5-32-545:RX" }
   )
   foreach ($entry in $entries) {
     $path = Join-Path $Dir $entry.Name
@@ -138,11 +137,20 @@ function Repair-UninstallerAcls {
 function Repair-RuntimeFileAcls {
   param([string]$Path)
   if (-not (Test-Path -LiteralPath $Path)) { return }
-  foreach ($item in @(Get-ChildItem -LiteralPath $Path -File -Force -Recurse -ErrorAction SilentlyContinue)) {
-    try { & takeown.exe /F $item.FullName /A 2>$null | Out-Null } catch {}
-    & icacls.exe $item.FullName /inheritance:r /grant:r "*S-1-5-18:F" /grant:r "*S-1-5-32-544:F" /C /Q | Out-Null
+  # Establish the private parent before resetting descendants. Incremental
+  # grants leave explicit legacy Users, Authenticated Users or logon ACEs.
+  # One native tree operation preserves bounded process count and gives
+  # existing and future files the same SYSTEM/Administrators-only policy.
+  $acl = [Security.AccessControl.DirectorySecurity]::new()
+  $acl.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)',
+    [Security.AccessControl.AccessControlSections]::Access)
+  Set-Acl -LiteralPath $Path -AclObject $acl -ErrorAction Stop
+  $hasChildren = $false
+  foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($Path)) { $hasChildren = $true; break }
+  if ($hasChildren) {
+    & icacls.exe (Join-Path $Path '*') /reset /T /L /C /Q | Out-Null
     if ($LASTEXITCODE -ne 0) {
-      throw "file ACL repair failed with exit code $LASTEXITCODE path=$($item.FullName)"
+      throw "file ACL repair failed with exit code $LASTEXITCODE path=$Path"
     }
   }
 }
@@ -169,21 +177,16 @@ function Repair-SensitiveRuntimeAcls {
   param([string]$Dir)
   if (-not (Test-Path -LiteralPath $Dir)) { return }
 
-  foreach ($sub in @("certs", "queue", "evidence", "state", "logs", "diagnostics", "upload_outbox")) {
+  foreach ($sub in @("certs", "queue", "evidence", "state", "logs", "diagnostics", "upload_outbox", "forensic")) {
     $path = Join-Path $Dir $sub
     try {
       if (-not (Test-Path -LiteralPath $path)) {
         New-Item -ItemType Directory -Path $path -Force | Out-Null
       }
       try { & takeown.exe /F $path /A /R /D Y 2>$null | Out-Null } catch {}
-      & icacls.exe $path /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" /grant:r "*S-1-5-32-544:(OI)(CI)F" /T /C /Q | Out-Null
-      $aclExit = $LASTEXITCODE
-      if ($sub -eq "queue" -and $aclExit -ne 0) {
-        throw "queue ACL repair failed with exit code $aclExit"
-      }
       Repair-RuntimeFileAcls -Path $path
     } catch {
-      if ($sub -eq "queue") { throw }
+      throw
     }
   }
 
@@ -199,7 +202,9 @@ function Repair-SensitiveRuntimeAcls {
 
   foreach ($pattern in @("*.exe", "*.dll", "*.ps1", "*.json", "*.enc", "*.example", "*.txt", "edr_config\*")) {
     try {
-      Get-ChildItem -Path (Join-Path $Dir $pattern) -Force -Recurse -ErrorAction SilentlyContinue |
+      # Runtime files at the install root (and edr_config's immediate files)
+      # may be public-readable. Never traverse evidence/outbox JSON or logs.
+      Get-ChildItem -Path (Join-Path $Dir $pattern) -File -Force -ErrorAction SilentlyContinue |
         ForEach-Object {
           try { & icacls.exe $_.FullName /grant:r "*S-1-5-18:F" /grant:r "*S-1-5-32-544:F" /grant:r "*S-1-5-32-545:RX" /C /Q | Out-Null } catch {}
           try { Unblock-File -LiteralPath $_.FullName -ErrorAction SilentlyContinue } catch {}
@@ -365,8 +370,12 @@ namespace FDSecurity {
   if (-not (Test-Path -LiteralPath `$exe)) { Write-FDTaskLog "missing_exe"; exit 2 }
   if (-not (Test-Path -LiteralPath `$cfg)) { Write-FDTaskLog "missing_config"; exit 3 }
   try { Unblock-File -LiteralPath `$exe -ErrorAction SilentlyContinue } catch {}
-  try { Remove-Item -LiteralPath `$stdoutPath -Force -ErrorAction SilentlyContinue } catch {}
-  try { Remove-Item -LiteralPath `$stderrPath -Force -ErrorAction SilentlyContinue } catch {}
+  foreach (`$startupLog in @(`$stdoutPath, `$stderrPath)) {
+    if (Test-Path -LiteralPath `$startupLog) {
+      try { Move-Item -LiteralPath `$startupLog -Destination (`$startupLog + ".previous") -Force -ErrorAction Stop }
+      catch { Write-FDTaskLog "startup_log_preserve_failed"; exit 5 }
+    }
+  }
   foreach (`$envName in @(
       "EDR_FORENSIC_COLLECTOR",
       "EDR_FORENSIC_COLLECTOR_BIN",
@@ -382,13 +391,21 @@ namespace FDSecurity {
       [Environment]::SetEnvironmentVariable(`$envName, `$machineValue, "Process")
     }
   }
+  # Optional local observation only; clear stale inherited values when the
+  # administrator removes the machine-scoped, bounded validation session.
+  foreach (`$traceEnv in @("EDR_VALIDATION_TRACE_PATH", "EDR_VALIDATION_TRACE_IMAGE", "EDR_VALIDATION_TRACE_PURPOSE")) {
+    [Environment]::SetEnvironmentVariable(`$traceEnv,
+      [Environment]::GetEnvironmentVariable(`$traceEnv, "Machine"), "Process")
+  }
   `$agentArgs = "--config " + (Quote-FDNativeArg `$cfg)
   Write-FDTaskLog ("args=`$agentArgs")
   `$p = Start-Process -FilePath `$exe -ArgumentList `$agentArgs -WorkingDirectory `$wd -WindowStyle Hidden -RedirectStandardOutput `$stdoutPath -RedirectStandardError `$stderrPath -PassThru -ErrorAction Stop
+  # Retain the original process handle before it exits. Reopening by PID after
+  # exit can lose ExitCode; casting that null value to int incorrectly reports 0.
+  `$null = `$p.Handle
   Write-FDTaskLog ("started_pid=" + `$p.Id + " inherited_kill_on_close_job=1")
   Start-Sleep -Seconds 4
-  `$alive = Get-Process -Id `$p.Id -ErrorAction SilentlyContinue
-  if (-not `$alive) {
+  if (`$p.HasExited) {
     try { `$p.Refresh(); Write-FDTaskLog ("process_exited_early exit_code=" + `$p.ExitCode) } catch { Write-FDTaskLog "process_exited_early" }
     try { if (Test-Path -LiteralPath `$stderrPath) { Get-Content -LiteralPath `$stderrPath -Tail 40 -ErrorAction SilentlyContinue | ForEach-Object { Write-FDTaskLog ("stderr " + `$_) } } } catch {}
     try { if (Test-Path -LiteralPath `$stdoutPath) { Get-Content -LiteralPath `$stdoutPath -Tail 40 -ErrorAction SilentlyContinue | ForEach-Object { Write-FDTaskLog ("stdout " + `$_) } } } catch {}
@@ -398,6 +415,7 @@ namespace FDSecurity {
   try {
     `$p.WaitForExit()
     `$p.Refresh()
+    if (`$null -eq `$p.ExitCode) { throw 'Agent exit code is unavailable' }
     `$exitCode = [int]`$p.ExitCode
     Write-FDTaskLog ("process_exit exit_code=" + `$exitCode)
     try { if (Test-Path -LiteralPath `$stderrPath) { Get-Content -LiteralPath `$stderrPath -Tail 40 -ErrorAction SilentlyContinue | ForEach-Object { Write-FDTaskLog ("stderr " + `$_) } } } catch {}
@@ -460,7 +478,16 @@ if (-not (Test-Path -LiteralPath $cfg)) {
   Write-Error "Missing $cfg (enroll or copy agent.toml.example before autorun install)"
 }
 
-Remove-ScheduledTaskIfPresent
+# Keep the existing definition until replacement registration succeeds. The
+# updater also snapshots it before invoking the installer for later rollback.
+foreach ($name in @($TaskName, $LegacyTaskName)) {
+  Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+}
+$installWatch = [Diagnostics.Stopwatch]::StartNew()
+function Write-AutorunStage([string]$Stage) {
+  Write-Host ("autorun_stage={0} elapsed_ms={1}" -f $Stage, $installWatch.ElapsedMilliseconds)
+}
+Write-AutorunStage 'stop_process'
 Stop-AgentProcess
 Remove-StaleQueueLock -Dir $instDir
 
@@ -468,12 +495,15 @@ if ($HardenAcl) {
   Set-InstallDirAclHarden -Dir $instDir
   Set-AgentTomlAcl -Path $cfg
 }
+Write-AutorunStage 'dependency_acl'
 Repair-RuntimeDependencyAcls -Dir $instDir
+Write-AutorunStage 'sensitive_acl'
 Repair-SensitiveRuntimeAcls -Dir $instDir
 Set-AgentTomlAcl -Path $cfg
 
 # Keep autorun forensic collector settings aligned with the Windows service installer.
 # Derive adapter and Velociraptor manifest URLs from rest_base_url.
+Write-AutorunStage 'environment'
 try {
   [Environment]::SetEnvironmentVariable("EDR_FORENSIC_COLLECTOR", "1", "Machine")
   [Environment]::SetEnvironmentVariable("EDR_FORENSIC_COLLECTOR_BIN", (Join-Path $instDir "collector\forensic_collector.exe"), "Machine")
@@ -493,6 +523,7 @@ try {
 }
 Repair-ExecutableAcl -Path $exe
 
+Write-AutorunStage 'launcher'
 $launcher = Write-TaskLauncher -Exe $exe -Config $cfg -Dir $instDir
 $psExe = Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\powershell.exe"
 if (-not (Test-Path -LiteralPath $psExe)) {
@@ -506,9 +537,12 @@ $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnB
   -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) `
   -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
 
+Write-AutorunStage 'register_task'
 Register-ScheduledTask -TaskName $TaskName -Action $sta -Trigger $trg -Principal $prc -Settings $set -Force | Out-Null
+Unregister-ScheduledTask -TaskName $LegacyTaskName -Confirm:$false -ErrorAction SilentlyContinue
 if (-not $NoStart) {
   Start-ScheduledTask -TaskName $TaskName
 }
 
+Write-AutorunStage 'complete'
 exit 0

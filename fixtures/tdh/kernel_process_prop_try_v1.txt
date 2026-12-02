@@ -1,13 +1,24 @@
-# A2.3：与 etw_tdh_win.c 中 kernel-process Provider 的 proc_try[] 属性名顺序一致（L"..." 名，一行一个，含 # 注释可）
-# 改序会影响「先试高频名」的 TDH 命中统计；调序请同步更新本文件并提 MR 说明。
-CommandLine
-Commandline
+# Kernel-process optional text aliases; identity moved to proc_identity_try in d7b6e300.
+# Image aliases precede command aliases; preserve parent command and CWD fallbacks.
+# All ten PID aliases remain frozen in kernel_process_identity_try_v1.txt.
+# Intentional collector changes must update this fixture after review.
 ImageFileName
 ImageName
 Filename
-ParentProcessId
-ParentProcessID
+ProcessName
+NewProcessName
+ApplicationName
+CommandLine
+Commandline
+ProcessCommandLine
+Command
+ParentProcessName
+ParentImageName
 ParentImage
-ParentFileName
-ProcessId
-ProcessID
+ParentProcessPath
+CreatorProcessName
+ParentCommandLine
+ParentProcessCommandLine
+CreatorCommandLine
+CurrentDirectory
+WorkingDirectory

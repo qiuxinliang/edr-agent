@@ -27,6 +27,10 @@
 size_t edr_tdh_build_slot_payload(PEVENT_RECORD rec, const char *prov_tag,
                                   uint8_t *out, size_t out_cap);
 
+/* Internal collector variant: SetValue-only strict text and observation. */
+size_t edr_tdh_build_slot_payload_observed(PEVENT_RECORD rec, const char *prov_tag,
+    uint8_t *out, size_t out_cap, EdrEventType type, uint8_t *observation);
+
 /**
  * P1 规则驱动采集：只提取 ETW 热路径第一道过滤需要的最小字段。
  * 通过兴趣集后才调用 `edr_tdh_build_slot_payload` 构造完整 BehaviorRecord 载荷。
@@ -34,6 +38,30 @@ size_t edr_tdh_build_slot_payload(PEVENT_RECORD rec, const char *prov_tag,
 int edr_tdh_build_sensor_interest_event(PEVENT_RECORD rec, EdrEventType type,
                                         const char *prov_tag,
                                         EdrSensorInterestEvent *out_event);
+
+/* A Kernel-Process Stop target declaration, not a native StartKey proof.
+ * The PTC owner may apply it only to an unambiguous native Start generation.
+ * ExitTime is the provider's FILETIME, never the notification/header time. */
+typedef struct {
+  uint32_t pid;
+  uint64_t creation_filetime_100ns;
+  uint64_t exit_time_ns;
+} EdrKernelProcessStop;
+int edr_tdh_kernel_process_stop(PEVENT_RECORD rec, EdrKernelProcessStop *out,
+                                 const char **reason);
+
+/* Kernel-File Read/Write do not carry a filename. These typed helpers expose
+ * only the documented FileKey / FileObject / FileName schema used by the
+ * bounded event-time binding caches; callers must first verify the
+ * event descriptor (Id/Task/Opcode/keywords). */
+int edr_tdh_kernel_file_extract_file_key(PEVENT_RECORD rec, uint64_t *out_file_key);
+int edr_tdh_kernel_file_extract_name_binding(PEVENT_RECORD rec, uint64_t *out_file_key,
+                                             char *path_out, size_t path_cap);
+int edr_tdh_kernel_file_extract_file_object(PEVENT_RECORD rec, uint64_t *out_file_object);
+int edr_tdh_kernel_file_extract_mutation_path(PEVENT_RECORD rec,
+                                              char *path_out, size_t path_cap);
+int edr_tdh_kernel_file_extract_create_binding(PEVENT_RECORD rec, uint64_t *out_file_object,
+                                               char *path_out, size_t path_cap);
 
 /**
  * 从网络/DNS 类 ETW 记录提取远端 IP、DNS 查询名（UTF-8），供 `AVEBehaviorEvent.target_*` 与 IOC 匹配。

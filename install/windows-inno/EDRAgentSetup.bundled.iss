@@ -1,6 +1,6 @@
 ; FDSecurity — 完整/本地暂存版安装脚本（Inno 6, x64）
 ; 与 EDRAgentSetup.iss 行为一致（注册/开机任务等），但主程序与 DLL 来自**单独目录**（如 CI/本机
-; 输出目录 monorepo\edr-agent-win_2-2），并打齐：agent_preprocess 规则、脚本、data 说明。
+; 输出目录 monorepo\edr-agent-win_2-2），并打齐：脚本、data 说明。
 ;
 ; 默认 EDR_BIN_DIR=..\..\..\edr-agent-win_2-2（相对本 .iss 所在位置，即 monorepo 根下常见暂存名）
 ;
@@ -25,9 +25,6 @@
 #ifndef EDR_AGENT_TOML_EXAMPLE
   #define EDR_AGENT_TOML_EXAMPLE "..\..\agent.toml.example"
 #endif
-#ifndef EDR_AGENT_PREPROCESS_TOML
-  #define EDR_AGENT_PREPROCESS_TOML "..\..\..\edr-backend\platform\config\agent_preprocess_rules_v1.toml"
-#endif
 #ifndef EDR_VERSION_FILE
   #define EDR_VERSION_FILE EDR_BIN_DIR + "\VERSION"
 #endif
@@ -47,6 +44,8 @@
 #ifndef MyAppVersion
   #define MyAppVersion "1.0.0"
 #endif
+
+#include "EvidenceSpaceMeasure.iss"
 
 [Setup]
 AppId={{A73C1E7F-8D94-4A2C-BF5D-1E2F3A4B5C6D}}
@@ -70,13 +69,12 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "enrollinsecure"; Description: "Skip TLS certificate verification during enrollment (self-signed / lab only)"; GroupDescription: "Enrollment:"; Flags: unchecked
-Name: "windowsautorun"; Description: "Run at startup (scheduled task as SYSTEM, survives reboot)"; GroupDescription: "Runtime:"; Flags: checkedonce
-Name: "windowsservice"; Description: "Run as native Windows service (advanced)"; GroupDescription: "Runtime:"; Flags: unchecked
-Name: "hardeninstalldir"; Description: "Harden install folder ACL (SYSTEM/Admin full, Users read+execute; use Add/Remove Programs to uninstall)"; GroupDescription: "Runtime:"; Flags: unchecked
-Name: "keepofflinequeue"; Description: "Keep existing offline event queue during upgrade"; GroupDescription: "Upgrade cleanup:"; Flags: unchecked
-Name: "keepevidencecache"; Description: "Keep existing local evidence cache during upgrade"; GroupDescription: "Upgrade cleanup:"; Flags: unchecked
-Name: "stricthealthcheck"; Description: "Fail setup if bootstrap health check fails"; GroupDescription: "Validation:"; Flags: unchecked
+; The commercial path has one safe runtime default. Scheduled-task mode remains
+; selectable only for legacy compatibility while old endpoints are migrated.
+; ACL hardening, strict health validation, and upgrade data preservation are
+; invariants implemented below, not operator choices.
+Name: "windowsservice"; Description: "Run as the FDSecurity Windows service (recommended)"; GroupDescription: "Runtime:"; Flags: exclusive checkedonce
+Name: "windowsautorun"; Description: "Legacy scheduled-task compatibility"; GroupDescription: "Runtime:"; Flags: exclusive unchecked
 
 [InstallDelete]
 ; A verified full-package upgrade owns the root app-local DLL closure. Remove
@@ -85,50 +83,51 @@ Name: "stricthealthcheck"; Description: "Fail setup if bootstrap health check fa
 Type: files; Name: "{app}\*.dll"; Check: ShouldReconcileRuntimeDlls
 
 [Files]
-Source: "{#EDR_BIN_DIR}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#EdrSizedSource(EDR_BIN_DIR + "\" + MyAppExeName)}"; DestDir: "{app}"; Flags: ignoreversion
 #ifdef EDR_ALLOW_POWERSHELL_FALLBACK
-Source: "{#EDR_BIN_DIR}\FDSecurityInstallerWorker.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#EdrSizedSource(EDR_BIN_DIR + "\FDSecurityInstallerWorker.exe")}"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 #else
-Source: "{#EDR_BIN_DIR}\FDSecurityInstallerWorker.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#EdrSizedSource(EDR_BIN_DIR + "\FDSecurityInstallerWorker.exe")}"; DestDir: "{app}"; Flags: ignoreversion
 #endif
-Source: "{#EDR_BIN_DIR}\uninstall.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#EDR_BIN_DIR}\uninstall.ps1"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#EDR_BIN_DIR}\native-package-integrity.json"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#EDR_BIN_DIR}\*.dll"; DestDir: "{app}"; Excludes: "WinDivert.dll,*.pdb,*.ilk,*.exp,*.lib,*.xml"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#EdrSizedSource(EDR_BIN_DIR + "\uninstall.exe")}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#EdrSizedSource(EDR_BIN_DIR + "\native-package-integrity.json")}"; DestDir: "{app}"; Flags: ignoreversion
+#define EdrBeforeDllBytes EdrExpandedBytes
+Source: "{#EdrSizedSource(EDR_BIN_DIR + "\*.dll", False, "WinDivert.dll")}"; DestDir: "{app}"; Excludes: "WinDivert.dll,*.pdb,*.ilk,*.exp,*.lib,*.xml"; Flags: ignoreversion skipifsourcedoesntexist
 #ifndef EDR_TARGET_ARM64
-Source: "{#EDR_WINDIVERT_RUNTIME_DIR}\WinDivert.dll"; DestDir: "{app}"; Flags: ignoreversion; Check: not IsArm64
-Source: "{#EDR_WINDIVERT_RUNTIME_DIR}\WinDivert64.sys"; DestDir: "{app}"; Flags: ignoreversion; Check: not IsArm64
+Source: "{#EdrSizedSource(EDR_WINDIVERT_RUNTIME_DIR + "\WinDivert.dll")}"; DestDir: "{app}"; Flags: ignoreversion; Check: not IsArm64
+Source: "{#EdrSizedSource(EDR_WINDIVERT_RUNTIME_DIR + "\WinDivert64.sys")}"; DestDir: "{app}"; Flags: ignoreversion; Check: not IsArm64
 #endif
-Source: "{#EDR_WINDIVERT_LICENSE}"; DestDir: "{app}\licenses"; DestName: "WinDivert-LICENSE.txt"; Flags: ignoreversion
-Source: "{#EDR_WINDIVERT_SOURCE}"; DestDir: "{app}\licenses"; DestName: "WinDivert-SOURCE.json"; Flags: ignoreversion
-Source: "{#EDR_VERSION_FILE}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#EDR_BIN_DIR}\ARCH"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#EDR_BIN_DIR}\package-capabilities.json"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#EDR_AGENT_PREPROCESS_TOML}"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "{#EDR_AGENT_TOML_EXAMPLE}"; DestDir: "{app}"; DestName: "agent.toml.example"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "..\..\config\agent_windows_production.example.toml"; DestDir: "{app}\config"; Flags: ignoreversion
-Source: "..\..\config\p0_rule_bundle_ir_v1.json.enc"; DestDir: "{app}\edr_config"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "..\..\config\sensor_interest_manifest.json"; DestDir: "{app}\edr_config"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "..\..\rules\forensic\*"; DestDir: "{app}\rules\forensic"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "..\..\src\shellcode_detector\rules\*"; DestDir: "{app}\rules\shellcode"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
-Source: "..\..\src\webshell_detector\rules\*"; DestDir: "{app}\rules\webshell"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
-Source: "..\..\scripts\edr_agent_install.ps1"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\scripts\edr_agent_preflight.ps1"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\scripts\edr_agent_inplace_update.ps1"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\scripts\edr_agent_postinstall_verify.ps1"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\scripts\windows_service_install.ps1"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\scripts\windows_isolate_host.ps1"; DestDir: "{app}"; Flags: ignoreversion
-Source: "edr_install_wizard_enroll.ps1"; DestDir: "{app}"; Flags: ignoreversion
-Source: "edr_windows_autorun.ps1"; DestDir: "{app}"; Flags: ignoreversion
-Source: "bundle_extra\README_OPTIONAL_DBS.txt"; DestDir: "{app}\data"; DestName: "README_OPTIONAL_DBS.txt"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "bundle_extra\BUNDLE_README.txt"; DestDir: "{app}"; DestName: "BUNDLE_README.txt"; Flags: ignoreversion skipifsourcedoesntexist
+#expr EdrPreflightDllBytes = EdrExpandedBytes - EdrBeforeDllBytes
+Source: "{#EdrSizedSource(EDR_WINDIVERT_LICENSE)}"; DestDir: "{app}\licenses"; DestName: "WinDivert-LICENSE.txt"; Flags: ignoreversion
+Source: "{#EdrSizedSource(EDR_WINDIVERT_SOURCE)}"; DestDir: "{app}\licenses"; DestName: "WinDivert-SOURCE.json"; Flags: ignoreversion
+Source: "{#EdrSizedSource(EDR_VERSION_FILE)}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#EdrSizedSource(EDR_BIN_DIR + "\ARCH")}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#EdrSizedSource(EDR_BIN_DIR + "\package-capabilities.json")}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#EdrSizedSource(EDR_AGENT_TOML_EXAMPLE)}"; DestDir: "{app}"; DestName: "agent.toml.example"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#EdrSizedSource("..\..\config\agent_windows_production.example.toml")}"; DestDir: "{app}\config"; Flags: ignoreversion
+Source: "{#EdrSizedSource("..\..\rules\forensic\*", True)}"; DestDir: "{app}\rules\forensic"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#EdrSizedSource("..\..\src\shellcode_detector\rules\*", True)}"; DestDir: "{app}\rules\shellcode"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+Source: "{#EdrSizedSource("..\..\src\webshell_detector\rules\*", True)}"; DestDir: "{app}\rules\webshell"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+Source: "{#EdrSizedSource("..\..\scripts\edr_agent_install.ps1")}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#EdrSizedSource("..\..\scripts\edr_agent_preflight.ps1")}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#EdrSizedSource("..\..\scripts\edr_agent_inplace_update.ps1")}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#EdrSizedSource("..\..\scripts\edr_agent_postinstall_verify.ps1")}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#EdrSizedSource("..\..\scripts\windows_service_install.ps1")}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#EdrSizedSource("..\..\scripts\windows_isolate_host.ps1")}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#EdrSizedSource("edr_install_wizard_enroll.ps1")}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#EdrSizedSource("edr_windows_autorun.ps1")}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#EdrSizedSource("bundle_extra\README_OPTIONAL_DBS.txt")}"; DestDir: "{app}\data"; DestName: "README_OPTIONAL_DBS.txt"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#EdrSizedSource("bundle_extra\BUNDLE_README.txt")}"; DestDir: "{app}"; DestName: "BUNDLE_README.txt"; Flags: ignoreversion skipifsourcedoesntexist
 ; 取证采集器白名单: standard 包只允许小型 adapter/builtin 与许可说明进入安装包。
-; velociraptor.exe 体积大，必须由 offline/full 构建显式写入 staging 后用独立 Inno 定义追加，standard 包不递归打包 collector\*。
-; 缺失不致命(skipifsourcedoesntexist):无 collector 时 agent 自动回退 in-process 取证。
-Source: "{#EDR_BIN_DIR}\collector\forensic_collector.exe"; DestDir: "{app}\collector"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "{#EDR_BIN_DIR}\collector\forensic_collector_builtin.exe"; DestDir: "{app}\collector"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "{#EDR_BIN_DIR}\collector\*.LICENSE.txt"; DestDir: "{app}\collector"; Flags: ignoreversion skipifsourcedoesntexist
-Source: "{#EDR_BIN_DIR}\collector\*.SOURCE.txt"; DestDir: "{app}\collector"; Flags: ignoreversion skipifsourcedoesntexist
+; velociraptor.exe 体积大，standard 包默认不写入 staging，由平台按需下发。
+; offline/full 构建可显式写入 collector\velociraptor.exe；ARM64 包中该单一文件
+; 为 AMD64 用户态子进程，由 Windows x64 仿真执行，不允许携带驱动。
+; C baseline 是独立恢复边界，Build-BundledInstaller.ps1 已验证存在、架构匹配且不与 adapter 同体。
+Source: "{#EdrSizedSource(EDR_BIN_DIR + "\collector\forensic_collector.exe")}"; DestDir: "{app}\collector"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#EdrSizedSource(EDR_BIN_DIR + "\collector\forensic_collector_builtin.exe")}"; DestDir: "{app}\collector"; Flags: ignoreversion
+Source: "{#EdrSizedSource(EDR_BIN_DIR + "\collector\velociraptor.exe")}"; DestDir: "{app}\collector"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#EdrSizedSource(EDR_BIN_DIR + "\collector\*.LICENSE.txt")}"; DestDir: "{app}\collector"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "{#EdrSizedSource(EDR_BIN_DIR + "\collector\*.SOURCE.txt")}"; DestDir: "{app}\collector"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Parameters: "--config ""{app}\agent.toml"""
@@ -141,6 +140,8 @@ Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile
 
 [UninstallDelete]
 Type: files; Name: "{app}\*.pid"
+; Embedded updater versions are materialized by the Agent, outside [Files].
+Type: files; Name: "{app}\edr_agent_inplace_update-*.ps1"
 Type: files; Name: "{app}\FDSensorTaskLaunch.ps1"
 Type: files; Name: "{app}\edr_queue.db*"
 Type: files; Name: "{app}\local_evidence_cache.db*"
@@ -153,13 +154,35 @@ Type: filesandordirs; Name: "{app}\evidence"
 Type: filesandordirs; Name: "{app}\state"
 Type: filesandordirs; Name: "{app}\logs"
 Type: filesandordirs; Name: "{app}\forensic"
+; The native installer worker creates collector unconditionally, even when a
+; standard package contains no optional collector binary.  In that case Inno
+; never records the empty directory as an installed [Files] destination, so it
+; must be removed explicitly or the app root remains with ERROR_DIR_NOT_EMPTY.
+Type: filesandordirs; Name: "{app}\collector"
 Type: filesandordirs; Name: "{app}\isolation"
 Type: filesandordirs; Name: "{app}\diagnostics"
 Type: filesandordirs; Name: "{app}\upload_outbox"
+; Static package content can be owned by an earlier Setup generation after an
+; in-place repair/upgrade/rollback sequence. The active uninstaller may remove
+; every recorded file while leaving those now-empty directories behind, so
+; make their final cleanup explicit. Runtime identity, queue, and evidence are
+; handled separately above and are not part of this list.
+Type: filesandordirs; Name: "{app}\config"
+Type: filesandordirs; Name: "{app}\data"
+Type: filesandordirs; Name: "{app}\edr_config"
+Type: filesandordirs; Name: "{app}\licenses"
+Type: filesandordirs; Name: "{app}\rules"
 Type: filesandordirs; Name: "{commonappdata}\FDSecurity\setup-ui"
 Type: dirifempty; Name: "{commonappdata}\FDSecurity"
 Type: filesandordirs; Name: "{localappdata}\FDSecurity\setup-ui"
 Type: dirifempty; Name: "{localappdata}\FDSecurity"
+; Baseline repair deliberately installs over a pre-existing protected app
+; root whose original Inno lifecycle files are missing. Inno therefore does
+; not consider that outer directory one it created, even after every owned
+; file and explicit subdirectory is removed. Remove only the empty root as the
+; final step; never use filesandordirs here because unknown residue must remain
+; visible and keep uninstall fail-closed.
+Type: dirifempty; Name: "{app}"
 
 [Code]
 var
@@ -176,13 +199,20 @@ var
   EdrCmdKeepOfflineQueue: Boolean;
   EdrCmdKeepEvidenceCache: Boolean;
   EdrCmdUpgradeExisting: Boolean;
+  EdrCmdRepairBaseline: Boolean;
+  EdrCmdRepairBackupDir: string;
   EdrInstallFailed: Boolean;
   EdrFailureReason: string;
   EdrDiagnosticsDir: string;
+  EdrInstallationRunId: string;
+  EdrPolicyVerifyOk: Boolean;
+  EdrPresenceVerifyOk: Boolean;
   EdrDiagnosticsBundle: string;
   EdrStageLog: string;
   EdrCurrentStage: string;
   EdrHadExistingInstallation: Boolean;
+
+#include "EvidenceSpaceGuard.iss"
 
 function EdrCmdLineParamValue(const Flag: string): string;
 var
@@ -250,12 +280,12 @@ end;
 
 function ShouldKeepOfflineQueue: Boolean;
 begin
-  Result := EdrCmdUpgradeExisting or EdrCmdKeepOfflineQueue or WizardIsTaskSelected('keepofflinequeue');
+  Result := EdrHadExistingInstallation or EdrCmdUpgradeExisting or EdrCmdRepairBaseline or EdrCmdKeepOfflineQueue;
 end;
 
 function ShouldKeepEvidenceCache: Boolean;
 begin
-  Result := EdrCmdUpgradeExisting or EdrCmdKeepEvidenceCache or WizardIsTaskSelected('keepevidencecache');
+  Result := EdrHadExistingInstallation or EdrCmdUpgradeExisting or EdrCmdRepairBaseline or EdrCmdKeepEvidenceCache;
 end;
 
 procedure EdrLoadCmdlineEnroll;
@@ -276,6 +306,8 @@ begin
   EdrCmdKeepOfflineQueue := EdrParseTruthyParam('/EDR_KEEP_OFFLINE_QUEUE', '/KEEPQ');
   EdrCmdKeepEvidenceCache := EdrParseTruthyParam('/EDR_KEEP_EVIDENCE_CACHE', '/KEEPE');
   EdrCmdUpgradeExisting := EdrParseTruthyParam('/EDR_UPGRADE_EXISTING', '/UPGRADEEXISTING');
+  EdrCmdRepairBaseline := EdrParseTruthyParam('/EDR_REPAIR_BASELINE', '/REPAIRBASELINE');
+  EdrCmdRepairBackupDir := Trim(EdrCmdLineParamValue('/EDR_REPAIR_BACKUP_DIR'));
 end;
 
 function EdrHasCmdlineEnroll: Boolean;
@@ -285,7 +317,7 @@ end;
 
 function ShouldReconcileRuntimeDlls: Boolean;
 begin
-  Result := EdrCmdUpgradeExisting;
+  Result := EdrCmdUpgradeExisting or EdrCmdRepairBaseline;
 end;
 
 function InitializeSetup(): Boolean;
@@ -306,12 +338,26 @@ begin
   EdrCmdKeepOfflineQueue := False;
   EdrCmdKeepEvidenceCache := False;
   EdrCmdUpgradeExisting := False;
+  EdrCmdRepairBaseline := False;
+  EdrCmdRepairBackupDir := '';
   EdrLoadCmdlineEnroll;
-  if EdrCmdUpgradeExisting then
+  if EdrCmdUpgradeExisting and EdrCmdRepairBaseline then
+  begin
+    MsgBox('EDR: choose either existing-install upgrade or baseline repair, not both.', mbError, MB_OK);
+    Result := False;
+    Exit;
+  end;
+  if EdrCmdRepairBaseline and (EdrCmdRepairBackupDir = '') then
+  begin
+    MsgBox('EDR: baseline repair requires /EDR_REPAIR_BACKUP_DIR with the immutable updater backup.', mbError, MB_OK);
+    Result := False;
+    Exit;
+  end;
+  if EdrCmdUpgradeExisting or EdrCmdRepairBaseline then
   begin
     if EdrHasCmdlineEnroll then
     begin
-      MsgBox('EDR: existing-install upgrade preserves endpoint identity and must not include enrollment parameters.', mbError, MB_OK);
+      MsgBox('EDR: existing-install upgrade or repair preserves endpoint identity and must not include enrollment parameters.', mbError, MB_OK);
       Result := False;
       Exit;
     end;
@@ -410,8 +456,10 @@ begin
   end;
   if (U = '') or (T = '') then
     Exit;
-  Insecure := EdrCmdInsecureTls or WizardIsTaskSelected('enrollinsecure');
-  StrictHealth := WizardIsTaskSelected('stricthealthcheck');
+  // Lab builds may still opt into insecure enrollment explicitly on the command
+  // line. The commercial wizard never exposes it as an install task.
+  Insecure := EdrCmdInsecureTls;
+  StrictHealth := True;
 
   Json := Chr(123)
     + Chr(34) + 'api_base' + Chr(34) + ':' + JsonEscape(U) + ','
@@ -443,6 +491,29 @@ begin
   // proves this is a completed GUI installation; a leftover directory without
   // unins000.exe is an incomplete install and remains eligible for cleanup.
   EdrHadExistingInstallation := FileExists(AppDir + '\unins000.exe');
+  if EdrCmdRepairBaseline then
+  begin
+    if EdrHadExistingInstallation or FileExists(AppDir + '\unins000.dat') then
+    begin
+      Result := 'EDR: baseline repair only accepts an installation with both Inno uninstaller files absent.';
+      Exit;
+    end;
+    if not FileExists(AppDir + '\agent.toml') or not FileExists(AppDir + '\FDSensor.exe') then
+    begin
+      Result := 'EDR: baseline repair requires the existing protected Agent and agent.toml.';
+      Exit;
+    end;
+    if not FileExists(EdrCmdRepairBackupDir + '\agent.toml') or
+       not FileExists(EdrCmdRepairBackupDir + '\FDSensor.exe') then
+    begin
+      Result := 'EDR: baseline repair backup is incomplete; refusing to modify the existing Agent.';
+      Exit;
+    end;
+    // Treat the protected legacy installation as existing so a later workflow
+    // failure never invokes the new-install destructive cleanup. The parent
+    // updater owns restoration from EdrCmdRepairBackupDir.
+    EdrHadExistingInstallation := True;
+  end;
   if EdrCmdUpgradeExisting then
   begin
     if not EdrHadExistingInstallation then
@@ -456,6 +527,9 @@ begin
       Exit;
     end;
   end;
+  Result := EdrCheckInstallSpace(AppDir, EdrHadExistingInstallation or EdrCmdUpgradeExisting or EdrCmdRepairBaseline);
+  if Result <> '' then
+    Exit;
   SaveEnrollParamsFileIfNeeded;
   Cmd := '-NoProfile -ExecutionPolicy Bypass -Command "'
     + '$d=''' + AppDir + ''';'
@@ -601,6 +675,15 @@ begin
   Result := FileExists(EdrInstallerWorkerPath);
 end;
 
+function EdrPowerShellFallbackAllowed: Boolean;
+begin
+#ifdef EDR_ALLOW_POWERSHELL_FALLBACK
+  Result := True;
+#else
+  Result := False;
+#endif
+end;
+
 function EdrDiagnosticsFile(const FileName: string): string;
 begin
   if EdrDiagnosticsDir <> '' then
@@ -621,10 +704,19 @@ end;
 
 procedure EdrInitDiagnostics;
 begin
+  EdrInstallationRunId := GetDateTimeString('yyyymmddhhnnsszzz', #0, #0);
+  EdrPolicyVerifyOk := False;
+  EdrPresenceVerifyOk := False;
   EdrDiagnosticsDir := ExpandConstant('{commonappdata}\FDSecurity\setup-ui\agent-diagnostics');
   if not DirExists(EdrDiagnosticsDir) then
     ForceDirectories(EdrDiagnosticsDir);
   EdrDiagnosticsBundle := ExpandConstant('{commonappdata}\FDSecurity\setup-ui\install-diagnostics.zip');
+  if FileExists(EdrDiagnosticsFile('install_runtime_verify.json')) and
+      (not DeleteFile(EdrDiagnosticsFile('install_runtime_verify.json'))) then
+    RaiseException('Cannot clear previous runtime verification report');
+  if FileExists(EdrDiagnosticsFile('install_runtime_health.json')) and
+      (not DeleteFile(EdrDiagnosticsFile('install_runtime_health.json'))) then
+    RaiseException('Cannot clear previous runtime presence report');
   EdrStageLog := EdrDiagnosticsDir + '\install-stage.log';
   SaveStringToFile(EdrStageLog, 'FDSecurity setup diagnostics' + #13#10, False);
   EdrAppendStageLog('diagnostics_dir=' + EdrDiagnosticsDir);
@@ -746,7 +838,7 @@ begin
     + 'Reason: ' + EdrFailureReason + #13#10 + #13#10
     + 'Diagnostics bundle:' + #13#10 + EdrDiagnosticsBundle + #13#10 + #13#10
     + 'Stage log:' + #13#10 + EdrStageLog;
-  MsgBox(Msg, mbError, MB_OK);
+  SuppressibleMsgBox(Msg, mbError, MB_OK, IDOK);
   RaiseException(EdrFailureReason);
 end;
 
@@ -761,6 +853,8 @@ begin
   Ok := Exec(FileName, Params, '', SW_HIDE, ewWaitUntilTerminated, Code);
   if Ok and (Code = 0) then
   begin
+    if Title = 'Pull runtime policy' then EdrPolicyVerifyOk := True;
+    if Title = 'Write health summary' then EdrPresenceVerifyOk := True;
     EdrAppendStageLog('OK [' + Title + '] exit=0');
     EdrSetProgress(StageNo, StageTotal, Title, EdrProductStageDetail(Title, 'ok'));
     EdrProgressPage.SetProgress(StageNo, StageTotal);
@@ -899,11 +993,20 @@ begin
   Result := EdrWorkerBaseParams('harden-acl');
 end;
 
+function EdrExpectedRuntimeMode: string;
+begin
+  if WizardIsTaskSelected('windowsservice') then Result := 'service'
+  else if WizardIsTaskSelected('windowsautorun') then Result := 'scheduled_task'
+  else Result := 'manual';
+end;
+
 function EdrWorkerHealthSummaryParams: string;
 begin
   Result := EdrWorkerBaseParams('write-health-summary')
     + ' --config ' + EdrCmdQuote(ExpandConstant('{app}\agent.toml'))
-    + ' --report ' + EdrCmdQuote(EdrDiagnosticsFile('install_health_report.json'));
+    + ' --report ' + EdrCmdQuote(EdrDiagnosticsFile('install_runtime_health.json'))
+    + ' --runtime-mode ' + EdrCmdQuote(EdrExpectedRuntimeMode)
+    + ' --run-id ' + EdrCmdQuote(EdrInstallationRunId);
 end;
 
 function EdrStopRuntimePsParameters: string;
@@ -973,7 +1076,8 @@ begin
     + 'try{if((Test-Path -LiteralPath $script) -and $icacls){& $icacls.Source $script /grant:r ''*S-1-5-18:F'' /grant:r ''*S-1-5-32-544:F'' /grant:r ''*S-1-5-32-545:RX'' /C /Q | Out-Null}}catch{};'
     + 'try{if(Test-Path -LiteralPath $script){Unblock-File -LiteralPath $script -ErrorAction SilentlyContinue}}catch{};'
     + 'try{'
-    + '& $script -InstallDir ' + EdrPsSq(ExpandConstant('{app}')) + ' -ConfigPath ' + EdrPsSq(ExpandConstant('{app}\agent.toml')) + ' -PolicyTimeoutSec 15 *>> $out;'
+    + '& $script -InstallDir ' + EdrPsSq(ExpandConstant('{app}')) + ' -ConfigPath ' + EdrPsSq(ExpandConstant('{app}\agent.toml')) + ' -PolicyTimeoutSec 15 -RuntimeMode ' + EdrPsSq(EdrExpectedRuntimeMode)
+    + ' -InstallationRunId ' + EdrPsSq(EdrInstallationRunId) + ' *>> $out;'
     + '$ok=$?;'
     + '$code=1;if($ok){$code=0};'
     + 'if($LASTEXITCODE -ne $null){$code=$LASTEXITCODE};'
@@ -989,8 +1093,10 @@ end;
 function EdrHealthSummaryPsParameters: string;
 begin
   Result := '-NoProfile -ExecutionPolicy Bypass -Command "'
-    + 'if(Test-Path -LiteralPath ' + EdrPsSq(EdrDiagnosticsFile('install_runtime_verify.json')) + '){exit 0};'
-    + 'exit 0'
+    + '$ErrorActionPreference=''Stop'';'
+    + '$r=Get-Content -LiteralPath ' + EdrPsSq(EdrDiagnosticsFile('install_runtime_verify.json')) + ' -Raw | ConvertFrom-Json;'
+    + 'if($r.installation_run_id -eq ' + EdrPsSq(EdrInstallationRunId) + ' -and $r.status -eq ''ok''){exit 0};'
+    + 'exit 2'
     + '"';
 end;
 
@@ -1021,9 +1127,7 @@ end;
 
 function AutorunInstallPsParameters(Param: string): string;
 begin
-  Result := '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}\edr_windows_autorun.ps1') + '" -Action Install -NoStart';
-  if WizardIsTaskSelected('hardeninstalldir') then
-    Result := Result + ' -HardenAcl';
+  Result := '-NoProfile -ExecutionPolicy Bypass -File "' + ExpandConstant('{app}\edr_windows_autorun.ps1') + '" -Action Install -NoStart -HardenAcl';
 end;
 
 function WindowsServiceInstallPsParameters(Param: string): string;
@@ -1162,8 +1266,15 @@ begin
   EdrInstallFailed := False;
   EdrFailureReason := '';
   EdrInitDiagnostics;
+  if (not EdrInstallerWorkerExists) and (not EdrPowerShellFallbackAllowed) then
+  begin
+    EdrCurrentStage := 'Initialize native installer worker';
+    EdrFailureReason := 'FDSecurityInstallerWorker.exe is required by commercial installers';
+    EdrAbortInstall;
+  end;
   EdrAppendStageLog('install_existing_installation=' + EdrBoolJson(EdrHadExistingInstallation));
   EdrAppendStageLog('upgrade_existing_mode=' + EdrBoolJson(EdrCmdUpgradeExisting));
+  EdrAppendStageLog('repair_baseline_mode=' + EdrBoolJson(EdrCmdRepairBaseline));
   SaveEnrollParamsFileIfNeeded;
   Enrolled := EnrollParamsFileExists;
 
@@ -1288,41 +1399,27 @@ begin
     EdrRunInstallWorkflow;
 end;
 
+function GetCustomSetupExitCode: Integer;
+begin
+  { Inno may handle a post-install script exception and otherwise exit successfully. }
+  if EdrInstallFailed then Result := 4
+  else Result := 0;
+end;
+
 procedure CurPageChanged(CurPageID: Integer);
-var
-  HealthReport, PreflightReport, RuntimeReport, S, Msg: string;
-  RawHealthReport: AnsiString;
 begin
   if CurPageID = ReviewPage.ID then
     ReviewPage.MsgLabel.Caption := EdrDeploymentPlanText;
-
-  if CurPageID <> wpFinished then
-    Exit;
-
-  HealthReport := EdrDiagnosticsFile('install_health_report.json');
-  PreflightReport := EdrDiagnosticsFile('install_preflight_report.json');
-  RuntimeReport := EdrDiagnosticsFile('install_runtime_verify.json');
-  if LoadStringFromFile(HealthReport, RawHealthReport) then
-  begin
-    S := RawHealthReport;
-    if (Pos('"status":"ok"', S) > 0) or (Pos('"status": "ok"', S) > 0) then
-      WizardForm.FinishedHeadingLabel.Caption := 'FDSecurity installed and bootstrap checks passed'
-    else
-      WizardForm.FinishedHeadingLabel.Caption := 'FDSecurity installed; review bootstrap health report';
-    Msg := 'agent.toml: ' + ExpandConstant('{app}\agent.toml') + #13#10
-      + 'Health report: ' + HealthReport + #13#10
-      + 'Preflight report: ' + PreflightReport + #13#10
-      + 'Runtime report: ' + RuntimeReport + #13#10
-      + 'Diagnostics bundle: ' + EdrDiagnosticsBundle;
-    WizardForm.FinishedLabel.Caption := Msg;
-  end
-  else if AgentTomlExistsForRun then
-  begin
-    WizardForm.FinishedHeadingLabel.Caption := 'FDSecurity installed';
-    WizardForm.FinishedLabel.Caption := 'agent.toml: ' + ExpandConstant('{app}\agent.toml') + #13#10
-      + 'No bootstrap health report was generated. Check enrollment settings if the agent cannot connect.' + #13#10
-      + 'Diagnostics directory: ' + EdrDiagnosticsDir;
-  end;
+  if CurPageID <> wpFinished then Exit;
+  if EdrPolicyVerifyOk and EdrPresenceVerifyOk then
+    WizardForm.FinishedHeadingLabel.Caption := 'FDSecurity installed; runtime checks passed at installation'
+  else
+    WizardForm.FinishedHeadingLabel.Caption := 'FDSecurity installed; runtime verification needs attention';
+  WizardForm.FinishedLabel.Caption := 'agent.toml: ' + ExpandConstant('{app}\agent.toml') + #13#10
+    + 'Current verification: ' + EdrDiagnosticsFile('install_runtime_verify.json') + #13#10
+    + 'Current presence: ' + EdrDiagnosticsFile('install_runtime_health.json') + #13#10
+    + 'Installation history: ' + EdrDiagnosticsFile('install_health_report.json') + #13#10
+    + 'Diagnostics bundle: ' + EdrDiagnosticsBundle;
 end;
 
 function InstallerWorkerPresentForUninstall: Boolean;
@@ -1332,10 +1429,12 @@ end;
 
 function AutorunScriptPresentForUninstall: Boolean;
 begin
-  Result := (not InstallerWorkerPresentForUninstall) and FileExists(ExpandConstant('{app}\edr_windows_autorun.ps1'));
+  Result := (not InstallerWorkerPresentForUninstall) and
+    FileExists(ExpandConstant('{app}\edr_windows_autorun.ps1'));
 end;
 
 function ServiceScriptPresentForUninstall: Boolean;
 begin
-  Result := (not InstallerWorkerPresentForUninstall) and FileExists(ExpandConstant('{app}\windows_service_install.ps1'));
+  Result := (not InstallerWorkerPresentForUninstall) and
+    FileExists(ExpandConstant('{app}\windows_service_install.ps1'));
 end;

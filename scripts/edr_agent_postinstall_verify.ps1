@@ -13,10 +13,13 @@ param(
   [string]$ConfigPath = "",
   [string]$ReportPath = $(if ($env:EDR_VERIFY_REPORT_PATH) { $env:EDR_VERIFY_REPORT_PATH } else { "" }),
   [string]$LogPath = $(if ($env:EDR_VERIFY_LOG_PATH) { $env:EDR_VERIFY_LOG_PATH } else { "" }),
-  [int]$PolicyTimeoutSec = 8
+  [int]$PolicyTimeoutSec = 8,
+  [ValidateSet("auto", "service", "scheduled_task", "manual")][string]$RuntimeMode = "auto",
+  [string]$InstallationRunId = ""
 )
 
 $ErrorActionPreference = "Stop"
+$checkId = [Guid]::NewGuid().ToString("N")
 
 if (-not $ConfigPath) {
   $ConfigPath = Join-Path $InstallDir "agent.toml"
@@ -45,14 +48,93 @@ function Write-VerifyLog {
 }
 
 function Read-TomlString {
-  param([string]$Path, [string]$Key)
+  param([string]$Path, [string]$Key, [string]$Section = "")
   if (-not (Test-Path -LiteralPath $Path)) { return "" }
   $pattern = '^\s*' + [regex]::Escape($Key) + '\s*=\s*"([^"]*)"'
-  foreach ($line in [System.IO.File]::ReadLines(([System.IO.Path]::GetFullPath($Path)))) {
-    $m = [regex]::Match($line, $pattern)
-    if ($m.Success) { return $m.Groups[1].Value }
+  $reader = [System.IO.File]::OpenText(([System.IO.Path]::GetFullPath($Path)))
+  $currentSection = ""
+  try {
+    while ($null -ne ($line = $reader.ReadLine())) {
+      if ($line -match '^\s*\[([^\]]+)\]\s*(?:#.*)?$') { $currentSection = $Matches[1].Trim(); continue }
+      if ($Section -and $currentSection -cne $Section) { continue }
+      $m = [regex]::Match($line, $pattern)
+      if ($m.Success) { return $m.Groups[1].Value }
+    }
+  } finally {
+    $reader.Dispose()
   }
   return ""
+}
+
+# This is the same bearer owner/precedence as edr_transport_init_from_config.
+# Restrict the TOML read to [platform]; never select an identically named key
+# from another section or put the credential in command arguments or reports.
+function Read-AgentPolicyBearer {
+  param([string]$Path)
+  $bearer = [Environment]::GetEnvironmentVariable('EDR_PLATFORM_BEARER', 'Process')
+  if (-not $bearer) {
+    $bearer = ''; $section = ''; $found = $false
+    $reader = [IO.File]::OpenText([IO.Path]::GetFullPath($Path))
+    try {
+      while ($null -ne ($line = $reader.ReadLine())) {
+        if ($line -match '^\s*\[([^\]]+)\]\s*(?:#.*)?$') { $section = $Matches[1].Trim(); continue }
+        if ($section -ceq 'platform' -and $line -match '^\s*rest_bearer_token\s*=') {
+          if ($found) { throw 'policy_bearer_source_invalid' }
+          $found = $true
+          # Bearer token68 contains no TOML escapes; reject malformed or multiline
+          # values instead of guessing a different credential than the Agent.
+          $m = [regex]::Match($line, '^\s*rest_bearer_token\s*=\s*(["''])([A-Za-z0-9._~+/=-]*)\1\s*(?:#.*)?$')
+          if (-not $m.Success) { throw 'policy_bearer_source_invalid' }
+          $bearer = $m.Groups[2].Value
+        }
+      }
+    } finally { $reader.Dispose() }
+  }
+  if (-not $bearer) { throw 'policy_bearer_missing' }
+  if ($bearer.Length -gt 511 -or $bearer -cnotmatch '^[A-Za-z0-9._~+/-]+=*$') { throw 'policy_bearer_source_invalid' }
+  return $bearer
+}
+
+function Invoke-AgentPolicyVerification {
+  param([string]$Path, [string]$Url, [string]$RestBaseUrl, [string]$RelayUrl,
+        [string]$EndpointId, [string]$TenantId, [int]$TimeoutSec, [hashtable]$ProxyOptions)
+  $result = [ordered]@{ status = 'warning'; message = 'policy_request_failed'; version = '' }
+  $headers = @{}; $bearer = $null
+  try {
+    $uri = $null
+    if (-not [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$uri) -or
+        $uri.Scheme -cne 'https' -or $uri.UserInfo -or $uri.Fragment) { throw 'policy_url_invalid' }
+    # A configured remote URL is not authority to disclose the platform token
+    # to an arbitrary host. Redirects are disabled for the same reason.
+    $trustedOrigin = $false
+    foreach ($base in @($RestBaseUrl, $RelayUrl)) {
+      $baseUri = $null
+      if ([Uri]::TryCreate($base, [UriKind]::Absolute, [ref]$baseUri) -and
+          $baseUri.Scheme -ceq 'https' -and -not $baseUri.UserInfo -and
+          $baseUri.DnsSafeHost -ieq $uri.DnsSafeHost -and $baseUri.Port -eq $uri.Port) { $trustedOrigin = $true }
+    }
+    if (-not $trustedOrigin) { throw 'policy_url_origin_mismatch' }
+    $bearer = Read-AgentPolicyBearer -Path $Path
+    $headers['Authorization'] = 'Bearer ' + $bearer
+    if ($EndpointId) { $headers['X-Endpoint-ID'] = $EndpointId }
+    if ($TenantId) { $headers['X-Tenant-ID'] = $TenantId }
+    $resp = Invoke-WebRequest -Uri $uri -Headers $headers -UseBasicParsing -TimeoutSec $TimeoutSec -MaximumRedirection 0 @ProxyOptions
+    if ([int]$resp.StatusCode -ne 200) { throw 'policy_http_status_unexpected' }
+    $result.status = 'ok'; $result.message = 'authenticated_policy_http_200'
+    # This verifies an authenticated fetch only. Signature/application status
+    # continues to belong to the running Agent's signed policy owner.
+    $result.version = Read-PolicyVersionFromText -Text ([string]$resp.Content)
+    if (-not $result.version) { $result.version = 'runtime-policy' }
+  } catch {
+    $result.status = 'warning'; $result.message = 'policy_request_failed'; $result.version = ''
+    $known = @('policy_bearer_missing', 'policy_bearer_source_invalid', 'policy_url_invalid', 'policy_url_origin_mismatch', 'policy_http_status_unexpected')
+    if ($known -ccontains $_.Exception.Message) { $result.message = $_.Exception.Message }
+    elseif ($_.Exception.Response -and $_.Exception.Response.StatusCode) { $result.message = 'policy_http_' + [int]$_.Exception.Response.StatusCode }
+    # Never include response bodies, request headers, or arbitrary exception text.
+  } finally {
+    $headers.Clear(); $bearer = $null
+  }
+  return $result
 }
 
 function Read-TextFile {
@@ -191,12 +273,19 @@ function Write-Report {
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
   }
   $json = $Report | ConvertTo-Json -Depth 8
+  $temporary = $path + "." + $checkId + ".tmp"
+  $utf8NoBom = New-Object System.Text.UTF8Encoding -ArgumentList $false
   try {
-    $json | Set-Content -LiteralPath $path -Encoding UTF8
-  } catch {
-    Write-VerifyLog ("report Set-Content failed: " + $_.Exception.Message)
-    $utf8NoBom = New-Object System.Text.UTF8Encoding -ArgumentList $false
-    [System.IO.File]::WriteAllText($path, $json, $utf8NoBom)
+    [System.IO.File]::WriteAllText($temporary, $json, $utf8NoBom)
+    if ([System.IO.File]::Exists($path)) {
+      # Windows PowerShell converts $null to an empty string for this .NET
+      # string parameter. NullString supplies the actual no-backup null value.
+      [System.IO.File]::Replace($temporary, $path, [NullString]::Value)
+    } else {
+      [System.IO.File]::Move($temporary, $path)
+    }
+  } finally {
+    if ([System.IO.File]::Exists($temporary)) { [System.IO.File]::Delete($temporary) }
   }
   Write-VerifyLog ("report=" + $path)
   Write-Host "postinstall_verify_report=$path"
@@ -212,6 +301,10 @@ trap {
     }
     $script:checks.Add((New-Check -Name "script_exception" -Status "failed" -Message $msg)) | Out-Null
     $fallbackReport = [ordered]@{
+      schema = "edr.installation-verification.v2"
+      scope = "installation_runtime_snapshot"
+      check_id = $checkId
+      installation_run_id = $InstallationRunId
       created_at = (Get-Date).ToUniversalTime().ToString("o")
       status = "failed"
       install_dir = $(try { [System.IO.Path]::GetFullPath($InstallDir) } catch { $InstallDir })
@@ -249,8 +342,8 @@ $checks.Add((New-Check -Name "agent_toml" -Status $configStatus -Message $Config
 
 $endpointId = Read-TomlString -Path $ConfigPath -Key "endpoint_id"
 $tenantId = Read-TomlString -Path $ConfigPath -Key "tenant_id"
-$restBase = Read-TomlString -Path $ConfigPath -Key "rest_base_url"
-$runtimePolicyUrl = Read-TomlString -Path $ConfigPath -Key "runtime_policy_url"
+$restBase = Read-TomlString -Path $ConfigPath -Key "rest_base_url" -Section "platform"
+$runtimePolicyUrl = Read-TomlString -Path $ConfigPath -Key "runtime_policy_url" -Section "remote"
 $proxyMode = Normalize-ProxyModeValue (Read-TomlString -Path $ConfigPath -Key "proxy_mode")
 $proxyUrl = Read-TomlString -Path $ConfigPath -Key "proxy_url"
 $agentVersion = Read-AgentVersion
@@ -275,87 +368,80 @@ $policyStatus = "skipped"
 $policyMessage = "runtime_policy_url missing"
 $policyVersion = ""
 if ($runtimePolicyUrl) {
-  try {
-    Write-VerifyLog ("runtime_policy_pull url=" + $runtimePolicyUrl)
-    $headers = @{}
-    if ($endpointId) { $headers["X-Endpoint-ID"] = $endpointId }
-    if ($tenantId) { $headers["X-Tenant-ID"] = $tenantId }
-    $resp = Invoke-WebRequest -Uri $runtimePolicyUrl -Headers $headers -UseBasicParsing -TimeoutSec $PolicyTimeoutSec @webRequestProxyOptions
-    $policyStatus = "ok"
-    $policyMessage = "HTTP $($resp.StatusCode) $runtimePolicyUrl"
-    $policyVersion = Read-PolicyVersionFromText -Text ([string]$resp.Content)
-    if (-not $policyVersion) { $policyVersion = "runtime-policy" }
-  } catch {
-    $policyStatus = "warning"
-    $policyMessage = "policy pull failed: $($_.Exception.Message)"
-    Write-VerifyLog ($policyMessage)
-  }
+  $policyCheck = Invoke-AgentPolicyVerification -Path $ConfigPath -Url $runtimePolicyUrl -RestBaseUrl $restBase -RelayUrl (Read-TomlString -Path $ConfigPath -Key "relay_url" -Section "platform") -EndpointId $endpointId -TenantId $tenantId -TimeoutSec $PolicyTimeoutSec -ProxyOptions $webRequestProxyOptions
+  $policyStatus = $policyCheck.status
+  $policyMessage = $policyCheck.message
+  $policyVersion = $policyCheck.version
+  Write-VerifyLog ("runtime_policy_pull " + $policyMessage)
 }
 $checks.Add((New-Check -Name "runtime_policy_pull" -Status $policyStatus -Message $policyMessage)) | Out-Null
 
+# Observe the installed image, not another process with the same filename.
 $procCount = 0
-foreach ($procName in @("FDSensor", "edr_agent")) {
-  $procCount += @((Get-Process -Name $procName -ErrorAction SilentlyContinue)).Count
-}
-$taskState = ""
+$processState = "missing"
+$binaryState = "missing"
+$expectedImages = @((Join-Path $InstallDir "FDSensor.exe"), (Join-Path $InstallDir "edr_agent.exe"))
+try {
+  foreach ($path in $expectedImages) {
+    if (Test-Path -LiteralPath $path -PathType Leaf -ErrorAction Stop) { $binaryState = "present" }
+  }
+} catch { $binaryState = "unknown"; Write-VerifyLog ("binary query failed: " + $_.Exception.Message) }
+try {
+  $processes = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='FDSensor.exe' OR Name='edr_agent.exe'" -ErrorAction Stop)
+  foreach ($process in $processes) {
+    if (-not $process.ExecutablePath) { $processState = "unknown"; continue }
+    if ($expectedImages -contains $process.ExecutablePath) { $procCount++ }
+  }
+  if ($procCount -gt 0) { $processState = "running" }
+} catch { $processState = "unknown"; Write-VerifyLog ("process query failed: " + $_.Exception.Message) }
+$taskState = "missing"
 $taskLastResult = ""
-$serviceState = ""
+$serviceState = "missing"
 try {
-  foreach ($taskName in @("FDSecurityAgent", "EdrAgent")) {
-    $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-    if ($task) {
-      $taskState = [string]$task.State
-      try {
-        $info = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction SilentlyContinue
-        if ($info) { $taskLastResult = [string]$info.LastTaskResult }
-      } catch {}
-      try {
-        foreach ($action in @($task.Actions)) {
-          Write-VerifyLog ("scheduled_task_action task={0} execute={1} args={2} wd={3}" -f $taskName, $action.Execute, $action.Arguments, $action.WorkingDirectory)
-        }
-        Write-VerifyLog ("scheduled_task_state task={0} state={1} last_result={2}" -f $taskName, $taskState, $taskLastResult)
-      } catch {}
-      break
-    }
-  }
-} catch {}
+  $services = @(Get-Service -ErrorAction Stop | Where-Object { $_.Name -in @("FDSecurityAgent", "EdrAgent") })
+  if ($services.Count -gt 0) { $serviceState = ([string]$services[0].Status).ToLowerInvariant() }
+} catch { $serviceState = "unknown"; Write-VerifyLog ("service query failed: " + $_.Exception.Message) }
 try {
-  foreach ($svcName in @("FDSecurityAgent", "EdrAgent")) {
-    $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
-    if ($svc) { $serviceState = [string]$svc.Status; break }
+  $tasks = @(Get-ScheduledTask -ErrorAction Stop | Where-Object { $_.TaskName -in @("FDSecurityAgent", "EdrAgent") })
+  if ($tasks.Count -gt 0) {
+    $taskState = ([string]$tasks[0].State).ToLowerInvariant()
+    $taskLastResult = [string](Get-ScheduledTaskInfo -InputObject $tasks[0] -ErrorAction Stop).LastTaskResult
   }
-} catch {}
-$runtimeOk = ($procCount -gt 0 -or $taskState -or $serviceState)
-$runtimeMsg = "process_count=$procCount"
-if ($taskState) { $runtimeMsg += " scheduled_task=$taskState" }
-if ($taskLastResult) { $runtimeMsg += " task_last_result=$taskLastResult" }
-if ($serviceState) { $runtimeMsg += " service=$serviceState" }
-$taskResultWarn = $false
-if ($taskLastResult) {
-  try { $taskResultWarn = ([int64]$taskLastResult -ne 0) } catch { $taskResultWarn = $true }
+} catch { $taskState = "unknown"; Write-VerifyLog ("task query failed: " + $_.Exception.Message) }
+$effectiveMode = $RuntimeMode
+if ($effectiveMode -eq "auto") {
+  $effectiveMode = if ($serviceState -notin @("missing", "unknown")) { "service" } elseif ($taskState -notin @("missing", "unknown")) { "scheduled_task" } else { "manual" }
 }
-$runtimeStatus = if (-not $runtimeOk) { "warning" } elseif ($taskResultWarn) { "warning" } else { "ok" }
+$runtimeStatus = "ok"
+if ($binaryState -eq "missing" -or $processState -eq "missing" -or
+    ($effectiveMode -eq "service" -and $serviceState -in @("missing", "stopped")) -or
+    ($effectiveMode -eq "scheduled_task" -and $taskState -in @("missing", "disabled", "ready"))) {
+  $runtimeStatus = "failed"
+} elseif ($binaryState -eq "unknown" -or $processState -eq "unknown" -or
+    ($effectiveMode -eq "service" -and $serviceState -eq "unknown") -or
+    ($effectiveMode -eq "scheduled_task" -and $taskState -eq "unknown") -or
+    ($RuntimeMode -eq "auto" -and ($serviceState -eq "unknown" -or $taskState -eq "unknown"))) {
+  $runtimeStatus = "unknown"
+} elseif (($effectiveMode -eq "service" -and $serviceState -ne "running") -or
+          ($effectiveMode -eq "scheduled_task" -and $taskState -ne "running")) {
+  $runtimeStatus = "warning"
+}
+$runtimeMsg = "binary=$binaryState process=$processState process_count=$procCount service=$serviceState task=$taskState task_last_result=$taskLastResult mode=$effectiveMode"
 $checks.Add((New-Check -Name "runtime_presence" -Status $runtimeStatus -Message $runtimeMsg)) | Out-Null
 
-$reportDir = Split-Path -Parent ([System.IO.Path]::GetFullPath($ReportPath))
-$healthReport = Join-Path $reportDir "install_health_report.json"
-if (-not (Test-Path -LiteralPath $healthReport)) {
-  $healthReport = Join-Path $InstallDir "install_health_report.json"
-}
-$healthOk = $false
-if (Test-Path -LiteralPath $healthReport) {
-  try {
-    $raw = Get-Content -LiteralPath $healthReport -Raw -Encoding UTF8
-    $healthOk = ($raw -match '"status"\s*:\s*"ok"')
-  } catch {}
-}
-$healthStatus = if ($healthOk) { "ok" } else { "pending" }
-$healthMessage = if ($healthOk) { $healthReport } else { "waiting for agent heartbeat or bootstrap report" }
-$checks.Add((New-Check -Name "bootstrap_health" -Status $healthStatus -Message $healthMessage)) | Out-Null
-
+# Bootstrap installation history is a diagnostic reference, never a live check.
+$healthReport = Join-Path $InstallDir "install_health_report.json"
 $failed = @($checks | Where-Object { $_.status -eq "failed" }).Count
-$overallStatus = if ($failed -eq 0) { "ok" } else { "failed" }
+$unknown = @($checks | Where-Object { $_.status -eq "unknown" }).Count
+$warnings = @($checks | Where-Object { $_.status -eq "warning" }).Count
+$overallStatus = if ($failed -gt 0) { "failed" } elseif ($unknown -gt 0) { "unknown" } elseif ($warnings -gt 0) { "warning" } else { "ok" }
 $report = [ordered]@{
+  schema = "edr.installation-verification.v2"
+  scope = "installation_runtime_snapshot"
+  check_id = $checkId
+  installation_run_id = $InstallationRunId
+  historical_installation_report_path = $healthReport
+  capability_health = "unknown"
   created_at = (Get-Date).ToUniversalTime().ToString("o")
   status = $overallStatus
   install_dir = [System.IO.Path]::GetFullPath($InstallDir)
@@ -368,11 +454,13 @@ $report = [ordered]@{
   p0_rule_version = [string]$p0Summary["version"]
   p0_rule_count = [string]$p0Summary["count"]
   agent_version = $agentVersion
+  binary_state = $binaryState
+  process_state = $processState
   agent_process_running = ($procCount -gt 0)
   scheduled_task_state = $taskState
   scheduled_task_last_result = $taskLastResult
   service_state = $serviceState
-  runtime_mode = $(if ($serviceState) { "windows_service" } elseif ($taskState) { "scheduled_task" } else { "manual" })
+  runtime_mode = $effectiveMode
   proxy_mode = $proxyMode
   proxy = (Format-ProxySummary -Mode $proxyMode -Url $proxyUrl)
   checks = $checks
@@ -383,6 +471,10 @@ if ($failed -gt 0) {
   Write-VerifyLog ("failed_checks=" + $failed)
   Write-Host "post-install verification failed; report=$ReportPath"
   exit 1
+}
+if ($overallStatus -ne "ok") {
+  Write-VerifyLog ("verification_status=" + $overallStatus)
+  exit 2
 }
 Write-VerifyLog "ok"
 exit 0

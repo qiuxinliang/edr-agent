@@ -189,6 +189,11 @@ typedef struct EdrConfig {
     char evidence_cache_path[1024];
     uint32_t evidence_cache_max_size_mb;
     uint32_t evidence_cache_retention_hours;
+    /* 0 derives selected from retention_hours, at least the recent window. */
+    uint32_t evidence_cache_selected_retention_hours;
+    /* Independent owner budget and volume free-space floor; 0 derives safely. */
+    uint32_t command_state_owner_budget_mb;
+    uint32_t storage_min_free_mb;
   } offline;
 
   struct {
@@ -214,7 +219,7 @@ typedef struct EdrConfig {
     char level[16];
     char log_dir[1024];
     uint32_t max_log_size_mb;
-    uint32_t max_log_files;
+    uint32_t max_log_files; /* Total retained files, including active agent.log. */
   } logging;
 
   /** §8 远程指令策略（高危：kill / isolate / forensic） */
@@ -474,6 +479,13 @@ typedef struct EdrConfig {
     char ports[256];                /* 逗号分隔扫描敏感端口;空=内置默认 */
   } net_fanout;
 
+  /** Durable identity of the verified remote policy materialized in this file. */
+  struct {
+    char version[128];
+    char hash[65];
+    uint64_t sequence;
+  } applied_remote_policy;
+
 } EdrConfig;
 
 /** 设计文档默认值（无文件或未指定键时使用） */
@@ -504,7 +516,16 @@ EdrError edr_config_load_preprocessing_rules(const char *path, EdrConfig *cfg);
 EdrError edr_config_reload_if_modified(const char *path, EdrConfig *cfg, time_t *mtime_cache,
                                      int *out_reloaded);
 
+/** Persist effective remote-owned fields, retaining every other parsed source
+ * value. source must be a valid primary or LKG. Atomic replacement, restrictive
+ * temporary file, checked writes and flush. Runtime secrets are never copied. */
+int edr_config_save_effective_policy(const char *source, const char *path, const EdrConfig *cfg);
+int edr_config_atomic_copy(const char *source, const char *path);
+
 /** 配置文件内容 FNV-1a 指纹（十六进制，至少 17 字节缓冲）；不可读时 out_hex[0]='\0' */
+/** Environment may require signing, but never disable a local signing requirement. */
+int edr_config_signature_required(const EdrConfig *cfg);
+
 void edr_config_fingerprint(const char *path, char *out_hex, size_t cap);
 
 #endif

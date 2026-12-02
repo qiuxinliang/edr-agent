@@ -15,10 +15,19 @@
 #include <string.h>
 #include <stdint.h>
 #include <sys/stat.h>
+#include <errno.h>
+#include <fcntl.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <io.h>
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 /** `high_risk_immediate_ports` TOML 数组最多解析条数（防 OOM） */
 #define EDR_ATTACK_SURFACE_PORTS_MAX 256
-#define EDR_PREPROCESS_RULES_VERSION_DEFAULT "edr-dynamic-rules-v1-r276-89b04a96"
+#define EDR_PREPROCESS_RULES_VERSION_DEFAULT "uninitialized"
 
 /*
  * Some older Windows bootstrap packages wrote paths such as
@@ -1064,18 +1073,58 @@ EdrError edr_config_load_preprocessing_rules(const char *path, EdrConfig *cfg) {
 }
 
 /* 把 [[detection_policy.suppression]] 数组表序列化为控制符分隔的紧凑串，供检测引擎消费。
- * 规则间 0x1e，字段间 0x1f：target,process,action,reason,contains_all；contains_all token 间 0x1d。 */
-static void sup_append(char *out, size_t cap, size_t *len, const char *s) {
+ * 规则间 0x1e，字段间 0x1f：target,process,action,reason,contains_all[,contains_none]；token 间 0x1d。 */
+static int sup_append(char *out, size_t cap, size_t *len, const char *s) {
   if (!s) {
-    return;
+    return 0;
   }
-  for (; *s && *len + 1u < cap; s++) {
-    /* 丢弃控制符，避免破坏分隔结构。 */
-    if ((unsigned char)*s >= 0x20u) {
-      out[(*len)++] = *s;
-    }
+  size_t n = strlen(s);
+  if (n >= cap - *len) return 0;
+  for (const char *p = s; *p; p++) {
+    if ((unsigned char)*p < 0x20u) return 0;
   }
+  memcpy(out + *len, s, n);
+  *len += n;
   out[*len] = '\0';
+  return 1;
+}
+
+static int sup_separator(char *out, size_t cap, size_t *len, char separator) {
+  if (*len + 1u >= cap) return 0;
+  out[(*len)++] = separator;
+  out[*len] = '\0';
+  return 1;
+}
+
+static int sup_string(toml_table_t *t, const char *key, char *out, size_t cap) {
+  toml_datum_t d = toml_string_in(t, key);
+  if (!d.ok) return toml_key_exists(t, key) ? 0 : 1;
+  int ok = d.u.s && strlen(d.u.s) < cap;
+  if (ok) memcpy(out, d.u.s, strlen(d.u.s) + 1u);
+  free(d.u.s);
+  return ok;
+}
+
+static int sup_tokens(toml_table_t *t, const char *key, char *out,
+                      size_t cap, size_t *len) {
+  toml_array_t *arr = toml_array_in(t, key);
+  if (!arr) return toml_key_exists(t, key) ? 0 : 1;
+  int n = toml_array_nelem(arr), written = 0;
+  if (n < 0) return 0;
+  for (int i = 0; i < n; i++) {
+    toml_datum_t d = toml_string_at(arr, i);
+    if (!d.ok || !d.u.s) return 0;
+    /* The matcher stores complete tokens in a 256-byte buffer. */
+    int ok = strlen(d.u.s) < 256u;
+    if (ok && d.u.s[0]) {
+      ok = (!written || sup_separator(out, cap, len, '\x1d')) &&
+           sup_append(out, cap, len, d.u.s);
+      written = 1;
+    }
+    free(d.u.s);
+    if (!ok) return 0;
+  }
+  return 1;
 }
 
 static void load_detection_policy_suppression(toml_table_t *t, EdrConfig *cfg) {
@@ -1101,43 +1150,36 @@ static void load_detection_policy_suppression(toml_table_t *t, EdrConfig *cfg) {
     char process[128] = "";
     char action[32] = "";
     char reason[96] = "";
-    take_string(toml_string_in(rt, "target_rule_id"), target, sizeof(target));
-    take_string(toml_string_in(rt, "process_name"), process, sizeof(process));
-    take_string(toml_string_in(rt, "action"), action, sizeof(action));
-    take_string(toml_string_in(rt, "reason"), reason, sizeof(reason));
+    size_t start = len;
+    if (!sup_string(rt, "target_rule_id", target, sizeof(target)) ||
+        !sup_string(rt, "process_name", process, sizeof(process)) ||
+        !sup_string(rt, "action", action, sizeof(action)) ||
+        !sup_string(rt, "reason", reason, sizeof(reason))) goto rejected;
     if (!action[0]) {
       snprintf(action, sizeof(action), "%s", "downgrade");
     }
-    if (written && len + 1u < cap) {
-      out[len++] = '\x1e';
-    }
-    sup_append(out, cap, &len, target);
-    if (len + 1u < cap) out[len++] = '\x1f';
-    sup_append(out, cap, &len, process);
-    if (len + 1u < cap) out[len++] = '\x1f';
-    sup_append(out, cap, &len, action);
-    if (len + 1u < cap) out[len++] = '\x1f';
-    sup_append(out, cap, &len, reason);
-    if (len + 1u < cap) out[len++] = '\x1f';
-    toml_array_t *ca = toml_array_in(rt, "contains_all");
-    if (ca) {
-      int cn = toml_array_nelem(ca);
-      int first = 1;
-      for (int j = 0; j < cn; j++) {
-        toml_datum_t d = toml_string_at(ca, j);
-        if (!d.ok || !d.u.s) {
-          continue;
-        }
-        if (!first && len + 1u < cap) {
-          out[len++] = '\x1d';
-        }
-        sup_append(out, cap, &len, d.u.s);
-        first = 0;
-        free(d.u.s);
-      }
-    }
+    if (strcmp(action, "downgrade") && strcmp(action, "drop")) goto rejected;
+    if ((written && !sup_separator(out, cap, &len, '\x1e')) ||
+        !sup_append(out, cap, &len, target) ||
+        !sup_separator(out, cap, &len, '\x1f') ||
+        !sup_append(out, cap, &len, process) ||
+        !sup_separator(out, cap, &len, '\x1f') ||
+        !sup_append(out, cap, &len, action) ||
+        !sup_separator(out, cap, &len, '\x1f') ||
+        !sup_append(out, cap, &len, reason) ||
+        !sup_separator(out, cap, &len, '\x1f') ||
+        !sup_tokens(rt, "contains_all", out, cap, &len)) goto rejected;
+    if (toml_key_exists(rt, "contains_none") &&
+        (!sup_separator(out, cap, &len, '\x1f') ||
+         !sup_tokens(rt, "contains_none", out, cap, &len))) goto rejected;
     out[len] = '\0';
     written = 1;
+    continue;
+rejected:
+    /* Never activate a prefix after losing an AND condition or exception. */
+    len = start;
+    out[len] = '\0';
+    fprintf(stderr, "[config] suppression rule %d rejected: invalid or oversized field\n", i);
   }
 }
 
@@ -1257,8 +1299,19 @@ static void apply_detection_policy_env(const EdrConfig *cfg) {
   config_setenv_if_value("EDR_DETECTION_ALLOW_PATHS", cfg->detection_policy.allow_paths);
   config_setenv_if_value("EDR_DETECTION_SCRIPT_DIRS", cfg->detection_policy.script_dirs);
   config_setenv_if_value("EDR_DETECTION_MGMT_TOOLS", cfg->detection_policy.management_tools);
-  config_setenv_if_value("EDR_DETECTION_FP_FEEDBACK", cfg->detection_policy.fp_feedback);
-  config_setenv_if_value("EDR_DETECTION_SUPPRESSION_RULES", cfg->detection_policy.suppression_rules);
+  if (strcmp(cfg->detection_policy.source, "server") == 0) {
+    /* Empty signed feedback revokes both previously installed channels. */
+#ifdef _WIN32
+    (void)_putenv_s("EDR_DETECTION_FP_FEEDBACK", cfg->detection_policy.fp_feedback);
+    (void)_putenv_s("EDR_DETECTION_SUPPRESSION_RULES", cfg->detection_policy.suppression_rules);
+#else
+    (void)setenv("EDR_DETECTION_FP_FEEDBACK", cfg->detection_policy.fp_feedback, 1);
+    (void)setenv("EDR_DETECTION_SUPPRESSION_RULES", cfg->detection_policy.suppression_rules, 1);
+#endif
+  } else {
+    config_setenv_if_value("EDR_DETECTION_FP_FEEDBACK", cfg->detection_policy.fp_feedback);
+    config_setenv_if_value("EDR_DETECTION_SUPPRESSION_RULES", cfg->detection_policy.suppression_rules);
+  }
 }
 
 static void load_ave(toml_table_t *t, EdrConfig *cfg) {
@@ -1353,7 +1406,7 @@ static void load_upload(toml_table_t *t, EdrConfig *cfg) {
   }
 }
 
-static void load_offline(toml_table_t *t, EdrConfig *cfg) {
+static int load_offline(toml_table_t *t, EdrConfig *cfg) {
   take_string(toml_string_in(t, "queue_db_path"), cfg->offline.queue_db_path,
               sizeof(cfg->offline.queue_db_path));
   take_string(toml_string_in(t, "evidence_cache_path"), cfg->offline.evidence_cache_path,
@@ -1382,6 +1435,26 @@ static void load_offline(toml_table_t *t, EdrConfig *cfg) {
       cfg->offline.evidence_cache_retention_hours = (uint32_t)d.u.i;
     }
   }
+  struct { const char *name; uint32_t *value; uint32_t max; } fields[] = {
+    {"evidence_cache_selected_retention_hours", &cfg->offline.evidence_cache_selected_retention_hours, 87600u},
+    {"command_state_owner_budget_mb", &cfg->offline.command_state_owner_budget_mb, 1048576u},
+    {"storage_min_free_mb", &cfg->offline.storage_min_free_mb, 1048576u}
+  };
+  for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
+    if (!toml_raw_in(t, fields[i].name)) continue;
+    toml_datum_t d = toml_int_in(t, fields[i].name);
+    if (!d.ok || d.u.i < 0 || (uint64_t)d.u.i > fields[i].max) {
+      fprintf(stderr, "invalid offline.%s (expected 0..%u)\n", fields[i].name, fields[i].max);
+      return -1;
+    }
+    *fields[i].value = (uint32_t)d.u.i;
+  }
+  if (cfg->offline.evidence_cache_selected_retention_hours &&
+      cfg->offline.evidence_cache_selected_retention_hours < cfg->offline.evidence_cache_retention_hours) {
+    fprintf(stderr, "offline.evidence_cache_selected_retention_hours must cover the recent window\n");
+    return -1;
+  }
+  return 0;
 }
 
 static void load_resource_limit(toml_table_t *t, EdrConfig *cfg) {
@@ -2185,6 +2258,9 @@ void edr_config_apply_defaults(EdrConfig *cfg) {
 #endif
   cfg->offline.evidence_cache_max_size_mb = 128u;
   cfg->offline.evidence_cache_retention_hours = 24u;
+  cfg->offline.evidence_cache_selected_retention_hours = 0u;
+  cfg->offline.command_state_owner_budget_mb = 0u;
+  cfg->offline.storage_min_free_mb = 0u;
 
   cfg->resource_limit.cpu_limit_percent = 1u;
   cfg->resource_limit.memory_limit_mb = 100u;
@@ -2863,7 +2939,7 @@ EdrError edr_config_load(const char *path, EdrConfig *cfg) {
   {
     toml_table_t *t = toml_table_in(root, "offline");
     if (t) {
-      load_offline(t, cfg);
+      if (load_offline(t, cfg) != 0) { toml_free(root); return EDR_ERR_CONFIG_PARSE; }
     }
   }
   {
@@ -2950,6 +3026,17 @@ EdrError edr_config_load(const char *path, EdrConfig *cfg) {
       take_string(toml_string_in(t, "ports"), cfg->net_fanout.ports, sizeof(cfg->net_fanout.ports));
     }
   }
+  {
+    toml_table_t *t = toml_table_in(root, "applied_remote_policy");
+    if (t) {
+      toml_datum_t seq = toml_int_in(t, "sequence");
+      take_string(toml_string_in(t, "version"), cfg->applied_remote_policy.version,
+                  sizeof(cfg->applied_remote_policy.version));
+      take_string(toml_string_in(t, "hash"), cfg->applied_remote_policy.hash,
+                  sizeof(cfg->applied_remote_policy.hash));
+      if (seq.ok && seq.u.i > 0) cfg->applied_remote_policy.sequence = (uint64_t)seq.u.i;
+    }
+  }
   toml_free(root);
   edr_config_clamp(cfg);
   apply_detection_policy_env(cfg);
@@ -2977,12 +3064,17 @@ EdrError edr_config_reload_if_modified(const char *path, EdrConfig *cfg, time_t 
   if (*mtime_cache != (time_t)0 && st.st_mtime == *mtime_cache) {
     return EDR_OK;
   }
-  EdrError e = edr_config_load(path, cfg);
+  EdrConfig candidate = {0};
+  EdrError e = edr_config_load(path, &candidate);
   if (e == EDR_OK) {
+    edr_config_free_heap(cfg);
+    *cfg = candidate;
     *mtime_cache = st.st_mtime;
     if (out_reloaded) {
       *out_reloaded = 1;
     }
+  } else {
+    edr_config_free_heap(&candidate);
   }
   return e;
 }
@@ -3012,4 +3104,480 @@ void edr_config_fingerprint(const char *path, char *out_hex, size_t cap) {
   }
   fclose(fp);
   snprintf(out_hex, cap, "%016llx", (unsigned long long)h);
+}
+
+/* Only fields owned by edr_agent_apply_remote_policy are materialized from
+ * memory. All other values (including secrets and trust settings) are retained
+ * from the parsed local source, never copied from environment-derived state. */
+typedef enum { POLICY_BOOL, POLICY_STRING, POLICY_INT, POLICY_U32, POLICY_U64,
+               POLICY_MODE, POLICY_PORTS, POLICY_SUPPRESSION } PolicyValueKind;
+typedef struct { const char *section, *key; size_t offset; PolicyValueKind kind; } PolicyField;
+#define POLICY_FIELD(section, key, member, kind) {section, key, offsetof(EdrConfig, member), POLICY_##kind}
+static const PolicyField policy_fields[] = {
+  POLICY_FIELD("applied_remote_policy", "version", applied_remote_policy.version, STRING),
+  POLICY_FIELD("applied_remote_policy", "hash", applied_remote_policy.hash, STRING),
+  POLICY_FIELD("applied_remote_policy", "sequence", applied_remote_policy.sequence, U64),
+  POLICY_FIELD("preprocessing", "rules_version", preprocessing.rules_version, STRING),
+  POLICY_FIELD("detection_policy", "source", detection_policy.source, STRING),
+  POLICY_FIELD("detection_policy", "audit_id", detection_policy.audit_id, STRING),
+  POLICY_FIELD("detection_policy", "policy_version", detection_policy.policy_version, STRING),
+  POLICY_FIELD("detection_policy", "rollback_version", detection_policy.rollback_version, STRING),
+  POLICY_FIELD("detection_policy", "fp_policy_version", detection_policy.fp_policy_version, STRING),
+  POLICY_FIELD("detection_policy", "fp_rollback_version", detection_policy.fp_rollback_version, STRING),
+  POLICY_FIELD("detection_policy", "rmm_policy_version", detection_policy.rmm_policy_version, STRING),
+  POLICY_FIELD("detection_policy", "rmm_rollback_version", detection_policy.rmm_rollback_version, STRING),
+  POLICY_FIELD("detection_policy", "allow_paths", detection_policy.allow_paths, STRING),
+  POLICY_FIELD("detection_policy", "script_dirs", detection_policy.script_dirs, STRING),
+  POLICY_FIELD("detection_policy", "management_tools", detection_policy.management_tools, STRING),
+  POLICY_FIELD("detection_policy", "fp_feedback", detection_policy.fp_feedback, STRING),
+  POLICY_FIELD("detection_policy", "suppression", detection_policy.suppression_rules, SUPPRESSION),
+  POLICY_FIELD("collection", "etw_enabled", collection.etw_enabled, BOOL),
+  POLICY_FIELD("collection", "etw_dns_client_provider", collection.etw_dns_client_provider, BOOL),
+  POLICY_FIELD("collection", "etw_powershell_provider", collection.etw_powershell_provider, BOOL),
+  POLICY_FIELD("collection", "etw_amsi_provider", collection.etw_amsi_provider, BOOL),
+  POLICY_FIELD("collection", "etw_schannel_provider", collection.etw_schannel_provider, BOOL),
+  POLICY_FIELD("collection", "etw_security_audit_provider", collection.etw_security_audit_provider, BOOL),
+  POLICY_FIELD("collection", "etw_wmi_provider", collection.etw_wmi_provider, BOOL),
+  POLICY_FIELD("collection", "etw_tcpip_provider", collection.etw_tcpip_provider, BOOL),
+  POLICY_FIELD("collection", "etw_firewall_provider", collection.etw_firewall_provider, BOOL),
+  POLICY_FIELD("collection", "max_event_queue_size", collection.max_event_queue_size, U32),
+  POLICY_FIELD("collection", "adaptive_enabled", collection.adaptive_enabled, BOOL),
+  POLICY_FIELD("collection", "adaptive_boost_seconds", collection.adaptive_boost_seconds, U32),
+  POLICY_FIELD("collection", "adaptive_min_severity", collection.adaptive_min_severity, U32),
+  POLICY_FIELD("event_filter", "enabled", event_filter.enabled, BOOL),
+  POLICY_FIELD("event_filter", "version", event_filter.version, STRING),
+  POLICY_FIELD("event_filter", "agent_internal_forensic", event_filter.agent_internal_forensic, BOOL),
+  POLICY_FIELD("event_filter", "low_value_file_process", event_filter.low_value_file_process, BOOL),
+  POLICY_FIELD("event_filter", "low_value_file_suffix", event_filter.low_value_file_suffix, BOOL),
+  POLICY_FIELD("event_filter", "temp_xml", event_filter.temp_xml, BOOL),
+  POLICY_FIELD("event_filter", "low_value_process_names", event_filter.low_value_process_names, STRING),
+  POLICY_FIELD("event_filter", "low_value_suffixes", event_filter.low_value_suffixes, STRING),
+  POLICY_FIELD("event_filter", "temp_xml_patterns", event_filter.temp_xml_patterns, STRING),
+  POLICY_FIELD("event_filter", "agent_internal_patterns", event_filter.agent_internal_patterns, STRING),
+  POLICY_FIELD("detection", "auto_profile", detection.auto_profile, BOOL),
+  POLICY_FIELD("detection", "shellcode_mode", detection.shellcode_mode, INT),
+  POLICY_FIELD("detection", "webshell_mode", detection.webshell_mode, INT),
+  POLICY_FIELD("detection", "pmfe_mode", detection.pmfe_mode, INT),
+  POLICY_FIELD("correlation", "enabled", correlation.enabled, BOOL),
+  POLICY_FIELD("correlation", "inject_feedback_enabled", correlation.inject_feedback_enabled, BOOL),
+  POLICY_FIELD("policy_v2", "credential_mode", policy_v2.credential_mode, MODE),
+  POLICY_FIELD("policy_v2", "lateral_mode", policy_v2.lateral_mode, MODE),
+  POLICY_FIELD("policy_v2", "privilege_mode", policy_v2.privilege_mode, MODE),
+  POLICY_FIELD("policy_v2", "evasion_mode", policy_v2.evasion_mode, MODE),
+  POLICY_FIELD("policy_v2", "persistence_mode", policy_v2.persistence_mode, MODE),
+  POLICY_FIELD("policy_v2", "script_mode", policy_v2.script_mode, MODE),
+  POLICY_FIELD("policy_v2", "webshell_mode", policy_v2.webshell_mode, MODE),
+  POLICY_FIELD("policy_v2", "exfil_mode", policy_v2.exfil_mode, MODE),
+  POLICY_FIELD("policy_v2", "impact_mode", policy_v2.impact_mode, MODE),
+  POLICY_FIELD("policy_v2", "ransomware_behavior", policy_v2.ransomware_behavior, BOOL),
+  POLICY_FIELD("policy_v2", "ransomware_mass_write", policy_v2.ransomware_mass_write, BOOL),
+  POLICY_FIELD("policy_v2", "ransomware_vss", policy_v2.ransomware_vss, BOOL),
+  POLICY_FIELD("policy_v2", "ransomware_spread", policy_v2.ransomware_spread, BOOL),
+  POLICY_FIELD("policy_v2", "ransomware_honey", policy_v2.ransomware_honey, BOOL),
+  POLICY_FIELD("policy_v2", "ransomware_forensic", policy_v2.ransomware_forensic, BOOL),
+  POLICY_FIELD("webshell_detector", "roots", webshell_detector.roots, STRING),
+  POLICY_FIELD("upload", "batch_max_events", upload.batch_max_events, U32),
+  POLICY_FIELD("upload", "batch_max_size_mb", upload.batch_max_size_mb, U32),
+  POLICY_FIELD("upload", "batch_timeout_s", upload.batch_timeout_s, INT),
+  POLICY_FIELD("upload", "max_upload_mbps", upload.max_upload_mbps, U32),
+  POLICY_FIELD("resource_limit", "cpu_limit_percent", resource_limit.cpu_limit_percent, U32),
+  POLICY_FIELD("resource_limit", "memory_limit_mb", resource_limit.memory_limit_mb, U32),
+  POLICY_FIELD("resource_limit", "emergency_cpu_limit", resource_limit.emergency_cpu_limit, U32),
+  POLICY_FIELD("resource_limit", "pmfe_scans_per_min", resource_limit.pmfe_scans_per_min, U32),
+  POLICY_FIELD("resource_limit", "webshell_scan_mb_per_min", resource_limit.webshell_scan_mb_per_min, U32),
+  POLICY_FIELD("resource_limit", "shellcode_packets_per_sec", resource_limit.shellcode_packets_per_sec, U32),
+  POLICY_FIELD("resource_limit", "low_priority_keep_percent_under_pressure", resource_limit.low_priority_keep_percent_under_pressure, U32),
+  POLICY_FIELD("health_monitor", "enabled", health_monitor.enabled, BOOL),
+  POLICY_FIELD("health_monitor", "profile", health_monitor.profile, STRING),
+  POLICY_FIELD("health_monitor", "interval_s", health_monitor.interval_s, U32),
+  POLICY_FIELD("health_monitor", "expires_at_unix_ms", health_monitor.expires_at_unix_ms, U64),
+  POLICY_FIELD("health_monitor", "request_id", health_monitor.request_id, STRING),
+  POLICY_FIELD("command", "allow_dangerous", command.allow_dangerous, BOOL),
+  POLICY_FIELD("command", "allow_rtq_readonly", command.allow_rtq_readonly, BOOL),
+  POLICY_FIELD("command", "allow_lifecycle_maintenance", command.allow_lifecycle_maintenance, BOOL),
+  POLICY_FIELD("command", "rtr_shell_allowlist", command.rtr_shell_allowlist, STRING),
+  POLICY_FIELD("command", "rtr_shell_max_timeout_sec", command.rtr_shell_max_timeout_sec, U32),
+  POLICY_FIELD("command", "signing_public_key_path", command.signing_public_key_path, STRING),
+  POLICY_FIELD("command", "signing_public_key_pem", command.signing_public_key_pem, STRING),
+  POLICY_FIELD("command", "forensic_yara_rules_dir", command.forensic_yara_rules_dir, STRING),
+  POLICY_FIELD("forensic_auto", "enabled", forensic_auto.enabled, BOOL),
+  POLICY_FIELD("forensic_auto", "cooldown_s", forensic_auto.cooldown_s, U32),
+  POLICY_FIELD("forensic_auto", "per_pid_cooldown_s", forensic_auto.per_pid_cooldown_s, U32),
+  POLICY_FIELD("forensic_auto", "max_per_hour", forensic_auto.max_per_hour, U32),
+  POLICY_FIELD("forensic_auto", "trigger_on_p0", forensic_auto.trigger_on_p0, BOOL),
+  POLICY_FIELD("forensic_auto", "collect_process_tree", forensic_auto.collect_process_tree, BOOL),
+  POLICY_FIELD("platform", "http2_enabled", platform.http2_enabled, BOOL),
+  POLICY_FIELD("platform", "http2_require", platform.http2_require, BOOL),
+  POLICY_FIELD("platform", "control_http2_enabled", platform.control_http2_enabled, BOOL),
+  POLICY_FIELD("platform", "control_http2_require", platform.control_http2_require, BOOL),
+  POLICY_FIELD("platform", "control_http1_fallback", platform.control_http1_fallback, BOOL),
+  POLICY_FIELD("platform", "control_stream_enabled", platform.control_stream_enabled, BOOL),
+  POLICY_FIELD("platform", "long_poll_fallback", platform.long_poll_fallback, BOOL),
+  POLICY_FIELD("platform", "report_events_v2_enabled", platform.report_events_v2_enabled, BOOL),
+  POLICY_FIELD("platform", "data_plane_encoding", platform.data_plane_encoding, STRING),
+  POLICY_FIELD("platform", "data_plane_compression", platform.data_plane_compression, STRING),
+  POLICY_FIELD("platform", "control_dict_version", platform.control_dict_version, STRING),
+  POLICY_FIELD("platform", "control_schema_version", platform.control_schema_version, STRING),
+  POLICY_FIELD("platform", "control_profile_id", platform.control_profile_id, STRING),
+  POLICY_FIELD("platform", "qos_dscp", platform.qos_dscp, STRING),
+  POLICY_FIELD("platform", "telemetry_threshold", platform.telemetry_threshold, STRING),
+  POLICY_FIELD("platform", "telemetry_sampling_pct", platform.telemetry_sampling_pct, U32),
+  POLICY_FIELD("platform", "backpressure_enabled", platform.backpressure_enabled, BOOL),
+  POLICY_FIELD("platform", "proxy_mode", platform.proxy_mode, STRING),
+  POLICY_FIELD("platform", "proxy_url", platform.proxy_url, STRING),
+  POLICY_FIELD("platform", "relay_url", platform.relay_url, STRING),
+  POLICY_FIELD("ave", "scan_threads", ave.scan_threads, INT),
+  POLICY_FIELD("ave", "max_file_size_mb", ave.max_file_size_mb, INT),
+  POLICY_FIELD("ave", "sensitivity", ave.sensitivity, STRING),
+  POLICY_FIELD("ave", "behavior_monitor_enabled", ave.behavior_monitor_enabled, BOOL),
+  POLICY_FIELD("attack_surface", "enabled", attack_surface.enabled, BOOL),
+  POLICY_FIELD("attack_surface", "listeners_enabled", attack_surface.listeners_enabled, BOOL),
+  POLICY_FIELD("attack_surface", "public_service_enabled", attack_surface.public_service_enabled, BOOL),
+  POLICY_FIELD("attack_surface", "local_admins_enabled", attack_surface.local_admins_enabled, BOOL),
+  POLICY_FIELD("attack_surface", "services_enabled", attack_surface.services_enabled, BOOL),
+  POLICY_FIELD("attack_surface", "shares_enabled", attack_surface.shares_enabled, BOOL),
+  POLICY_FIELD("attack_surface", "browser_enabled", attack_surface.browser_enabled, BOOL),
+  POLICY_FIELD("attack_surface", "software_enabled", attack_surface.software_enabled, BOOL),
+  POLICY_FIELD("attack_surface", "defender_enabled", attack_surface.defender_enabled, BOOL),
+  POLICY_FIELD("attack_surface", "egress_enabled", attack_surface.egress_enabled, BOOL),
+  POLICY_FIELD("attack_surface", "port_interval_s", attack_surface.port_interval_s, U32),
+  POLICY_FIELD("attack_surface", "conn_interval_s", attack_surface.conn_interval_s, U32),
+  POLICY_FIELD("attack_surface", "service_interval_s", attack_surface.service_interval_s, U32),
+  POLICY_FIELD("attack_surface", "policy_interval_s", attack_surface.policy_interval_s, U32),
+  POLICY_FIELD("attack_surface", "full_snapshot_interval_s", attack_surface.full_snapshot_interval_s, U32),
+  POLICY_FIELD("attack_surface", "outbound_top_n", attack_surface.outbound_top_n, U32),
+  POLICY_FIELD("attack_surface", "egress_top_n", attack_surface.egress_top_n, U32),
+  POLICY_FIELD("attack_surface", "outbound_exclude_loopback", attack_surface.outbound_exclude_loopback, BOOL),
+  POLICY_FIELD("attack_surface", "geoip_db_path", attack_surface.geoip_db_path, STRING),
+  POLICY_FIELD("attack_surface", "firewall_rule_detail_max", attack_surface.firewall_rule_detail_max, U32),
+  POLICY_FIELD("attack_surface", "high_risk_immediate_ports", attack_surface.high_risk_immediate_ports, PORTS),
+  POLICY_FIELD("attack_surface", "etw_refresh_triggers_snapshot", attack_surface.etw_refresh_triggers_snapshot, BOOL),
+  POLICY_FIELD("attack_surface", "etw_refresh_debounce_s", attack_surface.etw_refresh_debounce_s, U32),
+  POLICY_FIELD("attack_surface", "win_listen_cache_ttl_ms", attack_surface.win_listen_cache_ttl_ms, U32),
+  POLICY_FIELD("self_protect", "event_bus_pressure_warn_pct", self_protect.event_bus_pressure_warn_pct, U32),
+  POLICY_FIELD("command.rtr_shell", "allowlist", command.rtr_shell_allowlist, STRING),
+  POLICY_FIELD("command.rtr_shell", "max_timeout_sec", command.rtr_shell_max_timeout_sec, U32),
+};
+#undef POLICY_FIELD
+
+static void policy_string(FILE *out, const char *value) {
+  const unsigned char *p = (const unsigned char *)value;
+  fputc('"', out);
+  for (; *p; ++p) {
+    switch (*p) {
+      case '"': fputs("\\\"", out); break;
+      case '\\': fputs("\\\\", out); break;
+      case '\n': fputs("\\n", out); break;
+      case '\r': fputs("\\r", out); break;
+      case '\t': fputs("\\t", out); break;
+      default:
+        if (*p < 32u || *p == 127u) fprintf(out, "\\u%04x", (unsigned)*p);
+        else fputc(*p, out);
+    }
+  }
+  fputc('"', out);
+}
+
+static void policy_key(FILE *out, const char *key) {
+  const unsigned char *p = (const unsigned char *)key;
+  for (; *p; ++p) if (!isalnum(*p) && *p != '_' && *p != '-') break;
+  if (!*p && key[0]) fputs(key, out);
+  else policy_string(out, key);
+}
+
+static const PolicyField *policy_field(const char *section, const char *key) {
+  size_t i;
+  for (i = 0; i < sizeof(policy_fields) / sizeof(policy_fields[0]); ++i)
+    if (!strcmp(section, policy_fields[i].section) && !strcmp(key, policy_fields[i].key))
+      return &policy_fields[i];
+  return NULL;
+}
+
+static int policy_suppression_string(FILE *out, const char *start, size_t len, size_t cap) {
+  char value[256];
+  if (len >= cap || len >= sizeof(value)) return -1;
+  for (size_t i = 0; i < len; ++i)
+    if ((unsigned char)start[i] < 0x20u) return -1;
+  memcpy(value, start, len); value[len] = 0;
+  policy_string(out, value);
+  return 0;
+}
+
+/* Inverse of load_detection_policy_suppression: reject incomplete compact
+ * rules before they can replace the durable authority file. */
+static int policy_suppression(FILE *out, const EdrConfig *cfg) {
+  const char *start = cfg->detection_policy.suppression_rules;
+  const char *end = memchr(start, 0, sizeof(cfg->detection_policy.suppression_rules));
+  const char *names[] = {"target_rule_id", "process_name", "action", "reason", "contains_all", "contains_none"};
+  const size_t caps[] = {96u, 128u, 32u, 96u};
+  int written = 0;
+  if (!end) return -1;
+  fputc('[', out);
+  while (start < end) {
+    const char *row_end = memchr(start, '\x1e', (size_t)(end - start));
+    const char *fields[6], *ends[6];
+    size_t count = 0;
+    const char *p = start;
+    if (!row_end) row_end = end;
+    if (row_end == start) return -1;
+    do {
+      const char *sep = memchr(p, '\x1f', (size_t)(row_end - p));
+      if (count == 6u) return -1;
+      fields[count] = p; ends[count++] = sep ? sep : row_end;
+      if (!sep) break;
+      p = sep + 1;
+    } while (p <= row_end);
+    if (count != 5u && count != 6u) return -1;
+    size_t action_len = (size_t)(ends[2] - fields[2]);
+    if (!((action_len == 9u && !memcmp(fields[2], "downgrade", 9u)) ||
+          (action_len == 4u && !memcmp(fields[2], "drop", 4u)))) return -1;
+    if (written++) fputs(", ", out);
+    fputc('{', out);
+    for (size_t i = 0; i < count; ++i) {
+      if (i) fputs(", ", out);
+      fprintf(out, "%s = ", names[i]);
+      if (i < 4u) {
+        if (policy_suppression_string(out, fields[i], (size_t)(ends[i] - fields[i]), caps[i])) return -1;
+      } else {
+        int tokens = 0;
+        p = fields[i];
+        fputc('[', out);
+        while (p < ends[i]) {
+          const char *sep = memchr(p, '\x1d', (size_t)(ends[i] - p));
+          const char *token_end = sep ? sep : ends[i];
+          if (token_end == p || (sep && sep + 1 == ends[i])) return -1;
+          if (tokens++) fputs(", ", out);
+          if (policy_suppression_string(out, p, (size_t)(token_end - p), 256u)) return -1;
+          p = sep ? sep + 1 : ends[i];
+        }
+        fputc(']', out);
+      }
+    }
+    fputc('}', out);
+    if (row_end != end && row_end + 1 == end) return -1;
+    start = row_end == end ? end : row_end + 1;
+  }
+  fputc(']', out);
+  return ferror(out) ? -1 : 0;
+}
+
+static int policy_value(FILE *out, const PolicyField *field, const EdrConfig *cfg) {
+  const void *value = (const char *)cfg + field->offset;
+  static const char *modes[] = {"off", "observe", "alert", "block"};
+  size_t i;
+  switch (field->kind) {
+    case POLICY_BOOL: fputs(*(const bool *)value ? "true" : "false", out); break;
+    case POLICY_STRING: policy_string(out, (const char *)value); break;
+    case POLICY_INT: fprintf(out, "%d", *(const int *)value); break;
+    case POLICY_U32: fprintf(out, "%u", *(const uint32_t *)value); break;
+    case POLICY_U64: fprintf(out, "%llu", (unsigned long long)*(const uint64_t *)value); break;
+    case POLICY_MODE: {
+      int mode = *(const int *)value;
+      policy_string(out, modes[mode >= 0 && mode <= 3 ? mode : 2]);
+      break;
+    }
+    case POLICY_PORTS:
+      fputc('[', out);
+      for (i = 0; i < cfg->attack_surface.high_risk_immediate_ports_count; ++i) {
+        if (i) fputs(", ", out);
+        fprintf(out, "%u", cfg->attack_surface.high_risk_immediate_ports[i]);
+      }
+      fputc(']', out);
+      break;
+    case POLICY_SUPPRESSION: return policy_suppression(out, cfg);
+  }
+  return ferror(out) ? -1 : 0;
+}
+
+static int policy_table(FILE *, toml_table_t *, const char *, const EdrConfig *, unsigned, int);
+static int policy_array(FILE *out, toml_array_t *arr, unsigned depth) {
+  int i;
+  if (depth > 64u) return -1;
+  fputc('[', out);
+  for (i = 0; i < toml_array_nelem(arr); ++i) {
+    toml_raw_t raw = toml_raw_at(arr, i);
+    if (i) fputs(", ", out);
+    if (raw) fputs(raw, out);
+    else if (toml_array_at(arr, i)) {
+      if (policy_array(out, toml_array_at(arr, i), depth + 1u)) return -1;
+    } else if (toml_table_at(arr, i)) {
+      if (policy_table(out, toml_table_at(arr, i), "", NULL, depth + 1u, 1)) return -1;
+    } else return -1;
+  }
+  fputc(']', out);
+  return 0;
+}
+
+/* TOML inline tables preserve unknown nested keys and arrays of tables. */
+static int policy_table(FILE *out, toml_table_t *table, const char *section,
+                        const EdrConfig *cfg, unsigned depth, int inlined) {
+  int i, written = 0;
+  size_t n;
+  const char *key;
+  if (depth > 64u) return -1;
+  if (inlined) fputc('{', out);
+  for (i = 0; table && (key = toml_key_in(table, i)) != NULL; ++i) {
+    const PolicyField *field = cfg ? policy_field(section, key) : NULL;
+    toml_raw_t raw = toml_raw_in(table, key);
+    if (inlined && written++) fputs(", ", out);
+    policy_key(out, key); fputs(" = ", out);
+    if (field) {
+      if (policy_value(out, field, cfg)) return -1;
+    }
+    else if (raw) fputs(raw, out);
+    else if (toml_array_in(table, key)) {
+      if (policy_array(out, toml_array_in(table, key), depth + 1u)) return -1;
+    } else if (toml_table_in(table, key)) {
+      char child[512];
+      if (snprintf(child, sizeof(child), "%s.%s", section, key) >= (int)sizeof(child)) return -1;
+      if (policy_table(out, toml_table_in(table, key), child, cfg, depth + 1u, 1)) return -1;
+    } else return -1;
+    if (!inlined) fputc('\n', out);
+  }
+  for (n = 0; cfg && n < sizeof(policy_fields) / sizeof(policy_fields[0]); ++n) {
+    const PolicyField *field = &policy_fields[n];
+    if (strcmp(section, field->section) || (table && toml_key_exists(table, field->key))) continue;
+    /* Do not turn the legacy env-only correlation configuration into an
+     * explicit disabled policy unless a remote/local policy configured it. */
+    if (!strcmp(section, "correlation") && !cfg->correlation.configured) continue;
+    if (inlined && written++) fputs(", ", out);
+    policy_key(out, field->key); fputs(" = ", out);
+    if (policy_value(out, field, cfg)) return -1;
+    if (!inlined) fputc('\n', out);
+  }
+  if (inlined) fputc('}', out);
+  return ferror(out) ? -1 : 0;
+}
+
+static FILE *config_atomic_open(const char *path, char *tmp, size_t cap) {
+  static unsigned serial;
+  unsigned attempt;
+  int fd;
+  for (attempt = 0; attempt < 16u; ++attempt) {
+#ifdef _WIN32
+    int pid = _getpid();
+#else
+    int pid = (int)getpid();
+#endif
+    if (snprintf(tmp, cap, "%s.tmp.%d.%u", path, pid, ++serial) >= (int)cap) return NULL;
+#ifdef _WIN32
+    fd = _open(tmp, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+#else
+    fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0600);
+#endif
+    if (fd >= 0) {
+#ifdef _WIN32
+      FILE *out = _fdopen(fd, "wb");
+      if (!out) { _close(fd); remove(tmp); }
+#else
+      FILE *out = fdopen(fd, "wb");
+      if (!out) { close(fd); remove(tmp); }
+#endif
+      return out;
+    }
+    if (errno != EEXIST) return NULL;
+  }
+  return NULL;
+}
+
+static int config_atomic_finish(FILE *out, const char *tmp, const char *path, int failed) {
+  if (ferror(out) || fflush(out)) failed = 1;
+#ifdef _WIN32
+  if (_commit(_fileno(out))) failed = 1;
+#else
+  if (fsync(fileno(out))) failed = 1;
+#endif
+  if (fclose(out)) failed = 1;
+  if (!failed) {
+#ifdef _WIN32
+    if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) failed = 1;
+#else
+    if (rename(tmp, path)) failed = 1;
+    if (!failed) {
+      char parent[2304];
+      char *slash;
+      int dir;
+      snprintf(parent, sizeof(parent), "%s", path);
+      slash = strrchr(parent, '/');
+      if (slash) { if (slash == parent) slash[1] = 0; else *slash = 0; }
+      else snprintf(parent, sizeof(parent), ".");
+      dir = open(parent, O_RDONLY);
+      if (dir < 0) failed = 1;
+      else { if (fsync(dir)) failed = 1; close(dir); }
+    }
+#endif
+  }
+  if (failed) remove(tmp);
+  return failed ? -1 : 0;
+}
+
+int edr_config_atomic_copy(const char *source, const char *path) {
+  char tmp[2304];
+  unsigned char buf[8192];
+  size_t n;
+  int failed;
+  FILE *in, *out;
+  if (!source || !path || !(in = fopen(source, "rb"))) return -1;
+  out = config_atomic_open(path, tmp, sizeof(tmp));
+  if (!out) { fclose(in); return -1; }
+  while ((n = fread(buf, 1, sizeof(buf), in)) != 0u)
+    if (fwrite(buf, 1, n, out) != n) break;
+  failed = ferror(in) || ferror(out);
+  if (fclose(in)) failed = 1;
+  return config_atomic_finish(out, tmp, path, failed);
+}
+
+int edr_config_save_effective_policy(const char *source, const char *path, const EdrConfig *cfg) {
+  char error[256], tmp[2304];
+  toml_table_t *root;
+  FILE *out;
+  const char *key;
+  int i, failed = 0;
+  size_t n, prev;
+  if (!source || !path || !cfg) return -1;
+  root = edr_config_parse_file_compat(source, error, sizeof(error));
+  if (!root) return -1;
+  out = config_atomic_open(path, tmp, sizeof(tmp));
+  if (!out) { toml_free(root); return -1; }
+  fputs("# Local configuration with the last applied remote policy.\n", out);
+  /* Write root scalars before any section headers. */
+  for (i = 0; (key = toml_key_in(root, i)) != NULL; ++i) {
+    if (toml_table_in(root, key)) continue;
+    policy_key(out, key); fputs(" = ", out);
+    if (toml_raw_in(root, key)) fputs(toml_raw_in(root, key), out);
+    else if (policy_array(out, toml_array_in(root, key), 0)) failed = 1;
+    fputc('\n', out);
+  }
+  for (i = 0; (key = toml_key_in(root, i)) != NULL; ++i) {
+    toml_table_t *table = toml_table_in(root, key);
+    if (!table) continue;
+    fputs("\n[", out); policy_key(out, key); fputs("]\n", out);
+    if (policy_table(out, table, key, cfg, 0, 0)) failed = 1;
+  }
+  for (n = 0; n < sizeof(policy_fields) / sizeof(policy_fields[0]); ++n) {
+    const char *section = policy_fields[n].section;
+    if (strchr(section, '.') || toml_table_in(root, section)) continue;
+    for (prev = 0; prev < n; ++prev) if (!strcmp(section, policy_fields[prev].section)) break;
+    if (prev != n || (!strcmp(section, "correlation") && !cfg->correlation.configured)) continue;
+    fprintf(out, "\n[%s]\n", section);
+    if (policy_table(out, NULL, section, cfg, 0, 0)) failed = 1;
+  }
+  toml_free(root);
+  /* Parse our complete output before replacing the authority file. This avoids
+   * both truncation and partial writes becoming the new recovery source. */
+  if (fflush(out)) failed = 1;
+  if (!failed) {
+    root = edr_config_parse_file_compat(tmp, error, sizeof(error));
+    if (!root) failed = 1;
+    else toml_free(root);
+  }
+  return config_atomic_finish(out, tmp, path, failed);
+}
+
+int edr_config_signature_required(const EdrConfig *cfg) {
+  const char *v = getenv("EDR_AGENT_CONFIG_SIGNATURE_REQUIRED");
+  if (v && (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y')) {
+    return 1;
+  }
+  return cfg && cfg->config_signing.signature_required;
 }
