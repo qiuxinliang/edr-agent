@@ -155,6 +155,163 @@ static void test_window_recovery_terminal_peers(int64_t base) {
   }
 }
 
+/* Natural b-tree boundary, not a trigger-generated FULL. The original record
+ * uses overflow pages; both growing state/gap and clearing its plan can require
+ * an extra local b-tree page. Twelve identically sized owners leave no peer
+ * whose ordinary retry can provide headroom. */
+static void test_window_recovery_natural_full(int enforce) {
+  const int64_t base = INT64_C(1793100000000000000);
+  static const char *queries[] = {
+    "SELECT * FROM artifacts ORDER BY artifact_id",
+    "SELECT * FROM context_facts ORDER BY fact_id",
+    "SELECT * FROM context_reference_projection ORDER BY artifact_id",
+    ("SELECT candidate_id,event_time_ns,context_post_until_ns,alert_context_protect_until_active_ms,"
+      "context_window_protect_until_active_ms,retention_policy_version,local_retention_state,cmdline FROM p0_candidates ORDER BY candidate_id")
+  };
+  /* terminal, live->capacity interruption, spare pages, pinned reader,
+   * activation gap, UTF-8 gap, third UPDATE refusal, phase-2 fence/drain,
+   * third COMMIT refusal, serial-header mismatch, UTF-16 inapplicability. */
+  for (unsigned mode = 0; mode < 11u; ++mode) {
+    char path[640], before[4][65], after[65]; sqlite3 *db = NULL, *reader = NULL;
+    EdrBehaviorRecord candidate;
+    edr_local_evidence_cache_test_set_now_unix_ns(base);
+    edr_local_evidence_cache_test_set_retention_monotonic_ms(1000);
+    s_test_monotonic_ns = UINT64_C(1000000000);
+    assert(make_test_sqlite_path(path, sizeof(path)) == 0);
+    if (mode == 10) {
+      assert(sqlite3_open(path, &db) == SQLITE_OK);
+      compact_exec(db, "PRAGMA encoding='UTF-16le';CREATE TABLE encoding_marker(x);");
+      assert(sqlite3_close(db) == SQLITE_OK); db = NULL;
+    }
+    assert(edr_local_evidence_cache_open(path, 8, 72) == 0);
+    for (unsigned i = 0; i < 12; ++i) {
+      init_window_replacement_candidate(&candidate, i, base);
+      edr_local_evidence_cache_record_behavior(&candidate);
+    }
+    EdrBehaviorRecord file = candidate;
+    file.type = EDR_EVENT_FILE_WRITE; file.net_dport = 0; file.net_dst[0] = '\0';
+    file.event_time_ns = base + INT64_C(1000000000);
+    strcpy(file.event_id, "natural-full-saved-file"); strcpy(file.file_path, "C:\\UserData\\natural-full.bin");
+    assert(!edr_local_evidence_cache_is_candidate(&file));
+    edr_local_evidence_cache_record_behavior(&file);
+    edr_local_evidence_cache_close(); assert(sqlite3_open(path, &db) == SQLITE_OK);
+    if (mode == 7) {
+      EdrContextStore store; EdrContextRetirement retired;
+      retention_group_fixture(db, "resume", 1, 1, 1, 1);
+      compact_exec(db, "WITH RECURSIVE n(x) AS(VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<64) "
+          "INSERT INTO context_facts SELECT printf('natural-retire-%d',x),'retention-endpoint','retention-tenant','{}',1,1 FROM n;");
+      for (unsigned i = 1; i <= 64; ++i) {
+        char fact[40]; snprintf(fact, sizeof(fact), "natural-retire-%u", i);
+        retention_ref_fixture(db, "resume", fact, 1);
+      }
+      assert(edr_context_store_open(&store, db) == 0);
+      for (unsigned turn = 0; compact_scalar(db, "SELECT count(*) FROM context_retirement_progress WHERE phase=2") == 0; ++turn) {
+        int retirement_rc = retirement_test_step(&store, 16u, 0, 1, &retired);
+        if (retirement_rc != 2 || turn >= 64) fprintf(stderr, "natural phase2 setup turn=%u rc=%d cause=%s\n", turn, retirement_rc, store.error);
+        assert(turn < 64 && retirement_rc == 2);
+      }
+      assert(compact_scalar(db, "PRAGMA user_version") == 4);
+      s_test_pressure = true; /* Inspect startup before the separate drain owner. */
+    }
+    const char *old_gap = mode == 4 ? "activation_gap" : mode == 5 ? "\xe5\x90\xaf\xe5\x8a\xa8" :
+        mode == 9 ? "012345678901234567890123456789012345678901234567890123456789" : "";
+    sqlite3_stmt *st = NULL;
+    assert(sqlite3_prepare_v2(db, "UPDATE p0_candidates SET context_window_gap_reason=?1,"
+        "cmdline=replace(hex(zeroblob(?2)),'00','p') WHERE context_window_state='active'", -1, &st, NULL) == SQLITE_OK);
+    sqlite3_bind_text(st, 1, old_gap, -1, SQLITE_STATIC);
+    sqlite3_bind_int(st, 2, 3732 - (int)strlen(old_gap));
+    assert(sqlite3_step(st) == SQLITE_DONE); sqlite3_finalize(st);
+    if (mode == 6) compact_exec(db, "CREATE TRIGGER sized_retry_refused BEFORE UPDATE OF context_window_spec ON p0_candidates "
+        "WHEN substr(NEW.context_window_spec,1,4)='null' BEGIN SELECT RAISE(ABORT,'sized retry refused'); END;");
+    if (mode == 9 || mode == 10) compact_exec(db, "CREATE TABLE sized_forced_full(payload);"
+        "CREATE TRIGGER sized_forced_full BEFORE UPDATE OF context_window_spec ON p0_candidates "
+        "WHEN substr(NEW.context_window_spec,1,4)!='null' BEGIN INSERT INTO sized_forced_full VALUES(zeroblob(2097152)); END;");
+    startup_fill_pages(db, 256);
+    for (unsigned i = 0; i < 4u; ++i) compact_startup_rowset_hash(db, queries[i], before[i]);
+    if (mode == 3) {
+      assert(sqlite3_open_v2(path, &reader, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK);
+      compact_exec(reader, "BEGIN;");
+      assert(compact_scalar(reader, "SELECT count(*) FROM p0_candidates WHERE context_window_state='active'") == 12);
+    }
+    sqlite3_vfs failure_vfs;
+    if (mode == 8) {
+      window_budget_commit_denied = 0;
+      retention_bench_vfs_parent = sqlite3_vfs_find(NULL); assert(retention_bench_vfs_parent);
+      failure_vfs = *retention_bench_vfs_parent; failure_vfs.pNext = NULL;
+      failure_vfs.zName = "window-sized-commit-refusal";
+      failure_vfs.szOsFile += (int)sizeof(RetentionBenchFile); failure_vfs.xOpen = window_budget_failure_open;
+      window_budget_failure_methods = retention_bench_methods; window_budget_failure_methods.xWrite = window_budget_commit_write;
+      assert(sqlite3_vfs_register(&failure_vfs, 1) == SQLITE_OK);
+    }
+    edr_local_evidence_cache_test_set_window_recovery_identity(mode == 1 ? 1 : 0);
+    int rc = edr_local_evidence_cache_open(path, mode == 2 ? 2 : 1, 72);
+    if (mode == 8) {
+      assert(sqlite3_vfs_register(retention_bench_vfs_parent, 1) == SQLITE_OK);
+      assert(sqlite3_vfs_unregister(&failure_vfs) == SQLITE_OK && window_budget_commit_denied);
+    }
+    EdrEvidenceCacheStatus status; edr_local_evidence_cache_get_status(&status);
+    printf("window_natural_full mode=%u open=%d windows=%u sized=%lld error=%s\n", mode, rc, status.context_windows_used,
+        (long long)compact_scalar(db, "SELECT count(*) FROM p0_candidates WHERE trim(context_window_spec)='null'"), status.last_error); fflush(stdout);
+    if (enforce) {
+      const int fails = mode == 6 || mode >= 8;
+      assert((rc == 0) == !fails);
+      assert(!status.context_windows_used);
+      for (unsigned i = 0; i < 4u; ++i) {
+        compact_startup_rowset_hash(db, queries[i], after); assert(!strcmp(before[i], after));
+      }
+      if (fails) {
+        assert(strstr(status.last_error, "first sqlite=13 FULL") && strstr(status.last_error, "sized retry"));
+        if (mode == 8) assert(strstr(status.last_error, "disk I/O error"));
+        if (mode == 9 || mode == 10) assert(compact_scalar(db, "SELECT count(*) FROM sized_forced_full") == 0);
+        if (mode == 10) assert(strstr(status.last_error, "UTF-8"));
+        assert(compact_scalar(db, "SELECT count(*) FROM p0_candidates WHERE context_window_state='active'") == 12);
+      } else {
+        assert(compact_scalar(db, "SELECT count(*) FROM p0_candidates WHERE context_window_state='interrupted'") == 12);
+        if (mode != 2) {
+          assert(compact_scalar(db, "PRAGMA page_count") == 256);
+          sqlite3_int64 sized = compact_scalar(db, "SELECT count(*) FROM p0_candidates WHERE trim(context_window_spec)='null'");
+          assert(mode == 5 || mode == 7 ? sized > 0 : sized == 12);
+        }
+        const char *gap = mode == 1 ? "window_capacity_replaced" : mode == 4 ?
+            "activation_gap+live_generation_unverified" : "live_generation_unverified";
+        assert(sqlite3_prepare_v2(db, "SELECT count(*) FROM p0_candidates WHERE context_window_gap_reason=?1", -1, &st, NULL) == SQLITE_OK);
+        sqlite3_bind_text(st, 1, gap, -1, SQLITE_STATIC); assert(sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0) == 12); sqlite3_finalize(st);
+        if (reader) {
+          assert(compact_scalar(reader, "SELECT count(*) FROM p0_candidates WHERE context_window_state='active'") == 12);
+          assert(status.wal_bytes > 0);
+        }
+        edr_local_evidence_cache_close();
+        assert(edr_local_evidence_cache_open(path, mode == 2 ? 2 : 1, 72) == 0);
+        assert_file_scope_activation_gap(&candidate, base, mode == 4, 1);
+        edr_local_evidence_cache_record_behavior(&candidate);
+        assert(compact_scalar(db, "SELECT count(*) FROM p0_candidates WHERE context_window_state='active'") == 0);
+        for (unsigned i = 0; i < 4u; ++i) {
+          compact_startup_rowset_hash(db, queries[i], after); assert(!strcmp(before[i], after));
+        }
+      }
+      assert(compact_scalar(db, "SELECT count(*) FROM pragma_integrity_check WHERE integrity_check!='ok'") == 0);
+      if (mode == 7) {
+        assert(compact_scalar(db, "PRAGMA user_version") == 4);
+        assert(compact_scalar(db, "SELECT count(*) FROM context_retirement_progress WHERE candidate_id='resume' AND phase=2") == 1);
+        assert(sqlite3_exec(db, "UPDATE p0_candidates SET local_retention_state='retained' WHERE candidate_id='resume'", NULL, NULL, NULL) != SQLITE_OK);
+        s_test_pressure = false;
+        for (unsigned turn = 0; turn < 16 && compact_scalar(db, "SELECT count(*) FROM p0_candidates WHERE candidate_id='resume'"); ++turn)
+          retention_poll();
+        assert(compact_scalar(db, "SELECT count(*) FROM p0_candidates WHERE candidate_id='resume'") == 0);
+        assert(compact_scalar(db, "SELECT count(*) FROM p0_candidates WHERE context_window_state='interrupted'") == 12);
+        assert(compact_scalar(db, "PRAGMA user_version") == 1);
+      }
+    }
+    s_test_pressure = false;
+    edr_local_evidence_cache_close();
+    if (reader) { compact_exec(reader, "ROLLBACK;"); assert(sqlite3_close(reader) == SQLITE_OK); }
+    assert(sqlite3_close(db) == SQLITE_OK); cleanup_test_sqlite_path(path);
+    edr_local_evidence_cache_test_set_window_recovery_identity(-1);
+  }
+  edr_local_evidence_cache_test_set_now_unix_ns(0);
+  edr_local_evidence_cache_test_set_retention_monotonic_ms(-1);
+}
+
 static void test_window_recovery_budget(int enforce) {
   const int64_t base=INT64_C(1793100000000000000);
   char queue_path[640];assert(make_test_sqlite_path(queue_path,sizeof(queue_path))==0);
@@ -274,7 +431,10 @@ static void test_window_recovery_budget(int enforce) {
     }
     edr_local_evidence_cache_close();assert(sqlite3_close(db)==SQLITE_OK);cleanup_test_sqlite_path(path);
   }
-  if (enforce) test_window_recovery_terminal_peers(base);
+  if (enforce) {
+    test_window_recovery_terminal_peers(base);
+    test_window_recovery_natural_full(1);
+  }
   test_unsetenv("EDR_EVIDENCE_CONTEXT_WINDOW_S");
   edr_local_evidence_cache_test_set_window_recovery_identity(-1);
   edr_local_evidence_cache_test_set_retention_monotonic_ms(-1);

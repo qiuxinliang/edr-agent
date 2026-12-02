@@ -8992,6 +8992,14 @@ static int64_t context_window_until(int64_t now_ns) {
 }
 
 #if defined(EDR_HAVE_SQLITE)
+/* Keep the stored gap expression authoritative for both ordinary recovery and
+ * its capacity-only record-size calculation. */
+#define WINDOW_METADATA_GAP_SQL \
+    "CASE WHEN ?3='' THEN context_window_gap_reason " \
+    "WHEN ?3='activation_gap' OR substr(?3,1,15)='activation_gap+' THEN ?3 " \
+    "WHEN context_window_gap_reason='activation_gap' OR substr(context_window_gap_reason,1,15)='activation_gap+' " \
+    "THEN 'activation_gap+'||?3 ELSE ?3 END"
+
 /* Queryable owner metadata is bounded by one candidate and two exact process
  * tuples. No payload copy, extra queue, or automatic upload is introduced. */
 static int window_metadata_set(const char *id, const char *state,
@@ -9000,10 +9008,7 @@ static int window_metadata_set(const char *id, const char *state,
   const char *stage = "prepare";
   int rc = sqlite3_prepare_v2(s_db, "UPDATE p0_candidates SET context_window_state=?1,"
       "context_window_spec=CASE WHEN ?2 IS NULL THEN context_window_spec ELSE ?2 END,"
-      "context_window_gap_reason=CASE WHEN ?3='' THEN context_window_gap_reason "
-      "WHEN ?3='activation_gap' OR substr(?3,1,15)='activation_gap+' THEN ?3 "
-      "WHEN context_window_gap_reason='activation_gap' OR substr(context_window_gap_reason,1,15)='activation_gap+' "
-      "THEN 'activation_gap+'||?3 ELSE ?3 END WHERE candidate_id=?4;", -1, &st, NULL);
+      "context_window_gap_reason=" WINDOW_METADATA_GAP_SQL " WHERE candidate_id=?4;", -1, &st, NULL);
   if (rc == SQLITE_OK) {
     bind_text(st, 1, state);
     if (spec) bind_text(st, 2, spec); else sqlite3_bind_null(st, 2);
@@ -9030,6 +9035,83 @@ static int window_metadata_set(const char *id, const char *state,
   sqlite3_finalize(st);
   return ok ? 0 : rc;
 }
+
+/* A shorter SQLite record is not necessarily cheaper: crossing from overflow
+ * storage back to local payload can require a new b-tree page. After both
+ * existing FULL attempts, consume only a verified terminal execution plan as
+ * JSON null plus whitespace. Preserve each TEXT serial-type varint width and
+ * the combined data length, hence the existing record payload/header sizes.
+ * No new state/format is introduced: terminal plans were already consumable.
+ * This is not a guarantee of space (old appended defaults, indexes or triggers
+ * can still allocate); the normal pager limit, commit and rollback remain final. */
+static unsigned window_metadata_text_header(unsigned bytes) {
+  unsigned serial = 13u + 2u * bytes, width = 1u;
+  while (serial >= 128u) { serial >>= 7u; ++width; }
+  return width;
+}
+
+static int window_metadata_set_same_size(const char *id, const char *state,
+                                        const char *verified_spec, const char *gap) {
+  sqlite3_stmt *st = NULL;
+  int rc = sqlite3_prepare_v2(s_db, "PRAGMA encoding;", -1, &st, NULL);
+  if (rc == SQLITE_OK) rc = sqlite3_step(st);
+  if (rc != SQLITE_ROW) goto query_failed;
+  const char *encoding = (const char *)sqlite3_column_text(st, 0);
+  if (!encoding) { rc = sqlite3_errcode(s_db); goto query_failed; }
+  int utf8 = !strcmp(encoding, "UTF-8");
+  sqlite3_finalize(st); st = NULL;
+  if (!utf8) {
+    set_error("window size-preserving recovery requires UTF-8");
+    /* This optional representation is inapplicable; keep the original FULL
+     * eligible for the existing terminal-peer recovery path. */
+    return SQLITE_FULL;
+  }
+  rc = sqlite3_prepare_v2(s_db, "SELECT context_window_state,context_window_spec,"
+      "context_window_gap_reason," WINDOW_METADATA_GAP_SQL
+      " FROM p0_candidates WHERE candidate_id=?4;", -1, &st, NULL);
+  if (rc == SQLITE_OK) rc = sqlite3_bind_text(st, 3, gap, -1, SQLITE_TRANSIENT);
+  if (rc == SQLITE_OK) rc = sqlite3_bind_text(st, 4, id, -1, SQLITE_TRANSIENT);
+  if (rc == SQLITE_OK) rc = sqlite3_step(st);
+  if (rc != SQLITE_ROW && rc != SQLITE_DONE) goto query_failed;
+  unsigned bytes[4] = {0}; int valid = rc == SQLITE_ROW;
+  for (unsigned i = 0; valid && i < 4u; ++i) {
+    if (sqlite3_column_type(st, (int)i) != SQLITE_TEXT) { valid = 0; break; }
+    const char *text = (const char *)sqlite3_column_text(st, (int)i);
+    if (!text) { rc = sqlite3_errcode(s_db); goto query_failed; }
+    int size = sqlite3_column_bytes(st, (int)i);
+    valid = size >= 0 && size <= 1024 && strlen(text) == (size_t)size;
+    if (valid) bytes[i] = (unsigned)size;
+  }
+  if (valid) valid = !strcmp((const char *)sqlite3_column_text(st, 0), "active") &&
+      !strcmp((const char *)sqlite3_column_text(st, 1), verified_spec) &&
+      (!strcmp(state, "interrupted") || !strcmp(state, "expired"));
+  sqlite3_finalize(st);
+  if (!valid) {
+    set_error("window size-preserving recovery owner unavailable or changed");
+    return rc == SQLITE_ROW || rc == SQLITE_DONE ? SQLITE_MISMATCH : rc;
+  }
+  unsigned state_bytes = (unsigned)strlen(state);
+  int size = (int)(bytes[0] + bytes[1] + bytes[2]) - (int)(state_bytes + bytes[3]);
+  if (size < 4 || size > 1024 ||
+      window_metadata_text_header(bytes[0]) != window_metadata_text_header(state_bytes) ||
+      window_metadata_text_header(bytes[1]) != window_metadata_text_header((unsigned)size) ||
+      window_metadata_text_header(bytes[2]) != window_metadata_text_header(bytes[3])) {
+    set_error("window size-preserving recovery has no equal-size terminal plan");
+    return SQLITE_FULL;
+  }
+  char consumed[1025];
+  memcpy(consumed, "null", 4u); memset(consumed + 4u, ' ', (size_t)size - 4u); consumed[size] = '\0';
+  return window_metadata_set(id, state, consumed, gap);
+query_failed:
+  {
+    char error[160];
+    if (rc == SQLITE_OK) rc = SQLITE_NOMEM;
+    snprintf(error, sizeof(error), "window size-preserving recovery read sqlite=%d: %.90s", rc, sqlite3_errmsg(s_db));
+    sqlite3_finalize(st); set_error(error); return rc;
+  }
+}
+
+#undef WINDOW_METADATA_GAP_SQL
 
 static int window_plan_has_victim(const ContextWindowPlan *plan, const char *id) {
   for (unsigned i = 0; i < plan->victim_count; ++i)
@@ -9232,7 +9314,7 @@ static int sqlite_recover_one_window(const char *id, const char *endpoint,
   }
   const int terminal = decoded && strcmp(state, "active") != 0;
   if (terminal_only && !terminal) return WINDOW_RECOVERY_STOP_AT_LIVE;
-  int retry_rc = SQLITE_OK;
+  int retry_rc = SQLITE_OK, sized_retry = 0;
   if (!sqlite_database_write_allow(16384u) || exec_sql("BEGIN IMMEDIATE;") != 0) {
     set_error("window recovery metadata capacity unavailable; owner preserved"); return -1;
   }
@@ -9255,8 +9337,21 @@ static int sqlite_recover_one_window(const char *id, const char *endpoint,
       state = "interrupted";
       gap = "window_capacity_replaced";
     }
-    if (!sqlite_database_write_allow(16384u) || exec_sql("BEGIN IMMEDIATE;") != 0 ||
-        (retry_rc = window_metadata_set(id, state, "", gap)) != 0) goto recovery_failed;
+    if (!sqlite_database_write_allow(16384u) || exec_sql("BEGIN IMMEDIATE;") != 0)
+      goto recovery_failed;
+    retry_rc = window_metadata_set(id, state, "", gap);
+    if (retry_rc != 0) {
+      if ((retry_rc & 0xff) != SQLITE_FULL) goto recovery_failed;
+      sqlite_rollback_silent();
+      if (!sqlite3_get_autocommit(s_db)) {
+        set_error("window recovery second SQLITE_FULL rollback unconfirmed; owner preserved");
+        goto recovery_failed;
+      }
+      sized_retry = 1;
+      if (!sqlite_database_write_allow(16384u) || exec_sql("BEGIN IMMEDIATE;") != 0 ||
+          (retry_rc = window_metadata_set_same_size(id, state, spec, gap)) != 0)
+        goto recovery_failed;
+    }
   }
   if ((!strcmp(state, "active") && plan_context_window_slots(&plan) != 0) ||
       exec_sql("COMMIT;") != 0) goto recovery_failed;
@@ -9270,8 +9365,8 @@ recovery_failed:
     sqlite_rollback_silent();
     if ((metadata_rc & 0xff) == SQLITE_FULL) {
       char error[160];
-      snprintf(error, sizeof(error), "window recovery first sqlite=%d FULL; retry: %.80s",
-          metadata_rc, retry_error);
+      snprintf(error, sizeof(error), "window recovery first sqlite=%d FULL; %s: %.80s",
+          metadata_rc, sized_retry ? "retry sqlite=13; sized retry" : "retry", retry_error);
       set_error(error);
     }
     if (terminal && (retry_rc & 0xff) == SQLITE_FULL && sqlite3_get_autocommit(s_db))
