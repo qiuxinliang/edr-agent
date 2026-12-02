@@ -21,6 +21,21 @@ edr_apply_test_warnings(test_registry_producer_observation)
 add_test(NAME registry_producer_observation COMMAND test_registry_producer_observation)
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
+if(UNIX)
+  add_test(NAME linux_isolation_nft_recovery_adapter
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_linux_isolation_recovery.py)
+  add_test(NAME linux_isolation_iptables_recovery_adapter
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_linux_isolation_iptables.py)
+  set_tests_properties(linux_isolation_nft_recovery_adapter linux_isolation_iptables_recovery_adapter
+    PROPERTIES TIMEOUT 30)
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_test(NAME linux_isolation_readonly_observation
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_linux_isolation_observation.py)
+  set_tests_properties(linux_isolation_readonly_observation PROPERTIES TIMEOUT 60)
+endif()
+
 add_test(NAME evidence_storage_inventory
   COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_evidence_storage_inventory.py)
 set_tests_properties(evidence_storage_inventory PROPERTIES TIMEOUT 30)
@@ -154,6 +169,15 @@ target_include_directories(test_forensic_path_lifecycle PRIVATE ${CMAKE_SOURCE_D
 edr_apply_test_warnings(test_forensic_path_lifecycle)
 add_test(NAME forensic_path_lifecycle COMMAND test_forensic_path_lifecycle)
 
+add_executable(test_managed_ransom_bait
+  ${CMAKE_CURRENT_SOURCE_DIR}/test_managed_ransom_bait.c
+  ${CMAKE_SOURCE_DIR}/src/detection/managed_ransom_bait.c
+  ${CMAKE_SOURCE_DIR}/src/forensic/forensic_path.c
+  ${CMAKE_SOURCE_DIR}/src/command/sha256.c)
+target_include_directories(test_managed_ransom_bait PRIVATE ${CMAKE_SOURCE_DIR}/include)
+edr_apply_test_warnings(test_managed_ransom_bait)
+add_test(NAME managed_ransom_bait COMMAND test_managed_ransom_bait)
+
 add_executable(test_response_forensic_paths
   ${CMAKE_CURRENT_SOURCE_DIR}/test_response_forensic_paths.c
   ${CMAKE_SOURCE_DIR}/src/response/response_utils.c
@@ -283,10 +307,21 @@ endif()
 
 if(NOT WIN32)
   add_executable(test_attack_surface_policy test_attack_surface_policy.c
-    ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_report.c)
+    ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_report.c
+    ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_linux.c)
   target_link_libraries(test_attack_surface_policy PRIVATE edr_egress_policy Threads::Threads)
   edr_apply_test_warnings(test_attack_surface_policy)
   add_test(NAME attack_surface_policy_preflight COMMAND test_attack_surface_policy)
+  add_executable(test_attack_surface_task test_attack_surface_task.c
+    ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_report.c
+    ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_linux.c
+    ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_inventory.c
+    ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_egress.c
+    ${CMAKE_SOURCE_DIR}/src/attack_surface/security_policy_collect.c)
+  target_link_libraries(test_attack_surface_task PRIVATE edr_egress_policy Threads::Threads)
+  edr_apply_test_warnings(test_attack_surface_task)
+  add_test(NAME attack_surface_signed_task COMMAND test_attack_surface_task)
+  set_tests_properties(attack_surface_signed_task PROPERTIES TIMEOUT 30)
 endif()
 
 add_executable(test_agent_update_assets ${CMAKE_CURRENT_SOURCE_DIR}/test_agent_update_assets.c)
@@ -791,18 +826,36 @@ set_tests_properties(windows_a44_collector_contract PROPERTIES
 add_executable(test_attack_surface_inventory_policy
   ${CMAKE_CURRENT_SOURCE_DIR}/test_attack_surface_inventory_policy.c
   ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_inventory.c
+  ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_linux.c
   ${CMAKE_SOURCE_DIR}/third_party/cjson/cJSON.c)
 target_include_directories(test_attack_surface_inventory_policy PRIVATE
   ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party/cjson)
 if(WIN32)
-  target_link_libraries(test_attack_surface_inventory_policy PRIVATE netapi32 advapi32)
+  target_sources(test_attack_surface_inventory_policy PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_win_util.c)
+  target_link_libraries(test_attack_surface_inventory_policy PRIVATE netapi32 advapi32 ws2_32)
 endif()
 edr_apply_test_warnings(test_attack_surface_inventory_policy)
 add_test(NAME attack_surface_inventory_policy COMMAND test_attack_surface_inventory_policy)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(test_attack_surface_collection
+    test_attack_surface_collection.c
+    ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_inventory.c
+    ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_linux.c
+    ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_egress.c
+    ${CMAKE_SOURCE_DIR}/third_party/cjson/cJSON.c)
+  target_include_directories(test_attack_surface_collection PRIVATE
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party/cjson)
+  edr_apply_test_warnings(test_attack_surface_collection)
+  add_test(NAME attack_surface_collection_status COMMAND test_attack_surface_collection)
+  set_tests_properties(attack_surface_collection_status PROPERTIES TIMEOUT 15)
+endif()
+
 if(UNIX)
   add_executable(test_security_policy_linux
     ${CMAKE_CURRENT_SOURCE_DIR}/test_security_policy_linux.c
+    ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_linux.c
     ${CMAKE_SOURCE_DIR}/third_party/cjson/cJSON.c)
   target_include_directories(test_security_policy_linux PRIVATE
     ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party/cjson)
@@ -828,6 +881,17 @@ add_executable(test_http_budget ${CMAKE_CURRENT_SOURCE_DIR}/test_http_budget.c)
 target_include_directories(test_http_budget PRIVATE ${CMAKE_SOURCE_DIR}/src/transport)
 edr_apply_test_warnings(test_http_budget)
 add_test(NAME http_telemetry_budget COMMAND test_http_budget)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(test_http_recovery_clock test_http_recovery_clock.c)
+  target_include_directories(test_http_recovery_clock PRIVATE
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party/cjson)
+  target_compile_options(test_http_recovery_clock PRIVATE -ffunction-sections -fdata-sections)
+  target_link_options(test_http_recovery_clock PRIVATE -Wl,--gc-sections)
+  target_link_libraries(test_http_recovery_clock PRIVATE Threads::Threads)
+  edr_apply_test_warnings(test_http_recovery_clock)
+  add_test(NAME http_recovery_clock COMMAND test_http_recovery_clock)
+endif()
 
 add_executable(test_socket_connect ${CMAKE_CURRENT_SOURCE_DIR}/test_socket_connect.c)
 target_include_directories(test_socket_connect PRIVATE ${CMAKE_SOURCE_DIR}/src/transport)
@@ -987,6 +1051,7 @@ add_executable(generate_agent_update_manifest
   ${CMAKE_SOURCE_DIR}/third_party/cjson/cJSON.c)
 target_include_directories(generate_agent_update_manifest PRIVATE
   ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party/cjson)
+target_link_libraries(generate_agent_update_manifest PRIVATE edr_egress_policy)
 if(NOT WIN32)
   target_compile_definitions(generate_agent_update_manifest PRIVATE EDR_OS_POSIX=1)
 endif()
@@ -1304,7 +1369,7 @@ if(NOT MSVC)
 endif()
 add_test(NAME detection_sensor_bridge COMMAND test_detection_sensor_bridge WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EDR_WITH_LINUX_COLLECTOR)
   add_executable(test_linux_syscall_evidence
     ${CMAKE_CURRENT_SOURCE_DIR}/test_linux_syscall_evidence.c
     ${CMAKE_SOURCE_DIR}/src/preprocess/behavior_record.c
@@ -1317,7 +1382,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party/cjson)
   target_compile_options(test_linux_syscall_evidence PRIVATE -ffunction-sections -fdata-sections)
   target_link_options(test_linux_syscall_evidence PRIVATE -Wl,--gc-sections)
-  target_link_libraries(test_linux_syscall_evidence PRIVATE Threads::Threads m)
+  target_include_directories(test_linux_syscall_evidence PRIVATE ${EDR_AUPARSE_INCLUDE})
+  target_link_libraries(test_linux_syscall_evidence PRIVATE Threads::Threads m
+    ${EDR_AUPARSE_ARCHIVE} ${EDR_AUDIT_ARCHIVE} ${EDR_CAPNG_ARCHIVE})
   edr_apply_test_warnings(test_linux_syscall_evidence)
   add_test(NAME linux_syscall_evidence COMMAND test_linux_syscall_evidence)
 endif()
@@ -1344,6 +1411,7 @@ if(EDR_PCRE2_AVAILABLE)
     target_include_directories(test_p0_candidate_replay PRIVATE ${EDR_PCRE2_INCLUDE_DIR})
     target_link_libraries(test_p0_candidate_replay PRIVATE ${EDR_PCRE2_LIBRARY})
   endif()
+  target_link_libraries(test_p0_candidate_replay PRIVATE Threads::Threads)
   edr_apply_test_warnings(test_p0_candidate_replay)
   set(_edr_windows_rule_audit_native_args)
   if(WIN32)
@@ -1375,6 +1443,7 @@ if(EDR_PCRE2_AVAILABLE)
     target_include_directories(test_p0_rule_ir_record_golden PRIVATE ${EDR_PCRE2_INCLUDE_DIR})
     target_link_libraries(test_p0_rule_ir_record_golden PRIVATE ${EDR_PCRE2_LIBRARY})
   endif()
+  target_link_libraries(test_p0_rule_ir_record_golden PRIVATE Threads::Threads)
   edr_apply_test_warnings(test_p0_rule_ir_record_golden)
   add_test(NAME p0_rule_ir_record_golden COMMAND test_p0_rule_ir_record_golden WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   set_tests_properties(p0_rule_ir_record_golden PROPERTIES
@@ -1418,6 +1487,7 @@ if(EDR_PCRE2_AVAILABLE)
     target_include_directories(test_p0_rule_ir_exclusions PRIVATE ${EDR_PCRE2_INCLUDE_DIR})
     target_link_libraries(test_p0_rule_ir_exclusions PRIVATE ${EDR_PCRE2_LIBRARY})
   endif()
+  target_link_libraries(test_p0_rule_ir_exclusions PRIVATE Threads::Threads)
   edr_apply_test_warnings(test_p0_rule_ir_exclusions)
   add_test(NAME p0_rule_ir_exclusions COMMAND test_p0_rule_ir_exclusions
     WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
@@ -1465,6 +1535,7 @@ if(EDR_PCRE2_AVAILABLE)
         target_link_libraries(test_p0_rule_ir_envelope_boundary PRIVATE
           ${EDR_PCRE2_LIBRARY} OpenSSL::Crypto)
       endif()
+      target_link_libraries(test_p0_rule_ir_envelope_boundary PRIVATE Threads::Threads)
       edr_apply_test_warnings(test_p0_rule_ir_envelope_boundary)
       add_test(NAME p0_rule_ir_envelope_boundary COMMAND test_p0_rule_ir_envelope_boundary
         WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
@@ -1505,6 +1576,7 @@ if(EDR_PCRE2_AVAILABLE)
     target_include_directories(test_p0_validation_matrix PRIVATE ${EDR_PCRE2_INCLUDE_DIR})
     target_link_libraries(test_p0_validation_matrix PRIVATE ${EDR_PCRE2_LIBRARY})
   endif()
+  target_link_libraries(test_p0_validation_matrix PRIVATE Threads::Threads)
   edr_apply_test_warnings(test_p0_validation_matrix)
   add_test(NAME p0_validation_matrix COMMAND test_p0_validation_matrix WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   set_tests_properties(p0_validation_matrix PROPERTIES
@@ -2210,6 +2282,8 @@ target_link_libraries(test_egress_request_policy PRIVATE edr_egress_policy)
 edr_apply_test_warnings(test_egress_request_policy)
 add_test(NAME egress_request_policy COMMAND test_egress_request_policy)
 add_executable(test_command_result_egress test_command_result_egress.c
+  ${CMAKE_SOURCE_DIR}/src/command/shell_exec.c
+  ${CMAKE_SOURCE_DIR}/src/command/command_util.c
   ${CMAKE_SOURCE_DIR}/src/command/forensic_result_contract.c
   ${CMAKE_SOURCE_DIR}/src/command/command_state.c
   ${CMAKE_SOURCE_DIR}/src/command/command_cancel.c
@@ -2221,6 +2295,14 @@ if(WIN32)
 endif()
 edr_apply_test_warnings(test_command_result_egress)
 add_test(NAME command_result_egress COMMAND test_command_result_egress)
+add_test(NAME command_result_fair_batch COMMAND test_command_result_egress --fair-result-batch)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(test_alert_file_metadata_linux test_alert_file_metadata_linux.c)
+  target_include_directories(test_alert_file_metadata_linux PRIVATE ${CMAKE_SOURCE_DIR}/include)
+  edr_apply_test_warnings(test_alert_file_metadata_linux)
+  add_test(NAME alert_file_metadata_linux COMMAND test_alert_file_metadata_linux)
+endif()
 add_test(NAME alert_window_private_result_egress COMMAND test_command_result_egress --alert-window)
 
 add_executable(test_command_result_compaction test_command_result_compaction.c
@@ -2534,6 +2616,15 @@ if(SQLite3_FOUND AND OpenSSL_FOUND AND EDR_WITH_INGEST_HTTPS_OPENSSL)
     ${CMAKE_SOURCE_DIR}/tests/test_conditional_policy.py --client $<TARGET_FILE:test_conditional_policy>)
   set_tests_properties(conditional_policy_authenticated_cache PROPERTIES TIMEOUT 60)
 
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EDR_WITH_LINUX_COLLECTOR)
+    add_executable(test_linux_collector_policy test_linux_collector_policy.c ${_runtime_test_pmfe_source})
+    target_link_libraries(test_linux_collector_policy PRIVATE edr_runtime_test_common)
+    edr_apply_test_warnings(test_linux_collector_policy)
+    add_test(NAME linux_collector_signed_policy COMMAND ${Python3_EXECUTABLE} -B
+      ${CMAKE_SOURCE_DIR}/tests/test_linux_collector_policy.py --client $<TARGET_FILE:test_linux_collector_policy>)
+    set_tests_properties(linux_collector_signed_policy PROPERTIES TIMEOUT 55 SKIP_RETURN_CODE 77)
+  endif()
+
   add_executable(test_runtime_rule_startup test_runtime_rule_startup.c ${_runtime_test_pmfe_source})
   target_link_libraries(test_runtime_rule_startup PRIVATE edr_runtime_test_common)
   edr_apply_test_warnings(test_runtime_rule_startup)
@@ -2678,3 +2769,17 @@ endif()
 # Opt-in synthetic pipeline cost probe; no default CTest registration.
 include(${CMAKE_CURRENT_SOURCE_DIR}/pipeline_stop_diag/Target.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/pipeline_stop_diag/ServiceTarget.cmake)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(test_listener_summary_linux test_listener_summary_linux.c
+    ${CMAKE_SOURCE_DIR}/third_party/cjson/cJSON.c)
+  target_include_directories(test_listener_summary_linux PRIVATE ${CMAKE_SOURCE_DIR}/third_party/cjson)
+  edr_apply_test_warnings(test_listener_summary_linux)
+  add_test(NAME listener_summary_linux COMMAND test_listener_summary_linux)
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_test(NAME linux_file_writer_launcher
+    COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_linux_file_writer_launcher.py)
+  set_tests_properties(linux_file_writer_launcher PROPERTIES TIMEOUT 20)
+endif()

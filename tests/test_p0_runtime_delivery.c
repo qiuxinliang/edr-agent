@@ -55,6 +55,12 @@ int main(void) {
       !edr_p0_rule_ir_get_binding(&binding) ||
       binding.rule_count != 1u || strcmp(binding.rules_bundle_version, "synthetic-runtime-delivery")) goto done;
   snprintf(before_sha, sizeof(before_sha), "%s", binding.artifact_sha256);
+  uint64_t epoch = binding.snapshot_epoch;
+  uint64_t generation = edr_p0_rule_ir_sensor_admission_generation();
+  if (!write_bytes(stage, envelope, envelope_len) ||
+      !edr_p0_rule_ir_install_staged_bundle(stage, cache) ||
+      !edr_p0_rule_ir_get_binding(&binding) || binding.snapshot_epoch != epoch ||
+      edr_p0_rule_ir_sensor_admission_generation() != generation) goto done;
   if (!write_bytes(invalid_parent, (const unsigned char *)"file", 4u) ||
       edr_p0_rule_ir_prepare_download_path(invalid_cache)) goto done;
   unlink(invalid_parent);

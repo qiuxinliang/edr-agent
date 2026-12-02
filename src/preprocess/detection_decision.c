@@ -1294,6 +1294,8 @@ static void compute_event_quality(const EdrBehaviorRecord *r, EdrDetectionDecisi
       strstr(r->script_snippet, "pmfe_verdict=suspicious") == NULL) {
     action = "emit_context";
   }
+  if (!out->drop && !out->suppress && edr_behavior_linux_syscall_reportable(r))
+    action = "emit_context";
   snprintf(out->selection_action, sizeof(out->selection_action), "%s", action);
 }
 
@@ -1871,6 +1873,8 @@ static void build_detection_context_full(EdrBehaviorRecord *r, const EdrDetectio
     json_cat(context, context_capacity, ",\"event_type\":");
     json_str(context, context_capacity,
              r->type == EDR_EVENT_PROCESS_INJECT ? "process_inject" : "remote_thread_create", 32u);
+  } else if (r->type == EDR_EVENT_DRIVER_LOAD && r->syscall_sensor[0]) {
+    json_cat(context, context_capacity, ",\"event_type\":\"driver_load\"");
   }
   json_cat(context, context_capacity,
            ",\"rule_id\":\"" EDR_DETECTION_DECISION_RULE_ID "\",\"confidence\":%.3f,\"suppressed\":%s,\"reason\":",

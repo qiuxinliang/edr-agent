@@ -7,6 +7,7 @@
 
 #include "edr/error.h"
 #include "edr/emit_rules.h"
+#include "edr/managed_ransom_bait.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -66,6 +67,13 @@ typedef struct EdrConfig {
     uint32_t adaptive_boost_seconds;
     uint32_t adaptive_min_severity;
   } collection;
+
+  /* -1 inherits the local collector settings, 0 stops, 1 starts. */
+  struct {
+    int inotify;
+    int auditd;
+    int ebpf;
+  } linux_collectors;
 
   struct {
     bool enabled;
@@ -140,6 +148,9 @@ typedef struct EdrConfig {
     bool ransomware_vss;
     bool ransomware_spread;
     bool ransomware_honey;
+    bool ransomware_managed_bait;
+    char ransomware_managed_bait_locations[EDR_BAIT_LOCATIONS_CAP];
+    uint32_t ransomware_managed_bait_interval_s; /* zero uses the local baseline */
     bool ransomware_forensic;
   } policy_v2;
 
@@ -490,6 +501,13 @@ typedef struct EdrConfig {
 
 /** 设计文档默认值（无文件或未指定键时使用） */
 void edr_config_apply_defaults(EdrConfig *cfg);
+
+enum {
+  EDR_LINUX_COLLECT_INOTIFY = 1u,
+  EDR_LINUX_COLLECT_AUDITD = 2u,
+  EDR_LINUX_COLLECT_EBPF = 4u,
+};
+unsigned edr_config_linux_collector_mask(const EdrConfig *cfg);
 
 /** 释放 preprocessing.rules、attack_surface.high_risk_immediate_ports 等堆内存；edr_config_load 内部会先调用 */
 void edr_config_free_heap(EdrConfig *cfg);

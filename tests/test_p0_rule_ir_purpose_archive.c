@@ -58,7 +58,8 @@ static uint64_t consumer_expected_fields(const cJSON *bundle,const char *id,uint
  assert(seen&1u);
  return fields;
 }
-static void current_consumer_projection_contract(const unsigned char *plain,size_t size) {
+static size_t current_consumer_projection_contract(const unsigned char *plain,size_t size,
+                                                   uint8_t *historical_frame) {
  static const struct {const char *rule,*name,*path,*command;uint64_t predicates;} cases[]={
   {"R-EXEC-002","powershell.exe","C:\\Windows\\System32\\powershell.exe","powershell.exe -w hidden -nop",EDR_EVIDENCE_COMMAND},
   {"R-SIGN-001","signtool.exe","C:\\Tools\\signtool.exe","signtool.exe sign C:\\Temp\\sample.exe",EDR_EVIDENCE_COMMAND},
@@ -70,6 +71,7 @@ static void current_consumer_projection_contract(const unsigned char *plain,size
  cJSON *bundle=cJSON_ParseWithLength((const char*)plain,size);assert(bundle);
  EdrBehaviorRecord *r=calloc(1,sizeof(*r));edr_v1_BehaviorEvent *event=calloc(1,sizeof(*event));
  uint8_t *wire=malloc(EDR_EGRESS_FRAME_MAX),*frozen=malloc(EDR_EGRESS_FRAME_MAX);assert(r&&event&&wire&&frozen);
+ size_t historical_size=0;
  edr_egress_set_rule_projection_validator(retained_projection_owner,NULL);
  for(unsigned i=0;i<sizeof(cases)/sizeof(cases[0]);i++) {
   const uint64_t expected=consumer_expected_fields(bundle,cases[i].rule,cases[i].predicates);
@@ -124,6 +126,10 @@ static void current_consumer_projection_contract(const unsigned char *plain,size
    assert(strstr(event->behavior_alert.user_subject_json,cases[i].rule));
    memcpy(frozen,wire,n);assert(edr_egress_frame_validate(wire,n,NULL,0));
    assert(edr_egress_frame_validate(wire,n,NULL,0)&&!memcmp(wire,frozen,n));
+   if (i==0 && parent) {
+    memcpy(historical_frame,wire,n);
+    historical_size=n;
+   }
    /* Self-reported masks cannot extend the retained rule's authority, even
     * when the newly requested field is absent from these exact bytes. */
    const uint64_t unauthorized[]={EDR_EVIDENCE_FILE,EDR_EVIDENCE_COMMAND,
@@ -140,6 +146,8 @@ static void current_consumer_projection_contract(const unsigned char *plain,size
  edr_egress_set_rule_projection_validator(NULL,NULL);free(r);free(event);free(wire);free(frozen);
  cJSON_Delete(bundle);
  puts("six current rules and five parent states: exact declared authority -> serializer -> immutable egress; name-only defaults, unauthorized text omitted, parent gaps explicit, LOLBIN missing command still matches");
+ assert(historical_size);
+ return historical_size;
 }
 static void legacy_purpose_contract(const char *base,const unsigned char *plain,size_t size,
                                     const EdrP0RuleIrMatch *valid) {
@@ -360,7 +368,8 @@ int main(void){
  snprintf(base,sizeof(base),"p0-purpose-test-%lu.edr1",pid);snprintf(stage,sizeof(stage),"p0-purpose-stage-%lu.edr1",pid);
  assert(setenv("EDR_P0_IR_PATH",base,1)==0);assert(setenv("EDR_P0_PURPOSE_ARCHIVE_BASE",base,1)==0);save(base,raw,size);
  edr_p0_rule_ir_lazy_init();assert(edr_p0_rule_ir_is_ready());
- current_consumer_projection_contract(plain,plain_size);
+ uint8_t *historical_frame=malloc(EDR_EGRESS_FRAME_MAX);assert(historical_frame);
+ const size_t historical_size=current_consumer_projection_contract(plain,plain_size,historical_frame);
  EdrBehaviorRecord br;edr_behavior_record_init(&br);br.type=EDR_EVENT_PROCESS_CREATE;strcpy(br.process_name,"procdump.exe");strcpy(br.cmdline,"procdump.exe -ma lsass C:\\Temp\\lsass.dmp");
  EdrP0RuleIrEvaluation eval;assert(edr_p0_rule_ir_evaluate_record(&br,NULL,&eval));assert(eval.match_count);EdrP0RuleIrMatch match;assert(edr_p0_rule_ir_evaluation_get_match(&eval,0,&match));char sha[65];strcpy(sha,eval.binding.artifact_sha256);edr_p0_rule_ir_evaluation_free(&eval);
  assert(edr_p0_rule_ir_projection_matches(match.rule_id,sha,match.required_evidence_fields,match.operation_evidence));
@@ -379,14 +388,32 @@ int main(void){
  assert(edr_p0_rule_ir_projection_matches(match.rule_id,sha,match.required_evidence_fields,match.operation_evidence));
  char missing[400];snprintf(missing,sizeof(missing),"%s.purpose-missing",base);
  assert(setenv("EDR_P0_PURPOSE_ARCHIVE_BASE",missing,1)==0);
- assert(!edr_p0_rule_ir_projection_matches(match.rule_id,sha,match.required_evidence_fields,match.operation_evidence));
+ assert(edr_p0_rule_ir_projection_matches(match.rule_id,sha,match.required_evidence_fields,match.operation_evidence)==0);
  assert(setenv("EDR_P0_PURPOSE_ARCHIVE_BASE",base,1)==0);
- char archived[400];snprintf(archived,sizeof(archived),"%s.purpose-%s.edr1",base,sha);raw[20]^=1;save(archived,raw,size);
- assert(!edr_p0_rule_ir_projection_matches(match.rule_id,sha,match.required_evidence_fields,match.operation_evidence));raw[20]^=1;save(archived,raw,size);
- assert(edr_p0_rule_ir_projection_matches(match.rule_id,sha,match.required_evidence_fields,match.operation_evidence));
+ char archived[400];snprintf(archived,sizeof(archived),"%s.purpose-%s.edr1",base,sha);
+ save(archived,"",0);
+ assert(edr_p0_rule_ir_projection_matches(match.rule_id,sha,match.required_evidence_fields,match.operation_evidence)==0);
+ FILE *oversized=fopen(archived,"wb");assert(oversized);
+ assert(!fseek(oversized,EDR_P0_ENCRYPT_ENVELOPE_MAX_BYTES,SEEK_SET));
+ assert(fputc(0,oversized)==0 && !fclose(oversized));
+ assert(edr_p0_rule_ir_projection_matches(match.rule_id,sha,match.required_evidence_fields,match.operation_evidence)==0);
+ raw[20]^=1;save(archived,raw,size);
+ assert(edr_p0_rule_ir_projection_matches(match.rule_id,sha,match.required_evidence_fields,match.operation_evidence)==0);
+ raw[20]^=1;save(archived,raw,size);
+ assert(edr_p0_rule_ir_projection_matches(match.rule_id,sha,match.required_evidence_fields,match.operation_evidence)==1);
+ edr_egress_set_rule_projection_validator(retained_projection_owner,NULL);
+ assert(edr_egress_frame_validate(historical_frame,historical_size,NULL,0));
  char saved[420];snprintf(saved,sizeof(saved),"%s.saved",archived);assert(!rename(archived,saved));assert(!make_directory(archived));
  assert(edr_p0_rule_ir_projection_matches(match.rule_id,sha,match.required_evidence_fields,match.operation_evidence)==-1);
+ char reason[128];
+ assert(!edr_egress_frame_validate(historical_frame,historical_size,reason,sizeof(reason)));
+ assert(!strcmp(reason,"rule_projection_authority_unavailable"));
  assert(!remove_directory(archived));assert(!rename(saved,archived));
+ assert(edr_p0_rule_ir_projection_matches(match.rule_id,sha,match.required_evidence_fields,match.operation_evidence)==1);
+ assert(edr_egress_frame_validate(historical_frame,historical_size,NULL,0));
+ edr_egress_set_rule_projection_validator(NULL,NULL);
+ free(historical_frame);
+ puts("missing, empty, oversized and tampered archives rejected; a directory reports retryable authority and the original frame validates after restoration");
  /* The altered envelope cannot be activated or replace the last valid one. */
  encrypted[20]^=1;save(stage,encrypted,encrypted_size);assert(!edr_p0_rule_ir_install_staged_bundle(stage,base));
  assert(edr_p0_rule_ir_projection_matches(match.rule_id,sha,match.required_evidence_fields,match.operation_evidence));

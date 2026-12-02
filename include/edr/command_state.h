@@ -227,6 +227,9 @@ void edr_command_state_delete_pending_ack(const char *command_id);
 void edr_command_state_get_quarantine_stats(EdrCommandStateQuarantineStats *out_stats);
 
 int edr_command_state_collect_pending(EdrCommandStateRecord *out, size_t cap);
+typedef int (*EdrCommandResultSelector)(const EdrCommandStateRecord *record);
+int edr_command_state_collect_pending_filtered(EdrCommandStateRecord *out, size_t cap,
+                                               EdrCommandResultSelector selector);
 /* Final egress guard: 1 exact durable terminal and task scope, 0 denied,
  * EDR_EGRESS_AUTHORIZATION_EXPIRED or EDR_EGRESS_LOCAL_STATE_FAILURE. */
 int edr_command_state_result_authorized(const char *tenant_id, const char *endpoint_id,

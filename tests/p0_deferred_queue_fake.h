@@ -30,11 +30,11 @@ EdrError edr_storage_queue_p0_deferred_retain(const char *key,uint32_t family,co
   memcpy(r->payload,p,n); r->length=n; r->family=family; strcpy(r->key,key); deferred_count++;
   return EDR_OK;
 }
-int edr_storage_queue_p0_deferred_peek(uint32_t healthy,char key[65],uint8_t **p,size_t *n) {
+int edr_storage_queue_p0_deferred_peek(uint32_t healthy,char key[65],uint8_t **p,size_t *n,uint32_t *family_out) {
   deferred_peeks++;
   for(unsigned i=0;i<deferred_count;++i) if(!deferred_rows[i].state && (healthy&deferred_rows[i].family)) {
     *p=malloc(deferred_rows[i].length); if(!*p) return -1;
-    *n=deferred_rows[i].length; memcpy(*p,deferred_rows[i].payload,*n); strcpy(key,deferred_rows[i].key); return 1;
+    *n=deferred_rows[i].length; if (family_out) *family_out=deferred_rows[i].family; memcpy(*p,deferred_rows[i].payload,*n); strcpy(key,deferred_rows[i].key); return 1;
   }
   return 0;
 }

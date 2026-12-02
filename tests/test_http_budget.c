@@ -19,7 +19,7 @@ int main(void) {
     assert(edr_http_budget_admit(&budget, now, limits, 512u, 1, 1, 1) == EDR_HTTP_BUDGET_ADMITTED);
   assert(edr_http_budget_admit(&budget, now, limits, 512u, 1, 1, 1) == EDR_HTTP_BUDGET_DEFERRED);
   assert(budget.requests == 108u && budget.tls_handshakes == 108u);
-  assert(budget.telemetry_deferred_until_ms == 120000);
+  assert(budget.telemetry_deferred_until_mono_ms == 120000);
   /* Local retries neither spend the reserve nor postpone its reset. */
   for (int i = 0; i < 10000; ++i)
     assert(edr_http_budget_admit(&budget, now + i, limits, 512u, 1, 1, 1) == EDR_HTTP_BUDGET_DEFERRED);
@@ -29,7 +29,7 @@ int main(void) {
   assert(budget.requests == 120u && budget.tls_handshakes == 120u);
   assert(edr_http_budget_admit(&budget, 59999, limits, 512u, 1, 1, 0) == EDR_HTTP_BUDGET_EXHAUSTED);
   assert(edr_http_budget_admit(&budget, 120000, limits, 512u, 1, 1, 1) == EDR_HTTP_BUDGET_ADMITTED);
-  assert(budget.requests == 1u && budget.tls_handshakes == 1u && budget.telemetry_deferred_until_ms == 0);
+  assert(budget.requests == 1u && budget.tls_handshakes == 1u && budget.telemetry_deferred_until_mono_ms == 0);
   budget = (EdrHttpBudget){0};
   /* Native keepalive charges requests separately from new connections. */
   for (int i = 0; i < 540; ++i)

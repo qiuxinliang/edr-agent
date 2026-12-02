@@ -66,6 +66,7 @@ endfunction()
 
 option(EDR_BUILD_TESTS "Build CTest smoke/regression targets" ON)
 option(EDR_WITH_LINUX_COLLECTOR "On Linux, build collector_linux.c instead of collector_stub.c" ON)
+option(EDR_WITH_LINUX_FILE_WRITE "Build the optional bounded native Linux file writer producer" OFF)
 set(EDR_AGENT_VERSION_STRING
   "${PROJECT_VERSION}"
   CACHE STRING "Agent version string reported to the platform")
@@ -495,6 +496,7 @@ set(EDR_AGENT_SOURCES
   src/config/config.c
   src/preprocess/behavior_record.c
   src/preprocess/behavior_from_slot.c
+  src/detection/managed_ransom_bait.c
   src/preprocess/adaptive_collection.c
   src/preprocess/dedup.c
   src/preprocess/detection_decision.c
@@ -583,6 +585,7 @@ set(EDR_AGENT_SOURCES
   src/pmfe/pmfe_etw_preprocess.c
   src/pmfe/pid_history_pmfe.c
   src/attack_surface/attack_surface_report.c
+  src/attack_surface/attack_surface_linux.c
   src/attack_surface/attack_surface_egress.c
   src/attack_surface/attack_surface_inventory.c
   src/attack_surface/security_policy_collect.c
@@ -650,6 +653,12 @@ if(WIN32)
     src/collector/ave_etw_feed_win.c
   )
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EDR_WITH_LINUX_COLLECTOR)
+  # Link the parser into the Agent so baseline endpoints do not need auditd
+  # libraries installed. auditd itself is only required for the audit source.
+  find_path(EDR_AUPARSE_INCLUDE auparse.h REQUIRED)
+  find_library(EDR_AUPARSE_ARCHIVE libauparse.a REQUIRED)
+  find_library(EDR_AUDIT_ARCHIVE libaudit.a REQUIRED)
+  find_library(EDR_CAPNG_ARCHIVE libcap-ng.a REQUIRED)
   list(APPEND EDR_AGENT_SOURCES src/collector/collector_linux.c)
 else()
   list(APPEND EDR_AGENT_SOURCES src/collector/collector_stub.c)
@@ -717,6 +726,22 @@ else()
 endif()
 
 add_executable(edr_agent ${EDR_AGENT_SOURCES})
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set_property(TARGET edr_agent APPEND PROPERTY LINK_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/scripts/linux_isolate_host.sh"
+    "${CMAKE_CURRENT_SOURCE_DIR}/scripts/linux_isolate_iptables.sh")
+  add_custom_command(TARGET edr_agent POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      "${CMAKE_CURRENT_SOURCE_DIR}/scripts/linux_isolate_host.sh"
+      "${CMAKE_CURRENT_SOURCE_DIR}/scripts/linux_isolate_iptables.sh"
+      "$<TARGET_FILE_DIR:edr_agent>"
+    VERBATIM)
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EDR_WITH_LINUX_COLLECTOR)
+  target_compile_definitions(edr_agent PRIVATE EDR_HAVE_LINUX_COLLECTOR=1)
+  target_include_directories(edr_agent PRIVATE ${EDR_AUPARSE_INCLUDE})
+  target_link_libraries(edr_agent PRIVATE ${EDR_AUPARSE_ARCHIVE} ${EDR_AUDIT_ARCHIVE} ${EDR_CAPNG_ARCHIVE})
+endif()
 if(WIN32)
   set_target_properties(edr_agent PROPERTIES OUTPUT_NAME "FDSensor")
   if(MSVC)
@@ -924,6 +949,7 @@ endif()
 # One policy owner is linked by the agent and by isolated transport tests.
 # Keep parsers shared with the existing wire contract; no new dependency.
 add_library(edr_egress_policy STATIC
+  src/preprocess/behavior_record.c
   src/storage/storage_reservation.c
   src/preprocess/p0_terminal_identity.c
   src/command/sha256.c
@@ -978,4 +1004,8 @@ endif()
 if(EDR_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)
+endif()
+
+if(EDR_WITH_LINUX_FILE_WRITE)
+  include(cmake/LinuxFileWrite.cmake)
 endif()

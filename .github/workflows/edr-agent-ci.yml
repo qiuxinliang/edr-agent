@@ -217,7 +217,7 @@ jobs:
       - name: Install deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake ninja-build ccache
+          sudo apt-get install -y build-essential libauparse-dev libaudit-dev libcap-ng-dev cmake ninja-build ccache
       - name: Configure explicit non-production stub check
         env:
           CC: ccache gcc

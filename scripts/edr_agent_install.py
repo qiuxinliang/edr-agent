@@ -21,9 +21,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
+import re
 import socket
 import ssl
 import subprocess
@@ -114,7 +116,7 @@ def _normalize_api_base(raw: str) -> tuple[str, str, str]:
     return server_base, server_base + "/api/v1", server_base + "/api/v1/enroll"
 
 
-def _normalize_enroll_result(data: Dict[str, Any], normalized_rest_base: str) -> Dict[str, Any]:
+def _normalize_enroll_result(data: Dict[str, Any], normalized_rest_base: str, *, allow_server_override: bool = True) -> Dict[str, Any]:
     endpoint_id = str(data.get("endpoint_id") or "").strip()
     tenant_id = str(data.get("tenant_id") or "").strip()
     server_addr = str(data.get("server_addr") or "").strip()
@@ -138,7 +140,7 @@ def _normalize_enroll_result(data: Dict[str, Any], normalized_rest_base: str) ->
             raise ValueError("request signing credentials contain whitespace or control characters")
 
     override = os.environ.get("EDR_OVERRIDE_SERVER_ADDR", "").strip()
-    if override:
+    if override and allow_server_override:
         server_addr = override
     return {
         "endpoint_id": endpoint_id,
@@ -285,7 +287,7 @@ def _hostname() -> str:
         return "unknown"
 
 
-def enroll(api_base: str, token: str, agent_version: str, csr_pem: str) -> Dict[str, Any]:
+def enroll(api_base: str, token: str, agent_version: str, csr_pem: str, *, opener=None, on_response=None) -> Dict[str, Any]:
     _, normalized_rest_base, url = _normalize_api_base(api_base)
     body = {
         "token": token,
@@ -304,13 +306,24 @@ def enroll(api_base: str, token: str, agent_version: str, csr_pem: str) -> Dict[
         headers={"Content-Type": "application/json"},
     )
     ctx = None
-    if os.environ.get("EDR_INSECURE_TLS") == "1":
+    if opener is None and os.environ.get("EDR_INSECURE_TLS") == "1":
         ctx = ssl._create_unverified_context()
     try:
-        with urllib.request.urlopen(req, timeout=120, context=ctx) as resp:
-            raw = resp.read().decode("utf-8")
+        opened = urllib.request.urlopen(req, timeout=120, context=ctx) if opener is None else opener.open(req, timeout=120)
+        with opened as resp:
+            if on_response is not None:
+                on_response(int(resp.status))
+            payload = resp.read() if opener is None else resp.read((1 << 20) + 1)
+            if opener is not None and len(payload) > 1 << 20:
+                raise ConfigValidationError("enrollment response exceeds 1 MiB")
+            raw = payload.decode("utf-8")
             status = int(resp.status)
     except urllib.error.HTTPError as e:
+        if opener is not None:
+            if on_response is not None:
+                on_response(e.code)
+            e.close()
+            raise _ManagedBootstrapError(f"managed enrollment HTTP {e.code}; POST was not retried") from e
         err_body = e.read().decode("utf-8", errors="replace")
         print(f"enroll HTTP {e.code}: {_redact_enroll_payload(err_body)}", file=sys.stderr)
         sys.exit(1)
@@ -328,7 +341,7 @@ def enroll(api_base: str, token: str, agent_version: str, csr_pem: str) -> Dict[
         print("enroll response data must be an object", file=sys.stderr)
         sys.exit(1)
     try:
-        return _normalize_enroll_result(data_obj, normalized_rest_base)
+        return _normalize_enroll_result(data_obj, normalized_rest_base, allow_server_override=opener is None)
     except ValueError as exc:
         print(f"enroll response invalid: {exc}", file=sys.stderr)
         sys.exit(1)
@@ -350,9 +363,9 @@ def _default_csr_path(key_path: str) -> str:
     return os.environ.get("EDR_CLIENT_CSR", os.path.join(os.path.dirname(os.path.abspath(key_path)), "client.csr.pem"))
 
 
-def _run_checked(args: list[str]) -> None:
+def _run_checked(args: list[str], *, timeout=None) -> None:
     try:
-        subprocess.run(args, check=True)
+        subprocess.run(args, check=True, timeout=timeout)
     except FileNotFoundError:
         print("openssl is required to generate the endpoint private key and CSR", file=sys.stderr)
         sys.exit(2)
@@ -442,7 +455,7 @@ def _ensure_external_key_csr(csr_path: str, provider: str) -> str:
         return f.read()
 
 
-def _ensure_csr(key_path: str, csr_path: str, provider: str) -> str:
+def _ensure_csr(key_path: str, csr_path: str, provider: str, *, timeout=None) -> str:
     if provider == "cng" or (provider == "tpm" and not os.environ.get("EDR_TPM_KEY_URI")):
         return _ensure_cng_csr(csr_path, provider)
     if provider in {"pkcs11", "tpm"}:
@@ -454,9 +467,9 @@ def _ensure_csr(key_path: str, csr_path: str, provider: str) -> str:
     if csr_parent:
         os.makedirs(csr_parent, exist_ok=True)
     if not os.path.exists(key_path):
-        _run_checked(["openssl", "genrsa", "-out", key_path, "3072"])
+        _run_checked(["openssl", "genrsa", "-out", key_path, "3072"], timeout=timeout)
     cn = _hostname().replace("/", "-").replace("\\", "-") or "edr-agent"
-    _run_checked(["openssl", "req", "-new", "-key", key_path, "-out", csr_path, "-subj", f"/CN={cn}"])
+    _run_checked(["openssl", "req", "-new", "-key", key_path, "-out", csr_path, "-subj", f"/CN={cn}"], timeout=timeout)
     with open(csr_path, "r", encoding="utf-8") as f:
         return f.read()
 
@@ -570,7 +583,7 @@ def _secure_staged_file_windows(path: Path) -> None:
 
 
 def _stage_validated_config(
-    path: str, text: str, allow_missing_agent: bool = False
+    path: str, text: str, allow_missing_agent: bool = False, *, validator: Optional[Path] = None
 ) -> tuple[Path, Path, Optional[Path]]:
     target = Path(path).expanduser().resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -587,7 +600,9 @@ def _stage_validated_config(
             config_file.flush()
             os.fsync(config_file.fileno())
 
-        agent_path = _resolve_agent_executable(str(target))
+        agent_path = validator if validator is not None else _resolve_agent_executable(str(target))
+        if validator is not None and (validator.is_symlink() or not validator.is_file() or not os.access(validator, os.X_OK)):
+            raise ConfigValidationError("explicit Agent config validator must be a regular executable")
         if agent_path is None:
             if not allow_missing_agent:
                 raise ConfigValidationError(
@@ -679,10 +694,10 @@ def _replace_staged_config(target: Path, staged: Path) -> None:
 
 
 def _write_validated_config(
-    path: str, text: str, allow_missing_agent: bool = False
+    path: str, text: str, allow_missing_agent: bool = False, *, validator: Optional[Path] = None
 ) -> Optional[Path]:
     target, staged, agent_path = _stage_validated_config(
-        path, text, allow_missing_agent=allow_missing_agent
+        path, text, allow_missing_agent=allow_missing_agent, validator=validator
     )
     try:
         _replace_staged_config(target, staged)
@@ -773,6 +788,218 @@ def _redact_generated_toml(text: str) -> str:
     return text
 
 
+class _ManagedBootstrapError(ConfigValidationError):
+    """A controlled diagnostic safe for the public enrollment receipt."""
+
+
+class _ManagedNoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise _ManagedBootstrapError("managed enrollment refuses HTTP redirects")
+
+
+def _managed_update_toml(template: str, settings: dict) -> str:
+    """Replace the owned scalar keys, preserving all other injected settings."""
+    pending = {section: dict(values) for section, values in settings.items()}
+    result, seen, sections = [], set(), set()
+    section = ""
+
+    def emit_missing():
+        for key, value in pending.get(section, {}).items():
+            if value is not None:
+                result.append(f"{key} = {json.dumps(value, ensure_ascii=True)}")
+
+    for line in template.splitlines():
+        header = re.fullmatch(r"\s*\[([A-Za-z0-9_.-]+)\]\s*(?:#.*)?", line)
+        if header:
+            emit_missing()
+            section = header[1]
+            if section in settings and section in sections:
+                raise _ManagedBootstrapError("duplicate managed TOML section")
+            sections.add(section)
+        elif not line.lstrip().startswith("#"):
+            assignment = re.match(r"\s*([A-Za-z0-9_-]+)\s*=", line)
+            if assignment and assignment[1] in settings.get(section, {}):
+                key = assignment[1]
+                if (section, key) in seen:
+                    raise _ManagedBootstrapError("duplicate managed TOML key")
+                seen.add((section, key))
+                old_value = line.split("=", 1)[1].lstrip()
+                if old_value.startswith(('"""', "'''", "[")):
+                    raise _ManagedBootstrapError("managed TOML identity must be a scalar")
+                value = pending[section].pop(key)
+                if value is not None:
+                    result.append(f"{key} = {json.dumps(value, ensure_ascii=True)}")
+                continue
+        result.append(line)
+    emit_missing()
+    for name, values in pending.items():
+        if name not in sections:
+            result.extend(("", f"[{name}]"))
+            for key, value in values.items():
+                if value is not None:
+                    result.append(f"{key} = {json.dumps(value, ensure_ascii=True)}")
+    return "\n".join(result) + "\n"
+
+
+def _managed_receipt(path: Path, receipt: dict) -> None:
+    fd, name = tempfile.mkstemp(prefix=".enrollment-receipt-", dir=path.parent)
+    staged = Path(name)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as target:
+            json.dump(receipt, target, indent=2)
+            target.flush()
+            os.fsync(target.fileno())
+        os.replace(staged, path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def _managed_openssl(*args: str) -> bytes:
+    result = subprocess.run(["openssl", *args], capture_output=True, timeout=30)
+    if result.returncode:
+        raise _ManagedBootstrapError("managed enrollment OpenSSL certificate validation failed")
+    return result.stdout
+
+
+def _managed_linux_bootstrap(bootstrap: Path, output: Path) -> None:
+    if sys.platform != "linux":
+        raise _ManagedBootstrapError("managed Linux enrollment requires Linux")
+    if bootstrap.is_symlink() or not bootstrap.is_file() or bootstrap.stat().st_size > 1 << 20:
+        raise _ManagedBootstrapError("managed bootstrap must be a bounded regular JSON file")
+    cfg = json.loads(bootstrap.read_text(encoding="utf-8"))
+    fields = {"schema", "tenantId", "apiBase", "enrollmentToken", "agentVersion", "arch",
+              "installDir", "template", "bootstrapCAPEM"}
+    if not isinstance(cfg, dict) or set(cfg) != fields or any(not isinstance(v, str) for v in cfg.values()):
+        raise _ManagedBootstrapError("invalid managed Linux bootstrap fields")
+    if cfg["schema"] != "edr.managed-linux-bootstrap.v1" or cfg["installDir"] != "/usr/local/edr-agent":
+        raise _ManagedBootstrapError("unsupported managed Linux bootstrap schema or installation root")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", cfg["tenantId"]) or not re.fullmatch(r"\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", cfg["agentVersion"]):
+        raise _ManagedBootstrapError("invalid managed tenant or release version")
+    arch = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(platform.machine())
+    if arch is None or cfg["arch"] != arch:
+        raise _ManagedBootstrapError("managed bootstrap architecture does not match the native host")
+    parsed = urllib.parse.urlsplit(cfg["apiBase"])
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+        raise _ManagedBootstrapError("managed enrollment requires an HTTPS API without credentials, query or fragment")
+    _, rest_base, _ = _normalize_api_base(cfg["apiBase"])
+    if rest_base != cfg["apiBase"].rstrip("/"):
+        raise _ManagedBootstrapError("managed API must name the canonical /api/v1 route")
+    token = cfg["enrollmentToken"]
+    if not token or len(token) > 4096 or any(ord(c) <= 32 or ord(c) == 127 for c in token):
+        raise _ManagedBootstrapError("invalid managed enrollment token")
+    if output.is_symlink() or output.exists() or not output.parent.is_dir() or output.parent.is_symlink():
+        raise _ManagedBootstrapError("managed enrollment output must be new in a private staging directory")
+    if output.parent.stat().st_mode & 0o077:
+        raise _ManagedBootstrapError("managed enrollment staging directory must be private (0700)")
+    receipt_candidate = output.parent / "managed-enrollment-receipt.json"
+    if receipt_candidate.exists() or receipt_candidate.is_symlink():
+        raise _ManagedBootstrapError("an enrollment receipt already exists; review the previous attempt before retrying")
+    context = ssl.create_default_context(cadata=cfg["bootstrapCAPEM"] or None)
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=context), _ManagedNoRedirect())
+    root = cfg["installDir"]
+    settings = {
+        "server": {"ca_cert": root + "/certs/ca.pem" if cfg["bootstrapCAPEM"] else "", "client_cert": root + "/certs/client.pem",
+                   "client_key": root + "/certs/client-key.pem", "client_key_provider": "pem",
+                   "client_cert_store": "", "client_cert_thumbprint": "", "pkcs11_module": "",
+                   "pkcs11_key_uri": "", "tpm_key_uri": ""},
+        "agent": {"tenant_id": cfg["tenantId"], "enrollment_token": None},
+        "platform": {"rest_base_url": rest_base},
+        "offline": {"queue_db_path": "/var/lib/edr/edr_queue.db",
+                    "evidence_cache_path": "/var/lib/edr/local_evidence_cache.db"},
+        "logging": {"log_dir": "/var/log/edr-agent"},
+    }
+    receipt_path = output.parent / "managed-enrollment-receipt.json"
+    receipt = {"schema": "edr.managed-linux-enrollment-receipt.v1", "phase": "preflight",
+               "responseReceived": False, "requestStarted": False, "tenantId": cfg["tenantId"],
+               "agentVersion": cfg["agentVersion"], "arch": arch, "step": "validate_template"}
+    previous_umask = os.umask(0o077)
+    try:
+        # Validate every local input before the one enrollment POST.
+        validator = output.parent / "edr_agent"
+        _, staged, _ = _stage_validated_config(
+            str(output), _managed_update_toml(cfg["template"], settings), validator=validator)
+        staged.unlink()
+        certs = output.parent / "certs"
+        if certs.is_symlink():
+            raise _ManagedBootstrapError("managed certificate staging directory must not be a link")
+        certs.mkdir(mode=0o700, exist_ok=True)
+        certs.chmod(0o700)
+        for path in certs.iterdir():
+            if path.is_symlink() or not path.is_file():
+                raise _ManagedBootstrapError("unsafe file in managed certificate staging directory")
+        key, csr = certs / "client-key.pem", certs / "client.csr.pem"
+        if key.exists() or csr.exists() or (certs / "client.pem").exists():
+            raise _ManagedBootstrapError("managed private key or identity already exists; review the previous attempt")
+        receipt["step"] = "generate_csr"
+        csr_pem = _ensure_csr(str(key), str(csr), "pem", timeout=30)
+        key.chmod(0o600)
+        receipt["phase"], receipt["requestStarted"] = "request_started", True
+        receipt["step"] = "enrollment_post"
+        _managed_receipt(receipt_path, receipt)
+
+        def received(status):
+            receipt.update(phase="response_received", responseReceived=True, httpStatus=status)
+            _managed_receipt(receipt_path, receipt)
+
+        out = enroll(rest_base, token, cfg["agentVersion"], csr_pem, opener=opener, on_response=received)
+        receipt["step"] = "validate_issued_identity"
+        if out["tenant_id"] != cfg["tenantId"] or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", out["endpoint_id"]):
+            raise _ManagedBootstrapError("enrollment returned an unexpected tenant or endpoint identity")
+        if out["rest_base"].rstrip("/") != rest_base:
+            raise _ManagedBootstrapError("enrollment returned a different REST route")
+        returned = urllib.parse.urlsplit("https://" + out["server_addr"])
+        if (returned.hostname, returned.port or 443) != (parsed.hostname, parsed.port or 443):
+            raise _ManagedBootstrapError("enrollment returned a different server authority")
+        if not out["rest_bearer_token"] or not out["ca_cert"] or not out["client_cert"]:
+            raise _ManagedBootstrapError("managed enrollment requires Agent credentials and a client certificate")
+        ca_path, client_path = certs / "client-issuer-ca.pem", certs / "client.pem"
+        _write_pem(str(ca_path), out["ca_cert"])
+        _write_pem(str(client_path), out["client_cert"])
+        if cfg["bootstrapCAPEM"]:
+            # The authenticated response's client issuer is not automatically
+            # a trusted root for HTTPS connections to the platform.
+            _write_pem(str(certs / "ca.pem"), cfg["bootstrapCAPEM"])
+            (certs / "ca.pem").chmod(0o600)
+        ca_path.chmod(0o600)
+        client_path.chmod(0o600)
+        receipt["step"] = "validate_certificate"
+        _managed_openssl("verify", "-purpose", "sslclient", "-CAfile", str(ca_path), str(client_path))
+        if _managed_openssl("pkey", "-in", str(key), "-pubout").strip() != _managed_openssl("x509", "-in", str(client_path), "-pubkey", "-noout").strip():
+            raise _ManagedBootstrapError("enrollment certificate does not match the terminal private key")
+        certificate = _managed_openssl("x509", "-in", str(client_path), "-ext", "subjectAltName", "-noout").decode("utf-8")
+        identity = "spiffe://edr/tenant/" + urllib.parse.quote(out["tenant_id"], safe="") + "/endpoint/" + urllib.parse.quote(out["endpoint_id"], safe="")
+        if identity not in re.findall(r"URI:([^,\s]+)", certificate):
+            raise _ManagedBootstrapError("enrollment certificate has a different tenant or endpoint identity")
+        receipt["endpointId"] = out["endpoint_id"]
+        receipt["clientCertSHA256"] = hashlib.sha256(_managed_openssl("x509", "-in", str(client_path), "-outform", "DER")).hexdigest()
+        settings["server"]["address"] = out["server_addr"]
+        settings["agent"]["endpoint_id"] = out["endpoint_id"]
+        settings["platform"]["rest_bearer_token"] = out["rest_bearer_token"]
+        settings["platform.request_signing"] = {
+            "enabled": out["request_signing_enabled"], "key_id": out["request_signing_key_id"],
+            "secret": out["request_signing_secret"]}
+        receipt["step"] = "commit_config"
+        _write_validated_config(str(output), _managed_update_toml(cfg["template"], settings), validator=validator)
+        # Preserve a public issuance receipt, never a reusable enrollment token.
+        csr.unlink()
+        receipt["phase"] = "config_validated"
+        _managed_receipt(receipt_path, receipt)
+        print(f"Managed Linux enrollment validated (endpoint_id={out['endpoint_id']})")
+    except (Exception, SystemExit) as error:
+        # The receipt is safe to preserve outside secret staging. Do not copy
+        # parser/transport text that might contain returned credentials into it.
+        receipt.update(phase="failed", failedAt=receipt["step"],
+                       error=str(error) if isinstance(error, _ManagedBootstrapError) else type(error).__name__)
+        _managed_receipt(receipt_path, receipt)
+        raise _ManagedBootstrapError(
+            "managed enrollment failed; do not retry the POST automatically; "
+            f"review {receipt_path} ({receipt['error']})"
+        ) from error
+    finally:
+        os.umask(previous_umask)
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="FDSecurity enroll -> agent.toml")
     p.add_argument(
@@ -780,6 +1007,11 @@ def main() -> None:
         "--output",
         default=os.environ.get("EDR_OUTPUT", "agent.toml"),
         help="output agent.toml path",
+    )
+    p.add_argument(
+        "--managed-linux-bootstrap",
+        type=Path,
+        help="managed Linux installer bootstrap JSON; enroll once in private staging",
     )
     p.add_argument(
         "--dry-run",
@@ -792,6 +1024,14 @@ def main() -> None:
         help="allow a script-only bundle to write config when no Agent executable is available",
     )
     args = p.parse_args()
+    if args.managed_linux_bootstrap is not None:
+        if args.dry_run or args.generate_only:
+            p.error("managed enrollment cannot skip installation validation")
+        try:
+            _managed_linux_bootstrap(args.managed_linux_bootstrap, Path(args.output))
+        except (ConfigValidationError, OSError, ValueError, subprocess.SubprocessError) as error:
+            p.exit(1, f"Managed Linux installation rejected: {error}\n")
+        return
 
     api_base = os.environ.get("EDR_API_BASE", "").strip()
     token = os.environ.get("EDR_ENROLL_TOKEN", "").strip()

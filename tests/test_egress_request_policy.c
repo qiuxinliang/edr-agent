@@ -330,6 +330,7 @@ static void test_parent_context_capability_health_projection(void) {
         "\"policy_version\":\"p\",\"engine_health\":{\"capability_manifest\":{\"commands\":{"
         "\"alert_window_query_v1\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":true,\"runtime_status\":\"healthy\"},"
         "\"alert_window_query_v2\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":true,\"runtime_status\":\"healthy\",\"cmdline\":\"synthetic-private\"},"
+        "\"alert_file_metadata_v1\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":true,\"runtime_status\":\"healthy\",\"rules_count\":7},"
         "\"parent_context_query_v1\":{\"code_supported\":true,\"build_supported\":%s,"
         "\"policy_enabled\":%s,\"runtime_status\":\"%s\",\"rules_count\":7,\"source_event_id\":\"synthetic-private-source\","
         "\"parent\":{\"cmdline\":\"synthetic-private-command\",\"path\":\"synthetic-private-path\"}}}}}}",
@@ -344,6 +345,9 @@ static void test_parent_context_capability_health_projection(void) {
     assert(!cJSON_HasObjectItem(commands, "alert_window_query_v1"));
     const cJSON *window = cJSON_GetObjectItemCaseSensitive(commands, "alert_window_query_v2");
     assert(cJSON_IsObject(window) && cJSON_GetArraySize(window) == 4 && !cJSON_HasObjectItem(window,"cmdline"));
+    const cJSON *file_metadata = cJSON_GetObjectItemCaseSensitive(commands, "alert_file_metadata_v1");
+    assert(cJSON_IsObject(file_metadata) && cJSON_GetArraySize(file_metadata) == 4);
+    assert(!strcmp(cJSON_GetObjectItemCaseSensitive(file_metadata, "runtime_status")->valuestring, "healthy"));
     assert(cJSON_IsObject(entry) && cJSON_GetArraySize(entry) == 4);
     assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(entry, "code_supported")));
     assert(cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(entry, "build_supported")) &&
@@ -617,6 +621,16 @@ static void test_capacity_instance_health_projection(void) {
     assert(root);
     cJSON *health = cJSON_GetObjectItemCaseSensitive(root, "engine_health");
     assert(cJSON_AddStringToObject(cJSON_GetObjectItemCaseSensitive(health, "monitor"), "profile", profiles[i]));
+    cJSON *manifest = cJSON_AddObjectToObject(health, "capability_manifest");
+    cJSON *commands = cJSON_AddObjectToObject(manifest, "commands");
+    cJSON *surface = cJSON_AddObjectToObject(commands, "attack_surface_task_v1");
+    assert(cJSON_AddBoolToObject(surface, "code_supported", 1));
+    assert(cJSON_AddBoolToObject(surface, "build_supported", 1));
+    assert(cJSON_AddBoolToObject(surface, "policy_enabled", i == 0));
+    assert(cJSON_AddStringToObject(surface, "runtime_status", i == 0 ? "idle" : "disabled"));
+    cJSON *metrics = cJSON_GetObjectItemCaseSensitive(health, "resource");
+    assert(cJSON_AddBoolToObject(metrics, "memory_sample_valid", i == 0));
+    assert(cJSON_AddBoolToObject(metrics, "thread_sample_valid", i != 0));
     check_health_routes(root, 1);
     cJSON *raw = cJSON_Duplicate(root, 1);
     cJSON *cache = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(
@@ -709,7 +723,59 @@ static void test_storage_health_is_numeric_and_bounded(void) {
   free(bad); cJSON_Delete(o); free(projected);
 }
 
+static void test_linux_sensor_projection(void) {
+  const char *body = "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p\",\"engine_health\":{\"sensor_health\":{\"auditd_enabled\":true,\"auditd_running\":false,\"auditd_events\":7,\"ebpf_enabled\":true,\"ebpf_loaded\":false,\"ebpf_events\":0,\"ebpf_last_error\":\"private detail\",\"linux_file_writer\":{\"state\":\"degraded\",\"cause\":\"status_stale\",\"scope_count\":1,\"events\":8,\"dropped\":2,\"file_path\":\"/private/forbidden\"}}}}";
+  char reason[128];
+  char *wire = edr_egress_health_project(body, reason, sizeof(reason));
+  assert(wire);
+  cJSON *out = cJSON_Parse(wire);
+  cJSON *sensor = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(out, "engine_health"), "sensor_health");
+  cJSON *writer = cJSON_GetObjectItemCaseSensitive(sensor, "linux_file_writer");
+  assert(cJSON_GetArraySize(writer) == 5);
+  assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(writer, "cause")), "status_stale"));
+  assert(!strstr(wire, "/private/forbidden"));
+  assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(sensor, "auditd_enabled")));
+  assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(sensor, "auditd_running")));
+  assert(cJSON_GetObjectItemCaseSensitive(sensor, "auditd_events")->valuedouble == 7);
+  assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(sensor, "ebpf_enabled")));
+  assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(sensor, "ebpf_loaded")));
+  assert(cJSON_GetObjectItemCaseSensitive(sensor, "ebpf_events")->valuedouble == 0);
+  assert(!cJSON_GetObjectItemCaseSensitive(sensor, "ebpf_last_error"));
+  check_health_routes(out, 1);
+  cJSON_Delete(out); free(wire);
+}
+static void test_readonly_capability_projection(const char *capability) {
+  char advertised[1024];
+  int written = snprintf(advertised, sizeof(advertised),
+    "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p\",\"engine_health\":{\"capability_manifest\":{\"commands\":{\"%s\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":true,\"runtime_status\":\"idle\",\"rules_ready\":true},\"unknown_command\":{\"code_supported\":true}}}}}", capability);
+  assert(written > 0 && (size_t)written < sizeof(advertised));
+  const char *cases[] = {advertised,
+    "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p\",\"engine_health\":{\"reported_at_unix_ms\":1}}"
+  };
+  for (size_t i = 0; i < 2; ++i) {
+    char reason[128];
+    char *wire = edr_egress_health_project(cases[i], reason, sizeof(reason));
+    assert(wire);
+    assert(!strstr(wire, "unknown_command"));
+    assert(!strstr(wire, "rules_ready"));
+    cJSON *out = cJSON_Parse(wire);
+    if (i == 0) {
+      cJSON *commands = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(out, "engine_health"), "capability_manifest"), "commands");
+      cJSON *cap = cJSON_GetObjectItemCaseSensitive(commands, capability);
+      assert(cJSON_GetArraySize(cap) == 4);
+      assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(cap, "code_supported")));
+      assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(cap, "build_supported")));
+      assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(cap, "policy_enabled")));
+      assert(!strcmp(cJSON_GetObjectItemCaseSensitive(cap, "runtime_status")->valuestring, "idle"));
+    } else assert(!strstr(wire, capability));
+    check_health_routes(out, 1);
+    cJSON_Delete(out); free(wire);
+  }
+}
 int main(void) {
+  test_readonly_capability_projection("listener_summary_v1");
+  test_readonly_capability_projection("containment_observation_v2");
+  test_linux_sensor_projection();
   test_complete_cache_accounting_projection();
   test_capacity_health_producer_and_projection();
   test_capacity_instance_health_projection();
@@ -801,6 +867,33 @@ int main(void) {
   assert(check("POST", "ingest/engine-health/delta", "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p1\",\"engine_health\":{\"config_recovery\":{}},\"engine_health_update\":{\"version\":1,\"base\":\"r1\",\"removed\":[]}}") != 0);
   assert(check("POST", "ingest/engine-health", "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p1\",\"engine_health\":{}}") != 0);
   assert(check("POST", "ingest/engine-health", "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p1\",\"engine_health\":{\"resource\":{\"rss_mb\":\"synthetic-secret\"}}}") != 0);
+  {
+    const char *receipt = "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p1\","
+      "\"engine_health\":{\"managed_ransom_bait\":{\"status\":\"disabled\",\"locations\":["
+      "{\"location_id\":\"share-documents\",\"status\":\"monitoring\","
+      "\"bait_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+      "\"checked_at_unix_ms\":1700000000001,\"last_trigger_unix_ms\":0,\"last_mutation\":\"\"}]}}}";
+    assert(check("POST", "ingest/engine-health", receipt) == 0);
+    char *projected = edr_egress_health_project(receipt, reason, sizeof(reason));
+    assert(projected && strstr(projected, "\"location_id\":\"share-documents\""));
+    free(projected);
+    cJSON *raw = cJSON_Parse(receipt);
+    cJSON *health = cJSON_GetObjectItemCaseSensitive(raw, "engine_health");
+    cJSON *bait = cJSON_GetObjectItemCaseSensitive(health, "managed_ransom_bait");
+    cJSON *locations = cJSON_GetObjectItemCaseSensitive(bait, "locations");
+    assert(cJSON_AddStringToObject(locations->child, "path", "/private/bait.txt"));
+    char *unsafe = cJSON_PrintUnformatted(raw);
+    assert(unsafe && check("POST", "ingest/engine-health", unsafe) != 0);
+    projected = edr_egress_health_project(unsafe, reason, sizeof(reason));
+    assert(projected && !strstr(projected, "/private/bait.txt"));
+    free(projected);
+    free(unsafe);
+    cJSON_Delete(raw);
+    const char *removed = "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p1\","
+      "\"engine_health\":{},\"engine_health_update\":{\"version\":2,\"base\":\"rev\","
+      "\"removed\":[\"/managed_ransom_bait/locations\"]}}";
+    assert(check("POST", "ingest/engine-health/delta", removed) == 0);
+  }
   {
     const char *causes = "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p1\",\"engine_health\":{\"p0_source_only_durability\":{\"reason\":\"source_only_legacy_ack_compatibility_pending\"},\"sensor_health\":{\"file_read_collection\":{\"metadata_gate\":{\"reason\":\"file_read_canonical_path_unresolved\"}}},\"p0_rule\":{\"last_degrade_reason\":\"p0_ir_not_ready\"},\"egress\":{\"capacity_limit_defaulted\":true}}}";
     char *projected = edr_egress_health_project(causes, reason, sizeof(reason));

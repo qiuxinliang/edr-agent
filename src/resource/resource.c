@@ -76,6 +76,55 @@ static long resource_env_long(const char *name, long fallback, long minv, long m
 }
 #endif
 
+#ifdef __linux__
+static uint64_t linux_process_birth_ms(void) {
+  char line[4096], *cursor, *end;
+  unsigned long long boot = 0, ticks = 0;
+  long hz = sysconf(_SC_CLK_TCK);
+  FILE *fp = fopen("/proc/self/stat", "r");
+  if (!fp) return 0;
+  if (!fgets(line, sizeof(line), fp)) { fclose(fp); return 0; }
+  fclose(fp);
+  cursor = strrchr(line, ')');
+  if (!cursor || hz <= 0) return 0;
+  cursor += 2;
+  for (int field = 3; field < 22; field++) {
+    cursor = strchr(cursor, ' ');
+    if (!cursor) return 0;
+    cursor++;
+  }
+  ticks = strtoull(cursor, &end, 10);
+  if (end == cursor) return 0;
+  fp = fopen("/proc/stat", "r");
+  if (!fp) return 0;
+  while (fgets(line, sizeof(line), fp))
+    if (sscanf(line, "btime %llu", &boot) == 1) break;
+  fclose(fp);
+  return boot ? boot * 1000ULL + ticks * 1000ULL / (unsigned long)hz : 0;
+}
+
+static void linux_sample_status(void) {
+  char line[512];
+  unsigned long long kb;
+  unsigned threads;
+  s_sample.memory_sample_valid = 0;
+  s_sample.thread_sample_valid = 0;
+  FILE *fp = fopen("/proc/self/status", "r");
+  if (!fp) return;
+  while (fgets(line, sizeof(line), fp)) {
+    if (sscanf(line, "VmRSS: %llu kB", &kb) == 1) {
+      s_sample.rss_mb = kb / 1024ULL;
+      s_sample.working_set_mb = s_sample.rss_mb;
+      s_sample.memory_sample_valid = 1;
+    } else if (sscanf(line, "Threads: %u", &threads) == 1 && threads > 0) {
+      s_sample.thread_count = threads;
+      s_sample.thread_sample_valid = 1;
+    }
+  }
+  fclose(fp);
+}
+#endif
+
 static void sample_init(void) {
 #ifdef _WIN32
   FILETIME create_time, exit_time;
@@ -163,6 +212,9 @@ void edr_resource_init(const EdrConfig *cfg) {
     }
 #endif
   }
+#ifdef __linux__
+  s_process_start_unix_ms = linux_process_birth_ms();
+#endif
   s_sample.process_start_unix_ms = s_process_start_unix_ms;
 #ifdef _WIN32
   s_sample.process_id = (uint32_t)GetCurrentProcessId();
@@ -387,6 +439,8 @@ void edr_resource_poll(void) {
     private_mb = (unsigned long)(pmc.PrivateUsage / (1024ULL * 1024ULL));
     pagefile_mb = (unsigned long)(pmc.PagefileUsage / (1024ULL * 1024ULL));
   }
+  s_sample.memory_sample_valid = rss_mb > 0u;
+  s_sample.peak_rss_mb = pmc.PeakWorkingSetSize / (1024ULL * 1024ULL);
   maybe_trim_working_set(pct, &rss_mb);
   DWORD handles = 0;
   (void)GetProcessHandleCount(GetCurrentProcess(), &handles);
@@ -438,6 +492,7 @@ void edr_resource_poll(void) {
   s_sample.private_bytes_mb = private_mb;
   s_sample.pagefile_mb = pagefile_mb;
   s_sample.thread_count = thread_count;
+  s_sample.thread_sample_valid = thread_count > 0u;
   s_sample.handle_count = (uint32_t)handles;
   s_sample.hot_thread_id = hot_thread_id;
   s_sample.hot_thread_cpu_percent = hot_thread_cpu_percent;
@@ -508,13 +563,22 @@ void edr_resource_poll(void) {
   cpu_window_add((uint64_t)now.tv_sec * 1000ULL + (uint64_t)now.tv_usec / 1000ULL,
                  s_sample.cpu_percent_x100);
 
+#ifdef __linux__
+  linux_sample_status();
+  s_sample.peak_rss_mb = (uint64_t)rss / 1024ULL;
+  rss_mb = (unsigned long)s_sample.rss_mb;
+#endif
   if (s_cfg->resource_limit.memory_limit_mb > 0u) {
 #if defined(__APPLE__)
     rss_mb = (unsigned long)rss / (1024ul * 1024ul);
-#else
+#elif !defined(__linux__)
     rss_mb = (unsigned long)rss / 1024ul;
 #endif
-    if (enforce_limits && rss_mb > (unsigned long)s_cfg->resource_limit.memory_limit_mb) {
+    if (enforce_limits &&
+#ifdef __linux__
+        s_sample.memory_sample_valid &&
+#endif
+        rss_mb > (unsigned long)s_cfg->resource_limit.memory_limit_mb) {
       mem_bad = true;
       fprintf(stderr, "[resource] RSS approx %lu MB exceeds memory_limit_mb=%u\n", rss_mb,
               s_cfg->resource_limit.memory_limit_mb);
@@ -544,7 +608,9 @@ void edr_resource_poll(void) {
   s_sample.working_set_mb = rss_mb;
   s_sample.private_bytes_mb = 0u;
   s_sample.pagefile_mb = 0u;
+#ifndef __linux__
   s_sample.thread_count = 0u;
+#endif
   s_sample.handle_count = 0u;
   s_sample.hot_thread_id = 0u;
   s_sample.hot_thread_cpu_percent = 0u;

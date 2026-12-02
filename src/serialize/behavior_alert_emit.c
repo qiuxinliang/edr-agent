@@ -49,6 +49,31 @@ static int process_name_is_placeholder(const char *name) {
   return *p == '\0';
 }
 
+/* The P0 rule already matched the monitored object. A real inotify write
+ * can carry that observation even when no writer identity is available. */
+static int is_unattributed_p0_file_alert(const EdrBehaviorRecord *record,
+                                         const AVEBehaviorAlert *alert) {
+  if (!record->is_linux_inotify_object ||
+      (record->type != EDR_EVENT_FILE_WRITE && record->type != EDR_EVENT_FILE_CREATE) ||
+      !record->file_path[0] || record->pid || record->ppid || alert->pid || alert->ppid ||
+      record->process_start_key || record->process_creation_filetime_100ns ||
+      record->process_name[0] || record->exe_path[0] || record->cmdline[0] ||
+      alert->process_name[0] || alert->process_path[0] || alert->cmdline[0]) {
+    return 0;
+  }
+  cJSON *subject = cJSON_ParseWithOpts(alert->user_subject_json, NULL, 1);
+  const cJSON *type = cJSON_GetObjectItemCaseSensitive(subject, "subject_type");
+  const cJSON *enforcement = cJSON_GetObjectItemCaseSensitive(subject, "enforcement");
+  int valid = cJSON_IsString(type) && strcmp(type->valuestring, "edr_dynamic_rule") == 0 &&
+      !cJSON_GetObjectItemCaseSensitive(subject, "captured_process") &&
+      !cJSON_GetObjectItemCaseSensitive(subject, "enforcement_terminal") &&
+      cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(enforcement, "requested")) &&
+      cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(enforcement, "attempted")) &&
+      cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(enforcement, "succeeded"));
+  cJSON_Delete(subject);
+  return valid;
+}
+
 static int enrich_alert_process_snapshot(AVEBehaviorAlert *alert) {
   if (!alert || alert->pid == 0u) return 0;
   EdrAveProcessIdentity capture;
@@ -295,6 +320,8 @@ typedef struct CombinedEmitContext {
   void *prepare_context;
   const char *deferred_key;
   const EdrCommandFacts *facts;
+  const uint8_t *frozen_wire;
+  size_t frozen_length;
 } CombinedEmitContext;
 
 static int emit_record_alert_callback(void *context) {
@@ -304,6 +331,11 @@ static int emit_record_alert_callback(void *context) {
   if (combined->deferred_key) {
     char batch_id[128];
     size_t n = 0;
+    if (combined->frozen_wire) {
+      return edr_behavior_durable_wire_batch_id("p0",combined->frozen_wire,combined->frozen_length,batch_id,sizeof(batch_id)) &&
+          edr_storage_queue_p0_deferred_complete(combined->deferred_key,batch_id,
+              combined->frozen_wire,combined->frozen_length,"queue_accepted")==EDR_OK;
+    }
     uint8_t *wire = edr_behavior_record_alloc_outbound_wire_facts(combined->record,combined->alert,combined->facts,&n);
     int ok = n && edr_behavior_durable_wire_batch_id("p0", wire, n, batch_id, sizeof(batch_id));
     if (ok) {
@@ -404,34 +436,13 @@ void edr_behavior_alert_emit_to_batch(const AVEBehaviorAlert *a) {
 #endif
 }
 
-static EdrBehaviorRecordAlertEmitOutcome emit_combined_outcome(
-    const EdrBehaviorRecord *record, const AVEBehaviorAlert *alert,
-    EdrBehaviorRecordAlertPrepareFn prepare, void *prepare_context,
-    const char *deferred_key, const EdrCommandFacts *facts) {
-  if (!record || !alert) {
-    return EDR_BEHAVIOR_RECORD_ALERT_EMIT_PREPARE_OR_QUEUE_FAILED;
-  }
-  if (!edr_policy_v2_alert_allowed(alert->triggered_tactics, alert->user_subject_json)) {
-    return EDR_BEHAVIOR_RECORD_ALERT_EMIT_POLICY_DENIED;
-  }
 #ifdef EDR_HAVE_NANOPB
+static EdrBehaviorRecordAlertEmitOutcome admit_combined(
+    const AVEBehaviorAlert *alert,CombinedEmitContext *combined) {
   EdrAlertGovernorDecision decision;
   EdrAlertGovernorEmitOutcome governor_outcome;
-  CombinedEmitContext combined;
-  warn_encoding_once();
-  AVEBehaviorAlert enriched = *alert;
-  /* Deferred sources already own their captured generation. A later cache
-   * lookup by PID/time alone cannot fill an exact-generation record safely. */
-  if (!deferred_key && !enrich_alert_process_snapshot(&enriched))
-    return EDR_BEHAVIOR_RECORD_ALERT_EMIT_PREPARE_OR_QUEUE_FAILED;
-  combined.record = record;
-  combined.alert = &enriched;
-  combined.prepare = prepare;
-  combined.prepare_context = prepare_context;
-  combined.deferred_key = deferred_key;
-  combined.facts = facts;
   governor_outcome = edr_alert_governor_admit_and_emit(
-      alert, 0, emit_record_alert_callback, &combined, &decision);
+      alert, 0, emit_record_alert_callback, combined, &decision);
   if (decision.emit_summary) {
     char ep[128];
     char te[128];
@@ -445,6 +456,35 @@ static EdrBehaviorRecordAlertEmitOutcome emit_combined_outcome(
     return EDR_BEHAVIOR_RECORD_ALERT_EMIT_GOVERNOR_SUPPRESSED;
   }
   return EDR_BEHAVIOR_RECORD_ALERT_EMIT_PREPARE_OR_QUEUE_FAILED;
+}
+#endif
+
+static EdrBehaviorRecordAlertEmitOutcome emit_combined_outcome(
+    const EdrBehaviorRecord *record, const AVEBehaviorAlert *alert,
+    EdrBehaviorRecordAlertPrepareFn prepare, void *prepare_context,
+    const char *deferred_key, const EdrCommandFacts *facts) {
+  if (!record || !alert) {
+    return EDR_BEHAVIOR_RECORD_ALERT_EMIT_PREPARE_OR_QUEUE_FAILED;
+  }
+  if (!edr_policy_v2_alert_allowed(alert->triggered_tactics, alert->user_subject_json)) {
+    return EDR_BEHAVIOR_RECORD_ALERT_EMIT_POLICY_DENIED;
+  }
+#ifdef EDR_HAVE_NANOPB
+  CombinedEmitContext combined = {0};
+  warn_encoding_once();
+  AVEBehaviorAlert enriched = *alert;
+  /* Deferred sources already own their captured generation. A later cache
+   * lookup by PID/time alone cannot fill an exact-generation record safely. */
+  if (!deferred_key && !(prepare && is_unattributed_p0_file_alert(record, &enriched)) &&
+      !enrich_alert_process_snapshot(&enriched))
+    return EDR_BEHAVIOR_RECORD_ALERT_EMIT_PREPARE_OR_QUEUE_FAILED;
+  combined.record = record;
+  combined.alert = &enriched;
+  combined.prepare = prepare;
+  combined.prepare_context = prepare_context;
+  combined.deferred_key = deferred_key;
+  combined.facts = facts;
+  return admit_combined(alert,&combined);
 #else
   (void)prepare;
   (void)prepare_context;
@@ -465,6 +505,28 @@ EdrBehaviorRecordAlertEmitOutcome edr_behavior_record_alert_emit_deferred(
     const char *deferred_key, const EdrCommandFacts *facts) {
   if (!deferred_key || !deferred_key[0]) return EDR_BEHAVIOR_RECORD_ALERT_EMIT_PREPARE_OR_QUEUE_FAILED;
   return emit_combined_outcome(record, alert, NULL, NULL, deferred_key, facts);
+}
+
+EdrBehaviorRecordAlertEmitOutcome edr_behavior_alert_replay_frozen(
+    const AVEBehaviorAlert *alert,const char *key,const uint8_t *wire,size_t length,
+    EdrBehaviorRecordAlertPrepareFn prepare,void *prepare_context) {
+#ifndef EDR_HAVE_NANOPB
+  (void)alert;(void)key;(void)wire;(void)length;(void)prepare;(void)prepare_context;
+  return EDR_BEHAVIOR_RECORD_ALERT_EMIT_PREPARE_OR_QUEUE_FAILED;
+#else
+  if (!alert || !key || !*key || !wire || !length || !prepare)
+    return EDR_BEHAVIOR_RECORD_ALERT_EMIT_PREPARE_OR_QUEUE_FAILED;
+  if (!edr_policy_v2_alert_allowed(alert->triggered_tactics,alert->user_subject_json))
+    return EDR_BEHAVIOR_RECORD_ALERT_EMIT_POLICY_DENIED;
+  CombinedEmitContext combined = {0};
+  combined.alert = alert;
+  combined.prepare = prepare;
+  combined.prepare_context = prepare_context;
+  combined.deferred_key = key;
+  combined.frozen_wire = wire;
+  combined.frozen_length = length;
+  return admit_combined(alert,&combined);
+#endif
 }
 
 int edr_behavior_record_alert_emit_to_batch_with_prepare(

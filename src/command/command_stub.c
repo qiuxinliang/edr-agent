@@ -1,3 +1,7 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 /* §8 响应指令执行器 — HTTPS control 分发；高危操作需 EDR_CMD_ENABLED=1；AVE 见 ave_* */
 
 #ifdef _MSC_VER
@@ -28,6 +32,7 @@
 #include "edr/ave_sdk.h"
 #include "edr/config.h"
 #include "edr/error.h"
+#include "edr/egress_request_policy.h"
 #include "edr/event_batch.h"
 #include "edr/forensic_result_contract.h"
 #include "edr/ingest_http.h"
@@ -616,6 +621,10 @@ static void soar_emit_ex_policy(const char *cmd_id, const EdrSoarCommandMeta *sm
   free(err);
   free(detail_json);
 }
+
+#ifdef __linux__
+#include "listener_summary_linux.h"
+#endif
 
 static void soar_emit_ex(const char *cmd_id, const EdrSoarCommandMeta *sm,
                          EdrCommandExecutionStatus st, int exit_code,
@@ -1230,6 +1239,43 @@ static int isolate_resolve_script(char *out, size_t cap) {
   return -1;
 }
 
+#ifdef __linux__
+static int isolate_has_custom_backend(void) {
+  const char *const names[] = {"EDR_ISOLATE_SCRIPT", "EDR_ISOLATE_HOOK", "EDR_RESTORE_HOOK",
+                               "EDR_ISOLATE_RESTORE_HOOK", "EDR_ISOLATE_STATUS_HOOK"};
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+    const char *value = getenv(names[i]);
+    if (value && *value) return 1;
+  }
+  return 0;
+}
+
+static int isolate_resolve_linux_observer(char *path, size_t cap) {
+  const char marker[] = "#!/usr/bin/env bash\n# edr.isolation.observation.v2\n";
+  const char *mode = getenv("EDR_ISOLATE_MODE");
+  const char *dry_run = getenv("EDR_ISOLATE_DRY_RUN");
+  if (geteuid() != 0 || isolate_has_custom_backend() || (mode && !strcmp(mode, "stamp")) ||
+      (dry_run && !strcmp(dry_run, "1")) || access("/usr/bin/timeout", X_OK) != 0 ||
+      isolate_resolve_script(path, cap) != 0 || strchr(path, '\'')) return -1;
+
+  /* A newer executable can be installed alongside an older packaged script. */
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) return -1;
+  struct stat st;
+  char header[sizeof(marker) - 1u];
+  int ready = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == 0 &&
+              !(st.st_mode & 0022) && read(fd, header, sizeof(header)) == (ssize_t)sizeof(header) &&
+              memcmp(header, marker, sizeof(header)) == 0;
+  close(fd);
+  return ready ? 0 : -1;
+}
+
+int edr_command_linux_containment_observation_available(void) {
+  char path[1024];
+  return isolate_resolve_linux_observer(path, sizeof(path)) == 0;
+}
+#endif
+
 /* 隔离前自动放行管理通道:若运维未显式设 EDR_ISOLATE_ALLOW_REMOTE_ADDRS,
    则从后端 rest_base 解析 host→IP 并注入,确保隔离后 agent↔后端 仍可达
    (否则收不到 restore 命令,主机将永久失联)。 */
@@ -1311,6 +1357,10 @@ static void isolate_autofill_allowlist(void) {
 /* 运行隔离 enforcement。返回 0=成功;-1=失败;-2=无可用 enforcement(无 hook 且无脚本)。
    优先 EDR_ISOLATE_HOOK/EDR_RESTORE_HOOK(运维自定义);否则随包脚本(ps1/sh)。 */
 static int isolate_run(int enable, const char *cmd_id) {
+#ifndef _WIN32
+  const char *dry_run=getenv("EDR_ISOLATE_DRY_RUN");
+  if(dry_run && !strcmp(dry_run,"1"))return -1;
+#endif
   isolate_setenv("EDR_CMD_ID", cmd_id ? cmd_id : "");
   const char *hook;
   if (enable) {
@@ -1333,7 +1383,7 @@ static int isolate_run(int enable, const char *cmd_id) {
   const char *parts[] = {"powershell -NoProfile -ExecutionPolicy Bypass -File \"", script,
                          "\" -Action ", enable ? "Enable" : "Remove"};
 #else
-  const char *parts[] = {"/bin/sh \"", script, "\" ", enable ? "enable" : "remove"};
+  const char *parts[] = {"/bin/bash \"", script, "\" ", enable ? "enable" : "remove"};
 #endif
   if (!command_join_cstrs(cmd, sizeof(cmd), parts, sizeof(parts) / sizeof(parts[0]))) {
     return -1;
@@ -1344,27 +1394,59 @@ static int isolate_run(int enable, const char *cmd_id) {
 /* Status is a second signal from the enforcement backend, not a restatement
  * of the agent stamp. Built-in scripts are required to report an active rule
  * set; custom hooks may provide EDR_ISOLATE_STATUS_HOOK for the same check. */
-static int isolate_run_status(char *evidence, size_t evidence_cap, int observation) {
+typedef enum IsolationStatusMode {
+  IsolationStatusActionProof,
+  IsolationStatusLegacyQuery,
+  IsolationStatusLinuxObservation,
+} IsolationStatusMode;
+
+static int isolate_run_status(char *evidence, size_t evidence_cap, IsolationStatusMode mode) {
   if (!evidence || evidence_cap < 2u) return -1;
   evidence[0] = '\0';
   const char *hook = getenv("EDR_ISOLATE_STATUS_HOOK");
   char script[1024], stamp[512], outpath[700], cmd[1800];
+#ifdef __linux__
+  const int linux_observe = mode == IsolationStatusLinuxObservation;
+  if (linux_observe) {
+    if (isolate_resolve_linux_observer(script, sizeof(script)) != 0) return -2;
+  } else
+#endif
   if ((!hook || !hook[0]) && isolate_resolve_script(script, sizeof(script)) != 0) return -2;
   if (isolate_stamp_path(stamp, sizeof(stamp)) != 0) return -1;
   const char *out_parts[] = {stamp, ".status"};
   if (!command_join_cstrs(outpath, sizeof(outpath), out_parts, 2u)) return -1;
+#ifndef _WIN32
+  if (strlen(outpath)+7u >= sizeof(outpath)) return -1;
+  strcat(outpath,".XXXXXX");
+  int status_fd=mkstemp(outpath);
+  if(status_fd<0)return -1;
+  if(close(status_fd)!=0){remove(outpath);return -1;}
+#endif
   int formatted;
   if (hook && hook[0]) {
     formatted = snprintf(cmd, sizeof(cmd), "%s > \"%s\" 2>&1", hook, outpath);
   } else {
 #ifdef _WIN32
-    formatted = snprintf(cmd, sizeof(cmd), "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%s\" -Action %s > \"%s\" 2>&1", script, observation ? "Observe" : "Status", outpath);
+    formatted = snprintf(cmd, sizeof(cmd), "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%s\" -Action %s > \"%s\" 2>&1", script, mode == IsolationStatusLegacyQuery ? "Observe" : "Status", outpath);
+#elif defined(__linux__)
+    if (linux_observe) {
+      if (strchr(outpath, '\'')) { remove(outpath); return -1; }
+      formatted = snprintf(cmd, sizeof(cmd), "/usr/bin/timeout -k 1s 25s /bin/bash '%s' observe > '%s' 2>&1",
+                           script, outpath);
+    } else {
+      formatted = snprintf(cmd, sizeof(cmd), "/bin/bash \"%s\" status > \"%s\" 2>&1", script, outpath);
+    }
 #else
-    (void)observation;
+    (void)mode;
     formatted = snprintf(cmd, sizeof(cmd), "/bin/bash \"%s\" status > \"%s\" 2>&1", script, outpath);
 #endif
   }
-  if (formatted < 0 || (size_t)formatted >= sizeof(cmd)) return -1;
+  if (formatted < 0 || (size_t)formatted >= sizeof(cmd)) {
+#ifndef _WIN32
+    remove(outpath);
+#endif
+    return -1;
+  }
   int rc = system(cmd) == 0 ? 0 : -1;
   FILE *f = fopen(outpath, "rb");
   if (!f) return -1;
@@ -1377,14 +1459,7 @@ static int isolate_run_status(char *evidence, size_t evidence_cap, int observati
 }
 
 static int isolate_status_reports_active(const char *evidence) {
-#ifdef _WIN32
   return response_isolation_status_verified(evidence, 1);
-#else
-  /* Existing Linux enforcement emits its actual rules, not the stamp. */
-  return evidence &&
-      ((strstr(evidence, "table inet edr_isolate") && strstr(evidence, "policy drop")) ||
-       (strstr(evidence, "-P INPUT DROP") && strstr(evidence, "-P OUTPUT DROP")));
-#endif
 }
 
 static int isolate_stamp_only_mode(void) {
@@ -1405,7 +1480,19 @@ static int do_isolate(const char *cmd_id, const EdrSoarCommandMeta *sm) {
     soar_emit(cmd_id, sm, EdrCmdExecFailed, 2, "isolation state path is too long");
     return -2;
   }
+#ifdef _WIN32
   FILE *f = fopen(path, "w");
+#else
+  int intent_fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0600);
+  struct stat intent_stat;
+  if (intent_fd >= 0 && (fstat(intent_fd, &intent_stat) != 0 || !S_ISREG(intent_stat.st_mode) ||
+      intent_stat.st_nlink != 1 || intent_stat.st_uid != geteuid() || ftruncate(intent_fd, 0) != 0)) {
+    close(intent_fd);
+    intent_fd = -1;
+  }
+  FILE *f = intent_fd < 0 ? NULL : fdopen(intent_fd, "w");
+  if (!f && intent_fd >= 0) close(intent_fd);
+#endif
   int written = f ? fprintf(f, "pending=1\ncommand_id=%s\nupdated_unix_ms=%lld\n",
                             cmd_id ? cmd_id : "", (long long)command_now_ms()) : -1;
   int closed = f ? fclose(f) : -1;
@@ -1417,7 +1504,7 @@ static int do_isolate(const char *cmd_id, const EdrSoarCommandMeta *sm) {
   isolate_autofill_allowlist();
   int rc = isolate_run(1, cmd_id);
   char evidence[2048];
-  if (rc != 0 || isolate_run_status(evidence, sizeof(evidence), 0) != 0 ||
+  if (rc != 0 || isolate_run_status(evidence, sizeof(evidence), IsolationStatusActionProof) != 0 ||
       !isolate_status_reports_active(evidence)) {
     /* Keep the intent on uncertainty; the OS script retains its recovery
      * baseline. A failed command may have partially changed enforcement. */
@@ -1447,11 +1534,9 @@ static void do_restore_host(const char *cmd_id, const EdrSoarCommandMeta *sm) {
     return;
   }
   int rc = isolate_run(0, cmd_id);
-#ifdef _WIN32
   char evidence[2048];
-  if (rc == 0 && (isolate_run_status(evidence, sizeof(evidence), 0) != 0 ||
+  if (rc == 0 && (isolate_run_status(evidence, sizeof(evidence), IsolationStatusActionProof) != 0 ||
                  !response_isolation_status_verified(evidence, 0))) rc = -1;
-#endif
   if (rc != 0) {
     s_exec_fail++;
     audit_both(cmd_id, "restore: OS restoration not verified; recovery baseline retained");
@@ -1466,23 +1551,17 @@ static void do_restore_host(const char *cmd_id, const EdrSoarCommandMeta *sm) {
   s_handled++;
   s_exec_ok++;
   audit_both(cmd_id, "restore_host: completed");
-#ifdef _WIN32
   soar_emit(cmd_id, sm, EdrCmdExecOk, 0,
             "{\"schema\":\"edr.isolation.status.v1\",\"isolated\":false,\"restored\":true,\"enforcement_verified\":true}");
-#else
-  soar_emit(cmd_id, sm, EdrCmdExecOk, 0,
-            "{\"status\":\"restored\",\"verification\":\"enforcement_exit_code\"}");
-#endif
 }
 
-static void do_isolate_status(const char *cmd_id, const EdrSoarCommandMeta *sm) {
+static void do_isolate_status(const char *cmd_id, const EdrSoarCommandMeta *sm, IsolationStatusMode mode) {
   char evidence[2048];
-  if (isolate_stamp_only_mode() || isolate_run_status(evidence, sizeof(evidence), 1) != 0) {
+  if (isolate_stamp_only_mode() || isolate_run_status(evidence, sizeof(evidence), mode) != 0) {
     s_exec_fail++;
     soar_emit(cmd_id, sm, EdrCmdExecFailed, 5, "isolation state unknown; OS evidence unavailable");
     return;
   }
-#ifdef _WIN32
   if (!response_isolation_observation_valid(evidence) &&
       !response_isolation_status_verified(evidence, 1) &&
       !response_isolation_status_verified(evidence, 0)) {
@@ -1491,11 +1570,6 @@ static void do_isolate_status(const char *cmd_id, const EdrSoarCommandMeta *sm) 
     return;
   }
   soar_emit(cmd_id, sm, EdrCmdExecOk, 0, evidence);
-#else
-  soar_emit(cmd_id, sm, EdrCmdExecOk, 0, isolate_status_reports_active(evidence)
-            ? "{\"isolated\":true,\"enforcement_verified\":true}"
-            : "{\"isolated\":false,\"enforcement_verified\":false}");
-#endif
   s_handled++;
   s_exec_ok++;
 }
@@ -1815,6 +1889,10 @@ static void quarantine_failure(const char *cmd_id, const EdrSoarCommandMeta *sm,
   soar_emit(cmd_id, sm, EdrCmdExecFailed, code, detail);
 }
 
+#ifdef __linux__
+#include "command_file_metadata_linux.inc"
+#endif
+
 static void do_file_stat(const char *cmd_id, const uint8_t *pl, size_t len, const EdrSoarCommandMeta *sm) {
   char path[1024];
   if (parse_path_json(pl, len, path, sizeof(path)) != 0) {
@@ -1831,11 +1909,17 @@ static void do_file_stat(const char *cmd_id, const uint8_t *pl, size_t len, cons
     soar_emit(cmd_id, sm, EdrCmdExecFailed, 3, "file not found or not regular");
     return;
   }
-  (void)file_sha256_hex(path, sha);
-  char detail[1800];
+  if (file_sha256_hex(path, sha) != 0) {
+    s_exec_fail++;
+    soar_emit(cmd_id, sm, EdrCmdExecFailed, 4, "file hash failed");
+    return;
+  }
+  char escaped_path[6146];
+  json_escape_to(escaped_path, sizeof(escaped_path), path);
+  char detail[6500];
   snprintf(detail, sizeof(detail),
-           "{\"path\":\"%s\",\"size\":%llu,\"mtime\":%lld,\"sha256\":\"%s\"}",
-           path, sz, mt, sha);
+           "{\"path\":%s,\"size\":%llu,\"mtime\":%lld,\"sha256\":\"%s\"}",
+           escaped_path, sz, mt, sha);
   s_handled++;
   s_exec_ok++;
   audit_both(cmd_id, "rtr_file_stat: ok");
@@ -5135,8 +5219,10 @@ static int command_lane_filter(const char *command_type, void *user) {
 static int command_signature_policy_for(const char *cmd_id, const char *cmd_type,
                                         const EdrSoarCommandMeta *sm, int internal_trusted,
                                         CommandSignaturePolicy *out, char *reason, size_t reason_cap) {
-  if (internal_trusted && !strcmp(cmd_type,ALERT_WINDOW_COMMAND)) {
-    snprintf(reason,reason_cap,"alert window requires an external signed request");
+  const EdrCommandDescriptor *listener_def = edr_command_registry_lookup(cmd_type);
+  if (internal_trusted && (!strcmp(cmd_type,ALERT_WINDOW_COMMAND) || !strcmp(cmd_type,"containment_observation_v2") ||
+      (listener_def && listener_def->kind == EDR_COMMAND_KIND_LISTENER_SUMMARY_V1))) {
+    snprintf(reason,reason_cap,"read-only evidence command requires an external signed request");
     return 0;
   }
   int required = internal_trusted ? 0 : edr_command_contract_signature_required(cmd_id, cmd_type);
@@ -5450,10 +5536,20 @@ static void record_command_result_delivery_failure(const EdrCommandStateRecord *
   }
 }
 
+static int command_outbox_should_report(const EdrCommandStateRecord *record) {
+  EdrSoarCommandMeta meta = {0};
+  snprintf(meta.soar_correlation_id, sizeof(meta.soar_correlation_id), "%s", record->soar_correlation_id);
+  snprintf(meta.playbook_run_id, sizeof(meta.playbook_run_id), "%s", record->playbook_run_id);
+  snprintf(meta.playbook_step_id, sizeof(meta.playbook_step_id), "%s", record->playbook_step_id);
+  meta.result_authorization = record->result_authorization;
+  return command_should_report(record->command_id, record->command_type, &meta,
+                               record->execution_status, record->exit_code);
+}
+
 static void flush_command_result_outbox(void) {
   EdrCommandStateRecord *pending = calloc(16u, sizeof(*pending));
   if (!pending) { audit_both("", "command result flush allocation failed; durable results retained"); return; }
-  int n = edr_command_state_collect_pending(pending, 16u);
+  int n = edr_command_state_collect_pending_filtered(pending, 16u, command_outbox_should_report);
   if (n <= 0) { free(pending); return; }
   for (int i = 0; i < n; i++) {
     EdrSoarCommandMeta sm;
@@ -5463,10 +5559,6 @@ static void flush_command_result_outbox(void) {
     snprintf(sm.playbook_step_id, sizeof(sm.playbook_step_id), "%s", pending[i].playbook_step_id);
     sm.result_authorization = pending[i].result_authorization;
     sm.result_finished_unix_ms = pending[i].result_finished_unix_ms;
-    if (!command_should_report(pending[i].command_id, pending[i].command_type, &sm,
-                               pending[i].execution_status, pending[i].exit_code)) {
-      continue;
-    }
     int rc = -1;
     if (edr_ingest_http_configured()) {
       rc = edr_transport_v2_command_result_typed(pending[i].command_id, pending[i].command_type, &sm,
@@ -6104,6 +6196,12 @@ static int command_receive_envelope_impl(const char *command_id, const char *com
     return 0;
   }
 
+  if (!strcmp(t, "alert_file_metadata_v1") &&
+      (!signature_policy.required || internal_trusted)) {
+    audit_both(id, "file metadata requires signed remote authorization");
+    return 0;
+  }
+
   int existing_final=edr_command_state_has_final(id,sm);
   if(existing_final) {
     audit_both(id,existing_final>0 ? "duplicate command suppressed before admission; original durable result retained" : "command duplicate check unavailable; receipt deferred");
@@ -6129,9 +6227,14 @@ static int command_receive_envelope_impl(const char *command_id, const char *com
     EdrCommandResultAuthorization *a = &normalized_meta.result_authorization;
     if (!command_copy_bounded_cstr_exact(a->command_id, sizeof(a->command_id), id, 128u) ||
         !command_copy_bounded_cstr_exact(a->command_type, sizeof(a->command_type),
-                                        result_owner->canonical_type, 64u)) return -1;
+                                        !strcmp(t,"REFRESH_ATTACK_SURFACE") ? t : result_owner->canonical_type, 64u)) return -1;
     memcpy(a->tenant_id, cfg->agent.tenant_id, sizeof(a->tenant_id));
     memcpy(a->endpoint_id, cfg->agent.endpoint_id, sizeof(a->endpoint_id));
+    if (!strcmp(t,"REFRESH_ATTACK_SURFACE") &&
+        (normalized_meta.deadline_ms>300000u || normalized_meta.issued_at_unix_ms>INT64_MAX-86400000LL)) {
+      audit_both(id,"attack surface execution deadline exceeds supported bound");
+      return 0;
+    }
     a->expires_unix_ms = normalized_meta.issued_at_unix_ms + 86400000LL;
     if (edr_command_result_bind_contract(a, payload, payload_len,
                                          normalized_meta.issued_at_unix_ms) != 0) {
@@ -6274,7 +6377,8 @@ void edr_command_execute_received_envelope(const char *command_id, const char *c
       do_restore_host(id, sm);
       return;
     case EDR_COMMAND_KIND_ISOLATE_STATUS:
-      do_isolate_status(id, sm);
+      do_isolate_status(id, sm, !strcmp(command_type, "containment_observation_v2")
+        ? IsolationStatusLinuxObservation : IsolationStatusLegacyQuery);
       return;
     case EDR_COMMAND_KIND_KILL_PROCESS: {
       EdrCommandExecutionStatus status = edr_command_kill_process(id, payload, payload_len, sm);
@@ -6431,6 +6535,11 @@ void edr_command_execute_received_envelope(const char *command_id, const char *c
       }
       do_velo_query(id, payload, payload_len, sm);
       return;
+#ifdef __linux__
+    case EDR_COMMAND_KIND_ALERT_FILE_METADATA_V1:
+      do_alert_file_metadata(id, payload, payload_len, sm);
+      return;
+#endif
     case EDR_COMMAND_KIND_FILE_STAT:
       do_file_stat(id, payload, payload_len, sm);
       return;
@@ -6559,19 +6668,57 @@ void edr_command_execute_received_envelope(const char *command_id, const char *c
                    NULL);
       return;
     }
+    case EDR_COMMAND_KIND_LISTENER_SUMMARY_V1: {
+      const EdrConfig *cfg = edr_command_get_config();
+      const char *allowed = getenv("EDR_MANUAL_LISTENER_ENDPOINT_ID");
+      cJSON *request = payload ? cJSON_ParseWithLength((const char *)payload, payload_len) : NULL;
+      const cJSON *version = cJSON_GetObjectItemCaseSensitive(request, "schema_version");
+      const cJSON *scope = cJSON_GetObjectItemCaseSensitive(request, "scope");
+      int valid = cJSON_IsObject(request) && cJSON_GetArraySize(request) == 2 &&
+          cJSON_IsNumber(version) && version->valuedouble == 1 && cJSON_IsString(scope) &&
+          !strcmp(scope->valuestring, "listeners_minimal");
+      cJSON_Delete(request);
+      int authorized = 0;
+#ifdef __linux__
+      authorized = cfg && listener_summary_authorized(allowed,cfg->agent.endpoint_id);
+#endif
+      if (!authorized || !valid) {
+        s_exec_fail++;
+        audit_both(id,"GET_LISTENER_SUMMARY_V1: denied");
+        edr_command_emit_always_typed(id,"get_listener_summary_v1",sm,EdrCmdExecRejected,1,"manual_listener_not_authorized");
+        return;
+      }
+      char *summary = NULL;
+#ifdef __linux__
+      summary = listener_summary_collect();
+#endif
+      audit_both(id,summary ? "GET_LISTENER_SUMMARY_V1: collected" : "GET_LISTENER_SUMMARY_V1: failed");
+      if (summary) { s_handled++; s_exec_ok++; }
+      else s_exec_fail++;
+      edr_command_emit_always_typed(id,"get_listener_summary_v1",sm,
+          summary ? EdrCmdExecOk : EdrCmdExecFailed, summary ? 0 : 3,
+          summary ? summary : "listener_summary_collection_failed");
+      free(summary);
+      return;
+    }
     case EDR_COMMAND_KIND_ATTACK_SURFACE: {
+      if(!command_type || strcmp(command_type,"REFRESH_ATTACK_SURFACE") || strcmp(sm->result_authorization.command_type,"REFRESH_ATTACK_SURFACE")) {
+        edr_command_emit_always_typed(id,t,sm,EdrCmdExecRejected,19,"attack_surface_task_required");return;
+      }
       char detail[384];
       int r = edr_attack_surface_execute(id, payload, payload_len,
                                          edr_command_get_config(), detail, sizeof(detail));
       if (r != 0) {
         s_exec_fail++;
-        audit_both(id, "GET_ATTACK_SURFACE: failed");
-        soar_emit(id, sm, EdrCmdExecFailed, r, detail[0] ? detail : "attack_surface_failed");
+        char diagnostic[448];
+        snprintf(diagnostic, sizeof(diagnostic), "GET_ATTACK_SURFACE: failed rc=%d cause=%.384s", r, detail);
+        audit_both(id, diagnostic);
+        edr_command_emit_always_typed(id,"REFRESH_ATTACK_SURFACE",sm,EdrCmdExecFailed,r,"{\"schema\":\"edr.command.status.v1\"}");
       } else {
         s_handled++;
         s_exec_ok++;
         audit_both(id, "GET_ATTACK_SURFACE: ok");
-        soar_emit(id, sm, EdrCmdExecOk, 0, detail[0] ? detail : "attack_surface_ok");
+        edr_command_emit_always_typed(id,"REFRESH_ATTACK_SURFACE",sm,EdrCmdExecOk,0,"{\"schema\":\"edr.command.status.v1\"}");
       }
       return;
     }
@@ -6606,6 +6753,12 @@ void edr_command_on_internal_envelope(const char *command_id, const char *comman
     audit_both(command_id, "trusted internal command rejected: command_id must use auto- prefix");
     return;
   }
+#ifdef __linux__
+  if (command_type && !strcmp(command_type, "GET_ATTACK_SURFACE")) {
+    audit_both(command_id, "periodic attack surface skipped; signed REFRESH_ATTACK_SURFACE required");
+    return;
+  }
+#endif
   EdrSoarCommandMeta internal_meta;
   memset(&internal_meta, 0, sizeof(internal_meta));
   if (soar_meta) {

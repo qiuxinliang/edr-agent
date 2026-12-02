@@ -13,7 +13,7 @@ static int policy_collections,egress_collections,inventory_collections,post_call
 static size_t body_bytes;
 void edr_security_policy_snap_collect(const EdrConfig *cfg,EdrSecurityPolicySnap *out) { (void)cfg; memset(out,0,sizeof(*out));policy_collections++; }
 void edr_security_policy_snap_write_policy_object(FILE *f,const EdrConfig *cfg,const EdrSecurityPolicySnap *s) { (void)cfg;(void)s;fputs("{}",f); }
-void edr_asurf_collect_egress(const EdrConfig *cfg,EdrAsurfEgressRow *out,int max,int *n,int *s,int *t) { (void)cfg;(void)out;(void)max;*n=*s=*t=0;egress_collections++; }
+int edr_asurf_collect_egress(const EdrConfig *cfg,EdrAsurfEgressRow *out,int max,int *n,int *s,int *t) { (void)cfg;(void)out;(void)max;*n=*s=*t=0;egress_collections++; return 0; }
 void edr_asurf_inventory_write_json(FILE *f,const EdrConfig *cfg,int listeners_only,EdrAsurfInventorySummary *summary) { (void)cfg;(void)listeners_only;memset(summary,0,sizeof(*summary));fputs("\"syntheticInventory\":{}",f);inventory_collections++; }
 int edr_ingest_http_get_suffix(const char *s,char *r,size_t c) { (void)s;(void)r;(void)c;abort(); }
 int edr_ingest_http_post_json_suffix(const char *s,const char *body,char *r,size_t c) {

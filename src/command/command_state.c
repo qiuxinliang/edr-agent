@@ -119,6 +119,22 @@ static int64_t state_now_ms(void) {
   return (int64_t)time(NULL) * 1000LL;
 }
 
+/* Execution authority uses the signed envelope's millisecond precision. */
+static int64_t task_authority_now_ms(void) {
+#ifdef _WIN32
+  FILETIME ft;
+  ULARGE_INTEGER ticks;
+  GetSystemTimeAsFileTime(&ft);
+  ticks.LowPart = ft.dwLowDateTime;
+  ticks.HighPart = ft.dwHighDateTime;
+  return (int64_t)(ticks.QuadPart / 10000ULL - 11644473600000ULL);
+#else
+  struct timespec now;
+  if (clock_gettime(CLOCK_REALTIME, &now) != 0) return -1;
+  return (int64_t)now.tv_sec * 1000LL + now.tv_nsec / 1000000;
+#endif
+}
+
 static int64_t command_running_ttl_ms(const EdrSoarCommandMeta *meta) {
   long def_s = 10L * 60L;
   if (meta && meta->deadline_ms > 0u) {
@@ -1215,8 +1231,10 @@ static void fill_record_from_line(const char *line, EdrCommandStateRecord *out) 
   /* A v2 receipt remains pending and reserved while a supported old Agent
    * owns the machine. Old senders honor their generic hold; only the private
    * sender understands the independently persisted window hold. */
-  if (!strcmp(out->command_type, ALERT_WINDOW_COMMAND)) {
+  int window = !strcmp(out->command_type, ALERT_WINDOW_COMMAND);
+  if (window || !strcmp(out->command_type, "alert_file_metadata_v1"))
     out->result_finished_unix_ms = parse_json_int64_field_line(line, "result_finished_unix_ms", 0);
+  if (window) {
     out->report_policy_held = parse_json_int_field_line(line, "window_report_held", 1);
   } else {
     out->report_policy_held = parse_json_int_field_line(line, "report_policy_held", 0);
@@ -2021,6 +2039,52 @@ int edr_command_state_task_scope(const char *command_id,EdrEgressTaskScope *out)
   state_lock_release(lock);
   if(rc)return rc<0 && saved_errno==ENOENT ? EDR_EGRESS_REQUEST_DENIED : EDR_EGRESS_LOCAL_STATE_FAILURE;
   const EdrCommandResultAuthorization *a=&inbox.meta.result_authorization;
+  if (!strcmp(inbox.command_type,"REFRESH_ATTACK_SURFACE")) {
+    cJSON *contract=edr_egress_parse_purpose_object(a->content_contract,strlen(a->content_contract));
+    cJSON *payload=edr_egress_parse_purpose_object(inbox.payload,inbox.payload_len);
+    const cJSON *request=cJSON_GetObjectItemCaseSensitive(contract,"request");
+    double issued_contract=0;
+    int64_t issued=inbox.meta.issued_at_unix_ms;
+    uint32_t mask=0, frozen_mask=0;
+    int valid=!strcmp(inbox.command_id,command_id) && !strcmp(a->command_id,command_id) &&
+      !strcmp(a->command_type,"REFRESH_ATTACK_SURFACE") && a->tenant_id[0] && a->endpoint_id[0] &&
+      !strcmp(result_text(contract,"schema"),"edr.command.result-purpose.v1") &&
+      !strcmp(result_text(contract,"kind"),"attack_surface") &&
+      result_attack_surface_request(payload,&mask) && result_attack_surface_request(request,&frozen_mask) && mask==frozen_mask &&
+      result_integer(contract,"issued_unix_ms",1,9007199254740991.0,&issued_contract) && issued_contract==(double)issued &&
+      issued>0 && inbox.meta.deadline_ms>0 && inbox.meta.deadline_ms<=300000u &&
+      issued<=INT64_MAX-(int64_t)inbox.meta.deadline_ms && a->expires_unix_ms>0;
+    rc=EDR_EGRESS_REQUEST_DENIED;
+    if(valid) {
+      int64_t expiry=issued+(int64_t)inbox.meta.deadline_ms;
+      if(a->expires_unix_ms<expiry)expiry=a->expires_unix_ms;
+      int64_t now = task_authority_now_ms();
+      if (now < 0) rc = EDR_EGRESS_LOCAL_STATE_FAILURE;
+      else if (now < issued) {
+        fprintf(stderr, "[attack_surface] issued_in_future delta_ms=%lld\n",
+                (long long)(issued - now));
+        rc = EDR_EGRESS_REQUEST_DENIED;
+      }
+      else if(expiry<=now)rc=EDR_EGRESS_AUTHORIZATION_EXPIRED;
+      else {
+        snprintf(out->operation,sizeof(out->operation),"attack_surface");
+        snprintf(out->command_id,sizeof(out->command_id),"%s",command_id);
+        snprintf(out->tenant_id,sizeof(out->tenant_id),"%s",a->tenant_id);
+        snprintf(out->endpoint_id,sizeof(out->endpoint_id),"%s",a->endpoint_id);
+        out->collection_mask=mask; out->execution_issued_unix_ms=issued; out->execution_expires_unix_ms=expiry;
+        out->execution_authorized=1; rc=0;
+      }
+    }
+    if (!valid) {
+      fprintf(stderr, "[attack_surface] durable_scope_invalid contract_kind=%d request_valid=%d frozen_valid=%d masks_match=%d issued_match=%d deadline_valid=%d\n",
+          !strcmp(result_text(contract,"kind"),"attack_surface"),
+          result_attack_surface_request(payload,NULL), result_attack_surface_request(request,NULL),
+          mask == frozen_mask, issued_contract == (double)issued,
+          inbox.meta.deadline_ms > 0 && inbox.meta.deadline_ms <= 300000u);
+    }
+    cJSON_Delete(contract);cJSON_Delete(payload);
+    edr_command_state_free_inbox_record(&inbox);return rc;
+  }
   /* This protected receipt is created only after signature verification. The
    * updater retains its inbox until the terminal event is durably ACKed. */
   int valid=!strcmp(inbox.command_id,command_id) && !strcmp(inbox.command_type,"agent_update") &&
@@ -3115,6 +3179,10 @@ static int command_state_finish(const char *command_id, const char *command_type
       strcpy(det, "\"\"");
     }
   }
+  if (command_type && !strcmp(command_type, "alert_file_metadata_v1")) {
+    finished = task_authority_now_ms();
+    snprintf(finished_field, sizeof(finished_field), "\"result_finished_unix_ms\":%lld,", (long long)finished);
+  }
   char auth[EDR_COMMAND_STATE_AUTH_CAP];
   if (authorization_json(&final_authority, auth, sizeof(auth)) != 0) {state_lock_release(lock);return -1;}
   snprintf(line, sizeof(line),
@@ -3252,7 +3320,8 @@ static int pending_compare_owner(const void *a,const void *b) {
   const CommandPendingOffset *x=a,*y=b;int order=strcmp(x->command_id,y->command_id);
   return order?order:(x->offset<y->offset?-1:x->offset>y->offset);
 }
-int edr_command_state_collect_pending(EdrCommandStateRecord *out, size_t cap) {
+int edr_command_state_collect_pending_filtered(EdrCommandStateRecord *out, size_t cap,
+                                               EdrCommandResultSelector selector) {
   if (!out || !cap) return 0;
   char path[1024];state_default_path(path,sizeof(path));
   EdrCommandStateFileInfo info;
@@ -3305,6 +3374,7 @@ int edr_command_state_collect_pending(EdrCommandStateRecord *out, size_t cap) {
        * Releasing a policy hold changes the durable owner or the executable. */
       if(rec->report_policy_held && !strcmp(rec->report_policy_version,EDR_EGRESS_POLICY_VERSION))continue;
       pending_exists=1;
+      if(selector && !selector(rec))continue;
       if(rec->report_next_retry_unix_ms<=0 || rec->report_next_retry_unix_ms<=now_ms)out[n++]=*rec;
     }
   }
@@ -3314,6 +3384,10 @@ int edr_command_state_collect_pending(EdrCommandStateRecord *out, size_t cap) {
   if(ok && !n && !pending_exists){s_collect_cache_info=info;s_collect_cache_pending_zero=1;}
   else s_collect_cache_pending_zero=0;
   return (int)n;
+}
+
+int edr_command_state_collect_pending(EdrCommandStateRecord *out, size_t cap) {
+  return edr_command_state_collect_pending_filtered(out, cap, NULL);
 }
 
 static int result_string_equal(const cJSON *result, const char *name, const char *expected) {
@@ -3364,7 +3438,8 @@ int edr_command_state_result_authorized(const char *tenant, const char *endpoint
   const cJSON *exit_code = cJSON_GetObjectItemCaseSensitive(result, "exit_code");
   valid = valid && cJSON_IsNumber(status) && status->valuedouble == latest->execution_status &&
       cJSON_IsNumber(exit_code) && exit_code->valuedouble == latest->exit_code;
-  if (valid && !strcmp(latest->command_type, ALERT_WINDOW_COMMAND)) {
+  if (valid && (!strcmp(latest->command_type, ALERT_WINDOW_COMMAND) ||
+                !strcmp(latest->command_type, "alert_file_metadata_v1"))) {
     const cJSON *finished = cJSON_GetObjectItemCaseSensitive(result, "finished_unix_ms");
     valid = latest->result_finished_unix_ms > 0 && !latest->report_policy_held &&
             cJSON_IsNumber(finished) && finished->valuedouble == (double)latest->result_finished_unix_ms;
@@ -3438,6 +3513,9 @@ static int mark_report_waiting(const EdrCommandStateRecord *record,
   if (window)
     snprintf(finished_field, sizeof(finished_field), "\"result_finished_unix_ms\":%lld,\"window_report_held\":%d,",
              (long long)record->result_finished_unix_ms, held);
+  if (!strcmp(record->command_type, "alert_file_metadata_v1"))
+    snprintf(finished_field, sizeof(finished_field), "\"result_finished_unix_ms\":%lld,",
+             (long long)record->result_finished_unix_ms);
   char auth[EDR_COMMAND_STATE_AUTH_CAP];
   if (authorization_json(&record->result_authorization, auth, sizeof(auth)) != 0) return -1;
   snprintf(line, sizeof(line),

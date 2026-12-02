@@ -36,6 +36,7 @@ typedef struct EdrHttpRequestAttemptSpec {
   const char *bearer_token;
   const char *permission_set;
   int keepalive;
+  int alert_file_metadata;
 } EdrHttpRequestAttemptSpec;
 
 /* Returns a three-digit HTTP status code, or zero for a malformed/non-HTTP

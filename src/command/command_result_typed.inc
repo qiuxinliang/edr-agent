@@ -129,6 +129,70 @@ static cJSON *typed_yara(const cJSON *body,const cJSON *request,int exit_code) {
 }
 static int result_typed(const char *type,const char *command_id,const cJSON *body,const cJSON *request,int status,int exit_code,cJSON **out) {
   *out=NULL;
+  if(!strcmp(type,"get_listener_summary_v1")) {
+    if(status!=1)return 0;
+    const char *stamp=result_text(body,"sampledAt");
+    const cJSON *rows=cJSON_GetObjectItemCaseSensitive(body,"listeners");
+    unsigned yr=0,mo=0,dy=0,hh=0,mm=0,ss=0;
+    int valid_stamp=sscanf(stamp,"%4u-%2u-%2uT%2u:%2u:%2uZ",&yr,&mo,&dy,&hh,&mm,&ss)==6;
+    static const unsigned days[]={0,31,28,31,30,31,30,31,31,30,31,30,31};
+    valid_stamp=valid_stamp && yr>=1970 && mo>=1 && mo<=12 && dy>=1 &&
+      dy<=days[mo]+(mo==2 && yr%4==0 && (yr%100!=0 || yr%400==0)) && hh<24 && mm<60 && ss<60;
+
+    if(exit_code || !valid_stamp || !result_integer(request,"schema_version",1,1,NULL) ||
+       strcmp(result_text(request,"scope"),"listeners_minimal") ||
+       !result_integer(body,"schemaVersion",1,1,NULL) || strlen(stamp)!=20 ||
+       stamp[4]!='-' || stamp[7]!='-' || stamp[10]!='T' || stamp[13]!=':' || stamp[16]!=':' || stamp[19]!='Z' ||
+       strspn(stamp,"0123456789-T:Z")!=20 || !cJSON_IsArray(rows) || cJSON_GetArraySize(rows)>128 ||
+       !cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(body,"truncated")))return -1;
+    for(const cJSON *v=body->child;v;v=v->next)if(!result_member(v->string,"schemaVersion|sampledAt|listeners|truncated"))return -1;
+    cJSON *items=cJSON_CreateArray();if(!items)return -1;
+    for(const cJSON *row=rows->child;row;row=row->next) {
+      for(const cJSON *v=row->child;v;v=v->next)if(!result_member(v->string,"port|protocol|scope")){cJSON_Delete(items);return -1;}
+      if(!result_integer(row,"port",1,65535,NULL) || !typed_enum(row,"protocol","tcp|tcp6",0) ||
+         !typed_enum(row,"scope","loopback|all_interfaces|interface",0)){cJSON_Delete(items);return -1;}
+      cJSON *item=typed_fields(row,"protocol|scope","port","");
+      if(!item || !cJSON_AddItemToArray(items,item)){cJSON_Delete(item);cJSON_Delete(items);return -1;}
+    }
+    *out=typed_fields(body,"sampledAt","schemaVersion","truncated");
+    if(!*out){cJSON_Delete(items);return -1;}
+    if(!typed_add_object(*out,"listeners",items)){cJSON_Delete(*out);*out=NULL;return -1;}
+    return 1;
+  }
+  if(result_member(type,"list_modules|host_process_tree")) {
+    if(status!=1)return 0;
+    int modules=!strcmp(type,"list_modules");
+    const char *key=modules?"modules":"processes",*limit_key=modules?"max_modules":"max_procs";
+    double limit=modules?200:2000,count,inline_count,wanted_pid=0,pid=0;
+    if(cJSON_HasObjectItem(request,limit_key) && !result_integer(request,limit_key,1,modules?1000:5000,&limit))return -1;
+    if(exit_code || !result_integer(body,"count",0,limit,&count) ||
+       !result_integer(body,"inline_count",0,count,&inline_count))return -1;
+    if(modules && (!result_integer(request,"pid",1,2147483647,&wanted_pid) ||
+       !result_integer(body,"pid",1,2147483647,&pid) || pid!=wanted_pid))return -1;
+    const cJSON *rows=cJSON_GetObjectItemCaseSensitive(body,key);
+    if(!cJSON_IsArray(rows)||cJSON_GetArraySize(rows)!=inline_count)return -1;
+    cJSON *projected=cJSON_CreateArray();if(!projected)return -1;
+    for(const cJSON *row=rows->child;row;row=row->next) {
+      cJSON *item=typed_fields(row,modules?"name|path|base|perms":"name",modules?"size":"pid|ppid",modules?"signed":"");
+      int ok=item!=NULL;
+      if(modules)ok=ok&&*result_text(item,"path")&&typed_address(result_text(item,"base"));
+      else ok=ok&&result_integer(item,"pid",0,2147483647,NULL)&&result_integer(item,"ppid",0,2147483647,NULL)&&*result_text(item,"name");
+      if(!ok||!cJSON_AddItemToArray(projected,item)){cJSON_Delete(item);cJSON_Delete(projected);return -1;}
+    }
+    *out=typed_fields(body,"",modules?"pid|count|inline_count":"count|inline_count","");
+    if(!*out){cJSON_Delete(projected);return -1;}
+    if(!typed_add_object(*out,key,projected)){cJSON_Delete(*out);*out=NULL;return -1;}
+    return 1;
+  }
+  if(!strcmp(type,"rtr_file_stat")) {
+    if(status!=1)return 0;
+    const char *path=result_text(body,"path"),*wanted=result_text(request,"path");
+    if(exit_code || !*wanted || strcmp(path,wanted) || !typed_text_valid(path,1023) ||
+       !typed_hex(result_text(body,"sha256"),64) ||
+       !result_integer(body,"size",0,9007199254740991.0,NULL) ||
+       !result_integer(body,"mtime",-9007199254740991.0,9007199254740991.0,NULL))return -1;
+    *out=typed_fields(body,"path|sha256","size|mtime","");return *out?1:-1;
+  }
   if(!result_member(type,"kill_process|isolate_host|restore_host|isolate_status|pmfe_scan|yara_scan|collect_forensic|forensic|deep_forensic|forensic_deep|targeted_forensic|forensic_targeted|memory_dump|memdump"))return 0;
   if(!cJSON_IsObject(body))return status==1?-1:0;
   const char *schema=result_text(body,"schema");

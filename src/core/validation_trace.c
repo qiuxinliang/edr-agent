@@ -214,7 +214,7 @@ static void event_locked(uint32_t pid, uint64_t birth, uint64_t key, int64_t ns,
                          unsigned type, const char *event_id, const char *stage, const char *reason,
                          uint32_t ppid, uint32_t parent_state, uint32_t projection_version,
                          uint64_t required_fields, const char *rule_id, const char *change_reason,
-                         const char *wire_event_id) {
+                         const char *wire_event_id, const EdrBehaviorRecord *depth_record) {
   char line[1536], wire_mapping[384] = "";
   if (wire_event_id) {
     snprintf(wire_mapping, sizeof(wire_mapping),
@@ -229,7 +229,7 @@ static void event_locked(uint32_t pid, uint64_t birth, uint64_t key, int64_t ns,
       "\"event_ns\":\"%lld\",\"type\":%u,\"event_id\":\"%s\",\"stage\":\"%s\",\"reason\":\"%s\","
       "\"ppid\":%u,\"parent_pid_state\":%u,\"parent_pid_effective_state\":%u,"
       "\"projection_version\":%u,\"required_evidence_fields\":\"%llu\",\"rule_id\":\"%s\","
-      "\"change_reason\":\"%s\"%s}\n",
+      "\"change_reason\":\"%s\",\"process_chain_depth\":%u,\"process_chain_depth_lower_bound\":%u,\"process_chain_depth_observed\":%u%s}\n",
       ++s_events, pid, (unsigned long long)birth, (unsigned long long)key, (long long)ns, type,
       token(event_id, EDR_BR_ID_LEN) ? event_id : "",
       token(stage, 96) ? stage : "invalid_diagnostic_token",
@@ -237,7 +237,10 @@ static void event_locked(uint32_t pid, uint64_t birth, uint64_t key, int64_t ns,
           (token(reason, 96) ? reason : "invalid_diagnostic_token"), ppid, parent_state, effective_state,
       projection_version, (unsigned long long)required_fields,
       token(rule_id, 96) ? rule_id : "",
-      token(change_reason, 96) ? change_reason : "invalid_diagnostic_token", wire_mapping);
+      token(change_reason, 96) ? change_reason : "invalid_diagnostic_token",
+      depth_record ? depth_record->process_chain_depth : 0u,
+      depth_record ? depth_record->process_chain_depth_lower_bound : 0u,
+      depth_record ? (unsigned)depth_record->process_chain_depth_observed : 0u, wire_mapping);
   if (n > 0 && (size_t)n < sizeof(line)) {
     if (append(line, (size_t)n)) ++s_buffered_events;
   } else dropped(&s_drop_format);
@@ -249,7 +252,7 @@ void edr_validation_trace_event(const EdrBehaviorRecord *r, const char *stage, c
                               r->event_time_ns, (unsigned)r->type, r->event_id, stage, reason,
                               r->ppid, r->parent_pid_state, r->evidence_projection_version,
                               r->required_evidence_fields,
-                              stage && strcmp(stage, "p0_rule") == 0 ? reason : "", "not_compared", NULL);
+                              stage && strcmp(stage, "p0_rule") == 0 ? reason : "", "not_compared", NULL, r);
   atomic_flag_clear(&s_lock);
 }
 void edr_validation_trace_parent_change(const EdrBehaviorRecord *r,
@@ -273,7 +276,7 @@ void edr_validation_trace_parent_change(const EdrBehaviorRecord *r,
     event_locked(r->pid, r->process_creation_filetime_100ns, r->process_start_key,
         r->event_time_ns, (unsigned)r->type, r->event_id, stage, "parent_identity",
         r->ppid, r->parent_pid_state, r->evidence_projection_version,
-        r->required_evidence_fields, "", change, NULL);
+        r->required_evidence_fields, "", change, NULL, r);
   }
   atomic_flag_clear(&s_lock);
 }
@@ -285,7 +288,7 @@ void edr_validation_trace_parent_wire(const EdrBehaviorRecord *r,
   if (scoped(r)) event_locked(r->pid, r->process_creation_filetime_100ns, r->process_start_key,
       r->event_time_ns, (unsigned)r->type, r->event_id, "wire", "parent_identity",
       wire_ppid, wire_state, projection_version, required_fields, rule_id, "final_projection",
-      wire_event_id ? wire_event_id : r->event_id);
+      wire_event_id ? wire_event_id : r->event_id, r);
   atomic_flag_clear(&s_lock);
 }
 void edr_validation_trace_interest(const EdrSensorInterestEvent *e, int64_t ns,
@@ -296,7 +299,7 @@ void edr_validation_trace_interest(const EdrSensorInterestEvent *e, int64_t ns,
                     e->process_name, NULL, e->parent_process_name))
     event_locked(e->pid, e->process_creation_filetime_100ns, e->process_start_key,
                   ns, (unsigned)e->type, "", stage, reason, e->parent_pid,
-                  EDR_PARENT_PID_UNKNOWN, 0u, 0u, "", "not_compared", NULL);
+                  EDR_PARENT_PID_UNKNOWN, 0u, 0u, "", "not_compared", NULL, NULL);
   atomic_flag_clear(&s_lock);
 }
 void edr_validation_trace_bind(const EdrBehaviorRecord *r, const char *batch_id,

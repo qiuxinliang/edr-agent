@@ -1152,7 +1152,11 @@ static void enrich_process_integrity_context(EdrBehaviorRecord *br) {
         0u, &chain_depth, &provenance);
     if (provenance & EDR_PTC_RECORD_TRUNC_GRANDPARENT_PATH)
       edr_behavior_mark_source_truncated(br, "source.grandparent_path");
-    if (chain_depth > 0u) {
+    if (chain_depth > 0u
+#ifdef __linux__
+        && !br->process_chain_depth_observed
+#endif
+       ) {
       br->process_chain_depth = chain_depth;
     }
   }
@@ -1619,7 +1623,8 @@ static void process_ready_record(EdrBehaviorRecord br, const EdrEventSlot *slot,
   edr_ave_cross_engine_feed_from_record(&br);
   int local_forensics_dispatched = edr_command_dispatch_recommended_forensics(&br);
   edr_validation_trace_event(&br, "local_consumers", "dispatched");
-  if (!edr_local_evidence_cache_is_candidate(&br) && !pmfe_associated) {
+  if (!edr_local_evidence_cache_is_candidate(&br) && !pmfe_associated &&
+      !edr_behavior_linux_syscall_reportable(&br)) {
     edr_p0_rule_observe_validation_stage(&br, "telemetry_disposition", "not_retention_candidate");
     return;
   }

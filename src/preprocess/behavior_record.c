@@ -19,6 +19,23 @@ void edr_behavior_record_init(EdrBehaviorRecord *r) {
   snprintf(r->endpoint_id, sizeof(r->endpoint_id), "ep-local");
 }
 
+int edr_linux_syscall_reportable(EdrEventType type, const char *name,
+                                 int64_t result, uint32_t actor, uint32_t target) {
+  if (!actor || !name) return 0;
+  if (type == EDR_EVENT_DRIVER_LOAD)
+    return result == 0 && (!strcmp(name, "init_module") || !strcmp(name, "finit_module"));
+  if (type != EDR_EVENT_PROCESS_INJECT) return 0;
+  if (!strcmp(name, "memfd_create")) return result >= 0 && result <= INT32_MAX;
+  return result > 0 && target && target != actor &&
+         (!strcmp(name, "process_vm_readv") || !strcmp(name, "process_vm_writev"));
+}
+
+int edr_behavior_linux_syscall_reportable(const EdrBehaviorRecord *r) {
+  return r && (!strcmp(r->syscall_sensor, "auditd") || !strcmp(r->syscall_sensor, "ebpf")) &&
+         r->syscall_success_known && r->syscall_success && r->syscall_result_known &&
+         edr_linux_syscall_reportable(r->type, r->syscall_name, r->syscall_result, r->pid, r->syscall_target_pid);
+}
+
 int edr_behavior_is_injection_evidence(const EdrBehaviorRecord *r) {
   if (!r || (r->type != EDR_EVENT_PROCESS_INJECT && r->type != EDR_EVENT_THREAD_CREATE_REMOTE))
     return 0;
@@ -79,29 +96,9 @@ void edr_behavior_mark_source_truncated(EdrBehaviorRecord *r, const char *field)
 }
 
 void edr_behavior_resolve_source_truncated(EdrBehaviorRecord *r, const char *field) {
-  char *cursor;
-  size_t len;
-  int removed = 0;
   if (!r || !field || !field[0]) return;
-  len = strlen(field);
-  cursor = r->source_truncated_fields;
-  while (*cursor) {
-    char *end = strchr(cursor, ',');
-    size_t item_len = end ? (size_t)(end - cursor) : strlen(cursor);
-    if (item_len == len && memcmp(cursor, field, len) == 0) {
-      removed = 1;
-      if (end) memmove(cursor, end + 1u, strlen(end + 1u) + 1u);
-      else {
-        if (cursor > r->source_truncated_fields) --cursor;
-        *cursor = '\0';
-        break;
-      }
-    } else {
-      if (!end) break;
-      cursor = end + 1u;
-    }
-  }
-  if (removed && !r->source_truncated_fields[0] && strcmp(r->source_completeness, "TRUNCATED") == 0)
+  if (edr_remove_omission(r->source_truncated_fields, field) &&
+      !r->source_truncated_fields[0] && !strcmp(r->source_completeness, "TRUNCATED"))
     snprintf(r->source_completeness, sizeof(r->source_completeness), "%s", "COALESCED");
 }
 

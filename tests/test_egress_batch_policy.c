@@ -183,6 +183,27 @@ static void matrix(void) {
   assert(!edr_egress_frame_validate(frame,n,reason,sizeof(reason)));
   a.pid=43; n=edr_behavior_record_alert_encode_protobuf(r,&a,frame,EDR_EGRESS_FRAME_MAX);
   assert(!edr_egress_frame_validate(frame,n,reason,sizeof(reason)));
+  /* The Linux collector can send positive, typed syscall observations
+   * without shipping arguments, memory contents or a synthetic embedded alert. */
+  const struct {const char *name, *result; int type, target, eligible;} calls[] = {
+    {"process_vm_writev","1",EDR_EVENT_PROCESS_INJECT,77,1},
+    {"process_vm_readv","1",EDR_EVENT_PROCESS_INJECT,77,1},
+    {"memfd_create","0",EDR_EVENT_PROCESS_INJECT,0,1},
+    {"finit_module","0",EDR_EVENT_DRIVER_LOAD,0,1},
+    {"delete_module","0",EDR_EVENT_DRIVER_LOAD,0,0},
+    {"process_vm_readv","0",EDR_EVENT_PROCESS_INJECT,77,0},
+    {"process_vm_writev","1",EDR_EVENT_PROCESS_INJECT,42,0},
+    {"memfd_create","-1",EDR_EVENT_PROCESS_INJECT,0,0}};
+  for (size_t i=0;i<sizeof(calls)/sizeof(calls[0]);i++) {
+    make_record(r); r->type=calls[i].type;
+    snprintf(r->detection_context,sizeof(r->detection_context),
+      "{\"rule_id\":\"agent_decision_v1\",\"process\":{\"pid\":42},\"event_type\":\"%s\","
+      "\"engine_evidence\":{\"schema\":\"generic_engine_evidence_v1\",\"linux_syscall\":{"
+      "\"sensor\":\"auditd\",\"name\":\"%s\",\"success\":true,\"result\":\"%s\",\"target_pid\":%d}}}",
+      r->type==EDR_EVENT_DRIVER_LOAD?"driver_load":"process_inject",calls[i].name,calls[i].result,calls[i].target);
+    n=edr_behavior_record_encode_protobuf(r,frame,EDR_EGRESS_FRAME_MAX);
+    assert((edr_egress_frame_validate(frame,n,reason,sizeof(reason))!=0)==calls[i].eligible);
+  }
   /* No embedded alert is required when a typed local engine verdict contains
    * positive findings. A follow-up ID alone is insufficient. */
   make_record(r); r->type=EDR_EVENT_PMFE_SCAN_RESULT;
@@ -984,5 +1005,89 @@ static void engine_parent_alias_contract(void) {
  free(ev);free(wire);free(r);
 }
 
-int main(void) { engine_parent_alias_contract(); edr_egress_set_rule_projection_validator(synthetic_projection_owner,NULL); process_snapshot_egress(); terminal_snapshot_bytes_unchanged(); parent_relation_projection(); quoted_parent_command_egress(); unavailable_parent_purpose(); parent_resolution_diagnostics(); network_detail_competition(); evidence_projection_v2(); operation_without_user_purpose(); matrix(); purpose_masks(); historical_projection(); association_boundary(); paired_batch_classification();
+static int object_fixture_path(const char *rule,const char *version,const char *sha,uint32_t event_type,const char *path) {
+  return (event_type==EDR_EVENT_FILE_CREATE || event_type==EDR_EVENT_FILE_WRITE) &&
+         strcmp(rule,"synthetic-object")==0 && strcmp(version,"synthetic-v1")==0 &&
+         strlen(sha)==64 && strcmp(path,"/tmp/fixture-pos.txt")==0;
+}
+
+static void unknown_writer_object_replay(EdrEventType event_type,int expected) {
+  EdrBehaviorRecord *record=calloc(1,sizeof(*record));
+  edr_v1_BehaviorEvent *event=calloc(1,sizeof(*event));
+  uint8_t *wire=malloc(EDR_EGRESS_FRAME_MAX);
+  AVEBehaviorAlert alert={0};
+  assert(record && event && wire);
+  record->type=event_type;
+  record->parent_pid_state=EDR_PARENT_PID_UNKNOWN;
+  record->event_time_ns=1700000000000000000LL;
+  strcpy(record->event_id,"synthetic-source");
+  strcpy(record->endpoint_id,"synthetic-endpoint");
+  strcpy(record->tenant_id,"synthetic-tenant");
+  alert.timestamp_ns=record->event_time_ns;
+  snprintf(alert.user_subject_json,sizeof(alert.user_subject_json),
+    "{\"subject_type\":\"edr_dynamic_rule\",\"rule_id\":\"synthetic-object\","
+    "\"rules_bundle_version\":\"synthetic-v1\",\"rules_bundle_sha256\":\"%064d\","
+    "\"context\":{\"pid\":0,\"event_type\":%d,\"source_event_id\":\"synthetic-source\","
+    "\"endpoint_id\":\"synthetic-endpoint\",\"tenant_id\":\"synthetic-tenant\"},"
+    "\"enforcement\":{\"requested\":false,\"attempted\":false,\"succeeded\":false,\"action\":\"none\"}}",
+    1,event_type);
+  assert(!edr_behavior_record_alert_encode_protobuf(record,&alert,wire,EDR_EGRESS_FRAME_MAX));
+
+  /* Exercise the reader on an immutable wire event from the repaired producer. */
+  event->type=record->type;
+  event->event_time_ns=record->event_time_ns;
+  event->evidence_projection_version=EDR_EVIDENCE_PROJECTION_VERSION;
+  event->required_evidence_fields=EDR_EVIDENCE_FILE;
+  event->has_parent_pid_state=true;
+  event->parent_pid_state=EDR_PARENT_PID_UNKNOWN;
+  event->which_detail=edr_v1_BehaviorEvent_file_tag;
+  event->has_behavior_alert=true;
+  event->behavior_alert.timestamp_ns=record->event_time_ns;
+  event->behavior_alert.anomaly_score=0.7f;
+  strcpy(event->event_id,record->event_id);
+  strcpy(event->tenant_id,record->tenant_id);
+  strcpy(event->endpoint_id,record->endpoint_id);
+  strcpy(event->detail.file.target_path,"/tmp/fixture-pos.txt");
+  strcpy(event->behavior_alert.user_subject_json,alert.user_subject_json);
+
+  edr_egress_set_object_path_validator(object_fixture_path);
+  if (!expected) {
+    size_t len=immutable_encode(event,wire);
+    assert(!edr_egress_frame_validate(wire,len,NULL,0));
+    edr_egress_set_object_path_validator(NULL);
+    free(wire);
+    free(event);
+    free(record);
+    return;
+  }
+  assert(edr_egress_event_project(event,NULL,0));
+  size_t len=immutable_encode(event,wire);
+  assert(edr_egress_frame_validate(wire,len,NULL,0));
+  strcpy(event->detail.file.target_path,"/tmp/fixture-neg.txt");
+  len=immutable_encode(event,wire);
+  assert(!edr_egress_frame_validate(wire,len,NULL,0));
+  strcpy(event->detail.file.target_path,"/tmp/fixture-pos.txt");
+  strcpy(event->endpoint_id,"foreign-endpoint");
+  len=immutable_encode(event,wire);
+  assert(!edr_egress_frame_validate(wire,len,NULL,0));
+  strcpy(event->endpoint_id,record->endpoint_id);
+  strcpy(event->image_path_canonical,"/usr/bin/unknown-writer");
+  len=immutable_encode(event,wire);
+  assert(!edr_egress_frame_validate(wire,len,NULL,0));
+  event->image_path_canonical[0]='\0';
+  char *action=strstr(event->behavior_alert.user_subject_json,"\"none\"");
+  assert(action);
+  memcpy(action,"\"kill\"",6);
+  len=immutable_encode(event,wire);
+  assert(!edr_egress_frame_validate(wire,len,NULL,0));
+  strcpy(event->behavior_alert.user_subject_json,alert.user_subject_json);
+  edr_egress_set_object_path_validator(NULL);
+  len=immutable_encode(event,wire);
+  assert(!edr_egress_frame_validate(wire,len,NULL,0));
+  free(wire);
+  free(event);
+  free(record);
+}
+
+int main(void) { engine_parent_alias_contract(); edr_egress_set_rule_projection_validator(synthetic_projection_owner,NULL); unknown_writer_object_replay(EDR_EVENT_FILE_WRITE,1); unknown_writer_object_replay(EDR_EVENT_FILE_CREATE,1); unknown_writer_object_replay(EDR_EVENT_FILE_READ,0); unknown_writer_object_replay(EDR_EVENT_FILE_DELETE,0); unknown_writer_object_replay(EDR_EVENT_FILE_RENAME,0); unknown_writer_object_replay(EDR_EVENT_REG_SET_VALUE,0); process_snapshot_egress(); terminal_snapshot_bytes_unchanged(); parent_relation_projection(); quoted_parent_command_egress(); unavailable_parent_purpose(); parent_resolution_diagnostics(); network_detail_competition(); evidence_projection_v2(); operation_without_user_purpose(); matrix(); purpose_masks(); historical_projection(); association_boundary(); paired_batch_classification();
   puts("egress batch policy: synthetic matrix passed"); return 0; }

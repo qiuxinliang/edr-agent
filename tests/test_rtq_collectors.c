@@ -727,7 +727,9 @@ static void sampler_tests(void) {
   reset_boundaries(); ss_rc = netstat_rc = -1;
   request = cJSON_CreateObject(); CHECK(request); CHECK(cJSON_AddStringToObject(request, "network_proto", "TCP"));
   result = collect(request); CHECK(has_diagnostic(result, "sampler_failed", "error"));
-  CHECK(integer(result, "total") == 0); cJSON_Delete(result); cJSON_Delete(request);
+  CHECK(integer(result, "total") == 0);
+  char *diagnostic_json=cJSON_PrintUnformatted(result); CHECK(diagnostic_json && strstr(diagnostic_json,"install iproute2")); free(diagnostic_json);
+  cJSON_Delete(result); cJSON_Delete(request);
 
   reset_boundaries(); char *saturated = malloc(RTQ_SAMPLER_OUTPUT_MAX + 128u); CHECK(saturated);
   memset(saturated, 'x', RTQ_SAMPLER_OUTPUT_MAX + 127u); saturated[RTQ_SAMPLER_OUTPUT_MAX + 127u] = 0;

@@ -4,11 +4,17 @@ RUN apt-get update && apt-get install -y \
     libssl3 \
     libcurl4 \
     libsqlite3-0 \
+    iproute2 \
+    nftables \
+    iptables \
+    util-linux \
+    bash \
     && rm -rf /var/lib/apt/lists/*
 
 ARG FDSENSOR_BIN=edr_agent
 
 COPY ${FDSENSOR_BIN} /usr/local/bin/FDSensor
+COPY scripts/linux_isolate_host.sh scripts/linux_isolate_iptables.sh /usr/local/bin/
 COPY config/ /etc/edr/config/
 
 RUN useradd -r -s /usr/sbin/nologin edragent

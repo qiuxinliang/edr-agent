@@ -115,11 +115,18 @@ $env:EDR_RTR_SHELL_ALLOWLIST="whoami,hostname,ipconfig,tasklist,netstat,dir,powe
 
 ## 与平台「安装包构建」接口的关系
 
-`POST /admin/tenants/:id/installers` 当前可能返回占位脚本；**权威安装逻辑**以本目录 **`scripts/edr_agent_install.{py,ps1,sh}`** 为准，发布时可随 Windows **`FDSensor.exe`** 或 Linux **`edr_agent`** 二进制一并打包。
+`POST /admin/tenants/:id/installers` 根据明确选定并验证的 Release 和基础包生成租户安装器。
+Linux 新建任务必须绑定对应架构的受管 Release，再经配置注入、校验和有期限的
+下载流程生成 `.run`；已有 Agent 应走已验证的升级路径，不能用全新安装器覆盖。
+双架构基础包准备和签名要求见 [Linux 构建说明](SANDBOX_LINUX_BUILD.md#管理台正式-release-bundle)。
+该入口复用 Python 注册器的 `--managed-linux-bootstrap` 模式，需要 Python 3、
+OpenSSL 和 unzip。终端本地生成私钥，严格校验 HTTPS、签发身份和证书后写入
+配置，保留租户通信/验签设置并使用 Linux 数据目录。注册请求不自动重发。
+独立注册脚本仍为本目录的 `scripts/edr_agent_install.{py,ps1,sh}`。
 
 ## Release 一键安装（GitHub Actions `edr-agent-client-release`）
 
-打 **`linux_主.次.修订`** / **`win_主.次.修订`** 标签并推送后，Release 附件包含：
+当前 `edr-agent-client-release` 工作流处理 `win_主.次.修订` 标签。Linux 可使用准备好的基础包，或由平台从基础包生成 .run 安装包。
 
 - **Windows**
   - **`EDRAgentSetup-<tag>.exe`**：图形安装向导（默认安装到 `%ProgramFiles%\FDSecurity`），内含 **`FDSensor.exe`**、**`agent.toml.example`** 及 **`edr_agent_install.ps1`**。向导首页下一步为 **「Platform enrollment」**：填写 **平台 REST 根 URL**（与 `EDR_API_BASE` 相同，如 `https://host:8080`）和 **注册 Token** 后，安装结束时会自动调用 **`POST /api/v1/enroll`**，并在安装目录生成紧凑 **`agent.toml`**（与 **`FDSensor.exe` 同目录**）。若两项均留空则跳过注册，并从示例复制出一份 **`agent.toml`** 便于本地改。可选任务 **「Skip TLS certificate verification…」** 对应自签/实验环境的 **`EDR_INSECURE_TLS=1`**。参数在安装收尾阶段经 **`%TEMP%\edr_wizard_enroll.json`** 传给 PowerShell，成功后即删除。另见 **Runtime** 任务：**开机计划任务（SYSTEM）** 与可选 **安装目录 ACL 加固**；卸载须走「程序和功能」中的卸载程序（会先移除任务与进程）。详见 **[WINDOWS_DEPLOY.md §4.1](WINDOWS_DEPLOY.md)**。
@@ -131,4 +138,7 @@ $env:EDR_RTR_SHELL_ALLOWLIST="whoami,hostname,ipconfig,tasklist,netstat,dir,powe
     - **安全提示**：Token 会出现在**安装进程命令行**中，可能被本机管理员或日志采集看到；生产环境更稳妥的做法是由端管注入短期 Token、或装包后立刻调用 **`edr_agent_install.ps1`**（从密钥保管库取 secret，不写进 exe 参数）。
   - **`edr-agent-<tag>-windows-amd64-exe.zip`**：便携 **`FDSensor.exe`** + vcpkg 运行时 DLL（必须包含 **`libyara.dll` / `yara.dll`** 等 YARA runtime，或静态 triplet 下通过 vcpkg libyara 包件校验）+ `VERSION` + Windows 运维脚本 + 加密 P0 规则包 + 随包规则目录 **`rules/forensic`**、**`rules/shellcode`**、**`rules/webshell`**。Windows 发布包必须启用 vcpkg manifest feature **`yara`**；MSVC 使用 **`x64-windows`**，MinGW 使用 **`x64-mingw-dynamic`** 这类动态 triplet。`EDR_REQUIRE_YARA=ON` 在 Windows 上只接受 vcpkg **`unofficial::libyara::libyara`**。YARA runtime 与规则目录是两类资产：runtime 保证引擎可用，规则目录提供签名内容；`yara_scan` 规则来源优先级为 inline rules > `[command].forensic_yara_rules_dir` > `EDR_YARA_RULES_DIR` > `rules/forensic`。解压到 **`C:\Program Files\FDSecurity`** 后优先执行上文 **`FDSensor.exe --install ...`**；已生成 `agent.toml` 后可用 **`FDSensor.exe --config .\agent.toml`** 前台验证。旧包可能仍带 `edr_agent.exe` 或安装在 `C:\Program Files\EDR Agent`；现有发现、升级和卸载兼容保留，但不再把旧名称用于新装示例。
 - **Linux**
-  - **`edr-agent-<tag>-linux-amd64.zip`**：解压进入 **`edr-agent-<tag>-linux-amd64/`**，执行 **`sudo ./install.sh`**，将把二进制安装到 **`/usr/local/bin/edr_agent`**；若不存在 **`/etc/edr-agent/agent.toml`**，则从包内示例复制一份。注册与写全配置仍用上文 **`edr_agent_install`** 脚本或平台安装包流程。
+  - 对于包含 `edr_agent`、`agent.toml.example` 和 `install/linux/` 下配套文件的基础包，在解压后的包目录执行 **`sudo ./install.sh`**，将把二进制安装到 **`/usr/local/bin/edr_agent`**；若不存在 **`/etc/edr-agent/agent.toml`**，则从包内示例复制一份。注册与写全配置仍用上文 **`edr_agent_install`** 脚本或平台安装包流程。
+  - Linux 默认启用 inotify。它可以报告监视目录中的文件变化，写入者 PID 保持未知。需要进程命令行、文件操作者或连接目标时，在已注册的 `agent.toml` 的 `[collection]` 中保持 `etw_enabled = true` 并开启 `auditd_enabled`。auditd 需要运行且其日志路径与 `auditd_log_path` 一致。随包审计规则监视 `/tmp`、`/etc/cron.d` 和 `/etc/systemd/system`。安装时也会为已存在的 `/var/www`、`/usr/share/nginx/html`、`/srv/www`、`/opt/tomcat/webapps`、`/var/lib/tomcat/webapps` 添加写入和属性审计。后续新建这些目录时重新运行强采集安装步骤，自定义站点目录需要额外配置审计规则。
+  - 需要在 exec 时取得父进程名时，可同时开启 `ebpf_enabled`。使用内核 BTF、所需 tracepoints 和能正确输出十六进制字节的 bpftrace，已在 0.20.2 验证。探针最多捕获 128 字节 argv（包含参数间和末尾的 NUL），超限时会标记命令行不完整。依赖父进程名的检测需要能验证父子进程身份。auditd 可以独立运行。
+  - 先执行 `edr_agent --config /etc/edr-agent/agent.toml --config-test` 核对三个采集开关，再从发布包运行 `sudo env EDR_ENABLE_STRONG_LINUX=1 ./install.sh` 加载选定的数据源。平台 .run 包使用 `/usr/local/edr-agent/agent.toml`，并在 systemd 单元中显式传入该路径。
