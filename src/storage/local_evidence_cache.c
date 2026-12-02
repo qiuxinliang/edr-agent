@@ -45,6 +45,7 @@
 #include <sqlite3.h>
 #ifdef EDR_HAVE_ZSTD
 #include <zstd.h>
+#include <zstd_errors.h>
 #endif
 #include "edr/v1/event.pb.h"
 #include <pb_decode.h>
@@ -4563,7 +4564,7 @@ static int read_owner_manifest(sqlite3_stmt *st, int column, const char **raw,
     char *decoded = sqlite3_malloc64(plain + 1u);
     if (!decoded) return SQLITE_NOMEM;
     size_t result = ZSTD_decompress(decoded, (size_t)plain, frame, size);
-    if (result != plain || !manifest_utf8_bytes_valid(decoded, (size_t)plain) ||
+    if (result != plain || !edr_utf8_text_valid(decoded, (size_t)plain) ||
         !owner_frame_structure_bounded(decoded, (size_t)plain)) {
       sqlite3_free(decoded);
       return ZSTD_getErrorCode(result) == ZSTD_error_memory_allocation ? SQLITE_NOMEM : SQLITE_MISMATCH;
