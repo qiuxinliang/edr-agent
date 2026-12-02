@@ -1271,6 +1271,9 @@ static void load_policy_v2(toml_table_t *t, EdrConfig *cfg) {
   policy_bool_value(t, "ransomware_spread", &cfg->policy_v2.ransomware_spread);
   policy_bool_value(t, "ransomware_honey", &cfg->policy_v2.ransomware_honey);
   policy_bool_value(t, "ransomware_managed_bait", &cfg->policy_v2.ransomware_managed_bait);
+  toml_datum_t interval = toml_int_in(t, "ransomware_managed_bait_interval_s");
+  if (interval.ok && interval.u.i >= EDR_BAIT_INTERVAL_MIN_S && interval.u.i <= EDR_BAIT_INTERVAL_MAX_S)
+    cfg->policy_v2.ransomware_managed_bait_interval_s = (uint32_t)interval.u.i;
   toml_datum_t locations = toml_string_in(t, "ransomware_managed_bait_locations");
   if (locations.ok) {
     if (strlen(locations.u.s) < sizeof(cfg->policy_v2.ransomware_managed_bait_locations))
@@ -3238,6 +3241,7 @@ static const PolicyField policy_fields[] = {
   POLICY_FIELD("policy_v2", "ransomware_honey", policy_v2.ransomware_honey, BOOL),
   POLICY_FIELD("policy_v2", "ransomware_managed_bait", policy_v2.ransomware_managed_bait, BOOL),
   POLICY_FIELD("policy_v2", "ransomware_managed_bait_locations", policy_v2.ransomware_managed_bait_locations, STRING),
+  POLICY_FIELD("policy_v2", "ransomware_managed_bait_interval_s", policy_v2.ransomware_managed_bait_interval_s, U32),
   POLICY_FIELD("policy_v2", "ransomware_forensic", policy_v2.ransomware_forensic, BOOL),
   POLICY_FIELD("webshell_detector", "roots", webshell_detector.roots, STRING),
   POLICY_FIELD("upload", "batch_max_events", upload.batch_max_events, U32),

@@ -85,10 +85,42 @@ static void test_locations(const char *root) {
   assert(edr_managed_bait_locations_check(locations, "docs,projects", mapping, state_prefix, "t", "e", 7000) == 2u);
   assert(strcmp(locations[0].bait.status, "invalid_location") == 0 && !locations[0].bait.last_trigger_ms);
   assert(strcmp(locations[1].bait.status, "invalid_location") == 0 && !locations[1].bait.last_trigger_ms);
+  char localized[900], state_localized[950];
+  snprintf(localized, sizeof(localized), "%s/\xe8\xaf\x81\xe6\x8d\xae.txt", root);
+  snprintf(state_localized, sizeof(state_localized), "%s.localized.v2", state_prefix);
+  snprintf(mapping, sizeof(mapping), "localized=%s", localized);
+  assert(edr_managed_bait_locations_check(locations, "localized", mapping, state_prefix, "t", "e", 8000) == 1u);
+  assert(strcmp(locations[0].bait.status, "monitoring") == 0 && !locations[0].bait.last_trigger_ms);
+#ifdef _WIN32
+  wchar_t localized_wide[900];
+  assert(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, localized, -1, localized_wide, 900));
+  assert(DeleteFileW(localized_wide));
+#else
+  assert(remove(localized) == 0);
+#endif
+  assert(edr_managed_bait_locations_check(locations, "localized", mapping, state_prefix, "t", "e", 9000) == 1u);
+  assert(strcmp(locations[0].bait.status, "missing") == 0 && locations[0].bait.last_trigger_ms == 9000);
+  assert(remove(state_localized) == 0);
   assert(remove(docs) == 0 && remove(state_docs) == 0 && remove(state_projects) == 0 && rmdir(state_dir) == 0);
 }
 
+static void test_check_cadence(void) {
+  const uint64_t second = 1000000000ULL;
+  assert(edr_bait_check_due(1, 0, 30));
+  assert(!edr_bait_check_due(6 * second - 1, second, 5));
+  assert(edr_bait_check_due(6 * second, second, 5));
+  assert(!edr_bait_check_due(31 * second - 1, second, 30));
+  assert(edr_bait_check_due(31 * second, second, 30));
+  assert(!edr_bait_check_due(61 * second - 1, second, 60));
+  assert(edr_bait_check_due(61 * second, second, 60));
+  for (uint32_t configured = 0; configured <= 61; configured += 61) {
+    assert(!edr_bait_check_due(11 * second - 1, second, configured));
+    assert(edr_bait_check_due(11 * second, second, configured));
+  }
+}
+
 int main(void) {
+  test_check_cadence();
   char root[800], bait[1000], state[1000], conflict[1000], relative[1000];
 #ifdef _WIN32
   char temp[700];
@@ -162,5 +194,6 @@ int main(void) {
   test_locations(root);
   assert(rmdir(root) == 0);
   puts("PASS: single and multiple placements, real file changes, same-byte replacement, backup read, durable receipts");
+  puts("PASS: localized filename and bounded check cadence");
   return 0;
 }

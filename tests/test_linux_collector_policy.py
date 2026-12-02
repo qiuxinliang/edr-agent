@@ -55,6 +55,7 @@ class Receiver(http.server.BaseHTTPRequestHandler):
             text += "\n[policy_v2]\nransomware_managed_bait = true\n"
         if index in (9, 10):
             text += 'ransomware_managed_bait_locations = "docs,projects"\n'
+            text += f"ransomware_managed_bait_interval_s = {5 if index == 9 else 30}\n"
         text += f"\n# policy iteration {index}\n"
         body = text.encode()
         digest = hashlib.sha256(body).hexdigest()
@@ -141,6 +142,7 @@ def main():
             bait = Receiver.bait[index]
             assert bait["policy_hash"] == digest
             assert bait["status"] == {2: "monitoring", 3: "modified", 4: "modified", 12: "modified"}.get(index, "disabled"), bait
+            assert bait["check_interval_s"] == {2: 10, 3: 10, 4: 10, 9: 5, 10: 30, 11: 30, 12: 10}.get(index, 0), bait
             assert (bait["last_trigger_unix_ms"] > 0) == (index in (3, 4, 12))
             if index in (4, 12):
                 assert bait["last_trigger_unix_ms"] == Receiver.bait[3]["last_trigger_unix_ms"]

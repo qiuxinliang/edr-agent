@@ -969,6 +969,9 @@ static int edr_agent_write_config_snapshot(const char *path, const EdrConfig *cf
     edr_agent_toml_escape(cfg->policy_v2.ransomware_managed_bait_locations, locations, sizeof(locations));
     fprintf(fp, "ransomware_managed_bait_locations = \"%s\"\n", locations);
   }
+  if (cfg->policy_v2.ransomware_managed_bait_interval_s) {
+    fprintf(fp, "ransomware_managed_bait_interval_s = %u\n", cfg->policy_v2.ransomware_managed_bait_interval_s);
+  }
   fprintf(fp, "ransomware_forensic = %s\n", cfg->policy_v2.ransomware_forensic ? "true" : "false");
   fprintf(fp, "\n[offline]\n");
   edr_agent_write_toml_string(fp, "queue_db_path", cfg->offline.queue_db_path);
@@ -2074,7 +2077,7 @@ static void edr_agent_poll_managed_bait(EdrAgent *agent) {
     return;
   }
   uint64_t now = edr_monotonic_ns();
-  if (agent->managed_bait_last_check_ns && now - agent->managed_bait_last_check_ns < 10000000000ULL &&
+  if (!edr_bait_check_due(now, agent->managed_bait_last_check_ns, agent->cfg.policy_v2.ransomware_managed_bait_interval_s) &&
       strcmp(hash, agent->managed_bait_policy_hash) == 0) return;
   agent->managed_bait_last_check_ns = now;
   char state_path[1024];
@@ -2445,13 +2448,15 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
   char managed_bait_json[512 + EDR_BAIT_LOCATIONS_MAX * 288u] = "{}";
   if (agent->managed_bait.status) {
     const EdrManagedRansomBait *bait = &agent->managed_bait;
+    const uint32_t check_interval = bait->checked_at_ms
+        ? edr_bait_check_interval_s(agent->cfg.policy_v2.ransomware_managed_bait_interval_s) : 0u;
     char hash[80];
     json_escape_small(agent->managed_bait_policy_hash, hash, sizeof(hash));
     int used = snprintf(managed_bait_json, sizeof(managed_bait_json),
         "{\"status\":\"%s\",\"policy_hash\":\"%s\",\"bait_id\":\"%s\","
-        "\"checked_at_unix_ms\":%llu,\"last_trigger_unix_ms\":%llu,\"last_mutation\":\"%s\"",
+        "\"checked_at_unix_ms\":%llu,\"last_trigger_unix_ms\":%llu,\"last_mutation\":\"%s\",\"check_interval_s\":%u",
         bait->status, hash, bait->bait_id, (unsigned long long)bait->checked_at_ms,
-        (unsigned long long)bait->last_trigger_ms, bait->last_mutation);
+        (unsigned long long)bait->last_trigger_ms, bait->last_mutation, check_interval);
     for (size_t i = 0; i < agent->managed_bait_location_count &&
          used > 0 && (size_t)used < sizeof(managed_bait_json); ++i) {
       const EdrManagedBaitLocation *location = &agent->managed_bait_locations[i];
@@ -4518,6 +4523,7 @@ static int edr_agent_apply_remote_policy(EdrAgent *agent, const EdrConfig *remot
   } else {
     agent->cfg.policy_v2.ransomware_managed_bait = false;
     agent->cfg.policy_v2.ransomware_managed_bait_locations[0] = 0;
+    agent->cfg.policy_v2.ransomware_managed_bait_interval_s = 0;
   }
   if (edr_agent_toml_has_section(tmp, "correlation")) {
     agent->cfg.correlation = remote->correlation;
@@ -4846,7 +4852,9 @@ static void edr_agent_poll_remote_config(EdrAgent *agent, uint64_t *last_remote_
   {
     const int managed_bait_requires_signature = remote.policy_v2.ransomware_managed_bait ||
         agent->cfg.policy_v2.ransomware_managed_bait || remote.policy_v2.ransomware_managed_bait_locations[0] ||
-        agent->cfg.policy_v2.ransomware_managed_bait_locations[0];
+        agent->cfg.policy_v2.ransomware_managed_bait_locations[0] ||
+        remote.policy_v2.ransomware_managed_bait_interval_s ||
+        agent->cfg.policy_v2.ransomware_managed_bait_interval_s;
     int collector_requires_signature = 0;
 #ifdef EDR_HAVE_LINUX_COLLECTOR
     collector_requires_signature = edr_linux_collectors_explicit(&remote) || edr_linux_collectors_explicit(&agent->cfg);

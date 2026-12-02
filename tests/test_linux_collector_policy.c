@@ -82,6 +82,7 @@ int main(int argc, char **argv) {
     assert(persisted.policy_v2.ransomware_managed_bait == ((i >= 2u && i <= 4u) || i >= 9u));
     assert(strcmp(persisted.policy_v2.ransomware_managed_bait_locations,
                   i >= 9u && i <= 11u ? "docs,projects" : "") == 0);
+    assert(persisted.policy_v2.ransomware_managed_bait_interval_s == (i == 9u ? 5u : i == 10u || i == 11u ? 30u : 0u));
     if (i == 7u) {
       assert(persisted.linux_collectors.inotify == -1 && persisted.linux_collectors.auditd == -1 &&
              persisted.linux_collectors.ebpf == -1);
@@ -116,9 +117,17 @@ int main(int argc, char **argv) {
       snprintf(docs, sizeof(docs), "%s/shares/docs.txt", root);
       snprintf(projects, sizeof(projects), "%s/backups/projects.txt", root);
       assert(access(docs, F_OK) == 0 && access(projects, F_OK) == 0);
+      edr_agent_poll_managed_bait(agent);
       FILE *bait = fopen(docs, "wb");
       assert(bait && fputs("dedicated bait mutation\n", bait) >= 0 && fclose(bait) == 0);
       assert(unlink(projects) == 0);
+      uint64_t now = edr_monotonic_ns();
+      assert(now > 31u * 1000000000ULL);
+      agent->managed_bait_last_check_ns = now - 15u * 1000000000ULL;
+      edr_agent_poll_managed_bait(agent);
+      for (size_t loc = 0; loc < agent->managed_bait_location_count; ++loc)
+        assert(strcmp(agent->managed_bait_locations[loc].bait.status, "monitoring") == 0);
+      agent->managed_bait_last_check_ns = now - 31u * 1000000000ULL;
     }
     edr_agent_poll_engine_health(agent, &last_health, 1);
     prior = health;

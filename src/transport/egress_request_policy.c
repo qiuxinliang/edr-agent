@@ -96,6 +96,7 @@ static const HealthField health_fields[] = {
   {"engine_health.managed_ransom_bait.bait_id", H_SHA256},
   {"engine_health.managed_ransom_bait.last_mutation", H_MANAGED_BAIT_MUTATION},
   {"engine_health.managed_ransom_bait.locations", H_MANAGED_BAIT_LOCATIONS},
+  N("managed_ransom_bait.check_interval_s"),
   N("managed_ransom_bait.checked_at_unix_ms"), N("managed_ransom_bait.last_trigger_unix_ms"),
   B("evidence_cache.pressure_active"),
   B("config_recovery.active"), B("config_recovery.safe_mode"),

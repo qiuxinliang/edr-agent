@@ -8,6 +8,18 @@
 #define EDR_BAIT_LOCAL_MAPPINGS_MAX 16u
 #define EDR_BAIT_LOCATION_ID_MAX 32u
 #define EDR_BAIT_LOCATIONS_CAP (EDR_BAIT_LOCATIONS_MAX * (EDR_BAIT_LOCATION_ID_MAX + 1u))
+#define EDR_BAIT_INTERVAL_MIN_S 5u
+#define EDR_BAIT_INTERVAL_MAX_S 60u
+#define EDR_BAIT_INTERVAL_DEFAULT_S 10u
+
+static inline uint32_t edr_bait_check_interval_s(uint32_t configured) {
+  return configured >= EDR_BAIT_INTERVAL_MIN_S && configured <= EDR_BAIT_INTERVAL_MAX_S
+      ? configured : EDR_BAIT_INTERVAL_DEFAULT_S;
+}
+
+static inline int edr_bait_check_due(uint64_t now_ns, uint64_t last_ns, uint32_t configured) {
+  return !last_ns || now_ns - last_ns >= (uint64_t)edr_bait_check_interval_s(configured) * 1000000000ULL;
+}
 
 static inline int edr_bait_location_id_valid(const char *id, size_t len) {
   if (!id || !len || len > EDR_BAIT_LOCATION_ID_MAX || id[0] < 'a' || id[0] > 'z') return 0;

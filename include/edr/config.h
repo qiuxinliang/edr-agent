@@ -150,6 +150,7 @@ typedef struct EdrConfig {
     bool ransomware_honey;
     bool ransomware_managed_bait;
     char ransomware_managed_bait_locations[EDR_BAIT_LOCATIONS_CAP];
+    uint32_t ransomware_managed_bait_interval_s; /* zero uses the local baseline */
     bool ransomware_forensic;
   } policy_v2;
 
