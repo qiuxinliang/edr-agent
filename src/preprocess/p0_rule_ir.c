@@ -27,6 +27,7 @@ static void ir_write_unlock(void) { ReleaseSRWLockExclusive(&s_ir_snapshot_lock)
  * PCRE2 compilation must never hold the reader path used by ETW admission. */
 static SRWLOCK s_ir_publication_lock = SRWLOCK_INIT;
 static void p0_ir_publication_lock(void) { AcquireSRWLockExclusive(&s_ir_publication_lock); }
+static int p0_ir_publication_try_lock(void) { return TryAcquireSRWLockExclusive(&s_ir_publication_lock) != 0; }
 static void p0_ir_publication_unlock(void) { ReleaseSRWLockExclusive(&s_ir_publication_lock); }
 static SRWLOCK s_ir_sensor_pair_lock = SRWLOCK_INIT;
 static void p0_ir_sensor_pair_write_lock(void) { AcquireSRWLockExclusive(&s_ir_sensor_pair_lock); }
@@ -40,6 +41,7 @@ static void ir_write_lock(void) { (void)pthread_rwlock_wrlock(&s_ir_snapshot_loc
 static void ir_write_unlock(void) { (void)pthread_rwlock_unlock(&s_ir_snapshot_lock); }
 static pthread_mutex_t s_ir_publication_lock = PTHREAD_MUTEX_INITIALIZER;
 static void p0_ir_publication_lock(void) { (void)pthread_mutex_lock(&s_ir_publication_lock); }
+static int p0_ir_publication_try_lock(void) { return pthread_mutex_trylock(&s_ir_publication_lock) == 0; }
 static void p0_ir_publication_unlock(void) { (void)pthread_mutex_unlock(&s_ir_publication_lock); }
 static pthread_rwlock_t s_ir_sensor_pair_lock = PTHREAD_RWLOCK_INITIALIZER;
 static void p0_ir_sensor_pair_write_lock(void) { (void)pthread_rwlock_wrlock(&s_ir_sensor_pair_lock); }
@@ -1244,8 +1246,7 @@ static int p0_ir_purpose_path(char *out,size_t cap,const char *base,const char *
 #if defined(EDR_P0_RULE_IR_TESTING) || defined(EDR_P0_DIRECT_EMIT_TESTING)
   const char *test_base=getenv("EDR_P0_PURPOSE_ARCHIVE_BASE");if(test_base && test_base[0])base=test_base;
 #endif
-  if (!base || !base[0] || !sha || strlen(sha)!=64u) return 0;
-  for (unsigned i=0;i<64u;i++) if (!((sha[i]>='0' && sha[i]<='9') || (sha[i]>='a' && sha[i]<='f'))) return 0;
+  if (!base || !base[0] || !p0_ir_hex64(sha)) return 0;
   int n=snprintf(out,cap,"%s.purpose-%s.edr1",base,sha);
   return n>0 && (size_t)n<cap;
 }
@@ -3059,22 +3060,42 @@ static int p0_ir_projection_in(const p0_ir_candidate *snapshot, const char *rule
   return 0;
 }
 
-static int p0_ir_validate_projection(const char *rule_id, const char *bundle_sha,
+static int p0_ir_active_projection(const char *rule_id, const char *bundle_sha,
     uint64_t fields, const char *operation, const char *bundle_version,
-    const EdrBehaviorRecord *object) {
-  char base[1024],path[1200];int ok;
-  if (!rule_id || !bundle_sha || !operation || (object && !bundle_version)) return 0;
-  edr_p0_rule_ir_lazy_init();
+    const EdrBehaviorRecord *object, int *decided) {
   p0_ir_candidate *snapshot=p0_ir_snapshot_acquire();
   int active_object_authority = object && snapshot && snapshot->ready &&
       !strcmp(bundle_sha,snapshot->plain_sha256);
-  ok=p0_ir_projection_in(snapshot,rule_id,bundle_sha,fields,operation,bundle_version,object);
+  int ok=p0_ir_projection_in(snapshot,rule_id,bundle_sha,fields,operation,bundle_version,object);
   p0_ir_snapshot_release(snapshot);
-  if (ok || active_object_authority) return ok;
-  ir_write_lock();snprintf(base,sizeof(base),"%s",s_purpose_archive_base);ir_write_unlock();
-  if(!p0_ir_purpose_path(path,sizeof(path),base,bundle_sha))return 0;
-  p0_ir_candidate *archived=calloc(1,sizeof(*archived));if(!archived)return -1;
-  p0_ir_publication_lock();
+  *decided = ok || active_object_authority;
+  return ok;
+}
+
+static int p0_ir_validate_projection(const char *rule_id, const char *bundle_sha,
+    uint64_t fields, const char *operation, const char *bundle_version,
+    const EdrBehaviorRecord *object) {
+  char path[1200];
+  int decided;
+  if (!rule_id || !p0_ir_hex64(bundle_sha) || !operation || (object && !bundle_version)) return 0;
+  edr_p0_rule_ir_lazy_init();
+  int ok = p0_ir_active_projection(rule_id,bundle_sha,fields,operation,bundle_version,object,&decided);
+  if (decided) return ok;
+
+  /* First load publishes the archive base with the snapshot. While that
+   * work owns the publication lock, an absent base is not a definitive miss.
+   * The delivery owner can retry without holding the queue lock across it. */
+  if (!p0_ir_publication_try_lock()) return -1;
+  ok = p0_ir_active_projection(rule_id,bundle_sha,fields,operation,bundle_version,object,&decided);
+  if (decided || !p0_ir_purpose_path(path,sizeof(path),s_purpose_archive_base,bundle_sha)) {
+    p0_ir_publication_unlock();
+    return ok;
+  }
+  p0_ir_candidate *archived = calloc(1,sizeof(*archived));
+  if (!archived) {
+    p0_ir_publication_unlock();
+    return -1;
+  }
   ok=p0_ir_candidate_load_path_locked(archived,path,1);
 #if !defined(EDR_P0_RULE_IR_TESTING) && !defined(EDR_P0_DIRECT_EMIT_TESTING)
   ok=ok && edr_p0_encrypt_is_edr1(archived->source_envelope,archived->source_envelope_size);
