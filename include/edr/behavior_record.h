@@ -77,6 +77,10 @@ typedef struct {
   /* Producer-only authority copied from the detector's immutable decision.
    * Full local snapshots retain it; only the outbound encoder applies it. */
   uint32_t evidence_projection_version;
+#ifdef _WIN64
+  /* Keep the Windows record ABI: use the gap before the 64-bit field. */
+  uint32_t process_chain_depth_lower_bound;
+#endif
   uint64_t required_evidence_fields;
   uint8_t tactic_probability_state; /* 0 unknown, 1 owner did not compute, 2 computed. */
   char operation_evidence[512];
@@ -94,12 +98,17 @@ typedef struct {
   uint32_t session_id;
   /** 自根向上的父链跳数（与平台 `process_chain_depth` / R-ANOM-001 对齐）；0=未算 */
   uint32_t process_chain_depth;
+#ifndef _WIN64
   uint32_t process_chain_depth_lower_bound;
   uint8_t process_chain_depth_observed;
+#endif
   EdrEventType type;
   /* Internal source provenance. Never serialized: Security EventLog 4688 must
    * not become authoritative process-tree lifecycle evidence. */
   uint8_t is_security_4688;
+#ifdef _WIN64
+  uint8_t process_chain_depth_observed;
+#endif
   /* In-memory provenance only; not a process or action authority. */
   uint8_t is_linux_inotify_object;
   uint32_t priority;
