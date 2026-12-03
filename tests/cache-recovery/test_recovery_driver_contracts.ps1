@@ -684,7 +684,7 @@ Start-Sleep -Milliseconds 300
     $zeroCosts=(@('0')*32)-join ','
     ResetPublicLog;$ctx=PublicLogContext;PublicAppend ($costLine.Replace(('before_known=1 before='+$costBefore),('before_known=0 before='+$zeroCosts))+"`n");ReadStopLogSlice $ctx 1
     Checked ($ctx.diagnostic.matches[0].before_known -eq 0 -and $ctx.diagnostic.matches[0].before[1] -eq 0) 'cost_unknown_explicit_not_zero_success';CloseStopLogContext $ctx
-    foreach($bad in @($costLine.Replace('scope=1','scope=2'),$costLine.Replace('version=1','version=2'),$costLine.Replace('before_known=1','before_known=2'),$costLine+' private_text=not_exportable')){
+    foreach($bad in @($costLine.Replace('scope=1','scope=2'),$costLine.Replace('version=1','version=2'),$costLine.Replace('before_known=1','before_known=2'),($costLine+' private_text=not_exportable'))){
       ResetPublicLog;$ctx=PublicLogContext;PublicAppend ($bad+"`n");Fails {ReadStopLogSlice $ctx 1} 'stop_log_site_cost_shape';CloseStopLogContext $ctx
     }
     ResetPublicLog;$ctx=PublicLogContext;PublicAppend ($costLine.Replace('before_known=1','before_known=0')+"`n");Fails {ReadStopLogSlice $ctx 1} 'stop_log_site_cost_unknown';CloseStopLogContext $ctx
