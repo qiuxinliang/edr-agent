@@ -8,6 +8,17 @@
 
 本独立仓库的 [`.github/workflows/edr-agent-client-release.yml`](.github/workflows/edr-agent-client-release.yml) 是 Windows Agent 唯一正式构建与 Release 入口。`win_<SemVer>` 必须由该工作流产出同一源码提交的 AMD64/ARM64 Runtime、Setup、Setup UI 和 Artifact Manifest，并通过两个原生 Windows 架构的安装、升级、回滚、卸载门禁后才能发布。主仓库只固定本仓库的 gitlink，不得重新编译或用当前 HEAD 覆盖已发布版本资产。
 
+### Windows 与 Linux 的版本管理
+
+Windows 与 Linux 共用 `main` 集成源码，各自决定何时发布和使用哪个版本号。平台专属修改可用短期开发分支；共享代码合入前应验证两个平台受影响的行为。按源码提交记录合并，按制品记录发布。
+
+| 平台 | 版本来源 | 如何确认可部署版本 |
+| --- | --- | --- |
+| Windows | 正式工作流读取 `win_<SemVer>` 标签或手动指定的版本号，在构建工作区写入该版本。 | 区分验证草稿、已签名候选和正式发布。核对目标架构的清单、制品摘要及安装升级验收结果。 |
+| Linux | [托管包脚本](scripts/prepare_linux_managed_release.py)读取所选源码提交中 `CMakeLists.txt` 的 `project(edr_agent VERSION …)`。 | 在目标环境按 `linux` 和 `amd64` 或 `arm64` 分别查询已启用、验证通过且可部署的制品及配套包。两个架构可处于不同版本。 |
+
+追溯某次发布时，记录平台、架构、版本号、渠道、源码提交和制品 SHA-256。确认某台终端可升级时，还需核对其已安装版本到目标版本的升级与回滚记录。
+
 **线程模型（M2）**：[docs/AGENT_THREAD_MODEL.md](docs/AGENT_THREAD_MODEL.md)（**AGT-003**）。**取证 UploadFile 联调**：[docs/AGT009_FORENSIC_UPLOAD_E2E.md](docs/AGT009_FORENSIC_UPLOAD_E2E.md)。**Linux P7 eBPF 路线图**：[docs/AGT012_LINUX_EBPF_P7.md](docs/AGT012_LINUX_EBPF_P7.md)。
 
 ### 工程文档与 Windows / Linux 能力对齐（AGT-011）
