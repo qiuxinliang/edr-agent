@@ -117,19 +117,21 @@ int main(void) {
   char *direct_feed = read_source(root, "src/collector/ave_etw_feed_win.c");
   char *alert_emit = read_source(root, "src/serialize/behavior_alert_emit.c");
   char *agent = read_source(root, "src/core/agent.c");
+  char *cache_health = read_source(root, "src/core/evidence_cache_health_json.h");
   char *p0_rule_ir = read_source(root, "src/preprocess/p0_rule_ir.c");
   char *process_cache = read_source(root, "src/forensic/process_tree_cache.c");
   char *evidence_worker = read_source(root, "src/preprocess/process_evidence_worker.c");
   char *evidence_wait = slice_between(
       evidence_worker, "int edr_process_evidence_wait(",
       "void edr_process_evidence_worker_get_metrics(");
-  if (!collector || !tdh || !direct_feed || !alert_emit || !agent || !p0_rule_ir ||
+  if (!collector || !tdh || !direct_feed || !alert_emit || !agent || !cache_health || !p0_rule_ir ||
       !process_cache || !evidence_worker || !evidence_wait) {
     free(collector);
     free(tdh);
     free(direct_feed);
     free(alert_emit);
     free(agent);
+    free(cache_health);
     free(p0_rule_ir);
     free(process_cache);
     free(evidence_worker);
@@ -337,11 +339,15 @@ int main(void) {
                          "process cache must close only an exact StartKey generation");
   ok &= require_contains(agent, "\\\"p0_acceptance\\\":{",
                          "basic health must expose P0 acceptance counters");
-  ok &= require_contains(agent, "\\\"evidence_cache\\\":{\\\"db_open\\\":%s,\\\"storage_format\\\":%u,\\\"utilization_bps\\\":%u",
+  ok &= require_contains(agent, "edr_evidence_cache_health_json(&evidence_status, evidence_accounting_json,",
+                         "engine health must use the cache health serializer");
+  ok &= require_contains(agent, "\\\"p0_acceptance\\\":{\\\"evidence_cache\\\":%s}",
+                         "basic health must attach the cache health block");
+  ok &= require_contains(cache_health, "\\\"db_open\\\":%s,\\\"storage_format\\\":%u,\\\"utilization_bps\\\":%u",
                          "basic health must expose evidence-cache utilization");
-  ok &= require_contains(agent, "\\\"maintenance\\\":{\\\"runs\\\":%llu",
+  ok &= require_contains(cache_health, "\\\"maintenance\\\":{\\\"state\\\":%u,\\\"pending\\\":%s,\\\"runs\\\":%llu",
                          "basic health must expose evidence-cache maintenance counters");
-  ok &= require_contains(agent, "\\\"context_ref_write_sources\\\":%s",
+  ok &= require_contains(cache_health, "\\\"context_ref_write_sources\\\":%s",
                          "basic health must expose context-reference source attribution");
   ok &= require_before(
       agent,
@@ -585,6 +591,7 @@ int main(void) {
   free(direct_feed);
   free(alert_emit);
   free(agent);
+  free(cache_health);
   free(p0_rule_ir);
   free(process_cache);
   free(evidence_worker);

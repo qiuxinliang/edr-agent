@@ -3101,6 +3101,8 @@ static long parse_content_length_header(const char *headers) {
 }
 
 static int headers_connection_close(const char *headers) {
+  /* HTTP/1.0 responses do not participate in the native keepalive pool. */
+  if (ascii_starts_ci(headers, "HTTP/1.0 ")) return 1;
   const char *p = ascii_find_ci(headers, "\r\nconnection:");
   if (!p && ascii_starts_ci(headers, "connection:")) p = headers;
   if (!p) return 0;

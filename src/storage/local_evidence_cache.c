@@ -4578,12 +4578,12 @@ static int read_owner_manifest(sqlite3_stmt *st, int column, const char **raw,
   return SQLITE_MISMATCH;
 }
 
-/* Keep malformed containers and overlong numbers out of double-path JSON
- * extraction. Two paths preserve the original integer token for the parser. */
+/* Two paths preserve the original numeric token on older SQLite as well.
+ * Only extract numeric values. authorized_context_timestamp bounds the token
+ * before parsing it, and the admitted frame already bounds the document. */
 #define FRAME_TIME_JSON(value, path) \
   "CASE WHEN json_type(" value ",'" path "') IN ('integer','real') " \
-  "THEN CASE WHEN length(CAST((" value " -> '" path "') AS BLOB))<=63 " \
-  "THEN json_extract(" value ",'" path "','" path "') END END"
+  "THEN json_extract(" value ",'" path "','" path "') END"
 
 /* Read aliases and the previously frozen window in one statement in the
  * candidate's transaction. Extract the array before cJSON can round its

@@ -488,7 +488,10 @@ int main(void) {
   assert(!reported.etw_or_inotify_enabled && !reported.auditd_running);
   assert(!reported.ebpf_loaded && !reported.security_audit_visible);
   s_started = 1; s_ifd = 99;
+  assert(edr_collector_get_health(&reported) == 0 && !reported.etw_or_inotify_enabled);
+  atomic_store(&s_inotify_running, 1);
   assert(edr_collector_get_health(&reported) == 0 && reported.etw_or_inotify_enabled);
+  atomic_store(&s_inotify_running, 0);
   s_started = 0; s_ifd = -1;
   check_sensor_source();
   EdrEventBus bus;

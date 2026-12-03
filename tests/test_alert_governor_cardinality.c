@@ -313,6 +313,7 @@ int main(void) {
 
   for (int i = 0; i < 5; i++) {
     make_alert(&alert, i, 1);
+    alert.pid = (uint32_t)(2000 + i);
     unsigned before = s_emitted_frames;
     edr_behavior_alert_emit_to_batch(&alert);
     critical_emitted += s_emitted_frames - before;

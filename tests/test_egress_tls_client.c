@@ -316,9 +316,8 @@ static int fixture_expire_result(const char *dir,const char *id,int64_t expiry) 
   if(ferror(f))ok=0;free(line);if(fclose(f))ok=0;return ok&&changed;
 }
 
-/* Reuse the complete production command receiver/executor already linked by
- * this fixture. Internal group admission must reach the existing egress hold;
- * accepting a selector never authorizes attack-surface collection or upload. */
+/* The real executor rejects legacy internal selectors without a signed
+ * refresh task, regardless of whether the selector itself is valid. */
 static void attack_surface_command_admission(const EdrSoarCommandMeta *signed_meta) {
   const char *groups[] = {"full", "networkOnly", "inventoryOnly", "policyOnly"};
   EdrCommandStateRecord *record = calloc(1u, sizeof(*record));
@@ -337,8 +336,8 @@ static void attack_surface_command_admission(const EdrSoarCommandMeta *signed_me
     for (unsigned wait = 0; wait < 4u && !edr_command_state_has_final(id, NULL); ++wait) pause_retry();
     memset(record, 0, sizeof(*record));
     CHECK(edr_command_state_begin(id, "GET_ATTACK_SURFACE", NULL, NULL, record) == EDR_COMMAND_STATE_BEGIN_DUP_FINAL);
-    CHECK(record->execution_status == EdrCmdExecFailed && record->exit_code == EDR_EGRESS_REQUEST_DENIED);
-    CHECK(strstr(record->detail, "attack_surface_policy_held") && !record->report_pending);
+    CHECK(record->execution_status == EdrCmdExecRejected && record->exit_code == 19);
+    CHECK(strstr(record->detail, "attack_surface_task_required") && !record->report_pending);
     CHECK(record->result_authorization.expires_unix_ms == 0);
 #endif
   }

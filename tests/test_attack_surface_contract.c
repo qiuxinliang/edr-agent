@@ -133,8 +133,10 @@ int main(void) {
     free(agent);
     return 1;
   }
-  if (!contains(report, "WEXITSTATUS(child_status) != 0") ||
-      !contains(report, "listener_collection_failed")) {
+  if (!contains(report, "result == EDR_SURFACE_READ_OK || result == EDR_SURFACE_READ_PARTIAL ? sample.count : -1") ||
+      !contains(report, "nL < 0 ? \"unknown\" : truncated ? \"partial\" : \"collected\"") ||
+      !contains(report, "listener_status = cfg->attack_surface.listeners_enabled ? sample_status : \"disabled\"") ||
+      !contains(report, "public_status = cfg->attack_surface.public_service_enabled ? sample_status : \"disabled\"")) {
     fprintf(stderr, "listener collector failures must not become fresh empty snapshots\n");
     free(branch);
     free(command);
@@ -145,11 +147,11 @@ int main(void) {
   }
   if (!contains(report, "cJSON_GetObjectItemCaseSensitive(root, \"reason\")") ||
       !contains(report, "strcmp(reason->valuestring, \"etw_tcpip_wf\") == 0") ||
-      !contains(report, "coalesced_inflight") ||
+      !contains(report, "edr_egress_task_preflight(EDR_EGRESS_ATTACK_SURFACE,command_id,&scope)") ||
       !contains(report, "listeners_ms=%llu") ||
       !contains(report, "snapshot_ms=%llu") ||
       !contains(report, "upload_ms=%llu")) {
-    fprintf(stderr, "attack surface triggers must support ETW light mode, coalescing and phase timings\n");
+    fprintf(stderr, "attack surface collection must require task scope and retain ETW light mode and phase timings\n");
     free(branch);
     free(command);
     free(registry);
