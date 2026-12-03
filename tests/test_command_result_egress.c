@@ -10,6 +10,7 @@
 #include <string.h>
 #include <time.h>
 #ifdef _WIN32
+#include "edr/collector.h"
 #include <process.h>
 #define pid _getpid
 #define env(k,v) _putenv_s(k,v)
@@ -24,6 +25,15 @@ int edr_local_evidence_cache_record_command_result(const char *id,const char *ty
   (void)id;(void)type;(void)status;(void)execution;(void)code;(void)detail;(void)artifacts;
   return 0;
 }
+#ifdef _WIN32
+/* The egress fixture exercises result projection and must never spawn a process. */
+void edr_collector_register_policy_canary_process(uint32_t process_id, const char *command) {
+  (void)process_id;
+  (void)command;
+  fputs("Unexpected process creation in command result egress fixture\n", stderr);
+  abort();
+}
+#endif
 int edr_ingest_http_configured(void) { return 1; }
 static int allowed(const char *tenant,const char *endpoint,const char *body) {
   char why[128];

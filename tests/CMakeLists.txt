@@ -2291,6 +2291,7 @@ add_executable(test_command_result_egress test_command_result_egress.c
   ${CMAKE_SOURCE_DIR}/src/transport/command_result_json.c)
 target_link_libraries(test_command_result_egress PRIVATE edr_egress_policy Threads::Threads)
 if(WIN32)
+  target_sources(test_command_result_egress PRIVATE ${CMAKE_SOURCE_DIR}/src/platform/windows_spawn_lock.c)
   target_link_libraries(test_command_result_egress PRIVATE advapi32 ws2_32)
 endif()
 edr_apply_test_warnings(test_command_result_egress)
