@@ -1,5 +1,77 @@
 # Bounded preprocessing stop diagnostic
 
+## Temporary fixed-755 atomic capability measurement
+
+Owner: `client_cache_developer`, with independent `client_cache_architect`
+acceptance. The registered `evidence-retention-comparison.yml` manual input
+`diagnose_atomic_capability_only` defaults to **false**. False/absent preserves
+all comparison matrices, gates and steps. True skips that compare job and runs
+only one `windows-11-vs2026-arm` standalone probe job (10-minute outer limit).
+All four other diagnosis flags must be false; conflicting flags fail before
+compiler initialization. No private P0 checkout, vcpkg installation, Agent build,
+SCM, endpoint, retry, release or package is involved. The flag is QA-branch-only;
+remove it and these probe files after this one measured toolchain/layout question
+has an accepted receipt, or if the experiment is cancelled. Do not merge the
+probe mode as a supported product feature.
+
+`diagnose_atomic_capability.ps1` reuses the workflow's unmodified
+`Initialize-VSEnvironment.ps1` owner, then additionally requires native ARM64
+Windows/PowerShell, Hostarm64/arm64 paths and VCToolsVersion **14.52.37025**.
+Nonempty `CL`/`_CL_` arguments are rejected, not cleared. Compilation uses
+`/std:c11 /experimental:c11atomics /O2 /Ob2 /MD /DNDEBUG`, with no LTO or
+provider substitution. The fixed source at failed baseline `feb93f36` remains
+unchanged: the complete LF-normalized `service_substage_frontier.inc` pin is
+`65b0930ed080304c0e3f582ccd51f7418cd3e2eaa173112f08f7d31f9ed535d3`.
+`atomic_capability.py` accepts only those bytes (LF/CRLF representation allowed),
+records raw and normalized hashes/counts and extraction spans, and extracts only
+the existing fields/sites definitions, `ServiceCostSite`, two-element static
+array and separate sequence declaration. It never extracts the failed guard or
+business functions, nor includes `atomic_uint s_service_cost_disabled` among the
+35 `atomic_ullong` objects. There is no second maintained layout definition.
+
+The C measurement reports the actual macro, size/alignment, site stride/offsets,
+array/sequence layout and all 35 per-object `atomic_is_lock_free` values. Object
+addresses are not emitted. Any non-lock-free object prevents **all** data
+operations and reports `negative_ineligible`. Otherwise each object receives
+one store/load/fetch-or/fetch-add semantic check (default seq_cst, externally
+visible noinline wrappers); no thread, spin loop or wait is created by the C
+probe. The original `ATOMIC_LLONG_LOCK_FREE == 2` is only a reported condition.
+Neither a macro nor an object result establishes the other. Nothing in this
+experiment promotes Service eligibility or removes its existing guard.
+
+The same tool paths generate `/Bv`/include identities, preprocessed C, assembly,
+object disassembly/symbols and executable imports. The manifest records compiler
+path/hash/file version, actual included `stdatomic.h` path/hash, selected SDK and
+flags. Historical header bytes were not captured, so matching the compiler
+version does **not** independently prove matching historical headers. All
+undefined symbols are retained; helper resolution is **unresolved** and actual
+implementation locking remains **unknown**, including apparently familiar
+helper names. This tool does not crawl CRT code or infer lock behavior from
+names. Even macro 2 + 35 true objects + passing semantics remains `unknown`
+until generated paths and any helper implementations are independently reviewed.
+A negative result is valid measurement evidence, not a failed measurement;
+a successful job means **measurement complete**, never "capability passed".
+
+The driver has a 180-second operation-start deadline, <=25 seconds per compiler/
+collector tool and 5 seconds for the C program, no retry, <=4 active processes
+per Windows Job (created suspended, assigned before resume through bounded
+Toolhelp thread lookup), kill-on-close, <=32 work-directory entries, <=1 MiB
+captured per stream, <=4 MiB per generated file and <=32 MiB/
+15 published files. Stream/file sizes are sampled while running and checked at
+completion, not an OS disk quota. First tool/compile/run cause is retained
+separately from collector/publication failure. Incomplete, malformed, nonzero,
+unknown terminal state and exceeded limits cannot become successful measurement.
+`work/` contains local-only objects/executable; the `always()` upload enumerates
+only allowed public JSON and necessary source/preprocess/assembly/disassembly/
+symbol/import text. No binaries, original environment or credentials are uploaded.
+
+`python -I tests/pipeline_stop_diag/test_atomic_capability.py -v` checks pins,
+LF/CRLF, schema/35-object negatives, real process failure/timeout/bounds and the
+unchanged default compare block. A real clang host semantic test and public
+PowerShell argument/function contracts are explicitly **not** native MSVC
+acceptance. Set `ATOMIC_TEST_PWSH` only to an already verified PowerShell runtime
+if it is not on PATH. No test downloads or installs tools.
+
 `test_preprocess_stop_boundary` measures the current real preprocessing loop,
 P0 emitter, IR loader and SQLite owners. The native comparison workflow builds
 this opt-in target explicitly; it is not part of ALL or the release CTest count.

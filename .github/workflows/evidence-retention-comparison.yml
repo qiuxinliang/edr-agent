@@ -12,6 +12,11 @@ on:
         description: 'Fixed private P0 input commit (40 hex). Defaults to the snapshot pinned by this source revision.'
         type: string
         required: false
+      diagnose_atomic_capability_only:
+        description: 'Standalone ARM64 atomic capability measurement only; no Agent, Service or dependencies'
+        type: boolean
+        required: false
+        default: false
       diagnose_service_stop:
         description: 'Run one isolated ARM64 Service stop diagnosis; no release or endpoint'
         type: boolean
@@ -83,7 +88,71 @@ env:
   VCPKG_BINARY_SOURCES: "clear;files,${{ github.workspace }}/.cache/vcpkg-bincache,read"
 
 jobs:
+  atomic-capability:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.diagnose_atomic_capability_only == true }}
+    name: Standalone ARM64 atomic capability
+    runs-on: windows-11-vs2026-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - name: Reject conflicting diagnosis inputs
+        timeout-minutes: 1
+        shell: pwsh
+        env:
+          PROBE_SERVICE: ${{ inputs.diagnose_service_stop }}
+          PROBE_BACKLOG: ${{ inputs.diagnose_pipeline_backlog }}
+          PROBE_RETENTION: ${{ inputs.diagnose_retention_cost }}
+          PROBE_PRESSURE: ${{ inputs.diagnose_pressure_temp }}
+        run: |
+          $token = [Guid]::NewGuid().ToString('N')
+          & ./tests/pipeline_stop_diag/diagnose_atomic_capability.ps1 -PublicContractOnly `
+            -Token $token -SourceSha $env:GITHUB_SHA -OutputDirectory "$env:RUNNER_TEMP/atomic-capability" `
+            -DiagnoseServiceStop ($env:PROBE_SERVICE -eq 'true') -DiagnosePipelineBacklog ($env:PROBE_BACKLOG -eq 'true') `
+            -DiagnoseRetentionCost ($env:PROBE_RETENTION -eq 'true') -DiagnosePressureTemp ($env:PROBE_PRESSURE -eq 'true')
+          if ($LASTEXITCODE -ne 0) { throw 'Standalone atomic probe input contract failed' }
+      - name: Initialize the locked native compiler owner
+        timeout-minutes: 2
+        shell: pwsh
+        run: .\scripts\Initialize-VSEnvironment.ps1 -Architecture arm64
+      - name: Verify standalone public probe contracts
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          python -I tests/pipeline_stop_diag/test_atomic_capability.py -v
+          if ($LASTEXITCODE -ne 0) { throw 'Standalone atomic probe contract regression failed' }
+      - name: Measure bounded standalone atomic capability
+        timeout-minutes: 4
+        shell: pwsh
+        run: |
+          & ./tests/pipeline_stop_diag/diagnose_atomic_capability.ps1 `
+            -Token ([Guid]::NewGuid().ToString('N')) -SourceSha $env:GITHUB_SHA `
+            -OutputDirectory "$env:RUNNER_TEMP/atomic-capability"
+          if ($LASTEXITCODE -ne 0) { throw 'Standalone atomic measurement incomplete; no Service qualification' }
+      - name: Preserve only public atomic capability text and numbers
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: atomic-capability-arm64-${{ github.sha }}
+          if-no-files-found: warn
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/atomic-capability/public/receipt.json
+            ${{ runner.temp }}/atomic-capability/public/layout.json
+            ${{ runner.temp }}/atomic-capability/public/identity.json
+            ${{ runner.temp }}/atomic-capability/public/measurement.json
+            ${{ runner.temp }}/atomic-capability/public/probe.c
+            ${{ runner.temp }}/atomic-capability/public/atomic-layout.inc
+            ${{ runner.temp }}/atomic-capability/public/probe.i
+            ${{ runner.temp }}/atomic-capability/public/probe.asm
+            ${{ runner.temp }}/atomic-capability/public/compile.txt
+            ${{ runner.temp }}/atomic-capability/public/preprocess.txt
+            ${{ runner.temp }}/atomic-capability/public/link.txt
+            ${{ runner.temp }}/atomic-capability/public/disasm.txt
+            ${{ runner.temp }}/atomic-capability/public/symbols.txt
+            ${{ runner.temp }}/atomic-capability/public/imports.txt
+            ${{ runner.temp }}/atomic-capability/public/run.txt
   compare:
+    if: ${{ inputs.diagnose_atomic_capability_only != true }}
     name: Native storage comparison ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90

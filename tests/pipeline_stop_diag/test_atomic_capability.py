@@ -1,0 +1,221 @@
+"""Targeted contracts; host execution is not MSVC/ARM64 acceptance."""
+import copy
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("atomic_probe", HERE / "atomic_capability.py")
+probe = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(probe)
+
+
+def fixture():
+    return dict(schema="edr.public.atomic-capability.v1", macro=2, atomic_size=8, atomic_alignment=8,
+                site_size=136, site_alignment=8, array_size=272, array_alignment=8,
+                value_offset=0, active_start_offset=128, site_stride=136, sequence_size=8, sequence_alignment=8,
+                fields=16, sites=2, object_count=35, guard_satisfied=True, all_objects_lock_free=True,
+                service_eligible=False, operations_checked=35, operations_status="semantic_pass_only",
+                objects=[dict(index=i, site=i//17, field=i%17, offset=0 if i == 34 else i*8,
+                              alignment_remainder=0, lock_free=True) for i in range(35)])
+
+
+def raw(row):
+    return (json.dumps(row, separators=(",", ":"))+"\n").encode("ascii")
+
+
+class AtomicContracts(unittest.TestCase):
+    def test_layout_real_pin_lf_crlf_and_no_business(self):
+        source = (HERE / "service_substage_frontier.inc").read_bytes()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            a = probe.generate(HERE / "service_substage_frontier.inc", root / "lf")
+            (root / "crlf.inc").write_bytes(source.replace(b"\n", b"\r\n"))
+            b = probe.generate(root / "crlf.inc", root / "crlf")
+            self.assertEqual(a["generated_sha256"], b["generated_sha256"])
+            self.assertNotEqual(a["source_raw_sha256"], b["source_raw_sha256"])
+            self.assertGreater(b["crlf_count"], 0)
+            text = (root / "lf/atomic-layout.inc").read_text()
+            self.assertNotIn("_Static_assert", text)
+            self.assertNotIn("s_service_cost_disabled", text)
+            self.assertNotIn("service_cost_clock", text)
+            self.assertEqual(text.count("static "), 2)
+
+    def test_layout_any_change_rejected_before_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for i, raw_source in enumerate(((HERE / "service_substage_frontier.inc").read_bytes()+b"\n",
+                                           (HERE / "service_substage_frontier.inc").read_bytes().replace(b"16u", b"15u", 1))):
+                (root / "changed.inc").write_bytes(raw_source)
+                with self.assertRaisesRegex(ValueError, "pin_mismatch"):
+                    probe.generate(root / "changed.inc", root / str(i))
+                self.assertFalse((root / str(i)).exists())
+
+    def test_positive_is_semantic_only(self):
+        row = probe.validate(raw(fixture()))
+        self.assertFalse(row["service_eligible"])
+        self.assertEqual(row["operations_status"], "semantic_pass_only")
+
+    def test_negative_and_macro_not_object_equivalence(self):
+        row = fixture()
+        row.update(macro=1, guard_satisfied=False)
+        self.assertEqual(probe.validate(raw(row))["operations_checked"], 35)
+        for i in range(35):
+            negative = copy.deepcopy(row)
+            negative["objects"][i]["lock_free"] = False
+            negative.update(all_objects_lock_free=False, operations_checked=0, operations_status="negative_ineligible")
+            self.assertEqual(probe.validate(raw(negative))["operations_checked"], 0)
+            negative["operations_checked"] = 35
+            with self.assertRaisesRegex(ValueError, "operation_semantics"):
+                probe.validate(raw(negative))
+
+    def test_schema_bounds_and_incomplete_rejected(self):
+        for payload in (b"", raw(fixture()) * 2, raw(fixture())[:-3], b" "*(probe.ROW_CAP+1),
+                        raw(fixture()).replace(b'"macro":2', b'"macro":2,"macro":2')):
+            with self.assertRaises((ValueError, UnicodeError)):
+                probe.validate(payload)
+        mutations = [("object_count", 34), ("service_eligible", True), ("macro", True), ("site_stride", 8),
+                     ("sequence_size", 4), ("operations_status", "all_pass"), ("atomic_alignment", 0)]
+        for key, value in mutations:
+            row = fixture(); row[key] = value
+            with self.assertRaises(ValueError):
+                probe.validate(raw(row))
+        for change in (lambda r: r["objects"].pop(), lambda r: r["objects"][34].update(offset=272),
+                       lambda r: r["objects"][0].update(address=123), lambda r: r["objects"][0].update(lock_free=1)):
+            row = fixture(); change(row)
+            with self.assertRaises(ValueError):
+                probe.validate(raw(row))
+
+    def test_real_process_failure_timeout_output_and_file_bound(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for program, kwargs, cause in (
+                ("raise SystemExit(7)", {}, "tool_exit_nonzero_or_unknown"),
+                ("import time; time.sleep(10)", {"seconds": .1}, "tool_timeout"),
+                ("print('x'*4096)", {"cap": 32}, "tool_output_bound"),
+                ("from pathlib import Path; Path('large').write_bytes(b'x'*4096)",
+                 {"file_caps": [(root / "large", 32)]}, "tool_file_bound")):
+                result = probe.run_tool([sys.executable, "-I", "-c", program], root, **kwargs)
+                self.assertEqual(result["failure"], cause)
+                self.assertTrue(result["terminal_known"])
+                self.assertLessEqual(result["stdout_bytes"], kwargs.get("cap", probe.OUTPUT_CAP))
+
+    def test_native_refuses_host_and_preserves_unknown_receipt(self):
+        if os.name == "nt":
+            self.skipTest("host-only native rejection; real Windows probe is a separate workflow step")
+        with tempfile.TemporaryDirectory() as directory:
+            class Args:
+                output = str(Path(directory) / "case")
+                token = "a"*32
+                source_sha = "b"*40
+                native_arch = "arm64"
+                vc_version = "14.52.37025"
+            self.assertEqual(probe.native(Args()), 1)
+            receipt = json.loads((Path(Args.output) / "public/receipt.json").read_text())
+            self.assertFalse(receipt["measurement_complete"])
+            self.assertEqual(receipt["capability"], "unknown")
+            self.assertEqual(receipt["helper_resolution"], "unresolved")
+            self.assertEqual(receipt["implementation_locking"], "unknown")
+            self.assertEqual(receipt["first_failure"]["stage"], "preflight")
+            self.assertEqual(list((Path(Args.output)/"public").iterdir()), [Path(Args.output)/"public/receipt.json"])
+
+    def test_real_host_c_semantics_only(self):
+        if os.name == "nt":
+            self.skipTest("non-Windows host semantics are separate from the native MSVC measurement")
+        compiler = shutil.which("clang")
+        if not compiler:
+            self.skipTest("clang host semantic test unavailable, not MSVC acceptance")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            probe.generate(HERE / "service_substage_frontier.inc", root / "generated")
+            shutil.copyfile(HERE / "atomic_capability.c", root / "generated/probe.c")
+            compiled = probe.run_tool([compiler, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                                       "probe.c", "-o", "probe"], root / "generated")
+            self.assertIsNone(compiled["failure"], compiled["text"])
+            result = probe.run_tool([root / "generated/probe"], root / "generated", seconds=2)
+            self.assertIsNone(result["failure"], result["text"])
+            measured = probe.validate(result["text"])
+            self.assertEqual(measured["object_count"], 35)
+            self.assertEqual(measured["operations_checked"], 35)
+            self.assertFalse(measured["service_eligible"])
+            # Synthetic negative control of this C branch, not a lock-free finding:
+            # force one measured result false without changing any provider/layout.
+            source = (root / "generated/probe.c").read_text()
+            original = "atomic_is_lock_free(objects[i]) ? 1 : 0"
+            self.assertEqual(source.count(original), 1)
+            (root / "generated/negative.c").write_text(source.replace(original,
+                "i == 7u ? 0 : (atomic_is_lock_free(objects[i]) ? 1 : 0)"))
+            compiled = probe.run_tool([compiler, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                                       "negative.c", "-o", "negative"], root / "generated")
+            self.assertIsNone(compiled["failure"], compiled["text"])
+            result = probe.run_tool([root / "generated/negative"], root / "generated", seconds=2)
+            self.assertIsNone(result["failure"], result["text"])
+            negative = probe.validate(result["text"])
+            self.assertEqual(negative["operations_checked"], 0)
+            self.assertEqual(negative["operations_status"], "negative_ineligible")
+
+    def test_real_powershell_public_contract(self):
+        pwsh = os.environ.get("ATOMIC_TEST_PWSH") or shutil.which("pwsh")
+        if not pwsh:
+            self.skipTest("public PowerShell contract runtime unavailable")
+        with tempfile.TemporaryDirectory() as directory:
+            base = [pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-File",
+                    str(HERE / "diagnose_atomic_capability.ps1"), "-PublicContractOnly",
+                    "-Token", "a"*32, "-SourceSha", "b"*40, "-OutputDirectory", str(Path(directory) / "unused")]
+            result = probe.run_tool(base, HERE, seconds=10)
+            self.assertIsNone(result["failure"], result["text"])
+            self.assertFalse(json.loads(result["text"])["native_executed"])
+            for key, value in (("-Token", "INVALID"), ("-SourceSha", "b"*39), ("-OutputDirectory", "relative")):
+                bad = list(base); bad[bad.index(key)+1] = value
+                self.assertIsNotNone(probe.run_tool(bad, HERE, seconds=10)["failure"])
+            # A public AST-only extraction tests boolean conflict without native execution
+            # (PowerShell -File does not portably bind bool literals from process argv).
+            script = """
+$ast=[Management.Automation.Language.Parser]::ParseFile($args[0],[ref]$null,[ref]$null)
+$fn=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-AtomicProbeContract'},$true)
+. ([scriptblock]::Create($fn.Extent.Text))
+foreach($name in @('Service','Backlog','Retention','Pressure')) {
+  $p=@{Token=('a'*32);SourceSha=('b'*40);OutputDirectory=$args[1]};$p[$name]=$true
+  try { Assert-AtomicProbeContract @p; throw 'conflict_accepted' } catch { if($_.Exception.Message -ne 'probe_conflicting_diagnosis'){throw} }
+}
+foreach($name in @('ImplicitBefore','ImplicitAfter')) {
+  $p=@{Token=('a'*32);SourceSha=('b'*40);OutputDirectory=$args[1]};$p[$name]='/Od'
+  try { Assert-AtomicProbeContract @p; throw 'implicit_accepted' } catch { if($_.Exception.Message -ne 'probe_implicit_cl_arguments'){throw} }
+}
+'public_conflicts_and_implicit_arguments_rejected'
+"""
+            path = Path(directory)/"contracts.ps1"; path.write_text(script)
+            result = probe.run_tool([pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", path,
+                                     HERE / "diagnose_atomic_capability.ps1", str(Path(directory)/"unused")], HERE, seconds=10)
+            self.assertIsNone(result["failure"], result["text"])
+            self.assertFalse((Path(directory)/"unused").exists())
+
+    def test_workflow_default_compare_byte_preservation(self):
+        repo = HERE.parent.parent
+        workflow = repo / ".github/workflows/evidence-retention-comparison.yml"
+        # LF-normalized compare block at fixed failed-source baseline feb93f36.
+        # No historical checkout or network is required on the shallow CI checkout.
+        baseline_compare_sha = "9899bff3612a5c26633616996e72ec5430182ca1a68fe84e9c910677855f9cae"
+        after = workflow.read_text()
+        current_compare = after[after.index("  compare:\n"):].replace(
+            "    if: ${{ inputs.diagnose_atomic_capability_only != true }}\n", "", 1)
+        self.assertEqual(probe.digest(current_compare.encode()), baseline_compare_sha)
+        self.assertIn("default: false\n      diagnose_service_stop:", after)
+        job = after[after.index("  atomic-capability:\n"):after.index("  compare:\n")]
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.diagnose_atomic_capability_only == true", job)
+        self.assertIn("timeout-minutes: 10", job)
+        self.assertNotIn("vcpkg", job)
+        self.assertNotIn("private_p0", job)
+        for forbidden in (".exe", ".obj", ".dll", "/work/", "**", "*.txt", "*.json"):
+            self.assertNotIn(forbidden, job[job.index("          path: |\n"):].lower())
+        listed = {line.strip().split("/public/")[1] for line in job.splitlines() if "/public/" in line}
+        self.assertEqual(listed, probe.ALLOW)
+
+
+if __name__ == "__main__":
+    unittest.main()
