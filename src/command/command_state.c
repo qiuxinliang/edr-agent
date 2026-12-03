@@ -124,7 +124,7 @@ static int64_t task_authority_now_ms(void) {
 #ifdef _WIN32
   FILETIME ft;
   ULARGE_INTEGER ticks;
-  GetSystemTimeAsFileTime(&ft);
+  GetSystemTimePreciseAsFileTime(&ft);
   ticks.LowPart = ft.dwLowDateTime;
   ticks.HighPart = ft.dwHighDateTime;
   return (int64_t)(ticks.QuadPart / 10000ULL - 11644473600000ULL);

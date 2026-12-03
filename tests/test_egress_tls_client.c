@@ -337,7 +337,8 @@ static void attack_surface_command_admission(const EdrSoarCommandMeta *signed_me
     memset(record, 0, sizeof(*record));
     CHECK(edr_command_state_begin(id, "GET_ATTACK_SURFACE", NULL, NULL, record) == EDR_COMMAND_STATE_BEGIN_DUP_FINAL);
     CHECK(record->execution_status == EdrCmdExecRejected && record->exit_code == 19);
-    CHECK(strstr(record->detail, "attack_surface_task_required") && !record->report_pending);
+    CHECK(strstr(record->detail, "attack_surface_task_required"));
+    CHECK(!record->report_pending);
     CHECK(record->result_authorization.expires_unix_ms == 0);
 #endif
   }
