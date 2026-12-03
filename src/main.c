@@ -2,6 +2,9 @@
 #include "edr/forensic_worker.h"
 #include "edr/response.h"
 #include "core/storage_space_preflight.h"
+#ifdef EDR_ENABLE_FILE_WRITE_HISTORY_PILOT
+#include "command/file_write_history_pilot_grant.h"
+#endif
 #ifdef _MSC_VER
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
@@ -597,6 +600,18 @@ static int edr_agent_run_main(const char *config) {
     }
   }
   edr_command_bind_config(edr_agent_get_config(agent));
+#ifdef EDR_ENABLE_FILE_WRITE_HISTORY_PILOT
+  /* Optional one-shot request on a supervised restart of the laboratory build. */
+  const char *pilot_grant = getenv("EDR_FILE_WRITE_HISTORY_PILOT_GRANT");
+  if (pilot_grant && *pilot_grant) {
+    const EdrConfig *pcfg = edr_agent_get_config(agent);
+    const char *pcache = getenv("EDR_EVIDENCE_CACHE_PATH");
+    if ((!pcache || !*pcache) && pcfg) pcache = pcfg->offline.evidence_cache_path;
+    int rc = history_pilot_consume(pcfg, pcache, pilot_grant);
+    fprintf(stderr, "[file_write_history_pilot] signed startup query %s\n",
+            rc == 0 ? "completed" : "refused or unavailable");
+  }
+#endif
   if (edr_command_executor_start() != 0) {
     fprintf(stderr, "[command] durable executor start failed; inbox will be retained for retry\n");
   }

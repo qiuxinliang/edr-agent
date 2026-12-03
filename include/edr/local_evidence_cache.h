@@ -417,6 +417,23 @@ typedef struct {
 int edr_local_evidence_cache_query_alert_window_json(
     const EdrAlertWindowQuery *query, char *out, size_t cap);
 
+#if defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
+typedef struct {
+  char tenant_id[64];
+  char endpoint_id[48];
+  uint32_t pid, limit, max_bytes;
+  uint64_t process_start_key, process_creation_filetime_100ns;
+  int64_t from_ns, until_ns, expires_unix_ms;
+} EdrFileWriteHistoryQuery;
+
+/* The isolated consumer verifies the signed purpose and its local endpoint
+ * binding before passing this exact scope. Success reads committed rows only. */
+int edr_local_evidence_cache_query_file_write_history_json(
+    const EdrFileWriteHistoryQuery *query, char *out, size_t cap);
+/* Process a bounded pilot batch after the preprocessing bus is observed idle. */
+void edr_local_evidence_cache_poll_file_write_history_pilot(void);
+#endif
+
 /** 是否属于可落库/可上传的告警候选。普通 ETW 只进入 hot ring 与滑动指标。 */
 int edr_local_evidence_cache_is_candidate(const EdrBehaviorRecord *r);
 

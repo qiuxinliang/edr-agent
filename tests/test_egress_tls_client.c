@@ -14,6 +14,7 @@
 #include <stdatomic.h>
 #include <time.h>
 #ifdef EDR_TEST_EXTENDED_EGRESS
+#include "file_write_history_input.h"
 #include "edr/command_state.h"
 #include "edr/command_contract.h"
 #include "edr/command_signature.h"
@@ -1134,6 +1135,35 @@ int main(int argc, char **argv) {
   if (!strcmp(argv[6], "positive-pmfe")) return pmfe_receipt_scenario(argv[5]);
   if (!strcmp(argv[6], "positive-journal")) return journal_receipt_scenario(argv[5]);
   if (!strcmp(argv[6], "positive-p0-journal")) return p0_journal_receipt_scenario(argv[5]);
+  if (!strcmp(argv[6], "file-history-offline")) {
+    const char *cache = getenv("EDR_EVIDENCE_CACHE_PATH");
+    const char *stamp = getenv("EDR_TEST_FILE_HISTORY_NS");
+    if (!cache || !stamp || edr_local_evidence_cache_open_with_policy(cache, 64, 4, 4) != 0) return 2;
+    CHECK(history_fixture_seed(strtoll(stamp, NULL, 10)) == 0);
+    EdrBehaviorRecord record;
+    DetectorCapture detected = {0};
+    uint8_t *wire = malloc(256u * 1024u);
+    if (!wire) return 2;
+    synthetic_record(&record);
+    edr_storage_queue_configure(4, 72);
+    CHECK(edr_storage_queue_open(argv[5]) == EDR_OK);
+    size_t n = make_wire(&record, NULL, wire, 256u * 1024u);
+    CHECK(n && edr_storage_queue_enqueue("tls-ordinary", wire, n, 0, 0) == EDR_OK);
+    edr_storage_queue_poll_drain();
+    CHECK(row_count(argv[5], "tls-ordinary", "policy_held") == 1);
+    CHECK(detect_synthetic_input(&record, &detected));
+    record.type = EDR_EVENT_BEHAVIOR_ONNX_ALERT;
+    n = make_wire(&record, &detected.alert, wire, 256u * 1024u);
+    CHECK(n && edr_storage_queue_enqueue("tls-ack-lost", wire, n, 0, 2) == EDR_OK);
+    pause_retry();
+    edr_storage_queue_poll_drain();
+    CHECK(row_count(argv[5], "tls-ack-lost", "pending") == 1);
+    free(wire);
+    edr_storage_queue_close();
+    edr_local_evidence_cache_close();
+    printf("{\"detected\":%u,\"failed_checks\":%u}\n",atomic_load(&detected.detected),failed);
+    return failed ? 1 : 0;
+  }
 #endif
   if (!strcmp(argv[6], "resume-after-crash")) {
     /* Reopen the actual crashed delivery owner without recollecting or

@@ -1761,6 +1761,12 @@ target_link_libraries(test_local_evidence_cache_candidate PRIVATE edr_egress_pol
 edr_apply_test_warnings(test_local_evidence_cache_candidate)
 if(SQLite3_FOUND)
   add_test(NAME alert_window_recall COMMAND test_local_evidence_cache_candidate --alert-window-recall WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  if(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
+    add_test(NAME file_write_history_pilot
+      COMMAND test_local_evidence_cache_candidate --file-write-history-pilot
+      WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    set_tests_properties(file_write_history_pilot PROPERTIES TIMEOUT 60 RESOURCE_LOCK local_evidence_cache_fixture)
+  endif()
   add_test(NAME registry_pre_window_contract COMMAND test_local_evidence_cache_candidate --registry-pre-window-contract
     WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   add_test(NAME registry_source_fidelity COMMAND test_local_evidence_cache_candidate --registry-source-fidelity
@@ -2770,6 +2776,29 @@ endif()
 # Opt-in synthetic pipeline cost probe; no default CTest registration.
 include(${CMAKE_CURRENT_SOURCE_DIR}/pipeline_stop_diag/Target.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/pipeline_stop_diag/ServiceTarget.cmake)
+
+if(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT AND TARGET edr_runtime_test_common)
+  add_executable(file_write_history_fixture file_write_history_fixture.c
+    ${_runtime_test_agent_source} ${_runtime_test_pmfe_source})
+  target_link_libraries(file_write_history_fixture PRIVATE edr_runtime_test_common)
+  edr_apply_test_warnings(file_write_history_fixture)
+  get_filename_component(_file_history_openssl_prefix "${OPENSSL_INCLUDE_DIR}" DIRECTORY)
+  find_program(EDR_FILE_HISTORY_TEST_OPENSSL NAMES openssl
+    HINTS "${OPENSSL_ROOT_DIR}" "${_file_history_openssl_prefix}"
+    PATH_SUFFIXES bin tools/openssl)
+  set(_file_history_openssl_arg)
+  if(EDR_FILE_HISTORY_TEST_OPENSSL)
+    set(_file_history_openssl_arg --openssl "${EDR_FILE_HISTORY_TEST_OPENSSL}")
+  endif()
+  add_test(NAME file_write_history_signed_restart COMMAND ${Python3_EXECUTABLE} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_file_write_history_restart.py $<TARGET_FILE:file_write_history_fixture>
+    ${_file_history_openssl_arg})
+  set_tests_properties(file_write_history_signed_restart PROPERTIES TIMEOUT 90)
+  add_test(NAME file_write_history_offline_delivery COMMAND ${Python3_EXECUTABLE} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_file_write_history_offline.py $<TARGET_FILE:test_egress_tls_client>
+    ${_file_history_openssl_arg})
+  set_tests_properties(file_write_history_offline_delivery PROPERTIES TIMEOUT 120)
+endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_executable(test_listener_summary_linux test_listener_summary_linux.c

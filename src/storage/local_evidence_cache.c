@@ -7966,8 +7966,15 @@ void edr_local_evidence_cache_resolve_commands(const EdrBehaviorRecord *r,
   }
 }
 
+#if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
+#include "file_write_history_pilot.inc"
+#endif
+
 static void evidence_cache_close_locked(void) {
 #if defined(EDR_HAVE_SQLITE)
+#if defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
+  file_write_history_pilot_close();
+#endif
   /* Completed slices are SQLite commits; remaining free pages are discovered
    * by normal startup maintenance, with no durable scheduler state to replay. */
   s_maintenance_reclaim_pages = 0u;
@@ -8399,6 +8406,9 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
       set_error("compact context startup remains above DB/WAL budget"); goto startup_failed;
     }
   }
+#if defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
+  file_write_history_pilot_open();
+#endif
   evidence_cache_unlock();
   edr_egress_set_pmfe_association_validator(pmfe_association_validate,NULL);
   edr_egress_set_pmfe_receipt_handler(pmfe_receipt_handler,NULL);
@@ -9614,6 +9624,11 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
       ? 0u
       : context_window_matches(r, ts, context_candidate_ids,
                                EDR_EVIDENCE_CONTEXT_WINDOWS);
+#if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
+  /* The ordinary replay below excludes its own matched alert window. It
+   * remains an anchored source for the pilot even when no join is required. */
+  int pilot_unanchored = !store_candidate && context_candidate_count == 0u;
+#endif
   /* Noncandidate replay still excludes its exact alert owner. Candidate
    * enrichment waits until durable/alias ownership has been resolved below. */
   if (!store_candidate && context_candidate_count) {
@@ -9638,11 +9653,17 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
     goto done;
   }
   if (!store_candidate && !store_context && evidence_cache_pressure_active()) {
+#if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
+    if (pilot_unanchored) file_write_history_pilot_capture(r, 1);
+#endif
     record_metric_drop(r, ts, EDR_EVIDENCE_PRESSURE_SKIPPED);
     s_status.pressure_dropped++;
     s_status.records_skipped++;
     goto done;
   }
+#if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
+  if (pilot_unanchored) file_write_history_pilot_capture(r, 0);
+#endif
   if (!store_candidate && !store_context && ordinary_aggregate_should_coalesce(r, ts)) {
     record_metric_drop(r, ts, EDR_EVIDENCE_COALESCED);
     s_status.records_skipped++;

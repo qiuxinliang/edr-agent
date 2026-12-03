@@ -38,8 +38,8 @@ def current_p0_ir_schema():
     return value[1]
 
 
-def openssl_certificates(root: Path):
-    executable = shutil.which("openssl")
+def openssl_certificates(root: Path, executable=None):
+    executable = executable or shutil.which("openssl")
     if not executable:
         raise RuntimeError("OpenSSL executable is required for isolated TLS fixtures")
 
@@ -284,9 +284,9 @@ def is_paired_p0(frame, db, digest):
 class Receiver(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, certificate_root: Path, certificate: str, database: Path):
+    def __init__(self, certificate_root: Path, certificate: str, database: Path, port=0):
         self.rule_ir_schema = current_p0_ir_schema()
-        super().__init__(("127.0.0.1", 0), Handler)
+        super().__init__(("127.0.0.1", port), Handler)
         self.database = database
         self.observations = []
         self.errors = []
@@ -862,6 +862,11 @@ def main():
             if mode.startswith("positive"):
                 with closing(sqlite3.connect(server.database)) as db, db:
                     reports[-1]["durable_batches"] = db.execute("SELECT COUNT(*) FROM receipt").fetchone()[0]
+                    if mode in ("positive", "positive-ip", "positive-v2"):
+                        reports[-1]["batch_receipts"] = [
+                            {"batch_id": batch, "sha256": sha, "observations": count}
+                            for batch, sha, count in db.execute(
+                                "SELECT batch_id,sha,observations FROM receipt ORDER BY batch_id")]
                     reports[-1]["duplicate_observations"] = db.execute("SELECT COALESCE(SUM(observations-1),0) FROM receipt").fetchone()[0]
                     if mode == "positive-p0-journal":
                         reports[-1]["business_alerts"] = db.execute("SELECT COALESCE(SUM(alert_created),0) FROM p0_association").fetchone()[0]

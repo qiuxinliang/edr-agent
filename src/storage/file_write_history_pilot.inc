@@ -1,0 +1,511 @@
+/* Included by the cache owner. This side database holds only the explicitly
+ * selected lab path. It has no candidate, alert, queue or common RTQ reader. */
+#define FILE_HISTORY_TTL_NS INT64_C(14400000000000)
+#define FILE_HISTORY_POLL_NS UINT64_C(250000000)
+#define FILE_HISTORY_PATH_CAP 1024u
+#define FILE_HISTORY_MAX_BYTES 8192u
+#define FILE_HISTORY_MAX_ROWS 50u
+#define FILE_HISTORY_APP_ID 1162105416  /* EDRH */
+#define FILE_HISTORY_MAX_DB_BYTES UINT64_C(1048576)
+#define FILE_HISTORY_PHYSICAL_RESERVE (3u * FILE_HISTORY_MAX_DB_BYTES)
+#define FILE_HISTORY_SUFFIX ".file-write-history-pilot"
+
+typedef struct {
+  char tenant_id[64], endpoint_id[48], source_id[EDR_BR_ID_LEN];
+  char path[FILE_HISTORY_PATH_CAP];
+  const char *quality;
+  uint32_t pid;
+  uint64_t start_key, birth;
+  int64_t event_ns;
+} PilotFileWrite;
+
+static struct {
+  sqlite3 *db;
+  char root[FILE_HISTORY_PATH_CAP];
+  char primary_path[sizeof(s_status.path)];
+  char path[sizeof(s_status.path) + sizeof(FILE_HISTORY_SUFFIX)];
+  uint64_t primary_limit;
+  PilotFileWrite pending[16];
+  size_t count;
+  uint64_t next_poll_ns;
+  uint64_t next_prune_ns;
+  uint64_t refused;
+  const char *diagnostic;
+} s_file_history;
+
+static atomic_int s_file_history_enabled;
+#ifdef _WIN32
+static SRWLOCK s_file_history_lock = SRWLOCK_INIT;
+static int file_history_try_lock(void) { return TryAcquireSRWLockExclusive(&s_file_history_lock) != 0; }
+static void file_history_lock(void) { AcquireSRWLockExclusive(&s_file_history_lock); }
+static void file_history_unlock(void) { ReleaseSRWLockExclusive(&s_file_history_lock); }
+#else
+static pthread_mutex_t s_file_history_lock = PTHREAD_MUTEX_INITIALIZER;
+static int file_history_try_lock(void) { return pthread_mutex_trylock(&s_file_history_lock) == 0; }
+static void file_history_lock(void) { (void)pthread_mutex_lock(&s_file_history_lock); }
+static void file_history_unlock(void) { (void)pthread_mutex_unlock(&s_file_history_lock); }
+#endif
+
+static int file_history_text(const char *s, size_t cap) {
+  const char *end = s ? memchr(s, 0, cap) : NULL;
+  return end && end != s && edr_utf8_text_valid(s, (size_t)(end - s));
+}
+
+static int file_history_separator(char c) { return c == '\\' || c == '/'; }
+
+static int file_history_same_char(unsigned char a, unsigned char b) {
+  if (file_history_separator((char)a) && file_history_separator((char)b)) return 1;
+  if (a >= 'A' && a <= 'Z') a = (unsigned char)(a + ('a' - 'A'));
+  if (b >= 'A' && b <= 'Z') b = (unsigned char)(b + ('a' - 'A'));
+  return a == b;
+}
+
+static int file_history_has_dot_segment(const char *path) {
+  for (const char *p = path; *p; ++p) {
+    if (file_history_separator(*p) && p[1] == '.') {
+      const char *end = p + (p[2] == '.' ? 3 : 2);
+      if (!*end || file_history_separator(*end)) return 1;
+    }
+  }
+  return 0;
+}
+
+static int file_history_in_scope(const char *path, const char *root) {
+  size_t n = strlen(root);
+  for (size_t i = 0; i < n; ++i) {
+    if (!path[i] || !file_history_same_char((unsigned char)path[i], (unsigned char)root[i])) return 0;
+  }
+  return file_history_separator(path[n]) && path[n + 1] && !file_history_has_dot_segment(path);
+}
+
+static void file_history_refused(const char *reason, size_t count) {
+  uint64_t old = s_file_history.refused;
+  s_file_history.refused = edr_storage_add_bytes(old, count);
+  /* Emit in the idle poll or at controlled shutdown. */
+  if (!old || ((old ^ s_file_history.refused) > old)) s_file_history.diagnostic = reason;
+}
+
+static void file_history_report(void) {
+  if (s_file_history.diagnostic) {
+    fprintf(stderr, "[file-write-history-pilot] %s, refused=%llu\n", s_file_history.diagnostic,
+            (unsigned long long)s_file_history.refused);
+    s_file_history.diagnostic = NULL;
+  }
+}
+
+static int file_history_headroom(void) {
+  char companion[sizeof(s_file_history.primary_path) + 5u];
+  snprintf(companion, sizeof(companion), "%s-wal", s_file_history.primary_path);
+  uint64_t used = edr_storage_add_bytes(path_size_bytes(s_file_history.primary_path), path_size_bytes(companion));
+  snprintf(companion, sizeof(companion), "%s-shm", s_file_history.primary_path);
+  used = edr_storage_add_bytes(used, path_size_bytes(companion));
+  uint64_t limit = s_file_history.primary_limit;
+  return !evidence_cache_pressure_active() && limit >= FILE_HISTORY_PHYSICAL_RESERVE &&
+         used <= limit - FILE_HISTORY_PHYSICAL_RESERVE &&
+         edr_storage_physical_admit(s_file_history.path, FILE_HISTORY_PHYSICAL_RESERVE, 0, NULL) == 0;
+}
+
+static void file_write_history_pilot_open(void) {
+  const char *root = getenv("EDR_FILE_WRITE_HISTORY_PILOT_ROOT");
+  if (!root || !*root) return;
+  size_t len = strlen(root);
+  if (len < 4u || len >= sizeof(s_file_history.root) ||
+      !((root[0] >= 'A' && root[0] <= 'Z') || (root[0] >= 'a' && root[0] <= 'z')) ||
+      root[1] != ':' || !file_history_separator(root[2]) ||
+      !manifest_utf8_valid(root) || file_history_has_dot_segment(root)) {
+    fprintf(stderr, "[file-write-history-pilot] expected an absolute lab directory below a drive root\n");
+    return;
+  }
+  while (len > 3u && file_history_separator(root[len - 1u])) --len;
+  if (len == 3u || !s_status.path[0]) return;
+  file_history_lock();
+  memcpy(s_file_history.root, root, len);
+  s_file_history.root[len] = '\0';
+  copy_s(s_file_history.primary_path, sizeof(s_file_history.primary_path), s_status.path);
+  s_file_history.primary_limit = sqlite_capacity_live_target();
+  snprintf(s_file_history.path, sizeof(s_file_history.path), "%s%s", s_status.path, FILE_HISTORY_SUFFIX);
+  atomic_store(&s_file_history_enabled, 1);
+  file_history_unlock();
+}
+
+static void file_history_capture_locked(const EdrBehaviorRecord *r, int pressure) {
+  if (!s_file_history.path[0] || !file_history_text(r->file_path, sizeof(r->file_path)) ||
+      !file_history_in_scope(r->file_path, s_file_history.root)) return;
+  EdrWindowsEventPolicy policy;
+  edr_windows_event_policy_evaluate(r, &policy);
+  if (policy.noisy) return;
+  uint64_t birth_ns;
+  if (!r->file_actor_generation_validated || !r->pid || !r->process_start_key ||
+      !generation_birth_unix_ns(r->process_creation_filetime_100ns, &birth_ns) ||
+      r->event_time_ns <= 0 || (uint64_t)r->event_time_ns < birth_ns ||
+      r->collector_evidence_gate[0] || !file_history_text(r->event_id, sizeof(r->event_id)) ||
+      !file_history_text(r->tenant_id, sizeof(r->tenant_id)) ||
+      !file_history_text(r->endpoint_id, sizeof(r->endpoint_id))) {
+    file_history_refused("source identity unavailable", 1u);
+    return;
+  }
+  if (pressure || s_file_history.count == sizeof(s_file_history.pending) / sizeof(s_file_history.pending[0])) {
+    file_history_refused(pressure ? "cache pressure" : "pending buffer full", 1u);
+    return;
+  }
+  PilotFileWrite *row = &s_file_history.pending[s_file_history.count++];
+  size_t path_len = strlen(r->file_path);
+  const char *quality = !strcmp(r->source_completeness, "COMPLETE") && !r->source_truncated_fields[0] ?
+      "observed" : "unconfirmed";
+  if (edr_behavior_source_field_truncated(r, "source.file_path") ||
+      edr_behavior_source_field_truncated(r, "file_path")) quality = "truncated";
+  if (path_len >= sizeof(row->path)) {
+    path_len = sizeof(row->path) - 1u;
+    while (((unsigned char)r->file_path[path_len] & 0xc0u) == 0x80u) --path_len;
+    quality = "truncated";
+  }
+  memcpy(row->path, r->file_path, path_len);
+  row->path[path_len] = '\0';
+  row->quality = quality;
+  copy_s(row->source_id, sizeof(row->source_id), r->event_id);
+  copy_s(row->tenant_id, sizeof(row->tenant_id), r->tenant_id);
+  copy_s(row->endpoint_id, sizeof(row->endpoint_id), r->endpoint_id);
+  row->pid = r->pid;
+  row->start_key = r->process_start_key;
+  row->birth = r->process_creation_filetime_100ns;
+  row->event_ns = r->event_time_ns;
+}
+
+static void file_write_history_pilot_capture(const EdrBehaviorRecord *r, int pressure) {
+  /* A P0/ingestion caller holding the main cache lock never waits for disk. */
+  if (r->type != EDR_EVENT_FILE_WRITE || !atomic_load(&s_file_history_enabled) || !file_history_try_lock()) return;
+  file_history_capture_locked(r, pressure);
+  file_history_unlock();
+}
+
+static int file_history_sql_int(sqlite3 *db, const char *sql, sqlite3_int64 *out) {
+  sqlite3_stmt *stmt = NULL;
+  int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+  if (rc == SQLITE_OK) {
+    rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW && sqlite3_column_type(stmt, 0) == SQLITE_INTEGER) {
+      *out = sqlite3_column_int64(stmt, 0);
+      rc = SQLITE_OK;
+    } else if (rc == SQLITE_ROW || rc == SQLITE_DONE) {
+      rc = SQLITE_CORRUPT;
+    }
+  }
+  sqlite3_finalize(stmt);
+  return rc;
+}
+
+static int file_history_open_flags(int flags) {
+#ifdef SQLITE_OPEN_NOFOLLOW
+  return flags | SQLITE_OPEN_NOFOLLOW;
+#else
+  return flags;
+#endif
+}
+
+static int file_history_open_writer(void) {
+  static const char create[] =
+      "BEGIN IMMEDIATE;"
+      "PRAGMA application_id=1162105416;"
+      "CREATE TABLE file_write_history("
+      "tenant_id TEXT NOT NULL,endpoint_id TEXT NOT NULL,source_event_id TEXT NOT NULL,"
+      "pid INTEGER NOT NULL,process_start_key TEXT NOT NULL,process_birth TEXT NOT NULL,"
+      "event_time_ns INTEGER NOT NULL,file_path TEXT NOT NULL,file_path_quality TEXT NOT NULL,"
+      "PRIMARY KEY(tenant_id,endpoint_id,source_event_id));"
+      "CREATE INDEX file_write_history_scope ON file_write_history("
+      "tenant_id,endpoint_id,pid,process_start_key,process_birth,event_time_ns,source_event_id);"
+      "CREATE INDEX file_write_history_age ON file_write_history(event_time_ns);"
+      "COMMIT;";
+  sqlite3 *db = NULL;
+  int rc = sqlite3_open_v2(s_file_history.path, &db,
+      file_history_open_flags(SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE), NULL);
+  sqlite3_int64 app_id = 0, schema_rows = 0, page_size = 0, pages = 0;
+  if (rc == SQLITE_OK) rc = file_history_sql_int(db, "PRAGMA application_id", &app_id);
+  if (rc == SQLITE_OK && app_id == 0) {
+    rc = file_history_sql_int(db, "SELECT count(*) FROM sqlite_master", &schema_rows);
+    if (rc == SQLITE_OK && schema_rows != 0) rc = SQLITE_NOTADB;
+    if (rc == SQLITE_OK) rc = sqlite3_exec(db, "PRAGMA page_size=4096", NULL, NULL, NULL);
+  } else if (rc == SQLITE_OK && app_id != FILE_HISTORY_APP_ID) {
+    rc = SQLITE_NOTADB;
+  }
+  sqlite3_stmt *journal = NULL;
+  if (rc == SQLITE_OK) rc = sqlite3_prepare_v2(db, "PRAGMA journal_mode", -1, &journal, NULL);
+  if (rc == SQLITE_OK) {
+    rc = sqlite3_step(journal);
+    const char *mode = rc == SQLITE_ROW ? (const char *)sqlite3_column_text(journal, 0) : NULL;
+    if (rc == SQLITE_ROW) rc = mode && !strcmp(mode, "delete") ? SQLITE_OK : SQLITE_FORMAT;
+  }
+  sqlite3_finalize(journal);
+  if (rc == SQLITE_OK) rc = file_history_sql_int(db, "PRAGMA page_size", &page_size);
+  if (rc == SQLITE_OK) rc = file_history_sql_int(db, "PRAGMA max_page_count=256", &pages);
+  if (rc == SQLITE_OK && (page_size != 4096 || pages != 256)) rc = SQLITE_FULL;
+  if (rc == SQLITE_OK && app_id == 0) rc = sqlite3_exec(db, create, NULL, NULL, NULL);
+  if (rc != SQLITE_OK) {
+    sqlite3_close(db);
+    return rc;
+  }
+  s_file_history.db = db;
+  return SQLITE_OK;
+}
+
+static int file_history_bind_scope(sqlite3_stmt *stmt, const char *tenant, const char *endpoint,
+                                   uint32_t pid, uint64_t key, uint64_t birth) {
+  char start_text[21], birth_text[21];
+  snprintf(start_text, sizeof(start_text), "%llu", (unsigned long long)key);
+  snprintf(birth_text, sizeof(birth_text), "%llu", (unsigned long long)birth);
+  return sqlite3_bind_text(stmt, 1, tenant, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+         sqlite3_bind_text(stmt, 2, endpoint, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+         sqlite3_bind_int64(stmt, 3, pid) == SQLITE_OK &&
+         sqlite3_bind_text(stmt, 4, start_text, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+         sqlite3_bind_text(stmt, 5, birth_text, -1, SQLITE_TRANSIENT) == SQLITE_OK;
+}
+
+static int file_history_bind_record(sqlite3_stmt *stmt, const PilotFileWrite *r) {
+  return file_history_bind_scope(stmt, r->tenant_id, r->endpoint_id, r->pid, r->start_key, r->birth) &&
+         sqlite3_bind_text(stmt, 6, r->source_id, -1, SQLITE_STATIC) == SQLITE_OK &&
+         sqlite3_bind_int64(stmt, 7, r->event_ns) == SQLITE_OK &&
+         sqlite3_bind_text(stmt, 8, r->path, -1, SQLITE_STATIC) == SQLITE_OK &&
+         sqlite3_bind_text(stmt, 9, r->quality, -1, SQLITE_STATIC) == SQLITE_OK;
+}
+
+static int file_history_flush(int64_t cutoff, int prune) {
+  sqlite3_stmt *insert = NULL, *same = NULL, *expire = NULL;
+  sqlite3 *db = s_file_history.db;
+  int rc = sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL);
+  if (rc != SQLITE_OK) return rc;
+  if (prune) {
+    rc = sqlite3_prepare_v2(db, "DELETE FROM file_write_history WHERE rowid IN ("
+        "SELECT rowid FROM file_write_history WHERE event_time_ns<?1 ORDER BY event_time_ns LIMIT 32)",
+        -1, &expire, NULL);
+    if (rc == SQLITE_OK) rc = sqlite3_bind_int64(expire, 1, cutoff);
+    if (rc == SQLITE_OK) {
+      rc = sqlite3_step(expire);
+      if (rc == SQLITE_DONE) rc = SQLITE_OK;
+    }
+  }
+  if (rc == SQLITE_OK && s_file_history.count) rc = sqlite3_prepare_v2(db,
+      "INSERT INTO file_write_history(tenant_id,endpoint_id,pid,process_start_key,process_birth,"
+      "source_event_id,event_time_ns,file_path,file_path_quality) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) "
+      "ON CONFLICT(tenant_id,endpoint_id,source_event_id) DO NOTHING", -1, &insert, NULL);
+  for (size_t i = 0; rc == SQLITE_OK && i < s_file_history.count; ++i) {
+    const PilotFileWrite *row = &s_file_history.pending[i];
+    if (row->event_ns < cutoff) {
+      file_history_refused("source outside retention", 1u);
+      continue;
+    }
+    rc = file_history_bind_record(insert, row) ? sqlite3_step(insert) : SQLITE_ERROR;
+    if (rc != SQLITE_DONE) break;
+    rc = sqlite3_reset(insert);
+    if (rc != SQLITE_OK || sqlite3_changes(db)) continue;
+    if (!same) rc = sqlite3_prepare_v2(db,
+        "SELECT pid=?3 AND process_start_key=?4 AND process_birth=?5 AND event_time_ns=?7 "
+        "AND file_path=?8 AND file_path_quality=?9 FROM file_write_history "
+        "WHERE tenant_id=?1 AND endpoint_id=?2 AND source_event_id=?6", -1, &same, NULL);
+    if (rc != SQLITE_OK) break;
+    rc = file_history_bind_record(same, row) ? sqlite3_step(same) : SQLITE_ERROR;
+    if (rc != SQLITE_ROW) break;
+    if (!sqlite3_column_int(same, 0)) file_history_refused("conflicting source identity", 1u);
+    rc = sqlite3_reset(same);
+  }
+  sqlite3_finalize(expire);
+  sqlite3_finalize(insert);
+  sqlite3_finalize(same);
+  if (rc == SQLITE_OK) rc = sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
+  if (rc != SQLITE_OK) (void)sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+  return rc;
+}
+
+static void file_history_poll_locked(uint64_t now) {
+  if (!s_file_history.path[0] || now < s_file_history.next_poll_ns) return;
+  int prune = now >= s_file_history.next_prune_ns;
+  if (!s_file_history.count && prune && !s_file_history.db) {
+    s_file_history.next_prune_ns = now + UINT64_C(60000000000);
+    uint64_t bytes = path_size_bytes(s_file_history.path);
+    if (bytes == 0u || bytes == UINT64_MAX) return;
+  }
+  if (!s_file_history.count && !prune) return;
+  s_file_history.next_poll_ns = now + FILE_HISTORY_POLL_NS;
+  if (!file_history_headroom()) {
+    if (s_file_history.count) file_history_refused("disk or cache headroom unavailable", s_file_history.count);
+  } else {
+    int rc = s_file_history.db ? SQLITE_OK : file_history_open_writer();
+    if (rc == SQLITE_OK) {
+      int64_t wall = now_unix_ns();
+      rc = file_history_flush(wall > FILE_HISTORY_TTL_NS ? wall - FILE_HISTORY_TTL_NS : 0,
+          prune || s_file_history.next_prune_ns == 0);
+    }
+    if (rc != SQLITE_OK) {
+      if (s_file_history.count) file_history_refused(sqlite3_errstr(rc), s_file_history.count);
+      else fprintf(stderr, "[file-write-history-pilot] expiry failed: %s\n", sqlite3_errstr(rc));
+      if (s_file_history.db && !sqlite3_get_autocommit(s_file_history.db)) {
+        sqlite3_close(s_file_history.db);
+        s_file_history.db = NULL;
+      }
+    }
+  }
+  if (prune || s_file_history.next_prune_ns == 0)
+    s_file_history.next_prune_ns = now + UINT64_C(60000000000);
+  s_file_history.count = 0;
+}
+
+void edr_local_evidence_cache_poll_file_write_history_pilot(void) {
+  if (!atomic_load(&s_file_history_enabled) || !file_history_try_lock()) return;
+  file_history_poll_locked(edr_monotonic_ns());
+  file_history_report();
+  file_history_unlock();
+}
+
+static void file_write_history_pilot_close(void) {
+  if (!atomic_exchange(&s_file_history_enabled, 0)) return;
+  /* Only cache lifecycle calls wait on this lock. A running maintenance
+   * turn never acquires the original cache mutex. */
+  file_history_lock();
+  if (s_file_history.count) {
+    s_file_history.next_poll_ns = 0;
+    file_history_poll_locked(edr_monotonic_ns());
+  }
+  file_history_report();
+  if (s_file_history.db) sqlite3_close(s_file_history.db);
+  memset(&s_file_history, 0, sizeof(s_file_history));
+  file_history_unlock();
+}
+
+static int file_history_add_decimal(cJSON *object, const char *name, uint64_t value) {
+  char text[21];
+  snprintf(text, sizeof(text), "%llu", (unsigned long long)value);
+  return cJSON_AddStringToObject(object, name, text) != NULL;
+}
+
+static int file_history_show_scope(cJSON *scope, const EdrFileWriteHistoryQuery *q) {
+  return cJSON_AddStringToObject(scope, "tenant_id", q->tenant_id) &&
+         cJSON_AddStringToObject(scope, "endpoint_id", q->endpoint_id) &&
+         cJSON_AddNumberToObject(scope, "pid", q->pid) &&
+         file_history_add_decimal(scope, "process_start_key", q->process_start_key) &&
+         file_history_add_decimal(scope, "process_creation_filetime_100ns", q->process_creation_filetime_100ns) &&
+         file_history_add_decimal(scope, "from_ns", (uint64_t)q->from_ns) &&
+         file_history_add_decimal(scope, "until_ns", (uint64_t)q->until_ns) &&
+         cJSON_AddNumberToObject(scope, "limit", q->limit) &&
+         cJSON_AddNumberToObject(scope, "max_bytes", q->max_bytes);
+}
+
+static const char *file_history_sql_text(sqlite3_stmt *stmt, int column, size_t cap) {
+  if (sqlite3_column_type(stmt, column) != SQLITE_TEXT) return NULL;
+  const char *s = (const char *)sqlite3_column_text(stmt, column);
+  int len = sqlite3_column_bytes(stmt, column);
+  return len > 0 && (size_t)len < cap && edr_utf8_text_valid(s, (size_t)len) ? s : NULL;
+}
+
+static int file_history_query_error(int rc) {
+  return rc == SQLITE_BUSY || rc == SQLITE_LOCKED ? EDR_PARENT_CONTEXT_ERROR_BUSY :
+                                                   EDR_PARENT_CONTEXT_ERROR_STORAGE;
+}
+
+int edr_local_evidence_cache_query_file_write_history_json(
+    const EdrFileWriteHistoryQuery *q, char *out, size_t cap) {
+  if (!out || !cap) return EDR_PARENT_CONTEXT_ERROR_INVALID;
+  out[0] = '\0';
+  uint64_t birth_ns;
+  if (!q || !file_history_text(q->tenant_id, sizeof(q->tenant_id)) ||
+      !file_history_text(q->endpoint_id, sizeof(q->endpoint_id)) || !q->pid || !q->process_start_key ||
+      !generation_birth_unix_ns(q->process_creation_filetime_100ns, &birth_ns) || q->from_ns <= 0 ||
+      q->until_ns < q->from_ns || q->until_ns - q->from_ns > FILE_HISTORY_TTL_NS ||
+      !q->limit || q->limit > FILE_HISTORY_MAX_ROWS || q->max_bytes < 512u ||
+      q->max_bytes > FILE_HISTORY_MAX_BYTES || cap <= q->max_bytes || q->expires_unix_ms <= 0)
+    return EDR_PARENT_CONTEXT_ERROR_INVALID;
+  int64_t wall = now_unix_ns();
+  if (wall / INT64_C(1000000) >= q->expires_unix_ms) return EDR_PARENT_CONTEXT_ERROR_EXPIRED;
+  char db_path[sizeof(s_file_history.path)], lab_root[sizeof(s_file_history.root)];
+  if (!atomic_load(&s_file_history_enabled)) return EDR_PARENT_CONTEXT_ERROR_STORAGE;
+  if (!file_history_try_lock()) return EDR_PARENT_CONTEXT_ERROR_BUSY;
+  copy_s(db_path, sizeof(db_path), s_file_history.path);
+  copy_s(lab_root, sizeof(lab_root), s_file_history.root);
+  file_history_unlock();
+  if (!db_path[0]) return EDR_PARENT_CONTEXT_ERROR_STORAGE;
+
+  sqlite3 *db = NULL;
+  sqlite3_stmt *stmt = NULL;
+  cJSON *root = NULL;
+  int rc = sqlite3_open_v2(db_path, &db, file_history_open_flags(SQLITE_OPEN_READONLY), NULL);
+  sqlite3_int64 app_id = 0;
+  if (rc == SQLITE_OK) rc = file_history_sql_int(db, "PRAGMA application_id", &app_id);
+  int result = file_history_query_error(rc);
+  if (rc != SQLITE_OK) goto done;
+  if (app_id != FILE_HISTORY_APP_ID) {
+    result = EDR_PARENT_CONTEXT_ERROR_INTEGRITY;
+    goto done;
+  }
+  rc = sqlite3_prepare_v2(db, "SELECT source_event_id,event_time_ns,file_path,file_path_quality "
+      "FROM file_write_history INDEXED BY file_write_history_scope "
+      "WHERE tenant_id=?1 AND endpoint_id=?2 AND pid=?3 AND process_start_key=?4 "
+      "AND process_birth=?5 AND event_time_ns>=?6 AND event_time_ns<=?7 "
+      "ORDER BY event_time_ns,source_event_id LIMIT ?8", -1, &stmt, NULL);
+  int64_t cutoff = wall > FILE_HISTORY_TTL_NS ? wall - FILE_HISTORY_TTL_NS : 0;
+  if (rc != SQLITE_OK) {
+    result = file_history_query_error(rc);
+    goto done;
+  }
+  if (!file_history_bind_scope(stmt, q->tenant_id, q->endpoint_id, q->pid, q->process_start_key,
+          q->process_creation_filetime_100ns) ||
+      sqlite3_bind_int64(stmt, 6, q->from_ns > cutoff ? q->from_ns : cutoff) != SQLITE_OK ||
+      sqlite3_bind_int64(stmt, 7, q->until_ns) != SQLITE_OK ||
+      sqlite3_bind_int64(stmt, 8, q->limit + 1u) != SQLITE_OK) goto done;
+  root = cJSON_CreateObject();
+  if (!root || !cJSON_AddStringToObject(root, "schema", "edr.file-write-history.v1")) goto done;
+  cJSON *scope = cJSON_AddObjectToObject(root, "scope");
+  cJSON *coverage = cJSON_AddStringToObject(root, "coverage_status", "unknown");
+  cJSON *truncated = cJSON_AddFalseToObject(root, "output_truncated");
+  cJSON *rows = cJSON_AddArrayToObject(root, "rows");
+  if (!scope || !coverage || !truncated || !rows || !cJSON_AddFalseToObject(root, "absence_is_evidence") ||
+      !file_history_show_scope(scope, q)) goto done;
+  char wire[FILE_HISTORY_MAX_BYTES + 6u];
+  unsigned count = 0;
+  while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+    if (count == q->limit) break;
+    int64_t event_ns = sqlite3_column_int64(stmt, 1);
+    const char *id = file_history_sql_text(stmt, 0, EDR_BR_ID_LEN);
+    const char *path = file_history_sql_text(stmt, 2, FILE_HISTORY_PATH_CAP);
+    const char *quality = file_history_sql_text(stmt, 3, 16u);
+    if (!id || !path || !quality || !file_history_in_scope(path, lab_root) ||
+        (strcmp(quality, "observed") && strcmp(quality, "unconfirmed") && strcmp(quality, "truncated")) ||
+        sqlite3_column_type(stmt, 1) != SQLITE_INTEGER || event_ns < q->from_ns ||
+        event_ns > q->until_ns || (uint64_t)event_ns < birth_ns) {
+      result = EDR_PARENT_CONTEXT_ERROR_INTEGRITY;
+      goto done;
+    }
+    cJSON *row = cJSON_CreateObject();
+    if (!row) goto done;
+    if (!cJSON_AddStringToObject(row, "source_event_id", id) ||
+        !file_history_add_decimal(row, "event_time_ns", (uint64_t)event_ns) ||
+        !cJSON_AddStringToObject(row, "file_path", path) ||
+        !cJSON_AddStringToObject(row, "file_path_quality", quality) || !cJSON_AddItemToArray(rows, row)) {
+      cJSON_Delete(row);
+      goto done;
+    }
+    if (!cJSON_PrintPreallocated(root, wire, (int)q->max_bytes + 6, 0) || strlen(wire) > q->max_bytes) {
+      cJSON_DeleteItemFromArray(rows, (int)count);
+      break;
+    }
+    ++count;
+  }
+  if (rc == SQLITE_ROW) {
+    cJSON_SetBoolValue(truncated, 1);
+    if (!cJSON_SetValuestring(coverage, "partial")) goto done;
+  } else if (rc != SQLITE_DONE) {
+    result = file_history_query_error(rc);
+    goto done;
+  }
+  if (!cJSON_PrintPreallocated(root, wire, (int)q->max_bytes + 6, 0) || strlen(wire) > q->max_bytes) {
+    result = EDR_PARENT_CONTEXT_ERROR_BUDGET;
+    goto done;
+  }
+  if (now_unix_ns() / INT64_C(1000000) >= q->expires_unix_ms) {
+    result = EDR_PARENT_CONTEXT_ERROR_EXPIRED;
+    goto done;
+  }
+  memcpy(out, wire, strlen(wire) + 1u);
+  result = 0;
+done:
+  cJSON_Delete(root);
+  sqlite3_finalize(stmt);
+  sqlite3_close(db);
+  return result;
+}

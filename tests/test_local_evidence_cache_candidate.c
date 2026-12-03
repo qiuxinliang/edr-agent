@@ -16092,6 +16092,10 @@ static void test_window_entry_order_and_recovery(int enforce) {
 #include "alert_window_pre_page_cases.h"
 #include "owner_manifest_frame_cases.h"
 
+#if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
+#include "file_write_history_pilot_cases.h"
+#endif
+
 #if defined(EDR_HAVE_SQLITE)
 #include "dense_owner_range_witness.h"
 #endif
@@ -16270,6 +16274,12 @@ static void test_cache_page_size_contract(int emulate_default) {
 #endif
 
 int main(int argc, char **argv) {
+#if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
+  if (argc == 2 && !strcmp(argv[1], "--file-write-history-pilot")) {
+    test_file_write_history_pilot();
+    return 0;
+  }
+#endif
 #if defined(EDR_HAVE_SQLITE)
   if (argc == 2 && strcmp(argv[1], "--startup-page-size-contract") == 0) {
     test_cache_page_size_contract(1); return 0;

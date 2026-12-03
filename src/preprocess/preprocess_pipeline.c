@@ -1892,6 +1892,9 @@ static void *preprocess_main(void *arg) {
     poll_p0_source_only_durable_retry();
     atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_CACHE, memory_order_relaxed);
     edr_local_evidence_cache_poll_maintenance();
+#if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
+    if (!atomic_load(&s_stop_preprocess)) edr_local_evidence_cache_poll_file_write_history_pilot();
+#endif
     atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_CORRELATION, memory_order_relaxed);
     edr_correlation_poll_maintenance(0); /* 空闲期兜底排空注入 + 定期清扫 */
     atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_SUMMARY, memory_order_relaxed);
