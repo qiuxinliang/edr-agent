@@ -76,7 +76,7 @@ int main(void) {
       contains(source, "curl_easy_getinfo(curl, CURLINFO_HTTP_VERSION, &version)") &&
       !contains(source, "#ifdef CURLINFO_HTTP_VERSION") &&
       !contains(source, "#ifdef CURL_HTTP_VERSION_2_0") &&
-      contains(source, "(!job->stream_ctx || !job->stream_ctx->failed) && job->h2") &&
+      contains(source, "job->response_code < 300 && job->h2") &&
       contains(source, "code >= 200 && code < 300 && h2") &&
       contains(source, "code < 300 && !ctx.failed && h2") &&
       !contains(source, "(h2 || !control_http2_required())") &&

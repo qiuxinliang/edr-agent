@@ -228,11 +228,15 @@ int main(void) {
   const char *source = getenv("EDR_P0_IR_PATH"); pthread_t workers[WORKERS];
   int staged_fd = -1, dst_fd = -1, bad_fd = -1;
   const char *failed_stage = "initialization";
+  char future_schema[1024];
+  snprintf(future_schema, sizeof(future_schema),
+           "{\"kind\":\"edr_p0_rule_bundle_ir_v1\",\"ir_schema_version\":%u,\"rules_bundle_version\":\"wrong-schema\",\"rule_count\":1,\"sensor_interest_manifest_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sensor_interest_manifest_hash_mode\":\"raw-json-v1-p0-artifact-sha256-zeroed\",\"rules\":[{\"effect\":\"security_alert\",\"id\":\"schema\",\"event_type\":\"process_create\",\"condition\":{\"process_name_in\":[\"tool.exe\"]}}]}",
+           EDR_P0_RULE_IR_SCHEMA_VERSION + 1u);
   const char *cases[] = { "EDR1wrong-key-material", "EDR1",
     "{\"rules\":[{\"effect\":\"security_alert\",\"id\":\"sem\",\"event_type\":\"process_create\",\"condition\":{}}]}",
     "{\"rules\":[{\"effect\":\"security_alert\",\"id\":\"pcre\",\"event_type\":\"process_create\",\"condition\":{\"command_regex_any\":[\"[\"]}}]}",
     "{\"rules\":[{\"effect\":\"security_alert\",\"id\":\"net-unsupported\",\"event_type\":\"network_connect\",\"condition\":{\"remote_port_in\":[1080],\"command_regex_any\":[\"(?i)x\"]}}]}",
-    "{\"kind\":\"edr_p0_rule_bundle_ir_v1\",\"ir_schema_version\":10,\"rules_bundle_version\":\"wrong-schema\",\"rule_count\":1,\"sensor_interest_manifest_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sensor_interest_manifest_hash_mode\":\"raw-json-v1-p0-artifact-sha256-zeroed\",\"rules\":[{\"effect\":\"security_alert\",\"id\":\"schema\",\"event_type\":\"process_create\",\"condition\":{\"process_name_in\":[\"tool.exe\"]}}]}",
+    future_schema,
     "{\"kind\":\"wrong_ir_kind\",\"ir_schema_version\":3,\"rules_bundle_version\":\"wrong-kind\",\"rule_count\":1,\"sensor_interest_manifest_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sensor_interest_manifest_hash_mode\":\"raw-json-v1-p0-artifact-sha256-zeroed\",\"rules\":[{\"effect\":\"security_alert\",\"id\":\"kind\",\"event_type\":\"process_create\",\"condition\":{\"process_name_in\":[\"tool.exe\"]}}]}" };
   if (!source || !source[0] || snprintf(source_path, sizeof(source_path), "%s", source) >= (int)sizeof(source_path)) {
     fprintf(stderr, "snapshot test missing EDR_P0_IR_PATH\n"); return 1;

@@ -175,6 +175,23 @@ int main(void) {
   memset(original.cmdline,'x',sizeof(original.cmdline));
   assert(!edr_p0_deferred_snapshot_encode(&original,&binding,"R-TEST",&json,&length));
   assert(json==NULL && length==0u);
+  EdrBehaviorRecord capped = {0};
+  strcpy(capped.event_id, "bounded-depth"); strcpy(capped.endpoint_id, "ep"); strcpy(capped.tenant_id, "tenant");
+  capped.type = EDR_EVENT_PROCESS_CREATE; capped.pid = 91; capped.ppid = 90;
+  capped.parent_pid_state = EDR_PARENT_PID_KNOWN;
+  capped.process_start_key = 13; capped.parent_process_start_key = 7;
+  capped.process_creation_filetime_100ns = 34; capped.parent_process_creation_filetime_100ns = 25;
+  strcpy(capped.parent_resolution_source, "live_parent_generation"); strcpy(capped.syscall_sensor, "ebpf");
+  strcpy(capped.process_generation_source, "linux_task_start_boottime");
+  strcpy(capped.source_truncated_fields, EDR_LINUX_DEPTH_LIMIT_MARKER);
+  capped.process_chain_depth_lower_bound = 128; capped.process_chain_depth_observed = 1;
+  edr_behavior_bind_parent_context(&capped);
+  assert(edr_p0_deferred_snapshot_encode(&capped, &binding, "R-ANOM-001", &json, &length));
+  assert(edr_p0_deferred_snapshot_decode(json, length, &restored, &decoded, rule, sizeof(rule)));
+  assert(restored.process_chain_depth_lower_bound == 128 && !restored.process_chain_depth);
+  cJSON_free(json);
+  capped.process_chain_depth_lower_bound = 0;
+  assert(!edr_p0_deferred_snapshot_encode(&capped, &binding, "R-ANOM-001", &json, &length));
   puts("p0 deferred snapshot: all fields/lossless generations/invalid input OK");
   return 0;
 }

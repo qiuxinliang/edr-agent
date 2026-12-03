@@ -25,6 +25,10 @@ struct EdrPmfeScanResult;
 void edr_command_bind_config(const struct EdrConfig *cfg);
 void edr_command_set_active_type(const char *command_type);
 
+#ifdef __linux__
+int edr_command_linux_containment_observation_available(void);
+#endif
+
 /**
  * WinDivert shellcode 告警分数 ≥ `auto_isolate_threshold` 时，在显式启用（`EDR_SHELLCODE_AUTO_ISOLATE=1`
  * 或 TOML `auto_isolate_execute`）且高危策略允许时，执行与 `isolate` 相同的标记 + `EDR_ISOLATE_HOOK`。

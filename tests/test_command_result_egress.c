@@ -1,4 +1,5 @@
 #include "edr/command_state.h"
+#include "edr/command_util.h"
 #include "edr/command_result_json.h"
 #include "edr/forensic_result_contract.h"
 #include "edr/egress_request_policy.h"
@@ -9,6 +10,7 @@
 #include <string.h>
 #include <time.h>
 #ifdef _WIN32
+#include "edr/collector.h"
 #include <process.h>
 #define pid _getpid
 #define env(k,v) _putenv_s(k,v)
@@ -23,6 +25,16 @@ int edr_local_evidence_cache_record_command_result(const char *id,const char *ty
   (void)id;(void)type;(void)status;(void)execution;(void)code;(void)detail;(void)artifacts;
   return 0;
 }
+#ifdef _WIN32
+/* The egress fixture exercises result projection and must never spawn a process. */
+void edr_collector_register_policy_canary_process(uint32_t process_id, const char *command) {
+  (void)process_id;
+  (void)command;
+  fputs("Unexpected process creation in command result egress fixture\n", stderr);
+  abort();
+}
+#endif
+int edr_ingest_http_configured(void) { return 1; }
 static int allowed(const char *tenant,const char *endpoint,const char *body) {
   char why[128];
   return edr_egress_request_validate_for_scope("POST","ingest/report-command-result","application/json",
@@ -77,6 +89,22 @@ static void typed_owner_case(const char *id,const char *type,const char *request
   free(record);free(body);
 }
 static void typed_owner_tests(void) {
+  const char *listener="{\"schemaVersion\":1,\"sampledAt\":\"2026-11-15T00:00:00Z\",\"listeners\":[{\"port\":38471,\"protocol\":\"tcp\",\"scope\":\"loopback\"}],\"truncated\":false}";
+  typed_owner_case("listener-ok","get_listener_summary_v1","{\"schema_version\":1,\"scope\":\"listeners_minimal\"}",listener,1);
+  typed_owner_case("listener-wrong-scope","get_listener_summary_v1","{\"schema_version\":1,\"scope\":\"all\"}",listener,0);
+  typed_owner_case("listener-no-scope","get_listener_summary_v1","{}",listener,0);
+  const char *snapshot="{\"count\":1,\"inline_count\":1,\"processes\":[{\"pid\":42,\"ppid\":1,\"name\":\"agent\",\"cmdline\":\"UNRELATED-TEXT\"}],\"artifact_path\":\"UNRELATED-TEXT\"}";
+  typed_owner_case("snapshot-ok","host_process_tree","{\"max_procs\":2}",snapshot,1);
+  typed_owner_case("snapshot-over-limit","host_process_tree","{\"max_procs\":0}",snapshot,0);
+  const char *modules="{\"pid\":42,\"count\":1,\"inline_count\":1,\"modules\":[{\"path\":\"/lib/libc.so\",\"base\":\"0x1234\",\"perms\":\"r-xp\",\"stdout\":\"UNRELATED-TEXT\"}]}";
+  typed_owner_case("modules-ok","list_modules","{\"pid\":42,\"max_modules\":2}",modules,1);
+  typed_owner_case("modules-wrong-pid","list_modules","{\"pid\":43}",modules,0);
+  typed_owner_case("connections-empty","rtr_list_connections","{\"event_type\":\"network\",\"limit\":50,\"time_window_s\":600}","{\"rows\":[],\"partial\":false}",1);
+  const char *stat_result="{\"path\":\"/tmp/proof\",\"size\":20,\"mtime\":1794706828,\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"stdout\":\"UNRELATED-TEXT\"}";
+  typed_owner_case("rtr-stat-ok","rtr_file_stat","{\"path\":\"/tmp/proof\"}",stat_result,1);
+  typed_owner_case("rtr-stat-wrong-path","rtr_file_stat","{\"path\":\"/tmp/other\"}",stat_result,0);
+  typed_owner_case("rtr-stat-no-scope","rtr_file_stat","{}",stat_result,0);
+  typed_owner_case("rtr-stat-bad-hash","rtr_file_stat","{\"path\":\"/tmp/proof\"}","{\"path\":\"/tmp/proof\",\"size\":20,\"mtime\":1,\"sha256\":\"bad\"}",0);
   const char *process="{\"schema\":\"edr.process_response.v1\",\"action\":\"kill_process\",\"pid\":42,\"process_creation_filetime_100ns\":\"133700001\",\"reason\":\"process_exit_verified\",\"enforcement_verified\":true,\"stdout\":\"UNRELATED-TEXT\"}";
   typed_owner_case("typed-kill","kill_process","{\"pid\":42,\"process_creation_filetime_100ns\":\"133700001\"}",process,1);
   typed_owner_case("typed-kill-wrong","kill_process","{\"pid\":42,\"process_creation_filetime_100ns\":\"133700002\"}",process,0);
@@ -926,7 +954,111 @@ static void upgrade_denial_projection_tests(void) {
 
 #include "alert_window_command_result_cases.h"
 
+
+static void alert_file_metadata_receipt_tests(void) {
+  const char *type = "alert_file_metadata_v1";
+  const char *id = "cmd-fixture-alert-file-metadata";
+  const char *request = "{\"schema\":\"edr.alert_file_metadata.request.v1\",\"path\":\"/tmp/verified-source\"}";
+  const char *receipt = "{\"schema\":\"edr.alert_file_metadata.result.v1\","
+      "\"observation\":\"current_path\",\"status\":\"observed\",\"reason\":\"ok\","
+      "\"observed_unix_ms\":1795500000000,\"size_bytes\":3,\"mtime_unix_ms\":1795500000000}";
+  EdrSoarCommandMeta meta = {0};
+  EdrCommandResultAuthorization *auth = &meta.result_authorization;
+  snprintf(auth->command_id, sizeof(auth->command_id), "%s", id);
+  snprintf(auth->command_type, sizeof(auth->command_type), "%s", type);
+  snprintf(auth->tenant_id, sizeof(auth->tenant_id), "tenant");
+  snprintf(auth->endpoint_id, sizeof(auth->endpoint_id), "ep");
+  const int64_t now_ms = (int64_t)time(NULL) * 1000;
+  auth->expires_unix_ms = now_ms + 60000;
+  CHECK(edr_command_result_bind_contract(auth, (const uint8_t *)request, strlen(request), now_ms) == 0);
+  char projected[1024];
+  CHECK(edr_command_result_project_detail(auth, type, 1, 0, receipt, projected, sizeof(projected)) == 0);
+  CHECK(edr_command_result_project_detail(auth, type, 1, 3, receipt, projected, sizeof(projected)) != 0);
+  char mutated[1024];
+  snprintf(mutated, sizeof(mutated), "%.*s,\"path\":\"/tmp/secret\"}", (int)strlen(receipt) - 1, receipt);
+  CHECK(edr_command_result_project_detail(auth, type, 1, 0, mutated, projected, sizeof(projected)) != 0);
+  CHECK(edr_command_state_finish_once(id, type, &meta, "ok", 1, 0, receipt, "", 1) == 0);
+  EdrCommandStateRecord *record = calloc(1, sizeof(*record));
+  CHECK(record);
+  CHECK(edr_command_state_begin(id, type, NULL, NULL, record) == EDR_COMMAND_STATE_BEGIN_DUP_FINAL);
+  int64_t finished = record->result_finished_unix_ms;
+  CHECK(finished >= now_ms);
+  CHECK(edr_command_state_mark_report_retry(record, "route unavailable", now_ms) == 0);
+  CHECK(edr_command_state_begin(id, type, NULL, NULL, record) == EDR_COMMAND_STATE_BEGIN_DUP_FINAL);
+  CHECK(record->result_finished_unix_ms == finished);
+  char *result = edr_command_result_http_json("ep", "test", id, type, record->execution_status,
+      record->exit_code, record->detail, record->result_finished_unix_ms, "", "", "");
+  CHECK(result);
+  char reason[128];
+  CHECK(!allowed("tenant", "ep", result)); /* Generic endpoint must not acknowledge this purpose. */
+  CHECK(edr_egress_request_validate_for_scope("POST", EDR_ALERT_FILE_METADATA_RESULT_SUFFIX, "application/json",
+      result, strlen(result), "tenant", "ep", reason, sizeof(reason)) == 0);
+  CHECK(edr_egress_request_validate_for_scope("POST", EDR_ALERT_FILE_METADATA_RESULT_SUFFIX, "application/json",
+      result, strlen(result), "tenant-other", "ep", reason, sizeof(reason)) != 0);
+  CHECK(edr_egress_request_validate_for_scope("POST", EDR_ALERT_FILE_METADATA_RESULT_SUFFIX, "application/json",
+      result, strlen(result), "tenant", "other-endpoint", reason, sizeof(reason)) != 0);
+  free(result);
+  CHECK(edr_command_state_mark_reported(record) == 0);
+  free(record);
+  const char *invalid = "{\"schema\":\"edr.alert_file_metadata.request.v1\",\"path\":\"/tmp/../tmp/verified-source\"}";
+  CHECK(edr_command_result_bind_contract(auth, (const uint8_t *)invalid, strlen(invalid), now_ms) != 0);
+}
+
+
+static int reportable_fixture_owner(const EdrCommandStateRecord *record) {
+  return !strncmp(record->command_id,"cmd_",4);
+}
+
+static int fair_command_result_batch(void) {
+  char path[256];
+  snprintf(path,sizeof(path),"./command-egress-fair-%ld",(long)pid());
+  CHECK(env("EDR_COMMAND_STATE_DIR",path)==0);
+  edr_egress_set_command_result_validator(edr_command_state_result_authorized);
+  for (int i=0;i<16;i++) {
+    char id[96];
+    snprintf(id,sizeof(id),"auto-asurf-fixture-%02d",i);
+    CHECK(edr_command_state_finish_once(id,"GET_ATTACK_SURFACE",NULL,"denied",2,19,
+          "attack_surface_task_required","",1)==0);
+  }
+  const char *id="cmd_fixture_fair_batch";
+  EdrSoarCommandMeta owner=task(id,"rtq_execute");
+  const char *detail="{\"results\":[{\"type\":\"process\",\"pid\":12,\"name\":\"foo\"}],"
+                     "\"total\":1,\"truncated\":false,\"errors\":[],\"error\":null}";
+  CHECK(edr_command_state_finish_once(id,"rtq_execute",&owner,"ok",1,0,detail,"",1)==0);
+  EdrCommandStateRecord *batch=calloc(17,sizeof(*batch));
+  CHECK(batch);
+  CHECK(edr_command_state_collect_pending(batch,16)==16);
+  CHECK(!strncmp(batch[15].command_id,"auto-asurf-",11));
+  CHECK(edr_command_state_collect_pending_filtered(batch,16,reportable_fixture_owner)==1);
+  CHECK(!strcmp(batch[0].command_id,id));
+  char *body=persisted_body(id,"rtq_execute");
+  CHECK(allowed("tenant","ep",body));
+  CHECK(!allowed("tenant","other-ep",body));
+  free(body);
+  CHECK(edr_command_state_collect_pending(batch,17)==17);
+  for (int i=0;i<16;i++) {
+    CHECK(batch[i].report_pending && batch[i].report_attempts==0);
+    CHECK(!batch[i].result_authorization.expires_unix_ms);
+  }
+  const EdrCommandStateRecord *deliverable = &batch[16];
+  char digest[65], ack[512];
+  CHECK(edr_sha256_hex((const uint8_t *)deliverable->detail,strlen(deliverable->detail),digest)==0);
+  CHECK(!edr_alert_window_result_acked("{\"data\":{\"accepted\":true,\"complete\":false}}",
+        id,"ep",deliverable->detail));
+  snprintf(ack,sizeof(ack),"{\"code\":\"OK\",\"data\":{\"accepted\":true,\"complete\":true,"
+      "\"command_id\":\"%s\",\"endpoint_id\":\"ep\",\"result_sha256\":\"%s\"}}",id,digest);
+  CHECK(!edr_alert_window_result_acked(ack,id,"wrong-endpoint",deliverable->detail));
+  CHECK(!edr_alert_window_result_acked(ack,id,"ep","changed"));
+  CHECK(edr_alert_window_result_acked(ack,id,"ep",deliverable->detail));
+  CHECK(edr_command_state_mark_reported(deliverable)==0);
+  CHECK(edr_command_state_collect_pending_filtered(batch,16,reportable_fixture_owner)==0);
+  CHECK(edr_command_state_collect_pending(batch,17)==16);
+  free(batch);
+  return 0;
+}
+
 int main(int argc, char **argv) {
+  if(argc==2 && !strcmp(argv[1],"--fair-result-batch"))return fair_command_result_batch();
   if(argc==2 && !strcmp(argv[1],"--alert-window"))return alert_window_command_results();
   if(argc==4 && !strcmp(argv[1],"--project-recall"))return export_recall_projection(argv[2],argv[3]);
   CHECK(argc==1);
@@ -938,6 +1070,7 @@ int main(int argc, char **argv) {
   char *body=wire("cmd-query","rtq_execute",detail,"");
   CHECK(!allowed("tenant","ep",body));
   edr_egress_set_command_result_validator(edr_command_state_result_authorized);
+  alert_file_metadata_receipt_tests();
   CHECK(!allowed("tenant","ep",body)); /* A plausible ID is not authority. */
   CHECK(edr_command_state_finish("cmd-legacy","rtq_execute",NULL,"ok",1,0,detail,"",0)==0);
   CHECK(!allowed("tenant","ep",body)); /* Legacy/unsigned terminal remains local. */
@@ -1003,6 +1136,47 @@ int main(int argc, char **argv) {
   grant.result_authorization.expires_unix_ms+=1000;
   CHECK(renew(request,&grant)==EDR_EGRESS_REQUEST_DENIED);free(request); /* ACK cannot be reopened. */
   free(body);
+  const char *surface_request="{\"reason\":\"manual attack surface refresh\",\"schema_version\":1,\"scope\":\"attack_surface_full_v1\",\"collection_mask\":511}";
+  EdrSoarCommandMeta surface=task("cmd-surface","GET_ATTACK_SURFACE");
+  strcpy(surface.result_authorization.command_type,"REFRESH_ATTACK_SURFACE");
+  struct timespec surface_now;
+  CHECK(timespec_get(&surface_now, TIME_UTC) == TIME_UTC);
+  surface.issued_at_unix_ms=(int64_t)surface_now.tv_sec*1000 + surface_now.tv_nsec/1000000;
+  /* Force a fractional-millisecond-issued receipt even at the second boundary. */
+  if (surface.issued_at_unix_ms % 1000 == 0) surface.issued_at_unix_ms--;
+
+  surface.deadline_ms=300000;
+  CHECK(edr_command_result_bind_contract(&surface.result_authorization,(const uint8_t*)surface_request,strlen(surface_request),surface.issued_at_unix_ms)==0);
+  CHECK(edr_command_state_store_inbox("cmd-surface","REFRESH_ATTACK_SURFACE",(const uint8_t*)surface_request,strlen(surface_request),&surface)==0);
+  EdrEgressTaskScope surface_scope;
+  CHECK(edr_command_state_task_scope("cmd-surface",&surface_scope)==0);
+  CHECK(surface_scope.collection_mask==511 && !strcmp(surface_scope.operation,"attack_surface"));
+  CHECK(surface_scope.execution_expires_unix_ms==surface.result_authorization.expires_unix_ms);
+  edr_command_state_delete_inbox("cmd-surface");
+  edr_command_bind_worker_context(0, 1);
+  edr_command_emit_always_typed("cmd-surface", "REFRESH_ATTACK_SURFACE", &surface,
+      EdrCmdExecOk, 0, "{\"schema\":\"edr.command.status.v1\"}");
+  char *surface_body = persisted_body("cmd-surface", "REFRESH_ATTACK_SURFACE");
+  CHECK(allowed("tenant", "ep", surface_body));
+  CHECK(strstr(surface_body, "command_completed") != NULL);
+  free(surface_body);
+  int64_t original_surface_issued = surface.issued_at_unix_ms;
+  surface.issued_at_unix_ms += 2000;
+  CHECK(edr_command_result_bind_contract(&surface.result_authorization,(const uint8_t*)surface_request,strlen(surface_request),surface.issued_at_unix_ms)==0);
+  CHECK(edr_command_state_store_inbox("cmd-surface","REFRESH_ATTACK_SURFACE",(const uint8_t*)surface_request,strlen(surface_request),&surface)==0);
+  CHECK(edr_command_state_task_scope("cmd-surface",&surface_scope)==EDR_EGRESS_REQUEST_DENIED);
+  edr_command_state_delete_inbox("cmd-surface");
+  surface.issued_at_unix_ms = original_surface_issued;
+  CHECK(edr_command_result_bind_contract(&surface.result_authorization,(const uint8_t*)surface_request,strlen(surface_request),surface.issued_at_unix_ms)==0);
+  /* The same frozen grant cannot turn an alias into the dedicated task. */
+  CHECK(edr_command_state_store_inbox("cmd-surface","GET_ATTACK_SURFACE",(const uint8_t*)surface_request,strlen(surface_request),&surface)==0);
+  CHECK(edr_command_state_task_scope("cmd-surface",&surface_scope)==EDR_EGRESS_REQUEST_DENIED);
+  edr_command_state_delete_inbox("cmd-surface");
+  surface.issued_at_unix_ms-=400000;
+  CHECK(edr_command_result_bind_contract(&surface.result_authorization,(const uint8_t*)surface_request,strlen(surface_request),surface.issued_at_unix_ms)==0);
+  CHECK(edr_command_state_store_inbox("cmd-surface","REFRESH_ATTACK_SURFACE",(const uint8_t*)surface_request,strlen(surface_request),&surface)==0);
+  CHECK(edr_command_state_task_scope("cmd-surface",&surface_scope)==EDR_EGRESS_AUTHORIZATION_EXPIRED);
+  edr_command_state_delete_inbox("cmd-surface");
   EdrSoarCommandMeta upgrade=task("cmd-upgrade","agent_update");
   upgrade.issued_at_unix_ms=(int64_t)time(NULL)*1000;upgrade.deadline_ms=42;
   upgrade.result_authorization.expires_unix_ms=(int64_t)time(NULL)*1000-1;

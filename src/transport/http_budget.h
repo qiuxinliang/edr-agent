@@ -9,7 +9,7 @@ typedef struct {
   uint64_t requests;
   uint64_t bytes;
   uint64_t tls_handshakes;
-  int64_t telemetry_deferred_until_ms;
+  int64_t telemetry_deferred_until_mono_ms;
 } EdrHttpBudget;
 
 typedef struct {
@@ -36,13 +36,13 @@ static inline int edr_http_budget_is_telemetry(const char *url) {
                 sizeof(suffix) - 1u) == 0;
 }
 
-static inline void edr_http_budget_refresh(EdrHttpBudget *state, int64_t now_ms) {
-  int64_t minute = now_ms / 60000;
-  /* A wall-clock rollback must not manufacture a second full window. */
+static inline void edr_http_budget_refresh(EdrHttpBudget *state, int64_t now_mono_ms) {
+  int64_t minute = now_mono_ms / 60000;
+  /* Only a later minute on the same monotonic clock can replenish the budget. */
   if (minute > state->window_minute) {
     state->window_minute = minute;
     state->requests = state->bytes = state->tls_handshakes = 0u;
-    state->telemetry_deferred_until_ms = 0;
+    state->telemetry_deferred_until_mono_ms = 0;
   }
 }
 
@@ -58,19 +58,19 @@ static inline int edr_http_budget_fits(uint64_t used, uint64_t cost,
 /* Caller serializes access. Telemetry cannot spend the final 10% of any
  * existing budget, nor turn its own saturation into a control-plane outage.
  * No allowance is added: control requests still share the original totals. */
-static inline int edr_http_budget_admit(EdrHttpBudget *state, int64_t now_ms,
+static inline int edr_http_budget_admit(EdrHttpBudget *state, int64_t now_mono_ms,
                                       EdrHttpBudgetLimits limits, uint64_t bytes,
                                       int request, int tls, int telemetry) {
-  if (now_ms <= 0) return EDR_HTTP_BUDGET_EXHAUSTED;
-  edr_http_budget_refresh(state, now_ms);
-  if (telemetry && now_ms < state->telemetry_deferred_until_ms)
+  if (now_mono_ms <= 0) return EDR_HTTP_BUDGET_EXHAUSTED;
+  edr_http_budget_refresh(state, now_mono_ms);
+  if (telemetry && now_mono_ms < state->telemetry_deferred_until_mono_ms)
     return EDR_HTTP_BUDGET_DEFERRED;
   if (!edr_http_budget_fits(state->requests, request ? 1u : 0u, limits.requests, telemetry) ||
       !edr_http_budget_fits(state->bytes, bytes, limits.bytes, telemetry) ||
       !edr_http_budget_fits(state->tls_handshakes, tls ? 1u : 0u,
                            limits.tls_handshakes, telemetry)) {
     if (!telemetry) return EDR_HTTP_BUDGET_EXHAUSTED;
-    state->telemetry_deferred_until_ms =
+    state->telemetry_deferred_until_mono_ms =
         state->window_minute >= INT64_MAX / 60000 - 1
             ? INT64_MAX : (state->window_minute + 1) * 60000;
     return EDR_HTTP_BUDGET_DEFERRED;

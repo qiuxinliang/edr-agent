@@ -20,13 +20,15 @@ static int create_fixture(void) {
   DWORD size = GetTempPathA(sizeof(directory), directory);
   if (!size || size >= sizeof(directory) ||
       !GetTempFileNameA(directory, "p0x", 0u, s_path)) return 0;
-  return _putenv_s("EDR_P0_IR_PATH", s_path) == 0;
+  return _putenv_s("EDR_P0_IR_PATH", s_path) == 0 &&
+         _putenv_s("EDR_P0_PURPOSE_ARCHIVE_BASE", s_path) == 0;
 #else
   snprintf(s_path, sizeof(s_path), "/tmp/edr-p0-exclusions-XXXXXX");
   int fd = mkstemp(s_path);
   if (fd < 0) return 0;
   close(fd);
-  return setenv("EDR_P0_IR_PATH", s_path, 1) == 0;
+  return setenv("EDR_P0_IR_PATH", s_path, 1) == 0 &&
+         setenv("EDR_P0_PURPOSE_ARCHIVE_BASE", s_path, 1) == 0;
 #endif
 }
 
@@ -444,10 +446,55 @@ static int subject_command_purpose(void) {
  for(unsigned i=0;i<sizeof(other)/sizeof(other[0]);i++)if(!rejected_candidate(9,other[i].event,other[i].condition))return 0;
  puts("IR9 subject command: optional evidence does not change matching; IR7/8, other events, observations, operations and duplicate purposes reject");return 1;
 }
+static int linux_actor_command_contract(void) {
+#ifdef __linux__
+ /* This independent group must not consume the preceding suite's bounded
+  * immutable archive. Production intentionally retains its 64-envelope cap. */
+ if(s_path[0])remove(s_path);
+ if(!create_fixture())return 0;
+ const struct { const char *actor,*cmd;int match; } cases[]={
+  {"cp","nmap -sT 127.0.0.1",0},
+  {"nmap","/usr/bin/nmap -sT 127.0.0.1",1},
+  {"nmap","scanner -sT 127.0.0.1",1},
+  {"nmap","\"/opt/space dir/scanner\" -sT 127.0.0.1",1},
+  {"cp","\"/opt/space dir/nmap\" -sT 127.0.0.1",0},
+  {"bash","/tmp/nmap -sT 127.0.0.1",0},
+  {"nmap","\"scanner\"suffix -sT 127.0.0.1",0},
+  {"nmap","\"scanner -sT 127.0.0.1",0},
+  {"","nmap -sT 127.0.0.1",0}};
+ EdrBehaviorRecord r;
+ if(!load_rule("process_create","{\"command_regex_any\":[\"^nmap +.*127\\\\.0\\\\.0\\\\.1$\"]}"))return 0;
+ for(unsigned i=0;i<sizeof(cases)/sizeof(cases[0]);i++){
+  record_init(&r,EDR_EVENT_PROCESS_CREATE);
+  strcpy(r.syscall_sensor,"ebpf");strcpy(r.process_generation_source,"linux_task_start_boottime");strcpy(r.image_path_resolution_source,"linux_task_exe_basename");
+  r.process_start_key=100;r.process_creation_filetime_100ns=200;
+  strcpy(r.process_name,cases[i].actor);strcpy(r.cmdline,cases[i].cmd);
+  if(!matches(&r,cases[i].match,"Linux actor replaces only argv0"))return 0;
+  if(strcmp(r.cmdline,cases[i].cmd))return 0;
+ }
+ if(!load_rule("process_create","{\"command_regex_any\":[\"^rclone copy +.+qaweb:proof$\"]}"))return 0;
+ record_init(&r,EDR_EVENT_PROCESS_CREATE);strcpy(r.syscall_sensor,"ebpf");strcpy(r.process_generation_source,"linux_task_start_boottime");strcpy(r.image_path_resolution_source,"linux_task_exe_basename");r.process_start_key=100;r.process_creation_filetime_100ns=200;
+ strcpy(r.process_name,"rclone");strcpy(r.cmdline,"/root/tools/rclone copy /tmp/proof qaweb:proof");
+ if(!matches(&r,1,"actual rclone executable command"))return 0;
+ strcpy(r.process_name,"cp");if(!matches(&r,0,"rclone argv0 spoof"))return 0;
+ strcpy(r.process_name,"rclone");r.process_start_key=0;if(!matches(&r,0,"missing observed actor generation"))return 0;
+ strcpy(r.syscall_sensor,"auditd");strcpy(r.syscall_name,"execve");r.syscall_success_known=1;r.syscall_success=1;
+ strcpy(r.image_path_raw,"/usr/bin/cp");strcpy(r.exe_path,"/usr/bin/rclone");strcpy(r.process_name,"rclone");
+ if(!matches(&r,0,"audit independent exe defeats spoofed comm and argv0"))return 0;
+ strcpy(r.image_path_raw,"/usr/bin/rclone");if(!matches(&r,1,"audit successful executable without birth"))return 0;
+ r.syscall_success=0;if(!matches(&r,0,"audit failed exec has no actor authority"))return 0;
+ if(!load_rule("process_create","{\"command_regex_any\":[\"Test-NetConnection +localhost +-Port +443\"]}"))return 0;
+ record_init(&r,EDR_EVENT_PROCESS_CREATE);strcpy(r.syscall_sensor,"etw");
+ strcpy(r.process_name,"powershell.exe");strcpy(r.cmdline,"powershell.exe Test-NetConnection localhost -Port 443");
+ if(!matches(&r,1,"Windows Test-NetConnection branch remains unchanged"))return 0;
+#endif
+ return 1;
+}
+
 int main(void) {
   int okay = create_fixture() && name_exclusions() && empty_and_path_exclusions() &&
              network_positive_path_quality() && unknown_source_quality_exclusions() &&
-             script_exclusions_require_observed_names() && file_process_paths() && candidate_contract() && parent_predicate_states() && evidence_purposes() && subject_command_purpose();
+             script_exclusions_require_observed_names() && file_process_paths() && candidate_contract() && parent_predicate_states() && evidence_purposes() && subject_command_purpose() && linux_actor_command_contract();
   edr_p0_rule_ir_shutdown();
   if (s_path[0]) remove(s_path);
   if (!okay) fprintf(stderr, "P0 exclusion/actor-path contract failed\n");

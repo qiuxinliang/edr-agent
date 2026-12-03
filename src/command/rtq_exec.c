@@ -1949,7 +1949,7 @@ static int match_network(rtq_filter *f, char *buf, int cap, int *offset, int *to
                                  sizeof(netstat_err), truncated, errs);
     if (!netstat_ok) {
         char msg[1600];
-        snprintf(msg, sizeof(msg), "all network samplers failed; ss=%s; netstat=%s",
+        snprintf(msg, sizeof(msg), "all network samplers failed; install iproute2 (ss) for live Linux network RTQ; ss=%s; netstat=%s",
                  ss_err[0] ? ss_err : "not attempted/empty error",
                  netstat_err[0] ? netstat_err : "not attempted/empty error");
         rtq_error_append(errs, "network", "sampler_failed", msg, 1);

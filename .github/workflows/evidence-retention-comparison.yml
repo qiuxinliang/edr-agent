@@ -106,7 +106,7 @@ jobs:
       VCPKG_ROOT: ${{ github.workspace }}/vcpkg
       VCPKG_DEFAULT_TRIPLET: ${{ matrix.triplet }}
       # Advance this snapshot together with the source-owned P0 replay matrix.
-      P0_TEST_INPUTS_REF: ${{ inputs.p0_test_inputs_ref || '1190a89c39c0fcf675626afe040ed11b93670f09' }}
+      P0_TEST_INPUTS_REF: ${{ inputs.p0_test_inputs_ref || '485f69c30030e55f938b321302ab85fe22f12db2' }}
     steps:
       - uses: actions/checkout@v6
         with:

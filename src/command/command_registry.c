@@ -31,6 +31,10 @@ static const EdrCommandAlias k_commands[] = {
             EDR_COMMAND_PAYLOAD_NONE_OR_OBJECT),
     COMMAND("host_isolation_status", EDR_COMMAND_KIND_ISOLATE_STATUS, "isolate_status", 0,
             EDR_COMMAND_PAYLOAD_NONE_OR_OBJECT),
+#ifdef __linux__
+    COMMAND("containment_observation_v2", EDR_COMMAND_KIND_ISOLATE_STATUS, "isolate_status", 0,
+            EDR_COMMAND_PAYLOAD_NONE_OR_OBJECT),
+#endif
     COMMAND("kill_process", EDR_COMMAND_KIND_KILL_PROCESS, "kill_process",
             EDR_COMMAND_FLAG_DANGEROUS, EDR_COMMAND_PAYLOAD_PID),
     COMMAND("kill", EDR_COMMAND_KIND_KILL_PROCESS, "kill_process",
@@ -112,6 +116,10 @@ static const EdrCommandAlias k_commands[] = {
             EDR_COMMAND_FLAG_DANGEROUS | EDR_COMMAND_FLAG_OPERATOR_ONLY, EDR_COMMAND_PAYLOAD_OBJECT),
     COMMAND("RTR_VELO_QUERY", EDR_COMMAND_KIND_VELO_QUERY, "velo_query",
             EDR_COMMAND_FLAG_DANGEROUS | EDR_COMMAND_FLAG_OPERATOR_ONLY, EDR_COMMAND_PAYLOAD_OBJECT),
+#ifdef __linux__
+    COMMAND("alert_file_metadata_v1", EDR_COMMAND_KIND_ALERT_FILE_METADATA_V1,
+            "alert_file_metadata_v1", 0, EDR_COMMAND_PAYLOAD_PATH),
+#endif
     COMMAND("rtr_file_stat", EDR_COMMAND_KIND_FILE_STAT, "rtr_file_stat", 0, EDR_COMMAND_PAYLOAD_PATH),
     COMMAND("file_stat", EDR_COMMAND_KIND_FILE_STAT, "rtr_file_stat", 0, EDR_COMMAND_PAYLOAD_PATH),
     COMMAND("RTR_FILE_STAT", EDR_COMMAND_KIND_FILE_STAT, "rtr_file_stat", 0, EDR_COMMAND_PAYLOAD_PATH),
@@ -221,6 +229,10 @@ static const EdrCommandAlias k_commands[] = {
     COMMAND("agent_uninstall", EDR_COMMAND_KIND_AGENT_UNINSTALL, "agent_uninstall",
             EDR_COMMAND_FLAG_DANGEROUS | EDR_COMMAND_FLAG_OPERATOR_ONLY,
             EDR_COMMAND_PAYLOAD_ENDPOINT_LIFECYCLE),
+    COMMAND("get_listener_summary_v1", EDR_COMMAND_KIND_LISTENER_SUMMARY_V1, "get_listener_summary_v1", 0,
+            EDR_COMMAND_PAYLOAD_NONE_OR_OBJECT),
+    COMMAND("GET_LISTENER_SUMMARY_V1", EDR_COMMAND_KIND_LISTENER_SUMMARY_V1, "get_listener_summary_v1", 0,
+            EDR_COMMAND_PAYLOAD_NONE_OR_OBJECT),
     COMMAND("GET_ATTACK_SURFACE", EDR_COMMAND_KIND_ATTACK_SURFACE, "GET_ATTACK_SURFACE", 0,
             EDR_COMMAND_PAYLOAD_NONE_OR_OBJECT),
     COMMAND("get_attack_surface", EDR_COMMAND_KIND_ATTACK_SURFACE, "GET_ATTACK_SURFACE", 0,

@@ -104,9 +104,10 @@ int main(void) {
   char *direct = read_source(root, "src/preprocess/p0_rule_direct_emit.c");
   char *mapper = read_source(root, "src/preprocess/behavior_from_slot.c");
   char *agent = read_source(root, "src/core/agent.c");
+  char *cache_health = read_source(root, "src/core/evidence_cache_health_json.h");
   char *collector_header = read_source(root, "include/edr/collector.h");
   char *event_bus = read_source(root, "src/core/event_bus.c");
-  if (!cmake || !collector || !a44 || !tdh || !preprocess || !direct || !mapper || !agent ||
+  if (!cmake || !collector || !a44 || !tdh || !preprocess || !direct || !mapper || !agent || !cache_health ||
       !collector_header || !event_bus || !cached_generation) {
     free(cmake);
     free(collector);
@@ -117,6 +118,7 @@ int main(void) {
     free(direct);
     free(mapper);
     free(agent);
+    free(cache_health);
     free(collector_header);
     free(event_bus);
     return 1;
@@ -243,8 +245,8 @@ int main(void) {
                          "all kernel file mutations and Create baselines must bind their event-time actor");
   ok &= require_contains(mapper, "r->kernel_file_activity = is_file_activity_event(slot->type)",
                          "kernel file identity boundary must include every counted file activity");
-  ok &= require_order_in_function(preprocess, "static void process_one_record(EdrBehaviorRecord br, const EdrEventSlot *slot) {",
-      "static void process_ready_record(EdrBehaviorRecord br, const EdrEventSlot *slot) {",
+  ok &= require_order_in_function(preprocess, "static void process_enriched_record(EdrBehaviorRecord br, const EdrEventSlot *slot) {",
+      "static void process_ready_record(EdrBehaviorRecord br, const EdrEventSlot *slot,",
       "edr_local_evidence_cache_enrich_behavior(&br)", "edr_behavior_enrich_file_activity(&br)",
       "ransomware counters must run after generation-bound actor enrichment");
   ok &= require_contains(collector, "edr_tdh_kernel_file_extract_name_binding",
@@ -297,7 +299,7 @@ int main(void) {
       "FileRead actor path must be queried from the same validated live handle");
   ok &= require_order_in_function(preprocess,
       "if (br.type == EDR_EVENT_FILE_READ && !p0_file_read_evaluation_ready())",
-      "static void process_ready_record(EdrBehaviorRecord br, const EdrEventSlot *slot) {",
+      "static void process_ready_record(EdrBehaviorRecord br, const EdrEventSlot *slot,",
       "edr_p0_rule_ir_file_read_path_may_match", "edr_p0_rule_try_emit(&br)",
       "gated FileReads must reach the P0 durable owner after signed path interest");
   ok &= require_contains(direct, "edr_storage_queue_p0_deferred_retain",
@@ -319,7 +321,7 @@ int main(void) {
   ok &= require_contains(direct, "edr_collector_file_read_p0_capability_healthy()",
       "durable FileRead delivery must retain the independent collector gate");
   ok &= require_order_in_function(direct,
-      "int edr_p0_rule_poll_deferred_match(void)", "static int p0_is_ruleset_evaluation_event",
+      "int edr_p0_rule_poll_deferred_match(void)", "int edr_p0_rule_emit_ruleset_evaluation_gate(",
       "p0_delivery_gate_reason(record->type)", "emit_for_rule(record",
       "durable replay must check both delivery gates before emitting or acting");
   ok &= require_absent_in_function(
@@ -397,15 +399,17 @@ int main(void) {
       "s_file_read_metadata_gate.state != EDR_FILE_READ_METADATA_GATE_HEALTHY",
       "edr_collector_file_read_metadata_gate_remember_locked(coalesce_sha256)",
       "a distinct FileRead failure must be remembered only after the gate accepts it");
-  ok &= require_contains(agent, "\\\"write_budget\\\":{\\\"used\\\":%u",
+  ok &= require_contains(agent, "\\\"p0_acceptance\\\":{\\\"evidence_cache\\\":%s}",
+                         "compact acceptance health must attach the cache health block");
+  ok &= require_contains(cache_health, "\\\"write_budget\\\":{\\\"used\\\":%u",
                          "compact acceptance health must expose evidence-cache rate admission loss");
-  ok &= require_contains(agent, "\\\"scope\\\":\\\"context_only\\\"",
+  ok &= require_contains(cache_health, "\\\"scope\\\":\\\"context_only\\\"",
                          "compact acceptance health must identify the minute budget as context-only");
-  ok &= require_contains(agent, "\\\"candidate\\\":{\\\"mode\\\":\\\"exempt\\\"",
+  ok &= require_contains(cache_health, "\\\"candidate\\\":{\\\"mode\\\":\\\"exempt\\\"",
                          "compact acceptance health must expose P0 candidate soft-budget exemption");
-  ok &= require_contains(agent, "\\\"critical_context\\\":{\\\"mode\\\":\\\"capacity_bound\\\",\\\"used\\\":%u",
+  ok &= require_contains(cache_health, "\\\"critical_context\\\":{\\\"mode\\\":\\\"capacity_bound\\\",\\\"used\\\":%u",
                          "compact acceptance health must distinguish capacity-bound critical context from a minute quota");
-  ok &= require_contains(agent, "\\\"ordinary_context\\\":{\\\"used\\\":%u",
+  ok &= require_contains(cache_health, "\\\"ordinary_context\\\":{\\\"used\\\":%u",
                          "compact acceptance health must expose ordinary FileRead shedding");
   ok &= require_contains(collector, "edr_collector_file_read_metadata_gate_session_starting();",
                          "every new FileKey provider epoch must begin in degraded attribution mode");
@@ -786,6 +790,7 @@ int main(void) {
   free(direct);
   free(mapper);
   free(agent);
+  free(cache_health);
   free(collector_header);
   free(event_bus);
   return ok ? 0 : 1;

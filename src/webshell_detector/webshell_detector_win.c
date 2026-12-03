@@ -312,7 +312,7 @@ static int is_rule_file(const char *name) {
   return (_stricmp(dot, ".yar") == 0 || _stricmp(dot, ".yara") == 0) ? 1 : 0;
 }
 
-#if defined(YR_VERSION_HEX) && YR_VERSION_HEX >= 0x040500
+#if defined(YR_VERSION_HEX) && YR_VERSION_HEX >= 0x040000
 static void yara_compile_cb(int level, const char *file_name, int line_number, const YR_RULE *rule,
                             const char *msg, void *user_data) {
 #else
@@ -324,12 +324,12 @@ static int yara_compile_cb(int level, const char *file_name, int line_number, co
   (void)user_data;
   EDR_LOGE("[webshell_detector] yara compile error file=%s line=%d msg=%s\n", file_name ? file_name : "-", line_number,
           msg ? msg : "-");
-#if !defined(YR_VERSION_HEX) || YR_VERSION_HEX < 0x040500
+#if !defined(YR_VERSION_HEX) || YR_VERSION_HEX < 0x040000
   return 0;
 #endif
 }
 
-#if defined(YR_VERSION_HEX) && YR_VERSION_HEX >= 0x040500
+#if defined(YR_VERSION_HEX) && YR_VERSION_HEX >= 0x040000
 static int yara_scan_cb(YR_SCAN_CONTEXT *context, int message, void *message_data, void *user_data) {
   (void)context;
 #else

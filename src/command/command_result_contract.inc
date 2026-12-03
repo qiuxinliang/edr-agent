@@ -97,6 +97,20 @@ static int result_cached_type(const cJSON *request,uint32_t *out) {
   return -1;
 }
 
+/* Exact finite request; aliases and periodic group requests never confer this purpose. */
+static int result_attack_surface_request(const cJSON *r, uint32_t *mask) {
+  double n;
+  if (!cJSON_IsObject(r) || cJSON_GetArraySize(r)!=4 ||
+      strcmp(result_text(r,"reason"),"manual attack surface refresh") ||
+      strcmp(result_text(r,"scope"),"attack_surface_full_v1") ||
+      !result_integer(r,"schema_version",1,1,NULL) ||
+      !result_integer(r,"collection_mask",0,511,&n)) return 0;
+  if(mask)*mask=(uint32_t)n;
+  return 1;
+}
+
+static int file_metadata_request_valid(const cJSON *request);
+
 int edr_command_result_bind_contract(EdrCommandResultAuthorization *a,const uint8_t *payload,
                                       size_t len,int64_t issued_ms) {
   if(!a||!a->command_id[0]||!a->command_type[0]||issued_ms<=0)return -1;
@@ -107,13 +121,20 @@ int edr_command_result_bind_contract(EdrCommandResultAuthorization *a,const uint
       (!payload || !len || len>4096u || !window_wire_valid(payload,len))) return -1;
   cJSON *request=payload && len ? edr_egress_parse_purpose_object(payload,len) : cJSON_CreateObject();
   if(!cJSON_IsObject(request)){cJSON_Delete(request);return -1;}
-  const char *kind=!strcmp(a->command_type,"rtq_execute")?"rtq":
+  if (!strcmp(a->command_type,"REFRESH_ATTACK_SURFACE") && !result_attack_surface_request(request,NULL)) { cJSON_Delete(request); return -1; }
+  int file_metadata = !strcmp(a->command_type, "alert_file_metadata_v1");
+  if (file_metadata && (len > 2048 || !file_metadata_request_valid(request))) {
+    cJSON_Delete(request);
+    return -1;
+  }
+  const char *kind=file_metadata ? "alert_file_metadata_v1" : !strcmp(a->command_type,"REFRESH_ATTACK_SURFACE")?"attack_surface":
+      !strcmp(a->command_type,"rtq_execute")?"rtq":
       !strcmp(a->command_type,ALERT_WINDOW_COMMAND)?ALERT_WINDOW_COMMAND:
-      !strcmp(a->command_type,"rtq_query")?"cached_rtq":
+      result_member(a->command_type,"rtq_query|rtr_list_connections")?"cached_rtq":
       !strcmp(a->command_type,"rtr_process_tree") && !strcmp(result_text(request,"view"),"parent_context")?"parent_context":
       !strcmp(a->command_type,"shell_open")?"shell_stream":
       !strcmp(a->command_type,"rtr_shell")?"shell_output":
-      result_member(a->command_type,"kill_process|isolate_host|restore_host|isolate_status|pmfe_scan|yara_scan|collect_forensic|forensic|deep_forensic|targeted_forensic|memory_dump|velo_query")?"typed":
+      result_member(a->command_type,"get_listener_summary_v1|list_modules|host_process_tree|rtr_file_stat|kill_process|isolate_host|restore_host|isolate_status|pmfe_scan|yara_scan|collect_forensic|forensic|deep_forensic|targeted_forensic|memory_dump|velo_query")?"typed":
       result_member(a->command_type,"noop|echo|telemetry_profile_update|put_file|forensic_cancel|rtr_rm_file|quarantine_file|unquarantine_file|shell_open|shell_input|shell_close|update_server_address|result_delivery_renewal|agent_update|agent_restart_service|agent_offboard|agent_uninstall")?"status":"unsupported";
   if(!strcmp(kind,"parent_context") && !result_integer(request,"max_bytes",512,EDR_COMMAND_STATE_DETAIL_CAP-1u,NULL)) {
     cJSON_Delete(request);return -1; /* Keep the finite status-only rejection grant above. */
@@ -138,7 +159,13 @@ int edr_command_result_bind_contract(EdrCommandResultAuthorization *a,const uint
       if(!v && old && !cJSON_AddStringToObject(request,aliases[i][0],old->valuestring)){cJSON_Delete(contract);cJSON_Delete(request);return -1;}
       cJSON_DeleteItemFromObjectCaseSensitive(request,aliases[i][1]);
     }
+    if(!strcmp(a->command_type,"rtr_list_connections") && !*result_text(request,"event_type")) {
+      if(!cJSON_AddStringToObject(request,"event_type","network")){cJSON_Delete(contract);cJSON_Delete(request);return -1;}
+    }
     double n;rows=50;has_type=result_cached_type(request,&event_type);
+    if(!strcmp(a->command_type,"rtr_list_connections") && (has_type!=1 || event_type!=EDR_EVENT_NET_CONNECT)) {
+      cJSON_Delete(contract);cJSON_Delete(request);return -1;
+    }
     if(has_type<0){cJSON_Delete(contract);cJSON_Delete(request);return -1;}
     if(cJSON_HasObjectItem(request,"limit")) {
       if(!result_integer(request,"limit",1,1000,&n)){cJSON_Delete(contract);cJSON_Delete(request);return -1;}rows=(unsigned)n;
@@ -149,7 +176,7 @@ int edr_command_result_bind_contract(EdrCommandResultAuthorization *a,const uint
   }
   if(ok)ok=cJSON_AddStringToObject(contract,"schema","edr.command.result-purpose.v1") &&
       cJSON_AddStringToObject(contract,"kind",kind) &&
-      cJSON_AddNumberToObject(contract,"max_bytes",!strcmp(kind,"status")?1024:
+      cJSON_AddNumberToObject(contract,"max_bytes",file_metadata || !strcmp(kind,"status")?1024:
           (!strcmp(kind,"parent_context") || !strcmp(kind,ALERT_WINDOW_COMMAND))?cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(request,"max_bytes")):16383) &&
       cJSON_AddNumberToObject(contract,"max_rows",rows) &&
       cJSON_AddNumberToObject(contract,"max_chunks",63) &&
@@ -159,8 +186,8 @@ int edr_command_result_bind_contract(EdrCommandResultAuthorization *a,const uint
   if(ok && !strcmp(kind,"typed")) {
     cJSON *scope=cJSON_CreateObject();
     ok=scope && result_copy_fields(scope,request,
-        "process_creation_filetime_100ns|region_base|target_path|target_type|artifact|preset|mode|source",
-        "pid|region_size|max_files|max_depth|max_file_mb", "run_yara|extract_region");
+        "scope|path|process_creation_filetime_100ns|region_base|target_path|target_type|artifact|preset|mode|source",
+        "schema_version|pid|max_modules|max_procs|region_size|max_files|max_depth|max_file_mb", "run_yara|extract_region");
     if(ok){cJSON_Delete(request);request=scope;}else cJSON_Delete(scope);
   }
   if(ok && strcmp(kind,"status") && strcmp(kind,"unsupported")) {
@@ -639,6 +666,7 @@ static cJSON *result_shell(const cJSON *root,const cJSON *contract,const EdrComm
   if(!ok){cJSON_Delete(out);return NULL;}return out;
 }
 #include "command_result_typed.inc"
+#include "command_result_file_metadata.inc"
 #include "command_result_alert_window.inc"
 
 int edr_command_result_project_detail(const EdrCommandResultAuthorization *a,const char *type,
@@ -652,7 +680,19 @@ int edr_command_result_project_detail(const EdrCommandResultAuthorization *a,con
   if(cJSON_IsString(wrapper_raw) && !*result_text(raw,"schema") && cJSON_HasObjectItem(raw,"task_id")) {
     if(strcmp(result_text(raw,"task_id"),a->command_id))goto done;
     inner=edr_egress_parse_purpose_object(wrapper_raw->valuestring,strlen(wrapper_raw->valuestring));body=inner;}
-  if(status!=1 && !strcmp(result_text(body,"schema"),"edr.command.status.v1")) {
+  if(!strcmp(type,"REFRESH_ATTACK_SURFACE") && !strcmp(type,a->command_type) && !strcmp(kind,"attack_surface") &&
+      !strcmp(result_text(body,"schema"),"edr.command.status.v1") &&
+      (cJSON_GetArraySize(body)==1 ||
+       (cJSON_GetArraySize(body)==4 && result_integer(body,"status",status,status,NULL) &&
+        result_integer(body,"exit_code",exit_code,exit_code,NULL) &&
+        !strcmp(result_text(body,"diagnostic"),status==1?"command_completed":status==2?"command_rejected":"command_failed"))))
+    projected=result_status(status,exit_code);
+  else if (!strcmp(type, "alert_file_metadata_v1") &&
+           !strcmp(a->command_type, type) && !strcmp(kind, type)) {
+    projected = result_file_metadata(body,
+        cJSON_GetObjectItemCaseSensitive(contract, "request"), status, exit_code);
+  }
+  else if(status!=1 && !strcmp(result_text(body,"schema"),"edr.command.status.v1")) {
     projected=result_status(status,exit_code);
     if(projected && status==2 && exit_code==19 && !strcmp(type,"agent_update") &&
        !strcmp(type,a->command_type) && !strcmp(kind,"status") &&
@@ -674,7 +714,7 @@ int edr_command_result_project_detail(const EdrCommandResultAuthorization *a,con
         strlen(wire)<=(size_t)max_bytes && window_wire_valid((const uint8_t *)wire,strlen(wire)))
       projected=result_alert_window(body,contract,a);
   }
-  else if(status==1 && !strcmp(type,"rtq_query") && !strcmp(kind,"cached_rtq"))projected=result_query(body,contract,a,1);
+  else if(status==1 && result_member(type,"rtq_query|rtr_list_connections") && !strcmp(type,a->command_type) && !strcmp(kind,"cached_rtq"))projected=result_query(body,contract,a,1);
   else if(status==1 && !strcmp(type,"rtr_process_tree") && !strcmp(kind,"parent_context"))projected=result_parent_context(body,contract,a);
   else if(!strcmp(type,a->command_type) && !strcmp(kind,"typed")) {
     int rc=result_typed(type,a->command_id,body,cJSON_GetObjectItemCaseSensitive(contract,"request"),status,exit_code,&projected);

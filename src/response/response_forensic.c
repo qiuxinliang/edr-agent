@@ -165,7 +165,7 @@ static void fy_compiler_error_cb(int level, const char *fn, int line, const YR_R
   }
 }
 
-#if defined(YR_VERSION_HEX) && YR_VERSION_HEX >= 0x040500
+#if defined(YR_VERSION_HEX) && YR_VERSION_HEX >= 0x040000
 static int fy_scan_cb(YR_SCAN_CONTEXT *ctx, int message, void *message_data, void *user_data) {
   (void)ctx;
 #else

@@ -18,6 +18,8 @@
 #define EDR_BR_STR_MID 512u
 #define EDR_BR_ID_LEN 48u
 #define EDR_BR_MAX_MITRE 8u
+/* Existing omission-list contract. This capped walk proves a minimum only. */
+#define EDR_LINUX_DEPTH_LIMIT_MARKER "source.process_chain_depth.limit128"
 /* Source-side omissions are named explicitly before any protobuf projection.
  * Keep this below the wire field capacity so a complete bounded list can be
  * carried alongside independently detected transport clipping. */
@@ -75,6 +77,10 @@ typedef struct {
   /* Producer-only authority copied from the detector's immutable decision.
    * Full local snapshots retain it; only the outbound encoder applies it. */
   uint32_t evidence_projection_version;
+#ifdef _WIN64
+  /* Keep the Windows record ABI: use the gap before the 64-bit field. */
+  uint32_t process_chain_depth_lower_bound;
+#endif
   uint64_t required_evidence_fields;
   uint8_t tactic_probability_state; /* 0 unknown, 1 owner did not compute, 2 computed. */
   char operation_evidence[512];
@@ -92,10 +98,19 @@ typedef struct {
   uint32_t session_id;
   /** 自根向上的父链跳数（与平台 `process_chain_depth` / R-ANOM-001 对齐）；0=未算 */
   uint32_t process_chain_depth;
+#ifndef _WIN64
+  uint32_t process_chain_depth_lower_bound;
+  uint8_t process_chain_depth_observed;
+#endif
   EdrEventType type;
   /* Internal source provenance. Never serialized: Security EventLog 4688 must
    * not become authoritative process-tree lifecycle evidence. */
   uint8_t is_security_4688;
+#ifdef _WIN64
+  uint8_t process_chain_depth_observed;
+#endif
+  /* In-memory provenance only; not a process or action authority. */
+  uint8_t is_linux_inotify_object;
   uint32_t priority;
 
   /* Linux collector facts, kept separate from command/script text. Missing
@@ -225,14 +240,54 @@ _Static_assert(offsetof(EdrBehaviorRecord, evidence_revision) == 21492u,
                "record ABI unchanged");
 #endif
 
+static inline int edr_has_omission_span(const char *list, const char *item,
+                                        size_t item_len) {
+  const char *start;
+  if (!list || !item || item_len == 0u) return 0;
+  start = list;
+  while (*start) {
+    const char *end = strchr(start, ',');
+    size_t len = end ? (size_t)(end - start) : strlen(start);
+    if (len == item_len && memcmp(start, item, len) == 0) return 1;
+    if (!end) break;
+    start = end + 1u;
+  }
+  return 0;
+}
+
+/* All callers own NUL-terminated comma lists. Preserve unrelated omissions. */
+static inline int edr_remove_omission(char *list, const char *item) {
+  size_t len = strlen(item);
+  char *entry = list;
+  int removed = 0;
+  while (*entry) {
+    char *end = strchr(entry, ',');
+    size_t size = end ? (size_t)(end - entry) : strlen(entry);
+    if (size == len && !memcmp(entry, item, size)) {
+      removed = 1;
+      if (end) { memmove(entry, end + 1, strlen(end + 1) + 1); continue; }
+      if (entry > list) --entry;
+      *entry = 0;
+      break;
+    }
+    if (!end) break;
+    entry = end + 1;
+  }
+  return removed;
+}
+
 /* Relationship conflict/invalidity withholds borrowed parent facts, without
  * erasing the original PPID or the child's exact process identity. */
 static inline void edr_behavior_clear_parent_context(EdrBehaviorRecord *r) {
+  if (r->process_chain_depth_lower_bound &&
+      edr_remove_omission(r->source_truncated_fields, EDR_LINUX_DEPTH_LIMIT_MARKER) &&
+      !r->source_truncated_fields[0] && !strcmp(r->source_completeness, "TRUNCATED"))
+    strcpy(r->source_completeness, "COALESCED");
   r->parent_name[0] = r->parent_path[0] = r->parent_cmdline[0] = '\0';
   r->parent_creation_time[0] = '\0';
   r->parent_process_start_key = r->parent_process_creation_filetime_100ns = 0u;
   r->parent_context_binding = (EdrParentContextBinding){0};
-  r->grandparent_pid = r->process_chain_depth = 0u;
+  r->grandparent_pid = r->process_chain_depth = r->process_chain_depth_lower_bound = 0u;
   r->grandparent_name[0] = r->grandparent_path[0] = '\0';
   r->sibling_names[0] = '\0';
   r->parent_resolution_status[0] = r->parent_resolution_source[0] = '\0';
@@ -289,6 +344,10 @@ int edr_behavior_has_process_actor(const EdrBehaviorRecord *r);
 
 /* Operation evidence, not a malware verdict. Linux syscall entry/failed calls,
  * read-only access and memfd creation cannot become successful injection. */
+/* Exact Linux syscall outcomes consumed by the server detector. */
+int edr_linux_syscall_reportable(EdrEventType type, const char *name,
+                                 int64_t result, uint32_t actor, uint32_t target);
+int edr_behavior_linux_syscall_reportable(const EdrBehaviorRecord *r);
 int edr_behavior_is_injection_evidence(const EdrBehaviorRecord *r);
 
 /** Preserve the nanosecond representation used by process-generation edges.

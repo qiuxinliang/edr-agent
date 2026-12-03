@@ -8,11 +8,13 @@
 #include "http_budget.h"
 
 #include "edr/command.h"
+#include "edr/config.h"
 #include "edr/command_executor.h"
 #include "edr/command_result_json.h"
 
 #include "cJSON.h"
 #include "edr/command_state.h"
+#include "edr/command_util.h"
 #include "edr/agent_update_command.h"
 #include "edr/command_util.h"
 #include "edr/event_batch.h"
@@ -160,11 +162,13 @@ static unsigned long s_long_poll_ok;
 static unsigned long s_long_poll_fail;
 static volatile int64_t s_long_poll_last_success_ms;
 static volatile int64_t s_long_poll_last_failure_ms;
+static int64_t s_long_poll_last_success_mono_ms;
 static unsigned long s_control_stream_ok;
 static unsigned long s_control_stream_fail;
 static unsigned long s_control_stream_heartbeat;
 static unsigned long s_control_stream_lease_expired;
 static volatile int64_t s_control_stream_last_activity_ms;
+static int64_t s_control_stream_last_activity_mono_ms;
 static unsigned long s_control_ack_ok;
 static unsigned long s_control_ack_fail;
 static unsigned long s_control_ack_retry_attempt;
@@ -188,7 +192,7 @@ static unsigned long s_http2_multiplex_fail;
 static volatile int s_http2_multiplex_active;
 static volatile int s_http2_negotiated;
 #ifdef EDR_HAVE_CURL_HTTP2
-static int64_t s_http2_cert_problem_retry_after_ms;
+static int64_t s_http2_cert_problem_retry_after_mono_ms;
 static int s_http2_cert_problem_warned;
 static int s_schannel_pem_warned;
 #ifdef _WIN32
@@ -200,7 +204,7 @@ static int s_alpn_log_state;
 #endif
 static char s_negotiated_protocol[16];
 static int s_transport_capability_logged;
-static int64_t s_native_post_fail_log_until_ms;
+static int64_t s_native_post_fail_log_until_mono_ms;
 static unsigned long s_native_post_fail_log_suppressed;
 static int64_t s_last_success_ms;
 static int64_t s_last_failure_ms;
@@ -210,7 +214,7 @@ static int s_last_command_result_retryable = 1;
 static char s_http2_last_error[160];
 static int s_insecure_http;
 static volatile int s_circuit_open;
-static int64_t s_circuit_until_ms;
+static int64_t s_circuit_until_mono_ms;
 static char s_circuit_reason[128];
 static unsigned s_consecutive_failures;
 static unsigned long s_budget_drop_count;
@@ -231,9 +235,9 @@ static int s_ws_started;
 static volatile int s_poll_thread_exited = 1;
 static volatile int s_ws_thread_exited = 1;
 static volatile int s_control_hello_ok;
-static int64_t s_control_hello_last_ms;
+static int64_t s_control_hello_last_mono_ms;
 #ifdef EDR_HAVE_CURL_HTTP2
-static int64_t s_h2_stream_retry_after_ms;
+static int64_t s_h2_stream_retry_after_mono_ms;
 #endif
 static int s_control_h2;
 static int s_control_zstd;
@@ -243,8 +247,8 @@ static int s_route_active;
 static int s_route_failures;
 static int s_route_failover_after = 2;
 static int64_t s_route_failover_cooldown_ms = 30000;
-static int64_t s_route_last_failover_ms;
-static int64_t s_route_profile_last_ms;
+static int64_t s_route_last_failover_mono_ms;
+static int64_t s_route_profile_last_mono_ms;
 static char s_route_profile_version[96];
 static unsigned long s_route_failover_count;
 #ifdef _WIN32
@@ -283,7 +287,7 @@ typedef struct EdrHttpConn {
   SSL_CTX *ctx;
   SSL *ssl;
 #endif
-  int64_t last_used_ms;
+  int64_t last_used_mono_ms;
 } EdrHttpConn;
 
 static EdrHttpConn s_http_conn = {.fd = EDR_SOCKET_INVALID};
@@ -402,6 +406,24 @@ static void runtime_stream_state_set(int verified, int ready) {
 
 static int64_t unix_ms_now(void) {
   return (int64_t)time(NULL) * 1000LL;
+}
+
+static int64_t monotonic_ms_now(void) {
+#ifdef _WIN32
+  return (int64_t)GetTickCount64();
+#else
+  return (int64_t)(edr_monotonic_ns() / 1000000ULL);
+#endif
+}
+
+/* Project local deadlines onto the wall clock only for the runtime report. */
+static int64_t deadline_unix_ms(int64_t deadline_mono_ms, int64_t now_mono_ms,
+                                int64_t now_unix_ms) {
+  if (deadline_mono_ms <= 0 || now_mono_ms <= 0 || now_unix_ms <= 0) return 0;
+  int64_t offset_ms = deadline_mono_ms - now_mono_ms;
+  if (offset_ms > 0 && now_unix_ms > INT64_MAX - offset_ms) return INT64_MAX;
+  int64_t projected_ms = now_unix_ms + offset_ms;
+  return projected_ms > 0 ? projected_ms : 0;
 }
 
 static unsigned long env_ul_clamped(const char *name, unsigned long fallback,
@@ -565,7 +587,8 @@ static int url_uses_control_http2_policy(const char *url) {
   return strstr(url, "/ingest/control/") != NULL ||
          strstr(url, "/ingest/poll-commands") != NULL ||
          strstr(url, "/ingest/report-command-result") != NULL ||
-         strstr(url, "/" EDR_ALERT_WINDOW_RESULT_SUFFIX) != NULL;
+         strstr(url, "/" EDR_ALERT_WINDOW_RESULT_SUFFIX) != NULL ||
+         strstr(url, "/" EDR_ALERT_FILE_METADATA_RESULT_SUFFIX) != NULL;
 }
 
 static int http2_enabled_for_url(const char *url) {
@@ -815,10 +838,6 @@ static void apply_effective_preprocess_sampling(void) {
   edr_preprocess_apply_sampling_pct(effective);
 }
 
-static void budget_refresh_window_locked(void) {
-  edr_http_budget_refresh(&s_http_budget, unix_ms_now());
-}
-
 static int comm_budget_try(size_t bytes, int request, int tls_handshake, int telemetry) {
   EdrHttpBudgetLimits limits;
   int result;
@@ -826,7 +845,7 @@ static int comm_budget_try(size_t bytes, int request, int tls_handshake, int tel
   limits.requests = request_limit_per_minute();
   limits.bytes = byte_limit_per_minute();
   limits.tls_handshakes = tls_handshake_limit_per_minute();
-  result = edr_http_budget_admit(&s_http_budget, unix_ms_now(), limits, bytes,
+  result = edr_http_budget_admit(&s_http_budget, monotonic_ms_now(), limits, bytes,
                                  request, tls_handshake, telemetry);
   if (result != EDR_HTTP_BUDGET_ADMITTED) {
     s_budget_drop_count++;
@@ -846,7 +865,7 @@ static int comm_budget_try(size_t bytes, int request, int tls_handshake, int tel
 int edr_ingest_http_telemetry_deferred(void) {
   int deferred;
   runtime_state_lock();
-  deferred = unix_ms_now() < s_http_budget.telemetry_deferred_until_ms;
+  deferred = monotonic_ms_now() < s_http_budget.telemetry_deferred_until_mono_ms;
   runtime_state_unlock();
   return deferred;
 }
@@ -865,7 +884,7 @@ static void comm_open_circuit(const char *reason) {
   int sec = (int)env_ul_clamped("EDR_HTTP_CIRCUIT_OPEN_S", 60ul, 10ul, 3600ul);
   runtime_state_lock();
   s_circuit_open = 1;
-  s_circuit_until_ms = unix_ms_now() + (int64_t)sec * 1000LL;
+  s_circuit_until_mono_ms = monotonic_ms_now() + (int64_t)sec * 1000LL;
   snprintf(s_circuit_reason, sizeof(s_circuit_reason), "%s", reason ? reason : "transport failures");
   runtime_state_unlock();
   apply_effective_preprocess_sampling();
@@ -879,10 +898,10 @@ int edr_ingest_http_circuit_open(void) {
     runtime_state_unlock();
     return 0;
   }
-  now = unix_ms_now();
-  if (now >= s_circuit_until_ms) {
+  now = monotonic_ms_now();
+  if (now >= s_circuit_until_mono_ms) {
     s_circuit_open = 0;
-    s_circuit_until_ms = 0;
+    s_circuit_until_mono_ms = 0;
     s_circuit_reason[0] = '\0';
     s_consecutive_failures = 0;
     closed = 1;
@@ -915,7 +934,7 @@ static void runtime_success(void) {
   s_last_error[0] = '\0';
   s_consecutive_failures = 0;
   s_circuit_open = 0;
-  s_circuit_until_ms = 0;
+  s_circuit_until_mono_ms = 0;
   s_circuit_reason[0] = '\0';
   runtime_state_unlock();
   apply_effective_preprocess_sampling();
@@ -982,6 +1001,7 @@ static void note_long_poll_success(void) {
   runtime_state_lock();
   s_long_poll_ok++;
   s_long_poll_last_success_ms = unix_ms_now();
+  s_long_poll_last_success_mono_ms = monotonic_ms_now();
   runtime_state_unlock();
 }
 
@@ -989,6 +1009,7 @@ static void note_long_poll_failure(void) {
   runtime_state_lock();
   s_long_poll_fail++;
   s_long_poll_last_failure_ms = unix_ms_now();
+  s_long_poll_last_success_mono_ms = 0;
   runtime_state_unlock();
 }
 
@@ -1018,6 +1039,7 @@ static void note_control_stream_activity(void) {
   int restored = 0;
   runtime_state_lock();
   s_control_stream_last_activity_ms = unix_ms_now();
+  s_control_stream_last_activity_mono_ms = monotonic_ms_now();
   if (s_stream_verified && !s_stream_ready) {
     s_stream_ready = 1;
     snprintf(s_control_stream_status, sizeof(s_control_stream_status), "%s", "connected");
@@ -1035,8 +1057,8 @@ static int control_stream_ready_lease_valid(void) {
     runtime_state_unlock();
     return 0;
   }
-  int64_t now = unix_ms_now();
-  int64_t last = s_control_stream_last_activity_ms;
+  int64_t now = monotonic_ms_now();
+  int64_t last = s_control_stream_last_activity_mono_ms;
   int64_t lease_ms = control_stream_lease_ms();
   if (last > 0 && now >= last && now - last <= lease_ms) {
     runtime_state_unlock();
@@ -1044,12 +1066,13 @@ static int control_stream_ready_lease_valid(void) {
   }
   s_stream_ready = 0;
   s_control_stream_lease_expired++;
+  int64_t last_unix_ms = s_control_stream_last_activity_ms;
   snprintf(s_control_stream_status, sizeof(s_control_stream_status), "%s", "lease_expired");
   runtime_state_unlock();
   fprintf(stderr,
           "[ingest-stream] control stream lease expired endpoint=%s last_activity=%lld lease_ms=%lld; "
           "long-poll fallback may resume\n",
-          s_endpoint, (long long)last, (long long)lease_ms);
+          s_endpoint, (long long)last_unix_ms, (long long)lease_ms);
   return 0;
 }
 
@@ -1071,29 +1094,27 @@ static void note_control_ack_failure(const char *command_id) {
 }
 
 static void log_native_post_failure(const char *label, int rc) {
-  int64_t now = unix_ms_now();
   char rest[sizeof(s_rest)];
   char error[sizeof(s_last_error)];
   runtime_state_lock();
-  if (s_native_post_fail_log_until_ms > now) {
+  int64_t now_mono_ms = monotonic_ms_now();
+  if (s_native_post_fail_log_until_mono_ms > now_mono_ms) {
     s_native_post_fail_log_suppressed++;
     runtime_state_unlock();
     return;
   }
   unsigned long suppressed = s_native_post_fail_log_suppressed;
   s_native_post_fail_log_suppressed = 0;
-  s_native_post_fail_log_until_ms =
-      now + (int64_t)env_ul_clamped("EDR_HTTP_FAILURE_LOG_INTERVAL_MS", 60000ul, 1000ul, 600000ul);
+  s_native_post_fail_log_until_mono_ms =
+      now_mono_ms + (int64_t)env_ul_clamped("EDR_HTTP_FAILURE_LOG_INTERVAL_MS", 60000ul, 1000ul, 600000ul);
+  int64_t now_unix_ms = unix_ms_now();
   snprintf(rest, sizeof(rest), "%s", s_rest);
   snprintf(error, sizeof(error), "%s", s_last_error);
   runtime_state_unlock();
-  if (suppressed > 0ul) {
-    fprintf(stderr, "[ingest-http] %s native post failed rc=%d (rest=%s err=%s suppressed=%lu)\n",
-            label ? label : "request", rc, rest, error, suppressed);
-    return;
-  }
-  fprintf(stderr, "[ingest-http] %s native post failed rc=%d (rest=%s err=%s)\n",
-          label ? label : "request", rc, rest, error);
+  fprintf(stderr,
+          "[ingest-http] %s native post failed rc=%d (rest=%s err=%s suppressed=%lu) ts_unix_ms=%lld mono_ms=%lld\n",
+          label ? label : "request", rc, rest, error, suppressed,
+          (long long)now_unix_ms, (long long)now_mono_ms);
 }
 
 static void http_mu_init_once(void) {
@@ -1165,8 +1186,8 @@ static void route_seed_initial(const char *base) {
   s_route_count = 0;
   s_route_active = 0;
   s_route_failures = 0;
-  s_route_last_failover_ms = 0;
-  s_route_profile_last_ms = 0;
+  s_route_last_failover_mono_ms = 0;
+  s_route_profile_last_mono_ms = 0;
   s_route_profile_version[0] = '\0';
   if (base && base[0]) {
     copy_base_url(s_route_bases[0], sizeof(s_route_bases[0]), base);
@@ -1234,16 +1255,16 @@ static int route_failover_next(const char *reason) {
     runtime_state_unlock();
     return 0;
   }
-  now = unix_ms_now();
-  if (s_route_last_failover_ms > 0 &&
-      now - s_route_last_failover_ms < s_route_failover_cooldown_ms) {
+  now = monotonic_ms_now();
+  if (s_route_last_failover_mono_ms > 0 &&
+      now - s_route_last_failover_mono_ms < s_route_failover_cooldown_ms) {
     runtime_state_unlock();
     return 0;
   }
   s_route_active = (s_route_active + 1) % s_route_count;
   route_apply_active();
   s_route_failures = 0;
-  s_route_last_failover_ms = now;
+  s_route_last_failover_mono_ms = now;
   s_route_failover_count++;
   s_control_hello_ok = 0;
   route_active = s_route_active;
@@ -1287,6 +1308,32 @@ void edr_ingest_http_configure_request_signing(const EdrRequestSigningConfig *cf
   runtime_state_unlock();
 }
 
+static int current_task_scope(const char *command_id, EdrEgressTaskScope *out) {
+  int rc = edr_command_state_task_scope(command_id, out);
+  if (rc) {
+    fprintf(stderr, "[attack_surface] scope_owner_denied rc=%d\n", rc);
+    return rc;
+  }
+  if (strcmp(out->operation, "attack_surface")) return rc;
+  const EdrConfig *cfg = edr_command_get_config();
+  if (!cfg || !cfg->attack_surface.enabled) {
+    fprintf(stderr, "[attack_surface] current_config_denied present=%d enabled=%d\n",
+            cfg != NULL, cfg ? cfg->attack_surface.enabled : 0);
+    return EDR_EGRESS_REQUEST_DENIED;
+  }
+  const int enabled[] = {
+    cfg->attack_surface.listeners_enabled, cfg->attack_surface.public_service_enabled,
+    cfg->attack_surface.local_admins_enabled, cfg->attack_surface.services_enabled,
+    cfg->attack_surface.shares_enabled, cfg->attack_surface.browser_enabled,
+    cfg->attack_surface.software_enabled, cfg->attack_surface.defender_enabled,
+    cfg->attack_surface.egress_enabled
+  };
+  for (unsigned bit = 0; bit < 9; ++bit) {
+    if (!enabled[bit]) out->collection_mask &= ~(1u << bit);
+  }
+  return 0;
+}
+
 void edr_ingest_http_configure(const char *rest_base, const char *tenant_id, const char *user_id,
                                 const char *bearer, const char *endpoint_id, const char *agent_version,
                                 const char *ca_file, const char *client_cert_file,
@@ -1296,7 +1343,7 @@ void edr_ingest_http_configure(const char *rest_base, const char *tenant_id, con
                                 const char *proxy_mode,
                                 const char *proxy_url, const char *relay_url) {
   edr_egress_set_command_result_validator(edr_command_state_result_authorized);
-  edr_egress_set_task_scope_lookup(edr_command_state_task_scope);
+  edr_egress_set_task_scope_lookup(current_task_scope);
   edr_egress_set_upgrade_log_validator(edr_agent_update_log_authorized);
   const char *relay_effective = getenv("EDR_RELAY_URL");
   const char *proxy_mode_effective = getenv("EDR_PROXY_MODE");
@@ -1332,11 +1379,11 @@ void edr_ingest_http_configure(const char *rest_base, const char *tenant_id, con
   snprintf(s_data_plane_compression, sizeof(s_data_plane_compression), "%s",
            env_str_default("EDR_DATA_PLANE_COMPRESSION", "identity"));
   s_circuit_open = 0;
-  s_circuit_until_ms = 0;
+  s_circuit_until_mono_ms = 0;
   s_circuit_reason[0] = '\0';
   s_consecutive_failures = 0;
   s_control_hello_ok = 0;
-  s_control_hello_last_ms = 0;
+  s_control_hello_last_mono_ms = 0;
   if (!relay_effective || !relay_effective[0]) {
     relay_effective = relay_url;
   }
@@ -1443,6 +1490,30 @@ static int alert_window_transport_configured(void) {
          (!strcmp(s_mtls_status, "schannel_store_ready") || !strcmp(s_mtls_status, "pem_ready"));
 }
 
+static int alert_file_metadata_delivery_header(const char *method, const char *target) {
+#ifdef __linux__
+  if (!method || strcmp(method, "GET") || !target) return 0;
+  const char *path = target;
+  if (!strncmp(target, "https://", 8)) path = strchr(target + 8, '/');
+  if (!path) return 0;
+  const char *query = strchr(path, '?');
+  size_t length = query ? (size_t)(query - path) : strlen(path);
+  static const char poll[] = "/api/v1/ingest/poll-commands";
+  static const char stream[] = "/api/v1/ingest/control/stream";
+  if (!((length == sizeof(poll) - 1 && !memcmp(path, poll, length)) ||
+        (length == sizeof(stream) - 1 && !memcmp(path, stream, length)))) return 0;
+  const EdrConfig *cfg = edr_command_get_config();
+  const char *allow_unsigned = getenv("EDR_COMMAND_ALLOW_UNSIGNED");
+  return cfg && (!allow_unsigned || allow_unsigned[0] != '1') &&
+      (cfg->command.signing_public_key_pem[0] || cfg->command.signing_public_key_path[0]) &&
+      alert_window_transport_configured();
+#else
+  (void)method;
+  (void)target;
+  return 0;
+#endif
+}
+
 int edr_ingest_http_configured(void) {
   runtime_state_lock();
   int configured = s_rest[0] != 0 && s_endpoint[0] != 0;
@@ -1544,6 +1615,7 @@ void edr_ingest_http_get_runtime(EdrIngestHttpRuntime *out) {
   if (!out) {
     return;
   }
+  (void)edr_ingest_http_circuit_open();
   int stream_lease_valid = control_stream_ready_lease_valid();
   int data_http2_enabled = http2_client_enabled();
   int data_http2_required = http2_required();
@@ -1551,6 +1623,8 @@ void edr_ingest_http_get_runtime(EdrIngestHttpRuntime *out) {
   int control_h2_required = control_http2_required();
   int control_h1_fallback = control_http1_fallback_enabled();
   runtime_state_lock();
+  int64_t now_mono_ms = monotonic_ms_now();
+  int64_t now_unix_ms = unix_ms_now();
   int64_t stream_last_activity_ms = s_control_stream_last_activity_ms;
   memset(out, 0, sizeof(*out));
   out->configured = edr_ingest_http_configured();
@@ -1573,12 +1647,11 @@ void edr_ingest_http_get_runtime(EdrIngestHttpRuntime *out) {
   out->long_poll_last_success_unix_ms = s_long_poll_last_success_ms;
   out->long_poll_last_failure_unix_ms = s_long_poll_last_failure_ms;
   {
-    int64_t now_ms = unix_ms_now();
     int64_t freshness_ms = (int64_t)(s_poll_backoff_ms > 60000 ? s_poll_backoff_ms : 60000) * 2;
+    int64_t age_ms = now_mono_ms - s_long_poll_last_success_mono_ms;
     out->long_poll_ready = s_long_poll_fallback_cfg &&
-                           s_long_poll_last_success_ms > 0 &&
-                           s_long_poll_last_success_ms >= s_long_poll_last_failure_ms &&
-                           now_ms - s_long_poll_last_success_ms <= freshness_ms;
+                           s_long_poll_last_success_mono_ms > 0 &&
+                           age_ms >= 0 && age_ms <= freshness_ms;
   }
   out->report_events_v2_enabled = s_report_events_v2_enabled_cfg;
   out->zstd_requested = strcmp(s_data_plane_compression, "zstd") == 0 || s_control_zstd;
@@ -1598,7 +1671,7 @@ void edr_ingest_http_get_runtime(EdrIngestHttpRuntime *out) {
   out->poll_backoff_ms = s_poll_backoff_ms;
   out->ws_backoff_ms = s_ws_backoff_ms;
   out->circuit_open = s_circuit_open ? 1 : 0;
-  out->circuit_until_unix_ms = s_circuit_until_ms;
+  out->circuit_until_unix_ms = deadline_unix_ms(s_circuit_until_mono_ms, now_mono_ms, now_unix_ms);
   out->ok_count = s_http_ok;
   out->fail_count = s_http_fail;
   out->http_request_ok_count = s_http_request_ok;
@@ -1623,7 +1696,10 @@ void edr_ingest_http_get_runtime(EdrIngestHttpRuntime *out) {
   out->control_stream_lease_expired_count = s_control_stream_lease_expired;
   out->control_stream_last_activity_unix_ms = stream_last_activity_ms;
   out->control_stream_lease_deadline_unix_ms =
-      stream_last_activity_ms > 0 ? stream_last_activity_ms + control_stream_lease_ms() : 0;
+      s_control_stream_last_activity_mono_ms > 0
+          ? deadline_unix_ms(s_control_stream_last_activity_mono_ms + control_stream_lease_ms(),
+                             now_mono_ms, now_unix_ms)
+          : 0;
   out->control_ack_ok_count = s_control_ack_ok;
   out->control_ack_fail_count = s_control_ack_fail;
   out->control_ack_retry_attempt_count = s_control_ack_retry_attempt;
@@ -1706,7 +1782,7 @@ void edr_ingest_http_get_runtime(EdrIngestHttpRuntime *out) {
   out->zstd_raw_bytes = s_zstd_raw_bytes;
   out->zstd_wire_bytes = s_zstd_wire_bytes;
   out->zstd_dict_bytes = s_zstd_dict_bytes;
-  budget_refresh_window_locked();
+  edr_http_budget_refresh(&s_http_budget, now_mono_ms);
   out->requests_this_minute = (unsigned long)s_http_budget.requests;
   out->request_limit_per_minute = request_limit_per_minute();
   out->bytes_this_minute = s_http_budget.bytes;
@@ -1775,7 +1851,7 @@ void edr_ingest_http_apply_telemetry_profile(const char *dict_ver, const char *s
     s_control_backpressure_enabled = backpressure_enabled ? 1 : 0;
   }
   s_control_hello_ok = 1;
-  s_control_hello_last_ms = unix_ms_now();
+  s_control_hello_last_mono_ms = monotonic_ms_now();
   applied_sampling = s_control_sampling_pct;
   runtime_state_unlock();
   edr_transport_v2_apply_profile(dict_ver, schema_ver, profile_id, h2, zstd, qos_dscp,
@@ -2945,6 +3021,7 @@ static int append_request_headers(char *req, size_t cap, const char *method, con
   spec.bearer_token = s_bearer;
   spec.permission_set = "telemetry:write,endpoint:attack_surface_report";
   spec.keepalive = http_keepalive_enabled();
+  spec.alert_file_metadata = alert_file_metadata_delivery_header(method, path);
   return edr_http_build_request_headers(&spec, unix_ms_now(), req, cap);
 }
 
@@ -3024,6 +3101,8 @@ static long parse_content_length_header(const char *headers) {
 }
 
 static int headers_connection_close(const char *headers) {
+  /* HTTP/1.0 responses do not participate in the native keepalive pool. */
+  if (ascii_starts_ci(headers, "HTTP/1.0 ")) return 1;
   const char *p = ascii_find_ci(headers, "\r\nconnection:");
   if (!p && ascii_starts_ci(headers, "connection:")) p = headers;
   if (!p) return 0;
@@ -3390,8 +3469,8 @@ static int http_conn_matches_locked(const char *host, int port, int https) {
     return 0;
   }
   if (!s_http_conn.active || s_http_conn.fd == EDR_SOCKET_INVALID) return 0;
-  idle_ms = unix_ms_now() - s_http_conn.last_used_ms;
-  if (idle_ms > (int64_t)env_ul_clamped("EDR_HTTP_KEEPALIVE_IDLE_MS", 30000ul, 1000ul, 300000ul)) {
+  idle_ms = monotonic_ms_now() - s_http_conn.last_used_mono_ms;
+  if (idle_ms < 0 || idle_ms > (int64_t)env_ul_clamped("EDR_HTTP_KEEPALIVE_IDLE_MS", 30000ul, 1000ul, 300000ul)) {
     http_conn_close_locked();
     return 0;
   }
@@ -3468,7 +3547,7 @@ static int http_conn_open_new(EdrHttpConn *conn, const char *host, int port, int
   }
 #endif
   conn->active = 1;
-  conn->last_used_ms = unix_ms_now();
+  conn->last_used_mono_ms = monotonic_ms_now();
   return 0;
 }
 
@@ -3580,7 +3659,6 @@ typedef struct EdrCurlMultiJob {
   CURLcode result;
   long response_code;
   int h2;
-  EdrCurlStreamCtx *stream_ctx;
   struct EdrCurlMultiJob *next;
 } EdrCurlMultiJob;
 
@@ -3634,7 +3712,7 @@ static void note_http2_cert_problem(int required) {
   int should_warn = 0;
   runtime_state_lock();
   s_http2_cert_error_count++;
-  s_http2_cert_problem_retry_after_ms = unix_ms_now() + (int64_t)cooldown;
+  s_http2_cert_problem_retry_after_mono_ms = monotonic_ms_now() + (int64_t)cooldown;
   if (!s_http2_cert_problem_warned) {
     s_http2_cert_problem_warned = 1;
     should_warn = 1;
@@ -3734,8 +3812,7 @@ static void curl_multi_complete_job(CURLM *multi, EdrCurlMultiJob *job, CURLcode
   }
   /* This worker is the HTTP/2 attempt. A successful HTTP/1.1 response must
    * return to the caller as a downgrade so fallback and health stay honest. */
-  ok = result == CURLE_OK && job->response_code >= 200 && job->response_code < 300 &&
-       (!job->stream_ctx || !job->stream_ctx->failed) && job->h2;
+  ok = result == CURLE_OK && job->response_code >= 200 && job->response_code < 300 && job->h2;
   job->status = ok ? 0 : -1;
   runtime_state_lock();
   if (ok) {
@@ -3747,16 +3824,16 @@ static void curl_multi_complete_job(CURLM *multi, EdrCurlMultiJob *job, CURLcode
   }
   runtime_state_unlock();
   if (!ok) {
-    note_http2_failure_reason(job->stream_ctx ? "stream-multiplex" : "request-multiplex",
+    note_http2_failure_reason("request-multiplex",
                               result, job->response_code, job->h2, NULL);
     if (curl_result_is_tls_cert_problem(result)) {
       note_http2_cert_problem(required);
     }
     fprintf(stderr,
             "[transport] HTTP/2 request failed result=%d(%s) http_status=%ld h2=%d "
-            "http2_required=%d stream=%d\n",
+            "http2_required=%d\n",
             (int)result, curl_easy_strerror(result), job->response_code, job->h2,
-            required, job->stream_ctx ? 1 : 0);
+            required);
   }
   curl_multi_lock();
   if (s_curl_multi_active_count > 0u) {
@@ -3880,14 +3957,13 @@ static int curl_multi_worker_start(void) {
   return 1;
 }
 
-static int curl_h2_multi_perform(CURL *curl, EdrCurlStreamCtx *stream_ctx) {
+static int curl_h2_multi_perform(CURL *curl) {
   EdrCurlMultiJob job;
   if (!curl || !curl_h2_multiplex_enabled() || !curl_multi_worker_start()) {
     return -2;
   }
   memset(&job, 0, sizeof(job));
   job.easy = curl;
-  job.stream_ctx = stream_ctx;
   curl_easy_setopt(curl, CURLOPT_PRIVATE, &job);
   curl_multi_lock();
   if (s_curl_multi_pending_tail) {
@@ -4010,7 +4086,8 @@ static struct curl_slist *curl_append_signature_headers(struct curl_slist *heade
 /* libcurl does not enforce application request signatures. Require all
  * generated fields before sending this protected body on either HTTP version. */
 static int window_curl_headers_ready(const char *url, const struct curl_slist *headers) {
-  if (!strstr(url, "/" EDR_ALERT_WINDOW_RESULT_SUFFIX)) return 1;
+  if (!strstr(url, "/" EDR_ALERT_WINDOW_RESULT_SUFFIX) &&
+      !strstr(url, "/" EDR_ALERT_FILE_METADATA_RESULT_SUFFIX)) return 1;
   static const char *const keys[] = {"Authorization: Bearer ", "X-EDR-Signature-Version: ", "X-EDR-Key-ID: ",
      "X-EDR-Timestamp-Ms: ", "X-EDR-Nonce: ", "X-EDR-Content-SHA256: ", "X-EDR-Signature: "};
   for (size_t i = 0; i < sizeof(keys)/sizeof(keys[0]); i++) {
@@ -4211,15 +4288,15 @@ static int curl_h2_allowed_for_url(const char *url) {
       !env_bool_default("EDR_SCHANNEL_MTLS_HTTP2", 1)) {
     if (!s_http2_cert_problem_warned) {
       s_http2_cert_problem_warned = 1;
-      s_http2_cert_problem_retry_after_ms = unix_ms_now() + (int64_t)h2_cert_problem_retry_cooldown_ms();
+      s_http2_cert_problem_retry_after_mono_ms = monotonic_ms_now() + (int64_t)h2_cert_problem_retry_cooldown_ms();
       fprintf(stderr,
               "[transport] Schannel store-backed mTLS HTTP/2 disabled by "
               "EDR_SCHANNEL_MTLS_HTTP2=0; using HTTP/1.1 fallback\n");
     }
     return 0;
   }
-  if (!http2_required_for_url(url) && s_http2_cert_problem_retry_after_ms > 0 &&
-      unix_ms_now() < s_http2_cert_problem_retry_after_ms) {
+  if (!http2_required_for_url(url) && s_http2_cert_problem_retry_after_mono_ms > 0 &&
+      monotonic_ms_now() < s_http2_cert_problem_retry_after_mono_ms) {
     return 0;
   }
   return 1;
@@ -4254,6 +4331,8 @@ static int curl_h2_request(const char *method, const char *url, const char *cont
   rb.cap = resp_body_cap;
   headers = curl_common_headers(content_type);
   headers = curl_append_signature_headers(headers, method, url, body, body_len);
+  if (alert_file_metadata_delivery_header(method, url))
+    headers = curl_slist_append(headers, "X-EDR-Alert-File-Metadata-V1: 1");
   if (!window_curl_headers_ready(url,headers)) {
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
@@ -4277,7 +4356,7 @@ static int curl_h2_request(const char *method, const char *url, const char *cont
     }
   }
   {
-    int mrc = curl_h2_multi_perform(curl, NULL);
+    int mrc = curl_h2_multi_perform(curl);
     if (mrc != -2) {
       curl_slist_free_all(headers);
       curl_easy_cleanup(curl);
@@ -4342,6 +4421,8 @@ static int curl_h1_request(const char *method, const char *url, const char *cont
   rb.cap = resp_body_cap;
   headers = curl_common_headers(content_type);
   headers = curl_append_signature_headers(headers, method, url, body, body_len);
+  if (alert_file_metadata_delivery_header(method, url))
+    headers = curl_slist_append(headers, "X-EDR-Alert-File-Metadata-V1: 1");
   if (!window_curl_headers_ready(url,headers)) {
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
@@ -4416,6 +4497,8 @@ static int curl_h2_stream_loop(const char *url) {
   headers = curl_common_headers(NULL);
   headers = curl_append_signature_headers(headers, "GET", url, NULL, 0u);
   headers = curl_slist_append(headers, "Accept: application/x-ndjson");
+  if (alert_file_metadata_delivery_header("GET", url))
+    headers = curl_slist_append(headers, "X-EDR-Alert-File-Metadata-V1: 1");
   headers = curl_slist_append(headers, "Cache-Control: no-cache");
   curl_apply_common_options(curl, url, headers, 0L);
   curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
@@ -4425,14 +4508,8 @@ static int curl_h2_stream_loop(const char *url) {
   curl_easy_setopt(curl, CURLOPT_HEADERDATA, &ctx);
   curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
   curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, (long)env_ul_clamped("EDR_HTTP2_STREAM_LOW_SPEED_S", 120ul, 30ul, 3600ul));
-  {
-    int mrc = curl_h2_multi_perform(curl, &ctx);
-    if (mrc != -2) {
-      curl_slist_free_all(headers);
-      curl_easy_cleanup(curl);
-      return mrc;
-    }
-  }
+  /* Dispatch runs in the stream callback and synchronously posts command ACKs.
+   * Keep the stream on its control thread so the shared worker can send them. */
   cc = curl_easy_perform(curl);
   h2 = curl_note_http_version(curl);
   (void)curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
@@ -4484,6 +4561,8 @@ static int curl_h1_stream_loop(const char *url) {
   headers = curl_common_headers(NULL);
   headers = curl_append_signature_headers(headers, "GET", url, NULL, 0u);
   headers = curl_slist_append(headers, "Accept: application/x-ndjson");
+  if (alert_file_metadata_delivery_header("GET", url))
+    headers = curl_slist_append(headers, "X-EDR-Alert-File-Metadata-V1: 1");
   headers = curl_slist_append(headers, "Cache-Control: no-cache");
   http_version = (long)CURL_HTTP_VERSION_1_1;
   curl_apply_common_options_ex(curl, url, headers, 0L, http_version);
@@ -4555,7 +4634,7 @@ static EdrHttpAttemptOutcome native_request_transmit(
                                          ctx->resp_body, ctx->resp_body_cap,
                                          &reusable);
   if (outcome == EDR_HTTP_ATTEMPT_SUCCESS) {
-    conn->last_used_ms = unix_ms_now();
+    conn->last_used_mono_ms = monotonic_ms_now();
     if (!reusable || !http_keepalive_enabled()) {
       http_conn_close_locked();
     }
@@ -4584,6 +4663,14 @@ static int native_request_ex(const char *method, const char *url, const char *co
     int ready = https && !strcmp(path, "/api/v1/" EDR_ALERT_WINDOW_RESULT_SUFFIX) && alert_window_transport_configured();
     runtime_state_unlock();
     if (!ready) return record_egress_decision(EDR_EGRESS_REQUEST_DENIED, "alert_window_secure_transport_required");
+  }
+  if (!strcmp(path, "/api/v1/" EDR_ALERT_FILE_METADATA_RESULT_SUFFIX) ||
+      !strcmp(path, "/" EDR_ALERT_FILE_METADATA_RESULT_SUFFIX)) {
+    runtime_state_lock();
+    int ready = https && !strcmp(path, "/api/v1/" EDR_ALERT_FILE_METADATA_RESULT_SUFFIX) &&
+        alert_window_transport_configured();
+    runtime_state_unlock();
+    if (!ready) return record_egress_decision(EDR_EGRESS_REQUEST_DENIED, "file_metadata_secure_transport_required");
   }
   if (https && http2_enabled_for_url(url)) {
 #ifdef EDR_HAVE_CURL_HTTP2
@@ -4657,6 +4744,7 @@ static int native_request_ex(const char *method, const char *url, const char *co
   request_spec.bearer_token = s_bearer;
   request_spec.permission_set = "telemetry:write,endpoint:attack_surface_report";
   request_spec.keepalive = http_keepalive_enabled();
+  request_spec.alert_file_metadata = https && alert_file_metadata_delivery_header(method, path);
   http_lock();
   EdrHttpAttemptOutcome outcome =
       edr_http_execute_request_attempts(&request_spec, 2u,
@@ -4747,7 +4835,8 @@ static int request_to_suffix_ex(const char *method, const char *suffix, const ch
   }
   char last_error[sizeof(s_last_error)];
   runtime_string_copy(last_error, sizeof(last_error), s_last_error);
-  if (!strcmp(suffix, EDR_ALERT_WINDOW_RESULT_SUFFIX)) {
+  if (!strcmp(suffix, EDR_ALERT_WINDOW_RESULT_SUFFIX) ||
+      !strcmp(suffix, EDR_ALERT_FILE_METADATA_RESULT_SUFFIX)) {
     /* A proxy may echo request bytes. Never copy its body to diagnostics. */
     if (out_body && out_cap) out_body[0] = 0;
   }
@@ -4871,7 +4960,7 @@ static int edr_ingest_http_refresh_route_profile(int force) {
   char primary[512];
   char version[96];
   int64_t v = 0;
-  int64_t now = unix_ms_now();
+  int64_t now = monotonic_ms_now();
   int64_t interval_ms = (int64_t)env_ul_clamped("EDR_ROUTE_PROFILE_REFRESH_MS", 300000ul, 30000ul, 3600000ul);
   if (!edr_ingest_http_configured()) {
     return -1;
@@ -4881,11 +4970,11 @@ static int edr_ingest_http_refresh_route_profile(int force) {
     runtime_state_unlock();
     return -1;
   }
-  if (!force && s_route_profile_last_ms > 0 && now - s_route_profile_last_ms < interval_ms) {
+  if (!force && s_route_profile_last_mono_ms > 0 && now - s_route_profile_last_mono_ms < interval_ms) {
     runtime_state_unlock();
     return 0;
   }
-  s_route_profile_last_ms = now;
+  s_route_profile_last_mono_ms = now;
   snprintf(suffix, sizeof(suffix), "agent/comms-route-profile?endpoint_id=%s&tenant_id=%s",
            s_endpoint, s_tenant);
   runtime_state_unlock();
@@ -5012,7 +5101,7 @@ static int native_get_to_file(const char *url, FILE *out, size_t max_bytes,
     }
     if (response_outcome == EDR_HTTP_ATTEMPT_SUCCESS) {
       rc = not_modified ? 1 : 0;
-      conn->last_used_ms = unix_ms_now();
+      conn->last_used_mono_ms = monotonic_ms_now();
       socket_set_timeout_ms(conn->fd, (int)env_ul_clamped(
           "EDR_HTTP_SOCKET_TIMEOUT_MS", 10000ul, 1000ul, 120000ul));
       if (!reusable || !http_keepalive_enabled()) {
@@ -5880,7 +5969,7 @@ static long command_result_http_status_from_error(const char *error) {
   return status ? strtol(status + strlen("status="), NULL, 10) : 0;
 }
 
-static void command_result_note_delivery_failure(const char *response, int window) {
+static void command_result_note_delivery_failure(const char *response, int window, int file_metadata) {
   char transport_error[sizeof(s_last_error)];
   runtime_string_copy(transport_error, sizeof(transport_error), s_last_error);
   long status = command_result_http_status_from_error(transport_error);
@@ -5902,7 +5991,8 @@ static void command_result_note_delivery_failure(const char *response, int windo
   s_last_command_result_retryable =
       strncmp(transport_error, "egress_denied:", 14u) != 0 &&
       !(status >= 400 && status < 500 && status != 408 && status != 429 &&
-        !(window && (status == 404 || status == 405)));
+        !(window && (status == 404 || status == 405)) &&
+        !(file_metadata && status == 404));
   if (status > 0 || code[0] || message[0]) {
     snprintf(s_last_command_result_error, sizeof(s_last_command_result_error),
              "HTTP %ld %s%s%s", status,
@@ -5936,6 +6026,10 @@ int edr_ingest_http_post_command_result_typed(const char *command_id, const char
   int rc;
   int application_ack_missing = 0;
   int window = command_type && !strcmp(command_type, EDR_ALERT_WINDOW_COMMAND);
+  int file_metadata = command_type && !strcmp(command_type, "alert_file_metadata_v1");
+  int scoped_receipt = window || file_metadata;
+  const char *result_suffix = file_metadata ? EDR_ALERT_FILE_METADATA_RESULT_SUFFIX :
+      window ? EDR_ALERT_WINDOW_RESULT_SUFFIX : "ingest/report-command-result";
   if (!edr_ingest_http_configured() || !command_id || !command_id[0]) {
     return -1;
   }
@@ -5944,7 +6038,7 @@ int edr_ingest_http_post_command_result_typed(const char *command_id, const char
    * path remains disabled until it has an equivalent result_ack protocol. */
   body = edr_command_result_http_json(
       s_endpoint, s_agent_ver, command_id, command_type, execution_status,
-      exit_code, detail_utf8, window && meta ? meta->result_finished_unix_ms : unix_ms_now(),
+      exit_code, detail_utf8, scoped_receipt && meta ? meta->result_finished_unix_ms : unix_ms_now(),
       meta ? meta->soar_correlation_id : "",
       meta ? meta->playbook_run_id : "",
       meta ? meta->playbook_step_id : "");
@@ -5953,13 +6047,13 @@ int edr_ingest_http_post_command_result_typed(const char *command_id, const char
   }
   /* The transport bounds copies and appends NUL. A full buffer or an
    * embedded NUL must never turn a prefix into an authoritative ACK. */
-  if (window) memset(response, 0xa5, sizeof(response));
+  if (scoped_receipt) memset(response, 0xa5, sizeof(response));
   response[0] = '\0';
-  rc = request_to_suffix("POST", window ? EDR_ALERT_WINDOW_RESULT_SUFFIX : "ingest/report-command-result", "application/json",
+  rc = request_to_suffix("POST", result_suffix, "application/json",
                          body, strlen(body), response, sizeof(response));
   if (rc == 0) {
     int ack;
-    if (window) {
+    if (scoped_receipt) {
       size_t end = strlen(response);
       int complete = end < sizeof(response) - 1;
       for (size_t i = end + 1; complete && i < sizeof(response); ++i)
@@ -5998,7 +6092,7 @@ int edr_ingest_http_post_command_result_typed(const char *command_id, const char
   if (rc == EDR_EGRESS_AUTHORIZATION_EXPIRED || rc == EDR_EGRESS_LOCAL_STATE_FAILURE) return rc;
   if (rc != 0) {
     if (!application_ack_missing) {
-      command_result_note_delivery_failure(window ? NULL : response, window);
+      command_result_note_delivery_failure(scoped_receipt ? NULL : response, window, file_metadata);
     }
     runtime_state_lock();
     int retryable = s_last_command_result_retryable;
@@ -6293,7 +6387,7 @@ static int curl_upload_multipart_file(const char *command_id, const char *upload
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_buffer_cb);
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &out);
   if (!force_mtls_http1) {
-    int mrc = curl_h2_multi_perform(curl, NULL);
+    int mrc = curl_h2_multi_perform(curl);
     if (mrc != -2) {
       curl_slist_free_all(headers);
       curl_mime_free(mime);
@@ -6799,7 +6893,7 @@ static int edr_ingest_http_control_hello_once(void) {
   int zstd_profile;
   int backpressure_profile;
   unsigned sampling_profile;
-  int64_t now = unix_ms_now();
+  int64_t now = monotonic_ms_now();
   int retry_ms = (int)env_ul_clamped("EDR_CONTROL_HELLO_RETRY_MS", 30000ul, 5000ul, 300000ul);
   if (!edr_ingest_http_configured()) {
     return -1;
@@ -6808,11 +6902,11 @@ static int edr_ingest_http_control_hello_once(void) {
     return 0;
   }
   runtime_state_lock();
-  if (s_control_hello_last_ms > 0 && now - s_control_hello_last_ms < (int64_t)retry_ms) {
+  if (s_control_hello_last_mono_ms > 0 && now - s_control_hello_last_mono_ms < (int64_t)retry_ms) {
     runtime_state_unlock();
     return -1;
   }
-  s_control_hello_last_ms = now;
+  s_control_hello_last_mono_ms = now;
   snprintf(endpoint_raw, sizeof(endpoint_raw), "%s", s_endpoint);
   snprintf(agent_raw, sizeof(agent_raw), "%s", s_agent_ver);
   snprintf(policy_raw, sizeof(policy_raw), "%s", s_policy_version[0] ? s_policy_version : "local");
@@ -6957,7 +7051,7 @@ static int control_stream_next_backoff_ms(int current_ms) {
 static int control_stream_try_schannel_http1(int *backoff_ms, const char *fallback_reason) {
   char stream_url[1400];
   int h1rc;
-  int64_t connected_at_ms;
+  int64_t connected_at_mono_ms;
   if (!backoff_ms || !control_http1_fallback_enabled()) {
     return 0;
   }
@@ -6980,10 +7074,10 @@ static int control_stream_try_schannel_http1(int *backoff_ms, const char *fallba
     fprintf(stderr, "[ingest-stream] HTTP/1.1 control stream connecting endpoint=%s transport=schannel\n",
             s_endpoint);
   }
-  connected_at_ms = unix_ms_now();
+  connected_at_mono_ms = monotonic_ms_now();
   h1rc = curl_h1_stream_loop(stream_url);
   if (h1rc == 0) {
-    int64_t connected_for_ms = unix_ms_now() - connected_at_ms;
+    int64_t connected_for_ms = monotonic_ms_now() - connected_at_mono_ms;
     int stable_ms = (int)env_ul_clamped("EDR_CONTROL_STREAM_STABLE_MS", 30000ul, 5000ul, 600000ul);
     int verified = runtime_int_get(&s_stream_verified);
     runtime_stream_state_set(0, 0);
@@ -7024,7 +7118,7 @@ static void *control_ws_thread(void *arg)
 #endif
 {
   int backoff_ms = 5000;
-  int64_t connected_at_ms = 0;
+  int64_t connected_at_mono_ms = 0;
   (void)arg;
   runtime_int_set(&s_ws_backoff_ms, backoff_ms);
   while (runtime_int_get(&s_poll_run)) {
@@ -7054,7 +7148,7 @@ static void *control_ws_thread(void *arg)
     }
 #endif
 #ifdef EDR_HAVE_CURL_HTTP2
-    if (control_http2_client_enabled() && unix_ms_now() >= s_h2_stream_retry_after_ms) {
+    if (control_http2_client_enabled() && monotonic_ms_now() >= s_h2_stream_retry_after_mono_ms) {
       char stream_url[1400];
       int h2rc;
       if (!build_control_stream_url(stream_url, sizeof(stream_url))) {
@@ -7072,10 +7166,10 @@ static void *control_ws_thread(void *arg)
       backoff_ms = 5000;
       runtime_int_set(&s_ws_backoff_ms, 0);
       fprintf(stderr, "[ingest-stream] HTTP/2 control stream connecting endpoint=%s\n", s_endpoint);
-      connected_at_ms = unix_ms_now();
+      connected_at_mono_ms = monotonic_ms_now();
       h2rc = curl_h2_stream_loop(stream_url);
       if (h2rc == 0) {
-        int64_t connected_for_ms = unix_ms_now() - connected_at_ms;
+        int64_t connected_for_ms = monotonic_ms_now() - connected_at_mono_ms;
         int stable_ms = (int)env_ul_clamped("EDR_CONTROL_STREAM_STABLE_MS", 30000ul, 5000ul, 600000ul);
         int verified = runtime_int_get(&s_stream_verified);
         runtime_stream_state_set(0, 0);
@@ -7101,7 +7195,7 @@ static void *control_ws_thread(void *arg)
       note_control_stream_failure();
       runtime_string_set(s_control_stream_status, sizeof(s_control_stream_status), "h2_failed");
       (void)route_note_failure("h2_stream_failed");
-      s_h2_stream_retry_after_ms = unix_ms_now() + (int64_t)h2_stream_retry_cooldown_ms();
+      s_h2_stream_retry_after_mono_ms = monotonic_ms_now() + (int64_t)h2_stream_retry_cooldown_ms();
       if (control_http2_required()) {
         runtime_int_set(&s_ws_backoff_ms, backoff_ms);
         sleep_poll_ms(control_stream_reconnect_sleep_ms(backoff_ms));
@@ -7168,7 +7262,7 @@ static void *control_ws_thread(void *arg)
     }
     runtime_stream_state_set(0, 0);
     runtime_string_set(s_control_stream_status, sizeof(s_control_stream_status), "connected_pending_hello");
-    connected_at_ms = unix_ms_now();
+    connected_at_mono_ms = monotonic_ms_now();
     backoff_ms = 5000;
     runtime_int_set(&s_ws_backoff_ms, 0);
     fprintf(stderr, "[ingest-stream] control stream connected endpoint=%s\n", s_endpoint);
@@ -7180,7 +7274,7 @@ static void *control_ws_thread(void *arg)
     ws_close_conn(&conn);
     net_done();
     if (runtime_int_get(&s_poll_run)) {
-      int64_t connected_for_ms = unix_ms_now() - connected_at_ms;
+      int64_t connected_for_ms = monotonic_ms_now() - connected_at_mono_ms;
       int stable_ms = (int)env_ul_clamped("EDR_CONTROL_STREAM_STABLE_MS", 30000ul, 5000ul, 600000ul);
       fprintf(stderr,
               "[ingest-stream] control stream disconnected; HTTP long-poll fallback remains %s\n",
@@ -7389,18 +7483,8 @@ void edr_ingest_http_cancel_inflight(void) {
 #endif
 }
 
-static uint64_t ingest_stop_monotonic_ms(void) {
-#ifdef _WIN32
-  return (uint64_t)GetTickCount64();
-#else
-  struct timespec now;
-  if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0u;
-  return (uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u;
-#endif
-}
-
 static uint32_t ingest_stop_remaining_ms(uint64_t started_ms, uint32_t timeout_ms) {
-  uint64_t now = ingest_stop_monotonic_ms();
+  uint64_t now = (uint64_t)monotonic_ms_now();
   uint64_t elapsed = now >= started_ms ? now - started_ms : 0u;
   return elapsed >= timeout_ms ? 0u : timeout_ms - (uint32_t)elapsed;
 }
@@ -7410,7 +7494,7 @@ int edr_ingest_http_stop_command_poll_timeout(uint32_t timeout_ms) {
   if (!s_poll_started && !s_poll_thread_created && !s_ws_started) {
     return 1;
   }
-  uint64_t started_ms = ingest_stop_monotonic_ms();
+  uint64_t started_ms = (uint64_t)monotonic_ms_now();
   runtime_int_set(&s_poll_run, 0);
   runtime_stream_state_set(0, 0);
 #ifdef _WIN32

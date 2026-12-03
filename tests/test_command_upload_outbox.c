@@ -45,6 +45,12 @@ static int outbox_test_statvfs(const char *path,struct statvfs *out) {
 #define statvfs(path,out) outbox_test_statvfs(path,out)
 static void env(const char *key, const char *value) { setenv(key, value, 1); }
 #endif
+#ifdef __linux__
+static int random_error,short_random;
+static unsigned random_calls;
+static ssize_t outbox_test_getrandom(void *out,size_t size,unsigned flags);
+#define EDR_UPLOAD_OUTBOX_GETRANDOM outbox_test_getrandom
+#endif
 
 /* Pause the first publisher after its last absent-record read, before its
  * metadata admission. This is a real CRT boundary, not a policy substitute. */
@@ -130,6 +136,15 @@ static FILE *injected_fdopen(int fd, const char *mode) {
 #define fclose injected_fclose
 #define edr_forensic_io_run measured_hash_worker
 #include "../src/command/command_upload_outbox.c"
+#ifdef __linux__
+#undef EDR_UPLOAD_OUTBOX_GETRANDOM
+static ssize_t outbox_test_getrandom(void *out,size_t size,unsigned flags) {
+  assert(flags==0x0001u);random_calls++;
+  if(random_error){errno=random_error;return -1;}
+  if(short_random){memset(out,0xa5,size);return (ssize_t)size-1;}
+  return outbox_os_getrandom(out,size,flags);
+}
+#endif
 #undef edr_forensic_io_run
 #undef edr_forensic_path_file
 #undef fflush
@@ -258,6 +273,9 @@ static void setup(const char *name) {
   upload_calls = upload_fail = terminal_calls = terminal_fail = audits = 0;
   fake_now_ms=1000000; metadata_flushes=0;
   owner_flushes=0;
+#ifdef __linux__
+  random_error=short_random=0;random_calls=0;
+#endif
 }
 static void pending_path(char *path, size_t cap, const char *id) {
   snprintf(path, cap, "%s/upload_%s_%s.pending", dir, id, sha);
@@ -285,6 +303,29 @@ static unsigned temporary_files(void) {
 #endif
   return count;
 }
+#ifdef __linux__
+static void test_random_compatibility(void) {
+  setup("random-compatibility");
+  char path[1200],before[UPLOAD_RECORD_CAP],after[UPLOAD_RECORD_CAP];
+  pending_path(path,sizeof(path),"cmd_random");
+  assert(edr_command_upload_outbox_write_legacy("cmd_random",bundle,sha,"manifest")==0);
+  assert(exists(path) && random_calls==1u && temporary_files()==0u);
+  contents(path,before,sizeof(before));
+  const int failures[]={ENOSYS,EAGAIN,EPERM,EINTR};
+  for(size_t i=0;i<sizeof(failures)/sizeof(failures[0]);i++) {
+    random_error=failures[i];random_calls=0;
+    assert(write_record(path,before,1)!=0 && errno==failures[i]);
+    assert(random_calls==1u && temporary_files()==0u);
+    contents(path,after,sizeof(after));assert(!strcmp(before,after));
+  }
+  random_error=0;short_random=1;random_calls=0;
+  assert(write_record(path,before,1)!=0 && errno==EIO);
+  assert(random_calls==1u && temporary_files()==0u);
+  contents(path,after,sizeof(after));assert(!strcmp(before,after));
+  short_random=0;
+  assert(write_record(path,before,1)==0);
+}
+#endif
 
 static void test_enqueue_failures(void) {
   setup("enqueue"); char path[1200]; pending_path(path, sizeof(path), "cmd_queue");
@@ -1000,6 +1041,12 @@ int main(int argc,char **argv) {
     test_metadata_physical_admission();
     puts("outbox physical admission contract passed"); return 0;
   }
+#ifdef __linux__
+  if(argc==2 && !strcmp(argv[1],"--random-compat")) {
+    test_random_compatibility();puts("outbox random compatibility contract passed");return 0;
+  }
+  test_random_compatibility();
+#endif
   test_ancestor_outbox();
   test_persisted_directory_identity();
 #ifndef _WIN32

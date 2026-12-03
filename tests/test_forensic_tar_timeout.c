@@ -61,14 +61,17 @@ int main(int argc,char **argv) {
     if(fflush(stdout))return 2;
     pause_ms(20000);return 0;
   }
-  assert(argc==1);char root[900],work[1000],archive[1100],source[1100],self[1100];
+  assert(argc==1);char root[900],work[1000],archive[1100],source[1100];
 #ifdef _WIN32
+  char self[1100];
   char temp[780];assert(GetTempPathA(sizeof(temp),temp));
   snprintf(root,sizeof(root),"%star-supervision-%lu",temp,(unsigned long)GetCurrentProcessId());
   assert(_mkdir(root)==0);assert(GetModuleFileNameA(NULL,self,sizeof(self))>0);
 #else
   snprintf(root,sizeof(root),"/tmp/tar-supervision-%lu",(unsigned long)getpid());
-  assert(mkdir(root,0700)==0);assert(realpath(argv[0],self));
+  assert(mkdir(root,0700)==0);
+  char *self=realpath(argv[0],NULL);
+  assert(self);
 #endif
   snprintf(work,sizeof(work),"%s/work",root);assert(response_mkdir_p(work)==0);
   snprintf(source,sizeof(source),"%s/source.txt",work);
@@ -103,6 +106,9 @@ int main(int argc,char **argv) {
   assert(response_make_tar_bundle(work,archive,5000,cancel_when_started,archive)==EDR_DC_ERR_CANCELLED);
   f=fopen(archive,"rb");assert(f);assert(fgetc(f)=='s');assert(fclose(f)==0);assert(remove_synthetic(archive)==0);
   response_tar_test_set_binary(NULL);
+#ifndef _WIN32
+  free(self);
+#endif
   assert(remove(source)==0);
 #ifdef _WIN32
   assert(_rmdir(work)==0);assert(_rmdir(root)==0);

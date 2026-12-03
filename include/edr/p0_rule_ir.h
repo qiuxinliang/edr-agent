@@ -55,6 +55,8 @@ typedef struct {
 
 /* Exact immutable authority: current snapshot or authenticated archived bundle.
  * 1=authorized, 0=missing/mismatched authority, -1=temporary local I/O/resource failure. */
+int edr_p0_rule_ir_object_path_matches(const char *rule_id, const char *bundle_version,
+                                     const char *bundle_sha, uint32_t event_type, const char *object_path);
 int edr_p0_rule_ir_projection_matches(const char *rule_id, const char *bundle_sha,
                                       uint64_t fields, const char *operation);
 

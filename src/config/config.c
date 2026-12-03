@@ -1270,6 +1270,21 @@ static void load_policy_v2(toml_table_t *t, EdrConfig *cfg) {
   policy_bool_value(t, "ransomware_vss", &cfg->policy_v2.ransomware_vss);
   policy_bool_value(t, "ransomware_spread", &cfg->policy_v2.ransomware_spread);
   policy_bool_value(t, "ransomware_honey", &cfg->policy_v2.ransomware_honey);
+  policy_bool_value(t, "ransomware_managed_bait", &cfg->policy_v2.ransomware_managed_bait);
+  toml_datum_t interval = toml_int_in(t, "ransomware_managed_bait_interval_s");
+  if (interval.ok && interval.u.i >= EDR_BAIT_INTERVAL_MIN_S && interval.u.i <= EDR_BAIT_INTERVAL_MAX_S)
+    cfg->policy_v2.ransomware_managed_bait_interval_s = (uint32_t)interval.u.i;
+  toml_datum_t locations = toml_string_in(t, "ransomware_managed_bait_locations");
+  if (locations.ok) {
+    if (strlen(locations.u.s) < sizeof(cfg->policy_v2.ransomware_managed_bait_locations))
+      strcpy(cfg->policy_v2.ransomware_managed_bait_locations, locations.u.s);
+    else
+      strcpy(cfg->policy_v2.ransomware_managed_bait_locations, "-");
+    free(locations.u.s);
+  } else if (toml_raw_in(t, "ransomware_managed_bait_locations")) {
+    /* Invalid input must not fall back to placing the legacy single bait. */
+    strcpy(cfg->policy_v2.ransomware_managed_bait_locations, "-");
+  }
   policy_bool_value(t, "ransomware_forensic", &cfg->policy_v2.ransomware_forensic);
 }
 
@@ -2158,6 +2173,9 @@ void edr_config_apply_defaults(EdrConfig *cfg) {
   cfg->collection.etw_firewall_provider = false;
   cfg->collection.ebpf_enabled = false;
   cfg->collection.auditd_enabled = false;
+  cfg->linux_collectors.inotify = -1;
+  cfg->linux_collectors.auditd = -1;
+  cfg->linux_collectors.ebpf = -1;
   snprintf(cfg->collection.auditd_log_path, sizeof(cfg->collection.auditd_log_path), "%s", "/var/log/audit/audit.log");
   cfg->collection.poll_interval_s = 1;
   cfg->collection.max_event_queue_size = 1024u;
@@ -2214,6 +2232,7 @@ void edr_config_apply_defaults(EdrConfig *cfg) {
   cfg->policy_v2.ransomware_vss = true;
   cfg->policy_v2.ransomware_spread = true;
   cfg->policy_v2.ransomware_honey = true;
+  cfg->policy_v2.ransomware_managed_bait = false;
   cfg->policy_v2.ransomware_forensic = true;
 
   cfg->ave.enabled = true;
@@ -2845,6 +2864,42 @@ static void load_self_protect(toml_table_t *t, EdrConfig *cfg) {
               sizeof(cfg->self_protect.watchdog_heartbeat_path));
 }
 
+unsigned edr_config_linux_collector_mask(const EdrConfig *cfg) {
+  if (!cfg) return 0;
+  const char *audit_env = getenv("EDR_LINUX_AUDITD");
+  bool legacy = cfg->collection.etw_enabled;
+  bool audit = audit_env && audit_env[0] ? audit_env[0] == '1' : cfg->collection.auditd_enabled;
+  unsigned mask = 0;
+  if (cfg->linux_collectors.inotify < 0 ? legacy : cfg->linux_collectors.inotify == 1) {
+    mask |= EDR_LINUX_COLLECT_INOTIFY;
+  }
+  if (cfg->linux_collectors.auditd < 0 ? legacy && audit : cfg->linux_collectors.auditd == 1) {
+    mask |= EDR_LINUX_COLLECT_AUDITD;
+  }
+  if (cfg->linux_collectors.ebpf < 0 ? legacy && cfg->collection.ebpf_enabled : cfg->linux_collectors.ebpf == 1) {
+    mask |= EDR_LINUX_COLLECT_EBPF;
+  }
+  return mask;
+}
+
+static int load_linux_collectors(toml_table_t *table, EdrConfig *cfg) {
+  const struct { const char *key; int *value; } fields[] = {
+    {"inotify_enabled", &cfg->linux_collectors.inotify},
+    {"auditd_enabled", &cfg->linux_collectors.auditd},
+    {"ebpf_enabled", &cfg->linux_collectors.ebpf},
+  };
+  for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
+    if (!toml_key_exists(table, fields[i].key)) continue;
+    toml_datum_t value = toml_bool_in(table, fields[i].key);
+    if (!value.ok) {
+      fprintf(stderr, "[config] linux_collectors.%s must be boolean\n", fields[i].key);
+      return -1;
+    }
+    *fields[i].value = value.u.b ? 1 : 0;
+  }
+  return 0;
+}
+
 EdrError edr_config_load(const char *path, EdrConfig *cfg) {
   if (!cfg) {
     return EDR_ERR_INVALID_ARG;
@@ -2886,6 +2941,13 @@ EdrError edr_config_load(const char *path, EdrConfig *cfg) {
     toml_table_t *t = toml_table_in(root, "collection");
     if (t) {
       load_collection(t, cfg);
+    }
+  }
+  {
+    toml_table_t *t = toml_table_in(root, "linux_collectors");
+    if ((!t && toml_key_exists(root, "linux_collectors")) || (t && load_linux_collectors(t, cfg) != 0)) {
+      toml_free(root);
+      return EDR_ERR_CONFIG_PARSE;
     }
   }
   {
@@ -3109,7 +3171,7 @@ void edr_config_fingerprint(const char *path, char *out_hex, size_t cap) {
 /* Only fields owned by edr_agent_apply_remote_policy are materialized from
  * memory. All other values (including secrets and trust settings) are retained
  * from the parsed local source, never copied from environment-derived state. */
-typedef enum { POLICY_BOOL, POLICY_STRING, POLICY_INT, POLICY_U32, POLICY_U64,
+typedef enum { POLICY_BOOL, POLICY_OPTIONAL_BOOL, POLICY_STRING, POLICY_INT, POLICY_U32, POLICY_U64,
                POLICY_MODE, POLICY_PORTS, POLICY_SUPPRESSION } PolicyValueKind;
 typedef struct { const char *section, *key; size_t offset; PolicyValueKind kind; } PolicyField;
 #define POLICY_FIELD(section, key, member, kind) {section, key, offsetof(EdrConfig, member), POLICY_##kind}
@@ -3144,6 +3206,9 @@ static const PolicyField policy_fields[] = {
   POLICY_FIELD("collection", "adaptive_enabled", collection.adaptive_enabled, BOOL),
   POLICY_FIELD("collection", "adaptive_boost_seconds", collection.adaptive_boost_seconds, U32),
   POLICY_FIELD("collection", "adaptive_min_severity", collection.adaptive_min_severity, U32),
+  POLICY_FIELD("linux_collectors", "inotify_enabled", linux_collectors.inotify, OPTIONAL_BOOL),
+  POLICY_FIELD("linux_collectors", "auditd_enabled", linux_collectors.auditd, OPTIONAL_BOOL),
+  POLICY_FIELD("linux_collectors", "ebpf_enabled", linux_collectors.ebpf, OPTIONAL_BOOL),
   POLICY_FIELD("event_filter", "enabled", event_filter.enabled, BOOL),
   POLICY_FIELD("event_filter", "version", event_filter.version, STRING),
   POLICY_FIELD("event_filter", "agent_internal_forensic", event_filter.agent_internal_forensic, BOOL),
@@ -3174,6 +3239,9 @@ static const PolicyField policy_fields[] = {
   POLICY_FIELD("policy_v2", "ransomware_vss", policy_v2.ransomware_vss, BOOL),
   POLICY_FIELD("policy_v2", "ransomware_spread", policy_v2.ransomware_spread, BOOL),
   POLICY_FIELD("policy_v2", "ransomware_honey", policy_v2.ransomware_honey, BOOL),
+  POLICY_FIELD("policy_v2", "ransomware_managed_bait", policy_v2.ransomware_managed_bait, BOOL),
+  POLICY_FIELD("policy_v2", "ransomware_managed_bait_locations", policy_v2.ransomware_managed_bait_locations, STRING),
+  POLICY_FIELD("policy_v2", "ransomware_managed_bait_interval_s", policy_v2.ransomware_managed_bait_interval_s, U32),
   POLICY_FIELD("policy_v2", "ransomware_forensic", policy_v2.ransomware_forensic, BOOL),
   POLICY_FIELD("webshell_detector", "roots", webshell_detector.roots, STRING),
   POLICY_FIELD("upload", "batch_max_events", upload.batch_max_events, U32),
@@ -3367,6 +3435,7 @@ static int policy_value(FILE *out, const PolicyField *field, const EdrConfig *cf
   size_t i;
   switch (field->kind) {
     case POLICY_BOOL: fputs(*(const bool *)value ? "true" : "false", out); break;
+    case POLICY_OPTIONAL_BOOL: fputs(*(const int *)value == 1 ? "true" : "false", out); break;
     case POLICY_STRING: policy_string(out, (const char *)value); break;
     case POLICY_INT: fprintf(out, "%d", *(const int *)value); break;
     case POLICY_U32: fprintf(out, "%u", *(const uint32_t *)value); break;
@@ -3419,6 +3488,8 @@ static int policy_table(FILE *out, toml_table_t *table, const char *section,
   for (i = 0; table && (key = toml_key_in(table, i)) != NULL; ++i) {
     const PolicyField *field = cfg ? policy_field(section, key) : NULL;
     toml_raw_t raw = toml_raw_in(table, key);
+    if (field && field->kind == POLICY_OPTIONAL_BOOL &&
+        *(const int *)((const char *)cfg + field->offset) < 0) continue;
     if (inlined && written++) fputs(", ", out);
     policy_key(out, key); fputs(" = ", out);
     if (field) {
@@ -3437,6 +3508,8 @@ static int policy_table(FILE *out, toml_table_t *table, const char *section,
   for (n = 0; cfg && n < sizeof(policy_fields) / sizeof(policy_fields[0]); ++n) {
     const PolicyField *field = &policy_fields[n];
     if (strcmp(section, field->section) || (table && toml_key_exists(table, field->key))) continue;
+    if (field->kind == POLICY_OPTIONAL_BOOL &&
+        *(const int *)((const char *)cfg + field->offset) < 0) continue;
     /* Do not turn the legacy env-only correlation configuration into an
      * explicit disabled policy unless a remote/local policy configured it. */
     if (!strcmp(section, "correlation") && !cfg->correlation.configured) continue;
@@ -3559,6 +3632,8 @@ int edr_config_save_effective_policy(const char *source, const char *path, const
     if (strchr(section, '.') || toml_table_in(root, section)) continue;
     for (prev = 0; prev < n; ++prev) if (!strcmp(section, policy_fields[prev].section)) break;
     if (prev != n || (!strcmp(section, "correlation") && !cfg->correlation.configured)) continue;
+    if (!strcmp(section, "linux_collectors") && cfg->linux_collectors.inotify < 0 &&
+        cfg->linux_collectors.auditd < 0 && cfg->linux_collectors.ebpf < 0) continue;
     fprintf(out, "\n[%s]\n", section);
     if (policy_table(out, NULL, section, cfg, 0, 0)) failed = 1;
   }

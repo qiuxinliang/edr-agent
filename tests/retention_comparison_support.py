@@ -13,6 +13,7 @@ import tarfile
 import time
 
 CODEC_SOURCES = [
+    'src/preprocess/behavior_record.c',
     'src/preprocess/p0_terminal_identity.c', 'src/command/sha256.c',
     'src/transport/egress_batch_policy.c', 'src/transport/egress_request_policy.c',
     'src/transport/egress_purpose_json.c', 'src/proto/edr/v1/event.pb.c',

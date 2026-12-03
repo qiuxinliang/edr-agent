@@ -1,4 +1,6 @@
 #include "edr/egress_batch_policy.h"
+#include "edr/behavior_record.h"
+#include "edr/ave_sdk.h"
 #include "edr/ave_behavior_gates.h"
 #include "edr/p0_terminal_identity.h"
 #include "edr/transport_sink.h"
@@ -41,6 +43,10 @@ static _Atomic(EdrEgressPmfeReceiptHandler) pmfe_queue_removed_handler;
 static _Atomic(void*) pmfe_queue_removed_user;
 static _Atomic(EdrEgressP0PairValidator) p0_pair_validator;
 static _Atomic(void*) p0_pair_user;
+static _Atomic(EdrEgressObjectPathValidator) object_path_validator;
+void edr_egress_set_object_path_validator(EdrEgressObjectPathValidator validator) {
+  atomic_store_explicit(&object_path_validator,validator,memory_order_release);
+}
 static _Atomic(EdrEgressRuleProjectionValidator) rule_projection_validator;
 static _Atomic(void*) rule_projection_user;
 void edr_egress_set_rule_projection_validator(EdrEgressRuleProjectionValidator validator,void *user) {
@@ -314,6 +320,11 @@ static const JsonField webshell_http_fields[]={S("service",96),END};
 static const JsonField webshell_fields[]={E("schema",64,"webshell_result_v1"),
   O("file",webshell_file_fields),O("http",webshell_http_fields),
   O("detection",webshell_detection_fields),O("linux_syscall",linux_syscall_fields),END};
+static const JsonField linux_syscall_engine[]={E("schema",64,"generic_engine_evidence_v1"),
+  O("linux_syscall",linux_syscall_fields),END};
+static const JsonField standalone_linux_context[]={E("rule_id",64,"agent_decision_v1"),
+  E("event_type",32,"driver_load|process_inject"),O("process",standalone_actor_fields),
+  O("engine_evidence",linux_syscall_engine),END};
 static const JsonField standalone_pmfe_context[]={E("rule_id",64,"agent_decision_v1"),
   O("process",standalone_actor_fields),O("engine_evidence",pmfe_fields),END};
 static const JsonField standalone_shellcode_context[]={E("rule_id",64,"agent_decision_v1"),
@@ -419,9 +430,38 @@ static const JsonField *subject_fields(const cJSON *subject) {
   if (!strcmp(type,"net_fanout")) return fanout_fields;
   return NULL;
 }
+static int positive_decimal(const char *text, uint64_t *out) {
+  uint64_t n=0u;
+  if (!text || !text[0] || text[0]=='0') return 0;
+  for (const char *p=text; *p; ++p) {
+    if (*p<'0' || *p>'9' || n>((uint64_t)INT64_MAX-(uint64_t)(*p-'0'))/10u) return 0;
+    n=n*10u+(uint64_t)(*p-'0');
+  }
+  *out=n; return 1;
+}
+/* Only completed, typed Linux security observations can leave the host.
+ * Keep command text, raw audit lines and arbitrary process metadata local. */
+static int linux_syscall_observed(const edr_v1_BehaviorEvent *ev,const cJSON *ctx) {
+  const cJSON *engine=cJSON_GetObjectItemCaseSensitive(ctx,"engine_evidence");
+  const cJSON *call=cJSON_GetObjectItemCaseSensitive(engine,"linux_syscall");
+  if (!ev->pid || !same(engine,"schema","generic_engine_evidence_v1") ||
+      !(same(call,"sensor","auditd") || same(call,"sensor","ebpf")) ||
+      !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(call,"success"))) return 0;
+  if ((ev->type==EDR_EVENT_DRIVER_LOAD && !same(ctx,"event_type","driver_load")) ||
+      (ev->type==EDR_EVENT_PROCESS_INJECT && !same(ctx,"event_type","process_inject"))) return 0;
+  const char *result=string(call,"result");
+  uint64_t n=0;
+  if (strcmp(result,"0") && !positive_decimal(result,&n)) return 0;
+  const cJSON *target=cJSON_GetObjectItemCaseSensitive(call,"target_pid");
+  if (target && (!cJSON_IsNumber(target) || target->valuedouble<0 || target->valuedouble>UINT32_MAX ||
+                 target->valuedouble!=(uint32_t)target->valuedouble)) return 0;
+  return edr_linux_syscall_reportable((EdrEventType)ev->type,string(call,"name"),(int64_t)n,
+                                      ev->pid,target ? (uint32_t)target->valuedouble : 0);
+}
 static const JsonField *standalone_fields(const edr_v1_BehaviorEvent *ev,const cJSON *ctx) {
   const cJSON *engine=cJSON_GetObjectItemCaseSensitive(ctx,"engine_evidence");
   if (!same(ctx,"rule_id","agent_decision_v1")) return NULL;
+  if (linux_syscall_observed(ev,ctx)) return standalone_linux_context;
   if (ev->type==EDR_EVENT_PMFE_SCAN_RESULT && same(engine,"schema","pmfe_result_v1"))
     return standalone_pmfe_context;
   if (ev->type==EDR_EVENT_PROTOCOL_SHELLCODE && same(engine,"schema","shellcode_result_v1"))
@@ -439,16 +479,20 @@ static int ioc_json_fields(cJSON *root,int fanout,int project) {
   return 1;
 }
 
-static int dynamic_alert(const edr_v1_BehaviorEvent *ev, const cJSON *subject) {
+static int dynamic_alert_source_tuple(const edr_v1_BehaviorEvent *ev, const cJSON *subject) {
   const cJSON *ctx = cJSON_GetObjectItemCaseSensitive(subject, "context");
   /* A matched authenticated bundle, a real rule and the exact captured
    * source tuple are jointly required. Priority, score and display labels
    * play no role in establishing this identity. */
   return string(subject, "rule_id")[0] && string(subject, "rules_bundle_version")[0] &&
       hash(string(subject, "rules_bundle_sha256")) && cJSON_IsObject(ctx) &&
-      same(ctx, "source_event_id", ev->event_id) && equal_uint(ctx, "pid", ev->pid) &&
+      same(ctx, "source_event_id", ev->event_id) &&
       equal_uint(ctx, "event_type", (uint32_t)ev->type) &&
       same(ctx, "endpoint_id", ev->endpoint_id) && same(ctx, "tenant_id", ev->tenant_id);
+}
+static int dynamic_alert(const edr_v1_BehaviorEvent *ev, const cJSON *subject) {
+  return dynamic_alert_source_tuple(ev,subject) &&
+      equal_uint(cJSON_GetObjectItemCaseSensitive(subject,"context"),"pid",ev->pid);
 }
 static int engine_alert(const edr_v1_BehaviorEvent *ev, const cJSON *subject) {
   const cJSON *basis=cJSON_GetObjectItemCaseSensitive(subject,"evaluation_basis");
@@ -511,6 +555,7 @@ static int standalone_engine(const edr_v1_BehaviorEvent *ev, const cJSON *ctx,
   const cJSON *engine=cJSON_GetObjectItemCaseSensitive(ctx,"engine_evidence");
   if (!same(ctx,"rule_id","agent_decision_v1") || !equal_uint(process,"pid",ev->pid) ||
       !ev->event_id[0] || !ev->endpoint_id[0] || !ev->tenant_id[0] || ev->event_time_ns<=0) return 0;
+  if (linux_syscall_observed(ev,ctx)) return 1;
   if (ev->type == EDR_EVENT_PMFE_SCAN_RESULT && same(engine,"schema","pmfe_result_v1") &&
       same(engine,"detector","pmfe")) {
     const char *status=string(engine,"status"), *verdict=string(engine,"verdict");
@@ -562,10 +607,37 @@ static int correlation_alert(const edr_v1_BehaviorEvent *ev, const cJSON *subjec
   }
   return bound;
 }
+static int unknown_writer_file_alert(const edr_v1_BehaviorEvent *ev, const cJSON *subject) {
+  const edr_v1_BehaviorAlert *a=&ev->behavior_alert;
+  const cJSON *ctx=cJSON_GetObjectItemCaseSensitive(subject,"context");
+  const cJSON *action=cJSON_GetObjectItemCaseSensitive(subject,"enforcement");
+  const cJSON *pid=cJSON_GetObjectItemCaseSensitive(ctx,"pid");
+  const cJSON *error_code=cJSON_GetObjectItemCaseSensitive(action,"error_code");
+  const char *action_name=string(action,"action");
+  return cJSON_IsNumber(pid) && pid->valuedouble==0.0 &&
+      (!error_code || (cJSON_IsNumber(error_code) && error_code->valuedouble==0.0)) &&
+      (!action_name[0] || strcmp(action_name,"none")==0) && !ev->ave_result_json[0] &&
+      (ev->type==EDR_EVENT_FILE_WRITE || ev->type==EDR_EVENT_FILE_CREATE) && ev->which_detail==edr_v1_BehaviorEvent_file_tag &&
+      ev->detail.file.target_path[0]=='/' && ev->evidence_projection_version==EDR_EVIDENCE_PROJECTION_VERSION &&
+      ev->required_evidence_fields==EDR_EVIDENCE_FILE && !ev->operation_evidence_json[0] &&
+      !ev->pid && !ev->ppid && !a->pid && !a->ppid &&
+      ev->has_parent_pid_state && ev->parent_pid_state==EDR_PARENT_PID_UNKNOWN &&
+      !ev->image_path_raw[0] && !ev->image_path_canonical[0] &&
+      !ev->process_start_key && !ev->process_creation_filetime_100ns &&
+      !ev->process_name[0] && !ev->exe_path[0] && !ev->cmdline[0] &&
+      !a->process_name[0] && !a->process_path[0] && !a->cmdline[0] &&
+      !string(ctx,"process_path")[0] && !string(ctx,"canonical_image_path")[0] &&
+      !string(ctx,"file_identity")[0] && !cJSON_GetObjectItemCaseSensitive(subject,"captured_process") &&
+      !cJSON_GetObjectItemCaseSensitive(subject,"enforcement_terminal") &&
+      cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(action,"requested")) &&
+      cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(action,"attempted")) &&
+      cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(action,"succeeded"));
+}
+
 static int alert_valid(const edr_v1_BehaviorEvent *ev) {
   const edr_v1_BehaviorAlert *a = &ev->behavior_alert;
   if (!ev->has_behavior_alert || !ev->event_id[0] || !ev->endpoint_id[0] ||
-      !ev->tenant_id[0] || !ev->pid || ev->event_time_ns <= 0 ||
+      !ev->tenant_id[0] || ev->event_time_ns <= 0 ||
       a->pid != ev->pid || a->timestamp_ns != ev->event_time_ns ||
       !isfinite(a->anomaly_score) || a->anomaly_score <= 0 || a->anomaly_score > 1 ||
       (!a->triggered_tactics[0] && !a->user_subject_json[0])) return 0;
@@ -573,6 +645,12 @@ static int alert_valid(const edr_v1_BehaviorEvent *ev) {
     if (!isfinite(a->tactic_probs[i]) || a->tactic_probs[i]<0 || a->tactic_probs[i]>1) return 0;
   cJSON *subject = object(a->user_subject_json);
   const char *type = string(subject,"subject_type");
+  if (!ev->pid) {
+    int allowed = !strcmp(type,"edr_dynamic_rule") && dynamic_alert_source_tuple(ev,subject) &&
+        unknown_writer_file_alert(ev,subject);
+    cJSON_Delete(subject);
+    return allowed;
+  }
   int allowed = (!strcmp(type,"edr_dynamic_rule") && dynamic_alert(ev,subject)) ||
       (!strcmp(type,"detection_context") && engine_alert(ev,subject)) ||
       (!strcmp(type,"edr_correlation") && correlation_alert(ev,subject));
@@ -659,6 +737,13 @@ static int parent_pid_fields_valid(const edr_v1_BehaviorEvent *ev) {
   if (ev->evidence_projection_version == EDR_EVIDENCE_PROJECTION_LEGACY_VERSION)
     return !ev->has_parent_pid_state;
   if (!ev->has_parent_pid_state) return 0;
+  if (edr_has_omission_span(ev->truncated_fields, EDR_LINUX_DEPTH_LIMIT_MARKER,
+                            sizeof(EDR_LINUX_DEPTH_LIMIT_MARKER)-1) &&
+      (ev->process_chain_depth || ev->type != EDR_EVENT_PROCESS_CREATE ||
+       ev->parent_pid_state != EDR_PARENT_PID_KNOWN || !ev->pid || ev->pid == ev->ppid ||
+       !ev->process_start_key || !ev->process_creation_filetime_100ns ||
+       strcmp(ev->process_generation_source, "linux_task_start_boottime") ||
+       strcmp(ev->parent_resolution_source, "live_parent_generation"))) return 0;
   /* A purpose authorizes available evidence; it is not a detection predicate.
    * An unavailable/conflicting edge may carry diagnostics, never borrowed
    * parent text or ancestry. This v3 check does not alter frozen v2 fields. */
@@ -696,7 +781,12 @@ static void project_evidence_fields(edr_v1_BehaviorEvent *ev) {
     memcpy(ev->identity_quality,identity_quality,sizeof(identity_quality));
   }
   if (!(mask & EDR_EVIDENCE_COMMAND)) ev->cmdline[0]=0;
-  if (!(mask & EDR_EVIDENCE_CHAIN_DEPTH)) ev->process_chain_depth=0;
+  if (!(mask & EDR_EVIDENCE_CHAIN_DEPTH)) {
+    ev->process_chain_depth=0;
+    if (edr_remove_omission(ev->truncated_fields, EDR_LINUX_DEPTH_LIMIT_MARKER) &&
+        !ev->truncated_fields[0] && !strcmp(ev->source_completeness, "TRUNCATED"))
+      strcpy(ev->source_completeness, "COALESCED");
+  }
   ev->parent_name[0]=ev->parent_path[0]=0;
   edr_v1_ProcessContext *c=&ev->process_context;
   ev->has_process_context=true; /* Authoritative even when intentionally empty. */
@@ -1004,6 +1094,7 @@ static int event_fields_valid(const edr_v1_BehaviorEvent *ev,cJSON *ctx,int *res
   const cJSON *engine=cJSON_GetObjectItemCaseSensitive(ctx,"engine_evidence");
   if (!(ev->type==EDR_EVENT_PMFE_SCAN_RESULT && !pmfe_independent_positive(engine)) &&
       !projected_evidence_valid(ev,0,resource_unavailable)) return 0;
+  if (fields==standalone_linux_context && (ev->which_detail || ev->cmdline[0])) return 0;
   if (ev->which_detail==edr_v1_BehaviorEvent_script_tag ||
       ev->which_detail==edr_v1_BehaviorEvent_dns_tag ||
       (ev->type==EDR_EVENT_PMFE_SCAN_RESULT && (ev->cmdline[0] ||
@@ -1098,10 +1189,17 @@ int edr_egress_event_project(edr_v1_BehaviorEvent *ev,char *reason,size_t cap) {
     if (subject_text) {
       strcpy(ev->behavior_alert.user_subject_json,subject_text);
       if (ioc_text) strcpy(ev->behavior_alert.related_iocs_json,ioc_text);
-      if (dynamic) { if (valid) valid=project_p0_snapshot_context(ev,subject,ctx); }
+      if (dynamic) {
+        if (valid) valid=project_p0_snapshot_context(ev,subject,ctx);
+        if (valid && !ev->pid)
+          valid=dynamic_alert_source_tuple(ev,subject) && unknown_writer_file_alert(ev,subject);
+      }
       else ev->ave_result_json[0]=0; /* Redundant generic score/context stays local. */
     } else if (ctx_text) {
       strcpy(ev->ave_result_json,ctx_text);
+      if (fields==standalone_linux_context) {
+        ev->which_detail=0; memset(&ev->detail,0,sizeof(ev->detail)); ev->cmdline[0]=0;
+      }
       if (ev->which_detail==edr_v1_BehaviorEvent_script_tag ||
           ev->which_detail==edr_v1_BehaviorEvent_dns_tag ||
           (ev->type==EDR_EVENT_PMFE_SCAN_RESULT && ev->which_detail!=edr_v1_BehaviorEvent_process_tag)) {
@@ -1159,8 +1257,17 @@ static int frame_validate(const uint8_t *frame,size_t len,char *reason,size_t ca
     if (paired || same(subject,"subject_type","edr_dynamic_rule")) {
       EdrEgressRuleProjectionValidator validator=atomic_load_explicit(&rule_projection_validator,memory_order_acquire);
       void *user=atomic_load_explicit(&rule_projection_user,memory_order_relaxed);
-      int proven=validator?validator(string(authority,"rule_id"),string(authority,"rules_bundle_sha256"),
-          ev->required_evidence_fields,ev->operation_evidence_json,user):0;
+      int proven;
+      if (!ev->pid && !paired) {
+        EdrEgressObjectPathValidator object_validator =
+            atomic_load_explicit(&object_path_validator,memory_order_acquire);
+        proven=object_validator?object_validator(string(authority,"rule_id"),
+            string(authority,"rules_bundle_version"),string(authority,"rules_bundle_sha256"),
+            ev->type,ev->detail.file.target_path):0;
+      } else {
+        proven=validator?validator(string(authority,"rule_id"),string(authority,"rules_bundle_sha256"),
+            ev->required_evidence_fields,ev->operation_evidence_json,user):0;
+      }
       if (proven!=1) {
         cJSON_Delete(subject); cJSON_Delete(ctx); free(ev);
         return deny(reason,cap,proven<0?"rule_projection_authority_unavailable":"rule_projection_authority_unproven");
@@ -1237,15 +1344,6 @@ static int event_decode(const uint8_t *frame,size_t n,edr_v1_BehaviorEvent *even
   memset(event,0,sizeof(*event)); stream=pb_istream_from_buffer(frame,n);
   return pb_decode(&stream,edr_v1_BehaviorEvent_fields,event)?1:deny(reason,cap,"event_decode_failed");
 }
-static int local_audit_decimal(const char *text, uint64_t *out) {
-  uint64_t n=0u;
-  if (!text || !text[0] || text[0]=='0') return 0;
-  for (const char *p=text; *p; ++p) {
-    if (*p<'0' || *p>'9' || n>((uint64_t)INT64_MAX-(uint64_t)(*p-'0'))/10u) return 0;
-    n=n*10u+(uint64_t)(*p-'0');
-  }
-  *out=n; return 1;
-}
 int edr_egress_p0_local_recovery_audit_decode(const uint8_t *wire,size_t len,
     const char *event_id,const char *batch_id,const char *endpoint,const char *tenant,
     EdrEgressP0LocalRecoveryAudit *out) {
@@ -1272,8 +1370,8 @@ int edr_egress_p0_local_recovery_audit_decode(const uint8_t *wire,size_t len,
   ctx=object(event->ave_result_json);
   const cJSON *delivery=cJSON_GetObjectItemCaseSensitive(ctx,"source_only_delivery");
   const char *nonce=string(delivery,"queue_nonce");
-  if (strlen(nonce)!=32u || !local_audit_decimal(string(delivery,"latch_counter"),&tuple.latch_counter) ||
-      !local_audit_decimal(string(delivery,"latch_epoch"),&tuple.latch_epoch)) goto done;
+  if (strlen(nonce)!=32u || !positive_decimal(string(delivery,"latch_counter"),&tuple.latch_counter) ||
+      !positive_decimal(string(delivery,"latch_epoch"),&tuple.latch_epoch)) goto done;
   unsigned nonzero=0u;
   for (unsigned i=0;i<16u;i++) {
     const char *a=strchr(hex,nonce[i*2u]),*b=strchr(hex,nonce[i*2u+1u]);
@@ -1415,6 +1513,48 @@ int edr_egress_batch_validate_scope(const uint8_t *header,size_t header_len,
   if (ok && reason && cap) snprintf(reason,cap,"validated_alert_batch_scope");
   return ok;
 }
+/* The v5 owner accepts only one uncompressed, previously frozen object alert. */
+int edr_egress_read_unknown_writer_alert(const uint8_t *wire,size_t length,
+    const char *tenant,const char *endpoint,AVEBehaviorAlert *out,EdrFrozenObjectAlertIdentity *identity,char *reason,size_t cap) {
+  if (!wire || !out || length<=16 || length-16>EDR_EGRESS_FRAME_MAX ||
+      u32(wire)!=EDR_TRANSPORT_BATCH_MAGIC_RAW || u32(wire+4)!=1 ||
+      u32(wire+8)!=length-12 || u32(wire+12)!=length-16)
+    return deny(reason,cap,"deferred_object_wire_invalid");
+  edr_v1_BehaviorEvent *event=calloc(1,sizeof(*event));
+  if (!event) return deny(reason,cap,"egress_validation_allocation_failed");
+  int valid=event_decode(wire+16,length-16,event,reason,cap);
+  if (valid) {
+    cJSON *subject=object(event->behavior_alert.user_subject_json);
+    valid=event->has_behavior_alert && same(subject,"subject_type","edr_dynamic_rule") &&
+          unknown_writer_file_alert(event,subject);
+    if (valid && identity) {
+      const char *rule=string(subject,"rule_id");
+      valid=strlen(rule)<sizeof(identity->rule_id) && strlen(event->event_id)<sizeof(identity->source_id);
+      if (valid) {
+        identity->event_type=event->type;
+        snprintf(identity->rule_id,sizeof(identity->rule_id),"%s",rule);
+        snprintf(identity->source_id,sizeof(identity->source_id),"%s",event->event_id);
+      }
+    }
+    cJSON_Delete(subject);
+    if (!valid) deny(reason,cap,"deferred_object_wire_invalid");
+  }
+  if (valid && (!tenant || !*tenant || !endpoint || !*endpoint ||
+                strcmp(tenant,event->tenant_id) || strcmp(endpoint,event->endpoint_id)))
+    valid=deny(reason,cap,"egress_scope_mismatch");
+  if (valid) valid=edr_egress_frame_validate(wire+16,length-16,reason,cap);
+  if (valid) {
+    memset(out,0,sizeof(*out));
+    out->timestamp_ns=event->behavior_alert.timestamp_ns;
+    out->anomaly_score=event->behavior_alert.anomaly_score;
+    snprintf(out->triggered_tactics,sizeof(out->triggered_tactics),"%s",event->behavior_alert.triggered_tactics);
+    snprintf(out->user_subject_json,sizeof(out->user_subject_json),"%s",event->behavior_alert.user_subject_json);
+    snprintf(out->related_iocs_json,sizeof(out->related_iocs_json),"%s",event->behavior_alert.related_iocs_json);
+  }
+  free(event);
+  return valid;
+}
+
 int edr_egress_batch_project_alerts(const uint8_t *header,size_t header_len,
     const uint8_t *payload,size_t len,const char *tenant,const char *endpoint,
     uint8_t **out,size_t *out_len,uint32_t *selected,char *reason,size_t cap) {

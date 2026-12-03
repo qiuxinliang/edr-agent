@@ -221,6 +221,13 @@ static int command_emit_always_typed_status(const char *cmd_id, const char *comm
                                           const EdrSoarCommandMeta *sm,
                                           EdrCommandExecutionStatus st, int exit_code,
                                           const char *detail, const char *response_status, int once) {
+  /* A rejected legacy periodic refresh has a local audit owner, but no
+   * signed result recipient. Keep its terminal state out of the send queue. */
+  int local_refresh_denial = st == EdrCmdExecRejected && exit_code == 19 &&
+      edr_command_streq(command_type, "GET_ATTACK_SURFACE") &&
+      cmd_id && strncmp(cmd_id, "auto-", 5u) == 0 && sm &&
+      edr_command_streq(sm->initiated_by, "agent_auto") &&
+      sm->result_authorization.expires_unix_ms == 0;
   char cancel_detail[1536];
   /* kill_process owns its pre-action cancellation check and structured OS
    * receipt. A late cancellation cannot undo a verified process exit or erase
@@ -242,7 +249,8 @@ static int command_emit_always_typed_status(const char *cmd_id, const char *comm
                                    ? response_status
                                    : command_response_status_label(st),
                                (int)st, exit_code,
-                               detail ? detail : "", "", command_report_configured());
+                               detail ? detail : "", "",
+                               !local_refresh_denial && command_report_configured());
   if (state_rc >= 0) {
     edr_command_state_delete_inbox(cmd_id);
   } else {

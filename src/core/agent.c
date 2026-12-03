@@ -48,6 +48,7 @@
 #include "edr/process_evidence_worker.h"
 #include "edr/p0_rule_ir.h"
 #include "edr/policy_v2.h"
+#include "edr/managed_ransom_bait.h"
 #include "edr/pmfe.h"
 #include "edr/storage_queue.h"
 #include "edr/storage_physical_guard.h"
@@ -713,6 +714,12 @@ struct EdrAgent {
   int applied_remote_config_status_reported;
   uint64_t remote_config_unchanged_count;
   uint64_t remote_config_last_unchanged_log_ns;
+  EdrManagedRansomBait managed_bait;
+  EdrManagedBaitLocation managed_bait_locations[EDR_BAIT_LOCATIONS_MAX];
+  size_t managed_bait_location_count;
+  char managed_bait_policy_hash[65];
+  uint64_t managed_bait_last_check_ns;
+  int managed_bait_policy_pending;
 };
 
 static void edr_agent_clear_config_recovery(EdrAgent *agent) {
@@ -917,6 +924,11 @@ static int edr_agent_write_config_snapshot(const char *path, const EdrConfig *cf
   fprintf(fp, "report_events_v2_enabled = %s\n", cfg->platform.report_events_v2_enabled ? "true" : "false");
   fprintf(fp, "\n[collection]\n");
   fprintf(fp, "etw_enabled = %s\n", cfg->collection.etw_enabled ? "true" : "false");
+#ifdef __linux__
+  fprintf(fp, "ebpf_enabled = %s\n", cfg->collection.ebpf_enabled ? "true" : "false");
+  fprintf(fp, "auditd_enabled = %s\n", cfg->collection.auditd_enabled ? "true" : "false");
+  edr_agent_write_toml_string(fp, "auditd_log_path", cfg->collection.auditd_log_path);
+#endif
   fprintf(fp, "etw_powershell_provider = %s\n", cfg->collection.etw_powershell_provider ? "true" : "false");
   fprintf(fp, "etw_amsi_provider = %s\n", cfg->collection.etw_amsi_provider ? "true" : "false");
   fprintf(fp, "etw_security_audit_provider = %s\n", cfg->collection.etw_security_audit_provider ? "true" : "false");
@@ -951,6 +963,15 @@ static int edr_agent_write_config_snapshot(const char *path, const EdrConfig *cf
   fprintf(fp, "ransomware_vss = %s\n", cfg->policy_v2.ransomware_vss ? "true" : "false");
   fprintf(fp, "ransomware_spread = %s\n", cfg->policy_v2.ransomware_spread ? "true" : "false");
   fprintf(fp, "ransomware_honey = %s\n", cfg->policy_v2.ransomware_honey ? "true" : "false");
+  fprintf(fp, "ransomware_managed_bait = %s\n", cfg->policy_v2.ransomware_managed_bait ? "true" : "false");
+  if (cfg->policy_v2.ransomware_managed_bait_locations[0]) {
+    char locations[EDR_BAIT_LOCATIONS_CAP * 2u];
+    edr_agent_toml_escape(cfg->policy_v2.ransomware_managed_bait_locations, locations, sizeof(locations));
+    fprintf(fp, "ransomware_managed_bait_locations = \"%s\"\n", locations);
+  }
+  if (cfg->policy_v2.ransomware_managed_bait_interval_s) {
+    fprintf(fp, "ransomware_managed_bait_interval_s = %u\n", cfg->policy_v2.ransomware_managed_bait_interval_s);
+  }
   fprintf(fp, "ransomware_forensic = %s\n", cfg->policy_v2.ransomware_forensic ? "true" : "false");
   fprintf(fp, "\n[offline]\n");
   edr_agent_write_toml_string(fp, "queue_db_path", cfg->offline.queue_db_path);
@@ -1727,6 +1748,30 @@ static int edr_agent_capability_manifest_json(const EdrAgent *agent,
                                             sizeof(response_command_capability)) < 0) {
     response_command_capability[0] = '\0';
   }
+#ifdef __linux__
+  if (edr_command_linux_containment_observation_available()) {
+    size_t used = strlen(response_command_capability);
+    snprintf(response_command_capability + used, sizeof(response_command_capability) - used,
+      "\"containment_observation_v2\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":true,\"runtime_status\":\"idle\"},");
+  }
+  const char *listener_endpoint = getenv("EDR_MANUAL_LISTENER_ENDPOINT_ID");
+  if (agent && listener_endpoint && *listener_endpoint &&
+      strcmp(agent->cfg.agent.endpoint_id,"auto") &&
+      !strcmp(listener_endpoint,agent->cfg.agent.endpoint_id) &&
+      access("/proc/net/tcp", R_OK) == 0 && access("/proc/net/tcp6", R_OK) == 0) {
+    size_t used = strlen(response_command_capability);
+    snprintf(response_command_capability + used,sizeof(response_command_capability)-used,
+      "\"listener_summary_v1\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":true,\"runtime_status\":\"idle\"},");
+  }
+#endif
+#ifdef __linux__
+  {
+    size_t used=strlen(response_command_capability);
+    int enabled=agent && agent->cfg.attack_surface.enabled;
+    snprintf(response_command_capability+used,sizeof(response_command_capability)-used,
+      "\"attack_surface_task_v1\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":%s,\"runtime_status\":\"%s\"},",enabled?"true":"false",enabled?"idle":"disabled");
+  }
+#endif
   const char *lifecycle_enabled_env = getenv("EDR_LIFECYCLE_MAINTENANCE_ENABLED");
   int lifecycle_policy = windows_native && agent && agent->cfg.command.allow_lifecycle_maintenance;
   if (lifecycle_enabled_env && lifecycle_enabled_env[0] == '1') lifecycle_policy = windows_native;
@@ -1758,6 +1803,15 @@ static int edr_agent_capability_manifest_json(const EdrAgent *agent,
   const char *signing_runtime = !signing_build ? "unavailable"
                                 : !signing_policy ? "disabled"
                                 : signing_key_configured ? "healthy" : "degraded";
+#ifdef __linux__
+  if (signing_build && signing_policy && signing_key_configured &&
+      http_rt && http_rt->alert_window_transport_ready) {
+    size_t used = strlen(response_command_capability);
+    snprintf(response_command_capability + used, sizeof(response_command_capability) - used,
+        "\"alert_file_metadata_v1\":{\"code_supported\":true,\"build_supported\":true,"
+        "\"policy_enabled\":true,\"runtime_status\":\"idle\"},");
+  }
+#endif
   int window_build = sqlite_build && signing_build;
   int window_policy = agent && edr_command_rtq_readonly_enabled() && signing_policy;
   const char *window_runtime = !window_build ? "unavailable" : !window_policy ? "disabled" :
@@ -1967,15 +2021,98 @@ static int edr_agent_capability_manifest_json(const EdrAgent *agent,
   return 0;
 }
 
+#ifndef EDR_HAVE_LINUX_COLLECTOR
 static int edr_agent_collection_enabled(const EdrConfig *cfg) {
   if (!cfg) {
     return 0;
   }
   return cfg->collection.etw_enabled || cfg->collection.ebpf_enabled || cfg->collection.auditd_enabled;
 }
+#endif
 
 static void edr_agent_queue_attack_surface(const char *reason, uint64_t now_ns);
+#ifdef EDR_HAVE_LINUX_COLLECTOR
+static void edr_agent_apply_linux_collectors(EdrAgent *agent) {
+  EdrError rc = edr_collector_apply_linux_policy(agent->event_bus, &agent->cfg);
+  if (rc == EDR_OK) agent->collector_started = 1;
+  else fprintf(stderr, "[collector] Linux policy reconciliation failed: %d\n", (int)rc);
+}
+
+static int edr_linux_collectors_explicit(const EdrConfig *config) {
+  return config->linux_collectors.inotify >= 0 || config->linux_collectors.auditd >= 0 ||
+         config->linux_collectors.ebpf >= 0;
+}
+#else
 static int edr_agent_restart_collector(EdrAgent *agent, const char *reason);
+#endif
+
+#ifdef _WIN32
+static char *edr_agent_managed_bait_mapping_utf8(const wchar_t *mapping) {
+  int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, mapping, -1, NULL, 0, NULL, NULL);
+  if (size <= 0 || (size_t)size > EDR_BAIT_LOCAL_MAPPINGS_MAX * (1024u + EDR_BAIT_LOCATION_ID_MAX + 1u)) return NULL;
+  char *utf8 = malloc((size_t)size);
+  if (utf8 && !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, mapping, -1, utf8, size, NULL, NULL)) {
+    free(utf8);
+    return NULL;
+  }
+  return utf8;
+}
+#endif
+
+static void edr_agent_poll_managed_bait(EdrAgent *agent) {
+#if defined(_WIN32) || defined(__linux__)
+  const char *hash = agent->cfg.applied_remote_policy.hash;
+  const char *inactive = NULL;
+  if (!agent->cfg.policy_v2.ransomware_managed_bait || !agent->cfg.policy_v2.ransomware_honey)
+    inactive = "disabled";
+  else if (!hash[0] || !agent->config_path || agent->managed_bait_policy_pending || agent->config_recovery_safe_mode ||
+           !agent->cfg.agent.tenant_id[0] || !agent->cfg.agent.endpoint_id[0] ||
+           strcmp(agent->cfg.agent.endpoint_id, "auto") == 0)
+    inactive = "policy_pending";
+  if (inactive) {
+    agent->managed_bait = (EdrManagedRansomBait){.status = inactive, .last_mutation = ""};
+    agent->managed_bait_location_count = 0;
+    agent->managed_bait_last_check_ns = 0;
+    snprintf(agent->managed_bait_policy_hash, sizeof(agent->managed_bait_policy_hash), "%s", hash);
+    return;
+  }
+  uint64_t now = edr_monotonic_ns();
+  if (!edr_bait_check_due(now, agent->managed_bait_last_check_ns, agent->cfg.policy_v2.ransomware_managed_bait_interval_s) &&
+      strcmp(hash, agent->managed_bait_policy_hash) == 0) return;
+  agent->managed_bait_last_check_ns = now;
+  char state_path[1024];
+  const uint64_t wall_ms = (uint64_t)time(NULL) * 1000ULL;
+  const char *selection = agent->cfg.policy_v2.ransomware_managed_bait_locations;
+  if (selection[0]) {
+    edr_agent_state_file_path(agent->config_path, "managed-ransom-bait", state_path, sizeof(state_path));
+#ifdef _WIN32
+    const wchar_t *wide_mapping = _wgetenv(L"EDR_MANAGED_RANSOM_BAIT_LOCATIONS");
+    char *utf8_mapping = wide_mapping ? edr_agent_managed_bait_mapping_utf8(wide_mapping) : NULL;
+    const char *mapping = wide_mapping && !utf8_mapping ? "-" : utf8_mapping;
+#else
+    const char *mapping = getenv("EDR_MANAGED_RANSOM_BAIT_LOCATIONS");
+#endif
+    agent->managed_bait_location_count = edr_managed_bait_locations_check(
+        agent->managed_bait_locations, selection, mapping, state_path,
+        agent->cfg.agent.tenant_id, agent->cfg.agent.endpoint_id, wall_ms);
+#ifdef _WIN32
+    free(utf8_mapping);
+#endif
+    /* The legacy fields describe only the single-location mode. */
+    agent->managed_bait = (EdrManagedRansomBait){
+        .status = agent->managed_bait_location_count ? "disabled" : "invalid_location",
+        .last_mutation = "", .checked_at_ms = wall_ms};
+  } else {
+    agent->managed_bait_location_count = 0;
+    edr_agent_state_file_path(agent->config_path, "managed-ransom-bait.v1", state_path, sizeof(state_path));
+    edr_managed_ransom_bait_check(&agent->managed_bait, getenv("EDR_MANAGED_RANSOM_BAIT_PATH"), state_path,
+                                agent->cfg.agent.tenant_id, agent->cfg.agent.endpoint_id, wall_ms);
+  }
+  snprintf(agent->managed_bait_policy_hash, sizeof(agent->managed_bait_policy_hash), "%s", hash);
+#else
+  (void)agent;
+#endif
+}
 
 EdrError edr_agent_run(EdrAgent *agent, const EdrShutdownObserver *shutdown_observer) {
   if (!agent || !agent->event_bus) {
@@ -2008,7 +2145,11 @@ EdrError edr_agent_run(EdrAgent *agent, const EdrShutdownObserver *shutdown_obse
       EdrError e = edr_collector_start(agent->event_bus, edr_agent_get_config(agent));
       if (e != EDR_OK) {
         fprintf(stderr, "[collector] start failed: %d; continuing in degraded mode\n", (int)e);
+#ifdef EDR_HAVE_LINUX_COLLECTOR
+      } else {
+#else
       } else if (edr_agent_collection_enabled(&agent->cfg)) {
+#endif
         agent->collector_started = 1;
       }
       if (agent->cfg.attack_surface.enabled && agent->cfg.agent.endpoint_id[0] &&
@@ -2016,7 +2157,9 @@ EdrError edr_agent_run(EdrAgent *agent, const EdrShutdownObserver *shutdown_obse
         uint64_t now_ns = edr_monotonic_ns();
         edr_agent_queue_attack_surface("agent_start", now_ns);
         agent->asurf_enrolled_posted = 1;
+#ifndef __linux__
         fprintf(stderr, "[attack_surface] startup snapshot queued\n");
+#endif
       } else if (agent->cfg.attack_surface.enabled) {
         fprintf(stderr, "[attack_surface] startup pending: endpoint_id is not valid yet\n");
       } else {
@@ -2082,6 +2225,7 @@ EdrError edr_agent_run(EdrAgent *agent, const EdrShutdownObserver *shutdown_obse
           break;
         }
         EDR_AGENT_TIMED_POLL(EDR_AGENT_POLL_ATTACK_SURFACE, edr_agent_poll_attack_surface(agent));
+        edr_agent_poll_managed_bait(agent);
         edr_agent_poll_heartbeat(agent, &last_heartbeat_ns);
         EDR_AGENT_TIMED_POLL(EDR_AGENT_POLL_ENGINE_HEALTH,
                              edr_agent_poll_engine_health(agent, &last_health_ns, last_health_ns == 0u));
@@ -2155,6 +2299,40 @@ static void json_escape_small(const char *in, char *out, size_t cap) {
   }
   out[o] = '\0';
 }
+
+#ifdef __linux__
+static void edr_agent_linux_collector_reason(const char *diagnostic, char *out, size_t capacity) {
+  char code[96];
+  /* The egress contract accepts closed reason codes. OS error text stays local. */
+  snprintf(code, sizeof(code), "%.*s", (int)strcspn(diagnostic, ":"), diagnostic);
+  json_escape_small(code, out, capacity);
+}
+
+static void edr_agent_linux_collectors_json(const EdrAgent *agent, const EdrCollectorHealth *health,
+                                            char *out, size_t capacity) {
+  out[0] = '\0';
+  if (!health->linux_collector_control) return;
+  char hash[132], inotify_reason[192], audit_reason[192], ebpf_reason[192];
+  json_escape_small(agent->applied_remote_config_hash, hash, sizeof(hash));
+  edr_agent_linux_collector_reason(health->inotify_last_error, inotify_reason, sizeof(inotify_reason));
+  edr_agent_linux_collector_reason(health->auditd_last_error, audit_reason, sizeof(audit_reason));
+  edr_agent_linux_collector_reason(health->ebpf_probe_error[0] ? health->ebpf_probe_error : health->ebpf_last_error,
+                                   ebpf_reason, sizeof(ebpf_reason));
+  int n = snprintf(out, capacity,
+      "\"linux_collectors\":{\"policy_hash\":\"%s\",\"sources\":{"
+      "\"inotify\":{\"enabled\":%s,\"running\":%s,\"events\":%llu,\"reason\":\"%s\"},"
+      "\"auditd\":{\"enabled\":%s,\"running\":%s,\"events\":%llu,\"reason\":\"%s\"},"
+      "\"ebpf\":{\"enabled\":%s,\"running\":%s,\"events\":%llu,\"reason\":\"%s\"}}},",
+      hash, health->inotify_enabled ? "true" : "false",
+      health->etw_or_inotify_enabled ? "true" : "false",
+      (unsigned long long)health->inotify_events, inotify_reason,
+      health->auditd_enabled ? "true" : "false", health->auditd_running ? "true" : "false",
+      (unsigned long long)health->auditd_session_events, audit_reason,
+      health->ebpf_enabled ? "true" : "false", health->ebpf_running ? "true" : "false",
+      (unsigned long long)health->ebpf_session_events, ebpf_reason);
+  if (n < 0 || (size_t)n >= capacity) out[0] = '\0';
+}
+#endif
 
 static void edr_agent_config_recovery_json(const EdrAgent *agent, char *out, size_t cap) {
   char mode[80];
@@ -2268,6 +2446,38 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
     return;
   }
   uint64_t wall_ms = (uint64_t)time(NULL) * 1000ULL;
+  edr_agent_poll_managed_bait(agent);
+  char managed_bait_json[512 + EDR_BAIT_LOCATIONS_MAX * 288u] = "{}";
+  if (agent->managed_bait.status) {
+    const EdrManagedRansomBait *bait = &agent->managed_bait;
+    const uint32_t check_interval = bait->checked_at_ms
+        ? edr_bait_check_interval_s(agent->cfg.policy_v2.ransomware_managed_bait_interval_s) : 0u;
+    char hash[80];
+    json_escape_small(agent->managed_bait_policy_hash, hash, sizeof(hash));
+    int used = snprintf(managed_bait_json, sizeof(managed_bait_json),
+        "{\"status\":\"%s\",\"policy_hash\":\"%s\",\"bait_id\":\"%s\","
+        "\"checked_at_unix_ms\":%llu,\"last_trigger_unix_ms\":%llu,\"last_mutation\":\"%s\",\"check_interval_s\":%u",
+        bait->status, hash, bait->bait_id, (unsigned long long)bait->checked_at_ms,
+        (unsigned long long)bait->last_trigger_ms, bait->last_mutation, check_interval);
+    for (size_t i = 0; i < agent->managed_bait_location_count &&
+         used > 0 && (size_t)used < sizeof(managed_bait_json); ++i) {
+      const EdrManagedBaitLocation *location = &agent->managed_bait_locations[i];
+      const EdrManagedRansomBait *observation = &location->bait;
+      int n = snprintf(managed_bait_json + used, sizeof(managed_bait_json) - (size_t)used,
+          "%s{\"location_id\":\"%s\",\"status\":\"%s\",\"bait_id\":\"%s\","
+          "\"checked_at_unix_ms\":%llu,\"last_trigger_unix_ms\":%llu,\"last_mutation\":\"%s\"}",
+          i ? "," : ",\"locations\":[", location->id, observation->status, observation->bait_id,
+          (unsigned long long)observation->checked_at_ms, (unsigned long long)observation->last_trigger_ms,
+          observation->last_mutation);
+      used = n < 0 ? -1 : used + n;
+    }
+    if (used > 0 && (size_t)used + 3u <= sizeof(managed_bait_json)) {
+      strcpy(managed_bait_json + used, agent->managed_bait_location_count ? "]}" : "}");
+    } else {
+      fprintf(stderr, "[health] managed bait report exceeds its bounded buffer\n");
+      strcpy(managed_bait_json, "{}");
+    }
+  }
   /* Diagnostic monitoring is leased; the capability/communication baseline is not. */
   const int monitor_lease_active = agent->cfg.health_monitor.enabled &&
       (agent->cfg.health_monitor.expires_at_unix_ms == 0u ||
@@ -2393,6 +2603,12 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
   edr_resource_get_sample(&rs);
   (void)edr_collector_get_health(&ch);
   char collector_health_json[4096];
+#ifdef __linux__
+  char linux_collectors_json[1152];
+  edr_agent_linux_collectors_json(agent, &ch, linux_collectors_json, sizeof(linux_collectors_json));
+#else
+  const char linux_collectors_json[] = "";
+#endif
   edr_parent_enrichment_get_metrics(&parent_metrics);
   edr_pt_cache_get_metrics(&process_cache_metrics);
   edr_process_coalescer_get_metrics(&process_coalescer_metrics);
@@ -2572,6 +2788,7 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
         "\"engine_health\":{"
         "\"reported_at_unix_ms\":%llu,"
         "\"capability_manifest\":%s,"
+        "\"managed_ransom_bait\":%s,"
         "\"evidence_cache\":{\"pressure_active\":%s},"
         "\"egress\":{\"policy_version\":\"" EDR_EGRESS_POLICY_VERSION "\",\"task_results_supported\":true,\"result_delivery_renewal_supported\":true,\"denied_requests\":%lu,"
         "\"policy_held_rows\":%llu,\"local_evidence_rows\":%llu,\"capacity_limit_defaulted\":%s,"
@@ -2653,7 +2870,7 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
         "\"cpu_max_60s_x100\":%u,\"cpu_p95_60s_x100\":%u,"
         "\"cpu_sample_window_ms\":%u,\"process_id\":%u,\"process_start_unix_ms\":%llu,\"logical_processors\":%u,"
         "\"process_cpu_delta_100ns\":%llu,\"wall_delta_100ns\":%llu,"
-        "\"rss_mb\":%llu,"
+        "\"peak_rss_mb\":%llu,\"memory_sample_valid\":%s,\"thread_sample_valid\":%s,\"rss_mb\":%llu,"
         "\"working_set_mb\":%llu,\"private_bytes_mb\":%llu,\"pagefile_mb\":%llu,"
         "\"thread_count\":%u,\"handle_count\":%u,"
         "\"hot_thread_id\":%u,\"hot_thread_cpu_percent\":%u,"
@@ -2685,9 +2902,9 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
         "\"deferred_storage_failures\":%llu,\"deferred_retry_degraded\":%s}},"
         "\"storage_protection\":%s,\"queue_local_retention\":%s,"
         "\"p0_offline_queue_capacity\":{\"delivery\":{\"selected\":%llu,\"sent\":%llu,\"acked\":%llu,\"requeued\":%llu,\"failed\":%llu,\"resource_deferred\":%llu,\"receipt_failures\":%llu}},"
-        "\"sensor_health\":{\"etw_or_inotify_enabled\":%s,"
+        "\"sensor_health\":{%s\"etw_or_inotify_enabled\":%s,"
         "\"powershell_visible\":%s,\"amsi_visible\":%s,"
-        "\"security_audit_visible\":%s,\"collector_thread_id\":%u,"
+        "\"security_audit_visible\":%s,\"auditd_enabled\":%s,\"auditd_running\":%s,\"auditd_events\":%llu,\"ebpf_enabled\":%s,\"ebpf_loaded\":%s,\"ebpf_events\":%llu,\"collector_thread_id\":%u,"
         "\"etw_callbacks\":{\"total\":%llu,\"process\":%llu,\"file\":%llu,"
         "\"network\":%llu,\"registry\":%llu,\"prefilter_dropped\":%llu},"
         "%s"
@@ -2715,7 +2932,7 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
         "}}",
         agent->cfg.agent.endpoint_id, EDR_AGENT_VERSION_STRING,
         runtime_policy_ver[0] ? runtime_policy_ver : (rules_ver[0] ? rules_ver : "local"),
-        (unsigned long long)wall_ms, capability_manifest_json,
+        (unsigned long long)wall_ms, capability_manifest_json, managed_bait_json,
         evidence_status.pressure_active ? "true" : "false",
         http_rt.egress_denied_count,
         (unsigned long long)queue_capacity_metrics.policy_held_rows,
@@ -2836,6 +3053,7 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
         rs.process_id, (unsigned long long)rs.process_start_unix_ms, rs.logical_processor_count,
         (unsigned long long)rs.process_cpu_delta_100ns,
         (unsigned long long)rs.wall_delta_100ns,
+        (unsigned long long)rs.peak_rss_mb, rs.memory_sample_valid ? "true" : "false", rs.thread_sample_valid ? "true" : "false",
         (unsigned long long)rs.rss_mb,
         (unsigned long long)rs.working_set_mb,
         (unsigned long long)rs.private_bytes_mb,
@@ -2891,8 +3109,12 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
         (unsigned long long)queue_capacity_metrics.delivery_failed,
         (unsigned long long)queue_capacity_metrics.delivery_resource_deferred,
         (unsigned long long)queue_capacity_metrics.delivery_receipt_failures,
-        ch.etw_or_inotify_enabled ? "true" : "false", ch.powershell_visible ? "true" : "false",
+        linux_collectors_json, ch.etw_or_inotify_enabled ? "true" : "false", ch.powershell_visible ? "true" : "false",
         ch.amsi_visible ? "true" : "false", ch.security_audit_visible ? "true" : "false",
+        ch.auditd_enabled ? "true" : "false", ch.auditd_running ? "true" : "false",
+        (unsigned long long)ch.auditd_events,
+        ch.ebpf_enabled ? "true" : "false", ch.ebpf_loaded ? "true" : "false",
+        (unsigned long long)ch.ebpf_events,
         ch.collector_thread_id,
         (unsigned long long)ch.etw_callbacks_total,
         (unsigned long long)ch.etw_callbacks_process,
@@ -3238,6 +3460,7 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
       "\"engine_health\":{"
       "\"reported_at_unix_ms\":%llu,"
       "\"capability_manifest\":%s,"
+      "\"managed_ransom_bait\":%s,"
       "\"config_recovery\":%s,"
       "\"monitor\":{\"enabled\":true,\"profile\":\"%s\","
       "\"interval_s\":%u,\"expires_at_unix_ms\":%llu,\"request_id\":\"%s\"},"
@@ -3350,7 +3573,7 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
       "\"cpu_max_60s_x100\":%u,\"cpu_p95_60s_x100\":%u,"
       "\"cpu_sample_window_ms\":%u,\"process_id\":%u,\"process_start_unix_ms\":%llu,\"logical_processors\":%u,"
       "\"process_cpu_delta_100ns\":%llu,\"wall_delta_100ns\":%llu,"
-      "\"rss_mb\":%llu,"
+      "\"peak_rss_mb\":%llu,\"memory_sample_valid\":%s,\"thread_sample_valid\":%s,\"rss_mb\":%llu,"
       "\"working_set_mb\":%llu,\"private_bytes_mb\":%llu,\"pagefile_mb\":%llu,"
       "\"thread_count\":%u,\"handle_count\":%u,"
       "\"hot_thread_id\":%u,\"hot_thread_cpu_percent\":%u,"
@@ -3370,7 +3593,7 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
       "\"last_degrade_reason\":\"%s\"},"
       "\"suppression_policy\":{\"source\":\"%s\",\"policy_version\":\"%s\","
       "\"rollback_version\":\"%s\",\"audit_id\":\"%s\"},"
-      "\"sensor_health\":{\"etw_or_inotify_enabled\":%s,\"powershell_visible\":%s,"
+      "\"sensor_health\":{%s\"etw_or_inotify_enabled\":%s,\"powershell_visible\":%s,"
       "\"amsi_visible\":%s,\"security_audit_visible\":%s,"
       "\"security_subscription_ready\":%s,\"security_4688_received\":%llu,"
       "\"security_4657_received\":%llu,"
@@ -3479,7 +3702,7 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
       "}}",
       agent->cfg.agent.endpoint_id, EDR_AGENT_VERSION_STRING,
       runtime_policy_ver[0] ? runtime_policy_ver : (rules_ver[0] ? rules_ver : "local"),
-      (unsigned long long)wall_ms, capability_manifest_json, config_recovery_json,
+      (unsigned long long)wall_ms, capability_manifest_json, managed_bait_json, config_recovery_json,
       health_profile[0] ? health_profile : "basic", (uint32_t)interval,
       (unsigned long long)agent->cfg.health_monitor.expires_at_unix_ms, health_request_id,
 	      http_rt.http_fallback_available ? "true" : "false", http_rt.insecure_http ? "true" : "false",
@@ -3632,7 +3855,8 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
       rs.process_id, (unsigned long long)rs.process_start_unix_ms, rs.logical_processor_count,
       (unsigned long long)rs.process_cpu_delta_100ns,
       (unsigned long long)rs.wall_delta_100ns,
-      (unsigned long long)rs.rss_mb,
+      (unsigned long long)rs.peak_rss_mb, rs.memory_sample_valid ? "true" : "false", rs.thread_sample_valid ? "true" : "false",
+        (unsigned long long)rs.rss_mb,
       (unsigned long long)rs.working_set_mb,
       (unsigned long long)rs.private_bytes_mb,
       (unsigned long long)rs.pagefile_mb,
@@ -3653,7 +3877,7 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
       rules_ver, agent->cfg.preprocessing.rules_count,
       rs.throttle_active ? "resource_throttle" : "",
       det_policy_source, det_policy_version, det_policy_rollback, det_policy_audit,
-      ch.etw_or_inotify_enabled ? "true" : "false", ch.powershell_visible ? "true" : "false",
+      linux_collectors_json, ch.etw_or_inotify_enabled ? "true" : "false", ch.powershell_visible ? "true" : "false",
       ch.amsi_visible ? "true" : "false", ch.security_audit_visible ? "true" : "false",
       ch.security_subscription_ready ? "true" : "false",
       (unsigned long long)ch.security_4688_received,
@@ -4104,6 +4328,7 @@ static int edr_collection_policy_changed(const EdrConfig *current, const EdrConf
          current->collection.etw_firewall_provider != remote->collection.etw_firewall_provider;
 }
 
+#ifndef EDR_HAVE_LINUX_COLLECTOR
 static int edr_agent_restart_collector(EdrAgent *agent, const char *reason) {
   const char *restart_reason = reason && reason[0] ? reason : "unspecified";
   if (!agent || !agent->event_bus) {
@@ -4140,6 +4365,8 @@ static int edr_agent_restart_collector(EdrAgent *agent, const char *reason) {
     return 1;
   }
 }
+
+#endif
 
 static int edr_health_monitor_policy_changed(const EdrConfig *current, const EdrConfig *remote) {
   if (!current || !remote) {
@@ -4267,6 +4494,15 @@ static int edr_agent_apply_remote_policy(EdrAgent *agent, const EdrConfig *remot
     agent->cfg.collection.adaptive_min_severity = remote->collection.adaptive_min_severity;
     edr_adaptive_collection_configure(&agent->cfg);
   }
+#ifdef EDR_HAVE_LINUX_COLLECTOR
+  /* An omitted override restores the locally configured source. */
+  if (agent->cfg.linux_collectors.inotify != remote->linux_collectors.inotify ||
+      agent->cfg.linux_collectors.auditd != remote->linux_collectors.auditd ||
+      agent->cfg.linux_collectors.ebpf != remote->linux_collectors.ebpf) {
+    agent->cfg.linux_collectors = remote->linux_collectors;
+    changed |= EDR_REMOTE_POLICY_COLLECTION_CHANGED;
+  }
+#endif
   if (edr_agent_toml_has_section(tmp, "event_filter")) {
     agent->cfg.event_filter = remote->event_filter;
     edr_agent_apply_event_filter_config(&agent->cfg);
@@ -4290,6 +4526,10 @@ static int edr_agent_apply_remote_policy(EdrAgent *agent, const EdrConfig *remot
   }
   if (edr_agent_toml_has_section(tmp, "policy_v2")) {
     (void)edr_policy_v2_apply_remote(&agent->cfg, remote);
+  } else {
+    agent->cfg.policy_v2.ransomware_managed_bait = false;
+    agent->cfg.policy_v2.ransomware_managed_bait_locations[0] = 0;
+    agent->cfg.policy_v2.ransomware_managed_bait_interval_s = 0;
   }
   if (edr_agent_toml_has_section(tmp, "correlation")) {
     agent->cfg.correlation = remote->correlation;
@@ -4615,10 +4855,38 @@ static void edr_agent_poll_remote_config(EdrAgent *agent, uint64_t *last_remote_
     (void)remove(tmp);
     return;
   }
+  {
+    const int managed_bait_requires_signature = remote.policy_v2.ransomware_managed_bait ||
+        agent->cfg.policy_v2.ransomware_managed_bait || remote.policy_v2.ransomware_managed_bait_locations[0] ||
+        agent->cfg.policy_v2.ransomware_managed_bait_locations[0] ||
+        remote.policy_v2.ransomware_managed_bait_interval_s ||
+        agent->cfg.policy_v2.ransomware_managed_bait_interval_s;
+    int collector_requires_signature = 0;
+#ifdef EDR_HAVE_LINUX_COLLECTOR
+    collector_requires_signature = edr_linux_collectors_explicit(&remote) || edr_linux_collectors_explicit(&agent->cfg);
+#endif
+    int authenticated = 0;
+#ifdef EDR_HAVE_OPENSSL_HTTP
+    authenticated = config_headers.signature[0] && config_headers.signed_payload_b64[0] &&
+                    config_headers.sequence[0] && config_headers.config_hash[0];
+#endif
+    if (!authenticated && (managed_bait_requires_signature || collector_requires_signature)) {
+      edr_agent_report_remote_config_failure(agent, &config_headers, managed_bait_requires_signature
+          ? "managed_bait_requires_signed_policy" : "linux_collectors_require_signed_policy", now);
+      edr_config_free_heap(&remote);
+      (void)remove(tmp);
+      return;
+    }
+  }
+  agent->managed_bait_policy_pending = 1;
   changed = edr_agent_apply_remote_policy(agent, &remote, tmp);
   edr_config_free_heap(&remote);
   if ((changed & EDR_REMOTE_POLICY_COLLECTION_CHANGED) != 0) {
+#ifdef EDR_HAVE_LINUX_COLLECTOR
+    edr_agent_apply_linux_collectors(agent);
+#else
     (void)edr_agent_restart_collector(agent, "remote_policy_changed");
+#endif
   }
   if ((changed & EDR_REMOTE_POLICY_DETECTION_CHANGED) != 0) {
     edr_shellcode_detector_shutdown();
@@ -4675,12 +4943,8 @@ static void edr_agent_poll_remote_config(EdrAgent *agent, uint64_t *last_remote_
     if (stat(agent->config_path, &persisted) == 0) agent->config_mtime = persisted.st_mtime;
     edr_agent_clear_config_recovery(agent);
   }
+  agent->managed_bait_policy_pending = 0;
   edr_ingest_http_set_policy_version(config_headers.policy_version);
-  if ((changed & EDR_REMOTE_POLICY_HEALTH_MONITOR_CHANGED) != 0 &&
-      agent->cfg.health_monitor.enabled && last_health_ns) {
-    *last_health_ns = 0u;
-    edr_agent_poll_engine_health(agent, last_health_ns, 1);
-  }
   if (config_headers.sequence[0] || config_headers.config_hash[0]) {
     long long seq = 0;
     (void)edr_agent_parse_config_sequence(config_headers.sequence, &seq);
@@ -4712,6 +4976,14 @@ static void edr_agent_poll_remote_config(EdrAgent *agent, uint64_t *last_remote_
             config_headers.config_hash[0] ? config_headers.config_hash : "-",
             config_headers.rollout_id[0] ? config_headers.rollout_id : "-",
             config_headers.rollout_bucket[0] ? config_headers.rollout_bucket : "-");
+  }
+  unsigned health_changes = EDR_REMOTE_POLICY_HEALTH_MONITOR_CHANGED;
+#ifdef EDR_HAVE_LINUX_COLLECTOR
+  health_changes |= EDR_REMOTE_POLICY_COLLECTION_CHANGED;
+#endif
+  if ((changed & health_changes) != 0 && agent->cfg.health_monitor.enabled && last_health_ns) {
+    *last_health_ns = 0u;
+    edr_agent_poll_engine_health(agent, last_health_ns, 1);
   }
   edr_agent_cache_remote_body(agent, tmp, config_headers.config_hash);
   (void)remove(tmp);
@@ -4903,10 +5175,17 @@ static void edr_agent_poll_p0_bundle(EdrAgent *agent, uint64_t *last_p0_bundle_n
   if (edr_agent_download_text_file(url, tmp, 4u * 1024u * 1024u, "P0 bundle", NULL) != 0) {
     return;
   }
+  EdrP0RuleIrBinding before = {0}, after = {0};
+  (void)edr_p0_rule_ir_get_binding(&before);
   if (!edr_p0_rule_ir_install_staged_bundle(tmp, dst)) {
     fprintf(stderr, "[p0_rule_ir] remote bundle rejected or install failed: %s\n", dst);
     (void)remove(tmp);
     return;
+  }
+  if (edr_p0_rule_ir_get_binding(&after) && before.snapshot_epoch != after.snapshot_epoch) {
+    /* The manifest may have polled just before this IR changed. Recheck it
+     * in its own maintenance slot; the normal cadence still bounds retries. */
+    agent->maintenance_schedule[3].next_ns = now;
   }
   {
     const char *source = "";

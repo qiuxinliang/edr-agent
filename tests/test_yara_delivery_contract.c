@@ -216,9 +216,9 @@ int main(void) {
     fprintf(stderr, "FAIL: cannot read bundled Inno setup source\n");
     return 1;
   }
-  ok &= require_contains(inno, "Source: \"..\\..\\rules\\forensic\\*\"; DestDir: \"{app}\\rules\\forensic\"; Flags: ignoreversion recursesubdirs createallsubdirs",
+  ok &= require_contains(inno, "Source: \"{#EdrSizedSource(\"..\\..\\rules\\forensic\\*\", True)}\"; DestDir: \"{app}\\rules\\forensic\"; Flags: ignoreversion recursesubdirs createallsubdirs",
                          "bundled installer must always package forensic YARA rules");
-  ok &= require_absent(inno, "rules\\forensic\\*\"; DestDir: \"{app}\\rules\\forensic\"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist",
+  ok &= require_absent(inno, "DestDir: \"{app}\\rules\\forensic\"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist",
                        "bundled installer must not silently omit forensic YARA rules");
   free(inno);
 

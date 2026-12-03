@@ -26,7 +26,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #ifdef __linux__
-#include <sys/random.h>
+#include <sys/syscall.h>
 #endif
 #endif
 
@@ -144,6 +144,22 @@ static int move_record(const char *from,const char *to,int replace) {
   if(!edr_forensic_path_acquire(from,0,&a) && !edr_forensic_path_acquire(to,0,&b))rc=move_guarded(a,b,replace);
   edr_forensic_path_release(b);edr_forensic_path_release(a);return rc;
 }
+#ifdef __linux__
+/* Call the same Linux CSPRNG without requiring the glibc 2.25 wrapper.
+ * Vendor kernels can backport getrandom while retaining an older libc. */
+static ssize_t outbox_os_getrandom(void *out,size_t size,unsigned flags) {
+#if defined(SYS_getrandom)
+  return (ssize_t)syscall(SYS_getrandom,out,size,flags);
+#elif defined(__NR_getrandom)
+  return (ssize_t)syscall(__NR_getrandom,out,size,flags);
+#else
+  (void)out;(void)size;(void)flags;errno=ENOSYS;return -1;
+#endif
+}
+#ifndef EDR_UPLOAD_OUTBOX_GETRANDOM
+#define EDR_UPLOAD_OUTBOX_GETRANDOM outbox_os_getrandom
+#endif
+#endif
 /* Publish complete metadata only after the file contents are flushed. A failed
  * replacement retains the previous pending record for recovery. */
 static int write_record_owned(const char *path, const char *raw, int replace,uint64_t credit) {
@@ -163,8 +179,14 @@ static int write_record_owned(const char *path, const char *raw, int replace,uin
 #ifndef _WIN32
   unsigned char random[8];
 #if defined(__linux__)
-  if(getrandom(random,sizeof(random),GRND_NONBLOCK)!=(ssize_t)sizeof(random)) {
-    edr_forensic_path_release(target);return -1;
+  /* Linux UAPI GRND_NONBLOCK: entropy readiness and failure semantics stay
+   * unchanged, including rejection of unsupported or denied syscalls. */
+  ssize_t random_size=EDR_UPLOAD_OUTBOX_GETRANDOM(random,sizeof(random),0x0001u);
+  if(random_size!=(ssize_t)sizeof(random)) {
+    int cause=random_size<0?errno:EIO;char message[128];
+    edr_forensic_path_release(target);
+    snprintf(message,sizeof(message),"forensic metadata secure random unavailable (errno=%d)",cause);
+    edr_command_audit_both("",message);errno=cause;return -1;
   }
 #else
   arc4random_buf(random,sizeof(random));

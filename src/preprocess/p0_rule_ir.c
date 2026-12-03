@@ -561,6 +561,15 @@ static int read_full_file(const char *path, char **out, size_t *out_len) {
     s_purpose_read_temporary = errno != ENOENT;
     return 0;
   }
+#if !defined(_WIN32)
+  struct stat st;
+  /* Seeking on a directory can return a position unrelated to its size. */
+  if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode)) {
+    s_purpose_read_temporary = 1;
+    fclose(f);
+    return 0;
+  }
+#endif
   if (fseek(f, 0, SEEK_END) != 0) {
     s_purpose_read_temporary=1;
     fclose(f);
@@ -1339,6 +1348,20 @@ int edr_p0_rule_ir_install_staged_bundle(const char *staged_path, const char *de
    * SensorInterest pairing and publish the already immutable candidate. */
   p0_ir_sensor_pair_write_lock();
   ir_write_lock();
+  /* A periodic download of the same verified rules still completed the
+   * durable install above. Keep its live generation and collector pairing. */
+  previous = s_active_candidate;
+  if (previous && previous->ready && next->plain_sha256[0] &&
+      strcmp(previous->source_label, destination_path) == 0 &&
+      strcmp(previous->plain_sha256, next->plain_sha256) == 0) {
+    p0_ir_clear_ir_artifact_terminal_unhealthy_locked();
+    ir_write_unlock();
+    p0_ir_sensor_pair_write_unlock();
+    p0_ir_publication_unlock();
+    p0_ir_candidate_destroy(next);
+    free(next);
+    return 1;
+  }
   snprintf(next->source_label, sizeof(next->source_label), "%s", destination_path);
   p0_ir_purpose_base_locked(destination_path);
   if (!s_inited) {
@@ -1348,7 +1371,6 @@ int edr_p0_rule_ir_install_staged_bundle(const char *staged_path, const char *de
   p0_ir_clear_ir_artifact_terminal_unhealthy_locked();
   p0_ir_sensor_pair_advance_locked();
   next->epoch = p0_ir_next_epoch_locked();
-  previous = s_active_candidate;
   s_active_candidate = next;
   s_inited = 1;
   p0_ir_snapshot_retire_locked(previous, &destroy_previous);
@@ -1452,7 +1474,12 @@ static int one_rule_match_process(
   ascii_lower_truncate(prlow, sizeof(prlow), par);
 
   if (r->chain_gt > 0) {
-    if (pchain == 0 || pchain <= r->chain_gt) {
+    if (br && br->process_chain_depth && br->process_chain_depth_lower_bound) return 0;
+    if ((pchain == 0 || pchain <= r->chain_gt) &&
+        (!br || !br->process_chain_depth_observed || br->process_chain_depth != 0u ||
+         br->process_chain_depth_lower_bound != 128u ||
+         strcmp(br->process_generation_source, "linux_task_start_boottime") != 0 ||
+         br->process_chain_depth_lower_bound <= (uint32_t)r->chain_gt)) {
       return 0;
     }
   }
@@ -1991,7 +2018,7 @@ static int p0_condition_keys_supported(const char *event_type, const cJSON *cond
 
 static int p0_ir_known_source_marker(const char *field, size_t length) {
   static const char *const known[] = {
-      "source.cmdline", "source.cmdline_quality_unknown", "source.command_line_origin",
+      EDR_LINUX_DEPTH_LIMIT_MARKER, "source.cmdline", "source.cmdline_quality_unknown", "source.command_line_origin",
       "source.creator_domain",
       "source.creator_logon_id", "source.creator_sid", "source.creator_username",
       "source.current_directory",
@@ -2100,6 +2127,49 @@ static int p0_ir_rule_fields_complete(const struct p0_ir_one *r,
 
 #include "p0_operation.inc"
 
+/* Linux argv[0] is caller-controlled. Only the matching view uses the
+ * observed executable basename; retained command evidence is never rewritten.
+ * The Linux collector quotes argv elements containing whitespace. */
+#ifdef __linux__
+static char *p0_ir_linux_actor_command(const EdrBehaviorRecord *br,const char *cmd) {
+  const char *actor=NULL,*end=cmd;
+  if(!strcmp(br->syscall_sensor,"auditd")) {
+    if(!br->syscall_success_known || !br->syscall_success ||
+       (strcmp(br->syscall_name,"execve") && strcmp(br->syscall_name,"execveat")) ||
+       br->image_path_raw[0]!='/' || edr_behavior_source_field_truncated(br,"source.image_path_raw"))return NULL;
+    actor=strrchr(br->image_path_raw,'/');actor=actor?actor+1:NULL;
+  } else {
+    if(strcmp(br->image_path_resolution_source,"linux_task_exe_basename") ||
+       strcmp(br->process_generation_source,"linux_task_start_boottime") ||
+       !br->process_start_key || !br->process_creation_filetime_100ns)return NULL;
+    actor=br->process_name;
+  }
+  if(!actor)return NULL;
+  size_t actor_n=strnlen(actor,sizeof(br->process_name));
+  if(!actor_n || actor_n==sizeof(br->process_name) ||
+     strpbrk(actor," \t\r\n\\/\"'`;$") ||
+     edr_behavior_source_field_truncated(br,"source.process_name")) return NULL;
+  if(*end=='\"' || *end=='\'') {
+    char quote=*end++;
+    while(*end && *end!=quote) { if(*end=='\\' || *end=='\r' || *end=='\n')return NULL;end++; }
+    if(*end!=quote)return NULL;
+    end++;
+    if(*end && *end!=' ' && *end!='\t')return NULL;
+  } else {
+    if(!*end || *end==' ' || *end=='\t')return NULL;
+    while(*end && *end!=' ' && *end!='\t') {
+      if(*end=='\"' || *end=='\'' || *end=='\\' || *end=='\r' || *end=='\n')return NULL;
+      end++;
+    }
+  }
+  size_t rest=strlen(end);
+  char *view=malloc(actor_n+rest+1u);
+  if(view){memcpy(view,actor,actor_n);memcpy(view+actor_n,end,rest+1u);}
+  return view;
+}
+
+#endif
+
 static int p0_ir_match_rule_to_br(const struct p0_ir_one *r, const EdrBehaviorRecord *br,
                                   const EdrCommandFacts *facts, int authoritative) {
   const char *cmd;
@@ -2120,10 +2190,22 @@ static int p0_ir_match_rule_to_br(const struct p0_ir_one *r, const EdrBehaviorRe
     } else if (!pn && br->type == EDR_EVENT_SCRIPT_WMI) {
       pn = "wmiprvse.exe";
     }
-    return one_rule_match_process(
+    char *actor_command=NULL;
+#ifdef __linux__
+    if(authoritative && br->type==EDR_EVENT_PROCESS_CREATE &&
+       (r->n_cmd_any || r->n_cmd_all || r->operation) &&
+       (!strcmp(br->syscall_sensor,"ebpf") || !strcmp(br->syscall_sensor,"auditd"))) {
+      actor_command=p0_ir_linux_actor_command(br,cmd);
+      if(!actor_command)return 0;
+      cmd=actor_command;
+    }
+#endif
+    int matched=one_rule_match_process(
         r, pn, br->exe_path[0] ? br->exe_path : NULL, cmd,
         br->parent_name[0] ? br->parent_name : NULL, (int)br->process_chain_depth, br
     );
+    free(actor_command);
+    return matched;
   }
   if (strcmp(r->event_type, "file_read") == 0 || strcmp(r->event_type, "file_write") == 0) {
     return one_rule_match_file(r, br, cmd);
@@ -2961,20 +3043,34 @@ int edr_p0_rule_ir_evaluation_get_match(const EdrP0RuleIrEvaluation *evaluation,
   return 1;
 }
 
-static int p0_ir_projection_in(const p0_ir_candidate *snapshot,const char *rule_id,const char *sha,uint64_t fields,const char *operation) {
-  if(snapshot && snapshot->ready && rule_id && sha && operation && !strcmp(sha,snapshot->plain_sha256))
-    for(int i=0;i<snapshot->n;++i){const struct p0_ir_one *r=&snapshot->rule[i];
-      if(r->in_use && !r->retired_credential_predicate && r->effect==EDR_P0_EFFECT_SECURITY_ALERT && !strcmp(r->id,rule_id) &&
-         r->required_evidence_fields==fields && !strcmp(operation,p0_operation_evidence(r->operation)))return 1;
-    }
+static int p0_ir_projection_in(const p0_ir_candidate *snapshot, const char *rule_id,
+    const char *sha, uint64_t fields, const char *operation,
+    const char *bundle_version, const EdrBehaviorRecord *object) {
+  if (!snapshot || !snapshot->ready || strcmp(sha,snapshot->plain_sha256) ||
+      (object && strcmp(bundle_version,snapshot->rules_bundle_version))) return 0;
+  for (int i=0;i<snapshot->n;++i) {
+    const struct p0_ir_one *r=&snapshot->rule[i];
+    if (!r->in_use || r->retired_credential_predicate || r->effect!=EDR_P0_EFFECT_SECURITY_ALERT ||
+        strcmp(r->id,rule_id) || r->required_evidence_fields!=fields ||
+        strcmp(operation,p0_operation_evidence(r->operation))) continue;
+    return !object || (!strcmp(r->event_type,"file_write") &&
+        p0_ir_match_rule_to_br(r,object,NULL,0));
+  }
   return 0;
 }
-int edr_p0_rule_ir_projection_matches(const char *rule_id,const char *bundle_sha,uint64_t fields,const char *operation) {
+
+static int p0_ir_validate_projection(const char *rule_id, const char *bundle_sha,
+    uint64_t fields, const char *operation, const char *bundle_version,
+    const EdrBehaviorRecord *object) {
   char base[1024],path[1200];int ok;
+  if (!rule_id || !bundle_sha || !operation || (object && !bundle_version)) return 0;
   edr_p0_rule_ir_lazy_init();
   p0_ir_candidate *snapshot=p0_ir_snapshot_acquire();
-  ok=p0_ir_projection_in(snapshot,rule_id,bundle_sha,fields,operation);
-  p0_ir_snapshot_release(snapshot);if(ok)return 1;
+  int active_object_authority = object && snapshot && snapshot->ready &&
+      !strcmp(bundle_sha,snapshot->plain_sha256);
+  ok=p0_ir_projection_in(snapshot,rule_id,bundle_sha,fields,operation,bundle_version,object);
+  p0_ir_snapshot_release(snapshot);
+  if (ok || active_object_authority) return ok;
   ir_write_lock();snprintf(base,sizeof(base),"%s",s_purpose_archive_base);ir_write_unlock();
   if(!p0_ir_purpose_path(path,sizeof(path),base,bundle_sha))return 0;
   p0_ir_candidate *archived=calloc(1,sizeof(*archived));if(!archived)return -1;
@@ -2983,8 +3079,28 @@ int edr_p0_rule_ir_projection_matches(const char *rule_id,const char *bundle_sha
 #if !defined(EDR_P0_RULE_IR_TESTING) && !defined(EDR_P0_DIRECT_EMIT_TESTING)
   ok=ok && edr_p0_encrypt_is_edr1(archived->source_envelope,archived->source_envelope_size);
 #endif
-  ok=ok ? p0_ir_projection_in(archived,rule_id,bundle_sha,fields,operation) : (s_purpose_read_temporary ? -1 : 0);
+  ok=ok ? p0_ir_projection_in(archived,rule_id,bundle_sha,fields,operation,bundle_version,object)
+        : ((object || s_purpose_read_temporary) ? -1 : 0);
   p0_ir_publication_unlock();p0_ir_candidate_destroy(archived);free(archived);return ok;
+}
+
+int edr_p0_rule_ir_projection_matches(const char *rule_id,const char *bundle_sha,uint64_t fields,const char *operation) {
+  return p0_ir_validate_projection(rule_id,bundle_sha,fields,operation,NULL,NULL);
+}
+
+int edr_p0_rule_ir_object_path_matches(const char *rule_id, const char *bundle_version,
+    const char *bundle_sha, uint32_t event_type, const char *object_path) {
+  if ((event_type!=EDR_EVENT_FILE_WRITE && event_type!=EDR_EVENT_FILE_CREATE) ||
+      !object_path || object_path[0]!='/' ||
+      strlen(object_path)>=sizeof(((EdrBehaviorRecord *)0)->file_path)) return 0;
+  EdrBehaviorRecord *object=calloc(1,sizeof(*object));
+  if (!object) return -1;
+  object->type=(EdrEventType)event_type;
+  memcpy(object->file_path,object_path,strlen(object_path)+1u);
+  int ok=p0_ir_validate_projection(rule_id,bundle_sha,EDR_EVIDENCE_FILE,
+                                   "",bundle_version,object);
+  free(object);
+  return ok;
 }
 
 void edr_p0_rule_ir_evaluation_free(EdrP0RuleIrEvaluation *evaluation) {

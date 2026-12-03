@@ -93,6 +93,10 @@ typedef struct {
   uint32_t size;
   /* Collector-only registry SetValue observation; never parsed from ETW1. */
   uint8_t registry_name_observation;
+#ifdef _WIN64
+  /* Use existing alignment padding on Windows; keep the Linux slot layout. */
+  uint8_t is_linux_inotify_object;
+#endif
   uint64_t timestamp_ns;
   /* Collector-owned, in-memory snapshot captured before queueing a file
    * mutation. It is accepted only after preprocess proves the same immutable
@@ -105,6 +109,14 @@ typedef struct {
   uint64_t process_token_snapshot_start_key;
   uint64_t process_token_snapshot_creation_filetime_100ns;
   uint32_t process_token_snapshot_pid;
+#ifdef __linux__
+  /* One sched_process_exec observation of both group leaders, carried outside
+   * the text payload. start_boottime is nanoseconds since this kernel boot. */
+  uint64_t linux_child_start_ns, linux_parent_start_ns, linux_boot_epoch_s;
+  uint16_t linux_process_chain_depth;
+  uint8_t linux_process_chain_depth_complete;
+  uint8_t linux_process_chain_depth_present;
+#endif
   EdrEventType type;
   uint8_t priority;
   /* Explicit admission class for the in-process event bus.  This is not a
@@ -120,6 +132,10 @@ typedef struct {
    * Keep the original bounded payload and its other facts intact. */
   uint8_t registry_key_incomplete;
   uint8_t registry_value_name_incomplete;
+#ifndef _WIN64
+  /* Collector-owned inotify object observation; never a writer identity. */
+  uint8_t is_linux_inotify_object;
+#endif
 } EdrEventSlot;
 #if defined(_WIN64) && !defined(__cplusplus)
 _Static_assert(sizeof(EdrEventSlot) == 4184u, "event slot memory budget");

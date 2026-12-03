@@ -1,3 +1,4 @@
+#include "edr/sha256.h"
 #define _DARWIN_C_SOURCE
 #include "edr/behavior_record.h"
 #include "edr/ave_sdk.h"
@@ -32,6 +33,7 @@
 #include <time.h>
 #include "p0_deferred_queue_fake.h"
 
+static int g_capture_object_fixture;
 static const char *g_test_rule_identity = "R-TEST-DEDUP";
 static const char *g_test_bundle_identity = "test-p0-ir-v1";
 
@@ -268,6 +270,18 @@ uint8_t *edr_behavior_record_alloc_durable_wire_facts(const EdrBehaviorRecord *r
 
 uint8_t *edr_behavior_record_alloc_outbound_wire_facts(const EdrBehaviorRecord *record,
     const AVEBehaviorAlert *alert, const EdrCommandFacts *facts, size_t *length) {
+  if (g_capture_object_fixture) {
+    uint8_t *wire=calloc(1,EDR_EGRESS_FRAME_MAX);
+    if (!wire) return NULL;
+    size_t n=edr_behavior_record_alert_encode_protobuf(record,alert,wire+16,EDR_EGRESS_FRAME_MAX-16);
+    if (!n) { free(wire); return NULL; }
+    memcpy(wire,"BAT1",4); wire[4]=1;
+    for (unsigned i=0;i<4u;i++) {
+      wire[8+i]=(uint8_t)((n+4u)>>(8u*i)); wire[12+i]=(uint8_t)(n>>(8u*i));
+    }
+    *length=n+16;
+    return wire;
+  }
   if(g_terminal_real_codec) return terminal_real_codec_wire(record,alert,facts,length,1);
   (void)facts;
   return edr_behavior_record_alloc_durable_wire(record, alert, length);
@@ -622,7 +636,8 @@ int edr_p0_rule_ir_evaluation_get_match(const EdrP0RuleIrEvaluation *evaluation,
   snprintf(out_match->mitre_csv, sizeof(out_match->mitre_csv), "%s", "T1059");
   out_match->severity = 3;
   out_match->effect=EDR_P0_EFFECT_SECURITY_ALERT;
-  out_match->required_evidence_fields=EDR_EVIDENCE_USER|(g_terminal_real_codec?0u:EDR_EVIDENCE_COMMAND);
+  out_match->required_evidence_fields=g_capture_object_fixture==1 ? EDR_EVIDENCE_FILE :
+      (EDR_EVIDENCE_USER|(g_terminal_real_codec?0u:EDR_EVIDENCE_COMMAND));
   return 1;
 }
 void edr_p0_rule_ir_evaluation_free(EdrP0RuleIrEvaluation *evaluation) {
@@ -671,6 +686,9 @@ int edr_p0_rule_ir_br_matches_index(const EdrBehaviorRecord *br, int index) {
 int edr_p0_rule_ir_br_matches_any(const EdrBehaviorRecord *br) {
   /* Admission and snapshot evaluation query the same fake authenticated rule.
    * Snapshot unavailability is a separate fault, not a predicate miss. */
+  if (g_capture_object_fixture)
+    return br && (br->type==EDR_EVENT_FILE_WRITE || br->type==EDR_EVENT_FILE_CREATE) &&
+      strstr(br->file_path,"-pos.edrprobe")!=NULL;
   return edr_p0_rule_ir_br_matches_index(br, 0);
 }
 int edr_p0_rule_ir_is_interesting_remote_port(uint32_t port) {
@@ -3534,6 +3552,77 @@ static void test_normal_alert_context_refusal_does_not_block_delivery(void) {
   edr_test_set_stub_alert_context_outcome(0);
 }
 
+static void test_inotify_deferred_owner_freezes_frame(void) {
+  EdrConfig policy={0};
+  policy.policy_v2.script_mode=EDR_POLICY_MODE_ALERT;
+  edr_policy_v2_configure(&policy);
+  assert(test_setenv("EDR_P0_DIRECT_EMIT","1",1)==0);
+  edr_p0_rule_test_reset_dedup();
+  deferred_fake_reset();
+  assert(edr_p0_rule_source_only_recover_after_queue_open()==1);
+  g_capture_object_fixture=1;
+  EdrBehaviorRecord record;
+  edr_behavior_record_init(&record);
+  record.type=EDR_EVENT_FILE_WRITE;
+  record.is_linux_inotify_object=1u;
+  record.priority=1u;
+  record.event_time_ns=1700000000000000000LL;
+  strcpy(record.event_id,"fixture-file-family-fault");
+  strcpy(record.tenant_id,"synthetic-tenant");
+  strcpy(record.endpoint_id,"synthetic-endpoint");
+  strcpy(record.file_path,"/tmp/synthetic-pos.edrprobe");
+  edr_p0_rule_source_only_set_runtime_identity(record.tenant_id,record.endpoint_id);
+  EdrConfig observation={0};
+  observation.policy_v2.script_mode=EDR_POLICY_MODE_OBSERVE;
+  edr_policy_v2_configure(&observation);
+  g_ir_evaluation_available=1;
+  assert(edr_p0_rule_try_emit(&record)==0);
+  assert(deferred_count==0 && edr_p0_rule_source_only_capability_healthy_for_event(EDR_EVENT_FILE_WRITE,NULL,0));
+  edr_policy_v2_configure(&policy);
+  g_capture_object_fixture=2;
+  assert(edr_p0_rule_try_emit(&record)==0);
+  assert(deferred_count==0 && edr_p0_rule_source_only_capability_healthy_for_event(EDR_EVENT_FILE_WRITE,NULL,0));
+  g_capture_object_fixture=1;
+  g_ir_evaluation_available=0;
+  assert(edr_p0_rule_try_emit(&record)==0);
+  assert(!edr_p0_rule_source_only_capability_healthy_for_event(EDR_EVENT_FILE_WRITE,NULL,0));
+  g_ir_evaluation_available=1;
+  strcpy(record.event_id,"fixture-file-v5");
+  assert(edr_p0_rule_try_emit(&record)==0 && deferred_count==1);
+  assert(edr_p0_rule_try_emit(&record)==0 && deferred_count==1);
+  const DeferredFakeRow *row=&deferred_rows[0];
+  assert(row->family==2u && row->length>136u && !memcmp(row->payload,"P0D5\r\n\032\n",8u));
+  const uint8_t *wire=row->payload+136u;
+  const size_t length=row->length-136u;
+  char digest[65];
+  assert(edr_sha256_hex(row->payload,row->length,digest)==0 && !strcmp(digest,row->key));
+  assert(edr_sha256_hex(wire,length,digest)==0 && !memcmp(row->payload+8u,digest,64u));
+  AVEBehaviorAlert alert;
+  EdrFrozenObjectAlertIdentity identity;
+  assert(edr_egress_read_unknown_writer_alert(wire,length,record.tenant_id,record.endpoint_id,
+      &alert,&identity,NULL,0));
+  assert(!alert.pid && !strcmp(identity.source_id,record.event_id));
+  assert(!strcmp(identity.rule_id,g_test_rule_identity));
+  assert(identity.event_type==EDR_EVENT_FILE_WRITE);
+  record.type=EDR_EVENT_FILE_CREATE;
+  strcpy(record.event_id,"fixture-file-create-v5");
+  assert(edr_p0_rule_try_emit(&record)==0 && deferred_count==2);
+  row=&deferred_rows[1];
+  assert(row->family==2u && row->length>136u && !memcmp(row->payload,"P0D5\r\n\032\n",8u));
+  assert(edr_egress_read_unknown_writer_alert(row->payload+136u,row->length-136u,
+      record.tenant_id,record.endpoint_id,&alert,&identity,NULL,0));
+  assert(!alert.pid && identity.event_type==EDR_EVENT_FILE_CREATE);
+  assert(!strcmp(identity.source_id,record.event_id));
+  record.is_linux_inotify_object=0u;
+  strcpy(record.event_id,"fixture-legacy-file");
+  assert(edr_p0_rule_try_emit(&record)==0 && deferred_count==3);
+  assert(deferred_rows[2].payload[0]=='{');
+  g_capture_object_fixture=0;
+  deferred_fake_reset();
+  edr_p0_rule_test_reset_dedup();
+  puts("deferred inotify: one v5 owner for exact replay; legacy input remains JSON");
+}
+
 int main(void) {
   test_normal_alert_context_refusal_does_not_block_delivery();
   test_internal_markers_do_not_skip_p0();
@@ -3611,12 +3700,27 @@ int main(void) {
   test_p0_pending_table_backpressure_preserves_all_claims();
 #endif
   puts("test_p0_direct_emit_suppression: ok");
+  test_inotify_deferred_owner_freezes_frame();
   return 0;
 }
 
 /* This fixture owns exactly the same single immutable purpose returned by
  * its fake evaluator above; it cannot authorize arbitrary masks or rules. */
+int edr_p0_rule_ir_object_path_matches(const char *rule_id, const char *bundle_version,
+                                      const char *bundle_sha, uint32_t event_type, const char *object_path) {
+  return g_capture_object_fixture && !strcmp(rule_id,g_test_rule_identity) &&
+      !strcmp(bundle_version,g_test_bundle_identity) && !strcmp(bundle_sha,g_bundle_sha256) &&
+      (event_type==EDR_EVENT_FILE_WRITE || event_type==EDR_EVENT_FILE_CREATE) && object_path[0]=='/';
+}
+
 int edr_p0_rule_ir_projection_matches(const char *r,const char *s,uint64_t m,const char *o) {
   return r && s && o && g_ir_ready && !strcmp(r,g_test_rule_identity) &&
     !strcmp(s,g_bundle_sha256) && m==(EDR_EVIDENCE_USER|EDR_EVIDENCE_COMMAND) && !o[0];
+}
+
+EdrBehaviorRecordAlertEmitOutcome edr_behavior_alert_replay_frozen(
+    const AVEBehaviorAlert *alert,const char *key,const uint8_t *wire,size_t length,
+    EdrBehaviorRecordAlertPrepareFn prepare,void *prepare_context) {
+  (void)alert; (void)key; (void)wire; (void)length; (void)prepare; (void)prepare_context;
+  return EDR_BEHAVIOR_RECORD_ALERT_EMIT_PREPARE_OR_QUEUE_FAILED;
 }

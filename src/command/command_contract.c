@@ -44,7 +44,15 @@ static const CommandFieldRule k_common_rules[] = {
     RULE("manual", FIELD_BOOL, 0, 0, 0, 0, 0),
 };
 
+static const CommandFieldRule k_listener_summary_rules[] = {
+    RULE("schema_version", FIELD_NUMBER, 1, 1, 1, 0, 0),
+    RULE("scope", FIELD_STRING, 1, 0, 0, 32, 0),
+};
+
 static const CommandFieldRule k_attack_surface_rules[] = {
+    RULE("schema_version", FIELD_NUMBER, 0, 1, 1, 0, 0),
+    RULE("scope", FIELD_STRING, 0, 0, 0, 32, 0),
+    RULE("collection_mask", FIELD_NUMBER, 0, 0, 511, 0, 0),
     RULE("collection_group", FIELD_STRING, 0, 0, 0, 32, 0),
 };
 
@@ -93,6 +101,11 @@ static const CommandFieldRule k_memory_rules[] = {
     RULE("pid", FIELD_NUMBER, 1, 1, 4294967295.0, 0, 0),
     RULE("full", FIELD_BOOL | FIELD_NUMBER, 0, 0, 1, 0, 0),
     RULE("timeout_ms", FIELD_NUMBER, 0, 1, 3600000, 0, 0),
+};
+
+static const CommandFieldRule k_alert_file_metadata_rules[] = {
+    RULE("schema", FIELD_STRING, 1, 0, 0, 64, 0),
+    RULE("path", FIELD_STRING, 1, 0, 0, 1023, 0),
 };
 
 static const CommandFieldRule k_path_rules[] = {
@@ -396,6 +409,8 @@ static void command_rules(EdrCommandKind kind, const CommandFieldRule **rules,
   *rules = NULL;
   *count = 0u;
   switch (kind) {
+    case EDR_COMMAND_KIND_LISTENER_SUMMARY_V1:
+      *rules = k_listener_summary_rules; *count = COUNT_OF(k_listener_summary_rules); break;
     case EDR_COMMAND_KIND_ATTACK_SURFACE:
       *rules = k_attack_surface_rules; *count = COUNT_OF(k_attack_surface_rules); break;
     case EDR_COMMAND_KIND_ECHO:
@@ -408,6 +423,8 @@ static void command_rules(EdrCommandKind kind, const CommandFieldRule **rules,
       *rules = k_pmfe_rules; *count = COUNT_OF(k_pmfe_rules); break;
     case EDR_COMMAND_KIND_MEMORY_DUMP:
       *rules = k_memory_rules; *count = COUNT_OF(k_memory_rules); break;
+    case EDR_COMMAND_KIND_ALERT_FILE_METADATA_V1:
+      *rules = k_alert_file_metadata_rules; *count = COUNT_OF(k_alert_file_metadata_rules); break;
     case EDR_COMMAND_KIND_FILE_STAT:
     case EDR_COMMAND_KIND_REMOVE_FILE:
     case EDR_COMMAND_KIND_QUARANTINE_FILE:
@@ -853,7 +870,10 @@ static int validate_semantics(EdrCommandKind kind, const cJSON *root,
 
 int edr_command_contract_signature_required(const char *command_id, const char *command_type) {
   (void)command_id;
-  if (!strcmp(command_type ? command_type : "", ALERT_WINDOW_COMMAND) ||
+  const EdrCommandDescriptor *listener_def = edr_command_registry_lookup(command_type);
+  if ((listener_def && listener_def->kind == EDR_COMMAND_KIND_LISTENER_SUMMARY_V1) ||
+      !strcmp(command_type ? command_type : "", ALERT_WINDOW_COMMAND) ||
+      !strcmp(command_type ? command_type : "", "containment_observation_v2") ||
       !strcmp(command_type ? command_type : "", "result_delivery_renewal") ||
       edr_command_registry_is_shell(command_type)) {
     return 1;

@@ -1,5 +1,7 @@
+#include "edr/linux_file_writer_status.h"
 #include <stdatomic.h>
 #include "edr/egress_request_policy.h"
+#include "edr/managed_ransom_bait.h"
 #include "edr/command_result_json.h"
 #include "edr/egress_batch_policy.h"
 #include "edr/p0_source_only_contract.h"
@@ -12,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #ifdef EDR_HAVE_ZSTD
 #include <zstd.h>
 #endif
@@ -30,12 +33,21 @@ int edr_egress_task_preflight(EdrEgressPurpose purpose, const char *command_id,
   EdrEgressTaskScope scope = {0};
   if (out) memset(out, 0, sizeof(*out));
   if (purpose != EDR_EGRESS_UPGRADE_EVENT && purpose != EDR_EGRESS_UPGRADE_LOG &&
-      purpose != EDR_EGRESS_UPGRADE_DOWNLOAD)
+      purpose != EDR_EGRESS_UPGRADE_DOWNLOAD && purpose != EDR_EGRESS_ATTACK_SURFACE)
     return EDR_EGRESS_REQUEST_DENIED;
   EdrEgressTaskScopeLookup lookup=atomic_load(&task_scope_lookup);
   if (!command_id || !command_id[0] || !lookup) return EDR_EGRESS_REQUEST_DENIED;
   int rc = lookup(command_id, &scope);
   if (rc) return edr_egress_is_policy_hold(rc) ? rc : EDR_EGRESS_LOCAL_STATE_FAILURE;
+  if (purpose == EDR_EGRESS_ATTACK_SURFACE) {
+    if (!scope.tenant_id[0] || !scope.endpoint_id[0] || strcmp(scope.command_id,command_id) ||
+        strcmp(scope.operation,"attack_surface") || scope.collection_mask>511u)
+      return EDR_EGRESS_REQUEST_DENIED;
+    if (scope.execution_authorized!=1 || scope.execution_expires_unix_ms<=(int64_t)time(NULL)*1000)
+      return EDR_EGRESS_AUTHORIZATION_EXPIRED;
+    if(out)*out=scope;
+    return 0;
+  }
   if (!scope.tenant_id[0] || !scope.endpoint_id[0] || !scope.task_id[0] ||
       strcmp(scope.command_id, command_id) || !scope.artifact_id[0] ||
       strlen(scope.artifact_sha256) != 64u || !scope.target_version[0] ||
@@ -66,7 +78,8 @@ int edr_egress_upload_preflight(const char *command_id, const char *upload_id,
 
 typedef enum { H_NUMBER, H_BOOL, H_TOKEN, H_STATUS, H_REASON, H_PROFILE,
   H_PROTOCOL, H_UINT, H_UPDATE_PROTOCOL, H_UPDATE_SOURCE, H_UPDATE_VERSION,
-  H_SHA256, H_UPDATE_ERROR, H_INSTALLER_REASON, H_ACCOUNTING_SCOPE } HealthType;
+  H_SHA256, H_UPDATE_ERROR, H_INSTALLER_REASON, H_ACCOUNTING_SCOPE, H_LINUX_WRITER_STATE, H_LINUX_WRITER_CAUSE,
+  H_MANAGED_BAIT_STATUS, H_MANAGED_BAIT_MUTATION, H_MANAGED_BAIT_LOCATIONS } HealthType;
 typedef struct { const char *path; HealthType type; } HealthField;
 #define N(p) {"engine_health." p, H_NUMBER}
 #define B(p) {"engine_health." p, H_BOOL}
@@ -78,6 +91,13 @@ typedef struct { const char *path; HealthType type; } HealthField;
  * deliberately absent. Diagnostic detail remains in the existing local owner. */
 static const HealthField health_fields[] = {
   N("reported_at_unix_ms"),
+  {"engine_health.managed_ransom_bait.status", H_MANAGED_BAIT_STATUS},
+  {"engine_health.managed_ransom_bait.policy_hash", H_SHA256},
+  {"engine_health.managed_ransom_bait.bait_id", H_SHA256},
+  {"engine_health.managed_ransom_bait.last_mutation", H_MANAGED_BAIT_MUTATION},
+  {"engine_health.managed_ransom_bait.locations", H_MANAGED_BAIT_LOCATIONS},
+  N("managed_ransom_bait.check_interval_s"),
+  N("managed_ransom_bait.checked_at_unix_ms"), N("managed_ransom_bait.last_trigger_unix_ms"),
   B("evidence_cache.pressure_active"),
   B("config_recovery.active"), B("config_recovery.safe_mode"),
   B("config_recovery.last_good_used"), B("config_recovery.auto_repaired"),
@@ -123,7 +143,7 @@ static const HealthField health_fields[] = {
   /* Bind resource diagnostics to the observed Agent process, not a subject PID. */
   {"engine_health.resource.process_id", H_UINT},
   N("resource.process_start_unix_ms"),
-  N("resource.rss_mb"), N("resource.current_rss_mb"), N("resource.thread_count"),
+  N("resource.peak_rss_mb"), B("resource.memory_sample_valid"), B("resource.thread_sample_valid"), N("resource.rss_mb"), N("resource.current_rss_mb"), N("resource.thread_count"),
   N("resource.handle_count"), B("resource.throttle_active"), B("resource.pressure"),
   N("resource.pressure_level"), R("resource.pressure_reason"),
   B("p0_rule.enabled"), B("p0_rule.ready"), B("p0_rule.artifact_healthy"),
@@ -309,6 +329,20 @@ static const HealthField health_fields[] = {
   B("sensor_health.etw_or_inotify_enabled"), B("sensor_health.powershell_visible"),
   B("sensor_health.amsi_visible"), B("sensor_health.security_audit_visible"),
   B("sensor_health.security_subscription_ready"),
+  B("sensor_health.auditd_enabled"), B("sensor_health.auditd_running"), N("sensor_health.auditd_events"),
+  {"engine_health.sensor_health.linux_file_writer.state", H_LINUX_WRITER_STATE},
+  {"engine_health.sensor_health.linux_file_writer.cause", H_LINUX_WRITER_CAUSE},
+  N("sensor_health.linux_file_writer.events"), N("sensor_health.linux_file_writer.dropped"),
+  N("sensor_health.linux_file_writer.scope_count"),
+  B("sensor_health.ebpf_enabled"), B("sensor_health.ebpf_loaded"), N("sensor_health.ebpf_events"),
+  {"engine_health.sensor_health.linux_collectors.policy_hash", H_SHA256},
+#define LINUX_COLLECTOR(source) \
+  B("sensor_health.linux_collectors.sources." source ".enabled"), \
+  B("sensor_health.linux_collectors.sources." source ".running"), \
+  N("sensor_health.linux_collectors.sources." source ".events"), \
+  R("sensor_health.linux_collectors.sources." source ".reason")
+  LINUX_COLLECTOR("inotify"), LINUX_COLLECTOR("auditd"), LINUX_COLLECTOR("ebpf"),
+#undef LINUX_COLLECTOR
   /* Runtime commitments support diagnostic-lease acceptance without sending
    * rule selectors, paths, command lines or collected event detail. */
   B("sensor_health.sensor_interest.enabled"), B("sensor_health.sensor_interest.loaded"),
@@ -420,6 +454,12 @@ static int health_reason(const char *value) {
    * cause word does not qualify: arbitrary detail is retained locally. */
   static const char *const causes[] = {
     "", "detail_available_locally", "artifact_journal_recovery_failed",
+    "shutdown_pipe_failed", "inotify_open_failed", "no_watch_directories",
+    "thread_start_failed", "thread_stop_failed", "open_failed", "pthread_create_failed", "auparse_init_failed",
+    "source_reopen_failed", "source_truncated_restarted", "source_rotated_awaiting_event",
+    "parse_failed", "read_failed", "source_refresh_failed", "trace_pipe_open_failed", "trace_pipe_fdopen_failed",
+    "trace_pipe_thread_failed", "trace_pipe_read_failed", "awaiting_probe_event", "probe_disconnected",
+    "disabled_by_local_configuration", "managed_probe_unit_unavailable", "managed_probe_start_failed", "managed_probe_stop_failed",
     "source_only_restart_recovery_required", "source_only_durable_unavailable",
     "source_only_identity_unavailable", "source_only_latch_prepare_failed",
     "source_only_latch_state_unavailable", "source_only_legacy_ack_compatibility_pending",
@@ -459,6 +499,36 @@ static int valid_value(const cJSON *v, HealthType type) {
     "degraded", "disabled", "unavailable", "idle", "unknown", "unsupported", "not_configured",
     "configured", "ready", "pending", "connected", "connected_pending_hello", "disconnected",
     "connecting_h2", "h2_failed", "h2_unavailable", "h2_unavailable_no_http1_fallback", "ok"};
+  if (type == H_LINUX_WRITER_STATE) return edr_linux_writer_state(cJSON_GetStringValue(v));
+  if (type == H_LINUX_WRITER_CAUSE) return edr_linux_writer_health_cause(cJSON_GetStringValue(v));
+  if (type == H_MANAGED_BAIT_LOCATIONS) {
+    static const HealthField fields[] = {
+      {"status", H_MANAGED_BAIT_STATUS}, {"bait_id", H_SHA256},
+      {"checked_at_unix_ms", H_NUMBER}, {"last_trigger_unix_ms", H_NUMBER}, {"last_mutation", H_MANAGED_BAIT_MUTATION}
+    };
+    const int count = cJSON_GetArraySize(v);
+    if (!cJSON_IsArray(v) || count < 1 || (unsigned)count > EDR_BAIT_LOCATIONS_MAX) return 0;
+    for (const cJSON *location = v->child; location; location = location->next) {
+      if (!cJSON_IsObject(location) || cJSON_GetArraySize(location) != 1 + (int)(sizeof(fields) / sizeof(fields[0]))) return 0;
+      const char *id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(location, "location_id"));
+      if (!id || !edr_bait_location_id_valid(id, strlen(id))) return 0;
+      for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i)
+        if (!valid_value(cJSON_GetObjectItemCaseSensitive(location, fields[i].path), fields[i].type)) return 0;
+      for (const cJSON *prior = v->child; prior != location; prior = prior->next)
+        if (strcmp(id, cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(prior, "location_id"))) == 0) return 0;
+    }
+    return 1;
+  }
+  if (type == H_MANAGED_BAIT_STATUS) {
+    static const char *const bait_statuses[] = {"disabled", "policy_pending", "not_configured",
+      "invalid_location", "state_unavailable", "check_unavailable", "location_conflict",
+      "create_failed", "monitoring", "modified", "missing", "replaced"};
+    return cJSON_IsString(v) && v->valuestring && listed(v->valuestring, bait_statuses, sizeof(bait_statuses) / sizeof(bait_statuses[0]));
+  }
+  if (type == H_MANAGED_BAIT_MUTATION) {
+    static const char *const bait_mutations[] = {"", "modified", "missing", "replaced"};
+    return cJSON_IsString(v) && v->valuestring && listed(v->valuestring, bait_mutations, sizeof(bait_mutations) / sizeof(bait_mutations[0]));
+  }
   if (type == H_PROFILE) return cJSON_IsString(v) && v->valuestring &&
       (!strcmp(v->valuestring, "basic") || !strcmp(v->valuestring, "diagnostic"));
   if (type == H_BOOL) return cJSON_IsBool(v);
@@ -531,7 +601,8 @@ static int capability_field(const char *path, HealthType *type) {
     "rtq_registry", "rtq_eventlog", "yara_scan", "memory_dump", "targeted_forensic", "targeted_forensic_file",
     "targeted_forensic_process", "targeted_forensic_registry", "targeted_forensic_memory", "agent_update_v1",
     "endpoint_lifecycle_v1", "endpoint_uninstall_attestation_v1", "velociraptor_query", "result_delivery_renewal",
-    "parent_context_query_v1", EDR_ALERT_WINDOW_COMMAND};
+    "parent_context_query_v1", "listener_summary_v1", "attack_surface_task_v1", "containment_observation_v2",
+    EDR_ALERT_WINDOW_COMMAND, "alert_file_metadata_v1"};
   const char *p = NULL;
   const char *prefix = "engine_health.capability_manifest.features.";
   const char *const *names = features;
@@ -551,7 +622,8 @@ static int capability_field(const char *path, HealthType *type) {
     for (size_t i = 0; i < sizeof(upgrade_fields) / sizeof(upgrade_fields[0]); ++i)
       if (!strcmp(dot, upgrade_fields[i].path)) { *type = upgrade_fields[i].type; return 1; }
   }
-  if (names == commands && (!strcmp(name, "parent_context_query_v1") || !strcmp(name, EDR_ALERT_WINDOW_COMMAND)) &&
+  if (names == commands && (!strcmp(name, "parent_context_query_v1") || !strcmp(name, "listener_summary_v1") || !strcmp(name, "attack_surface_task_v1") || !strcmp(name, EDR_ALERT_WINDOW_COMMAND) ||
+      !strcmp(name, "alert_file_metadata_v1") || !strcmp(name, "containment_observation_v2")) &&
       strcmp(dot, "code_supported") && strcmp(dot, "build_supported") &&
       strcmp(dot, "policy_enabled") && strcmp(dot, "runtime_status")) return 0;
   if (strcmp(dot, "code_supported") == 0 || strcmp(dot, "build_supported") == 0 ||
@@ -1188,6 +1260,8 @@ static int command_result_schema_valid(const cJSON *root) {
   return 1;
 }
 
+#include "egress_attack_surface.inc"
+
 int edr_egress_request_validate_for_scope(const char *method, const char *suffix_or_url,
                                 const char *content_type, const void *body,
                                 size_t len,const char *tenant,const char *endpoint,
@@ -1204,12 +1278,15 @@ int edr_egress_request_validate_for_scope(const char *method, const char *suffix
       return deny(reason,cap,"upgrade_event_body_invalid");
     return validate_upgrade_event(body,len,tenant,endpoint,reason,cap);
   }
+  if (!strcmp(method,"POST") && !strncmp(path,"endpoints/",10u))
+    return validate_attack_surface(path,content_type,body,len,tenant,endpoint,reason,cap);
   /* Explicitly authorized minimum controls: fixed routes/fields only, never
    * inventory, artifacts or diagnostic events. Task results require their durable owner. */
   if (!strcmp(method, "GET")) return !body && !len && control_get_valid(path) ? 0 : deny(reason, cap, "egress_control_field_or_route_denied");
   if (strcmp(method, "POST")) return deny(reason, cap, "egress_method_denied");
   int window_result = !strcmp(path, EDR_ALERT_WINDOW_RESULT_SUFFIX);
-  int command_result = window_result || !strcmp(path, "ingest/report-command-result");
+  int file_metadata_result = !strcmp(path, EDR_ALERT_FILE_METADATA_RESULT_SUFFIX);
+  int command_result = window_result || file_metadata_result || !strcmp(path, "ingest/report-command-result");
   int batch = strcmp(path, "ingest/report-events") == 0;
   int heartbeat = strcmp(path, "ingest/heartbeat") == 0;
   int health = strcmp(path, "ingest/engine-health") == 0;
@@ -1239,6 +1316,8 @@ int edr_egress_request_validate_for_scope(const char *method, const char *suffix
     const char *type = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(result, "command_type"));
     const char *detail = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(result, "detail_utf8"));
     if (!type || window_result != (!strcmp(type, EDR_ALERT_WINDOW_COMMAND)) ||
+        file_metadata_result != (!strcmp(type, "alert_file_metadata_v1")) ||
+        (file_metadata_result && (!detail || strlen(detail) > 1024u)) ||
         !strcmp(type,"alert_window_query_v1") ||
         (window_result && (!detail || strlen(detail) > EDR_ALERT_WINDOW_RESULT_LIMIT)))
       rc = deny(reason, cap, "command_result_destination_mismatch");

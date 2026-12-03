@@ -746,6 +746,11 @@ static int edr_agent_config_test_main(const char *config) {
     edr_config_free_heap(&cfg);
     return 1;
   }
+#ifdef __linux__
+  printf("linux_collection inotify=%d auditd=%d ebpf=%d\n", cfg.collection.etw_enabled,
+         cfg.collection.etw_enabled && cfg.collection.auditd_enabled,
+         cfg.collection.etw_enabled && cfg.collection.ebpf_enabled);
+#endif
   edr_config_free_heap(&cfg);
   fprintf(stderr, "config test ok\n");
   return 0;

@@ -10,7 +10,13 @@
 #include "edr/command.h"
 #include "edr/command_executor.h"
 #include "edr/command_state.h"
+#include "edr/command_util.h"
 #include "edr/agent_update_command.h"
+
+/* No command configuration is bound in an isolated AVE pipeline. */
+const struct EdrConfig *edr_command_get_config(void) {
+  return NULL;
+}
 
 bool edr_resource_preprocess_throttle_active(void) {
   return false;

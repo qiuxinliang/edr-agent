@@ -332,3 +332,36 @@ lineage and independent pending projections. The POSIX fixture passed locally;
 Windows execution/cross-compilation status must be taken from the separately
 recorded native runner, not inferred from portable success. No fixture stub
 replaces storage reads/writes or durable transactions.
+
+### Deferred Linux file creation and write alerts with an unknown writer
+
+The deferred owner keeps its existing SQLite table, family mask, size limit,
+and transaction. In addition to historical JSON snapshots (versions 1–4),
+the transition reader supports a binary version 5 payload. The repair producer
+alone writes it for real inotify file creation or write events, preserving the
+original event type. The alert must be provable from
+the authenticated rule's file path without an actor or response action.
+
+The payload contains the eight-byte `P0D5\r\n\x1a\n` discriminator, a
+64-byte lowercase hexadecimal SHA-256 of the frame, the 64-byte original
+source semantic hash used for deduplication, and one immutable uncompressed
+BAT1 frame. The queue key is SHA-256 of the entire payload. The frame supplies
+the source ID, timestamp, endpoint, tenant, rule ID, bundle version and
+artifact digest. The frame and prefix fit within the existing deferred payload
+limit. Version 5 does not infer collector origin from historical JSON, a file
+path or a missing PID.
+
+On recovery, the reader verifies the queue and file-write family, the frame
+hash and source binding, current scope, and the exact authenticated bundle
+(including its version and hash). The file-write gate, current alert policy,
+and existing P0 volume and deduplication rules govern immutable handoff.
+A temporarily unavailable bundle, closed gate or failed write retains the row
+for retry. A policy or governor refusal completes with a diagnostic and no
+send; integrity failures retain the failed payload for investigation. The
+normal queue transaction owns the wire and recorded receipt thereafter.
+
+Install and verify the transition reader before running the repair producer.
+Once the repair can create version 5 rows, its rollback target is the
+transition reader. Old builds that cannot read version 5 are unsuitable
+rollback targets while these rows can exist. Keep the authenticated purpose
+artifact alongside the existing deferred queue during upgrade and rollback.

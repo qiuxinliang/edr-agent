@@ -183,6 +183,12 @@ int edr_p0_bundle_dst_path(char *out, size_t cap) {
   return -1;
 }
 
+int edr_p0_rule_ir_object_path_matches(const char *rule_id, const char *bundle_version,
+                                      const char *bundle_sha, uint32_t event_type, const char *object_path) {
+  (void)rule_id; (void)bundle_version; (void)bundle_sha; (void)event_type; (void)object_path;
+  return 0;
+}
+
 int edr_p0_rule_ir_projection_matches(const char *rule_id, const char *bundle_sha,
                                       uint64_t fields, const char *operation) {
   (void)rule_id; (void)bundle_sha; (void)fields; (void)operation;

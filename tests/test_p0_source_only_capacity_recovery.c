@@ -873,3 +873,10 @@ int main(int argc,char **argv) {
   puts("source-only capacity: exact retries, in-flight handoff and bounded loss-audit recovery converge without ACK/upload");
   return 0;
 }
+
+EdrBehaviorRecordAlertEmitOutcome edr_behavior_alert_replay_frozen(
+    const AVEBehaviorAlert *alert,const char *key,const uint8_t *wire,size_t length,
+    EdrBehaviorRecordAlertPrepareFn prepare,void *prepare_context) {
+  (void)alert; (void)key; (void)wire; (void)length; (void)prepare; (void)prepare_context;
+  return EDR_BEHAVIOR_RECORD_ALERT_EMIT_PREPARE_OR_QUEUE_FAILED;
+}

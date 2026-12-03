@@ -47,10 +47,15 @@ def openssl_certificates(root: Path):
         subprocess.run([executable, *args], cwd=root, check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+    # Own the CA extensions so distro openssl.cnf cannot add a second
+    # basicConstraints extension and invalidate the certificate.
+    (root / "fixture-ca.cnf").write_text(
+        "[req]\ndistinguished_name=dn\n[dn]\n[ca]\n"
+        "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n"
+        "subjectKeyIdentifier=hash\n", encoding="ascii")
     for name in ("ca", "other-ca"):
-        run("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-            "-addext", "basicConstraints=critical,CA:TRUE",
-            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+        run("req", "-config", "fixture-ca.cnf", "-extensions", "ca", "-x509",
+            "-newkey", "rsa:2048", "-nodes", "-days", "1",
             "-subj", f"/CN=Synthetic-{name}", "-keyout", f"{name}.key", "-out", f"{name}.pem")
     for name, usage, san in (("server", "serverAuth", "DNS:localhost,IP:127.0.0.1"),
                              ("wrong-host", "serverAuth", "DNS:wrong.invalid"),

@@ -1,16 +1,68 @@
-tracepoint:syscalls:sys_enter_execve
+// At successful exec, mm contains the new argv and current->real_parent is
+// the observed parent. Encode bytes before writing the line-oriented FIFO.
+tracepoint:sched:sched_process_exec
 {
-  printf("edr syscall=execve pid=%d comm_hex=\"%rh\" exe_hex=\"%rh\"\n", pid, buf(comm), buf(str(args->filename)));
+  $t = (struct task_struct *)curtask;
+  $parent = $t->real_parent->group_leader;
+  // comm is settable by the parent. Use the executable dentry of the same
+  // parent whose PID and generation are recorded below. An overlong basename
+  // is unknown; a truncated prefix could otherwise impersonate a Web server.
+  $parent_dentry = $parent->mm->exe_file->f_path.dentry;
+  $parent_addr = $parent_dentry->d_name.len < 16 ? (uint64)$parent_dentry->d_name.name : 0;
+  // Numeric ancestry at the same trusted exec tracepoint. Bound work and
+  // expose completeness; no live /proc or parent-image inference is involved.
+  $ancestor = $t->group_leader;
+  $depth = 0;
+  while ($depth < 128 && $ancestor->tgid > 1) {
+    $next = $ancestor->real_parent->group_leader;
+    if ($next == $ancestor || $next->tgid == 0 ||
+        $next->start_boottime >= $ancestor->start_boottime) { break; }
+    $depth++;
+    $ancestor = $next;
+  }
+  $depth_complete = $ancestor->tgid == 1;
+  $actor = $t->mm->exe_file->f_path.dentry->d_name;
+  $actor_count = $actor.len < 64 ? $actor.len : 0;
+  $n = $t->mm->arg_end - $t->mm->arg_start;
+  // Keep the bpftrace stack bounded. The consumer checks argv_len and the
+  // trailing NUL before using the two chunks as a complete command.
+  $first = $n > 64 ? 64 : $n;
+  $second = $n > 128 ? 64 : ($n > 64 ? $n - 64 : 0);
+  // The tracepoint filename is not the executable image (notably for scripts).
+  // Keep its legacy field empty instead of allocating an untrusted extra buffer.
+  printf("edr syscall=execve success=yes pid=%d ppid=%d start_ns=%llu parent_start_ns=%llu ancestry_depth=%u ancestry_complete=%u parent_hex=\"%rh\" exe_hex=\"\" actor_len=%u actor_hex=\"%rh\" argv_len=%lu argv_hex=\"%rh%rh\"\n",
+         pid, $parent->tgid, $t->group_leader->start_boottime, $parent->start_boottime, $depth, $depth_complete,
+         buf(str($parent_addr, 16), 16),
+         $actor.len, buf($actor.name, $actor_count), $n, buf(uptr($t->mm->arg_start), $first),
+         buf(uptr($t->mm->arg_start + 64), $second));
 }
 
+// Snapshot sockaddr while it belongs to the caller. Pair the return value
+// with that same thread. A negative return remains a failed attempt.
 tracepoint:syscalls:sys_enter_connect
 {
-  printf("edr syscall=connect pid=%d comm_hex=\"%rh\"\n", pid, buf(comm));
+  $len = args->addrlen;
+  if ($len >= 2 && $len <= 128) {
+    @connect_addr[tid] = buf(uptr(args->uservaddr), $len > 28 ? 28 : $len);
+    @connect_seen[tid] = 1;
+  }
+}
+
+tracepoint:syscalls:sys_exit_connect
+/@connect_seen[tid]/
+{
+  // A thread may rename its comm. Snapshot the executable object's basename.
+  $name = ((struct task_struct *)curtask)->mm->exe_file->f_path.dentry->d_name;
+  $count = $name.len < 64 ? $name.len : 0;
+  printf("edr syscall=connect pid=%d exit=%ld actor_len=%u actor_hex=\"%rh\" sockaddr_hex=\"%rh\"\n",
+         pid, args->ret, $name.len, buf($name.name, $count), @connect_addr[tid]);
+  delete(@connect_addr[tid]);
+  delete(@connect_seen[tid]);
 }
 
 tracepoint:syscalls:sys_enter_ptrace
 {
-  printf("edr syscall=ptrace pid=%d target_pid=%d comm_hex=\"%rh\"\n", pid, args->pid, buf(comm));
+  printf("edr syscall=ptrace pid=%d target_pid=%d comm_hex=\"%rh\"\n", pid, args->pid, buf(((struct task_struct *)curtask)->comm, 16));
 }
 
 tracepoint:syscalls:sys_enter_process_vm_writev
@@ -22,26 +74,26 @@ tracepoint:syscalls:sys_enter_process_vm_writev
 tracepoint:syscalls:sys_exit_process_vm_writev
 /@writev_pending[tid]/
 {
-  printf("edr syscall=process_vm_writev pid=%d target_pid=%d exit=%ld comm_hex=\"%rh\"\n", pid, @writev_target[tid], args->ret, buf(comm));
+  printf("edr syscall=process_vm_writev pid=%d target_pid=%d exit=%ld comm_hex=\"%rh\"\n", pid, @writev_target[tid], args->ret, buf(((struct task_struct *)curtask)->comm, 16));
   delete(@writev_target[tid]);
   delete(@writev_pending[tid]);
 }
 
 tracepoint:syscalls:sys_enter_process_vm_readv
 {
-  printf("edr syscall=process_vm_readv pid=%d target_pid=%d comm_hex=\"%rh\"\n", pid, args->pid, buf(comm));
+  printf("edr syscall=process_vm_readv pid=%d target_pid=%d comm_hex=\"%rh\"\n", pid, args->pid, buf(((struct task_struct *)curtask)->comm, 16));
 }
 
 tracepoint:syscalls:sys_enter_memfd_create
 {
   @memfd_pending[tid] = 1;
-  @memfd_name[tid] = str(args->uname);
+  @memfd_name[tid] = str(args->uname, 64);
 }
 
 tracepoint:syscalls:sys_exit_memfd_create
 /@memfd_pending[tid]/
 {
-  printf("edr syscall=memfd_create pid=%d exit=%ld comm_hex=\"%rh\" name_hex=\"%rh\"\n", pid, args->ret, buf(comm), buf(@memfd_name[tid]));
+  printf("edr syscall=memfd_create pid=%d exit=%ld comm_hex=\"%rh\" name_hex=\"%rh\"\n", pid, args->ret, buf(((struct task_struct *)curtask)->comm, 16), buf(@memfd_name[tid], 64));
   delete(@memfd_pending[tid]);
   delete(@memfd_name[tid]);
 }
@@ -50,6 +102,8 @@ tracepoint:syscalls:sys_exit_memfd_create
 // a reused TID. Each syscall exit also deletes its own bounded map entries.
 tracepoint:sched:sched_process_exit
 {
+  delete(@connect_seen[tid]);
+  delete(@connect_addr[tid]);
   delete(@writev_target[tid]);
   delete(@writev_pending[tid]);
   delete(@memfd_pending[tid]);
@@ -60,5 +114,5 @@ tracepoint:syscalls:sys_enter_init_module,
 tracepoint:syscalls:sys_enter_finit_module,
 tracepoint:syscalls:sys_enter_delete_module
 {
-  printf("edr syscall=module_load pid=%d comm_hex=\"%rh\"\n", pid, buf(comm));
+  printf("edr syscall=module_load pid=%d comm_hex=\"%rh\"\n", pid, buf(((struct task_struct *)curtask)->comm, 16));
 }
