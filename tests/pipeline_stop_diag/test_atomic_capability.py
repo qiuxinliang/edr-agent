@@ -31,26 +31,39 @@ def raw(row):
 
 class AtomicContracts(unittest.TestCase):
     def test_layout_real_pin_lf_crlf_and_no_business(self):
-        source = (HERE / "service_substage_frontier.inc").read_bytes()
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            a = probe.generate(HERE / "service_substage_frontier.inc", root / "lf")
-            (root / "crlf.inc").write_bytes(source.replace(b"\n", b"\r\n"))
-            b = probe.generate(root / "crlf.inc", root / "crlf")
-            self.assertEqual(a["generated_sha256"], b["generated_sha256"])
-            self.assertNotEqual(a["source_raw_sha256"], b["source_raw_sha256"])
-            self.assertGreater(b["crlf_count"], 0)
-            text = (root / "lf/atomic-layout.inc").read_text()
-            self.assertNotIn("_Static_assert", text)
-            self.assertNotIn("s_service_cost_disabled", text)
-            self.assertNotIn("service_cost_clock", text)
-            self.assertEqual(text.count("static "), 2)
+        source = (HERE / "service_substage_frontier.inc").read_bytes().replace(b"\r\n", b"\n")
+        self.assertNotIn(b"\r", source)
+        # Exercise both actual byte representations, even on an LF host checkout.
+        for checkout_eol, checkout_source in (("lf", source), ("crlf", source.replace(b"\n", b"\r\n"))):
+            with self.subTest(checkout_eol=checkout_eol), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "checkout.inc").write_bytes(checkout_source)
+                checkout = probe.generate(root / "checkout.inc", root / "checkout")
+                # Canonicalize before expanding LF; expanding raw CRLF makes CRCRLF.
+                lf_source = (root / "checkout.inc").read_bytes().replace(b"\r\n", b"\n")
+                (root / "lf.inc").write_bytes(lf_source)
+                (root / "crlf.inc").write_bytes(lf_source.replace(b"\n", b"\r\n"))
+                a = probe.generate(root / "lf.inc", root / "lf")
+                b = probe.generate(root / "crlf.inc", root / "crlf")
+                self.assertEqual(checkout["generated_sha256"], a["generated_sha256"])
+                self.assertEqual(a["generated_sha256"], b["generated_sha256"])
+                self.assertNotEqual(a["source_raw_sha256"], b["source_raw_sha256"])
+                self.assertEqual(a["crlf_count"], 0)
+                self.assertEqual(b["crlf_count"], lf_source.count(b"\n"))
+                self.assertGreater(b["crlf_count"], 0)
+                text = (root / "lf/atomic-layout.inc").read_text()
+                self.assertNotIn("_Static_assert", text)
+                self.assertNotIn("s_service_cost_disabled", text)
+                self.assertNotIn("service_cost_clock", text)
+                self.assertEqual(text.count("static "), 2)
 
     def test_layout_any_change_rejected_before_output(self):
+        source = (HERE / "service_substage_frontier.inc").read_bytes().replace(b"\r\n", b"\n")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for i, raw_source in enumerate(((HERE / "service_substage_frontier.inc").read_bytes()+b"\n",
-                                           (HERE / "service_substage_frontier.inc").read_bytes().replace(b"16u", b"15u", 1))):
+            for i, raw_source in enumerate((source+b"\n", source.replace(b"16u", b"15u", 1),
+                                           source.replace(b"\n", b"\r", 1),
+                                           source.replace(b"\n", b"\r\r\n"))):
                 (root / "changed.inc").write_bytes(raw_source)
                 with self.assertRaisesRegex(ValueError, "pin_mismatch"):
                     probe.generate(root / "changed.inc", root / str(i))
