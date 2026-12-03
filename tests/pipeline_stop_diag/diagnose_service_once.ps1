@@ -35,7 +35,7 @@ $script:cleanupMode=$false;$script:cleanupDeadline=270000
 $script:context=$null;$script:primary=$null;$script:cleanupErrors=New-Object Collections.ArrayList
 $script:serviceName='FDSecurityAgentCI_'+$Token
 $script:ruleName='EDR-CI-Service-Offline-'+$Token
-$script:result=[ordered]@{schema='edr.ci-isolated-service-diagnostic.v1';source_sha=$SourceSha;token=$Token;arch=$Architecture;status='prepared_not_run';phase='preflight';preparation_stage_id=0;intent_recorded=$false;primary_failure=$null;stop_result=$null;target=$null;shutdown_log_observation=$null;cleanup=$null;whole_recovery_accepted=$false;actual_original_service_cause_proven=$false;model_or_rule_ready_claimed=$false;all_8192_slots_exercised=$false;framework_parent_job_covers_service=$false;diagnostic_agent_not_release=$true;pipeline_instrumentor_thread_safe_claimed=$false}
+$script:result=[ordered]@{schema='edr.ci-isolated-service-diagnostic.v1';site_cost_diagnostic='755-site-cost-20261203-unshipped-v1';product_source_commit='141e9d53b3673a730cc8fd7b579b762639f8d42b';source_sha=$SourceSha;token=$Token;arch=$Architecture;status='prepared_not_run';phase='preflight';preparation_stage_id=0;intent_recorded=$false;primary_failure=$null;stop_result=$null;target=$null;shutdown_log_observation=$null;cleanup=$null;whole_recovery_accepted=$false;actual_original_service_cause_proven=$false;model_or_rule_ready_claimed=$false;all_8192_slots_exercised=$false;framework_parent_job_covers_service=$false;diagnostic_agent_not_release=$true;pipeline_instrumentor_thread_safe_claimed=$false}
 
 $script:publicFailureCodes=@(
   'actual_692_701_template_required',
@@ -684,7 +684,7 @@ public static class CiServiceBoundedPump {
   $createdCase=New-Item -ItemType Directory -Path $candidateCase -ErrorAction Stop;$script:case=$createdCase.FullName;$script:root=$script:case
   # These are declared public inputs, not a claim that preparation or Agent
   # validation succeeded. Preserve them before ACL/owner import can fail.
-  SaveNew 'intent.json' @{schema='edr.ci-isolated-service-intent.v1';source_sha=$SourceSha;token=$Token;service=$script:serviceName;agent_sha256=$AgentSha256;config_template_sha256=$ConfigTemplateSha256;qa_driver_sha256=$QADriverSha256;pipeline_source_sha256=$PipelineSourceSha256;cache_source_sha256=$CacheSourceSha256;budget_profile='match512';stop_ms=45000;observe_max_ms=60000;overall_cooperative_ms=270000;cleanup_reserve_ms=30000;no_installer_or_updater=$true;no_release=$true;no_endpoint=$true}
+  SaveNew 'intent.json' @{schema='edr.ci-isolated-service-intent.v1';site_cost_diagnostic='755-site-cost-20261203-unshipped-v1';product_source_commit='141e9d53b3673a730cc8fd7b579b762639f8d42b';source_sha=$SourceSha;token=$Token;service=$script:serviceName;agent_sha256=$AgentSha256;config_template_sha256=$ConfigTemplateSha256;qa_driver_sha256=$QADriverSha256;pipeline_source_sha256=$PipelineSourceSha256;cache_source_sha256=$CacheSourceSha256;budget_profile='match512';stop_ms=45000;observe_max_ms=60000;overall_cooperative_ms=270000;cleanup_reserve_ms=30000;no_installer_or_updater=$true;no_release=$true;no_endpoint=$true}
   $script:result.intent_recorded=$true
   $script:result.preparation_stage_id=4
   SetDiagnosticCaseAcl $script:case

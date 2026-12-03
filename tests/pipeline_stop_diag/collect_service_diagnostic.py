@@ -46,6 +46,64 @@ def parse(raw):
     return value
 
 
+def validate_site_costs(result):
+    """Validate only the optional closed numeric projection, never read a log.
+
+    v4 histograms and old result files remain compatible. Scope 1 is lifetime
+    cumulative at join-entry/return, not exact STOP-window attribution.
+    """
+    observation = result.get('shutdown_log_observation')
+    if observation is None:
+        return 'missing'
+    need(type(observation) is dict, 'site_cost_observation_shape')
+    matches = observation.get('matches', [])
+    need(type(matches) is list and len(matches) <= 64, 'site_cost_matches_shape')
+    found = [m for m in matches if type(m) is dict and
+             m.get('kind') == 'preprocess_worker_site_costs']
+    need(len(found) <= 1, 'site_cost_duplicate')
+    if not found:
+        return 'missing'
+    frame = found[0]
+    need(set(frame) == {'kind', 'version', 'scope', 'before_known', 'before',
+                        'after_known', 'after', 'read_started_elapsed_ms'}, 'site_cost_keys')
+    need(type(frame['version']) is int and frame['version'] == 1 and
+         type(frame['scope']) is int and frame['scope'] == 1, 'site_cost_schema')
+    need(type(frame['read_started_elapsed_ms']) is int and
+         0 <= frame['read_started_elapsed_ms'] <= 2**63-1, 'site_cost_read_time')
+    sides = []
+    for side in ('before', 'after'):
+        known, values = frame[side+'_known'], frame[side]
+        need(type(known) is int and known in (0, 1) and type(values) is list and
+             len(values) == 32 and all(type(v) is int and 0 <= v < 2**64 for v in values),
+             'site_cost_number')
+        if not known:
+            need(not any(values), 'site_cost_unknown')
+        else:
+            for base in (0, 16):
+                f, started, completed, inflight, timed, invalid, total, maximum, *tail = values[base:base+16]
+                rc0, rcm1, rc5, rc6, other, unknown, age_valid, age = tail
+                need(f <= 7 and age_valid <= 1 and maximum <= total, 'site_cost_domain')
+                need((age_valid or age == 0) and (inflight or not age_valid and age == 0), 'site_cost_age')
+                if not f & 1:
+                    need(started == completed+inflight and completed == timed+invalid and
+                         completed == rc0+rcm1+rc5+rc6+other and unknown == inflight, 'site_cost_counts')
+                need(not f & 2 or total == 2**64-1, 'site_cost_overflow')
+                need(timed or total == maximum == 0, 'site_cost_time')
+        sides.append(values)
+    if frame['before_known'] and frame['after_known']:
+        for base in (0, 16):
+            need(sides[1][base] & sides[0][base] == sides[0][base], 'site_cost_regressed')
+            need(all(sides[1][base+f] >= sides[0][base+f]
+                     for f in (1,2,4,5,6,7,8,9,10,11,12)), 'site_cost_regressed')
+    if not frame['before_known'] or not frame['after_known']:
+        return 'unknown'
+    if any(sides[s][b] or sides[s][b+5] or
+           (sides[s][b+3] and not sides[s][b+14])
+           for s in (0, 1) for b in (0, 16)):
+        return 'observed_with_invalid_or_saturated_timing'
+    return 'observed_lifetime_snapshots'
+
+
 def collect(case, output, runner_temp, source, token):
     need(re.fullmatch('[a-f0-9]{40}', source) and
          re.fullmatch('[a-f0-9]{32}', token), 'identity_shape')
@@ -93,7 +151,9 @@ def collect(case, output, runner_temp, source, token):
     if accepted:
         need(frozen is not None and frozen.get('status') == 'returned_zero',
              'accepted_without_original_stop_success')
+    site_cost_status = validate_site_costs(result)
     manifest = dict(schema='edr.ci-selected-service-metadata.v1', source_sha=source,
+                    site_cost_summary_status=site_cost_status,
                     token=token, diagnostic_claimed_accepted=accepted,
                     full_service_rollback_accepted=False,
                     raw_agent_log_or_db_exported=False,

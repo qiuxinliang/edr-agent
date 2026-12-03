@@ -670,6 +670,29 @@ Start-Sleep -Milliseconds 300
     ServiceCase 'log-final-tail-primary';$script:serviceMock='nonzero'
     Fails {ServiceAction 'Stop' 'health-failed-upgrade-health-stop' $ctx} 'service_control_failed'
     Checked ($serviceActionDiagnostics[0].worker.exit_code -eq 7 -and $null -ne $serviceActionDiagnostics[0].primary_failure -and $serviceActionDiagnostics[0].shutdown_log_observation.final_tail.sealed -and -not $serviceActionDiagnostics[0].shutdown_log_observation.action_result_can_change) 'log_completed_final_tail_does_not_change_primary_action_failure'
+    # New cost summary uses the SAME held log/read ledger and 64-match cap.
+    # Only lifetime cumulative snapshots are projected; no STOP verdict rewrite.
+    $costBefore='0,1,0,1,0,0,0,0,0,0,0,0,0,1,1,500,'+((@('0')*16)-join ',')
+    $costAfter='0,1,1,0,1,0,1000,1000,0,1,0,0,0,0,0,0,0,1,0,1,0,0,0,0,0,0,0,0,0,1,1,5000'
+    $costLine='[preprocess] worker site costs version=1 scope=1 before_known=1 before='+$costBefore+' after_known=1 after='+$costAfter
+    ResetPublicLog;$ctx=PublicLogContext;PublicAppend ($costLine.Substring(0,80));ReadStopLogSlice $ctx 1
+    Checked ($ctx.diagnostic.matches.Count -eq 0) 'cost_partial_line_not_projected'
+    PublicAppend ($costLine.Substring(80)+"`n");ReadStopLogSlice $ctx 2
+    $cost=$ctx.diagnostic.matches[0]
+    Checked ($ctx.diagnostic.matches.Count -eq 1 -and $cost.kind -ceq 'preprocess_worker_site_costs' -and $cost.scope -eq 1 -and $cost.before_known -eq 1 -and $cost.before[3] -eq 1 -and $cost.after[29] -eq 1 -and $cost.after[31] -eq 5000 -and -not $ctx.diagnostic.action_result_can_change) 'cost_carry_in_and_unreturned_rc_survive_actual_reader'
+    PublicAppend ($costLine+"`n");Fails {ReadStopLogSlice $ctx 3} 'stop_log_site_cost_duplicate';CloseStopLogContext $ctx
+    $zeroCosts=(@('0')*32)-join ','
+    ResetPublicLog;$ctx=PublicLogContext;PublicAppend ($costLine.Replace(('before_known=1 before='+$costBefore),('before_known=0 before='+$zeroCosts))+"`n");ReadStopLogSlice $ctx 1
+    Checked ($ctx.diagnostic.matches[0].before_known -eq 0 -and $ctx.diagnostic.matches[0].before[1] -eq 0) 'cost_unknown_explicit_not_zero_success';CloseStopLogContext $ctx
+    foreach($bad in @($costLine.Replace('scope=1','scope=2'),$costLine.Replace('version=1','version=2'),$costLine.Replace('before_known=1','before_known=2'),$costLine+' private_text=not_exportable')){
+      ResetPublicLog;$ctx=PublicLogContext;PublicAppend ($bad+"`n");Fails {ReadStopLogSlice $ctx 1} 'stop_log_site_cost_shape';CloseStopLogContext $ctx
+    }
+    ResetPublicLog;$ctx=PublicLogContext;PublicAppend ($costLine.Replace('before_known=1','before_known=0')+"`n");Fails {ReadStopLogSlice $ctx 1} 'stop_log_site_cost_unknown';CloseStopLogContext $ctx
+    ResetPublicLog;$ctx=PublicLogContext;PublicAppend ($costLine.Replace('0,1,1,0,1,0,1000,1000','0,0,1,0,1,0,1000,1000')+"`n");Fails {ReadStopLogSlice $ctx 1} 'stop_log_site_cost_counts';CloseStopLogContext $ctx
+    ResetPublicLog;$ctx=PublicLogContext;PublicAppend ($costLine.Replace('5000','18446744073709551616')+"`n");Fails {ReadStopLogSlice $ctx 1} 'stop_log_site_cost_number';CloseStopLogContext $ctx
+    # The same 64-match cap includes the new summary, no extra allowance.
+    ResetPublicLog;$ctx=PublicLogContext;PublicAppend (("[preprocess] shutdown timed out; retaining worker dependencies`n"*64)+$costLine+"`n")
+    Fails {ReadStopLogSlice $ctx 1} 'stop_log_matches_bound';CloseStopLogContext $ctx
     # Actual public log files: only the fixed numeric join frontier is projected.
     $joinLine='[preprocess] worker join diagnostic wait_rc=258 error=0 phase_before=0 phase_after=2 loops_before=17 loops_after=18 slots_before=3 slots_after=3 stop=1 exited=0'
     ResetPublicLog;$ctx=PublicLogContext;PublicAppend ($joinLine+"`n");ReadStopLogSlice $ctx 1

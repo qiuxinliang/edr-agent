@@ -109,8 +109,12 @@ exit_hook='  preprocess_substage_worker_exit();\n'
 needle=source_marker('  atomic_store(&s_preprocess_exited, 1);\n  return 0;');assert changed.count(needle)==1;changed=changed.replace(needle,exit_hook+needle)
 wait_original=source_marker('    const DWORD wait_result = WaitForSingleObject(s_thread, 60000);')
 wait_generated='''    PreprocessJoinSamples join_samples;
+    ServiceCostSnapshot cost_before, cost_after;
     DWORD sampled_wait_error;
+    service_cost_snapshot(&cost_before);
     const DWORD wait_result = preprocess_join_sampled_wait(s_thread, &sampled_wait_error, &join_samples);
+    service_cost_snapshot(&cost_after);
+    service_cost_print(&cost_before, &cost_after);
     preprocess_join_samples_print(&join_samples);'''
 assert changed.count(wait_original)==1;changed=changed.replace(wait_original,wait_generated)
 error_original='const DWORD wait_error = wait_result == WAIT_FAILED ? GetLastError() : 0u;'
@@ -313,7 +317,32 @@ assert len(cache_direct_coverage) == 55, 'review every direct runtime cache expr
 assert [c['start'] for c in cache_direct_coverage if c['transformed']] == [c['start'] for c in cache_changes]
 assert [normalize_call(c['old']) for c in cache_direct_coverage if not c['transformed']] == cache_envelope_review, 'unreviewed envelope-only cache call'
 cache_declaration = '\n  uint64_t cache_previous[42];'
-cache_bridge = '''/* Test-only cross-TU bridge: the pipeline owns the sole frontier state. */
+# Derive only the diagnostic provider from the existing checked cache clock
+# owner. The original business clock definition/calls remain byte-identical.
+clock_begin = cache_text.index('static uint64_t evidence_cache_clock_ns(void) {')
+clock_end = clock_begin + re.search(r'\r?\n}', cache_text[clock_begin:]).end()
+clock_original = cache_text[clock_begin:clock_end]
+clock_adapter = clock_original.replace('static uint64_t evidence_cache_clock_ns', 'uint64_t service_diag_cache_clock_ns', 1)
+clock_return = '''  return (uint64_t)(((long double)counter.QuadPart * 1000000000.0L) /
+                    (long double)frequency.QuadPart);'''
+clock_return = clock_return.replace('\n', '\r\n') if '\r\n' in clock_original else clock_return
+assert clock_adapter.count(clock_return) == 1
+clock_checked_return = '''  /* Checked integer conversion, diagnostic only. No saturating/fallback
+   * timestamp that could silently hide a long call. Zero is invalid. */
+  const uint64_t hz = (uint64_t)frequency.QuadPart;
+  const uint64_t ticks = (uint64_t)counter.QuadPart;
+  const uint64_t seconds = ticks / hz, remainder = ticks % hz;
+  if (seconds > UINT64_MAX / UINT64_C(1000000000) ||
+      remainder > UINT64_MAX / UINT64_C(1000000000)) return 0u;
+  const uint64_t base = seconds * UINT64_C(1000000000);
+  const uint64_t fraction = remainder * UINT64_C(1000000000) / hz;
+  if (UINT64_MAX - base < fraction) return 0u;
+  return base + fraction;'''
+clock_adapter = clock_adapter.replace(clock_return, clock_checked_return, 1)
+# This target is Windows-only. Do not add a second backend or fallback.
+clock_adapter = clock_adapter[:clock_adapter.index('#else')] + '#else\n  return 0u;\n#endif\n}'
+clock_adapter = '\n/* Diagnostic checked entry derived from evidence_cache_clock_ns; business owner unchanged. */\n'+clock_adapter+'\n'
+cache_bridge = clock_adapter + '''/* Test-only cross-TU bridge: the pipeline owns the sole frontier state. */
 extern uint64_t preprocess_substage_enter(unsigned substage, unsigned callsite);
 extern void preprocess_substage_leave(uint64_t previous);
 static int service_cache_int_leave(uint64_t previous, int result) {
@@ -411,12 +440,19 @@ assert all(a['end'] <= c['start'] for a,c in zip(transaction_changes,transaction
 assert {site:sum(c['callsite_id']==site for c in transaction_changes) for site in range(128,135)} == {128:1,129:11,130:10,131:1,132:1,133:2,134:1}
 for index,c in enumerate(transaction_changes):
  c['previous'] = f'transaction_previous[{index}]'
- c['new'] = f"SERVICE_TRANSACTION_{c['kind']}({c['callsite_id']}u, {c['previous']}, {c['old']})"
-transaction_declaration = '\n  uint64_t transaction_previous[27];'
+ c['new'] = (f"SERVICE_SITE_COST_INT(132u, {c['previous']}, transaction_cost_start, {c['old']})"
+             if c['callsite_id'] == 132 else
+             f"SERVICE_TRANSACTION_{c['kind']}({c['callsite_id']}u, {c['previous']}, {c['old']})")
+transaction_declaration = '\n  uint64_t transaction_previous[27];\n  uint64_t transaction_cost_start;'
 transaction_bridge = '''
 /* Existing int-leave implementation is below; this exact prototype remains
  * in the original SQLite branch. No new frontier state or function body. */
 static int service_cache_int_leave(uint64_t previous, int result);
+extern uint64_t preprocess_site_cost_begin(unsigned site);
+extern int preprocess_site_cost_leave(unsigned site, uint64_t started, int result);
+#define SERVICE_SITE_COST_INT(site, previous, started, call) \\
+  ((previous) = preprocess_substage_enter(8u, site), (started) = preprocess_site_cost_begin(site), \\
+   service_cache_int_leave((previous), preprocess_site_cost_leave(site, (started), (call))))
 #define SERVICE_TRANSACTION_VOID(site, previous, call) \\
   ((previous) = preprocess_substage_enter(8u, site), (call), preprocess_substage_leave(previous))
 #define SERVICE_TRANSACTION_INT(site, previous, call) \\
@@ -458,9 +494,10 @@ for site,name,semantic in [(136,'sqlite_physical_write_allow','wal_physical_volu
  wal_changes.append({'start':match.start(),'end':end,'old':old,'kind':'INT',
      'semantic':semantic,'owner':wal_name,'line':cache_text.count('\n',0,match.start())+1,
      'callsite_id':site,'stage':8,'previous':previous,
-     'new':f'SERVICE_WAL_INT({site}u, {previous}, {old})'})
+     'new':(f'SERVICE_SITE_COST_INT(137u, {previous}, wal_cost_start, {old})' if site == 137 else
+            f'SERVICE_WAL_INT({site}u, {previous}, {old})')})
 assert [c['callsite_id'] for c in sorted(wal_changes,key=lambda c:c['start'])] == [136,137]
-wal_declaration = '\n  uint64_t wal_previous[2];'
+wal_declaration = '\n  uint64_t wal_previous[2];\n  uint64_t wal_cost_start;'
 # This same bridge must precede the WAL callback and the three older SQLite
 # helpers. Macro aliasing reuses the existing typed int-leave implementation.
 nested_bridge = ('/* Test-only nested helpers share the pipeline-owned frontier. */\n'
@@ -609,6 +646,25 @@ manifest['positive_cache_proof'] = dict(proof_contract, remove_bridge=proof_brid
 cache_manifest['positive_cache_proof'] = dict(proof_contract, remove_append=proof_append,
     pre_proof_generated_sha256=hashlib.sha256(cache_before_proof).hexdigest(),
     proof_delta_inverse_raw_exact=True)
+assert proof_cache.count(clock_original) == 1, 'business cache clock definition must stay exact'
+site_cost_contract = dict(schema='edr.test.service-site-cost.v1', diagnostic_identity='755-site-cost-20261203-unshipped-v1',
+    product_source_commit=reviewed_source_commit, previous_qa_commit='201871f287b73f6d094ed5d7f431eda41ee26e10',
+    sites=[132,137], unit='nanoseconds', scope=1,
+    snapshot_scope='process-lifetime registered-worker cumulative; no reset at registration/stop; snapshots immediately before and after existing sampled join, not SCM STOP window',
+    snapshot_tries=3, sequence='seq_cst atomic payload and sequence; odd only during entry/exit accounting, never across call',
+    fields=['flags','started','completed','inflight','timed','invalid','total_ns','max_ns',
+            'rc0','rc_minus1','rc5','rc6','rc_other','rc_unknown','inflight_age_valid','inflight_age_ns'],
+    flags={'1':'counter saturation','2':'duration sum saturation','4':'same-site nesting'},
+    clock_owner='diagnostic checked entry derived from cache evidence_cache_clock_ns Windows QPC owner; no business-clock change',
+    clock_original_sha256=hashlib.sha256(clock_original.encode()).hexdigest(),
+    clock_adapter=clock_adapter, business_clock_exact=True,
+    line_prefix='[preprocess] worker site costs version=1 scope=1', max_line_bytes=2048,
+    new_threads=0, per_call_logs=0,
+    limitations=['totals/max are completed valid calls only; invalid counts and inflight must never be discarded',
+                 'carry-in completions include pre-join time; lifetime maxima cannot be subtracted for interval maxima',
+                 '137 can nest inside COMMIT and is not device IO; do not add to COMMIT or independent sample buckets'])
+manifest['site_cost'] = site_cost_contract
+cache_manifest['site_cost'] = site_cost_contract
 for filename, proof in [('SERVICE-SOURCE-TRANSFORM-v2.json',manifest),
                         ('SERVICE-CACHE-SOURCE-TRANSFORM-v2.json',cache_manifest)]:
  (output/filename).write_bytes((json.dumps(proof, indent=2)+'\n').encode('utf-8'))

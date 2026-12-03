@@ -333,6 +333,118 @@ Service execution claim. The earlier passed-tools artifact continues to attest
 only its original native gates, even if the later Service diagnosis fails.
 
 
+### Site-cost experiment: fixed 755 product, new unshipped QA identity
+
+`755-site-cost-20261203-unshipped-v1` is a diagnostic identity, not a product
+version or shipped 755 binary. It extends QA `201871f287b73f6d094ed5d7f431eda41ee26e10`
+only. The two full-source pins above, product commit `141e9d53...`, workflow,
+SQL, synchronization/checkpoint policy, input/configuration, threads, all stop
+budgets and all reader limits are unchanged. Only the existing expression
+probes 132 (`edr_context_writer_put`, once per reference expression) and 137
+(the **raw** `sqlite3_wal_checkpoint_v2` PASSIVE expression, not the callback's
+always-OK return) gain cost accounting. Parameter expressions are still evaluated
+once; int results, `errno` and Windows LastError survive entry/exit observation.
+Other threads do not consult the diagnostic clock or update these counters.
+
+The existing sampled-join owner takes one bounded snapshot immediately before
+its wait and one immediately after it returns, **including WAIT_TIMEOUT and
+WAIT_FAILED**, then emits one line, before the unchanged v4 histogram:
+
+```
+[preprocess] worker site costs version=1 scope=1 before_known=K before=V... after_known=K after=V...
+```
+
+This is not a normal-worker-tail-only frame and does not wait for a return of
+an outstanding call. `scope=1` means process-lifetime registered-worker cumulative (since the diagnostic process
+initialized; no reset at stop, worker exit or a later worker registration), NOT
+SCM STOP-window cost. Each
+side contains exactly 32 unsigned decimal uint64 values: the following 16 fields
+for site 132, then the same 16 for site 137. There are no variable strings,
+paths, SQL, scope IDs, per-call logs, dynamic buckets or event records.
+
+| Field (zero-based within site) | Meaning / unit |
+| --- | --- |
+| 0 `flags` | Sticky bits: 1 counter saturation, 2 duration-sum saturation, 4 same-site nesting. Any flag invalidates ordinary aggregate interpretation. No wraparound. |
+| 1 `started`, 2 `completed`, 3 `inflight` | Calls accounted at entry / return / not yet return-accounted. Unless saturated, started = completed + inflight. Return accounting follows the actual expression return; a snapshot may still see it inflight during this small observer gap. |
+| 4 `timed`, 5 `invalid` | Completed calls with a valid duration / invalid clock edges. completed = timed + invalid unless saturated. Invalid is NOT a successful zero-duration call. |
+| 6 `total_ns`, 7 `max_ns` | Cumulative sum / largest single duration among valid completed calls, in monotonic nanoseconds. Sum saturates with flag 2; any invalid/inflight calls mean this is not a complete cost total. |
+| 8 `rc0`, 9 `rc_minus1`, 10 `rc5`, 11 `rc6`, 12 `rc_other` | Exact raw int return-code buckets 0, -1, 5, 6, all other ints. No SQLite primary-code masking. For writer132, 0/-1 are the supported writer contract, not SQLite success/error codes. For checkpoint137, 5/6 are BUSY/LOCKED; extended or unexpected codes are other. Sum = completed unless saturated, even when timing is invalid. |
+| 13 `rc_unknown` | Exactly inflight: a return code is not yet known, not an invented completed rc. |
+| 14 `inflight_age_valid`, 15 `inflight_age_ns` | Whether the oldest same-site active invocation has a valid monotonic age at this snapshot / that age in ns. It is a lower-bound observation of an unreturned call, never included in completed total/max. Absent or invalid age has valid=0, ns=0; inspect inflight to distinguish no call from unknown duration. |
+
+`K=0` is an inconsistent/unavailable snapshot, with all 32 placeholders zero;
+these zeros are **unknown**, not zero work. Payload and sequence are lock-free
+64-bit seq_cst atomics, single registered writer. Entry/exit update transactions
+are short; the sequence is never odd across the measured business call. The
+reader tries at most three immediate snapshots, without waiting/yielding for the
+worker, extending join or adding another thread. Sequence exhaustion is sticky
+unknown, not ABA wraparound. Statistics use two fixed 17-atomic site records;
+there are two fixed-size join snapshots and a 2048-byte formatting buffer. A
+build rejects non-lock-free 64-bit atomics. No unbounded storage or cleanup job.
+
+The diagnostic clock adapter is derived by the generator from the existing
+cache `evidence_cache_clock_ns` Windows QPC owner. It has explicit QPF/QPC,
+positive-frequency/nonnegative-counter checks and checked integer ns conversion.
+It has no alternate clock or cached independent frequency. Failed calls,
+conversion overflow, unavailable/zero timestamps and regressed worker clock
+values invalidate timing while retaining the actual return code. A valid equal
+counter pair can report zero ns (sub-resolution elapsed), not failure. The
+original `evidence_cache_clock_ns` definition and all business uses of that owner
+and `edr_monotonic_ns` remain byte-exact in generated code; the adapter is only
+called by these new statistics/snapshots and is included in the inverse proof.
+
+**Interpretation limits:** the entry snapshot explicitly exposes carry-in.
+A completion between snapshots may include time before join entry; the after
+snapshot can still contain a long unreturned invocation. Never discard it,
+subtract lifetime maxima for an interval maximum, subtract unknown/invalid
+snapshots, or call lifetime totals STOP-only costs. Valid monotone counter deltas
+can count entries/returns between join snapshots, but duration subtraction is
+not exact interval elapsed with carry-in. No derived interval quantities are
+exported. The two sites may nest inside other probes (137 can run inside
+COMMIT134); do not add nested durations, phase/sample buckets or site totals
+into a device-I/O or fsync claim. New ETW cohorts are not a historical replay.
+
+**Observer cost:** each measured worker expression adds gate/atomic publication,
+two checked QPF/QPC+conversion reads, fixed counter/rc updates and error-state
+save/restore. The timed envelope includes parameter evaluation and small wrapper
+entry/return overhead; it is not pure SQLite/device time. Each join snapshot
+adds bounded atomic reads and at most three diagnostic clock reads. Single-line
+formatting/output can affect scheduling and consumes existing log budgets.
+Native perturbation/resolution and Windows/MSVC ARM64 behavior are not established
+by host seam tests. No product fast-path performance claim is made.
+
+The original `diagnose_service_once.ps1` still imports the fixed, hash-bound
+`ReadStopLogSlice` owner from `tests/cache-recovery/windows_cache_recovery_ci.ps1`.
+That same held-log/FileID/config/PID-generation path now validates/projects at
+most one complete site-cost line under its existing 65536-byte shared read,
+4096-byte line, 64-match, 128KiB result-file and original observation deadline
+bounds. Malformed/duplicate cost frames fail, not silently become success. The
+summary is carried in `result.json.shutdown_log_observation.matches` with kind
+`preprocess_worker_site_costs`, version/scope, before_known/before,
+after_known/after, and read_started_elapsed_ms. The latter is the log reader's
+relative observation time, NOT the time of either in-process snapshot. The
+six-file offline collector validates this optional closed numeric frame before
+exporting the **original bytes** and records missing/unknown/observed/invalid
+status in its manifest. Legacy v4 results without this new frame remain readable.
+There is no raw-log/DB export, second allowance, larger tail, or retry. Existing
+frozen-first-failure, cleanup, positive-cache-proof AND gate and overall acceptance
+are unchanged; even a perfect cost summary cannot promote a failed stop.
+
+Host tests cover raw LF/CRLF/mixed-owner reversal, pinned-source refusal, the
+actual cross-TU macros and WAL callback (including raw nonzero rc hidden by the
+outer callback), many-short versus one-long calls, unfinished/carry-in calls,
+non-owner exclusion, error state/argument-once semantics, invalid/frozen/regressed
+clocks, checked-conversion/count/sum/sequence overflow and bounded unknown
+snapshots. The offline collector tests cover schema/domain/count rejection,
+unknown/invalid frames, original-byte preservation, old v4 compatibility and
+frozen-failure nonpromotion. PowerShell public-file reader fixtures cover the
+new frame through the actual bounded consumer; run them only with an existing
+PowerShell installation. Unrun PowerShell/native tests must be reported, not
+counted as passes. Remove this QA-only extension together with the temporary
+service diagnostic when this one experiment has distinguished frequent normal
+calls from long tails and a focused regression owns the eventual correction;
+it is not a root-cause fix, installation qualification or release permission.
+
 ### Diagnostic cache positive proof (private consumer candidate)
 
 The generated diagnostic Agent emits one fixed `worker cache proof` JSON frame
@@ -397,6 +509,6 @@ cache/clock/counters, missing/duplicate/partial frames, shared-cap boundaries,
 no-reread, short reads, charged I/O failures, position-restoration failures,
 natural-terminal requirements, deadline, config/identity/anchor refusal,
 private-text exclusion, frozen-result preservation, and a synthetic maximum
-1-histogram/63-queue projection serialization bound with16KiB headroom. That
+1-histogram/1-cost-summary/62-queue projection serialization bound with16KiB headroom. That
 size fixture is not a replacement for the original QA parser tests. PowerShell
 and true Windows held-object behavior remain unrun on this host.

@@ -214,7 +214,7 @@ function WaitProcess($Process,[int]$Seconds,[string]$Cause) {
 # QA diagnostics only. The action and its existing 45/30 second limits are unchanged.
 function ServiceObserverError($Record) {
   $e=$Record.Exception;$types=New-Object Collections.ArrayList;$native=$null
-  $causeCode='unknown';$allowed=@('stop_log_anchor_changed','stop_log_anchor_read_changed','stop_log_changed_during_read','stop_log_config_bound','stop_log_config_changed','stop_log_config_hash_changed','stop_log_fixed_local_path','stop_log_fixture_logging_literal','stop_log_fixture_logging_section','stop_log_initial_offset_not_line_boundary','stop_log_line_bound','stop_log_matches_bound','stop_log_native_binding','stop_log_new_bytes_bound','stop_log_numeric_shape','stop_log_parent_reparse','stop_log_read_changed','stop_log_regular_identity','stop_log_resolved_path_changed','stop_log_rotation_or_replacement','stop_log_target_generation_not_live','stop_log_held_handle_changed','stop_log_target_exit_code_unknown','stop_log_target_exit_code_changed','stop_log_final_tail_already_attempted','stop_log_final_tail_changed_during_read','stop_log_truncated_or_changed','stop_log_window_bound','stop_log_window_deadline_after_io')
+  $causeCode='unknown';$allowed=@('stop_log_anchor_changed','stop_log_anchor_read_changed','stop_log_changed_during_read','stop_log_config_bound','stop_log_config_changed','stop_log_config_hash_changed','stop_log_fixed_local_path','stop_log_fixture_logging_literal','stop_log_fixture_logging_section','stop_log_initial_offset_not_line_boundary','stop_log_line_bound','stop_log_matches_bound','stop_log_native_binding','stop_log_new_bytes_bound','stop_log_numeric_shape','stop_log_parent_reparse','stop_log_read_changed','stop_log_regular_identity','stop_log_resolved_path_changed','stop_log_rotation_or_replacement','stop_log_target_generation_not_live','stop_log_held_handle_changed','stop_log_target_exit_code_unknown','stop_log_target_exit_code_changed','stop_log_final_tail_already_attempted','stop_log_final_tail_changed_during_read','stop_log_truncated_or_changed','stop_log_site_cost_shape','stop_log_site_cost_number','stop_log_site_cost_unknown','stop_log_site_cost_domain','stop_log_site_cost_age','stop_log_site_cost_counts','stop_log_site_cost_overflow','stop_log_site_cost_time','stop_log_site_cost_regressed','stop_log_site_cost_duplicate','stop_log_window_bound','stop_log_window_deadline_after_io')
   for($depth=0;$null -ne $e -and $depth -lt 8;$depth++){
     $null=$types.Add($e.GetType().FullName)
     if($e -is [ComponentModel.Win32Exception]){$native=$e.NativeErrorCode}
@@ -508,6 +508,40 @@ function ReadStopLogSlice($Context,[long]$ElapsedMs) {
       # Nominal sampling cadence is not precise duration; these are independent
       # phase/callsite populations, not a joint or atomic stack observation.
       $match=@{kind='preprocess_worker_join_samples';version=[int]$sampleFields[0];interval_ms=10;samples=$sampleCount;capped=$sampleCapped;phase_hits=$samplePhaseHits;callsite_hits=$sampleCallsiteHits}
+    }elseif($line.StartsWith('[preprocess] worker site costs',[StringComparison]::Ordinal)){
+      Need ($line.Length -lt 2048 -and $line -cmatch '^\[preprocess\] worker site costs version=1 scope=1 before_known=([01]) before=([0-9,]{1,671}) after_known=([01]) after=([0-9,]{1,671})$') 'stop_log_site_cost_shape'
+      $costFields=@([string]$Matches[1],[string]$Matches[2],[string]$Matches[3],[string]$Matches[4]);$costSides=@()
+      for($side=0;$side -lt 2;$side++){
+        $known=[int]$costFields[$side*2];$tokens=$costFields[$side*2+1].Split([char]44);$values=@()
+        Need ($tokens.Count -eq 32) 'stop_log_site_cost_shape'
+        foreach($token in $tokens){$value=[uint64]0;Need ($token -cmatch '^(0|[1-9][0-9]{0,19})$' -and [uint64]::TryParse($token,[ref]$value)) 'stop_log_site_cost_number';$values+=,$value}
+        if($known -eq 0){foreach($value in $values){Need ($value -eq 0) 'stop_log_site_cost_unknown'}}
+        else{
+          for($site=0;$site -lt 2;$site++){
+            $v=@($values[($site*16)..($site*16+15)])
+            Need ($v[0] -le 7 -and $v[14] -le 1 -and $v[7] -le $v[6]) 'stop_log_site_cost_domain'
+            Need (($v[14] -ne 0 -or $v[15] -eq 0) -and ($v[3] -ne 0 -or ($v[14] -eq 0 -and $v[15] -eq 0))) 'stop_log_site_cost_age'
+            if(($v[0] -band 1) -eq 0){
+              # decimal arithmetic cannot wrap the sum of these fixed uint64 fields.
+              Need ([decimal]$v[1] -eq [decimal]$v[2]+[decimal]$v[3] -and [decimal]$v[2] -eq [decimal]$v[4]+[decimal]$v[5] -and [decimal]$v[2] -eq [decimal]$v[8]+[decimal]$v[9]+[decimal]$v[10]+[decimal]$v[11]+[decimal]$v[12] -and $v[13] -eq $v[3]) 'stop_log_site_cost_counts'
+            }
+            if(($v[0] -band 2) -ne 0){Need ($v[6] -eq [uint64]::MaxValue) 'stop_log_site_cost_overflow'}
+            if($v[4] -eq 0){Need ($v[6] -eq 0 -and $v[7] -eq 0) 'stop_log_site_cost_time'}
+          }
+        }
+        $costSides+=,@{known=$known;numbers=$values}
+      }
+      if($costSides[0].known -eq 1 -and $costSides[1].known -eq 1){
+        for($site=0;$site -lt 2;$site++){
+          $base=$site*16;$a=$costSides[0].numbers;$b=$costSides[1].numbers
+          Need (($b[$base] -band $a[$base]) -eq $a[$base]) 'stop_log_site_cost_regressed'
+          foreach($field in @(1,2,4,5,6,7,8,9,10,11,12)){Need ($b[$base+$field] -ge $a[$base+$field]) 'stop_log_site_cost_regressed'}
+        }
+      }
+      Need (@($Context.diagnostic.matches|Where-Object {$_.kind -ceq 'preprocess_worker_site_costs'}).Count -eq 0) 'stop_log_site_cost_duplicate'
+      # scope=1 means worker lifetime cumulative; carry-in is explicit inflight.
+      # Never subtract maxima or label these snapshots as a SCM STOP duration.
+      $match=@{kind='preprocess_worker_site_costs';version=1;scope=1;before_known=$costSides[0].known;before=$costSides[0].numbers;after_known=$costSides[1].known;after=$costSides[1].numbers}
     }elseif($line -cmatch '^\[preprocess\] worker substage diagnostic version=([0-9]{1,10}) substage_before=([0-9]{1,10}) substage_after=([0-9]{1,10})$'){
       Need ([uint64]$Matches[1] -eq 1 -and [uint64]$Matches[2] -le 8 -and [uint64]$Matches[3] -le 8) 'stop_log_numeric_shape'
       # Closed diagnostic vocabulary; independent loads are not a causal trace.

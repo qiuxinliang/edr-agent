@@ -417,11 +417,13 @@ try{
   $maxProof=$positive.Clone();$maxProof.frame=$positive.frame.Clone()
   foreach($key in @('context_facts_written','context_refs_written','candidate_records_written')){$maxProof.frame[$key]=[uint64]::MaxValue}
   $maxProof.read_attempt_bytes=65536;$maxProof.bytes_read=65536;$maxProof.cumulative_log_data_read_bytes=65536;$maxProof.start_offset=[long]::MaxValue;$maxProof.end_offset=[long]::MaxValue
-  $hist=@{kind='preprocess_worker_join_samples';version=3;interval_ms=10;samples=6001;capped=$true;phase_hits=@();callsite_hits=@();read_started_elapsed_ms=[long]::MaxValue}
+  $hist=@{kind='preprocess_worker_join_samples';version=4;interval_ms=10;samples=6001;capped=$true;phase_hits=@();callsite_hits=@();read_started_elapsed_ms=[long]::MaxValue}
   for($i=0;$i -lt 13;$i++){$hist.phase_hits+=,[uint32]$(if($i -eq 12){6001}else{0})}
-  for($i=0;$i -lt 135;$i++){$hist.callsite_hits+=,[uint32]$(if($i -eq 134){6001}else{0})}
-  $maxObservation=@{schema='edr.ci-selected-shutdown-log.v1';matches=@($hist)}
-  for($i=0;$i -lt 63;$i++){
+  for($i=0;$i -lt 138;$i++){$hist.callsite_hits+=,[uint32]$(if($i -eq 137){6001}else{0})}
+  $maxSite=@();for($i=0;$i -lt 16;$i++){$maxSite+=,[uint64]::MaxValue};$maxSite[0]=[uint64]7;$maxSite[14]=[uint64]1
+  $maxCosts=@{kind='preprocess_worker_site_costs';version=1;scope=1;before_known=1;before=@($maxSite+$maxSite);after_known=1;after=@($maxSite+$maxSite);read_started_elapsed_ms=[long]::MaxValue}
+  $maxObservation=@{schema='edr.ci-selected-shutdown-log.v1';matches=@($hist,$maxCosts)}
+  for($i=0;$i -lt 62;$i++){
     $maxBus=@();for($side=0;$side -lt 2;$side++){$maxBus+=,@{known=$true;used=[uint64]65536;pushed=[uint64]::MaxValue;dropped=[uint64]::MaxValue}}
     $maxObservation.matches+=,@{kind='preprocess_stop_queues';bus=$maxBus;pmfe=@{running=@(1,1);active=@([uint32]::MaxValue,[uint32]::MaxValue);submitted=@([uint32]::MaxValue,[uint32]::MaxValue);completed=@([uint32]::MaxValue,[uint32]::MaxValue);dropped=@([uint32]::MaxValue,[uint32]::MaxValue);pending_known=$false;pending=$null};read_started_elapsed_ms=[long]::MaxValue}
   }

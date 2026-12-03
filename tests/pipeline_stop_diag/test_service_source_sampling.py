@@ -67,6 +67,9 @@ static void verify(const PreprocessJoinSamples *s) {
 }
 int main(void) {
   uint64_t first, nested, disabled; DWORD error, result; PreprocessJoinSamples samples;
+  ServiceCostSnapshot cost;
+  service_cost_snapshot(&cost); assert(cost.known == 1u);
+  if (0) service_cost_print(&cost, &cost); /* Formatting is exercised separately. */
   SetLastError(31u); errno = 17; preprocess_substage_worker_enter();
   assert(GetLastError() == 31u && errno == 17);
   first = preprocess_substage_enter(4u, 2u);
@@ -98,6 +101,11 @@ int main(void) {
     probe_nested_envelopes();
     assert(atomic_load(&s_worker_callsite) == 54u);
     probe_wal_callback();
+    service_cost_snapshot(&cost);
+#if defined(EDR_HAVE_SQLITE)
+    assert(cost.known == 1u && cost.value[1][COST_STARTED] == 2u && cost.value[1][COST_COMPLETED] == 2u);
+    assert(cost.value[1][COST_RC0] == 1u && cost.value[1][COST_RC_OTHER] == 1u && cost.value[1][COST_INVALID] == 2u);
+#endif
     assert(atomic_load(&s_worker_callsite) == 54u);
     tid = 8u; SetLastError(51u); errno = 21;
     edr_local_evidence_cache_record_behavior(&normal);
@@ -647,6 +655,238 @@ int main(void) {
             self.assertEqual(value['pipeline_source_sha256'], pipeline['source_sha256'])
             self.assertEqual(value['cache_source_sha256'], cache['source_sha256'])
             self.assertNotIn('PublicFixture', ran.stderr)
+
+    def test_site_cost_accounting_and_fixed_summary(self):
+        clang = shutil.which('clang')
+        if not clang:
+            self.skipTest('local C compiler unavailable; no Windows claim')
+        source = SHIM.split('#include "service_substage_frontier.inc"')[0] + r'''
+#include "service_substage_frontier.inc"
+static uint64_t clock_ns = 100u;
+static unsigned clock_reads, interfere;
+uint64_t service_diag_cache_clock_ns(void) {
+  ++clock_reads; SetLastError(991u); errno = 992;
+  if (interfere) atomic_fetch_add(&s_service_cost_sequence, 2u);
+  return clock_ns;
+}
+static void clean_cost(void) {
+  for (unsigned i=0u;i<2u;++i) {
+    for (unsigned j=0u;j<SERVICE_COST_FIELDS;++j) atomic_store(&s_service_cost[i].value[j],0u);
+    atomic_store(&s_service_cost[i].active_start,0u);
+  }
+  atomic_store(&s_service_cost_sequence,0u); atomic_store(&s_service_cost_disabled,0u);
+  s_service_cost_last_ns=0u; clock_ns=100u; clock_reads=interfere=0u;
+}
+static void check_cost_snapshot(const ServiceCostSnapshot *s) {
+  assert(s->known == 1u);
+  for(unsigned i=0u;i<2u;++i) {
+    const uint64_t *v=s->value[i];
+    if (!(v[COST_FLAGS]&1u)) {
+      assert(v[COST_STARTED] == v[COST_COMPLETED]+v[COST_INFLIGHT]);
+      assert(v[COST_COMPLETED] == v[COST_TIMED]+v[COST_INVALID]);
+      assert(v[COST_COMPLETED] == v[COST_RC0]+v[COST_RC_MINUS1]+v[COST_RC5]+v[COST_RC6]+v[COST_RC_OTHER]);
+    }
+    assert(v[COST_RC_UNKNOWN] == v[COST_INFLIGHT]);
+    assert(v[COST_MAX] <= v[COST_TOTAL]);
+  }
+}
+static int parameters, calls;
+static int measured(int parameter, int rc) {
+  assert(parameter == parameters); ++calls; clock_ns += 17u;
+  errno=47; SetLastError(48u); return rc;
+}
+static int service_cache_int_leave(uint64_t previous, int result) {
+  preprocess_substage_leave(previous); return result;
+}
+@COST_MACRO@
+int main(int argc, char **argv) {
+  uint64_t started, previous;
+  ServiceCostSnapshot before, after;
+  (void)argv;
+  preprocess_substage_worker_enter(); clean_cost();
+  if (argc == 2) {
+    before.known=after.known=1u;
+    for(unsigned i=0u;i<2u;++i) {
+      for(unsigned j=0u;j<SERVICE_COST_FIELDS;++j) before.value[i][j]=after.value[i][j]=UINT64_MAX;
+      before.value[i][COST_FLAGS]=after.value[i][COST_FLAGS]=7u;
+      before.value[i][COST_AGE_VALID]=after.value[i][COST_AGE_VALID]=1u;
+    }
+    service_cost_print(&before,&after); return 0;
+  }
+  /* Execute the real generated wrapper with once-only argument evaluation. */
+  errno=21; SetLastError(22u);
+  int result=SERVICE_SITE_COST_INT(132u,previous,started,measured(++parameters,-17));
+  assert(result == -17 && parameters==1 && calls==1 && errno==47 && GetLastError()==48u);
+  service_cost_snapshot(&after); check_cost_snapshot(&after);
+  assert(after.value[0][COST_TOTAL]==17u && after.value[0][COST_RC_OTHER]==1u);
+  assert(errno==47 && GetLastError()==48u && atomic_load(&s_worker_callsite)==0u);
+  /* Non-owner calls retain result/errors but never consult the clock/account. */
+  unsigned reads=clock_reads; tid=8u;
+  result=SERVICE_SITE_COST_INT(137u,previous,started,measured(++parameters,5));
+  assert(result==5 && calls==2 && parameters==2 && clock_reads==reads && errno==47 && GetLastError()==48u);
+  tid=7u; service_cost_snapshot(&after); assert(after.value[1][COST_STARTED]==0u);
+  clean_cost();
+  for(unsigned i=0u;i<1000u;++i) {
+    started=preprocess_site_cost_begin(137u); ++clock_ns;
+    assert(preprocess_site_cost_leave(137u,started,0)==0);
+  }
+  started=preprocess_site_cost_begin(137u); clock_ns+=10000u;
+  assert(preprocess_site_cost_leave(137u,started,10)==10);
+  service_cost_snapshot(&after); check_cost_snapshot(&after);
+  assert(after.value[1][COST_STARTED]==1001u && after.value[1][COST_TOTAL]==11000u && after.value[1][COST_MAX]==10000u);
+  /* Raw checkpoint rc buckets, never the always-OK outer WAL callback. */
+  const int rcs[]={-1,5,6,261,(-2147483647-1)};
+  for(unsigned i=0u;i<5u;++i) {
+    started=preprocess_site_cost_begin(137u); ++clock_ns;
+    errno=49; SetLastError(50u);
+    assert(preprocess_site_cost_leave(137u,started,rcs[i])==rcs[i]);
+    assert(errno==49 && GetLastError()==50u);
+  }
+  service_cost_snapshot(&after); check_cost_snapshot(&after);
+  assert(after.value[1][COST_RC0]==1000u && after.value[1][COST_RC_MINUS1]==1u && after.value[1][COST_RC5]==1u && after.value[1][COST_RC6]==1u && after.value[1][COST_RC_OTHER]==3u);
+  /* Failure at either clock edge and a regressed counter are INVALID, not 0ns success. */
+  clean_cost(); clock_ns=0u; started=preprocess_site_cost_begin(132u); clock_ns=100u;
+  assert(preprocess_site_cost_leave(132u,started,-1)==-1);
+  started=preprocess_site_cost_begin(132u); clock_ns=0u;
+  assert(preprocess_site_cost_leave(132u,started,0)==0);
+  clock_ns=200u; started=preprocess_site_cost_begin(132u); clock_ns=199u;
+  assert(preprocess_site_cost_leave(132u,started,5)==5);
+  service_cost_snapshot(&after); check_cost_snapshot(&after);
+  assert(after.value[0][COST_INVALID]==3u && after.value[0][COST_TIMED]==0u && after.value[0][COST_TOTAL]==0u && after.value[0][COST_RC5]==1u);
+  /* Frozen QPC can mean a genuine sub-resolution duration, not failure. */
+  clock_ns=300u; started=preprocess_site_cost_begin(132u);
+  preprocess_site_cost_leave(132u,started,0);
+  service_cost_snapshot(&after); assert(after.value[0][COST_TIMED]==1u);
+  /* Snapshot while a long call is IN PROGRESS: sequence must be even. */
+  clean_cost(); started=preprocess_site_cost_begin(132u); clock_ns+=500u;
+  service_cost_snapshot(&before); check_cost_snapshot(&before);
+  assert(!(atomic_load(&s_service_cost_sequence)&1u) && before.value[0][COST_STARTED]==1u && before.value[0][COST_COMPLETED]==0u && before.value[0][COST_INFLIGHT]==1u && before.value[0][COST_RC_UNKNOWN]==1u && before.value[0][COST_AGE_VALID]==1u && before.value[0][COST_AGE]==500u);
+  clock_ns=99u; service_cost_snapshot(&after); assert(after.known==1u && after.value[0][COST_AGE_VALID]==0u);
+  clock_ns=0u; service_cost_snapshot(&after); assert(after.value[0][COST_AGE_VALID]==0u);
+  /* Entry/exit update interference yields explicit unknown after exactly a bounded read, no wait. */
+  atomic_store(&s_service_cost_sequence,1u); reads=clock_reads;
+  service_cost_snapshot(&after); assert(!after.known && clock_reads==reads);
+  atomic_store(&s_service_cost_sequence,2u); interfere=1u; reads=clock_reads;
+  service_cost_snapshot(&after); assert(!after.known && clock_reads-reads==SERVICE_COST_SNAPSHOT_TRIES);
+  interfere=0u;
+  /* Overflow and same-site recursion never wrap or silently drop a long tail. */
+  clean_cost(); atomic_store(&s_service_cost[0].value[COST_TOTAL],UINT64_MAX-1u);
+  started=preprocess_site_cost_begin(132u); clock_ns+=10u;
+  preprocess_site_cost_leave(132u,started,0); service_cost_snapshot(&after);
+  assert(after.value[0][COST_TOTAL]==UINT64_MAX && (after.value[0][COST_FLAGS]&2u));
+  atomic_store(&s_service_cost[0].value[COST_STARTED],UINT64_MAX);
+  started=preprocess_site_cost_begin(132u); preprocess_site_cost_leave(132u,started,0);
+  service_cost_snapshot(&after); assert(after.value[0][COST_STARTED]==UINT64_MAX && (after.value[0][COST_FLAGS]&1u));
+  clean_cost(); started=preprocess_site_cost_begin(137u);
+  uint64_t nested=preprocess_site_cost_begin(137u);
+  preprocess_site_cost_leave(137u,nested,0); preprocess_site_cost_leave(137u,started,0);
+  service_cost_snapshot(&after); assert(after.value[1][COST_FLAGS]==4u);
+  atomic_store(&s_service_cost_sequence,UINT64_MAX-1u);
+  started=preprocess_site_cost_begin(132u); preprocess_site_cost_leave(132u,started,0);
+  service_cost_snapshot(&after); assert(!after.known && atomic_load(&s_service_cost_disabled));
+  /* One join-entry/return summary. Carry-in 132 completes with pre-join time;
+   * 137 still hasn't returned at join return, so its age/unknown rc survive. */
+  clean_cost(); started=preprocess_site_cost_begin(132u); clock_ns+=500u;
+  service_cost_snapshot(&before); clock_ns+=500u; preprocess_site_cost_leave(132u,started,-1);
+  started=preprocess_site_cost_begin(137u); clock_ns+=5000u;
+  service_cost_snapshot(&after); check_cost_snapshot(&before); check_cost_snapshot(&after);
+  assert(after.value[0][COST_TOTAL]==1000u && after.value[1][COST_COMPLETED]==0u && after.value[1][COST_AGE]==5000u);
+  errno=51; SetLastError(52u); service_cost_print(&before,&after);
+  assert(errno==51 && GetLastError()==52u);
+  preprocess_substage_worker_exit();
+  return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            _, cache = self.generate(root / 'generated')
+            bridge = cache['raw_reversal']['remove_nested_bridge']
+            macro = bridge[bridge.index('#define SERVICE_SITE_COST_INT'):bridge.index('#define SERVICE_TRANSACTION_VOID')]
+            path, binary = root / 'cost.c', root / 'cost'
+            path.write_text(source.replace('@COST_MACRO@', macro))
+            built = subprocess.run([clang, '-std=c11', '-Wall', '-Wextra', '-Werror',
+                                    '-Wno-unused-function', '-fsanitize=undefined', '-I', str(HERE),
+                                    str(path), '-o', str(binary)], capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertEqual(ran.stdout, '')
+            match = re.fullmatch(r'\[preprocess\] worker site costs version=1 scope=1 before_known=([01]) before=([0-9,]+) after_known=([01]) after=([0-9,]+)\n', ran.stderr)
+            self.assertIsNotNone(match, ran.stderr)
+            self.assertLess(len(ran.stderr.encode()), 2048)
+            before, after = ([int(v) for v in match[i].split(',')] for i in (2,4))
+            self.assertEqual((len(before),len(after)),(32,32))
+            self.assertEqual(before[1:4], [1,0,1])
+            self.assertEqual(after[16+13:16+16], [1,1,5000])
+            # Feed the actual C-produced projection to the actual offline checker.
+            import importlib.util
+            spec = importlib.util.spec_from_file_location('cost_collector', HERE/'collect_service_diagnostic.py')
+            module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+            frame = dict(kind='preprocess_worker_site_costs',version=1,scope=1,
+                         before_known=int(match[1]),before=before,after_known=int(match[3]),after=after,
+                         read_started_elapsed_ms=1)
+            self.assertEqual(module.validate_site_costs(dict(shutdown_log_observation=dict(matches=[frame]))),
+                             'observed_lifetime_snapshots')
+            print(ran.stderr, end='')
+            maximum = subprocess.run([str(binary), 'maximum-format'], capture_output=True, text=True, timeout=10)
+            self.assertEqual(maximum.returncode, 0, maximum.stderr)
+            self.assertEqual(len(maximum.stderr.splitlines()), 1)
+            self.assertLess(len(maximum.stderr.encode()), 2048)
+            max_match = re.fullmatch(r'\[preprocess\] worker site costs version=1 scope=1 before_known=([01]) before=([0-9,]+) after_known=([01]) after=([0-9,]+)\n', maximum.stderr)
+            self.assertIsNotNone(max_match)
+            frame.update(before=[int(v) for v in max_match[2].split(',')],
+                         after=[int(v) for v in max_match[4].split(',')])
+            self.assertEqual(module.validate_site_costs(dict(shutdown_log_observation=dict(matches=[frame]))),
+                             'observed_with_invalid_or_saturated_timing')
+
+    def test_checked_clock_adapter_not_business_clock(self):
+        clang = shutil.which('clang')
+        if not clang:
+            self.skipTest('local C compiler unavailable')
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            pipeline, cache = self.generate(root / 'generated')
+            contract = cache['site_cost']
+            self.assertEqual(contract, pipeline['site_cost'])
+            self.assertTrue(contract['business_clock_exact'])
+            original = (ROOT / 'src/storage/local_evidence_cache.c').read_text()
+            begin = original.index('static uint64_t evidence_cache_clock_ns(void) {')
+            end = original.index('\n}\n', begin) + 2
+            business_clock = original[begin:end]
+            self.assertIn(business_clock, (root/'generated/cache.service.instrumented.c').read_text())
+            source = r'''
+#include <assert.h>
+#include <stdint.h>
+#define _WIN32 1
+typedef struct { int64_t QuadPart; } LARGE_INTEGER;
+static int frequency_ok=1, counter_ok=1;
+static int64_t hz=10000000, ticks=123456789;
+static int QueryPerformanceFrequency(LARGE_INTEGER *v){v->QuadPart=hz;return frequency_ok;}
+static int QueryPerformanceCounter(LARGE_INTEGER *v){v->QuadPart=ticks;return counter_ok;}
+@ADAPTER@
+int main(void){
+  assert(service_diag_cache_clock_ns()==UINT64_C(12345678900));
+  frequency_ok=0;assert(service_diag_cache_clock_ns()==0u);frequency_ok=1;
+  counter_ok=0;assert(service_diag_cache_clock_ns()==0u);counter_ok=1;
+  hz=0;assert(service_diag_cache_clock_ns()==0u);hz=-1;assert(service_diag_cache_clock_ns()==0u);
+  hz=10000000;ticks=-1;assert(service_diag_cache_clock_ns()==0u);
+  ticks=0;assert(service_diag_cache_clock_ns()==0u);
+  hz=1;ticks=INT64_MAX;assert(service_diag_cache_clock_ns()==0u); /* seconds conversion overflow */
+  hz=INT64_MAX;ticks=INT64_MAX-1;assert(service_diag_cache_clock_ns()==0u); /* remainder multiplication overflow */
+  hz=1;ticks=18446744073LL;assert(service_diag_cache_clock_ns()==UINT64_C(18446744073000000000));
+  hz=100000000;ticks=1844674407380000000LL;assert(service_diag_cache_clock_ns()==0u); /* base + fraction overflow */
+  hz=100000000;ticks=1844674407370000000LL;assert(service_diag_cache_clock_ns()==UINT64_C(18446744073700000000));
+  hz=1000000000;ticks=1234567;assert(service_diag_cache_clock_ns()==1234567u);
+  return 0;
+}
+'''.replace('@ADAPTER@', contract['clock_adapter'])
+            path, binary = root/'clock.c', root/'clock'
+            path.write_text(source)
+            built = subprocess.run([clang, '-std=c11', '-Wall', '-Wextra', '-Werror', '-fsanitize=undefined',
+                                    str(path), '-o', str(binary)], capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
 
     def test_existing_mingw_headers_syntax_only(self):
         compiler = shutil.which('x86_64-w64-mingw32-gcc')

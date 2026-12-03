@@ -1,5 +1,6 @@
 """Offline metadata contracts only. No Service or Agent is executed."""
 import importlib.util
+import copy
 import json
 from pathlib import Path
 import tempfile
@@ -33,6 +34,86 @@ class MetadataTests(unittest.TestCase):
 
     def collect(self):
         return M.collect(self.case, self.out, self.root, self.source, self.token)
+
+    def site_frame(self):
+        before = [0,1,0,1,0,0,0,0,0,0,0,0,0,1,1,500] + [0]*16
+        after = [0,1,1,0,1,0,1000,1000,0,1,0,0,0,0,0,0] + [0,1,0,1,0,0,0,0,0,0,0,0,0,1,1,5000]
+        return dict(kind='preprocess_worker_site_costs', version=1, scope=1,
+                    before_known=1, before=before, after_known=1, after=after,
+                    read_started_elapsed_ms=24259)
+
+    def test_site_cost_lifetime_summary_survives_without_promoting_frozen_failure(self):
+        frozen = dict(schema='edr.ci-service-stop-frozen.v1', wait_ms=45000,
+                      observation_can_change_result=False, status='timed_out_unknown_service_state')
+        self.write('stop-result-frozen.json', frozen)
+        frame = self.site_frame()
+        self.result.update(stop_result=frozen, shutdown_log_observation=dict(matches=[
+            dict(kind='preprocess_worker_join_samples', version=4, samples=3788), frame]),
+            diagnostic_accepted=False)
+        self.write('result.json', self.result)
+        manifest = self.collect()
+        self.assertEqual(manifest['site_cost_summary_status'], 'observed_lifetime_snapshots')
+        self.assertFalse(manifest['diagnostic_claimed_accepted'])
+        self.assertEqual((self.case/'result.json').read_bytes(), (self.out/'result.json').read_bytes())
+        selected = json.loads((self.out/'result.json').read_bytes())
+        self.assertEqual(selected['shutdown_log_observation']['matches'][1], frame)
+        self.assertEqual(selected['stop_result'], frozen)
+        self.assertEqual(selected['shutdown_log_observation']['matches'][1]['after'][29], 1)  # unknown rc for unreturned checkpoint
+
+    def test_site_cost_unknown_is_not_zero_cost(self):
+        frame = self.site_frame()
+        frame.update(before_known=0, before=[0]*32)
+        self.assertEqual(M.validate_site_costs(dict(shutdown_log_observation=dict(matches=[frame]))), 'unknown')
+        frame['before'][1] = 1
+        with self.assertRaisesRegex(ValueError, 'site_cost_unknown'):
+            M.validate_site_costs(dict(shutdown_log_observation=dict(matches=[frame])))
+
+    def test_site_cost_invalid_time_preserves_completed_return_codes(self):
+        frame = self.site_frame()
+        frame['after'][:16] = [0,1,1,0,0,1,0,0,0,1,0,0,0,0,0,0]
+        self.assertEqual(M.validate_site_costs(dict(shutdown_log_observation=dict(matches=[frame]))),
+                         'observed_with_invalid_or_saturated_timing')
+        # Fixed counter/duration overflow flags are accepted as explicitly invalid,
+        # not silently saturated success; max numeric line is still bounded.
+        values = [2**64-1]*16
+        values[0], values[14] = 7, 1
+        frame.update(before=[0]*32, after=values*2)
+        self.assertEqual(M.validate_site_costs(dict(shutdown_log_observation=dict(matches=[frame]))),
+                         'observed_with_invalid_or_saturated_timing')
+
+    def test_site_cost_closed_numeric_schema_rejects_bad_summaries(self):
+        original = self.site_frame()
+        cases = []
+        for key, value in [('scope',2), ('version',True), ('before_known',True),
+                           ('after_known',2), ('read_started_elapsed_ms',-1),
+                           ('before',[0]*31), ('private_scope','not allowed')]:
+            frame = copy.deepcopy(original); frame[key] = value; cases.append(frame)
+        for index, value in [(0,8),(1,0),(2,2),(3,2),(4,2),(5,1),(6,999),
+                             (8,1),(13,1),(14,1),(15,1),(16,8),(17,2),
+                             (18,-1),(19,2**64),(20,True),(21,'1'),(30,2)]:
+            frame = copy.deepcopy(original); frame['after'][index] = value; cases.append(frame)
+        for index, frame in enumerate(cases):
+            with self.subTest(case=index), self.assertRaisesRegex(ValueError, 'site_cost_'):
+                M.validate_site_costs(dict(shutdown_log_observation=dict(matches=[frame])))
+        with self.assertRaisesRegex(ValueError, 'site_cost_duplicate'):
+            M.validate_site_costs(dict(shutdown_log_observation=dict(matches=[original, original])))
+
+    def test_site_cost_failure_rejects_before_output_and_keeps_original_bytes(self):
+        frame = self.site_frame(); frame['after'][1] = 0
+        self.result['shutdown_log_observation'] = dict(matches=[frame])
+        self.write('result.json', self.result)
+        raw = (self.case/'result.json').read_bytes()
+        with self.assertRaisesRegex(ValueError, 'site_cost_counts'):
+            self.collect()
+        self.assertFalse(self.out.exists())
+        self.assertEqual(raw, (self.case/'result.json').read_bytes())
+
+    def test_old_v4_projection_without_cost_is_still_readable(self):
+        self.result['shutdown_log_observation'] = dict(matches=[
+            dict(kind='preprocess_worker_join_samples', version=4, interval_ms=10,
+                 samples=0, phase_hits=[0]*13, callsite_hits=[0]*138)])
+        self.write('result.json', self.result)
+        self.assertEqual(self.collect()['site_cost_summary_status'], 'missing')
 
     def test_failure_metadata_does_not_read_or_export_raw_logs_or_db(self):
         (self.case / 'agent.log').write_bytes(b'private event body')
