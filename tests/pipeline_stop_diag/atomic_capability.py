@@ -3,6 +3,7 @@ import argparse
 import ctypes
 import hashlib
 import json
+import ntpath
 import os
 from pathlib import Path
 import re
@@ -88,6 +89,26 @@ def unique(pairs):
         need(key not in result, "duplicate_json_key")
         result[key] = value
     return result
+
+
+def select_stdatomic_header(compile_text):
+    # /showIncludes names the wrapper and its implementation. Windows basename
+    # semantics must not treat vcruntime_c11_stdatomic.h as stdatomic.h.
+    paths = {}
+    for line in compile_text.decode("utf-8", "replace").splitlines():
+        match = re.fullmatch(r"Note: including file:[ \t]+(.+)", line, re.I)
+        if not match:
+            continue
+        path = match.group(1).strip(" \t")
+        if ntpath.basename(path).casefold() != "stdatomic.h":
+            continue
+        need(ntpath.isabs(path) and bool(ntpath.splitdrive(path)[0]) and
+             not any(ord(c) < 32 or ord(c) == 127 for c in path), "actual_stdatomic_header_path_invalid")
+        normalized = ntpath.normpath(path)
+        paths.setdefault(ntpath.normcase(normalized), normalized)
+    need(len(paths) == 1, "actual_stdatomic_header_not_unique")
+    (selected,) = paths.values()
+    return selected
 
 
 def validate(raw):
@@ -349,10 +370,7 @@ def native(args):
         # /Bv reports actual compiler-pass versions; same compile emits source/assembly.
         compile_text = tool("compile", [compiler, *FLAGS, "/Bv", "/showIncludes", "/c", "/FAs", "/Faprobe.asm", "/Foprobe.obj", "probe.c"])
         stage = "header_identity"
-        includes = re.findall(r"^Note: including file:\s*(.+?stdatomic\.h)\s*$", compile_text.decode("utf-8", "replace"), re.M | re.I)
-        includes = sorted(set(includes))
-        need(len(includes) == 1, "actual_stdatomic_header_not_unique")
-        header = Path(includes[0]).resolve()
+        header = Path(select_stdatomic_header(compile_text)).resolve()
         identity.update(actual_stdatomic_path=str(header), actual_stdatomic_sha256=digest(read_bound(header)),
                         actual_stdatomic_bytes=header.stat().st_size,
                         dumpbin_sha256=digest(read_bound(dumpbin, 128*1024*1024)),

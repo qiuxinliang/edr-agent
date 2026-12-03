@@ -69,6 +69,32 @@ class AtomicContracts(unittest.TestCase):
                     probe.generate(root / "changed.inc", root / str(i))
                 self.assertFalse((root / str(i)).exists())
 
+    def test_stdatomic_header_exact_basename_selection(self):
+        wrapper = r"C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\MSVC\14.52.37025\include\stdatomic.h"
+        implementation = wrapper.replace("stdatomic.h", "vcruntime_c11_stdatomic.h")
+        # The two actual /showIncludes lines from the failed native compile.
+        wrapper_line = "Note: including file: " + wrapper
+        implementation_line = "Note: including file:  " + implementation
+        actual_pair = wrapper_line + "\n" + implementation_line + "\n"
+        for text in (wrapper_line, actual_pair, implementation_line + "\n" + wrapper_line,
+                     wrapper_line + "\n" + wrapper_line,
+                     wrapper_line + "\nNote: including file: " + wrapper.upper().replace("\\", "/"),
+                     "Note: including file:\t" + wrapper + "\t",
+                     actual_pair + "Compiler Passes:\n " + wrapper + "\nwarning: " + wrapper):
+            with self.subTest(valid=text):
+                self.assertEqual(probe.select_stdatomic_header(text.encode("ascii")), wrapper)
+        for text in ("", implementation_line, "warning: " + wrapper_line,
+                     "Compiler Passes:\n " + wrapper, 'Note: including file: "' + wrapper + '"',
+                     "Note: including file:" + wrapper,
+                     wrapper_line.replace("stdatomic.h", "mystdatomic.h"),
+                     wrapper_line + "\nNote: including file: D:\\other\\stdatomic.h"):
+            with self.subTest(rejected=text), self.assertRaisesRegex(ValueError, "actual_stdatomic_header_not_unique"):
+                probe.select_stdatomic_header(text.encode("ascii"))
+        for path in ("stdatomic.h", r"C:relative\stdatomic.h", r"\include\stdatomic.h",
+                     "C:\\bad\x00\\stdatomic.h"):
+            with self.subTest(malformed=path), self.assertRaisesRegex(ValueError, "actual_stdatomic_header_path_invalid"):
+                probe.select_stdatomic_header(("Note: including file: " + path).encode("ascii"))
+
     def test_positive_is_semantic_only(self):
         row = probe.validate(raw(fixture()))
         self.assertFalse(row["service_eligible"])
