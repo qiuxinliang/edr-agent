@@ -188,10 +188,24 @@ class AtomicContracts(unittest.TestCase):
                 self.assertIsNotNone(probe.run_tool(bad, HERE, seconds=10)["failure"])
             # A public AST-only extraction tests boolean conflict without native execution
             # (PowerShell -File does not portably bind bool literals from process argv).
+            for fixture_path in (
+                    Path(directory)/"fixture tools/VC/Tools/MSVC/14.52.37025/bin/Hostarm64/arm64/cl.exe",
+                    Path(directory)/"fixture tools/VC/Tools/MSVC/14.52.37025/bin/Hostarm64/arm64/dumpbin.exe",
+                    Path(directory)/"fixture tools/VC/Tools/MSVC/14.52.37025/bin/Hostarm64/arm64/link.exe",
+                    Path(directory)/"fixture tools/Git/usr/bin/link.exe"):
+                fixture_path.parent.mkdir(parents=True, exist_ok=True)
+                fixture_path.write_bytes(b"")
+                fixture_path.chmod(0o755)  # discovery only; never execute fixture files
+            collector = Path(directory)/"argv_collector.py"
+            collector.write_text("import json,sys; print(json.dumps(sys.argv[1:]))\n")
             script = """
+$ErrorActionPreference='Stop'
+$PSNativeCommandUseErrorActionPreference=$false
 $ast=[Management.Automation.Language.Parser]::ParseFile($args[0],[ref]$null,[ref]$null)
-$fn=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-AtomicProbeContract'},$true)
-. ([scriptblock]::Create($fn.Extent.Text))
+foreach($functionName in @('Assert-AtomicProbeContract','Resolve-AtomicProbeToolchain')) {
+  $fn=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $functionName},$true)
+  . ([scriptblock]::Create($fn.Extent.Text))
+}
 foreach($name in @('Service','Backlog','Retention','Pressure')) {
   $p=@{Token=('a'*32);SourceSha=('b'*40);OutputDirectory=$args[1]};$p[$name]=$true
   try { Assert-AtomicProbeContract @p; throw 'conflict_accepted' } catch { if($_.Exception.Message -ne 'probe_conflicting_diagnosis'){throw} }
@@ -200,11 +214,51 @@ foreach($name in @('ImplicitBefore','ImplicitAfter')) {
   $p=@{Token=('a'*32);SourceSha=('b'*40);OutputDirectory=$args[1]};$p[$name]='/Od'
   try { Assert-AtomicProbeContract @p; throw 'implicit_accepted' } catch { if($_.Exception.Message -ne 'probe_implicit_cl_arguments'){throw} }
 }
-'public_conflicts_and_implicit_arguments_rejected'
+$toolRoot=Join-Path $args[2] 'fixture tools/VC/Tools/MSVC/14.52.37025'
+$bin=Join-Path $toolRoot 'bin/Hostarm64/arm64'
+$git=Join-Path $args[2] 'fixture tools/Git/usr/bin'
+$python=$args[3];$collector=$args[4];$consumer=$args[5]
+$originalPath=$env:PATH
+try {
+  foreach($order in @('msvc-first','git-first')) {
+    $dirs=if($order -eq 'msvc-first') {@($bin,$git)} else {@($git,$bin)}
+    $env:PATH=$dirs -join [IO.Path]::PathSeparator
+    if(@((Get-Command link.exe -CommandType Application -ErrorAction Stop).Source).Count -ne 2) { throw 'fixture_requires_two_real_discovery_candidates' }
+    $tools=Resolve-AtomicProbeToolchain -ToolRoot $toolRoot
+    foreach($entry in @(@('Compiler','cl.exe'),@('Dumpbin','dumpbin.exe'),@('Linker','link.exe'))) {
+      $path=$tools.($entry[0])
+      if($path -isnot [string] -or $path -ne (Get-Item -LiteralPath (Join-Path $bin $entry[1])).FullName) { throw 'tool_not_single_bound_path' }
+    }
+    $argv=@(& $python -I $collector --compiler $tools.Compiler --dumpbin $tools.Dumpbin --linker $tools.Linker | ConvertFrom-Json)
+    if($LASTEXITCODE -ne 0 -or $argv.Count -ne 6 -or $argv[1] -ne $tools.Compiler -or $argv[3] -ne $tools.Dumpbin -or $argv[5] -ne $tools.Linker) { throw 'tool_argv_not_single_complete_paths' }
+    # Real argparse + real native preflight, deliberately ineligible before any
+    # fixture executable could be opened/executed. No acceptance-rule stub.
+    $out=Join-Path $args[2] ("public-parser-"+$order)
+    & $python -I $consumer native --repo $args[2] --output $out --compiler $tools.Compiler `
+      --dumpbin $tools.Dumpbin --linker $tools.Linker --token ('a'*32) --source-sha ('b'*40) `
+      --sdk-version '10.0.26100.0' --vc-version 'public_contract_ineligible' --native-arch arm64 --compiler-file-version 'not_executed'
+    if($LASTEXITCODE -ne 1) { throw 'real_parser_did_not_reach_expected_preflight' }
+    $receipt=Get-Content -LiteralPath (Join-Path $out 'public/receipt.json') -Raw | ConvertFrom-Json
+    if($receipt.first_failure.stage -ne 'preflight' -or $receipt.first_failure.cause -ne 'ValueError:native_contract' -or $receipt.tools.Count -ne 0) { throw 'fixture_tool_execution_not_prevented' }
+  }
+  foreach($name in @('cl.exe','dumpbin.exe','link.exe')) {
+    $path=Join-Path $bin $name
+    [IO.File]::Delete($path)
+    try { Resolve-AtomicProbeToolchain -ToolRoot $toolRoot; throw 'missing_tool_accepted' }
+    catch { if($_.Exception.Message -ne ('probe_required_tool_missing:'+$name)){throw} }
+    finally { [IO.File]::WriteAllBytes($path,[byte[]]@()) }
+  }
+  foreach($badRoot in @('relative',$toolRoot.Replace('14.52.37025','14.52.37026'))) {
+    try { Resolve-AtomicProbeToolchain -ToolRoot $badRoot; throw 'wrong_root_accepted' }
+    catch { if($_.Exception.Message -ne 'probe_vctools_install_root'){throw} }
+  }
+} finally { $env:PATH=$originalPath }
+'public_conflicts_implicit_arguments_bound_tool_paths_and_argv_verified'
 """
             path = Path(directory)/"contracts.ps1"; path.write_text(script)
             result = probe.run_tool([pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", path,
-                                     HERE / "diagnose_atomic_capability.ps1", str(Path(directory)/"unused")], HERE, seconds=10)
+                                     HERE / "diagnose_atomic_capability.ps1", str(Path(directory)/"unused"),
+                                     directory, sys.executable, collector, HERE / "atomic_capability.py"], HERE, seconds=20)
             self.assertIsNone(result["failure"], result["text"])
             self.assertFalse((Path(directory)/"unused").exists())
 

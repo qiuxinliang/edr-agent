@@ -25,6 +25,24 @@ function Assert-AtomicProbeContract {
   if (-not [string]::IsNullOrEmpty($ImplicitBefore) -or -not [string]::IsNullOrEmpty($ImplicitAfter)) { throw 'probe_implicit_cl_arguments' }
 }
 
+function Resolve-AtomicProbeToolchain {
+  param([string]$ToolRoot)
+  # The initialized VS owner selects this root. PATH discovery can return every
+  # matching application, including Git's unrelated link.exe, as an array.
+  if ([string]::IsNullOrWhiteSpace($ToolRoot) -or -not [IO.Path]::IsPathFullyQualified($ToolRoot)) { throw 'probe_vctools_install_root' }
+  $root = [IO.Path]::GetFullPath($ToolRoot).TrimEnd('\', '/')
+  if ($root -inotmatch '[\\/]VC[\\/]Tools[\\/]MSVC[\\/]14\.52\.37025$') { throw 'probe_vctools_install_root' }
+  if (-not (Test-Path -LiteralPath $root -PathType Container)) { throw 'probe_vctools_install_root_missing' }
+  $bin = Join-Path $root 'bin/Hostarm64/arm64'
+  $tools = [ordered]@{}
+  foreach ($entry in @(@('Compiler', 'cl.exe'), @('Dumpbin', 'dumpbin.exe'), @('Linker', 'link.exe'))) {
+    $path = Join-Path $bin $entry[1]
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw ('probe_required_tool_missing:' + $entry[1]) }
+    $tools[$entry[0]] = [string](Get-Item -LiteralPath $path -ErrorAction Stop).FullName
+  }
+  return [pscustomobject]$tools
+}
+
 try {
   Assert-AtomicProbeContract -Token $Token -SourceSha $SourceSha -OutputDirectory $OutputDirectory `
     -Service $DiagnoseServiceStop -Backlog $DiagnosePipelineBacklog -Retention $DiagnoseRetentionCost -Pressure $DiagnosePressureTemp `
@@ -39,9 +57,10 @@ try {
       [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString() -ne 'Arm64') { throw 'probe_requires_native_arm64_windows' }
   if ($env:VCToolsVersion.TrimEnd('\', '/') -cne '14.52.37025' -or
       $env:VSCMD_ARG_HOST_ARCH -ine 'arm64' -or $env:VSCMD_ARG_TGT_ARCH -ine 'arm64') { throw 'probe_vc_tools_version_or_architecture' }
-  $compiler = (Get-Command cl.exe -CommandType Application -ErrorAction Stop).Source
-  $dumpbin = (Get-Command dumpbin.exe -CommandType Application -ErrorAction Stop).Source
-  $linker = (Get-Command link.exe -CommandType Application -ErrorAction Stop).Source
+  $tools = Resolve-AtomicProbeToolchain -ToolRoot $env:VCToolsInstallDir
+  $compiler = $tools.Compiler
+  $dumpbin = $tools.Dumpbin
+  $linker = $tools.Linker
   if ($compiler -inotmatch '\\VC\\Tools\\MSVC\\14\.52\.37025\\bin\\Hostarm64\\arm64\\cl\.exe$') { throw 'probe_compiler_host_target_path' }
   $sdkVersion = $env:WindowsSDKVersion.TrimEnd('\', '/')
   if ($sdkVersion -notmatch '^10\.0\.\d+\.0$') { throw 'probe_selected_sdk_version' }
