@@ -97,6 +97,7 @@ int main(void) {
 
   char *cmake = read_source(root, "CMakeLists.txt");
   char *collector = read_source(root, "src/collector/collector_win.c");
+  char *registry_slot = read_source(root, "src/collector/security_registry_slot.h");
   char *a44 = read_source(root, "src/collector/edr_a44_split_path_win.c");
   char *tdh = read_source(root, "src/collector/etw_tdh_win.c");
   char *preprocess = read_source(root, "src/preprocess/preprocess_pipeline.c");
@@ -107,10 +108,11 @@ int main(void) {
   char *cache_health = read_source(root, "src/core/evidence_cache_health_json.h");
   char *collector_header = read_source(root, "include/edr/collector.h");
   char *event_bus = read_source(root, "src/core/event_bus.c");
-  if (!cmake || !collector || !a44 || !tdh || !preprocess || !direct || !mapper || !agent || !cache_health ||
+  if (!cmake || !collector || !registry_slot || !a44 || !tdh || !preprocess || !direct || !mapper || !agent || !cache_health ||
       !collector_header || !event_bus || !cached_generation) {
     free(cmake);
     free(collector);
+    free(registry_slot);
     free(a44);
     free(tdh);
     free(preprocess);
@@ -174,7 +176,10 @@ int main(void) {
   /* Source-contract only: macOS cannot compile the Windows EventLog callback. */
   ok &= require_contains(collector, "edr_security_emit_registry_4657(xml, security_event_time_ns);",
                          "4657 must receive the recorded event time obtained from its EventLog handle");
-  ok &= require_contains(collector, "(void)edr_xml_get_data_utf8(xml, \"SubjectUserName\", user, sizeof(user));",
+  ok &= require_contains(collector,
+                         "edr_security_build_registry_4657(xml, event_time_ns, &slot, &has_process_id)",
+                         "4657 callback must use the checked production slot builder");
+  ok &= require_contains(registry_slot, "edr_security_xml_get_data_utf8(xml, \"SubjectUserName\", user, sizeof(user), NULL);",
                          "4657 must preserve Subject actor identity");
   ok &= require_contains(collector, "TargetUserName\", user, sizeof(user));",
                          "4688 must parse Target Subject as effective identity");
@@ -783,6 +788,7 @@ int main(void) {
 
   free(cmake);
   free(collector);
+  free(registry_slot);
   free(a44);
   free(tdh);
   free(preprocess);

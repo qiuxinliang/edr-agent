@@ -97,6 +97,9 @@ typedef struct {
   /* Use existing alignment padding on Windows; keep the Linux slot layout. */
   uint8_t is_linux_inotify_object;
 #endif
+  /* Security 4657 value quality occupies existing slot padding. */
+  uint8_t registry_old_value_data_incomplete;
+  uint8_t registry_value_data_incomplete;
   uint64_t timestamp_ns;
   /* Collector-owned, in-memory snapshot captured before queueing a file
    * mutation. It is accepted only after preprocess proves the same immutable

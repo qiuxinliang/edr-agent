@@ -23,7 +23,7 @@ def execute(client, root, args, env, expected=0):
     return result.stdout
 
 
-def run(client, root, openssl, original=None):
+def run(client, root, openssl, original=None, previous_pilot=None):
     key, pub = root / "test.key", root / "test.pub"
     subprocess.run([openssl, "genpkey", "-algorithm", "ED25519", "-out", str(key)],
                    check=True, capture_output=True, timeout=10)
@@ -108,23 +108,68 @@ def run(client, root, openssl, original=None):
     ledger.write_bytes(b"".join(lines[:started + 1]))
     query(good, 4)
     assert not receipt.exists(), "interrupted grant was used twice"
+
+    # Seed an independent full buffer, then exercise the same signature and
+    # process-restart boundary for a scoped refusal with no fact at that time.
+    work = root / "overflow"
+    work.mkdir(mode=0o700)
+    database = work / "evidence.db"
+    receipt = Path(str(database) + ".file-write-history-receipt.json")
+    env["EDR_COMMAND_STATE_DIR"] = str(work / "commands")
+    execute(client, work, ("seed-overflow", database, stamp), env)
+
+    def read_detail(request, reader=client):
+        env["EDR_FILE_WRITE_HISTORY_PILOT_GRANT"] = sign(request)
+        execute(reader, work, ("read", database, 0), env)
+        detail = json.loads(receipt.read_bytes())["receipt"]
+        receipt.unlink()
+        assert detail["scope"] == request and detail["absence_is_evidence"] is False
+        return detail
+
+    overflow = read_detail(scope)
+    assert [row["source_event_id"] for row in overflow["rows"]] == [
+        f"overflow-{i:02d}" for i in range(16)]
+    assert not overflow["output_truncated"] and overflow["coverage_status"] == "unknown"
+    assert overflow["observed_refusals"] == {"pending_buffer_full": 1}
+    if previous_pilot is not None:
+        old_detail = read_detail(scope, previous_pilot)
+        assert old_detail == {k: v for k, v in overflow.items() if k != "observed_refusals"}
+    refused_at = str(stamp + 16_000_000)
+    refused_only = dict(scope, from_ns=refused_at, until_ns=refused_at, max_bytes=512)
+    detail = read_detail(refused_only)
+    assert detail["rows"] == [] and not detail["output_truncated"]
+    assert detail["observed_refusals"] == {"pending_buffer_full": 1}
+    for request in (dict(refused_only, from_ns=str(int(refused_at) + 1),
+                         until_ns=str(int(refused_at) + 1)),
+                    dict(refused_only, process_creation_filetime_100ns="133700000000097001")):
+        detail = read_detail(request)
+        assert detail["rows"] == [] and "observed_refusals" not in detail
+    env["EDR_FILE_WRITE_HISTORY_PILOT_ROOT"] = r"C:\UserData\separate"
+    detail = read_detail(refused_only)
+    assert detail["rows"] == [] and "observed_refusals" not in detail
+    query(sign(scope), 4)
+    assert not receipt.exists(), "old-directory facts crossed the directory boundary"
     return dict(arms=[n for n, _ in arms], source_rows=encoded, signed_rows=len(observed),
                 unchanged_legacy_candidates=0, wrong_generation_rows=0, denied_grants=len(negatives),
                 replay_denied_after_restart=True, interrupted_grant_replay_denied=True,
+                signed_overflow_rows=len(overflow["rows"]), signed_refusals=overflow["observed_refusals"],
+                previous_pilot_reader_checked=previous_pilot is not None,
                 verified_receipt=result, receipt_sha256=hashlib.sha256(
-                    (work / "verified-receipt.json").read_bytes()).hexdigest())
+                    (root / "enabled" / "verified-receipt.json").read_bytes()).hexdigest())
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("client", type=Path)
     p.add_argument("--original", type=Path, help="same fixture linked to the unmodified original runtime")
+    p.add_argument("--previous-pilot", type=Path, help="previous pilot for an additive-schema read check")
     p.add_argument("--openssl", default=shutil.which("openssl"))
     p.add_argument("--report", type=Path)
     args = p.parse_args()
     with tempfile.TemporaryDirectory(prefix="edr-history-contract-") as temp:
         report = run(args.client.resolve(), Path(temp).resolve(), args.openssl,
-                     args.original.resolve() if args.original else None)
+                     args.original.resolve() if args.original else None,
+                     args.previous_pilot.resolve() if args.previous_pilot else None)
     summary = json.dumps(report, indent=2)
     if args.report:
         with args.report.open("x", encoding="ascii") as stream:

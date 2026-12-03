@@ -3,6 +3,7 @@
 #include "edr/windows_event_policy.h"
 #include "edr/process_generation.h"
 #include "cJSON.h"
+#include "../src/collector/security_registry_slot.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -1008,6 +1009,89 @@ static void test_security_4657_source_identity(void) {
          edr_behavior_source_field_truncated(&record, "source.reg_value_name"));
 }
 
+static void test_security_4657_value_quality(void) {
+  EdrEventSlot slot;
+  EdrBehaviorRecord record;
+  EdrDetectionDecision decision;
+  char old_value[1024], new_value[1024];
+  char xml[4096], long_value[1025], utf8_value[1025];
+  size_t old_bytes, new_bytes;
+
+  memset(long_value, 'x', sizeof(long_value) - 1u);
+  long_value[sizeof(long_value) - 1u] = 0;
+  memcpy(utf8_value, long_value, sizeof(utf8_value));
+  memcpy(utf8_value + 1022u, "\xc3\xa9", 2);
+  const struct {
+    const char *operation_token;
+    const char *old_xml;
+    const char *new_xml;
+    size_t old_bytes, new_bytes;
+    size_t old_preview, new_preview;
+    int old_incomplete, new_incomplete;
+  } cases[] = {
+    {"%%1905", "A&amp;B", "0", 3u, 1u, 3u, 1u, 0, 0},
+    {"%%1905", "", "x", 0u, 1u, 0u, 1u, 0, 0},
+    {"%%1905", NULL, "", 0u, 0u, 0u, 0u, 1, 0},
+    {"%%1905", "", NULL, 0u, 0u, 0u, 0u, 0, 1},
+    {"%%1905", "A\nB", "0", 3u, 1u, 3u, 1u, 1, 0},
+    {"%%1905", "0", "A&#10;B", 1u, 0u, 1u, 7u, 0, 1},
+    {"%%1905", long_value + 1, "0", 1023u, 1u, 1023u, 1u, 0, 0},
+    {"%%1905", long_value, "0", 1024u, 1u, 1023u, 1u, 1, 0},
+    {"%%1905", "0", long_value, 1u, 1024u, 1u, 1023u, 0, 1},
+    {"%%1905", "0", utf8_value, 1u, 1024u, 1u, 1022u, 0, 1},
+    {"%%1904", NULL, "0", 0u, 1u, 0u, 1u, 0, 0},
+    {"%%1906", "0", NULL, 1u, 0u, 1u, 0u, 0, 0},
+  };
+
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    snprintf(xml, sizeof(xml),
+             "<Event><Data Name='ProcessId'>5101</Data>"
+             "<Data Name='SubjectUserName'>test-actor</Data>"
+             "<Data Name='ObjectName'>\\REGISTRY\\MACHINE\\Software\\Microsoft"
+             "\\Windows\\CurrentVersion\\Run</Data>"
+             "<Data Name='ObjectValueName'/><Data Name='OperationType'>%s</Data>"
+             "%s%s%s%s%s%s</Event>",
+             cases[i].operation_token,
+             cases[i].old_xml ? "<Data Name='OldValue'>" : "",
+             cases[i].old_xml ? cases[i].old_xml : "",
+             cases[i].old_xml ? "</Data>" : "",
+             cases[i].new_xml ? "<Data Name='NewValue'>" : "",
+             cases[i].new_xml ? cases[i].new_xml : "",
+             cases[i].new_xml ? "</Data>" : "");
+    int old_unresolved, new_unresolved;
+    (void)edr_security_xml_read_data(xml, "OldValue", old_value, sizeof(old_value),
+                                    &old_bytes, &old_unresolved, 1);
+    (void)edr_security_xml_read_data(xml, "NewValue", new_value, sizeof(new_value),
+                                    &new_bytes, &new_unresolved, 1);
+    assert((old_unresolved ? 0u : old_bytes) == cases[i].old_bytes);
+    assert((new_unresolved ? 0u : new_bytes) == cases[i].new_bytes);
+    const uint64_t timestamp = UINT64_C(1735689602000000200);
+    int has_process_id = 0;
+    EdrSecurity4657SlotResult result =
+        edr_security_build_registry_4657(xml, timestamp, &slot, &has_process_id);
+    assert(result == EDR_SECURITY_4657_READY && has_process_id);
+    eval_slot(&slot, &record, &decision);
+    assert(edr_behavior_source_field_truncated(&record, "source.reg_old_value_data") ==
+           cases[i].old_incomplete);
+    assert(edr_behavior_source_field_truncated(&record, "source.reg_value_data") ==
+           cases[i].new_incomplete);
+    assert(!record.reg_value_name[0]);
+    assert(!edr_behavior_source_field_truncated(&record, "source.reg_value_name"));
+    assert(strlen(record.reg_old_value_data) == cases[i].old_preview);
+    assert(strlen(record.reg_value_data) == cases[i].new_preview);
+    assert(record.event_time_ns == (int64_t)timestamp);
+    assert(!strcmp(record.username, "test-actor"));
+    if (!strcmp(cases[i].operation_token, "%%1906")) {
+      assert(record.type == EDR_EVENT_REG_DELETE_KEY && !strcmp(record.reg_op, "delete_value"));
+    } else {
+      assert(record.type == EDR_EVENT_REG_SET_VALUE && !strcmp(record.reg_op, "set_value"));
+      assert(strstr(decision.reason, "persistence_change_indicator"));
+    }
+    if (i == 0u) assert(!strcmp(record.reg_old_value_data, "A&B"));
+    if (i == 4u) assert(!strcmp(record.reg_old_value_data, "A B"));
+  }
+}
+
 static void test_registry_persistence_alias_bridge(void) {
   EdrEventSlot slot;
   EdrBehaviorRecord r;
@@ -1537,6 +1621,7 @@ int main(void) {
   test_integer_ip_fields_are_normalized();
   test_registry_persistence_alias_bridge();
   test_security_4657_source_identity();
+  test_security_4657_value_quality();
   test_pmfe_followup_bridge_preserves_link_without_false_mitre();
   test_pmfe_structured_signals_reach_detection_context();
   test_kernel_file_read_generation_bridge();

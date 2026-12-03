@@ -89,22 +89,27 @@ static inline EdrSecurityXmlTextStatus edr_security_xml_get_data_utf8(
 /* EventLog renders publisher resource IDs in EventData, independently of
  * the display language. An incomplete or ambiguous ID cannot select an
  * event family: registry_set rules distinguish writes from deletions. */
-static inline const char *edr_security_4657_operation(const char *xml) {
+static inline const char *edr_security_4657_operation(const char *xml, int *old_value_expected) {
   char token[sizeof("%%1906")];
   if (edr_security_xml_read_data(xml, "OperationType", token, sizeof(token),
                                  NULL, NULL, 1) != EDR_SECURITY_XML_TEXT_COMPLETE)
     return NULL;
+  /* Creation has no previous value. Deletion has no resulting value. */
+  if (old_value_expected) *old_value_expected = strcmp(token, "%%1904") != 0;
   if (!strcmp(token, "%%1904") || !strcmp(token, "%%1905")) return "set_value";
   if (!strcmp(token, "%%1906")) return "delete_value";
   return NULL;
 }
 
-/* Registry keys and value names are identities. ETW1's line sanitizer
- * replaces CR/LF with spaces, so those identities cannot be exact either. */
-static inline int edr_security_4657_identity_incomplete(
-    const char *xml, const char *name, char *out, size_t cap) {
+/* ETW1's line sanitizer replaces CR/LF with spaces. Preserve the preview,
+ * but mark fields whose original text cannot be recovered from that preview. */
+static inline int edr_security_4657_text_incomplete(
+    const char *xml, const char *name, char *out, size_t cap,
+    int require_unique, int expected) {
   int unresolved_entity;
-  EdrSecurityXmlTextStatus status = edr_security_xml_read_data(xml, name, out, cap, NULL, &unresolved_entity, 0);
+  EdrSecurityXmlTextStatus status = edr_security_xml_read_data(
+      xml, name, out, cap, NULL, &unresolved_entity, require_unique);
+  if (status == EDR_SECURITY_XML_TEXT_MISSING) return expected;
   if (status == EDR_SECURITY_XML_TEXT_TRUNCATED && cap > 1u) {
     /* EvtRender supplied valid UTF-8. Keep every complete scalar in the
      * prefix so a split final character cannot invalidate the entire fact. */
@@ -115,6 +120,11 @@ static inline int edr_security_4657_identity_incomplete(
     if (width > cap - 1u - start) out[start] = '\0';
   }
   return status != EDR_SECURITY_XML_TEXT_COMPLETE || unresolved_entity || strpbrk(out, "\r\n") != NULL;
+}
+
+static inline int edr_security_4657_identity_incomplete(
+    const char *xml, const char *name, char *out, size_t cap) {
+  return edr_security_4657_text_incomplete(xml, name, out, cap, 0, 1);
 }
 
 #endif

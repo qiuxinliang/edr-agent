@@ -1,0 +1,119 @@
+#ifndef EDR_SECURITY_REGISTRY_SLOT_H
+#define EDR_SECURITY_REGISTRY_SLOT_H
+
+#include <stdlib.h>
+#ifndef _WIN32
+#include <strings.h>
+#endif
+
+#include "etw_slot_text.h"
+#include "registry_name_observation.h"
+#include "security_event_xml.h"
+
+#ifdef _WIN32
+#define EDR_SECURITY_REGISTRY_PATH_COMPARE _strnicmp
+#else
+#define EDR_SECURITY_REGISTRY_PATH_COMPARE strncasecmp
+#endif
+
+typedef enum {
+  EDR_SECURITY_4657_READY,
+  EDR_SECURITY_4657_UNSUPPORTED,
+  EDR_SECURITY_4657_PAYLOAD_MISSING,
+} EdrSecurity4657SlotResult;
+
+static inline void edr_registry_normalize_security_path(char *out, size_t out_cap,
+                                                 const char *path) {
+  static const char machine_prefix[] = "\\REGISTRY\\MACHINE\\";
+  static const char user_prefix[] = "\\REGISTRY\\USER\\";
+  if (!out || out_cap == 0u) {
+    return;
+  }
+  out[0] = '\0';
+  if (!path) {
+    return;
+  }
+  if (EDR_SECURITY_REGISTRY_PATH_COMPARE(path, machine_prefix, sizeof(machine_prefix) - 1u) == 0) {
+    snprintf(out, out_cap, "HKLM\\%s", path + sizeof(machine_prefix) - 1u);
+  } else if (EDR_SECURITY_REGISTRY_PATH_COMPARE(path, user_prefix, sizeof(user_prefix) - 1u) == 0) {
+    snprintf(out, out_cap, "HKU\\%s", path + sizeof(user_prefix) - 1u);
+  } else {
+    snprintf(out, out_cap, "%s", path);
+  }
+}
+
+/* Build the production ETW1 envelope before collector policy admission. */
+static inline EdrSecurity4657SlotResult edr_security_build_registry_4657(
+    const char *xml, uint64_t event_time_ns, EdrEventSlot *slot,
+    int *has_process_id) {
+  char pid[64];
+  char img[1024];
+  char key_raw[2048];
+  char key[2048];
+  char value_name[512];
+  char old_value[1024];
+  char new_value[1024];
+  char user[256];
+  char domain[256];
+  char safe_img[1024];
+  char safe_key[2048];
+  char safe_name[512];
+  char safe_old[1024];
+  char safe_new[1024];
+  int n;
+  int old_value_expected;
+  const char *operation = edr_security_4657_operation(xml, &old_value_expected);
+  if (!operation) {
+    return EDR_SECURITY_4657_UNSUPPORTED;
+  }
+  memset(slot, 0, sizeof(*slot));
+  (void)edr_security_xml_get_data_utf8(xml, "ProcessId", pid, sizeof(pid), NULL);
+  (void)edr_security_xml_get_data_utf8(xml, "ProcessName", img, sizeof(img), NULL);
+  slot->registry_key_incomplete = edr_security_4657_identity_incomplete(
+      xml, "ObjectName", key_raw, sizeof(key_raw));
+  slot->registry_value_name_incomplete = edr_security_4657_identity_incomplete(
+      xml, "ObjectValueName", value_name, sizeof(value_name));
+
+  slot->registry_old_value_data_incomplete = edr_security_4657_text_incomplete(
+      xml, "OldValue", old_value, sizeof(old_value), 1, old_value_expected);
+  slot->registry_value_data_incomplete = edr_security_4657_text_incomplete(
+      xml, "NewValue", new_value, sizeof(new_value), 1, strcmp(operation, "delete_value") != 0);
+  (void)edr_security_xml_get_data_utf8(xml, "SubjectUserName", user, sizeof(user), NULL);
+  (void)edr_security_xml_get_data_utf8(xml, "SubjectDomainName", domain, sizeof(domain), NULL);
+  *has_process_id = pid[0] && strtoul(pid, NULL, 0) > 0u;
+  edr_registry_normalize_security_path(key, sizeof(key), key_raw);
+  if (!key[0]) {
+    return EDR_SECURITY_4657_PAYLOAD_MISSING;
+  }
+  edr_etw1_sanitize_value(safe_img, sizeof(safe_img), img);
+  edr_etw1_sanitize_value(safe_key, sizeof(safe_key), key);
+  edr_etw1_sanitize_value(safe_name, sizeof(safe_name), value_name);
+  slot->registry_name_observation = edr_registry_captured_name_observation(
+      value_name, safe_name, !slot->registry_value_name_incomplete);
+  edr_etw1_sanitize_value(safe_old, sizeof(safe_old), old_value);
+  edr_etw1_sanitize_value(safe_new, sizeof(safe_new), new_value);
+
+  slot->timestamp_ns = event_time_ns;
+  slot->type = !strcmp(operation, "delete_value") ? EDR_EVENT_REG_DELETE_KEY : EDR_EVENT_REG_SET_VALUE;
+  /* The provider already identifies 4657. Removing its duplicate ID pays
+   * for the longer delete operation. Reserve the unused bytes so the same
+   * variable fields still fit, and oversize inputs are still rejected. */
+  const size_t capacity = sizeof(slot->data) - (sizeof("eid=4657\n") - 1u) +
+      (slot->type == EDR_EVENT_REG_DELETE_KEY ? sizeof("delete_value") - sizeof("set_value") : 0u);
+  n = snprintf((char *)slot->data, capacity,
+               "ETW1\nprov=security_4657\npid=%s\nimg=%s\nuser=%s\n"
+               "user_domain=%s\nregkey=%s\nregname=%s\nregold=%s\nregdata=%s\n"
+               "regop=%s\nregistry_source=security_4657\n"
+               "registry_attribution=%s\nregistry_detail_status=captured\n",
+               pid[0] ? pid : "0", safe_img, user, domain, safe_key, safe_name,
+               safe_old, safe_new, operation, *has_process_id ? "process_id" : "unavailable");
+  if (n <= 0 || (size_t)n >= capacity) {
+    return EDR_SECURITY_4657_PAYLOAD_MISSING;
+  }
+  slot->size = (uint32_t)n + 1u;
+  return EDR_SECURITY_4657_READY;
+}
+
+#undef EDR_SECURITY_REGISTRY_PATH_COMPARE
+
+#endif

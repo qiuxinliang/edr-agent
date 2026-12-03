@@ -333,7 +333,16 @@ static void summary_capture(const EdrBehaviorRecord *r) {
 static void test_behavior_summary_flush_coalesced_events(void) {
   g_summary_count = 0;
   memset(&g_summary_last, 0, sizeof(g_summary_last));
-  const int64_t base_ns = 1779338600000000000LL; /* 固定时间，分钟对齐确定 */
+  const int64_t base_ns = 1779338600000000017LL;
+  char process_name[256], aggregate_key[160] = "93.184.216.34:80:";
+  const size_t network_prefix = strlen(aggregate_key);
+  /* Quotes and backslashes require twice the space in the wire. The
+   * aggregation key also ends just before a partially copied UTF-8 scalar. */
+  for (size_t i = 0; i < sizeof(process_name) - 4u; ++i)
+    process_name[i] = i % 2u ? '\\' : '"';
+  memcpy(process_name + sizeof(process_name) - 4u, "\xe6\xb5\x8b", 4u);
+  for (size_t i = network_prefix; i < sizeof(aggregate_key) - 2u; ++i)
+    aggregate_key[i] = i % 2u ? '\\' : '"';
   for (int i = 0; i < 6; i++) {
     EdrBehaviorRecord r;
     init_record(&r, EDR_EVENT_NET_CONNECT);
@@ -341,10 +350,12 @@ static void test_behavior_summary_flush_coalesced_events(void) {
     set_record_generation(&r, 7777u);
     r.event_time_ns = base_ns + (int64_t)i * 1000000LL; /* 同一分钟内 */
     snprintf(r.endpoint_id, sizeof(r.endpoint_id), "ep-sum-1");
-    snprintf(r.process_name, sizeof(r.process_name), "telemetry.exe");
+    strcpy(r.process_name, process_name);
     snprintf(r.net_dst, sizeof(r.net_dst), "93.184.216.34");
     r.net_dport = 80u; /* 非高危端口 -> 普通事件 -> 进入聚合 */
     snprintf(r.net_proto, sizeof(r.net_proto), "tcp");
+    snprintf(r.dns_query, sizeof(r.dns_query), "%s\xe6\xb5\x8b",
+             aggregate_key + network_prefix);
     edr_local_evidence_cache_record_behavior(&r);
   }
   /* 窗口未关闭：当前分钟内 flush 不应产出。 */
@@ -356,8 +367,18 @@ static void test_behavior_summary_flush_coalesced_events(void) {
   assert(g_summary_last.type == EDR_EVENT_BEHAVIOR_SUMMARY);
   assert(g_summary_last.priority == 2u);
   assert(g_summary_last.pid == 7777u);
-  assert(strstr(g_summary_last.detection_context, "\"type\":\"behavior_summary\"") != NULL);
-  assert(strstr(g_summary_last.detection_context, "\"count\":6") != NULL);
+  cJSON *summary = cJSON_Parse(g_summary_last.detection_context);
+  assert(summary);
+  assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(summary, "type")),
+                 "behavior_summary"));
+  assert(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(summary, "count")) == 6);
+  assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(summary, "process_name")),
+                 process_name));
+  assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(summary, "aggregate_key")),
+                 aggregate_key));
+  assert(strstr(g_summary_last.detection_context, "\"first_seen_ns\":1779338600000000017,"));
+  assert(strstr(g_summary_last.detection_context, "\"last_seen_ns\":1779338600005000017,"));
+  cJSON_Delete(summary);
   /* 再次 flush，槽位已清空，不应重复产出。 */
   edr_local_evidence_cache_flush_summaries(base_ns + 120000000000LL, summary_capture);
   assert(g_summary_count == 1);
@@ -16606,6 +16627,12 @@ int main(int argc, char **argv) {
 #else
   (void)argc; (void)argv;
 #endif
+  if (argc == 2 && strcmp(argv[1], "--behavior-summary") == 0) {
+    test_behavior_summary_flush_coalesced_events();
+    test_behavior_summary_below_threshold_no_emit();
+    test_behavior_summary_local_only_flush();
+    return 0;
+  }
   const char *selected_suite = "all";
   unsigned completed_cases = 0;
   if (argc == 3 && strcmp(argv[1], "--suite") == 0) {

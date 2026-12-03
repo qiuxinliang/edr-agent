@@ -47,6 +47,7 @@
 #include "ave_etw_feed_win.h"
 #include "security_event_xml.h"
 #include "security_event_time_win.h"
+#include "security_registry_slot.h"
 #include "process_command_preview.h"
 #include "registry_name_observation.h"
 #include "collector_self_identity.h"
@@ -1723,99 +1724,24 @@ static unsigned edr_xml_event_id(const char *xml) {
   return (unsigned)strtoul(p + 1, NULL, 10);
 }
 
-static void edr_registry_normalize_security_path(char *out, size_t out_cap,
-                                                 const char *path) {
-  static const char machine_prefix[] = "\\REGISTRY\\MACHINE\\";
-  static const char user_prefix[] = "\\REGISTRY\\USER\\";
-  if (!out || out_cap == 0u) {
-    return;
-  }
-  out[0] = '\0';
-  if (!path) {
-    return;
-  }
-  if (_strnicmp(path, machine_prefix, sizeof(machine_prefix) - 1u) == 0) {
-    snprintf(out, out_cap, "HKLM\\%s", path + sizeof(machine_prefix) - 1u);
-  } else if (_strnicmp(path, user_prefix, sizeof(user_prefix) - 1u) == 0) {
-    snprintf(out, out_cap, "HKU\\%s", path + sizeof(user_prefix) - 1u);
-  } else {
-    snprintf(out, out_cap, "%s", path);
-  }
-}
-
 static void edr_security_emit_registry_4657(const char *xml, uint64_t event_time_ns) {
-  char pid[64];
-  char img[1024];
-  char key_raw[2048];
-  char key[2048];
-  char value_name[512];
-  char old_value[1024];
-  char new_value[1024];
-  char user[256];
-  char domain[256];
-  char safe_img[1024];
-  char safe_key[2048];
-  char safe_name[512];
-  char safe_old[1024];
-  char safe_new[1024];
   EdrEventSlot slot;
-  int n;
   int has_process_id;
   s_health.security_4657_received++;
   if (!event_time_ns) {
     edr_collector_note_drop(EDR_COLLECTOR_DROP_SECURITY_RENDER);
     return;
   }
-  const char *operation = edr_security_4657_operation(xml);
-  if (!operation) {
+  EdrSecurity4657SlotResult result =
+      edr_security_build_registry_4657(xml, event_time_ns, &slot, &has_process_id);
+  if (result == EDR_SECURITY_4657_UNSUPPORTED) {
     edr_collector_note_drop(EDR_COLLECTOR_DROP_SECURITY_UNSUPPORTED);
     return;
   }
-  memset(&slot, 0, sizeof(slot));
-  (void)edr_xml_get_data_utf8(xml, "ProcessId", pid, sizeof(pid));
-  (void)edr_xml_get_data_utf8(xml, "ProcessName", img, sizeof(img));
-  slot.registry_key_incomplete = edr_security_4657_identity_incomplete(
-      xml, "ObjectName", key_raw, sizeof(key_raw));
-  slot.registry_value_name_incomplete = edr_security_4657_identity_incomplete(
-      xml, "ObjectValueName", value_name, sizeof(value_name));
-
-  (void)edr_xml_get_data_utf8(xml, "OldValue", old_value, sizeof(old_value));
-  (void)edr_xml_get_data_utf8(xml, "NewValue", new_value, sizeof(new_value));
-  (void)edr_xml_get_data_utf8(xml, "SubjectUserName", user, sizeof(user));
-  (void)edr_xml_get_data_utf8(xml, "SubjectDomainName", domain, sizeof(domain));
-  has_process_id = pid[0] && strtoul(pid, NULL, 0) > 0u;
-  edr_registry_normalize_security_path(key, sizeof(key), key_raw);
-  if (!key[0]) {
+  if (result == EDR_SECURITY_4657_PAYLOAD_MISSING) {
     s_health.registry_payload_missing++;
     return;
   }
-  edr_etw1_sanitize_value(safe_img, sizeof(safe_img), img);
-  edr_etw1_sanitize_value(safe_key, sizeof(safe_key), key);
-  edr_etw1_sanitize_value(safe_name, sizeof(safe_name), value_name);
-  slot.registry_name_observation = edr_registry_captured_name_observation(
-      value_name, safe_name, !slot.registry_value_name_incomplete);
-  edr_etw1_sanitize_value(safe_old, sizeof(safe_old), old_value);
-  edr_etw1_sanitize_value(safe_new, sizeof(safe_new), new_value);
-
-  slot.timestamp_ns = event_time_ns;
-  slot.type = !strcmp(operation, "delete_value") ? EDR_EVENT_REG_DELETE_KEY : EDR_EVENT_REG_SET_VALUE;
-  /* The provider already identifies 4657. Removing its duplicate ID pays
-   * for the longer delete operation. Reserve the unused bytes so the same
-   * variable fields still fit, and oversize inputs are still rejected. */
-  const size_t capacity = sizeof(slot.data) - (sizeof("eid=4657\n") - 1u) +
-      (slot.type == EDR_EVENT_REG_DELETE_KEY ? sizeof("delete_value") - sizeof("set_value") : 0u);
-  n = snprintf((char *)slot.data, capacity,
-               "ETW1\nprov=security_4657\npid=%s\nimg=%s\nuser=%s\n"
-               "user_domain=%s\nregkey=%s\nregname=%s\nregold=%s\nregdata=%s\n"
-               "regop=%s\nregistry_source=security_4657\n"
-               "registry_attribution=%s\nregistry_detail_status=captured\n",
-               pid[0] ? pid : "0", safe_img, user, domain, safe_key, safe_name,
-               safe_old, safe_new, operation, has_process_id ? "process_id" : "unavailable");
-  if (n <= 0 || (size_t)n >= capacity) {
-    s_health.registry_payload_missing++;
-    return;
-  }
-  slot.size = (uint32_t)n + 1u;
   s_health.registry_provider_events++;
   if (has_process_id) {
     s_health.registry_attributed_events++;

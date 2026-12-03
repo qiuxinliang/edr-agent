@@ -69,7 +69,7 @@ static int verify_registry_operation(void) {
     {"<Data Name=\"OperationType\">%%1906</Data><Data Name=\"OperationType\">%%1906</Data>", NULL},
   };
   for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
-    const char *actual = edr_security_4657_operation(cases[i].xml);
+    const char *actual = edr_security_4657_operation(cases[i].xml, NULL);
     if (cases[i].expected ? !actual || strcmp(actual, cases[i].expected) : actual != NULL) {
       fprintf(stderr, "unexpected 4657 operation for case %zu\n", i);
       return 0;

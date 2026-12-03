@@ -382,8 +382,17 @@ int main(void) {
   if (!check_br("DEFENSE-001 hit", &br, i_def, 1)) {
     return 1;
   }
-  br.type = EDR_EVENT_REG_CREATE_KEY;
+  edr_behavior_mark_source_truncated(&br, "source.reg_old_value_data");
+  if (evaluated_rule(&br, "R-DEFENSE-001") != 1) {
+    fprintf(stderr, "[p0_ir_record] old value preview withheld a new DWORD match\n");
+    return 1;
+  }
   edr_behavior_mark_source_truncated(&br, "source.reg_value_data");
+  if (evaluated_rule(&br, "R-DEFENSE-001") != 0) {
+    fprintf(stderr, "[p0_ir_record] registry set used incomplete new DWORD data\n");
+    return 1;
+  }
+  br.type = EDR_EVENT_REG_CREATE_KEY;
   if (evaluated_rule(&br, "R-DEFENSE-001") != 0) {
     fprintf(stderr, "[p0_ir_record] registry create used truncated DWORD data\n");
     return 1;
@@ -392,6 +401,14 @@ int main(void) {
   edr_behavior_mark_source_truncated(&br, "source.parent_cmdline");
   if (evaluated_rule(&br, "R-DEFENSE-001") != 1) {
     fprintf(stderr, "[p0_ir_record] unrelated preview withheld registry rule\n");
+    return 1;
+  }
+  br.type = EDR_EVENT_REG_SET_VALUE;
+  snprintf(br.reg_key_path, sizeof(br.reg_key_path), "%s",
+           "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+  edr_behavior_mark_source_truncated(&br, "source.reg_value_data");
+  if (evaluated_rule(&br, "R-PERSIST-001") != 1) {
+    fprintf(stderr, "[p0_ir_record] incomplete registry values withheld a path-only match\n");
     return 1;
   }
   edr_behavior_record_init(&br);

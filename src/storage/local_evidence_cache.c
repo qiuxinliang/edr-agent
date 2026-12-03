@@ -2399,13 +2399,26 @@ static unsigned summary_flush_min_count(void) {
   return 5u;
 }
 
+static void summary_escape_text(char *out, size_t cap, char *text) {
+  size_t len = strlen(text);
+  /* The aggregate's byte-bounded preview may end inside a UTF-8 scalar. */
+  for (unsigned trim = 0; trim < 4u; ++trim) {
+    if (edr_utf8_text_valid(text, len)) {
+      text[len] = '\0';
+      json_escape(out, cap, text);
+      return;
+    }
+    --len;
+  }
+  text[0] = '\0';
+  json_escape(out, cap, text);
+}
+
 void edr_local_evidence_cache_flush_summaries(int64_t now_ns,
                                               void (*emit)(const EdrBehaviorRecord *)) {
   int64_t cur_minute = (now_ns / 1000000000LL) / 60LL;
   unsigned threshold = summary_flush_min_count();
   for (size_t i = 0; i < EDR_EVIDENCE_AGG_SLOTS; i++) {
-    EdrBehaviorRecord rec;
-    int emit_one = 0;
     evidence_cache_lock();
     OrdinaryAggregateSlot *s = &s_ordinary_agg[i];
     if (!s->used) {
@@ -2430,39 +2443,42 @@ void edr_local_evidence_cache_flush_summaries(int64_t now_ns,
       evidence_cache_unlock();
       continue;
     }
-    char prefix_esc[200];
-    char reason_esc[160];
-    char proc_esc[280];
-    json_escape(prefix_esc, sizeof(prefix_esc), s->prefix);
-    json_escape(reason_esc, sizeof(reason_esc), s->suppression_reason);
-    json_escape(proc_esc, sizeof(proc_esc), s->process_name);
+    OrdinaryAggregateSlot summary = *s;
+    s_status.summaries_emitted++;
+    memset(s, 0, sizeof(*s));
+    evidence_cache_unlock();
 
-    memset(&rec, 0, sizeof(rec));
+    /* json_escape emits the surrounding quotes. Its largest output is two
+     * bytes per input byte plus the quotes and terminator. */
+    char prefix_esc[2u * sizeof(summary.prefix) + 1u];
+    char reason_esc[2u * sizeof(summary.suppression_reason) + 1u];
+    char proc_esc[2u * sizeof(summary.process_name) + 1u];
+    summary_escape_text(prefix_esc, sizeof(prefix_esc), summary.prefix);
+    summary_escape_text(reason_esc, sizeof(reason_esc), summary.suppression_reason);
+    summary_escape_text(proc_esc, sizeof(proc_esc), summary.process_name);
+
+    EdrBehaviorRecord rec = {0};
     rec.type = EDR_EVENT_BEHAVIOR_SUMMARY;
     rec.priority = 2u; /* 低优先级，不进告警链路 */
-    rec.pid = s->pid;
-    rec.event_time_ns = s->last_seen_ns > 0 ? s->last_seen_ns : now_ns;
-    copy_s(rec.endpoint_id, sizeof(rec.endpoint_id), s->endpoint_id);
-    copy_s(rec.tenant_id, sizeof(rec.tenant_id), s->tenant_id);
-    copy_s(rec.process_name, sizeof(rec.process_name), s->process_name);
+    rec.pid = summary.pid;
+    rec.event_time_ns = summary.last_seen_ns > 0 ? summary.last_seen_ns : now_ns;
+    memcpy(rec.endpoint_id, summary.endpoint_id, sizeof(summary.endpoint_id));
+    memcpy(rec.tenant_id, summary.tenant_id, sizeof(summary.tenant_id));
+    memcpy(rec.process_name, summary.process_name, sizeof(summary.process_name));
     snprintf(rec.cmdline, sizeof(rec.cmdline),
-             "behavior_summary kind=%u count=%llu key=%s", (unsigned)s->kind,
-             (unsigned long long)s->count, s->prefix);
+             "behavior_summary kind=%u count=%llu key=%s", (unsigned)summary.kind,
+             (unsigned long long)summary.count, summary.prefix);
     snprintf(rec.detection_context, sizeof(rec.detection_context),
              "{\"type\":\"behavior_summary\",\"kind\":%u,\"event_type\":%u,\"pid\":%u,"
              "\"count\":%llu,\"first_seen_ns\":%lld,\"last_seen_ns\":%lld,"
-             "\"process_name\":\"%s\",\"aggregate_key\":\"%s\",\"suppression_reason\":\"%s\"}",
-             (unsigned)s->kind, (unsigned)s->event_type, (unsigned)s->pid,
-             (unsigned long long)s->count, (long long)s->first_seen_ns,
-             (long long)s->last_seen_ns, proc_esc, prefix_esc, reason_esc);
-    s_status.summaries_emitted++;
-    memset(s, 0, sizeof(*s));
-    emit_one = 1;
-    evidence_cache_unlock();
+             "\"process_name\":%s,\"aggregate_key\":%s,\"suppression_reason\":%s}",
+             (unsigned)summary.kind, (unsigned)summary.event_type, (unsigned)summary.pid,
+             (unsigned long long)summary.count, (long long)summary.first_seen_ns,
+             (long long)summary.last_seen_ns, proc_esc, prefix_esc, reason_esc);
     /* The caller may encode/enqueue or otherwise re-enter cache APIs. The
      * aggregate slot was copied and released above, so no module lock spans
      * this external callback. */
-    if (emit_one) emit(&rec);
+    emit(&rec);
   }
 }
 
