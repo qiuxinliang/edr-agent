@@ -22,7 +22,7 @@ jobs:
       VCPKG_DOWNLOADS: ${{ github.workspace }}/.cache/vcpkg-downloads
       VCPKG_BINARY_SOURCES: "clear;files,${{ github.workspace }}/.cache/vcpkg-bincache,readwrite"
       # Match the source rule matrix and retention comparison for this baseline.
-      P0_TEST_INPUTS_REF: '1190a89c39c0fcf675626afe040ed11b93670f09'
+      P0_TEST_INPUTS_REF: '485f69c30030e55f938b321302ab85fe22f12db2'
     steps:
       - uses: actions/checkout@v6
       - name: Set up pinned Python for rule audit

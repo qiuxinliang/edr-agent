@@ -565,7 +565,7 @@ class WindowsReleaseWorkflowTests(unittest.TestCase):
                         prepare.index('windows_release_checkpoint.py prepare'))
         self.assertIn('$telemetryArgs.IncludeReleaseGate = $true', self.jobs['windows-build'])
 
-    def assert_canonical_p0_test_inputs(self, build):
+    def assert_canonical_p0_test_inputs(self, build, *, branch_ci=False):
         def step(name):
             return build.split(f'- name: {name}\n', 1)[1].split('\n      - ', 1)[0]
 
@@ -580,7 +580,17 @@ class WindowsReleaseWorkflowTests(unittest.TestCase):
                                        '${{ inputs.p0_test_inputs_ref || vars.P0_TEST_INPUTS_REF }}'))
             return bindings[0]
 
-        ref_binding = pinned_ref_binding(validation)
+        if branch_ci:
+            job_config, steps = build.split('    steps:\n', 1)
+            pins = re.findall(r"^      P0_TEST_INPUTS_REF: '([0-9a-f]{40})'$", job_config, re.M)
+            self.assertEqual(len(pins), 1, 'CI must pin one immutable input at job scope')
+            self.assertNotRegex(steps, r'(?m)^\s*P0_TEST_INPUTS_REF:', 'CI steps must inherit the job pin')
+            comparison = (ROOT / '.github/workflows/evidence-retention-comparison.yml').read_text(encoding='utf-8')
+            self.assertIn("inputs.p0_test_inputs_ref || '" + pins[0] + "'", comparison)
+        else:
+            ref_binding = pinned_ref_binding(validation)
+            self.assertEqual(pinned_ref_binding(checkout), ref_binding)
+            self.assertEqual(pinned_ref_binding(binding), ref_binding)
         self.assertIn("-cnotmatch '^[0-9a-f]{40}$'", validation)
         self.assertIn('IsNullOrWhiteSpace($env:P0_TEST_INPUTS_SSH_KEY)', validation)
         self.assertNotIn('Write-Host $env:P0_TEST_INPUTS_SSH_KEY', validation)
@@ -588,8 +598,6 @@ class WindowsReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('run: .\\tests\\test_private_p0_checkout.ps1', regression)
         self.assertNotIn('secrets.', regression)
         self.assertIn('shell: pwsh', checkout)
-        self.assertEqual(pinned_ref_binding(checkout), ref_binding)
-        self.assertEqual(pinned_ref_binding(binding), ref_binding)
         self.assertIn('P0_TEST_INPUTS_SSH_KEY: ${{ secrets.P0_TEST_INPUTS_SSH_KEY }}', checkout)
         self.assertIn('run: .\\scripts\\checkout_private_p0_inputs.ps1 -Directory canonical-p0-test-inputs -Ref $env:P0_TEST_INPUTS_REF', checkout)
         self.assertNotIn('uses: actions/checkout', checkout)
@@ -623,7 +631,7 @@ class WindowsReleaseWorkflowTests(unittest.TestCase):
                 text = (ROOT / '.github/workflows' / filename).read_text(encoding='utf-8')
                 jobs = dict(re.findall(r'^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)',
                                        text.split('\njobs:\n', 1)[1], re.M | re.S))
-                self.assert_canonical_p0_test_inputs(jobs[job_name])
+                self.assert_canonical_p0_test_inputs(jobs[job_name], branch_ci=(filename == 'edr-agent-ci.yml'))
         # The release owner freezes its input identity once in prepare, then
         # verifies the raw snapshot and pair before checkpoint reuse. Keep its
         # stronger contract distinct from branch CI's configured input checkout.
