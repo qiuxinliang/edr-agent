@@ -216,6 +216,9 @@ static const char *const metric_names[METRIC_COUNT] = {
 #undef CAPACITY_METRIC_NAMES
 /* Protected by the cache owner mutex; reset for each persistence operation. */
 static EdrEvidenceFailureReason s_persistence_failure = EDR_EVIDENCE_FAILURE_UNCLASSIFIED;
+/* The cold Windows Agent sampler publishes the machine status and its UTC
+ * timestamp atomically. Positive is Success enabled, negative is disabled. */
+static _Atomic int64_t s_registry_system_audit;
 static EdrEvidenceCapacityCause s_capacity_cause = EDR_EVIDENCE_CAPACITY_UNKNOWN;
 static int s_capacity_sqlite_rc;
 
@@ -4352,6 +4355,30 @@ static int manifest_add_u64_text(cJSON *object, const char *name, uint64_t value
          manifest_add_text(object, name, decimal);
 }
 
+void edr_local_evidence_cache_observe_registry_system_audit(
+    EdrRegistrySystemAuditState state, int64_t observed_at_ns) {
+  int64_t sample = 0;
+  if (observed_at_ns > 0) {
+    if (state == EDR_REGISTRY_SYSTEM_AUDIT_SUCCESS_ENABLED) sample = observed_at_ns;
+    if (state == EDR_REGISTRY_SYSTEM_AUDIT_SUCCESS_DISABLED) sample = -observed_at_ns;
+  }
+  atomic_store_explicit(&s_registry_system_audit, sample, memory_order_relaxed);
+}
+
+static int manifest_add_registry_system_audit(cJSON *parent, int64_t sample) {
+  const char *state = sample > 0 ? "success_enabled" : sample < 0 ? "success_disabled" : "unknown";
+  const uint64_t observed = (uint64_t)(sample < 0 ? -sample : sample);
+  char stamp[21];
+  snprintf(stamp, sizeof(stamp), "%llu", (unsigned long long)observed);
+  cJSON *object = cJSON_CreateObject();
+  if (object && cJSON_AddStringToObject(object, "state", state) &&
+      (!sample || cJSON_AddStringToObject(object, "observed_at_ns", stamp)) &&
+      cJSON_AddItemToObjectCS(parent, EDR_REGISTRY_SYSTEM_AUDIT_FIELD, object))
+    return 1;
+  cJSON_Delete(object);
+  return 0;
+}
+
 static int manifest_finish(cJSON *root, char **out) {
   char *printed;
   if (!root || !out) {
@@ -4870,6 +4897,19 @@ static int build_context_manifest_json(const EdrBehaviorRecord *r, const char *c
         cJSON_Delete(existing); ok = 0;
       }
     }
+  }
+  /* An enrichment or replay cannot substitute today's system setting into
+   * another owner. Preserve its optional point along with the frozen pre-window. */
+  if (ok && previous) {
+    cJSON *sample = cJSON_DetachItemFromObjectCaseSensitive(previous, EDR_REGISTRY_SYSTEM_AUDIT_FIELD);
+    if (sample && !cJSON_AddItemToObjectCS(root, EDR_REGISTRY_SYSTEM_AUDIT_FIELD, sample))
+      cJSON_Delete(sample);
+  } else if (ok && generation_known) {
+    const int64_t sample = atomic_load_explicit(&s_registry_system_audit, memory_order_relaxed);
+    const int64_t observed = sample < 0 ? -sample : sample;
+    if (observed > 0 && observed >= cutoff && observed <= record_time_ns(r) &&
+        !evidence_cache_pressure_active())
+      (void)manifest_add_registry_system_audit(root, sample);
   }
   cJSON_Delete(previous);
 #endif
@@ -8224,6 +8264,7 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
   if (retention_hours > (uint32_t)(INT64_MAX/3600000000000LL) ||
       selected_hours > (uint32_t)(INT64_MAX/3600000000000LL)) return -1;
   evidence_cache_lock();
+  atomic_store_explicit(&s_registry_system_audit, 0, memory_order_relaxed);
   evidence_cache_close_locked();
   memset(&s_status, 0, sizeof(s_status));
   s_status.accounting_generation = evidence_cache_next_accounting_generation(&s_accounting_generation);
@@ -11485,6 +11526,7 @@ typedef struct {
   char owner[160], start[32], birth[32];
   char snapshot[65];
   int64_t first_ns, last_ns;
+  int64_t registry_audit_sample;
   cJSON *rows;
   unsigned examined;
   int pre_truncated, interrupted, activation_gap, registry_missing, scan_limited, output_truncated;
@@ -11574,7 +11616,7 @@ static int window_project_event(AlertWindowRead *r, const cJSON *event, int64_t 
     return 0;
   int net = !strcmp(q->kind, "network") || !strcmp(q->kind, "network_port");
   int file = !strcmp(q->kind, "file_write");
-  int transition_query = !strcmp(q->kind, EDR_REGISTRY_TRANSITION_KIND);
+  int transition_query = edr_registry_transition_window(q->kind);
   if (net && type != EDR_EVENT_NET_CONNECT) return 0;
   if (file && type != EDR_EVENT_FILE_WRITE) return 0;
   if (!net && !file && !is_registry_event_type(type)) return 0;
@@ -11832,6 +11874,14 @@ static int window_read_owner(AlertWindowRead *r) {
       (!strcmp(gap, "activation_gap") || !strncmp(gap, "activation_gap+", sizeof("activation_gap+") - 1u));
   r->interrupted = !strcmp(state, "interrupted") || (*gap && (!r->activation_gap || strcmp(gap, "activation_gap")));
   r->pre_truncated = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(bundle, "context_truncated"));
+  if (edr_registry_audit_window(q->kind)) {
+    if (q->from_ns > r->first_ns) r->first_ns = q->from_ns;
+    if (q->until_ns < r->last_ns) r->last_ns = q->until_ns;
+    /* An absent, malformed or out-of-window optional point stays unknown and
+     * cannot discard independently validated retained facts. */
+    (void)edr_registry_audit_json(cJSON_GetObjectItemCaseSensitive(bundle, EDR_REGISTRY_SYSTEM_AUDIT_FIELD),
+                                r->first_ns, q->source_time_ns, &r->registry_audit_sample);
+  }
   rc = window_read_pre(r, raw, bundle, scratch != NULL);
   if (!rc) {
     step = sqlite3_step(st);
@@ -11957,6 +12007,15 @@ static int window_encode(AlertWindowRead *r, cJSON *root, char *out, size_t cap)
     return EDR_PARENT_CONTEXT_ERROR_STORAGE;
   cJSON *truncated = cJSON_AddBoolToObject(root, "output_truncated", r->output_truncated);
   if (!truncated) return EDR_PARENT_CONTEXT_ERROR_STORAGE;
+  cJSON *byte_limited = NULL;
+  if (edr_registry_audit_window(r->query->kind)) {
+    cJSON *limits = cJSON_AddObjectToObject(root, "output_limits");
+    if (!limits || !cJSON_AddBoolToObject(limits, "row_limit_hit", r->output_truncated) ||
+        !(byte_limited = cJSON_AddFalseToObject(limits, "byte_limit_hit")) ||
+        !cJSON_AddFalseToObject(root, "absence_is_evidence") ||
+        (found && !manifest_add_registry_system_audit(root, r->registry_audit_sample)))
+      return EDR_PARENT_CONTEXT_ERROR_STORAGE;
+  }
   char *json = cJSON_PrintUnformatted(root);
   if (!json) return EDR_PARENT_CONTEXT_ERROR_STORAGE;
   size_t bytes = strlen(json);
@@ -11966,7 +12025,14 @@ static int window_encode(AlertWindowRead *r, cJSON *root, char *out, size_t cap)
      * comma and the one-byte difference between false and true. */
     if (cJSON_IsFalse(truncated)) --bytes;
     cJSON_SetBoolValue(truncated, 1);
-    while (bytes > r->query->max_bytes) {
+    if (byte_limited) {
+      --bytes;
+      cJSON_SetBoolValue(byte_limited, 1);
+    }
+    /* For the explicit budget observations, byte_limit_hit represents a
+     * discarded row. Flipping a JSON boolean alone must not imply loss. */
+    int row_discarded = 0;
+    while (bytes > r->query->max_bytes || (byte_limited && !row_discarded)) {
       cJSON *first = r->rows->child;
       if (!first) return EDR_PARENT_CONTEXT_ERROR_BUDGET;
       cJSON *last = first->prev;
@@ -11975,6 +12041,7 @@ static int window_encode(AlertWindowRead *r, cJSON *root, char *out, size_t cap)
       bytes -= strlen(row) + (last != first);
       cJSON_free(row);
       cJSON_Delete(cJSON_DetachItemViaPointer(r->rows, last));
+      row_discarded = 1;
     }
     json = cJSON_PrintUnformatted(root);
     if (!json) return EDR_PARENT_CONTEXT_ERROR_STORAGE;
@@ -12079,7 +12146,7 @@ int edr_local_evidence_cache_query_alert_window_json(const EdrAlertWindowQuery *
       !parent_context_scope_text(q->endpoint_id, sizeof(((EdrBehaviorRecord *)0)->endpoint_id)) ||
       !parent_context_scope_text(q->source_event_id, sizeof(((EdrBehaviorRecord *)0)->event_id)) ||
       !parent_context_scope_text(q->alert_id, 128) || !q->kind ||
-      (strcmp(q->kind, "network") && strcmp(q->kind, "registry") && strcmp(q->kind, EDR_REGISTRY_TRANSITION_KIND) &&
+      (strcmp(q->kind, "network") && strcmp(q->kind, "registry") && !edr_registry_transition_window(q->kind) &&
        strcmp(q->kind, "network_port") && strcmp(q->kind, "file_write")) ||
       (!strcmp(q->kind, "network_port") ? !q->remote_port || q->remote_port > 65535 : q->remote_port != 0) || !q->pid || !q->process_start_key ||
       !q->process_creation_filetime_100ns || q->from_ns <= 0 || q->from_ns > q->source_time_ns ||

@@ -115,7 +115,7 @@ static void transition_extra(int64_t stamp, const char *name) {
   free(ordinary);
 }
 
-static void transition_second_owner(int64_t stamp) {
+static void transition_named_owner(int64_t stamp, const char *id) {
   EdrBehaviorRecord *record = calloc(1, sizeof(*record));
   assert(record);
   record->pid = 42;
@@ -127,8 +127,8 @@ static void transition_second_owner(int64_t stamp) {
   record->file_actor_generation_validated = 1;
   strcpy(record->tenant_id, "t");
   strcpy(record->endpoint_id, "ep");
-  strcpy(record->event_id, "e2");
-  strcpy(record->file_path, "C:/synthetic/window-second-source.exe");
+  snprintf(record->event_id, sizeof(record->event_id), "%s", id);
+  snprintf(record->file_path, sizeof(record->file_path), "C:/synthetic/window-%s.exe", id);
   strcpy(record->detection_context, "{\"severity\":\"P1\"}");
   assert(edr_local_evidence_cache_is_candidate(record));
   edr_local_evidence_cache_record_behavior(record);
@@ -151,7 +151,7 @@ static void transition_seed(int64_t stamp, int extra) {
 
   char fact[65];
   record_evidence(stamp, fact);
-  if (extra) transition_second_owner(stamp);
+  if (extra) transition_named_owner(stamp, "e2");
   transition_input("ba", "18446744073709551615", "%%1905", def, ba, stamp + 1, 0);
   transition_input("wrong-generation", "52", "%%1905", def, ba, stamp + 2, 1);
   transition_input("unknown-name", "53", "%%1905", "", ba, stamp + 3, 0);

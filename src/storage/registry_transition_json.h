@@ -8,9 +8,37 @@
 #include <string.h>
 
 #define EDR_REGISTRY_TRANSITION_KIND "registry_transition"
+#define EDR_REGISTRY_AUDIT_WINDOW_KIND "registry_transition_observations"
+#define EDR_REGISTRY_SYSTEM_AUDIT_FIELD "system_success_audit"
+
+static inline int edr_registry_audit_window(const char *kind) {
+  return kind && !strcmp(kind, EDR_REGISTRY_AUDIT_WINDOW_KIND);
+}
+
+static inline int edr_registry_transition_window(const char *kind) {
+  return kind && (!strcmp(kind, EDR_REGISTRY_TRANSITION_KIND) || edr_registry_audit_window(kind));
+}
 
 static inline const char *edr_registry_transition_string(const cJSON *object, const char *key) {
   return cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(object, key));
+}
+
+/* This is a single observed machine policy point, never an interval.
+ * The signed internal timestamp keeps state and time in one atomic value. */
+static inline int edr_registry_audit_json(const cJSON *object, int64_t from_ns, int64_t until_ns,
+                                         int64_t *sample) {
+  const char *state = edr_registry_transition_string(object, "state");
+  *sample = 0;
+  if (!cJSON_IsObject(object) || !state) return 0;
+  if (!strcmp(state, "unknown")) return cJSON_GetArraySize(object) == 1;
+  const int enabled = !strcmp(state, "success_enabled");
+  if ((!enabled && strcmp(state, "success_disabled")) || cJSON_GetArraySize(object) != 2) return 0;
+  const char *time = edr_registry_transition_string(object, "observed_at_ns");
+  const uint64_t ns = time ? edr_registry_transition_decimal(time, strlen(time)) : 0;
+  if (!ns || from_ns <= 0 || until_ns < from_ns || ns < (uint64_t)from_ns || ns > (uint64_t)until_ns)
+    return 0;
+  *sample = enabled ? (int64_t)ns : -(int64_t)ns;
+  return 1;
 }
 
 static inline const char *edr_registry_transition_status(uint8_t status) {

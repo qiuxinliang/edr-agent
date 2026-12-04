@@ -60,7 +60,34 @@
 #include "cJSON.h"
 #ifdef _WIN32
 #include <windows.h>
+#include <ntsecapi.h>
+#include "registry_audit_policy.h"
 static void edr_ms_sleep(unsigned ms) { Sleep(ms); }
+
+_Static_assert(EDR_SYSTEM_AUDIT_SUCCESS == POLICY_AUDIT_EVENT_SUCCESS &&
+               EDR_SYSTEM_AUDIT_FAILURE == POLICY_AUDIT_EVENT_FAILURE &&
+               EDR_SYSTEM_AUDIT_NONE == POLICY_AUDIT_EVENT_NONE, "Windows system audit flags");
+
+/* Query the machine Success setting on the Agent's control path. This is
+ * independent of 4657 delivery, per-user policy and any registry key's SACL. */
+static void edr_agent_sample_registry_system_audit(void) {
+  static const GUID registry = {0x0cce921eu, 0x69aeu, 0x11d9u,
+                                {0xbeu, 0xd3u, 0x50u, 0x50u, 0x54u, 0x50u, 0x30u, 0x30u}};
+  PAUDIT_POLICY_INFORMATION policy = NULL;
+  const int success = AuditQuerySystemPolicy(&registry, 1, &policy) != 0;
+  const int returned = success && policy;
+  const EdrRegistrySystemAuditState state = edr_registry_system_audit_query_state(
+      success, returned ? &policy->AuditSubCategoryGuid : NULL, &registry, sizeof(registry),
+      returned ? policy->AuditingInformation : 0u);
+  if (policy) AuditFree(policy);
+  FILETIME clock;
+  GetSystemTimePreciseAsFileTime(&clock);
+  const uint64_t filetime = ((uint64_t)clock.dwHighDateTime << 32u) | clock.dwLowDateTime;
+  const uint64_t epoch = UINT64_C(116444736000000000);
+  const int64_t ns = filetime > epoch && filetime - epoch <= (uint64_t)INT64_MAX / 100u
+      ? (int64_t)((filetime - epoch) * 100u) : 0;
+  edr_local_evidence_cache_observe_registry_system_audit(state, ns);
+}
 #else
 #include <errno.h>
 #include <time.h>
@@ -2151,6 +2178,9 @@ EdrError edr_agent_run(EdrAgent *agent, const EdrShutdownObserver *shutdown_obse
       } else if (edr_agent_collection_enabled(&agent->cfg)) {
 #endif
         agent->collector_started = 1;
+#ifdef _WIN32
+        edr_agent_sample_registry_system_audit();
+#endif
       }
       if (agent->cfg.attack_surface.enabled && agent->cfg.agent.endpoint_id[0] &&
           strcmp(agent->cfg.agent.endpoint_id, "auto") != 0) {
@@ -2602,6 +2632,9 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
   edr_transport_v2_get_runtime(&tv2_rt);
   edr_resource_get_sample(&rs);
   (void)edr_collector_get_health(&ch);
+#ifdef _WIN32
+  if (ch.etw_or_inotify_enabled) edr_agent_sample_registry_system_audit();
+#endif
   char collector_health_json[4096];
 #ifdef __linux__
   char linux_collectors_json[1152];
@@ -4361,6 +4394,9 @@ static int edr_agent_restart_collector(EdrAgent *agent, const char *reason) {
       return 0;
     }
     agent->collector_started = 1;
+#ifdef _WIN32
+    edr_agent_sample_registry_system_audit();
+#endif
     fprintf(stderr, "[collector] restarted reason=%s\n", restart_reason);
     return 1;
   }

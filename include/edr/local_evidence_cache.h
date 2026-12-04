@@ -417,6 +417,18 @@ typedef struct {
 int edr_local_evidence_cache_query_alert_window_json(
     const EdrAlertWindowQuery *query, char *out, size_t cap);
 
+typedef enum {
+  EDR_REGISTRY_SYSTEM_AUDIT_UNKNOWN = 0,
+  EDR_REGISTRY_SYSTEM_AUDIT_SUCCESS_DISABLED,
+  EDR_REGISTRY_SYSTEM_AUDIT_SUCCESS_ENABLED,
+} EdrRegistrySystemAuditState;
+
+/* Windows Agent runtime observation. Capture time is UTC Unix nanoseconds.
+ * A failed sample invalidates the unpublished point. Retained owners keep
+ * the point frozen when they were first written. */
+void edr_local_evidence_cache_observe_registry_system_audit(
+    EdrRegistrySystemAuditState state, int64_t observed_at_ns);
+
 #if defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
 typedef struct {
   char tenant_id[64];

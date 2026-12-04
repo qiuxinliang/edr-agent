@@ -2412,6 +2412,11 @@ if(SQLite3_FOUND AND OpenSSL_FOUND)
     "import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run([sys.argv[1], '--registry-transition', 'extended'],cwd=d.name,check=True)"
     $<TARGET_FILE:test_alert_window_signed_replay>)
   set_tests_properties(alert_window_signed_registry_transition PROPERTIES TIMEOUT 30)
+  add_test(NAME alert_window_signed_registry_audit_observations
+    COMMAND ${Python3_EXECUTABLE} -c
+    "import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run([sys.argv[1], '--registry-audit-observations', 'candidate'],cwd=d.name,check=True)"
+    $<TARGET_FILE:test_alert_window_signed_replay>)
+  set_tests_properties(alert_window_signed_registry_audit_observations PROPERTIES TIMEOUT 30)
   add_test(NAME alert_window_signed_file_write COMMAND ${Python3_EXECUTABLE} -c
     "import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run([sys.argv[1]],cwd=d.name,check=True)"
     $<TARGET_FILE:test_alert_window_signed_replay>)
