@@ -784,6 +784,7 @@ add_test(NAME process_create_coalescer_state_machine COMMAND test_process_create
 
 add_executable(test_security_event_xml
   ${CMAKE_CURRENT_SOURCE_DIR}/test_security_event_xml.c)
+target_include_directories(test_security_event_xml PRIVATE ${CMAKE_SOURCE_DIR}/include)
 edr_apply_test_warnings(test_security_event_xml)
 add_test(NAME security_event_xml_bounded_command_line COMMAND test_security_event_xml)
 
