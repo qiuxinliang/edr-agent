@@ -55,6 +55,9 @@ int edr_tdh_kernel_process_stop(PEVENT_RECORD rec, EdrKernelProcessStop *out,
  * bounded event-time binding caches; callers must first verify the
  * event descriptor (Id/Task/Opcode/keywords). */
 int edr_tdh_kernel_file_extract_file_key(PEVENT_RECORD rec, uint64_t *out_file_key);
+#ifdef EDR_ENABLE_FILE_WRITE_HISTORY_PILOT
+int edr_tdh_kernel_file_extract_write_request(PEVENT_RECORD rec, EdrFileWriteRequest *out);
+#endif
 int edr_tdh_kernel_file_extract_name_binding(PEVENT_RECORD rec, uint64_t *out_file_key,
                                              char *path_out, size_t path_cap);
 int edr_tdh_kernel_file_extract_file_object(PEVENT_RECORD rec, uint64_t *out_file_object);

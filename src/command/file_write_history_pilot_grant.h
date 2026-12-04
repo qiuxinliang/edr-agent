@@ -6,6 +6,9 @@
 #include "local_history_grant.h"
 
 #define HISTORY_PILOT_COMMAND "file_write_history_v1"
+#define HISTORY_SOURCE_PILOT_COMMAND "file_write_source_v1"
+#define HISTORY_SOURCE_PILOT_GRANT_ENV "EDR_FILE_WRITE_SOURCE_PILOT_GRANT"
+#define HISTORY_SOURCE_PILOT_RECEIPT ".file-write-source-receipt.json"
 
 static int history_pilot_scope(const cJSON *request, const EdrConfig *cfg,
                                EdrFileWriteHistoryQuery *q) {
@@ -34,28 +37,35 @@ static int history_pilot_scope(const cJSON *request, const EdrConfig *cfg,
 /* No task state is touched before authenticating exact bytes, endpoint,
  * purpose and deadline. The receipt file is private, exclusive, and separate
  * from the normal command ledger. The latter keeps only a terminal status. */
-static int history_pilot_consume(const EdrConfig *cfg, const char *cache_path,
-                                 const char *wire) {
+static int history_pilot_consume_kind(const EdrConfig *cfg, const char *cache_path,
+                                      const char *wire, int request_source) {
+  const char *command = request_source ? HISTORY_SOURCE_PILOT_COMMAND : HISTORY_PILOT_COMMAND;
+  const char *suffix = request_source ? HISTORY_SOURCE_PILOT_RECEIPT : ".file-write-history-receipt.json";
   if (!cfg || !cache_path) return -1;
   EdrFileWriteHistoryQuery query = {0};
   EdrSoarCommandMeta meta = {0};
   char id[41];
-  cJSON *scope = history_pilot_authorize(wire, HISTORY_PILOT_COMMAND, &meta, id);
+  cJSON *scope = history_pilot_authorize(wire, command, &meta, id);
   int result = -1;
   query.expires_unix_ms = meta.issued_at_unix_ms + meta.deadline_ms;
+  query.include_request = request_source != 0;
   if (!cJSON_IsObject(scope) || !history_pilot_scope(scope, cfg, &query)) goto done;
-  if (edr_command_state_replay_begin_policy(id, HISTORY_PILOT_COMMAND, &meta, 0, NULL, NULL) !=
+  if (edr_command_state_replay_begin_policy(id, command, &meta, 0, NULL, NULL) !=
       EDR_COMMAND_STATE_BEGIN_READY) goto done;
   char detail[8193] = {0};
   int rc = edr_local_evidence_cache_query_file_write_history_json(&query, detail, sizeof(detail));
   const int64_t finished = history_pilot_now_ms();
   if (!rc && finished >= meta.issued_at_unix_ms && finished < query.expires_unix_ms)
-    rc = history_pilot_publish(cache_path, ".file-write-history-receipt.json", id, detail);
+    rc = history_pilot_publish(cache_path, suffix, id, detail);
   else rc = -1;
-  if (edr_command_state_finish_once(id, HISTORY_PILOT_COMMAND, &meta, rc ? "failed" : "success",
+  if (edr_command_state_finish_once(id, command, &meta, rc ? "failed" : "success",
           rc ? 3 : 1, rc ? 1 : 0, "", "", 0) == 0 && rc == 0) result = 0;
 done:
   cJSON_Delete(scope);
   return result;
+}
+
+static int history_pilot_consume(const EdrConfig *cfg, const char *cache_path, const char *wire) {
+  return history_pilot_consume_kind(cfg, cache_path, wire, 0);
 }
 #endif

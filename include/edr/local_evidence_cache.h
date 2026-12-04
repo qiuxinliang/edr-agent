@@ -432,6 +432,7 @@ typedef struct {
   uint32_t pid, limit, max_bytes;
   uint64_t process_start_key, process_creation_filetime_100ns;
   int64_t from_ns, until_ns, expires_unix_ms;
+  uint8_t include_request; /* Only the separate file_write_source_v1 grant sets this. */
 } EdrFileWriteHistoryQuery;
 
 /* The isolated consumer verifies the signed purpose and its local endpoint

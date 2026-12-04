@@ -232,7 +232,12 @@ typedef struct {
   char wmi_filter[512];
   char scheduled_task_path[1024];
   /* Local alert-window metadata, independent of general behavior wire fields. */
-  EdrRegistryTransition registry_transition;
+  union {
+    EdrRegistryTransition registry_transition;
+#ifdef EDR_ENABLE_FILE_WRITE_HISTORY_PILOT
+    EdrFileWriteRequest file_write_request;
+#endif
+  };
 } EdrBehaviorRecord;
 #if defined(_WIN64) && !defined(__cplusplus)
 _Static_assert(sizeof(EdrBehaviorRecord) == 82856u, "behavior record memory budget");

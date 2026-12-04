@@ -2819,6 +2819,10 @@ if(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT AND TARGET edr_runtime_test_common)
     ${CMAKE_CURRENT_SOURCE_DIR}/test_file_write_history_restart.py $<TARGET_FILE:file_write_history_fixture>
     ${_file_history_openssl_arg})
   set_tests_properties(file_write_history_signed_restart PROPERTIES TIMEOUT 90)
+  add_test(NAME file_write_source_signed_restart COMMAND ${Python3_EXECUTABLE} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_file_write_source_pilot.py $<TARGET_FILE:file_write_history_fixture>
+    ${_file_history_openssl_arg})
+  set_tests_properties(file_write_source_signed_restart PROPERTIES TIMEOUT 60)
   add_test(NAME file_write_history_offline_delivery COMMAND ${Python3_EXECUTABLE} -B
     ${CMAKE_CURRENT_SOURCE_DIR}/test_file_write_history_offline.py $<TARGET_FILE:test_egress_tls_client>
     ${_file_history_openssl_arg})

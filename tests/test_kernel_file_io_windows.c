@@ -37,14 +37,15 @@ static void test_file_schema(unsigned version, size_t pointer_bytes, unsigned ev
   record.EventHeader.EventDescriptor.Keyword = event_id == 15u ? 0x120u : 0x220u;
   record.EventHeader.EventDescriptor.Level = 4u;
   /* Kernel-File Read/Write v0/v1 manifest order, not C struct alignment. */
-  number(data, &used, 0u, 8u);       /* ByteOffset */
+  const uint64_t byte_offset = version ? UINT64_C(4294967327) : 0u;
+  number(data, &used, byte_offset, 8u); /* ByteOffset */
   number(data, &used, 1u, pointer_bytes); /* Irp */
   if (version == 0u) number(data, &used, 7u, pointer_bytes); /* ThreadId */
   number(data, &used, object, pointer_bytes);
   number(data, &used, expected, pointer_bytes);
   if (version == 1u) number(data, &used, 7u, 4u); /* IssuingThreadId */
   number(data, &used, 512u, 4u);     /* IOSize */
-  number(data, &used, 0u, 4u);       /* IOFlags */
+  number(data, &used, version ? 0x80000002u : 0u, 4u); /* IOFlags */
   if (version == 1u) number(data, &used, 0u, 4u); /* ExtraFlags */
   record.UserData = data;
   record.UserDataLength = (USHORT)used;
@@ -52,6 +53,22 @@ static void test_file_schema(unsigned version, size_t pointer_bytes, unsigned ev
   assert(key == expected && key != object);
   assert(edr_tdh_kernel_file_extract_file_object(&record, &extracted_object));
   assert(extracted_object == object && extracted_object != key);
+#ifdef EDR_ENABLE_FILE_WRITE_HISTORY_PILOT
+  EdrFileWriteRequest write;
+  assert(edr_tdh_kernel_file_extract_write_request(&record, &write) == (event_id == 16u));
+  if (event_id == 16u) {
+    assert(write.observed && write.event_version == version && write.provider_byte_offset == byte_offset &&
+           write.requested_bytes == 512u && write.io_flags == (version ? 0x80000002u : 0u));
+    record.EventHeader.EventDescriptor.Version = 2u;
+    assert(!edr_tdh_kernel_file_extract_write_request(&record, &write) && !write.observed);
+    record.EventHeader.EventDescriptor.Version = (BYTE)version;
+    record.UserDataLength -= version ? 5u : 1u;
+    assert(!edr_tdh_kernel_file_extract_write_request(&record, &write) && !write.observed);
+    record.UserDataLength = (USHORT)used;
+  } else {
+    assert(!write.observed);
+  }
+#endif
   const uint64_t writer_object = extracted_object;
   assert(edr_tdh_build_sensor_interest_event(&record,
       event_id == 15u ? EDR_EVENT_FILE_READ : EDR_EVENT_FILE_WRITE, "kfile", &interest));

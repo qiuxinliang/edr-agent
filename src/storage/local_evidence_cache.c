@@ -9727,7 +9727,7 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
   }
   if (!store_candidate && !store_context && evidence_cache_pressure_active()) {
 #if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
-    if (pilot_unanchored) file_write_history_pilot_capture(r, 1);
+    if (pilot_unanchored) file_write_history_pilot_capture(r, 1, 1);
 #endif
     record_metric_drop(r, ts, EDR_EVIDENCE_PRESSURE_SKIPPED);
     s_status.pressure_dropped++;
@@ -9735,7 +9735,8 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
     goto done;
   }
 #if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
-  if (pilot_unanchored) file_write_history_pilot_capture(r, 0);
+  if (r->type == EDR_EVENT_FILE_WRITE)
+    file_write_history_pilot_capture(r, !pilot_unanchored && evidence_cache_pressure_active(), pilot_unanchored);
 #endif
   if (!store_candidate && !store_context && ordinary_aggregate_should_coalesce(r, ts)) {
     record_metric_drop(r, ts, EDR_EVIDENCE_COALESCED);

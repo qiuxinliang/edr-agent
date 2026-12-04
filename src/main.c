@@ -614,6 +614,15 @@ static int edr_agent_run_main(const char *config) {
     fprintf(stderr, "[file_write_history_pilot] signed startup query %s\n",
             rc == 0 ? "completed" : "refused or unavailable");
   }
+  const char *file_source_grant = getenv(HISTORY_SOURCE_PILOT_GRANT_ENV);
+  if (file_source_grant && *file_source_grant) {
+    EdrEvidenceCacheStatus status;
+    edr_local_evidence_cache_get_status(&status);
+    const int rc = status.db_open ? history_pilot_consume_kind(
+        edr_agent_get_config(agent), status.path, file_source_grant, 1) : -1;
+    fprintf(stderr, "[file-write-history-pilot] signed write-source query %s\n",
+            rc == 0 ? "completed" : "refused or unavailable");
+  }
 #endif
 #ifdef EDR_ENABLE_REGISTRY_CONTENT_PILOT
   const char *registry_grant = getenv(REGISTRY_CONTENT_PILOT_GRANT_ENV);
