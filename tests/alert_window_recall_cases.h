@@ -391,6 +391,107 @@ static void test_registry_source_fidelity(void) {
   free(r);
 }
 
+static void window_registry_metadata_write(EdrBehaviorRecord *record, const char *id, int64_t base,
+                                           int64_t offset, int fail) {
+  init_window_registry(record, id, base, offset, "HKCU\\Synthetic", id, 0);
+  strcpy(record->reg_source, "security_4657");
+  record->registry_transition = (EdrRegistryTransition){
+    .record_id = (uint64_t)(10 + offset / INT64_C(1000000000)),
+    .before = {.source_text_bytes = 2, .captured_text_bytes = 2, .type_index = 2,
+               .status = EDR_REG_TEXT_COMPLETE},
+    .after = {.source_text_bytes = 3, .captured_text_bytes = 3, .type_index = 2,
+              .status = EDR_REG_TEXT_COMPLETE},
+    .comparison = EDR_REG_TEXT_RELATION_DIFFERENT
+  };
+  assert(!edr_local_evidence_cache_is_candidate(record));
+  if (fail) edr_local_evidence_cache_test_fail_next_registry_transition_allocation();
+  edr_local_evidence_cache_record_behavior(record);
+}
+
+static void test_registry_transition_optional_allocation(void) {
+  const int64_t base = INT64_C(1750061200000000101), sec = INT64_C(1000000000);
+  for (int compact = 0; compact < 2; ++compact) {
+    char path[640], out[8193];
+    assert(make_test_sqlite_path(path, sizeof(path)) == 0);
+    EdrBehaviorRecord *record = calloc(1, sizeof(*record));
+    assert(record);
+    s_test_monotonic_ns = UINT64_C(100000000000);
+    edr_local_evidence_cache_test_set_retention_monotonic_ms(1000000);
+    edr_local_evidence_cache_test_set_now_unix_ns(base - 5 * sec);
+    assert((compact ? edr_local_evidence_cache_open(path,16,24) : test_open_legacy_context(path,16,24)) == 0);
+    /* Two legacy slots share an exact event time and neither has an audit
+     * record ID. The signed projection still requires increasing slots. */
+    window_registry_input(record, "old-tied-a", base, -3 * sec, "HKCU\\Synthetic", "old-tied-a", 0);
+    window_registry_input(record, "old-tied-b", base, -3 * sec, "HKCU\\Synthetic", "old-tied-b", 0);
+    window_registry_metadata_write(record, "pre-kept", base, -2 * sec, 0);
+    window_registry_metadata_write(record, "pre-no-metadata", base, -sec, 0);
+    edr_local_evidence_cache_test_fail_next_registry_transition_allocation();
+    window_deliver(record, "registry-metadata-owner", base, 0, 0, 0);
+    EdrEvidenceCacheStatus status;
+    edr_local_evidence_cache_get_status(&status);
+    assert(strstr(status.last_error, "registry transition metadata unavailable"));
+    window_registry_metadata_write(record, "post-no-metadata", base, sec, 1);
+    edr_local_evidence_cache_get_status(&status);
+    assert(strstr(status.last_error, "registry transition metadata unavailable"));
+    window_registry_metadata_write(record, "post-kept", base, 2 * sec, 0);
+    edr_local_evidence_cache_close();
+    assert(edr_local_evidence_cache_open(path,16,24) == 0);
+    EdrAlertWindowQuery q = {
+      .tenant_id = record->tenant_id, .endpoint_id = record->endpoint_id,
+      .alert_id = "registry-metadata-alert", .source_event_id = "registry-metadata-owner",
+      .pid = record->pid, .process_start_key = record->process_start_key,
+      .process_creation_filetime_100ns = record->process_creation_filetime_100ns,
+      .source_time_ns = base, .from_ns = base - 120 * sec, .until_ns = base + 120 * sec,
+      .expires_unix_ms = base / 1000000 + 30000, .limit = 50, .max_bytes = 8192
+    };
+    for (int metadata = 0; metadata < 2; ++metadata) {
+      q.kind = metadata ? "registry_transition" : "registry";
+      cJSON *answer = window_answer(&q);
+      const cJSON *rows = cJSON_GetObjectItemCaseSensitive(answer, "rows");
+      assert(cJSON_GetArraySize(rows) == 6);
+      if (metadata) {
+        assert(cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(rows, 0), "slot")->valueint == 2);
+        assert(cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(rows, 1), "slot")->valueint == 3);
+      }
+      for (const cJSON *row = rows->child; row; row = row->next) {
+        const char *value = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(row, "registry_value"));
+        const cJSON *item = cJSON_GetObjectItemCaseSensitive(row, "registry_transition");
+        assert(value && (metadata ? cJSON_GetArraySize(row) == 10 : !item && cJSON_GetArraySize(row) == 9));
+        if (metadata) {
+          const char *source = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(item, "source"));
+          assert(source && !strcmp(source, strstr(value, "-no-metadata") || !strncmp(value, "old-", 4)
+              ? "unknown" : "security_4657"));
+        }
+      }
+      cJSON_Delete(answer);
+    }
+    edr_local_evidence_cache_close();
+    sqlite3 *db = NULL;
+    assert(sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK);
+    assert(sqlite3_exec(db, "UPDATE artifacts SET manifest_json=json_set(manifest_json,'$.context[1].type',32) "
+        "WHERE artifact_type='p0_context_bundle' AND json_valid(manifest_json) "
+        "AND json_extract(manifest_json,'$.context[1].registry_transition.source')='security_4657';",
+        NULL, NULL, NULL) == SQLITE_OK);
+    assert(sqlite3_changes(db) == 1);
+    sqlite3_close(db);
+    assert(edr_local_evidence_cache_open(path,16,24) == 0);
+    assert(edr_local_evidence_cache_query_alert_window_json(&q, out, sizeof(out)) ==
+           EDR_PARENT_CONTEXT_ERROR_INTEGRITY && !out[0]);
+    q.kind = "registry";
+    cJSON *legacy = window_answer(&q);
+    assert(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(legacy, "rows")) == 6);
+    cJSON_Delete(legacy);
+    fprintf(stderr, "registry_transition_optional layout=%d pre=retained post=retained old_reader=6 type_op_mismatch=integrity\n",
+            compact);
+    edr_local_evidence_cache_close();
+    cleanup_test_sqlite_path(path);
+    free(record);
+  }
+  edr_local_evidence_cache_test_set_now_unix_ns(0);
+  edr_local_evidence_cache_test_set_retention_monotonic_ms(-1);
+  s_test_monotonic_ns = 0;
+}
+
 static void test_alert_window_file_actor(void) {
   const int64_t base = INT64_C(1750061200000000101);
   EdrBehaviorRecord *r = calloc(1, sizeof(*r));

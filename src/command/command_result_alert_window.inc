@@ -52,8 +52,17 @@ static int window_result_row(const cJSON *row, const EdrAlertWindowQuery *q, uin
     if (!strcmp(quality, "observed")) return !id && len < 255u;
     return result_member(quality, "truncated|unconfirmed");
   }
-  return cJSON_GetArraySize(row) == 9 && *result_text(row, "registry_key") && window_string(row, "registry_value") &&
-         result_member(result_text(row, "registry_op"), "set_value|create_key|delete_key|delete_value");
+  const char *op = result_text(row, "registry_op");
+  const char *value = window_string(row, "registry_value");
+  const int transition = !strcmp(q->kind, EDR_REGISTRY_TRANSITION_KIND);
+  if (cJSON_GetArraySize(row) != 9 + transition || !*result_text(row, "registry_key") || !value ||
+      !result_member(op, "set_value|create_key|delete_key|delete_value")) return 0;
+  if (!transition) return 1;
+  const cJSON *metadata = cJSON_GetObjectItemCaseSensitive(row, EDR_REGISTRY_TRANSITION_KIND);
+  if (!edr_registry_transition_valid(metadata, op, 1)) return 0;
+  if (!strcmp(edr_registry_transition_string(metadata, "source"), "unknown"))
+    return *value || strcmp(op, "delete_value");
+  return cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(metadata, "default_name_observed")) == !*value;
 }
 
 static cJSON *result_alert_window(const cJSON *root, const cJSON *contract,
@@ -80,7 +89,8 @@ static cJSON *result_alert_window(const cJSON *root, const cJSON *contract,
         !result_member(reason,
                        "unknown|owner_unavailable|pre_window_truncated|window_interrupted|registry_fields_missing|activation_gap") ||
         (!strcmp(reason, "activation_gap") && (strcmp(scope.kind, "file_write") || item != gaps->child)) ||
-        (!strcmp(reason, "registry_fields_missing") && strcmp(scope.kind, "registry")) ||
+        (!strcmp(reason, "registry_fields_missing") && strcmp(scope.kind, "registry") &&
+         strcmp(scope.kind, EDR_REGISTRY_TRANSITION_KIND)) ||
         (item == gaps->child && strcmp(reason, result_text(root, "gap_reason"))))
       return NULL;
     for (const cJSON *prior = gaps->child; prior != item; prior = prior->next)
@@ -108,8 +118,14 @@ static cJSON *result_alert_window(const cJSON *root, const cJSON *contract,
         ((uint64_t)scope.source_time_ns - from) % UINT64_C(1000000000) || until <= (uint64_t)scope.source_time_ns ||
         until > (uint64_t)scope.until_ns)
       return NULL;
-    for (const cJSON *row = rows->child; row; row = row->next)
-      if (!window_result_row(row, &scope, from, until, rows)) return NULL;
+    const int ordered = !strcmp(scope.kind, EDR_REGISTRY_TRANSITION_KIND);
+    const cJSON *previous = NULL;
+    for (const cJSON *row = rows->child; row; row = row->next) {
+      if (!window_result_row(row, &scope, from, until, rows) ||
+          (ordered && previous && edr_registry_transition_row_compare(previous, row) >= 0))
+        return NULL;
+      previous = row;
+    }
   }
   return cJSON_Duplicate(root, 1);
 }

@@ -74,10 +74,12 @@ static inline EdrSecurity4657SlotResult edr_security_build_registry_4657(
   slot->registry_value_name_incomplete = edr_security_4657_identity_incomplete(
       xml, "ObjectValueName", value_name, sizeof(value_name));
 
-  slot->registry_old_value_data_incomplete = edr_security_4657_text_incomplete(
-      xml, "OldValue", old_value, sizeof(old_value), 1, old_value_expected);
-  slot->registry_value_data_incomplete = edr_security_4657_text_incomplete(
-      xml, "NewValue", new_value, sizeof(new_value), 1, strcmp(operation, "delete_value") != 0);
+  EdrRegistryTransition *transition = &slot->registry_transition;
+  slot->registry_old_value_data_incomplete = edr_security_4657_read_text(
+      xml, "OldValue", old_value, sizeof(old_value), 1, old_value_expected, &transition->before);
+  slot->registry_value_data_incomplete = edr_security_4657_read_text(
+      xml, "NewValue", new_value, sizeof(new_value), 1, strcmp(operation, "delete_value") != 0,
+      &transition->after);
   (void)edr_security_xml_get_data_utf8(xml, "SubjectUserName", user, sizeof(user), NULL);
   (void)edr_security_xml_get_data_utf8(xml, "SubjectDomainName", domain, sizeof(domain), NULL);
   *has_process_id = pid[0] && strtoul(pid, NULL, 0) > 0u;
@@ -110,6 +112,20 @@ static inline EdrSecurity4657SlotResult edr_security_build_registry_4657(
   if (n <= 0 || (size_t)n >= capacity) {
     return EDR_SECURITY_4657_PAYLOAD_MISSING;
   }
+  transition->record_id = edr_security_4657_record_id(xml);
+  if (slot->registry_name_observation == EDR_REG_NAME_DEFAULT) {
+    char empty[1];
+    transition->default_name_observed = edr_security_xml_read_data(
+        xml, "ObjectValueName", empty, sizeof(empty), NULL, NULL, 1) == EDR_SECURITY_XML_TEXT_COMPLETE;
+  }
+  if (transition->before.status != EDR_REG_TEXT_NOT_APPLICABLE)
+    transition->before.type_index = edr_security_4657_type_index(xml, "OldValueType");
+  if (transition->after.status != EDR_REG_TEXT_NOT_APPLICABLE)
+    transition->after.type_index = edr_security_4657_type_index(xml, "NewValueType");
+  if (transition->before.type_index && transition->before.type_index == transition->after.type_index &&
+      edr_registry_text_complete(transition->before.status) && edr_registry_text_complete(transition->after.status))
+    transition->comparison = strcmp(old_value, new_value)
+        ? EDR_REG_TEXT_RELATION_DIFFERENT : EDR_REG_TEXT_RELATION_SAME;
   slot->size = (uint32_t)n + 1u;
   return EDR_SECURITY_4657_READY;
 }

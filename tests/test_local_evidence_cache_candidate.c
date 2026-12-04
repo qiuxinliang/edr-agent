@@ -16362,7 +16362,9 @@ int main(int argc, char **argv) {
     test_registry_source_fidelity(); return 0;
   }
   if (argc == 2 && !strcmp(argv[1], "--registry-source-fidelity")) {
-    test_registry_source_fidelity(); return 0;
+    test_registry_source_fidelity();
+    test_registry_transition_optional_allocation();
+    return 0;
   }
   if(argc==2 && (!strcmp(argv[1],"--window-recovery-budget") || !strcmp(argv[1],"--window-recovery-budget-probe"))) {
     test_window_recovery_budget(!strcmp(argv[1],"--window-recovery-budget")); return 0;

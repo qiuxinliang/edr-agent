@@ -2535,6 +2535,7 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
     }
     if ((r->type == EDR_EVENT_REG_SET_VALUE || r->type == EDR_EVENT_REG_DELETE_KEY) &&
         !strcmp(ef.regsource, "security_4657")) {
+      if (!strcmp(ef.prov, "security_4657")) r->registry_transition = slot->registry_transition;
       if (slot->registry_key_incomplete) edr_behavior_mark_source_truncated(r, "source.reg_key_path");
       if (slot->registry_value_name_incomplete) edr_behavior_mark_source_truncated(r, "source.reg_value_name");
       if (slot->registry_old_value_data_incomplete) {

@@ -231,9 +231,11 @@ typedef struct {
   char powershell_script_block[4096];
   char wmi_filter[512];
   char scheduled_task_path[1024];
+  /* Local alert-window metadata, independent of general behavior wire fields. */
+  EdrRegistryTransition registry_transition;
 } EdrBehaviorRecord;
 #if defined(_WIN64) && !defined(__cplusplus)
-_Static_assert(sizeof(EdrBehaviorRecord) == 82824u, "behavior record memory budget");
+_Static_assert(sizeof(EdrBehaviorRecord) == 82856u, "behavior record memory budget");
 _Static_assert(offsetof(EdrBehaviorRecord, registry_name_observation) == 21490u,
                "registry observation occupies existing record padding");
 _Static_assert(offsetof(EdrBehaviorRecord, evidence_revision) == 21492u,

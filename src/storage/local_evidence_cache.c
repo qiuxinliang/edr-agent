@@ -24,6 +24,7 @@
 #include "../preprocess/baseline_context.h"
 
 #include "cJSON.h"
+#include "registry_transition_json.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -67,8 +68,9 @@
  * 383 source omissions + 127 name + 255 path + 63 network + 1023 registry key + 511 registry value +
  * 31 registry operation), and <=520 bytes
  * of fixed keys, quotes, commas, and decimal fields. Thus
- * 32 * 6 * 3117 < 585 KiB. The pre root is <6 KiB before escaping (<36 KiB),
- * so a maximum pre manifest remains <621 KiB. The post root (4095 path +
+ * 32 * 6 * 3117 < 585 KiB. Each optional registry transition is <320 bytes
+ * of already bounded JSON. The pre root is <6 KiB before escaping (<36 KiB),
+ * so a maximum pre manifest remains <631 KiB. The post root (4095 path +
  * 511 DNS + 1023 registry key + 511 registry value + source omissions and
  * all remaining fields) is <8 KiB before escaping, or <48 KiB. Retain a
  * fixed 1 MiB envelope (well below the 4 MiB cap) for cJSON allocation and
@@ -225,6 +227,7 @@ static void set_capacity_cause(EdrEvidenceCapacityCause cause, int sqlite_rc) {
 #endif
 #ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
 static unsigned s_test_manifest_allocation_failures;
+static int s_test_registry_transition_allocation_failure;
 static int s_test_legacy_context_writes;
 /* -1 uses the real platform boundary. 0/1 simulate changed/same live tuple. */
 static int s_test_window_recovery_identity = -1;
@@ -314,9 +317,10 @@ typedef struct {
   char reg_key_path[sizeof(((EdrBehaviorRecord *)0)->reg_key_path)];
   char reg_value_name[sizeof(((EdrBehaviorRecord *)0)->reg_value_name)];
   char reg_op[sizeof(((EdrBehaviorRecord *)0)->reg_op)];
+  EdrRegistryTransition transition;
 } RegistryContextSlot;
 static RegistryContextSlot s_registry_context[EDR_EVIDENCE_CONTEXT_RING_SLOTS];
-_Static_assert(sizeof(s_registry_context) == 401408u, "registry context budget");
+_Static_assert(sizeof(s_registry_context) == 409600u, "registry context budget");
 static ContextWindowSlot s_context_windows[EDR_EVIDENCE_CONTEXT_WINDOWS];
 static MetricSlot s_metrics[EDR_EVIDENCE_METRIC_SLOTS];
 static uint64_t s_metric_retry_after_ns;
@@ -1741,16 +1745,28 @@ static void ring_record(const EdrBehaviorRecord *r) {
 
 static int is_registry_event_type(uint32_t type);
 
+static int registry_transition_type(uint32_t type, const char *op) {
+  return (type == EDR_EVENT_REG_SET_VALUE && !strcmp(op, "set_value")) ||
+         (type == EDR_EVENT_REG_DELETE_KEY && !strcmp(op, "delete_value"));
+}
+
+static int registry_transition_observed(const EdrBehaviorRecord *r) {
+  return r->registry_transition.before.status && r->registry_transition.after.status &&
+      !strcmp(r->reg_source, "security_4657") && registry_transition_type((uint32_t)r->type, r->reg_op);
+}
+
 static void context_ring_capture(const EdrBehaviorRecord *r) {
   /* The common slot's type gates the sole sidecar reader. A non-registry
    * overwrite cannot consume old registry text, and the next registry write
-   * replaces all three strings, including empty values. */
+   * replaces all strings and source metadata, including empty values. */
   if (is_registry_event_type((uint32_t)r->type)) {
     RegistryContextSlot *registry =
         &s_registry_context[s_context_ring_pos % EDR_EVIDENCE_CONTEXT_RING_SLOTS];
     copy_s(registry->reg_key_path, sizeof(registry->reg_key_path), r->reg_key_path);
     copy_s(registry->reg_value_name, sizeof(registry->reg_value_name), r->reg_value_name);
     copy_s(registry->reg_op, sizeof(registry->reg_op), r->reg_op);
+    registry->transition = registry_transition_observed(r)
+        ? r->registry_transition : (EdrRegistryTransition){0};
   }
   if (ring_record_to(s_context_ring, EDR_EVIDENCE_CONTEXT_RING_SLOTS, &s_context_ring_pos, r)) {
     s_status.hot_ring_evictions++;
@@ -4280,6 +4296,18 @@ static int manifest_registry_value(cJSON *object, EdrEventType type,
       observation == EDR_REG_NAME_LOSS ? "loss" : "unavailable");
 }
 
+/* The source metadata is optional. A failed allocation here cannot change
+ * the selection or durability of the already-built legacy context fields. */
+static void manifest_registry_transition(cJSON *object, const EdrRegistryTransition *source) {
+#ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
+  if (s_test_registry_transition_allocation_failure)
+    s_test_registry_transition_allocation_failure = 0;
+  else
+#endif
+  if (edr_registry_transition_write(object, source)) return;
+  set_error("registry transition metadata unavailable; legacy context retained");
+}
+
 /* cJSON's number representation is a double.  Preserve source event times
  * and FILETIME-derived values exactly by attaching trusted decimal digits as
  * a cJSON raw number, while cJSON still owns all JSON structure/escaping. */
@@ -4823,6 +4851,8 @@ static int build_context_manifest_json(const EdrBehaviorRecord *r, const char *c
       cJSON_Delete(item);
       break;
     }
+    if (is_registry_event_type(s->type) && registry->transition.before.status)
+      manifest_registry_transition(item, &registry->transition);
     added++;
   }
   if (ok) {
@@ -4916,6 +4946,7 @@ static int build_post_context_manifest_template_json(const EdrBehaviorRecord *r,
   if (!ok) {
     manifest_rejected("post-context manifest allocation or UTF-8 validation failed");
   } else {
+    if (registry_transition_observed(r)) manifest_registry_transition(root, &r->registry_transition);
     rc = manifest_finish(root, out);
   }
   cJSON_Delete(root);
@@ -8295,6 +8326,7 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
   s_test_live_size_query_failures = 0u;
   s_test_capacity_rollback_failures = 0u;
   s_test_manifest_allocation_failures = 0u;
+  s_test_registry_transition_allocation_failure = 0;
   s_test_commit_active = 0;
   (void)sqlite3_commit_hook(s_db, evidence_cache_test_commit_hook, NULL);
 #endif
@@ -8489,6 +8521,12 @@ void edr_local_evidence_cache_test_pmfe_query_cost(int result_query,
 void edr_local_evidence_cache_test_fail_next_manifest_allocations(unsigned count) {
   evidence_cache_lock();
   s_test_manifest_allocation_failures = count;
+  evidence_cache_unlock();
+}
+
+void edr_local_evidence_cache_test_fail_next_registry_transition_allocation(void) {
+  evidence_cache_lock();
+  s_test_registry_transition_allocation_failure = 1;
   evidence_cache_unlock();
 }
 
@@ -11502,6 +11540,26 @@ static int window_registry_incomplete(const char *quality, const char *omissions
   return 0;
 }
 
+/* The legacy view keeps its original slot/ref order. The opt-in view
+ * collects a bounded chronological prefix of the verified rows it saw. */
+static int window_insert_transition(AlertWindowRead *read, cJSON *row) {
+  int index = 0;
+  for (const cJSON *prior = read->rows->child;
+       prior && edr_registry_transition_row_compare(prior, row) < 0; prior = prior->next)
+    ++index;
+  if (index < (int)read->query->limit) {
+    if (!cJSON_InsertItemInArray(read->rows, index, row)) return 0;
+  } else {
+    cJSON_Delete(row);
+  }
+  const int count = cJSON_GetArraySize(read->rows);
+  if (count > (int)read->query->limit)
+    cJSON_DeleteItemFromArray(read->rows, count - 1);
+  if (index >= (int)read->query->limit || count > (int)read->query->limit)
+    read->output_truncated = 1;
+  return 1;
+}
+
 /* A related child/parent in the same retained window is not the signed subject. */
 static int window_project_event(AlertWindowRead *r, const cJSON *event, int64_t ts, const char *fact_id,
                                 unsigned slot) {
@@ -11516,6 +11574,7 @@ static int window_project_event(AlertWindowRead *r, const cJSON *event, int64_t 
     return 0;
   int net = !strcmp(q->kind, "network") || !strcmp(q->kind, "network_port");
   int file = !strcmp(q->kind, "file_write");
+  int transition_query = !strcmp(q->kind, EDR_REGISTRY_TRANSITION_KIND);
   if (net && type != EDR_EVENT_NET_CONNECT) return 0;
   if (file && type != EDR_EVENT_FILE_WRITE) return 0;
   if (!net && !file && !is_registry_event_type(type)) return 0;
@@ -11573,7 +11632,7 @@ static int window_project_event(AlertWindowRead *r, const cJSON *event, int64_t 
       return EDR_PARENT_CONTEXT_ERROR_INTEGRITY;
   }
   if (q->pre_snapshot_sha256 && slot < q->pre_start_slot) return 0;
-  if ((unsigned)cJSON_GetArraySize(r->rows) >= q->limit) {
+  if (!transition_query && (unsigned)cJSON_GetArraySize(r->rows) >= q->limit) {
     r->output_truncated = 1;
     return 0;
   }
@@ -11582,17 +11641,45 @@ static int window_project_event(AlertWindowRead *r, const cJSON *event, int64_t 
       !manifest_add_u64_text(row, "event_time_ns", (uint64_t)ts) || !manifest_add_u64(row, "pid", pid) ||
       !manifest_add_text(row, "process_start_key", r->start) ||
       !manifest_add_text(row, "process_creation_filetime_100ns", r->birth) ||
-      !(fact_id ? manifest_add_text(row, "fact_id", fact_id) : manifest_add_u64(row, "slot", slot)) ||
+      !(fact_id ? manifest_add_text(row, "fact_id", fact_id)
+                : transition_query ? cJSON_AddNumberToObject(row, "slot", slot) != NULL
+                                   : manifest_add_u64(row, "slot", slot)) ||
       !(net ? manifest_add_text(row, "remote_ip", ip) && manifest_add_u64(row, "remote_port", port)
             : file ? manifest_add_text(row, "file_path", path) &&
                      manifest_add_text(row, "file_path_quality", path_quality)
                    : manifest_add_text(row, "registry_key", key) &&
-                     manifest_add_text(row, "registry_value", value) && manifest_add_text(row, "registry_op", op)) ||
-      !cJSON_AddItemToArray(r->rows, row)) {
+                     manifest_add_text(row, "registry_value", value) && manifest_add_text(row, "registry_op", op))) {
     cJSON_Delete(row);
     return EDR_PARENT_CONTEXT_ERROR_STORAGE;
   }
-  return 0;
+  if (transition_query) {
+    const cJSON *metadata = cJSON_GetObjectItemCaseSensitive(event, EDR_REGISTRY_TRANSITION_KIND);
+    const int default_name = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(metadata, "default_name_observed"));
+    if (metadata && (!edr_registry_transition_valid(metadata, op, 0) ||
+        !registry_transition_type(type, op) || (default_name && *value))) {
+      cJSON_Delete(row);
+      return EDR_PARENT_CONTEXT_ERROR_INTEGRITY;
+    }
+    if (!*value && ((metadata && !default_name) || (!metadata && !strcmp(op, "delete_value")))) {
+      cJSON_Delete(row);
+      r->registry_missing = 1;
+      return 0;
+    }
+    if (metadata) {
+      cJSON *copy = cJSON_Duplicate(metadata, 1);
+      if (!copy || !cJSON_AddItemToObject(row, EDR_REGISTRY_TRANSITION_KIND, copy)) {
+        cJSON_Delete(copy);
+        cJSON_Delete(row);
+        return EDR_PARENT_CONTEXT_ERROR_STORAGE;
+      }
+    } else if (!edr_registry_transition_write(row, NULL)) {
+      cJSON_Delete(row);
+      return EDR_PARENT_CONTEXT_ERROR_STORAGE;
+    }
+    if (window_insert_transition(r, row)) return 0;
+  } else if (cJSON_AddItemToArray(r->rows, row)) return 0;
+  cJSON_Delete(row);
+  return EDR_PARENT_CONTEXT_ERROR_STORAGE;
 }
 
 static void window_snapshot_begin(EdrSha256Ctx *hash, const AlertWindowRead *r) {
@@ -11992,7 +12079,7 @@ int edr_local_evidence_cache_query_alert_window_json(const EdrAlertWindowQuery *
       !parent_context_scope_text(q->endpoint_id, sizeof(((EdrBehaviorRecord *)0)->endpoint_id)) ||
       !parent_context_scope_text(q->source_event_id, sizeof(((EdrBehaviorRecord *)0)->event_id)) ||
       !parent_context_scope_text(q->alert_id, 128) || !q->kind ||
-      (strcmp(q->kind, "network") && strcmp(q->kind, "registry") &&
+      (strcmp(q->kind, "network") && strcmp(q->kind, "registry") && strcmp(q->kind, EDR_REGISTRY_TRANSITION_KIND) &&
        strcmp(q->kind, "network_port") && strcmp(q->kind, "file_write")) ||
       (!strcmp(q->kind, "network_port") ? !q->remote_port || q->remote_port > 65535 : q->remote_port != 0) || !q->pid || !q->process_start_key ||
       !q->process_creation_filetime_100ns || q->from_ns <= 0 || q->from_ns > q->source_time_ns ||

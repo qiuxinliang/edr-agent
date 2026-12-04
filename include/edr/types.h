@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
+#include "edr/registry_transition.h"
 
 /** 单条事件载荷上限（§2.3） */
 #define EDR_MAX_EVENT_PAYLOAD 4096u
@@ -139,9 +140,11 @@ typedef struct {
   /* Collector-owned inotify object observation; never a writer identity. */
   uint8_t is_linux_inotify_object;
 #endif
+  /* Only the Security 4657 builder supplies this independent of ETW1. */
+  EdrRegistryTransition registry_transition;
 } EdrEventSlot;
 #if defined(_WIN64) && !defined(__cplusplus)
-_Static_assert(sizeof(EdrEventSlot) == 4184u, "event slot memory budget");
+_Static_assert(sizeof(EdrEventSlot) == 4216u, "event slot memory budget");
 _Static_assert(offsetof(EdrEventSlot, registry_name_observation) == 4100u,
                "registry observation occupies existing slot padding");
 _Static_assert(offsetof(EdrEventSlot, timestamp_ns) == 4104u, "slot ABI unchanged");

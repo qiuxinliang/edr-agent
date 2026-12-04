@@ -11,6 +11,9 @@
 #include "edr/local_evidence_cache.h"
 #include "edr/sha256.h"
 #include "edr/time_util.h"
+#include "edr/behavior_from_slot.h"
+#include "edr/behavior_proto.h"
+#include "../src/collector/security_registry_slot.h"
 #include "cJSON.h"
 #include <sqlite3.h>
 #include <openssl/evp.h>
@@ -374,7 +377,13 @@ static void ordered_go_receipt(const char *envelope_path, const char *transport_
   cJSON_Delete(job);
 }
 
+#include "alert_window_registry_transition_cases.h"
+
 int main(int argc, char **argv) {
+  if (argc == 3 && !strcmp(argv[1], "--registry-transition")) {
+    registry_transition_replay(argv[2]);
+    return 0;
+  }
   if (argc == 4 && !strcmp(argv[1],"--ordered-go")) {
     ordered_go_receipt(argv[2],argv[3]);
     return 0;
