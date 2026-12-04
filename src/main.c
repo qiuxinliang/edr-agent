@@ -5,6 +5,9 @@
 #ifdef EDR_ENABLE_FILE_WRITE_HISTORY_PILOT
 #include "command/file_write_history_pilot_grant.h"
 #endif
+#ifdef EDR_ENABLE_REGISTRY_CONTENT_PILOT
+#include "command/registry_content_pilot_grant.h"
+#endif
 #ifdef _MSC_VER
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
@@ -609,6 +612,17 @@ static int edr_agent_run_main(const char *config) {
     if ((!pcache || !*pcache) && pcfg) pcache = pcfg->offline.evidence_cache_path;
     int rc = history_pilot_consume(pcfg, pcache, pilot_grant);
     fprintf(stderr, "[file_write_history_pilot] signed startup query %s\n",
+            rc == 0 ? "completed" : "refused or unavailable");
+  }
+#endif
+#ifdef EDR_ENABLE_REGISTRY_CONTENT_PILOT
+  const char *registry_grant = getenv(REGISTRY_CONTENT_PILOT_GRANT_ENV);
+  if (registry_grant && *registry_grant) {
+    EdrEvidenceCacheStatus status;
+    edr_local_evidence_cache_get_status(&status);
+    int rc = status.db_open ?
+        registry_content_pilot_consume(edr_agent_get_config(agent), status.path, registry_grant) : -1;
+    fprintf(stderr, "[registry-content-pilot] signed startup query %s\n",
             rc == 0 ? "completed" : "refused or unavailable");
   }
 #endif

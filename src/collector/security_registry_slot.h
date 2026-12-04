@@ -113,6 +113,16 @@ static inline EdrSecurity4657SlotResult edr_security_build_registry_4657(
     return EDR_SECURITY_4657_PAYLOAD_MISSING;
   }
   transition->record_id = edr_security_4657_record_id(xml);
+#ifdef EDR_ENABLE_REGISTRY_CONTENT_PILOT
+  if (edr_registry_content_key_equal(getenv(EDR_REGISTRY_CONTENT_KEY_ENV), key) &&
+      !slot->registry_key_incomplete && !slot->registry_value_name_incomplete) {
+    /* Keep legacy XML handling and mark exact, unique, lossless identity
+     * separately for the signed content reader. */
+    transition->content_identity_observed =
+        !edr_security_4657_text_incomplete(xml, "ObjectName", key_raw, sizeof(key_raw), 1, 1) &&
+        !edr_security_4657_text_incomplete(xml, "ObjectValueName", value_name, sizeof(value_name), 1, 1);
+  }
+#endif
   if (slot->registry_name_observation == EDR_REG_NAME_DEFAULT) {
     char empty[1];
     transition->default_name_observed = edr_security_xml_read_data(

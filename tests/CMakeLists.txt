@@ -1850,6 +1850,9 @@ if(WIN32)
 endif()
 
 if(WIN32)
+  if(SQLite3_FOUND AND EDR_ENABLE_REGISTRY_CONTENT_PILOT)
+    target_link_libraries(test_local_evidence_cache_candidate PRIVATE crypt32)
+  endif()
   # Same cache/admission/encoder owners as the cache contracts; only the TDH
   # property lookup is replaced in the native UTF-16 producer fixture.
   get_target_property(registry_observation_sources test_local_evidence_cache_candidate SOURCES)
@@ -1914,6 +1917,9 @@ if(SQLite3_FOUND)
   # Append SQLite's shared include prefix after the verified static matcher;
   # its dynamic pcre2.h hardcodes static mode off despite PCRE2_STATIC.
   target_link_libraries(test_command_fact_transport PRIVATE edr_ave_test_common)
+  if(WIN32 AND EDR_ENABLE_REGISTRY_CONTENT_PILOT)
+    target_link_libraries(test_command_fact_transport PRIVATE crypt32)
+  endif()
   edr_apply_test_warnings(test_command_fact_transport)
   add_test(NAME command_fact_transport COMMAND test_command_fact_transport)
   if(EDR_PCRE2_AVAILABLE)
@@ -2412,6 +2418,12 @@ if(SQLite3_FOUND AND OpenSSL_FOUND)
     "import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run([sys.argv[1], '--registry-transition', 'extended'],cwd=d.name,check=True)"
     $<TARGET_FILE:test_alert_window_signed_replay>)
   set_tests_properties(alert_window_signed_registry_transition PROPERTIES TIMEOUT 30)
+  if(EDR_ENABLE_REGISTRY_CONTENT_PILOT)
+    add_test(NAME registry_content_pilot_signed COMMAND ${Python3_EXECUTABLE} -c
+      "import os,subprocess,sys,tempfile,time; env=dict(os.environ,EDR_TEST_TRANSITION_STAMP=str(time.time_ns()-1000000000)); temp=tempfile.TemporaryDirectory(); runs=[subprocess.check_output([sys.argv[1],'--registry-content-pilot',arm],cwd=tempfile.mkdtemp(dir=temp.name),env=env,text=True) for arm in ('disabled','enabled')]; print(''.join(runs),end=''); receipts=lambda run:[line for line in run.splitlines() if line.startswith('legacy_receipt=')]; assert len(receipts(runs[0]))==2 and receipts(runs[0])==receipts(runs[1])"
+      $<TARGET_FILE:test_alert_window_signed_replay>)
+    set_tests_properties(registry_content_pilot_signed PROPERTIES TIMEOUT 30)
+  endif()
   add_test(NAME alert_window_signed_file_write COMMAND ${Python3_EXECUTABLE} -c
     "import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run([sys.argv[1]],cwd=d.name,check=True)"
     $<TARGET_FILE:test_alert_window_signed_replay>)

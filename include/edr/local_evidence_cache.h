@@ -417,6 +417,14 @@ typedef struct {
 int edr_local_evidence_cache_query_alert_window_json(
     const EdrAlertWindowQuery *query, char *out, size_t cap);
 
+#if defined(EDR_ENABLE_REGISTRY_CONTENT_PILOT)
+/* Private receipt only. Caller authenticates the exact object and alert scope
+ * in the separate local signed grant. */
+int edr_local_evidence_cache_query_registry_content_json(const EdrAlertWindowQuery *query,
+    const char *registry_key, char *out, size_t cap);
+void edr_local_evidence_cache_poll_registry_content_pilot(void);
+#endif
+
 #if defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
 typedef struct {
   char tenant_id[64];
