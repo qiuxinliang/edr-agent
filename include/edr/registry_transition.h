@@ -45,6 +45,7 @@ typedef struct {
   uint8_t comparison;
   uint8_t default_name_observed;
   uint8_t content_identity_observed;  /* pilot only; never serialized in metadata */
+  uint32_t content_actor_pid;  /* One unique, lossless native ProcessId and ProcessName. */
 } EdrRegistryTransition;
 
 static inline int edr_registry_text_complete(uint8_t status) {

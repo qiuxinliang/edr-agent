@@ -2441,6 +2441,10 @@ if(SQLite3_FOUND AND OpenSSL_FOUND)
       "import os,subprocess,sys,tempfile,time; env=dict(os.environ,EDR_TEST_TRANSITION_STAMP=str(time.time_ns()-1000000000)); temp=tempfile.TemporaryDirectory(); runs=[subprocess.check_output([sys.argv[1],'--registry-content-pilot',arm],cwd=tempfile.mkdtemp(dir=temp.name),env=env,text=True) for arm in ('disabled','enabled')]; print(''.join(runs),end=''); receipts=lambda run:[line for line in run.splitlines() if line.startswith(('legacy_receipt=','audit_observation_receipt='))]; assert len(receipts(runs[0]))==3 and receipts(runs[0])==receipts(runs[1])"
       $<TARGET_FILE:test_alert_window_signed_replay>)
     set_tests_properties(registry_content_pilot_signed PROPERTIES TIMEOUT 30)
+    add_test(NAME registry_content_pilot_actor_replay COMMAND ${Python3_EXECUTABLE} -c
+      "import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run([sys.argv[1],'--registry-content-pilot-actor'],cwd=d.name,check=True)"
+      $<TARGET_FILE:test_alert_window_signed_replay>)
+    set_tests_properties(registry_content_pilot_actor_replay PROPERTIES TIMEOUT 30)
     if(NOT WIN32 AND EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
       add_test(NAME registry_content_preserves_file_pilot_reserve COMMAND ${Python3_EXECUTABLE} -c
         "import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); [subprocess.run([sys.argv[1],'--registry-content-pilot-headroom',arm],cwd=tempfile.mkdtemp(dir=d.name),check=True) for arm in ('file-only','dual')]"

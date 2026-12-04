@@ -123,9 +123,11 @@ int edr_pt_cache_snapshot(uint32_t pid, ProcessTreeEntry *out);
  */
 int edr_pt_cache_snapshot_at(uint32_t pid, uint64_t event_time_ns, ProcessTreeEntry *out);
 
-/* Select parent text only when an exact generation was observed alive at or
- * after the child's birth, or its exact exit proves that it still existed.
- * Inferred PID intervals and contradictory tuples are never proof. */
+/* Select a unique exact generation with independent liveness or an exact
+ * exit covering at_ns. Inferred PID intervals are insufficient. */
+int edr_pt_cache_snapshot_verified_at(uint32_t pid, uint64_t at_ns, ProcessTreeEntry *out);
+
+/* Parent selector uses the same proof at the child's birth. */
 int edr_pt_cache_snapshot_parent_at(uint32_t pid, uint64_t child_birth_ns,
                                     ProcessTreeEntry *out);
 

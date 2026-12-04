@@ -359,6 +359,28 @@ int edr_process_generation_validate_live(void *native_process_handle,
   return 1;
 }
 
+int edr_process_generation_prove_event_on_handle(void *native_process_handle,
+    uint64_t expected_creation_filetime_100ns, uint64_t event_unix_ns) {
+  HANDLE handle = (HANDLE)native_process_handle;
+  if (!handle ||
+      !edr_process_generation_contains_event(expected_creation_filetime_100ns, event_unix_ns)) return 0;
+
+  FILETIME before_wait, created, exited, kernel, user;
+  GetSystemTimePreciseAsFileTime(&before_wait);
+  const DWORD state = WaitForSingleObject(handle, 0u);
+  if ((state != WAIT_TIMEOUT && state != WAIT_OBJECT_0) ||
+      !GetProcessTimes(handle, &created, &exited, &kernel, &user)) return 0;
+
+  const uint64_t birth = ((uint64_t)created.dwHighDateTime << 32u) | created.dwLowDateTime;
+  /* GetProcessTimes defines the exit timestamp for a signaled process only.
+   * A timeout instead proves the earlier clock sample was within its life. */
+  const FILETIME upper = state == WAIT_OBJECT_0 ? exited : before_wait;
+  const uint64_t end = ((uint64_t)upper.dwHighDateTime << 32u) | upper.dwLowDateTime;
+  const uint64_t epoch = UINT64_C(116444736000000000);
+  return birth == expected_creation_filetime_100ns && end > birth && end - epoch <= UINT64_MAX / 100u &&
+      event_unix_ns > (birth - epoch) * 100u && event_unix_ns < (end - epoch) * 100u;
+}
+
 #else
 
 int edr_process_parent_pid_query_live(void *native_process_handle,

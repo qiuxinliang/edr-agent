@@ -395,6 +395,10 @@ int main(int argc, char **argv) {
   }
 #endif
 #ifdef EDR_ENABLE_REGISTRY_CONTENT_PILOT
+  if (argc == 2 && !strcmp(argv[1], "--registry-content-pilot-actor")) {
+    registry_content_pilot_actor_replay();
+    return 0;
+  }
   if (argc == 3 && !strcmp(argv[1], "--registry-content-pilot")) {
     registry_content_pilot_replay(argv[2]);
     return 0;

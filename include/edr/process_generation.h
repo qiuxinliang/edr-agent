@@ -50,6 +50,14 @@ int edr_process_generation_validate_live(void *native_process_handle,
                                          uint64_t *out_creation_filetime_100ns,
                                          char *reason, size_t reason_cap);
 
+#ifdef _WIN32
+/* Verify the event falls strictly inside the lifetime of an existing
+ * query+synchronize handle. The caller checks the tuple and source image on
+ * that same handle. */
+int edr_process_generation_prove_event_on_handle(void *native_process_handle,
+    uint64_t expected_creation_filetime_100ns, uint64_t event_unix_ns);
+#endif
+
 /* Read the command line from the already-open process object.  Callers that
  * use this as detection evidence must validate the generation on this same
  * handle before accepting the returned text. */

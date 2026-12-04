@@ -2,6 +2,9 @@
 #define EDR_SECURITY_REGISTRY_SLOT_H
 
 #include <stdlib.h>
+#ifdef EDR_ENABLE_REGISTRY_CONTENT_PILOT
+#include <errno.h>
+#endif
 #ifndef _WIN32
 #include <strings.h>
 #endif
@@ -41,6 +44,19 @@ static inline void edr_registry_normalize_security_path(char *out, size_t out_ca
     snprintf(out, out_cap, "%s", path);
   }
 }
+
+#ifdef EDR_ENABLE_REGISTRY_CONTENT_PILOT
+static inline uint32_t edr_security_4657_content_actor(const char *xml,
+    char *pid, size_t pid_size, char *image, size_t image_size) {
+  if (edr_security_4657_text_incomplete(xml, "ProcessId", pid, pid_size, 1, 1) ||
+      edr_security_4657_text_incomplete(xml, "ProcessName", image, image_size, 1, 1) ||
+      !image[0] || pid[0] < '0' || pid[0] > '9') return 0;
+  char *end = NULL;
+  errno = 0;
+  const unsigned long value = strtoul(pid, &end, 0);
+  return !errno && end && !*end && value && value <= UINT32_MAX ? (uint32_t)value : 0u;
+}
+#endif
 
 /* Build the production ETW1 envelope before collector policy admission. */
 static inline EdrSecurity4657SlotResult edr_security_build_registry_4657(
@@ -121,6 +137,11 @@ static inline EdrSecurity4657SlotResult edr_security_build_registry_4657(
     transition->content_identity_observed =
         !edr_security_4657_text_incomplete(xml, "ObjectName", key_raw, sizeof(key_raw), 1, 1) &&
         !edr_security_4657_text_incomplete(xml, "ObjectValueName", value_name, sizeof(value_name), 1, 1);
+    /* The legacy subject strings are interpolated without line sanitizing.
+     * A private actor proof cannot allow one of them to replace img or pid. */
+    if (transition->content_identity_observed && !strpbrk(user, "\r\n") && !strpbrk(domain, "\r\n"))
+      transition->content_actor_pid = edr_security_4657_content_actor(
+          xml, pid, sizeof(pid), img, sizeof(img));
   }
 #endif
   if (slot->registry_name_observation == EDR_REG_NAME_DEFAULT) {

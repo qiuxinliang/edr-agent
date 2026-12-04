@@ -40,6 +40,7 @@
 #include <windows.h>
 #ifdef EDR_ENABLE_REGISTRY_CONTENT_PILOT
 #include <wincrypt.h>
+#include "edr/windows_file_identity.h"
 #endif
 #else
 #include <pthread.h>
@@ -9736,10 +9737,16 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
   if (!r) {
     return;
   }
+#if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_REGISTRY_CONTENT_PILOT)
+  /* A selected audit event may need a read-only native actor query. Do it
+   * before taking the main evidence mutex, without changing the record. */
+  const EvidenceProcessGeneration registry_actor = registry_content_eligible(r) ?
+      registry_content_prepare_actor(r) : (EvidenceProcessGeneration){0};
+#endif
   evidence_cache_lock();
   int64_t ts = record_time_ns(r);
 #if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_REGISTRY_CONTENT_PILOT)
-  registry_content_capture(r);
+  if (generation_bound(&registry_actor)) registry_content_capture(r, &registry_actor);
 #endif
   int store_candidate = evidence_should_store_record(r);
   int low_value_file_noise = evidence_is_low_value_file_noise(r);

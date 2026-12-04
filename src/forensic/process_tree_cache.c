@@ -689,13 +689,13 @@ int edr_pt_cache_snapshot_at(uint32_t pid, uint64_t event_time_ns, ProcessTreeEn
   return rc;
 }
 
-int edr_pt_cache_snapshot_parent_at(uint32_t pid, uint64_t child_birth_ns,
+int edr_pt_cache_snapshot_verified_at(uint32_t pid, uint64_t at_ns,
                                     ProcessTreeEntry *out) {
   const PTStoredEntry *selected = NULL;
   int had_pid = 0;
   if (!out) return -1;
   memset(out, 0, sizeof(*out));
-  if (!pid || !child_birth_ns) return -1;
+  if (!pid || !at_ns) return -1;
   pt_lock();
   for (size_t i = 0u; i < PT_HT_CAPACITY && g_pt_initialized; ++i) {
     const PTStoredEntry *entry = &g_pt_table[i].entry;
@@ -703,12 +703,12 @@ int edr_pt_cache_snapshot_parent_at(uint32_t pid, uint64_t child_birth_ns,
     had_pid = 1;
     if (!entry->process_start_key || !entry->creation_filetime_100ns ||
         entry->generation_conflict ||
-        !pt_entry_matches_event_time(entry, child_birth_ns, 0u) ||
-        (entry->verified_alive_until_ns < child_birth_ns &&
-         !(entry->exit_time_observed && entry->exit_time_ns >= child_birth_ns)))
+        !pt_entry_matches_event_time(entry, at_ns, 0u) ||
+        (entry->verified_alive_until_ns < at_ns &&
+         !(entry->exit_time_observed && entry->exit_time_ns >= at_ns)))
       continue;
     if (selected) {
-      /* Two claimed lifetimes cannot both own the same parent PID at birth. */
+      /* Two claimed lifetimes cannot both own the same PID at the event time. */
       selected = NULL;
       had_pid = 1;
       break;
@@ -729,6 +729,11 @@ int edr_pt_cache_snapshot_parent_at(uint32_t pid, uint64_t child_birth_ns,
   }
   pt_unlock();
   return rc;
+}
+
+int edr_pt_cache_snapshot_parent_at(uint32_t pid, uint64_t child_birth_ns,
+                                    ProcessTreeEntry *out) {
+  return edr_pt_cache_snapshot_verified_at(pid, child_birth_ns, out);
 }
 
 int edr_pt_cache_mark_alive_generation(uint32_t pid, uint64_t process_start_key,

@@ -226,8 +226,26 @@ int main(int argc, char **argv) {
   ok = ok && !edr_process_terminate_checked(child.dwProcessId, identity + 1u, 5000, reason, sizeof(reason)) &&
       strcmp(reason, "process_generation_mismatch") == 0 && WaitForSingleObject(child.hProcess, 0) == WAIT_TIMEOUT;
   ok = ok && !edr_process_terminate_checked(GetCurrentProcessId(), identity, 5000, reason, sizeof(reason));
+  const uint64_t filetime_epoch = UINT64_C(116444736000000000);
+  const uint64_t child_birth_ns = (identity - filetime_epoch) * 100u;
+  const uint64_t child_event_ns = child_birth_ns + 100u;
+  ok = ok && WaitForSingleObject(child.hProcess, 0) == WAIT_TIMEOUT &&
+      edr_process_generation_prove_event_on_handle(child.hProcess, identity, child_event_ns) &&
+      !edr_process_generation_prove_event_on_handle(child.hProcess, identity, child_birth_ns) &&
+      !edr_process_generation_prove_event_on_handle(child.hProcess, identity + 1u, child_event_ns);
   ok = ok && startup_token_contract(child.hProcess, child.dwProcessId, identity) &&
       WaitForSingleObject(child.hProcess, 0) == WAIT_OBJECT_0;
+  if (ok) {
+    ok = GetProcessTimes(child.hProcess, &created, &exited, &kernel, &user) &&
+        edr_process_generation_prove_event_on_handle(child.hProcess, identity, child_event_ns);
+    if (ok) {
+      const uint64_t exit_ft = ((uint64_t)exited.dwHighDateTime << 32u) | exited.dwLowDateTime;
+      const uint64_t exit_ns = (exit_ft - filetime_epoch) * 100u;
+      ok = exit_ns > child_event_ns &&
+          !edr_process_generation_prove_event_on_handle(child.hProcess, identity, exit_ns) &&
+          !edr_process_generation_prove_event_on_handle(child.hProcess, identity, exit_ns + 100u);
+    }
+  }
   ok = ok && edr_process_terminate_checked(child.dwProcessId, identity, 5000, reason, sizeof(reason)) &&
       strcmp(reason, "process_already_gone") == 0;
   if (!ok) {

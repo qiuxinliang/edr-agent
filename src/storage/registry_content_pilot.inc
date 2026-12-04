@@ -72,32 +72,101 @@ static uint16_t registry_content_length(const EdrRegistryTransitionSide *side, c
   return side->captured_text_bytes;
 }
 
-static void registry_content_capture(const EdrBehaviorRecord *r) {
-  if (!s_registry_content.key[0] || !registry_transition_observed(r) ||
-      !r->registry_transition.content_identity_observed || !r->registry_transition.record_id ||
-      !edr_registry_content_key_equal(s_registry_content.key, r->reg_key_path) ||
-      !r->tenant_id[0] || !r->endpoint_id[0] || !r->pid || !r->process_start_key ||
-      !r->process_creation_filetime_100ns || r->collector_evidence_gate[0] ||
+/* A metadata-only scope may infer an interval from process start and PID.
+ * Private text additionally requires the source actor's exact image and a
+ * generation proved alive at the observation (or known to exit afterward). */
+static int registry_content_actor_matches(const EdrBehaviorRecord *r, const ProcessTreeEntry *actor) {
+  const char *image = r->image_path_raw;
+  const char *legacy_image = r->image_path_canonical[0] ? r->image_path_canonical : r->exe_path;
+  uint64_t birth_ns;
+  return r->event_time_ns > 0 && r->pid && r->registry_transition.content_actor_pid == r->pid &&
+      image[0] && legacy_image[0] && manifest_utf8_valid(image) &&
+      !edr_behavior_source_field_truncated(r, "source.image_path_raw") &&
+      !edr_behavior_source_field_truncated(r, "source.image_path_canonical") &&
+      !edr_behavior_source_field_truncated(r, "source.exe_path") &&
+      actor->process_start_key && actor->start_time_ns &&
+      generation_birth_unix_ns(actor->creation_filetime_100ns, &birth_ns) &&
+      !actor->generation_conflict && birth_ns < (uint64_t)r->event_time_ns &&
+      actor->start_time_ns < (uint64_t)r->event_time_ns &&
+      (!actor->exit_time_ns || (uint64_t)r->event_time_ns < actor->exit_time_ns) &&
+      actor->exe_path[0] && !(actor->source_truncation_mask & EDR_PTC_SOURCE_TRUNC_EXE_PATH) &&
+      same_ci(image, actor->exe_path) && same_ci(legacy_image, actor->exe_path);
+}
+
+#ifdef _WIN32
+static int registry_content_live_actor(const EdrBehaviorRecord *r, const ProcessTreeEntry *actor) {
+  HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, r->pid);
+  if (!process) return 0;
+  uint64_t telemetry_birth = 0;
+  char path[EDR_BR_STR_LONG];
+  const int verified = edr_process_generation_validate_live(process, r->pid, actor->process_start_key,
+          &telemetry_birth, NULL, 0) &&
+      telemetry_birth == actor->creation_filetime_100ns &&
+      edr_process_generation_prove_event_on_handle(process, telemetry_birth, (uint64_t)r->event_time_ns) &&
+      edr_windows_process_image_path_utf8(process, path, sizeof(path)) &&
+      edr_windows_utf8_path_compare_ci(path, r->image_path_raw) == EDR_WINDOWS_UTF8_PATH_COMPARE_MATCH;
+  CloseHandle(process);
+  return verified;
+}
+#endif
+
+static int registry_content_eligible(const EdrBehaviorRecord *r) {
+  if (!registry_transition_observed(r) || !r->registry_transition.content_identity_observed ||
+      r->registry_transition.content_actor_pid != r->pid ||
+      !r->registry_transition.record_id || !r->tenant_id[0] || !r->endpoint_id[0] ||
+      !r->pid || r->collector_evidence_gate[0] || r->event_time_ns <= 0 ||
+      !edr_registry_content_key_equal(getenv(EDR_REGISTRY_CONTENT_KEY_ENV), r->reg_key_path) ||
       edr_behavior_source_field_truncated(r, "source.reg_key_path") ||
       edr_behavior_source_field_truncated(r, "source.reg_value_name") ||
       edr_behavior_source_field_truncated(r, "source.reg_op") ||
       (!r->reg_value_name[0] && !r->registry_transition.default_name_observed) ||
-      evidence_cache_pressure_active()) return;
-  uint64_t birth_ns;
-  if (r->event_time_ns <= 0 ||
-      !generation_birth_unix_ns(r->process_creation_filetime_100ns, &birth_ns) ||
-      (uint64_t)r->event_time_ns < birth_ns) return;
+      (!edr_registry_text_complete(r->registry_transition.before.status) &&
+       !edr_registry_text_complete(r->registry_transition.after.status)) ||
+      evidence_cache_pressure_active()) return 0;
   EdrWindowsEventPolicy policy;
   edr_windows_event_policy_evaluate(r, &policy);
-  if (!policy.applies || !policy.high_value) return;
+  return policy.applies && policy.high_value;
+}
+
+static EvidenceProcessGeneration registry_content_prepare_actor(const EdrBehaviorRecord *r) {
+  const EvidenceProcessGeneration unknown = {0};
+  ProcessTreeEntry actor;
+  int verified = edr_pt_cache_snapshot_verified_at(r->pid, (uint64_t)r->event_time_ns, &actor) == 0;
+  if ((!verified && edr_pt_cache_snapshot_at(r->pid, (uint64_t)r->event_time_ns, &actor) != 0) ||
+      !registry_content_actor_matches(r, &actor) ||
+      ((r->process_start_key || r->process_creation_filetime_100ns) &&
+       (r->process_start_key != actor.process_start_key ||
+        r->process_creation_filetime_100ns != actor.creation_filetime_100ns))) return unknown;
+  if (verified && !actor.exit_time_observed)
+    verified = (uint64_t)r->event_time_ns < actor.verified_alive_until_ns;
+#ifdef _WIN32
+  if (!verified) verified = registry_content_live_actor(r, &actor);
+#endif
+  /* This tuple labels only the encrypted companion. No PID history or
+   * original record fields are modified by looking up a private actor. */
+  return verified ? (EvidenceProcessGeneration){actor.process_start_key, actor.creation_filetime_100ns,
+                                               actor.start_time_ns} : unknown;
+}
+
+static void registry_content_capture(const EdrBehaviorRecord *r, const EvidenceProcessGeneration *actor) {
+  if (!s_registry_content.key[0] ||
+      !edr_registry_content_key_equal(s_registry_content.key, r->reg_key_path) ||
+      evidence_cache_pressure_active()) return;
+  /* Preserve agreement with the ordinary event-time owner and reject a
+   * conflict that became visible while the handle was being queried. */
+  ProcessTreeEntry current;
+  if (edr_pt_cache_snapshot_at(r->pid, (uint64_t)r->event_time_ns, &current) != 0 ||
+      !registry_content_actor_matches(r, &current) ||
+      current.process_start_key != actor->process_start_key ||
+      current.creation_filetime_100ns != actor->creation_filetime_100ns) return;
   const uint16_t before = registry_content_length(&r->registry_transition.before, r->reg_old_value_data);
   const uint16_t after = registry_content_length(&r->registry_transition.after, r->reg_value_data);
   if ((before == REGISTRY_CONTENT_MISSING && after == REGISTRY_CONTENT_MISSING) ||
       !registry_content_try_lock()) return;
   if (s_registry_content.count < sizeof(s_registry_content.pending) / sizeof(s_registry_content.pending[0])) {
     RegistryContentSample *sample = &s_registry_content.pending[s_registry_content.count++];
-    registry_content_identity(sample->identity, r->tenant_id, r->endpoint_id, r->pid, r->process_start_key,
-        r->process_creation_filetime_100ns, r->event_time_ns, r->registry_transition.record_id,
+    registry_content_identity(sample->identity, r->tenant_id, r->endpoint_id, r->pid, actor->process_start_key,
+        actor->creation_filetime_100ns, r->event_time_ns, r->registry_transition.record_id,
         r->reg_key_path, r->reg_value_name, r->reg_op);
     sample->timestamp_ns = r->event_time_ns;
     sample->body[0] = (uint8_t)before;
