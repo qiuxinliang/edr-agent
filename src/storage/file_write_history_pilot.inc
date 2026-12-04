@@ -1,5 +1,6 @@
-/* Included by the cache owner. This side database holds only the explicitly
- * selected lab path. It has no candidate, alert, queue or common RTQ reader. */
+/* Included by the cache owner. The isolated writer holds only the explicitly
+ * selected lab path. The signed reader can also select an existing linked
+ * source fact without authorizing its candidate or inspecting its relatives. */
 #define FILE_HISTORY_TTL_NS INT64_C(14400000000000)
 #define FILE_HISTORY_POLL_NS UINT64_C(250000000)
 #define FILE_HISTORY_PATH_CAP 1024u
@@ -11,6 +12,13 @@
 #define FILE_HISTORY_SUFFIX ".file-write-history-pilot"
 #define FILE_HISTORY_MAX_REFUSALS 64u
 #define FILE_HISTORY_WRITE_BATCH 16u
+#define FILE_HISTORY_CONTEXT_SCAN_ROWS 1024
+#define FILE_HISTORY_CONTEXT_VM_STEPS 200000u
+#define FILE_HISTORY_CONTEXT_READ_NS UINT64_C(200000000)
+#define FILE_HISTORY_CONTEXT_COLUMNS "SELECT fact_id,manifest_template_json,CASE WHEN " \
+    "typeof(manifest_template_json)='text' AND length(CAST(manifest_template_json AS BLOB))<=?5 " \
+    "THEN CASE WHEN json_valid(manifest_template_json) THEN json_extract(manifest_template_json," \
+    "'$.event_time_ns','$.event_time_ns') END END FROM context_facts "
 /* Keep page allocation near the cap for the next batch of original facts. */
 #define FILE_HISTORY_REFUSAL_FLOOR_PAGES FILE_HISTORY_WRITE_BATCH
 
@@ -556,6 +564,406 @@ static int file_history_query_error(int rc) {
                                                    EDR_PARENT_CONTEXT_ERROR_STORAGE;
 }
 
+typedef struct {
+  char id[EDR_BR_ID_LEN], path[FILE_HISTORY_PATH_CAP];
+  int64_t ns;
+  const char *quality;
+  int sidecar_prefix;
+} FileHistoryReadRow;
+
+typedef struct {
+  FileHistoryReadRow *rows;
+  size_t count, capacity;
+  int partial;
+} FileHistoryReadRows;
+
+static int file_history_read_add(FileHistoryReadRows *result, const char *id,
+                                 int64_t ns, const char *path, const char *quality) {
+  if (result->count == result->capacity) {
+    size_t cap = result->capacity ? 2 * result->capacity : FILE_HISTORY_MAX_ROWS;
+    FileHistoryReadRow *rows = realloc(result->rows, cap * sizeof(*rows));
+    if (!rows) return 0;
+    result->rows = rows;
+    result->capacity = cap;
+  }
+  FileHistoryReadRow *row = &result->rows[result->count++];
+  copy_s(row->id, sizeof(row->id), id);
+  copy_s(row->path, sizeof(row->path), path);
+  row->ns = ns;
+  row->quality = quality;
+  row->sidecar_prefix = 0;
+  return 1;
+}
+
+static int file_history_source_order(const void *a, const void *b) {
+  const FileHistoryReadRow *left = a, *right = b;
+  return strcmp(left->id, right->id);
+}
+
+static int file_history_time_order(const void *a, const void *b) {
+  const FileHistoryReadRow *left = a, *right = b;
+  if (left->ns != right->ns) return left->ns < right->ns ? -1 : 1;
+  return file_history_source_order(a, b);
+}
+
+static void file_history_reconcile(FileHistoryReadRows *result, size_t sidecar_count, int sidecar_only) {
+  if (result->count < 2u) {
+    if (sidecar_only) result->count = sidecar_count;
+    return;
+  }
+  for (size_t i = 0u; i < sidecar_count; ++i) result->rows[i].sidecar_prefix = 1;
+  qsort(result->rows, result->count, sizeof(*result->rows), file_history_source_order);
+  size_t kept = 0u;
+  for (size_t i = 0u; i < result->count;) {
+    FileHistoryReadRow *first = &result->rows[i++];
+    int conflict = 0;
+    while (i < result->count && !strcmp(first->id, result->rows[i].id)) {
+      const FileHistoryReadRow *duplicate = &result->rows[i++];
+      if (first->ns != duplicate->ns || strcmp(first->path, duplicate->path)) conflict = 1;
+      first->sidecar_prefix |= duplicate->sidecar_prefix;
+      /* The legacy projection can make fewer claims about the same path. */
+      if (!strcmp(duplicate->quality, "truncated") ||
+          (!strcmp(first->quality, "observed") && !strcmp(duplicate->quality, "unconfirmed")))
+        first->quality = duplicate->quality;
+    }
+    if (conflict) result->partial = 1;
+    else if (!sidecar_only || first->sidecar_prefix) result->rows[kept++] = *first;
+  }
+  result->count = kept;
+  qsort(result->rows, kept, sizeof(*result->rows), file_history_time_order);
+}
+
+static int file_history_sidecar_missing(const char *path) {
+#ifdef _WIN32
+  wchar_t wide[sizeof(s_file_history.path)];
+  if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide,
+                           (int)(sizeof(wide) / sizeof(*wide)))) return 0;
+  if (GetFileAttributesW(wide) != INVALID_FILE_ATTRIBUTES) return 0;
+  DWORD error = GetLastError();
+  return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+#else
+  struct stat st;
+  return lstat(path, &st) != 0 && errno == ENOENT;
+#endif
+}
+
+typedef struct {
+  uint64_t start;
+  unsigned calls;
+} FileHistoryReadBudget;
+
+static int file_history_read_interrupted(void *opaque) {
+  FileHistoryReadBudget *budget = opaque;
+  uint64_t now = edr_monotonic_ns();
+  return ++budget->calls >= FILE_HISTORY_CONTEXT_VM_STEPS / 100u ||
+         (budget->start && now >= budget->start && now - budget->start >= FILE_HISTORY_CONTEXT_READ_NS);
+}
+
+static int file_history_read_sidecar_row(sqlite3_stmt *stmt, const EdrFileWriteHistoryQuery *q,
+    const char *lab_root, int64_t from, uint64_t birth_ns, FileHistoryReadRows *result) {
+  int64_t ns = sqlite3_column_int64(stmt, 1);
+  const char *id = file_history_sql_text(stmt, 0, EDR_BR_ID_LEN);
+  const char *path = file_history_sql_text(stmt, 2, FILE_HISTORY_PATH_CAP);
+  const char *quality = file_history_sql_text(stmt, 3, 16u);
+  if (!id || !path || !quality || !file_history_in_scope(path, lab_root) ||
+      (strcmp(quality, "observed") && strcmp(quality, "unconfirmed") && strcmp(quality, "truncated")) ||
+      sqlite3_column_type(stmt, 1) != SQLITE_INTEGER || ns < from ||
+      ns > q->until_ns || (uint64_t)ns < birth_ns) return SQLITE_CORRUPT;
+  const char *label = !strcmp(quality, "observed") ? "observed" :
+                      !strcmp(quality, "unconfirmed") ? "unconfirmed" : "truncated";
+  return file_history_read_add(result, id, ns, path, label) ? SQLITE_OK : SQLITE_NOMEM;
+}
+
+/* The selected sidecar prefix is capped by the response limit. Check each
+ * linked source against the sidecar's unique source key, including rows
+ * outside that prefix, before trusting that source in the merged response. */
+static int file_history_recheck_sidecar(const char *path, const EdrFileWriteHistoryQuery *q,
+    const char *lab_root, int64_t from, uint64_t birth_ns, FileHistoryReadRows *result,
+    size_t first_linked, FileHistoryReadBudget *budget) {
+  sqlite3 *db = NULL;
+  sqlite3_stmt *stmt = NULL;
+  int rc = sqlite3_open_v2(path, &db, file_history_open_flags(SQLITE_OPEN_READONLY), NULL);
+  if (rc != SQLITE_OK) goto done;
+  sqlite3_progress_handler(db, 100, file_history_read_interrupted, budget);
+  rc = sqlite3_exec(db, "BEGIN", NULL, NULL, NULL);
+  if (rc != SQLITE_OK) goto done;
+  sqlite3_int64 app_id;
+  rc = file_history_sql_int(db, "PRAGMA application_id", &app_id);
+  if (rc != SQLITE_OK) goto done;
+  if (app_id != FILE_HISTORY_APP_ID) { rc = SQLITE_CORRUPT; goto done; }
+  rc = sqlite3_prepare_v2(db, "SELECT source_event_id,event_time_ns,file_path,file_path_quality "
+      "FROM file_write_history WHERE tenant_id=?1 AND endpoint_id=?2 AND pid=?3 "
+      "AND process_start_key=?4 AND process_birth=?5 AND event_time_ns>=?6 AND event_time_ns<=?7 "
+      "AND source_event_id=?8", -1, &stmt, NULL);
+  if (rc != SQLITE_OK) goto done;
+  if (!file_history_bind_scope(stmt, q->tenant_id, q->endpoint_id, q->pid, q->process_start_key,
+          q->process_creation_filetime_100ns) ||
+      sqlite3_bind_int64(stmt, 6, from) != SQLITE_OK || sqlite3_bind_int64(stmt, 7, q->until_ns) != SQLITE_OK) {
+    rc = SQLITE_ERROR;
+    goto done;
+  }
+  size_t end = result->count;
+  for (size_t i = first_linked; i < end; ++i) {
+    sqlite3_reset(stmt);
+    rc = sqlite3_bind_text(stmt, 8, result->rows[i].id, -1, SQLITE_TRANSIENT);
+    if (rc != SQLITE_OK) goto done;
+    rc = sqlite3_step(stmt);
+    if (rc == SQLITE_DONE) continue;
+    if (rc != SQLITE_ROW) goto done;
+    rc = file_history_read_sidecar_row(stmt, q, lab_root, from, birth_ns, result);
+    if (rc != SQLITE_OK) goto done;
+  }
+  rc = SQLITE_OK;
+done:
+  sqlite3_finalize(stmt);
+  sqlite3_close(db);
+  return rc;
+}
+
+/* Scope the source before following any edge. A retained owner supplies
+ * evidence of a committed fact, never a PID, generation or path selector. */
+static int file_history_read_context_row(sqlite3_stmt *facts, sqlite3_stmt *link,
+    EdrBehaviorRecord *source, const EdrFileWriteHistoryQuery *q, const char *lab_root,
+    const char *start_key, const char *creation, int64_t from, uint64_t birth_ns,
+    FileHistoryReadRows *result) {
+  const char *fid = file_history_sql_text(facts, 0, 65u);
+  const char *raw = file_history_sql_text(facts, 1, EDR_EVIDENCE_MANIFEST_MAX_BYTES + 1u);
+  int64_t ns;
+  if (!fid || !raw || !authorized_context_timestamp(facts, 2, &ns) ||
+      ns < from || ns > q->until_ns || (uint64_t)ns < birth_ns) return SQLITE_OK;
+  cJSON *event = edr_egress_parse_purpose_object(raw, strlen(raw));
+  const char *schema = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(event, "schema"));
+  const char *key = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(event, "process_start_key"));
+  const char *birth = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(event, "process_creation_filetime_100ns"));
+  const char *generation = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(event, "process_generation_source"));
+  const char *id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(event, "source_event_id"));
+  const char *path = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(event, "path"));
+  const char *quality = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(event, "source_completeness"));
+  const char *omitted = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(event, "source_truncated_fields"));
+  int rc = SQLITE_OK;
+  if (!schema || strcmp(schema, "p0_post_context_event.v1") ||
+      !cJSON_IsNull(cJSON_GetObjectItemCaseSensitive(event, "candidate_id")) ||
+      cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(event, "type")) != EDR_EVENT_FILE_WRITE ||
+      cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(event, "pid")) != q->pid ||
+      !key || strcmp(key, start_key) || !birth || strcmp(birth, creation) ||
+      /* These three labels come from successful file actor binding. Older
+       * unlabelled/source-record tuples do not prove that check occurred. */
+      !generation || (strcmp(generation, "etw_start_key_live_telemetry") &&
+                      strcmp(generation, "file_activity_pid_event_time_live_telemetry") &&
+                      strcmp(generation, "file_activity_process_tree_cache_generation")) ||
+      !file_history_text(id, sizeof(source->event_id)) || !file_history_text(path, EDR_BR_STR_LONG) ||
+      !file_history_in_scope(path, lab_root) || !quality || !omitted ||
+      !strcmp(quality, "NOT_EVALUABLE") || strlen(omitted) >= sizeof(source->source_truncated_fields))
+    goto done;
+
+  char origin[65], expected[65], candidate[160];
+  copy_s(source->event_id, sizeof(source->event_id), id);
+  artifact_source_identity_for(source, origin, sizeof(origin));
+  if (context_fact_id_for_identity(q->endpoint_id, q->tenant_id, origin, raw, expected) ||
+      strcmp(fid, expected)) goto done;
+  candidate_id_for(source, candidate, sizeof(candidate));
+  sqlite3_reset(link);
+  if (sqlite3_bind_text(link, 1, fid, -1, SQLITE_TRANSIENT) != SQLITE_OK ||
+      sqlite3_bind_text(link, 2, origin, -1, SQLITE_TRANSIENT) != SQLITE_OK ||
+      sqlite3_bind_text(link, 3, candidate, -1, SQLITE_TRANSIENT) != SQLITE_OK ||
+      sqlite3_bind_int64(link, 9, ns) != SQLITE_OK) {
+    rc = SQLITE_ERROR;
+    goto done;
+  }
+  rc = sqlite3_step(link);
+  sqlite3_reset(link);
+  if (rc == SQLITE_DONE) {
+    rc = SQLITE_OK;
+    goto done;
+  }
+  if (rc != SQLITE_ROW) goto done;
+  copy_s(source->source_truncated_fields, sizeof(source->source_truncated_fields), omitted);
+  int cut = edr_behavior_source_field_truncated(source, "source.file_path") ||
+            edr_behavior_source_field_truncated(source, "file_path");
+  char bounded[FILE_HISTORY_PATH_CAP];
+  size_t len = strlen(path);
+  if (len >= sizeof(bounded)) {
+    len = sizeof(bounded) - 1u;
+    while (((unsigned char)path[len] & 0xc0u) == 0x80u) --len;
+    cut = 1;
+  }
+  memcpy(bounded, path, len);
+  bounded[len] = '\0';
+  /* A v1 context path has no format-level observed-target claim. */
+  const char *label = cut ? "truncated" : "unconfirmed";
+  rc = file_history_in_scope(bounded, lab_root) && !file_history_read_add(result, id, ns, bounded, label)
+      ? SQLITE_NOMEM : SQLITE_OK;
+done:
+  cJSON_Delete(event);
+  return rc;
+}
+
+/* When the physical scan ends at its row budget, an older committed edge
+ * can still contradict a selected sidecar fact. Find these existing links
+ * by owner and source, independently of how many other facts were written. */
+static int file_history_check_context_sources(sqlite3 *db, int compact, sqlite3_stmt *link,
+    EdrBehaviorRecord *source, const EdrFileWriteHistoryQuery *q, const char *lab_root,
+    const char *start_key, const char *creation, int64_t from, uint64_t birth_ns,
+    FileHistoryReadRows *result, size_t sidecar_count) {
+  static const char owners_sql[] = "SELECT candidate_id FROM p0_candidates "
+      "INDEXED BY idx_candidates_query_scope_time WHERE endpoint_id=?1 AND tenant_id=?2 "
+      "AND event_time_ns<=?3 AND (context_post_until_ns>=?4 OR context_post_until_ns IS NULL "
+      "OR context_post_until_ns=0) AND local_retention_state='retained' "
+      "ORDER BY event_time_ns DESC LIMIT ?5";
+  static const char legacy_sql[] = FILE_HISTORY_CONTEXT_COLUMNS
+      "WHERE fact_id=(SELECT fact_id FROM candidate_context_refs WHERE artifact_id=?1)";
+  static const char compact_sql[] = FILE_HISTORY_CONTEXT_COLUMNS
+      "WHERE fact_id IN (SELECT fact_id FROM candidate_context_refs WHERE artifact_id=?1 "
+      "UNION SELECT f.fact_id FROM context_candidates c JOIN compact_context_refs r ON r.candidate_key=c.id "
+      "JOIN context_fact_keys f ON f.id=r.fact_key WHERE c.candidate_id=?2 AND r.source_identity=?3 "
+      "UNION SELECT f.fact_id FROM compact_context_refs r JOIN context_fact_keys f ON f.id=r.fact_key "
+      "WHERE r.artifact_override=?1)";
+  sqlite3_stmt *owners = NULL, *facts = NULL;
+  int rc = sqlite3_prepare_v2(db, owners_sql, -1, &owners, NULL);
+  if (rc != SQLITE_OK) goto done;
+  rc = sqlite3_prepare_v2(db, compact ? compact_sql : legacy_sql, -1, &facts, NULL);
+  if (rc != SQLITE_OK) goto done;
+  if (sqlite3_bind_text(owners, 1, q->endpoint_id, -1, SQLITE_STATIC) != SQLITE_OK ||
+      sqlite3_bind_text(owners, 2, q->tenant_id, -1, SQLITE_STATIC) != SQLITE_OK ||
+      sqlite3_bind_int64(owners, 3, q->until_ns) != SQLITE_OK ||
+      sqlite3_bind_int64(owners, 4, from) != SQLITE_OK ||
+      sqlite3_bind_int(owners, 5, FILE_HISTORY_CONTEXT_SCAN_ROWS + 1) != SQLITE_OK ||
+      sqlite3_bind_int(facts, 5, EDR_EVIDENCE_MANIFEST_MAX_BYTES) != SQLITE_OK) {
+    rc = SQLITE_ERROR;
+    goto done;
+  }
+  char origins[FILE_HISTORY_MAX_ROWS][65];
+  for (size_t i = 0u; i < sidecar_count; ++i) {
+    copy_s(source->event_id, sizeof(source->event_id), result->rows[i].id);
+    artifact_source_identity_for(source, origins[i], sizeof(origins[i]));
+  }
+  int scanned = 0;
+  while ((rc = sqlite3_step(owners)) == SQLITE_ROW) {
+    if (scanned++ == FILE_HISTORY_CONTEXT_SCAN_ROWS) { rc = SQLITE_INTERRUPT; goto done; }
+    const char *owner = file_history_sql_text(owners, 0, 160u);
+    if (!owner) { rc = SQLITE_CORRUPT; goto done; }
+    for (size_t i = 0u; i < sidecar_count; ++i) {
+      char artifact[256];
+      snprintf(artifact, sizeof(artifact), "%s:post_context:%s", owner, origins[i]);
+      sqlite3_reset(facts);
+      rc = sqlite3_bind_text(facts, 1, artifact, -1, SQLITE_TRANSIENT);
+      if (rc != SQLITE_OK) goto done;
+      if (compact) {
+        unsigned char digest[EDR_SHA256_DIGEST_LEN];
+        for (size_t byte = 0u; byte < sizeof(digest); ++byte) {
+          unsigned char hi = (unsigned char)origins[i][byte * 2u];
+          unsigned char lo = (unsigned char)origins[i][byte * 2u + 1u];
+          digest[byte] = (unsigned char)(((hi <= '9' ? hi - '0' : hi - 'a' + 10) << 4) |
+                                         (lo <= '9' ? lo - '0' : lo - 'a' + 10));
+        }
+        if (sqlite3_bind_text(facts, 2, owner, -1, SQLITE_TRANSIENT) != SQLITE_OK ||
+            sqlite3_bind_blob(facts, 3, digest, sizeof(digest), SQLITE_TRANSIENT) != SQLITE_OK) {
+          rc = SQLITE_ERROR;
+          goto done;
+        }
+      }
+      while ((rc = sqlite3_step(facts)) == SQLITE_ROW) {
+        rc = file_history_read_context_row(facts, link, source, q, lab_root, start_key, creation,
+                                           from, birth_ns, result);
+        if (rc != SQLITE_OK) goto done;
+      }
+      if (rc != SQLITE_DONE) goto done;
+    }
+  }
+  if (rc == SQLITE_DONE) rc = SQLITE_OK;
+done:
+  sqlite3_finalize(owners);
+  sqlite3_finalize(facts);
+  return rc;
+}
+
+static int file_history_read_context(const char *primary, const EdrFileWriteHistoryQuery *q,
+    const char *lab_root, int64_t from, uint64_t birth_ns, FileHistoryReadRows *result,
+    FileHistoryReadBudget *budget, size_t sidecar_count) {
+  if (from > q->until_ns) return SQLITE_OK;
+  static const char prefix[] = FILE_HISTORY_CONTEXT_COLUMNS "INDEXED BY idx_context_facts_ep_time "
+      "WHERE endpoint_id=?1 AND tenant_id=?2 AND updated_ns";
+  static const char *const order[] = {">=?3 ORDER BY updated_ns LIMIT ?4",
+                                      "<?3 ORDER BY updated_ns DESC LIMIT ?4"};
+  static const char link_sql[] = "SELECT 1 FROM context_reference_projection r JOIN p0_candidates p "
+      "ON p.candidate_id=r.candidate_id WHERE r.fact_id=?1 AND r.upload_status='local_manifest' "
+      "AND p.endpoint_id=?4 AND p.tenant_id=?5 AND p.local_retention_state='retained' "
+      "AND r.artifact_id=r.candidate_id||':post_context:'||?2 "
+      "AND CASE WHEN json_valid(r.candidate_id_json) THEN json_extract(r.candidate_id_json,'$')=r.candidate_id END "
+      "AND NOT EXISTS(SELECT 1 FROM p0_candidates a WHERE a.candidate_id=?3 "
+      "AND a.endpoint_id=?4 AND a.tenant_id=?5 AND a.pid=?6 AND a.process_start_key=?7 "
+      "AND a.process_creation_filetime_100ns=?8 AND a.event_time_ns=?9) LIMIT 1";
+  sqlite3 *db = NULL;
+  sqlite3_stmt *facts = NULL, *link = NULL;
+  EdrBehaviorRecord *source = NULL;
+  int rc = sqlite3_open_v2(primary, &db, file_history_open_flags(SQLITE_OPEN_READONLY), NULL);
+  if (rc != SQLITE_OK) goto done;
+  sqlite3_limit(db, SQLITE_LIMIT_LENGTH, EDR_EVIDENCE_MANIFEST_MAX_BYTES + 4096u);
+  sqlite3_progress_handler(db, 100, file_history_read_interrupted, budget);
+  rc = sqlite3_exec(db, "BEGIN", NULL, NULL, NULL);
+  if (rc != SQLITE_OK) goto done;
+  EdrContextStore shape;
+  if (edr_context_store_check_format(&shape, db) != 0) { rc = SQLITE_CORRUPT; goto done; }
+  rc = sqlite3_prepare_v2(db, link_sql, -1, &link, NULL);
+  if (rc != SQLITE_OK) goto done;
+  source = calloc(1u, sizeof(*source));
+  if (!source) { rc = SQLITE_NOMEM; goto done; }
+  copy_s(source->endpoint_id, sizeof(source->endpoint_id), q->endpoint_id);
+  copy_s(source->tenant_id, sizeof(source->tenant_id), q->tenant_id);
+  char start_key[21], creation[21];
+  snprintf(start_key, sizeof(start_key), "%llu", (unsigned long long)q->process_start_key);
+  snprintf(creation, sizeof(creation), "%llu", (unsigned long long)q->process_creation_filetime_100ns);
+  if (sqlite3_bind_text(link, 4, q->endpoint_id, -1, SQLITE_STATIC) != SQLITE_OK ||
+      sqlite3_bind_text(link, 5, q->tenant_id, -1, SQLITE_STATIC) != SQLITE_OK ||
+      sqlite3_bind_int64(link, 6, q->pid) != SQLITE_OK ||
+      sqlite3_bind_text(link, 7, start_key, -1, SQLITE_STATIC) != SQLITE_OK ||
+      sqlite3_bind_text(link, 8, creation, -1, SQLITE_STATIC) != SQLITE_OK) {
+    rc = SQLITE_ERROR;
+    goto done;
+  }
+  /* updated_ns is the write clock. Seek near the original source interval
+   * first, but look past its end for late writes and behind it for clock
+   * skew. Only the original event timestamp authorizes a returned row. */
+  int scan_limited = 0;
+  for (size_t pass = 0u; pass < sizeof(order) / sizeof(*order); ++pass) {
+    char sql[sizeof(prefix) + 48u];
+    snprintf(sql, sizeof(sql), "%s%s", prefix, order[pass]);
+    rc = sqlite3_prepare_v2(db, sql, -1, &facts, NULL);
+    if (rc != SQLITE_OK) goto done;
+    if (sqlite3_bind_text(facts, 1, q->endpoint_id, -1, SQLITE_STATIC) != SQLITE_OK ||
+        sqlite3_bind_text(facts, 2, q->tenant_id, -1, SQLITE_STATIC) != SQLITE_OK ||
+        sqlite3_bind_int64(facts, 3, from) != SQLITE_OK ||
+        sqlite3_bind_int(facts, 4, FILE_HISTORY_CONTEXT_SCAN_ROWS + 1) != SQLITE_OK ||
+        sqlite3_bind_int(facts, 5, EDR_EVIDENCE_MANIFEST_MAX_BYTES) != SQLITE_OK) {
+      rc = SQLITE_ERROR;
+      goto done;
+    }
+    int scanned = 0;
+    while ((rc = sqlite3_step(facts)) == SQLITE_ROW) {
+      if (scanned++ == FILE_HISTORY_CONTEXT_SCAN_ROWS) {
+        result->partial = scan_limited = 1;
+        break;
+      }
+      rc = file_history_read_context_row(facts, link, source, q, lab_root, start_key, creation,
+                                         from, birth_ns, result);
+      if (rc != SQLITE_OK) goto done;
+    }
+    if (rc != SQLITE_DONE && rc != SQLITE_ROW) goto done;
+    sqlite3_finalize(facts);
+    facts = NULL;
+  }
+  rc = SQLITE_OK;
+  if (scan_limited && sidecar_count)
+    rc = file_history_check_context_sources(db, shape.format != 0, link, source, q, lab_root,
+                                            start_key, creation, from, birth_ns, result, sidecar_count);
+done:
+  free(source);
+  sqlite3_finalize(facts);
+  sqlite3_finalize(link);
+  sqlite3_close(db);
+  return rc;
+}
+
 static int file_history_query_refusals(sqlite3 *db, const EdrFileWriteHistoryQuery *q,
                                        const uint8_t *root_digest, int64_t from,
                                        unsigned counts[FILE_HISTORY_REFUSAL_KINDS]) {
@@ -608,11 +1016,13 @@ int edr_local_evidence_cache_query_file_write_history_json(
     return EDR_PARENT_CONTEXT_ERROR_INVALID;
   int64_t wall = now_unix_ns();
   if (wall / INT64_C(1000000) >= q->expires_unix_ms) return EDR_PARENT_CONTEXT_ERROR_EXPIRED;
-  char db_path[sizeof(s_file_history.path)], lab_root[sizeof(s_file_history.root)];
+  char db_path[sizeof(s_file_history.path)], primary[sizeof(s_file_history.primary_path)];
+  char lab_root[sizeof(s_file_history.root)];
   uint8_t root_digest[EDR_SHA256_DIGEST_LEN];
   if (!atomic_load(&s_file_history_enabled)) return EDR_PARENT_CONTEXT_ERROR_STORAGE;
   if (!file_history_try_lock()) return EDR_PARENT_CONTEXT_ERROR_BUSY;
   copy_s(db_path, sizeof(db_path), s_file_history.path);
+  copy_s(primary, sizeof(primary), s_file_history.primary_path);
   copy_s(lab_root, sizeof(lab_root), s_file_history.root);
   memcpy(root_digest, s_file_history.root_digest, sizeof(root_digest));
   file_history_unlock();
@@ -621,32 +1031,77 @@ int edr_local_evidence_cache_query_file_write_history_json(
   sqlite3 *db = NULL;
   sqlite3_stmt *stmt = NULL;
   cJSON *root = NULL;
-  int rc = sqlite3_open_v2(db_path, &db, file_history_open_flags(SQLITE_OPEN_READONLY), NULL);
-  sqlite3_int64 app_id = 0;
-  if (rc == SQLITE_OK) rc = sqlite3_exec(db, "BEGIN", NULL, NULL, NULL);
-  if (rc == SQLITE_OK) rc = file_history_sql_int(db, "PRAGMA application_id", &app_id);
-  int result = file_history_query_error(rc);
-  if (rc != SQLITE_OK) goto done;
-  if (app_id != FILE_HISTORY_APP_ID) {
-    result = EDR_PARENT_CONTEXT_ERROR_INTEGRITY;
-    goto done;
-  }
-  rc = sqlite3_prepare_v2(db, "SELECT source_event_id,event_time_ns,file_path,file_path_quality "
-      "FROM file_write_history INDEXED BY file_write_history_scope "
-      "WHERE tenant_id=?1 AND endpoint_id=?2 AND pid=?3 AND process_start_key=?4 "
-      "AND process_birth=?5 AND event_time_ns>=?6 AND event_time_ns<=?7 "
-      "ORDER BY event_time_ns,source_event_id LIMIT ?8", -1, &stmt, NULL);
+  FileHistoryReadRows collected = {0};
+  unsigned refusals[FILE_HISTORY_REFUSAL_KINDS] = {0};
+  int refusal_rc = SQLITE_OK;
   int64_t cutoff = wall > FILE_HISTORY_TTL_NS ? wall - FILE_HISTORY_TTL_NS : 0;
   int64_t from = q->from_ns > cutoff ? q->from_ns : cutoff;
-  if (rc != SQLITE_OK) {
+  int rc = sqlite3_open_v2(db_path, &db, file_history_open_flags(SQLITE_OPEN_READONLY), NULL);
+  sqlite3_int64 app_id = 0;
+  int result = EDR_PARENT_CONTEXT_ERROR_STORAGE;
+  int have_sidecar = rc == SQLITE_OK;
+  if (have_sidecar) {
+    rc = sqlite3_exec(db, "BEGIN", NULL, NULL, NULL);
+    if (rc == SQLITE_OK) rc = file_history_sql_int(db, "PRAGMA application_id", &app_id);
+    if (rc != SQLITE_OK) { result = file_history_query_error(rc); goto done; }
+    if (app_id != FILE_HISTORY_APP_ID) { result = EDR_PARENT_CONTEXT_ERROR_INTEGRITY; goto done; }
+    rc = sqlite3_prepare_v2(db, "SELECT source_event_id,event_time_ns,file_path,file_path_quality "
+        "FROM file_write_history INDEXED BY file_write_history_scope "
+        "WHERE tenant_id=?1 AND endpoint_id=?2 AND pid=?3 AND process_start_key=?4 "
+        "AND process_birth=?5 AND event_time_ns>=?6 AND event_time_ns<=?7 "
+        "ORDER BY event_time_ns,source_event_id LIMIT ?8", -1, &stmt, NULL);
+    if (rc != SQLITE_OK) { result = file_history_query_error(rc); goto done; }
+    if (!file_history_bind_scope(stmt, q->tenant_id, q->endpoint_id, q->pid, q->process_start_key,
+            q->process_creation_filetime_100ns) ||
+        sqlite3_bind_int64(stmt, 6, from) != SQLITE_OK ||
+        sqlite3_bind_int64(stmt, 7, q->until_ns) != SQLITE_OK ||
+        sqlite3_bind_int64(stmt, 8, q->limit + 1u) != SQLITE_OK) goto done;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+      if (collected.count == q->limit) break;
+      rc = file_history_read_sidecar_row(stmt, q, lab_root, from, birth_ns, &collected);
+      if (rc != SQLITE_OK) {
+        result = rc == SQLITE_CORRUPT ? EDR_PARENT_CONTEXT_ERROR_INTEGRITY : file_history_query_error(rc);
+        goto done;
+      }
+    }
+    if (rc == SQLITE_ROW) collected.partial = 1;
+    else if (rc != SQLITE_DONE) { result = file_history_query_error(rc); goto done; }
+    sqlite3_finalize(stmt);
+    stmt = NULL;
+    refusal_rc = file_history_query_refusals(db, q, root_digest, from, refusals);
+  } else if (rc != SQLITE_CANTOPEN || !file_history_sidecar_missing(db_path)) {
     result = file_history_query_error(rc);
     goto done;
   }
-  if (!file_history_bind_scope(stmt, q->tenant_id, q->endpoint_id, q->pid, q->process_start_key,
-          q->process_creation_filetime_100ns) ||
-      sqlite3_bind_int64(stmt, 6, from) != SQLITE_OK ||
-      sqlite3_bind_int64(stmt, 7, q->until_ns) != SQLITE_OK ||
-      sqlite3_bind_int64(stmt, 8, q->limit + 1u) != SQLITE_OK) goto done;
+  sqlite3_close(db);
+  db = NULL;
+  size_t sidecar_count = collected.count;
+  FileHistoryReadBudget budget = {edr_monotonic_ns(), 0u};
+  rc = file_history_read_context(primary, q, lab_root, from, birth_ns, &collected, &budget, sidecar_count);
+  if (rc != SQLITE_OK) {
+    if (rc != SQLITE_INTERRUPT && !have_sidecar && !collected.count) {
+      result = file_history_query_error(rc);
+      goto done;
+    }
+    collected.partial = 1;
+    /* An incomplete source check cannot establish agreement with the main
+     * store. Keep independently selected sidecar facts and explicit quality. */
+    for (size_t i = 0u; i < sidecar_count; ++i)
+      if (!strcmp(collected.rows[i].quality, "observed")) collected.rows[i].quality = "unconfirmed";
+    fprintf(stderr, "[file-write-history-pilot] linked context query incomplete: %s\n", sqlite3_errstr(rc));
+  }
+  int sidecar_only = 0;
+  if (have_sidecar && collected.count > sidecar_count) {
+    rc = file_history_recheck_sidecar(db_path, q, lab_root, from, birth_ns, &collected, sidecar_count, &budget);
+    if (rc != SQLITE_OK) {
+      /* Keep independently read sidecar rows, suppressing contradictions
+       * already seen even when later cross-store checks are interrupted. */
+      sidecar_only = 1;
+      collected.partial = 1;
+      fprintf(stderr, "[file-write-history-pilot] cross-store source check incomplete: %s\n", sqlite3_errstr(rc));
+    }
+  }
+  file_history_reconcile(&collected, sidecar_count, sidecar_only);
   root = cJSON_CreateObject();
   if (!root || !cJSON_AddStringToObject(root, "schema", "edr.file-write-history.v1")) goto done;
   cJSON *scope = cJSON_AddObjectToObject(root, "scope");
@@ -656,26 +1111,15 @@ int edr_local_evidence_cache_query_file_write_history_json(
   if (!scope || !coverage || !truncated || !rows || !cJSON_AddFalseToObject(root, "absence_is_evidence") ||
       !file_history_show_scope(scope, q)) goto done;
   char wire[FILE_HISTORY_MAX_BYTES + 6u];
-  unsigned count = 0;
-  while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-    if (count == q->limit) break;
-    int64_t event_ns = sqlite3_column_int64(stmt, 1);
-    const char *id = file_history_sql_text(stmt, 0, EDR_BR_ID_LEN);
-    const char *path = file_history_sql_text(stmt, 2, FILE_HISTORY_PATH_CAP);
-    const char *quality = file_history_sql_text(stmt, 3, 16u);
-    if (!id || !path || !quality || !file_history_in_scope(path, lab_root) ||
-        (strcmp(quality, "observed") && strcmp(quality, "unconfirmed") && strcmp(quality, "truncated")) ||
-        sqlite3_column_type(stmt, 1) != SQLITE_INTEGER || event_ns < q->from_ns ||
-        event_ns > q->until_ns || (uint64_t)event_ns < birth_ns) {
-      result = EDR_PARENT_CONTEXT_ERROR_INTEGRITY;
-      goto done;
-    }
+  size_t count = 0u;
+  for (; count < collected.count && count < q->limit; ++count) {
+    const FileHistoryReadRow *fact = &collected.rows[count];
     cJSON *row = cJSON_CreateObject();
     if (!row) goto done;
-    if (!cJSON_AddStringToObject(row, "source_event_id", id) ||
-        !file_history_add_decimal(row, "event_time_ns", (uint64_t)event_ns) ||
-        !cJSON_AddStringToObject(row, "file_path", path) ||
-        !cJSON_AddStringToObject(row, "file_path_quality", quality) || !cJSON_AddItemToArray(rows, row)) {
+    if (!cJSON_AddStringToObject(row, "source_event_id", fact->id) ||
+        !file_history_add_decimal(row, "event_time_ns", (uint64_t)fact->ns) ||
+        !cJSON_AddStringToObject(row, "file_path", fact->path) ||
+        !cJSON_AddStringToObject(row, "file_path_quality", fact->quality) || !cJSON_AddItemToArray(rows, row)) {
       cJSON_Delete(row);
       goto done;
     }
@@ -683,27 +1127,19 @@ int edr_local_evidence_cache_query_file_write_history_json(
       cJSON_DeleteItemFromArray(rows, (int)count);
       break;
     }
-    ++count;
   }
-  if (rc == SQLITE_ROW) {
+  if (count < collected.count || collected.partial) {
     cJSON_SetBoolValue(truncated, 1);
     if (!cJSON_SetValuestring(coverage, "partial")) goto done;
-  } else if (rc != SQLITE_DONE) {
-    result = file_history_query_error(rc);
-    goto done;
   }
-  sqlite3_finalize(stmt);
-  stmt = NULL;
-  unsigned refusals[FILE_HISTORY_REFUSAL_KINDS] = {0};
-  rc = file_history_query_refusals(db, q, root_digest, from, refusals);
-  if (rc != SQLITE_OK) {
-    fprintf(stderr, "[file-write-history-pilot] refusal query failed: %s\n", sqlite3_errstr(rc));
+  if (refusal_rc != SQLITE_OK) {
+    fprintf(stderr, "[file-write-history-pilot] refusal query failed: %s\n", sqlite3_errstr(refusal_rc));
   }
-  if (rc != SQLITE_OK || refusals[FILE_HISTORY_REFUSAL_BUFFER] || refusals[FILE_HISTORY_REFUSAL_PRESSURE]) {
+  if (refusal_rc != SQLITE_OK || refusals[FILE_HISTORY_REFUSAL_BUFFER] || refusals[FILE_HISTORY_REFUSAL_PRESSURE]) {
     cJSON *observed = cJSON_AddObjectToObject(root, "observed_refusals");
     int complete = 0;
     if (observed) {
-      if (rc != SQLITE_OK) {
+      if (refusal_rc != SQLITE_OK) {
         complete = cJSON_AddTrueToObject(observed, "unavailable") != NULL;
       } else {
         complete = (!refusals[FILE_HISTORY_REFUSAL_BUFFER] || cJSON_AddNumberToObject(observed,
@@ -729,6 +1165,7 @@ int edr_local_evidence_cache_query_file_write_history_json(
   memcpy(out, wire, strlen(wire) + 1u);
   result = 0;
 done:
+  free(collected.rows);
   cJSON_Delete(root);
   sqlite3_finalize(stmt);
   sqlite3_close(db);

@@ -4,6 +4,7 @@
 #include "edr/windows_event_policy.h"
 #ifdef EDR_ENABLE_FILE_WRITE_HISTORY_PILOT
 #include "../src/command/file_write_history_pilot_grant.h"
+#include <sqlite3.h>
 #endif
 #include <inttypes.h>
 #include <stdio.h>
@@ -11,6 +12,18 @@
 #include <string.h>
 
 #ifdef EDR_ENABLE_FILE_WRITE_HISTORY_PILOT
+static unsigned history_fixture_sidecar_opens;
+static sqlite3_vfs *history_fixture_base_vfs;
+
+static int history_fixture_fail_recheck(sqlite3_vfs *vfs, const char *path,
+    sqlite3_file *file, int flags, int *opened_flags) {
+  (void)vfs;
+  if ((flags & SQLITE_OPEN_MAIN_DB) && (flags & SQLITE_OPEN_READONLY) && path &&
+      strstr(path, ".file-write-history-pilot") && ++history_fixture_sidecar_opens == 2u)
+    return SQLITE_BUSY;
+  return history_fixture_base_vfs->xOpen(history_fixture_base_vfs, path, file, flags, opened_flags);
+}
+
 static int history_fixture_seed_overflow(int64_t first_ns) {
   EdrBehaviorRecord r;
   edr_behavior_record_init(&r);
@@ -38,7 +51,17 @@ static int history_fixture_seed_overflow(int64_t first_ns) {
 #endif
 
 int main(int argc, char **argv) {
-  if (argc != 4 || edr_local_evidence_cache_open_with_policy(argv[2], 64, 4, 4) != 0) return 2;
+  if (argc != 4) return 2;
+#ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
+  int archived = !strcmp(argv[1], "read-at");
+  /* An archived input may already have aged out on the test machine. The
+   * cache clock changes locally; grant signing and the replay ledger still
+   * use the real process clock. */
+  if (archived) edr_local_evidence_cache_test_set_now_unix_ns(strtoll(argv[3], NULL, 10));
+#else
+  int archived = 0;
+#endif
+  if (edr_local_evidence_cache_open_with_policy(argv[2], 64, 4, 4) != 0) return 2;
   int rc = 2;
   if (!strcmp(argv[1], "seed")) {
     edr_windows_event_policy_configure(NULL);
@@ -49,11 +72,22 @@ int main(int argc, char **argv) {
     edr_windows_event_policy_configure(NULL);
     rc = history_fixture_seed_overflow(strtoll(argv[3], NULL, 10));
   }
-  else if (!strcmp(argv[1], "read")) {
+  else if (!strcmp(argv[1], "read") || !strcmp(argv[1], "read-recheck-fault") || archived) {
+    int recheck_fault = !strcmp(argv[1], "read-recheck-fault");
+    sqlite3_vfs fault_vfs;
     EdrConfig cfg = {0};
-    strcpy(cfg.agent.tenant_id, "demand-tenant");
-    strcpy(cfg.agent.endpoint_id, "demand-endpoint");
+    strcpy(cfg.agent.tenant_id, archived ? "synthetic-tenant" : "demand-tenant");
+    strcpy(cfg.agent.endpoint_id, archived ? "synthetic-endpoint" : "demand-endpoint");
+    if (recheck_fault) {
+      history_fixture_base_vfs = sqlite3_vfs_find(NULL);
+      if (!history_fixture_base_vfs) return 2;
+      fault_vfs = *history_fixture_base_vfs;
+      fault_vfs.zName = "fixture-sidecar-recheck-fault";
+      fault_vfs.xOpen = history_fixture_fail_recheck;
+      if (sqlite3_vfs_register(&fault_vfs, 1) != SQLITE_OK) return 2;
+    }
     rc = history_pilot_consume(&cfg, argv[2], getenv("EDR_FILE_WRITE_HISTORY_PILOT_GRANT")) ? 4 : 0;
+    if (recheck_fault) sqlite3_vfs_unregister(&fault_vfs);
   }
 #endif
   edr_local_evidence_cache_close();
