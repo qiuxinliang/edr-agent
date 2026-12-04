@@ -80,7 +80,7 @@ env:
   EDR_UPGRADE_CLASS_OVERRIDE: ${{ github.event_name == 'workflow_dispatch' && inputs.upgrade_class || 'auto' }}
   P0_TEST_INPUTS_REF: ${{ inputs.p0_test_inputs_ref || vars.P0_TEST_INPUTS_REF }}
   # One release-validation candidate; do not enable this pilot in normal releases.
-  EDR_REGISTRY_CONTENT_VALIDATION: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/win-3.2.762-registry-content-validation' && inputs.version == '3.2.762' && inputs.release_mode == 'unsigned' && inputs.package_scope == 'headless' && inputs.candidate && inputs.validation_only }}
+  EDR_REGISTRY_CONTENT_VALIDATION: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/win-3.2.763-registry-acl-validation' && inputs.version == '3.2.763' && inputs.release_mode == 'unsigned' && inputs.package_scope == 'headless' && inputs.candidate && inputs.validation_only }}
 
 jobs:
   prepare-release:
@@ -93,11 +93,11 @@ jobs:
       p0_test_inputs_sha256: ${{ steps.p0-inputs.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v6
-      - name: Reject non-draft use of the 3.2.762 registry-content candidate
-        if: (github.ref == 'refs/heads/codex/win-3.2.762-registry-content-validation' || env.EDR_AGENT_RELEASE_TAG == 'win_3.2.762') && env.EDR_REGISTRY_CONTENT_VALIDATION != 'true'
+      - name: Reject non-draft use of the 3.2.763 registry-content candidate
+        if: (github.ref == 'refs/heads/codex/win-3.2.763-registry-acl-validation' || env.EDR_AGENT_RELEASE_TAG == 'win_3.2.763') && env.EDR_REGISTRY_CONTENT_VALIDATION != 'true'
         shell: bash
         run: |
-          printf '%s\n' '3.2.762 registry-content validation requires manual dispatch on its validation branch with unsigned Headless candidate and validation-only mode.' >&2
+          printf '%s\n' '3.2.763 registry-content validation requires manual dispatch on its validation branch with unsigned Headless candidate and validation-only mode.' >&2
           exit 1
       - name: Validate supported package scope before release operations
         run: python3 scripts/windows_release_checkpoint.py validate-scope
@@ -673,7 +673,7 @@ jobs:
             throw "Windows release product, installer or gate-test build failed with exit code $LASTEXITCODE"
           }
 
-      - name: Verify 3.2.762 registry content validation candidate
+      - name: Verify 3.2.763 registry content validation candidate
         if: env.EDR_REGISTRY_CONTENT_VALIDATION == 'true' && steps.resume.outputs.restored != 'true'
         shell: pwsh
         run: |
@@ -682,6 +682,9 @@ jobs:
           }
           ctest --test-dir build -C Release --output-on-failure --no-tests=error -R '^registry_content_pilot_(signed|actor_replay)$'
           if ($LASTEXITCODE -ne 0) { throw 'Native registry content pilot regression failed' }
+          $desktop = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          & $desktop -NoProfile -NonInteractive -File .\tests\test_windows_registry_value_audit.ps1 -RepositoryRoot "$PWD"
+          if ($LASTEXITCODE -ne 0) { throw 'Windows PowerShell registry audit ACL regression failed' }
 
       - name: Verify native uninstall attestation capabilities
         if: steps.resume.outputs.restored != 'true'

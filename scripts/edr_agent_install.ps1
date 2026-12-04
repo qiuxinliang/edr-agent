@@ -1195,28 +1195,45 @@ function Invoke-AgentPreflightIfNeeded {
 
 function Add-RegistrySetValueAuditRule {
   param([Parameter(Mandatory = $true)][string]$LiteralPath)
-  if (-not (Test-Path -LiteralPath $LiteralPath)) { return $false }
-
-  $security = Get-Acl -LiteralPath $LiteralPath -Audit -ErrorAction Stop
-  $worldSid = New-Object System.Security.Principal.SecurityIdentifier -ArgumentList "S-1-1-0"
-  $rules = @($security.GetAuditRules($true, $false, [System.Security.Principal.SecurityIdentifier]))
-  foreach ($existing in $rules) {
-    if ($existing.IdentityReference.Value -eq $worldSid.Value -and
-        (($existing.RegistryRights -band [Microsoft.Win32.RegistryRights]::SetValue) -ne 0) -and
-        (($existing.AuditFlags -band [System.Security.AccessControl.AuditFlags]::Success) -ne 0)) {
-      return $false
-    }
+  # PowerShell 5.1 Get-Acl -LiteralPath can reject existing registry keys;
+  # -Path can resolve a wildcard differently for Get-Acl and Set-Acl.
+  if ($LiteralPath -notmatch '^Registry::(HKEY_LOCAL_MACHINE|HKEY_USERS)\\(.+)$') {
+    throw "unsupported registry audit path: $LiteralPath"
   }
-  $rule = New-Object System.Security.AccessControl.RegistryAuditRule -ArgumentList @(
-    $worldSid,
-    [Microsoft.Win32.RegistryRights]::SetValue,
-    [System.Security.AccessControl.InheritanceFlags]::None,
-    [System.Security.AccessControl.PropagationFlags]::None,
-    [System.Security.AccessControl.AuditFlags]::Success
-  )
-  $security.AddAuditRule($rule)
-  Set-Acl -LiteralPath $LiteralPath -AclObject $security -ErrorAction Stop
-  return $true
+  $hive = if ($Matches[1] -eq 'HKEY_LOCAL_MACHINE') { [Microsoft.Win32.RegistryHive]::LocalMachine } else { [Microsoft.Win32.RegistryHive]::Users }
+  $subkey = $Matches[2]
+  $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey($hive, [Microsoft.Win32.RegistryView]::Default)
+  try {
+    $rights = [System.Security.AccessControl.RegistryRights]::ReadPermissions -bor
+      [System.Security.AccessControl.RegistryRights]::ChangePermissions
+    $key = $base.OpenSubKey($subkey, [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, $rights)
+    if ($null -eq $key) { return $false }
+    try {
+      $security = $key.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Audit)
+      $worldSid = [System.Security.Principal.SecurityIdentifier]::new('S-1-1-0')
+      foreach ($existing in $security.GetAuditRules($true, $false, [System.Security.Principal.SecurityIdentifier])) {
+        if ($existing.IdentityReference.Value -eq $worldSid.Value -and
+            (($existing.RegistryRights -band [System.Security.AccessControl.RegistryRights]::SetValue) -ne 0) -and
+            (($existing.AuditFlags -band [System.Security.AccessControl.AuditFlags]::Success) -ne 0)) {
+          return $false
+        }
+      }
+      $rule = [System.Security.AccessControl.RegistryAuditRule]::new(
+        $worldSid,
+        [System.Security.AccessControl.RegistryRights]::SetValue,
+        [System.Security.AccessControl.InheritanceFlags]::None,
+        [System.Security.AccessControl.PropagationFlags]::None,
+        [System.Security.AccessControl.AuditFlags]::Success
+      )
+      $security.AddAuditRule($rule)
+      $key.SetAccessControl($security)
+      return $true
+    } finally {
+      $key.Dispose()
+    }
+  } finally {
+    $base.Dispose()
+  }
 }
 
 function Enable-RegistryValueAuditing {
