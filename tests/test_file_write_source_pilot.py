@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import shutil
@@ -28,13 +29,13 @@ def run(client, root, key, stamp, arm, openssl):
                  from_ns=str(stamp), until_ns=str(stamp + 20_000_000), limit=50, max_bytes=8192)
 
     execute(client, workspace, (arm, path, stamp), env)
-    with sqlite3.connect(sidecar) as db:
+    with closing(sqlite3.connect(sidecar)) as db:
         assert db.execute("SELECT source_event_id FROM file_write_history").fetchall() == [("request-off-zero",)]
         extra_table = db.execute("SELECT count(*) FROM sqlite_master WHERE name='file_write_requests'").fetchone()[0]
         assert extra_table == (arm == "seed-requests")
         if extra_table:
             assert db.execute("SELECT count(*) FROM file_write_requests").fetchone()[0] == 3
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db:
         main_facts = db.execute("SELECT fact_id,manifest_template_json FROM context_facts ORDER BY fact_id").fetchall()
         assert main_facts and all("write_request" not in raw for _, raw in main_facts)
 
