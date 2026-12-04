@@ -2400,6 +2400,16 @@ if(SQLite3_FOUND AND OpenSSL_FOUND)
     ${_runtime_test_agent_source} ${_runtime_test_pmfe_source})
   target_link_libraries(test_alert_window_signed_replay PRIVATE edr_runtime_test_common)
   edr_apply_test_warnings(test_alert_window_signed_replay)
+  if(EDR_ENABLE_REGISTRY_CONTENT_PILOT AND NOT WIN32)
+    # Portable test-only storage. Never set these for the non-Windows product.
+    target_compile_definitions(edr_runtime_test_common PRIVATE
+      EDR_ENABLE_REGISTRY_CONTENT_PILOT=1 EDR_REGISTRY_CONTENT_HOST_TEST_ONLY=1)
+    target_compile_definitions(test_alert_window_signed_replay PRIVATE
+      EDR_ENABLE_REGISTRY_CONTENT_PILOT=1 EDR_REGISTRY_CONTENT_HOST_TEST_ONLY=1)
+    add_test(NAME registry_content_nonwindows_product_excluded COMMAND ${Python3_EXECUTABLE} -c
+      "import pathlib,sys; product=pathlib.Path(sys.argv[1]).read_bytes(); assert not any(word in product for word in (b'EDR_REGISTRY_CONTENT_PILOT_GRANT',b'registry-content-pilot',b'registry_transition_content_v1',b'query_registry_content_json'))"
+      $<TARGET_FILE:edr_agent>)
+  endif()
   add_test(NAME alert_window_signed_replay COMMAND ${Python3_EXECUTABLE} -c
     "import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run([sys.argv[1]],cwd=d.name,check=True)"
     $<TARGET_FILE:test_alert_window_signed_replay>)
@@ -2425,9 +2435,14 @@ if(SQLite3_FOUND AND OpenSSL_FOUND)
   set_tests_properties(alert_window_signed_registry_audit_observations PROPERTIES TIMEOUT 30)
   if(EDR_ENABLE_REGISTRY_CONTENT_PILOT)
     add_test(NAME registry_content_pilot_signed COMMAND ${Python3_EXECUTABLE} -c
-      "import os,subprocess,sys,tempfile,time; env=dict(os.environ,EDR_TEST_TRANSITION_STAMP=str(time.time_ns()-1000000000)); temp=tempfile.TemporaryDirectory(); runs=[subprocess.check_output([sys.argv[1],'--registry-content-pilot',arm],cwd=tempfile.mkdtemp(dir=temp.name),env=env,text=True) for arm in ('disabled','enabled')]; print(''.join(runs),end=''); receipts=lambda run:[line for line in run.splitlines() if line.startswith('legacy_receipt=')]; assert len(receipts(runs[0]))==2 and receipts(runs[0])==receipts(runs[1])"
+      "import os,subprocess,sys,tempfile,time; env=dict(os.environ,EDR_TEST_TRANSITION_STAMP=str(time.time_ns()-1000000000)); temp=tempfile.TemporaryDirectory(); runs=[subprocess.check_output([sys.argv[1],'--registry-content-pilot',arm],cwd=tempfile.mkdtemp(dir=temp.name),env=env,text=True) for arm in ('disabled','enabled')]; print(''.join(runs),end=''); receipts=lambda run:[line for line in run.splitlines() if line.startswith(('legacy_receipt=','audit_observation_receipt='))]; assert len(receipts(runs[0]))==3 and receipts(runs[0])==receipts(runs[1])"
       $<TARGET_FILE:test_alert_window_signed_replay>)
     set_tests_properties(registry_content_pilot_signed PROPERTIES TIMEOUT 30)
+    if(NOT WIN32 AND EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
+      add_test(NAME registry_content_preserves_file_pilot_reserve COMMAND ${Python3_EXECUTABLE} -c
+        "import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); [subprocess.run([sys.argv[1],'--registry-content-pilot-headroom',arm],cwd=tempfile.mkdtemp(dir=d.name),check=True) for arm in ('file-only','dual')]"
+        $<TARGET_FILE:test_alert_window_signed_replay>)
+    endif()
   endif()
   add_test(NAME alert_window_signed_file_write COMMAND ${Python3_EXECUTABLE} -c
     "import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run([sys.argv[1]],cwd=d.name,check=True)"

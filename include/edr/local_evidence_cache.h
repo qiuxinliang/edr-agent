@@ -435,6 +435,10 @@ void edr_local_evidence_cache_observe_registry_system_audit(
 int edr_local_evidence_cache_query_registry_content_json(const EdrAlertWindowQuery *query,
     const char *registry_key, char *out, size_t cap);
 void edr_local_evidence_cache_poll_registry_content_pilot(void);
+#ifdef EDR_REGISTRY_CONTENT_HOST_TEST_ONLY
+/* Available bytes after the common volume floor and other owners. */
+void edr_local_evidence_cache_test_set_pilot_available_bytes(uint64_t bytes);
+#endif
 #endif
 
 #if defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)

@@ -1,4 +1,7 @@
 /* Optional local-only companion to the unchanged Security 4657 window facts. */
+#if !defined(_WIN32) && !defined(EDR_REGISTRY_CONTENT_HOST_TEST_ONLY)
+#error The portable registry content storage is restricted to the host replay fixture.
+#endif
 #define REGISTRY_CONTENT_TTL_NS INT64_C(14400000000000)
 #define REGISTRY_CONTENT_FLUSH_NS UINT64_C(250000000)
 #define REGISTRY_CONTENT_PRUNE_NS UINT64_C(60000000000)
@@ -22,7 +25,8 @@ static struct {
   char key[EDR_REGISTRY_CONTENT_KEY_MAX + 1u];
   char path[sizeof(s_status.path) + sizeof(REGISTRY_CONTENT_SUFFIX)];
   char primary[sizeof(s_status.path)];
-  uint64_t primary_limit, next_flush_ns, next_prune_ns;
+  char legacy_file_store[sizeof(s_status.path) + 32u];
+  uint64_t primary_limit, legacy_file_reserve, next_flush_ns, next_prune_ns;
   RegistryContentSample pending[8];
   unsigned count;
   int storage_failed;
@@ -254,16 +258,29 @@ static int registry_content_save(sqlite3 *db, const RegistryContentSample *sampl
 #endif
 }
 
+static uint64_t registry_content_store_bytes(const char *path) {
+  if (!path[0]) return 0;
+  char companion[sizeof(s_registry_content.legacy_file_store) + sizeof("-journal")];
+  const char *const suffixes[] = {"-wal", "-shm", "-journal"};
+  uint64_t used = path_size_bytes(path);
+  for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); ++i) {
+    const int n = snprintf(companion, sizeof(companion), "%s%s", path, suffixes[i]);
+    if (n < 0 || (size_t)n >= sizeof(companion)) return UINT64_MAX;
+    used = edr_storage_add_bytes(used, path_size_bytes(companion));
+  }
+  return used;
+}
+
 static int registry_content_headroom(void) {
-  char companion[sizeof(s_registry_content.primary) + 5u];
-  uint64_t used = path_size_bytes(s_registry_content.primary);
-  snprintf(companion, sizeof(companion), "%s-wal", s_registry_content.primary);
-  used = edr_storage_add_bytes(used, path_size_bytes(companion));
-  snprintf(companion, sizeof(companion), "%s-shm", s_registry_content.primary);
-  used = edr_storage_add_bytes(used, path_size_bytes(companion));
-  return !evidence_cache_pressure_active() && s_registry_content.primary_limit >= REGISTRY_CONTENT_RESERVE &&
-      used <= s_registry_content.primary_limit - REGISTRY_CONTENT_RESERVE &&
-      edr_storage_physical_admit(s_registry_content.path, REGISTRY_CONTENT_RESERVE, 0, NULL) == 0;
+  uint64_t used = registry_content_store_bytes(s_registry_content.primary);
+  used = edr_storage_add_bytes(used, registry_content_store_bytes(s_registry_content.path));
+  used = edr_storage_add_bytes(used, registry_content_store_bytes(s_registry_content.legacy_file_store));
+  /* All paths are siblings of the main DB. Keep the older file pilot's
+   * future physical allowance available after an optional registry write. */
+  const uint64_t reserve = REGISTRY_CONTENT_RESERVE + s_registry_content.legacy_file_reserve;
+  return !evidence_cache_pressure_active() && s_registry_content.primary_limit >= reserve &&
+      used <= s_registry_content.primary_limit - reserve &&
+      optional_pilot_physical_admit(s_registry_content.path, reserve) == 0;
 }
 
 static void registry_content_flush_locked(uint64_t now_mono) {
@@ -313,6 +330,13 @@ static void registry_content_pilot_open(void) {
     if (enabled) copy_s(s_registry_content.key, sizeof(s_registry_content.key), key);
     copy_s(s_registry_content.primary, sizeof(s_registry_content.primary), s_status.path);
     s_registry_content.primary_limit = sqlite_capacity_live_target();
+#ifdef EDR_ENABLE_FILE_WRITE_HISTORY_PILOT
+    /* Both cache owners are opening on this same main-cache lifecycle turn. */
+    if (atomic_load(&s_file_history_enabled)) {
+      copy_s(s_registry_content.legacy_file_store, sizeof(s_registry_content.legacy_file_store), s_file_history.path);
+      s_registry_content.legacy_file_reserve = FILE_HISTORY_PHYSICAL_RESERVE;
+    }
+#endif
   } else {
     s_registry_content.path[0] = 0;
   }

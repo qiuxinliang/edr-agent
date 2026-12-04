@@ -135,7 +135,7 @@ static int file_history_extra_headroom(uint64_t extra) {
   uint64_t limit = s_file_history.primary_limit;
   const uint64_t reserve = FILE_HISTORY_PHYSICAL_RESERVE + extra;
   return limit >= reserve && used <= limit - reserve &&
-         edr_storage_physical_admit(s_file_history.path, reserve, 0, NULL) == 0;
+         optional_pilot_physical_admit(s_file_history.path, reserve) == 0;
 }
 
 static void file_write_history_pilot_open(void) {

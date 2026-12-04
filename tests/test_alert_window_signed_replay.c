@@ -388,6 +388,12 @@ int main(int argc, char **argv) {
     registry_audit_observation_replay(argv[2]);
     return 0;
   }
+#if defined(EDR_REGISTRY_CONTENT_HOST_TEST_ONLY) && defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
+  if (argc == 3 && !strcmp(argv[1], "--registry-content-pilot-headroom")) {
+    registry_content_pilot_headroom(argv[2]);
+    return 0;
+  }
+#endif
 #ifdef EDR_ENABLE_REGISTRY_CONTENT_PILOT
   if (argc == 3 && !strcmp(argv[1], "--registry-content-pilot")) {
     registry_content_pilot_replay(argv[2]);

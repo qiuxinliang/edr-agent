@@ -8060,6 +8060,23 @@ void edr_local_evidence_cache_resolve_commands(const EdrBehaviorRecord *r,
   }
 }
 
+#if defined(EDR_HAVE_SQLITE) && (defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT) || defined(EDR_ENABLE_REGISTRY_CONTENT_PILOT))
+#ifdef EDR_REGISTRY_CONTENT_HOST_TEST_ONLY
+static uint64_t s_test_pilot_available_bytes = UINT64_MAX;
+void edr_local_evidence_cache_test_set_pilot_available_bytes(uint64_t bytes) {
+  s_test_pilot_available_bytes = bytes;
+}
+#endif
+
+static int optional_pilot_physical_admit(const char *path, uint64_t growth) {
+#ifdef EDR_REGISTRY_CONTENT_HOST_TEST_ONLY
+  if (s_test_pilot_available_bytes != UINT64_MAX)
+    return edr_storage_physical_evaluate(s_test_pilot_available_bytes, growth, 0, 0, NULL);
+#endif
+  return edr_storage_physical_admit(path, growth, 0, NULL);
+}
+#endif
+
 #if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
 #include "file_write_history_pilot.inc"
 #endif

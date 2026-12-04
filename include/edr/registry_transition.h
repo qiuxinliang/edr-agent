@@ -44,9 +44,7 @@ typedef struct {
   EdrRegistryTransitionSide after;
   uint8_t comparison;
   uint8_t default_name_observed;
-#ifdef EDR_ENABLE_REGISTRY_CONTENT_PILOT
   uint8_t content_identity_observed;  /* pilot only; never serialized in metadata */
-#endif
 } EdrRegistryTransition;
 
 static inline int edr_registry_text_complete(uint8_t status) {

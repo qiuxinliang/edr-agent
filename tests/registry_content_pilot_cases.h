@@ -84,6 +84,8 @@ static char *pilot_content_grant(EVP_PKEY *key, EdrConfig *cfg, const char *cach
   cJSON_free(quoted_key);
   assert(n > 0 && (size_t)n < sizeof(request));
   sign_named_command(key, id, domain, request, &meta);
+  if (!strcmp(domain, ALERT_WINDOW_COMMAND))
+    assert(!edr_command_receive_envelope(id, domain, (const uint8_t *)request, strlen(request), &meta));
   const char *sig = strrchr(meta.idempotency_key, '|');
   cJSON *wire = cJSON_CreateObject();
   assert(wire && sig && cJSON_AddStringToObject(wire, "command_id", id) &&
@@ -148,6 +150,9 @@ static void registry_content_pilot_replay(const char *arm) {
   int64_t stamp = transition_stamp();
   const char *fixed = getenv("EDR_TEST_TRANSITION_STAMP");
   if (fixed) stamp = strtoll(fixed, NULL, 10);
+  const int64_t audit_ns = stamp - INT64_C(1000000000);
+  edr_local_evidence_cache_observe_registry_system_audit(
+      registry_audit_fixture_read(1, audit_registry_category, 0u), audit_ns);
   const uint64_t birth = UINT64_C(133700000000000001);
   char long_text[1027];
   memset(long_text, 'z', 1022);
@@ -188,6 +193,19 @@ static void registry_content_pilot_replay(const char *arm) {
     cJSON_free(encoded);
     cJSON_Delete(legacy);
   }
+  /* The same retained owner has both audit metadata and, when enabled, a
+   * separately authorized local value receipt. Neither grant lends its fields. */
+  transition_request(stamp, audit_kind, 50, 8192, "e", birth);
+  cJSON *observations = transition_signed(key, "pilot-same-owner-audit-observations", 1);
+  registry_audit_expect(observations, "success_disabled", audit_ns, 8, 0, 0, 0);
+  char *observation_wire = cJSON_PrintUnformatted(observations);
+  assert(observation_wire && !strstr(observation_wire, "\"registry_content\"") &&
+      !strstr(observation_wire, "benign-"));
+  char audit_digest[65];
+  assert(!edr_sha256_hex((const uint8_t *)observation_wire, strlen(observation_wire), audit_digest));
+  printf("audit_observation_receipt=registry_transition_observations sha256=%s\n", audit_digest);
+  cJSON_free(observation_wire);
+  cJSON_Delete(observations);
 
   cJSON_free(pilot_content_grant(key, &cfg, cache, stamp, birth, 1, ALERT_WINDOW_COMMAND, "t", pilot_key, 0, 0));
   cJSON_free(pilot_content_grant(key, &cfg, cache, stamp, birth, 2, REGISTRY_CONTENT_PILOT_COMMAND,
@@ -214,6 +232,8 @@ static void registry_content_pilot_replay(const char *arm) {
   body = cJSON_GetObjectItemCaseSensitive(envelope, "receipt");
   const cJSON *rows = cJSON_GetObjectItemCaseSensitive(body, "rows");
   assert(!strcmp(fixture_string(body, "schema"), EDR_REGISTRY_CONTENT_SCHEMA));
+  assert(!cJSON_GetObjectItemCaseSensitive(body, "system_success_audit") &&
+      !cJSON_GetObjectItemCaseSensitive(body, "output_limits"));
   assert(cJSON_GetArraySize(rows) == 7);
   pilot_content_expected(pilot_saved_row(rows, "101"), enabled ? pilot_a : NULL, enabled ? pilot_b : NULL);
   pilot_content_expected(pilot_saved_row(rows, "102"), enabled ? pilot_b : NULL, enabled ? pilot_a : NULL);
@@ -235,3 +255,45 @@ static void registry_content_pilot_replay(const char *arm) {
   printf("registry_pilot=%s rows=7 readable_sides=%u sidecar_bytes=%llu\n", arm,
          enabled ? 9u : 0u, (unsigned long long)sidecar_bytes);
 }
+
+#if defined(EDR_REGISTRY_CONTENT_HOST_TEST_ONLY) && defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
+#include "file_write_history_input.h"
+
+static void registry_content_pilot_headroom(const char *arm) {
+  const int dual = !strcmp(arm, "dual");
+  assert(dual || !strcmp(arm, "file-only"));
+  assert(test_env(EDR_FILE_WRITE_HISTORY_ROOT_ENV, "C:\\UserData") == 0);
+  assert(test_env(EDR_REGISTRY_CONTENT_KEY_ENV, dual ? pilot_key : "") == 0);
+  assert(edr_local_evidence_cache_open_with_policy(pilot_db, 16, 1, 4) == 0);
+  const int64_t stamp = transition_stamp();
+  const uint64_t available = 3u * 1024u * 1024u + 8192u;
+  edr_local_evidence_cache_test_set_pilot_available_bytes(available);
+  pilot_content_event("dual-guard-registry", 101, stamp, pilot_key, "", "%%1905", "benign-a&amp;",
+      pilot_b, UINT64_C(133700000000000001), 0);
+  edr_local_evidence_cache_poll_registry_content_pilot();
+  const uint64_t registry_bytes = edr_storage_file_size("synthetic-cache.db.registry-content-pilot");
+  assert(registry_bytes < available);
+  edr_local_evidence_cache_test_set_pilot_available_bytes(available - registry_bytes);
+  assert(history_fixture_seed(stamp) == 0);
+  edr_local_evidence_cache_poll_file_write_history_pilot();
+  edr_local_evidence_cache_close();
+  edr_local_evidence_cache_test_set_pilot_available_bytes(UINT64_MAX);
+  sqlite3 *db = NULL;
+  sqlite3_stmt *st = NULL;
+  const char *name = "synthetic-cache.db.file-write-history-pilot";
+  assert(sqlite3_open_v2(name, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK);
+  assert(sqlite3_prepare_v2(db, "SELECT source_event_id FROM file_write_history ORDER BY source_event_id",
+      -1, &st, NULL) == SQLITE_OK);
+  const char *ids[] = {"post-one", "post-two", "pre"};
+  for (size_t i = 0u; i < sizeof(ids) / sizeof(ids[0]); ++i) {
+    assert(sqlite3_step(st) == SQLITE_ROW && !strcmp((const char *)sqlite3_column_text(st, 0), ids[i]));
+  }
+  assert(sqlite3_step(st) == SQLITE_DONE);
+  sqlite3_finalize(st);
+  sqlite3_close(db);
+  printf("pilot_volume=%s initial_usable_bytes=%llu registry_bytes=%llu retained_file_rows=3 file_bytes=%llu\n",
+      arm, (unsigned long long)available, (unsigned long long)registry_bytes,
+      (unsigned long long)edr_storage_file_size(name));
+  assert(registry_bytes == 0);
+}
+#endif
