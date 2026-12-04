@@ -79,6 +79,8 @@ env:
   EDR_RELEASE_PACKAGE_SCOPE: ${{ github.event_name == 'workflow_dispatch' && inputs.package_scope || 'full' }}
   EDR_UPGRADE_CLASS_OVERRIDE: ${{ github.event_name == 'workflow_dispatch' && inputs.upgrade_class || 'auto' }}
   P0_TEST_INPUTS_REF: ${{ inputs.p0_test_inputs_ref || vars.P0_TEST_INPUTS_REF }}
+  # One release-validation candidate; do not enable this pilot in normal releases.
+  EDR_REGISTRY_CONTENT_VALIDATION: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/win-3.2.762-registry-content-validation' && inputs.version == '3.2.762' && inputs.release_mode == 'unsigned' && inputs.package_scope == 'headless' && inputs.candidate && inputs.validation_only }}
 
 jobs:
   prepare-release:
@@ -91,6 +93,12 @@ jobs:
       p0_test_inputs_sha256: ${{ steps.p0-inputs.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v6
+      - name: Reject non-draft use of the 3.2.762 registry-content candidate
+        if: (github.ref == 'refs/heads/codex/win-3.2.762-registry-content-validation' || env.EDR_AGENT_RELEASE_TAG == 'win_3.2.762') && env.EDR_REGISTRY_CONTENT_VALIDATION != 'true'
+        shell: bash
+        run: |
+          printf '%s\n' '3.2.762 registry-content validation requires manual dispatch on its validation branch with unsigned Headless candidate and validation-only mode.' >&2
+          exit 1
       - name: Validate supported package scope before release operations
         run: python3 scripts/windows_release_checkpoint.py validate-scope
       - uses: actions/setup-dotnet@v5
@@ -599,6 +607,7 @@ jobs:
         run: |
           $tcf = (Join-Path $env:VCPKG_ROOT "scripts\buildsystems\vcpkg.cmake")
           if (-not (Test-Path -LiteralPath $tcf)) { throw "toolchain: $tcf" }
+          $registryContent = if ($env:EDR_REGISTRY_CONTENT_VALIDATION -eq 'true') { 'ON' } else { 'OFF' }
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_TOOLCHAIN_FILE="$tcf" `
             "-DCMAKE_PREFIX_PATH=$env:VCPKG_INSTALLED_ROOT" `
@@ -612,6 +621,7 @@ jobs:
             -DEDR_WITH_INGEST_HTTPS_OPENSSL=ON `
             -DEDR_WITH_P0_RULES_OPENSSL=ON `
             -DEDR_REQUIRE_SQLITE=ON `
+            "-DEDR_ENABLE_REGISTRY_CONTENT_PILOT=$registryContent" `
             -DEDR_WITH_YARA=ON `
             -DEDR_REQUIRE_YARA=ON `
             -DEDR_ENABLE_IPO=ON `
@@ -654,11 +664,24 @@ jobs:
             'fd_headless_uninstaller',
             'windows_release_gate_tests'
           )
+          if ($env:EDR_REGISTRY_CONTENT_VALIDATION -eq 'true') {
+            $releaseTargets += 'test_alert_window_signed_replay'
+          }
           # Report independent build failures together; Ninja still exits nonzero.
           cmake --build build --config Release --target $releaseTargets --parallel $env:NUMBER_OF_PROCESSORS --verbose -- -k 0
           if ($LASTEXITCODE -ne 0) {
             throw "Windows release product, installer or gate-test build failed with exit code $LASTEXITCODE"
           }
+
+      - name: Verify 3.2.762 registry content validation candidate
+        if: env.EDR_REGISTRY_CONTENT_VALIDATION == 'true' && steps.resume.outputs.restored != 'true'
+        shell: pwsh
+        run: |
+          if (-not (Select-String -Path build\build.ninja -Pattern 'EDR_ENABLE_REGISTRY_CONTENT_PILOT=1' -SimpleMatch -Quiet)) {
+            throw 'Native build is missing the registry content pilot definition'
+          }
+          ctest --test-dir build -C Release --output-on-failure --no-tests=error -R '^registry_content_pilot_(signed|actor_replay)$'
+          if ($LASTEXITCODE -ne 0) { throw 'Native registry content pilot regression failed' }
 
       - name: Verify native uninstall attestation capabilities
         if: steps.resume.outputs.restored != 'true'
