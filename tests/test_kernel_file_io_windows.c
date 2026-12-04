@@ -10,6 +10,99 @@
 
 void edr_test_file_object_binding_contract(void);
 
+#if defined(EDR_TDH_WRITE_SCHEMA_TESTING)
+#include <limits.h>
+#include <tdh.h>
+#include <wchar.h>
+
+typedef enum {
+  WRITE_SCHEMA_NATIVE,
+  WRITE_SCHEMA_BINARY_SIZE,
+  WRITE_SCHEMA_UINT16_ARRAY_SIZE,
+  WRITE_SCHEMA_SIGNED_SIZE,
+  WRITE_SCHEMA_SIGNED_OFFSET,
+  WRITE_SCHEMA_SINGLE_ELEMENT_ARRAY,
+  WRITE_SCHEMA_STRUCT_FLAGS,
+  WRITE_SCHEMA_UNAVAILABLE
+} WriteSchemaFixture;
+
+static WriteSchemaFixture s_write_schema = WRITE_SCHEMA_NATIVE;
+
+/* Keep the installed provider and its real TDH data access. Substitute only
+ * the caller's view of the metadata so equal-width inputs isolate the guard. */
+ULONG WINAPI edr_test_tdh_get_write_event_information(
+    PEVENT_RECORD record, ULONG context_count, PTDH_CONTEXT context,
+    PTRACE_EVENT_INFO info, PULONG info_size) {
+  if (s_write_schema == WRITE_SCHEMA_UNAVAILABLE) return ERROR_NOT_FOUND;
+  const ULONG status = TdhGetEventInformation(record, context_count, context, info, info_size);
+  if (status != ERROR_SUCCESS || s_write_schema == WRITE_SCHEMA_NATIVE) return status;
+  const PCWSTR target = s_write_schema == WRITE_SCHEMA_SIGNED_OFFSET ? L"ByteOffset" :
+                        s_write_schema == WRITE_SCHEMA_STRUCT_FLAGS ? L"IOFlags" : L"IOSize";
+  for (ULONG i = 0; i < info->TopLevelPropertyCount; ++i) {
+    EVENT_PROPERTY_INFO *property = &info->EventPropertyInfoArray[i];
+    const WCHAR *name = (const WCHAR *)((const BYTE *)info + property->NameOffset);
+    if (wcscmp(name, target)) continue;
+    switch (s_write_schema) {
+    case WRITE_SCHEMA_BINARY_SIZE:
+      property->nonStructType.InType = 14u; /* TDH_INTYPE_BINARY, length 4 */
+      property->length = 4u;
+      break;
+    case WRITE_SCHEMA_UINT16_ARRAY_SIZE:
+      property->nonStructType.InType = 6u; /* TDH_INTYPE_UINT16, two elements */
+      property->count = 2u;
+      property->length = 2u;
+      break;
+    case WRITE_SCHEMA_SIGNED_SIZE:
+      property->nonStructType.InType = 7u; /* TDH_INTYPE_INT32 */
+      break;
+    case WRITE_SCHEMA_SIGNED_OFFSET:
+      property->nonStructType.InType = 9u; /* TDH_INTYPE_INT64 */
+      break;
+    case WRITE_SCHEMA_SINGLE_ELEMENT_ARRAY:
+      property->Flags = (PROPERTY_FLAGS)0x20; /* PropertyParamFixedCount, one element */
+      break;
+    case WRITE_SCHEMA_STRUCT_FLAGS:
+      property->Flags = PropertyStruct;
+      property->structType.NumOfStructMembers = 1u;
+      break;
+    default:
+      assert(0);
+    }
+    return status;
+  }
+  assert(0 && "write-schema fixture field missing from the native manifest");
+  return ERROR_NOT_FOUND;
+}
+
+static void test_equal_width_write_schema(PEVENT_RECORD record, uint64_t expected_key,
+                                          uint64_t expected_object) {
+  PROPERTY_DATA_DESCRIPTOR size_field = {
+      .PropertyName = (ULONGLONG)(ULONG_PTR)L"IOSize", .ArrayIndex = ULONG_MAX};
+  PROPERTY_DATA_DESCRIPTOR offset_field = {
+      .PropertyName = (ULONGLONG)(ULONG_PTR)L"ByteOffset", .ArrayIndex = ULONG_MAX};
+  PROPERTY_DATA_DESCRIPTOR flags_field = {
+      .PropertyName = (ULONGLONG)(ULONG_PTR)L"IOFlags", .ArrayIndex = ULONG_MAX};
+  for (WriteSchemaFixture next = WRITE_SCHEMA_BINARY_SIZE; next <= WRITE_SCHEMA_UNAVAILABLE; ++next) {
+    const int offset = next == WRITE_SCHEMA_SIGNED_OFFSET;
+    PROPERTY_DATA_DESCRIPTOR *field = offset ? &offset_field :
+        next == WRITE_SCHEMA_STRUCT_FLAGS ? &flags_field : &size_field;
+    ULONG bytes = 0;
+    assert(TdhGetPropertySize(record, 0, NULL, 1, field, &bytes) == ERROR_SUCCESS);
+    assert(bytes == (offset ? 8u : 4u));
+    BYTE raw[8];
+    assert(TdhGetProperty(record, 0, NULL, 1, field, bytes, raw) == ERROR_SUCCESS);
+    s_write_schema = next;
+    EdrFileWriteRequest request = {.observed = 1};
+    assert(!edr_tdh_kernel_file_extract_write_request(record, &request));
+    assert(!request.observed && !request.provider_byte_offset && !request.requested_bytes && !request.io_flags);
+    uint64_t key = 0, object = 0;
+    assert(edr_tdh_kernel_file_extract_file_key(record, &key) && key == expected_key);
+    assert(edr_tdh_kernel_file_extract_file_object(record, &object) && object == expected_object);
+  }
+  s_write_schema = WRITE_SCHEMA_NATIVE;
+}
+#endif
+
 static void number(BYTE *buffer, size_t *offset, uint64_t value, size_t bytes) {
   memcpy(buffer + *offset, &value, bytes);
   *offset += bytes;
@@ -59,6 +152,9 @@ static void test_file_schema(unsigned version, size_t pointer_bytes, unsigned ev
   if (event_id == 16u) {
     assert(write.observed && write.event_version == version && write.provider_byte_offset == byte_offset &&
            write.requested_bytes == 512u && write.io_flags == (version ? 0x80000002u : 0u));
+#if defined(EDR_TDH_WRITE_SCHEMA_TESTING)
+    test_equal_width_write_schema(&record, expected, object);
+#endif
     record.EventHeader.EventDescriptor.Version = 2u;
     assert(!edr_tdh_kernel_file_extract_write_request(&record, &write) && !write.observed);
     record.EventHeader.EventDescriptor.Version = (BYTE)version;

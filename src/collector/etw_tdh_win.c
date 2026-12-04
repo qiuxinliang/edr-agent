@@ -17,6 +17,7 @@
 #include "edr/etw_guids_win.h"
 #include "edr/etw_tdh_win.h"
 
+#include <stddef.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -283,6 +284,85 @@ static ULONG edr_prop_u64(PEVENT_RECORD rec, PCWSTR prop_name, uint64_t *out) {
 }
 
 #ifdef EDR_ENABLE_FILE_WRITE_HISTORY_PILOT
+#if defined(EDR_TDH_WRITE_SCHEMA_TESTING)
+ULONG WINAPI edr_test_tdh_get_write_event_information(
+    PEVENT_RECORD record, ULONG context_count, PTDH_CONTEXT context,
+    PTRACE_EVENT_INFO info, PULONG info_size);
+#define EDR_TDH_GET_WRITE_EVENT_INFORMATION edr_test_tdh_get_write_event_information
+#else
+#define EDR_TDH_GET_WRITE_EVENT_INFORMATION TdhGetEventInformation
+#endif
+
+/* Manifest input codes and tag flag, also supported by older MinGW headers
+ * that declare the TDH structures without these Windows SDK enum names. */
+enum {
+  EDR_TDH_WRITE_UINT32 = 8,
+  EDR_TDH_WRITE_UINT64 = 10,
+  EDR_TDH_WRITE_PROPERTY_HAS_TAGS = 0x40,
+  EDR_TDH_WRITE_SCHEMA_MAX_BYTES = 64 * 1024
+};
+
+typedef struct {
+  PCWSTR name;
+  USHORT input_type;
+  ULONG width;
+  void *value;
+} EdrTdhWriteScalar;
+
+static int edr_tdh_write_schema_valid(PEVENT_RECORD rec, const TRACE_EVENT_INFO *info,
+                                      ULONG bytes, const EdrTdhWriteScalar *fields, unsigned count) {
+  const size_t prefix = offsetof(TRACE_EVENT_INFO, EventPropertyInfoArray);
+  if (bytes < prefix || info->DecodingSource != DecodingSourceXMLFile ||
+      memcmp(&info->ProviderGuid, &rec->EventHeader.ProviderId, sizeof(GUID)) ||
+      info->EventDescriptor.Id != rec->EventHeader.EventDescriptor.Id ||
+      info->EventDescriptor.Version != rec->EventHeader.EventDescriptor.Version ||
+      info->EventDescriptor.Task != rec->EventHeader.EventDescriptor.Task ||
+      info->EventDescriptor.Opcode != rec->EventHeader.EventDescriptor.Opcode ||
+      info->PropertyCount > (bytes - prefix) / sizeof(EVENT_PROPERTY_INFO) ||
+      info->TopLevelPropertyCount > info->PropertyCount) return 0;
+  const size_t names_start = prefix + (size_t)info->PropertyCount * sizeof(EVENT_PROPERTY_INFO);
+  unsigned seen = 0;
+  for (ULONG i = 0; i < info->TopLevelPropertyCount; ++i) {
+    const EVENT_PROPERTY_INFO *property = &info->EventPropertyInfoArray[i];
+    const ULONG offset = property->NameOffset;
+    if (offset < names_start || offset >= bytes || offset % sizeof(WCHAR)) return 0;
+    const WCHAR *name = (const WCHAR *)((const BYTE *)info + offset);
+    const size_t units = (bytes - offset) / sizeof(WCHAR);
+    for (unsigned j = 0; j < count; ++j) {
+      const size_t length = wcslen(fields[j].name);
+      if (units <= length || name[length] || wmemcmp(name, fields[j].name, length)) continue;
+      /* An explicit one-element array still has an array flag. Only display
+       * tags can accompany a native scalar here. */
+      if ((seen & (1u << j)) || ((unsigned)property->Flags & ~EDR_TDH_WRITE_PROPERTY_HAS_TAGS) ||
+          property->count != 1u || property->nonStructType.InType != fields[j].input_type ||
+          (property->length && property->length != fields[j].width)) return 0;
+      seen |= 1u << j;
+    }
+  }
+  return seen == (1u << count) - 1u;
+}
+
+static int edr_tdh_write_manifest_matches(PEVENT_RECORD rec, const EdrTdhWriteScalar *fields, unsigned count) {
+  union {
+    TRACE_EVENT_INFO alignment;
+    BYTE bytes[4096];
+  } stack = {0};
+  ULONG capacity = sizeof(stack.bytes);
+  ULONG size = capacity;
+  TRACE_EVENT_INFO *info = (TRACE_EVENT_INFO *)stack.bytes;
+  ULONG status = EDR_TDH_GET_WRITE_EVENT_INFORMATION(rec, 0, NULL, info, &size);
+  if (status == ERROR_INSUFFICIENT_BUFFER && size > capacity && size <= EDR_TDH_WRITE_SCHEMA_MAX_BYTES) {
+    capacity = size;
+    info = calloc(1, size);
+    if (!info) return 0;
+    status = EDR_TDH_GET_WRITE_EVENT_INFORMATION(rec, 0, NULL, info, &size);
+  }
+  const int matched = status == ERROR_SUCCESS && size <= capacity &&
+      edr_tdh_write_schema_valid(rec, info, size, fields, count);
+  if (info != (TRACE_EVENT_INFO *)stack.bytes) free(info);
+  return matched;
+}
+
 static int edr_tdh_read_write_scalar(PEVENT_RECORD rec, PCWSTR property, void *value, ULONG width) {
   PROPERTY_DATA_DESCRIPTOR descriptor = {0};
   descriptor.PropertyName = (ULONGLONG)(ULONG_PTR)property;
@@ -301,9 +381,15 @@ int edr_tdh_kernel_file_extract_write_request(PEVENT_RECORD rec, EdrFileWriteReq
   if (d->Id != 16u || d->Task != 16u || d->Opcode || d->Version > 1u ||
       (d->Keyword & 0x220u) != 0x220u) return 0;
   EdrFileWriteRequest request = {0};
-  if (!edr_tdh_read_write_scalar(rec, L"ByteOffset", &request.provider_byte_offset, sizeof(request.provider_byte_offset)) ||
-      !edr_tdh_read_write_scalar(rec, L"IOSize", &request.requested_bytes, sizeof(request.requested_bytes)) ||
-      !edr_tdh_read_write_scalar(rec, L"IOFlags", &request.io_flags, sizeof(request.io_flags))) return 0;
+  const EdrTdhWriteScalar fields[] = {
+      {L"ByteOffset", EDR_TDH_WRITE_UINT64, sizeof(request.provider_byte_offset), &request.provider_byte_offset},
+      {L"IOSize", EDR_TDH_WRITE_UINT32, sizeof(request.requested_bytes), &request.requested_bytes},
+      {L"IOFlags", EDR_TDH_WRITE_UINT32, sizeof(request.io_flags), &request.io_flags},
+  };
+  const unsigned count = sizeof(fields) / sizeof(fields[0]);
+  if (!edr_tdh_write_manifest_matches(rec, fields, count)) return 0;
+  for (unsigned i = 0; i < count; ++i)
+    if (!edr_tdh_read_write_scalar(rec, fields[i].name, fields[i].value, fields[i].width)) return 0;
   request.event_version = d->Version;
   request.observed = 1;
   *out = request;
