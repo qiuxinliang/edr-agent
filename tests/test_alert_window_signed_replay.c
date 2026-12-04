@@ -379,12 +379,21 @@ static void ordered_go_receipt(const char *envelope_path, const char *transport_
 
 #include "alert_window_registry_transition_cases.h"
 #include "alert_window_registry_audit_cases.h"
+#ifdef EDR_ENABLE_REGISTRY_CONTENT_PILOT
+#include "registry_content_pilot_cases.h"
+#endif
 
 int main(int argc, char **argv) {
   if (argc == 3 && !strcmp(argv[1], "--registry-audit-observations")) {
     registry_audit_observation_replay(argv[2]);
     return 0;
   }
+#ifdef EDR_ENABLE_REGISTRY_CONTENT_PILOT
+  if (argc == 3 && !strcmp(argv[1], "--registry-content-pilot")) {
+    registry_content_pilot_replay(argv[2]);
+    return 0;
+  }
+#endif
   if (argc == 3 && !strcmp(argv[1], "--registry-transition")) {
     registry_transition_replay(argv[2]);
     return 0;

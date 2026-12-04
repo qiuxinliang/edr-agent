@@ -9,6 +9,10 @@
 
 struct EdrEventBus;
 struct EdrDetectionDecision;
+#ifdef EDR_ENABLE_REGISTRY_CONTENT_PILOT
+void edr_preprocess_project_registry_pilot_egress(EdrBehaviorRecord *record);
+#endif
+
 /* Evidence owner sees every evaluated record, independent of upload selection
  * and deduplication. Returns nonzero only for telemetry admission. */
 int edr_preprocess_admit_telemetry(const EdrBehaviorRecord *record,

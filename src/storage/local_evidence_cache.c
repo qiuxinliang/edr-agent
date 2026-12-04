@@ -38,8 +38,15 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#ifdef EDR_ENABLE_REGISTRY_CONTENT_PILOT
+#include <wincrypt.h>
+#endif
 #else
 #include <pthread.h>
+#ifdef EDR_ENABLE_REGISTRY_CONTENT_PILOT
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #endif
 
 #if defined(EDR_HAVE_SQLITE)
@@ -8056,11 +8063,17 @@ void edr_local_evidence_cache_resolve_commands(const EdrBehaviorRecord *r,
 #if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
 #include "file_write_history_pilot.inc"
 #endif
+#if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_REGISTRY_CONTENT_PILOT)
+#include "registry_content_pilot.inc"
+#endif
 
 static void evidence_cache_close_locked(void) {
 #if defined(EDR_HAVE_SQLITE)
 #if defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
   file_write_history_pilot_close();
+#endif
+#if defined(EDR_ENABLE_REGISTRY_CONTENT_PILOT)
+  registry_content_pilot_close();
 #endif
   /* Completed slices are SQLite commits; remaining free pages are discovered
    * by normal startup maintenance, with no durable scheduler state to replay. */
@@ -8497,6 +8510,9 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
   }
 #if defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
   file_write_history_pilot_open();
+#endif
+#if defined(EDR_ENABLE_REGISTRY_CONTENT_PILOT)
+  registry_content_pilot_open();
 #endif
   evidence_cache_unlock();
   edr_egress_set_pmfe_association_validator(pmfe_association_validate,NULL);
@@ -9705,6 +9721,9 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
   }
   evidence_cache_lock();
   int64_t ts = record_time_ns(r);
+#if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_REGISTRY_CONTENT_PILOT)
+  registry_content_capture(r);
+#endif
   int store_candidate = evidence_should_store_record(r);
   int low_value_file_noise = evidence_is_low_value_file_noise(r);
   char candidate_id[160] = "";
@@ -9749,7 +9768,7 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
   }
   if (!store_candidate && !store_context && evidence_cache_pressure_active()) {
 #if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
-    if (pilot_unanchored) file_write_history_pilot_capture(r, 1);
+    if (pilot_unanchored) file_write_history_pilot_capture(r, 1, 1);
 #endif
     record_metric_drop(r, ts, EDR_EVIDENCE_PRESSURE_SKIPPED);
     s_status.pressure_dropped++;
@@ -9757,7 +9776,8 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
     goto done;
   }
 #if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
-  if (pilot_unanchored) file_write_history_pilot_capture(r, 0);
+  if (r->type == EDR_EVENT_FILE_WRITE)
+    file_write_history_pilot_capture(r, !pilot_unanchored && evidence_cache_pressure_active(), pilot_unanchored);
 #endif
   if (!store_candidate && !store_context && ordinary_aggregate_should_coalesce(r, ts)) {
     record_metric_drop(r, ts, EDR_EVIDENCE_COALESCED);
@@ -11521,6 +11541,7 @@ static int parent_context_quality(const char *value) {
 #if defined(EDR_HAVE_SQLITE)
 typedef struct {
   const EdrAlertWindowQuery *query;
+  const char *registry_content_key;
   EvidenceQueryDeadline deadline;
   uint64_t started_mono_ns;
   char owner[160], start[32], birth[32];
@@ -11668,6 +11689,9 @@ static int window_project_event(AlertWindowRead *r, const cJSON *event, int64_t 
       r->registry_missing = 1;
       return 0;
     }
+#ifdef EDR_ENABLE_REGISTRY_CONTENT_PILOT
+    if (r->registry_content_key && !edr_registry_content_key_equal(r->registry_content_key, key)) return 0;
+#endif
     if (strlen(key) >= sizeof(((EdrBehaviorRecord *)0)->reg_key_path) ||
         strlen(value) >= sizeof(((EdrBehaviorRecord *)0)->reg_value_name) || !manifest_utf8_valid(key) ||
         !manifest_utf8_valid(value))
@@ -11988,6 +12012,10 @@ static int window_gap(cJSON *list, const char *value) {
   return 0;
 }
 
+#ifdef EDR_ENABLE_REGISTRY_CONTENT_PILOT
+#include "registry_content_window.inc"
+#endif
+
 static int window_encode(AlertWindowRead *r, cJSON *root, char *out, size_t cap) {
   int found = r->owner[0] != 0;
   int paged = r->query->pre_snapshot_sha256 != NULL;
@@ -12016,6 +12044,12 @@ static int window_encode(AlertWindowRead *r, cJSON *root, char *out, size_t cap)
         (found && !manifest_add_registry_system_audit(root, r->registry_audit_sample)))
       return EDR_PARENT_CONTEXT_ERROR_STORAGE;
   }
+#ifdef EDR_ENABLE_REGISTRY_CONTENT_PILOT
+  else if (r->registry_content_key) {
+    int result = registry_content_window(r, root);
+    if (result) return result;
+  }
+#endif
   char *json = cJSON_PrintUnformatted(root);
   if (!json) return EDR_PARENT_CONTEXT_ERROR_STORAGE;
   size_t bytes = strlen(json);
@@ -12139,7 +12173,8 @@ static int alert_window_acquire_lock(const AlertWindowRead *read) {
 }
 #endif
 
-int edr_local_evidence_cache_query_alert_window_json(const EdrAlertWindowQuery *q, char *out, size_t cap) {
+static int query_alert_window_json(const EdrAlertWindowQuery *q, const char *registry_content_key,
+                                   char *out, size_t cap) {
   if (!out || !cap) return EDR_PARENT_CONTEXT_ERROR_INVALID;
   *out = 0;
   if (!q || !edr_window_page_valid(q) || !parent_context_scope_text(q->tenant_id, sizeof(((EdrBehaviorRecord *)0)->tenant_id)) ||
@@ -12159,6 +12194,7 @@ int edr_local_evidence_cache_query_alert_window_json(const EdrAlertWindowQuery *
   int64_t ms = q->expires_unix_ms - now;
   AlertWindowRead read = {0};
   read.query = q;
+  read.registry_content_key = registry_content_key;
   read.deadline.expires_ms = q->expires_unix_ms;
   read.started_mono_ns = alert_window_clock_ns();
   if (!read.started_mono_ns || read.started_mono_ns > UINT64_MAX - 2000000000ULL)
@@ -12171,6 +12207,13 @@ int edr_local_evidence_cache_query_alert_window_json(const EdrAlertWindowQuery *
     evidence_cache_unlock();
     return deadline_error;
   }
+#ifdef EDR_ENABLE_REGISTRY_CONTENT_PILOT
+  if (registry_content_key &&
+      (!s_registry_content.key[0] || !edr_registry_content_key_equal(s_registry_content.key, registry_content_key))) {
+    evidence_cache_unlock();
+    return EDR_PARENT_CONTEXT_ERROR_INVALID;
+  }
+#endif
   sqlite_u64_decimal(q->process_start_key, read.start);
   sqlite_u64_decimal(q->process_creation_filetime_100ns, read.birth);
   cJSON *root = cJSON_CreateObject();
@@ -12200,9 +12243,23 @@ done:
   evidence_cache_unlock();
   return rc;
 #else
+  (void)registry_content_key;
   return EDR_PARENT_CONTEXT_ERROR_STORAGE;
 #endif
 }
+
+int edr_local_evidence_cache_query_alert_window_json(const EdrAlertWindowQuery *q, char *out, size_t cap) {
+  return query_alert_window_json(q, NULL, out, cap);
+}
+
+#if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_REGISTRY_CONTENT_PILOT)
+int edr_local_evidence_cache_query_registry_content_json(
+    const EdrAlertWindowQuery *q, const char *key, char *out, size_t cap) {
+  if (!q || !q->kind || strcmp(q->kind, EDR_REGISTRY_TRANSITION_KIND) ||
+      q->pre_snapshot_sha256 || !edr_registry_content_key_valid(key)) return EDR_PARENT_CONTEXT_ERROR_INVALID;
+  return query_alert_window_json(q, key, out, cap);
+}
+#endif
 
 int edr_local_evidence_cache_query_parent_context_json(
     const EdrParentContextQuery *q, char *out, size_t cap) {

@@ -3,7 +3,7 @@
  * source fact without authorizing its candidate or inspecting its relatives. */
 #define FILE_HISTORY_TTL_NS INT64_C(14400000000000)
 #define FILE_HISTORY_POLL_NS UINT64_C(250000000)
-#define FILE_HISTORY_PATH_CAP 1024u
+#define FILE_HISTORY_PATH_CAP EDR_FILE_WRITE_HISTORY_PATH_CAP
 #define FILE_HISTORY_MAX_BYTES 8192u
 #define FILE_HISTORY_MAX_ROWS 50u
 #define FILE_HISTORY_APP_ID 1162105416  /* EDRH */
@@ -46,6 +46,12 @@ typedef struct {
   PilotFileRefusalKind reason;
 } PilotFileRefusal;
 
+typedef struct {
+  uint8_t identity[EDR_SHA256_DIGEST_LEN];
+  int64_t timestamp_ns;
+  EdrFileWriteRequest request;
+} PilotFileRequest;
+
 static struct {
   sqlite3 *db;
   char root[FILE_HISTORY_PATH_CAP];
@@ -55,6 +61,8 @@ static struct {
   uint64_t primary_limit;
   PilotFileWrite pending[FILE_HISTORY_WRITE_BATCH];
   size_t count;
+  PilotFileRequest pending_requests[FILE_HISTORY_WRITE_BATCH];
+  size_t request_count;
   PilotFileRefusal pending_refusals[16];
   size_t refusal_count;
   uint64_t next_poll_ns;
@@ -81,30 +89,25 @@ static int file_history_text(const char *s, size_t cap) {
   return end && end != s && edr_utf8_text_valid(s, (size_t)(end - s));
 }
 
-static int file_history_separator(char c) { return c == '\\' || c == '/'; }
-
-static unsigned char file_history_fold(unsigned char c) {
-  if (file_history_separator((char)c)) return '/';
-  if (c >= 'A' && c <= 'Z') return (unsigned char)(c + ('a' - 'A'));
-  return c;
-}
-
-static int file_history_has_dot_segment(const char *path) {
-  for (const char *p = path; *p; ++p) {
-    if (file_history_separator(*p) && p[1] == '.') {
-      const char *end = p + (p[2] == '.' ? 3 : 2);
-      if (!*end || file_history_separator(*end)) return 1;
-    }
-  }
-  return 0;
-}
-
 static int file_history_in_scope(const char *path, const char *root) {
-  size_t n = strlen(root);
-  for (size_t i = 0; i < n; ++i) {
-    if (!path[i] || file_history_fold((unsigned char)path[i]) != (unsigned char)root[i]) return 0;
-  }
-  return file_history_separator(path[n]) && path[n + 1] && !file_history_has_dot_segment(path);
+  return edr_file_write_path_in_scope(path, root, strlen(root));
+}
+
+static void file_history_request_id(uint8_t *identity, const char *tenant, const char *endpoint,
+                                    uint32_t pid, uint64_t start, uint64_t birth, int64_t stamp,
+                                    const char *source_id, const char *path) {
+  EdrSha256Ctx digest;
+  edr_sha256_init(&digest);
+  candidate_digest_text(&digest, "edr.file-write-source.v1");
+  candidate_digest_text(&digest, tenant);
+  candidate_digest_text(&digest, endpoint);
+  candidate_digest_u64(&digest, pid);
+  candidate_digest_u64(&digest, start);
+  candidate_digest_u64(&digest, birth);
+  candidate_digest_u64(&digest, (uint64_t)stamp);
+  candidate_digest_text(&digest, source_id);
+  candidate_digest_text(&digest, path);
+  edr_sha256_final(&digest, identity);
 }
 
 static void file_history_refused(const char *reason, size_t count) {
@@ -122,7 +125,7 @@ static void file_history_report(void) {
   }
 }
 
-static int file_history_headroom(void) {
+static int file_history_extra_headroom(uint64_t extra) {
   if (evidence_cache_pressure_active()) return 0;
   char companion[sizeof(s_file_history.primary_path) + 5u];
   snprintf(companion, sizeof(companion), "%s-wal", s_file_history.primary_path);
@@ -130,27 +133,23 @@ static int file_history_headroom(void) {
   snprintf(companion, sizeof(companion), "%s-shm", s_file_history.primary_path);
   used = edr_storage_add_bytes(used, path_size_bytes(companion));
   uint64_t limit = s_file_history.primary_limit;
-  return limit >= FILE_HISTORY_PHYSICAL_RESERVE &&
-         used <= limit - FILE_HISTORY_PHYSICAL_RESERVE &&
-         edr_storage_physical_admit(s_file_history.path, FILE_HISTORY_PHYSICAL_RESERVE, 0, NULL) == 0;
+  const uint64_t reserve = FILE_HISTORY_PHYSICAL_RESERVE + extra;
+  return limit >= reserve && used <= limit - reserve &&
+         edr_storage_physical_admit(s_file_history.path, reserve, 0, NULL) == 0;
 }
 
 static void file_write_history_pilot_open(void) {
-  const char *root = getenv("EDR_FILE_WRITE_HISTORY_PILOT_ROOT");
+  const char *root = getenv(EDR_FILE_WRITE_HISTORY_ROOT_ENV);
   if (!root || !*root) return;
-  size_t len = strlen(root);
-  if (len < 4u || len >= sizeof(s_file_history.root) ||
-      !((root[0] >= 'A' && root[0] <= 'Z') || (root[0] >= 'a' && root[0] <= 'z')) ||
-      root[1] != ':' || !file_history_separator(root[2]) ||
-      !manifest_utf8_valid(root) || file_history_has_dot_segment(root)) {
+  const size_t len = edr_file_write_scope_length(root);
+  if (!len || !manifest_utf8_valid(root)) {
     fprintf(stderr, "[file-write-history-pilot] expected an absolute lab directory below a drive root\n");
     return;
   }
-  while (len > 3u && file_history_separator(root[len - 1u])) --len;
-  if (len == 3u || !s_status.path[0]) return;
+  if (!s_status.path[0]) return;
   file_history_lock();
   for (size_t i = 0; i < len; ++i)
-    s_file_history.root[i] = (char)file_history_fold((unsigned char)root[i]);
+    s_file_history.root[i] = (char)edr_file_write_path_fold((unsigned char)root[i]);
   s_file_history.root[len] = '\0';
   EdrSha256Ctx digest;
   edr_sha256_init(&digest);
@@ -173,7 +172,7 @@ static void file_history_set_source(PilotFileSource *source, const EdrBehaviorRe
   source->event_ns = r->event_time_ns;
 }
 
-static void file_history_capture_locked(const EdrBehaviorRecord *r, int pressure) {
+static void file_history_capture_locked(const EdrBehaviorRecord *r, int pressure, int retain_history) {
   if (!s_file_history.path[0] || !file_history_text(r->file_path, sizeof(r->file_path)) ||
       !file_history_in_scope(r->file_path, s_file_history.root)) return;
   EdrWindowsEventPolicy policy;
@@ -186,11 +185,22 @@ static void file_history_capture_locked(const EdrBehaviorRecord *r, int pressure
       r->collector_evidence_gate[0] || !file_history_text(r->event_id, sizeof(r->event_id)) ||
       !file_history_text(r->tenant_id, sizeof(r->tenant_id)) ||
       !file_history_text(r->endpoint_id, sizeof(r->endpoint_id))) {
-    file_history_refused("source identity unavailable", 1u);
+    if (retain_history) file_history_refused("source identity unavailable", 1u);
     return;
   }
   int path_truncated = edr_behavior_source_field_truncated(r, "source.file_path") ||
                        edr_behavior_source_field_truncated(r, "file_path");
+  if (!pressure && !path_truncated && !edr_behavior_p0_source_quality_hard_reject(r) &&
+      strlen(r->file_path) < FILE_HISTORY_PATH_CAP && r->kernel_file_write &&
+      r->file_write_request.observed && r->file_write_request.event_version <= 1u &&
+      s_file_history.request_count < FILE_HISTORY_WRITE_BATCH) {
+    PilotFileRequest *request = &s_file_history.pending_requests[s_file_history.request_count++];
+    file_history_request_id(request->identity, r->tenant_id, r->endpoint_id, r->pid,
+        r->process_start_key, r->process_creation_filetime_100ns, r->event_time_ns, r->event_id, r->file_path);
+    request->timestamp_ns = r->event_time_ns;
+    request->request = r->file_write_request;
+  }
+  if (!retain_history) return;
   if (pressure || s_file_history.count == sizeof(s_file_history.pending) / sizeof(s_file_history.pending[0])) {
     file_history_refused(pressure ? "cache pressure" : "pending buffer full", 1u);
     /* Report only refusals with a source and a scoped path. The optional
@@ -220,10 +230,11 @@ static void file_history_capture_locked(const EdrBehaviorRecord *r, int pressure
   file_history_set_source(&row->source, r);
 }
 
-static void file_write_history_pilot_capture(const EdrBehaviorRecord *r, int pressure) {
+static void file_write_history_pilot_capture(const EdrBehaviorRecord *r, int pressure, int retain_history) {
   /* A P0/ingestion caller holding the main cache lock never waits for disk. */
-  if (r->type != EDR_EVENT_FILE_WRITE || !atomic_load(&s_file_history_enabled) || !file_history_try_lock()) return;
-  file_history_capture_locked(r, pressure);
+  if (r->type != EDR_EVENT_FILE_WRITE || (!retain_history && !r->file_write_request.observed) ||
+      !atomic_load(&s_file_history_enabled) || !file_history_try_lock()) return;
+  file_history_capture_locked(r, pressure, retain_history);
   file_history_unlock();
 }
 
@@ -467,10 +478,12 @@ static int file_history_flush_refusals(int64_t cutoff) {
   return rc == SQLITE_OK && append_at_capacity ? SQLITE_FULL : rc;
 }
 
+#include "file_write_request_pilot.inc"
+
 static void file_history_poll_locked(uint64_t now) {
   if (!s_file_history.path[0] || now < s_file_history.next_poll_ns) return;
   int prune = now >= s_file_history.next_prune_ns;
-  int has_pending = s_file_history.count || s_file_history.refusal_count;
+  int has_pending = s_file_history.count || s_file_history.refusal_count || s_file_history.request_count;
   if (!has_pending && prune && !s_file_history.db) {
     s_file_history.next_prune_ns = now + UINT64_C(60000000000);
     uint64_t bytes = path_size_bytes(s_file_history.path);
@@ -478,7 +491,7 @@ static void file_history_poll_locked(uint64_t now) {
   }
   if (!has_pending && !prune) return;
   s_file_history.next_poll_ns = now + FILE_HISTORY_POLL_NS;
-  if (!file_history_headroom()) {
+  if (!file_history_extra_headroom(0)) {
     if (s_file_history.count) file_history_refused("disk or cache headroom unavailable", s_file_history.count);
   } else {
     int rc = s_file_history.db ? SQLITE_OK : file_history_open_writer();
@@ -487,6 +500,8 @@ static void file_history_poll_locked(uint64_t now) {
       int64_t cutoff = wall > FILE_HISTORY_TTL_NS ? wall - FILE_HISTORY_TTL_NS : 0;
       if (s_file_history.count || prune) {
         rc = file_history_flush(cutoff, prune);
+        if (rc == SQLITE_FULL && file_history_reclaim_requests(s_file_history.db))
+          rc = file_history_flush(cutoff, prune);
         if (rc == SQLITE_FULL && file_history_reclaim_refusals(s_file_history.db))
           rc = file_history_flush(cutoff, prune);
       }
@@ -496,6 +511,9 @@ static void file_history_poll_locked(uint64_t now) {
           fprintf(stderr, "[file-write-history-pilot] refusal persistence failed: %s\n",
                   sqlite3_errstr(refusal_rc));
       }
+      if (rc == SQLITE_OK && (s_file_history.request_count || prune) &&
+          file_history_flush_requests(cutoff, prune) != SQLITE_OK)
+        fprintf(stderr, "[file-write-history-pilot] optional write-request evidence unavailable\n");
     }
     if (rc != SQLITE_OK) {
       if (s_file_history.count) file_history_refused(sqlite3_errstr(rc), s_file_history.count);
@@ -510,6 +528,7 @@ static void file_history_poll_locked(uint64_t now) {
   if (prune || s_file_history.next_prune_ns == 0)
     s_file_history.next_prune_ns = now + UINT64_C(60000000000);
   s_file_history.count = 0;
+  s_file_history.request_count = 0;
 }
 
 void edr_local_evidence_cache_poll_file_write_history_pilot(void) {
@@ -524,7 +543,7 @@ static void file_write_history_pilot_close(void) {
   /* Only cache lifecycle calls wait on this lock. A running maintenance
    * turn never acquires the original cache mutex. */
   file_history_lock();
-  if (s_file_history.count || s_file_history.refusal_count) {
+  if (s_file_history.count || s_file_history.refusal_count || s_file_history.request_count) {
     s_file_history.next_poll_ns = 0;
     file_history_poll_locked(edr_monotonic_ns());
   }
@@ -1010,7 +1029,7 @@ int edr_local_evidence_cache_query_file_write_history_json(
   if (!q || !file_history_text(q->tenant_id, sizeof(q->tenant_id)) ||
       !file_history_text(q->endpoint_id, sizeof(q->endpoint_id)) || !q->pid || !q->process_start_key ||
       !generation_birth_unix_ns(q->process_creation_filetime_100ns, &birth_ns) || q->from_ns <= 0 ||
-      q->until_ns < q->from_ns || q->until_ns - q->from_ns > FILE_HISTORY_TTL_NS ||
+      q->until_ns < q->from_ns || q->until_ns - q->from_ns > FILE_HISTORY_TTL_NS || q->include_request > 1u ||
       !q->limit || q->limit > FILE_HISTORY_MAX_ROWS || q->max_bytes < 512u ||
       q->max_bytes > FILE_HISTORY_MAX_BYTES || cap <= q->max_bytes || q->expires_unix_ms <= 0)
     return EDR_PARENT_CONTEXT_ERROR_INVALID;
@@ -1029,7 +1048,7 @@ int edr_local_evidence_cache_query_file_write_history_json(
   if (!db_path[0]) return EDR_PARENT_CONTEXT_ERROR_STORAGE;
 
   sqlite3 *db = NULL;
-  sqlite3_stmt *stmt = NULL;
+  sqlite3_stmt *stmt = NULL, *request_stmt = NULL;
   cJSON *root = NULL;
   FileHistoryReadRows collected = {0};
   unsigned refusals[FILE_HISTORY_REFUSAL_KINDS] = {0};
@@ -1103,7 +1122,16 @@ int edr_local_evidence_cache_query_file_write_history_json(
   }
   file_history_reconcile(&collected, sidecar_count, sidecar_only);
   root = cJSON_CreateObject();
-  if (!root || !cJSON_AddStringToObject(root, "schema", "edr.file-write-history.v1")) goto done;
+  if (!root || !cJSON_AddStringToObject(root, "schema",
+      q->include_request ? "edr.file-write-source.v1" : "edr.file-write-history.v1")) goto done;
+  if (q->include_request && have_sidecar) {
+    rc = sqlite3_open_v2(db_path, &db, file_history_open_flags(SQLITE_OPEN_READONLY), NULL);
+    if (rc == SQLITE_OK) rc = file_history_open_request_reader(db, &request_stmt);
+    if (rc != SQLITE_OK) {
+      fprintf(stderr, "[file-write-history-pilot] optional write-request read unavailable\n");
+      collected.partial = 1;
+    }
+  }
   cJSON *scope = cJSON_AddObjectToObject(root, "scope");
   cJSON *coverage = cJSON_AddStringToObject(root, "coverage_status", "unknown");
   cJSON *truncated = cJSON_AddFalseToObject(root, "output_truncated");
@@ -1119,7 +1147,9 @@ int edr_local_evidence_cache_query_file_write_history_json(
     if (!cJSON_AddStringToObject(row, "source_event_id", fact->id) ||
         !file_history_add_decimal(row, "event_time_ns", (uint64_t)fact->ns) ||
         !cJSON_AddStringToObject(row, "file_path", fact->path) ||
-        !cJSON_AddStringToObject(row, "file_path_quality", fact->quality) || !cJSON_AddItemToArray(rows, row)) {
+        !cJSON_AddStringToObject(row, "file_path_quality", fact->quality) ||
+        (q->include_request && !file_history_write_request_row(request_stmt, row, q, fact->id, fact->ns, fact->path)) ||
+        !cJSON_AddItemToArray(rows, row)) {
       cJSON_Delete(row);
       goto done;
     }
@@ -1168,6 +1198,7 @@ done:
   free(collected.rows);
   cJSON_Delete(root);
   sqlite3_finalize(stmt);
+  sqlite3_finalize(request_stmt);
   sqlite3_close(db);
   return result;
 }

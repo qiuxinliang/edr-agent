@@ -282,6 +282,35 @@ static ULONG edr_prop_u64(PEVENT_RECORD rec, PCWSTR prop_name, uint64_t *out) {
   return ERROR_SUCCESS;
 }
 
+#ifdef EDR_ENABLE_FILE_WRITE_HISTORY_PILOT
+static int edr_tdh_read_write_scalar(PEVENT_RECORD rec, PCWSTR property, void *value, ULONG width) {
+  PROPERTY_DATA_DESCRIPTOR descriptor = {0};
+  descriptor.PropertyName = (ULONGLONG)(ULONG_PTR)property;
+  descriptor.ArrayIndex = ULONG_MAX;
+  ULONG bytes = 0;
+  return EDR_TDH_GET_PROPERTY_SIZE(rec, 0, NULL, 1, &descriptor, &bytes) == ERROR_SUCCESS &&
+      bytes == width &&
+      EDR_TDH_GET_PROPERTY(rec, 0, NULL, 1, &descriptor, bytes, (PBYTE)value) == ERROR_SUCCESS;
+}
+
+int edr_tdh_kernel_file_extract_write_request(PEVENT_RECORD rec, EdrFileWriteRequest *out) {
+  if (!out) return 0;
+  *out = (EdrFileWriteRequest){0};
+  if (!rec || memcmp(&rec->EventHeader.ProviderId, &EDR_ETW_GUID_KERNEL_FILE, sizeof(GUID))) return 0;
+  const EVENT_DESCRIPTOR *d = &rec->EventHeader.EventDescriptor;
+  if (d->Id != 16u || d->Task != 16u || d->Opcode || d->Version > 1u ||
+      (d->Keyword & 0x220u) != 0x220u) return 0;
+  EdrFileWriteRequest request = {0};
+  if (!edr_tdh_read_write_scalar(rec, L"ByteOffset", &request.provider_byte_offset, sizeof(request.provider_byte_offset)) ||
+      !edr_tdh_read_write_scalar(rec, L"IOSize", &request.requested_bytes, sizeof(request.requested_bytes)) ||
+      !edr_tdh_read_write_scalar(rec, L"IOFlags", &request.io_flags, sizeof(request.io_flags))) return 0;
+  request.event_version = d->Version;
+  request.observed = 1;
+  *out = request;
+  return 1;
+}
+#endif
+
 int edr_tdh_kernel_file_extract_file_key(PEVENT_RECORD rec, uint64_t *out_file_key) {
   return edr_prop_u64(rec, L"FileKey", out_file_key) == ERROR_SUCCESS;
 }

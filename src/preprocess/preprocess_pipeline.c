@@ -1642,6 +1642,9 @@ static void process_ready_record(EdrBehaviorRecord br, const EdrEventSlot *slot,
     return;
   }
   edr_p0_rule_observe_validation_stage(&br, "telemetry_disposition", "ordinary_emit_requested");
+#ifdef EDR_ENABLE_REGISTRY_CONTENT_PILOT
+  edr_preprocess_project_registry_pilot_egress(&br);
+#endif
   emit_behavior_record(&br);
 }
 
@@ -1894,6 +1897,9 @@ static void *preprocess_main(void *arg) {
     edr_local_evidence_cache_poll_maintenance();
 #if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
     if (!atomic_load(&s_stop_preprocess)) edr_local_evidence_cache_poll_file_write_history_pilot();
+#endif
+#if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_REGISTRY_CONTENT_PILOT)
+    if (!atomic_load(&s_stop_preprocess)) edr_local_evidence_cache_poll_registry_content_pilot();
 #endif
     atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_CORRELATION, memory_order_relaxed);
     edr_correlation_poll_maintenance(0); /* 空闲期兜底排空注入 + 定期清扫 */

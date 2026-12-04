@@ -8,6 +8,9 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "edr/registry_transition.h"
+#ifdef EDR_ENABLE_FILE_WRITE_HISTORY_PILOT
+#include "edr/file_write_request.h"
+#endif
 
 /** 单条事件载荷上限（§2.3） */
 #define EDR_MAX_EVENT_PAYLOAD 4096u
@@ -141,7 +144,12 @@ typedef struct {
   uint8_t is_linux_inotify_object;
 #endif
   /* Only the Security 4657 builder supplies this independent of ETW1. */
-  EdrRegistryTransition registry_transition;
+  union {
+    EdrRegistryTransition registry_transition;
+#ifdef EDR_ENABLE_FILE_WRITE_HISTORY_PILOT
+    EdrFileWriteRequest file_write_request;
+#endif
+  };
 } EdrEventSlot;
 #if defined(_WIN64) && !defined(__cplusplus)
 _Static_assert(sizeof(EdrEventSlot) == 4216u, "event slot memory budget");

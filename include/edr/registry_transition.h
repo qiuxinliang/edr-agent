@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 /* Metadata from the Security 4657 audit presentation. No value, prefix,
  * digest, or physical registry storage size crosses this boundary. */
@@ -43,6 +44,9 @@ typedef struct {
   EdrRegistryTransitionSide after;
   uint8_t comparison;
   uint8_t default_name_observed;
+#ifdef EDR_ENABLE_REGISTRY_CONTENT_PILOT
+  uint8_t content_identity_observed;  /* pilot only; never serialized in metadata */
+#endif
 } EdrRegistryTransition;
 
 static inline int edr_registry_text_complete(uint8_t status) {
@@ -59,5 +63,42 @@ static inline uint64_t edr_registry_transition_decimal(const char *text, size_t 
   }
   return value;
 }
+
+
+#ifdef EDR_ENABLE_REGISTRY_CONTENT_PILOT
+#define EDR_REGISTRY_CONTENT_KEY_ENV "EDR_REGISTRY_CONTENT_PILOT_KEY"
+#define EDR_REGISTRY_CONTENT_KIND "registry_transition_content"
+#define EDR_REGISTRY_CONTENT_SCHEMA "edr.registry-transition-content.v1"
+#define EDR_REGISTRY_CONTENT_KEY_MAX 512u
+
+static inline unsigned char edr_registry_key_fold(unsigned char c) {
+  return c >= 'A' && c <= 'Z' ? (unsigned char)(c + 'a' - 'A') : c;
+}
+
+static inline int edr_registry_content_key_valid(const char *key) {
+  if (!key) return 0;
+  /* This local pilot uses one exact canonical ASCII key below HKLM or HKU. */
+  size_t length = 0, separators = 0;
+  for (; length <= EDR_REGISTRY_CONTENT_KEY_MAX && key[length]; ++length) {
+    unsigned char c = (unsigned char)key[length];
+    if (c < 0x20u || c > 0x7eu || c == '*' || c == '?' || c == '/') return 0;
+    if (c == '\\') {
+      if (!length || !key[length + 1] || key[length + 1] == '\\') return 0;
+      ++separators;
+    }
+  }
+  return length <= EDR_REGISTRY_CONTENT_KEY_MAX && separators >= 2u &&
+      (!strncmp(key, "HKLM\\", 5u) || !strncmp(key, "HKU\\", 4u));
+}
+
+static inline int edr_registry_content_key_equal(const char *a, const char *b) {
+  if (!a || !b) return 0;
+  while (*a && edr_registry_key_fold((unsigned char)*a) == edr_registry_key_fold((unsigned char)*b)) {
+    ++a;
+    ++b;
+  }
+  return *a == *b;
+}
+#endif
 
 #endif

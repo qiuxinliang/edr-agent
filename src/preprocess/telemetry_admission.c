@@ -5,6 +5,8 @@
 #include "edr/windows_event_policy.h"
 #include "baseline_context.h"
 #include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static _Atomic uint64_t s_baseline_rename_upload_skipped;
@@ -33,6 +35,30 @@ static int is_uncombined_tool_file(const EdrBehaviorRecord *r,
   edr_windows_event_policy_evaluate(r, &policy);
   return policy.applies && !policy.high_value && !policy.suspicious;
 }
+
+#ifdef EDR_ENABLE_REGISTRY_CONTENT_PILOT
+void edr_preprocess_project_registry_pilot_egress(EdrBehaviorRecord *record) {
+  if (!record || strcmp(record->reg_source, "security_4657")) return;
+  const char *key = getenv(EDR_REGISTRY_CONTENT_KEY_ENV);
+  if (!edr_registry_content_key_valid(key) ||
+      !edr_registry_content_key_equal(key, record->reg_key_path)) return;
+  /* The local detector and the separately authorized P0 projection consume
+   * the original source. Ordinary serialization cannot carry the pilot text
+   * either in its typed value field or in the derived decision context. */
+  record->reg_old_value_data[0] = 0;
+  record->reg_value_data[0] = 0;
+  if (!record->detection_context[0]) return;
+  cJSON *root = cJSON_ParseWithOpts(record->detection_context, NULL, 1);
+  cJSON *registry = cJSON_GetObjectItemCaseSensitive(root, "registry");
+  cJSON_DeleteItemFromObjectCaseSensitive(registry, "value_data");
+  cJSON_DeleteItemFromObjectCaseSensitive(registry, "old_value_data");
+  if (!cJSON_IsObject(root) ||
+      !cJSON_PrintPreallocated(root, record->detection_context, sizeof(record->detection_context), 0))
+    snprintf(record->detection_context, sizeof(record->detection_context),
+        "{\"schema\":\"agent_decision_v1\",\"context_error\":\"registry_pilot_redaction_failed\"}");
+  cJSON_Delete(root);
+}
+#endif
 
 int edr_preprocess_admit_telemetry(const EdrBehaviorRecord *record,
                                   const EdrDetectionDecision *decision) {
