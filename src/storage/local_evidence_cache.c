@@ -3,6 +3,7 @@
 #include "edr/validation_trace.h"
 #include "edr/local_evidence_cache.h"
 #include "edr/alert_window_page.h"
+#include "edr/alert_window_gap.h"
 #include "edr/command.h"
 #include "edr/storage_physical_guard.h"
 #include "edr/evidence_recall_manifest.h"
@@ -11572,6 +11573,7 @@ typedef struct {
   char snapshot[65];
   int64_t first_ns, last_ns;
   int64_t registry_audit_sample;
+  const char *gap_detail;
   cJSON *rows;
   unsigned examined;
   int pre_truncated, interrupted, activation_gap, registry_missing, scan_limited, output_truncated;
@@ -11603,6 +11605,7 @@ static int window_scope_json(const EdrAlertWindowQuery *q, cJSON *root) {
          manifest_add_u64_text(scope, "until_ns", (uint64_t)q->until_ns) &&
          manifest_add_u64(scope, "limit", q->limit) && manifest_add_u64(scope, "max_bytes", q->max_bytes);
   if (ok && !strcmp(q->kind, "network_port")) ok = manifest_add_u64(scope, "remote_port", q->remote_port);
+  if (ok && q->include_gap_detail) ok = cJSON_AddTrueToObject(scope, "include_gap_detail") != NULL;
   if (!ok || !q->pre_snapshot_sha256) return ok;
   cJSON *page = cJSON_AddObjectToObject(scope, "pre_page");
   return page && manifest_add_u64(page, "start_slot", q->pre_start_slot) &&
@@ -11921,6 +11924,11 @@ static int window_read_owner(AlertWindowRead *r) {
   r->activation_gap = !strcmp(q->kind, "file_write") &&
       (!strcmp(gap, "activation_gap") || !strncmp(gap, "activation_gap+", sizeof("activation_gap+") - 1u));
   r->interrupted = !strcmp(state, "interrupted") || (*gap && (!r->activation_gap || strcmp(gap, "activation_gap")));
+  if (q->include_gap_detail && r->interrupted) {
+    const char prefix[] = "activation_gap+";
+    r->gap_detail = edr_window_gap_detail(!strncmp(gap, prefix, sizeof(prefix) - 1u)
+        ? gap + sizeof(prefix) - 1u : gap);
+  }
   r->pre_truncated = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(bundle, "context_truncated"));
   if (edr_registry_audit_window(q->kind)) {
     if (q->from_ns > r->first_ns) r->first_ns = q->from_ns;
@@ -12051,6 +12059,7 @@ static int window_encode(AlertWindowRead *r, cJSON *root, char *out, size_t cap)
                  !manifest_add_u64_text(root, "window_until_ns", (uint64_t)r->last_ns))) ||
       (r->activation_gap && !window_gap(gaps, "activation_gap")) ||
       (r->interrupted && !window_gap(gaps, "window_interrupted")) ||
+      (found && r->gap_detail && !manifest_add_text(root, "window_gap_detail", r->gap_detail)) ||
       (r->pre_truncated && !window_gap(gaps, "pre_window_truncated")) ||
       (r->registry_missing && !window_gap(gaps, "registry_fields_missing")) ||
       !window_gap(gaps, found ? "unknown" : "owner_unavailable") ||

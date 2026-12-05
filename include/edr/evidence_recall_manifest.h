@@ -2,6 +2,7 @@
 #define EDR_EVIDENCE_RECALL_MANIFEST_H
 
 #include "cJSON.h"
+#include "edr/alert_window_gap.h"
 #include "edr/sha256.h"
 #include <stdint.h>
 #include <stdio.h>
@@ -9,21 +10,14 @@
 
 static inline int edr_evidence_window_metadata_valid(const char *state, const char *gap) {
   static const char *states[] = {"unknown", "active", "interrupted", "expired", "identity_unresolved"};
-  static const char *gaps[] = {"", "service_restart_gap", "window_capacity_replaced", "invalid_window_bounds",
-      "legacy_window_expired", "process_generation_unresolved", "parent_generation_unresolved", "legacy_activation_gap", "invalid_window_metadata",
-      "monotonic_clock_reset", "restart_after_window", "live_generation_unverified"};
-  int state_ok = 0, gap_ok = 0;
+  int state_ok = 0;
   if (!state || !gap) return 0;
-  /* Preserve one proven activation omission alongside the latest recovery
-   * cause. The suffix remains the same bounded enum, never arbitrary text. */
-  if (!strcmp(gap, "activation_gap")) gap_ok = 1;
-  else if (!strncmp(gap, "activation_gap+", 15)) {
-    gap += 15;
-    if (!gap[0]) return 0;
-  }
+  /* A proven activation omission can coexist with one later recovery cause. */
+  int combined = !strncmp(gap, "activation_gap+", 15);
+  if (combined) gap += 15;
   for (size_t i = 0; i < sizeof(states)/sizeof(states[0]); ++i) state_ok |= !strcmp(state, states[i]);
-  for (size_t i = 0; i < sizeof(gaps)/sizeof(gaps[0]); ++i) gap_ok |= !strcmp(gap, gaps[i]);
-  return state_ok && gap_ok;
+  return state_ok && ((!combined && !*gap) ||
+      (edr_window_gap_detail(gap) && (!combined || strcmp(gap, "activation_gap"))));
 }
 
 /* A projection boundary shared by local recall and the final signed-purpose

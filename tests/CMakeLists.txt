@@ -2417,6 +2417,10 @@ if(SQLite3_FOUND AND OpenSSL_FOUND)
     "import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run([sys.argv[1]],cwd=d.name,check=True)"
     $<TARGET_FILE:test_alert_window_signed_replay>)
   set_tests_properties(alert_window_signed_replay PROPERTIES TIMEOUT 30)
+  add_test(NAME alert_window_signed_gap_detail COMMAND ${Python3_EXECUTABLE} -c
+    "import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run([sys.argv[1], '--gap-detail'],cwd=d.name,check=True)"
+    $<TARGET_FILE:test_alert_window_signed_replay>)
+  set_tests_properties(alert_window_signed_gap_detail PROPERTIES TIMEOUT 30)
   add_test(NAME alert_window_signed_network_port COMMAND ${Python3_EXECUTABLE} -c
     "import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run([sys.argv[1]],cwd=d.name,check=True)"
     $<TARGET_FILE:test_alert_window_signed_replay>)

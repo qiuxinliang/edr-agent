@@ -4,6 +4,7 @@
 #include "cJSON.h"
 #include "edr/local_evidence_cache.h"
 #include "edr/alert_window_page.h"
+#include "edr/alert_window_gap.h"
 #include "edr/rtq_contract.h"
 #include <errno.h>
 #include <stdlib.h>
@@ -84,8 +85,11 @@ static inline int window_scope(const cJSON *request, EdrAlertWindowQuery *q) {
   q->source_event_id = window_string(request, "source_event_id");
   q->kind = window_string(request, "kind");
   int port_query = q->kind && !strcmp(q->kind, "network_port");
+  const cJSON *gap_detail = cJSON_GetObjectItemCaseSensitive(request, "include_gap_detail");
+  q->include_gap_detail = gap_detail != NULL;
   q->remote_port = 0;
-  if (cJSON_GetArraySize(request) != 13 + (page != NULL) + port_query ||
+  if ((gap_detail && (!cJSON_IsTrue(gap_detail) || edr_registry_transition_window(q->kind))) ||
+      cJSON_GetArraySize(request) != 13 + (page != NULL) + port_query + q->include_gap_detail ||
       (port_query ? page || !window_uint(request, "remote_port", 1, 65535, &q->remote_port)
                   : cJSON_GetObjectItemCaseSensitive(request, "remote_port") != NULL)) return 0;
   if (!window_identifier(q->tenant_id, sizeof(((EdrBehaviorRecord *)0)->tenant_id) - 1u) ||
@@ -123,7 +127,8 @@ static inline int window_same_scope(const EdrAlertWindowQuery *a, const EdrAlert
              !strcmp(a->previous_result_sha256, b->previous_result_sha256) : !b->pre_snapshot_sha256) &&
          !strcmp(a->tenant_id, b->tenant_id) && !strcmp(a->endpoint_id, b->endpoint_id) &&
          !strcmp(a->alert_id, b->alert_id) && !strcmp(a->source_event_id, b->source_event_id) &&
-         !strcmp(a->kind, b->kind) && a->remote_port == b->remote_port && a->pid == b->pid && a->limit == b->limit && a->max_bytes == b->max_bytes &&
+         !strcmp(a->kind, b->kind) && a->include_gap_detail == b->include_gap_detail &&
+         a->remote_port == b->remote_port && a->pid == b->pid && a->limit == b->limit && a->max_bytes == b->max_bytes &&
          a->from_ns == b->from_ns && a->until_ns == b->until_ns && a->source_time_ns == b->source_time_ns &&
          a->process_start_key == b->process_start_key &&
          a->process_creation_filetime_100ns == b->process_creation_filetime_100ns;

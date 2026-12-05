@@ -383,7 +383,65 @@ static void ordered_go_receipt(const char *envelope_path, const char *transport_
 #include "registry_content_pilot_cases.h"
 #endif
 
+static void signed_window_gap_detail(void) {
+  EdrConfig cfg = {0};
+  strcpy(cfg.agent.tenant_id, "t");
+  strcpy(cfg.agent.endpoint_id, "ep");
+  cfg.command.allow_rtq_readonly = 1;
+  edr_command_bind_config(&cfg);
+  assert(test_env("EDR_COMMAND_STATE_DIR", "gap-detail-command-state") == 0);
+  assert(test_env("EDR_SOAR_REPORT_ALWAYS", "1") == 0);
+  edr_egress_set_command_result_validator(edr_command_state_result_authorized);
+  assert(edr_local_evidence_cache_open_with_policy("synthetic-cache.db", 16, 1, 4) == 0);
+  int64_t stamp = transition_stamp();
+  char fact[65];
+  record_evidence(stamp, fact);
+  edr_local_evidence_cache_close();
+  EVP_PKEY *key = test_signer();
+  start_replay_executor();
+  const char *states[] = {"expired", "interrupted"};
+  const char *stored[] = {"restart_after_window", "activation_gap+window_capacity_replaced"};
+  const char *expected[] = {"restart_after_window", "window_capacity_replaced"};
+  for (unsigned i = 0; i < 2; ++i) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *stmt = NULL;
+    assert(sqlite3_open_v2("synthetic-cache.db", &db, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK);
+    assert(sqlite3_prepare_v2(db, "UPDATE p0_candidates SET context_window_state=?1, "
+        "context_window_gap_reason=?2 WHERE event_time_ns=?3 AND pid=42;", -1, &stmt, NULL) == SQLITE_OK);
+    assert(sqlite3_bind_text(stmt, 1, states[i], -1, SQLITE_STATIC) == SQLITE_OK &&
+           sqlite3_bind_text(stmt, 2, stored[i], -1, SQLITE_STATIC) == SQLITE_OK &&
+           sqlite3_bind_int64(stmt, 3, stamp) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_DONE &&
+           sqlite3_changes(db) == 1);
+    assert(sqlite3_finalize(stmt) == SQLITE_OK && sqlite3_close(db) == SQLITE_OK);
+    assert(edr_local_evidence_cache_open_with_policy("synthetic-cache.db", 16, 1, 4) == 0);
+    make_request(stamp);
+    cJSON *legacy = transition_signed(key, i ? "gap-capacity-legacy" : "gap-restart-legacy", 1);
+    assert(!cJSON_GetObjectItemCaseSensitive(legacy, "window_gap_detail"));
+    assert(!strcmp(fixture_string(legacy, "gap_reason"), "window_interrupted"));
+    size_t len = strlen(payload);
+    assert(len && payload[len - 1u] == '}' && len + sizeof(",\"include_gap_detail\":true}") <= sizeof(payload));
+    strcpy(payload + len - 1u, ",\"include_gap_detail\":true}");
+    cJSON *rich = transition_signed(key, i ? "gap-capacity-detailed" : "gap-restart-detailed", 1);
+    assert(!strcmp(fixture_string(rich, "window_gap_detail"), expected[i]));
+    assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(rich, "scope"), "include_gap_detail")));
+    assert(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(rich, "rows")) > 0);
+    cJSON_DeleteItemFromObjectCaseSensitive(rich, "window_gap_detail");
+    cJSON_DeleteItemFromObjectCaseSensitive(cJSON_GetObjectItemCaseSensitive(rich, "scope"), "include_gap_detail");
+    assert(cJSON_Compare(legacy, rich, 1));
+    cJSON_Delete(legacy);
+    cJSON_Delete(rich);
+    edr_local_evidence_cache_close();
+  }
+  assert(edr_command_executor_shutdown_timeout(1000));
+  EVP_PKEY_free(key);
+  edr_command_bind_config(NULL);
+}
+
 int main(int argc, char **argv) {
+  if (argc == 2 && !strcmp(argv[1], "--gap-detail")) {
+    signed_window_gap_detail();
+    return 0;
+  }
   if (argc == 3 && !strcmp(argv[1], "--registry-audit-observations")) {
     registry_audit_observation_replay(argv[2]);
     return 0;

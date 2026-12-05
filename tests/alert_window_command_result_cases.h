@@ -151,6 +151,31 @@ static int alert_window_command_results(void) {
                                          m.issued_at_unix_ms) != 0);
   assert_window_project(a, r, 1);
   assert_file_window_projection(*a, r, m.issued_at_unix_ms);
+  cJSON *gap_result = cJSON_Duplicate(r, 1);
+  CHECK(gap_result);
+  cJSON *gap_scope = cJSON_GetObjectItemCaseSensitive(gap_result, "scope");
+  cJSON *gap_list = cJSON_GetObjectItemCaseSensitive(gap_result, "gap_reasons");
+  CHECK(cJSON_AddStringToObject(gap_result, "window_gap_detail", "window_capacity_replaced"));
+  CHECK(cJSON_AddItemToArray(gap_list, cJSON_CreateString("window_interrupted")));
+  assert_window_project(a, gap_result, 0); /* Not part of the legacy authorization. */
+  CHECK(cJSON_AddTrueToObject(gap_scope, "include_gap_detail"));
+  char *gap_request = cJSON_PrintUnformatted(gap_scope);
+  EdrCommandResultAuthorization gap_auth = *a;
+  CHECK(gap_request && !edr_command_result_bind_contract(&gap_auth, (const uint8_t *)gap_request,
+        strlen(gap_request), m.issued_at_unix_ms));
+  cJSON_free(gap_request);
+  assert_window_project(&gap_auth, gap_result, 1);
+  cJSON *specific = cJSON_GetObjectItemCaseSensitive(gap_result, "window_gap_detail");
+  CHECK(cJSON_SetValuestring(specific, "synthetic_private_detail"));
+  assert_window_project(&gap_auth, gap_result, 0);
+  CHECK(cJSON_SetValuestring(specific, "restart_after_window"));
+  cJSON_DeleteItemFromArray(gap_list, 1);
+  assert_window_project(&gap_auth, gap_result, 0); /* No interruption in the receipt. */
+  cJSON_DeleteItemFromObjectCaseSensitive(gap_result, "window_gap_detail");
+  assert_window_project(&gap_auth, gap_result, 1); /* No exact reason is valid. */
+  cJSON_DeleteItemFromObjectCaseSensitive(gap_scope, "include_gap_detail");
+  assert_window_project(&gap_auth, gap_result, 0); /* Cannot rewrite the signed intent. */
+  cJSON_Delete(gap_result);
   cJSON *port_result = cJSON_Duplicate(r, 1);
   CHECK(port_result);
   cJSON *port_scope = cJSON_GetObjectItemCaseSensitive(port_result, "scope");

@@ -413,6 +413,8 @@ typedef struct {
   const char *pre_snapshot_sha256, *previous_task_id, *previous_result_sha256;
   /* Exact remote port only for network_port; zero for the original kinds. */
   uint32_t remote_port;
+  /* Opt-in in the signed scope; old requests keep the original receipt. */
+  int include_gap_detail;
 } EdrAlertWindowQuery;
 int edr_local_evidence_cache_query_alert_window_json(
     const EdrAlertWindowQuery *query, char *out, size_t cap);
