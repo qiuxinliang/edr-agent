@@ -17,7 +17,7 @@ import stat
 import tempfile
 import zipfile
 
-from package_linux_native import native_members, validate_elf
+from package_linux_native import native_members, runtime_member_role, runtime_profile, validate_elf
 
 
 MAX_PACKAGE_BYTES = 256 * 1024 * 1024
@@ -55,20 +55,33 @@ def prepare(native_zip: Path, arch: str, output: Path, source: Path) -> dict:
     with zipfile.ZipFile(native_zip) as zipped:
         infos = zipped.infolist()
         names = [info.filename for info in infos]
-        if len(names) != len(set(names)) or not required <= set(names) or set(names) - required - {"agent.toml"}:
+        all_names = set(names)
+        extras = all_names - required - {"agent.toml"}
+        if len(names) != len(all_names) or not required <= all_names or any(
+            not name.startswith("runtime/") for name in extras
+        ):
             raise ValueError("native ZIP must contain exactly the native Linux release assets")
+        runtime_profile(extras)
         total = 0
         for info in infos:
             mode = info.external_attr >> 16
+            role = runtime_member_role(info.filename)
             if info.is_dir() or stat.S_ISLNK(mode) or (stat.S_IFMT(mode) not in (0, stat.S_IFREG)):
                 raise ValueError(f"non-regular native ZIP member: {info.filename}")
             if mode & 0o7000:
                 raise ValueError(f"special permission bits on native ZIP member: {info.filename}")
-            if info.flag_bits & 1 or not 0 < info.file_size <= MAX_MEMBER_BYTES:
+            if info.flag_bits & 1 or info.file_size > MAX_MEMBER_BYTES or (role != "data" and info.file_size == 0):
                 raise ValueError(f"empty, encrypted or oversized native ZIP member: {info.filename}")
             total += info.file_size
             if total > MAX_EXPANDED_BYTES:
                 raise ValueError("native ZIP exceeds expanded release size limit")
+            if role is not None and mode & 0o022:
+                raise ValueError(f"unsafe portable runtime member mode: {info.filename}")
+            if role in ("library", "native"):
+                with zipped.open(info) as member:
+                    validate_elf(member.read(20), info.filename, arch)
+            if role == "native" and not mode & 0o100:
+                raise ValueError(f"native executable has no owner execute permission: {info.filename}")
         contents = {info.filename: zipped.read(info) for info in infos}
     for name in ELF_MEMBERS:
         validate_elf(contents[name][:20], name, arch)
