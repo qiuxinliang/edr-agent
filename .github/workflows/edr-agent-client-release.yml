@@ -80,7 +80,12 @@ env:
   EDR_UPGRADE_CLASS_OVERRIDE: ${{ github.event_name == 'workflow_dispatch' && inputs.upgrade_class || 'auto' }}
   P0_TEST_INPUTS_REF: ${{ inputs.p0_test_inputs_ref || vars.P0_TEST_INPUTS_REF }}
   # These exact validation drafts preserve the same registry pilot build capability.
-  EDR_REGISTRY_CONTENT_VALIDATION: ${{ github.event_name == 'workflow_dispatch' && ((github.ref == 'refs/heads/codex/win-3.2.763-registry-acl-validation' && inputs.version == '3.2.763') || (github.ref == 'refs/heads/codex/window-gap-receipt-detail' && inputs.version == '3.2.764')) && inputs.release_mode == 'unsigned' && inputs.package_scope == 'headless' && inputs.candidate && inputs.validation_only }}
+  EDR_REGISTRY_CONTENT_VALIDATION: >-
+    ${{ github.event_name == 'workflow_dispatch' &&
+      ((github.ref == 'refs/heads/codex/win-3.2.763-registry-acl-validation' && inputs.version == '3.2.763') ||
+       (github.ref == 'refs/heads/codex/window-gap-receipt-detail' && inputs.version == '3.2.764') ||
+       (github.ref == 'refs/heads/codex/win-3.2.765-gap-capability-validation' && inputs.version == '3.2.765')) &&
+      inputs.release_mode == 'unsigned' && inputs.package_scope == 'headless' && inputs.candidate && inputs.validation_only }}
 
 jobs:
   prepare-release:
@@ -93,8 +98,12 @@ jobs:
       p0_test_inputs_sha256: ${{ steps.p0-inputs.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v6
-      - name: Reject non-draft use of either registry-content candidate
-        if: (github.ref == 'refs/heads/codex/win-3.2.763-registry-acl-validation' || env.EDR_AGENT_RELEASE_TAG == 'win_3.2.763' || github.ref == 'refs/heads/codex/window-gap-receipt-detail' || env.EDR_AGENT_RELEASE_TAG == 'win_3.2.764') && env.EDR_REGISTRY_CONTENT_VALIDATION != 'true'
+      - name: Reject non-draft use of registry-content candidates
+        if: >-
+          (github.ref == 'refs/heads/codex/win-3.2.763-registry-acl-validation' || env.EDR_AGENT_RELEASE_TAG == 'win_3.2.763' ||
+           github.ref == 'refs/heads/codex/window-gap-receipt-detail' || env.EDR_AGENT_RELEASE_TAG == 'win_3.2.764' ||
+           github.ref == 'refs/heads/codex/win-3.2.765-gap-capability-validation' || env.EDR_AGENT_RELEASE_TAG == 'win_3.2.765') &&
+          env.EDR_REGISTRY_CONTENT_VALIDATION != 'true'
         shell: bash
         run: |
           printf '%s\n' 'Registry-content validation requires manual dispatch on the exact candidate branch with its matching version and unsigned Headless validation-only mode.' >&2
