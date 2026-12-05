@@ -47,7 +47,7 @@ WINDOWS_EXPECTED = {
     "windows_installer_acl_behavior", "windows_installer_health_behavior",
     "openssl_tls_handshake", "windows_task_exit_behavior", "windows_task_trace_environment",
     "validation_trace_contract",
-    "egress_command_delivery_mtls", "egress_receiver_resources",
+    "egress_request_policy", "egress_command_delivery_mtls", "egress_receiver_resources",
     "windows_headless_log_stream_initialization",
 }
 RUNTIME_EXPECTED = {

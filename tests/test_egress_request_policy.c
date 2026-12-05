@@ -1,5 +1,6 @@
 #include "edr/egress_request_policy.h"
 #include "edr/agent_update_manifest.h"
+#include "edr/command_result_json.h"
 #include "../src/core/evidence_cache_health_json.h"
 #include "cJSON.h"
 #ifdef NDEBUG
@@ -772,7 +773,64 @@ static void test_readonly_capability_projection(const char *capability) {
     cJSON_Delete(out); free(wire);
   }
 }
+static void test_alert_window_gap_detail_health_projection(void) {
+  const struct {
+    const char *group;
+    const char *entry;
+    const char *value;
+    int expected;
+  } cases[] = {
+    {"commands", EDR_ALERT_WINDOW_COMMAND, "true", 1},
+    {"commands", EDR_ALERT_WINDOW_COMMAND, "false", 0},
+    {"commands", EDR_ALERT_WINDOW_COMMAND, NULL, -1},
+    {"commands", EDR_ALERT_WINDOW_COMMAND, "\"true\"", -1},
+    {"commands", EDR_ALERT_WINDOW_COMMAND, "1", -1},
+    {"commands", EDR_ALERT_WINDOW_COMMAND, "null", -1},
+    {"commands", EDR_ALERT_WINDOW_COMMAND, "{\"detail\":true}", -1},
+    {"commands", "parent_context_query_v1", "true", -1},
+    {"features", "pcre2", "true", -1}
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    const char *value = cases[i].value;
+    char body[640], reason[128];
+    int written = snprintf(body, sizeof(body),
+        "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p\","
+        "\"engine_health\":{\"capability_manifest\":{\"%s\":{\"%s\":{"
+        "\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":true,"
+        "\"runtime_status\":\"healthy\"%s%s}}}}}",
+        cases[i].group, cases[i].entry,
+        value ? ",\"window_gap_detail_v1\":" : "", value ? value : "");
+    assert(written > 0 && (size_t)written < sizeof(body));
+    char *wire = edr_egress_health_project(body, reason, sizeof(reason));
+    assert(wire);
+    cJSON *out = cJSON_Parse(wire); assert(out);
+    cJSON *health = cJSON_GetObjectItemCaseSensitive(out, "engine_health");
+    cJSON *manifest = cJSON_GetObjectItemCaseSensitive(health, "capability_manifest");
+    cJSON *group = cJSON_GetObjectItemCaseSensitive(manifest, cases[i].group);
+    cJSON *entry = cJSON_GetObjectItemCaseSensitive(group, cases[i].entry);
+    const cJSON *field = cJSON_GetObjectItemCaseSensitive(entry, "window_gap_detail_v1");
+    if (cases[i].expected >= 0) {
+      assert(cJSON_IsBool(field) && cJSON_IsTrue(field) == cases[i].expected);
+    } else {
+      assert(field == NULL);
+    }
+    assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(entry, "policy_enabled")));
+    assert(cJSON_GetArraySize(entry) == (cases[i].expected >= 0 ? 5 : 4));
+    check_health_routes(out, 1);
+    cJSON *raw = cJSON_Parse(body); assert(raw);
+    check_health_routes(raw, value == NULL || cases[i].expected >= 0);
+    cJSON_Delete(raw); cJSON_Delete(out); free(wire);
+  }
+  /* A client can also remove the optional flag on the next delta. */
+  const char *removed = "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p\","
+      "\"engine_health\":{},\"engine_health_update\":{\"version\":2,\"base\":\"rev\",\"removed\":["
+      "\"/capability_manifest/commands/" EDR_ALERT_WINDOW_COMMAND "/window_gap_detail_v1\"]}}";
+  assert(check("POST", "ingest/engine-health/delta", removed) == 0);
+}
+
 int main(void) {
+  test_alert_window_gap_detail_health_projection();
+  test_readonly_capability_projection(EDR_ALERT_WINDOW_COMMAND);
   test_readonly_capability_projection("listener_summary_v1");
   test_readonly_capability_projection("containment_observation_v2");
   test_linux_sensor_projection();
