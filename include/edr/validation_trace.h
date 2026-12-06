@@ -20,6 +20,17 @@ int edr_validation_trace_start_parent(const char *path, const char *image, unsig
 void edr_validation_trace_start_from_env(void);
 /* Observation-cost guard only; never detection/admission/ACK authority. */
 int edr_validation_trace_enabled(void);
+/* Process-start/alert-window metadata only. No encoder or request observer. */
+int edr_validation_trace_window_enabled(void);
+void edr_validation_trace_process_start(const EdrSensorInterestEvent *target,
+    int64_t source_ns, unsigned id, unsigned opcode, unsigned version,
+    const char *reason);
+/* Called only after a candidate transaction commits. One row for each
+ * published role, or a reason with owner_pid=0 when nothing was published.
+ * The local candidate ID is hashed; it can include the endpoint ID. */
+void edr_validation_trace_window(const EdrBehaviorRecord *record,
+    const char *candidate_id, uint32_t owner_pid, uint64_t owner_birth,
+    uint64_t owner_key, int64_t from_ns, int64_t until_ns, const char *reason);
 void edr_validation_trace_event(const EdrBehaviorRecord *record,
                               const char *stage, const char *reason);
 /* Compare only values from this same captured record around an owning

@@ -165,7 +165,42 @@ static void test_stop_target_fields(void) {
   puts("typed Stop target fields: exact widths, missing/alias identities, bad times and descriptors rejected");
 }
 
+static void test_diagnostic_start_target(void) {
+  const uint32_t pid = 741u;
+  const uint64_t wide_pid = pid, birth = UINT64_C(134359259706010050), logger_key = 999u;
+  const WCHAR image[] = L"\\Device\\Volume\\Fixture\\truth.exe";
+  int64_t errors, successes, missing, errors_after, successes_after, missing_after;
+  edr_tdh_win_get_property_stats_ext(&errors, &successes, &missing);
+  for (unsigned fault = 0; fault <= 8u; ++fault) {
+    EVENT_RECORD event = {0}; EdrSensorInterestEvent target;
+    event.EventHeader.ProviderId = fault == 1u ? EDR_ETW_GUID_SECURITY_AUDIT : EDR_ETW_GUID_KERNEL_PROCESS;
+    event.EventHeader.ProcessId = 4u;
+    event.EventHeader.EventDescriptor.Id = fault == 2u ? 2u : 1u;
+    event.EventHeader.EventDescriptor.Opcode = fault == 3u ? 2u : 1u;
+    event.EventHeader.EventDescriptor.Version = fault == 4u ? 5u : 4u;
+    s_record = &event; s_count = 0u;
+    if (fault != 5u) {
+      if (fault == 6u) add(L"ProcessID", &wide_pid, sizeof(wide_pid));
+      else add(L"ProcessID", &pid, sizeof(pid));
+    }
+    add(L"CreateTime", &birth, fault == 7u ? 4u : sizeof(birth));
+    add(L"ProcessStartKey", &logger_key, sizeof(logger_key));
+    if (fault != 8u) add(L"ImageName", image, sizeof(image));
+    int ok = edr_tdh_diagnostic_process_start(&event, &target);
+    assert(!!ok == (fault == 0u));
+    if (ok) {
+      assert(target.type == EDR_EVENT_PROCESS_CREATE && target.pid == pid);
+      assert(target.process_creation_filetime_100ns == birth && !target.process_start_key);
+      assert(!strcmp(target.process_name, "truth.exe"));
+    }
+  }
+  /* Extra diagnostic lookups are not part of product TDH health. */
+  edr_tdh_win_get_property_stats_ext(&errors_after, &successes_after, &missing_after);
+  assert(errors == errors_after && successes == successes_after && missing == missing_after);
+}
+
 int main(void) {
+  test_diagnostic_start_target();
   test_stop_target_fields();
   for (int security_audit = 0; security_audit <= 1; ++security_audit) {
     test_payload(16u, 0, L'x', security_audit);

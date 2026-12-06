@@ -208,6 +208,70 @@ static void parent_identity_contract(void) {
   assert(footer_value(s, "drop_format") == 1u && footer_value(s, "dropped") == 1u);
   assert(!strstr(s, "\"kind\":\"request\"")); free(s); remove(path);
 }
+static void window_metadata_contract(void) {
+  char path[1024], hash[65]; path_for(path, sizeof(path), 12); remove(path);
+  set_trace_env("EDR_VALIDATION_TRACE_PATH", path);
+  set_trace_env("EDR_VALIDATION_TRACE_IMAGE", "truth.exe");
+  set_trace_env("EDR_VALIDATION_TRACE_PURPOSE", "window_metadata");
+  edr_validation_trace_start_from_env();
+  assert(edr_validation_trace_window_enabled());
+  EdrSensorInterestEvent target = {0};
+  target.type = EDR_EVENT_PROCESS_CREATE; target.pid = 42u;
+  target.process_creation_filetime_100ns = 134000000000000000ULL;
+  target.process_start_key = 991u; /* Raw/interest must never log the header key. */
+  strcpy(target.process_name, "truth.exe");
+  const int64_t ns = 1750000000000000000LL;
+  edr_validation_trace_process_start(NULL, ns, 1u, 1u, 4u, "observed");
+  edr_validation_trace_process_start(&target, ns, 1u, 1u, 4u, "observed");
+  edr_validation_trace_interest(&target, ns, "event_bus", "published");
+  EdrBehaviorRecord r = {0};
+  r.type = EDR_EVENT_PROCESS_CREATE; r.pid = target.pid; r.event_time_ns = ns;
+  r.process_creation_filetime_100ns = target.process_creation_filetime_100ns;
+  strcpy(r.event_id, "e-a-b-c");
+  strcpy(r.exe_path, "C:\\private-dir\\truth.exe");
+  strcpy(r.username, "private-user"); strcpy(r.cmdline, "private-cmd");
+  edr_validation_trace_event(&r, "normalized", "decoded");
+  r.process_start_key = 992u;
+  edr_validation_trace_event(&r, "actor_binding", "kernel_process_live_verified");
+  edr_validation_trace_event(&r, "process_coalescer", "waiting");
+  edr_validation_trace_event(&r, "p0_evaluation", "proven_miss");
+  edr_validation_trace_event(&r, "p0_reason", "private-token");
+  edr_validation_trace_event(&r, "candidate_eligibility", "eligible");
+  edr_validation_trace_window(&r, "private-candidate-id", r.pid, r.process_creation_filetime_100ns,
+                              r.process_start_key, ns, ns + 60, "window_published");
+  edr_validation_trace_window(&r, "private-other-id", 0u, 0u, 0u, 0, 0, "process_generation_unresolved");
+  const uint8_t wire[] = {0xaa, 0xbb, 0xcc};
+  edr_validation_trace_parent_wire(&r, 17u, 0u, 0u, 0u, "private-rule", NULL);
+  edr_validation_trace_bind(&r, "private-batch", wire, sizeof(wire));
+  edr_validation_trace_request("private-batch", wire, sizeof(wire), "application/x-protobuf");
+  r.type = EDR_EVENT_FILE_WRITE; edr_validation_trace_event(&r, "local_retention", "context_committed");
+  r.type = EDR_EVENT_PROCESS_CREATE; r.process_start_key++;
+  edr_validation_trace_event(&r, "p0_evaluation", "emitted");
+  r.process_start_key--; r.exe_path[0] = '\0'; strcpy(r.parent_name, "truth.exe");
+  r.process_creation_filetime_100ns++;
+  edr_validation_trace_event(&r, "p0_evaluation", "emitted");
+  r.process_creation_filetime_100ns = 0;
+  edr_validation_trace_event(&r, "p0_evaluation", "emitted");
+  edr_validation_trace_stop(); assert(!edr_validation_trace_window_enabled());
+  char *s = read_all(path);
+  assert(strstr(s, "\"purpose\":\"window_metadata\""));
+  assert(!strstr(s, "private-") && !strstr(s, "body_hex") && !strstr(s, "\"kind\":\"encoded\"") &&
+         !strstr(s, "\"kind\":\"request\"") && !strstr(s, "context_committed") && !strstr(s, "emitted"));
+  stage_has(s, "collector_source", "\"provider\":\"kernel_process\",\"descriptor_id\":1,\"opcode\":1,\"version\":4");
+  stage_has(s, "event_bus", "\"start_key\":\"0\"");
+  stage_has(s, "actor_binding", "\"start_key\":\"992\"");
+  stage_has(s, "p0_reason", "\"reason\":\"reason_unavailable\"");
+  stage_has(s, "window_published", "\"owner_pid\":42,\"owner_birth\":\"134000000000000000\",\"owner_start_key\":\"992\"");
+  stage_has(s, "window_not_published", "\"reason\":\"process_generation_unresolved\"");
+  assert(edr_sha256_hex((const uint8_t *)"private-candidate-id", strlen("private-candidate-id"), hash) == 0);
+  stage_has(s, "window_published", hash);
+  assert(footer_value(s, "unattributed_source") == 1u && footer_value(s, "drop_identity") == 1u);
+  assert(event_rows(s) == 10u && footer_value(s, "persisted_events") == event_rows(s));
+  free(s); remove(path);
+  set_trace_env("EDR_VALIDATION_TRACE_PATH", NULL);
+  set_trace_env("EDR_VALIDATION_TRACE_IMAGE", NULL);
+  set_trace_env("EDR_VALIDATION_TRACE_PURPOSE", NULL);
+}
 int main(void) {
   char path[1024], hash[65]; path_for(path,sizeof(path),1); remove(path);
   assert(edr_validation_trace_start(path,"bad/name.exe",300)==-1);
@@ -271,5 +335,6 @@ int main(void) {
   for(unsigned i=0;i<5;i++) edr_validation_trace_request("batch-1",body,1024*1024,"application/x-protobuf");
   free(body);edr_validation_trace_stop();s=read_all(path);assert(strstr(s,"\"dropped\":2"));free(s);remove(path);
   parent_identity_contract();
+  window_metadata_contract();
   puts("bounded validation trace contracts passed");return 0;
 }

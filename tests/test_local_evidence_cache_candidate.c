@@ -16357,6 +16357,7 @@ int main(int argc, char **argv) {
   }
 #endif
   if (argc == 2 && !strcmp(argv[1], "--alert-window-recall")) {
+    test_window_metadata_commit_boundary();
     test_alert_window_recall();
     test_alert_window_pre_page();
     test_registry_source_fidelity(); return 0;

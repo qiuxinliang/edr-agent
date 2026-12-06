@@ -4305,6 +4305,19 @@ static int edr_collector_observe_process_stop(PEVENT_RECORD record) {
   return result;
 }
 
+static void edr_collector_trace_process_start(PEVENT_RECORD record, uint64_t ns,
+                                               const char *reason) {
+  if (!edr_validation_trace_window_enabled() ||
+      memcmp(&record->EventHeader.ProviderId, &EDR_ETW_GUID_KERNEL_PROCESS, sizeof(GUID)) != 0)
+    return;
+  const EVENT_DESCRIPTOR *d = &record->EventHeader.EventDescriptor;
+  if (d->Id != 1u && d->Opcode != 1u) return;
+  EdrSensorInterestEvent target;
+  int attributed = edr_tdh_diagnostic_process_start(record, &target);
+  edr_validation_trace_process_start(attributed ? &target : NULL, (int64_t)ns,
+                                     d->Id, d->Opcode, d->Version, reason);
+}
+
 static void edr_collector_decode_mapped_event(PEVENT_RECORD event_record, EdrEventType ty,
                                               const char *tag, uint64_t timestamp_ns) {
   EdrSensorInterestEvent interest_event;
@@ -4427,6 +4440,8 @@ static void edr_collector_decode_mapped_event(PEVENT_RECORD event_record, EdrEve
         memcpy(interest_event.path, file_read_path, file_read_path_len + 1u);
       }
       if (!is_network && edr_agent_self_suppress_interest(&interest_event, event_record, timestamp_ns)) {
+        if (ty == EDR_EVENT_PROCESS_CREATE)
+          edr_collector_trace_process_start(event_record, timestamp_ns, "self_suppressed");
         edr_agent_self_count_drop_source(EDR_AGENT_SELF_DROP_INTEREST);
         return;
       }
@@ -4454,6 +4469,8 @@ static void edr_collector_decode_mapped_event(PEVENT_RECORD event_record, EdrEve
                     : edr_tdh_build_slot_payload_observed(event_record, tag, slot.data,
                         EDR_MAX_EVENT_PAYLOAD, ty, &slot.registry_name_observation);
   if (plen == 0) {
+    if (ty == EDR_EVENT_PROCESS_CREATE)
+      edr_collector_trace_process_start(event_record, timestamp_ns, "slot_payload_unavailable");
     edr_etw_observability_on_slot_payload_empty();
     if (is_file_io && ty != EDR_EVENT_FILE_READ && ty != EDR_EVENT_FILE_WRITE)
       edr_collector_file_context_failure(ty, "payload_unavailable");
@@ -4542,6 +4559,8 @@ static void edr_collector_decode_mapped_event(PEVENT_RECORD event_record, EdrEve
                                           have_network_interest ? &interest_event : NULL);
   if (!edr_collector_should_admit_slot(&slot, have_network_interest ? &interest_event : NULL,
                                        is_network ? &network_trace : NULL)) {
+    if (ty == EDR_EVENT_PROCESS_CREATE)
+      edr_collector_trace_process_start(event_record, timestamp_ns, "slot_rejected");
     if (is_network) edr_network_trace_finish(&network_trace);
     edr_collector_note_drop(EDR_COLLECTOR_DROP_SLOT_ADMISSION);
     return;
@@ -4563,6 +4582,9 @@ static void edr_collector_decode_mapped_event(PEVENT_RECORD event_record, EdrEve
   int published = edr_event_bus_try_push(s_bus, &slot);
   if (have_interest) edr_validation_trace_interest(&interest_event, (int64_t)timestamp_ns,
       "event_bus", published ? "published" : "rejected");
+  else if (ty == EDR_EVENT_PROCESS_CREATE)
+    edr_collector_trace_process_start(event_record, timestamp_ns,
+                                      published ? "bus_published" : "bus_rejected");
   if (!published) {
     s_health.queue_dropped++;
     if (ty == EDR_EVENT_FILE_READ && slot.p0_critical) {
@@ -4753,18 +4775,22 @@ static VOID WINAPI edr_event_record_callback(PEVENT_RECORD event_record) {
           event_record, 0u, file_key, NULL,
           EDR_P0_FILE_READ_REASON_EVENT_TIME_UNAVAILABLE);
     }
+    edr_collector_trace_process_start(event_record, 0u, "timestamp_unavailable");
     s_health.etw_prefilter_dropped++;
     return;
   }
   EdrEventType ty;
   const char *tag;
   if (!edr_map_type_and_tag(event_record, &ty, &tag)) {
+    edr_collector_trace_process_start(event_record, event_ns, "unmapped");
     s_health.etw_prefilter_dropped++;
     /* Unmapped provider events are an intentional ETW prefilter decision,
      * not a failed collection attempt. */
     return;
   }
 
+  if (ty == EDR_EVENT_PROCESS_CREATE)
+    edr_collector_trace_process_start(event_record, event_ns, "observed");
   if (ty == EDR_EVENT_FILE_READ &&
       edr_agent_self_suppress_file_read_source(event_record, event_ns)) return;
 

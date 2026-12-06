@@ -725,13 +725,42 @@ static int edr_tcpip_listener_descriptor(PEVENT_RECORD rec) {
   return rec && memcmp(&rec->EventHeader.ProviderId, &EDR_ETW_GUID_MICROSOFT_TCPIP, sizeof(GUID)) == 0 &&
       rec->EventHeader.EventDescriptor.Id == 1123u;
 }
-static int edr_prop_exact(PEVENT_RECORD rec, PCWSTR name, void *out, ULONG size) {
+static ULONG edr_prop_exact_status(PEVENT_RECORD rec, PCWSTR name, void *out, ULONG size) {
   PROPERTY_DATA_DESCRIPTOR p = {0}; ULONG actual = 0;
   p.PropertyName = (ULONGLONG)(ULONG_PTR)name; p.ArrayIndex = ULONG_MAX;
   ULONG rc = EDR_TDH_GET_PROPERTY_SIZE(rec, 0, NULL, 1, &p, &actual);
   if (rc == ERROR_SUCCESS && actual != size) rc = ERROR_INVALID_DATA;
   if (rc == ERROR_SUCCESS) rc = EDR_TDH_GET_PROPERTY(rec, 0, NULL, 1, &p, size, out);
+  return rc;
+}
+static int edr_prop_exact(PEVENT_RECORD rec, PCWSTR name, void *out, ULONG size) {
+  ULONG rc = edr_prop_exact_status(rec, name, out, size);
   edr_tdh_note_property_status(rc); return rc == ERROR_SUCCESS;
+}
+int edr_tdh_diagnostic_process_start(PEVENT_RECORD rec, EdrSensorInterestEvent *out) {
+  if (!rec || !out ||
+      memcmp(&rec->EventHeader.ProviderId, &EDR_ETW_GUID_KERNEL_PROCESS, sizeof(GUID)) != 0 ||
+      rec->EventHeader.EventDescriptor.Id != 1u || rec->EventHeader.EventDescriptor.Opcode != 1u ||
+      rec->EventHeader.EventDescriptor.Version > 4u) return 0;
+  memset(out, 0, sizeof(*out));
+  if (edr_prop_exact_status(rec, L"ProcessID", &out->pid, sizeof(out->pid)) != ERROR_SUCCESS ||
+      !out->pid || edr_prop_exact_status(rec, L"CreateTime", &out->process_creation_filetime_100ns,
+          sizeof(out->process_creation_filetime_100ns)) != ERROR_SUCCESS ||
+      out->process_creation_filetime_100ns <= UINT64_C(116444736000000000)) return 0;
+  /* Only this diagnostic reads the fixed-width identity and bounded image
+   * before mapping. No fallback to general payload or path resolution. */
+  WCHAR image[1024] = {0};
+  PROPERTY_DATA_DESCRIPTOR p = {0}; ULONG actual = 0;
+  p.PropertyName = (ULONGLONG)(ULONG_PTR)L"ImageName"; p.ArrayIndex = ULONG_MAX;
+  if (EDR_TDH_GET_PROPERTY_SIZE(rec, 0, NULL, 1, &p, &actual) != ERROR_SUCCESS ||
+      !actual || actual % sizeof(WCHAR) || actual >= sizeof(image) ||
+      EDR_TDH_GET_PROPERTY(rec, 0, NULL, 1, &p, actual, (BYTE *)image) != ERROR_SUCCESS) return 0;
+  /* Compare only the complete leaf; never persist the native image path. */
+  const WCHAR *leaf = image;
+  for (const WCHAR *q = image; *q; ++q) if (*q == L'\\' || *q == L'/') leaf = q + 1;
+  out->type = EDR_EVENT_PROCESS_CREATE;
+  return *leaf && WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, leaf, -1,
+      out->process_name, (int)sizeof(out->process_name), NULL, NULL) > 0;
 }
 
 int edr_tdh_kernel_process_stop(PEVENT_RECORD rec, EdrKernelProcessStop *out,

@@ -193,6 +193,7 @@ typedef struct {
   size_t indexes[2];
   char victims[2][160];
   unsigned count, victim_count;
+  const char *not_published_reason;
 } ContextWindowPlan;
 static int sqlite_prepare_context_window(const EdrBehaviorRecord *, const char *,
     int, int, ContextWindowPlan *);
@@ -6282,6 +6283,17 @@ static int sqlite_record_candidate(const EdrBehaviorRecord *r, const char *candi
     sqlite_rollback_silent(); return -1;
   }
   publish_context_window_plan(&window_plan);
+  if (r->type == EDR_EVENT_PROCESS_CREATE && edr_validation_trace_window_enabled()) {
+    if (window_plan.count == 0u)
+      edr_validation_trace_window(r, candidate_id, 0u, 0u, 0u, 0, 0,
+                                  window_plan.not_published_reason);
+    for (unsigned i = 0; i < window_plan.count; ++i) {
+      const ContextWindowSlot *w = &window_plan.slots[i];
+      edr_validation_trace_window(r, candidate_id, w->pid,
+          w->generation.creation_filetime_100ns, w->generation.process_start_key,
+          w->from_ns, w->until_ns, "window_published");
+    }
+  }
   /* These counters describe durable candidate commits, never a statement
    * that was later rolled back. */
   s_status.records_written++;
@@ -9451,9 +9463,18 @@ static int sqlite_prepare_context_window(const EdrBehaviorRecord *r, const char 
   from = sqlite3_column_int64(st, 1); until = sqlite3_column_int64(st, 2); sqlite3_finalize(st);
   /* Active, interrupted and expired obligations are terminal to replay. An
    * active obligation was already published by its commit or startup restore. */
-  if (strcmp(state, "unknown") && strcmp(state, "identity_unresolved")) return 0;
-  if (from <= 0 || until < from) return window_metadata_set(id, "interrupted", NULL, "invalid_window_bounds");
-  if (existing && until < now_unix_ns()) return window_metadata_set(id, "expired", NULL, "legacy_window_expired");
+  if (strcmp(state, "unknown") && strcmp(state, "identity_unresolved")) {
+    plan->not_published_reason = "window_state_already_retained";
+    return 0;
+  }
+  if (from <= 0 || until < from) {
+    plan->not_published_reason = "invalid_window_bounds";
+    return window_metadata_set(id, "interrupted", NULL, plan->not_published_reason);
+  }
+  if (existing && until < now_unix_ns()) {
+    plan->not_published_reason = "legacy_window_expired";
+    return window_metadata_set(id, "expired", NULL, plan->not_published_reason);
+  }
   cJSON *root = cJSON_CreateObject(), *roles = root ? cJSON_AddArrayToObject(root, "roles") : NULL;
   int ok = roles && manifest_add_u64_text(root, "from_ns", (uint64_t)from) &&
       manifest_add_u64_text(root, "until_ns", (uint64_t)until) &&
@@ -9478,7 +9499,11 @@ static int sqlite_prepare_context_window(const EdrBehaviorRecord *r, const char 
     copy_s(w->tenant_id, sizeof(w->tenant_id), r->tenant_id);
   }
   if (!ok) { cJSON_Delete(root); set_error("window obligation allocation failed"); return -1; }
-  if (!plan->count) { cJSON_Delete(root); return window_metadata_set(id, "identity_unresolved", NULL, "process_generation_unresolved"); }
+  if (!plan->count) {
+    cJSON_Delete(root);
+    plan->not_published_reason = "process_generation_unresolved";
+    return window_metadata_set(id, "identity_unresolved", NULL, plan->not_published_reason);
+  }
   char *spec = cJSON_PrintUnformatted(root); cJSON_Delete(root);
   /* Reuse the durable active clock for the remaining window protection.
    * Downtime or failed live verification cannot turn a wall-clock jump into
@@ -9858,6 +9883,8 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
   if (generation_bound(&registry_actor)) registry_content_capture(r, &registry_actor);
 #endif
   int store_candidate = evidence_should_store_record(r);
+  if (r->type == EDR_EVENT_PROCESS_CREATE && edr_validation_trace_window_enabled())
+    edr_validation_trace_event(r, "candidate_eligibility", store_candidate ? "eligible" : "ineligible");
   int low_value_file_noise = evidence_is_low_value_file_noise(r);
   char candidate_id[160] = "";
   if (store_candidate) {

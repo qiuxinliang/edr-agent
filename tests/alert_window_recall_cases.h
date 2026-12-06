@@ -61,6 +61,68 @@ static cJSON *window_answer(const EdrAlertWindowQuery *q) {
   return root;
 }
 
+static void test_window_metadata_commit_boundary(void) {
+  const int64_t base = INT64_C(1750061200000000101);
+  char db[640], trace[640], line[1024];
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  assert(make_test_sqlite_path(trace, sizeof(trace)) == 0 && remove(trace) == 0);
+  edr_local_evidence_cache_test_set_now_unix_ns(base);
+  assert(edr_local_evidence_cache_open(db, 16u, 24u) == 0);
+  test_setenv("EDR_VALIDATION_TRACE_PATH", trace);
+  test_setenv("EDR_VALIDATION_TRACE_IMAGE", "floor-child.exe");
+  test_setenv("EDR_VALIDATION_TRACE_PURPOSE", "window_metadata");
+  edr_validation_trace_start_from_env();
+  assert(edr_validation_trace_window_enabled());
+  EdrBehaviorRecord *r = calloc(1u, sizeof(*r)); assert(r);
+  init_floor_parent(r, base);
+  strcpy(r->event_id, "e-1-2-3");
+  strcpy(r->detection_context, "{\"severity\":\"P1\"}");
+  assert(edr_local_evidence_cache_is_candidate(r));
+  edr_local_evidence_cache_test_fail_next_commits(1u);
+  edr_local_evidence_cache_record_behavior(r);
+  assert(sqlite_table_count(db, "p0_candidates") == 0u);
+  edr_local_evidence_cache_record_behavior(r);
+  assert(sqlite_table_count(db, "p0_candidates") == 1u);
+
+  /* A second candidate commits, but birth alone cannot publish a slot. */
+  strcpy(r->event_id, "e-1-2-4");
+  r->pid += 100u; r->process_start_key = 0u;
+  r->ppid = 0u; r->parent_pid_state = EDR_PARENT_PID_UNKNOWN;
+  r->parent_process_start_key = 0u; r->parent_process_creation_filetime_100ns = 0u;
+  edr_local_evidence_cache_record_behavior(r);
+  assert(sqlite_table_count(db, "p0_candidates") == 2u);
+  edr_validation_trace_stop();
+  FILE *f = fopen(trace, "rb"); assert(f);
+  unsigned failure = 0u, published = 0u, no_role = 0u;
+  while (fgets(line, sizeof(line), f)) {
+    cJSON *row = cJSON_Parse(line); assert(row);
+    const cJSON *stage = cJSON_GetObjectItemCaseSensitive(row, "stage");
+    const cJSON *reason = cJSON_GetObjectItemCaseSensitive(row, "reason");
+    const cJSON *event_id = cJSON_GetObjectItemCaseSensitive(row, "event_id");
+    if (cJSON_IsString(reason) && !strcmp(reason->valuestring, "candidate_storage_failed")) ++failure;
+    if (cJSON_IsString(stage) && !strcmp(stage->valuestring, "window_published")) {
+      const cJSON *owner = cJSON_GetObjectItemCaseSensitive(row, "owner_pid");
+      assert(failure == 1u && cJSON_IsString(event_id) && !strcmp(event_id->valuestring, "e-1-2-3"));
+      assert(cJSON_IsNumber(owner) && (owner->valueint == 99102 || owner->valueint == 99101));
+      ++published;
+    }
+    if (cJSON_IsString(stage) && !strcmp(stage->valuestring, "window_not_published")) {
+      assert(cJSON_IsString(reason) && !strcmp(reason->valuestring, "process_generation_unresolved"));
+      assert(cJSON_IsString(event_id) && !strcmp(event_id->valuestring, "e-1-2-4"));
+      ++no_role;
+    }
+    cJSON_Delete(row);
+  }
+  assert(fclose(f) == 0);
+  assert(failure == 1u && published == 2u && no_role == 1u);
+  edr_local_evidence_cache_close(); cleanup_test_sqlite_path(db);
+  assert(remove(trace) == 0); free(r);
+  test_unsetenv("EDR_VALIDATION_TRACE_PATH");
+  test_unsetenv("EDR_VALIDATION_TRACE_IMAGE");
+  test_unsetenv("EDR_VALIDATION_TRACE_PURPOSE");
+  edr_local_evidence_cache_test_set_now_unix_ns(0);
+}
+
 static void test_alert_window_recall_contract(int require_registry_pre) {
   const int64_t sec = INT64_C(1000000000), base = INT64_C(1750061200000000101);
   for (int compact = 0; compact < 2; ++compact) {

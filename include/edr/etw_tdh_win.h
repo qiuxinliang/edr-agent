@@ -39,6 +39,10 @@ int edr_tdh_build_sensor_interest_event(PEVENT_RECORD rec, EdrEventType type,
                                         const char *prov_tag,
                                         EdrSensorInterestEvent *out_event);
 
+/* Diagnostic-only typed target. Never uses header PID, extended StartKey,
+ * command text or general TDH telemetry counters. */
+int edr_tdh_diagnostic_process_start(PEVENT_RECORD rec, EdrSensorInterestEvent *out);
+
 /* A Kernel-Process Stop target declaration, not a native StartKey proof.
  * The PTC owner may apply it only to an unambiguous native Start generation.
  * ExitTime is the provider's FILETIME, never the notification/header time. */

@@ -1545,6 +1545,8 @@ static void process_enriched_record(EdrBehaviorRecord br, const EdrEventSlot *sl
         if (!edr_p0_rule_ir_evaluate_record(&br, &command_facts, &evaluation)) {
           /* Failure is not a predicate miss or evidence invalidity. Preserve
            * the source and report the first failure without evaluating again. */
+          if (edr_validation_trace_window_enabled())
+            edr_validation_trace_event(&br, "p0_evaluation", "evaluation_unavailable");
           edr_local_evidence_cache_record_behavior(&br);
           (void)edr_p0_rule_emit_ruleset_evaluation_gate(
               &br, edr_p0_rule_ir_is_ready() ? "p0_ir_evaluation_unavailable"
@@ -1556,6 +1558,8 @@ static void process_enriched_record(EdrBehaviorRecord br, const EdrEventSlot *sl
       }
       if (source_only) {
         p0_mark_not_evaluable(&br, not_evaluable_reason);
+        if (edr_validation_trace_window_enabled())
+          edr_validation_trace_event(&br, "p0_evaluation", "not_evaluable");
         edr_local_evidence_cache_record_behavior(&br);
         /* Required Windows P0 evidence is absent: retain a source-only,
          * high-priority record through the one bounded retry handoff rather
@@ -1671,6 +1675,8 @@ static void process_pending_process_creates(void) {
   while (edr_process_coalescer_poll(edr_monotonic_ns(), &ready)) {
     /* Deadline represents one candidate generation; this is the sole
      * NOT_EVALUABLE path when Security 4688 never arrives. */
+    if (edr_validation_trace_window_enabled())
+      edr_validation_trace_event(&ready, "process_coalescer", "deadline_released");
     process_one_record(ready, NULL);
     if(edr_p0_rule_source_only_stop_group_failed()) return;
   }
@@ -1682,6 +1688,8 @@ static void drain_stopping_process_creates(void) {
 #ifdef _WIN32
   EdrBehaviorRecord ready;
   while (edr_process_coalescer_drain_stopping(&ready)) {
+    if (edr_validation_trace_window_enabled())
+      edr_validation_trace_event(&ready, "process_coalescer", "shutdown_drained");
     process_one_record(ready, NULL);
     if(edr_p0_rule_source_only_stop_group_failed()) return;
   }
@@ -1763,9 +1771,19 @@ static void process_one_slot(const EdrEventSlot *slot) {
                                          edr_monotonic_ns(), &ignored);
     }
     switch (edr_process_coalescer_submit(&br, candidate, edr_monotonic_ns(), &ready)) {
-      case EDR_PROCESS_COALESCE_HOLD: return;
-      case EDR_PROCESS_COALESCE_READY: process_one_record(ready, slot); return;
-      default: break;
+      case EDR_PROCESS_COALESCE_HOLD:
+        if (edr_validation_trace_window_enabled())
+          edr_validation_trace_event(&br, "process_coalescer", "waiting");
+        return;
+      case EDR_PROCESS_COALESCE_READY:
+        if (edr_validation_trace_window_enabled())
+          edr_validation_trace_event(&ready, "process_coalescer", "released");
+        process_one_record(ready, slot);
+        return;
+      default:
+        if (edr_validation_trace_window_enabled())
+          edr_validation_trace_event(&br, "process_coalescer", "pass_through");
+        break;
     }
   } else if (br.type == EDR_EVENT_NET_CONNECT || br.type == EDR_EVENT_NET_LISTEN) {
     /* Use the decoded actor PID and the original event time, never the
