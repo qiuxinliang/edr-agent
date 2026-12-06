@@ -698,7 +698,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Windows PowerShell registry audit ACL regression failed' }
 
       - name: Verify native post-window file write request retention
-        if: env.EDR_RELEASE_VALIDATION_ONLY == 'true' && env.EDR_AGENT_RELEASE_TAG == 'win_3.2.766' && steps.resume.outputs.restored != 'true'
+        if: env.EDR_REGISTRY_CONTENT_VALIDATION == 'true' && env.EDR_AGENT_RELEASE_TAG == 'win_3.2.766' && steps.resume.outputs.restored != 'true'
         shell: pwsh
         run: |
           if (Select-String -Path build\build.ninja -Pattern 'EDR_ENABLE_FILE_WRITE_HISTORY_PILOT=1' -SimpleMatch -Quiet) {
