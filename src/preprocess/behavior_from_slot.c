@@ -2257,7 +2257,7 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
     }
     r->kernel_file_write = slot->type == EDR_EVENT_FILE_WRITE &&
                            strcmp(ef.prov, "kfile") == 0;
-#ifdef EDR_ENABLE_FILE_WRITE_HISTORY_PILOT
+#if defined(_WIN32) || defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
     if (r->kernel_file_write) r->file_write_request = slot->file_write_request;
 #endif
     r->kernel_file_activity = is_file_activity_event(slot->type) &&

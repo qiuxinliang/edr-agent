@@ -106,13 +106,8 @@ static int file_history_write_request_row(sqlite3_stmt *stmt, cJSON *row, const 
         !edr_storage_parse_u64(offset, &parsed_offset) && (*offset != '0' || !offset[1]) &&
         sqlite3_column_type(stmt, 2) == SQLITE_INTEGER && bytes >= 0 && bytes <= UINT32_MAX &&
         sqlite3_column_type(stmt, 3) == SQLITE_INTEGER && flags >= 0 && flags <= UINT32_MAX) {
-      cJSON *request = cJSON_AddObjectToObject(row, "write_request");
-      ok = request && cJSON_AddStringToObject(request, "provider", "Microsoft-Windows-Kernel-File") &&
-          cJSON_AddNumberToObject(request, "event_id", 16u) &&
-          cJSON_AddNumberToObject(request, "event_version", (double)version) &&
-          cJSON_AddStringToObject(request, "provider_byte_offset", offset) &&
-          cJSON_AddNumberToObject(request, "requested_bytes", (double)bytes) &&
-          cJSON_AddNumberToObject(request, "io_flags", (double)flags);
+      ok = manifest_add_file_write_request(row, parsed_offset, (uint32_t)bytes,
+                                            (uint32_t)flags, (uint8_t)version);
     }
   }
   return sqlite3_reset(stmt) == SQLITE_OK && ok;

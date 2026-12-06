@@ -234,7 +234,7 @@ typedef struct {
   /* Local alert-window metadata, independent of general behavior wire fields. */
   union {
     EdrRegistryTransition registry_transition;
-#ifdef EDR_ENABLE_FILE_WRITE_HISTORY_PILOT
+#if defined(_WIN32) || defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
     EdrFileWriteRequest file_write_request;
 #endif
   };

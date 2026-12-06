@@ -8,7 +8,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "edr/registry_transition.h"
-#ifdef EDR_ENABLE_FILE_WRITE_HISTORY_PILOT
+#if defined(_WIN32) || defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
 #include "edr/file_write_request.h"
 #endif
 
@@ -146,7 +146,7 @@ typedef struct {
   /* Only the Security 4657 builder supplies this independent of ETW1. */
   union {
     EdrRegistryTransition registry_transition;
-#ifdef EDR_ENABLE_FILE_WRITE_HISTORY_PILOT
+#if defined(_WIN32) || defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
     EdrFileWriteRequest file_write_request;
 #endif
   };

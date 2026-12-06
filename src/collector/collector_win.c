@@ -4522,13 +4522,6 @@ static void edr_collector_decode_mapped_event(PEVENT_RECORD event_record, EdrEve
       return;
     }
   }
-#ifdef EDR_ENABLE_FILE_WRITE_HISTORY_PILOT
-  if (ty == EDR_EVENT_FILE_WRITE) {
-    const char *root = getenv(EDR_FILE_WRITE_HISTORY_ROOT_ENV);
-    if (edr_file_write_path_in_scope(file_read_path, root, edr_file_write_scope_length(root)))
-      (void)edr_tdh_kernel_file_extract_write_request(event_record, &slot.file_write_request);
-  }
-#endif
   edr_collector_debug_tdh_payload(&slot, tag);
   if (ty == EDR_EVENT_FILE_WRITE) s_health.file_write_path_resolved++;
   slot.priority = edr_priority_from_utf8_payload(slot.data, slot.size);
@@ -4561,6 +4554,11 @@ static void edr_collector_decode_mapped_event(PEVENT_RECORD event_record, EdrEve
     edr_ave_etw_feed_from_event(event_record, ty, slot.timestamp_ns, ave_ip[0] ? ave_ip : NULL,
                                 ave_dom[0] ? ave_dom : NULL);
   }
+
+  /* Collect the request only for an admitted native write. Missing typed
+   * fields do not drop the existing behavior or imply zero bytes. */
+  if (ty == EDR_EVENT_FILE_WRITE)
+    (void)edr_tdh_kernel_file_extract_write_request(event_record, &slot.file_write_request);
 
   int published = edr_event_bus_try_push(s_bus, &slot);
   if (have_interest) edr_validation_trace_interest(&interest_event, (int64_t)timestamp_ns,

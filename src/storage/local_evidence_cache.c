@@ -1763,8 +1763,9 @@ static int registry_transition_type(uint32_t type, const char *op) {
 }
 
 static int registry_transition_observed(const EdrBehaviorRecord *r) {
-  return r->registry_transition.before.status && r->registry_transition.after.status &&
-      !strcmp(r->reg_source, "security_4657") && registry_transition_type((uint32_t)r->type, r->reg_op);
+  return registry_transition_type((uint32_t)r->type, r->reg_op) &&
+      !strcmp(r->reg_source, "security_4657") &&
+      r->registry_transition.before.status && r->registry_transition.after.status;
 }
 
 static void context_ring_capture(const EdrBehaviorRecord *r) {
@@ -4931,6 +4932,24 @@ static int build_context_manifest_json(const EdrBehaviorRecord *r, const char *c
   return rc;
 }
 
+#if defined(EDR_HAVE_SQLITE) && (defined(_WIN32) || defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT))
+static int file_write_request_observed(const EdrBehaviorRecord *r) {
+  return r->type == EDR_EVENT_FILE_WRITE && r->kernel_file_write &&
+      r->file_write_request.observed == 1u && r->file_write_request.event_version <= 1u;
+}
+
+static int manifest_add_file_write_request(cJSON *row, uint64_t offset, uint32_t bytes,
+                                            uint32_t flags, uint8_t version) {
+  cJSON *request = cJSON_AddObjectToObject(row, "write_request");
+  return request && manifest_add_text(request, "provider", "Microsoft-Windows-Kernel-File") &&
+      manifest_add_u64(request, "event_id", 16u) &&
+      manifest_add_u64(request, "event_version", version) &&
+      manifest_add_u64_text(request, "provider_byte_offset", offset) &&
+      manifest_add_u64(request, "requested_bytes", bytes) &&
+      manifest_add_u64(request, "io_flags", flags);
+}
+#endif
+
 static int build_post_context_manifest_template_json(const EdrBehaviorRecord *r,
                                                      char **out) {
   cJSON *root = NULL;
@@ -4996,6 +5015,17 @@ static int build_post_context_manifest_template_json(const EdrBehaviorRecord *r,
     manifest_rejected("post-context manifest allocation or UTF-8 validation failed");
   } else {
     if (registry_transition_observed(r)) manifest_registry_transition(root, &r->registry_transition);
+#if defined(_WIN32) || defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
+    /* An optional final member; the unobserved representation remains byte-identical. */
+    if (file_write_request_observed(r) &&
+        !manifest_add_file_write_request(root, r->file_write_request.provider_byte_offset,
+             r->file_write_request.requested_bytes, r->file_write_request.io_flags,
+             r->file_write_request.event_version)) {
+      s_persistence_failure = EDR_EVIDENCE_FAILURE_RESOURCE;
+      cJSON_Delete(root);
+      return -1;
+    }
+#endif
     rc = manifest_finish(root, out);
   }
   cJSON_Delete(root);
@@ -5216,6 +5246,66 @@ static int sqlite_prepare_context_fact(const EdrBehaviorRecord *r,
   return 0;
 }
 
+#if defined(_WIN32) || defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
+static int context_request_u32(const cJSON *obj, const char *key, uint32_t *value) {
+  const cJSON *item = cJSON_GetObjectItemCaseSensitive(obj, key);
+  if (!cJSON_IsNumber(item) || !(item->valuedouble >= 0 && item->valuedouble <= UINT32_MAX))
+    return 0;
+  *value = (uint32_t)item->valuedouble;
+  return (double)*value == item->valuedouble;
+}
+
+/* Do not replace a reference with a poorer fact if a replay only lacks the
+ * optional request. Compare the exact base bytes (not parsed double values of
+ * timestamps), and keep only a canonical, source-bound existing extension. */
+static int sqlite_context_request_preserved(const EdrBehaviorRecord *r,
+                                             const char *fact_id, const char *base) {
+  static const char select[] = "SELECT manifest_template_json FROM context_facts WHERE fact_id=?;";
+  static const char extension[] = ",\"write_request\":";
+  sqlite3_stmt *st = NULL;
+  cJSON *doc = NULL, *canonical = NULL;
+  char *encoded = NULL;
+  int result = -1;
+  const size_t prefix = strlen(base) - 1u;  /* Canonical base ends with '}'. */
+  if (sqlite3_prepare_v2(s_db, select, -1, &st, NULL) != SQLITE_OK) goto done;
+  bind_text(st, 1, fact_id);
+  const int step = sqlite3_step(st);
+  if (step != SQLITE_ROW) { if (step == SQLITE_DONE) result = 0; goto done; }
+  const char *raw = (const char *)sqlite3_column_text(st, 0);
+  const size_t len = (size_t)sqlite3_column_bytes(st, 0);
+  if (!raw || len <= prefix + sizeof(extension) ||
+      memcmp(raw, base, prefix) || memcmp(raw + prefix, extension, sizeof(extension) - 1u)) {
+    result = 0;
+    goto done;
+  }
+  char expected[65];
+  if (len > EDR_EVIDENCE_MANIFEST_MAX_BYTES || strlen(raw) != len ||
+      context_fact_id_for(r, raw, expected) != 0 || strcmp(fact_id, expected)) goto done;
+  doc = edr_egress_parse_purpose_object(raw, len);
+  const cJSON *request = cJSON_GetObjectItemCaseSensitive(doc, "write_request");
+  const cJSON *offset = cJSON_GetObjectItemCaseSensitive(request, "provider_byte_offset");
+  uint64_t offset_value;
+  uint32_t bytes, flags, version;
+  if (!cJSON_IsString(offset) || edr_storage_parse_u64(offset->valuestring, &offset_value) ||
+      !context_request_u32(request, "requested_bytes", &bytes) ||
+      !context_request_u32(request, "io_flags", &flags) ||
+      !context_request_u32(request, "event_version", &version) || version > 1u) goto done;
+  canonical = cJSON_CreateObject();
+  if (!canonical || !manifest_add_file_write_request(canonical, offset_value, bytes, flags, (uint8_t)version))
+    goto done;
+  encoded = cJSON_PrintUnformatted(canonical);
+  if (!encoded) goto done;
+  result = strcmp(raw + prefix + 1u, encoded + 1u) == 0;
+done:
+  cJSON_free(encoded);
+  cJSON_Delete(canonical);
+  cJSON_Delete(doc);
+  sqlite3_finalize(st);
+  if (result < 0) set_error("verify retained file write request failed");
+  return result;
+}
+#endif
+
 static int sqlite_prepare_context_artifacts(const EdrBehaviorRecord *r,
                                             char candidate_ids[][160],
                                             uint32_t candidate_count,
@@ -5238,6 +5328,11 @@ static int sqlite_prepare_context_artifacts(const EdrBehaviorRecord *r,
     set_error("prepare context reference replay lookup failed");
     goto fail;
   }
+#if defined(_WIN32) || defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
+  int preserved_any = 0;
+  const int may_preserve_request = r->type == EDR_EVENT_FILE_WRITE && r->kernel_file_write &&
+                                   !file_write_request_observed(r);
+#endif
   for (uint32_t i = 0u; i < candidate_count; ++i) {
     PreparedContextRef *ref = &prepared->refs[prepared->ref_count];
     int step;
@@ -5253,6 +5348,13 @@ static int sqlite_prepare_context_artifacts(const EdrBehaviorRecord *r,
                               strcmp(existing_candidate, candidate_ids[i]) == 0;
       int exact = candidate_matches && existing_fact &&
                   strcmp(existing_fact, prepared->fact_id) == 0;
+#if defined(_WIN32) || defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
+      int preserved_request = 0;
+      if (may_preserve_request && candidate_matches && !exact && existing_fact) {
+        preserved_request = sqlite_context_request_preserved(r, existing_fact, prepared->manifest_template);
+        if (preserved_request < 0) goto fail;
+      }
+#endif
       if (sqlite3_step(st) != SQLITE_DONE) {
         set_error("ambiguous context reference replay identity");
         goto fail;
@@ -5260,6 +5362,9 @@ static int sqlite_prepare_context_artifacts(const EdrBehaviorRecord *r,
       (void)sqlite3_reset(st);
       (void)sqlite3_clear_bindings(st);
       if (exact) continue;
+#if defined(_WIN32) || defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
+      if (preserved_request) { preserved_any = 1; continue; }
+#endif
       if (!candidate_matches) {
         s_persistence_failure = EDR_EVIDENCE_FAILURE_INVALID;
         set_error("context reference candidate conflict");
@@ -5280,6 +5385,9 @@ static int sqlite_prepare_context_artifacts(const EdrBehaviorRecord *r,
     ref->candidate_index = i;
     prepared->ref_count++;
   }
+#if defined(_WIN32) || defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
+  if (preserved_any && !prepared->ref_count) prepared->fact_insert = 0u;
+#endif
   sqlite3_finalize(st);
   return 0;
 fail:

@@ -283,7 +283,6 @@ static ULONG edr_prop_u64(PEVENT_RECORD rec, PCWSTR prop_name, uint64_t *out) {
   return ERROR_SUCCESS;
 }
 
-#ifdef EDR_ENABLE_FILE_WRITE_HISTORY_PILOT
 #if defined(EDR_TDH_WRITE_SCHEMA_TESTING)
 ULONG WINAPI edr_test_tdh_get_write_event_information(
     PEVENT_RECORD record, ULONG context_count, PTDH_CONTEXT context,
@@ -395,7 +394,6 @@ int edr_tdh_kernel_file_extract_write_request(PEVENT_RECORD rec, EdrFileWriteReq
   *out = request;
   return 1;
 }
-#endif
 
 int edr_tdh_kernel_file_extract_file_key(PEVENT_RECORD rec, uint64_t *out_file_key) {
   return edr_prop_u64(rec, L"FileKey", out_file_key) == ERROR_SUCCESS;

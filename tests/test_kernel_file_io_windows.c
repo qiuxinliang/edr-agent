@@ -146,7 +146,6 @@ static void test_file_schema(unsigned version, size_t pointer_bytes, unsigned ev
   assert(key == expected && key != object);
   assert(edr_tdh_kernel_file_extract_file_object(&record, &extracted_object));
   assert(extracted_object == object && extracted_object != key);
-#ifdef EDR_ENABLE_FILE_WRITE_HISTORY_PILOT
   EdrFileWriteRequest write;
   assert(edr_tdh_kernel_file_extract_write_request(&record, &write) == (event_id == 16u));
   if (event_id == 16u) {
@@ -161,10 +160,26 @@ static void test_file_schema(unsigned version, size_t pointer_bytes, unsigned ev
     record.UserDataLength -= version ? 5u : 1u;
     assert(!edr_tdh_kernel_file_extract_write_request(&record, &write) && !write.observed);
     record.UserDataLength = (USHORT)used;
+    const size_t size_at = used - (version == 1u ? 12u : 8u);
+    size_t offset_at = 0u, scalar_at = size_at;
+    number(data, &offset_at, 0u, 8u);
+    number(data, &scalar_at, 0u, 8u);
+    assert(edr_tdh_kernel_file_extract_write_request(&record, &write) && write.observed &&
+           !write.provider_byte_offset && !write.requested_bytes && !write.io_flags);
+    offset_at = 0u;
+    scalar_at = size_at;
+    number(data, &offset_at, UINT64_MAX, 8u);
+    number(data, &scalar_at, UINT64_MAX, 8u);
+    assert(edr_tdh_kernel_file_extract_write_request(&record, &write) && write.observed &&
+           write.provider_byte_offset == UINT64_MAX && write.requested_bytes == UINT32_MAX &&
+           write.io_flags == UINT32_MAX);
+    const GUID provider = record.EventHeader.ProviderId;
+    memset(&record.EventHeader.ProviderId, 0, sizeof(GUID));
+    assert(!edr_tdh_kernel_file_extract_write_request(&record, &write) && !write.observed);
+    record.EventHeader.ProviderId = provider;
   } else {
     assert(!write.observed);
   }
-#endif
   const uint64_t writer_object = extracted_object;
   assert(edr_tdh_build_sensor_interest_event(&record,
       event_id == 15u ? EDR_EVENT_FILE_READ : EDR_EVENT_FILE_WRITE, "kfile", &interest));

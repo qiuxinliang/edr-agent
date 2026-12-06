@@ -36,8 +36,18 @@ def run(client, root, key, stamp, arm, openssl):
         if extra_table:
             assert db.execute("SELECT count(*) FROM file_write_requests").fetchone()[0] == 3
     with closing(sqlite3.connect(path)) as db:
-        main_facts = db.execute("SELECT fact_id,manifest_template_json FROM context_facts ORDER BY fact_id").fetchall()
-        assert main_facts and all("write_request" not in raw for _, raw in main_facts)
+        main_facts = db.execute("SELECT manifest_template_json FROM context_facts").fetchall()
+        assert main_facts
+    base_facts, retained_requests = [], {}
+    for (raw,) in main_facts:
+        manifest = json.loads(raw)
+        if "write_request" in manifest:
+            retained_requests[manifest["source_event_id"]] = manifest["write_request"]
+            raw = raw.rsplit(',"write_request":', 1)[0] + '}'
+        base_facts.append(raw)
+    # Only existing post-window facts gain the field. The pre-window write
+    # still uses the independent pilot path, with no new unanchored main row.
+    assert set(retained_requests) == ({"request-off-64", "request-reused-path"} if extra_table else set())
 
     env["EDR_FILE_WRITE_HISTORY_PILOT_GRANT"] = signed_grant(key, scope, openssl=openssl)
     execute(client, workspace, ("read", path, 0), env)
@@ -69,11 +79,12 @@ def run(client, root, key, stamp, arm, openssl):
         assert values == [("0", 17, 0), ("4294967327", 89, 0x80000002), ("18446744073709551615", 0, 0)]
         assert [d["event_version"] for d in found] == [0, 1, 1]
         assert all(d["event_id"] == 16 for d in found)
+        assert retained_requests == dict(zip((row["source_event_id"] for row in legacy["rows"][1:]), found[1:]))
     else:
         assert found == [None, None, None]
     print(f"{arm} original_rows=3 request_rows={sum(value is not None for value in found)} "
           f"sidecar_bytes={sidecar.stat().st_size}")
-    return legacy, main_facts
+    return legacy, sorted(base_facts)
 
 
 if __name__ == "__main__":

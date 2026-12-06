@@ -560,9 +560,105 @@ static void test_alert_window_file_actor(void) {
   free(r);
 }
 
+#if defined(_WIN32) || defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
+static void test_file_write_request_post_context(void) {
+  const int64_t base = INT64_C(1750061200000000101), sec = INT64_C(1000000000);
+  EdrBehaviorRecord *r = calloc(1, sizeof(*r));
+  assert(r);
+  for (int compact = 0; compact < 2; ++compact) {
+    char path[640], answer[8193];
+    assert(make_test_sqlite_path(path, sizeof(path)) == 0);
+    edr_local_evidence_cache_test_set_retention_monotonic_ms(1000000);
+    assert((compact ? edr_local_evidence_cache_open(path, 16, 24)
+                    : test_open_legacy_context(path, 16, 24)) == 0);
+    window_deliver(r, "request-owner-a", base, 0, 0, 0);
+    window_deliver(r, "request-owner-b", base, sec, 0, 0);
+    init_floor_parent(r, base - 90 * sec);
+    r->type = EDR_EVENT_FILE_WRITE;
+    r->kernel_file_write = 1;
+    strcpy(r->event_id, "native-request-a");
+    strcpy(r->file_path, "C:/Lab/write-request.bin");
+    r->event_time_ns = base + sec + 1;
+    r->file_write_request = (EdrFileWriteRequest){
+      .provider_byte_offset = UINT64_MAX, .requested_bytes = UINT32_MAX,
+      .io_flags = UINT32_MAX, .event_version = 1, .observed = 1
+    };
+    assert(!edr_local_evidence_cache_is_candidate(r));
+    edr_local_evidence_cache_record_behavior(r);
+    const char *requests = "SELECT count(*) FROM context_facts WHERE "
+        "json_extract(manifest_template_json,'$.path')='C:/Lab/write-request.bin' "
+        "AND json_type(manifest_template_json,'$.write_request')='object';";
+    assert(sqlite_scalar_integer(path, requests) == 1);
+    r->file_write_request.observed = 0;
+    edr_local_evidence_cache_record_behavior(r);
+    /* A poorer replay must not remove the extension from either owner's ref
+     * or manufacture an unreferenced base-only fact. */
+    assert(sqlite_scalar_integer(path, "SELECT count(*) FROM context_facts f "
+        "JOIN context_reference_projection r ON f.fact_id=r.fact_id WHERE "
+        "json_extract(f.manifest_template_json,'$.source_event_id')='native-request-a' "
+        "AND json_extract(f.manifest_template_json,'$.write_request.io_flags')=4294967295;") == 2);
+    assert(sqlite_scalar_integer(path, "SELECT count(*) FROM context_facts WHERE "
+        "json_extract(manifest_template_json,'$.source_event_id')='native-request-a';") == 1);
+    r->file_write_request.observed = 1;
+    r->file_write_request.io_flags = 0;
+    strcpy(r->event_id, "native-request-b");
+    ++r->event_time_ns;
+    edr_local_evidence_cache_record_behavior(r);
+    r->file_write_request = (EdrFileWriteRequest){.observed = 1};
+    strcpy(r->event_id, "native-request-zero");
+    ++r->event_time_ns;
+    edr_local_evidence_cache_record_behavior(r);
+    r->file_write_request.observed = 0;
+    strcpy(r->event_id, "native-request-unknown");
+    ++r->event_time_ns;
+    edr_local_evidence_cache_record_behavior(r);
+    r->file_write_request.observed = 1;
+    r->kernel_file_write = 0;
+    strcpy(r->event_id, "not-kernel-request");
+    ++r->event_time_ns;
+    edr_local_evidence_cache_record_behavior(r);
+    edr_local_evidence_cache_close();
+    assert(edr_local_evidence_cache_open(path, 16, 24) == 0);
+    assert(sqlite_scalar_integer(path, requests) == 3);
+    assert(sqlite_scalar_integer(path, "SELECT count(*) FROM context_facts WHERE "
+        "json_type(manifest_template_json,'$.write_request.provider_byte_offset')='text' AND "
+        "json_extract(manifest_template_json,'$.write_request.provider_byte_offset')='18446744073709551615' AND "
+        "json_extract(manifest_template_json,'$.write_request.requested_bytes')=4294967295 AND "
+        "json_extract(manifest_template_json,'$.source_event_id') IN ('native-request-a','native-request-b');") == 2);
+    assert(sqlite_scalar_integer(path, "SELECT count(*) FROM context_facts WHERE "
+        "json_extract(manifest_template_json,'$.source_event_id')='native-request-zero' AND "
+        "json_extract(manifest_template_json,'$.write_request.provider_byte_offset')='0' AND "
+        "json_extract(manifest_template_json,'$.write_request.requested_bytes')=0 AND "
+        "json_extract(manifest_template_json,'$.write_request.io_flags')=0;") == 1);
+    assert(sqlite_scalar_integer(path, "SELECT count(*) FROM context_facts WHERE "
+        "json_extract(manifest_template_json,'$.source_event_id') IN ('native-request-unknown','not-kernel-request') AND "
+        "json_type(manifest_template_json,'$.write_request') IS NULL;") == 2);
+    const EdrAlertWindowQuery q = {
+      .tenant_id = r->tenant_id, .endpoint_id = r->endpoint_id, .alert_id = "request-alert",
+      .source_event_id = "request-owner-a", .pid = r->pid, .process_start_key = r->process_start_key,
+      .process_creation_filetime_100ns = r->process_creation_filetime_100ns,
+      .source_time_ns = base, .from_ns = base - 30 * sec, .until_ns = base + 30 * sec,
+      .expires_unix_ms = base / 1000000 + 30000, .kind = "file_write", .limit = 50, .max_bytes = 8192
+    };
+    assert(edr_local_evidence_cache_query_alert_window_json(&q, answer, sizeof(answer)) == 0);
+    assert(strstr(answer, "C:/Lab/write-request.bin") && !strstr(answer, "write_request"));
+    printf("file_write_request layout=%d exact=3 missing=2 replay_retained=2 reopen=1 legacy_projection=1\n", compact);
+    edr_local_evidence_cache_close();
+    cleanup_test_sqlite_path(path);
+  }
+  edr_local_evidence_cache_test_set_now_unix_ns(0);
+  edr_local_evidence_cache_test_set_retention_monotonic_ms(-1);
+  s_test_monotonic_ns = 0;
+  free(r);
+}
+#endif
+
 static void test_alert_window_recall(void) {
   test_alert_window_recall_contract(1);
   test_alert_window_file_actor();
+#if defined(_WIN32) || defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
+  test_file_write_request_post_context();
+#endif
 }
 
 #if defined(EDR_HAVE_SQLITE)

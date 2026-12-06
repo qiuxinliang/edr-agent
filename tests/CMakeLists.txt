@@ -652,10 +652,8 @@ if(WIN32)
     ${CMAKE_SOURCE_DIR}/src/preprocess/process_generation.c)
   target_include_directories(test_kernel_file_io_windows PRIVATE ${CMAKE_SOURCE_DIR}/include)
   target_link_libraries(test_kernel_file_io_windows PRIVATE tdh)
-  target_compile_definitions(test_kernel_file_io_windows PRIVATE EDR_FILE_OBJECT_BINDING_NO_MAIN=1)
-  if(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
-    target_compile_definitions(test_kernel_file_io_windows PRIVATE EDR_TDH_WRITE_SCHEMA_TESTING=1)
-  endif()
+  target_compile_definitions(test_kernel_file_io_windows PRIVATE
+    EDR_FILE_OBJECT_BINDING_NO_MAIN=1 EDR_TDH_WRITE_SCHEMA_TESTING=1)
   edr_apply_test_warnings(test_kernel_file_io_windows)
   add_test(NAME kernel_file_io_identity COMMAND test_kernel_file_io_windows)
 
