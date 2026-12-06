@@ -84,7 +84,8 @@ env:
     ${{ github.event_name == 'workflow_dispatch' &&
       ((github.ref == 'refs/heads/codex/win-3.2.763-registry-acl-validation' && inputs.version == '3.2.763') ||
        (github.ref == 'refs/heads/codex/window-gap-receipt-detail' && inputs.version == '3.2.764') ||
-       (github.ref == 'refs/heads/codex/win-3.2.765-gap-capability-validation' && inputs.version == '3.2.765')) &&
+       (github.ref == 'refs/heads/codex/win-3.2.765-gap-capability-validation' && inputs.version == '3.2.765') ||
+       (github.ref == 'refs/heads/codex/win-file-write-request-retention' && inputs.version == '3.2.766')) &&
       inputs.release_mode == 'unsigned' && inputs.package_scope == 'headless' && inputs.candidate && inputs.validation_only }}
 
 jobs:
@@ -102,7 +103,8 @@ jobs:
         if: >-
           (github.ref == 'refs/heads/codex/win-3.2.763-registry-acl-validation' || env.EDR_AGENT_RELEASE_TAG == 'win_3.2.763' ||
            github.ref == 'refs/heads/codex/window-gap-receipt-detail' || env.EDR_AGENT_RELEASE_TAG == 'win_3.2.764' ||
-           github.ref == 'refs/heads/codex/win-3.2.765-gap-capability-validation' || env.EDR_AGENT_RELEASE_TAG == 'win_3.2.765') &&
+           github.ref == 'refs/heads/codex/win-3.2.765-gap-capability-validation' || env.EDR_AGENT_RELEASE_TAG == 'win_3.2.765' ||
+           github.ref == 'refs/heads/codex/win-file-write-request-retention' || env.EDR_AGENT_RELEASE_TAG == 'win_3.2.766') &&
           env.EDR_REGISTRY_CONTENT_VALIDATION != 'true'
         shell: bash
         run: |
@@ -694,6 +696,16 @@ jobs:
           $desktop = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
           & $desktop -NoProfile -NonInteractive -File .\tests\test_windows_registry_value_audit.ps1 -RepositoryRoot "$PWD"
           if ($LASTEXITCODE -ne 0) { throw 'Windows PowerShell registry audit ACL regression failed' }
+
+      - name: Verify native post-window file write request retention
+        if: env.EDR_RELEASE_VALIDATION_ONLY == 'true' && env.EDR_AGENT_RELEASE_TAG == 'win_3.2.766' && steps.resume.outputs.restored != 'true'
+        shell: pwsh
+        run: |
+          if (Select-String -Path build\build.ninja -Pattern 'EDR_ENABLE_FILE_WRITE_HISTORY_PILOT=1' -SimpleMatch -Quiet) {
+            throw 'File write retention must pass without the independent file history pilot'
+          }
+          ctest --test-dir build -C Release --output-on-failure --no-tests=error -R '^alert_window_recall$'
+          if ($LASTEXITCODE -ne 0) { throw 'Native post-window file write request retention failed' }
 
       - name: Verify native uninstall attestation capabilities
         if: steps.resume.outputs.restored != 'true'
