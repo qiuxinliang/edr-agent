@@ -217,7 +217,7 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r, int64_t t
   }
 
   uint64_t seq = ++s_ordinary_history.host_seq;
-  char enc_cmdline[4400], enc_reg_key[4400], enc_task_path[4400];
+  static char enc_cmdline[4400], enc_reg_key[4400], enc_task_path[4400];
   if (evidence_field_encrypt_locked("cmdline", seq, r->tenant_id, r->endpoint_id,
                                     r->cmdline, enc_cmdline, sizeof(enc_cmdline)) != 0 ||
       evidence_field_encrypt_locked("reg_key", seq, r->tenant_id, r->endpoint_id,
@@ -331,7 +331,7 @@ int edr_local_evidence_cache_query_ordinary_history_json(
     }
     cJSON *row = cJSON_CreateObject();
     uint64_t row_seq = (uint64_t)sqlite3_column_int64(st, 0);
-    char dec_cmdline[2200], dec_reg_key[2200], dec_task_path[2200];
+    static char dec_cmdline[2200], dec_reg_key[2200], dec_task_path[2200];
     (void)evidence_field_decrypt_locked("cmdline", row_seq, tenant_id, endpoint_id,
                                         (const char *)sqlite3_column_text(st, 8),
                                         dec_cmdline, sizeof(dec_cmdline));

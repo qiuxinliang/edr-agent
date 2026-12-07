@@ -747,7 +747,7 @@ int main(int argc, char **argv) {
   /* WP2: verify AUTH_LOGIN, SERVICE_CREATE, SCHEDULED_TASK_CREATE slot decoding
    * and candidate retention eligibility. */
   EdrEventSlot wp2_slot;
-  EdrBehaviorRecord wp2_br;
+  static EdrBehaviorRecord wp2_br;
   memset(&wp2_slot, 0, sizeof(wp2_slot));
   wp2_slot.type = EDR_EVENT_SCHEDULED_TASK_CREATE;
   wp2_slot.timestamp_ns = (uint64_t)g_base;
@@ -800,7 +800,7 @@ int main(int argc, char **argv) {
   assert(strstr(acct_buf, "\"max_db_mb_source\":\"configured\""));
 
   EdrEventSlot dns_slot;
-  EdrBehaviorRecord dns_br;
+  static EdrBehaviorRecord dns_br;
   memset(&dns_slot, 0, sizeof(dns_slot));
   dns_slot.type = EDR_EVENT_NET_DNS_QUERY;
   dns_slot.timestamp_ns = (uint64_t)g_base;
@@ -838,7 +838,7 @@ int main(int argc, char **argv) {
    * post_context_manifest_template_json; WP7: PID reuse in process_cache never
    * misattributes old generation to new generation. */
   assert(edr_local_evidence_cache_open("wp57.db", 128u, 24u) == 0);
-  EdrBehaviorRecord wp5_cand;
+  static EdrBehaviorRecord wp5_cand;
   edr_behavior_record_init(&wp5_cand);
   snprintf(wp5_cand.tenant_id, sizeof(wp5_cand.tenant_id), "t");
   snprintf(wp5_cand.endpoint_id, sizeof(wp5_cand.endpoint_id), "e");
@@ -855,7 +855,7 @@ int main(int argc, char **argv) {
   edr_local_evidence_cache_record_behavior(&wp5_cand);
 
   /* FileRename post-context event within 60s window */
-  EdrBehaviorRecord wp5_ren;
+  static EdrBehaviorRecord wp5_ren;
   edr_behavior_record_init(&wp5_ren);
   snprintf(wp5_ren.tenant_id, sizeof(wp5_ren.tenant_id), "t");
   snprintf(wp5_ren.endpoint_id, sizeof(wp5_ren.endpoint_id), "e");
@@ -877,7 +877,8 @@ int main(int argc, char **argv) {
                                              wp5_q, sizeof(wp5_q)) == 0);
   /* Verify WP7: PID 500 reused with new generation 5002 overwrites process_cache
    * row, and querying old generation 5001 returns -2 (never misattributed). */
-  EdrBehaviorRecord wp7_new = wp5_cand;
+  static EdrBehaviorRecord wp7_new;
+  wp7_new = wp5_cand;
   snprintf(wp7_new.event_id, sizeof(wp7_new.event_id), "cand-wp7-2");
   wp7_new.process_start_key = 5002u;
   wp7_new.process_creation_filetime_100ns = 133700000000005002ULL;
@@ -898,7 +899,7 @@ int main(int argc, char **argv) {
   remove("wp89.db");
   remove("wp89.db.ordinary-history");
   assert(edr_local_evidence_cache_open("wp89.db", 128u, 24u) == 0);
-  EdrBehaviorRecord wp8_w1;
+  static EdrBehaviorRecord wp8_w1;
   edr_behavior_record_init(&wp8_w1);
   snprintf(wp8_w1.tenant_id, sizeof(wp8_w1.tenant_id), "t");
   snprintf(wp8_w1.endpoint_id, sizeof(wp8_w1.endpoint_id), "e");
@@ -918,18 +919,21 @@ int main(int argc, char **argv) {
   test_env("EDR_ORDINARY_HISTORY", "1");
   assert(edr_local_evidence_cache_open("wp89.db", 128u, 24u) == 0);
   edr_local_evidence_cache_record_behavior(&wp8_w1);
-  EdrBehaviorRecord wp8_w2 = wp8_w1;
+  static EdrBehaviorRecord wp8_w2;
+  wp8_w2 = wp8_w1;
   snprintf(wp8_w2.event_id, sizeof(wp8_w2.event_id), "oh-w2");
   wp8_w2.event_time_ns = g_base + 100000000LL; /* +100ms: coalesces */
   edr_local_evidence_cache_record_behavior(&wp8_w2);
-  EdrBehaviorRecord wp8_ren = wp8_w1;
+  static EdrBehaviorRecord wp8_ren;
+  wp8_ren = wp8_w1;
   snprintf(wp8_ren.event_id, sizeof(wp8_ren.event_id), "oh-ren");
   wp8_ren.type = EDR_EVENT_FILE_RENAME;
   wp8_ren.event_time_ns = g_base + 120000000LL; /* +120ms: must NOT coalesce */
   snprintf(wp8_ren.file_old_path, sizeof(wp8_ren.file_old_path), "C:\\Work\\doc.txt");
   snprintf(wp8_ren.file_path, sizeof(wp8_ren.file_path), "C:\\Work\\doc.exe");
   edr_local_evidence_cache_record_behavior(&wp8_ren);
-  EdrBehaviorRecord wp8_w3 = wp8_w1;
+  static EdrBehaviorRecord wp8_w3;
+  wp8_w3 = wp8_w1;
   snprintf(wp8_w3.event_id, sizeof(wp8_w3.event_id), "oh-w3");
   wp8_w3.event_time_ns = g_base + 150000000LL; /* after rename: new row */
   snprintf(wp8_w3.file_path, sizeof(wp8_w3.file_path), "C:\\Work\\doc.exe");
@@ -965,7 +969,7 @@ int main(int argc, char **argv) {
   test_env("EDR_EVIDENCE_FIELD_KEY_HEX",
            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
   assert(edr_local_evidence_cache_open("wp1011.db", 128u, 24u) == 0);
-  EdrBehaviorRecord wp10_ev;
+  static EdrBehaviorRecord wp10_ev;
   edr_behavior_record_init(&wp10_ev);
   snprintf(wp10_ev.tenant_id, sizeof(wp10_ev.tenant_id), "t");
   snprintf(wp10_ev.endpoint_id, sizeof(wp10_ev.endpoint_id), "e");
