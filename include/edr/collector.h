@@ -156,6 +156,9 @@ typedef struct {
     uint64_t file_object_history_close_boundaries;
     uint64_t file_object_history_evictions;
     uint64_t queue_dropped;
+    uint64_t etw_events_lost;
+    uint64_t etw_buffers_lost;
+    uint32_t security_sub_error;
     uint64_t agent_self_suppressed;
     uint64_t agent_self_direct_pid_suppressed;
     uint64_t agent_self_security_event_suppressed;

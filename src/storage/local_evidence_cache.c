@@ -1915,6 +1915,14 @@ static void record_metric_drop(const EdrBehaviorRecord *r, int64_t event_time_ns
   }
 }
 
+#if defined(EDR_HAVE_SQLITE)
+static int coverage_gaps_record_locked(
+    const char *source, const char *reason, const char *tenant_id,
+    const char *endpoint_id, uint32_t pid, uint64_t process_start_key,
+    uint64_t process_creation_filetime_100ns, int64_t first_ns, int64_t last_ns,
+    uint64_t count, int count_exact, const char *policy_version);
+#endif
+
 static void record_persistence_failure(const EdrBehaviorRecord *r, int64_t ts,
                                         int candidate, EdrEvidenceFailureReason reason) {
   /* Slot replacement may flush metrics and run physical preflight. Capture
@@ -1936,6 +1944,16 @@ static void record_persistence_failure(const EdrBehaviorRecord *r, int64_t ts,
     s_status.capacity_last_sqlite_rc = (uint32_t)sqlite_rc;
     s_status.capacity_last_owner = candidate ? 1u : 2u;
   }
+#if defined(EDR_HAVE_SQLITE)
+  if ((reason == EDR_EVIDENCE_FAILURE_CAPACITY || reason == EDR_EVIDENCE_FAILURE_WRITE_BUDGET) &&
+      r && r->tenant_id[0] && r->endpoint_id[0] && ts > 0) {
+    (void)coverage_gaps_record_locked(
+        "cache_capacity",
+        reason == EDR_EVIDENCE_FAILURE_CAPACITY ? "disk_pressure_evicted" : "policy_write_budget",
+        r->tenant_id, r->endpoint_id, r->pid, r->process_start_key,
+        r->process_creation_filetime_100ns, ts, ts, 1u, 1, "");
+  }
+#endif
 }
 
 static uint32_t metric_slots_used(void) {
@@ -8086,6 +8104,13 @@ static int optional_pilot_physical_admit(const char *path, uint64_t growth) {
 #include "registry_content_pilot.inc"
 #endif
 
+#if defined(EDR_HAVE_SQLITE)
+static uint64_t s_coverage_agent_epoch;
+static int s_coverage_table_checked;
+static int s_coverage_table_ready;
+static char s_coverage_boot_id[64];
+#endif
+
 static void evidence_cache_close_locked(void) {
 #if defined(EDR_HAVE_SQLITE)
 #if defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
@@ -8094,6 +8119,10 @@ static void evidence_cache_close_locked(void) {
 #if defined(EDR_ENABLE_REGISTRY_CONTENT_PILOT)
   registry_content_pilot_close();
 #endif
+  s_coverage_agent_epoch = 0u;
+  s_coverage_table_checked = 0;
+  s_coverage_table_ready = 0;
+  s_coverage_boot_id[0] = '\0';
   /* Completed slices are SQLite commits; remaining free pages are discovered
    * by normal startup maintenance, with no durable scheduler state to replay. */
   s_maintenance_reclaim_pages = 0u;
@@ -11575,9 +11604,12 @@ typedef struct {
   int64_t registry_audit_sample;
   const char *gap_detail;
   cJSON *rows;
+  cJSON *coverage_gaps;
   unsigned examined;
   int pre_truncated, interrupted, activation_gap, registry_missing, scan_limited, output_truncated;
 } AlertWindowRead;
+
+#include "coverage_gaps.inc"
 
 static const char *window_column(sqlite3_stmt *st, int n, size_t max) {
   const char *s = (const char *)sqlite3_column_text(st, n);
@@ -12096,6 +12128,23 @@ static int window_encode(AlertWindowRead *r, cJSON *root, char *out, size_t cap)
       --bytes;
       cJSON_SetBoolValue(byte_limited, 1);
     }
+    /* Drop coverage_gaps tail first so gaps can never starve rows. */
+    while (bytes > r->query->max_bytes && r->coverage_gaps && r->coverage_gaps->child) {
+      cJSON *gfirst = r->coverage_gaps->child;
+      cJSON *glast = gfirst->prev;
+      char *gstr = cJSON_PrintUnformatted(glast);
+      if (!gstr) return EDR_PARENT_CONTEXT_ERROR_STORAGE;
+      bytes -= strlen(gstr) + (glast != gfirst);
+      cJSON_free(gstr);
+      cJSON_Delete(cJSON_DetachItemViaPointer(r->coverage_gaps, glast));
+      if (!r->coverage_gaps->child) {
+        cJSON_Delete(cJSON_DetachItemFromObjectCaseSensitive(root, "coverage_gaps"));
+        r->coverage_gaps = NULL;
+        if (bytes > sizeof(",\"coverage_gaps\":[]") - 1u) {
+          bytes -= sizeof(",\"coverage_gaps\":[]") - 1u;
+        }
+      }
+    }
     /* For the explicit budget observations, byte_limit_hit represents a
      * discarded row. Flipping a JSON boolean alone must not imply loss. */
     int row_discarded = 0;
@@ -12258,6 +12307,9 @@ static int query_alert_window_json(const EdrAlertWindowQuery *q, const char *reg
   rc = window_read_owner(&read);
   if (!rc && read.owner[0]) rc = window_check_projection(&read);
   if (!rc && read.owner[0] && !q->pre_snapshot_sha256) rc = window_read_post(&read);
+  if (!rc && q->include_coverage_gaps && !q->pre_snapshot_sha256) {
+    rc = window_read_coverage_gaps(&read, root);
+  }
   if (!rc) rc = window_encode(&read, root, out, cap);
 #ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
   if (s_test_alert_window_step) s_test_alert_window_step(1, s_test_alert_window_context);
@@ -12283,6 +12335,28 @@ done:
 
 int edr_local_evidence_cache_query_alert_window_json(const EdrAlertWindowQuery *q, char *out, size_t cap) {
   return query_alert_window_json(q, NULL, out, cap);
+}
+
+int edr_local_evidence_cache_record_coverage_gap(
+    const char *source, const char *reason, const char *tenant_id,
+    const char *endpoint_id, uint32_t pid, uint64_t process_start_key,
+    uint64_t process_creation_filetime_100ns, int64_t first_ns, int64_t last_ns,
+    uint64_t count, int count_exact, const char *policy_version) {
+#if defined(EDR_HAVE_SQLITE)
+  evidence_cache_lock();
+  int rc = coverage_gaps_record_locked(
+      source, reason, tenant_id, endpoint_id, pid, process_start_key,
+      process_creation_filetime_100ns, first_ns, last_ns, count, count_exact,
+      policy_version);
+  evidence_cache_unlock();
+  return rc;
+#else
+  (void)source; (void)reason; (void)tenant_id; (void)endpoint_id;
+  (void)pid; (void)process_start_key; (void)process_creation_filetime_100ns;
+  (void)first_ns; (void)last_ns; (void)count; (void)count_exact;
+  (void)policy_version;
+  return 1;
+#endif
 }
 
 #if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_REGISTRY_CONTENT_PILOT)

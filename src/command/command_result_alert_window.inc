@@ -71,6 +71,7 @@ static cJSON *result_alert_window(const cJSON *root, const cJSON *contract,
   const cJSON *rows = cJSON_GetObjectItemCaseSensitive(root, "rows");
   const cJSON *gaps = cJSON_GetObjectItemCaseSensitive(root, "gap_reasons");
   const cJSON *gap_detail = cJSON_GetObjectItemCaseSensitive(root, "window_gap_detail");
+  const cJSON *coverage_gaps = cJSON_GetObjectItemCaseSensitive(root, "coverage_gaps");
   const cJSON *scan = cJSON_GetObjectItemCaseSensitive(root, "scan_limited");
   const cJSON *truncated = cJSON_GetObjectItemCaseSensitive(root, "output_truncated");
   if (!cJSON_IsObject(root) || !window_scope(cJSON_GetObjectItemCaseSensitive(contract, "request"), &scope) ||
@@ -115,8 +116,29 @@ static cJSON *result_alert_window(const cJSON *root, const cJSON *contract,
   }
   if (gap_detail && (!scope.include_gap_detail || owner_missing || !interrupted ||
                      !edr_window_gap_detail(cJSON_GetStringValue(gap_detail)))) return NULL;
+  int gaps_present = coverage_gaps != NULL;
+  if (gaps_present) {
+    if (!scope.include_coverage_gaps || scope.pre_snapshot_sha256 ||
+        !cJSON_IsArray(coverage_gaps) ||
+        (unsigned)cJSON_GetArraySize(coverage_gaps) > EDR_COVERAGE_GAPS_MAX_REPLY_ITEMS)
+      return NULL;
+    for (const cJSON *g = coverage_gaps->child; g; g = g->next) {
+      uint64_t g_first = 0u, g_last = 0u, g_epoch = 0u, g_count = 0u;
+      const cJSON *exact = cJSON_GetObjectItemCaseSensitive(g, "count_exact");
+      if (!cJSON_IsObject(g) || cJSON_GetArraySize(g) != 8 ||
+          !edr_coverage_gap_source(window_string(g, "source")) ||
+          !edr_coverage_gap_reason(window_string(g, "reason")) ||
+          !edr_coverage_gap_scope_kind(window_string(g, "scope")) ||
+          !window_decimal(g, "first_ns", INT64_MAX, &g_first) ||
+          !window_decimal(g, "last_ns", INT64_MAX, &g_last) || g_first > g_last ||
+          g_last < (uint64_t)scope.from_ns || g_first > (uint64_t)scope.until_ns ||
+          !window_decimal(g, "agent_epoch", UINT64_MAX, &g_epoch) ||
+          !window_decimal(g, "count", UINT64_MAX, &g_count) || !cJSON_IsBool(exact))
+        return NULL;
+    }
+  }
   if (owner_missing) {
-    if (cJSON_GetArraySize(root) != 8 + 2 * audit ||
+    if (cJSON_GetArraySize(root) != 8 + 2 * audit + gaps_present ||
         strcmp(result_text(root, "coverage"), "owner_unavailable") || rows->child ||
         cJSON_GetArraySize(gaps) != 1 || cJSON_IsTrue(scan) || cJSON_IsTrue(truncated))
       return NULL;
@@ -129,7 +151,7 @@ static cJSON *result_alert_window(const cJSON *root, const cJSON *contract,
           cJSON_IsTrue(scan) || (cJSON_IsTrue(truncated) && (!rows->child ||
              !window_uint(rows->child->prev, "slot", scope.pre_start_slot, 30, &last)))) return NULL;
     }
-    if (cJSON_GetArraySize(root) != (scope.pre_snapshot_sha256 ? 11 : 10) + 3 * audit + (gap_detail != NULL) ||
+    if (cJSON_GetArraySize(root) != (scope.pre_snapshot_sha256 ? 11 : 10) + 3 * audit + (gap_detail != NULL) + gaps_present ||
         !unknown || strcmp(result_text(root, "coverage"), "retained_window") ||
         !window_decimal(root, "window_from_ns", INT64_MAX, &from) ||
         !window_decimal(root, "window_until_ns", INT64_MAX, &until) || from < (uint64_t)scope.from_ns ||

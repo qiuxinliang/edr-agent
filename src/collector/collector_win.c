@@ -5014,6 +5014,7 @@ static void edr_start_security_eventlog_subscription(void) {
                                 EvtSubscribeToFutureEvents);
   if (!s_security_sub) {
     DWORD err = GetLastError();
+    s_health.security_sub_error = (uint32_t)err;
     fprintf(stderr,
             "[collector_win] Security 4688/4657 eventlog subscription disabled err=%lu "
             "(run elevated and enable Audit Process Creation / Audit Registry)\n",
@@ -5298,6 +5299,18 @@ int edr_collector_get_health(EdrCollectorHealth *out_health) {
   out_health->collector_thread_id = (uint32_t)s_consumer_thread_id;
   if (s_bus) {
     out_health->queue_dropped = edr_event_bus_dropped_total(s_bus);
+  }
+  if (s_session_handle != INVALID_PROCESSTRACE_HANDLE) {
+    uint8_t prop_buf[sizeof(EVENT_TRACE_PROPERTIES) + sizeof(g_session_name) + 64u];
+    EVENT_TRACE_PROPERTIES *qprop = (EVENT_TRACE_PROPERTIES *)prop_buf;
+    memset(prop_buf, 0, sizeof(prop_buf));
+    qprop->Wnode.BufferSize = (ULONG)sizeof(prop_buf);
+    qprop->LoggerNameOffset = (ULONG)sizeof(EVENT_TRACE_PROPERTIES);
+    if (ControlTraceW(s_session_handle, g_session_name, qprop,
+                      EVENT_TRACE_CONTROL_QUERY) == ERROR_SUCCESS) {
+      out_health->etw_events_lost = (uint64_t)qprop->EventsLost;
+      out_health->etw_buffers_lost = (uint64_t)qprop->RealTimeBuffersLost;
+    }
   }
   memset(&si, 0, sizeof(si));
   edr_sensor_interest_get_status(&si);

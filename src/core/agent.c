@@ -1964,7 +1964,7 @@ static int edr_agent_capability_manifest_json(const EdrAgent *agent,
       "%s"
       "\"result_delivery_renewal\":{\"code_supported\":true,\"build_supported\":%s,\"policy_enabled\":true,\"runtime_status\":\"%s\"},"
       "\"rtq_execute\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":%s,\"runtime_status\":\"healthy\"},"
-      "\"" EDR_ALERT_WINDOW_COMMAND "\":{\"code_supported\":true,\"build_supported\":%s,\"policy_enabled\":%s,\"runtime_status\":\"%s\",\"window_gap_detail_v1\":true},"
+      "\"" EDR_ALERT_WINDOW_COMMAND "\":{\"code_supported\":true,\"build_supported\":%s,\"policy_enabled\":%s,\"runtime_status\":\"%s\",\"window_gap_detail_v1\":true,\"coverage_gaps_v1\":true},"
       "\"parent_context_query_v1\":{\"code_supported\":true,\"build_supported\":%s,\"policy_enabled\":%s,\"runtime_status\":\"%s\"},"
       "\"rtq_registry\":{\"code_supported\":true,\"build_supported\":%s,\"policy_enabled\":%s,\"runtime_status\":\"%s\"},"
       "\"rtq_eventlog\":{\"code_supported\":true,\"build_supported\":%s,\"policy_enabled\":%s,\"runtime_status\":\"%s\"},"
@@ -2635,6 +2635,43 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
 #ifdef _WIN32
   if (ch.etw_or_inotify_enabled) edr_agent_sample_registry_system_audit();
 #endif
+  if (agent && agent->cfg.agent.tenant_id[0] && agent->cfg.agent.endpoint_id[0] &&
+      strcmp(agent->cfg.agent.endpoint_id, "auto") != 0) {
+    static uint64_t s_gap_prev_etw_lost;
+    static uint64_t s_gap_prev_bus_dropped;
+    static int64_t s_gap_prev_poll_ns;
+    static int s_gap_audit_recorded;
+    struct timespec gap_ts;
+    int64_t gap_now_ns = timespec_get(&gap_ts, TIME_UTC) == TIME_UTC
+        ? (int64_t)gap_ts.tv_sec * 1000000000LL + (int64_t)gap_ts.tv_nsec
+        : (int64_t)time(NULL) * 1000000000LL;
+    int64_t gap_from_ns = s_gap_prev_poll_ns > 0 && s_gap_prev_poll_ns <= gap_now_ns
+        ? s_gap_prev_poll_ns : gap_now_ns;
+    uint64_t etw_total_lost = ch.etw_events_lost + ch.etw_buffers_lost;
+    if (etw_total_lost > s_gap_prev_etw_lost) {
+      (void)edr_local_evidence_cache_record_coverage_gap(
+          "etw_session", "etw_buffer_loss", agent->cfg.agent.tenant_id,
+          agent->cfg.agent.endpoint_id, 0u, 0u, 0u, gap_from_ns, gap_now_ns,
+          etw_total_lost - s_gap_prev_etw_lost, 1, "");
+      s_gap_prev_etw_lost = etw_total_lost;
+    }
+    if (ch.queue_dropped > s_gap_prev_bus_dropped) {
+      (void)edr_local_evidence_cache_record_coverage_gap(
+          "event_bus", "consumer_backlog", agent->cfg.agent.tenant_id,
+          agent->cfg.agent.endpoint_id, 0u, 0u, 0u, gap_from_ns, gap_now_ns,
+          ch.queue_dropped - s_gap_prev_bus_dropped, 1, "");
+      s_gap_prev_bus_dropped = ch.queue_dropped;
+    }
+    if (!ch.security_subscription_ready && ch.security_sub_error && !s_gap_audit_recorded) {
+      (void)edr_local_evidence_cache_record_coverage_gap(
+          "audit_policy",
+          ch.security_sub_error == 5u ? "access_denied" : "audit_policy_disabled",
+          agent->cfg.agent.tenant_id, agent->cfg.agent.endpoint_id, 0u, 0u, 0u,
+          gap_from_ns, gap_now_ns, 1u, 1, "");
+      s_gap_audit_recorded = 1;
+    }
+    s_gap_prev_poll_ns = gap_now_ns;
+  }
   char collector_health_json[4096];
 #ifdef __linux__
   char linux_collectors_json[1152];

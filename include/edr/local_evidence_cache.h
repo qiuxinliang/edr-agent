@@ -415,9 +415,19 @@ typedef struct {
   uint32_t remote_port;
   /* Opt-in in the signed scope; old requests keep the original receipt. */
   int include_gap_detail;
+  int include_coverage_gaps;
 } EdrAlertWindowQuery;
 int edr_local_evidence_cache_query_alert_window_json(
     const EdrAlertWindowQuery *query, char *out, size_t cap);
+
+/* Record a bounded, interval-coalesced coverage gap. Yields immediately without
+ * competing with p0_candidates when the database is near capacity. Returns 0
+ * when stored/coalesced, 1 when yielded under pressure, -1 on invalid args. */
+int edr_local_evidence_cache_record_coverage_gap(
+    const char *source, const char *reason, const char *tenant_id,
+    const char *endpoint_id, uint32_t pid, uint64_t process_start_key,
+    uint64_t process_creation_filetime_100ns, int64_t first_ns, int64_t last_ns,
+    uint64_t count, int count_exact, const char *policy_version);
 
 typedef enum {
   EDR_REGISTRY_SYSTEM_AUDIT_UNKNOWN = 0,

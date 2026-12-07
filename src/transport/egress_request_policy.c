@@ -622,7 +622,8 @@ static int capability_field(const char *path, HealthType *type) {
     for (size_t i = 0; i < sizeof(upgrade_fields) / sizeof(upgrade_fields[0]); ++i)
       if (!strcmp(dot, upgrade_fields[i].path)) { *type = upgrade_fields[i].type; return 1; }
   }
-  if (names == commands && !strcmp(name, EDR_ALERT_WINDOW_COMMAND) && !strcmp(dot, "window_gap_detail_v1")) {
+  if (names == commands && !strcmp(name, EDR_ALERT_WINDOW_COMMAND) &&
+      (!strcmp(dot, "window_gap_detail_v1") || !strcmp(dot, "coverage_gaps_v1"))) {
     *type = H_BOOL; return 1;
   }
   if (names == commands && (!strcmp(name, "parent_context_query_v1") || !strcmp(name, "listener_summary_v1") || !strcmp(name, "attack_surface_task_v1") || !strcmp(name, EDR_ALERT_WINDOW_COMMAND) ||

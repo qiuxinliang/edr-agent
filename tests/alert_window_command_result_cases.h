@@ -265,6 +265,26 @@ static int alert_window_command_results(void) {
   CHECK(cJSON_SetValuestring(cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(r, "gap_reasons"), 0),
                              "owner_unavailable"));
   assert_window_project(a, r, 1);
+  /* Verify owner_unavailable + include_coverage_gaps projection contract. */
+  CHECK(cJSON_AddTrueToObject(scope, "include_coverage_gaps"));
+  char *gap_req = cJSON_PrintUnformatted(scope);
+  CHECK(gap_req && edr_command_result_bind_contract(a, (const uint8_t *)gap_req, strlen(gap_req), m.issued_at_unix_ms) == 0);
+  cJSON_free(gap_req);
+  cJSON *cg = cJSON_AddArrayToObject(r, "coverage_gaps");
+  cJSON *gitem = cJSON_CreateObject();
+  CHECK(cg && gitem && cJSON_AddStringToObject(gitem, "source", "cache_capacity") &&
+        cJSON_AddStringToObject(gitem, "reason", "disk_pressure_evicted") &&
+        cJSON_AddStringToObject(gitem, "scope", "process_generation") &&
+        cJSON_AddStringToObject(gitem, "first_ns", "1700000000000000000") &&
+        cJSON_AddStringToObject(gitem, "last_ns", "1700000000000000002") &&
+        cJSON_AddStringToObject(gitem, "agent_epoch", "1") &&
+        cJSON_AddStringToObject(gitem, "count", "1") &&
+        cJSON_AddTrueToObject(gitem, "count_exact") &&
+        cJSON_AddItemToArray(cg, gitem));
+  assert_window_project(a, r, 1);
+  CHECK(cJSON_SetValuestring(cJSON_GetObjectItemCaseSensitive(gitem, "source"), "unknown_src"));
+  assert_window_project(a, r, 0);
+  cJSON_DeleteItemFromObjectCaseSensitive(r, "coverage_gaps");
   CHECK(cJSON_AddStringToObject(r, "raw_detail", "secret"));
   assert_window_project(a, r, 0);
   cJSON_Delete(r);

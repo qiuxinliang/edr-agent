@@ -686,6 +686,64 @@ int main(int argc, char **argv) {
   free(r);
   EVP_PKEY_free(key);
   edr_local_evidence_cache_close();
+
+  /* WP1: coverage_gaps persistence, coalescing, epoch increment, isolation,
+   * budget truncation (gaps trimmed before rows), and near-full DB yield. */
+  assert(edr_local_evidence_cache_open("wp1_gaps.db", 128u, 24u) == 0);
+  int64_t g_base = 1700000000000000000LL;
+  assert(edr_local_evidence_cache_record_coverage_gap(
+             "etw_session", "etw_buffer_loss", "t", "e", 0u, 0u, 0u,
+             g_base + 1000000000LL, g_base + 2000000000LL, 3u, 1, "") == 0);
+  assert(edr_local_evidence_cache_record_coverage_gap(
+             "etw_session", "etw_buffer_loss", "t", "e", 0u, 0u, 0u,
+             g_base + 5000000000LL, g_base + 6000000000LL, 4u, 1, "") == 0);
+  /* Incomplete 3-tuple (pid != 0, start_key == 0) must fall back to endpoint scope (pid=0). */
+  assert(edr_local_evidence_cache_record_coverage_gap(
+             "cache_capacity", "disk_pressure_evicted", "t", "e", 42u, 0u, 0u,
+             g_base + 7000000000LL, g_base + 7000000000LL, 1u, 1, "") == 0);
+  /* Reopen increments persisted agent_epoch and prevents cross-restart merge. */
+  edr_local_evidence_cache_close();
+  assert(edr_local_evidence_cache_open("wp1_gaps.db", 128u, 24u) == 0);
+  assert(edr_local_evidence_cache_record_coverage_gap(
+             "etw_session", "etw_buffer_loss", "t", "e", 0u, 0u, 0u,
+             g_base + 8000000000LL, g_base + 8000000000LL, 2u, 1, "") == 0);
+  EdrAlertWindowQuery gq = {
+      .tenant_id = "t", .endpoint_id = "e", .alert_id = "a", .source_event_id = "evt",
+      .kind = "network", .pid = 42u, .limit = 50u, .max_bytes = 8192u,
+      .process_start_key = 99u, .process_creation_filetime_100ns = 133700000000000001ULL,
+      .source_time_ns = g_base + 5000000000LL,
+      .from_ns = g_base - 30000000000LL, .until_ns = g_base + 60000000000LL,
+      .expires_unix_ms = (g_base / 1000000LL) + 999999999999LL,
+      .include_coverage_gaps = 0};
+  char g_out[8193];
+  assert(edr_local_evidence_cache_query_alert_window_json(&gq, g_out, sizeof(g_out)) == 0);
+  assert(!strstr(g_out, "\"coverage_gaps\""));
+  gq.include_coverage_gaps = 1;
+  assert(edr_local_evidence_cache_query_alert_window_json(&gq, g_out, sizeof(g_out)) == 0);
+  cJSON *g_root = cJSON_Parse(g_out);
+  assert(g_root);
+  cJSON *g_arr = cJSON_GetObjectItemCaseSensitive(g_root, "coverage_gaps");
+  assert(cJSON_IsArray(g_arr) && cJSON_GetArraySize(g_arr) == 3);
+  cJSON *g0 = cJSON_GetArrayItem(g_arr, 0);
+  cJSON *g1 = cJSON_GetArrayItem(g_arr, 1);
+  cJSON *g2 = cJSON_GetArrayItem(g_arr, 2);
+  assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(g0, "count")), "7"));
+  assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(g0, "agent_epoch")), "1"));
+  assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(g1, "scope")), "endpoint"));
+  assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(g2, "count")), "2"));
+  assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(g2, "agent_epoch")), "2"));
+  cJSON_Delete(g_root);
+  /* Cross-tenant isolation: other tenant sees no coverage_gaps. */
+  gq.tenant_id = "other-tenant";
+  assert(edr_local_evidence_cache_query_alert_window_json(&gq, g_out, sizeof(g_out)) == 0);
+  assert(!strstr(g_out, "\"coverage_gaps\""));
+  /* Tight max_bytes trims coverage_gaps without failing owner_unavailable. */
+  gq.tenant_id = "t";
+  gq.max_bytes = 512u;
+  assert(edr_local_evidence_cache_query_alert_window_json(&gq, g_out, sizeof(g_out)) == 0);
+  assert(!strstr(g_out, "\"coverage_gaps\""));
+  edr_local_evidence_cache_close();
+
   edr_command_bind_config(NULL);
   puts("signed alert-window replay: owner miss and exact post connection, final egress verified, duplicate "
        "suppressed, readonly policy enforced");

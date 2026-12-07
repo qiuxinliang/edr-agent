@@ -86,10 +86,13 @@ static inline int window_scope(const cJSON *request, EdrAlertWindowQuery *q) {
   q->kind = window_string(request, "kind");
   int port_query = q->kind && !strcmp(q->kind, "network_port");
   const cJSON *gap_detail = cJSON_GetObjectItemCaseSensitive(request, "include_gap_detail");
+  const cJSON *coverage_gaps = cJSON_GetObjectItemCaseSensitive(request, "include_coverage_gaps");
   q->include_gap_detail = gap_detail != NULL;
+  q->include_coverage_gaps = coverage_gaps != NULL;
   q->remote_port = 0;
   if ((gap_detail && (!cJSON_IsTrue(gap_detail) || edr_registry_transition_window(q->kind))) ||
-      cJSON_GetArraySize(request) != 13 + (page != NULL) + port_query + q->include_gap_detail ||
+      (coverage_gaps && (!cJSON_IsTrue(coverage_gaps) || page != NULL)) ||
+      cJSON_GetArraySize(request) != 13 + (page != NULL) + port_query + q->include_gap_detail + q->include_coverage_gaps ||
       (port_query ? page || !window_uint(request, "remote_port", 1, 65535, &q->remote_port)
                   : cJSON_GetObjectItemCaseSensitive(request, "remote_port") != NULL)) return 0;
   if (!window_identifier(q->tenant_id, sizeof(((EdrBehaviorRecord *)0)->tenant_id) - 1u) ||
@@ -128,6 +131,7 @@ static inline int window_same_scope(const EdrAlertWindowQuery *a, const EdrAlert
          !strcmp(a->tenant_id, b->tenant_id) && !strcmp(a->endpoint_id, b->endpoint_id) &&
          !strcmp(a->alert_id, b->alert_id) && !strcmp(a->source_event_id, b->source_event_id) &&
          !strcmp(a->kind, b->kind) && a->include_gap_detail == b->include_gap_detail &&
+         a->include_coverage_gaps == b->include_coverage_gaps &&
          a->remote_port == b->remote_port && a->pid == b->pid && a->limit == b->limit && a->max_bytes == b->max_bytes &&
          a->from_ns == b->from_ns && a->until_ns == b->until_ns && a->source_time_ns == b->source_time_ns &&
          a->process_start_key == b->process_start_key &&
