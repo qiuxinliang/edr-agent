@@ -872,7 +872,7 @@ int main(int argc, char **argv) {
   edr_local_evidence_cache_record_behavior(&wp5_ren);
 
   /* Verify old_path & file_key persisted in context_facts */
-  char wp5_q[4096];
+  static char wp5_q[4096];
   assert(edr_local_evidence_cache_query_json("{\"endpoint_id\":\"e\",\"pid\":500,\"limit\":10}",
                                              wp5_q, sizeof(wp5_q)) == 0);
   /* Verify WP7: PID 500 reused with new generation 5002 overwrites process_cache
@@ -883,7 +883,7 @@ int main(int argc, char **argv) {
   wp7_new.process_creation_filetime_100ns = 133700000000005002ULL;
   wp7_new.event_time_ns = g_base + 2000000000LL;
   edr_local_evidence_cache_record_behavior(&wp7_new);
-  char pt_out[4096];
+  static char pt_out[4096];
   assert(edr_local_evidence_cache_process_tree_generation_json(
              500u, "e", 5001u, 133700000000005001ULL, pt_out, sizeof(pt_out)) == -2);
   assert(edr_local_evidence_cache_process_tree_generation_json(
@@ -938,7 +938,7 @@ int main(int argc, char **argv) {
 
   /* Reopen and query ordinary history */
   assert(edr_local_evidence_cache_open("wp89.db", 128u, 24u) == 0);
-  char oh_out[8192];
+  static char oh_out[8192];
   assert(edr_local_evidence_cache_query_ordinary_history_json(
              "t", "e", 810u, 8101u, 133700000000008101ULL,
              g_base - 1000000000LL, g_base + 1000000000LL, 16u, oh_out,
@@ -981,7 +981,7 @@ int main(int argc, char **argv) {
   edr_local_evidence_cache_record_behavior(&wp10_ev);
 
   /* Authorized query decrypts back to original cmdline */
-  char dec_out[8192];
+  static char dec_out[8192];
   assert(edr_local_evidence_cache_query_ordinary_history_json(
              "t", "e", 1010u, 10101u, 133700000000010101ULL,
              g_base - 1000000000LL, g_base + 1000000000LL, 16u, dec_out,
@@ -990,7 +990,7 @@ int main(int argc, char **argv) {
   assert(strstr(dec_out, "TestSecretKey") != NULL);
 
   /* Status JSON emits monotonic evidence_anchor */
-  char st_json[32768];
+  static char st_json[32768];
   edr_local_evidence_cache_status_json(st_json, sizeof(st_json));
   assert(strstr(st_json, "\"evidence_anchor\":{\"agent_epoch\":") != NULL);
   assert(strstr(st_json, "\"committed_seq\":1") != NULL);
@@ -999,7 +999,7 @@ int main(int argc, char **argv) {
   /* Raw SQLite file after close/WAL-checkpoint must not contain plaintext */
   FILE *rawf = fopen("wp1011.db.ordinary-history", "rb");
   assert(rawf != NULL);
-  char rawbuf[65536];
+  static char rawbuf[65536];
   size_t rlen = fread(rawbuf, 1, sizeof(rawbuf) - 1u, rawf);
   fclose(rawf);
   rawbuf[rlen] = '\0';
