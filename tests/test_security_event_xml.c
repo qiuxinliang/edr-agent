@@ -78,6 +78,68 @@ static int verify_registry_operation(void) {
   return 1;
 }
 
+static int verify_wp2_persistence_xml(void) {
+  static const char xml_4624[] =
+      "<Event><EventData>"
+      "<Data Name='TargetUserSid'>S-1-5-21-100-1001</Data>"
+      "<Data Name='TargetUserName'>alice</Data>"
+      "<Data Name='TargetDomainName'>CORP</Data>"
+      "<Data Name='TargetLogonId'>0x1234abcd</Data>"
+      "<Data Name='LogonType'>10</Data>"
+      "<Data Name='IpAddress'>192.0.2.55</Data>"
+      "<Data Name='SubjectLogonId'>0x3e7</Data>"
+      "</EventData></Event>";
+  EdrSecurity4624Event l4624;
+  if (edr_security_parse_4624(xml_4624, &l4624) != 0 || l4624.logon_type != 10u ||
+      strcmp(l4624.target_logon_id, "0x1234abcd") != 0 ||
+      strcmp(l4624.ip_address, "192.0.2.55") != 0 || l4624.truncated)
+    return 0;
+
+  static const char xml_4697[] =
+      "<Event><EventData>"
+      "<Data Name='ServiceName'>UpdaterSvc</Data>"
+      "<Data Name='ImagePath'>C:\\Lab\\updater.exe</Data>"
+      "<Data Name='StartType'>2</Data>"
+      "<Data Name='SubjectLogonId'>0x1234abcd</Data>"
+      "</EventData></Event>";
+  EdrSecurityServiceInstallEvent svc;
+  if (edr_security_parse_service_install(xml_4697, 0, &svc) != 0 ||
+      strcmp(svc.service_name, "UpdaterSvc") != 0 ||
+      strcmp(svc.image_path, "C:\\Lab\\updater.exe") != 0 ||
+      strcmp(svc.subject_logon_id, "0x1234abcd") != 0 || svc.is_system_7045)
+    return 0;
+
+  static const char xml_4698[] =
+      "<Event><EventData>"
+      "<Data Name='TaskName'>\\Lab\\DemoCheck</Data>"
+      "<Data Name='SubjectLogonId'>0x1234abcd</Data>"
+      "<Data Name='TaskContent'>&lt;Task&gt;&lt;Actions&gt;&lt;Exec&gt;"
+      "&lt;Command&gt;rundll32.exe&lt;/Command&gt;"
+      "&lt;Arguments&gt;C:\\Lab\\p.dll,Run&lt;/Arguments&gt;"
+      "&lt;/Exec&gt;&lt;/Actions&gt;&lt;/Task&gt;</Data>"
+      "</EventData></Event>";
+  EdrSecurityTaskEvent t4698;
+  if (edr_security_parse_task_event(xml_4698, 4698u, &t4698) != 0 ||
+      strcmp(t4698.op, "create") != 0 ||
+      strcmp(t4698.task_name, "\\Lab\\DemoCheck") != 0 ||
+      strcmp(t4698.action_command, "rundll32.exe C:\\Lab\\p.dll,Run") != 0 ||
+      !t4698.task_content_complete || t4698.task_content_bytes == 0u)
+    return 0;
+
+  static const char xml_200[] =
+      "<Event><EventData>"
+      "<Data Name='TaskName'>\\Lab\\DemoCheck</Data>"
+      "<Data Name='ActionName'>rundll32.exe</Data>"
+      "<Data Name='InstanceId'>{11111111-2222-3333-4444-555555555555}</Data>"
+      "</EventData></Event>";
+  EdrSecurityTaskEvent t200;
+  if (edr_security_parse_task_event(xml_200, 200u, &t200) != 0 ||
+      strcmp(t200.op, "exec_start") != 0 ||
+      strcmp(t200.task_instance_id, "{11111111-2222-3333-4444-555555555555}") != 0)
+    return 0;
+  return 1;
+}
+
 int main(void) {
   char name[512], xml[1024], input[513];
   memset(input, 'v', 511);
@@ -111,5 +173,6 @@ int main(void) {
                                              "ObjectName", name, sizeof(name)) ||
       edr_security_4657_identity_incomplete("<Data Name='ObjectName'>&amp;#65;</Data>",
                                             "ObjectName", name, sizeof(name))) return 1;
-  return verify_long_command_line() && verify_entities_and_bounds() && verify_registry_operation() ? 0 : 1;
+  return verify_long_command_line() && verify_entities_and_bounds() &&
+         verify_registry_operation() && verify_wp2_persistence_xml() ? 0 : 1;
 }

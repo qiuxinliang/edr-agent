@@ -159,6 +159,17 @@ typedef struct {
     uint64_t etw_events_lost;
     uint64_t etw_buffers_lost;
     uint32_t security_sub_error;
+    int security_persistence_sub_ready;
+    uint32_t security_persistence_sub_error;
+    int system_service_sub_ready;
+    uint32_t system_service_sub_error;
+    int task_sched_sub_ready;
+    uint32_t task_sched_sub_error;
+    uint64_t security_4624_received;
+    uint64_t security_4697_received;
+    uint64_t security_4698_received;
+    uint64_t system_7045_received;
+    uint64_t task_sched_received;
     uint64_t agent_self_suppressed;
     uint64_t agent_self_direct_pid_suppressed;
     uint64_t agent_self_security_event_suppressed;

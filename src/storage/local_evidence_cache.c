@@ -9117,7 +9117,11 @@ static int evidence_should_store_record(const EdrBehaviorRecord *r) {
   case EDR_EVENT_FIREWALL_RULE_CHANGE:
   case EDR_EVENT_PMFE_SCAN_RESULT:
   case EDR_EVENT_BEHAVIOR_ONNX_ALERT:
+  case EDR_EVENT_SERVICE_CREATE:
+  case EDR_EVENT_SCHEDULED_TASK_CREATE:
     return 1;
+  case EDR_EVENT_AUTH_LOGIN:
+    return r->logon_id[0] != '\0' || r->user_sid[0] != '\0';
   case EDR_EVENT_PROCESS_CREATE:
     return evidence_text_has_high_signal(r);
   default:

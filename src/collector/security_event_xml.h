@@ -198,4 +198,197 @@ static inline uint8_t edr_security_4657_type_index(const char *xml, const char *
       ? (uint8_t)(type - EDR_REG_TYPE_TOKEN_FIRST + 1u) : 0;
 }
 
+typedef struct {
+  uint32_t logon_type;
+  char target_logon_id[64];
+  char target_user_sid[256];
+  char target_username[256];
+  char target_domain[256];
+  char ip_address[64];
+  char workstation_name[128];
+  char logon_process[64];
+  char subject_logon_id[64];
+  uint8_t truncated;
+} EdrSecurity4624Event;
+
+typedef struct {
+  char service_name[256];
+  char image_path[1024];
+  char service_type[64];
+  char start_type[64];
+  char account_name[256];
+  char subject_logon_id[64];
+  char subject_user_sid[256];
+  uint8_t is_system_7045;
+  uint8_t truncated;
+} EdrSecurityServiceInstallEvent;
+
+typedef struct {
+  uint32_t event_id;
+  char op[16];
+  char task_name[512];
+  char task_instance_id[64];
+  char action_command[1024];
+  char task_content_sha256[65];
+  size_t task_content_bytes;
+  char subject_logon_id[64];
+  char subject_user_sid[256];
+  uint8_t task_content_complete;
+  uint8_t truncated;
+} EdrSecurityTaskEvent;
+
+static inline void edr_security_xml_extract_tag(
+    const char *xml, const char *tag, char *out, size_t cap, uint8_t *truncated) {
+  char open_tag[96], close_tag[96];
+  if (!out || cap == 0u) return;
+  out[0] = '\0';
+  if (!xml || !tag || !tag[0]) return;
+  snprintf(open_tag, sizeof(open_tag), "<%s>", tag);
+  snprintf(close_tag, sizeof(close_tag), "</%s>", tag);
+  const char *p = strstr(xml, open_tag);
+  if (!p) return;
+  p += strlen(open_tag);
+  const char *end = strstr(p, close_tag);
+  if (!end || end < p) return;
+  size_t len = (size_t)(end - p);
+  if (len >= cap) {
+    if (truncated) *truncated = 1u;
+    len = cap - 1u;
+  }
+  memcpy(out, p, len);
+  out[len] = '\0';
+}
+
+static inline int edr_security_parse_4624(const char *xml, EdrSecurity4624Event *out) {
+  if (!xml || !out) return -1;
+  memset(out, 0, sizeof(*out));
+  char lt[16] = "";
+  EdrSecurityXmlTextStatus st = edr_security_xml_read_data(
+      xml, "LogonType", lt, sizeof(lt), NULL, NULL, 1);
+  if (st != EDR_SECURITY_XML_TEXT_COMPLETE) return -1;
+  uint64_t parsed_lt = edr_registry_transition_decimal(lt, strlen(lt));
+  if (parsed_lt == 0u || parsed_lt > UINT32_MAX) return -1;
+  out->logon_type = (uint32_t)parsed_lt;
+  if (edr_security_xml_get_data_utf8(xml, "TargetLogonId", out->target_logon_id,
+                                     sizeof(out->target_logon_id), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "TargetUserSid", out->target_user_sid,
+                                     sizeof(out->target_user_sid), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "TargetUserName", out->target_username,
+                                     sizeof(out->target_username), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "TargetDomainName", out->target_domain,
+                                     sizeof(out->target_domain), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "IpAddress", out->ip_address,
+                                     sizeof(out->ip_address), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "WorkstationName", out->workstation_name,
+                                     sizeof(out->workstation_name), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "LogonProcessName", out->logon_process,
+                                     sizeof(out->logon_process), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "SubjectLogonId", out->subject_logon_id,
+                                     sizeof(out->subject_logon_id), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  return 0;
+}
+
+static inline int edr_security_parse_service_install(
+    const char *xml, int is_system_7045, EdrSecurityServiceInstallEvent *out) {
+  if (!xml || !out) return -1;
+  memset(out, 0, sizeof(*out));
+  out->is_system_7045 = is_system_7045 ? 1u : 0u;
+  EdrSecurityXmlTextStatus sn = edr_security_xml_get_data_utf8(
+      xml, "ServiceName", out->service_name, sizeof(out->service_name), NULL);
+  if (sn == EDR_SECURITY_XML_TEXT_MISSING || sn == EDR_SECURITY_XML_TEXT_INVALID) return -1;
+  if (sn == EDR_SECURITY_XML_TEXT_TRUNCATED) out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "ImagePath", out->image_path,
+                                     sizeof(out->image_path), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "ServiceType", out->service_type,
+                                     sizeof(out->service_type), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "StartType", out->start_type,
+                                     sizeof(out->start_type), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "AccountName", out->account_name,
+                                     sizeof(out->account_name), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (!is_system_7045) {
+    if (edr_security_xml_get_data_utf8(xml, "SubjectLogonId", out->subject_logon_id,
+                                       sizeof(out->subject_logon_id), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+      out->truncated = 1u;
+    if (edr_security_xml_get_data_utf8(xml, "SubjectUserSid", out->subject_user_sid,
+                                       sizeof(out->subject_user_sid), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+      out->truncated = 1u;
+  }
+  return 0;
+}
+
+static inline int edr_security_parse_task_event(
+    const char *xml, uint32_t event_id, EdrSecurityTaskEvent *out) {
+  if (!xml || !out) return -1;
+  memset(out, 0, sizeof(*out));
+  out->event_id = event_id;
+  if (event_id == 4698u || event_id == 106u) snprintf(out->op, sizeof(out->op), "create");
+  else if (event_id == 4702u || event_id == 140u) snprintf(out->op, sizeof(out->op), "update");
+  else if (event_id == 4699u || event_id == 141u) snprintf(out->op, sizeof(out->op), "delete");
+  else if (event_id == 100u || event_id == 200u) snprintf(out->op, sizeof(out->op), "exec_start");
+  else if (event_id == 201u) snprintf(out->op, sizeof(out->op), "exec_done");
+  else return -1;
+
+  EdrSecurityXmlTextStatus tn = edr_security_xml_get_data_utf8(
+      xml, "TaskName", out->task_name, sizeof(out->task_name), NULL);
+  if (tn == EDR_SECURITY_XML_TEXT_MISSING || tn == EDR_SECURITY_XML_TEXT_INVALID) return -1;
+  if (tn == EDR_SECURITY_XML_TEXT_TRUNCATED) out->truncated = 1u;
+
+  if (edr_security_xml_get_data_utf8(xml, "InstanceId", out->task_instance_id,
+                                     sizeof(out->task_instance_id), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "SubjectLogonId", out->subject_logon_id,
+                                     sizeof(out->subject_logon_id), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "SubjectUserSid", out->subject_user_sid,
+                                     sizeof(out->subject_user_sid), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+
+  if (event_id == 200u || event_id == 201u) {
+    if (edr_security_xml_get_data_utf8(xml, "ActionName", out->action_command,
+                                       sizeof(out->action_command), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+      out->truncated = 1u;
+  } else if (event_id == 4698u || event_id == 4702u) {
+    char content[4096];
+    size_t content_len = 0u;
+    EdrSecurityXmlTextStatus cs = edr_security_xml_get_data_utf8(
+        xml, "TaskContent", content, sizeof(content), &content_len);
+    if (cs == EDR_SECURITY_XML_TEXT_MISSING) {
+      cs = edr_security_xml_get_data_utf8(xml, "TaskContentNew", content,
+                                          sizeof(content), &content_len);
+    }
+    out->task_content_bytes = content_len;
+    if (cs == EDR_SECURITY_XML_TEXT_COMPLETE && content_len > 0u) {
+      out->task_content_complete = 1u;
+      /* Caller with sha256 linkage (e.g. collector_win.c) hashes TaskContent if needed;
+       * keep security_event_xml.h header-only for standalone XML tests. */
+    } else if (cs == EDR_SECURITY_XML_TEXT_TRUNCATED) {
+      out->truncated = 1u;
+    }
+    if (content[0]) {
+      char cmd[768] = "", args[256] = "";
+      edr_security_xml_extract_tag(content, "Command", cmd, sizeof(cmd), &out->truncated);
+      edr_security_xml_extract_tag(content, "Arguments", args, sizeof(args), &out->truncated);
+      if (cmd[0] && args[0]) {
+        int n = snprintf(out->action_command, sizeof(out->action_command), "%s %s", cmd, args);
+        if (n < 0 || (size_t)n >= sizeof(out->action_command)) out->truncated = 1u;
+      } else if (cmd[0]) {
+        snprintf(out->action_command, sizeof(out->action_command), "%s", cmd);
+      }
+    }
+  }
+  return 0;
+}
+
 #endif

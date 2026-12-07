@@ -2670,6 +2670,20 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
           gap_from_ns, gap_now_ns, 1u, 1, "");
       s_gap_audit_recorded = 1;
     }
+    static int s_gap_persist_sub_recorded;
+    if ((!ch.security_persistence_sub_ready && ch.security_persistence_sub_error) ||
+        (!ch.task_sched_sub_ready && ch.task_sched_sub_error)) {
+      if (!s_gap_persist_sub_recorded) {
+        uint32_t perr = ch.security_persistence_sub_error
+            ? ch.security_persistence_sub_error : ch.task_sched_sub_error;
+        (void)edr_local_evidence_cache_record_coverage_gap(
+            "audit_policy",
+            perr == 5u ? "access_denied" : "audit_policy_disabled",
+            agent->cfg.agent.tenant_id, agent->cfg.agent.endpoint_id, 0u, 0u, 0u,
+            gap_from_ns, gap_now_ns, 1u, 1, "");
+        s_gap_persist_sub_recorded = 1;
+      }
+    }
     s_gap_prev_poll_ns = gap_now_ns;
   }
   char collector_health_json[4096];

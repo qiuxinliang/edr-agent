@@ -1263,6 +1263,17 @@ typedef struct {
   char fw_id[96];
   char fw_rule[256];
   char fw_mod[512];
+  char service_name[256];
+  char service_image[1024];
+  char service_type[64];
+  char start_type[64];
+  char task_name[1024];
+  char task_op[32];
+  char task_instance_id[64];
+  char task_action[1024];
+  char task_content_sha256[65];
+  char logon_type[16];
+  uint8_t source_truncated;
   char regkey[1024];
   char regname[512];
   char regdata[8192];
@@ -1796,6 +1807,28 @@ static void apply_kv(Etw1Fields *f, const char *key, const char *val) {
   } else if (strcmp(key, "creator_sid") == 0) {
     (void)etw1_copy_text(f, f->creator_sid, sizeof(f->creator_sid), val,
                          EDR_ETW_TRUNC_CREATOR_SID);
+  } else if (strcmp(key, "task_name") == 0 || strcmp(key, "scheduled_task_path") == 0) {
+    (void)copy_text_exact(f->task_name, sizeof(f->task_name), val);
+  } else if (strcmp(key, "task_op") == 0) {
+    (void)copy_text_exact(f->task_op, sizeof(f->task_op), val);
+  } else if (strcmp(key, "task_instance_id") == 0) {
+    (void)copy_text_exact(f->task_instance_id, sizeof(f->task_instance_id), val);
+  } else if (strcmp(key, "task_action") == 0) {
+    (void)copy_text_exact(f->task_action, sizeof(f->task_action), val);
+  } else if (strcmp(key, "task_content_sha256") == 0) {
+    (void)copy_text_exact(f->task_content_sha256, sizeof(f->task_content_sha256), val);
+  } else if (strcmp(key, "service_name") == 0) {
+    (void)copy_text_exact(f->service_name, sizeof(f->service_name), val);
+  } else if (strcmp(key, "service_image") == 0) {
+    (void)copy_text_exact(f->service_image, sizeof(f->service_image), val);
+  } else if (strcmp(key, "service_type") == 0) {
+    (void)copy_text_exact(f->service_type, sizeof(f->service_type), val);
+  } else if (strcmp(key, "start_type") == 0) {
+    (void)copy_text_exact(f->start_type, sizeof(f->start_type), val);
+  } else if (strcmp(key, "logon_type") == 0) {
+    (void)copy_text_exact(f->logon_type, sizeof(f->logon_type), val);
+  } else if (strcmp(key, "source_truncated") == 0 && strcmp(val, "1") == 0) {
+    f->source_truncated = 1u;
   } else if (strcmp(key, "creator_logon_id") == 0) {
     (void)etw1_copy_text(f, f->creator_logon_id, sizeof(f->creator_logon_id), val,
                          EDR_ETW_TRUNC_CREATOR_LOGON_ID);
@@ -2554,6 +2587,34 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
       snprintf(r->reg_op, sizeof(r->reg_op), "set_value");
     } else if (r->type == EDR_EVENT_REG_DELETE_KEY && !r->reg_op[0]) {
       snprintf(r->reg_op, sizeof(r->reg_op), "delete_key");
+    }
+    if (ef.task_name[0]) {
+      (void)copy_record_source_text(r, r->scheduled_task_path, sizeof(r->scheduled_task_path),
+                                    ef.task_name, "scheduled_task_path");
+    }
+    if (ef.task_action[0] && !r->cmdline[0]) {
+      (void)copy_record_source_text(r, r->cmdline, sizeof(r->cmdline),
+                                    ef.task_action, "cmdline");
+    }
+    if (ef.service_image[0] && !r->file_path[0]) {
+      (void)copy_record_source_text(r, r->file_path, sizeof(r->file_path),
+                                    ef.service_image, "file_path");
+    }
+    if (ef.service_name[0] && !r->process_name[0]) {
+      snprintf(r->process_name, sizeof(r->process_name), "%s", ef.service_name);
+    }
+    if ((ef.logon_type[0] || ef.service_name[0] || ef.task_op[0]) && !r->operation_evidence[0]) {
+      snprintf(r->operation_evidence, sizeof(r->operation_evidence),
+               "prov=%s%s%s%s%s%s%s%s%s%s%s",
+               ef.prov[0] ? ef.prov : "-",
+               ef.logon_type[0] ? " logon_type=" : "", ef.logon_type,
+               ef.task_op[0] ? " task_op=" : "", ef.task_op,
+               ef.task_instance_id[0] ? " instance=" : "", ef.task_instance_id,
+               ef.task_content_sha256[0] ? " xml_sha256=" : "", ef.task_content_sha256,
+               ef.start_type[0] ? " start_type=" : "", ef.start_type);
+    }
+    if (ef.source_truncated) {
+      edr_behavior_mark_source_truncated(r, "source.xml_bounded");
     }
     if (ef.score[0] || ef.proto[0] || ef.detector[0] || ef.rule[0] || ef.mitre[0] || ef.forensic_kind[0] ||
         ef.pcap_stem[0] || ef.pcap_status[0] || ef.pcap_object_key[0] || ef.preview_hex[0] ||

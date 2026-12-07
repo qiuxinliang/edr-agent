@@ -106,6 +106,9 @@ static HANDLE s_registry_watch_thread;
 static HANDLE s_registry_watch_stop_event;
 static DWORD s_registry_watch_thread_id;
 static EVT_HANDLE s_security_sub;
+static EVT_HANDLE s_security_persistence_sub;
+static EVT_HANDLE s_system_service_sub;
+static EVT_HANDLE s_task_sched_sub;
 static volatile LONG s_started;
 /* A failed join leaves the previous ETW consumer/A4.4 ownership live.  Keep
  * this distinct from `s_started`: only a full join may clear the latter. */
@@ -1771,6 +1774,200 @@ static int edr_security_target_sid_present(const char *value) {
 static int edr_security_target_logon_present(const char *value) {
   return edr_security_identity_value_present(value) &&
          _stricmp(value, "0x0") != 0 && strcmp(value, "0") != 0;
+}
+
+static int edr_4624_machine_noise_should_coalesce(const EdrSecurity4624Event *ev,
+                                                  uint64_t event_time_ns) {
+  /* Per THR-001/010/014/018/020/022/032: keep LogonType 2/10 and remote
+   * LogonType 3 with distinct TargetLogonId; coalesce only machine-account
+   * ($-suffix) or loopback LogonType 3 noise within 60s. */
+  if (!ev || ev->logon_type != 3u) return 0;
+  size_t ulen = strlen(ev->target_username);
+  int is_machine = (ulen > 0u && ev->target_username[ulen - 1u] == '$');
+  int is_loopback = (!ev->ip_address[0] || strcmp(ev->ip_address, "-") == 0 ||
+                     strcmp(ev->ip_address, "127.0.0.1") == 0 ||
+                     strcmp(ev->ip_address, "::1") == 0);
+  if (!is_machine && !is_loopback) return 0;
+  typedef struct {
+    char sid[128];
+    char ip[64];
+    uint64_t last_ns;
+  } LogonNoiseSlot;
+  static LogonNoiseSlot s_noise[64];
+  static SRWLOCK s_noise_lock = SRWLOCK_INIT;
+  uint64_t now = event_time_ns ? event_time_ns : edr_monotonic_ns();
+  AcquireSRWLockExclusive(&s_noise_lock);
+  size_t oldest = 0u;
+  uint64_t oldest_ns = UINT64_MAX;
+  for (size_t i = 0u; i < 64u; ++i) {
+    if (s_noise[i].last_ns < oldest_ns) {
+      oldest_ns = s_noise[i].last_ns;
+      oldest = i;
+    }
+    if (s_noise[i].last_ns && now >= s_noise[i].last_ns &&
+        now - s_noise[i].last_ns < 60000000000ULL &&
+        strcmp(s_noise[i].sid, ev->target_user_sid) == 0 &&
+        strcmp(s_noise[i].ip, ev->ip_address) == 0) {
+      ReleaseSRWLockExclusive(&s_noise_lock);
+      return 1;
+    }
+  }
+  snprintf(s_noise[oldest].sid, sizeof(s_noise[oldest].sid), "%s", ev->target_user_sid);
+  snprintf(s_noise[oldest].ip, sizeof(s_noise[oldest].ip), "%s", ev->ip_address);
+  s_noise[oldest].last_ns = now;
+  ReleaseSRWLockExclusive(&s_noise_lock);
+  return 0;
+}
+
+static void edr_persistence_emit_4624(const char *xml, uint64_t event_time_ns,
+                                      uint32_t event_id) {
+  EdrEventSlot slot;
+  memset(&slot, 0, sizeof(slot));
+  slot.timestamp_ns = event_time_ns ? event_time_ns : edr_monotonic_ns();
+  slot.type = (event_id == 4624u) ? EDR_EVENT_AUTH_LOGIN : EDR_EVENT_AUTH_LOGOUT;
+  slot.priority = 1u;
+  slot.p0_critical = 1u;
+  if (event_id == 4624u) {
+    EdrSecurity4624Event ev;
+    if (edr_security_parse_4624(xml, &ev) != 0) return;
+    if (edr_4624_machine_noise_should_coalesce(&ev, slot.timestamp_ns)) return;
+    memcpy(slot.data, "ETW1\nprov=sec\neid=4624\nop=0\n",
+           sizeof("ETW1\nprov=sec\neid=4624\nop=0\n"));
+    slot.size = (uint32_t)strlen((const char *)slot.data);
+    char lt[16];
+    snprintf(lt, sizeof(lt), "%u", ev.logon_type);
+    (void)edr_collector_slot_append_kv(&slot, "logon_type", lt);
+    if (ev.target_logon_id[0]) (void)edr_collector_slot_append_kv(&slot, "target_logon_id", ev.target_logon_id);
+    if (ev.target_user_sid[0]) (void)edr_collector_slot_append_kv(&slot, "target_user_sid", ev.target_user_sid);
+    if (ev.target_username[0]) (void)edr_collector_slot_append_kv(&slot, "user", ev.target_username);
+    if (ev.target_domain[0]) (void)edr_collector_slot_append_kv(&slot, "user_domain", ev.target_domain);
+    if (ev.ip_address[0] && strcmp(ev.ip_address, "-") != 0)
+      (void)edr_collector_slot_append_kv(&slot, "src", ev.ip_address);
+    if (ev.subject_logon_id[0])
+      (void)edr_collector_slot_append_kv(&slot, "creator_logon_id", ev.subject_logon_id);
+    if (ev.truncated) (void)edr_collector_slot_append_kv(&slot, "source_truncated", "1");
+    s_health.security_4624_received++;
+  } else {
+    char lid[64] = "";
+    (void)edr_security_xml_get_data_utf8(xml, "TargetLogonId", lid, sizeof(lid), NULL);
+    snprintf((char *)slot.data, sizeof(slot.data), "ETW1\nprov=sec\neid=%u\nop=0\n", event_id);
+    slot.size = (uint32_t)strlen((const char *)slot.data);
+    if (lid[0]) (void)edr_collector_slot_append_kv(&slot, "target_logon_id", lid);
+  }
+  (void)edr_push_slot_after_policy(&slot, "security_auth");
+}
+
+static void edr_persistence_emit_service(const char *xml, uint64_t event_time_ns,
+                                         int is_7045) {
+  EdrSecurityServiceInstallEvent ev;
+  if (edr_security_parse_service_install(xml, is_7045, &ev) != 0) return;
+  EdrEventSlot slot;
+  memset(&slot, 0, sizeof(slot));
+  slot.timestamp_ns = event_time_ns ? event_time_ns : edr_monotonic_ns();
+  slot.type = EDR_EVENT_SERVICE_CREATE;
+  slot.priority = 0u;
+  slot.p0_critical = 1u;
+  snprintf((char *)slot.data, sizeof(slot.data), "ETW1\nprov=%s\neid=%u\nop=0\n",
+           is_7045 ? "sys" : "sec", is_7045 ? 7045u : 4697u);
+  slot.size = (uint32_t)strlen((const char *)slot.data);
+  (void)edr_collector_slot_append_kv(&slot, "service_name", ev.service_name);
+  if (ev.image_path[0]) (void)edr_collector_slot_append_kv(&slot, "service_image", ev.image_path);
+  if (ev.service_type[0]) (void)edr_collector_slot_append_kv(&slot, "service_type", ev.service_type);
+  if (ev.start_type[0]) (void)edr_collector_slot_append_kv(&slot, "start_type", ev.start_type);
+  if (ev.account_name[0]) (void)edr_collector_slot_append_kv(&slot, "user", ev.account_name);
+  if (ev.subject_logon_id[0]) (void)edr_collector_slot_append_kv(&slot, "logon_id", ev.subject_logon_id);
+  if (ev.subject_user_sid[0]) (void)edr_collector_slot_append_kv(&slot, "user_sid", ev.subject_user_sid);
+  if (ev.truncated) (void)edr_collector_slot_append_kv(&slot, "source_truncated", "1");
+  if (is_7045) s_health.system_7045_received++;
+  else s_health.security_4697_received++;
+  (void)edr_push_slot_after_policy(&slot, is_7045 ? "system_7045" : "security_4697");
+}
+
+static void edr_persistence_emit_task(const char *xml, uint64_t event_time_ns,
+                                      uint32_t event_id, const char *prov) {
+  EdrSecurityTaskEvent ev;
+  if (edr_security_parse_task_event(xml, event_id, &ev) != 0) return;
+  EdrEventSlot slot;
+  memset(&slot, 0, sizeof(slot));
+  slot.timestamp_ns = event_time_ns ? event_time_ns : edr_monotonic_ns();
+  slot.type = EDR_EVENT_SCHEDULED_TASK_CREATE;
+  slot.priority = 0u;
+  slot.p0_critical = 1u;
+  snprintf((char *)slot.data, sizeof(slot.data), "ETW1\nprov=%s\neid=%u\nop=0\n",
+           prov, event_id);
+  slot.size = (uint32_t)strlen((const char *)slot.data);
+  (void)edr_collector_slot_append_kv(&slot, "task_name", ev.task_name);
+  (void)edr_collector_slot_append_kv(&slot, "task_op", ev.op);
+  if (ev.task_instance_id[0])
+    (void)edr_collector_slot_append_kv(&slot, "task_instance_id", ev.task_instance_id);
+  if (ev.action_command[0])
+    (void)edr_collector_slot_append_kv(&slot, "task_action", ev.action_command);
+  if (ev.task_content_sha256[0])
+    (void)edr_collector_slot_append_kv(&slot, "task_content_sha256", ev.task_content_sha256);
+  if (ev.subject_logon_id[0])
+    (void)edr_collector_slot_append_kv(&slot, "logon_id", ev.subject_logon_id);
+  if (ev.subject_user_sid[0])
+    (void)edr_collector_slot_append_kv(&slot, "user_sid", ev.subject_user_sid);
+  if (ev.truncated)
+    (void)edr_collector_slot_append_kv(&slot, "source_truncated", "1");
+  if (strcmp(prov, "sec") == 0) s_health.security_4698_received++;
+  else s_health.task_sched_received++;
+  (void)edr_push_slot_after_policy(&slot, prov);
+}
+
+static DWORD WINAPI edr_security_persistence_callback(EVT_SUBSCRIBE_NOTIFY_ACTION action,
+                                                      PVOID user_context,
+                                                      EVT_HANDLE event) {
+  (void)user_context;
+  if (action != EvtSubscribeActionDeliver || !s_bus || !event) return ERROR_SUCCESS;
+  DWORD time_err = ERROR_SUCCESS;
+  uint64_t ts = edr_security_event_time_ns(event, &time_err);
+  char *xml = NULL;
+  if (!edr_evt_render_xml_utf8(event, &xml)) return ERROR_SUCCESS;
+  unsigned eid = edr_xml_event_id(xml);
+  if (eid == 4624u || eid == 4634u || eid == 4647u) {
+    edr_persistence_emit_4624(xml, ts, eid);
+  } else if (eid == 4697u) {
+    edr_persistence_emit_service(xml, ts, 0);
+  } else if (eid == 4698u || eid == 4702u || eid == 4699u) {
+    edr_persistence_emit_task(xml, ts, eid, "sec");
+  }
+  free(xml);
+  return ERROR_SUCCESS;
+}
+
+static DWORD WINAPI edr_system_service_callback(EVT_SUBSCRIBE_NOTIFY_ACTION action,
+                                                PVOID user_context,
+                                                EVT_HANDLE event) {
+  (void)user_context;
+  if (action != EvtSubscribeActionDeliver || !s_bus || !event) return ERROR_SUCCESS;
+  DWORD time_err = ERROR_SUCCESS;
+  uint64_t ts = edr_security_event_time_ns(event, &time_err);
+  char *xml = NULL;
+  if (!edr_evt_render_xml_utf8(event, &xml)) return ERROR_SUCCESS;
+  if (edr_xml_event_id(xml) == 7045u) {
+    edr_persistence_emit_service(xml, ts, 1);
+  }
+  free(xml);
+  return ERROR_SUCCESS;
+}
+
+static DWORD WINAPI edr_task_sched_callback(EVT_SUBSCRIBE_NOTIFY_ACTION action,
+                                            PVOID user_context,
+                                            EVT_HANDLE event) {
+  (void)user_context;
+  if (action != EvtSubscribeActionDeliver || !s_bus || !event) return ERROR_SUCCESS;
+  DWORD time_err = ERROR_SUCCESS;
+  uint64_t ts = edr_security_event_time_ns(event, &time_err);
+  char *xml = NULL;
+  if (!edr_evt_render_xml_utf8(event, &xml)) return ERROR_SUCCESS;
+  unsigned eid = edr_xml_event_id(xml);
+  if (eid == 100u || eid == 106u || eid == 140u || eid == 141u ||
+      eid == 200u || eid == 201u) {
+    edr_persistence_emit_task(xml, ts, eid, "tasksched");
+  }
+  free(xml);
+  return ERROR_SUCCESS;
 }
 
 static DWORD WINAPI edr_security_eventlog_callback(EVT_SUBSCRIBE_NOTIFY_ACTION action,
@@ -5025,6 +5222,41 @@ static void edr_start_security_eventlog_subscription(void) {
   }
 }
 
+static void edr_start_persistence_eventlog_subscriptions(void) {
+  if (!s_security_persistence_sub) {
+    s_security_persistence_sub = EvtSubscribe(
+        NULL, NULL, L"Security",
+        L"*[System[(EventID=4624 or EventID=4634 or EventID=4647 or EventID=4697 or EventID=4698 or EventID=4699 or EventID=4702)]]",
+        NULL, NULL, edr_security_persistence_callback, EvtSubscribeToFutureEvents);
+    if (!s_security_persistence_sub) {
+      s_health.security_persistence_sub_error = (uint32_t)GetLastError();
+    } else {
+      s_health.security_persistence_sub_ready = 1;
+    }
+  }
+  if (!s_system_service_sub) {
+    s_system_service_sub = EvtSubscribe(
+        NULL, NULL, L"System", L"*[System[(EventID=7045)]]",
+        NULL, NULL, edr_system_service_callback, EvtSubscribeToFutureEvents);
+    if (!s_system_service_sub) {
+      s_health.system_service_sub_error = (uint32_t)GetLastError();
+    } else {
+      s_health.system_service_sub_ready = 1;
+    }
+  }
+  if (!s_task_sched_sub) {
+    s_task_sched_sub = EvtSubscribe(
+        NULL, NULL, L"Microsoft-Windows-TaskScheduler/Operational",
+        L"*[System[(EventID=100 or EventID=106 or EventID=140 or EventID=141 or EventID=200 or EventID=201)]]",
+        NULL, NULL, edr_task_sched_callback, EvtSubscribeToFutureEvents);
+    if (!s_task_sched_sub) {
+      s_health.task_sched_sub_error = (uint32_t)GetLastError();
+    } else {
+      s_health.task_sched_sub_ready = 1;
+    }
+  }
+}
+
 EdrError edr_collector_start(EdrEventBus *bus, const EdrConfig *cfg) {
   if (!bus) {
     return EDR_ERR_INVALID_ARG;
@@ -5126,6 +5358,7 @@ EdrError edr_collector_start(EdrEventBus *bus, const EdrConfig *cfg) {
   }
 
   edr_start_security_eventlog_subscription();
+  edr_start_persistence_eventlog_subscriptions();
 
   if (edr_a44_split_path_enabled()) {
     EdrError a44_err = edr_a44_split_path_start(s_bus);
@@ -5209,6 +5442,18 @@ int edr_collector_stop(const EdrShutdownObserver *shutdown_observer) {
   if (s_security_sub) {
     EvtClose(s_security_sub);
     s_security_sub = NULL;
+  }
+  if (s_security_persistence_sub) {
+    EvtClose(s_security_persistence_sub);
+    s_security_persistence_sub = NULL;
+  }
+  if (s_system_service_sub) {
+    EvtClose(s_system_service_sub);
+    s_system_service_sub = NULL;
+  }
+  if (s_task_sched_sub) {
+    EvtClose(s_task_sched_sub);
+    s_task_sched_sub = NULL;
   }
 
   edr_shutdown_progress(shutdown_observer, EDR_SHUTDOWN_SECURITY_CLOSE_RETURNED);

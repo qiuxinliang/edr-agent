@@ -744,6 +744,44 @@ int main(int argc, char **argv) {
   assert(!strstr(g_out, "\"coverage_gaps\""));
   edr_local_evidence_cache_close();
 
+  /* WP2: verify AUTH_LOGIN, SERVICE_CREATE, SCHEDULED_TASK_CREATE slot decoding
+   * and candidate retention eligibility. */
+  EdrEventSlot wp2_slot;
+  EdrBehaviorRecord wp2_br;
+  memset(&wp2_slot, 0, sizeof(wp2_slot));
+  wp2_slot.type = EDR_EVENT_SCHEDULED_TASK_CREATE;
+  wp2_slot.timestamp_ns = (uint64_t)g_base;
+  snprintf((char *)wp2_slot.data, sizeof(wp2_slot.data),
+           "ETW1\nprov=sec\neid=4698\nop=0\ntask_name=\\Lab\\Demo\ntask_op=create\n"
+           "task_action=rundll32.exe a.dll,Main\nlogon_id=0x1234abcd\n");
+  wp2_slot.size = (uint32_t)strlen((const char *)wp2_slot.data);
+  edr_behavior_from_slot(&wp2_slot, &wp2_br);
+  assert(!strcmp(wp2_br.scheduled_task_path, "\\Lab\\Demo"));
+  assert(!strcmp(wp2_br.cmdline, "rundll32.exe a.dll,Main"));
+  assert(!strcmp(wp2_br.logon_id, "0x1234abcd"));
+  assert(edr_local_evidence_cache_is_candidate(&wp2_br) == 1);
+
+  memset(&wp2_slot, 0, sizeof(wp2_slot));
+  wp2_slot.type = EDR_EVENT_AUTH_LOGIN;
+  wp2_slot.timestamp_ns = (uint64_t)g_base;
+  snprintf((char *)wp2_slot.data, sizeof(wp2_slot.data),
+           "ETW1\nprov=sec\neid=4624\nop=0\nlogon_type=10\ntarget_logon_id=0x1234abcd\nsrc=192.0.2.55\n");
+  wp2_slot.size = (uint32_t)strlen((const char *)wp2_slot.data);
+  edr_behavior_from_slot(&wp2_slot, &wp2_br);
+  assert(!strcmp(wp2_br.logon_id, "0x1234abcd"));
+  assert(!strcmp(wp2_br.net_src, "192.0.2.55"));
+  assert(edr_local_evidence_cache_is_candidate(&wp2_br) == 1);
+
+  memset(&wp2_slot, 0, sizeof(wp2_slot));
+  wp2_slot.type = EDR_EVENT_SERVICE_CREATE;
+  wp2_slot.timestamp_ns = (uint64_t)g_base;
+  snprintf((char *)wp2_slot.data, sizeof(wp2_slot.data),
+           "ETW1\nprov=sec\neid=4697\nop=0\nservice_name=DemoSvc\nservice_image=C:\\Lab\\svc.exe\n");
+  wp2_slot.size = (uint32_t)strlen((const char *)wp2_slot.data);
+  edr_behavior_from_slot(&wp2_slot, &wp2_br);
+  assert(!strcmp(wp2_br.file_path, "C:\\Lab\\svc.exe"));
+  assert(edr_local_evidence_cache_is_candidate(&wp2_br) == 1);
+
   edr_command_bind_config(NULL);
   puts("signed alert-window replay: owner miss and exact post connection, final egress verified, duplicate "
        "suppressed, readonly policy enforced");
