@@ -1,0 +1,361 @@
+/* WP8 + WP9: Bounded, opt-in ordinary history sidecar with 250ms safe
+ * interval coalescing (never crossing rename/delete/execute/alert boundaries)
+ * and generation-bound query (ordinary_history_v1).
+ * Included inside local_evidence_cache.c under EDR_HAVE_SQLITE. */
+
+#define ORDINARY_HISTORY_SUFFIX ".ordinary-history"
+#define ORDINARY_HISTORY_DEFAULT_QUOTA (64ULL * 1024ULL * 1024ULL)
+#define ORDINARY_HISTORY_DEFAULT_TTL_NS (24LL * 3600LL * 1000000000LL)
+#define ORDINARY_HISTORY_COALESCE_NS INT64_C(250000000)
+
+static struct {
+  sqlite3 *db;
+  char path[sizeof(s_status.path) + sizeof(ORDINARY_HISTORY_SUFFIX)];
+  uint64_t host_seq;
+  uint64_t quota_bytes;
+  int64_t ttl_ns;
+  int enabled;
+} s_ordinary_history;
+
+static int ordinary_history_enabled(void) {
+  const char *v = getenv("EDR_ORDINARY_HISTORY");
+  return v && strcmp(v, "1") == 0;
+}
+
+static void ordinary_history_close_locked(void) {
+  if (s_ordinary_history.db) {
+    sqlite3_close(s_ordinary_history.db);
+    s_ordinary_history.db = NULL;
+  }
+  memset(&s_ordinary_history, 0, sizeof(s_ordinary_history));
+}
+
+static int ordinary_history_ensure_open_locked(void) {
+  if (!ordinary_history_enabled()) return 0;
+  if (s_ordinary_history.db) return 1;
+  if (!s_status.path[0]) return 0;
+  snprintf(s_ordinary_history.path, sizeof(s_ordinary_history.path), "%s%s",
+           s_status.path, ORDINARY_HISTORY_SUFFIX);
+  s_ordinary_history.quota_bytes = ORDINARY_HISTORY_DEFAULT_QUOTA;
+  s_ordinary_history.ttl_ns = ORDINARY_HISTORY_DEFAULT_TTL_NS;
+  if (sqlite3_open(s_ordinary_history.path, &s_ordinary_history.db) != SQLITE_OK ||
+      !s_ordinary_history.db) {
+    if (s_ordinary_history.db) {
+      sqlite3_close(s_ordinary_history.db);
+      s_ordinary_history.db = NULL;
+    }
+    return 0;
+  }
+  const char *ddl =
+      "PRAGMA journal_mode=WAL;"
+      "PRAGMA synchronous=NORMAL;"
+      "CREATE TABLE IF NOT EXISTS ordinary_events ("
+      "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+      "boot_id TEXT NOT NULL,"
+      "agent_epoch INTEGER NOT NULL,"
+      "host_seq INTEGER NOT NULL,"
+      "tenant_id TEXT NOT NULL,"
+      "endpoint_id TEXT NOT NULL,"
+      "pid INTEGER NOT NULL,"
+      "process_start_key TEXT NOT NULL,"
+      "process_creation_filetime_100ns TEXT NOT NULL,"
+      "parent_pid INTEGER NOT NULL DEFAULT 0,"
+      "event_type INTEGER NOT NULL,"
+      "source_event_id TEXT NOT NULL,"
+      "first_ns INTEGER NOT NULL,"
+      "last_ns INTEGER NOT NULL,"
+      "coalesce_count INTEGER NOT NULL DEFAULT 1,"
+      "file_key TEXT NOT NULL DEFAULT '',"
+      "path TEXT NOT NULL DEFAULT '',"
+      "old_path TEXT NOT NULL DEFAULT '',"
+      "cmdline TEXT NOT NULL DEFAULT '',"
+      "net_dst TEXT NOT NULL DEFAULT '',"
+      "net_dport INTEGER NOT NULL DEFAULT 0,"
+      "dns_query TEXT NOT NULL DEFAULT '',"
+      "reg_key TEXT NOT NULL DEFAULT '',"
+      "reg_op TEXT NOT NULL DEFAULT '',"
+      "task_path TEXT NOT NULL DEFAULT '',"
+      "logon_id TEXT NOT NULL DEFAULT '',"
+      "completeness TEXT NOT NULL DEFAULT '');"
+      "CREATE INDEX IF NOT EXISTS idx_ord_hist_gen_time "
+      "ON ordinary_events(tenant_id,endpoint_id,pid,process_start_key,"
+      "process_creation_filetime_100ns,first_ns);"
+      "CREATE INDEX IF NOT EXISTS idx_ord_hist_time ON ordinary_events(last_ns);";
+  char *err = NULL;
+  if (sqlite3_exec(s_ordinary_history.db, ddl, NULL, NULL, &err) != SQLITE_OK) {
+    sqlite3_free(err);
+    ordinary_history_close_locked();
+    return 0;
+  }
+  sqlite3_stmt *st = NULL;
+  if (sqlite3_prepare_v2(s_ordinary_history.db,
+                         "SELECT COALESCE(MAX(host_seq), 0) FROM ordinary_events;",
+                         -1, &st, NULL) == SQLITE_OK) {
+    if (sqlite3_step(st) == SQLITE_ROW) {
+      s_ordinary_history.host_seq = (uint64_t)sqlite3_column_int64(st, 0);
+    }
+    sqlite3_finalize(st);
+  }
+  s_ordinary_history.enabled = 1;
+  return 1;
+}
+
+static int ordinary_history_type_selected(const EdrBehaviorRecord *r) {
+  if (!r) return 0;
+  switch (r->type) {
+    case EDR_EVENT_PROCESS_CREATE:
+    case EDR_EVENT_PROCESS_TERMINATE:
+    case EDR_EVENT_FILE_CREATE:
+    case EDR_EVENT_FILE_WRITE:
+    case EDR_EVENT_FILE_RENAME:
+    case EDR_EVENT_FILE_DELETE:
+    case EDR_EVENT_REG_CREATE_KEY:
+    case EDR_EVENT_REG_SET_VALUE:
+    case EDR_EVENT_REG_DELETE_KEY:
+    case EDR_EVENT_SERVICE_CREATE:
+    case EDR_EVENT_SCHEDULED_TASK_CREATE:
+    case EDR_EVENT_AUTH_LOGIN:
+    case EDR_EVENT_NET_DNS_QUERY:
+    case EDR_EVENT_NET_CONNECT:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+static void ordinary_history_record_locked(const EdrBehaviorRecord *r, int64_t ts) {
+  if (!ordinary_history_type_selected(r) || ts <= 0 ||
+      !r->tenant_id[0] || !r->endpoint_id[0] || !r->pid ||
+      !r->process_start_key || !r->process_creation_filetime_100ns) {
+    return;
+  }
+  if (!ordinary_history_ensure_open_locked()) return;
+  coverage_init_boot_id();
+  uint64_t epoch = s_coverage_agent_epoch ? s_coverage_agent_epoch : 1u;
+  char start_str[32], birth_str[32], fkey_str[32] = "";
+  sqlite_u64_decimal(r->process_start_key, start_str);
+  sqlite_u64_decimal(r->process_creation_filetime_100ns, birth_str);
+  if (r->file_key) sqlite_u64_decimal(r->file_key, fkey_str);
+
+  /* WP9: 250ms interval coalescing is ONLY allowed for EDR_EVENT_FILE_WRITE
+   * when the most recent ordinary_event for this exact process generation has
+   * the same file_key/path AND no intervening rename/delete/execute occurred. */
+  if (r->type == EDR_EVENT_FILE_WRITE) {
+    sqlite3_stmt *chk = NULL;
+    if (sqlite3_prepare_v2(
+            s_ordinary_history.db,
+            "SELECT id,event_type,file_key,path,last_ns FROM ordinary_events "
+            "WHERE tenant_id=?1 AND endpoint_id=?2 AND pid=?3 "
+            "AND process_start_key=?4 AND process_creation_filetime_100ns=?5 "
+            "ORDER BY id DESC LIMIT 1;",
+            -1, &chk, NULL) == SQLITE_OK) {
+      bind_text(chk, 1, r->tenant_id);
+      bind_text(chk, 2, r->endpoint_id);
+      sqlite3_bind_int64(chk, 3, (sqlite3_int64)r->pid);
+      bind_text(chk, 4, start_str);
+      bind_text(chk, 5, birth_str);
+      if (sqlite3_step(chk) == SQLITE_ROW) {
+        sqlite3_int64 last_id = sqlite3_column_int64(chk, 0);
+        int last_type = sqlite3_column_int(chk, 1);
+        const char *last_fkey = (const char *)sqlite3_column_text(chk, 2);
+        const char *last_path = (const char *)sqlite3_column_text(chk, 3);
+        int64_t last_ns = sqlite3_column_int64(chk, 4);
+        if (last_type == (int)EDR_EVENT_FILE_WRITE &&
+            ts >= last_ns && ts - last_ns <= ORDINARY_HISTORY_COALESCE_NS &&
+            last_fkey && strcmp(last_fkey, fkey_str) == 0 &&
+            last_path && strcmp(last_path, r->file_path) == 0) {
+          sqlite3_finalize(chk);
+          sqlite3_stmt *upd = NULL;
+          if (sqlite3_prepare_v2(
+                  s_ordinary_history.db,
+                  "UPDATE ordinary_events SET last_ns=?1,coalesce_count=coalesce_count+1 "
+                  "WHERE id=?2;",
+                  -1, &upd, NULL) == SQLITE_OK) {
+            sqlite3_bind_int64(upd, 1, ts);
+            sqlite3_bind_int64(upd, 2, last_id);
+            (void)sqlite3_step(upd);
+            sqlite3_finalize(upd);
+          }
+          return;
+        }
+      }
+      sqlite3_finalize(chk);
+    }
+  }
+
+  /* Enforce bounded quota: if file size > quota_bytes, evict oldest 256 rows
+   * and record a retention_evicted coverage gap. */
+  uint64_t db_sz = path_size_bytes(s_ordinary_history.path);
+  if (db_sz != UINT64_MAX && db_sz > s_ordinary_history.quota_bytes) {
+    sqlite3_stmt *ev = NULL;
+    int64_t ev_first = 0, ev_last = 0;
+    uint64_t ev_cnt = 0u;
+    if (sqlite3_prepare_v2(
+            s_ordinary_history.db,
+            "SELECT MIN(first_ns),MAX(last_ns),COUNT(*) FROM "
+            "(SELECT first_ns,last_ns FROM ordinary_events ORDER BY id ASC LIMIT 256);",
+            -1, &ev, NULL) == SQLITE_OK) {
+      if (sqlite3_step(ev) == SQLITE_ROW) {
+        ev_first = sqlite3_column_int64(ev, 0);
+        ev_last = sqlite3_column_int64(ev, 1);
+        ev_cnt = (uint64_t)sqlite3_column_int64(ev, 2);
+      }
+      sqlite3_finalize(ev);
+    }
+    char *err = NULL;
+    (void)sqlite3_exec(
+        s_ordinary_history.db,
+        "DELETE FROM ordinary_events WHERE id IN "
+        "(SELECT id FROM ordinary_events ORDER BY id ASC LIMIT 256);",
+        NULL, NULL, &err);
+    sqlite3_free(err);
+    if (ev_cnt > 0u && ev_first > 0 && ev_last >= ev_first) {
+      (void)coverage_gaps_record_locked(
+          "cache_capacity", "retention_evicted", r->tenant_id, r->endpoint_id,
+          0u, 0u, 0u, ev_first, ev_last, ev_cnt, 1, "");
+    }
+  }
+
+  uint64_t seq = ++s_ordinary_history.host_seq;
+  sqlite3_stmt *ins = NULL;
+  if (sqlite3_prepare_v2(
+          s_ordinary_history.db,
+          "INSERT INTO ordinary_events(boot_id,agent_epoch,host_seq,tenant_id,"
+          "endpoint_id,pid,process_start_key,process_creation_filetime_100ns,"
+          "parent_pid,event_type,source_event_id,first_ns,last_ns,coalesce_count,"
+          "file_key,path,old_path,cmdline,net_dst,net_dport,dns_query,reg_key,"
+          "reg_op,task_path,logon_id,completeness) "
+          "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,1,?14,?15,?16,"
+          "?17,?18,?19,?20,?21,?22,?23,?24,?25);",
+          -1, &ins, NULL) != SQLITE_OK) {
+    return;
+  }
+  bind_text(ins, 1, s_coverage_boot_id);
+  sqlite3_bind_int64(ins, 2, (sqlite3_int64)epoch);
+  sqlite3_bind_int64(ins, 3, (sqlite3_int64)seq);
+  bind_text(ins, 4, r->tenant_id);
+  bind_text(ins, 5, r->endpoint_id);
+  sqlite3_bind_int64(ins, 6, (sqlite3_int64)r->pid);
+  bind_text(ins, 7, start_str);
+  bind_text(ins, 8, birth_str);
+  sqlite3_bind_int64(ins, 9, (sqlite3_int64)r->ppid);
+  sqlite3_bind_int64(ins, 10, (sqlite3_int64)r->type);
+  bind_text(ins, 11, r->event_id);
+  sqlite3_bind_int64(ins, 12, ts);
+  sqlite3_bind_int64(ins, 13, ts);
+  bind_text(ins, 14, fkey_str);
+  bind_text(ins, 15, r->file_path[0] ? r->file_path : r->exe_path);
+  bind_text(ins, 16, r->file_old_path);
+  bind_text(ins, 17, r->cmdline);
+  bind_text(ins, 18, r->net_dst);
+  sqlite3_bind_int64(ins, 19, (sqlite3_int64)r->net_dport);
+  bind_text(ins, 20, r->dns_query);
+  bind_text(ins, 21, r->reg_key_path);
+  bind_text(ins, 22, r->reg_op);
+  bind_text(ins, 23, r->scheduled_task_path);
+  bind_text(ins, 24, r->logon_id);
+  bind_text(ins, 25, r->source_completeness);
+  (void)sqlite3_step(ins);
+  sqlite3_finalize(ins);
+}
+
+int edr_local_evidence_cache_query_ordinary_history_json(
+    const char *tenant_id, const char *endpoint_id, uint32_t pid,
+    uint64_t process_start_key, uint64_t process_creation_filetime_100ns,
+    int64_t from_ns, int64_t until_ns, uint32_t limit, char *out, size_t cap) {
+  if (!out || cap < 256u) return EDR_PARENT_CONTEXT_ERROR_BUDGET;
+  out[0] = '\0';
+  if (!tenant_id || !tenant_id[0] || !endpoint_id || !endpoint_id[0] ||
+      !pid || !process_start_key || !process_creation_filetime_100ns ||
+      from_ns <= 0 || until_ns < from_ns ||
+      until_ns - from_ns > 1800000000000LL || limit == 0u || limit > 200u) {
+    return EDR_PARENT_CONTEXT_ERROR_INVALID;
+  }
+  evidence_cache_lock();
+  if (!ordinary_history_ensure_open_locked()) {
+    evidence_cache_unlock();
+    return EDR_PARENT_CONTEXT_ERROR_STORAGE;
+  }
+  char start_str[32], birth_str[32];
+  sqlite_u64_decimal(process_start_key, start_str);
+  sqlite_u64_decimal(process_creation_filetime_100ns, birth_str);
+  sqlite3_stmt *st = NULL;
+  const char *sql =
+      "SELECT host_seq,event_type,source_event_id,first_ns,last_ns,coalesce_count,"
+      "path,old_path,cmdline,net_dst,net_dport,dns_query,reg_key,reg_op,task_path,logon_id "
+      "FROM ordinary_events "
+      "WHERE tenant_id=?1 AND endpoint_id=?2 AND pid=?3 "
+      "AND process_start_key=?4 AND process_creation_filetime_100ns=?5 "
+      "AND last_ns>=?6 AND first_ns<=?7 "
+      "ORDER BY first_ns ASC, host_seq ASC LIMIT ?8;";
+  if (sqlite3_prepare_v2(s_ordinary_history.db, sql, -1, &st, NULL) != SQLITE_OK) {
+    evidence_cache_unlock();
+    return EDR_PARENT_CONTEXT_ERROR_STORAGE;
+  }
+  bind_text(st, 1, tenant_id);
+  bind_text(st, 2, endpoint_id);
+  sqlite3_bind_int64(st, 3, (sqlite3_int64)pid);
+  bind_text(st, 4, start_str);
+  bind_text(st, 5, birth_str);
+  sqlite3_bind_int64(st, 6, from_ns);
+  sqlite3_bind_int64(st, 7, until_ns);
+  sqlite3_bind_int(st, 8, (int)limit + 1);
+
+  cJSON *root = cJSON_CreateObject();
+  cJSON *rows = root ? cJSON_AddArrayToObject(root, "rows") : NULL;
+  int truncated = 0;
+  if (!root || !rows ||
+      !manifest_add_text(root, "schema", "edr.ordinary-history.v1") ||
+      !cJSON_AddFalseToObject(root, "absence_is_evidence")) {
+    cJSON_Delete(root);
+    sqlite3_finalize(st);
+    evidence_cache_unlock();
+    return EDR_PARENT_CONTEXT_ERROR_STORAGE;
+  }
+  int step;
+  while ((step = sqlite3_step(st)) == SQLITE_ROW) {
+    if ((unsigned)cJSON_GetArraySize(rows) >= limit) {
+      truncated = 1;
+      break;
+    }
+    cJSON *row = cJSON_CreateObject();
+    if (!row ||
+        !manifest_add_u64_text(row, "host_seq", (uint64_t)sqlite3_column_int64(st, 0)) ||
+        !manifest_add_u64(row, "type", (uint32_t)sqlite3_column_int64(st, 1)) ||
+        !manifest_add_text(row, "source_event_id", (const char *)sqlite3_column_text(st, 2)) ||
+        !manifest_add_u64_text(row, "first_ns", (uint64_t)sqlite3_column_int64(st, 3)) ||
+        !manifest_add_u64_text(row, "last_ns", (uint64_t)sqlite3_column_int64(st, 4)) ||
+        !manifest_add_u64(row, "count", (uint64_t)sqlite3_column_int64(st, 5)) ||
+        !manifest_add_text(row, "path", (const char *)sqlite3_column_text(st, 6)) ||
+        !manifest_add_text(row, "old_path", (const char *)sqlite3_column_text(st, 7)) ||
+        !manifest_add_text(row, "cmdline", (const char *)sqlite3_column_text(st, 8)) ||
+        !manifest_add_text(row, "net_dst", (const char *)sqlite3_column_text(st, 9)) ||
+        !manifest_add_u64(row, "net_dport", (uint32_t)sqlite3_column_int64(st, 10)) ||
+        !manifest_add_text(row, "dns_query", (const char *)sqlite3_column_text(st, 11)) ||
+        !manifest_add_text(row, "reg_key", (const char *)sqlite3_column_text(st, 12)) ||
+        !manifest_add_text(row, "reg_op", (const char *)sqlite3_column_text(st, 13)) ||
+        !manifest_add_text(row, "task_path", (const char *)sqlite3_column_text(st, 14)) ||
+        !manifest_add_text(row, "logon_id", (const char *)sqlite3_column_text(st, 15)) ||
+        !cJSON_AddItemToArray(rows, row)) {
+      cJSON_Delete(row);
+      cJSON_Delete(root);
+      sqlite3_finalize(st);
+      evidence_cache_unlock();
+      return EDR_PARENT_CONTEXT_ERROR_STORAGE;
+    }
+  }
+  sqlite3_finalize(st);
+  (void)cJSON_AddBoolToObject(root, "output_truncated", truncated);
+  char *json = cJSON_PrintUnformatted(root);
+  cJSON_Delete(root);
+  evidence_cache_unlock();
+  if (!json) return EDR_PARENT_CONTEXT_ERROR_STORAGE;
+  size_t len = strlen(json);
+  if (len >= cap) {
+    cJSON_free(json);
+    return EDR_PARENT_CONTEXT_ERROR_BUDGET;
+  }
+  memcpy(out, json, len + 1u);
+  cJSON_free(json);
+  return 0;
+}

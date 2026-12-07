@@ -890,6 +890,72 @@ int main(int argc, char **argv) {
              500u, "e", 5002u, 133700000000005002ULL, pt_out, sizeof(pt_out)) == 0);
   edr_local_evidence_cache_close();
 
+  /* WP8 + WP9: Ordinary history sidecar is opt-in (default OFF creates no
+   * sidecar), persists unalerted events across reopen, coalesces consecutive
+   * FILE_WRITE within 250ms, never coalesces across FILE_RENAME, rejects
+   * wrong process generation, and returns absence_is_evidence:false. */
+  unsetenv("EDR_ORDINARY_HISTORY");
+  remove("wp89.db");
+  remove("wp89.db.ordinary-history");
+  assert(edr_local_evidence_cache_open("wp89.db", 128u, 24u) == 0);
+  EdrBehaviorRecord wp8_w1;
+  edr_behavior_record_init(&wp8_w1);
+  snprintf(wp8_w1.tenant_id, sizeof(wp8_w1.tenant_id), "t");
+  snprintf(wp8_w1.endpoint_id, sizeof(wp8_w1.endpoint_id), "e");
+  snprintf(wp8_w1.event_id, sizeof(wp8_w1.event_id), "oh-w1");
+  wp8_w1.type = EDR_EVENT_FILE_WRITE;
+  wp8_w1.priority = 2u;
+  wp8_w1.pid = 810u;
+  wp8_w1.process_start_key = 8101u;
+  wp8_w1.process_creation_filetime_100ns = 133700000000008101ULL;
+  wp8_w1.event_time_ns = g_base;
+  wp8_w1.file_key = 0xabc111ULL;
+  snprintf(wp8_w1.file_path, sizeof(wp8_w1.file_path), "C:\\Work\\doc.txt");
+  edr_local_evidence_cache_record_behavior(&wp8_w1);
+  edr_local_evidence_cache_close();
+  assert(fopen("wp89.db.ordinary-history", "rb") == NULL);
+
+  setenv("EDR_ORDINARY_HISTORY", "1", 1);
+  assert(edr_local_evidence_cache_open("wp89.db", 128u, 24u) == 0);
+  edr_local_evidence_cache_record_behavior(&wp8_w1);
+  EdrBehaviorRecord wp8_w2 = wp8_w1;
+  snprintf(wp8_w2.event_id, sizeof(wp8_w2.event_id), "oh-w2");
+  wp8_w2.event_time_ns = g_base + 100000000LL; /* +100ms: coalesces */
+  edr_local_evidence_cache_record_behavior(&wp8_w2);
+  EdrBehaviorRecord wp8_ren = wp8_w1;
+  snprintf(wp8_ren.event_id, sizeof(wp8_ren.event_id), "oh-ren");
+  wp8_ren.type = EDR_EVENT_FILE_RENAME;
+  wp8_ren.event_time_ns = g_base + 120000000LL; /* +120ms: must NOT coalesce */
+  snprintf(wp8_ren.file_old_path, sizeof(wp8_ren.file_old_path), "C:\\Work\\doc.txt");
+  snprintf(wp8_ren.file_path, sizeof(wp8_ren.file_path), "C:\\Work\\doc.exe");
+  edr_local_evidence_cache_record_behavior(&wp8_ren);
+  EdrBehaviorRecord wp8_w3 = wp8_w1;
+  snprintf(wp8_w3.event_id, sizeof(wp8_w3.event_id), "oh-w3");
+  wp8_w3.event_time_ns = g_base + 150000000LL; /* after rename: new row */
+  snprintf(wp8_w3.file_path, sizeof(wp8_w3.file_path), "C:\\Work\\doc.exe");
+  edr_local_evidence_cache_record_behavior(&wp8_w3);
+  edr_local_evidence_cache_close();
+
+  /* Reopen and query ordinary history */
+  assert(edr_local_evidence_cache_open("wp89.db", 128u, 24u) == 0);
+  char oh_out[8192];
+  assert(edr_local_evidence_cache_query_ordinary_history_json(
+             "t", "e", 810u, 8101u, 133700000000008101ULL,
+             g_base - 1000000000LL, g_base + 1000000000LL, 16u, oh_out,
+             sizeof(oh_out)) == 0);
+  assert(strstr(oh_out, "\"absence_is_evidence\":false") != NULL);
+  assert(strstr(oh_out, "\"count\":2") != NULL);
+  assert(strstr(oh_out, "\"oh-ren\"") != NULL);
+  assert(strstr(oh_out, "\"oh-w3\"") != NULL);
+  /* Wrong generation must return zero rows */
+  assert(edr_local_evidence_cache_query_ordinary_history_json(
+             "t", "e", 810u, 9999u, 133700000000009999ULL,
+             g_base - 1000000000LL, g_base + 1000000000LL, 16u, oh_out,
+             sizeof(oh_out)) == 0);
+  assert(strstr(oh_out, "\"rows\":[]") != NULL);
+  edr_local_evidence_cache_close();
+  unsetenv("EDR_ORDINARY_HISTORY");
+
   edr_command_bind_config(NULL);
   puts("signed alert-window replay: owner miss and exact post connection, final egress verified, duplicate "
        "suppressed, readonly policy enforced");

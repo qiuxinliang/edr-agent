@@ -8140,6 +8140,8 @@ static uint64_t s_coverage_agent_epoch;
 static int s_coverage_table_checked;
 static int s_coverage_table_ready;
 static char s_coverage_boot_id[64];
+static void ordinary_history_close_locked(void);
+static void ordinary_history_record_locked(const EdrBehaviorRecord *r, int64_t ts);
 #endif
 
 static void evidence_cache_close_locked(void) {
@@ -8150,6 +8152,7 @@ static void evidence_cache_close_locked(void) {
 #if defined(EDR_ENABLE_REGISTRY_CONTENT_PILOT)
   registry_content_pilot_close();
 #endif
+  ordinary_history_close_locked();
   s_coverage_agent_epoch = 0u;
   s_coverage_table_checked = 0;
   s_coverage_table_ready = 0;
@@ -9856,6 +9859,9 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
   evidence_cache_lock();
   int64_t ts = record_time_ns(r);
   dns_resolution_observe_locked(r, ts);
+#if defined(EDR_HAVE_SQLITE)
+  ordinary_history_record_locked(r, ts);
+#endif
 #if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_REGISTRY_CONTENT_PILOT)
   if (generation_bound(&registry_actor)) registry_content_capture(r, &registry_actor);
 #endif
@@ -11691,6 +11697,7 @@ typedef struct {
 } AlertWindowRead;
 
 #include "coverage_gaps.inc"
+#include "ordinary_history.inc"
 
 static const char *window_column(sqlite3_stmt *st, int n, size_t max) {
   const char *s = (const char *)sqlite3_column_text(st, n);
