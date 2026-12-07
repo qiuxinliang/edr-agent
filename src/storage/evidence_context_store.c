@@ -1203,6 +1203,7 @@ unfinished:
   sqlite3_finalize(st); st=NULL; sqlite3_finalize(ref); ref=NULL;
   for (unsigned i=0;i<RETIRE_STATEMENT_COUNT;++i) if (repeat[i]) reset(repeat[i]);
   if (counts.progressed && retirement_save_progress(s,candidate_id,phase,pressure,legacy,cursor)!=0) goto done;
+  counts.compact_proof_pending=counts.progressed && phase==1 && cursor>0;
   result=2; goto done;
 storage_failed:
   fail(s,"retirement progress storage failed");

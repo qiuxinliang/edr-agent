@@ -15242,6 +15242,216 @@ static void test_accounting_generation_reopen(void) {
 
 #include "retirement_delete_atomicity_cases.h"
 
+enum { PHASE1_PROOF_OWNERS=16, PHASE1_PROOF_REFS=1200, PHASE1_COMPARE_TURNS=48 };
+static const uint64_t phase1_limit=512u*1024u*1024u;
+static const int64_t phase1_now=INT64_C(1793100000000000000);
+
+/* Byte-for-byte snapshots are copied into fresh temporary databases. Never
+ * open the comparison input with SQLite or write back to it. */
+static void phase1_fixture_copy(const char *from, const char *to, const char *mode) {
+  FILE *input=fopen(from,"rb"), *output=fopen(to,mode);
+  uint8_t bytes[8192]; size_t n;
+  assert(input && output);
+  while((n=fread(bytes,1,sizeof(bytes),input))!=0) assert(fwrite(bytes,1,n,output)==n);
+  assert(!ferror(input) && fclose(input)==0 && fclose(output)==0);
+}
+
+/* Still-young compact owners can fill the whole pressure turn with proof
+ * without freeing pages. The opaque ballast is not reclaimable. */
+static void seed_pressure_phase1(const char *path, unsigned cache_mib, unsigned owners) {
+  const int64_t old=phase1_now-INT64_C(3600000000000);
+  sqlite3 *db=NULL;
+  assert(edr_local_evidence_cache_open(path,cache_mib,72u)==0);
+  edr_local_evidence_cache_close();
+  assert(sqlite3_open(path,&db)==SQLITE_OK);
+  compact_exec(db,"PRAGMA foreign_keys=ON;BEGIN IMMEDIATE;");
+  for(unsigned i=1;i<=owners;++i) {
+    char id[32]; snprintf(id,sizeof(id),"proof-owner-%02u",i);
+    retention_group_fixture(db,id,1,old+i,old+i,old+i+1);
+  }
+  retention_group_fixture(db,"proof-keeper",0,old,old,old+1);
+  char *seed=sqlite3_mprintf(
+      "INSERT INTO context_candidates(id,candidate_id,candidate_id_json) "
+      "SELECT row_number() OVER(ORDER BY candidate_id),candidate_id,json_quote(candidate_id) FROM p0_candidates ORDER BY candidate_id;"
+      "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<%d) "
+      "INSERT INTO context_facts(fact_id,endpoint_id,tenant_id,manifest_template_json,created_ns,updated_ns) "
+      "SELECT printf('proof-fact-%%05d',x),'retention-endpoint','retention-tenant','{\"label\":\"'||printf('%%08000d',x)||'\"}',1,1 FROM n;"
+      "INSERT INTO context_fact_keys(id,fact_id) SELECT CAST(substr(fact_id,12) AS INTEGER),fact_id FROM context_facts;"
+      "INSERT INTO compact_context_refs(candidate_key,fact_key,artifact_override,created_ns,upload_status,minio_key) "
+      "SELECT ((id-1)/%d)+2,id,fact_id,1,'local_manifest','' FROM context_fact_keys;"
+      "INSERT INTO compact_context_refs(candidate_key,fact_key,artifact_override,created_ns,upload_status,minio_key) "
+      "VALUES(1,1,'proof-shared-keeper',1,'local_manifest','');"
+      "CREATE TABLE pressure_fixture_ballast(bytes BLOB);COMMIT;", owners*PHASE1_PROOF_REFS,PHASE1_PROOF_REFS);
+  assert(seed); compact_exec(db,seed); sqlite3_free(seed);
+  assert(compact_scalar(db,"SELECT COUNT(*) FROM compact_context_refs")==owners*PHASE1_PROOF_REFS+1);
+  assert(compact_scalar(db,"SELECT COUNT(*) FROM context_retirement_progress")==0);
+  assert(compact_scalar(db,"PRAGMA auto_vacuum")==2);
+  assert(compact_scalar(db,"PRAGMA page_size")==4096);
+  /* Start just over the configured physical cap, with no free pages. Write
+   * the ballast in bounded transactions to avoid a half-GiB seed WAL. */
+  const sqlite3_int64 target_pages=(sqlite3_int64)cache_mib*256+16;
+  for (;;) {
+    sqlite3_int64 remaining=target_pages-compact_scalar(db,"PRAGMA page_count");
+    if(remaining<=0)break;
+    char *fill=sqlite3_mprintf("INSERT INTO pressure_fixture_ballast VALUES(zeroblob(%lld));",
+        (long long)(remaining>2048 ? 2048 : remaining)*4092);
+    assert(fill); compact_exec(db,fill); sqlite3_free(fill);
+  }
+  assert(compact_scalar(db,"PRAGMA freelist_count")==0);
+  assert(sqlite3_close(db)==SQLITE_OK);
+}
+
+static void test_pressure_phase1_comparison(const char *snapshot, const char *export_path, int require_recovery) {
+  char path[512], keeper_before[65], keeper_after[65];
+  uint8_t seed_digest[32];
+  sqlite3 *db=NULL;
+  const char *keeper="SELECT * FROM materialized_artifacts WHERE candidate_id='proof-keeper' ORDER BY artifact_id";
+  edr_local_evidence_cache_test_set_legacy_context_writes(0);
+  edr_local_evidence_cache_test_set_now_unix_ns(phase1_now);
+  edr_local_evidence_cache_test_set_retention_monotonic_ms(1000);
+  s_test_monotonic_ns=UINT64_C(1000000000);
+  assert(make_test_sqlite_path(path,sizeof(path))==0);
+  if (snapshot) phase1_fixture_copy(snapshot,path,"wb");
+  else seed_pressure_phase1(path,512u,PHASE1_PROOF_OWNERS);
+  if (export_path) {
+    phase1_fixture_copy(path,export_path,"wbx");
+    cleanup_test_sqlite_path(path);
+    return;
+  }
+  long seed_bytes=rejected_format_file_digest(path,seed_digest);
+  assert(seed_bytes>0 && (uint64_t)seed_bytes>phase1_limit && (uint64_t)seed_bytes<phase1_limit+256u*1024u);
+  /* A closed WAL-mode snapshot has no sidecars. SQLite must be allowed to
+   * initialize them on the private copy before the read-only measurements. */
+  assert(sqlite3_open(path,&db)==SQLITE_OK);
+  assert(compact_scalar(db,"SELECT COUNT(*) FROM p0_candidates WHERE candidate_id LIKE 'proof-owner-%'")==PHASE1_PROOF_OWNERS);
+  assert(compact_scalar(db,"SELECT COUNT(*) FROM context_retirement_progress")==0);
+  compact_startup_rowset_hash(db,keeper,keeper_before);
+  assert(sqlite3_close(db)==SQLITE_OK);
+  printf("phase1_seed db=%ld cap=%llu owners=%u refs_per_owner=%u sha256=",seed_bytes,
+      (unsigned long long)phase1_limit,PHASE1_PROOF_OWNERS,PHASE1_PROOF_REFS);
+  for(unsigned i=0;i<sizeof(seed_digest);++i)printf("%02x",seed_digest[i]);
+  puts(""); fflush(stdout);
+
+  uint64_t started=soak_monotonic_ns(),poll_ns=0,write_ns=0;
+  assert(edr_local_evidence_cache_open(path,512u,72u)==0);
+  assert(sqlite3_open_v2(path,&db,SQLITE_OPEN_READONLY,NULL)==SQLITE_OK);
+  EdrEvidenceCacheStatus status;
+  unsigned first_proof=0,first_free=0,first_admission=0,admitted=0,phase1_peak=0,within_cap=0;
+  EdrBehaviorRecord *record=malloc(sizeof(*record)); assert(record);
+  for(unsigned turn=1;turn<=PHASE1_COMPARE_TURNS;++turn) {
+    const int64_t tick=phase1_now+turn*INT64_C(1000000000);
+    s_test_monotonic_ns+=UINT64_C(1000000000);
+    edr_local_evidence_cache_test_set_now_unix_ns(tick);
+    edr_local_evidence_cache_test_set_retention_monotonic_ms(1000+turn*1000);
+    uint64_t begin=soak_monotonic_ns();
+    edr_local_evidence_cache_poll_maintenance(); poll_ns+=soak_monotonic_ns()-begin;
+    init_window_replacement_candidate(record,turn,tick);
+    begin=soak_monotonic_ns();
+    edr_local_evidence_cache_record_behavior(record);
+    const uint64_t attempt_ns=soak_monotonic_ns()-begin;
+    write_ns+=attempt_ns;
+    edr_local_evidence_cache_get_status(&status);
+    const uint64_t used=status.db_bytes+status.wal_bytes;
+    const unsigned proof=(unsigned)compact_scalar(db,"SELECT COUNT(*) FROM context_retirement_progress WHERE phase=1");
+    const unsigned frozen=(unsigned)compact_scalar(db,"SELECT COUNT(*) FROM context_retirement_progress WHERE phase=2");
+    const sqlite3_int64 free_pages=compact_scalar(db,"PRAGMA freelist_count");
+    if(proof>phase1_peak)phase1_peak=proof;
+    if(!first_proof && (frozen || status.retention_groups_retired))first_proof=turn;
+    if(!first_free && (free_pages || status.db_bytes<(uint64_t)seed_bytes))first_free=turn;
+    if(used<=phase1_limit)++within_cap;
+    const sqlite3_int64 cursor_one=compact_scalar(db,"SELECT COALESCE(MAX(compact_cursor),0) FROM context_retirement_progress WHERE candidate_id='proof-owner-01'");
+    /* These columns are canonical unsigned decimal text, not SQLite numbers. */
+    char start_key[32],birth[32];
+    snprintf(start_key,sizeof(start_key),"%llu",(unsigned long long)record->process_start_key);
+    snprintf(birth,sizeof(birth),"%llu",(unsigned long long)record->process_creation_filetime_100ns);
+    char *window=sqlite3_mprintf("SELECT COUNT(*) FROM p0_candidates WHERE context_window_state='active' AND endpoint_id=%Q"
+        " AND tenant_id=%Q AND pid=%u AND process_start_key=%Q AND process_creation_filetime_100ns=%Q AND event_time_ns=%lld;",
+        record->endpoint_id,record->tenant_id,record->pid,start_key,birth,(long long)tick);
+    assert(window);
+    const int committed=compact_scalar(db,window)==1;
+    sqlite3_free(window);
+    if(committed && !first_admission)first_admission=turn;
+    admitted+=(unsigned)committed;
+    assert(status.context_windows_used==admitted && status.candidate_admitted==admitted);
+    printf("phase1_turn turn=%u db=%llu wal=%llu partial=%u first_cursor=%lld frozen=%u free_pages=%lld windows=%u rejected=%llu runs=%llu write_us=%llu\n",turn,
+        (unsigned long long)status.db_bytes,(unsigned long long)status.wal_bytes,proof,(long long)cursor_one,frozen,(long long)free_pages,
+        admitted,(unsigned long long)status.candidate_rejected,(unsigned long long)status.maintenance_runs,(unsigned long long)(attempt_ns/1000u));
+  }
+  printf("phase1_result first_proof=%u first_free=%u first_admission=%u admitted=%u rejected=%llu within_cap=%u partial_peak=%u retired=%llu wall_ms=%llu poll_us=%llu write_us=%llu\n",
+      first_proof,first_free,first_admission,admitted,(unsigned long long)status.candidate_rejected,within_cap,phase1_peak,
+      (unsigned long long)status.retention_groups_retired,(unsigned long long)((soak_monotonic_ns()-started)/1000000u),
+      (unsigned long long)(poll_ns/1000u),(unsigned long long)(write_ns/1000u)); fflush(stdout);
+  compact_startup_rowset_hash(db,keeper,keeper_after);
+  assert(!strcmp(keeper_before,keeper_after));
+  assert(compact_scalar(db,"SELECT COUNT(*) FROM context_reference_projection WHERE artifact_id='proof-shared-keeper' AND fact_id='proof-fact-00001'")==1);
+  assert(compact_scalar(db,"SELECT COUNT(*) FROM pragma_foreign_key_check")==0);
+  assert(sqlite3_close(db)==SQLITE_OK);
+  edr_local_evidence_cache_close(); cleanup_test_sqlite_path(path); free(record);
+  edr_local_evidence_cache_test_set_now_unix_ns(0);
+  edr_local_evidence_cache_test_set_retention_monotonic_ms(-1);
+  s_test_monotonic_ns=UINT64_C(1000000000);
+  if(require_recovery) assert(first_proof && first_free && first_admission && first_admission<=12u && admitted>=36u);
+}
+
+static void test_pressure_phase1_fairness_and_invalidation(void) {
+  char path[512], held_before[65], held_after[65];
+  const char *head_cursor="SELECT COALESCE(MAX(compact_cursor),0) FROM context_retirement_progress WHERE candidate_id='proof-owner-01' AND phase=1";
+  const char *peer_cursor="SELECT COALESCE(MAX(compact_cursor),0) FROM context_retirement_progress WHERE candidate_id='proof-owner-02' AND phase=1";
+  const char *held="SELECT * FROM materialized_artifacts WHERE candidate_id='proof-owner-02' ORDER BY artifact_id";
+  sqlite3 *db=NULL;
+  assert(make_test_sqlite_path(path,sizeof(path))==0);
+  edr_local_evidence_cache_test_set_legacy_context_writes(0);
+  edr_local_evidence_cache_test_set_now_unix_ns(phase1_now);
+  s_test_monotonic_ns=UINT64_C(1000000000);
+  seed_pressure_phase1(path,64u,5u);
+  s_test_pressure=true;
+  assert(edr_local_evidence_cache_open(path,64u,72u)==0);
+  s_test_pressure=false;
+  assert(sqlite3_open(path,&db)==SQLITE_OK);
+  /* Make one proof take many bounded candidate turns without using sleeps or
+   * relying on disk timing. Even while it advances, its peer must get a turn. */
+  compact_exec(edr_local_evidence_cache_test_sqlite_connection(),"PRAGMA wal_autocheckpoint=32;");
+  sqlite3_int64 initial=compact_scalar(db,head_cursor),last=initial;
+  assert(initial==0 && compact_scalar(db,peer_cursor)==0);
+  s_test_monotonic_ns+=UINT64_C(60000000000); /* honor startup's resource backoff */
+  for(unsigned i=0;i<64u && !compact_scalar(db,peer_cursor);++i) {
+    s_test_monotonic_ns+=UINT64_C(1000000000);
+    edr_local_evidence_cache_poll_maintenance();
+    last=compact_scalar(db,head_cursor);
+  }
+  assert(last>initial && last<PHASE1_PROOF_REFS && compact_scalar(db,peer_cursor)>PHASE1_PROOF_REFS);
+  /* The peer now owns a remembered proof. A delivery change to its first
+   * already-proved reference must cancel the proof, not retire that witness. */
+  compact_exec(db,"UPDATE compact_context_refs SET upload_status='pending' WHERE candidate_key="
+      "(SELECT id FROM context_candidates WHERE candidate_id='proof-owner-02') AND fact_key=1201;");
+  assert(compact_scalar(db,peer_cursor)==0);
+  compact_startup_rowset_hash(db,held,held_before);
+  for(unsigned i=0;i<8u;++i) {
+    s_test_monotonic_ns+=UINT64_C(1000000000);
+    edr_local_evidence_cache_poll_maintenance();
+  }
+  assert(compact_scalar(db,peer_cursor)==0);
+  last=compact_scalar(db,head_cursor); assert(last>0);
+  assert(sqlite3_close(db)==SQLITE_OK);
+  edr_local_evidence_cache_close();
+  s_test_pressure=true;
+  assert(edr_local_evidence_cache_open(path,64u,72u)==0);
+  s_test_pressure=false;
+  assert(sqlite3_open(path,&db)==SQLITE_OK);
+  assert(compact_scalar(db,head_cursor)==last && compact_scalar(db,peer_cursor)==0);
+  for(unsigned i=0;i<32u;++i) retention_poll();
+  assert(compact_scalar(db,"SELECT COUNT(*) FROM p0_candidates WHERE candidate_id='proof-owner-01'")==0);
+  assert(compact_scalar(db,"SELECT COUNT(*) FROM p0_candidates WHERE candidate_id='proof-owner-02' AND local_retention_state='retained'")==1);
+  assert(compact_scalar(db,"SELECT COUNT(*) FROM context_reference_projection WHERE candidate_id='proof-owner-02'")==PHASE1_PROOF_REFS);
+  compact_startup_rowset_hash(db,held,held_after); assert(!strcmp(held_before,held_after));
+  assert(compact_scalar(db,"SELECT COUNT(*) FROM context_reference_projection WHERE artifact_id='proof-shared-keeper'")==1);
+  assert(compact_scalar(db,"SELECT COUNT(*) FROM pragma_foreign_key_check")==0);
+  assert(sqlite3_close(db)==SQLITE_OK);
+  edr_local_evidence_cache_close(); cleanup_test_sqlite_path(path);
+  edr_local_evidence_cache_test_set_now_unix_ns(0); s_test_monotonic_ns=UINT64_C(1000000000);
+  puts("phase1_scheduler bounded_peer_turn=1 changed_delivery_invalidates=1 reopened_progress=1 shared_owner_preserved=1");
+}
+
 static void test_phase2_commit_fairness_and_backoff(void) {
   const int64_t now=INT64_C(1700000000000000000),old=now-INT64_C(360000000000000);
   char path[512],before_hash[65],after_hash[65];sqlite3 *db=NULL;
@@ -16501,6 +16711,18 @@ int main(int argc, char **argv) {
   if (argc == 2 && strcmp(argv[1], "--capacity-health-snapshot") == 0) {
     test_capacity_health_snapshot_preserves_readable_owners(); return 0;
   }
+  if (argc == 3 && strcmp(argv[1], "--pressure-phase1-seed") == 0) {
+    test_pressure_phase1_comparison(NULL,argv[2],0); return 0;
+  }
+  if ((argc == 2 || argc == 3) && strcmp(argv[1], "--pressure-phase1-report") == 0) {
+    test_pressure_phase1_comparison(argc==3 ? argv[2] : NULL,NULL,0); return 0;
+  }
+  if ((argc == 2 || argc == 3) && strcmp(argv[1], "--pressure-phase1-contract") == 0) {
+    test_pressure_phase1_comparison(argc==3 ? argv[2] : NULL,NULL,1); return 0;
+  }
+  if (argc == 2 && strcmp(argv[1], "--pressure-phase1-scheduler") == 0) {
+    test_pressure_phase1_fairness_and_invalidation(); return 0;
+  }
   if (argc == 2 && strcmp(argv[1], "--pressure-continuation-empty") == 0) {
     test_pressure_continuation_empty_reclaim_and_backoff(); return 0;
   }
@@ -16661,6 +16883,7 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("context", test_window_recovery_budget(1));
   RUN_CACHE_CASE("retention", test_phase2_continues_across_ttl(0));
   RUN_CACHE_CASE("retention", test_phase2_commit_fairness_and_backoff());
+  RUN_CACHE_CASE("retention", test_pressure_phase1_fairness_and_invalidation());
   RUN_CACHE_CASE("retention", test_retirement_delete_failure_boundaries());
   for (int scenario = 0; scenario < 9; ++scenario) {
     RUN_CACHE_CASE("context", test_candidate_alert_source_ownership(scenario));

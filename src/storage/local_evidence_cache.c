@@ -2752,6 +2752,10 @@ static sqlite3_int64 s_retirement_drain_cursor;
 /* Two bounded keyset cursors prevent protected old groups from starving newer
  * eligible groups. Losing a cursor on restart only repeats safe validation. */
 static struct { int value_class; sqlite3_int64 time; char id[160]; } s_retirement_cursor[2];
+/* Only the last committed pressure key may resume its compact proof. After
+ * three revisits the ordinary keyset must advance, even if proof progressed. */
+enum { RETIREMENT_COMPACT_PROOF_REVISITS = 3 };
+static unsigned s_retirement_pressure_proof_revisits;
 static struct { sqlite3_int64 time; char id[80]; } s_command_retirement_cursor;
 static int sqlite_maintenance(int defer_reclaim);
 typedef struct { uint64_t deadline_ns, bytes_left; unsigned rows_left; } EvidenceMaintenanceSlice;
@@ -6594,7 +6598,8 @@ static int sqlite_retirement_yield(void *deadline) {
  * physical drainage can span bounded transactions; unknown owners stay held. */
 static int sqlite_retire_candidate_groups(int pressure, sqlite3_int64 cutoff,
                                           unsigned *retired, EvidenceMaintenanceSlice *slice,
-                                          int *range_exhausted, int prefer_drain) {
+                                          int *range_exhausted, int prefer_drain,
+                                          int *proof_queued) {
   enum { MAX_CANDIDATES = 1000, MAX_WORK_ROWS = 4096 };
   char (*ids)[160] = NULL;
   sqlite3_int64 times[MAX_CANDIDATES];
@@ -6608,7 +6613,8 @@ static int sqlite_retire_candidate_groups(int pressure, sqlite3_int64 cutoff,
   sqlite3_int64 drain_cursor=s_retirement_drain_cursor;
   int drain_cursor_valid=s_retirement_drain_cursor_valid;
   int drain_pending=0, committed_progress=0, ordinary_processed=0, drain_attempted=0, drain_progress=0;
-  unsigned ordinary_last=0;
+  unsigned ordinary_last=0, proof_revisits=0;
+  unsigned resume_proof=pressure && proof_queued ? s_retirement_pressure_proof_revisits : 0u;
   char drain_id[160]={0};
   unsigned count = 0u, processed = 0u, groups = 0u, held = 0u, floor_held = 0u, work_rows = 0u;
   uint64_t reason_groups[2]={0}, reason_rows[2]={0}, reason_bytes[2]={0};
@@ -6676,9 +6682,14 @@ static int sqlite_retire_candidate_groups(int pressure, sqlite3_int64 cutoff,
       "OR typeof(context_window_protect_until_active_ms)!='integer' OR context_window_protect_until_active_ms<0 "
       "OR context_window_protect_until_active_ms>?8 ";
   char selection_sql[3072];
-  int selection_size=snprintf(selection_sql,sizeof(selection_sql),"%s%s",selection_columns,
-      "FROM p0_candidates p WHERE retention_policy_version=1 AND event_time_ns>0 "
-      "AND (retention_value_class,event_time_ns,candidate_id)>(?6,?4,?5) "
+  /* Keep the indexed keyset lower bound. The one equal key is admitted only
+   * with still-valid phase-1 progress; normal TTL always uses a strict seek. */
+  int selection_size=snprintf(selection_sql,sizeof(selection_sql),"%s%s%s%s",selection_columns,
+      "FROM p0_candidates p WHERE retention_policy_version=1 AND event_time_ns>0 ",
+      resume_proof ? "AND (retention_value_class,event_time_ns,candidate_id)>=(?6,?4,?5) "
+        "AND ((retention_value_class,event_time_ns,candidate_id)>(?6,?4,?5) "
+        "OR (?9=1 AND EXISTS(SELECT 1 FROM context_retirement_progress q WHERE q.candidate_id=p.candidate_id AND q.phase=1))) "
+        : "AND (retention_value_class,event_time_ns,candidate_id)>(?6,?4,?5) ",
       "ORDER BY retention_value_class,event_time_ns,candidate_id LIMIT 1;");
   if(selection_size<0 || (size_t)selection_size>=sizeof(selection_sql)) goto storage_failed;
   if (sqlite3_prepare_v2(s_db,selection_sql, -1, &select_st, NULL) != SQLITE_OK ||
@@ -6688,7 +6699,8 @@ static int sqlite_retire_candidate_groups(int pressure, sqlite3_int64 cutoff,
       sqlite3_bind_text(select_st, 5, s_retirement_cursor[pressure != 0].id, -1, SQLITE_STATIC) != SQLITE_OK ||
       sqlite3_bind_int(select_st, 6, s_retirement_cursor[pressure != 0].value_class) != SQLITE_OK ||
       sqlite3_bind_int64(select_st, 7, now - (sqlite3_int64)s_status.selected_retention_hours * 3600LL * 1000000000LL) != SQLITE_OK ||
-      sqlite3_bind_int64(select_st, 8, (sqlite3_int64)s_retention_clock.pending_ms) != SQLITE_OK) goto storage_failed;
+      sqlite3_bind_int64(select_st, 8, (sqlite3_int64)s_retention_clock.pending_ms) != SQLITE_OK ||
+      (resume_proof && sqlite3_bind_int(select_st, 9, 1) != SQLITE_OK)) goto storage_failed;
   /* The existing phase index orders equal phases by the ordinary table's
    * implicit rowid. Use a disposable cursor, never as deletion identity.
    * One priority attempt per candidate turn cannot scan a held backlog before
@@ -6798,11 +6810,22 @@ static int sqlite_retire_candidate_groups(int pressure, sqlite3_int64 cutoff,
     reason_rows[disposition.pressure] += disposition.candidates + disposition.references + disposition.artifacts + disposition.facts;
     reason_bytes[disposition.pressure] += disposition.payload_bytes;
     groups += disposition.candidates;
+    if (!priority && pressure && proof_queued && disposition.compact_proof_pending) {
+      unsigned revisits = times[i]==s_retirement_cursor[1].time && classes[i]==s_retirement_cursor[1].value_class &&
+          !strcmp(ids[i],s_retirement_cursor[1].id) ? resume_proof : 0u;
+      if (revisits < RETIREMENT_COMPACT_PROOF_REVISITS) {
+        /* Spend the next slice finishing this owner, not starting proof on
+         * another owner with only the leftover budget. Publish after commit. */
+        proof_revisits=revisits+1u;
+        break;
+      }
+    }
 next_candidate:
     if(priority) continue;
     if (sqlite3_bind_int64(select_st, 4, times[i]) != SQLITE_OK ||
         sqlite3_bind_text(select_st, 5, ids[i], -1, SQLITE_STATIC) != SQLITE_OK ||
-        sqlite3_bind_int(select_st, 6, classes[i]) != SQLITE_OK) goto storage_failed;
+        sqlite3_bind_int(select_st, 6, classes[i]) != SQLITE_OK ||
+        (resume_proof && sqlite3_bind_int(select_st, 9, 0) != SQLITE_OK)) goto storage_failed;
   }
   sqlite3_finalize(select_st); select_st = NULL;
   sqlite3_finalize(drain_st); drain_st=NULL;
@@ -6827,8 +6850,13 @@ next_candidate:
     s_retirement_cursor[pressure != 0].value_class = classes[ordinary_last];
     s_retirement_cursor[pressure != 0].time = times[ordinary_last];
     snprintf(s_retirement_cursor[pressure != 0].id, sizeof(s_retirement_cursor[0].id), "%s", ids[ordinary_last]);
+    if (pressure) {
+      s_retirement_pressure_proof_revisits=proof_revisits;
+      if (proof_queued) *proof_queued=proof_revisits!=0u;
+    }
   } else if (!ordinary_processed && *range_exhausted) {
     memset(&s_retirement_cursor[pressure != 0], 0, sizeof(s_retirement_cursor[0]));
+    if (pressure) s_retirement_pressure_proof_revisits=0u;
   }
   /* Retired groups must not be resurrected by late events in a nominally ended
    * RAM window. Clear only committed IDs, never an attempted/rolled-back group. */
@@ -6927,7 +6955,10 @@ static int sqlite_maintenance(int defer_reclaim) {
       4u*EDR_EVIDENCE_MANIFEST_MAX_BYTES,4096u};
   s_status.maintenance_runs++;
   s_retirement_continuation=0;
-  int result = 0, trim_memory, pressure_range_exhausted = 0;
+  int result = 0, trim_memory, pressure_range_exhausted = 0, proof_queued = 0;
+  /* Focused proof is poll work; startup and synchronous admission keep the
+   * ordinary keyset and may not spend a foreground slice on a priority owner. */
+  int *proof_next_poll = defer_reclaim ? &proof_queued : NULL;
   int size_state = db_size_over_limit();
   if (size_state < 0) goto failed;
   if (!sqlite_database_write_allow(slice.bytes_left)) goto failed;
@@ -6972,7 +7003,7 @@ static int sqlite_maintenance(int defer_reclaim) {
         if (!pressure) s_maintenance_pressure_pending=0;
       }
       int complete = 0;
-      if (sqlite_retire_candidate_groups(pressure,cutoff,&retired,&slice,&complete,1)!=0) goto failed;
+      if (sqlite_retire_candidate_groups(pressure,cutoff,&retired,&slice,&complete,1,proof_next_poll)!=0) goto failed;
       if (pressure) pressure_range_exhausted = complete;
     } else if(stage==6) {
       if (sqlite_retire_command_facts(cutoff,&slice)!=0) goto failed;
@@ -6991,11 +7022,13 @@ static int sqlite_maintenance(int defer_reclaim) {
      * the entire cooperative time slice on every turn and otherwise starve
      * pressure retirement forever. Free pages do not justify eviction; the
      * live-page check below still protects that case. Checkpoint after work. */
-    for (unsigned pass=0;pass<4u && !pressure_range_exhausted && !sqlite_maintenance_yield(&slice);++pass) {
+    /* Do not burn a proof revisit on the tail of this slice. Other TTL
+     * stages and the guarded checkpoint may still use the remaining budget. */
+    for (unsigned pass=0;pass<4u && !pressure_range_exhausted && !proof_queued && !sqlite_maintenance_yield(&slice);++pass) {
       int over=sqlite_live_size_over_limit(target);
       if(over<0) goto failed;
       if(!over) { s_maintenance_pressure_pending=0; break; }
-      if(sqlite_retire_candidate_groups(1,cutoff,&retired,&slice,&pressure_range_exhausted,0)!=0) goto failed;
+      if(sqlite_retire_candidate_groups(1,cutoff,&retired,&slice,&pressure_range_exhausted,0,proof_next_poll)!=0) goto failed;
       if(!retired && !s_retirement_cursor[1].time) break;
     }
     if (!sqlite_maintenance_yield(&slice) && sqlite_maintenance_checkpoint(SQLITE_CHECKPOINT_TRUNCATE)!=0) goto failed;
@@ -8226,6 +8259,7 @@ static void evidence_cache_close_locked(void) {
   s_maintenance_pressure_turns=0u;
   s_maintenance_stage=0;
   memset(s_retirement_cursor, 0, sizeof(s_retirement_cursor));
+  s_retirement_pressure_proof_revisits=0u;
   memset(&s_command_retirement_cursor, 0, sizeof(s_command_retirement_cursor));
   if (s_db) {
     if (sqlite_flush_metrics(1) != 0) {

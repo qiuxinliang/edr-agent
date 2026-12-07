@@ -81,6 +81,7 @@ int edr_context_store_evict(EdrContextStore *store, int orphans_only,
 typedef struct {
   unsigned candidates, references, artifacts, facts;
   unsigned progressed; /* Durable proof/drain progress, only after caller commit. */
+  int compact_proof_pending; /* This slice advanced compact proof but did not finish it. */
   int pressure; /* Reason frozen at logical retirement, independent of ACK. */
   unsigned work_rows; /* Includes examined dictionaries and shared facts. */
   /* Conservative literal field bytes examined for this group, including
