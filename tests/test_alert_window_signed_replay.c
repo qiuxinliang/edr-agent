@@ -956,6 +956,77 @@ int main(int argc, char **argv) {
   edr_local_evidence_cache_close();
   unsetenv("EDR_ORDINARY_HISTORY");
 
+  /* WP10 + WP11: AES-256-GCM sensitive field encryption (cmdline, reg_key,
+   * task_path) + tamper/wrong-key rejection + monotonic evidence_anchor. */
+  remove("wp1011.db");
+  remove("wp1011.db.ordinary-history");
+  setenv("EDR_ORDINARY_HISTORY", "1", 1);
+  setenv("EDR_EVIDENCE_FIELD_ENCRYPT", "1", 1);
+  setenv("EDR_EVIDENCE_FIELD_KEY_HEX",
+         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", 1);
+  assert(edr_local_evidence_cache_open("wp1011.db", 128u, 24u) == 0);
+  EdrBehaviorRecord wp10_ev;
+  edr_behavior_record_init(&wp10_ev);
+  snprintf(wp10_ev.tenant_id, sizeof(wp10_ev.tenant_id), "t");
+  snprintf(wp10_ev.endpoint_id, sizeof(wp10_ev.endpoint_id), "e");
+  snprintf(wp10_ev.event_id, sizeof(wp10_ev.event_id), "oh-enc-1");
+  wp10_ev.type = EDR_EVENT_PROCESS_CREATE;
+  wp10_ev.priority = 2u;
+  wp10_ev.pid = 1010u;
+  wp10_ev.process_start_key = 10101u;
+  wp10_ev.process_creation_filetime_100ns = 133700000000010101ULL;
+  wp10_ev.event_time_ns = g_base;
+  snprintf(wp10_ev.cmdline, sizeof(wp10_ev.cmdline), "powershell.exe -enc SECRET_TOKEN_101");
+  snprintf(wp10_ev.reg_key_path, sizeof(wp10_ev.reg_key_path), "HKCU\\Software\\TestSecretKey");
+  edr_local_evidence_cache_record_behavior(&wp10_ev);
+
+  /* Authorized query decrypts back to original cmdline */
+  char dec_out[8192];
+  assert(edr_local_evidence_cache_query_ordinary_history_json(
+             "t", "e", 1010u, 10101u, 133700000000010101ULL,
+             g_base - 1000000000LL, g_base + 1000000000LL, 16u, dec_out,
+             sizeof(dec_out)) == 0);
+  assert(strstr(dec_out, "SECRET_TOKEN_101") != NULL);
+  assert(strstr(dec_out, "TestSecretKey") != NULL);
+
+  /* Status JSON emits monotonic evidence_anchor */
+  char st_json[32768];
+  edr_local_evidence_cache_status_json(st_json, sizeof(st_json));
+  assert(strstr(st_json, "\"evidence_anchor\":{\"agent_epoch\":") != NULL);
+  assert(strstr(st_json, "\"committed_seq\":1") != NULL);
+  edr_local_evidence_cache_close();
+
+  /* Raw SQLite file after close/WAL-checkpoint must not contain plaintext */
+  FILE *rawf = fopen("wp1011.db.ordinary-history", "rb");
+  assert(rawf != NULL);
+  char rawbuf[65536];
+  size_t rlen = fread(rawbuf, 1, sizeof(rawbuf) - 1u, rawf);
+  fclose(rawf);
+  rawbuf[rlen] = '\0';
+  for (size_t i = 0; i < rlen; ++i) {
+    if (rawbuf[i] == '\0') rawbuf[i] = ' ';
+  }
+  assert(strstr(rawbuf, "SECRET_TOKEN_101") == NULL);
+  assert(strstr(rawbuf, "enc:v1:") != NULL);
+
+  /* Reopen with wrong key: GCM tag verification fails closed */
+  setenv("EDR_EVIDENCE_FIELD_KEY_HEX",
+         "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", 1);
+  assert(edr_local_evidence_cache_open("wp1011.db", 128u, 24u) == 0);
+  assert(edr_local_evidence_cache_query_ordinary_history_json(
+             "t", "e", 1010u, 10101u, 133700000000010101ULL,
+             g_base - 1000000000LL, g_base + 1000000000LL, 16u, dec_out,
+             sizeof(dec_out)) == 0);
+  assert(strstr(dec_out, "[ENCRYPTED_INTEGRITY_ERROR]") != NULL);
+  assert(strstr(dec_out, "SECRET_TOKEN_101") == NULL);
+  edr_local_evidence_cache_status_json(st_json, sizeof(st_json));
+  assert(strstr(st_json, "\"field_encrypt_integrity_failures\":2") != NULL);
+  assert(strstr(st_json, "\"committed_seq\":1") != NULL);
+  edr_local_evidence_cache_close();
+  unsetenv("EDR_ORDINARY_HISTORY");
+  unsetenv("EDR_EVIDENCE_FIELD_ENCRYPT");
+  unsetenv("EDR_EVIDENCE_FIELD_KEY_HEX");
+
   edr_command_bind_config(NULL);
   puts("signed alert-window replay: owner miss and exact post connection, final egress verified, duplicate "
        "suppressed, readonly policy enforced");

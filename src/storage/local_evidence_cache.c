@@ -8142,6 +8142,9 @@ static int s_coverage_table_ready;
 static char s_coverage_boot_id[64];
 static void ordinary_history_close_locked(void);
 static void ordinary_history_record_locked(const EdrBehaviorRecord *r, int64_t ts);
+static void evidence_crypto_anchor_close_locked(void);
+static void evidence_anchor_ensure_loaded_locked(sqlite3 *db);
+static void evidence_anchor_advance_locked(sqlite3 *db, uint64_t epoch, const char *event_id);
 #endif
 
 static void evidence_cache_close_locked(void) {
@@ -8153,6 +8156,7 @@ static void evidence_cache_close_locked(void) {
   registry_content_pilot_close();
 #endif
   ordinary_history_close_locked();
+  evidence_crypto_anchor_close_locked();
   s_coverage_agent_epoch = 0u;
   s_coverage_table_checked = 0;
   s_coverage_table_ready = 0;
@@ -10183,7 +10187,13 @@ int edr_local_evidence_cache_record_alert_context(const EdrBehaviorRecord *r,
     s_status.candidate_transaction_failures++; goto rejected;
   }
   command_failed |= context->command_dependency_missing;
-  if (!exists) { s_status.candidate_admitted++; promote_context_before_window(r, ts); }
+  if (!exists) {
+    s_status.candidate_admitted++;
+    promote_context_before_window(r, ts);
+#if defined(EDR_HAVE_SQLITE)
+    evidence_anchor_advance_locked(s_db, s_coverage_agent_epoch, candidate);
+#endif
+  }
   if (command_failed) {
     record_persistence_failure(r, ts, 0, EDR_EVIDENCE_FAILURE_STORAGE);
     set_error("alert snapshot retained but a complete command fact was refused");
@@ -11697,6 +11707,7 @@ typedef struct {
 } AlertWindowRead;
 
 #include "coverage_gaps.inc"
+#include "evidence_field_crypto.inc"
 #include "ordinary_history.inc"
 
 static const char *window_column(sqlite3_stmt *st, int n, size_t max) {
@@ -13117,6 +13128,20 @@ void edr_local_evidence_cache_status_json(char *out, size_t cap) {
   char eng[80];
   char context_ref_sources[8192];
   char accounting[EDR_EVIDENCE_ACCOUNTING_JSON_BYTES];
+  uint64_t anchor_epoch = 0u, anchor_seq = 0u, crypto_failures = 0u;
+  char anchor_hash[65] = {0};
+  memset(anchor_hash, '0', 64u);
+#if defined(EDR_HAVE_SQLITE)
+  evidence_cache_lock();
+  if (s_db) evidence_anchor_ensure_loaded_locked(s_db);
+  anchor_epoch = s_evidence_anchor.agent_epoch;
+  anchor_seq = s_evidence_anchor.committed_seq;
+  if (s_evidence_anchor.chain_sha256[0]) {
+    memcpy(anchor_hash, s_evidence_anchor.chain_sha256, sizeof(anchor_hash));
+  }
+  crypto_failures = s_field_crypto.integrity_failures;
+  evidence_cache_unlock();
+#endif
   if (edr_local_evidence_cache_accounting_json(&st, accounting, sizeof(accounting)) != 0)
     snprintf(accounting, sizeof(accounting), "{\"status\":\"unavailable\"}");
   json_escape(path, sizeof(path), st.path);
@@ -13154,6 +13179,7 @@ void edr_local_evidence_cache_status_json(char *out, size_t cap) {
            "\"coalesced\":{\"file\":%llu,\"registry\":%llu,\"network\":%llu},"
            "\"drop_counters\":{\"file\":%llu,\"registry\":%llu,\"network\":%llu,\"other\":%llu},"
            "\"accounting\":%s,"
+           "\"evidence_anchor\":{\"agent_epoch\":%llu,\"committed_seq\":%llu,\"chain_sha256\":\"%s\",\"field_encrypt_integrity_failures\":%llu},"
            "\"shm_bytes\":%llu,\"physical_bytes\":%llu}",
            st.db_open ? "true" : "false", st.storage_format, st.compact_startup_deferred, path, st.max_db_mb,
            st.max_db_mb_defaulted ? "default" : "configured", st.retention_hours,
@@ -13250,6 +13276,8 @@ void edr_local_evidence_cache_status_json(char *out, size_t cap) {
            (unsigned long long)st.metric_registry_drops,
            (unsigned long long)st.metric_network_drops,
            (unsigned long long)st.metric_other_drops, accounting,
+           (unsigned long long)anchor_epoch, (unsigned long long)anchor_seq,
+           anchor_hash, (unsigned long long)crypto_failures,
            (unsigned long long)st.shm_bytes, (unsigned long long)st.physical_bytes);
   if (written < 0 || (size_t)written >= cap) {
     /* This function supplies a JSON member, not a complete document.  Keep

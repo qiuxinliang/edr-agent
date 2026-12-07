@@ -217,6 +217,15 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r, int64_t t
   }
 
   uint64_t seq = ++s_ordinary_history.host_seq;
+  char enc_cmdline[4400], enc_reg_key[4400], enc_task_path[4400];
+  if (evidence_field_encrypt_locked("cmdline", seq, r->tenant_id, r->endpoint_id,
+                                    r->cmdline, enc_cmdline, sizeof(enc_cmdline)) != 0 ||
+      evidence_field_encrypt_locked("reg_key", seq, r->tenant_id, r->endpoint_id,
+                                    r->reg_key_path, enc_reg_key, sizeof(enc_reg_key)) != 0 ||
+      evidence_field_encrypt_locked("task_path", seq, r->tenant_id, r->endpoint_id,
+                                    r->scheduled_task_path, enc_task_path, sizeof(enc_task_path)) != 0) {
+    return;
+  }
   sqlite3_stmt *ins = NULL;
   if (sqlite3_prepare_v2(
           s_ordinary_history.db,
@@ -246,16 +255,18 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r, int64_t t
   bind_text(ins, 14, fkey_str);
   bind_text(ins, 15, r->file_path[0] ? r->file_path : r->exe_path);
   bind_text(ins, 16, r->file_old_path);
-  bind_text(ins, 17, r->cmdline);
+  bind_text(ins, 17, enc_cmdline);
   bind_text(ins, 18, r->net_dst);
   sqlite3_bind_int64(ins, 19, (sqlite3_int64)r->net_dport);
   bind_text(ins, 20, r->dns_query);
-  bind_text(ins, 21, r->reg_key_path);
+  bind_text(ins, 21, enc_reg_key);
   bind_text(ins, 22, r->reg_op);
-  bind_text(ins, 23, r->scheduled_task_path);
+  bind_text(ins, 23, enc_task_path);
   bind_text(ins, 24, r->logon_id);
   bind_text(ins, 25, r->source_completeness);
-  (void)sqlite3_step(ins);
+  if (sqlite3_step(ins) == SQLITE_DONE) {
+    evidence_anchor_advance_locked(s_db, epoch, r->event_id);
+  }
   sqlite3_finalize(ins);
 }
 
@@ -319,8 +330,19 @@ int edr_local_evidence_cache_query_ordinary_history_json(
       break;
     }
     cJSON *row = cJSON_CreateObject();
+    uint64_t row_seq = (uint64_t)sqlite3_column_int64(st, 0);
+    char dec_cmdline[2200], dec_reg_key[2200], dec_task_path[2200];
+    (void)evidence_field_decrypt_locked("cmdline", row_seq, tenant_id, endpoint_id,
+                                        (const char *)sqlite3_column_text(st, 8),
+                                        dec_cmdline, sizeof(dec_cmdline));
+    (void)evidence_field_decrypt_locked("reg_key", row_seq, tenant_id, endpoint_id,
+                                        (const char *)sqlite3_column_text(st, 12),
+                                        dec_reg_key, sizeof(dec_reg_key));
+    (void)evidence_field_decrypt_locked("task_path", row_seq, tenant_id, endpoint_id,
+                                        (const char *)sqlite3_column_text(st, 14),
+                                        dec_task_path, sizeof(dec_task_path));
     if (!row ||
-        !manifest_add_u64_text(row, "host_seq", (uint64_t)sqlite3_column_int64(st, 0)) ||
+        !manifest_add_u64_text(row, "host_seq", row_seq) ||
         !manifest_add_u64(row, "type", (uint32_t)sqlite3_column_int64(st, 1)) ||
         !manifest_add_text(row, "source_event_id", (const char *)sqlite3_column_text(st, 2)) ||
         !manifest_add_u64_text(row, "first_ns", (uint64_t)sqlite3_column_int64(st, 3)) ||
@@ -328,13 +350,13 @@ int edr_local_evidence_cache_query_ordinary_history_json(
         !manifest_add_u64(row, "count", (uint64_t)sqlite3_column_int64(st, 5)) ||
         !manifest_add_text(row, "path", (const char *)sqlite3_column_text(st, 6)) ||
         !manifest_add_text(row, "old_path", (const char *)sqlite3_column_text(st, 7)) ||
-        !manifest_add_text(row, "cmdline", (const char *)sqlite3_column_text(st, 8)) ||
+        !manifest_add_text(row, "cmdline", dec_cmdline) ||
         !manifest_add_text(row, "net_dst", (const char *)sqlite3_column_text(st, 9)) ||
         !manifest_add_u64(row, "net_dport", (uint32_t)sqlite3_column_int64(st, 10)) ||
         !manifest_add_text(row, "dns_query", (const char *)sqlite3_column_text(st, 11)) ||
-        !manifest_add_text(row, "reg_key", (const char *)sqlite3_column_text(st, 12)) ||
+        !manifest_add_text(row, "reg_key", dec_reg_key) ||
         !manifest_add_text(row, "reg_op", (const char *)sqlite3_column_text(st, 13)) ||
-        !manifest_add_text(row, "task_path", (const char *)sqlite3_column_text(st, 14)) ||
+        !manifest_add_text(row, "task_path", dec_task_path) ||
         !manifest_add_text(row, "logon_id", (const char *)sqlite3_column_text(st, 15)) ||
         !cJSON_AddItemToArray(rows, row)) {
       cJSON_Delete(row);
