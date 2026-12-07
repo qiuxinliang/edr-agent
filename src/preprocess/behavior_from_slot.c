@@ -1273,6 +1273,10 @@ typedef struct {
   char task_action[1024];
   char task_content_sha256[65];
   char logon_type[16];
+  char dns_qtype[16];
+  char dns_rcode[16];
+  char dns_answers[384];
+  uint8_t dns_answers_truncated;
   uint8_t source_truncated;
   char regkey[1024];
   char regname[512];
@@ -1827,6 +1831,40 @@ static void apply_kv(Etw1Fields *f, const char *key, const char *val) {
     (void)copy_text_exact(f->start_type, sizeof(f->start_type), val);
   } else if (strcmp(key, "logon_type") == 0) {
     (void)copy_text_exact(f->logon_type, sizeof(f->logon_type), val);
+  } else if (strcmp(key, "qtype") == 0 || strcmp(key, "dns_qtype") == 0) {
+    (void)copy_text_exact(f->dns_qtype, sizeof(f->dns_qtype), val);
+  } else if (strcmp(key, "dns_rcode") == 0) {
+    (void)copy_text_exact(f->dns_rcode, sizeof(f->dns_rcode), val);
+  } else if (strcmp(key, "dns_answers") == 0 || strcmp(key, "dns_answers_raw") == 0) {
+    /* Extract up to 16 IP/host tokens from semicolon/comma separated DNS results. */
+    size_t out_n = 0u, count = 0u;
+    const char *p = val;
+    while (*p && count < 16u && out_n + 2u < sizeof(f->dns_answers)) {
+      while (*p == ';' || *p == ',' || *p == ' ') ++p;
+      if (!*p) break;
+      if (strncmp(p, "type:", 5) == 0) {
+        p += 5;
+        while (*p == ' ') ++p;
+        while (*p >= '0' && *p <= '9') ++p;
+        while (*p == ' ') ++p;
+      }
+      const char *start = p;
+      while (*p && *p != ';' && *p != ',' && *p != ' ') ++p;
+      size_t tok_len = (size_t)(p - start);
+      if (tok_len > 0u && tok_len < 64u) {
+        if (count > 0u) f->dns_answers[out_n++] = ',';
+        if (out_n + tok_len < sizeof(f->dns_answers)) {
+          memcpy(f->dns_answers + out_n, start, tok_len);
+          out_n += tok_len;
+          f->dns_answers[out_n] = '\0';
+          count++;
+        } else {
+          f->dns_answers_truncated = 1u;
+          break;
+        }
+      }
+    }
+    if (*p) f->dns_answers_truncated = 1u;
   } else if (strcmp(key, "source_truncated") == 0 && strcmp(val, "1") == 0) {
     f->source_truncated = 1u;
   } else if (strcmp(key, "creator_logon_id") == 0) {
@@ -2603,15 +2641,22 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
     if (ef.service_name[0] && !r->process_name[0]) {
       snprintf(r->process_name, sizeof(r->process_name), "%s", ef.service_name);
     }
-    if ((ef.logon_type[0] || ef.service_name[0] || ef.task_op[0]) && !r->operation_evidence[0]) {
+    if ((ef.logon_type[0] || ef.service_name[0] || ef.task_op[0] ||
+         ef.dns_qtype[0] || ef.dns_rcode[0] || ef.dns_answers[0]) && !r->operation_evidence[0]) {
       snprintf(r->operation_evidence, sizeof(r->operation_evidence),
-               "prov=%s%s%s%s%s%s%s%s%s%s%s",
+               "prov=%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s",
                ef.prov[0] ? ef.prov : "-",
                ef.logon_type[0] ? " logon_type=" : "", ef.logon_type,
                ef.task_op[0] ? " task_op=" : "", ef.task_op,
                ef.task_instance_id[0] ? " instance=" : "", ef.task_instance_id,
                ef.task_content_sha256[0] ? " xml_sha256=" : "", ef.task_content_sha256,
-               ef.start_type[0] ? " start_type=" : "", ef.start_type);
+               ef.start_type[0] ? " start_type=" : "", ef.start_type,
+               ef.dns_qtype[0] ? " dns_qtype=" : "", ef.dns_qtype,
+               ef.dns_rcode[0] ? " dns_rcode=" : "", ef.dns_rcode,
+               ef.dns_answers[0] ? " dns_answers=" : "", ef.dns_answers);
+    }
+    if (ef.dns_answers_truncated) {
+      edr_behavior_mark_source_truncated(r, "source.dns_answers");
     }
     if (ef.source_truncated) {
       edr_behavior_mark_source_truncated(r, "source.xml_bounded");

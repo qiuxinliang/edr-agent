@@ -782,6 +782,58 @@ int main(int argc, char **argv) {
   assert(!strcmp(wp2_br.file_path, "C:\\Lab\\svc.exe"));
   assert(edr_local_evidence_cache_is_candidate(&wp2_br) == 1);
 
+  /* WP3 & WP4: DNS 3008 answer decoding, unique resolution->connect lookup,
+   * ambiguity rejection, and max_db_mb_source health reporting. */
+  assert(edr_local_evidence_cache_open("wp34.db", 0u, 24u) == 0);
+  EdrEvidenceCacheStatus st_def;
+  char acct_buf[16384];
+  edr_local_evidence_cache_get_status(&st_def);
+  assert(st_def.max_db_mb == 128u && st_def.max_db_mb_defaulted == 1u);
+  edr_local_evidence_cache_status_json(acct_buf, sizeof(acct_buf));
+  assert(strstr(acct_buf, "\"max_db_mb_source\":\"default\""));
+  edr_local_evidence_cache_close();
+
+  assert(edr_local_evidence_cache_open("wp34.db", 256u, 24u) == 0);
+  edr_local_evidence_cache_get_status(&st_def);
+  assert(st_def.max_db_mb == 256u && st_def.max_db_mb_defaulted == 0u);
+  edr_local_evidence_cache_status_json(acct_buf, sizeof(acct_buf));
+  assert(strstr(acct_buf, "\"max_db_mb_source\":\"configured\""));
+
+  EdrEventSlot dns_slot;
+  EdrBehaviorRecord dns_br;
+  memset(&dns_slot, 0, sizeof(dns_slot));
+  dns_slot.type = EDR_EVENT_NET_DNS_QUERY;
+  dns_slot.timestamp_ns = (uint64_t)g_base;
+  snprintf((char *)dns_slot.data, sizeof(dns_slot.data),
+           "ETW1\nprov=dns\neid=3008\nop=0\npid=77\nprocess_start_key=777\n"
+           "process_creation_filetime_100ns=133700000000000077\n"
+           "qname=example.test\nqtype=1\ndns_rcode=0\n"
+           "dns_answers_raw=type: 1 192.0.2.10;type: 1 192.0.2.11;\n");
+  dns_slot.size = (uint32_t)strlen((const char *)dns_slot.data);
+  edr_behavior_from_slot(&dns_slot, &dns_br);
+  snprintf(dns_br.tenant_id, sizeof(dns_br.tenant_id), "t");
+  snprintf(dns_br.endpoint_id, sizeof(dns_br.endpoint_id), "e");
+  snprintf(dns_br.event_id, sizeof(dns_br.event_id), "dns-evt-1");
+  edr_local_evidence_cache_record_behavior(&dns_br);
+
+  char dom[256], qid[EDR_BR_ID_LEN];
+  assert(edr_local_evidence_cache_lookup_dns_resolution(
+             "t", "e", 77u, 777u, 133700000000000077ULL, "192.0.2.10",
+             g_base + 5000000000LL, dom, sizeof(dom), qid, sizeof(qid)) == 1);
+  assert(!strcmp(dom, "example.test") && !strcmp(qid, "dns-evt-1"));
+  /* Wrong generation returns 0. */
+  assert(edr_local_evidence_cache_lookup_dns_resolution(
+             "t", "e", 77u, 778u, 133700000000000077ULL, "192.0.2.10",
+             g_base + 5000000000LL, dom, sizeof(dom), qid, sizeof(qid)) == 0);
+  /* Second distinct domain resolving to same IP makes lookup ambiguous (0). */
+  snprintf(dns_br.dns_query, sizeof(dns_br.dns_query), "other.test");
+  snprintf(dns_br.event_id, sizeof(dns_br.event_id), "dns-evt-2");
+  edr_local_evidence_cache_record_behavior(&dns_br);
+  assert(edr_local_evidence_cache_lookup_dns_resolution(
+             "t", "e", 77u, 777u, 133700000000000077ULL, "192.0.2.10",
+             g_base + 5000000000LL, dom, sizeof(dom), qid, sizeof(qid)) == 0);
+  edr_local_evidence_cache_close();
+
   edr_command_bind_config(NULL);
   puts("signed alert-window replay: owner miss and exact post connection, final egress verified, duplicate "
        "suppressed, readonly policy enforced");

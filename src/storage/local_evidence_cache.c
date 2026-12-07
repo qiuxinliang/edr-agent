@@ -338,6 +338,23 @@ static MetricSlot s_metrics[EDR_EVIDENCE_METRIC_SLOTS];
 static uint64_t s_metric_retry_after_ns;
 static CandidateDedupeSlot s_candidate_dedupe[EDR_EVIDENCE_CANDIDATE_DEDUP_SLOTS];
 static OrdinaryAggregateSlot s_ordinary_agg[EDR_EVIDENCE_AGG_SLOTS];
+#define EDR_DNS_RESOLUTION_SLOTS 2048u
+#define EDR_DNS_RESOLUTION_TTL_NS (600LL * 1000000000LL)
+typedef struct {
+  uint8_t used;
+  uint32_t pid;
+  uint64_t process_start_key;
+  uint64_t creation_filetime_100ns;
+  int64_t query_time_ns;
+  int64_t expires_ns;
+  char tenant_id[64];
+  char endpoint_id[48];
+  char ip[64];
+  char domain[256];
+  char query_event_id[EDR_BR_ID_LEN];
+} DnsResolutionSlot;
+static DnsResolutionSlot s_dns_resolutions[EDR_DNS_RESOLUTION_SLOTS];
+static uint32_t s_dns_resolution_next;
 static uint32_t s_ring_pos;
 static uint32_t s_context_ring_pos;
 static uint32_t s_context_window_next;
@@ -8341,6 +8358,8 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
   s_metric_retry_after_ns = 0u;
   memset(s_candidate_dedupe, 0, sizeof(s_candidate_dedupe));
   memset(s_ordinary_agg, 0, sizeof(s_ordinary_agg));
+  memset(s_dns_resolutions, 0, sizeof(s_dns_resolutions));
+  s_dns_resolution_next = 0u;
   s_ring_pos = 0;
   s_context_ring_pos = 0;
   s_context_window_next = 0;
@@ -8350,6 +8369,7 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
   s_write_budget_count = 0u;
   s_write_budget_ordinary_context_count = 0u;
   s_status.max_db_mb = max_db_mb ? max_db_mb : 128u;
+  s_status.max_db_mb_defaulted = max_db_mb == 0u ? 1u : 0u;
   s_status.retention_hours = retention_hours ? retention_hours : 24u;
   s_status.selected_retention_hours = selected_hours >= s_status.retention_hours
       ? selected_hours : s_status.retention_hours;
@@ -9767,6 +9787,48 @@ static uint32_t context_exclude_trigger_owner(char ids[][160], uint32_t count,
   return kept;
 }
 
+static void dns_resolution_observe_locked(const EdrBehaviorRecord *r, int64_t ts) {
+  if (!r || r->type != EDR_EVENT_NET_DNS_QUERY || !r->dns_query[0] ||
+      !r->event_id[0] || !r->pid || !r->process_start_key ||
+      !r->process_creation_filetime_100ns || ts <= 0) {
+    return;
+  }
+  const char *ans = strstr(r->operation_evidence, "dns_answers=");
+  if (!ans) return;
+  ans += sizeof("dns_answers=") - 1u;
+  const char *end = strchr(ans, ' ');
+  size_t len = end ? (size_t)(end - ans) : strlen(ans);
+  char buf[384];
+  if (len >= sizeof(buf)) len = sizeof(buf) - 1u;
+  memcpy(buf, ans, len);
+  buf[len] = '\0';
+  const char *p = buf;
+  while (*p) {
+    while (*p == ',') ++p;
+    if (!*p) break;
+    const char *sep = strchr(p, ',');
+    size_t ip_len = sep ? (size_t)(sep - p) : strlen(p);
+    if (ip_len > 0u && ip_len < 64u) {
+      DnsResolutionSlot *s = &s_dns_resolutions[s_dns_resolution_next++ % EDR_DNS_RESOLUTION_SLOTS];
+      memset(s, 0, sizeof(*s));
+      s->used = 1u;
+      s->pid = r->pid;
+      s->process_start_key = r->process_start_key;
+      s->creation_filetime_100ns = r->process_creation_filetime_100ns;
+      s->query_time_ns = ts;
+      s->expires_ns = ts <= INT64_MAX - EDR_DNS_RESOLUTION_TTL_NS ? ts + EDR_DNS_RESOLUTION_TTL_NS : INT64_MAX;
+      copy_s(s->tenant_id, sizeof(s->tenant_id), r->tenant_id);
+      copy_s(s->endpoint_id, sizeof(s->endpoint_id), r->endpoint_id);
+      memcpy(s->ip, p, ip_len);
+      s->ip[ip_len] = '\0';
+      copy_s(s->domain, sizeof(s->domain), r->dns_query);
+      copy_s(s->query_event_id, sizeof(s->query_event_id), r->event_id);
+    }
+    if (!sep) break;
+    p = sep + 1;
+  }
+}
+
 void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
   if (!r) {
     return;
@@ -9779,6 +9841,7 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
 #endif
   evidence_cache_lock();
   int64_t ts = record_time_ns(r);
+  dns_resolution_observe_locked(r, ts);
 #if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_REGISTRY_CONTENT_PILOT)
   if (generation_bound(&registry_actor)) registry_content_capture(r, &registry_actor);
 #endif
@@ -12337,6 +12400,51 @@ done:
 #endif
 }
 
+int edr_local_evidence_cache_lookup_dns_resolution(
+    const char *tenant_id, const char *endpoint_id, uint32_t pid,
+    uint64_t process_start_key, uint64_t process_creation_filetime_100ns,
+    const char *remote_ip, int64_t connect_time_ns, char *domain_out,
+    size_t domain_cap, char *query_event_id_out, size_t query_event_id_cap) {
+  if (domain_out && domain_cap) domain_out[0] = '\0';
+  if (query_event_id_out && query_event_id_cap) query_event_id_out[0] = '\0';
+  if (!tenant_id || !tenant_id[0] || !endpoint_id || !endpoint_id[0] ||
+      !pid || !process_start_key || !process_creation_filetime_100ns ||
+      !remote_ip || !remote_ip[0] || connect_time_ns <= 0) {
+    return 0;
+  }
+  evidence_cache_lock();
+  const DnsResolutionSlot *matched = NULL;
+  int ambiguous = 0;
+  for (size_t i = 0u; i < EDR_DNS_RESOLUTION_SLOTS; ++i) {
+    const DnsResolutionSlot *s = &s_dns_resolutions[i];
+    if (!s->used || s->pid != pid || s->process_start_key != process_start_key ||
+        s->creation_filetime_100ns != process_creation_filetime_100ns ||
+        s->query_time_ns > connect_time_ns || s->expires_ns < connect_time_ns ||
+        strcmp(s->tenant_id, tenant_id) != 0 ||
+        strcmp(s->endpoint_id, endpoint_id) != 0 ||
+        strcmp(s->ip, remote_ip) != 0) {
+      continue;
+    }
+    if (!matched) {
+      matched = s;
+    } else if (strcmp(matched->domain, s->domain) != 0 ||
+               strcmp(matched->query_event_id, s->query_event_id) != 0) {
+      ambiguous = 1;
+      break;
+    }
+  }
+  int ok = 0;
+  if (matched && !ambiguous) {
+    if (domain_out && domain_cap) copy_s(domain_out, domain_cap, matched->domain);
+    if (query_event_id_out && query_event_id_cap) {
+      copy_s(query_event_id_out, query_event_id_cap, matched->query_event_id);
+    }
+    ok = 1;
+  }
+  evidence_cache_unlock();
+  return ok;
+}
+
 int edr_local_evidence_cache_query_alert_window_json(const EdrAlertWindowQuery *q, char *out, size_t cap) {
   return query_alert_window_json(q, NULL, out, cap);
 }
@@ -12998,7 +13106,7 @@ void edr_local_evidence_cache_status_json(char *out, size_t cap) {
     snprintf(context_ref_sources, sizeof(context_ref_sources), "{}");
   }
   int written = snprintf(out, cap,
-           "\"evidence_cache\":{\"db_open\":%s,\"storage_format\":%u,\"compact_startup_deferred\":%u,\"path\":%s,\"max_db_mb\":%u,"
+           "\"evidence_cache\":{\"db_open\":%s,\"storage_format\":%u,\"compact_startup_deferred\":%u,\"path\":%s,\"max_db_mb\":%u,\"max_db_mb_source\":\"%s\","
            "\"retention_hours\":%u,\"db_bytes\":%llu,\"wal_bytes\":%llu,"
            "\"records_written\":%llu,\"records_dropped\":%llu,"
            "\"records_skipped\":%llu,\"hot_ring_ingested\":%llu,"
@@ -13026,7 +13134,8 @@ void edr_local_evidence_cache_status_json(char *out, size_t cap) {
            "\"drop_counters\":{\"file\":%llu,\"registry\":%llu,\"network\":%llu,\"other\":%llu},"
            "\"accounting\":%s,"
            "\"shm_bytes\":%llu,\"physical_bytes\":%llu}",
-           st.db_open ? "true" : "false", st.storage_format, st.compact_startup_deferred, path, st.max_db_mb, st.retention_hours,
+           st.db_open ? "true" : "false", st.storage_format, st.compact_startup_deferred, path, st.max_db_mb,
+           st.max_db_mb_defaulted ? "default" : "configured", st.retention_hours,
            (unsigned long long)st.db_bytes, (unsigned long long)st.wal_bytes,
            (unsigned long long)st.records_written, (unsigned long long)st.records_dropped,
            (unsigned long long)st.records_skipped, (unsigned long long)st.hot_ring_ingested,

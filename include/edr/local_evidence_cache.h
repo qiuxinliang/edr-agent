@@ -250,6 +250,7 @@ typedef struct {
   uint64_t mutex_hold_p99_ns;
   uint64_t static_bytes;
   uint32_t max_db_mb;
+  uint32_t max_db_mb_defaulted;
   uint32_t retention_hours;
   uint32_t selected_retention_hours;
   uint64_t db_bytes;
@@ -428,6 +429,15 @@ int edr_local_evidence_cache_record_coverage_gap(
     const char *endpoint_id, uint32_t pid, uint64_t process_start_key,
     uint64_t process_creation_filetime_100ns, int64_t first_ns, int64_t last_ns,
     uint64_t count, int count_exact, const char *policy_version);
+
+/* Lookup a unique, unexpired DNS resolution for (pid, start_key, birth, ip)
+ * prior to `connect_time_ns`. Returns 1 when unique match found, 0 when
+ * absent, expired, or ambiguous (multiple distinct queries). */
+int edr_local_evidence_cache_lookup_dns_resolution(
+    const char *tenant_id, const char *endpoint_id, uint32_t pid,
+    uint64_t process_start_key, uint64_t process_creation_filetime_100ns,
+    const char *remote_ip, int64_t connect_time_ns, char *domain_out,
+    size_t domain_cap, char *query_event_id_out, size_t query_event_id_cap);
 
 typedef enum {
   EDR_REGISTRY_SYSTEM_AUDIT_UNKNOWN = 0,

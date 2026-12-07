@@ -1017,6 +1017,8 @@ size_t edr_tdh_build_slot_payload_observed(PEVENT_RECORD rec, const char *prov_t
   static const EdrPropTry dns_try[] = {
       {L"QueryName", "qname"},
       {L"QueryType", "qtype"},
+      {L"QueryStatus", "dns_rcode"},
+      {L"QueryResults", "dns_answers_raw"},
   };
   static const EdrPropTry ps_try[] = {
       {L"PID", "epid"},
