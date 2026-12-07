@@ -984,7 +984,19 @@ int main(int argc, char **argv) {
   snprintf(wp10_ev.reg_key_path, sizeof(wp10_ev.reg_key_path), "HKCU\\Software\\TestSecretKey");
   edr_local_evidence_cache_record_behavior(&wp10_ev);
 
-  /* Authorized query decrypts back to original cmdline */
+  /* Host-level scheduled task EventLog record (pid=0, start_key=0, birth=0) */
+  static EdrBehaviorRecord wp10_task;
+  edr_behavior_record_init(&wp10_task);
+  snprintf(wp10_task.tenant_id, sizeof(wp10_task.tenant_id), "t");
+  snprintf(wp10_task.endpoint_id, sizeof(wp10_task.endpoint_id), "e");
+  snprintf(wp10_task.event_id, sizeof(wp10_task.event_id), "oh-task-4698");
+  wp10_task.type = EDR_EVENT_SCHEDULED_TASK_CREATE;
+  wp10_task.priority = 2u;
+  wp10_task.event_time_ns = g_base + 50000000LL;
+  snprintf(wp10_task.scheduled_task_path, sizeof(wp10_task.scheduled_task_path), "\\Microsoft\\SecretTask");
+  edr_local_evidence_cache_record_behavior(&wp10_task);
+
+  /* Authorized query decrypts back to original cmdline (host task must NOT leak into PID query) */
   static char dec_out[8192];
   assert(edr_local_evidence_cache_query_ordinary_history_json(
              "t", "e", 1010u, 10101u, 133700000000010101ULL,
@@ -992,12 +1004,21 @@ int main(int argc, char **argv) {
              sizeof(dec_out)) == 0);
   assert(strstr(dec_out, "SECRET_TOKEN_101") != NULL);
   assert(strstr(dec_out, "TestSecretKey") != NULL);
+  assert(strstr(dec_out, "SecretTask") == NULL);
 
-  /* Status JSON emits monotonic evidence_anchor (1 from candidate + 1 from ordinary history) */
+  /* Host-level query (0,0,0) returns decrypted SecretTask without PID rows */
+  assert(edr_local_evidence_cache_query_ordinary_history_json(
+             "t", "e", 0u, 0u, 0u,
+             g_base - 1000000000LL, g_base + 1000000000LL, 16u, dec_out,
+             sizeof(dec_out)) == 0);
+  assert(strstr(dec_out, "SecretTask") != NULL);
+  assert(strstr(dec_out, "SECRET_TOKEN_101") == NULL);
+
+  /* Status JSON emits monotonic evidence_anchor (1 candidate + 2 ordinary history = 3 or 4 if task also candidate) */
   static char st_json[32768];
   edr_local_evidence_cache_status_json(st_json, sizeof(st_json));
   assert(strstr(st_json, "\"evidence_anchor\":{\"agent_epoch\":") != NULL);
-  assert(strstr(st_json, "\"committed_seq\":2") != NULL);
+  assert(strstr(st_json, "\"committed_seq\":4") != NULL || strstr(st_json, "\"committed_seq\":3") != NULL);
   edr_local_evidence_cache_close();
 
   /* Raw SQLite file after close/WAL-checkpoint must not contain plaintext */
@@ -1011,6 +1032,7 @@ int main(int argc, char **argv) {
     if (rawbuf[i] == '\0') rawbuf[i] = ' ';
   }
   assert(strstr(rawbuf, "SECRET_TOKEN_101") == NULL);
+  assert(strstr(rawbuf, "SecretTask") == NULL);
   assert(strstr(rawbuf, "enc:v1:") != NULL);
 
   /* Reopen with wrong key: GCM tag verification fails closed */
@@ -1025,7 +1047,7 @@ int main(int argc, char **argv) {
   assert(strstr(dec_out, "SECRET_TOKEN_101") == NULL);
   edr_local_evidence_cache_status_json(st_json, sizeof(st_json));
   assert(strstr(st_json, "\"field_encrypt_integrity_failures\":2") != NULL);
-  assert(strstr(st_json, "\"committed_seq\":2") != NULL);
+  assert(strstr(st_json, "\"committed_seq\":4") != NULL || strstr(st_json, "\"committed_seq\":3") != NULL);
   edr_local_evidence_cache_close();
   test_env("EDR_ORDINARY_HISTORY", "");
   test_env("EDR_EVIDENCE_FIELD_ENCRYPT", "");

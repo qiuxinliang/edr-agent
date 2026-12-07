@@ -2477,12 +2477,19 @@ static void summary_escape_text(char *out, size_t cap, char *text) {
   json_escape(out, cap, text);
 }
 
+#if defined(EDR_HAVE_SQLITE)
+static void ordinary_history_maybe_flush_tx_locked(void);
+#endif
+
 void edr_local_evidence_cache_flush_summaries(int64_t now_ns,
                                               void (*emit)(const EdrBehaviorRecord *)) {
   int64_t cur_minute = (now_ns / 1000000000LL) / 60LL;
   unsigned threshold = summary_flush_min_count();
   for (size_t i = 0; i < EDR_EVIDENCE_AGG_SLOTS; i++) {
     evidence_cache_lock();
+#if defined(EDR_HAVE_SQLITE)
+    if (i == 0u) ordinary_history_maybe_flush_tx_locked();
+#endif
     OrdinaryAggregateSlot *s = &s_ordinary_agg[i];
     if (!s->used) {
       evidence_cache_unlock();
@@ -8156,6 +8163,21 @@ static void evidence_cache_close_locked(void) {
   registry_content_pilot_close();
 #endif
   ordinary_history_close_locked();
+  {
+    const char *clog = getenv("EDR_EVIDENCE_CLOSE_LOG");
+    if (clog && strcmp(clog, "1") == 0) {
+      const EvidenceCacheLockTiming *lt = &s_evidence_cache_lock_timing;
+      uint64_t wp95 = evidence_cache_histogram_percentile(lt->wait_histogram, lt->samples, 95u);
+      uint64_t hp95 = evidence_cache_histogram_percentile(lt->hold_histogram, lt->samples, 95u);
+      uint64_t hp99 = evidence_cache_histogram_percentile(lt->hold_histogram, lt->samples, 99u);
+      fprintf(stderr,
+              "[evidence_cache] close_observability samples=%llu wait_p95_ns=%llu wait_max_ns=%llu "
+              "hold_p95_ns=%llu hold_p99_ns=%llu hold_max_ns=%llu\n",
+              (unsigned long long)lt->samples, (unsigned long long)wp95,
+              (unsigned long long)lt->wait_max_ns, (unsigned long long)hp95,
+              (unsigned long long)hp99, (unsigned long long)lt->hold_max_ns);
+    }
+  }
   evidence_crypto_anchor_close_locked();
   s_coverage_agent_epoch = 0u;
   s_coverage_table_checked = 0;
@@ -10276,6 +10298,7 @@ void edr_local_evidence_cache_get_status(EdrEvidenceCacheStatus *out) {
   st.query_pin_exhausted=atomic_load_explicit(&s_query_pin_exhausted,memory_order_relaxed);
   st.write_budget_used = s_write_budget_count;
 #if defined(EDR_HAVE_SQLITE)
+  ordinary_history_maybe_flush_tx_locked();
   EvidenceWriteBudgetLimits write_limits = sqlite_write_budget_limits();
   st.maintenance_state = s_maintenance_work_state;
   st.maintenance_pending = s_maintenance_pressure_pending || s_retirement_drain_pending || s_maintenance_reclaim_pages != 0u;
