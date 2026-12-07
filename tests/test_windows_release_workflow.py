@@ -348,6 +348,40 @@ class WindowsReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('edr_windows_release_gate(validation_trace_contract test_validation_trace)', manifest)
         self.assertIn('edr_windows_release_gate(etw_process_payload_identity_native test_etw_process_payload_windows)', manifest)
 
+    def test_cache_proof_candidate_requires_its_exact_installer_validation_draft(self):
+        matching_ref = "github.ref == 'refs/heads/codex/win-cache-proof-continuation'"
+        matching_tag = "env.EDR_AGENT_RELEASE_TAG == 'win_3.2.768'"
+        admission = self.text.split('  EDR_REGISTRY_CONTENT_VALIDATION: >-\n', 1)[1].split('\njobs:', 1)[0]
+        self.assertTrue(admission.lstrip().startswith("${{ github.event_name == 'workflow_dispatch' &&"))
+        self.assertIn(f"({matching_ref} && inputs.version == '3.2.768' && inputs.upgrade_class == 'installer_required')) &&", admission)
+        self.assertTrue(admission.rstrip().endswith("inputs.release_mode == 'unsigned' && inputs.package_scope == 'headless' && inputs.candidate && inputs.validation_only }}"))
+        prepare = self.jobs['prepare-release']
+        refusal = prepare.split('- name: Reject non-draft use of registry-content candidates\n', 1)[1].split('\n      - ', 1)[0]
+        # Reserve either identity on its own so neither a wrong version on the
+        # reserved branch nor a reserved-version dispatch elsewhere can publish.
+        self.assertIn(f"{matching_ref} || {matching_tag}) &&", refusal)
+        self.assertIn("env.EDR_REGISTRY_CONTENT_VALIDATION != 'true'", refusal)
+        self.assertIn('exit 1', refusal)
+        self.assertLess(prepare.index(refusal), prepare.index('windows_release_checkpoint.py prepare'))
+
+    def test_cache_proof_candidate_runs_both_native_contracts_before_packaging(self):
+        build = self.jobs['windows-build']
+        recall = build.split('- name: Verify native post-window file write request retention\n', 1)[1].split('\n      - ', 1)[0]
+        self.assertIn("env.EDR_AGENT_RELEASE_TAG == 'win_3.2.768'", recall)
+        self.assertIn("--no-tests=error -R '^alert_window_recall$'", recall)
+        self.assertIn('EDR_ENABLE_FILE_WRITE_HISTORY_PILOT=1', recall)
+        gate = build.split('- name: Verify native pressure proof continuation\n', 1)[1].split('\n      - ', 1)[0]
+        self.assertIn("if: env.EDR_REGISTRY_CONTENT_VALIDATION == 'true' && env.EDR_AGENT_RELEASE_TAG == 'win_3.2.768' && steps.resume.outputs.restored != 'true'\n", gate)
+        self.assertIn('timeout-minutes: 10', gate)
+        self.assertIn('test_local_evidence_cache_candidate.exe', gate)
+        self.assertIn("$probes.Count -ne 1) { throw", gate)
+        self.assertIn('Assert-WindowsPeArchitecture.ps1 -Path $probes[0].FullName -Architecture $env:EDR_RELEASE_ARCH', gate)
+        self.assertIn("@('--pressure-phase1-scheduler', '--pressure-phase1-contract')", gate)
+        self.assertIn('if ($LASTEXITCODE -ne 0) { throw', gate)
+        self.assertNotIn('continue-on-error:', gate)
+        self.assertLess(build.index('Stage vcpkg + MSVC runtime DLLs'), build.index(gate))
+        self.assertLess(build.index(gate), build.index('Package (setup exe + runtime zip)'))
+
     def test_headless_scope_is_explicit_and_validated_before_release_operations(self):
         scope = self.text.split('      package_scope:', 1)[1].split('      upgrade_class:', 1)[0]
         self.assertEqual(re.findall(r'^          - (\w+)$', scope, re.M), ['full', 'headless'])
