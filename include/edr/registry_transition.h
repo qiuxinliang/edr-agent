@@ -98,6 +98,50 @@ static inline int edr_registry_content_key_equal(const char *a, const char *b) {
   }
   return *a == *b;
 }
+
+static inline int edr_registry_key_contains_ci(const char *hay, const char *needle) {
+  if (!hay || !needle || !needle[0]) return 0;
+  size_t nlen = strlen(needle);
+  for (; *hay; ++hay) {
+    size_t i = 0u;
+    while (i < nlen && hay[i] &&
+           edr_registry_key_fold((unsigned char)hay[i]) ==
+               edr_registry_key_fold((unsigned char)needle[i])) {
+      ++i;
+    }
+    if (i == nlen) return 1;
+  }
+  return 0;
+}
+
+/* WP6: match either an exact configured key or the THR-driven core registry
+ * persistence/defense-evasion key classes when policy_spec == "@core_classes". */
+static inline int edr_registry_content_key_matches_policy(const char *policy_spec,
+                                                          const char *key) {
+  static const char *const core_classes[] = {
+      "\\software\\microsoft\\windows\\currentversion\\run",
+      "\\software\\microsoft\\windows\\currentversion\\runonce",
+      "\\software\\wow6432node\\microsoft\\windows\\currentversion\\run",
+      "\\system\\currentcontrolset\\services\\",
+      "\\windows nt\\currentversion\\winlogon",
+      "\\image file execution options\\",
+      "\\silentprocessexit\\",
+      "\\windows nt\\currentversion\\windows",
+      "\\windows defender",
+      "\\firewallpolicy\\",
+      "\\control\\lsa",
+      "\\wdigest",
+      "\\terminal server",
+  };
+  if (!policy_spec || !policy_spec[0] || !key || !key[0]) return 0;
+  if (strcmp(policy_spec, "@core_classes") == 0) {
+    for (size_t i = 0u; i < sizeof(core_classes) / sizeof(core_classes[0]); ++i) {
+      if (edr_registry_key_contains_ci(key, core_classes[i])) return 1;
+    }
+    return 0;
+  }
+  return edr_registry_content_key_equal(policy_spec, key);
+}
 #endif
 
 #endif

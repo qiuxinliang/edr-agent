@@ -5031,6 +5031,20 @@ static int build_post_context_manifest_template_json(const EdrBehaviorRecord *r,
     manifest_rejected("post-context manifest allocation or UTF-8 validation failed");
   } else {
     if (registry_transition_observed(r)) manifest_registry_transition(root, &r->registry_transition);
+    if (r->type == EDR_EVENT_FILE_RENAME || r->file_old_path[0] || r->file_key != 0u) {
+      int f_ok = 1;
+      if (r->file_old_path[0]) f_ok = manifest_add_text(root, "old_path", r->file_old_path);
+      if (f_ok && r->file_key != 0u) f_ok = manifest_add_u64_text(root, "file_key", r->file_key);
+      if (f_ok) {
+        f_ok = manifest_add_text(root, "file_identity_quality",
+                                 r->file_key != 0u ? "session_key_only" : "unavailable");
+      }
+      if (!f_ok) {
+        manifest_rejected("post-context file rename/identity field failed");
+        cJSON_Delete(root);
+        return -1;
+      }
+    }
     rc = manifest_finish(root, out);
   }
   cJSON_Delete(root);

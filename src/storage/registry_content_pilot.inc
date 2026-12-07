@@ -115,7 +115,7 @@ static int registry_content_eligible(const EdrBehaviorRecord *r) {
       r->registry_transition.content_actor_pid != r->pid ||
       !r->registry_transition.record_id || !r->tenant_id[0] || !r->endpoint_id[0] ||
       !r->pid || r->collector_evidence_gate[0] || r->event_time_ns <= 0 ||
-      !edr_registry_content_key_equal(getenv(EDR_REGISTRY_CONTENT_KEY_ENV), r->reg_key_path) ||
+      !edr_registry_content_key_matches_policy(getenv(EDR_REGISTRY_CONTENT_KEY_ENV), r->reg_key_path) ||
       edr_behavior_source_field_truncated(r, "source.reg_key_path") ||
       edr_behavior_source_field_truncated(r, "source.reg_value_name") ||
       edr_behavior_source_field_truncated(r, "source.reg_op") ||

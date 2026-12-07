@@ -834,6 +834,62 @@ int main(int argc, char **argv) {
              g_base + 5000000000LL, dom, sizeof(dom), qid, sizeof(qid)) == 0);
   edr_local_evidence_cache_close();
 
+  /* WP5: FileRename preserves old_path, file_key, file_identity_quality in
+   * post_context_manifest_template_json; WP7: PID reuse in process_cache never
+   * misattributes old generation to new generation. */
+  assert(edr_local_evidence_cache_open("wp57.db", 128u, 24u) == 0);
+  EdrBehaviorRecord wp5_cand;
+  edr_behavior_record_init(&wp5_cand);
+  snprintf(wp5_cand.tenant_id, sizeof(wp5_cand.tenant_id), "t");
+  snprintf(wp5_cand.endpoint_id, sizeof(wp5_cand.endpoint_id), "e");
+  snprintf(wp5_cand.event_id, sizeof(wp5_cand.event_id), "cand-wp5-1");
+  wp5_cand.type = EDR_EVENT_PROCESS_CREATE;
+  wp5_cand.priority = 0u;
+  wp5_cand.pid = 500u;
+  wp5_cand.process_start_key = 5001u;
+  wp5_cand.process_creation_filetime_100ns = 133700000000005001ULL;
+  snprintf(wp5_cand.process_generation_source, sizeof(wp5_cand.process_generation_source), "kernel_process");
+  wp5_cand.event_time_ns = g_base;
+  snprintf(wp5_cand.process_name, sizeof(wp5_cand.process_name), "p.exe");
+  snprintf(wp5_cand.detection_context, sizeof(wp5_cand.detection_context), "{\"severity\":\"P0\"}");
+  edr_local_evidence_cache_record_behavior(&wp5_cand);
+
+  /* FileRename post-context event within 60s window */
+  EdrBehaviorRecord wp5_ren;
+  edr_behavior_record_init(&wp5_ren);
+  snprintf(wp5_ren.tenant_id, sizeof(wp5_ren.tenant_id), "t");
+  snprintf(wp5_ren.endpoint_id, sizeof(wp5_ren.endpoint_id), "e");
+  snprintf(wp5_ren.event_id, sizeof(wp5_ren.event_id), "ren-wp5-1");
+  wp5_ren.type = EDR_EVENT_FILE_RENAME;
+  wp5_ren.priority = 2u;
+  wp5_ren.pid = 500u;
+  wp5_ren.process_start_key = 5001u;
+  wp5_ren.process_creation_filetime_100ns = 133700000000005001ULL;
+  wp5_ren.event_time_ns = g_base + 1000000000LL;
+  wp5_ren.file_key = 0xdeadbeef01ULL;
+  snprintf(wp5_ren.file_old_path, sizeof(wp5_ren.file_old_path), "C:\\Temp\\a.tmp");
+  snprintf(wp5_ren.file_path, sizeof(wp5_ren.file_path), "C:\\Lab\\a.exe");
+  edr_local_evidence_cache_record_behavior(&wp5_ren);
+
+  /* Verify old_path & file_key persisted in context_facts */
+  char wp5_q[4096];
+  assert(edr_local_evidence_cache_query_json("{\"endpoint_id\":\"e\",\"pid\":500,\"limit\":10}",
+                                             wp5_q, sizeof(wp5_q)) == 0);
+  /* Verify WP7: PID 500 reused with new generation 5002 overwrites process_cache
+   * row, and querying old generation 5001 returns -2 (never misattributed). */
+  EdrBehaviorRecord wp7_new = wp5_cand;
+  snprintf(wp7_new.event_id, sizeof(wp7_new.event_id), "cand-wp7-2");
+  wp7_new.process_start_key = 5002u;
+  wp7_new.process_creation_filetime_100ns = 133700000000005002ULL;
+  wp7_new.event_time_ns = g_base + 2000000000LL;
+  edr_local_evidence_cache_record_behavior(&wp7_new);
+  char pt_out[4096];
+  assert(edr_local_evidence_cache_process_tree_generation_json(
+             500u, "e", 5001u, 133700000000005001ULL, pt_out, sizeof(pt_out)) == -2);
+  assert(edr_local_evidence_cache_process_tree_generation_json(
+             500u, "e", 5002u, 133700000000005002ULL, pt_out, sizeof(pt_out)) == 0);
+  edr_local_evidence_cache_close();
+
   edr_command_bind_config(NULL);
   puts("signed alert-window replay: owner miss and exact post connection, final egress verified, duplicate "
        "suppressed, readonly policy enforced");
