@@ -329,6 +329,25 @@ class WindowsReleaseWorkflowTests(unittest.TestCase):
             build = build.replace(step, '', 1)
         self.assertNotIn('EDR_RELEASE_VALIDATION_ONLY', build)
 
+    def test_window_metadata_candidate_is_draft_only_and_runs_native_recall(self):
+        matching_ref = "github.ref == 'refs/heads/codex/win-window-metadata-validation'"
+        env = self.text.split('  EDR_REGISTRY_CONTENT_VALIDATION: >-\n', 1)[1].split('\njobs:', 1)[0]
+        self.assertIn("github.event_name == 'workflow_dispatch'", env)
+        self.assertIn(f"({matching_ref} && inputs.version == '3.2.767')", env)
+        self.assertIn("inputs.release_mode == 'unsigned' && inputs.package_scope == 'headless' && inputs.candidate && inputs.validation_only", env)
+        refusal = self.jobs['prepare-release'].split('- name: Reject non-draft use of registry-content candidates\n', 1)[1].split('\n      - ', 1)[0]
+        self.assertIn(f"{matching_ref} || env.EDR_AGENT_RELEASE_TAG == 'win_3.2.767'", refusal)
+        self.assertIn("env.EDR_REGISTRY_CONTENT_VALIDATION != 'true'", refusal)
+        self.assertIn('exit 1', refusal)
+        recall = self.jobs['windows-build'].split('- name: Verify native post-window file write request retention\n', 1)[1].split('\n      - ', 1)[0]
+        self.assertIn("env.EDR_REGISTRY_CONTENT_VALIDATION == 'true'", recall)
+        self.assertIn("env.EDR_AGENT_RELEASE_TAG == 'win_3.2.767'", recall)
+        self.assertIn('EDR_ENABLE_FILE_WRITE_HISTORY_PILOT=1', recall)
+        self.assertIn("--no-tests=error -R '^alert_window_recall$'", recall)
+        manifest = (ROOT / 'cmake/WindowsReleaseGate.cmake').read_text(encoding='utf-8')
+        self.assertIn('edr_windows_release_gate(validation_trace_contract test_validation_trace)', manifest)
+        self.assertIn('edr_windows_release_gate(etw_process_payload_identity_native test_etw_process_payload_windows)', manifest)
+
     def test_headless_scope_is_explicit_and_validated_before_release_operations(self):
         scope = self.text.split('      package_scope:', 1)[1].split('      upgrade_class:', 1)[0]
         self.assertEqual(re.findall(r'^          - (\w+)$', scope, re.M), ['full', 'headless'])
