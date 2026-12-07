@@ -894,7 +894,7 @@ int main(int argc, char **argv) {
    * sidecar), persists unalerted events across reopen, coalesces consecutive
    * FILE_WRITE within 250ms, never coalesces across FILE_RENAME, rejects
    * wrong process generation, and returns absence_is_evidence:false. */
-  unsetenv("EDR_ORDINARY_HISTORY");
+  test_env("EDR_ORDINARY_HISTORY", "");
   remove("wp89.db");
   remove("wp89.db.ordinary-history");
   assert(edr_local_evidence_cache_open("wp89.db", 128u, 24u) == 0);
@@ -915,7 +915,7 @@ int main(int argc, char **argv) {
   edr_local_evidence_cache_close();
   assert(fopen("wp89.db.ordinary-history", "rb") == NULL);
 
-  setenv("EDR_ORDINARY_HISTORY", "1", 1);
+  test_env("EDR_ORDINARY_HISTORY", "1");
   assert(edr_local_evidence_cache_open("wp89.db", 128u, 24u) == 0);
   edr_local_evidence_cache_record_behavior(&wp8_w1);
   EdrBehaviorRecord wp8_w2 = wp8_w1;
@@ -954,16 +954,16 @@ int main(int argc, char **argv) {
              sizeof(oh_out)) == 0);
   assert(strstr(oh_out, "\"rows\":[]") != NULL);
   edr_local_evidence_cache_close();
-  unsetenv("EDR_ORDINARY_HISTORY");
+  test_env("EDR_ORDINARY_HISTORY", "");
 
   /* WP10 + WP11: AES-256-GCM sensitive field encryption (cmdline, reg_key,
    * task_path) + tamper/wrong-key rejection + monotonic evidence_anchor. */
   remove("wp1011.db");
   remove("wp1011.db.ordinary-history");
-  setenv("EDR_ORDINARY_HISTORY", "1", 1);
-  setenv("EDR_EVIDENCE_FIELD_ENCRYPT", "1", 1);
-  setenv("EDR_EVIDENCE_FIELD_KEY_HEX",
-         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", 1);
+  test_env("EDR_ORDINARY_HISTORY", "1");
+  test_env("EDR_EVIDENCE_FIELD_ENCRYPT", "1");
+  test_env("EDR_EVIDENCE_FIELD_KEY_HEX",
+           "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
   assert(edr_local_evidence_cache_open("wp1011.db", 128u, 24u) == 0);
   EdrBehaviorRecord wp10_ev;
   edr_behavior_record_init(&wp10_ev);
@@ -1010,8 +1010,8 @@ int main(int argc, char **argv) {
   assert(strstr(rawbuf, "enc:v1:") != NULL);
 
   /* Reopen with wrong key: GCM tag verification fails closed */
-  setenv("EDR_EVIDENCE_FIELD_KEY_HEX",
-         "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", 1);
+  test_env("EDR_EVIDENCE_FIELD_KEY_HEX",
+           "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
   assert(edr_local_evidence_cache_open("wp1011.db", 128u, 24u) == 0);
   assert(edr_local_evidence_cache_query_ordinary_history_json(
              "t", "e", 1010u, 10101u, 133700000000010101ULL,
@@ -1023,9 +1023,9 @@ int main(int argc, char **argv) {
   assert(strstr(st_json, "\"field_encrypt_integrity_failures\":2") != NULL);
   assert(strstr(st_json, "\"committed_seq\":1") != NULL);
   edr_local_evidence_cache_close();
-  unsetenv("EDR_ORDINARY_HISTORY");
-  unsetenv("EDR_EVIDENCE_FIELD_ENCRYPT");
-  unsetenv("EDR_EVIDENCE_FIELD_KEY_HEX");
+  test_env("EDR_ORDINARY_HISTORY", "");
+  test_env("EDR_EVIDENCE_FIELD_ENCRYPT", "");
+  test_env("EDR_EVIDENCE_FIELD_KEY_HEX", "");
 
   edr_command_bind_config(NULL);
   puts("signed alert-window replay: owner miss and exact post connection, final egress verified, duplicate "
