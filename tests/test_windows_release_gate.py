@@ -1467,7 +1467,8 @@ static void *concurrent(void *unused) { (void)unused; publish_all(); return NULL
 typedef struct { struct { DWORD BufferSize; } Wnode; } EVENT_TRACE_PROPERTIES;
 static volatile int s_started, s_stopping, s_consumer_open_ok, s_consumer_running;
 static uintptr_t s_session_handle;
-static HANDLE s_registry_watch_stop_event, s_security_sub, s_consumer_thread,
+static HANDLE s_registry_watch_stop_event, s_security_sub, s_security_persistence_sub,
+  s_system_service_sub, s_task_sched_sub, s_consumer_thread,
   s_registry_watch_thread, s_consumer_ready_event;
 static unsigned s_consumer_thread_id, s_registry_watch_thread_id;
 static void *s_bus, *s_collector_cfg;
@@ -1522,6 +1523,7 @@ static void reset_collector(void) {
   s_session_handle=1; s_consumer_thread=(HANDLE)(uintptr_t)2;
   s_registry_watch_thread=(HANDLE)(uintptr_t)3; s_registry_watch_stop_event=(HANDLE)(uintptr_t)4;
   s_consumer_ready_event=(HANDLE)(uintptr_t)5; s_security_sub=(HANDLE)(uintptr_t)6;
+  s_security_persistence_sub=NULL; s_system_service_sub=NULL; s_task_sched_sub=NULL;
   s_bus=(void *)(uintptr_t)7; s_collector_cfg=(void *)(uintptr_t)8;
   waits=close_count=actions=reports=0; fail_wait=0; a44_ok=1;
 }
