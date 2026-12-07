@@ -10006,6 +10006,7 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
     if (!candidate_existing) {
       s_status.candidate_admitted++;
       promote_context_before_window(r, ts);
+      evidence_anchor_advance_locked(s_db, s_coverage_agent_epoch, candidate_id);
     }
     candidate_dedupe_admit(r, ts, candidate_id);
     if (candidate_reused) {

@@ -993,11 +993,11 @@ int main(int argc, char **argv) {
   assert(strstr(dec_out, "SECRET_TOKEN_101") != NULL);
   assert(strstr(dec_out, "TestSecretKey") != NULL);
 
-  /* Status JSON emits monotonic evidence_anchor */
+  /* Status JSON emits monotonic evidence_anchor (1 from candidate + 1 from ordinary history) */
   static char st_json[32768];
   edr_local_evidence_cache_status_json(st_json, sizeof(st_json));
   assert(strstr(st_json, "\"evidence_anchor\":{\"agent_epoch\":") != NULL);
-  assert(strstr(st_json, "\"committed_seq\":1") != NULL);
+  assert(strstr(st_json, "\"committed_seq\":2") != NULL);
   edr_local_evidence_cache_close();
 
   /* Raw SQLite file after close/WAL-checkpoint must not contain plaintext */
@@ -1025,7 +1025,7 @@ int main(int argc, char **argv) {
   assert(strstr(dec_out, "SECRET_TOKEN_101") == NULL);
   edr_local_evidence_cache_status_json(st_json, sizeof(st_json));
   assert(strstr(st_json, "\"field_encrypt_integrity_failures\":2") != NULL);
-  assert(strstr(st_json, "\"committed_seq\":1") != NULL);
+  assert(strstr(st_json, "\"committed_seq\":2") != NULL);
   edr_local_evidence_cache_close();
   test_env("EDR_ORDINARY_HISTORY", "");
   test_env("EDR_EVIDENCE_FIELD_ENCRYPT", "");
