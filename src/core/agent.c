@@ -4766,6 +4766,10 @@ static void edr_agent_report_remote_config_failure(EdrAgent *agent,
           0) == 0) {
     s_remote_config_failure_report_ns = now;
     snprintf(s_remote_config_failure_reason, sizeof(s_remote_config_failure_reason), "%s", failure);
+    /* A failure receipt replaces the applied receipt on the server. Re-arm the
+     * acknowledgement so the next verified fetch of the unchanged applied
+     * policy re-acknowledges it instead of leaving a stale failed receipt. */
+    agent->applied_remote_config_status_reported = 0;
   }
 }
 

@@ -75,6 +75,10 @@ int main(void) {
       contains(agent, "\"rules_applied\"") ||
       contains(agent, "\"rules_failed\"") ||
       !contains(agent, "15ULL * 60ULL * 1000000000ULL") ||
+      !ordered_before(agent, "s_remote_config_failure_report_ns = now;",
+                      "Re-arm the\n     * acknowledgement so the next verified fetch of the unchanged applied") ||
+      !ordered_before(agent, "Re-arm the\n     * acknowledgement so the next verified fetch of the unchanged applied",
+                      "agent->applied_remote_config_status_reported = 0;\n  }\n}\n\nstatic void edr_agent_clear_remote_config_failure") ||
       !contains(ingest, "X-Rules-Version\", out->policy_version") ||
       !contains(ingest, "static char s_policy_version[128]") ||
       !contains(transport, "edr_ingest_http_set_policy_version(cfg->applied_remote_policy.version)") ||
