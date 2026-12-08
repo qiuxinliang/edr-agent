@@ -1,0 +1,63 @@
+#include "edr/local_baseline_sidecar.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+int main(void) {
+  const char *db_path = "/tmp/test_local_baseline_sidecar.db";
+  (void)remove(db_path);
+  (void)remove("/tmp/test_local_baseline_sidecar.db-wal");
+  (void)remove("/tmp/test_local_baseline_sidecar.db-shm");
+
+  EdrLocalBaselineSidecar *sc = edr_baseline_sidecar_open(db_path);
+  assert(sc != NULL);
+
+  EdrLocalBaselineEngine *eng = edr_local_baseline_create(77);
+  assert(eng != NULL);
+
+  int64_t t0 = 1765000000LL * 1000000000LL;
+  EdrBaselineObservation obs;
+  EdrBaselineVerdict v;
+  for (int i = 0; i < 40; i++) {
+    memset(&obs, 0, sizeof(obs));
+    obs.event_ns = t0 + (int64_t)i * 1000000000LL;
+    obs.hard_ioa_score = (i < 15) ? 0.05f : 0.85f;
+    edr_local_baseline_evaluate(eng, &obs, &v);
+  }
+  assert(edr_local_baseline_get_state(eng) == EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT);
+
+  /* 1. Save & restore checkpoint via SQLite WAL */
+  assert(edr_baseline_sidecar_save_checkpoint(sc, "win11-corp-finance", eng, t0 + 50LL) == 0);
+
+  EdrLocalBaselineEngine *loaded = edr_local_baseline_create(1);
+  char cohort[64] = {0};
+  assert(edr_baseline_sidecar_load_checkpoint(sc, loaded, cohort, sizeof(cohort)) == 0);
+  assert(strcmp(cohort, "win11-corp-finance") == 0);
+  assert(edr_local_baseline_get_state(loaded) == EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT);
+
+  /* 2. Staging queue enqueue & 48h alert rollback purge */
+  const char *sample = "sample_payload_v1";
+  assert(edr_baseline_sidecar_enqueue_staging(sc, t0 - 100000LL, t0, "svchost.exe", "thumb-old", sample, strlen(sample)) == 0);
+  assert(edr_baseline_sidecar_enqueue_staging(sc, t0 + 1000LL, t0 + 86400LL, "powershell.exe", "thumb-new", sample, strlen(sample)) == 0);
+  int deleted = 0;
+  assert(edr_baseline_sidecar_purge_staging_since(sc, t0, &deleted) == 0);
+  assert(deleted == 1);
+
+  /* 3. Cohort prior upsert & version query */
+  const char *prior = "cohort_prior_blob_v3";
+  assert(edr_baseline_sidecar_upsert_cohort_prior(sc, "win11-corp-finance", 3, prior, strlen(prior), t0 + 100LL) == 0);
+  int64_t ver = 0;
+  assert(edr_baseline_sidecar_get_cohort_prior_version(sc, "win11-corp-finance", &ver) == 0);
+  assert(ver == 3);
+
+  edr_local_baseline_destroy(loaded);
+  edr_local_baseline_destroy(eng);
+  edr_baseline_sidecar_close(sc);
+  (void)remove(db_path);
+  (void)remove("/tmp/test_local_baseline_sidecar.db-wal");
+  (void)remove("/tmp/test_local_baseline_sidecar.db-shm");
+
+  printf("PASS: test_local_baseline_sidecar\n");
+  return 0;
+}

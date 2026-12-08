@@ -1,0 +1,60 @@
+#ifndef EDR_LOCAL_BASELINE_SIDECAR_H
+#define EDR_LOCAL_BASELINE_SIDECAR_H
+
+#include "edr/local_baseline.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/**
+ * Independent SQLite WAL Sidecar for local_baseline.db (16-32 MB budget).
+ * Strictly isolated from local_evidence_cache.db: separate DB file, separate
+ * connection handle, zero shared mutexes or quota contention.
+ */
+typedef struct EdrLocalBaselineSidecar EdrLocalBaselineSidecar;
+
+EdrLocalBaselineSidecar *edr_baseline_sidecar_open(const char *db_path);
+void edr_baseline_sidecar_close(EdrLocalBaselineSidecar *sc);
+
+/* Saves or loads engine state atomically in baseline_checkpoint (id=1) with integrity check. */
+int edr_baseline_sidecar_save_checkpoint(EdrLocalBaselineSidecar *sc,
+                                         const char *cohort_tag,
+                                         const EdrLocalBaselineEngine *eng,
+                                         int64_t now_ns);
+int edr_baseline_sidecar_load_checkpoint(EdrLocalBaselineSidecar *sc,
+                                         EdrLocalBaselineEngine *eng,
+                                         char *out_cohort_tag,
+                                         size_t out_cohort_cap);
+
+/* Staging maturity queue (24h delay) and 48h alert rollback purge. */
+int edr_baseline_sidecar_enqueue_staging(EdrLocalBaselineSidecar *sc,
+                                         int64_t event_ns,
+                                         int64_t mature_at_ns,
+                                         const char *process_family,
+                                         const char *signer_thumbprint,
+                                         const void *sample_blob,
+                                         size_t sample_len);
+int edr_baseline_sidecar_purge_staging_since(EdrLocalBaselineSidecar *sc,
+                                             int64_t cutoff_ns,
+                                             int *out_deleted);
+
+/* Cohort prior upsert & version query. */
+int edr_baseline_sidecar_upsert_cohort_prior(EdrLocalBaselineSidecar *sc,
+                                             const char *cohort_tag,
+                                             int64_t prior_version,
+                                             const void *prior_blob,
+                                             size_t prior_len,
+                                             int64_t now_ns);
+int edr_baseline_sidecar_get_cohort_prior_version(EdrLocalBaselineSidecar *sc,
+                                                  const char *cohort_tag,
+                                                  int64_t *out_version);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* EDR_LOCAL_BASELINE_SIDECAR_H */

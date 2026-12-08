@@ -19,6 +19,7 @@
 #include "edr/command_util.h"
 #include "edr/event_batch.h"
 #include "edr/http_retry.h"
+#include "edr/http_backoff.h"
 #include "edr/detection_decision.h"
 #include "edr/preprocess.h"
 #include "edr/p0_rule_ir.h"
@@ -7008,12 +7009,35 @@ done:
 }
 
 static void sleep_poll_ms(int ms);
+static edr_backoff_state_t s_control_backoff_state = { 0xA5A55A5AF0F00F0FULL, 0u, false, 0ULL, 0u };
+static volatile uint32_t s_last_retry_after_sec = 0u;
+
+void edr_ingest_http_record_retry_after(const char *header_val) {
+  uint32_t sec = edr_parse_retry_after_sec(header_val);
+  if (sec > 0u) {
+    s_last_retry_after_sec = sec;
+  }
+}
+
+void edr_ingest_http_notify_isolation_transition(void) {
+  edr_backoff_enter_isolation_fast_retry(&s_control_backoff_state, (uint64_t)monotonic_ms_now());
+}
 
 static int control_stream_reconnect_sleep_ms(int base_ms) {
   unsigned long pct = env_ul_clamped("EDR_CONTROL_STREAM_RECONNECT_JITTER_PCT", 30ul, 0ul, 100ul);
   unsigned long spread;
   uint64_t h;
   const unsigned char *p;
+  uint32_t retry_after = s_last_retry_after_sec;
+  if (retry_after > 0u || s_control_backoff_state.isolation_fast_window_active) {
+    s_last_retry_after_sec = 0u;
+    uint64_t jitter_ms = edr_backoff_next_delay_ms(
+        &s_control_backoff_state, retry_after, (uint64_t)monotonic_ms_now());
+    if (jitter_ms > 3600000ULL) {
+      jitter_ms = 3600000ULL;
+    }
+    return (int)(jitter_ms < 500ULL ? 500ULL : jitter_ms);
+  }
   if (base_ms < 1000) {
     base_ms = 1000;
   }

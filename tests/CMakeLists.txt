@@ -1103,6 +1103,7 @@ set(_edr_test_behavior_emit_sources
   ${CMAKE_SOURCE_DIR}/src/transport/command_result_json.c
   ${CMAKE_SOURCE_DIR}/src/transport/request_signing.c
   ${CMAKE_SOURCE_DIR}/src/transport/http_retry.c
+  ${CMAKE_SOURCE_DIR}/src/transport/http_backoff.c
   ${CMAKE_SOURCE_DIR}/src/transport/transport_v2.c
   ${CMAKE_SOURCE_DIR}/src/transport/transport_stub.c
   ${CMAKE_SOURCE_DIR}/src/core/time_util.c
@@ -2893,3 +2894,21 @@ if(UNIX)
 endif()
 edr_apply_test_warnings(test_local_baseline)
 add_test(NAME local_baseline_sidecar_contract COMMAND test_local_baseline)
+
+if(SQLite3_FOUND)
+  add_executable(test_local_baseline_sidecar
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_local_baseline_sidecar.c
+    ${CMAKE_SOURCE_DIR}/src/storage/local_baseline.c
+    ${CMAKE_SOURCE_DIR}/src/storage/local_baseline_sidecar.c)
+  target_include_directories(test_local_baseline_sidecar PRIVATE ${CMAKE_SOURCE_DIR}/include)
+  if(TARGET SQLite3::SQLite3)
+    target_link_libraries(test_local_baseline_sidecar PRIVATE SQLite3::SQLite3)
+  else()
+    target_link_libraries(test_local_baseline_sidecar PRIVATE SQLite::SQLite3)
+  endif()
+  if(UNIX)
+    target_link_libraries(test_local_baseline_sidecar PRIVATE m)
+  endif()
+  edr_apply_test_warnings(test_local_baseline_sidecar)
+  add_test(NAME local_baseline_sqlite_wal_sidecar COMMAND test_local_baseline_sidecar)
+endif()
