@@ -1,5 +1,6 @@
 #include "edr/behavior_record.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -131,6 +132,51 @@ int edr_behavior_has_process_actor(const EdrBehaviorRecord *r) {
       (r->type == EDR_EVENT_PROCESS_CREATE || r->type == EDR_EVENT_FILE_READ ||
        r->kernel_file_activity || r->type == EDR_EVENT_NET_CONNECT ||
        r->type == EDR_EVENT_NET_LISTEN);
+}
+
+int edr_path_is_os_system_dll(const char *path) {
+  if (!path || !path[0]) return 0;
+
+  /* Reject any ".." traversal component across the entire path before prefix checks. */
+  for (const char *q = path; *q;) {
+    const char *seg = q;
+    while (*q && *q != '\\' && *q != '/') ++q;
+    if ((size_t)(q - seg) == 2u && seg[0] == '.' && seg[1] == '.') {
+      return 0;
+    }
+    if (*q) ++q;
+  }
+
+  char norm[512];
+  size_t n = 0u;
+  while (path[n] && n + 1u < sizeof(norm)) {
+    unsigned char c = (unsigned char)path[n];
+    norm[n] = (c == '/') ? '\\' : (char)tolower(c);
+    ++n;
+  }
+  norm[n] = '\0';
+
+  const char *p = norm;
+  if (strncmp(p, "\\??\\", 4) == 0 || strncmp(p, "\\\\?\\", 4) == 0) {
+    p += 4;
+  }
+
+  const char *after_vol = NULL;
+  if (p[0] >= 'a' && p[0] <= 'z' && p[1] == ':' && p[2] == '\\') {
+    after_vol = p + 2;
+  } else if (strncmp(p, "\\device\\harddiskvolume", 22) == 0) {
+    const char *d = p + 22;
+    if (!isdigit((unsigned char)*d)) return 0;
+    while (isdigit((unsigned char)*d)) ++d;
+    if (*d != '\\') return 0;
+    after_vol = d;
+  } else {
+    return 0;
+  }
+
+  return strncmp(after_vol, "\\windows\\system32\\", 18) == 0 ||
+         strncmp(after_vol, "\\windows\\syswow64\\", 18) == 0 ||
+         strncmp(after_vol, "\\windows\\winsxs\\", 16) == 0;
 }
 
 void edr_behavior_format_time_ns(int64_t ns, char *out, size_t cap) {

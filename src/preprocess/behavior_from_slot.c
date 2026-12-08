@@ -1276,6 +1276,7 @@ typedef struct {
   char dns_qtype[16];
   char dns_rcode[16];
   char dns_answers[384];
+  char dns_first_ip[64];
   uint8_t dns_answers_truncated;
   uint8_t source_truncated;
   char regkey[1024];
@@ -1713,6 +1714,146 @@ static int ipv4_decimal_to_dotted_le(const char *val, char *out, size_t cap) {
   return w > 0 && (size_t)w < cap;
 }
 
+static int is_ipv4_literal_n(const char *s, size_t len) {
+  if (!s || len < 7u || len > 15u) return 0;
+  size_t i = 0u;
+  for (int oct = 0; oct < 4; ++oct) {
+    if (oct > 0) {
+      if (i >= len || s[i] != '.') return 0;
+      i++;
+    }
+    if (i >= len || !isdigit((unsigned char)s[i])) return 0;
+    unsigned int val = 0u;
+    size_t digits = 0u;
+    while (i < len && isdigit((unsigned char)s[i])) {
+      if (digits > 0u && val == 0u) return 0;
+      val = val * 10u + (unsigned int)(s[i] - '0');
+      if (val > 255u) return 0;
+      digits++;
+      i++;
+    }
+    if (digits == 0u || digits > 3u) return 0;
+  }
+  return i == len;
+}
+
+static int is_ipv6_literal_n(const char *s, size_t len) {
+  if (!s || len < 2u || len > 45u) return 0;
+  const char *p = s;
+  const char *end = s + len;
+  if (*p == '[') {
+    p++;
+    if (p >= end || end[-1] != ']') return 0;
+    end--;
+  }
+  if (p >= end || !strchr(p, ':')) return 0;
+  for (const char *z = p; z < end; ++z) {
+    if (*z == '%') {
+      if (z == p || z + 1 >= end) return 0;
+      end = z;
+      break;
+    }
+  }
+  int groups = 0;
+  int seen_double = 0;
+  const char *base = p;
+  while (p < end) {
+    if (*p == ':') {
+      if (p + 1 < end && p[1] == ':') {
+        if (seen_double) return 0;
+        seen_double = 1;
+        p += 2;
+        if (p == end) break;
+        continue;
+      }
+      if (p == base || groups == 0) return 0;
+      p++;
+      if (p >= end || *p == ':') return 0;
+    }
+    const char *seg = p;
+    size_t hex_len = 0u;
+    int has_dot = 0;
+    while (p < end && *p != ':') {
+      if (*p == '.') {
+        has_dot = 1;
+        break;
+      }
+      if (!isxdigit((unsigned char)*p)) return 0;
+      hex_len++;
+      if (hex_len > 4u) return 0;
+      p++;
+    }
+    if (has_dot) {
+      if (!is_ipv4_literal_n(seg, (size_t)(end - seg))) return 0;
+      groups += 2;
+      break;
+    }
+    if (hex_len == 0u) return 0;
+    groups++;
+    if (groups > 8) return 0;
+  }
+  return seen_double ? (groups < 8) : (groups == 8);
+}
+
+int edr_dns_parse_query_results(const char *raw, char *answers_out,
+                                size_t answers_cap, char *first_ip_out,
+                                size_t first_ip_cap, uint8_t *truncated_out) {
+  if (answers_out && answers_cap > 0u) answers_out[0] = '\0';
+  if (first_ip_out && first_ip_cap > 0u) first_ip_out[0] = '\0';
+  if (truncated_out) *truncated_out = 0u;
+  if (!raw || !raw[0]) return 0;
+
+  size_t out_n = 0u, count = 0u;
+  const char *p = raw;
+  while (*p && count < 16u && (!answers_out || out_n + 2u < answers_cap)) {
+    while (*p == ';' || *p == ',' || *p == ' ' || *p == '\t') ++p;
+    if (!*p) break;
+    if ((p[0] == 't' || p[0] == 'T') &&
+        (p[1] == 'y' || p[1] == 'Y') &&
+        (p[2] == 'p' || p[2] == 'P') &&
+        (p[3] == 'e' || p[3] == 'E') && p[4] == ':') {
+      p += 5;
+      while (*p == ' ' || *p == '\t') ++p;
+      while (*p >= '0' && *p <= '9') ++p;
+      while (*p == ' ' || *p == '\t') ++p;
+    }
+    const char *start = p;
+    while (*p && *p != ';' && *p != ',' && *p != ' ' && *p != '\t') ++p;
+    size_t tok_len = (size_t)(p - start);
+    if (tok_len > 0u && tok_len < 64u) {
+      if (first_ip_out && first_ip_cap > 0u && !first_ip_out[0] &&
+          (is_ipv4_literal_n(start, tok_len) || is_ipv6_literal_n(start, tok_len))) {
+        const char *ip_s = start;
+        size_t ip_len = tok_len;
+        if (ip_len >= 2u && ip_s[0] == '[' && ip_s[ip_len - 1u] == ']') {
+          ip_s++;
+          ip_len -= 2u;
+        }
+        if (ip_len < first_ip_cap) {
+          memcpy(first_ip_out, ip_s, ip_len);
+          first_ip_out[ip_len] = '\0';
+        }
+      }
+      if (answers_out && answers_cap > 0u) {
+        if (count > 0u) answers_out[out_n++] = ',';
+        if (out_n + tok_len < answers_cap) {
+          memcpy(answers_out + out_n, start, tok_len);
+          out_n += tok_len;
+          answers_out[out_n] = '\0';
+          count++;
+        } else {
+          if (truncated_out) *truncated_out = 1u;
+          break;
+        }
+      } else {
+        count++;
+      }
+    }
+  }
+  if (*p && truncated_out) *truncated_out = 1u;
+  return (int)count;
+}
+
 static void normalize_ip_field_copy(char *out, size_t cap, const char *val) {
   if (!out || cap == 0u) {
     return;
@@ -1836,35 +1977,9 @@ static void apply_kv(Etw1Fields *f, const char *key, const char *val) {
   } else if (strcmp(key, "dns_rcode") == 0) {
     (void)copy_text_exact(f->dns_rcode, sizeof(f->dns_rcode), val);
   } else if (strcmp(key, "dns_answers") == 0 || strcmp(key, "dns_answers_raw") == 0) {
-    /* Extract up to 16 IP/host tokens from semicolon/comma separated DNS results. */
-    size_t out_n = 0u, count = 0u;
-    const char *p = val;
-    while (*p && count < 16u && out_n + 2u < sizeof(f->dns_answers)) {
-      while (*p == ';' || *p == ',' || *p == ' ') ++p;
-      if (!*p) break;
-      if (strncmp(p, "type:", 5) == 0) {
-        p += 5;
-        while (*p == ' ') ++p;
-        while (*p >= '0' && *p <= '9') ++p;
-        while (*p == ' ') ++p;
-      }
-      const char *start = p;
-      while (*p && *p != ';' && *p != ',' && *p != ' ') ++p;
-      size_t tok_len = (size_t)(p - start);
-      if (tok_len > 0u && tok_len < 64u) {
-        if (count > 0u) f->dns_answers[out_n++] = ',';
-        if (out_n + tok_len < sizeof(f->dns_answers)) {
-          memcpy(f->dns_answers + out_n, start, tok_len);
-          out_n += tok_len;
-          f->dns_answers[out_n] = '\0';
-          count++;
-        } else {
-          f->dns_answers_truncated = 1u;
-          break;
-        }
-      }
-    }
-    if (*p) f->dns_answers_truncated = 1u;
+    (void)edr_dns_parse_query_results(val, f->dns_answers, sizeof(f->dns_answers),
+                                      f->dns_first_ip, sizeof(f->dns_first_ip),
+                                      &f->dns_answers_truncated);
   } else if (strcmp(key, "source_truncated") == 0 && strcmp(val, "1") == 0) {
     f->source_truncated = 1u;
   } else if (strcmp(key, "creator_logon_id") == 0) {
@@ -2045,7 +2160,9 @@ static void apply_kv(Etw1Fields *f, const char *key, const char *val) {
              strcmp(key, "linux_writer_tid") == 0 || strcmp(key, "linux_task_start_ns") == 0 ||
              strcmp(key, "linux_event_boot_ns") == 0) {
     append_sensor_kv(f, key, val);
-  } else if (strcmp(key, "sensor") == 0 || strcmp(key, "source") == 0 || strcmp(key, "provider") == 0 || strcmp(key, "scriptblock_id") == 0 ||
+  } else if (strcmp(key, "sensor") == 0 || strcmp(key, "source") == 0 || strcmp(key, "provider") == 0 ||
+             strcmp(key, "scriptblock_id") == 0 || strcmp(key, "script_block_id") == 0 ||
+             strcmp(key, "original_length") == 0 ||
              strcmp(key, "amsi_result") == 0 || strcmp(key, "script_hash") == 0 ||
              strcmp(key, "module") == 0 ||
              strcmp(key, "ja3") == 0 || strcmp(key, "ja3_hash") == 0 ||
@@ -2579,6 +2696,8 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
     }
     if (ef.dst[0]) {
       snprintf(r->net_dst, sizeof(r->net_dst), "%s", ef.dst);
+    } else if (ef.dns_first_ip[0] && r->type == EDR_EVENT_NET_DNS_QUERY) {
+      snprintf(r->net_dst, sizeof(r->net_dst), "%s", ef.dns_first_ip);
     }
     if (ef.has_dport) {
       r->net_dport = (uint32_t)ef.dport;

@@ -17,6 +17,8 @@
 #include "../src/preprocess/process_cached_generation.h"
 #include "../src/preprocess/parent_context_snapshot.h"
 #include "../src/collector/process_command_preview.h"
+#include "../src/collector/ps4104_reassembler.h"
+#include "edr/windows_file_identity.h"
 #include "cJSON.h"
 
 #include <assert.h>
@@ -13922,6 +13924,447 @@ static void test_phase1_ds2_ds3_ds4_cache_and_history(void) {
 #endif
 }
 
+static unsigned s_test_ds8_resolver_calls;
+static uint64_t s_test_ds8_next_key;
+
+static int test_ds8_fake_file_key_resolver(const char *path,
+                                           uint64_t *out_file_key) {
+  (void)path;
+  s_test_ds8_resolver_calls++;
+  *out_file_key = s_test_ds8_next_key;
+  return 1;
+}
+
+static void test_phase2_ds5_dns_query_results_enrichment(void) {
+  char answers[384], first_ip[64];
+  uint8_t trunc = 0u;
+  int n = edr_dns_parse_query_results(
+      "type: 5 alias.cdn.example;type: 1 93.184.216.34;type: 28 2606:2800:220:1::1;",
+      answers, sizeof(answers), first_ip, sizeof(first_ip), &trunc);
+  assert(n == 3);
+  assert(trunc == 0u);
+  assert(strcmp(answers, "alias.cdn.example,93.184.216.34,2606:2800:220:1::1") == 0);
+  assert(strcmp(first_ip, "93.184.216.34") == 0);
+
+  n = edr_dns_parse_query_results(
+      "type: 28 [2001:db8::1];", answers, sizeof(answers), first_ip,
+      sizeof(first_ip), &trunc);
+  assert(n == 1 && strcmp(first_ip, "2001:db8::1") == 0);
+
+  EdrEventSlot slot;
+  EdrBehaviorRecord rec;
+  memset(&slot, 0, sizeof(slot));
+  slot.type = EDR_EVENT_NET_DNS_QUERY;
+  slot.timestamp_ns = UINT64_C(1700000000000000000);
+  snprintf((char *)slot.data, sizeof(slot.data),
+           "ETW1\nprov=dns\neid=3008\nop=0\npid=100\nqname=malware.example\n"
+           "qtype=1\ndns_rcode=0\ndns_answers_raw=type: 5 cdn.example;type: 1 93.184.216.34;\n");
+  slot.size = (uint32_t)strlen((const char *)slot.data) + 1u;
+  edr_behavior_from_slot(&slot, &rec);
+  assert(strcmp(rec.dns_query, "malware.example") == 0);
+  assert(strcmp(rec.net_dst, "93.184.216.34") == 0);
+  assert(strstr(rec.operation_evidence, "dns_answers=cdn.example,93.184.216.34") != NULL);
+
+  rec.evidence_projection_version = EDR_EVIDENCE_PROJECTION_VERSION;
+  rec.required_evidence_fields = EDR_EVIDENCE_NETWORK;
+  uint8_t wire[32768];
+  size_t wire_len = edr_behavior_record_encode_protobuf_facts(
+      &rec, NULL, NULL, NULL, wire, sizeof(wire));
+  assert(wire_len > 0u);
+  static edr_v1_BehaviorEvent decoded = edr_v1_BehaviorEvent_init_zero;
+  pb_istream_t stream = pb_istream_from_buffer(wire, wire_len);
+  assert(pb_decode(&stream, edr_v1_BehaviorEvent_fields, &decoded));
+  assert(decoded.which_detail == edr_v1_BehaviorEvent_dns_tag);
+  assert(strcmp(decoded.detail.dns.query_name, "malware.example") == 0);
+
+  /* Explicit dst still takes precedence over dns_answers_raw. */
+  memset(&slot, 0, sizeof(slot));
+  slot.type = EDR_EVENT_NET_DNS_QUERY;
+  slot.timestamp_ns = UINT64_C(1700000000000000000);
+  snprintf((char *)slot.data, sizeof(slot.data),
+           "ETW1\nprov=dns\neid=3008\nop=0\npid=100\nqname=explicit.example\n"
+           "dst=198.51.100.7\ndns_answers_raw=type: 1 93.184.216.34;\n");
+  slot.size = (uint32_t)strlen((const char *)slot.data) + 1u;
+  edr_behavior_from_slot(&slot, &rec);
+  assert(strcmp(rec.net_dst, "198.51.100.7") == 0);
+}
+
+static void test_phase2_ds6_ps4104_reassembly_and_history(void) {
+#if defined(EDR_HAVE_SQLITE)
+  EdrPs4104Reassembler reasm;
+  edr_ps4104_reassembler_init(&reasm);
+  EdrEventSlot slot;
+  EdrBehaviorRecord rec;
+
+  /* 1. Single-fragment fast path: zero multi-frag slot allocation. */
+  const char *xml_single =
+      "<Event><System><EventID>4104</EventID>"
+      "<Execution ProcessID='4104' ThreadID='1'/></System>"
+      "<EventData><Data Name='MessageNumber'>1</Data>"
+      "<Data Name='MessageTotal'>1</Data>"
+      "<Data Name='ScriptBlockText'>Get-Process &amp; Write-Host ok</Data>"
+      "<Data Name='ScriptBlockId'>{11111111-1111-1111-1111-111111111111}</Data>"
+      "<Data Name='Path'>C:\\Scripts\\check.ps1</Data></EventData></Event>";
+  assert(edr_ps4104_process_xml(&reasm, xml_single, 1000000ULL, 1000ULL, &slot) == 1);
+  assert(reasm.slots == NULL);
+  assert(slot.type == EDR_EVENT_SCRIPT_POWERSHELL);
+  edr_behavior_from_slot(&slot, &rec);
+  assert(rec.pid == 4104u);
+  assert(strcmp(rec.file_path, "C:\\Scripts\\check.ps1") == 0);
+  assert(strstr(rec.script_snippet, "Get-Process & Write-Host ok") != NULL);
+  assert(strstr(rec.script_snippet, "source=eventlog_ps_4104") != NULL);
+  assert(strstr(rec.script_snippet, "scriptblock_id={11111111-1111-1111-1111-111111111111}") != NULL);
+  assert(strstr(rec.script_snippet, "original_length=27") != NULL);
+  assert(strstr(rec.script_snippet, "sha256=") == NULL);
+
+  /* 2. Single-fragment >4096 bytes triggers bounded preview + exact sha256 + original_length. */
+  char big_script[5201];
+  memset(big_script, 'A', 5200);
+  big_script[5200] = '\0';
+  char expected_sha[65];
+  edr_sha256_hex((const uint8_t *)big_script, 5200u, expected_sha);
+  char *big_xml = (char *)malloc(6000u);
+  assert(big_xml != NULL);
+  snprintf(big_xml, 6000u,
+           "<Event><System><EventID>4104</EventID><Execution ProcessID='4105'/></System>"
+           "<EventData><Data Name='MessageNumber'>1</Data><Data Name='MessageTotal'>1</Data>"
+           "<Data Name='ScriptBlockText'>%s</Data>"
+           "<Data Name='ScriptBlockId'>{22222222-2222-2222-2222-222222222222}</Data></EventData></Event>",
+           big_script);
+  assert(edr_ps4104_process_xml(&reasm, big_xml, 2000000ULL, 2000ULL, &slot) == 1);
+  free(big_xml);
+  assert(reasm.slots == NULL);
+  edr_behavior_from_slot(&slot, &rec);
+  assert(strstr(rec.script_snippet, "original_length=5200") != NULL);
+  assert(strstr(rec.script_snippet, expected_sha) != NULL);
+
+  /* 3. Multi-fragment out-of-order (3, dup-3, 1, 2) -> assembled in exact order. */
+  const char *xml_f3 =
+      "<Event><System><EventID>4104</EventID><Execution ProcessID='4106'/></System>"
+      "<EventData><Data Name='MessageNumber'>3</Data><Data Name='MessageTotal'>3</Data>"
+      "<Data Name='ScriptBlockText'>_PART3</Data>"
+      "<Data Name='ScriptBlockId'>{33333333-3333-3333-3333-333333333333}</Data></EventData></Event>";
+  const char *xml_f1 =
+      "<Event><System><EventID>4104</EventID><Execution ProcessID='4106'/></System>"
+      "<EventData><Data Name='MessageNumber'>1</Data><Data Name='MessageTotal'>3</Data>"
+      "<Data Name='ScriptBlockText'>PART1_</Data>"
+      "<Data Name='ScriptBlockId'>{33333333-3333-3333-3333-333333333333}</Data></EventData></Event>";
+  const char *xml_f2 =
+      "<Event><System><EventID>4104</EventID><Execution ProcessID='4106'/></System>"
+      "<EventData><Data Name='MessageNumber'>2</Data><Data Name='MessageTotal'>3</Data>"
+      "<Data Name='ScriptBlockText'>Invoke-Expression</Data>"
+      "<Data Name='ScriptBlockId'>{33333333-3333-3333-3333-333333333333}</Data></EventData></Event>";
+  assert(edr_ps4104_process_xml(&reasm, xml_f3, 3000000ULL, 3000ULL, &slot) == 0);
+  assert(reasm.slots != NULL);
+  assert(edr_ps4104_process_xml(&reasm, xml_f3, 3000000ULL, 3100ULL, &slot) == 0);
+  assert(edr_ps4104_process_xml(&reasm, xml_f1, 3000000ULL, 3200ULL, &slot) == 0);
+  assert(edr_ps4104_process_xml(&reasm, xml_f2, 3000000ULL, 3300ULL, &slot) == 1);
+  edr_behavior_from_slot(&slot, &rec);
+  assert(strstr(rec.script_snippet, "PART1_Invoke-Expression_PART3") != NULL);
+  assert(strstr(rec.script_snippet, "original_length=29") != NULL);
+
+  /* 4. 64 KiB cap across multi-fragment ingest. */
+  char *frag40k = (char *)malloc(40001u);
+  assert(frag40k != NULL);
+  memset(frag40k, 'B', 40000u);
+  frag40k[40000] = '\0';
+  EdrPs4104Assembled out;
+  assert(edr_ps4104_reassembler_ingest(&reasm, "{cap-64k}", 1u, 2u, frag40k, 40000u,
+                                       40000u, 5000ULL, &out) == 0);
+  assert(edr_ps4104_reassembler_ingest(&reasm, "{cap-64k}", 2u, 2u, frag40k, 40000u,
+                                       40000u, 6000ULL, &out) == 1);
+  assert(out.capped_64k == 1u);
+  assert(out.retained_len == EDR_PS4104_MAX_BYTES);
+  assert(out.original_len == 80000u);
+  edr_ps4104_assembled_free(&out);
+  free(frag40k);
+
+  /* 5. Bounded 16 concurrent slots & 60s idle TTL eviction. */
+  for (unsigned i = 0u; i < 17u; ++i) {
+    char id[48];
+    snprintf(id, sizeof(id), "{ttl-cap-%u}", i);
+    assert(edr_ps4104_reassembler_ingest(&reasm, id, 1u, 2u, "x", 1u, 1u,
+                                         10000ULL + (uint64_t)i, &out) == 0);
+  }
+  assert(reasm.capacity_evictions == 1u);
+  assert(edr_ps4104_reassembler_ingest(&reasm, "{ttl-fresh}", 1u, 2u, "y", 1u, 1u,
+                                       10020ULL + EDR_PS4104_TTL_NS, &out) == 0);
+  assert(reasm.ttl_evictions == 16u);
+  edr_ps4104_reassembler_shutdown(&reasm);
+
+  /* 6. Ordinary history persistence + host-scoped query for assembled PS 4104. */
+  char db[512], oh_db[540], oh_wal[548], oh_shm[548];
+  struct timespec now_ts;
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  snprintf(oh_db, sizeof(oh_db), "%s.ordinary-history", db);
+  snprintf(oh_wal, sizeof(oh_wal), "%s-wal", oh_db);
+  snprintf(oh_shm, sizeof(oh_shm), "%s-shm", oh_db);
+  remove(oh_db); remove(oh_wal); remove(oh_shm);
+  assert(timespec_get(&now_ts, TIME_UTC) == TIME_UTC);
+  int64_t base = (int64_t)now_ts.tv_sec * 1000000000LL;
+  test_setenv("EDR_ORDINARY_HISTORY", "1");
+  edr_pt_cache_init();
+  assert(edr_local_evidence_cache_open(db, 64u, 24u) == 0);
+
+  strcpy(rec.tenant_id, "t-ds6");
+  strcpy(rec.endpoint_id, "ep-ds6");
+  strcpy(rec.event_id, "ds6-ps4104-evt-1");
+  rec.event_time_ns = base + 1000000LL;
+  rec.process_start_key = 0u;
+  rec.process_creation_filetime_100ns = 0u;
+  edr_local_evidence_cache_record_behavior(&rec);
+
+  char qjson[8192];
+  assert(edr_local_evidence_cache_query_ordinary_history_json(
+             "t-ds6", "ep-ds6", 0u, 0u, 0u, base, base + 5000000LL, 32u,
+             qjson, sizeof(qjson)) == 0);
+  assert(strstr(qjson, "ds6-ps4104-evt-1") != NULL);
+  assert(strstr(qjson, "Invoke-Expression") != NULL);
+
+  edr_local_evidence_cache_close();
+  edr_pt_cache_shutdown();
+  test_unsetenv("EDR_ORDINARY_HISTORY");
+  remove(oh_db); remove(oh_wal); remove(oh_shm);
+  cleanup_test_sqlite_path(db);
+#endif
+}
+
+static void test_phase2_ds7_selective_dll_load_history(void) {
+  assert(edr_path_is_os_system_dll("C:\\Windows\\System32\\kernel32.dll") == 1);
+  assert(edr_path_is_os_system_dll("c:/windows/syswow64/ntdll.dll") == 1);
+  assert(edr_path_is_os_system_dll("\\??\\C:\\Windows\\WinSxS\\amd64_foo\\bar.dll") == 1);
+  assert(edr_path_is_os_system_dll("\\Device\\HarddiskVolume3\\Windows\\System32\\user32.dll") == 1);
+  assert(edr_path_is_os_system_dll("C:\\Users\\Public\\Windows\\System32\\evil.dll") == 0);
+  assert(edr_path_is_os_system_dll("C:\\Windows\\System32\\..\\..\\Users\\Public\\evil.dll") == 0);
+  assert(edr_path_is_os_system_dll("\\\\attacker\\share\\Windows\\System32\\evil.dll") == 0);
+  assert(edr_path_is_os_system_dll("\\windows\\system32\\bare.dll") == 0);
+  assert(edr_path_is_os_system_dll("C:\\Windows\\System32Evil\\evil.dll") == 0);
+  assert(edr_path_is_os_system_dll("C:\\ProgramData\\evil.dll") == 0);
+
+#if defined(EDR_HAVE_SQLITE)
+  char db[512], oh_db[540], oh_wal[548], oh_shm[548];
+  struct timespec now_ts;
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  snprintf(oh_db, sizeof(oh_db), "%s.ordinary-history", db);
+  snprintf(oh_wal, sizeof(oh_wal), "%s-wal", oh_db);
+  snprintf(oh_shm, sizeof(oh_shm), "%s-shm", oh_db);
+  remove(oh_db); remove(oh_wal); remove(oh_shm);
+  assert(timespec_get(&now_ts, TIME_UTC) == TIME_UTC);
+  int64_t base = (int64_t)now_ts.tv_sec * 1000000000LL;
+  test_setenv("EDR_ORDINARY_HISTORY", "1");
+  test_setenv("EDR_EVIDENCE_CONTEXT_WINDOW_S", "60");
+  edr_pt_cache_init();
+  assert(edr_local_evidence_cache_open(db, 64u, 24u) == 0);
+  sqlite3 *conn = edr_local_evidence_cache_test_sqlite_connection();
+  assert(conn != NULL);
+
+  /* Gen A (no active window): System32 ordinary dropped, spoofed/traversal/ProgramData/p0/cert_revoked admitted. */
+  EdrBehaviorRecord dll;
+  init_record(&dll, EDR_EVENT_DLL_LOAD);
+  dll.pid = 77101u;
+  dll.priority = 1u;
+  set_record_generation(&dll, 77101u);
+  strcpy(dll.tenant_id, "t-ds7");
+  strcpy(dll.endpoint_id, "ep-ds7");
+  strcpy(dll.process_name, "app.exe");
+  strcpy(dll.exe_path, "C:\\App\\app.exe");
+
+  dll.event_time_ns = base + 1000000LL;
+  strcpy(dll.event_id, "ds7-sys32-drop");
+  strcpy(dll.file_path, "C:\\Windows\\System32\\ntdll.dll");
+  edr_local_evidence_cache_record_behavior(&dll);
+
+  dll.event_time_ns = base + 2000000LL;
+  strcpy(dll.event_id, "ds7-spoof-admit");
+  strcpy(dll.file_path, "C:\\Users\\Public\\Windows\\System32\\evil.dll");
+  edr_local_evidence_cache_record_behavior(&dll);
+
+  dll.event_time_ns = base + 3000000LL;
+  strcpy(dll.event_id, "ds7-trav-admit");
+  strcpy(dll.file_path, "C:\\Windows\\System32\\..\\..\\Temp\\evil2.dll");
+  edr_local_evidence_cache_record_behavior(&dll);
+
+  dll.event_time_ns = base + 4000000LL;
+  strcpy(dll.event_id, "ds7-progdata-admit");
+  strcpy(dll.file_path, "C:\\ProgramData\\evil3.dll");
+  edr_local_evidence_cache_record_behavior(&dll);
+
+  dll.event_time_ns = base + 5000000LL;
+  dll.priority = 0u;
+  strcpy(dll.event_id, "ds7-p0-sys32-admit");
+  strcpy(dll.file_path, "C:\\Windows\\System32\\amsi.dll");
+  edr_local_evidence_cache_record_behavior(&dll);
+
+  dll.event_time_ns = base + 6000000LL;
+  dll.priority = 1u;
+  dll.cert_revoked_ancestor = 1u;
+  strcpy(dll.event_id, "ds7-cert-sys32-admit");
+  strcpy(dll.file_path, "C:\\Windows\\System32\\dbghelp.dll");
+  edr_local_evidence_cache_record_behavior(&dll);
+
+  char qjson[8192];
+  assert(edr_local_evidence_cache_query_ordinary_history_json(
+             "t-ds7", "ep-ds7", 77101u, dll.process_start_key,
+             dll.process_creation_filetime_100ns, base, base + 10000000LL, 32u,
+             qjson, sizeof(qjson)) == 0);
+  assert(strstr(qjson, "ds7-sys32-drop") == NULL);
+  assert(strstr(qjson, "ds7-spoof-admit") != NULL);
+  assert(strstr(qjson, "ds7-trav-admit") != NULL);
+  assert(strstr(qjson, "ds7-progdata-admit") != NULL);
+  assert(strstr(qjson, "ds7-p0-sys32-admit") != NULL);
+  assert(strstr(qjson, "ds7-cert-sys32-admit") != NULL);
+
+  /* Gen B with active ContextWindowSlot admits OS DLL inside window and drops after window end. */
+  EdrBehaviorRecord trigger;
+  init_record(&trigger, EDR_EVENT_PROCESS_CREATE);
+  trigger.pid = 77102u;
+  trigger.priority = 0u;
+  set_record_generation(&trigger, 77102u);
+  trigger.event_time_ns = base + 10000000LL;
+  strcpy(trigger.tenant_id, "t-ds7");
+  strcpy(trigger.endpoint_id, "ep-ds7");
+  strcpy(trigger.event_id, "ds7-trigger-win");
+  strcpy(trigger.process_name, "suspicious.exe");
+  strcpy(trigger.exe_path, "C:\\Temp\\suspicious.exe");
+  strcpy(trigger.cmdline, "suspicious.exe -enc AAAA");
+  edr_local_evidence_cache_record_behavior(&trigger);
+
+  EdrBehaviorRecord dll_b;
+  init_record(&dll_b, EDR_EVENT_DLL_LOAD);
+  dll_b.pid = 77102u;
+  dll_b.priority = 1u;
+  set_record_generation(&dll_b, 77102u);
+  strcpy(dll_b.tenant_id, "t-ds7");
+  strcpy(dll_b.endpoint_id, "ep-ds7");
+  strcpy(dll_b.exe_path, "C:\\Windows\\System32\\wininet.dll");
+
+  dll_b.event_time_ns = base + 20000000LL;
+  strcpy(dll_b.event_id, "ds7-active-win-admit");
+  edr_local_evidence_cache_record_behavior(&dll_b);
+
+  dll_b.event_time_ns = base + 80000000000LL; /* > 60s window */
+  strcpy(dll_b.event_id, "ds7-expired-win-drop");
+  strcpy(dll_b.exe_path, "C:\\Windows\\System32\\stale.dll");
+  edr_local_evidence_cache_record_behavior(&dll_b);
+
+  assert(edr_local_evidence_cache_query_ordinary_history_json(
+             "t-ds7", "ep-ds7", 77102u, dll_b.process_start_key,
+             dll_b.process_creation_filetime_100ns, base, base + 90000000000LL, 32u,
+             qjson, sizeof(qjson)) == 0);
+  assert(strstr(qjson, "ds7-active-win-admit") != NULL);
+  assert(strstr(qjson, "ds7-expired-win-drop") == NULL);
+
+  edr_local_evidence_cache_close();
+  edr_pt_cache_shutdown();
+  test_unsetenv("EDR_ORDINARY_HISTORY");
+  test_unsetenv("EDR_EVIDENCE_CONTEXT_WINDOW_S");
+  remove(oh_db); remove(oh_wal); remove(oh_shm);
+  cleanup_test_sqlite_path(db);
+#endif
+}
+
+static void test_phase2_ds8_prelock_file_id_binding(void) {
+  uint8_t zero16[16] = {0};
+  uint8_t id16[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+  assert(edr_windows_file_key_fold(0u, zero16) == 1u);
+  uint64_t expected_key = edr_windows_file_key_fold(0x11223344ULL, id16);
+  assert(expected_key != 0u && expected_key != 1u);
+
+#if defined(EDR_HAVE_SQLITE)
+  char db[512], oh_db[540], oh_wal[548], oh_shm[548];
+  struct timespec now_ts;
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  snprintf(oh_db, sizeof(oh_db), "%s.ordinary-history", db);
+  snprintf(oh_wal, sizeof(oh_wal), "%s-wal", oh_db);
+  snprintf(oh_shm, sizeof(oh_shm), "%s-shm", oh_db);
+  remove(oh_db); remove(oh_wal); remove(oh_shm);
+  assert(timespec_get(&now_ts, TIME_UTC) == TIME_UTC);
+  int64_t base = (int64_t)now_ts.tv_sec * 1000000000LL;
+  test_setenv("EDR_ORDINARY_HISTORY", "1");
+  edr_pt_cache_init();
+  assert(edr_local_evidence_cache_open(db, 64u, 24u) == 0);
+
+  s_test_ds8_resolver_calls = 0u;
+  s_test_ds8_next_key = expected_key;
+  edr_local_evidence_cache_test_set_file_key_resolver(
+      test_ds8_fake_file_key_resolver);
+
+  EdrBehaviorRecord f;
+  init_record(&f, EDR_EVENT_FILE_CREATE);
+  f.pid = 78101u;
+  f.priority = 1u;
+  set_record_generation(&f, 78101u);
+  strcpy(f.tenant_id, "t-ds8");
+  strcpy(f.endpoint_id, "ep-ds8");
+
+  /* 1. UNC / non-script .txt / POSIX path / already-bound file_key must NOT invoke resolver. */
+  f.event_time_ns = base + 1000000LL;
+  strcpy(f.event_id, "ds8-unc-skip");
+  strcpy(f.file_path, "\\\\fileserver\\share\\drop.exe");
+  edr_local_evidence_cache_record_behavior(&f);
+  assert(s_test_ds8_resolver_calls == 0u);
+
+  f.event_time_ns = base + 2000000LL;
+  strcpy(f.event_id, "ds8-txt-skip");
+  strcpy(f.file_path, "C:\\Users\\alice\\notes.txt");
+  edr_local_evidence_cache_record_behavior(&f);
+  assert(s_test_ds8_resolver_calls == 0u);
+
+  f.event_time_ns = base + 3000000LL;
+  strcpy(f.event_id, "ds8-posix-skip");
+  strcpy(f.file_path, "/tmp/evil.exe");
+  edr_local_evidence_cache_record_behavior(&f);
+  assert(s_test_ds8_resolver_calls == 0u);
+
+  f.event_time_ns = base + 4000000LL;
+  f.file_key = 0x1234ULL;
+  strcpy(f.event_id, "ds8-preset-skip");
+  strcpy(f.file_path, "C:\\Temp\\has_key.exe");
+  edr_local_evidence_cache_record_behavior(&f);
+  assert(s_test_ds8_resolver_calls == 0u);
+
+  /* 2. Local .exe FILE_CREATE + local FILE_RENAME trigger pre-lock binding and persist to ordinary_events. */
+  f.file_key = 0u;
+  f.event_time_ns = base + 5000000LL;
+  strcpy(f.event_id, "ds8-create-exe");
+  strcpy(f.file_path, "C:\\Users\\alice\\payload.EXE");
+  edr_local_evidence_cache_record_behavior(&f);
+  assert(s_test_ds8_resolver_calls == 1u);
+
+  s_test_ds8_next_key = expected_key ^ 0xffULL;
+  f.type = EDR_EVENT_FILE_RENAME;
+  f.event_time_ns = base + 6000000LL;
+  strcpy(f.event_id, "ds8-rename-dat");
+  strcpy(f.file_old_path, "C:\\Users\\alice\\temp.dat");
+  strcpy(f.file_path, "C:\\Users\\alice\\staged.dat");
+  edr_local_evidence_cache_record_behavior(&f);
+  assert(s_test_ds8_resolver_calls == 2u);
+
+  edr_local_evidence_cache_test_set_file_key_resolver(NULL);
+  edr_local_evidence_cache_close();
+
+  sqlite3 *oh_conn = NULL;
+  assert(sqlite3_open(oh_db, &oh_conn) == SQLITE_OK && oh_conn != NULL);
+  char sql[256];
+  snprintf(sql, sizeof(sql),
+           "SELECT COUNT(*) FROM ordinary_events WHERE source_event_id='ds8-create-exe' "
+           "AND file_key='%llu'",
+           (unsigned long long)expected_key);
+  assert(compact_scalar(oh_conn, sql) == 1);
+  snprintf(sql, sizeof(sql),
+           "SELECT COUNT(*) FROM ordinary_events WHERE source_event_id='ds8-rename-dat' "
+           "AND file_key='%llu'",
+           (unsigned long long)(expected_key ^ 0xffULL));
+  assert(compact_scalar(oh_conn, sql) == 1);
+  sqlite3_close(oh_conn);
+
+  edr_pt_cache_shutdown();
+  test_unsetenv("EDR_ORDINARY_HISTORY");
+  remove(oh_db); remove(oh_wal); remove(oh_shm);
+  cleanup_test_sqlite_path(db);
+#endif
+}
+
 static void sliced_live_owner_hash(sqlite3 *db, char hash[65]) {
   sqlite3_stmt *st = NULL;
   assert(sqlite3_prepare_v2(db,
@@ -18027,6 +18470,10 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("retention", test_opt_b3_post_context_per_window_cap());
   RUN_CACHE_CASE("context", test_opt_e3_alert_owner_window_protection());
   RUN_CACHE_CASE("context", test_phase1_ds2_ds3_ds4_cache_and_history());
+  RUN_CACHE_CASE("context", test_phase2_ds5_dns_query_results_enrichment());
+  RUN_CACHE_CASE("context", test_phase2_ds6_ps4104_reassembly_and_history());
+  RUN_CACHE_CASE("context", test_phase2_ds7_selective_dll_load_history());
+  RUN_CACHE_CASE("context", test_phase2_ds8_prelock_file_id_binding());
   RUN_CACHE_CASE("context", test_candidate_live_size_query_failure_is_storage());
   RUN_CACHE_CASE("retention", test_pressure_continuation_postwrite_refusal(0));
   RUN_CACHE_CASE("retention", test_pressure_continuation_postwrite_refusal(1));

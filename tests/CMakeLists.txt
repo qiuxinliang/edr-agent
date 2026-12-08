@@ -1894,6 +1894,7 @@ if(SQLite3_FOUND)
     ${EDR_P0_RULE_IR_IMPLEMENTATION_SOURCE}
     ${CMAKE_SOURCE_DIR}/src/preprocess/windows_event_policy.c
     ${CMAKE_SOURCE_DIR}/src/preprocess/p0_source_only_contract.c
+    ${CMAKE_SOURCE_DIR}/src/preprocess/windows_file_identity.c
     ${CMAKE_SOURCE_DIR}/src/detection/policy_v2.c
     ${CMAKE_SOURCE_DIR}/src/serialize/alert_governor.c
     ${CMAKE_SOURCE_DIR}/src/serialize/behavior_alert_emit.c
@@ -1909,7 +1910,6 @@ if(SQLite3_FOUND)
     target_sources(test_command_fact_transport PRIVATE
       ${CMAKE_SOURCE_DIR}/src/preprocess/p0_rule_direct_emit.c
       ${CMAKE_SOURCE_DIR}/src/preprocess/adaptive_collection.c
-      ${CMAKE_SOURCE_DIR}/src/preprocess/windows_file_identity.c
       ${CMAKE_SOURCE_DIR}/src/detection/policy_enforcement.c
       ${CMAKE_SOURCE_DIR}/src/preprocess/encrypt_p0_rules.c
       ${CMAKE_SOURCE_DIR}/src/preprocess/preprocess_env.c)

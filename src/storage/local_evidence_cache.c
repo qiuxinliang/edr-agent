@@ -22,6 +22,7 @@
 #include "edr/egress_batch_policy.h"
 #include "edr/time_util.h"
 #include "edr/windows_event_policy.h"
+#include "edr/windows_file_identity.h"
 #include "../preprocess/baseline_context.h"
 
 #include "cJSON.h"
@@ -41,7 +42,6 @@
 #include <windows.h>
 #ifdef EDR_ENABLE_REGISTRY_CONTENT_PILOT
 #include <wincrypt.h>
-#include "edr/windows_file_identity.h"
 #endif
 #else
 #include <pthread.h>
@@ -8803,7 +8803,8 @@ static int s_coverage_table_ready;
 static char s_coverage_boot_id[64];
 static void ordinary_history_close_locked(void);
 static void ordinary_history_commit_tx_locked(void);
-static void ordinary_history_record_locked(const EdrBehaviorRecord *r, int64_t ts);
+static void ordinary_history_record_locked(const EdrBehaviorRecord *r, int64_t ts,
+                                           uint64_t resolved_file_key);
 static void evidence_crypto_anchor_close_locked(void);
 static void evidence_anchor_ensure_loaded_locked(sqlite3 *db);
 static void evidence_anchor_advance_locked(sqlite3 *db, uint64_t epoch, const char *event_id);
@@ -11080,6 +11081,63 @@ static void record_post_context_for_windows_locked(
 }
 #endif
 
+#ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
+static int (*s_test_file_key_resolver)(const char *path, uint64_t *out_file_key);
+
+void edr_local_evidence_cache_test_set_file_key_resolver(
+    int (*resolver)(const char *path, uint64_t *out_file_key)) {
+  s_test_file_key_resolver = resolver;
+}
+#endif
+
+static int evidence_file_has_executable_or_script_ext(const char *path) {
+  if (!path || !path[0]) return 0;
+  const char *base = path;
+  for (const char *p = path; *p; ++p) {
+    if (*p == '\\' || *p == '/') base = p + 1;
+  }
+  const char *dot = strrchr(base, '.');
+  if (!dot || dot[1] == '\0') return 0;
+  static const char *const kExts[] = {
+    "exe", "dll", "sys", "ps1", "bat", "cmd",
+    "vbs", "js", "hta", "msi", "scr", "com"
+  };
+  const char *ext = dot + 1;
+  for (size_t i = 0u; i < sizeof(kExts) / sizeof(kExts[0]); ++i) {
+    const char *a = ext;
+    const char *b = kExts[i];
+    while (*a && *b && tolower((unsigned char)*a) == *b) {
+      ++a;
+      ++b;
+    }
+    if (*a == '\0' && *b == '\0') return 1;
+  }
+  return 0;
+}
+
+static int evidence_is_local_windows_drive_path(const char *path) {
+  if (!path || !path[0]) return 0;
+  if (path[0] == '\\' || path[0] == '/') return 0;
+  return isalpha((unsigned char)path[0]) && path[1] == ':' &&
+         (path[2] == '\\' || path[2] == '/');
+}
+
+/* Pre-lock DS-8 check: runs BEFORE evidence_cache_lock(). Calls only leaf
+ * s_self_storage_dir_lock via evidence_is_agent_self_storage_write(). */
+static int evidence_should_bind_file_id_prelock(const EdrBehaviorRecord *r) {
+  if (!r || r->file_key != 0u || !r->file_path[0]) return 0;
+  const char *oh = getenv("EDR_ORDINARY_HISTORY");
+  if (!oh || strcmp(oh, "1") != 0) return 0;
+  if (r->type != EDR_EVENT_FILE_RENAME &&
+      !(r->type == EDR_EVENT_FILE_CREATE &&
+        evidence_file_has_executable_or_script_ext(r->file_path))) {
+    return 0;
+  }
+  if (!evidence_is_local_windows_drive_path(r->file_path)) return 0;
+  if (evidence_is_agent_self_storage_write(r)) return 0;
+  return 1;
+}
+
 void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
   if (!r) {
     return;
@@ -11090,11 +11148,24 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
   const EvidenceProcessGeneration registry_actor = registry_content_eligible(r) ?
       registry_content_prepare_actor(r) : (EvidenceProcessGeneration){0};
 #endif
+  uint64_t resolved_file_key = 0u;
+#if defined(EDR_HAVE_SQLITE)
+  if (evidence_should_bind_file_id_prelock(r)) {
+#ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
+    if (s_test_file_key_resolver) {
+      (void)s_test_file_key_resolver(r->file_path, &resolved_file_key);
+    } else
+#endif
+    {
+      (void)edr_windows_file_key_from_path(r->file_path, &resolved_file_key);
+    }
+  }
+#endif
   evidence_cache_lock();
   int64_t ts = record_time_ns(r);
   dns_resolution_observe_locked(r, ts);
 #if defined(EDR_HAVE_SQLITE)
-  ordinary_history_record_locked(r, ts);
+  ordinary_history_record_locked(r, ts, resolved_file_key);
 #endif
 #if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_REGISTRY_CONTENT_PILOT)
   if (generation_bound(&registry_actor)) registry_content_capture(r, &registry_actor);

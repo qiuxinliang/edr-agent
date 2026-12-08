@@ -1556,8 +1556,11 @@ int edr_sensor_interest_should_admit(const EdrSensorInterestEvent *event) {
     edr_si_inc64(&s_si_metrics.provider_hits);
     break;
   case EDR_EVENT_PROCESS_TERMINATE:
-  case EDR_EVENT_DLL_LOAD:
     matched = edr_si_env_bool("EDR_COLLECTOR_KEEP_LIFECYCLE", 0);
+    break;
+  case EDR_EVENT_DLL_LOAD:
+    matched = edr_si_env_bool("EDR_COLLECTOR_KEEP_LIFECYCLE", 0) ||
+              edr_si_env_bool("EDR_ORDINARY_HISTORY", 0);
     break;
   case EDR_EVENT_AUTH_LOGIN:
   case EDR_EVENT_AUTH_LOGOUT:

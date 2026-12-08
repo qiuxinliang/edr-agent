@@ -177,6 +177,9 @@ typedef struct {
     uint64_t log_cleared_received;
     uint64_t wmi_5861_received;
     uint64_t defender_received;
+    int ps_4104_sub_ready;
+    uint32_t ps_4104_sub_error;
+    uint64_t ps_4104_received;
     uint64_t agent_self_suppressed;
     uint64_t agent_self_direct_pid_suppressed;
     uint64_t agent_self_security_event_suppressed;

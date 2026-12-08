@@ -577,6 +577,9 @@ void edr_local_evidence_cache_test_alert_window_steps(
     void (*step)(int after_read, void *context), void *context);
 void edr_local_evidence_cache_test_hold_mutex_notify(uint32_t hold_ms,
     void (*locked)(void *), void *ctx);
+/* Test-only seam for pre-lock DS-8 Volume+FileId resolution on POSIX builds. */
+void edr_local_evidence_cache_test_set_file_key_resolver(
+    int (*resolver)(const char *path, uint64_t *out_file_key));
 #endif
 
 /** 追加 engine_health JSON 片段，形如 `"evidence_cache":{...}`。 */

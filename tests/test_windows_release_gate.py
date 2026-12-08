@@ -1468,8 +1468,10 @@ typedef struct { struct { DWORD BufferSize; } Wnode; } EVENT_TRACE_PROPERTIES;
 static volatile int s_started, s_stopping, s_consumer_open_ok, s_consumer_running;
 static uintptr_t s_session_handle;
 static HANDLE s_registry_watch_stop_event, s_security_sub, s_security_persistence_sub,
-  s_system_service_sub, s_task_sched_sub, s_consumer_thread,
+  s_system_service_sub, s_task_sched_sub, s_wmi_activity_sub, s_defender_sub,
+  s_ps_4104_sub, s_consumer_thread,
   s_registry_watch_thread, s_consumer_ready_event;
+static int s_ps4104_reassembler;
 static unsigned s_consumer_thread_id, s_registry_watch_thread_id;
 static void *s_bus, *s_collector_cfg;
 static const wchar_t *g_session_name = L"synthetic";
@@ -1492,6 +1494,7 @@ static int edr_a44_split_path_stop(void) { actions++; return a44_ok; }
 static void edr_network_trace_stop(void) { actions++; }
 static void edr_collector_file_key_cache_reset(void) { actions++; }
 static void edr_collector_file_read_metadata_gate_session_reset(void) { actions++; }
+static void edr_ps4104_reassembler_shutdown(void *r) { (void)r; }
 
 #undef InterlockedCompareExchange
 #define InterlockedCompareExchange fake_collector_InterlockedCompareExchange
@@ -1524,6 +1527,7 @@ static void reset_collector(void) {
   s_registry_watch_thread=(HANDLE)(uintptr_t)3; s_registry_watch_stop_event=(HANDLE)(uintptr_t)4;
   s_consumer_ready_event=(HANDLE)(uintptr_t)5; s_security_sub=(HANDLE)(uintptr_t)6;
   s_security_persistence_sub=NULL; s_system_service_sub=NULL; s_task_sched_sub=NULL;
+  s_wmi_activity_sub=NULL; s_defender_sub=NULL; s_ps_4104_sub=NULL;
   s_bus=(void *)(uintptr_t)7; s_collector_cfg=(void *)(uintptr_t)8;
   waits=close_count=actions=reports=0; fail_wait=0; a44_ok=1;
 }

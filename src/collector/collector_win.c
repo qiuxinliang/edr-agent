@@ -46,6 +46,7 @@
 
 #include "ave_etw_feed_win.h"
 #include "security_event_xml.h"
+#include "ps4104_reassembler.h"
 #include "security_event_time_win.h"
 #include "security_registry_slot.h"
 #include "process_command_preview.h"
@@ -111,6 +112,8 @@ static EVT_HANDLE s_system_service_sub;
 static EVT_HANDLE s_task_sched_sub;
 static EVT_HANDLE s_wmi_activity_sub;
 static EVT_HANDLE s_defender_sub;
+static EVT_HANDLE s_ps_4104_sub;
+static EdrPs4104Reassembler s_ps4104_reassembler;
 static volatile LONG s_started;
 /* A failed join leaves the previous ETW consumer/A4.4 ownership live.  Keep
  * this distinct from `s_started`: only a full join may clear the latter. */
@@ -2044,7 +2047,27 @@ static DWORD WINAPI edr_defender_callback(EVT_SUBSCRIBE_NOTIFY_ACTION action,
   return ERROR_SUCCESS;
 }
 
-static DWORD WINAPI edr_security_eventlog_callback(EVT_SUBSCRIBE_NOTIFY_ACTION action,
+static DWORD WINAPI edr_ps_4104_callback(EVT_SUBSCRIBE_NOTIFY_ACTION action,
+                                          PVOID user_context,
+                                          EVT_HANDLE event) {
+  (void)user_context;
+  if (action != EvtSubscribeActionDeliver || !s_bus || !event) return ERROR_SUCCESS;
+  DWORD time_err = ERROR_SUCCESS;
+  uint64_t ts = edr_security_event_time_ns(event, &time_err);
+  uint64_t now_ns = edr_monotonic_ns();
+  char *xml = NULL;
+  if (!edr_evt_render_xml_utf8(event, &xml)) return ERROR_SUCCESS;
+  if (edr_xml_event_id(xml) == 4104u) {
+    EdrEventSlot slot;
+    if (edr_ps4104_process_xml(&s_ps4104_reassembler, xml,
+                               ts ? ts : now_ns, now_ns, &slot) == 1) {
+      s_health.ps_4104_received++;
+      (void)edr_push_slot_after_policy(&slot, "ps_4104");
+    }
+  }
+  free(xml);
+  return ERROR_SUCCESS;
+}
                                                    PVOID user_context,
                                                    EVT_HANDLE event) {
   (void)user_context;
@@ -4423,6 +4446,15 @@ static int edr_collector_should_admit_slot(EdrEventSlot *slot,
       return 1;
     }
     int keep = edr_env_bool_default("EDR_COLLECTOR_KEEP_LIFECYCLE", 0);
+    if (!keep && slot->type == EDR_EVENT_DLL_LOAD &&
+        edr_env_bool_default("EDR_ORDINARY_HISTORY", 0)) {
+      const char *dll_path = br.file_path[0] ? br.file_path : br.exe_path;
+      if (br.priority == 0u || br.cert_revoked_ancestor != 0u ||
+          (dll_path[0] && !edr_path_is_os_system_dll(dll_path))) {
+        slot->priority = br.priority ? br.priority : 1u;
+        return 1;
+      }
+    }
     if (!keep) {
       s_health.lifecycle_dropped++;
     }
@@ -5357,6 +5389,17 @@ static void edr_start_persistence_eventlog_subscriptions(void) {
       s_health.defender_sub_ready = 1;
     }
   }
+  if (!s_ps_4104_sub) {
+    s_ps_4104_sub = EvtSubscribe(
+        NULL, NULL, L"Microsoft-Windows-PowerShell/Operational",
+        L"*[System[(EventID=4104)]]",
+        NULL, NULL, edr_ps_4104_callback, EvtSubscribeToFutureEvents);
+    if (!s_ps_4104_sub) {
+      s_health.ps_4104_sub_error = (uint32_t)GetLastError();
+    } else {
+      s_health.ps_4104_sub_ready = 1;
+    }
+  }
 }
 
 EdrError edr_collector_start(EdrEventBus *bus, const EdrConfig *cfg) {
@@ -5380,6 +5423,7 @@ EdrError edr_collector_start(EdrEventBus *bus, const EdrConfig *cfg) {
 
   s_bus = bus;
   s_collector_cfg = cfg;
+  edr_ps4104_reassembler_init(&s_ps4104_reassembler);
   edr_agent_self_capture_identity();
   memset(s_pid_cache, 0, sizeof(s_pid_cache));
   s_pid_cache_next = 0u;
@@ -5565,6 +5609,11 @@ int edr_collector_stop(const EdrShutdownObserver *shutdown_observer) {
     EvtClose(s_defender_sub);
     s_defender_sub = NULL;
   }
+  if (s_ps_4104_sub) {
+    EvtClose(s_ps_4104_sub);
+    s_ps_4104_sub = NULL;
+  }
+  edr_ps4104_reassembler_shutdown(&s_ps4104_reassembler);
 
   edr_shutdown_progress(shutdown_observer, EDR_SHUTDOWN_SECURITY_CLOSE_RETURNED);
 

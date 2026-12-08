@@ -359,6 +359,11 @@ int edr_behavior_is_injection_evidence(const EdrBehaviorRecord *r);
 
 /** Preserve the nanosecond representation used by process-generation edges.
  * Output is empty when the input or destination cannot represent it. */
+/** Return 1 strictly when path resolves under a volume-anchored Windows OS
+ * DLL root (X:\Windows\{System32,SysWOW64,WinSxS}\ or Device\HarddiskVolumeN\...),
+ * rejecting relative/UNC paths and ".." traversal components. */
+int edr_path_is_os_system_dll(const char *path);
+
 void edr_behavior_format_time_ns(int64_t ns, char *out, size_t cap);
 
 #endif

@@ -169,9 +169,11 @@ static int ordinary_history_type_selected(const EdrBehaviorRecord *r) {
     case EDR_EVENT_AUTH_LOGIN:
     case EDR_EVENT_NET_DNS_QUERY:
     case EDR_EVENT_NET_CONNECT:
+    case EDR_EVENT_SCRIPT_POWERSHELL:
     case EDR_EVENT_SCRIPT_WMI:
     case EDR_EVENT_LOG_CLEARED:
     case EDR_EVENT_DEFENDER_ALERT:
+    case EDR_EVENT_DLL_LOAD:
       return 1;
     default:
       return 0;
@@ -183,6 +185,7 @@ static int ordinary_history_is_host_or_etw_unattributed(const EdrBehaviorRecord 
   if (r->type == EDR_EVENT_AUTH_LOGIN ||
       r->type == EDR_EVENT_SERVICE_CREATE ||
       r->type == EDR_EVENT_SCHEDULED_TASK_CREATE ||
+      r->type == EDR_EVENT_SCRIPT_POWERSHELL ||
       r->type == EDR_EVENT_SCRIPT_WMI ||
       r->type == EDR_EVENT_LOG_CLEARED ||
       r->type == EDR_EVENT_DEFENDER_ALERT) {
@@ -195,7 +198,25 @@ static int ordinary_history_is_host_or_etw_unattributed(const EdrBehaviorRecord 
   return 0;
 }
 
-static void ordinary_history_record_locked(const EdrBehaviorRecord *r, int64_t ts) {
+static int ordinary_history_process_has_active_window_locked(const EdrBehaviorRecord *r,
+                                                             int64_t ts) {
+  EvidenceProcessGeneration gen;
+  if (!r || !r->pid || !record_process_generation(r, &gen)) return 0;
+  for (size_t i = 0u; i < EDR_EVIDENCE_CONTEXT_WINDOWS; ++i) {
+    const ContextWindowSlot *w = &s_context_windows[i];
+    if (w->pid == r->pid && w->candidate_id[0] &&
+        w->from_ns <= ts && ts <= w->until_ns &&
+        same_context_scope(w, r) &&
+        generation_equal(&w->generation, &gen)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static void ordinary_history_record_locked(const EdrBehaviorRecord *r,
+                                           int64_t ts,
+                                           uint64_t resolved_file_key) {
   int host_scoped = ordinary_history_is_host_or_etw_unattributed(r);
   if (!ordinary_history_type_selected(r) || ts <= 0 ||
       !r->tenant_id[0] || !r->endpoint_id[0]) {
@@ -205,13 +226,23 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r, int64_t t
       (!r->pid || !r->process_start_key || !r->process_creation_filetime_100ns)) {
     return;
   }
+  if (r->type == EDR_EVENT_DLL_LOAD && r->priority != 0u &&
+      r->cert_revoked_ancestor == 0u) {
+    const char *dll_path = r->file_path[0] ? r->file_path : r->exe_path;
+    if (!dll_path[0] || edr_path_is_os_system_dll(dll_path)) {
+      if (!ordinary_history_process_has_active_window_locked(r, ts)) {
+        return;
+      }
+    }
+  }
   if (!ordinary_history_ensure_open_locked()) return;
   coverage_init_boot_id();
   uint64_t epoch = s_coverage_agent_epoch ? s_coverage_agent_epoch : 1u;
+  uint64_t effective_file_key = resolved_file_key ? resolved_file_key : r->file_key;
   char start_str[32], birth_str[32], fkey_str[32] = "";
   sqlite_u64_decimal(r->process_start_key, start_str);
   sqlite_u64_decimal(r->process_creation_filetime_100ns, birth_str);
-  if (r->file_key) sqlite_u64_decimal(r->file_key, fkey_str);
+  if (effective_file_key) sqlite_u64_decimal(effective_file_key, fkey_str);
 
   /* WP9: 250ms interval coalescing is ONLY allowed for EDR_EVENT_FILE_WRITE
    * when the most recent ordinary_event for this exact process generation has
@@ -338,8 +369,10 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r, int64_t t
 
   uint64_t seq = ++s_ordinary_history.host_seq;
   static char enc_cmdline[4400], enc_reg_key[4400], enc_task_path[4400];
+  const char *cmd_text = r->cmdline[0] ? r->cmdline :
+      (r->type == EDR_EVENT_SCRIPT_POWERSHELL ? r->script_snippet : "");
   if (evidence_field_encrypt_locked("cmdline", seq, r->tenant_id, r->endpoint_id,
-                                    r->cmdline, enc_cmdline, sizeof(enc_cmdline)) != 0 ||
+                                    cmd_text, enc_cmdline, sizeof(enc_cmdline)) != 0 ||
       evidence_field_encrypt_locked("reg_key", seq, r->tenant_id, r->endpoint_id,
                                     r->reg_key_path, enc_reg_key, sizeof(enc_reg_key)) != 0 ||
       evidence_field_encrypt_locked("task_path", seq, r->tenant_id, r->endpoint_id,
@@ -452,7 +485,7 @@ int edr_local_evidence_cache_query_ordinary_history_json(
       "path,old_path,cmdline,net_dst,net_dport,dns_query,reg_key,reg_op,task_path,logon_id "
       "FROM ordinary_events "
       "WHERE tenant_id=?1 AND endpoint_id=?2 "
-      "AND (event_type IN (?3,?4,?5,?10,?11,?12) OR (event_type=?9 AND process_start_key='0')) "
+      "AND (event_type IN (?3,?4,?5,?10,?11,?12,?13) OR (event_type=?9 AND process_start_key='0')) "
       "AND last_ns>=?6 AND first_ns<=?7 "
       "ORDER BY first_ns ASC, host_seq ASC LIMIT ?8;";
   if (sqlite3_prepare_v2(s_ordinary_history.db, host_query ? sql_host : sql_gen,
@@ -470,6 +503,7 @@ int edr_local_evidence_cache_query_ordinary_history_json(
     sqlite3_bind_int64(st, 10, (sqlite3_int64)EDR_EVENT_SCRIPT_WMI);
     sqlite3_bind_int64(st, 11, (sqlite3_int64)EDR_EVENT_LOG_CLEARED);
     sqlite3_bind_int64(st, 12, (sqlite3_int64)EDR_EVENT_DEFENDER_ALERT);
+    sqlite3_bind_int64(st, 13, (sqlite3_int64)EDR_EVENT_SCRIPT_POWERSHELL);
   } else {
     sqlite3_bind_int64(st, 3, (sqlite3_int64)pid);
     bind_text(st, 4, start_str);

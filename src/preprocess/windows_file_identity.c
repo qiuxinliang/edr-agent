@@ -1,8 +1,19 @@
 #include "edr/windows_file_identity.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+uint64_t edr_windows_file_key_fold(uint64_t volume_serial,
+                                   const uint8_t file_id_16[16]) {
+  if (!file_id_16) return 0u;
+  uint64_t low64 = 0u, high64 = 0u;
+  memcpy(&low64, file_id_16, sizeof(low64));
+  memcpy(&high64, file_id_16 + 8u, sizeof(high64));
+  uint64_t folded = volume_serial ^ low64 ^ high64;
+  return folded != 0u ? folded : 1u;
+}
 
 static int is_lower_hex(char value) {
   return (value >= '0' && value <= '9') || (value >= 'a' && value <= 'f');
@@ -350,6 +361,41 @@ int edr_windows_file_identity_from_path(const char *path, char *identity,
   return 1;
 }
 
+static int windows_file_is_local_drive_path(const char *path) {
+  if (!path || !path[0]) return 0;
+  if (path[0] == '\\' || path[0] == '/') return 0;
+  return isalpha((unsigned char)path[0]) && path[1] == ':' &&
+         (path[2] == '\\' || path[2] == '/');
+}
+
+int edr_windows_file_key_from_path(const char *path, uint64_t *out_file_key) {
+  if (out_file_key) *out_file_key = 0u;
+  if (!path || !out_file_key || !windows_file_is_local_drive_path(path)) {
+    return 0;
+  }
+  WCHAR *wide = utf8_to_wide_strict(path);
+  if (!wide) return 0;
+  HANDLE h = CreateFileW(wide, 0,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  free(wide);
+  if (h == INVALID_HANDLE_VALUE) {
+    return 0;
+  }
+  EdrWindowsFileIdInfo info;
+  memset(&info, 0, sizeof(info));
+  if (!GetFileInformationByHandleEx(
+          h, (FILE_INFO_BY_HANDLE_CLASS)EDR_FILE_INFO_BY_HANDLE_CLASS_FILE_ID,
+          &info, sizeof(info))) {
+    CloseHandle(h);
+    return 0;
+  }
+  CloseHandle(h);
+  *out_file_key = edr_windows_file_key_fold((uint64_t)info.volume_serial_number,
+                                            info.file_id);
+  return 1;
+}
+
 #else
 
 EdrWindowsUtf8PathCompareResult edr_windows_utf8_path_compare_ci(
@@ -415,6 +461,12 @@ int edr_windows_file_identity_from_path(const char *path, char *identity,
   (void)path;
   if (identity && identity_cap > 0u) identity[0] = '\0';
   if (write_time_100ns) *write_time_100ns = 0u;
+  return 0;
+}
+
+int edr_windows_file_key_from_path(const char *path, uint64_t *out_file_key) {
+  (void)path;
+  if (out_file_key) *out_file_key = 0u;
   return 0;
 }
 

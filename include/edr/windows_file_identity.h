@@ -104,6 +104,15 @@ int edr_windows_file_identity_from_path(const char *path, char *identity,
                                         size_t identity_cap,
                                         uint64_t *write_time_100ns);
 
+/* Fold NTFS VolumeSerialNumber + 128-bit FileId into a non-zero 64-bit key. */
+uint64_t edr_windows_file_key_fold(uint64_t volume_serial,
+                                   const uint8_t file_id_16[16]);
+
+/* Open a local Windows drive path with full shared access (access=0, all share
+ * flags) and extract the folded Volume + FileId key without mutating the file
+ * or stalling on UNC paths. Returns 1 on success, 0 otherwise. */
+int edr_windows_file_key_from_path(const char *path, uint64_t *out_file_key);
+
 #ifdef EDR_WINDOWS_FILE_IDENTITY_TESTING
 /* Test-only seam for the same fail-closed branch used when an opened path is
  * a reparse point.  This keeps denial coverage deterministic without asking

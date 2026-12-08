@@ -490,7 +490,8 @@ static void fill_oneof_detail(edr_v1_BehaviorEvent *m, const EdrBehaviorRecord *
   memset(&m->detail, 0, sizeof(m->detail));
 
   if (r->dns_query[0] && (!projected || ((fields & EDR_EVIDENCE_NETWORK) &&
-      !r->net_dst[0] && (!(fields & EDR_EVIDENCE_NETWORK_AUX) || !r->network_aux_path[0])))) {
+      (!r->net_dst[0] || r->type == EDR_EVENT_NET_DNS_QUERY) &&
+      (!(fields & EDR_EVIDENCE_NETWORK_AUX) || !r->network_aux_path[0])))) {
     m->which_detail = edr_v1_BehaviorEvent_dns_tag;
     copy_record_transport_field(m->detail.dns.query_name, sizeof(m->detail.dns.query_name),
                                 r->dns_query, sizeof(r->dns_query), transport, "dns_query");
