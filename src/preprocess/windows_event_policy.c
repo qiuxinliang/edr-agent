@@ -179,6 +179,47 @@ static int any_contains(const char *s, const char *const *items, size_t count) {
   return 0;
 }
 
+static int contains_non_winsxs_temp(const char *path, const char *const *user_temp_dirs,
+                                    size_t count) {
+  static const char winsxs_prefix[] = "\\windows\\winsxs";
+  static const size_t winsxs_prefix_len = sizeof(winsxs_prefix) - 1u;
+  if (!path || !path[0]) {
+    return 0;
+  }
+  for (size_t i = 0; i < count; ++i) {
+    if (strcmp(user_temp_dirs[i], "\\temp\\") != 0) {
+      if (has_ci_path(path, user_temp_dirs[i])) {
+        return 1;
+      }
+      continue;
+    }
+    for (const char *p = path; *p; ++p) {
+      const char *a = p;
+      const char *b = "\\temp\\";
+      while (*a && *b && fold_char(*a) == fold_char(*b)) {
+        ++a;
+        ++b;
+      }
+      if (!*b) {
+        size_t offset = (size_t)(p - path);
+        if (offset >= winsxs_prefix_len) {
+          const char *check = p - winsxs_prefix_len;
+          const char *wb = winsxs_prefix;
+          while (*wb && fold_char(*check) == fold_char(*wb)) {
+            ++check;
+            ++wb;
+          }
+          if (!*wb) {
+            continue;
+          }
+        }
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
 static int any_ends(const char *s, const char *const *items, size_t count) {
   for (size_t i = 0; i < count; i++) {
     if (ends_ci_path(s, items[i])) {
@@ -564,19 +605,25 @@ static void classify_file(const EdrBehaviorRecord *r, EdrWindowsEventPolicy *p) 
     mark_noisy(p, "service_temp_dav_cache", "noise_service_cache");
     return;
   }
-  if (any_contains(path, user_temp_dirs, sizeof(user_temp_dirs) / sizeof(user_temp_dirs[0]))) {
-    /* Reading an existing staging artifact does not establish a file drop.
-     * Preserve an independent priority signal before ordinary noise filters. */
+  if (contains_non_winsxs_temp(path, user_temp_dirs,
+                               sizeof(user_temp_dirs) / sizeof(user_temp_dirs[0]))) {
+    /* Reading or deleting an existing staging artifact does not establish a file
+     * drop. Preserve an independent priority signal before ordinary noise filters. */
     if (r->type == EDR_EVENT_FILE_READ) {
       if (record_has_priority_signal(r) &&
           (any_ends(path, script_exts, sizeof(script_exts) / sizeof(script_exts[0])) ||
            any_ends(path, executable_exts, sizeof(executable_exts) / sizeof(executable_exts[0])))) {
         mark_high(p, "prioritized_staging_file_read", "prioritized_file_read");
       }
-    } else if (any_ends(path, script_exts, sizeof(script_exts) / sizeof(script_exts[0]))) {
-      mark_suspicious(p, "script_drop_in_user_temp_path", "script_temp_staging");
-    } else if (any_ends(path, executable_exts, sizeof(executable_exts) / sizeof(executable_exts[0]))) {
-      mark_suspicious(p, "executable_drop_in_user_temp_path", "executable_temp_staging");
+    } else if (r->type == EDR_EVENT_FILE_CREATE ||
+               r->type == EDR_EVENT_FILE_WRITE ||
+               r->type == EDR_EVENT_FILE_RENAME ||
+               r->type == EDR_EVENT_FILE_PERMISSION_CHANGE) {
+      if (any_ends(path, script_exts, sizeof(script_exts) / sizeof(script_exts[0]))) {
+        mark_suspicious(p, "script_drop_in_user_temp_path", "script_temp_staging");
+      } else if (any_ends(path, executable_exts, sizeof(executable_exts) / sizeof(executable_exts[0]))) {
+        mark_suspicious(p, "executable_drop_in_user_temp_path", "executable_temp_staging");
+      }
     }
   }
   if (ransom_note_like_path(path) || has_ci_path(r->script_snippet, "ransom_counter=1") ||

@@ -13605,6 +13605,176 @@ static void test_opt_b3_post_context_per_window_cap(void) {
 #endif
 }
 
+static void test_opt_e3_alert_owner_window_protection(void) {
+#if defined(EDR_HAVE_SQLITE)
+  char db[512];
+  struct timespec now_ts;
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  assert(timespec_get(&now_ts, TIME_UTC) == TIME_UTC);
+  int64_t base = (int64_t)now_ts.tv_sec * 1000000000LL;
+  s_test_monotonic_ns = UINT64_C(1000000000);
+  test_setenv("EDR_EVIDENCE_CONTEXT_WINDOW_S", "120");
+  test_setenv("EDR_EVIDENCE_CACHE_WRITE_BUDGET_PER_MIN", "10000");
+  edr_pt_cache_init();
+  assert(edr_local_evidence_cache_open(db, 64u, 24u) == 0);
+  sqlite3 *conn = edr_local_evidence_cache_test_sqlite_connection();
+  assert(conn != NULL);
+
+  assert(put_generation(1000u, 1u, "init.exe", "init.exe",
+                        "C:\\Windows\\System32\\init.exe", "idle",
+                        (uint64_t)base - 2000000000ULL, 1000u) == 0);
+  assert(put_generation(84000u, 1000u, "alert_owner.exe", "alert_owner.exe --bad",
+                        "C:\\Temp\\alert_owner.exe", "init.exe",
+                        (uint64_t)base - 1000000000ULL, 84000u) == 0);
+
+  EdrBehaviorRecord alert;
+  init_record(&alert, EDR_EVENT_FILE_WRITE);
+  alert.priority = 0u;
+  alert.pid = 84000u;
+  alert.ppid = 0u;
+  set_record_generation(&alert, 84000u);
+  alert.event_time_ns = base;
+  strcpy(alert.endpoint_id, "ep-opt-e3");
+  strcpy(alert.tenant_id, "t-opt-e3");
+  strcpy(alert.process_name, "alert_owner.exe");
+  strcpy(alert.exe_path, "C:\\Temp\\alert_owner.exe");
+  strcpy(alert.cmdline, "alert_owner.exe --bad");
+  strcpy(alert.parent_cmdline, "init.exe");
+  strcpy(alert.event_id, "opt-e3-alert-anchor");
+  strcpy(alert.file_path, "C:\\Temp\\e3-alert.exe");
+  strcpy(alert.detection_context, "{\"severity\":\"P0\"}");
+  EdrCommandFacts alert_facts = {alert.cmdline, alert.parent_cmdline};
+  assert(edr_local_evidence_cache_record_alert_context(&alert, &alert_facts) == 0);
+  char alert_cid[160] = "";
+  sqlite_candidate_id_for_source_event(db, alert.event_id, alert_cid, sizeof(alert_cid));
+  assert(alert_cid[0] != '\0');
+
+  /* Fill all 256 slots and wrap past slot 0 with 265 non-alert candidates,
+   * including one two-role candidate (n=0 + n=1) on saturated non-alert slots. */
+  for (unsigned i = 0u; i < 265u; ++i) {
+    uint32_t pid = 84001u + i;
+    char pname[64];
+    char pexe[128];
+    snprintf(pname, sizeof(pname), "non_alert_%u.exe", i);
+    snprintf(pexe, sizeof(pexe), "C:\\Temp\\non_alert_%u.exe", i);
+    assert(put_generation(pid, (i == 264u) ? 1000u : 0u, pname, pname, pexe, "init.exe",
+                          (uint64_t)base - 1000000000ULL, pid) == 0);
+    EdrBehaviorRecord cand;
+    init_record(&cand, EDR_EVENT_FILE_WRITE);
+    cand.priority = 1u;
+    cand.pid = pid;
+    cand.ppid = (i == 264u) ? 1000u : 0u;
+    set_record_generation(&cand, pid);
+    if (cand.ppid == 1000u) {
+      cand.parent_process_start_key = 1000u;
+      cand.parent_process_creation_filetime_100ns = UINT64_C(133700000000001000);
+    }
+    cand.event_time_ns = base + 1000000LL + (int64_t)i * 1000LL;
+    strcpy(cand.endpoint_id, "ep-opt-e3");
+    strcpy(cand.tenant_id, "t-opt-e3");
+    strcpy(cand.process_name, pname);
+    strcpy(cand.exe_path, pexe);
+    snprintf(cand.event_id, sizeof(cand.event_id), "opt-e3-nonalert-%u", i);
+    snprintf(cand.file_path, sizeof(cand.file_path), "C:\\Temp\\e3-cand-%u.exe", i);
+    assert(edr_local_evidence_cache_is_candidate(&cand) == 1);
+    edr_local_evidence_cache_record_behavior(&cand);
+  }
+
+  char sql[512];
+  snprintf(sql, sizeof(sql),
+           "SELECT COUNT(*) FROM p0_candidates WHERE candidate_id='%s' "
+           "AND context_window_state='active'", alert_cid);
+  assert(compact_scalar(conn, sql) == 1);
+  snprintf(sql, sizeof(sql),
+           "SELECT COUNT(*) FROM p0_candidates WHERE candidate_id!='%s' "
+           "AND context_window_state='interrupted'", alert_cid);
+  assert(compact_scalar(conn, sql) >= 10);
+
+  /* Alert window is still live and binds post-context references. */
+  EdrBehaviorRecord post1 = alert;
+  post1.priority = 1u;
+  post1.cmdline[0] = '\0';
+  post1.detection_context[0] = '\0';
+  post1.event_time_ns = base + 5000000000LL;
+  strcpy(post1.event_id, "opt-e3-post-1");
+  strcpy(post1.file_path, "C:\\UserData\\e3-post-1.dat");
+  assert(edr_local_evidence_cache_is_candidate(&post1) == 0);
+  edr_local_evidence_cache_record_behavior(&post1);
+  snprintf(sql, sizeof(sql),
+           "SELECT COUNT(*) FROM context_reference_projection r "
+           "LEFT JOIN context_facts f ON f.fact_id=r.fact_id "
+           "WHERE r.candidate_id='%s' AND f.manifest_template_json LIKE '%%e3-post-1%%'",
+           alert_cid);
+  assert(compact_scalar(conn, sql) == 1);
+
+  /* Close and reopen: alert window recovers with is_alert_owner preserved and
+   * survives another 265 non-alert candidates filling the ring. */
+  edr_local_evidence_cache_close();
+  s_test_monotonic_ns += UINT64_C(1000000000);
+  edr_local_evidence_cache_test_set_window_recovery_identity(1);
+  assert(edr_local_evidence_cache_open(db, 64u, 24u) == 0);
+  edr_local_evidence_cache_test_set_window_recovery_identity(0);
+  conn = edr_local_evidence_cache_test_sqlite_connection();
+  assert(conn != NULL);
+  snprintf(sql, sizeof(sql),
+           "SELECT COUNT(*) FROM p0_candidates WHERE candidate_id='%s' "
+           "AND context_window_state='active'", alert_cid);
+  assert(compact_scalar(conn, sql) == 1);
+
+  for (unsigned i = 0u; i < 265u; ++i) {
+    uint32_t pid = 84500u + i;
+    char pname[64];
+    char pexe[128];
+    snprintf(pname, sizeof(pname), "reopen_na_%u.exe", i);
+    snprintf(pexe, sizeof(pexe), "C:\\Temp\\reopen_na_%u.exe", i);
+    assert(put_generation(pid, 0u, pname, pname, pexe, "init.exe",
+                          (uint64_t)base - 1000000000ULL, pid) == 0);
+    EdrBehaviorRecord cand;
+    init_record(&cand, EDR_EVENT_FILE_WRITE);
+    cand.priority = 1u;
+    cand.pid = pid;
+    cand.ppid = 0u;
+    set_record_generation(&cand, pid);
+    cand.event_time_ns = base + 6000000000LL + (int64_t)i * 1000LL;
+    strcpy(cand.endpoint_id, "ep-opt-e3");
+    strcpy(cand.tenant_id, "t-opt-e3");
+    strcpy(cand.process_name, pname);
+    strcpy(cand.exe_path, pexe);
+    snprintf(cand.event_id, sizeof(cand.event_id), "opt-e3-reopen-na-%u", i);
+    snprintf(cand.file_path, sizeof(cand.file_path), "C:\\Temp\\e3-reopen-%u.exe", i);
+    assert(edr_local_evidence_cache_is_candidate(&cand) == 1);
+    edr_local_evidence_cache_record_behavior(&cand);
+  }
+  snprintf(sql, sizeof(sql),
+           "SELECT COUNT(*) FROM p0_candidates WHERE candidate_id='%s' "
+           "AND context_window_state='active'", alert_cid);
+  assert(compact_scalar(conn, sql) == 1);
+
+  EdrBehaviorRecord post2 = alert;
+  post2.priority = 1u;
+  post2.cmdline[0] = '\0';
+  post2.detection_context[0] = '\0';
+  post2.event_time_ns = base + 10000000000LL;
+  strcpy(post2.event_id, "opt-e3-post-2");
+  strcpy(post2.file_path, "C:\\UserData\\e3-post-2.dat");
+  assert(edr_local_evidence_cache_is_candidate(&post2) == 0);
+  edr_local_evidence_cache_record_behavior(&post2);
+  snprintf(sql, sizeof(sql),
+           "SELECT COUNT(*) FROM context_reference_projection r "
+           "LEFT JOIN context_facts f ON f.fact_id=r.fact_id "
+           "WHERE r.candidate_id='%s' AND f.manifest_template_json LIKE '%%e3-post-2%%'",
+           alert_cid);
+  assert(compact_scalar(conn, sql) == 1);
+
+  edr_local_evidence_cache_close();
+  edr_pt_cache_shutdown();
+  test_unsetenv("EDR_EVIDENCE_CONTEXT_WINDOW_S");
+  test_unsetenv("EDR_EVIDENCE_CACHE_WRITE_BUDGET_PER_MIN");
+  s_test_monotonic_ns = UINT64_C(1000000000);
+  cleanup_test_sqlite_path(db);
+#endif
+}
+
 static void sliced_live_owner_hash(sqlite3 *db, char hash[65]) {
   sqlite3_stmt *st = NULL;
   assert(sqlite3_prepare_v2(db,
@@ -17708,6 +17878,7 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("context", test_opt_d_routine_window_cap());
   RUN_CACHE_CASE("context", test_opt_b2_post_context_file_dedup());
   RUN_CACHE_CASE("retention", test_opt_b3_post_context_per_window_cap());
+  RUN_CACHE_CASE("context", test_opt_e3_alert_owner_window_protection());
   RUN_CACHE_CASE("context", test_candidate_live_size_query_failure_is_storage());
   RUN_CACHE_CASE("retention", test_pressure_continuation_postwrite_refusal(0));
   RUN_CACHE_CASE("retention", test_pressure_continuation_postwrite_refusal(1));

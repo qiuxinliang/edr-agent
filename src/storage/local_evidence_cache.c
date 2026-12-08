@@ -185,6 +185,7 @@ typedef struct {
   char candidate_id[160];
   uint8_t is_routine;
   uint8_t is_high_signal;
+  uint8_t is_alert_owner;
   uint32_t post_refs_written;
 } ContextWindowSlot;
 
@@ -196,6 +197,7 @@ typedef struct {
   size_t indexes[2];
   char victims[2][160];
   char promote_high_signal_id[160];
+  uint8_t promote_alert_owner;
   unsigned count, victim_count;
 } ContextWindowPlan;
 static int sqlite_prepare_context_window(const EdrBehaviorRecord *, const char *,
@@ -10170,18 +10172,37 @@ static int window_plan_has_victim(const ContextWindowPlan *plan, const char *id)
 }
 
 static int plan_context_window_slots(ContextWindowPlan *plan) {
+  int64_t now_ns = 0;
+  uint64_t mono_now = edr_monotonic_ns();
+  size_t start = s_context_window_next % EDR_EVIDENCE_CONTEXT_WINDOWS;
   for (unsigned n = 0; n < plan->count; ++n) {
-    size_t empty = EDR_EVIDENCE_CONTEXT_WINDOWS, ended = EDR_EVIDENCE_CONTEXT_WINDOWS;
+    size_t empty = EDR_EVIDENCE_CONTEXT_WINDOWS;
+    size_t ended = EDR_EVIDENCE_CONTEXT_WINDOWS;
+    size_t non_alert = EDR_EVIDENCE_CONTEXT_WINDOWS;
+    size_t alert = EDR_EVIDENCE_CONTEXT_WINDOWS;
+    now_ns = plan->slots[n].from_ns;
     for (size_t i = 0; i < EDR_EVIDENCE_CONTEXT_WINDOWS; ++i) {
       if (n && i == plan->indexes[0]) continue;
       const ContextWindowSlot *w = &s_context_windows[i];
       if ((!w->pid || window_plan_has_victim(plan, w->candidate_id)) && empty == EDR_EVIDENCE_CONTEXT_WINDOWS) empty = i;
-      if (w->pid && context_window_nominally_ended(w, plan->slots[n].from_ns, edr_monotonic_ns()) &&
+      if (w->pid && context_window_nominally_ended(w, now_ns, mono_now) &&
           (ended == EDR_EVIDENCE_CONTEXT_WINDOWS || w->until_ns < s_context_windows[ended].until_ns)) ended = i;
     }
+    if (empty == EDR_EVIDENCE_CONTEXT_WINDOWS && ended == EDR_EVIDENCE_CONTEXT_WINDOWS) {
+      for (size_t offset = 0; offset < EDR_EVIDENCE_CONTEXT_WINDOWS; ++offset) {
+        size_t i = (start + offset) % EDR_EVIDENCE_CONTEXT_WINDOWS;
+        if (n && i == plan->indexes[0]) continue;
+        const ContextWindowSlot *w = &s_context_windows[i];
+        if (!w->is_alert_owner) {
+          if (non_alert == EDR_EVIDENCE_CONTEXT_WINDOWS) non_alert = i;
+        } else if (alert == EDR_EVIDENCE_CONTEXT_WINDOWS) {
+          alert = i;
+        }
+      }
+    }
     size_t index = empty != EDR_EVIDENCE_CONTEXT_WINDOWS ? empty :
-        ended != EDR_EVIDENCE_CONTEXT_WINDOWS ? ended : s_context_window_next % EDR_EVIDENCE_CONTEXT_WINDOWS;
-    if (n && index == plan->indexes[0]) index = (index + 1u) % EDR_EVIDENCE_CONTEXT_WINDOWS;
+        ended != EDR_EVIDENCE_CONTEXT_WINDOWS ? ended :
+        non_alert != EDR_EVIDENCE_CONTEXT_WINDOWS ? non_alert : alert;
     const ContextWindowSlot *victim = &s_context_windows[index];
     if (victim->pid && !window_plan_has_victim(plan, victim->candidate_id)) {
       copy_s(plan->victims[plan->victim_count++], sizeof(plan->victims[0]), victim->candidate_id);
@@ -10199,6 +10220,7 @@ static void publish_context_window_plan(const ContextWindowPlan *plan) {
       if (w->pid && !strcmp(w->candidate_id, plan->promote_high_signal_id)) {
         w->is_routine = 0u;
         w->is_high_signal = 1u;
+        if (plan->promote_alert_owner) w->is_alert_owner = 1u;
       }
     }
   }
@@ -10291,6 +10313,7 @@ static int sqlite_prepare_context_window(const EdrBehaviorRecord *r, const char 
   if (strcmp(state, "unknown") && strcmp(state, "identity_unresolved")) {
     if (!strcmp(state, "active") && high_signal) {
       copy_s(plan->promote_high_signal_id, sizeof(plan->promote_high_signal_id), id);
+      if (is_alert_context) plan->promote_alert_owner = 1u;
     }
     return 0;
   }
@@ -10330,6 +10353,7 @@ static int sqlite_prepare_context_window(const EdrBehaviorRecord *r, const char 
     w->pid = pid; w->generation = gen; w->from_ns = from; w->until_ns = until; w->created_mono_ns = edr_monotonic_ns();
     w->is_routine = routine ? 1u : 0u;
     w->is_high_signal = high_signal ? 1u : 0u;
+    w->is_alert_owner = is_alert_context ? 1u : 0u;
     copy_s(w->candidate_id, sizeof(w->candidate_id), id); copy_s(w->endpoint_id, sizeof(w->endpoint_id), r->endpoint_id);
     copy_s(w->tenant_id, sizeof(w->tenant_id), r->tenant_id);
   }
@@ -10404,7 +10428,8 @@ enum { WINDOW_RECOVERY_TERMINAL_FULL = 1, WINDOW_RECOVERY_STOP_AT_LIVE = 2 };
  * owner, after the existing retry and a confirmed rollback. */
 static int sqlite_recover_one_window(const char *id, const char *endpoint,
     const char *tenant, const char *spec, int bounded, int terminal_only,
-    const char *prior_error, int is_routine, int is_high_signal) {
+    const char *prior_error, int is_routine, int is_high_signal,
+    int is_alert_owner) {
   ContextWindowPlan plan = {0}; const char *state = "active", *gap = "service_restart_gap";
   int decoded = bounded && window_spec_decode(spec, id, endpoint, tenant, &plan) == 0;
   if (!decoded) {
@@ -10413,6 +10438,7 @@ static int sqlite_recover_one_window(const char *id, const char *endpoint,
     for (unsigned i = 0; i < plan.count; ++i) {
       plan.slots[i].is_routine = is_routine ? 1u : 0u;
       plan.slots[i].is_high_signal = is_high_signal ? 1u : 0u;
+      plan.slots[i].is_alert_owner = is_alert_owner ? 1u : 0u;
       plan.slots[i].post_refs_written = 0u;
       if (edr_monotonic_ns() < plan.slots[i].created_mono_ns) { state = "interrupted"; gap = "monotonic_clock_reset"; break; }
       if (context_window_nominally_ended(&plan.slots[i], now_unix_ns(), edr_monotonic_ns())) { state = "expired"; gap = "restart_after_window"; break; }
@@ -10542,7 +10568,8 @@ static int sqlite_recover_context_windows(void) {
     sqlite3_finalize(st);
     int terminal_only = first_error[0] && !retrying;
     int rc = sqlite_recover_one_window(id, endpoint, tenant, spec, bounded,
-        terminal_only, prior_error, rec_routine, rec_high_signal);
+        terminal_only, prior_error, rec_routine, rec_high_signal,
+        alert_protect > 0);
     if (rc == WINDOW_RECOVERY_TERMINAL_FULL && !retrying) {
       /* Keep the predecessor, so the blocked owner is included on retry.
        * Only terminal peers may advance here. Committed peers leave the

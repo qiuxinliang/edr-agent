@@ -102,6 +102,11 @@ static void test_staging_mutations_remain_high_signal(void) {
       snprintf(r.file_path, sizeof(r.file_path), "%s", paths[j]);
       edr_windows_event_policy_apply(&r);
       edr_windows_event_policy_evaluate(&r, &p);
+      if (types[i] == EDR_EVENT_FILE_DELETE && j < 2u) {
+        assert(!p.suspicious && !p.high_value);
+        assert(r.priority != 0u);
+        continue;
+      }
       assert(p.suspicious && p.high_value);
       assert(p.should_emit && p.should_persist);
       assert(r.priority == 0u);
@@ -651,6 +656,73 @@ static void test_registry_hive_path_boundary(void) {
   }
 }
 
+static void test_winsxs_temp_and_delete_are_excluded_from_temp_drop(void) {
+  static const struct {
+    EdrEventType type;
+    const char *proc;
+    const char *path;
+  } excluded_cases[] = {
+      {EDR_EVENT_FILE_DELETE, "TiWorker.exe",
+       "C:\\Windows\\WinSxS\\Temp\\InFlight\\amd64_pkg\\foo.dll"},
+      {EDR_EVENT_FILE_CREATE, "TiWorker.exe",
+       "C:\\Windows\\WinSxS\\Temp\\InFlight\\amd64_pkg\\foo.dll"},
+      {EDR_EVENT_FILE_CREATE, "TiWorker.exe",
+       "C:/Windows/WinSxS/Temp/InFlight/amd64_pkg/foo.dll"},
+      {EDR_EVENT_FILE_DELETE, "MicrosoftEdgeUpdate.exe",
+       "C:\\Users\\alice\\AppData\\Local\\Temp\\foo.dll"},
+      {EDR_EVENT_FILE_DELETE, "MicrosoftEdgeUpdate.exe",
+       "C:\\Users\\alice\\AppData\\Local\\Temp\\cleanup.ps1"},
+  };
+  for (size_t i = 0u; i < sizeof(excluded_cases) / sizeof(excluded_cases[0]); ++i) {
+    EdrBehaviorRecord r;
+    EdrWindowsEventPolicy p;
+    init_record(&r, excluded_cases[i].type);
+    snprintf(r.process_name, sizeof(r.process_name), "%s", excluded_cases[i].proc);
+    snprintf(r.file_path, sizeof(r.file_path), "%s", excluded_cases[i].path);
+    edr_windows_event_policy_apply(&r);
+    edr_windows_event_policy_evaluate(&r, &p);
+    assert(!p.suspicious);
+    assert(!p.high_value);
+    assert(r.priority != 0u);
+    assert(strstr(r.script_snippet, "executable_temp_staging") == NULL);
+    assert(strstr(r.script_snippet, "script_temp_staging") == NULL);
+  }
+
+  /* P0 / ransomware / driver checks on WinSxS and FILE_DELETE remain preserved. */
+  EdrBehaviorRecord ransom;
+  EdrWindowsEventPolicy ransom_p;
+  init_record(&ransom, EDR_EVENT_FILE_DELETE);
+  snprintf(ransom.process_name, sizeof(ransom.process_name), "locker.exe");
+  snprintf(ransom.file_path, sizeof(ransom.file_path),
+           "C:\\Windows\\WinSxS\\Temp\\InFlight\\amd64_pkg\\foo.dll");
+  snprintf(ransom.script_snippet, sizeof(ransom.script_snippet), "ransom_counter=1");
+  edr_windows_event_policy_apply(&ransom);
+  edr_windows_event_policy_evaluate(&ransom, &ransom_p);
+  assert(ransom_p.suspicious && ransom_p.high_value);
+  assert(ransom_p.should_emit && ransom_p.should_persist);
+  assert(ransom.priority == 0u);
+}
+
+static void test_user_temp_payload_drops_remain_high_value(void) {
+  static const EdrEventType drop_types[] = {
+      EDR_EVENT_FILE_CREATE, EDR_EVENT_FILE_WRITE, EDR_EVENT_FILE_RENAME,
+  };
+  for (size_t i = 0u; i < sizeof(drop_types) / sizeof(drop_types[0]); ++i) {
+    EdrBehaviorRecord r;
+    EdrWindowsEventPolicy p;
+    init_record(&r, drop_types[i]);
+    snprintf(r.process_name, sizeof(r.process_name), "MicrosoftEdgeUpdate.exe");
+    snprintf(r.file_path, sizeof(r.file_path),
+             "C:\\Users\\alice\\AppData\\Local\\Temp\\payload.exe");
+    edr_windows_event_policy_apply(&r);
+    edr_windows_event_policy_evaluate(&r, &p);
+    assert(p.suspicious && p.high_value);
+    assert(p.should_emit && p.should_persist);
+    assert(r.priority == 0u);
+    assert(strstr(r.script_snippet, "executable_temp_staging") != NULL);
+  }
+}
+
 int main(void) {
   edr_windows_event_policy_configure(NULL);
   test_registry_hive_path_boundary();
@@ -686,6 +758,8 @@ int main(void) {
   test_policy_can_be_disabled_by_runtime_config();
   test_policy_status_counts_drop_reasons();
   test_policy_status_marks_overlong_drop_context();
+  test_winsxs_temp_and_delete_are_excluded_from_temp_drop();
+  test_user_temp_payload_drops_remain_high_value();
   puts("windows_event_policy ok");
   return 0;
 }
