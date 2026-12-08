@@ -227,6 +227,9 @@ class WindowsLifecycleWorkflowTests(unittest.TestCase):
                          '--directory downloads\\target --baseline-directory downloads\\baseline',
                          '--tag $env:TARGET_TAG --baseline-tag $env:BASELINE_TAG',
                          '--destination release-metadata\\lifecycle-upgrade',
+                         'CheckSignature($true)',
+                         'subject_der_sha256',
+                         '--publisher-verification',
                          "if ($LASTEXITCODE -ne 0) { throw"):
             self.assertIn(required, binding)
         self.assertLess(self.text.index('- name: '+DOWNLOAD_STEP),self.text.index('- name: '+name))

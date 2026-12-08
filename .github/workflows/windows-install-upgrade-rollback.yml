@@ -428,10 +428,55 @@ jobs:
       - name: Bind old updater transition to the target release manifest
         shell: pwsh
         run: |
+          $prefix = "edr-agent-$($env:TARGET_TAG)-windows-${{ matrix.arch }}-"
+          $manifestPath = Join-Path 'downloads\target' ($prefix + 'artifact-manifest.json')
+          $signaturePath = Join-Path 'downloads\target' ($prefix + 'artifact-manifest.json.p7s')
+          $extraArgs = @()
+          if (Test-Path -LiteralPath $signaturePath) {
+            Add-Type -AssemblyName System.Security
+            $manifestBytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $manifestPath).Path)
+            $sigBytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $signaturePath).Path)
+            $cms = [Security.Cryptography.Pkcs.SignedCms]::new([Security.Cryptography.Pkcs.ContentInfo]::new($manifestBytes), $true)
+            $cms.Decode($sigBytes)
+            $cms.CheckSignature($true)
+            if ($cms.SignerInfos.Count -ne 1 -or $cms.SignerInfos[0].DigestAlgorithm.Value -cne '2.16.840.1.101.3.4.2.1') {
+              throw 'target manifest CMS signature must have one SHA-256 signer'
+            }
+            $cert = $cms.SignerInfos[0].Certificate
+            $thumbprint = ($cert.Thumbprint -replace '\s', '').ToUpperInvariant()
+            $manifest = (Get-Content -LiteralPath $manifestPath -Raw) | ConvertFrom-Json -ErrorAction Stop
+            if ([string]$manifest.signature.status -cne 'signed' -or
+                ([string]$manifest.signature.signer_thumbprint).ToUpperInvariant() -cne $thumbprint) {
+              throw 'target manifest CMS signer thumbprint does not match manifest metadata'
+            }
+            $agentEntry = @($manifest.artifacts | Where-Object { $_.name -ceq ($prefix + 'FDSensor.exe') })
+            if ($agentEntry.Count -ne 1) { throw 'target manifest FDSensor.exe entry missing' }
+            $hasher = [Security.Cryptography.SHA256]::Create()
+            try {
+              $subjectDerSha256 = ([BitConverter]::ToString($hasher.ComputeHash($cert.SubjectName.RawData))).Replace('-', '').ToLowerInvariant()
+              $manifestSha256 = ([BitConverter]::ToString($hasher.ComputeHash($manifestBytes))).Replace('-', '').ToLowerInvariant()
+              $sigSha256 = ([BitConverter]::ToString($hasher.ComputeHash($sigBytes))).Replace('-', '').ToLowerInvariant()
+            } finally { $hasher.Dispose() }
+            New-Item -ItemType Directory -Force 'release-metadata' | Out-Null
+            $proofPath = 'release-metadata\publisher-verification.json'
+            [ordered]@{
+              schema = 'edr.windows.publisher-verification.v1'
+              version = $env:TARGET_VERSION
+              arch = '${{ matrix.arch }}'
+              thumbprint = $thumbprint
+              subject = [string]$manifest.signature.signer_subject
+              subject_der_sha256 = $subjectDerSha256
+              manifest_sha256 = $manifestSha256
+              signature_sha256 = $sigSha256
+              artifact_sha256 = [string]$agentEntry[0].sha256
+              verifier_source_commit = $env:GITHUB_SHA.ToLowerInvariant()
+            } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $proofPath -Encoding utf8
+            $extraArgs = @('--publisher-verification', $proofPath)
+          }
           python .\scripts\windows_release_checkpoint.py prepare-lifecycle-upgrade `
             --directory downloads\target --baseline-directory downloads\baseline `
             --tag $env:TARGET_TAG --baseline-tag $env:BASELINE_TAG --arch '${{ matrix.arch }}' `
-            --destination release-metadata\lifecycle-upgrade
+            --destination release-metadata\lifecycle-upgrade @extraArgs
           if ($LASTEXITCODE -ne 0) { throw 'old updater lifecycle input binding failed' }
 
       - name: Execute real Setup EXE install, upgrade, rollback, and uninstall
