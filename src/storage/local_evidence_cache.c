@@ -578,8 +578,23 @@ static struct {
   sqlite3_stmt *window_meta_update;
   sqlite3_stmt *clock_read;
   sqlite3_stmt *clock_update;
+  sqlite3_stmt *data_version;
+  sqlite3_stmt *update_candidate_cmd_facts;
   sqlite3_stmt *context_owner_check[8];
 } s_cached_stmts;
+
+typedef struct {
+  uint8_t valid;
+  uint8_t alert_parent_frozen;
+  char candidate_id[160];
+  char record_sha256[65];
+  char subject_cmd_sha256[65];
+  char parent_cmd_sha256[65];
+} RecentCommitSlot;
+
+static RecentCommitSlot s_recent_commits[64];
+static uint32_t s_recent_commits_pos;
+static sqlite3_int64 s_recent_commits_data_version;
 
 static sqlite3_stmt *cache_stmt_get(sqlite3_stmt **slot, const char *sql) {
   if (!*slot && sqlite3_prepare_v2(s_db, sql, -1, slot, NULL) != SQLITE_OK) {
@@ -619,6 +634,8 @@ static void cache_stmts_finalize_all(void) {
       &s_cached_stmts.window_meta_update,
       &s_cached_stmts.clock_read,
       &s_cached_stmts.clock_update,
+      &s_cached_stmts.data_version,
+      &s_cached_stmts.update_candidate_cmd_facts,
   };
   for (size_t i = 0u; i < sizeof(slots) / sizeof(slots[0]); ++i) {
     if (*slots[i]) {
@@ -2093,6 +2110,245 @@ static void candidate_digest_u64(EdrSha256Ctx *ctx, uint64_t value) {
     bytes[i] = (uint8_t)(value >> (i * 8u));
   }
   edr_sha256_update(ctx, bytes, sizeof(bytes));
+}
+
+static int recent_commit_bypass(void) {
+#ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
+  if (s_test_commit_failures > 0u || s_test_live_size_query_failures > 0u ||
+      s_test_capacity_rollback_failures > 0u ||
+      s_test_manifest_allocation_failures > 0u ||
+      s_test_registry_transition_allocation_failure) {
+    return 1;
+  }
+#endif
+  return 0;
+}
+
+static void recent_commit_clear_all(void) {
+  memset(s_recent_commits, 0, sizeof(s_recent_commits));
+  s_recent_commits_pos = 0u;
+  s_recent_commits_data_version = 0;
+}
+
+static int sqlite_read_data_version(sqlite3_int64 *out) {
+  if (!s_db || !out) return -1;
+  sqlite3_stmt *st = cache_stmt_get(&s_cached_stmts.data_version, "PRAGMA data_version;");
+  if (!st) return -1;
+  int rc = sqlite3_step(st);
+  if (rc == SQLITE_ROW) {
+    *out = sqlite3_column_int64(st, 0);
+    cache_stmt_release(st);
+    return 0;
+  }
+  cache_stmt_release(st);
+  return -1;
+}
+
+static void candidate_sha256_hex_or_empty(const char *s, char out[65]) {
+  const uint8_t *p = (const uint8_t *)(s ? s : "");
+  size_t n = s ? strlen(s) : 0u;
+  (void)edr_sha256_hex(p, n, out);
+}
+
+static void candidate_record_digest_locked(const EdrBehaviorRecord *r, int64_t ts,
+                                         char out[65]) {
+  EdrSha256Ctx ctx;
+  uint8_t digest[EDR_SHA256_DIGEST_LEN];
+  static const char hex[] = "0123456789abcdef";
+  EvidenceProcessGeneration generation = {0};
+  ProcessTreeEntry parent_snapshot = {0};
+  int generation_known = 0, parent_known = 0;
+  const char *gen_source = "", *parent_gen_source = "";
+  if (!out) return;
+  out[0] = '\0';
+  if (!r) return;
+  generation_known = record_process_generation(r, &generation);
+  gen_source = generation_known ? record_process_generation_source(r) : "";
+  parent_known = record_parent_snapshot(r, &parent_snapshot);
+  parent_gen_source = parent_known ? record_parent_generation_source(r) : "";
+  edr_sha256_init(&ctx);
+  candidate_digest_text(&ctx, "edr-recent-commit-v1");
+  candidate_digest_text(&ctx, r->event_id);
+  candidate_digest_text(&ctx, r->tenant_id);
+  candidate_digest_text(&ctx, r->endpoint_id);
+  candidate_digest_u64(&ctx, (uint64_t)r->type);
+  candidate_digest_u64(&ctx, (uint64_t)r->priority);
+  candidate_digest_u64(&ctx, (uint64_t)r->pid);
+  candidate_digest_u64(&ctx, (uint64_t)r->ppid);
+  candidate_digest_u64(&ctx, (uint64_t)r->parent_pid_state);
+  candidate_digest_u64(&ctx, (uint64_t)edr_parent_pid_effective_state(r->ppid, r->parent_pid_state));
+  candidate_digest_u64(&ctx, (uint64_t)r->event_time_ns);
+  candidate_digest_u64(&ctx, (uint64_t)ts);
+  candidate_digest_u64(&ctx, r->process_start_key);
+  candidate_digest_u64(&ctx, r->process_creation_filetime_100ns);
+  candidate_digest_text(&ctx, r->process_generation_source);
+  candidate_digest_u64(&ctx, (uint64_t)r->is_security_4688);
+  candidate_digest_u64(&ctx, (uint64_t)r->is_linux_inotify_object);
+  candidate_digest_text(&ctx, r->syscall_sensor);
+  candidate_digest_u64(&ctx, (uint64_t)generation_known);
+  candidate_digest_u64(&ctx, generation.process_start_key);
+  candidate_digest_u64(&ctx, generation.creation_filetime_100ns);
+  candidate_digest_text(&ctx, gen_source);
+  candidate_digest_u64(&ctx, r->parent_process_start_key);
+  candidate_digest_u64(&ctx, r->parent_process_creation_filetime_100ns);
+  candidate_digest_text(&ctx, r->parent_resolution_source);
+  candidate_digest_text(&ctx, r->parent_resolution_status);
+  candidate_digest_text(&ctx, r->parent_name);
+  candidate_digest_text(&ctx, r->parent_path);
+  candidate_digest_text(&ctx, r->parent_cmdline);
+  candidate_digest_u64(&ctx, (uint64_t)r->parent_context_binding.child_pid);
+  candidate_digest_u64(&ctx, (uint64_t)r->parent_context_binding.parent_pid);
+  candidate_digest_u64(&ctx, r->parent_context_binding.child_start_key);
+  candidate_digest_u64(&ctx, r->parent_context_binding.child_creation_filetime_100ns);
+  candidate_digest_u64(&ctx, r->parent_context_binding.parent_start_key);
+  candidate_digest_u64(&ctx, r->parent_context_binding.parent_creation_filetime_100ns);
+  candidate_digest_u64(&ctx, (uint64_t)parent_tuple_conflicted(
+      r->ppid, r->parent_process_start_key, r->parent_process_creation_filetime_100ns));
+  candidate_digest_u64(&ctx, (uint64_t)parent_known);
+  candidate_digest_u64(&ctx, (uint64_t)parent_snapshot.pid);
+  candidate_digest_u64(&ctx, parent_snapshot.process_start_key);
+  candidate_digest_u64(&ctx, parent_snapshot.creation_filetime_100ns);
+  candidate_digest_text(&ctx, parent_gen_source);
+  candidate_digest_text(&ctx, parent_snapshot.process_name);
+  candidate_digest_text(&ctx, parent_snapshot.exe_path);
+  candidate_digest_text(&ctx, parent_snapshot.cmdline);
+  candidate_digest_u64(&ctx, (uint64_t)parent_snapshot.source_truncation_mask);
+  candidate_digest_text(&ctx, r->process_name);
+  candidate_digest_text(&ctx, r->exe_path);
+  candidate_digest_text(&ctx, r->cmdline);
+  candidate_digest_text(&ctx, r->image_path_raw);
+  candidate_digest_text(&ctx, r->image_path_canonical);
+  candidate_digest_text(&ctx, r->file_op);
+  candidate_digest_text(&ctx, r->file_path);
+  candidate_digest_text(&ctx, r->file_old_path);
+  candidate_digest_u64(&ctx, r->file_key);
+  candidate_digest_u64(&ctx, (uint64_t)r->file_target_has_motw);
+  candidate_digest_text(&ctx, r->dns_query);
+  candidate_digest_text(&ctx, r->net_src);
+  candidate_digest_text(&ctx, r->net_dst);
+  candidate_digest_u64(&ctx, (uint64_t)r->net_sport);
+  candidate_digest_u64(&ctx, (uint64_t)r->net_dport);
+  candidate_digest_text(&ctx, r->net_proto);
+  candidate_digest_text(&ctx, r->network_aux_path);
+  candidate_digest_text(&ctx, r->reg_key_path);
+  candidate_digest_text(&ctx, r->reg_value_name);
+  candidate_digest_text(&ctx, r->reg_value_data);
+  candidate_digest_text(&ctx, r->reg_old_value_data);
+  candidate_digest_text(&ctx, r->reg_op);
+  candidate_digest_text(&ctx, r->reg_source);
+  candidate_digest_text(&ctx, r->reg_attribution);
+  candidate_digest_text(&ctx, r->reg_detail_status);
+  candidate_digest_u64(&ctx, (uint64_t)r->registry_name_observation);
+  candidate_digest_text(&ctx, r->detection_context);
+  candidate_digest_text(&ctx, r->source_completeness);
+  candidate_digest_text(&ctx, r->source_truncated_fields);
+  candidate_digest_text(&ctx, r->collector_evidence_gate);
+  candidate_digest_text(&ctx, r->collector_evidence_reason);
+  candidate_digest_text(&ctx, r->exe_hash);
+  candidate_digest_text(&ctx, r->process_path_hash);
+  candidate_digest_text(&ctx, r->username);
+  candidate_digest_text(&ctx, r->user_sid);
+  candidate_digest_text(&ctx, r->domain);
+  candidate_digest_text(&ctx, r->logon_id);
+  candidate_digest_text(&ctx, r->creator_username);
+  candidate_digest_text(&ctx, r->creator_domain);
+  candidate_digest_text(&ctx, r->creator_sid);
+  candidate_digest_text(&ctx, r->creator_logon_id);
+  candidate_digest_text(&ctx, r->identity_source);
+  candidate_digest_text(&ctx, r->identity_quality);
+  candidate_digest_text(&ctx, r->operation_evidence);
+  candidate_digest_text(&ctx, r->script_snippet);
+  candidate_digest_text(&ctx, r->powershell_script_block);
+  candidate_digest_text(&ctx, r->wmi_filter);
+  candidate_digest_text(&ctx, r->scheduled_task_path);
+  if (registry_transition_observed(r)) {
+    candidate_digest_u64(&ctx, 1u);
+    candidate_digest_u64(&ctx, r->registry_transition.record_id);
+    candidate_digest_u64(&ctx, r->registry_transition.before.source_text_bytes);
+    candidate_digest_u64(&ctx, r->registry_transition.before.captured_text_bytes);
+    candidate_digest_u64(&ctx, r->registry_transition.before.type_index);
+    candidate_digest_u64(&ctx, r->registry_transition.before.status);
+    candidate_digest_u64(&ctx, r->registry_transition.after.source_text_bytes);
+    candidate_digest_u64(&ctx, r->registry_transition.after.captured_text_bytes);
+    candidate_digest_u64(&ctx, r->registry_transition.after.type_index);
+    candidate_digest_u64(&ctx, r->registry_transition.after.status);
+    candidate_digest_u64(&ctx, r->registry_transition.comparison);
+    candidate_digest_u64(&ctx, r->registry_transition.default_name_observed);
+    candidate_digest_u64(&ctx, r->registry_transition.content_identity_observed);
+    candidate_digest_u64(&ctx, r->registry_transition.content_actor_pid);
+  } else {
+    candidate_digest_u64(&ctx, 0u);
+  }
+  candidate_digest_u64(&ctx, (uint64_t)s_status.selected_retention_hours);
+  candidate_digest_u64(&ctx, (uint64_t)evidence_context_window_s());
+  edr_sha256_final(&ctx, digest);
+  for (size_t i = 0u; i < sizeof(digest); ++i) {
+    out[i * 2u] = hex[digest[i] >> 4u];
+    out[i * 2u + 1u] = hex[digest[i] & 0x0fu];
+  }
+  out[64] = '\0';
+}
+
+static const RecentCommitSlot *recent_commit_lookup_locked(const char *candidate_id) {
+  if (!s_db || !candidate_id || !candidate_id[0] || recent_commit_bypass()) {
+    return NULL;
+  }
+  const RecentCommitSlot *found = NULL;
+  for (size_t i = 0u; i < sizeof(s_recent_commits) / sizeof(s_recent_commits[0]); ++i) {
+    if (s_recent_commits[i].valid &&
+        strcmp(s_recent_commits[i].candidate_id, candidate_id) == 0) {
+      found = &s_recent_commits[i];
+      break;
+    }
+  }
+  if (!found) return NULL;
+  sqlite3_int64 dv = 0;
+  if (sqlite_read_data_version(&dv) != 0 || dv != s_recent_commits_data_version) {
+    recent_commit_clear_all();
+    return NULL;
+  }
+  return found;
+}
+
+static void recent_commit_record_locked(const char *candidate_id,
+                                      const char *record_sha256,
+                                      int alert_parent_frozen,
+                                      const char *subject_cmd_sha256,
+                                      const char *parent_cmd_sha256) {
+  if (!s_db || !candidate_id || !candidate_id[0] || !record_sha256 || !record_sha256[0]) {
+    return;
+  }
+  sqlite3_int64 dv = 0;
+  if (sqlite_read_data_version(&dv) != 0) return;
+  if (s_recent_commits_data_version == 0 || dv != s_recent_commits_data_version) {
+    recent_commit_clear_all();
+    s_recent_commits_data_version = dv;
+  }
+  RecentCommitSlot *slot = NULL;
+  for (size_t i = 0u; i < sizeof(s_recent_commits) / sizeof(s_recent_commits[0]); ++i) {
+    if (s_recent_commits[i].valid &&
+        strcmp(s_recent_commits[i].candidate_id, candidate_id) == 0) {
+      slot = &s_recent_commits[i];
+      break;
+    }
+  }
+  if (!slot) {
+    slot = &s_recent_commits[s_recent_commits_pos];
+    s_recent_commits_pos =
+        (s_recent_commits_pos + 1u) %
+        (uint32_t)(sizeof(s_recent_commits) / sizeof(s_recent_commits[0]));
+  }
+  memset(slot, 0, sizeof(*slot));
+  slot->valid = 1u;
+  slot->alert_parent_frozen = alert_parent_frozen ? 1u : 0u;
+  copy_s(slot->candidate_id, sizeof(slot->candidate_id), candidate_id);
+  copy_s(slot->record_sha256, sizeof(slot->record_sha256), record_sha256);
+  if (subject_cmd_sha256 && subject_cmd_sha256[0]) {
+    copy_s(slot->subject_cmd_sha256, sizeof(slot->subject_cmd_sha256), subject_cmd_sha256);
+  }
+  if (parent_cmd_sha256 && parent_cmd_sha256[0]) {
+    copy_s(slot->parent_cmd_sha256, sizeof(slot->parent_cmd_sha256), parent_cmd_sha256);
+  }
 }
 
 /* A source event id is sufficient when carried through enrichment.  Without
@@ -6063,14 +6319,15 @@ static void record_candidate_write_failure(const EdrBehaviorRecord *r, int64_t t
 
 static int sqlite_record_candidate(const EdrBehaviorRecord *r, const char *candidate_id,
                                    uint32_t pre_count, int64_t post_until_ns, int activation_gap,
-                                   RetainedAlertParentContext *alert_parent, int tx_owned) {
+                                   RetainedAlertParentContext *alert_parent, int tx_owned,
+                                   int skip_base_upserts) {
   EvidenceProcessGeneration generation;
   int generation_known;
   const char *generation_source, *value_reason;
   char subject_command[80] = "", parent_command[80] = "";
   char normalized_command[EDR_BR_STR_LONG];
   char script_path[EDR_BR_STR_LONG];
-  int normalized_command_truncated;
+  int normalized_command_truncated = 0;
   if (!s_db || !r) {
     set_error("evidence cache database unavailable");
     return -1;
@@ -6078,10 +6335,15 @@ static int sqlite_record_candidate(const EdrBehaviorRecord *r, const char *candi
   generation_known = record_process_generation(r, &generation);
   generation_source = generation_known ? record_process_generation_source(r) : "";
   int value_class = candidate_value_class(r, pre_count, generation_known, &value_reason);
-  normalized_command_truncated = edr_p0_normalize_command_for_evidence(
-      r->cmdline, normalized_command, sizeof(normalized_command));
-  (void)edr_p0_extract_script_path(r->cmdline, script_path,
-                                   sizeof(script_path));
+  if (!skip_base_upserts) {
+    normalized_command_truncated = edr_p0_normalize_command_for_evidence(
+        r->cmdline, normalized_command, sizeof(normalized_command));
+    (void)edr_p0_extract_script_path(r->cmdline, script_path,
+                                     sizeof(script_path));
+  } else {
+    normalized_command[0] = '\0';
+    script_path[0] = '\0';
+  }
   char computed_candidate_id[160];
   if (!candidate_id || !candidate_id[0]) {
     candidate_id_for(r, computed_candidate_id, sizeof(computed_candidate_id));
@@ -6132,12 +6394,19 @@ static int sqlite_record_candidate(const EdrBehaviorRecord *r, const char *candi
   }
   if (candidate_existing) post_until_ns = sqlite3_column_int64(prior, 0);
   sqlite3_finalize(prior);
+  if (skip_base_upserts && !candidate_existing) {
+    skip_base_upserts = 0;
+    normalized_command_truncated = edr_p0_normalize_command_for_evidence(
+        r->cmdline, normalized_command, sizeof(normalized_command));
+    (void)edr_p0_extract_script_path(r->cmdline, script_path,
+                                     sizeof(script_path));
+  }
   ContextWindowPlan window_plan = {0};
   if (sqlite_retention_clock_stage() != 0) {
     sqlite_rollback_silent();
     return -1;
   }
-  if (upsert_process_sqlite(r) != 0) {
+  if (!skip_base_upserts && upsert_process_sqlite(r) != 0) {
     sqlite_rollback_silent();
     return -1;
   }
@@ -6158,152 +6427,183 @@ static int sqlite_record_candidate(const EdrBehaviorRecord *r, const char *candi
     alert_parent->command_dependency_missing = 1;
   free(parent_identity);
   if (dependency_rc) { sqlite_rollback_silent(); set_error("command dependency lookup failed"); return -1; }
-  const char *sql =
-      "INSERT INTO p0_candidates(candidate_id,endpoint_id,tenant_id,event_time_ns,type,pid,ppid,"
-      "process_name,exe_path,cmdline,file_path,dns_query,net_dst,net_dport,reg_key_path,"
-      "reg_value_name,reg_op,detection_context,context_pre_count,context_post_until_ns,created_ns,"
-      "process_start_key,process_creation_filetime_100ns,process_generation_source,"
-      "source_completeness,source_truncated_fields,normalized_command,normalized_command_truncated,script_path,exe_hash,"
-      "username,user_sid,identity_source,identity_quality,retention_policy_version,retention_value_class,retention_value_reason,subject_command_fact_id,parent_command_fact_id) "
-      "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?) "
-      "ON CONFLICT(candidate_id) DO UPDATE SET "
-      "tenant_id=CASE WHEN excluded.tenant_id<>'' THEN excluded.tenant_id ELSE p0_candidates.tenant_id END,"
-      /* A frozen alert's time is part of its source query identity. Older
-       * provider enrichment still belongs in the mutable bundle/aliases; it
-       * cannot move the immutable snapshot or renew its residence floor. */
-      "event_time_ns=CASE WHEN p0_candidates.alert_context_protect_until_active_ms>0 THEN p0_candidates.event_time_ns "
-      "WHEN p0_candidates.event_time_ns=0 THEN excluded.event_time_ns "
-      "WHEN excluded.event_time_ns=0 THEN p0_candidates.event_time_ns "
-      "ELSE MIN(p0_candidates.event_time_ns,excluded.event_time_ns) END,"
-      "type=CASE WHEN excluded.type<>0 THEN excluded.type ELSE p0_candidates.type END,"
-      "pid=CASE WHEN excluded.pid<>0 THEN excluded.pid ELSE p0_candidates.pid END,"
-      "ppid=CASE WHEN excluded.ppid<>0 THEN excluded.ppid ELSE p0_candidates.ppid END,"
-      "process_name=CASE WHEN excluded.process_name<>'' THEN excluded.process_name ELSE p0_candidates.process_name END,"
-      "exe_path=CASE WHEN excluded.exe_path<>'' THEN excluded.exe_path ELSE p0_candidates.exe_path END,"
-      "cmdline=CASE WHEN excluded.cmdline<>'' THEN excluded.cmdline ELSE p0_candidates.cmdline END,"
-      "file_path=CASE WHEN excluded.file_path<>'' THEN excluded.file_path ELSE p0_candidates.file_path END,"
-      "dns_query=CASE WHEN excluded.dns_query<>'' THEN excluded.dns_query ELSE p0_candidates.dns_query END,"
-      "net_dst=CASE WHEN excluded.net_dst<>'' THEN excluded.net_dst ELSE p0_candidates.net_dst END,"
-      "net_dport=CASE WHEN excluded.net_dport<>0 THEN excluded.net_dport ELSE p0_candidates.net_dport END,"
-      "reg_key_path=CASE WHEN excluded.reg_key_path<>'' THEN excluded.reg_key_path ELSE p0_candidates.reg_key_path END,"
-      "reg_value_name=CASE WHEN excluded.reg_value_name<>'' THEN excluded.reg_value_name ELSE p0_candidates.reg_value_name END,"
-      "reg_op=CASE WHEN excluded.reg_op<>'' THEN excluded.reg_op ELSE p0_candidates.reg_op END,"
-      "detection_context=CASE WHEN excluded.detection_context<>'' THEN excluded.detection_context ELSE p0_candidates.detection_context END,"
-      "context_pre_count=p0_candidates.context_pre_count,"
-      "context_post_until_ns=p0_candidates.context_post_until_ns,"
-      "created_ns=p0_candidates.created_ns,"
-      "process_start_key=CASE WHEN excluded.process_start_key<>'' AND excluded.process_start_key<>'0' THEN excluded.process_start_key ELSE p0_candidates.process_start_key END,"
-      "process_creation_filetime_100ns=CASE WHEN excluded.process_creation_filetime_100ns<>'' AND excluded.process_creation_filetime_100ns<>'0' THEN excluded.process_creation_filetime_100ns ELSE p0_candidates.process_creation_filetime_100ns END,"
-      "process_generation_source=CASE WHEN excluded.process_generation_source<>'' THEN excluded.process_generation_source ELSE p0_candidates.process_generation_source END,"
-      "source_completeness=CASE WHEN p0_candidates.source_completeness='' THEN excluded.source_completeness "
-      "WHEN (CASE excluded.source_completeness WHEN 'COMPLETE' THEN 7 WHEN 'COALESCED' THEN 6 "
-      "WHEN 'CORRELATION_MISSING' THEN 5 WHEN 'ENRICHMENT_ONLY' THEN 4 WHEN 'TRUNCATED' THEN 3 "
-      "WHEN 'NOT_EVALUABLE' THEN 2 WHEN 'COALESCE_BACKPRESSURE' THEN 1 ELSE 0 END) > "
-      "(CASE p0_candidates.source_completeness WHEN 'COMPLETE' THEN 7 WHEN 'COALESCED' THEN 6 "
-      "WHEN 'CORRELATION_MISSING' THEN 5 WHEN 'ENRICHMENT_ONLY' THEN 4 WHEN 'TRUNCATED' THEN 3 "
-      "WHEN 'NOT_EVALUABLE' THEN 2 WHEN 'COALESCE_BACKPRESSURE' THEN 1 ELSE 0 END) "
-      "THEN excluded.source_completeness ELSE p0_candidates.source_completeness END,"
-      "source_truncated_fields=CASE WHEN p0_candidates.source_completeness='' THEN excluded.source_truncated_fields "
-      "WHEN (CASE excluded.source_completeness WHEN 'COMPLETE' THEN 7 WHEN 'COALESCED' THEN 6 "
-      "WHEN 'CORRELATION_MISSING' THEN 5 WHEN 'ENRICHMENT_ONLY' THEN 4 WHEN 'TRUNCATED' THEN 3 "
-      "WHEN 'NOT_EVALUABLE' THEN 2 WHEN 'COALESCE_BACKPRESSURE' THEN 1 ELSE 0 END) > "
-      "(CASE p0_candidates.source_completeness WHEN 'COMPLETE' THEN 7 WHEN 'COALESCED' THEN 6 "
-      "WHEN 'CORRELATION_MISSING' THEN 5 WHEN 'ENRICHMENT_ONLY' THEN 4 WHEN 'TRUNCATED' THEN 3 "
-      "WHEN 'NOT_EVALUABLE' THEN 2 WHEN 'COALESCE_BACKPRESSURE' THEN 1 ELSE 0 END) "
-      "THEN excluded.source_truncated_fields ELSE p0_candidates.source_truncated_fields END,"
-      "normalized_command=CASE WHEN excluded.normalized_command<>'' THEN excluded.normalized_command ELSE p0_candidates.normalized_command END,"
-      "normalized_command_truncated=CASE WHEN excluded.normalized_command<>'' THEN excluded.normalized_command_truncated ELSE p0_candidates.normalized_command_truncated END,"
-      "script_path=CASE WHEN excluded.script_path<>'' THEN excluded.script_path ELSE p0_candidates.script_path END,"
-      "exe_hash=CASE WHEN excluded.exe_hash<>'' THEN excluded.exe_hash ELSE p0_candidates.exe_hash END,"
-      "username=CASE WHEN excluded.username<>'' THEN excluded.username ELSE p0_candidates.username END,"
-      "user_sid=CASE WHEN excluded.user_sid<>'' THEN excluded.user_sid ELSE p0_candidates.user_sid END,"
-      "identity_source=CASE WHEN excluded.identity_source<>'' THEN excluded.identity_source ELSE p0_candidates.identity_source END,"
-      "identity_quality=CASE WHEN excluded.identity_quality<>'' THEN excluded.identity_quality ELSE p0_candidates.identity_quality END,"
-      "retention_value_reason=CASE WHEN p0_candidates.retention_policy_version=1 AND p0_candidates.retention_value_class=1 AND excluded.retention_value_class=2 THEN excluded.retention_value_reason ELSE p0_candidates.retention_value_reason END,"
-      "retention_value_class=CASE WHEN p0_candidates.retention_policy_version=1 AND p0_candidates.retention_value_class=1 THEN MAX(p0_candidates.retention_value_class,excluded.retention_value_class) ELSE p0_candidates.retention_value_class END,"
-      "subject_command_fact_id=CASE WHEN excluded.subject_command_fact_id<>'' THEN excluded.subject_command_fact_id ELSE p0_candidates.subject_command_fact_id END,"
-      "parent_command_fact_id=CASE WHEN excluded.parent_command_fact_id<>'' THEN excluded.parent_command_fact_id ELSE p0_candidates.parent_command_fact_id END;";
-  sqlite3_stmt *st = cache_stmt_get(&s_cached_stmts.upsert_candidate, sql);
-  if (!st) {
-    set_error("prepare p0_candidates failed");
-    sqlite_rollback_silent();
-    return -1;
-  }
-  bind_text(st, 1, candidate_id);
-  bind_text(st, 2, r ? r->endpoint_id : "");
-  bind_text(st, 3, r ? r->tenant_id : "");
-  sqlite3_bind_int64(st, 4, (sqlite3_int64)record_time_ns(r));
-  sqlite3_bind_int64(st, 5, (sqlite3_int64)(r ? r->type : 0));
-  sqlite3_bind_int64(st, 6, (sqlite3_int64)(r ? r->pid : 0u));
-  sqlite3_bind_int64(st, 7, (sqlite3_int64)(r ? r->ppid : 0u));
-  bind_text(st, 8, r ? r->process_name : "");
-  bind_text(st, 9, r ? r->exe_path : "");
-  bind_text(st, 10, r ? r->cmdline : "");
-  bind_text(st, 11, r ? r->file_path : "");
-  bind_text(st, 12, r ? r->dns_query : "");
-  bind_text(st, 13, r ? r->net_dst : "");
-  sqlite3_bind_int64(st, 14, (sqlite3_int64)(r ? r->net_dport : 0u));
-  bind_text(st, 15, r ? r->reg_key_path : "");
-  bind_text(st, 16, r ? r->reg_value_name : "");
-  bind_text(st, 17, r ? r->reg_op : "");
-  bind_text(st, 18, r ? r->detection_context : "");
-  sqlite3_bind_int64(st, 19, (sqlite3_int64)pre_count);
-  sqlite3_bind_int64(st, 20, (sqlite3_int64)post_until_ns);
-  sqlite3_bind_int64(st, 21, (sqlite3_int64)now_unix_ns());
-  char start_key_text[32];
-  char creation_text[32];
-  sqlite_u64_decimal(generation_known ? generation.process_start_key : 0u, start_key_text);
-  sqlite_u64_decimal(generation_known ? generation.creation_filetime_100ns : 0u,
-                     creation_text);
-  bind_text(st, 22, start_key_text);
-  bind_text(st, 23, creation_text);
-  bind_text(st, 24, generation_source);
-  bind_text(st, 25, r->source_completeness);
-  bind_text(st, 26, r->source_truncated_fields);
-  bind_text(st, 27, normalized_command);
-  sqlite3_bind_int(st, 28, normalized_command_truncated);
-  bind_text(st, 29, script_path);
-  bind_text(st, 30, r->exe_hash);
-  bind_text(st, 31, r->username);
-  bind_text(st, 32, r->user_sid);
-  bind_text(st, 33, r->identity_source);
-  bind_text(st, 34, r->identity_quality);
-  sqlite3_bind_int(st, 35, value_class);
-  bind_text(st, 36, value_reason);
-  bind_text(st, 37, subject_command);
-  bind_text(st, 38, parent_command);
-  if (sqlite3_step(st) != SQLITE_DONE) {
-    if (sqlite3_extended_errcode(s_db) == SQLITE_CONSTRAINT_TRIGGER &&
-        strcmp(sqlite3_errmsg(s_db), "frozen parent floor or query identity changed") == 0) {
-      s_persistence_failure = EDR_EVIDENCE_FAILURE_INVALID;
-      set_error("candidate enrichment conflicts with frozen alert identity");
-    } else {
-      set_error("insert p0_candidates failed");
-    }
-    cache_stmt_release(st);
-    sqlite_rollback_silent();
-    return -1;
-  }
-  cache_stmt_release(st);
-  if (upsert_file_sqlite(r) != 0 || upsert_network_sqlite(r) != 0 ||
-      upsert_registry_sqlite(r) != 0) {
-    sqlite_rollback_silent();
-    return -1;
-  }
-  char *manifest = NULL;
-  int manifest_unchanged = 0;
-  if (build_context_manifest_json(r, candidate_id, pre_count, post_until_ns, &manifest, &manifest_unchanged) != 0) {
-    sqlite_rollback_silent();
-    return -1;
-  }
   int artifact_rc = 0;
   unsigned bundle_written = 0u;
-  if (!manifest_unchanged) {
-    artifact_rc = insert_artifact_sqlite(r, candidate_id, "p0_context_bundle", "", "", manifest,
-                                         "local_manifest");
-    if (artifact_rc == 0) bundle_written = 1u;
+  if (skip_base_upserts) {
+    if (subject_command[0] || parent_command[0]) {
+      sqlite3_stmt *cmd_st = cache_stmt_get(&s_cached_stmts.update_candidate_cmd_facts,
+          "UPDATE p0_candidates SET "
+          "subject_command_fact_id=CASE WHEN ?1<>'' THEN ?1 ELSE subject_command_fact_id END,"
+          "parent_command_fact_id=CASE WHEN ?2<>'' THEN ?2 ELSE parent_command_fact_id END "
+          "WHERE candidate_id=?3;");
+      if (!cmd_st) {
+        set_error("prepare p0_candidates failed");
+        sqlite_rollback_silent();
+        return -1;
+      }
+      bind_text(cmd_st, 1, subject_command);
+      bind_text(cmd_st, 2, parent_command);
+      bind_text(cmd_st, 3, candidate_id);
+      if (sqlite3_step(cmd_st) != SQLITE_DONE || sqlite3_changes(s_db) != 1) {
+        if (sqlite3_extended_errcode(s_db) == SQLITE_CONSTRAINT_TRIGGER &&
+            strcmp(sqlite3_errmsg(s_db), "frozen parent floor or query identity changed") == 0) {
+          s_persistence_failure = EDR_EVIDENCE_FAILURE_INVALID;
+          set_error("candidate enrichment conflicts with frozen alert identity");
+        } else {
+          set_error("insert p0_candidates failed");
+        }
+        cache_stmt_release(cmd_st);
+        sqlite_rollback_silent();
+        return -1;
+      }
+      cache_stmt_release(cmd_st);
+    }
+  } else {
+    const char *sql =
+        "INSERT INTO p0_candidates(candidate_id,endpoint_id,tenant_id,event_time_ns,type,pid,ppid,"
+        "process_name,exe_path,cmdline,file_path,dns_query,net_dst,net_dport,reg_key_path,"
+        "reg_value_name,reg_op,detection_context,context_pre_count,context_post_until_ns,created_ns,"
+        "process_start_key,process_creation_filetime_100ns,process_generation_source,"
+        "source_completeness,source_truncated_fields,normalized_command,normalized_command_truncated,script_path,exe_hash,"
+        "username,user_sid,identity_source,identity_quality,retention_policy_version,retention_value_class,retention_value_reason,subject_command_fact_id,parent_command_fact_id) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?) "
+        "ON CONFLICT(candidate_id) DO UPDATE SET "
+        "tenant_id=CASE WHEN excluded.tenant_id<>'' THEN excluded.tenant_id ELSE p0_candidates.tenant_id END,"
+        /* A frozen alert's time is part of its source query identity. Older
+         * provider enrichment still belongs in the mutable bundle/aliases; it
+         * cannot move the immutable snapshot or renew its residence floor. */
+        "event_time_ns=CASE WHEN p0_candidates.alert_context_protect_until_active_ms>0 THEN p0_candidates.event_time_ns "
+        "WHEN p0_candidates.event_time_ns=0 THEN excluded.event_time_ns "
+        "WHEN excluded.event_time_ns=0 THEN p0_candidates.event_time_ns "
+        "ELSE MIN(p0_candidates.event_time_ns,excluded.event_time_ns) END,"
+        "type=CASE WHEN excluded.type<>0 THEN excluded.type ELSE p0_candidates.type END,"
+        "pid=CASE WHEN excluded.pid<>0 THEN excluded.pid ELSE p0_candidates.pid END,"
+        "ppid=CASE WHEN excluded.ppid<>0 THEN excluded.ppid ELSE p0_candidates.ppid END,"
+        "process_name=CASE WHEN excluded.process_name<>'' THEN excluded.process_name ELSE p0_candidates.process_name END,"
+        "exe_path=CASE WHEN excluded.exe_path<>'' THEN excluded.exe_path ELSE p0_candidates.exe_path END,"
+        "cmdline=CASE WHEN excluded.cmdline<>'' THEN excluded.cmdline ELSE p0_candidates.cmdline END,"
+        "file_path=CASE WHEN excluded.file_path<>'' THEN excluded.file_path ELSE p0_candidates.file_path END,"
+        "dns_query=CASE WHEN excluded.dns_query<>'' THEN excluded.dns_query ELSE p0_candidates.dns_query END,"
+        "net_dst=CASE WHEN excluded.net_dst<>'' THEN excluded.net_dst ELSE p0_candidates.net_dst END,"
+        "net_dport=CASE WHEN excluded.net_dport<>0 THEN excluded.net_dport ELSE p0_candidates.net_dport END,"
+        "reg_key_path=CASE WHEN excluded.reg_key_path<>'' THEN excluded.reg_key_path ELSE p0_candidates.reg_key_path END,"
+        "reg_value_name=CASE WHEN excluded.reg_value_name<>'' THEN excluded.reg_value_name ELSE p0_candidates.reg_value_name END,"
+        "reg_op=CASE WHEN excluded.reg_op<>'' THEN excluded.reg_op ELSE p0_candidates.reg_op END,"
+        "detection_context=CASE WHEN excluded.detection_context<>'' THEN excluded.detection_context ELSE p0_candidates.detection_context END,"
+        "context_pre_count=p0_candidates.context_pre_count,"
+        "context_post_until_ns=p0_candidates.context_post_until_ns,"
+        "created_ns=p0_candidates.created_ns,"
+        "process_start_key=CASE WHEN excluded.process_start_key<>'' AND excluded.process_start_key<>'0' THEN excluded.process_start_key ELSE p0_candidates.process_start_key END,"
+        "process_creation_filetime_100ns=CASE WHEN excluded.process_creation_filetime_100ns<>'' AND excluded.process_creation_filetime_100ns<>'0' THEN excluded.process_creation_filetime_100ns ELSE p0_candidates.process_creation_filetime_100ns END,"
+        "process_generation_source=CASE WHEN excluded.process_generation_source<>'' THEN excluded.process_generation_source ELSE p0_candidates.process_generation_source END,"
+        "source_completeness=CASE WHEN p0_candidates.source_completeness='' THEN excluded.source_completeness "
+        "WHEN (CASE excluded.source_completeness WHEN 'COMPLETE' THEN 7 WHEN 'COALESCED' THEN 6 "
+        "WHEN 'CORRELATION_MISSING' THEN 5 WHEN 'ENRICHMENT_ONLY' THEN 4 WHEN 'TRUNCATED' THEN 3 "
+        "WHEN 'NOT_EVALUABLE' THEN 2 WHEN 'COALESCE_BACKPRESSURE' THEN 1 ELSE 0 END) > "
+        "(CASE p0_candidates.source_completeness WHEN 'COMPLETE' THEN 7 WHEN 'COALESCED' THEN 6 "
+        "WHEN 'CORRELATION_MISSING' THEN 5 WHEN 'ENRICHMENT_ONLY' THEN 4 WHEN 'TRUNCATED' THEN 3 "
+        "WHEN 'NOT_EVALUABLE' THEN 2 WHEN 'COALESCE_BACKPRESSURE' THEN 1 ELSE 0 END) "
+        "THEN excluded.source_completeness ELSE p0_candidates.source_completeness END,"
+        "source_truncated_fields=CASE WHEN p0_candidates.source_completeness='' THEN excluded.source_truncated_fields "
+        "WHEN (CASE excluded.source_completeness WHEN 'COMPLETE' THEN 7 WHEN 'COALESCED' THEN 6 "
+        "WHEN 'CORRELATION_MISSING' THEN 5 WHEN 'ENRICHMENT_ONLY' THEN 4 WHEN 'TRUNCATED' THEN 3 "
+        "WHEN 'NOT_EVALUABLE' THEN 2 WHEN 'COALESCE_BACKPRESSURE' THEN 1 ELSE 0 END) > "
+        "(CASE p0_candidates.source_completeness WHEN 'COMPLETE' THEN 7 WHEN 'COALESCED' THEN 6 "
+        "WHEN 'CORRELATION_MISSING' THEN 5 WHEN 'ENRICHMENT_ONLY' THEN 4 WHEN 'TRUNCATED' THEN 3 "
+        "WHEN 'NOT_EVALUABLE' THEN 2 WHEN 'COALESCE_BACKPRESSURE' THEN 1 ELSE 0 END) "
+        "THEN excluded.source_truncated_fields ELSE p0_candidates.source_truncated_fields END,"
+        "normalized_command=CASE WHEN excluded.normalized_command<>'' THEN excluded.normalized_command ELSE p0_candidates.normalized_command END,"
+        "normalized_command_truncated=CASE WHEN excluded.normalized_command<>'' THEN excluded.normalized_command_truncated ELSE p0_candidates.normalized_command_truncated END,"
+        "script_path=CASE WHEN excluded.script_path<>'' THEN excluded.script_path ELSE p0_candidates.script_path END,"
+        "exe_hash=CASE WHEN excluded.exe_hash<>'' THEN excluded.exe_hash ELSE p0_candidates.exe_hash END,"
+        "username=CASE WHEN excluded.username<>'' THEN excluded.username ELSE p0_candidates.username END,"
+        "user_sid=CASE WHEN excluded.user_sid<>'' THEN excluded.user_sid ELSE p0_candidates.user_sid END,"
+        "identity_source=CASE WHEN excluded.identity_source<>'' THEN excluded.identity_source ELSE p0_candidates.identity_source END,"
+        "identity_quality=CASE WHEN excluded.identity_quality<>'' THEN excluded.identity_quality ELSE p0_candidates.identity_quality END,"
+        "retention_value_reason=CASE WHEN p0_candidates.retention_policy_version=1 AND p0_candidates.retention_value_class=1 AND excluded.retention_value_class=2 THEN excluded.retention_value_reason ELSE p0_candidates.retention_value_reason END,"
+        "retention_value_class=CASE WHEN p0_candidates.retention_policy_version=1 AND p0_candidates.retention_value_class=1 THEN MAX(p0_candidates.retention_value_class,excluded.retention_value_class) ELSE p0_candidates.retention_value_class END,"
+        "subject_command_fact_id=CASE WHEN excluded.subject_command_fact_id<>'' THEN excluded.subject_command_fact_id ELSE p0_candidates.subject_command_fact_id END,"
+        "parent_command_fact_id=CASE WHEN excluded.parent_command_fact_id<>'' THEN excluded.parent_command_fact_id ELSE p0_candidates.parent_command_fact_id END;";
+    sqlite3_stmt *st = cache_stmt_get(&s_cached_stmts.upsert_candidate, sql);
+    if (!st) {
+      set_error("prepare p0_candidates failed");
+      sqlite_rollback_silent();
+      return -1;
+    }
+    bind_text(st, 1, candidate_id);
+    bind_text(st, 2, r ? r->endpoint_id : "");
+    bind_text(st, 3, r ? r->tenant_id : "");
+    sqlite3_bind_int64(st, 4, (sqlite3_int64)record_time_ns(r));
+    sqlite3_bind_int64(st, 5, (sqlite3_int64)(r ? r->type : 0));
+    sqlite3_bind_int64(st, 6, (sqlite3_int64)(r ? r->pid : 0u));
+    sqlite3_bind_int64(st, 7, (sqlite3_int64)(r ? r->ppid : 0u));
+    bind_text(st, 8, r ? r->process_name : "");
+    bind_text(st, 9, r ? r->exe_path : "");
+    bind_text(st, 10, r ? r->cmdline : "");
+    bind_text(st, 11, r ? r->file_path : "");
+    bind_text(st, 12, r ? r->dns_query : "");
+    bind_text(st, 13, r ? r->net_dst : "");
+    sqlite3_bind_int64(st, 14, (sqlite3_int64)(r ? r->net_dport : 0u));
+    bind_text(st, 15, r ? r->reg_key_path : "");
+    bind_text(st, 16, r ? r->reg_value_name : "");
+    bind_text(st, 17, r ? r->reg_op : "");
+    bind_text(st, 18, r ? r->detection_context : "");
+    sqlite3_bind_int64(st, 19, (sqlite3_int64)pre_count);
+    sqlite3_bind_int64(st, 20, (sqlite3_int64)post_until_ns);
+    sqlite3_bind_int64(st, 21, (sqlite3_int64)now_unix_ns());
+    char start_key_text[32];
+    char creation_text[32];
+    sqlite_u64_decimal(generation_known ? generation.process_start_key : 0u, start_key_text);
+    sqlite_u64_decimal(generation_known ? generation.creation_filetime_100ns : 0u,
+                       creation_text);
+    bind_text(st, 22, start_key_text);
+    bind_text(st, 23, creation_text);
+    bind_text(st, 24, generation_source);
+    bind_text(st, 25, r->source_completeness);
+    bind_text(st, 26, r->source_truncated_fields);
+    bind_text(st, 27, normalized_command);
+    sqlite3_bind_int(st, 28, normalized_command_truncated);
+    bind_text(st, 29, script_path);
+    bind_text(st, 30, r->exe_hash);
+    bind_text(st, 31, r->username);
+    bind_text(st, 32, r->user_sid);
+    bind_text(st, 33, r->identity_source);
+    bind_text(st, 34, r->identity_quality);
+    sqlite3_bind_int(st, 35, value_class);
+    bind_text(st, 36, value_reason);
+    bind_text(st, 37, subject_command);
+    bind_text(st, 38, parent_command);
+    if (sqlite3_step(st) != SQLITE_DONE) {
+      if (sqlite3_extended_errcode(s_db) == SQLITE_CONSTRAINT_TRIGGER &&
+          strcmp(sqlite3_errmsg(s_db), "frozen parent floor or query identity changed") == 0) {
+        s_persistence_failure = EDR_EVIDENCE_FAILURE_INVALID;
+        set_error("candidate enrichment conflicts with frozen alert identity");
+      } else {
+        set_error("insert p0_candidates failed");
+      }
+      cache_stmt_release(st);
+      sqlite_rollback_silent();
+      return -1;
+    }
+    cache_stmt_release(st);
+    if (upsert_file_sqlite(r) != 0 || upsert_network_sqlite(r) != 0 ||
+        upsert_registry_sqlite(r) != 0) {
+      sqlite_rollback_silent();
+      return -1;
+    }
+    char *manifest = NULL;
+    int manifest_unchanged = 0;
+    if (build_context_manifest_json(r, candidate_id, pre_count, post_until_ns, &manifest, &manifest_unchanged) != 0) {
+      sqlite_rollback_silent();
+      return -1;
+    }
+    if (!manifest_unchanged) {
+      artifact_rc = insert_artifact_sqlite(r, candidate_id, "p0_context_bundle", "", "", manifest,
+                                           "local_manifest");
+      if (artifact_rc == 0) bundle_written = 1u;
+    }
+    cJSON_free(manifest);
   }
-  cJSON_free(manifest);
   unsigned parent_facts = 0u, parent_refs = 0u;
   if (artifact_rc != 0 || (alert_parent && sqlite_record_alert_parent_context(r,
           candidate_id, alert_parent, parent_command, &parent_facts, &parent_refs) != 0)) {
@@ -6313,6 +6613,7 @@ static int sqlite_record_candidate(const EdrBehaviorRecord *r, const char *candi
   /* Grant a minimum residence only when this transaction first freezes the
    * exact source's parent ref. Replays, ordinary upserts and queries never
    * renew a protection, and historical zero rows are not backfilled. */
+  sqlite3_stmt *st = NULL;
   if (parent_refs) {
     uint64_t duration = (uint64_t)s_status.selected_retention_hours * 3600000u;
     if (!duration || s_retention_clock.pending_ms > (uint64_t)INT64_MAX - duration) {
@@ -7005,6 +7306,7 @@ static int sqlite_maintenance(int defer_reclaim) {
   EvidenceMaintenanceSlice slice={evidence_cache_clock_ns()+20000000ULL,
       4u*EDR_EVIDENCE_MANIFEST_MAX_BYTES,4096u};
   s_status.maintenance_runs++;
+  recent_commit_clear_all();
   s_retirement_continuation=0;
   int result = 0, trim_memory, pressure_range_exhausted = 0;
   int size_state = db_size_over_limit();
@@ -8423,6 +8725,7 @@ static void evidence_cache_close_locked(void) {
     }
     s_db = NULL;
   }
+  recent_commit_clear_all();
 #endif
   s_status.db_open = 0;
 }
@@ -10188,6 +10491,37 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
       s_status.hot_ring_ingested++;
       goto done;
     }
+    const RecentCommitSlot *recent = recent_commit_lookup_locked(candidate_id);
+    if (recent && recent->alert_parent_frozen) {
+      char record_sha256[65] = "";
+      candidate_record_digest_locked(r, ts, record_sha256);
+      if (strcmp(recent->record_sha256, record_sha256) == 0) {
+        candidate_existing = 1;
+        candidate_reused = 1;
+        context_candidate_count = context_exclude_trigger_owner(
+            context_candidate_ids, context_candidate_count, candidate_id);
+        edr_validation_trace_event(r, "local_retention", "candidate_committed");
+        candidate_dedupe_admit(r, ts, candidate_id);
+        s_status.candidate_deduped++;
+        s_status.candidate_reused++;
+        context_ring_capture(r);
+        s_status.hot_ring_ingested++;
+        ring_record(r);
+        if (context_candidate_count > 0u) {
+          uint32_t context_artifacts_written = 0u;
+          if (sqlite_record_budgeted_context_artifacts(
+                  r, context_candidate_ids, context_candidate_count, ts,
+                  context_write_class, &context_artifacts_written) != 0) {
+            record_persistence_failure(r, ts, 0, s_persistence_failure);
+            s_status.records_dropped++;
+          } else {
+            s_status.artifacts_written += context_artifacts_written;
+            edr_validation_trace_event(r, "local_retention", "context_committed");
+          }
+        }
+        goto done;
+      }
+    }
     /* Exact source ownership wins over a provider alias. The alert writer
      * and the parent reader both address this durable key, including after
      * reopen. Never route its later ordinary copy to a different candidate. */
@@ -10227,7 +10561,7 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
       goto done;
     }
     s_persistence_failure = EDR_EVIDENCE_FAILURE_STORAGE;
-    int candidate_result = sqlite_record_candidate(r, candidate_id, pre_count, post_until_ns, activation_gap, NULL, 0);
+    int candidate_result = sqlite_record_candidate(r, candidate_id, pre_count, post_until_ns, activation_gap, NULL, 0, 0);
     if (candidate_result != 0) {
       record_candidate_write_failure(r, ts, candidate_result);
       s_status.candidate_rejected++;
@@ -10236,6 +10570,11 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
       context_ring_capture(r);
       s_status.hot_ring_ingested++;
       goto done;
+    }
+    if (!recent_commit_bypass()) {
+      char record_sha256[65] = "";
+      candidate_record_digest_locked(r, ts, record_sha256);
+      recent_commit_record_locked(candidate_id, record_sha256, 0, "", "");
     }
     edr_validation_trace_event(r, "local_retention", "candidate_committed");
     if (!candidate_existing) {
@@ -10407,6 +10746,22 @@ int edr_local_evidence_cache_record_alert_context(const EdrBehaviorRecord *r,
   char candidate[160]; candidate_id_for(r, candidate, sizeof(candidate));
   s_status.candidate_requests++;
   int candidate_result = -1;
+  char record_sha256[65] = "", subj_cmd_sha256[65] = "", par_cmd_sha256[65] = "";
+  candidate_record_digest_locked(r, ts, record_sha256);
+  candidate_sha256_hex_or_empty(subject_command && subject_command[0] ? subject_command : "",
+                                subj_cmd_sha256);
+  candidate_sha256_hex_or_empty(
+      (context->parent_known && parent_command && parent_command[0]) ? parent_command : "",
+      par_cmd_sha256);
+  const RecentCommitSlot *recent = recent_commit_lookup_locked(candidate);
+  if (!command_failed && s_db && recent && recent->alert_parent_frozen &&
+      strcmp(recent->record_sha256, record_sha256) == 0 &&
+      strcmp(recent->subject_cmd_sha256, subj_cmd_sha256) == 0 &&
+      strcmp(recent->parent_cmd_sha256, par_cmd_sha256) == 0) {
+    edr_validation_trace_event(r, "local_retention", "alert_parent_context_committed");
+    result = 0;
+    goto finished;
+  }
   int exists = s_db ? sqlite_candidate_exists(candidate) : -1;
   s_persistence_failure = !s_db ? EDR_EVIDENCE_FAILURE_NO_DATABASE : EDR_EVIDENCE_FAILURE_STORAGE;
   if (!s_db || exists < 0) goto rejected;
@@ -10417,6 +10772,8 @@ int edr_local_evidence_cache_record_alert_context(const EdrBehaviorRecord *r,
   if (!sqlite_write_budget_allow(1u, ts, EVIDENCE_WRITE_CRITICAL_CONTEXT)) {
     s_persistence_failure = EDR_EVIDENCE_FAILURE_WRITE_BUDGET; goto rejected;
   }
+  int skip_base_upserts = (exists && recent && !recent->alert_parent_frozen &&
+                           strcmp(recent->record_sha256, record_sha256) == 0);
   int activation_gap = 0;
   int64_t post_until_ns = context_window_until(ts);
   uint32_t pre_count = context_before_count(r, ts, post_until_ns, &activation_gap);
@@ -10452,7 +10809,7 @@ int edr_local_evidence_cache_record_alert_context(const EdrBehaviorRecord *r,
     }
   }
   s_persistence_failure = EDR_EVIDENCE_FAILURE_STORAGE;
-  candidate_result = sqlite_record_candidate(r, candidate, pre_count, post_until_ns, activation_gap, context, 1);
+  candidate_result = sqlite_record_candidate(r, candidate, pre_count, post_until_ns, activation_gap, context, 1, skip_base_upserts);
   if (candidate_result != 0) {
     s_status.candidate_transaction_failures++; goto rejected;
   }
@@ -10465,6 +10822,8 @@ int edr_local_evidence_cache_record_alert_context(const EdrBehaviorRecord *r,
     evidence_anchor_advance_locked(s_db, s_coverage_agent_epoch, candidate);
 #endif
   }
+  recent_commit_record_locked(candidate, record_sha256, command_failed == 0,
+                              subj_cmd_sha256, par_cmd_sha256);
   if (command_failed) {
     record_persistence_failure(r, ts, 0, EDR_EVIDENCE_FAILURE_STORAGE);
     set_error("alert snapshot retained but a complete command fact was refused");

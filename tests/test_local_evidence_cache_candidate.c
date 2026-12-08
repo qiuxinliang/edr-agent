@@ -12687,6 +12687,239 @@ static void test_alert_command_fact_savepoint_and_reopen_stmt_cleanup(void) {
   free(r);
 }
 
+typedef struct {
+  unsigned commits;
+  unsigned full_candidate_upserts;
+  unsigned cmd_fact_updates;
+  unsigned post_context_inserts;
+} Opt5SqlTrace;
+
+static int opt5_trace_cb(unsigned event, void *opaque, void *stmt, void *detail) {
+  if (event != SQLITE_TRACE_STMT) return 0;
+  /* Skip nested SQLite trigger invocations; SQLITE_TRACE_STMT passes the parent
+   * sqlite3_stmt* with detail starting with "--" for trigger sub-statements. */
+  if (detail && strncmp((const char *)detail, "--", 2) == 0) return 0;
+  Opt5SqlTrace *t = (Opt5SqlTrace *)opaque;
+  const char *sql = sqlite3_sql((sqlite3_stmt *)stmt);
+  if (!sql) return 0;
+  if (!strcmp(sql, "COMMIT;")) t->commits++;
+  else if (!strncmp(sql, "INSERT INTO p0_candidates(", 26)) t->full_candidate_upserts++;
+  else if (!strncmp(sql, "UPDATE p0_candidates SET subject_command_fact_id=", 49)) t->cmd_fact_updates++;
+  else if (!strncmp(sql, "INSERT INTO context_facts(", 26)) t->post_context_inserts++;
+  return 0;
+}
+
+static void test_opt5_recent_commit_fast_paths_and_invalidation(void) {
+  const int64_t now = INT64_C(1700000100000000000);
+  char path[512], win_cid[160], out[4096], sql[512];
+  sqlite3 *db = NULL;
+  EdrBehaviorRecord *win = calloc(1u, sizeof(*win));
+  EdrBehaviorRecord *r = calloc(1u, sizeof(*r));
+  assert(win && r);
+  assert(make_test_sqlite_path(path, sizeof(path)) == 0);
+  cleanup_test_sqlite_path(path);
+
+  edr_local_evidence_cache_test_set_now_unix_ns(now);
+  s_test_monotonic_ns = UINT64_C(1000000000);
+  edr_local_evidence_cache_test_set_retention_monotonic_ms(1000);
+  assert(edr_local_evidence_cache_open(path, 16u, 24u) == 0);
+  sqlite3 *owner = edr_local_evidence_cache_test_sqlite_connection();
+  assert(owner != NULL);
+  edr_pt_cache_init();
+
+  /* Active parent window (pid=99300) so Path 1 child (ppid=99300) emits post_context. */
+  init_floor_parent(win, now - INT64_C(1000000000));
+  win->priority = 0u;
+  win->pid = 99300u; win->process_start_key = 99300u;
+  win->process_creation_filetime_100ns = test_unix_ns_to_filetime((uint64_t)(now - INT64_C(2000000000)));
+  strcpy(win->event_id, "opt5-active-win");
+  strcpy(win->cmdline, "win-parent.exe --active");
+  strcpy(win->detection_context, "{\"severity\":\"P0\"}");
+  edr_behavior_bind_parent_context(win);
+  assert(edr_local_evidence_cache_is_candidate(win) == 1);
+  EdrCommandFacts win_facts = {win->cmdline, win->parent_cmdline};
+  assert(edr_local_evidence_cache_record_alert_context(win, &win_facts) == 0);
+  sqlite_candidate_id_for_source_event(path, win->event_id, win_cid, sizeof(win_cid));
+
+  Opt5SqlTrace trace = {0};
+  assert(sqlite3_trace_v2(owner, SQLITE_TRACE_STMT, opt5_trace_cb, &trace) == SQLITE_OK);
+  EdrEvidenceCacheStatus before, after;
+
+  /* Path 1: record_alert_context -> record_behavior skips candidate SQLite writes
+   * while preserving ring/dedupe counters and post-context to active windows. */
+  init_floor_parent(r, now);
+  r->priority = 0u;
+  r->pid = 99301u; r->ppid = win->pid;
+  r->process_start_key = 99301u;
+  r->process_creation_filetime_100ns = test_unix_ns_to_filetime((uint64_t)(now - INT64_C(1000000000)));
+  r->parent_process_start_key = win->process_start_key;
+  r->parent_process_creation_filetime_100ns = win->process_creation_filetime_100ns;
+  strcpy(r->parent_name, win->process_name);
+  strcpy(r->parent_path, win->exe_path);
+  strcpy(r->parent_cmdline, win->cmdline);
+  strcpy(r->event_id, "opt5-path1-alert");
+  strcpy(r->cmdline, "floor-child.exe --path1");
+  strcpy(r->detection_context, "{\"severity\":\"P0\"}");
+  edr_behavior_bind_parent_context(r);
+  assert(edr_local_evidence_cache_is_candidate(r) == 1);
+  EdrCommandFacts facts1 = {r->cmdline, win->cmdline};
+  assert(edr_local_evidence_cache_record_alert_context(r, &facts1) == 0);
+  memset(&trace, 0, sizeof(trace));
+  edr_local_evidence_cache_get_status(&before);
+  edr_local_evidence_cache_record_behavior(r);
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.p0_candidates_written == before.p0_candidates_written);
+  assert(after.records_written == before.records_written);
+  assert(trace.full_candidate_upserts == 0u);
+  assert(after.candidate_reused == before.candidate_reused + 1u);
+  assert(after.candidate_deduped == before.candidate_deduped + 1u);
+  assert(after.hot_ring_ingested == before.hot_ring_ingested + 1u);
+  assert(after.context_facts_written == before.context_facts_written + 1u);
+  assert(after.context_refs_written == before.context_refs_written + 1u);
+  assert(trace.post_context_inserts == 1u);
+  assert(sqlite_post_artifact_count(path, win_cid, r->event_id) == 1u);
+  {
+    char ring_json[16384];
+    assert(edr_local_evidence_cache_query_json(
+               "{\"pid\":99301,\"limit\":10,\"time_window_s\":600}", ring_json,
+               sizeof(ring_json)) == 0);
+    assert(strstr(ring_json, "\"source\":\"ring\"") != NULL);
+    assert(strstr(ring_json, "\"pid\":99301") != NULL);
+  }
+
+  /* Path 2a: Two consecutive record_alert_context calls when 1st succeeds (rc=0)
+   * skip the redundant SQLite transaction on the 2nd call and return 0. */
+  init_floor_parent(r, now + INT64_C(1000000));
+  r->priority = 0u;
+  r->pid = 99302u; r->process_start_key = 99302u;
+  strcpy(r->event_id, "opt5-path2-ok");
+  strcpy(r->cmdline, "floor-child.exe --path2-ok");
+  strcpy(r->detection_context, "{\"severity\":\"P0\"}");
+  edr_behavior_bind_parent_context(r);
+  EdrCommandFacts facts2 = {r->cmdline, r->parent_cmdline};
+  assert(edr_local_evidence_cache_record_alert_context(r, &facts2) == 0);
+  memset(&trace, 0, sizeof(trace));
+  edr_local_evidence_cache_get_status(&before);
+  assert(edr_local_evidence_cache_record_alert_context(r, &facts2) == 0);
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.p0_candidates_written == before.p0_candidates_written);
+  assert(trace.commits == 0u && trace.full_candidate_upserts == 0u);
+
+  /* Path 2b: When 1st record_alert_context fails command_fact (rc=1),
+   * alert_parent_frozen stays 0 so 2nd call must NOT falsely return 0. */
+  init_floor_parent(r, now + INT64_C(2000000));
+  r->priority = 0u;
+  r->pid = 99303u; r->process_start_key = 99303u;
+  strcpy(r->event_id, "opt5-path2-fail");
+  strcpy(r->cmdline, "floor-child.exe");
+  strcpy(r->detection_context, "{\"severity\":\"P0\"}");
+  edr_behavior_bind_parent_context(r);
+  assert(edr_local_evidence_cache_save_command_fact(r, "floor-child.exe --first") == 0);
+  EdrCommandFacts facts_conflict = {"floor-child.exe --conflict", r->parent_cmdline};
+  assert(edr_local_evidence_cache_record_alert_context(r, &facts_conflict) == 1);
+  memset(&trace, 0, sizeof(trace));
+  edr_local_evidence_cache_get_status(&before);
+  assert(edr_local_evidence_cache_record_alert_context(r, &facts_conflict) == 1);
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.p0_candidates_written == before.p0_candidates_written + 1u);
+  assert(trace.commits == 1u);
+
+  /* Path 3: Reverse/deferred order (record_behavior -> record_alert_context)
+   * sets skip_base_upserts=1 while preserving command_fact, alert_parent_context,
+   * and alert_context_protect_until_active_ms through SQLite triggers. */
+  init_floor_parent(r, now + INT64_C(3000000));
+  r->priority = 0u;
+  r->pid = 99304u; r->process_start_key = 99304u;
+  strcpy(r->event_id, "opt5-path3-rev");
+  strcpy(r->cmdline, "floor-child.exe --path3-rev");
+  strcpy(r->detection_context, "{\"severity\":\"P0\"}");
+  edr_behavior_bind_parent_context(r);
+  assert(edr_local_evidence_cache_is_candidate(r) == 1);
+  edr_local_evidence_cache_record_behavior(r);
+  assert(sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK);
+  assert(compact_scalar(db, "SELECT COUNT(*) FROM p0_candidates WHERE pid=99304 "
+                            "AND alert_context_protect_until_active_ms=0 AND subject_command_fact_id=''") == 1);
+  assert(sqlite3_close(db) == SQLITE_OK); db = NULL;
+  memset(&trace, 0, sizeof(trace));
+  EdrCommandFacts facts3 = {r->cmdline, r->parent_cmdline};
+  assert(edr_local_evidence_cache_record_alert_context(r, &facts3) == 0);
+  assert(trace.full_candidate_upserts == 0u);
+  assert(trace.cmd_fact_updates == 1u);
+  assert(trace.commits == 1u);
+  assert(sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK);
+  assert(compact_scalar(db, "SELECT COUNT(*) FROM p0_candidates WHERE pid=99304 "
+                            "AND alert_context_protect_until_active_ms>0 "
+                            "AND subject_command_fact_id<>'' AND parent_command_fact_id<>''") == 1);
+  assert(compact_scalar(db, "SELECT COUNT(*) FROM artifacts WHERE artifact_type='process_command_line' "
+                            "AND command_owner_pid=99304 AND upload_status='embedded'") == 1);
+  assert(compact_scalar(db, "SELECT COUNT(*) FROM context_reference_projection "
+                            "WHERE candidate_id LIKE 'p0-%' AND artifact_id LIKE '%:alert_parent_context' "
+                            "AND candidate_id=(SELECT candidate_id FROM p0_candidates WHERE pid=99304)") == 1);
+  assert(sqlite3_close(db) == SQLITE_OK); db = NULL;
+  EdrParentContextQuery q3 = floor_query(r, now + INT64_C(3000000));
+  assert(edr_local_evidence_cache_query_parent_context_json(&q3, out, sizeof(out)) == 0);
+
+  /* Enrichment invalidation: identical r3 hits Path 1; changing exe_hash invalidates
+   * s_recent_commits and runs full sqlite_record_candidate. */
+  memset(&trace, 0, sizeof(trace));
+  edr_local_evidence_cache_get_status(&before);
+  edr_local_evidence_cache_record_behavior(r);
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.p0_candidates_written == before.p0_candidates_written);
+  assert(trace.full_candidate_upserts == 0u);
+  memset(r->exe_hash, 'b', 64);
+  r->exe_hash[64] = '\0';
+  memset(&trace, 0, sizeof(trace));
+  edr_local_evidence_cache_get_status(&before);
+  edr_local_evidence_cache_record_behavior(r);
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.p0_candidates_written == before.p0_candidates_written + 1u);
+  assert(trace.full_candidate_upserts == 1u);
+  snprintf(sql, sizeof(sql), "SELECT COUNT(*) FROM p0_candidates WHERE pid=99304 AND exe_hash='%s'", r->exe_hash);
+  assert(sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK);
+  assert(compact_scalar(db, sql) == 1);
+  assert(sqlite3_close(db) == SQLITE_OK); db = NULL;
+
+  /* Maintenance invalidation: sqlite_maintenance clears s_recent_commits so a
+   * previously fast-pathed record executes full sqlite_record_candidate after poll. */
+  init_floor_parent(r, now + INT64_C(4000000));
+  r->priority = 0u;
+  r->pid = 99305u; r->process_start_key = 99305u;
+  strcpy(r->event_id, "opt5-maint");
+  strcpy(r->cmdline, "floor-child.exe --maint");
+  strcpy(r->detection_context, "{\"severity\":\"P0\"}");
+  edr_behavior_bind_parent_context(r);
+  assert(edr_local_evidence_cache_is_candidate(r) == 1);
+  EdrCommandFacts facts4 = {r->cmdline, r->parent_cmdline};
+  assert(edr_local_evidence_cache_record_alert_context(r, &facts4) == 0);
+  edr_local_evidence_cache_get_status(&before);
+  edr_local_evidence_cache_record_behavior(r);
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.p0_candidates_written == before.p0_candidates_written);
+  uint64_t maint_before = after.maintenance_runs;
+  s_test_monotonic_ns += UINT64_C(61000000000);
+  edr_local_evidence_cache_poll_maintenance();
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.maintenance_runs == maint_before + 1u);
+  memset(&trace, 0, sizeof(trace));
+  edr_local_evidence_cache_get_status(&before);
+  edr_local_evidence_cache_record_behavior(r);
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.p0_candidates_written == before.p0_candidates_written + 1u);
+  assert(trace.full_candidate_upserts == 1u);
+
+  assert(sqlite3_trace_v2(owner, 0, NULL, NULL) == SQLITE_OK);
+  edr_local_evidence_cache_close();
+  assert(edr_local_evidence_cache_test_last_close_sqlite_rc() == SQLITE_OK);
+  edr_pt_cache_shutdown();
+  s_test_monotonic_ns = UINT64_C(1000000000);
+  edr_local_evidence_cache_test_set_retention_monotonic_ms(-1);
+  edr_local_evidence_cache_test_set_now_unix_ns(0);
+  cleanup_test_sqlite_path(path);
+  free(win);
+  free(r);
+}
+
 static void sliced_live_owner_hash(sqlite3 *db, char hash[65]) {
   sqlite3_stmt *st = NULL;
   assert(sqlite3_prepare_v2(db,
@@ -16784,6 +17017,7 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("context", test_alert_parent_floor_invalid_clock_and_legacy_guards());
   RUN_CACHE_CASE("context", test_alert_parent_floor_post_commit_clock_regression());
   RUN_CACHE_CASE("context", test_alert_command_fact_savepoint_and_reopen_stmt_cleanup());
+  RUN_CACHE_CASE("context", test_opt5_recent_commit_fast_paths_and_invalidation());
   RUN_CACHE_CASE("context", test_candidate_live_size_query_failure_is_storage());
   RUN_CACHE_CASE("retention", test_pressure_continuation_postwrite_refusal(0));
   RUN_CACHE_CASE("retention", test_pressure_continuation_postwrite_refusal(1));
