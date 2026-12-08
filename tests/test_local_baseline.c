@@ -62,6 +62,33 @@ int main(void) {
   size_t cleared = edr_local_baseline_rollback_on_alert(eng, t0 + 100LL * 1000000000LL);
   (void)cleared;
 
+  /* 6. Atomic checkpoint persistence round-trip & tamper detection */
+  const char *ckpt_path = "/tmp/test_local_baseline.ckpt";
+  assert(edr_local_baseline_save_file(eng, ckpt_path) == 0);
+
+  EdrLocalBaselineEngine *restored = edr_local_baseline_create(99);
+  assert(restored != NULL);
+  assert(edr_local_baseline_get_state(restored) == EDR_BASELINE_STATE_ADAPTIVE_ACTIVE);
+  assert(edr_local_baseline_load_file(restored, ckpt_path) == 0);
+  assert(edr_local_baseline_get_state(restored) == EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT);
+
+  /* Corrupt 1 byte in checkpoint payload -> load must fail and preserve existing state */
+  FILE *fp = fopen(ckpt_path, "r+b");
+  assert(fp != NULL);
+  assert(fseek(fp, 64L, SEEK_SET) == 0);
+  int ch = fgetc(fp);
+  assert(ch != EOF);
+  assert(fseek(fp, 64L, SEEK_SET) == 0);
+  assert(fputc(ch ^ 0xFF, fp) != EOF);
+  fclose(fp);
+
+  EdrLocalBaselineEngine *clean = edr_local_baseline_create(7);
+  assert(edr_local_baseline_load_file(clean, ckpt_path) == -7);
+  assert(edr_local_baseline_get_state(clean) == EDR_BASELINE_STATE_ADAPTIVE_ACTIVE);
+  (void)remove(ckpt_path);
+
+  edr_local_baseline_destroy(clean);
+  edr_local_baseline_destroy(restored);
   edr_local_baseline_destroy(eng);
   printf("test_local_baseline: ALL PASS\n");
   return 0;

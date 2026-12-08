@@ -1,6 +1,7 @@
 #include "edr/local_baseline.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -338,4 +339,106 @@ size_t edr_local_baseline_rollback_on_alert(EdrLocalBaselineEngine *eng, int64_t
 
 EdrBaselineState edr_local_baseline_get_state(const EdrLocalBaselineEngine *eng) {
   return eng ? eng->state : EDR_BASELINE_STATE_WARMING_UP;
+}
+
+#define EDR_BASELINE_CKPT_MAGIC   0x45445242u /* "EDRB" */
+#define EDR_BASELINE_CKPT_VERSION 1u
+
+typedef struct {
+  uint32_t magic;
+  uint32_t version;
+  uint64_t payload_bytes;
+  uint64_t payload_fnv64;
+} EdrBaselineCheckpointHeader;
+
+static uint64_t fnv1a_64(const void *data, size_t len) {
+  const uint8_t *p = (const uint8_t *)data;
+  uint64_t h = 14695981039346656037ULL;
+  for (size_t i = 0; i < len; i++) {
+    h ^= (uint64_t)p[i];
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+int edr_local_baseline_save_file(const EdrLocalBaselineEngine *eng, const char *path) {
+  if (!eng || !path || path[0] == '\0') return -1;
+  size_t path_len = strlen(path);
+  char *tmp_path = (char *)malloc(path_len + 5u);
+  if (!tmp_path) return -2;
+  memcpy(tmp_path, path, path_len);
+  memcpy(tmp_path + path_len, ".tmp", 5u);
+
+  FILE *fp = fopen(tmp_path, "wb");
+  if (!fp) {
+    free(tmp_path);
+    return -3;
+  }
+
+  EdrBaselineCheckpointHeader hdr;
+  hdr.magic = EDR_BASELINE_CKPT_MAGIC;
+  hdr.version = EDR_BASELINE_CKPT_VERSION;
+  hdr.payload_bytes = (uint64_t)sizeof(EdrLocalBaselineEngine);
+  hdr.payload_fnv64 = fnv1a_64(eng, sizeof(EdrLocalBaselineEngine));
+
+  int rc = 0;
+  if (fwrite(&hdr, sizeof(hdr), 1u, fp) != 1u ||
+      fwrite(eng, sizeof(EdrLocalBaselineEngine), 1u, fp) != 1u ||
+      fflush(fp) != 0) {
+    rc = -4;
+  }
+  if (fclose(fp) != 0 && rc == 0) {
+    rc = -5;
+  }
+  if (rc != 0) {
+    (void)remove(tmp_path);
+    free(tmp_path);
+    return rc;
+  }
+  if (rename(tmp_path, path) != 0) {
+    (void)remove(tmp_path);
+    free(tmp_path);
+    return -6;
+  }
+  free(tmp_path);
+  return 0;
+}
+
+int edr_local_baseline_load_file(EdrLocalBaselineEngine *eng, const char *path) {
+  if (!eng || !path || path[0] == '\0') return -1;
+  FILE *fp = fopen(path, "rb");
+  if (!fp) return -2;
+
+  EdrBaselineCheckpointHeader hdr;
+  if (fread(&hdr, sizeof(hdr), 1u, fp) != 1u) {
+    fclose(fp);
+    return -3;
+  }
+  if (hdr.magic != EDR_BASELINE_CKPT_MAGIC ||
+      hdr.version != EDR_BASELINE_CKPT_VERSION ||
+      hdr.payload_bytes != (uint64_t)sizeof(EdrLocalBaselineEngine)) {
+    fclose(fp);
+    return -4;
+  }
+
+  EdrLocalBaselineEngine *tmp = (EdrLocalBaselineEngine *)malloc(sizeof(EdrLocalBaselineEngine));
+  if (!tmp) {
+    fclose(fp);
+    return -5;
+  }
+  if (fread(tmp, sizeof(EdrLocalBaselineEngine), 1u, fp) != 1u) {
+    free(tmp);
+    fclose(fp);
+    return -6;
+  }
+  fclose(fp);
+
+  if (fnv1a_64(tmp, sizeof(EdrLocalBaselineEngine)) != hdr.payload_fnv64) {
+    free(tmp);
+    return -7; /* checksum mismatch / tampered checkpoint */
+  }
+
+  memcpy(eng, tmp, sizeof(EdrLocalBaselineEngine));
+  free(tmp);
+  return 0;
 }
