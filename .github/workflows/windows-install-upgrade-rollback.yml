@@ -355,6 +355,11 @@ jobs:
             Download-ImmutableAsset $env:TARGET_TAG $targetSetup downloads\target
             Download-ImmutableAsset $env:BASELINE_TAG $baselineSetup downloads\baseline
             Download-ImmutableAsset $env:TARGET_TAG "edr-agent-$env:TARGET_TAG-windows-${{ matrix.arch }}-artifact-manifest.json" downloads\target
+            $targetManifestPath = Join-Path 'downloads\target' "edr-agent-$env:TARGET_TAG-windows-${{ matrix.arch }}-artifact-manifest.json"
+            $targetManifestObj = (Get-Content -LiteralPath $targetManifestPath -Raw) | ConvertFrom-Json -ErrorAction Stop
+            if ([string]$targetManifestObj.signature.status -ceq 'signed') {
+              Download-ImmutableAsset $env:TARGET_TAG "edr-agent-$env:TARGET_TAG-windows-${{ matrix.arch }}-artifact-manifest.json.p7s" downloads\target
+            }
             $targetZip = @(Get-ChildItem downloads\target -Filter *.zip -File)
             $baselineZip = @(Get-ChildItem downloads\baseline -Filter *.zip -File)
             if ($targetZip.Count -ne 1 -or $baselineZip.Count -ne 1) {
