@@ -1,0 +1,93 @@
+/**
+ * AegisFlow 端侧轻量化在线持续基线引擎（独立 Sidecar，零 ONNX 依赖）
+ *
+ * 定长内存预算 <= 1.97 MB：
+ *   - Streaming Half-Space Trees (T=25, h=10, psi=256)
+ *   - 有界 LRU 进程血缘马尔可夫转移矩阵 (8,192 边)
+ *   - 6 通道 Count-Min Sketch + EWMA (含 DLL 侧加载与持久化/策略通道)
+ *   - ADWIN + Page-Hinkley 双漂移检测器
+ *   - 24h 延迟成熟度 Staging 队列 + 48h 告警回滚清空抗慢速投毒门控
+ *
+ * 严格隔离：绝不访问或争抢主证据库 local_evidence_cache.db 的互斥锁与写入配额。
+ */
+#ifndef EDR_LOCAL_BASELINE_H
+#define EDR_LOCAL_BASELINE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define EDR_BASELINE_HST_TREES      25u
+#define EDR_BASELINE_HST_DEPTH      10u
+#define EDR_BASELINE_HST_NODES      ((1u << (EDR_BASELINE_HST_DEPTH + 1u)) - 1u) /* 2047 */
+#define EDR_BASELINE_HST_WINDOW     256u
+#define EDR_BASELINE_FEAT_DIM       16u
+
+#define EDR_BASELINE_CMS_CHANNELS   6u
+#define EDR_BASELINE_CMS_DEPTH      4u
+#define EDR_BASELINE_CMS_WIDTH      2048u
+
+#define EDR_BASELINE_MARKOV_MAX_EDGES 8192u
+#define EDR_BASELINE_STAGING_CAP      1024u
+
+typedef enum {
+  EDR_CMS_CH_PROCESS_PATH = 0,
+  EDR_CMS_CH_PARENT_CHILD = 1,
+  EDR_CMS_CH_EXT_DOMAIN   = 2,
+  EDR_CMS_CH_SENSITIVE_WR = 3,
+  EDR_CMS_CH_UNSIGNED_DLL = 4, /* 通道 5：非微软/未签名 ImageLoad DLL */
+  EDR_CMS_CH_PERSIST_OBJ  = 5  /* 通道 6：Task / Service / RunKey / 防护策略 */
+} EdrBaselineCmsChannel;
+
+typedef enum {
+  EDR_BASELINE_STATE_WARMING_UP = 0,
+  EDR_BASELINE_STATE_ADAPTIVE_ACTIVE = 1,
+  EDR_BASELINE_STATE_BENIGN_DRIFT_ADAPTING = 2,
+  EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT = 3
+} EdrBaselineState;
+
+typedef struct {
+  int64_t event_ns;
+  uint64_t parent_family_hash;
+  uint64_t child_family_hash;
+  uint64_t cms_keys[EDR_BASELINE_CMS_CHANNELS];
+  uint8_t cms_present[EDR_BASELINE_CMS_CHANNELS];
+  float features[EDR_BASELINE_FEAT_DIM]; /* 归一化至 [0, 1]，含远程会话/命令行熵/敏感凭据读取 */
+  float hard_ioa_score;                  /* 不可变核心 ATT&CK 硬先验得分 [0, 1] */
+  float static_heur_score;               /* 轻量静态信誉/熵启发式 [0, 1] */
+  uint8_t signer_trusted;                /* 1=可信代码签名链，0=未签名/不可信 */
+  uint8_t maintenance_or_signed_update;  /* 1=24h 内合法软件更新或 IT 维护窗 */
+} EdrBaselineObservation;
+
+typedef struct {
+  float total_score;
+  float hst_score;
+  float markov_score;
+  float markov_nll;
+  float cms_score;
+  EdrBaselineState state;
+  uint8_t drift_triggered;
+  uint8_t hard_prior_shortcircuit;
+  uint8_t admitted_to_staging;
+} EdrBaselineVerdict;
+
+typedef struct EdrLocalBaselineEngine EdrLocalBaselineEngine;
+
+EdrLocalBaselineEngine *edr_local_baseline_create(uint64_t seed);
+void edr_local_baseline_destroy(EdrLocalBaselineEngine *eng);
+
+size_t edr_local_baseline_memory_bytes(void);
+
+/* 评估一条行为观测并按抗投毒门控决定是否进入 24h Staging 队列 */
+void edr_local_baseline_evaluate(EdrLocalBaselineEngine *eng,
+                                 const EdrBaselineObservation *obs,
+                                 EdrBaselineVerdict *out);
+
+/* 推进成熟度队列：将已满 24h 的 Staging 样本正式合入在线基线 */
+size_t edr_local_baseline_mature_staging(EdrLocalBaselineEngine *eng, int64_t now_ns);
+
+/* 主机爆发 P0/P1 告警时立即回滚清空最近 48h Staging 与影子基线 */
+size_t edr_local_baseline_rollback_on_alert(EdrLocalBaselineEngine *eng, int64_t now_ns);
+
+EdrBaselineState edr_local_baseline_get_state(const EdrLocalBaselineEngine *eng);
+
+#endif

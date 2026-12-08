@@ -1,0 +1,341 @@
+#include "edr/local_baseline.h"
+
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define MATURITY_DELAY_NS  (24LL * 3600LL * 1000000000LL)
+#define ROLLBACK_WINDOW_NS (48LL * 3600LL * 1000000000LL)
+#define MAX_FAMILY_CONTRIB_PER_WINDOW 12u /* <= 5% of 256 */
+
+typedef struct {
+  uint8_t split_dim;
+  uint8_t pad[3];
+  float split_val;
+  uint32_t ref_mass;
+  uint32_t latest_mass;
+} HstNode; /* 16 bytes */
+
+typedef struct {
+  float decayed_count;
+  uint32_t last_ts_sec;
+} CmsCell; /* 8 bytes */
+
+typedef struct {
+  uint64_t parent_hash;
+  uint64_t child_hash;
+  uint32_t count;
+  uint32_t last_seen_sec;
+  float cohort_prior;
+} MarkovEdge;
+
+typedef struct {
+  int64_t event_ns;
+  int64_t mature_at_ns;
+  uint64_t parent_hash;
+  uint64_t child_hash;
+  uint64_t cms_keys[EDR_BASELINE_CMS_CHANNELS];
+  uint8_t cms_present[EDR_BASELINE_CMS_CHANNELS];
+  float features[EDR_BASELINE_FEAT_DIM];
+  uint8_t active;
+} StagingEntry;
+
+struct EdrLocalBaselineEngine {
+  HstNode hst[EDR_BASELINE_HST_TREES][EDR_BASELINE_HST_NODES];
+  uint32_t hst_latest_count;
+
+  CmsCell cms[EDR_BASELINE_CMS_CHANNELS][EDR_BASELINE_CMS_DEPTH][EDR_BASELINE_CMS_WIDTH];
+
+  MarkovEdge markov[EDR_BASELINE_MARKOV_MAX_EDGES];
+  uint32_t markov_used;
+
+  /* ADWIN / Page-Hinkley lightweight state */
+  double pht_mean;
+  double pht_cum;
+  double pht_min;
+  uint64_t pht_n;
+
+  EdrBaselineState state;
+  StagingEntry staging[EDR_BASELINE_STAGING_CAP];
+  uint32_t staging_head;
+
+  /* Per-window contribution cap (anti-flooding poisoning) */
+  uint64_t last_family_hash;
+  uint32_t last_family_window_cnt;
+};
+
+static uint64_t splitmix64(uint64_t *state) {
+  uint64_t z = (*state += UINT64_C(0x9e3779b97f4a7c15));
+  z = (z ^ (z >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+  z = (z ^ (z >> 27)) * UINT64_C(0x94d049bb133111eb);
+  return z ^ (z >> 31);
+}
+
+static uint32_t cms_hash(uint64_t key, uint32_t row) {
+  uint64_t x = key ^ (UINT64_C(0x517cc1b727220a95) * (uint64_t)(row + 1u));
+  x ^= x >> 33;
+  x *= UINT64_C(0xff51afd7ed558ccd);
+  x ^= x >> 33;
+  return (uint32_t)(x & (EDR_BASELINE_CMS_WIDTH - 1u));
+}
+
+size_t edr_local_baseline_memory_bytes(void) {
+  return sizeof(struct EdrLocalBaselineEngine);
+}
+
+EdrLocalBaselineEngine *edr_local_baseline_create(uint64_t seed) {
+  EdrLocalBaselineEngine *eng = (EdrLocalBaselineEngine *)calloc(1, sizeof(*eng));
+  if (!eng) return NULL;
+  uint64_t st = seed ? seed : UINT64_C(0x20261209);
+  for (uint32_t t = 0; t < EDR_BASELINE_HST_TREES; t++) {
+    for (uint32_t n = 0; n < EDR_BASELINE_HST_NODES; n++) {
+      uint64_t r = splitmix64(&st);
+      eng->hst[t][n].split_dim = (uint8_t)(r % EDR_BASELINE_FEAT_DIM);
+      eng->hst[t][n].split_val = 0.1f + 0.8f * ((float)((r >> 8) & 0xFFFFu) / 65535.0f);
+      eng->hst[t][n].ref_mass = 1u;
+      eng->hst[t][n].latest_mass = 0u;
+    }
+  }
+  eng->state = EDR_BASELINE_STATE_ADAPTIVE_ACTIVE;
+  return eng;
+}
+
+void edr_local_baseline_destroy(EdrLocalBaselineEngine *eng) {
+  free(eng);
+}
+
+static float hst_score_and_optionally_update(EdrLocalBaselineEngine *eng,
+                                             const float feat[EDR_BASELINE_FEAT_DIM],
+                                             int update) {
+  double mass_sum = 0.0;
+  for (uint32_t t = 0; t < EDR_BASELINE_HST_TREES; t++) {
+    uint32_t idx = 0;
+    uint32_t depth = 0;
+    while (depth < EDR_BASELINE_HST_DEPTH) {
+      HstNode *node = &eng->hst[t][idx];
+      if (update) node->latest_mass++;
+      uint32_t left = idx * 2u + 1u;
+      uint32_t right = idx * 2u + 2u;
+      if (right >= EDR_BASELINE_HST_NODES) break;
+      float v = feat[node->split_dim];
+      idx = (v < node->split_val) ? left : right;
+      depth++;
+    }
+    if (update) eng->hst[t][idx].latest_mass++;
+    mass_sum += (double)eng->hst[t][idx].ref_mass * (double)(1u << depth);
+  }
+  if (update) {
+    eng->hst_latest_count++;
+    if (eng->hst_latest_count >= EDR_BASELINE_HST_WINDOW) {
+      for (uint32_t t = 0; t < EDR_BASELINE_HST_TREES; t++) {
+        for (uint32_t n = 0; n < EDR_BASELINE_HST_NODES; n++) {
+          eng->hst[t][n].ref_mass = eng->hst[t][n].latest_mass;
+          eng->hst[t][n].latest_mass = 0u;
+        }
+      }
+      eng->hst_latest_count = 0u;
+      eng->last_family_window_cnt = 0u;
+    }
+  }
+  double max_mass = (double)EDR_BASELINE_HST_TREES * (double)EDR_BASELINE_HST_WINDOW *
+                    (double)(1u << EDR_BASELINE_HST_DEPTH);
+  double s = 1.0 - (log(1.0 + mass_sum) / log(1.0 + max_mass));
+  if (s < 0.0) s = 0.0;
+  if (s > 1.0) s = 1.0;
+  return (float)s;
+}
+
+static float cms_query_rarity(const EdrLocalBaselineEngine *eng,
+                              const uint64_t keys[EDR_BASELINE_CMS_CHANNELS],
+                              const uint8_t present[EDR_BASELINE_CMS_CHANNELS],
+                              uint32_t now_sec) {
+  float max_rarity = 0.0f;
+  const float lambda = 0.00001f;
+  for (uint32_t ch = 0; ch < EDR_BASELINE_CMS_CHANNELS; ch++) {
+    if (!present[ch]) continue;
+    float min_est = 1e9f;
+    for (uint32_t d = 0; d < EDR_BASELINE_CMS_DEPTH; d++) {
+      uint32_t col = cms_hash(keys[ch], d);
+      const CmsCell *cell = &eng->cms[ch][d][col];
+      float dt = (now_sec > cell->last_ts_sec) ? (float)(now_sec - cell->last_ts_sec) : 0.0f;
+      float est = cell->decayed_count * expf(-lambda * dt);
+      if (est < min_est) min_est = est;
+    }
+    float rarity = expf(-0.35f * min_est);
+    if (rarity > max_rarity) max_rarity = rarity;
+  }
+  return max_rarity;
+}
+
+static void cms_update(EdrLocalBaselineEngine *eng,
+                       const uint64_t keys[EDR_BASELINE_CMS_CHANNELS],
+                       const uint8_t present[EDR_BASELINE_CMS_CHANNELS],
+                       uint32_t now_sec) {
+  const float lambda = 0.00001f;
+  for (uint32_t ch = 0; ch < EDR_BASELINE_CMS_CHANNELS; ch++) {
+    if (!present[ch]) continue;
+    for (uint32_t d = 0; d < EDR_BASELINE_CMS_DEPTH; d++) {
+      uint32_t col = cms_hash(keys[ch], d);
+      CmsCell *cell = &eng->cms[ch][d][col];
+      float dt = (now_sec > cell->last_ts_sec) ? (float)(now_sec - cell->last_ts_sec) : 0.0f;
+      cell->decayed_count = cell->decayed_count * expf(-lambda * dt) + 1.0f;
+      cell->last_ts_sec = now_sec;
+    }
+  }
+}
+
+static float markov_query(const EdrLocalBaselineEngine *eng, uint64_t parent, uint64_t child,
+                          float *nll_out) {
+  uint32_t total_parent = 0;
+  uint32_t edge_cnt = 0;
+  float prior = 0.01f;
+  for (uint32_t i = 0; i < eng->markov_used; i++) {
+    if (eng->markov[i].parent_hash == parent) {
+      total_parent += eng->markov[i].count;
+      if (eng->markov[i].child_hash == child) {
+        edge_cnt = eng->markov[i].count;
+        if (eng->markov[i].cohort_prior > 0.0f) prior = eng->markov[i].cohort_prior;
+      }
+    }
+  }
+  const float kappa = 5.0f;
+  float p = ((float)edge_cnt + kappa * prior) / ((float)total_parent + kappa);
+  if (p < 1e-6f) p = 1e-6f;
+  float nll = -logf(p);
+  if (nll_out) *nll_out = nll;
+  float s = nll / 10.0f;
+  return (s > 1.0f) ? 1.0f : s;
+}
+
+static void markov_update(EdrLocalBaselineEngine *eng, uint64_t parent, uint64_t child,
+                          uint32_t now_sec) {
+  uint32_t oldest_idx = 0;
+  uint32_t oldest_ts = UINT32_MAX;
+  for (uint32_t i = 0; i < eng->markov_used; i++) {
+    if (eng->markov[i].parent_hash == parent && eng->markov[i].child_hash == child) {
+      eng->markov[i].count++;
+      eng->markov[i].last_seen_sec = now_sec;
+      return;
+    }
+    if (eng->markov[i].last_seen_sec < oldest_ts) {
+      oldest_ts = eng->markov[i].last_seen_sec;
+      oldest_idx = i;
+    }
+  }
+  uint32_t slot = eng->markov_used;
+  if (slot >= EDR_BASELINE_MARKOV_MAX_EDGES) {
+    slot = oldest_idx;
+  } else {
+    eng->markov_used++;
+  }
+  eng->markov[slot].parent_hash = parent;
+  eng->markov[slot].child_hash = child;
+  eng->markov[slot].count = 1u;
+  eng->markov[slot].last_seen_sec = now_sec;
+  eng->markov[slot].cohort_prior = 0.01f;
+}
+
+static int pht_update_and_check_drift(EdrLocalBaselineEngine *eng, double z) {
+  eng->pht_n++;
+  eng->pht_mean += (z - eng->pht_mean) / (double)eng->pht_n;
+  eng->pht_cum += (z - eng->pht_mean - 0.05);
+  if (eng->pht_cum < eng->pht_min) eng->pht_min = eng->pht_cum;
+  return (eng->pht_n >= 20u && (eng->pht_cum - eng->pht_min) > 2.5) ? 1 : 0;
+}
+
+void edr_local_baseline_evaluate(EdrLocalBaselineEngine *eng,
+                                 const EdrBaselineObservation *obs,
+                                 EdrBaselineVerdict *out) {
+  if (!eng || !obs || !out) return;
+  memset(out, 0, sizeof(*out));
+  uint32_t now_sec = (uint32_t)(obs->event_ns / 1000000000LL);
+
+  out->hst_score = hst_score_and_optionally_update(eng, obs->features, 0);
+  out->markov_score = markov_query(eng, obs->parent_family_hash, obs->child_family_hash, &out->markov_nll);
+  out->cms_score = cms_query_rarity(eng, obs->cms_keys, obs->cms_present, now_sec);
+
+  float fused = 0.35f * out->hst_score + 0.30f * out->markov_score +
+                0.25f * out->cms_score + 0.10f * obs->static_heur_score;
+  if (obs->hard_ioa_score >= fused && obs->hard_ioa_score > 0.0f) {
+    out->total_score = obs->hard_ioa_score;
+    out->hard_prior_shortcircuit = 1u;
+  } else {
+    out->total_score = fused;
+  }
+
+  /* Page-Hinkley drift detection & benign vs suspicious discrimination */
+  if (pht_update_and_check_drift(eng, (double)out->total_score)) {
+    out->drift_triggered = 1u;
+    if (obs->maintenance_or_signed_update) {
+      eng->state = EDR_BASELINE_STATE_BENIGN_DRIFT_ADAPTING;
+    } else {
+      eng->state = EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT;
+    }
+  }
+  out->state = eng->state;
+
+  /* Anti-poisoning admission gating:
+     1) Never admit if baseline is frozen due to suspicious drift
+     2) Never admit if hard ATT&CK prior triggered
+     3) Require trusted code signature and nominal score < 0.25
+     4) Enforce per-family contribution cap per window */
+  if (eng->state != EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT &&
+      !out->hard_prior_shortcircuit &&
+      obs->signer_trusted &&
+      out->total_score < 0.25f) {
+    if (obs->child_family_hash == eng->last_family_hash) {
+      if (eng->last_family_window_cnt >= MAX_FAMILY_CONTRIB_PER_WINDOW) {
+        return;
+      }
+      eng->last_family_window_cnt++;
+    } else {
+      eng->last_family_hash = obs->child_family_hash;
+      eng->last_family_window_cnt = 1u;
+    }
+
+    StagingEntry *slot = &eng->staging[eng->staging_head % EDR_BASELINE_STAGING_CAP];
+    eng->staging_head++;
+    slot->event_ns = obs->event_ns;
+    slot->mature_at_ns = obs->event_ns + MATURITY_DELAY_NS;
+    slot->parent_hash = obs->parent_family_hash;
+    slot->child_hash = obs->child_family_hash;
+    memcpy(slot->cms_keys, obs->cms_keys, sizeof(slot->cms_keys));
+    memcpy(slot->cms_present, obs->cms_present, sizeof(slot->cms_present));
+    memcpy(slot->features, obs->features, sizeof(slot->features));
+    slot->active = 1u;
+    out->admitted_to_staging = 1u;
+  }
+}
+
+size_t edr_local_baseline_mature_staging(EdrLocalBaselineEngine *eng, int64_t now_ns) {
+  if (!eng || eng->state == EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT) return 0;
+  size_t matured = 0;
+  uint32_t now_sec = (uint32_t)(now_ns / 1000000000LL);
+  for (uint32_t i = 0; i < EDR_BASELINE_STAGING_CAP; i++) {
+    StagingEntry *e = &eng->staging[i];
+    if (!e->active || now_ns < e->mature_at_ns) continue;
+    (void)hst_score_and_optionally_update(eng, e->features, 1);
+    cms_update(eng, e->cms_keys, e->cms_present, now_sec);
+    markov_update(eng, e->parent_hash, e->child_hash, now_sec);
+    e->active = 0u;
+    matured++;
+  }
+  return matured;
+}
+
+size_t edr_local_baseline_rollback_on_alert(EdrLocalBaselineEngine *eng, int64_t now_ns) {
+  if (!eng) return 0;
+  size_t cleared = 0;
+  int64_t cutoff = now_ns - ROLLBACK_WINDOW_NS;
+  for (uint32_t i = 0; i < EDR_BASELINE_STAGING_CAP; i++) {
+    if (eng->staging[i].active && eng->staging[i].event_ns >= cutoff) {
+      eng->staging[i].active = 0u;
+      cleared++;
+    }
+  }
+  return cleared;
+}
+
+EdrBaselineState edr_local_baseline_get_state(const EdrLocalBaselineEngine *eng) {
+  return eng ? eng->state : EDR_BASELINE_STATE_WARMING_UP;
+}
