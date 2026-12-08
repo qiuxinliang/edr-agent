@@ -13145,6 +13145,466 @@ static void test_opt_b1_agent_self_storage_write_exclusion(void) {
 #endif
 }
 
+/* Opt-D Option (b): Cap active, non-nominally-ended routine non-alert
+ * ContextWindowSlots per (endpoint_id, tenant_id, pid, generation) at 2
+ * while preserving p0_candidates persistence and strict signal/type carve-outs. */
+static void test_opt_d_routine_window_cap(void) {
+#if defined(EDR_HAVE_SQLITE)
+  char db[512];
+  struct timespec now_ts;
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  assert(timespec_get(&now_ts, TIME_UTC) == TIME_UTC);
+  int64_t base = (int64_t)now_ts.tv_sec * 1000000000LL;
+  s_test_monotonic_ns = UINT64_C(1000000000);
+  test_setenv("EDR_EVIDENCE_CONTEXT_WINDOW_S", "30");
+  edr_pt_cache_init();
+  assert(edr_local_evidence_cache_open(db, 32u, 24u) == 0);
+  sqlite3 *conn = edr_local_evidence_cache_test_sqlite_connection();
+  assert(conn != NULL);
+
+  assert(put_generation(81001u, 1000u, "routine-worker.exe",
+                        "routine-worker.exe --run", "C:\\Temp\\routine-worker.exe",
+                        "init.exe", (uint64_t)base - 1000000000ULL, 81001u) == 0);
+
+  EdrBehaviorRecord r;
+  EdrEvidenceCacheStatus status;
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  r.priority = 1u;
+  r.pid = 81001u;
+  r.ppid = 1000u;
+  set_record_generation(&r, 81001u);
+  strcpy(r.endpoint_id, "ep-opt-d");
+  strcpy(r.tenant_id, "t-opt-d");
+  strcpy(r.process_name, "routine-worker.exe");
+  strcpy(r.exe_path, "C:\\Temp\\routine-worker.exe");
+
+  /* 1st and 2nd routine FILE_WRITE candidates open active window slots. */
+  r.event_time_ns = base + 1000000LL;
+  strcpy(r.event_id, "opt-d-r1");
+  strcpy(r.file_path, "C:\\Temp\\opt-d-1.exe");
+  edr_local_evidence_cache_record_behavior(&r);
+
+  r.event_time_ns = base + 2000000LL;
+  strcpy(r.event_id, "opt-d-r2");
+  strcpy(r.file_path, "C:\\Temp\\opt-d-2.exe");
+  edr_local_evidence_cache_record_behavior(&r);
+
+  edr_local_evidence_cache_get_status(&status);
+  assert(status.context_windows_used == 2u);
+  assert(compact_scalar(conn,
+      "SELECT COUNT(*) FROM p0_candidates WHERE context_window_state='active'") == 2);
+
+  /* 3rd routine FILE_WRITE still persists p0_candidates, skips opening a 3rd slot,
+   * and sets a non-active terminal state without claiming active coverage. */
+  r.event_time_ns = base + 3000000LL;
+  strcpy(r.event_id, "opt-d-r3");
+  strcpy(r.file_path, "C:\\Temp\\opt-d-3.exe");
+  edr_local_evidence_cache_record_behavior(&r);
+
+  edr_local_evidence_cache_get_status(&status);
+  assert(status.context_windows_used == 2u);
+  assert(compact_scalar(conn, "SELECT COUNT(*) FROM p0_candidates") == 3);
+  assert(compact_scalar(conn,
+      "SELECT COUNT(*) FROM p0_candidates WHERE file_path='C:\\Temp\\opt-d-3.exe' "
+      "AND context_window_state='interrupted' AND context_window_gap_reason='window_capacity_replaced'") == 1);
+
+  /* Process name never exempts a routine candidate (e.g. explorer.exe). */
+  r.event_time_ns = base + 4000000LL;
+  strcpy(r.event_id, "opt-d-r4-name");
+  strcpy(r.process_name, "explorer.exe");
+  strcpy(r.file_path, "C:\\Temp\\opt-d-4.exe");
+  edr_local_evidence_cache_record_behavior(&r);
+
+  edr_local_evidence_cache_get_status(&status);
+  assert(status.context_windows_used == 2u);
+  assert(compact_scalar(conn, "SELECT COUNT(*) FROM p0_candidates") == 4);
+  assert(compact_scalar(conn,
+      "SELECT COUNT(*) FROM p0_candidates WHERE file_path='C:\\Temp\\opt-d-4.exe' "
+      "AND context_window_state='interrupted'") == 1);
+
+  /* P0/high-signal, PROCESS_CREATE, pmfe, cert_revoked, collector_gate, and
+   * alert context carve-outs still open their own active window slots on the
+   * exact same (pid, generation). */
+  EdrBehaviorRecord p0 = r;
+  p0.priority = 0u;
+  p0.event_time_ns = base + 5000000LL;
+  strcpy(p0.event_id, "opt-d-p0");
+  strcpy(p0.file_path, "C:\\Temp\\opt-d-p0.exe");
+  strcpy(p0.detection_context, "{\"severity\":\"P0\"}");
+  edr_local_evidence_cache_record_behavior(&p0);
+  edr_local_evidence_cache_get_status(&status);
+  assert(status.context_windows_used == 3u);
+  assert(compact_scalar(conn,
+      "SELECT COUNT(*) FROM p0_candidates WHERE file_path='C:\\Temp\\opt-d-p0.exe' "
+      "AND context_window_state='active'") == 1);
+
+  EdrBehaviorRecord proc = r;
+  proc.type = EDR_EVENT_PROCESS_CREATE;
+  proc.file_path[0] = '\0';
+  proc.event_time_ns = base + 6000000LL;
+  strcpy(proc.event_id, "opt-d-proc");
+  strcpy(proc.cmdline, "powershell.exe -enc AAAA");
+  edr_local_evidence_cache_record_behavior(&proc);
+  edr_local_evidence_cache_get_status(&status);
+  assert(status.context_windows_used == 4u);
+
+  EdrBehaviorRecord pmfe = r;
+  pmfe.event_time_ns = base + 7000000LL;
+  strcpy(pmfe.event_id, "opt-d-pmfe");
+  strcpy(pmfe.file_path, "C:\\Temp\\opt-d-pmfe.exe");
+  strcpy(pmfe.pmfe_snapshot, "{\"ave\":0.9}");
+  edr_local_evidence_cache_record_behavior(&pmfe);
+  edr_local_evidence_cache_get_status(&status);
+  assert(status.context_windows_used == 5u);
+
+  EdrBehaviorRecord cert = r;
+  cert.event_time_ns = base + 8000000LL;
+  strcpy(cert.event_id, "opt-d-cert");
+  strcpy(cert.file_path, "C:\\Temp\\opt-d-cert.exe");
+  cert.cert_revoked_ancestor = 1u;
+  edr_local_evidence_cache_record_behavior(&cert);
+  edr_local_evidence_cache_get_status(&status);
+  assert(status.context_windows_used == 6u);
+
+  EdrBehaviorRecord gate = r;
+  gate.event_time_ns = base + 9000000LL;
+  strcpy(gate.event_id, "opt-d-gate");
+  strcpy(gate.file_path, "C:\\Temp\\opt-d-gate.exe");
+  strcpy(gate.collector_evidence_gate, "required");
+  edr_local_evidence_cache_record_behavior(&gate);
+  edr_local_evidence_cache_get_status(&status);
+  assert(status.context_windows_used == 7u);
+
+  EdrBehaviorRecord alert = r;
+  alert.event_time_ns = base + 10000000LL;
+  strcpy(alert.event_id, "opt-d-alert");
+  strcpy(alert.file_path, "C:\\Temp\\opt-d-alert.exe");
+  EdrCommandFacts alert_facts = {"routine-worker.exe --run", "init.exe"};
+  assert(edr_local_evidence_cache_record_alert_context(&alert, &alert_facts) == 0);
+  edr_local_evidence_cache_get_status(&status);
+  assert(status.context_windows_used == 8u);
+
+  /* Once the earlier routine slots nominally end (>30s both clocks), a new
+   * routine candidate on the same (pid, generation) opens a fresh active slot. */
+  s_test_monotonic_ns += UINT64_C(31000000000);
+  r.event_time_ns = base + 31005000000LL;
+  strcpy(r.event_id, "opt-d-after-expiry");
+  strcpy(r.file_path, "C:\\Temp\\opt-d-after-expiry.exe");
+  edr_local_evidence_cache_record_behavior(&r);
+  assert(compact_scalar(conn,
+      "SELECT COUNT(*) FROM p0_candidates WHERE file_path='C:\\Temp\\opt-d-after-expiry.exe' "
+      "AND context_window_state='active'") == 1);
+
+  edr_local_evidence_cache_close();
+  edr_pt_cache_shutdown();
+  test_unsetenv("EDR_EVIDENCE_CONTEXT_WINDOW_S");
+  s_test_monotonic_ns = UINT64_C(1000000000);
+  cleanup_test_sqlite_path(db);
+#endif
+}
+
+/* Opt-B2 Option (b): Routine post-context FILE_CREATE/FILE_WRITE coalescing
+ * gated on file_key != 0u with 10s window, strict exemptions, and close reset. */
+static void test_opt_b2_post_context_file_dedup(void) {
+#if defined(EDR_HAVE_SQLITE)
+  char db[512];
+  struct timespec now_ts;
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  assert(timespec_get(&now_ts, TIME_UTC) == TIME_UTC);
+  int64_t base = (int64_t)now_ts.tv_sec * 1000000000LL;
+  s_test_monotonic_ns = UINT64_C(1000000000);
+  test_setenv("EDR_EVIDENCE_CONTEXT_WINDOW_S", "120");
+  test_setenv("EDR_EVIDENCE_CACHE_WRITE_BUDGET_PER_MIN", "1000");
+  edr_pt_cache_init();
+  assert(edr_local_evidence_cache_open(db, 32u, 24u) == 0);
+
+  assert(put_generation(82001u, 1000u, "writer.exe", "writer.exe",
+                        "C:\\Temp\\writer.exe", "init.exe",
+                        (uint64_t)base - 1000000000ULL, 82001u) == 0);
+
+  EdrBehaviorRecord anchor;
+  init_record(&anchor, EDR_EVENT_FILE_WRITE);
+  anchor.priority = 1u;
+  anchor.pid = 82001u;
+  anchor.ppid = 1000u;
+  set_record_generation(&anchor, 82001u);
+  anchor.event_time_ns = base;
+  strcpy(anchor.endpoint_id, "ep-opt-b2");
+  strcpy(anchor.tenant_id, "t-opt-b2");
+  strcpy(anchor.process_name, "writer.exe");
+  strcpy(anchor.exe_path, "C:\\Temp\\writer.exe");
+  strcpy(anchor.event_id, "opt-b2-anchor");
+  strcpy(anchor.file_path, "C:\\Temp\\b2-anchor.exe");
+  assert(edr_local_evidence_cache_is_candidate(&anchor) == 1);
+  edr_local_evidence_cache_record_behavior(&anchor);
+
+  EdrEvidenceCacheStatus before, after;
+  EdrBehaviorRecord post = anchor;
+  post.file_key = 9001u;
+  strcpy(post.file_path, "C:\\UserData\\b2-log.bin");
+  assert(edr_local_evidence_cache_is_candidate(&post) == 0);
+
+  /* First write commits; duplicate within 10s (and slash variant) coalesces. */
+  post.event_time_ns = base + 1000000000LL;
+  strcpy(post.event_id, "opt-b2-w1");
+  edr_local_evidence_cache_get_status(&before);
+  edr_local_evidence_cache_record_behavior(&post);
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.context_refs_written == before.context_refs_written + 1u);
+
+  post.event_time_ns = base + 5000000000LL;
+  strcpy(post.event_id, "opt-b2-w2");
+  edr_local_evidence_cache_get_status(&before);
+  edr_local_evidence_cache_record_behavior(&post);
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.context_refs_written == before.context_refs_written);
+  assert(after.records_skipped == before.records_skipped + 1u);
+  assert(after.hot_ring_ingested == before.hot_ring_ingested);
+
+  post.event_time_ns = base + 6000000000LL;
+  strcpy(post.event_id, "opt-b2-w2-slash");
+  strcpy(post.file_path, "C:/UserData/b2-log.bin");
+  edr_local_evidence_cache_get_status(&before);
+  edr_local_evidence_cache_record_behavior(&post);
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.context_refs_written == before.context_refs_written);
+  assert(after.records_skipped == before.records_skipped + 1u);
+
+  /* Distinct file_key is NOT coalesced. */
+  strcpy(post.file_path, "C:\\UserData\\b2-log.bin");
+  post.file_key = 9002u;
+  post.event_time_ns = base + 7000000000LL;
+  strcpy(post.event_id, "opt-b2-w3-distinct-key");
+  edr_local_evidence_cache_get_status(&before);
+  edr_local_evidence_cache_record_behavior(&post);
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.context_refs_written == before.context_refs_written + 1u);
+
+  /* file_key == 0u is NEVER coalesced. */
+  post.file_key = 0u;
+  post.event_time_ns = base + 8000000000LL;
+  strcpy(post.event_id, "opt-b2-zero-1");
+  edr_local_evidence_cache_get_status(&before);
+  edr_local_evidence_cache_record_behavior(&post);
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.context_refs_written == before.context_refs_written + 1u);
+
+  post.event_time_ns = base + 9000000000LL;
+  strcpy(post.event_id, "opt-b2-zero-2");
+  edr_local_evidence_cache_get_status(&before);
+  edr_local_evidence_cache_record_behavior(&post);
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.context_refs_written == before.context_refs_written + 1u);
+
+  /* > 10s elapsed emits a new checkpoint fact. */
+  post.file_key = 9001u;
+  post.event_time_ns = base + 12000000000LL;
+  strcpy(post.event_id, "opt-b2-after-10s");
+  edr_local_evidence_cache_get_status(&before);
+  edr_local_evidence_cache_record_behavior(&post);
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.context_refs_written == before.context_refs_written + 1u);
+
+  /* FILE_DELETE and FILE_RENAME are NEVER coalesced even with same file_key. */
+  post.file_key = 9003u;
+  post.type = EDR_EVENT_FILE_DELETE;
+  assert(edr_local_evidence_cache_is_candidate(&post) == 0);
+  post.event_time_ns = base + 12100000000LL;
+  strcpy(post.event_id, "opt-b2-del-1");
+  edr_local_evidence_cache_get_status(&before);
+  edr_local_evidence_cache_record_behavior(&post);
+  post.event_time_ns = base + 12200000000LL;
+  strcpy(post.event_id, "opt-b2-del-2");
+  edr_local_evidence_cache_record_behavior(&post);
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.context_refs_written == before.context_refs_written + 2u);
+
+  post.type = EDR_EVENT_FILE_RENAME;
+  assert(edr_local_evidence_cache_is_candidate(&post) == 0);
+  post.event_time_ns = base + 12300000000LL;
+  strcpy(post.event_id, "opt-b2-ren-1");
+  edr_local_evidence_cache_get_status(&before);
+  edr_local_evidence_cache_record_behavior(&post);
+  post.event_time_ns = base + 12400000000LL;
+  strcpy(post.event_id, "opt-b2-ren-2");
+  edr_local_evidence_cache_record_behavior(&post);
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.context_refs_written == before.context_refs_written + 2u);
+
+  /* Close and reopen clears s_post_file_dedup so within-10s write persists. */
+  edr_local_evidence_cache_close();
+  edr_local_evidence_cache_test_set_window_recovery_identity(1);
+  assert(edr_local_evidence_cache_open(db, 32u, 24u) == 0);
+  post.type = EDR_EVENT_FILE_WRITE;
+  post.file_key = 9001u;
+  post.event_time_ns = base + 13000000000LL;
+  strcpy(post.event_id, "opt-b2-after-reopen");
+  edr_local_evidence_cache_get_status(&before);
+  edr_local_evidence_cache_record_behavior(&post);
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.context_refs_written == before.context_refs_written + 1u);
+
+  edr_local_evidence_cache_close();
+  edr_local_evidence_cache_test_set_window_recovery_identity(-1);
+  edr_pt_cache_shutdown();
+  test_unsetenv("EDR_EVIDENCE_CONTEXT_WINDOW_S");
+  test_unsetenv("EDR_EVIDENCE_CACHE_WRITE_BUDGET_PER_MIN");
+  s_test_monotonic_ns = UINT64_C(1000000000);
+  cleanup_test_sqlite_path(db);
+#endif
+}
+
+/* Opt-B3: Per-window post_refs_written cap (512 non-alert, 2048 alert/high-signal)
+ * for ordinary file/reg post-context events with exempt high-value types/P0
+ * passing and non-nested coverage_gaps emitted on cap overflow. */
+static void test_opt_b3_post_context_per_window_cap(void) {
+#if defined(EDR_HAVE_SQLITE)
+  char db[512];
+  struct timespec now_ts;
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  assert(timespec_get(&now_ts, TIME_UTC) == TIME_UTC);
+  int64_t base = (int64_t)now_ts.tv_sec * 1000000000LL;
+  s_test_monotonic_ns = UINT64_C(1000000000);
+  test_setenv("EDR_EVIDENCE_CONTEXT_WINDOW_S", "120");
+  test_setenv("EDR_EVIDENCE_CACHE_WRITE_BUDGET_PER_MIN", "10000");
+  edr_pt_cache_init();
+  assert(edr_local_evidence_cache_open(db, 64u, 24u) == 0);
+  sqlite3 *conn = edr_local_evidence_cache_test_sqlite_connection();
+  assert(conn != NULL);
+
+  assert(put_generation(83001u, 1000u, "storm.exe", "storm.exe",
+                        "C:\\Temp\\storm.exe", "init.exe",
+                        (uint64_t)base - 1000000000ULL, 83001u) == 0);
+  assert(put_generation(83002u, 1000u, "alerted.exe", "alerted.exe --bad",
+                        "C:\\Temp\\alerted.exe", "init.exe",
+                        (uint64_t)base - 1000000000ULL, 83002u) == 0);
+
+  EdrBehaviorRecord anchor;
+  init_record(&anchor, EDR_EVENT_FILE_WRITE);
+  anchor.priority = 1u;
+  anchor.pid = 83001u;
+  anchor.ppid = 1000u;
+  set_record_generation(&anchor, 83001u);
+  anchor.event_time_ns = base;
+  strcpy(anchor.endpoint_id, "ep-opt-b3");
+  strcpy(anchor.tenant_id, "t-opt-b3");
+  strcpy(anchor.process_name, "storm.exe");
+  strcpy(anchor.exe_path, "C:\\Temp\\storm.exe");
+  strcpy(anchor.event_id, "opt-b3-non-alert-anchor");
+  strcpy(anchor.file_path, "C:\\Temp\\b3-non-alert.exe");
+  edr_local_evidence_cache_record_behavior(&anchor);
+  char non_alert_cid[160] = "";
+  sqlite_candidate_id_for_source_event(db, anchor.event_id, non_alert_cid, sizeof(non_alert_cid));
+  assert(non_alert_cid[0] != '\0');
+
+  /* Send 515 distinct ordinary FILE_WRITE post-context events: 512 persist, 3 drop. */
+  EdrBehaviorRecord post = anchor;
+  post.file_key = 0u;
+  for (unsigned i = 0u; i < 515u; ++i) {
+    post.event_time_ns = base + 1000000LL + (int64_t)i * 1000LL;
+    snprintf(post.event_id, sizeof(post.event_id), "opt-b3-fw-%u", i);
+    snprintf(post.file_path, sizeof(post.file_path), "C:\\UserData\\b3-file-%u.bin", i);
+    assert(edr_local_evidence_cache_is_candidate(&post) == 0);
+    edr_local_evidence_cache_record_behavior(&post);
+  }
+  char sql[512];
+  snprintf(sql, sizeof(sql),
+           "SELECT COUNT(*) FROM context_reference_projection WHERE candidate_id='%s'",
+           non_alert_cid);
+  assert(compact_scalar(conn, sql) == 512);
+  assert(compact_scalar(conn,
+      "SELECT COALESCE(SUM(count),0) FROM coverage_gaps "
+      "WHERE source='cache_capacity' AND reason='policy_write_budget' AND pid=83001") == 3);
+
+  /* Exempt types (FILE_DELETE, FILE_RENAME, PROCESS_CREATE, P0) still commit. */
+  EdrBehaviorRecord exempt = anchor;
+  exempt.type = EDR_EVENT_FILE_DELETE;
+  exempt.event_time_ns = base + 2000000000LL;
+  strcpy(exempt.event_id, "opt-b3-exempt-del");
+  strcpy(exempt.file_path, "C:\\UserData\\b3-exempt-del.bin");
+  assert(edr_local_evidence_cache_is_candidate(&exempt) == 0);
+  edr_local_evidence_cache_record_behavior(&exempt);
+
+  exempt.type = EDR_EVENT_FILE_RENAME;
+  exempt.event_time_ns = base + 2001000000LL;
+  strcpy(exempt.event_id, "opt-b3-exempt-ren");
+  strcpy(exempt.file_path, "C:\\UserData\\b3-exempt-ren.bin");
+  assert(edr_local_evidence_cache_is_candidate(&exempt) == 0);
+  edr_local_evidence_cache_record_behavior(&exempt);
+
+  exempt.type = EDR_EVENT_PROCESS_CREATE;
+  exempt.file_path[0] = '\0';
+  exempt.event_time_ns = base + 2002000000LL;
+  strcpy(exempt.event_id, "opt-b3-exempt-proc");
+  strcpy(exempt.cmdline, "helper.exe --benign");
+  assert(edr_local_evidence_cache_is_candidate(&exempt) == 0);
+  edr_local_evidence_cache_record_behavior(&exempt);
+
+  exempt.type = EDR_EVENT_FILE_WRITE;
+  exempt.priority = 0u;
+  exempt.cmdline[0] = '\0';
+  exempt.event_time_ns = base + 2003000000LL;
+  strcpy(exempt.event_id, "opt-b3-exempt-p0");
+  strcpy(exempt.file_path, "C:\\UserData\\b3-exempt-p0.bin");
+  strcpy(exempt.detection_context, "{\"severity\":\"P0\"}");
+  assert(edr_local_evidence_cache_is_candidate(&exempt) == 1);
+  edr_local_evidence_cache_record_behavior(&exempt);
+
+  assert(compact_scalar(conn, sql) == 516);
+
+  /* Alert / high-signal window supports up to 2048 ordinary post-context events
+   * without capping at 512, then caps at 2048. */
+  EdrBehaviorRecord alert;
+  init_record(&alert, EDR_EVENT_FILE_WRITE);
+  alert.priority = 0u;
+  alert.pid = 83002u;
+  alert.ppid = 1000u;
+  set_record_generation(&alert, 83002u);
+  alert.event_time_ns = base;
+  strcpy(alert.endpoint_id, "ep-opt-b3");
+  strcpy(alert.tenant_id, "t-opt-b3");
+  strcpy(alert.process_name, "alerted.exe");
+  strcpy(alert.exe_path, "C:\\Temp\\alerted.exe");
+  strcpy(alert.cmdline, "alerted.exe --bad");
+  strcpy(alert.parent_cmdline, "init.exe");
+  strcpy(alert.event_id, "opt-b3-alert-anchor");
+  strcpy(alert.file_path, "C:\\Temp\\b3-alert.exe");
+  strcpy(alert.detection_context, "{\"severity\":\"P0\"}");
+  EdrCommandFacts alert_facts = {alert.cmdline, alert.parent_cmdline};
+  assert(edr_local_evidence_cache_record_alert_context(&alert, &alert_facts) == 0);
+  char alert_cid[160] = "";
+  sqlite_candidate_id_for_source_event(db, alert.event_id, alert_cid, sizeof(alert_cid));
+  assert(alert_cid[0] != '\0');
+
+  EdrBehaviorRecord alert_post = alert;
+  alert_post.priority = 1u;
+  alert_post.cmdline[0] = '\0';
+  alert_post.detection_context[0] = '\0';
+  for (unsigned i = 0u; i < 2050u; ++i) {
+    alert_post.event_time_ns = base + 1000000LL + (int64_t)i * 1000LL;
+    snprintf(alert_post.event_id, sizeof(alert_post.event_id), "opt-b3-afw-%u", i);
+    snprintf(alert_post.file_path, sizeof(alert_post.file_path), "C:\\UserData\\b3-alert-file-%u.bin", i);
+    assert(edr_local_evidence_cache_is_candidate(&alert_post) == 0);
+    edr_local_evidence_cache_record_behavior(&alert_post);
+  }
+  snprintf(sql, sizeof(sql),
+           "SELECT COUNT(*) FROM context_reference_projection "
+           "WHERE candidate_id='%s' AND artifact_id NOT LIKE '%%:alert_parent_context'",
+           alert_cid);
+  assert(compact_scalar(conn, sql) == 2048);
+  assert(compact_scalar(conn,
+      "SELECT COALESCE(SUM(count),0) FROM coverage_gaps "
+      "WHERE source='cache_capacity' AND reason='policy_write_budget' AND pid=83002") == 2);
+
+  edr_local_evidence_cache_close();
+  edr_pt_cache_shutdown();
+  test_unsetenv("EDR_EVIDENCE_CONTEXT_WINDOW_S");
+  test_unsetenv("EDR_EVIDENCE_CACHE_WRITE_BUDGET_PER_MIN");
+  s_test_monotonic_ns = UINT64_C(1000000000);
+  cleanup_test_sqlite_path(db);
+#endif
+}
+
 static void sliced_live_owner_hash(sqlite3 *db, char hash[65]) {
   sqlite3_stmt *st = NULL;
   assert(sqlite3_prepare_v2(db,
@@ -17245,6 +17705,9 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("context", test_opt5_recent_commit_fast_paths_and_invalidation());
   RUN_CACHE_CASE("retention", test_opt_a1_preserve_page_cache_and_forced_trim());
   RUN_CACHE_CASE("context", test_opt_b1_agent_self_storage_write_exclusion());
+  RUN_CACHE_CASE("context", test_opt_d_routine_window_cap());
+  RUN_CACHE_CASE("context", test_opt_b2_post_context_file_dedup());
+  RUN_CACHE_CASE("retention", test_opt_b3_post_context_per_window_cap());
   RUN_CACHE_CASE("context", test_candidate_live_size_query_failure_is_storage());
   RUN_CACHE_CASE("retention", test_pressure_continuation_postwrite_refusal(0));
   RUN_CACHE_CASE("retention", test_pressure_continuation_postwrite_refusal(1));

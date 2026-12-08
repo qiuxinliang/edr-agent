@@ -183,6 +183,9 @@ typedef struct {
   char endpoint_id[48];
   char tenant_id[64];
   char candidate_id[160];
+  uint8_t is_routine;
+  uint8_t is_high_signal;
+  uint32_t post_refs_written;
 } ContextWindowSlot;
 
 #if defined(EDR_HAVE_SQLITE)
@@ -192,10 +195,11 @@ typedef struct {
   ContextWindowSlot slots[2];
   size_t indexes[2];
   char victims[2][160];
+  char promote_high_signal_id[160];
   unsigned count, victim_count;
 } ContextWindowPlan;
 static int sqlite_prepare_context_window(const EdrBehaviorRecord *, const char *,
-    int, int, ContextWindowPlan *);
+    int, int, int, ContextWindowPlan *);
 static void publish_context_window_plan(const ContextWindowPlan *);
 static int sqlite_recover_context_windows(void);
 #endif
@@ -602,6 +606,31 @@ typedef struct {
 static RecentCommitSlot s_recent_commits[64];
 static uint32_t s_recent_commits_pos;
 static sqlite3_int64 s_recent_commits_data_version;
+
+#define EDR_EVIDENCE_POST_FILE_DEDUP_SLOTS 256u
+#define EDR_EVIDENCE_POST_FILE_DEDUP_WINDOW_NS (10LL * 1000000000LL)
+#define EDR_EVIDENCE_WINDOW_POST_CAP_ROUTINE 512u
+#define EDR_EVIDENCE_WINDOW_POST_CAP_HIGH_SIGNAL 2048u
+
+typedef struct {
+  uint8_t used;
+  uint32_t pid;
+  uint64_t process_start_key;
+  uint64_t creation_filetime_100ns;
+  uint32_t event_type;
+  uint64_t file_key;
+  uint64_t path_hash;
+  uint64_t candidates_hash;
+  int64_t first_seen_ns;
+} PostFileDedupSlot;
+
+static PostFileDedupSlot s_post_file_dedup[EDR_EVIDENCE_POST_FILE_DEDUP_SLOTS];
+static uint32_t s_post_file_dedup_next;
+
+static void post_file_dedup_clear_all(void) {
+  memset(s_post_file_dedup, 0, sizeof(s_post_file_dedup));
+  s_post_file_dedup_next = 0u;
+}
 
 static sqlite3_stmt *cache_stmt_get(sqlite3_stmt **slot, const char *sql) {
   if (!*slot && sqlite3_prepare_v2(s_db, sql, -1, slot, NULL) != SQLITE_OK) {
@@ -6037,6 +6066,16 @@ static int sqlite_record_budgeted_context_artifacts(const EdrBehaviorRecord *r,
     s_status.context_ref_writes_by_event_type[(unsigned)r->type] +=
         prepared.ref_count;
   }
+  for (uint32_t i = 0u; i < prepared.ref_count; ++i) {
+    const char *cid = candidate_ids[prepared.refs[i].candidate_index];
+    for (size_t j = 0u; j < EDR_EVIDENCE_CONTEXT_WINDOWS; ++j) {
+      ContextWindowSlot *w = &s_context_windows[j];
+      if (w->pid && !strcmp(w->candidate_id, cid) &&
+          w->post_refs_written < UINT32_MAX) {
+        w->post_refs_written++;
+      }
+    }
+  }
   if (written) *written = materialized_changes;
   sqlite_free_prepared_context_artifacts(&prepared);
   return 0;
@@ -6749,7 +6788,7 @@ static int sqlite_record_candidate(const EdrBehaviorRecord *r, const char *candi
     }
     cache_stmt_release(st); st = NULL;
   }
-  if (sqlite_prepare_context_window(r, candidate_id, candidate_existing, activation_gap, &window_plan) != 0) {
+  if (sqlite_prepare_context_window(r, candidate_id, candidate_existing, activation_gap, alert_parent != NULL, &window_plan) != 0) {
     sqlite_rollback_silent(); return -1;
   }
   int live_size_over = sqlite_live_size_over_limit(
@@ -8843,6 +8882,7 @@ static void evidence_cache_close_locked(void) {
     s_db = NULL;
   }
   recent_commit_clear_all();
+  post_file_dedup_clear_all();
 #endif
   self_storage_dir_clear();
   s_status.db_open = 0;
@@ -9022,6 +9062,9 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
   memset(s_context_ring, 0, sizeof(s_context_ring));
   memset(s_registry_context, 0, sizeof(s_registry_context));
   memset(s_context_windows, 0, sizeof(s_context_windows));
+#if defined(EDR_HAVE_SQLITE)
+  post_file_dedup_clear_all();
+#endif
   memset(s_metrics, 0, sizeof(s_metrics));
   s_metric_retry_after_ns = 0u;
   memset(s_candidate_dedupe, 0, sizeof(s_candidate_dedupe));
@@ -9653,6 +9696,9 @@ static int evidence_json_string_is(const cJSON *object, const char *name,
 }
 
 static int evidence_context_has_positive_signal(const char *context) {
+  if (!context || !context[0]) {
+    return 0;
+  }
   cJSON *root = cJSON_ParseWithOpts(context, NULL, 1);
   int positive = 0;
   if (!evidence_json_string_is(root, "schema", "agent_decision_v1")) goto done;
@@ -9689,10 +9735,17 @@ done:
   return positive;
 }
 
+static int evidence_fields_have_high_signal(const char *cmdline,
+                                            const char *script_snippet,
+                                            const char *detection_context) {
+  return evidence_string_has_high_signal(cmdline) ||
+         evidence_string_has_high_signal(script_snippet) ||
+         evidence_context_has_positive_signal(detection_context);
+}
+
 static int evidence_text_has_high_signal(const EdrBehaviorRecord *r) {
-  return r && (evidence_string_has_high_signal(r->cmdline) ||
-               evidence_string_has_high_signal(r->script_snippet) ||
-               evidence_context_has_positive_signal(r->detection_context));
+  return r && evidence_fields_have_high_signal(
+                  r->cmdline, r->script_snippet, r->detection_context);
 }
 
 static int evidence_is_high_risk_port(uint32_t port) {
@@ -9715,14 +9768,14 @@ static int evidence_is_high_risk_port(uint32_t port) {
   return 0;
 }
 
-static int evidence_has_priority_or_high_confidence_context(const EdrBehaviorRecord *r) {
-  if (!r) {
+static int evidence_context_json_has_priority(const char *detection_context) {
+  if (!detection_context || !detection_context[0]) {
     return 0;
   }
   /* This is only a local-cache reservation. Severity and confidence do not
    * establish an alert or authorize transmission. Read exact typed fields so
    * quoted/unrelated JSON text cannot change the retention class. */
-  cJSON *root = cJSON_ParseWithOpts(r->detection_context, NULL, 1);
+  cJSON *root = cJSON_ParseWithOpts(detection_context, NULL, 1);
   const cJSON *confidence = cJSON_GetObjectItemCaseSensitive(root, "confidence");
   int retain = evidence_json_string_is(root, "severity", "P0") ||
       evidence_json_string_is(root, "severity", "P1") ||
@@ -9732,6 +9785,10 @@ static int evidence_has_priority_or_high_confidence_context(const EdrBehaviorRec
        confidence->valuedouble <= 1.0);
   cJSON_Delete(root);
   return retain;
+}
+
+static int evidence_has_priority_or_high_confidence_context(const EdrBehaviorRecord *r) {
+  return r && evidence_context_json_has_priority(r->detection_context);
 }
 
 /* Generic reads can dominate a live context window without adding process
@@ -9746,6 +9803,73 @@ static EvidenceWriteClass evidence_context_write_class(const EdrBehaviorRecord *
   }
   return EVIDENCE_WRITE_CRITICAL_CONTEXT;
 }
+
+#if defined(EDR_HAVE_SQLITE)
+static int evidence_is_non_routine_candidate_type(EdrEventType t) {
+  switch (t) {
+  case EDR_EVENT_PROCESS_CREATE:
+  case EDR_EVENT_NET_CONNECT:
+  case EDR_EVENT_NET_LISTEN:
+  case EDR_EVENT_SERVICE_CREATE:
+  case EDR_EVENT_SCHEDULED_TASK_CREATE:
+  case EDR_EVENT_PROTOCOL_SHELLCODE:
+  case EDR_EVENT_WEBSHELL_DETECTED:
+  case EDR_EVENT_FIREWALL_RULE_CHANGE:
+  case EDR_EVENT_PMFE_SCAN_RESULT:
+  case EDR_EVENT_BEHAVIOR_ONNX_ALERT:
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+static int evidence_is_high_signal_record(const EdrBehaviorRecord *r,
+                                          int is_alert_context) {
+  if (is_alert_context) return 1;
+  if (!r) return 0;
+  return r->priority == 0u ||
+         evidence_has_priority_or_high_confidence_context(r) ||
+         evidence_text_has_high_signal(r) ||
+         r->pmfe_snapshot[0] != '\0' ||
+         r->cert_revoked_ancestor != 0u ||
+         r->collector_evidence_gate[0] != '\0' ||
+         r->type == EDR_EVENT_PROTOCOL_SHELLCODE ||
+         r->type == EDR_EVENT_WEBSHELL_DETECTED ||
+         r->type == EDR_EVENT_PMFE_SCAN_RESULT ||
+         r->type == EDR_EVENT_BEHAVIOR_ONNX_ALERT;
+}
+
+static int evidence_is_routine_non_alert_candidate(const EdrBehaviorRecord *r,
+                                                   int is_alert_context) {
+  if (!r || is_alert_context) return 0;
+  if (r->priority == 0u ||
+      evidence_has_priority_or_high_confidence_context(r) ||
+      evidence_text_has_high_signal(r) ||
+      r->pmfe_snapshot[0] != '\0' ||
+      r->cert_revoked_ancestor != 0u ||
+      r->collector_evidence_gate[0] != '\0') {
+    return 0;
+  }
+  return !evidence_is_non_routine_candidate_type(r->type);
+}
+
+static int evidence_post_context_is_budget_exempt(const EdrBehaviorRecord *r) {
+  if (!r) return 1;
+  if (evidence_is_high_signal_record(r, 0)) return 1;
+  switch (r->type) {
+  case EDR_EVENT_FILE_READ:
+  case EDR_EVENT_FILE_CREATE:
+  case EDR_EVENT_FILE_WRITE:
+  case EDR_EVENT_FILE_PERMISSION_CHANGE:
+  case EDR_EVENT_REG_CREATE_KEY:
+  case EDR_EVENT_REG_SET_VALUE:
+  case EDR_EVENT_REG_DELETE_KEY:
+    return 0;
+  default:
+    return 1;
+  }
+}
+#endif
 
 static int evidence_is_file_event(EdrEventType t) {
   return t == EDR_EVENT_FILE_READ || t == EDR_EVENT_FILE_CREATE || t == EDR_EVENT_FILE_WRITE ||
@@ -10069,6 +10193,15 @@ static int plan_context_window_slots(ContextWindowPlan *plan) {
 }
 
 static void publish_context_window_plan(const ContextWindowPlan *plan) {
+  if (plan->promote_high_signal_id[0]) {
+    for (unsigned i = 0; i < EDR_EVIDENCE_CONTEXT_WINDOWS; ++i) {
+      ContextWindowSlot *w = &s_context_windows[i];
+      if (w->pid && !strcmp(w->candidate_id, plan->promote_high_signal_id)) {
+        w->is_routine = 0u;
+        w->is_high_signal = 1u;
+      }
+    }
+  }
   for (unsigned i = 0; i < EDR_EVIDENCE_CONTEXT_WINDOWS; ++i) {
     ContextWindowSlot *w = &s_context_windows[i];
     if (!w->pid || !window_plan_has_victim(plan, w->candidate_id)) continue;
@@ -10082,6 +10215,26 @@ static void publish_context_window_plan(const ContextWindowPlan *plan) {
     s_context_windows[plan->indexes[n]] = plan->slots[n];
     s_context_window_next = (uint32_t)((plan->indexes[n] + 1u) % EDR_EVIDENCE_CONTEXT_WINDOWS);
   }
+}
+
+static unsigned count_active_routine_context_windows(
+    const EdrBehaviorRecord *r, uint32_t pid,
+    const EvidenceProcessGeneration *gen, int64_t event_time_ns,
+    uint64_t mono_ns) {
+  unsigned active = 0u;
+  if (!r || !pid || !gen || !generation_bound(gen)) return 0u;
+  for (size_t i = 0u; i < EDR_EVIDENCE_CONTEXT_WINDOWS; ++i) {
+    const ContextWindowSlot *w = &s_context_windows[i];
+    if (!w->pid || !w->is_routine) continue;
+    if (w->pid != pid || !generation_equal(&w->generation, gen)) continue;
+    if (strcmp(w->endpoint_id, r->endpoint_id) != 0 ||
+        strcmp(w->tenant_id, r->tenant_id) != 0) {
+      continue;
+    }
+    if (context_window_nominally_ended(w, event_time_ns, mono_ns)) continue;
+    ++active;
+  }
+  return active;
 }
 
 static int window_json_u64(const cJSON *root, const char *key, uint64_t *out) {
@@ -10120,8 +10273,11 @@ static int window_spec_decode(const char *spec, const char *id, const char *endp
 }
 
 static int sqlite_prepare_context_window(const EdrBehaviorRecord *r, const char *id,
-                                         int existing, int activation_gap, ContextWindowPlan *plan) {
+                                         int existing, int activation_gap,
+                                         int is_alert_context, ContextWindowPlan *plan) {
   sqlite3_stmt *st = NULL; char state[32]; int64_t from, until;
+  const int high_signal = evidence_is_high_signal_record(r, is_alert_context);
+  const int routine = evidence_is_routine_non_alert_candidate(r, is_alert_context);
   st = cache_stmt_get(&s_cached_stmts.window_state_read,
       "SELECT context_window_state,event_time_ns,context_post_until_ns "
       "FROM p0_candidates WHERE candidate_id=? AND local_retention_state='retained';");
@@ -10132,9 +10288,26 @@ static int sqlite_prepare_context_window(const EdrBehaviorRecord *r, const char 
   from = sqlite3_column_int64(st, 1); until = sqlite3_column_int64(st, 2); cache_stmt_release(st); st = NULL;
   /* Active, interrupted and expired obligations are terminal to replay. An
    * active obligation was already published by its commit or startup restore. */
-  if (strcmp(state, "unknown") && strcmp(state, "identity_unresolved")) return 0;
+  if (strcmp(state, "unknown") && strcmp(state, "identity_unresolved")) {
+    if (!strcmp(state, "active") && high_signal) {
+      copy_s(plan->promote_high_signal_id, sizeof(plan->promote_high_signal_id), id);
+    }
+    return 0;
+  }
   if (from <= 0 || until < from) return window_metadata_set(id, "interrupted", NULL, "invalid_window_bounds");
   if (existing && until < now_unix_ns()) return window_metadata_set(id, "expired", NULL, "legacy_window_expired");
+  if (routine && r->pid) {
+    EvidenceProcessGeneration subj_gen;
+    if (record_process_generation(r, &subj_gen)) {
+      uint64_t mono_now = edr_monotonic_ns();
+      if (count_active_routine_context_windows(r, r->pid, &subj_gen, from, mono_now) >= 2u) {
+        const char *cap_gap = activation_gap
+            ? "activation_gap+window_capacity_replaced"
+            : "window_capacity_replaced";
+        return window_metadata_set(id, "interrupted", NULL, cap_gap);
+      }
+    }
+  }
   cJSON *root = cJSON_CreateObject(), *roles = root ? cJSON_AddArrayToObject(root, "roles") : NULL;
   int ok = roles && manifest_add_u64_text(root, "from_ns", (uint64_t)from) &&
       manifest_add_u64_text(root, "until_ns", (uint64_t)until) &&
@@ -10155,6 +10328,8 @@ static int sqlite_prepare_context_window(const EdrBehaviorRecord *r, const char 
     if (!ok) { cJSON_Delete(entry); break; }
     ContextWindowSlot *w = &plan->slots[plan->count++]; memset(w, 0, sizeof(*w));
     w->pid = pid; w->generation = gen; w->from_ns = from; w->until_ns = until; w->created_mono_ns = edr_monotonic_ns();
+    w->is_routine = routine ? 1u : 0u;
+    w->is_high_signal = high_signal ? 1u : 0u;
     copy_s(w->candidate_id, sizeof(w->candidate_id), id); copy_s(w->endpoint_id, sizeof(w->endpoint_id), r->endpoint_id);
     copy_s(w->tenant_id, sizeof(w->tenant_id), r->tenant_id);
   }
@@ -10229,13 +10404,16 @@ enum { WINDOW_RECOVERY_TERMINAL_FULL = 1, WINDOW_RECOVERY_STOP_AT_LIVE = 2 };
  * owner, after the existing retry and a confirmed rollback. */
 static int sqlite_recover_one_window(const char *id, const char *endpoint,
     const char *tenant, const char *spec, int bounded, int terminal_only,
-    const char *prior_error) {
+    const char *prior_error, int is_routine, int is_high_signal) {
   ContextWindowPlan plan = {0}; const char *state = "active", *gap = "service_restart_gap";
   int decoded = bounded && window_spec_decode(spec, id, endpoint, tenant, &plan) == 0;
   if (!decoded) {
     state = "interrupted"; gap = "invalid_window_metadata";
   } else {
     for (unsigned i = 0; i < plan.count; ++i) {
+      plan.slots[i].is_routine = is_routine ? 1u : 0u;
+      plan.slots[i].is_high_signal = is_high_signal ? 1u : 0u;
+      plan.slots[i].post_refs_written = 0u;
       if (edr_monotonic_ns() < plan.slots[i].created_mono_ns) { state = "interrupted"; gap = "monotonic_clock_reset"; break; }
       if (context_window_nominally_ended(&plan.slots[i], now_unix_ns(), edr_monotonic_ns())) { state = "expired"; gap = "restart_after_window"; break; }
       if (!window_live_generation_matches(&plan.slots[i])) { state = "interrupted"; gap = "live_generation_unverified"; break; }
@@ -10314,7 +10492,9 @@ static int sqlite_recover_context_windows(void) {
   int changed = 0, advanced = 0, retrying = 0;
   for (unsigned n = 0; n < EDR_EVIDENCE_CONTEXT_WINDOWS; ++n) {
     sqlite3_stmt *st = NULL; char id[160], endpoint[48], tenant[64], spec[1025];
-    if (sqlite3_prepare_v2(s_db, "SELECT candidate_id,endpoint_id,tenant_id,context_window_spec "
+    if (sqlite3_prepare_v2(s_db,
+        "SELECT candidate_id,endpoint_id,tenant_id,context_window_spec,"
+        "type,cmdline,detection_context,alert_context_protect_until_active_ms "
         "FROM p0_candidates WHERE context_window_state='active' AND candidate_id>? "
         "AND local_retention_state='retained' ORDER BY candidate_id LIMIT 1;", -1, &st, NULL) != SQLITE_OK) {
       set_error(first_error[0] ? first_error : sqlite3_errmsg(s_db));
@@ -10343,9 +10523,26 @@ static int sqlite_recover_context_windows(void) {
     copy_s(tenant, sizeof(tenant), (const char *)sqlite3_column_text(st, 2));
     const char *raw = (const char *)sqlite3_column_text(st, 3);
     int bounded = raw && strlen(raw) <= 1024u;
-    copy_s(spec, sizeof(spec), bounded ? raw : ""); sqlite3_finalize(st);
+    copy_s(spec, sizeof(spec), bounded ? raw : "");
+    EdrEventType cand_type = (EdrEventType)sqlite3_column_int(st, 4);
+    const char *cmdline = (const char *)sqlite3_column_text(st, 5);
+    const char *det_ctx = (const char *)sqlite3_column_text(st, 6);
+    sqlite3_int64 alert_protect = sqlite3_column_int64(st, 7);
+    int rec_high_signal = alert_protect > 0 ||
+        evidence_context_json_has_priority(det_ctx) ||
+        evidence_fields_have_high_signal(cmdline, "", det_ctx) ||
+        cand_type == EDR_EVENT_PROTOCOL_SHELLCODE ||
+        cand_type == EDR_EVENT_WEBSHELL_DETECTED ||
+        cand_type == EDR_EVENT_PMFE_SCAN_RESULT ||
+        cand_type == EDR_EVENT_BEHAVIOR_ONNX_ALERT;
+    int rec_routine = alert_protect <= 0 &&
+        !evidence_context_json_has_priority(det_ctx) &&
+        !evidence_fields_have_high_signal(cmdline, "", det_ctx) &&
+        !evidence_is_non_routine_candidate_type(cand_type);
+    sqlite3_finalize(st);
     int terminal_only = first_error[0] && !retrying;
-    int rc = sqlite_recover_one_window(id, endpoint, tenant, spec, bounded, terminal_only, prior_error);
+    int rc = sqlite_recover_one_window(id, endpoint, tenant, spec, bounded,
+        terminal_only, prior_error, rec_routine, rec_high_signal);
     if (rc == WINDOW_RECOVERY_TERMINAL_FULL && !retrying) {
       /* Keep the predecessor, so the blocked owner is included on retry.
        * Only terminal peers may advance here. Committed peers leave the
@@ -10566,6 +10763,286 @@ static void dns_resolution_observe_locked(const EdrBehaviorRecord *r, int64_t ts
   }
 }
 
+#if defined(EDR_HAVE_SQLITE)
+static uint64_t evidence_fnv1a64_bytes(uint64_t h, const void *data, size_t len) {
+  const uint8_t *p = (const uint8_t *)data;
+  for (size_t i = 0u; i < len; ++i) {
+    h ^= (uint64_t)p[i];
+    h *= UINT64_C(1099511628211);
+  }
+  return h;
+}
+
+static uint64_t evidence_fnv1a64_str(uint64_t h, const char *s) {
+  if (!s) s = "";
+  size_t len = strlen(s);
+  h = evidence_fnv1a64_bytes(h, &len, sizeof(len));
+  return len ? evidence_fnv1a64_bytes(h, s, len) : h;
+}
+
+static int post_file_dedup_build_key(const EdrBehaviorRecord *r,
+                                     char candidate_ids[][160],
+                                     uint32_t candidate_count,
+                                     PostFileDedupSlot *out) {
+  if (!r || !candidate_ids || candidate_count == 0u || !out) {
+    return 0;
+  }
+  if (r->type != EDR_EVENT_FILE_CREATE && r->type != EDR_EVENT_FILE_WRITE) {
+    return 0;
+  }
+  if (r->file_key == 0u || !r->pid || !r->file_path[0]) {
+    return 0;
+  }
+  if (evidence_is_high_signal_record(r, 0)) {
+    return 0;
+  }
+  char norm_path[sizeof(r->file_path)];
+  if (evidence_normalize_abs_path(r->file_path, 0, norm_path, sizeof(norm_path)) != 0) {
+    return 0;
+  }
+  uint64_t ph = evidence_fnv1a64_str(UINT64_C(14695981039346656037), norm_path);
+  uint64_t ch = UINT64_C(14695981039346656037);
+  ch = evidence_fnv1a64_str(ch, r->tenant_id);
+  ch = evidence_fnv1a64_str(ch, r->endpoint_id);
+  ch = evidence_fnv1a64_bytes(ch, &candidate_count, sizeof(candidate_count));
+  for (uint32_t i = 0u; i < candidate_count; ++i) {
+    ch = evidence_fnv1a64_str(ch, candidate_ids[i]);
+  }
+  memset(out, 0, sizeof(*out));
+  out->used = 1u;
+  out->pid = r->pid;
+  out->process_start_key = r->process_start_key;
+  out->creation_filetime_100ns = r->process_creation_filetime_100ns;
+  out->event_type = (uint32_t)r->type;
+  out->file_key = r->file_key;
+  out->path_hash = ph;
+  out->candidates_hash = ch;
+  return 1;
+}
+
+static int post_file_dedup_key_equal(const PostFileDedupSlot *a,
+                                     const PostFileDedupSlot *b) {
+  return a->used && b->used &&
+         a->pid == b->pid &&
+         a->process_start_key == b->process_start_key &&
+         a->creation_filetime_100ns == b->creation_filetime_100ns &&
+         a->event_type == b->event_type &&
+         a->file_key == b->file_key &&
+         a->path_hash == b->path_hash &&
+         a->candidates_hash == b->candidates_hash;
+}
+
+static int post_file_dedup_hit_locked(const PostFileDedupSlot *key, int64_t ts) {
+  if (!key || !key->used || ts <= 0) {
+    return 0;
+  }
+  for (size_t i = 0u; i < EDR_EVIDENCE_POST_FILE_DEDUP_SLOTS; ++i) {
+    const PostFileDedupSlot *s = &s_post_file_dedup[i];
+    if (!post_file_dedup_key_equal(s, key)) {
+      continue;
+    }
+    return ts >= s->first_seen_ns &&
+           (uint64_t)(ts - s->first_seen_ns) <=
+               (uint64_t)EDR_EVIDENCE_POST_FILE_DEDUP_WINDOW_NS;
+  }
+  return 0;
+}
+
+static void post_file_dedup_record_locked(const PostFileDedupSlot *key, int64_t ts) {
+  if (!key || !key->used || ts <= 0) {
+    return;
+  }
+  size_t empty_idx = EDR_EVIDENCE_POST_FILE_DEDUP_SLOTS;
+  size_t expired_idx = EDR_EVIDENCE_POST_FILE_DEDUP_SLOTS;
+  for (size_t i = 0u; i < EDR_EVIDENCE_POST_FILE_DEDUP_SLOTS; ++i) {
+    PostFileDedupSlot *s = &s_post_file_dedup[i];
+    if (!s->used) {
+      if (empty_idx == EDR_EVIDENCE_POST_FILE_DEDUP_SLOTS) empty_idx = i;
+      continue;
+    }
+    if (post_file_dedup_key_equal(s, key)) {
+      if (ts > s->first_seen_ns) {
+        s->first_seen_ns = ts;
+      }
+      return;
+    }
+    if (expired_idx == EDR_EVIDENCE_POST_FILE_DEDUP_SLOTS &&
+        ts >= s->first_seen_ns &&
+        (uint64_t)(ts - s->first_seen_ns) >
+            (uint64_t)EDR_EVIDENCE_POST_FILE_DEDUP_WINDOW_NS) {
+      expired_idx = i;
+    }
+  }
+  size_t idx = empty_idx != EDR_EVIDENCE_POST_FILE_DEDUP_SLOTS ? empty_idx :
+      expired_idx != EDR_EVIDENCE_POST_FILE_DEDUP_SLOTS ? expired_idx :
+      (s_post_file_dedup_next++ % EDR_EVIDENCE_POST_FILE_DEDUP_SLOTS);
+  s_post_file_dedup[idx] = *key;
+  s_post_file_dedup[idx].first_seen_ns = ts;
+}
+
+typedef struct {
+  uint32_t pid;
+  EvidenceProcessGeneration generation;
+} PostBudgetGapTarget;
+
+static void post_budget_gap_target_add(PostBudgetGapTarget *targets,
+                                         uint32_t *count, uint32_t cap,
+                                         uint32_t pid,
+                                         const EvidenceProcessGeneration *gen) {
+  if (!targets || !count || !gen) return;
+  for (uint32_t i = 0u; i < *count; ++i) {
+    if (targets[i].pid == pid &&
+        generation_equal(&targets[i].generation, gen)) {
+      return;
+    }
+  }
+  if (*count < cap) {
+    targets[*count].pid = pid;
+    targets[*count].generation = *gen;
+    (*count)++;
+  }
+}
+
+static int post_budget_target_matches_record(const PostBudgetGapTarget *target,
+                                             const EdrBehaviorRecord *r) {
+  return target && r &&
+         target->pid == r->pid &&
+         target->generation.process_start_key == r->process_start_key &&
+         target->generation.creation_filetime_100ns == r->process_creation_filetime_100ns;
+}
+
+static int context_window_candidate_capped_locked(
+    const EdrBehaviorRecord *r, const char *candidate_id,
+    uint32_t *out_pid, EvidenceProcessGeneration *out_gen) {
+  EvidenceProcessGeneration sub_gen = {0};
+  int have_sub = r && record_process_generation(r, &sub_gen);
+  uint32_t cap = EDR_EVIDENCE_WINDOW_POST_CAP_ROUTINE;
+  uint32_t max_written = 0u;
+  int found = 0;
+  uint32_t chosen_pid = 0u;
+  EvidenceProcessGeneration chosen_gen = {0};
+  int chosen_is_sub = 0;
+  for (size_t i = 0u; i < EDR_EVIDENCE_CONTEXT_WINDOWS; ++i) {
+    const ContextWindowSlot *w = &s_context_windows[i];
+    if (!w->pid || strcmp(w->candidate_id, candidate_id) != 0) continue;
+    found = 1;
+    if (w->is_high_signal) cap = EDR_EVIDENCE_WINDOW_POST_CAP_HIGH_SIGNAL;
+    if (w->post_refs_written > max_written) max_written = w->post_refs_written;
+    int matches_sub = have_sub && r && w->pid == r->pid &&
+                      generation_equal(&w->generation, &sub_gen);
+    if (!chosen_pid || (!chosen_is_sub && matches_sub)) {
+      chosen_pid = w->pid;
+      chosen_gen = w->generation;
+      chosen_is_sub = matches_sub;
+    }
+  }
+  if (found && max_written >= cap) {
+    if (out_pid) *out_pid = chosen_pid;
+    if (out_gen) *out_gen = chosen_gen;
+    return 1;
+  }
+  return 0;
+}
+
+static void record_post_context_for_windows_locked(
+    const EdrBehaviorRecord *r, char candidate_ids[][160],
+    uint32_t candidate_count, int64_t ts, EvidenceWriteClass write_class,
+    int non_candidate_path) {
+  if (!r || !candidate_ids || candidate_count == 0u || !s_db) {
+    return;
+  }
+  PostFileDedupSlot dedup_key;
+  int have_dedup_key = non_candidate_path &&
+      post_file_dedup_build_key(r, candidate_ids, candidate_count, &dedup_key);
+  if (have_dedup_key && post_file_dedup_hit_locked(&dedup_key, ts)) {
+    s_status.records_skipped++;
+    return;
+  }
+  PostBudgetGapTarget gap_targets[2];
+  uint32_t gap_target_count = 0u;
+  uint32_t kept_count = 0u;
+  if (evidence_post_context_is_budget_exempt(r)) {
+    kept_count = candidate_count;
+  } else {
+    for (uint32_t i = 0u; i < candidate_count; ++i) {
+      uint32_t gap_pid = 0u;
+      EvidenceProcessGeneration gap_gen = {0};
+      if (context_window_candidate_capped_locked(r, candidate_ids[i],
+                                                 &gap_pid, &gap_gen)) {
+        post_budget_gap_target_add(gap_targets, &gap_target_count, 2u,
+                                   gap_pid, &gap_gen);
+      } else {
+        if (kept_count != i) {
+          copy_s(candidate_ids[kept_count],
+                 sizeof(candidate_ids[kept_count]), candidate_ids[i]);
+        }
+        kept_count++;
+      }
+    }
+  }
+  if (kept_count == 0u) {
+    if (sqlite3_get_autocommit(s_db)) {
+      record_persistence_failure(r, ts, 0, EDR_EVIDENCE_FAILURE_WRITE_BUDGET);
+      for (uint32_t g = 0u; g < gap_target_count; ++g) {
+        if (post_budget_target_matches_record(&gap_targets[g], r)) continue;
+        (void)coverage_gaps_record_locked(
+            "cache_capacity", "policy_write_budget", r->tenant_id,
+            r->endpoint_id, gap_targets[g].pid,
+            gap_targets[g].generation.process_start_key,
+            gap_targets[g].generation.creation_filetime_100ns, ts, ts, 1u, 1,
+            "");
+      }
+    }
+    s_status.records_dropped++;
+    return;
+  }
+  if (non_candidate_path) {
+    context_ring_capture(r);
+    s_status.hot_ring_ingested++;
+    ring_record(r);
+  }
+  uint32_t context_artifacts_written = 0u;
+  if (sqlite_record_budgeted_context_artifacts(
+          r, candidate_ids, kept_count, ts, write_class,
+          &context_artifacts_written) != 0) {
+    EdrEvidenceFailureReason reason = s_persistence_failure;
+    record_persistence_failure(r, ts, 0, reason);
+    s_status.records_dropped++;
+    if (gap_target_count > 0u && sqlite3_get_autocommit(s_db)) {
+      int record_gap_emitted = reason == EDR_EVIDENCE_FAILURE_CAPACITY ||
+          reason == EDR_EVIDENCE_FAILURE_WRITE_BUDGET;
+      for (uint32_t g = 0u; g < gap_target_count; ++g) {
+        if (record_gap_emitted &&
+            post_budget_target_matches_record(&gap_targets[g], r)) {
+          continue;
+        }
+        (void)coverage_gaps_record_locked(
+            "cache_capacity", "policy_write_budget", r->tenant_id,
+            r->endpoint_id, gap_targets[g].pid,
+            gap_targets[g].generation.process_start_key,
+            gap_targets[g].generation.creation_filetime_100ns, ts, ts, 1u, 1,
+            "");
+      }
+    }
+    return;
+  }
+  s_status.artifacts_written += context_artifacts_written;
+  edr_validation_trace_event(r, "local_retention", "context_committed");
+  if (have_dedup_key && context_artifacts_written > 0u) {
+    post_file_dedup_record_locked(&dedup_key, ts);
+  }
+  if (gap_target_count > 0u && sqlite3_get_autocommit(s_db)) {
+    for (uint32_t g = 0u; g < gap_target_count; ++g) {
+      (void)coverage_gaps_record_locked(
+          "cache_capacity", "policy_write_budget", r->tenant_id, r->endpoint_id,
+          gap_targets[g].pid, gap_targets[g].generation.process_start_key,
+          gap_targets[g].generation.creation_filetime_100ns, ts, ts, 1u, 1,
+          "");
+    }
+  }
+}
+#endif
+
 void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
   if (!r) {
     return;
@@ -10686,16 +11163,9 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
         s_status.hot_ring_ingested++;
         ring_record(r);
         if (context_candidate_count > 0u) {
-          uint32_t context_artifacts_written = 0u;
-          if (sqlite_record_budgeted_context_artifacts(
-                  r, context_candidate_ids, context_candidate_count, ts,
-                  context_write_class, &context_artifacts_written) != 0) {
-            record_persistence_failure(r, ts, 0, s_persistence_failure);
-            s_status.records_dropped++;
-          } else {
-            s_status.artifacts_written += context_artifacts_written;
-            edr_validation_trace_event(r, "local_retention", "context_committed");
-          }
+          record_post_context_for_windows_locked(
+              r, context_candidate_ids, context_candidate_count, ts,
+              context_write_class, 0);
         }
         goto done;
       }
@@ -10773,31 +11243,14 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
      * earlier live candidate.  The candidate commit remains durable even if a
      * separately budgeted context bundle cannot be admitted. */
     if (context_candidate_count > 0u) {
-      uint32_t context_artifacts_written = 0u;
-      if (sqlite_record_budgeted_context_artifacts(
-              r, context_candidate_ids, context_candidate_count, ts,
-              context_write_class, &context_artifacts_written) != 0) {
-        record_persistence_failure(r, ts, 0, s_persistence_failure);
-        s_status.records_dropped++;
-      } else {
-        s_status.artifacts_written += context_artifacts_written;
-        edr_validation_trace_event(r, "local_retention", "context_committed");
-      }
+      record_post_context_for_windows_locked(
+          r, context_candidate_ids, context_candidate_count, ts,
+          context_write_class, 0);
     }
   } else if (s_db && store_context) {
-    context_ring_capture(r);
-    s_status.hot_ring_ingested++;
-    ring_record(r);
-    uint32_t context_artifacts_written = 0u;
-    if (sqlite_record_budgeted_context_artifacts(
-            r, context_candidate_ids, context_candidate_count, ts,
-            context_write_class, &context_artifacts_written) != 0) {
-      record_persistence_failure(r, ts, 0, s_persistence_failure);
-      s_status.records_dropped++;
-      goto done;
-    }
-    s_status.artifacts_written += context_artifacts_written;
-    edr_validation_trace_event(r, "local_retention", "context_committed");
+    record_post_context_for_windows_locked(
+        r, context_candidate_ids, context_candidate_count, ts,
+        context_write_class, 1);
   } else if (store_context) {
     record_persistence_failure(r, ts, 0, EDR_EVIDENCE_FAILURE_NO_DATABASE);
     s_status.records_dropped++;
