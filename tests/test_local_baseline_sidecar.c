@@ -58,6 +58,28 @@ int main(void) {
   (void)remove("/tmp/test_local_baseline_sidecar.db-wal");
   (void)remove("/tmp/test_local_baseline_sidecar.db-shm");
 
+  /* 4. Runtime facade lifecycle (init -> evaluate -> on_alert -> shutdown) */
+  const char *fake_ev = "/tmp/local_evidence_cache.db";
+  (void)remove("/tmp/local_baseline.db");
+  (void)remove("/tmp/local_baseline.db-wal");
+  (void)remove("/tmp/local_baseline.db-shm");
+  assert(edr_local_baseline_runtime_init(fake_ev, "win11-arm64-test") == 0);
+  memset(&obs, 0, sizeof(obs));
+  obs.event_ns = t0;
+  obs.hard_ioa_score = 0.92f;
+  assert(edr_local_baseline_runtime_evaluate(&obs, &v) == 0);
+  assert(v.hard_prior_shortcircuit == 1u);
+  edr_local_baseline_runtime_on_alert(t0 + 1000LL);
+  edr_local_baseline_runtime_shutdown();
+
+  /* Confirm local_baseline.db materialized independently */
+  FILE *chk = fopen("/tmp/local_baseline.db", "rb");
+  assert(chk != NULL);
+  fclose(chk);
+  (void)remove("/tmp/local_baseline.db");
+  (void)remove("/tmp/local_baseline.db-wal");
+  (void)remove("/tmp/local_baseline.db-shm");
+
   printf("PASS: test_local_baseline_sidecar\n");
   return 0;
 }

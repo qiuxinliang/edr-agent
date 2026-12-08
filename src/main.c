@@ -32,6 +32,7 @@
 #include "edr/command_executor.h"
 #include "edr/ingest_http.h"
 #include "edr/local_evidence_cache.h"
+#include "edr/local_baseline_sidecar.h"
 #include "edr/resource.h"
 #include "edr/self_protect.h"
 #include "edr/watchdog.h"
@@ -604,6 +605,12 @@ static int edr_agent_run_main(const char *config) {
                 epath ? epath : "", st.last_error[0] ? st.last_error : "unknown");
       }
     }
+    {
+      EdrEvidenceCacheStatus b_st;
+      edr_local_evidence_cache_get_status(&b_st);
+      const char *b_ref = b_st.path[0] ? b_st.path : epath;
+      (void)edr_local_baseline_runtime_init(b_ref, "default");
+    }
   }
   edr_command_bind_config(edr_agent_get_config(agent));
 #ifdef EDR_ENABLE_FILE_WRITE_HISTORY_PILOT
@@ -780,6 +787,7 @@ static int edr_agent_run_main(const char *config) {
   edr_shutdown_progress(shutdown_observer, EDR_SHUTDOWN_TELEMETRY_STOPPED);
   edr_validation_trace_stop();
   edr_shutdown_progress(shutdown_observer, EDR_SHUTDOWN_VALIDATION_TRACE_STOP_RETURNED);
+  edr_local_baseline_runtime_shutdown();
   edr_local_evidence_cache_close();
   edr_shutdown_progress(shutdown_observer, EDR_SHUTDOWN_EVIDENCE_CACHE_CLOSE_RETURNED);
   edr_storage_queue_close();

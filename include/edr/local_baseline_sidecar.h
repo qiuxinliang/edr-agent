@@ -53,6 +53,14 @@ int edr_baseline_sidecar_get_cohort_prior_version(EdrLocalBaselineSidecar *sc,
                                                   const char *cohort_tag,
                                                   int64_t *out_version);
 
+/* Thread-safe process-lifetime runtime facade (strictly independent lock & DB). */
+int edr_local_baseline_runtime_init(const char *evidence_cache_path,
+                                    const char *cohort_tag);
+int edr_local_baseline_runtime_evaluate(const EdrBaselineObservation *obs,
+                                        EdrBaselineVerdict *out);
+void edr_local_baseline_runtime_on_alert(int64_t now_ns);
+void edr_local_baseline_runtime_shutdown(void);
+
 #ifdef __cplusplus
 }
 #endif

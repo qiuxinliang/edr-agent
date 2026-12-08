@@ -552,6 +552,7 @@ set(EDR_AGENT_SOURCES
   src/storage/queue_maintenance.c
   src/storage/local_evidence_cache.c
   src/storage/local_baseline.c
+  src/storage/local_baseline_sidecar.c
   src/storage/evidence_context_store.c
   src/storage/evidence_cache_migration.c
   src/storage/evidence_cache_maintenance_win.c
