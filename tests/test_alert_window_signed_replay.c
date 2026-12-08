@@ -14,6 +14,7 @@
 #include "edr/behavior_from_slot.h"
 #include "edr/behavior_proto.h"
 #include "../src/collector/security_registry_slot.h"
+#include "../src/command/ordinary_history_grant.h"
 #include "cJSON.h"
 #include <sqlite3.h>
 #include <openssl/evp.h>
@@ -1013,6 +1014,199 @@ int main(int argc, char **argv) {
              sizeof(dec_out)) == 0);
   assert(strstr(dec_out, "SecretTask") != NULL);
   assert(strstr(dec_out, "SECRET_TOKEN_101") == NULL);
+
+  /* Signed ordinary_history_v1 runtime grant verification (positive + 7 negative cases) */
+  {
+    static EdrConfig oh_cfg;
+    static char abs_wp1011[1024], abs_receipt[1100], grant_req[640], grant_id[41], grant_issued[32];
+    memset(&oh_cfg, 0, sizeof(oh_cfg));
+    snprintf(oh_cfg.agent.tenant_id, sizeof(oh_cfg.agent.tenant_id), "t");
+    snprintf(oh_cfg.agent.endpoint_id, sizeof(oh_cfg.agent.endpoint_id), "e");
+#ifdef _WIN32
+    DWORD alen = GetFullPathNameA("wp1011.db", (DWORD)sizeof(abs_wp1011), abs_wp1011, NULL);
+    assert(alen > 0 && alen < sizeof(abs_wp1011));
+#else
+    assert(getcwd(abs_wp1011, sizeof(abs_wp1011)) != NULL);
+    size_t dlen = strlen(abs_wp1011);
+    snprintf(abs_wp1011 + dlen, sizeof(abs_wp1011) - dlen, "/wp1011.db");
+#endif
+    snprintf(abs_receipt, sizeof(abs_receipt), "%s%s", abs_wp1011, ORDINARY_HISTORY_RECEIPT);
+    remove(abs_receipt);
+
+    EVP_PKEY *oh_key = test_signer();
+    EdrSoarCommandMeta oh_meta;
+
+    /* 1. Positive signed generation-bound grant */
+    memset(&oh_meta, 0, sizeof(oh_meta));
+    oh_meta.issued_at_unix_ms = history_pilot_now_ms();
+    oh_meta.deadline_ms = 60000u;
+    snprintf(grant_id, sizeof(grant_id), "history-00000000000000000000000000008101");
+    snprintf(grant_issued, sizeof(grant_issued), "%lld", (long long)oh_meta.issued_at_unix_ms);
+    snprintf(grant_req, sizeof(grant_req),
+             "{\"tenant_id\":\"t\",\"endpoint_id\":\"e\",\"pid\":1010,"
+             "\"process_start_key\":\"10101\",\"process_creation_filetime_100ns\":\"133700000000010101\","
+             "\"from_ns\":\"%lld\",\"until_ns\":\"%lld\",\"limit\":16,\"max_bytes\":4096}",
+             (long long)(g_base - 1000000000LL), (long long)(g_base + 1000000000LL));
+    sign_named_command(oh_key, grant_id, ORDINARY_HISTORY_COMMAND, grant_req, &oh_meta);
+    const char *oh_sig = strrchr(oh_meta.idempotency_key, '|');
+    assert(oh_sig != NULL);
+    cJSON *oh_wire_obj = cJSON_CreateObject();
+    assert(oh_wire_obj &&
+           cJSON_AddStringToObject(oh_wire_obj, "command_id", grant_id) &&
+           cJSON_AddStringToObject(oh_wire_obj, "issued_ms", grant_issued) &&
+           cJSON_AddNumberToObject(oh_wire_obj, "deadline_ms", oh_meta.deadline_ms) &&
+           cJSON_AddStringToObject(oh_wire_obj, "payload", grant_req) &&
+           cJSON_AddStringToObject(oh_wire_obj, "signature", oh_sig + 1));
+    char *oh_wire = cJSON_PrintUnformatted(oh_wire_obj);
+    cJSON_Delete(oh_wire_obj);
+    assert(oh_wire != NULL);
+    assert(ordinary_history_grant_consume(&oh_cfg, abs_wp1011, oh_wire) == 0);
+    FILE *rf = fopen(abs_receipt, "rb");
+    assert(rf != NULL);
+    size_t rbytes = fread(dec_out, 1, sizeof(dec_out) - 1u, rf);
+    fclose(rf);
+    dec_out[rbytes] = '\0';
+    assert(strstr(dec_out, "\"command_id\":\"history-00000000000000000000000000008101\"") != NULL);
+    assert(strstr(dec_out, "SECRET_TOKEN_101") != NULL);
+    assert(strstr(dec_out, "SecretTask") == NULL);
+
+    /* Negative 1: Replay duplicate with same command_id must be rejected */
+    assert(ordinary_history_grant_consume(&oh_cfg, abs_wp1011, oh_wire) != 0);
+
+    /* Negative 2: Tampered signature must be rejected */
+    size_t wlen = strlen(oh_wire);
+    oh_wire[wlen - 3u] = (oh_wire[wlen - 3u] == 'A') ? 'B' : 'A';
+    assert(ordinary_history_grant_consume(&oh_cfg, abs_wp1011, oh_wire) != 0);
+    cJSON_free(oh_wire);
+    remove(abs_receipt);
+
+    /* Negative 3: Wrong command domain signature (alert_window_query_v2 vs ordinary_history_v1) */
+    snprintf(grant_id, sizeof(grant_id), "history-00000000000000000000000000008102");
+    sign_named_command(oh_key, grant_id, "alert_window_query_v2", grant_req, &oh_meta);
+    oh_sig = strrchr(oh_meta.idempotency_key, '|');
+    oh_wire_obj = cJSON_CreateObject();
+    cJSON_AddStringToObject(oh_wire_obj, "command_id", grant_id);
+    cJSON_AddStringToObject(oh_wire_obj, "issued_ms", grant_issued);
+    cJSON_AddNumberToObject(oh_wire_obj, "deadline_ms", oh_meta.deadline_ms);
+    cJSON_AddStringToObject(oh_wire_obj, "payload", grant_req);
+    cJSON_AddStringToObject(oh_wire_obj, "signature", oh_sig + 1);
+    oh_wire = cJSON_PrintUnformatted(oh_wire_obj);
+    cJSON_Delete(oh_wire_obj);
+    assert(ordinary_history_grant_consume(&oh_cfg, abs_wp1011, oh_wire) != 0);
+    cJSON_free(oh_wire);
+
+    /* Negative 4: Expired deadline */
+    memset(&oh_meta, 0, sizeof(oh_meta));
+    oh_meta.issued_at_unix_ms = history_pilot_now_ms() - 65000LL;
+    oh_meta.deadline_ms = 60000u;
+    snprintf(grant_id, sizeof(grant_id), "history-00000000000000000000000000008103");
+    snprintf(grant_issued, sizeof(grant_issued), "%lld", (long long)oh_meta.issued_at_unix_ms);
+    sign_named_command(oh_key, grant_id, ORDINARY_HISTORY_COMMAND, grant_req, &oh_meta);
+    oh_sig = strrchr(oh_meta.idempotency_key, '|');
+    oh_wire_obj = cJSON_CreateObject();
+    cJSON_AddStringToObject(oh_wire_obj, "command_id", grant_id);
+    cJSON_AddStringToObject(oh_wire_obj, "issued_ms", grant_issued);
+    cJSON_AddNumberToObject(oh_wire_obj, "deadline_ms", oh_meta.deadline_ms);
+    cJSON_AddStringToObject(oh_wire_obj, "payload", grant_req);
+    cJSON_AddStringToObject(oh_wire_obj, "signature", oh_sig + 1);
+    oh_wire = cJSON_PrintUnformatted(oh_wire_obj);
+    cJSON_Delete(oh_wire_obj);
+    assert(ordinary_history_grant_consume(&oh_cfg, abs_wp1011, oh_wire) != 0);
+    cJSON_free(oh_wire);
+
+    /* Negative 5: Wrong tenant */
+    memset(&oh_meta, 0, sizeof(oh_meta));
+    oh_meta.issued_at_unix_ms = history_pilot_now_ms();
+    oh_meta.deadline_ms = 60000u;
+    snprintf(grant_id, sizeof(grant_id), "history-00000000000000000000000000008104");
+    snprintf(grant_issued, sizeof(grant_issued), "%lld", (long long)oh_meta.issued_at_unix_ms);
+    snprintf(grant_req, sizeof(grant_req),
+             "{\"tenant_id\":\"other\",\"endpoint_id\":\"e\",\"pid\":1010,"
+             "\"process_start_key\":\"10101\",\"process_creation_filetime_100ns\":\"133700000000010101\","
+             "\"from_ns\":\"%lld\",\"until_ns\":\"%lld\",\"limit\":16,\"max_bytes\":4096}",
+             (long long)(g_base - 1000000000LL), (long long)(g_base + 1000000000LL));
+    sign_named_command(oh_key, grant_id, ORDINARY_HISTORY_COMMAND, grant_req, &oh_meta);
+    oh_sig = strrchr(oh_meta.idempotency_key, '|');
+    oh_wire_obj = cJSON_CreateObject();
+    cJSON_AddStringToObject(oh_wire_obj, "command_id", grant_id);
+    cJSON_AddStringToObject(oh_wire_obj, "issued_ms", grant_issued);
+    cJSON_AddNumberToObject(oh_wire_obj, "deadline_ms", oh_meta.deadline_ms);
+    cJSON_AddStringToObject(oh_wire_obj, "payload", grant_req);
+    cJSON_AddStringToObject(oh_wire_obj, "signature", oh_sig + 1);
+    oh_wire = cJSON_PrintUnformatted(oh_wire_obj);
+    cJSON_Delete(oh_wire_obj);
+    assert(ordinary_history_grant_consume(&oh_cfg, abs_wp1011, oh_wire) != 0);
+    cJSON_free(oh_wire);
+
+    /* Negative 6: Window > 30 minutes */
+    snprintf(grant_id, sizeof(grant_id), "history-00000000000000000000000000008105");
+    snprintf(grant_req, sizeof(grant_req),
+             "{\"tenant_id\":\"t\",\"endpoint_id\":\"e\",\"pid\":1010,"
+             "\"process_start_key\":\"10101\",\"process_creation_filetime_100ns\":\"133700000000010101\","
+             "\"from_ns\":\"%lld\",\"until_ns\":\"%lld\",\"limit\":16,\"max_bytes\":4096}",
+             (long long)g_base, (long long)(g_base + 1800000000001LL));
+    sign_named_command(oh_key, grant_id, ORDINARY_HISTORY_COMMAND, grant_req, &oh_meta);
+    oh_sig = strrchr(oh_meta.idempotency_key, '|');
+    oh_wire_obj = cJSON_CreateObject();
+    cJSON_AddStringToObject(oh_wire_obj, "command_id", grant_id);
+    cJSON_AddStringToObject(oh_wire_obj, "issued_ms", grant_issued);
+    cJSON_AddNumberToObject(oh_wire_obj, "deadline_ms", oh_meta.deadline_ms);
+    cJSON_AddStringToObject(oh_wire_obj, "payload", grant_req);
+    cJSON_AddStringToObject(oh_wire_obj, "signature", oh_sig + 1);
+    oh_wire = cJSON_PrintUnformatted(oh_wire_obj);
+    cJSON_Delete(oh_wire_obj);
+    assert(ordinary_history_grant_consume(&oh_cfg, abs_wp1011, oh_wire) != 0);
+    cJSON_free(oh_wire);
+
+    /* Negative 7: Partial generation (pid > 0 with process_start_key == 0) */
+    snprintf(grant_id, sizeof(grant_id), "history-00000000000000000000000000008106");
+    snprintf(grant_req, sizeof(grant_req),
+             "{\"tenant_id\":\"t\",\"endpoint_id\":\"e\",\"pid\":1010,"
+             "\"process_start_key\":\"0\",\"process_creation_filetime_100ns\":\"133700000000010101\","
+             "\"from_ns\":\"%lld\",\"until_ns\":\"%lld\",\"limit\":16,\"max_bytes\":4096}",
+             (long long)(g_base - 1000000000LL), (long long)(g_base + 1000000000LL));
+    sign_named_command(oh_key, grant_id, ORDINARY_HISTORY_COMMAND, grant_req, &oh_meta);
+    oh_sig = strrchr(oh_meta.idempotency_key, '|');
+    oh_wire_obj = cJSON_CreateObject();
+    cJSON_AddStringToObject(oh_wire_obj, "command_id", grant_id);
+    cJSON_AddStringToObject(oh_wire_obj, "issued_ms", grant_issued);
+    cJSON_AddNumberToObject(oh_wire_obj, "deadline_ms", oh_meta.deadline_ms);
+    cJSON_AddStringToObject(oh_wire_obj, "payload", grant_req);
+    cJSON_AddStringToObject(oh_wire_obj, "signature", oh_sig + 1);
+    oh_wire = cJSON_PrintUnformatted(oh_wire_obj);
+    cJSON_Delete(oh_wire_obj);
+    assert(ordinary_history_grant_consume(&oh_cfg, abs_wp1011, oh_wire) != 0);
+    cJSON_free(oh_wire);
+
+    /* 2. Positive signed host-scoped (0,0,0) grant */
+    snprintf(grant_id, sizeof(grant_id), "history-00000000000000000000000000008107");
+    snprintf(grant_req, sizeof(grant_req),
+             "{\"tenant_id\":\"t\",\"endpoint_id\":\"e\",\"pid\":0,"
+             "\"process_start_key\":\"0\",\"process_creation_filetime_100ns\":\"0\","
+             "\"from_ns\":\"%lld\",\"until_ns\":\"%lld\",\"limit\":16,\"max_bytes\":4096}",
+             (long long)(g_base - 1000000000LL), (long long)(g_base + 1000000000LL));
+    sign_named_command(oh_key, grant_id, ORDINARY_HISTORY_COMMAND, grant_req, &oh_meta);
+    oh_sig = strrchr(oh_meta.idempotency_key, '|');
+    oh_wire_obj = cJSON_CreateObject();
+    cJSON_AddStringToObject(oh_wire_obj, "command_id", grant_id);
+    cJSON_AddStringToObject(oh_wire_obj, "issued_ms", grant_issued);
+    cJSON_AddNumberToObject(oh_wire_obj, "deadline_ms", oh_meta.deadline_ms);
+    cJSON_AddStringToObject(oh_wire_obj, "payload", grant_req);
+    cJSON_AddStringToObject(oh_wire_obj, "signature", oh_sig + 1);
+    oh_wire = cJSON_PrintUnformatted(oh_wire_obj);
+    cJSON_Delete(oh_wire_obj);
+    assert(ordinary_history_grant_consume(&oh_cfg, abs_wp1011, oh_wire) == 0);
+    cJSON_free(oh_wire);
+    rf = fopen(abs_receipt, "rb");
+    assert(rf != NULL);
+    rbytes = fread(dec_out, 1, sizeof(dec_out) - 1u, rf);
+    fclose(rf);
+    dec_out[rbytes] = '\0';
+    assert(strstr(dec_out, "SecretTask") != NULL);
+    assert(strstr(dec_out, "SECRET_TOKEN_101") == NULL);
+    remove(abs_receipt);
+    EVP_PKEY_free(oh_key);
+  }
 
   /* Status JSON emits monotonic evidence_anchor (1 candidate + 2 ordinary history = 3 or 4 if task also candidate) */
   static char st_json[32768];

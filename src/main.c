@@ -8,6 +8,9 @@
 #ifdef EDR_ENABLE_REGISTRY_CONTENT_PILOT
 #include "command/registry_content_pilot_grant.h"
 #endif
+#if defined(EDR_HAVE_SQLITE) && (defined(EDR_HAVE_OPENSSL_FL) || defined(EDR_HAVE_OPENSSL_HTTP))
+#include "command/ordinary_history_grant.h"
+#endif
 #ifdef _MSC_VER
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
@@ -632,6 +635,17 @@ static int edr_agent_run_main(const char *config) {
     int rc = status.db_open ?
         registry_content_pilot_consume(edr_agent_get_config(agent), status.path, registry_grant) : -1;
     fprintf(stderr, "[registry-content-pilot] signed startup query %s\n",
+            rc == 0 ? "completed" : "refused or unavailable");
+  }
+#endif
+#if defined(EDR_HAVE_SQLITE) && (defined(EDR_HAVE_OPENSSL_FL) || defined(EDR_HAVE_OPENSSL_HTTP))
+  const char *ordinary_grant = getenv(ORDINARY_HISTORY_GRANT_ENV);
+  if (ordinary_grant && *ordinary_grant) {
+    EdrEvidenceCacheStatus status;
+    edr_local_evidence_cache_get_status(&status);
+    int rc = status.db_open ?
+        ordinary_history_grant_consume(edr_agent_get_config(agent), status.path, ordinary_grant) : -1;
+    fprintf(stderr, "[ordinary-history] signed startup query %s\n",
             rc == 0 ? "completed" : "refused or unavailable");
   }
 #endif

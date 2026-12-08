@@ -37,7 +37,7 @@ if __name__ == "__main__":
     parser.add_argument("--scope", type=Path, required=True, help="JSON object with the signed scope fields")
     parser.add_argument("--output", type=Path, required=True, help="new file for the signed grant")
     parser.add_argument("--openssl", default="openssl")
-    parser.add_argument("--kind", choices=("file_write_history_v1", "file_write_source_v1", "registry_transition_content_v1"),
+    parser.add_argument("--kind", choices=("file_write_history_v1", "file_write_source_v1", "registry_transition_content_v1", "ordinary_history_v1"),
                         default="file_write_history_v1")
     args = parser.parse_args()
     wire = signed_grant(args.key, json.loads(args.scope.read_text(encoding="utf-8-sig")), openssl=args.openssl, kind=args.kind)
