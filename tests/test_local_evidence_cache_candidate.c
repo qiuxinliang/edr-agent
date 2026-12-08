@@ -12880,8 +12880,9 @@ static void test_opt5_recent_commit_fast_paths_and_invalidation(void) {
   assert(compact_scalar(db, sql) == 1);
   assert(sqlite3_close(db) == SQLITE_OK); db = NULL;
 
-  /* Maintenance invalidation: sqlite_maintenance clears s_recent_commits so a
-   * previously fast-pathed record executes full sqlite_record_candidate after poll. */
+  /* Opt-A2 Maintenance invalidation:
+   * (1) A no-eviction sqlite_maintenance() pass preserves s_recent_commits.
+   * (2) An actual eviction pass clears s_recent_commits. */
   init_floor_parent(r, now + INT64_C(4000000));
   r->priority = 0u;
   r->pid = 99305u; r->process_start_key = 99305u;
@@ -12897,10 +12898,42 @@ static void test_opt5_recent_commit_fast_paths_and_invalidation(void) {
   edr_local_evidence_cache_get_status(&after);
   assert(after.p0_candidates_written == before.p0_candidates_written);
   uint64_t maint_before = after.maintenance_runs;
+  uint64_t ev_ret_before = after.db_retention_evicted;
+  uint64_t ev_cap_before = after.db_capacity_evicted;
   s_test_monotonic_ns += UINT64_C(61000000000);
   edr_local_evidence_cache_poll_maintenance();
   edr_local_evidence_cache_get_status(&after);
   assert(after.maintenance_runs == maint_before + 1u);
+  assert(after.db_retention_evicted == ev_ret_before);
+  assert(after.db_capacity_evicted == ev_cap_before);
+  memset(&trace, 0, sizeof(trace));
+  edr_local_evidence_cache_get_status(&before);
+  edr_local_evidence_cache_record_behavior(r);
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.p0_candidates_written == before.p0_candidates_written);
+  assert(trace.full_candidate_upserts == 0u);
+
+  {
+    EdrBehaviorRecord *expired = calloc(1u, sizeof(*expired));
+    assert(expired != NULL);
+    init_floor_parent(expired, now - INT64_C(48) * INT64_C(3600000000000));
+    expired->priority = 0u;
+    expired->pid = 99306u; expired->process_start_key = 99306u;
+    strcpy(expired->event_id, "opt5-maint-expired");
+    strcpy(expired->cmdline, "floor-child.exe --maint-expired");
+    strcpy(expired->detection_context, "{\"severity\":\"P0\"}");
+    edr_behavior_bind_parent_context(expired);
+    edr_local_evidence_cache_record_behavior(expired);
+    free(expired);
+  }
+  edr_local_evidence_cache_test_set_retention_monotonic_ms(200000);
+  edr_local_evidence_cache_get_status(&after);
+  for (unsigned step = 0u; step < 8u && after.db_retention_evicted == ev_ret_before; ++step) {
+    s_test_monotonic_ns += UINT64_C(61000000000);
+    edr_local_evidence_cache_poll_maintenance();
+    edr_local_evidence_cache_get_status(&after);
+  }
+  assert(after.db_retention_evicted > ev_ret_before);
   memset(&trace, 0, sizeof(trace));
   edr_local_evidence_cache_get_status(&before);
   edr_local_evidence_cache_record_behavior(r);
@@ -12918,6 +12951,198 @@ static void test_opt5_recent_commit_fast_paths_and_invalidation(void) {
   cleanup_test_sqlite_path(path);
   free(win);
   free(r);
+}
+
+/* Opt-A1: Healthy sqlite_maintenance() and sqlite_maintenance_reclaim_poll()
+ * preserve the bounded 8 MiB SQLite page cache unless under pressure or
+ * s_test_force_original_memory_trim is enabled. */
+static void test_opt_a1_preserve_page_cache_and_forced_trim(void) {
+  char db[512];
+  sqlite3 *raw = NULL, *owner = NULL;
+  EdrEvidenceCacheStatus status;
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  s_test_monotonic_ns = UINT64_C(1000000000);
+  assert(edr_local_evidence_cache_open(db, 32u, 24u) == 0);
+  owner = edr_local_evidence_cache_test_sqlite_connection();
+  assert(owner != NULL);
+
+  assert(sqlite3_exec(owner,
+      "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<400) "
+      "INSERT INTO p0_candidates(candidate_id,endpoint_id,tenant_id,event_time_ns,cmdline,created_ns) "
+      "SELECT 'a1-warm-'||x,'ep','t',1700000000000000000,printf('%02000d',x),1 FROM n;"
+      "PRAGMA wal_checkpoint(TRUNCATE);",
+      NULL, NULL, NULL) == SQLITE_OK);
+  int cur = 0, hiw = 0, healthy_misses = 0, forced_misses = 0;
+  int release_supported = 0;
+  assert(sqlite3_open(":memory:", &raw) == SQLITE_OK);
+  assert(sqlite3_exec(raw,
+      "CREATE TABLE p(a TEXT);"
+      "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<400) "
+      "INSERT INTO p SELECT printf('%02000d',x) FROM n;"
+      "SELECT COUNT(*) FROM p WHERE a<>'';",
+      NULL, NULL, NULL) == SQLITE_OK);
+  release_supported = sqlite3_db_release_memory(raw) > 0;
+  assert(sqlite3_close(raw) == SQLITE_OK);
+  raw = NULL;
+  assert(sqlite3_exec(owner, "SELECT COUNT(*) FROM p0_candidates WHERE cmdline<>'';", NULL, NULL, NULL) == SQLITE_OK);
+
+  /* Healthy maintenance preserves SQLite page cache (zero cold re-read misses). */
+  edr_local_evidence_cache_get_status(&status);
+  uint64_t runs_before = status.maintenance_runs;
+  s_test_monotonic_ns += UINT64_C(61000000000);
+  edr_local_evidence_cache_poll_maintenance();
+  edr_local_evidence_cache_get_status(&status);
+  assert(status.maintenance_runs == runs_before + 1u);
+  assert(sqlite3_db_status(owner, SQLITE_DBSTATUS_CACHE_MISS, &healthy_misses, &hiw, 1) == SQLITE_OK);
+  assert(sqlite3_exec(owner, "SELECT COUNT(*) FROM p0_candidates WHERE cmdline<>'';", NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_db_status(owner, SQLITE_DBSTATUS_CACHE_MISS, &healthy_misses, &hiw, 0) == SQLITE_OK);
+  assert(healthy_misses == 0);
+
+  /* Forced trim honors s_test_force_original_memory_trim and evicts clean pages
+   * on SQLite builds where sqlite3_db_release_memory frees clean cache pages. */
+  edr_local_evidence_cache_test_force_original_memory_trim(1);
+  s_test_monotonic_ns += UINT64_C(61000000000);
+  edr_local_evidence_cache_poll_maintenance();
+  edr_local_evidence_cache_test_force_original_memory_trim(0);
+  edr_local_evidence_cache_get_status(&status);
+  assert(status.maintenance_runs == runs_before + 2u);
+  assert(sqlite3_db_status(owner, SQLITE_DBSTATUS_CACHE_MISS, &cur, &hiw, 1) == SQLITE_OK);
+  assert(sqlite3_exec(owner, "SELECT COUNT(*) FROM p0_candidates WHERE cmdline<>'';", NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_db_status(owner, SQLITE_DBSTATUS_CACHE_MISS, &forced_misses, &hiw, 0) == SQLITE_OK);
+  if (release_supported) assert(forced_misses > 50);
+
+  /* Reclaim poll obeys the same Opt-A1 trim rule while preserving per-slice checkpoint. */
+  edr_local_evidence_cache_close();
+  assert(sqlite3_open(db, &raw) == SQLITE_OK);
+  assert(sqlite3_exec(raw,
+      "CREATE TABLE a1_fixture(payload BLOB);"
+      "INSERT INTO a1_fixture VALUES(zeroblob(3500000));"
+      "DROP TABLE a1_fixture;PRAGMA wal_checkpoint(TRUNCATE);",
+      NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_close(raw) == SQLITE_OK);
+  assert(edr_local_evidence_cache_open(db, 1u, 24u) == 0);
+  owner = edr_local_evidence_cache_test_sqlite_connection();
+  assert(owner != NULL);
+  assert(sqlite3_exec(owner, "SELECT COUNT(*) FROM p0_candidates WHERE cmdline<>'';", NULL, NULL, NULL) == SQLITE_OK);
+  edr_local_evidence_cache_poll_maintenance();
+  edr_local_evidence_cache_get_status(&status);
+  assert(status.wal_bytes == 0u);
+  assert(sqlite3_db_status(owner, SQLITE_DBSTATUS_CACHE_MISS, &cur, &hiw, 1) == SQLITE_OK);
+  assert(sqlite3_exec(owner, "SELECT COUNT(*) FROM p0_candidates WHERE cmdline<>'';", NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_db_status(owner, SQLITE_DBSTATUS_CACHE_MISS, &healthy_misses, &hiw, 0) == SQLITE_OK);
+  assert(healthy_misses == 0);
+
+  edr_local_evidence_cache_test_force_original_memory_trim(1);
+  edr_local_evidence_cache_poll_maintenance();
+  edr_local_evidence_cache_test_force_original_memory_trim(0);
+  edr_local_evidence_cache_get_status(&status);
+  assert(status.wal_bytes == 0u);
+  assert(sqlite3_db_status(owner, SQLITE_DBSTATUS_CACHE_MISS, &cur, &hiw, 1) == SQLITE_OK);
+  assert(sqlite3_exec(owner, "SELECT COUNT(*) FROM p0_candidates WHERE cmdline<>'';", NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_db_status(owner, SQLITE_DBSTATUS_CACHE_MISS, &forced_misses, &hiw, 0) == SQLITE_OK);
+  if (release_supported) assert(forced_misses > 50);
+
+  edr_local_evidence_cache_close();
+  s_test_monotonic_ns = UINT64_C(1000000000);
+  cleanup_test_sqlite_path(db);
+}
+
+/* Opt-B1: Strict agent self-write exclusion inside local storage parent directory. */
+static void test_opt_b1_agent_self_storage_write_exclusion(void) {
+#if !defined(_WIN32)
+  char dir[] = "/tmp/edr-b1-dir-XXXXXX";
+  assert(mkdtemp(dir) != NULL);
+  char db_path[512], rel_db[128];
+  snprintf(db_path, sizeof(db_path), "%s/evidence.db", dir);
+  uint32_t self_pid = (uint32_t)getpid();
+  assert(self_pid != 0u);
+  assert(edr_local_evidence_cache_open(db_path, 32u, 24u) == 0);
+
+  EdrEvidenceCacheStatus before, after;
+  EdrBehaviorRecord r;
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  r.priority = 2u;
+  r.pid = self_pid;
+  r.process_start_key = 99501u;
+  r.process_creation_filetime_100ns = UINT64_C(133700000000099501);
+  strcpy(r.process_name, "edr-agent");
+
+  /* Same-PID FILE_WRITE and FILE_CREATE inside s_status.path parent dir are excluded. */
+  snprintf(r.event_id, sizeof(r.event_id), "b1-self-write");
+  snprintf(r.file_path, sizeof(r.file_path), "%s/evidence.db-wal", dir);
+  assert(edr_local_evidence_cache_is_candidate(&r) == 0);
+  edr_local_evidence_cache_get_status(&before);
+  edr_local_evidence_cache_record_behavior(&r);
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.records_skipped == before.records_skipped + 1u);
+  assert(after.p0_candidates_written == before.p0_candidates_written);
+  assert(after.hot_ring_ingested == before.hot_ring_ingested);
+
+  r.type = EDR_EVENT_FILE_CREATE;
+  snprintf(r.event_id, sizeof(r.event_id), "b1-self-create");
+  snprintf(r.file_path, sizeof(r.file_path), "%s\\sub\\evidence.tmp", dir);
+  assert(edr_local_evidence_cache_is_candidate(&r) == 0);
+  edr_local_evidence_cache_get_status(&before);
+  edr_local_evidence_cache_record_behavior(&r);
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.records_skipped == before.records_skipped + 1u);
+
+  /* (a) Different-PID write to the same directory is NOT excluded. */
+  r.type = EDR_EVENT_FILE_WRITE;
+  r.pid = self_pid + 1u;
+  snprintf(r.event_id, sizeof(r.event_id), "b1-other-pid");
+  snprintf(r.file_path, sizeof(r.file_path), "%s/lsass.dmp", dir);
+  assert(edr_local_evidence_cache_is_candidate(&r) == 1);
+  edr_local_evidence_cache_get_status(&before);
+  edr_local_evidence_cache_record_behavior(&r);
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.p0_candidates_written == before.p0_candidates_written + 1u);
+
+  /* (b) Same-PID FILE_DELETE/FILE_RENAME, outside dir, sibling boundary, and '..' traversal are NOT excluded. */
+  r.pid = self_pid;
+  r.type = EDR_EVENT_FILE_DELETE;
+  snprintf(r.file_path, sizeof(r.file_path), "%s/lsass.dmp", dir);
+  assert(edr_local_evidence_cache_is_candidate(&r) == 1);
+  r.type = EDR_EVENT_FILE_RENAME;
+  assert(edr_local_evidence_cache_is_candidate(&r) == 1);
+
+  r.type = EDR_EVENT_FILE_WRITE;
+  snprintf(r.file_path, sizeof(r.file_path), "%s-sibling/lsass.dmp", dir);
+  assert(edr_local_evidence_cache_is_candidate(&r) == 1);
+  snprintf(r.file_path, sizeof(r.file_path), "/tmp/outside-opt-b1-lsass.dmp");
+  assert(edr_local_evidence_cache_is_candidate(&r) == 1);
+  snprintf(r.file_path, sizeof(r.file_path), "%s/../outside-opt-b1-lsass.dmp", dir);
+  assert(edr_local_evidence_cache_is_candidate(&r) == 1);
+  snprintf(r.file_path, sizeof(r.file_path), "%s/sub/../lsass.dmp", dir);
+  assert(edr_local_evidence_cache_is_candidate(&r) == 1);
+
+  /* (c) Priority / high-confidence context on same-PID write is NOT suppressed. */
+  r.type = EDR_EVENT_FILE_WRITE;
+  r.priority = 0u;
+  snprintf(r.event_id, sizeof(r.event_id), "b1-self-p0");
+  snprintf(r.file_path, sizeof(r.file_path), "%s/evidence.db-wal", dir);
+  strcpy(r.detection_context, "{\"severity\":\"P0\"}");
+  assert(edr_local_evidence_cache_is_candidate(&r) == 1);
+  edr_local_evidence_cache_get_status(&before);
+  edr_local_evidence_cache_record_behavior(&r);
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.p0_candidates_written == before.p0_candidates_written + 1u);
+
+  /* Relative DB path and closed cache never exclude writes. */
+  edr_local_evidence_cache_close();
+  r.priority = 2u;
+  r.detection_context[0] = '\0';
+  snprintf(r.file_path, sizeof(r.file_path), "%s/lsass.dmp", dir);
+  assert(edr_local_evidence_cache_is_candidate(&r) == 1);
+  snprintf(rel_db, sizeof(rel_db), "opt-b1-relative-%u.db", self_pid);
+  assert(edr_local_evidence_cache_open(rel_db, 32u, 24u) == 0);
+  assert(edr_local_evidence_cache_is_candidate(&r) == 1);
+  edr_local_evidence_cache_close();
+
+  cleanup_test_sqlite_path(rel_db);
+  cleanup_test_sqlite_path(db_path);
+  rmdir(dir);
+#endif
 }
 
 static void sliced_live_owner_hash(sqlite3 *db, char hash[65]) {
@@ -17018,6 +17243,8 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("context", test_alert_parent_floor_post_commit_clock_regression());
   RUN_CACHE_CASE("context", test_alert_command_fact_savepoint_and_reopen_stmt_cleanup());
   RUN_CACHE_CASE("context", test_opt5_recent_commit_fast_paths_and_invalidation());
+  RUN_CACHE_CASE("retention", test_opt_a1_preserve_page_cache_and_forced_trim());
+  RUN_CACHE_CASE("context", test_opt_b1_agent_self_storage_write_exclusion());
   RUN_CACHE_CASE("context", test_candidate_live_size_query_failure_is_storage());
   RUN_CACHE_CASE("retention", test_pressure_continuation_postwrite_refusal(0));
   RUN_CACHE_CASE("retention", test_pressure_continuation_postwrite_refusal(1));

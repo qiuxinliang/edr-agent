@@ -45,9 +45,9 @@
 #endif
 #else
 #include <pthread.h>
+#include <unistd.h>
 #ifdef EDR_ENABLE_REGISTRY_CONTENT_PILOT
 #include <fcntl.h>
-#include <unistd.h>
 #endif
 #endif
 
@@ -552,6 +552,13 @@ static void evidence_cache_unlock(void) {
 }
 #endif
 
+#if defined(_WIN32)
+static SRWLOCK s_self_storage_dir_lock = SRWLOCK_INIT;
+#else
+static pthread_mutex_t s_self_storage_dir_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
+static char s_self_storage_parent_dir[512];
+
 #if defined(EDR_HAVE_SQLITE)
 static sqlite3 *s_db;
 static EdrContextStore s_context_store;
@@ -755,6 +762,116 @@ static int copy_s(char *dst, size_t cap, const char *src) {
     return 0;
   }
   return 1;
+}
+
+static int evidence_normalize_abs_path(const char *src, int extract_parent,
+                                       char *out, size_t cap) {
+  if (!src || !src[0] || !out || cap < 4u) return -1;
+  if (src[0] == ':' || strcmp(src, ":memory:") == 0) return -1;
+  size_t n = strlen(src);
+  int is_unc = ((src[0] == '\\' && src[1] == '\\') || (src[0] == '/' && src[1] == '/'));
+  int is_drive = !is_unc && isalpha((unsigned char)src[0]) && src[1] == ':' &&
+                 (src[2] == '\\' || src[2] == '/');
+  int is_unix = !is_unc && !is_drive && src[0] == '/';
+  if (!is_unc && !is_drive && !is_unix) return -1;
+  if (src[n - 1u] == '/' || src[n - 1u] == '\\') return -1;
+  size_t o = 0u, i = 0u;
+  if (is_unc) {
+    out[o++] = '/';
+    out[o++] = '/';
+    i = 2u;
+  } else if (is_drive) {
+    out[o++] = src[0];
+    out[o++] = ':';
+    out[o++] = '/';
+    i = 3u;
+  } else {
+    out[o++] = '/';
+    i = 1u;
+  }
+  size_t seg_count = 0u, last_sep_pos = 0u;
+  while (i < n) {
+    while (i < n && (src[i] == '/' || src[i] == '\\')) ++i;
+    if (i >= n) break;
+    size_t seg_start = i;
+    while (i < n && src[i] != '/' && src[i] != '\\') ++i;
+    size_t seg_len = i - seg_start;
+    if (seg_len == 2u && src[seg_start] == '.' && src[seg_start + 1u] == '.') {
+      return -1;
+    }
+    if (seg_len == 1u && src[seg_start] == '.') {
+      continue;
+    }
+    if (o > 0u && out[o - 1u] != '/') {
+      if (o + 1u >= cap) return -1;
+      last_sep_pos = o;
+      out[o++] = '/';
+    }
+    if (o + seg_len >= cap) return -1;
+    memcpy(out + o, src + seg_start, seg_len);
+    o += seg_len;
+    ++seg_count;
+  }
+  out[o] = '\0';
+  if (seg_count < (is_unc ? 3u : 2u)) return -1;
+  if (extract_parent) {
+    if (last_sep_pos == 0u) return -1;
+    out[last_sep_pos] = '\0';
+  }
+  return 0;
+}
+
+static void self_storage_dir_set(const char *path) {
+  char parent[sizeof(s_self_storage_parent_dir)];
+  if (evidence_normalize_abs_path(path, 1, parent, sizeof(parent)) != 0) {
+    parent[0] = '\0';
+  }
+#if defined(_WIN32)
+  AcquireSRWLockExclusive(&s_self_storage_dir_lock);
+#else
+  (void)pthread_mutex_lock(&s_self_storage_dir_lock);
+#endif
+  size_t len = strlen(parent);
+  if (len >= sizeof(s_self_storage_parent_dir)) len = 0u;
+  if (len > 0u) memcpy(s_self_storage_parent_dir, parent, len);
+  s_self_storage_parent_dir[len] = '\0';
+#if defined(_WIN32)
+  ReleaseSRWLockExclusive(&s_self_storage_dir_lock);
+#else
+  (void)pthread_mutex_unlock(&s_self_storage_dir_lock);
+#endif
+}
+
+static void self_storage_dir_clear(void) {
+#if defined(_WIN32)
+  AcquireSRWLockExclusive(&s_self_storage_dir_lock);
+#else
+  (void)pthread_mutex_lock(&s_self_storage_dir_lock);
+#endif
+  s_self_storage_parent_dir[0] = '\0';
+#if defined(_WIN32)
+  ReleaseSRWLockExclusive(&s_self_storage_dir_lock);
+#else
+  (void)pthread_mutex_unlock(&s_self_storage_dir_lock);
+#endif
+}
+
+static void self_storage_dir_snapshot(char *out, size_t cap) {
+  if (!out || cap == 0u) return;
+#if defined(_WIN32)
+  AcquireSRWLockShared(&s_self_storage_dir_lock);
+#else
+  (void)pthread_mutex_lock(&s_self_storage_dir_lock);
+#endif
+  size_t len = strlen(s_self_storage_parent_dir);
+  if (len >= cap) len = cap - 1u;
+  if (len > 0u) memcpy(out, s_self_storage_parent_dir, len);
+  out[len] = '\0';
+#if defined(_WIN32)
+  ReleaseSRWLockShared(&s_self_storage_dir_lock);
+#else
+  (void)pthread_mutex_unlock(&s_self_storage_dir_lock);
+#endif
 }
 
 static int source_field_list_has(const char *list, const char *field) {
@@ -7278,11 +7395,9 @@ failed:
 finish:
   if (!s_maintenance_reclaim_pages)
     s_last_maintenance_ns=edr_monotonic_ns();
-  /* An empty reclaim turn must not discard the working set needed by the
-   * unfinished pressure slice. Actual reclamation, errors and resource
-   * pressure retain the existing memory release boundary. */
-  trim_memory = result != 0 || pages != 0u ||
-      !s_maintenance_pressure_pending || evidence_cache_pressure_active();
+  /* Preserve the bounded 8 MiB SQLite page cache across normal reclaim turns
+   * unless reclamation failed or the endpoint is under memory pressure. */
+  trim_memory = result != 0 || evidence_cache_pressure_active();
 #ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
   if (s_test_force_original_memory_trim) trim_memory = 1;
 #endif
@@ -7306,7 +7421,7 @@ static int sqlite_maintenance(int defer_reclaim) {
   EvidenceMaintenanceSlice slice={evidence_cache_clock_ns()+20000000ULL,
       4u*EDR_EVIDENCE_MANIFEST_MAX_BYTES,4096u};
   s_status.maintenance_runs++;
-  recent_commit_clear_all();
+  uint64_t prev_evicted = s_status.db_retention_evicted + s_status.db_capacity_evicted;
   s_retirement_continuation=0;
   int result = 0, trim_memory, pressure_range_exhausted = 0;
   int size_state = db_size_over_limit();
@@ -7408,11 +7523,13 @@ finish:
     s_last_capacity_failure_ns = s_last_maintenance_ns;
   } else
     s_maintenance_work_state = MAINTENANCE_RUNNABLE;
-  /* Preserve the bounded pager between unfinished pressure turns; repeatedly
-   * starting a cold preflight can spend every cooperative slice before a
-   * group commits. Completed work and resource/error paths still trim. */
-  trim_memory = result != 0 || !s_maintenance_pressure_pending ||
-      !sqlite_maintenance_yield(&slice) || evidence_cache_pressure_active();
+  if (result != 0 || s_retirement_continuation != 0 ||
+      (s_status.db_retention_evicted + s_status.db_capacity_evicted) != prev_evicted) {
+    recent_commit_clear_all();
+  }
+  /* Preserve the bounded 8 MiB SQLite page cache across normal maintenance
+   * turns unless maintenance failed or the endpoint is under memory pressure. */
+  trim_memory = result != 0 || evidence_cache_pressure_active();
 #ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
   if (s_test_force_original_memory_trim) trim_memory = 1;
 #endif
@@ -8727,6 +8844,7 @@ static void evidence_cache_close_locked(void) {
   }
   recent_commit_clear_all();
 #endif
+  self_storage_dir_clear();
   s_status.db_open = 0;
 }
 
@@ -9127,6 +9245,7 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
       set_error("compact context startup remains above DB/WAL budget"); goto startup_failed;
     }
   }
+  self_storage_dir_set(s_status.path);
 #if defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
   file_write_history_pilot_open();
 #endif
@@ -9376,9 +9495,68 @@ static int evidence_is_powershell_startup_cache_noise(const EdrBehaviorRecord *r
   return 1;
 }
 
+static uint32_t current_process_pid(void) {
+#if defined(_WIN32)
+  return (uint32_t)GetCurrentProcessId();
+#else
+  pid_t p = getpid();
+  return p > 0 ? (uint32_t)p : 0u;
+#endif
+}
+
+static int evidence_path_prefix_equal(const char *a, const char *b, size_t len) {
+  for (size_t i = 0u; i < len; ++i) {
+#if defined(_WIN32)
+    if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) return 0;
+#else
+    if (a[i] != b[i]) return 0;
+#endif
+  }
+  return 1;
+}
+
+static int evidence_is_agent_self_storage_write(const EdrBehaviorRecord *r) {
+  if (!r || !r->pid || !r->file_path[0]) {
+    return 0;
+  }
+  if (r->type != EDR_EVENT_FILE_CREATE && r->type != EDR_EVENT_FILE_WRITE) {
+    return 0;
+  }
+  uint32_t self_pid = current_process_pid();
+  if (!self_pid || r->pid != self_pid) {
+    return 0;
+  }
+  if (r->priority == 0u || evidence_has_priority_or_high_confidence_context(r) ||
+      evidence_text_has_high_signal(r) || r->pmfe_snapshot[0] ||
+      r->cert_revoked_ancestor || r->collector_evidence_gate[0]) {
+    return 0;
+  }
+  char parent_dir[sizeof(s_status.path)];
+  self_storage_dir_snapshot(parent_dir, sizeof(parent_dir));
+  if (!parent_dir[0]) {
+    return 0;
+  }
+  char norm_file[sizeof(r->file_path)];
+  if (evidence_normalize_abs_path(r->file_path, 0, norm_file, sizeof(norm_file)) != 0) {
+    return 0;
+  }
+  size_t plen = strlen(parent_dir);
+  size_t flen = strlen(norm_file);
+  if (flen <= plen + 1u) {
+    return 0;
+  }
+  if (!evidence_path_prefix_equal(norm_file, parent_dir, plen)) {
+    return 0;
+  }
+  return norm_file[plen] == '/' && norm_file[plen + 1u] != '\0';
+}
+
 static int evidence_is_low_value_file_noise(const EdrBehaviorRecord *r) {
   if (!r || !is_file_event_type((uint32_t)r->type)) {
     return 0;
+  }
+  if (evidence_is_agent_self_storage_write(r)) {
+    return 1;
   }
   const char *path = r->file_path[0] ? r->file_path : r->exe_path;
   if (!path || !path[0]) {
