@@ -793,9 +793,11 @@ static int edr_map_type_and_tag(PEVENT_RECORD rec, EdrEventType *out_type,
     return 0;
   }
   if (memcmp(g, &EDR_ETW_GUID_DNS_CLIENT, sizeof(GUID)) == 0) {
+    if (ev_id != 0u && ev_id != 3006u && ev_id != 3008u && ev_id != 3020u) {
+      return 0;
+    }
     *out_tag = "dns";
     *out_type = EDR_EVENT_NET_DNS_QUERY;
-    (void)ev_id;
     return 1;
   }
   if (memcmp(g, &EDR_ETW_GUID_POWERSHELL, sizeof(GUID)) == 0) {
@@ -4359,7 +4361,8 @@ static int edr_collector_should_admit_slot(EdrEventSlot *slot,
       slot->priority = br.priority ? br.priority : 1u;
       return 1;
     }
-    int keep = edr_env_bool_default("EDR_COLLECTOR_KEEP_AUTH", 0);
+    int keep = edr_env_bool_default("EDR_COLLECTOR_KEEP_AUTH", 0) ||
+               edr_env_bool_default("EDR_ORDINARY_HISTORY", 0);
     if (!keep) {
       s_health.auth_dropped++;
     }
@@ -4439,9 +4442,13 @@ static int edr_collector_should_admit_slot(EdrEventSlot *slot,
     return edr_network_trace_admission(trace, keep,
         keep ? "keep_all_net_override" : "ordinary_network_filtered");
   }
+  if (slot->type == EDR_EVENT_NET_DNS_QUERY) {
+    return br.dns_query[0] ? 1 : 0;
+  }
   if (slot->type == EDR_EVENT_SCRIPT_POWERSHELL || slot->type == EDR_EVENT_SCRIPT_WMI ||
-      slot->type == EDR_EVENT_NET_DNS_QUERY || slot->type == EDR_EVENT_NET_TLS_HANDSHAKE ||
-      slot->type == EDR_EVENT_FIREWALL_RULE_CHANGE || slot->type == EDR_EVENT_PROTOCOL_SHELLCODE ||
+      slot->type == EDR_EVENT_NET_TLS_HANDSHAKE ||
+      slot->type == EDR_EVENT_FIREWALL_RULE_CHANGE || slot->type == EDR_EVENT_SERVICE_CREATE ||
+      slot->type == EDR_EVENT_SCHEDULED_TASK_CREATE || slot->type == EDR_EVENT_PROTOCOL_SHELLCODE ||
       slot->type == EDR_EVENT_WEBSHELL_DETECTED || slot->type == EDR_EVENT_PMFE_SCAN_RESULT ||
       slot->type == EDR_EVENT_BEHAVIOR_ONNX_ALERT) {
     return 1;
@@ -4627,7 +4634,7 @@ static void edr_collector_decode_mapped_event(PEVENT_RECORD event_record, EdrEve
         edr_agent_self_count_drop_source(EDR_AGENT_SELF_DROP_INTEREST);
         return;
       }
-      if (!is_network) {
+      if (!is_network && ty != EDR_EVENT_NET_DNS_QUERY) {
         int admitted = edr_sensor_interest_should_admit(&interest_event);
         edr_validation_trace_interest(&interest_event, (int64_t)timestamp_ns,
                                       "sensor_interest", admitted ? "admitted" : "rejected");
