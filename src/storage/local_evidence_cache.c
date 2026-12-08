@@ -8148,6 +8148,7 @@ static int s_coverage_table_checked;
 static int s_coverage_table_ready;
 static char s_coverage_boot_id[64];
 static void ordinary_history_close_locked(void);
+static void ordinary_history_commit_tx_locked(void);
 static void ordinary_history_record_locked(const EdrBehaviorRecord *r, int64_t ts);
 static void evidence_crypto_anchor_close_locked(void);
 static void evidence_anchor_ensure_loaded_locked(sqlite3 *db);
@@ -10028,6 +10029,7 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
     if (!candidate_existing) {
       s_status.candidate_admitted++;
       promote_context_before_window(r, ts);
+      ordinary_history_commit_tx_locked();
       evidence_anchor_advance_locked(s_db, s_coverage_agent_epoch, candidate_id);
     }
     candidate_dedupe_admit(r, ts, candidate_id);
@@ -12243,15 +12245,8 @@ static int window_encode(AlertWindowRead *r, cJSON *root, char *out, size_t cap)
   size_t bytes = strlen(json);
   if (bytes > r->query->max_bytes) {
     cJSON_free(json);
-    /* Drop a suffix. Measure each discarded row once and account for the
-     * comma and the one-byte difference between false and true. */
-    if (cJSON_IsFalse(truncated)) --bytes;
-    cJSON_SetBoolValue(truncated, 1);
-    if (byte_limited) {
-      --bytes;
-      cJSON_SetBoolValue(byte_limited, 1);
-    }
-    /* Drop coverage_gaps tail first so gaps can never starve rows. */
+    /* Drop coverage_gaps tail first so gaps can never starve rows or set
+     * row-level output_truncated / byte_limit_hit when rows are untouched. */
     while (bytes > r->query->max_bytes && r->coverage_gaps && r->coverage_gaps->child) {
       cJSON *gfirst = r->coverage_gaps->child;
       cJSON *glast = gfirst->prev;
@@ -12268,19 +12263,29 @@ static int window_encode(AlertWindowRead *r, cJSON *root, char *out, size_t cap)
         }
       }
     }
-    /* For the explicit budget observations, byte_limit_hit represents a
-     * discarded row. Flipping a JSON boolean alone must not imply loss. */
-    int row_discarded = 0;
-    while (bytes > r->query->max_bytes || (byte_limited && !row_discarded)) {
-      cJSON *first = r->rows->child;
-      if (!first) return EDR_PARENT_CONTEXT_ERROR_BUDGET;
-      cJSON *last = first->prev;
-      char *row = cJSON_PrintUnformatted(last);
-      if (!row) return EDR_PARENT_CONTEXT_ERROR_STORAGE;
-      bytes -= strlen(row) + (last != first);
-      cJSON_free(row);
-      cJSON_Delete(cJSON_DetachItemViaPointer(r->rows, last));
-      row_discarded = 1;
+    if (bytes > r->query->max_bytes) {
+      /* Drop a suffix. Measure each discarded row once and account for the
+       * comma and the one-byte difference between false and true. */
+      if (cJSON_IsFalse(truncated)) --bytes;
+      cJSON_SetBoolValue(truncated, 1);
+      if (byte_limited) {
+        --bytes;
+        cJSON_SetBoolValue(byte_limited, 1);
+      }
+      /* For the explicit budget observations, byte_limit_hit represents a
+       * discarded row. Flipping a JSON boolean alone must not imply loss. */
+      int row_discarded = 0;
+      while (bytes > r->query->max_bytes || (byte_limited && !row_discarded)) {
+        cJSON *first = r->rows->child;
+        if (!first) return EDR_PARENT_CONTEXT_ERROR_BUDGET;
+        cJSON *last = first->prev;
+        char *row = cJSON_PrintUnformatted(last);
+        if (!row) return EDR_PARENT_CONTEXT_ERROR_STORAGE;
+        bytes -= strlen(row) + (last != first);
+        cJSON_free(row);
+        cJSON_Delete(cJSON_DetachItemViaPointer(r->rows, last));
+        row_discarded = 1;
+      }
     }
     json = cJSON_PrintUnformatted(root);
     if (!json) return EDR_PARENT_CONTEXT_ERROR_STORAGE;
@@ -13152,11 +13157,12 @@ void edr_local_evidence_cache_status_json(char *out, size_t cap) {
   char eng[80];
   char context_ref_sources[8192];
   char accounting[EDR_EVIDENCE_ACCOUNTING_JSON_BYTES];
-  uint64_t anchor_epoch = 0u, anchor_seq = 0u, crypto_failures = 0u;
+  uint64_t anchor_epoch = 0u, anchor_seq = 0u, crypto_failures = 0u, crypto_truncations = 0u;
   char anchor_hash[65] = {0};
   memset(anchor_hash, '0', 64u);
 #if defined(EDR_HAVE_SQLITE)
   evidence_cache_lock();
+  ordinary_history_commit_tx_locked();
   if (s_db) evidence_anchor_ensure_loaded_locked(s_db);
   anchor_epoch = s_evidence_anchor.agent_epoch;
   anchor_seq = s_evidence_anchor.committed_seq;
@@ -13164,6 +13170,7 @@ void edr_local_evidence_cache_status_json(char *out, size_t cap) {
     memcpy(anchor_hash, s_evidence_anchor.chain_sha256, sizeof(anchor_hash));
   }
   crypto_failures = s_field_crypto.integrity_failures;
+  crypto_truncations = s_field_crypto.encrypt_truncations;
   evidence_cache_unlock();
 #endif
   if (edr_local_evidence_cache_accounting_json(&st, accounting, sizeof(accounting)) != 0)
@@ -13203,7 +13210,7 @@ void edr_local_evidence_cache_status_json(char *out, size_t cap) {
            "\"coalesced\":{\"file\":%llu,\"registry\":%llu,\"network\":%llu},"
            "\"drop_counters\":{\"file\":%llu,\"registry\":%llu,\"network\":%llu,\"other\":%llu},"
            "\"accounting\":%s,"
-           "\"evidence_anchor\":{\"agent_epoch\":%llu,\"committed_seq\":%llu,\"chain_sha256\":\"%s\",\"field_encrypt_integrity_failures\":%llu},"
+           "\"evidence_anchor\":{\"agent_epoch\":%llu,\"committed_seq\":%llu,\"chain_sha256\":\"%s\",\"field_encrypt_integrity_failures\":%llu,\"field_encrypt_truncations\":%llu},"
            "\"shm_bytes\":%llu,\"physical_bytes\":%llu}",
            st.db_open ? "true" : "false", st.storage_format, st.compact_startup_deferred, path, st.max_db_mb,
            st.max_db_mb_defaulted ? "default" : "configured", st.retention_hours,
@@ -13302,6 +13309,7 @@ void edr_local_evidence_cache_status_json(char *out, size_t cap) {
            (unsigned long long)st.metric_other_drops, accounting,
            (unsigned long long)anchor_epoch, (unsigned long long)anchor_seq,
            anchor_hash, (unsigned long long)crypto_failures,
+           (unsigned long long)crypto_truncations,
            (unsigned long long)st.shm_bytes, (unsigned long long)st.physical_bytes);
   if (written < 0 || (size_t)written >= cap) {
     /* This function supplies a JSON member, not a complete document.  Keep

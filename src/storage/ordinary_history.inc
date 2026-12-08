@@ -19,13 +19,26 @@ static struct {
   uint32_t writes_since_gc;
   int in_tx;
   int enabled;
+  int tx_anchor_dirty;
+  uint64_t tx_anchor_epoch;
+  uint64_t tx_anchor_seq;
+  char tx_anchor_sha256[65];
 } s_ordinary_history;
 
 static void ordinary_history_commit_tx_locked(void) {
   if (s_ordinary_history.db && s_ordinary_history.in_tx) {
     char *err = NULL;
-    (void)sqlite3_exec(s_ordinary_history.db, "COMMIT;", NULL, NULL, &err);
+    int rc = sqlite3_exec(s_ordinary_history.db, "COMMIT;", NULL, NULL, &err);
     sqlite3_free(err);
+    if (rc == SQLITE_OK && s_ordinary_history.tx_anchor_dirty && s_db) {
+      evidence_anchor_ensure_loaded_locked(s_db);
+      s_evidence_anchor.agent_epoch = s_ordinary_history.tx_anchor_epoch;
+      s_evidence_anchor.committed_seq = s_ordinary_history.tx_anchor_seq;
+      memcpy(s_evidence_anchor.chain_sha256, s_ordinary_history.tx_anchor_sha256,
+             sizeof(s_evidence_anchor.chain_sha256));
+      evidence_anchor_persist_locked(s_db);
+    }
+    s_ordinary_history.tx_anchor_dirty = 0;
     s_ordinary_history.in_tx = 0;
     s_ordinary_history.tx_pending = 0u;
     s_ordinary_history.tx_started_clock_ns = 0u;
@@ -365,7 +378,30 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r, int64_t t
   bind_text(ins, 24, r->logon_id);
   bind_text(ins, 25, r->source_completeness);
   if (sqlite3_step(ins) == SQLITE_DONE) {
-    evidence_anchor_advance_locked(s_db, epoch, r->event_id);
+    if (s_db) {
+      if (s_ordinary_history.in_tx) {
+        if (!s_ordinary_history.tx_anchor_dirty) {
+          evidence_anchor_ensure_loaded_locked(s_db);
+          s_ordinary_history.tx_anchor_epoch = s_evidence_anchor.agent_epoch;
+          s_ordinary_history.tx_anchor_seq = s_evidence_anchor.committed_seq;
+          memcpy(s_ordinary_history.tx_anchor_sha256,
+                 s_evidence_anchor.chain_sha256,
+                 sizeof(s_ordinary_history.tx_anchor_sha256));
+          s_ordinary_history.tx_anchor_dirty = 1;
+        }
+        if (epoch > s_ordinary_history.tx_anchor_epoch) {
+          s_ordinary_history.tx_anchor_epoch = epoch;
+        }
+        s_ordinary_history.tx_anchor_seq++;
+        evidence_anchor_compute_step(s_ordinary_history.tx_anchor_sha256,
+                                     s_ordinary_history.tx_anchor_epoch,
+                                     s_ordinary_history.tx_anchor_seq,
+                                     r->event_id,
+                                     s_ordinary_history.tx_anchor_sha256);
+      } else {
+        evidence_anchor_advance_locked(s_db, epoch, r->event_id);
+      }
+    }
   }
   sqlite3_finalize(ins);
   s_ordinary_history.tx_pending++;
@@ -436,6 +472,7 @@ int edr_local_evidence_cache_query_ordinary_history_json(
   cJSON *root = cJSON_CreateObject();
   cJSON *rows = root ? cJSON_AddArrayToObject(root, "rows") : NULL;
   int truncated = 0;
+  uint32_t integrity_errors = 0u;
   if (!root || !rows ||
       !manifest_add_text(root, "schema", "edr.ordinary-history.v1") ||
       !cJSON_AddFalseToObject(root, "absence_is_evidence")) {
@@ -453,15 +490,21 @@ int edr_local_evidence_cache_query_ordinary_history_json(
     cJSON *row = cJSON_CreateObject();
     uint64_t row_seq = (uint64_t)sqlite3_column_int64(st, 0);
     static char dec_cmdline[2200], dec_reg_key[2200], dec_task_path[2200];
-    (void)evidence_field_decrypt_locked("cmdline", row_seq, tenant_id, endpoint_id,
-                                        (const char *)sqlite3_column_text(st, 8),
-                                        dec_cmdline, sizeof(dec_cmdline));
-    (void)evidence_field_decrypt_locked("reg_key", row_seq, tenant_id, endpoint_id,
-                                        (const char *)sqlite3_column_text(st, 12),
-                                        dec_reg_key, sizeof(dec_reg_key));
-    (void)evidence_field_decrypt_locked("task_path", row_seq, tenant_id, endpoint_id,
-                                        (const char *)sqlite3_column_text(st, 14),
-                                        dec_task_path, sizeof(dec_task_path));
+    int c_rc = evidence_field_decrypt_locked(
+        "cmdline", row_seq, tenant_id, endpoint_id,
+        (const char *)sqlite3_column_text(st, 8), dec_cmdline,
+        sizeof(dec_cmdline));
+    int r_rc = evidence_field_decrypt_locked(
+        "reg_key", row_seq, tenant_id, endpoint_id,
+        (const char *)sqlite3_column_text(st, 12), dec_reg_key,
+        sizeof(dec_reg_key));
+    int t_rc = evidence_field_decrypt_locked(
+        "task_path", row_seq, tenant_id, endpoint_id,
+        (const char *)sqlite3_column_text(st, 14), dec_task_path,
+        sizeof(dec_task_path));
+    if (c_rc != 0 || r_rc != 0 || t_rc != 0) {
+      integrity_errors++;
+    }
     if (!row ||
         !manifest_add_u64_text(row, "host_seq", row_seq) ||
         !manifest_add_u64(row, "type", (uint32_t)sqlite3_column_int64(st, 1)) ||
@@ -489,6 +532,7 @@ int edr_local_evidence_cache_query_ordinary_history_json(
   }
   sqlite3_finalize(st);
   (void)cJSON_AddBoolToObject(root, "output_truncated", truncated);
+  (void)manifest_add_u64(root, "integrity_errors", integrity_errors);
   char *json = cJSON_PrintUnformatted(root);
   cJSON_Delete(root);
   evidence_cache_unlock();

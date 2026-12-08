@@ -15,6 +15,7 @@ static struct {
   int key_state; /* 0=uninit, 1=ready, -1=error */
   uint8_t key[32];
   uint64_t integrity_failures;
+  uint64_t encrypt_truncations;
 } s_field_crypto;
 
 static struct {
@@ -28,6 +29,7 @@ static void evidence_crypto_anchor_close_locked(void) {
   memset(s_field_crypto.key, 0, sizeof(s_field_crypto.key));
   s_field_crypto.key_state = 0;
   s_field_crypto.integrity_failures = 0u;
+  s_field_crypto.encrypt_truncations = 0u;
   memset(&s_evidence_anchor, 0, sizeof(s_evidence_anchor));
 }
 
@@ -182,7 +184,10 @@ static int evidence_field_encrypt_locked(const char *field_name, uint64_t host_s
 #else
   if (evidence_field_crypto_ensure_key_locked() != 1) return -1;
   size_t pt_len = strlen(plaintext);
-  if (pt_len > 2048u) pt_len = 2048u;
+  if (pt_len > 2048u) {
+    pt_len = 2048u;
+    s_field_crypto.encrypt_truncations++;
+  }
   uint8_t iv[12], tag[16], ct[2048];
   if (RAND_bytes(iv, sizeof(iv)) != 1) return -1;
   char aad[256];
@@ -343,27 +348,25 @@ static void evidence_anchor_ensure_loaded_locked(sqlite3 *db) {
   s_evidence_anchor.loaded = 1;
 }
 
-static void evidence_anchor_advance_locked(sqlite3 *db, uint64_t epoch, const char *event_id) {
-  if (!db) return;
-  evidence_anchor_ensure_loaded_locked(db);
-  if (epoch > s_evidence_anchor.agent_epoch) {
-    s_evidence_anchor.agent_epoch = epoch;
-  }
-  s_evidence_anchor.committed_seq++;
+static void evidence_anchor_compute_step(const char prev_hash[65], uint64_t epoch,
+                                         uint64_t next_seq, const char *event_id,
+                                         char out_hash[65]) {
   char preimage[320];
   int plen = snprintf(preimage, sizeof(preimage), "%s:%llu:%llu:%s",
-                      s_evidence_anchor.chain_sha256,
-                      (unsigned long long)s_evidence_anchor.agent_epoch,
-                      (unsigned long long)s_evidence_anchor.committed_seq,
-                      event_id ? event_id : "");
+                      prev_hash, (unsigned long long)epoch,
+                      (unsigned long long)next_seq, event_id ? event_id : "");
   if (plen > 0) {
     EdrSha256Ctx ctx;
     uint8_t digest[32];
     edr_sha256_init(&ctx);
     edr_sha256_update(&ctx, (const uint8_t *)preimage, (size_t)plen);
     edr_sha256_final(&ctx, digest);
-    hex_encode_bytes(digest, sizeof(digest), s_evidence_anchor.chain_sha256);
+    hex_encode_bytes(digest, sizeof(digest), out_hash);
   }
+}
+
+static void evidence_anchor_persist_locked(sqlite3 *db) {
+  if (!db) return;
   sqlite3_stmt *up = NULL;
   if (sqlite3_prepare_v2(
           db,
@@ -376,4 +379,18 @@ static void evidence_anchor_advance_locked(sqlite3 *db, uint64_t epoch, const ch
     (void)sqlite3_step(up);
     sqlite3_finalize(up);
   }
+}
+
+static void evidence_anchor_advance_locked(sqlite3 *db, uint64_t epoch, const char *event_id) {
+  if (!db) return;
+  evidence_anchor_ensure_loaded_locked(db);
+  if (epoch > s_evidence_anchor.agent_epoch) {
+    s_evidence_anchor.agent_epoch = epoch;
+  }
+  s_evidence_anchor.committed_seq++;
+  evidence_anchor_compute_step(s_evidence_anchor.chain_sha256,
+                               s_evidence_anchor.agent_epoch,
+                               s_evidence_anchor.committed_seq, event_id,
+                               s_evidence_anchor.chain_sha256);
+  evidence_anchor_persist_locked(db);
 }

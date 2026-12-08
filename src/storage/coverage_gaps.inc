@@ -270,7 +270,7 @@ static int window_read_coverage_gaps(AlertWindowRead *r, cJSON *root) {
   sqlite3_bind_int64(st, 5, (sqlite3_int64)q->pid);
   bind_text(st, 6, r->start);
   bind_text(st, 7, r->birth);
-  sqlite3_bind_int(st, 8, (int)EDR_COVERAGE_GAPS_MAX_REPLY_ITEMS + 1);
+  sqlite3_bind_int(st, 8, (int)EDR_COVERAGE_GAPS_MAX_REPLY_ITEMS);
 
   cJSON *arr = cJSON_CreateArray();
   if (!arr) {
@@ -280,7 +280,6 @@ static int window_read_coverage_gaps(AlertWindowRead *r, cJSON *root) {
   int step;
   while ((step = sqlite3_step(st)) == SQLITE_ROW) {
     if ((unsigned)cJSON_GetArraySize(arr) >= EDR_COVERAGE_GAPS_MAX_REPLY_ITEMS) {
-      r->output_truncated = 1;
       break;
     }
     const char *src = (const char *)sqlite3_column_text(st, 0);

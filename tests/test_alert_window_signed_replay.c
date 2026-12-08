@@ -738,11 +738,42 @@ int main(int argc, char **argv) {
   gq.tenant_id = "other-tenant";
   assert(edr_local_evidence_cache_query_alert_window_json(&gq, g_out, sizeof(g_out)) == 0);
   assert(!strstr(g_out, "\"coverage_gaps\""));
-  /* Tight max_bytes trims coverage_gaps without failing owner_unavailable. */
+  /* Tight max_bytes trims coverage_gaps without failing owner_unavailable or setting output_truncated. */
   gq.tenant_id = "t";
   gq.max_bytes = 512u;
   assert(edr_local_evidence_cache_query_alert_window_json(&gq, g_out, sizeof(g_out)) == 0);
   assert(!strstr(g_out, "\"coverage_gaps\""));
+  assert(strstr(g_out, "\"output_truncated\":false") != NULL);
+  /* > EDR_COVERAGE_GAPS_MAX_REPLY_ITEMS distinct coverage_gaps on owner_unavailable caps at 8 without output_truncated=true. */
+  gq.max_bytes = 8192u;
+  static const char *k_srcs[8] = {
+      "etw_session", "event_bus", "cache_capacity", "cache_capacity",
+      "audit_policy", "audit_policy", "service_restart", "cache_capacity"};
+  static const char *k_rsns[8] = {
+      "etw_buffer_loss", "consumer_backlog", "disk_pressure_evicted", "policy_write_budget",
+      "audit_policy_disabled", "access_denied", "agent_restart", "retention_evicted"};
+  for (int gi = 0; gi < 8; ++gi) {
+    assert(edr_local_evidence_cache_record_coverage_gap(
+               k_srcs[gi], k_rsns[gi], "t", "e", 0u, 0u, 0u,
+               g_base + (int64_t)gi * 1000000LL, g_base + (int64_t)gi * 1000000LL, 1u, 1, "") == 0);
+    assert(edr_local_evidence_cache_record_coverage_gap(
+               k_srcs[gi], k_rsns[gi], "t", "e", 42u, 99u, 133700000000000001ULL,
+               g_base + (int64_t)gi * 1000000LL, g_base + (int64_t)gi * 1000000LL, 1u, 1, "") == 0);
+  }
+  edr_local_evidence_cache_close();
+  assert(edr_local_evidence_cache_open("wp1_gaps.db", 128u, 24u) == 0);
+  for (int gi = 0; gi < 4; ++gi) {
+    assert(edr_local_evidence_cache_record_coverage_gap(
+               k_srcs[gi], k_rsns[gi], "t", "e", 0u, 0u, 0u,
+               g_base + 50000000LL, g_base + 50000000LL, 1u, 1, "") == 0);
+  }
+  assert(edr_local_evidence_cache_query_alert_window_json(&gq, g_out, sizeof(g_out)) == 0);
+  g_root = cJSON_Parse(g_out);
+  assert(g_root);
+  g_arr = cJSON_GetObjectItemCaseSensitive(g_root, "coverage_gaps");
+  assert(cJSON_IsArray(g_arr) && cJSON_GetArraySize(g_arr) == (int)EDR_COVERAGE_GAPS_MAX_REPLY_ITEMS);
+  assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(g_root, "output_truncated")));
+  cJSON_Delete(g_root);
   edr_local_evidence_cache_close();
 
   /* WP2: verify AUTH_LOGIN, SERVICE_CREATE, SCHEDULED_TASK_CREATE slot decoding
@@ -970,6 +1001,35 @@ int main(int argc, char **argv) {
   test_env("EDR_EVIDENCE_FIELD_KEY_HEX",
            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
   assert(edr_local_evidence_cache_open("wp1011.db", 128u, 24u) == 0);
+
+  /* Pure non-candidate ordinary event (<32 ops, <1s): staged in uncommitted sidecar tx,
+   * so main-DB evidence_anchor must NOT be written prematurely. */
+  static EdrBehaviorRecord wp10_ord;
+  edr_behavior_record_init(&wp10_ord);
+  snprintf(wp10_ord.tenant_id, sizeof(wp10_ord.tenant_id), "t");
+  snprintf(wp10_ord.endpoint_id, sizeof(wp10_ord.endpoint_id), "e");
+  snprintf(wp10_ord.event_id, sizeof(wp10_ord.event_id), "oh-plain-file-1");
+  wp10_ord.type = EDR_EVENT_FILE_WRITE;
+  wp10_ord.priority = 2u;
+  wp10_ord.pid = 9999u;
+  wp10_ord.process_start_key = 99999u;
+  wp10_ord.process_creation_filetime_100ns = 133700000000099999ULL;
+  wp10_ord.event_time_ns = g_base - 1000000LL;
+  snprintf(wp10_ord.file_path, sizeof(wp10_ord.file_path), "C:\\Users\\Alice\\Documents\\notes.txt");
+  assert(edr_local_evidence_cache_is_candidate(&wp10_ord) == 0);
+  edr_local_evidence_cache_record_behavior(&wp10_ord);
+  {
+    sqlite3 *chk_db = NULL;
+    sqlite3_stmt *chk_st = NULL;
+    assert(sqlite3_open_v2("wp1011.db", &chk_db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK);
+    int prep_rc = sqlite3_prepare_v2(chk_db, "SELECT committed_seq FROM evidence_anchor WHERE id=1;", -1, &chk_st, NULL);
+    if (prep_rc == SQLITE_OK) {
+      assert(sqlite3_step(chk_st) == SQLITE_DONE);
+      sqlite3_finalize(chk_st);
+    }
+    sqlite3_close(chk_db);
+  }
+
   static EdrBehaviorRecord wp10_ev;
   edr_behavior_record_init(&wp10_ev);
   snprintf(wp10_ev.tenant_id, sizeof(wp10_ev.tenant_id), "t");
@@ -1006,6 +1066,7 @@ int main(int argc, char **argv) {
   assert(strstr(dec_out, "SECRET_TOKEN_101") != NULL);
   assert(strstr(dec_out, "TestSecretKey") != NULL);
   assert(strstr(dec_out, "SecretTask") == NULL);
+  assert(strstr(dec_out, "\"integrity_errors\":0") != NULL);
 
   /* Host-level query (0,0,0) returns decrypted SecretTask without PID rows */
   assert(edr_local_evidence_cache_query_ordinary_history_json(
@@ -1208,11 +1269,11 @@ int main(int argc, char **argv) {
     EVP_PKEY_free(oh_key);
   }
 
-  /* Status JSON emits monotonic evidence_anchor (1 candidate + 2 ordinary history = 3 or 4 if task also candidate) */
+  /* Status JSON emits monotonic evidence_anchor (2 candidates + 3 ordinary history = 5) */
   static char st_json[32768];
   edr_local_evidence_cache_status_json(st_json, sizeof(st_json));
   assert(strstr(st_json, "\"evidence_anchor\":{\"agent_epoch\":") != NULL);
-  assert(strstr(st_json, "\"committed_seq\":4") != NULL || strstr(st_json, "\"committed_seq\":3") != NULL);
+  assert(strstr(st_json, "\"committed_seq\":5") != NULL || strstr(st_json, "\"committed_seq\":4") != NULL);
   edr_local_evidence_cache_close();
 
   /* Raw SQLite file after close/WAL-checkpoint must not contain plaintext */
@@ -1239,9 +1300,11 @@ int main(int argc, char **argv) {
              sizeof(dec_out)) == 0);
   assert(strstr(dec_out, "[ENCRYPTED_INTEGRITY_ERROR]") != NULL);
   assert(strstr(dec_out, "SECRET_TOKEN_101") == NULL);
+  assert(strstr(dec_out, "\"integrity_errors\":1") != NULL);
   edr_local_evidence_cache_status_json(st_json, sizeof(st_json));
   assert(strstr(st_json, "\"field_encrypt_integrity_failures\":2") != NULL);
-  assert(strstr(st_json, "\"committed_seq\":4") != NULL || strstr(st_json, "\"committed_seq\":3") != NULL);
+  assert(strstr(st_json, "\"field_encrypt_truncations\":0") != NULL);
+  assert(strstr(st_json, "\"committed_seq\":5") != NULL || strstr(st_json, "\"committed_seq\":4") != NULL);
   edr_local_evidence_cache_close();
   test_env("EDR_ORDINARY_HISTORY", "");
   test_env("EDR_EVIDENCE_FIELD_ENCRYPT", "");
