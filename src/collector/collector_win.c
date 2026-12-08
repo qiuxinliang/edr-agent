@@ -2068,6 +2068,8 @@ static DWORD WINAPI edr_ps_4104_callback(EVT_SUBSCRIBE_NOTIFY_ACTION action,
   free(xml);
   return ERROR_SUCCESS;
 }
+
+static DWORD WINAPI edr_security_eventlog_callback(EVT_SUBSCRIBE_NOTIFY_ACTION action,
                                                    PVOID user_context,
                                                    EVT_HANDLE event) {
   (void)user_context;
