@@ -140,6 +140,91 @@ static int verify_wp2_persistence_xml(void) {
   return 1;
 }
 
+static int verify_phase1_ds2_ds3_ds4_xml_and_slots(void) {
+  /* DS-2: Security 1102 & System 104 Log Cleared */
+  static const char xml_1102[] =
+      "<Event><System><EventID>1102</EventID><Channel>Security</Channel></System>"
+      "<UserData><LogFileCleared xmlns='http://manifests.microsoft.com/win/2004/08/windows/eventlog'>"
+      "<SubjectUserSid>S-1-5-21-100-200-300-1001</SubjectUserSid>"
+      "<SubjectUserName>attacker</SubjectUserName>"
+      "<SubjectDomainName>CORP</SubjectDomainName>"
+      "<SubjectLogonId>0x1a2b3</SubjectLogonId>"
+      "</LogFileCleared></UserData></Event>";
+  EdrEventSlot s1102;
+  if (edr_security_build_log_cleared_slot(xml_1102, 1102u, "Security", 1000000ULL, &s1102) != 0 ||
+      s1102.type != EDR_EVENT_LOG_CLEARED || s1102.priority != 0u || !s1102.p0_critical ||
+      strstr((const char *)s1102.data, "source=eventlog_log_cleared\n") == NULL ||
+      strstr((const char *)s1102.data, "user=attacker\n") == NULL ||
+      strstr((const char *)s1102.data, "user_domain=CORP\n") == NULL ||
+      strstr((const char *)s1102.data, "user_sid=S-1-5-21-100-200-300-1001\n") == NULL ||
+      strstr((const char *)s1102.data, "channel=Security") == NULL)
+    return 0;
+
+  static const char xml_104[] =
+      "<Event><System><EventID>104</EventID><Channel>System</Channel>"
+      "<Security UserID='S-1-5-18'/></System>"
+      "<UserData><LogFileCleared xmlns='http://manifests.microsoft.com/win/2004/08/windows/eventlog'>"
+      "<SubjectUserName>alice</SubjectUserName>"
+      "<SubjectDomainName>LAB</SubjectDomainName>"
+      "<Channel>Application</Channel>"
+      "</LogFileCleared></UserData></Event>";
+  EdrEventSlot s104;
+  if (edr_security_build_log_cleared_slot(xml_104, 104u, NULL, 2000000ULL, &s104) != 0 ||
+      s104.type != EDR_EVENT_LOG_CLEARED || s104.priority != 0u ||
+      strstr((const char *)s104.data, "user_sid=S-1-5-18\n") == NULL ||
+      strstr((const char *)s104.data, "channel=Application") == NULL)
+    return 0;
+
+  /* DS-3: WMI-Activity 5861 */
+  static const char xml_5861[] =
+      "<Event><System><EventID>5861</EventID></System>"
+      "<UserData><Operation_ESStoConsumerBinding xmlns='http://manifests.microsoft.com/win/2006/windows/WMI'>"
+      "<Namespace>//./root/subscription</Namespace>"
+      "<ESS>EvilFilter</ESS>"
+      "<CONSUMER>CommandLineEventConsumer.Name=&quot;Evil&quot;</CONSUMER>"
+      "<PossibleCause>Permanent</PossibleCause>"
+      "</Operation_ESStoConsumerBinding></UserData></Event>";
+  EdrEventSlot s5861;
+  if (edr_security_build_wmi_5861_slot(xml_5861, 3000000ULL, &s5861) != 0 ||
+      s5861.type != EDR_EVENT_SCRIPT_WMI || s5861.priority != 0u || !s5861.p0_critical ||
+      strstr((const char *)s5861.data, "source=eventlog_wmi_5861\n") == NULL ||
+      strstr((const char *)s5861.data, "namespace=//./root/subscription") == NULL ||
+      strstr((const char *)s5861.data, "consumer=CommandLineEventConsumer.Name=\"Evil\"") == NULL ||
+      strstr((const char *)s5861.data, "possible_cause=Permanent") == NULL)
+    return 0;
+
+  /* DS-4: Defender Operational 1116 & 5007 (plus unsupported rejection) */
+  static const char xml_1116[] =
+      "<Event><System><EventID>1116</EventID></System><EventData>"
+      "<Data Name='Threat Name'>Trojan:Win32/Wacatac.B!ml</Data>"
+      "<Data Name='Path'>file:_C:\\Users\\alice\\Downloads\\evil.exe</Data>"
+      "<Data Name='Action Name'>Quarantine</Data>"
+      "</EventData></Event>";
+  EdrEventSlot s1116;
+  if (edr_security_build_defender_slot(xml_1116, 1116u, 4000000ULL, &s1116) != 0 ||
+      s1116.type != EDR_EVENT_DEFENDER_ALERT || s1116.priority != 0u || !s1116.p0_critical ||
+      strstr((const char *)s1116.data, "source=eventlog_defender\n") == NULL ||
+      strstr((const char *)s1116.data, "path=file:_C:\\Users\\alice\\Downloads\\evil.exe\n") == NULL ||
+      strstr((const char *)s1116.data, "threat_name=Trojan:Win32/Wacatac.B!ml") == NULL ||
+      strstr((const char *)s1116.data, "action_name=Quarantine") == NULL)
+    return 0;
+
+  static const char xml_5007[] =
+      "<Event><System><EventID>5007</EventID></System><EventData>"
+      "<Data Name='Old Value'></Data>"
+      "<Data Name='New Value'>HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Exclusions\\Paths\\C:\\Bad = 0x0</Data>"
+      "</EventData></Event>";
+  EdrEventSlot s5007;
+  if (edr_security_build_defender_slot(xml_5007, 5007u, 5000000ULL, &s5007) != 0 ||
+      s5007.type != EDR_EVENT_DEFENDER_ALERT || s5007.priority != 0u ||
+      strstr((const char *)s5007.data, "event_id=5007") == NULL ||
+      strstr((const char *)s5007.data, "new_value=HKLM\\SOFTWARE\\Microsoft\\Windows Defender\\Exclusions\\Paths\\C:\\Bad = 0x0") == NULL)
+    return 0;
+  if (edr_security_build_defender_slot(xml_5007, 9999u, 5000000ULL, &s5007) == 0)
+    return 0;
+  return 1;
+}
+
 int main(void) {
   char name[512], xml[1024], input[513];
   memset(input, 'v', 511);
@@ -174,5 +259,6 @@ int main(void) {
       edr_security_4657_identity_incomplete("<Data Name='ObjectName'>&amp;#65;</Data>",
                                             "ObjectName", name, sizeof(name))) return 1;
   return verify_long_command_line() && verify_entities_and_bounds() &&
-         verify_registry_operation() && verify_wp2_persistence_xml() ? 0 : 1;
+         verify_registry_operation() && verify_wp2_persistence_xml() &&
+         verify_phase1_ds2_ds3_ds4_xml_and_slots() ? 0 : 1;
 }

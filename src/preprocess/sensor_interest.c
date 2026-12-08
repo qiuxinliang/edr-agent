@@ -1571,6 +1571,8 @@ int edr_sensor_interest_should_admit(const EdrSensorInterestEvent *event) {
   case EDR_EVENT_PMFE_SCAN_RESULT:
   case EDR_EVENT_BEHAVIOR_ONNX_ALERT:
   case EDR_EVENT_FIREWALL_RULE_CHANGE:
+  case EDR_EVENT_LOG_CLEARED:
+  case EDR_EVENT_DEFENDER_ALERT:
     matched = 1;
     edr_si_inc64(&s_si_metrics.provider_hits);
     break;

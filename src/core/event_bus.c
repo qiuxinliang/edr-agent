@@ -586,6 +586,8 @@ static int edr_is_high_value_event(const EdrEventSlot *slot) {
     case EDR_EVENT_PROTOCOL_SHELLCODE:
     case EDR_EVENT_WEBSHELL_DETECTED:
     case EDR_EVENT_FIREWALL_RULE_CHANGE:
+    case EDR_EVENT_LOG_CLEARED:
+    case EDR_EVENT_DEFENDER_ALERT:
       return 1;
     default:
       return 0;

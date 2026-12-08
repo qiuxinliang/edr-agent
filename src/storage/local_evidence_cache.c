@@ -9819,6 +9819,9 @@ static int evidence_is_non_routine_candidate_type(EdrEventType t) {
   case EDR_EVENT_FIREWALL_RULE_CHANGE:
   case EDR_EVENT_PMFE_SCAN_RESULT:
   case EDR_EVENT_BEHAVIOR_ONNX_ALERT:
+  case EDR_EVENT_SCRIPT_WMI:
+  case EDR_EVENT_LOG_CLEARED:
+  case EDR_EVENT_DEFENDER_ALERT:
     return 1;
   default:
     return 0;
@@ -9838,7 +9841,9 @@ static int evidence_is_high_signal_record(const EdrBehaviorRecord *r,
          r->type == EDR_EVENT_PROTOCOL_SHELLCODE ||
          r->type == EDR_EVENT_WEBSHELL_DETECTED ||
          r->type == EDR_EVENT_PMFE_SCAN_RESULT ||
-         r->type == EDR_EVENT_BEHAVIOR_ONNX_ALERT;
+         r->type == EDR_EVENT_BEHAVIOR_ONNX_ALERT ||
+         r->type == EDR_EVENT_LOG_CLEARED ||
+         r->type == EDR_EVENT_DEFENDER_ALERT;
 }
 
 static int evidence_is_routine_non_alert_candidate(const EdrBehaviorRecord *r,
@@ -9989,8 +9994,9 @@ static int evidence_should_store_record(const EdrBehaviorRecord *r) {
   case EDR_EVENT_NET_LISTEN:
     return evidence_is_high_risk_port(r->net_dport) || evidence_text_has_high_signal(r);
   case EDR_EVENT_SCRIPT_POWERSHELL:
-  case EDR_EVENT_SCRIPT_WMI:
     return 0;
+  case EDR_EVENT_SCRIPT_WMI:
+    return r->priority == 0u;
   case EDR_EVENT_PROTOCOL_SHELLCODE:
   case EDR_EVENT_WEBSHELL_DETECTED:
   case EDR_EVENT_FIREWALL_RULE_CHANGE:
@@ -9998,6 +10004,8 @@ static int evidence_should_store_record(const EdrBehaviorRecord *r) {
   case EDR_EVENT_BEHAVIOR_ONNX_ALERT:
   case EDR_EVENT_SERVICE_CREATE:
   case EDR_EVENT_SCHEDULED_TASK_CREATE:
+  case EDR_EVENT_LOG_CLEARED:
+  case EDR_EVENT_DEFENDER_ALERT:
     return 1;
   case EDR_EVENT_AUTH_LOGIN:
     return r->logon_id[0] != '\0' || r->user_sid[0] != '\0';
@@ -10560,7 +10568,9 @@ static int sqlite_recover_context_windows(void) {
         cand_type == EDR_EVENT_PROTOCOL_SHELLCODE ||
         cand_type == EDR_EVENT_WEBSHELL_DETECTED ||
         cand_type == EDR_EVENT_PMFE_SCAN_RESULT ||
-        cand_type == EDR_EVENT_BEHAVIOR_ONNX_ALERT;
+        cand_type == EDR_EVENT_BEHAVIOR_ONNX_ALERT ||
+        cand_type == EDR_EVENT_LOG_CLEARED ||
+        cand_type == EDR_EVENT_DEFENDER_ALERT;
     int rec_routine = alert_protect <= 0 &&
         !evidence_context_json_has_priority(det_ctx) &&
         !evidence_fields_have_high_signal(cmdline, "", det_ctx) &&
@@ -11257,6 +11267,12 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
       promote_context_before_window(r, ts);
       ordinary_history_commit_tx_locked();
       evidence_anchor_advance_locked(s_db, s_coverage_agent_epoch, candidate_id);
+      if (r->type == EDR_EVENT_LOG_CLEARED && sqlite3_get_autocommit(s_db)) {
+        (void)coverage_gaps_record_locked(
+            "audit_policy", "audit_policy_disabled", r->tenant_id, r->endpoint_id,
+            r->pid, r->process_start_key, r->process_creation_filetime_100ns,
+            ts, ts, 1u, 1, "");
+      }
     }
     candidate_dedupe_admit(r, ts, candidate_id);
     if (candidate_reused) {

@@ -70,6 +70,10 @@ typedef enum {
   /* Non-rule source-only capability audit. Never matches P0 rules or
    * authorizes alerting/enforcement. */
   EDR_EVENT_CAPABILITY_AUDIT = 72,
+  /* Windows EventLog audit-log cleared (Security 1102 / System 104). */
+  EDR_EVENT_LOG_CLEARED = 73,
+  /* Microsoft-Windows-Windows Defender/Operational alerts & tamper events. */
+  EDR_EVENT_DEFENDER_ALERT = 74,
 } EdrEventType;
 
 /** 优先级：0=高 1=中 2=低（§2.3） */

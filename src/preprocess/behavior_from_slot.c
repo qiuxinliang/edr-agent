@@ -2045,7 +2045,7 @@ static void apply_kv(Etw1Fields *f, const char *key, const char *val) {
              strcmp(key, "linux_writer_tid") == 0 || strcmp(key, "linux_task_start_ns") == 0 ||
              strcmp(key, "linux_event_boot_ns") == 0) {
     append_sensor_kv(f, key, val);
-  } else if (strcmp(key, "sensor") == 0 || strcmp(key, "provider") == 0 || strcmp(key, "scriptblock_id") == 0 ||
+  } else if (strcmp(key, "sensor") == 0 || strcmp(key, "source") == 0 || strcmp(key, "provider") == 0 || strcmp(key, "scriptblock_id") == 0 ||
              strcmp(key, "amsi_result") == 0 || strcmp(key, "script_hash") == 0 ||
              strcmp(key, "module") == 0 ||
              strcmp(key, "ja3") == 0 || strcmp(key, "ja3_hash") == 0 ||
@@ -2261,6 +2261,25 @@ static void apply_mitre_hints(EdrBehaviorRecord *r) {
   }
   if (r->type == EDR_EVENT_FIREWALL_RULE_CHANGE && r->mitre_ttp_count < (int)EDR_BR_MAX_MITRE) {
     snprintf(r->mitre_ttps[r->mitre_ttp_count], sizeof(r->mitre_ttps[0]), "%s", "T1562.004");
+    r->mitre_ttp_count++;
+  }
+  if (r->type == EDR_EVENT_LOG_CLEARED && r->mitre_ttp_count < (int)EDR_BR_MAX_MITRE) {
+    snprintf(r->mitre_ttps[r->mitre_ttp_count], sizeof(r->mitre_ttps[0]), "%s", "T1070.001");
+    r->mitre_ttp_count++;
+  }
+  if (r->type == EDR_EVENT_SCRIPT_WMI &&
+      strstr(r->script_snippet, "source=eventlog_wmi_5861") != NULL &&
+      r->mitre_ttp_count < (int)EDR_BR_MAX_MITRE) {
+    snprintf(r->mitre_ttps[r->mitre_ttp_count], sizeof(r->mitre_ttps[0]), "%s", "T1546.003");
+    r->mitre_ttp_count++;
+  }
+  if (r->type == EDR_EVENT_DEFENDER_ALERT &&
+      (strstr(r->script_snippet, "event_id=5001") != NULL ||
+       strstr(r->script_snippet, "event_id=5007") != NULL ||
+       strstr(r->script_snippet, "event_id=5010") != NULL ||
+       strstr(r->script_snippet, "event_id=5012") != NULL) &&
+      r->mitre_ttp_count < (int)EDR_BR_MAX_MITRE) {
+    snprintf(r->mitre_ttps[r->mitre_ttp_count], sizeof(r->mitre_ttps[0]), "%s", "T1562.001");
     r->mitre_ttp_count++;
   }
   if (r->type == EDR_EVENT_PMFE_SCAN_RESULT &&

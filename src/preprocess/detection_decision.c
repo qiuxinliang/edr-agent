@@ -655,7 +655,9 @@ static int has_persistence_change_indicator(const EdrBehaviorRecord *r) {
   const char *data = r->reg_value_data;
   const char *cmd = r->cmdline[0] ? r->cmdline : r->script_snippet;
   if (r->type == EDR_EVENT_SERVICE_CREATE || r->type == EDR_EVENT_SCHEDULED_TASK_CREATE ||
-      r->type == EDR_EVENT_DRIVER_LOAD) {
+      r->type == EDR_EVENT_DRIVER_LOAD ||
+      (r->type == EDR_EVENT_SCRIPT_WMI &&
+       (has_ci(cmd, "source=eventlog_wmi_5861") || has_ci(cmd, "consumer=")))) {
     return 1;
   }
   if (r->type == EDR_EVENT_REG_CREATE_KEY || r->type == EDR_EVENT_REG_SET_VALUE) {
@@ -2589,6 +2591,12 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
       score = 0.72f;
       add_reason(out->reason, sizeof(out->reason), "pmfe_memory_evidence");
     }
+  } else if (r->type == EDR_EVENT_LOG_CLEARED) {
+    score = 0.84f;
+    add_reason(out->reason, sizeof(out->reason), "audit_log_cleared");
+  } else if (r->type == EDR_EVENT_DEFENDER_ALERT) {
+    score = 0.84f;
+    add_reason(out->reason, sizeof(out->reason), "defender_alert_or_tamper");
   } else if (inject) {
     score = 0.74f;
     add_reason(out->reason, sizeof(out->reason), "process_injection_signal");
@@ -2735,7 +2743,8 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
 
   if (fp_feedback && !cred && !ransom && !ransom_burst && !ransom_note && !security_kill && !exfil && !inject && !persistence && !silverfox &&
       r->type != EDR_EVENT_PROTOCOL_SHELLCODE && r->type != EDR_EVENT_WEBSHELL_DETECTED &&
-      r->type != EDR_EVENT_PMFE_SCAN_RESULT) {
+      r->type != EDR_EVENT_PMFE_SCAN_RESULT && r->type != EDR_EVENT_LOG_CLEARED &&
+      r->type != EDR_EVENT_DEFENDER_ALERT) {
     set_suppression(out, score, "false_positive_feedback_policy", "EDR_DETECTION_FP_POLICY_VERSION");
     score -= remote ? 0.16f : 0.24f;
     add_reason(out->reason, sizeof(out->reason), "false_positive_feedback_policy");
@@ -2754,7 +2763,8 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
   }
   if (allow && !remote && !script && !parent && !silverfox && !ransom_canary && !ransom_burst &&
       !ransom_note && !security_kill && r->type != EDR_EVENT_PROTOCOL_SHELLCODE &&
-      r->type != EDR_EVENT_WEBSHELL_DETECTED) {
+      r->type != EDR_EVENT_WEBSHELL_DETECTED && r->type != EDR_EVENT_LOG_CLEARED &&
+      r->type != EDR_EVENT_DEFENDER_ALERT) {
     set_suppression(out, score, "allowlisted_path", "EDR_DETECTION_POLICY_VERSION");
     score -= 0.18f;
     add_reason(out->reason, sizeof(out->reason), "allowlisted_path");
@@ -2764,7 +2774,8 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
   if (!cred && !ransom && !ransom_canary && !ransom_burst && !ransom_note && !security_kill &&
       !exfil && !inject && !persistence && !silverfox && !r->cert_revoked_ancestor &&
       r->type != EDR_EVENT_PROTOCOL_SHELLCODE && r->type != EDR_EVENT_WEBSHELL_DETECTED &&
-      r->type != EDR_EVENT_PMFE_SCAN_RESULT) {
+      r->type != EDR_EVENT_PMFE_SCAN_RESULT && r->type != EDR_EVENT_LOG_CLEARED &&
+      r->type != EDR_EVENT_DEFENDER_ALERT) {
     char cond_reason[96] = "";
     int cond_action = 0;
     if (conditional_suppression_match(r, cond_reason, sizeof(cond_reason), &cond_action)) {

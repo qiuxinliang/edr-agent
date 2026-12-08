@@ -169,6 +169,9 @@ static int ordinary_history_type_selected(const EdrBehaviorRecord *r) {
     case EDR_EVENT_AUTH_LOGIN:
     case EDR_EVENT_NET_DNS_QUERY:
     case EDR_EVENT_NET_CONNECT:
+    case EDR_EVENT_SCRIPT_WMI:
+    case EDR_EVENT_LOG_CLEARED:
+    case EDR_EVENT_DEFENDER_ALERT:
       return 1;
     default:
       return 0;
@@ -179,7 +182,10 @@ static int ordinary_history_is_host_or_etw_unattributed(const EdrBehaviorRecord 
   if (!r) return 0;
   if (r->type == EDR_EVENT_AUTH_LOGIN ||
       r->type == EDR_EVENT_SERVICE_CREATE ||
-      r->type == EDR_EVENT_SCHEDULED_TASK_CREATE) {
+      r->type == EDR_EVENT_SCHEDULED_TASK_CREATE ||
+      r->type == EDR_EVENT_SCRIPT_WMI ||
+      r->type == EDR_EVENT_LOG_CLEARED ||
+      r->type == EDR_EVENT_DEFENDER_ALERT) {
     return 1;
   }
   if (r->type == EDR_EVENT_NET_DNS_QUERY && r->pid != 0u &&
@@ -446,7 +452,7 @@ int edr_local_evidence_cache_query_ordinary_history_json(
       "path,old_path,cmdline,net_dst,net_dport,dns_query,reg_key,reg_op,task_path,logon_id "
       "FROM ordinary_events "
       "WHERE tenant_id=?1 AND endpoint_id=?2 "
-      "AND (event_type IN (?3,?4,?5) OR (event_type=?9 AND process_start_key='0')) "
+      "AND (event_type IN (?3,?4,?5,?10,?11,?12) OR (event_type=?9 AND process_start_key='0')) "
       "AND last_ns>=?6 AND first_ns<=?7 "
       "ORDER BY first_ns ASC, host_seq ASC LIMIT ?8;";
   if (sqlite3_prepare_v2(s_ordinary_history.db, host_query ? sql_host : sql_gen,
@@ -461,6 +467,9 @@ int edr_local_evidence_cache_query_ordinary_history_json(
     sqlite3_bind_int64(st, 4, (sqlite3_int64)EDR_EVENT_SERVICE_CREATE);
     sqlite3_bind_int64(st, 5, (sqlite3_int64)EDR_EVENT_SCHEDULED_TASK_CREATE);
     sqlite3_bind_int64(st, 9, (sqlite3_int64)EDR_EVENT_NET_DNS_QUERY);
+    sqlite3_bind_int64(st, 10, (sqlite3_int64)EDR_EVENT_SCRIPT_WMI);
+    sqlite3_bind_int64(st, 11, (sqlite3_int64)EDR_EVENT_LOG_CLEARED);
+    sqlite3_bind_int64(st, 12, (sqlite3_int64)EDR_EVENT_DEFENDER_ALERT);
   } else {
     sqlite3_bind_int64(st, 3, (sqlite3_int64)pid);
     bind_text(st, 4, start_str);

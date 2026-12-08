@@ -1238,7 +1238,8 @@ static int frame_validate(const uint8_t *frame,size_t len,char *reason,size_t ca
     case EDR_EVENT_SERVICE_CREATE: case EDR_EVENT_SCHEDULED_TASK_CREATE: case EDR_EVENT_DRIVER_LOAD:
     case EDR_EVENT_PROTOCOL_SHELLCODE: case EDR_EVENT_WEBSHELL_DETECTED:
     case EDR_EVENT_FIREWALL_RULE_CHANGE: case EDR_EVENT_PMFE_SCAN_RESULT:
-    case EDR_EVENT_BEHAVIOR_ONNX_ALERT: break;
+    case EDR_EVENT_BEHAVIOR_ONNX_ALERT: case EDR_EVENT_LOG_CLEARED:
+    case EDR_EVENT_DEFENDER_ALERT: break;
     default: free(ev); return deny(reason,cap,"event_purpose_unknown");
   }
   cJSON *ctx = object(ev->ave_result_json);

@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "edr/registry_transition.h"
+#include "etw_slot_text.h"
 
 typedef enum {
   EDR_SECURITY_XML_TEXT_INVALID = -1,
@@ -18,6 +19,37 @@ typedef enum {
  * named entities while measuring the complete decoded source value. The
  * destination remains bounded and always NUL-terminated; callers must retain
  * TRUNCATED as source provenance instead of treating the prefix as complete. */
+static inline EdrSecurityXmlTextStatus edr_security_xml_decode_span(
+    const char *p, const char *end, char *out, size_t cap,
+    size_t *source_length, int *unresolved_entity) {
+  size_t decoded = 0u;
+  while (p < end) {
+    char c = *p++;
+    size_t remaining = (size_t)(end - p);
+    if (c == '&') {
+      if (remaining >= 4u && memcmp(p, "amp;", 4u) == 0) {
+        c = '&'; p += 4u;
+      } else if (remaining >= 3u && memcmp(p, "lt;", 3u) == 0) {
+        c = '<'; p += 3u;
+      } else if (remaining >= 3u && memcmp(p, "gt;", 3u) == 0) {
+        c = '>'; p += 3u;
+      } else if (remaining >= 5u && memcmp(p, "quot;", 5u) == 0) {
+        c = '"'; p += 5u;
+      } else if (remaining >= 5u && memcmp(p, "apos;", 5u) == 0) {
+        c = '\''; p += 5u;
+      } else if (unresolved_entity) {
+        *unresolved_entity = 1;
+      }
+    }
+    if (decoded + 1u < cap) out[decoded] = c;
+    decoded++;
+  }
+  out[decoded < cap ? decoded : cap - 1u] = '\0';
+  if (source_length) *source_length = decoded;
+  return decoded < cap ? EDR_SECURITY_XML_TEXT_COMPLETE
+                       : EDR_SECURITY_XML_TEXT_TRUNCATED;
+}
+
 static EdrSecurityXmlTextStatus edr_security_xml_read_data(
     const char *xml, const char *name, char *out, size_t cap,
     size_t *source_length, int *unresolved_entity, int require_unique) {
@@ -26,7 +58,6 @@ static EdrSecurityXmlTextStatus edr_security_xml_read_data(
   const char *p;
   const char *end;
   size_t prefix;
-  size_t decoded = 0u;
 
   if (source_length) *source_length = 0u;
   if (unresolved_entity) *unresolved_entity = 0;
@@ -55,32 +86,72 @@ static EdrSecurityXmlTextStatus edr_security_xml_read_data(
   ++p;
   end = strstr(p, "</Data>");
   if (!end || end < p) return EDR_SECURITY_XML_TEXT_INVALID;
+  return edr_security_xml_decode_span(p, end, out, cap, source_length, unresolved_entity);
+}
 
-  while (p < end) {
-    char c = *p++;
-    size_t remaining = (size_t)(end - p);
-    if (c == '&') {
-      if (remaining >= 4u && memcmp(p, "amp;", 4u) == 0) {
-        c = '&'; p += 4u;
-      } else if (remaining >= 3u && memcmp(p, "lt;", 3u) == 0) {
-        c = '<'; p += 3u;
-      } else if (remaining >= 3u && memcmp(p, "gt;", 3u) == 0) {
-        c = '>'; p += 3u;
-      } else if (remaining >= 5u && memcmp(p, "quot;", 5u) == 0) {
-        c = '"'; p += 5u;
-      } else if (remaining >= 5u && memcmp(p, "apos;", 5u) == 0) {
-        c = '\''; p += 5u;
-      } else if (unresolved_entity) {
-        *unresolved_entity = 1;
-      }
-    }
-    if (decoded + 1u < cap) out[decoded] = c;
-    decoded++;
+static inline EdrSecurityXmlTextStatus edr_security_xml_read_tag(
+    const char *xml, const char *tag, char *out, size_t cap, int after_system) {
+  char open_pat[96], close_pat[96];
+  if (!xml || !tag || !tag[0] || !out || cap == 0u) return EDR_SECURITY_XML_TEXT_INVALID;
+  out[0] = '\0';
+  const char *search = xml;
+  if (after_system) {
+    const char *sys_end = strstr(xml, "</System>");
+    if (sys_end) search = sys_end + sizeof("</System>") - 1u;
   }
-  out[decoded < cap ? decoded : cap - 1u] = '\0';
-  if (source_length) *source_length = decoded;
-  return decoded < cap ? EDR_SECURITY_XML_TEXT_COMPLETE
-                       : EDR_SECURITY_XML_TEXT_TRUNCATED;
+  (void)snprintf(open_pat, sizeof(open_pat), "<%s", tag);
+  (void)snprintf(close_pat, sizeof(close_pat), "</%s>", tag);
+  size_t open_len = strlen(open_pat);
+  const char *p = search;
+  while ((p = strstr(p, open_pat)) != NULL) {
+    char next = p[open_len];
+    if (next == '>' || next == '/' || next == ' ' || next == '\t' || next == '\r' || next == '\n') {
+      const char *gt = strchr(p + open_len, '>');
+      if (!gt) return EDR_SECURITY_XML_TEXT_INVALID;
+      if (gt > p && gt[-1] == '/') return EDR_SECURITY_XML_TEXT_COMPLETE;
+      const char *val = gt + 1;
+      const char *end = strstr(val, close_pat);
+      if (!end || end < val) return EDR_SECURITY_XML_TEXT_INVALID;
+      return edr_security_xml_decode_span(val, end, out, cap, NULL, NULL);
+    }
+    p += open_len;
+  }
+  return EDR_SECURITY_XML_TEXT_MISSING;
+}
+
+static inline EdrSecurityXmlTextStatus edr_security_xml_read_attr(
+    const char *xml, const char *tag, const char *attr, char *out, size_t cap) {
+  char open_pat[96], attr_single[96], attr_double[96];
+  if (!xml || !tag || !attr || !out || cap == 0u) return EDR_SECURITY_XML_TEXT_INVALID;
+  out[0] = '\0';
+  (void)snprintf(open_pat, sizeof(open_pat), "<%s", tag);
+  (void)snprintf(attr_single, sizeof(attr_single), "%s='", attr);
+  (void)snprintf(attr_double, sizeof(attr_double), "%s=\"", attr);
+  const char *p = strstr(xml, open_pat);
+  if (!p) return EDR_SECURITY_XML_TEXT_MISSING;
+  const char *gt = strchr(p, '>');
+  if (!gt) return EDR_SECURITY_XML_TEXT_INVALID;
+  const char *a = strstr(p, attr_single);
+  char quote = '\'';
+  size_t alen = strlen(attr_single);
+  if (!a || a > gt) {
+    a = strstr(p, attr_double);
+    quote = '"';
+    alen = strlen(attr_double);
+  }
+  if (!a || a > gt) return EDR_SECURITY_XML_TEXT_MISSING;
+  a += alen;
+  const char *end = strchr(a, quote);
+  if (!end || end > gt) return EDR_SECURITY_XML_TEXT_INVALID;
+  return edr_security_xml_decode_span(a, end, out, cap, NULL, NULL);
+}
+
+static inline EdrSecurityXmlTextStatus edr_security_xml_get_data_or_tag(
+    const char *xml, const char *name, char *out, size_t cap, int after_system) {
+  EdrSecurityXmlTextStatus st =
+      edr_security_xml_read_data(xml, name, out, cap, NULL, NULL, 0);
+  if (st != EDR_SECURITY_XML_TEXT_MISSING) return st;
+  return edr_security_xml_read_tag(xml, name, out, cap, after_system);
 }
 
 static inline EdrSecurityXmlTextStatus edr_security_xml_get_data_utf8(
@@ -388,6 +459,236 @@ static inline int edr_security_parse_task_event(
       }
     }
   }
+  return 0;
+}
+
+typedef struct {
+  uint32_t event_id;
+  char subject_username[256];
+  char subject_domain[256];
+  char subject_user_sid[256];
+  char subject_logon_id[64];
+  char channel[256];
+  uint8_t truncated;
+} EdrSecurityLogClearedEvent;
+
+typedef struct {
+  char wmi_namespace[512];
+  char ess[512];
+  char consumer[1024];
+  char possible_cause[1024];
+  uint8_t truncated;
+} EdrSecurityWmi5861Event;
+
+typedef struct {
+  uint32_t event_id;
+  char threat_name[256];
+  char path[1024];
+  char old_value[512];
+  char new_value[512];
+  char action_name[128];
+  uint8_t truncated;
+} EdrSecurityDefenderEvent;
+
+static inline void edr_security_event_append_kv_text(
+    char *dst, size_t cap, size_t *off, const char *key, const char *val,
+    uint8_t *truncated) {
+  if (!dst || !off || !key || !key[0] || !val || !val[0] || *off + 2u >= cap) return;
+  size_t pos = *off;
+  if (pos > 0u) dst[pos++] = ' ';
+  for (const char *k = key; *k && pos + 1u < cap; ++k) dst[pos++] = *k;
+  if (pos + 1u < cap) dst[pos++] = '=';
+  for (const char *v = val; *v; ++v) {
+    char c = (*v == '\r' || *v == '\n' || *v == '\t') ? ' ' : *v;
+    if (pos + 1u < cap) {
+      dst[pos++] = c;
+    } else if (truncated) {
+      *truncated = 1u;
+      break;
+    }
+  }
+  dst[pos] = '\0';
+  *off = pos;
+}
+
+static inline int edr_security_parse_log_cleared(
+    const char *xml, uint32_t event_id, const char *default_channel,
+    EdrSecurityLogClearedEvent *out) {
+  if (!xml || !out || (event_id != 1102u && event_id != 104u)) return -1;
+  memset(out, 0, sizeof(*out));
+  out->event_id = event_id;
+  if (edr_security_xml_get_data_or_tag(xml, "SubjectUserName", out->subject_username,
+                                       sizeof(out->subject_username), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_or_tag(xml, "SubjectDomainName", out->subject_domain,
+                                       sizeof(out->subject_domain), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  EdrSecurityXmlTextStatus sid_st = edr_security_xml_get_data_or_tag(
+      xml, "SubjectUserSid", out->subject_user_sid, sizeof(out->subject_user_sid), 1);
+  if (sid_st == EDR_SECURITY_XML_TEXT_TRUNCATED) out->truncated = 1u;
+  if (!out->subject_user_sid[0]) {
+    if (edr_security_xml_read_attr(xml, "Security", "UserID", out->subject_user_sid,
+                                   sizeof(out->subject_user_sid)) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+      out->truncated = 1u;
+  }
+  if (edr_security_xml_get_data_or_tag(xml, "SubjectLogonId", out->subject_logon_id,
+                                       sizeof(out->subject_logon_id), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_or_tag(xml, "Channel", out->channel,
+                                       sizeof(out->channel), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (!out->channel[0] && default_channel && default_channel[0]) {
+    (void)snprintf(out->channel, sizeof(out->channel), "%s", default_channel);
+  }
+  return 0;
+}
+
+static inline int edr_security_parse_wmi_5861(
+    const char *xml, EdrSecurityWmi5861Event *out) {
+  if (!xml || !out) return -1;
+  memset(out, 0, sizeof(*out));
+  if (edr_security_xml_get_data_or_tag(xml, "Namespace", out->wmi_namespace,
+                                       sizeof(out->wmi_namespace), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_or_tag(xml, "ESS", out->ess,
+                                       sizeof(out->ess), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  EdrSecurityXmlTextStatus cst = edr_security_xml_get_data_or_tag(
+      xml, "CONSUMER", out->consumer, sizeof(out->consumer), 1);
+  if (cst == EDR_SECURITY_XML_TEXT_MISSING) {
+    cst = edr_security_xml_get_data_or_tag(xml, "Consumer", out->consumer,
+                                           sizeof(out->consumer), 1);
+  }
+  if (cst == EDR_SECURITY_XML_TEXT_TRUNCATED) out->truncated = 1u;
+  if (edr_security_xml_get_data_or_tag(xml, "PossibleCause", out->possible_cause,
+                                       sizeof(out->possible_cause), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (!out->wmi_namespace[0] && !out->ess[0] && !out->consumer[0] && !out->possible_cause[0])
+    return -1;
+  return 0;
+}
+
+static inline int edr_security_parse_defender_event(
+    const char *xml, uint32_t event_id, EdrSecurityDefenderEvent *out) {
+  if (!xml || !out) return -1;
+  if (event_id != 1116u && event_id != 1117u && event_id != 5001u &&
+      event_id != 5007u && event_id != 5010u && event_id != 5012u) {
+    return -1;
+  }
+  memset(out, 0, sizeof(*out));
+  out->event_id = event_id;
+  EdrSecurityXmlTextStatus st = edr_security_xml_get_data_or_tag(
+      xml, "Threat Name", out->threat_name, sizeof(out->threat_name), 1);
+  if (st == EDR_SECURITY_XML_TEXT_MISSING)
+    st = edr_security_xml_get_data_or_tag(xml, "ThreatName", out->threat_name, sizeof(out->threat_name), 1);
+  if (st == EDR_SECURITY_XML_TEXT_TRUNCATED) out->truncated = 1u;
+
+  if (edr_security_xml_get_data_or_tag(xml, "Path", out->path,
+                                       sizeof(out->path), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+
+  st = edr_security_xml_get_data_or_tag(xml, "Old Value", out->old_value, sizeof(out->old_value), 1);
+  if (st == EDR_SECURITY_XML_TEXT_MISSING)
+    st = edr_security_xml_get_data_or_tag(xml, "OldValue", out->old_value, sizeof(out->old_value), 1);
+  if (st == EDR_SECURITY_XML_TEXT_TRUNCATED) out->truncated = 1u;
+
+  st = edr_security_xml_get_data_or_tag(xml, "New Value", out->new_value, sizeof(out->new_value), 1);
+  if (st == EDR_SECURITY_XML_TEXT_MISSING)
+    st = edr_security_xml_get_data_or_tag(xml, "NewValue", out->new_value, sizeof(out->new_value), 1);
+  if (st == EDR_SECURITY_XML_TEXT_TRUNCATED) out->truncated = 1u;
+
+  st = edr_security_xml_get_data_or_tag(xml, "Action Name", out->action_name, sizeof(out->action_name), 1);
+  if (st == EDR_SECURITY_XML_TEXT_MISSING)
+    st = edr_security_xml_get_data_or_tag(xml, "ActionName", out->action_name, sizeof(out->action_name), 1);
+  if (st == EDR_SECURITY_XML_TEXT_TRUNCATED) out->truncated = 1u;
+  return 0;
+}
+
+static inline int edr_security_build_log_cleared_slot(
+    const char *xml, uint32_t event_id, const char *default_channel,
+    uint64_t timestamp_ns, EdrEventSlot *slot) {
+  EdrSecurityLogClearedEvent ev;
+  if (!slot || edr_security_parse_log_cleared(xml, event_id, default_channel, &ev) != 0)
+    return -1;
+  memset(slot, 0, sizeof(*slot));
+  slot->timestamp_ns = timestamp_ns;
+  slot->type = EDR_EVENT_LOG_CLEARED;
+  slot->priority = 0u;
+  slot->p0_critical = 1u;
+  (void)snprintf((char *)slot->data, sizeof(slot->data),
+                 "ETW1\nprov=%s\neid=%u\nop=0\n",
+                 event_id == 1102u ? "sec" : "sys", event_id);
+  slot->size = (uint32_t)strlen((const char *)slot->data);
+  (void)edr_collector_slot_append_kv(slot, "source", "eventlog_log_cleared");
+  if (ev.subject_username[0]) (void)edr_collector_slot_append_kv(slot, "user", ev.subject_username);
+  if (ev.subject_domain[0]) (void)edr_collector_slot_append_kv(slot, "user_domain", ev.subject_domain);
+  if (ev.subject_user_sid[0]) (void)edr_collector_slot_append_kv(slot, "user_sid", ev.subject_user_sid);
+  if (ev.subject_logon_id[0]) (void)edr_collector_slot_append_kv(slot, "logon_id", ev.subject_logon_id);
+  char eid_buf[16];
+  char script_buf[768] = "";
+  size_t off = 0u;
+  (void)snprintf(eid_buf, sizeof(eid_buf), "%u", event_id);
+  edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "event_id", eid_buf, &ev.truncated);
+  edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "channel", ev.channel, &ev.truncated);
+  if (script_buf[0] && edr_collector_slot_append_kv(slot, "script", script_buf) != EDR_SLOT_KV_APPENDED)
+    ev.truncated = 1u;
+  if (ev.truncated) (void)edr_collector_slot_append_kv(slot, "source_truncated", "1");
+  return 0;
+}
+
+static inline int edr_security_build_wmi_5861_slot(
+    const char *xml, uint64_t timestamp_ns, EdrEventSlot *slot) {
+  EdrSecurityWmi5861Event ev;
+  if (!slot || edr_security_parse_wmi_5861(xml, &ev) != 0) return -1;
+  memset(slot, 0, sizeof(*slot));
+  slot->timestamp_ns = timestamp_ns;
+  slot->type = EDR_EVENT_SCRIPT_WMI;
+  slot->priority = 0u;
+  slot->p0_critical = 1u;
+  (void)snprintf((char *)slot->data, sizeof(slot->data), "ETW1\nprov=wmi\neid=5861\nop=0\n");
+  slot->size = (uint32_t)strlen((const char *)slot->data);
+  (void)edr_collector_slot_append_kv(slot, "source", "eventlog_wmi_5861");
+  char script_buf[2048] = "";
+  size_t off = 0u;
+  edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "namespace", ev.wmi_namespace, &ev.truncated);
+  edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "ess", ev.ess, &ev.truncated);
+  edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "consumer", ev.consumer, &ev.truncated);
+  edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "possible_cause", ev.possible_cause, &ev.truncated);
+  if (script_buf[0] && edr_collector_slot_append_kv(slot, "script", script_buf) != EDR_SLOT_KV_APPENDED)
+    ev.truncated = 1u;
+  if (ev.truncated) (void)edr_collector_slot_append_kv(slot, "source_truncated", "1");
+  return 0;
+}
+
+static inline int edr_security_build_defender_slot(
+    const char *xml, uint32_t event_id, uint64_t timestamp_ns, EdrEventSlot *slot) {
+  EdrSecurityDefenderEvent ev;
+  if (!slot || edr_security_parse_defender_event(xml, event_id, &ev) != 0) return -1;
+  memset(slot, 0, sizeof(*slot));
+  slot->timestamp_ns = timestamp_ns;
+  slot->type = EDR_EVENT_DEFENDER_ALERT;
+  slot->priority = 0u;
+  slot->p0_critical = 1u;
+  (void)snprintf((char *)slot->data, sizeof(slot->data),
+                 "ETW1\nprov=defender\neid=%u\nop=0\n", event_id);
+  slot->size = (uint32_t)strlen((const char *)slot->data);
+  (void)edr_collector_slot_append_kv(slot, "source", "eventlog_defender");
+  if (ev.path[0]) {
+    if (edr_collector_slot_append_kv(slot, "path", ev.path) != EDR_SLOT_KV_APPENDED)
+      ev.truncated = 1u;
+  }
+  char eid_buf[16];
+  char script_buf[2048] = "";
+  size_t off = 0u;
+  (void)snprintf(eid_buf, sizeof(eid_buf), "%u", event_id);
+  edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "event_id", eid_buf, &ev.truncated);
+  edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "threat_name", ev.threat_name, &ev.truncated);
+  edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "action_name", ev.action_name, &ev.truncated);
+  edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "old_value", ev.old_value, &ev.truncated);
+  edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "new_value", ev.new_value, &ev.truncated);
+  if (script_buf[0] && edr_collector_slot_append_kv(slot, "script", script_buf) != EDR_SLOT_KV_APPENDED)
+    ev.truncated = 1u;
+  if (ev.truncated) (void)edr_collector_slot_append_kv(slot, "source_truncated", "1");
   return 0;
 }
 

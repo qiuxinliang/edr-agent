@@ -888,6 +888,8 @@ static int32_t edr_parse_event_type_filter(const char *s) {
       {"PROTOCOL_SHELLCODE", EDR_EVENT_PROTOCOL_SHELLCODE},
       {"WEBSHELL_DETECTED", EDR_EVENT_WEBSHELL_DETECTED},
       {"FIREWALL_RULE_CHANGE", EDR_EVENT_FIREWALL_RULE_CHANGE},
+      {"LOG_CLEARED", EDR_EVENT_LOG_CLEARED},
+      {"DEFENDER_ALERT", EDR_EVENT_DEFENDER_ALERT},
   };
   for (size_t i = 0; i < sizeof(tbl) / sizeof(tbl[0]); i++) {
     if (strcmp(s, tbl[i].name) == 0) {

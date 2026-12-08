@@ -13775,6 +13775,153 @@ static void test_opt_e3_alert_owner_window_protection(void) {
 #endif
 }
 
+static void test_phase1_ds2_ds3_ds4_cache_and_history(void) {
+#if defined(EDR_HAVE_SQLITE)
+  char db[512], oh_db[540], oh_wal[548], oh_shm[548];
+  struct timespec now_ts;
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  snprintf(oh_db, sizeof(oh_db), "%s.ordinary-history", db);
+  snprintf(oh_wal, sizeof(oh_wal), "%s-wal", oh_db);
+  snprintf(oh_shm, sizeof(oh_shm), "%s-shm", oh_db);
+  remove(oh_db); remove(oh_wal); remove(oh_shm);
+  assert(timespec_get(&now_ts, TIME_UTC) == TIME_UTC);
+  int64_t base = (int64_t)now_ts.tv_sec * 1000000000LL;
+  s_test_monotonic_ns = UINT64_C(1000000000);
+  test_setenv("EDR_ORDINARY_HISTORY", "1");
+  test_setenv("EDR_EVIDENCE_CONTEXT_WINDOW_S", "120");
+  edr_pt_cache_init();
+  assert(edr_local_evidence_cache_open(db, 64u, 24u) == 0);
+  sqlite3 *conn = edr_local_evidence_cache_test_sqlite_connection();
+  assert(conn != NULL);
+
+  /* 1. Host-scoped DS-2: EDR_EVENT_LOG_CLEARED (73, pid=0) -> p0_candidates,
+   * ordinary_history (host-scoped), evidence_anchor, and coverage_gaps(audit_policy). */
+  EdrBehaviorRecord log_cleared;
+  init_record(&log_cleared, EDR_EVENT_LOG_CLEARED);
+  log_cleared.priority = 0u;
+  log_cleared.pid = 0u;
+  log_cleared.event_time_ns = base + 1000000LL;
+  strcpy(log_cleared.endpoint_id, "ep-ds");
+  strcpy(log_cleared.tenant_id, "t-ds");
+  strcpy(log_cleared.event_id, "ds2-log-cleared-1102");
+  strcpy(log_cleared.username, "CORP\\attacker");
+  strcpy(log_cleared.user_sid, "S-1-5-21-100-200-300-1001");
+  strcpy(log_cleared.script_snippet, "event_id=1102 channel=Security source=eventlog_log_cleared");
+  assert(edr_local_evidence_cache_is_candidate(&log_cleared) == 1);
+  edr_local_evidence_cache_record_behavior(&log_cleared);
+  /* Replaying exact same event_id must not double-count coverage_gaps. */
+  edr_local_evidence_cache_record_behavior(&log_cleared);
+
+  assert(compact_scalar(conn,
+      "SELECT COUNT(*) FROM p0_candidates WHERE type=73 AND local_retention_state='retained'") == 1);
+  assert(compact_scalar(conn, "SELECT committed_seq FROM evidence_anchor WHERE id=1") >= 1);
+  assert(compact_scalar(conn,
+      "SELECT COALESCE(SUM(count),0) FROM coverage_gaps "
+      "WHERE source='audit_policy' AND reason='audit_policy_disabled'") == 1);
+
+  /* 2. Ordinary WMI with priority=1 stays non-candidate; DS-3 WMI 5861 (priority=0)
+   * and DS-4 DEFENDER_ALERT (74) admit to p0_candidates + ordinary_history (host-scoped). */
+  EdrBehaviorRecord wmi_low;
+  init_record(&wmi_low, EDR_EVENT_SCRIPT_WMI);
+  wmi_low.priority = 1u;
+  wmi_low.event_time_ns = base + 1500000LL;
+  strcpy(wmi_low.endpoint_id, "ep-ds");
+  strcpy(wmi_low.tenant_id, "t-ds");
+  strcpy(wmi_low.event_id, "ds3-wmi-low");
+  assert(edr_local_evidence_cache_is_candidate(&wmi_low) == 0);
+
+  EdrBehaviorRecord wmi_5861 = wmi_low;
+  wmi_5861.priority = 0u;
+  wmi_5861.event_time_ns = base + 2000000LL;
+  strcpy(wmi_5861.event_id, "ds3-wmi-5861");
+  strcpy(wmi_5861.script_snippet, "namespace=//./root/subscription ess=F consumer=C source=eventlog_wmi_5861");
+  assert(edr_local_evidence_cache_is_candidate(&wmi_5861) == 1);
+  edr_local_evidence_cache_record_behavior(&wmi_5861);
+
+  EdrBehaviorRecord defender;
+  init_record(&defender, EDR_EVENT_DEFENDER_ALERT);
+  defender.priority = 0u;
+  defender.pid = 0u;
+  defender.event_time_ns = base + 3000000LL;
+  strcpy(defender.endpoint_id, "ep-ds");
+  strcpy(defender.tenant_id, "t-ds");
+  strcpy(defender.event_id, "ds4-defender-1116");
+  strcpy(defender.file_path, "C:\\Users\\alice\\evil.exe");
+  strcpy(defender.script_snippet, "event_id=1116 threat_name=Trojan:Test action_name=Quarantine source=eventlog_defender");
+  assert(edr_local_evidence_cache_is_candidate(&defender) == 1);
+  edr_local_evidence_cache_record_behavior(&defender);
+
+  assert(compact_scalar(conn,
+      "SELECT COUNT(*) FROM p0_candidates WHERE type=43") == 1);
+  assert(compact_scalar(conn,
+      "SELECT COUNT(*) FROM p0_candidates WHERE type=74") == 1);
+
+  static char oh_out[16384];
+  assert(edr_local_evidence_cache_query_ordinary_history_json(
+             "t-ds", "ep-ds", 0u, 0u, 0u,
+             base - 1000000000LL, base + 5000000000LL, 32u,
+             oh_out, sizeof(oh_out)) == 0);
+  assert(strstr(oh_out, "ds2-log-cleared-1102") != NULL);
+  assert(strstr(oh_out, "ds3-wmi-5861") != NULL);
+  assert(strstr(oh_out, "ds4-defender-1116") != NULL);
+  assert(strstr(oh_out, "\"type\":73") != NULL);
+  assert(strstr(oh_out, "\"type\":43") != NULL);
+  assert(strstr(oh_out, "\"type\":74") != NULL);
+
+  /* 3. Exemption from Opt-D routine cap on saturated (pid, gen) windows. */
+  assert(put_generation(85001u, 1000u, "host.exe", "host.exe",
+                        "C:\\Temp\\host.exe", "init.exe",
+                        (uint64_t)base - 1000000000ULL, 85001u) == 0);
+  EdrBehaviorRecord r;
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  r.priority = 1u;
+  r.pid = 85001u;
+  r.ppid = 0u;
+  set_record_generation(&r, 85001u);
+  strcpy(r.endpoint_id, "ep-ds");
+  strcpy(r.tenant_id, "t-ds");
+  strcpy(r.process_name, "host.exe");
+  strcpy(r.exe_path, "C:\\Temp\\host.exe");
+  for (unsigned i = 0u; i < 2u; ++i) {
+    r.event_time_ns = base + 4000000LL + (int64_t)i * 1000000LL;
+    snprintf(r.event_id, sizeof(r.event_id), "ds-optd-routine-%u", i);
+    snprintf(r.file_path, sizeof(r.file_path), "C:\\Temp\\ds-optd-%u.exe", i);
+    edr_local_evidence_cache_record_behavior(&r);
+  }
+  EdrBehaviorRecord ds_wmi_pid = wmi_5861;
+  ds_wmi_pid.pid = 85001u;
+  set_record_generation(&ds_wmi_pid, 85001u);
+  ds_wmi_pid.event_time_ns = base + 6000000LL;
+  strcpy(ds_wmi_pid.event_id, "ds-optd-wmi-exempt");
+  edr_local_evidence_cache_record_behavior(&ds_wmi_pid);
+
+  EdrBehaviorRecord ds_def_pid = defender;
+  ds_def_pid.pid = 85001u;
+  set_record_generation(&ds_def_pid, 85001u);
+  ds_def_pid.event_time_ns = base + 7000000LL;
+  strcpy(ds_def_pid.event_id, "ds-optd-def-exempt");
+  edr_local_evidence_cache_record_behavior(&ds_def_pid);
+
+  EdrBehaviorRecord ds_clr_pid = log_cleared;
+  ds_clr_pid.pid = 85001u;
+  set_record_generation(&ds_clr_pid, 85001u);
+  ds_clr_pid.event_time_ns = base + 8000000LL;
+  strcpy(ds_clr_pid.event_id, "ds-optd-clr-exempt");
+  edr_local_evidence_cache_record_behavior(&ds_clr_pid);
+
+  assert(compact_scalar(conn,
+      "SELECT COUNT(*) FROM p0_candidates WHERE pid=85001 AND context_window_state='active'") == 5);
+
+  edr_local_evidence_cache_close();
+  edr_pt_cache_shutdown();
+  test_unsetenv("EDR_ORDINARY_HISTORY");
+  test_unsetenv("EDR_EVIDENCE_CONTEXT_WINDOW_S");
+  s_test_monotonic_ns = UINT64_C(1000000000);
+  remove(oh_db); remove(oh_wal); remove(oh_shm);
+  cleanup_test_sqlite_path(db);
+#endif
+}
+
 static void sliced_live_owner_hash(sqlite3 *db, char hash[65]) {
   sqlite3_stmt *st = NULL;
   assert(sqlite3_prepare_v2(db,
@@ -17879,6 +18026,7 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("context", test_opt_b2_post_context_file_dedup());
   RUN_CACHE_CASE("retention", test_opt_b3_post_context_per_window_cap());
   RUN_CACHE_CASE("context", test_opt_e3_alert_owner_window_protection());
+  RUN_CACHE_CASE("context", test_phase1_ds2_ds3_ds4_cache_and_history());
   RUN_CACHE_CASE("context", test_candidate_live_size_query_failure_is_storage());
   RUN_CACHE_CASE("retention", test_pressure_continuation_postwrite_refusal(0));
   RUN_CACHE_CASE("retention", test_pressure_continuation_postwrite_refusal(1));
