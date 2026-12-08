@@ -12,6 +12,12 @@ typedef struct {
   int format;
   int use_fact_octet_length; /* UTF-8 stores on SQLite with native octet_length. */
   int sqlite_error_code; /* Original SQLite failure; rollback does not overwrite it. */
+  int cache_stmts;
+  sqlite3_stmt *cached_lookup;
+  sqlite3_stmt *cached_candidate_find, *cached_candidate_insert;
+  sqlite3_stmt *cached_fact_find, *cached_fact_number;
+  sqlite3_stmt *cached_ref_insert, *cached_old_delete;
+  sqlite3_stmt *cached_legacy_insert;
   char error[192];
 } EdrContextStore;
 
@@ -31,6 +37,8 @@ typedef struct {
 /* Read-only guard, called before normal startup can change schema or pragmas. */
 int edr_context_store_check_format(EdrContextStore *store, sqlite3 *db);
 int edr_context_store_open(EdrContextStore *store, sqlite3 *db);
+void edr_context_store_enable_stmt_cache(EdrContextStore *store);
+void edr_context_store_close(EdrContextStore *store);
 int edr_context_store_begin_upgrade(EdrContextStore *store);
 /* Installed by the cache owner after its additive retention metadata exists.
  * Durable SQL guards keep older maintenance from independently breaking groups. */
@@ -56,6 +64,8 @@ int edr_context_store_ensure_schema_object(EdrContextStore *store, const char *k
 int edr_context_store_migrate_batch(EdrContextStore *store, unsigned limit,
                                     unsigned *moved, int *complete);
 sqlite3_stmt *edr_context_store_prepare_lookup(EdrContextStore *store);
+sqlite3_stmt *edr_context_store_acquire_lookup(EdrContextStore *store);
+void edr_context_store_release_lookup(EdrContextStore *store, sqlite3_stmt *stmt);
 int edr_context_store_bind_lookup(EdrContextStore *store, sqlite3_stmt *stmt,
                                   const char *artifact_id);
 /* Normal writes keep an existing legacy identity in place. Only the explicit

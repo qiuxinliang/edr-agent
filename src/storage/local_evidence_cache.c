@@ -555,7 +555,87 @@ static void evidence_cache_unlock(void) {
 #if defined(EDR_HAVE_SQLITE)
 static sqlite3 *s_db;
 static EdrContextStore s_context_store;
+static struct {
+  sqlite3_stmt *live_size;
+  sqlite3_stmt *candidate_exists;
+  sqlite3_stmt *upsert_candidate;
+  sqlite3_stmt *proc_identity;
+  sqlite3_stmt *upsert_process;
+  sqlite3_stmt *upsert_file;
+  sqlite3_stmt *upsert_network;
+  sqlite3_stmt *upsert_registry;
+  sqlite3_stmt *prior_bundle;
+  sqlite3_stmt *insert_artifact;
+  sqlite3_stmt *context_fact_lookup;
+  sqlite3_stmt *context_fact_insert;
+  sqlite3_stmt *cmd_ref_lookup;
+  sqlite3_stmt *cmd_fact_read;
+  sqlite3_stmt *cmd_fact_conflict;
+  sqlite3_stmt *cmd_fact_insert;
+  sqlite3_stmt *alert_floor_update;
+  sqlite3_stmt *window_state_read;
+  sqlite3_stmt *window_floor_update;
+  sqlite3_stmt *window_meta_update;
+  sqlite3_stmt *clock_read;
+  sqlite3_stmt *clock_update;
+  sqlite3_stmt *context_owner_check[8];
+} s_cached_stmts;
+
+static sqlite3_stmt *cache_stmt_get(sqlite3_stmt **slot, const char *sql) {
+  if (!*slot && sqlite3_prepare_v2(s_db, sql, -1, slot, NULL) != SQLITE_OK) {
+    return NULL;
+  }
+  return *slot;
+}
+
+static void cache_stmt_release(sqlite3_stmt *st) {
+  if (st) {
+    (void)sqlite3_reset(st);
+    (void)sqlite3_clear_bindings(st);
+  }
+}
+
+static void cache_stmts_finalize_all(void) {
+  sqlite3_stmt **slots[] = {
+      &s_cached_stmts.live_size,
+      &s_cached_stmts.candidate_exists,
+      &s_cached_stmts.upsert_candidate,
+      &s_cached_stmts.proc_identity,
+      &s_cached_stmts.upsert_process,
+      &s_cached_stmts.upsert_file,
+      &s_cached_stmts.upsert_network,
+      &s_cached_stmts.upsert_registry,
+      &s_cached_stmts.prior_bundle,
+      &s_cached_stmts.insert_artifact,
+      &s_cached_stmts.context_fact_lookup,
+      &s_cached_stmts.context_fact_insert,
+      &s_cached_stmts.cmd_ref_lookup,
+      &s_cached_stmts.cmd_fact_read,
+      &s_cached_stmts.cmd_fact_conflict,
+      &s_cached_stmts.cmd_fact_insert,
+      &s_cached_stmts.alert_floor_update,
+      &s_cached_stmts.window_state_read,
+      &s_cached_stmts.window_floor_update,
+      &s_cached_stmts.window_meta_update,
+      &s_cached_stmts.clock_read,
+      &s_cached_stmts.clock_update,
+  };
+  for (size_t i = 0u; i < sizeof(slots) / sizeof(slots[0]); ++i) {
+    if (*slots[i]) {
+      sqlite3_finalize(*slots[i]);
+      *slots[i] = NULL;
+    }
+  }
+  for (size_t i = 0u; i < sizeof(s_cached_stmts.context_owner_check) /
+                          sizeof(s_cached_stmts.context_owner_check[0]); ++i) {
+    if (s_cached_stmts.context_owner_check[i]) {
+      sqlite3_finalize(s_cached_stmts.context_owner_check[i]);
+      s_cached_stmts.context_owner_check[i] = NULL;
+    }
+  }
+}
 #ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
+static int s_test_last_close_sqlite_rc = SQLITE_OK;
 static unsigned s_test_commit_failures;
 static unsigned s_test_live_size_query_failures;
 static unsigned s_test_capacity_rollback_failures;
@@ -2942,24 +3022,26 @@ static int sqlite_retention_clock_stage(void) {
     return retention_clock_error(4u, "retention active clock overflow; parent evidence preserved");
   uint64_t tick = s_retention_clock.base_ms + elapsed;
   int cause = 5;
-  if (sqlite3_prepare_v2(s_db, "SELECT value FROM metrics WHERE " RETENTION_ACTIVE_CLOCK_ROW ";",
-      -1, &st, NULL) != SQLITE_OK) goto failed;
+  st = cache_stmt_get(&s_cached_stmts.clock_read,
+                      "SELECT value FROM metrics WHERE " RETENTION_ACTIVE_CLOCK_ROW ";");
+  if (!st) goto failed;
   int step = sqlite3_step(st);
   if (step == SQLITE_DONE) { cause = 1; goto failed; }
   if (step != SQLITE_ROW) goto failed;
   if (sqlite3_column_type(st, 0) != SQLITE_INTEGER || sqlite3_column_int64(st, 0) < 0 ||
       (uint64_t)sqlite3_column_int64(st, 0) != s_retention_clock.base_ms) { cause = 2; goto failed; }
-  sqlite3_finalize(st); st = NULL;
-  if (sqlite3_prepare_v2(s_db, "UPDATE metrics SET value=?1 WHERE " RETENTION_ACTIVE_CLOCK_ROW ";",
-      -1, &st, NULL) != SQLITE_OK || sqlite3_bind_int64(st, 1, (sqlite3_int64)tick) != SQLITE_OK ||
+  cache_stmt_release(st); st = NULL;
+  st = cache_stmt_get(&s_cached_stmts.clock_update,
+                      "UPDATE metrics SET value=?1 WHERE " RETENTION_ACTIVE_CLOCK_ROW ";");
+  if (!st || sqlite3_bind_int64(st, 1, (sqlite3_int64)tick) != SQLITE_OK ||
       sqlite3_step(st) != SQLITE_DONE || sqlite3_changes(s_db) != 1) goto failed;
-  sqlite3_finalize(st);
+  cache_stmt_release(st);
   s_retention_clock.pending_ms = tick;
   s_retention_clock.pending_mono_ms = now;
   s_retention_clock.pending = 1;
   return 0;
 failed:
-  sqlite3_finalize(st);
+  cache_stmt_release(st);
   return retention_clock_error((unsigned)cause, "retention active clock missing, invalid or unavailable; parent evidence preserved");
 }
 
@@ -4056,12 +4138,11 @@ static int upsert_process_sqlite(const EdrBehaviorRecord *r) {
     parent_creation[0] = '\0';
   }
   {
-    sqlite3_stmt *identity_st = NULL;
     const char *identity_sql =
         "SELECT identity_quality,cmdline,cmdline_truncated_fields,ppid,parent_pid_state,last_seen_ns FROM process_cache WHERE endpoint_id=? AND pid=? "
         "AND process_start_key=? AND process_creation_filetime_100ns=? AND tenant_id=? LIMIT 1;";
-    if (sqlite3_prepare_v2(s_db, identity_sql, -1, &identity_st, NULL) !=
-        SQLITE_OK) {
+    sqlite3_stmt *identity_st = cache_stmt_get(&s_cached_stmts.proc_identity, identity_sql);
+    if (!identity_st) {
       set_error("prepare process_cache identity quality failed");
       return -1;
     }
@@ -4073,7 +4154,7 @@ static int upsert_process_sqlite(const EdrBehaviorRecord *r) {
     int read_rc = sqlite3_step(identity_st);
     if (read_rc == SQLITE_ROW) {
       if ((!strcmp(r->syscall_sensor, "ebpf") || !strcmp(r->syscall_sensor, "auditd")) && (r->event_time_ns <= 0 || r->event_time_ns < sqlite3_column_int64(identity_st, 5))) {
-        sqlite3_finalize(identity_st);
+        cache_stmt_release(identity_st);
         return 0;
       }
       uint32_t previous_ppid = (uint32_t)sqlite3_column_int64(identity_st, 3);
@@ -4091,10 +4172,10 @@ static int upsert_process_sqlite(const EdrBehaviorRecord *r) {
           (const char *)sqlite3_column_text(identity_st, 2), r->cmdline, command_fields);
     } else if (read_rc != SQLITE_DONE) {
       set_error("read process_cache field quality failed");
-      sqlite3_finalize(identity_st);
+      cache_stmt_release(identity_st);
       return -1;
     }
-    sqlite3_finalize(identity_st);
+    cache_stmt_release(identity_st);
   }
   const char *sql =
       "INSERT INTO process_cache(endpoint_id,tenant_id,pid,ppid,name,path,cmdline,parent_name,parent_path,"
@@ -4171,8 +4252,8 @@ static int upsert_process_sqlite(const EdrBehaviorRecord *r) {
       "(process_cache.process_start_key=excluded.process_start_key AND "
       "process_cache.process_creation_filetime_100ns=excluded.process_creation_filetime_100ns) OR "
       "excluded.last_seen_ns>process_cache.last_seen_ns;";
-  sqlite3_stmt *st = NULL;
-  if (sqlite3_prepare_v2(s_db, sql, -1, &st, NULL) != SQLITE_OK) {
+  sqlite3_stmt *st = cache_stmt_get(&s_cached_stmts.upsert_process, sql);
+  if (!st) {
     set_error("prepare process_cache failed");
     return -1;
   }
@@ -4218,7 +4299,7 @@ static int upsert_process_sqlite(const EdrBehaviorRecord *r) {
   if (rc != SQLITE_DONE) {
     set_error("upsert process_cache failed");
   }
-  sqlite3_finalize(st);
+  cache_stmt_release(st);
   return rc == SQLITE_DONE ? 0 : -1;
 }
 
@@ -4230,8 +4311,8 @@ static int upsert_file_sqlite(const EdrBehaviorRecord *r) {
       "INSERT INTO file_evidence(endpoint_id,path,sha256,pid,last_seen_ns) VALUES(?,?,?,?,?) "
       "ON CONFLICT(endpoint_id,path) DO UPDATE SET sha256=excluded.sha256,pid=excluded.pid,"
       "last_seen_ns=excluded.last_seen_ns;";
-  sqlite3_stmt *st = NULL;
-  if (sqlite3_prepare_v2(s_db, sql, -1, &st, NULL) != SQLITE_OK) {
+  sqlite3_stmt *st = cache_stmt_get(&s_cached_stmts.upsert_file, sql);
+  if (!st) {
     set_error("prepare file_evidence failed");
     return -1;
   }
@@ -4244,7 +4325,7 @@ static int upsert_file_sqlite(const EdrBehaviorRecord *r) {
   if (rc != SQLITE_DONE) {
     set_error("upsert file_evidence failed");
   }
-  sqlite3_finalize(st);
+  cache_stmt_release(st);
   return rc == SQLITE_DONE ? 0 : -1;
 }
 
@@ -4257,8 +4338,8 @@ static int upsert_network_sqlite(const EdrBehaviorRecord *r) {
       "VALUES(?,?,?,?,?,?) "
       "ON CONFLICT(endpoint_id,remote_ip,remote_url,dst_port,pid) DO UPDATE SET "
       "last_seen_ns=excluded.last_seen_ns;";
-  sqlite3_stmt *st = NULL;
-  if (sqlite3_prepare_v2(s_db, sql, -1, &st, NULL) != SQLITE_OK) {
+  sqlite3_stmt *st = cache_stmt_get(&s_cached_stmts.upsert_network, sql);
+  if (!st) {
     set_error("prepare network_ioc failed");
     return -1;
   }
@@ -4272,7 +4353,7 @@ static int upsert_network_sqlite(const EdrBehaviorRecord *r) {
   if (rc != SQLITE_DONE) {
     set_error("upsert network_ioc failed");
   }
-  sqlite3_finalize(st);
+  cache_stmt_release(st);
   return rc == SQLITE_DONE ? 0 : -1;
 }
 
@@ -4284,8 +4365,8 @@ static int upsert_registry_sqlite(const EdrBehaviorRecord *r) {
       "INSERT INTO registry_evidence(endpoint_id,key_path,value_name,op,pid,last_seen_ns) "
       "VALUES(?,?,?,?,?,?) "
       "ON CONFLICT(endpoint_id,key_path,value_name,op,pid) DO UPDATE SET last_seen_ns=excluded.last_seen_ns;";
-  sqlite3_stmt *st = NULL;
-  if (sqlite3_prepare_v2(s_db, sql, -1, &st, NULL) != SQLITE_OK) {
+  sqlite3_stmt *st = cache_stmt_get(&s_cached_stmts.upsert_registry, sql);
+  if (!st) {
     set_error("prepare registry_evidence failed");
     return -1;
   }
@@ -4299,7 +4380,7 @@ static int upsert_registry_sqlite(const EdrBehaviorRecord *r) {
   if (rc != SQLITE_DONE) {
     set_error("upsert registry_evidence failed");
   }
-  sqlite3_finalize(st);
+  cache_stmt_release(st);
   return rc == SQLITE_DONE ? 0 : -1;
 }
 
@@ -4710,22 +4791,24 @@ static int read_owner_manifest(sqlite3_stmt *st, int column, const char **raw,
 /* Read aliases and the previously frozen window in one statement in the
  * candidate's transaction. Extract the array before cJSON can round its
  * integer tokens. Older partial bundles still overlay each field they have. */
-static int prior_context_bundle(const char *candidate, const char *endpoint, cJSON **previous, int *complete) {
+static int prior_context_bundle(const char *candidate, const char *endpoint,
+                                cJSON **previous, int *complete, char **prior_raw) {
   sqlite3_stmt *st = NULL, *decoded_fields = NULL;
   char *scratch = NULL;
   *previous = NULL;
   *complete = 0;
+  if (prior_raw) *prior_raw = NULL;
   if (!s_db) return 1;
   int ok = 0;
   EdrEvidenceFailureReason failure = EDR_EVIDENCE_FAILURE_STORAGE;
-  if (sqlite3_prepare_v2(s_db,
-                         "SELECT manifest_json, CASE WHEN typeof(manifest_json)='text' "
-                         "THEN json_extract(manifest_json,'$.context') END, "
-                         "CASE WHEN typeof(manifest_json)='text' THEN "
-                         "json_extract(manifest_json,'$.post_until_ns','$.post_until_ns') END FROM artifacts "
-                         "WHERE candidate_id=?1 AND artifact_type='p0_context_bundle' LIMIT 1;",
-                         -1, &st, NULL) != SQLITE_OK ||
-      sqlite3_bind_text(st, 1, candidate, -1, SQLITE_STATIC) != SQLITE_OK)
+  st = cache_stmt_get(&s_cached_stmts.prior_bundle,
+                      "SELECT manifest_json, CASE WHEN typeof(manifest_json)='text' "
+                      "THEN json_extract(manifest_json,'$.context') END, "
+                      "CASE WHEN typeof(manifest_json)='text' THEN "
+                      "json_extract(manifest_json,'$.post_until_ns','$.post_until_ns') END, "
+                      "artifact_id, upload_status FROM artifacts "
+                      "WHERE candidate_id=?1 AND artifact_type='p0_context_bundle' LIMIT 1;");
+  if (!st || sqlite3_bind_text(st, 1, candidate, -1, SQLITE_STATIC) != SQLITE_OK)
     goto done;
   int step = sqlite3_step(st);
   if (step == SQLITE_DONE) {
@@ -4743,6 +4826,27 @@ static int prior_context_bundle(const char *candidate, const char *endpoint, cJS
   if (!(*previous = scratch ? edr_egress_parse_purpose_object(raw, (size_t)bytes) : cJSON_Parse(raw))) {
     failure = EDR_EVIDENCE_FAILURE_INVALID;
     goto done;
+  }
+  if (prior_raw && !scratch && raw && bytes > 0 &&
+      memchr(raw, '\0', (size_t)bytes) == NULL &&
+      sqlite3_column_type(st, 3) == SQLITE_TEXT &&
+      sqlite3_column_type(st, 4) == SQLITE_TEXT) {
+    const char *art_id = (const char *)sqlite3_column_text(st, 3);
+    const char *up_status = (const char *)sqlite3_column_text(st, 4);
+    size_t cand_len = strlen(candidate);
+    static const char suffix[] = ":p0_context_bundle:candidate";
+    if (art_id && up_status &&
+        strlen(art_id) == cand_len + sizeof(suffix) - 1u &&
+        memcmp(art_id, candidate, cand_len) == 0 &&
+        memcmp(art_id + cand_len, suffix, sizeof(suffix) - 1u) == 0 &&
+        strcmp(up_status, "local_manifest") == 0) {
+      char *copy = (char *)malloc((size_t)bytes + 1u);
+      if (copy) {
+        memcpy(copy, raw, (size_t)bytes);
+        copy[bytes] = '\0';
+        *prior_raw = copy;
+      }
+    }
   }
   if (scratch) {
     const char *fields = "SELECT json_extract(?1,'$.context'),"
@@ -4802,10 +4906,13 @@ static int prior_context_bundle(const char *candidate, const char *endpoint, cJS
   }
   ok = 1;
 done:
-  if (!ok) s_persistence_failure = sqlite3_errcode(s_db) == SQLITE_NOMEM ? EDR_EVIDENCE_FAILURE_RESOURCE : failure;
+  if (!ok) {
+    s_persistence_failure = sqlite3_errcode(s_db) == SQLITE_NOMEM ? EDR_EVIDENCE_FAILURE_RESOURCE : failure;
+    if (prior_raw) { free(*prior_raw); *prior_raw = NULL; }
+  }
   sqlite3_finalize(decoded_fields);
   sqlite3_free(scratch);
-  sqlite3_finalize(st);
+  cache_stmt_release(st);
   return ok;
 }
 
@@ -4813,7 +4920,7 @@ done:
 
 static int build_context_manifest_json(const EdrBehaviorRecord *r, const char *candidate_id,
                                        uint32_t pre_count, int64_t post_until_ns,
-                                       char **out) {
+                                       char **out, int *unchanged) {
   cJSON *root = NULL;
   cJSON *context = NULL;
   EvidenceProcessGeneration generation;
@@ -4822,6 +4929,7 @@ static int build_context_manifest_json(const EdrBehaviorRecord *r, const char *c
   const char *generation_source;
   int ok;
   int rc = -1;
+  if (unchanged) *unchanged = 0;
   if (!r || !out) {
     manifest_rejected("context manifest missing source record");
     return -1;
@@ -4839,7 +4947,8 @@ static int build_context_manifest_json(const EdrBehaviorRecord *r, const char *c
   int frozen_complete = 0;
 #if defined(EDR_HAVE_SQLITE)
   cJSON *previous = NULL;
-  if (!prior_context_bundle(candidate_id, r->endpoint_id, &previous, &frozen_complete)) {
+  char *prior_raw = NULL;
+  if (!prior_context_bundle(candidate_id, r->endpoint_id, &previous, &frozen_complete, &prior_raw)) {
     cJSON_Delete(previous); cJSON_Delete(root);
     manifest_rejected("previous context manifest unreadable");
     return -1;
@@ -4968,7 +5077,15 @@ static int build_context_manifest_json(const EdrBehaviorRecord *r, const char *c
     manifest_rejected("context manifest allocation or UTF-8 validation failed");
   } else {
     rc = manifest_finish(root, out);
+#if defined(EDR_HAVE_SQLITE)
+    if (rc == 0 && unchanged && prior_raw && *out && strcmp(*out, prior_raw) == 0) {
+      *unchanged = 1;
+    }
+#endif
   }
+#if defined(EDR_HAVE_SQLITE)
+  free(prior_raw);
+#endif
   cJSON_Delete(root);
   return rc;
 }
@@ -5163,20 +5280,19 @@ static int insert_artifact_sqlite(const EdrBehaviorRecord *r, const char *candid
   }
   s_persistence_failure = EDR_EVIDENCE_FAILURE_STORAGE;
   if (!sqlite_physical_write_allow(manifest_json ? strlen(manifest_json) : 0u)) return -1;
+  char artifact_id[384];
+  if (artifact_id_for(r, candidate_id, artifact_type, artifact_id,
+                      sizeof(artifact_id)) != 0) {
+    return -1;
+  }
   const char *sql =
       "INSERT INTO artifacts(artifact_id,endpoint_id,tenant_id,candidate_id,artifact_type,path,"
       "sha256,manifest_json,created_ns,upload_status,minio_key) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
       "ON CONFLICT(artifact_id) DO UPDATE SET upload_status=excluded.upload_status,"
       "manifest_json=excluded.manifest_json,created_ns=excluded.created_ns;";
-  sqlite3_stmt *st = NULL;
-  if (sqlite3_prepare_v2(s_db, sql, -1, &st, NULL) != SQLITE_OK) {
+  sqlite3_stmt *st = cache_stmt_get(&s_cached_stmts.insert_artifact, sql);
+  if (!st) {
     set_error("prepare artifacts failed");
-    return -1;
-  }
-  char artifact_id[384];
-  if (artifact_id_for(r, candidate_id, artifact_type, artifact_id,
-                      sizeof(artifact_id)) != 0) {
-    sqlite3_finalize(st);
     return -1;
   }
   bind_text(st, 1, artifact_id);
@@ -5194,7 +5310,7 @@ static int insert_artifact_sqlite(const EdrBehaviorRecord *r, const char *candid
   if (rc != SQLITE_DONE) {
     set_error("insert artifacts failed");
   }
-  sqlite3_finalize(st);
+  cache_stmt_release(st);
   return rc == SQLITE_DONE ? 0 : -1;
 }
 
@@ -5247,7 +5363,8 @@ static int sqlite_prepare_context_fact(const EdrBehaviorRecord *r,
   }
   prepared->fact_insert = 0u;
   s_persistence_failure = EDR_EVIDENCE_FAILURE_STORAGE;
-  if (sqlite3_prepare_v2(s_db, sql, -1, &st, NULL) != SQLITE_OK) {
+  st = cache_stmt_get(&s_cached_stmts.context_fact_lookup, sql);
+  if (!st) {
     set_error("prepare context fact replay lookup failed");
     return -1;
   }
@@ -5258,17 +5375,17 @@ static int sqlite_prepare_context_fact(const EdrBehaviorRecord *r,
     if (!existing || strcmp(existing, prepared->manifest_template) != 0) {
       s_persistence_failure = EDR_EVIDENCE_FAILURE_INVALID;
       set_error("context fact hash collision");
-      sqlite3_finalize(st);
+      cache_stmt_release(st);
       return -1;
     }
   } else if (step == SQLITE_DONE) {
     prepared->fact_insert = 1u;
   } else {
     set_error("read context fact replay manifest failed");
-    sqlite3_finalize(st);
+    cache_stmt_release(st);
     return -1;
   }
-  sqlite3_finalize(st);
+  cache_stmt_release(st);
   return 0;
 }
 
@@ -5289,7 +5406,7 @@ static int sqlite_prepare_context_artifacts(const EdrBehaviorRecord *r,
     set_error("allocate post-context replay plan failed");
     goto fail;
   }
-  st = edr_context_store_prepare_lookup(&s_context_store);
+  st = edr_context_store_acquire_lookup(&s_context_store);
   if (!st) {
     set_error("prepare context reference replay lookup failed");
     goto fail;
@@ -5336,10 +5453,10 @@ static int sqlite_prepare_context_artifacts(const EdrBehaviorRecord *r,
     ref->candidate_index = i;
     prepared->ref_count++;
   }
-  sqlite3_finalize(st);
+  edr_context_store_release_lookup(&s_context_store, st);
   return 0;
 fail:
-  sqlite3_finalize(st);
+  edr_context_store_release_lookup(&s_context_store, st);
   sqlite_free_prepared_context_artifacts(prepared);
   return -1;
 }
@@ -5365,6 +5482,7 @@ static int sqlite_record_context_artifacts(const EdrBehaviorRecord *r,
    * An old retained candidate is still a valid owner; this does not promote
    * its retention policy. Reject the complete fanout if any owner is missing. */
   sqlite3_stmt *owner = NULL;
+  int owner_cached = 0;
   char owner_sql[256u + EDR_EVIDENCE_CONTEXT_WINDOWS * 7u];
   size_t owner_sql_used = 0u;
   /* Each changed edge must name a distinct retained owner. Validate the
@@ -5388,7 +5506,6 @@ static int sqlite_record_context_artifacts(const EdrBehaviorRecord *r,
         !candidate_ids[ref->candidate_index][0]) {
       s_persistence_failure = EDR_EVIDENCE_FAILURE_INVALID;
       set_error("context retained-owner identity unavailable; fanout rejected");
-      sqlite3_finalize(owner);
       sqlite_rollback_silent();
       return -1;
     }
@@ -5400,11 +5517,19 @@ static int sqlite_record_context_artifacts(const EdrBehaviorRecord *r,
   }
   if (owner_sql_used + 3u > sizeof(owner_sql)) goto owner_prepare_failed;
   memcpy(owner_sql + owner_sql_used, ");", 3u);
-  if (prepared->ref_count &&
-      (sqlite3_prepare_v2(s_db, owner_sql, -1, &owner, NULL) != SQLITE_OK ||
-       sqlite3_bind_text(owner, 1, r->endpoint_id, -1, SQLITE_TRANSIENT) != SQLITE_OK ||
-       sqlite3_bind_text(owner, 2, r->tenant_id, -1, SQLITE_TRANSIENT) != SQLITE_OK))
-    goto owner_prepare_failed;
+  if (prepared->ref_count) {
+    if (prepared->ref_count <= sizeof(s_cached_stmts.context_owner_check) /
+                                  sizeof(s_cached_stmts.context_owner_check[0])) {
+      owner = cache_stmt_get(&s_cached_stmts.context_owner_check[prepared->ref_count - 1u], owner_sql);
+      owner_cached = 1;
+    } else if (sqlite3_prepare_v2(s_db, owner_sql, -1, &owner, NULL) != SQLITE_OK) {
+      owner = NULL;
+    }
+    if (!owner ||
+        sqlite3_bind_text(owner, 1, r->endpoint_id, -1, SQLITE_TRANSIENT) != SQLITE_OK ||
+        sqlite3_bind_text(owner, 2, r->tenant_id, -1, SQLITE_TRANSIENT) != SQLITE_OK)
+      goto owner_prepare_failed;
+  }
   for (uint32_t i = 0u; i < prepared->ref_count; ++i)
     if (sqlite3_bind_text(owner, (int)i + 3, candidate_ids[prepared->refs[i].candidate_index],
         -1, SQLITE_TRANSIENT) != SQLITE_OK) goto owner_prepare_failed;
@@ -5412,27 +5537,28 @@ static int sqlite_record_context_artifacts(const EdrBehaviorRecord *r,
     int rc = sqlite3_step(owner);
     if (rc != SQLITE_ROW) {
       set_error("read context retained-owner validation failed");
-      sqlite3_finalize(owner);
+      if (owner_cached) cache_stmt_release(owner); else sqlite3_finalize(owner);
       sqlite_rollback_silent();
       return -1;
     }
     if (sqlite3_column_int64(owner, 0) != (sqlite3_int64)prepared->ref_count) {
       s_persistence_failure = EDR_EVIDENCE_FAILURE_INVALID;
       set_error("context candidate missing, retired, duplicated or scope changed; fanout rejected");
-      sqlite3_finalize(owner);
+      if (owner_cached) cache_stmt_release(owner); else sqlite3_finalize(owner);
       sqlite_rollback_silent();
       return -1;
     }
     if (sqlite3_step(owner) != SQLITE_DONE) goto owner_prepare_failed;
   }
-  sqlite3_finalize(owner);
+  if (owner_cached) cache_stmt_release(owner); else sqlite3_finalize(owner);
+  owner = NULL;
   written_ns = (sqlite3_int64)now_unix_ns();
   if (prepared->fact_insert) {
     static const char fact_sql[] =
         "INSERT INTO context_facts(fact_id,endpoint_id,tenant_id,manifest_template_json,"
         "created_ns,updated_ns) VALUES(?,?,?,?,?,?);";
-    sqlite3_stmt *st = NULL;
-    if (sqlite3_prepare_v2(s_db, fact_sql, -1, &st, NULL) != SQLITE_OK) {
+    sqlite3_stmt *st = cache_stmt_get(&s_cached_stmts.context_fact_insert, fact_sql);
+    if (!st) {
       set_error("prepare context fact upsert failed");
       sqlite_rollback_silent();
       return -1;
@@ -5445,11 +5571,11 @@ static int sqlite_record_context_artifacts(const EdrBehaviorRecord *r,
     sqlite3_bind_int64(st, 6, written_ns);
     if (sqlite3_step(st) != SQLITE_DONE) {
       set_error("upsert context fact failed");
-      sqlite3_finalize(st);
+      cache_stmt_release(st);
       sqlite_rollback_silent();
       return -1;
     }
-    sqlite3_finalize(st);
+    cache_stmt_release(st);
   }
   EdrContextWriter writer;
   if (edr_context_writer_open(&s_context_store, &writer, 0) != 0) {
@@ -5476,7 +5602,7 @@ static int sqlite_record_context_artifacts(const EdrBehaviorRecord *r,
   return 0;
 owner_prepare_failed:
   set_error("prepare context retained-owner validation failed");
-  sqlite3_finalize(owner);
+  if (owner_cached) cache_stmt_release(owner); else sqlite3_finalize(owner);
   sqlite_rollback_silent();
   return -1;
 }
@@ -5761,8 +5887,9 @@ static int sqlite_candidate_exists(const char *candidate_id) {
   if (!s_db || !candidate_id || !candidate_id[0]) {
     return 0;
   }
-  if (sqlite3_prepare_v2(s_db, "SELECT 1 FROM p0_candidates WHERE candidate_id=? LIMIT 1;",
-                         -1, &st, NULL) != SQLITE_OK) {
+  st = cache_stmt_get(&s_cached_stmts.candidate_exists,
+                      "SELECT 1 FROM p0_candidates WHERE candidate_id=? LIMIT 1;");
+  if (!st) {
     set_error("prepare p0_candidates lookup failed");
     return -1;
   }
@@ -5772,7 +5899,7 @@ static int sqlite_candidate_exists(const char *candidate_id) {
     else if (rc == SQLITE_DONE) exists = 0;
   }
   if (exists < 0) set_error("p0_candidates lookup failed; existing owner state unknown");
-  sqlite3_finalize(st);
+  cache_stmt_release(st);
   return exists;
 }
 
@@ -5795,7 +5922,7 @@ static int sqlite_record_alert_parent_context(const EdrBehaviorRecord *r,
   cJSON *root = manifest_create_object(), *child = NULL, *parent = NULL;
   char *json = NULL, *candidate_json = NULL;
   char fact_id[65], artifact_id[256];
-  sqlite3_stmt *st = NULL;
+  sqlite3_stmt *lookup_st = NULL, *fact_st = NULL;
   int result = -1, reference_exists = 0;
   *facts_written = *refs_written = 0u;
   if (!root) goto done;
@@ -5837,14 +5964,14 @@ static int sqlite_record_alert_parent_context(const EdrBehaviorRecord *r,
       context_fact_id_for(r, json, fact_id) != 0) goto done;
   int n = snprintf(artifact_id, sizeof(artifact_id), "%s:alert_parent_context", candidate_id);
   if (n <= 0 || (size_t)n >= sizeof(artifact_id)) goto done;
-  st = edr_context_store_prepare_lookup(&s_context_store);
-  if (!st || edr_context_store_bind_lookup(&s_context_store, st, artifact_id) != 0) goto done;
-  int step = sqlite3_step(st);
+  lookup_st = edr_context_store_acquire_lookup(&s_context_store);
+  if (!lookup_st || edr_context_store_bind_lookup(&s_context_store, lookup_st, artifact_id) != 0) goto done;
+  int step = sqlite3_step(lookup_st);
   if (step == SQLITE_ROW) {
-    const char *owner = (const char *)sqlite3_column_text(st, 0);
-    const char *prior = (const char *)sqlite3_column_text(st, 1);
+    const char *owner = (const char *)sqlite3_column_text(lookup_st, 0);
+    const char *prior = (const char *)sqlite3_column_text(lookup_st, 1);
     int same = owner && prior && !strcmp(owner, candidate_id) && !strcmp(prior, fact_id);
-    if (!same || sqlite3_step(st) != SQLITE_DONE) {
+    if (!same || sqlite3_step(lookup_st) != SQLITE_DONE) {
       s_persistence_failure = EDR_EVIDENCE_FAILURE_INVALID;
       set_error("alert parent context differs from its frozen source snapshot");
       goto done;
@@ -5852,30 +5979,31 @@ static int sqlite_record_alert_parent_context(const EdrBehaviorRecord *r,
     reference_exists = 1;
   }
   else if (step != SQLITE_DONE) goto done;
-  sqlite3_finalize(st); st = NULL;
-  if (sqlite3_prepare_v2(s_db,
-      "SELECT manifest_template_json FROM context_facts WHERE fact_id=?;", -1, &st, NULL) != SQLITE_OK) goto done;
-  bind_text(st, 1, fact_id);
-  step = sqlite3_step(st);
+  edr_context_store_release_lookup(&s_context_store, lookup_st); lookup_st = NULL;
+  fact_st = cache_stmt_get(&s_cached_stmts.context_fact_lookup,
+                           "SELECT manifest_template_json FROM context_facts WHERE fact_id=?;");
+  if (!fact_st) goto done;
+  bind_text(fact_st, 1, fact_id);
+  step = sqlite3_step(fact_st);
   if (step == SQLITE_ROW) {
-    const char *prior = (const char *)sqlite3_column_text(st, 0);
+    const char *prior = (const char *)sqlite3_column_text(fact_st, 0);
     if (!prior || strcmp(prior, json)) {
       s_persistence_failure = EDR_EVIDENCE_FAILURE_INVALID;
       set_error("alert parent context fact hash collision"); goto done;
     }
   } else if (step == SQLITE_DONE && !reference_exists) *facts_written = 1u;
   else goto done;
-  sqlite3_finalize(st); st = NULL;
+  cache_stmt_release(fact_st); fact_st = NULL;
   if (reference_exists) { result = 0; goto done; }
   sqlite3_int64 written = (sqlite3_int64)now_unix_ns();
   if (*facts_written) {
-    if (sqlite3_prepare_v2(s_db,
-        "INSERT INTO context_facts(fact_id,endpoint_id,tenant_id,manifest_template_json,created_ns,updated_ns) VALUES(?,?,?,?,?,?);",
-        -1, &st, NULL) != SQLITE_OK) goto done;
-    bind_text(st, 1, fact_id); bind_text(st, 2, r->endpoint_id); bind_text(st, 3, r->tenant_id); bind_text(st, 4, json);
-    sqlite3_bind_int64(st, 5, written); sqlite3_bind_int64(st, 6, written);
-    if (sqlite3_step(st) != SQLITE_DONE) goto done;
-    sqlite3_finalize(st); st = NULL;
+    fact_st = cache_stmt_get(&s_cached_stmts.context_fact_insert,
+        "INSERT INTO context_facts(fact_id,endpoint_id,tenant_id,manifest_template_json,created_ns,updated_ns) VALUES(?,?,?,?,?,?);");
+    if (!fact_st) goto done;
+    bind_text(fact_st, 1, fact_id); bind_text(fact_st, 2, r->endpoint_id); bind_text(fact_st, 3, r->tenant_id); bind_text(fact_st, 4, json);
+    sqlite3_bind_int64(fact_st, 5, written); sqlite3_bind_int64(fact_st, 6, written);
+    if (sqlite3_step(fact_st) != SQLITE_DONE) goto done;
+    cache_stmt_release(fact_st); fact_st = NULL;
   }
   candidate_json = context_candidate_id_json(candidate_id);
   EdrContextWriter writer;
@@ -5885,7 +6013,8 @@ static int sqlite_record_alert_parent_context(const EdrBehaviorRecord *r,
   edr_context_writer_close(&writer);
   if (result == 0) *refs_written = 1u;
 done:
-  sqlite3_finalize(st);
+  edr_context_store_release_lookup(&s_context_store, lookup_st);
+  cache_stmt_release(fact_st);
   cJSON_Delete(root); cJSON_free(json); cJSON_free(candidate_json);
   if (result != 0 && s_persistence_failure != EDR_EVIDENCE_FAILURE_INVALID)
     set_error("local alert parent context transaction unavailable");
@@ -5908,12 +6037,14 @@ static int candidate_command_reference(const EdrBehaviorRecord *r, char key[80])
   sqlite3_stmt *st = NULL;
   key[0] = 0;
   if (!command_fact_key(r, key)) return 0;
-  if (sqlite3_prepare_v2(s_db, "SELECT 1 FROM artifacts WHERE artifact_id=? AND "
+  st = cache_stmt_get(&s_cached_stmts.cmd_ref_lookup,
+      "SELECT 1 FROM artifacts WHERE artifact_id=? AND "
       "endpoint_id=? AND tenant_id=? AND artifact_type='process_command_line' "
-      "AND upload_status='embedded';", -1, &st, NULL) != SQLITE_OK) return -1;
+      "AND upload_status='embedded';");
+  if (!st) return -1;
   bind_text(st, 1, key); bind_text(st, 2, r->endpoint_id); bind_text(st, 3, r->tenant_id);
   int step = sqlite3_step(st);
-  sqlite3_finalize(st);
+  cache_stmt_release(st);
   if (step == SQLITE_DONE) key[0] = 0;
   return step == SQLITE_ROW || step == SQLITE_DONE ? 0 : -1;
 }
@@ -5932,7 +6063,7 @@ static void record_candidate_write_failure(const EdrBehaviorRecord *r, int64_t t
 
 static int sqlite_record_candidate(const EdrBehaviorRecord *r, const char *candidate_id,
                                    uint32_t pre_count, int64_t post_until_ns, int activation_gap,
-                                   RetainedAlertParentContext *alert_parent) {
+                                   RetainedAlertParentContext *alert_parent, int tx_owned) {
   EvidenceProcessGeneration generation;
   int generation_known;
   const char *generation_source, *value_reason;
@@ -5956,7 +6087,7 @@ static int sqlite_record_candidate(const EdrBehaviorRecord *r, const char *candi
     candidate_id_for(r, computed_candidate_id, sizeof(computed_candidate_id));
     candidate_id = computed_candidate_id;
   }
-  if (exec_sql("BEGIN IMMEDIATE;") != 0) {
+  if (!tx_owned && exec_sql("BEGIN IMMEDIATE;") != 0) {
     return -1;
   }
   sqlite3_stmt *prior = NULL;
@@ -6092,8 +6223,8 @@ static int sqlite_record_candidate(const EdrBehaviorRecord *r, const char *candi
       "retention_value_class=CASE WHEN p0_candidates.retention_policy_version=1 AND p0_candidates.retention_value_class=1 THEN MAX(p0_candidates.retention_value_class,excluded.retention_value_class) ELSE p0_candidates.retention_value_class END,"
       "subject_command_fact_id=CASE WHEN excluded.subject_command_fact_id<>'' THEN excluded.subject_command_fact_id ELSE p0_candidates.subject_command_fact_id END,"
       "parent_command_fact_id=CASE WHEN excluded.parent_command_fact_id<>'' THEN excluded.parent_command_fact_id ELSE p0_candidates.parent_command_fact_id END;";
-  sqlite3_stmt *st = NULL;
-  if (sqlite3_prepare_v2(s_db, sql, -1, &st, NULL) != SQLITE_OK) {
+  sqlite3_stmt *st = cache_stmt_get(&s_cached_stmts.upsert_candidate, sql);
+  if (!st) {
     set_error("prepare p0_candidates failed");
     sqlite_rollback_silent();
     return -1;
@@ -6149,23 +6280,29 @@ static int sqlite_record_candidate(const EdrBehaviorRecord *r, const char *candi
     } else {
       set_error("insert p0_candidates failed");
     }
-    sqlite3_finalize(st);
+    cache_stmt_release(st);
     sqlite_rollback_silent();
     return -1;
   }
-  sqlite3_finalize(st);
+  cache_stmt_release(st);
   if (upsert_file_sqlite(r) != 0 || upsert_network_sqlite(r) != 0 ||
       upsert_registry_sqlite(r) != 0) {
     sqlite_rollback_silent();
     return -1;
   }
   char *manifest = NULL;
-  if (build_context_manifest_json(r, candidate_id, pre_count, post_until_ns, &manifest) != 0) {
+  int manifest_unchanged = 0;
+  if (build_context_manifest_json(r, candidate_id, pre_count, post_until_ns, &manifest, &manifest_unchanged) != 0) {
     sqlite_rollback_silent();
     return -1;
   }
-  int artifact_rc = insert_artifact_sqlite(r, candidate_id, "p0_context_bundle", "", "", manifest,
-                                           "local_manifest");
+  int artifact_rc = 0;
+  unsigned bundle_written = 0u;
+  if (!manifest_unchanged) {
+    artifact_rc = insert_artifact_sqlite(r, candidate_id, "p0_context_bundle", "", "", manifest,
+                                         "local_manifest");
+    if (artifact_rc == 0) bundle_written = 1u;
+  }
   cJSON_free(manifest);
   unsigned parent_facts = 0u, parent_refs = 0u;
   if (artifact_rc != 0 || (alert_parent && sqlite_record_alert_parent_context(r,
@@ -6182,15 +6319,17 @@ static int sqlite_record_candidate(const EdrBehaviorRecord *r, const char *candi
       (void)retention_clock_error(4u, "parent context minimum residence overflow");
       sqlite_rollback_silent(); return -1;
     }
-    if (sqlite3_prepare_v2(s_db, "UPDATE p0_candidates SET alert_context_protect_until_active_ms=?1 "
-        "WHERE candidate_id=?2 AND alert_context_protect_until_active_ms=0;", -1, &st, NULL) != SQLITE_OK ||
+    st = cache_stmt_get(&s_cached_stmts.alert_floor_update,
+        "UPDATE p0_candidates SET alert_context_protect_until_active_ms=?1 "
+        "WHERE candidate_id=?2 AND alert_context_protect_until_active_ms=0;");
+    if (!st ||
         sqlite3_bind_int64(st, 1, (sqlite3_int64)(s_retention_clock.pending_ms + duration)) != SQLITE_OK ||
         sqlite3_bind_text(st, 2, candidate_id, -1, SQLITE_TRANSIENT) != SQLITE_OK ||
         sqlite3_step(st) != SQLITE_DONE || sqlite3_changes(s_db) != 1) {
-      sqlite3_finalize(st); sqlite_rollback_silent();
+      cache_stmt_release(st); sqlite_rollback_silent();
       set_error("parent context minimum residence could not be committed"); return -1;
     }
-    sqlite3_finalize(st); st = NULL;
+    cache_stmt_release(st); st = NULL;
   }
   if (sqlite_prepare_context_window(r, candidate_id, candidate_existing, activation_gap, &window_plan) != 0) {
     sqlite_rollback_silent(); return -1;
@@ -6234,7 +6373,7 @@ static int sqlite_record_candidate(const EdrBehaviorRecord *r, const char *candi
    * that was later rolled back. */
   s_status.records_written++;
   s_status.p0_candidates_written++;
-  s_status.artifacts_written++;
+  s_status.artifacts_written += bundle_written;
   s_status.artifacts_written += parent_refs;
   s_status.context_facts_written += parent_facts;
   s_status.context_refs_written += parent_refs;
@@ -6355,19 +6494,23 @@ static int sqlite_live_size_over_limit(uint64_t limit) {
   int deny_query = s_test_live_size_query_failures > 0u;
   if (deny_query) {
     --s_test_live_size_query_failures;
+    if (s_cached_stmts.live_size) {
+      sqlite3_finalize(s_cached_stmts.live_size);
+      s_cached_stmts.live_size = NULL;
+    }
     (void)sqlite3_set_authorizer(s_db, evidence_cache_test_deny_query, NULL);
   }
 #endif
-  if (sqlite3_prepare_v2(s_db,
+  st = cache_stmt_get(&s_cached_stmts.live_size,
       "SELECT (page_count-freelist_count)*page_size "
-      "FROM pragma_page_count,pragma_freelist_count,pragma_page_size;",
-      -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW) {
+      "FROM pragma_page_count,pragma_freelist_count,pragma_page_size;");
+  if (st && sqlite3_step(st) == SQLITE_ROW) {
     sqlite3_int64 bytes = sqlite3_column_int64(st, 0);
     if (bytes >= 0) {
       over = (uint64_t)bytes > limit;
     }
   }
-  sqlite3_finalize(st);
+  cache_stmt_release(st);
 #ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
   if (deny_query) (void)sqlite3_set_authorizer(s_db, NULL, NULL);
 #endif
@@ -7243,10 +7386,10 @@ static char *read_command_fact_locked(const EdrBehaviorRecord *r) {
   char *result = NULL;
   sqlite3_stmt *st = NULL;
   if (!s_db || !command_fact_key(r, key)) return NULL;
-  if (sqlite3_prepare_v2(s_db,
-        "SELECT manifest_json,sha256 FROM artifacts WHERE artifact_id=? AND tenant_id=? "
-        "AND endpoint_id=? AND artifact_type='process_command_line' AND upload_status='embedded'", -1, &st, NULL) != SQLITE_OK)
-    return NULL;
+  st = cache_stmt_get(&s_cached_stmts.cmd_fact_read,
+      "SELECT manifest_json,sha256 FROM artifacts WHERE artifact_id=? AND tenant_id=? "
+      "AND endpoint_id=? AND artifact_type='process_command_line' AND upload_status='embedded'");
+  if (!st) return NULL;
   bind_text(st, 1, key); bind_text(st, 2, r->tenant_id); bind_text(st, 3, r->endpoint_id);
   if (sqlite3_step(st) == SQLITE_ROW) {
     const char *json = (const char *)sqlite3_column_text(st, 0);
@@ -7268,68 +7411,95 @@ static char *read_command_fact_locked(const EdrBehaviorRecord *r) {
     }
     cJSON_Delete(root);
   }
-  sqlite3_finalize(st);
+  cache_stmt_release(st);
   return result;
 }
-#endif
 
-int edr_local_evidence_cache_save_command_fact(const EdrBehaviorRecord *r, const char *command) {
+static int save_command_fact_locked(const EdrBehaviorRecord *r, const char *command,
+                                    int tx_owned, unsigned *written) {
   int rc = -1;
-  evidence_cache_lock();
-#if defined(EDR_HAVE_SQLITE)
   char key[80], hash[65];
   sqlite3_stmt *st = NULL;
   cJSON *root = NULL;
   char *json = NULL;
-  int began = 0;
+  char *existing = NULL;
+  int began = 0, sp_active = 0;
   size_t n = command ? strlen(command) : 0u;
-  set_error("complete command fact unavailable: invalid identity, encoding, or storage");
+  if (written) *written = 0u;
   if (!s_db || !command_fact_key(r, key) || !n || n >= EDR_PROCESS_COMMAND_FACT_CAP ||
-      !manifest_utf8_valid(command) || edr_sha256_hex((const uint8_t *)command, n, hash)) goto done;
+      !manifest_utf8_valid(command) || edr_sha256_hex((const uint8_t *)command, n, hash)) {
+    set_error("complete command fact unavailable: invalid identity, encoding, or storage");
+    goto done;
+  }
   /* Exact verified reuse performs no write. The cache lock protects this
    * read just like the public command-fact load; the candidate transaction
    * independently rechecks its dependency before committing a reference. */
-  char *existing = read_command_fact_locked(r);
-  if (existing) {
-    int equal = !strcmp(existing, command);
+  existing = read_command_fact_locked(r);
+  if (existing && !strcmp(existing, command)) {
     free(existing);
-    if (equal) { rc = 0; goto done; }
+    existing = NULL;
+    rc = 0;
+    goto done;
   }
-  /* Pressure work precedes the owner transaction. All subsequent reads and
-   * admission serialize with other SQLite writers, including process writes. */
-  if (!sqlite_size_budget_allow() || exec_sql("BEGIN IMMEDIATE;")) goto done;
-  began = 1;
-  char *prior = read_command_fact_locked(r);
+  char *prior = NULL;
+  if (!tx_owned) {
+    /* Pressure work precedes the owner transaction. All subsequent reads and
+     * admission serialize with other SQLite writers, including process writes. */
+    free(existing);
+    existing = NULL;
+    if (!sqlite_size_budget_allow() || exec_sql("BEGIN IMMEDIATE;")) goto done;
+    began = 1;
+    prior = read_command_fact_locked(r);
+  } else {
+    prior = existing;
+    existing = NULL;
+  }
   if (prior) {
     int equal = !strcmp(prior, command);
     free(prior);
     if (!equal) {
-      if (sqlite3_prepare_v2(s_db, "UPDATE artifacts SET upload_status='conflict' WHERE artifact_id=?",
-          -1, &st, NULL) != SQLITE_OK || sqlite3_bind_text(st, 1, key, -1, SQLITE_TRANSIENT) != SQLITE_OK ||
-          sqlite3_step(st) != SQLITE_DONE) { set_error("command fact conflict could not be persisted"); goto done; }
-      sqlite3_finalize(st); st = NULL;
+      st = cache_stmt_get(&s_cached_stmts.cmd_fact_conflict,
+                          "UPDATE artifacts SET upload_status='conflict' WHERE artifact_id=?");
+      if (!st || sqlite3_bind_text(st, 1, key, -1, SQLITE_TRANSIENT) != SQLITE_OK ||
+          sqlite3_step(st) != SQLITE_DONE) {
+        set_error("command fact conflict could not be persisted");
+        goto done;
+      }
+      cache_stmt_release(st); st = NULL;
     }
-    if (exec_sql("COMMIT;")) goto done;
-    began = 0; rc = equal ? 0 : -1;
+    if (!tx_owned) {
+      if (exec_sql("COMMIT;")) goto done;
+      began = 0;
+    }
+    rc = equal ? 0 : -1;
     if (!equal) set_error("same-generation command fact conflict; reference invalidated");
     goto done;
   }
   root = cJSON_CreateObject();
   if (!manifest_add_text(root, "command_line", command) || !manifest_add_text(root, "reference", key) ||
       !(json = cJSON_PrintUnformatted(root))) { set_error("command fact serialization failed"); goto done; }
-  if (sqlite3_prepare_v2(s_db, "SELECT (page_count-freelist_count)*page_size FROM pragma_page_count,pragma_freelist_count,pragma_page_size;",
-      -1, &st, NULL) != SQLITE_OK || sqlite3_step(st) != SQLITE_ROW || sqlite3_column_int64(st, 0) < 0) {
+  if (tx_owned) {
+    if (exec_sql("SAVEPOINT edr_cmd_fact_sp;")) goto done;
+    sp_active = 1;
+  }
+  st = cache_stmt_get(&s_cached_stmts.live_size,
+      "SELECT (page_count-freelist_count)*page_size FROM pragma_page_count,pragma_freelist_count,pragma_page_size;");
+  if (!st || sqlite3_step(st) != SQLITE_ROW || sqlite3_column_int64(st, 0) < 0) {
     set_error("command fact page accounting failed"); goto done;
   }
   uint64_t live = (uint64_t)sqlite3_column_int64(st, 0), limit = (uint64_t)s_status.max_db_mb * 1024u * 1024u;
-  sqlite3_finalize(st); st = NULL;
+  cache_stmt_release(st); st = NULL;
   if (live > limit || strlen(json) + strlen(key) + strlen(r->tenant_id) + strlen(r->endpoint_id) + sizeof(hash) > limit - live) {
     set_error("command fact capacity exhausted"); ++s_status.db_budget_dropped; goto done;
   }
-  if (sqlite3_prepare_v2(s_db,
+  st = cache_stmt_get(&s_cached_stmts.cmd_fact_insert,
       "INSERT INTO artifacts(artifact_id,endpoint_id,tenant_id,candidate_id,artifact_type,sha256,manifest_json,created_ns,upload_status,minio_key,"
       "command_retention_policy,command_owner_pid,command_owner_start_key,command_owner_creation) "
-      "VALUES(?,?,?,'','process_command_line',?,?,?,'embedded','',1,?,?,?) ON CONFLICT(artifact_id) DO NOTHING;", -1, &st, NULL) != SQLITE_OK) goto done;
+      "VALUES(?,?,?,'','process_command_line',?,?,?,'embedded','',1,?,?,?) ON CONFLICT(artifact_id) DO NOTHING;");
+  if (!st) {
+    set_error("complete command fact unavailable: invalid identity, encoding, or storage");
+    goto done;
+  }
   bind_text(st, 1, key); bind_text(st, 2, r->endpoint_id); bind_text(st, 3, r->tenant_id);
   bind_text(st, 4, hash); bind_text(st, 5, json);
   sqlite3_bind_int64(st, 6, (sqlite3_int64)now_unix_ns()); sqlite3_bind_int64(st, 7, r->pid);
@@ -7339,14 +7509,38 @@ int edr_local_evidence_cache_save_command_fact(const EdrBehaviorRecord *r, const
   if (sqlite3_step(st) != SQLITE_DONE || sqlite3_changes(s_db) != 1) {
     set_error("command fact commit failed or existing fact invalid"); goto done;
   }
-  sqlite3_finalize(st); st = NULL;
+  cache_stmt_release(st); st = NULL;
   if (sqlite_live_size_over_limit(limit) != 0) { set_error("command fact page budget exceeded"); ++s_status.db_budget_dropped; goto done; }
-  if (exec_sql("COMMIT;")) goto done;
-  began = 0; ++s_status.artifacts_written; rc = 0;
+  if (tx_owned) {
+    if (exec_sql("RELEASE edr_cmd_fact_sp;")) goto done;
+    sp_active = 0;
+  } else {
+    if (exec_sql("COMMIT;")) goto done;
+    began = 0;
+  }
+  if (written) *written = 1u;
+  rc = 0;
 done:
-  sqlite3_finalize(st);
+  free(existing);
+  cache_stmt_release(st);
+  if (sp_active && s_db && !sqlite3_get_autocommit(s_db)) {
+    char *sp_err = NULL;
+    (void)sqlite3_exec(s_db, "ROLLBACK TO edr_cmd_fact_sp; RELEASE edr_cmd_fact_sp;", NULL, NULL, &sp_err);
+    sqlite3_free(sp_err);
+  }
   if (began) sqlite_rollback_silent();
   cJSON_free(json); cJSON_Delete(root);
+  return rc;
+}
+#endif
+
+int edr_local_evidence_cache_save_command_fact(const EdrBehaviorRecord *r, const char *command) {
+  int rc = -1;
+  evidence_cache_lock();
+#if defined(EDR_HAVE_SQLITE)
+  unsigned written = 0u;
+  rc = save_command_fact_locked(r, command, 0, &written);
+  if (!rc) s_status.artifacts_written += written;
 #else
   (void)r; (void)command;
 #endif
@@ -8217,7 +8411,16 @@ static void evidence_cache_close_locked(void) {
               (unsigned long long)lost, s_status.last_error);
     }
     (void)sqlite_maintenance_checkpoint(SQLITE_CHECKPOINT_TRUNCATE);
-    sqlite3_close(s_db);
+    cache_stmts_finalize_all();
+    edr_context_store_close(&s_context_store);
+    {
+      int close_rc = sqlite3_close(s_db);
+#ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
+      s_test_last_close_sqlite_rc = close_rc;
+#else
+      (void)close_rc;
+#endif
+    }
     s_db = NULL;
   }
 #endif
@@ -8498,7 +8701,7 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
 #endif
   (void)exec_sql("PRAGMA journal_mode=WAL;");
   (void)exec_sql("PRAGMA synchronous=NORMAL;");
-  (void)exec_sql("PRAGMA cache_size=-1024;");
+  (void)exec_sql("PRAGMA cache_size=-8192;");
   (void)exec_sql("PRAGMA mmap_size=0;");
   if (sqlite_ensure_incremental_vacuum() != 0) {
     goto startup_failed;
@@ -8587,6 +8790,7 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
   }
   const int was_legacy_context = s_context_store.format == 0;
   if (sqlite_enable_compact_context_writes() != 0) goto startup_failed;
+  edr_context_store_enable_stmt_cache(&s_context_store);
   const int enabled_compact_context = was_legacy_context && s_context_store.format == 1;
   if (!sqlite_database_write_allow(EDR_EVIDENCE_MANIFEST_MAX_BYTES) ||
       exec_sql("UPDATE artifacts SET upload_status='scheduled' WHERE artifact_type='pmfe_followup_local_v1' AND upload_status='running';") != 0) {
@@ -8665,6 +8869,10 @@ void edr_local_evidence_cache_close(void) {
 #if defined(EDR_HAVE_SQLITE) && defined(EDR_LOCAL_EVIDENCE_CACHE_TESTING)
 sqlite3 *edr_local_evidence_cache_test_sqlite_connection(void) {
   return s_db;
+}
+
+int edr_local_evidence_cache_test_last_close_sqlite_rc(void) {
+  return s_test_last_close_sqlite_rc;
 }
 
 void edr_local_evidence_cache_test_set_window_recovery_identity(int matches) {
@@ -9240,12 +9448,13 @@ static int64_t context_window_until(int64_t now_ns) {
  * tuples. No payload copy, extra queue, or automatic upload is introduced. */
 static int window_metadata_set(const char *id, const char *state,
                                const char *spec, const char *gap) {
-  sqlite3_stmt *st = NULL;
-  const char *stage = "prepare";
-  int rc = sqlite3_prepare_v2(s_db, "UPDATE p0_candidates SET context_window_state=?1,"
+  sqlite3_stmt *st = cache_stmt_get(&s_cached_stmts.window_meta_update,
+      "UPDATE p0_candidates SET context_window_state=?1,"
       "context_window_spec=CASE WHEN ?2 IS NULL THEN context_window_spec ELSE ?2 END,"
-      "context_window_gap_reason=" WINDOW_METADATA_GAP_SQL " WHERE candidate_id=?4;", -1, &st, NULL);
-  if (rc == SQLITE_OK) {
+      "context_window_gap_reason=" WINDOW_METADATA_GAP_SQL " WHERE candidate_id=?4;");
+  const char *stage = "prepare";
+  int rc = st ? SQLITE_OK : sqlite3_errcode(s_db);
+  if (st) {
     bind_text(st, 1, state);
     if (spec) bind_text(st, 2, spec); else sqlite3_bind_null(st, 2);
     bind_text(st, 3, gap); bind_text(st, 4, id);
@@ -9258,7 +9467,7 @@ static int window_metadata_set(const char *id, const char *state,
       rc = SQLITE_NOTFOUND;
       set_error("window metadata update matched no owner");
     } else {
-      /* Finalize/rollback may overwrite the connection's error. Return the
+      /* Reset/rollback may overwrite the connection's error. Return the
        * typed cause as well as preserving it for startup diagnostics. */
       int extended = sqlite3_extended_errcode(s_db);
       char error[160];
@@ -9268,7 +9477,7 @@ static int window_metadata_set(const char *id, const char *state,
       rc = extended;
     }
   }
-  sqlite3_finalize(st);
+  cache_stmt_release(st);
   return ok ? 0 : rc;
 }
 
@@ -9432,12 +9641,14 @@ static int window_spec_decode(const char *spec, const char *id, const char *endp
 static int sqlite_prepare_context_window(const EdrBehaviorRecord *r, const char *id,
                                          int existing, int activation_gap, ContextWindowPlan *plan) {
   sqlite3_stmt *st = NULL; char state[32]; int64_t from, until;
-  if (sqlite3_prepare_v2(s_db, "SELECT context_window_state,event_time_ns,context_post_until_ns "
-      "FROM p0_candidates WHERE candidate_id=? AND local_retention_state='retained';", -1, &st, NULL) != SQLITE_OK) return -1;
+  st = cache_stmt_get(&s_cached_stmts.window_state_read,
+      "SELECT context_window_state,event_time_ns,context_post_until_ns "
+      "FROM p0_candidates WHERE candidate_id=? AND local_retention_state='retained';");
+  if (!st) return -1;
   bind_text(st, 1, id);
-  if (sqlite3_step(st) != SQLITE_ROW) { sqlite3_finalize(st); return -1; }
+  if (sqlite3_step(st) != SQLITE_ROW) { cache_stmt_release(st); return -1; }
   copy_s(state, sizeof(state), (const char *)sqlite3_column_text(st, 0));
-  from = sqlite3_column_int64(st, 1); until = sqlite3_column_int64(st, 2); sqlite3_finalize(st);
+  from = sqlite3_column_int64(st, 1); until = sqlite3_column_int64(st, 2); cache_stmt_release(st); st = NULL;
   /* Active, interrupted and expired obligations are terminal to replay. An
    * active obligation was already published by its commit or startup restore. */
   if (strcmp(state, "unknown") && strcmp(state, "identity_unresolved")) return 0;
@@ -9474,12 +9685,13 @@ static int sqlite_prepare_context_window(const EdrBehaviorRecord *r, const char 
    * permission to retire evidence before its original active duration. */
   uint64_t duration_ms = ((uint64_t)until - (uint64_t)from) / 1000000u;
   if (!duration_ms || s_retention_clock.pending_ms > (uint64_t)INT64_MAX - duration_ms ||
-      sqlite3_prepare_v2(s_db, "UPDATE p0_candidates SET context_window_protect_until_active_ms=?1 "
-      "WHERE candidate_id=?2 AND context_window_protect_until_active_ms=0;", -1, &st, NULL) != SQLITE_OK) {
+      !(st = cache_stmt_get(&s_cached_stmts.window_floor_update,
+          "UPDATE p0_candidates SET context_window_protect_until_active_ms=?1 "
+          "WHERE candidate_id=?2 AND context_window_protect_until_active_ms=0;"))) {
     cJSON_free(spec); return -1;
   }
   sqlite3_bind_int64(st, 1, (sqlite3_int64)(s_retention_clock.pending_ms + duration_ms)); bind_text(st, 2, id);
-  int floor_rc = sqlite3_step(st); sqlite3_finalize(st);
+  int floor_rc = sqlite3_step(st); cache_stmt_release(st);
   if (floor_rc != SQLITE_DONE) { cJSON_free(spec); return -1; }
   const char *gap = identity_gap[0] ? identity_gap : existing ? "legacy_activation_gap" : "";
   char combined_gap[80];
@@ -10015,7 +10227,7 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
       goto done;
     }
     s_persistence_failure = EDR_EVIDENCE_FAILURE_STORAGE;
-    int candidate_result = sqlite_record_candidate(r, candidate_id, pre_count, post_until_ns, activation_gap, NULL);
+    int candidate_result = sqlite_record_candidate(r, candidate_id, pre_count, post_until_ns, activation_gap, NULL, 0);
     if (candidate_result != 0) {
       record_candidate_write_failure(r, ts, candidate_result);
       s_status.candidate_rejected++;
@@ -10156,28 +10368,29 @@ int edr_local_evidence_cache_record_alert_context(const EdrBehaviorRecord *r,
        !edr_behavior_source_field_truncated(r, "source.cmdline_quality_unknown") ? r->cmdline : NULL);
   context->subject_command_unavailable = !subject_command || !subject_command[0];
   if (subject_command && subject_command[0] &&
-      (r->cmdline[0] && strncmp(subject_command, r->cmdline, strlen(r->cmdline)) != 0 ?
-       1 : edr_local_evidence_cache_save_command_fact(r, subject_command) != 0)) {
-    command_failed = 1; context->subject_command_unavailable = 1;
+      r->cmdline[0] && strncmp(subject_command, r->cmdline, strlen(r->cmdline)) != 0) {
+    command_failed = 1; context->subject_command_unavailable = 1; subject_command = NULL;
   }
+  const char *parent_command = NULL;
+  EdrBehaviorRecord *parent_identity = NULL;
   if (context->parent_known) {
-    const char *parent_command = facts->parent ? facts->parent :
+    parent_command = facts->parent ? facts->parent :
         !(context->parent.source_truncation_mask & EDR_PTC_SOURCE_TRUNC_CMDLINE) ? context->parent.cmdline : NULL;
     context->parent_command_unavailable = !parent_command || !parent_command[0];
     if (parent_command && parent_command[0]) {
-      EdrBehaviorRecord *identity = calloc(1u, sizeof(*identity));
-      if (!identity) { command_failed = 1; context->parent_command_unavailable = 1; }
-      else {
-        copy_s(identity->tenant_id, sizeof(identity->tenant_id), r->tenant_id);
-        copy_s(identity->endpoint_id, sizeof(identity->endpoint_id), r->endpoint_id);
-        identity->pid = context->parent.pid;
-        identity->process_start_key = context->parent.process_start_key;
-        identity->process_creation_filetime_100ns = context->parent.creation_filetime_100ns;
-        if ((r->parent_cmdline[0] && strncmp(parent_command, r->parent_cmdline, strlen(r->parent_cmdline))) ||
-            edr_local_evidence_cache_save_command_fact(identity, parent_command) != 0) {
-          command_failed = 1; context->parent_command_unavailable = 1;
+      if (r->parent_cmdline[0] && strncmp(parent_command, r->parent_cmdline, strlen(r->parent_cmdline))) {
+        command_failed = 1; context->parent_command_unavailable = 1; parent_command = NULL;
+      } else {
+        parent_identity = calloc(1u, sizeof(*parent_identity));
+        if (!parent_identity) {
+          command_failed = 1; context->parent_command_unavailable = 1; parent_command = NULL;
+        } else {
+          copy_s(parent_identity->tenant_id, sizeof(parent_identity->tenant_id), r->tenant_id);
+          copy_s(parent_identity->endpoint_id, sizeof(parent_identity->endpoint_id), r->endpoint_id);
+          parent_identity->pid = context->parent.pid;
+          parent_identity->process_start_key = context->parent.process_start_key;
+          parent_identity->process_creation_filetime_100ns = context->parent.creation_filetime_100ns;
         }
-        free(identity);
       }
     }
   }
@@ -10207,10 +10420,43 @@ int edr_local_evidence_cache_record_alert_context(const EdrBehaviorRecord *r,
   int activation_gap = 0;
   int64_t post_until_ns = context_window_until(ts);
   uint32_t pre_count = context_before_count(r, ts, post_until_ns, &activation_gap);
-  candidate_result = sqlite_record_candidate(r, candidate, pre_count, post_until_ns, activation_gap, context);
+  if (exec_sql("BEGIN IMMEDIATE;") != 0) {
+    s_persistence_failure = EDR_EVIDENCE_FAILURE_STORAGE;
+    goto rejected;
+  }
+  unsigned cmd_artifacts = 0u;
+  if (subject_command && subject_command[0]) {
+    unsigned written = 0u;
+    if (save_command_fact_locked(r, subject_command, 1, &written) != 0) {
+      command_failed = 1; context->subject_command_unavailable = 1;
+    } else {
+      cmd_artifacts += written;
+    }
+    if (sqlite3_get_autocommit(s_db)) {
+      s_retention_clock.pending = 0;
+      s_persistence_failure = EDR_EVIDENCE_FAILURE_STORAGE;
+      goto rejected;
+    }
+  }
+  if (context->parent_known && parent_command && parent_command[0] && parent_identity) {
+    unsigned written = 0u;
+    if (save_command_fact_locked(parent_identity, parent_command, 1, &written) != 0) {
+      command_failed = 1; context->parent_command_unavailable = 1;
+    } else {
+      cmd_artifacts += written;
+    }
+    if (sqlite3_get_autocommit(s_db)) {
+      s_retention_clock.pending = 0;
+      s_persistence_failure = EDR_EVIDENCE_FAILURE_STORAGE;
+      goto rejected;
+    }
+  }
+  s_persistence_failure = EDR_EVIDENCE_FAILURE_STORAGE;
+  candidate_result = sqlite_record_candidate(r, candidate, pre_count, post_until_ns, activation_gap, context, 1);
   if (candidate_result != 0) {
     s_status.candidate_transaction_failures++; goto rejected;
   }
+  s_status.artifacts_written += cmd_artifacts;
   command_failed |= context->command_dependency_missing;
   if (!exists) {
     s_status.candidate_admitted++;
@@ -10232,6 +10478,7 @@ rejected:
   s_status.records_dropped++;
 finished:
   evidence_cache_unlock();
+  free(parent_identity);
   free(context);
 #else
   evidence_cache_lock();

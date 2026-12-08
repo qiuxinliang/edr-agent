@@ -220,6 +220,37 @@ int edr_context_store_open(EdrContextStore *s, sqlite3 *db) {
   return 0;
 }
 
+static void store_finalize_cached_stmts(EdrContextStore *s) {
+  if (!s) return;
+  sqlite3_stmt **slots[] = {
+      &s->cached_lookup,
+      &s->cached_candidate_find,
+      &s->cached_candidate_insert,
+      &s->cached_fact_find,
+      &s->cached_fact_number,
+      &s->cached_ref_insert,
+      &s->cached_old_delete,
+      &s->cached_legacy_insert,
+  };
+  for (size_t i = 0u; i < sizeof(slots) / sizeof(slots[0]); ++i) {
+    if (*slots[i]) {
+      sqlite3_finalize(*slots[i]);
+      *slots[i] = NULL;
+    }
+  }
+}
+
+void edr_context_store_enable_stmt_cache(EdrContextStore *s) {
+  if (s && s->db) s->cache_stmts = 1;
+}
+
+void edr_context_store_close(EdrContextStore *s) {
+  if (!s) return;
+  store_finalize_cached_stmts(s);
+  s->cache_stmts = 0;
+  s->db = NULL;
+}
+
 /* At most one small progress row per existing policy owner; no payloads or
  * tombstones. Validation cursors are disposable, physical-drain intent is not.
  * Replays, delivery changes and scope changes invalidate proof before deletion.
@@ -461,6 +492,7 @@ int edr_context_store_install_retention_guards(EdrContextStore *s) {
 int edr_context_store_begin_upgrade(EdrContextStore *s) {
   s->sqlite_error_code = SQLITE_OK;
   if (s->format) return 0;
+  store_finalize_cached_stmts(s);
   if (sql(s, "BEGIN IMMEDIATE;") != 0) return -1;
   if (sql(s, compact_schema) != 0) goto rollback;
   s->format = 1;
@@ -510,6 +542,24 @@ sqlite3_stmt *edr_context_store_prepare_lookup(EdrContextStore *s) {
   return st;
 }
 
+sqlite3_stmt *edr_context_store_acquire_lookup(EdrContextStore *s) {
+  if (!s) return NULL;
+  if (s->cache_stmts) {
+    if (!s->cached_lookup) s->cached_lookup = edr_context_store_prepare_lookup(s);
+    return s->cached_lookup;
+  }
+  return edr_context_store_prepare_lookup(s);
+}
+
+void edr_context_store_release_lookup(EdrContextStore *s, sqlite3_stmt *st) {
+  if (!st) return;
+  if (s && s->cache_stmts && st == s->cached_lookup) {
+    reset(st);
+  } else {
+    sqlite3_finalize(st);
+  }
+}
+
 int edr_context_store_bind_lookup(EdrContextStore *s, sqlite3_stmt *st, const char *artifact) {
   unsigned char source[32];
   size_t prefix = 0;
@@ -522,12 +572,31 @@ int edr_context_store_bind_lookup(EdrContextStore *s, sqlite3_stmt *st, const ch
   return text(st, 3, artifact) == SQLITE_OK ? 0 : fail(s, "bind context artifact failed");
 }
 
+static int writer_stmt_get(EdrContextStore *s, sqlite3_stmt **w_slot,
+                           sqlite3_stmt **s_slot, const char *query) {
+  if (s->cache_stmts) {
+    if (!*s_slot && prepare(s, s_slot, query) != 0) return -1;
+    *w_slot = *s_slot;
+    return 0;
+  }
+  return prepare(s, w_slot, query);
+}
+
 void edr_context_writer_close(EdrContextWriter *w) {
-  sqlite3_finalize(w->candidate_find); sqlite3_finalize(w->candidate_insert);
-  sqlite3_finalize(w->fact_find); sqlite3_finalize(w->fact_number);
-  sqlite3_finalize(w->ref_insert); sqlite3_finalize(w->old_delete);
-  sqlite3_finalize(w->lookup);
-  sqlite3_finalize(w->legacy_insert);
+  if (w->store && w->store->cache_stmts) {
+    sqlite3_stmt *stmts[] = {
+        w->candidate_find, w->candidate_insert, w->fact_find, w->fact_number,
+        w->ref_insert,     w->old_delete,       w->lookup,    w->legacy_insert};
+    for (size_t i = 0u; i < sizeof(stmts) / sizeof(stmts[0]); ++i) {
+      if (stmts[i]) reset(stmts[i]);
+    }
+  } else {
+    sqlite3_finalize(w->candidate_find); sqlite3_finalize(w->candidate_insert);
+    sqlite3_finalize(w->fact_find); sqlite3_finalize(w->fact_number);
+    sqlite3_finalize(w->ref_insert); sqlite3_finalize(w->old_delete);
+    sqlite3_finalize(w->lookup);
+    sqlite3_finalize(w->legacy_insert);
+  }
   memset(w, 0, sizeof(*w));
 }
 
@@ -548,18 +617,20 @@ int edr_context_writer_open(EdrContextStore *s, EdrContextWriter *w,
   }
   w->migrate_existing = migrate_existing;
   if (!s->format) {
-    return prepare(s, &w->ref_insert, legacy_ref_upsert);
+    return writer_stmt_get(s, &w->ref_insert, &s->cached_ref_insert, legacy_ref_upsert);
   }
-  if (prepare(s, &w->candidate_find, "SELECT id,candidate_id_json FROM context_candidates WHERE candidate_id=?") ||
-      prepare(s, &w->fact_find, "SELECT id FROM context_fact_keys WHERE fact_id=?") ||
-      prepare(s, &w->ref_insert,
+  if (writer_stmt_get(s, &w->candidate_find, &s->cached_candidate_find,
+                      "SELECT id,candidate_id_json FROM context_candidates WHERE candidate_id=?") ||
+      writer_stmt_get(s, &w->fact_find, &s->cached_fact_find,
+                      "SELECT id FROM context_fact_keys WHERE fact_id=?") ||
+      writer_stmt_get(s, &w->ref_insert, &s->cached_ref_insert,
         "INSERT INTO compact_context_refs(candidate_key,fact_key,source_identity,artifact_override,candidate_json_override,"
         "created_ns,upload_status,minio_key) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) "
         "ON CONFLICT(candidate_key,source_identity) DO UPDATE SET fact_key=excluded.fact_key,candidate_json_override=excluded.candidate_json_override,"
         "created_ns=excluded.created_ns,upload_status=excluded.upload_status,minio_key=excluded.minio_key "
         "ON CONFLICT(artifact_override) DO UPDATE SET fact_key=excluded.fact_key,candidate_json_override=excluded.candidate_json_override,"
         "created_ns=excluded.created_ns,upload_status=excluded.upload_status,minio_key=excluded.minio_key;") ||
-      !(w->lookup = edr_context_store_prepare_lookup(s))) {
+      !(w->lookup = edr_context_store_acquire_lookup(s))) {
     edr_context_writer_close(w); return -1;
   }
   return 0;
@@ -587,7 +658,7 @@ int edr_context_writer_put(EdrContextWriter *w, const char *artifact, const char
         snprintf(s->error, sizeof(s->error), "context reference layout invalid"); reset(lookup); return -1;
       }
       if (!w->migrate_existing && sqlite3_column_int(lookup, 3) == 0) {
-        if (!w->legacy_insert && prepare(s, &w->legacy_insert, legacy_ref_upsert)) {
+        if (!w->legacy_insert && writer_stmt_get(s, &w->legacy_insert, &s->cached_legacy_insert, legacy_ref_upsert)) {
           reset(lookup); return -1;
         }
         legacy = w->legacy_insert;
@@ -602,53 +673,72 @@ int edr_context_writer_put(EdrContextWriter *w, const char *artifact, const char
     if (text(st, 1, artifact) != SQLITE_OK || text(st, 2, candidate) != SQLITE_OK ||
         text(st, 3, fact) != SQLITE_OK || text(st, 4, candidate_json) != SQLITE_OK ||
         (created_null ? sqlite3_bind_null(st, 5) : sqlite3_bind_int64(st, 5, created)) != SQLITE_OK ||
-        text(st, 6, upload) != SQLITE_OK || text(st, 7, key) != SQLITE_OK)
-      return fail(s, "bind legacy context reference failed");
-    if (sqlite3_step(st) == SQLITE_DONE) return 0;
-    return fail(s, "write legacy context reference failed");
+        text(st, 6, upload) != SQLITE_OK || text(st, 7, key) != SQLITE_OK) {
+      int err = fail(s, "bind legacy context reference failed"); reset(st); return err;
+    }
+    int step_rc = sqlite3_step(st);
+    int err = (step_rc == SQLITE_DONE) ? 0 : fail(s, "write legacy context reference failed");
+    reset(st);
+    return err;
   }
   sqlite3_stmt *st;
   int rc;
   sqlite3_int64 candidate_key, fact_key;
   const char *override = NULL;
   st = w->candidate_find; reset(st);
-  if (text(st, 1, candidate) != SQLITE_OK) return fail(s, "bind context candidate lookup failed");
+  if (text(st, 1, candidate) != SQLITE_OK) {
+    int err = fail(s, "bind context candidate lookup failed"); reset(st); return err;
+  }
   rc = sqlite3_step(st);
   if (rc == SQLITE_ROW) {
     candidate_key = sqlite3_column_int64(st, 0);
     const char *json = (const char *)sqlite3_column_text(st, 1);
     if (!json || strcmp(json, candidate_json)) override = candidate_json;
   } else if (rc == SQLITE_DONE) {
-    if (!w->candidate_insert && prepare(s, &w->candidate_insert,
+    if (!w->candidate_insert && writer_stmt_get(s, &w->candidate_insert, &s->cached_candidate_insert,
         "INSERT INTO context_candidates(candidate_id,candidate_id_json) VALUES(?,?)")) {
       reset(st); return -1;
     }
     sqlite3_stmt *insert = w->candidate_insert; reset(insert);
-    if (text(insert, 1, candidate) != SQLITE_OK || text(insert, 2, candidate_json) != SQLITE_OK)
-      return fail(s, "bind context candidate failed");
-    if (sqlite3_step(insert) != SQLITE_DONE) { fail(s, "intern context candidate failed"); reset(st); return -1; }
+    if (text(insert, 1, candidate) != SQLITE_OK || text(insert, 2, candidate_json) != SQLITE_OK) {
+      int err = fail(s, "bind context candidate failed"); reset(insert); reset(st); return err;
+    }
+    if (sqlite3_step(insert) != SQLITE_DONE) {
+      int err = fail(s, "intern context candidate failed"); reset(insert); reset(st); return err;
+    }
+    reset(insert);
     candidate_key = sqlite3_last_insert_rowid(s->db);
-  } else { fail(s, "read context candidate failed"); reset(st); return -1; }
+  } else {
+    int err = fail(s, "read context candidate failed"); reset(st); return err;
+  }
   reset(st);
   if (w->last_fact_valid && !strcmp(w->last_fact_id, fact)) {
     fact_key = w->last_fact_key;
   } else {
     w->last_fact_valid = 0;
     st = w->fact_find; reset(st);
-    if (text(st, 1, fact) != SQLITE_OK) return fail(s, "bind context fact lookup failed");
+    if (text(st, 1, fact) != SQLITE_OK) {
+      int err = fail(s, "bind context fact lookup failed"); reset(st); return err;
+    }
     rc = sqlite3_step(st);
     if (rc == SQLITE_ROW) {
       fact_key = sqlite3_column_int64(st, 0);
     } else if (rc == SQLITE_DONE) {
-      if (!w->fact_number && prepare(s, &w->fact_number,
+      if (!w->fact_number && writer_stmt_get(s, &w->fact_number, &s->cached_fact_number,
           "INSERT INTO context_fact_keys(fact_id) VALUES(?)")) { reset(st); return -1; }
       sqlite3_stmt *insert = w->fact_number; reset(insert);
-      if (text(insert, 1, fact) != SQLITE_OK) return fail(s, "bind context fact key failed");
-      if (sqlite3_step(insert) != SQLITE_DONE) {
-        fail(s, "intern context fact failed (missing fact or storage error)"); reset(st); return -1;
+      if (text(insert, 1, fact) != SQLITE_OK) {
+        int err = fail(s, "bind context fact key failed"); reset(insert); reset(st); return err;
       }
+      if (sqlite3_step(insert) != SQLITE_DONE) {
+        int err = fail(s, "intern context fact failed (missing fact or storage error)");
+        reset(insert); reset(st); return err;
+      }
+      reset(insert);
       fact_key = sqlite3_last_insert_rowid(s->db);
-    } else { fail(s, "read context fact key failed"); reset(st); return -1; }
+    } else {
+      int err = fail(s, "read context fact key failed"); reset(st); return err;
+    }
     reset(st);
     /* A post-context bundle shares one fact across all its candidates. Cache
      * that key only in this transaction's writer; unusual legacy IDs retain
@@ -668,16 +758,25 @@ int edr_context_writer_put(EdrContextWriter *w, const char *artifact, const char
       (canonical ? sqlite3_bind_blob(st, 3, source, 32, SQLITE_TRANSIENT) : text(st, 4, artifact)) != SQLITE_OK ||
       text(st, 5, override) != SQLITE_OK ||
       (created_null ? sqlite3_bind_null(st, 6) : sqlite3_bind_int64(st, 6, created)) != SQLITE_OK ||
-      text(st, 7, upload) != SQLITE_OK || text(st, 8, key) != SQLITE_OK)
-    return fail(s, "bind compact context reference failed");
-  if (sqlite3_step(st) != SQLITE_DONE) return fail(s, "write compact context reference failed");
+      text(st, 7, upload) != SQLITE_OK || text(st, 8, key) != SQLITE_OK) {
+    int err = fail(s, "bind compact context reference failed"); reset(st); return err;
+  }
+  if (sqlite3_step(st) != SQLITE_DONE) {
+    int err = fail(s, "write compact context reference failed"); reset(st); return err;
+  }
+  reset(st);
   /* Only explicit migration moves an existing legacy row. */
   if (w->migrate_existing) {
-    if (!w->old_delete && prepare(s, &w->old_delete,
+    if (!w->old_delete && writer_stmt_get(s, &w->old_delete, &s->cached_old_delete,
         "DELETE FROM candidate_context_refs WHERE artifact_id=?")) return -1;
     st = w->old_delete; reset(st);
-    if (text(st, 1, artifact) != SQLITE_OK) return fail(s, "bind moved legacy reference failed");
-    if (sqlite3_step(st) != SQLITE_DONE) return fail(s, "remove moved legacy reference failed");
+    if (text(st, 1, artifact) != SQLITE_OK) {
+      int err = fail(s, "bind moved legacy reference failed"); reset(st); return err;
+    }
+    if (sqlite3_step(st) != SQLITE_DONE) {
+      int err = fail(s, "remove moved legacy reference failed"); reset(st); return err;
+    }
+    reset(st);
   }
   return 0;
 }

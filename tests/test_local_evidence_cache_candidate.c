@@ -12574,6 +12574,119 @@ static void test_alert_parent_floor_post_commit_clock_regression(void) {
   cleanup_test_sqlite_path(path); free(r);
 }
 
+static void test_alert_command_fact_savepoint_and_reopen_stmt_cleanup(void) {
+  const int64_t now = INT64_C(1700000000000000000);
+  char path[512];
+  sqlite3 *db = NULL;
+  EdrBehaviorRecord *r = calloc(1u, sizeof(*r));
+  char *big_cmd = malloc(92000u);
+  assert(r && big_cmd);
+  assert(make_test_sqlite_path(path, sizeof(path)) == 0);
+  cleanup_test_sqlite_path(path);
+
+  /* (a1) Same-generation command fact conflict inside record_alert_context
+   * must persist upload_status='conflict' and still commit alert snapshot (rc=1). */
+  edr_local_evidence_cache_test_set_now_unix_ns(now);
+  edr_local_evidence_cache_test_set_retention_monotonic_ms(1000);
+  assert(edr_local_evidence_cache_open(path, 1u, 24u) == 0);
+  assert(edr_local_evidence_cache_test_sqlite_connection() != NULL);
+  edr_pt_cache_init();
+  init_floor_parent(r, now);
+  strcpy(r->cmdline, "floor-child.exe");
+  strcpy(r->event_id, "savepoint-conflict-alert");
+  assert(edr_local_evidence_cache_save_command_fact(r, "floor-child.exe --first") == 0);
+  EdrCommandFacts conflict_facts = {"floor-child.exe --conflicting", r->parent_cmdline};
+  assert(edr_local_evidence_cache_record_alert_context(r, &conflict_facts) == 1);
+  assert(sqlite3_open(path, &db) == SQLITE_OK);
+  assert(compact_scalar(db, "SELECT COUNT(*) FROM p0_candidates WHERE pid=99102 "
+                            "AND subject_command_fact_id='' AND parent_command_fact_id<>''") == 1);
+  assert(compact_scalar(db, "SELECT COUNT(*) FROM artifacts WHERE artifact_type='process_command_line' "
+                            "AND command_owner_pid=99102 AND upload_status='conflict'") == 1);
+  assert(compact_scalar(db, "SELECT COUNT(*) FROM context_reference_projection WHERE artifact_id LIKE '%:alert_parent_context'") == 1);
+
+  /* (a2) Invalid encoding on subject command fact still commits alert snapshot and returns 1. */
+  r->pid++; r->process_start_key++; r->process_creation_filetime_100ns++;
+  strcpy(r->event_id, "savepoint-badutf8-alert");
+  edr_behavior_bind_parent_context(r);
+  char bad_utf8[] = {'f','l','o','o','r','-','c','h','i','l','d','.','e','x','e',' ',(char)0xff,'\0'};
+  EdrCommandFacts bad_utf8_facts = {bad_utf8, r->parent_cmdline};
+  assert(edr_local_evidence_cache_record_alert_context(r, &bad_utf8_facts) == 1);
+  assert(compact_scalar(db, "SELECT COUNT(*) FROM p0_candidates WHERE pid=99103 "
+                            "AND subject_command_fact_id='' AND parent_command_fact_id<>''") == 1);
+
+  /* (a3) Capacity refusal of subject command fact rolls back ONLY its savepoint,
+   * still commits the smaller alert snapshot, and returns 1. */
+  sqlite3_int64 free_before = (sqlite3_int64)1048576 -
+      compact_scalar(db, "SELECT (page_count-freelist_count)*page_size FROM pragma_page_count,pragma_freelist_count,pragma_page_size");
+  assert(free_before > 100000);
+  compact_exec(db, "CREATE TABLE cmd_cap_pad(b BLOB);");
+  sqlite3_stmt *pad = NULL;
+  assert(sqlite3_prepare_v2(db, "INSERT INTO cmd_cap_pad VALUES(zeroblob(?1));", -1, &pad, NULL) == SQLITE_OK);
+  assert(sqlite3_bind_int64(pad, 1, free_before - 56000) == SQLITE_OK && sqlite3_step(pad) == SQLITE_DONE);
+  sqlite3_finalize(pad);
+  compact_exec(db, "PRAGMA wal_checkpoint(TRUNCATE);");
+  assert(sqlite3_close(db) == SQLITE_OK);
+  db = NULL;
+
+  r->pid++; r->process_start_key++; r->process_creation_filetime_100ns++;
+  strcpy(r->event_id, "savepoint-capacity-alert");
+  edr_behavior_bind_parent_context(r);
+  memcpy(big_cmd, "floor-child.exe ", 16);
+  memset(big_cmd + 16, 'X', 91000u - 16u);
+  big_cmd[91000u] = '\0';
+  EdrEvidenceCacheStatus before_cap, after_cap;
+  edr_local_evidence_cache_get_status(&before_cap);
+  EdrCommandFacts cap_facts = {big_cmd, r->parent_cmdline};
+  assert(edr_local_evidence_cache_record_alert_context(r, &cap_facts) == 1);
+  edr_local_evidence_cache_get_status(&after_cap);
+  assert(after_cap.db_budget_dropped > before_cap.db_budget_dropped);
+  assert(sqlite3_open(path, &db) == SQLITE_OK);
+  assert(compact_scalar(db, "SELECT COUNT(*) FROM p0_candidates WHERE pid=99104 "
+                            "AND subject_command_fact_id=''") == 1);
+  assert(compact_scalar(db, "SELECT COUNT(*) FROM artifacts WHERE artifact_type='process_command_line' "
+                            "AND command_owner_pid=99104") == 0);
+  assert(sqlite3_close(db) == SQLITE_OK);
+  db = NULL;
+  edr_local_evidence_cache_close();
+  assert(edr_local_evidence_cache_test_last_close_sqlite_rc() == SQLITE_OK);
+  cleanup_test_sqlite_path(path);
+
+  /* (b) Repeated open/close cycles across compact & legacy layouts must finalize
+   * every cached statement cleanly so sqlite3_close returns SQLITE_OK. */
+  for (unsigned cycle = 0u; cycle < 6u; ++cycle) {
+    assert((cycle < 3u ? edr_local_evidence_cache_open(path, 16u, 24u)
+                       : test_open_legacy_context(path, 16u, 24u)) == 0);
+    init_floor_parent(r, now + (int64_t)cycle * 1000000LL);
+    snprintf(r->event_id, sizeof(r->event_id), "reopen-cycle-%u", cycle);
+    r->pid = 99200u + cycle;
+    r->process_start_key = 99200u + cycle;
+    r->process_creation_filetime_100ns += cycle * UINT64_C(1000);
+    edr_behavior_bind_parent_context(r);
+    EdrCommandFacts facts = {r->cmdline, r->parent_cmdline};
+    edr_local_evidence_cache_record_behavior(r);
+    assert(edr_local_evidence_cache_record_alert_context(r, &facts) == 0);
+    EdrBehaviorRecord post = *r;
+    post.type = EDR_EVENT_FILE_WRITE;
+    post.priority = 2u;
+    post.event_time_ns += 500000LL;
+    snprintf(post.event_id, sizeof(post.event_id), "reopen-cycle-post-%u", cycle);
+    snprintf(post.file_path, sizeof(post.file_path), "C:/synthetic/reopen_%u.bin", cycle);
+    edr_local_evidence_cache_record_behavior(&post);
+    EdrParentContextQuery q = floor_query(r, now + (int64_t)cycle * 1000000LL);
+    char out[4096];
+    assert(edr_local_evidence_cache_query_parent_context_json(&q, out, sizeof(out)) == 0);
+    edr_local_evidence_cache_close();
+    assert(edr_local_evidence_cache_test_last_close_sqlite_rc() == SQLITE_OK);
+  }
+
+  edr_pt_cache_shutdown();
+  edr_local_evidence_cache_test_set_retention_monotonic_ms(-1);
+  edr_local_evidence_cache_test_set_now_unix_ns(0);
+  cleanup_test_sqlite_path(path);
+  free(big_cmd);
+  free(r);
+}
+
 static void sliced_live_owner_hash(sqlite3 *db, char hash[65]) {
   sqlite3_stmt *st = NULL;
   assert(sqlite3_prepare_v2(db,
@@ -16670,6 +16783,7 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("context", test_alert_parent_floor_clock_and_identity());
   RUN_CACHE_CASE("context", test_alert_parent_floor_invalid_clock_and_legacy_guards());
   RUN_CACHE_CASE("context", test_alert_parent_floor_post_commit_clock_regression());
+  RUN_CACHE_CASE("context", test_alert_command_fact_savepoint_and_reopen_stmt_cleanup());
   RUN_CACHE_CASE("context", test_candidate_live_size_query_failure_is_storage());
   RUN_CACHE_CASE("retention", test_pressure_continuation_postwrite_refusal(0));
   RUN_CACHE_CASE("retention", test_pressure_continuation_postwrite_refusal(1));

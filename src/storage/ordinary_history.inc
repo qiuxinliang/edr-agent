@@ -100,6 +100,7 @@ static int ordinary_history_ensure_open_locked(void) {
   const char *ddl =
       "PRAGMA journal_mode=WAL;"
       "PRAGMA synchronous=NORMAL;"
+      "PRAGMA cache_size=-2048;"
       "CREATE TABLE IF NOT EXISTS ordinary_events ("
       "id INTEGER PRIMARY KEY AUTOINCREMENT,"
       "boot_id TEXT NOT NULL,"
