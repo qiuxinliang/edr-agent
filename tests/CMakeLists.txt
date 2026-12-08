@@ -2873,3 +2873,23 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_linux_file_writer_launcher.py)
   set_tests_properties(linux_file_writer_launcher PROPERTIES TIMEOUT 20)
 endif()
+
+add_executable(test_http_backoff
+  ${CMAKE_CURRENT_SOURCE_DIR}/test_http_backoff.c
+  ${CMAKE_SOURCE_DIR}/src/transport/http_backoff.c)
+target_include_directories(test_http_backoff PRIVATE ${CMAKE_SOURCE_DIR}/include)
+if(UNIX)
+  target_link_libraries(test_http_backoff PRIVATE m)
+endif()
+edr_apply_test_warnings(test_http_backoff)
+add_test(NAME http_backoff_contract COMMAND test_http_backoff)
+
+add_executable(test_local_baseline
+  ${CMAKE_CURRENT_SOURCE_DIR}/test_local_baseline.c
+  ${CMAKE_SOURCE_DIR}/src/storage/local_baseline.c)
+target_include_directories(test_local_baseline PRIVATE ${CMAKE_SOURCE_DIR}/include)
+if(UNIX)
+  target_link_libraries(test_local_baseline PRIVATE m)
+endif()
+edr_apply_test_warnings(test_local_baseline)
+add_test(NAME local_baseline_sidecar_contract COMMAND test_local_baseline)

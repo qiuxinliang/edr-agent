@@ -545,11 +545,13 @@ set(EDR_AGENT_SOURCES
   src/transport/ingest_http.c
   src/transport/request_signing.c
   src/transport/http_retry.c
+  src/transport/http_backoff.c
   src/transport/transport_v2.c
   src/transport/transport_stub.c
   src/storage/queue_sqlite.c
   src/storage/queue_maintenance.c
   src/storage/local_evidence_cache.c
+  src/storage/local_baseline.c
   src/storage/evidence_context_store.c
   src/storage/evidence_cache_migration.c
   src/storage/evidence_cache_maintenance_win.c
