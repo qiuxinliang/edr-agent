@@ -63,6 +63,7 @@ struct EdrLocalBaselineEngine {
   /* Per-window contribution cap (anti-flooding poisoning) */
   uint64_t last_family_hash;
   uint32_t last_family_window_cnt;
+  uint32_t matured_samples;
 };
 
 static uint64_t splitmix64(uint64_t *state) {
@@ -278,12 +279,18 @@ void edr_local_baseline_evaluate(EdrLocalBaselineEngine *eng,
   /* Anti-poisoning admission gating:
      1) Never admit if baseline is frozen due to suspicious drift
      2) Never admit if hard ATT&CK prior triggered
-     3) Require trusted code signature and nominal score < 0.25
+     3) Require trusted code signature and either:
+        - steady state: nominal score < 0.25
+        - cold-start bootstrap (matured_samples < 512): zero hard IOA and static_heur <= 0.10
      4) Enforce per-family contribution cap per window */
+  int cold_bootstrap = (eng->matured_samples < 512u &&
+                        obs->hard_ioa_score == 0.0f &&
+                        obs->static_heur_score <= 0.08f &&
+                        (eng->matured_samples < 64u || out->total_score < 0.35f));
   if (eng->state != EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT &&
       !out->hard_prior_shortcircuit &&
       obs->signer_trusted &&
-      out->total_score < 0.25f) {
+      (out->total_score < 0.25f || cold_bootstrap)) {
     if (obs->child_family_hash == eng->last_family_hash) {
       if (eng->last_family_window_cnt >= MAX_FAMILY_CONTRIB_PER_WINDOW) {
         return;
@@ -292,6 +299,13 @@ void edr_local_baseline_evaluate(EdrLocalBaselineEngine *eng,
     } else {
       eng->last_family_hash = obs->child_family_hash;
       eng->last_family_window_cnt = 1u;
+    }
+
+    if (cold_bootstrap) {
+      (void)hst_score_and_optionally_update(eng, obs->features, 1);
+      cms_update(eng, obs->cms_keys, obs->cms_present, now_sec);
+      markov_update(eng, obs->parent_family_hash, obs->child_family_hash, now_sec);
+      eng->matured_samples++;
     }
 
     StagingEntry *slot = &eng->staging[eng->staging_head % EDR_BASELINE_STAGING_CAP];
@@ -319,6 +333,7 @@ size_t edr_local_baseline_mature_staging(EdrLocalBaselineEngine *eng, int64_t no
     cms_update(eng, e->cms_keys, e->cms_present, now_sec);
     markov_update(eng, e->parent_hash, e->child_hash, now_sec);
     e->active = 0u;
+    eng->matured_samples++;
     matured++;
   }
   return matured;
@@ -339,6 +354,10 @@ size_t edr_local_baseline_rollback_on_alert(EdrLocalBaselineEngine *eng, int64_t
 
 EdrBaselineState edr_local_baseline_get_state(const EdrLocalBaselineEngine *eng) {
   return eng ? eng->state : EDR_BASELINE_STATE_WARMING_UP;
+}
+
+uint32_t edr_local_baseline_matured_samples(const EdrLocalBaselineEngine *eng) {
+  return eng ? eng->matured_samples : 0u;
 }
 
 #define EDR_BASELINE_CKPT_MAGIC   0x45445242u /* "EDRB" */

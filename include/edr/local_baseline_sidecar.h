@@ -62,12 +62,19 @@ typedef struct {
   uint64_t matured_count;
   uint64_t rollback_count;
   uint64_t checkpoint_saves;
+  uint64_t anomaly_count;
   int64_t last_event_ns;
   int64_t last_checkpoint_ns;
+  int64_t peak_event_ns;
   float last_total_score;
   float last_hst_score;
   float last_markov_score;
   float last_cms_score;
+  float peak_total_score;
+  float peak_hst_score;
+  float peak_markov_score;
+  float peak_cms_score;
+  char peak_process[64];
   uint8_t last_drift_triggered;
   uint8_t sidecar_open;
   EdrBaselineState state;
@@ -78,6 +85,9 @@ int edr_local_baseline_runtime_init(const char *evidence_cache_path,
                                     const char *cohort_tag);
 int edr_local_baseline_runtime_evaluate(const EdrBaselineObservation *obs,
                                         EdrBaselineVerdict *out);
+int edr_local_baseline_runtime_evaluate_named(const EdrBaselineObservation *obs,
+                                              const char *process_name,
+                                              EdrBaselineVerdict *out);
 void edr_local_baseline_runtime_on_alert(int64_t now_ns);
 size_t edr_local_baseline_runtime_tick(int64_t now_ns);
 int edr_local_baseline_runtime_get_stats(EdrLocalBaselineRuntimeStats *out);

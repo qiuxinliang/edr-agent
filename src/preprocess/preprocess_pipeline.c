@@ -1636,10 +1636,21 @@ static void edr_preprocess_feed_local_baseline(const EdrBehaviorRecord *br) {
                          : 0.0f;
 
   obs.hard_ioa_score = 0.0f;
-  obs.static_heur_score = br->encoded_command_type[0] ? 0.35f : 0.05f;
+  float heur = 0.03f;
+  if (br->encoded_command_type[0]) heur += 0.30f;
+  if (br->file_target_has_motw) heur += 0.25f;
+  if (br->ransom_content_sampled && br->ransom_content_entropy >= 7.2f) heur += 0.25f;
+  if (cmd_len >= 180u && obs.features[2] >= 0.22f) heur += 0.20f;
+  if (br->process_chain_depth >= 5u) heur += 0.15f;
+  if (br->net_dport >= 10000u) heur += 0.15f;
+  if (br->type == EDR_EVENT_DLL_LOAD && br->file_path[0] && !baseline_path_is_system_trusted(br->file_path)) {
+    heur += 0.25f;
+  }
+  if (heur > 1.0f) heur = 1.0f;
+  obs.static_heur_score = heur;
   obs.signer_trusted = (uint8_t)(br->cert_revoked_ancestor == 0u &&
                                  baseline_path_is_system_trusted(child_id));
-  (void)edr_local_baseline_runtime_evaluate(&obs, &verdict);
+  (void)edr_local_baseline_runtime_evaluate_named(&obs, child_id, &verdict);
 }
 
 /* Continue from the original captured actor, not a fresh PID/path lookup. */

@@ -445,8 +445,27 @@ int edr_local_baseline_runtime_init(const char *evidence_cache_path,
   return 0;
 }
 
-int edr_local_baseline_runtime_evaluate(const EdrBaselineObservation *obs,
-                                        EdrBaselineVerdict *out) {
+static void sanitize_process_basename(const char *src, char *dst, size_t cap) {
+  if (!dst || cap == 0u) return;
+  dst[0] = '\0';
+  if (!src || !src[0]) return;
+  const char *last_fwd = strrchr(src, '/');
+  const char *last_bck = strrchr(src, '\\');
+  const char *base = last_fwd > last_bck ? last_fwd + 1 : (last_bck ? last_bck + 1 : src);
+  size_t j = 0u;
+  for (size_t i = 0u; base[i] && j + 1u < cap; ++i) {
+    unsigned char c = (unsigned char)base[i];
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+      dst[j++] = (char)c;
+    }
+  }
+  dst[j] = '\0';
+}
+
+int edr_local_baseline_runtime_evaluate_named(const EdrBaselineObservation *obs,
+                                              const char *process_name,
+                                              EdrBaselineVerdict *out) {
   if (!obs || !out) {
     return -1;
   }
@@ -465,16 +484,52 @@ int edr_local_baseline_runtime_evaluate(const EdrBaselineObservation *obs,
   if (out->admitted_to_staging) {
     s_rt_stats.staging_admitted_count++;
   }
-  s_rt_stats.last_event_ns = obs->event_ns > 0 ? obs->event_ns : baseline_now_ns();
+  uint32_t matured = edr_local_baseline_matured_samples(s_rt_eng);
+  if ((uint64_t)matured > s_rt_stats.matured_count) {
+    s_rt_stats.matured_count = (uint64_t)matured;
+  }
+  int64_t ev_ns = obs->event_ns > 0 ? obs->event_ns : baseline_now_ns();
+  s_rt_stats.last_event_ns = ev_ns;
   s_rt_stats.last_total_score = out->total_score;
   s_rt_stats.last_hst_score = out->hst_score;
   s_rt_stats.last_markov_score = out->markov_score;
   s_rt_stats.last_cms_score = out->cms_score;
   s_rt_stats.last_drift_triggered = out->drift_triggered;
   s_rt_stats.state = out->state;
+  /* Once warmup has >= 32 matured samples, track P0-evasive local-baseline anomalies
+   * (total_score >= 0.40 without hard IOA short-circuit) and retain peak anomaly context. */
+  if (matured >= 32u && obs->hard_ioa_score < 0.5f && out->total_score >= 0.40f) {
+    s_rt_stats.anomaly_count++;
+    if (out->total_score >= s_rt_stats.peak_total_score) {
+      s_rt_stats.peak_total_score = out->total_score;
+      s_rt_stats.peak_hst_score = out->hst_score;
+      s_rt_stats.peak_markov_score = out->markov_score;
+      s_rt_stats.peak_cms_score = out->cms_score;
+      s_rt_stats.peak_event_ns = ev_ns;
+      sanitize_process_basename(process_name, s_rt_stats.peak_process, sizeof(s_rt_stats.peak_process));
+    }
+    if (s_rt_stats.anomaly_count <= 5u || (s_rt_stats.anomaly_count & (s_rt_stats.anomaly_count - 1u)) == 0u) {
+      char proc_buf[64];
+      sanitize_process_basename(process_name, proc_buf, sizeof(proc_buf));
+      fprintf(stderr,
+              "[local_baseline][anomaly] count=%llu proc=%s total=%.4f hst=%.3f markov=%.3f cms=%.3f matured=%u\n",
+              (unsigned long long)s_rt_stats.anomaly_count,
+              proc_buf[0] ? proc_buf : "unknown",
+              (double)out->total_score,
+              (double)out->hst_score,
+              (double)out->markov_score,
+              (double)out->cms_score,
+              (unsigned)matured);
+    }
+  }
   s_rt_dirty = 1;
   RT_UNLOCK();
   return 0;
+}
+
+int edr_local_baseline_runtime_evaluate(const EdrBaselineObservation *obs,
+                                        EdrBaselineVerdict *out) {
+  return edr_local_baseline_runtime_evaluate_named(obs, NULL, out);
 }
 
 void edr_local_baseline_runtime_on_alert(int64_t now_ns) {
@@ -576,10 +631,17 @@ int edr_local_baseline_runtime_snapshot_json(char *out, size_t out_cap) {
       "\"matured_count\":%llu,"
       "\"rollback_count\":%llu,"
       "\"checkpoint_saves\":%llu,"
+      "\"anomaly_count\":%llu,"
       "\"last_total_score\":%.4f,"
       "\"last_hst_score\":%.4f,"
       "\"last_markov_score\":%.4f,"
       "\"last_cms_score\":%.4f,"
+      "\"peak_total_score\":%.4f,"
+      "\"peak_hst_score\":%.4f,"
+      "\"peak_markov_score\":%.4f,"
+      "\"peak_cms_score\":%.4f,"
+      "\"peak_process\":\"%s\","
+      "\"peak_event_ns\":%lld,"
       "\"last_drift_triggered\":%s,"
       "\"last_event_ns\":%lld,"
       "\"last_checkpoint_ns\":%lld}",
@@ -594,10 +656,17 @@ int edr_local_baseline_runtime_snapshot_json(char *out, size_t out_cap) {
       (unsigned long long)s_rt_stats.matured_count,
       (unsigned long long)s_rt_stats.rollback_count,
       (unsigned long long)s_rt_stats.checkpoint_saves,
+      (unsigned long long)s_rt_stats.anomaly_count,
       (double)s_rt_stats.last_total_score,
       (double)s_rt_stats.last_hst_score,
       (double)s_rt_stats.last_markov_score,
       (double)s_rt_stats.last_cms_score,
+      (double)s_rt_stats.peak_total_score,
+      (double)s_rt_stats.peak_hst_score,
+      (double)s_rt_stats.peak_markov_score,
+      (double)s_rt_stats.peak_cms_score,
+      s_rt_stats.peak_process,
+      (long long)s_rt_stats.peak_event_ns,
       s_rt_stats.last_drift_triggered ? "true" : "false",
       (long long)s_rt_stats.last_event_ns,
       (long long)s_rt_stats.last_checkpoint_ns);

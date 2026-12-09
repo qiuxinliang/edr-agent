@@ -232,14 +232,19 @@ static int result_typed(const char *type,const char *command_id,const cJSON *bod
     if(!typed_enum(body,"status","ok|uninitialized",0))return -1;
     if(!typed_enum(body,"state","WARMING_UP|ADAPTIVE_ACTIVE|BENIGN_DRIFT_ADAPTING|FROZEN_SUSPICIOUS_DRIFT",0))return -1;
     cJSON *obj=typed_fields(body,
-        "schema|status|state|cohort",
-        "engine_bytes|evaluated_count|benign_evaluated_count|alert_evaluated_count|staging_admitted_count|matured_count|rollback_count|checkpoint_saves",
+        "schema|status|state|cohort|peak_process",
+        "engine_bytes|evaluated_count|benign_evaluated_count|alert_evaluated_count|staging_admitted_count|matured_count|rollback_count|checkpoint_saves|anomaly_count",
         "sidecar_open|last_drift_triggered");
     if(!obj)return -1;
     if(!typed_real(obj,body,"last_total_score",10.0) ||
         !typed_real(obj,body,"last_hst_score",10.0) ||
         !typed_real(obj,body,"last_markov_score",10.0) ||
         !typed_real(obj,body,"last_cms_score",10.0) ||
+        !typed_real(obj,body,"peak_total_score",10.0) ||
+        !typed_real(obj,body,"peak_hst_score",10.0) ||
+        !typed_real(obj,body,"peak_markov_score",10.0) ||
+        !typed_real(obj,body,"peak_cms_score",10.0) ||
+        !typed_real(obj,body,"peak_event_ns",9e18) ||
         !typed_real(obj,body,"last_event_ns",9e18) ||
         !typed_real(obj,body,"last_checkpoint_ns",9e18)) {
       cJSON_Delete(obj);return -1;

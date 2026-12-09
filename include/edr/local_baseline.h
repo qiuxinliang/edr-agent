@@ -89,6 +89,7 @@ size_t edr_local_baseline_mature_staging(EdrLocalBaselineEngine *eng, int64_t no
 size_t edr_local_baseline_rollback_on_alert(EdrLocalBaselineEngine *eng, int64_t now_ns);
 
 EdrBaselineState edr_local_baseline_get_state(const EdrLocalBaselineEngine *eng);
+uint32_t edr_local_baseline_matured_samples(const EdrLocalBaselineEngine *eng);
 
 /* 独立 Sidecar 原子检查点持久化（临时文件 + rename，带 magic/version/FNV-64 完整性校验） */
 int edr_local_baseline_save_file(const EdrLocalBaselineEngine *eng, const char *path);
