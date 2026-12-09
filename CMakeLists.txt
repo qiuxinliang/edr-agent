@@ -602,6 +602,7 @@ set(EDR_AGENT_SOURCES
   src/attack_surface/attack_surface_egress.c
   src/attack_surface/attack_surface_inventory.c
   src/attack_surface/security_policy_collect.c
+  src/attack_surface/host_profile_collect.c
   src/self_protect/self_protect.c
   src/self_protect/heartbeat.c
   src/self_protect/watchdog.c

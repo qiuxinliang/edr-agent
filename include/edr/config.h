@@ -326,6 +326,7 @@ typedef struct EdrConfig {
     bool software_enabled;
     bool defender_enabled;
     bool egress_enabled;
+    bool host_profile_enabled;
     uint32_t port_interval_s;
     uint32_t conn_interval_s;
     uint32_t service_interval_s;
@@ -351,6 +352,12 @@ typedef struct EdrConfig {
      */
     uint32_t win_listen_cache_ttl_ms;
   } attack_surface;
+
+  /** Phase 2 主机登录异常监测 (`[auth_monitor]`) */
+  struct {
+    bool logon_anomaly_enabled;
+    uint32_t brute_force_threshold;
+  } auth_monitor;
 
   /** §9 自保护 */
   struct {

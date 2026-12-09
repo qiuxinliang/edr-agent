@@ -283,6 +283,41 @@ typedef struct {
 } EdrSecurity4624Event;
 
 typedef struct {
+  uint32_t logon_type;
+  char target_username[256];
+  char target_domain[256];
+  char ip_address[64];
+  char workstation_name[128];
+  char status[32];
+  char sub_status[32];
+  char failure_reason[64];
+  char logon_process[64];
+  char subject_logon_id[64];
+  uint8_t truncated;
+} EdrSecurity4625Event;
+
+typedef struct {
+  char subject_username[256];
+  char subject_domain[256];
+  char subject_logon_id[64];
+  char target_username[256];
+  char target_domain[256];
+  char target_server_name[256];
+  char ip_address[64];
+  char process_name[512];
+  uint8_t truncated;
+} EdrSecurity4648Event;
+
+typedef struct {
+  char subject_user_sid[256];
+  char subject_username[256];
+  char subject_domain[256];
+  char subject_logon_id[64];
+  char privilege_list[1024];
+  uint8_t truncated;
+} EdrSecurity4672Event;
+
+typedef struct {
   char service_name[256];
   char image_path[1024];
   char service_type[64];
@@ -365,6 +400,96 @@ static inline int edr_security_parse_4624(const char *xml, EdrSecurity4624Event 
                                      sizeof(out->subject_logon_id), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
     out->truncated = 1u;
   return 0;
+}
+
+static inline int edr_security_parse_4625(const char *xml, EdrSecurity4625Event *out) {
+  if (!xml || !out) return -1;
+  memset(out, 0, sizeof(*out));
+  char lt[16] = "";
+  EdrSecurityXmlTextStatus st = edr_security_xml_read_data(
+      xml, "LogonType", lt, sizeof(lt), NULL, NULL, 1);
+  if (st == EDR_SECURITY_XML_TEXT_COMPLETE) {
+    out->logon_type = (uint32_t)edr_registry_transition_decimal(lt, strlen(lt));
+  }
+  if (edr_security_xml_get_data_utf8(xml, "TargetUserName", out->target_username,
+                                     sizeof(out->target_username), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "TargetDomainName", out->target_domain,
+                                     sizeof(out->target_domain), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "IpAddress", out->ip_address,
+                                     sizeof(out->ip_address), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "WorkstationName", out->workstation_name,
+                                     sizeof(out->workstation_name), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "Status", out->status,
+                                     sizeof(out->status), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "SubStatus", out->sub_status,
+                                     sizeof(out->sub_status), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "FailureReason", out->failure_reason,
+                                     sizeof(out->failure_reason), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "LogonProcessName", out->logon_process,
+                                     sizeof(out->logon_process), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "SubjectLogonId", out->subject_logon_id,
+                                     sizeof(out->subject_logon_id), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  return out->target_username[0] || out->ip_address[0] ? 0 : -1;
+}
+
+static inline int edr_security_parse_4648(const char *xml, EdrSecurity4648Event *out) {
+  if (!xml || !out) return -1;
+  memset(out, 0, sizeof(*out));
+  if (edr_security_xml_get_data_utf8(xml, "SubjectUserName", out->subject_username,
+                                     sizeof(out->subject_username), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "SubjectDomainName", out->subject_domain,
+                                     sizeof(out->subject_domain), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "SubjectLogonId", out->subject_logon_id,
+                                     sizeof(out->subject_logon_id), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "TargetUserName", out->target_username,
+                                     sizeof(out->target_username), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "TargetDomainName", out->target_domain,
+                                     sizeof(out->target_domain), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "TargetServerName", out->target_server_name,
+                                     sizeof(out->target_server_name), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "IpAddress", out->ip_address,
+                                     sizeof(out->ip_address), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "ProcessName", out->process_name,
+                                     sizeof(out->process_name), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  return out->target_username[0] || out->target_server_name[0] ? 0 : -1;
+}
+
+static inline int edr_security_parse_4672(const char *xml, EdrSecurity4672Event *out) {
+  if (!xml || !out) return -1;
+  memset(out, 0, sizeof(*out));
+  if (edr_security_xml_get_data_utf8(xml, "SubjectUserSid", out->subject_user_sid,
+                                     sizeof(out->subject_user_sid), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "SubjectUserName", out->subject_username,
+                                     sizeof(out->subject_username), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "SubjectDomainName", out->subject_domain,
+                                     sizeof(out->subject_domain), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "SubjectLogonId", out->subject_logon_id,
+                                     sizeof(out->subject_logon_id), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_utf8(xml, "PrivilegeList", out->privilege_list,
+                                     sizeof(out->privilege_list), NULL) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  return out->subject_username[0] || out->subject_user_sid[0] ? 0 : -1;
 }
 
 static inline int edr_security_parse_service_install(

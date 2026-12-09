@@ -225,6 +225,62 @@ static int verify_phase1_ds2_ds3_ds4_xml_and_slots(void) {
   return 1;
 }
 
+static int verify_auth_4625_4648_4672(void) {
+  const char *xml_4625 =
+      "<Event><EventData>"
+      "<Data Name='TargetUserName'>Administrator</Data>"
+      "<Data Name='TargetDomainName'>CORP</Data>"
+      "<Data Name='LogonType'>10</Data>"
+      "<Data Name='IpAddress'>10.20.30.40</Data>"
+      "<Data Name='WorkstationName'>JUMP01</Data>"
+      "<Data Name='Status'>0xc000006d</Data>"
+      "<Data Name='SubStatus'>0xc000006a</Data>"
+      "<Data Name='FailureReason'>%%2313</Data>"
+      "<Data Name='LogonProcessName'>User32 </Data>"
+      "</EventData></Event>";
+  EdrSecurity4625Event ev25;
+  if (edr_security_parse_4625(xml_4625, &ev25) != 0 ||
+      ev25.logon_type != 10u ||
+      strcmp(ev25.target_username, "Administrator") != 0 ||
+      strcmp(ev25.ip_address, "10.20.30.40") != 0 ||
+      strcmp(ev25.sub_status, "0xc000006a") != 0)
+    return 0;
+
+  const char *xml_4648 =
+      "<Event><EventData>"
+      "<Data Name='SubjectUserName'>alice</Data>"
+      "<Data Name='SubjectDomainName'>CORP</Data>"
+      "<Data Name='SubjectLogonId'>0x4a21</Data>"
+      "<Data Name='TargetUserName'>svc_backup</Data>"
+      "<Data Name='TargetDomainName'>CORP</Data>"
+      "<Data Name='TargetServerName'>dc01.corp.local</Data>"
+      "<Data Name='IpAddress'>10.0.0.12</Data>"
+      "<Data Name='ProcessName'>C:\\Windows\\System32\\runas.exe</Data>"
+      "</EventData></Event>";
+  EdrSecurity4648Event ev48;
+  if (edr_security_parse_4648(xml_4648, &ev48) != 0 ||
+      strcmp(ev48.subject_username, "alice") != 0 ||
+      strcmp(ev48.target_username, "svc_backup") != 0 ||
+      strcmp(ev48.target_server_name, "dc01.corp.local") != 0 ||
+      strcmp(ev48.process_name, "C:\\Windows\\System32\\runas.exe") != 0)
+    return 0;
+
+  const char *xml_4672 =
+      "<Event><EventData>"
+      "<Data Name='SubjectUserSid'>S-1-5-21-100-500</Data>"
+      "<Data Name='SubjectUserName'>admin</Data>"
+      "<Data Name='SubjectDomainName'>CORP</Data>"
+      "<Data Name='SubjectLogonId'>0x5b01</Data>"
+      "<Data Name='PrivilegeList'>SeDebugPrivilege SeBackupPrivilege</Data>"
+      "</EventData></Event>";
+  EdrSecurity4672Event ev72;
+  if (edr_security_parse_4672(xml_4672, &ev72) != 0 ||
+      strcmp(ev72.subject_username, "admin") != 0 ||
+      strstr(ev72.privilege_list, "SeDebugPrivilege") == NULL)
+    return 0;
+  return 1;
+}
+
 int main(void) {
   char name[512], xml[1024], input[513];
   memset(input, 'v', 511);
@@ -260,5 +316,6 @@ int main(void) {
                                             "ObjectName", name, sizeof(name))) return 1;
   return verify_long_command_line() && verify_entities_and_bounds() &&
          verify_registry_operation() && verify_wp2_persistence_xml() &&
-         verify_phase1_ds2_ds3_ds4_xml_and_slots() ? 0 : 1;
+         verify_phase1_ds2_ds3_ds4_xml_and_slots() &&
+         verify_auth_4625_4648_4672() ? 0 : 1;
 }

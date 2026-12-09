@@ -80,6 +80,20 @@ static int as_policy(const cJSON *o,int enabled) {
     } else return 0;
   }return 1;
 }
+static int as_host_profile(const cJSON *o) {
+  if (!cJSON_IsObject(o)) return 0;
+  const cJSON *v;
+  cJSON_ArrayForEach(v, o) {
+    if (!strcmp(v->string, "os")) {
+      if (!as_fields(v, "family|productName|displayName|edition|version|build|kernel|arch|productType|installationType", "ubr", "", "", "")) return 0;
+    } else if (!strcmp(v->string, "hardware")) {
+      if (!as_fields(v, "cpuModel|vendor|productModel|chassisType|virtualization", "cpuCores|cpuLogical|memoryTotalMb", "hasBattery|isVirtual|isContainer", "", "")) return 0;
+    } else if (!strcmp(v->string, "domain")) {
+      if (!as_fields(v, "joinType|domainName|forestName|dcName|source", "", "joined|isDomainController", "", "")) return 0;
+    } else return 0;
+  }
+  return 1;
+}
 static int as_timestamp(const cJSON *value, const EdrEgressTaskScope *scope) {
   if (!as_string(value) || strlen(value->valuestring) != 20) return 0;
   const char *s = value->valuestring;
@@ -156,6 +170,7 @@ static int validate_attack_surface(const char *path,const char *ct,const void *b
       if(!as_rows(v,k)||(!(mask&required_bit)&&cJSON_GetArraySize(v)))goto done;
     } else if(!strcmp(k,"policy")){if(!cJSON_IsObject(v)||cJSON_GetArraySize(v))goto done;}
     else if(!strcmp(k,"securityPolicy")){if(!as_policy(v,(mask&128u)!=0))goto done;}
+    else if(!strcmp(k,"hostProfile")){if(!as_host_profile(v))goto done;}
     else if(!strcmp(k,"firewall")){if(!as_fields(v,"profile","approximateRuleCount","enabled","notes","profile|approximateRuleCount|enabled"))goto done;}
     else goto done;
   }

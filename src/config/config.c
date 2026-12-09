@@ -2198,6 +2198,12 @@ static void edr_config_clamp(EdrConfig *cfg) {
   if (cfg->attack_surface.win_listen_cache_ttl_ms > 300000u) {
     cfg->attack_surface.win_listen_cache_ttl_ms = 300000u;
   }
+  if (cfg->auth_monitor.brute_force_threshold < 3u) {
+    cfg->auth_monitor.brute_force_threshold = 3u;
+  }
+  if (cfg->auth_monitor.brute_force_threshold > 100u) {
+    cfg->auth_monitor.brute_force_threshold = 100u;
+  }
 
   if (cfg->ave.l4_realtime_anomaly_threshold < 0.f) {
     cfg->ave.l4_realtime_anomaly_threshold = 0.f;
@@ -2532,6 +2538,7 @@ void edr_config_apply_defaults(EdrConfig *cfg) {
   cfg->attack_surface.software_enabled = true;
   cfg->attack_surface.defender_enabled = true;
   cfg->attack_surface.egress_enabled = true;
+  cfg->attack_surface.host_profile_enabled = true;
   cfg->attack_surface.port_interval_s = 300u;
   cfg->attack_surface.conn_interval_s = 300u;
   cfg->attack_surface.service_interval_s = 600u;
@@ -2548,6 +2555,8 @@ void edr_config_apply_defaults(EdrConfig *cfg) {
   cfg->attack_surface.etw_refresh_triggers_snapshot = true;
   cfg->attack_surface.etw_refresh_debounce_s = 8u;
   cfg->attack_surface.win_listen_cache_ttl_ms = 2000u;
+  cfg->auth_monitor.logon_anomaly_enabled = true;
+  cfg->auth_monitor.brute_force_threshold = 5u;
 
   cfg->self_protect.anti_debug = false;
   cfg->self_protect.job_object_windows = false;
@@ -2834,6 +2843,7 @@ static void load_attack_surface(toml_table_t *t, EdrConfig *cfg) {
   policy_bool_value(t, "software_enabled", &cfg->attack_surface.software_enabled);
   policy_bool_value(t, "defender_enabled", &cfg->attack_surface.defender_enabled);
   policy_bool_value(t, "egress_enabled", &cfg->attack_surface.egress_enabled);
+  policy_bool_value(t, "host_profile_enabled", &cfg->attack_surface.host_profile_enabled);
   {
     toml_datum_t d = toml_int_in(t, "port_interval_s");
     if (d.ok && d.u.i > 0 && d.u.i <= 0x7fffffffLL) {
@@ -3202,6 +3212,16 @@ EdrError edr_config_load(const char *path, EdrConfig *cfg) {
     }
   }
   {
+    toml_table_t *t = toml_table_in(root, "auth_monitor");
+    if (t) {
+      policy_bool_value(t, "logon_anomaly_enabled", &cfg->auth_monitor.logon_anomaly_enabled);
+      toml_datum_t d = toml_int_in(t, "brute_force_threshold");
+      if (d.ok && d.u.i >= 1 && d.u.i <= 1000) {
+        cfg->auth_monitor.brute_force_threshold = (uint32_t)d.u.i;
+      }
+    }
+  }
+  {
     toml_table_t *t = toml_table_in(root, "self_protect");
     if (t) {
       load_self_protect(t, cfg);
@@ -3482,6 +3502,9 @@ static const PolicyField policy_fields[] = {
   POLICY_FIELD("attack_surface", "software_enabled", attack_surface.software_enabled, BOOL),
   POLICY_FIELD("attack_surface", "defender_enabled", attack_surface.defender_enabled, BOOL),
   POLICY_FIELD("attack_surface", "egress_enabled", attack_surface.egress_enabled, BOOL),
+  POLICY_FIELD("attack_surface", "host_profile_enabled", attack_surface.host_profile_enabled, BOOL),
+  POLICY_FIELD("auth_monitor", "logon_anomaly_enabled", auth_monitor.logon_anomaly_enabled, BOOL),
+  POLICY_FIELD("auth_monitor", "brute_force_threshold", auth_monitor.brute_force_threshold, U32),
   POLICY_FIELD("attack_surface", "port_interval_s", attack_surface.port_interval_s, U32),
   POLICY_FIELD("attack_surface", "conn_interval_s", attack_surface.conn_interval_s, U32),
   POLICY_FIELD("attack_surface", "service_interval_s", attack_surface.service_interval_s, U32),

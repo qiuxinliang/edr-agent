@@ -308,7 +308,8 @@ endif()
 if(NOT WIN32)
   add_executable(test_attack_surface_policy test_attack_surface_policy.c
     ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_report.c
-    ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_linux.c)
+    ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_linux.c
+    ${CMAKE_SOURCE_DIR}/src/attack_surface/host_profile_collect.c)
   target_link_libraries(test_attack_surface_policy PRIVATE edr_egress_policy Threads::Threads)
   edr_apply_test_warnings(test_attack_surface_policy)
   add_test(NAME attack_surface_policy_preflight COMMAND test_attack_surface_policy)
@@ -317,7 +318,8 @@ if(NOT WIN32)
     ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_linux.c
     ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_inventory.c
     ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_egress.c
-    ${CMAKE_SOURCE_DIR}/src/attack_surface/security_policy_collect.c)
+    ${CMAKE_SOURCE_DIR}/src/attack_surface/security_policy_collect.c
+    ${CMAKE_SOURCE_DIR}/src/attack_surface/host_profile_collect.c)
   target_link_libraries(test_attack_surface_task PRIVATE edr_egress_policy Threads::Threads)
   edr_apply_test_warnings(test_attack_surface_task)
   add_test(NAME attack_surface_signed_task COMMAND test_attack_surface_task)
@@ -865,6 +867,19 @@ if(UNIX)
     ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party/cjson)
   edr_apply_test_warnings(test_security_policy_linux)
   add_test(NAME security_policy_linux COMMAND test_security_policy_linux)
+
+  add_executable(test_host_profile_collect
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_host_profile_collect.c
+    ${CMAKE_SOURCE_DIR}/src/attack_surface/host_profile_collect.c)
+  target_include_directories(test_host_profile_collect PRIVATE ${CMAKE_SOURCE_DIR}/include)
+  edr_apply_test_warnings(test_host_profile_collect)
+  add_test(NAME host_profile_collect COMMAND test_host_profile_collect)
+
+  add_executable(test_linux_auth_parse
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_linux_auth_parse.c)
+  target_include_directories(test_linux_auth_parse PRIVATE ${CMAKE_SOURCE_DIR}/include)
+  edr_apply_test_warnings(test_linux_auth_parse)
+  add_test(NAME linux_auth_parse COMMAND test_linux_auth_parse)
 endif()
 
 add_executable(test_control_stream_lease_contract ${CMAKE_CURRENT_SOURCE_DIR}/test_control_stream_lease_contract.c)

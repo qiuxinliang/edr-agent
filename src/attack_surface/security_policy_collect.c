@@ -454,13 +454,12 @@ static void collect_win_os(EdrSecurityPolicySnap *o) {
     o->os_rdp_nla = (int)(v != 0);
   }
   /* Secure Boot 与防火墙规则在同一个受控 PowerShell 进程中采集。 */
-  char bn[32] = "";
+  char bn[48] = "";
   char dv[64] = "";
   DWORD bnv = 0;
-  if (reg_dword_wow64(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "CurrentBuild",
-                      &bnv) == 0) {
-    snprintf(bn, sizeof(bn), "%lu", (unsigned long)bnv);
-  }
+  DWORD ubrv = 0;
+  int ubr_ok = reg_dword_wow64(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "UBR",
+                               &ubrv) == 0;
   HKEY h = NULL;
   if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", 0,
                     KEY_READ | KEY_WOW64_64KEY, &h) == ERROR_SUCCESS) {
@@ -472,7 +471,30 @@ static void collect_win_os(EdrSecurityPolicySnap *o) {
       disp[sizeof(disp) - 1u] = 0;
       snprintf(dv, sizeof(dv), "%s", disp);
     }
+    char cb[32];
+    DWORD cbsz = sizeof(cb);
+    if (RegQueryValueExA(h, "CurrentBuildNumber", NULL, &type, (LPBYTE)cb, &cbsz) == ERROR_SUCCESS &&
+        type == REG_SZ) {
+      cb[sizeof(cb) - 1u] = 0;
+      snprintf(bn, sizeof(bn), "%s", cb);
+    } else {
+      cbsz = sizeof(cb);
+      if (RegQueryValueExA(h, "CurrentBuild", NULL, &type, (LPBYTE)cb, &cbsz) == ERROR_SUCCESS &&
+          type == REG_SZ) {
+        cb[sizeof(cb) - 1u] = 0;
+        snprintf(bn, sizeof(bn), "%s", cb);
+      }
+    }
     RegCloseKey(h);
+  }
+  if (!bn[0] && reg_dword_wow64(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+                                "CurrentBuild", &bnv) == 0) {
+    snprintf(bn, sizeof(bn), "%lu", (unsigned long)bnv);
+  }
+  if (bn[0] && ubr_ok) {
+    char full_bn[48];
+    snprintf(full_bn, sizeof(full_bn), "%.31s.%lu", bn, (unsigned long)ubrv);
+    snprintf(bn, sizeof(bn), "%s", full_bn);
   }
   if (bn[0] || dv[0]) {
     snprintf(o->os_patch, sizeof(o->os_patch), "%s%s%s", dv[0] ? dv : "", (dv[0] && bn[0]) ? " " : "",

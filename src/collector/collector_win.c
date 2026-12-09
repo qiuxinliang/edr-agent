@@ -1868,6 +1868,89 @@ static void edr_persistence_emit_4624(const char *xml, uint64_t event_time_ns,
   (void)edr_push_slot_after_policy(&slot, "security_auth");
 }
 
+static void edr_persistence_emit_4625(const char *xml, uint64_t event_time_ns) {
+  EdrSecurity4625Event ev;
+  if (edr_security_parse_4625(xml, &ev) != 0) return;
+  EdrEventSlot slot;
+  memset(&slot, 0, sizeof(slot));
+  slot.timestamp_ns = event_time_ns ? event_time_ns : edr_monotonic_ns();
+  slot.type = EDR_EVENT_AUTH_FAILED;
+  slot.priority = 0u;
+  slot.p0_critical = 1u;
+  memcpy(slot.data, "ETW1\nprov=sec\neid=4625\nop=0\n",
+         sizeof("ETW1\nprov=sec\neid=4625\nop=0\n"));
+  slot.size = (uint32_t)strlen((const char *)slot.data);
+  char lt[16];
+  snprintf(lt, sizeof(lt), "%u", ev.logon_type);
+  (void)edr_collector_slot_append_kv(&slot, "logon_type", lt);
+  if (ev.target_username[0]) (void)edr_collector_slot_append_kv(&slot, "user", ev.target_username);
+  if (ev.target_domain[0]) (void)edr_collector_slot_append_kv(&slot, "user_domain", ev.target_domain);
+  if (ev.ip_address[0] && strcmp(ev.ip_address, "-") != 0)
+    (void)edr_collector_slot_append_kv(&slot, "src", ev.ip_address);
+  if (ev.status[0]) (void)edr_collector_slot_append_kv(&slot, "status", ev.status);
+  if (ev.sub_status[0]) (void)edr_collector_slot_append_kv(&slot, "sub_status", ev.sub_status);
+  if (ev.subject_logon_id[0])
+    (void)edr_collector_slot_append_kv(&slot, "creator_logon_id", ev.subject_logon_id);
+  if (ev.truncated) (void)edr_collector_slot_append_kv(&slot, "source_truncated", "1");
+  s_health.security_4625_received++;
+  (void)edr_push_slot_after_policy(&slot, "security_4625");
+}
+
+static void edr_persistence_emit_4648(const char *xml, uint64_t event_time_ns) {
+  EdrSecurity4648Event ev;
+  if (edr_security_parse_4648(xml, &ev) != 0) return;
+  if (ev.target_server_name[0] &&
+      (_stricmp(ev.target_server_name, "localhost") == 0 || strcmp(ev.target_server_name, "127.0.0.1") == 0)) {
+    return;
+  }
+  EdrEventSlot slot;
+  memset(&slot, 0, sizeof(slot));
+  slot.timestamp_ns = event_time_ns ? event_time_ns : edr_monotonic_ns();
+  slot.type = EDR_EVENT_AUTH_LOGIN;
+  slot.priority = 0u;
+  slot.p0_critical = 1u;
+  memcpy(slot.data, "ETW1\nprov=sec\neid=4648\nop=0\n",
+         sizeof("ETW1\nprov=sec\neid=4648\nop=0\n"));
+  slot.size = (uint32_t)strlen((const char *)slot.data);
+  (void)edr_collector_slot_append_kv(&slot, "explicit_cred", "1");
+  if (ev.target_username[0]) (void)edr_collector_slot_append_kv(&slot, "user", ev.target_username);
+  if (ev.target_domain[0]) (void)edr_collector_slot_append_kv(&slot, "user_domain", ev.target_domain);
+  if (ev.target_server_name[0]) (void)edr_collector_slot_append_kv(&slot, "target_server", ev.target_server_name);
+  if (ev.ip_address[0] && strcmp(ev.ip_address, "-") != 0)
+    (void)edr_collector_slot_append_kv(&slot, "src", ev.ip_address);
+  if (ev.subject_logon_id[0]) (void)edr_collector_slot_append_kv(&slot, "creator_logon_id", ev.subject_logon_id);
+  if (ev.process_name[0]) (void)edr_collector_slot_append_kv(&slot, "img", ev.process_name);
+  if (ev.truncated) (void)edr_collector_slot_append_kv(&slot, "source_truncated", "1");
+  s_health.security_4648_received++;
+  (void)edr_push_slot_after_policy(&slot, "security_4648");
+}
+
+static void edr_persistence_emit_4672(const char *xml, uint64_t event_time_ns) {
+  EdrSecurity4672Event ev;
+  if (edr_security_parse_4672(xml, &ev) != 0) return;
+  if (!strcmp(ev.subject_user_sid, "S-1-5-18") || !strcmp(ev.subject_user_sid, "S-1-5-19") ||
+      !strcmp(ev.subject_user_sid, "S-1-5-20")) {
+    return;
+  }
+  EdrEventSlot slot;
+  memset(&slot, 0, sizeof(slot));
+  slot.timestamp_ns = event_time_ns ? event_time_ns : edr_monotonic_ns();
+  slot.type = EDR_EVENT_AUTH_PRIVILEGE_ESC;
+  slot.priority = 1u;
+  slot.p0_critical = 1u;
+  memcpy(slot.data, "ETW1\nprov=sec\neid=4672\nop=0\n",
+         sizeof("ETW1\nprov=sec\neid=4672\nop=0\n"));
+  slot.size = (uint32_t)strlen((const char *)slot.data);
+  if (ev.subject_username[0]) (void)edr_collector_slot_append_kv(&slot, "user", ev.subject_username);
+  if (ev.subject_domain[0]) (void)edr_collector_slot_append_kv(&slot, "user_domain", ev.subject_domain);
+  if (ev.subject_user_sid[0]) (void)edr_collector_slot_append_kv(&slot, "user_sid", ev.subject_user_sid);
+  if (ev.subject_logon_id[0]) (void)edr_collector_slot_append_kv(&slot, "logon_id", ev.subject_logon_id);
+  if (ev.privilege_list[0]) (void)edr_collector_slot_append_kv(&slot, "privileges", ev.privilege_list);
+  if (ev.truncated) (void)edr_collector_slot_append_kv(&slot, "source_truncated", "1");
+  s_health.security_4672_received++;
+  (void)edr_push_slot_after_policy(&slot, "security_4672");
+}
+
 static void edr_persistence_emit_service(const char *xml, uint64_t event_time_ns,
                                          int is_7045) {
   EdrSecurityServiceInstallEvent ev;
@@ -1965,6 +2048,12 @@ static DWORD WINAPI edr_security_persistence_callback(EVT_SUBSCRIBE_NOTIFY_ACTIO
   unsigned eid = edr_xml_event_id(xml);
   if (eid == 4624u || eid == 4634u || eid == 4647u) {
     edr_persistence_emit_4624(xml, ts, eid);
+  } else if (eid == 4625u) {
+    edr_persistence_emit_4625(xml, ts);
+  } else if (eid == 4648u) {
+    edr_persistence_emit_4648(xml, ts);
+  } else if (eid == 4672u) {
+    edr_persistence_emit_4672(xml, ts);
   } else if (eid == 4697u) {
     edr_persistence_emit_service(xml, ts, 0);
   } else if (eid == 4698u || eid == 4702u || eid == 4699u) {
@@ -5340,7 +5429,7 @@ static void edr_start_persistence_eventlog_subscriptions(void) {
   if (!s_security_persistence_sub) {
     s_security_persistence_sub = EvtSubscribe(
         NULL, NULL, L"Security",
-        L"*[System[(EventID=4624 or EventID=4634 or EventID=4647 or EventID=4697 or EventID=4698 or EventID=4699 or EventID=4702 or EventID=1102)]]",
+        L"*[System[(EventID=4624 or EventID=4625 or EventID=4634 or EventID=4647 or EventID=4648 or EventID=4672 or EventID=4697 or EventID=4698 or EventID=4699 or EventID=4702 or EventID=1102)]]",
         NULL, NULL, edr_security_persistence_callback, EvtSubscribeToFutureEvents);
     if (!s_security_persistence_sub) {
       s_health.security_persistence_sub_error = (uint32_t)GetLastError();

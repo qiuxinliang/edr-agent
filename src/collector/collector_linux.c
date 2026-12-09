@@ -49,6 +49,7 @@
 #include "edr/pmfe.h"
 #include "edr/sensor_interest.h"
 #include "edr/types.h"
+#include "linux_auth_parse.h"
 
 #define MAX_WATCHES 32
 #define INOTIFY_READ_BUF 16384
@@ -67,7 +68,8 @@ static int s_nwatch;
 static EdrEventBus *s_bus;
 static int s_ifd = -1;
 static int s_pipe[2] = {-1, -1};
-static _Atomic int s_stop_inotify, s_stop_audit, s_stop_ebpf, s_stop_proc;
+static _Atomic int s_stop_inotify, s_stop_audit, s_stop_ebpf, s_stop_proc, s_stop_auth;
+static _Atomic int s_auth_logon_anomaly_enabled = 1;
 static _Atomic int s_inotify_running;
 static _Atomic uint64_t s_inotify_events;
 static _Atomic uint64_t s_dropped;
@@ -92,6 +94,10 @@ static pthread_t s_ebpf_thread;
 static int s_ebpf_thread_valid;
 static FILE *s_ebpf_fp;
 static uint64_t s_boot_epoch_s;
+static pthread_t s_auth_thread;
+static int s_auth_thread_valid;
+static FILE *s_auth_fp;
+static char s_auth_path[PATH_MAX];
 
 static uint64_t linux_boot_epoch(void) {
   FILE *fp = fopen("/proc/stat", "r");
@@ -944,14 +950,52 @@ static void *inotify_thread_main(void *arg) {
   return NULL;
 }
 
+static void push_linux_auth_event(const EdrLinuxAuthParsed *parsed) {
+  if (!s_bus || !parsed || !atomic_load(&s_auth_logon_anomaly_enabled)) return;
+  EdrEventSlot slot;
+  memset(&slot, 0, sizeof(slot));
+  slot.timestamp_ns = edr_realtime_ns();
+  slot.type = parsed->event_type;
+  slot.consumed = false;
+  slot.priority = parsed->event_type == EDR_EVENT_AUTH_FAILED ? 1u : 0u;
+  memcpy(slot.data, "ETW1\nprov=linux_auth\neid=0\n",
+         sizeof("ETW1\nprov=linux_auth\neid=0\n"));
+  char *p = (char *)slot.data;
+  size_t cap = sizeof(slot.data);
+  if (parsed->kind[0] && !audit_append_field(p, cap, "kind", parsed->kind)) return;
+  if (parsed->outcome[0] && !audit_append_field(p, cap, "outcome", parsed->outcome)) return;
+  if (parsed->user[0] && !audit_append_field(p, cap, "user", parsed->user)) return;
+  if (parsed->src_ip[0] && !audit_append_field(p, cap, "src", parsed->src_ip)) return;
+  if (parsed->src_port > 0u &&
+      !audit_append_unsigned(p, cap, "port", (unsigned long)parsed->src_port)) return;
+  if (parsed->method[0] && !audit_append_field(p, cap, "method", parsed->method)) return;
+  if (parsed->exe[0] && !audit_append_field(p, cap, "exe", parsed->exe)) return;
+  if (parsed->session[0] && !audit_append_field(p, cap, "session", parsed->session)) return;
+  slot.size = (uint32_t)strlen(p);
+  if (!edr_event_bus_try_push(s_bus, &slot)) {
+    atomic_fetch_add(&s_dropped, 1u);
+  }
+}
+
 static void audit_event_ready(auparse_state_t *au, auparse_cb_event_t kind, void *user) {
   (void)user;
   if (kind != AUPARSE_CB_EVENT_READY || auparse_first_record(au) <= 0) return;
   do {
-    if (auparse_get_type(au) == AUDIT_SYSCALL) {
+    int rtype = auparse_get_type(au);
+    if (rtype == AUDIT_SYSCALL) {
       push_audit_event(auparse_get_record_text(au), au);
       return;
     }
+#ifdef AUDIT_USER_AUTH
+    if (rtype == AUDIT_USER_AUTH || rtype == AUDIT_USER_LOGIN || rtype == AUDIT_USER_END) {
+      const char *rec = auparse_get_record_text(au);
+      EdrLinuxAuthParsed parsed;
+      if (rec && edr_linux_parse_audit_auth_line(rec, &parsed) == 0) {
+        push_linux_auth_event(&parsed);
+      }
+      return;
+    }
+#endif
   } while (auparse_next_record(au) > 0);
 }
 
@@ -1463,6 +1507,110 @@ static int stop_ebpf(void) {
   return 1;
 }
 
+static int open_auth_log_file(const char *path) {
+  if (!path || !path[0]) return -1;
+  int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) return -1;
+  struct stat st;
+  if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || (st.st_mode & S_IWOTH) != 0) {
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+
+static void *auth_thread_main(void *arg) {
+  (void)arg;
+  struct stat prev_st;
+  memset(&prev_st, 0, sizeof(prev_st));
+  if (s_auth_fp) (void)fstat(fileno(s_auth_fp), &prev_st);
+  char line[1024];
+  while (!atomic_load(&s_stop_auth)) {
+    if (!s_auth_fp) {
+      int fd = open_auth_log_file(s_auth_path);
+      if (fd >= 0) {
+        s_auth_fp = fdopen(fd, "r");
+        if (!s_auth_fp) close(fd);
+        else {
+          (void)fseek(s_auth_fp, 0, SEEK_END);
+          (void)fstat(fileno(s_auth_fp), &prev_st);
+        }
+      }
+      if (!s_auth_fp) {
+        usleep(500000);
+        continue;
+      }
+    }
+    if (fgets(line, sizeof(line), s_auth_fp) != NULL) {
+      EdrLinuxAuthParsed parsed;
+      if (edr_linux_parse_sshd_log_line(line, &parsed) == 0) {
+        push_linux_auth_event(&parsed);
+      }
+      continue;
+    }
+    clearerr(s_auth_fp);
+    struct stat cur_st;
+    if (stat(s_auth_path, &cur_st) == 0 &&
+        (cur_st.st_ino != prev_st.st_ino || cur_st.st_size < prev_st.st_size)) {
+      int fd = open_auth_log_file(s_auth_path);
+      if (fd >= 0) {
+        FILE *nf = fdopen(fd, "r");
+        if (nf) {
+          fclose(s_auth_fp);
+          s_auth_fp = nf;
+          prev_st = cur_st;
+          continue;
+        }
+        close(fd);
+      }
+    }
+    usleep(300000);
+  }
+  if (s_auth_fp) {
+    fclose(s_auth_fp);
+    s_auth_fp = NULL;
+  }
+  return NULL;
+}
+
+static void start_auth_tail(void) {
+  if (s_auth_thread_valid) return;
+  const char *env_path = getenv("EDR_LINUX_AUTH_LOG");
+  const char *cand = (env_path && env_path[0]) ? env_path : NULL;
+  if (!cand) {
+    if (access("/var/log/auth.log", R_OK) == 0) cand = "/var/log/auth.log";
+    else if (access("/var/log/secure", R_OK) == 0) cand = "/var/log/secure";
+    else return;
+  }
+  snprintf(s_auth_path, sizeof(s_auth_path), "%s", cand);
+  int fd = open_auth_log_file(s_auth_path);
+  if (fd >= 0) {
+    s_auth_fp = fdopen(fd, "r");
+    if (s_auth_fp) (void)fseek(s_auth_fp, 0, SEEK_END);
+    else close(fd);
+  }
+  atomic_store(&s_stop_auth, 0);
+  if (pthread_create(&s_auth_thread, NULL, auth_thread_main, NULL) == 0) {
+    s_auth_thread_valid = 1;
+  } else if (s_auth_fp) {
+    fclose(s_auth_fp);
+    s_auth_fp = NULL;
+  }
+}
+
+static int stop_auth_tail(void) {
+  atomic_store(&s_stop_auth, 1);
+  if (s_auth_thread_valid) {
+    if (pthread_join(s_auth_thread, NULL) != 0) return 0;
+    s_auth_thread_valid = 0;
+  }
+  if (s_auth_fp) {
+    fclose(s_auth_fp);
+    s_auth_fp = NULL;
+  }
+  return 1;
+}
+
 EdrError edr_collector_apply_linux_policy(EdrEventBus *bus, const EdrConfig *cfg) {
   if (!bus || !cfg) return EDR_ERR_INVALID_ARG;
   pthread_mutex_lock(&s_lifecycle);
@@ -1483,6 +1631,10 @@ EdrError edr_collector_apply_linux_policy(EdrEventBus *bus, const EdrConfig *cfg
   int proc_stopped = 1;
   if (cfg->collection.etw_enabled) start_proc_connector();
   else proc_stopped = stop_proc_connector();
+  atomic_store(&s_auth_logon_anomaly_enabled, cfg->auth_monitor.logon_anomaly_enabled ? 1 : 0);
+  int auth_stopped = 1;
+  if (cfg->auth_monitor.logon_anomaly_enabled) start_auth_tail();
+  else auth_stopped = stop_auth_tail();
   if (s_ebpf_override != cfg->linux_collectors.ebpf ||
       (cfg->linux_collectors.ebpf >= 0 && (changed & EDR_LINUX_COLLECT_EBPF))) {
     reconcile_managed_ebpf((requested & EDR_LINUX_COLLECT_EBPF) != 0);
@@ -1516,7 +1668,7 @@ EdrError edr_collector_apply_linux_policy(EdrEventBus *bus, const EdrConfig *cfg
 
   s_sources = requested | failed;
   pthread_mutex_unlock(&s_lifecycle);
-  return failed || !proc_stopped ? EDR_ERR_INTERNAL : EDR_OK;
+  return failed || !proc_stopped || !auth_stopped ? EDR_ERR_INTERNAL : EDR_OK;
 }
 
 EdrError edr_collector_start(EdrEventBus *bus, const EdrConfig *cfg) {
@@ -1530,7 +1682,8 @@ int edr_collector_stop(const EdrShutdownObserver *shutdown_observer) {
   int audit_stopped = stop_audit();
   int ebpf_stopped = stop_ebpf();
   int proc_stopped = stop_proc_connector();
-  int stopped = inotify_stopped && audit_stopped && ebpf_stopped && proc_stopped;
+  int auth_stopped = stop_auth_tail();
+  int stopped = inotify_stopped && audit_stopped && ebpf_stopped && proc_stopped && auth_stopped;
   if (stopped) {
     s_started = 0;
     s_sources = 0;

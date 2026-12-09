@@ -166,6 +166,9 @@ typedef struct {
     int task_sched_sub_ready;
     uint32_t task_sched_sub_error;
     uint64_t security_4624_received;
+    uint64_t security_4625_received;
+    uint64_t security_4648_received;
+    uint64_t security_4672_received;
     uint64_t security_4697_received;
     uint64_t security_4698_received;
     uint64_t system_7045_received;

@@ -14,6 +14,7 @@
  * 否则 MSVC 报 C2061/C2065 未声明类型（MinGW/Clang 头文件较宽松不暴露）。 */
 #include "edr/attack_surface_win_util.h"
 #include <lm.h>
+#include <sddl.h>
 #include <winsvc.h>
 #include <wchar.h>
 #else
@@ -278,6 +279,23 @@ static void emit_windows_tasks(FILE *f, EdrAsurfInventorySummary *s) {
   fprintf(f, "],\"truncated\":%s},", truncated ? "true" : "false");
 }
 
+static void win_lookup_account_sid(const wchar_t *name, char *out, size_t cap) {
+  if (!out || cap == 0u) return;
+  out[0] = '\0';
+  if (!name || !name[0]) return;
+  BYTE sid_buf[128];
+  DWORD sid_sz = sizeof(sid_buf);
+  wchar_t dom[256];
+  DWORD dom_sz = ARRAYSIZE(dom);
+  SID_NAME_USE use = SidTypeUnknown;
+  if (!LookupAccountNameW(NULL, name, (PSID)sid_buf, &sid_sz, dom, &dom_sz, &use)) return;
+  LPSTR sid_str = NULL;
+  if (ConvertSidToStringSidA((PSID)sid_buf, &sid_str) && sid_str) {
+    snprintf(out, cap, "%s", sid_str);
+    LocalFree(sid_str);
+  }
+}
+
 static void emit_windows_accounts_groups(FILE *f, EdrAsurfInventorySummary *s) {
   DWORD level = 1, pref = MAX_PREFERRED_LENGTH, entries = 0, total = 0, user_resume = 0;
   LPUSER_INFO_1 users = NULL;
@@ -288,11 +306,14 @@ static void emit_windows_accounts_groups(FILE *f, EdrAsurfInventorySummary *s) {
     for (DWORD i = 0; i < entries; i++) {
       int disabled = (users[i].usri1_flags & UF_ACCOUNTDISABLE) != 0;
       int priv = users[i].usri1_priv == USER_PRIV_ADMIN;
+      char sid_str[128] = "";
+      win_lookup_account_sid(users[i].usri1_name, sid_str, sizeof(sid_str));
       if (emitted >= AS_INV_ACCOUNTS_MAX) { trunc = 1; break; }
       if (priv) s->privileged_account_count++;
       if (emitted) fputc(',', f);
       fprintf(f, "{\"name\":"); inv_json_escape_wide(f, users[i].usri1_name, &trunc);
-      fprintf(f, ",\"sid\":\"\",\"enabled\":%s,\"privileged\":%s,\"groups\":[],\"riskLevel\":%d,\"riskReason\":", disabled ? "false" : "true", priv ? "true" : "false", priv ? 3 : 0);
+      fprintf(f, ",\"sid\":"); inv_json_escape(f, sid_str);
+      fprintf(f, ",\"enabled\":%s,\"privileged\":%s,\"groups\":[],\"riskLevel\":%d,\"riskReason\":", disabled ? "false" : "true", priv ? "true" : "false", priv ? 3 : 0);
       inv_json_escape(f, priv ? "Local administrator account" : "");
       fprintf(f, "}");
       emitted++;
@@ -313,11 +334,31 @@ static void emit_windows_accounts_groups(FILE *f, EdrAsurfInventorySummary *s) {
       int priv;
       if (emitted >= AS_INV_GROUPS_MAX) { trunc = 1; break; }
       if (!edr_asurf_win_utf8_text(groups[i].lgrpi0_name, name, sizeof(name))) trunc = 1;
-      priv = contains_ci(name, "Administrators") || contains_ci(name, "Remote Desktop") || contains_ci(name, "Backup Operators");
-      if (priv) s->admin_group_member_count++;
+      priv = contains_ci(name, "Administrators") || contains_ci(name, "Remote Desktop") ||
+             contains_ci(name, "Backup Operators") || contains_ci(name, "Remote Management Users") ||
+             contains_ci(name, "Account Operators");
       if (emitted) fputc(',', f);
       fprintf(f, "{\"name\":"); inv_json_escape(f, name);
-      fprintf(f, ",\"sid\":\"\",\"memberCount\":0,\"members\":[],\"privileged\":%s,\"riskLevel\":%d,\"riskReason\":", priv ? "true" : "false", priv ? 2 : 0);
+      fprintf(f, ",\"sid\":\"\",\"members\":[");
+      int m_count = 0;
+      if (priv) {
+        PLOCALGROUP_MEMBERS_INFO_2 members = NULL;
+        DWORD m_read = 0, m_total = 0;
+        DWORD_PTR m_resume = 0;
+        if (NetLocalGroupGetMembers(NULL, groups[i].lgrpi0_name, 2, (LPBYTE *)&members, pref,
+                                    &m_read, &m_total, &m_resume) == NERR_Success && members) {
+          for (DWORD mi = 0; mi < m_read && mi < 64; mi++) {
+            if (!members[mi].lgrmi2_domainandname) continue;
+            if (m_count) fputc(',', f);
+            inv_json_escape_wide(f, members[mi].lgrmi2_domainandname, &trunc);
+            m_count++;
+            if (contains_ci(name, "Administrators")) s->admin_group_member_count++;
+          }
+          NetApiBufferFree(members);
+        }
+        if (m_count == 0) s->admin_group_member_count++;
+      }
+      fprintf(f, "],\"memberCount\":%d,\"privileged\":%s,\"riskLevel\":%d,\"riskReason\":", m_count, priv ? "true" : "false", priv ? 2 : 0);
       inv_json_escape(f, priv ? "Privileged local group" : "");
       fprintf(f, "}");
       emitted++;
