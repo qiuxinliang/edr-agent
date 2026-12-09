@@ -546,6 +546,9 @@ set(EDR_AGENT_SOURCES
   src/transport/request_signing.c
   src/transport/http_retry.c
   src/transport/http_backoff.c
+  src/transport/tuf_verify.c
+  src/transport/spki_pinning.c
+  src/transport/proxy_discovery.c
   src/transport/transport_v2.c
   src/transport/transport_stub.c
   src/storage/queue_sqlite.c
@@ -752,6 +755,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EDR_WITH_LINUX_COLLECTOR)
 endif()
 if(WIN32)
   set_target_properties(edr_agent PROPERTIES OUTPUT_NAME "FDSensor")
+  target_link_libraries(edr_agent PRIVATE winhttp ncrypt secur32)
   if(MSVC)
     # Merge the application settings into MSVC's generated manifest instead of
     # embedding a second resource with the same executable manifest ID.

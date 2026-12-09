@@ -221,8 +221,9 @@ function Enable-Isolation {
     [pscustomobject]@{ Name=[string]$_.Name; Enabled=[string]$_.Enabled; DefaultInboundAction=[string]$_.DefaultInboundAction; DefaultOutboundAction=[string]$_.DefaultOutboundAction }
   })
   $dns = @(Get-DnsClientServerAddress -ErrorAction Stop | ForEach-Object { $_.ServerAddresses } | Where-Object { $_ } | Sort-Object -Unique)
+  $agentProgram = if ($env:EDR_ISOLATE_AGENT_PROGRAM) { $env:EDR_ISOLATE_AGENT_PROGRAM.Trim() } else { '' }
   $specs = @(
-    [pscustomobject]@{ name="$Prefix Mgmt"; direction='Outbound'; addresses=@($management.addresses); local_ports=@('Any'); remote_ports=@($management.ports); protocol='TCP'; service='Any' },
+    [pscustomobject]@{ name="$Prefix Mgmt"; direction='Outbound'; addresses=@($management.addresses); local_ports=@('Any'); remote_ports=@($management.ports); protocol='TCP'; service='Any'; program=$agentProgram },
     # Default-outbound Block must not strand the endpoint when its DHCP lease
     # renews. These rules are constrained to the Windows DHCP Client service
     # and the protocol's fixed client/server ports.
@@ -239,7 +240,25 @@ function Enable-Isolation {
   Save-State $state
   try {
     foreach ($s in $specs) {
-      New-NetFirewallRule -PolicyStore PersistentStore -Name $s.name -DisplayName $s.name -Direction $s.direction -Action Allow -Enabled True -Profile Any -RemoteAddress $s.addresses -Protocol $s.protocol -LocalPort $s.local_ports -RemotePort $s.remote_ports -Service $s.service -ErrorAction Stop | Out-Null
+      $ruleParams = @{
+        PolicyStore = 'PersistentStore'
+        Name = $s.name
+        DisplayName = $s.name
+        Direction = $s.direction
+        Action = 'Allow'
+        Enabled = 'True'
+        Profile = 'Any'
+        RemoteAddress = $s.addresses
+        Protocol = $s.protocol
+        LocalPort = $s.local_ports
+        RemotePort = $s.remote_ports
+        Service = $s.service
+        ErrorAction = 'Stop'
+      }
+      if ($s.PSObject.Properties['program'] -and $s.program) {
+        $ruleParams.Program = $s.program
+      }
+      New-NetFirewallRule @ruleParams | Out-Null
     }
     # Match the bounded restoration batches. A provider round trip per rule
     # can delay containment for over a minute on ordinary Windows hosts.

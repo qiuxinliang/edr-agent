@@ -7010,6 +7010,7 @@ done:
 
 static void sleep_poll_ms(int ms);
 static edr_backoff_state_t s_control_backoff_state = { 0xA5A55A5AF0F00F0FULL, 0u, false, 0ULL, 0u };
+static edr_ctrl_stream_probe_t s_control_stream_probe = { EDR_CTRL_MODE_STREAM, 0ULL, 0ULL, 0u };
 static volatile uint32_t s_last_retry_after_sec = 0u;
 
 void edr_ingest_http_record_retry_after(const char *header_val) {
@@ -7021,6 +7022,18 @@ void edr_ingest_http_record_retry_after(const char *header_val) {
 
 void edr_ingest_http_notify_isolation_transition(void) {
   edr_backoff_enter_isolation_fast_retry(&s_control_backoff_state, (uint64_t)monotonic_ms_now());
+}
+
+void edr_ingest_http_control_probe_begin(void) {
+  edr_ctrl_probe_init(&s_control_stream_probe, (uint64_t)monotonic_ms_now());
+}
+
+void edr_ingest_http_control_probe_on_frame(void) {
+  edr_ctrl_probe_on_first_frame(&s_control_stream_probe);
+}
+
+int edr_ingest_http_control_probe_should_long_poll(void) {
+  return edr_ctrl_probe_tick(&s_control_stream_probe, (uint64_t)monotonic_ms_now()) == EDR_CTRL_MODE_LONG_POLL ? 1 : 0;
 }
 
 static int control_stream_reconnect_sleep_ms(int base_ms) {

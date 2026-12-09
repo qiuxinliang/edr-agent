@@ -188,6 +188,9 @@ void edr_ingest_http_get_runtime(EdrIngestHttpRuntime *out);
 void edr_ingest_http_retry_pending_control_acks(void);
 void edr_ingest_http_record_retry_after(const char *header_val);
 void edr_ingest_http_notify_isolation_transition(void);
+void edr_ingest_http_control_probe_begin(void);
+void edr_ingest_http_control_probe_on_frame(void);
+int edr_ingest_http_control_probe_should_long_poll(void);
 
 /** 缓存/读取当前策略版本，供行为告警补齐 policy_version 字段。 */
 void edr_ingest_http_set_policy_version(const char *policy_version);

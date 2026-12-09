@@ -271,13 +271,21 @@ generate_rules() {
  echo "table inet $target {"
  echo "comment \"fdsecurity:$owner\";"
  echo "chain input { $input_header icmpv6 type { packet-too-big, nd-neighbor-solicit, nd-neighbor-advert } accept; iif lo accept comment \"fdsecurity:$owner\"; ct state established,related accept; }"
- echo "chain output { $output_header icmpv6 type { packet-too-big, nd-neighbor-solicit, nd-neighbor-advert } accept; oif lo accept; ct state established,related accept; udp dport 53 accept; tcp dport 53 accept;"
+ local dns_rule='udp dport 53 accept; tcp dport 53 accept;'
+ if [[ ${EDR_ISOLATE_DNS_RATE_LIMIT:-} =~ ^[0-9]+/(second|minute)$ ]]; then
+  dns_rule="udp dport 53 limit rate ${EDR_ISOLATE_DNS_RATE_LIMIT} accept; tcp dport 53 limit rate ${EDR_ISOLATE_DNS_RATE_LIMIT} accept;"
+ fi
+ local mgmt_scope=''
+ if [[ ${EDR_ISOLATE_AGENT_UID:-} =~ ^[0-9]+$ ]]; then
+  mgmt_scope="meta skuid ${EDR_ISOLATE_AGENT_UID} "
+ fi
+ echo "chain output { $output_header icmpv6 type { packet-too-big, nd-neighbor-solicit, nd-neighbor-advert } accept; oif lo accept; ct state established,related accept; $dns_rule"
  local addr family
  local -a addrs
  IFS=, read -ra addrs <<<"$ADDRS"
  for addr in "${addrs[@]}"; do
   family=ip; [[ $addr != *:* ]] || family=ip6
-  echo "$family daddr $addr tcp dport {$PORTS} accept;"
+  echo "${mgmt_scope}$family daddr $addr tcp dport {$PORTS} accept;"
  done
  echo '}'
  echo '}'

@@ -2913,3 +2913,31 @@ if(SQLite3_FOUND)
   edr_apply_test_warnings(test_local_baseline_sidecar)
   add_test(NAME local_baseline_sqlite_wal_sidecar COMMAND test_local_baseline_sidecar)
 endif()
+
+add_executable(test_tuf_verify
+  ${CMAKE_CURRENT_SOURCE_DIR}/test_tuf_verify.c
+  ${CMAKE_SOURCE_DIR}/src/transport/tuf_verify.c
+  ${CMAKE_SOURCE_DIR}/src/command/sha256.c)
+target_include_directories(test_tuf_verify PRIVATE ${CMAKE_SOURCE_DIR}/include)
+edr_apply_test_warnings(test_tuf_verify)
+add_test(NAME tuf_verify_contract COMMAND test_tuf_verify)
+
+add_executable(test_spki_pinning
+  ${CMAKE_CURRENT_SOURCE_DIR}/test_spki_pinning.c
+  ${CMAKE_SOURCE_DIR}/src/transport/spki_pinning.c)
+target_include_directories(test_spki_pinning PRIVATE ${CMAKE_SOURCE_DIR}/include)
+if(WIN32)
+  target_link_libraries(test_spki_pinning PRIVATE ncrypt)
+endif()
+edr_apply_test_warnings(test_spki_pinning)
+add_test(NAME spki_pinning_contract COMMAND test_spki_pinning)
+
+add_executable(test_proxy_discovery
+  ${CMAKE_CURRENT_SOURCE_DIR}/test_proxy_discovery.c
+  ${CMAKE_SOURCE_DIR}/src/transport/proxy_discovery.c)
+target_include_directories(test_proxy_discovery PRIVATE ${CMAKE_SOURCE_DIR}/include)
+if(WIN32)
+  target_link_libraries(test_proxy_discovery PRIVATE winhttp secur32)
+endif()
+edr_apply_test_warnings(test_proxy_discovery)
+add_test(NAME proxy_discovery_contract COMMAND test_proxy_discovery)
