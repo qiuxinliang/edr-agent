@@ -372,6 +372,8 @@ static EdrLocalBaselineEngine *s_rt_eng = NULL;
 static EdrLocalBaselineSidecar *s_rt_sc = NULL;
 static char s_rt_cohort[64] = "default";
 static EdrLocalBaselineRuntimeStats s_rt_stats;
+static EdrLocalBaselineAnomaly s_rt_anomalies[EDR_BASELINE_TOP_ANOMALIES_CAP];
+static uint32_t s_rt_anomaly_used = 0u;
 static int s_rt_dirty = 0;
 static int64_t s_rt_last_mature_ns = 0;
 
@@ -410,6 +412,8 @@ int edr_local_baseline_runtime_init(const char *evidence_cache_path,
     return 0;
   }
   memset(&s_rt_stats, 0, sizeof(s_rt_stats));
+  memset(s_rt_anomalies, 0, sizeof(s_rt_anomalies));
+  s_rt_anomaly_used = 0u;
   s_rt_dirty = 0;
   s_rt_last_mature_ns = 0;
   if (cohort_tag && cohort_tag[0]) {
@@ -463,9 +467,75 @@ static void sanitize_process_basename(const char *src, char *dst, size_t cap) {
   dst[j] = '\0';
 }
 
-int edr_local_baseline_runtime_evaluate_named(const EdrBaselineObservation *obs,
-                                              const char *process_name,
-                                              EdrBaselineVerdict *out) {
+static void record_top_anomaly_locked(int64_t ev_ns,
+                                      uint32_t event_type,
+                                      const char *parent_proc,
+                                      const char *child_proc,
+                                      const EdrBaselineObservation *obs,
+                                      const EdrBaselineVerdict *out) {
+  char pbuf[48];
+  char cbuf[48];
+  sanitize_process_basename(parent_proc, pbuf, sizeof(pbuf));
+  sanitize_process_basename(child_proc, cbuf, sizeof(cbuf));
+  if (!pbuf[0]) snprintf(pbuf, sizeof(pbuf), "unknown");
+  if (!cbuf[0]) snprintf(cbuf, sizeof(cbuf), "unknown");
+
+  /* Deduplicate by (parent_proc, child_proc, event_type) and retain peak score. */
+  for (uint32_t i = 0u; i < s_rt_anomaly_used; ++i) {
+    EdrLocalBaselineAnomaly *it = &s_rt_anomalies[i];
+    if (it->event_type == event_type &&
+        strcmp(it->parent_proc, pbuf) == 0 &&
+        strcmp(it->child_proc, cbuf) == 0) {
+      it->hit_count++;
+      it->event_ns = ev_ns;
+      if (out->total_score >= it->total_score) {
+        it->total_score = out->total_score;
+        it->hst_score = out->hst_score;
+        it->markov_score = out->markov_score;
+        it->cms_score = out->cms_score;
+        it->signer_trusted = obs->signer_trusted;
+      }
+      return;
+    }
+  }
+
+  uint32_t target = s_rt_anomaly_used;
+  if (s_rt_anomaly_used < EDR_BASELINE_TOP_ANOMALIES_CAP) {
+    s_rt_anomaly_used++;
+  } else {
+    /* Evict lowest-scoring slot only if the new anomaly outranks it. */
+    uint32_t min_idx = 0u;
+    for (uint32_t i = 1u; i < EDR_BASELINE_TOP_ANOMALIES_CAP; ++i) {
+      if (s_rt_anomalies[i].total_score < s_rt_anomalies[min_idx].total_score) {
+        min_idx = i;
+      }
+    }
+    if (out->total_score <= s_rt_anomalies[min_idx].total_score) {
+      return;
+    }
+    target = min_idx;
+  }
+
+  EdrLocalBaselineAnomaly *slot = &s_rt_anomalies[target];
+  memset(slot, 0, sizeof(*slot));
+  slot->event_ns = ev_ns;
+  slot->event_type = event_type;
+  slot->hit_count = 1u;
+  snprintf(slot->parent_proc, sizeof(slot->parent_proc), "%s", pbuf);
+  snprintf(slot->child_proc, sizeof(slot->child_proc), "%s", cbuf);
+  slot->total_score = out->total_score;
+  slot->hst_score = out->hst_score;
+  slot->markov_score = out->markov_score;
+  slot->cms_score = out->cms_score;
+  slot->signer_trusted = obs->signer_trusted;
+  s_rt_stats.top_anomaly_count = s_rt_anomaly_used;
+}
+
+int edr_local_baseline_runtime_evaluate_ctx(const EdrBaselineObservation *obs,
+                                            uint32_t event_type,
+                                            const char *parent_proc,
+                                            const char *child_proc,
+                                            EdrBaselineVerdict *out) {
   if (!obs || !out) {
     return -1;
   }
@@ -488,6 +558,7 @@ int edr_local_baseline_runtime_evaluate_named(const EdrBaselineObservation *obs,
   if ((uint64_t)matured > s_rt_stats.matured_count) {
     s_rt_stats.matured_count = (uint64_t)matured;
   }
+  s_rt_stats.warmup_ready = (uint8_t)(matured >= 512u ? 1u : 0u);
   int64_t ev_ns = obs->event_ns > 0 ? obs->event_ns : baseline_now_ns();
   s_rt_stats.last_event_ns = ev_ns;
   s_rt_stats.last_total_score = out->total_score;
@@ -496,21 +567,32 @@ int edr_local_baseline_runtime_evaluate_named(const EdrBaselineObservation *obs,
   s_rt_stats.last_cms_score = out->cms_score;
   s_rt_stats.last_drift_triggered = out->drift_triggered;
   s_rt_stats.state = out->state;
-  /* Once warmup has >= 32 matured samples, track P0-evasive local-baseline anomalies
-   * (total_score >= 0.40 without hard IOA short-circuit) and retain peak anomaly context. */
-  if (matured >= 32u && obs->hard_ioa_score < 0.5f && out->total_score >= 0.40f) {
+  /* Strict warmup silence gate: stay silent until HS-Trees has completed >= 2
+   * full windows (512 matured samples), then require multi-dimensional anomaly
+   * confirmation to keep steady-state FPR < 0.5%. */
+  int is_anomaly = 0;
+  if (matured >= 512u && obs->hard_ioa_score < 0.5f) {
+    if (out->total_score >= 0.62f && (out->markov_score >= 0.45f || out->hst_score >= 0.40f)) {
+      is_anomaly = 1;
+    } else if (!obs->signer_trusted && out->total_score >= 0.42f &&
+               out->markov_score >= 0.45f && out->cms_score >= 0.90f) {
+      is_anomaly = 1;
+    }
+  }
+  if (is_anomaly) {
     s_rt_stats.anomaly_count++;
+    record_top_anomaly_locked(ev_ns, event_type, parent_proc, child_proc, obs, out);
     if (out->total_score >= s_rt_stats.peak_total_score) {
       s_rt_stats.peak_total_score = out->total_score;
       s_rt_stats.peak_hst_score = out->hst_score;
       s_rt_stats.peak_markov_score = out->markov_score;
       s_rt_stats.peak_cms_score = out->cms_score;
       s_rt_stats.peak_event_ns = ev_ns;
-      sanitize_process_basename(process_name, s_rt_stats.peak_process, sizeof(s_rt_stats.peak_process));
+      sanitize_process_basename(child_proc, s_rt_stats.peak_process, sizeof(s_rt_stats.peak_process));
     }
     if (s_rt_stats.anomaly_count <= 5u || (s_rt_stats.anomaly_count & (s_rt_stats.anomaly_count - 1u)) == 0u) {
       char proc_buf[64];
-      sanitize_process_basename(process_name, proc_buf, sizeof(proc_buf));
+      sanitize_process_basename(child_proc, proc_buf, sizeof(proc_buf));
       fprintf(stderr,
               "[local_baseline][anomaly] count=%llu proc=%s total=%.4f hst=%.3f markov=%.3f cms=%.3f matured=%u\n",
               (unsigned long long)s_rt_stats.anomaly_count,
@@ -527,9 +609,15 @@ int edr_local_baseline_runtime_evaluate_named(const EdrBaselineObservation *obs,
   return 0;
 }
 
+int edr_local_baseline_runtime_evaluate_named(const EdrBaselineObservation *obs,
+                                              const char *process_name,
+                                              EdrBaselineVerdict *out) {
+  return edr_local_baseline_runtime_evaluate_ctx(obs, 0u, NULL, process_name, out);
+}
+
 int edr_local_baseline_runtime_evaluate(const EdrBaselineObservation *obs,
                                         EdrBaselineVerdict *out) {
-  return edr_local_baseline_runtime_evaluate_named(obs, NULL, out);
+  return edr_local_baseline_runtime_evaluate_ctx(obs, 0u, NULL, NULL, out);
 }
 
 void edr_local_baseline_runtime_on_alert(int64_t now_ns) {
@@ -616,6 +704,8 @@ int edr_local_baseline_runtime_snapshot_json(char *out, size_t out_cap) {
     return -2;
   }
   s_rt_stats.state = edr_local_baseline_get_state(s_rt_eng);
+  s_rt_stats.warmup_ready = (uint8_t)(edr_local_baseline_matured_samples(s_rt_eng) >= 512u ? 1u : 0u);
+  s_rt_stats.top_anomaly_count = s_rt_anomaly_used;
   int n = snprintf(
       out, out_cap,
       "{\"schema\":\"edr.local_baseline.snapshot.v1\","
@@ -623,6 +713,7 @@ int edr_local_baseline_runtime_snapshot_json(char *out, size_t out_cap) {
       "\"state\":\"%s\","
       "\"cohort\":\"%s\","
       "\"sidecar_open\":%s,"
+      "\"warmup_ready\":%s,"
       "\"engine_bytes\":%zu,"
       "\"evaluated_count\":%llu,"
       "\"benign_evaluated_count\":%llu,"
@@ -644,10 +735,12 @@ int edr_local_baseline_runtime_snapshot_json(char *out, size_t out_cap) {
       "\"peak_event_ns\":%lld,"
       "\"last_drift_triggered\":%s,"
       "\"last_event_ns\":%lld,"
-      "\"last_checkpoint_ns\":%lld}",
+      "\"last_checkpoint_ns\":%lld,"
+      "\"top_anomalies\":[",
       baseline_state_label(s_rt_stats.state),
       s_rt_cohort,
       s_rt_stats.sidecar_open ? "true" : "false",
+      s_rt_stats.warmup_ready ? "true" : "false",
       edr_local_baseline_memory_bytes(),
       (unsigned long long)s_rt_stats.evaluated_count,
       (unsigned long long)s_rt_stats.benign_evaluated_count,
@@ -670,10 +763,55 @@ int edr_local_baseline_runtime_snapshot_json(char *out, size_t out_cap) {
       s_rt_stats.last_drift_triggered ? "true" : "false",
       (long long)s_rt_stats.last_event_ns,
       (long long)s_rt_stats.last_checkpoint_ns);
-  RT_UNLOCK();
-  if (n < 0 || (size_t)n >= out_cap) {
+  if (n < 0 || (size_t)n >= out_cap - 4u) {
+    RT_UNLOCK();
     return -3;
   }
+  size_t pos = (size_t)n;
+  /* Copy and sort indices descending by total_score for deterministic Top-K output. */
+  uint32_t order[EDR_BASELINE_TOP_ANOMALIES_CAP];
+  for (uint32_t i = 0u; i < s_rt_anomaly_used; ++i) order[i] = i;
+  for (uint32_t i = 0u; i < s_rt_anomaly_used; ++i) {
+    for (uint32_t j = i + 1u; j < s_rt_anomaly_used; ++j) {
+      if (s_rt_anomalies[order[j]].total_score > s_rt_anomalies[order[i]].total_score) {
+        uint32_t tmp = order[i];
+        order[i] = order[j];
+        order[j] = tmp;
+      }
+    }
+  }
+  for (uint32_t i = 0u; i < s_rt_anomaly_used; ++i) {
+    const EdrLocalBaselineAnomaly *it = &s_rt_anomalies[order[i]];
+    int m = snprintf(
+        out + pos, out_cap - pos,
+        "%s{\"event_ns\":%lld,\"event_type\":%u,\"hit_count\":%u,"
+        "\"parent\":\"%s\",\"child\":\"%s\","
+        "\"total_score\":%.4f,\"hst_score\":%.4f,\"markov_score\":%.4f,\"cms_score\":%.4f,"
+        "\"signer_trusted\":%s}",
+        i > 0u ? "," : "",
+        (long long)it->event_ns,
+        (unsigned)it->event_type,
+        (unsigned)it->hit_count,
+        it->parent_proc,
+        it->child_proc,
+        (double)it->total_score,
+        (double)it->hst_score,
+        (double)it->markov_score,
+        (double)it->cms_score,
+        it->signer_trusted ? "true" : "false");
+    if (m < 0 || pos + (size_t)m >= out_cap - 3u) {
+      break;
+    }
+    pos += (size_t)m;
+  }
+  if (pos + 2u >= out_cap) {
+    RT_UNLOCK();
+    return -3;
+  }
+  out[pos++] = ']';
+  out[pos++] = '}';
+  out[pos] = '\0';
+  RT_UNLOCK();
   return 0;
 }
 
@@ -696,6 +834,8 @@ void edr_local_baseline_runtime_shutdown(void) {
     s_rt_eng = NULL;
   }
   memset(&s_rt_stats, 0, sizeof(s_rt_stats));
+  memset(s_rt_anomalies, 0, sizeof(s_rt_anomalies));
+  s_rt_anomaly_used = 0u;
   s_rt_dirty = 0;
   s_rt_last_mature_ns = 0;
   RT_UNLOCK();

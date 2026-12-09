@@ -234,7 +234,7 @@ static int result_typed(const char *type,const char *command_id,const cJSON *bod
     cJSON *obj=typed_fields(body,
         "schema|status|state|cohort|peak_process",
         "engine_bytes|evaluated_count|benign_evaluated_count|alert_evaluated_count|staging_admitted_count|matured_count|rollback_count|checkpoint_saves|anomaly_count",
-        "sidecar_open|last_drift_triggered");
+        "sidecar_open|warmup_ready|last_drift_triggered");
     if(!obj)return -1;
     if(!typed_real(obj,body,"last_total_score",10.0) ||
         !typed_real(obj,body,"last_hst_score",10.0) ||
@@ -248,6 +248,29 @@ static int result_typed(const char *type,const char *command_id,const cJSON *bod
         !typed_real(obj,body,"last_event_ns",9e18) ||
         !typed_real(obj,body,"last_checkpoint_ns",9e18)) {
       cJSON_Delete(obj);return -1;
+    }
+    const cJSON *anoms=cJSON_GetObjectItemCaseSensitive(body,"top_anomalies");
+    if(anoms) {
+      if(!cJSON_IsArray(anoms) || cJSON_GetArraySize(anoms)>16) {
+        cJSON_Delete(obj);return -1;
+      }
+      cJSON *arr=cJSON_CreateArray();
+      if(!arr) { cJSON_Delete(obj);return -1; }
+      for(const cJSON *row=anoms->child; row; row=row->next) {
+        cJSON *item=typed_fields(row,"parent|child","event_type|hit_count","signer_trusted");
+        if(!item ||
+            !typed_real(item,row,"event_ns",9e18) ||
+            !typed_real(item,row,"total_score",10.0) ||
+            !typed_real(item,row,"hst_score",10.0) ||
+            !typed_real(item,row,"markov_score",10.0) ||
+            !typed_real(item,row,"cms_score",10.0) ||
+            !cJSON_AddItemToArray(arr,item)) {
+          cJSON_Delete(item);cJSON_Delete(arr);cJSON_Delete(obj);return -1;
+        }
+      }
+      if(!typed_add_object(obj,"top_anomalies",arr)) {
+        cJSON_Delete(obj);return -1;
+      }
     }
     *out=obj;return 1;
   }

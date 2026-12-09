@@ -1116,7 +1116,7 @@ static void do_self_protect_status(const char *cmd_id, const EdrSoarCommandMeta 
 }
 
 static void do_pull_local_baseline(const char *cmd_id, const EdrSoarCommandMeta *sm) {
-  char detail[1024];
+  char detail[4096];
   int rc = edr_local_baseline_runtime_snapshot_json(detail, sizeof(detail));
   s_handled++;
   if (rc == 0) {

@@ -1541,6 +1541,83 @@ static int baseline_path_is_system_trusted(const char *path) {
          strncmp(lower, "/usr/sbin/", 10u) == 0;
 }
 
+static int baseline_resolve_signer_trusted(const EdrBehaviorRecord *br, const char *child_id) {
+  if (!br || br->cert_revoked_ancestor != 0u) {
+    return 0;
+  }
+#ifdef _WIN32
+  if (child_id && child_id[0] && br->process_start_key != 0u) {
+    EdrProcessEvidence ev;
+    memset(&ev, 0, sizeof(ev));
+    if (edr_process_evidence_poll(child_id, br->process_start_key, edr_monotonic_ns(), &ev) == 1) {
+      if (strcmp(ev.revocation, "revoked") == 0) {
+        return 0;
+      }
+      if (strcmp(ev.signature_status, "verified") == 0 ||
+          strcmp(ev.signature_status, "valid") == 0 ||
+          strcmp(ev.signature_status, "trusted") == 0 ||
+          strcmp(ev.signature_status, "ok") == 0) {
+        return 1;
+      }
+      if (strcmp(ev.signature_status, "unsigned") == 0 ||
+          strcmp(ev.signature_status, "invalid") == 0) {
+        return 0;
+      }
+    }
+  }
+#endif
+  return baseline_path_is_system_trusted(child_id);
+}
+
+static void baseline_maybe_emit_active_alert(const EdrBehaviorRecord *br,
+                                             const EdrBaselineObservation *obs,
+                                             const EdrBaselineVerdict *verdict,
+                                             const char *child_id) {
+  /* Opt-in observational baseline alert (default off until multi-day FPR gate passes). */
+  const char *env = getenv("EDR_LOCAL_BASELINE_ACTIVE_ALERT");
+  if (!env || env[0] != '1') {
+    return;
+  }
+  if (!br || !obs || !verdict || obs->signer_trusted ||
+      verdict->total_score < 0.70f || verdict->markov_score < 0.45f || verdict->cms_score < 0.90f) {
+    return;
+  }
+  EdrLocalBaselineRuntimeStats rt_st;
+  if (edr_local_baseline_runtime_get_stats(&rt_st) != 0 || !rt_st.warmup_ready) {
+    return;
+  }
+  /* Rate-limit active alerts per (parent, child) to at most 1 per 600s. */
+  static uint64_t s_rl_keys[16];
+  static int64_t s_rl_ts[16];
+  static uint32_t s_rl_head = 0u;
+  uint64_t pair_key = obs->parent_family_hash ^ (obs->child_family_hash * 0x9e3779b97f4a7c15ULL);
+  int64_t now_sec = (int64_t)time(NULL);
+  for (uint32_t i = 0u; i < 16u; ++i) {
+    if (s_rl_keys[i] == pair_key && (now_sec - s_rl_ts[i]) < 600) {
+      return;
+    }
+  }
+  s_rl_keys[s_rl_head & 15u] = pair_key;
+  s_rl_ts[s_rl_head & 15u] = now_sec;
+  s_rl_head++;
+
+  AVEBehaviorAlert a;
+  memset(&a, 0, sizeof(a));
+  a.pid = br->pid;
+  a.ppid = br->ppid;
+  snprintf(a.process_name, sizeof(a.process_name), "%s",
+           br->process_name[0] ? br->process_name : "unknown");
+  snprintf(a.process_path, sizeof(a.process_path), "%s", child_id ? child_id : "");
+  a.anomaly_score = verdict->total_score;
+  snprintf(a.triggered_tactics, sizeof(a.triggered_tactics),
+           "local_baseline_anomaly(hst=%.2f,mkv=%.2f,cms=%.2f)",
+           (double)verdict->hst_score, (double)verdict->markov_score, (double)verdict->cms_score);
+  a.needs_l2_review = true;
+  a.timestamp_ns = obs->event_ns;
+  snprintf(a.cmdline, sizeof(a.cmdline), "%s", br->cmdline);
+  edr_behavior_alert_emit_to_batch(&a);
+}
+
 static void edr_preprocess_feed_local_baseline(const EdrBehaviorRecord *br) {
   if (!br || br->collector_evidence_gate[0]) {
     return;
@@ -1648,9 +1725,10 @@ static void edr_preprocess_feed_local_baseline(const EdrBehaviorRecord *br) {
   }
   if (heur > 1.0f) heur = 1.0f;
   obs.static_heur_score = heur;
-  obs.signer_trusted = (uint8_t)(br->cert_revoked_ancestor == 0u &&
-                                 baseline_path_is_system_trusted(child_id));
-  (void)edr_local_baseline_runtime_evaluate_named(&obs, child_id, &verdict);
+  obs.signer_trusted = (uint8_t)baseline_resolve_signer_trusted(br, child_id);
+  if (edr_local_baseline_runtime_evaluate_ctx(&obs, (uint32_t)br->type, parent_id, child_id, &verdict) == 0) {
+    baseline_maybe_emit_active_alert(br, &obs, &verdict, child_id);
+  }
 }
 
 /* Continue from the original captured actor, not a fresh PID/path lookup. */

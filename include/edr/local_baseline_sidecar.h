@@ -53,6 +53,22 @@ int edr_baseline_sidecar_get_cohort_prior_version(EdrLocalBaselineSidecar *sc,
                                                   const char *cohort_tag,
                                                   int64_t *out_version);
 
+#define EDR_BASELINE_TOP_ANOMALIES_CAP 16u
+
+/* Bounded deduplicated anomaly entry retained for Top-K forensics & /pull-ml. */
+typedef struct {
+  int64_t event_ns;
+  uint32_t event_type;
+  uint32_t hit_count;
+  char parent_proc[48];
+  char child_proc[48];
+  float total_score;
+  float hst_score;
+  float markov_score;
+  float cms_score;
+  uint8_t signer_trusted;
+} EdrLocalBaselineAnomaly;
+
 /* Live runtime snapshot statistics for pull_local_baseline telemetry. */
 typedef struct {
   uint64_t evaluated_count;
@@ -77,6 +93,8 @@ typedef struct {
   char peak_process[64];
   uint8_t last_drift_triggered;
   uint8_t sidecar_open;
+  uint8_t warmup_ready;
+  uint32_t top_anomaly_count;
   EdrBaselineState state;
 } EdrLocalBaselineRuntimeStats;
 
@@ -88,6 +106,11 @@ int edr_local_baseline_runtime_evaluate(const EdrBaselineObservation *obs,
 int edr_local_baseline_runtime_evaluate_named(const EdrBaselineObservation *obs,
                                               const char *process_name,
                                               EdrBaselineVerdict *out);
+int edr_local_baseline_runtime_evaluate_ctx(const EdrBaselineObservation *obs,
+                                            uint32_t event_type,
+                                            const char *parent_proc,
+                                            const char *child_proc,
+                                            EdrBaselineVerdict *out);
 void edr_local_baseline_runtime_on_alert(int64_t now_ns);
 size_t edr_local_baseline_runtime_tick(int64_t now_ns);
 int edr_local_baseline_runtime_get_stats(EdrLocalBaselineRuntimeStats *out);
