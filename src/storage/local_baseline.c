@@ -265,8 +265,11 @@ void edr_local_baseline_evaluate(EdrLocalBaselineEngine *eng,
     out->total_score = fused;
   }
 
-  /* Page-Hinkley drift detection & benign vs suspicious discrimination */
-  if (pht_update_and_check_drift(eng, (double)out->total_score)) {
+  /* Page-Hinkley drift detection & benign vs suspicious discrimination.
+   * Only freeze on drift once the baseline has warmed up (>= 512 matured
+   * samples) or when an immutable hard IOA prior is firing. */
+  if ((eng->matured_samples >= 512u || obs->hard_ioa_score > 0.0f) &&
+      pht_update_and_check_drift(eng, (double)out->total_score)) {
     out->drift_triggered = 1u;
     if (obs->maintenance_or_signed_update) {
       eng->state = EDR_BASELINE_STATE_BENIGN_DRIFT_ADAPTING;
@@ -285,8 +288,7 @@ void edr_local_baseline_evaluate(EdrLocalBaselineEngine *eng,
      4) Enforce per-family contribution cap per window */
   int cold_bootstrap = (eng->matured_samples < 512u &&
                         obs->hard_ioa_score == 0.0f &&
-                        obs->static_heur_score <= 0.08f &&
-                        (eng->matured_samples < 64u || out->total_score < 0.35f));
+                        obs->static_heur_score <= 0.08f);
   if (eng->state != EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT &&
       !out->hard_prior_shortcircuit &&
       obs->signer_trusted &&
