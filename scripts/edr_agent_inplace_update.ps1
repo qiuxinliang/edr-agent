@@ -1017,8 +1017,10 @@ function Resolve-DeploymentMode {
 }
 
 function Stop-AgentRuntime {
-  param([string]$Mode, [string]$TaskName, [string]$TaskPath, [string]$WindowsServiceName, [string]$ExecutablePath, [int]$StopTimeoutSeconds = 30)
-  $stopBudgetMs = [int]([Math]::Max(30, $StopTimeoutSeconds) * 1000)
+  param([string]$Mode, [string]$TaskName, [string]$TaskPath, [string]$WindowsServiceName, [string]$ExecutablePath)
+  $stopTimeoutVar = Get-Variable -Name StopTimeoutSeconds -Scope Script -ErrorAction SilentlyContinue
+  $stopTimeoutSec = if ($null -ne $stopTimeoutVar -and $stopTimeoutVar.Value -is [int]) { [int]$stopTimeoutVar.Value } else { 30 }
+  $stopBudgetMs = [int]([Math]::Max(30, $stopTimeoutSec) * 1000)
   if ($Mode -eq 'service') {
     # A health failure may be observed while another owner is already stopping
     # this service. Do not send a second STOP during StopPending. Stop-Service
@@ -1965,8 +1967,7 @@ try {
   Set-UpdateStage -Stage "prepare_runtime"
   $journalRecoveryUnverified = $false
   Stop-AgentRuntime -Mode $resolvedDeploymentMode -TaskName $ScheduledTaskName `
-    -TaskPath $ScheduledTaskPath -WindowsServiceName $ServiceName -ExecutablePath $currentPath `
-    -StopTimeoutSeconds $StopTimeoutSeconds
+    -TaskPath $ScheduledTaskPath -WindowsServiceName $ServiceName -ExecutablePath $currentPath
   $report["runtime_preparation"] = "$resolvedDeploymentMode-stopped"
 
   Set-UpdateStage -Stage "replace_runtime"
