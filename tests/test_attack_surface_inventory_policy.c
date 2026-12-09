@@ -40,6 +40,19 @@ static cJSON *inventory_items(cJSON *root, const char *key) {
   return items;
 }
 
+static void assert_collection_status(cJSON *root, const char *key, const char *expected) {
+  cJSON *bucket = cJSON_GetObjectItemCaseSensitive(root, key);
+  cJSON *st = cJSON_GetObjectItemCaseSensitive(bucket, "collectionStatus");
+  assert(cJSON_IsString(st) && st->valuestring && st->valuestring[0] != '\0');
+  if (expected) {
+    assert(strcmp(st->valuestring, expected) == 0);
+  } else {
+    assert(strcmp(st->valuestring, "collected") == 0 ||
+           strcmp(st->valuestring, "partial") == 0 ||
+           strcmp(st->valuestring, "unknown") == 0);
+  }
+}
+
 #ifdef _WIN32
 static void test_utf8_conversion(void) {
   const wchar_t label[] = L"\u672c\u5730\U0001f680X";
@@ -93,6 +106,14 @@ static void test_unicode_inventory(void) {
   cJSON *inventory = read_inventory(&cfg, NULL);
   cJSON *tasks = inventory_items(inventory, "scheduledTasks");
   cJSON *extensions = inventory_items(inventory, "browserExtensions");
+  assert_collection_status(inventory, "services", NULL);
+  assert_collection_status(inventory, "scheduledTasks", NULL);
+  assert_collection_status(inventory, "startupItems", NULL);
+  assert_collection_status(inventory, "browserExtensions", NULL);
+  assert_collection_status(inventory, "localAccounts", "disabled");
+  assert_collection_status(inventory, "localGroups", "disabled");
+  assert_collection_status(inventory, "shares", "disabled");
+  assert_collection_status(inventory, "installedSoftware", "disabled");
   assert(cJSON_GetArraySize(tasks) == 1);
   assert(cJSON_GetArraySize(extensions) == 1);
   const char *task_name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(tasks, 0), "name"));
@@ -117,6 +138,7 @@ int main(void) {
                         "shares", "browserExtensions", "installedSoftware"};
   for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
     assert(cJSON_GetArraySize(inventory_items(root, keys[i])) == 0);
+    assert_collection_status(root, keys[i], "disabled");
   }
   assert(summary.service_count == 0);
   assert(summary.browser_extension_count == 0);
@@ -125,6 +147,19 @@ int main(void) {
 #ifdef _WIN32
   test_utf8_conversion();
   test_unicode_inventory();
+  {
+    EdrConfig all_cfg = {0};
+    all_cfg.attack_surface.services_enabled = 1;
+    all_cfg.attack_surface.local_admins_enabled = 1;
+    all_cfg.attack_surface.shares_enabled = 1;
+    all_cfg.attack_surface.browser_enabled = 1;
+    all_cfg.attack_surface.software_enabled = 1;
+    cJSON *all_root = read_inventory(&all_cfg, NULL);
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i) {
+      assert_collection_status(all_root, keys[i], NULL);
+    }
+    cJSON_Delete(all_root);
+  }
 #endif
   return 0;
 }

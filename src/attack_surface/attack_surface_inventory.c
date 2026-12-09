@@ -99,6 +99,12 @@ static AS_INV_UNUSED const char *risk_reason_for_path(const char *p) {
 /* The attack-surface wire contract allows up to 4096 UTF-8 bytes per string. */
 #define AS_INV_WIN_TEXT_CAP 4097u
 
+static void finish_win_bucket(FILE *f, int ok, int truncated, int comma) {
+  const char *status = !ok ? "unknown" : truncated ? "partial" : "collected";
+  fprintf(f, "],\"truncated\":%s,\"collectionStatus\":\"%s\"}%s",
+          truncated ? "true" : "false", status, comma ? "," : "");
+}
+
 static void inv_json_escape_wide(FILE *f, const wchar_t *value, int *truncated) {
   char text[AS_INV_WIN_TEXT_CAP];
   if (!edr_asurf_win_utf8_text(value, text, sizeof(text))) *truncated = 1;
@@ -152,7 +158,7 @@ static QUERY_SERVICE_CONFIGW *read_service_config(SC_HANDLE scm, const wchar_t *
 static void emit_windows_services(FILE *f, EdrAsurfInventorySummary *s) {
   SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_ENUMERATE_SERVICE);
   DWORD need = 0, count = 0, resume = 0;
-  int emitted = 0, truncated = 0;
+  int emitted = 0, truncated = 0, ok = 0;
   fprintf(f, "\"services\":{\"items\":[");
   if (scm) {
     (void)EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, NULL, 0, &need, &count,
@@ -164,6 +170,7 @@ static void emit_windows_services(FILE *f, EdrAsurfInventorySummary *s) {
                                       need, &need, &count, &resume, NULL)) status = GetLastError();
     if (status == ERROR_MORE_DATA) truncated = 1;
     if (rows && (status == ERROR_SUCCESS || status == ERROR_MORE_DATA)) {
+      ok = 1;
       for (DWORD i = 0; i < count; i++) {
         if (emitted >= AS_INV_SERVICES_MAX) { truncated = 1; break; }
         QUERY_SERVICE_CONFIGW *cfg = read_service_config(scm, rows[i].lpServiceName);
@@ -191,7 +198,7 @@ static void emit_windows_services(FILE *f, EdrAsurfInventorySummary *s) {
     CloseServiceHandle(scm);
   }
   s->service_count = emitted;
-  fprintf(f, "],\"truncated\":%s},", truncated ? "true" : "false");
+  finish_win_bucket(f, ok, truncated, 1);
 }
 
 static void emit_windows_startup(FILE *f, EdrAsurfInventorySummary *s) {
@@ -199,12 +206,13 @@ static void emit_windows_startup(FILE *f, EdrAsurfInventorySummary *s) {
   const wchar_t *root_names[2] = {L"HKLM", L"HKCU"};
   const wchar_t *subkeys[2] = {L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
                               L"Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce"};
-  int emitted = 0, truncated = 0;
+  int emitted = 0, truncated = 0, ok = 0;
   fprintf(f, "\"startupItems\":{\"items\":[");
   for (int r = 0; r < 2; r++) {
     for (int k = 0; k < 2; k++) {
       HKEY h = NULL;
       if (RegOpenKeyExW(roots[r], subkeys[k], 0, KEY_READ, &h) != ERROR_SUCCESS) continue;
+      ok = 1;
       wchar_t source[128];
       if (!win_join_path(source, ARRAYSIZE(source), root_names[r], subkeys[k])) {
         truncated = 1;
@@ -239,13 +247,13 @@ static void emit_windows_startup(FILE *f, EdrAsurfInventorySummary *s) {
     }
   }
   s->startup_item_count = emitted;
-  fprintf(f, "],\"truncated\":%s},", truncated ? "true" : "false");
+  finish_win_bucket(f, ok, truncated, 1);
 }
 
 static void emit_windows_tasks(FILE *f, EdrAsurfInventorySummary *s) {
   wchar_t dir[MAX_PATH], root[MAX_PATH], pattern[MAX_PATH];
   WIN32_FIND_DATAW fd;
-  int emitted = 0, truncated = 0;
+  int emitted = 0, truncated = 0, ok = 0;
 
   DWORD length = GetEnvironmentVariableW(L"WINDIR", dir, ARRAYSIZE(dir));
   if (!length) length = GetWindowsDirectoryW(dir, ARRAYSIZE(dir));
@@ -254,6 +262,7 @@ static void emit_windows_tasks(FILE *f, EdrAsurfInventorySummary *s) {
       win_join_path(root, ARRAYSIZE(root), dir, L"System32\\Tasks") &&
       win_join_path(pattern, ARRAYSIZE(pattern), root, L"*")) {
     h = FindFirstFileW(pattern, &fd);
+    ok = (h != INVALID_HANDLE_VALUE || GetLastError() == ERROR_FILE_NOT_FOUND);
   } else if (length) {
     truncated = 1;
   }
@@ -276,7 +285,7 @@ static void emit_windows_tasks(FILE *f, EdrAsurfInventorySummary *s) {
   }
   s->scheduled_task_count = emitted;
   s->enabled_scheduled_task_count = emitted;
-  fprintf(f, "],\"truncated\":%s},", truncated ? "true" : "false");
+  finish_win_bucket(f, ok, truncated, 1);
 }
 
 static void win_lookup_account_sid(const wchar_t *name, char *out, size_t cap) {
@@ -299,10 +308,11 @@ static void win_lookup_account_sid(const wchar_t *name, char *out, size_t cap) {
 static void emit_windows_accounts_groups(FILE *f, EdrAsurfInventorySummary *s) {
   DWORD level = 1, pref = MAX_PREFERRED_LENGTH, entries = 0, total = 0, user_resume = 0;
   LPUSER_INFO_1 users = NULL;
-  int emitted = 0, trunc = 0;
+  int emitted = 0, trunc = 0, users_ok = 0;
   fprintf(f, "\"localAccounts\":{\"items\":[");
   if (NetUserEnum(NULL, level, FILTER_NORMAL_ACCOUNT, (LPBYTE *)&users, pref, &entries, &total,
                   &user_resume) == NERR_Success && users) {
+    users_ok = 1;
     for (DWORD i = 0; i < entries; i++) {
       int disabled = (users[i].usri1_flags & UF_ACCOUNTDISABLE) != 0;
       int priv = users[i].usri1_priv == USER_PRIV_ADMIN;
@@ -320,15 +330,17 @@ static void emit_windows_accounts_groups(FILE *f, EdrAsurfInventorySummary *s) {
     }
     NetApiBufferFree(users);
   }
-  fprintf(f, "],\"truncated\":%s},", trunc ? "true" : "false");
+  finish_win_bucket(f, users_ok, trunc, 1);
 
   LOCALGROUP_INFO_0 *groups = NULL;
   DWORD_PTR group_resume = 0;
   entries = total = 0;
   emitted = 0; trunc = 0;
+  int groups_ok = 0;
   fprintf(f, "\"localGroups\":{\"items\":[");
   if (NetLocalGroupEnum(NULL, 0, (LPBYTE *)&groups, pref, &entries, &total,
                         &group_resume) == NERR_Success && groups) {
+    groups_ok = 1;
     for (DWORD i = 0; i < entries; i++) {
       char name[AS_INV_WIN_TEXT_CAP];
       int priv;
@@ -365,15 +377,16 @@ static void emit_windows_accounts_groups(FILE *f, EdrAsurfInventorySummary *s) {
     }
     NetApiBufferFree(groups);
   }
-  fprintf(f, "],\"truncated\":%s},", trunc ? "true" : "false");
+  finish_win_bucket(f, groups_ok, trunc, 1);
 }
 
 static void emit_windows_shares(FILE *f, EdrAsurfInventorySummary *s) {
   SHARE_INFO_1 *shares = NULL;
   DWORD entries = 0, total = 0, resume = 0, pref = MAX_PREFERRED_LENGTH;
-  int emitted = 0, trunc = 0;
+  int emitted = 0, trunc = 0, ok = 0;
   fprintf(f, "\"shares\":{\"items\":[");
   if (NetShareEnum(NULL, 1, (LPBYTE *)&shares, pref, &entries, &total, &resume) == NERR_Success && shares) {
+    ok = 1;
     for (DWORD i = 0; i < entries; i++) {
       if (emitted >= AS_INV_SHARES_MAX) { trunc = 1; break; }
       const wchar_t *name = shares[i].shi1_netname;
@@ -390,7 +403,7 @@ static void emit_windows_shares(FILE *f, EdrAsurfInventorySummary *s) {
     NetApiBufferFree(shares);
   }
   s->share_count = emitted;
-  fprintf(f, "],\"truncated\":%s},", trunc ? "true" : "false");
+  finish_win_bucket(f, ok, trunc, 1);
 }
 
 static void emit_windows_browser_extensions(FILE *f, EdrAsurfInventorySummary *s) {
@@ -400,8 +413,9 @@ static void emit_windows_browser_extensions(FILE *f, EdrAsurfInventorySummary *s
     {"chrome", L"Google\\Chrome\\User Data"}, {"edge", L"Microsoft\\Edge\\User Data"},
   };
   int emitted = 0, truncated = length >= ARRAYSIZE(local), capped = 0;
+  int ok = (length > 0 && length < ARRAYSIZE(local));
   fprintf(f, "\"browserExtensions\":{\"items\":[");
-  if (length && !truncated) {
+  if (ok) {
     for (size_t bi = 0; bi < ARRAYSIZE(browsers) && !capped; ++bi) {
       wchar_t profiles[MAX_PATH], pattern[MAX_PATH];
       WIN32_FIND_DATAW profile_fd;
@@ -443,7 +457,7 @@ static void emit_windows_browser_extensions(FILE *f, EdrAsurfInventorySummary *s
     }
   }
   s->browser_extension_count = emitted;
-  fprintf(f, "],\"truncated\":%s},", truncated || capped ? "true" : "false");
+  finish_win_bucket(f, ok, truncated || capped, 1);
 }
 
 static int win_reg_string(HKEY key, const wchar_t *name, wchar_t *out, DWORD bytes, int *truncated) {
@@ -454,9 +468,10 @@ static int win_reg_string(HKEY key, const wchar_t *name, wchar_t *out, DWORD byt
 }
 
 static void emit_windows_software_key(FILE *f, HKEY root, const wchar_t *path, REGSAM view,
-                                      int *emitted, int *truncated) {
+                                      int *emitted, int *truncated, int *opened) {
   HKEY uninstall = NULL;
   if (RegOpenKeyExW(root, path, 0, KEY_READ | view, &uninstall) != ERROR_SUCCESS) return;
+  if (opened) *opened = 1;
   for (DWORD index = 0;; ++index) {
     wchar_t key_name[256];
     DWORD key_len = ARRAYSIZE(key_name);
@@ -486,13 +501,13 @@ static void emit_windows_software_key(FILE *f, HKEY root, const wchar_t *path, R
 
 static void emit_windows_installed_software(FILE *f, EdrAsurfInventorySummary *s) {
   const wchar_t *path = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
-  int emitted = 0, truncated = 0;
+  int emitted = 0, truncated = 0, opened = 0;
   fprintf(f, "\"installedSoftware\":{\"items\":[");
-  emit_windows_software_key(f, HKEY_LOCAL_MACHINE, path, KEY_WOW64_64KEY, &emitted, &truncated);
-  emit_windows_software_key(f, HKEY_LOCAL_MACHINE, path, KEY_WOW64_32KEY, &emitted, &truncated);
-  emit_windows_software_key(f, HKEY_CURRENT_USER, path, 0, &emitted, &truncated);
+  emit_windows_software_key(f, HKEY_LOCAL_MACHINE, path, KEY_WOW64_64KEY, &emitted, &truncated, &opened);
+  emit_windows_software_key(f, HKEY_LOCAL_MACHINE, path, KEY_WOW64_32KEY, &emitted, &truncated, &opened);
+  emit_windows_software_key(f, HKEY_CURRENT_USER, path, 0, &emitted, &truncated, &opened);
   s->installed_software_count = emitted;
-  fprintf(f, "],\"truncated\":%s}", truncated ? "true" : "false");
+  finish_win_bucket(f, opened, truncated, 0);
 }
 
 #else

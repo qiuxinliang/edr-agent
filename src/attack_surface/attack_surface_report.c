@@ -33,6 +33,20 @@
 #define EDR_GETPID() ((int)getpid())
 #endif
 
+static void asurf_remove_temp_file(const char *path) {
+  if (!path || !path[0]) return;
+  if (remove(path) == 0) return;
+#ifdef _WIN32
+  for (int attempt = 0; attempt < 6; ++attempt) {
+    if (DeleteFileA(path)) return;
+    DWORD attrs = GetFileAttributesA(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND) return;
+    Sleep(50);
+    if (remove(path) == 0) return;
+  }
+#endif
+}
+
 #ifdef _WIN32
 /** Windows 临时路径统一转为正斜杠，避免后续文件读取/日志中的反斜杠转义歧义。 */
 static void win_path_fwd_slashes(char *p) {
@@ -615,7 +629,7 @@ static int write_snapshot_json(const char *path, const EdrConfig *cfg, const AsL
   FILE *invf = fopen(inv_path, "wb");
   if (!invf) {
     fclose(f);
-    (void)remove(path);
+    asurf_remove_temp_file(path);
     return -1;
   }
   edr_asurf_inventory_write_json(invf, cfg, listeners_only, &inv);
@@ -623,8 +637,8 @@ static int write_snapshot_json(const char *path, const EdrConfig *cfg, const AsL
   if (fclose(invf) != 0) inventory_failed = 1;
   if (inventory_failed) {
     fclose(f);
-    (void)remove(inv_path);
-    (void)remove(path);
+    asurf_remove_temp_file(inv_path);
+    asurf_remove_temp_file(path);
     return -1;
   }
 
@@ -790,10 +804,10 @@ static int write_snapshot_json(const char *path, const EdrConfig *cfg, const AsL
   }
   fprintf(f, "],");
   int inventory_copy = copy_text_file_to_stream(f, inv_path);
-  (void)remove(inv_path);
+  asurf_remove_temp_file(inv_path);
   if (inventory_copy != 0) {
     fclose(f);
-    (void)remove(path);
+    asurf_remove_temp_file(path);
     return -1;
   }
   fprintf(f, ",");
@@ -887,7 +901,7 @@ static int write_snapshot_json(const char *path, const EdrConfig *cfg, const AsL
   fprintf(f, "}");
   int failed = ferror(f);
   if (fclose(f) != 0) failed = 1;
-  if (failed) (void)remove(path);
+  if (failed) asurf_remove_temp_file(path);
   return failed ? -1 : 0;
 }
 
@@ -1022,8 +1036,8 @@ static int edr_attack_surface_execute_impl(const char *command_id, const uint8_t
   if (write_snapshot_json(jsonpath, cfg, L, nL, truncated, mode) != 0) {
     char inv_cleanup[1100];
     snprintf(inv_cleanup, sizeof(inv_cleanup), "%s.inv", jsonpath);
-    (void)remove(inv_cleanup);
-    (void)remove(jsonpath);
+    asurf_remove_temp_file(inv_cleanup);
+    asurf_remove_temp_file(jsonpath);
 #ifndef _WIN32
     (void)rmdir(private_dir);
 #endif
@@ -1036,9 +1050,9 @@ static int edr_attack_surface_execute_impl(const char *command_id, const uint8_t
   {
     char inv_cleanup[1100];
     snprintf(inv_cleanup, sizeof(inv_cleanup), "%s.inv", jsonpath);
-    (void)remove(inv_cleanup);
+    asurf_remove_temp_file(inv_cleanup);
   }
-  (void)remove(jsonpath);
+  asurf_remove_temp_file(jsonpath);
 #ifndef _WIN32
   (void)rmdir(private_dir);
 #endif
