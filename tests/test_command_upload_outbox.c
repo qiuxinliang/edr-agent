@@ -671,6 +671,18 @@ static void test_owner_final_preserved(void) {
   assert(edr_command_upload_outbox_flush_one(path,&attempted)==0 && !attempted && exists(bundle));
   assert(!upload_calls && !terminal_calls);
   assert(file_hash(getenv("EDR_COMMAND_STATE_DB"),after)==0 && !strcmp(before,after));
+
+  /* Regression: an expired pending upload whose command owner is already final
+   * must also retire cleanly instead of spinning on finish_once(-2). */
+  setup("owner-final-deadline");
+  assert(edr_command_queue_forensic_upload("cmd_final_dl","collect_forensic",&meta,bundle,sha,"builtin",0)==0);
+  pending_path(path,sizeof(path),"cmd_final_dl");
+  assert(edr_command_state_finish_once("cmd_final_dl","collect_forensic",&meta,"cancelled",EdrCmdExecFailed,130,"cancelled","",1)==0);
+  assert(file_hash(getenv("EDR_COMMAND_STATE_DB"),before)==0);
+  fake_now_ms=1000000+UPLOAD_DELIVERY_WINDOW_MS;
+  assert(edr_command_upload_outbox_flush_one(path,&attempted)==0 && !attempted && !exists(path) && exists(bundle));
+  assert(!upload_calls && !terminal_calls);
+  assert(file_hash(getenv("EDR_COMMAND_STATE_DB"),after)==0 && !strcmp(before,after));
 }
 
 static void test_staging_owner_recovery(void) {

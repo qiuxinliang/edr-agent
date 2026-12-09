@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 int main(void) {
   const char *db_path = "/tmp/test_local_baseline_sidecar.db";
@@ -58,18 +59,47 @@ int main(void) {
   (void)remove("/tmp/test_local_baseline_sidecar.db-wal");
   (void)remove("/tmp/test_local_baseline_sidecar.db-shm");
 
-  /* 4. Runtime facade lifecycle (init -> evaluate -> on_alert -> shutdown) */
+  /* 4. Runtime facade lifecycle (init -> benign feed -> tick -> snapshot -> on_alert -> shutdown) */
   const char *fake_ev = "/tmp/local_evidence_cache.db";
   (void)remove("/tmp/local_baseline.db");
   (void)remove("/tmp/local_baseline.db-wal");
   (void)remove("/tmp/local_baseline.db-shm");
   assert(edr_local_baseline_runtime_init(fake_ev, "win11-arm64-test") == 0);
+  int64_t rt_now = (int64_t)time(NULL) * 1000000000LL;
+  for (int i = 0; i < 20; i++) {
+    memset(&obs, 0, sizeof(obs));
+    obs.event_ns = rt_now + (int64_t)i * 1000000000LL;
+    obs.parent_family_hash = 0x1111ULL;
+    obs.child_family_hash = 0x2222ULL + (uint64_t)(i % 3);
+    obs.cms_keys[EDR_CMS_CH_PROCESS_PATH] = obs.child_family_hash;
+    obs.cms_present[EDR_CMS_CH_PROCESS_PATH] = 1u;
+    obs.signer_trusted = 1u;
+    obs.hard_ioa_score = 0.0f;
+    assert(edr_local_baseline_runtime_evaluate(&obs, &v) == 0);
+  }
+  /* Periodic tick: 25h later should mature staging and save checkpoint */
+  (void)edr_local_baseline_runtime_tick(rt_now + 25LL * 3600LL * 1000000000LL);
+  EdrLocalBaselineRuntimeStats st;
+  assert(edr_local_baseline_runtime_get_stats(&st) == 0);
+  assert(st.evaluated_count == 20u);
+  assert(st.benign_evaluated_count == 20u);
+  assert(st.alert_evaluated_count == 0u);
+  assert(st.sidecar_open == 1u);
+  assert(st.checkpoint_saves >= 2u);
+
+  char snap[1024];
+  assert(edr_local_baseline_runtime_snapshot_json(snap, sizeof(snap)) == 0);
+  assert(strstr(snap, "\"schema\":\"edr.local_baseline.snapshot.v1\"") != NULL);
+  assert(strstr(snap, "\"evaluated_count\":20") != NULL);
+  assert(strstr(snap, "\"benign_evaluated_count\":20") != NULL);
+  assert(strstr(snap, "\"cohort\":\"win11-arm64-test\"") != NULL);
+
   memset(&obs, 0, sizeof(obs));
-  obs.event_ns = t0;
+  obs.event_ns = t0 + 26LL * 3600LL * 1000000000LL;
   obs.hard_ioa_score = 0.92f;
   assert(edr_local_baseline_runtime_evaluate(&obs, &v) == 0);
   assert(v.hard_prior_shortcircuit == 1u);
-  edr_local_baseline_runtime_on_alert(t0 + 1000LL);
+  edr_local_baseline_runtime_on_alert(obs.event_ns + 1000LL);
   edr_local_baseline_runtime_shutdown();
 
   /* Confirm local_baseline.db materialized independently */

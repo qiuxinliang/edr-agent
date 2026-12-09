@@ -353,9 +353,27 @@ static pthread_mutex_t s_rt_mu = PTHREAD_MUTEX_INITIALIZER;
 #define RT_UNLOCK() pthread_mutex_unlock(&s_rt_mu)
 #endif
 
+static const char *baseline_state_label(EdrBaselineState st) {
+  switch (st) {
+  case EDR_BASELINE_STATE_WARMING_UP:
+    return "WARMING_UP";
+  case EDR_BASELINE_STATE_ADAPTIVE_ACTIVE:
+    return "ADAPTIVE_ACTIVE";
+  case EDR_BASELINE_STATE_BENIGN_DRIFT_ADAPTING:
+    return "BENIGN_DRIFT_ADAPTING";
+  case EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT:
+    return "FROZEN_SUSPICIOUS_DRIFT";
+  default:
+    return "WARMING_UP";
+  }
+}
+
 static EdrLocalBaselineEngine *s_rt_eng = NULL;
 static EdrLocalBaselineSidecar *s_rt_sc = NULL;
 static char s_rt_cohort[64] = "default";
+static EdrLocalBaselineRuntimeStats s_rt_stats;
+static int s_rt_dirty = 0;
+static int64_t s_rt_last_mature_ns = 0;
 
 static void derive_sidecar_path(const char *evidence_cache_path, char *out, size_t out_cap) {
   if (!evidence_cache_path || !evidence_cache_path[0]) {
@@ -391,6 +409,9 @@ int edr_local_baseline_runtime_init(const char *evidence_cache_path,
     RT_UNLOCK();
     return 0;
   }
+  memset(&s_rt_stats, 0, sizeof(s_rt_stats));
+  s_rt_dirty = 0;
+  s_rt_last_mature_ns = 0;
   if (cohort_tag && cohort_tag[0]) {
     snprintf(s_rt_cohort, sizeof(s_rt_cohort), "%s", cohort_tag);
   }
@@ -403,10 +424,15 @@ int edr_local_baseline_runtime_init(const char *evidence_cache_path,
   derive_sidecar_path(evidence_cache_path, db_path, sizeof(db_path));
   s_rt_sc = edr_baseline_sidecar_open(db_path);
   if (s_rt_sc) {
+    s_rt_stats.sidecar_open = 1u;
     char loaded_cohort[64] = {0};
     if (edr_baseline_sidecar_load_checkpoint(s_rt_sc, s_rt_eng, loaded_cohort, sizeof(loaded_cohort)) != 0) {
       /* Materialize initial checkpoint so local_baseline.db WAL tables exist on disk. */
-      (void)edr_baseline_sidecar_save_checkpoint(s_rt_sc, s_rt_cohort, s_rt_eng, baseline_now_ns());
+      int64_t now_ns = baseline_now_ns();
+      if (edr_baseline_sidecar_save_checkpoint(s_rt_sc, s_rt_cohort, s_rt_eng, now_ns) == 0) {
+        s_rt_stats.checkpoint_saves++;
+        s_rt_stats.last_checkpoint_ns = now_ns;
+      }
     }
     fprintf(stderr, "[local_baseline] independent sidecar ready (path=%s, engine_bytes=%zu)\n",
             db_path, edr_local_baseline_memory_bytes());
@@ -414,6 +440,7 @@ int edr_local_baseline_runtime_init(const char *evidence_cache_path,
     fprintf(stderr, "[local_baseline] in-memory engine active (sidecar unavailable for %s, engine_bytes=%zu)\n",
             db_path, edr_local_baseline_memory_bytes());
   }
+  s_rt_stats.state = edr_local_baseline_get_state(s_rt_eng);
   RT_UNLOCK();
   return 0;
 }
@@ -429,6 +456,23 @@ int edr_local_baseline_runtime_evaluate(const EdrBaselineObservation *obs,
     return -2;
   }
   edr_local_baseline_evaluate(s_rt_eng, obs, out);
+  s_rt_stats.evaluated_count++;
+  if (obs->hard_ioa_score >= 0.5f) {
+    s_rt_stats.alert_evaluated_count++;
+  } else {
+    s_rt_stats.benign_evaluated_count++;
+  }
+  if (out->admitted_to_staging) {
+    s_rt_stats.staging_admitted_count++;
+  }
+  s_rt_stats.last_event_ns = obs->event_ns > 0 ? obs->event_ns : baseline_now_ns();
+  s_rt_stats.last_total_score = out->total_score;
+  s_rt_stats.last_hst_score = out->hst_score;
+  s_rt_stats.last_markov_score = out->markov_score;
+  s_rt_stats.last_cms_score = out->cms_score;
+  s_rt_stats.last_drift_triggered = out->drift_triggered;
+  s_rt_stats.state = out->state;
+  s_rt_dirty = 1;
   RT_UNLOCK();
   return 0;
 }
@@ -436,7 +480,10 @@ int edr_local_baseline_runtime_evaluate(const EdrBaselineObservation *obs,
 void edr_local_baseline_runtime_on_alert(int64_t now_ns) {
   RT_LOCK();
   if (s_rt_eng) {
-    (void)edr_local_baseline_rollback_on_alert(s_rt_eng, now_ns);
+    size_t purged = edr_local_baseline_rollback_on_alert(s_rt_eng, now_ns);
+    s_rt_stats.rollback_count += (uint64_t)(purged > 0u ? purged : 1u);
+    s_rt_stats.state = edr_local_baseline_get_state(s_rt_eng);
+    s_rt_dirty = 1;
   }
   if (s_rt_sc) {
     int64_t cutoff = now_ns - (48LL * 3600LL * 1000000000LL);
@@ -445,10 +492,131 @@ void edr_local_baseline_runtime_on_alert(int64_t now_ns) {
   RT_UNLOCK();
 }
 
+size_t edr_local_baseline_runtime_tick(int64_t now_ns) {
+  if (now_ns <= 0) {
+    now_ns = baseline_now_ns();
+  }
+  size_t matured = 0u;
+  RT_LOCK();
+  if (!s_rt_eng) {
+    RT_UNLOCK();
+    return 0u;
+  }
+  /* Mature eligible 24h staging samples at most once per 60s. */
+  if (s_rt_last_mature_ns == 0 ||
+      (now_ns > s_rt_last_mature_ns && (now_ns - s_rt_last_mature_ns) >= 60LL * 1000000000LL)) {
+    s_rt_last_mature_ns = now_ns;
+    matured = edr_local_baseline_mature_staging(s_rt_eng, now_ns);
+    if (matured > 0u) {
+      s_rt_stats.matured_count += (uint64_t)matured;
+      s_rt_dirty = 1;
+    }
+    s_rt_stats.state = edr_local_baseline_get_state(s_rt_eng);
+  }
+  /* Periodic WAL checkpoint persistence: every 15 minutes when dirty, or early
+   * warm flush after >= 16 observations when no post-learning checkpoint exists yet. */
+  if (s_rt_sc && s_rt_dirty) {
+    int64_t since_ckpt = now_ns - s_rt_stats.last_checkpoint_ns;
+    int periodic_due = (s_rt_stats.last_checkpoint_ns > 0 && since_ckpt >= 900LL * 1000000000LL);
+    int early_warm_due = (s_rt_stats.checkpoint_saves <= 1u &&
+                          s_rt_stats.evaluated_count >= 16u &&
+                          since_ckpt >= 30LL * 1000000000LL);
+    if (periodic_due || early_warm_due) {
+      if (edr_baseline_sidecar_save_checkpoint(s_rt_sc, s_rt_cohort, s_rt_eng, now_ns) == 0) {
+        s_rt_stats.checkpoint_saves++;
+        s_rt_stats.last_checkpoint_ns = now_ns;
+        s_rt_dirty = 0;
+      }
+    }
+  }
+  RT_UNLOCK();
+  return matured;
+}
+
+int edr_local_baseline_runtime_get_stats(EdrLocalBaselineRuntimeStats *out) {
+  if (!out) {
+    return -1;
+  }
+  RT_LOCK();
+  if (!s_rt_eng) {
+    memset(out, 0, sizeof(*out));
+    RT_UNLOCK();
+    return -2;
+  }
+  s_rt_stats.state = edr_local_baseline_get_state(s_rt_eng);
+  *out = s_rt_stats;
+  RT_UNLOCK();
+  return 0;
+}
+
+int edr_local_baseline_runtime_snapshot_json(char *out, size_t out_cap) {
+  if (!out || out_cap < 64u) {
+    return -1;
+  }
+  RT_LOCK();
+  if (!s_rt_eng) {
+    RT_UNLOCK();
+    snprintf(out, out_cap,
+             "{\"schema\":\"edr.local_baseline.snapshot.v1\",\"status\":\"uninitialized\"}");
+    return -2;
+  }
+  s_rt_stats.state = edr_local_baseline_get_state(s_rt_eng);
+  int n = snprintf(
+      out, out_cap,
+      "{\"schema\":\"edr.local_baseline.snapshot.v1\","
+      "\"status\":\"ok\","
+      "\"state\":\"%s\","
+      "\"cohort\":\"%s\","
+      "\"sidecar_open\":%s,"
+      "\"engine_bytes\":%zu,"
+      "\"evaluated_count\":%llu,"
+      "\"benign_evaluated_count\":%llu,"
+      "\"alert_evaluated_count\":%llu,"
+      "\"staging_admitted_count\":%llu,"
+      "\"matured_count\":%llu,"
+      "\"rollback_count\":%llu,"
+      "\"checkpoint_saves\":%llu,"
+      "\"last_total_score\":%.4f,"
+      "\"last_hst_score\":%.4f,"
+      "\"last_markov_score\":%.4f,"
+      "\"last_cms_score\":%.4f,"
+      "\"last_drift_triggered\":%s,"
+      "\"last_event_ns\":%lld,"
+      "\"last_checkpoint_ns\":%lld}",
+      baseline_state_label(s_rt_stats.state),
+      s_rt_cohort,
+      s_rt_stats.sidecar_open ? "true" : "false",
+      edr_local_baseline_memory_bytes(),
+      (unsigned long long)s_rt_stats.evaluated_count,
+      (unsigned long long)s_rt_stats.benign_evaluated_count,
+      (unsigned long long)s_rt_stats.alert_evaluated_count,
+      (unsigned long long)s_rt_stats.staging_admitted_count,
+      (unsigned long long)s_rt_stats.matured_count,
+      (unsigned long long)s_rt_stats.rollback_count,
+      (unsigned long long)s_rt_stats.checkpoint_saves,
+      (double)s_rt_stats.last_total_score,
+      (double)s_rt_stats.last_hst_score,
+      (double)s_rt_stats.last_markov_score,
+      (double)s_rt_stats.last_cms_score,
+      s_rt_stats.last_drift_triggered ? "true" : "false",
+      (long long)s_rt_stats.last_event_ns,
+      (long long)s_rt_stats.last_checkpoint_ns);
+  RT_UNLOCK();
+  if (n < 0 || (size_t)n >= out_cap) {
+    return -3;
+  }
+  return 0;
+}
+
 void edr_local_baseline_runtime_shutdown(void) {
   RT_LOCK();
   if (s_rt_eng && s_rt_sc) {
-    (void)edr_baseline_sidecar_save_checkpoint(s_rt_sc, s_rt_cohort, s_rt_eng, baseline_now_ns());
+    int64_t now_ns = baseline_now_ns();
+    if (edr_baseline_sidecar_save_checkpoint(s_rt_sc, s_rt_cohort, s_rt_eng, now_ns) == 0) {
+      s_rt_stats.checkpoint_saves++;
+      s_rt_stats.last_checkpoint_ns = now_ns;
+      s_rt_dirty = 0;
+    }
   }
   if (s_rt_sc) {
     edr_baseline_sidecar_close(s_rt_sc);
@@ -458,5 +626,8 @@ void edr_local_baseline_runtime_shutdown(void) {
     edr_local_baseline_destroy(s_rt_eng);
     s_rt_eng = NULL;
   }
+  memset(&s_rt_stats, 0, sizeof(s_rt_stats));
+  s_rt_dirty = 0;
+  s_rt_last_mature_ns = 0;
   RT_UNLOCK();
 }

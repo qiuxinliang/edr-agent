@@ -22,6 +22,7 @@
 #include "edr/ave_cross_engine_feed.h"
 #include "edr/ave_sdk.h"
 #include "edr/local_evidence_cache.h"
+#include "edr/local_baseline_sidecar.h"
 #include "edr/pid_history_pmfe.h"
 #include "edr/correlation_engine.h"
 #include "edr/p0_rule_direct_emit.h"
@@ -1501,6 +1502,146 @@ static void process_one_record(EdrBehaviorRecord br, const EdrEventSlot *slot) {
   process_enriched_record(br, slot);
 }
 
+/* Lightweight FNV-1a ASCII case-insensitive hash for baseline family/CMS keys. */
+static uint64_t baseline_fnv1a_lower(const char *s) {
+  if (!s || !s[0]) {
+    return 0ULL;
+  }
+  uint64_t h = 14695981039346656037ULL;
+  for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+    unsigned char c = *p;
+    if (c >= 'A' && c <= 'Z') {
+      c = (unsigned char)(c + ('a' - 'A'));
+    }
+    h ^= (uint64_t)c;
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+static int baseline_path_is_system_trusted(const char *path) {
+  if (!path || !path[0]) {
+    return 0;
+  }
+  char lower[256];
+  size_t i = 0u;
+  for (; i + 1u < sizeof(lower) && path[i]; ++i) {
+    unsigned char c = (unsigned char)path[i];
+    if (c >= 'A' && c <= 'Z') {
+      c = (unsigned char)(c + ('a' - 'A'));
+    }
+    lower[i] = (char)c;
+  }
+  lower[i] = '\0';
+  return strstr(lower, "\\windows\\system32\\") != NULL ||
+         strstr(lower, "\\windows\\syswow64\\") != NULL ||
+         strstr(lower, "\\program files\\") != NULL ||
+         strstr(lower, "\\program files (x86)\\") != NULL ||
+         strncmp(lower, "/usr/bin/", 9u) == 0 ||
+         strncmp(lower, "/usr/sbin/", 10u) == 0;
+}
+
+static void edr_preprocess_feed_local_baseline(const EdrBehaviorRecord *br) {
+  if (!br || br->collector_evidence_gate[0]) {
+    return;
+  }
+  /* Feed representative normal host telemetry families into the independent
+   * local_baseline sidecar (zero lock sharing with local_evidence_cache.db). */
+  switch (br->type) {
+  case EDR_EVENT_PROCESS_CREATE:
+  case EDR_EVENT_DLL_LOAD:
+  case EDR_EVENT_FILE_WRITE:
+  case EDR_EVENT_NET_CONNECT:
+  case EDR_EVENT_NET_DNS_QUERY:
+  case EDR_EVENT_REG_CREATE_KEY:
+  case EDR_EVENT_REG_SET_VALUE:
+  case EDR_EVENT_SERVICE_CREATE:
+  case EDR_EVENT_SCHEDULED_TASK_CREATE:
+    break;
+  default:
+    return;
+  }
+
+  EdrBaselineObservation obs;
+  EdrBaselineVerdict verdict;
+  memset(&obs, 0, sizeof(obs));
+  obs.event_ns = br->event_time_ns > 0 ? br->event_time_ns : (int64_t)time(NULL) * 1000000000LL;
+
+  const char *child_id = br->image_path_canonical[0]
+                             ? br->image_path_canonical
+                             : (br->exe_path[0] ? br->exe_path : br->process_name);
+  const char *parent_id = br->parent_path[0] ? br->parent_path : br->parent_name;
+  obs.child_family_hash = baseline_fnv1a_lower(child_id);
+  obs.parent_family_hash = baseline_fnv1a_lower(parent_id);
+
+  if (obs.child_family_hash != 0ULL) {
+    obs.cms_keys[EDR_CMS_CH_PROCESS_PATH] = obs.child_family_hash;
+    obs.cms_present[EDR_CMS_CH_PROCESS_PATH] = 1u;
+  }
+  if (obs.parent_family_hash != 0ULL && obs.child_family_hash != 0ULL) {
+    obs.cms_keys[EDR_CMS_CH_PARENT_CHILD] =
+        obs.parent_family_hash ^ (obs.child_family_hash * 0x9e3779b97f4a7c15ULL);
+    obs.cms_present[EDR_CMS_CH_PARENT_CHILD] = 1u;
+  }
+  if (br->dns_query[0] || br->net_dst[0]) {
+    obs.cms_keys[EDR_CMS_CH_EXT_DOMAIN] =
+        baseline_fnv1a_lower(br->dns_query[0] ? br->dns_query : br->net_dst);
+    obs.cms_present[EDR_CMS_CH_EXT_DOMAIN] = 1u;
+  }
+  if ((br->type == EDR_EVENT_FILE_WRITE || br->kernel_file_write) && br->file_path[0]) {
+    obs.cms_keys[EDR_CMS_CH_SENSITIVE_WR] = baseline_fnv1a_lower(br->file_path);
+    obs.cms_present[EDR_CMS_CH_SENSITIVE_WR] = 1u;
+  }
+  if (br->type == EDR_EVENT_DLL_LOAD && br->file_path[0]) {
+    obs.cms_keys[EDR_CMS_CH_UNSIGNED_DLL] = baseline_fnv1a_lower(br->file_path);
+    obs.cms_present[EDR_CMS_CH_UNSIGNED_DLL] = 1u;
+  }
+  if (br->reg_key_path[0] || br->scheduled_task_path[0]) {
+    obs.cms_keys[EDR_CMS_CH_PERSIST_OBJ] =
+        baseline_fnv1a_lower(br->reg_key_path[0] ? br->reg_key_path : br->scheduled_task_path);
+    obs.cms_present[EDR_CMS_CH_PERSIST_OBJ] = 1u;
+  }
+
+  size_t cmd_len = strlen(br->cmdline);
+  size_t non_alnum = 0u;
+  size_t scan_len = cmd_len < 512u ? cmd_len : 512u;
+  for (size_t i = 0u; i < scan_len; ++i) {
+    unsigned char c = (unsigned char)br->cmdline[i];
+    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+          (c >= '0' && c <= '9') || c == ' ')) {
+      non_alnum++;
+    }
+  }
+  obs.features[0] = (float)((unsigned)br->type < 80u ? (unsigned)br->type : 80u) / 80.0f;
+  obs.features[1] = (float)(cmd_len < 1024u ? cmd_len : 1024u) / 1024.0f;
+  obs.features[2] = scan_len > 0u ? (float)non_alnum / (float)scan_len : 0.0f;
+  obs.features[3] = (float)(br->process_chain_depth < 16u ? br->process_chain_depth : 16u) / 16.0f;
+  obs.features[4] = br->token_elevation ? 1.0f : 0.0f;
+  obs.features[5] = br->session_id > 0u ? 1.0f : 0.0f;
+  obs.features[6] = br->file_target_has_motw ? 1.0f : 0.0f;
+  obs.features[7] = br->ransom_content_sampled
+                        ? (br->ransom_content_entropy > 8.0f ? 1.0f : br->ransom_content_entropy / 8.0f)
+                        : 0.0f;
+  obs.features[8] = br->net_dport > 0u
+                        ? (float)(br->net_dport < 65535u ? br->net_dport : 65535u) / 65535.0f
+                        : 0.0f;
+  obs.features[9] = br->encoded_command_type[0] ? 1.0f : 0.0f;
+  obs.features[10] = br->powershell_script_block[0] ? 1.0f : 0.0f;
+  obs.features[11] = br->reg_key_path[0] ? 1.0f : 0.0f;
+  obs.features[12] = br->scheduled_task_path[0] ? 1.0f : 0.0f;
+  obs.features[13] = br->wmi_filter[0] ? 1.0f : 0.0f;
+  obs.features[14] = br->cert_revoked_ancestor ? 1.0f : 0.0f;
+  obs.features[15] = br->dns_query[0]
+                         ? (float)(strlen(br->dns_query) < 128u ? strlen(br->dns_query) : 128u) / 128.0f
+                         : 0.0f;
+
+  obs.hard_ioa_score = 0.0f;
+  obs.static_heur_score = br->encoded_command_type[0] ? 0.35f : 0.05f;
+  obs.signer_trusted = (uint8_t)(br->cert_revoked_ancestor == 0u &&
+                                 baseline_path_is_system_trusted(child_id));
+  (void)edr_local_baseline_runtime_evaluate(&obs, &verdict);
+}
+
 /* Continue from the original captured actor, not a fresh PID/path lookup. */
 static void process_enriched_record(EdrBehaviorRecord br, const EdrEventSlot *slot) {
   EdrCommandFacts command_facts = {0};
@@ -1513,6 +1654,7 @@ static void process_enriched_record(EdrBehaviorRecord br, const EdrEventSlot *sl
   /* The history owner validates the exact generation for every event family. */
   edr_pid_history_pmfe_fill_record(&br);
   edr_validation_trace_parent_change(&br, previous_ppid, previous_parent_state, "enriched");
+  edr_preprocess_feed_local_baseline(&br);
 #ifdef _WIN32
   {
     const char *file_read_reason = p0_file_read_unavailable_reason(&br);

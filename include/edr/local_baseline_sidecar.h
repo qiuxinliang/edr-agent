@@ -53,12 +53,35 @@ int edr_baseline_sidecar_get_cohort_prior_version(EdrLocalBaselineSidecar *sc,
                                                   const char *cohort_tag,
                                                   int64_t *out_version);
 
+/* Live runtime snapshot statistics for pull_local_baseline telemetry. */
+typedef struct {
+  uint64_t evaluated_count;
+  uint64_t benign_evaluated_count;
+  uint64_t alert_evaluated_count;
+  uint64_t staging_admitted_count;
+  uint64_t matured_count;
+  uint64_t rollback_count;
+  uint64_t checkpoint_saves;
+  int64_t last_event_ns;
+  int64_t last_checkpoint_ns;
+  float last_total_score;
+  float last_hst_score;
+  float last_markov_score;
+  float last_cms_score;
+  uint8_t last_drift_triggered;
+  uint8_t sidecar_open;
+  EdrBaselineState state;
+} EdrLocalBaselineRuntimeStats;
+
 /* Thread-safe process-lifetime runtime facade (strictly independent lock & DB). */
 int edr_local_baseline_runtime_init(const char *evidence_cache_path,
                                     const char *cohort_tag);
 int edr_local_baseline_runtime_evaluate(const EdrBaselineObservation *obs,
                                         EdrBaselineVerdict *out);
 void edr_local_baseline_runtime_on_alert(int64_t now_ns);
+size_t edr_local_baseline_runtime_tick(int64_t now_ns);
+int edr_local_baseline_runtime_get_stats(EdrLocalBaselineRuntimeStats *out);
+int edr_local_baseline_runtime_snapshot_json(char *out, size_t out_cap);
 void edr_local_baseline_runtime_shutdown(void);
 
 #ifdef __cplusplus

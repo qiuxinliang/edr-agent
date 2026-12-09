@@ -30,6 +30,7 @@
 #include "edr/deep_collector.h"
 #include "edr/ave.h"
 #include "edr/ave_sdk.h"
+#include "edr/local_baseline_sidecar.h"
 #include "edr/config.h"
 #include "edr/error.h"
 #include "edr/egress_request_policy.h"
@@ -1112,6 +1113,21 @@ static void do_self_protect_status(const char *cmd_id, const EdrSoarCommandMeta 
   s_exec_ok++;
   audit_both(cmd_id, detail);
   soar_emit(cmd_id, sm, EdrCmdExecOk, 0, detail);
+}
+
+static void do_pull_local_baseline(const char *cmd_id, const EdrSoarCommandMeta *sm) {
+  char detail[1024];
+  int rc = edr_local_baseline_runtime_snapshot_json(detail, sizeof(detail));
+  s_handled++;
+  if (rc == 0) {
+    s_exec_ok++;
+    audit_both(cmd_id, detail);
+    soar_emit(cmd_id, sm, EdrCmdExecOk, 0, detail);
+  } else {
+    s_exec_fail++;
+    audit_both(cmd_id, detail);
+    soar_emit(cmd_id, sm, EdrCmdExecFailed, 1, detail);
+  }
 }
 
 static void do_update_server_address(const char *cmd_id, const uint8_t *pl, size_t len,
@@ -6587,6 +6603,9 @@ void edr_command_execute_received_envelope(const char *command_id, const char *c
       return;
     case EDR_COMMAND_KIND_SELF_PROTECT_STATUS:
       do_self_protect_status(id, sm);
+      return;
+    case EDR_COMMAND_KIND_PULL_LOCAL_BASELINE:
+      do_pull_local_baseline(id, sm);
       return;
     case EDR_COMMAND_KIND_UPDATE_SERVER_ADDRESS:
       do_update_server_address(id, payload, payload_len, sm);
