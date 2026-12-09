@@ -1104,6 +1104,9 @@ set(_edr_test_behavior_emit_sources
   ${CMAKE_SOURCE_DIR}/src/transport/request_signing.c
   ${CMAKE_SOURCE_DIR}/src/transport/http_retry.c
   ${CMAKE_SOURCE_DIR}/src/transport/http_backoff.c
+  ${CMAKE_SOURCE_DIR}/src/transport/tuf_verify.c
+  ${CMAKE_SOURCE_DIR}/src/transport/spki_pinning.c
+  ${CMAKE_SOURCE_DIR}/src/transport/proxy_discovery.c
   ${CMAKE_SOURCE_DIR}/src/transport/transport_v2.c
   ${CMAKE_SOURCE_DIR}/src/transport/transport_stub.c
   ${CMAKE_SOURCE_DIR}/src/core/time_util.c
@@ -1133,7 +1136,7 @@ if(SQLite3_FOUND)
 endif()
 if(WIN32)
   target_compile_definitions(edr_ave_test_common INTERFACE EDR_OS_WINDOWS=1)
-  target_link_libraries(edr_ave_test_common INTERFACE advapi32 ws2_32 crypt32 wintrust)
+  target_link_libraries(edr_ave_test_common INTERFACE advapi32 ws2_32 crypt32 wintrust winhttp ncrypt secur32)
 else()
   target_compile_definitions(edr_ave_test_common INTERFACE EDR_OS_POSIX=1)
   if(UNIX)

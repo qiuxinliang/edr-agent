@@ -20,6 +20,9 @@
 #include "edr/event_batch.h"
 #include "edr/http_retry.h"
 #include "edr/http_backoff.h"
+#include "edr/proxy_discovery.h"
+#include "edr/spki_pinning.h"
+#include "edr/tuf_verify.h"
 #include "edr/detection_decision.h"
 #include "edr/preprocess.h"
 #include "edr/p0_rule_ir.h"
@@ -1480,7 +1483,35 @@ void edr_ingest_http_configure(const char *rest_base, const char *tenant_id, con
   s_long_poll_fallback_cfg = env_bool_default("EDR_CONTROL_LONG_POLL_FALLBACK", 1);
   s_report_events_v2_enabled_cfg = env_bool_default("EDR_REPORT_EVENTS_V2", 1);
   s_insecure_http = (strncmp(s_rest, "http://", 7u) == 0) ? 1 : 0;
+  char rest_copy[512];
+  snprintf(rest_copy, sizeof(rest_copy), "%s", s_rest);
   runtime_state_unlock();
+
+  if (rest_copy[0]) {
+    EdrProxyPolicy pol;
+    EdrProxyResolution pres;
+    memset(&pol, 0, sizeof(pol));
+    pol.gpo_static_proxy = (proxy_url_effective && proxy_url_effective[0]) ? proxy_url_effective : NULL;
+    pol.allow_wpad = env_bool_default("EDR_PROXY_ALLOW_WPAD", 0) != 0;
+    pol.prefer_kerberos_spnego = true;
+    if (edr_proxy_discover(rest_copy, &pol, &pres) == 0) {
+      fprintf(stderr, "[proxy_discovery] tier=%s direct=%d auth=%d\n",
+              edr_proxy_tier_name(pres.tier), pres.use_direct ? 1 : 0, (int)pres.auth_scheme);
+    }
+
+    char tpm_backend[64] = {0};
+    (void)edr_tpm_cng_probe_backend(tpm_backend, sizeof(tpm_backend));
+    const char *p1 = getenv("EDR_SPKI_PRIMARY_SHA256");
+    const char *p2 = getenv("EDR_SPKI_BACKUP_SHA256");
+    EdrSpkiPinSet pset;
+    int pin_ok = (p1 && p2 && edr_spki_pinset_init(&pset, p1, p2, 1ULL) == 0) ? 1 : 0;
+    fprintf(stderr, "[spki_pinning] tpm_cng_backend=%s dual_pin_configured=%d\n",
+            tpm_backend[0] ? tpm_backend : "unknown", pin_ok);
+
+    EdrTufRollbackGuard tuf_guard;
+    edr_tuf_rollback_init(&tuf_guard, 1ULL, "");
+    (void)tuf_guard;
+  }
 }
 
 /* Called with the runtime lock. These are configuration facts, not a

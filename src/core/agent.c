@@ -41,6 +41,7 @@
 #include "edr/agent_lifecycle_command.h"
 #include "edr/ingest_http.h"
 #include "edr/local_evidence_cache.h"
+#include "edr/local_baseline_sidecar.h"
 #include "edr/p0_rule_direct_emit.h"
 #include "edr/enrich_parent_info.h"
 #include "edr/process_tree_cache.h"
@@ -1363,6 +1364,17 @@ static void AVE_CALL edr_agent_on_behavior_alert(const AVEBehaviorAlert *alert, 
   (void)user_data;
   /* The Agent callback is the single transport owner for AVE verdicts. */
   edr_behavior_alert_emit_to_batch(alert);
+  if (alert) {
+    int64_t now_ns = (int64_t)time(NULL) * 1000000000LL;
+    EdrBaselineObservation obs;
+    EdrBaselineVerdict verdict;
+    memset(&obs, 0, sizeof(obs));
+    obs.event_ns = now_ns;
+    obs.child_family_hash = (uint64_t)alert->pid;
+    obs.hard_ioa_score = 0.95f;
+    (void)edr_local_baseline_runtime_evaluate(&obs, &verdict);
+    edr_local_baseline_runtime_on_alert(now_ns);
+  }
   /* AVE 裁决回灌：Windows 上注入/凭证转储由 AVE 引擎内部多事件推理得出裁决，不以离散
    * 事件流经 process_one_slot。此处仅在这两类高价值裁决（低频、高置信）时：
    *   1) 对该 pid 提升自适应采集 —— 使其后续 net/file 事件被采集门放行，跨引擎关联
