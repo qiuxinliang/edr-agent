@@ -94,6 +94,28 @@ static int as_host_profile(const cJSON *o) {
   }
   return 1;
 }
+static int as_credential_exposure(const cJSON *o) {
+  if (!cJSON_IsObject(o)) return 0;
+  const cJSON *v;
+  cJSON_ArrayForEach(v, o) {
+    if (!strcmp(v->string, "posture")) {
+      if (!as_fields(v, "", "cachedLogonsCount", "lsassPplEnabled|credentialGuardEnabled|wdigestCleartextEnabled", "", "lsassPplEnabled|credentialGuardEnabled|wdigestCleartextEnabled|cachedLogonsCount")) return 0;
+    } else if (!strcmp(v->string, "activeSessions")) {
+      if (!cJSON_IsArray(v) || cJSON_GetArraySize(v) > 64) return 0;
+      const cJSON *row;
+      cJSON_ArrayForEach(row, v) {
+        if (!as_fields(row, "user|domain|logonType|authPackage|source", "", "isDomain|isPrivileged", "", "")) return 0;
+      }
+    } else if (!strcmp(v->string, "indicators")) {
+      if (!cJSON_IsArray(v) || cJSON_GetArraySize(v) > 32) return 0;
+      const cJSON *row;
+      cJSON_ArrayForEach(row, v) {
+        if (!as_fields(row, "kind|path|owner|risk", "", "", "", "")) return 0;
+      }
+    } else return 0;
+  }
+  return 1;
+}
 static int as_timestamp(const cJSON *value, const EdrEgressTaskScope *scope) {
   if (!as_string(value) || strlen(value->valuestring) != 20) return 0;
   const char *s = value->valuestring;
@@ -171,6 +193,7 @@ static int validate_attack_surface(const char *path,const char *ct,const void *b
     } else if(!strcmp(k,"policy")){if(!cJSON_IsObject(v)||cJSON_GetArraySize(v))goto done;}
     else if(!strcmp(k,"securityPolicy")){if(!as_policy(v,(mask&128u)!=0))goto done;}
     else if(!strcmp(k,"hostProfile")){if(!as_host_profile(v))goto done;}
+    else if(!strcmp(k,"credentialExposure")){if(!as_credential_exposure(v))goto done;}
     else if(!strcmp(k,"firewall")){if(!as_fields(v,"profile","approximateRuleCount","enabled","notes","profile|approximateRuleCount|enabled"))goto done;}
     else goto done;
   }

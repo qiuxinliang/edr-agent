@@ -6,6 +6,7 @@
 #include "edr/attack_surface_inventory.h"
 #include "edr/security_policy_collect.h"
 #include "edr/host_profile_collect.h"
+#include "edr/credential_exposure_collect.h"
 #include "edr/ingest_http.h"
 #include "edr/egress_request_policy.h"
 #include "cJSON.h"
@@ -880,6 +881,12 @@ static int write_snapshot_json(const char *path, const EdrConfig *cfg, const AsL
     edr_host_profile_snap_collect(&hp);
     fprintf(f, ",\"hostProfile\":");
     edr_host_profile_write_json(f, &hp);
+  }
+  if (!listeners_only && cfg->attack_surface.credential_exposure_enabled) {
+    EdrCredExposureSnap ce;
+    edr_cred_exposure_snap_collect(&ce);
+    fprintf(f, ",\"credentialExposure\":");
+    edr_cred_exposure_write_json(f, &ce);
   }
   fprintf(f, "}");
   int failed = ferror(f);

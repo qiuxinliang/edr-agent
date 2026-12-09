@@ -2539,6 +2539,7 @@ void edr_config_apply_defaults(EdrConfig *cfg) {
   cfg->attack_surface.defender_enabled = true;
   cfg->attack_surface.egress_enabled = true;
   cfg->attack_surface.host_profile_enabled = true;
+  cfg->attack_surface.credential_exposure_enabled = true;
   cfg->attack_surface.port_interval_s = 300u;
   cfg->attack_surface.conn_interval_s = 300u;
   cfg->attack_surface.service_interval_s = 600u;
@@ -2844,6 +2845,7 @@ static void load_attack_surface(toml_table_t *t, EdrConfig *cfg) {
   policy_bool_value(t, "defender_enabled", &cfg->attack_surface.defender_enabled);
   policy_bool_value(t, "egress_enabled", &cfg->attack_surface.egress_enabled);
   policy_bool_value(t, "host_profile_enabled", &cfg->attack_surface.host_profile_enabled);
+  policy_bool_value(t, "credential_exposure_enabled", &cfg->attack_surface.credential_exposure_enabled);
   {
     toml_datum_t d = toml_int_in(t, "port_interval_s");
     if (d.ok && d.u.i > 0 && d.u.i <= 0x7fffffffLL) {
@@ -3503,6 +3505,7 @@ static const PolicyField policy_fields[] = {
   POLICY_FIELD("attack_surface", "defender_enabled", attack_surface.defender_enabled, BOOL),
   POLICY_FIELD("attack_surface", "egress_enabled", attack_surface.egress_enabled, BOOL),
   POLICY_FIELD("attack_surface", "host_profile_enabled", attack_surface.host_profile_enabled, BOOL),
+  POLICY_FIELD("attack_surface", "credential_exposure_enabled", attack_surface.credential_exposure_enabled, BOOL),
   POLICY_FIELD("auth_monitor", "logon_anomaly_enabled", auth_monitor.logon_anomaly_enabled, BOOL),
   POLICY_FIELD("auth_monitor", "brute_force_threshold", auth_monitor.brute_force_threshold, U32),
   POLICY_FIELD("attack_surface", "port_interval_s", attack_surface.port_interval_s, U32),

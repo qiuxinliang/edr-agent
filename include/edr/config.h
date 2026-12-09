@@ -327,6 +327,7 @@ typedef struct EdrConfig {
     bool defender_enabled;
     bool egress_enabled;
     bool host_profile_enabled;
+    bool credential_exposure_enabled;
     uint32_t port_interval_s;
     uint32_t conn_interval_s;
     uint32_t service_interval_s;
