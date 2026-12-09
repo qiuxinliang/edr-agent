@@ -107,7 +107,7 @@ int edr_context_store_ensure_schema_object(EdrContextStore *s, const char *kind,
   if (!s || !s->db || !name || !create_sql || !kind ||
       (strcmp(kind,"trigger") && strcmp(kind,"view"))) return -1;
   if (sql(s, "SAVEPOINT startup_schema_object;") != 0) return -1;
-  if (prepare(s, &st, "SELECT sql FROM main.sqlite_schema WHERE type=?1 AND name=?2;") != 0 ||
+  if (prepare(s, &st, "SELECT sql FROM main.sqlite_master WHERE type=?1 AND name=?2;") != 0 ||
       sqlite3_bind_text(st, 1, kind, -1, SQLITE_STATIC) != SQLITE_OK ||
       sqlite3_bind_text(st, 2, name, -1, SQLITE_STATIC) != SQLITE_OK) goto done;
   int step = sqlite3_step(st);

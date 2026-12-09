@@ -407,6 +407,94 @@ class PythonInstallerConfigContractTest(unittest.TestCase):
         self.assertNotIn("prefix", redacted)
         self.assertEqual(2, redacted.count("<redacted>"))
 
+    def test_enroll_persists_config_and_command_signing_public_keys_and_validates(self):
+        payload = _enroll_fixture()
+        payload.update(
+            {
+                "config_signature_required": True,
+                "config_signing_key_id": "agent-config-ed25519-v1",
+                "config_signing_public_key_pem": (
+                    "-----BEGIN PUBLIC KEY-----\r\n"
+                    "MCowBQYDK2VwAyEA5PCU+63g1UYx5/xwjj8tO9d3ymmBSpKCDSokFc8Wpyg=\r\n"
+                    "-----END PUBLIC KEY-----\n"
+                ),
+                "command_signing_public_key_pem": (
+                    "-----BEGIN PUBLIC KEY-----\n"
+                    "MCowBQYDK2VwAyEATOuFJID6UI6sWLG3BeJ9U7pN9D8uODJzclLA4jPbwv8=\n"
+                    "-----END PUBLIC KEY-----"
+                ),
+            }
+        )
+        result = self.installer._normalize_enroll_result(
+            payload, "https://fallback.example/api/v1"
+        )
+        with tempfile.TemporaryDirectory(prefix="edr-python-installer-sign-") as temp_dir:
+            target = Path(temp_dir) / "agent.toml"
+            text = self.installer._emit_toml(
+                result["server_addr"],
+                result["endpoint_id"],
+                result["tenant_id"],
+                result["rest_base"],
+                result["rest_bearer_token"],
+                "",
+                "",
+                "",
+                "pem",
+                "",
+                "",
+                "",
+                "",
+                "",
+                result["request_signing_enabled"],
+                result["request_signing_key_id"],
+                result["request_signing_secret"],
+                temp_dir,
+                result["config_signature_required"],
+                result["config_signing_key_id"],
+                result["config_signing_public_key_pem"],
+                result["command_signing_public_key_pem"],
+            )
+            validated_by = self.installer._write_validated_config(str(target), text)
+            self.assertEqual(self.agent, validated_by)
+            self.assertIn("[config_signing]", text)
+            self.assertIn("signature_required   = true", text)
+            self.assertIn('signing_key_id       = "agent-config-ed25519-v1"', text)
+            self.assertIn(
+                'public_key_pem       = "-----BEGIN PUBLIC KEY-----\\n'
+                'MCowBQYDK2VwAyEA5PCU+63g1UYx5/xwjj8tO9d3ymmBSpKCDSokFc8Wpyg=\\n'
+                '-----END PUBLIC KEY-----"',
+                text,
+            )
+            self.assertIn("[command]", text)
+            self.assertIn(
+                'signing_public_key_pem = "-----BEGIN PUBLIC KEY-----\\n'
+                'MCowBQYDK2VwAyEATOuFJID6UI6sWLG3BeJ9U7pN9D8uODJzclLA4jPbwv8=\\n'
+                '-----END PUBLIC KEY-----"',
+                text,
+            )
+
+    def test_enroll_rejects_invalid_config_or_command_signing_material(self):
+        bad_flag = _enroll_fixture()
+        bad_flag["config_signature_required"] = "yes"
+        with self.assertRaisesRegex(ValueError, "must be a boolean"):
+            self.installer._normalize_enroll_result(
+                bad_flag, "https://fallback.example/api/v1"
+            )
+
+        oversized_key_id = _enroll_fixture()
+        oversized_key_id["config_signing_key_id"] = "k" * 96
+        with self.assertRaisesRegex(ValueError, "exceeds Agent configuration limits"):
+            self.installer._normalize_enroll_result(
+                oversized_key_id, "https://fallback.example/api/v1"
+            )
+
+        ctrl_pem = _enroll_fixture()
+        ctrl_pem["command_signing_public_key_pem"] = "-----BEGIN PUBLIC KEY-----\x00-----END PUBLIC KEY-----"
+        with self.assertRaisesRegex(ValueError, "control characters"):
+            self.installer._normalize_enroll_result(
+                ctrl_pem, "https://fallback.example/api/v1"
+            )
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

@@ -208,6 +208,39 @@ class ManagedBootstrapTest(unittest.TestCase):
         received.assert_called_once_with(503)
         self.assertEqual(1, opener.open.call_count)
 
+    def test_enroll_signing_public_keys_are_persisted_single_line(self):
+        self.response.update(
+            config_signature_required=True,
+            config_signing_key_id="agent-config-ed25519-v1",
+            config_signing_public_key_pem=(
+                "-----BEGIN PUBLIC KEY-----\n"
+                "MCowBQYDK2VwAyEA5PCU+63g1UYx5/xwjj8tO9d3ymmBSpKCDSokFc8Wpyg=\n"
+                "-----END PUBLIC KEY-----"
+            ),
+            command_signing_public_key_pem=(
+                "-----BEGIN PUBLIC KEY-----\n"
+                "MCowBQYDK2VwAyEATOuFJID6UI6sWLG3BeJ9U7pN9D8uODJzclLA4jPbwv8=\n"
+                "-----END PUBLIC KEY-----"
+            ),
+        )
+        self.run_bootstrap()
+        text = self.output.read_text()
+        self.assertIn("signature_required = true", text)
+        self.assertIn('signing_key_id = "agent-config-ed25519-v1"', text)
+        self.assertIn(
+            'public_key_pem = "-----BEGIN PUBLIC KEY-----\\n'
+            'MCowBQYDK2VwAyEA5PCU+63g1UYx5/xwjj8tO9d3ymmBSpKCDSokFc8Wpyg=\\n'
+            '-----END PUBLIC KEY-----"',
+            text,
+        )
+        self.assertIn("[command]", text)
+        self.assertIn(
+            'signing_public_key_pem = "-----BEGIN PUBLIC KEY-----\\n'
+            'MCowBQYDK2VwAyEATOuFJID6UI6sWLG3BeJ9U7pN9D8uODJzclLA4jPbwv8=\\n'
+            '-----END PUBLIC KEY-----"',
+            text,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

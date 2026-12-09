@@ -935,6 +935,14 @@ else()
   target_compile_definitions(edr_agent PRIVATE EDR_OS_POSIX=1)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_compile_definitions(edr_agent PRIVATE EDR_OS_LINUX=1)
+    # Hide static archive symbols (e.g. OpenSSL 3 libcrypto.a/libssl.a) from
+    # edr_agent's .dynsym so system shared libraries (libcurl -> libssl.so.1.1,
+    # libyara) never resolve against incompatible static symbols at runtime.
+    set(_EDR_LINUX_VERSION_SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/edr_agent_linux_local.ver")
+    file(GENERATE OUTPUT "${_EDR_LINUX_VERSION_SCRIPT}" CONTENT "{\n  local: *;\n};\n")
+    target_link_options(edr_agent PRIVATE "-Wl,--version-script=${_EDR_LINUX_VERSION_SCRIPT}")
+    set_property(TARGET edr_agent APPEND PROPERTY LINK_DEPENDS "${_EDR_LINUX_VERSION_SCRIPT}")
+    target_link_libraries(edr_agent PRIVATE ${CMAKE_DL_LIBS})
   endif()
 endif()
 
