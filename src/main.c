@@ -609,7 +609,9 @@ static int edr_agent_run_main(const char *config) {
       EdrEvidenceCacheStatus b_st;
       edr_local_evidence_cache_get_status(&b_st);
       const char *b_ref = b_st.path[0] ? b_st.path : epath;
-      (void)edr_local_baseline_runtime_init(b_ref, "default");
+      const char *cohort = (ac && ac->local_baseline.cohort_tag[0]) ? ac->local_baseline.cohort_tag : "default";
+      edr_local_baseline_runtime_apply_config(ac);
+      (void)edr_local_baseline_runtime_init(b_ref, cohort);
     }
   }
   edr_command_bind_config(edr_agent_get_config(agent));

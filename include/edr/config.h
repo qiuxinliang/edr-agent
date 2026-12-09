@@ -493,6 +493,36 @@ typedef struct EdrConfig {
     char ports[256];                /* 逗号分隔扫描敏感端口;空=内置默认 */
   } net_fanout;
 
+  /** §21 PMFE 无文件与进程内存检测策略（TOML `[pmfe]`） */
+  struct {
+    bool idle_scan_enabled;
+    uint32_t idle_scan_interval_min;
+    uint32_t idle_scan_max_procs;
+    double idle_cpu_threshold;
+    bool idle_skip_on_battery;
+    uint32_t stomp_bytes;
+    bool yara_enabled;
+    bool dns_scan_enabled;
+    bool linux_anon_exec_only;
+    bool target_outbound_hosts;
+    bool target_linux_unbacked_exec;
+    bool target_profile_browsers;
+    bool target_profile_office;
+    bool target_profile_lolbins;
+    char target_custom_procs[512];
+    uint32_t skip_idle_above_rss_mb;
+  } pmfe;
+
+  /** 本地持续行为基线引擎策略（TOML `[local_baseline]`） */
+  struct {
+    bool enabled;
+    char cohort_tag[64];
+    uint32_t staging_hours;
+    uint32_t rollback_hours;
+    int64_t maintenance_until_unix_ms;
+    char trusted_publishers[1024];
+  } local_baseline;
+
   /** Durable identity of the verified remote policy materialized in this file. */
   struct {
     char version[128];

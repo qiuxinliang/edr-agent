@@ -1,6 +1,7 @@
 /* §21 PMFE（Linux）：`ss -ltnp` 监听聚合 + `/proc` 有效用户 + 关键进程名 — 对齐 §2.2.4（无 Windows 服务规则） */
 
 #include "edr/pmfe.h"
+#include "edr/pmfe_target_policy.h"
 #include "edr/edr_log.h"
 
 #include <pthread.h>
@@ -333,11 +334,20 @@ static const PmfeCritProc s_crit[] = {
     {"httpd", EDR_PMFE_PRIO_MED},       {"apache2", EDR_PMFE_PRIO_MED},
     {"java", EDR_PMFE_PRIO_MED},        {NULL, EDR_PMFE_PRIO_LOW}};
 
+static const EdrConfig *s_host_cfg = NULL;
+
+void edr_pmfe_host_policy_bind_config(const struct EdrConfig *cfg) {
+  s_host_cfg = cfg;
+}
+
 static EdrPmfeScanPriority pmfe_match_crit(const char *base) {
   for (unsigned i = 0; s_crit[i].name; i++) {
     if (strcasecmp(base, s_crit[i].name) == 0) {
       return s_crit[i].pr;
     }
+  }
+  if (s_host_cfg && edr_pmfe_matches_target_profile(s_host_cfg, base, 0, 0)) {
+    return EDR_PMFE_PRIO_MED;
   }
   return EDR_PMFE_PRIO_LOW;
 }

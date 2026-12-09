@@ -98,9 +98,14 @@ typedef struct {
   EdrBaselineState state;
 } EdrLocalBaselineRuntimeStats;
 
+struct EdrConfig;
+
 /* Thread-safe process-lifetime runtime facade (strictly independent lock & DB). */
 int edr_local_baseline_runtime_init(const char *evidence_cache_path,
                                     const char *cohort_tag);
+void edr_local_baseline_runtime_apply_config(const struct EdrConfig *cfg);
+int edr_local_baseline_runtime_in_maintenance(int64_t now_unix_ms);
+int edr_local_baseline_runtime_match_trusted_publisher(const char *signer_or_path);
 int edr_local_baseline_runtime_evaluate(const EdrBaselineObservation *obs,
                                         EdrBaselineVerdict *out);
 int edr_local_baseline_runtime_evaluate_named(const EdrBaselineObservation *obs,

@@ -591,6 +591,8 @@ set(EDR_AGENT_SOURCES
   src/forensic/deep_collector.c
   src/shell/shell_session.c
   src/pmfe/pmfe_engine.c
+  src/pmfe/pmfe_target_policy.c
+  src/pmfe/pmfe_idle_scanner.c
   src/pmfe/pmfe_evidence.c
   src/pmfe/pmfe_pe_arch.c
   src/pmfe/pmfe_etw_preprocess.c
@@ -844,6 +846,7 @@ target_include_directories(edr_agent PRIVATE
 target_compile_definitions(edr_agent PRIVATE
   EDR_HAVE_NANOPB=1
   PB_FIELD_32BIT=1
+  EDR_WITH_PMFE_IDLE_SCANNER=1
   "EDR_AGENT_VERSION_STRING=\"${EDR_AGENT_VERSION_STRING}\""
   "EDR_AGENT_UPDATE_SCRIPT_PATH=\"edr_agent_inplace_update.ps1\""
 )

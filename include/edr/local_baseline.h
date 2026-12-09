@@ -77,16 +77,23 @@ void edr_local_baseline_destroy(EdrLocalBaselineEngine *eng);
 
 size_t edr_local_baseline_memory_bytes(void);
 
-/* 评估一条行为观测并按抗投毒门控决定是否进入 24h Staging 队列 */
+/* 评估一条行为观测并按抗投毒门控决定是否进入 Staging 队列 */
 void edr_local_baseline_evaluate(EdrLocalBaselineEngine *eng,
                                  const EdrBaselineObservation *obs,
                                  EdrBaselineVerdict *out);
+void edr_local_baseline_evaluate_with_delay(EdrLocalBaselineEngine *eng,
+                                            const EdrBaselineObservation *obs,
+                                            int64_t maturity_delay_ns,
+                                            EdrBaselineVerdict *out);
 
-/* 推进成熟度队列：将已满 24h 的 Staging 样本正式合入在线基线 */
+/* 推进成熟度队列：将已满 Staging 成熟期的样本正式合入在线基线 */
 size_t edr_local_baseline_mature_staging(EdrLocalBaselineEngine *eng, int64_t now_ns);
 
-/* 主机爆发 P0/P1 告警时立即回滚清空最近 48h Staging 与影子基线 */
+/* 主机爆发 P0/P1 告警时立即回滚清空最近回滚窗内 Staging 与影子基线 */
 size_t edr_local_baseline_rollback_on_alert(EdrLocalBaselineEngine *eng, int64_t now_ns);
+size_t edr_local_baseline_rollback_on_alert_window(EdrLocalBaselineEngine *eng,
+                                                   int64_t now_ns,
+                                                   int64_t rollback_window_ns);
 
 EdrBaselineState edr_local_baseline_get_state(const EdrLocalBaselineEngine *eng);
 uint32_t edr_local_baseline_matured_samples(const EdrLocalBaselineEngine *eng);

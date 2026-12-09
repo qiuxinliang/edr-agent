@@ -1563,9 +1563,15 @@ static int baseline_resolve_signer_trusted(const EdrBehaviorRecord *br, const ch
           strcmp(ev.signature_status, "invalid") == 0) {
         return 0;
       }
+      if (ev.signer[0] && edr_local_baseline_runtime_match_trusted_publisher(ev.signer)) {
+        return 1;
+      }
     }
   }
 #endif
+  if (edr_local_baseline_runtime_match_trusted_publisher(child_id)) {
+    return 1;
+  }
   return baseline_path_is_system_trusted(child_id);
 }
 
@@ -1757,6 +1763,8 @@ static void edr_preprocess_feed_local_baseline(const EdrBehaviorRecord *br) {
   if (heur > 1.0f) heur = 1.0f;
   obs.static_heur_score = heur;
   obs.signer_trusted = (uint8_t)baseline_resolve_signer_trusted(br, child_id);
+  obs.maintenance_or_signed_update =
+      (uint8_t)(edr_local_baseline_runtime_in_maintenance((int64_t)time(NULL) * 1000LL) ? 1u : 0u);
   if (edr_local_baseline_runtime_evaluate_ctx(&obs, (uint32_t)br->type, parent_id, child_id, &verdict) == 0) {
     baseline_maybe_emit_active_alert(br, &obs, &verdict, child_id);
   }

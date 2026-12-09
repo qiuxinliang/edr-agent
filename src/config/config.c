@@ -1894,6 +1894,99 @@ static void load_webshell_detector(toml_table_t *t, EdrConfig *cfg) {
   }
 }
 
+static void load_pmfe(toml_table_t *t, EdrConfig *cfg) {
+  {
+    toml_datum_t d = toml_bool_in(t, "idle_scan_enabled");
+    if (d.ok) cfg->pmfe.idle_scan_enabled = d.u.b ? true : false;
+  }
+  {
+    toml_datum_t d = toml_int_in(t, "idle_scan_interval_min");
+    if (d.ok && d.u.i > 0 && d.u.i <= 0x7fffffffLL) cfg->pmfe.idle_scan_interval_min = (uint32_t)d.u.i;
+  }
+  {
+    toml_datum_t d = toml_int_in(t, "idle_scan_max_procs");
+    if (d.ok && d.u.i > 0 && d.u.i <= 0x7fffffffLL) cfg->pmfe.idle_scan_max_procs = (uint32_t)d.u.i;
+  }
+  {
+    toml_datum_t d = toml_double_in(t, "idle_cpu_threshold");
+    if (d.ok) {
+      cfg->pmfe.idle_cpu_threshold = d.u.d;
+    } else {
+      toml_datum_t di = toml_int_in(t, "idle_cpu_threshold");
+      if (di.ok) cfg->pmfe.idle_cpu_threshold = (double)di.u.i;
+    }
+  }
+  {
+    toml_datum_t d = toml_bool_in(t, "idle_skip_on_battery");
+    if (d.ok) cfg->pmfe.idle_skip_on_battery = d.u.b ? true : false;
+  }
+  {
+    toml_datum_t d = toml_int_in(t, "stomp_bytes");
+    if (d.ok && d.u.i > 0 && d.u.i <= 0x7fffffffLL) cfg->pmfe.stomp_bytes = (uint32_t)d.u.i;
+  }
+  {
+    toml_datum_t d = toml_bool_in(t, "yara_enabled");
+    if (d.ok) cfg->pmfe.yara_enabled = d.u.b ? true : false;
+  }
+  {
+    toml_datum_t d = toml_bool_in(t, "dns_scan_enabled");
+    if (d.ok) cfg->pmfe.dns_scan_enabled = d.u.b ? true : false;
+  }
+  {
+    toml_datum_t d = toml_bool_in(t, "linux_anon_exec_only");
+    if (d.ok) cfg->pmfe.linux_anon_exec_only = d.u.b ? true : false;
+  }
+  {
+    toml_datum_t d = toml_bool_in(t, "target_outbound_hosts");
+    if (d.ok) cfg->pmfe.target_outbound_hosts = d.u.b ? true : false;
+  }
+  {
+    toml_datum_t d = toml_bool_in(t, "target_linux_unbacked_exec");
+    if (d.ok) cfg->pmfe.target_linux_unbacked_exec = d.u.b ? true : false;
+  }
+  {
+    toml_datum_t d = toml_bool_in(t, "target_profile_browsers");
+    if (d.ok) cfg->pmfe.target_profile_browsers = d.u.b ? true : false;
+  }
+  {
+    toml_datum_t d = toml_bool_in(t, "target_profile_office");
+    if (d.ok) cfg->pmfe.target_profile_office = d.u.b ? true : false;
+  }
+  {
+    toml_datum_t d = toml_bool_in(t, "target_profile_lolbins");
+    if (d.ok) cfg->pmfe.target_profile_lolbins = d.u.b ? true : false;
+  }
+  take_string(toml_string_in(t, "target_custom_procs"), cfg->pmfe.target_custom_procs,
+              sizeof(cfg->pmfe.target_custom_procs));
+  {
+    toml_datum_t d = toml_int_in(t, "skip_idle_above_rss_mb");
+    if (d.ok && d.u.i >= 0 && d.u.i <= 0x7fffffffLL) cfg->pmfe.skip_idle_above_rss_mb = (uint32_t)d.u.i;
+  }
+}
+
+static void load_local_baseline(toml_table_t *t, EdrConfig *cfg) {
+  {
+    toml_datum_t d = toml_bool_in(t, "enabled");
+    if (d.ok) cfg->local_baseline.enabled = d.u.b ? true : false;
+  }
+  take_string(toml_string_in(t, "cohort_tag"), cfg->local_baseline.cohort_tag,
+              sizeof(cfg->local_baseline.cohort_tag));
+  {
+    toml_datum_t d = toml_int_in(t, "staging_hours");
+    if (d.ok && d.u.i >= 0 && d.u.i <= 0x7fffffffLL) cfg->local_baseline.staging_hours = (uint32_t)d.u.i;
+  }
+  {
+    toml_datum_t d = toml_int_in(t, "rollback_hours");
+    if (d.ok && d.u.i >= 0 && d.u.i <= 0x7fffffffLL) cfg->local_baseline.rollback_hours = (uint32_t)d.u.i;
+  }
+  {
+    toml_datum_t d = toml_int_in(t, "maintenance_until_unix_ms");
+    if (d.ok && d.u.i >= 0) cfg->local_baseline.maintenance_until_unix_ms = (int64_t)d.u.i;
+  }
+  take_string(toml_string_in(t, "trusted_publishers"), cfg->local_baseline.trusted_publishers,
+              sizeof(cfg->local_baseline.trusted_publishers));
+}
+
 static void edr_config_clamp(EdrConfig *cfg) {
   if (cfg->collection.max_event_queue_size < 256u) {
     cfg->collection.max_event_queue_size = 256u;
@@ -2138,6 +2231,24 @@ static void edr_config_clamp(EdrConfig *cfg) {
       cfg->ave.cert_revocation_check = false;
     }
   }
+  if (cfg->pmfe.idle_scan_interval_min < 5u) cfg->pmfe.idle_scan_interval_min = 5u;
+  if (cfg->pmfe.idle_scan_interval_min > 1440u) cfg->pmfe.idle_scan_interval_min = 1440u;
+  if (cfg->pmfe.idle_scan_max_procs < 1u) cfg->pmfe.idle_scan_max_procs = 1u;
+  if (cfg->pmfe.idle_scan_max_procs > 64u) cfg->pmfe.idle_scan_max_procs = 64u;
+  if (cfg->pmfe.idle_cpu_threshold < 5.0) cfg->pmfe.idle_cpu_threshold = 5.0;
+  if (cfg->pmfe.idle_cpu_threshold > 80.0) cfg->pmfe.idle_cpu_threshold = 80.0;
+  if (cfg->pmfe.stomp_bytes < 16u) cfg->pmfe.stomp_bytes = 16u;
+  if (cfg->pmfe.stomp_bytes > 4096u) cfg->pmfe.stomp_bytes = 4096u;
+  if (cfg->pmfe.skip_idle_above_rss_mb > 65536u) cfg->pmfe.skip_idle_above_rss_mb = 65536u;
+
+  if (!cfg->local_baseline.cohort_tag[0]) {
+    snprintf(cfg->local_baseline.cohort_tag, sizeof(cfg->local_baseline.cohort_tag), "%s", "default");
+  }
+  if (cfg->local_baseline.staging_hours < 1u) cfg->local_baseline.staging_hours = 1u;
+  if (cfg->local_baseline.staging_hours > 168u) cfg->local_baseline.staging_hours = 168u;
+  if (cfg->local_baseline.rollback_hours < 1u) cfg->local_baseline.rollback_hours = 1u;
+  if (cfg->local_baseline.rollback_hours > 336u) cfg->local_baseline.rollback_hours = 336u;
+  if (cfg->local_baseline.maintenance_until_unix_ms < 0) cfg->local_baseline.maintenance_until_unix_ms = 0;
 }
 
 void edr_config_free_heap(EdrConfig *cfg) {
@@ -2448,6 +2559,30 @@ void edr_config_apply_defaults(EdrConfig *cfg) {
   cfg->self_protect.watchdog_stale_timeout_s = 30u;
   cfg->self_protect.watchdog_max_restarts_per_min = 5u;
   cfg->self_protect.watchdog_heartbeat_path[0] = '\0';
+
+  cfg->pmfe.idle_scan_enabled = false;
+  cfg->pmfe.idle_scan_interval_min = 30u;
+  cfg->pmfe.idle_scan_max_procs = 8u;
+  cfg->pmfe.idle_cpu_threshold = 15.0;
+  cfg->pmfe.idle_skip_on_battery = true;
+  cfg->pmfe.stomp_bytes = 64u;
+  cfg->pmfe.yara_enabled = true;
+  cfg->pmfe.dns_scan_enabled = true;
+  cfg->pmfe.linux_anon_exec_only = false;
+  cfg->pmfe.target_outbound_hosts = true;
+  cfg->pmfe.target_linux_unbacked_exec = true;
+  cfg->pmfe.target_profile_browsers = true;
+  cfg->pmfe.target_profile_office = true;
+  cfg->pmfe.target_profile_lolbins = true;
+  cfg->pmfe.target_custom_procs[0] = '\0';
+  cfg->pmfe.skip_idle_above_rss_mb = 4096u;
+
+  cfg->local_baseline.enabled = true;
+  snprintf(cfg->local_baseline.cohort_tag, sizeof(cfg->local_baseline.cohort_tag), "%s", "default");
+  cfg->local_baseline.staging_hours = 24u;
+  cfg->local_baseline.rollback_hours = 48u;
+  cfg->local_baseline.maintenance_until_unix_ms = 0;
+  cfg->local_baseline.trusted_publishers[0] = '\0';
 }
 
 static void load_command(toml_table_t *t, EdrConfig *cfg) {
@@ -3097,6 +3232,18 @@ EdrError edr_config_load(const char *path, EdrConfig *cfg) {
     }
   }
   {
+    toml_table_t *t = toml_table_in(root, "pmfe");
+    if (t) {
+      load_pmfe(t, cfg);
+    }
+  }
+  {
+    toml_table_t *t = toml_table_in(root, "local_baseline");
+    if (t) {
+      load_local_baseline(t, cfg);
+    }
+  }
+  {
     toml_table_t *t = toml_table_in(root, "applied_remote_policy");
     if (t) {
       toml_datum_t seq = toml_int_in(t, "sequence");
@@ -3179,7 +3326,7 @@ void edr_config_fingerprint(const char *path, char *out_hex, size_t cap) {
 /* Only fields owned by edr_agent_apply_remote_policy are materialized from
  * memory. All other values (including secrets and trust settings) are retained
  * from the parsed local source, never copied from environment-derived state. */
-typedef enum { POLICY_BOOL, POLICY_OPTIONAL_BOOL, POLICY_STRING, POLICY_INT, POLICY_U32, POLICY_U64,
+typedef enum { POLICY_BOOL, POLICY_OPTIONAL_BOOL, POLICY_STRING, POLICY_INT, POLICY_I64, POLICY_U32, POLICY_U64,
                POLICY_DOUBLE, POLICY_MODE, POLICY_PORTS, POLICY_SUPPRESSION } PolicyValueKind;
 typedef struct { const char *section, *key; size_t offset; PolicyValueKind kind; } PolicyField;
 #define POLICY_FIELD(section, key, member, kind) {section, key, offsetof(EdrConfig, member), POLICY_##kind}
@@ -3356,6 +3503,28 @@ static const PolicyField policy_fields[] = {
   POLICY_FIELD("self_protect", "watchdog_max_restarts_per_min", self_protect.watchdog_max_restarts_per_min, U32),
   POLICY_FIELD("command.rtr_shell", "allowlist", command.rtr_shell_allowlist, STRING),
   POLICY_FIELD("command.rtr_shell", "max_timeout_sec", command.rtr_shell_max_timeout_sec, U32),
+  POLICY_FIELD("pmfe", "idle_scan_enabled", pmfe.idle_scan_enabled, BOOL),
+  POLICY_FIELD("pmfe", "idle_scan_interval_min", pmfe.idle_scan_interval_min, U32),
+  POLICY_FIELD("pmfe", "idle_scan_max_procs", pmfe.idle_scan_max_procs, U32),
+  POLICY_FIELD("pmfe", "idle_cpu_threshold", pmfe.idle_cpu_threshold, DOUBLE),
+  POLICY_FIELD("pmfe", "idle_skip_on_battery", pmfe.idle_skip_on_battery, BOOL),
+  POLICY_FIELD("pmfe", "stomp_bytes", pmfe.stomp_bytes, U32),
+  POLICY_FIELD("pmfe", "yara_enabled", pmfe.yara_enabled, BOOL),
+  POLICY_FIELD("pmfe", "dns_scan_enabled", pmfe.dns_scan_enabled, BOOL),
+  POLICY_FIELD("pmfe", "linux_anon_exec_only", pmfe.linux_anon_exec_only, BOOL),
+  POLICY_FIELD("pmfe", "target_outbound_hosts", pmfe.target_outbound_hosts, BOOL),
+  POLICY_FIELD("pmfe", "target_linux_unbacked_exec", pmfe.target_linux_unbacked_exec, BOOL),
+  POLICY_FIELD("pmfe", "target_profile_browsers", pmfe.target_profile_browsers, BOOL),
+  POLICY_FIELD("pmfe", "target_profile_office", pmfe.target_profile_office, BOOL),
+  POLICY_FIELD("pmfe", "target_profile_lolbins", pmfe.target_profile_lolbins, BOOL),
+  POLICY_FIELD("pmfe", "target_custom_procs", pmfe.target_custom_procs, STRING),
+  POLICY_FIELD("pmfe", "skip_idle_above_rss_mb", pmfe.skip_idle_above_rss_mb, U32),
+  POLICY_FIELD("local_baseline", "enabled", local_baseline.enabled, BOOL),
+  POLICY_FIELD("local_baseline", "cohort_tag", local_baseline.cohort_tag, STRING),
+  POLICY_FIELD("local_baseline", "staging_hours", local_baseline.staging_hours, U32),
+  POLICY_FIELD("local_baseline", "rollback_hours", local_baseline.rollback_hours, U32),
+  POLICY_FIELD("local_baseline", "maintenance_until_unix_ms", local_baseline.maintenance_until_unix_ms, I64),
+  POLICY_FIELD("local_baseline", "trusted_publishers", local_baseline.trusted_publishers, STRING),
 };
 #undef POLICY_FIELD
 
@@ -3469,6 +3638,7 @@ static int policy_value(FILE *out, const PolicyField *field, const EdrConfig *cf
     case POLICY_OPTIONAL_BOOL: fputs(*(const int *)value == 1 ? "true" : "false", out); break;
     case POLICY_STRING: policy_string(out, (const char *)value); break;
     case POLICY_INT: fprintf(out, "%d", *(const int *)value); break;
+    case POLICY_I64: fprintf(out, "%lld", (long long)*(const int64_t *)value); break;
     case POLICY_U32: fprintf(out, "%u", *(const uint32_t *)value); break;
     case POLICY_U64: fprintf(out, "%llu", (unsigned long long)*(const uint64_t *)value); break;
     case POLICY_DOUBLE: fprintf(out, "%.2f", *(const double *)value); break;

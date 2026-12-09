@@ -2012,6 +2012,17 @@ target_include_directories(test_phase2_policy_contract PRIVATE ${CMAKE_SOURCE_DI
 edr_apply_test_warnings(test_phase2_policy_contract)
 add_test(NAME phase2_policy_contract COMMAND test_phase2_policy_contract WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 
+add_executable(test_phase3_policy_contract
+  ${CMAKE_CURRENT_SOURCE_DIR}/test_phase3_policy_contract.c
+  ${CMAKE_SOURCE_DIR}/src/config/config.c
+  ${CMAKE_SOURCE_DIR}/src/pmfe/pmfe_target_policy.c
+  ${CMAKE_SOURCE_DIR}/src/storage/local_baseline.c
+  ${CMAKE_SOURCE_DIR}/src/storage/local_baseline_sidecar.c
+  ${CMAKE_SOURCE_DIR}/third_party/tomlc99/toml.c)
+target_include_directories(test_phase3_policy_contract PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party/tomlc99)
+edr_apply_test_warnings(test_phase3_policy_contract)
+add_test(NAME phase3_policy_contract COMMAND test_phase3_policy_contract WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+
 add_executable(test_pmfe_detail ${CMAKE_CURRENT_SOURCE_DIR}/test_pmfe_detail.c)
 edr_apply_test_warnings(test_pmfe_detail)
 add_test(NAME pmfe_scan_detail_format COMMAND test_pmfe_detail WORKING_DIRECTORY ${CMAKE_BINARY_DIR})

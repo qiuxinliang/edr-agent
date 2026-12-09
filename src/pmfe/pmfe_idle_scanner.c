@@ -1,7 +1,9 @@
 #include "edr/pmfe_idle_scanner.h"
 #include "edr/pmfe_engine_internal.h"
+#include "edr/pmfe_target_policy.h"
 #include "edr/resource.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,11 +12,9 @@
 #include <windows.h>
 #include <iphlpapi.h>
 #include <psapi.h>
-#include <powrprof.h>
 #include <tlhelp32.h>
 #pragma comment(lib, "iphlpapi.lib")
 #pragma comment(lib, "psapi.lib")
-#pragma comment(lib, "powrprof.lib")
 
 /* NtQuerySystemInformation: 单次内核调用获取全部进程信息，比 CreateToolhelp32Snapshot 快 30-50% */
 typedef LONG NTSTATUS;
@@ -75,6 +75,7 @@ static int init_nt_query(void) {
   return s_pNtQuerySystemInformation != NULL;
 }
 #else
+#include <dirent.h>
 #include <unistd.h>
 #include <time.h>
 #endif
@@ -132,8 +133,8 @@ static int build_tcp_pid_set(uint8_t *pid_set, size_t pid_set_cap) {
   for (DWORD i = 0; i < t->dwNumEntries; i++) {
     if (t->table[i].dwState == MIB_TCP_STATE_ESTAB) {
       DWORD pid = t->table[i].dwOwningPid;
-      if (pid < (DWORD)pid_set_cap) {
-        pid_set[pid] = 1;
+      if ((size_t)(pid / 8) < pid_set_cap) {
+        pid_set[pid / 8] |= (uint8_t)(1u << (pid % 8));
         count++;
       }
     }
@@ -179,6 +180,152 @@ static int is_fullscreen(void) {
   int sh = GetSystemMetrics(SM_CYSCREEN);
   return (w >= sw && h >= sh);
 }
+#elif defined(__linux__)
+static int parse_proc_net_tcp_inodes(const char *path, uint64_t *inodes, size_t max_inodes, size_t *out_n) {
+  FILE *f = fopen(path, "r");
+  if (!f) return 0;
+  char line[512];
+  int first = 1;
+  while (fgets(line, sizeof(line), f)) {
+    if (first) { first = 0; continue; }
+    unsigned long sl = 0, state = 0;
+    unsigned long long inode = 0;
+    char laddr[64], raddr[64];
+    unsigned long txq = 0, rxq = 0, tr = 0, tm = 0, retr = 0, uid = 0, timeout = 0;
+    if (sscanf(line, " %lu: %63s %63s %lx %lx:%lx %lx:%lx %lx %lu %lu %llu",
+               &sl, laddr, raddr, &state, &txq, &rxq, &tr, &tm, &retr, &uid, &timeout, &inode) >= 12) {
+      /* 01 == TCP_ESTABLISHED */
+      if (state == 0x01 && inode > 0 && *out_n < max_inodes) {
+        inodes[(*out_n)++] = (uint64_t)inode;
+      }
+    }
+  }
+  fclose(f);
+  return (int)*out_n;
+}
+
+static int pid_has_established_inode(uint32_t pid, const uint64_t *inodes, size_t ninodes) {
+  if (ninodes == 0) return 0;
+  char fd_dir[64];
+  snprintf(fd_dir, sizeof(fd_dir), "/proc/%u/fd", pid);
+  DIR *d = opendir(fd_dir);
+  if (!d) return 0;
+  struct dirent *ent;
+  int found = 0;
+  while ((ent = readdir(d)) != NULL) {
+    if (ent->d_name[0] == '.') continue;
+    char link_path[320];
+    char target[128];
+    snprintf(link_path, sizeof(link_path), "/proc/%u/fd/%.128s", pid, ent->d_name);
+    ssize_t n = readlink(link_path, target, sizeof(target) - 1);
+    if (n > 8 && strncmp(target, "socket:[", 8) == 0) {
+      target[n] = '\0';
+      unsigned long long ino = strtoull(target + 8, NULL, 10);
+      for (size_t i = 0; i < ninodes; i++) {
+        if (inodes[i] == (uint64_t)ino) {
+          found = 1;
+          break;
+        }
+      }
+      if (found) break;
+    }
+  }
+  closedir(d);
+  return found;
+}
+
+static int linux_pid_rss_mb(uint32_t pid, uint64_t *rss_mb_out) {
+  *rss_mb_out = 0;
+  char path[64];
+  snprintf(path, sizeof(path), "/proc/%u/status", pid);
+  FILE *f = fopen(path, "r");
+  if (!f) return -1;
+  char line[256];
+  while (fgets(line, sizeof(line), f)) {
+    if (strncmp(line, "VmRSS:", 6) == 0) {
+      unsigned long long kb = 0;
+      if (sscanf(line + 6, " %llu", &kb) == 1) {
+        *rss_mb_out = (uint64_t)(kb / 1024ull);
+        fclose(f);
+        return 0;
+      }
+    }
+  }
+  fclose(f);
+  return 0;
+}
+
+static int linux_pid_has_unbacked_exec(uint32_t pid) {
+  char path[64];
+  snprintf(path, sizeof(path), "/proc/%u/maps", pid);
+  FILE *f = fopen(path, "r");
+  if (!f) return 0;
+  char line[512];
+  while (fgets(line, sizeof(line), f)) {
+    if ((strstr(line, " r-xp ") || strstr(line, " rwxp ")) &&
+        (strstr(line, "(deleted)") || strstr(line, "memfd:"))) {
+      fclose(f);
+      return 1;
+    }
+  }
+  fclose(f);
+  return 0;
+}
+
+static int build_tcp_pid_set(uint8_t *pid_set, size_t pid_set_cap) {
+  memset(pid_set, 0, pid_set_cap);
+  uint64_t inodes[512];
+  size_t ninodes = 0;
+  parse_proc_net_tcp_inodes("/proc/net/tcp", inodes, 512, &ninodes);
+  parse_proc_net_tcp_inodes("/proc/net/tcp6", inodes, 512, &ninodes);
+  if (ninodes == 0) return 0;
+  DIR *proc = opendir("/proc");
+  if (!proc) return 0;
+  int count = 0;
+  struct dirent *ent;
+  while ((ent = readdir(proc)) != NULL) {
+    if (!isdigit((unsigned char)ent->d_name[0])) continue;
+    unsigned long pid = strtoul(ent->d_name, NULL, 10);
+    if (pid <= 100 || (size_t)(pid / 8) >= pid_set_cap) continue;
+    if (pid_has_established_inode((uint32_t)pid, inodes, ninodes)) {
+      pid_set[pid / 8] |= (uint8_t)(1u << (pid % 8));
+      count++;
+    }
+  }
+  closedir(proc);
+  return count;
+}
+
+static double cpu_usage_60s(void) {
+  static unsigned long long prev_total = 0, prev_idle = 0;
+  static int first = 1;
+  FILE *f = fopen("/proc/stat", "r");
+  if (!f) return 0.0;
+  char line[256];
+  if (!fgets(line, sizeof(line), f)) { fclose(f); return 0.0; }
+  fclose(f);
+  unsigned long long user = 0, nice = 0, sys = 0, idle = 0, iowait = 0, irq = 0, softirq = 0, steal = 0;
+  if (sscanf(line, "cpu %llu %llu %llu %llu %llu %llu %llu %llu",
+             &user, &nice, &sys, &idle, &iowait, &irq, &softirq, &steal) < 4) {
+    return 0.0;
+  }
+  unsigned long long idle_all = idle + iowait;
+  unsigned long long total = user + nice + sys + idle_all + irq + softirq + steal;
+  if (first) {
+    prev_total = total;
+    prev_idle = idle_all;
+    first = 0;
+    return 0.0;
+  }
+  unsigned long long d_total = total - prev_total;
+  unsigned long long d_idle = idle_all - prev_idle;
+  prev_total = total;
+  prev_idle = idle_all;
+  if (d_total == 0) return 0.0;
+  return 100.0 * (1.0 - (double)d_idle / (double)d_total);
+}
+static int is_on_battery(void) { return 0; }
+static int is_fullscreen(void) { return 0; }
 #else
 static int build_tcp_pid_set(uint8_t *pid_set, size_t pid_set_cap) {
   (void)pid_set; (void)pid_set_cap;
@@ -269,20 +416,22 @@ void pmfe_idle_scanner_tick(void) {
           if (submitted >= max_procs) break;
           DWORD pid = (DWORD)(ULONG_PTR)spi->UniqueProcessId;
           if (pid > 100 && pid < 65536) {
-            BYTE tcp_off = pid / 8;
-            BYTE tcp_bit = 1 << (pid % 8);
-            if (tcp_pids[tcp_off] & tcp_bit) {
-              if (spi->ImageName.Buffer && spi->ImageName.Length > 0) {
-                char name_lower[260];
-                int wlen = spi->ImageName.Length / (int)sizeof(WCHAR);
-                if (wlen > 259) wlen = 259;
-                int n = WideCharToMultiByte(CP_ACP, 0, spi->ImageName.Buffer, wlen, name_lower, (int)sizeof(name_lower) - 1, NULL, NULL);
-                if (n > 0) {
-                  name_lower[n] = '\0';
-                  if (is_system_service(name_lower)) {
-                    edr_pmfe_submit_etw_scan("idle_scan", pid);
-                    submitted++;
-                  }
+            BYTE tcp_off = (BYTE)(pid / 8);
+            BYTE tcp_bit = (BYTE)(1u << (pid % 8));
+            int has_tcp = (tcp_pids[tcp_off] & tcp_bit) ? 1 : 0;
+            uint64_t rss_mb = (uint64_t)(spi->WorkingSetSize / (1024ull * 1024ull));
+            if (!edr_pmfe_idle_should_skip_rss(s_cfg, rss_mb, EDR_PMFE_BAND_P2) &&
+                spi->ImageName.Buffer && spi->ImageName.Length > 0) {
+              char name_lower[260];
+              int wlen = spi->ImageName.Length / (int)sizeof(WCHAR);
+              if (wlen > 259) wlen = 259;
+              int n = WideCharToMultiByte(CP_ACP, 0, spi->ImageName.Buffer, wlen, name_lower, (int)sizeof(name_lower) - 1, NULL, NULL);
+              if (n > 0) {
+                name_lower[n] = '\0';
+                if ((has_tcp && is_system_service(name_lower)) ||
+                    edr_pmfe_matches_target_profile(s_cfg, name_lower, has_tcp, 0)) {
+                  edr_pmfe_submit_etw_scan("idle_scan", pid);
+                  submitted++;
                 }
               }
             }
@@ -293,6 +442,42 @@ void pmfe_idle_scanner_tick(void) {
       }
       free(buf);
     }
+  }
+#elif defined(__linux__)
+  DIR *proc = opendir("/proc");
+  if (proc) {
+    uint32_t self_pid = (uint32_t)getpid();
+    struct dirent *ent;
+    while ((ent = readdir(proc)) != NULL) {
+      if (submitted >= max_procs) break;
+      if (!isdigit((unsigned char)ent->d_name[0])) continue;
+      unsigned long pid_ul = strtoul(ent->d_name, NULL, 10);
+      if (pid_ul <= 100 || pid_ul >= 65536 || (uint32_t)pid_ul == self_pid) continue;
+      uint32_t pid = (uint32_t)pid_ul;
+      int has_tcp = (tcp_pids[pid / 8] & (uint8_t)(1u << (pid % 8))) ? 1 : 0;
+      uint64_t rss_mb = 0;
+      (void)linux_pid_rss_mb(pid, &rss_mb);
+      if (edr_pmfe_idle_should_skip_rss(s_cfg, rss_mb, EDR_PMFE_BAND_P2)) continue;
+      char comm_path[64];
+      char comm[128] = {0};
+      snprintf(comm_path, sizeof(comm_path), "/proc/%u/comm", pid);
+      FILE *cf = fopen(comm_path, "r");
+      if (cf) {
+        if (fgets(comm, sizeof(comm), cf)) {
+          size_t clen = strlen(comm);
+          while (clen > 0 && (comm[clen - 1] == '\n' || comm[clen - 1] == '\r')) {
+            comm[--clen] = '\0';
+          }
+        }
+        fclose(cf);
+      }
+      int has_unbacked = (s_cfg->pmfe.target_linux_unbacked_exec && linux_pid_has_unbacked_exec(pid)) ? 1 : 0;
+      if (edr_pmfe_matches_target_profile(s_cfg, comm, has_tcp, has_unbacked)) {
+        edr_pmfe_submit_etw_scan("idle_scan", pid);
+        submitted++;
+      }
+    }
+    closedir(proc);
   }
 #else
   (void)tcp_pids;

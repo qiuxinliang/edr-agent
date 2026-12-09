@@ -2,6 +2,7 @@
  * 监听枚举与 §19 共用 `edr_win_listen_collect_rows`（listen_table_win.c）。 */
 
 #include "edr/pmfe.h"
+#include "edr/pmfe_target_policy.h"
 #include "edr/listen_table_win.h"
 #include "edr/edr_log.h"
 
@@ -242,11 +243,20 @@ static const PmfeCritProc s_crit[] = {
     {"dllhost.exe", EDR_PMFE_PRIO_MED},   {"taskhost.exe", EDR_PMFE_PRIO_MED}, {"taskhostw.exe", EDR_PMFE_PRIO_MED},
     {"wmiapsrv.exe", EDR_PMFE_PRIO_MED},  {NULL, EDR_PMFE_PRIO_LOW}};
 
+static const EdrConfig *s_host_cfg = NULL;
+
+void edr_pmfe_host_policy_bind_config(const struct EdrConfig *cfg) {
+  s_host_cfg = cfg;
+}
+
 static EdrPmfeScanPriority pmfe_match_crit(const char *base) {
   for (unsigned i = 0; s_crit[i].name; i++) {
     if (_stricmp(base, s_crit[i].name) == 0) {
       return s_crit[i].pr;
     }
+  }
+  if (s_host_cfg && edr_pmfe_matches_target_profile(s_host_cfg, base, 0, 0)) {
+    return EDR_PMFE_PRIO_MED;
   }
   return EDR_PMFE_PRIO_LOW;
 }

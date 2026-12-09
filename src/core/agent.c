@@ -4825,6 +4825,80 @@ static int edr_agent_apply_remote_policy(EdrAgent *agent, const EdrConfig *remot
       agent->cfg.self_protect.watchdog_max_restarts_per_min = remote->self_protect.watchdog_max_restarts_per_min;
     }
   }
+  if (edr_agent_toml_has_section(tmp, "pmfe")) {
+    if (edr_agent_toml_section_has_key(tmp, "pmfe", "idle_scan_enabled")) {
+      agent->cfg.pmfe.idle_scan_enabled = remote->pmfe.idle_scan_enabled;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "pmfe", "idle_scan_interval_min")) {
+      agent->cfg.pmfe.idle_scan_interval_min = remote->pmfe.idle_scan_interval_min;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "pmfe", "idle_scan_max_procs")) {
+      agent->cfg.pmfe.idle_scan_max_procs = remote->pmfe.idle_scan_max_procs;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "pmfe", "idle_cpu_threshold")) {
+      agent->cfg.pmfe.idle_cpu_threshold = remote->pmfe.idle_cpu_threshold;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "pmfe", "idle_skip_on_battery")) {
+      agent->cfg.pmfe.idle_skip_on_battery = remote->pmfe.idle_skip_on_battery;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "pmfe", "stomp_bytes")) {
+      agent->cfg.pmfe.stomp_bytes = remote->pmfe.stomp_bytes;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "pmfe", "yara_enabled")) {
+      agent->cfg.pmfe.yara_enabled = remote->pmfe.yara_enabled;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "pmfe", "dns_scan_enabled")) {
+      agent->cfg.pmfe.dns_scan_enabled = remote->pmfe.dns_scan_enabled;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "pmfe", "linux_anon_exec_only")) {
+      agent->cfg.pmfe.linux_anon_exec_only = remote->pmfe.linux_anon_exec_only;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "pmfe", "target_outbound_hosts")) {
+      agent->cfg.pmfe.target_outbound_hosts = remote->pmfe.target_outbound_hosts;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "pmfe", "target_linux_unbacked_exec")) {
+      agent->cfg.pmfe.target_linux_unbacked_exec = remote->pmfe.target_linux_unbacked_exec;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "pmfe", "target_profile_browsers")) {
+      agent->cfg.pmfe.target_profile_browsers = remote->pmfe.target_profile_browsers;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "pmfe", "target_profile_office")) {
+      agent->cfg.pmfe.target_profile_office = remote->pmfe.target_profile_office;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "pmfe", "target_profile_lolbins")) {
+      agent->cfg.pmfe.target_profile_lolbins = remote->pmfe.target_profile_lolbins;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "pmfe", "target_custom_procs")) {
+      snprintf(agent->cfg.pmfe.target_custom_procs, sizeof(agent->cfg.pmfe.target_custom_procs), "%s",
+               remote->pmfe.target_custom_procs);
+    }
+    if (edr_agent_toml_section_has_key(tmp, "pmfe", "skip_idle_above_rss_mb")) {
+      agent->cfg.pmfe.skip_idle_above_rss_mb = remote->pmfe.skip_idle_above_rss_mb;
+    }
+    changed |= EDR_REMOTE_POLICY_PMFE_LIFECYCLE_CHANGED;
+  }
+  if (edr_agent_toml_has_section(tmp, "local_baseline")) {
+    if (edr_agent_toml_section_has_key(tmp, "local_baseline", "enabled")) {
+      agent->cfg.local_baseline.enabled = remote->local_baseline.enabled;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "local_baseline", "cohort_tag")) {
+      snprintf(agent->cfg.local_baseline.cohort_tag, sizeof(agent->cfg.local_baseline.cohort_tag), "%s",
+               remote->local_baseline.cohort_tag);
+    }
+    if (edr_agent_toml_section_has_key(tmp, "local_baseline", "staging_hours")) {
+      agent->cfg.local_baseline.staging_hours = remote->local_baseline.staging_hours;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "local_baseline", "rollback_hours")) {
+      agent->cfg.local_baseline.rollback_hours = remote->local_baseline.rollback_hours;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "local_baseline", "maintenance_until_unix_ms")) {
+      agent->cfg.local_baseline.maintenance_until_unix_ms = remote->local_baseline.maintenance_until_unix_ms;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "local_baseline", "trusted_publishers")) {
+      snprintf(agent->cfg.local_baseline.trusted_publishers, sizeof(agent->cfg.local_baseline.trusted_publishers), "%s",
+               remote->local_baseline.trusted_publishers);
+    }
+  }
   if (pmfe_was_enabled != (agent->cfg.detection.pmfe_mode != 0 &&
                            agent->cfg.resource_limit.pmfe_scans_per_min > 0u)) {
     changed |= EDR_REMOTE_POLICY_PMFE_LIFECYCLE_CHANGED;
@@ -5119,6 +5193,7 @@ static void edr_agent_poll_remote_config(EdrAgent *agent, uint64_t *last_remote_
     }
   }
   agent->applied_rules_hash[0] = '\0';
+  edr_local_baseline_runtime_apply_config(&agent->cfg);
   edr_preprocess_apply_config(&agent->cfg);
   edr_resource_reconfigure(&agent->cfg);
   edr_self_protect_apply_config(&agent->cfg);
@@ -5306,6 +5381,7 @@ static void edr_agent_poll_rules(EdrAgent *agent, uint64_t *last_rules_ns) {
     return;
   }
   agent->applied_rules_hash[0] = '\0';
+  edr_local_baseline_runtime_apply_config(&agent->cfg);
   edr_preprocess_apply_config(&agent->cfg);
   snprintf(agent->applied_rules_hash, sizeof(agent->applied_rules_hash), "%s", rules_headers.config_hash);
   fprintf(stderr, "[emit_rules] remote rules hot-reloaded: version=%s rules=%u fingerprint=%s\n",

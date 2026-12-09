@@ -245,10 +245,12 @@ static int pht_update_and_check_drift(EdrLocalBaselineEngine *eng, double z) {
   return (eng->pht_n >= 20u && (eng->pht_cum - eng->pht_min) > 2.5) ? 1 : 0;
 }
 
-void edr_local_baseline_evaluate(EdrLocalBaselineEngine *eng,
-                                 const EdrBaselineObservation *obs,
-                                 EdrBaselineVerdict *out) {
+void edr_local_baseline_evaluate_with_delay(EdrLocalBaselineEngine *eng,
+                                            const EdrBaselineObservation *obs,
+                                            int64_t maturity_delay_ns,
+                                            EdrBaselineVerdict *out) {
   if (!eng || !obs || !out) return;
+  if (maturity_delay_ns <= 0) maturity_delay_ns = MATURITY_DELAY_NS;
   memset(out, 0, sizeof(*out));
   uint32_t now_sec = (uint32_t)(obs->event_ns / 1000000000LL);
 
@@ -313,7 +315,7 @@ void edr_local_baseline_evaluate(EdrLocalBaselineEngine *eng,
     StagingEntry *slot = &eng->staging[eng->staging_head % EDR_BASELINE_STAGING_CAP];
     eng->staging_head++;
     slot->event_ns = obs->event_ns;
-    slot->mature_at_ns = obs->event_ns + MATURITY_DELAY_NS;
+    slot->mature_at_ns = obs->event_ns + maturity_delay_ns;
     slot->parent_hash = obs->parent_family_hash;
     slot->child_hash = obs->child_family_hash;
     memcpy(slot->cms_keys, obs->cms_keys, sizeof(slot->cms_keys));
@@ -322,6 +324,12 @@ void edr_local_baseline_evaluate(EdrLocalBaselineEngine *eng,
     slot->active = 1u;
     out->admitted_to_staging = 1u;
   }
+}
+
+void edr_local_baseline_evaluate(EdrLocalBaselineEngine *eng,
+                                 const EdrBaselineObservation *obs,
+                                 EdrBaselineVerdict *out) {
+  edr_local_baseline_evaluate_with_delay(eng, obs, MATURITY_DELAY_NS, out);
 }
 
 size_t edr_local_baseline_mature_staging(EdrLocalBaselineEngine *eng, int64_t now_ns) {
@@ -341,10 +349,13 @@ size_t edr_local_baseline_mature_staging(EdrLocalBaselineEngine *eng, int64_t no
   return matured;
 }
 
-size_t edr_local_baseline_rollback_on_alert(EdrLocalBaselineEngine *eng, int64_t now_ns) {
+size_t edr_local_baseline_rollback_on_alert_window(EdrLocalBaselineEngine *eng,
+                                                   int64_t now_ns,
+                                                   int64_t rollback_window_ns) {
   if (!eng) return 0;
+  if (rollback_window_ns <= 0) rollback_window_ns = ROLLBACK_WINDOW_NS;
   size_t cleared = 0;
-  int64_t cutoff = now_ns - ROLLBACK_WINDOW_NS;
+  int64_t cutoff = now_ns - rollback_window_ns;
   for (uint32_t i = 0; i < EDR_BASELINE_STAGING_CAP; i++) {
     if (eng->staging[i].active && eng->staging[i].event_ns >= cutoff) {
       eng->staging[i].active = 0u;
@@ -352,6 +363,10 @@ size_t edr_local_baseline_rollback_on_alert(EdrLocalBaselineEngine *eng, int64_t
     }
   }
   return cleared;
+}
+
+size_t edr_local_baseline_rollback_on_alert(EdrLocalBaselineEngine *eng, int64_t now_ns) {
+  return edr_local_baseline_rollback_on_alert_window(eng, now_ns, ROLLBACK_WINDOW_NS);
 }
 
 EdrBaselineState edr_local_baseline_get_state(const EdrLocalBaselineEngine *eng) {

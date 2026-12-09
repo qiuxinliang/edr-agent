@@ -206,6 +206,14 @@ void edr_pmfe_bind_config(const EdrConfig *cfg) {
   s_pmfe_cfg = cfg;
   s_admission_enabled = pmfe_policy_enabled(cfg);
   pmfe_queue_unlock();
+  edr_pmfe_host_policy_bind_config(cfg);
+#ifdef EDR_WITH_PMFE_IDLE_SCANNER
+  if (cfg) {
+    pmfe_idle_scanner_init(cfg);
+  } else {
+    pmfe_idle_scanner_stop();
+  }
+#endif
 }
 
 static void pmfe_stop_admission(void) {
@@ -459,6 +467,9 @@ static int pmfe_baseline_windows(HANDLE proc, PmfeBaselineWin *out, int do_integ
   }
 
   size_t cmp_bytes = 64u;
+  if (s_pmfe_cfg && s_pmfe_cfg->pmfe.stomp_bytes >= 16u && s_pmfe_cfg->pmfe.stomp_bytes <= 4096u) {
+    cmp_bytes = (size_t)s_pmfe_cfg->pmfe.stomp_bytes;
+  }
   const char *ev = getenv("EDR_PMFE_STOMP_BYTES");
   if (ev && ev[0]) {
     unsigned long v = strtoul(ev, NULL, 10);
@@ -1287,11 +1298,13 @@ static void pmfe_win_vad_deep_scan(HANDLE proc, uint32_t pid, unsigned peek_cap_
   const char *ave_tmp = getenv("EDR_PMFE_AVE_TEMPFILE");
   const int do_ave = (ave_tmp && ave_tmp[0] == '1' && s_pmfe_cfg);
   const char *yara_disabled = getenv("EDR_PMFE_YARA");
+  const int yara_policy_on = yara_disabled ? (yara_disabled[0] != '0') : (!s_pmfe_cfg || s_pmfe_cfg->pmfe.yara_enabled);
   const int yara_requested = task && task->server_requested && task->cmd_id[0] &&
                              task->command_context.yara_mode != 2u &&
-                             !(yara_disabled && yara_disabled[0] == '0');
+                             yara_policy_on;
   const char *dns_disabled = getenv("EDR_PMFE_DNS_DISABLED");
-  const int dns_requested = dns_path && !(dns_disabled && dns_disabled[0] == '1');
+  const int dns_policy_on = dns_disabled ? (dns_disabled[0] != '1') : (!s_pmfe_cfg || s_pmfe_cfg->pmfe.dns_scan_enabled);
+  const int dns_requested = dns_path && dns_policy_on;
   if (result) {
     snprintf(result->yara_status, sizeof(result->yara_status), "%s",
              yara_requested ? "no_candidate" : "disabled");
@@ -1960,6 +1973,9 @@ static void pmfe_linux_run_module_integrity(pid_t pid, int proc_fd,
   *disk_ok_out = 0;
   first_stomp[0] = '\0';
   size_t cmp_bytes = 64u;
+  if (s_pmfe_cfg && s_pmfe_cfg->pmfe.stomp_bytes >= 16u && s_pmfe_cfg->pmfe.stomp_bytes <= 4096u) {
+    cmp_bytes = (size_t)s_pmfe_cfg->pmfe.stomp_bytes;
+  }
   const char *ev = getenv("EDR_PMFE_STOMP_BYTES");
   if (ev && ev[0]) {
     unsigned long v = strtoul(ev, NULL, 10);
@@ -2028,7 +2044,7 @@ static int pmfe_scan_linux(const EdrPmfeTask *task, char *detail, size_t detail_
   int dns_path = task->dns_path != 0u;
   int do_integrity = task->module_integrity != 0u;
   const char *anon_env = getenv("EDR_PMFE_LINUX_ANON_EXEC_ONLY");
-  int anon_exec_only = (anon_env && anon_env[0] == '1') ? 1 : 0;
+  int anon_exec_only = anon_env ? (anon_env[0] == '1' ? 1 : 0) : (s_pmfe_cfg && s_pmfe_cfg->pmfe.linux_anon_exec_only ? 1 : 0);
 
   char proc_path[64];
   uint64_t start_ticks = 0u;
@@ -2153,6 +2169,7 @@ static int pmfe_scan_linux(const EdrPmfeTask *task, char *detail, size_t detail_
   char dns_sample[160];
   dns_sample[0] = '\0';
   const char *dns_dis = getenv("EDR_PMFE_DNS_DISABLED");
+  const int dns_policy_on = dns_dis ? (dns_dis[0] != '1') : (!s_pmfe_cfg || s_pmfe_cfg->pmfe.dns_scan_enabled);
 
   for (int i = 0; i < peek_n; i++) {
     uint8_t buf[PMFE_LINUX_PEEK_BYTES];
@@ -2191,7 +2208,7 @@ static int pmfe_scan_linux(const EdrPmfeTask *task, char *detail, size_t detail_
         ent_max = e;
       }
     }
-    if (dns_path && !(dns_dis && dns_dis[0] == '1')) {
+    if (dns_path && dns_policy_on) {
       pmfe_linux_dns_scan_region(pid, proc_fd, base, rsz, full_vad,
                                  &dns_ascii_hits, &dns_best_score, dns_sample,
                                  sizeof(dns_sample), &vm_read_failures);
@@ -2211,7 +2228,7 @@ static int pmfe_scan_linux(const EdrPmfeTask *task, char *detail, size_t detail_
 
   char extra[720];
   extra[0] = '\0';
-  if (dns_path && !(dns_dis && dns_dis[0] == '1')) {
+  if (dns_path && dns_policy_on) {
     snprintf(extra, sizeof(extra),
              "maps_peek=%d elf_hits=%d ent_max=%.2f ave_probes=0 ave_max_score=0.000 full_vad=%d vm_read_failures=%u | "
              "dns_ascii_hits=%u dns_utf16_hits=0 dns_wire_hits=0 dns_best=%.2f dns_sample=%.80s dns_owner=-",
@@ -2854,6 +2871,9 @@ static void *pmfe_linux_listen_poll_main(void *arg) {
       break;
     }
     edr_pmfe_listen_table_refresh();
+#ifdef EDR_WITH_PMFE_IDLE_SCANNER
+    pmfe_idle_scanner_tick();
+#endif
   }
   return NULL;
 }
@@ -2983,6 +3003,9 @@ EdrError edr_pmfe_init(void) {
 
 void edr_pmfe_shutdown(void) {
   pmfe_lifecycle_lock();
+#ifdef EDR_WITH_PMFE_IDLE_SCANNER
+  pmfe_idle_scanner_stop();
+#endif
   if (!edr_pmfe_is_running()) {
     pmfe_lifecycle_unlock();
     return;

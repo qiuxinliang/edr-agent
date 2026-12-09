@@ -1,5 +1,7 @@
 #include "edr/local_baseline_sidecar.h"
+#include "edr/config.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -371,11 +373,98 @@ static const char *baseline_state_label(EdrBaselineState st) {
 static EdrLocalBaselineEngine *s_rt_eng = NULL;
 static EdrLocalBaselineSidecar *s_rt_sc = NULL;
 static char s_rt_cohort[64] = "default";
+static int s_rt_enabled = 1;
+static uint32_t s_rt_staging_hours = 24u;
+static uint32_t s_rt_rollback_hours = 48u;
+static int64_t s_rt_maintenance_until_ms = 0;
+static char s_rt_trusted_publishers[1024] = "";
 static EdrLocalBaselineRuntimeStats s_rt_stats;
 static EdrLocalBaselineAnomaly s_rt_anomalies[EDR_BASELINE_TOP_ANOMALIES_CAP];
 static uint32_t s_rt_anomaly_used = 0u;
 static int s_rt_dirty = 0;
 static int64_t s_rt_last_mature_ns = 0;
+
+static void ensure_rt_lock(void) {
+#ifdef _WIN32
+  if (!s_rt_cs_init) {
+    InitializeCriticalSection(&s_rt_cs);
+    s_rt_cs_init = 1;
+  }
+#endif
+}
+
+static int ci_strstr_ascii(const char *hay, const char *needle, size_t nlen) {
+  if (!hay || !needle || nlen == 0u) return 0;
+  for (size_t i = 0; hay[i]; i++) {
+    size_t j = 0;
+    while (j < nlen && hay[i + j] &&
+           tolower((unsigned char)hay[i + j]) == tolower((unsigned char)needle[j])) {
+      j++;
+    }
+    if (j == nlen) return 1;
+  }
+  return 0;
+}
+
+void edr_local_baseline_runtime_apply_config(const EdrConfig *cfg) {
+  if (!cfg) return;
+  ensure_rt_lock();
+  RT_LOCK();
+  s_rt_enabled = cfg->local_baseline.enabled ? 1 : 0;
+  if (cfg->local_baseline.cohort_tag[0]) {
+    snprintf(s_rt_cohort, sizeof(s_rt_cohort), "%s", cfg->local_baseline.cohort_tag);
+  } else {
+    snprintf(s_rt_cohort, sizeof(s_rt_cohort), "%s", "default");
+  }
+  s_rt_staging_hours = cfg->local_baseline.staging_hours >= 1u ? cfg->local_baseline.staging_hours : 24u;
+  s_rt_rollback_hours = cfg->local_baseline.rollback_hours >= 1u ? cfg->local_baseline.rollback_hours : 48u;
+  s_rt_maintenance_until_ms = cfg->local_baseline.maintenance_until_unix_ms;
+  snprintf(s_rt_trusted_publishers, sizeof(s_rt_trusted_publishers), "%s",
+           cfg->local_baseline.trusted_publishers);
+  RT_UNLOCK();
+}
+
+int edr_local_baseline_runtime_in_maintenance(int64_t now_unix_ms) {
+  ensure_rt_lock();
+  RT_LOCK();
+  int64_t until_ms = s_rt_maintenance_until_ms;
+  RT_UNLOCK();
+  if (until_ms <= 0) return 0;
+  if (now_unix_ms <= 0) {
+    now_unix_ms = (int64_t)time(NULL) * 1000LL;
+  }
+  return now_unix_ms <= until_ms ? 1 : 0;
+}
+
+int edr_local_baseline_runtime_match_trusted_publisher(const char *signer_or_path) {
+  if (!signer_or_path || !signer_or_path[0]) return 0;
+  ensure_rt_lock();
+  RT_LOCK();
+  char pubs[1024];
+  snprintf(pubs, sizeof(pubs), "%s", s_rt_trusted_publishers);
+  RT_UNLOCK();
+  if (!pubs[0]) return 0;
+  const char *p = pubs;
+  while (*p) {
+    while (*p == ',' || *p == ';' || *p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+      p++;
+    }
+    if (!*p) break;
+    const char *start = p;
+    while (*p && *p != ',' && *p != ';' && *p != '\n' && *p != '\r') {
+      p++;
+    }
+    const char *end = p;
+    while (end > start && (end[-1] == ' ' || end[-1] == '\t')) {
+      end--;
+    }
+    size_t len = (size_t)(end - start);
+    if (len >= 3u && ci_strstr_ascii(signer_or_path, start, len)) {
+      return 1;
+    }
+  }
+  return 0;
+}
 
 static void derive_sidecar_path(const char *evidence_cache_path, char *out, size_t out_cap) {
   if (!evidence_cache_path || !evidence_cache_path[0]) {
@@ -550,11 +639,17 @@ int edr_local_baseline_runtime_evaluate_ctx(const EdrBaselineObservation *obs,
     return -1;
   }
   RT_LOCK();
+  if (!s_rt_enabled) {
+    RT_UNLOCK();
+    memset(out, 0, sizeof(*out));
+    return 1;
+  }
   if (!s_rt_eng) {
     RT_UNLOCK();
     return -2;
   }
-  edr_local_baseline_evaluate(s_rt_eng, obs, out);
+  int64_t maturity_ns = (int64_t)(s_rt_staging_hours >= 1u ? s_rt_staging_hours : 24u) * 3600LL * 1000000000LL;
+  edr_local_baseline_evaluate_with_delay(s_rt_eng, obs, maturity_ns, out);
   s_rt_stats.evaluated_count++;
   if (obs->hard_ioa_score >= 0.5f) {
     s_rt_stats.alert_evaluated_count++;
@@ -631,15 +726,17 @@ int edr_local_baseline_runtime_evaluate(const EdrBaselineObservation *obs,
 }
 
 void edr_local_baseline_runtime_on_alert(int64_t now_ns) {
+  ensure_rt_lock();
   RT_LOCK();
+  int64_t rollback_ns = (int64_t)(s_rt_rollback_hours >= 1u ? s_rt_rollback_hours : 48u) * 3600LL * 1000000000LL;
   if (s_rt_eng) {
-    size_t purged = edr_local_baseline_rollback_on_alert(s_rt_eng, now_ns);
+    size_t purged = edr_local_baseline_rollback_on_alert_window(s_rt_eng, now_ns, rollback_ns);
     s_rt_stats.rollback_count += (uint64_t)(purged > 0u ? purged : 1u);
     s_rt_stats.state = edr_local_baseline_get_state(s_rt_eng);
     s_rt_dirty = 1;
   }
   if (s_rt_sc) {
-    int64_t cutoff = now_ns - (48LL * 3600LL * 1000000000LL);
+    int64_t cutoff = now_ns - rollback_ns;
     (void)edr_baseline_sidecar_purge_staging_since(s_rt_sc, cutoff, NULL);
   }
   RT_UNLOCK();
@@ -848,5 +945,11 @@ void edr_local_baseline_runtime_shutdown(void) {
   s_rt_anomaly_used = 0u;
   s_rt_dirty = 0;
   s_rt_last_mature_ns = 0;
+  s_rt_enabled = 1;
+  s_rt_staging_hours = 24u;
+  s_rt_rollback_hours = 48u;
+  s_rt_maintenance_until_ms = 0;
+  s_rt_trusted_publishers[0] = '\0';
+  snprintf(s_rt_cohort, sizeof(s_rt_cohort), "%s", "default");
   RT_UNLOCK();
 }
