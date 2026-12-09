@@ -57,6 +57,8 @@ function Get-AgentProcesses([string]$ExecutablePath,[switch]$RequireKnown) {
   Check ($RequireKnown -eq ($script:case -ne 'task')) 'service_requires_known_process_query'
   $script:processChecks++
   if($script:case -eq 'process_query_failed'){throw 'fixture_process_query_failed'}
+  if($script:case -eq 'persistent_unknown_path'){throw 'cannot confirm Agent exit: FDSensor.exe process path is unavailable'}
+  if($script:case -eq 'transient_unknown_path' -and $script:processChecks -eq 1){throw 'cannot confirm Agent exit: FDSensor.exe process path is unavailable'}
   if($script:case -in @('leftover','task')){return [pscustomobject]@{ProcessId=42}}
   if($script:case -eq 'late_process' -and $script:processChecks -eq 1){return [pscustomobject]@{ProcessId=42}}
   return @()
@@ -78,13 +80,13 @@ function Wait-AgentProcess([string]$ExecutablePath,[bool]$Running,[int]$TimeoutS
 
 $results=New-Object 'System.Collections.Generic.List[object]'
 foreach($name in @('pending','stopped','running','paused','starting','race_pending','race_stopped',
-                  'denied','missing','query_failed','process_query_failed','late_process','pending_timeout','leftover','late_query','task')) {
+                  'denied','missing','query_failed','process_query_failed','transient_unknown_path','persistent_unknown_path','late_process','pending_timeout','leftover','late_query','task')) {
   $script:case=$name
   $script:stops=0;$script:refreshes=0;$script:disposed=0;$script:kills=0
   $script:processChecks=0;$script:taskStops=0;$script:taskWaits=0
   $initial=switch($name){
     'pending'{'StopPending'};'pending_timeout'{'StopPending'}
-    'stopped'{'Stopped'};'leftover'{'Stopped'};'late_process'{'Stopped'};'process_query_failed'{'Stopped'}
+    'stopped'{'Stopped'};'leftover'{'Stopped'};'late_process'{'Stopped'};'process_query_failed'{'Stopped'};'transient_unknown_path'{'Stopped'};'persistent_unknown_path'{'Stopped'}
     'paused'{'Paused'};'starting'{'StartPending'};default{'Running'}
   }
   $script:controller=[pscustomobject]@{Status=$initial}
@@ -112,8 +114,8 @@ foreach($name in @('pending','stopped','running','paused','starting','race_pendi
   if($name -in @('pending_timeout','leftover','late_query')){
     Check ($failure -like '*timed out waiting for Agent service and process to stop*') ('timeout_cause_'+$name)
     Check ($elapsed -ge 30000 -and $elapsed -lt 35000) ('original_30s_monotonic_budget_'+$name)
-  }elseif($name -in @('denied','missing','query_failed','process_query_failed')){
-    $cause=switch($name){'denied'{'fixture_access_denied'};'missing'{'fixture_service_missing'};'process_query_failed'{'fixture_process_query_failed'};default{'fixture_query_failed'}}
+  }elseif($name -in @('denied','missing','query_failed','process_query_failed','persistent_unknown_path')){
+    $cause=switch($name){'denied'{'fixture_access_denied'};'missing'{'fixture_service_missing'};'process_query_failed'{'fixture_process_query_failed'};'persistent_unknown_path'{'cannot confirm Agent exit: FDSensor.exe process path is unavailable'};default{'fixture_query_failed'}}
     Check ($failure -like ('*'+$cause+'*') -and $elapsed -lt 5000) ('original_error_preserved_'+$name)
   }else{
     Check ($null -eq $failure -and $elapsed -lt 5000) ('stop_completed_'+$name)
@@ -123,6 +125,8 @@ foreach($name in @('pending','stopped','running','paused','starting','race_pendi
     Check ($script:stops -eq $expectedStops -and $script:kills -eq 0 -and $script:taskStops -eq 0 -and $script:taskWaits -eq 0) ('single_request_no_force_'+$name)
     Check ($script:disposed -eq $(if($name -eq 'missing'){0}else{1})) ('controller_disposed_'+$name)
     if($name -eq 'late_process'){Check ($script:processChecks -ge 2) 'scm_stopped_does_not_prove_process_exit'}
+    if($name -eq 'transient_unknown_path'){Check ($script:processChecks -ge 2) 'transient_unknown_path_retries_until_exit'}
+    if($name -eq 'persistent_unknown_path'){Check ($script:processChecks -eq 9) 'persistent_unknown_path_fails_closed_bounded'}
   }else{
     Check ($script:stops -eq 0 -and $script:taskStops -eq 1 -and $script:kills -eq 1 -and $script:taskWaits -eq 1) 'task_behavior_preserved'
   }

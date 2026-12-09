@@ -1029,6 +1029,7 @@ function Stop-AgentRuntime {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     $service = Get-Service -Name $WindowsServiceName -ErrorAction Stop
     $stopRequested = $false
+    $unknownPathAttempts = 0
     try {
       do {
         $service.Refresh()
@@ -1052,10 +1053,26 @@ function Stop-AgentRuntime {
           $service.Refresh()
           $state = [string]$service.Status
         }
-        if ($state -eq 'Stopped' -and
-            @(Get-AgentProcesses -ExecutablePath $ExecutablePath -RequireKnown).Count -eq 0 -and
-            $watch.ElapsedMilliseconds -lt $stopBudgetMs) {
-          return
+        if ($state -eq 'Stopped') {
+          try {
+            $remainingProcs = @(Get-AgentProcesses -ExecutablePath $ExecutablePath -RequireKnown)
+            $unknownPathAttempts = 0
+          } catch {
+            $msg = [string]$_.Exception.Message
+            if ($msg -eq 'cannot confirm Agent exit: FDSensor.exe process path is unavailable' -and
+                $unknownPathAttempts -lt 8 -and
+                $watch.ElapsedMilliseconds -lt $stopBudgetMs) {
+              $unknownPathAttempts++
+              $remainingProcs = $null
+            } else {
+              throw
+            }
+          }
+          if ($null -ne $remainingProcs -and
+              $remainingProcs.Count -eq 0 -and
+              $watch.ElapsedMilliseconds -lt $stopBudgetMs) {
+            return
+          }
         }
         $remainingMs = $stopBudgetMs - $watch.ElapsedMilliseconds
         if ($remainingMs -le 0) { break }
