@@ -100,6 +100,34 @@ int main(void) {
   assert(edr_local_baseline_runtime_evaluate(&obs, &v) == 0);
   assert(v.hard_prior_shortcircuit == 1u);
   edr_local_baseline_runtime_on_alert(obs.event_ns + 1000LL);
+
+  /* Warm up to 512 matured samples and verify pid:<ppid> & trailing-slash task object labels survive */
+  for (int i = 0; i < 520; ++i) {
+    memset(&obs, 0, sizeof(obs));
+    obs.event_ns = rt_now + 27LL * 3600LL * 1000000000LL + (int64_t)i * 1000000LL;
+    obs.parent_family_hash = 0x1111ULL;
+    obs.child_family_hash = 0x2222ULL + (uint64_t)(i % 3);
+    obs.cms_keys[EDR_CMS_CH_PROCESS_PATH] = obs.child_family_hash;
+    obs.cms_present[EDR_CMS_CH_PROCESS_PATH] = 1u;
+    obs.signer_trusted = 1u;
+    obs.static_heur_score = 0.03f;
+    assert(edr_local_baseline_runtime_evaluate(&obs, &v) == 0);
+  }
+  memset(&obs, 0, sizeof(obs));
+  obs.event_ns = rt_now + 28LL * 3600LL * 1000000000LL;
+  obs.parent_family_hash = 0xdeadbeef0001ULL;
+  obs.child_family_hash = 0xdeadbeef0002ULL;
+  obs.cms_keys[EDR_CMS_CH_PERSIST_OBJ] = 0xdeadbeef0003ULL;
+  obs.cms_present[EDR_CMS_CH_PERSIST_OBJ] = 1u;
+  obs.signer_trusted = 0u;
+  obs.static_heur_score = 0.55f;
+  assert(edr_local_baseline_runtime_evaluate_ctx(
+             &obs, 61u, "pid:4120", "\\Microsoft\\Windows\\AegisAptTask\\", &v) == 0);
+  char snap_anom[4096];
+  assert(edr_local_baseline_runtime_snapshot_json(snap_anom, sizeof(snap_anom)) == 0);
+  assert(strstr(snap_anom, "\"parent\":\"pid:4120\"") != NULL);
+  assert(strstr(snap_anom, "\"child\":\"AegisAptTask\"") != NULL);
+
   edr_local_baseline_runtime_shutdown();
 
   /* Confirm local_baseline.db materialized independently */

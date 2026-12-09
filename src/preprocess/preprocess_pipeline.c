@@ -1647,7 +1647,38 @@ static void edr_preprocess_feed_local_baseline(const EdrBehaviorRecord *br) {
   const char *child_id = br->image_path_canonical[0]
                              ? br->image_path_canonical
                              : (br->exe_path[0] ? br->exe_path : br->process_name);
+  char child_fallback[64];
+  child_fallback[0] = '\0';
+  if (!child_id || !child_id[0]) {
+    if (br->type == EDR_EVENT_SCHEDULED_TASK_CREATE && br->scheduled_task_path[0]) {
+      child_id = br->scheduled_task_path;
+    } else if (br->type == EDR_EVENT_NET_DNS_QUERY && br->dns_query[0]) {
+      child_id = br->dns_query;
+    } else if (br->type == EDR_EVENT_NET_CONNECT && br->net_dst[0]) {
+      child_id = br->net_dst;
+    } else if ((br->type == EDR_EVENT_REG_CREATE_KEY || br->type == EDR_EVENT_REG_SET_VALUE) && br->reg_key_path[0]) {
+      child_id = br->reg_key_path;
+    } else if ((br->type == EDR_EVENT_FILE_WRITE || br->type == EDR_EVENT_DLL_LOAD) && br->file_path[0]) {
+      child_id = br->file_path;
+    } else if (br->pid > 0u) {
+      snprintf(child_fallback, sizeof(child_fallback), "pid:%u", (unsigned)br->pid);
+      child_id = child_fallback;
+    }
+  }
   const char *parent_id = br->parent_path[0] ? br->parent_path : br->parent_name;
+  char parent_fallback[64];
+  parent_fallback[0] = '\0';
+  if (!parent_id || !parent_id[0]) {
+    if (br->ppid == 4u) {
+      parent_id = "system";
+    } else if (br->ppid > 0u) {
+      snprintf(parent_fallback, sizeof(parent_fallback), "pid:%u", (unsigned)br->ppid);
+      parent_id = parent_fallback;
+    } else if (br->type != EDR_EVENT_PROCESS_CREATE && br->pid > 0u) {
+      snprintf(parent_fallback, sizeof(parent_fallback), "pid:%u", (unsigned)br->pid);
+      parent_id = parent_fallback;
+    }
+  }
   obs.child_family_hash = baseline_fnv1a_lower(child_id);
   obs.parent_family_hash = baseline_fnv1a_lower(parent_id);
 

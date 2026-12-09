@@ -453,14 +453,24 @@ static void sanitize_process_basename(const char *src, char *dst, size_t cap) {
   if (!dst || cap == 0u) return;
   dst[0] = '\0';
   if (!src || !src[0]) return;
-  const char *last_fwd = strrchr(src, '/');
-  const char *last_bck = strrchr(src, '\\');
-  const char *base = last_fwd > last_bck ? last_fwd + 1 : (last_bck ? last_bck + 1 : src);
+  size_t len = strlen(src);
+  while (len > 0u && (src[len - 1u] == '/' || src[len - 1u] == '\\')) {
+    len--;
+  }
+  if (len == 0u) return;
+  const char *base = src;
+  for (size_t i = len; i > 0u; --i) {
+    if (src[i - 1u] == '/' || src[i - 1u] == '\\') {
+      base = src + i;
+      break;
+    }
+  }
+  size_t base_len = (size_t)((src + len) - base);
   size_t j = 0u;
-  for (size_t i = 0u; base[i] && j + 1u < cap; ++i) {
+  for (size_t i = 0u; i < base_len && j + 1u < cap; ++i) {
     unsigned char c = (unsigned char)base[i];
     if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-        (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+        (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == ':') {
       dst[j++] = (char)c;
     }
   }
