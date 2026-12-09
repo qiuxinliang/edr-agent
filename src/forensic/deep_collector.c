@@ -439,10 +439,10 @@ static int dc_download(const char *url, const char *dest) {
       argv[n++] = "--cacert";
       argv[n++] = ca;
     }
-    argv[n++] = "--";
-    argv[n++] = url;
     argv[n++] = "-o";
     argv[n++] = dest;
+    argv[n++] = "--";
+    argv[n++] = url;
     argv[n] = NULL;
     execvp("curl", (char *const *)argv);
     _exit(127);

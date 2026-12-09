@@ -705,6 +705,59 @@ static void test_local_collector_preserves_quoted_paths(void) {
               "both quoted paths arrive as complete child arguments");
   remove(rows); remove(script); rmdir(dir);
 }
+
+static void test_posix_curl_fallback_places_output_flag_before_end_of_options(void) {
+  char dir[512], fake[640], dest[640], args_path[640], expected[1600];
+  expect_true(make_temp_dir(dir, sizeof(dir)) == 0, "create curl order temp dir");
+  expect_true(join_test_path(fake, sizeof(fake), dir, "/curl") == 0, "fake curl path");
+  expect_true(join_test_path(dest, sizeof(dest), dir, "/manifest.json") == 0, "manifest output path");
+  expect_true(join_test_path(args_path, sizeof(args_path), dir, "/argv.txt") == 0, "argv capture path");
+  const char *fake_body =
+      "#!/bin/sh\n"
+      "printf '%s\\n' \"$@\" > \"$EDR_TEST_CURL_ARGS\"\n"
+      "out=''\n"
+      "url=''\n"
+      "end_opts=0\n"
+      "while [ \"$#\" -gt 0 ]; do\n"
+      "  if [ \"$end_opts\" -eq 0 ] && [ \"$1\" = \"--\" ]; then\n"
+      "    end_opts=1; shift; continue\n"
+      "  fi\n"
+      "  if [ \"$end_opts\" -eq 0 ]; then\n"
+      "    case \"$1\" in\n"
+      "      -o) shift; [ \"$#\" -gt 0 ] || exit 3; out=\"$1\";;\n"
+      "      --cacert) shift;;\n"
+      "    esac\n"
+      "  elif [ -z \"$url\" ]; then\n"
+      "    url=\"$1\"\n"
+      "  fi\n"
+      "  shift\n"
+      "done\n"
+      "[ -n \"$out\" ] && [ -n \"$url\" ] || exit 3\n"
+      "printf '%s' '{\"enabled\":false}' > \"$out\"\n";
+  expect_true(write_file_bytes(fake, fake_body) == 0 && chmod(fake, 0700) == 0,
+              "write fake curl script");
+  const char *url = "https://platform.invalid/api/v1/agent/forensic-collector/manifest?kind=adapter&os=linux&arch=arm64";
+  const char *existing_path = getenv("PATH");
+  char *saved_path = existing_path ? strdup(existing_path) : NULL;
+  setenv("PATH", dir, 1);
+  setenv("EDR_TEST_CURL_ARGS", args_path, 1);
+  setenv("EDR_FORENSIC_DOWNLOAD_NO_INPROC", "1", 1);
+  unsetenv("EDR_FORENSIC_DOWNLOAD_NO_CURL");
+  expect_true(dc_download(url, dest) == 0, "curl fallback places -o before --");
+  if (saved_path) { setenv("PATH", saved_path, 1); free(saved_path); } else unsetenv("PATH");
+  unsetenv("EDR_TEST_CURL_ARGS");
+  unsetenv("EDR_FORENSIC_DOWNLOAD_NO_INPROC");
+  char body[64];
+  expect_true(read_file_text(dest, body, sizeof(body)) == 0 &&
+              strcmp(body, "{\"enabled\":false}") == 0,
+              "fake curl writes manifest to -o path");
+  char captured[2048];
+  expect_true(read_file_text(args_path, captured, sizeof(captured)) == 0,
+              "captured fake curl argv");
+  snprintf(expected, sizeof(expected), "-fsS\n-o\n%s\n--\n%s\n", dest, url);
+  expect_true(strcmp(captured, expected) == 0, "curl receives -o <dest> before -- <url>");
+  remove(args_path); remove(dest); remove(fake); rmdir(dir);
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -731,6 +784,7 @@ int main(int argc, char **argv) {
   test_maybe_refresh_keeps_current_when_sha_matches();
 #ifndef _WIN32
   test_local_collector_preserves_quoted_paths();
+  test_posix_curl_fallback_places_output_flag_before_end_of_options();
   test_blocking_collector_cancels_process_group();
   test_async_collector_wall_timeout();
 #else
