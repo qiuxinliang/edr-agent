@@ -101,6 +101,8 @@ static char s_proxy_url_cfg[512];
 static char s_discovered_proxy_url[512];
 static int s_discovered_proxy_auth_scheme = 0;
 static char s_spki_curl_pins[256];
+static EdrTufRollbackGuard s_tuf_rollback_guard = { 1ULL, "", 0ULL, "", 0ULL, false, 0u };
+static uint64_t s_last_cert_renew_attempt_sec = 0ULL;
 void edr_ingest_http_record_retry_after(const char *header_val);
 void edr_ingest_http_control_probe_begin(void);
 void edr_ingest_http_control_probe_on_frame(void);
@@ -1535,9 +1537,9 @@ void edr_ingest_http_configure(const char *rest_base, const char *tenant_id, con
     fprintf(stderr, "[spki_pinning] tpm_cng_backend=%s dual_pin_configured=%d\n",
             tpm_backend[0] ? tpm_backend : "unknown", pin_ok);
 
-    EdrTufRollbackGuard tuf_guard;
-    edr_tuf_rollback_init(&tuf_guard, 1ULL, "");
-    (void)tuf_guard;
+    runtime_state_lock();
+    edr_tuf_rollback_init(&s_tuf_rollback_guard, 1ULL, "");
+    runtime_state_unlock();
   }
 }
 
@@ -7127,6 +7129,130 @@ void edr_ingest_http_backoff_on_success(void) {
 
 int edr_ingest_http_control_probe_should_long_poll(void) {
   return edr_ctrl_probe_tick(&s_control_stream_probe, (uint64_t)monotonic_ms_now()) == EDR_CTRL_MODE_LONG_POLL ? 1 : 0;
+}
+
+int edr_ingest_http_tuf_verify_and_stage(
+    uint64_t last_accepted_ts_version,
+    uint64_t ts_version, uint64_t ts_expires, const char *ts_snap_sha256,
+    uint64_t snap_version, uint64_t snap_expires, const char *snap_targets_sha256,
+    const uint8_t *snap_raw, size_t snap_raw_len,
+    uint64_t tgt_version, uint64_t tgt_expires, size_t expected_len, const char *expected_sha256,
+    const uint8_t *tgt_raw, size_t tgt_raw_len,
+    const uint8_t *artifact, size_t artifact_len) {
+  EdrTufTimestampMeta ts;
+  EdrTufSnapshotMeta snap;
+  EdrTufTargetMeta tgt;
+  memset(&ts, 0, sizeof(ts));
+  memset(&snap, 0, sizeof(snap));
+  memset(&tgt, 0, sizeof(tgt));
+  ts.version = ts_version;
+  ts.expires_unix_sec = ts_expires;
+  snprintf(ts.snapshot_sha256, sizeof(ts.snapshot_sha256), "%s", ts_snap_sha256 ? ts_snap_sha256 : "");
+  snap.version = snap_version;
+  snap.expires_unix_sec = snap_expires;
+  snprintf(snap.targets_sha256, sizeof(snap.targets_sha256), "%s", snap_targets_sha256 ? snap_targets_sha256 : "");
+  tgt.version = tgt_version;
+  tgt.expires_unix_sec = tgt_expires;
+  tgt.expected_length = expected_len;
+  snprintf(tgt.expected_sha256, sizeof(tgt.expected_sha256), "%s", expected_sha256 ? expected_sha256 : "");
+
+  uint64_t now_sec = (uint64_t)time(NULL);
+  EdrTufStatus st = edr_tuf_verify_bundle(
+      now_sec, last_accepted_ts_version, &ts, &snap, snap_raw, snap_raw_len,
+      &tgt, tgt_raw, tgt_raw_len, artifact, artifact_len);
+  if (st != EDR_TUF_OK) {
+    fprintf(stderr, "[tuf_verify] rejected bundle status=%d version=%llu\n",
+            (int)st, (unsigned long long)ts_version);
+    return (int)st;
+  }
+  runtime_state_lock();
+  edr_tuf_rollback_stage_new(&s_tuf_rollback_guard, ts_version, tgt.expected_sha256, now_sec);
+  runtime_state_unlock();
+  fprintf(stderr, "[tuf_verify] staged version=%llu probation=60s sha256=%s\n",
+          (unsigned long long)ts_version, tgt.expected_sha256);
+  return 0;
+}
+
+int edr_ingest_http_tuf_health_tick(int healthy) {
+  uint64_t now_sec = (uint64_t)time(NULL);
+  bool rolled_back = false;
+  uint64_t active_ver = 0ULL;
+  runtime_state_lock();
+  rolled_back = edr_tuf_rollback_on_health_tick(&s_tuf_rollback_guard, now_sec, healthy != 0);
+  active_ver = s_tuf_rollback_guard.active_version;
+  runtime_state_unlock();
+  if (rolled_back) {
+    fprintf(stderr, "[tuf_rollback] unhealthy during 60s probation; reverted to version=%llu\n",
+            (unsigned long long)active_ver);
+    return 1;
+  }
+  return 0;
+}
+
+int edr_ingest_http_cert_renewal_tick(uint64_t issued_unix_sec, uint64_t expires_unix_sec) {
+  if (issued_unix_sec == 0ULL || expires_unix_sec <= issued_unix_sec) {
+    return 0;
+  }
+  uint64_t now_sec = (uint64_t)time(NULL);
+  uint64_t seed = 0x517cc1b727220a95ULL;
+  char ep_copy[128] = {0};
+  runtime_state_lock();
+  snprintf(ep_copy, sizeof(ep_copy), "%s", s_endpoint);
+  if (s_last_cert_renew_attempt_sec != 0ULL &&
+      now_sec > s_last_cert_renew_attempt_sec &&
+      (now_sec - s_last_cert_renew_attempt_sec) < 3600ULL) {
+    runtime_state_unlock();
+    return 0;
+  }
+  runtime_state_unlock();
+  for (size_t i = 0u; ep_copy[i]; ++i) {
+    seed = (seed * 131ULL) + (unsigned char)ep_copy[i];
+  }
+  if (!edr_cert_renewal_is_due(issued_unix_sec, expires_unix_sec, now_sec, seed)) {
+    return 0;
+  }
+  runtime_state_lock();
+  s_last_cert_renew_attempt_sec = now_sec;
+  runtime_state_unlock();
+
+  char body[512];
+  char resp[1024] = {0};
+  snprintf(body, sizeof(body),
+           "{\"endpoint_id\":\"%s\",\"issued_unix_sec\":%llu,\"expires_unix_sec\":%llu}",
+           ep_copy, (unsigned long long)issued_unix_sec, (unsigned long long)expires_unix_sec);
+  int rc = request_to_suffix("POST", "enroll/renew", "application/json",
+                             body, strlen(body), resp, sizeof(resp));
+  fprintf(stderr, "[cert_renewal] endpoint=%s rc=%d\n", ep_copy, rc);
+  return rc == 0 ? 1 : -1;
+}
+
+int edr_ingest_http_presigned_upload_init_hint(const char *object_name, uint64_t total_bytes,
+                                                const char *sha256_hex,
+                                                char *out_upload_id, size_t out_cap) {
+  if (out_upload_id && out_cap > 0u) {
+    out_upload_id[0] = '\0';
+  }
+  if (env_bool_default("EDR_PRESIGNED_UPLOAD_ENABLED", 0) == 0 ||
+      total_bytes < (4ULL * 1024ULL * 1024ULL) ||
+      !object_name || !object_name[0] || !sha256_hex || !sha256_hex[0]) {
+    return 1; /* Fall back to standard upload path */
+  }
+  if (!edr_ingest_http_configured()) {
+    return -1;
+  }
+  char body[512];
+  char resp[2048] = {0};
+  snprintf(body, sizeof(body),
+           "{\"object_name\":\"%s\",\"total_bytes\":%llu,\"sha256\":\"%s\"}",
+           object_name, (unsigned long long)total_bytes, sha256_hex);
+  if (request_to_suffix("POST", "aegisflow/uploads/presign/init", "application/json",
+                        body, strlen(body), resp, sizeof(resp)) != 0) {
+    return -1; /* Caller falls back safely to ingest/upload-file */
+  }
+  if (out_upload_id && out_cap > 0u) {
+    (void)json_get_string(resp, "upload_id", out_upload_id, out_cap);
+  }
+  return 0;
 }
 
 static int control_stream_reconnect_sleep_ms(int base_ms) {

@@ -2295,6 +2295,7 @@ EdrError edr_agent_run(EdrAgent *agent, const EdrShutdownObserver *shutdown_obse
         EDR_AGENT_TIMED_POLL(EDR_AGENT_POLL_COMMAND_DELIVERY, edr_command_poll_reliable_delivery());
         edr_behavior_alert_emit_periodic_summary();
         (void)edr_local_baseline_runtime_tick((int64_t)time(NULL) * 1000000000LL);
+        (void)edr_ingest_http_tuf_health_tick(1);
         edr_agent_loop_probe_end(edr_loop_started_ns);
       }
       /* §B2 干净退出：写 stop stamp，阻止伴生 watchdog 复活本进程。 */

@@ -233,8 +233,10 @@ function Enable-Isolation {
     [pscustomobject]@{ name="$Prefix DHCPv6 In"; direction='Inbound'; addresses=@('Any'); local_ports=@(546); remote_ports=@(547); protocol='UDP'; service='Dhcp' }
   )
   if ($dns.Count -gt 0) {
-    $specs += [pscustomobject]@{ name="$Prefix DNS UDP"; direction='Outbound'; addresses=$dns; local_ports=@('Any'); remote_ports=@(53); protocol='UDP'; service='Any' }
-    $specs += [pscustomobject]@{ name="$Prefix DNS TCP"; direction='Outbound'; addresses=$dns; local_ports=@('Any'); remote_ports=@(53); protocol='TCP'; service='Any' }
+    $dnsService = if ($env:EDR_ISOLATE_DNS_SERVICE) { $env:EDR_ISOLATE_DNS_SERVICE.Trim() } else { 'Any' }
+    if ($dnsService -notmatch '^(Any|Dnscache)$') { throw "invalid_dns_service_scope: $dnsService" }
+    $specs += [pscustomobject]@{ name="$Prefix DNS UDP"; direction='Outbound'; addresses=$dns; local_ports=@('Any'); remote_ports=@(53); protocol='UDP'; service=$dnsService }
+    $specs += [pscustomobject]@{ name="$Prefix DNS TCP"; direction='Outbound'; addresses=$dns; local_ports=@('Any'); remote_ports=@(53); protocol='TCP'; service=$dnsService }
   }
   $state = [pscustomobject]@{ schema='edr.isolation.v3'; phase='prepared'; profiles=$profiles; disabled_rules=@($rules.Name); management=$management; allow_rules=@($specs.name); allow_specs=$specs }
   Save-State $state

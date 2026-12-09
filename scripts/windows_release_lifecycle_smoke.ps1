@@ -247,7 +247,8 @@ function Invoke-VersionTransition {
     -DeadlineUnixMs $deadline `
     -HealthObserveMs 1000 `
     -DrainDelaySeconds 0 `
-    -StartupTimeoutSeconds 45
+    -StartupTimeoutSeconds 45 `
+    -StopTimeoutSeconds $(if ($Operation -eq 'upgrade') { 90 } else { 30 })
   if ($LASTEXITCODE -ne 0) {
     throw "$Operation script failed with exit code $LASTEXITCODE"
   }

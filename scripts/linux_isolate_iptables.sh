@@ -109,11 +109,24 @@ case "$ACTION" in
      for kind in 2 135 136;do plan_rule "$tool" "$chain" -p ipv6-icmp -m icmp6 --icmpv6-type "$kind" -j ACCEPT;done
     fi
     if [[ $chain = "$OUT" ]];then
-     for proto in udp tcp;do plan_rule "$tool" "$chain" -p "$proto" -m "$proto" --dport 53 -j ACCEPT;done
+     if [[ -n ${EDR_ISOLATE_DNS_RATE_LIMIT:-} ]];then
+      [[ $EDR_ISOLATE_DNS_RATE_LIMIT =~ ^[0-9]+/(s|sec|second|m|min|minute)$ ]] || fail 'invalid DNS rate limit'
+      for proto in udp tcp;do plan_rule "$tool" "$chain" -p "$proto" -m "$proto" --dport 53 -m limit --limit "$EDR_ISOLATE_DNS_RATE_LIMIT" --limit-burst 20 -j ACCEPT;done
+     else
+      for proto in udp tcp;do plan_rule "$tool" "$chain" -p "$proto" -m "$proto" --dport 53 -j ACCEPT;done
+     fi
+     local -a mgmt_match=()
+     if [[ ${EDR_ISOLATE_AGENT_UID:-} =~ ^[0-9]+$ ]];then
+      mgmt_match+=(-m owner --uid-owner "$EDR_ISOLATE_AGENT_UID")
+     fi
+     if [[ -n ${EDR_ISOLATE_AGENT_CGROUP_PATH:-} ]];then
+      [[ $EDR_ISOLATE_AGENT_CGROUP_PATH =~ ^/[a-zA-Z0-9_./-]+$ ]] || fail 'invalid cgroup path'
+      mgmt_match+=(-m cgroup --path "$EDR_ISOLATE_AGENT_CGROUP_PATH")
+     fi
      for addr in "${addrs[@]}";do
       if [[ $tool = ip6tables && $addr != *:* || $tool = iptables && $addr = *:* ]];then continue;fi
       [[ $addr = */* ]] || { if [[ $addr = *:* ]];then addr=$addr/128;else addr=$addr/32;fi; }
-      for port in "${ports[@]}";do plan_rule "$tool" "$chain" -d "$addr" -p tcp -m tcp --dport "$port" -j ACCEPT;done
+      for port in "${ports[@]}";do plan_rule "$tool" "$chain" -d "$addr" -p tcp -m tcp --dport "$port" "${mgmt_match[@]}" -j ACCEPT;done
      done
     fi
     plan_rule "$tool" "$chain" -j DROP

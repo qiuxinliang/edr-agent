@@ -279,6 +279,12 @@ generate_rules() {
  if [[ ${EDR_ISOLATE_AGENT_UID:-} =~ ^[0-9]+$ ]]; then
   mgmt_scope="meta skuid ${EDR_ISOLATE_AGENT_UID} "
  fi
+ if [[ -n ${EDR_ISOLATE_AGENT_CGROUP_V2:-} ]]; then
+  [[ ${EDR_ISOLATE_AGENT_CGROUP_V2} =~ ^([0-9]+):(/[a-zA-Z0-9_.-]+)+$ ]] || fail 'invalid cgroupv2 match'
+  local cg_level="${BASH_REMATCH[1]}"
+  local cg_path="${EDR_ISOLATE_AGENT_CGROUP_V2#*:}"
+  mgmt_scope="${mgmt_scope}socket cgroupv2 level ${cg_level} \"${cg_path}\" "
+ fi
  echo "chain output { $output_header icmpv6 type { packet-too-big, nd-neighbor-solicit, nd-neighbor-advert } accept; oif lo accept; ct state established,related accept; $dns_rule"
  local addr family
  local -a addrs

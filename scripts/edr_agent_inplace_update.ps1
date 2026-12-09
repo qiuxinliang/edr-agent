@@ -59,7 +59,9 @@ param(
   [ValidateRange(0, 60)]
   [int]$DrainDelaySeconds = 5,
   [ValidateRange(10, 300)]
-  [int]$StartupTimeoutSeconds = 60
+  [int]$StartupTimeoutSeconds = 60,
+  [ValidateRange(30, 180)]
+  [int]$StopTimeoutSeconds = 30
 )
 
 Set-StrictMode -Version Latest
@@ -1015,7 +1017,8 @@ function Resolve-DeploymentMode {
 }
 
 function Stop-AgentRuntime {
-  param([string]$Mode, [string]$TaskName, [string]$TaskPath, [string]$WindowsServiceName, [string]$ExecutablePath)
+  param([string]$Mode, [string]$TaskName, [string]$TaskPath, [string]$WindowsServiceName, [string]$ExecutablePath, [int]$StopTimeoutSeconds = 30)
+  $stopBudgetMs = [int]([Math]::Max(30, $StopTimeoutSeconds) * 1000)
   if ($Mode -eq 'service') {
     # A health failure may be observed while another owner is already stopping
     # this service. Do not send a second STOP during StopPending. Stop-Service
@@ -1028,7 +1031,7 @@ function Stop-AgentRuntime {
       do {
         $service.Refresh()
         $state = [string]$service.Status
-        if ($watch.ElapsedMilliseconds -ge 30000) { break }
+        if ($watch.ElapsedMilliseconds -ge $stopBudgetMs) { break }
         if ($state -eq 'StopPending' -or $state -eq 'Stopped') {
           $stopRequested = $true
         } elseif (-not $stopRequested -and $state -in @('Running', 'Paused')) {
@@ -1049,13 +1052,13 @@ function Stop-AgentRuntime {
         }
         if ($state -eq 'Stopped' -and
             @(Get-AgentProcesses -ExecutablePath $ExecutablePath -RequireKnown).Count -eq 0 -and
-            $watch.ElapsedMilliseconds -lt 30000) {
+            $watch.ElapsedMilliseconds -lt $stopBudgetMs) {
           return
         }
-        $remainingMs = 30000 - $watch.ElapsedMilliseconds
+        $remainingMs = $stopBudgetMs - $watch.ElapsedMilliseconds
         if ($remainingMs -le 0) { break }
         Start-Sleep -Milliseconds ([int][Math]::Min(250, $remainingMs))
-      } while ($watch.ElapsedMilliseconds -lt 30000)
+      } while ($watch.ElapsedMilliseconds -lt $stopBudgetMs)
       throw "timed out waiting for Agent service and process to stop: service=$WindowsServiceName state=$state; runtime files were not restored"
     } finally {
       $service.Dispose()
@@ -1962,7 +1965,8 @@ try {
   Set-UpdateStage -Stage "prepare_runtime"
   $journalRecoveryUnverified = $false
   Stop-AgentRuntime -Mode $resolvedDeploymentMode -TaskName $ScheduledTaskName `
-    -TaskPath $ScheduledTaskPath -WindowsServiceName $ServiceName -ExecutablePath $currentPath
+    -TaskPath $ScheduledTaskPath -WindowsServiceName $ServiceName -ExecutablePath $currentPath `
+    -StopTimeoutSeconds $StopTimeoutSeconds
   $report["runtime_preparation"] = "$resolvedDeploymentMode-stopped"
 
   Set-UpdateStage -Stage "replace_runtime"

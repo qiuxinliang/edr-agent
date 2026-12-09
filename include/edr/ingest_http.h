@@ -323,4 +323,23 @@ void edr_ingest_http_cancel_inflight(void);
 void edr_ingest_http_stop_command_poll(void);
 int edr_ingest_http_stop_command_poll_timeout(uint32_t timeout_ms);
 
+/** TUF 四级元数据校验 + 60 秒安全回滚守卫；healthy=0 触发即时回滚至上一已知稳定版本。 */
+int edr_ingest_http_tuf_verify_and_stage(
+    uint64_t last_accepted_ts_version,
+    uint64_t ts_version, uint64_t ts_expires, const char *ts_snap_sha256,
+    uint64_t snap_version, uint64_t snap_expires, const char *snap_targets_sha256,
+    const uint8_t *snap_raw, size_t snap_raw_len,
+    uint64_t tgt_version, uint64_t tgt_expires, size_t expected_len, const char *expected_sha256,
+    const uint8_t *tgt_raw, size_t tgt_raw_len,
+    const uint8_t *artifact, size_t artifact_len);
+int edr_ingest_http_tuf_health_tick(int healthy);
+
+/** 30 天短期 mTLS 证书在第 20 天（±24h 确定性抖动）检查与自动 CSR 续期入口。 */
+int edr_ingest_http_cert_renewal_tick(uint64_t issued_unix_sec, uint64_t expires_unix_sec);
+
+/** S3/MinIO 预签名分片上传（>= 4 MiB 且显式开启 EDR_PRESIGNED_UPLOAD_ENABLED=1 时启用）。 */
+int edr_ingest_http_presigned_upload_init_hint(const char *object_name, uint64_t total_bytes,
+                                                const char *sha256_hex,
+                                                char *out_upload_id, size_t out_cap);
+
 #endif

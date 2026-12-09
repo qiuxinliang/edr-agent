@@ -35,7 +35,10 @@ int main(void) {
   uint64_t issued = 1765000000ULL;
   uint64_t expires = issued + 30ULL * 86400ULL;
   uint64_t trigger = edr_cert_renewal_trigger_unix_sec(issued, expires, 42ULL);
+  uint64_t trigger2 = edr_cert_renewal_trigger_unix_sec(issued, expires, 99991ULL);
   assert(trigger >= issued + 19ULL * 86400ULL && trigger <= issued + 21ULL * 86400ULL);
+  assert(trigger2 >= issued + 19ULL * 86400ULL && trigger2 <= issued + 21ULL * 86400ULL);
+  assert(trigger != trigger2);
   assert(!edr_cert_renewal_is_due(issued, expires, issued + 18ULL * 86400ULL, 42ULL));
   assert(edr_cert_renewal_is_due(issued, expires, issued + 22ULL * 86400ULL, 42ULL));
 
