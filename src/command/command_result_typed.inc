@@ -227,6 +227,25 @@ static int result_typed(const char *type,const char *command_id,const cJSON *bod
       if(*out&&!cJSON_AddStringToObject(*out,"reason",reason)){cJSON_Delete(*out);*out=NULL;}return *out?1:-1;
     }return -1;
   }
+  if(!strcmp(type,"pull_local_baseline")) {
+    if(strcmp(schema,"edr.local_baseline.snapshot.v1"))return -1;
+    if(!typed_enum(body,"status","ok|uninitialized",0))return -1;
+    if(!typed_enum(body,"state","WARMING_UP|ADAPTIVE_ACTIVE|BENIGN_DRIFT_ADAPTING|FROZEN_SUSPICIOUS_DRIFT",0))return -1;
+    cJSON *obj=typed_fields(body,
+        "schema|status|state|cohort",
+        "engine_bytes|evaluated_count|benign_evaluated_count|alert_evaluated_count|staging_admitted_count|matured_count|rollback_count|checkpoint_saves",
+        "sidecar_open|last_drift_triggered");
+    if(!obj)return -1;
+    if(!typed_real(obj,body,"last_total_score",10.0) ||
+        !typed_real(obj,body,"last_hst_score",10.0) ||
+        !typed_real(obj,body,"last_markov_score",10.0) ||
+        !typed_real(obj,body,"last_cms_score",10.0) ||
+        !typed_real(obj,body,"last_event_ns",9e18) ||
+        !typed_real(obj,body,"last_checkpoint_ns",9e18)) {
+      cJSON_Delete(obj);return -1;
+    }
+    *out=obj;return 1;
+  }
   if(!strcmp(type,"pmfe_scan")){if(strcmp(schema,"pmfe_result_v1") || (status==1&&!strcmp(result_text(body,"status"),"failed")))return -1;*out=typed_pmfe(command_id,body,request);return *out?1:-1;}
   if(!strcmp(type,"yara_scan")){if(strcmp(schema,"edr.yara_scan.result.v1") || (status==1&&!result_member(result_text(body,"status"),"success|partial_success")))return -1;*out=typed_yara(body,request,exit_code);return *out?1:-1;}
   if(result_member(type,"collect_forensic|forensic|deep_forensic|forensic_deep|targeted_forensic|forensic_targeted|memory_dump|memdump")) {
