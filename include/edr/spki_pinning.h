@@ -52,6 +52,11 @@ bool edr_cert_renewal_is_due(uint64_t issued_unix_sec,
                              uint64_t now_unix_sec,
                              uint64_t endpoint_seed);
 
+/* Formats primary + backup (+ optional emergency) SHA-256 hex pins into libcurl
+ * CURLOPT_PINNEDPUBLICKEY format: "sha256//<b64>;sha256//<b64>[;sha256//<b64>]".
+ * Returns 0 on success, -1 on invalid pinset or insufficient buffer. */
+int edr_spki_format_curl_pins(const EdrSpkiPinSet *set, char *out, size_t out_cap);
+
 /* Probes native hardware/OS key storage backend (Windows TPM/CNG ncrypt vs Linux keyring). */
 int edr_tpm_cng_probe_backend(char *out_name, size_t out_cap);
 

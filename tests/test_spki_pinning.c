@@ -43,6 +43,11 @@ int main(void) {
   assert(edr_tpm_cng_probe_backend(backend, sizeof(backend)) == 0);
   assert(backend[0] != '\0');
 
-  printf("PASS: test_spki_pinning (backend=%s)\n", backend);
+  char curl_pins[256];
+  assert(edr_spki_format_curl_pins(&set, curl_pins, sizeof(curl_pins)) == 0);
+  assert(strncmp(curl_pins, "sha256//", 8) == 0);
+  assert(strstr(curl_pins, ";sha256//") != NULL);
+
+  printf("PASS: test_spki_pinning (backend=%s, curl_pins_len=%zu)\n", backend, strlen(curl_pins));
   return 0;
 }

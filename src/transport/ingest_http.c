@@ -98,6 +98,13 @@ static char s_mtls_status[96];
 static char s_relay_url[512];
 static char s_proxy_mode[32];
 static char s_proxy_url_cfg[512];
+static char s_discovered_proxy_url[512];
+static int s_discovered_proxy_auth_scheme = 0;
+static char s_spki_curl_pins[256];
+void edr_ingest_http_record_retry_after(const char *header_val);
+void edr_ingest_http_control_probe_begin(void);
+void edr_ingest_http_control_probe_on_frame(void);
+void edr_ingest_http_backoff_on_success(void);
 static char s_proxy_url_active[512];
 static char s_proxy_status[96];
 static char s_connection_mode[32];
@@ -1495,6 +1502,15 @@ void edr_ingest_http_configure(const char *rest_base, const char *tenant_id, con
     pol.allow_wpad = env_bool_default("EDR_PROXY_ALLOW_WPAD", 0) != 0;
     pol.prefer_kerberos_spnego = true;
     if (edr_proxy_discover(rest_copy, &pol, &pres) == 0) {
+      runtime_state_lock();
+      if (!pres.use_direct && pres.proxy_url[0]) {
+        snprintf(s_discovered_proxy_url, sizeof(s_discovered_proxy_url), "%s", pres.proxy_url);
+        s_discovered_proxy_auth_scheme = (int)pres.auth_scheme;
+      } else {
+        s_discovered_proxy_url[0] = '\0';
+        s_discovered_proxy_auth_scheme = 0;
+      }
+      runtime_state_unlock();
       fprintf(stderr, "[proxy_discovery] tier=%s direct=%d auth=%d\n",
               edr_proxy_tier_name(pres.tier), pres.use_direct ? 1 : 0, (int)pres.auth_scheme);
     }
@@ -1503,8 +1519,19 @@ void edr_ingest_http_configure(const char *rest_base, const char *tenant_id, con
     (void)edr_tpm_cng_probe_backend(tpm_backend, sizeof(tpm_backend));
     const char *p1 = getenv("EDR_SPKI_PRIMARY_SHA256");
     const char *p2 = getenv("EDR_SPKI_BACKUP_SHA256");
+    const char *p3 = getenv("EDR_SPKI_EMERGENCY_SHA256");
     EdrSpkiPinSet pset;
     int pin_ok = (p1 && p2 && edr_spki_pinset_init(&pset, p1, p2, 1ULL) == 0) ? 1 : 0;
+    if (pin_ok && p3 && p3[0]) {
+      (void)edr_spki_pinset_set_emergency(&pset, p3);
+    }
+    runtime_state_lock();
+    if (pin_ok && edr_spki_format_curl_pins(&pset, s_spki_curl_pins, sizeof(s_spki_curl_pins)) == 0) {
+      /* Dual-pin string active for CURLOPT_PINNEDPUBLICKEY */
+    } else {
+      s_spki_curl_pins[0] = '\0';
+    }
+    runtime_state_unlock();
     fprintf(stderr, "[spki_pinning] tpm_cng_backend=%s dual_pin_configured=%d\n",
             tpm_backend[0] ? tpm_backend : "unknown", pin_ok);
 
@@ -4058,7 +4085,21 @@ static int curl_header_contains(const char *buf, size_t len, const char *needle,
 static size_t curl_stream_header_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
   size_t n = size * nmemb;
   EdrCurlStreamCtx *ctx = (EdrCurlStreamCtx *)userdata;
-  if (!ctx || !ptr || n == 0u || !ctx->require_h2 || ctx->protocol_checked) {
+  if (!ptr || n == 0u) {
+    return n;
+  }
+  if (n > 12u && curl_header_contains(ptr, n, "Retry-After:", 12u)) {
+    char ra_buf[64];
+    const char *colon = (const char *)memchr(ptr, ':', n);
+    if (colon) {
+      size_t rem = n - (size_t)(colon + 1 - ptr);
+      size_t copy_len = rem < sizeof(ra_buf) - 1u ? rem : sizeof(ra_buf) - 1u;
+      memcpy(ra_buf, colon + 1, copy_len);
+      ra_buf[copy_len] = '\0';
+      edr_ingest_http_record_retry_after(ra_buf);
+    }
+  }
+  if (!ctx || !ctx->require_h2 || ctx->protocol_checked) {
     return n;
   }
   if (n >= 5u && memcmp(ptr, "HTTP/", 5u) == 0) {
@@ -4203,6 +4244,11 @@ static void curl_apply_common_options_ex(CURL *curl, const char *url, struct cur
   if (s_ca_file[0]) {
     curl_easy_setopt(curl, CURLOPT_CAINFO, s_ca_file);
   }
+#if defined(CURLOPT_PINNEDPUBLICKEY)
+  if (s_spki_curl_pins[0]) {
+    curl_easy_setopt(curl, CURLOPT_PINNEDPUBLICKEY, s_spki_curl_pins);
+  }
+#endif
   if (curl_ssl_backend_is_schannel()) {
 #ifdef EDR_CURL_HAS_SSL_OPTIONS
     long ssl_opts = curl_schannel_ssl_options();
@@ -4243,6 +4289,15 @@ static void curl_apply_common_options_ex(CURL *curl, const char *url, struct cur
     curl_easy_setopt(curl, CURLOPT_NOPROXY, "*");
   } else if (s_proxy_url_cfg[0]) {
     curl_easy_setopt(curl, CURLOPT_PROXY, s_proxy_url_cfg);
+  } else if (s_discovered_proxy_url[0]) {
+    curl_easy_setopt(curl, CURLOPT_PROXY, s_discovered_proxy_url);
+#if defined(CURLOPT_PROXYAUTH)
+    if (s_discovered_proxy_auth_scheme == EDR_PROXY_AUTH_NEGOTIATE) {
+      curl_easy_setopt(curl, CURLOPT_PROXYAUTH, CURLAUTH_NEGOTIATE | CURLAUTH_NTLM);
+    } else if (s_discovered_proxy_auth_scheme == EDR_PROXY_AUTH_NTLM) {
+      curl_easy_setopt(curl, CURLOPT_PROXYAUTH, CURLAUTH_NTLM);
+    }
+#endif
   }
 }
 
@@ -4542,6 +4597,7 @@ static int curl_h2_stream_loop(const char *url) {
   curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, (long)env_ul_clamped("EDR_HTTP2_STREAM_LOW_SPEED_S", 120ul, 30ul, 3600ul));
   /* Dispatch runs in the stream callback and synchronously posts command ACKs.
    * Keep the stream on its control thread so the shared worker can send them. */
+  edr_ingest_http_control_probe_begin();
   cc = curl_easy_perform(curl);
   h2 = curl_note_http_version(curl);
   (void)curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
@@ -5511,6 +5567,8 @@ static void stream_process_line(const char *line) {
   if (!strchr(line, '{')) {
     return;
   }
+  edr_ingest_http_control_probe_on_frame();
+  edr_ingest_http_backoff_on_success();
   if (strstr(line, "\"type\":\"command_envelope\"") || strstr(line, "\"command_id\"")) {
     edr_transport_v2_on_control("command_envelope");
     if (poll_dispatch_one(line) == 0) {
@@ -7063,6 +7121,10 @@ void edr_ingest_http_control_probe_on_frame(void) {
   edr_ctrl_probe_on_first_frame(&s_control_stream_probe);
 }
 
+void edr_ingest_http_backoff_on_success(void) {
+  edr_backoff_on_success(&s_control_backoff_state);
+}
+
 int edr_ingest_http_control_probe_should_long_poll(void) {
   return edr_ctrl_probe_tick(&s_control_stream_probe, (uint64_t)monotonic_ms_now()) == EDR_CTRL_MODE_LONG_POLL ? 1 : 0;
 }
@@ -7073,7 +7135,8 @@ static int control_stream_reconnect_sleep_ms(int base_ms) {
   uint64_t h;
   const unsigned char *p;
   uint32_t retry_after = s_last_retry_after_sec;
-  if (retry_after > 0u || s_control_backoff_state.isolation_fast_window_active) {
+  if (retry_after > 0u || s_control_backoff_state.isolation_fast_window_active ||
+      env_bool_default("EDR_HTTP_FULL_JITTER", 1) != 0) {
     s_last_retry_after_sec = 0u;
     uint64_t jitter_ms = edr_backoff_next_delay_ms(
         &s_control_backoff_state, retry_after, (uint64_t)monotonic_ms_now());

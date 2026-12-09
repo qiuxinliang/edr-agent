@@ -122,6 +122,58 @@ bool edr_cert_renewal_is_due(uint64_t issued_unix_sec,
   return now_unix_sec >= edr_cert_renewal_trigger_unix_sec(issued_unix_sec, expires_unix_sec, endpoint_seed);
 }
 
+static int hex_nibble(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+  if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+  return -1;
+}
+
+static int sha256_hex_to_base64(const char *hex64, char out_b64[45]) {
+  static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  unsigned char raw[32];
+  if (!hex64 || strlen(hex64) != 64u) return -1;
+  for (size_t i = 0u; i < 32u; ++i) {
+    int hi = hex_nibble(hex64[i * 2u]);
+    int lo = hex_nibble(hex64[i * 2u + 1u]);
+    if (hi < 0 || lo < 0) return -1;
+    raw[i] = (unsigned char)((hi << 4) | lo);
+  }
+  size_t oi = 0u;
+  for (size_t i = 0u; i < 32u; i += 3u) {
+    unsigned int v = ((unsigned int)raw[i]) << 16;
+    if (i + 1u < 32u) v |= ((unsigned int)raw[i + 1u]) << 8;
+    if (i + 2u < 32u) v |= (unsigned int)raw[i + 2u];
+    out_b64[oi++] = b64[(v >> 18) & 0x3Fu];
+    out_b64[oi++] = b64[(v >> 12) & 0x3Fu];
+    out_b64[oi++] = (i + 1u < 32u) ? b64[(v >> 6) & 0x3Fu] : '=';
+    out_b64[oi++] = (i + 2u < 32u) ? b64[v & 0x3Fu] : '=';
+  }
+  out_b64[oi] = '\0';
+  return 0;
+}
+
+int edr_spki_format_curl_pins(const EdrSpkiPinSet *set, char *out, size_t out_cap) {
+  char p1[45], p2[45], p3[45];
+  int n;
+  if (!set || !out || out_cap == 0u) return -1;
+  if (sha256_hex_to_base64(set->primary_sha256, p1) != 0 ||
+      sha256_hex_to_base64(set->backup_sha256, p2) != 0) {
+    out[0] = '\0';
+    return -1;
+  }
+  if (set->emergency_sha256[0] && sha256_hex_to_base64(set->emergency_sha256, p3) == 0) {
+    n = snprintf(out, out_cap, "sha256//%s;sha256//%s;sha256//%s", p1, p2, p3);
+  } else {
+    n = snprintf(out, out_cap, "sha256//%s;sha256//%s", p1, p2);
+  }
+  if (n <= 0 || (size_t)n >= out_cap) {
+    out[0] = '\0';
+    return -1;
+  }
+  return 0;
+}
+
 int edr_tpm_cng_probe_backend(char *out_name, size_t out_cap) {
   if (!out_name || out_cap == 0u) return -1;
 #ifdef _WIN32
