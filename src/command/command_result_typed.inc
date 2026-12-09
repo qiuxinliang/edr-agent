@@ -193,7 +193,7 @@ static int result_typed(const char *type,const char *command_id,const cJSON *bod
        !result_integer(body,"mtime",-9007199254740991.0,9007199254740991.0,NULL))return -1;
     *out=typed_fields(body,"path|sha256","size|mtime","");return *out?1:-1;
   }
-  if(!result_member(type,"kill_process|isolate_host|restore_host|isolate_status|pmfe_scan|yara_scan|collect_forensic|forensic|deep_forensic|forensic_deep|targeted_forensic|forensic_targeted|memory_dump|memdump"))return 0;
+  if(!result_member(type,"kill_process|isolate_host|restore_host|isolate_status|pull_local_baseline|pmfe_scan|yara_scan|collect_forensic|forensic|deep_forensic|forensic_deep|targeted_forensic|forensic_targeted|memory_dump|memdump"))return 0;
   if(!cJSON_IsObject(body))return status==1?-1:0;
   const char *schema=result_text(body,"schema");
   /* OS/queue errors may carry an untyped diagnostic object. Only their finite
