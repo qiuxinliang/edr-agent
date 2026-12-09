@@ -9,6 +9,8 @@
 #include <string.h>
 
 #ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <iphlpapi.h>
 #include <psapi.h>
@@ -60,19 +62,23 @@ typedef struct _SYSTEM_PROCESS_INFORMATION {
   LARGE_INTEGER OtherTransferCount;
 } SYSTEM_PROCESS_INFORMATION;
 
-static NTSTATUS (WINAPI *s_pNtQuerySystemInformation)(
+typedef NTSTATUS (WINAPI *PmfeNtQuerySystemInformationFn)(
   ULONG SystemInformationClass,
   PVOID SystemInformation,
   ULONG SystemInformationLength,
   PULONG ReturnLength
-) = NULL;
+);
+
+static PmfeNtQuerySystemInformationFn s_pNtQuerySystemInformation = NULL;
 
 static int init_nt_query(void) {
   if (s_pNtQuerySystemInformation) return 1;
   HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
   if (!ntdll) return 0;
-  s_pNtQuerySystemInformation = (void *)GetProcAddress(ntdll, "NtQuerySystemInformation");
-  return s_pNtQuerySystemInformation != NULL;
+  FARPROC fn = GetProcAddress(ntdll, "NtQuerySystemInformation");
+  if (!fn) return 0;
+  s_pNtQuerySystemInformation = (PmfeNtQuerySystemInformationFn)fn;
+  return 1;
 }
 #else
 #include <dirent.h>
@@ -405,7 +411,7 @@ void pmfe_idle_scanner_tick(void) {
     if (buf) {
       ULONG ret_len = 0;
       NTSTATUS st = s_pNtQuerySystemInformation(SystemProcessInformation, buf, buf_size, &ret_len);
-      if (st == 0xC0000004 /* STATUS_INFO_LENGTH_MISMATCH */ && ret_len > buf_size) {
+      if (st == (NTSTATUS)0xC0000004L /* STATUS_INFO_LENGTH_MISMATCH */ && ret_len > buf_size) {
         void *buf2 = realloc(buf, ret_len);
         if (buf2) { buf = buf2; buf_size = ret_len; }
         st = s_pNtQuerySystemInformation(SystemProcessInformation, buf, buf_size, &ret_len);
@@ -416,7 +422,7 @@ void pmfe_idle_scanner_tick(void) {
           if (submitted >= max_procs) break;
           DWORD pid = (DWORD)(ULONG_PTR)spi->UniqueProcessId;
           if (pid > 100 && pid < 65536) {
-            BYTE tcp_off = (BYTE)(pid / 8);
+            size_t tcp_off = (size_t)(pid / 8);
             BYTE tcp_bit = (BYTE)(1u << (pid % 8));
             int has_tcp = (tcp_pids[tcp_off] & tcp_bit) ? 1 : 0;
             uint64_t rss_mb = (uint64_t)(spi->WorkingSetSize / (1024ull * 1024ull));
