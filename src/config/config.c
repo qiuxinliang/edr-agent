@@ -2540,11 +2540,11 @@ void edr_config_apply_defaults(EdrConfig *cfg) {
   cfg->attack_surface.egress_enabled = true;
   cfg->attack_surface.host_profile_enabled = true;
   cfg->attack_surface.credential_exposure_enabled = true;
-  cfg->attack_surface.port_interval_s = 300u;
-  cfg->attack_surface.conn_interval_s = 300u;
-  cfg->attack_surface.service_interval_s = 600u;
-  cfg->attack_surface.policy_interval_s = 3600u;
-  cfg->attack_surface.full_snapshot_interval_s = 1800u;
+  cfg->attack_surface.port_interval_s = 1800u;
+  cfg->attack_surface.conn_interval_s = 1800u;
+  cfg->attack_surface.service_interval_s = 7200u;
+  cfg->attack_surface.policy_interval_s = 14400u;
+  cfg->attack_surface.full_snapshot_interval_s = 21600u;
   cfg->attack_surface.outbound_top_n = 128u;
   cfg->attack_surface.egress_top_n = 32u;
   cfg->attack_surface.outbound_exclude_loopback = true;
@@ -2553,8 +2553,8 @@ void edr_config_apply_defaults(EdrConfig *cfg) {
   cfg->attack_surface.firewall_rule_detail_max = 500u;
   cfg->attack_surface.high_risk_immediate_ports = NULL;
   cfg->attack_surface.high_risk_immediate_ports_count = 0;
-  cfg->attack_surface.etw_refresh_triggers_snapshot = true;
-  cfg->attack_surface.etw_refresh_debounce_s = 8u;
+  cfg->attack_surface.etw_refresh_triggers_snapshot = false;
+  cfg->attack_surface.etw_refresh_debounce_s = 60u;
   cfg->attack_surface.win_listen_cache_ttl_ms = 2000u;
   cfg->auth_monitor.logon_anomaly_enabled = true;
   cfg->auth_monitor.brute_force_threshold = 5u;

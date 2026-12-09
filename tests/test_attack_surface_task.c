@@ -25,8 +25,8 @@ int edr_ingest_http_post_json_suffix(const char *s,const char *body,char *r,size
   if(rc)fprintf(stderr,"snapshot denied: %s\n",reason);
   assert(rc==0);posts++;
   cJSON *o=cJSON_Parse(body);assert(o);
-#ifdef __linux__
   const cJSON *mask = cJSON_GetObjectItemCaseSensitive(o, "collectionMask");
+#ifdef __linux__
   if (mask->valueint == 511) {
     const cJSON *statuses = cJSON_GetObjectItemCaseSensitive(o, "collectionStatus");
     const cJSON *listeners = cJSON_GetObjectItemCaseSensitive(
@@ -80,6 +80,11 @@ int edr_ingest_http_post_json_suffix(const char *s,const char *body,char *r,size
     assert(edr_egress_request_validate_for_scope("POST",s,"application/json",bad,strlen(bad),"tenant","ep",reason,sizeof(reason))!=0);
     cJSON_free(bad);
   }
+  if (posts == 3 && mask && mask->valueint == 511) {
+    const cJSON *hp = cJSON_GetObjectItemCaseSensitive(o, "hostProfile");
+    const cJSON *ce = cJSON_GetObjectItemCaseSensitive(o, "credentialExposure");
+    assert(cJSON_IsObject(hp) && cJSON_IsObject(ce));
+  }
   cJSON_Delete(o);return 0;
 }
 int main(void) {
@@ -115,6 +120,7 @@ int main(void) {
   cfg.attack_surface.listeners_enabled=cfg.attack_surface.public_service_enabled=1;
   cfg.attack_surface.local_admins_enabled=cfg.attack_surface.services_enabled=cfg.attack_surface.shares_enabled=1;
   cfg.attack_surface.browser_enabled=cfg.attack_surface.software_enabled=cfg.attack_surface.defender_enabled=cfg.attack_surface.egress_enabled=1;
+  cfg.attack_surface.host_profile_enabled=1;cfg.attack_surface.credential_exposure_enabled=1;
   cfg.attack_surface.outbound_top_n = cfg.attack_surface.egress_top_n = 20;
   assert(edr_attack_surface_execute("signed-task",NULL,0,&cfg,detail,sizeof(detail))==0);
   assert(unlink(ss)==0);

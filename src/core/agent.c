@@ -1803,14 +1803,13 @@ static int edr_agent_capability_manifest_json(const EdrAgent *agent,
       "\"listener_summary_v1\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":true,\"runtime_status\":\"idle\"},");
   }
 #endif
-#ifdef __linux__
   {
-    size_t used=strlen(response_command_capability);
-    int enabled=agent && agent->cfg.attack_surface.enabled;
-    snprintf(response_command_capability+used,sizeof(response_command_capability)-used,
-      "\"attack_surface_task_v1\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":%s,\"runtime_status\":\"%s\"},",enabled?"true":"false",enabled?"idle":"disabled");
+    size_t used = strlen(response_command_capability);
+    int enabled = agent && agent->cfg.attack_surface.enabled;
+    snprintf(response_command_capability + used, sizeof(response_command_capability) - used,
+             "\"attack_surface_task_v1\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":%s,\"runtime_status\":\"%s\"},",
+             enabled ? "true" : "false", enabled ? "idle" : "disabled");
   }
-#endif
   const char *lifecycle_enabled_env = getenv("EDR_LIFECYCLE_MAINTENANCE_ENABLED");
   int lifecycle_policy = windows_native && agent && agent->cfg.command.allow_lifecycle_maintenance;
   if (lifecycle_enabled_env && lifecycle_enabled_env[0] == '1') lifecycle_policy = windows_native;
@@ -5555,85 +5554,21 @@ static void edr_agent_queue_attack_surface(const char *reason, uint64_t now_ns) 
                                    (const uint8_t *)payload, strlen(payload), NULL);
 }
 
-static void edr_agent_attack_surface_reset_schedules(EdrAgent *agent, uint64_t now) {
-  uint32_t intervals[4];
-  const char *jobs[] = {"full", "network", "inventory", "policy"};
-  edr_attack_surface_periodic_intervals(&agent->cfg, intervals);
-  for (size_t i = 0; i < 4u; ++i) {
-    EdrPeriodicSchedule *schedule = &agent->attack_surface_schedule[i];
-    schedule->interval_s = intervals[i];
-    schedule->next_ns = now + (uint64_t)intervals[i] * 1000000000ULL -
-        (uint64_t)edr_periodic_phase_ms(agent->cfg.agent.endpoint_id, jobs[i], intervals[i]) * 1000000ULL;
-  }
-}
-
-static void edr_agent_queue_attack_surface_group(const char *group, uint64_t now_ns) {
-  char command_id[96], payload[192];
-  snprintf(command_id, sizeof(command_id), "auto-asurf-%s-%llu", group,
-           (unsigned long long)(now_ns / 1000000ULL));
-  snprintf(payload, sizeof(payload), "{\"reason\":\"periodic_attack_surface\",\"collection_group\":\"%s\"}", group);
-  edr_command_on_internal_envelope(command_id, "GET_ATTACK_SURFACE",
-                                  (const uint8_t *)payload, strlen(payload), NULL);
-}
-
 /**
- * Attack-surface collection can enumerate services, software and network state,
- * so the main loop only schedules a durable internal bulk command. Manual
- * refreshes arrive through the normal command outbox; legacy refresh polling is
- * intentionally not performed here because it could block liveness reporting.
+ * Full attack-surface collection requires a signed REFRESH_ATTACK_SURFACE
+ * task from the platform; drain any ETW flush flag here without queuing
+ * unsigned internal GET_ATTACK_SURFACE commands that egress policy rejects.
  */
 static void edr_agent_poll_attack_surface(EdrAgent *agent) {
   if (!agent || agent->shutdown) {
     return;
   }
   const EdrConfig *cfg = &agent->cfg;
-  if (!cfg->attack_surface.enabled) {
+  if (!cfg->attack_surface.enabled || !cfg->attack_surface.etw_refresh_triggers_snapshot) {
     return;
   }
-  if (!cfg->agent.endpoint_id[0] || strcmp(cfg->agent.endpoint_id, "auto") == 0) {
-    return;
-  }
-
-  uint64_t now = edr_monotonic_ns();
-
-  if (!agent->asurf_enrolled_posted) {
-    edr_agent_queue_attack_surface("agent_enrolled", now);
-    agent->asurf_enrolled_posted = 1;
-    agent->asurf_last_post_ns = now;
-  }
-
-  if (cfg->attack_surface.etw_refresh_triggers_snapshot) {
-    uint32_t ds = cfg->attack_surface.etw_refresh_debounce_s;
-    if (ds < 1u) {
-      ds = 1u;
-    }
-    if (ds > 300u) {
-      ds = 300u;
-    }
-    uint64_t debounce_ns = (uint64_t)ds * 1000000000ULL;
-    if (edr_attack_surface_take_etw_flush(now, debounce_ns)) {
-      edr_agent_queue_attack_surface("etw_tcpip_wf", now);
-    }
-  }
-
-  if (!agent->attack_surface_schedule[0].next_ns)
-    edr_agent_attack_surface_reset_schedules(agent, agent->asurf_last_post_ns ? agent->asurf_last_post_ns : now);
-  if (edr_attack_surface_collection_running()) return;
-  uint32_t intervals[4];
-  const char *groups[] = {"full", "networkOnly", "inventoryOnly", "policyOnly"};
-  edr_attack_surface_periodic_intervals(cfg, intervals);
-  for (size_t i = 0; i < 4u; ++i) {
-    if (edr_periodic_schedule_due(&agent->attack_surface_schedule[i], now, intervals[i],
-                                  cfg->agent.endpoint_id, groups[i], 0, 0)) {
-      agent->asurf_last_post_ns = now;
-      if (i == 0u) {
-        /* A full snapshot samples all groups and wins over coincident partial timers. */
-        edr_agent_queue_attack_surface("periodic_attack_surface", now);
-        edr_agent_attack_surface_reset_schedules(agent, now);
-      } else {
-        edr_agent_queue_attack_surface_group(groups[i], now);
-      }
-      return; /* At most one automatic bulk command per main-loop iteration. */
-    }
-  }
+  uint32_t ds = cfg->attack_surface.etw_refresh_debounce_s;
+  if (ds < 1u) ds = 1u;
+  if (ds > 300u) ds = 300u;
+  (void)edr_attack_surface_take_etw_flush(edr_monotonic_ns(), (uint64_t)ds * 1000000000ULL);
 }

@@ -6788,12 +6788,10 @@ void edr_command_on_internal_envelope(const char *command_id, const char *comman
     audit_both(command_id, "trusted internal command rejected: command_id must use auto- prefix");
     return;
   }
-#ifdef __linux__
   if (command_type && !strcmp(command_type, "GET_ATTACK_SURFACE")) {
     audit_both(command_id, "periodic attack surface skipped; signed REFRESH_ATTACK_SURFACE required");
     return;
   }
-#endif
   EdrSoarCommandMeta internal_meta;
   memset(&internal_meta, 0, sizeof(internal_meta));
   if (soar_meta) {

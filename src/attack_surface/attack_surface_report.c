@@ -848,7 +848,6 @@ static int write_snapshot_json(const char *path, const EdrConfig *cfg, const AsL
     }
   }
   fprintf(f, "]}");
-#ifdef __linux__
   const char *listener_status = "unknown";
   const char *public_status = "unknown";
   const char *egress_status = "unknown";
@@ -871,9 +870,6 @@ static int write_snapshot_json(const char *path, const EdrConfig *cfg, const AsL
   }
   fprintf(f, ",\"collectionStatus\":{\"listeners\":\"%s\",\"publicListeners\":\"%s\",\"egress\":\"%s\"}",
           listener_status, public_status, egress_status);
-#else
-  (void)egResult;
-#endif
   fprintf(f, ",\"securityPolicy\":");
   edr_security_policy_snap_write_policy_object(f, cfg, &sp);
   if (!listeners_only && cfg->attack_surface.host_profile_enabled) {
@@ -1024,11 +1020,11 @@ static int edr_attack_surface_execute_impl(const char *command_id, const uint8_t
   }
 #endif
   if (write_snapshot_json(jsonpath, cfg, L, nL, truncated, mode) != 0) {
-#ifndef _WIN32
     char inv_cleanup[1100];
     snprintf(inv_cleanup, sizeof(inv_cleanup), "%s.inv", jsonpath);
     (void)remove(inv_cleanup);
     (void)remove(jsonpath);
+#ifndef _WIN32
     (void)rmdir(private_dir);
 #endif
     snprintf(detail, detail_cap, "write_json_failed");
@@ -1037,11 +1033,13 @@ static int edr_attack_surface_execute_impl(const char *command_id, const uint8_t
 
   size_t body_len = 0u;
   char *body = read_text_file_alloc(jsonpath, 4u * 1024u * 1024u, &body_len);
+  {
+    char inv_cleanup[1100];
+    snprintf(inv_cleanup, sizeof(inv_cleanup), "%s.inv", jsonpath);
+    (void)remove(inv_cleanup);
+  }
   (void)remove(jsonpath);
 #ifndef _WIN32
-  char inv_cleanup[1100];
-  snprintf(inv_cleanup, sizeof(inv_cleanup), "%s.inv", jsonpath);
-  (void)remove(inv_cleanup);
   (void)rmdir(private_dir);
 #endif
   if (!body || body_len == 0u) {
