@@ -4405,6 +4405,9 @@ static void edr_agent_apply_remote_command_policy(EdrConfig *cfg, const EdrConfi
   if (edr_agent_toml_section_has_key(toml_path, "command.rtr_shell", "max_timeout_sec")) {
     cfg->command.rtr_shell_max_timeout_sec = remote->command.rtr_shell_max_timeout_sec;
   }
+  EDR_REMOTE_COMMAND_STRING(isolate_allow_cidrs);
+  EDR_REMOTE_COMMAND_STRING(isolate_allow_ports);
+  edr_command_set_isolate_policy_allowlist(cfg->command.isolate_allow_cidrs, cfg->command.isolate_allow_ports);
 #undef EDR_REMOTE_COMMAND_STRING
 #undef EDR_REMOTE_COMMAND_U32
 #undef EDR_REMOTE_COMMAND_BOOL
@@ -4623,6 +4626,90 @@ static int edr_agent_apply_remote_policy(EdrAgent *agent, const EdrConfig *remot
     }
     snprintf(agent->cfg.webshell_detector.roots, sizeof(agent->cfg.webshell_detector.roots), "%s",
              remote->webshell_detector.roots);
+    if (edr_agent_toml_section_has_key(tmp, "webshell_detector", "upload_webshell_files")) {
+      agent->cfg.webshell_detector.upload_webshell_files = remote->webshell_detector.upload_webshell_files;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "webshell_detector", "alert_threshold")) {
+      if (agent->cfg.webshell_detector.alert_threshold != remote->webshell_detector.alert_threshold) {
+        changed |= EDR_REMOTE_POLICY_DETECTION_CHANGED;
+      }
+      agent->cfg.webshell_detector.alert_threshold = remote->webshell_detector.alert_threshold;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "webshell_detector", "max_file_size_mb")) {
+      if (agent->cfg.webshell_detector.max_file_size_mb != remote->webshell_detector.max_file_size_mb) {
+        changed |= EDR_REMOTE_POLICY_DETECTION_CHANGED;
+      }
+      agent->cfg.webshell_detector.max_file_size_mb = remote->webshell_detector.max_file_size_mb;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "webshell_detector", "max_upload_size_mb")) {
+      agent->cfg.webshell_detector.max_upload_size_mb = remote->webshell_detector.max_upload_size_mb;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "webshell_detector", "monitor_subdirs")) {
+      if (agent->cfg.webshell_detector.monitor_subdirs != remote->webshell_detector.monitor_subdirs) {
+        changed |= EDR_REMOTE_POLICY_DETECTION_CHANGED;
+      }
+      agent->cfg.webshell_detector.monitor_subdirs = remote->webshell_detector.monitor_subdirs;
+    }
+  }
+  if (edr_agent_toml_has_section(tmp, "shellcode_detector")) {
+    int sc_changed = 0;
+    if (edr_agent_toml_section_has_key(tmp, "shellcode_detector", "monitor_smb")) {
+      sc_changed |= agent->cfg.shellcode_detector.monitor_smb != remote->shellcode_detector.monitor_smb;
+      agent->cfg.shellcode_detector.monitor_smb = remote->shellcode_detector.monitor_smb;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "shellcode_detector", "monitor_rdp")) {
+      sc_changed |= agent->cfg.shellcode_detector.monitor_rdp != remote->shellcode_detector.monitor_rdp;
+      agent->cfg.shellcode_detector.monitor_rdp = remote->shellcode_detector.monitor_rdp;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "shellcode_detector", "monitor_winrm")) {
+      sc_changed |= agent->cfg.shellcode_detector.monitor_winrm != remote->shellcode_detector.monitor_winrm;
+      agent->cfg.shellcode_detector.monitor_winrm = remote->shellcode_detector.monitor_winrm;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "shellcode_detector", "monitor_msrpc")) {
+      sc_changed |= agent->cfg.shellcode_detector.monitor_msrpc != remote->shellcode_detector.monitor_msrpc;
+      agent->cfg.shellcode_detector.monitor_msrpc = remote->shellcode_detector.monitor_msrpc;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "shellcode_detector", "monitor_ldap")) {
+      sc_changed |= agent->cfg.shellcode_detector.monitor_ldap != remote->shellcode_detector.monitor_ldap;
+      agent->cfg.shellcode_detector.monitor_ldap = remote->shellcode_detector.monitor_ldap;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "shellcode_detector", "monitor_tls")) {
+      sc_changed |= agent->cfg.shellcode_detector.monitor_tls != remote->shellcode_detector.monitor_tls;
+      agent->cfg.shellcode_detector.monitor_tls = remote->shellcode_detector.monitor_tls;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "shellcode_detector", "scan_tls_appdata")) {
+      sc_changed |= agent->cfg.shellcode_detector.scan_tls_appdata != remote->shellcode_detector.scan_tls_appdata;
+      agent->cfg.shellcode_detector.scan_tls_appdata = remote->shellcode_detector.scan_tls_appdata;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "shellcode_detector", "exclude_self_traffic")) {
+      sc_changed |= agent->cfg.shellcode_detector.exclude_self_traffic != remote->shellcode_detector.exclude_self_traffic;
+      agent->cfg.shellcode_detector.exclude_self_traffic = remote->shellcode_detector.exclude_self_traffic;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "shellcode_detector", "flow_scan_first_bytes")) {
+      agent->cfg.shellcode_detector.flow_scan_first_bytes = remote->shellcode_detector.flow_scan_first_bytes;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "shellcode_detector", "reassembly_max_flows")) {
+      agent->cfg.shellcode_detector.reassembly_max_flows = remote->shellcode_detector.reassembly_max_flows;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "shellcode_detector", "windivert_tcp_ports")) {
+      sc_changed |= strcmp(agent->cfg.shellcode_detector.windivert_tcp_ports,
+                           remote->shellcode_detector.windivert_tcp_ports) != 0;
+      snprintf(agent->cfg.shellcode_detector.windivert_tcp_ports,
+               sizeof(agent->cfg.shellcode_detector.windivert_tcp_ports), "%s",
+               remote->shellcode_detector.windivert_tcp_ports);
+      agent->cfg.shellcode_detector.windivert_ports_is_custom = remote->shellcode_detector.windivert_ports_is_custom;
+      agent->cfg.shellcode_detector.windivert_tcp_ports_parsed_count =
+          remote->shellcode_detector.windivert_tcp_ports_parsed_count;
+      memcpy(agent->cfg.shellcode_detector.windivert_tcp_ports_parsed,
+             remote->shellcode_detector.windivert_tcp_ports_parsed,
+             sizeof(agent->cfg.shellcode_detector.windivert_tcp_ports_parsed));
+    }
+    if (edr_agent_toml_section_has_key(tmp, "shellcode_detector", "forensic_save_pcap")) {
+      agent->cfg.shellcode_detector.forensic_save_pcap = remote->shellcode_detector.forensic_save_pcap;
+    }
+    if (sc_changed) {
+      changed |= EDR_REMOTE_POLICY_DETECTION_CHANGED;
+    }
   }
   if (edr_agent_toml_has_section(tmp, "policy_v2")) {
     (void)edr_policy_v2_apply_remote(&agent->cfg, remote);
@@ -4725,6 +4812,18 @@ static int edr_agent_apply_remote_policy(EdrAgent *agent, const EdrConfig *remot
   }
   if (edr_agent_toml_has_section(tmp, "self_protect")) {
     agent->cfg.self_protect.event_bus_pressure_warn_pct = remote->self_protect.event_bus_pressure_warn_pct;
+    if (edr_agent_toml_section_has_key(tmp, "self_protect", "anti_debug")) {
+      agent->cfg.self_protect.anti_debug = remote->self_protect.anti_debug;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "self_protect", "subsystem_stale_timeout_s")) {
+      agent->cfg.self_protect.subsystem_stale_timeout_s = remote->self_protect.subsystem_stale_timeout_s;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "self_protect", "watchdog_process")) {
+      agent->cfg.self_protect.watchdog_process = remote->self_protect.watchdog_process;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "self_protect", "watchdog_max_restarts_per_min")) {
+      agent->cfg.self_protect.watchdog_max_restarts_per_min = remote->self_protect.watchdog_max_restarts_per_min;
+    }
   }
   if (pmfe_was_enabled != (agent->cfg.detection.pmfe_mode != 0 &&
                            agent->cfg.resource_limit.pmfe_scans_per_min > 0u)) {

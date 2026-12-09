@@ -2373,6 +2373,8 @@ void edr_config_apply_defaults(EdrConfig *cfg) {
   cfg->command.rtr_shell_allowlist[0] = '\0';
   cfg->command.rtr_shell_max_timeout_sec = 60u;
   cfg->command.signing_public_key_path[0] = '\0';
+  cfg->command.isolate_allow_cidrs[0] = '\0';
+  cfg->command.isolate_allow_ports[0] = '\0';
   cfg->command.signing_public_key_pem[0] = '\0';
   cfg->command.forensic_yara_rules_dir[0] = '\0';
   cfg->forensic_auto.enabled = false;
@@ -2469,6 +2471,10 @@ static void load_command(toml_table_t *t, EdrConfig *cfg) {
               sizeof(cfg->command.signing_public_key_pem));
   take_string(toml_string_in(t, "forensic_yara_rules_dir"), cfg->command.forensic_yara_rules_dir,
               sizeof(cfg->command.forensic_yara_rules_dir));
+  take_string(toml_string_in(t, "isolate_allow_cidrs"), cfg->command.isolate_allow_cidrs,
+              sizeof(cfg->command.isolate_allow_cidrs));
+  take_string(toml_string_in(t, "isolate_allow_ports"), cfg->command.isolate_allow_ports,
+              sizeof(cfg->command.isolate_allow_ports));
   {
     toml_datum_t mt = toml_int_in(t, "rtr_shell_max_timeout_sec");
     if (mt.ok && mt.u.i >= 1 && mt.u.i <= 300) {
@@ -3174,7 +3180,7 @@ void edr_config_fingerprint(const char *path, char *out_hex, size_t cap) {
  * memory. All other values (including secrets and trust settings) are retained
  * from the parsed local source, never copied from environment-derived state. */
 typedef enum { POLICY_BOOL, POLICY_OPTIONAL_BOOL, POLICY_STRING, POLICY_INT, POLICY_U32, POLICY_U64,
-               POLICY_MODE, POLICY_PORTS, POLICY_SUPPRESSION } PolicyValueKind;
+               POLICY_DOUBLE, POLICY_MODE, POLICY_PORTS, POLICY_SUPPRESSION } PolicyValueKind;
 typedef struct { const char *section, *key; size_t offset; PolicyValueKind kind; } PolicyField;
 #define POLICY_FIELD(section, key, member, kind) {section, key, offsetof(EdrConfig, member), POLICY_##kind}
 static const PolicyField policy_fields[] = {
@@ -3246,6 +3252,23 @@ static const PolicyField policy_fields[] = {
   POLICY_FIELD("policy_v2", "ransomware_managed_bait_interval_s", policy_v2.ransomware_managed_bait_interval_s, U32),
   POLICY_FIELD("policy_v2", "ransomware_forensic", policy_v2.ransomware_forensic, BOOL),
   POLICY_FIELD("webshell_detector", "roots", webshell_detector.roots, STRING),
+  POLICY_FIELD("webshell_detector", "upload_webshell_files", webshell_detector.upload_webshell_files, BOOL),
+  POLICY_FIELD("webshell_detector", "alert_threshold", webshell_detector.alert_threshold, DOUBLE),
+  POLICY_FIELD("webshell_detector", "max_file_size_mb", webshell_detector.max_file_size_mb, U32),
+  POLICY_FIELD("webshell_detector", "max_upload_size_mb", webshell_detector.max_upload_size_mb, U32),
+  POLICY_FIELD("webshell_detector", "monitor_subdirs", webshell_detector.monitor_subdirs, BOOL),
+  POLICY_FIELD("shellcode_detector", "monitor_smb", shellcode_detector.monitor_smb, BOOL),
+  POLICY_FIELD("shellcode_detector", "monitor_rdp", shellcode_detector.monitor_rdp, BOOL),
+  POLICY_FIELD("shellcode_detector", "monitor_winrm", shellcode_detector.monitor_winrm, BOOL),
+  POLICY_FIELD("shellcode_detector", "monitor_msrpc", shellcode_detector.monitor_msrpc, BOOL),
+  POLICY_FIELD("shellcode_detector", "monitor_ldap", shellcode_detector.monitor_ldap, BOOL),
+  POLICY_FIELD("shellcode_detector", "monitor_tls", shellcode_detector.monitor_tls, BOOL),
+  POLICY_FIELD("shellcode_detector", "scan_tls_appdata", shellcode_detector.scan_tls_appdata, BOOL),
+  POLICY_FIELD("shellcode_detector", "exclude_self_traffic", shellcode_detector.exclude_self_traffic, BOOL),
+  POLICY_FIELD("shellcode_detector", "flow_scan_first_bytes", shellcode_detector.flow_scan_first_bytes, U32),
+  POLICY_FIELD("shellcode_detector", "reassembly_max_flows", shellcode_detector.reassembly_max_flows, U32),
+  POLICY_FIELD("shellcode_detector", "windivert_tcp_ports", shellcode_detector.windivert_tcp_ports, STRING),
+  POLICY_FIELD("shellcode_detector", "forensic_save_pcap", shellcode_detector.forensic_save_pcap, BOOL),
   POLICY_FIELD("upload", "batch_max_events", upload.batch_max_events, U32),
   POLICY_FIELD("upload", "batch_max_size_mb", upload.batch_max_size_mb, U32),
   POLICY_FIELD("upload", "batch_timeout_s", upload.batch_timeout_s, INT),
@@ -3270,6 +3293,8 @@ static const PolicyField policy_fields[] = {
   POLICY_FIELD("command", "signing_public_key_path", command.signing_public_key_path, STRING),
   POLICY_FIELD("command", "signing_public_key_pem", command.signing_public_key_pem, STRING),
   POLICY_FIELD("command", "forensic_yara_rules_dir", command.forensic_yara_rules_dir, STRING),
+  POLICY_FIELD("command", "isolate_allow_cidrs", command.isolate_allow_cidrs, STRING),
+  POLICY_FIELD("command", "isolate_allow_ports", command.isolate_allow_ports, STRING),
   POLICY_FIELD("forensic_auto", "enabled", forensic_auto.enabled, BOOL),
   POLICY_FIELD("forensic_auto", "cooldown_s", forensic_auto.cooldown_s, U32),
   POLICY_FIELD("forensic_auto", "per_pid_cooldown_s", forensic_auto.per_pid_cooldown_s, U32),
@@ -3325,6 +3350,10 @@ static const PolicyField policy_fields[] = {
   POLICY_FIELD("attack_surface", "etw_refresh_debounce_s", attack_surface.etw_refresh_debounce_s, U32),
   POLICY_FIELD("attack_surface", "win_listen_cache_ttl_ms", attack_surface.win_listen_cache_ttl_ms, U32),
   POLICY_FIELD("self_protect", "event_bus_pressure_warn_pct", self_protect.event_bus_pressure_warn_pct, U32),
+  POLICY_FIELD("self_protect", "anti_debug", self_protect.anti_debug, BOOL),
+  POLICY_FIELD("self_protect", "subsystem_stale_timeout_s", self_protect.subsystem_stale_timeout_s, U32),
+  POLICY_FIELD("self_protect", "watchdog_process", self_protect.watchdog_process, BOOL),
+  POLICY_FIELD("self_protect", "watchdog_max_restarts_per_min", self_protect.watchdog_max_restarts_per_min, U32),
   POLICY_FIELD("command.rtr_shell", "allowlist", command.rtr_shell_allowlist, STRING),
   POLICY_FIELD("command.rtr_shell", "max_timeout_sec", command.rtr_shell_max_timeout_sec, U32),
 };
@@ -3442,6 +3471,7 @@ static int policy_value(FILE *out, const PolicyField *field, const EdrConfig *cf
     case POLICY_INT: fprintf(out, "%d", *(const int *)value); break;
     case POLICY_U32: fprintf(out, "%u", *(const uint32_t *)value); break;
     case POLICY_U64: fprintf(out, "%llu", (unsigned long long)*(const uint64_t *)value); break;
+    case POLICY_DOUBLE: fprintf(out, "%.2f", *(const double *)value); break;
     case POLICY_MODE: {
       int mode = *(const int *)value;
       policy_string(out, modes[mode >= 0 && mode <= 3 ? mode : 2]);

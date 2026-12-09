@@ -20,6 +20,13 @@ int edr_command_dangerous_enabled(void);
 int edr_command_rtq_readonly_enabled(void);
 int edr_command_lifecycle_maintenance_enabled(void);
 int edr_command_kill_pid_allowed(long pid);
+int edr_command_set_isolate_policy_allowlist(const char *cidrs, const char *ports);
+const char *edr_command_get_isolate_policy_cidrs(void);
+const char *edr_command_get_isolate_policy_ports(void);
+void edr_command_merge_isolate_allowlist(const char *ctrl_addrs, const char *ctrl_ports,
+                                         const char *policy_cidrs, const char *policy_ports,
+                                         char *out_addrs, size_t out_addrs_cap,
+                                         char *out_ports, size_t out_ports_cap);
 
 void edr_command_audit_both(const char *cmd_id, const char *msg);
 

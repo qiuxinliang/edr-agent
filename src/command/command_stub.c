@@ -1292,81 +1292,97 @@ int edr_command_linux_containment_observation_available(void) {
 }
 #endif
 
-/* 隔离前自动放行管理通道:若运维未显式设 EDR_ISOLATE_ALLOW_REMOTE_ADDRS,
-   则从后端 rest_base 解析 host→IP 并注入,确保隔离后 agent↔后端 仍可达
-   (否则收不到 restore 命令,主机将永久失联)。 */
+/* 隔离前自动放行管理通道:控制面通道始终强制锁定放行(不可被策略覆盖),
+   在此基础上安全追加运维通过策略下发的非通配额外放行网段与端口。 */
 static void isolate_autofill_allowlist(void) {
-  if (getenv("EDR_ISOLATE_ALLOW_REMOTE_ADDRS")) {
-    return; /* 尊重运维显式配置 */
-  }
-  char base[512];
-  base[0] = '\0';
-  edr_ingest_http_get_rest_base(base, sizeof(base));
-  if (!base[0]) {
-    return;
-  }
-  char host[256] = {0};
-  char port[16] = {0};
-  const char *p = strstr(base, "://");
-  p = p ? p + 3 : base;
-  size_t i = 0;
-  while (*p && *p != ':' && *p != '/' && i < sizeof(host) - 1u) {
-    host[i++] = *p++;
-  }
-  host[i] = '\0';
-  if (*p == ':') {
-    p++;
-    size_t j = 0;
-    while (*p && *p != '/' && j < sizeof(port) - 1u) {
-      port[j++] = *p++;
+  const char *env_addrs = getenv("EDR_ISOLATE_ALLOW_REMOTE_ADDRS");
+  const char *env_ports = getenv("EDR_ISOLATE_ALLOW_REMOTE_PORTS");
+  char ctrl_addrs[512];
+  char ctrl_ports[64];
+  ctrl_addrs[0] = '\0';
+  ctrl_ports[0] = '\0';
+
+  if (env_addrs && env_addrs[0]) {
+    snprintf(ctrl_addrs, sizeof(ctrl_addrs), "%s", env_addrs);
+  } else {
+    char base[512];
+    base[0] = '\0';
+    edr_ingest_http_get_rest_base(base, sizeof(base));
+    if (!base[0]) {
+      return;
     }
-    port[j] = '\0';
-  }
-  if (!host[0]) {
-    return;
-  }
-  if (!port[0]) {
-    snprintf(port, sizeof(port), "%s", strncmp(base, "https", 5) == 0 ? "443" : "80");
-  }
-  char addrs[512];
-  addrs[0] = '\0';
+    char host[256] = {0};
+    char port[16] = {0};
+    const char *p = strstr(base, "://");
+    p = p ? p + 3 : base;
+    size_t i = 0;
+    while (*p && *p != ':' && *p != '/' && i < sizeof(host) - 1u) {
+      host[i++] = *p++;
+    }
+    host[i] = '\0';
+    if (*p == ':') {
+      p++;
+      size_t j = 0;
+      while (*p && *p != '/' && j < sizeof(port) - 1u) {
+        port[j++] = *p++;
+      }
+      port[j] = '\0';
+    }
+    if (!host[0]) {
+      return;
+    }
+    if (!port[0]) {
+      snprintf(port, sizeof(port), "%s", strncmp(base, "https", 5) == 0 ? "443" : "80");
+    }
 #ifndef _WIN32
-  struct addrinfo hints, *res = NULL, *it;
-  memset(&hints, 0, sizeof(hints));
-  hints.ai_family = AF_UNSPEC;
-  hints.ai_socktype = SOCK_STREAM;
-  if (getaddrinfo(host, NULL, &hints, &res) == 0) {
-    for (it = res; it; it = it->ai_next) {
-      char ip[INET6_ADDRSTRLEN] = {0};
-      void *sa = NULL;
-      if (it->ai_family == AF_INET) {
-        sa = &((struct sockaddr_in *)it->ai_addr)->sin_addr;
-      } else if (it->ai_family == AF_INET6) {
-        sa = &((struct sockaddr_in6 *)it->ai_addr)->sin6_addr;
-      }
-      if (sa && inet_ntop(it->ai_family, sa, ip, sizeof(ip))) {
-        if (addrs[0]) {
-          strncat(addrs, ",", sizeof(addrs) - strlen(addrs) - 1u);
+    struct addrinfo hints, *res = NULL, *it;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, NULL, &hints, &res) == 0) {
+      for (it = res; it; it = it->ai_next) {
+        char ip[INET6_ADDRSTRLEN] = {0};
+        void *sa = NULL;
+        if (it->ai_family == AF_INET) {
+          sa = &((struct sockaddr_in *)it->ai_addr)->sin_addr;
+        } else if (it->ai_family == AF_INET6) {
+          sa = &((struct sockaddr_in6 *)it->ai_addr)->sin6_addr;
         }
-        strncat(addrs, ip, sizeof(addrs) - strlen(addrs) - 1u);
+        if (sa && inet_ntop(it->ai_family, sa, ip, sizeof(ip))) {
+          if (ctrl_addrs[0]) {
+            strncat(ctrl_addrs, ",", sizeof(ctrl_addrs) - strlen(ctrl_addrs) - 1u);
+          }
+          strncat(ctrl_addrs, ip, sizeof(ctrl_addrs) - strlen(ctrl_addrs) - 1u);
+        }
       }
+      freeaddrinfo(res);
     }
-    freeaddrinfo(res);
-  }
 #endif
-  if (!addrs[0]) {
-    /* 解析失败或 Windows:放行 host 字面量(Windows ps1 会自行将主机名解析成 IP)。 */
-    snprintf(addrs, sizeof(addrs), "%s", host);
-  }
-  isolate_setenv("EDR_ISOLATE_ALLOW_REMOTE_ADDRS", addrs);
-  if (!getenv("EDR_ISOLATE_ALLOW_REMOTE_PORTS")) {
-    char ports[32];
-    if (strcmp(port, "443") == 0) {
-      snprintf(ports, sizeof(ports), "443");
-    } else {
-      snprintf(ports, sizeof(ports), "%s,443", port);
+    if (!ctrl_addrs[0]) {
+      snprintf(ctrl_addrs, sizeof(ctrl_addrs), "%s", host);
     }
-    isolate_setenv("EDR_ISOLATE_ALLOW_REMOTE_PORTS", ports);
+    if (strcmp(port, "443") == 0) {
+      snprintf(ctrl_ports, sizeof(ctrl_ports), "443");
+    } else {
+      snprintf(ctrl_ports, sizeof(ctrl_ports), "%s,443", port);
+    }
+  }
+  if (env_ports && env_ports[0]) {
+    snprintf(ctrl_ports, sizeof(ctrl_ports), "%s", env_ports);
+  }
+
+  char merged_addrs[1024];
+  char merged_ports[256];
+  edr_command_merge_isolate_allowlist(ctrl_addrs, ctrl_ports,
+                                      edr_command_get_isolate_policy_cidrs(),
+                                      edr_command_get_isolate_policy_ports(),
+                                      merged_addrs, sizeof(merged_addrs),
+                                      merged_ports, sizeof(merged_ports));
+  if (merged_addrs[0]) {
+    isolate_setenv("EDR_ISOLATE_ALLOW_REMOTE_ADDRS", merged_addrs);
+  }
+  if (merged_ports[0]) {
+    isolate_setenv("EDR_ISOLATE_ALLOW_REMOTE_PORTS", merged_ports);
   }
 }
 

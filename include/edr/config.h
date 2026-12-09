@@ -255,6 +255,9 @@ typedef struct EdrConfig {
     char signing_public_key_pem[2048];
     /** 取证 YARA 扫描规则目录（yara_scan 命令使用）。空=用 EDR_YARA_RULES_DIR 或默认 rules/forensic。 */
     char forensic_yara_rules_dir[1024];
+    /** 隔离态额外放行网段/IP 与端口（逗号分隔；控制面通道由端侧锁定放行，不可覆盖）。 */
+    char isolate_allow_cidrs[512];
+    char isolate_allow_ports[128];
   } command;
 
   /** 告警推荐取证自动派发。该开关独立于 [command].allow_dangerous，避免开启响应权限后自动风暴。 */

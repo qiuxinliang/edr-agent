@@ -309,3 +309,104 @@ int edr_command_parse_server_address_json(const uint8_t *p, size_t len, char *ou
   }
   return -1;
 }
+
+static char s_policy_isolate_allow_cidrs[512];
+static char s_policy_isolate_allow_ports[128];
+
+static int isolate_token_is_safe_cidr_or_ip(const char *tok) {
+  if (!tok || !tok[0]) return 0;
+  if (strcmp(tok, "0.0.0.0/0") == 0 || strcmp(tok, "::/0") == 0 ||
+      strcmp(tok, "*") == 0 || strcmp(tok, "0.0.0.0") == 0) {
+    return 0;
+  }
+  if (!strchr(tok, '.') && !strchr(tok, ':')) return 0;
+  const char *slash = strchr(tok, '/');
+  if (slash && (strcmp(slash, "/0") == 0 || slash[1] == '\0')) return 0;
+  for (const char *p = tok; *p; ++p) {
+    unsigned char ch = (unsigned char)*p;
+    if (!(isxdigit(ch) || ch == '.' || ch == ':' || ch == '/')) return 0;
+  }
+  return 1;
+}
+
+static void isolate_append_unique_tokens(char *dst, size_t dst_cap, const char *raw, int port_mode) {
+  if (!dst || dst_cap == 0 || !raw || !raw[0]) return;
+  char buf[512];
+  snprintf(buf, sizeof(buf), "%s", raw);
+  char *cursor = buf;
+  while (*cursor) {
+    while (*cursor == ',' || *cursor == ';' || *cursor == ' ' || *cursor == '\t') cursor++;
+    if (!*cursor) break;
+    char *start = cursor;
+    while (*cursor && *cursor != ',' && *cursor != ';' && *cursor != ' ' && *cursor != '\t') cursor++;
+    if (*cursor) *cursor++ = '\0';
+    if (port_mode) {
+      char *endptr = NULL;
+      long port = strtol(start, &endptr, 10);
+      if (!endptr || *endptr != '\0' || port < 1 || port > 65535) continue;
+    } else if (!isolate_token_is_safe_cidr_or_ip(start)) {
+      continue;
+    }
+    if (strstr(dst, start) != NULL) {
+      size_t slen = strlen(start);
+      int dup = 0;
+      const char *scan = dst;
+      while ((scan = strstr(scan, start)) != NULL) {
+        int left_ok = (scan == dst || scan[-1] == ',');
+        int right_ok = (scan[slen] == '\0' || scan[slen] == ',');
+        if (left_ok && right_ok) { dup = 1; break; }
+        scan += slen;
+      }
+      if (dup) continue;
+    }
+    size_t cur_len = strlen(dst);
+    size_t add_len = strlen(start) + (cur_len ? 1u : 0u);
+    if (cur_len + add_len >= dst_cap) continue;
+    if (cur_len > 0) strncat(dst, ",", dst_cap - cur_len - 1u);
+    strncat(dst, start, dst_cap - strlen(dst) - 1u);
+  }
+}
+
+void edr_command_merge_isolate_allowlist(const char *ctrl_addrs, const char *ctrl_ports,
+                                         const char *policy_cidrs, const char *policy_ports,
+                                         char *out_addrs, size_t out_addrs_cap,
+                                         char *out_ports, size_t out_ports_cap) {
+  if (out_addrs && out_addrs_cap > 0) {
+    out_addrs[0] = '\0';
+    if (ctrl_addrs && ctrl_addrs[0]) {
+      snprintf(out_addrs, out_addrs_cap, "%s", ctrl_addrs);
+    }
+    isolate_append_unique_tokens(out_addrs, out_addrs_cap, policy_cidrs, 0);
+  }
+  if (out_ports && out_ports_cap > 0) {
+    out_ports[0] = '\0';
+    if (ctrl_ports && ctrl_ports[0]) {
+      snprintf(out_ports, out_ports_cap, "%s", ctrl_ports);
+    }
+    isolate_append_unique_tokens(out_ports, out_ports_cap, policy_ports, 1);
+  }
+}
+
+int edr_command_set_isolate_policy_allowlist(const char *cidrs, const char *ports) {
+  s_policy_isolate_allow_cidrs[0] = '\0';
+  s_policy_isolate_allow_ports[0] = '\0';
+  if (cidrs && cidrs[0]) {
+    isolate_append_unique_tokens(s_policy_isolate_allow_cidrs, sizeof(s_policy_isolate_allow_cidrs), cidrs, 0);
+  }
+  if (ports && ports[0]) {
+    isolate_append_unique_tokens(s_policy_isolate_allow_ports, sizeof(s_policy_isolate_allow_ports), ports, 1);
+  }
+  return 0;
+}
+
+const char *edr_command_get_isolate_policy_cidrs(void) {
+  if (s_policy_isolate_allow_cidrs[0]) return s_policy_isolate_allow_cidrs;
+  if (s_bound_cfg && s_bound_cfg->command.isolate_allow_cidrs[0]) return s_bound_cfg->command.isolate_allow_cidrs;
+  return "";
+}
+
+const char *edr_command_get_isolate_policy_ports(void) {
+  if (s_policy_isolate_allow_ports[0]) return s_policy_isolate_allow_ports;
+  if (s_bound_cfg && s_bound_cfg->command.isolate_allow_ports[0]) return s_bound_cfg->command.isolate_allow_ports;
+  return "";
+}
