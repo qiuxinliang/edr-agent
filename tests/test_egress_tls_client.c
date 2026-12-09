@@ -321,27 +321,14 @@ static int fixture_expire_result(const char *dir,const char *id,int64_t expiry) 
  * refresh task, regardless of whether the selector itself is valid. */
 static void attack_surface_command_admission(const EdrSoarCommandMeta *signed_meta) {
   const char *groups[] = {"full", "networkOnly", "inventoryOnly", "policyOnly"};
-  EdrCommandStateRecord *record = calloc(1u, sizeof(*record));
-  CHECK(record); if (!record) return;
   for (size_t i = 0; i < sizeof(groups)/sizeof(groups[0]); ++i) {
     char id[128], payload[160];
     snprintf(id, sizeof(id), "auto-asurf-synthetic-%s", groups[i]);
     snprintf(payload, sizeof(payload), "{\"reason\":\"periodic_attack_surface\",\"collection_group\":\"%s\"}", groups[i]);
     const size_t inbox_before = edr_command_state_count_inbox();
     edr_command_on_internal_envelope(id, "GET_ATTACK_SURFACE", (const uint8_t *)payload, strlen(payload), NULL);
-#ifdef __linux__
     CHECK(edr_command_state_has_final(id, NULL) == 0);
     CHECK(edr_command_state_count_inbox() == inbox_before);
-#else
-    (void)inbox_before;
-    for (unsigned wait = 0; wait < 4u && !edr_command_state_has_final(id, NULL); ++wait) pause_retry();
-    memset(record, 0, sizeof(*record));
-    CHECK(edr_command_state_begin(id, "GET_ATTACK_SURFACE", NULL, NULL, record) == EDR_COMMAND_STATE_BEGIN_DUP_FINAL);
-    CHECK(record->execution_status == EdrCmdExecRejected && record->exit_code == 19);
-    CHECK(strstr(record->detail, "attack_surface_task_required"));
-    CHECK(!record->report_pending);
-    CHECK(record->result_authorization.expires_unix_ms == 0);
-#endif
   }
   const char *invalid[] = {
       "{\"collection_group\":\"listenersOnly\"}",
@@ -350,13 +337,7 @@ static void attack_surface_command_admission(const EdrSoarCommandMeta *signed_me
   for (size_t i = 0; i < sizeof(invalid)/sizeof(invalid[0]); ++i) {
     char id[128]; snprintf(id, sizeof(id), "auto-asurf-synthetic-invalid-%zu", i);
     edr_command_on_internal_envelope(id, "GET_ATTACK_SURFACE", (const uint8_t *)invalid[i], strlen(invalid[i]), NULL);
-#ifdef __linux__
     CHECK(edr_command_state_has_final(id, NULL) == 0);
-#else
-    memset(record, 0, sizeof(*record));
-    CHECK(edr_command_state_begin(id, "GET_ATTACK_SURFACE", NULL, NULL, record) == EDR_COMMAND_STATE_BEGIN_DUP_FINAL);
-    CHECK(record->execution_status == EdrCmdExecRejected && record->exit_code == 19);
-#endif
   }
   const char *payload = "{\"collection_group\":\"networkOnly\"}";
   EdrSoarCommandMeta forged = *signed_meta;
@@ -380,7 +361,6 @@ static void attack_surface_command_admission(const EdrSoarCommandMeta *signed_me
     }
     free(inbox);
   }
-  free(record);
 }
 
 static int command_result_scenario(const char *path) {
