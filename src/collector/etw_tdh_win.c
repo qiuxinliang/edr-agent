@@ -1036,17 +1036,26 @@ size_t edr_tdh_build_slot_payload_observed(PEVENT_RECORD rec, const char *prov_t
       {L"ProcessName", "module"},
       {L"ImageName", "module"},
       {L"AppName", "app_name"},
+      {L"appname", "app_name"},
       {L"ApplicationName", "app_name"},
       {L"ContentName", "path"},
+      {L"contentname", "path"},
       {L"Content", "amsi_content"},
       {L"Buffer", "amsi_content"},
       {L"ScriptContent", "script_content"},
       {L"ScanResult", "amsi_result"},
+      {L"scanResult", "amsi_result"},
       {L"Result", "amsi_result"},
       {L"Session", "amsi_session"},
+      {L"session", "amsi_session"},
       {L"OriginalSize", "amsi_size"},
+      {L"originalsize", "amsi_size"},
       {L"ContentSize", "amsi_size"},
+      {L"contentsize", "amsi_size"},
+      {L"ContentFiltered", "amsi_filtered"},
+      {L"contentFiltered", "amsi_filtered"},
       {L"Hash", "script_hash"},
+      {L"hash", "script_hash"},
   };
   static const EdrPropTry schannel_try[] = {
       {L"PID", "epid"},
@@ -1205,6 +1214,62 @@ size_t edr_tdh_build_slot_payload_observed(PEVENT_RECORD rec, const char *prov_t
     append_utf8((char *)out, out_cap, &off, "provider=Microsoft-Antimalware-Scan-Interface\n");
     edr_try_append_all(rec, amsi_try, sizeof(amsi_try) / sizeof(amsi_try[0]), line,
                        sizeof(line), (char *)out, out_cap, &off);
+    /* AMSI Event 1101 may expose `content` and `hash` as raw binary blobs rather than strings. */
+    {
+      static const PCWSTR hash_names[] = {L"hash", L"Hash"};
+      for (size_t hi = 0u; hi < 2u; hi++) {
+        PROPERTY_DATA_DESCRIPTOR pdd;
+        ULONG cb = 0u;
+        BYTE raw[64];
+        memset(&pdd, 0, sizeof(pdd));
+        pdd.PropertyName = (ULONGLONG)(ULONG_PTR)hash_names[hi];
+        pdd.ArrayIndex = ULONG_MAX;
+        if (EDR_TDH_GET_PROPERTY_SIZE(rec, 0, NULL, 1, &pdd, &cb) == ERROR_SUCCESS &&
+            cb > 0u && cb <= sizeof(raw) &&
+            EDR_TDH_GET_PROPERTY(rec, 0, NULL, 1, &pdd, cb, raw) == ERROR_SUCCESS) {
+          static const char kHex[] = "0123456789abcdef";
+          char hhex[129];
+          size_t hlen = cb > 32u ? 32u : (size_t)cb;
+          for (size_t j = 0u; j < hlen; j++) {
+            hhex[j * 2u] = kHex[(raw[j] >> 4) & 0x0fu];
+            hhex[j * 2u + 1u] = kHex[raw[j] & 0x0fu];
+          }
+          hhex[hlen * 2u] = '\0';
+          append_utf8((char *)out, out_cap, &off, "script_hash=%s\n", hhex);
+          break;
+        }
+      }
+    }
+    {
+      static const PCWSTR content_names[] = {L"content", L"Content"};
+      for (size_t ci = 0u; ci < 2u; ci++) {
+        PROPERTY_DATA_DESCRIPTOR pdd;
+        ULONG cb = 0u;
+        BYTE raw[512];
+        memset(&pdd, 0, sizeof(pdd));
+        pdd.PropertyName = (ULONGLONG)(ULONG_PTR)content_names[ci];
+        pdd.ArrayIndex = ULONG_MAX;
+        if (EDR_TDH_GET_PROPERTY_SIZE(rec, 0, NULL, 1, &pdd, &cb) == ERROR_SUCCESS && cb > 0u) {
+          ULONG rsz = cb > (ULONG)sizeof(raw) ? (ULONG)sizeof(raw) : cb;
+          if (EDR_TDH_GET_PROPERTY(rec, 0, NULL, 1, &pdd, rsz, raw) == ERROR_SUCCESS) {
+            char preview[256];
+            size_t p = 0u;
+            int looks_utf16 = (rsz >= 4u && raw[1] == 0u && raw[3] == 0u);
+            size_t step = looks_utf16 ? 2u : 1u;
+            for (size_t b = 0u; b < (size_t)rsz && p + 1u < sizeof(preview); b += step) {
+              unsigned char ch = raw[b];
+              if (ch == '\r' || ch == '\n' || ch == '\t') ch = ' ';
+              if (ch >= 0x20u && ch < 0x7fu) preview[p++] = (char)ch;
+            }
+            preview[p] = '\0';
+            if (preview[0]) {
+              append_utf8((char *)out, out_cap, &off, "amsi_content=%s\n", preview);
+            }
+          }
+          break;
+        }
+      }
+    }
   } else if (memcmp(g, &EDR_ETW_GUID_SCHANNEL, sizeof(GUID)) == 0) {
     append_utf8((char *)out, out_cap, &off, "sensor=tls_etw\n");
     append_utf8((char *)out, out_cap, &off, "provider=Microsoft-Windows-Schannel\n");

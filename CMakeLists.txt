@@ -582,6 +582,7 @@ set(EDR_AGENT_SOURCES
   src/command/shell_exec.c
   src/command/sha256.c
   src/response/response_actions.c
+  src/response/hash_blocklist.c
   src/response/response_file.c
   src/response/response_file_security.c
   src/response/response_forensic.c
@@ -589,8 +590,11 @@ set(EDR_AGENT_SOURCES
   src/forensic/forensic_path.c
   src/forensic/forensic_worker.c
   src/forensic/deep_collector.c
+  src/forensic/process_inspect.c
+  src/collector/amsi_etw_context.c
   src/shell/shell_session.c
   src/pmfe/pmfe_engine.c
+  src/pmfe/pmfe_export_diff.c
   src/pmfe/pmfe_target_policy.c
   src/pmfe/pmfe_idle_scanner.c
   src/pmfe/pmfe_evidence.c

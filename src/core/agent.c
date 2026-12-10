@@ -1781,7 +1781,7 @@ static int edr_agent_capability_manifest_json(const EdrAgent *agent,
                          (command_enabled_env && command_enabled_env[0] == '1') ||
                          (command_dangerous_env && command_dangerous_env[0] == '1');
   const int response_command_build = windows_native || inventory_native;
-  char response_command_capability[1024];
+  char response_command_capability[2048];
   if (edr_response_capability_manifest_json(response_command_build, dangerous_policy,
                                             response_command_capability,
                                             sizeof(response_command_capability)) < 0) {

@@ -45,6 +45,8 @@ typedef struct {
   uint8_t active;
 } StagingEntry;
 
+#define EDR_BASELINE_ADWIN_CAP 64u
+
 struct EdrLocalBaselineEngine {
   HstNode hst[EDR_BASELINE_HST_TREES][EDR_BASELINE_HST_NODES];
   uint32_t hst_latest_count;
@@ -73,10 +75,21 @@ struct EdrLocalBaselineEngine {
   int64_t frozen_since_ns;
   uint32_t frozen_clean_streak;
   uint32_t reserved_pad;
+
+  /* True two-subwindow ADWIN sliding telemetry (v3 checkpoint extension) */
+  float adwin_window[EDR_BASELINE_ADWIN_CAP];
+  uint32_t adwin_count;
+  uint32_t adwin_head;
+  float last_adwin_delta;
+  float adwin_threshold;
+  float last_pht_stat;
+  char last_drift_reason[32];
 };
 
 #define EDR_BASELINE_ENGINE_V1_BYTES \
   offsetof(struct EdrLocalBaselineEngine, frozen_since_ns)
+#define EDR_BASELINE_ENGINE_V2_BYTES \
+  offsetof(struct EdrLocalBaselineEngine, adwin_window)
 
 static uint64_t splitmix64(uint64_t *state) {
   uint64_t z = (*state += UINT64_C(0x9e3779b97f4a7c15));
@@ -99,6 +112,10 @@ size_t edr_local_baseline_memory_bytes(void) {
 
 size_t edr_local_baseline_v1_memory_bytes(void) {
   return EDR_BASELINE_ENGINE_V1_BYTES;
+}
+
+size_t edr_local_baseline_v2_memory_bytes(void) {
+  return EDR_BASELINE_ENGINE_V2_BYTES;
 }
 
 static int baseline_is_hex_char(unsigned char c) {
@@ -332,12 +349,68 @@ static void markov_update(EdrLocalBaselineEngine *eng, uint64_t parent, uint64_t
   eng->markov[slot].cohort_prior = 0.01f;
 }
 
-static int pht_update_and_check_drift(EdrLocalBaselineEngine *eng, double z) {
+static int adwin_and_pht_check_drift(EdrLocalBaselineEngine *eng, double z) {
   eng->pht_n++;
   eng->pht_mean += (z - eng->pht_mean) / (double)eng->pht_n;
   eng->pht_cum += (z - eng->pht_mean - 0.05);
   if (eng->pht_cum < eng->pht_min) eng->pht_min = eng->pht_cum;
-  return (eng->pht_n >= 20u && (eng->pht_cum - eng->pht_min) > 2.5) ? 1 : 0;
+  double pht_stat = eng->pht_cum - eng->pht_min;
+  eng->last_pht_stat = (float)pht_stat;
+
+  /* Update bounded ADWIN ring buffer and evaluate all valid two-subwindow splits. */
+  eng->adwin_window[eng->adwin_head % EDR_BASELINE_ADWIN_CAP] = (float)z;
+  eng->adwin_head++;
+  if (eng->adwin_count < EDR_BASELINE_ADWIN_CAP) {
+    eng->adwin_count++;
+  }
+
+  float max_diff = 0.0f;
+  float best_cut = 0.35f;
+  int adwin_hit = 0;
+  uint32_t n = eng->adwin_count;
+  if (n >= 16u) {
+    const double ln_4_over_delta = 7.600902459542082; /* ln(4 / 0.002) */
+    uint32_t oldest = (eng->adwin_head >= n) ? (eng->adwin_head - n) : 0u;
+    for (uint32_t n0 = 8u; n0 <= n - 8u; n0++) {
+      uint32_t n1 = n - n0;
+      double s0 = 0.0, s1 = 0.0;
+      for (uint32_t i = 0u; i < n0; i++) {
+        s0 += (double)eng->adwin_window[(oldest + i) % EDR_BASELINE_ADWIN_CAP];
+      }
+      for (uint32_t i = n0; i < n; i++) {
+        s1 += (double)eng->adwin_window[(oldest + i) % EDR_BASELINE_ADWIN_CAP];
+      }
+      double mu0 = s0 / (double)n0;
+      double mu1 = s1 / (double)n1;
+      double diff = fabs(mu1 - mu0);
+      double inv_m = (1.0 / (double)n0) + (1.0 / (double)n1);
+      double eps_cut = sqrt(0.5 * inv_m * ln_4_over_delta);
+      if ((float)diff > max_diff) {
+        max_diff = (float)diff;
+        best_cut = (float)eps_cut;
+      }
+      if (diff > eps_cut) {
+        adwin_hit = 1;
+        /* Shrink older window half upon confirmed ADWIN change cut. */
+        eng->adwin_count = n1;
+        break;
+      }
+    }
+  }
+  eng->last_adwin_delta = max_diff;
+  eng->adwin_threshold = best_cut;
+
+  int pht_hit = (eng->pht_n >= 20u && pht_stat > 2.5) ? 1 : 0;
+  if (adwin_hit && pht_hit) {
+    snprintf(eng->last_drift_reason, sizeof(eng->last_drift_reason), "%s", "adwin+pht");
+  } else if (adwin_hit) {
+    snprintf(eng->last_drift_reason, sizeof(eng->last_drift_reason), "%s", "adwin_hoeffding_cut");
+  } else if (pht_hit) {
+    snprintf(eng->last_drift_reason, sizeof(eng->last_drift_reason), "%s", "page_hinkley");
+  } else {
+    snprintf(eng->last_drift_reason, sizeof(eng->last_drift_reason), "%s", "none");
+  }
+  return (adwin_hit || pht_hit) ? 1 : 0;
 }
 
 void edr_local_baseline_evaluate_with_delay(EdrLocalBaselineEngine *eng,
@@ -392,13 +465,18 @@ void edr_local_baseline_evaluate_with_delay(EdrLocalBaselineEngine *eng,
         eng->pht_cum = 0.0;
         eng->pht_min = 0.0;
         eng->pht_n = 0u;
+        eng->adwin_count = 0u;
+        eng->adwin_head = 0u;
+        eng->last_adwin_delta = 0.0f;
+        eng->last_pht_stat = 0.0f;
+        snprintf(eng->last_drift_reason, sizeof(eng->last_drift_reason), "%s", "recovered");
         eng->frozen_since_ns = 0;
         eng->frozen_clean_streak = 0u;
         eng->state = EDR_BASELINE_STATE_ADAPTIVE_ACTIVE;
       }
     }
   } else if ((eng->matured_samples >= 512u || obs->hard_ioa_score > 0.0f) &&
-             pht_update_and_check_drift(eng, (double)out->total_score)) {
+             adwin_and_pht_check_drift(eng, (double)out->total_score)) {
     out->drift_triggered = 1u;
     if (obs->maintenance_or_signed_update) {
       eng->state = EDR_BASELINE_STATE_BENIGN_DRIFT_ADAPTING;
@@ -520,6 +598,22 @@ uint32_t edr_local_baseline_matured_samples(const EdrLocalBaselineEngine *eng) {
   return eng ? eng->matured_samples : 0u;
 }
 
+float edr_local_baseline_last_adwin_delta(const EdrLocalBaselineEngine *eng) {
+  return eng ? eng->last_adwin_delta : 0.0f;
+}
+
+float edr_local_baseline_adwin_threshold(const EdrLocalBaselineEngine *eng) {
+  return (eng && eng->adwin_threshold > 0.0f) ? eng->adwin_threshold : 0.35f;
+}
+
+float edr_local_baseline_last_pht_stat(const EdrLocalBaselineEngine *eng) {
+  return eng ? eng->last_pht_stat : 0.0f;
+}
+
+const char *edr_local_baseline_last_drift_reason(const EdrLocalBaselineEngine *eng) {
+  return (eng && eng->last_drift_reason[0]) ? eng->last_drift_reason : "none";
+}
+
 #define EDR_BASELINE_CKPT_MAGIC   0x45445242u /* "EDRB" */
 #define EDR_BASELINE_CKPT_VERSION 1u
 
@@ -595,9 +689,11 @@ int edr_local_baseline_load_file(EdrLocalBaselineEngine *eng, const char *path) 
   }
   size_t cur_sz = sizeof(EdrLocalBaselineEngine);
   size_t v1_sz = EDR_BASELINE_ENGINE_V1_BYTES;
+  size_t v2_sz = EDR_BASELINE_ENGINE_V2_BYTES;
   if (hdr.magic != EDR_BASELINE_CKPT_MAGIC ||
       hdr.version != EDR_BASELINE_CKPT_VERSION ||
       (hdr.payload_bytes != (uint64_t)cur_sz &&
+       hdr.payload_bytes != (uint64_t)v2_sz &&
        hdr.payload_bytes != (uint64_t)v1_sz)) {
     fclose(fp);
     return -4;

@@ -95,8 +95,13 @@ typedef struct {
   char peak_process[64];
   uint8_t last_drift_triggered;
   uint8_t sidecar_open;
+  uint8_t sidecar_encrypted;
   uint8_t warmup_ready;
   uint32_t top_anomaly_count;
+  float last_adwin_delta;
+  float adwin_threshold;
+  float last_pht_stat;
+  char last_drift_reason[32];
   EdrBaselineState state;
 } EdrLocalBaselineRuntimeStats;
 

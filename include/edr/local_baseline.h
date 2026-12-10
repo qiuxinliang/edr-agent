@@ -77,8 +77,13 @@ void edr_local_baseline_destroy(EdrLocalBaselineEngine *eng);
 
 size_t edr_local_baseline_memory_bytes(void);
 size_t edr_local_baseline_v1_memory_bytes(void);
+size_t edr_local_baseline_v2_memory_bytes(void);
 uint64_t edr_local_baseline_hash_normalized(const char *s);
 const char *edr_local_baseline_state_name(EdrBaselineState state);
+float edr_local_baseline_last_adwin_delta(const EdrLocalBaselineEngine *eng);
+float edr_local_baseline_adwin_threshold(const EdrLocalBaselineEngine *eng);
+float edr_local_baseline_last_pht_stat(const EdrLocalBaselineEngine *eng);
+const char *edr_local_baseline_last_drift_reason(const EdrLocalBaselineEngine *eng);
 
 /* 评估一条行为观测并按抗投毒门控决定是否进入 Staging 队列 */
 void edr_local_baseline_evaluate(EdrLocalBaselineEngine *eng,

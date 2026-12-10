@@ -33,6 +33,7 @@
 #include "edr/ingest_http.h"
 #include "edr/local_evidence_cache.h"
 #include "edr/local_baseline_sidecar.h"
+#include "edr/hash_blocklist.h"
 #include "edr/resource.h"
 #include "edr/self_protect.h"
 #include "edr/watchdog.h"
@@ -612,6 +613,7 @@ static int edr_agent_run_main(const char *config) {
       const char *cohort = (ac && ac->local_baseline.cohort_tag[0]) ? ac->local_baseline.cohort_tag : "default";
       edr_local_baseline_runtime_apply_config(ac);
       (void)edr_local_baseline_runtime_init(b_ref, cohort);
+      (void)edr_hash_blocklist_init(NULL);
     }
   }
   edr_command_bind_config(edr_agent_get_config(agent));

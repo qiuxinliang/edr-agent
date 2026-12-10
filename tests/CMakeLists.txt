@@ -2969,6 +2969,50 @@ target_include_directories(test_tuf_verify PRIVATE ${CMAKE_SOURCE_DIR}/include)
 edr_apply_test_warnings(test_tuf_verify)
 add_test(NAME tuf_verify_contract COMMAND test_tuf_verify)
 
+if(SQLite3_FOUND)
+  add_executable(test_native_v5_capabilities
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_native_v5_capabilities.c
+    ${CMAKE_SOURCE_DIR}/src/core/response_capability_manifest.c
+    ${CMAKE_SOURCE_DIR}/src/command/command_contract.c
+    ${CMAKE_SOURCE_DIR}/src/command/command_registry.c
+    ${CMAKE_SOURCE_DIR}/src/command/command_process.c
+    ${CMAKE_SOURCE_DIR}/src/command/command_util.c
+    ${CMAKE_SOURCE_DIR}/src/command/command_state.c
+    ${CMAKE_SOURCE_DIR}/src/command/sha256.c
+    ${CMAKE_SOURCE_DIR}/src/response/hash_blocklist.c
+    ${CMAKE_SOURCE_DIR}/src/preprocess/detection_decision.c
+    ${CMAKE_SOURCE_DIR}/src/preprocess/detection_profile.c
+    ${CMAKE_SOURCE_DIR}/src/preprocess/behavior_record.c
+    ${CMAKE_SOURCE_DIR}/src/detection/policy_v2.c
+    ${CMAKE_SOURCE_DIR}/src/pmfe/pmfe_export_diff.c
+    ${CMAKE_SOURCE_DIR}/src/forensic/process_inspect.c
+    ${CMAKE_SOURCE_DIR}/src/collector/amsi_etw_context.c
+    ${CMAKE_SOURCE_DIR}/src/storage/local_baseline.c
+    ${CMAKE_SOURCE_DIR}/src/storage/local_baseline_sidecar.c
+    ${CMAKE_SOURCE_DIR}/third_party/cjson/cJSON.c)
+  target_include_directories(test_native_v5_capabilities PRIVATE
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party/cjson)
+  target_compile_definitions(test_native_v5_capabilities PRIVATE EDR_HAVE_SQLITE=1)
+  if(TARGET SQLite3::SQLite3)
+    target_link_libraries(test_native_v5_capabilities PRIVATE SQLite3::SQLite3)
+  else()
+    target_link_libraries(test_native_v5_capabilities PRIVATE SQLite::SQLite3)
+  endif()
+  if(OpenSSL_FOUND)
+    target_compile_definitions(test_native_v5_capabilities PRIVATE EDR_HAVE_OPENSSL_FL=1)
+    target_link_libraries(test_native_v5_capabilities PRIVATE OpenSSL::Crypto)
+  endif()
+  target_link_libraries(test_native_v5_capabilities PRIVATE Threads::Threads edr_egress_policy)
+  if(UNIX)
+    target_link_libraries(test_native_v5_capabilities PRIVATE m)
+  endif()
+  if(WIN32)
+    target_link_libraries(test_native_v5_capabilities PRIVATE advapi32 ws2_32 psapi)
+  endif()
+  edr_apply_test_warnings(test_native_v5_capabilities)
+  add_test(NAME native_v5_capabilities COMMAND test_native_v5_capabilities WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+endif()
+
 add_executable(test_spki_pinning
   ${CMAKE_CURRENT_SOURCE_DIR}/test_spki_pinning.c
   ${CMAKE_SOURCE_DIR}/src/transport/spki_pinning.c)

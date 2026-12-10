@@ -43,6 +43,8 @@
 #include "edr/preprocess.h"
 #include "edr/response.h"
 #include "edr/response_utils.h"
+#include "edr/hash_blocklist.h"
+#include "edr/process_inspect.h"
 #include "edr/process_generation.h"
 #include "edr/resource.h"
 #include "edr/transport_v2.h"
@@ -5838,6 +5840,21 @@ static char *pmfe_completion_result_json(PmfeCompletion *completion) {
         "process_level_correlation_not_region_writer_attribution");
   }
   cJSON *artifacts = cJSON_AddArrayToObject(root, "artifacts");
+  if (r->inline_hook_count > 0u) {
+    cJSON *hooks = cJSON_AddArrayToObject(root, "inline_hook_diffs");
+    for (uint8_t hi = 0u; hi < r->inline_hook_count && hi < EDR_PMFE_MAX_INLINE_HOOKS; hi++) {
+      const EdrPmfeInlineHookResult *hk = &r->inline_hooks[hi];
+      cJSON *item = cJSON_CreateObject();
+      cJSON_AddStringToObject(item, "module", hk->module_name);
+      cJSON_AddStringToObject(item, "symbol", hk->symbol_name);
+      cJSON_AddNumberToObject(item, "exportRva", (double)hk->export_rva);
+      cJSON_AddNumberToObject(item, "firstDiffOffset", (double)hk->first_diff_offset);
+      cJSON_AddStringToObject(item, "cleanHex", hk->clean_hex);
+      cJSON_AddStringToObject(item, "patchedHex", hk->patched_hex);
+      cJSON_AddStringToObject(item, "classification", hk->classification);
+      cJSON_AddItemToArray(hooks, item);
+    }
+  }
   cJSON *regions = cJSON_AddArrayToObject(root, "regions");
   int upload_failed = 0;
   for (uint8_t i = 0; i < r->region_count && i < EDR_PMFE_MAX_REGIONS; i++) {
@@ -6417,6 +6434,49 @@ void edr_command_execute_received_envelope(const char *command_id, const char *c
       if (status == EdrCmdExecOk) s_exec_ok++;
       else if (status == EdrCmdExecRejected) s_rejected++;
       else s_exec_fail++;
+      return;
+    }
+    case EDR_COMMAND_KIND_KILL_PROCESS_TREE: {
+      EdrCommandExecutionStatus status = edr_command_kill_process_tree(id, payload, payload_len, sm);
+      if (status == EdrCmdExecOk) s_exec_ok++;
+      else if (status == EdrCmdExecRejected) s_rejected++;
+      else s_exec_fail++;
+      return;
+    }
+    case EDR_COMMAND_KIND_BLOCK_HASH: {
+      EdrCommandExecutionStatus status = edr_command_block_hash(id, payload, payload_len, sm);
+      if (status == EdrCmdExecOk) s_exec_ok++;
+      else if (status == EdrCmdExecRejected) s_rejected++;
+      else s_exec_fail++;
+      return;
+    }
+    case EDR_COMMAND_KIND_UNBLOCK_HASH: {
+      EdrCommandExecutionStatus status = edr_command_unblock_hash(id, payload, payload_len, sm);
+      if (status == EdrCmdExecOk) s_exec_ok++;
+      else if (status == EdrCmdExecRejected) s_rejected++;
+      else s_exec_fail++;
+      return;
+    }
+    case EDR_COMMAND_KIND_PROCESS_INSPECT: {
+      uint32_t pid = 0u;
+      uint64_t creation = 0u;
+      cJSON *root = payload ? cJSON_ParseWithLength((const char *)payload, payload_len) : NULL;
+      const cJSON *pv = cJSON_GetObjectItemCaseSensitive(root, "pid");
+      const cJSON *cv = cJSON_GetObjectItemCaseSensitive(root, "process_creation_filetime_100ns");
+      if (cJSON_IsNumber(pv) && pv->valuedouble > 0) pid = (uint32_t)pv->valuedouble;
+      if (cJSON_IsString(cv) && cv->valuestring[0]) creation = strtoull(cv->valuestring, NULL, 10);
+      cJSON_Delete(root);
+      char inspect_json[16384];
+      int irc = edr_process_inspect_json(pid, creation, inspect_json, sizeof(inspect_json));
+      if (irc == 0) {
+        s_handled++;
+        s_exec_ok++;
+        edr_command_emit_always_typed(id, "rtr_process_inspect", sm, EdrCmdExecOk, 0, inspect_json);
+      } else {
+        s_exec_fail++;
+        edr_command_emit_always_typed(id, "rtr_process_inspect", sm, EdrCmdExecFailed, irc,
+                                      inspect_json[0] ? inspect_json : "process_inspect_failed");
+      }
       return;
     }
     case EDR_COMMAND_KIND_COLLECT_FORENSIC:

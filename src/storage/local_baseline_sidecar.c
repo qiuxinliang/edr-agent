@@ -17,9 +17,17 @@
 #include <sqlite3.h>
 #endif
 
+#if defined(EDR_HAVE_OPENSSL_FL) || defined(EDR_HAVE_OPENSSL_HTTP)
+#include <openssl/evp.h>
+#include <openssl/rand.h>
+#define EDR_BASELINE_HAVE_AES_GCM 1
+#endif
+
 struct EdrLocalBaselineSidecar {
 #ifdef EDR_HAVE_SQLITE
   sqlite3 *db;
+  uint8_t enc_key[32];
+  uint8_t enc_enabled;
 #else
   int unused;
 #endif
@@ -29,7 +37,150 @@ static int64_t baseline_now_ns(void) {
   return (int64_t)time(NULL) * 1000000000LL;
 }
 
+static const char kSidecarEncMagic[8] = {'E', 'D', 'R', 'B', 'E', 'N', 'C', '1'};
+
 #ifdef EDR_HAVE_SQLITE
+#ifdef EDR_BASELINE_HAVE_AES_GCM
+static int sidecar_hex_val(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+  if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+  return -1;
+}
+#endif
+
+static void sidecar_init_crypto(EdrLocalBaselineSidecar *sc, const char *db_path) {
+  sc->enc_enabled = 0u;
+  memset(sc->enc_key, 0, sizeof(sc->enc_key));
+#ifdef EDR_BASELINE_HAVE_AES_GCM
+  const char *hex = getenv("EDR_BASELINE_KEY_HEX");
+  const char *enc_flag = getenv("EDR_BASELINE_SIDECAR_ENCRYPT");
+  if (hex && strlen(hex) == 64u) {
+    int ok = 1;
+    for (size_t i = 0u; i < 32u; i++) {
+      int hi = sidecar_hex_val(hex[i * 2u]);
+      int lo = sidecar_hex_val(hex[i * 2u + 1u]);
+      if (hi < 0 || lo < 0) {
+        ok = 0;
+        break;
+      }
+      sc->enc_key[i] = (uint8_t)((hi << 4) | lo);
+    }
+    if (ok) {
+      sc->enc_enabled = 1u;
+      return;
+    }
+    memset(sc->enc_key, 0, sizeof(sc->enc_key));
+  }
+  if (enc_flag && strcmp(enc_flag, "1") == 0 && db_path && db_path[0]) {
+    char key_path[640];
+    snprintf(key_path, sizeof(key_path), "%s.key", db_path);
+    FILE *rf = fopen(key_path, "rb");
+    if (rf) {
+      size_t nr = fread(sc->enc_key, 1u, sizeof(sc->enc_key), rf);
+      fclose(rf);
+      if (nr == sizeof(sc->enc_key)) {
+        sc->enc_enabled = 1u;
+        return;
+      }
+    }
+    if (RAND_bytes(sc->enc_key, (int)sizeof(sc->enc_key)) == 1) {
+      FILE *wf = fopen(key_path, "wb");
+      if (wf) {
+        if (fwrite(sc->enc_key, 1u, sizeof(sc->enc_key), wf) == sizeof(sc->enc_key)) {
+          sc->enc_enabled = 1u;
+        }
+        fclose(wf);
+      }
+    }
+  }
+#else
+  (void)db_path;
+#endif
+}
+
+static int sidecar_seal_blob(const EdrLocalBaselineSidecar *sc, const void *plain, size_t plain_len,
+                             uint8_t **out_buf, size_t *out_len) {
+  *out_buf = NULL;
+  *out_len = 0u;
+#ifdef EDR_BASELINE_HAVE_AES_GCM
+  if (!sc || !sc->enc_enabled || !plain || plain_len == 0u) return 1;
+  uint8_t iv[12];
+  if (RAND_bytes(iv, (int)sizeof(iv)) != 1) return -1;
+  uint8_t *buf = (uint8_t *)malloc(8u + 12u + 16u + plain_len);
+  if (!buf) return -1;
+  memcpy(buf, kSidecarEncMagic, 8u);
+  memcpy(buf + 8u, iv, 12u);
+  EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+  if (!ctx) {
+    free(buf);
+    return -1;
+  }
+  int len = 0, total = 0;
+  int ok = EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) == 1 &&
+           EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, NULL) == 1 &&
+           EVP_EncryptInit_ex(ctx, NULL, NULL, sc->enc_key, iv) == 1 &&
+           EVP_EncryptUpdate(ctx, buf + 8u + 12u + 16u, &len, (const uint8_t *)plain, (int)plain_len) == 1;
+  total = len;
+  if (ok) ok = EVP_EncryptFinal_ex(ctx, buf + 8u + 12u + 16u + total, &len) == 1;
+  total += len;
+  if (ok) ok = EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, buf + 8u + 12u) == 1;
+  EVP_CIPHER_CTX_free(ctx);
+  if (!ok || (size_t)total != plain_len) {
+    free(buf);
+    return -1;
+  }
+  *out_buf = buf;
+  *out_len = 8u + 12u + 16u + (size_t)total;
+  return 0;
+#else
+  (void)sc; (void)plain; (void)plain_len;
+  return 1;
+#endif
+}
+
+static int sidecar_open_blob(const EdrLocalBaselineSidecar *sc, const uint8_t *raw, size_t raw_len,
+                             uint8_t **out_plain, size_t *out_len) {
+  *out_plain = NULL;
+  *out_len = 0u;
+  if (!raw || raw_len < 8u || memcmp(raw, kSidecarEncMagic, 8u) != 0) return 1;
+#ifdef EDR_BASELINE_HAVE_AES_GCM
+  if (!sc || !sc->enc_enabled || raw_len <= 8u + 12u + 16u) return -1;
+  size_t ct_len = raw_len - (8u + 12u + 16u);
+  uint8_t *plain = (uint8_t *)malloc(ct_len);
+  if (!plain) return -1;
+  const uint8_t *iv = raw + 8u;
+  uint8_t tag[16];
+  memcpy(tag, raw + 8u + 12u, 16u);
+  const uint8_t *ct = raw + 8u + 12u + 16u;
+  EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+  if (!ctx) {
+    free(plain);
+    return -1;
+  }
+  int len = 0, total = 0;
+  int ok = EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) == 1 &&
+           EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, NULL) == 1 &&
+           EVP_DecryptInit_ex(ctx, NULL, NULL, sc->enc_key, iv) == 1 &&
+           EVP_DecryptUpdate(ctx, plain, &len, ct, (int)ct_len) == 1;
+  total = len;
+  if (ok) ok = EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16, tag) == 1;
+  if (ok) ok = EVP_DecryptFinal_ex(ctx, plain + total, &len) == 1;
+  total += len;
+  EVP_CIPHER_CTX_free(ctx);
+  if (!ok || (size_t)total != ct_len) {
+    memset(plain, 0, ct_len);
+    free(plain);
+    return -2;
+  }
+  *out_plain = plain;
+  *out_len = (size_t)total;
+  return 0;
+#else
+  (void)sc; (void)raw_len;
+  return -1;
+#endif
+}
 
 static uint64_t sidecar_fnv1a_64(const void *data, size_t len) {
   const uint8_t *p = (const uint8_t *)data;
@@ -121,6 +272,7 @@ EdrLocalBaselineSidecar *edr_baseline_sidecar_open(const char *db_path) {
       (void)sqlite3_wal_checkpoint_v2(sc->db, NULL, SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL);
     }
   }
+  sidecar_init_crypto(sc, db_path);
   return sc;
 }
 
@@ -128,6 +280,7 @@ void edr_baseline_sidecar_close(EdrLocalBaselineSidecar *sc) {
   if (!sc) {
     return;
   }
+  memset(sc->enc_key, 0, sizeof(sc->enc_key));
   if (sc->db) {
     sqlite3_close(sc->db);
   }
@@ -146,6 +299,13 @@ int edr_baseline_sidecar_save_checkpoint(EdrLocalBaselineSidecar *sc,
   snprintf(anchor, sizeof(anchor), "%016llx",
            (unsigned long long)sidecar_fnv1a_64(eng, sz));
 
+  uint8_t *sealed = NULL;
+  size_t sealed_len = 0u;
+  int seal_rc = sidecar_seal_blob(sc, eng, sz, &sealed, &sealed_len);
+  if (seal_rc < 0) {
+    return -2;
+  }
+
   const char *sql =
       "INSERT INTO baseline_checkpoint(id, cohort_tag, state, engine_blob, updated_ns, anchor_hash) "
       "VALUES(1, ?, ?, ?, ?, ?) "
@@ -155,16 +315,19 @@ int edr_baseline_sidecar_save_checkpoint(EdrLocalBaselineSidecar *sc,
       "  anchor_hash=excluded.anchor_hash;";
   sqlite3_stmt *stmt = NULL;
   if (sqlite3_prepare_v2(sc->db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    free(sealed);
     return -2;
   }
   sqlite3_bind_text(stmt, 1, cohort_tag, -1, SQLITE_TRANSIENT);
   sqlite3_bind_text(stmt, 2, state_to_str(edr_local_baseline_get_state(eng)), -1, SQLITE_STATIC);
-  sqlite3_bind_blob(stmt, 3, eng, (int)sz, SQLITE_TRANSIENT);
+  sqlite3_bind_blob(stmt, 3, sealed ? (const void *)sealed : (const void *)eng,
+                    sealed ? (int)sealed_len : (int)sz, SQLITE_TRANSIENT);
   sqlite3_bind_int64(stmt, 4, now_ns);
   sqlite3_bind_text(stmt, 5, anchor, -1, SQLITE_TRANSIENT);
 
   int rc = sqlite3_step(stmt);
   sqlite3_finalize(stmt);
+  free(sealed);
   if (rc != SQLITE_DONE) {
     return -3;
   }
@@ -205,21 +368,36 @@ int edr_baseline_sidecar_load_checkpoint(EdrLocalBaselineSidecar *sc,
 
   size_t expected_sz = edr_local_baseline_memory_bytes();
   size_t v1_sz = edr_local_baseline_v1_memory_bytes();
-  size_t load_sz = (size_t)blob_bytes;
-  if (!blob || blob_bytes <= 0 ||
-      (load_sz != expected_sz && load_sz != v1_sz) || !anchor) {
+  size_t v2_sz = edr_local_baseline_v2_memory_bytes();
+  if (!blob || blob_bytes <= 0 || !anchor) {
+    sqlite3_finalize(stmt);
+    return -4;
+  }
+  uint8_t *opened = NULL;
+  size_t opened_len = 0u;
+  int open_rc = sidecar_open_blob(sc, (const uint8_t *)blob, (size_t)blob_bytes, &opened, &opened_len);
+  if (open_rc < 0) {
+    sqlite3_finalize(stmt);
+    return -5;
+  }
+  const void *plain_ptr = opened ? (const void *)opened : blob;
+  size_t load_sz = opened ? opened_len : (size_t)blob_bytes;
+  if (load_sz != expected_sz && load_sz != v2_sz && load_sz != v1_sz) {
+    free(opened);
     sqlite3_finalize(stmt);
     return -4;
   }
   char actual_anchor[32];
   snprintf(actual_anchor, sizeof(actual_anchor), "%016llx",
-           (unsigned long long)sidecar_fnv1a_64(blob, load_sz));
+           (unsigned long long)sidecar_fnv1a_64(plain_ptr, load_sz));
   if (strcmp(actual_anchor, (const char *)anchor) != 0) {
+    free(opened);
     sqlite3_finalize(stmt);
     return -5; /* tampered checkpoint */
   }
   memset(eng, 0, expected_sz);
-  memcpy(eng, blob, load_sz);
+  memcpy(eng, plain_ptr, load_sz);
+  free(opened);
   if (out_cohort_tag && out_cohort_cap > 0u) {
     snprintf(out_cohort_tag, out_cohort_cap, "%s", cohort ? (const char *)cohort : "");
   }
@@ -792,6 +970,14 @@ int edr_local_baseline_runtime_evaluate_detail(const EdrBaselineObservation *obs
   s_rt_stats.last_cms_score = out->cms_score;
   s_rt_stats.last_drift_triggered = out->drift_triggered;
   s_rt_stats.state = out->state;
+  s_rt_stats.last_adwin_delta = edr_local_baseline_last_adwin_delta(s_rt_eng);
+  s_rt_stats.adwin_threshold = edr_local_baseline_adwin_threshold(s_rt_eng);
+  s_rt_stats.last_pht_stat = edr_local_baseline_last_pht_stat(s_rt_eng);
+  snprintf(s_rt_stats.last_drift_reason, sizeof(s_rt_stats.last_drift_reason), "%s",
+           edr_local_baseline_last_drift_reason(s_rt_eng));
+#ifdef EDR_HAVE_SQLITE
+  s_rt_stats.sidecar_encrypted = (s_rt_sc && s_rt_sc->enc_enabled) ? 1u : 0u;
+#endif
   /* Strict warmup silence gate: stay silent until HS-Trees has completed >= 2
    * full windows (512 matured samples), then require multi-dimensional anomaly
    * confirmation to keep steady-state FPR < 0.5%. */
@@ -977,6 +1163,11 @@ int edr_local_baseline_runtime_snapshot_json(char *out, size_t out_cap) {
       "\"peak_process\":\"%s\","
       "\"peak_event_ns\":%lld,"
       "\"last_drift_triggered\":%s,"
+      "\"adwin_delta\":%.4f,"
+      "\"adwin_threshold\":%.4f,"
+      "\"page_hinkley_stat\":%.4f,"
+      "\"drift_reason\":\"%s\","
+      "\"sidecar_encrypted\":%s,"
       "\"last_event_ns\":%lld,"
       "\"last_checkpoint_ns\":%lld,"
       "\"top_anomalies\":[",
@@ -1004,6 +1195,15 @@ int edr_local_baseline_runtime_snapshot_json(char *out, size_t out_cap) {
       s_rt_stats.peak_process,
       (long long)s_rt_stats.peak_event_ns,
       s_rt_stats.last_drift_triggered ? "true" : "false",
+      (double)edr_local_baseline_last_adwin_delta(s_rt_eng),
+      (double)edr_local_baseline_adwin_threshold(s_rt_eng),
+      (double)edr_local_baseline_last_pht_stat(s_rt_eng),
+      edr_local_baseline_last_drift_reason(s_rt_eng),
+#ifdef EDR_HAVE_SQLITE
+      (s_rt_sc && s_rt_sc->enc_enabled) ? "true" : "false",
+#else
+      "false",
+#endif
       (long long)s_rt_stats.last_event_ns,
       (long long)s_rt_stats.last_checkpoint_ns);
   if (n < 0 || (size_t)n >= out_cap - 4u) {

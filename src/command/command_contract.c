@@ -97,6 +97,30 @@ static const CommandFieldRule k_kill_rules[] = {
     RULE("process_creation_filetime_100ns", FIELD_STRING, 1, 0, 0, 20, 0),
 };
 
+static const CommandFieldRule k_kill_tree_rules[] = {
+    RULE("pid", FIELD_NUMBER, 1, 1, 4294967295.0, 0, 0),
+    RULE("process_creation_filetime_100ns", FIELD_STRING, 1, 0, 0, 20, 0),
+    RULE("max_nodes", FIELD_NUMBER, 0, 1, 64, 0, 0),
+    RULE("descendants", FIELD_ARRAY, 0, 0, 0, 0, 64),
+};
+
+static const CommandFieldRule k_block_hash_rules[] = {
+    RULE("sha256", FIELD_STRING, 1, 0, 0, 64, 0),
+    RULE("policy_version", FIELD_STRING, 0, 0, 0, 64, 0),
+    RULE("rule_id", FIELD_STRING, 0, 0, 0, 64, 0),
+    RULE("target_path", FIELD_STRING, 0, 0, 0, 512, 0),
+    RULE("ttl_seconds", FIELD_NUMBER, 0, 1, 31536000, 0, 0),
+};
+
+static const CommandFieldRule k_unblock_hash_rules[] = {
+    RULE("sha256", FIELD_STRING, 1, 0, 0, 64, 0),
+};
+
+static const CommandFieldRule k_process_inspect_rules[] = {
+    RULE("pid", FIELD_NUMBER, 1, 1, 4294967295.0, 0, 0),
+    RULE("process_creation_filetime_100ns", FIELD_STRING, 0, 0, 0, 20, 0),
+};
+
 static const CommandFieldRule k_memory_rules[] = {
     RULE("pid", FIELD_NUMBER, 1, 1, 4294967295.0, 0, 0),
     RULE("full", FIELD_BOOL | FIELD_NUMBER, 0, 0, 1, 0, 0),
@@ -419,6 +443,14 @@ static void command_rules(EdrCommandKind kind, const CommandFieldRule **rules,
       *rules = k_telemetry_rules; *count = COUNT_OF(k_telemetry_rules); break;
     case EDR_COMMAND_KIND_KILL_PROCESS:
       *rules = k_kill_rules; *count = COUNT_OF(k_kill_rules); break;
+    case EDR_COMMAND_KIND_KILL_PROCESS_TREE:
+      *rules = k_kill_tree_rules; *count = COUNT_OF(k_kill_tree_rules); break;
+    case EDR_COMMAND_KIND_BLOCK_HASH:
+      *rules = k_block_hash_rules; *count = COUNT_OF(k_block_hash_rules); break;
+    case EDR_COMMAND_KIND_UNBLOCK_HASH:
+      *rules = k_unblock_hash_rules; *count = COUNT_OF(k_unblock_hash_rules); break;
+    case EDR_COMMAND_KIND_PROCESS_INSPECT:
+      *rules = k_process_inspect_rules; *count = COUNT_OF(k_process_inspect_rules); break;
     case EDR_COMMAND_KIND_PMFE_SCAN:
       *rules = k_pmfe_rules; *count = COUNT_OF(k_pmfe_rules); break;
     case EDR_COMMAND_KIND_MEMORY_DUMP:
@@ -737,6 +769,12 @@ static int validate_semantics(EdrCommandKind kind, const cJSON *root,
           strlen(id->valuestring) > 128u) {
         return contract_fail(reason, reason_cap, "yara rule_ids must contain non-empty strings");
       }
+    }
+  }
+  if ((kind == EDR_COMMAND_KIND_BLOCK_HASH || kind == EDR_COMMAND_KIND_UNBLOCK_HASH)) {
+    const char *sha = contract_string(root, "sha256");
+    if (!sha[0] || strlen(sha) != 64u || strspn(sha, "0123456789abcdefABCDEF") != 64u) {
+      return contract_fail(reason, reason_cap, "sha256 must contain 64 hex characters");
     }
   }
   if (kind == EDR_COMMAND_KIND_RESTORE_FILE) {

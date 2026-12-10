@@ -2512,6 +2512,12 @@ failed:
   free(full);
 }
 
+static EdrHashBlocklistLookupFn s_hash_blocklist_fn = NULL;
+
+void edr_detection_register_hash_blocklist_fn(EdrHashBlocklistLookupFn fn) {
+  s_hash_blocklist_fn = fn;
+}
+
 void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
     EdrDetectionDecision *out, int p0_proven_miss) {
   if (!out) {
@@ -2816,6 +2822,19 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
     r->priority = 0u;
   } else if (ransom_chain.score >= chain_candidate_score && r->priority > 1u) {
     r->priority = 1u;
+  }
+  if (s_hash_blocklist_fn && r->exe_hash[0]) {
+    char hb_rule[64];
+    if (s_hash_blocklist_fn(r->exe_hash, r->event_time_ns / 1000000LL, hb_rule, sizeof(hb_rule))) {
+      r->priority = 0u;
+      out->suppress = 0u;
+      out->drop = 0u;
+      if (score < 0.99f) {
+        score = 0.99f;
+        out->confidence = 0.99f;
+      }
+      add_reason(out->reason, sizeof(out->reason), "sha256_blocklist_hit");
+    }
   }
   if (out->reason[0] == '\0') {
     snprintf(out->reason, sizeof(out->reason), "%s", "baseline");

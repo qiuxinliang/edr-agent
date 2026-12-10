@@ -43,6 +43,16 @@ static const EdrCommandAlias k_commands[] = {
             EDR_COMMAND_FLAG_DANGEROUS, EDR_COMMAND_PAYLOAD_PID),
     COMMAND("kill", EDR_COMMAND_KIND_KILL_PROCESS, "kill_process",
             EDR_COMMAND_FLAG_DANGEROUS, EDR_COMMAND_PAYLOAD_PID),
+    COMMAND("kill_process_tree", EDR_COMMAND_KIND_KILL_PROCESS_TREE, "kill_process_tree",
+            EDR_COMMAND_FLAG_DANGEROUS, EDR_COMMAND_PAYLOAD_KILL_TREE),
+    COMMAND("block_hash", EDR_COMMAND_KIND_BLOCK_HASH, "block_hash",
+            EDR_COMMAND_FLAG_DANGEROUS, EDR_COMMAND_PAYLOAD_BLOCK_HASH),
+    COMMAND("unblock_hash", EDR_COMMAND_KIND_UNBLOCK_HASH, "unblock_hash",
+            EDR_COMMAND_FLAG_DANGEROUS, EDR_COMMAND_PAYLOAD_BLOCK_HASH),
+    COMMAND("rtr_process_inspect", EDR_COMMAND_KIND_PROCESS_INSPECT, "rtr_process_inspect", 0,
+            EDR_COMMAND_PAYLOAD_PID),
+    COMMAND("proc_inspect", EDR_COMMAND_KIND_PROCESS_INSPECT, "rtr_process_inspect", 0,
+            EDR_COMMAND_PAYLOAD_PID),
     COMMAND("collect_forensic", EDR_COMMAND_KIND_COLLECT_FORENSIC, "collect_forensic",
             EDR_COMMAND_FLAG_DANGEROUS, EDR_COMMAND_PAYLOAD_OBJECT),
     COMMAND("forensic", EDR_COMMAND_KIND_FORENSIC, "forensic", EDR_COMMAND_FLAG_DANGEROUS,
@@ -276,6 +286,9 @@ EdrCommandExecutionLane edr_command_registry_execution_lane(const char *command_
     case EDR_COMMAND_KIND_ISOLATE_HOST:
     case EDR_COMMAND_KIND_RESTORE_HOST:
     case EDR_COMMAND_KIND_KILL_PROCESS:
+    case EDR_COMMAND_KIND_KILL_PROCESS_TREE:
+    case EDR_COMMAND_KIND_BLOCK_HASH:
+    case EDR_COMMAND_KIND_UNBLOCK_HASH:
     case EDR_COMMAND_KIND_FORENSIC_CANCEL:
     case EDR_COMMAND_KIND_REMOVE_FILE:
     case EDR_COMMAND_KIND_QUARANTINE_FILE:
@@ -367,6 +380,9 @@ uint32_t edr_command_registry_default_timeout_s(const char *command_type) {
     case EDR_COMMAND_KIND_ISOLATE_HOST:
     case EDR_COMMAND_KIND_RESTORE_HOST:
     case EDR_COMMAND_KIND_KILL_PROCESS:
+    case EDR_COMMAND_KIND_KILL_PROCESS_TREE:
+    case EDR_COMMAND_KIND_BLOCK_HASH:
+    case EDR_COMMAND_KIND_UNBLOCK_HASH:
     case EDR_COMMAND_KIND_FORENSIC_CANCEL:
       return 30u;
     case EDR_COMMAND_KIND_RTR_SHELL:
