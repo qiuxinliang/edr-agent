@@ -181,6 +181,81 @@ static void test_frozen_recovery_and_v1_load(void) {
   edr_local_baseline_destroy(eng);
 }
 
+static void test_steady_state_staging_and_missing_parent_markov(void) {
+  EdrLocalBaselineEngine *eng = edr_local_baseline_create(77);
+  assert(eng != NULL);
+
+  int64_t t0 = 1766000000LL * 1000000000LL;
+  EdrBaselineObservation obs;
+  EdrBaselineVerdict v;
+
+  /* Warm up past 512 matured samples */
+  for (int i = 0; i < 520; i++) {
+    memset(&obs, 0, sizeof(obs));
+    obs.event_ns = t0 + (int64_t)i * 1000000LL;
+    obs.parent_family_hash = 0x1001ULL;
+    obs.child_family_hash = 0x2001ULL + (uint64_t)(i % 4);
+    obs.cms_keys[EDR_CMS_CH_PROCESS_PATH] = obs.child_family_hash;
+    obs.cms_present[EDR_CMS_CH_PROCESS_PATH] = 1u;
+    obs.signer_trusted = 1u;
+    obs.static_heur_score = 0.03f;
+    edr_local_baseline_evaluate(eng, &obs, &v);
+  }
+  assert(edr_local_baseline_matured_samples(eng) >= 512u);
+
+  /* Missing parent_family_hash (0ULL) must not fabricate 0.84 Markov rarity spike */
+  memset(&obs, 0, sizeof(obs));
+  obs.event_ns = t0 + 1000LL * 1000000000LL;
+  obs.parent_family_hash = 0ULL;
+  obs.child_family_hash = 0x99887766ULL;
+  obs.cms_keys[EDR_CMS_CH_PERSIST_OBJ] = 0x99887766ULL;
+  obs.cms_present[EDR_CMS_CH_PERSIST_OBJ] = 1u;
+  obs.signer_trusted = 1u;
+  obs.static_heur_score = 0.03f;
+  edr_local_baseline_evaluate(eng, &obs, &v);
+  assert(v.markov_score == 0.0f);
+  assert(v.markov_nll == 0.0f);
+
+  /* Newly seen trusted signed software (cms=1.0, parent!=0 -> total ~0.39) must admit to Staging */
+  memset(&obs, 0, sizeof(obs));
+  obs.event_ns = t0 + 2000LL * 1000000000LL;
+  obs.parent_family_hash = 0x55551111ULL;
+  obs.child_family_hash = 0x66662222ULL;
+  obs.cms_keys[EDR_CMS_CH_PROCESS_PATH] = 0x66662222ULL;
+  obs.cms_present[EDR_CMS_CH_PROCESS_PATH] = 1u;
+  obs.signer_trusted = 1u;
+  obs.static_heur_score = 0.03f;
+  edr_local_baseline_evaluate(eng, &obs, &v);
+  assert(v.total_score >= 0.25f && v.total_score < 0.50f);
+  assert(v.admitted_to_staging == 1u);
+
+  /* Freeze engine, then feed unseen trusted CMS=1.0 nominal traffic (~0.39) over >=30m -> must recover */
+  for (int i = 0; i < 40; i++) {
+    memset(&obs, 0, sizeof(obs));
+    obs.event_ns = t0 + 3000LL * 1000000000LL + (int64_t)i * 1000000000LL;
+    obs.hard_ioa_score = (i < 10) ? 0.03f : 0.85f;
+    obs.signer_trusted = 1u;
+    edr_local_baseline_evaluate(eng, &obs, &v);
+  }
+  assert(edr_local_baseline_get_state(eng) == EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT);
+
+  int64_t t_unlock = t0 + 4000LL * 1000000000LL;
+  for (int i = 0; i < 65; i++) {
+    memset(&obs, 0, sizeof(obs));
+    obs.event_ns = t_unlock + (int64_t)i * 30LL * 1000000000LL;
+    obs.parent_family_hash = 0x77770000ULL + (uint64_t)i;
+    obs.child_family_hash = 0x88880000ULL + (uint64_t)i;
+    obs.cms_keys[EDR_CMS_CH_PROCESS_PATH] = obs.child_family_hash;
+    obs.cms_present[EDR_CMS_CH_PROCESS_PATH] = 1u;
+    obs.signer_trusted = 1u;
+    obs.static_heur_score = 0.03f;
+    edr_local_baseline_evaluate(eng, &obs, &v);
+  }
+  assert(edr_local_baseline_get_state(eng) == EDR_BASELINE_STATE_ADAPTIVE_ACTIVE);
+
+  edr_local_baseline_destroy(eng);
+}
+
 int main(void) {
   size_t mem = edr_local_baseline_memory_bytes();
   printf("local_baseline engine struct size: %zu bytes (%.2f MB)\n", mem, (double)mem / (1024.0 * 1024.0));
@@ -269,6 +344,7 @@ int main(void) {
   edr_local_baseline_destroy(eng);
   test_guid_and_hex_normalization();
   test_frozen_recovery_and_v1_load();
+  test_steady_state_staging_and_missing_parent_markov();
   printf("test_local_baseline: ALL PASS\n");
   return 0;
 }

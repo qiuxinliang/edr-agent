@@ -350,7 +350,12 @@ void edr_local_baseline_evaluate_with_delay(EdrLocalBaselineEngine *eng,
   uint32_t now_sec = (uint32_t)(obs->event_ns / 1000000000LL);
 
   out->hst_score = hst_score_and_optionally_update(eng, obs->features, 0);
-  out->markov_score = markov_query(eng, obs->parent_family_hash, obs->child_family_hash, &out->markov_nll);
+  if (obs->parent_family_hash == 0ULL) {
+    out->markov_score = 0.0f;
+    out->markov_nll = 0.0f;
+  } else {
+    out->markov_score = markov_query(eng, obs->parent_family_hash, obs->child_family_hash, &out->markov_nll);
+  }
   out->cms_score = cms_query_rarity(eng, obs->cms_keys, obs->cms_present, now_sec);
 
   float fused = 0.35f * out->hst_score + 0.30f * out->markov_score +
@@ -368,7 +373,11 @@ void edr_local_baseline_evaluate_with_delay(EdrLocalBaselineEngine *eng,
    * While FROZEN_SUSPICIOUS_DRIFT, require sustained trusted clean traffic
    * across a bounded cooldown before resetting PHT and resuming adaptation. */
   if (eng->state == EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT) {
-    if (obs->hard_ioa_score > 0.0f || !obs->signer_trusted || out->total_score >= 0.35f) {
+    /* Allow legitimate newly-seen signed benign traffic (cms=1.0 -> ~0.395, low HST/heur)
+     * to break the freeze deadlock while keeping hard_ioa / high-heur / untrusted blocked. */
+    if (obs->hard_ioa_score > 0.0f || !obs->signer_trusted ||
+        out->total_score >= 0.50f || out->hst_score >= 0.45f ||
+        obs->static_heur_score >= 0.20f) {
       eng->frozen_clean_streak = 0u;
       eng->frozen_since_ns = obs->event_ns;
     } else {
@@ -405,16 +414,22 @@ void edr_local_baseline_evaluate_with_delay(EdrLocalBaselineEngine *eng,
      1) Never admit if baseline is frozen due to suspicious drift
      2) Never admit if hard ATT&CK prior triggered
      3) Require trusted code signature and either:
-        - steady state: nominal score < 0.25
-        - cold-start bootstrap (matured_samples < 512): zero hard IOA and static_heur <= 0.10
+        - steady state trusted nominal: low HST (<0.35), low heuristics (<=0.10), total < 0.50
+          so newly installed trusted binaries/tasks with cms=1.0 can still enter 24h Staging
+        - cold-start bootstrap (matured_samples < 512): zero hard IOA and static_heur <= 0.08
      4) Enforce per-family contribution cap per window */
   int cold_bootstrap = (eng->matured_samples < 512u &&
                         obs->hard_ioa_score == 0.0f &&
                         obs->static_heur_score <= 0.08f);
+  int trusted_nominal = (obs->signer_trusted &&
+                         obs->hard_ioa_score == 0.0f &&
+                         obs->static_heur_score <= 0.10f &&
+                         out->hst_score < 0.35f &&
+                         out->total_score < 0.50f);
   if (eng->state != EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT &&
       !out->hard_prior_shortcircuit &&
       obs->signer_trusted &&
-      (out->total_score < 0.25f || cold_bootstrap)) {
+      (trusted_nominal || cold_bootstrap)) {
     if (obs->child_family_hash == eng->last_family_hash) {
       if (eng->last_family_window_cnt >= MAX_FAMILY_CONTRIB_PER_WINDOW) {
         return;
@@ -428,7 +443,9 @@ void edr_local_baseline_evaluate_with_delay(EdrLocalBaselineEngine *eng,
     if (cold_bootstrap) {
       (void)hst_score_and_optionally_update(eng, obs->features, 1);
       cms_update(eng, obs->cms_keys, obs->cms_present, now_sec);
-      markov_update(eng, obs->parent_family_hash, obs->child_family_hash, now_sec);
+      if (obs->parent_family_hash != 0ULL && obs->child_family_hash != 0ULL) {
+        markov_update(eng, obs->parent_family_hash, obs->child_family_hash, now_sec);
+      }
       eng->matured_samples++;
     }
 
@@ -461,7 +478,9 @@ size_t edr_local_baseline_mature_staging(EdrLocalBaselineEngine *eng, int64_t no
     if (!e->active || now_ns < e->mature_at_ns) continue;
     (void)hst_score_and_optionally_update(eng, e->features, 1);
     cms_update(eng, e->cms_keys, e->cms_present, now_sec);
-    markov_update(eng, e->parent_hash, e->child_hash, now_sec);
+    if (e->parent_hash != 0ULL && e->child_hash != 0ULL) {
+      markov_update(eng, e->parent_hash, e->child_hash, now_sec);
+    }
     e->active = 0u;
     eng->matured_samples++;
     matured++;

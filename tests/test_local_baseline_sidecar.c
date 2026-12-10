@@ -142,6 +142,29 @@ int main(void) {
   assert(strstr(snap_anom, "\"parent\":\"pid:4120\"") != NULL);
   assert(strstr(snap_anom, "\"child\":\"AegisAptTask\"") != NULL);
 
+  memset(&obs, 0, sizeof(obs));
+  obs.event_ns = rt_now + 29LL * 3600LL * 1000000000LL;
+  obs.parent_family_hash = 0ULL;
+  obs.child_family_hash = 0xdeadbeef1111ULL;
+  obs.cms_keys[EDR_CMS_CH_PERSIST_OBJ] = 0xdeadbeef1112ULL;
+  obs.cms_present[EDR_CMS_CH_PERSIST_OBJ] = 1u;
+  obs.signer_trusted = 0u;
+  obs.static_heur_score = 0.65f;
+  for (int k = 0; k < 16; ++k) obs.features[k] = 0.99f;
+  assert(edr_local_baseline_runtime_evaluate_detail(
+             &obs,
+             61u,
+             NULL,
+             "ActionCenterDeferralTask-88950bcd-257d-400b-9850-fdaffae1c884",
+             "\\Microsoft\\Windows\\Shell\\ActionCenterDeferralTask-88950bcd-257d-400b-9850-fdaffae1c884",
+             "Microsoft Windows",
+             &v) == 0);
+  assert(v.markov_score == 0.0f);
+  assert(edr_local_baseline_runtime_snapshot_json(snap_anom, sizeof(snap_anom)) == 0);
+  assert(strstr(snap_anom, "ActionCenterDeferralTask-<GUID>") != NULL);
+  assert(strstr(snap_anom, "\"actor_signer\":\"Microsoft Windows\"") != NULL);
+  assert(strstr(snap_anom, "\"detail\":\"/Microsoft/Windows/Shell/ActionCenterDeferralTask-<GUID>\"") != NULL);
+
   edr_local_baseline_runtime_shutdown();
 
 #ifdef EDR_HAVE_SQLITE

@@ -257,7 +257,7 @@ static int result_typed(const char *type,const char *command_id,const cJSON *bod
       cJSON *arr=cJSON_CreateArray();
       if(!arr) { cJSON_Delete(obj);return -1; }
       for(const cJSON *row=anoms->child; row; row=row->next) {
-        cJSON *item=typed_fields(row,"parent|child","event_type|hit_count","signer_trusted");
+        cJSON *item=typed_fields(row,"parent|child|detail|actor_signer","event_type|hit_count","signer_trusted");
         if(!item ||
             !typed_real(item,row,"event_ns",9e18) ||
             !typed_real(item,row,"total_score",10.0) ||

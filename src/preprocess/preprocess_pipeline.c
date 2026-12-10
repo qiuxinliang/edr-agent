@@ -1518,21 +1518,44 @@ static int baseline_path_is_system_trusted(const char *path) {
   lower[i] = '\0';
   return strstr(lower, "\\windows\\system32\\") != NULL ||
          strstr(lower, "\\windows\\syswow64\\") != NULL ||
+         strstr(lower, "\\windows\\microsoft.net\\") != NULL ||
+         strstr(lower, "\\windows\\uus\\") != NULL ||
+         strstr(lower, "\\windows\\servicing\\") != NULL ||
          strstr(lower, "\\program files\\") != NULL ||
          strstr(lower, "\\program files (x86)\\") != NULL ||
          strncmp(lower, "/usr/bin/", 9u) == 0 ||
          strncmp(lower, "/usr/sbin/", 10u) == 0;
 }
 
-static int baseline_resolve_signer_trusted(const EdrBehaviorRecord *br, const char *child_id) {
+static int baseline_path_is_system_task_path(const char *path) {
+  if (!path || !path[0]) return 0;
+  char lower[256];
+  size_t i = 0u;
+  for (; i + 1u < sizeof(lower) && path[i]; ++i) {
+    unsigned char c = (unsigned char)path[i];
+    if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+    lower[i] = (char)c;
+  }
+  lower[i] = '\0';
+  return strstr(lower, "\\microsoft\\windows\\") != NULL;
+}
+
+static int baseline_resolve_signer_trusted(const EdrBehaviorRecord *br,
+                                           const char *actor_or_child_path,
+                                           char *signer_out,
+                                           size_t signer_cap) {
+  if (signer_out && signer_cap > 0u) signer_out[0] = '\0';
   if (!br || br->cert_revoked_ancestor != 0u) {
     return 0;
   }
 #ifdef _WIN32
-  if (child_id && child_id[0] && br->process_start_key != 0u) {
+  if (actor_or_child_path && actor_or_child_path[0] && br->process_start_key != 0u) {
     EdrProcessEvidence ev;
     memset(&ev, 0, sizeof(ev));
-    if (edr_process_evidence_poll(child_id, br->process_start_key, edr_monotonic_ns(), &ev) == 1) {
+    if (edr_process_evidence_poll(actor_or_child_path, br->process_start_key, edr_monotonic_ns(), &ev) == 1) {
+      if (signer_out && signer_cap > 0u && ev.signer[0]) {
+        snprintf(signer_out, signer_cap, "%s", ev.signer);
+      }
       if (strcmp(ev.revocation, "revoked") == 0) {
         return 0;
       }
@@ -1552,10 +1575,21 @@ static int baseline_resolve_signer_trusted(const EdrBehaviorRecord *br, const ch
     }
   }
 #endif
-  if (edr_local_baseline_runtime_match_trusted_publisher(child_id)) {
+  if (edr_local_baseline_runtime_match_trusted_publisher(actor_or_child_path)) {
+    if (signer_out && signer_cap > 0u) snprintf(signer_out, signer_cap, "%s", "Trusted Publisher");
     return 1;
   }
-  return baseline_path_is_system_trusted(child_id);
+  if (baseline_path_is_system_trusted(actor_or_child_path)) {
+    if (signer_out && signer_cap > 0u) snprintf(signer_out, signer_cap, "%s", "Microsoft Windows System");
+    return 1;
+  }
+  if (br->type == EDR_EVENT_SCHEDULED_TASK_CREATE &&
+      br->encoded_command_type[0] == '\0' &&
+      baseline_path_is_system_task_path(br->scheduled_task_path)) {
+    if (signer_out && signer_cap > 0u) snprintf(signer_out, signer_cap, "%s", "Windows Built-in Task");
+    return 1;
+  }
+  return 0;
 }
 
 static void baseline_maybe_emit_active_alert(const EdrBehaviorRecord *br,
@@ -1607,7 +1641,7 @@ static void baseline_maybe_emit_active_alert(const EdrBehaviorRecord *br,
   edr_behavior_alert_emit_to_batch(&a);
 }
 
-static void edr_preprocess_feed_local_baseline(const EdrBehaviorRecord *br) {
+static void edr_preprocess_feed_local_baseline(const EdrBehaviorRecord *br, float hard_ioa_score) {
   if (!br || br->collector_evidence_gate[0]) {
     return;
   }
@@ -1733,7 +1767,7 @@ static void edr_preprocess_feed_local_baseline(const EdrBehaviorRecord *br) {
                          ? (float)(strlen(br->dns_query) < 128u ? strlen(br->dns_query) : 128u) / 128.0f
                          : 0.0f;
 
-  obs.hard_ioa_score = 0.0f;
+  obs.hard_ioa_score = hard_ioa_score;
   float heur = 0.03f;
   if (br->encoded_command_type[0]) heur += 0.30f;
   if (br->file_target_has_motw) heur += 0.25f;
@@ -1746,10 +1780,26 @@ static void edr_preprocess_feed_local_baseline(const EdrBehaviorRecord *br) {
   }
   if (heur > 1.0f) heur = 1.0f;
   obs.static_heur_score = heur;
-  obs.signer_trusted = (uint8_t)baseline_resolve_signer_trusted(br, child_id);
+  const char *signer_probe_path = child_id;
+  if (br->type == EDR_EVENT_REG_CREATE_KEY || br->type == EDR_EVENT_REG_SET_VALUE ||
+      br->type == EDR_EVENT_SERVICE_CREATE || br->type == EDR_EVENT_SCHEDULED_TASK_CREATE) {
+    if (br->image_path_canonical[0]) signer_probe_path = br->image_path_canonical;
+    else if (br->exe_path[0]) signer_probe_path = br->exe_path;
+    else if (br->parent_path[0]) signer_probe_path = br->parent_path;
+  }
+  char actor_signer[64];
+  obs.signer_trusted = (uint8_t)baseline_resolve_signer_trusted(br, signer_probe_path, actor_signer, sizeof(actor_signer));
+  const char *detail_text = NULL;
+  if (br->scheduled_task_path[0]) detail_text = br->scheduled_task_path;
+  else if (br->reg_key_path[0]) detail_text = br->reg_key_path;
+  else if (br->file_path[0]) detail_text = br->file_path;
+  else if (br->dns_query[0]) detail_text = br->dns_query;
+  else if (br->net_dst[0]) detail_text = br->net_dst;
+  else if (br->cmdline[0]) detail_text = br->cmdline;
   obs.maintenance_or_signed_update =
       (uint8_t)(edr_local_baseline_runtime_in_maintenance((int64_t)time(NULL) * 1000LL) ? 1u : 0u);
-  if (edr_local_baseline_runtime_evaluate_ctx(&obs, (uint32_t)br->type, parent_id, child_id, &verdict) == 0) {
+  if (edr_local_baseline_runtime_evaluate_detail(
+          &obs, (uint32_t)br->type, parent_id, child_id, detail_text, actor_signer, &verdict) == 0) {
     baseline_maybe_emit_active_alert(br, &obs, &verdict, child_id);
   }
 }
@@ -1766,7 +1816,6 @@ static void process_enriched_record(EdrBehaviorRecord br, const EdrEventSlot *sl
   /* The history owner validates the exact generation for every event family. */
   edr_pid_history_pmfe_fill_record(&br);
   edr_validation_trace_parent_change(&br, previous_ppid, previous_parent_state, "enriched");
-  edr_preprocess_feed_local_baseline(&br);
 #ifdef _WIN32
   {
     const char *file_read_reason = p0_file_read_unavailable_reason(&br);
@@ -1861,6 +1910,7 @@ static void process_ready_record(EdrBehaviorRecord br, const EdrEventSlot *slot,
                          : edr_p0_rule_try_emit_status(&br, &p0_proven_miss);
   edr_validation_trace_event(&br, "p0_evaluation", p0_emitted > 0 ? "emitted" :
       p0_proven_miss ? "proven_miss" : "not_proven_miss");
+  edr_preprocess_feed_local_baseline(&br, p0_emitted > 0 ? 0.90f : 0.0f);
   edr_correlation_evaluate(&br); /* 集成点 B：序列/合流关联（总开关默认关时为 no-op） */
   edr_net_fanout_on_event(&br);
   EdrDetectionDecision dd;

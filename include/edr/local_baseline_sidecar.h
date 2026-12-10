@@ -62,6 +62,8 @@ typedef struct {
   uint32_t hit_count;
   char parent_proc[48];
   char child_proc[48];
+  char detail[128];
+  char actor_signer[64];
   float total_score;
   float hst_score;
   float markov_score;
@@ -116,6 +118,13 @@ int edr_local_baseline_runtime_evaluate_ctx(const EdrBaselineObservation *obs,
                                             const char *parent_proc,
                                             const char *child_proc,
                                             EdrBaselineVerdict *out);
+int edr_local_baseline_runtime_evaluate_detail(const EdrBaselineObservation *obs,
+                                               uint32_t event_type,
+                                               const char *parent_proc,
+                                               const char *child_proc,
+                                               const char *detail_text,
+                                               const char *actor_signer,
+                                               EdrBaselineVerdict *out);
 void edr_local_baseline_runtime_on_alert(int64_t now_ns);
 size_t edr_local_baseline_runtime_tick(int64_t now_ns);
 int edr_local_baseline_runtime_get_stats(EdrLocalBaselineRuntimeStats *out);

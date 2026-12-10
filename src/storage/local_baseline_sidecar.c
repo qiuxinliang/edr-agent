@@ -587,6 +587,32 @@ int edr_local_baseline_runtime_init(const char *evidence_cache_path,
   return 0;
 }
 
+static int sidecar_is_hex(unsigned char c) {
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+static size_t sidecar_match_guid(const char *s, size_t rem) {
+  size_t pos = 0u;
+  int braced = (rem > 0u && s[0] == '{') ? 1 : 0;
+  if (braced) pos++;
+  if (rem < pos + 36u + (size_t)braced) return 0u;
+  static const size_t kG[5] = {8u, 4u, 4u, 4u, 12u};
+  for (size_t g = 0u; g < 5u; ++g) {
+    if (g > 0u) {
+      if (s[pos] != '-') return 0u;
+      pos++;
+    }
+    for (size_t k = 0u; k < kG[g]; ++k) {
+      if (!sidecar_is_hex((unsigned char)s[pos++])) return 0u;
+    }
+  }
+  if (braced) {
+    if (s[pos] != '}') return 0u;
+    pos++;
+  }
+  return pos;
+}
+
 static void sanitize_process_basename(const char *src, char *dst, size_t cap) {
   if (!dst || cap == 0u) return;
   dst[0] = '\0';
@@ -605,8 +631,15 @@ static void sanitize_process_basename(const char *src, char *dst, size_t cap) {
   }
   size_t base_len = (size_t)((src + len) - base);
   size_t j = 0u;
-  for (size_t i = 0u; i < base_len && j + 1u < cap; ++i) {
-    unsigned char c = (unsigned char)base[i];
+  for (size_t i = 0u; i < base_len && j + 1u < cap;) {
+    size_t guid_len = sidecar_match_guid(base + i, base_len - i);
+    if (guid_len > 0u && j + 6u < cap) {
+      memcpy(dst + j, "<GUID>", 6u);
+      j += 6u;
+      i += guid_len;
+      continue;
+    }
+    unsigned char c = (unsigned char)base[i++];
     if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
         (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == ':') {
       dst[j++] = (char)c;
@@ -615,16 +648,48 @@ static void sanitize_process_basename(const char *src, char *dst, size_t cap) {
   dst[j] = '\0';
 }
 
+static void sanitize_json_detail_text(const char *src, char *dst, size_t cap) {
+  if (!dst || cap == 0u) return;
+  dst[0] = '\0';
+  if (!src || !src[0]) return;
+  size_t len = strlen(src);
+  size_t j = 0u;
+  for (size_t i = 0u; i < len && j + 1u < cap;) {
+    size_t guid_len = sidecar_match_guid(src + i, len - i);
+    if (guid_len > 0u && j + 6u < cap) {
+      memcpy(dst + j, "<GUID>", 6u);
+      j += 6u;
+      i += guid_len;
+      continue;
+    }
+    unsigned char c = (unsigned char)src[i++];
+    if (c < 32u || c == '"' || c == '`') {
+      c = ' ';
+    } else if (c == '\\') {
+      c = '/';
+    }
+    dst[j++] = (char)c;
+  }
+  while (j > 0u && dst[j - 1u] == ' ') j--;
+  dst[j] = '\0';
+}
+
 static void record_top_anomaly_locked(int64_t ev_ns,
                                       uint32_t event_type,
                                       const char *parent_proc,
                                       const char *child_proc,
+                                      const char *detail_text,
+                                      const char *actor_signer,
                                       const EdrBaselineObservation *obs,
                                       const EdrBaselineVerdict *out) {
   char pbuf[48];
   char cbuf[48];
+  char dbuf[128];
+  char sbuf[64];
   sanitize_process_basename(parent_proc, pbuf, sizeof(pbuf));
   sanitize_process_basename(child_proc, cbuf, sizeof(cbuf));
+  sanitize_json_detail_text(detail_text, dbuf, sizeof(dbuf));
+  sanitize_json_detail_text(actor_signer, sbuf, sizeof(sbuf));
   if (!pbuf[0]) snprintf(pbuf, sizeof(pbuf), "unknown");
   if (!cbuf[0]) snprintf(cbuf, sizeof(cbuf), "unknown");
 
@@ -642,6 +707,8 @@ static void record_top_anomaly_locked(int64_t ev_ns,
         it->markov_score = out->markov_score;
         it->cms_score = out->cms_score;
         it->signer_trusted = obs->signer_trusted;
+        if (dbuf[0]) snprintf(it->detail, sizeof(it->detail), "%s", dbuf);
+        if (sbuf[0]) snprintf(it->actor_signer, sizeof(it->actor_signer), "%s", sbuf);
       }
       return;
     }
@@ -671,6 +738,8 @@ static void record_top_anomaly_locked(int64_t ev_ns,
   slot->hit_count = 1u;
   snprintf(slot->parent_proc, sizeof(slot->parent_proc), "%s", pbuf);
   snprintf(slot->child_proc, sizeof(slot->child_proc), "%s", cbuf);
+  if (dbuf[0]) snprintf(slot->detail, sizeof(slot->detail), "%s", dbuf);
+  if (sbuf[0]) snprintf(slot->actor_signer, sizeof(slot->actor_signer), "%s", sbuf);
   slot->total_score = out->total_score;
   slot->hst_score = out->hst_score;
   slot->markov_score = out->markov_score;
@@ -679,11 +748,13 @@ static void record_top_anomaly_locked(int64_t ev_ns,
   s_rt_stats.top_anomaly_count = s_rt_anomaly_used;
 }
 
-int edr_local_baseline_runtime_evaluate_ctx(const EdrBaselineObservation *obs,
-                                            uint32_t event_type,
-                                            const char *parent_proc,
-                                            const char *child_proc,
-                                            EdrBaselineVerdict *out) {
+int edr_local_baseline_runtime_evaluate_detail(const EdrBaselineObservation *obs,
+                                               uint32_t event_type,
+                                               const char *parent_proc,
+                                               const char *child_proc,
+                                               const char *detail_text,
+                                               const char *actor_signer,
+                                               EdrBaselineVerdict *out) {
   if (!obs || !out) {
     return -1;
   }
@@ -735,7 +806,7 @@ int edr_local_baseline_runtime_evaluate_ctx(const EdrBaselineObservation *obs,
   }
   if (is_anomaly) {
     s_rt_stats.anomaly_count++;
-    record_top_anomaly_locked(ev_ns, event_type, parent_proc, child_proc, obs, out);
+    record_top_anomaly_locked(ev_ns, event_type, parent_proc, child_proc, detail_text, actor_signer, obs, out);
     if (out->total_score >= s_rt_stats.peak_total_score) {
       s_rt_stats.peak_total_score = out->total_score;
       s_rt_stats.peak_hst_score = out->hst_score;
@@ -761,6 +832,15 @@ int edr_local_baseline_runtime_evaluate_ctx(const EdrBaselineObservation *obs,
   s_rt_dirty = 1;
   RT_UNLOCK();
   return 0;
+}
+
+int edr_local_baseline_runtime_evaluate_ctx(const EdrBaselineObservation *obs,
+                                            uint32_t event_type,
+                                            const char *parent_proc,
+                                            const char *child_proc,
+                                            EdrBaselineVerdict *out) {
+  return edr_local_baseline_runtime_evaluate_detail(
+      obs, event_type, parent_proc, child_proc, NULL, NULL, out);
 }
 
 int edr_local_baseline_runtime_evaluate_named(const EdrBaselineObservation *obs,
@@ -950,7 +1030,7 @@ int edr_local_baseline_runtime_snapshot_json(char *out, size_t out_cap) {
         "%s{\"event_ns\":%lld,\"event_type\":%u,\"hit_count\":%u,"
         "\"parent\":\"%s\",\"child\":\"%s\","
         "\"total_score\":%.4f,\"hst_score\":%.4f,\"markov_score\":%.4f,\"cms_score\":%.4f,"
-        "\"signer_trusted\":%s}",
+        "\"signer_trusted\":%s%s%s%s%s%s%s}",
         i > 0u ? "," : "",
         (long long)it->event_ns,
         (unsigned)it->event_type,
@@ -961,7 +1041,13 @@ int edr_local_baseline_runtime_snapshot_json(char *out, size_t out_cap) {
         (double)it->hst_score,
         (double)it->markov_score,
         (double)it->cms_score,
-        it->signer_trusted ? "true" : "false");
+        it->signer_trusted ? "true" : "false",
+        it->detail[0] ? ",\"detail\":\"" : "",
+        it->detail[0] ? it->detail : "",
+        it->detail[0] ? "\"" : "",
+        it->actor_signer[0] ? ",\"actor_signer\":\"" : "",
+        it->actor_signer[0] ? it->actor_signer : "",
+        it->actor_signer[0] ? "\"" : "");
     if (m < 0 || pos + (size_t)m >= out_cap - 3u) {
       break;
     }
