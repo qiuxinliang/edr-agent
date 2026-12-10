@@ -76,6 +76,9 @@ EdrLocalBaselineEngine *edr_local_baseline_create(uint64_t seed);
 void edr_local_baseline_destroy(EdrLocalBaselineEngine *eng);
 
 size_t edr_local_baseline_memory_bytes(void);
+size_t edr_local_baseline_v1_memory_bytes(void);
+uint64_t edr_local_baseline_hash_normalized(const char *s);
+const char *edr_local_baseline_state_name(EdrBaselineState state);
 
 /* 评估一条行为观测并按抗投毒门控决定是否进入 Staging 队列 */
 void edr_local_baseline_evaluate(EdrLocalBaselineEngine *eng,

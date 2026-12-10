@@ -14365,6 +14365,283 @@ static void test_phase2_ds8_prelock_file_id_binding(void) {
 #endif
 }
 
+static uint64_t p1_file_size(const char *path) {
+  FILE *fp = fopen(path, "rb");
+  if (!fp) return 0u;
+  assert(fseek(fp, 0, SEEK_END) == 0);
+  long sz = ftell(fp);
+  fclose(fp);
+  return sz > 0 ? (uint64_t)sz : 0u;
+}
+
+static void test_p1_ordinary_history_auto_vacuum_and_reclaim(void) {
+#if defined(EDR_HAVE_SQLITE)
+  char db[512], oh_db[540], oh_wal[548], oh_shm[548];
+  struct timespec now_ts;
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  snprintf(oh_db, sizeof(oh_db), "%s.ordinary-history", db);
+  snprintf(oh_wal, sizeof(oh_wal), "%s-wal", oh_db);
+  snprintf(oh_shm, sizeof(oh_shm), "%s-shm", oh_db);
+  remove(oh_db); remove(oh_wal); remove(oh_shm);
+
+  /* Create legacy auto_vacuum=0 ordinary-history database first. */
+  sqlite3 *raw = NULL;
+  assert(sqlite3_open(oh_db, &raw) == SQLITE_OK && raw != NULL);
+  assert(sqlite3_exec(raw,
+      "PRAGMA auto_vacuum=NONE;"
+      "PRAGMA journal_mode=WAL;"
+      "CREATE TABLE ordinary_events ("
+      "id INTEGER PRIMARY KEY AUTOINCREMENT, boot_id TEXT NOT NULL, agent_epoch INTEGER NOT NULL,"
+      "host_seq INTEGER NOT NULL, tenant_id TEXT NOT NULL, endpoint_id TEXT NOT NULL,"
+      "pid INTEGER NOT NULL, process_start_key TEXT NOT NULL, process_creation_filetime_100ns TEXT NOT NULL,"
+      "parent_pid INTEGER NOT NULL DEFAULT 0, event_type INTEGER NOT NULL, source_event_id TEXT NOT NULL,"
+      "first_ns INTEGER NOT NULL, last_ns INTEGER NOT NULL, coalesce_count INTEGER NOT NULL DEFAULT 1,"
+      "file_key TEXT NOT NULL DEFAULT '', path TEXT NOT NULL DEFAULT '', old_path TEXT NOT NULL DEFAULT '',"
+      "cmdline TEXT NOT NULL DEFAULT '', net_dst TEXT NOT NULL DEFAULT '', net_dport INTEGER NOT NULL DEFAULT 0,"
+      "dns_query TEXT NOT NULL DEFAULT '', reg_key TEXT NOT NULL DEFAULT '', reg_op TEXT NOT NULL DEFAULT '',"
+      "task_path TEXT NOT NULL DEFAULT '', logon_id TEXT NOT NULL DEFAULT '', completeness TEXT NOT NULL DEFAULT '');",
+      NULL, NULL, NULL) == SQLITE_OK);
+  assert(compact_scalar(raw, "PRAGMA auto_vacuum;") == 0);
+  sqlite3_close(raw);
+
+  assert(timespec_get(&now_ts, TIME_UTC) == TIME_UTC);
+  int64_t now_ns = (int64_t)now_ts.tv_sec * 1000000000LL;
+  int64_t old_ns = now_ns - 48LL * 3600LL * 1000000000LL;
+  test_setenv("EDR_ORDINARY_HISTORY", "1");
+  edr_pt_cache_init();
+  assert(edr_local_evidence_cache_open(db, 64u, 24u) == 0);
+
+  /* Opening & writing one event converts legacy auto_vacuum=0 -> 2 (INCREMENTAL). */
+  EdrBehaviorRecord r;
+  init_record(&r, EDR_EVENT_AUTH_LOGIN);
+  r.pid = 0u;
+  r.event_time_ns = old_ns;
+  strcpy(r.tenant_id, "t-p1");
+  strcpy(r.endpoint_id, "ep-p1");
+  strcpy(r.event_id, "p1-trigger-open");
+  edr_local_evidence_cache_record_behavior(&r);
+  edr_local_evidence_cache_close();
+
+  assert(sqlite3_open(oh_db, &raw) == SQLITE_OK && raw != NULL);
+  assert(compact_scalar(raw, "PRAGMA auto_vacuum;") == 2);
+  /* Populate 3000 wide expired rows (>300 pages) then reopen & trigger 64-write TTL GC. */
+  assert(sqlite3_exec(raw, "BEGIN;", NULL, NULL, NULL) == SQLITE_OK);
+  sqlite3_stmt *ins = NULL;
+  assert(sqlite3_prepare_v2(raw,
+      "INSERT INTO ordinary_events(boot_id,agent_epoch,host_seq,tenant_id,endpoint_id,pid,"
+      "process_start_key,process_creation_filetime_100ns,event_type,source_event_id,"
+      "first_ns,last_ns,cmdline) VALUES('b',1,?1,'t-p1','ep-p1',0,'0','0',50,?2,?3,?3,?4);",
+      -1, &ins, NULL) == SQLITE_OK);
+  char wide_cmd[600];
+  memset(wide_cmd, 'Z', sizeof(wide_cmd) - 1u);
+  wide_cmd[sizeof(wide_cmd) - 1u] = '\0';
+  for (int i = 0; i < 3000; i++) {
+    char eid[32];
+    snprintf(eid, sizeof(eid), "p1-old-%d", i);
+    sqlite3_bind_int64(ins, 1, (sqlite3_int64)(i + 10));
+    sqlite3_bind_text(ins, 2, eid, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(ins, 3, old_ns);
+    sqlite3_bind_text(ins, 4, wide_cmd, -1, SQLITE_STATIC);
+    assert(sqlite3_step(ins) == SQLITE_DONE);
+    sqlite3_reset(ins);
+  }
+  sqlite3_finalize(ins);
+  assert(sqlite3_exec(raw, "COMMIT; PRAGMA wal_checkpoint(TRUNCATE);", NULL, NULL, NULL) == SQLITE_OK);
+  sqlite3_close(raw);
+  uint64_t bytes_before = p1_file_size(oh_db) + p1_file_size(oh_wal);
+
+  assert(edr_local_evidence_cache_open(db, 64u, 24u) == 0);
+  for (int i = 0; i < 64; i++) {
+    init_record(&r, EDR_EVENT_AUTH_LOGIN);
+    r.pid = 0u;
+    r.event_time_ns = now_ns + (int64_t)i * 1000000LL;
+    strcpy(r.tenant_id, "t-p1");
+    strcpy(r.endpoint_id, "ep-p1");
+    snprintf(r.event_id, sizeof(r.event_id), "p1-cur-%d", i);
+    edr_local_evidence_cache_record_behavior(&r);
+  }
+  edr_local_evidence_cache_close();
+
+  assert(sqlite3_open(oh_db, &raw) == SQLITE_OK && raw != NULL);
+  assert(compact_scalar(raw, "PRAGMA auto_vacuum;") == 2);
+  assert(compact_scalar(raw, "SELECT COUNT(*) FROM ordinary_events;") == 64);
+  assert(compact_scalar(raw, "PRAGMA freelist_count;") == 0);
+  sqlite3_close(raw);
+  uint64_t bytes_after = p1_file_size(oh_db) + p1_file_size(oh_wal);
+  assert(bytes_after < bytes_before);
+
+  edr_pt_cache_shutdown();
+  test_unsetenv("EDR_ORDINARY_HISTORY");
+  remove(oh_db); remove(oh_wal); remove(oh_shm);
+  cleanup_test_sqlite_path(db);
+#endif
+}
+
+static void test_p2_onedrive_noise_filter(void) {
+#if defined(EDR_HAVE_SQLITE)
+  char db[512];
+  struct timespec now_ts;
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  assert(timespec_get(&now_ts, TIME_UTC) == TIME_UTC);
+  int64_t base = (int64_t)now_ts.tv_sec * 1000000000LL;
+  test_setenv("EDR_EVIDENCE_CONTEXT_WINDOW_S", "120");
+  edr_pt_cache_init();
+  assert(edr_local_evidence_cache_open(db, 64u, 24u) == 0);
+
+  /* Open an active context window on OneDrive.exe PID so we also verify
+   * post-context writes are suppressed for noisy files yet preserved for risky ones. */
+  EdrBehaviorRecord trig;
+  init_record(&trig, EDR_EVENT_PROCESS_CREATE);
+  trig.pid = 88001u;
+  trig.priority = 0u;
+  set_record_generation(&trig, 88001u);
+  trig.event_time_ns = base;
+  strcpy(trig.event_id, "p2-od-anchor");
+  strcpy(trig.process_name, "OneDrive.exe");
+  strcpy(trig.exe_path, "C:\\Users\\alice\\AppData\\Local\\Microsoft\\OneDrive\\OneDrive.exe");
+  strcpy(trig.cmdline, "OneDrive.exe /background");
+  strcpy(trig.detection_context, "{\"severity\":\"P0\"}");
+  assert(edr_local_evidence_cache_is_candidate(&trig) == 1);
+  edr_local_evidence_cache_record_behavior(&trig);
+
+  static const struct {
+    const char *proc;
+    const char *path;
+    EdrEventType type;
+  } kFiltered[] = {
+    {"OneDrive.exe", "C:\\Users\\alice\\AppData\\Local\\Microsoft\\OneDrive\\logs\\Business1\\SyncDiagnostics.aodl", EDR_EVENT_FILE_WRITE},
+    {"OneDrive.exe", "C:\\Users\\alice\\AppData\\Local\\Microsoft\\OneDrive\\logs\\Common\\trace.otc-wal", EDR_EVENT_FILE_WRITE},
+    {"OneDrive.exe", "C:\\Users\\alice\\AppData\\Local\\Microsoft\\OneDrive\\logs\\Personal\\evt.otc", EDR_EVENT_FILE_CREATE},
+    {"OneDrive.Sync.Service.exe", "C:\\Users\\alice\\AppData\\Local\\Microsoft\\OneDrive\\logs\\Sync\\svc.log", EDR_EVENT_FILE_WRITE},
+    {"OneDrive.exe", "C:\\Users\\alice\\AppData\\Local\\Microsoft\\OneDrive\\settings\\Business1\\SyncEngineDatabase.db-wal", EDR_EVENT_FILE_WRITE},
+    {"OneDrive.exe", "C:\\Users\\alice\\AppData\\Local\\Microsoft\\OneDrive\\settings\\Business1\\SyncEngineDatabase.db-shm", EDR_EVENT_FILE_CREATE},
+    {"OneDrive.exe", "C:\\Users\\alice\\AppData\\Local\\Microsoft\\OneDrive\\settings\\Personal\\global.temp.ini", EDR_EVENT_FILE_CREATE},
+    {"OneDrive.Sync.Service.exe", "C:\\Users\\alice\\AppData\\Local\\Microsoft\\OneDrive\\settings\\Business1\\ClientPolicy.dat-wal", EDR_EVENT_FILE_WRITE},
+    {"OneDrive.Sync.Service.exe", "C:\\Users\\alice\\AppData\\Local\\Microsoft\\OneDrive\\settings\\Business1\\ClientPolicy.dat-shm", EDR_EVENT_FILE_WRITE},
+  };
+  EdrEvidenceCacheStatus before, after;
+  for (size_t i = 0; i < sizeof(kFiltered) / sizeof(kFiltered[0]); ++i) {
+    EdrBehaviorRecord r;
+    init_record(&r, kFiltered[i].type);
+    r.pid = 88001u;
+    r.priority = 2u;
+    set_record_generation(&r, 88001u);
+    r.event_time_ns = base + (int64_t)(i + 1u) * 1000000LL;
+    snprintf(r.event_id, sizeof(r.event_id), "p2-od-noise-%zu", i);
+    strcpy(r.process_name, kFiltered[i].proc);
+    strcpy(r.file_path, kFiltered[i].path);
+    assert(edr_local_evidence_cache_is_candidate(&r) == 0);
+    edr_local_evidence_cache_get_status(&before);
+    edr_local_evidence_cache_record_behavior(&r);
+    edr_local_evidence_cache_get_status(&after);
+    assert(after.records_skipped == before.records_skipped + 1u);
+    assert(after.context_facts_written == before.context_facts_written);
+  }
+
+  /* Negative boundaries MUST NOT be filtered. */
+  EdrBehaviorRecord keep;
+  /* (a) FakeOneDrive.exe spoofing process name */
+  init_record(&keep, EDR_EVENT_FILE_WRITE);
+  keep.pid = 88001u; keep.priority = 2u; set_record_generation(&keep, 88001u);
+  keep.event_time_ns = base + 50000000LL;
+  strcpy(keep.event_id, "p2-keep-fakeproc");
+  strcpy(keep.process_name, "FakeOneDrive.exe");
+  strcpy(keep.file_path, "C:\\Users\\alice\\AppData\\Local\\Microsoft\\OneDrive\\logs\\Business1\\a.log");
+  edr_local_evidence_cache_get_status(&before);
+  edr_local_evidence_cache_record_behavior(&keep);
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.records_skipped == before.records_skipped);
+  assert(after.context_facts_written == before.context_facts_written + 1u);
+
+  /* (b) Executable/script drop (.dll, .ps1, .exe) */
+  strcpy(keep.process_name, "OneDrive.exe");
+  static const char *const kRiskyPaths[] = {
+    "C:\\Users\\alice\\AppData\\Local\\Microsoft\\OneDrive\\logs\\payload.dll",
+    "C:\\Users\\alice\\AppData\\Local\\Microsoft\\OneDrive\\settings\\run.ps1",
+    "C:\\Users\\alice\\AppData\\Local\\Microsoft\\OneDrive\\logs\\drop.exe",
+    "C:\\Users\\alice\\AppData\\Local\\Microsoft\\OneDrive\\settings\\Business1\\settings.ini",
+    "C:\\Users\\alice\\AppData\\Local\\Microsoft\\OneDrive\\logs\\..\\..\\Temp\\escape.log",
+  };
+  for (size_t i = 0; i < sizeof(kRiskyPaths) / sizeof(kRiskyPaths[0]); ++i) {
+    keep.type = EDR_EVENT_FILE_CREATE;
+    keep.event_time_ns = base + (int64_t)(60 + i) * 1000000LL;
+    snprintf(keep.event_id, sizeof(keep.event_id), "p2-keep-risky-%zu", i);
+    strcpy(keep.file_path, kRiskyPaths[i]);
+    edr_local_evidence_cache_get_status(&before);
+    edr_local_evidence_cache_record_behavior(&keep);
+    edr_local_evidence_cache_get_status(&after);
+    assert(after.records_skipped == before.records_skipped);
+    assert(after.p0_candidates_written > before.p0_candidates_written ||
+           after.context_facts_written > before.context_facts_written);
+  }
+
+  /* (c) FILE_DELETE & FILE_RENAME on .log/.aodl MUST NOT be filtered */
+  keep.type = EDR_EVENT_FILE_DELETE;
+  keep.event_time_ns = base + 80000000LL;
+  strcpy(keep.event_id, "p2-keep-delete");
+  strcpy(keep.file_path, "C:\\Users\\alice\\AppData\\Local\\Microsoft\\OneDrive\\logs\\Business1\\del.log");
+  edr_local_evidence_cache_get_status(&before);
+  edr_local_evidence_cache_record_behavior(&keep);
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.records_skipped == before.records_skipped);
+  assert(after.context_facts_written == before.context_facts_written + 1u);
+
+  keep.type = EDR_EVENT_FILE_RENAME;
+  keep.event_time_ns = base + 81000000LL;
+  strcpy(keep.event_id, "p2-keep-rename");
+  strcpy(keep.file_old_path, "C:\\Users\\alice\\AppData\\Local\\Microsoft\\OneDrive\\logs\\Business1\\old.aodl");
+  strcpy(keep.file_path, "C:\\Users\\alice\\AppData\\Local\\Microsoft\\OneDrive\\logs\\Business1\\new.aodl");
+  edr_local_evidence_cache_get_status(&before);
+  edr_local_evidence_cache_record_behavior(&keep);
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.records_skipped == before.records_skipped);
+  assert(after.context_facts_written == before.context_facts_written + 1u);
+
+  /* (d) priority == 0, P0 detection_context, & high-signal cmdline MUST NOT be filtered */
+  keep.type = EDR_EVENT_FILE_WRITE;
+  keep.file_old_path[0] = '\0';
+  keep.priority = 0u;
+  keep.event_time_ns = base + 82000000LL;
+  strcpy(keep.event_id, "p2-keep-p0");
+  strcpy(keep.file_path, "C:\\Users\\alice\\AppData\\Local\\Microsoft\\OneDrive\\logs\\Business1\\p0.log");
+  edr_local_evidence_cache_get_status(&before);
+  edr_local_evidence_cache_record_behavior(&keep);
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.records_skipped == before.records_skipped);
+  assert(after.p0_candidates_written > before.p0_candidates_written ||
+         after.context_facts_written > before.context_facts_written);
+
+  keep.priority = 0u;
+  keep.event_time_ns = base + 82500000LL;
+  strcpy(keep.event_id, "p2-keep-p0-ctx");
+  strcpy(keep.detection_context, "{\"severity\":\"P0\"}");
+  assert(edr_local_evidence_cache_is_candidate(&keep) == 1);
+  edr_local_evidence_cache_get_status(&before);
+  edr_local_evidence_cache_record_behavior(&keep);
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.records_skipped == before.records_skipped);
+  assert(after.p0_candidates_written == before.p0_candidates_written + 1u);
+
+  keep.priority = 2u;
+  keep.detection_context[0] = '\0';
+  strcpy(keep.cmdline, "OneDrive.exe -enc AAAA");
+  keep.event_time_ns = base + 83000000LL;
+  strcpy(keep.event_id, "p2-keep-highsig");
+  strcpy(keep.file_path, "C:\\Users\\alice\\AppData\\Local\\Microsoft\\OneDrive\\logs\\Business1\\hs.log");
+  edr_local_evidence_cache_get_status(&before);
+  edr_local_evidence_cache_record_behavior(&keep);
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.records_skipped == before.records_skipped);
+  assert(after.p0_candidates_written > before.p0_candidates_written ||
+         after.context_facts_written > before.context_facts_written);
+
+  edr_local_evidence_cache_close();
+  edr_pt_cache_shutdown();
+  test_unsetenv("EDR_EVIDENCE_CONTEXT_WINDOW_S");
+  cleanup_test_sqlite_path(db);
+#endif
+}
+
 static void sliced_live_owner_hash(sqlite3 *db, char hash[65]) {
   sqlite3_stmt *st = NULL;
   assert(sqlite3_prepare_v2(db,
@@ -18474,6 +18751,8 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("context", test_phase2_ds6_ps4104_reassembly_and_history());
   RUN_CACHE_CASE("context", test_phase2_ds7_selective_dll_load_history());
   RUN_CACHE_CASE("context", test_phase2_ds8_prelock_file_id_binding());
+  RUN_CACHE_CASE("retention", test_p1_ordinary_history_auto_vacuum_and_reclaim());
+  RUN_CACHE_CASE("context", test_p2_onedrive_noise_filter());
   RUN_CACHE_CASE("context", test_candidate_live_size_query_failure_is_storage());
   RUN_CACHE_CASE("retention", test_pressure_continuation_postwrite_refusal(0));
   RUN_CACHE_CASE("retention", test_pressure_continuation_postwrite_refusal(1));

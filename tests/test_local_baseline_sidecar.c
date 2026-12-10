@@ -2,8 +2,22 @@
 
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef EDR_HAVE_SQLITE
+#include <sqlite3.h>
+#endif
+
+static uint64_t test_sidecar_fnv1a_64(const void *data, size_t len) {
+  const uint8_t *p = (const uint8_t *)data;
+  uint64_t h = 14695981039346656037ULL;
+  for (size_t i = 0; i < len; i++) {
+    h ^= (uint64_t)p[i];
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
 
 int main(void) {
   const char *db_path = "/tmp/test_local_baseline_sidecar.db";
@@ -129,6 +143,83 @@ int main(void) {
   assert(strstr(snap_anom, "\"child\":\"AegisAptTask\"") != NULL);
 
   edr_local_baseline_runtime_shutdown();
+
+#ifdef EDR_HAVE_SQLITE
+  /* 5. Sidecar legacy auto_vacuum=0 + >64 freelist reclamation & v1 checkpoint load */
+  const char *legacy_db = "/tmp/test_local_baseline_legacy_hygiene.db";
+  (void)remove(legacy_db);
+  (void)remove("/tmp/test_local_baseline_legacy_hygiene.db-wal");
+  (void)remove("/tmp/test_local_baseline_legacy_hygiene.db-shm");
+
+  sqlite3 *raw_db = NULL;
+  assert(sqlite3_open(legacy_db, &raw_db) == SQLITE_OK && raw_db != NULL);
+  assert(sqlite3_exec(raw_db,
+      "PRAGMA auto_vacuum=NONE;"
+      "PRAGMA journal_mode=WAL;"
+      "CREATE TABLE baseline_checkpoint(id INTEGER PRIMARY KEY CHECK (id = 1),"
+      "  cohort_tag TEXT NOT NULL, state TEXT NOT NULL, engine_blob BLOB NOT NULL,"
+      "  updated_ns INTEGER NOT NULL, anchor_hash TEXT NOT NULL);",
+      NULL, NULL, NULL) == SQLITE_OK);
+  EdrLocalBaselineEngine *v1_eng = edr_local_baseline_create(99);
+  assert(v1_eng != NULL);
+  for (int i = 0; i < 40; i++) {
+    memset(&obs, 0, sizeof(obs));
+    obs.event_ns = t0 + (int64_t)i * 1000000000LL;
+    obs.hard_ioa_score = (i < 15) ? 0.05f : 0.85f;
+    edr_local_baseline_evaluate(v1_eng, &obs, &v);
+  }
+  size_t v1_sz = edr_local_baseline_v1_memory_bytes();
+  char anchor_buf[32];
+  snprintf(anchor_buf, sizeof(anchor_buf), "%016llx",
+           (unsigned long long)test_sidecar_fnv1a_64(v1_eng, v1_sz));
+  sqlite3_stmt *ins = NULL;
+  assert(sqlite3_prepare_v2(raw_db,
+      "INSERT INTO baseline_checkpoint(id, cohort_tag, state, engine_blob, updated_ns, anchor_hash) "
+      "VALUES(1, 'v1-cohort', 'FROZEN_SUSPICIOUS_DRIFT', ?, 123, ?);", -1, &ins, NULL) == SQLITE_OK);
+  sqlite3_bind_blob(ins, 1, v1_eng, (int)v1_sz, SQLITE_TRANSIENT);
+  sqlite3_bind_text(ins, 2, anchor_buf, -1, SQLITE_TRANSIENT);
+  assert(sqlite3_step(ins) == SQLITE_DONE);
+  sqlite3_finalize(ins);
+  assert(sqlite3_exec(raw_db,
+      "CREATE TABLE junk(x TEXT);"
+      "WITH RECURSIVE cnt(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM cnt WHERE n<1500) "
+      "INSERT INTO junk SELECT printf('%0500d', n) FROM cnt;"
+      "DROP TABLE junk;", NULL, NULL, NULL) == SQLITE_OK);
+  sqlite3_close(raw_db);
+
+  EdrLocalBaselineSidecar *hyg_sc = edr_baseline_sidecar_open(legacy_db);
+  assert(hyg_sc != NULL);
+  EdrLocalBaselineEngine *v1_loaded = edr_local_baseline_create(1);
+  char cohort_buf[64] = {0};
+  assert(edr_baseline_sidecar_load_checkpoint(hyg_sc, v1_loaded, cohort_buf, sizeof(cohort_buf)) == 0);
+  assert(strcmp(cohort_buf, "v1-cohort") == 0);
+  assert(edr_local_baseline_get_state(v1_loaded) == EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT);
+  for (int s = 0; s < 10; s++) {
+    assert(edr_baseline_sidecar_save_checkpoint(hyg_sc, "v1-cohort", v1_loaded, t0 + 99LL + s) == 0);
+  }
+  edr_baseline_sidecar_close(hyg_sc);
+  edr_local_baseline_destroy(v1_loaded);
+  edr_local_baseline_destroy(v1_eng);
+
+  assert(sqlite3_open(legacy_db, &raw_db) == SQLITE_OK);
+  sqlite3_stmt *q = NULL;
+  int av = -1, fl = -1;
+  assert(sqlite3_prepare_v2(raw_db, "PRAGMA auto_vacuum;", -1, &q, NULL) == SQLITE_OK);
+  assert(sqlite3_step(q) == SQLITE_ROW);
+  av = sqlite3_column_int(q, 0);
+  sqlite3_finalize(q);
+  assert(sqlite3_prepare_v2(raw_db, "PRAGMA freelist_count;", -1, &q, NULL) == SQLITE_OK);
+  assert(sqlite3_step(q) == SQLITE_ROW);
+  fl = sqlite3_column_int(q, 0);
+  sqlite3_finalize(q);
+  sqlite3_close(raw_db);
+  assert(av == 2);
+  assert(fl == 0);
+
+  (void)remove(legacy_db);
+  (void)remove("/tmp/test_local_baseline_legacy_hygiene.db-wal");
+  (void)remove("/tmp/test_local_baseline_legacy_hygiene.db-shm");
+#endif
 
   /* Confirm local_baseline.db materialized independently */
   FILE *chk = fopen("/tmp/local_baseline.db", "rb");

@@ -1,12 +1,16 @@
 #include "edr/local_baseline.h"
 
+#include <ctype.h>
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define MATURITY_DELAY_NS  (24LL * 3600LL * 1000000000LL)
 #define ROLLBACK_WINDOW_NS (48LL * 3600LL * 1000000000LL)
+#define FROZEN_RECOVERY_COOLDOWN_NS (30LL * 60LL * 1000000000LL)
+#define FROZEN_RECOVERY_MIN_CLEAN_STREAK 64u
 #define MAX_FAMILY_CONTRIB_PER_WINDOW 12u /* <= 5% of 256 */
 
 typedef struct {
@@ -64,7 +68,15 @@ struct EdrLocalBaselineEngine {
   uint64_t last_family_hash;
   uint32_t last_family_window_cnt;
   uint32_t matured_samples;
+
+  /* Bounded attack-safe recovery tracking for FROZEN_SUSPICIOUS_DRIFT */
+  int64_t frozen_since_ns;
+  uint32_t frozen_clean_streak;
+  uint32_t reserved_pad;
 };
+
+#define EDR_BASELINE_ENGINE_V1_BYTES \
+  offsetof(struct EdrLocalBaselineEngine, frozen_since_ns)
 
 static uint64_t splitmix64(uint64_t *state) {
   uint64_t z = (*state += UINT64_C(0x9e3779b97f4a7c15));
@@ -83,6 +95,89 @@ static uint32_t cms_hash(uint64_t key, uint32_t row) {
 
 size_t edr_local_baseline_memory_bytes(void) {
   return sizeof(struct EdrLocalBaselineEngine);
+}
+
+size_t edr_local_baseline_v1_memory_bytes(void) {
+  return EDR_BASELINE_ENGINE_V1_BYTES;
+}
+
+static int baseline_is_hex_char(unsigned char c) {
+  return (c >= '0' && c <= '9') ||
+         (c >= 'a' && c <= 'f') ||
+         (c >= 'A' && c <= 'F');
+}
+
+static int baseline_match_guid_at(const char *s, size_t i) {
+  static const size_t kGroups[5] = {8u, 4u, 4u, 4u, 12u};
+  size_t pos = i;
+  for (size_t g = 0u; g < 5u; ++g) {
+    if (g > 0u) {
+      if (s[pos] != '-') return 0;
+      pos++;
+    }
+    for (size_t k = 0u; k < kGroups[g]; ++k) {
+      if (!s[pos] || !baseline_is_hex_char((unsigned char)s[pos])) return 0;
+      pos++;
+    }
+  }
+  return !s[pos] || !baseline_is_hex_char((unsigned char)s[pos]);
+}
+
+static void baseline_fnv1a_feed_bytes(uint64_t *h, const char *lit) {
+  for (const unsigned char *p = (const unsigned char *)lit; *p; ++p) {
+    *h ^= (uint64_t)(*p);
+    *h *= 1099511628211ULL;
+  }
+}
+
+uint64_t edr_local_baseline_hash_normalized(const char *s) {
+  if (!s || !s[0]) {
+    return 0ULL;
+  }
+  uint64_t h = 14695981039346656037ULL;
+  size_t i = 0u;
+  while (s[i]) {
+    int left_bound = (i == 0u) || !baseline_is_hex_char((unsigned char)s[i - 1u]);
+    if (left_bound && baseline_is_hex_char((unsigned char)s[i])) {
+      if (baseline_match_guid_at(s, i)) {
+        baseline_fnv1a_feed_bytes(&h, "<guid>");
+        i += 36u;
+        continue;
+      }
+      size_t j = i;
+      while (s[j] && baseline_is_hex_char((unsigned char)s[j])) {
+        j++;
+      }
+      if (j - i >= 16u) {
+        baseline_fnv1a_feed_bytes(&h, "<hex>");
+        i = j;
+        continue;
+      }
+    }
+    unsigned char c = (unsigned char)s[i];
+    if (c >= 'A' && c <= 'Z') {
+      c = (unsigned char)(c + ('a' - 'A'));
+    }
+    h ^= (uint64_t)c;
+    h *= 1099511628211ULL;
+    i++;
+  }
+  return h;
+}
+
+const char *edr_local_baseline_state_name(EdrBaselineState state) {
+  switch (state) {
+    case EDR_BASELINE_STATE_WARMING_UP:
+      return "WARMING_UP";
+    case EDR_BASELINE_STATE_ADAPTIVE_ACTIVE:
+      return "ADAPTIVE_ACTIVE";
+    case EDR_BASELINE_STATE_BENIGN_DRIFT_ADAPTING:
+      return "BENIGN_DRIFT_ADAPTING";
+    case EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT:
+      return "FROZEN_SUSPICIOUS_DRIFT";
+    default:
+      return "WARMING_UP";
+  }
 }
 
 EdrLocalBaselineEngine *edr_local_baseline_create(uint64_t seed) {
@@ -269,14 +364,39 @@ void edr_local_baseline_evaluate_with_delay(EdrLocalBaselineEngine *eng,
 
   /* Page-Hinkley drift detection & benign vs suspicious discrimination.
    * Only freeze on drift once the baseline has warmed up (>= 512 matured
-   * samples) or when an immutable hard IOA prior is firing. */
-  if ((eng->matured_samples >= 512u || obs->hard_ioa_score > 0.0f) &&
-      pht_update_and_check_drift(eng, (double)out->total_score)) {
+   * samples) or when an immutable hard IOA prior is firing.
+   * While FROZEN_SUSPICIOUS_DRIFT, require sustained trusted clean traffic
+   * across a bounded cooldown before resetting PHT and resuming adaptation. */
+  if (eng->state == EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT) {
+    if (obs->hard_ioa_score > 0.0f || !obs->signer_trusted || out->total_score >= 0.35f) {
+      eng->frozen_clean_streak = 0u;
+      eng->frozen_since_ns = obs->event_ns;
+    } else {
+      if (eng->frozen_since_ns <= 0) {
+        eng->frozen_since_ns = obs->event_ns;
+      }
+      eng->frozen_clean_streak++;
+      if (eng->frozen_clean_streak >= FROZEN_RECOVERY_MIN_CLEAN_STREAK &&
+          obs->event_ns > eng->frozen_since_ns &&
+          (obs->event_ns - eng->frozen_since_ns) >= FROZEN_RECOVERY_COOLDOWN_NS) {
+        eng->pht_mean = 0.0;
+        eng->pht_cum = 0.0;
+        eng->pht_min = 0.0;
+        eng->pht_n = 0u;
+        eng->frozen_since_ns = 0;
+        eng->frozen_clean_streak = 0u;
+        eng->state = EDR_BASELINE_STATE_ADAPTIVE_ACTIVE;
+      }
+    }
+  } else if ((eng->matured_samples >= 512u || obs->hard_ioa_score > 0.0f) &&
+             pht_update_and_check_drift(eng, (double)out->total_score)) {
     out->drift_triggered = 1u;
     if (obs->maintenance_or_signed_update) {
       eng->state = EDR_BASELINE_STATE_BENIGN_DRIFT_ADAPTING;
     } else {
       eng->state = EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT;
+      eng->frozen_since_ns = obs->event_ns;
+      eng->frozen_clean_streak = 0u;
     }
   }
   out->state = eng->state;
@@ -361,6 +481,10 @@ size_t edr_local_baseline_rollback_on_alert_window(EdrLocalBaselineEngine *eng,
       eng->staging[i].active = 0u;
       cleared++;
     }
+  }
+  if (eng->state == EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT) {
+    eng->frozen_clean_streak = 0u;
+    eng->frozen_since_ns = now_ns;
   }
   return cleared;
 }
@@ -450,31 +574,35 @@ int edr_local_baseline_load_file(EdrLocalBaselineEngine *eng, const char *path) 
     fclose(fp);
     return -3;
   }
+  size_t cur_sz = sizeof(EdrLocalBaselineEngine);
+  size_t v1_sz = EDR_BASELINE_ENGINE_V1_BYTES;
   if (hdr.magic != EDR_BASELINE_CKPT_MAGIC ||
       hdr.version != EDR_BASELINE_CKPT_VERSION ||
-      hdr.payload_bytes != (uint64_t)sizeof(EdrLocalBaselineEngine)) {
+      (hdr.payload_bytes != (uint64_t)cur_sz &&
+       hdr.payload_bytes != (uint64_t)v1_sz)) {
     fclose(fp);
     return -4;
   }
 
-  EdrLocalBaselineEngine *tmp = (EdrLocalBaselineEngine *)malloc(sizeof(EdrLocalBaselineEngine));
+  size_t load_sz = (size_t)hdr.payload_bytes;
+  EdrLocalBaselineEngine *tmp = (EdrLocalBaselineEngine *)calloc(1, cur_sz);
   if (!tmp) {
     fclose(fp);
     return -5;
   }
-  if (fread(tmp, sizeof(EdrLocalBaselineEngine), 1u, fp) != 1u) {
+  if (fread(tmp, load_sz, 1u, fp) != 1u) {
     free(tmp);
     fclose(fp);
     return -6;
   }
   fclose(fp);
 
-  if (fnv1a_64(tmp, sizeof(EdrLocalBaselineEngine)) != hdr.payload_fnv64) {
+  if (fnv1a_64(tmp, load_sz) != hdr.payload_fnv64) {
     free(tmp);
     return -7; /* checksum mismatch / tampered checkpoint */
   }
 
-  memcpy(eng, tmp, sizeof(EdrLocalBaselineEngine));
+  memcpy(eng, tmp, cur_sz);
   free(tmp);
   return 0;
 }

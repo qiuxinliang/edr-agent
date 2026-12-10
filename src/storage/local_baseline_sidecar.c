@@ -42,24 +42,27 @@ static uint64_t sidecar_fnv1a_64(const void *data, size_t len) {
 }
 
 static const char *state_to_str(EdrBaselineState st) {
-  switch (st) {
-  case EDR_BASELINE_STATE_WARMING_UP:
-    return "WARMING_UP";
-  case EDR_BASELINE_STATE_ADAPTIVE_ACTIVE:
-    return "ADAPTIVE_ACTIVE";
-  case EDR_BASELINE_STATE_BENIGN_DRIFT_ADAPTING:
-    return "BENIGN_DRIFT_ADAPTING";
-  case EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT:
-    return "FROZEN_SUSPICIOUS_DRIFT";
-  default:
-    return "WARMING_UP";
+  return edr_local_baseline_state_name(st);
+}
+
+static int sidecar_pragma_int(sqlite3 *db, const char *sql, int *out) {
+  if (!db || !sql || !out) return -1;
+  sqlite3_stmt *stmt = NULL;
+  if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) return -1;
+  int rc = -1;
+  if (sqlite3_step(stmt) == SQLITE_ROW) {
+    *out = sqlite3_column_int(stmt, 0);
+    rc = 0;
   }
+  sqlite3_finalize(stmt);
+  return rc;
 }
 
 static const char *kSidecarSchemaSQL =
     "PRAGMA journal_mode=WAL;"
     "PRAGMA synchronous=NORMAL;"
     "PRAGMA busy_timeout=1000;"
+    "PRAGMA auto_vacuum=INCREMENTAL;"
     "CREATE TABLE IF NOT EXISTS baseline_checkpoint ("
     "  id INTEGER PRIMARY KEY CHECK (id = 1),"
     "  cohort_tag TEXT NOT NULL,"
@@ -108,6 +111,16 @@ EdrLocalBaselineSidecar *edr_baseline_sidecar_open(const char *db_path) {
     free(sc);
     return NULL;
   }
+  int av_mode = 0, free_pages = 0;
+  if (sidecar_pragma_int(sc->db, "PRAGMA auto_vacuum;", &av_mode) == 0 &&
+      sidecar_pragma_int(sc->db, "PRAGMA freelist_count;", &free_pages) == 0) {
+    if (av_mode != 2 && free_pages > 64) {
+      char *vac_err = NULL;
+      (void)sqlite3_exec(sc->db, "PRAGMA auto_vacuum=INCREMENTAL; VACUUM;", NULL, NULL, &vac_err);
+      if (vac_err) sqlite3_free(vac_err);
+      (void)sqlite3_wal_checkpoint_v2(sc->db, NULL, SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL);
+    }
+  }
   return sc;
 }
 
@@ -152,7 +165,19 @@ int edr_baseline_sidecar_save_checkpoint(EdrLocalBaselineSidecar *sc,
 
   int rc = sqlite3_step(stmt);
   sqlite3_finalize(stmt);
-  return rc == SQLITE_DONE ? 0 : -3;
+  if (rc != SQLITE_DONE) {
+    return -3;
+  }
+  char *vac_err = NULL;
+  (void)sqlite3_exec(sc->db, "PRAGMA incremental_vacuum(64);", NULL, NULL, &vac_err);
+  if (vac_err) sqlite3_free(vac_err);
+  int log_frames = 0, ckpt_frames = 0;
+  (void)sqlite3_wal_checkpoint_v2(sc->db, NULL, SQLITE_CHECKPOINT_PASSIVE,
+                                  &log_frames, &ckpt_frames);
+  if (log_frames > 1024) {
+    (void)sqlite3_wal_checkpoint_v2(sc->db, NULL, SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL);
+  }
+  return 0;
 }
 
 int edr_baseline_sidecar_load_checkpoint(EdrLocalBaselineSidecar *sc,
@@ -179,18 +204,22 @@ int edr_baseline_sidecar_load_checkpoint(EdrLocalBaselineSidecar *sc,
   const unsigned char *anchor = sqlite3_column_text(stmt, 2);
 
   size_t expected_sz = edr_local_baseline_memory_bytes();
-  if (!blob || (size_t)blob_bytes != expected_sz || !anchor) {
+  size_t v1_sz = edr_local_baseline_v1_memory_bytes();
+  size_t load_sz = (size_t)blob_bytes;
+  if (!blob || blob_bytes <= 0 ||
+      (load_sz != expected_sz && load_sz != v1_sz) || !anchor) {
     sqlite3_finalize(stmt);
     return -4;
   }
   char actual_anchor[32];
   snprintf(actual_anchor, sizeof(actual_anchor), "%016llx",
-           (unsigned long long)sidecar_fnv1a_64(blob, expected_sz));
+           (unsigned long long)sidecar_fnv1a_64(blob, load_sz));
   if (strcmp(actual_anchor, (const char *)anchor) != 0) {
     sqlite3_finalize(stmt);
     return -5; /* tampered checkpoint */
   }
-  memcpy(eng, blob, expected_sz);
+  memset(eng, 0, expected_sz);
+  memcpy(eng, blob, load_sz);
   if (out_cohort_tag && out_cohort_cap > 0u) {
     snprintf(out_cohort_tag, out_cohort_cap, "%s", cohort ? (const char *)cohort : "");
   }
@@ -222,7 +251,19 @@ int edr_baseline_sidecar_enqueue_staging(EdrLocalBaselineSidecar *sc,
   sqlite3_bind_blob(stmt, 5, sample_blob, (int)sample_len, SQLITE_TRANSIENT);
   int rc = sqlite3_step(stmt);
   sqlite3_finalize(stmt);
-  return rc == SQLITE_DONE ? 0 : -3;
+  if (rc != SQLITE_DONE) {
+    return -3;
+  }
+  char *vac_err = NULL;
+  (void)sqlite3_exec(sc->db, "PRAGMA incremental_vacuum(64);", NULL, NULL, &vac_err);
+  if (vac_err) sqlite3_free(vac_err);
+  int log_frames = 0, ckpt_frames = 0;
+  (void)sqlite3_wal_checkpoint_v2(sc->db, NULL, SQLITE_CHECKPOINT_PASSIVE,
+                                  &log_frames, &ckpt_frames);
+  if (log_frames > 1024) {
+    (void)sqlite3_wal_checkpoint_v2(sc->db, NULL, SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL);
+  }
+  return 0;
 }
 
 int edr_baseline_sidecar_purge_staging_since(EdrLocalBaselineSidecar *sc,
@@ -271,7 +312,19 @@ int edr_baseline_sidecar_upsert_cohort_prior(EdrLocalBaselineSidecar *sc,
   sqlite3_bind_int64(stmt, 4, now_ns);
   int rc = sqlite3_step(stmt);
   sqlite3_finalize(stmt);
-  return rc == SQLITE_DONE ? 0 : -3;
+  if (rc != SQLITE_DONE) {
+    return -3;
+  }
+  char *vac_err = NULL;
+  (void)sqlite3_exec(sc->db, "PRAGMA incremental_vacuum(64);", NULL, NULL, &vac_err);
+  if (vac_err) sqlite3_free(vac_err);
+  int log_frames = 0, ckpt_frames = 0;
+  (void)sqlite3_wal_checkpoint_v2(sc->db, NULL, SQLITE_CHECKPOINT_PASSIVE,
+                                  &log_frames, &ckpt_frames);
+  if (log_frames > 1024) {
+    (void)sqlite3_wal_checkpoint_v2(sc->db, NULL, SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL);
+  }
+  return 0;
 }
 
 int edr_baseline_sidecar_get_cohort_prior_version(EdrLocalBaselineSidecar *sc,
@@ -356,18 +409,7 @@ static pthread_mutex_t s_rt_mu = PTHREAD_MUTEX_INITIALIZER;
 #endif
 
 static const char *baseline_state_label(EdrBaselineState st) {
-  switch (st) {
-  case EDR_BASELINE_STATE_WARMING_UP:
-    return "WARMING_UP";
-  case EDR_BASELINE_STATE_ADAPTIVE_ACTIVE:
-    return "ADAPTIVE_ACTIVE";
-  case EDR_BASELINE_STATE_BENIGN_DRIFT_ADAPTING:
-    return "BENIGN_DRIFT_ADAPTING";
-  case EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT:
-    return "FROZEN_SUSPICIOUS_DRIFT";
-  default:
-    return "WARMING_UP";
-  }
+  return edr_local_baseline_state_name(st);
 }
 
 static EdrLocalBaselineEngine *s_rt_eng = NULL;
@@ -534,6 +576,13 @@ int edr_local_baseline_runtime_init(const char *evidence_cache_path,
             db_path, edr_local_baseline_memory_bytes());
   }
   s_rt_stats.state = edr_local_baseline_get_state(s_rt_eng);
+  {
+    uint32_t m = edr_local_baseline_matured_samples(s_rt_eng);
+    if ((uint64_t)m > s_rt_stats.matured_count) {
+      s_rt_stats.matured_count = (uint64_t)m;
+    }
+    s_rt_stats.warmup_ready = (uint8_t)(m >= 512u ? 1u : 0u);
+  }
   RT_UNLOCK();
   return 0;
 }
@@ -794,6 +843,13 @@ int edr_local_baseline_runtime_get_stats(EdrLocalBaselineRuntimeStats *out) {
     return -2;
   }
   s_rt_stats.state = edr_local_baseline_get_state(s_rt_eng);
+  {
+    uint32_t m = edr_local_baseline_matured_samples(s_rt_eng);
+    if ((uint64_t)m > s_rt_stats.matured_count) {
+      s_rt_stats.matured_count = (uint64_t)m;
+    }
+    s_rt_stats.warmup_ready = (uint8_t)(m >= 512u ? 1u : 0u);
+  }
   *out = s_rt_stats;
   RT_UNLOCK();
   return 0;

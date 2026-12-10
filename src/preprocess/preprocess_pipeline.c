@@ -1502,23 +1502,6 @@ static void process_one_record(EdrBehaviorRecord br, const EdrEventSlot *slot) {
   process_enriched_record(br, slot);
 }
 
-/* Lightweight FNV-1a ASCII case-insensitive hash for baseline family/CMS keys. */
-static uint64_t baseline_fnv1a_lower(const char *s) {
-  if (!s || !s[0]) {
-    return 0ULL;
-  }
-  uint64_t h = 14695981039346656037ULL;
-  for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
-    unsigned char c = *p;
-    if (c >= 'A' && c <= 'Z') {
-      c = (unsigned char)(c + ('a' - 'A'));
-    }
-    h ^= (uint64_t)c;
-    h *= 1099511628211ULL;
-  }
-  return h;
-}
-
 static int baseline_path_is_system_trusted(const char *path) {
   if (!path || !path[0]) {
     return 0;
@@ -1685,8 +1668,8 @@ static void edr_preprocess_feed_local_baseline(const EdrBehaviorRecord *br) {
       parent_id = parent_fallback;
     }
   }
-  obs.child_family_hash = baseline_fnv1a_lower(child_id);
-  obs.parent_family_hash = baseline_fnv1a_lower(parent_id);
+  obs.child_family_hash = edr_local_baseline_hash_normalized(child_id);
+  obs.parent_family_hash = edr_local_baseline_hash_normalized(parent_id);
 
   if (obs.child_family_hash != 0ULL) {
     obs.cms_keys[EDR_CMS_CH_PROCESS_PATH] = obs.child_family_hash;
@@ -1699,20 +1682,21 @@ static void edr_preprocess_feed_local_baseline(const EdrBehaviorRecord *br) {
   }
   if (br->dns_query[0] || br->net_dst[0]) {
     obs.cms_keys[EDR_CMS_CH_EXT_DOMAIN] =
-        baseline_fnv1a_lower(br->dns_query[0] ? br->dns_query : br->net_dst);
+        edr_local_baseline_hash_normalized(br->dns_query[0] ? br->dns_query : br->net_dst);
     obs.cms_present[EDR_CMS_CH_EXT_DOMAIN] = 1u;
   }
   if ((br->type == EDR_EVENT_FILE_WRITE || br->kernel_file_write) && br->file_path[0]) {
-    obs.cms_keys[EDR_CMS_CH_SENSITIVE_WR] = baseline_fnv1a_lower(br->file_path);
+    obs.cms_keys[EDR_CMS_CH_SENSITIVE_WR] = edr_local_baseline_hash_normalized(br->file_path);
     obs.cms_present[EDR_CMS_CH_SENSITIVE_WR] = 1u;
   }
   if (br->type == EDR_EVENT_DLL_LOAD && br->file_path[0]) {
-    obs.cms_keys[EDR_CMS_CH_UNSIGNED_DLL] = baseline_fnv1a_lower(br->file_path);
+    obs.cms_keys[EDR_CMS_CH_UNSIGNED_DLL] = edr_local_baseline_hash_normalized(br->file_path);
     obs.cms_present[EDR_CMS_CH_UNSIGNED_DLL] = 1u;
   }
   if (br->reg_key_path[0] || br->scheduled_task_path[0]) {
     obs.cms_keys[EDR_CMS_CH_PERSIST_OBJ] =
-        baseline_fnv1a_lower(br->reg_key_path[0] ? br->reg_key_path : br->scheduled_task_path);
+        edr_local_baseline_hash_normalized(
+            br->reg_key_path[0] ? br->reg_key_path : br->scheduled_task_path);
     obs.cms_present[EDR_CMS_CH_PERSIST_OBJ] = 1u;
   }
 

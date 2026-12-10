@@ -81,6 +81,38 @@ static void ordinary_history_close_locked(void) {
   memset(&s_ordinary_history, 0, sizeof(s_ordinary_history));
 }
 
+static int ordinary_history_pragma_int_locked(const char *sql, int *out) {
+  if (!s_ordinary_history.db || !sql || !out) return -1;
+  sqlite3_stmt *st = NULL;
+  if (sqlite3_prepare_v2(s_ordinary_history.db, sql, -1, &st, NULL) != SQLITE_OK) {
+    return -1;
+  }
+  int rc = -1;
+  if (sqlite3_step(st) == SQLITE_ROW) {
+    *out = sqlite3_column_int(st, 0);
+    rc = 0;
+  }
+  sqlite3_finalize(st);
+  return rc;
+}
+
+static void ordinary_history_reclaim_freelist_locked(void) {
+  if (!s_ordinary_history.db || s_ordinary_history.in_tx) return;
+  int free_pages = 0;
+  if (ordinary_history_pragma_int_locked("PRAGMA freelist_count;", &free_pages) != 0 ||
+      free_pages <= 256) {
+    return;
+  }
+  int n = free_pages > 1024 ? 1024 : free_pages;
+  char sql[64];
+  snprintf(sql, sizeof(sql), "PRAGMA incremental_vacuum(%d);", n);
+  char *err = NULL;
+  (void)sqlite3_exec(s_ordinary_history.db, sql, NULL, NULL, &err);
+  if (err) sqlite3_free(err);
+  (void)sqlite3_wal_checkpoint_v2(
+      s_ordinary_history.db, NULL, SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL);
+}
+
 static int ordinary_history_ensure_open_locked(void) {
   if (!ordinary_history_enabled()) return 0;
   if (s_ordinary_history.db) return 1;
@@ -101,6 +133,7 @@ static int ordinary_history_ensure_open_locked(void) {
       "PRAGMA journal_mode=WAL;"
       "PRAGMA synchronous=NORMAL;"
       "PRAGMA cache_size=-2048;"
+      "PRAGMA auto_vacuum=INCREMENTAL;"
       "CREATE TABLE IF NOT EXISTS ordinary_events ("
       "id INTEGER PRIMARY KEY AUTOINCREMENT,"
       "boot_id TEXT NOT NULL,"
@@ -138,6 +171,19 @@ static int ordinary_history_ensure_open_locked(void) {
     sqlite3_free(err);
     ordinary_history_close_locked();
     return 0;
+  }
+  if (!s_ordinary_history.in_tx) {
+    int av_mode = 0;
+    if (ordinary_history_pragma_int_locked("PRAGMA auto_vacuum;", &av_mode) == 0 &&
+        av_mode != 2) {
+      char *vac_err = NULL;
+      (void)sqlite3_exec(s_ordinary_history.db,
+                         "PRAGMA auto_vacuum=INCREMENTAL; VACUUM;",
+                         NULL, NULL, &vac_err);
+      if (vac_err) sqlite3_free(vac_err);
+      (void)sqlite3_wal_checkpoint_v2(
+          s_ordinary_history.db, NULL, SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL);
+    }
   }
   sqlite3_stmt *st = NULL;
   if (sqlite3_prepare_v2(s_ordinary_history.db,
@@ -326,6 +372,7 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r,
               "cache_capacity", "retention_evicted", r->tenant_id, r->endpoint_id,
               0u, 0u, 0u, ttl_first, ttl_last, ttl_cnt, 1, "");
         }
+        ordinary_history_reclaim_freelist_locked();
       }
     }
     char wal_path[sizeof(s_ordinary_history.path) + 8];
@@ -334,6 +381,13 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r,
     uint64_t wal_sz = path_size_bytes(wal_path);
     uint64_t total_sz = (db_sz == UINT64_MAX ? 0u : db_sz) +
                         (wal_sz == UINT64_MAX ? 0u : wal_sz);
+    if (total_sz > s_ordinary_history.quota_bytes) {
+      ordinary_history_reclaim_freelist_locked();
+      db_sz = path_size_bytes(s_ordinary_history.path);
+      wal_sz = path_size_bytes(wal_path);
+      total_sz = (db_sz == UINT64_MAX ? 0u : db_sz) +
+                 (wal_sz == UINT64_MAX ? 0u : wal_sz);
+    }
     if (total_sz > s_ordinary_history.quota_bytes) {
       sqlite3_stmt *ev = NULL;
       int64_t ev_first = 0, ev_last = 0;
@@ -363,6 +417,7 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r,
             "cache_capacity", "retention_evicted", r->tenant_id, r->endpoint_id,
             0u, 0u, 0u, ev_first, ev_last, ev_cnt, 1, "");
       }
+      ordinary_history_reclaim_freelist_locked();
     }
   }
   ordinary_history_begin_tx_locked();

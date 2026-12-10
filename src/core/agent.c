@@ -2877,6 +2877,24 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
     fprintf(stderr, "[engine-health] cache snapshot formatting failed\n");
     snprintf(evidence_health_json, sizeof(evidence_health_json), "{}");
   }
+  char local_baseline_health_json[256];
+  {
+    EdrLocalBaselineRuntimeStats lb_st;
+    if (edr_local_baseline_runtime_get_stats(&lb_st) == 0) {
+      snprintf(local_baseline_health_json, sizeof(local_baseline_health_json),
+               "{\"state\":\"%s\",\"warmup_ready\":%s,\"evaluated_count\":%llu,"
+               "\"matured_count\":%llu,\"anomaly_count\":%llu}",
+               edr_local_baseline_state_name(lb_st.state),
+               lb_st.warmup_ready ? "true" : "false",
+               (unsigned long long)lb_st.evaluated_count,
+               (unsigned long long)lb_st.matured_count,
+               (unsigned long long)lb_st.anomaly_count);
+    } else {
+      snprintf(local_baseline_health_json, sizeof(local_baseline_health_json),
+               "{\"state\":\"UNINITIALIZED\",\"warmup_ready\":false,"
+               "\"evaluated_count\":0,\"matured_count\":0,\"anomaly_count\":0}");
+    }
+  }
   if (strcmp(health_profile, "diagnostic") != 0) {
     char body_basic[49152];
     int n_basic = snprintf(
@@ -2887,6 +2905,7 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
         "\"capability_manifest\":%s,"
         "\"managed_ransom_bait\":%s,"
         "\"evidence_cache\":{\"pressure_active\":%s},"
+        "\"local_baseline\":%s,"
         "\"egress\":{\"policy_version\":\"" EDR_EGRESS_POLICY_VERSION "\",\"task_results_supported\":true,\"result_delivery_renewal_supported\":true,\"denied_requests\":%lu,"
         "\"policy_held_rows\":%llu,\"local_evidence_rows\":%llu,\"capacity_limit_defaulted\":%s,"
         "\"terminal_policy_held_frames\":%llu,\"terminal_local_retained\":%llu,\"legacy_owner_unacknowledged\":%llu,"
@@ -3031,6 +3050,7 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
         runtime_policy_ver[0] ? runtime_policy_ver : (rules_ver[0] ? rules_ver : "local"),
         (unsigned long long)wall_ms, capability_manifest_json, managed_bait_json,
         evidence_status.pressure_active ? "true" : "false",
+        local_baseline_health_json,
         http_rt.egress_denied_count,
         (unsigned long long)queue_capacity_metrics.policy_held_rows,
         (unsigned long long)queue_capacity_metrics.local_evidence_rows,
@@ -3559,6 +3579,7 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
       "\"capability_manifest\":%s,"
       "\"managed_ransom_bait\":%s,"
       "\"config_recovery\":%s,"
+      "\"local_baseline\":%s,"
       "\"monitor\":{\"enabled\":true,\"profile\":\"%s\","
       "\"interval_s\":%u,\"expires_at_unix_ms\":%llu,\"request_id\":\"%s\"},"
       "\"communication\":{\"http_fallback\":%s,"
@@ -3800,6 +3821,7 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
       agent->cfg.agent.endpoint_id, EDR_AGENT_VERSION_STRING,
       runtime_policy_ver[0] ? runtime_policy_ver : (rules_ver[0] ? rules_ver : "local"),
       (unsigned long long)wall_ms, capability_manifest_json, managed_bait_json, config_recovery_json,
+      local_baseline_health_json,
       health_profile[0] ? health_profile : "basic", (uint32_t)interval,
       (unsigned long long)agent->cfg.health_monitor.expires_at_unix_ms, health_request_id,
 	      http_rt.http_fallback_available ? "true" : "false", http_rt.insecure_http ? "true" : "false",

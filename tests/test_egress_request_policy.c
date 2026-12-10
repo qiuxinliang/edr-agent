@@ -962,6 +962,34 @@ int main(void) {
     free(projected);
     assert(check("POST", "ingest/engine-health", "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p1\",\"engine_health\":{\"p0_source_only_durability\":{\"reason\":\"source_only_pending synthetic-secret\"}}}") != 0);
   }
+  {
+    const char *lb_ok =
+      "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p1\","
+      "\"engine_health\":{\"local_baseline\":{\"state\":\"ADAPTIVE_ACTIVE\","
+      "\"warmup_ready\":true,\"evaluated_count\":600,\"matured_count\":512,\"anomaly_count\":2}}}";
+    assert(check("POST", "ingest/engine-health", lb_ok) == 0);
+    char *projected = edr_egress_health_project(lb_ok, reason, sizeof(reason));
+    assert(projected && strstr(projected, "\"local_baseline\"") &&
+           strstr(projected, "\"ADAPTIVE_ACTIVE\"") &&
+           strstr(projected, "\"warmup_ready\":true"));
+    free(projected);
+
+    const char *lb_uninit =
+      "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p1\","
+      "\"engine_health\":{\"local_baseline\":{\"state\":\"UNINITIALIZED\","
+      "\"warmup_ready\":false,\"evaluated_count\":0,\"matured_count\":0,\"anomaly_count\":0}}}";
+    assert(check("POST", "ingest/engine-health", lb_uninit) == 0);
+
+    const char *lb_unsafe =
+      "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p1\","
+      "\"engine_health\":{\"local_baseline\":{\"state\":\"ADAPTIVE_ACTIVE\","
+      "\"warmup_ready\":true,\"evaluated_count\":10,\"matured_count\":0,\"anomaly_count\":0,"
+      "\"cmdline\":\"secret\"}}}";
+    assert(check("POST", "ingest/engine-health", lb_unsafe) != 0);
+    projected = edr_egress_health_project(lb_unsafe, reason, sizeof(reason));
+    assert(projected && !strstr(projected, "cmdline"));
+    free(projected);
+  }
   const char *denied[] = {"ingest/report-command-result", "ingest/upload-file", "endpoints/ep/attack-surface", "ingest/agent-upgrade-event", "unknown", "ingest/report-events?bypass=1"};
   for (size_t i = 0; i < sizeof(denied) / sizeof(denied[0]); ++i) assert(check("POST", denied[i], heartbeat) != 0);
   assert(check("POST", "ingest/report-events", "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"batch_id\":\"id\",\"payload\":\"AAAA\"}") != 0);

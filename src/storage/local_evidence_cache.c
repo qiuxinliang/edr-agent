@@ -9597,6 +9597,107 @@ static int evidence_is_agent_self_storage_write(const EdrBehaviorRecord *r) {
   return norm_file[plen] == '/' && norm_file[plen + 1u] != '\0';
 }
 
+static int evidence_strcasecmp_ascii(const char *a, const char *b) {
+  if (!a || !b) return -1;
+  while (*a && *b) {
+    unsigned char ca = (unsigned char)tolower((unsigned char)*a);
+    unsigned char cb = (unsigned char)tolower((unsigned char)*b);
+    if (ca != cb) return (int)ca - (int)cb;
+    ++a;
+    ++b;
+  }
+  return (int)(unsigned char)tolower((unsigned char)*a) -
+         (int)(unsigned char)tolower((unsigned char)*b);
+}
+
+static int evidence_ends_with_lower(const char *s, size_t len, const char *suffix) {
+  size_t slen = strlen(suffix);
+  return len >= slen && memcmp(s + len - slen, suffix, slen) == 0;
+}
+
+static int evidence_is_onedrive_internal_state_noise(const EdrBehaviorRecord *r) {
+  if (!r || (r->type != EDR_EVENT_FILE_CREATE && r->type != EDR_EVENT_FILE_WRITE)) {
+    return 0;
+  }
+  if (!r->file_path[0]) {
+    return 0;
+  }
+  if (r->priority == 0u ||
+      evidence_has_priority_or_high_confidence_context(r) ||
+      evidence_text_has_high_signal(r) ||
+      r->pmfe_snapshot[0] ||
+      r->cert_revoked_ancestor ||
+      r->collector_evidence_gate[0]) {
+    return 0;
+  }
+  const char *proc = r->process_name[0] ? r->process_name : r->exe_path;
+  if (!proc || !proc[0]) {
+    return 0;
+  }
+  const char *base = proc;
+  for (const char *p = proc; *p; ++p) {
+    if (*p == '/' || *p == '\\') {
+      base = p + 1;
+    }
+  }
+  if (evidence_strcasecmp_ascii(base, "OneDrive.exe") != 0 &&
+      evidence_strcasecmp_ascii(base, "OneDrive.Sync.Service.exe") != 0) {
+    return 0;
+  }
+
+  /* Reject any ".." traversal component across the entire path before normalizing. */
+  for (const char *q = r->file_path; *q;) {
+    const char *seg = q;
+    while (*q && *q != '/' && *q != '\\') ++q;
+    if ((size_t)(q - seg) == 2u && seg[0] == '.' && seg[1] == '.') {
+      return 0;
+    }
+    if (*q) ++q;
+  }
+
+  char norm[sizeof(r->file_path)];
+  size_t len = 0u;
+  while (r->file_path[len] && len + 1u < sizeof(norm)) {
+    char c = (char)tolower((unsigned char)r->file_path[len]);
+    if (c == '\\') c = '/';
+    norm[len] = c;
+    ++len;
+  }
+  if (r->file_path[len] != '\0') {
+    return 0;
+  }
+  norm[len] = '\0';
+
+  const char *od = strstr(norm, "/appdata/local/microsoft/onedrive/");
+  if (!od) {
+    return 0;
+  }
+
+  static const char *const kForbiddenExts[] = {
+    ".exe", ".dll", ".ps1", ".bat", ".cmd", ".vbs", ".js", ".msi", ".scr", ".hta"
+  };
+  for (size_t i = 0u; i < sizeof(kForbiddenExts) / sizeof(kForbiddenExts[0]); ++i) {
+    if (evidence_ends_with_lower(norm, len, kForbiddenExts[i])) {
+      return 0;
+    }
+  }
+
+  if (strstr(od, "/logs/") != NULL) {
+    return evidence_ends_with_lower(norm, len, ".aodl") ||
+           evidence_ends_with_lower(norm, len, ".otc-wal") ||
+           evidence_ends_with_lower(norm, len, ".otc") ||
+           evidence_ends_with_lower(norm, len, ".log");
+  }
+  if (strstr(od, "/settings/") != NULL) {
+    return evidence_ends_with_lower(norm, len, ".db-wal") ||
+           evidence_ends_with_lower(norm, len, ".db-shm") ||
+           evidence_ends_with_lower(norm, len, ".temp.ini") ||
+           evidence_ends_with_lower(norm, len, ".dat-wal") ||
+           evidence_ends_with_lower(norm, len, ".dat-shm");
+  }
+  return 0;
+}
+
 static int evidence_is_low_value_file_noise(const EdrBehaviorRecord *r) {
   if (!r || !is_file_event_type((uint32_t)r->type)) {
     return 0;
@@ -9609,6 +9710,9 @@ static int evidence_is_low_value_file_noise(const EdrBehaviorRecord *r) {
     return 0;
   }
   if (evidence_is_powershell_startup_cache_noise(r)) {
+    return 1;
+  }
+  if (evidence_is_onedrive_internal_state_noise(r)) {
     return 1;
   }
   if (evidence_contains_ci(path, ":WofCompressedData")) {
