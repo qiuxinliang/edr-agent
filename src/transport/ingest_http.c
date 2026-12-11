@@ -4395,6 +4395,24 @@ static int curl_h2_allowed_for_url(const char *url) {
   return 1;
 }
 
+typedef struct CaseOriginalUploadBody {
+  const char *bytes;
+  size_t remaining;
+  int64_t expires_ms;
+} CaseOriginalUploadBody;
+
+static size_t curl_read_case_original(char *out, size_t size, size_t count, void *ctx) {
+  CaseOriginalUploadBody *body = ctx;
+  if (unix_ms_now() >= body->expires_ms || (count && size > SIZE_MAX / count))
+    return CURL_READFUNC_ABORT;
+  size_t take = size * count;
+  if (take > body->remaining) take = body->remaining;
+  memcpy(out, body->bytes, take);
+  body->bytes += take;
+  body->remaining -= take;
+  return take;
+}
+
 static int curl_h2_request(const char *method, const char *url, const char *content_type,
                            const char *body, size_t body_len, char *resp_body,
                            size_t resp_body_cap, long timeout_s, int64_t case_expiry_ms) {
@@ -4451,7 +4469,18 @@ static int curl_h2_request(const char *method, const char *url, const char *cont
   }
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_buffer_cb);
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &rb);
-  if (strcmp(method, "GET") == 0) {
+  CaseOriginalUploadBody exact = {body, body_len, case_expiry_ms};
+  if (case_expiry_ms) {
+    if (strcmp(method, "POST") || !body || !body_len ||
+        curl_easy_setopt(curl, CURLOPT_POST, 1L) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body_len) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_READFUNCTION, curl_read_case_original) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_READDATA, &exact) != CURLE_OK) {
+      curl_slist_free_all(headers);
+      curl_easy_cleanup(curl);
+      return EDR_EGRESS_REQUEST_DENIED;
+    }
+  } else if (strcmp(method, "GET") == 0) {
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
   } else if (strcmp(method, "POST") == 0) {
     curl_easy_setopt(curl, CURLOPT_POST, 1L);
