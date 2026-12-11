@@ -18,6 +18,11 @@ const struct EdrConfig *edr_command_get_config(void) {
   return NULL;
 }
 
+/* The isolated pipeline has no command policy owner or signed inbox. */
+int edr_command_dangerous_enabled(void) {
+  return 0;
+}
+
 bool edr_resource_preprocess_throttle_active(void) {
   return false;
 }
