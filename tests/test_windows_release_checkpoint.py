@@ -216,7 +216,8 @@ class FakeGitHub:
 
     def call(self, *args, missing=False):
         if args[:2] == ("release", "create"):
-            self.info = dict(draft=True, body=args[args.index("--notes") + 1], assets=[])
+            self.info = dict(draft=True, body=args[args.index("--notes") + 1], assets=[],
+                             tag_name=args[2], target_commitish=args[args.index("--target") + 1])
             self.commit = args[args.index("--target") + 1]
         elif args[:3] == ("api", "--method", "DELETE"):
             artifact_id = int(args[3].rsplit("/", 1)[1])
@@ -246,6 +247,40 @@ class FakeGitHub:
     def download(self, tag, name, destination):
         self.downloads.append(name)
         (Path(destination) / name).write_bytes(self.blobs[name])
+
+
+class RebuildDraftTests(unittest.TestCase):
+    def test_rebuild_keeps_version_and_isolates_runs(self):
+        for version in ("3.2.790", "3.2.795"):
+            tag = "win_" + version
+            env = dict(EDR_VALIDATION_REBUILD="true", EDR_AGENT_RELEASE_TAG=tag,
+                       GITHUB_REPOSITORY="qiuxinliang/edr-agent", GITHUB_EVENT_NAME="workflow_dispatch",
+                       GITHUB_REF_NAME=f"codex/win-{version}-validation-rebuild",
+                       GITHUB_RUN_ID="123", GITHUB_SHA="a" * 40,
+                       EDR_RELEASE_VALIDATION_ONLY="true", EDR_RELEASE_CANDIDATE="true",
+                       EDR_RELEASE_PACKAGE_SCOPE="headless", WINDOWS_RELEASE_MODE="unsigned",
+                       EDR_UPGRADE_CLASS_OVERRIDE="installer_required",
+                       P0_TEST_INPUTS_REF="f93a269b7e9574faef8ebed82b3b10a31ed80ca0",
+                       P0_TEST_INPUTS_SHA256="c" * 64)
+            expected = cp.source(env)
+            self.assertEqual(expected["tag"], tag)
+            self.assertEqual(cp.release_ref("win_3.2.788", env), "win_3.2.788")
+            self.assertEqual(cp.release_ref(tag, {}), tag)
+            with patch.dict(os.environ, env, clear=True):
+                api = FakeGitHub()
+                api.repository = env["GITHUB_REPOSITORY"]
+                draft = f"validation-{tag}-123"
+                with patch.object(api, "call", wraps=api.call) as create:
+                    self.assertFalse(cp.prepare(api, expected, package_scope="headless", validation_only=True))
+                    self.assertEqual(create.call_args.args[2], draft)
+                cp.verify_owner(api, expected, package_scope="headless", validation_only=True)
+                with patch.dict(os.environ, GITHUB_RUN_ID="124"), self.assertRaises(ValueError):
+                    cp.verify_owner(api, expected, package_scope="headless", validation_only=True)
+            for key, value in (("EDR_RELEASE_VALIDATION_ONLY", "false"), ("GITHUB_REF_NAME", "main"),
+                               ("GITHUB_RUN_ID", "0"), ("EDR_RELEASE_PACKAGE_SCOPE", "full"),
+                               ("WINDOWS_RELEASE_MODE", "signed"), ("P0_TEST_INPUTS_REF", "b" * 40)):
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    cp.source({**env, key: value})
 
 
 class ReleaseCheckpointTests(unittest.TestCase):

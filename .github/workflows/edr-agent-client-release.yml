@@ -69,6 +69,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  EDR_VALIDATION_REBUILD: ${{ github.ref_name == 'codex/win-3.2.795-validation-rebuild' }}
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   VCPKG_DOWNLOADS: ${{ github.workspace }}/.cache/vcpkg-downloads
   VCPKG_BINARY_SOURCES: "clear;files,${{ github.workspace }}/.cache/vcpkg-bincache,readwrite"
@@ -1679,7 +1680,10 @@ jobs:
       contents: write
       actions: read
     uses: ./.github/workflows/windows-install-upgrade-rollback.yml
+    secrets:
+      P0_TEST_INPUTS_SSH_KEY: ${{ secrets.P0_TEST_INPUTS_SSH_KEY }}
     with:
+      validation_rebuild: ${{ github.ref_name == 'codex/win-3.2.795-validation-rebuild' }}
       target_tag: ${{ github.event_name == 'workflow_dispatch' && format('win_{0}', inputs.version) || github.ref_name }}
       baseline_tag: ${{ needs.prepare-release.outputs.baseline_tag }}
       package_scope: ${{ github.event_name == 'workflow_dispatch' && inputs.package_scope || 'full' }}

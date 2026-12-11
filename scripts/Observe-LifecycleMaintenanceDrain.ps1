@@ -1,10 +1,13 @@
 function Invoke-LifecycleMaintenanceDrainObservation(
     [string]$Version, [string]$UpdaterSha256, [string]$BaselineBinarySha256,
-    [switch]$RequirePressure, [switch]$LeaveStopped, [long]$LogOffset = 0,
+    [switch]$ObserveOnly, [switch]$RequirePressure, [switch]$LeaveStopped, [long]$LogOffset = 0,
     [ValidatePattern('^[a-z-]+$')][string]$ReceiptName = 'maintenance-drain') {
   if ($env:GITHUB_ACTIONS -cne 'true' -or $RuntimeMode -cne 'service' -or $SignedPublisherValidation -or
       $Version -cnotin @($BaselineVersion,$TargetVersion) -or $BaselineBinarySha256 -cnotmatch '^[0-9a-f]{64}$') {
     throw 'Maintenance drain observation requires the verified disposable native service baseline'
+  }
+  if ($ObserveOnly -and ($LeaveStopped -or $RequirePressure -or $LogOffset -ne 0)) {
+    throw 'Passive observation accepts only fresh log samples and cannot request a service stop'
   }
   $binary = Join-Path $InstallDir 'FDSensor.exe'
   if ((Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant() -cne $BaselineBinarySha256) {
@@ -29,9 +32,13 @@ function Invoke-LifecycleMaintenanceDrainObservation(
   $stream = $null
   $tail = ''
   $ready = $false
+  $caughtUp = $false
   $lastLow = $null
   try {
     $stream = [IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+    # Passive preflight must see new watchdog reports from this running service.
+    # The prior installation can have written low-pressure samples to this log.
+    if ($ObserveOnly) { $LogOffset = $stream.Length }
     if ($LogOffset -lt 0 -or $LogOffset -gt $stream.Length) { throw 'Agent log generation is unavailable' }
     $null = $stream.Seek($LogOffset,[IO.SeekOrigin]::Begin)
     $buffer = [byte[]]::new(65536)
@@ -60,7 +67,22 @@ function Invoke-LifecycleMaintenanceDrainObservation(
           }
         }
       }
-      if ($ready -and $stream.Position -eq $stream.Length) { break }
+      if ($ready -and $stream.Position -eq $stream.Length) {
+        $caughtUp = $true
+        break
+      }
+    }
+    if ($ObserveOnly) {
+      if (-not $caughtUp) {
+        $receipt.verdict = 'drain_not_observed'
+        throw "Timed out waiting for a stable low-pressure window before $ReceiptName"
+      }
+      $current = Get-CimInstance Win32_Service -Filter $filter
+      if ($proc.HasExited -or $current.ProcessId -ne $proc.Id -or $current.State -cne 'Running') {
+        throw "Service generation changed during $ReceiptName"
+      }
+      $receipt.verdict = 'low_pressure_observed'
+      return
     }
     if (-not $ready) {
       $receipt.verdict = if ($receipt.high_pressure_observed -or -not $RequirePressure) {'drain_not_observed'} else {'comparable_pressure_not_observed'}

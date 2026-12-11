@@ -864,6 +864,21 @@ $script:LastLifecycleStage = "lifecycle"
 $script:LastSetupLog = ""
 try {
   $upgradeBinding = Get-Content -LiteralPath $UpgradeInput -Raw | ConvertFrom-Json
+  $validationRebuild = $env:EDR_VALIDATION_REBUILD -ceq 'true'
+  if ($validationRebuild) {
+    if ($env:GITHUB_ACTIONS -cne 'true' -or $SignedPublisherValidation -or $SkipSetupRollback -or
+        $RuntimeMode -cne 'service' -or -not $ExerciseInstallerTimeout -or
+        $BaselineVersion -cne '3.2.788' -or $TargetVersion -cnotin @('3.2.790','3.2.795') -or
+        $upgradeBinding.baseline_version -cne $BaselineVersion -or $upgradeBinding.target_version -cne $TargetVersion -or
+        $upgradeBinding.signature_status -cne 'unsigned' -or $upgradeBinding.upgrade_class -cne 'installer_required' -or
+        $env:EDR_LIFECYCLE_OBSERVED_BASELINE_SHA256 -cnotmatch '^[0-9a-f]{64}$' -or
+        $env:EDR_LIFECYCLE_COMPLETE_MAINTENANCE -ceq 'true' -or
+        $env:EDR_LIFECYCLE_OBSERVE_MAINTENANCE_DRAIN -ceq 'true' -or
+        ($TargetVersion -ceq '3.2.795' -and -not $env:EDR_MAINTENANCE_STORAGE_TOOLS)) {
+      throw 'Validation rebuild requires the reviewed service transition and all release checks'
+    }
+    . (Join-Path $PSScriptRoot 'Observe-LifecycleMaintenanceDrain.ps1')
+  }
   if ($SignedPublisherValidation) {
     $migrationBinding=Get-Content -LiteralPath $MigrationInput -Raw | ConvertFrom-Json
     foreach ($binding in @($migrationBinding,$upgradeBinding)) {
@@ -938,6 +953,10 @@ try {
     $status = 'maintenance_observation_only'
     return
   }
+  if ($validationRebuild) {
+    Invoke-LifecycleMaintenanceDrainObservation $BaselineVersion $upgradeBinding.baseline_updater_sha256 `
+      $env:EDR_LIFECYCLE_OBSERVED_BASELINE_SHA256 -ObserveOnly -ReceiptName 'before-original-updater'
+  }
   Invoke-BaselineUpdaterUpgrade $upgradeBinding
   Assert-InstalledRuntime $TargetVersion 'old-updater-upgrade' $true $true
   if ($SignedPublisherValidation) {
@@ -947,6 +966,10 @@ try {
     Test-LifecycleStorageReadback $chainStorage 'updater-target-new-data'
   }
   if ($ExerciseInstallerTimeout) {
+    if ($validationRebuild) {
+      Invoke-LifecycleMaintenanceDrainObservation $TargetVersion $upgradeBinding.target_updater_sha256 `
+        $upgradeBinding.binary_sha256 -ObserveOnly -ReceiptName 'before-candidate-timeout'
+    }
     $script:LastLifecycleStage = 'candidate-installer-timeout'
     Add-Evidence 'candidate-installer-timeout' 'started' 'same-version repair with original candidate updater and Setup bytes'
     $candidateUpdater = Wait-LifecycleEmbeddedUpdater $TargetVersion $upgradeBinding.target_updater_sha256
@@ -993,6 +1016,18 @@ try {
       Test-LifecycleStorageReadback $rollbackStorage 'setup-rollback-completed'
     }
     Invoke-UninstallerAndAssertCleanup "uninstall-after-rollback"
+  }
+  if ($validationRebuild -and $TargetVersion -ceq '3.2.795') {
+    # Start a separate offline installation after the normal rollback and cleanup.
+    . (Join-Path $PSScriptRoot 'Invoke-LifecycleMaintenanceUpgrade.ps1')
+    $maintenanceConfigHash = Initialize-LifecycleOfflineConfig $BaselineConfigTemplate
+    Invoke-Installer $BaselineSetupExe 'maintenance-install-baseline' $false
+    Assert-InstalledRuntime $BaselineVersion 'maintenance-install-baseline' $true $true
+    if ((Get-FileHash -LiteralPath (Join-Path $InstallDir 'agent.toml') -Algorithm SHA256).Hash -ine $maintenanceConfigHash) {
+      throw 'Maintenance Setup changed the prepared offline configuration'
+    }
+    Invoke-LifecycleMaintenanceUpgrade $upgradeBinding
+    Invoke-UninstallerAndAssertCleanup 'uninstall-maintenance-restored'
   }
   $status = "succeeded"
 } catch {

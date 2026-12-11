@@ -2,7 +2,13 @@ name: Windows install upgrade rollback
 
 on:
   workflow_call:
+    secrets:
+      P0_TEST_INPUTS_SSH_KEY:
+        required: false
     inputs:
+      validation_rebuild:
+        type: boolean
+        default: false
       target_tag:
         description: Target release tag
         required: true
@@ -145,6 +151,8 @@ jobs:
     timeout-minutes: 90
     env:
       GH_TOKEN: ${{ github.token }}
+      EDR_VALIDATION_REBUILD: ${{ inputs.validation_rebuild || false }}
+      EDR_AGENT_RELEASE_TAG: ${{ inputs.target_tag }}
     steps:
       - uses: actions/checkout@v6
 
@@ -280,9 +288,13 @@ jobs:
               throw "cannot resolve immutable release '$Tag': $($releaseOutput -join ' ')"
             }
             $release = ($releaseOutput -join "`n") | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
+            $expectedRef = $Tag
+            if ($env:EDR_VALIDATION_REBUILD -ceq 'true' -and $Tag -ceq $env:TARGET_TAG) {
+              $expectedRef = "validation-$Tag-$env:GITHUB_RUN_ID"
+            }
             # [pscustomobject] aliases PSObject and also matches wrapped arrays.
             if ($null -eq $release -or $release.GetType() -ne [System.Management.Automation.PSCustomObject] -or
-                $release.tag_name -isnot [string] -or $release.tag_name -cne $Tag) {
+                $release.tag_name -isnot [string] -or $release.tag_name -cne $expectedRef) {
               throw "invalid immutable release identity for '$Tag'"
             }
             $script:immutableReleases[$Tag] = $release
@@ -439,7 +451,7 @@ jobs:
 
             $targetRelease = Get-ImmutableRelease $env:TARGET_TAG
             $baselineRelease = Get-ImmutableRelease $env:BASELINE_TAG
-            $targetCommit = Resolve-ReleaseTagCommit $env:TARGET_TAG $targetRelease
+            $targetCommit = Resolve-ReleaseTagCommit $targetRelease.tag_name $targetRelease
             $expectedSource = $env:GITHUB_SHA
             $expectedRun = $env:GITHUB_RUN_ID
             if ($env:OBSERVED_BUILD_RUN) {
@@ -534,7 +546,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'old updater lifecycle input binding failed' }
 
       - name: Initialize native maintenance compiler and dependencies
-        if: github.event_name == 'workflow_dispatch' && inputs.complete_maintenance_lifecycle == true
+        if: (github.event_name == 'workflow_dispatch' && inputs.complete_maintenance_lifecycle == true) || (inputs.validation_rebuild && inputs.target_tag == 'win_3.2.795')
         shell: pwsh
         run: |
           $triplet=if('${{ matrix.arch }}' -ceq 'arm64'){'arm64-windows'}else{'x64-windows'}
@@ -548,7 +560,7 @@ jobs:
           & ./scripts/Initialize-VSEnvironment.ps1 -Architecture $(if('${{ matrix.arch }}' -ceq 'arm64'){'arm64'}else{'x64'})
           & ./scripts/Ensure-WindowsBuildTools.ps1 -NinjaOnly
       - name: Read fixed maintenance test fixtures
-        if: github.event_name == 'workflow_dispatch' && inputs.complete_maintenance_lifecycle == true
+        if: (github.event_name == 'workflow_dispatch' && inputs.complete_maintenance_lifecycle == true) || (inputs.validation_rebuild && inputs.target_tag == 'win_3.2.795')
         timeout-minutes: 5
         shell: pwsh
         env:
@@ -556,7 +568,7 @@ jobs:
         run: |
           & ./scripts/checkout_private_p0_inputs.ps1 -Directory .p0-test-inputs -Ref $env:P0_TEST_INPUTS_REF
       - name: Verify the maintenance test fixtures
-        if: github.event_name == 'workflow_dispatch' && inputs.complete_maintenance_lifecycle == true
+        if: (github.event_name == 'workflow_dispatch' && inputs.complete_maintenance_lifecycle == true) || (inputs.validation_rebuild && inputs.target_tag == 'win_3.2.795')
         timeout-minutes: 5
         shell: pwsh
         run: |
@@ -565,7 +577,7 @@ jobs:
           python scripts/windows_release_checkpoint.py verify-p0-inputs --directory .p0-test-inputs
           if($LASTEXITCODE -ne 0){throw 'Frozen P0 test input identity or pair verification failed'}
       - name: Identify locked dependencies for maintenance storage tools
-        if: github.event_name == 'workflow_dispatch' && inputs.complete_maintenance_lifecycle == true
+        if: (github.event_name == 'workflow_dispatch' && inputs.complete_maintenance_lifecycle == true) || (inputs.validation_rebuild && inputs.target_tag == 'win_3.2.795')
         id: storage-vcpkg-key
         shell: pwsh
         run: |
@@ -573,7 +585,7 @@ jobs:
           python scripts/vcpkg_cache_key.py --triplet $env:EDR_VCPKG_TRIPLET
           if($LASTEXITCODE -ne 0){throw 'Storage dependency cache identity failed'}
       - uses: actions/cache/restore@v5
-        if: github.event_name == 'workflow_dispatch' && inputs.complete_maintenance_lifecycle == true
+        if: (github.event_name == 'workflow_dispatch' && inputs.complete_maintenance_lifecycle == true) || (inputs.validation_rebuild && inputs.target_tag == 'win_3.2.795')
         id: storage-vcpkg-cache
         with:
           path: |
@@ -584,7 +596,7 @@ jobs:
             ${{ steps.storage-vcpkg-key.outputs.restore-prefix }}
             vcpkg-${{ env.EDR_VCPKG_TRIPLET }}-release-yara-fast-nogrpc-
       - name: Restore and materialize the existing pinned dependencies
-        if: github.event_name == 'workflow_dispatch' && inputs.complete_maintenance_lifecycle == true
+        if: (github.event_name == 'workflow_dispatch' && inputs.complete_maintenance_lifecycle == true) || (inputs.validation_rebuild && inputs.target_tag == 'win_3.2.795')
         timeout-minutes: 45
         shell: pwsh
         env:
@@ -597,7 +609,7 @@ jobs:
           $vcpkg=Join-Path $PWD 'vcpkg/vcpkg.exe'
           & ./scripts/Invoke-VcpkgInstallWithRetry.ps1 -VcpkgExe $vcpkg -FeatureArgs @('--x-feature=sqlite','--x-feature=yara') -MaxAttempts 6 -InitialBackoffSeconds 30
       - name: Compile exact storage owners for the maintenance rehearsal
-        if: github.event_name == 'workflow_dispatch' && inputs.complete_maintenance_lifecycle == true
+        if: (github.event_name == 'workflow_dispatch' && inputs.complete_maintenance_lifecycle == true) || (inputs.validation_rebuild && inputs.target_tag == 'win_3.2.795')
         timeout-minutes: 25
         shell: pwsh
         run: |
@@ -682,6 +694,14 @@ jobs:
             if (-not $env:OBSERVED_BUILD_RUN -or $env:LIFECYCLE_PACKAGE_SCOPE -cne 'headless' -or
                 $env:LIFECYCLE_INSTALLER_TIMEOUT -ceq 'true') {
               throw 'Maintenance observation requires the bound manual validation-only Headless path'
+            }
+            $baselineStage = Get-Content -LiteralPath release-metadata\baseline-stage.json -Raw | ConvertFrom-Json
+            $env:EDR_LIFECYCLE_OBSERVED_BASELINE_SHA256 = $baselineStage.agent_binary_sha256
+          }
+          if ($env:EDR_VALIDATION_REBUILD -ceq 'true') {
+            if ($env:BASELINE_TAG -cne 'win_3.2.788' -or $env:LIFECYCLE_PACKAGE_SCOPE -cne 'headless' -or
+                -not $lifecycleParams.ExerciseInstallerTimeout -or $env:OBSERVED_BUILD_RUN) {
+              throw 'Validation rebuild requires the original baseline, current-run installer and timeout recovery'
             }
             $baselineStage = Get-Content -LiteralPath release-metadata\baseline-stage.json -Raw | ConvertFrom-Json
             $env:EDR_LIFECYCLE_OBSERVED_BASELINE_SHA256 = $baselineStage.agent_binary_sha256
