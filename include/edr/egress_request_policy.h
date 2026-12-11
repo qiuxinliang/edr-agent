@@ -17,7 +17,8 @@ typedef enum EdrEgressPurpose {
   EDR_EGRESS_ATTACK_SURFACE = 2,
   EDR_EGRESS_UPGRADE_EVENT = 3,
   EDR_EGRESS_UPGRADE_LOG = 4,
-  EDR_EGRESS_UPGRADE_DOWNLOAD = 5
+  EDR_EGRESS_UPGRADE_DOWNLOAD = 5,
+  EDR_EGRESS_CASE_ORIGINAL = 6
 } EdrEgressPurpose;
 typedef struct EdrEgressTaskScope {
   char tenant_id[128], endpoint_id[128], command_id[128], task_id[129];
@@ -26,6 +27,8 @@ typedef struct EdrEgressTaskScope {
   char artifact_url[2049], runtime_manifest_url[2049], architecture[16];
   /* Computed by the inbox owner from the original signed execution deadline;
    * result-delivery renewals cannot extend download execution authority. */
+  char case_alert_id[128], case_original_path[769];
+  uint32_t case_original_size;
   int execution_authorized;
   uint32_t collection_mask;
   int64_t execution_issued_unix_ms;

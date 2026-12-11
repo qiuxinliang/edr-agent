@@ -135,7 +135,7 @@ int edr_command_result_bind_contract(EdrCommandResultAuthorization *a,const uint
       !strcmp(a->command_type,"shell_open")?"shell_stream":
       !strcmp(a->command_type,"rtr_shell")?"shell_output":
       result_member(a->command_type,"get_listener_summary_v1|list_modules|host_process_tree|rtr_file_stat|kill_process|isolate_host|restore_host|isolate_status|pull_local_baseline|pmfe_scan|yara_scan|collect_forensic|forensic|deep_forensic|targeted_forensic|memory_dump|velo_query")?"typed":
-      result_member(a->command_type,"noop|echo|telemetry_profile_update|put_file|forensic_cancel|rtr_rm_file|quarantine_file|unquarantine_file|shell_open|shell_input|shell_close|update_server_address|result_delivery_renewal|agent_update|agent_restart_service|agent_offboard|agent_uninstall")?"status":"unsupported";
+      result_member(a->command_type,"noop|echo|telemetry_profile_update|put_file|forensic_cancel|rtr_rm_file|quarantine_file|unquarantine_file|shell_open|shell_input|shell_close|update_server_address|result_delivery_renewal|collect_case_original_v1|agent_update|agent_restart_service|agent_offboard|agent_uninstall")?"status":"unsupported";
   if(!strcmp(kind,"parent_context") && !result_integer(request,"max_bytes",512,EDR_COMMAND_STATE_DETAIL_CAP-1u,NULL)) {
     cJSON_Delete(request);return -1; /* Keep the finite status-only rejection grant above. */
   }

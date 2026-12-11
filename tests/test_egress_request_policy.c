@@ -828,7 +828,40 @@ static void test_alert_window_gap_detail_health_projection(void) {
   assert(check("POST", "ingest/engine-health/delta", removed) == 0);
 }
 
+static int exact_original_fixture_owner(const char *id, EdrEgressTaskScope *scope) {
+  if (strcmp(id, "fixture-command") && strcmp(id, "fixture-expired"))
+    return EDR_EGRESS_REQUEST_DENIED;
+  snprintf(scope->operation, sizeof(scope->operation), "%s", "case_original");
+  snprintf(scope->command_id, sizeof(scope->command_id), "%s", id);
+  snprintf(scope->tenant_id, sizeof(scope->tenant_id), "%s", "fixture-tenant");
+  snprintf(scope->endpoint_id, sizeof(scope->endpoint_id), "%s", "fixture-endpoint");
+  snprintf(scope->case_alert_id, sizeof(scope->case_alert_id), "%s", "fixture-alert");
+  snprintf(scope->case_original_path, sizeof(scope->case_original_path), "%s", "C:\\fixture.txt");
+  memset(scope->artifact_sha256, 'a', 64);
+  scope->case_original_size = 42;
+  scope->execution_authorized = 1;
+  scope->execution_expires_unix_ms = !strcmp(id, "fixture-expired") ? 1 : INT64_MAX;
+  return 0;
+}
+
+static void test_exact_original_preflight(void) {
+  EdrEgressTaskScope scope;
+  assert(edr_egress_task_preflight(EDR_EGRESS_CASE_ORIGINAL, "fixture-command", &scope) ==
+         EDR_EGRESS_REQUEST_DENIED);
+  edr_egress_set_task_scope_lookup(exact_original_fixture_owner);
+  assert(edr_egress_task_preflight(EDR_EGRESS_CASE_ORIGINAL, "fabricated", &scope) ==
+         EDR_EGRESS_REQUEST_DENIED);
+  assert(edr_egress_task_preflight(EDR_EGRESS_CASE_ORIGINAL, "fixture-expired", &scope) ==
+         EDR_EGRESS_AUTHORIZATION_EXPIRED);
+  assert(edr_egress_task_preflight(EDR_EGRESS_UPGRADE_LOG, "fixture-command", &scope) ==
+         EDR_EGRESS_REQUEST_DENIED);
+  assert(edr_egress_task_preflight(EDR_EGRESS_CASE_ORIGINAL, "fixture-command", &scope) == 0);
+  assert(scope.case_original_size == 42 && !strcmp(scope.case_alert_id, "fixture-alert"));
+  edr_egress_set_task_scope_lookup(NULL);
+}
+
 int main(void) {
+  test_exact_original_preflight();
   test_alert_window_gap_detail_health_projection();
   test_readonly_capability_projection(EDR_ALERT_WINDOW_COMMAND);
   test_readonly_capability_projection("listener_summary_v1");
@@ -990,7 +1023,7 @@ int main(void) {
     assert(projected && !strstr(projected, "cmdline"));
     free(projected);
   }
-  const char *denied[] = {"ingest/report-command-result", "ingest/upload-file", "endpoints/ep/attack-surface", "ingest/agent-upgrade-event", "unknown", "ingest/report-events?bypass=1"};
+  const char *denied[] = {"ingest/report-command-result", "ingest/upload-file", "ingest/upload-case-original", "endpoints/ep/attack-surface", "ingest/agent-upgrade-event", "unknown", "ingest/report-events?bypass=1"};
   for (size_t i = 0; i < sizeof(denied) / sizeof(denied[0]); ++i) assert(check("POST", denied[i], heartbeat) != 0);
   assert(check("POST", "ingest/report-events", "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"batch_id\":\"id\",\"payload\":\"AAAA\"}") != 0);
   assert(check("GET", "agent/runtime-policy.toml", NULL) == 0);

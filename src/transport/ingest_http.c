@@ -3,6 +3,7 @@
 #include "edr/health_upload.h"
 #include "edr/time_util.h"
 #include "edr/ingest_http.h"
+#include "edr/command_util.h"
 #include "edr/egress_request_policy.h"
 #include "edr/egress_batch_policy.h"
 #include "http_budget.h"
@@ -1327,6 +1328,8 @@ static int current_task_scope(const char *command_id, EdrEgressTaskScope *out) {
     fprintf(stderr, "[attack_surface] scope_owner_denied rc=%d\n", rc);
     return rc;
   }
+  if (!strcmp(out->operation, "case_original"))
+    return edr_command_dangerous_enabled() ? 0 : EDR_EGRESS_REQUEST_DENIED;
   if (strcmp(out->operation, "attack_surface")) return rc;
   const EdrConfig *cfg = edr_command_get_config();
   if (!cfg || !cfg->attack_surface.enabled) {
@@ -4162,7 +4165,8 @@ static struct curl_slist *curl_append_signature_headers(struct curl_slist *heade
  * generated fields before sending this protected body on either HTTP version. */
 static int window_curl_headers_ready(const char *url, const struct curl_slist *headers) {
   if (!strstr(url, "/" EDR_ALERT_WINDOW_RESULT_SUFFIX) &&
-      !strstr(url, "/" EDR_ALERT_FILE_METADATA_RESULT_SUFFIX)) return 1;
+      !strstr(url, "/" EDR_ALERT_FILE_METADATA_RESULT_SUFFIX) &&
+      !strstr(url, "/ingest/upload-case-original")) return 1;
   static const char *const keys[] = {"Authorization: Bearer ", "X-EDR-Signature-Version: ", "X-EDR-Key-ID: ",
      "X-EDR-Timestamp-Ms: ", "X-EDR-Nonce: ", "X-EDR-Content-SHA256: ", "X-EDR-Signature: "};
   for (size_t i = 0; i < sizeof(keys)/sizeof(keys[0]); i++) {
@@ -4393,7 +4397,7 @@ static int curl_h2_allowed_for_url(const char *url) {
 
 static int curl_h2_request(const char *method, const char *url, const char *content_type,
                            const char *body, size_t body_len, char *resp_body,
-                           size_t resp_body_cap, long timeout_s) {
+                           size_t resp_body_cap, long timeout_s, int64_t case_expiry_ms) {
   CURL *curl = NULL;
   struct curl_slist *headers = NULL;
   EdrCurlBuffer rb;
@@ -4429,6 +4433,22 @@ static int curl_h2_request(const char *method, const char *url, const char *cont
   }
   curl_apply_common_options(curl, url, headers, timeout_s > 0 ? timeout_s : http_socket_timeout_s());
   curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
+  if (case_expiry_ms) {
+    const curl_version_info_data *version = curl_version_info(CURLVERSION_NOW);
+    int64_t remaining_ms = case_expiry_ms - unix_ms_now();
+    /* libcurl 8.10+ offers only h2 via ALPN for HTTPS with this option.
+     * Never reuse a connection negotiated for a different purpose/version. */
+    if (!version || version->version_num < 0x080a00 || remaining_ms <= 0 ||
+        remaining_ms > 120000 ||
+        curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_FRESH_CONNECT, 1L) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_FORBID_REUSE, 1L) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, (long)remaining_ms) != CURLE_OK) {
+      curl_slist_free_all(headers);
+      curl_easy_cleanup(curl);
+      return EDR_EGRESS_REQUEST_DENIED;
+    }
+  }
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_buffer_cb);
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &rb);
   if (strcmp(method, "GET") == 0) {
@@ -4444,7 +4464,7 @@ static int curl_h2_request(const char *method, const char *url, const char *cont
       curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body_len);
     }
   }
-  {
+  if (!case_expiry_ms) {
     int mrc = curl_h2_multi_perform(curl);
     if (mrc != -2) {
       curl_slist_free_all(headers);
@@ -4764,7 +4784,7 @@ static int native_request_ex(const char *method, const char *url, const char *co
   }
   if (https && http2_enabled_for_url(url)) {
 #ifdef EDR_HAVE_CURL_HTTP2
-    int h2rc = curl_h2_request(method, url, content_type, body, body_len, resp_body, resp_body_cap, timeout_s);
+    int h2rc = curl_h2_request(method, url, content_type, body, body_len, resp_body, resp_body_cap, timeout_s, 0);
     if (h2rc == EDR_EGRESS_REQUEST_DENIED) return h2rc;
     if (h2rc == 0) {
       return 0;
@@ -6607,6 +6627,48 @@ static int request_to_suffix_multipart_file(const char *suffix, const char *cont
   }
   return rc;
 }
+
+static int case_original_h2_ready(void) {
+#ifdef EDR_HAVE_CURL_HTTP2
+  char url[1400];
+  const curl_version_info_data *version = curl_version_info(CURLVERSION_NOW);
+  return version && version->version_num >= 0x080a00 &&
+      build_suffix_url(url, sizeof(url), "ingest/upload-case-original") &&
+      curl_h2_allowed_for_url(url) &&
+      (curl_ssl_backend_is_schannel() ? schannel_store_mtls_configured()
+                                     : s_client_cert_file[0] && s_client_key_file[0]);
+#else
+  return 0;
+#endif
+}
+
+static int case_original_post(const char *content_type,
+                              const char *pre, size_t pre_len,
+                              const uint8_t *snapshot, size_t len,
+                              const char *post, size_t post_len,
+                              char *response, size_t cap, int64_t expiry_ms) {
+#ifdef EDR_HAVE_CURL_HTTP2
+  char url[1400];
+  if (!case_original_h2_ready() ||
+      !build_suffix_url(url, sizeof(url), "ingest/upload-case-original"))
+    return EDR_EGRESS_REQUEST_DENIED;
+  size_t total = pre_len + len + post_len;
+  char *body = malloc(total);
+  if (!body) return EDR_EGRESS_LOCAL_STATE_FAILURE;
+  memcpy(body, pre, pre_len);
+  memcpy(body + pre_len, snapshot, len);
+  memcpy(body + pre_len + len, post, post_len);
+  int rc = curl_h2_request("POST", url, content_type, body, total, response, cap, 0, expiry_ms);
+  free(body);
+  return rc;
+#else
+  (void)content_type; (void)pre; (void)pre_len; (void)snapshot; (void)len;
+  (void)post; (void)post_len; (void)response; (void)cap; (void)expiry_ms;
+  return EDR_EGRESS_REQUEST_DENIED;
+#endif
+}
+
+#include "case_original_transport.inc"
 
 static int upgrade_upload_acked(const char *response,const EdrEgressTaskScope *scope,char *key,size_t cap) {
   cJSON *root=cJSON_Parse(response?response:"");

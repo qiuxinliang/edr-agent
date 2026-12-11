@@ -2988,3 +2988,20 @@ if(WIN32)
 endif()
 edr_apply_test_warnings(test_proxy_discovery)
 add_test(NAME proxy_discovery_contract COMMAND test_proxy_discovery)
+
+add_executable(test_case_original_scope test_case_original_scope.c
+  ${CMAKE_SOURCE_DIR}/third_party/cjson/cJSON.c)
+target_include_directories(test_case_original_scope PRIVATE
+  ${CMAKE_SOURCE_DIR}/src/command ${CMAKE_SOURCE_DIR}/third_party/cjson)
+edr_apply_test_warnings(test_case_original_scope)
+add_test(NAME case_original_scope COMMAND test_case_original_scope)
+
+add_executable(test_case_original_transport test_case_original_transport.c
+  ${CMAKE_SOURCE_DIR}/src/transport/egress_purpose_json.c
+  ${CMAKE_SOURCE_DIR}/src/command/sha256.c
+  ${CMAKE_SOURCE_DIR}/third_party/cjson/cJSON.c)
+target_include_directories(test_case_original_transport PRIVATE
+  ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src/transport
+  ${CMAKE_SOURCE_DIR}/third_party/cjson)
+edr_apply_test_warnings(test_case_original_transport)
+add_test(NAME case_original_transport COMMAND test_case_original_transport)

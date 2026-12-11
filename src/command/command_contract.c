@@ -1,3 +1,4 @@
+#include "case_original_scope.h"
 #include "edr/rtq_contract.h"
 #include "alert_window_scope.h"
 #include "edr/command_contract.h"
@@ -953,6 +954,13 @@ int edr_command_contract_validate(const char *command_type, const uint8_t *paylo
     int valid = window_scope(root,&query);
     cJSON_Delete(root);
     return valid || contract_fail(reason,reason_cap,"invalid alert window scope or budget");
+  }
+
+  if (descriptor->kind == EDR_COMMAND_KIND_CASE_ORIGINAL) {
+    EdrCaseOriginal scope;
+    int valid = payload_len <= 2048u && case_original_scope(root, &scope);
+    cJSON_Delete(root);
+    return valid || contract_fail(reason, reason_cap, "invalid exact case-original scope");
   }
 
   const CommandFieldRule *rules = NULL;

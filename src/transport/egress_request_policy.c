@@ -33,12 +33,25 @@ int edr_egress_task_preflight(EdrEgressPurpose purpose, const char *command_id,
   EdrEgressTaskScope scope = {0};
   if (out) memset(out, 0, sizeof(*out));
   if (purpose != EDR_EGRESS_UPGRADE_EVENT && purpose != EDR_EGRESS_UPGRADE_LOG &&
-      purpose != EDR_EGRESS_UPGRADE_DOWNLOAD && purpose != EDR_EGRESS_ATTACK_SURFACE)
+      purpose != EDR_EGRESS_UPGRADE_DOWNLOAD && purpose != EDR_EGRESS_ATTACK_SURFACE &&
+      purpose != EDR_EGRESS_CASE_ORIGINAL)
     return EDR_EGRESS_REQUEST_DENIED;
   EdrEgressTaskScopeLookup lookup=atomic_load(&task_scope_lookup);
   if (!command_id || !command_id[0] || !lookup) return EDR_EGRESS_REQUEST_DENIED;
   int rc = lookup(command_id, &scope);
   if (rc) return edr_egress_is_policy_hold(rc) ? rc : EDR_EGRESS_LOCAL_STATE_FAILURE;
+  if (purpose == EDR_EGRESS_CASE_ORIGINAL) {
+    if (!scope.tenant_id[0] || !scope.endpoint_id[0] || strcmp(scope.command_id, command_id) ||
+        strcmp(scope.operation, "case_original") || !scope.case_alert_id[0] ||
+        !scope.case_original_path[0] || strlen(scope.artifact_sha256) != 64u ||
+        !scope.case_original_size || scope.case_original_size > 4194304u)
+      return EDR_EGRESS_REQUEST_DENIED;
+    if (scope.execution_authorized != 1 ||
+        scope.execution_expires_unix_ms <= (int64_t)time(NULL) * 1000)
+      return EDR_EGRESS_AUTHORIZATION_EXPIRED;
+    if (out) *out = scope;
+    return 0;
+  }
   if (purpose == EDR_EGRESS_ATTACK_SURFACE) {
     if (!scope.tenant_id[0] || !scope.endpoint_id[0] || strcmp(scope.command_id,command_id) ||
         strcmp(scope.operation,"attack_surface") || scope.collection_mask>511u)
@@ -605,7 +618,7 @@ static int capability_field(const char *path, HealthType *type) {
     "targeted_forensic_process", "targeted_forensic_registry", "targeted_forensic_memory", "agent_update_v1",
     "endpoint_lifecycle_v1", "endpoint_uninstall_attestation_v1", "velociraptor_query", "result_delivery_renewal",
     "parent_context_query_v1", "listener_summary_v1", "attack_surface_task_v1", "containment_observation_v2",
-    EDR_ALERT_WINDOW_COMMAND, "alert_file_metadata_v1"};
+    EDR_ALERT_WINDOW_COMMAND, "alert_file_metadata_v1", "collect_case_original_v1"};
   const char *p = NULL;
   const char *prefix = "engine_health.capability_manifest.features.";
   const char *const *names = features;
@@ -630,7 +643,8 @@ static int capability_field(const char *path, HealthType *type) {
     *type = H_BOOL; return 1;
   }
   if (names == commands && (!strcmp(name, "parent_context_query_v1") || !strcmp(name, "listener_summary_v1") || !strcmp(name, "attack_surface_task_v1") || !strcmp(name, EDR_ALERT_WINDOW_COMMAND) ||
-      !strcmp(name, "alert_file_metadata_v1") || !strcmp(name, "containment_observation_v2")) &&
+      !strcmp(name, "alert_file_metadata_v1") || !strcmp(name, "collect_case_original_v1") ||
+      !strcmp(name, "containment_observation_v2")) &&
       strcmp(dot, "code_supported") && strcmp(dot, "build_supported") &&
       strcmp(dot, "policy_enabled") && strcmp(dot, "runtime_status")) return 0;
   if (strcmp(dot, "code_supported") == 0 || strcmp(dot, "build_supported") == 0 ||

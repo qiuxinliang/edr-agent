@@ -2547,6 +2547,8 @@ static void do_shell_close(const char *cmd_id, const uint8_t *pl, size_t len,
   soar_emit_ex(cmd_id, sm, EdrCmdExecOk, 0, "shell session closed", "ok", NULL);
 }
 
+#include "case_original.inc"
+
 static void do_rtr_get_file(const char *cmd_id, const uint8_t *pl, size_t len,
                             const EdrSoarCommandMeta *sm) {
   if (!dangerous_enabled()) {
@@ -6234,6 +6236,14 @@ static int command_receive_envelope_impl(const char *command_id, const char *com
     return 0;
   }
 
+  if (!strcmp(t, "collect_case_original_v1") &&
+      (!signature_policy.required || internal_trusted || sm->issued_at_unix_ms <= 0 ||
+       !sm->deadline_ms || sm->deadline_ms > 120000u ||
+       sm->issued_at_unix_ms > INT64_MAX - sm->deadline_ms)) {
+    audit_both(id, "case original requires signed remote authorization and original deadline");
+    return 0;
+  }
+
   int existing_final=edr_command_state_has_final(id,sm);
   if(existing_final) {
     audit_both(id,existing_final>0 ? "duplicate command suppressed before admission; original durable result retained" : "command duplicate check unavailable; receipt deferred");
@@ -6575,6 +6585,11 @@ void edr_command_execute_received_envelope(const char *command_id, const char *c
     case EDR_COMMAND_KIND_FILE_STAT:
       do_file_stat(id, payload, payload_len, sm);
       return;
+#ifdef _WIN32
+    case EDR_COMMAND_KIND_CASE_ORIGINAL:
+      do_case_original(id, payload, payload_len, sm);
+      return;
+#endif
     case EDR_COMMAND_KIND_GET_FILE:
       do_rtr_get_file(id, payload, payload_len, sm);
       return;

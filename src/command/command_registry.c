@@ -127,6 +127,10 @@ static const EdrCommandAlias k_commands[] = {
     COMMAND("rtr_file_stat", EDR_COMMAND_KIND_FILE_STAT, "rtr_file_stat", 0, EDR_COMMAND_PAYLOAD_PATH),
     COMMAND("file_stat", EDR_COMMAND_KIND_FILE_STAT, "rtr_file_stat", 0, EDR_COMMAND_PAYLOAD_PATH),
     COMMAND("RTR_FILE_STAT", EDR_COMMAND_KIND_FILE_STAT, "rtr_file_stat", 0, EDR_COMMAND_PAYLOAD_PATH),
+#ifdef _WIN32
+    COMMAND("collect_case_original_v1", EDR_COMMAND_KIND_CASE_ORIGINAL,
+            "collect_case_original_v1", EDR_COMMAND_FLAG_DANGEROUS, EDR_COMMAND_PAYLOAD_OBJECT),
+#endif
     COMMAND("rtr_get_file", EDR_COMMAND_KIND_GET_FILE, "rtr_get_file", EDR_COMMAND_FLAG_DANGEROUS,
             EDR_COMMAND_PAYLOAD_PATH),
     COMMAND("rtr_file_get", EDR_COMMAND_KIND_GET_FILE, "rtr_get_file", EDR_COMMAND_FLAG_DANGEROUS,

@@ -35,6 +35,7 @@
 #include "queue_retention_health_json.h"
 #include "edr/command.h"
 #include "edr/command_executor.h"
+#include "edr/command_util.h"
 #include "edr/response_capability_manifest.h"
 #include "edr/agent_update_command.h"
 #include "edr/agent_update_manifest.h"
@@ -1781,7 +1782,7 @@ static int edr_agent_capability_manifest_json(const EdrAgent *agent,
                          (command_enabled_env && command_enabled_env[0] == '1') ||
                          (command_dangerous_env && command_dangerous_env[0] == '1');
   const int response_command_build = windows_native || inventory_native;
-  char response_command_capability[1024];
+  char response_command_capability[1536];
   if (edr_response_capability_manifest_json(response_command_build, dangerous_policy,
                                             response_command_capability,
                                             sizeof(response_command_capability)) < 0) {
@@ -1850,6 +1851,14 @@ static int edr_agent_capability_manifest_json(const EdrAgent *agent,
         "\"policy_enabled\":true,\"runtime_status\":\"idle\"},");
   }
 #endif
+  if (windows_native && dangerous_policy && edr_command_dangerous_enabled() &&
+      signing_build && signing_policy && signing_key_configured &&
+      edr_ingest_http_case_original_ready()) {
+    size_t used = strlen(response_command_capability);
+    snprintf(response_command_capability + used, sizeof(response_command_capability) - used,
+        "\"collect_case_original_v1\":{\"code_supported\":true,\"build_supported\":true,"
+        "\"policy_enabled\":true,\"runtime_status\":\"idle\"},");
+  }
   int window_build = sqlite_build && signing_build;
   int window_policy = agent && edr_command_rtq_readonly_enabled() && signing_policy;
   const char *window_runtime = !window_build ? "unavailable" : !window_policy ? "disabled" :
