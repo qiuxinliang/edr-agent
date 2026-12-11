@@ -20,7 +20,32 @@ $ast=[Management.Automation.Language.Parser]::ParseFile($UpdaterPath,[ref]$token
 Check ($errors.Count -eq 0) 'updater_ast'
 $defs=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Stop-AgentRuntime'},$true))
 Check ($defs.Count -eq 1) 'unique_stop_owner'
-Invoke-Expression $defs[0].Extent.Text
+$stopParameter = @($ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'StopTimeoutSeconds' })
+Check ($stopParameter.Count -eq 1) 'unique_stop_timeout'
+$bindStopTimeout = [scriptblock]::Create('param(' + $stopParameter[0].Extent.Text + '); $StopTimeoutSeconds')
+$defaultStopTimeout = & $bindStopTimeout
+Check ($defaultStopTimeout -eq 300) 'default_stop_budget_300_seconds'
+Check ((& $bindStopTimeout -StopTimeoutSeconds 30) -eq 30) 'legacy_explicit_budget_accepted'
+Check ((& $bindStopTimeout -StopTimeoutSeconds 300) -eq 300) 'explicit_300_seconds_accepted'
+$rejected = $false
+try { $null = & $bindStopTimeout -StopTimeoutSeconds 301 }
+catch [Management.Automation.ParameterBindingException] { $rejected = $true }
+Check $rejected 'out_of_range_timeout_rejected'
+
+# Substitute only the monotonic clock and sleeping, so both the original
+# 30-second boundary and the five-minute default run without real delays.
+$stopSource = $defs[0].Extent.Text
+$clockFactory = '[Diagnostics.Stopwatch]::StartNew()'
+Check ([regex]::Matches($stopSource, [regex]::Escape($clockFactory)).Count -eq 1) 'unique_stop_clock'
+Invoke-Expression ($stopSource.Replace($clockFactory, '(New-StopFixtureClock)'))
+function New-StopFixtureClock {
+  $script:stopClock = [pscustomobject]@{ElapsedMilliseconds = 0}
+  return $script:stopClock
+}
+function Start-Sleep([int]$Milliseconds) {
+  Check ($Milliseconds -gt 0 -and $Milliseconds -le 250) 'poll_sleep_respects_bound'
+  $script:stopClock.ElapsedMilliseconds += $Milliseconds
+}
 
 # The strict production query must not turn CIM failure or an unreadable process
 # path into an empty result. Only CIM I/O is substituted in these checks.
@@ -49,7 +74,7 @@ function Get-Service {
   [CmdletBinding()]param([string]$Name)
   Check ($Name -ceq 'public-fixture') 'only_named_service'
   if($script:case -eq 'missing'){throw 'fixture_service_missing'}
-  if($script:case -eq 'late_query'){Start-Sleep -Milliseconds 30100}
+  if($script:case -eq 'late_query'){ $script:stopClock.ElapsedMilliseconds = 300100 }
   return $script:controller
 }
 function Get-AgentProcesses([string]$ExecutablePath,[switch]$RequireKnown) {
@@ -80,12 +105,15 @@ function Wait-AgentProcess([string]$ExecutablePath,[bool]$Running,[int]$TimeoutS
 
 $results=New-Object 'System.Collections.Generic.List[object]'
 foreach($name in @('pending','stopped','running','paused','starting','race_pending','race_stopped',
-                  'denied','missing','query_failed','process_query_failed','transient_unknown_path','persistent_unknown_path','late_process','pending_timeout','leftover','late_query','task')) {
+                  'denied','missing','query_failed','process_query_failed','transient_unknown_path','persistent_unknown_path','late_process','pending_beyond_30_seconds','legacy_timeout','pending_timeout','leftover','late_query','task')) {
   $script:case=$name
+  $script:StopTimeoutSeconds = if ($name -eq 'legacy_timeout') { & $bindStopTimeout -StopTimeoutSeconds 30 } else { $defaultStopTimeout }
+  $script:stopClock = $null
   $script:stops=0;$script:refreshes=0;$script:disposed=0;$script:kills=0
   $script:processChecks=0;$script:taskStops=0;$script:taskWaits=0
   $initial=switch($name){
-    'pending'{'StopPending'};'pending_timeout'{'StopPending'}
+    'pending'{'StopPending'};'pending_beyond_30_seconds'{'StopPending'}
+    'pending_timeout'{'StopPending'};'legacy_timeout'{'StopPending'}
     'stopped'{'Stopped'};'leftover'{'Stopped'};'late_process'{'Stopped'};'process_query_failed'{'Stopped'};'transient_unknown_path'{'Stopped'};'persistent_unknown_path'{'Stopped'}
     'paused'{'Paused'};'starting'{'StartPending'};default{'Running'}
   }
@@ -94,6 +122,7 @@ foreach($name in @('pending','stopped','running','paused','starting','race_pendi
     $script:refreshes++
     if($script:case -eq 'query_failed'){throw 'fixture_query_failed'}
     if($script:case -eq 'pending' -and $script:refreshes -ge 2){$this.Status='Stopped'}
+    if($script:case -eq 'pending_beyond_30_seconds' -and $script:stopClock.ElapsedMilliseconds -ge 45000){$this.Status='Stopped'}
     if($script:case -eq 'starting' -and $script:refreshes -ge 2){$this.Status='Running'}
     if($script:stops -eq 1 -and $script:case -notin @('denied','race_stopped') -and $script:refreshes -ge 4){$this.Status='Stopped'}
   }
@@ -105,15 +134,18 @@ foreach($name in @('pending','stopped','running','paused','starting','race_pendi
     $this.Status='StopPending'
   }
   $script:controller | Add-Member ScriptMethod Dispose {$script:disposed++}
-  $watch=[Diagnostics.Stopwatch]::StartNew();$failure=$null
+  $failure=$null
   try {
     $mode=if($name -eq 'task'){'scheduled_task'}else{'service'}
     Stop-AgentRuntime -Mode $mode -WindowsServiceName public-fixture -ExecutablePath public-fixture.exe -TaskName fixture-task -TaskPath '\'
   }catch{$failure=$_.Exception.Message}
-  $elapsed=$watch.ElapsedMilliseconds
-  if($name -in @('pending_timeout','leftover','late_query')){
+  $elapsed=if($script:stopClock){$script:stopClock.ElapsedMilliseconds}else{0}
+  if($name -in @('legacy_timeout','pending_timeout','leftover','late_query')){
     Check ($failure -like '*timed out waiting for Agent service and process to stop*') ('timeout_cause_'+$name)
-    Check ($elapsed -ge 30000 -and $elapsed -lt 35000) ('original_30s_monotonic_budget_'+$name)
+    $expectedElapsed=if($name -eq 'late_query'){300100}else{$script:StopTimeoutSeconds * 1000}
+    Check ($elapsed -eq $expectedElapsed) ('monotonic_stop_budget_'+$name)
+  }elseif($name -eq 'pending_beyond_30_seconds'){
+    Check ($null -eq $failure -and $elapsed -eq 45000) 'graceful_stop_can_exceed_old_default'
   }elseif($name -in @('denied','missing','query_failed','process_query_failed','persistent_unknown_path')){
     $cause=switch($name){'denied'{'fixture_access_denied'};'missing'{'fixture_service_missing'};'process_query_failed'{'fixture_process_query_failed'};'persistent_unknown_path'{'cannot confirm Agent exit: FDSensor.exe process path is unavailable'};default{'fixture_query_failed'}}
     Check ($failure -like ('*'+$cause+'*') -and $elapsed -lt 5000) ('original_error_preserved_'+$name)
@@ -132,6 +164,7 @@ foreach($name in @('pending','stopped','running','paused','starting','race_pendi
   }
   [void]$results.Add(@{case=$name;elapsed_ms=$elapsed;stop_requests=$script:stops;force_kills=$script:kills;failure=$failure})
 }
+Remove-Item Function:Start-Sleep
 # Run the actual full-installer rollback catch branch with only its external
 # mirror/start/health/file operations substituted. A failed stop must not restore
 # runtime files or report a successful rollback.

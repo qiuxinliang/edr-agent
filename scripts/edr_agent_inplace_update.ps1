@@ -60,8 +60,8 @@ param(
   [int]$DrainDelaySeconds = 5,
   [ValidateRange(10, 300)]
   [int]$StartupTimeoutSeconds = 60,
-  [ValidateRange(30, 180)]
-  [int]$StopTimeoutSeconds = 30
+  [ValidateRange(30, 300)]
+  [int]$StopTimeoutSeconds = 300
 )
 
 Set-StrictMode -Version Latest
@@ -1018,10 +1018,8 @@ function Resolve-DeploymentMode {
 
 function Stop-AgentRuntime {
   param([string]$Mode, [string]$TaskName, [string]$TaskPath, [string]$WindowsServiceName, [string]$ExecutablePath)
-  $stopTimeoutVar = Get-Variable -Name StopTimeoutSeconds -Scope Script -ErrorAction SilentlyContinue
-  $stopTimeoutSec = if ($null -ne $stopTimeoutVar -and $stopTimeoutVar.Value -is [int]) { [int]$stopTimeoutVar.Value } else { 30 }
-  $stopBudgetMs = [int]([Math]::Max(30, $stopTimeoutSec) * 1000)
   if ($Mode -eq 'service') {
+    $stopBudgetMs = $script:StopTimeoutSeconds * 1000
     # A health failure may be observed while another owner is already stopping
     # this service. Do not send a second STOP during StopPending. Stop-Service
     # also waits internally without our deadline, so use the controller's
