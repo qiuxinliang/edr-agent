@@ -84,7 +84,7 @@ function Invoke-LifecycleMaintenanceDrainObservation(
       $receipt.verdict = 'low_pressure_observed'
       return
     }
-    if (-not $ready) {
+    if (-not $caughtUp) {
       $receipt.verdict = if ($receipt.high_pressure_observed -or -not $RequirePressure) {'drain_not_observed'} else {'comparable_pressure_not_observed'}
       return
     }

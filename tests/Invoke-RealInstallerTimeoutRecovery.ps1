@@ -222,6 +222,30 @@ $parameters = [ordered]@{
   IssuedAtUnixMs=$issued; DeadlineUnixMs=$issued+120000; HealthObserveMs=30000; StartupTimeoutSeconds=60
   MinFreeBytes=$InputBinding.min_free_bytes; RuntimeManifest=$package; RuntimeManifestSha256=$InputBinding.runtime_package_sha256
 }
+function Get-RepairBudget($InputBinding, $RuntimeMode, $parameters) {
+  $recoverySeconds = 240
+  $maintenanceStopSeconds = 0
+  if ($env:EDR_VALIDATION_REBUILD -ceq 'true') {
+    if ($RuntimeMode -cne 'service' -or $InputBinding.signature_status -cne 'unsigned' -or
+        $InputBinding.baseline_version -cne '3.2.788' -or $InputBinding.target_version -cnotin @('3.2.790','3.2.795')) {
+      throw 'Maintenance fault injection requires the exact validation service transition'
+    }
+    # Start with the live owner and keep the actual job, hang and rollback checks.
+    # Only the older repair script needs its supported maintenance override.
+    $maintenanceStopSeconds = 300
+    if ($InputBinding.target_version -ceq '3.2.790') {
+      $maintenanceStopSeconds = 180
+      $parameters.StopTimeoutSeconds = $maintenanceStopSeconds
+    }
+    # Stop and recovery each have a separate bounded wait around the Setup fault.
+    $parameters.DeadlineUnixMs += $maintenanceStopSeconds * 1000
+    $recoverySeconds += 2 * $maintenanceStopSeconds
+  }
+  return @{stop=$maintenanceStopSeconds; recovery=$recoverySeconds}
+}
+$budget = Get-RepairBudget $InputBinding $RuntimeMode $parameters
+$recoverySeconds = $budget.recovery
+$maintenanceStopSeconds = $budget.stop
 if ($Publisher.SubjectDerSha256) {
   Assert-LifecyclePublisherProtocol $Updater $InputBinding.target_updater_sha256 $Publisher
   $parameters.TrustedPublisherSubjectDerSha256=$Publisher.SubjectDerSha256
@@ -241,6 +265,8 @@ $preflightObservations = New-Object System.Collections.Generic.List[object]
 $preflightIdentities = @{}
 $receipt = [ordered]@{ schema='edr.windows.real-installer-timeout.v1'; command_id=$commandId; status='failed';
   architecture=$InputBinding.architecture; target_version=$InputBinding.target_version; runtime_mode=$RuntimeMode;
+  maintenance_stop_seconds=$maintenanceStopSeconds; recovery_budget_seconds=$recoverySeconds;
+  command_budget_ms=($parameters.DeadlineUnixMs-$issued);
   updater_sha256=$InputBinding.target_updater_sha256; installer_sha256=$InputBinding.installer_sha256;
   protected_files=$files; owner_before=($beforeOwner | ConvertFrom-Json); data_check='legacy root marker bytes only; protected databases not modified or validated' }
 try {
@@ -255,7 +281,7 @@ try {
   $null = $process.Handle
   $clock = [Diagnostics.Stopwatch]::StartNew()
   $lastState = ''
-  while (-not $process.HasExited -and $clock.Elapsed.TotalSeconds -lt 240) {
+  while (-not $process.HasExited -and $clock.Elapsed.TotalSeconds -lt $recoverySeconds) {
     $journal = Read-RecoveryJournal $journalPath
     $runtimeProcess = Get-LifecycleRuntimeProcess -UpdaterProcess $process
     foreach($probe in @($runtimeProcess.StoragePreflightProcesses)) {
@@ -332,7 +358,7 @@ try {
     Start-Sleep -Milliseconds 100
     $process.Refresh()
   }
-  if (-not $process.HasExited) { throw 'Candidate updater did not recover within the 240 second CI budget' }
+  if (-not $process.HasExited) { throw "Candidate updater did not recover within the $recoverySeconds second CI budget" }
   $process.WaitForExit()
   $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
   $journal = Get-Content -LiteralPath $journalPath -Raw | ConvertFrom-Json

@@ -954,8 +954,19 @@ try {
     return
   }
   if ($validationRebuild) {
+    # The legacy updater can time out after its own backup even after an
+    # idle watchdog sample. Verify a maintenance stop before starting it.
+    $script:LastLifecycleStage = 'maintenance-before-original-updater'
+    $offset = (Get-Item -LiteralPath (Join-Path $InstallDir 'logs\agent.log')).Length
     Invoke-LifecycleMaintenanceDrainObservation $BaselineVersion $upgradeBinding.baseline_updater_sha256 `
-      $env:EDR_LIFECYCLE_OBSERVED_BASELINE_SHA256 -ObserveOnly -ReceiptName 'before-original-updater'
+      $env:EDR_LIFECYCLE_OBSERVED_BASELINE_SHA256 -LeaveStopped -LogOffset $offset -ReceiptName 'before-original-updater'
+    $stop = Get-Content -LiteralPath (Join-Path $EvidenceDir 'before-original-updater.json') -Raw | ConvertFrom-Json
+    if ($stop.verdict -cne 'clean_stop_verified' -or $stop.stop_budget_seconds -ne 30 -or
+        $stop.scm_exit -ne 0 -or $stop.service_exit -ne 0 -or $stop.stop_ms -ge 30000 -or
+        (Get-Service -Name $ServiceName).Status -ne 'Stopped') {
+      throw "Original updater requires a verified maintenance stop: $($stop.verdict)"
+    }
+    Add-Evidence 'maintenance-before-original-updater' 'verified' 'original stop contract and process exit confirmed; no remote upgrade claim'
   }
   Invoke-BaselineUpdaterUpgrade $upgradeBinding
   Assert-InstalledRuntime $TargetVersion 'old-updater-upgrade' $true $true
