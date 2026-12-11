@@ -43,7 +43,11 @@ void edr_correlation_observe_interest(const EdrSensorInterestEvent *event) {
 }
 
 static const P0ValidationCase k_cases[] = {
+#ifdef EDR_P0_TEST_MATRIX_SHA256
+#include <p0_validation_matrix_frozen.inc>
+#else
 #include "p0_validation_matrix_data.inc"
+#endif
 };
 
 static int find_rule(const char *rule_id) {
@@ -488,6 +492,9 @@ int main(void) {
   failures += check_sensor_interest_ir_pair(getenv("EDR_SENSOR_INTEREST_PATH"));
   int rule_count = edr_p0_rule_ir_rule_count();
   const size_t case_count = sizeof(k_cases) / sizeof(k_cases[0]);
+#ifdef EDR_P0_TEST_MATRIX_SHA256
+  printf("Frozen P0 replay matrix: cases=%zu sha256=%s\n", case_count, EDR_P0_TEST_MATRIX_SHA256);
+#endif
   if (rule_count <= 0 || case_count != (size_t)rule_count * 3u) {
     fprintf(stderr, "P0 matcher replay case count=%zu, want=%d active rules * 3\n",
             case_count, rule_count);

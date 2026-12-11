@@ -415,6 +415,24 @@ class WindowsReleaseWorkflowTests(unittest.TestCase):
         self.assertIn('windows_release_checkpoint.py prepare', self.jobs['prepare-release'])
         self.assertIn("needs.prepare-release.outputs.published != 'true'", self.jobs['windows-build'])
 
+    def test_manual_rollback_retest_precludes_release_mutation(self):
+        prepare = self.jobs['prepare-release']
+        build = self.jobs['windows-build']
+        for body, names in (
+            (prepare, ('Bind draft release to source and run',)),
+            (build, ('Restore verified same-run package checkpoint',
+                     'Package (setup exe + runtime zip)', 'Prove explicit binary-hot compatibility',
+                     'Prepare release assets', 'Seal verified package checkpoint',
+                     'Retain verified package for upload retry', 'Upload ${{ matrix.arch }} release bundle')),
+        ):
+            for name in names:
+                chunk = body.split('      - name: ' + name + '\n', 1)[1].split('\n      - ', 1)[0]
+                self.assertRegex(chunk, r'(?m)^        if: .*inputs[.]native_retest_only != true')
+        for job in ('usb-finalize', 'windows-lifecycle'):
+            self.assertIn('    if: inputs.native_retest_only != true', self.jobs[job])
+        self.assertIn('test "$RETEST_REF" = codex/win-3.2.790-native-retest', prepare)
+        self.assertIn('test "$RETEST_DRAFT" = true', prepare)
+
     def test_version_lock_and_checkpoint_gate(self):
         lock = self.text.split('\nconcurrency:\n', 1)[1].split('\nenv:', 1)[0]
         self.assertIn("format('win_{0}', inputs.version) || github.ref_name", lock)

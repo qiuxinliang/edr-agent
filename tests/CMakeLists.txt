@@ -1,6 +1,7 @@
 # Canonical P0 rules are test inputs supplied explicitly outside the Agent tree.
 # They are never consumed by production targets or copied to release artifacts.
 set(EDR_P0_TEST_CONFIG_DIR "" CACHE PATH "External canonical backend P0 config for integration tests only")
+set(EDR_P0_TEST_MATRIX_SHA256 "" CACHE STRING "Verified SHA-256 of optional external P0 replay matrix")
 set(EDR_P0_TEST_CONFIG_AVAILABLE FALSE)
 if(EDR_P0_TEST_CONFIG_DIR)
   foreach(_p0_input p0_rule_bundle_ir_v1.json p0_rule_bundle_ir_v1.json.enc sensor_interest_manifest.json)
@@ -1602,6 +1603,17 @@ if(EDR_PCRE2_AVAILABLE)
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/third_party/cjson)
   target_compile_definitions(test_p0_validation_matrix PRIVATE EDR_SENSOR_INTEREST_TESTING=1)
+  if(EDR_P0_TEST_MATRIX_SHA256)
+    file(SHA256 "${EDR_P0_TEST_CONFIG_DIR}/p0_validation_matrix_data.inc" _p0_matrix_sha256)
+    if(NOT _p0_matrix_sha256 STREQUAL EDR_P0_TEST_MATRIX_SHA256)
+      message(FATAL_ERROR "Private P0 replay matrix digest changed before compilation")
+    endif()
+    configure_file("${EDR_P0_TEST_CONFIG_DIR}/p0_validation_matrix_data.inc"
+      "${CMAKE_CURRENT_BINARY_DIR}/p0_validation_matrix_frozen.inc" COPYONLY)
+    target_include_directories(test_p0_validation_matrix PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+    target_compile_definitions(test_p0_validation_matrix PRIVATE
+      EDR_P0_TEST_MATRIX_SHA256="${EDR_P0_TEST_MATRIX_SHA256}")
+  endif()
   if(EDR_PCRE2_TARGET)
     target_link_libraries(test_p0_validation_matrix PRIVATE ${EDR_PCRE2_TARGET})
   else()

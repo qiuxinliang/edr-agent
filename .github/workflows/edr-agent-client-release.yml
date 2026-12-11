@@ -32,6 +32,11 @@ on:
         required: true
         default: false
         type: boolean
+      native_retest_only:
+        description: Run the frozen 3.2.790 native release test gates without creating release assets
+        required: false
+        default: false
+        type: boolean
       validation_only:
         description: Run all native build and lifecycle gates, retain the candidate draft without publishing
         required: false
@@ -108,6 +113,24 @@ jobs:
         run: |
           printf '%s\n' 'Registry-content validation requires manual dispatch on the exact candidate branch with its matching version and unsigned Headless validation-only mode.' >&2
           exit 1
+      - name: Require the exact rollback native retest scope
+        if: inputs.native_retest_only == true || github.ref_name == 'codex/win-3.2.790-native-retest'
+        env:
+          RETEST_ONLY: ${{ inputs.native_retest_only }}
+          RETEST_VERSION: ${{ inputs.version }}
+          RETEST_REF: ${{ github.ref_name }}
+          RETEST_DRAFT: ${{ inputs.validation_only }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RETEST_ONLY" = true
+          test "$RETEST_VERSION" = 3.2.790
+          test "$RETEST_REF" = codex/win-3.2.790-native-retest
+          test "$WINDOWS_RELEASE_MODE" = unsigned
+          test "$EDR_RELEASE_PACKAGE_SCOPE" = headless
+          test "$RETEST_DRAFT" = true
+          test "$EDR_RELEASE_CANDIDATE" = true
+          test "$P0_TEST_INPUTS_REF" = f93a269b7e9574faef8ebed82b3b10a31ed80ca0
       - name: Validate supported package scope before release operations
         run: python3 scripts/windows_release_checkpoint.py validate-scope
       - uses: actions/setup-dotnet@v5
@@ -169,6 +192,7 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror tests/test_agent_update_assets.c -o "$RUNNER_TEMP/test_agent_update_assets"
           EDR_SOURCE_DIR="$GITHUB_WORKSPACE" "$RUNNER_TEMP/test_agent_update_assets"
       - name: Bind draft release to source and run
+        if: inputs.native_retest_only != true
         id: prepare
         env:
           GH_TOKEN: ${{ github.token }}
@@ -297,6 +321,7 @@ jobs:
           python scripts/windows_release_checkpoint.py verify-p0-inputs --directory .p0-test-inputs
           if ($LASTEXITCODE -ne 0) { throw 'P0 test inputs differ from the frozen prepare job' }
       - name: Restore verified same-run package checkpoint
+        if: inputs.native_retest_only != true
         id: resume
         env:
           GH_TOKEN: ${{ github.token }}
@@ -635,6 +660,7 @@ jobs:
             -DEDR_REQUIRE_YARA=ON `
             -DEDR_ENABLE_IPO=ON `
             "-DEDR_P0_TEST_CONFIG_DIR=$env:EDR_BACKEND_CONFIG_DIR" `
+            "-DEDR_P0_TEST_MATRIX_SHA256=$env:EDR_P0_TEST_MATRIX_SHA256" `
             -DEDR_BUILD_TESTS=ON
           if (-not $?) { throw "cmake configure failed" }
 
@@ -802,6 +828,13 @@ jobs:
           $telemetryArgs.IncludeReleaseGate = $true
           & .\tests\run_telemetry_windows_native.ps1 @telemetryArgs
           if ($LASTEXITCODE -ne 0) { throw 'Native telemetry release gate failed' }
+          if ($env:EDR_P0_TEST_MATRIX_SHA256) {
+            $receipt = "Frozen P0 replay matrix: cases=$env:EDR_P0_TEST_MATRIX_CASES sha256=$env:EDR_P0_TEST_MATRIX_SHA256"
+            if (-not (Select-String -LiteralPath build/native-release-LastTest.log -SimpleMatch $receipt -Quiet)) {
+              throw "Native release tests did not confirm the frozen P0 replay matrix"
+            }
+            Write-Host $receipt
+          }
 
       - name: Bind ARM64 alert-window replay executable to validation run
         if: steps.resume.outputs.restored != 'true' && matrix.arch == 'arm64' && github.event.repository.private == true && env.EDR_RELEASE_VALIDATION_ONLY == 'true' && env.EDR_AGENT_RELEASE_TAG == 'win_3.2.749' && github.ref_name == 'codex/utm-cache-recall-749'
@@ -826,6 +859,17 @@ jobs:
           path: build/utm-alert-window-fixture/
           if-no-files-found: error
           retention-days: 3
+
+      - name: Retain native rollback retest receipts
+        if: always() && inputs.native_retest_only == true
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-rollback-retest-${{ matrix.arch }}
+          path: |
+            build/native-release-LastTest.log
+            build/Testing/Temporary/LastTest.log
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Save native Windows rule validation evidence
         if: (always()) && steps.resume.outputs.restored != 'true'
@@ -855,7 +899,7 @@ jobs:
           }
 
       - name: Package (setup exe + runtime zip)
-        if: steps.resume.outputs.restored != 'true'
+        if: steps.resume.outputs.restored != 'true' && inputs.native_retest_only != true
         shell: pwsh
         run: |
           $zip = "edr-agent-$env:EDR_AGENT_RELEASE_TAG-windows-$env:EDR_RELEASE_ARCH-exe.zip"
@@ -1309,7 +1353,7 @@ jobs:
           }
 
       - name: Prove explicit binary-hot compatibility
-        if: steps.resume.outputs.restored != 'true'
+        if: steps.resume.outputs.restored != 'true' && inputs.native_retest_only != true
         env:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
@@ -1334,7 +1378,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'binary_hot runtime component identity proof failed' }
 
       - name: Prepare release assets
-        if: steps.resume.outputs.restored != 'true'
+        if: steps.resume.outputs.restored != 'true' && inputs.native_retest_only != true
         shell: pwsh
         run: |
           $ref = $env:EDR_AGENT_RELEASE_TAG
@@ -1484,7 +1528,7 @@ jobs:
           Get-ChildItem -LiteralPath $dist | Select-Object Name,Length
 
       - name: Seal verified package checkpoint
-        if: steps.resume.outputs.restored != 'true'
+        if: steps.resume.outputs.restored != 'true' && inputs.native_retest_only != true
         shell: pwsh
         run: |
           if ($env:WINDOWS_RELEASE_MODE -eq 'usb') {
@@ -1494,7 +1538,7 @@ jobs:
           }
           if ($LASTEXITCODE -ne 0) { throw 'Cannot checkpoint invalid release assets' }
       - name: Retain verified package for upload retry
-        if: steps.resume.outputs.restored != 'true'
+        if: steps.resume.outputs.restored != 'true' && inputs.native_retest_only != true
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ env.WINDOWS_RELEASE_MODE == 'usb' && 'input' || 'checkpoint' }}-${{ matrix.arch }}
@@ -1503,7 +1547,7 @@ jobs:
           retention-days: 1
           compression-level: 0
       - name: Upload ${{ matrix.arch }} release bundle
-        if: env.WINDOWS_RELEASE_MODE != 'usb'
+        if: env.WINDOWS_RELEASE_MODE != 'usb' && inputs.native_retest_only != true
         env:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
@@ -1512,6 +1556,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Release upload failed; rerun failed jobs to reuse the verified checkpoint' }
 
   usb-finalize:
+    if: inputs.native_retest_only != true
     name: Finalize USB release (one private handoff)
     needs: [prepare-release, windows-build]
     env:
@@ -1665,6 +1710,7 @@ jobs:
         run: python3 scripts/windows_release_checkpoint.py verify-owner
 
   windows-lifecycle:
+    if: inputs.native_retest_only != true
     name: Validate Windows install, upgrade, rollback, and embedded updater
     needs: [prepare-release, usb-finalize]
     permissions:
