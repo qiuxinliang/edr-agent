@@ -916,6 +916,18 @@ try {
   if ((Get-FileHash -LiteralPath (Join-Path $InstallDir 'agent.toml') -Algorithm SHA256).Hash.ToLowerInvariant() -cne $offlineConfigHash) {
     throw 'baseline Setup changed the prepared offline lifecycle configuration'
   }
+  if ($env:EDR_LIFECYCLE_OBSERVE_MAINTENANCE_DRAIN -ceq 'true') {
+    $script:LastLifecycleStage = 'maintenance-drain-observation'
+    . (Join-Path $PSScriptRoot 'Observe-LifecycleMaintenanceDrain.ps1')
+    Invoke-LifecycleMaintenanceDrainObservation $upgradeBinding $env:EDR_LIFECYCLE_OBSERVED_BASELINE_SHA256
+    $observation = Get-Content -LiteralPath (Join-Path $EvidenceDir 'maintenance-drain.json') -Raw | ConvertFrom-Json
+    if ($observation.verdict -cne 'original_stop_restart_verified') {
+      throw "Maintenance stop withheld: $($observation.verdict)"
+    }
+    Add-Evidence 'maintenance-drain-observation' 'verified' 'original service stopped and restarted; no candidate migration'
+    $status = 'maintenance_observation_only'
+    return
+  }
   Invoke-BaselineUpdaterUpgrade $upgradeBinding
   Assert-InstalledRuntime $TargetVersion 'old-updater-upgrade' $true $true
   if ($SignedPublisherValidation) {

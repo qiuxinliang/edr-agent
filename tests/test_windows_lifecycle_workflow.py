@@ -217,7 +217,8 @@ class WindowsLifecycleWorkflowTests(unittest.TestCase):
 
     def test_original_native_update_rounds_and_evidence_remain_required(self):
         runtime = step(self.text, 'Execute native runtime update lifecycle')
-        self.assertNotIn('if:', runtime)
+        self.assertEqual(runtime.count('if:'), 1)
+        self.assertIn("if: github.event_name != 'workflow_dispatch' || inputs.observe_maintenance_drain != true", runtime)
         for required in ('$round -le $repeatCount', '.\\scripts\\windows_release_lifecycle_smoke.ps1',
                          '-BaselinePackageDir packages\\baseline', '-TargetPackageDir packages\\target',
                          '-BaselineVersion $env:BASELINE_VERSION', '-TargetVersion $env:TARGET_VERSION'):
