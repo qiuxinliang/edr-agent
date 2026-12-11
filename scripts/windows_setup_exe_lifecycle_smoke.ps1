@@ -582,10 +582,17 @@ function Invoke-BaselineUpdaterUpgrade($InputBinding) {
   $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($source))
   $reportPath = Join-Path $env:ProgramData ("FDSecurity\logs\agent-update-{0}-report.json" -f $commandId)
   Add-Evidence 'old-updater-upgrade' 'started' ("command_id={0} class={1} mode={2} baseline_updater_sha256={3}" -f $commandId, $InputBinding.upgrade_class, $InputBinding.deployment_mode, $InputBinding.baseline_updater_sha256)
-  $process = Start-LifecycleWindowsPowerShell -EncodedCommand $encoded `
-    -StandardOutput (Join-Path $EvidenceDir 'old-updater.stdout.log') `
-    -StandardError (Join-Path $EvidenceDir 'old-updater.stderr.log')
+  $stopObservation = $null
+  if ($env:EDR_LIFECYCLE_OBSERVE_FIRST_HOP -ceq 'true' -and
+      $RuntimeMode -ceq 'service' -and -not $SignedPublisherValidation) {
+    . (Join-Path $PSScriptRoot 'windows_lifecycle_observe_stop.ps1')
+    $stopObservation = Start-LifecycleStopObservation $ServiceName $InstallDir $EvidenceDir
+  }
+  $process = $null
   try {
+    $process = Start-LifecycleWindowsPowerShell -EncodedCommand $encoded `
+      -StandardOutput (Join-Path $EvidenceDir 'old-updater.stdout.log') `
+      -StandardError (Join-Path $EvidenceDir 'old-updater.stderr.log')
     $null = $process.Handle
     if (-not $process.WaitForExit(600000)) {
       $process.Kill()
@@ -612,7 +619,10 @@ function Invoke-BaselineUpdaterUpgrade($InputBinding) {
         Copy-Item -LiteralPath $journalPath -Destination (Join-Path $EvidenceDir 'old-updater-journal.json')
       }
     } catch { Write-Warning ("Unable to retain old updater report: " + $_.Exception.Message) }
-    $process.Dispose()
+    if ($stopObservation) {
+      Complete-LifecycleStopObservation $stopObservation
+    }
+    if ($process) { $process.Dispose() }
   }
 }
 

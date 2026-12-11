@@ -65,6 +65,11 @@ on:
         required: false
         default: 1
         type: number
+      observe_first_hop:
+        description: Sample SCM and scoped Agent shutdown diagnostics on disposable native runners
+        required: false
+        default: false
+        type: boolean
       cache_recovery_subset:
         description: 'Manual disposable exact 692-to-695 or closed 697/698/699/701/702/703 cache subset, or installed 704 repair rollback; default keeps the existing lifecycle gate'
         required: false
@@ -487,6 +492,7 @@ jobs:
       - name: Execute real Setup EXE install, upgrade, rollback, and uninstall
         shell: pwsh
         env:
+          EDR_LIFECYCLE_OBSERVE_FIRST_HOP: ${{ github.event_name == 'workflow_dispatch' && inputs.observe_first_hop == true }}
           LIFECYCLE_PACKAGE_SCOPE: ${{ inputs.package_scope }}
           LIFECYCLE_INSTALLER_TIMEOUT: ${{ inputs.installer_timeout_recovery }}
         run: |
