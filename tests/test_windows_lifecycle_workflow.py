@@ -148,11 +148,19 @@ class WindowsLifecycleWorkflowTests(unittest.TestCase):
     def test_target_and_baseline_stage_use_their_own_verified_provenance(self):
         _, _, body = download_branches(self.text)
         self.assertEqual(body.count('windows_release_checkpoint.py stage-headless'), 2)
+        self.assertIn('$expectedSource = $env:GITHUB_SHA', body)
+        self.assertIn('$expectedRun = $env:GITHUB_RUN_ID', body)
+        manual = step(self.text, 'Verify original build for manual first-hop observation')
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.observe_first_hop == true && inputs.package_scope == 'headless'", manual)
+        self.assertIn("$run.path -cne '.github/workflows/edr-agent-client-release.yml'", manual)
+        self.assertIn('$run.head_repository.full_name -cne $env:GITHUB_REPOSITORY', manual)
+        self.assertIn('$targetRelease.draft -ne $true', body)
+        self.assertIn('$env:OBSERVED_BUILD_COMMIT -cne $targetCommit', body)
         target, baseline = body.split('$targetStageJson = ', 1)[1].split('$baselineStageJson = ', 1)
         for required in ("--tag $env:TARGET_TAG --arch '${{ matrix.arch }}'",
                          '--directory downloads\\target --destination packages\\target',
                          '--release-metadata release-metadata\\target.json --tag-commit $targetCommit',
-                         '--expected-source-commit $env:GITHUB_SHA --expected-run-id $env:GITHUB_RUN_ID'):
+                         '--expected-source-commit $expectedSource --expected-run-id $expectedRun'):
             self.assertIn(required, target)
         self.assertNotIn('--published-baseline', target)
         for required in ("--tag $env:BASELINE_TAG --arch '${{ matrix.arch }}'",

@@ -70,6 +70,11 @@ on:
         required: false
         default: false
         type: boolean
+      first_hop_source_run:
+        description: Original build run ID of the validation-only Headless draft to observe
+        required: false
+        default: ''
+        type: string
       cache_recovery_subset:
         description: 'Manual disposable exact 692-to-695 or closed 697/698/699/701/702/703 cache subset, or installed 704 repair rollback; default keeps the existing lifecycle gate'
         required: false
@@ -228,6 +233,25 @@ jobs:
       - name: Verify immutable asset download failure handling
         shell: pwsh
         run: ./tests/test_windows_immutable_download.ps1
+
+      - name: Verify original build for manual first-hop observation
+        if: github.event_name == 'workflow_dispatch' && inputs.observe_first_hop == true && inputs.package_scope == 'headless'
+        shell: pwsh
+        env:
+          FIRST_HOP_SOURCE_RUN: ${{ inputs.first_hop_source_run }}
+        run: |
+          $sourceRun = $env:FIRST_HOP_SOURCE_RUN
+          if ($sourceRun -cnotmatch '^[1-9][0-9]{0,17}$') { throw 'A numeric original build run ID is required' }
+          $runJson = & gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$sourceRun"
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot verify original validation draft run' }
+          $run = $runJson | ConvertFrom-Json -ErrorAction Stop
+          if ("$($run.id)" -cne $sourceRun -or $run.status -cne 'completed' -or
+              $run.path -cne '.github/workflows/edr-agent-client-release.yml' -or
+              $run.head_repository.full_name -cne $env:GITHUB_REPOSITORY -or $run.head_sha -cnotmatch '^[0-9a-f]{40}$') {
+            throw 'Original validation draft build identity mismatch'
+          }
+          "OBSERVED_BUILD_COMMIT=$($run.head_sha)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "OBSERVED_BUILD_RUN=$sourceRun" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Download immutable runtime and Setup EXE release packages
         shell: pwsh
@@ -406,6 +430,16 @@ jobs:
             $targetRelease = Get-ImmutableRelease $env:TARGET_TAG
             $baselineRelease = Get-ImmutableRelease $env:BASELINE_TAG
             $targetCommit = Resolve-ReleaseTagCommit $env:TARGET_TAG $targetRelease
+            $expectedSource = $env:GITHUB_SHA
+            $expectedRun = $env:GITHUB_RUN_ID
+            if ($env:OBSERVED_BUILD_RUN) {
+              if ($targetRelease.draft -ne $true -or $targetRelease.body -cnotmatch '<!-- edr-release-validation-only:true -->' -or
+                  $env:OBSERVED_BUILD_COMMIT -cne $targetCommit) {
+                throw 'Observed build must match the fixed validation-only draft'
+              }
+              $expectedSource = $env:OBSERVED_BUILD_COMMIT
+              $expectedRun = $env:OBSERVED_BUILD_RUN
+            }
             $baselineCommit = Resolve-ReleaseTagCommit $env:BASELINE_TAG $baselineRelease
             $utf8 = [Text.UTF8Encoding]::new($false)
             [IO.File]::WriteAllText((Join-Path $PWD 'release-metadata/target.json'), ($targetRelease | ConvertTo-Json -Depth 100), $utf8)
@@ -414,7 +448,7 @@ jobs:
               --tag $env:TARGET_TAG --arch '${{ matrix.arch }}' `
               --directory downloads\target --destination packages\target `
               --release-metadata release-metadata\target.json --tag-commit $targetCommit `
-              --expected-source-commit $env:GITHUB_SHA --expected-run-id $env:GITHUB_RUN_ID
+              --expected-source-commit $expectedSource --expected-run-id $expectedRun
             if ($LASTEXITCODE -ne 0) { throw 'target Headless package verification and staging failed' }
             $targetStage = $targetStageJson | ConvertFrom-Json -ErrorAction Stop
             $baselineStageJson = & python .\scripts\windows_release_checkpoint.py stage-headless `
