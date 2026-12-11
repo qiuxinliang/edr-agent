@@ -916,10 +916,20 @@ try {
   if ((Get-FileHash -LiteralPath (Join-Path $InstallDir 'agent.toml') -Algorithm SHA256).Hash.ToLowerInvariant() -cne $offlineConfigHash) {
     throw 'baseline Setup changed the prepared offline lifecycle configuration'
   }
+  if ($env:EDR_LIFECYCLE_COMPLETE_MAINTENANCE -ceq 'true') {
+    . (Join-Path $PSScriptRoot 'Observe-LifecycleMaintenanceDrain.ps1')
+    . (Join-Path $PSScriptRoot 'Invoke-LifecycleMaintenanceUpgrade.ps1')
+    Invoke-LifecycleMaintenanceUpgrade $upgradeBinding
+    Invoke-UninstallerAndAssertCleanup 'uninstall-maintenance-restored'
+    $status = 'maintenance_rehearsal_verified'
+    return
+  }
   if ($env:EDR_LIFECYCLE_OBSERVE_MAINTENANCE_DRAIN -ceq 'true') {
     $script:LastLifecycleStage = 'maintenance-drain-observation'
     . (Join-Path $PSScriptRoot 'Observe-LifecycleMaintenanceDrain.ps1')
-    Invoke-LifecycleMaintenanceDrainObservation $upgradeBinding $env:EDR_LIFECYCLE_OBSERVED_BASELINE_SHA256
+    $drain=@{Version=$BaselineVersion;UpdaterSha256=$upgradeBinding.baseline_updater_sha256
+      BaselineBinarySha256=$env:EDR_LIFECYCLE_OBSERVED_BASELINE_SHA256;RequirePressure=$true}
+    Invoke-LifecycleMaintenanceDrainObservation @drain
     $observation = Get-Content -LiteralPath (Join-Path $EvidenceDir 'maintenance-drain.json') -Raw | ConvertFrom-Json
     if ($observation.verdict -cne 'original_stop_restart_verified') {
       throw "Maintenance stop withheld: $($observation.verdict)"

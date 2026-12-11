@@ -1,13 +1,16 @@
-function Invoke-LifecycleMaintenanceDrainObservation($Binding, [string]$BaselineBinarySha256) {
+function Invoke-LifecycleMaintenanceDrainObservation(
+    [string]$Version, [string]$UpdaterSha256, [string]$BaselineBinarySha256,
+    [switch]$RequirePressure, [switch]$LeaveStopped, [long]$LogOffset = 0,
+    [ValidatePattern('^[a-z-]+$')][string]$ReceiptName = 'maintenance-drain') {
   if ($env:GITHUB_ACTIONS -cne 'true' -or $RuntimeMode -cne 'service' -or $SignedPublisherValidation -or
-      $Binding.baseline_version -cne $BaselineVersion -or $BaselineBinarySha256 -cnotmatch '^[0-9a-f]{64}$') {
+      $Version -cnotin @($BaselineVersion,$TargetVersion) -or $BaselineBinarySha256 -cnotmatch '^[0-9a-f]{64}$') {
     throw 'Maintenance drain observation requires the verified disposable native service baseline'
   }
   $binary = Join-Path $InstallDir 'FDSensor.exe'
   if ((Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant() -cne $BaselineBinarySha256) {
     throw 'Maintenance baseline installed binary digest mismatch'
   }
-  $updater = Wait-LifecycleEmbeddedUpdater $BaselineVersion $Binding.baseline_updater_sha256
+  $updater = Wait-LifecycleEmbeddedUpdater $Version $UpdaterSha256
   $filter = "Name='{0}'" -f $ServiceName.Replace("'","''")
   $original = Get-CimInstance Win32_Service -Filter $filter
   $proc = Get-Process -Id $original.ProcessId
@@ -17,8 +20,8 @@ function Invoke-LifecycleMaintenanceDrainObservation($Binding, [string]$Baseline
 
   $path = Join-Path $InstallDir 'logs\agent.log'
   $receipt = [ordered]@{
-    version=$BaselineVersion; pid=$proc.Id; born_utc=$oldBirth.ToString('o')
-    binary_sha256=$BaselineBinarySha256; updater_sha256=$Binding.baseline_updater_sha256
+    version=$Version; pid=$proc.Id; born_utc=$oldBirth.ToString('o')
+    binary_sha256=$BaselineBinarySha256; updater_sha256=$UpdaterSha256
     verdict='observation_failed'; high_pressure_observed=$false; stop_requested=$false
   }
   $samples = [Collections.Generic.List[object]]::new()
@@ -29,6 +32,8 @@ function Invoke-LifecycleMaintenanceDrainObservation($Binding, [string]$Baseline
   $lastLow = $null
   try {
     $stream = [IO.File]::Open($path,[IO.FileMode]::Open,[IO.FileAccess]::Read,([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+    if ($LogOffset -lt 0 -or $LogOffset -gt $stream.Length) { throw 'Agent log generation is unavailable' }
+    $null = $stream.Seek($LogOffset,[IO.SeekOrigin]::Begin)
     $buffer = [byte[]]::new(65536)
     while ($clock.Elapsed.TotalSeconds -lt 900) {
       if ($proc.HasExited) { throw 'Baseline process exited during maintenance observation' }
@@ -37,7 +42,7 @@ function Invoke-LifecycleMaintenanceDrainObservation($Binding, [string]$Baseline
         Start-Sleep -Seconds 2
         continue
       }
-      if ($stream.Position -gt 16777216) { throw 'Maintenance observation exceeded the log read budget' }
+      if ($stream.Position - $LogOffset -gt 16777216) { throw 'Maintenance observation exceeded the log read budget' }
       $lines = ($tail + [Text.Encoding]::ASCII.GetString($buffer,0,$length)) -split "`n"
       $tail = $lines[-1]
       foreach ($line in $lines | Select-Object -SkipLast 1) {
@@ -49,7 +54,7 @@ function Invoke-LifecycleMaintenanceDrainObservation($Binding, [string]$Baseline
           if ($pct -ge 95) { $receipt.high_pressure_observed = $true }
           if ($pct -gt 0) { $lastLow = $null; $ready = $false }
           if ($watchdog -and $pct -eq 0) {
-            $ready = $receipt.high_pressure_observed -and $lastLow -and
+            $ready = (-not $RequirePressure -or $receipt.high_pressure_observed) -and $lastLow -and
                 $lastLow.drops -eq $drops -and ($clock.ElapsedMilliseconds - $lastLow.at) -ge 50000
             $lastLow = @{drops=$drops;at=$clock.ElapsedMilliseconds}
           }
@@ -58,7 +63,7 @@ function Invoke-LifecycleMaintenanceDrainObservation($Binding, [string]$Baseline
       if ($ready -and $stream.Position -eq $stream.Length) { break }
     }
     if (-not $ready) {
-      $receipt.verdict = if ($receipt.high_pressure_observed) {'drain_not_observed'} else {'comparable_pressure_not_observed'}
+      $receipt.verdict = if ($receipt.high_pressure_observed -or -not $RequirePressure) {'drain_not_observed'} else {'comparable_pressure_not_observed'}
       return
     }
 
@@ -89,8 +94,12 @@ function Invoke-LifecycleMaintenanceDrainObservation($Binding, [string]$Baseline
         $stopped.ServiceSpecificExitCode -ne 0 -or -not $proc.HasExited) {
       throw 'Maintenance stop failed to establish a clean service exit'
     }
+    if ($LeaveStopped) {
+      $receipt.verdict = 'clean_stop_verified'
+      return
+    }
     Start-Service -Name $ServiceName
-    Assert-InstalledRuntime $BaselineVersion 'maintenance-original-restart' (-not $SkipSetupRollback)
+    Assert-InstalledRuntime $Version 'maintenance-original-restart' (-not $SkipSetupRollback)
     $restarted=Get-CimInstance Win32_Service -Filter $filter
     $newProcess=Get-Process -Id $restarted.ProcessId
     if ($newProcess.Path -ine $binary -or $newProcess.StartTime.ToUniversalTime() -le $oldBirth -or
@@ -107,6 +116,6 @@ function Invoke-LifecycleMaintenanceDrainObservation($Binding, [string]$Baseline
     $proc.Dispose()
     $receipt.elapsed_ms=$clock.ElapsedMilliseconds
     $receipt.samples=$samples.ToArray()
-    $receipt | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $EvidenceDir 'maintenance-drain.json') -Encoding utf8
+    $receipt | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $EvidenceDir ($ReceiptName+'.json')) -Encoding utf8
   }
 }
