@@ -52,7 +52,7 @@ def main():
             files[file.relative_to(a.output).as_posix()] = hashlib.sha256(file.read_bytes()).hexdigest()
     tools = Path(__file__).resolve().parent
     with (a.output / 'CMakeLists.txt').open('a') as f:
-        f.write(f'\n# Isolated storage compatibility test adapter only.\nset(COMPAT_SOURCE_COMMIT "{commit}")\ninclude("{tools.as_posix()}/targets.cmake")\n')
+        f.write(f'\n# Isolated storage compatibility test adapter only.\nset(COMPAT_SOURCE_COMMIT "{commit}")\nset(COMPAT_PROFILE "{a.profile}")\ninclude("{tools.as_posix()}/targets.cmake")\n')
     record = {'schema': 'edr.test.storage-compat-source.v1', 'source_commit': commit,
               'git_archive_sha256': hashlib.sha256(archive).hexdigest(),
               'cmake_overlay_sha256': hashlib.sha256((a.output / 'CMakeLists.txt').read_bytes()).hexdigest(),

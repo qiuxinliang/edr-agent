@@ -25,6 +25,9 @@ foreach(kind IN ITEMS cache queue)
     $<TARGET_PROPERTY:${owner},COMPILE_DEFINITIONS>
     "COMPAT_TEST_SOURCE=\"${owner_dir}/${owner}.c\""
     "COMPAT_SOURCE_COMMIT=\"${COMPAT_SOURCE_COMMIT}\"")
+  if(kind STREQUAL "cache" AND COMPAT_PROFILE STREQUAL "maintenance-795")
+    target_compile_definitions(storage_compat_${kind} PRIVATE COMPAT_MAINTENANCE_795=1)
+  endif()
   target_compile_options(storage_compat_${kind} PRIVATE $<TARGET_PROPERTY:${owner},COMPILE_OPTIONS>)
   target_link_libraries(storage_compat_${kind} PRIVATE $<TARGET_PROPERTY:${owner},LINK_LIBRARIES>)
 endforeach()

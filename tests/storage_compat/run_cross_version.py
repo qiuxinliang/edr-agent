@@ -14,6 +14,7 @@ def main():
     p.add_argument('--profile',choices=PROFILES,default='signed-publisher')
     a=p.parse_args();a.output.mkdir(parents=True,exist_ok=False)
     pins=PROFILES[a.profile]
+    require_legacy_scan = a.profile == 'signed-publisher'
     deadline=time.monotonic()+120
     epoch=str(int(time.time()));tenant='synthetic-storage-tenant';endpoint='synthetic-storage-endpoint'
     receipts=[];negatives=[];identities={};native_machines=set();cache_scan_cases=[]
@@ -64,10 +65,10 @@ def main():
             if receipt.get('query_limit')!=1000 or receipt.get('query_scan_bound')!=20100:
                 raise ValueError('cache query escaped the existing owner bound')
             noise=receipt.get('standalone_noise_records_written')
-            if noise!=(320 if action=='create' else 0):
+            if noise!=(320 if action=='create' and require_legacy_scan else 0):
                 raise ValueError('unexpected background fixture writes')
             counterfactual=receipt.get('standalone_limit10_counterfactual')
-            if action=='create':
+            if action=='create' and require_legacy_scan:
                 if not isinstance(counterfactual,dict) or any(counterfactual.get(k)!=v for k,v in
                         {'rows':[],'rows_scanned':300,'rows_returned':0,'partial':False}.items()):
                     raise ValueError('original small scan did not miss the retained fixture')
@@ -143,7 +144,7 @@ def main():
                 if list(a.output.glob(database.name+'*')):
                     raise ValueError('rejected identity created database state: '+negative)
                 boundary_negatives.append(negative)
-    if len(cache_scan_cases)!=3:raise ValueError('missing old/new cache scan counterfactuals')
+    if len(cache_scan_cases)!=(3 if require_legacy_scan else 0):raise ValueError('missing old/new cache scan counterfactuals')
     summary={'schema':'edr.test.storage-cross-version.v1','passed':True,'platform':platform.system(),
              'machine':platform.machine(),'source_commits':pins,'tools':identities,'epoch':int(epoch),
              'native_windows':platform.system()=='Windows','installed_agent_lifecycle':False,
@@ -155,7 +156,7 @@ def main():
              'identity_boundaries':{'endpoint_max_bytes':47,'tenant_max_bytes':63,
                                     'reads':4,'write_phases':4,'receipt_labels':boundary_receipts,
                                     'negative_cases':boundary_negatives,'rejection_before_database_open':True},
-             'cache_query_scan':{'query_limit':1000,'scan_bound':20100,'standalone_create_only':True,
+             'cache_query_scan':{'query_limit':1000,'scan_bound':20100,'standalone_create_only':True,'legacy_small_scan_case_required':require_legacy_scan,
                                  'noise_records_written':sum(x['noise_records_written'] for x in cache_scan_cases),
                                  'counterfactual_cases':cache_scan_cases},
              'receipts':receipts,'negatives':negatives}
