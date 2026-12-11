@@ -42,7 +42,12 @@ function Invoke-LifecycleMaintenanceDrainObservation(
     if ($LogOffset -lt 0 -or $LogOffset -gt $stream.Length) { throw 'Agent log generation is unavailable' }
     $null = $stream.Seek($LogOffset,[IO.SeekOrigin]::Begin)
     $buffer = [byte[]]::new(65536)
-    while ($clock.Elapsed.TotalSeconds -lt 900) {
+    # The upgraded service first reported zero load at 852 s on AMD64.
+    # Allow another ten minutes for backlog variance and a second fresh sample.
+    # This observation does not extend any updater, service or installer deadline.
+    $windowSeconds = if ($ObserveOnly -and $ReceiptName -ceq 'before-candidate-timeout') { 1500 } else { 900 }
+    $receipt.observation_budget_seconds = $windowSeconds
+    while ($clock.Elapsed.TotalSeconds -lt $windowSeconds) {
       if ($proc.HasExited) { throw 'Baseline process exited during maintenance observation' }
       $length = $stream.Read($buffer,0,$buffer.Length)
       if ($length -eq 0) {

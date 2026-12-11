@@ -175,6 +175,9 @@ function Initialize-VSEnvironment {
       $separator = $line.IndexOf('=')
       if ($separator -le 0) { continue }
       $name = $line.Substring(0, $separator)
+      # VS inherits the invoking shell's module search order. Exporting it
+      # from pwsh breaks Desktop commands such as Get-FileHash in later steps.
+      if ($name -ieq 'PSModulePath') { continue }
       $value = $line.Substring($separator + 1)
       if ($name -ieq "VCPKG_ROOT" -and -not [string]::IsNullOrWhiteSpace($callerVcpkgRoot)) {
         continue
