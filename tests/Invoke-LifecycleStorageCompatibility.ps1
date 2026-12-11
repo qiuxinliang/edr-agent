@@ -109,10 +109,13 @@ function Invoke-LifecycleStoragePython($Context,[string[]]$Arguments,[string]$La
   $encoded=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((Get-LifecycleStoragePython)))
   return Invoke-LifecycleStorageProcess $Context $Context.tools.python_path (@('-I','-B','-c',("import base64;exec(base64.b64decode('"+$encoded+"'))"))+$Arguments) $Label
 }
-function Import-LifecycleStorageTools([string]$InputPath,[string]$Architecture,[string]$PeVerifier) {
+function Import-LifecycleStorageTools([string]$InputPath,[string]$Architecture,[string]$PeVerifier,[switch]$Maintenance795) {
   $path=Assert-LifecycleStorageRegular $InputPath 65536;$tools=[IO.File]::ReadAllText($path)|ConvertFrom-Json
   if($tools.schema -cne 'edr.windows.storage-compat-tools.v1' -or $tools.architecture -cne $Architecture){throw 'storage tools identity mismatch'}
   $pins=@{legacy='b51bc3d825e6d5666535463b34eb708201e6fda7';candidate='d4e837790c53861c99d31ee127c55a5ef1f06f4a'}
+  if ($Maintenance795) {
+    $pins=@{legacy='815307e6bfbbb04d813722f552d614abe2e06fcc';candidate='42eb341315d8b813532d2f5ff2c9bc05f031a3f7'}
+  }
   foreach($role in @('legacy','candidate')) {
     if($tools.$role.source_commit -cne $pins[$role]){throw 'storage consumer source differs from immutable product source'}
     foreach($kind in @('cache','queue')) {

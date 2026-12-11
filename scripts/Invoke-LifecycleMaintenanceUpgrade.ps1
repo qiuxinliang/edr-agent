@@ -15,10 +15,8 @@ function Invoke-LifecycleMaintenanceUpgrade($Binding) {
   }
   $oldHash=$env:EDR_LIFECYCLE_OBSERVED_BASELINE_SHA256
   $log=Join-Path $InstallDir 'logs\agent.log'
-  $witness=Join-Path $repoRoot 'tests\maintenance_storage_witness.py'
-  $baseline=Join-Path $EvidenceDir 'maintenance-baseline-rows.json'
-  $candidate=Join-Path $EvidenceDir 'maintenance-candidate-rows.json'
-  $rollback=Join-Path $EvidenceDir 'maintenance-rollback-rows.json'
+  $tools=Import-LifecycleStorageTools $env:EDR_MAINTENANCE_STORAGE_TOOLS $Architecture $archVerifier -Maintenance795
+  $chain=New-LifecycleStorageChain $tools 'maintenance'
   $owner=(Get-LifecycleRuntimeOwner | ConvertTo-Json -Depth 8 -Compress)
 
   function Confirm-MaintenanceRuntime([string]$Version,[string]$Stage,[string]$Sha) {
@@ -30,11 +28,6 @@ function Invoke-LifecycleMaintenanceUpgrade($Binding) {
     }
   }
 
-  function Write-MaintenanceWitness([string]$Path,[string[]]$Options) {
-    & python $witness $InstallDir $Path @Options
-    if ($LASTEXITCODE -ne 0) { throw "Maintenance database witness failed at $(Split-Path $Path -Leaf)" }
-  }
-
   function Confirm-MaintenanceStop([string]$Name,[string]$Version,[string]$UpdaterSha,[string]$BinarySha,[long]$Offset,[bool]$RequirePressure) {
     $options=@{ReceiptName=$Name;LogOffset=$Offset;RequirePressure=$RequirePressure;LeaveStopped=$true}
     Invoke-LifecycleMaintenanceDrainObservation $Version $UpdaterSha $BinarySha @options
@@ -42,21 +35,36 @@ function Invoke-LifecycleMaintenanceUpgrade($Binding) {
     if ($proof.verdict -cne 'clean_stop_verified') { throw "Maintenance $Name withheld the stop: $($proof.verdict)" }
   }
 
+  function Stop-AndWriteMaintenanceGeneration(
+      [string]$Name,[string]$Version,[string]$UpdaterSha,[string]$BinarySha,[long]$Offset,
+      [bool]$RequirePressure,[string]$Role,[string]$Action,[int]$Generation) {
+    $native=Get-LifecycleStorageNative
+    try {
+      Confirm-MaintenanceStop $Name $Version $UpdaterSha $BinarySha $Offset $RequirePressure
+      foreach ($kind in @('cache','queue')) {
+        Assert-LifecycleStorageQuiescent $native
+        $receipt=Invoke-LifecycleStorageOwner $chain $Role $kind $Action $chain.binding.$kind.path $Generation ($Name+'-'+$kind)
+        $chain.expected[$kind]=@($chain.expected[$kind])+@($receipt.records)
+      }
+      if ($chain.writer_uncertain) { throw 'Maintenance storage writer did not terminate' }
+      $chain.generation=$Generation
+    } finally { $native.process.Dispose() }
+  }
+
   Invoke-MaintenanceFixtureEvents
-  Confirm-MaintenanceStop 'maintenance-original-stop' $BaselineVersion $Binding.baseline_updater_sha256 $oldHash 0 $true
-  Write-MaintenanceWitness $baseline @('--expect-new')
+  Stop-AndWriteMaintenanceGeneration 'maintenance-original-stop' $BaselineVersion $Binding.baseline_updater_sha256 $oldHash 0 $true 'legacy' 'seed' 1
   $offset=(Get-Item -LiteralPath $log).Length
 
   Invoke-Installer $TargetSetupExe 'maintenance-setup-upgrade' $true
   Confirm-MaintenanceRuntime $TargetVersion 'maintenance-target-running' $Binding.binary_sha256
+  Test-LifecycleStorageReadback $chain 'maintenance-after-upgrade'
   Invoke-MaintenanceFixtureEvents
-  Confirm-MaintenanceStop 'maintenance-candidate-stop' $TargetVersion $Binding.target_updater_sha256 $Binding.binary_sha256 $offset $false
-  Write-MaintenanceWitness $candidate @('--previous',$baseline,'--expect-new')
+  Stop-AndWriteMaintenanceGeneration 'maintenance-candidate-stop' $TargetVersion $Binding.target_updater_sha256 $Binding.binary_sha256 $offset $false 'candidate' 'append' 2
 
   Invoke-Installer $BaselineSetupExe 'maintenance-setup-rollback' $true
   Confirm-MaintenanceRuntime $BaselineVersion 'maintenance-restored-running' $oldHash
-  Write-MaintenanceWitness $rollback @('--previous',$baseline,'--previous',$candidate)
-  Add-Evidence 'maintenance-rollback-readback' 'verified' 'original service running; sampled original and candidate-written cache and queue rows matched'
+  Test-LifecycleStorageReadback $chain 'maintenance-after-rollback'
+  Add-Evidence 'maintenance-rollback-readback' 'verified' 'both exact storage readers recovered the original and candidate API-written cache and queue records'
 }
 
 function Invoke-MaintenanceFixtureEvents {

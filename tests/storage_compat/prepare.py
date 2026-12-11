@@ -7,13 +7,22 @@ PINS = {
     'candidate': 'd4e837790c53861c99d31ee127c55a5ef1f06f4a',
 }
 
+PROFILES = {
+    'signed-publisher': PINS,
+    'maintenance-795': {
+        'legacy': '815307e6bfbbb04d813722f552d614abe2e06fcc',
+        'candidate': '42eb341315d8b813532d2f5ff2c9bc05f031a3f7',
+    },
+}
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--repo', required=True, type=Path)
     p.add_argument('--output', required=True, type=Path)
     p.add_argument('--role', required=True, choices=PINS)
+    p.add_argument('--profile', choices=PROFILES, default='signed-publisher')
     a = p.parse_args()
-    commit = PINS[a.role]
+    commit = PROFILES[a.profile][a.role]
     actual = subprocess.check_output(['git', '-C', str(a.repo), 'rev-parse', commit], text=True, timeout=30).strip()
     if actual != commit:
         raise ValueError('source commit mismatch')
