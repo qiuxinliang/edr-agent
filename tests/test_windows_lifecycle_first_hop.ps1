@@ -47,6 +47,27 @@ try {
   }
   $faultAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'tests/Invoke-RealInstallerTimeoutRecovery.ps1'),[ref]$tokens,[ref]$errors)
   Check ($errors.Count -eq 0) 'recovery evidence native parser'
+  $faultBudget=@($faultAst.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Get-RepairBudget'},$true))
+  Check ($faultBudget.Count -eq 1) 'unique installer recovery budget'
+  . ([scriptblock]::Create($faultBudget[0].Extent.Text))
+  $priorRebuild=$env:EDR_VALIDATION_REBUILD
+  try {
+    $fixture=@{signature_status='unsigned';baseline_version='3.2.788';target_version='3.2.790'}
+    $env:EDR_VALIDATION_REBUILD='false'
+    $args790=[ordered]@{DeadlineUnixMs=120123L}
+    $normal=Get-RepairBudget $fixture service $args790
+    Check ($normal.recovery -eq 240 -and $args790.Count -eq 1 -and $args790.DeadlineUnixMs -eq 120123) 'normal fault deadline unchanged'
+    $env:EDR_VALIDATION_REBUILD='true'
+    $legacy=Get-RepairBudget $fixture service $args790
+    Check ($args790.StopTimeoutSeconds -eq 180 -and $args790.DeadlineUnixMs -eq 300123 -and $legacy.recovery -eq 600) 'legacy maintenance fault bounds'
+    $fixture.target_version='3.2.795'
+    $args795=[ordered]@{DeadlineUnixMs=120123L}
+    $current=Get-RepairBudget $fixture service $args795
+    Check ($args795.Count -eq 1 -and $args795.DeadlineUnixMs -eq 420123 -and $current.recovery -eq 840) 'candidate relies on installed stop default'
+    Must-Fail {Get-RepairBudget $fixture scheduled_task $args795} '*exact validation service*'
+    $fixture.signature_status='signed'
+    Must-Fail {Get-RepairBudget $fixture service $args795} '*exact validation service*'
+  } finally { $env:EDR_VALIDATION_REBUILD=$priorRebuild }
   $copyOwner=@($faultAst.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Copy-RecoveryInstallerEvidence'},$true))
   Check ($copyOwner.Count -eq 1) 'unique recovery evidence owner'
   . ([scriptblock]::Create($copyOwner[0].Extent.Text))
