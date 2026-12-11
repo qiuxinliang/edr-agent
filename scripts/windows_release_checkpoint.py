@@ -49,8 +49,28 @@ def package_scope(env=os.environ):
     return value
 
 
+def release_ref(tag, env=os.environ):
+    """Keep the original version in the manifest, isolate rebuilds by CI run."""
+    if env.get("EDR_VALIDATION_REBUILD") != "true" or tag != env.get("EDR_AGENT_RELEASE_TAG"):
+        return tag
+    run_id = env.get("GITHUB_RUN_ID", "")
+    if (tag not in ("win_3.2.790", "win_3.2.795") or
+            env.get("GITHUB_REF_NAME") != f"codex/win-{tag[4:]}-validation-rebuild" or
+            env.get("GITHUB_EVENT_NAME") != "workflow_dispatch" or
+            env.get("GITHUB_REPOSITORY") != "qiuxinliang/edr-agent" or
+            not re.fullmatch(r"[1-9][0-9]{0,17}", run_id)):
+        raise ValueError("Unexpected validation rebuild identity")
+    return f"validation-{tag}-{run_id}"
+
+
 def validate_scope(env=os.environ):
     scope = package_scope(env)
+    if env.get("EDR_VALIDATION_REBUILD") == "true":
+        release_ref(env["EDR_AGENT_RELEASE_TAG"], env)
+        if (not validation_only(env) or scope != "headless" or
+                env.get("EDR_UPGRADE_CLASS_OVERRIDE") != "installer_required" or
+                env.get("P0_TEST_INPUTS_REF") != "f93a269b7e9574faef8ebed82b3b10a31ed80ca0"):
+            raise ValueError("Validation rebuild requires the frozen Headless installer draft")
     if validation_only(env) and env.get("EDR_RELEASE_CANDIDATE") != "true":
         raise ValueError("Validation-only requires candidate=true and cannot publish a release")
     if scope == "headless" and (env.get("WINDOWS_RELEASE_MODE") != "unsigned" or
@@ -408,7 +428,7 @@ def require_owner(info, expected, *, published=False, package_scope="full", vali
 
 def prepare(api, expected, *, package_scope="full", validation_only=False):
     asset_names(expected, "amd64", package_scope=package_scope)
-    tag = expected["tag"]
+    tag = release_ref(expected["tag"])
     commit = api.tag_commit(tag)
     if commit is not None and commit != expected["commit"]:
         raise ValueError("Release tag does not resolve to this source commit")
@@ -442,7 +462,11 @@ def prepare(api, expected, *, package_scope="full", validation_only=False):
 
 
 def verify_tag_target(api, info, expected):
-    commit = api.tag_commit(expected["tag"])
+    tag = release_ref(expected["tag"])
+    if tag != expected["tag"] and (info.get("tag_name") != tag or info.get("draft") is not True or
+                                    info.get("target_commitish") != expected["commit"]):
+        raise ValueError("Validation rebuild draft target mismatch")
+    commit = api.tag_commit(tag)
     # GitHub may defer materializing a new tag until its draft is published.
     # Only an exact commit target is acceptable here, never a moving branch.
     if commit is None and info["draft"] and info.get("target_commitish") == expected["commit"]:
@@ -452,7 +476,7 @@ def verify_tag_target(api, info, expected):
 
 
 def verify_owner(api, expected, *, package_scope="full", validation_only=False):
-    info = api.release(expected["tag"])
+    info = api.release(release_ref(expected["tag"]))
     if info is None:
         raise ValueError("Release draft is missing")
     require_owner(info, expected, package_scope=package_scope, validation_only=validation_only)
@@ -582,19 +606,19 @@ def upload(api, directory, expected, arch, *, package_scope="full", validation_o
             for name in sorted(record["files"]):
                 matches = [a for a in info["assets"] if a["name"] == name]
                 if matches:
-                    if len(matches) != 1 or not remote_matches(api, expected["tag"], matches[0], Path(directory) / name):
+                    if len(matches) != 1 or not remote_matches(api, release_ref(expected["tag"]), matches[0], Path(directory) / name):
                         raise ValueError(f"Existing release asset differs: {name}; never overwrite, use a new version")
                 else:
                     missing.append(name)
             if not missing:
                 return
             for name in missing:
-                api.upload(expected["tag"], Path(directory) / name)
+                api.upload(release_ref(expected["tag"]), Path(directory) / name)
             # Verify the complete remote set, including after ambiguous timeouts.
             info = verify_owner(api, expected, package_scope=package_scope, validation_only=validation_only)
             for name in record["files"]:
                 matches = [a for a in info["assets"] if a["name"] == name]
-                if len(matches) != 1 or not remote_matches(api, expected["tag"], matches[0], Path(directory) / name):
+                if len(matches) != 1 or not remote_matches(api, release_ref(expected["tag"]), matches[0], Path(directory) / name):
                     raise RuntimeError(f"Uploaded asset not yet verified: {name}")
             return
         except (RuntimeError, subprocess.TimeoutExpired):
@@ -704,7 +728,12 @@ def stage_headless(directory, destination, metadata, tag, arch, tag_commit, repo
     windows_release_version(tag)
     if arch not in ("amd64", "arm64") or not re.fullmatch(r"[0-9a-f]{40}", tag_commit):
         raise ValueError("Headless stage requires exact architecture and tag commit")
-    if (info.get("tag_name") != tag or type(info.get("id")) is not int or info["id"] <= 0 or
+    physical_tag = release_ref(tag)
+    if physical_tag != tag and (info.get("draft") is not True or not marker_validation_only(info) or
+                                info.get("target_commitish") != tag_commit or
+                                str(expected_run_id) != os.environ["GITHUB_RUN_ID"]):
+        raise ValueError("Validation rebuild requires this run's exact draft")
+    if (info.get("tag_name") != physical_tag or type(info.get("id")) is not int or info["id"] <= 0 or
             type(info.get("draft")) is not bool or not isinstance(info.get("body"), str)):
         raise ValueError("Release metadata tag, ID or publication state mismatch")
     matches = MARKER.findall(info.get("body") or "")
@@ -1037,7 +1066,7 @@ def main():
         if not args.tag:
             parser.error("get-release requires --tag")
         windows_release_version(args.tag)
-        release = GitHub(os.environ["GITHUB_REPOSITORY"]).release(args.tag)
+        release = GitHub(os.environ["GITHUB_REPOSITORY"]).release(release_ref(args.tag))
         if release is None:
             raise ValueError(f"Release '{args.tag}' does not exist or is not visible")
         print(json.dumps(release, sort_keys=True))

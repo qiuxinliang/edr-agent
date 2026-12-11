@@ -3,6 +3,9 @@ name: Windows install upgrade rollback
 on:
   workflow_call:
     inputs:
+      validation_rebuild:
+        type: boolean
+        default: false
       target_tag:
         description: Target release tag
         required: true
@@ -125,6 +128,8 @@ jobs:
     timeout-minutes: 90
     env:
       GH_TOKEN: ${{ github.token }}
+      EDR_VALIDATION_REBUILD: ${{ inputs.validation_rebuild || false }}
+      EDR_AGENT_RELEASE_TAG: ${{ inputs.target_tag }}
     steps:
       - uses: actions/checkout@v6
 
@@ -241,9 +246,13 @@ jobs:
               throw "cannot resolve immutable release '$Tag': $($releaseOutput -join ' ')"
             }
             $release = ($releaseOutput -join "`n") | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
+            $expectedRef = $Tag
+            if ($env:EDR_VALIDATION_REBUILD -ceq 'true' -and $Tag -ceq $env:TARGET_TAG) {
+              $expectedRef = "validation-$Tag-$env:GITHUB_RUN_ID"
+            }
             # [pscustomobject] aliases PSObject and also matches wrapped arrays.
             if ($null -eq $release -or $release.GetType() -ne [System.Management.Automation.PSCustomObject] -or
-                $release.tag_name -isnot [string] -or $release.tag_name -cne $Tag) {
+                $release.tag_name -isnot [string] -or $release.tag_name -cne $expectedRef) {
               throw "invalid immutable release identity for '$Tag'"
             }
             $script:immutableReleases[$Tag] = $release
@@ -400,7 +409,7 @@ jobs:
 
             $targetRelease = Get-ImmutableRelease $env:TARGET_TAG
             $baselineRelease = Get-ImmutableRelease $env:BASELINE_TAG
-            $targetCommit = Resolve-ReleaseTagCommit $env:TARGET_TAG $targetRelease
+            $targetCommit = Resolve-ReleaseTagCommit $targetRelease.tag_name $targetRelease
             $baselineCommit = Resolve-ReleaseTagCommit $env:BASELINE_TAG $baselineRelease
             $utf8 = [Text.UTF8Encoding]::new($false)
             [IO.File]::WriteAllText((Join-Path $PWD 'release-metadata/target.json'), ($targetRelease | ConvertTo-Json -Depth 100), $utf8)
@@ -518,6 +527,14 @@ jobs:
           }
           if ($env:BASELINE_SETUP_ROLLBACK_SUPPORTED -ne 'true') {
             $lifecycleParams.SkipSetupRollback = $true
+          }
+          if ($env:EDR_VALIDATION_REBUILD -ceq 'true') {
+            if ($env:BASELINE_TAG -cne 'win_3.2.788' -or $env:LIFECYCLE_PACKAGE_SCOPE -cne 'headless' -or
+                -not $lifecycleParams.ExerciseInstallerTimeout) {
+              throw 'Validation rebuild requires the original baseline, current-run installer and timeout recovery'
+            }
+            $baselineStage = Get-Content -LiteralPath release-metadata\baseline-stage.json -Raw | ConvertFrom-Json
+            $env:EDR_LIFECYCLE_OBSERVED_BASELINE_SHA256 = $baselineStage.agent_binary_sha256
           }
           & .\scripts\windows_setup_exe_lifecycle_smoke.ps1 @lifecycleParams
 
