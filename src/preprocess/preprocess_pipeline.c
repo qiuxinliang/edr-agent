@@ -29,6 +29,7 @@
 #include "edr/p0_rule_ir.h"
 #include "edr/p0_source_only_contract.h"
 #include "edr/pmfe.h"
+#include "pmfe_recovery_poll.h"
 #include "edr/process_tree_cache.h"
 #include "edr/storage_queue.h"
 #include "edr/time_util.h"
@@ -1216,12 +1217,12 @@ static int pmfe_enqueue_result_frame(const uint8_t *frame,size_t length) {
   free(wire); return ok;
 }
 
-static void poll_pmfe_followup_recovery(void) {
+static void poll_pmfe_followup_recovery(uint64_t *idle_ns, uint64_t now_ns) {
   EdrPmfeFollowupTask task;
   /* One bounded scan lease and one result handoff per preprocess turn. No
    * evidence-owner mutex is held while entering the PMFE or queue owners. */
-  if (edr_local_evidence_cache_pmfe_take_task(&task) &&
-      edr_pmfe_submit_associated_scan(&task)<0)
+  int taken = edr_local_evidence_cache_pmfe_take_task(&task);
+  if (taken && edr_pmfe_submit_associated_scan(&task)<0)
     edr_local_evidence_cache_pmfe_note_submit_failure(&task);
   uint8_t *frame=NULL; size_t length=0;
   int recovery=edr_local_evidence_cache_pmfe_replay_result(&frame,&length);
@@ -1237,6 +1238,7 @@ static void poll_pmfe_followup_recovery(void) {
     free(wire);
   }
   free(frame);
+  *idle_ns = (taken || recovery) ? 0u : now_ns;
 }
 
 static void emit_behavior_record(const EdrBehaviorRecord *br) {
@@ -2101,6 +2103,7 @@ static DWORD WINAPI preprocess_main(void *arg) {
 #else
 static void *preprocess_main(void *arg) {
 #endif
+  uint64_t pmfe_idle_ns = 0u;
   (void)arg;
   for (;;) {
     if(atomic_load(&s_stop_preprocess)) {
@@ -2115,7 +2118,9 @@ static void *preprocess_main(void *arg) {
     atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_PENDING_EVIDENCE, memory_order_relaxed);
     poll_pending_process_evidence();
     atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_PRE_DEQUEUE, memory_order_relaxed);
-    poll_pmfe_followup_recovery();
+    uint64_t now_ns = edr_monotonic_ns();
+    if (pmfe_recovery_due(pmfe_idle_ns, now_ns, atomic_load(&s_stop_preprocess)))
+      poll_pmfe_followup_recovery(&pmfe_idle_ns, now_ns);
     if(edr_p0_rule_source_only_stop_group_failed()) goto source_unconfirmed;
     /* Expire old process generations before taking the arriving bus owner.
      * If expiry cannot commit, that next slot must remain on the bus. */
@@ -2125,6 +2130,7 @@ static void *preprocess_main(void *arg) {
     if (edr_event_bus_try_pop(s_bus, &slot)) {
       atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_SLOT, memory_order_relaxed);
       process_one_slot(&slot);
+      if (pmfe_recovery_input(slot.type)) pmfe_idle_ns = 0u;
       atomic_fetch_add_explicit(&s_worker_completed_slots, 1u, memory_order_relaxed);
       if(edr_p0_rule_source_only_stop_group_failed()) goto source_unconfirmed;
       atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_PENDING_CREATE, memory_order_relaxed);
