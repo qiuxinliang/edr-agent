@@ -13,6 +13,10 @@ PROFILES = {
         'legacy': '815307e6bfbbb04d813722f552d614abe2e06fcc',
         'candidate': '42eb341315d8b813532d2f5ff2c9bc05f031a3f7',
     },
+    'maintenance-797': {
+        'legacy': '815307e6bfbbb04d813722f552d614abe2e06fcc',
+        'candidate': 'efc18a477ddcc272c475355c081b302b02fab341',
+    },
 }
 
 def main():

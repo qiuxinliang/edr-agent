@@ -868,13 +868,13 @@ try {
   if ($validationRebuild) {
     if ($env:GITHUB_ACTIONS -cne 'true' -or $SignedPublisherValidation -or $SkipSetupRollback -or
         $RuntimeMode -cne 'service' -or -not $ExerciseInstallerTimeout -or
-        $BaselineVersion -cne '3.2.788' -or $TargetVersion -cnotin @('3.2.790','3.2.795') -or
+        $BaselineVersion -cne '3.2.788' -or $TargetVersion -cnotin @('3.2.790','3.2.795','3.2.797') -or
         $upgradeBinding.baseline_version -cne $BaselineVersion -or $upgradeBinding.target_version -cne $TargetVersion -or
         $upgradeBinding.signature_status -cne 'unsigned' -or $upgradeBinding.upgrade_class -cne 'installer_required' -or
         $env:EDR_LIFECYCLE_OBSERVED_BASELINE_SHA256 -cnotmatch '^[0-9a-f]{64}$' -or
         $env:EDR_LIFECYCLE_COMPLETE_MAINTENANCE -ceq 'true' -or
         $env:EDR_LIFECYCLE_OBSERVE_MAINTENANCE_DRAIN -ceq 'true' -or
-        ($TargetVersion -ceq '3.2.795' -and -not $env:EDR_MAINTENANCE_STORAGE_TOOLS)) {
+        ($TargetVersion -cin @('3.2.795','3.2.797') -and -not $env:EDR_MAINTENANCE_STORAGE_TOOLS)) {
       throw 'Validation rebuild requires the reviewed service transition and all release checks'
     }
     . (Join-Path $PSScriptRoot 'Observe-LifecycleMaintenanceDrain.ps1')
@@ -1028,7 +1028,7 @@ try {
     }
     Invoke-UninstallerAndAssertCleanup "uninstall-after-rollback"
   }
-  if ($validationRebuild -and $TargetVersion -ceq '3.2.795') {
+  if ($validationRebuild -and $TargetVersion -cin @('3.2.795','3.2.797')) {
     # Start a separate offline installation after the normal rollback and cleanup.
     . (Join-Path $PSScriptRoot 'Invoke-LifecycleMaintenanceUpgrade.ps1')
     $maintenanceConfigHash = Initialize-LifecycleOfflineConfig $BaselineConfigTemplate

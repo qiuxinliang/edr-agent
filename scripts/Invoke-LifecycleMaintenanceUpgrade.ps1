@@ -1,7 +1,9 @@
 function Invoke-LifecycleMaintenanceUpgrade($Binding) {
   if ($env:GITHUB_ACTIONS -cne 'true' -or $SignedPublisherValidation -or
       $RuntimeMode -cne 'service' -or $SkipSetupRollback -or
-      $BaselineVersion -cne '3.2.788' -or $TargetVersion -cne '3.2.795' -or
+      $BaselineVersion -cne '3.2.788' -or $TargetVersion -cnotin @('3.2.795','3.2.797') -or
+      $Binding.baseline_version -cne $BaselineVersion -or $Binding.target_version -cne $TargetVersion -or
+      ($TargetVersion -ceq '3.2.797' -and $env:EDR_VALIDATION_REBUILD -cne 'true') -or
       $Binding.upgrade_class -cne 'installer_required' -or $Binding.signature_status -cne 'unsigned') {
     throw 'Full maintenance rehearsal requires the exact verified disposable native inputs'
   }
@@ -15,7 +17,7 @@ function Invoke-LifecycleMaintenanceUpgrade($Binding) {
   }
   $oldHash=$env:EDR_LIFECYCLE_OBSERVED_BASELINE_SHA256
   $log=Join-Path $InstallDir 'logs\agent.log'
-  $tools=Import-LifecycleStorageTools $env:EDR_MAINTENANCE_STORAGE_TOOLS $Architecture $archVerifier -Maintenance795
+  $tools=Import-LifecycleStorageTools $env:EDR_MAINTENANCE_STORAGE_TOOLS $Architecture $archVerifier -MaintenanceVersion $TargetVersion
   $chain=New-LifecycleStorageChain $tools 'maintenance'
   $owner=(Get-LifecycleRuntimeOwner | ConvertTo-Json -Depth 8 -Compress)
 

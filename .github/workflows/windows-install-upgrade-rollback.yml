@@ -546,7 +546,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'old updater lifecycle input binding failed' }
 
       - name: Initialize native maintenance compiler and dependencies
-        if: (github.event_name == 'workflow_dispatch' && inputs.complete_maintenance_lifecycle == true) || (inputs.validation_rebuild && inputs.target_tag == 'win_3.2.795')
+        if: (github.event_name == 'workflow_dispatch' && inputs.complete_maintenance_lifecycle == true) || (inputs.validation_rebuild && (inputs.target_tag == 'win_3.2.795' || inputs.target_tag == 'win_3.2.797'))
         shell: pwsh
         run: |
           $triplet=if('${{ matrix.arch }}' -ceq 'arm64'){'arm64-windows'}else{'x64-windows'}
@@ -555,12 +555,26 @@ jobs:
           "P0_TEST_INPUTS_REF=f93a269b7e9574faef8ebed82b3b10a31ed80ca0" | Out-File $env:GITHUB_ENV -Append
           "VCPKG_DOWNLOADS=$PWD/.cache/vcpkg-downloads" | Out-File $env:GITHUB_ENV -Append
           "VCPKG_BINARY_SOURCES=clear;files,$PWD/.cache/vcpkg-bincache,readwrite" | Out-File $env:GITHUB_ENV -Append
-          & git fetch --no-tags origin 815307e6bfbbb04d813722f552d614abe2e06fcc 42eb341315d8b813532d2f5ff2c9bc05f031a3f7
+          $storageProfile = switch -CaseSensitive ($env:TARGET_TAG) {
+            'win_3.2.795' { 'maintenance-795' }
+            'win_3.2.797' { 'maintenance-797' }
+            default { throw 'Unsupported maintenance storage target' }
+          }
+          $pins = python -c "import runpy,sys; print(*runpy.run_path('tests/storage_compat/prepare.py')['PROFILES'][sys.argv[1]].values(),sep='\n')" $storageProfile
+          if ($LASTEXITCODE -ne 0 -or @($pins).Count -ne 2 -or $pins[0] -cnotmatch '^[a-f0-9]{40}$' -or $pins[1] -cnotmatch '^[a-f0-9]{40}$') {
+            throw 'Maintenance source pair unavailable'
+          }
+          "EDR_MAINTENANCE_PROFILE=$storageProfile" | Out-File $env:GITHUB_ENV -Append
+          & git fetch --no-tags origin $pins[0] $pins[1]
           if($LASTEXITCODE -ne 0){throw 'Exact storage owner commits could not be fetched'}
+          if ($storageProfile -ceq 'maintenance-797') {
+            & git diff --quiet $pins[1] $env:GITHUB_SHA -- src include third_party cmake CMakeLists.txt triplets vcpkg.json vcpkg-configuration.json dependencies.lock.json tests/test_local_evidence_cache_candidate.c tests/test_queue_recovery.c
+            if ($LASTEXITCODE -ne 0) { throw 'Maintenance storage sources differ from the candidate' }
+          }
           & ./scripts/Initialize-VSEnvironment.ps1 -Architecture $(if('${{ matrix.arch }}' -ceq 'arm64'){'arm64'}else{'x64'})
           & ./scripts/Ensure-WindowsBuildTools.ps1 -NinjaOnly
       - name: Read fixed maintenance test fixtures
-        if: (github.event_name == 'workflow_dispatch' && inputs.complete_maintenance_lifecycle == true) || (inputs.validation_rebuild && inputs.target_tag == 'win_3.2.795')
+        if: (github.event_name == 'workflow_dispatch' && inputs.complete_maintenance_lifecycle == true) || (inputs.validation_rebuild && (inputs.target_tag == 'win_3.2.795' || inputs.target_tag == 'win_3.2.797'))
         timeout-minutes: 5
         shell: pwsh
         env:
@@ -568,7 +582,7 @@ jobs:
         run: |
           & ./scripts/checkout_private_p0_inputs.ps1 -Directory .p0-test-inputs -Ref $env:P0_TEST_INPUTS_REF
       - name: Verify the maintenance test fixtures
-        if: (github.event_name == 'workflow_dispatch' && inputs.complete_maintenance_lifecycle == true) || (inputs.validation_rebuild && inputs.target_tag == 'win_3.2.795')
+        if: (github.event_name == 'workflow_dispatch' && inputs.complete_maintenance_lifecycle == true) || (inputs.validation_rebuild && (inputs.target_tag == 'win_3.2.795' || inputs.target_tag == 'win_3.2.797'))
         timeout-minutes: 5
         shell: pwsh
         run: |
@@ -577,7 +591,7 @@ jobs:
           python scripts/windows_release_checkpoint.py verify-p0-inputs --directory .p0-test-inputs
           if($LASTEXITCODE -ne 0){throw 'Frozen P0 test input identity or pair verification failed'}
       - name: Identify locked dependencies for maintenance storage tools
-        if: (github.event_name == 'workflow_dispatch' && inputs.complete_maintenance_lifecycle == true) || (inputs.validation_rebuild && inputs.target_tag == 'win_3.2.795')
+        if: (github.event_name == 'workflow_dispatch' && inputs.complete_maintenance_lifecycle == true) || (inputs.validation_rebuild && (inputs.target_tag == 'win_3.2.795' || inputs.target_tag == 'win_3.2.797'))
         id: storage-vcpkg-key
         shell: pwsh
         run: |
@@ -585,7 +599,7 @@ jobs:
           python scripts/vcpkg_cache_key.py --triplet $env:EDR_VCPKG_TRIPLET
           if($LASTEXITCODE -ne 0){throw 'Storage dependency cache identity failed'}
       - uses: actions/cache/restore@v5
-        if: (github.event_name == 'workflow_dispatch' && inputs.complete_maintenance_lifecycle == true) || (inputs.validation_rebuild && inputs.target_tag == 'win_3.2.795')
+        if: (github.event_name == 'workflow_dispatch' && inputs.complete_maintenance_lifecycle == true) || (inputs.validation_rebuild && (inputs.target_tag == 'win_3.2.795' || inputs.target_tag == 'win_3.2.797'))
         id: storage-vcpkg-cache
         with:
           path: |
@@ -596,7 +610,7 @@ jobs:
             ${{ steps.storage-vcpkg-key.outputs.restore-prefix }}
             vcpkg-${{ env.EDR_VCPKG_TRIPLET }}-release-yara-fast-nogrpc-
       - name: Restore and materialize the existing pinned dependencies
-        if: (github.event_name == 'workflow_dispatch' && inputs.complete_maintenance_lifecycle == true) || (inputs.validation_rebuild && inputs.target_tag == 'win_3.2.795')
+        if: (github.event_name == 'workflow_dispatch' && inputs.complete_maintenance_lifecycle == true) || (inputs.validation_rebuild && (inputs.target_tag == 'win_3.2.795' || inputs.target_tag == 'win_3.2.797'))
         timeout-minutes: 45
         shell: pwsh
         env:
@@ -609,7 +623,7 @@ jobs:
           $vcpkg=Join-Path $PWD 'vcpkg/vcpkg.exe'
           & ./scripts/Invoke-VcpkgInstallWithRetry.ps1 -VcpkgExe $vcpkg -FeatureArgs @('--x-feature=sqlite','--x-feature=yara') -MaxAttempts 6 -InitialBackoffSeconds 30
       - name: Compile exact storage owners for the maintenance rehearsal
-        if: (github.event_name == 'workflow_dispatch' && inputs.complete_maintenance_lifecycle == true) || (inputs.validation_rebuild && inputs.target_tag == 'win_3.2.795')
+        if: (github.event_name == 'workflow_dispatch' && inputs.complete_maintenance_lifecycle == true) || (inputs.validation_rebuild && (inputs.target_tag == 'win_3.2.795' || inputs.target_tag == 'win_3.2.797'))
         timeout-minutes: 25
         shell: pwsh
         run: |
@@ -622,7 +636,7 @@ jobs:
           foreach($role in @('legacy','candidate')) {
             $source=Join-Path $root ('source-'+$role)
             $build=Join-Path $root ('build-'+$role)
-            python tests/storage_compat/prepare.py --repo $PWD --output $source --role $role --profile maintenance-795
+            python tests/storage_compat/prepare.py --repo $PWD --output $source --role $role --profile $env:EDR_MAINTENANCE_PROFILE
             if($LASTEXITCODE -ne 0){throw 'Frozen storage source export failed'}
             cmake -S $source -B $build -G Ninja -DCMAKE_BUILD_TYPE:STRING=StorageCompat `
               '-DCMAKE_MAP_IMPORTED_CONFIG_STORAGECOMPAT:STRING=Release;' -DCMAKE_MSVC_RUNTIME_LIBRARY:STRING=MultiThreadedDLL `
@@ -640,10 +654,10 @@ jobs:
           }
           $compiler=(Get-Command cl.exe -ErrorAction Stop).Source
           $dumpbin=Join-Path (Split-Path $compiler) 'dumpbin.exe'
-          python tests/storage_compat/stage_native.py stage --repo $PWD --legacy-build "$root/build-legacy" --candidate-build "$root/build-candidate" --source-manifests $root --dependency-prefix $prefix --msvc-redist-root $env:VCToolsRedistDir --compiler $compiler --dumpbin $dumpbin --architecture '${{ matrix.arch }}' --profile maintenance-795 --harness-commit $env:GITHUB_SHA --run-id $env:GITHUB_RUN_ID --run-attempt $env:GITHUB_RUN_ATTEMPT --output "$root/bundle"
+          python tests/storage_compat/stage_native.py stage --repo $PWD --legacy-build "$root/build-legacy" --candidate-build "$root/build-candidate" --source-manifests $root --dependency-prefix $prefix --msvc-redist-root $env:VCToolsRedistDir --compiler $compiler --dumpbin $dumpbin --architecture '${{ matrix.arch }}' --profile $env:EDR_MAINTENANCE_PROFILE --harness-commit $env:GITHUB_SHA --run-id $env:GITHUB_RUN_ID --run-attempt $env:GITHUB_RUN_ATTEMPT --output "$root/bundle"
           if($LASTEXITCODE -ne 0){throw 'Native cross-version storage readback or dependency closure failed'}
           $bound=Join-Path $root 'storage-tools-input.json'
-          python tests/storage_compat/stage_native.py bind --repo $PWD --bundle "$root/bundle" --architecture '${{ matrix.arch }}' --profile maintenance-795 --harness-commit $env:GITHUB_SHA --run-id $env:GITHUB_RUN_ID --run-attempt $env:GITHUB_RUN_ATTEMPT --python-path (Get-Command python -ErrorAction Stop).Source --output $bound
+          python tests/storage_compat/stage_native.py bind --repo $PWD --bundle "$root/bundle" --architecture '${{ matrix.arch }}' --profile $env:EDR_MAINTENANCE_PROFILE --harness-commit $env:GITHUB_SHA --run-id $env:GITHUB_RUN_ID --run-attempt $env:GITHUB_RUN_ATTEMPT --python-path (Get-Command python -ErrorAction Stop).Source --output $bound
           if($LASTEXITCODE -ne 0){throw 'Maintenance storage tools did not bind'}
           "EDR_MAINTENANCE_STORAGE_TOOLS=$bound" | Out-File $env:GITHUB_ENV -Append
 

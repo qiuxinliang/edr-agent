@@ -32,6 +32,18 @@ try {
   function Test-StoragePe {param($Path,$Architecture);if($Path -cne $exe -or $Architecture -cne 'arm64'){throw 'wrong native architecture'};$script:peChecks++}
   $script:peChecks=0
   Pass 'pinned_dual_consumer_and_native_arch_admission' {$actual=Import-LifecycleStorageTools $manifestPath 'arm64' 'Test-StoragePe';if($script:peChecks -ne 4 -or $actual.schema -cne $tools.schema){throw 'admission failed'}}
+  $tools.legacy.source_commit='815307e6bfbbb04d813722f552d614abe2e06fcc'
+  $tools.candidate.source_commit='efc18a477ddcc272c475355c081b302b02fab341'
+  [IO.File]::WriteAllText($manifestPath,($tools|ConvertTo-Json -Depth 5))
+  Pass 'maintenance_797_pinned_sources' {Import-LifecycleStorageTools $manifestPath 'arm64' 'Test-StoragePe' -MaintenanceVersion '3.2.797'|Out-Null}
+  Reject 'maintenance_797_as_795' '*immutable product source*' {Import-LifecycleStorageTools $manifestPath 'arm64' 'Test-StoragePe' -MaintenanceVersion '3.2.795'|Out-Null}
+  $tools.candidate.source_commit='42eb341315d8b813532d2f5ff2c9bc05f031a3f7'
+  [IO.File]::WriteAllText($manifestPath,($tools|ConvertTo-Json -Depth 5))
+  Pass 'maintenance_795_pinned_sources' {Import-LifecycleStorageTools $manifestPath 'arm64' 'Test-StoragePe' -MaintenanceVersion '3.2.795'|Out-Null}
+  Reject 'maintenance_795_as_797' '*immutable product source*' {Import-LifecycleStorageTools $manifestPath 'arm64' 'Test-StoragePe' -MaintenanceVersion '3.2.797'|Out-Null}
+  $tools.legacy.source_commit='b51bc3d825e6d5666535463b34eb708201e6fda7'
+  $tools.candidate.source_commit='d4e837790c53861c99d31ee127c55a5ef1f06f4a'
+  [IO.File]::WriteAllText($manifestPath,($tools|ConvertTo-Json -Depth 5))
   Reject 'wrong_tool_architecture' '*identity mismatch*' {Import-LifecycleStorageTools $manifestPath 'amd64' 'Test-StoragePe'|Out-Null}
   $tools.legacy.source_commit='c'*40;[IO.File]::WriteAllText($manifestPath,($tools|ConvertTo-Json -Depth 5))
   Reject 'wrong_tool_source' '*immutable product source*' {Import-LifecycleStorageTools $manifestPath 'arm64' 'Test-StoragePe'|Out-Null}

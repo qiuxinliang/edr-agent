@@ -251,7 +251,7 @@ class FakeGitHub:
 
 class RebuildDraftTests(unittest.TestCase):
     def test_rebuild_keeps_version_and_isolates_runs(self):
-        for version in ("3.2.790", "3.2.795"):
+        for version in ("3.2.790", "3.2.795", "3.2.797"):
             tag = "win_" + version
             env = dict(EDR_VALIDATION_REBUILD="true", EDR_AGENT_RELEASE_TAG=tag,
                        GITHUB_REPOSITORY="qiuxinliang/edr-agent", GITHUB_EVENT_NAME="workflow_dispatch",

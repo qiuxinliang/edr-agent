@@ -54,7 +54,7 @@ def release_ref(tag, env=os.environ):
     if env.get("EDR_VALIDATION_REBUILD") != "true" or tag != env.get("EDR_AGENT_RELEASE_TAG"):
         return tag
     run_id = env.get("GITHUB_RUN_ID", "")
-    if (tag not in ("win_3.2.790", "win_3.2.795") or
+    if (tag not in ("win_3.2.790", "win_3.2.795", "win_3.2.797") or
             env.get("GITHUB_REF_NAME") != f"codex/win-{tag[4:]}-validation-rebuild" or
             env.get("GITHUB_EVENT_NAME") != "workflow_dispatch" or
             env.get("GITHUB_REPOSITORY") != "qiuxinliang/edr-agent" or

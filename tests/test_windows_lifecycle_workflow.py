@@ -249,6 +249,23 @@ class WindowsLifecycleWorkflowTests(unittest.TestCase):
         self.assertIn('run: ./tests/test_windows_lifecycle_first_hop.ps1',regression)
         self.assertLess(self.text.index('- name: Verify old updater lifecycle orchestration'),self.text.index('- name: '+DOWNLOAD_STEP))
 
+    def test_rebuild_binds_storage_pair_to_the_target_version(self):
+        release = RELEASE_WORKFLOW.read_text(encoding='utf-8')
+        setup = step(self.text, 'Initialize native maintenance compiler and dependencies')
+        compile_tools = step(self.text, 'Compile exact storage owners for the maintenance rehearsal')
+        for version in ('795', '797'):
+            branch = f'codex/win-3.2.{version}-validation-rebuild'
+            for key in ('EDR_VALIDATION_REBUILD:', 'validation_rebuild:'):
+                self.assertIn(branch, next(line for line in release.splitlines() if line.strip().startswith(key)))
+            self.assertIn(f"'win_3.2.{version}' {{ 'maintenance-{version}' }}", setup)
+            for line in self.text.splitlines():
+                if 'inputs.validation_rebuild &&' in line:
+                    self.assertIn(f"inputs.target_tag == 'win_3.2.{version}'", line)
+        for command in ('prepare.py', 'stage_native.py stage', 'stage_native.py bind'):
+            invocation = next(line for line in compile_tools.splitlines() if command in line)
+            self.assertIn('--profile $env:EDR_MAINTENANCE_PROFILE', invocation)
+        self.assertIn('EDR_MAINTENANCE_PROFILE=$storageProfile', setup)
+
     def test_old_agent_receives_offline_configuration_before_setup_starts_it(self):
         setup = step(self.text, SETUP_STEP)
         self.assertIn("BaselineConfigTemplate = 'packages\\baseline\\agent_windows_production.example.toml'", setup)
