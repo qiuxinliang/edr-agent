@@ -12200,6 +12200,68 @@ static EdrParentContextQuery floor_query(const EdrBehaviorRecord *r, int64_t now
   return query;
 }
 
+static void test_sparse_candidate_bundle(void) {
+  char db[512], bundle[16384];
+  const int64_t now = (int64_t)time(NULL) * 1000000000LL;
+  EdrBehaviorRecord r;
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  edr_pt_cache_init();
+  assert(edr_local_evidence_cache_open(db, 16u, 24u) == 0);
+  /* No endpoint decoded. Keep the explicit empty pair for network readers. */
+  init_floor_parent(&r, now - 2);
+  r.type = EDR_EVENT_NET_CONNECT;
+  strcpy(r.event_id, "undecoded-net");
+  edr_local_evidence_cache_record_behavior(&r);
+  r.type = EDR_EVENT_FILE_WRITE;
+  r.event_time_ns++;
+  r.file_actor_generation_validated = 1u;
+  edr_behavior_clear_parent_context(&r);
+  r.parent_process_start_key = r.parent_process_creation_filetime_100ns = 0;
+  strcpy(r.event_id, "file-no-parent-generation");
+  strcpy(r.file_path, "C:/test/report.txt");
+  edr_local_evidence_cache_record_behavior(&r);
+
+  init_floor_parent(&r, now - 2);
+  r.event_time_ns = now;
+  strcpy(r.source_completeness, "COMPLETE");
+  fill_text(r.cmdline, sizeof(r.cmdline), 3072u, 'a');
+  EdrCommandFacts facts = {r.cmdline, r.parent_cmdline};
+  for (int i = 0; i < 3; ++i) {
+    snprintf(r.event_id, sizeof(r.event_id), "sparse-owner-%d", i);
+    if (i == 1) strcpy(r.source_completeness, "TRUNCATED");
+    if (i == 2) r.source_completeness[0] = 0;
+    assert(edr_local_evidence_cache_record_alert_context(&r, &facts) == 0);
+    sqlite_bundle_manifest_for_source_event(db, r.event_id, bundle, sizeof(bundle));
+    cJSON *root = cJSON_Parse(bundle);
+    const cJSON *cmd = cJSON_GetObjectItemCaseSensitive(root, "command");
+    assert(cJSON_IsObject(cmd) && !strcmp(cJSON_GetObjectItemCaseSensitive(cmd, "raw")->valuestring, r.cmdline));
+    assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(cmd, "normalized_truncated")));
+    assert(cJSON_HasObjectItem(cmd, "normalized") == (i != 0));
+    const cJSON *pre = cJSON_GetObjectItemCaseSensitive(root, "context");
+    assert(cJSON_GetArraySize(pre) == 2);
+    const cJSON *file = cJSON_GetArrayItem(pre, 0), *net = cJSON_GetArrayItem(pre, 1);
+    assert(!strcmp(cJSON_GetObjectItemCaseSensitive(file, "file_path")->valuestring, "C:/test/report.txt"));
+    assert(cJSON_HasObjectItem(file, "parent_pid_state") && !cJSON_HasObjectItem(file, "parent_process_start_key"));
+    assert(!cJSON_HasObjectItem(file, "remote_ip") && !cJSON_HasObjectItem(file, "remote_port"));
+    assert(!cJSON_HasObjectItem(net, "file_path") && cJSON_HasObjectItem(net, "parent_process_start_key"));
+    assert(!strcmp(cJSON_GetObjectItemCaseSensitive(net, "remote_ip")->valuestring, ""));
+    assert(cJSON_GetObjectItemCaseSensitive(net, "remote_port")->valueint == 0);
+    cJSON_Delete(root);
+    r.event_time_ns++;
+  }
+  edr_local_evidence_cache_close();
+  assert(edr_local_evidence_cache_open(db, 16u, 24u) == 0);
+  sqlite3 *conn = edr_local_evidence_cache_test_sqlite_connection();
+  assert(compact_scalar(conn, "SELECT COUNT(*) FROM p0_candidates WHERE length(cmdline)=3072 AND cmdline=normalized_command") == 3);
+  assert(compact_scalar(conn, "SELECT COUNT(*) FROM artifacts WHERE artifact_type='process_command_line'") == 2);
+  char *full = edr_local_evidence_cache_read_command_fact(&r);
+  assert(full && !strcmp(full, r.cmdline));
+  free(full);
+  edr_local_evidence_cache_close();
+  edr_pt_cache_shutdown();
+  cleanup_test_sqlite_path(db);
+}
+
 static void parent_fixture_owner_hash(sqlite3 *db, uint32_t pid, char hash[65]) {
   sqlite3_stmt *st = NULL;
   const char *sql =
@@ -19335,6 +19397,7 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("context", test_context_generation_multicandidate_and_artifact_identity());
   RUN_CACHE_CASE("context", test_context_manifest_utf8_backslash_and_invalid_rejection());
   RUN_CACHE_CASE("context", test_context_manifest_discloses_32_item_truncation());
+  RUN_CACHE_CASE("context", test_sparse_candidate_bundle());
   RUN_CACHE_CASE("context", test_candidate_structured_evidence_and_durable_identity());
   RUN_CACHE_CASE("context", test_concurrent_cache_lifecycle_snapshot_and_queries());
   RUN_CACHE_CASE("context", test_mutex_lock_observability_contract());

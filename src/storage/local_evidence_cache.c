@@ -4998,8 +4998,12 @@ static int manifest_add_candidate_evidence(cJSON *root,
     s_persistence_failure = EDR_EVIDENCE_FAILURE_RESOURCE;
     goto fail;
   }
+  /* The normalized command is retained in p0_candidates. Omit only an
+   * exact duplicate in a complete command's local bundle. */
+  int duplicate = r->cmdline[0] && !normalized_truncated && !r->source_truncated_fields[0] &&
+      !strcmp(r->source_completeness, "COMPLETE") && !strcmp(r->cmdline, normalized);
   ok = manifest_add_text(command, "raw", r->cmdline) &&
-       manifest_add_text(command, "normalized", normalized) &&
+       (duplicate || manifest_add_text(command, "normalized", normalized)) &&
        cJSON_AddBoolToObject(command, "normalized_truncated",
                              normalized_truncated) != NULL &&
        manifest_add_text(command, "script_path", script_path) &&
@@ -5446,6 +5450,12 @@ static int build_context_manifest_json(const EdrBehaviorRecord *r, const char *c
     }
     const RegistryContextSlot *registry = &s_registry_context[
         (pos + EDR_EVIDENCE_CONTEXT_RING_SLOTS - 1u - i) % EDR_EVIDENCE_CONTEXT_RING_SLOTS];
+    /* Signed recall defaults absent optional fields to empty. Preserve
+     * explicit unknowns for the action itself, and every nonempty value.
+     * Already frozen arrays are copied verbatim by prior_context_bundle. */
+    int parent_tuple = s->parent_generation.process_start_key ||
+        s->parent_generation.creation_filetime_100ns || s->parent_process_generation_source[0];
+    int network = is_network_event_type(s->type) || s->net_dst[0] || s->net_dport;
     item = cJSON_CreateObject();
     ok = item &&
          (!is_registry_event_type(s->type) ||
@@ -5465,17 +5475,19 @@ static int build_context_manifest_json(const EdrBehaviorRecord *r, const char *c
                            s->process_generation_source) &&
          manifest_add_text(item, "source_completeness", s->source_completeness) &&
          manifest_add_text(item, "source_truncated_fields", s->source_truncated_fields) &&
-         manifest_add_u64_text(item, "parent_process_start_key",
-                               s->parent_generation.process_start_key) &&
-         manifest_add_u64_text(item, "parent_creation_filetime_100ns",
-                               s->parent_generation.creation_filetime_100ns) &&
-         manifest_add_text(item, "parent_process_generation_source",
-                           s->parent_process_generation_source) &&
+         (!parent_tuple ||
+          (manifest_add_u64_text(item, "parent_process_start_key",
+                                 s->parent_generation.process_start_key) &&
+           manifest_add_u64_text(item, "parent_creation_filetime_100ns",
+                                 s->parent_generation.creation_filetime_100ns) &&
+           manifest_add_text(item, "parent_process_generation_source",
+                             s->parent_process_generation_source))) &&
          manifest_add_text(item, "endpoint_id", s->endpoint_id) &&
          manifest_add_text(item, "process_name", s->process_name) &&
-         manifest_add_text(item, "file_path", s->file_path) &&
-         manifest_add_text(item, "remote_ip", s->net_dst) &&
-         manifest_add_u64(item, "remote_port", s->net_dport) &&
+         ((!is_file_event_type(s->type) && !s->file_path[0]) ||
+          manifest_add_text(item, "file_path", s->file_path)) &&
+         (!network || (manifest_add_text(item, "remote_ip", s->net_dst) &&
+                       manifest_add_u64(item, "remote_port", s->net_dport))) &&
          cJSON_AddItemToArray(context, item);
     if (!ok) {
       cJSON_Delete(item);
