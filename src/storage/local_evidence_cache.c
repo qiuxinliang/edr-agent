@@ -4117,14 +4117,21 @@ static int sqlite_startup_page_limit(uint64_t logical_bytes, uint64_t page_size,
 }
 
 static uint64_t s_evidence_wal_page_size;
-/* Preserve the normal 1000-page passive checkpoint cadence, but guard the
- * actual accumulated WAL. A long reader can leave far more than 1000 pages;
+/* Guard the entire WAL even when a long reader pins more than the trigger
+ * threshold. The threshold is neither a size limit nor a space reservation;
  * a fixed per-event allowance cannot authorize copying that entire backlog.
  * This callback runs after commit: refusal must never report a false failed
  * commit, and the already committed WAL remains the durable owner. */
 static int sqlite_guarded_autocheckpoint(void *unused, sqlite3 *db, const char *name, int pages) {
   (void)unused;
+#if defined(_WIN32)
+  /* Bound usual 4 KiB checkpoint bursts to about 3 MiB of frames before
+   * commit overshoot. Smaller bursts cost more syncs. Keep other page
+   * sizes on the installed cadence. */
+  if (pages < (s_evidence_wal_page_size == 4096u ? 768 : 1000)) return SQLITE_OK;
+#else
   if (pages < 1000) return SQLITE_OK;
+#endif
   uint64_t frame=s_evidence_wal_page_size+24u;
   if (!frame || (uint64_t)pages>(UINT64_MAX-32u)/frame ||
       !sqlite_physical_write_allow((uint64_t)pages*frame+32u)) return SQLITE_OK;
@@ -5978,9 +5985,12 @@ static int sqlite_record_context_artifacts(const EdrBehaviorRecord *r,
     sqlite_rollback_silent();
     return -1;
   }
+  /* Restrict the search to the requested candidate keys. Keeping the
+   * scope and retention checks in COUNT avoids scanning unrelated rows
+   * with the same endpoint and tenant for every source event. */
   int owner_sql_bytes = snprintf(owner_sql, sizeof(owner_sql),
-      "SELECT COUNT(*) FROM p0_candidates WHERE local_retention_state='retained' "
-      "AND endpoint_id=?1 AND tenant_id=?2 AND candidate_id IN (");
+      "SELECT COUNT(CASE WHEN local_retention_state='retained' AND endpoint_id=?1 AND tenant_id=?2 "
+      "THEN 1 END) FROM p0_candidates WHERE candidate_id IN (");
   if (owner_sql_bytes < 0 || (size_t)owner_sql_bytes >= sizeof(owner_sql)) goto owner_prepare_failed;
   owner_sql_used = (size_t)owner_sql_bytes;
   for (uint32_t i = 0u; i < prepared->ref_count; ++i) {

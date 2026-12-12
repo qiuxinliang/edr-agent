@@ -1624,6 +1624,46 @@ static void test_context_fanout_owner_set_is_atomic(void) {
 static int s_retention_cost_diagnostic;
 static void retention_cost_mark(const char *stage, unsigned step);
 
+static int trace_context_owner_query(unsigned code, void *arg, void *stmt, void *detail) {
+  (void)detail;
+  if (code != SQLITE_TRACE_STMT || !sqlite3_stmt_readonly(stmt) ||
+      sqlite3_bind_parameter_count(stmt) != 258) return 0;
+  const char *query = sqlite3_sql(stmt);
+  if (query && strstr(query, "p0_candidates")) {
+    char **sql = arg;
+    assert(!*sql);
+    *sql = sqlite3_mprintf("%s", query);
+    assert(*sql);
+  }
+  return 0;
+}
+
+/* Exercise the actual owner query with a duplicate set. Doubling unrelated
+ * same-scope candidates must not increase the work for the same keys. */
+static void check_context_owner_lookup(sqlite3 *db, const char *sql, const char *id) {
+  sqlite3_stmt *st = NULL;
+  assert(sql && sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK);
+  assert(sqlite3_bind_text(st, 1, "ep-owner-maximum", -1, SQLITE_STATIC) == SQLITE_OK);
+  assert(sqlite3_bind_text(st, 2, "owner-tenant", -1, SQLITE_STATIC) == SQLITE_OK);
+  for (int i = 3; i <= 258; ++i)
+    assert(sqlite3_bind_text(st, i, id, -1, SQLITE_STATIC) == SQLITE_OK);
+  int steps[2];
+  for (int i = 0; i < 2; ++i) {
+    if (i) assert(sqlite3_exec(db,
+        "BEGIN; INSERT INTO p0_candidates(candidate_id,endpoint_id,tenant_id) "
+        "SELECT 'unrelated-'||candidate_id,endpoint_id,tenant_id FROM p0_candidates;",
+        NULL, NULL, NULL) == SQLITE_OK && sqlite3_changes(db) == 256);
+    assert(sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0) == 1);
+    assert(sqlite3_step(st) == SQLITE_DONE && sqlite3_reset(st) == SQLITE_OK);
+    steps[i] = sqlite3_stmt_status(st, SQLITE_STMTSTATUS_VM_STEP, 1);
+  }
+  sqlite3_finalize(st);
+  assert(sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL) == SQLITE_OK);
+  printf("context_owner_lookup duplicate_count=1 steps=%d expanded_steps=%d\n", steps[0], steps[1]);
+  fflush(stdout);
+  assert(steps[0] > 0 && steps[1] <= steps[0]);
+}
+
 static void test_context_fanout_owner_set_maximum(void) {
   const char *db = "local_evidence_cache_owner_maximum.sqlite";
   EdrBehaviorRecord r; struct timespec ts;
@@ -1650,9 +1690,19 @@ static void test_context_fanout_owner_set_maximum(void) {
   r.type=EDR_EVENT_PROCESS_CREATE; r.net_dst[0]='\0'; r.net_dport=0; r.event_time_ns=now+1000;
   strcpy(r.event_id,"maximum-owner-context"); strcpy(r.cmdline,"owner-maximum.exe --ordinary");
   assert(!edr_local_evidence_cache_is_candidate(&r));
+  sqlite3 *owner = edr_local_evidence_cache_test_sqlite_connection();
+  char *sql = NULL, id[160];
+  if (!s_retention_cost_diagnostic)
+    assert(sqlite3_trace_v2(owner, SQLITE_TRACE_STMT, trace_context_owner_query, &sql) == SQLITE_OK);
   retention_cost_mark("fanout_ready",256u);
   edr_local_evidence_cache_record_behavior(&r);
   retention_cost_mark("fanout_written",256u);
+  if (!s_retention_cost_diagnostic) {
+    assert(sqlite3_trace_v2(owner, 0, NULL, NULL) == SQLITE_OK);
+    sqlite_candidate_id_for_source_event(db, "maximum-owner-0", id, sizeof(id));
+    check_context_owner_lookup(owner, sql, id);
+    sqlite3_free(sql);
+  }
   edr_local_evidence_cache_get_status(&after);
   assert(after.context_refs_written==before.context_refs_written+256u);
   assert(sqlite_table_count(db,"context_reference_projection")==refs+256u);
