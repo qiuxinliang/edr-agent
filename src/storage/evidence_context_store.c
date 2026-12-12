@@ -87,8 +87,13 @@ static const char compact_schema[] =
     "created_ns INTEGER,upload_status TEXT,minio_key TEXT,"
     "CHECK((source_identity IS NOT NULL AND length(source_identity)=32 AND artifact_override IS NULL) OR "
     "(source_identity IS NULL AND artifact_override IS NOT NULL)),"
-    "UNIQUE(candidate_key,source_identity),UNIQUE(candidate_key,fact_key));"
-    "CREATE INDEX idx_compact_context_candidate_time ON compact_context_refs(candidate_key,created_ns);"
+    /* Keep the table constraint used by retirement's owner/fact cursor. */
+    "UNIQUE(candidate_key,fact_key));"
+    /* Keep the name expected by installed startup cost probes. Rows for one
+     * source arrive together during fanout. Keeping this index unique also
+     * preserves the installed writer's candidate/source conflict target. */
+    "CREATE UNIQUE INDEX idx_compact_context_candidate_time "
+    "ON compact_context_refs(source_identity,candidate_key);"
     "CREATE INDEX idx_compact_context_fact ON compact_context_refs(fact_key);"
     /* INTEGER PRIMARY KEY is already the index's implicit tie-breaker. Keeping
      * candidate_key here widens every entry and forces a sort for oldest-id

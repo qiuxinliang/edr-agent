@@ -1523,7 +1523,20 @@ static void test_post_context_exact_replay_charges_only_durable_changes(void) {
   assert(sqlite_post_artifact_count(db, candidate_a_id, "post-context-over-budget") == 0u);
   assert(sqlite_post_artifact_count(db, candidate_b_id, "post-context-over-budget") == 0u);
 
+  /* Exercise the fallback source identity while both owner windows are
+   * known live. One replay must leave each owner edge exactly once, and
+   * both edges must remain readable after the writer closes. */
+  test_setenv("EDR_EVIDENCE_CACHE_WRITE_BUDGET_PER_MIN", "0");
+  context.event_id[0] = '\0';
+  context.event_time_ns++;
+  snprintf(context.file_path, sizeof(context.file_path), "C:\\Data\\fallback-identity.txt");
+  edr_local_evidence_cache_record_behavior(&context);
+  edr_local_evidence_cache_record_behavior(&context);
+  assert(sqlite_post_artifact_count(db, candidate_a_id, "") == 1u);
+  assert(sqlite_post_artifact_count(db, candidate_b_id, "") == 1u);
   edr_local_evidence_cache_close();
+  assert(sqlite_post_artifact_count(db, candidate_a_id, "") == 1u);
+  assert(sqlite_post_artifact_count(db, candidate_b_id, "") == 1u);
   test_unsetenv("EDR_EVIDENCE_CACHE_WRITE_BUDGET_PER_MIN");
   test_unsetenv("EDR_EVIDENCE_CONTEXT_WINDOW_S");
   (void)remove(db);
@@ -17417,6 +17430,165 @@ static int context_writer_fixture_put(EdrContextWriter *writer, unsigned candida
                                  "local_manifest", "");
 }
 
+typedef struct {
+  sqlite3 *db;
+  sqlite3 *peer;
+  unsigned probes, shared, writes;
+  int interrupt_fact, interrupt_probe;
+} ContextSnapshotTrace;
+
+static int trace_context_snapshot(unsigned code, void *arg, void *stmt, void *detail) {
+  (void)detail;
+  if (code != SQLITE_TRACE_STMT) return 0;
+  ContextSnapshotTrace *t = arg;
+  const char *sql = sqlite3_sql(stmt);
+  if (!sql) return 0;
+  if (t->interrupt_fact && strstr(sql, "LEFT JOIN context_facts f ON f.fact_id=x.id"))
+    sqlite3_interrupt(t->db);
+  if (!sqlite3_stmt_readonly(stmt) ||
+      !strstr(sql, "FROM candidate_context_refs WHERE artifact_id=?3;")) return 0;
+  if (!sqlite3_get_autocommit(t->db)) { ++t->writes; return 0; }
+  ++t->probes;
+  if (t->peer && t->probes == 2u) {
+    /* Commit a conflicting legacy alias after the first owner probe, before
+     * the second steps. Extract the synthetic ID actually bound by SQLite. */
+    char *expanded = sqlite3_expanded_sql(stmt);
+    const char *marker = "WHERE artifact_id='";
+    char *alias = expanded ? strstr(expanded, marker) : NULL;
+    assert(alias); alias += strlen(marker);
+    char *quote = strchr(alias, '\''); assert(quote); *quote = 0;
+    char *insert = sqlite3_mprintf(
+        "INSERT INTO candidate_context_refs(artifact_id,candidate_id,fact_id,candidate_id_json,created_ns) "
+        "SELECT %Q,candidate_id,(SELECT fact_id FROM context_facts LIMIT 1),"
+        "'\"'||candidate_id||'\"',9 FROM p0_candidates WHERE instr(%Q,candidate_id||':post_context:')=0;",
+        alias, alias);
+    assert(insert); compact_exec(t->peer, insert);
+    sqlite3_free(insert); sqlite3_free(expanded);
+    assert(sqlite3_changes(t->peer) == 1 && sqlite3_get_autocommit(t->peer));
+    assert(sqlite3_wal_checkpoint_v2(t->peer, "main", SQLITE_CHECKPOINT_TRUNCATE,
+                                    NULL, NULL) == SQLITE_BUSY);
+  }
+  for (sqlite3_stmt *p = sqlite3_next_stmt(t->db, NULL); p; p = sqlite3_next_stmt(t->db, p)) {
+    if (p != stmt && sqlite3_stmt_busy(p) && sqlite3_stmt_readonly(p) &&
+        sqlite3_data_count(p) > 0 && strstr(sqlite3_sql(p), "context_facts")) ++t->shared;
+  }
+  if (t->interrupt_probe && t->probes == 2u) sqlite3_interrupt(t->db);
+  return 0;
+}
+
+static void assert_context_snapshot_released(sqlite3 *db, sqlite3 *peer) {
+  assert(sqlite3_get_autocommit(db));
+  for (sqlite3_stmt *p = sqlite3_next_stmt(db, NULL); p; p = sqlite3_next_stmt(db, p))
+    assert(!sqlite3_stmt_busy(p));
+  compact_exec(peer, "INSERT INTO snapshot_wal_probe VALUES(1);");
+  int pages = -1, done = -1;
+  assert(sqlite3_wal_checkpoint_v2(peer, "main", SQLITE_CHECKPOINT_TRUNCATE,
+                                  &pages, &done) == SQLITE_OK && pages == 0 && done == 0);
+}
+
+static void test_context_read_snapshot(void) {
+  const int64_t base = INT64_C(1793100000000000000);
+  char path[640];
+  EdrBehaviorRecord candidate, context;
+  assert(make_test_sqlite_path(path, sizeof(path)) == 0);
+  edr_local_evidence_cache_test_set_now_unix_ns(base);
+  test_setenv("EDR_EVIDENCE_CACHE_WRITE_BUDGET_PER_MIN", "40");
+  assert(edr_local_evidence_cache_open(path, 16u, 24u) == 0);
+  sqlite3 *peer = NULL;
+  assert(sqlite3_open(path, &peer) == SQLITE_OK);
+  assert(sqlite3_busy_timeout(peer, 0) == SQLITE_OK);
+  compact_exec(peer, "CREATE TABLE snapshot_wal_probe(flag INTEGER);");
+  sqlite3 *db = edr_local_evidence_cache_test_sqlite_connection();
+  init_window_replacement_candidate(&candidate, 0u, base);
+  edr_local_evidence_cache_record_behavior(&candidate);
+  context = candidate;
+  context.type = EDR_EVENT_FILE_READ; context.event_time_ns += 1000;
+  context.net_dst[0] = 0; context.net_dport = 0;
+  strcpy(context.event_id, "snapshot-one");
+  strcpy(context.file_path, "C:\\Data\\snapshot.txt");
+  assert(!edr_local_evidence_cache_is_candidate(&context));
+  ContextSnapshotTrace trace = {.db = db};
+  assert(sqlite3_trace_v2(db, SQLITE_TRACE_STMT, trace_context_snapshot, &trace) == SQLITE_OK);
+  edr_local_evidence_cache_record_behavior(&context);
+  assert(trace.probes == 1u && trace.shared == 0u);
+  assert_context_snapshot_released(db, peer);
+  assert(compact_scalar(db, "SELECT count(*) FROM context_reference_projection") == 1);
+
+  strcpy(candidate.event_id, "snapshot-owner-2");
+  strcpy(candidate.net_dst, "192.0.2.41");
+  candidate.event_time_ns += 2000;
+  edr_local_evidence_cache_record_behavior(&candidate);
+  strcpy(context.event_id, "snapshot-two");
+  context.event_time_ns += 3000;
+  int64_t refs = compact_scalar(db, "SELECT count(*) FROM context_reference_projection");
+  int64_t facts = compact_scalar(db, "SELECT count(*) FROM context_facts");
+  EdrEvidenceCacheStatus before, after;
+  for (int fault = 0; fault < 3; ++fault) {
+    memset(&trace, 0, sizeof(trace)); trace.db = db;
+    trace.interrupt_fact = fault == 1;
+    trace.interrupt_probe = fault == 2;
+    edr_local_evidence_cache_get_status(&before);
+    int limit = fault == 0 ? sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 32) : 0;
+    edr_local_evidence_cache_record_behavior(&context);
+    if (fault == 0) sqlite3_limit(db, SQLITE_LIMIT_LENGTH, limit);
+    edr_local_evidence_cache_get_status(&after);
+    assert_context_snapshot_released(db, peer);
+    assert(after.context_failure_reasons[EDR_EVIDENCE_FAILURE_STORAGE] ==
+           before.context_failure_reasons[EDR_EVIDENCE_FAILURE_STORAGE] + 1u);
+    assert(after.retention_clock_valid && after.retention_active_ms == before.retention_active_ms);
+    assert(after.context_refs_written == before.context_refs_written);
+    assert(compact_scalar(db, "SELECT count(*) FROM context_reference_projection") == refs);
+    assert(compact_scalar(db, "SELECT count(*) FROM context_facts") == facts);
+    if (fault == 0) assert(strstr(after.last_error, "bind context fact"));
+    if (fault == 2) assert(trace.probes == 2u && trace.shared == 2u);
+  }
+
+  /* The read view cannot see the concurrent change. The write transaction
+   * must detect it and undo the earlier owner edge, fact and budget charge. */
+  memset(&trace, 0, sizeof(trace)); trace.db = db; trace.peer = peer;
+  edr_local_evidence_cache_get_status(&before);
+  edr_local_evidence_cache_record_behavior(&context);
+  edr_local_evidence_cache_get_status(&after);
+  assert_context_snapshot_released(db, peer);
+  assert(trace.probes == 2u && trace.shared == 2u && trace.writes == 2u);
+  assert(strstr(after.last_error, "candidate conflict"));
+  assert(after.context_refs_written == before.context_refs_written);
+  assert(after.write_budget_ordinary_context_used == before.write_budget_ordinary_context_used);
+  assert(compact_scalar(peer, "SELECT count(*) FROM context_facts") == facts);
+  assert(compact_scalar(peer, "SELECT count(*) FROM context_reference_projection") == refs + 1);
+  assert(compact_scalar(peer, "SELECT count(*) FROM candidate_context_refs WHERE created_ns=9") == 1);
+  const char *owners =
+      "SELECT count(DISTINCT r.candidate_id) FROM context_reference_projection r "
+      "JOIN context_facts f USING(fact_id) WHERE instr(f.manifest_template_json,'snapshot-two')>0;";
+  assert(compact_scalar(peer, owners) == 0);
+  /* Retained refs cannot be deleted. Repair only the synthetic alias. */
+  compact_exec(peer, "UPDATE candidate_context_refs SET artifact_id='legacy-snapshot' WHERE created_ns=9;");
+
+  /* Both a missing fact and an exact replay must share a read view across
+   * owners. Replaying inside a caller's transaction must leave it open. */
+  for (int pass = 0; pass < 3; ++pass) {
+    if (pass == 2) assert(sqlite3_exec(db, "BEGIN;", NULL, NULL, NULL) == SQLITE_OK);
+    memset(&trace, 0, sizeof(trace)); trace.db = db;
+    edr_local_evidence_cache_record_behavior(&context);
+    if (pass == 2) {
+      assert(!sqlite3_get_autocommit(db));
+      assert(sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL) == SQLITE_OK);
+    } else assert(trace.probes == 2u && trace.shared == 2u);
+    assert_context_snapshot_released(db, peer);
+    assert(compact_scalar(db, "SELECT count(*) FROM context_reference_projection") == refs + 3);
+    assert(compact_scalar(peer, owners) == 2);
+    assert(compact_scalar(db, "SELECT count(*) FROM context_facts") == facts + 1);
+  }
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.write_budget_ordinary_context_used == before.write_budget_ordinary_context_used + 1u);
+  assert(sqlite3_close(peer) == SQLITE_OK);
+  test_unsetenv("EDR_EVIDENCE_CACHE_WRITE_BUDGET_PER_MIN");
+  assert(sqlite3_trace_v2(db, 0, NULL, NULL) == SQLITE_OK);
+  edr_local_evidence_cache_close();
+  edr_local_evidence_cache_test_set_now_unix_ns(0);
+  cleanup_test_sqlite_path(path);
+}
+
 static void test_context_writer_transaction_reuse(void) {
   enum { fanout = 128 };
   char path[512], fact[65], other[65], long_fact[97];
@@ -17431,6 +17603,33 @@ static void test_context_writer_transaction_reuse(void) {
   compact_exec(db, "PRAGMA foreign_keys=ON;");
   EdrContextStore store; EdrContextWriter writer;
   assert(edr_context_store_open(&store, db) == 0 && store.format == 1);
+  /* A fresh compact table groups the source keys while keeping the
+   * owner/fact order needed to paginate retirement. */
+  assert(compact_scalar(db,
+      "SELECT COUNT(*) FROM pragma_index_list('compact_context_refs') l "
+      "JOIN pragma_index_info(l.name) a ON a.seqno=0 "
+      "JOIN pragma_index_info(l.name) b ON b.seqno=1 "
+      "WHERE l.\"unique\"=1 AND "
+      "((a.name='source_identity' AND b.name='candidate_key') OR "
+      "(a.name='candidate_key' AND b.name='fact_key'));") == 2);
+  assert(compact_scalar(db,
+      "SELECT COUNT(*) FROM pragma_index_list('compact_context_refs') "
+      "WHERE name='idx_compact_context_candidate_time' AND \"unique\"=1 AND partial=0;") == 1);
+  assert(compact_scalar(db,
+      "SELECT COUNT(*) FROM pragma_index_info('idx_compact_context_candidate_time');") == 2);
+  assert(compact_scalar(db,
+      "SELECT COUNT(*) FROM pragma_index_info('idx_compact_context_candidate_time') "
+      "WHERE (seqno=0 AND name='source_identity') OR (seqno=1 AND name='candidate_key');") == 2);
+  /* The installed writers rely on the UPSERT conflict target. A missing or
+   * same-name nonunique replacement cannot silently allow duplicate sources. */
+  compact_exec(db, "BEGIN IMMEDIATE;DROP INDEX idx_compact_context_candidate_time;");
+  assert(edr_context_writer_open(&store, &writer, 0) < 0);
+  edr_context_writer_close(&writer);
+  compact_exec(db, "CREATE INDEX idx_compact_context_candidate_time "
+                  "ON compact_context_refs(source_identity,candidate_key);");
+  assert(edr_context_writer_open(&store, &writer, 0) < 0);
+  edr_context_writer_close(&writer);
+  compact_exec(db, "ROLLBACK;");
   context_writer_fact_fixture(db, fact); context_writer_fact_fixture(db, other);
   context_writer_fact_fixture(db, long_fact);
   ContextWriterTrace trace = {0};
@@ -18089,7 +18288,8 @@ static int trace_candidate_read(unsigned event, void *opaque, void *statement, v
     if (state_read && trace->fault == CANDIDATE_READ_STEP_INTERRUPTED)
       sqlite3_interrupt(trace->owner);
   }
-  if (!strcmp(sql, "SELECT context_window_state,event_time_ns,context_post_until_ns "
+  if (!strcmp(sql, "SELECT context_window_state,event_time_ns,context_post_until_ns,"
+                   "context_window_protect_until_active_ms=0 "
                    "FROM p0_candidates WHERE candidate_id=? AND local_retention_state='retained';"))
     ++trace->after_write;
   return 0;
@@ -18252,6 +18452,64 @@ static void test_candidate_state_read_once(void) {
   test_unsetenv("EDR_EVIDENCE_CONTEXT_WINDOW_S");
   edr_local_evidence_cache_test_set_window_recovery_identity(-1);
   edr_local_evidence_cache_test_set_retention_monotonic_ms(-1);
+  edr_local_evidence_cache_test_set_now_unix_ns(0);
+}
+
+static void test_window_activation_write(void) {
+  const int64_t base = INT64_C(1793100000000000000);
+  char path[640];
+  EdrBehaviorRecord candidate;
+  assert(make_test_sqlite_path(path, sizeof(path)) == 0);
+  edr_local_evidence_cache_test_set_now_unix_ns(base);
+  s_test_monotonic_ns = UINT64_C(1000000000);
+  assert(edr_local_evidence_cache_open(path, 8u, 24u) == 0);
+  sqlite3 *db = edr_local_evidence_cache_test_sqlite_connection();
+  init_window_replacement_candidate(&candidate, 0u, base);
+  /* Failure of either protected field must roll back admission and must
+   * not publish the planned window to the next producer. */
+  const char *reject[] = {
+    "CREATE TEMP TRIGGER reject_window BEFORE UPDATE OF context_window_protect_until_active_ms "
+    "ON p0_candidates BEGIN SELECT RAISE(ABORT,'floor denied'); END;",
+    "CREATE TEMP TRIGGER reject_window BEFORE UPDATE OF context_window_state "
+    "ON p0_candidates BEGIN SELECT RAISE(ROLLBACK,'state denied'); END;",
+    "CREATE TEMP TRIGGER reject_window BEFORE UPDATE OF context_window_state "
+    "ON p0_candidates BEGIN SELECT RAISE(IGNORE); END;"
+  };
+  for (size_t i = 0; i < sizeof(reject) / sizeof(reject[0]); ++i) {
+    assert(sqlite3_exec(db, reject[i], NULL, NULL, NULL) == SQLITE_OK);
+    edr_local_evidence_cache_record_behavior(&candidate);
+    assert(sqlite3_get_autocommit(db));
+    assert(compact_scalar(db, "SELECT count(*) FROM p0_candidates") == 0);
+    EdrEvidenceCacheStatus status;
+    edr_local_evidence_cache_get_status(&status);
+    assert(status.context_windows_used == 0u);
+    assert(sqlite3_exec(db, "DROP TRIGGER reject_window;", NULL, NULL, NULL) == SQLITE_OK);
+  }
+  assert(sqlite3_exec(db,
+      "CREATE TEMP TABLE observed(state TEXT, floor_ms INTEGER);"
+      "CREATE TEMP TRIGGER observe_window AFTER UPDATE OF context_window_protect_until_active_ms,"
+      "context_window_state ON p0_candidates BEGIN "
+      "INSERT INTO observed VALUES(NEW.context_window_state,NEW.context_window_protect_until_active_ms); END;",
+      NULL, NULL, NULL) == SQLITE_OK);
+  edr_local_evidence_cache_record_behavior(&candidate);
+  assert(compact_scalar(db, "SELECT count(*) FROM observed") == 1);
+  assert(compact_scalar(db, "SELECT count(*) FROM observed WHERE state='active' AND floor_ms>0") == 1);
+  /* Older unresolved metadata can already carry a frozen floor. Enrich
+   * it without touching that field or dropping a sticky activation gap. */
+  assert(sqlite3_exec(db,
+      "DROP TRIGGER observe_window;"
+      "UPDATE p0_candidates SET context_window_state='identity_unresolved',"
+      "context_window_gap_reason='activation_gap';", NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_exec(db, reject[0], NULL, NULL, NULL) == SQLITE_OK);
+  s_test_monotonic_ns += UINT64_C(1000000000);
+  edr_local_evidence_cache_record_behavior(&candidate);
+  assert(compact_scalar(db,
+      "SELECT count(*) FROM p0_candidates,observed WHERE context_window_state='active' "
+      "AND context_window_gap_reason LIKE 'activation_gap%' "
+      "AND context_window_protect_until_active_ms=floor_ms") == 1);
+  edr_local_evidence_cache_close();
+  s_test_monotonic_ns = UINT64_C(1000000000);
+  cleanup_test_sqlite_path(path);
   edr_local_evidence_cache_test_set_now_unix_ns(0);
 }
 
@@ -18698,6 +18956,7 @@ int main(int argc, char **argv) {
   }
 #endif
   if (argc == 2 && (!strcmp(argv[1], "--window-activation-probe") || !strcmp(argv[1], "--window-activation-contract"))) {
+    if (!strcmp(argv[1], "--window-activation-contract")) test_window_activation_write();
     test_window_activation_gap(!strcmp(argv[1], "--window-activation-contract")); return 0;
   }
 #endif
@@ -18727,6 +18986,7 @@ int main(int argc, char **argv) {
     test_phase2_continues_across_ttl(1); return 0;
   }
   if (argc == 2 && !strcmp(argv[1], "--context-writer-reuse")) {
+    test_context_read_snapshot();
     test_context_writer_transaction_reuse();
     test_context_fanout_owner_set_is_atomic();
     test_context_fanout_owner_set_maximum();
@@ -18963,10 +19223,12 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("context", test_pmfe_names_and_negative_values_are_not_signals());
 #if defined(EDR_HAVE_SQLITE)
   RUN_CACHE_CASE("context", test_detection_context_facts_are_record_local());
+  RUN_CACHE_CASE("context", test_context_read_snapshot());
   RUN_CACHE_CASE("context", test_context_writer_transaction_reuse());
   RUN_CACHE_CASE("context", test_accounting_generation_reopen());
   RUN_CACHE_CASE("context", test_window_entry_order_and_recovery(1));
   RUN_CACHE_CASE("context", test_candidate_state_read_once());
+  RUN_CACHE_CASE("context", test_window_activation_write());
   RUN_CACHE_CASE("context", test_window_activation_gap(1));
   RUN_CACHE_CASE("context", test_window_recovery_failures_and_frozen_policy());
   RUN_CACHE_CASE("context", test_window_recovery_budget(1));
