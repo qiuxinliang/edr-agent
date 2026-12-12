@@ -1,4 +1,5 @@
 #include "edr/config.h"
+#include "config_atomic.h"
 
 #ifdef _WIN32
 #include "edr/listen_table_win.h"
@@ -19,6 +20,8 @@
 #include <fcntl.h>
 #ifdef _WIN32
 #include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
 #include <io.h>
 #include <process.h>
 #else
@@ -3750,7 +3753,64 @@ static int policy_table(FILE *out, toml_table_t *table, const char *section,
   return ferror(out) ? -1 : 0;
 }
 
-static FILE *config_atomic_open(const char *path, char *tmp, size_t cap) {
+#ifdef _WIN32
+/* MoveFileEx keeps the replacement's security descriptor. Apply the installer's
+ * protected DACL at CREATE_NEW, before any credential is written. Only a
+ * non-elevated console process also needs access as the owner of its file. */
+static int config_create_private(const char *tmp) {
+  BYTE admins[SECURITY_MAX_SID_SIZE];
+  DWORD size = sizeof(admins);
+  BOOL elevated = FALSE;
+  PSECURITY_DESCRIPTOR sd = NULL, actual = NULL;
+  PACL expected = NULL, acl = NULL;
+  BOOL present, defaulted;
+  SECURITY_DESCRIPTOR_CONTROL control;
+  DWORD revision;
+  int fd = -1;
+  if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, admins, &size) ||
+      !CheckTokenMembership(NULL, admins, &elevated) ||
+      !ConvertStringSecurityDescriptorToSecurityDescriptorA(
+          elevated ? "D:P(A;;FA;;;SY)(A;;FA;;;BA)" : "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)",
+          SDDL_REVISION_1, &sd, NULL)) {
+    errno = EACCES;
+    return -1;
+  }
+  SECURITY_ATTRIBUTES sa = {sizeof(sa), sd, FALSE};
+  /* The policy parser reopens the temporary file read-only for validation. */
+  HANDLE file = CreateFileA(tmp, GENERIC_WRITE | READ_CONTROL, FILE_SHARE_READ,
+                            &sa, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (file == INVALID_HANDLE_VALUE) {
+    DWORD error = GetLastError();
+    LocalFree(sd);
+    errno = error == ERROR_FILE_EXISTS ? EEXIST : EACCES;
+    SetLastError(error);
+    return -1;
+  }
+  /* A file system without persistent ACLs may ignore the descriptor. Verify
+   * the opened object, not a second path lookup, before handing it to stdio. */
+  int ok = GetSecurityDescriptorDacl(sd, &present, &expected, &defaulted) && present && expected &&
+           GetSecurityInfo(file, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                           NULL, NULL, &acl, NULL, &actual) == ERROR_SUCCESS &&
+           GetSecurityDescriptorControl(actual, &control, &revision) && (control & SE_DACL_PROTECTED) &&
+           acl && IsValidAcl(acl) && acl->AceCount == expected->AceCount;
+  for (DWORD i = 0; ok && i < acl->AceCount; ++i) {
+    ACE_HEADER *want = NULL, *got = NULL;
+    ok = GetAce(expected, i, (void **)&want) && GetAce(acl, i, (void **)&got) &&
+         want->AceSize == got->AceSize && !memcmp(want, got, want->AceSize);
+  }
+  if (actual) LocalFree(actual);
+  LocalFree(sd);
+  if (ok) fd = _open_osfhandle((intptr_t)file, _O_WRONLY | _O_BINARY | _O_NOINHERIT);
+  if (fd < 0) {
+    CloseHandle(file);
+    DeleteFileA(tmp);
+    errno = EACCES;
+  }
+  return fd;
+}
+#endif
+
+FILE *edr_config_atomic_open(const char *path, char *tmp, size_t cap) {
   static unsigned serial;
   unsigned attempt;
   int fd;
@@ -3762,7 +3822,7 @@ static FILE *config_atomic_open(const char *path, char *tmp, size_t cap) {
 #endif
     if (snprintf(tmp, cap, "%s.tmp.%d.%u", path, pid, ++serial) >= (int)cap) return NULL;
 #ifdef _WIN32
-    fd = _open(tmp, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+    fd = config_create_private(tmp);
 #else
     fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0600);
 #endif
@@ -3781,7 +3841,7 @@ static FILE *config_atomic_open(const char *path, char *tmp, size_t cap) {
   return NULL;
 }
 
-static int config_atomic_finish(FILE *out, const char *tmp, const char *path, int failed) {
+int edr_config_atomic_finish(FILE *out, const char *tmp, const char *path, int failed) {
   if (ferror(out) || fflush(out)) failed = 1;
 #ifdef _WIN32
   if (_commit(_fileno(out))) failed = 1;
@@ -3819,13 +3879,13 @@ int edr_config_atomic_copy(const char *source, const char *path) {
   int failed;
   FILE *in, *out;
   if (!source || !path || !(in = fopen(source, "rb"))) return -1;
-  out = config_atomic_open(path, tmp, sizeof(tmp));
+  out = edr_config_atomic_open(path, tmp, sizeof(tmp));
   if (!out) { fclose(in); return -1; }
   while ((n = fread(buf, 1, sizeof(buf), in)) != 0u)
     if (fwrite(buf, 1, n, out) != n) break;
   failed = ferror(in) || ferror(out);
   if (fclose(in)) failed = 1;
-  return config_atomic_finish(out, tmp, path, failed);
+  return edr_config_atomic_finish(out, tmp, path, failed);
 }
 
 int edr_config_save_effective_policy(const char *source, const char *path, const EdrConfig *cfg) {
@@ -3838,7 +3898,7 @@ int edr_config_save_effective_policy(const char *source, const char *path, const
   if (!source || !path || !cfg) return -1;
   root = edr_config_parse_file_compat(source, error, sizeof(error));
   if (!root) return -1;
-  out = config_atomic_open(path, tmp, sizeof(tmp));
+  out = edr_config_atomic_open(path, tmp, sizeof(tmp));
   if (!out) { toml_free(root); return -1; }
   fputs("# Local configuration with the last applied remote policy.\n", out);
   /* Write root scalars before any section headers. */
@@ -3874,7 +3934,7 @@ int edr_config_save_effective_policy(const char *source, const char *path, const
     if (!root) failed = 1;
     else toml_free(root);
   }
-  return config_atomic_finish(out, tmp, path, failed);
+  return edr_config_atomic_finish(out, tmp, path, failed);
 }
 
 int edr_config_signature_required(const EdrConfig *cfg) {

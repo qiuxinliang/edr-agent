@@ -6,7 +6,45 @@
 #include <string.h>
 
 #ifdef _WIN32
+#include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
+#include "../src/config/config_atomic.h"
+
 void edr_win_listen_apply_config(const EdrConfig *cfg) { (void)cfg; }
+
+static void assert_config_acl(const char *path) {
+  PSECURITY_DESCRIPTOR sd = NULL;
+  PACL acl = NULL;
+  SECURITY_DESCRIPTOR_CONTROL control;
+  DWORD revision;
+  PSID owner_rights = NULL;
+  BOOL elevated = FALSE;
+  int system = 0, admins = 0, owner = 0;
+  assert(GetNamedSecurityInfoA((LPSTR)path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                               NULL, NULL, &acl, NULL, &sd) == ERROR_SUCCESS);
+  assert(GetSecurityDescriptorControl(sd, &control, &revision) && (control & SE_DACL_PROTECTED));
+  assert(acl && IsValidAcl(acl));
+  assert(ConvertStringSidToSidA("S-1-3-4", &owner_rights));
+  for (DWORD i = 0; i < acl->AceCount; ++i) {
+    ACCESS_ALLOWED_ACE *ace = NULL;
+    assert(GetAce(acl, i, (void **)&ace));
+    assert(ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE && !ace->Header.AceFlags);
+    assert(ace->Mask == FILE_ALL_ACCESS);
+    PSID sid = &ace->SidStart;
+    if (IsWellKnownSid(sid, WinLocalSystemSid)) ++system;
+    else if (IsWellKnownSid(sid, WinBuiltinAdministratorsSid)) {
+      assert(CheckTokenMembership(NULL, sid, &elevated));
+      ++admins;
+    } else {
+      assert(EqualSid(sid, owner_rights));
+      ++owner;
+    }
+  }
+  assert(system == 1 && admins == 1 && owner == !elevated);
+  LocalFree(owner_rights);
+  LocalFree(sd);
+}
 #endif
 
 static void test_detection_policy_fp_feedback_maps_to_env(void) {
@@ -431,6 +469,10 @@ static void test_effective_policy_survives_restart_and_recovery(void) {
   live.applied_remote_policy.sequence = 42;
   assert(edr_config_save_effective_policy(primary, primary, &live) == 0);
   assert(edr_config_atomic_copy(primary, lkg) == 0);
+#ifdef _WIN32
+  assert_config_acl(primary);
+  assert_config_acl(lkg);
+#endif
   assert(edr_config_load(primary, &loaded) == EDR_OK);
   assert(loaded.upload.batch_max_events == 456);
   assert(loaded.event_filter.low_value_file_process);
@@ -470,6 +512,24 @@ static void test_effective_policy_survives_restart_and_recovery(void) {
   /* Repeated saves and unknown nested values must remain parseable. */
   assert(edr_config_save_effective_policy(primary, primary, &loaded) == 0);
   edr_config_fingerprint(primary, before, sizeof(before));
+#ifdef _WIN32
+  assert(edr_config_atomic_copy(primary, lkg) == 0);
+  assert_config_acl(primary);
+  assert_config_acl(lkg);
+  /* A failed replacement must not expose credentials or change the prior file. */
+  char tmp[256];
+  FILE *pending = edr_config_atomic_open(primary, tmp, sizeof(tmp));
+  assert(pending);
+  assert_config_acl(tmp);
+  assert(fputs("incomplete", pending) >= 0);
+  assert(edr_config_atomic_finish(pending, tmp, primary, 1) != 0);
+  assert(GetFileAttributesA(tmp) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND);
+  HANDLE held = CreateFileA(primary, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+  assert(held != INVALID_HANDLE_VALUE);
+  assert(edr_config_save_effective_policy(primary, primary, &loaded) != 0);
+  CloseHandle(held);
+  assert_config_acl(primary);
+#endif
   assert(edr_config_save_effective_policy("missing-policy-source", primary, &loaded) != 0);
   edr_config_fingerprint(primary, after, sizeof(after));
   assert(!strcmp(before, after));
@@ -486,6 +546,9 @@ static void test_effective_policy_survives_restart_and_recovery(void) {
   loaded.command.signing_public_key_pem[3] = '\n';
   loaded.command.signing_public_key_pem[4] = '"';
   assert(edr_config_save_effective_policy(lkg, primary, &loaded) == 0);
+#ifdef _WIN32
+  assert_config_acl(primary);
+#endif
   assert(edr_config_load(primary, &live) == EDR_OK);
   assert(!strcmp(live.command.signing_public_key_pem, loaded.command.signing_public_key_pem));
   edr_config_free_heap(&live);
