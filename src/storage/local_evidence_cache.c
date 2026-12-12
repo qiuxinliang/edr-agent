@@ -5690,8 +5690,9 @@ static char *context_candidate_id_json(const char *candidate_id) {
   return json;
 }
 
-static int artifact_id_for(const EdrBehaviorRecord *r, const char *candidate_id,
-                           const char *artifact_type, char *out, size_t out_cap) {
+static int artifact_id_with_source(const EdrBehaviorRecord *r, const char *candidate_id,
+                                   const char *artifact_type, const char *event_source,
+                                   char *out, size_t out_cap) {
   char source_identity[65];
   const char *type_name = artifact_type && artifact_type[0] ? artifact_type : "artifact";
   int written;
@@ -5702,16 +5703,22 @@ static int artifact_id_for(const EdrBehaviorRecord *r, const char *candidate_id,
    * another source event.  Give its UPSERT a candidate-stable artifact id so
    * enrichment replaces the manifest instead of accumulating sibling bundles. */
   if (strcmp(type_name, "p0_context_bundle") == 0) {
-    copy_s(source_identity, sizeof(source_identity), "candidate");
-  } else {
+    event_source = "candidate";
+  } else if (!event_source) {
     artifact_source_identity_for(r, source_identity, sizeof(source_identity));
+    event_source = source_identity;
   }
-  written = snprintf(out, out_cap, "%s:%s:%s", candidate_id, type_name, source_identity);
-  if (!source_identity[0] || written < 0 || (size_t)written >= out_cap) {
+  written = snprintf(out, out_cap, "%s:%s:%s", candidate_id, type_name, event_source);
+  if (!event_source[0] || written < 0 || (size_t)written >= out_cap) {
     set_error("artifact source identity unavailable");
     return -1;
   }
   return 0;
+}
+
+static int artifact_id_for(const EdrBehaviorRecord *r, const char *candidate_id,
+                           const char *artifact_type, char *out, size_t out_cap) {
+  return artifact_id_with_source(r, candidate_id, artifact_type, NULL, out, out_cap);
 }
 
 static int insert_artifact_sqlite(const EdrBehaviorRecord *r, const char *candidate_id,
@@ -5765,6 +5772,7 @@ typedef struct {
 
 typedef struct {
   char fact_id[65];
+  char source_identity[65];
   char *manifest_template;
   PreparedContextRef *refs;
   uint32_t ref_count;
@@ -5797,12 +5805,17 @@ static int sqlite_prepare_context_fact(const EdrBehaviorRecord *r,
   if (!s_db || !r || !prepared) return -1;
   /* Reuse this invocation's captured source/parent snapshot after admission
    * maintenance. Keep its bytes/hash; re-read all mutable database state. */
-  if (!prepared->manifest_template &&
-      (build_post_context_manifest_template_json(r,
-                                                &prepared->manifest_template) != 0 ||
-       context_fact_id_for(r, prepared->manifest_template,
-                          prepared->fact_id) != 0)) {
-    return -1;
+  if (!prepared->manifest_template) {
+    if (build_post_context_manifest_template_json(r, &prepared->manifest_template) != 0) {
+      return -1;
+    }
+    /* One source digest belongs to this captured record, independent of
+     * candidate fanout. Keep it with the frozen template across maintenance. */
+    artifact_source_identity_for(r, prepared->source_identity, sizeof(prepared->source_identity));
+    if (context_fact_id_for_identity(r->endpoint_id, r->tenant_id, prepared->source_identity,
+                                     prepared->manifest_template, prepared->fact_id) != 0) {
+      return -1;
+    }
   }
   prepared->fact_insert = 0u;
   s_persistence_failure = EDR_EVIDENCE_FAILURE_STORAGE;
@@ -5858,8 +5871,8 @@ static int sqlite_prepare_context_artifacts(const EdrBehaviorRecord *r,
     PreparedContextRef *ref = &prepared->refs[prepared->ref_count];
     int step;
     if (!candidate_ids[i][0] ||
-        artifact_id_for(r, candidate_ids[i], "post_context", ref->artifact_id,
-                        sizeof(ref->artifact_id)) != 0) goto fail;
+        artifact_id_with_source(r, candidate_ids[i], "post_context", prepared->source_identity,
+                                ref->artifact_id, sizeof(ref->artifact_id)) != 0) goto fail;
     if (edr_context_store_bind_lookup(&s_context_store, st, ref->artifact_id) != 0) goto fail;
     step = sqlite3_step(st);
     if (step == SQLITE_ROW) {
@@ -11136,9 +11149,11 @@ static int post_budget_target_matches_record(const PostBudgetGapTarget *target,
 
 static int context_window_candidate_capped_locked(
     const EdrBehaviorRecord *r, const char *candidate_id,
+    const EvidenceProcessGeneration *source_generation,
     uint32_t *out_pid, EvidenceProcessGeneration *out_gen) {
-  EvidenceProcessGeneration sub_gen = {0};
-  int have_sub = r && record_process_generation(r, &sub_gen);
+  EvidenceProcessGeneration fallback = {0};
+  const EvidenceProcessGeneration *sub_gen = source_generation;
+  if (!sub_gen && r && record_process_generation(r, &fallback)) sub_gen = &fallback;
   uint32_t cap = EDR_EVIDENCE_WINDOW_POST_CAP_ROUTINE;
   uint32_t max_written = 0u;
   int found = 0;
@@ -11151,8 +11166,8 @@ static int context_window_candidate_capped_locked(
     found = 1;
     if (w->is_high_signal) cap = EDR_EVIDENCE_WINDOW_POST_CAP_HIGH_SIGNAL;
     if (w->post_refs_written > max_written) max_written = w->post_refs_written;
-    int matches_sub = have_sub && r && w->pid == r->pid &&
-                      generation_equal(&w->generation, &sub_gen);
+    int matches_sub = sub_gen && r && w->pid == r->pid &&
+                      generation_equal(&w->generation, sub_gen);
     if (!chosen_pid || (!chosen_is_sub && matches_sub)) {
       chosen_pid = w->pid;
       chosen_gen = w->generation;
@@ -11187,10 +11202,20 @@ static void record_post_context_for_windows_locked(
   if (evidence_post_context_is_budget_exempt(r)) {
     kept_count = candidate_count;
   } else {
+    EvidenceProcessGeneration captured_generation = {0};
+    const EvidenceProcessGeneration *source_generation = NULL;
+    /* Reuse the source's immutable tuple for gap attribution across owners.
+     * Records without a proven source tuple keep the existing per-owner
+     * historical fallback and its checks. */
+    if (r->process_start_key && r->process_creation_filetime_100ns &&
+        record_process_generation(r, &captured_generation)) {
+      source_generation = &captured_generation;
+    }
     for (uint32_t i = 0u; i < candidate_count; ++i) {
       uint32_t gap_pid = 0u;
       EvidenceProcessGeneration gap_gen = {0};
       if (context_window_candidate_capped_locked(r, candidate_ids[i],
+                                                 source_generation,
                                                  &gap_pid, &gap_gen)) {
         post_budget_gap_target_add(gap_targets, &gap_target_count, 2u,
                                    gap_pid, &gap_gen);

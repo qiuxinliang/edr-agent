@@ -1523,7 +1523,20 @@ static void test_post_context_exact_replay_charges_only_durable_changes(void) {
   assert(sqlite_post_artifact_count(db, candidate_a_id, "post-context-over-budget") == 0u);
   assert(sqlite_post_artifact_count(db, candidate_b_id, "post-context-over-budget") == 0u);
 
+  /* Exercise the fallback source identity while both owner windows are
+   * known live. One replay must leave each owner edge exactly once, and
+   * both edges must remain readable after the writer closes. */
+  test_setenv("EDR_EVIDENCE_CACHE_WRITE_BUDGET_PER_MIN", "0");
+  context.event_id[0] = '\0';
+  context.event_time_ns++;
+  snprintf(context.file_path, sizeof(context.file_path), "C:\\Data\\fallback-identity.txt");
+  edr_local_evidence_cache_record_behavior(&context);
+  edr_local_evidence_cache_record_behavior(&context);
+  assert(sqlite_post_artifact_count(db, candidate_a_id, "") == 1u);
+  assert(sqlite_post_artifact_count(db, candidate_b_id, "") == 1u);
   edr_local_evidence_cache_close();
+  assert(sqlite_post_artifact_count(db, candidate_a_id, "") == 1u);
+  assert(sqlite_post_artifact_count(db, candidate_b_id, "") == 1u);
   test_unsetenv("EDR_EVIDENCE_CACHE_WRITE_BUDGET_PER_MIN");
   test_unsetenv("EDR_EVIDENCE_CONTEXT_WINDOW_S");
   (void)remove(db);
