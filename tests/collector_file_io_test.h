@@ -13,6 +13,7 @@
 #include "edr/behavior_record.h"
 
 void edr_collector_file_io_test_reset(EdrEventBus *bus);
+void edr_collector_file_io_test_monitor(const struct EdrConfig *cfg);
 uint64_t edr_collector_file_io_test_new_epoch(void);
 void edr_collector_file_io_test_feed(EVENT_RECORD *record, uint64_t event_ns);
 /* Load the real collector cache through its production exact-generation owner. */

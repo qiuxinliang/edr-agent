@@ -4090,6 +4090,40 @@ failed:
   fprintf(stderr,"[queue] startup physical estimate unavailable; schema unchanged\n");return 0;
 }
 
+/* A terminal scope mismatch survives restart and protects local evidence.
+ * Report only the fixed condition and local metadata, never identities, keys,
+ * snapshot bytes or free-form last_error. Diagnostics cannot authorize replay. */
+enum { P0_SCOPE_REPORT_LIMIT = 8 };
+static unsigned s_p0_scope_reports;
+
+static void report_deferred_scope_holds_locked(void) {
+  sqlite3_stmt *st = NULL;
+  unsigned shown = 0;
+  int rc = sqlite3_prepare_v2(s_db,
+      "SELECT rowid,family_mask,retry_count,updated_at FROM p0_deferred_match "
+      "INDEXED BY idx_queue_deferred_retention_hold "
+      "WHERE state!='completed' AND state='failed' "
+      "AND last_error='runtime_identity_changed' COLLATE BINARY ORDER BY rowid LIMIT ?;",
+      -1, &st, NULL);
+  s_p0_scope_reports = 0;
+  if (rc == SQLITE_OK) rc = sqlite3_bind_int(st, 1, P0_SCOPE_REPORT_LIMIT + 1);
+  if (rc == SQLITE_OK) {
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+      if (shown++ == P0_SCOPE_REPORT_LIMIT) {
+        fprintf(stderr, "[queue] deferred_retained truncated reason=runtime_identity_changed\n");
+        continue;
+      }
+      fprintf(stderr, "[queue] deferred_retained row_id=%lld family=%lld retries=%lld "
+              "failed_unix_s=%lld reason=runtime_identity_changed action=verify_original_scope\n",
+              (long long)sqlite3_column_int64(st, 0), (long long)sqlite3_column_int64(st, 1),
+              (long long)sqlite3_column_int64(st, 2), (long long)sqlite3_column_int64(st, 3));
+    }
+  }
+  sqlite3_finalize(st);
+  if (rc != SQLITE_DONE)
+    fprintf(stderr, "[queue] deferred scope diagnostics unavailable sqlite_rc=%d\n", rc);
+}
+
 EdrError edr_storage_queue_open(const char *path) {
   queue_state_lock();
   storage_queue_close_unlocked();
@@ -4410,6 +4444,7 @@ EdrError edr_storage_queue_open(const char *path) {
       }
     }
   }
+  report_deferred_scope_holds_locked();
   queue_state_unlock();
   return EDR_OK;
 }
@@ -4712,6 +4747,13 @@ static int p0_deferred_mark_failed_by_id_locked(sqlite3_int64 row_id,
   if (rc != SQLITE_DONE || changed != 1 || p0_deferred_end_durable_locked(1) != 0) {
     (void)p0_deferred_end_durable_locked(0);
     return -1;
+  }
+  if (!strcmp(reason, "runtime_identity_changed")) {
+    if (s_p0_scope_reports++ < P0_SCOPE_REPORT_LIMIT)
+      fprintf(stderr, "[queue] deferred_failed row_id=%lld reason=runtime_identity_changed "
+              "action=verify_original_scope\n", (long long)row_id);
+    else if (s_p0_scope_reports == P0_SCOPE_REPORT_LIMIT + 1)
+      fprintf(stderr, "[queue] deferred_failed truncated reason=runtime_identity_changed\n");
   }
   return 0;
 }
