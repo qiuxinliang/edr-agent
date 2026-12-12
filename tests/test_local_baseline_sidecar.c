@@ -1,4 +1,6 @@
 #include "edr/local_baseline_sidecar.h"
+#include "edr/config.h"
+#include "../src/preprocess/local_baseline_alert.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -18,6 +20,151 @@ static uint64_t test_sidecar_fnv1a_64(const void *data, size_t len) {
   }
   return h;
 }
+
+#ifdef EDR_HAVE_SQLITE
+static void ref_hex(const uint8_t ref[32], char hex[65]) {
+  for (int i = 0; i < 32; ++i) snprintf(hex + 2 * i, 3u, "%02x", (unsigned)ref[i]);
+}
+
+static void test_alert_snapshots(const char *evidence_path) {
+  EdrBehaviorRecord br = {0};
+  strcpy(br.tenant_id, "tenant-a");
+  strcpy(br.endpoint_id, "endpoint-42");
+  strcpy(br.event_id, "source-event-99");
+  br.pid = 4120u;
+  br.process_start_key = 9223372036854775825ULL;
+  br.process_creation_filetime_100ns = 133812345678901234ULL;
+  br.event_time_ns = 1765000000123456789LL;
+  uint8_t ref[32], other[32];
+  char hex[65], mismatch[65], snap[4096];
+  assert(baseline_alert_ref_digest(&br, ref));
+  ref_hex(ref, hex);
+  assert(!strcmp(hex, "402e762a0305870c312b3a6c3dc08a462455d009aca4dcd856fda50dae3e0264"));
+  br.process_start_key++;
+  assert(baseline_alert_ref_digest(&br, other) && memcmp(other, ref, sizeof(ref)));
+  ref_hex(other, mismatch);
+  br.process_start_key--;
+  br.process_creation_filetime_100ns++;
+  assert(baseline_alert_ref_digest(&br, other) && memcmp(other, ref, sizeof(ref)));
+  br.process_creation_filetime_100ns--;
+  br.pid = 0;
+  assert(!baseline_alert_ref_digest(&br, other));
+  br.pid = 4120u;
+  br.event_time_ns = 0;
+  assert(!baseline_alert_ref_digest(&br, other));
+  br.event_time_ns = 1765000000123456789LL;
+  strcpy(br.event_id, "invalid\nid");
+  assert(!baseline_alert_ref_digest(&br, other));
+  strcpy(br.event_id, "invalid\xff");
+  assert(!baseline_alert_ref_digest(&br, other));
+
+  EdrBaselineObservation obs = {0};
+  EdrBaselineVerdict v;
+  obs.event_ns = br.event_time_ns;
+  obs.static_heur_score = 0.28f;
+  assert(edr_local_baseline_runtime_evaluate_detail_with_ref(
+      &obs, 1u, NULL, NULL, NULL, NULL, ref, &v) == 0);
+  assert(edr_local_baseline_runtime_alert_snapshot_json(hex, snap, sizeof(snap)) == 0);
+  assert(strstr(snap, "\"status\":\"not_available\"}"));
+  sqlite3 *db = NULL;
+  sqlite3_stmt *q = NULL;
+  assert(sqlite3_open("/tmp/local_baseline.db", &db) == SQLITE_OK);
+  assert(sqlite3_prepare_v2(db, "SELECT 1 FROM sqlite_master WHERE name='baseline_alert_v1'",
+                            -1, &q, NULL) == SQLITE_OK && sqlite3_step(q) == SQLITE_DONE);
+  sqlite3_finalize(q);
+  sqlite3_close(db);
+  obs.hard_ioa_score = 0.90f;
+  assert(edr_local_baseline_runtime_evaluate_detail_with_ref(
+      &obs, 1u, "parent", "child", "private command", "issuer", ref, &v) == 0);
+  assert(edr_local_baseline_runtime_alert_snapshot_json(hex, snap, sizeof(snap)) == 0);
+  char first[512];
+  snprintf(first, sizeof(first),
+           "\"alert_evaluation\":{\"ref\":\"%s\",\"status\":\"found\",\"event_ns\":\"1765000000123456789\","
+           "\"state\":\"%s\",\"total_score\":%.4f,\"hst_score\":%.4f,\"markov_score\":%.4f,"
+           "\"cms_score\":%.4f,\"hard_ioa_score\":0.9000,\"static_heur_score\":0.2800,"
+           "\"hard_prior_shortcircuit\":%s,\"drift_triggered\":%s}",
+           hex, edr_local_baseline_state_name(v.state), (double)v.total_score, (double)v.hst_score,
+           (double)v.markov_score, (double)v.cms_score,
+           v.hard_prior_shortcircuit ? "true" : "false", v.drift_triggered ? "true" : "false");
+  assert(strstr(snap, first) && !strstr(snap, "private command"));
+  assert(strstr(snap, "\"schema\":\"edr.local_baseline.alert.v1\",\"status\":\"ok\""));
+  assert(!strstr(snap, "cohort") && !strstr(snap, "top_anomalies") && !strstr(snap, "last_"));
+  assert(strlen(snap) < 512u && !strcmp(snap + strlen(snap) - 2u, "}}"));
+  assert(edr_local_baseline_runtime_alert_snapshot_json(hex, snap, 64u) < 0 && !snap[0]);
+  assert(edr_local_baseline_runtime_snapshot_json(snap, sizeof(snap)) == 0);
+  assert(!strstr(snap, "alert_evaluation"));
+  assert(edr_local_baseline_runtime_alert_snapshot_json(mismatch, snap, sizeof(snap)) == 0);
+  assert(strstr(snap, "\"status\":\"not_available\"}") && !strstr(snap, first));
+  mismatch[0] = 'A';
+  assert(edr_local_baseline_runtime_alert_snapshot_json(mismatch, snap, sizeof(snap)) == -1 && !snap[0]);
+
+  /* A rescore must not become the original observation, even after reopen. */
+  obs.static_heur_score = 0.99f;
+  assert(edr_local_baseline_runtime_evaluate_detail_with_ref(
+      &obs, 1u, NULL, NULL, NULL, NULL, ref, &v) == 0);
+  assert(edr_local_baseline_runtime_alert_snapshot_json(hex, snap, sizeof(snap)) == 0 && strstr(snap, first));
+  static EdrConfig cfg;
+  cfg.local_baseline.enabled = 0;
+  edr_local_baseline_runtime_apply_config(&cfg);
+  assert(edr_local_baseline_runtime_evaluate_detail_with_ref(
+      &obs, 1u, NULL, NULL, NULL, NULL, other, &v) == 1);
+  assert(edr_local_baseline_runtime_alert_snapshot_json(hex, snap, sizeof(snap)) == 0);
+  assert(strstr(snap, "\"status\":\"unavailable\"}") && !strstr(snap, "total_score"));
+  edr_local_baseline_runtime_shutdown();
+  assert(edr_local_baseline_runtime_alert_snapshot_json(hex, snap, sizeof(snap)) == 0);
+  assert(strstr(snap, "\"status\":\"unavailable\"}") && !strstr(snap, "total_score"));
+  assert(edr_local_baseline_runtime_init(evidence_path, "win11-arm64-test") == 0);
+  assert(edr_local_baseline_runtime_alert_snapshot_json(hex, snap, sizeof(snap)) == 0 && strstr(snap, first));
+
+  /* Check binding, corruption and the hard cap through a second connection. */
+  assert(sqlite3_open("/tmp/local_baseline.db", &db) == SQLITE_OK);
+  assert(sqlite3_exec(db, "UPDATE baseline_alert_v1 SET event_ns=event_ns+1", NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_changes(db) == 1);
+  assert(edr_local_baseline_runtime_alert_snapshot_json(hex, snap, sizeof(snap)) == 0);
+  assert(strstr(snap, "\"status\":\"unavailable\"}") && !strstr(snap, first));
+  assert(sqlite3_exec(db, "UPDATE baseline_alert_v1 SET event_ns=event_ns-1", NULL, NULL, NULL) == SQLITE_OK);
+  /* A distinct timestamp makes both replays ambiguous for this reference. */
+  obs.event_ns++;
+  assert(edr_local_baseline_runtime_evaluate_detail_with_ref(
+      &obs, 1u, NULL, NULL, NULL, NULL, ref, &v) == 0);
+  obs.event_ns--;
+  assert(edr_local_baseline_runtime_evaluate_detail_with_ref(
+      &obs, 1u, NULL, NULL, NULL, NULL, ref, &v) == 0);
+  assert(edr_local_baseline_runtime_alert_snapshot_json(hex, snap, sizeof(snap)) == 0);
+  assert(strstr(snap, "\"status\":\"unavailable\"}") && !strstr(snap, "total_score"));
+  for (int i = 0; i < EDR_BASELINE_ALERT_EVALUATIONS_CAP; ++i) {
+    snprintf(br.event_id, sizeof(br.event_id), "distinct-%d", i);
+    assert(baseline_alert_ref_digest(&br, other));
+    obs.event_ns++;
+    assert(edr_local_baseline_runtime_evaluate_detail_with_ref(
+        &obs, 1u, NULL, NULL, NULL, NULL, other, &v) == 0);
+  }
+  obs.event_ns = br.event_time_ns;
+  assert(edr_local_baseline_runtime_evaluate_detail_with_ref(
+      &obs, 1u, NULL, NULL, NULL, NULL, ref, &v) == 0);
+  assert(edr_local_baseline_runtime_alert_snapshot_json(hex, snap, sizeof(snap)) == 0);
+  assert(strstr(snap, "\"status\":\"not_available\"}"));
+  ref_hex(other, mismatch);
+  assert(edr_local_baseline_runtime_alert_snapshot_json(mismatch, snap, sizeof(snap)) == 0);
+  assert(strstr(snap, "\"status\":\"found\""));
+  assert(sqlite3_prepare_v2(db, "SELECT count(*),max(length(evaluation)) FROM baseline_alert_v1",
+                            -1, &q, NULL) == SQLITE_OK);
+  assert(sqlite3_step(q) == SQLITE_ROW);
+  assert(sqlite3_column_int(q, 0) == EDR_BASELINE_ALERT_EVALUATIONS_CAP);
+  assert(sqlite3_column_int(q, 1) <= 116);
+  sqlite3_finalize(q);
+  assert(sqlite3_exec(db, "UPDATE baseline_alert_v1 SET evaluation=zeroblob(length(evaluation)) "
+                         "WHERE event_ns=(SELECT max(event_ns) FROM baseline_alert_v1)", NULL, NULL, NULL) == SQLITE_OK);
+  assert(edr_local_baseline_runtime_alert_snapshot_json(mismatch, snap, sizeof(snap)) == 0);
+  assert(strstr(snap, "\"status\":\"unavailable\"}"));
+  assert(sqlite3_exec(db, "DROP TABLE baseline_alert_v1", NULL, NULL, NULL) == SQLITE_OK);
+  assert(edr_local_baseline_runtime_evaluate_detail_with_ref(
+      &obs, 1u, NULL, NULL, NULL, NULL, ref, &v) == 0 && v.hard_prior_shortcircuit);
+  assert(edr_local_baseline_runtime_alert_snapshot_json(hex, snap, sizeof(snap)) == 0);
+  assert(strstr(snap, "\"status\":\"unavailable\"}"));
+  sqlite3_close(db);
+}
+#endif
 
 int main(void) {
   const char *db_path = "/tmp/test_local_baseline_sidecar.db";
@@ -203,6 +350,9 @@ int main(void) {
   assert(!strstr(snap_anom, "\"actor_signer\":"));
   assert(!strstr(snap_anom, "\"detail\":"));
 
+#ifdef EDR_HAVE_SQLITE
+  test_alert_snapshots(fake_ev);
+#endif
   edr_local_baseline_runtime_shutdown();
 
 #ifdef EDR_HAVE_SQLITE

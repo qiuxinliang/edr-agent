@@ -2945,6 +2945,7 @@ add_test(NAME local_baseline_sidecar_contract COMMAND test_local_baseline)
 if(SQLite3_FOUND)
   add_executable(test_local_baseline_sidecar
     ${CMAKE_CURRENT_SOURCE_DIR}/test_local_baseline_sidecar.c
+    ${CMAKE_SOURCE_DIR}/src/command/sha256.c
     ${CMAKE_SOURCE_DIR}/src/storage/local_baseline.c
     ${CMAKE_SOURCE_DIR}/src/storage/local_baseline_sidecar.c)
   target_include_directories(test_local_baseline_sidecar PRIVATE ${CMAKE_SOURCE_DIR}/include)

@@ -28,6 +28,9 @@ struct EdrLocalBaselineSidecar {
   sqlite3 *db;
   uint8_t enc_key[32];
   uint8_t enc_enabled;
+  uint8_t alert_requires_crypto;
+  sqlite3_stmt *alert_insert;
+  uint64_t alert_write_errors;
 #else
   int unused;
 #endif
@@ -37,24 +40,22 @@ static int64_t baseline_now_ns(void) {
   return (int64_t)time(NULL) * 1000000000LL;
 }
 
-static const char kSidecarEncMagic[8] = {'E', 'D', 'R', 'B', 'E', 'N', 'C', '1'};
-
 #ifdef EDR_HAVE_SQLITE
-#ifdef EDR_BASELINE_HAVE_AES_GCM
+static const char kSidecarEncMagic[8] = {'E', 'D', 'R', 'B', 'E', 'N', 'C', '1'};
 static int sidecar_hex_val(char c) {
   if (c >= '0' && c <= '9') return c - '0';
   if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
   if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
   return -1;
 }
-#endif
 
 static void sidecar_init_crypto(EdrLocalBaselineSidecar *sc, const char *db_path) {
   sc->enc_enabled = 0u;
   memset(sc->enc_key, 0, sizeof(sc->enc_key));
-#ifdef EDR_BASELINE_HAVE_AES_GCM
   const char *hex = getenv("EDR_BASELINE_KEY_HEX");
   const char *enc_flag = getenv("EDR_BASELINE_SIDECAR_ENCRYPT");
+  sc->alert_requires_crypto = (hex && hex[0]) || (enc_flag && !strcmp(enc_flag, "1"));
+#ifdef EDR_BASELINE_HAVE_AES_GCM
   if (hex && strlen(hex) == 64u) {
     int ok = 1;
     for (size_t i = 0u; i < 32u; i++) {
@@ -209,10 +210,13 @@ static int sidecar_pragma_int(sqlite3 *db, const char *sql, int *out) {
   return rc;
 }
 
+#define BASELINE_STRING_(x) #x
+#define BASELINE_STRING(x) BASELINE_STRING_(x)
+#define SIDECAR_BUSY_MS 1000
 static const char *kSidecarSchemaSQL =
     "PRAGMA journal_mode=WAL;"
     "PRAGMA synchronous=NORMAL;"
-    "PRAGMA busy_timeout=1000;"
+    "PRAGMA busy_timeout=" BASELINE_STRING(SIDECAR_BUSY_MS) ";"
     "PRAGMA auto_vacuum=INCREMENTAL;"
     "CREATE TABLE IF NOT EXISTS baseline_checkpoint ("
     "  id INTEGER PRIMARY KEY CHECK (id = 1),"
@@ -237,6 +241,125 @@ static const char *kSidecarSchemaSQL =
     "  prior_blob BLOB NOT NULL,"
     "  loaded_ns INTEGER NOT NULL"
     ");";
+
+/* Keep this optional store independent of the existing checkpoint schema.
+ * SQLite runs the trim in the same statement as a new insert. Old replays
+ * cannot evict newer observations and an ignored duplicate never trims. */
+static const char kAlertSchemaSQL[] =
+    "BEGIN IMMEDIATE;"
+    "CREATE TABLE IF NOT EXISTS baseline_alert_v1("
+    "ref BLOB PRIMARY KEY CHECK(length(ref)=32),"
+    "event_ns INTEGER NOT NULL, evaluation BLOB NOT NULL) WITHOUT ROWID;"
+    "CREATE INDEX IF NOT EXISTS baseline_alert_time ON baseline_alert_v1(event_ns);"
+    "CREATE TRIGGER IF NOT EXISTS baseline_alert_trim AFTER INSERT ON baseline_alert_v1 "
+    "WHEN (SELECT COUNT(*) FROM baseline_alert_v1) > " BASELINE_STRING(EDR_BASELINE_ALERT_EVALUATIONS_CAP)
+    " BEGIN DELETE FROM baseline_alert_v1 WHERE ref=("
+    " SELECT ref FROM baseline_alert_v1 ORDER BY event_ns,ref LIMIT 1); END;"
+    "COMMIT;";
+
+/* Match the checkpoint's optional authenticated encryption and checksum.
+ * Include the original digest and timestamp in the sealed data so moving
+ * a blob between keys or changing its retention time fails verification. */
+typedef struct {
+  uint32_t version;
+  uint8_t state, hard_prior_shortcircuit, drift_triggered, reserved;
+  int64_t event_ns;
+  uint8_t ref[32];
+  float total, hst, markov, cms, hard_ioa, static_heur;
+  uint64_t checksum;
+} AlertEvaluation;
+
+static int alert_evaluation_valid(const AlertEvaluation *ev) {
+  return ev->version == 1u && ev->event_ns > 0 &&
+         ev->state <= EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT &&
+         ev->hard_prior_shortcircuit <= 1u && ev->drift_triggered <= 1u &&
+         ev->total >= 0 && ev->total <= 1 && ev->hst >= 0 && ev->hst <= 1 &&
+         ev->markov >= 0 && ev->markov <= 1 && ev->cms >= 0 && ev->cms <= 1 &&
+         ev->hard_ioa >= 0.5f && ev->hard_ioa <= 1 && ev->static_heur >= 0 && ev->static_heur <= 1;
+}
+
+static int save_alert_evaluation(EdrLocalBaselineSidecar *sc, const uint8_t ref[32],
+                                 const EdrBaselineObservation *obs, const EdrBaselineVerdict *v) {
+  if (sc->alert_requires_crypto && !sc->enc_enabled) return -3;
+  AlertEvaluation ev = {0};
+  ev.version = 1u;
+  ev.event_ns = obs->event_ns;
+  memcpy(ev.ref, ref, sizeof(ev.ref));
+  ev.state = (uint8_t)v->state;
+  ev.hard_prior_shortcircuit = v->hard_prior_shortcircuit;
+  ev.drift_triggered = v->drift_triggered;
+  ev.total = v->total_score;
+  ev.hst = v->hst_score;
+  ev.markov = v->markov_score;
+  ev.cms = v->cms_score;
+  ev.hard_ioa = obs->hard_ioa_score;
+  ev.static_heur = obs->static_heur_score;
+  if (!alert_evaluation_valid(&ev)) return -2;
+  ev.checksum = sidecar_fnv1a_64(&ev, offsetof(AlertEvaluation, checksum));
+  uint8_t *sealed = NULL;
+  size_t len = 0u;
+  if (sidecar_seal_blob(sc, &ev, sizeof(ev), &sealed, &len) < 0) return -3;
+  /* Create the optional table only on the first bound P0. Reuse the
+   * statement under the runtime lock, clearing all borrowed buffers. */
+  if (!sc->alert_insert) {
+    /* A timestamp conflict is ambiguous. Keep only a tombstone until
+     * expiration, so neither replay can return the other's evaluation. */
+    const char *sql = "INSERT INTO baseline_alert_v1(ref,event_ns,evaluation) VALUES(?,?,?)"
+                      " ON CONFLICT(ref) DO UPDATE SET evaluation=zeroblob(0)"
+                      " WHERE event_ns<>excluded.event_ns AND length(evaluation)>0";
+    if (sqlite3_exec(sc->db, kAlertSchemaSQL, NULL, NULL, NULL) != SQLITE_OK ||
+        sqlite3_prepare_v2(sc->db, sql, -1, &sc->alert_insert, NULL) != SQLITE_OK) {
+      if (!sqlite3_get_autocommit(sc->db)) sqlite3_exec(sc->db, "ROLLBACK", NULL, NULL, NULL);
+      free(sealed);
+      return -1;
+    }
+  }
+  sqlite3_stmt *stmt = sc->alert_insert;
+  int ok = sqlite3_bind_blob(stmt, 1, ref, 32, SQLITE_STATIC) == SQLITE_OK &&
+           sqlite3_bind_int64(stmt, 2, ev.event_ns) == SQLITE_OK &&
+           sqlite3_bind_blob(stmt, 3, sealed ? (const void *)sealed : (const void *)&ev,
+                             sealed ? (int)len : (int)sizeof(ev), SQLITE_STATIC) == SQLITE_OK &&
+           sqlite3_step(stmt) == SQLITE_DONE;
+  sqlite3_reset(stmt);
+  sqlite3_clear_bindings(stmt);
+  free(sealed);
+  return ok ? 0 : -4;
+}
+
+/* 1 found, 0 absent, -1 unavailable. Never expose unverified data. */
+static int load_alert_evaluation(EdrLocalBaselineSidecar *sc, const uint8_t ref[32],
+                                 AlertEvaluation *ev) {
+  if (!sc || (sc->alert_requires_crypto && !sc->enc_enabled)) return -1;
+  sqlite3_stmt *stmt = NULL;
+  if (!sc->alert_insert) {
+    const char *exists = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='baseline_alert_v1'";
+    int rc = sqlite3_prepare_v2(sc->db, exists, -1, &stmt, NULL);
+    if (rc == SQLITE_OK) rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_ROW) return rc == SQLITE_DONE && !sc->alert_write_errors ? 0 : -1;
+  }
+  const char *sql = "SELECT event_ns,evaluation FROM baseline_alert_v1 WHERE ref=?";
+  int rc = sqlite3_prepare_v2(sc->db, sql, -1, &stmt, NULL);
+  if (rc == SQLITE_OK) rc = sqlite3_bind_blob(stmt, 1, ref, 32, SQLITE_STATIC);
+  if (rc == SQLITE_OK) rc = sqlite3_step(stmt);
+  int status = rc == SQLITE_DONE ? 0 : -1;
+  if (rc == SQLITE_ROW && sqlite3_column_bytes(stmt, 1) == (int)sizeof(*ev) + (sc->enc_enabled ? 36 : 0)) {
+    const void *blob = sqlite3_column_blob(stmt, 1);
+    uint8_t *opened = NULL;
+    size_t len = 0u;
+    if (blob && (!sc->enc_enabled ||
+        (sidecar_open_blob(sc, blob, (size_t)sqlite3_column_bytes(stmt, 1), &opened, &len) == 0 &&
+         len == sizeof(*ev)))) {
+      memcpy(ev, opened ? (const void *)opened : blob, sizeof(*ev));
+      if (ev->checksum == sidecar_fnv1a_64(ev, offsetof(AlertEvaluation, checksum)) &&
+          !memcmp(ev->ref, ref, sizeof(ev->ref)) &&
+          ev->event_ns == sqlite3_column_int64(stmt, 0) && alert_evaluation_valid(ev)) status = 1;
+    }
+    free(opened);
+  }
+  sqlite3_finalize(stmt);
+  return status;
+}
 
 EdrLocalBaselineSidecar *edr_baseline_sidecar_open(const char *db_path) {
   if (!db_path || db_path[0] == '\0') {
@@ -282,6 +405,7 @@ void edr_baseline_sidecar_close(EdrLocalBaselineSidecar *sc) {
   }
   memset(sc->enc_key, 0, sizeof(sc->enc_key));
   if (sc->db) {
+    sqlite3_finalize(sc->alert_insert);
     sqlite3_close(sc->db);
   }
   free(sc);
@@ -925,6 +1049,14 @@ int edr_local_baseline_runtime_evaluate_detail(const EdrBaselineObservation *obs
                                                const char *detail_text,
                                                const char *actor_signer,
                                                EdrBaselineVerdict *out) {
+  return edr_local_baseline_runtime_evaluate_detail_with_ref(
+      obs, event_type, parent_proc, child_proc, detail_text, actor_signer, NULL, out);
+}
+
+int edr_local_baseline_runtime_evaluate_detail_with_ref(
+    const EdrBaselineObservation *obs, uint32_t event_type,
+    const char *parent_proc, const char *child_proc, const char *detail_text,
+    const char *actor_signer, const uint8_t alert_ref[32], EdrBaselineVerdict *out) {
   if (!obs || !out) {
     return -1;
   }
@@ -943,6 +1075,25 @@ int edr_local_baseline_runtime_evaluate_detail(const EdrBaselineObservation *obs
   s_rt_stats.evaluated_count++;
   if (obs->hard_ioa_score >= 0.5f) {
     s_rt_stats.alert_evaluated_count++;
+#ifdef EDR_HAVE_SQLITE
+    /* Bind the first successful evaluation while still holding the runtime
+     * lock. Persistence is best effort and never changes an alert verdict. */
+    if (alert_ref && s_rt_sc) {
+      /* Do not stall the preprocessing thread behind an external writer. */
+      sqlite3_busy_timeout(s_rt_sc->db, 0);
+      int rc = save_alert_evaluation(s_rt_sc, alert_ref, obs, out);
+      sqlite3_busy_timeout(s_rt_sc->db, SIDECAR_BUSY_MS);
+      if (rc) {
+        uint64_t n = ++s_rt_sc->alert_write_errors;
+        if ((n & (n - 1u)) == 0u) {
+          fprintf(stderr, "[local_baseline] alert snapshot write failed rc=%d sqlite=%d count=%llu\n",
+                  rc, sqlite3_extended_errcode(s_rt_sc->db), (unsigned long long)n);
+        }
+      }
+    }
+#else
+    (void)alert_ref;
+#endif
   } else {
     s_rt_stats.benign_evaluated_count++;
   }
@@ -1116,6 +1267,49 @@ int edr_local_baseline_runtime_get_stats(EdrLocalBaselineRuntimeStats *out) {
   }
   *out = s_rt_stats;
   RT_UNLOCK();
+  return 0;
+}
+
+#define ALERT_JSON_PREFIX "{\"schema\":\"edr.local_baseline.alert.v1\",\"status\":\"ok\",\"alert_evaluation\":"
+static int format_alert_evaluation(const char *hex, char *out, size_t cap) {
+  int status = -1;
+#ifdef EDR_HAVE_SQLITE
+  if (s_rt_eng && s_rt_enabled) {
+    uint8_t ref[32];
+    for (size_t i = 0; i < sizeof(ref); ++i) {
+      ref[i] = (uint8_t)((sidecar_hex_val(hex[i * 2u]) << 4) | sidecar_hex_val(hex[i * 2u + 1u]));
+    }
+    AlertEvaluation ev;
+    status = load_alert_evaluation(s_rt_sc, ref, &ev);
+    if (status > 0) {
+      return snprintf(out, cap,
+          ALERT_JSON_PREFIX "{\"ref\":\"%s\",\"status\":\"found\",\"event_ns\":\"%lld\","
+          "\"state\":\"%s\",\"total_score\":%.4f,\"hst_score\":%.4f,\"markov_score\":%.4f,"
+          "\"cms_score\":%.4f,\"hard_ioa_score\":%.4f,\"static_heur_score\":%.4f,"
+          "\"hard_prior_shortcircuit\":%s,\"drift_triggered\":%s}}",
+          hex, (long long)ev.event_ns, baseline_state_label((EdrBaselineState)ev.state),
+          (double)ev.total, (double)ev.hst, (double)ev.markov, (double)ev.cms,
+          (double)ev.hard_ioa, (double)ev.static_heur,
+          ev.hard_prior_shortcircuit ? "true" : "false", ev.drift_triggered ? "true" : "false");
+    }
+  }
+#endif
+  return snprintf(out, cap, ALERT_JSON_PREFIX "{\"ref\":\"%s\",\"status\":\"%s\"}}",
+                  hex, status < 0 ? "unavailable" : "not_available");
+}
+
+int edr_local_baseline_runtime_alert_snapshot_json(const char *alert_ref, char *out, size_t cap) {
+  if (!out || !cap) return -1;
+  out[0] = '\0';
+  if (!alert_ref || strlen(alert_ref) != 64u ||
+      strspn(alert_ref, "0123456789abcdef") != 64u) return -1;
+  RT_LOCK();
+  int len = format_alert_evaluation(alert_ref, out, cap);
+  RT_UNLOCK();
+  if (len < 0 || (size_t)len >= cap) {
+    out[0] = '\0';
+    return -3;
+  }
   return 0;
 }
 

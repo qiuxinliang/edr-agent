@@ -22,6 +22,7 @@
 #include "edr/command_cancel.h"
 #include "edr/command_contract.h"
 #include "alert_window_scope.h"
+#include "baseline_alert_scope.h"
 #include "edr/command_executor.h"
 #include "edr/command_registry.h"
 #include "edr/command_state.h"
@@ -1128,6 +1129,56 @@ static void do_pull_local_baseline(const char *cmd_id, const EdrSoarCommandMeta 
   } else {
     s_exec_fail++;
     audit_both(cmd_id, detail);
+    soar_emit(cmd_id, sm, EdrCmdExecFailed, 1, detail);
+  }
+}
+
+static void do_pull_alert_baseline(const char *cmd_id, const uint8_t *payload,
+                                    size_t len, const EdrSoarCommandMeta *sm) {
+  char detail[4096] = {0};
+  cJSON *request = edr_egress_parse_purpose_object(payload, len);
+  const char *ref = baseline_alert_ref(request);
+  int rc;
+  if (!ref) {
+    rc = -1;
+    snprintf(detail, sizeof(detail), "invalid baseline scope");
+  } else {
+    /* An unsigned compatibility request has no durable signed grant. Never
+     * use it to look up an event or write its details into the audit log. */
+    const EdrCommandResultAuthorization *auth = sm ? &sm->result_authorization : NULL;
+    const EdrConfig *cfg = edr_command_get_config();
+    cJSON *contract = auth && memchr(auth->content_contract, 0, sizeof(auth->content_contract))
+        ? edr_egress_parse_purpose_object(auth->content_contract, strlen(auth->content_contract)) : NULL;
+    const char *bound = baseline_alert_ref(cJSON_GetObjectItemCaseSensitive(contract, "request"));
+    const char *schema = window_string(contract, "schema"), *kind = window_string(contract, "kind");
+    struct timespec wall;
+    int64_t now = timespec_get(&wall, TIME_UTC) == TIME_UTC
+                    ? (int64_t)wall.tv_sec * 1000 + wall.tv_nsec / 1000000 : 0;
+    if (!auth || !cfg || !bound || strcmp(ref, bound) || !schema || strcmp(schema, "edr.command.result-purpose.v1") ||
+        !kind || strcmp(kind, "typed") || !cmd_id ||
+        !memchr(auth->command_id, 0, sizeof(auth->command_id)) || strcmp(auth->command_id, cmd_id) ||
+        !memchr(auth->command_type, 0, sizeof(auth->command_type)) || strcmp(auth->command_type, "pull_alert_baseline") ||
+        !memchr(auth->tenant_id, 0, sizeof(auth->tenant_id)) || strcmp(auth->tenant_id, cfg->agent.tenant_id) ||
+        !memchr(auth->endpoint_id, 0, sizeof(auth->endpoint_id)) || strcmp(auth->endpoint_id, cfg->agent.endpoint_id) ||
+        sm->issued_at_unix_ms <= 0 || now < sm->issued_at_unix_ms || now >= auth->expires_unix_ms ||
+        sm->deadline_ms > 60000 || now - sm->issued_at_unix_ms >= sm->deadline_ms ||
+        cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(contract, "issued_unix_ms")) != (double)sm->issued_at_unix_ms) {
+      rc = -1;
+      snprintf(detail, sizeof(detail), "baseline alert scope not authorized");
+    } else {
+      rc = edr_local_baseline_runtime_alert_snapshot_json(ref, detail, sizeof(detail));
+    }
+    cJSON_Delete(contract);
+  }
+  cJSON_Delete(request);
+  s_handled++;
+  if (rc == 0) {
+    s_exec_ok++;
+    audit_both(cmd_id, "alert baseline queried");
+    soar_emit(cmd_id, sm, EdrCmdExecOk, 0, detail);
+  } else {
+    s_exec_fail++;
+    audit_both(cmd_id, "alert baseline unavailable");
     soar_emit(cmd_id, sm, EdrCmdExecFailed, 1, detail);
   }
 }
@@ -5254,7 +5305,7 @@ static int command_signature_policy_for(const char *cmd_id, const char *cmd_type
                                         const EdrSoarCommandMeta *sm, int internal_trusted,
                                         CommandSignaturePolicy *out, char *reason, size_t reason_cap) {
   const EdrCommandDescriptor *listener_def = edr_command_registry_lookup(cmd_type);
-  if (internal_trusted && (!strcmp(cmd_type,ALERT_WINDOW_COMMAND) || !strcmp(cmd_type,"containment_observation_v2") ||
+  if (internal_trusted && (!strcmp(cmd_type,"pull_alert_baseline") || !strcmp(cmd_type,ALERT_WINDOW_COMMAND) || !strcmp(cmd_type,"containment_observation_v2") ||
       (listener_def && listener_def->kind == EDR_COMMAND_KIND_LISTENER_SUMMARY_V1))) {
     snprintf(reason,reason_cap,"read-only evidence command requires an external signed request");
     return 0;
@@ -6682,6 +6733,9 @@ void edr_command_execute_received_envelope(const char *command_id, const char *c
       return;
     case EDR_COMMAND_KIND_PULL_LOCAL_BASELINE:
       do_pull_local_baseline(id, sm);
+      return;
+    case EDR_COMMAND_KIND_PULL_ALERT_BASELINE:
+      do_pull_alert_baseline(id, payload, payload_len, sm);
       return;
     case EDR_COMMAND_KIND_UPDATE_SERVER_ADDRESS:
       do_update_server_address(id, payload, payload_len, sm);

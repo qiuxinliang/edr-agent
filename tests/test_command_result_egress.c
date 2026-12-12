@@ -44,16 +44,19 @@ static char *wire(const char *id,const char *type,const char *detail,const char 
   char *body=edr_command_result_http_json("ep","test",id,type,1,0,detail,
       (int64_t)time(NULL)*1000,correlation,"",""); CHECK(body);return body;
 }
-static EdrSoarCommandMeta task(const char *id,const char *type) {
+static EdrSoarCommandMeta task_with_request(const char *id,const char *type,const char *request) {
   EdrSoarCommandMeta m={0};
   snprintf(m.result_authorization.command_id,128,"%s",id);
   snprintf(m.result_authorization.command_type,64,"%s",type);
   snprintf(m.result_authorization.tenant_id,128,"tenant");
   snprintf(m.result_authorization.endpoint_id,128,"ep");
   m.result_authorization.expires_unix_ms=(int64_t)time(NULL)*1000+60000;
-  const char *request=!strcmp(type,"rtq_execute")?"{\"process_name\":\"foo\"}":"{}";
   CHECK(edr_command_result_bind_contract(&m.result_authorization,(const uint8_t*)request,strlen(request),(int64_t)time(NULL)*1000)==0);
   return m;
+}
+static EdrSoarCommandMeta task(const char *id,const char *type) {
+  const char *request=!strcmp(type,"rtq_execute")?"{\"process_name\":\"foo\"}":"{}";
+  return task_with_request(id,type,request);
 }
 static char *renewal(const char *id,const char *type,const char *kind,const char *content,int64_t expires) {
   char hash[65];CHECK(edr_sha256_hex((const uint8_t *)content,strlen(content),hash)==0);
@@ -77,8 +80,7 @@ static char *persisted_body(const char *id,const char *type) {
   free(r); CHECK(b); return b;
 }
 static void typed_owner_case(const char *id,const char *type,const char *request,const char *detail,int allowed_result) {
-  EdrSoarCommandMeta m=task(id,type);
-  CHECK(edr_command_result_bind_contract(&m.result_authorization,(const uint8_t*)request,strlen(request),(int64_t)time(NULL)*1000)==0);
+  EdrSoarCommandMeta m=task_with_request(id,type,request);
   CHECK(edr_command_state_finish(id,type,&m,"ok",1,0,detail,"",1)==0);
   char *body=persisted_body(id,type);CHECK(allowed("tenant","ep",body)==allowed_result);
   if(allowed_result)CHECK(!strstr(body,"UNRELATED-TEXT"));
@@ -89,6 +91,34 @@ static void typed_owner_case(const char *id,const char *type,const char *request
   free(record);free(body);
 }
 static void typed_owner_tests(void) {
+#define ALERT_REF "402e762a0305870c312b3a6c3dc08a462455d009aca4dcd856fda50dae3e0264"
+#define ALERT_REQUEST "{\"alert_ref\":\"" ALERT_REF "\"}"
+#define BASELINE_HEADER "{\"schema\":\"edr.local_baseline.snapshot.v1\",\"status\":\"ok\",\"state\":\"WARMING_UP\""
+#define ALERT_HEADER "{\"schema\":\"edr.local_baseline.alert.v1\",\"status\":\"ok\",\"top_anomalies\":[{\"detail\":\"UNRELATED-TEXT\"}]"
+#define ALERT_SCORE ALERT_HEADER ",\"alert_evaluation\":{\"ref\":\"" ALERT_REF "\",\"status\":\"found\",\"event_ns\":\"1797081400000000001\",\"state\":\"ADAPTIVE_ACTIVE\",\"cms_score\":0,\"total_score\":0.9,\"hst_score\":0.2,\"markov_score\":0.1,\"hard_ioa_score\":0.9,\"static_heur_score\":0.03,\"hard_prior_shortcircuit\":true,\"drift_triggered\":false,\"detail\":\"UNRELATED-TEXT\"}}"
+  typed_owner_case("host-snap","pull_local_baseline","{}",BASELINE_HEADER "}",1);
+  typed_owner_case("event-snap","pull_alert_baseline",ALERT_REQUEST,ALERT_SCORE,1);
+  char *scoped=persisted_body("event-snap","pull_alert_baseline");
+  CHECK(strstr(scoped,ALERT_REF) && strstr(scoped,"1797081400000000001") && strstr(scoped,"hard_prior_shortcircuit"));
+  free(scoped);
+  typed_owner_case("event-no-grant","pull_local_baseline","{}",ALERT_SCORE,0);
+  typed_owner_case("event-other","pull_alert_baseline",ALERT_REQUEST,ALERT_HEADER ",\"alert_evaluation\":{\"ref\":\"a02e762a0305870c312b3a6c3dc08a462455d009aca4dcd856fda50dae3e0264\",\"status\":\"not_available\"}}",0);
+  typed_owner_case("event-missing","pull_alert_baseline",ALERT_REQUEST,ALERT_HEADER ",\"alert_evaluation\":{\"ref\":\"" ALERT_REF "\",\"status\":\"not_available\"}}",1);
+  typed_owner_case("event-incomplete","pull_alert_baseline",ALERT_REQUEST,ALERT_HEADER ",\"alert_evaluation\":{\"ref\":\"" ALERT_REF "\",\"status\":\"found\"}}",0);
+  typed_owner_case("event-absent","pull_alert_baseline",ALERT_REQUEST,ALERT_HEADER "}",0);
+  typed_owner_case("event-host","pull_alert_baseline",ALERT_REQUEST,BASELINE_HEADER "}",0);
+  typed_owner_case("event-unknown","pull_alert_baseline",ALERT_REQUEST,ALERT_HEADER ",\"alert_evaluation\":{\"ref\":\"" ALERT_REF "\",\"status\":\"absent\"}}",0);
+  char corrupt[]=ALERT_SCORE;
+  *strstr(corrupt,"0.9")='2';
+  typed_owner_case("event-invalid","pull_alert_baseline",ALERT_REQUEST,corrupt,0);
+  char incomplete[]=ALERT_SCORE;
+  *strstr(incomplete,"hard_prior_shortcircuit")='Z';
+  typed_owner_case("event-no-prior","pull_alert_baseline",ALERT_REQUEST,incomplete,0);
+#undef ALERT_HEADER
+#undef ALERT_SCORE
+#undef ALERT_REF
+#undef ALERT_REQUEST
+#undef BASELINE_HEADER
   const char *listener="{\"schemaVersion\":1,\"sampledAt\":\"2026-11-15T00:00:00Z\",\"listeners\":[{\"port\":38471,\"protocol\":\"tcp\",\"scope\":\"loopback\"}],\"truncated\":false}";
   typed_owner_case("listener-ok","get_listener_summary_v1","{\"schema_version\":1,\"scope\":\"listeners_minimal\"}",listener,1);
   typed_owner_case("listener-wrong-scope","get_listener_summary_v1","{\"schema_version\":1,\"scope\":\"all\"}",listener,0);

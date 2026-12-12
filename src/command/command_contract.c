@@ -1,5 +1,6 @@
 #include "edr/rtq_contract.h"
 #include "alert_window_scope.h"
+#include "baseline_alert_scope.h"
 #include "edr/command_contract.h"
 
 #include "edr/command_registry.h"
@@ -42,6 +43,10 @@ static const CommandFieldRule k_common_rules[] = {
     RULE("initiated_by", FIELD_STRING, 0, 0, 0, 32, 0),
     RULE("reason", FIELD_STRING, 0, 0, 0, 1024, 0),
     RULE("manual", FIELD_BOOL, 0, 0, 0, 0, 0),
+};
+
+static const CommandFieldRule k_baseline_pull_rules[] = {
+    RULE("alert_ref", FIELD_STRING, 1, 0, 0, 64, 0),
 };
 
 static const CommandFieldRule k_listener_summary_rules[] = {
@@ -433,6 +438,8 @@ static void command_rules(EdrCommandKind kind, const CommandFieldRule **rules,
   *rules = NULL;
   *count = 0u;
   switch (kind) {
+    case EDR_COMMAND_KIND_PULL_ALERT_BASELINE:
+      *rules = k_baseline_pull_rules; *count = COUNT_OF(k_baseline_pull_rules); break;
     case EDR_COMMAND_KIND_LISTENER_SUMMARY_V1:
       *rules = k_listener_summary_rules; *count = COUNT_OF(k_listener_summary_rules); break;
     case EDR_COMMAND_KIND_ATTACK_SURFACE:
@@ -667,6 +674,9 @@ static int parent_context_request(const cJSON *root, EdrParentContextRequest *ou
 
 static int validate_semantics(EdrCommandKind kind, const cJSON *root,
                               char *reason, size_t reason_cap) {
+  if (kind == EDR_COMMAND_KIND_PULL_ALERT_BASELINE &&
+      !baseline_alert_ref(root))
+    return contract_fail(reason, reason_cap, "invalid alert evaluation reference");
   if (kind == EDR_COMMAND_KIND_PROCESS_TREE) return parent_context_request(root, NULL, reason, reason_cap);
   if (kind == EDR_COMMAND_KIND_ATTACK_SURFACE) {
     const cJSON *group = cJSON_GetObjectItemCaseSensitive(root, "collection_group");
@@ -911,6 +921,7 @@ int edr_command_contract_signature_required(const char *command_id, const char *
   const EdrCommandDescriptor *listener_def = edr_command_registry_lookup(command_type);
   if ((listener_def && listener_def->kind == EDR_COMMAND_KIND_LISTENER_SUMMARY_V1) ||
       !strcmp(command_type ? command_type : "", ALERT_WINDOW_COMMAND) ||
+      !strcmp(command_type ? command_type : "", "pull_alert_baseline") ||
       !strcmp(command_type ? command_type : "", "containment_observation_v2") ||
       !strcmp(command_type ? command_type : "", "result_delivery_renewal") ||
       edr_command_registry_is_shell(command_type)) {

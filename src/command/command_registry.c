@@ -16,6 +16,8 @@ static const EdrCommandAlias k_commands[] = {
     COMMAND("ping", EDR_COMMAND_KIND_NOOP, "noop", 0, EDR_COMMAND_PAYLOAD_NONE_OR_OBJECT),
     COMMAND("pull_local_baseline", EDR_COMMAND_KIND_PULL_LOCAL_BASELINE, "pull_local_baseline", 0,
             EDR_COMMAND_PAYLOAD_NONE_OR_OBJECT),
+    COMMAND("pull_alert_baseline", EDR_COMMAND_KIND_PULL_ALERT_BASELINE, "pull_alert_baseline", 0,
+            EDR_COMMAND_PAYLOAD_OBJECT),
     COMMAND("local_baseline_snapshot", EDR_COMMAND_KIND_PULL_LOCAL_BASELINE, "pull_local_baseline", 0,
             EDR_COMMAND_PAYLOAD_NONE_OR_OBJECT),
     COMMAND("echo", EDR_COMMAND_KIND_ECHO, "echo", 0, EDR_COMMAND_PAYLOAD_OBJECT),

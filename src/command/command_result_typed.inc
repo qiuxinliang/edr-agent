@@ -127,6 +127,30 @@ static cJSON *typed_yara(const cJSON *body,const cJSON *request,int exit_code) {
   if(matches){cJSON *a=cJSON_CreateArray();ok=ok&&cJSON_IsArray(matches)&&cJSON_GetArraySize(matches)<=64&&cJSON_GetArraySize(matches)<=max_files;for(const cJSON *v=matches->child;v&&ok;v=v->next){cJSON *m=typed_fields(v,"path","","");if(!m||!typed_path_in_request(result_text(m,"path"),request)||!typed_add_object(m,"rules",typed_names(cJSON_GetObjectItemCaseSensitive(v,"rules"),64,128))||!cJSON_AddItemToArray(a,m)){cJSON_Delete(m);ok=0;}}ok=typed_add_object(out,"matches",a)&&ok;}
   if(!ok){cJSON_Delete(out);return NULL;}return out;
 }
+static cJSON *typed_alert_evaluation(const cJSON *src, const char *expected) {
+  if (!expected || !cJSON_IsObject(src) || strcmp(result_text(src, "ref"), expected) ||
+      !typed_enum(src, "status", "found|not_available|unavailable", 0)) return NULL;
+  if (strcmp(result_text(src, "status"), "found"))
+    return typed_fields(src, "ref|status", "", "");
+  const char *ns = result_text(src, "event_ns");
+  if (!typed_decimal(ns) || ns[0] == '0' || strlen(ns) > 19 ||
+      (strlen(ns) == 19 && strcmp(ns, "9223372036854775807") > 0) ||
+      !typed_enum(src, "state", "WARMING_UP|ADAPTIVE_ACTIVE|BENIGN_DRIFT_ADAPTING|FROZEN_SUSPICIOUS_DRIFT", 0) ||
+      !cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(src, "hard_prior_shortcircuit")) ||
+      !cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(src, "drift_triggered"))) return NULL;
+  cJSON *out = typed_fields(src, "ref|status|event_ns|state", "", "hard_prior_shortcircuit|drift_triggered");
+  if (!out) return NULL;
+  static const char *const scores[] = {"total_score","hst_score","markov_score","cms_score",
+                                       "hard_ioa_score","static_heur_score"};
+  for (size_t n = 0; n < sizeof(scores)/sizeof(scores[0]); ++n) {
+    if (!cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(src, scores[n])) || !typed_real(out, src, scores[n], 1.0)) {
+      cJSON_Delete(out);
+      return NULL;
+    }
+  }
+  return out;
+}
+
 static int result_typed(const char *type,const char *command_id,const cJSON *body,const cJSON *request,int status,int exit_code,cJSON **out) {
   *out=NULL;
   if(!strcmp(type,"get_listener_summary_v1")) {
@@ -193,7 +217,7 @@ static int result_typed(const char *type,const char *command_id,const cJSON *bod
        !result_integer(body,"mtime",-9007199254740991.0,9007199254740991.0,NULL))return -1;
     *out=typed_fields(body,"path|sha256","size|mtime","");return *out?1:-1;
   }
-  if(!result_member(type,"kill_process|isolate_host|restore_host|isolate_status|pull_local_baseline|pmfe_scan|yara_scan|collect_forensic|forensic|deep_forensic|forensic_deep|targeted_forensic|forensic_targeted|memory_dump|memdump"))return 0;
+  if(!result_member(type,"kill_process|isolate_host|restore_host|isolate_status|pull_local_baseline|pull_alert_baseline|pmfe_scan|yara_scan|collect_forensic|forensic|deep_forensic|forensic_deep|targeted_forensic|forensic_targeted|memory_dump|memdump"))return 0;
   if(!cJSON_IsObject(body))return status==1?-1:0;
   const char *schema=result_text(body,"schema");
   /* OS/queue errors may carry an untyped diagnostic object. Only their finite
@@ -226,6 +250,20 @@ static int result_typed(const char *type,const char *command_id,const cJSON *bod
       *out=typed_fields(body,"schema|state","","restoration_verified");const char *reason=result_text(body,"reason");if(*reason&&!result_member(reason,"recovery_baseline_missing|os_state_unverified"))reason="os_state_unverified";
       if(*out&&!cJSON_AddStringToObject(*out,"reason",reason)){cJSON_Delete(*out);*out=NULL;}return *out?1:-1;
     }return -1;
+  }
+  if (!strcmp(type, "pull_alert_baseline")) {
+    const cJSON *evaluation = cJSON_GetObjectItemCaseSensitive(body, "alert_evaluation");
+    const char *ref = baseline_alert_ref(request);
+    if (status != 1 && !*schema && !evaluation) return 0;
+    if (!ref || !evaluation || status != 1 || exit_code ||
+        strcmp(schema, "edr.local_baseline.alert.v1") || strcmp(result_text(body, "status"), "ok")) return -1;
+    cJSON *obj = typed_fields(body, "schema|status", "", "");
+    if (!obj || !typed_add_object(obj, "alert_evaluation", typed_alert_evaluation(evaluation, ref))) {
+      cJSON_Delete(obj);
+      return -1;
+    }
+    *out = obj;
+    return 1;
   }
   if(!strcmp(type,"pull_local_baseline")) {
     if(strcmp(schema,"edr.local_baseline.snapshot.v1"))return -1;

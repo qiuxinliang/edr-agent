@@ -240,11 +240,17 @@ int main(void) {
                          "\"keep_data\":true}", reason, sizeof(reason)),
                "lifecycle commands require explicit operator initiation");
   test_setenv("EDR_COMMAND_ALLOW_UNSIGNED_DANGEROUS", "0");
+  require_true(validate("pull_local_baseline", "{}", reason, sizeof(reason)), "legacy endpoint snapshot");
+  require_true(!validate("pull_alert_baseline", "{}", reason, sizeof(reason)), "alert reference required");
+  require_true(validate("pull_alert_baseline", "{\"alert_ref\":\"402e762a0305870c312b3a6c3dc08a462455d009aca4dcd856fda50dae3e0264\"}", reason, sizeof(reason)), "exact alert snapshot");
+  require_true(!validate("pull_alert_baseline", "{\"alert_ref\":\"bad\"}", reason, sizeof(reason)), "invalid alert reference");
+  require_true(!validate("pull_alert_baseline", "{\"alert_ref\":\"402e762a0305870c312b3a6c3dc08a462455d009aca4dcd856fda50dae3e0264\",\"alert_ref\":\"402e762a0305870c312b3a6c3dc08a462455d009aca4dcd856fda50dae3e0264\"}", reason, sizeof(reason)), "duplicate alert reference");
   require_true(edr_command_contract_signature_required("cmd-1", "ping"),
                "external read-only command requires signature by default");
   require_true(edr_command_contract_signature_required("auto-local-1", "pmfe_scan"),
                "transport cannot bypass signature by spoofing auto command id");
   test_setenv("EDR_COMMAND_ALLOW_UNSIGNED", "1");
+  require_true(edr_command_contract_signature_required("auto-local-1","pull_alert_baseline"), "alert pull always signed");
   require_true(edr_command_contract_signature_required("listener", "get_listener_summary_v1"), "listener cannot bypass signature in unsigned mode");
   require_true(edr_command_contract_signature_required("listener", "GET_LISTENER_SUMMARY_V1"), "listener alias cannot bypass signature");
 #ifdef __linux__

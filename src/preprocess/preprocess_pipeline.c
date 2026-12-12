@@ -42,6 +42,7 @@
 #include "edr/windows_file_identity.h"
 #include "parent_context_snapshot.h"
 #include "local_baseline_entities.h"
+#include "local_baseline_alert.h"
 
 #include <stddef.h>
 #include <stdio.h>
@@ -1645,7 +1646,7 @@ static void baseline_maybe_emit_active_alert(const EdrBehaviorRecord *br,
   edr_behavior_alert_emit_to_batch(&a);
 }
 
-static void edr_preprocess_feed_local_baseline(const EdrBehaviorRecord *br, float hard_ioa_score) {
+static void edr_preprocess_feed_local_baseline(const EdrBehaviorRecord *br, int p0_emitted) {
   if (!br || br->collector_evidence_gate[0]) {
     return;
   }
@@ -1708,7 +1709,7 @@ static void edr_preprocess_feed_local_baseline(const EdrBehaviorRecord *br, floa
                          ? (float)(strlen(br->dns_query) < 128u ? strlen(br->dns_query) : 128u) / 128.0f
                          : 0.0f;
 
-  obs.hard_ioa_score = hard_ioa_score;
+  obs.hard_ioa_score = p0_emitted > 0 ? 0.90f : 0.0f;
   float heur = 0.03f;
   if (br->encoded_command_type[0]) heur += 0.30f;
   if (br->file_target_has_motw) heur += 0.25f;
@@ -1739,8 +1740,11 @@ static void edr_preprocess_feed_local_baseline(const EdrBehaviorRecord *br, floa
   else if (br->cmdline[0]) detail_text = br->cmdline;
   obs.maintenance_or_signed_update =
       (uint8_t)(edr_local_baseline_runtime_in_maintenance((int64_t)time(NULL) * 1000LL) ? 1u : 0u);
-  if (edr_local_baseline_runtime_evaluate_detail(
-          &obs, (uint32_t)br->type, parent_id, child_id, detail_text, actor_signer, &verdict) == 0) {
+  uint8_t ref[EDR_SHA256_DIGEST_LEN];
+  int bound = p0_emitted > 0 && baseline_alert_ref_digest(br, ref);
+  if (edr_local_baseline_runtime_evaluate_detail_with_ref(
+          &obs, (uint32_t)br->type, parent_id, child_id, detail_text, actor_signer,
+          bound ? ref : NULL, &verdict) == 0) {
     baseline_maybe_emit_active_alert(br, &obs, &verdict, child_id);
   }
 }
@@ -1853,7 +1857,7 @@ static void process_ready_record(EdrBehaviorRecord br, const EdrEventSlot *slot,
                          : edr_p0_rule_try_emit_status(&br, &p0_proven_miss);
   edr_validation_trace_event(&br, "p0_evaluation", p0_emitted > 0 ? "emitted" :
       p0_proven_miss ? "proven_miss" : "not_proven_miss");
-  edr_preprocess_feed_local_baseline(&br, p0_emitted > 0 ? 0.90f : 0.0f);
+  edr_preprocess_feed_local_baseline(&br, p0_emitted);
   edr_correlation_evaluate(&br); /* 集成点 B：序列/合流关联（总开关默认关时为 no-op） */
   edr_net_fanout_on_event(&br);
   EdrDetectionDecision dd;

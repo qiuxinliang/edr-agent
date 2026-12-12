@@ -63,6 +63,7 @@ typedef enum EdrCommandKind {
   EDR_COMMAND_KIND_BLOCK_HASH,
   EDR_COMMAND_KIND_UNBLOCK_HASH,
   EDR_COMMAND_KIND_PROCESS_INSPECT,
+  EDR_COMMAND_KIND_PULL_ALERT_BASELINE,
 } EdrCommandKind;
 
 typedef enum EdrCommandPayloadSchema {
