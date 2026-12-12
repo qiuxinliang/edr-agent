@@ -12200,6 +12200,159 @@ static EdrParentContextQuery floor_query(const EdrBehaviorRecord *r, int64_t now
   return query;
 }
 
+static void test_linux_memory_transfer_evidence(void) {
+  char db[512], bundle[65536];
+  const int64_t now = (int64_t)time(NULL) * 1000000000LL;
+  EdrBehaviorRecord actor, r;
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  edr_pt_cache_init();
+  assert(edr_local_evidence_cache_open(db, 16u, 24u) == 0);
+  init_floor_parent(&actor, now);
+  actor.type = EDR_EVENT_PROCESS_INJECT;
+  strcpy(actor.event_id, "transfer-owner");
+  strcpy(actor.syscall_name, "process_vm_writev");
+  strcpy(actor.syscall_sensor, "auditd");
+  actor.syscall_success_known = actor.syscall_success = actor.syscall_result_known = 1u;
+  actor.syscall_target_pid = 777;
+  actor.syscall_result = INT64_C(9007199254740993);
+
+  /* Reuse the same hot-ring slots across registry, unsuccessful and
+   * successful transfers. Neither union member may leak into a later event. */
+  for (int i = 0; i < 269; ++i) {
+    r = actor;
+    snprintf(r.event_id, sizeof(r.event_id), "transfer-pre-%d", i);
+    r.event_time_ns = now - 300 + i;
+    if (i == 0 || i == 258) {
+      r.type = EDR_EVENT_REG_SET_VALUE;
+      strcpy(r.reg_key_path, i ? "HKCU/Software/After" : "HKCU/Software/Before");
+      strcpy(r.reg_op, "set_value");
+      strcpy(r.reg_value_name, "test");
+      r.registry_name_observation = EDR_REG_NAME_OBSERVED;
+    } else if (i == 256) {
+      strcpy(r.syscall_name, "process_vm_readv");
+      r.syscall_result = 8192;
+    } else if (i == 257) r.syscall_success = 0;
+    else if (i == 259) r.syscall_target_pid = r.pid;
+    else if (i == 260) r.syscall_result = 0;
+    else if (i == 261) r.syscall_result = -1;
+    else if (i == 262) r.syscall_success_known = 0;
+    else if (i == 263) r.syscall_result_known = 0;
+    else if (i == 264) r.syscall_target_pid = 0;
+    else if (i == 265) r.syscall_target_pid = UINT32_MAX;
+    else if (i == 266) strcpy(r.syscall_sensor, "unknown");
+    else if (i == 267) strcpy(r.syscall_name, "memfd_create");
+    else if (i == 268 || (i > 2 && i < 256)) strcpy(r.syscall_name, "ptrace");
+    assert(!edr_local_evidence_cache_is_candidate(&r));
+    edr_local_evidence_cache_record_behavior(&r);
+  }
+  assert(!edr_local_evidence_cache_record_alert_context(&actor, NULL));
+  assert(!edr_local_evidence_cache_record_alert_context(&actor, NULL));
+  r = actor;
+  strcpy(r.event_id, "transfer-post");
+  strcpy(r.syscall_name, "process_vm_readv");
+  strcpy(r.syscall_sensor, "ebpf");
+  r.syscall_result = 4096;
+  r.event_time_ns++;
+  edr_local_evidence_cache_record_behavior(&r);
+  edr_local_evidence_cache_record_behavior(&r);
+  r.event_time_ns++;
+  edr_local_evidence_cache_record_behavior(&r);
+  r.event_time_ns--;
+  r.syscall_target_pid++;
+  edr_local_evidence_cache_record_behavior(&r);
+  r = actor;
+  r.syscall_target_pid++;
+  assert(edr_local_evidence_cache_record_alert_context(&r, NULL) < 0);
+  edr_local_evidence_cache_close();
+
+  assert(edr_local_evidence_cache_open(db, 16u, 24u) == 0);
+  r = actor;
+  r.syscall_sensor[0] = r.syscall_name[0] = 0;
+  r.syscall_result_known = r.syscall_success_known = r.syscall_success = 0;
+  r.syscall_result = r.syscall_target_pid = 0;
+  /* These nanoseconds round to the same double. An empty same-ID
+   * enrichment may not move an observed transfer to a different instant. */
+  r.event_time_ns++;
+  assert(edr_local_evidence_cache_record_alert_context(&r, NULL) < 0);
+  r.event_time_ns--;
+  assert(!edr_local_evidence_cache_record_alert_context(&r, NULL));
+  sqlite_bundle_manifest_for_source_event(db, actor.event_id, bundle, sizeof(bundle));
+  cJSON *root = cJSON_Parse(bundle);
+  cJSON *detail = cJSON_GetObjectItemCaseSensitive(root, "linux_syscall");
+  assert(cJSON_IsObject(detail) && cJSON_GetArraySize(detail) == 4);
+  assert(cJSON_GetObjectItemCaseSensitive(detail, "target_pid")->valueint == 777);
+  assert(!strcmp(cJSON_GetObjectItemCaseSensitive(detail, "result")->valuestring, "9007199254740993"));
+  assert(!strcmp(cJSON_GetObjectItemCaseSensitive(detail, "name")->valuestring, "process_vm_writev"));
+  assert(!strcmp(cJSON_GetObjectItemCaseSensitive(detail, "sensor")->valuestring, "auditd"));
+  const cJSON *pre = cJSON_GetObjectItemCaseSensitive(root, "context");
+  assert(cJSON_GetArraySize(pre) == 32);
+  for (int i = 0; i < 32; ++i) {
+    const cJSON *event = cJSON_GetArrayItem(pre, i);
+    assert(cJSON_HasObjectItem(event, "registry_key") == (i == 10));
+    detail = cJSON_GetObjectItemCaseSensitive(event, "linux_syscall");
+    if (i != 12) assert(!detail);
+    else {
+      assert(cJSON_IsObject(detail));
+      assert(!strcmp(cJSON_GetObjectItemCaseSensitive(detail, "result")->valuestring, "8192"));
+      assert(!strcmp(cJSON_GetObjectItemCaseSensitive(detail, "name")->valuestring, "process_vm_readv"));
+    }
+  }
+  cJSON_Delete(root);
+  sqlite3 *conn = edr_local_evidence_cache_test_sqlite_connection();
+  assert(compact_scalar(conn, "SELECT json_extract(manifest_json,'$.event_time_ns') FROM artifacts "
+      "WHERE artifact_type='p0_context_bundle'") == now);
+  assert(compact_scalar(conn, "SELECT json_extract(manifest_json,'$.event_time_ns') FROM materialized_artifacts "
+      "WHERE artifact_type='post_context' AND json_extract(manifest_json,'$.source_event_id')='transfer-post'") == now + 1);
+  assert(compact_scalar(conn, "SELECT COUNT(*) FROM materialized_artifacts WHERE artifact_type='post_context' "
+      "AND json_extract(manifest_json,'$.source_event_id')='transfer-post' "
+      "AND json_extract(manifest_json,'$.linux_syscall.target_pid')=777 "
+      "AND json_extract(manifest_json,'$.linux_syscall.name')='process_vm_readv' "
+      "AND json_extract(manifest_json,'$.linux_syscall.sensor')='ebpf' "
+      "AND json_extract(manifest_json,'$.linux_syscall.result')='4096'") == 1);
+  /* Without a source ID, the operation, target and measured bytes remain
+   * part of the atomic action. Detector text alone supplies none of them. */
+  r = actor;
+  r.event_id[0] = 0;
+  strcpy(r.detection_context, "{\"severity\":\"P1\",\"linux_syscall\":{\"target_pid\":888}}");
+  for (int i = 0; i < 5; ++i) {
+    if (i == 1) r.syscall_target_pid++;
+    if (i == 2) strcpy(r.syscall_name, "process_vm_readv");
+    if (i == 3) r.syscall_result++;
+    if (i == 4) r.syscall_success_known = 0;
+    assert(edr_local_evidence_cache_is_candidate(&r));
+    edr_local_evidence_cache_record_behavior(&r);
+  }
+  assert(compact_scalar(conn, "SELECT COUNT(*) FROM artifacts WHERE artifact_type='p0_context_bundle' "
+      "AND json_extract(manifest_json,'$.source_event_id')=''") == 5);
+  assert(compact_scalar(conn, "SELECT COUNT(*) FROM artifacts WHERE artifact_type='p0_context_bundle' "
+      "AND json_extract(manifest_json,'$.source_event_id')='' "
+      "AND json_extract(manifest_json,'$.linux_syscall.target_pid') IN (777,778)") == 4);
+  assert(compact_scalar(conn, "SELECT COUNT(*) FROM artifacts WHERE artifact_type='p0_context_bundle' "
+      "AND json_type(manifest_json,'$.linux_syscall') IS NULL") == 1);
+  /* A behavior candidate has no frozen alert-parent identity to reject
+   * this conflict for it. Check its persisted instant and actor directly. */
+  r = actor;
+  strcpy(r.event_id, "transfer-candidate");
+  strcpy(r.detection_context, "{\"severity\":\"P1\"}");
+  r.event_time_ns = now + INT64_C(121000000000);
+  edr_local_evidence_cache_record_behavior(&r);
+  r.syscall_sensor[0] = r.syscall_name[0] = 0;
+  r.syscall_result_known = r.syscall_success_known = r.syscall_success = 0;
+  r.syscall_result = r.syscall_target_pid = 0;
+  r.event_time_ns++;
+  edr_local_evidence_cache_record_behavior(&r);
+  r.event_time_ns--;
+  r.process_start_key++;
+  edr_local_evidence_cache_record_behavior(&r);
+  assert(compact_scalar(conn, "SELECT json_extract(manifest_json,'$.event_time_ns') FROM artifacts "
+      "WHERE artifact_type='p0_context_bundle' AND json_extract(manifest_json,'$.source_event_id')='transfer-candidate' "
+      "AND json_extract(manifest_json,'$.process_start_key')='99102' "
+      "AND json_extract(manifest_json,'$.linux_syscall.target_pid')=777") == now + INT64_C(121000000000));
+  edr_local_evidence_cache_close();
+  edr_pt_cache_shutdown();
+  cleanup_test_sqlite_path(db);
+}
+
 static void test_sparse_candidate_bundle(void) {
   char db[512], bundle[16384];
   const int64_t now = (int64_t)time(NULL) * 1000000000LL;
@@ -19397,6 +19550,7 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("context", test_context_generation_multicandidate_and_artifact_identity());
   RUN_CACHE_CASE("context", test_context_manifest_utf8_backslash_and_invalid_rejection());
   RUN_CACHE_CASE("context", test_context_manifest_discloses_32_item_truncation());
+  RUN_CACHE_CASE("context", test_linux_memory_transfer_evidence());
   RUN_CACHE_CASE("context", test_sparse_candidate_bundle());
   RUN_CACHE_CASE("context", test_candidate_structured_evidence_and_durable_identity());
   RUN_CACHE_CASE("context", test_concurrent_cache_lifecycle_snapshot_and_queries());

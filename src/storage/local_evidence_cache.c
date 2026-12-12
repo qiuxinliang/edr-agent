@@ -330,15 +330,27 @@ static ProcSlot s_proc[EDR_EVIDENCE_PROC_SLOTS];
 static RingSlot s_ring[EDR_EVIDENCE_RING_SLOTS];
 /* hot ring: never persisted as raw rows; used to build P0 context packages. */
 static RingSlot s_context_ring[EDR_EVIDENCE_CONTEXT_RING_SLOTS];
-/* Bound to the same physical hot-ring index; never promoted to the RTQ ring. */
+/* Bound to the same physical hot-ring index; never promoted to the RTQ ring.
+ * The event type selects exactly one detail. A target PID is an observed
+ * syscall argument, never authority to look up its current occupant. */
+typedef struct {
+  uint64_t bytes;
+  uint32_t target_pid;
+  uint8_t write, ebpf;
+} LinuxMemoryTransfer;
+
 typedef struct {
   char reg_key_path[sizeof(((EdrBehaviorRecord *)0)->reg_key_path)];
   char reg_value_name[sizeof(((EdrBehaviorRecord *)0)->reg_value_name)];
   char reg_op[sizeof(((EdrBehaviorRecord *)0)->reg_op)];
   EdrRegistryTransition transition;
 } RegistryContextSlot;
-static RegistryContextSlot s_registry_context[EDR_EVIDENCE_CONTEXT_RING_SLOTS];
-_Static_assert(sizeof(s_registry_context) == 409600u, "registry context budget");
+typedef union {
+  RegistryContextSlot registry;
+  LinuxMemoryTransfer transfer;
+} ContextDetailSlot;
+static ContextDetailSlot s_context_details[EDR_EVIDENCE_CONTEXT_RING_SLOTS];
+_Static_assert(sizeof(s_context_details) == 409600u, "context detail budget");
 static ContextWindowSlot s_context_windows[EDR_EVIDENCE_CONTEXT_WINDOWS];
 static MetricSlot s_metrics[EDR_EVIDENCE_METRIC_SLOTS];
 static uint64_t s_metric_retry_after_ns;
@@ -2030,18 +2042,28 @@ static int registry_transition_observed(const EdrBehaviorRecord *r) {
       !strcmp(r->reg_source, "security_4657") && registry_transition_type((uint32_t)r->type, r->reg_op);
 }
 
+static LinuxMemoryTransfer linux_memory_transfer(const EdrBehaviorRecord *r) {
+  if (r->type != EDR_EVENT_PROCESS_INJECT || r->pid > INT32_MAX ||
+      r->syscall_target_pid > INT32_MAX || !edr_behavior_linux_syscall_reportable(r) ||
+      (strcmp(r->syscall_name, "process_vm_readv") && strcmp(r->syscall_name, "process_vm_writev")))
+    return (LinuxMemoryTransfer){0};
+  return (LinuxMemoryTransfer){(uint64_t)r->syscall_result, r->syscall_target_pid,
+                              !strcmp(r->syscall_name, "process_vm_writev"),
+                              !strcmp(r->syscall_sensor, "ebpf")};
+}
+
 static void context_ring_capture(const EdrBehaviorRecord *r) {
-  /* The common slot's type gates the sole sidecar reader. A non-registry
-   * overwrite cannot consume old registry text, and the next registry write
-   * replaces all strings and source metadata, including empty values. */
+  ContextDetailSlot *detail = &s_context_details[s_context_ring_pos % EDR_EVIDENCE_CONTEXT_RING_SLOTS];
   if (is_registry_event_type((uint32_t)r->type)) {
-    RegistryContextSlot *registry =
-        &s_registry_context[s_context_ring_pos % EDR_EVIDENCE_CONTEXT_RING_SLOTS];
+    RegistryContextSlot *registry = &detail->registry;
     copy_s(registry->reg_key_path, sizeof(registry->reg_key_path), r->reg_key_path);
     copy_s(registry->reg_value_name, sizeof(registry->reg_value_name), r->reg_value_name);
     copy_s(registry->reg_op, sizeof(registry->reg_op), r->reg_op);
     registry->transition = registry_transition_observed(r)
         ? r->registry_transition : (EdrRegistryTransition){0};
+  } else if (r->type == EDR_EVENT_PROCESS_INJECT) {
+    /* An incomplete observation must also overwrite a previous valid one. */
+    detail->transfer = linux_memory_transfer(r);
   }
   if (ring_record_to(s_context_ring, EDR_EVIDENCE_CONTEXT_RING_SLOTS, &s_context_ring_pos, r)) {
     s_status.hot_ring_evictions++;
@@ -2268,6 +2290,15 @@ static void candidate_digest_u64(EdrSha256Ctx *ctx, uint64_t value) {
   edr_sha256_update(ctx, bytes, sizeof(bytes));
 }
 
+static void candidate_digest_transfer(EdrSha256Ctx *ctx, const EdrBehaviorRecord *r) {
+  LinuxMemoryTransfer transfer = linux_memory_transfer(r);
+  if (!transfer.bytes) return;
+  candidate_digest_text(ctx, r->syscall_name);
+  candidate_digest_text(ctx, r->syscall_sensor);
+  candidate_digest_u64(ctx, transfer.target_pid);
+  candidate_digest_u64(ctx, transfer.bytes);
+}
+
 static int recent_commit_bypass(void) {
 #ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
   if (s_test_commit_failures > 0u || s_test_live_size_query_failures > 0u ||
@@ -2341,6 +2372,7 @@ static void candidate_record_digest_locked(const EdrBehaviorRecord *r, int64_t t
   candidate_digest_u64(&ctx, (uint64_t)r->is_security_4688);
   candidate_digest_u64(&ctx, (uint64_t)r->is_linux_inotify_object);
   candidate_digest_text(&ctx, r->syscall_sensor);
+  candidate_digest_transfer(&ctx, r);
   candidate_digest_u64(&ctx, (uint64_t)generation_known);
   candidate_digest_u64(&ctx, generation.process_start_key);
   candidate_digest_u64(&ctx, generation.creation_filetime_100ns);
@@ -2622,6 +2654,7 @@ static void candidate_signal_for(const EdrBehaviorRecord *r, char *out, size_t c
   CANDIDATE_TEXT(reg_attribution); CANDIDATE_TEXT(reg_detail_status);
   CANDIDATE_TEXT(script_snippet); CANDIDATE_TEXT(powershell_script_block);
   CANDIDATE_TEXT(wmi_filter); CANDIDATE_TEXT(scheduled_task_path);
+  candidate_digest_transfer(&ctx, r);
 #undef CANDIDATE_TEXT
 #undef CANDIDATE_U64
 finish:
@@ -2677,6 +2710,7 @@ static void candidate_semantic_signal_for(const EdrBehaviorRecord *r, char *out,
    * behavior identity. */
   candidate_digest_text(&ctx, r->reg_attribution);
   candidate_digest_text(&ctx, r->reg_detail_status);
+  candidate_digest_transfer(&ctx, r);
   edr_sha256_final(&ctx, digest);
   for (size_t i = 0u; i < sizeof(digest); ++i) {
     out[i * 2u] = hex[digest[i] >> 4u];
@@ -4930,6 +4964,20 @@ static int manifest_add_u64_text(cJSON *object, const char *name, uint64_t value
          manifest_add_text(object, name, decimal);
 }
 
+/* Keep the existing syscall vocabulary. Only the observed operation states
+ * the direction of transfer. Successful access does not establish injection. */
+static int manifest_linux_transfer(cJSON *event, LinuxMemoryTransfer transfer) {
+  if (!transfer.bytes) return 1;
+  cJSON *detail = cJSON_AddObjectToObject(event, "linux_syscall");
+  if (!detail || !cJSON_AddNumberToObject(detail, "target_pid", transfer.target_pid)) {
+    s_persistence_failure = EDR_EVIDENCE_FAILURE_RESOURCE;
+    return 0;
+  }
+  return manifest_add_text(detail, "name", transfer.write ? "process_vm_writev" : "process_vm_readv") &&
+         manifest_add_text(detail, "sensor", transfer.ebpf ? "ebpf" : "auditd") &&
+         manifest_add_u64_text(detail, "result", transfer.bytes);
+}
+
 void edr_local_evidence_cache_observe_registry_system_audit(
     EdrRegistrySystemAuditState state, int64_t observed_at_ns) {
   int64_t sample = 0;
@@ -5239,11 +5287,13 @@ static int read_owner_manifest(sqlite3_stmt *st, int column, const char **raw,
  * candidate's transaction. Extract the array before cJSON can round its
  * integer tokens. Older partial bundles still overlay each field they have. */
 static int prior_context_bundle(const char *candidate, const char *endpoint,
-                                cJSON **previous, int *complete, char **prior_raw) {
+                                cJSON **previous, int *complete, char **prior_raw,
+                                int64_t *transfer_ns) {
   sqlite3_stmt *st = NULL, *decoded_fields = NULL;
   char *scratch = NULL;
   *previous = NULL;
   *complete = 0;
+  *transfer_ns = 0;
   if (prior_raw) *prior_raw = NULL;
   if (!s_db) return 1;
   int ok = 0;
@@ -5295,12 +5345,20 @@ static int prior_context_bundle(const char *candidate, const char *endpoint,
       }
     }
   }
-  if (scratch) {
+  /* Compare the observed instant without rounding integer nanoseconds
+   * through cJSON's double representation. */
+  int transfer = cJSON_GetObjectItemCaseSensitive(*previous, "linux_syscall") != NULL;
+  if (scratch || transfer) {
     const char *fields = "SELECT json_extract(?1,'$.context'),"
-                         FRAME_TIME_JSON("?1", "$.post_until_ns");
+                         FRAME_TIME_JSON("?1", "$.post_until_ns") ","
+                         FRAME_TIME_JSON("?1", "$.event_time_ns");
     if (sqlite3_prepare_v2(s_db, fields, -1, &decoded_fields, NULL) != SQLITE_OK ||
         sqlite3_bind_text(decoded_fields, 1, raw, bytes, SQLITE_STATIC) != SQLITE_OK ||
         sqlite3_step(decoded_fields) != SQLITE_ROW) goto done;
+    if (transfer && !authorized_context_timestamp(decoded_fields, 2, transfer_ns)) {
+      failure = EDR_EVIDENCE_FAILURE_INVALID;
+      goto done;
+    }
   }
   failure = EDR_EVIDENCE_FAILURE_RESOURCE;
   cJSON *prior = *previous;
@@ -5395,7 +5453,9 @@ static int build_context_manifest_json(const EdrBehaviorRecord *r, const char *c
 #if defined(EDR_HAVE_SQLITE)
   cJSON *previous = NULL;
   char *prior_raw = NULL;
-  if (!prior_context_bundle(candidate_id, r->endpoint_id, &previous, &frozen_complete, &prior_raw)) {
+  int64_t transfer_ns = 0;
+  if (!prior_context_bundle(candidate_id, r->endpoint_id, &previous, &frozen_complete,
+                            &prior_raw, &transfer_ns)) {
     cJSON_Delete(previous); cJSON_Delete(root);
     manifest_rejected("previous context manifest unreadable");
     return -1;
@@ -5430,6 +5490,7 @@ static int build_context_manifest_json(const EdrBehaviorRecord *r, const char *c
        manifest_add_u64(root, "type", (uint32_t)r->type) &&
        manifest_add_text(root, "process_name", r->process_name) &&
        manifest_add_text(root, "path", edr_behavior_event_path(r)) &&
+       manifest_linux_transfer(root, linux_memory_transfer(r)) &&
        manifest_add_text(root, "remote_ip", r->net_dst) &&
        manifest_add_u64(root, "remote_port", r->net_dport) &&
        manifest_add_u64(root, "pre_window_s", evidence_context_window_s()) &&
@@ -5448,8 +5509,9 @@ static int build_context_manifest_json(const EdrBehaviorRecord *r, const char *c
         s->event_time_ns > record_time_ns(r) || !ring_related_to_record(s, r, &relation)) {
       continue;
     }
-    const RegistryContextSlot *registry = &s_registry_context[
+    const ContextDetailSlot *detail = &s_context_details[
         (pos + EDR_EVIDENCE_CONTEXT_RING_SLOTS - 1u - i) % EDR_EVIDENCE_CONTEXT_RING_SLOTS];
+    const RegistryContextSlot *registry = &detail->registry;
     /* Signed recall defaults absent optional fields to empty. Preserve
      * explicit unknowns for the action itself, and every nonempty value.
      * Already frozen arrays are copied verbatim by prior_context_bundle. */
@@ -5458,6 +5520,7 @@ static int build_context_manifest_json(const EdrBehaviorRecord *r, const char *c
     int network = is_network_event_type(s->type) || s->net_dst[0] || s->net_dport;
     item = cJSON_CreateObject();
     ok = item &&
+         (s->type != EDR_EVENT_PROCESS_INJECT || manifest_linux_transfer(item, detail->transfer)) &&
          (!is_registry_event_type(s->type) ||
           (manifest_add_text(item, "registry_key", registry->reg_key_path) &&
            manifest_registry_value(item, (EdrEventType)s->type, registry->reg_value_name,
@@ -5505,6 +5568,35 @@ static int build_context_manifest_json(const EdrBehaviorRecord *r, const char *c
   }
 #if defined(EDR_HAVE_SQLITE)
   if (ok && previous) {
+    const cJSON *observed = cJSON_GetObjectItemCaseSensitive(previous, "linux_syscall");
+    if (observed) {
+      const cJSON *current = cJSON_GetObjectItemCaseSensitive(root, "linux_syscall");
+      /* A later owner update cannot transfer an observed target to a
+       * different actor or overwrite a successful access with a conflict. */
+      int same_observation = r->type == EDR_EVENT_PROCESS_INJECT &&
+          r->event_time_ns == transfer_ns &&
+          cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(previous, "pid")) == r->pid &&
+          cJSON_Compare(cJSON_GetObjectItemCaseSensitive(previous, "process_start_key"),
+                        cJSON_GetObjectItemCaseSensitive(root, "process_start_key"), 1) &&
+          cJSON_Compare(cJSON_GetObjectItemCaseSensitive(previous, "process_creation_filetime_100ns"),
+                        cJSON_GetObjectItemCaseSensitive(root, "process_creation_filetime_100ns"), 1);
+      if (same_observation && generation_known && !current && !r->syscall_name[0] &&
+          !r->syscall_target_pid && !r->syscall_success_known && !r->syscall_result_known &&
+          cJSON_Compare(cJSON_GetObjectItemCaseSensitive(previous, "source_event_id"),
+                        cJSON_GetObjectItemCaseSensitive(root, "source_event_id"), 1)) {
+        cJSON *keep = cJSON_DetachItemFromObjectCaseSensitive(previous, "linux_syscall");
+        if (!cJSON_AddItemToObjectCS(root, "linux_syscall", keep)) {
+          cJSON_Delete(keep);
+          s_persistence_failure = EDR_EVIDENCE_FAILURE_RESOURCE;
+          ok = 0;
+        }
+      } else if (!same_observation || !cJSON_Compare(observed, current, 1)) {
+        cJSON_Delete(previous); cJSON_Delete(root); free(prior_raw);
+        s_persistence_failure = EDR_EVIDENCE_FAILURE_INVALID;
+        manifest_rejected("candidate replay conflicts with observed Linux memory transfer");
+        return -1;
+      }
+    }
     for (unsigned i = 0; ok && i < sizeof(frozen_context_fields)/sizeof(frozen_context_fields[0]); ++i) {
       const char *key = frozen_context_fields[i];
       cJSON *existing = cJSON_DetachItemFromObjectCaseSensitive(previous,key);
@@ -5573,6 +5665,7 @@ static int build_post_context_manifest_template_json(const EdrBehaviorRecord *r,
   }
   ok = root &&
        manifest_add_text(root, "schema", "p0_post_context_event.v1") &&
+       manifest_linux_transfer(root, linux_memory_transfer(r)) &&
        cJSON_AddNullToObject(root, "candidate_id") &&
        manifest_add_text(root, "source_event_id", r->event_id) &&
        manifest_add_i64(root, "event_time_ns", record_time_ns(r)) &&
@@ -5841,6 +5934,24 @@ static int sqlite_prepare_context_fact(const EdrBehaviorRecord *r,
   return 0;
 }
 
+/* Only a changed replay needs this check. Multiple owners normally share
+ * one previous fact. Never replace an observed access with an incompatible
+ * replay or attribute it to a new process occupying the same PID. */
+static int context_transfer_replay_allowed(const char *fact, const char *next) {
+  sqlite3_stmt *st = NULL;
+  int ok = sqlite3_prepare_v2(s_db,
+      "SELECT json_type(manifest_template_json,'$.linux_syscall') IS NULL OR ("
+      "json_extract(manifest_template_json,'$.linux_syscall','$.pid','$.process_start_key',"
+      "'$.process_creation_filetime_100ns','$.event_time_ns')=json_extract(?2,'$.linux_syscall','$.pid',"
+      "'$.process_start_key','$.process_creation_filetime_100ns','$.event_time_ns')) "
+      "FROM context_facts WHERE fact_id=?1", -1, &st, NULL) == SQLITE_OK &&
+      sqlite3_bind_text(st, 1, fact, -1, SQLITE_STATIC) == SQLITE_OK &&
+      sqlite3_bind_text(st, 2, next, -1, SQLITE_STATIC) == SQLITE_OK &&
+      sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0) == 1;
+  sqlite3_finalize(st);
+  return ok;
+}
+
 static int sqlite_prepare_context_artifacts(const EdrBehaviorRecord *r,
                                             char candidate_ids[][160],
                                             uint32_t candidate_count,
@@ -5863,6 +5974,7 @@ static int sqlite_prepare_context_artifacts(const EdrBehaviorRecord *r,
     set_error("prepare context reference replay lookup failed");
     goto fail;
   }
+  char checked_fact[65] = "";
   for (uint32_t i = 0u; i < candidate_count; ++i) {
     PreparedContextRef *ref = &prepared->refs[prepared->ref_count];
     int step;
@@ -5878,6 +5990,13 @@ static int sqlite_prepare_context_artifacts(const EdrBehaviorRecord *r,
                               strcmp(existing_candidate, candidate_ids[i]) == 0;
       int exact = candidate_matches && existing_fact &&
                   strcmp(existing_fact, prepared->fact_id) == 0;
+      if (!exact && candidate_matches && existing_fact && strcmp(checked_fact, existing_fact)) {
+        if (!context_transfer_replay_allowed(existing_fact, prepared->manifest_template)) {
+          set_error("post-context replay cannot verify prior Linux memory transfer");
+          goto fail;
+        }
+        copy_s(checked_fact, sizeof(checked_fact), existing_fact);
+      }
       if (sqlite3_step(st) != SQLITE_DONE) {
         set_error("ambiguous context reference replay identity");
         goto fail;
@@ -9112,7 +9231,7 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
   memset(s_proc, 0, sizeof(s_proc));
   memset(s_ring, 0, sizeof(s_ring));
   memset(s_context_ring, 0, sizeof(s_context_ring));
-  memset(s_registry_context, 0, sizeof(s_registry_context));
+  memset(s_context_details, 0, sizeof(s_context_details));
   memset(s_context_windows, 0, sizeof(s_context_windows));
 #if defined(EDR_HAVE_SQLITE)
   post_file_dedup_clear_all();
