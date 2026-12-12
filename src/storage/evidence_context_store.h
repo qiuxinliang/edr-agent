@@ -32,6 +32,9 @@ typedef struct {
   char last_fact_id[65];
   int last_fact_valid;
   int migrate_existing;
+  /* Only preflighted post-context writes constrain a replacement. Empty
+   * means no prior reference; NULL preserves unplanned writers and migration. */
+  const char *expected_fact;
 } EdrContextWriter;
 
 /* Read-only guard, called before normal startup can change schema or pragmas. */

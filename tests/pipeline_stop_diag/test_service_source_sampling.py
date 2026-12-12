@@ -157,6 +157,9 @@ typedef struct { int unused; } PreparedContextArtifacts;
 #else
 extern uint32_t GetLastError(void);
 extern void SetLastError(uint32_t error);
+#if defined(PROBE_WINDOWS_WAL)
+#define _WIN32 1
+#endif
 #endif
 extern unsigned probe_current_site(void);
 extern unsigned probe_is_worker(void);
@@ -167,10 +170,11 @@ typedef int sqlite3;
 #define SQLITE_OK 0
 #define SQLITE_CHECKPOINT_PASSIVE 0
 static uint64_t s_evidence_wal_page_size = 4096u;
+static uint64_t wal_bytes;
 static unsigned wal_physical_calls, wal_checkpoint_calls, wal_error_calls;
 static int wal_physical_result = 1, wal_checkpoint_result;
 static int sqlite_physical_write_allow(uint64_t bytes) {
-  check(136u); assert(bytes > 0u); ++wal_physical_calls;
+  check(136u); wal_bytes=bytes; assert(bytes > 0u); ++wal_physical_calls;
   SetLastError(71u); errno=31; return wal_physical_result;
 }
 static int sqlite3_wal_checkpoint_v2(sqlite3 *db, const char *name, int mode,
@@ -234,20 +238,22 @@ NESTED_SHIM_BODIES = {
 ''',
 }
 NESTED_SHIM_TEST = r'''
-void probe_wal_callback(void) {
 #if defined(EDR_HAVE_SQLITE)
+static void probe_wal_threshold(int trigger) {
   wal_physical_calls=wal_checkpoint_calls=wal_error_calls=0u;
   wal_physical_result=1; wal_checkpoint_result=SQLITE_OK;
   SetLastError(81u); errno=41;
-  assert(sqlite_guarded_autocheckpoint(NULL,NULL,"main",999) == SQLITE_OK);
+  assert(sqlite_guarded_autocheckpoint(NULL,NULL,"main",trigger-1) == SQLITE_OK);
   assert(wal_physical_calls == 0u && wal_checkpoint_calls == 0u && wal_error_calls == 0u);
   assert(GetLastError() == 81u && errno == 41); check(54u);
   const uint64_t outer=preprocess_substage_enter(8u,134u);
-  assert(sqlite_guarded_autocheckpoint(NULL,NULL,"main",1000) == SQLITE_OK);
+  assert(sqlite_guarded_autocheckpoint(NULL,NULL,"main",trigger) == SQLITE_OK);
+  assert(wal_bytes == (uint64_t)trigger * (s_evidence_wal_page_size+24u) + 32u);
   assert(wal_physical_calls == 1u && wal_checkpoint_calls == 1u && wal_error_calls == 0u);
   assert(GetLastError() == 72u && errno == 32); check(134u);
   wal_physical_result=0;
   assert(sqlite_guarded_autocheckpoint(NULL,NULL,"main",1001) == SQLITE_OK);
+  assert(wal_bytes == 1001u * (s_evidence_wal_page_size+24u) + 32u);
   assert(wal_physical_calls == 2u && wal_checkpoint_calls == 1u && wal_error_calls == 0u);
   assert(GetLastError() == 71u && errno == 31); check(134u);
   wal_physical_result=1; wal_checkpoint_result=10;
@@ -255,6 +261,18 @@ void probe_wal_callback(void) {
   assert(wal_physical_calls == 3u && wal_checkpoint_calls == 2u && wal_error_calls == 1u);
   assert(GetLastError() == 74u && errno == 34); check(134u);
   preprocess_substage_leave(outer); check(54u);
+}
+#endif
+void probe_wal_callback(void) {
+#if defined(EDR_HAVE_SQLITE)
+  s_evidence_wal_page_size=8192u;
+  probe_wal_threshold(1000);
+  s_evidence_wal_page_size=4096u;
+#if defined(_WIN32)
+  probe_wal_threshold(768);
+#else
+  probe_wal_threshold(1000);
+#endif
 #endif
 }
 void probe_nested_envelopes(void) {
@@ -451,6 +469,12 @@ class ServiceSampling(unittest.TestCase):
             self.assertEqual((count, capped), (6001, 1))
             self.assertEqual(sum(phases), count)
             self.assertEqual(sum(sites), count)
+            built = subprocess.run([clang, '-std=c11', '-DEDR_HAVE_SQLITE=1', '-DPROBE_WINDOWS_WAL=1',
+                                    '-Wall', '-Wextra', '-Werror', '-I', str(HERE), str(source),
+                                    str(cache_source), '-o', str(binary)], capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
             print(ran.stderr, end='')
             # The same generated helper wrappers must disappear with SQLite's
             # original branch; the non-SQL cache envelope still links and runs.
