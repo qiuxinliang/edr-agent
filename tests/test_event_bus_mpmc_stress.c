@@ -169,10 +169,11 @@ static int test_snapshot_busy(EdrEventBus *bus) {
   thread = CreateThread(NULL, 0, snapshot_hold_lock, a, 0, NULL);
   if (!thread) goto done;
   if (WaitForMultipleObjects(1u, &a->locked, TRUE, 2000u) == WAIT_OBJECT_0) {
-    EdrEventBusSnapshot value = {7u, 999u, 888u};
+    EdrEventBusSnapshot value = {7u, 999u, 888u, 9u, 8u, 7u};
     int known = edr_event_bus_try_snapshot(bus, &value);
     failed = known || value.used != 7u ||
-             value.pushed != 999u || value.dropped != 888u;
+             value.pushed != 999u || value.dropped != 888u ||
+             value.high_water_hits != 9u || value.ordinary_rejected != 8u || value.p0_rejected != 7u;
   }
   SetEvent(a->release);
   /* Finite holder timeout also makes an accidentally waiting snapshot fail. */
@@ -192,7 +193,7 @@ done:
 #endif
 
 static int test_stop_snapshot(void) {
-  EdrEventBusSnapshot value = {7u, 999u, 888u};
+  EdrEventBusSnapshot value = {7u, 999u, 888u, 9u, 8u, 7u};
   EdrEventBus *bus = edr_event_bus_create(8u);
   EdrEventSlot slot, out;
   int failed = 1;
@@ -211,7 +212,8 @@ static int test_stop_snapshot(void) {
   }
   if (edr_event_bus_try_push(bus, &slot) ||
       !edr_event_bus_try_snapshot(bus, &value) || value.used != 8u ||
-      value.pushed != 8u || value.dropped != 1u) goto done;
+      value.pushed != 8u || value.dropped != 1u || value.p0_rejected != 1u ||
+      value.ordinary_rejected || value.high_water_hits != 2u) goto done;
 #if defined(_WIN32) && defined(EDR_EVENT_BUS_TESTING)
   int busy_result = test_snapshot_busy(bus);
   if (busy_result == 2) return 1; /* retain bus until test-process exit */
@@ -219,10 +221,13 @@ static int test_stop_snapshot(void) {
   if (!edr_event_bus_try_snapshot(bus, &value) || value.used != 8u ||
       value.pushed != 8u || value.dropped != 1u) goto done;
 #endif
+  slot.p0_critical = 0u;
+  if (edr_event_bus_try_push(bus, &slot)) goto done;
   for (unsigned i = 0; i < 8u; ++i)
     if (!edr_event_bus_try_pop(bus, &out) || out.timestamp_ns != i + 1u) goto done;
   if (!edr_event_bus_try_snapshot(bus, &value) || value.used ||
-      value.pushed != 8u || value.dropped != 1u) goto done;
+      value.pushed != 8u || value.dropped != 2u || value.p0_rejected != 1u ||
+      value.ordinary_rejected != 1u || value.high_water_hits != 2u) goto done;
   failed = 0;
 done:
   edr_event_bus_destroy(bus);

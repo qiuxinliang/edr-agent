@@ -30,6 +30,20 @@ function Read-ModuleProbeDiagnostic([string]$Path) {
   } finally { $stream.Dispose() }
 }
 try {
+  . ([scriptblock]::Create([IO.File]::ReadAllText((Join-Path $RepoRoot 'scripts/Observe-LifecycleMaintenanceDrain.ps1'))))
+  $legacy = '[self_protect] watchdog active=1 debugger=0 bus_pct=0 job_win=1 anti_debug_cfg=0 hw_hits=422 dropped=10'
+  $line = $legacy + ' tick_ms=123000 pid=42 born_100ns=133700000000000001 capacity=8192 used=48 pushed=12345 ordinary_rejected=7 p0_rejected=3 cpu_100ns=456'
+  $cost = ' working_set=1048576 read_bytes=18446744074 write_bytes=1250'
+  $flow = Get-LifecycleBusSample ($line+$cost) 42 133700000000000001 0 10
+  Check ($flow.used -eq 48 -and $flow.popped -eq 12297 -and $flow.p0_rejected -eq 3 -and
+    $flow.read_bytes -eq 18446744074 -and $flow.working_set -eq 1048576) 'capture bus flow even when percentage rounds down'
+  $flow = Get-LifecycleBusSample $line 42 133700000000000001 0 10
+  Check ($flow.popped -eq 12297 -and -not $flow.PSObject.Properties['read_bytes']) 'missing costs remain unknown'
+  foreach ($bad in @($legacy, $line.Replace('pid=42','pid=43'), $line.Replace('001 capacity','002 capacity'),
+      $line.Replace('pushed=12345','pushed=1'), $line.Replace('used=48','used=8193'),
+      $line.Replace('p0_rejected=3','p0_rejected=4'), ($line+' pushed=5'), $line.Replace('used=48','used=900'))) {
+    Check ($null -eq (Get-LifecycleBusSample $bad 42 133700000000000001 0 10)) 'reject unbound or inconsistent bus flow'
+  }
   . ([scriptblock]::Create([IO.File]::ReadAllText((Join-Path $RepoRoot 'scripts/Start-LifecycleWindowsPowerShell.ps1'))))
   $tokens=$null; $errors=$null
   $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'scripts/windows_setup_exe_lifecycle_smoke.ps1'),[ref]$tokens,[ref]$errors)

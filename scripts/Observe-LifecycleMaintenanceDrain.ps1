@@ -1,3 +1,26 @@
+# Optional diagnostics. The original percentage and rejection checks below
+# remain authoritative, including for older Agents without per-bus counters.
+function Get-LifecycleBusSample([string]$Line, [long]$ProcessId, [long]$Born100ns,
+    [int]$Percent, [long]$Dropped) {
+  $fields = [ordered]@{}
+  foreach ($pair in [regex]::Matches($Line, ' (tick_ms|pid|born_100ns|capacity|used|pushed|ordinary_rejected|p0_rejected|cpu_100ns|working_set|read_bytes|write_bytes)=(\d+)(?=\s|$)')) {
+    $key = $pair.Groups[1].Value
+    [long]$n = 0
+    if ($fields.Contains($key) -or -not [long]::TryParse($pair.Groups[2].Value, [ref]$n)) { return }
+    $fields[$key] = $n
+  }
+  foreach ($key in 'tick_ms','pid','born_100ns','capacity','used','pushed','ordinary_rejected','p0_rejected','cpu_100ns') {
+    if (-not $fields.Contains($key)) { return }
+  }
+  if ($fields.pid -ne $ProcessId -or $fields.born_100ns -ne $Born100ns -or
+      $fields.capacity -le 0 -or $fields.used -gt $fields.capacity -or $fields.used -gt $fields.pushed -or
+      [Math]::Floor(100.0 * $fields.used / $fields.capacity) -ne $Percent -or
+      $fields.ordinary_rejected + $fields.p0_rejected -ne $Dropped) { return }
+  # Popped counts transfers from the bus, not completed analysis or uploads.
+  $fields['popped'] = $fields.pushed - $fields.used
+  [pscustomobject]$fields
+}
+
 function Invoke-LifecycleMaintenanceDrainObservation(
     [string]$Version, [string]$UpdaterSha256, [string]$BaselineBinarySha256,
     [switch]$ObserveOnly, [switch]$RequirePressure, [switch]$LeaveStopped, [long]$LogOffset = 0,
@@ -58,11 +81,30 @@ function Invoke-LifecycleMaintenanceDrainObservation(
       $lines = ($tail + [Text.Encoding]::ASCII.GetString($buffer,0,$length)) -split "`n"
       $tail = $lines[-1]
       foreach ($line in $lines | Select-Object -SkipLast 1) {
+        if ($line.StartsWith('[self_protect] watchdog bus_snapshot=unavailable')) {
+          $lastLow = $null
+          $ready = $false
+          $samples.Add([pscustomobject]@{elapsed_ms=$clock.ElapsedMilliseconds; watchdog=$true; bus_known=$false})
+          continue
+        }
         if ($line -match '^\[self_protect\] (?:watchdog .*?bus_pct=|event bus usage )(?<used>\d+).*?dropped=(?<drops>\d+)') {
           $pct = [int]$Matches.used
           $drops = [long]$Matches.drops
           $watchdog = $line.StartsWith('[self_protect] watchdog ')
-          $samples.Add([pscustomobject]@{elapsed_ms=$clock.ElapsedMilliseconds; bus_pct=$pct; dropped=$drops; watchdog=$watchdog})
+          $sample = [ordered]@{elapsed_ms=$clock.ElapsedMilliseconds; bus_pct=$pct; dropped=$drops; watchdog=$watchdog}
+          if ($watchdog) {
+            $flow = Get-LifecycleBusSample $line $proc.Id $oldBirth.ToFileTimeUtc() $pct $drops
+            if ($flow) { $sample['bus'] = $flow }
+            elseif ($line.Contains(' tick_ms=')) {
+              # A partial or foreign new-format sample cannot confirm readiness.
+              $sample['bus_known'] = $false
+              $samples.Add([pscustomobject]$sample)
+              $lastLow = $null
+              $ready = $false
+              continue
+            }
+          }
+          $samples.Add([pscustomobject]$sample)
           if ($pct -ge 95) { $receipt.high_pressure_observed = $true }
           if ($pct -gt 0) { $lastLow = $null; $ready = $false }
           if ($watchdog -and $pct -eq 0) {
