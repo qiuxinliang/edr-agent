@@ -17444,6 +17444,20 @@ static void test_context_writer_transaction_reuse(void) {
   compact_exec(db, "PRAGMA foreign_keys=ON;");
   EdrContextStore store; EdrContextWriter writer;
   assert(edr_context_store_open(&store, db) == 0 && store.format == 1);
+  /* A fresh compact table groups the source keys while keeping the
+   * owner/fact order needed to paginate retirement. */
+  assert(compact_scalar(db,
+      "SELECT COUNT(*) FROM pragma_index_list('compact_context_refs') l "
+      "JOIN pragma_index_info(l.name) a ON a.seqno=0 "
+      "JOIN pragma_index_info(l.name) b ON b.seqno=1 "
+      "WHERE l.\"unique\"=1 AND "
+      "((a.name='source_identity' AND b.name='candidate_key') OR "
+      "(a.name='candidate_key' AND b.name='fact_key'));") == 2);
+  assert(compact_scalar(db,
+      "SELECT COUNT(*) FROM pragma_index_info('idx_compact_context_candidate_time');") == 1);
+  assert(compact_scalar(db,
+      "SELECT COUNT(*) FROM pragma_index_info('idx_compact_context_candidate_time') "
+      "WHERE seqno=0 AND name='candidate_key';") == 1);
   context_writer_fact_fixture(db, fact); context_writer_fact_fixture(db, other);
   context_writer_fact_fixture(db, long_fact);
   ContextWriterTrace trace = {0};
@@ -18102,7 +18116,8 @@ static int trace_candidate_read(unsigned event, void *opaque, void *statement, v
     if (state_read && trace->fault == CANDIDATE_READ_STEP_INTERRUPTED)
       sqlite3_interrupt(trace->owner);
   }
-  if (!strcmp(sql, "SELECT context_window_state,event_time_ns,context_post_until_ns "
+  if (!strcmp(sql, "SELECT context_window_state,event_time_ns,context_post_until_ns,"
+                   "context_window_protect_until_active_ms=0 "
                    "FROM p0_candidates WHERE candidate_id=? AND local_retention_state='retained';"))
     ++trace->after_write;
   return 0;
@@ -18265,6 +18280,64 @@ static void test_candidate_state_read_once(void) {
   test_unsetenv("EDR_EVIDENCE_CONTEXT_WINDOW_S");
   edr_local_evidence_cache_test_set_window_recovery_identity(-1);
   edr_local_evidence_cache_test_set_retention_monotonic_ms(-1);
+  edr_local_evidence_cache_test_set_now_unix_ns(0);
+}
+
+static void test_window_activation_write(void) {
+  const int64_t base = INT64_C(1793100000000000000);
+  char path[640];
+  EdrBehaviorRecord candidate;
+  assert(make_test_sqlite_path(path, sizeof(path)) == 0);
+  edr_local_evidence_cache_test_set_now_unix_ns(base);
+  s_test_monotonic_ns = UINT64_C(1000000000);
+  assert(edr_local_evidence_cache_open(path, 8u, 24u) == 0);
+  sqlite3 *db = edr_local_evidence_cache_test_sqlite_connection();
+  init_window_replacement_candidate(&candidate, 0u, base);
+  /* Failure of either protected field must roll back admission and must
+   * not publish the planned window to the next producer. */
+  const char *reject[] = {
+    "CREATE TEMP TRIGGER reject_window BEFORE UPDATE OF context_window_protect_until_active_ms "
+    "ON p0_candidates BEGIN SELECT RAISE(ABORT,'floor denied'); END;",
+    "CREATE TEMP TRIGGER reject_window BEFORE UPDATE OF context_window_state "
+    "ON p0_candidates BEGIN SELECT RAISE(ROLLBACK,'state denied'); END;",
+    "CREATE TEMP TRIGGER reject_window BEFORE UPDATE OF context_window_state "
+    "ON p0_candidates BEGIN SELECT RAISE(IGNORE); END;"
+  };
+  for (size_t i = 0; i < sizeof(reject) / sizeof(reject[0]); ++i) {
+    assert(sqlite3_exec(db, reject[i], NULL, NULL, NULL) == SQLITE_OK);
+    edr_local_evidence_cache_record_behavior(&candidate);
+    assert(sqlite3_get_autocommit(db));
+    assert(compact_scalar(db, "SELECT count(*) FROM p0_candidates") == 0);
+    EdrEvidenceCacheStatus status;
+    edr_local_evidence_cache_get_status(&status);
+    assert(status.context_windows_used == 0u);
+    assert(sqlite3_exec(db, "DROP TRIGGER reject_window;", NULL, NULL, NULL) == SQLITE_OK);
+  }
+  assert(sqlite3_exec(db,
+      "CREATE TEMP TABLE observed(state TEXT, floor_ms INTEGER);"
+      "CREATE TEMP TRIGGER observe_window AFTER UPDATE OF context_window_protect_until_active_ms,"
+      "context_window_state ON p0_candidates BEGIN "
+      "INSERT INTO observed VALUES(NEW.context_window_state,NEW.context_window_protect_until_active_ms); END;",
+      NULL, NULL, NULL) == SQLITE_OK);
+  edr_local_evidence_cache_record_behavior(&candidate);
+  assert(compact_scalar(db, "SELECT count(*) FROM observed") == 1);
+  assert(compact_scalar(db, "SELECT count(*) FROM observed WHERE state='active' AND floor_ms>0") == 1);
+  /* Older unresolved metadata can already carry a frozen floor. Enrich
+   * it without touching that field or dropping a sticky activation gap. */
+  assert(sqlite3_exec(db,
+      "DROP TRIGGER observe_window;"
+      "UPDATE p0_candidates SET context_window_state='identity_unresolved',"
+      "context_window_gap_reason='activation_gap';", NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_exec(db, reject[0], NULL, NULL, NULL) == SQLITE_OK);
+  s_test_monotonic_ns += UINT64_C(1000000000);
+  edr_local_evidence_cache_record_behavior(&candidate);
+  assert(compact_scalar(db,
+      "SELECT count(*) FROM p0_candidates,observed WHERE context_window_state='active' "
+      "AND context_window_gap_reason LIKE 'activation_gap%' "
+      "AND context_window_protect_until_active_ms=floor_ms") == 1);
+  edr_local_evidence_cache_close();
+  s_test_monotonic_ns = UINT64_C(1000000000);
+  cleanup_test_sqlite_path(path);
   edr_local_evidence_cache_test_set_now_unix_ns(0);
 }
 
@@ -18711,6 +18784,7 @@ int main(int argc, char **argv) {
   }
 #endif
   if (argc == 2 && (!strcmp(argv[1], "--window-activation-probe") || !strcmp(argv[1], "--window-activation-contract"))) {
+    if (!strcmp(argv[1], "--window-activation-contract")) test_window_activation_write();
     test_window_activation_gap(!strcmp(argv[1], "--window-activation-contract")); return 0;
   }
 #endif
@@ -18980,6 +19054,7 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("context", test_accounting_generation_reopen());
   RUN_CACHE_CASE("context", test_window_entry_order_and_recovery(1));
   RUN_CACHE_CASE("context", test_candidate_state_read_once());
+  RUN_CACHE_CASE("context", test_window_activation_write());
   RUN_CACHE_CASE("context", test_window_activation_gap(1));
   RUN_CACHE_CASE("context", test_window_recovery_failures_and_frozen_policy());
   RUN_CACHE_CASE("context", test_window_recovery_budget(1));

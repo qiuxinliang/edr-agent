@@ -587,7 +587,7 @@ static struct {
   sqlite3_stmt *cmd_fact_insert;
   sqlite3_stmt *alert_floor_update;
   sqlite3_stmt *window_state_read;
-  sqlite3_stmt *window_floor_update;
+  sqlite3_stmt *window_activate;
   sqlite3_stmt *window_meta_update;
   sqlite3_stmt *clock_read;
   sqlite3_stmt *clock_update;
@@ -668,7 +668,7 @@ static void cache_stmts_finalize_all(void) {
       &s_cached_stmts.cmd_fact_insert,
       &s_cached_stmts.alert_floor_update,
       &s_cached_stmts.window_state_read,
-      &s_cached_stmts.window_floor_update,
+      &s_cached_stmts.window_activate,
       &s_cached_stmts.window_meta_update,
       &s_cached_stmts.clock_read,
       &s_cached_stmts.clock_update,
@@ -10260,20 +10260,34 @@ static int64_t context_window_until(int64_t now_ns) {
 
 /* Queryable owner metadata is bounded by one candidate and two exact process
  * tuples. No payload copy, extra queue, or automatic upload is introduced. */
-static int window_metadata_set(const char *id, const char *state,
-                               const char *spec, const char *gap) {
-  sqlite3_stmt *st = cache_stmt_get(&s_cached_stmts.window_meta_update,
-      "UPDATE p0_candidates SET context_window_state=?1,"
-      "context_window_spec=CASE WHEN ?2 IS NULL THEN context_window_spec ELSE ?2 END,"
-      "context_window_gap_reason=" WINDOW_METADATA_GAP_SQL " WHERE candidate_id=?4;");
+static int window_metadata_update(const char *id, const char *state,
+                                  const char *spec, const char *gap, sqlite3_int64 floor_ms) {
+#define WINDOW_METADATA_SET_SQL \
+    "UPDATE p0_candidates SET context_window_state=?1," \
+    "context_window_spec=CASE WHEN ?2 IS NULL THEN context_window_spec ELSE ?2 END," \
+    "context_window_gap_reason=" WINDOW_METADATA_GAP_SQL
+  /* Freeze the floor and activate the same owner in a single row change.
+   * Recovery and interruption must never set or renew a frozen floor. */
+  sqlite3_stmt *st = floor_ms ?
+      cache_stmt_get(&s_cached_stmts.window_activate, WINDOW_METADATA_SET_SQL
+          ",context_window_protect_until_active_ms=?5 "
+          "WHERE candidate_id=?4 AND context_window_protect_until_active_ms=0;") :
+      cache_stmt_get(&s_cached_stmts.window_meta_update, WINDOW_METADATA_SET_SQL
+          " WHERE candidate_id=?4;");
+#undef WINDOW_METADATA_SET_SQL
   const char *stage = "prepare";
   int rc = st ? SQLITE_OK : sqlite3_errcode(s_db);
   if (st) {
-    bind_text(st, 1, state);
-    if (spec) bind_text(st, 2, spec); else sqlite3_bind_null(st, 2);
-    bind_text(st, 3, gap); bind_text(st, 4, id);
-    stage = "update";
-    rc = sqlite3_step(st);
+    stage = "bind";
+    rc = sqlite3_bind_text(st, 1, state ? state : "", -1, SQLITE_TRANSIENT);
+    if (rc == SQLITE_OK) rc = sqlite3_bind_text(st, 2, spec, -1, SQLITE_TRANSIENT);
+    if (rc == SQLITE_OK) rc = sqlite3_bind_text(st, 3, gap ? gap : "", -1, SQLITE_TRANSIENT);
+    if (rc == SQLITE_OK) rc = sqlite3_bind_text(st, 4, id ? id : "", -1, SQLITE_TRANSIENT);
+    if (rc == SQLITE_OK && floor_ms) rc = sqlite3_bind_int64(st, 5, floor_ms);
+    if (rc == SQLITE_OK) {
+      stage = "update";
+      rc = sqlite3_step(st);
+    }
   }
   int ok = rc == SQLITE_DONE && sqlite3_changes(s_db) == 1;
   if (!ok) {
@@ -10293,6 +10307,11 @@ static int window_metadata_set(const char *id, const char *state,
   }
   cache_stmt_release(st);
   return ok ? 0 : rc;
+}
+
+static int window_metadata_set(const char *id, const char *state,
+                               const char *spec, const char *gap) {
+  return window_metadata_update(id, state, spec, gap, 0);
 }
 
 /* A shorter SQLite record is not necessarily cheaper: crossing from overflow
@@ -10508,13 +10527,16 @@ static int sqlite_prepare_context_window(const EdrBehaviorRecord *r, const char 
   const int high_signal = evidence_is_high_signal_record(r, is_alert_context);
   const int routine = evidence_is_routine_non_alert_candidate(r, is_alert_context);
   st = cache_stmt_get(&s_cached_stmts.window_state_read,
-      "SELECT context_window_state,event_time_ns,context_post_until_ns "
+      "SELECT context_window_state,event_time_ns,context_post_until_ns,"
+      "context_window_protect_until_active_ms=0 "
       "FROM p0_candidates WHERE candidate_id=? AND local_retention_state='retained';");
   if (!st) return -1;
   bind_text(st, 1, id);
   if (sqlite3_step(st) != SQLITE_ROW) { cache_stmt_release(st); return -1; }
   copy_s(state, sizeof(state), (const char *)sqlite3_column_text(st, 0));
-  from = sqlite3_column_int64(st, 1); until = sqlite3_column_int64(st, 2); cache_stmt_release(st); st = NULL;
+  from = sqlite3_column_int64(st, 1); until = sqlite3_column_int64(st, 2);
+  int freeze_floor = sqlite3_column_int(st, 3);
+  cache_stmt_release(st);
   /* Active, interrupted and expired obligations are terminal to replay. An
    * active obligation was already published by its commit or startup restore. */
   if (strcmp(state, "unknown") && strcmp(state, "identity_unresolved")) {
@@ -10571,22 +10593,19 @@ static int sqlite_prepare_context_window(const EdrBehaviorRecord *r, const char 
    * Downtime or failed live verification cannot turn a wall-clock jump into
    * permission to retire evidence before its original active duration. */
   uint64_t duration_ms = ((uint64_t)until - (uint64_t)from) / 1000000u;
-  if (!duration_ms || s_retention_clock.pending_ms > (uint64_t)INT64_MAX - duration_ms ||
-      !(st = cache_stmt_get(&s_cached_stmts.window_floor_update,
-          "UPDATE p0_candidates SET context_window_protect_until_active_ms=?1 "
-          "WHERE candidate_id=?2 AND context_window_protect_until_active_ms=0;"))) {
+  if (!duration_ms || s_retention_clock.pending_ms > (uint64_t)INT64_MAX - duration_ms) {
     cJSON_free(spec); return -1;
   }
-  sqlite3_bind_int64(st, 1, (sqlite3_int64)(s_retention_clock.pending_ms + duration_ms)); bind_text(st, 2, id);
-  int floor_rc = sqlite3_step(st); cache_stmt_release(st);
-  if (floor_rc != SQLITE_DONE) { cJSON_free(spec); return -1; }
+  sqlite3_int64 floor_ms = freeze_floor ?
+      (sqlite3_int64)(s_retention_clock.pending_ms + duration_ms) : 0;
   const char *gap = identity_gap[0] ? identity_gap : existing ? "legacy_activation_gap" : "";
   char combined_gap[80];
   if (activation_gap) {
     snprintf(combined_gap, sizeof(combined_gap), "activation_gap%s%s", gap[0] ? "+" : "", gap);
     gap = combined_gap;
   }
-  int rc = spec && strlen(spec) <= 1024u ? window_metadata_set(id, "active", spec, gap) : -1;
+  int rc = spec && strlen(spec) <= 1024u ?
+      window_metadata_update(id, "active", spec, gap, floor_ms) : -1;
   cJSON_free(spec);
   return rc ? rc : plan_context_window_slots(plan);
 }
