@@ -3754,10 +3754,70 @@ static int policy_table(FILE *out, toml_table_t *table, const char *section,
 }
 
 #ifdef _WIN32
+/* Existing files can be stricter than installer defaults (including an
+ * unprotected, explicit read-only Administrators ACE on last_good_agent.toml).
+ * For new files ask Windows for the effective child ACL, without creating a
+ * readable placeholder. Only plain allow lists can safely be intersected. */
+static int config_limit_acl(const char *path, PACL requested) {
+  GENERIC_MAPPING mapping = {FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
+  PSECURITY_DESCRIPTOR sd = NULL, parent = NULL;
+  DWORD status = GetNamedSecurityInfoA((LPSTR)path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                       NULL, NULL, NULL, NULL, &sd);
+  HANDLE token = NULL;
+  union { TOKEN_USER user; BYTE bytes[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]; } caller;
+  BOOL console = requested->AceCount == 3;
+  DWORD used;
+  BOOL present, defaulted;
+  PACL prior = NULL;
+  int ok = 0;
+  if (status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND) return 0;
+  if (status == ERROR_FILE_NOT_FOUND) {
+    char dir[2304], *name = NULL;
+    DWORD n = GetFullPathNameA(path, sizeof(dir), dir, &name);
+    if (!n || n >= sizeof(dir) || !name) return 0;
+    if (name > dir + 1 && name[-2] != ':') --name;
+    *name = 0;
+    if (GetNamedSecurityInfoA(dir, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                              NULL, NULL, NULL, NULL, &parent) != ERROR_SUCCESS ||
+        !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) ||
+        !CreatePrivateObjectSecurity(parent, NULL, &sd, FALSE, token, &mapping)) goto done;
+  }
+  if (console && ((!token && !OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) ||
+                  !GetTokenInformation(token, TokenUser, &caller, sizeof(caller), &used))) goto done;
+  if (!GetSecurityDescriptorDacl(sd, &present, &prior, &defaulted) || !present ||
+      !prior || !IsValidAcl(prior)) goto done;
+  for (DWORD i = requested->AceCount; i > 0; --i) {
+    ACCESS_ALLOWED_ACE *grant = NULL;
+    DWORD mask = 0;
+    if (!GetAce(requested, i - 1, (void **)&grant)) goto done;
+    for (DWORD j = 0; j < prior->AceCount; ++j) {
+      ACCESS_ALLOWED_ACE *entry = NULL;
+      if (!GetAce(prior, j, (void **)&entry) ||
+          entry->Header.AceType != ACCESS_ALLOWED_ACE_TYPE) goto done;
+      if (entry->Header.AceFlags & INHERIT_ONLY_ACE) continue;
+      if (EqualSid(&entry->SidStart, &grant->SidStart) ||
+          (console && i == 3 && EqualSid(&entry->SidStart, caller.user.User.Sid))) mask |= entry->Mask;
+    }
+    MapGenericMask(&mask, &mapping);
+    grant->Mask &= mask;
+    /* The service or console owner must be able to read back its recovery file. */
+    if (i == (console ? 3u : 1u) && !(grant->Mask & FILE_READ_DATA)) goto done;
+    if (!grant->Mask && !DeleteAce(requested, i - 1)) goto done;
+  }
+  ok = requested->AceCount > 0;
+done:
+  if (token) CloseHandle(token);
+  if (parent) {
+    LocalFree(parent);
+    if (sd) DestroyPrivateObjectSecurity(&sd);
+  } else if (sd) LocalFree(sd);
+  return ok;
+}
+
 /* MoveFileEx keeps the replacement's security descriptor. Apply the installer's
  * protected DACL at CREATE_NEW, before any credential is written. Only a
  * non-elevated console process also needs access as the owner of its file. */
-static int config_create_private(const char *tmp) {
+static int config_create_private(const char *path, const char *tmp) {
   BYTE admins[SECURITY_MAX_SID_SIZE];
   DWORD size = sizeof(admins);
   BOOL elevated = FALSE;
@@ -3775,6 +3835,13 @@ static int config_create_private(const char *tmp) {
     errno = EACCES;
     return -1;
   }
+  if (!GetSecurityDescriptorDacl(sd, &present, &expected, &defaulted) || !present || !expected ||
+      !config_limit_acl(path, expected)) {
+    LocalFree(sd);
+    fprintf(stderr, "[config] cannot preserve the file ACL during replacement\n");
+    errno = EACCES;
+    return -1;
+  }
   SECURITY_ATTRIBUTES sa = {sizeof(sa), sd, FALSE};
   /* The policy parser reopens the temporary file read-only for validation. */
   HANDLE file = CreateFileA(tmp, GENERIC_WRITE | READ_CONTROL, FILE_SHARE_READ,
@@ -3788,8 +3855,7 @@ static int config_create_private(const char *tmp) {
   }
   /* A file system without persistent ACLs may ignore the descriptor. Verify
    * the opened object, not a second path lookup, before handing it to stdio. */
-  int ok = GetSecurityDescriptorDacl(sd, &present, &expected, &defaulted) && present && expected &&
-           GetSecurityInfo(file, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+  int ok = GetSecurityInfo(file, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
                            NULL, NULL, &acl, NULL, &actual) == ERROR_SUCCESS &&
            GetSecurityDescriptorControl(actual, &control, &revision) && (control & SE_DACL_PROTECTED) &&
            acl && IsValidAcl(acl) && acl->AceCount == expected->AceCount;
@@ -3822,7 +3888,7 @@ FILE *edr_config_atomic_open(const char *path, char *tmp, size_t cap) {
 #endif
     if (snprintf(tmp, cap, "%s.tmp.%d.%u", path, pid, ++serial) >= (int)cap) return NULL;
 #ifdef _WIN32
-    fd = config_create_private(tmp);
+    fd = config_create_private(path, tmp);
 #else
     fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0600);
 #endif

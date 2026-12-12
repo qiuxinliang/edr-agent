@@ -13,7 +13,7 @@
 
 void edr_win_listen_apply_config(const EdrConfig *cfg) { (void)cfg; }
 
-static void assert_config_acl(const char *path) {
+static void assert_config_acl(const char *path, DWORD admin_mask) {
   PSECURITY_DESCRIPTOR sd = NULL;
   PACL acl = NULL;
   SECURITY_DESCRIPTOR_CONTROL control;
@@ -30,8 +30,8 @@ static void assert_config_acl(const char *path) {
     ACCESS_ALLOWED_ACE *ace = NULL;
     assert(GetAce(acl, i, (void **)&ace));
     assert(ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE && !ace->Header.AceFlags);
-    assert(ace->Mask == FILE_ALL_ACCESS);
     PSID sid = &ace->SidStart;
+    assert(ace->Mask == (IsWellKnownSid(sid, WinBuiltinAdministratorsSid) ? admin_mask : FILE_ALL_ACCESS));
     if (IsWellKnownSid(sid, WinLocalSystemSid)) ++system;
     else if (IsWellKnownSid(sid, WinBuiltinAdministratorsSid)) {
       assert(CheckTokenMembership(NULL, sid, &elevated));
@@ -44,6 +44,35 @@ static void assert_config_acl(const char *path) {
   assert(system == 1 && admins == 1 && owner == !elevated);
   LocalFree(owner_rights);
   LocalFree(sd);
+}
+
+static void test_stricter_backup_acl(const char *primary, const char *lkg) {
+  BYTE admins[SECURITY_MAX_SID_SIZE];
+  DWORD size = sizeof(admins);
+  BOOL elevated;
+  PSECURITY_DESCRIPTOR sd = NULL;
+  char before[80], after[80];
+  assert(CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, admins, &size));
+  assert(CheckTokenMembership(NULL, admins, &elevated));
+  if (!elevated) return;
+  /* An explicit RX grant may exist without the protected flag. */
+  assert(ConvertStringSecurityDescriptorToSecurityDescriptorA(
+      "D:(A;;FA;;;SY)(A;;0x1200a9;;;BA)", SDDL_REVISION_1, &sd, NULL));
+  assert(SetFileSecurityA(lkg, DACL_SECURITY_INFORMATION, sd));
+  LocalFree(sd);
+  for (int i = 0; i < 2; ++i) {
+    assert(edr_config_atomic_copy(primary, lkg) == 0);
+    assert_config_acl(lkg, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE);
+  }
+  /* An unsupported deny list must not be replaced with broader defaults. */
+  assert(ConvertStringSecurityDescriptorToSecurityDescriptorA(
+      "D:P(D;;FW;;;AN)(A;;FA;;;SY)(A;;FA;;;BA)", SDDL_REVISION_1, &sd, NULL));
+  assert(SetFileSecurityA(lkg, DACL_SECURITY_INFORMATION, sd));
+  LocalFree(sd);
+  edr_config_fingerprint(lkg, before, sizeof(before));
+  assert(edr_config_atomic_copy(primary, lkg) != 0);
+  edr_config_fingerprint(lkg, after, sizeof(after));
+  assert(before[0] && !strcmp(before, after));
 }
 #endif
 
@@ -470,8 +499,8 @@ static void test_effective_policy_survives_restart_and_recovery(void) {
   assert(edr_config_save_effective_policy(primary, primary, &live) == 0);
   assert(edr_config_atomic_copy(primary, lkg) == 0);
 #ifdef _WIN32
-  assert_config_acl(primary);
-  assert_config_acl(lkg);
+  assert_config_acl(primary, FILE_ALL_ACCESS);
+  assert_config_acl(lkg, FILE_ALL_ACCESS);
 #endif
   assert(edr_config_load(primary, &loaded) == EDR_OK);
   assert(loaded.upload.batch_max_events == 456);
@@ -514,13 +543,13 @@ static void test_effective_policy_survives_restart_and_recovery(void) {
   edr_config_fingerprint(primary, before, sizeof(before));
 #ifdef _WIN32
   assert(edr_config_atomic_copy(primary, lkg) == 0);
-  assert_config_acl(primary);
-  assert_config_acl(lkg);
+  assert_config_acl(primary, FILE_ALL_ACCESS);
+  assert_config_acl(lkg, FILE_ALL_ACCESS);
   /* A failed replacement must not expose credentials or change the prior file. */
   char tmp[256];
   FILE *pending = edr_config_atomic_open(primary, tmp, sizeof(tmp));
   assert(pending);
-  assert_config_acl(tmp);
+  assert_config_acl(tmp, FILE_ALL_ACCESS);
   assert(fputs("incomplete", pending) >= 0);
   assert(edr_config_atomic_finish(pending, tmp, primary, 1) != 0);
   assert(GetFileAttributesA(tmp) == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND);
@@ -528,7 +557,7 @@ static void test_effective_policy_survives_restart_and_recovery(void) {
   assert(held != INVALID_HANDLE_VALUE);
   assert(edr_config_save_effective_policy(primary, primary, &loaded) != 0);
   CloseHandle(held);
-  assert_config_acl(primary);
+  assert_config_acl(primary, FILE_ALL_ACCESS);
 #endif
   assert(edr_config_save_effective_policy("missing-policy-source", primary, &loaded) != 0);
   edr_config_fingerprint(primary, after, sizeof(after));
@@ -547,7 +576,8 @@ static void test_effective_policy_survives_restart_and_recovery(void) {
   loaded.command.signing_public_key_pem[4] = '"';
   assert(edr_config_save_effective_policy(lkg, primary, &loaded) == 0);
 #ifdef _WIN32
-  assert_config_acl(primary);
+  assert_config_acl(primary, FILE_ALL_ACCESS);
+  test_stricter_backup_acl(primary, lkg);
 #endif
   assert(edr_config_load(primary, &live) == EDR_OK);
   assert(!strcmp(live.command.signing_public_key_pem, loaded.command.signing_public_key_pem));
