@@ -368,7 +368,10 @@ void edr_local_baseline_evaluate_with_delay(EdrLocalBaselineEngine *eng,
    * While FROZEN_SUSPICIOUS_DRIFT, require sustained trusted clean traffic
    * across a bounded cooldown before resetting PHT and resuming adaptation. */
   if (eng->state == EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT) {
-    if (obs->hard_ioa_score > 0.0f || !obs->signer_trusted || out->total_score >= 0.35f) {
+    if (obs->hard_ioa_score > 0.0f) out->recovery_reset = EDR_BASELINE_RESET_HARD_IOA;
+    else if (!obs->signer_trusted) out->recovery_reset = EDR_BASELINE_RESET_UNTRUSTED;
+    else if (out->total_score >= 0.35f) out->recovery_reset = EDR_BASELINE_RESET_SCORE;
+    if (out->recovery_reset != EDR_BASELINE_RESET_NONE) {
       eng->frozen_clean_streak = 0u;
       eng->frozen_since_ns = obs->event_ns;
     } else {
@@ -495,6 +498,11 @@ size_t edr_local_baseline_rollback_on_alert(EdrLocalBaselineEngine *eng, int64_t
 
 EdrBaselineState edr_local_baseline_get_state(const EdrLocalBaselineEngine *eng) {
   return eng ? eng->state : EDR_BASELINE_STATE_WARMING_UP;
+}
+
+uint32_t edr_local_baseline_frozen_streak(const EdrLocalBaselineEngine *eng, int64_t *since_ns) {
+  if (since_ns) *since_ns = eng ? eng->frozen_since_ns : 0;
+  return eng ? eng->frozen_clean_streak : 0u;
 }
 
 uint32_t edr_local_baseline_matured_samples(const EdrLocalBaselineEngine *eng) {

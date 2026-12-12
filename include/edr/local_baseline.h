@@ -58,6 +58,14 @@ typedef struct {
   uint8_t maintenance_or_signed_update;  /* 1=24h 内合法软件更新或 IT 维护窗 */
 } EdrBaselineObservation;
 
+/* First failed recovery condition, distinct from entering the frozen state. */
+typedef enum {
+  EDR_BASELINE_RESET_NONE = 0,
+  EDR_BASELINE_RESET_HARD_IOA,
+  EDR_BASELINE_RESET_UNTRUSTED,
+  EDR_BASELINE_RESET_SCORE
+} EdrBaselineReset;
+
 typedef struct {
   float total_score;
   float hst_score;
@@ -68,6 +76,7 @@ typedef struct {
   uint8_t drift_triggered;
   uint8_t hard_prior_shortcircuit;
   uint8_t admitted_to_staging;
+  EdrBaselineReset recovery_reset;
 } EdrBaselineVerdict;
 
 typedef struct EdrLocalBaselineEngine EdrLocalBaselineEngine;
@@ -99,6 +108,7 @@ size_t edr_local_baseline_rollback_on_alert_window(EdrLocalBaselineEngine *eng,
                                                    int64_t rollback_window_ns);
 
 EdrBaselineState edr_local_baseline_get_state(const EdrLocalBaselineEngine *eng);
+uint32_t edr_local_baseline_frozen_streak(const EdrLocalBaselineEngine *eng, int64_t *since_ns);
 uint32_t edr_local_baseline_matured_samples(const EdrLocalBaselineEngine *eng);
 
 /* 独立 Sidecar 原子检查点持久化（临时文件 + rename，带 magic/version/FNV-64 完整性校验） */

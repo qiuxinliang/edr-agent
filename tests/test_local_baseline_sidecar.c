@@ -73,12 +73,66 @@ int main(void) {
   (void)remove("/tmp/test_local_baseline_sidecar.db-wal");
   (void)remove("/tmp/test_local_baseline_sidecar.db-shm");
 
-  /* 4. Runtime facade lifecycle (init -> benign feed -> tick -> snapshot -> on_alert -> shutdown) */
-  const char *fake_ev = "/tmp/local_evidence_cache.db";
+  /* Attribute recovery resets without modifying the stored engine or trusting
+   * a high score. Only the current streak and its origin survive restart. */
+  const char *cache = "/tmp/local_evidence_cache.db";
   (void)remove("/tmp/local_baseline.db");
   (void)remove("/tmp/local_baseline.db-wal");
   (void)remove("/tmp/local_baseline.db-shm");
-  assert(edr_local_baseline_runtime_init(fake_ev, "win11-arm64-test") == 0);
+  assert(edr_local_baseline_runtime_init(cache, "recovery-test") == 0);
+  for (int i = 0; i < 40; i++) {
+    memset(&obs, 0, sizeof(obs));
+    obs.event_ns = t0 + (int64_t)i * 1000000000LL;
+    obs.hard_ioa_score = (i < 15) ? 0.05f : 0.85f;
+    assert(edr_local_baseline_runtime_evaluate(&obs, &v) == 0);
+  }
+  assert(v.state == EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT);
+  assert(v.recovery_reset == EDR_BASELINE_RESET_HARD_IOA);
+  EdrLocalBaselineRuntimeStats before, after;
+  assert(edr_local_baseline_runtime_get_stats(&before) == 0 && before.reset_hard_ioa > 0);
+  obs.hard_ioa_score = 0.0f;
+  obs.event_ns++;
+  assert(edr_local_baseline_runtime_evaluate(&obs, &v) == 0);
+  assert(v.recovery_reset == EDR_BASELINE_RESET_UNTRUSTED);
+  obs.signer_trusted = 1u;
+  obs.cms_present[EDR_CMS_CH_UNSIGNED_DLL] = 1u;
+  obs.cms_keys[EDR_CMS_CH_UNSIGNED_DLL] = 0xfeedfaceULL;
+  obs.static_heur_score = 1.0f;
+  obs.event_ns++;
+  assert(edr_local_baseline_runtime_evaluate(&obs, &v) == 0);
+  assert(v.recovery_reset == EDR_BASELINE_RESET_SCORE);
+  int64_t alert_ns = obs.event_ns + 1;
+  edr_local_baseline_runtime_on_alert(alert_ns);
+  memset(&obs, 0, sizeof(obs));
+  obs.signer_trusted = 1u;
+  for (int i = 1; i <= 63; i++) {
+    obs.event_ns = alert_ns + (int64_t)i * 30000000000LL;
+    assert(edr_local_baseline_runtime_evaluate(&obs, &v) == 0);
+    assert(v.recovery_reset == EDR_BASELINE_RESET_NONE && !v.admitted_to_staging);
+  }
+  assert(edr_local_baseline_runtime_get_stats(&after) == 0);
+  assert(after.reset_alert == 1 && after.reset_untrusted == 1 && after.reset_score == 1);
+  assert(after.reset_hard_ioa == before.reset_hard_ioa);
+  assert(after.frozen_clean_streak == 63 && after.frozen_since_ns == alert_ns);
+  (void)edr_local_baseline_runtime_tick((int64_t)time(NULL) * 1000000000LL + 901000000000LL);
+  edr_local_baseline_runtime_shutdown();
+  assert(edr_local_baseline_runtime_init(cache, "recovery-test") == 0);
+  assert(edr_local_baseline_runtime_get_stats(&after) == 0);
+  assert(after.reset_alert == 0 && after.reset_untrusted == 0 &&
+         after.reset_score == 0 && after.reset_hard_ioa == 0);
+  assert(after.frozen_clean_streak == 63 && after.frozen_since_ns == alert_ns);
+  obs.event_ns += 30000000000LL;
+  assert(edr_local_baseline_runtime_evaluate(&obs, &v) == 0);
+  assert(v.state == EDR_BASELINE_STATE_ADAPTIVE_ACTIVE);
+  assert(edr_local_baseline_runtime_get_stats(&after) == 0);
+  assert(after.frozen_clean_streak == 0 && after.frozen_since_ns == 0);
+  edr_local_baseline_runtime_shutdown();
+
+  /* 4. Runtime facade lifecycle (init -> benign feed -> tick -> snapshot -> on_alert -> shutdown) */
+  (void)remove("/tmp/local_baseline.db");
+  (void)remove("/tmp/local_baseline.db-wal");
+  (void)remove("/tmp/local_baseline.db-shm");
+  assert(edr_local_baseline_runtime_init(cache, "win11-arm64-test") == 0);
   int64_t rt_now = (int64_t)time(NULL) * 1000000000LL;
   for (int i = 0; i < 20; i++) {
     memset(&obs, 0, sizeof(obs));
