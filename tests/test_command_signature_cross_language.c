@@ -34,5 +34,12 @@ int main(int argc, char **argv) {
   if(edr_command_signature_verify(id,"restore_host",payload,payload_len,&m,&policy,reason,sizeof(reason)))return 6;
   EdrSoarCommandMeta timebad=m; timebad.issued_at_unix_ms++; if(edr_command_signature_verify(id,type,payload,payload_len,&timebad,&policy,reason,sizeof(reason)))return 7;
   EdrSoarCommandMeta sigbad=m; sigbad.idempotency_key[strlen(sigbad.idempotency_key)-1] = sigbad.idempotency_key[strlen(sigbad.idempotency_key)-1]=='A'?'B':'A'; if(edr_command_signature_verify(id,type,payload,payload_len,&sigbad,&policy,reason,sizeof(reason)))return 8;
+  /* An Ed25519 raw URL encoding has four unused low bits. Vary only
+   * those bits, keeping all 64 decoded signature bytes identical. */
+  EdrSoarCommandMeta alias = m;
+  char *tail = alias.idempotency_key + strlen(alias.idempotency_key) - 1;
+  if (!strchr("AQgw", *tail)) return 10;
+  ++*tail;
+  if (edr_command_signature_verify(id,type,payload,payload_len,&alias,&policy,reason,sizeof(reason))) return 11;
   cJSON_Delete(j); puts("command_signature_cross_language: PASS"); return 0;
 }
