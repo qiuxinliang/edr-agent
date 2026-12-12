@@ -1302,7 +1302,10 @@ static int p0_process_evidence_candidate(const EdrBehaviorRecord *br) {
   if (!br || br->type != EDR_EVENT_PROCESS_CREATE) return 0;
   /* Keep optional hash/signature work on its existing interest surface.
    * Waiting for an incomplete command must not itself start a file scan. */
-  if (edr_p0_rule_ir_br_matches_any(br)) return 1;
+  int matched = edr_p0_rule_ir_br_matches_any(br);
+  if (edr_validation_trace_enabled())
+    edr_validation_trace_event(br, "p0_process_precheck", matched ? "matched" : "no_match");
+  if (matched) return 1;
   return edr_p0_rule_ir_is_interesting_process_name(br->process_name) ||
          edr_p0_rule_ir_is_interesting_process_name(br->exe_path) ||
          edr_p0_rule_ir_is_interesting_process_name(br->image_path_canonical);
@@ -1796,6 +1799,8 @@ static void process_enriched_record(EdrBehaviorRecord br, const EdrEventSlot *sl
         edr_local_evidence_cache_resolve_commands(
             &br, &command_facts.subject, &command_facts.parent);
         command_facts_resolved = 1;
+        if (edr_validation_trace_enabled())
+          edr_validation_trace_event(&br, "p0_full_evaluation", "evidence_gate");
         if (!edr_p0_rule_ir_evaluate_record(&br, &command_facts, &evaluation)) {
           /* Failure is not a predicate miss or evidence invalidity. Preserve
            * the source and report the first failure without evaluating again. */

@@ -31,6 +31,7 @@
 #include "edr/attack_surface_report.h"
 #include "edr/collector.h"
 #include "collector_health_json.h"
+#include "etw_loss.h"
 #include "evidence_cache_health_json.h"
 #include "queue_retention_health_json.h"
 #include "edr/command.h"
@@ -705,6 +706,7 @@ static int edr_agent_replace_file(const char *src, const char *dst) {
 
 struct EdrAgent {
   EdrEventBus *event_bus;
+  EdrEtwLossCursor etw_loss;
   char *config_path;
   EdrConfig cfg;
   struct {
@@ -2659,7 +2661,6 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
 #endif
   if (agent && agent->cfg.agent.tenant_id[0] && agent->cfg.agent.endpoint_id[0] &&
       strcmp(agent->cfg.agent.endpoint_id, "auto") != 0) {
-    static uint64_t s_gap_prev_etw_lost;
     static uint64_t s_gap_prev_bus_dropped;
     static int64_t s_gap_prev_poll_ns;
     static int s_gap_audit_recorded;
@@ -2669,13 +2670,18 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
         : (int64_t)time(NULL) * 1000000000LL;
     int64_t gap_from_ns = s_gap_prev_poll_ns > 0 && s_gap_prev_poll_ns <= gap_now_ns
         ? s_gap_prev_poll_ns : gap_now_ns;
-    uint64_t etw_total_lost = ch.etw_events_lost + ch.etw_buffers_lost;
-    if (etw_total_lost > s_gap_prev_etw_lost) {
-      (void)edr_local_evidence_cache_record_coverage_gap(
-          "etw_session", "etw_buffer_loss", agent->cfg.agent.tenant_id,
-          agent->cfg.agent.endpoint_id, 0u, 0u, 0u, gap_from_ns, gap_now_ns,
-          etw_total_lost - s_gap_prev_etw_lost, 1, "");
-      s_gap_prev_etw_lost = etw_total_lost;
+    EdrEtwLossCursor next_etw = agent->etw_loss;
+    int64_t etw_from_ns;
+    int etw_exact;
+    uint64_t etw_count = edr_etw_loss_observe(
+        &next_etw, &ch, gap_now_ns, &etw_from_ns, &etw_exact);
+    if (!etw_count || edr_local_evidence_cache_record_coverage_gap(
+            "etw_session", "etw_buffer_loss", agent->cfg.agent.tenant_id,
+            agent->cfg.agent.endpoint_id, 0u, 0u, 0u, etw_from_ns, gap_now_ns,
+            etw_count, etw_exact, "") == 0) {
+      agent->etw_loss = next_etw;
+    } else {
+      fprintf(stderr, "[health] ETW coverage gap not persisted, retaining last successful sample\n");
     }
     if (ch.queue_dropped > s_gap_prev_bus_dropped) {
       (void)edr_local_evidence_cache_record_coverage_gap(
@@ -2876,8 +2882,8 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
                                       sizeof(queue_retention_json)) != 0)
     snprintf(queue_retention_json, sizeof(queue_retention_json), "{\"accounting_available\":false}");
   edr_storage_queue_enforcement_terminal_get_metrics(&terminal_journal_metrics);
-  if (edr_local_evidence_cache_context_ref_write_sources_json(
-          context_ref_sources_json, sizeof(context_ref_sources_json)) < 0) {
+  if (edr_local_evidence_cache_context_ref_write_sources_json_from_status(
+          &evidence_status, context_ref_sources_json, sizeof(context_ref_sources_json)) < 0) {
     snprintf(context_ref_sources_json, sizeof(context_ref_sources_json), "{}");
   }
   char evidence_health_json[EDR_EVIDENCE_HEALTH_JSON_BYTES];
@@ -3038,7 +3044,9 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
         "\"metadata_gate\":{\"healthy\":%s,\"reason\":\"%s\",\"staged\":%llu,\"coalesced\":%llu,\"enqueue_attempts\":%llu,\"queue_rejected\":%llu,\"durable_successes\":%llu,\"durable_failures\":%llu,\"retry_attempts\":%llu,\"paused_events\":%llu,\"epoch_restart_attempts\":%llu,\"epoch_restart_successes\":%llu,\"epoch_restart_failures\":%llu,\"recovery_episodes\":%llu,\"post_reset_recovery\":{\"bindings\":%llu,\"failures\":%llu,\"reason\":\"%s\"}},"
         "\"kernel_file_start_key\":{\"requested\":%s,\"enabled\":%s,"
         "\"enable_failures\":%llu,\"reason\":\"%s\"}},"
-        "\"process_identity\":{\"missing_create\":%llu,\"collector_cache_hits\":%llu,"
+        "\"process_identity\":{\"audit_seen\":%llu,\"audit_before_kernel\":%llu,\"audit_merged\":%llu,"
+        "\"audit_missing\":%llu,\"audit_backpressure\":%llu,\"kernel_backpressure\":%llu,"
+        "\"missing_create\":%llu,\"collector_cache_hits\":%llu,"
         "\"collector_cache_misses\":%llu,\"snapshot_hits\":%llu,\"snapshot_misses\":%llu,"
         "\"snapshot_rejects\":%llu,\"exit_invalid\":%llu,\"exit_duplicate\":%llu,\"exit_conflict\":%llu,"
         "\"pending_exits\":%u,\"pending_exits_stored\":%llu,\"pending_exits_applied\":%llu,"
@@ -3277,6 +3285,12 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
         ch.kernel_file_start_key_enabled ? "true" : "false",
         (unsigned long long)ch.kernel_file_start_key_enable_failures,
         ch.kernel_file_start_key_reason[0] ? ch.kernel_file_start_key_reason : "not_requested",
+        (unsigned long long)process_coalescer_metrics.audit_seen,
+        (unsigned long long)process_coalescer_metrics.audit_before_kernel,
+        (unsigned long long)process_coalescer_metrics.audit_merged,
+        (unsigned long long)process_coalescer_metrics.audit_missing,
+        (unsigned long long)process_coalescer_metrics.security_backpressure,
+        (unsigned long long)process_coalescer_metrics.kernel_backpressure,
         (unsigned long long)ch.process_create_missing_identity,
         (unsigned long long)ch.process_identity_cache_hits,
         (unsigned long long)ch.process_identity_cache_misses,
@@ -3739,7 +3753,9 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
       "\"metadata_gate\":{\"healthy\":%s,\"reason\":\"%s\",\"staged\":%llu,\"coalesced\":%llu,\"enqueue_attempts\":%llu,\"queue_rejected\":%llu,\"durable_successes\":%llu,\"durable_failures\":%llu,\"retry_attempts\":%llu,\"paused_events\":%llu,\"epoch_restart_attempts\":%llu,\"epoch_restart_successes\":%llu,\"epoch_restart_failures\":%llu,\"recovery_episodes\":%llu,\"post_reset_recovery\":{\"bindings\":%llu,\"failures\":%llu,\"reason\":\"%s\"}},"
       "\"kernel_file_start_key\":{\"requested\":%s,\"enabled\":%s,"
       "\"enable_failures\":%llu,\"reason\":\"%s\"}},"
-      "\"process_identity\":{\"missing_create\":%llu,\"collector_cache_hits\":%llu,"
+      "\"process_identity\":{\"audit_seen\":%llu,\"audit_before_kernel\":%llu,\"audit_merged\":%llu,"
+      "\"audit_missing\":%llu,\"audit_backpressure\":%llu,\"kernel_backpressure\":%llu,"
+      "\"missing_create\":%llu,\"collector_cache_hits\":%llu,"
       "\"collector_cache_misses\":%llu,\"snapshot_hits\":%llu,\"snapshot_misses\":%llu,"
       "\"snapshot_rejects\":%llu,\"cache_entries\":%u,\"cache_puts\":%llu,"
       "\"cache_updates\":%llu,\"cache_put_rejects\":%llu,\"cache_exits\":%llu,\"cache_evictions\":%llu,"
@@ -4063,6 +4079,12 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
       ch.kernel_file_start_key_enabled ? "true" : "false",
       (unsigned long long)ch.kernel_file_start_key_enable_failures,
       ch.kernel_file_start_key_reason[0] ? ch.kernel_file_start_key_reason : "not_requested",
+      (unsigned long long)process_coalescer_metrics.audit_seen,
+      (unsigned long long)process_coalescer_metrics.audit_before_kernel,
+      (unsigned long long)process_coalescer_metrics.audit_merged,
+      (unsigned long long)process_coalescer_metrics.audit_missing,
+      (unsigned long long)process_coalescer_metrics.security_backpressure,
+      (unsigned long long)process_coalescer_metrics.kernel_backpressure,
       (unsigned long long)ch.process_create_missing_identity,
       (unsigned long long)ch.process_identity_cache_hits,
       (unsigned long long)ch.process_identity_cache_misses,

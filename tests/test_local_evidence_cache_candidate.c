@@ -1653,6 +1653,9 @@ static void test_critical_context_high_fanout_is_atomically_bounded(void) {
                                          sizeof(candidate_ids[i]));
   }
   edr_local_evidence_cache_get_status(&baseline);
+  char prior_ref_sources_json[256];
+  assert(edr_local_evidence_cache_context_ref_write_sources_json(
+             prior_ref_sources_json, sizeof(prior_ref_sources_json)) > 0);
   baseline_facts = sqlite_table_count(db, "context_facts");
   baseline_refs = sqlite_table_count(db, "context_reference_projection");
   baseline_materialized = sqlite_table_count(
@@ -1687,6 +1690,20 @@ static void test_critical_context_high_fanout_is_atomically_bounded(void) {
   assert(edr_local_evidence_cache_context_ref_write_sources_json(
              ref_sources_json, sizeof(ref_sources_json)) > 0);
   assert(strstr(ref_sources_json, "\"1\":80") != NULL);
+  char snapshot_sources_json[256];
+  assert(edr_local_evidence_cache_context_ref_write_sources_json_from_status(
+             &after_quota, snapshot_sources_json, sizeof(snapshot_sources_json)) > 0);
+  assert(strcmp(snapshot_sources_json, ref_sources_json) == 0);
+  assert(edr_local_evidence_cache_context_ref_write_sources_json_from_status(
+             &baseline, snapshot_sources_json, sizeof(snapshot_sources_json)) > 0);
+  assert(strcmp(snapshot_sources_json, prior_ref_sources_json) == 0);
+  assert(strcmp(snapshot_sources_json, ref_sources_json) != 0);
+  char health_fragment[16384];
+  char expected_sources[300];
+  edr_local_evidence_cache_status_json(health_fragment, sizeof(health_fragment));
+  snprintf(expected_sources, sizeof(expected_sources), "\"context_ref_write_sources\":%s",
+           ref_sources_json);
+  assert(strstr(health_fragment, expected_sources) != NULL);
   assert(after_quota.artifacts_written == baseline.artifacts_written + 80u);
   assert(sqlite_table_count(db, "context_facts") == baseline_facts + 4u);
   assert(sqlite_table_count(db, "context_reference_projection") == baseline_refs + 80u);
@@ -6068,6 +6085,106 @@ static void test_process_cache_preserves_full_facts_and_source_provenance(void) 
   free(observed);
 }
 
+static void test_script_hash_does_not_enrich_process_image(void) {
+  const char *image_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const char *script_hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  EdrBehaviorRecord *process = calloc(1u, sizeof(*process));
+  EdrBehaviorRecord *script = calloc(1u, sizeof(*script));
+  assert(process && script);
+  assert(edr_local_evidence_cache_open(":memory:", 8u, 24u) == 0);
+  edr_pt_cache_init();
+  for (unsigned arm = 0u; arm < 4u; ++arm) {
+    init_record(process, EDR_EVENT_PROCESS_CREATE);
+    process->pid = 96301u + arm;
+    process->ppid = 1u;
+    set_record_generation(process, 0x96301u + arm);
+    process->event_time_ns = (int64_t)test_filetime_unix_ns(process->process_creation_filetime_100ns);
+    strcpy(process->endpoint_id, "ep-script-hash-ownership");
+    strcpy(process->process_name, "powershell.exe");
+    strcpy(process->exe_path, "C:\\Fixture\\powershell.exe");
+    const char *expected = (arm & 1u) ? image_hash : "";
+    strcpy(process->exe_hash, expected);
+    assert(put_generation(process->pid, process->ppid, process->process_name,
+                          "", process->exe_path, "", (uint64_t)process->event_time_ns,
+                          process->process_start_key) == 0);
+    edr_local_evidence_cache_observe_process(process);
+
+    init_record(script, EDR_EVENT_SCRIPT_POWERSHELL);
+    script->pid = process->pid;
+    script->event_time_ns = process->event_time_ns + 1000;
+    strcpy(script->endpoint_id, process->endpoint_id);
+    strcpy(script->username, "fixture-user");
+    strcpy(script->exe_hash, script_hash);
+    if (arm & 2u) {
+      set_record_generation(script, process->process_start_key);
+    }
+    edr_local_evidence_cache_observe_process(script);
+
+    process->exe_hash[0] = '\0';
+    edr_local_evidence_cache_observe_process(process);
+    edr_local_evidence_cache_enrich_behavior(process);
+    assert(strcmp(process->exe_hash, expected) == 0);
+    assert(strcmp(process->username, "fixture-user") == 0);
+    assert(strcmp(script->exe_hash, script_hash) == 0);
+  }
+  edr_pt_cache_shutdown();
+  edr_local_evidence_cache_close();
+  free(script);
+  free(process);
+}
+
+#if defined(EDR_HAVE_SQLITE)
+static void test_script_hash_does_not_replace_durable_image(void) {
+  const char *image_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const char *script_hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  char db[512];
+  char out[4096];
+  EdrBehaviorRecord *r = calloc(1u, sizeof(*r));
+  struct timespec ts;
+  assert(r && timespec_get(&ts, TIME_UTC) == TIME_UTC);
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  assert(edr_local_evidence_cache_open(db, 8u, 24u) == 0);
+  init_record(r, EDR_EVENT_PROCESS_CREATE);
+  r->event_time_ns = (int64_t)ts.tv_sec * INT64_C(1000000000) + ts.tv_nsec;
+  set_record_generation(r, 0x96305u);
+  strcpy(r->endpoint_id, "ep-script-hash-reopen");
+  strcpy(r->tenant_id, "tenant-script-hash-reopen");
+  strcpy(r->event_id, "fixture-process-image");
+  strcpy(r->exe_path, "C:\\Fixture\\powershell.exe");
+  strcpy(r->exe_hash, image_hash);
+  strcpy(r->detection_context, "{\"priority\":\"P1\"}");
+  edr_local_evidence_cache_record_behavior(r);
+
+  r->type = EDR_EVENT_SCRIPT_POWERSHELL;
+  ++r->event_time_ns;
+  strcpy(r->event_id, "fixture-legacy-script");
+  strcpy(r->exe_hash, script_hash);
+  edr_local_evidence_cache_record_behavior(r);
+  edr_local_evidence_cache_close();
+  assert(sqlite_table_count(db, "p0_candidates") == 2u);
+  assert(sqlite_scalar_integer(db,
+      "SELECT COUNT(*) FROM p0_candidates WHERE exe_hash='' AND type=40;") == 1);
+  assert(sqlite_scalar_integer(db,
+      "SELECT COUNT(*) FROM artifacts WHERE artifact_type='p0_context_bundle' "
+      "AND json_extract(manifest_json,'$.artifact.sha256')='';") == 1);
+  assert(edr_local_evidence_cache_open(db, 8u, 24u) == 0);
+  assert(edr_local_evidence_cache_process_tree_generation_json(
+      r->pid, r->endpoint_id, r->process_start_key, r->process_creation_filetime_100ns,
+      out, sizeof(out)) == 0);
+  assert(strstr(out, "\"source\":\"sqlite\"") != NULL);
+  assert(strstr(out, image_hash) != NULL && strstr(out, script_hash) == NULL);
+  uint32_t rows = 0, scanned = 0;
+  int truncated = 0;
+  assert(edr_local_evidence_cache_query_file_hash_json(script_hash, "", ".exe", 10u, out,
+      sizeof(out), &rows, &scanned, &truncated) == 0 && rows == 0u);
+  assert(edr_local_evidence_cache_query_file_hash_json(image_hash, "", ".exe", 10u, out,
+      sizeof(out), &rows, &scanned, &truncated) == 0 && rows == 1u);
+  edr_local_evidence_cache_close();
+  cleanup_test_sqlite_path(db);
+  free(r);
+}
+#endif
+
 static void test_preprocess_parent_proof_survives_reentry_and_local_eviction(void) {
   const uint64_t c = (uint64_t)time(NULL) * UINT64_C(1000000000);
   const uint64_t a = c - UINT64_C(1000000000);
@@ -8835,6 +8952,10 @@ static void test_retention_accounting_maximum_width_is_bounded(void) {
   for(unsigned i=0;i<EDR_EVIDENCE_CAPACITY_CAUSE_COUNT;++i)
     status.candidate_capacity_causes[i]=status.context_capacity_causes[i]=UINT64_MAX;
   status.capacity_last_cause=status.capacity_last_sqlite_rc=status.capacity_last_owner=UINT32_MAX;
+  status.first_db_wal_refusal.owner=UINT32_MAX;
+  status.first_db_wal_refusal.observed_unix_ms=INT64_MAX;
+  status.first_db_wal_refusal.db_bytes=status.first_db_wal_refusal.wal_bytes=UINT64_MAX;
+  status.first_db_wal_refusal.allocated_nonfreelist_bytes=status.first_db_wal_refusal.freelist_bytes=UINT64_MAX;
   status.pmfe_scheduled=status.pmfe_running=status.pmfe_result_bound=status.pmfe_result_acked=UINT32_MAX;
   status.pmfe_active=status.pmfe_expired=status.pmfe_cause_code=UINT32_MAX; status.pmfe_failures=UINT64_MAX;
   status.retention_groups_retired=status.retention_groups_held=status.retention_failures=status.retention_legacy_candidates=UINT64_MAX;
@@ -13994,7 +14115,7 @@ static void test_phase2_ds6_ps4104_reassembly_and_history(void) {
   EdrPs4104Reassembler reasm;
   edr_ps4104_reassembler_init(&reasm);
   EdrEventSlot slot;
-  EdrBehaviorRecord rec;
+  EdrBehaviorRecord rec, long_rec;
 
   /* 1. Single-fragment fast path: zero multi-frag slot allocation. */
   const char *xml_single =
@@ -14016,6 +14137,8 @@ static void test_phase2_ds6_ps4104_reassembly_and_history(void) {
   assert(strstr(rec.script_snippet, "scriptblock_id={11111111-1111-1111-1111-111111111111}") != NULL);
   assert(strstr(rec.script_snippet, "original_length=27") != NULL);
   assert(strstr(rec.script_snippet, "sha256=") == NULL);
+  assert(strstr(rec.script_snippet, "script_hash=") == NULL);
+  assert(!rec.exe_hash[0]);
 
   /* 2. Single-fragment >4096 bytes triggers bounded preview + exact sha256 + original_length. */
   char big_script[5201];
@@ -14029,14 +14152,32 @@ static void test_phase2_ds6_ps4104_reassembly_and_history(void) {
            "<Event><System><EventID>4104</EventID><Execution ProcessID='4105'/></System>"
            "<EventData><Data Name='MessageNumber'>1</Data><Data Name='MessageTotal'>1</Data>"
            "<Data Name='ScriptBlockText'>%s</Data>"
-           "<Data Name='ScriptBlockId'>{22222222-2222-2222-2222-222222222222}</Data></EventData></Event>",
+           "<Data Name='ScriptBlockId'>{22222222-2222-2222-2222-222222222222}</Data>"
+           "<Data Name='Path'>C:\\Scripts\\long-fixture.ps1</Data></EventData></Event>",
            big_script);
   assert(edr_ps4104_process_xml(&reasm, big_xml, 2000000ULL, 2000ULL, &slot) == 1);
   free(big_xml);
   assert(reasm.slots == NULL);
   edr_behavior_from_slot(&slot, &rec);
   assert(strstr(rec.script_snippet, "original_length=5200") != NULL);
+  char expected_field[80];
+  snprintf(expected_field, sizeof(expected_field), "script_hash=%s", expected_sha);
+  assert(strstr(rec.script_snippet, expected_field) != NULL);
+  assert(strstr(rec.script_snippet, "script_hash_scope=full") != NULL);
+  assert(!rec.exe_hash[0]);
+  long_rec = rec;
+  char full_hash_field[sizeof(expected_field)];
+  strcpy(full_hash_field, expected_field);
+  /* A slot produced by the old collector still retains its text metadata. */
+  memset(&slot, 0, sizeof(slot));
+  slot.type = EDR_EVENT_SCRIPT_POWERSHELL;
+  snprintf((char *)slot.data, sizeof(slot.data),
+           "ETW1\nprov=ps\neid=4104\nop=0\npid=4105\nsha256=%s\n"
+           "source=eventlog_ps_4104\nscript=benign fixture\n", expected_sha);
+  slot.size = (uint32_t)strlen((const char *)slot.data) + 1u;
+  edr_behavior_from_slot(&slot, &rec);
   assert(strstr(rec.script_snippet, expected_sha) != NULL);
+  assert(!rec.exe_hash[0]);
 
   /* 3. Multi-fragment out-of-order (3, dup-3, 1, 2) -> assembled in exact order. */
   const char *xml_f3 =
@@ -14076,6 +14217,16 @@ static void test_phase2_ds6_ps4104_reassembly_and_history(void) {
   assert(out.capped_64k == 1u);
   assert(out.retained_len == EDR_PS4104_MAX_BYTES);
   assert(out.original_len == 80000u);
+  edr_sha256_hex((const uint8_t *)out.text, out.retained_len, expected_sha);
+  EdrEventSlot capped_slot;
+  EdrBehaviorRecord capped_rec;
+  assert(edr_ps4104_build_slot("{cap-64k}", "", 4107u, 3500000ULL, &out, &capped_slot) == 0);
+  edr_behavior_from_slot(&capped_slot, &capped_rec);
+  snprintf(expected_field, sizeof(expected_field), "script_hash=%s", expected_sha);
+  assert(strstr(capped_rec.script_snippet, expected_field) != NULL);
+  assert(strstr(capped_rec.script_snippet, "script_hash_scope=retained") != NULL);
+  assert(strstr(capped_rec.script_snippet, "original_length=80000") != NULL);
+  assert(!capped_rec.exe_hash[0]);
   edr_ps4104_assembled_free(&out);
   free(frag40k);
 
@@ -14114,12 +14265,35 @@ static void test_phase2_ds6_ps4104_reassembly_and_history(void) {
   rec.process_creation_filetime_100ns = 0u;
   edr_local_evidence_cache_record_behavior(&rec);
 
+  strcpy(long_rec.tenant_id, rec.tenant_id);
+  strcpy(long_rec.endpoint_id, rec.endpoint_id);
+  strcpy(long_rec.event_id, "ds6-ps4104-long");
+  long_rec.event_time_ns = base + 2000000LL;
+  assert(!long_rec.cmdline[0]);
+  edr_local_evidence_cache_record_behavior(&long_rec);
+  strcpy(long_rec.event_id, "ds6-ps4104-with-command");
+  strcpy(long_rec.cmdline, "fixture-powershell.exe -NoProfile");
+  long_rec.event_time_ns = base + 3000000LL;
+  edr_local_evidence_cache_record_behavior(&long_rec);
+  edr_local_evidence_cache_close();
+  assert(edr_local_evidence_cache_open(db, 64u, 24u) == 0);
+
   char qjson[8192];
   assert(edr_local_evidence_cache_query_ordinary_history_json(
-             "t-ds6", "ep-ds6", 0u, 0u, 0u, base, base + 5000000LL, 32u,
+             "t-ds6", "ep-ds6", 0u, 0u, 0u, base, base + 2999999LL, 32u,
              qjson, sizeof(qjson)) == 0);
   assert(strstr(qjson, "ds6-ps4104-evt-1") != NULL);
   assert(strstr(qjson, "Invoke-Expression") != NULL);
+  assert(strstr(qjson, "ds6-ps4104-long") != NULL);
+  assert(strstr(qjson, "long-fixture.ps1") != NULL);
+  assert(strstr(qjson, full_hash_field) != NULL);
+  assert(strstr(qjson, "script_hash_scope=full") != NULL);
+  assert(strstr(qjson, "original_length=5200") != NULL);
+  assert(edr_local_evidence_cache_query_ordinary_history_json(
+             "t-ds6", "ep-ds6", 0u, 0u, 0u, base + 3000000LL, base + 5000000LL, 32u,
+             qjson, sizeof(qjson)) == 0);
+  assert(strstr(qjson, "ds6-ps4104-with-command") != NULL);
+  assert(strstr(qjson, "fixture-powershell.exe -NoProfile") != NULL);
 
   edr_local_evidence_cache_close();
   edr_pt_cache_shutdown();
@@ -15737,6 +15911,7 @@ static void test_capacity_health_snapshot_preserves_readable_owners(void) {
   assert(!strcmp(over.last_error, capacity_error));
   assert(over.db_budget_dropped == exact.db_budget_dropped);
   assert(over.records_dropped == exact.records_dropped);
+  assert(over.first_db_wal_refusal.owner == 0u);
   EdrParentContextQuery query = floor_query(record, now);
   parent_pressure_query(&query, "capacity_health_main_over", 1);
   parent_fixture_owner_hash(db, record->pid, after_hash); assert(!strcmp(before_hash, after_hash));
@@ -15762,6 +15937,22 @@ static void test_capacity_health_snapshot_preserves_readable_owners(void) {
   strcpy(incoming->event_id, "capacity-health-new-refused"); edr_behavior_bind_parent_context(incoming);
   assert(edr_local_evidence_cache_record_alert_context(incoming, &facts) < 0);
   assert(compact_scalar(db, "SELECT COUNT(*) FROM p0_candidates WHERE pid=99103") == 0);
+  EdrEvidenceCacheStatus refused;
+  edr_local_evidence_cache_get_status(&refused);
+  assert(refused.first_db_wal_refusal.owner == 1u);
+  assert(refused.first_db_wal_refusal.observed_unix_ms == now / 1000000LL);
+  assert(refused.first_db_wal_refusal.db_bytes == over.db_bytes);
+  assert(refused.first_db_wal_refusal.wal_bytes == 0u);
+  assert(refused.first_db_wal_refusal.page_accounting_available);
+  assert(refused.first_db_wal_refusal.allocated_nonfreelist_bytes ==
+      (uint64_t)compact_scalar(db, "SELECT (page_count-freelist_count)*page_size "
+          "FROM pragma_page_count,pragma_freelist_count,pragma_page_size;"));
+  assert(refused.first_db_wal_refusal.freelist_bytes ==
+      (uint64_t)compact_scalar(db, "SELECT freelist_count*page_size "
+          "FROM pragma_freelist_count,pragma_page_size;"));
+  assert(edr_local_evidence_cache_accounting_json(&refused, health, sizeof(health)) == 0);
+  assert(strstr(health, "\"first_db_wal_refusal\":{\"owner\":1") != NULL);
+  assert_capacity_diagnostics(&refused);
   assert(edr_local_evidence_cache_record_command_result("", "test", "failed", 0, 1, "", "") == EDR_EVIDENCE_COMMAND_RESULT_INVALID);
   edr_local_evidence_cache_get_status(&original_error);
   assert(original_error.pressure_active && original_error.db_open);
@@ -15771,6 +15962,8 @@ static void test_capacity_health_snapshot_preserves_readable_owners(void) {
   edr_local_evidence_cache_get_status(&recovered);
   assert(recovered.db_bytes == limit && recovered.wal_bytes == 0u && !recovered.pressure_active);
   assert(!strcmp(recovered.last_error, original_error.last_error));
+  assert(recovered.first_db_wal_refusal.db_bytes == refused.first_db_wal_refusal.db_bytes);
+  assert(recovered.first_db_wal_refusal.observed_unix_ms == refused.first_db_wal_refusal.observed_unix_ms);
   parent_pressure_query(&query, "capacity_health_recovered", 1);
   parent_fixture_owner_hash(db, record->pid, after_hash); assert(!strcmp(before_hash, after_hash));
   assert(compact_scalar(db, "SELECT COUNT(*) FROM p0_candidates WHERE candidate_id='legacy-health-owner' AND retention_policy_version=0 AND pid=17 AND cmdline='public legacy owner'") == 1);
@@ -18703,6 +18896,13 @@ int main(int argc, char **argv) {
     test_behavior_summary_local_only_flush();
     return 0;
   }
+  if (argc == 2 && strcmp(argv[1], "--script-hash-ownership") == 0) {
+    test_script_hash_does_not_enrich_process_image();
+#if defined(EDR_HAVE_SQLITE)
+    test_script_hash_does_not_replace_durable_image();
+#endif
+    return 0;
+  }
   const char *selected_suite = "all";
   unsigned completed_cases = 0;
   if (argc == 3 && strcmp(argv[1], "--suite") == 0) {
@@ -18912,6 +19112,10 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("context", test_unknown_to_bound_generation_clears_provisional_metadata());
   RUN_CACHE_CASE("context", test_parent_only_nonprocess_record_does_not_create_process_slot());
   RUN_CACHE_CASE("context", test_process_cache_preserves_full_facts_and_source_provenance());
+  RUN_CACHE_CASE("context", test_script_hash_does_not_enrich_process_image());
+#if defined(EDR_HAVE_SQLITE)
+  RUN_CACHE_CASE("context", test_script_hash_does_not_replace_durable_image());
+#endif
   RUN_CACHE_CASE("context", test_grandparent_cache_requires_verified_lifecycle_parent_edge());
   RUN_CACHE_CASE("context", test_preprocess_parent_proof_survives_reentry_and_local_eviction());
   RUN_CACHE_CASE("context", test_parent_text_requires_proved_lifetime_and_survives_cache_eviction());

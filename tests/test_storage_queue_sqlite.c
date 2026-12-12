@@ -25,6 +25,11 @@ void edr_storage_queue_test_fail_source_owner_inventory_reads(unsigned count);
 #if defined(_WIN32)
 #include <windows.h>
 #include <process.h>
+#include <io.h>
+#define dup _dup
+#define dup2 _dup2
+#define close _close
+#define fileno _fileno
 #define TEST_PID _getpid()
 #else
 #include <pthread.h>
@@ -2893,6 +2898,59 @@ static void test_budget_deferral_preserves_ordinary_retry_allowance(void) {
   (void)remove(path);
 }
 
+static void test_deferred_runtime_identity_hold(void) {
+  char path[128], log_path[128], log[8192], keys[12][65];
+  const char *first = "runtime_identity_changed";
+  snprintf(path, sizeof(path), "edr-failed-diagnostic-%ld.db", (long)TEST_PID);
+  snprintf(log_path, sizeof(log_path), "edr-failed-diagnostic-%ld.log", (long)TEST_PID);
+  (void)remove(path);
+  assert(edr_storage_queue_open(path) == EDR_OK);
+  FILE *capture = fopen(log_path, "w+b");
+  assert(capture && fflush(stderr) == 0);
+  int saved = dup(fileno(stderr));
+  assert(saved >= 0 && dup2(fileno(capture), fileno(stderr)) >= 0);
+  for (size_t i = 0; i < 12; ++i) {
+    uint8_t payload[] = "private-snapshot-0";
+    payload[sizeof(payload) - 2] += (uint8_t)i;
+    snapshot_key(payload, sizeof(payload), keys[i]);
+    assert(edr_storage_queue_p0_deferred_retain(keys[i], 4u, payload, sizeof(payload)) == EDR_OK);
+    if (!i) {
+      assert(edr_storage_queue_p0_deferred_retry(keys[i], "private-retry") == EDR_OK);
+      edr_storage_queue_test_fail_next_p0_deferred_commits(1u);
+      assert(edr_storage_queue_p0_deferred_fail(keys[i], first) == EDR_ERR_SQLITE_WRITE);
+    }
+    const char *cause = (i == 1 || i == 2) ? "private-reason\nforged" : first;
+    assert(edr_storage_queue_p0_deferred_fail(keys[i], cause) == EDR_OK);
+    assert(edr_storage_queue_p0_deferred_fail(keys[i], i == 1 ? first : "ignored") == EDR_OK);
+  }
+  edr_storage_queue_close();
+  p0_deferred_exec_sql(path, "UPDATE p0_deferred_match SET last_error="
+                            "'runtime_identity_changed'||char(0)||'private-suffix' WHERE rowid=3;");
+  assert(edr_storage_queue_open(path) == EDR_OK);
+  EdrStorageQueueCapacityMetrics metrics;
+  edr_storage_queue_get_capacity_metrics(&metrics);
+  assert(metrics.p0_deferred_failed_rows == 12u && metrics.p0_deferred_pending_rows == 0u);
+  assert(p0_deferred_state_matches(path, keys[0], "failed", sizeof("private-snapshot-0"), first));
+  assert(p0_deferred_state_matches(path, keys[1], "failed", sizeof("private-snapshot-0"), "private-reason\nforged"));
+  edr_storage_queue_close();
+  assert(fflush(stderr) == 0 && dup2(saved, fileno(stderr)) >= 0);
+  close(saved);
+  rewind(capture);
+  size_t n = fread(log, 1, sizeof(log) - 1, capture);
+  assert(!ferror(capture) && feof(capture));
+  log[n] = '\0';
+  fclose(capture);
+  const char *one = strstr(log, "deferred_failed row_id=1 reason=runtime_identity_changed");
+  assert(one && !strstr(one + 1, "deferred_failed row_id=1 "));
+  assert(strstr(log, "deferred_retained row_id=1 family=4 retries=1"));
+  assert(strstr(log, "action=verify_original_scope") && strstr(log, "deferred_retained truncated"));
+  assert(!strstr(log, "row_id=2 ") && !strstr(log, "row_id=3 "));
+  assert(!strstr(log, "row_id=11 ") && !strstr(log, "row_id=12 "));
+  assert(!strstr(log, "private-") && !strstr(log, "forged") && !strstr(log, keys[0]));
+  (void)remove(path);
+  (void)remove(log_path);
+}
+
 static void test_p0_deferred_match_durable_lifecycle(void) {
   char path[256];
   const uint8_t snapshot_a[] = "{\"schema\":1,\"rule\":\"R-A\",\"binding\":\"cold\"}";
@@ -4770,6 +4828,7 @@ int main(void) {
   (void)remove(path);
   assert(test_setenv("EDR_QUEUE_DRAIN_INTERVAL_MS", "200") == 0);
   assert(test_setenv("EDR_QUEUE_MAX_RETRIES", "1") == 0);
+  test_deferred_runtime_identity_hold();
   test_startup_physical_migration_and_current_schema();
   test_runtime_physical_retry_ack_and_checkpoint();
   test_typed_local_rotation_and_owner_guards();

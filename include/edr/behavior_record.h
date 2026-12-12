@@ -247,6 +247,13 @@ _Static_assert(offsetof(EdrBehaviorRecord, evidence_revision) == 21492u,
                "record ABI unchanged");
 #endif
 
+/* Older PowerShell records can carry a 4104 text digest in exe_hash.
+ * Their untyped value cannot attest to the interpreter image. Keep the
+ * original record intact for snapshot identity and script evidence. */
+static inline const char *edr_behavior_image_hash(const EdrBehaviorRecord *r) {
+  return r->type == EDR_EVENT_SCRIPT_POWERSHELL ? "" : r->exe_hash;
+}
+
 static inline int edr_has_omission_span(const char *list, const char *item,
                                         size_t item_len) {
   const char *start;

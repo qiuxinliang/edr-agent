@@ -426,6 +426,7 @@ static EdrProcessCoalesceResult submit_kernel(const EdrBehaviorRecord *record,
          * as source-only. Exact live command/token/parent evidence remains
          * independently evaluable and is not downgraded by this advisory
          * record. */
+        s_metrics.audit_before_kernel++;
         if (kernel_independent_of_4688(record)) rejected_enrichment = 1;
         else conflict = 1;
       }
@@ -480,8 +481,12 @@ static EdrProcessCoalesceResult submit_security(const EdrBehaviorRecord *record,
   int stale = 0;
   int direction_conflict = 0;
 
-  if (!record_has_correlation_fields(record)) return EDR_PROCESS_COALESCE_PASS;
   coalescer_lock();
+  s_metrics.audit_seen++;
+  if (!record_has_correlation_fields(record)) {
+    coalescer_unlock();
+    return EDR_PROCESS_COALESCE_PASS;
+  }
   for (uint32_t i = 0u; i < EDR_PROCESS_COALESCE_SLOTS; ++i) {
     EdrProcessCoalesceSlot *slot = &s_slots[i];
     if (!slot->occupied) continue;
@@ -501,6 +506,7 @@ static EdrProcessCoalesceResult submit_security(const EdrBehaviorRecord *record,
         /* The apparent 4688 predates this raw StartKey.  It could be a
          * delayed prior PID generation. Reject the advisory record without
          * revoking exact same-generation command/token/parent evidence. */
+        s_metrics.audit_before_kernel++;
         if (!kernel_independent_of_4688(&slot->kernel)) mark_kernel_ambiguity(slot);
         direction_conflict = 1;
       }
@@ -593,7 +599,9 @@ static int coalescer_take_ready(uint64_t monotonic_ns, int stopping,
     *out_ready = slot->kernel;
     if (slot->have_security && !slot->ambiguous) {
       merge_4688(out_ready, &slot->security);
+      s_metrics.audit_merged++;
     } else if (!slot->have_security && !slot->ambiguous) {
+      s_metrics.audit_missing++;
       /* Absence of 4688 is a missing optional correlation, not proof that
        * the kernel process instance is unusable.  The downstream token query
        * may still establish target identity after StartKey/FILETIME/path and

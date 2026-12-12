@@ -138,6 +138,7 @@ static volatile LONG64 s_a44_total_processed;
 static volatile LONG64 s_a44_total_pushed;
 static int s_a44_num_threads;
 static volatile LONG s_a44_current_depth;
+static volatile LONG s_a44_peak_depth;
 static volatile LONG64 s_a44_q_depth_sum;
 static volatile LONG64 s_a44_q_depth_samples;
 static volatile LONG64 s_a44_thread_processed[EDR_A44_MAX_THREADS];
@@ -323,6 +324,7 @@ EdrError edr_a44_split_path_start(EdrEventBus *bus) {
   s_a44_total_processed = 0;
   s_a44_total_pushed = 0;
   s_a44_current_depth = 0;
+  s_a44_peak_depth = 0;
   s_a44_q_depth_sum = 0;
   s_a44_q_depth_samples = 0;
   s_a44_start_time_ns = 0;
@@ -452,8 +454,11 @@ int edr_a44_try_push(const EdrA44QueueItem *it) {
   s_a44_tail = (s_a44_tail + 1u) % s_a44_buf_cap;
   s_a44_queued_count++;
   uint32_t new_depth = s_a44_queued_count;
-  LeaveCriticalSection(&s_a44_lock);
+  /* All depth writers hold this lock, including the consumer decrement. */
+  if ((LONG)new_depth > s_a44_peak_depth)
+    (void)InterlockedExchange(&s_a44_peak_depth, (LONG)new_depth);
   (void)InterlockedExchange(&s_a44_current_depth, (LONG)new_depth);
+  LeaveCriticalSection(&s_a44_lock);
   (void)InterlockedAdd64(&s_a44_q_depth_sum, new_depth);
   (void)InterlockedIncrement64(&s_a44_q_depth_samples);
   (void)InterlockedAdd64(&s_a44_total_pushed, 1);
@@ -483,7 +488,7 @@ int edr_a44_get_stats(EdrA44Stats *out_stats) {
   } else {
     out_stats->queue_depth_avg = 0.0;
   }
-  out_stats->queue_depth_max = s_a44_buf_cap;
+  out_stats->queue_depth_max = (uint32_t)InterlockedCompareExchange(&s_a44_peak_depth, 0, 0);
   if (out_stats->queue_capacity > 0) {
     out_stats->queue_utilization_pct = (double)out_stats->current_depth * 100.0 / (double)out_stats->queue_capacity;
   }
@@ -1397,7 +1402,7 @@ int edr_a44_e2e_get_stats(EdrA44EndToEndStats *out_stats) {
     if (edr_a44_get_stats(&a44_stats) == 0) {
         out_stats->throughput_avg_rps = a44_stats.throughput_rps;
         out_stats->queue_util_avg_pct = a44_stats.queue_utilization_pct;
-        out_stats->queue_depth_max = a44_stats.queue_capacity;
+        out_stats->queue_depth_max = a44_stats.queue_depth_max;
     }
     return 0;
 }

@@ -2,6 +2,7 @@
 #include "edr/agent_update_manifest.h"
 #include "edr/command_result_json.h"
 #include "../src/core/evidence_cache_health_json.h"
+#include "../src/core/collector_health_json.h"
 #include "cJSON.h"
 #ifdef NDEBUG
 #undef NDEBUG
@@ -24,7 +25,9 @@ static int check(const char *method, const char *path, const char *body) {
 static const char *const parent_exit_metrics[] = {
   "exit_invalid", "exit_duplicate", "exit_conflict", "pending_exits",
   "pending_exits_stored", "pending_exits_applied", "pending_exits_expired",
-  "pending_exits_capacity_rejected"
+  "pending_exits_capacity_rejected",
+  "audit_seen", "audit_before_kernel", "audit_merged", "audit_missing",
+  "audit_backpressure", "kernel_backpressure"
 };
 static cJSON *parent_exit_health(const char *profile, int zero) {
   cJSON *root = cJSON_Parse("{\"endpoint_id\":\"ep\",\"agent_version\":\"3.2.669\","
@@ -51,6 +54,39 @@ static void check_health_routes(cJSON *root, int allowed) {
   body = cJSON_PrintUnformatted(root); assert(body);
   assert((check("POST", "ingest/engine-health/delta", body) == 0) == allowed);
   free(body); cJSON_DeleteItemFromObjectCaseSensitive(root, "engine_health_update");
+}
+static void test_etw_health_projection(void) {
+  EdrCollectorHealth h = {0};
+  h.etw_session_generation = 1;
+  h.etw_loss_available = 1;
+  h.etw_events_lost = 67290;
+  h.etw_buffers_lost = 3;
+  h.etw_read_resolve_samples = 5;
+  h.etw_decode_capacity = 128;
+  h.etw_decode_peak = 7;
+  char fragment[4096], raw[4500], reason[128];
+  assert(edr_collector_health_json(&h, 1, fragment, sizeof(fragment)) == 0);
+  int n = snprintf(raw, sizeof(raw), "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\","
+      "\"policy_version\":\"p\",\"engine_health\":{\"sensor_health\":{%s\"path\":\"private\"}}}", fragment);
+  assert(n > 0 && (size_t)n < sizeof(raw));
+  char *wire = edr_egress_health_project(raw, reason, sizeof(reason));
+  assert(wire && !strstr(wire, "private"));
+  cJSON *out = cJSON_Parse(wire);
+  assert(out);
+  cJSON *sensor = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(out, "engine_health"), "sensor_health");
+  cJSON *loss = cJSON_GetObjectItemCaseSensitive(sensor, "etw_loss");
+  assert(cJSON_GetArraySize(loss) == 5);
+  assert(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(loss, "events_lost")) == 67290);
+  assert(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(loss, "realtime_buffers_lost")) == 3);
+  assert(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(sensor, "etw_file_read_cost")) == 6);
+  assert(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(sensor, "etw_decode_queue")) == 5);
+  check_health_routes(out, 1);
+  assert(cJSON_ReplaceItemInObjectCaseSensitive(loss, "events_lost", cJSON_CreateNumber(4294967296.0)));
+  check_health_routes(out, 0);
+  assert(cJSON_ReplaceItemInObjectCaseSensitive(loss, "events_lost", cJSON_CreateString("private")));
+  check_health_routes(out, 0);
+  cJSON_Delete(out);
+  free(wire);
 }
 static void test_evidence_pressure_health_projection(void) {
   const char *profiles[] = {"basic", "diagnostic"};
@@ -871,6 +907,7 @@ int main(void) {
   test_capacity_health_producer_and_projection();
   test_capacity_instance_health_projection();
   test_evidence_pressure_health_projection();
+  test_etw_health_projection();
   test_storage_health_is_numeric_and_bounded();
   test_capacity_failure_health_is_numeric_and_bounded();
   test_retention_floor_health_is_numeric_and_bounded();

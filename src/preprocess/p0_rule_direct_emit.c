@@ -3953,7 +3953,7 @@ static int emit_for_rule(const EdrBehaviorRecord *br, const char *rule_id, int s
                (unsigned long long)br->process_creation_filetime_100ns);
     }
     p0_json_escape_or_empty(br->cmdline, cmdline_esc, sizeof(cmdline_esc), 480);
-    p0_json_escape_or_empty(br->exe_hash[0] ? br->exe_hash : "", esc_exe_hash, sizeof(esc_exe_hash), 96);
+    p0_json_escape_or_empty(edr_behavior_image_hash(br), esc_exe_hash, sizeof(esc_exe_hash), 96);
     p0_json_escape_or_empty(br->process_path_hash[0] ? br->process_path_hash : "", esc_path_hash,
                             sizeof(esc_path_hash), 96);
     p0_json_escape_or_empty(parent_name_buf[0] ? parent_name_buf : "", parent_name_esc, sizeof(parent_name_esc),
@@ -4586,6 +4586,8 @@ int edr_p0_rule_poll_deferred_match(void) {
     goto replay_done;
   }
   memset(&evaluation,0,sizeof(evaluation));
+  if (edr_validation_trace_enabled())
+    edr_validation_trace_event(record, "p0_full_evaluation", "deferred_replay");
   if (!edr_p0_rule_ir_evaluate_record(record,&facts,&evaluation)) {
     p0_deferred_storage_result(edr_storage_queue_p0_deferred_retry(key,"p0_ir_evaluation_unavailable"),"retry_evaluation");
     goto replay_done;
@@ -4798,6 +4800,8 @@ int edr_p0_rule_try_emit_with_command_facts_status(
     int gate_closed = 0;
     const char *delivery_gate;
     memset(&evaluation, 0, sizeof(evaluation));
+    if (edr_validation_trace_enabled())
+      edr_validation_trace_event(br, "p0_full_evaluation", "direct_emit");
     if (edr_p0_rule_ir_evaluate_record(br, provided_facts, &evaluation)) {
       edr_p0_rule_observe_validation_stage(
           br, "matcher",

@@ -1,4 +1,5 @@
 #include "../src/core/collector_health_json.h"
+#include "../src/core/etw_loss.h"
 #include "cJSON.h"
 #include <assert.h>
 #include <stdint.h>
@@ -11,6 +12,50 @@ static uint64_t number(const cJSON *object, const char *key) {
   uint64_t value = (uint64_t)item->valuedouble;
   assert((double)value == item->valuedouble);
   return value;
+}
+
+static void test_etw_loss(void) {
+  EdrEtwLossCursor cursor = {0};
+  EdrCollectorHealth h = {0};
+  int exact;
+  int64_t from;
+  h.etw_session_generation = 1;
+  h.etw_session_start_ns = 100;
+  h.etw_loss_available = 1;
+  h.etw_events_lost = 67290;
+  h.etw_buffers_lost = 3;
+  assert(edr_etw_loss_observe(&cursor, &h, 110, &from, &exact) == 67290 && from == 100 && !exact);
+  assert(edr_etw_loss_observe(&cursor, &h, 120, &from, &exact) == 0);
+  /* A failed query supplies no fresh counters and must not advance time. */
+  h.etw_loss_available = 0;
+  h.etw_events_lost = h.etw_buffers_lost = 0;
+  assert(edr_etw_loss_observe(&cursor, &h, 130, &from, &exact) == 0);
+  h.etw_loss_available = 1;
+  h.etw_events_lost = 67295;
+  h.etw_buffers_lost = 3;
+  assert(edr_etw_loss_observe(&cursor, &h, 140, &from, &exact) == 5 && from == 120 && exact);
+  h.etw_buffers_lost = 11;
+  assert(edr_etw_loss_observe(&cursor, &h, 150, &from, &exact) == 1 && from == 140 && !exact);
+  assert(edr_etw_loss_observe(&cursor, &h, 160, &from, &exact) == 0);
+  h.etw_session_generation++;
+  h.etw_session_start_ns = 165;
+  h.etw_events_lost = 2;
+  h.etw_buffers_lost = 0;
+  assert(edr_etw_loss_observe(&cursor, &h, 170, &from, &exact) == 2 && from == 165 && exact);
+  /* A counter moving backwards cannot underflow or mask the other unit. */
+  h.etw_events_lost = 0;
+  h.etw_buffers_lost = 2;
+  assert(edr_etw_loss_observe(&cursor, &h, 180, &from, &exact) == 1 && !exact);
+  h.etw_events_lost = 2;
+  assert(edr_etw_loss_observe(&cursor, &h, 190, &from, &exact) == 2 && exact);
+  /* A new session can already exceed the previous ordinal's totals. */
+  h.etw_session_generation++;
+  h.etw_session_start_ns = 195;
+  h.etw_events_lost = 18;
+  h.etw_buffers_lost = 0;
+  assert(edr_etw_loss_observe(&cursor, &h, 200, &from, &exact) == 18 && from == 195 && exact);
+  h.etw_events_lost = 19;
+  assert(edr_etw_loss_observe(&cursor, &h, 199, &from, &exact) == 1 && from == 199);
 }
 
 static uint64_t reasons(const cJSON *accounting, int available, const char *unit,
@@ -39,6 +84,18 @@ static void test_snapshot(int available, int diagnostic) {
       "same_pid_unverified_object_available", "same_pid_unverified_object_unavailable",
       "other_pid_object_available", "other_pid_object_unavailable"};
   EdrCollectorHealth health = {0};
+  health.etw_session_generation = 2u;
+  health.etw_loss_available = available;
+  health.etw_query_error = available ? 0u : 5u;
+  health.etw_events_lost = 67290u;
+  health.etw_buffers_lost = 3u;
+  health.etw_read_resolve_samples = 4u;
+  health.etw_read_resolve_ns = 23999u;
+  health.etw_read_interest_samples = 3u;
+  health.etw_read_publish_samples = 2u;
+  health.etw_decode_capacity = 512u;
+  health.etw_decode_peak = 12u;
+  health.etw_decode_depth = 4u;
   health.disposition_accounting_available = available;
   health.queue_dropped = 7u;
 #ifdef __linux__
@@ -76,6 +133,23 @@ static void test_snapshot(int available, int diagnostic) {
   assert(parsed && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(parsed, "end")));
   assert(number(parsed, "collector_dropped") == health.collector_dropped);
   assert(number(parsed, "queue_dropped") == 7u);
+  const cJSON *loss = cJSON_GetObjectItemCaseSensitive(parsed, "etw_loss");
+  assert(number(loss, "session_generation") == 2u);
+  assert(number(loss, "query_error") == health.etw_query_error);
+  assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(loss, "available")) == available);
+  if (available) {
+    assert(number(loss, "events_lost") == 67290u && number(loss, "realtime_buffers_lost") == 3u);
+  } else {
+    assert(!cJSON_GetObjectItemCaseSensitive(loss, "events_lost"));
+    assert(!cJSON_GetObjectItemCaseSensitive(loss, "realtime_buffers_lost"));
+  }
+  const cJSON *cost = cJSON_GetObjectItemCaseSensitive(parsed, "etw_file_read_cost");
+  const cJSON *queue = cJSON_GetObjectItemCaseSensitive(parsed, "etw_decode_queue");
+  if (diagnostic) {
+    assert(number(cost, "resolve_samples") == 4u && number(cost, "resolve_us") == 23u);
+    assert(number(cost, "interest_samples") == 3u && number(cost, "publish_samples") == 2u);
+    assert(number(queue, "capacity") == 512u && number(queue, "depth") == 4u && number(queue, "peak") == 12u);
+  } else assert(!cost && !queue);
 #ifdef __linux__
   const cJSON *writer = cJSON_GetObjectItemCaseSensitive(parsed, "linux_file_writer");
   assert(cJSON_GetArraySize(writer) == (available ? 5 : 4) && number(writer, "scope_count") == 1);
@@ -119,6 +193,7 @@ static void test_snapshot(int available, int diagnostic) {
 }
 
 int main(void) {
+  test_etw_loss();
   test_snapshot(1, 0);
   test_snapshot(0, 0);
   test_snapshot(1, 1);

@@ -2164,6 +2164,7 @@ static void apply_kv(Etw1Fields *f, const char *key, const char *val) {
              strcmp(key, "scriptblock_id") == 0 || strcmp(key, "script_block_id") == 0 ||
              strcmp(key, "original_length") == 0 ||
              strcmp(key, "amsi_result") == 0 || strcmp(key, "script_hash") == 0 ||
+             strcmp(key, "script_hash_scope") == 0 ||
              strcmp(key, "module") == 0 ||
              strcmp(key, "ja3") == 0 || strcmp(key, "ja3_hash") == 0 ||
              strcmp(key, "ja3_fingerprint") == 0 || strcmp(key, "ja3_rare") == 0 ||
@@ -2684,11 +2685,29 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
       (void)copy_record_source_text(r, r->dns_query, sizeof(r->dns_query), ef.url,
                                     "dns_query");
     }
-    if (ef.sha256[0]) {
+    /* Older 4104 slots use sha256 for the text. Their original sensor
+     * metadata is retained in script_snippet below. */
+    if (ef.sha256[0] && r->type != EDR_EVENT_SCRIPT_POWERSHELL) {
       (void)copy_record_source_text(r, r->exe_hash, sizeof(r->exe_hash), ef.sha256,
                                     "exe_hash");
     }
-    if (ef.script[0]) {
+    /* The bounded ordinary-history preview may be shorter than the slot.
+     * Keep 4104 length/digest/coverage ahead of the truncated script body. */
+    if (r->type == EDR_EVENT_SCRIPT_POWERSHELL && ef.eid == 4104u &&
+        !strcmp(ef.prov, "ps") && ef.source_truncated && ef.sensor_detail[0]) {
+      size_t meta = strlen(ef.sensor_detail);
+      size_t n = strlen(ef.script);
+      if (n > sizeof(r->script_snippet) - meta - 2u) {
+        n = sizeof(r->script_snippet) - meta - 2u;
+        while (n && ((unsigned char)ef.script[n] & 0xc0u) == 0x80u) --n;
+        mark_source_truncation(r, "script_snippet");
+      }
+      memcpy(r->script_snippet, ef.sensor_detail, meta);
+      r->script_snippet[meta++] = ' ';
+      memcpy(r->script_snippet + meta, ef.script, n);
+      r->script_snippet[meta + n] = 0;
+      ef.sensor_detail[0] = 0;
+    } else if (ef.script[0]) {
       snprintf(r->script_snippet, sizeof(r->script_snippet), "%s", ef.script);
     }
     if (ef.src[0]) {

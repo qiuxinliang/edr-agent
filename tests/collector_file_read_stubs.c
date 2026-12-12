@@ -77,6 +77,7 @@ void edr_etw_observability_on_slot_payload_empty(void) { abort(); }
 void edr_etw_observability_on_callback(const char *tag) { abort(); }
 uint64_t edr_event_bus_dropped_total(EdrEventBus *bus) { abort(); }
 int edr_a44_split_path_enabled(void) { abort(); }
+int edr_a44_get_stats(EdrA44Stats *stats) { abort(); }
 EdrError edr_a44_split_path_start(EdrEventBus *bus) { abort(); }
 int edr_a44_split_path_stop(void) { abort(); }
 int edr_a44_item_pack(EVENT_RECORD *r, uint64_t at, EdrEventType type,

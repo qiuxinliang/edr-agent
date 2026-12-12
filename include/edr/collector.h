@@ -299,6 +299,18 @@ typedef struct {
     char adaptive_collection_last_rule_id[64];
     char auditd_last_error[128];
     char ebpf_last_error[128];
+    /* Process-local session ordinal, never an ETW handle. No counter sample
+     * is authoritative unless the query succeeded for this session. */
+    uint64_t etw_session_generation;
+    uint64_t etw_session_start_ns;
+    uint32_t etw_query_error;
+    int etw_loss_available;
+    /* Per-session sampled FileRead stage costs under the diagnostic lease. */
+    uint64_t etw_read_resolve_samples, etw_read_resolve_ns;
+    uint64_t etw_read_interest_samples, etw_read_interest_ns;
+    uint64_t etw_read_publish_samples, etw_read_publish_ns;
+    uint32_t etw_decode_capacity, etw_decode_depth, etw_decode_peak;
+    uint64_t etw_decode_queue_rejections, etw_decode_sync_fallbacks;
 } EdrCollectorHealth;
 
 int edr_collector_get_event_filter_config(EdrCollectorEventFilterConfig *out_config);

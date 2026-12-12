@@ -40,6 +40,38 @@ static inline int edr_collector_health_json(const EdrCollectorHealth *health,
     EDR_COLLECTOR_JSON_APPEND("},");
   }
 #endif
+  if (health->etw_session_generation) {
+    EDR_COLLECTOR_JSON_APPEND(
+        "\"etw_loss\":{\"session_generation\":%llu,\"available\":%s,\"query_error\":%u",
+        (unsigned long long)health->etw_session_generation,
+        health->etw_loss_available ? "true" : "false", health->etw_query_error);
+    if (health->etw_loss_available)
+      EDR_COLLECTOR_JSON_APPEND(",\"events_lost\":%llu,\"realtime_buffers_lost\":%llu",
+          (unsigned long long)health->etw_events_lost,
+          (unsigned long long)health->etw_buffers_lost);
+    EDR_COLLECTOR_JSON_APPEND("},");
+    if (diagnostic) {
+      /* Cumulative, sampled durations, with a separate denominator per
+       * stage since failed lookups and rejected admissions can return early. */
+      EDR_COLLECTOR_JSON_APPEND(
+          "\"etw_file_read_cost\":{\"resolve_samples\":%llu,\"resolve_us\":%llu,"
+          "\"interest_samples\":%llu,\"interest_us\":%llu,"
+          "\"publish_samples\":%llu,\"publish_us\":%llu},",
+          (unsigned long long)health->etw_read_resolve_samples,
+          (unsigned long long)(health->etw_read_resolve_ns / 1000u),
+          (unsigned long long)health->etw_read_interest_samples,
+          (unsigned long long)(health->etw_read_interest_ns / 1000u),
+          (unsigned long long)health->etw_read_publish_samples,
+          (unsigned long long)(health->etw_read_publish_ns / 1000u));
+      if (health->etw_decode_capacity)
+        EDR_COLLECTOR_JSON_APPEND(
+            "\"etw_decode_queue\":{\"capacity\":%u,\"depth\":%u,\"peak\":%u,"
+            "\"queue_rejections\":%llu,\"sync_fallbacks\":%llu},",
+            health->etw_decode_capacity, health->etw_decode_depth, health->etw_decode_peak,
+            (unsigned long long)health->etw_decode_queue_rejections,
+            (unsigned long long)health->etw_decode_sync_fallbacks);
+    }
+  }
   EDR_COLLECTOR_JSON_APPEND(
       "\"collector_dropped\":%llu,\"queue_dropped\":%llu,"
       "\"collector_drop_accounting\":{\"available\":%s,"

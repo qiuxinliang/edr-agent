@@ -148,6 +148,28 @@ static void test_scriptblock_sensor_bridge(void) {
   assert(strstr(r.detection_context, "\"script_sensor\":true") != NULL);
 }
 
+static void test_script_digest_scope(void) {
+  static const char hash[] =
+      "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  EdrEventSlot slot;
+  EdrBehaviorRecord r;
+  char input[512];
+  snprintf(input, sizeof(input), "ETW1\nprov=ps\neid=4104\npid=4301\n"
+           "source=eventlog_ps_4104\noriginal_length=5200\nsha256=%s\n"
+           "source_truncated=1\nscript=preview\n", hash);
+  fill_slot(&slot, EDR_EVENT_SCRIPT_POWERSHELL, input);
+  edr_behavior_from_slot(&slot, &r);
+  assert(!r.exe_hash[0]);
+  assert(strstr(r.script_snippet, hash));
+  assert(strstr(r.script_snippet, "original_length=5200"));
+  assert(strstr(r.script_snippet, "preview"));
+
+  snprintf(input, sizeof(input), "ETW1\nprov=proc\npid=4301\nsha256=%s\n", hash);
+  fill_slot(&slot, EDR_EVENT_PROCESS_CREATE, input);
+  edr_behavior_from_slot(&slot, &r);
+  assert(!strcmp(r.exe_hash, hash));
+}
+
 static void test_amsi_sensor_bridge(void) {
   EdrEventSlot slot;
   EdrBehaviorRecord r;
@@ -1594,6 +1616,7 @@ int main(void) {
   test_file_write_identity_and_parse_purity("etw_filekey_namecreate", 59400u);
   test_file_write_identity_and_parse_purity("etw_fileobject_create", 59401u);
   test_scriptblock_sensor_bridge();
+  test_script_digest_scope();
   test_amsi_sensor_bridge();
   test_tls_sensor_bridge();
   test_schannel_cert_error_bridge();

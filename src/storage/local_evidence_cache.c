@@ -732,7 +732,7 @@ static uint32_t evidence_context_window_s(void);
 static int ring_related_to_record(const RingSlot *, const EdrBehaviorRecord *, ContextRingRelation *);
 static int same_ci(const char *a, const char *b);
 
-static int context_ref_write_sources_json_from_status(
+int edr_local_evidence_cache_context_ref_write_sources_json_from_status(
     const EdrEvidenceCacheStatus *st, char *out, size_t cap) {
   size_t off = 0u;
   int first = 1;
@@ -1427,7 +1427,7 @@ static int should_update_process_cache(const EdrBehaviorRecord *r) {
          r->username[0] || r->user_sid[0] || r->creator_username[0] ||
          r->creator_sid[0] || r->identity_quality[0] || r->domain[0] ||
          r->integrity_level[0] ||
-         r->token_elevation != 0u || r->exe_hash[0] || r->current_directory[0] ||
+         r->token_elevation != 0u || edr_behavior_image_hash(r)[0] || r->current_directory[0] ||
          r->process_creation_time[0];
 }
 
@@ -1743,8 +1743,9 @@ static void process_cache_update(const EdrBehaviorRecord *r) {
   if (r->token_elevation != 0u) {
     p->token_elevation = r->token_elevation;
   }
-  if (r->exe_hash[0]) {
-    copy_s(p->exe_hash, sizeof(p->exe_hash), r->exe_hash);
+  const char *image_hash = edr_behavior_image_hash(r);
+  if (image_hash[0]) {
+    copy_s(p->exe_hash, sizeof(p->exe_hash), image_hash);
   }
   if (r->current_directory[0]) {
     copy_s(p->current_directory, sizeof(p->current_directory), r->current_directory);
@@ -2183,6 +2184,7 @@ static int coverage_gaps_record_locked(
     const char *endpoint_id, uint32_t pid, uint64_t process_start_key,
     uint64_t process_creation_filetime_100ns, int64_t first_ns, int64_t last_ns,
     uint64_t count, int count_exact, const char *policy_version);
+static void record_first_db_wal_refusal(int candidate);
 #endif
 
 static void record_persistence_failure(const EdrBehaviorRecord *r, int64_t ts,
@@ -2191,6 +2193,12 @@ static void record_persistence_failure(const EdrBehaviorRecord *r, int64_t ts,
    * the failed operation's cause before that independent diagnostic write. */
   EdrEvidenceCapacityCause cause = s_capacity_cause;
   int sqlite_rc = s_capacity_sqlite_rc;
+#if defined(EDR_HAVE_SQLITE)
+  if (reason == EDR_EVIDENCE_FAILURE_CAPACITY &&
+      cause == EDR_EVIDENCE_CAPACITY_DB_WAL_LIMIT && !s_status.first_db_wal_refusal.owner) {
+    record_first_db_wal_refusal(candidate);
+  }
+#endif
   MetricSlot *m = metric_slot_for(r, ts);
   size_t index = (candidate ? METRIC_CANDIDATE_BASE : METRIC_CONTEXT_BASE) + (size_t)reason;
   if (m) m->reasons[index - METRIC_ORDINARY_BASE]++;
@@ -3957,6 +3965,34 @@ static int db_size_over_limit(void) {
   return limit > 0u && total > limit;
 }
 
+/* This snapshot runs once per cache open, before independent diagnostic
+ * writes can change the DB/WAL sizes. Page allocation includes SQLite
+ * metadata and indexes. It says nothing about evidence retention status. */
+static void record_first_db_wal_refusal(int candidate) {
+  sqlite3_stmt *st = NULL;
+  s_status.first_db_wal_refusal.owner = candidate ? 1u : 2u;
+  s_status.first_db_wal_refusal.observed_unix_ms = now_unix_ns() / 1000000LL;
+  s_status.first_db_wal_refusal.db_bytes = s_status.db_bytes;
+  s_status.first_db_wal_refusal.wal_bytes = s_status.wal_bytes;
+  if (s_db && sqlite3_prepare_v2(s_db,
+      "SELECT page_count,freelist_count,page_size "
+      "FROM pragma_page_count,pragma_freelist_count,pragma_page_size;",
+      -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW) {
+    sqlite3_int64 pages = sqlite3_column_int64(st, 0);
+    sqlite3_int64 free_pages = sqlite3_column_int64(st, 1);
+    sqlite3_int64 page_size = sqlite3_column_int64(st, 2);
+    if (free_pages >= 0 && pages >= free_pages && page_size > 0 &&
+        (uint64_t)pages <= UINT64_MAX / (uint64_t)page_size) {
+      s_status.first_db_wal_refusal.page_accounting_available = 1u;
+      s_status.first_db_wal_refusal.allocated_nonfreelist_bytes =
+          (uint64_t)(pages - free_pages) * (uint64_t)page_size;
+      s_status.first_db_wal_refusal.freelist_bytes =
+          (uint64_t)free_pages * (uint64_t)page_size;
+    }
+  }
+  sqlite3_finalize(st);
+}
+
 static uint64_t sqlite_capacity_live_target(void) {
   uint64_t limit = (uint64_t)s_status.max_db_mb * 1024ULL * 1024ULL;
   uint64_t headroom = limit / 16u;
@@ -4694,7 +4730,7 @@ static int upsert_process_sqlite(const EdrBehaviorRecord *r) {
   bind_text(st, 21, preserve_stronger_identity ? "" : r->logon_id);
   bind_text(st, 22, preserve_stronger_identity ? "" : r->identity_source);
   bind_text(st, 23, preserve_stronger_identity ? "" : r->identity_quality);
-  bind_text(st, 24, r->exe_hash);
+  bind_text(st, 24, edr_behavior_image_hash(r));
   bind_text(st, 25, command_fields);
   sqlite3_bind_int(st, 26, replace_command);
   sqlite3_bind_int(st, 27, durable_parent_state);
@@ -4711,6 +4747,9 @@ static int upsert_file_sqlite(const EdrBehaviorRecord *r) {
   if (!s_db || !r || (!r->file_path[0] && !r->exe_path[0])) {
     return 0;
   }
+  /* A script observation supplies no file digest for this legacy index.
+   * Even an empty upsert would erase an existing digest at the same path. */
+  if (r->type == EDR_EVENT_SCRIPT_POWERSHELL) return 0;
   const char *sql =
       "INSERT INTO file_evidence(endpoint_id,path,sha256,pid,last_seen_ns) VALUES(?,?,?,?,?) "
       "ON CONFLICT(endpoint_id,path) DO UPDATE SET sha256=excluded.sha256,pid=excluded.pid,"
@@ -4971,7 +5010,7 @@ static int manifest_add_candidate_evidence(cJSON *root,
        manifest_add_text(identity, "source", r->identity_source) &&
        manifest_add_text(identity, "quality", r->identity_quality) &&
        manifest_add_text(artifact, "path", r->exe_path) &&
-       manifest_add_text(artifact, "sha256", r->exe_hash);
+       manifest_add_text(artifact, "sha256", edr_behavior_image_hash(r));
   if (!ok) goto fail;
   if (r->detection_context[0]) {
     context = cJSON_Parse(r->detection_context);
@@ -6722,7 +6761,7 @@ static int sqlite_record_candidate(const EdrBehaviorRecord *r, const char *candi
     bind_text(st, 27, normalized_command);
     sqlite3_bind_int(st, 28, normalized_command_truncated);
     bind_text(st, 29, script_path);
-    bind_text(st, 30, r->exe_hash);
+    bind_text(st, 30, edr_behavior_image_hash(r));
     bind_text(st, 31, r->username);
     bind_text(st, 32, r->user_sid);
     bind_text(st, 33, r->identity_source);
@@ -14577,7 +14616,9 @@ int edr_local_evidence_cache_accounting_json(const EdrEvidenceCacheStatus *st, c
   int written = snprintf(out, cap,
       "{\"scope\":\"current_process\",\"accounting_generation\":%llu,\"ordinary_unit\":\"record_behavior_call\",\"ordinary_reasons\":%s,"
       "\"failure_unit\":\"persistence_operation\",\"candidate_failures\":%s,\"context_failures\":%s,"
-      "\"capacity_failures\":{\"candidate\":%s,\"context\":%s,\"last_cause\":%u,\"last_sqlite_rc\":%u,\"last_owner\":%u},"
+      "\"capacity_failures\":{\"candidate\":%s,\"context\":%s,\"last_cause\":%u,\"last_sqlite_rc\":%u,\"last_owner\":%u,"
+      "\"first_db_wal_refusal\":{\"owner\":%u,\"observed_unix_ms\":%lld,\"db_bytes\":%llu,\"wal_bytes\":%llu,"
+      "\"page_accounting_available\":%s,\"allocated_nonfreelist_bytes\":%llu,\"freelist_bytes\":%llu}},"
       "\"pmfe_followup\":{\"scheduled\":%u,\"running\":%u,\"result_bound\":%u,\"result_acked_await_queue\":%u,"
       "\"active\":%u,\"expired\":%u,\"capacity\":64,\"failures\":%llu,\"cause_code\":%u},"
       "\"budget_protection\":{\"physical_refusals\":%llu,\"physical_guard_failures\":%llu,\"query_pin_exhausted\":%llu,\"cause_code\":%u},"
@@ -14588,6 +14629,12 @@ int edr_local_evidence_cache_accounting_json(const EdrEvidenceCacheStatus *st, c
       (unsigned long long)st->accounting_generation, ordinary_reasons, candidate_failures, context_failures,
       candidate_capacity, context_capacity, st->capacity_last_cause,
       st->capacity_last_sqlite_rc, st->capacity_last_owner,
+      st->first_db_wal_refusal.owner, (long long)st->first_db_wal_refusal.observed_unix_ms,
+      (unsigned long long)st->first_db_wal_refusal.db_bytes,
+      (unsigned long long)st->first_db_wal_refusal.wal_bytes,
+      st->first_db_wal_refusal.page_accounting_available ? "true" : "false",
+      (unsigned long long)st->first_db_wal_refusal.allocated_nonfreelist_bytes,
+      (unsigned long long)st->first_db_wal_refusal.freelist_bytes,
       st->pmfe_scheduled,st->pmfe_running,st->pmfe_result_bound,st->pmfe_result_acked,
       st->pmfe_active,st->pmfe_expired,(unsigned long long)st->pmfe_failures,st->pmfe_cause_code,
       (unsigned long long)st->physical_refusals,(unsigned long long)st->physical_guard_failures,
@@ -14633,8 +14680,8 @@ void edr_local_evidence_cache_status_json(char *out, size_t cap) {
   json_escape(path, sizeof(path), st.path);
   json_escape(err, sizeof(err), st.last_error);
   json_escape(eng, sizeof(eng), st.last_engine);
-  if (context_ref_write_sources_json_from_status(
-          &st, context_ref_sources, sizeof(context_ref_sources)) != 0) {
+  if (edr_local_evidence_cache_context_ref_write_sources_json_from_status(
+          &st, context_ref_sources, sizeof(context_ref_sources)) < 0) {
     snprintf(context_ref_sources, sizeof(context_ref_sources), "{}");
   }
   int written = snprintf(out, cap,
@@ -14781,5 +14828,5 @@ int edr_local_evidence_cache_context_ref_write_sources_json(char *out, size_t ca
     return -1;
   }
   edr_local_evidence_cache_get_status(&st);
-  return context_ref_write_sources_json_from_status(&st, out, cap);
+  return edr_local_evidence_cache_context_ref_write_sources_json_from_status(&st, out, cap);
 }

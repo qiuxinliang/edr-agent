@@ -2963,6 +2963,7 @@ int edr_p0_rule_ir_evaluate_record(const EdrBehaviorRecord *br,
   uint32_t match_count = 0u;
   int ok = 0;
   int artifact_healthy;
+  int collect_stats;
   int i;
   if (!br || !out_evaluation) {
     return 0;
@@ -2974,6 +2975,9 @@ int edr_p0_rule_ir_evaluate_record(const EdrBehaviorRecord *br,
    * while the endpoint is reporting the capability unavailable. */
   ir_write_lock();
   artifact_healthy = s_artifact_terminal_unhealthy_mask == 0u;
+  /* Skip per-rule writer acquisition when instrumentation is disabled.
+   * The recorder still checks under lock before updating a retained snapshot. */
+  collect_stats = s_stats_enabled;
   ir_write_unlock();
   if (!artifact_healthy) {
     return 0;
@@ -2990,7 +2994,7 @@ int edr_p0_rule_ir_evaluate_record(const EdrBehaviorRecord *br,
     }
     hit = p0_br_wants_event_type(br->type, rule->event_type) &&
           p0_ir_match_rule_to_br(rule, br, facts, 1);
-    p0_ir_stats_record_snapshot(snapshot, i, hit);
+    if (collect_stats) p0_ir_stats_record_snapshot(snapshot, i, hit);
     if (!hit) {
       continue;
     }

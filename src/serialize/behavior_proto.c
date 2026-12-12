@@ -482,7 +482,7 @@ static void fill_oneof_detail(edr_v1_BehaviorEvent *m, const EdrBehaviorRecord *
                               EdrTransportCompleteness *transport, int outbound) {
   /* Choose an authorized purpose before filling a oneof. Otherwise unrelated
    * context can take its slot and projection later removes the real object.
-   * Full local/journal encoding keeps the historical selection and bytes. */
+   * Local facts use the full record, independent of the outbound mask. */
   int projected = outbound && (r->evidence_projection_version == EDR_EVIDENCE_PROJECTION_VERSION ||
       r->evidence_projection_version == EDR_EVIDENCE_PROJECTION_LEGACY_VERSION);
   uint64_t fields = r->required_evidence_fields;
@@ -522,7 +522,13 @@ static void fill_oneof_detail(edr_v1_BehaviorEvent *m, const EdrBehaviorRecord *
                                 sizeof(r->network_aux_path), transport, "network_aux_path");
     return;
   }
-  if ((!projected || (fields & EDR_EVIDENCE_FILE)) && (r->file_path[0] || r->file_op[0])) {
+  /* A path-bearing 4104 still owns script detail. In full local records the
+   * independent AVE feed already carries its path. On the wire only an
+   * explicit SCRIPT projection can take precedence over a file path. */
+  int script_detail = r->type == EDR_EVENT_SCRIPT_POWERSHELL &&
+      r->script_snippet[0] && (!outbound || (projected && (fields & EDR_EVIDENCE_SCRIPT)));
+  if (!script_detail && (!projected || (fields & EDR_EVIDENCE_FILE)) &&
+      (r->file_path[0] || r->file_op[0])) {
     m->which_detail = edr_v1_BehaviorEvent_file_tag;
     copy_str(m->detail.file.operation, sizeof(m->detail.file.operation), r->file_op);
     copy_record_transport_field(m->detail.file.target_path, sizeof(m->detail.file.target_path),
@@ -586,7 +592,7 @@ static void fill_behavior_record_event_fields(edr_v1_BehaviorEvent *msg,
   copy_str(msg->process_name, sizeof(msg->process_name), r->process_name);
   copy_record_transport_field(msg->cmdline, sizeof(msg->cmdline), r->cmdline,
                               sizeof(r->cmdline), &transport, "cmdline");
-  copy_str(msg->exe_hash, sizeof(msg->exe_hash), r->exe_hash);
+  copy_str(msg->exe_hash, sizeof(msg->exe_hash), edr_behavior_image_hash(r));
   copy_record_transport_field(msg->exe_path, sizeof(msg->exe_path), r->exe_path,
                               sizeof(r->exe_path), &transport, "exe_path");
   copy_str(msg->username, sizeof(msg->username), r->username);

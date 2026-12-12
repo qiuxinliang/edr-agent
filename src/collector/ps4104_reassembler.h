@@ -429,7 +429,12 @@ static inline int edr_ps4104_build_slot(
       edr_sha256_hex((const uint8_t *)assembled->text, assembled->retained_len,
                      sha);
     }
-    (void)edr_collector_slot_append_kv(slot, "sha256", sha);
+    /* The digest belongs to script text, never to the interpreter. A capped
+     * multi-part assembly can attest only to the retained portion. */
+    (void)edr_collector_slot_append_kv(slot, "script_hash", sha);
+    (void)edr_collector_slot_append_kv(slot, "script_hash_scope",
+        assembled->has_sha256 || assembled->retained_len == assembled->original_len
+            ? "full" : "retained");
     (void)edr_collector_slot_append_kv(slot, "source_truncated", "1");
     used = strnlen((const char *)slot->data, sizeof(slot->data));
   }
