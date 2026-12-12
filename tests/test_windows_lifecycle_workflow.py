@@ -4,6 +4,7 @@ The package byte/ZIP contract is exercised by the checkpoint owner's tests. Thes
 checks guard its workflow call sites and reject widening the network asset set.
 """
 from pathlib import Path
+import json
 import re
 import unittest
 
@@ -218,7 +219,7 @@ class WindowsLifecycleWorkflowTests(unittest.TestCase):
     def test_original_native_update_rounds_and_evidence_remain_required(self):
         runtime = step(self.text, 'Execute native runtime update lifecycle')
         self.assertEqual(runtime.count('if:'), 1)
-        self.assertIn("if: github.event_name != 'workflow_dispatch' || (inputs.observe_maintenance_drain != true && inputs.complete_maintenance_lifecycle != true)", runtime)
+        self.assertIn("if: matrix.part != 'maintenance' && (github.event_name != 'workflow_dispatch' || (inputs.observe_maintenance_drain != true && inputs.complete_maintenance_lifecycle != true))", runtime)
         for required in ('$round -le $repeatCount', '.\\scripts\\windows_release_lifecycle_smoke.ps1',
                          '-BaselinePackageDir packages\\baseline', '-TargetPackageDir packages\\target',
                          '-BaselineVersion $env:BASELINE_VERSION', '-TargetVersion $env:TARGET_VERSION'):
@@ -265,6 +266,44 @@ class WindowsLifecycleWorkflowTests(unittest.TestCase):
             invocation = next(line for line in compile_tools.splitlines() if command in line)
             self.assertIn('--profile $env:EDR_MAINTENANCE_PROFILE', invocation)
         self.assertIn('EDR_MAINTENANCE_PROFILE=$storageProfile', setup)
+
+    def test_split_validation_requires_both_clean_native_hosts_per_architecture(self):
+        release = RELEASE_WORKFLOW.read_text(encoding='utf-8')
+        reusable, standalone = self.text.split('  workflow_dispatch:\n', 1)
+        for definition in (release, reusable):
+            self.assertRegex(definition, r'(?m)^      parallel_lifecycle_benchmark:\n(?:        .*\n){0,3}        default: false$')
+        self.assertNotIn('parallel_lifecycle_benchmark:', standalone.split('permissions:', 1)[0])
+        self.assertIn("parallel_lifecycle_benchmark: ${{ github.event_name == 'workflow_dispatch' && inputs.parallel_lifecycle_benchmark || false }}", release)
+        reject = step(release, 'Reject lifecycle benchmarking outside validation rebuilds')
+        self.assertIn("inputs.parallel_lifecycle_benchmark && env.EDR_VALIDATION_REBUILD != 'true'", reject)
+        self.assertIn("exit 1", reject)
+        self.assertLess(release.index(reject), release.index("windows_release_checkpoint.py prepare"))
+        self.assertIn("--baseline-tag win_3.2.788", step(release, 'Select published baseline for this run'))
+        native, pairs = self.text.split('  verify-rebuild-pairs:\n', 1)
+        matrix = ' '.join(native.split('        include: >-', 1)[1].split('    outputs:', 1)[0].split())
+        split, jobs = matrix.removeprefix('${{ ').split(' && fromJSON(', 1)
+        pair_guard = ' '.join(pairs.split('    if: >-', 1)[1].split('    runs-on:', 1)[0].split())
+        self.assertEqual(pair_guard, split)
+        self.assertEqual(split, "inputs.parallel_lifecycle_benchmark && inputs.baseline_tag == 'win_3.2.788' && "
+                         "github.event_name == 'workflow_dispatch' && github.repository == 'qiuxinliang/edr-agent' && "
+                         "inputs.validation_rebuild && (inputs.target_tag == 'win_3.2.795' || inputs.target_tag == 'win_3.2.797') && "
+                         "inputs.architecture == 'all' && inputs.installer_timeout_recovery && inputs.package_scope == 'headless'")
+        rows = json.loads(jobs.split("'", 2)[1])
+        runners = {'amd64': 'windows-2022', 'arm64': 'windows-11-arm'}
+        self.assertCountEqual(rows, [dict(arch=arch, runner=runner, part=part)
+                                   for arch, runner in runners.items() for part in ('regular','maintenance')])
+        self.assertIn('fail-fast: false', native)
+        self.assertIn("EDR_REBUILD_PART: ${{ matrix.part || 'combined' }}", native)
+        self.assertIn("$env:VALIDATION_RUNNER_ENVIRONMENT -cne 'github-hosted'", step(native, 'Record native runner identity'))
+        self.assertIn('$lifecycleParams.RebuildPart = $env:EDR_REBUILD_PART', step(native, SETUP_STEP))
+        self.assertIn("$env:EDR_REBUILD_PART -cne 'regular'", step(native, 'Initialize native maintenance compiler and dependencies'))
+        self.assertIn("if: steps.maintenance.outputs.build == 'true'", step(native, 'Compile exact storage owners for the maintenance rehearsal'))
+        self.assertIn("matrix.part == 'maintenance' && '-maintenance' || ''", step(native, 'Upload Windows lifecycle evidence'))
+        for row in rows:
+            key = row['part'] + '_' + row['arch']
+            self.assertIn(key + ': ${{ steps.pair.outputs.' + key + ' }}', native)
+        self.assertIn('needs: native-lifecycle', pairs)
+        self.assertIn('toJSON(needs.native-lifecycle.outputs)', pairs)
 
     def test_old_agent_receives_offline_configuration_before_setup_starts_it(self):
         setup = step(self.text, SETUP_STEP)

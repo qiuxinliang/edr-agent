@@ -20,7 +20,8 @@ param(
   [string] $LegacySetupExe = '',
   [string] $LegacyVersion = '',
   [string] $MigrationInput = '',
-  [string] $StorageToolsInput = ''
+  [string] $StorageToolsInput = '',
+  [ValidateSet('combined','regular','maintenance')] [string] $RebuildPart = 'combined'
 )
 
 $ErrorActionPreference = "Stop"
@@ -859,12 +860,34 @@ function Assert-LifecyclePreservationSnapshot($Snapshot, [string] $Stage) {
   Add-Evidence $Stage 'preserved' "original_config=true mode=$RuntimeMode runtime_owner_identity=true synthetic_queue_evidence_markers=true business_database_readback=false"
 }
 
+# This rehearsal starts with its own offline installation, independent of the direct Setup rollback.
+function Invoke-RebuildMaintenance {
+  . (Join-Path $PSScriptRoot 'Invoke-LifecycleMaintenanceUpgrade.ps1')
+  $maintenanceConfigHash = Initialize-LifecycleOfflineConfig $BaselineConfigTemplate
+  Invoke-Installer $BaselineSetupExe 'maintenance-install-baseline' $false
+  Assert-InstalledRuntime $BaselineVersion 'maintenance-install-baseline' $true $true
+  if ((Get-FileHash -LiteralPath (Join-Path $InstallDir 'agent.toml') -Algorithm SHA256).Hash -ine $maintenanceConfigHash) {
+    throw 'Maintenance Setup changed the prepared offline configuration'
+  }
+  Invoke-LifecycleMaintenanceUpgrade $upgradeBinding
+  Invoke-UninstallerAndAssertCleanup 'uninstall-maintenance-restored'
+}
+
 $status = "failed"
 $script:LastLifecycleStage = "lifecycle"
 $script:LastSetupLog = ""
 try {
   $upgradeBinding = Get-Content -LiteralPath $UpgradeInput -Raw | ConvertFrom-Json
   $validationRebuild = $env:EDR_VALIDATION_REBUILD -ceq 'true'
+  if ($RebuildPart -cne 'combined' -and
+      ($env:EDR_LIFECYCLE_BENCHMARK -cne 'true' -or -not $validationRebuild -or $RebuildPart -cnotin @('regular','maintenance') -or
+       $TargetVersion -cnotin @('3.2.795','3.2.797') -or $env:GITHUB_REF_NAME -cne "codex/win-$TargetVersion-validation-rebuild" -or
+       $upgradeBinding.architecture -cne $Architecture -or $upgradeBinding.service_name -cne $ServiceName -or
+       $upgradeBinding.deployment_mode -cne 'service' -or
+       (Get-FileHash -LiteralPath $BaselineSetupExe -Algorithm SHA256).Hash -ine $upgradeBinding.baseline_setup_sha256 -or
+       (Get-FileHash -LiteralPath $TargetSetupExe -Algorithm SHA256).Hash -ine $upgradeBinding.installer_sha256)) {
+    throw 'Split lifecycle requires the matching validation branch and immutable service installers'
+  }
   if ($validationRebuild) {
     if ($env:GITHUB_ACTIONS -cne 'true' -or $SignedPublisherValidation -or $SkipSetupRollback -or
         $RuntimeMode -cne 'service' -or -not $ExerciseInstallerTimeout -or
@@ -874,7 +897,7 @@ try {
         $env:EDR_LIFECYCLE_OBSERVED_BASELINE_SHA256 -cnotmatch '^[0-9a-f]{64}$' -or
         $env:EDR_LIFECYCLE_COMPLETE_MAINTENANCE -ceq 'true' -or
         $env:EDR_LIFECYCLE_OBSERVE_MAINTENANCE_DRAIN -ceq 'true' -or
-        ($TargetVersion -cin @('3.2.795','3.2.797') -and -not $env:EDR_MAINTENANCE_STORAGE_TOOLS)) {
+        ($TargetVersion -cin @('3.2.795','3.2.797') -and $RebuildPart -cne 'regular' -and -not $env:EDR_MAINTENANCE_STORAGE_TOOLS)) {
       throw 'Validation rebuild requires the reviewed service transition and all release checks'
     }
     . (Join-Path $PSScriptRoot 'Observe-LifecycleMaintenanceDrain.ps1')
@@ -897,6 +920,11 @@ try {
         (Get-FileHash -LiteralPath $LegacySetupExe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $migrationBinding.baseline_setup_sha256) {
       throw 'signed publisher migration and upgrade inputs do not form one immutable version chain'
     }
+  }
+  if ($RebuildPart -ceq 'maintenance') {
+    Invoke-RebuildMaintenance
+    $status = 'maintenance_rehearsal_verified'
+    return
   }
   # Validate the target independently first. A broken historical baseline must
   # not hide whether the candidate can install and uninstall on a clean host.
@@ -1028,19 +1056,10 @@ try {
     }
     Invoke-UninstallerAndAssertCleanup "uninstall-after-rollback"
   }
-  if ($validationRebuild -and $TargetVersion -cin @('3.2.795','3.2.797')) {
-    # Start a separate offline installation after the normal rollback and cleanup.
-    . (Join-Path $PSScriptRoot 'Invoke-LifecycleMaintenanceUpgrade.ps1')
-    $maintenanceConfigHash = Initialize-LifecycleOfflineConfig $BaselineConfigTemplate
-    Invoke-Installer $BaselineSetupExe 'maintenance-install-baseline' $false
-    Assert-InstalledRuntime $BaselineVersion 'maintenance-install-baseline' $true $true
-    if ((Get-FileHash -LiteralPath (Join-Path $InstallDir 'agent.toml') -Algorithm SHA256).Hash -ine $maintenanceConfigHash) {
-      throw 'Maintenance Setup changed the prepared offline configuration'
-    }
-    Invoke-LifecycleMaintenanceUpgrade $upgradeBinding
-    Invoke-UninstallerAndAssertCleanup 'uninstall-maintenance-restored'
+  if ($RebuildPart -ceq 'combined' -and $validationRebuild -and $TargetVersion -cin @('3.2.795','3.2.797')) {
+    Invoke-RebuildMaintenance
   }
-  $status = "succeeded"
+  $status = if ($RebuildPart -ceq 'regular') { 'regular_rebuild_verified' } else { 'succeeded' }
 } catch {
   $lifecycleFailure = $_
   try {
@@ -1080,7 +1099,8 @@ try {
     signed_publisher_validation = [bool]$SignedPublisherValidation
     legacy_migration_version = $LegacyVersion
     setup_rollback_skipped = [bool]$SkipSetupRollback
-    installer_timeout_requested = [bool]$ExerciseInstallerTimeout
+    installer_timeout_requested = [bool]$ExerciseInstallerTimeout -and $RebuildPart -cne 'maintenance'
+    rebuild_part = $RebuildPart
     install_dir = $InstallDir
     events = $eventArray
   }
