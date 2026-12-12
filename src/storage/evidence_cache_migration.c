@@ -275,9 +275,11 @@ int edr_local_evidence_cache_migrate(const char *path, uint32_t max_db_mb,
     unsigned moved = 0; int complete = 0;
     budget.phase = "reference batch";
     for (;;) {
-      budget.rejected = 0;
       if (edr_context_store_migrate_batch(&store, batch, &moved, &complete) == 0) break;
       if (!budget.rejected || batch == 1 || !sqlite3_get_autocommit(db)) goto store_error;
+      /* This rolled-back rejection only selects a smaller retry. Do not let
+       * it overwrite an interruption that stops the retry. */
+      budget.rejected = 0;
       if (interrupted(&deadline)) goto cancelled_out;
       batch /= 2;
       if (sqlite3_db_release_memory(db) != SQLITE_OK) goto sqlite_error;

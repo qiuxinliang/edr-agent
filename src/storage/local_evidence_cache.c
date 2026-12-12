@@ -415,7 +415,18 @@ static __declspec(thread) EvidenceCacheLockTls s_evidence_cache_lock_tls;
 static _Thread_local EvidenceCacheLockTls s_evidence_cache_lock_tls;
 #endif
 
+#ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
+static atomic_int s_test_use_owner_clock;
+
+void edr_local_evidence_cache_test_use_owner_clock(int enabled) {
+  atomic_store(&s_test_use_owner_clock, enabled != 0);
+}
+#endif
+
 static uint64_t evidence_cache_clock_ns(void) {
+#ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
+  if (atomic_load(&s_test_use_owner_clock)) return edr_monotonic_ns();
+#endif
 #if defined(_WIN32)
   LARGE_INTEGER frequency;
   LARGE_INTEGER counter;
@@ -3274,11 +3285,14 @@ static unsigned s_maintenance_work_state;
  * successful owner turns. The cursor survives this pause: changing/inserting
  * keys or repeatedly yielding before selection cannot create a hot full-cache
  * scan. This is a scheduling bound, not a retirement latency guarantee. */
-enum { MAINTENANCE_STAGE_COUNT = 9 };
+enum { MAINTENANCE_STAGE_COUNT = 9, MAINTENANCE_FILE_STAGE = 2, MAINTENANCE_EXPIRY_BATCH = 128 };
 static unsigned s_maintenance_pressure_turns;
 /* A completed pressure scan may leave later TTL stages without a turn.
  * Resume just that tail from s_maintenance_stage, not another owner scan. */
 static unsigned s_maintenance_pressure_tail;
+/* One full, committed file expiry batch may leave the cache over its hard
+ * limit even after the owner scan and all other stages have completed. */
+static int s_maintenance_file_pending;
 static int s_retirement_continuation;
 /* Committed phase-2 work survives unrelated TTL turns. This is a scheduling
  * hint only; the indexed selector and owner revalidate it before every use. */
@@ -3298,6 +3312,7 @@ static int sqlite_maintenance_yield(const EvidenceMaintenanceSlice *slice);
 static int sqlite_maintenance_charge(EvidenceMaintenanceSlice *slice,unsigned rows,uint64_t bytes);
 
 static void sqlite_maintenance_park(unsigned state) {
+  s_maintenance_file_pending = 0;
   s_maintenance_pressure_tail = 0u;
   s_maintenance_work_state = state;
   s_last_maintenance_ns = edr_monotonic_ns();
@@ -7098,7 +7113,7 @@ static int sqlite_maintenance_delete(const char *table, const char *clock_column
     const char *condition, const char *byte_expression, sqlite3_int64 cutoff,
     EvidenceMaintenanceSlice *slice, int preclock_metrics) {
   sqlite3_stmt *st=NULL, *del=NULL;
-  sqlite3_int64 ids[128]; unsigned count=0, removed=0;
+  sqlite3_int64 ids[MAINTENANCE_EXPIRY_BATCH]; unsigned count=0, removed=0;
   char sql[2048]; int step=SQLITE_DONE, began=0, failure_rc=0;
   if (sqlite_maintenance_yield(slice)) return 0;
   if (!sqlite_database_write_allow(slice->bytes_left)) return -1;
@@ -7109,8 +7124,8 @@ static int sqlite_maintenance_delete(const char *table, const char *clock_column
     if (eligible<0) { failure_rc=-eligible; goto failed; }
     if (!eligible) { sqlite_rollback_silent(); return 0; }
   }
-  int length=snprintf(sql,sizeof(sql),"SELECT rowid,64+(%s) FROM %s WHERE %s<?1 AND (%s) ORDER BY %s,rowid LIMIT 128;",
-      byte_expression,table,clock_column,condition,clock_column);
+  int length=snprintf(sql,sizeof(sql),"SELECT rowid,64+(%s) FROM %s WHERE %s<?1 AND (%s) ORDER BY %s,rowid LIMIT %u;",
+      byte_expression,table,clock_column,condition,clock_column,(unsigned)MAINTENANCE_EXPIRY_BATCH);
   if(length<0 || (size_t)length>=sizeof(sql)) { set_error("maintenance statement exceeds fixed buffer"); goto failed; }
   if (sqlite3_prepare_v2(s_db,sql,-1,&st,NULL)!=SQLITE_OK || sqlite3_bind_int64(st,1,cutoff)!=SQLITE_OK) goto failed;
   while (!sqlite_maintenance_yield(slice) && (step=sqlite3_step(st))==SQLITE_ROW) {
@@ -7572,7 +7587,10 @@ static int sqlite_maintenance(int defer_reclaim) {
   s_status.maintenance_runs++;
   uint64_t prev_evicted = s_status.db_retention_evicted + s_status.db_capacity_evicted;
   s_retirement_continuation=0;
-  int result = 0, trim_memory, pressure_range_exhausted = s_maintenance_pressure_tail != 0u;
+  const uint64_t hard_limit = (uint64_t)s_status.max_db_mb * 1024u * 1024u;
+  int file_only = s_maintenance_file_pending && !s_retirement_drain_pending;
+  int full_file_batch = 0, schedule_file = 0;
+  int result = 0, trim_memory, pressure_range_exhausted = s_maintenance_pressure_tail != 0u || file_only;
   unsigned stages_left = pressure_range_exhausted ? s_maintenance_pressure_tail : MAINTENANCE_STAGE_COUNT;
   int size_state = db_size_over_limit();
   if (size_state < 0) goto failed;
@@ -7604,9 +7622,16 @@ static int sqlite_maintenance(int defer_reclaim) {
     {"metrics","minute_unix",EDR_METRICS_EXPIRY_CONDITION,EDR_METRICS_EXPIRY_BYTES}
   };
   if (size_state) s_maintenance_pressure_pending=1;
+  /* Revalidate after intervening reclaim or writes. The extra stage never
+   * advances the rotation cursor or schedules another file-only turn. */
+  if (file_only && size_state && !sqlite_maintenance_yield(&slice)) {
+    int over = sqlite_live_size_over_limit(hard_limit);
+    if (over < 0) goto failed;
+    stages_left = (unsigned)over;
+  }
   for (; stages_left && !sqlite_maintenance_yield(&slice); --stages_left) {
-    unsigned stage=s_maintenance_stage;
-    s_maintenance_stage=(stage+1u)%MAINTENANCE_STAGE_COUNT;
+    unsigned stage = file_only ? MAINTENANCE_FILE_STAGE : s_maintenance_stage;
+    if (!file_only) s_maintenance_stage=(stage+1u)%MAINTENANCE_STAGE_COUNT;
     if (stage==0) {
       int pressure = 0;
       /* Share the existing candidate turn with live pressure. A dense set of
@@ -7624,8 +7649,11 @@ static int sqlite_maintenance(int defer_reclaim) {
       if (sqlite_retire_command_facts(cutoff,&slice)!=0) goto failed;
     } else {
       unsigned i=stage<6 ? stage-1 : stage-2;
+      uint64_t before = s_status.db_retention_evicted;
       if(sqlite_maintenance_delete(ttl[i].table,ttl[i].clock,ttl[i].condition,ttl[i].bytes,
            i==6 ? cutoff_minute : cutoff,&slice,0)!=0) goto failed;
+      if (stage == MAINTENANCE_FILE_STAGE && !file_only)
+        full_file_batch = s_status.db_retention_evicted - before == MAINTENANCE_EXPIRY_BATCH;
     }
   }
   size_state = db_size_over_limit();
@@ -7655,11 +7683,19 @@ static int sqlite_maintenance(int defer_reclaim) {
           sqlite_maintenance_reclaim_poll()!=0) goto failed;
     }
   } else if(!sqlite_maintenance_yield(&slice) && sqlite_maintenance_checkpoint(SQLITE_CHECKPOINT_PASSIVE)!=0) goto failed;
+  if (full_file_batch && !stages_left && pressure_range_exhausted && size_state &&
+      s_maintenance_pressure_pending && !s_retirement_drain_pending && !s_retirement_continuation &&
+      s_maintenance_pressure_turns + 1u < MAINTENANCE_STAGE_COUNT && !sqlite_maintenance_yield(&slice)) {
+    schedule_file = sqlite_live_size_over_limit(hard_limit);
+    if (schedule_file < 0) goto failed;
+  }
   goto finish;
 failed:
   s_maintenance_reclaim_pages=0u; result=-1;
 finish:
   s_maintenance_pressure_tail = 0u;
+  s_maintenance_file_pending = 0;
+  if (file_only) stages_left = 0u;
   if (result != 0 || evidence_cache_pressure_active())
     sqlite_maintenance_park(MAINTENANCE_BACKOFF);
   else if (s_retirement_continuation) {
@@ -7668,13 +7704,14 @@ finish:
   } else if (!s_maintenance_pressure_pending && !s_retirement_drain_pending) {
     s_maintenance_work_state = MAINTENANCE_IDLE;
     s_maintenance_pressure_turns = 0u;
-  } else if ((pressure_range_exhausted && !s_retirement_drain_pending && !stages_left) ||
+  } else if ((pressure_range_exhausted && !s_retirement_drain_pending && !stages_left && !schedule_file) ||
              ++s_maintenance_pressure_turns >= MAINTENANCE_STAGE_COUNT) {
     sqlite_maintenance_park(MAINTENANCE_PARKED);
     s_last_capacity_failure_ns = s_last_maintenance_ns;
   } else {
     if (pressure_range_exhausted && !s_retirement_drain_pending)
       s_maintenance_pressure_tail = stages_left;
+    s_maintenance_file_pending = schedule_file;
     s_maintenance_work_state = MAINTENANCE_RUNNABLE;
   }
   if (result != 0 || s_retirement_continuation != 0 ||
@@ -8964,6 +9001,7 @@ static void evidence_cache_close_locked(void) {
   s_maintenance_pressure_turns=0u;
   s_maintenance_stage=0;
   s_maintenance_pressure_tail=0;
+  s_maintenance_file_pending=0;
   memset(s_retirement_cursor, 0, sizeof(s_retirement_cursor));
   memset(&s_command_retirement_cursor, 0, sizeof(s_command_retirement_cursor));
   if (s_db) {

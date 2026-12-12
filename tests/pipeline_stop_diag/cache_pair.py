@@ -194,7 +194,8 @@ def timing(f):
     samples = sorted(map(int, f.read_text().splitlines()))
     n = len(samples)
     check(n > 0 and samples[0] >= 0, 'missing latency')
-    return dict(n=n,total=sum(samples),p50=samples[(n-1)//2],p99=samples[(99*n-1)//100],maximum=samples[-1])
+    return dict(n=n,total=sum(samples),p50=samples[(n-1)//2],p99=samples[(99*n-1)//100],maximum=samples[-1],
+                samples_ns=samples)
 
 
 def measure(build, work):
@@ -236,6 +237,7 @@ def measure(build, work):
         feed = one('cache_feed')
         sync = timing(d / 'sync.ns')
         check(sync['n'] == end['vfs_syncs'] and feed['drain_ns'] + feed['feed_ns'] == end['elapsed_ns'], 'timing')
+        print('timing',feed,'sync_count',sync['n'],flush=True)
         evidence = project(d)
         receipt = dict(index=index,arm=arm,slots=slots,feed=feed,commit=timing(d / 'commit.ns'),sync=sync,
                        evidence=evidence,drain=end)

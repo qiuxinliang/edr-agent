@@ -15438,6 +15438,70 @@ static void test_pressure_expiry_after_scan(void) {
   cleanup_test_sqlite_path(path); free(r);
 }
 
+/* At most one more expired file batch, after the ordinary rotation. The
+ * hard limit applies to live pages, even while physical reclaim is pending. */
+static void test_pressure_file_batch_once(void) {
+  enum { STILL_FULL, LIVE_FITS, EXACT_BATCH, LIVE_FELL, DELETE_FAIL, LIVE_CHECK_FAIL };
+  for (unsigned mode=STILL_FULL; mode<=LIVE_CHECK_FAIL; ++mode) {
+    const int64_t now = INT64_C(1700000000000000000);
+    char path[512], sql[512];
+    EdrEvidenceCacheStatus before, first, after;
+    assert(make_test_sqlite_path(path,sizeof(path)) == 0);
+    s_test_monotonic_ns = UINT64_C(1000000000);
+    edr_local_evidence_cache_test_set_now_unix_ns(now);
+    assert(edr_local_evidence_cache_open(path,1u,1u) == 0);
+    sqlite3 *db = edr_local_evidence_cache_test_sqlite_connection(); assert(db);
+    int rows = mode == EXACT_BATCH ? 128 : 300;
+    snprintf(sql,sizeof(sql),
+        "INSERT INTO file_evidence(endpoint_id,path,last_seen_ns) VALUES('fresh','keep',1700000000000000000);"
+        "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<%d) "
+        "INSERT INTO file_evidence(endpoint_id,path,last_seen_ns) SELECT 'old',printf('%%096d',x),1 FROM n;",rows);
+    compact_exec(db,sql);
+    sqlite3_int64 cap = 1048576/compact_scalar(db,"PRAGMA page_size");
+    pressure_continuation_fill_exact(db,cap+(mode == LIVE_FITS ? 1 : 64));
+    edr_local_evidence_cache_get_status(&before);
+    /* This case tests rotation, independent of disk latency. The separate
+     * slow COMMIT case exercises the real cooperative deadline. */
+    edr_local_evidence_cache_test_use_owner_clock(1);
+    retention_poll();
+    edr_local_evidence_cache_get_status(&first);
+    assert(first.db_retention_evicted == before.db_retention_evicted+128u);
+    sqlite3_int64 live = compact_scalar(db,"SELECT page_count-freelist_count FROM pragma_page_count,pragma_freelist_count");
+    assert((live <= cap) == (mode == LIVE_FITS));
+    if (mode == LIVE_FELL) {
+      s_test_monotonic_ns += UINT64_C(1000000);
+      edr_local_evidence_cache_poll_maintenance(); /* Finish deferred physical reclaim. */
+      compact_exec(db,"DELETE FROM pressure_continuation_padding;");
+      assert(compact_scalar(db,"PRAGMA page_count") > cap);
+      assert(compact_scalar(db,"SELECT page_count-freelist_count FROM pragma_page_count,pragma_freelist_count") <= cap);
+    }
+    if (mode == DELETE_FAIL)
+      compact_exec(db,"CREATE TEMP TRIGGER reject_expiry BEFORE DELETE ON file_evidence "
+                      "BEGIN SELECT RAISE(ABORT,'expiry refused'); END;");
+    if (mode == LIVE_CHECK_FAIL) edr_local_evidence_cache_test_fail_next_live_size_queries(1u);
+    for (unsigned i=0; i<20u; ++i) {
+      s_test_monotonic_ns += UINT64_C(1000000);
+      edr_local_evidence_cache_poll_maintenance();
+    }
+    edr_local_evidence_cache_test_use_owner_clock(0);
+    edr_local_evidence_cache_get_status(&after);
+    unsigned removed = mode == STILL_FULL ? 256u : 128u;
+    fprintf(stderr,"file_expiry mode=%u live=%lld cap=%lld runs=%llu expired=%llu state=%u error=%.96s\n",
+        mode,(long long)live,(long long)cap,(unsigned long long)(after.maintenance_runs-before.maintenance_runs),
+        (unsigned long long)(after.db_retention_evicted-before.db_retention_evicted),after.maintenance_state,after.last_error);
+    assert(after.db_retention_evicted == before.db_retention_evicted+removed);
+    assert(after.maintenance_runs == first.maintenance_runs+(mode == LIVE_FITS ? 0u : 1u));
+    assert(compact_scalar(db,"SELECT COUNT(*) FROM file_evidence WHERE endpoint_id='old'") == rows-(int)removed);
+    assert(compact_scalar(db,"SELECT COUNT(*) FROM file_evidence WHERE endpoint_id='fresh'") == 1);
+    if (mode == DELETE_FAIL) assert(after.maintenance_state == 3u && strstr(after.last_error,"file_evidence"));
+    if (mode == LIVE_CHECK_FAIL) assert(after.maintenance_state == 3u && strstr(after.last_error,"live-page"));
+    edr_local_evidence_cache_close();
+    edr_local_evidence_cache_test_set_now_unix_ns(0);
+    s_test_monotonic_ns = UINT64_C(1000000000);
+    cleanup_test_sqlite_path(path);
+  }
+}
+
 static void test_pressure_continuation_postwrite_refusal(int fail_rollback) {
   const int64_t now = INT64_C(1700000000000000000);
   char path[512], protected_hash[65], after_hash[65]; sqlite3 *db = NULL;
@@ -19386,6 +19450,7 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("context", test_p2_onedrive_noise_filter());
   RUN_CACHE_CASE("context", test_candidate_live_size_query_failure_is_storage());
   RUN_CACHE_CASE("retention", test_pressure_expiry_after_scan());
+  RUN_CACHE_CASE("retention", test_pressure_file_batch_once());
   RUN_CACHE_CASE("retention", test_pressure_continuation_postwrite_refusal(0));
   RUN_CACHE_CASE("retention", test_pressure_continuation_postwrite_refusal(1));
   /* This full-cost contract has its own 150-second CTest. Keep the default
