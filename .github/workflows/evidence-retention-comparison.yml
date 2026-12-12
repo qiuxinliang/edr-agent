@@ -106,7 +106,7 @@ jobs:
       VCPKG_ROOT: ${{ github.workspace }}/vcpkg
       VCPKG_DEFAULT_TRIPLET: ${{ matrix.triplet }}
       # Advance this snapshot together with the source-owned P0 replay matrix.
-      P0_TEST_INPUTS_REF: ${{ inputs.p0_test_inputs_ref || '485f69c30030e55f938b321302ab85fe22f12db2' }}
+      P0_TEST_INPUTS_REF: ${{ inputs.p0_test_inputs_ref || 'f93a269b7e9574faef8ebed82b3b10a31ed80ca0' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -212,7 +212,7 @@ jobs:
             -DEDR_REQUIRE_SQLITE=ON -DEDR_WITH_YARA=ON -DEDR_REQUIRE_YARA=ON `
             -DEDR_ENABLE_IPO=ON "-DEDR_P0_TEST_CONFIG_DIR=$env:EDR_BACKEND_CONFIG_DIR" `
             "-DEDR_P0_TEST_MATRIX_SHA256=$env:EDR_P0_TEST_MATRIX_SHA256" `
-            -DEDR_BUILD_TESTS=ON
+            -DEDR_BUILD_TESTS=ON -DEDR_COMPARE_BUS_PAIRS=ON
           if ($LASTEXITCODE -ne 0) { throw 'Native contract configuration failed' }
           $opensslTools = Join-Path $prefix 'tools/openssl'
           & .\tests\run_telemetry_windows_native.ps1 -BuildDir contract-build -Configuration Release -OpenSslBin $opensslTools -IncludeReleaseGate
@@ -436,6 +436,25 @@ jobs:
             ${{ runner.temp }}/preprocess-stop-boundary-profile/pipeline-stop-16-missing/worker.stderr.log
             contract-build/tests/pipeline-stop-generated/SOURCE-TRANSFORM-v2.json
             contract-build/tests/pipeline-stop-source-closure-*.txt
+      - name: Compare synthetic bus production and live or stopping consumers on the same runner
+        id: bus-pair
+        timeout-minutes: 12
+        shell: pwsh
+        run: |
+          cmake --build contract-build --config Release --target test_bus_pair_A test_bus_pair_B --parallel 2
+          if ($LASTEXITCODE -ne 0) { throw 'Native bus pair build failed' }
+          $prefix = Join-Path $env:GITHUB_WORKSPACE 'vcpkg_installed/${{ matrix.triplet }}'
+          $env:PATH = (Join-Path $prefix 'bin') + ';' + $env:PATH
+          python -B tests/pipeline_stop_diag/bus_pair.py measure contract-build/tests "$env:RUNNER_TEMP/paired-bus"
+          if ($LASTEXITCODE -ne 0) { throw 'Native bus pair incomplete or invalid' }
+      - name: Preserve paired timing data only
+        if: ${{ always() && (steps.bus-pair.outcome == 'success' || steps.bus-pair.outcome == 'failure') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: bus-pair-${{ matrix.arch }}-${{ github.sha }}
+          path: ${{ runner.temp }}/paired-bus/paired.jsonl
+          if-no-files-found: error
+          retention-days: 7
       # The earlier passed-tools artifact covers only contracts + sliced gates.
       # These opt-in profiles independently gate this whole workflow; no retry.
       - name: Build the unshipped real Service diagnostic Agent

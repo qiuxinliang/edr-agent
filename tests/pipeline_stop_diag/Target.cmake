@@ -104,6 +104,34 @@ if(WIN32 AND TARGET edr_runtime_test_common AND EDR_P0_TEST_CONFIG_DIR)
   edr_apply_test_warnings(test_preprocess_stop_boundary)
   set_target_properties(test_preprocess_stop_boundary PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  # Isolated experiment only. Reuse the exact diagnostic link closure and
+  # per-child Job/fixture limits. No paired code goes into the Agent or CTest.
+  if(EDR_COMPARE_BUS_PAIRS)
+    foreach(_arm IN ITEMS A B)
+      set(_pair_dir "${CMAKE_CURRENT_BINARY_DIR}/bus-pair-${_arm}")
+      set(_pair_target "test_bus_pair_${_arm}")
+      execute_process(COMMAND "${Python3_EXECUTABLE}" -B
+        "${_pd_home}/bus_pair.py" generate "${_pair_dir}" "${_arm}"
+        RESULT_VARIABLE _pair_rc)
+      if(NOT _pair_rc EQUAL 0)
+        message(FATAL_ERROR "Isolated paired bus source preparation failed")
+      endif()
+      add_executable(${_pair_target} EXCLUDE_FROM_ALL
+        "$<FILTER:$<TARGET_OBJECTS:edr_runtime_test_common>,EXCLUDE,(preprocess_pipeline|p0_rule_direct_emit|policy_enforcement)\\.c\\.(obj|o)$>"
+        "${_pd_agent_dir}/src/core/agent.c"
+        "${_pd_agent_dir}/src/pmfe/pmfe_engine.c"
+        "${_pair_dir}/pipeline.diag.c"
+        "${_pair_dir}/p0.instrumented.c"
+        "${_pd_agent_dir}/src/detection/policy_enforcement.c")
+      target_include_directories(${_pair_target} PRIVATE "${_pair_dir}"
+        $<TARGET_PROPERTY:test_preprocess_stop_boundary,INCLUDE_DIRECTORIES>)
+      target_compile_definitions(${_pair_target} PRIVATE
+        $<TARGET_PROPERTY:test_preprocess_stop_boundary,COMPILE_DEFINITIONS>)
+      target_link_libraries(${_pair_target} PRIVATE $<TARGET_PROPERTY:edr_agent,LINK_LIBRARIES>)
+      edr_apply_test_warnings(${_pair_target})
+      set_target_properties(${_pair_target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+    endforeach()
+  endif()
   file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/pipeline-stop-source-closure-$<CONFIG>.txt"
     CONTENT "$<JOIN:${_pd_actual},\n>\nobjects-after-three-owner-filter:\n$<JOIN:$<FILTER:$<TARGET_OBJECTS:edr_runtime_test_common>,EXCLUDE,(preprocess_pipeline|p0_rule_direct_emit|policy_enforcement)\\.c\\.(obj|o)$>,\n>\n")
 endif()
