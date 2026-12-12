@@ -8,7 +8,10 @@ import unittest
 from unittest import mock
 import sys
 
-from run_evidence_demand_validation import PATCHES, apply_variant, explain_actions, compare, boundary_exit_code, main
+from run_evidence_demand_validation import (
+    LEGACY_PRIORITY_HELPER, PATCHES, RECORD_FACTS_PATCHES, RECORD_FACTS_PRIORITY_HELPER,
+    apply_variant, boundary_exit_code, compare, explain_actions, main,
+)
 
 
 class CounterfactualPatchTests(unittest.TestCase):
@@ -19,29 +22,49 @@ class CounterfactualPatchTests(unittest.TestCase):
                 ("reopened","returned identity/type/time field violations")]
                 + ([("delayed","returned identity/type/time field violations")] if delayed else [])]
 
+    def supported_patches(self):
+        for variant, patch in PATCHES.items():
+            yield variant, patch, LEGACY_PRIORITY_HELPER + " }\n"
+        for variant, patch in RECORD_FACTS_PATCHES.items():
+            yield variant, patch, RECORD_FACTS_PRIORITY_HELPER + " }\n"
+
     def test_each_patch_is_exact_and_source_scoped(self):
-        for variant, (old, new) in PATCHES.items():
+        for variant, (old, new), helper in self.supported_patches():
             with self.subTest(variant=variant), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
                 source = root / "src/storage/local_evidence_cache.c"
                 source.parent.mkdir(parents=True)
-                original = "prefix\n" + old + "\nsuffix\n"
+                original = helper + "prefix\n" + old + "\nsuffix\n"
                 source.write_text(original)
                 receipt = apply_variant(root, variant)
-                self.assertEqual(source.read_text(), "prefix\n" + new + "\nsuffix\n")
+                self.assertEqual(source.read_text(), helper + "prefix\n" + new + "\nsuffix\n")
+                self.assertEqual(receipt["patch"], (old, new))
                 self.assertEqual(receipt["before_sha256"], hashlib.sha256(original.encode()).hexdigest())
                 self.assertEqual(receipt["after_sha256"], hashlib.sha256(source.read_bytes()).hexdigest())
 
     def test_missing_or_duplicate_anchor_fails_without_mutating(self):
-        for variant, (old, _) in PATCHES.items():
+        for variant, (old, _), helper in self.supported_patches():
             for occurrences in (0, 2):
                 with self.subTest(variant=variant, occurrences=occurrences), tempfile.TemporaryDirectory() as folder:
                     root = Path(folder)
                     source = root / "src/storage/local_evidence_cache.c"
                     source.parent.mkdir(parents=True)
-                    original = (old + "\n") * occurrences
+                    original = helper + (old + "\n") * occurrences
                     source.write_text(original)
                     with self.assertRaisesRegex(ValueError, "not unique"):
+                        apply_variant(root, variant)
+                    self.assertEqual(source.read_text(), original)
+
+    def test_file_and_window_reject_ambiguous_helper_without_mutating(self):
+        for variant in RECORD_FACTS_PATCHES:
+            for helpers in ("", LEGACY_PRIORITY_HELPER + "\n" + RECORD_FACTS_PRIORITY_HELPER):
+                with self.subTest(variant=variant, helpers=helpers), tempfile.TemporaryDirectory() as folder:
+                    root = Path(folder)
+                    source = root / "src/storage/local_evidence_cache.c"
+                    source.parent.mkdir(parents=True)
+                    original = helpers + "\n" + PATCHES[variant][0]
+                    source.write_text(original)
+                    with self.assertRaisesRegex(ValueError, "helper definition is not unique"):
                         apply_variant(root, variant)
                     self.assertEqual(source.read_text(), original)
 

@@ -36,6 +36,26 @@ PATCHES = {
         '    return window_metadata_set(id, "expired", NULL, "");\n'
         '  sqlite3_stmt *st = NULL; char state[32]; int64_t from, until;'),
 }
+# Both supported cache sources get the same counterfactual. Select an exact
+# helper definition before touching Windows, file or historical semantics.
+LEGACY_PRIORITY_HELPER = (
+    "static int evidence_has_priority_or_high_confidence_context(const EdrBehaviorRecord *r) {"
+)
+RECORD_FACTS_PRIORITY_HELPER = (
+    "static int evidence_has_priority_or_high_confidence_context(const EdrBehaviorRecord *r,\n"
+    "                                                             EvidenceContextFacts *facts) {"
+)
+RECORD_FACTS_PATCHES = {
+    "file": tuple(
+        text.replace("evidence_is_low_value_file_noise(r)", "evidence_is_low_value_file_noise(r, facts)")
+            .replace("evidence_text_has_high_signal(r)", "evidence_text_has_high_signal(r, facts)")
+        for text in PATCHES["file"]
+    ),
+    "window": (PATCHES["window"][0], PATCHES["window"][1].replace(
+        "evidence_has_priority_or_high_confidence_context(r)",
+        "evidence_has_priority_or_high_confidence_context(r, NULL)",
+    )),
+}
 SCENES = ("file_anchor", "priority_anchor", "network_anchor", "shared_anchor", "replay_anchor", "no_anchor")
 QUESTIONS = {
     "file_anchor": "Can a later investigator retrieve one staging-executable action and its one pre/two distinct post file actions? This is a declared investigation need, not an attack-positive label.",
@@ -210,14 +230,22 @@ def apply_variant(source, variant):
     path = source / "src/storage/local_evidence_cache.c"
     original = path.read_text()
     before = sha(path)
-    if variant in PATCHES:
-        old, new = PATCHES[variant]
+    patch = PATCHES.get(variant)
+    if variant in RECORD_FACTS_PATCHES:
+        legacy = original.count(LEGACY_PRIORITY_HELPER)
+        record_facts = original.count(RECORD_FACTS_PRIORITY_HELPER)
+        if legacy + record_facts != 1:
+            raise ValueError("Counterfactual helper definition is not unique: " + variant)
+        if record_facts:
+            patch = RECORD_FACTS_PATCHES[variant]
+    if patch:
+        old, new = patch
         if original.count(old) != 1:
             raise ValueError("Counterfactual patch anchor is not unique: " + variant)
         path.write_text(original.replace(old, new))
     return {"variant": variant, "path": "src/storage/local_evidence_cache.c",
             "before_sha256": before, "after_sha256": sha(path),
-            "patch": PATCHES.get(variant), "experimental_only": True}
+            "patch": patch, "experimental_only": True}
 
 
 def main():
