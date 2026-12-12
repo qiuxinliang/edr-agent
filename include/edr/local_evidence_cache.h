@@ -549,6 +549,8 @@ void edr_local_evidence_cache_test_set_now_unix_ns(int64_t now_ns);
 void edr_local_evidence_cache_test_set_retention_monotonic_ms(int64_t now_ms);
 /* One-shot sample override after a successful owner commit; -1 disables it. */
 void edr_local_evidence_cache_test_set_retention_after_commit_monotonic_ms(int64_t now_ms);
+/* Isolate a scheduler fixture from host I/O latency using its owner clock. */
+void edr_local_evidence_cache_test_use_owner_clock(int enabled);
 /* Aborts the next candidate-cache transaction commits from SQLite's commit
  * hook. This is test-only evidence that counters and dedupe state move only
  * after the durable boundary succeeds. */
