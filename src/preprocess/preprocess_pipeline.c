@@ -41,6 +41,7 @@
 #include "edr/process_generation.h"
 #include "edr/windows_file_identity.h"
 #include "parent_context_snapshot.h"
+#include "local_baseline_entities.h"
 
 #include <stddef.h>
 #include <stdio.h>
@@ -1670,72 +1671,9 @@ static void edr_preprocess_feed_local_baseline(const EdrBehaviorRecord *br, floa
   memset(&obs, 0, sizeof(obs));
   obs.event_ns = br->event_time_ns > 0 ? br->event_time_ns : (int64_t)time(NULL) * 1000000000LL;
 
-  const char *child_id = br->image_path_canonical[0]
-                             ? br->image_path_canonical
-                             : (br->exe_path[0] ? br->exe_path : br->process_name);
-  char child_fallback[64];
-  child_fallback[0] = '\0';
-  if (!child_id || !child_id[0]) {
-    if (br->type == EDR_EVENT_SCHEDULED_TASK_CREATE && br->scheduled_task_path[0]) {
-      child_id = br->scheduled_task_path;
-    } else if (br->type == EDR_EVENT_NET_DNS_QUERY && br->dns_query[0]) {
-      child_id = br->dns_query;
-    } else if (br->type == EDR_EVENT_NET_CONNECT && br->net_dst[0]) {
-      child_id = br->net_dst;
-    } else if ((br->type == EDR_EVENT_REG_CREATE_KEY || br->type == EDR_EVENT_REG_SET_VALUE) && br->reg_key_path[0]) {
-      child_id = br->reg_key_path;
-    } else if ((br->type == EDR_EVENT_FILE_WRITE || br->type == EDR_EVENT_DLL_LOAD) && br->file_path[0]) {
-      child_id = br->file_path;
-    } else if (br->pid > 0u) {
-      snprintf(child_fallback, sizeof(child_fallback), "pid:%u", (unsigned)br->pid);
-      child_id = child_fallback;
-    }
-  }
-  const char *parent_id = br->parent_path[0] ? br->parent_path : br->parent_name;
-  char parent_fallback[64];
-  parent_fallback[0] = '\0';
-  if (!parent_id || !parent_id[0]) {
-    if (br->ppid == 4u) {
-      parent_id = "system";
-    } else if (br->ppid > 0u) {
-      snprintf(parent_fallback, sizeof(parent_fallback), "pid:%u", (unsigned)br->ppid);
-      parent_id = parent_fallback;
-    } else if (br->type != EDR_EVENT_PROCESS_CREATE && br->pid > 0u) {
-      snprintf(parent_fallback, sizeof(parent_fallback), "pid:%u", (unsigned)br->pid);
-      parent_id = parent_fallback;
-    }
-  }
-  obs.child_family_hash = edr_local_baseline_hash_normalized(child_id);
-  obs.parent_family_hash = edr_local_baseline_hash_normalized(parent_id);
-
-  if (obs.child_family_hash != 0ULL) {
-    obs.cms_keys[EDR_CMS_CH_PROCESS_PATH] = obs.child_family_hash;
-    obs.cms_present[EDR_CMS_CH_PROCESS_PATH] = 1u;
-  }
-  if (obs.parent_family_hash != 0ULL && obs.child_family_hash != 0ULL) {
-    obs.cms_keys[EDR_CMS_CH_PARENT_CHILD] =
-        obs.parent_family_hash ^ (obs.child_family_hash * 0x9e3779b97f4a7c15ULL);
-    obs.cms_present[EDR_CMS_CH_PARENT_CHILD] = 1u;
-  }
-  if (br->dns_query[0] || br->net_dst[0]) {
-    obs.cms_keys[EDR_CMS_CH_EXT_DOMAIN] =
-        edr_local_baseline_hash_normalized(br->dns_query[0] ? br->dns_query : br->net_dst);
-    obs.cms_present[EDR_CMS_CH_EXT_DOMAIN] = 1u;
-  }
-  if ((br->type == EDR_EVENT_FILE_WRITE || br->kernel_file_write) && br->file_path[0]) {
-    obs.cms_keys[EDR_CMS_CH_SENSITIVE_WR] = edr_local_baseline_hash_normalized(br->file_path);
-    obs.cms_present[EDR_CMS_CH_SENSITIVE_WR] = 1u;
-  }
-  if (br->type == EDR_EVENT_DLL_LOAD && br->file_path[0]) {
-    obs.cms_keys[EDR_CMS_CH_UNSIGNED_DLL] = edr_local_baseline_hash_normalized(br->file_path);
-    obs.cms_present[EDR_CMS_CH_UNSIGNED_DLL] = 1u;
-  }
-  if (br->reg_key_path[0] || br->scheduled_task_path[0]) {
-    obs.cms_keys[EDR_CMS_CH_PERSIST_OBJ] =
-        edr_local_baseline_hash_normalized(
-            br->reg_key_path[0] ? br->reg_key_path : br->scheduled_task_path);
-    obs.cms_present[EDR_CMS_CH_PERSIST_OBJ] = 1u;
-  }
+  const char *child_id, *parent_id;
+  baseline_map_entities(br, edr_process_create_is_lifecycle_authoritative(br),
+                        &obs, &child_id, &parent_id);
 
   size_t cmd_len = strlen(br->cmdline);
   size_t non_alnum = 0u;

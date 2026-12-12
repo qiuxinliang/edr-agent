@@ -91,13 +91,15 @@ int main(void) {
     obs.hard_ioa_score = 0.0f;
     assert(edr_local_baseline_runtime_evaluate(&obs, &v) == 0);
   }
-  /* Periodic tick: 25h later should mature staging and save checkpoint */
-  (void)edr_local_baseline_runtime_tick(rt_now + 25LL * 3600LL * 1000000000LL);
+  /* A checkpoint tick must not train bootstrap observations a second time. */
+  assert(edr_local_baseline_runtime_tick(rt_now + 25LL * 3600LL * 1000000000LL) == 0u);
   EdrLocalBaselineRuntimeStats st;
   assert(edr_local_baseline_runtime_get_stats(&st) == 0);
   assert(st.evaluated_count == 20u);
   assert(st.benign_evaluated_count == 20u);
   assert(st.alert_evaluated_count == 0u);
+  assert(st.matured_count == 20u);
+  assert(st.staging_admitted_count == 0u);
   assert(st.sidecar_open == 1u);
   assert(st.checkpoint_saves >= 2u);
 
@@ -151,11 +153,12 @@ int main(void) {
   obs.signer_trusted = 0u;
   obs.static_heur_score = 0.65f;
   for (int k = 0; k < 16; ++k) obs.features[k] = 0.99f;
+  const char *task = "ActionCenterDeferralTask-88950bcd-257d-400b-9850-fdaffae1c884";
   assert(edr_local_baseline_runtime_evaluate_detail(
              &obs,
              61u,
              NULL,
-             "ActionCenterDeferralTask-88950bcd-257d-400b-9850-fdaffae1c884",
+             task,
              "\\Microsoft\\Windows\\Shell\\ActionCenterDeferralTask-88950bcd-257d-400b-9850-fdaffae1c884",
              "Microsoft Windows",
              &v) == 0);
@@ -164,6 +167,41 @@ int main(void) {
   assert(strstr(snap_anom, "ActionCenterDeferralTask-<GUID>") != NULL);
   assert(strstr(snap_anom, "\"actor_signer\":\"Microsoft Windows\"") != NULL);
   assert(strstr(snap_anom, "\"detail\":\"/Microsoft/Windows/Shell/ActionCenterDeferralTask-<GUID>\"") != NULL);
+
+  /* Later hits count toward the group without changing the peak's provenance. */
+  char peak_time[64], peak_score[48];
+  snprintf(peak_time, sizeof(peak_time), "\"event_ns\":%lld", (long long)obs.event_ns);
+  float first_score = v.total_score;
+  snprintf(peak_score, sizeof(peak_score), "\"total_score\":%.4f", (double)first_score);
+  obs.event_ns += 1000000000LL;
+  obs.static_heur_score = 0.35f;
+  obs.signer_trusted = 1u;
+  assert(edr_local_baseline_runtime_evaluate_detail(
+      &obs, 61u, NULL, task, "lower detail", "lower signer", &v) == 0);
+  assert(v.total_score < first_score);
+  assert(edr_local_baseline_runtime_snapshot_json(snap_anom, sizeof(snap_anom)) == 0);
+  assert(strstr(snap_anom, "\"hit_count\":2"));
+  assert(strstr(snap_anom, peak_time));
+  assert(strstr(snap_anom, peak_score));
+  assert(strstr(snap_anom, "\"detail\":\"/Microsoft/Windows/Shell/ActionCenterDeferralTask-<GUID>\""));
+  assert(strstr(snap_anom, "\"actor_signer\":\"Microsoft Windows\""));
+  assert(!strstr(snap_anom, "\"signer_trusted\":true"));
+
+  /* A higher score without optional text must not inherit the old text. */
+  obs.event_ns += 1000000000LL;
+  obs.static_heur_score = 0.95f;
+  assert(edr_local_baseline_runtime_evaluate_detail(
+      &obs, 61u, NULL, task, NULL, "", &v) == 0);
+  assert(v.total_score > first_score);
+  assert(edr_local_baseline_runtime_snapshot_json(snap_anom, sizeof(snap_anom)) == 0);
+  snprintf(peak_time, sizeof(peak_time), "\"event_ns\":%lld", (long long)obs.event_ns);
+  snprintf(peak_score, sizeof(peak_score), "\"total_score\":%.4f", (double)v.total_score);
+  assert(strstr(snap_anom, "\"hit_count\":3"));
+  assert(strstr(snap_anom, peak_time));
+  assert(strstr(snap_anom, peak_score));
+  assert(strstr(snap_anom, "\"signer_trusted\":true"));
+  assert(!strstr(snap_anom, "\"actor_signer\":"));
+  assert(!strstr(snap_anom, "\"detail\":"));
 
   edr_local_baseline_runtime_shutdown();
 

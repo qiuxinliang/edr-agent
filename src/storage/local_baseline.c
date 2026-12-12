@@ -74,7 +74,7 @@ struct EdrLocalBaselineEngine {
   /* Bounded attack-safe recovery tracking for FROZEN_SUSPICIOUS_DRIFT */
   int64_t frozen_since_ns;
   uint32_t frozen_clean_streak;
-  uint32_t reserved_pad;
+  uint32_t staging_count; /* Previously reserved in v2/v3. Derived from active slots. */
 
   /* True two-subwindow ADWIN sliding telemetry (v3 checkpoint extension) */
   float adwin_window[EDR_BASELINE_ADWIN_CAP];
@@ -116,6 +116,15 @@ size_t edr_local_baseline_v1_memory_bytes(void) {
 
 size_t edr_local_baseline_v2_memory_bytes(void) {
   return EDR_BASELINE_ENGINE_V2_BYTES;
+}
+
+void edr_local_baseline_recount_staging(EdrLocalBaselineEngine *eng) {
+  if (!eng) return;
+  /* An older writer may have changed the queue while preserving the padding. */
+  eng->staging_count = 0u;
+  for (uint32_t i = 0; i < EDR_BASELINE_STAGING_CAP; ++i) {
+    if (eng->staging[i].active) eng->staging_count++;
+  }
 }
 
 static int baseline_is_hex_char(unsigned char c) {
@@ -508,10 +517,27 @@ void edr_local_baseline_evaluate_with_delay(EdrLocalBaselineEngine *eng,
       !out->hard_prior_shortcircuit &&
       obs->signer_trusted &&
       (trusted_nominal || cold_bootstrap)) {
-    if (obs->child_family_hash == eng->last_family_hash) {
-      if (eng->last_family_window_cnt >= MAX_FAMILY_CONTRIB_PER_WINDOW) {
+    if (obs->child_family_hash == eng->last_family_hash &&
+        eng->last_family_window_cnt >= MAX_FAMILY_CONTRIB_PER_WINDOW) return;
+    StagingEntry *slot = NULL;
+    if (!cold_bootstrap) {
+      /* A partial rollback can leave holes away from the insertion cursor.
+       * At capacity reject in O(1) without spending the family allowance. */
+      if (eng->staging_count < EDR_BASELINE_STAGING_CAP) {
+        for (uint32_t i = 0; i < EDR_BASELINE_STAGING_CAP; ++i) {
+          StagingEntry *next = &eng->staging[eng->staging_head++ % EDR_BASELINE_STAGING_CAP];
+          if (!next->active) {
+            slot = next;
+            break;
+          }
+        }
+      }
+      if (!slot) {
+        out->staging_full = 1u;
         return;
       }
+    }
+    if (obs->child_family_hash == eng->last_family_hash) {
       eng->last_family_window_cnt++;
     } else {
       eng->last_family_hash = obs->child_family_hash;
@@ -521,22 +547,22 @@ void edr_local_baseline_evaluate_with_delay(EdrLocalBaselineEngine *eng,
     if (cold_bootstrap) {
       (void)hst_score_and_optionally_update(eng, obs->features, 1);
       cms_update(eng, obs->cms_keys, obs->cms_present, now_sec);
-      if (obs->parent_family_hash != 0ULL && obs->child_family_hash != 0ULL) {
+      if (!obs->parent_query_only && obs->parent_family_hash && obs->child_family_hash) {
         markov_update(eng, obs->parent_family_hash, obs->child_family_hash, now_sec);
       }
       eng->matured_samples++;
+      return; /* Already learned. Never apply this observation again at maturity. */
     }
 
-    StagingEntry *slot = &eng->staging[eng->staging_head % EDR_BASELINE_STAGING_CAP];
-    eng->staging_head++;
     slot->event_ns = obs->event_ns;
     slot->mature_at_ns = obs->event_ns + maturity_delay_ns;
-    slot->parent_hash = obs->parent_family_hash;
+    slot->parent_hash = obs->parent_query_only ? 0ULL : obs->parent_family_hash;
     slot->child_hash = obs->child_family_hash;
     memcpy(slot->cms_keys, obs->cms_keys, sizeof(slot->cms_keys));
     memcpy(slot->cms_present, obs->cms_present, sizeof(slot->cms_present));
     memcpy(slot->features, obs->features, sizeof(slot->features));
     slot->active = 1u;
+    eng->staging_count++;
     out->admitted_to_staging = 1u;
   }
 }
@@ -560,6 +586,7 @@ size_t edr_local_baseline_mature_staging(EdrLocalBaselineEngine *eng, int64_t no
       markov_update(eng, e->parent_hash, e->child_hash, now_sec);
     }
     e->active = 0u;
+    eng->staging_count--;
     eng->matured_samples++;
     matured++;
   }
@@ -576,6 +603,7 @@ size_t edr_local_baseline_rollback_on_alert_window(EdrLocalBaselineEngine *eng,
   for (uint32_t i = 0; i < EDR_BASELINE_STAGING_CAP; i++) {
     if (eng->staging[i].active && eng->staging[i].event_ns >= cutoff) {
       eng->staging[i].active = 0u;
+      eng->staging_count--;
       cleared++;
     }
   }
@@ -718,6 +746,7 @@ int edr_local_baseline_load_file(EdrLocalBaselineEngine *eng, const char *path) 
   }
 
   memcpy(eng, tmp, cur_sz);
+  edr_local_baseline_recount_staging(eng);
   free(tmp);
   return 0;
 }

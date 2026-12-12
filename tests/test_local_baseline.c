@@ -1,4 +1,5 @@
 #include "edr/local_baseline.h"
+#include "../src/preprocess/local_baseline_entities.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -181,6 +182,70 @@ static void test_frozen_recovery_and_v1_load(void) {
   edr_local_baseline_destroy(eng);
 }
 
+static void test_bootstrap_once_and_staging_capacity(void) {
+  const int64_t t0 = 1766000000LL * 1000000000LL;
+  const int64_t delay = 24LL * 3600LL * 1000000000LL;
+  const int64_t step = 1000000LL;
+  EdrLocalBaselineEngine *eng = edr_local_baseline_create(77);
+  assert(eng != NULL);
+  EdrBaselineObservation obs = {0};
+  EdrBaselineVerdict v;
+  obs.parent_family_hash = 0x1001ULL;
+  obs.cms_present[EDR_CMS_CH_PROCESS_PATH] = 1u;
+  obs.signer_trusted = 1u;
+  obs.static_heur_score = 0.03f;
+  for (uint32_t i = 0; i < 512u; ++i) {
+    obs.event_ns = t0 + i * step;
+    obs.child_family_hash = 0x2001ULL + i % 4u;
+    obs.cms_keys[EDR_CMS_CH_PROCESS_PATH] = obs.child_family_hash;
+    edr_local_baseline_evaluate(eng, &obs, &v);
+    assert(!v.admitted_to_staging && !v.staging_full);
+    assert(edr_local_baseline_matured_samples(eng) == i + 1u);
+  }
+  const int64_t start = t0 + 25LL * 3600LL * 1000000000LL;
+  assert(edr_local_baseline_mature_staging(eng, start) == 0u);
+  assert(edr_local_baseline_matured_samples(eng) == 512u);
+
+  for (uint32_t i = 0; i < EDR_BASELINE_STAGING_CAP; ++i) {
+    obs.event_ns = start + i * step;
+    obs.child_family_hash = 0x2001ULL + i % 4u;
+    obs.cms_keys[EDR_CMS_CH_PROCESS_PATH] = obs.child_family_hash;
+    edr_local_baseline_evaluate(eng, &obs, &v);
+    assert(v.admitted_to_staging && !v.staging_full);
+  }
+  const int64_t last = obs.event_ns;
+  const char *path = "test_local_baseline_capacity.ckpt";
+  assert(edr_local_baseline_save_file(eng, path) == 0);
+  edr_local_baseline_destroy(eng);
+  eng = edr_local_baseline_create(55);
+  assert(eng && edr_local_baseline_load_file(eng, path) == 0);
+  assert(remove(path) == 0);
+  /* Refusals must not consume this family's contribution allowance. */
+  obs.child_family_hash = 0x2001ULL;
+  obs.cms_keys[EDR_CMS_CH_PROCESS_PATH] = obs.child_family_hash;
+  for (uint32_t i = 0; i < 512u; ++i) {
+    obs.event_ns += step;
+    edr_local_baseline_evaluate(eng, &obs, &v);
+    assert(!v.admitted_to_staging && v.staging_full);
+  }
+  /* Only the tail is free. Find it without overwriting the oldest sample. */
+  assert(edr_local_baseline_rollback_on_alert_window(eng, obs.event_ns, obs.event_ns - last) == 1u);
+  obs.event_ns += step;
+  edr_local_baseline_evaluate(eng, &obs, &v);
+  assert(v.admitted_to_staging && !v.staging_full);
+  assert(edr_local_baseline_mature_staging(eng, start + delay - 1) == 0u);
+  assert(edr_local_baseline_mature_staging(eng, start + delay) == 1u);
+  assert(edr_local_baseline_mature_staging(eng, last + delay) == EDR_BASELINE_STAGING_CAP - 2u);
+  assert(edr_local_baseline_mature_staging(eng, obs.event_ns + delay) == 1u);
+  assert(edr_local_baseline_matured_samples(eng) == 512u + EDR_BASELINE_STAGING_CAP);
+  obs.event_ns += delay + step;
+  edr_local_baseline_evaluate(eng, &obs, &v);
+  assert(v.admitted_to_staging && !v.staging_full);
+  assert(edr_local_baseline_rollback_on_alert(eng, obs.event_ns) == 1u);
+  assert(edr_local_baseline_mature_staging(eng, obs.event_ns + delay) == 0u);
+  edr_local_baseline_destroy(eng);
+}
+
 static void test_steady_state_staging_and_missing_parent_markov(void) {
   EdrLocalBaselineEngine *eng = edr_local_baseline_create(77);
   assert(eng != NULL);
@@ -256,7 +321,86 @@ static void test_steady_state_staging_and_missing_parent_markov(void) {
   edr_local_baseline_destroy(eng);
 }
 
+static void test_process_entities_and_launch_counts(void) {
+  EdrBehaviorRecord r = {0};
+  EdrBaselineObservation o = {0};
+  const char *child, *parent;
+  r.pid = 20u;
+  r.ppid = 10u;
+  r.type = EDR_EVENT_FILE_WRITE;
+  strcpy(r.file_path, "/tmp/object");
+  baseline_map_entities(&r, 0, &o, &child, &parent);
+  assert(!*child && !*parent && !o.child_family_hash && !o.parent_family_hash);
+  assert(!o.cms_present[EDR_CMS_CH_PROCESS_PATH] && o.cms_present[EDR_CMS_CH_SENSITIVE_WR]);
+  memset(&o, 0, sizeof(o));
+  r.type = EDR_EVENT_NET_DNS_QUERY;
+  strcpy(r.dns_query, "example.invalid");
+  baseline_map_entities(&r, 0, &o, &child, &parent);
+  assert(!o.child_family_hash && o.cms_present[EDR_CMS_CH_EXT_DOMAIN]);
+  strcpy(r.exe_path, "/bin/app");
+  strcpy(r.parent_name, "launcher");
+  r.parent_pid_state = EDR_PARENT_PID_CONFLICT;
+  r.type = EDR_EVENT_PROCESS_CREATE;
+  r.dns_query[0] = 0;
+  memset(&o, 0, sizeof(o));
+  baseline_map_entities(&r, 1, &o, &child, &parent);
+  assert(o.child_family_hash && !o.parent_family_hash && !o.cms_present[EDR_CMS_CH_PARENT_CHILD]);
+
+  r.parent_pid_state = EDR_PARENT_PID_KNOWN;
+  strcpy(r.parent_resolution_source, "parent_generation_conflict");
+  memset(&o, 0, sizeof(o));
+  baseline_map_entities(&r, 1, &o, &child, &parent);
+  assert(!o.parent_family_hash && !o.cms_present[EDR_CMS_CH_PARENT_CHILD]);
+  strcpy(r.parent_resolution_source, "live_parent_generation");
+  r.process_start_key = 102u;
+  r.process_creation_filetime_100ns = 500u;
+  r.parent_process_start_key = 101u;
+  r.parent_process_creation_filetime_100ns = 400u;
+  memset(&o, 0, sizeof(o));
+  baseline_map_entities(&r, 1, &o, &child, &parent);
+  assert(o.parent_query_only && !o.cms_present[EDR_CMS_CH_PARENT_CHILD]);
+  edr_behavior_bind_parent_context(&r);
+  EdrBaselineObservation launch = {0};
+  baseline_map_entities(&r, 1, &launch, &child, &parent);
+  assert(launch.cms_present[EDR_CMS_CH_PARENT_CHILD] && launch.parent_family_hash);
+  r.type = EDR_EVENT_FILE_WRITE;
+  memset(&o, 0, sizeof(o));
+  baseline_map_entities(&r, 0, &o, &child, &parent);
+  assert(o.parent_family_hash == launch.parent_family_hash && !o.cms_present[EDR_CMS_CH_PARENT_CHILD]);
+  EdrLocalBaselineEngine *eng = edr_local_baseline_create(77);
+  assert(eng);
+  EdrBaselineVerdict v;
+  o.signer_trusted = 1u;
+  o.event_ns = 1766000000000000000LL;
+  edr_local_baseline_evaluate(eng, &o, &v);
+  float unseen = v.markov_nll;
+  assert(unseen > 0.0f);
+  launch.signer_trusted = 1u;
+  launch.event_ns = ++o.event_ns;
+  edr_local_baseline_evaluate(eng, &launch, &v);
+  assert(v.markov_nll == unseen);
+  edr_local_baseline_evaluate(eng, &o, &v);
+  assert(v.markov_nll < unseen);
+  float once = v.markov_nll;
+  for (unsigned i = 0; i < 510u; i++) {
+    EdrBaselineObservation warm = o;
+    warm.child_family_hash += i % 4u;
+    warm.event_ns += i + 1;
+    edr_local_baseline_evaluate(eng, &warm, &v);
+  }
+  assert(edr_local_baseline_matured_samples(eng) == 512u);
+  o.event_ns += 1000;
+  edr_local_baseline_evaluate(eng, &o, &v);
+  assert(v.admitted_to_staging);
+  o.event_ns += 25LL * 3600 * 1000000000;
+  assert(edr_local_baseline_mature_staging(eng, o.event_ns) == 2u);
+  edr_local_baseline_evaluate(eng, &o, &v);
+  assert(v.markov_nll == once);
+  edr_local_baseline_destroy(eng);
+}
+
 int main(void) {
+  test_process_entities_and_launch_counts();
   size_t mem = edr_local_baseline_memory_bytes();
   printf("local_baseline engine struct size: %zu bytes (%.2f MB)\n", mem, (double)mem / (1024.0 * 1024.0));
   /* Verify bounded constant memory <= 2.2 MB */
@@ -344,6 +488,7 @@ int main(void) {
   edr_local_baseline_destroy(eng);
   test_guid_and_hex_normalization();
   test_frozen_recovery_and_v1_load();
+  test_bootstrap_once_and_staging_capacity();
   test_steady_state_staging_and_missing_parent_markov();
   printf("test_local_baseline: ALL PASS\n");
   return 0;

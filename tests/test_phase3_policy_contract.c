@@ -172,12 +172,27 @@ static void test_local_baseline_runtime_policy(void) {
   obs.parent_family_hash = 1001ULL;
   obs.child_family_hash = 2002ULL;
   obs.signer_trusted = 1u;
+  /* Trusted bootstrap observations train once. Only later observations
+   * participate in the configured one-hour staging delay. */
+  for (int i = 0; i < 512; ++i) {
+    obs.event_ns += 1000000LL;
+    obs.child_family_hash = 2002ULL + (uint64_t)(i % 4);
+    assert(edr_local_baseline_runtime_evaluate_ctx(&obs, 1u, "parent", "child", &verdict) == 0);
+    assert(!verdict.admitted_to_staging && !verdict.staging_full);
+  }
+  EdrLocalBaselineRuntimeStats stats;
+  assert(edr_local_baseline_runtime_get_stats(&stats) == 0);
+  assert(stats.warmup_ready && stats.matured_count == 512u && stats.staging_admitted_count == 0u);
+  obs.event_ns += 1000000LL;
   assert(edr_local_baseline_runtime_evaluate_ctx(&obs, 1u, "parent", "child", &verdict) == 0);
   assert(verdict.admitted_to_staging == 1u);
 
   /* At +1h (staging_hours=1), sample should mature */
+  assert(edr_local_baseline_runtime_tick(obs.event_ns + 3540LL * 1000000000LL) == 0u);
   size_t matured = edr_local_baseline_runtime_tick(obs.event_ns + 3600LL * 1000000000LL);
   assert(matured == 1u);
+  assert(edr_local_baseline_runtime_get_stats(&stats) == 0);
+  assert(stats.matured_count == 513u && stats.staging_admitted_count == 1u);
 
   /* Disable baseline dynamically and confirm evaluation becomes no-op (returns 1) */
   cfg.local_baseline.enabled = false;

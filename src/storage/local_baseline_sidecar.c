@@ -397,6 +397,7 @@ int edr_baseline_sidecar_load_checkpoint(EdrLocalBaselineSidecar *sc,
   }
   memset(eng, 0, expected_sz);
   memcpy(eng, plain_ptr, load_sz);
+  edr_local_baseline_recount_staging(eng);
   free(opened);
   if (out_cohort_tag && out_cohort_cap > 0u) {
     snprintf(out_cohort_tag, out_cohort_cap, "%s", cohort ? (const char *)cohort : "");
@@ -599,6 +600,7 @@ static uint32_t s_rt_rollback_hours = 48u;
 static int64_t s_rt_maintenance_until_ms = 0;
 static char s_rt_trusted_publishers[1024] = "";
 static EdrLocalBaselineRuntimeStats s_rt_stats;
+static uint64_t s_rt_staging_full_count;
 static EdrLocalBaselineAnomaly s_rt_anomalies[EDR_BASELINE_TOP_ANOMALIES_CAP];
 static uint32_t s_rt_anomaly_used = 0u;
 static int s_rt_dirty = 0;
@@ -862,40 +864,28 @@ static void record_top_anomaly_locked(int64_t ev_ns,
                                       const EdrBaselineVerdict *out) {
   char pbuf[48];
   char cbuf[48];
-  char dbuf[128];
-  char sbuf[64];
   sanitize_process_basename(parent_proc, pbuf, sizeof(pbuf));
   sanitize_process_basename(child_proc, cbuf, sizeof(cbuf));
-  sanitize_json_detail_text(detail_text, dbuf, sizeof(dbuf));
-  sanitize_json_detail_text(actor_signer, sbuf, sizeof(sbuf));
   if (!pbuf[0]) snprintf(pbuf, sizeof(pbuf), "unknown");
   if (!cbuf[0]) snprintf(cbuf, sizeof(cbuf), "unknown");
 
-  /* Deduplicate by (parent_proc, child_proc, event_type) and retain peak score. */
+  /* Count every hit but keep all other fields from one peak observation. */
+  uint32_t target = s_rt_anomaly_used;
+  uint32_t hits = 1u;
   for (uint32_t i = 0u; i < s_rt_anomaly_used; ++i) {
     EdrLocalBaselineAnomaly *it = &s_rt_anomalies[i];
     if (it->event_type == event_type &&
         strcmp(it->parent_proc, pbuf) == 0 &&
         strcmp(it->child_proc, cbuf) == 0) {
       it->hit_count++;
-      it->event_ns = ev_ns;
-      if (out->total_score >= it->total_score) {
-        it->total_score = out->total_score;
-        it->hst_score = out->hst_score;
-        it->markov_score = out->markov_score;
-        it->cms_score = out->cms_score;
-        it->signer_trusted = obs->signer_trusted;
-        if (dbuf[0]) snprintf(it->detail, sizeof(it->detail), "%s", dbuf);
-        if (sbuf[0]) snprintf(it->actor_signer, sizeof(it->actor_signer), "%s", sbuf);
-      }
-      return;
+      if (out->total_score < it->total_score) return;
+      hits = it->hit_count;
+      target = i;
+      break;
     }
   }
 
-  uint32_t target = s_rt_anomaly_used;
-  if (s_rt_anomaly_used < EDR_BASELINE_TOP_ANOMALIES_CAP) {
-    s_rt_anomaly_used++;
-  } else {
+  if (target == EDR_BASELINE_TOP_ANOMALIES_CAP) {
     /* Evict lowest-scoring slot only if the new anomaly outranks it. */
     uint32_t min_idx = 0u;
     for (uint32_t i = 1u; i < EDR_BASELINE_TOP_ANOMALIES_CAP; ++i) {
@@ -907,17 +897,19 @@ static void record_top_anomaly_locked(int64_t ev_ns,
       return;
     }
     target = min_idx;
+  } else if (target == s_rt_anomaly_used) {
+    s_rt_anomaly_used++;
   }
 
   EdrLocalBaselineAnomaly *slot = &s_rt_anomalies[target];
   memset(slot, 0, sizeof(*slot));
   slot->event_ns = ev_ns;
   slot->event_type = event_type;
-  slot->hit_count = 1u;
+  slot->hit_count = hits;
   snprintf(slot->parent_proc, sizeof(slot->parent_proc), "%s", pbuf);
   snprintf(slot->child_proc, sizeof(slot->child_proc), "%s", cbuf);
-  if (dbuf[0]) snprintf(slot->detail, sizeof(slot->detail), "%s", dbuf);
-  if (sbuf[0]) snprintf(slot->actor_signer, sizeof(slot->actor_signer), "%s", sbuf);
+  sanitize_json_detail_text(detail_text, slot->detail, sizeof(slot->detail));
+  sanitize_json_detail_text(actor_signer, slot->actor_signer, sizeof(slot->actor_signer));
   slot->total_score = out->total_score;
   slot->hst_score = out->hst_score;
   slot->markov_score = out->markov_score;
@@ -956,6 +948,12 @@ int edr_local_baseline_runtime_evaluate_detail(const EdrBaselineObservation *obs
   }
   if (out->admitted_to_staging) {
     s_rt_stats.staging_admitted_count++;
+  } else if (out->staging_full) {
+    ++s_rt_staging_full_count;
+    if ((s_rt_staging_full_count & (s_rt_staging_full_count - 1u)) == 0u) {
+      fprintf(stderr, "[local_baseline] staging full capacity=%u refused=%llu\n",
+              EDR_BASELINE_STAGING_CAP, (unsigned long long)s_rt_staging_full_count);
+    }
   }
   uint32_t matured = edr_local_baseline_matured_samples(s_rt_eng);
   if ((uint64_t)matured > s_rt_stats.matured_count) {
@@ -1288,6 +1286,7 @@ void edr_local_baseline_runtime_shutdown(void) {
   s_rt_dirty = 0;
   s_rt_last_mature_ns = 0;
   s_rt_enabled = 1;
+  s_rt_staging_full_count = 0u;
   s_rt_staging_hours = 24u;
   s_rt_rollback_hours = 48u;
   s_rt_maintenance_until_ms = 0;
