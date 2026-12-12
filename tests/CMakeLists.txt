@@ -2259,6 +2259,8 @@ add_test(NAME net_fanout COMMAND test_net_fanout WORKING_DIRECTORY ${CMAKE_BINAR
 # §B1 子系统心跳逻辑
 add_executable(test_self_protect_heartbeat
   ${CMAKE_CURRENT_SOURCE_DIR}/test_self_protect_heartbeat.c
+  ${CMAKE_SOURCE_DIR}/src/self_protect/self_protect.c
+  ${CMAKE_SOURCE_DIR}/src/core/event_bus.c
   ${CMAKE_SOURCE_DIR}/src/self_protect/heartbeat.c
   ${CMAKE_SOURCE_DIR}/src/core/time_util.c)
 target_include_directories(test_self_protect_heartbeat PRIVATE ${CMAKE_SOURCE_DIR}/include)
