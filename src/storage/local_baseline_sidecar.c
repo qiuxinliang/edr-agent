@@ -29,6 +29,7 @@ struct EdrLocalBaselineSidecar {
   uint8_t enc_key[32];
   uint8_t enc_enabled;
   uint8_t alert_requires_crypto;
+  uint8_t alert_time_index_checked;
   sqlite3_stmt *alert_insert;
   uint64_t alert_write_errors;
 #else
@@ -224,7 +225,8 @@ static const char *kSidecarSchemaSQL =
     "  state TEXT NOT NULL,"
     "  engine_blob BLOB NOT NULL,"
     "  updated_ns INTEGER NOT NULL,"
-    "  anchor_hash TEXT NOT NULL"
+    "  anchor_hash TEXT NOT NULL,"
+    "  adwin_v3 BLOB"
     ");"
     "CREATE TABLE IF NOT EXISTS staging_maturity_queue ("
     "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -242,15 +244,14 @@ static const char *kSidecarSchemaSQL =
     "  loaded_ns INTEGER NOT NULL"
     ");";
 
-/* Keep this optional store independent of the existing checkpoint schema.
- * SQLite runs the trim in the same statement as a new insert. Old replays
- * cannot evict newer observations and an ignored duplicate never trims. */
+/* Lookups use the ref primary key. Only eviction needs time order. Keep
+ * existing indexes and defer building a new one until the first eviction.
+ * Trimming and deterministic tie breaking stay atomic with each insert. */
 static const char kAlertSchemaSQL[] =
     "BEGIN IMMEDIATE;"
     "CREATE TABLE IF NOT EXISTS baseline_alert_v1("
     "ref BLOB PRIMARY KEY CHECK(length(ref)=32),"
     "event_ns INTEGER NOT NULL, evaluation BLOB NOT NULL) WITHOUT ROWID;"
-    "CREATE INDEX IF NOT EXISTS baseline_alert_time ON baseline_alert_v1(event_ns);"
     "CREATE TRIGGER IF NOT EXISTS baseline_alert_trim AFTER INSERT ON baseline_alert_v1 "
     "WHEN (SELECT COUNT(*) FROM baseline_alert_v1) > " BASELINE_STRING(EDR_BASELINE_ALERT_EVALUATIONS_CAP)
     " BEGIN DELETE FROM baseline_alert_v1 WHERE ref=("
@@ -315,6 +316,7 @@ static int save_alert_evaluation(EdrLocalBaselineSidecar *sc, const uint8_t ref[
     }
   }
   sqlite3_stmt *stmt = sc->alert_insert;
+  unsigned before = (unsigned)sqlite3_total_changes(sc->db);
   int ok = sqlite3_bind_blob(stmt, 1, ref, 32, SQLITE_STATIC) == SQLITE_OK &&
            sqlite3_bind_int64(stmt, 2, ev.event_ns) == SQLITE_OK &&
            sqlite3_bind_blob(stmt, 3, sealed ? (const void *)sealed : (const void *)&ev,
@@ -323,6 +325,19 @@ static int save_alert_evaluation(EdrLocalBaselineSidecar *sc, const uint8_t ref[
   sqlite3_reset(stmt);
   sqlite3_clear_bindings(stmt);
   free(sealed);
+  /* This connection is serialized by the runtime lock. total_changes
+   * includes the trigger's DELETE, unlike changes(). A duplicate or a
+   * conflict tombstone alone cannot trigger index creation. */
+  if (ok && !sc->alert_time_index_checked &&
+      (unsigned)sqlite3_total_changes(sc->db) - before > 1u) {
+    sc->alert_time_index_checked = 1u;
+    if (sqlite3_exec(sc->db, "CREATE INDEX IF NOT EXISTS baseline_alert_time "
+                             "ON baseline_alert_v1(event_ns)", NULL, NULL, NULL) != SQLITE_OK) {
+      /* The score has committed. The trigger still works without the index.
+       * Retry on the next open rather than on every subsequent alert. */
+      fprintf(stderr, "[local_baseline] alert eviction index unavailable: %s\n", sqlite3_errmsg(sc->db));
+    }
+  }
   return ok ? 0 : -4;
 }
 
@@ -377,10 +392,28 @@ EdrLocalBaselineSidecar *edr_baseline_sidecar_open(const char *db_path) {
     return NULL;
   }
   char *errmsg = NULL;
+  /* Smaller WAL frames for sparse alert writes. Set this only on an empty
+   * store, before enabling WAL. Never repack an installed database. */
+  int pages = 0;
+  if (sidecar_pragma_int(sc->db, "PRAGMA page_count;", &pages) == 0 && pages == 0 &&
+      sqlite3_exec(sc->db, "PRAGMA page_size=2048;", NULL, NULL, NULL) != SQLITE_OK) {
+    fprintf(stderr, "[local_baseline] could not set initial page size: %s\n", sqlite3_errmsg(sc->db));
+  }
   if (sqlite3_exec(sc->db, kSidecarSchemaSQL, NULL, NULL, &errmsg) != SQLITE_OK) {
     if (errmsg) {
       sqlite3_free(errmsg);
     }
+    sqlite3_close(sc->db);
+    free(sc);
+    return NULL;
+  }
+  int has_adwin = 0;
+  if (sidecar_pragma_int(sc->db,
+          "SELECT count(*) FROM pragma_table_info('baseline_checkpoint') WHERE name='adwin_v3'",
+          &has_adwin) != 0 ||
+      (!has_adwin && sqlite3_exec(sc->db, "ALTER TABLE baseline_checkpoint ADD COLUMN adwin_v3 BLOB",
+                                  NULL, NULL, NULL) != SQLITE_OK)) {
+    fprintf(stderr, "[local_baseline] checkpoint schema unavailable: %s\n", sqlite3_errmsg(sc->db));
     sqlite3_close(sc->db);
     free(sc);
     return NULL;
@@ -411,6 +444,21 @@ void edr_baseline_sidecar_close(EdrLocalBaselineSidecar *sc) {
   free(sc);
 }
 
+/* Plaintext readers through 3.2.795 require the exact v2 size and checksum.
+ * Store only the v3 suffix separately in that same row. A legacy UPSERT
+ * leaves unknown columns untouched, so bind the suffix to both the prefix
+ * and save time. A timestamp alone cannot distinguish same-second saves. */
+typedef struct {
+  uint64_t checksum;
+  uint64_t prefix_hash;
+  int64_t updated_ns;
+} AdwinHeader;
+
+static uint64_t adwin_checksum(const void *data, size_t len) {
+  size_t start = offsetof(AdwinHeader, prefix_hash);
+  return sidecar_fnv1a_64((const uint8_t *)data + start, len - start);
+}
+
 int edr_baseline_sidecar_save_checkpoint(EdrLocalBaselineSidecar *sc,
                                          const char *cohort_tag,
                                          const EdrLocalBaselineEngine *eng,
@@ -418,41 +466,58 @@ int edr_baseline_sidecar_save_checkpoint(EdrLocalBaselineSidecar *sc,
   if (!sc || !sc->db || !eng || !cohort_tag) {
     return -1;
   }
-  size_t sz = edr_local_baseline_memory_bytes();
+  if (sc->alert_requires_crypto && !sc->enc_enabled) return -2;
+  /* Encrypted checkpoints must remain one authenticated v3 payload. */
+  size_t full = edr_local_baseline_memory_bytes();
+  size_t sz = sc->enc_enabled ? full : edr_local_baseline_v2_memory_bytes();
+  uint64_t prefix_hash = sidecar_fnv1a_64(eng, sz);
   char anchor[32];
-  snprintf(anchor, sizeof(anchor), "%016llx",
-           (unsigned long long)sidecar_fnv1a_64(eng, sz));
+  snprintf(anchor, sizeof(anchor), "%016llx", (unsigned long long)prefix_hash);
 
   uint8_t *sealed = NULL;
   size_t sealed_len = 0u;
   int seal_rc = sidecar_seal_blob(sc, eng, sz, &sealed, &sealed_len);
-  if (seal_rc < 0) {
+  if (seal_rc < 0 || (sc->enc_enabled && !sealed)) {
     return -2;
   }
 
   const char *sql =
-      "INSERT INTO baseline_checkpoint(id, cohort_tag, state, engine_blob, updated_ns, anchor_hash) "
-      "VALUES(1, ?, ?, ?, ?, ?) "
+      "INSERT INTO baseline_checkpoint(id, cohort_tag, state, engine_blob, updated_ns, anchor_hash, adwin_v3) "
+      "VALUES(1, ?, ?, ?, ?, ?, ?) "
       "ON CONFLICT(id) DO UPDATE SET "
       "  cohort_tag=excluded.cohort_tag, state=excluded.state, "
       "  engine_blob=excluded.engine_blob, updated_ns=excluded.updated_ns, "
-      "  anchor_hash=excluded.anchor_hash;";
+      "  anchor_hash=excluded.anchor_hash, adwin_v3=excluded.adwin_v3;";
   sqlite3_stmt *stmt = NULL;
   if (sqlite3_prepare_v2(sc->db, sql, -1, &stmt, NULL) != SQLITE_OK) {
     free(sealed);
     return -2;
   }
-  sqlite3_bind_text(stmt, 1, cohort_tag, -1, SQLITE_TRANSIENT);
-  sqlite3_bind_text(stmt, 2, state_to_str(edr_local_baseline_get_state(eng)), -1, SQLITE_STATIC);
-  sqlite3_bind_blob(stmt, 3, sealed ? (const void *)sealed : (const void *)eng,
-                    sealed ? (int)sealed_len : (int)sz, SQLITE_TRANSIENT);
-  sqlite3_bind_int64(stmt, 4, now_ns);
-  sqlite3_bind_text(stmt, 5, anchor, -1, SQLITE_TRANSIENT);
-
-  int rc = sqlite3_step(stmt);
+  AdwinHeader *ext = NULL;
+  size_t ext_size = sizeof(*ext) + full - sz;
+  if (sz < full) {
+    ext = (AdwinHeader *)malloc(ext_size);
+    if (!ext) {
+      sqlite3_finalize(stmt);
+      return -2;
+    }
+    ext->prefix_hash = prefix_hash;
+    ext->updated_ns = now_ns;
+    memcpy(ext + 1, (const uint8_t *)eng + sz, full - sz);
+    ext->checksum = adwin_checksum(ext, ext_size);
+  }
+  int ok = sqlite3_bind_text(stmt, 1, cohort_tag, -1, SQLITE_STATIC) == SQLITE_OK &&
+           sqlite3_bind_text(stmt, 2, state_to_str(edr_local_baseline_get_state(eng)), -1, SQLITE_STATIC) == SQLITE_OK &&
+           sqlite3_bind_blob(stmt, 3, sealed ? (const void *)sealed : (const void *)eng,
+                             sealed ? (int)sealed_len : (int)sz, SQLITE_STATIC) == SQLITE_OK &&
+           sqlite3_bind_int64(stmt, 4, now_ns) == SQLITE_OK &&
+           sqlite3_bind_text(stmt, 5, anchor, -1, SQLITE_STATIC) == SQLITE_OK &&
+           sqlite3_bind_blob(stmt, 6, ext, (int)ext_size, SQLITE_STATIC) == SQLITE_OK &&
+           sqlite3_step(stmt) == SQLITE_DONE;
   sqlite3_finalize(stmt);
+  free(ext);
   free(sealed);
-  if (rc != SQLITE_DONE) {
+  if (!ok) {
     return -3;
   }
   char *vac_err = NULL;
@@ -474,8 +539,10 @@ int edr_baseline_sidecar_load_checkpoint(EdrLocalBaselineSidecar *sc,
   if (!sc || !sc->db || !eng) {
     return -1;
   }
+  if (sc->alert_requires_crypto && !sc->enc_enabled) return -5;
   const char *sql =
-      "SELECT cohort_tag, engine_blob, anchor_hash FROM baseline_checkpoint WHERE id = 1;";
+      "SELECT cohort_tag, engine_blob, anchor_hash, updated_ns, adwin_v3 "
+      "FROM baseline_checkpoint WHERE id = 1;";
   sqlite3_stmt *stmt = NULL;
   if (sqlite3_prepare_v2(sc->db, sql, -1, &stmt, NULL) != SQLITE_OK) {
     return -2;
@@ -483,7 +550,7 @@ int edr_baseline_sidecar_load_checkpoint(EdrLocalBaselineSidecar *sc,
   int step_rc = sqlite3_step(stmt);
   if (step_rc != SQLITE_ROW) {
     sqlite3_finalize(stmt);
-    return -3;
+    return step_rc == SQLITE_DONE ? -3 : -2;
   }
   const unsigned char *cohort = sqlite3_column_text(stmt, 0);
   const void *blob = sqlite3_column_blob(stmt, 1);
@@ -511,16 +578,35 @@ int edr_baseline_sidecar_load_checkpoint(EdrLocalBaselineSidecar *sc,
     sqlite3_finalize(stmt);
     return -4;
   }
+  uint64_t prefix_hash = sidecar_fnv1a_64(plain_ptr, load_sz);
   char actual_anchor[32];
-  snprintf(actual_anchor, sizeof(actual_anchor), "%016llx",
-           (unsigned long long)sidecar_fnv1a_64(plain_ptr, load_sz));
-  if (strcmp(actual_anchor, (const char *)anchor) != 0) {
+  snprintf(actual_anchor, sizeof(actual_anchor), "%016llx", (unsigned long long)prefix_hash);
+  if (sqlite3_column_bytes(stmt, 2) != 16 || memcmp(actual_anchor, anchor, 16) != 0) {
     free(opened);
     sqlite3_finalize(stmt);
     return -5; /* tampered checkpoint */
   }
+  const uint8_t *suffix = NULL;
+  if (!opened && load_sz == v2_sz && sqlite3_column_type(stmt, 4) != SQLITE_NULL) {
+    const void *ext = sqlite3_column_blob(stmt, 4);
+    size_t ext_size = sizeof(AdwinHeader) + expected_sz - v2_sz;
+    if (!ext || sqlite3_column_bytes(stmt, 4) != (int)ext_size) {
+      sqlite3_finalize(stmt);
+      return -4;
+    }
+    AdwinHeader header;
+    memcpy(&header, ext, sizeof(header));
+    if (header.checksum != adwin_checksum(ext, ext_size)) {
+      sqlite3_finalize(stmt);
+      return -5;
+    }
+    if (header.prefix_hash == prefix_hash && header.updated_ns == sqlite3_column_int64(stmt, 3)) {
+      suffix = (const uint8_t *)ext + sizeof(header);
+    }
+  }
   memset(eng, 0, expected_sz);
   memcpy(eng, plain_ptr, load_sz);
+  if (suffix) memcpy((uint8_t *)eng + v2_sz, suffix, expected_sz - v2_sz);
   edr_local_baseline_recount_staging(eng);
   free(opened);
   if (out_cohort_tag && out_cohort_cap > 0u) {
@@ -865,13 +951,28 @@ int edr_local_baseline_runtime_init(const char *evidence_cache_path,
   if (s_rt_sc) {
     s_rt_stats.sidecar_open = 1u;
     char loaded_cohort[64] = {0};
-    if (edr_baseline_sidecar_load_checkpoint(s_rt_sc, s_rt_eng, loaded_cohort, sizeof(loaded_cohort)) != 0) {
-      /* Materialize initial checkpoint so local_baseline.db WAL tables exist on disk. */
+    int rc = edr_baseline_sidecar_load_checkpoint(s_rt_sc, s_rt_eng, loaded_cohort, sizeof(loaded_cohort));
+    const char *operation = "load";
+    if (rc == -3) { /* Only SQLITE_DONE establishes that no checkpoint exists. */
+      operation = "initialize";
       int64_t now_ns = baseline_now_ns();
-      if (edr_baseline_sidecar_save_checkpoint(s_rt_sc, s_rt_cohort, s_rt_eng, now_ns) == 0) {
+      rc = edr_baseline_sidecar_save_checkpoint(s_rt_sc, s_rt_cohort, s_rt_eng, now_ns);
+      if (rc == 0) {
         s_rt_stats.checkpoint_saves++;
         s_rt_stats.last_checkpoint_ns = now_ns;
       }
+    }
+    if (rc != 0) {
+      fprintf(stderr, "[local_baseline] checkpoint %s failed (rc=%d), learning stopped. "
+                      "Check database access, checkpoint format, integrity and encryption key.\n",
+              operation, rc);
+      edr_baseline_sidecar_close(s_rt_sc);
+      s_rt_sc = NULL;
+      edr_local_baseline_destroy(s_rt_eng);
+      s_rt_eng = NULL;
+      s_rt_stats.sidecar_open = 0u;
+      RT_UNLOCK();
+      return rc;
     }
     fprintf(stderr, "[local_baseline] independent sidecar ready (path=%s, engine_bytes=%zu)\n",
             db_path, edr_local_baseline_memory_bytes());

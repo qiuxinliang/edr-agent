@@ -190,12 +190,13 @@ typedef struct {
 } ContextWindowSlot;
 
 #if defined(EDR_HAVE_SQLITE)
-/* The owner mutex protects this two-slot activation plan. Victim interruption
+/* The owner mutex protects this two-slot activation plan. Victim termination
  * and the new obligation commit together; RAM is published only after commit. */
 typedef struct {
   ContextWindowSlot slots[2];
   size_t indexes[2];
   char victims[2][160];
+  uint8_t victim_expired[2];
   char promote_high_signal_id[160];
   uint8_t promote_alert_owner;
   unsigned count, victim_count;
@@ -10446,14 +10447,17 @@ query_failed:
 
 #undef WINDOW_METADATA_GAP_SQL
 
-static int window_plan_has_victim(const ContextWindowPlan *plan, const char *id) {
+static unsigned window_plan_victim(const ContextWindowPlan *plan, const char *id) {
   for (unsigned i = 0; i < plan->victim_count; ++i)
-    if (!strcmp(plan->victims[i], id)) return 1;
-  return 0;
+    if (!strcmp(plan->victims[i], id)) return i;
+  return plan->victim_count;
 }
 
 static int plan_context_window_slots(ContextWindowPlan *plan) {
-  int64_t now_ns = 0;
+  /* A future source time cannot prove that the inclusive observation interval
+   * has ended locally. A delayed source cannot advance the interval either. */
+  int64_t now_ns = now_unix_ns();
+  if (plan->slots[0].from_ns < now_ns) now_ns = plan->slots[0].from_ns;
   uint64_t mono_now = edr_monotonic_ns();
   size_t start = s_context_window_next % EDR_EVIDENCE_CONTEXT_WINDOWS;
   for (unsigned n = 0; n < plan->count; ++n) {
@@ -10461,11 +10465,11 @@ static int plan_context_window_slots(ContextWindowPlan *plan) {
     size_t ended = EDR_EVIDENCE_CONTEXT_WINDOWS;
     size_t non_alert = EDR_EVIDENCE_CONTEXT_WINDOWS;
     size_t alert = EDR_EVIDENCE_CONTEXT_WINDOWS;
-    now_ns = plan->slots[n].from_ns;
     for (size_t i = 0; i < EDR_EVIDENCE_CONTEXT_WINDOWS; ++i) {
       if (n && i == plan->indexes[0]) continue;
       const ContextWindowSlot *w = &s_context_windows[i];
-      if ((!w->pid || window_plan_has_victim(plan, w->candidate_id)) && empty == EDR_EVIDENCE_CONTEXT_WINDOWS) empty = i;
+      if ((!w->pid || window_plan_victim(plan, w->candidate_id) < plan->victim_count) &&
+          empty == EDR_EVIDENCE_CONTEXT_WINDOWS) empty = i;
       if (w->pid && context_window_nominally_ended(w, now_ns, mono_now) &&
           (ended == EDR_EVIDENCE_CONTEXT_WINDOWS || w->until_ns < s_context_windows[ended].until_ns)) ended = i;
     }
@@ -10485,9 +10489,14 @@ static int plan_context_window_slots(ContextWindowPlan *plan) {
         ended != EDR_EVIDENCE_CONTEXT_WINDOWS ? ended :
         non_alert != EDR_EVIDENCE_CONTEXT_WINDOWS ? non_alert : alert;
     const ContextWindowSlot *victim = &s_context_windows[index];
-    if (victim->pid && !window_plan_has_victim(plan, victim->candidate_id)) {
+    if (victim->pid && window_plan_victim(plan, victim->candidate_id) == plan->victim_count) {
+      /* Both roles share the durable bounds and activation clock. On expiry
+       * preserve previous gaps and never claim absence of late events. */
+      int expired = index == ended;
+      plan->victim_expired[plan->victim_count] = (uint8_t)expired;
       copy_s(plan->victims[plan->victim_count++], sizeof(plan->victims[0]), victim->candidate_id);
-      if (window_metadata_set(victim->candidate_id, "interrupted", NULL, "window_capacity_replaced") != 0) return -1;
+      if (window_metadata_set(victim->candidate_id, expired ? "expired" : "interrupted",
+              NULL, expired ? "" : "window_capacity_replaced") != 0) return -1;
     }
     plan->indexes[n] = index;
   }
@@ -10507,9 +10516,11 @@ static void publish_context_window_plan(const ContextWindowPlan *plan) {
   }
   for (unsigned i = 0; i < EDR_EVIDENCE_CONTEXT_WINDOWS; ++i) {
     ContextWindowSlot *w = &s_context_windows[i];
-    if (!w->pid || !window_plan_has_victim(plan, w->candidate_id)) continue;
+    if (!w->pid) continue;
+    unsigned victim = window_plan_victim(plan, w->candidate_id);
+    if (victim == plan->victim_count) continue;
     ++s_status.context_window_evictions;
-    if (context_window_nominally_ended(w, plan->slots[0].from_ns, edr_monotonic_ns()))
+    if (plan->victim_expired[victim])
       ++s_status.context_window_nominal_ended_replacements;
     else ++s_status.context_window_protected_replacements;
     memset(w, 0, sizeof(*w));
@@ -10613,9 +10624,10 @@ static int sqlite_prepare_context_window(const EdrBehaviorRecord *r, const char 
     }
   }
   cJSON *root = cJSON_CreateObject(), *roles = root ? cJSON_AddArrayToObject(root, "roles") : NULL;
+  uint64_t created_mono_ns = edr_monotonic_ns();
   int ok = roles && manifest_add_u64_text(root, "from_ns", (uint64_t)from) &&
       manifest_add_u64_text(root, "until_ns", (uint64_t)until) &&
-      manifest_add_u64_text(root, "created_mono_ns", edr_monotonic_ns());
+      manifest_add_u64_text(root, "created_mono_ns", created_mono_ns);
   const char *identity_gap = "";
   for (unsigned role = 0; ok && role < 2u; ++role) {
     EvidenceProcessGeneration gen; uint32_t pid = role ? r->ppid : r->pid;
@@ -10631,7 +10643,7 @@ static int sqlite_prepare_context_window(const EdrBehaviorRecord *r, const char 
         manifest_add_u64_text(entry, "creation", gen.creation_filetime_100ns) && cJSON_AddItemToArray(roles, entry);
     if (!ok) { cJSON_Delete(entry); break; }
     ContextWindowSlot *w = &plan->slots[plan->count++]; memset(w, 0, sizeof(*w));
-    w->pid = pid; w->generation = gen; w->from_ns = from; w->until_ns = until; w->created_mono_ns = edr_monotonic_ns();
+    w->pid = pid; w->generation = gen; w->from_ns = from; w->until_ns = until; w->created_mono_ns = created_mono_ns;
     w->is_routine = routine ? 1u : 0u;
     w->is_high_signal = high_signal ? 1u : 0u;
     w->is_alert_owner = is_alert_context ? 1u : 0u;

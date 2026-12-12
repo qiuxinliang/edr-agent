@@ -122,21 +122,29 @@ static int ordinary_history_pragma_int_locked(const char *sql, int *out) {
   return rc;
 }
 
-static void ordinary_history_reclaim_freelist_locked(void) {
+static void ordinary_history_reclaim_locked(int trim_wal) {
   if (!s_ordinary_history.db || s_ordinary_history.in_tx) return;
   int free_pages = 0;
-  if (ordinary_history_pragma_int_locked("PRAGMA freelist_count;", &free_pages) != 0 ||
-      free_pages <= 256) {
-    return;
+  if (ordinary_history_pragma_int_locked("PRAGMA freelist_count;", &free_pages) != 0) {
+    set_error("ordinary history freelist unavailable");
+  } else if (free_pages > 256) {
+    int n = free_pages > 1024 ? 1024 : free_pages;
+    char sql[64];
+    snprintf(sql, sizeof(sql), "PRAGMA incremental_vacuum(%d);", n);
+    if (sqlite3_exec(s_ordinary_history.db, sql, NULL, NULL, NULL) != SQLITE_OK)
+      set_error("ordinary history incremental vacuum failed");
+    trim_wal = 1;
   }
-  int n = free_pages > 1024 ? 1024 : free_pages;
-  char sql[64];
-  snprintf(sql, sizeof(sql), "PRAGMA incremental_vacuum(%d);", n);
-  char *err = NULL;
-  (void)sqlite3_exec(s_ordinary_history.db, sql, NULL, NULL, &err);
-  if (err) sqlite3_free(err);
-  (void)sqlite3_wal_checkpoint_v2(
-      s_ordinary_history.db, NULL, SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL);
+  if (trim_wal) {
+    /* This private connection has no busy handler. Never wait for readers. */
+    int rc = sqlite3_wal_checkpoint_v2(
+        s_ordinary_history.db, "main", SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL);
+    if (rc != SQLITE_OK) {
+      char error[96];
+      snprintf(error, sizeof(error), "ordinary history WAL reset blocked or failed (rc=%d)", rc);
+      set_error(error);
+    }
+  }
 }
 
 static int ordinary_history_ensure_open_locked(void) {
@@ -427,19 +435,22 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r,
       }
       if (ttl_cnt > 0u) {
         sqlite3_stmt *ttl_del = NULL;
+        int deleted = 0;
         if (sqlite3_prepare_v2(s_ordinary_history.db,
                                "DELETE FROM ordinary_events WHERE last_ns<?1;",
                                -1, &ttl_del, NULL) == SQLITE_OK) {
           sqlite3_bind_int64(ttl_del, 1, cutoff_ns);
-          (void)sqlite3_step(ttl_del);
+          if (sqlite3_step(ttl_del) == SQLITE_DONE)
+            deleted = sqlite3_changes(s_ordinary_history.db);
           sqlite3_finalize(ttl_del);
         }
-        if (ttl_first > 0 && ttl_last >= ttl_first) {
+        if ((uint64_t)deleted != ttl_cnt) set_error("ordinary history TTL delete incomplete");
+        if (deleted > 0 && ttl_first > 0 && ttl_last >= ttl_first) {
           (void)coverage_gaps_record_locked(
               "cache_capacity", "retention_evicted", r->tenant_id, r->endpoint_id,
-              0u, 0u, 0u, ttl_first, ttl_last, ttl_cnt, 1, "");
+              0u, 0u, 0u, ttl_first, ttl_last, (uint64_t)deleted, 1, "");
         }
-        ordinary_history_reclaim_freelist_locked();
+        ordinary_history_reclaim_locked(0);
       }
     }
     char wal_path[sizeof(s_ordinary_history.path) + 8];
@@ -449,7 +460,10 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r,
     uint64_t total_sz = (db_sz == UINT64_MAX ? 0u : db_sz) +
                         (wal_sz == UINT64_MAX ? 0u : wal_sz);
     if (total_sz > s_ordinary_history.quota_bytes) {
-      ordinary_history_reclaim_freelist_locked();
+      /* The WAL may hold already checkpointed frames. Try one reset before
+       * evicting live rows. Limit the extra hot-path work to an 8 MiB WAL. */
+      ordinary_history_reclaim_locked(db_sz < s_ordinary_history.quota_bytes &&
+                                      wal_sz <= 8u * 1024u * 1024u);
       db_sz = path_size_bytes(s_ordinary_history.path);
       wal_sz = path_size_bytes(wal_path);
       total_sz = (db_sz == UINT64_MAX ? 0u : db_sz) +
@@ -471,20 +485,27 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r,
         }
         sqlite3_finalize(ev);
       }
-      char *err = NULL;
-      (void)sqlite3_exec(
-          s_ordinary_history.db,
-          "DELETE FROM ordinary_events WHERE id IN "
-          "(SELECT id FROM ordinary_events ORDER BY id ASC LIMIT 256);"
-          "PRAGMA wal_checkpoint(PASSIVE);",
-          NULL, NULL, &err);
-      sqlite3_free(err);
       if (ev_cnt > 0u && ev_first > 0 && ev_last >= ev_first) {
-        (void)coverage_gaps_record_locked(
-            "cache_capacity", "retention_evicted", r->tenant_id, r->endpoint_id,
-            0u, 0u, 0u, ev_first, ev_last, ev_cnt, 1, "");
+        int rc = sqlite3_exec(
+            s_ordinary_history.db,
+            "DELETE FROM ordinary_events WHERE id IN "
+            "(SELECT id FROM ordinary_events ORDER BY id ASC LIMIT 256);",
+            NULL, NULL, NULL);
+        int deleted = rc == SQLITE_OK ? sqlite3_changes(s_ordinary_history.db) : 0;
+        if (rc != SQLITE_OK || (uint64_t)deleted != ev_cnt)
+          set_error("ordinary history capacity delete incomplete");
+        if (deleted > 0) {
+          (void)coverage_gaps_record_locked(
+              "cache_capacity", "retention_evicted", r->tenant_id, r->endpoint_id,
+              0u, 0u, 0u, ev_first, ev_last, (uint64_t)deleted, 1, "");
+          if (sqlite3_wal_checkpoint_v2(s_ordinary_history.db, "main",
+                                        SQLITE_CHECKPOINT_PASSIVE, NULL, NULL) != SQLITE_OK)
+            set_error("ordinary history checkpoint after eviction failed");
+          ordinary_history_reclaim_locked(0);
+        }
+      } else {
+        set_error("ordinary history capacity range unavailable");
       }
-      ordinary_history_reclaim_freelist_locked();
     }
   }
   /* Leave the last row of the batch for non-mergeable events. Beginning

@@ -4861,6 +4861,23 @@ static void assert_window_replacement_status(uint64_t ended, uint64_t protected)
   cJSON_Delete(root);
 }
 
+static void assert_replaced_window_query(unsigned index, int64_t base, int interrupted) {
+  EdrBehaviorRecord r;
+  init_window_replacement_candidate(&r, index, base);
+  EdrAlertWindowQuery q = {
+      .tenant_id = r.tenant_id, .endpoint_id = r.endpoint_id, .alert_id = "replacement-alert",
+      .source_event_id = r.event_id, .pid = r.pid, .process_start_key = r.process_start_key,
+      .process_creation_filetime_100ns = r.process_creation_filetime_100ns,
+      .source_time_ns = base, .from_ns = base, .until_ns = base + 60000000000LL,
+      .expires_unix_ms = (int64_t)time(NULL) * 1000 + 30000, .kind = "file_write",
+      .include_gap_detail = 1, .limit = 50, .max_bytes = 8192};
+  char result[8193];
+  assert(edr_local_evidence_cache_query_alert_window_json(&q, result, sizeof(result)) == 0);
+  assert(strstr(result, "retained_window") && strstr(result, "unknown"));
+  assert(!!strstr(result, "window_interrupted") == interrupted);
+  assert(!!strstr(result, "window_capacity_replaced") == interrupted);
+}
+
 static void test_context_window_prefers_nominal_end_and_retains_late_events(void) {
   char db[640];
   EdrBehaviorRecord r;
@@ -4884,6 +4901,9 @@ static void test_context_window_prefers_nominal_end_and_retains_late_events(void
   init_window_replacement_candidate(&r, 256u, base + 61000000000LL);
   edr_local_evidence_cache_record_behavior(&r);
   assert_window_replacement_status(1u, 0u);
+  assert_replaced_window_query(1u, base, 0);
+  assert(sqlite_scalar_integer(db, "SELECT count(*) FROM p0_candidates WHERE pid=97001 "
+      "AND context_window_state='expired' AND context_window_gap_reason=''") == 1);
   probe_window_replacement(db, 0u, base + 62000000000LL, "active-slot-zero", 1u);
   probe_window_replacement(db, 1u, base + 30000000000LL, "replaced-ended-slot", 0u);
   /* No proactive expiry sweep: far-later arrival can still use a retained
@@ -4894,6 +4914,20 @@ static void test_context_window_prefers_nominal_end_and_retains_late_events(void
   edr_local_evidence_cache_record_behavior(&r);
   assert_window_replacement_status(1u, 0u);
   probe_window_replacement(db, 1u, base + 30000000001LL, "replay-must-not-rearm", 0u);
+  edr_local_evidence_cache_close();
+  /* Reopen while the other owners can still be restored. Normal expiry
+   * must neither rearm the first victim nor erase an actual restart gap. */
+  edr_local_evidence_cache_test_set_window_recovery_identity(1);
+  edr_local_evidence_cache_test_set_now_unix_ns(base + 61000000000LL);
+  assert(edr_local_evidence_cache_open(db, 8u, 24u) == 0);
+  assert_replaced_window_query(1u, base, 0);
+  edr_local_evidence_cache_test_set_now_unix_ns(base + 125000000000LL);
+  init_window_replacement_candidate(&r, 257u, base + 125000000000LL);
+  edr_local_evidence_cache_record_behavior(&r);
+  assert(sqlite_scalar_integer(db, "SELECT count(*) FROM p0_candidates WHERE "
+      "context_window_state='expired' AND context_window_gap_reason='service_restart_gap'") == 1);
+  edr_local_evidence_cache_test_set_window_recovery_identity(-1);
+  edr_local_evidence_cache_test_set_now_unix_ns(0);
   edr_local_evidence_cache_close(); edr_pt_cache_shutdown();
   cleanup_test_sqlite_path(db);
   s_test_monotonic_ns = 1000000000ULL;
@@ -4904,9 +4938,10 @@ static void test_context_window_protection_requires_both_clocks(void) {
   /* This fixture corrupts only the window clock. Keep the independently
    * tested durable-retention clock valid so admission reaches replacement. */
   edr_local_evidence_cache_test_set_retention_monotonic_ms(1000);
-  for (unsigned scenario = 0u; scenario < 3u; ++scenario) {
+  for (unsigned scenario = 0u; scenario < 4u; ++scenario) {
     char db[640];
     EdrBehaviorRecord r;
+    if (scenario == 3u) edr_local_evidence_cache_test_set_now_unix_ns(base + 60000000000LL);
     assert(make_test_sqlite_path(db, sizeof(db)) == 0);
     assert(edr_local_evidence_cache_open(db, 8u, 24u) == 0);
     edr_pt_cache_init();
@@ -4915,19 +4950,22 @@ static void test_context_window_protection_requires_both_clocks(void) {
       init_window_replacement_candidate(&r, i, base);
       edr_local_evidence_cache_record_behavior(&r);
     }
-    /* Event-time jump alone, monotonic age alone, and a non-advancing clock
-     * must all remain classified as protected capacity replacements. */
-    s_test_monotonic_ns = scenario == 1u ? 62000000000ULL : scenario == 2u ? 0u : 1000000001ULL;
+    /* Event-time jump alone, monotonic age alone, a non-advancing clock and
+     * a future source event at the inclusive wall-clock end all leave gaps. */
+    s_test_monotonic_ns = scenario == 1u || scenario == 3u ? 62000000000ULL :
+        scenario == 2u ? 0u : 1000000001ULL;
     init_window_replacement_candidate(&r, 256u,
                                       base + (scenario == 1u ? 30000000000LL : 120000000000LL));
     edr_local_evidence_cache_record_behavior(&r);
     assert_window_replacement_status(0u, 1u);
+    assert_replaced_window_query(0u, base, 1);
     probe_window_replacement(db, 0u, base + 1000000000LL, "protected-victim", 0u);
     probe_window_replacement(db, 1u, base + 1000000000LL, "protected-survivor", 1u);
     edr_local_evidence_cache_close(); edr_pt_cache_shutdown();
     cleanup_test_sqlite_path(db);
   }
   s_test_monotonic_ns = 1000000000ULL;
+  edr_local_evidence_cache_test_set_now_unix_ns(0);
   edr_local_evidence_cache_test_set_retention_monotonic_ms(-1);
 }
 
@@ -15015,6 +15053,7 @@ static void test_p1_ordinary_history_auto_vacuum_and_reclaim(void) {
   sqlite3 *raw = NULL;
   assert(sqlite3_open(oh_db, &raw) == SQLITE_OK && raw != NULL);
   assert(sqlite3_exec(raw,
+      "PRAGMA page_size=4096;"
       "PRAGMA auto_vacuum=NONE;"
       "PRAGMA journal_mode=WAL;"
       "CREATE TABLE ordinary_events ("
@@ -15096,6 +15135,78 @@ static void test_p1_ordinary_history_auto_vacuum_and_reclaim(void) {
   sqlite3_close(raw);
   uint64_t bytes_after = p1_file_size(oh_db) + p1_file_size(oh_wal);
   assert(bytes_after < bytes_before);
+
+  /* A checkpointable WAL can put a live history over its quota even when
+   * the database pages alone fit. Keep the connection open to retain WAL. */
+  assert(sqlite3_open(oh_db, &raw) == SQLITE_OK);
+  assert(sqlite3_exec(raw,
+      "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<15700) "
+      "INSERT INTO ordinary_events(boot_id,agent_epoch,host_seq,tenant_id,endpoint_id,pid,"
+      "process_start_key,process_creation_filetime_100ns,event_type,source_event_id,first_ns,last_ns,cmdline) "
+      "SELECT 'b',1,10000+i,'t-p1','ep-p1',0,'0','0',50,'wide-'||i,first_ns,last_ns,printf('%03400d',i) "
+      "FROM n, (SELECT first_ns,last_ns FROM ordinary_events ORDER BY id DESC LIMIT 1);"
+      "PRAGMA wal_checkpoint(TRUNCATE);"
+      "UPDATE ordinary_events SET cmdline=printf('%03400d',id) WHERE host_seq BETWEEN 10001 AND 10800;",
+      NULL, NULL, NULL) == SQLITE_OK);
+  uint64_t quota = 64ULL * 1024 * 1024;
+  uint64_t blocked = p1_file_size(oh_db) + p1_file_size(oh_wal);
+  assert(p1_file_size(oh_db) < quota && blocked > quota);
+  assert(compact_scalar(raw, "PRAGMA freelist_count") == 0);
+  assert(edr_local_evidence_cache_open(db, 64u, 24u) == 0);
+  for (int i = 0; i < 64; i++) {
+    r.event_time_ns = now_ns + 1000000000LL + i;
+    snprintf(r.event_id, sizeof(r.event_id), "p1-quota-%d", i);
+    edr_local_evidence_cache_record_behavior(&r);
+  }
+  char answer[4096];
+  assert(edr_local_evidence_cache_query_ordinary_history_json(
+      "t-p1", "ep-p1", 0u, 0u, 0u, now_ns, now_ns + 1, 4u, answer, sizeof(answer)) == 0);
+  uint64_t retained = p1_file_size(oh_db) + p1_file_size(oh_wal);
+  assert(strstr(answer, "p1-cur-0") != NULL);
+  assert(compact_scalar(raw, "SELECT count(*) FROM ordinary_events") == 15700 + 128);
+  assert(retained < quota);
+
+  /* Pin the old view and refuse the fallback DELETE. Neither operation
+   * can free space, but a failed DELETE must not claim an eviction. */
+  sqlite3 *reader = NULL, *main_db = NULL;
+  assert(sqlite3_open(oh_db, &reader) == SQLITE_OK);
+  assert(sqlite3_open(db, &main_db) == SQLITE_OK);
+  const char *gaps = "SELECT coalesce(sum(count),0) FROM coverage_gaps "
+                     "WHERE source='cache_capacity' AND reason='retention_evicted'";
+  int before_gaps = compact_scalar(main_db, gaps);
+  assert(sqlite3_exec(reader, "BEGIN; SELECT id FROM ordinary_events LIMIT 1;", NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_exec(raw,
+      "CREATE TRIGGER refuse_evict BEFORE DELETE ON ordinary_events "
+      "BEGIN SELECT RAISE(ABORT,'test eviction failure'); END;"
+      "UPDATE ordinary_events SET cmdline=printf('%03400d',host_seq) WHERE host_seq BETWEEN 10001 AND 10800;",
+      NULL, NULL, NULL) == SQLITE_OK);
+  assert(p1_file_size(oh_db) + p1_file_size(oh_wal) > quota);
+  for (int i = 0; i < 64; i++) {
+    r.event_time_ns++;
+    snprintf(r.event_id, sizeof(r.event_id), "p1-busy-%d", i);
+    edr_local_evidence_cache_record_behavior(&r);
+  }
+  assert(edr_local_evidence_cache_query_ordinary_history_json(
+      "t-p1", "ep-p1", 0u, 0u, 0u, now_ns, now_ns + 1, 4u, answer, sizeof(answer)) == 0);
+  assert(strstr(answer, "p1-cur-0") != NULL);
+  assert(compact_scalar(raw, "SELECT count(*) FROM ordinary_events") == 15700 + 192);
+  assert(compact_scalar(main_db, gaps) == before_gaps);
+  /* Keep the reader pinned, but allow the bounded fallback this time. */
+  assert(sqlite3_exec(raw, "DROP TRIGGER refuse_evict", NULL, NULL, NULL) == SQLITE_OK);
+  for (int i = 0; i < 64; i++) {
+    r.event_time_ns++;
+    snprintf(r.event_id, sizeof(r.event_id), "p1-fallback-%d", i);
+    edr_local_evidence_cache_record_behavior(&r);
+  }
+  assert(edr_local_evidence_cache_query_ordinary_history_json(
+      "t-p1", "ep-p1", 0u, 0u, 0u, now_ns, now_ns + 1, 4u, answer, sizeof(answer)) == 0);
+  assert(strstr(answer, "p1-cur-0") == NULL);
+  assert(compact_scalar(raw, "SELECT count(*) FROM ordinary_events") == 15700);
+  assert(compact_scalar(main_db, gaps) == before_gaps + 256);
+  sqlite3_close(main_db);
+  sqlite3_close(reader);
+  sqlite3_close(raw);
+  edr_local_evidence_cache_close();
 
   edr_pt_cache_shutdown();
   test_unsetenv("EDR_ORDINARY_HISTORY");

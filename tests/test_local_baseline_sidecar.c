@@ -22,6 +22,80 @@ static uint64_t test_sidecar_fnv1a_64(const void *data, size_t len) {
 }
 
 #ifdef EDR_HAVE_SQLITE
+/* A pre-extension writer replaces the engine and its anchor but leaves
+ * unknown columns in place. Exercise saves within the same clock tick. */
+static void legacy_checkpoint_write(sqlite3 *db, EdrLocalBaselineEngine *eng, size_t len) {
+  char anchor[17];
+  snprintf(anchor, sizeof(anchor), "%016llx", (unsigned long long)test_sidecar_fnv1a_64(eng, len));
+  sqlite3_stmt *q = NULL;
+  assert(sqlite3_prepare_v2(db, "UPDATE baseline_checkpoint SET engine_blob=?, anchor_hash=? WHERE id=1",
+                            -1, &q, NULL) == SQLITE_OK);
+  assert(sqlite3_bind_blob(q, 1, eng, (int)len, SQLITE_STATIC) == SQLITE_OK);
+  assert(sqlite3_bind_text(q, 2, anchor, -1, SQLITE_STATIC) == SQLITE_OK);
+  assert(sqlite3_step(q) == SQLITE_DONE && sqlite3_changes(db) == 1);
+  sqlite3_finalize(q);
+}
+
+static void test_checkpoint_compat(const char *path, EdrLocalBaselineSidecar *sc,
+                                   EdrLocalBaselineEngine *eng, EdrLocalBaselineEngine *loaded) {
+  size_t v2 = edr_local_baseline_v2_memory_bytes();
+  size_t full = edr_local_baseline_memory_bytes();
+  assert(edr_local_baseline_last_adwin_delta(eng) > 0.0f);
+  assert(!memcmp(eng, loaded, full));
+  sqlite3 *db = NULL;
+  sqlite3_stmt *q = NULL;
+  assert(sqlite3_open(path, &db) == SQLITE_OK);
+  assert(sqlite3_prepare_v2(db, "SELECT engine_blob,anchor_hash,adwin_v3 FROM baseline_checkpoint WHERE id=1",
+                            -1, &q, NULL) == SQLITE_OK);
+  assert(sqlite3_step(q) == SQLITE_ROW);
+  const char *key = getenv("EDR_BASELINE_KEY_HEX");
+  const char *encrypt = getenv("EDR_BASELINE_SIDECAR_ENCRYPT");
+  if ((key && *key) || (encrypt && !strcmp(encrypt, "1"))) {
+    assert(sqlite3_column_bytes(q, 0) == (int)full + 36);
+    assert(!memcmp(sqlite3_column_blob(q, 0), "EDRBENC1", 8));
+    assert(sqlite3_column_type(q, 2) == SQLITE_NULL); /* No plaintext tail. */
+    sqlite3_finalize(q);
+    sqlite3_close(db);
+    return;
+  }
+  /* Match both tests in 59e8460e before it copies the v2 engine. */
+  assert(sqlite3_column_bytes(q, 0) == (int)v2);
+  assert(!memcmp(sqlite3_column_blob(q, 0), eng, v2));
+  char anchor[17];
+  snprintf(anchor, sizeof(anchor), "%016llx", (unsigned long long)test_sidecar_fnv1a_64(eng, v2));
+  assert(!strcmp((const char *)sqlite3_column_text(q, 1), anchor));
+  sqlite3_finalize(q);
+
+  EdrLocalBaselineEngine *other = edr_local_baseline_create(17);
+  assert(other && memcmp(other, eng, v2));
+  legacy_checkpoint_write(db, other, v2);
+  assert(edr_baseline_sidecar_load_checkpoint(sc, loaded, NULL, 0) == 0);
+  assert(!memcmp(other, loaded, full)); /* No stale ADWIN window from eng. */
+  assert(sqlite3_exec(db, "UPDATE baseline_checkpoint SET adwin_v3=zeroblob(length(adwin_v3))",
+                      NULL, NULL, NULL) == SQLITE_OK);
+  legacy_checkpoint_write(db, eng, full);
+  assert(edr_baseline_sidecar_load_checkpoint(sc, loaded, NULL, 0) == 0);
+  assert(!memcmp(eng, loaded, full)); /* A full v3 writer wins. */
+  edr_local_baseline_destroy(other);
+  sqlite3_close(db);
+}
+
+static void test_corrupt_checkpoint(const char *evidence_path) {
+  sqlite3 *db = NULL;
+  assert(sqlite3_open("/tmp/local_baseline.db", &db) == SQLITE_OK);
+  assert(sqlite3_exec(db, "UPDATE baseline_checkpoint SET "
+                         "anchor_hash=CASE WHEN adwin_v3 IS NULL THEN 'invalid' ELSE anchor_hash END,"
+                         "adwin_v3=zeroblob(length(adwin_v3))",
+                      NULL, NULL, NULL) == SQLITE_OK && sqlite3_changes(db) == 1);
+  sqlite3_close(db);
+  for (int i = 0; i < 2; i++) {
+    /* A failed load must not turn into a fresh model at init, tick or exit. */
+    assert(edr_local_baseline_runtime_init(evidence_path, "corrupt") == -5);
+    assert(edr_local_baseline_runtime_tick(0) == 0);
+    edr_local_baseline_runtime_shutdown();
+  }
+}
+
 static void ref_hex(const uint8_t ref[32], char hex[65]) {
   for (int i = 0; i < 32; ++i) snprintf(hex + 2 * i, 3u, "%02x", (unsigned)ref[i]);
 }
@@ -69,6 +143,9 @@ static void test_alert_snapshots(const char *evidence_path) {
   sqlite3 *db = NULL;
   sqlite3_stmt *q = NULL;
   assert(sqlite3_open("/tmp/local_baseline.db", &db) == SQLITE_OK);
+  assert(sqlite3_prepare_v2(db, "PRAGMA page_size", -1, &q, NULL) == SQLITE_OK);
+  assert(sqlite3_step(q) == SQLITE_ROW && sqlite3_column_int(q, 0) == 2048);
+  sqlite3_finalize(q);
   assert(sqlite3_prepare_v2(db, "SELECT 1 FROM sqlite_master WHERE name='baseline_alert_v1'",
                             -1, &q, NULL) == SQLITE_OK && sqlite3_step(q) == SQLITE_DONE);
   sqlite3_finalize(q);
@@ -118,6 +195,15 @@ static void test_alert_snapshots(const char *evidence_path) {
 
   /* Check binding, corruption and the hard cap through a second connection. */
   assert(sqlite3_open("/tmp/local_baseline.db", &db) == SQLITE_OK);
+  /* A previous writer may have added its time index before handing back
+   * the same store. A replay must still resolve to the original score. */
+  assert(sqlite3_exec(db, "CREATE INDEX baseline_alert_time ON baseline_alert_v1(event_ns)",
+                      NULL, NULL, NULL) == SQLITE_OK);
+  assert(edr_local_baseline_runtime_evaluate_detail_with_ref(
+      &obs, 1u, NULL, NULL, NULL, NULL, ref, &v) == 0);
+  assert(edr_local_baseline_runtime_alert_snapshot_json(hex, snap, sizeof(snap)) == 0 && strstr(snap, first));
+  /* Return to a sparse, unindexed store for the first real eviction. */
+  assert(sqlite3_exec(db, "DROP INDEX baseline_alert_time", NULL, NULL, NULL) == SQLITE_OK);
   assert(sqlite3_exec(db, "UPDATE baseline_alert_v1 SET event_ns=event_ns+1", NULL, NULL, NULL) == SQLITE_OK);
   assert(sqlite3_changes(db) == 1);
   assert(edr_local_baseline_runtime_alert_snapshot_json(hex, snap, sizeof(snap)) == 0);
@@ -132,9 +218,11 @@ static void test_alert_snapshots(const char *evidence_path) {
       &obs, 1u, NULL, NULL, NULL, NULL, ref, &v) == 0);
   assert(edr_local_baseline_runtime_alert_snapshot_json(hex, snap, sizeof(snap)) == 0);
   assert(strstr(snap, "\"status\":\"unavailable\"}") && !strstr(snap, "total_score"));
+  char oldest[65];
   for (int i = 0; i < EDR_BASELINE_ALERT_EVALUATIONS_CAP; ++i) {
     snprintf(br.event_id, sizeof(br.event_id), "distinct-%d", i);
     assert(baseline_alert_ref_digest(&br, other));
+    if (!i) ref_hex(other, oldest);
     obs.event_ns++;
     assert(edr_local_baseline_runtime_evaluate_detail_with_ref(
         &obs, 1u, NULL, NULL, NULL, NULL, other, &v) == 0);
@@ -147,7 +235,26 @@ static void test_alert_snapshots(const char *evidence_path) {
   ref_hex(other, mismatch);
   assert(edr_local_baseline_runtime_alert_snapshot_json(mismatch, snap, sizeof(snap)) == 0);
   assert(strstr(snap, "\"status\":\"found\""));
-  assert(sqlite3_prepare_v2(db, "SELECT count(*),max(length(evaluation)) FROM baseline_alert_v1",
+  /* At equal times the smaller digest is evicted. Verify through the
+   * public lookup, including after a close and reopen. */
+  uint8_t high_ref[32];
+  memset(high_ref, 0xff, sizeof(high_ref));
+  char high_hex[65];
+  ref_hex(high_ref, high_hex);
+  obs.event_ns = br.event_time_ns + 1;
+  assert(edr_local_baseline_runtime_evaluate_detail_with_ref(
+      &obs, 1u, NULL, NULL, NULL, NULL, high_ref, &v) == 0);
+  edr_local_baseline_runtime_shutdown();
+  assert(edr_local_baseline_runtime_init(evidence_path, "win11-arm64-test") == 0);
+  assert(edr_local_baseline_runtime_alert_snapshot_json(oldest, snap, sizeof(snap)) == 0);
+  assert(strstr(snap, "\"status\":\"not_available\""));
+  assert(edr_local_baseline_runtime_alert_snapshot_json(high_hex, snap, sizeof(snap)) == 0);
+  assert(strstr(snap, "\"status\":\"found\""));
+  /* Exercise the already-open writer across the schema failure below. */
+  assert(edr_local_baseline_runtime_evaluate_detail_with_ref(
+      &obs, 1u, NULL, NULL, NULL, NULL, high_ref, &v) == 0);
+  assert(sqlite3_prepare_v2(db, "SELECT count(*),max(length(evaluation)) FROM baseline_alert_v1 "
+                                "INDEXED BY baseline_alert_time",
                             -1, &q, NULL) == SQLITE_OK);
   assert(sqlite3_step(q) == SQLITE_ROW);
   assert(sqlite3_column_int(q, 0) == EDR_BASELINE_ALERT_EVALUATIONS_CAP);
@@ -197,6 +304,9 @@ int main(void) {
   assert(edr_baseline_sidecar_load_checkpoint(sc, loaded, cohort, sizeof(cohort)) == 0);
   assert(strcmp(cohort, "win11-corp-finance") == 0);
   assert(edr_local_baseline_get_state(loaded) == EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT);
+#ifdef EDR_HAVE_SQLITE
+  test_checkpoint_compat(db_path, sc, eng, loaded);
+#endif
 
   /* 2. Staging queue enqueue & 48h alert rollback purge */
   const char *sample = "sample_payload_v1";
@@ -356,6 +466,7 @@ int main(void) {
   edr_local_baseline_runtime_shutdown();
 
 #ifdef EDR_HAVE_SQLITE
+  test_corrupt_checkpoint(fake_ev);
   /* 5. Sidecar legacy auto_vacuum=0 + >64 freelist reclamation & v1 checkpoint load */
   const char *legacy_db = "/tmp/test_local_baseline_legacy_hygiene.db";
   (void)remove(legacy_db);
@@ -365,6 +476,7 @@ int main(void) {
   sqlite3 *raw_db = NULL;
   assert(sqlite3_open(legacy_db, &raw_db) == SQLITE_OK && raw_db != NULL);
   assert(sqlite3_exec(raw_db,
+      "PRAGMA page_size=4096;"
       "PRAGMA auto_vacuum=NONE;"
       "PRAGMA journal_mode=WAL;"
       "CREATE TABLE baseline_checkpoint(id INTEGER PRIMARY KEY CHECK (id = 1),"
@@ -415,6 +527,9 @@ int main(void) {
   assert(sqlite3_open(legacy_db, &raw_db) == SQLITE_OK);
   sqlite3_stmt *q = NULL;
   int av = -1, fl = -1;
+  assert(sqlite3_prepare_v2(raw_db, "PRAGMA page_size", -1, &q, NULL) == SQLITE_OK);
+  assert(sqlite3_step(q) == SQLITE_ROW && sqlite3_column_int(q, 0) == 4096);
+  sqlite3_finalize(q);
   assert(sqlite3_prepare_v2(raw_db, "PRAGMA auto_vacuum;", -1, &q, NULL) == SQLITE_OK);
   assert(sqlite3_step(q) == SQLITE_ROW);
   av = sqlite3_column_int(q, 0);
