@@ -1234,9 +1234,10 @@ if(EDR_PCRE2_AVAILABLE)
   # binding.  The explicit Debug stub has no matcher and cannot prove that
   # authority; registering a guaranteed-red test would falsely imply that the
   # stub can exercise a production P0 contract.
-  add_executable(test_p0_source_only_durable_contract
+  # These two tests use the same authenticated direct-emission variant.
+  # Keep the assertion-enabled objects separate from the production Agent.
+  add_library(edr_test_p0_direct_common OBJECT
     ${CMAKE_CURRENT_SOURCE_DIR}/stub_command_fact_resolver.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/test_p0_source_only_durable_contract.c
     ${CMAKE_SOURCE_DIR}/src/forensic/process_tree_cache.c
     ${CMAKE_SOURCE_DIR}/src/preprocess/p0_source_only_contract.c
     ${CMAKE_SOURCE_DIR}/src/preprocess/p0_rule_direct_emit.c
@@ -1258,54 +1259,28 @@ if(EDR_PCRE2_AVAILABLE)
     ${CMAKE_SOURCE_DIR}/third_party/nanopb/pb_common.c
     ${CMAKE_SOURCE_DIR}/third_party/nanopb/pb_encode.c
     ${CMAKE_SOURCE_DIR}/third_party/nanopb/pb_decode.c)
-  target_include_directories(test_p0_source_only_durable_contract PRIVATE
+  target_include_directories(edr_test_p0_direct_common PUBLIC
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/third_party/cjson)
-  target_compile_definitions(test_p0_source_only_durable_contract PRIVATE EDR_P0_DIRECT_EMIT_TESTING=1)
+  target_compile_definitions(edr_test_p0_direct_common PUBLIC EDR_P0_DIRECT_EMIT_TESTING=1)
   # Select the verified static header before SQLite's shared vcpkg include
   # directory. vcpkg's dynamic pcre2.h hardcodes the static check to 0, so
   # PCRE2_STATIC alone cannot prevent dllimport declarations from that header.
-  target_link_libraries(test_p0_source_only_durable_contract PRIVATE
+  target_link_libraries(edr_test_p0_direct_common PUBLIC
     ${EDR_PCRE2_TARGET} edr_ave_test_common Threads::Threads)
+  edr_apply_test_warnings(edr_test_p0_direct_common)
+  add_executable(test_p0_source_only_durable_contract
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_p0_source_only_durable_contract.c)
+  target_link_libraries(test_p0_source_only_durable_contract PRIVATE edr_test_p0_direct_common)
   edr_apply_test_warnings(test_p0_source_only_durable_contract)
   add_test(NAME p0_source_only_durable_contract COMMAND test_p0_source_only_durable_contract)
   set_tests_properties(p0_source_only_durable_contract PROPERTIES
     ENVIRONMENT "EDR_P0_IR_PATH=${EDR_P0_TEST_CONFIG_DIR}/p0_rule_bundle_ir_v1.json.enc")
   add_executable(test_p0_observation_semantics
-    ${CMAKE_CURRENT_SOURCE_DIR}/stub_command_fact_resolver.c
     ${CMAKE_CURRENT_SOURCE_DIR}/test_p0_observation_semantics.c
-    ${CMAKE_SOURCE_DIR}/src/forensic/process_tree_cache.c
-    ${CMAKE_SOURCE_DIR}/src/preprocess/p0_source_only_contract.c
-    ${CMAKE_SOURCE_DIR}/src/preprocess/p0_rule_direct_emit.c
-    ${CMAKE_SOURCE_DIR}/src/preprocess/p0_deferred_snapshot.c
-    ${CMAKE_SOURCE_DIR}/src/preprocess/windows_file_identity.c
-    ${EDR_P0_RULE_IR_IMPLEMENTATION_SOURCE}
-    ${CMAKE_SOURCE_DIR}/src/preprocess/p0_rule_match.c
-    ${CMAKE_SOURCE_DIR}/src/preprocess/behavior_record.c
-    ${CMAKE_SOURCE_DIR}/src/preprocess/encrypt_p0_rules.c
-    ${CMAKE_SOURCE_DIR}/src/preprocess/preprocess_env.c
     ${CMAKE_SOURCE_DIR}/src/preprocess/telemetry_admission.c
-    ${CMAKE_SOURCE_DIR}/src/preprocess/windows_event_policy.c
-    ${CMAKE_SOURCE_DIR}/src/detection/policy_enforcement.c
-    ${CMAKE_SOURCE_DIR}/src/detection/policy_v2.c
-    ${CMAKE_SOURCE_DIR}/src/serialize/alert_governor.c
-    ${CMAKE_SOURCE_DIR}/src/serialize/behavior_alert_emit.c
-    ${CMAKE_SOURCE_DIR}/src/serialize/behavior_proto.c
-    ${CMAKE_SOURCE_DIR}/src/command/sha256.c
-    ${CMAKE_SOURCE_DIR}/src/proto/edr/v1/event.pb.c
-    ${CMAKE_SOURCE_DIR}/third_party/cjson/cJSON.c
-    ${CMAKE_SOURCE_DIR}/third_party/nanopb/pb_common.c
-    ${CMAKE_SOURCE_DIR}/third_party/nanopb/pb_encode.c
-    ${CMAKE_SOURCE_DIR}/third_party/nanopb/pb_decode.c)
-  target_include_directories(test_p0_observation_semantics PRIVATE
-    ${CMAKE_SOURCE_DIR}/include
-    ${CMAKE_SOURCE_DIR}/third_party/cjson)
-  target_compile_definitions(test_p0_observation_semantics PRIVATE EDR_P0_DIRECT_EMIT_TESTING=1)
-  # Select the verified static header before SQLite's shared vcpkg include
-  # directory. vcpkg's dynamic pcre2.h hardcodes the static check to 0, so
-  # PCRE2_STATIC alone cannot prevent dllimport declarations from that header.
-  target_link_libraries(test_p0_observation_semantics PRIVATE
-    ${EDR_PCRE2_TARGET} edr_ave_test_common Threads::Threads)
+    ${CMAKE_SOURCE_DIR}/src/preprocess/windows_event_policy.c)
+  target_link_libraries(test_p0_observation_semantics PRIVATE edr_test_p0_direct_common)
   edr_apply_test_warnings(test_p0_observation_semantics)
   add_test(NAME p0_observation_semantics COMMAND test_p0_observation_semantics)
   set_tests_properties(p0_observation_semantics PROPERTIES
@@ -2687,7 +2662,7 @@ endif()
 # bytes through the real loader, including in matcher and transport fixtures.
 if(EDR_PCRE2_AVAILABLE AND EDR_WITH_P0_RULES_OPENSSL AND OpenSSL_FOUND)
   foreach(_authenticated_p0_fixture
-      test_p0_source_only_durable_contract test_p0_observation_semantics
+      edr_test_p0_direct_common test_p0_source_only_durable_contract test_p0_observation_semantics
       test_p0_candidate_replay test_p0_rule_ir_record_golden
       test_process_command_admission test_p0_validation_matrix test_command_fact_transport)
     if(TARGET ${_authenticated_p0_fixture})
@@ -2842,7 +2817,11 @@ add_library(edr_test_ave_codec OBJECT
 target_link_libraries(edr_test_ave_codec PRIVATE edr_ave_test_common)
 edr_apply_test_warnings(edr_test_ave_codec)
 
+set(_edr_test_json_sha_consumers
+  test_command_inbox test_command_upload_outbox test_command_process
+  test_windows_native_manifest test_behavior_record_alert_emit test_pmfe_injection_generation)
 set(edr_test_cjson_consumers
+  ${_edr_test_json_sha_consumers}
   test_response_capability_manifest test_shell_policy test_response_forensic_paths
   test_command_contract test_rtq_collectors test_telemetry_admission
   test_command_result_json test_attack_surface_inventory_policy test_security_policy_linux
@@ -2851,11 +2830,14 @@ set(edr_test_cjson_consumers
   test_forensic_result_contract test_collector_health_json test_health_upload
   test_report_events_ack test_attack_surface_groups)
 set(edr_test_sha256_consumers
+  ${_edr_test_json_sha_consumers}
+  test_forensic_path_lifecycle test_request_signing test_http_retry
+  test_deep_collector_manifest test_command_result_egress test_command_result_compaction
   test_rtq_collectors test_collection_admission test_report_events_ack)
 set(edr_test_detection_common_consumers
   test_telemetry_admission test_detection_decision test_detection_regression test_detection_sensor_bridge)
 set(edr_test_ave_codec_consumers
-  test_behavior_record_alert_proto test_ave_parent_integrity test_ave_sdk test_ave_pipeline)
+  test_behavior_record_alert_emit test_behavior_record_alert_proto test_ave_parent_integrity test_ave_sdk test_ave_pipeline)
 foreach(_shared_test_target edr_test_cjson edr_test_sha256 edr_test_detection_common edr_test_ave_codec)
   get_target_property(_shared_test_sources ${_shared_test_target} SOURCES)
   foreach(_consumer IN LISTS ${_shared_test_target}_consumers)

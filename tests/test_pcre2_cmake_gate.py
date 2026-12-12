@@ -293,11 +293,12 @@ class PCRE2CMakeGateTests(unittest.TestCase):
         # their header/archive dependency order is compiled by this fixture.
         targets = tuple(dict.fromkeys(
             match[1] for match in re.finditer(
-                r'(?:add_executable|target_sources)\(\s*(\w+)\s+([^)]*)\)', tests_source)
+                r'(?:add_executable|add_library|target_sources)\(\s*(\w+)\s+([^)]*)\)', tests_source)
             if "${EDR_P0_RULE_IR_IMPLEMENTATION_SOURCE}" in match[2]
             or re.search(r'/p0_rule_ir\.c(?:\s|$)', match[2])
         ))
         self.assertIn("test_command_fact_transport", targets)
+        self.assertIn("edr_test_p0_direct_common", targets)
         with tempfile.TemporaryDirectory(prefix="edr-pcre2-header-") as directory:
             source = Path(directory)
             for prefix in ("static", "dynamic"):
@@ -333,12 +334,13 @@ class PCRE2CMakeGateTests(unittest.TestCase):
                 # Native Windows dependencies have no role in the header probe.
                 'add_library(tdh INTERFACE)', 'add_library(advapi32 INTERFACE)',
                 'add_library(wevtapi INTERFACE)',
+                'if(NOT WIN32)', '  add_library(crypt32 INTERFACE)', 'endif()',
             ]
             for target in targets:
                 # Preserve every link declaration in source order. Select the
                 # verified-target branch, not the legacy raw-library fallback.
                 links = [match[0] for match in re.finditer(
-                    rf'target_link_libraries\(\s*{re.escape(target)}\s+PRIVATE\b[^)]*\)',
+                    rf'target_link_libraries\(\s*{re.escape(target)}\s+(?:PRIVATE|PUBLIC)\b[^)]*\)',
                     tests_source) if "${EDR_PCRE2_LIBRARY}" not in match[0]]
                 self.assertTrue(links, target)
                 lines += [f'add_executable({target} probe.c)', *links,

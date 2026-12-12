@@ -3,11 +3,13 @@ as successful. The deliberately failing baseline client isolates main's
 resource lifetime before TemporaryDirectory removes its database files.
 """
 import contextlib
+import errno
 import http.client
 import importlib.util
 import io
 import json
 from pathlib import Path
+import socket
 import sqlite3
 import ssl
 import struct
@@ -36,12 +38,52 @@ class RuleSchemaAuthorityTest(unittest.TestCase):
                     receiver.current_p0_ir_schema()
 
 
+class LoopbackSelectionTest(unittest.TestCase):
+    def test_hostname_follows_first_loopback_and_literal_stays_ipv4(self):
+        v6 = (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", 0, 0, 0))
+        v4 = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))
+        foreign = (*v6[:4], ("2001:db8::1", 0, 0, 0))
+        for answers, available, host, bound in (
+                ([v6, v4], True, "localhost", "::1"),
+                ([v4, v6], True, "localhost", "127.0.0.1"),
+                ([v6, v4], False, "localhost", "127.0.0.1"),
+                ([v6, v4], True, "127.0.0.1", "127.0.0.1"),
+                ([foreign, v4], True, "localhost", "127.0.0.1")):
+            with self.subTest(host=host, available=available, first=answers[0][4]), \
+                 patch.object(socket, "has_ipv6", available), \
+                 patch.object(socket, "getaddrinfo", return_value=answers), \
+                 patch.object(receiver.http.server.ThreadingHTTPServer, "__init__", return_value=None) as bind:
+                server = receiver.Receiver.__new__(receiver.Receiver)
+                server._bind_loopback(32123, host)
+                bind.assert_called_once_with((bound, 32123), receiver.Handler)
+                self.assertEqual(server.address_family, socket.AF_INET6 if bound == "::1" else socket.AF_INET)
+
+    def test_only_unavailable_address_falls_back(self):
+        with patch.object(socket, "has_ipv6", True), \
+             patch.object(socket, "getaddrinfo", return_value=[
+                 (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", 0, 0, 0))]), \
+             patch.object(receiver.http.server.ThreadingHTTPServer, "__init__") as bind:
+            server = receiver.Receiver.__new__(receiver.Receiver)
+            bind.side_effect = [OSError(errno.EADDRNOTAVAIL, "unavailable"), None]
+            server._bind_loopback(0, "localhost")
+            self.assertEqual([call.args[0][0] for call in bind.call_args_list], ["::1", "127.0.0.1"])
+            self.assertEqual(server.address_family, socket.AF_INET)
+            unavailable = OSError(errno.EINVAL, "Winsock unavailable")
+            unavailable.winerror = 10047  # WSAEAFNOSUPPORT
+            bind.side_effect = [unavailable, None]
+            server._bind_loopback(0, "localhost")
+            self.assertEqual(server.address_family, socket.AF_INET)
+            bind.side_effect = OSError(errno.EACCES, "denied")
+            with self.assertRaises(PermissionError):
+                server._bind_loopback(0, "localhost")
+
+
 class RuleDownloadSchemaTest(unittest.TestCase):
     def test_current_schema_is_exact_and_rejects_unsupported_headers_over_mtls(self):
         with tempfile.TemporaryDirectory(prefix="edr-rule-schema-") as temporary:
             root = Path(temporary)
             receiver.openssl_certificates(root)
-            server = receiver.Receiver(root, "server", root / "receipts.db")
+            server = receiver.Receiver(root, "server", root / "receipts.db", client_host="localhost")
             server.rule_downloads_enabled = True
             current = receiver.current_p0_ir_schema()
             previous, future = str(int(current) - 1), str(int(current) + 1)
@@ -188,7 +230,7 @@ class AlertParentProjectionTest(unittest.TestCase):
 
 class ReceiverResourcesTest(unittest.TestCase):
     @staticmethod
-    def database_only_receiver(root, certificate, database):
+    def database_only_receiver(root, certificate, database, *, client_host="127.0.0.1"):
         class DatabaseOnly:
             observations = []
             errors = []
@@ -352,7 +394,7 @@ class ReceiverResourcesTest(unittest.TestCase):
                     super().__exit__(kind, value, traceback)
 
         class DatabaseOnlyReceiver:
-            def __init__(server, root, certificate, database):
+            def __init__(server, root, certificate, database, *, client_host):
                 server.database = database
                 server.observations = []
                 server.errors = []
