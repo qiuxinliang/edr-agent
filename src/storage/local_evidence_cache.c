@@ -3276,6 +3276,9 @@ static unsigned s_maintenance_work_state;
  * scan. This is a scheduling bound, not a retirement latency guarantee. */
 enum { MAINTENANCE_STAGE_COUNT = 9 };
 static unsigned s_maintenance_pressure_turns;
+/* A completed pressure scan may leave later TTL stages without a turn.
+ * Resume just that tail from s_maintenance_stage, not another owner scan. */
+static unsigned s_maintenance_pressure_tail;
 static int s_retirement_continuation;
 /* Committed phase-2 work survives unrelated TTL turns. This is a scheduling
  * hint only; the indexed selector and owner revalidate it before every use. */
@@ -3295,6 +3298,7 @@ static int sqlite_maintenance_yield(const EvidenceMaintenanceSlice *slice);
 static int sqlite_maintenance_charge(EvidenceMaintenanceSlice *slice,unsigned rows,uint64_t bytes);
 
 static void sqlite_maintenance_park(unsigned state) {
+  s_maintenance_pressure_tail = 0u;
   s_maintenance_work_state = state;
   s_last_maintenance_ns = edr_monotonic_ns();
 }
@@ -7486,6 +7490,21 @@ done:
   return rc;
 }
 
+/* A deferred vacuum can finish after the pressure scan has parked.
+ * A confirmed physical total below target also bounds the live pages.
+ * Never clear backoff or pending retirement/physical work here. */
+static void sqlite_maintenance_refresh_size(void) {
+  refresh_db_size_status();
+  if (s_maintenance_work_state == MAINTENANCE_PARKED && s_maintenance_pressure_pending &&
+      !s_retirement_drain_pending && !s_maintenance_reclaim_pages && s_status.physical_accounting_available &&
+      edr_storage_add_bytes(s_status.db_bytes,s_status.wal_bytes) <= sqlite_capacity_live_target()) {
+    s_maintenance_pressure_pending = 0;
+    s_maintenance_work_state = MAINTENANCE_IDLE;
+    s_maintenance_pressure_turns = 0u;
+    s_last_capacity_failure_ns = 0u;
+  }
+}
+
 /* Called under the owner lock, once per preprocess turn. The caller releases
  * the lock and returns to event processing before any subsequent slice. */
 static int sqlite_maintenance_reclaim_poll(void) {
@@ -7535,7 +7554,7 @@ finish:
     (void)sqlite3_db_release_memory(s_db);
     (void)sqlite3_release_memory(0);
   }
-  refresh_db_size_status();
+  sqlite_maintenance_refresh_size();
   return result;
 }
 
@@ -7553,7 +7572,8 @@ static int sqlite_maintenance(int defer_reclaim) {
   s_status.maintenance_runs++;
   uint64_t prev_evicted = s_status.db_retention_evicted + s_status.db_capacity_evicted;
   s_retirement_continuation=0;
-  int result = 0, trim_memory, pressure_range_exhausted = 0;
+  int result = 0, trim_memory, pressure_range_exhausted = s_maintenance_pressure_tail != 0u;
+  unsigned stages_left = pressure_range_exhausted ? s_maintenance_pressure_tail : MAINTENANCE_STAGE_COUNT;
   int size_state = db_size_over_limit();
   if (size_state < 0) goto failed;
   if (!sqlite_database_write_allow(slice.bytes_left)) goto failed;
@@ -7584,7 +7604,7 @@ static int sqlite_maintenance(int defer_reclaim) {
     {"metrics","minute_unix",EDR_METRICS_EXPIRY_CONDITION,EDR_METRICS_EXPIRY_BYTES}
   };
   if (size_state) s_maintenance_pressure_pending=1;
-  for (unsigned pass=0;pass<MAINTENANCE_STAGE_COUNT && !sqlite_maintenance_yield(&slice);++pass) {
+  for (; stages_left && !sqlite_maintenance_yield(&slice); --stages_left) {
     unsigned stage=s_maintenance_stage;
     s_maintenance_stage=(stage+1u)%MAINTENANCE_STAGE_COUNT;
     if (stage==0) {
@@ -7639,6 +7659,7 @@ static int sqlite_maintenance(int defer_reclaim) {
 failed:
   s_maintenance_reclaim_pages=0u; result=-1;
 finish:
+  s_maintenance_pressure_tail = 0u;
   if (result != 0 || evidence_cache_pressure_active())
     sqlite_maintenance_park(MAINTENANCE_BACKOFF);
   else if (s_retirement_continuation) {
@@ -7647,12 +7668,15 @@ finish:
   } else if (!s_maintenance_pressure_pending && !s_retirement_drain_pending) {
     s_maintenance_work_state = MAINTENANCE_IDLE;
     s_maintenance_pressure_turns = 0u;
-  } else if ((pressure_range_exhausted && !s_retirement_drain_pending) ||
+  } else if ((pressure_range_exhausted && !s_retirement_drain_pending && !stages_left) ||
              ++s_maintenance_pressure_turns >= MAINTENANCE_STAGE_COUNT) {
     sqlite_maintenance_park(MAINTENANCE_PARKED);
     s_last_capacity_failure_ns = s_last_maintenance_ns;
-  } else
+  } else {
+    if (pressure_range_exhausted && !s_retirement_drain_pending)
+      s_maintenance_pressure_tail = stages_left;
     s_maintenance_work_state = MAINTENANCE_RUNNABLE;
+  }
   if (result != 0 || s_retirement_continuation != 0 ||
       (s_status.db_retention_evicted + s_status.db_capacity_evicted) != prev_evicted) {
     recent_commit_clear_all();
@@ -7667,7 +7691,7 @@ finish:
     (void)sqlite3_db_release_memory(s_db);
     (void)sqlite3_release_memory(0);
   }
-  refresh_db_size_status();
+  sqlite_maintenance_refresh_size();
   return result;
 }
 
@@ -8939,6 +8963,7 @@ static void evidence_cache_close_locked(void) {
   s_maintenance_work_state=MAINTENANCE_IDLE;
   s_maintenance_pressure_turns=0u;
   s_maintenance_stage=0;
+  s_maintenance_pressure_tail=0;
   memset(s_retirement_cursor, 0, sizeof(s_retirement_cursor));
   memset(&s_command_retirement_cursor, 0, sizeof(s_command_retirement_cursor));
   if (s_db) {

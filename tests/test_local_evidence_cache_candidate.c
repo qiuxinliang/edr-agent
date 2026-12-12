@@ -15363,6 +15363,81 @@ static void pressure_continuation_fill_exact(sqlite3 *db, sqlite3_int64 target) 
   assert(compact_scalar(db, "PRAGMA freelist_count") == 0);
 }
 
+/* Let the real candidate COMMIT cross the cooperative deadline after EOF.
+ * The remaining maintenance stages must still run on later owner turns. */
+static int delay_pressure_scan_commit(unsigned event, void *ctx, void *stmt, void *unused) {
+  int *phase = ctx;
+  const char *sql = sqlite3_sql((sqlite3_stmt *)stmt);
+  (void)event; (void)unused;
+  if (sql && !*phase && strstr(sql,"CREATE TEMP TABLE IF NOT EXISTS evidence_retention_protected"))
+    *phase = 1;
+  if (sql && *phase == 1 && !strncmp(sql,"COMMIT",6)) {
+    *phase = 2;
+    sqlite3_sleep(32);
+  }
+  return 0;
+}
+
+static void test_pressure_expiry_after_scan(void) {
+  const int64_t now = INT64_C(1700000000000000000);
+  char path[512], before_hash[65], after_hash[65];
+  EdrBehaviorRecord *r = calloc(1u,sizeof(*r)); assert(r);
+  EdrEvidenceCacheStatus before, first, after;
+  assert(make_test_sqlite_path(path,sizeof(path)) == 0);
+  s_test_monotonic_ns = UINT64_C(1000000000);
+  edr_local_evidence_cache_test_set_now_unix_ns(now);
+  edr_local_evidence_cache_test_set_retention_monotonic_ms(1000);
+  assert(edr_local_evidence_cache_open_with_policy(path,1u,1u,1u) == 0);
+  sqlite3 *db = edr_local_evidence_cache_test_sqlite_connection(); assert(db);
+  init_floor_parent(r,now);
+  EdrCommandFacts facts = {r->cmdline,r->parent_cmdline};
+  assert(edr_local_evidence_cache_record_alert_context(r,&facts) == 0);
+  uint32_t pid = r->pid;
+  parent_fixture_owner_hash(db,pid,before_hash);
+  compact_exec(db,"INSERT INTO file_evidence(endpoint_id,path,last_seen_ns) VALUES('fresh','keep',1700000000000000000);"
+      "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<12) "
+      "INSERT INTO file_evidence(endpoint_id,path,last_seen_ns) SELECT 'old',printf('%03000d',x),1 FROM n;");
+  pressure_continuation_fill_exact(db,1048576/compact_scalar(db,"PRAGMA page_size")+1);
+  edr_local_evidence_cache_get_status(&before);
+  strcpy(r->event_id,"pressure-after-scan"); r->pid++; r->process_start_key++; r->process_creation_filetime_100ns++;
+  edr_behavior_bind_parent_context(r);
+  int phase = 0;
+  assert(sqlite3_trace_v2(db,SQLITE_TRACE_STMT,delay_pressure_scan_commit,&phase) == SQLITE_OK);
+  assert(edr_local_evidence_cache_record_alert_context(r,&facts) < 0);
+  assert(sqlite3_trace_v2(db,0,NULL,NULL) == SQLITE_OK && phase == 2);
+  edr_local_evidence_cache_get_status(&first);
+  assert(first.maintenance_runs == before.maintenance_runs+1u);
+  assert(first.retention_groups_held == before.retention_groups_held+1u);
+  assert(compact_scalar(db,"SELECT COUNT(*) FROM file_evidence WHERE endpoint_id='old'") == 12);
+  for (unsigned i=0; i<20u; ++i) {
+    s_test_monotonic_ns += UINT64_C(1000000);
+    edr_local_evidence_cache_poll_maintenance();
+  }
+  edr_local_evidence_cache_get_status(&after);
+  fprintf(stderr,"pressure_after_scan runs=%llu->%llu held=%llu->%llu expired=%llu bytes=%llu wal=%llu\n",
+      (unsigned long long)first.maintenance_runs,(unsigned long long)after.maintenance_runs,
+      (unsigned long long)first.retention_groups_held,(unsigned long long)after.retention_groups_held,
+      (unsigned long long)(after.db_retention_evicted-before.db_retention_evicted),
+      (unsigned long long)after.db_bytes,(unsigned long long)after.wal_bytes);
+  assert(after.maintenance_runs <= before.maintenance_runs+9u);
+  assert(after.retention_groups_retired == 0 && after.retention_groups_held == first.retention_groups_held);
+  parent_fixture_owner_hash(db,pid,after_hash); assert(!strcmp(before_hash,after_hash));
+  assert(compact_scalar(db,"SELECT COUNT(*) FROM file_evidence WHERE endpoint_id='fresh'") == 1);
+  assert(compact_scalar(db,"SELECT COUNT(*) FROM file_evidence WHERE endpoint_id='old'") == 0);
+  assert(after.db_retention_evicted == before.db_retention_evicted+12u);
+  assert(after.db_bytes+after.wal_bytes <= 1048576u);
+  int accepted = edr_local_evidence_cache_record_alert_context(r,&facts);
+  fprintf(stderr,"pressure_resume state=%u pending=%u next_rc=%d\n",
+      after.maintenance_state,after.maintenance_pending,accepted);
+  assert(after.maintenance_state == 0u && !after.maintenance_pending);
+  assert(accepted == 0);
+  edr_local_evidence_cache_close();
+  edr_local_evidence_cache_test_set_retention_monotonic_ms(-1);
+  edr_local_evidence_cache_test_set_now_unix_ns(0);
+  s_test_monotonic_ns = UINT64_C(1000000000);
+  cleanup_test_sqlite_path(path); free(r);
+}
+
 static void test_pressure_continuation_postwrite_refusal(int fail_rollback) {
   const int64_t now = INT64_C(1700000000000000000);
   char path[512], protected_hash[65], after_hash[65]; sqlite3 *db = NULL;
@@ -19310,6 +19385,7 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("retention", test_p1_ordinary_history_auto_vacuum_and_reclaim());
   RUN_CACHE_CASE("context", test_p2_onedrive_noise_filter());
   RUN_CACHE_CASE("context", test_candidate_live_size_query_failure_is_storage());
+  RUN_CACHE_CASE("retention", test_pressure_expiry_after_scan());
   RUN_CACHE_CASE("retention", test_pressure_continuation_postwrite_refusal(0));
   RUN_CACHE_CASE("retention", test_pressure_continuation_postwrite_refusal(1));
   /* This full-cost contract has its own 150-second CTest. Keep the default
