@@ -580,6 +580,7 @@ static struct {
   sqlite3_stmt *prior_bundle;
   sqlite3_stmt *insert_artifact;
   sqlite3_stmt *context_fact_lookup;
+  sqlite3_stmt *context_fact_snapshot;
   sqlite3_stmt *context_fact_insert;
   sqlite3_stmt *cmd_ref_lookup;
   sqlite3_stmt *cmd_fact_read;
@@ -661,6 +662,7 @@ static void cache_stmts_finalize_all(void) {
       &s_cached_stmts.prior_bundle,
       &s_cached_stmts.insert_artifact,
       &s_cached_stmts.context_fact_lookup,
+      &s_cached_stmts.context_fact_snapshot,
       &s_cached_stmts.context_fact_insert,
       &s_cached_stmts.cmd_ref_lookup,
       &s_cached_stmts.cmd_fact_read,
@@ -5797,7 +5799,14 @@ static void sqlite_free_prepared_context_artifacts(PreparedContextArtifacts *pre
 }
 
 static int sqlite_prepare_context_fact(const EdrBehaviorRecord *r,
-                                       PreparedContextArtifacts *prepared) {
+                                       PreparedContextArtifacts *prepared,
+                                       sqlite3_stmt **snapshot) {
+  /* Keep a row active even for a missing fact so all owner probes for one
+   * event share the same implicit SQLite read snapshot. A hit with a NULL
+   * manifest is invalid, not a missing fact. */
+  static const char snapshot_sql[] =
+      "SELECT f.manifest_template_json,f.fact_id FROM (SELECT ? AS id) x "
+      "LEFT JOIN context_facts f ON f.fact_id=x.id;";
   static const char sql[] =
       "SELECT manifest_template_json FROM context_facts WHERE fact_id=?;";
   sqlite3_stmt *st = NULL;
@@ -5819,14 +5828,22 @@ static int sqlite_prepare_context_fact(const EdrBehaviorRecord *r,
   }
   prepared->fact_insert = 0u;
   s_persistence_failure = EDR_EVIDENCE_FAILURE_STORAGE;
-  st = cache_stmt_get(&s_cached_stmts.context_fact_lookup, sql);
+  st = snapshot ? cache_stmt_get(&s_cached_stmts.context_fact_snapshot, snapshot_sql) :
+                  cache_stmt_get(&s_cached_stmts.context_fact_lookup, sql);
   if (!st) {
     set_error("prepare context fact replay lookup failed");
     return -1;
   }
-  bind_text(st, 1, prepared->fact_id);
+  if (sqlite3_bind_text(st, 1, prepared->fact_id, -1, SQLITE_TRANSIENT) != SQLITE_OK) {
+    set_error("bind context fact replay lookup failed");
+    cache_stmt_release(st);
+    return -1;
+  }
   step = sqlite3_step(st);
-  if (step == SQLITE_ROW) {
+  if ((snapshot && step == SQLITE_ROW && sqlite3_column_type(st, 1) == SQLITE_NULL) ||
+      (!snapshot && step == SQLITE_DONE)) {
+    prepared->fact_insert = 1u;
+  } else if (step == SQLITE_ROW) {
     const char *existing = (const char *)sqlite3_column_text(st, 0);
     if (!existing || strcmp(existing, prepared->manifest_template) != 0) {
       s_persistence_failure = EDR_EVIDENCE_FAILURE_INVALID;
@@ -5834,14 +5851,13 @@ static int sqlite_prepare_context_fact(const EdrBehaviorRecord *r,
       cache_stmt_release(st);
       return -1;
     }
-  } else if (step == SQLITE_DONE) {
-    prepared->fact_insert = 1u;
   } else {
     set_error("read context fact replay manifest failed");
     cache_stmt_release(st);
     return -1;
   }
-  cache_stmt_release(st);
+  if (snapshot) *snapshot = st;
+  else cache_stmt_release(st);
   return 0;
 }
 
@@ -5849,12 +5865,13 @@ static int sqlite_prepare_context_artifacts(const EdrBehaviorRecord *r,
                                             char candidate_ids[][160],
                                             uint32_t candidate_count,
                                             PreparedContextArtifacts *prepared) {
-  sqlite3_stmt *st = NULL;
+  sqlite3_stmt *st = NULL, *snapshot = NULL;
   if (!s_db || !r || !candidate_ids || candidate_count == 0u || !prepared) {
     return -1;
   }
   sqlite_free_prepared_context_refs(prepared);
-  if (sqlite_prepare_context_fact(r, prepared) != 0) goto fail;
+  int share_snapshot = candidate_count > 1u && sqlite3_get_autocommit(s_db);
+  if (sqlite_prepare_context_fact(r, prepared, share_snapshot ? &snapshot : NULL) != 0) goto fail;
   prepared->refs = (PreparedContextRef *)calloc(
       candidate_count, sizeof(PreparedContextRef));
   if (!prepared->refs) {
@@ -5873,7 +5890,10 @@ static int sqlite_prepare_context_artifacts(const EdrBehaviorRecord *r,
     if (!candidate_ids[i][0] ||
         artifact_id_with_source(r, candidate_ids[i], "post_context", prepared->source_identity,
                                 ref->artifact_id, sizeof(ref->artifact_id)) != 0) goto fail;
-    if (edr_context_store_bind_lookup(&s_context_store, st, ref->artifact_id) != 0) goto fail;
+    if (edr_context_store_bind_lookup(&s_context_store, st, ref->artifact_id) != 0) {
+      set_error(s_context_store.error);
+      goto fail;
+    }
     step = sqlite3_step(st);
     if (step == SQLITE_ROW) {
       const char *existing_candidate = (const char *)sqlite3_column_text(st, 0);
@@ -5909,10 +5929,17 @@ static int sqlite_prepare_context_artifacts(const EdrBehaviorRecord *r,
     ref->candidate_index = i;
     prepared->ref_count++;
   }
+  /* End the read before admission can run maintenance or start a writer. */
+  if (snapshot && sqlite3_step(snapshot) != SQLITE_DONE) {
+    set_error("finish context fact replay snapshot failed");
+    goto fail;
+  }
   edr_context_store_release_lookup(&s_context_store, st);
+  cache_stmt_release(snapshot);
   return 0;
 fail:
   edr_context_store_release_lookup(&s_context_store, st);
+  cache_stmt_release(snapshot);
   sqlite_free_prepared_context_artifacts(prepared);
   return -1;
 }
