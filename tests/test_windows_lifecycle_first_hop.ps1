@@ -33,6 +33,10 @@ try {
   . ([scriptblock]::Create([IO.File]::ReadAllText((Join-Path $RepoRoot 'scripts/Observe-LifecycleMaintenanceDrain.ps1'))))
   $legacy = '[self_protect] watchdog active=1 debugger=0 bus_pct=0 job_win=1 anti_debug_cfg=0 hw_hits=422 dropped=10'
   $line = $legacy + ' tick_ms=123000 pid=42 born_100ns=133700000000000001 capacity=8192 used=48 pushed=12345 ordinary_rejected=7 p0_rejected=3 cpu_100ns=456'
+  Check (Test-LifecycleLegacyWatchdog ($legacy+"`r")) 'recognize original CRLF watchdog status'
+  foreach ($extended in @($line, ($legacy + ' process_times_error=5'), $line.Replace(' tick_ms=123000',''))) {
+    Check (-not (Test-LifecycleLegacyWatchdog $extended)) 'extended or failed samples require a valid process identity'
+  }
   $cost = ' working_set=1048576 read_bytes=18446744074 write_bytes=1250'
   $flow = Get-LifecycleBusSample ($line+$cost) 42 133700000000000001 0 10
   Check ($flow.used -eq 48 -and $flow.popped -eq 12297 -and $flow.p0_rejected -eq 3 -and

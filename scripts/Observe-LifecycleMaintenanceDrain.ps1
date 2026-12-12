@@ -1,5 +1,11 @@
 # Optional diagnostics. The original percentage and rejection checks below
 # remain authoritative, including for older Agents without per-bus counters.
+function Test-LifecycleLegacyWatchdog([string]$Line) {
+  # 3.2.790 through 3.2.797 end at dropped. A process-times failure
+  # also lacks tick_ms, but must not qualify as a legacy sample.
+  return $Line -match ' hw_hits=\d+ dropped=\d+\s*$'
+}
+
 function Get-LifecycleBusSample([string]$Line, [long]$ProcessId, [long]$Born100ns,
     [int]$Percent, [long]$Dropped) {
   $fields = [ordered]@{}
@@ -92,10 +98,10 @@ function Invoke-LifecycleMaintenanceDrainObservation(
           $drops = [long]$Matches.drops
           $watchdog = $line.StartsWith('[self_protect] watchdog ')
           $sample = [ordered]@{elapsed_ms=$clock.ElapsedMilliseconds; bus_pct=$pct; dropped=$drops; watchdog=$watchdog}
-          if ($watchdog) {
+          if ($watchdog -and -not (Test-LifecycleLegacyWatchdog $line)) {
             $flow = Get-LifecycleBusSample $line $proc.Id $oldBirth.ToFileTimeUtc() $pct $drops
             if ($flow) { $sample['bus'] = $flow }
-            elseif ($line.Contains(' tick_ms=')) {
+            else {
               # A partial or foreign new-format sample cannot confirm readiness.
               $sample['bus_known'] = $false
               $samples.Add([pscustomobject]$sample)
