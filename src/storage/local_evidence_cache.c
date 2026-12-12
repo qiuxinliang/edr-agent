@@ -9525,20 +9525,30 @@ static int evidence_contains_ci(const char *haystack, const char *needle) {
   return 0;
 }
 
-static int evidence_text_has_high_signal(const EdrBehaviorRecord *r);
+/* Facts belong to one immutable record during one cache call. Retain no
+ * JSON tree or information about a previous process or record. */
+typedef struct {
+  int parsed;
+  int priority;
+  int positive;
+} EvidenceContextFacts;
+
+static int evidence_text_has_high_signal(const EdrBehaviorRecord *r, EvidenceContextFacts *facts);
 static int evidence_string_has_high_signal(const char *text);
-static int evidence_has_priority_or_high_confidence_context(const EdrBehaviorRecord *r);
+static int evidence_has_priority_or_high_confidence_context(const EdrBehaviorRecord *r,
+                                                             EvidenceContextFacts *facts);
 
 /* This runtime-generated cache adds no command or target evidence. Limit the
  * exclusion to the observed ordinary writer, exact system-profile object and
  * non-destructive operations; never turn the surrounding directory into an
  * evidence allowlist. P0 evaluation and upload policy are independent. */
-static int evidence_is_powershell_startup_cache_noise(const EdrBehaviorRecord *r) {
+static int evidence_is_powershell_startup_cache_noise(const EdrBehaviorRecord *r,
+                                                       EvidenceContextFacts *facts) {
   static const char object[] =
       "\\windows\\system32\\config\\systemprofile\\appdata\\local\\microsoft"
       "\\windows\\powershell\\startupprofiledata-noninteractive";
   if (!r || (r->type != EDR_EVENT_FILE_WRITE && r->type != EDR_EVENT_FILE_CREATE) ||
-      r->priority == 0u || evidence_has_priority_or_high_confidence_context(r) ||
+      r->priority == 0u || evidence_has_priority_or_high_confidence_context(r, facts) ||
       r->pmfe_snapshot[0] || r->cert_revoked_ancestor ||
       r->collector_evidence_gate[0] || r->source_truncated_fields[0] ||
       evidence_string_has_high_signal(r->cmdline) ||
@@ -9600,7 +9610,8 @@ static int evidence_path_prefix_equal(const char *a, const char *b, size_t len) 
   return 1;
 }
 
-static int evidence_is_agent_self_storage_write(const EdrBehaviorRecord *r) {
+static int evidence_is_agent_self_storage_write(const EdrBehaviorRecord *r,
+                                                 EvidenceContextFacts *facts) {
   if (!r || !r->pid || !r->file_path[0]) {
     return 0;
   }
@@ -9611,8 +9622,8 @@ static int evidence_is_agent_self_storage_write(const EdrBehaviorRecord *r) {
   if (!self_pid || r->pid != self_pid) {
     return 0;
   }
-  if (r->priority == 0u || evidence_has_priority_or_high_confidence_context(r) ||
-      evidence_text_has_high_signal(r) || r->pmfe_snapshot[0] ||
+  if (r->priority == 0u || evidence_has_priority_or_high_confidence_context(r, facts) ||
+      evidence_text_has_high_signal(r, facts) || r->pmfe_snapshot[0] ||
       r->cert_revoked_ancestor || r->collector_evidence_gate[0]) {
     return 0;
   }
@@ -9654,7 +9665,8 @@ static int evidence_ends_with_lower(const char *s, size_t len, const char *suffi
   return len >= slen && memcmp(s + len - slen, suffix, slen) == 0;
 }
 
-static int evidence_is_onedrive_internal_state_noise(const EdrBehaviorRecord *r) {
+static int evidence_is_onedrive_internal_state_noise(const EdrBehaviorRecord *r,
+                                                      EvidenceContextFacts *facts) {
   if (!r || (r->type != EDR_EVENT_FILE_CREATE && r->type != EDR_EVENT_FILE_WRITE)) {
     return 0;
   }
@@ -9662,8 +9674,8 @@ static int evidence_is_onedrive_internal_state_noise(const EdrBehaviorRecord *r)
     return 0;
   }
   if (r->priority == 0u ||
-      evidence_has_priority_or_high_confidence_context(r) ||
-      evidence_text_has_high_signal(r) ||
+      evidence_has_priority_or_high_confidence_context(r, facts) ||
+      evidence_text_has_high_signal(r, facts) ||
       r->pmfe_snapshot[0] ||
       r->cert_revoked_ancestor ||
       r->collector_evidence_gate[0]) {
@@ -9737,21 +9749,22 @@ static int evidence_is_onedrive_internal_state_noise(const EdrBehaviorRecord *r)
   return 0;
 }
 
-static int evidence_is_low_value_file_noise(const EdrBehaviorRecord *r) {
+static int evidence_is_low_value_file_noise(const EdrBehaviorRecord *r,
+                                             EvidenceContextFacts *facts) {
   if (!r || !is_file_event_type((uint32_t)r->type)) {
     return 0;
   }
-  if (evidence_is_agent_self_storage_write(r)) {
+  if (evidence_is_agent_self_storage_write(r, facts)) {
     return 1;
   }
   const char *path = r->file_path[0] ? r->file_path : r->exe_path;
   if (!path || !path[0]) {
     return 0;
   }
-  if (evidence_is_powershell_startup_cache_noise(r)) {
+  if (evidence_is_powershell_startup_cache_noise(r, facts)) {
     return 1;
   }
-  if (evidence_is_onedrive_internal_state_noise(r)) {
+  if (evidence_is_onedrive_internal_state_noise(r, facts)) {
     return 1;
   }
   if (evidence_contains_ci(path, ":WofCompressedData")) {
@@ -9841,13 +9854,9 @@ static int evidence_json_string_is(const cJSON *object, const char *name,
   return cJSON_IsString(value) && strcmp(value->valuestring, expected) == 0;
 }
 
-static int evidence_context_has_positive_signal(const char *context) {
-  if (!context || !context[0]) {
-    return 0;
-  }
-  cJSON *root = cJSON_ParseWithOpts(context, NULL, 1);
+static int evidence_context_has_positive_signal(const cJSON *root) {
+  if (!evidence_json_string_is(root, "schema", "agent_decision_v1")) return 0;
   int positive = 0;
-  if (!evidence_json_string_is(root, "schema", "agent_decision_v1")) goto done;
   const cJSON *engine = cJSON_GetObjectItemCaseSensitive(root, "engine_evidence");
   const cJSON *signals = cJSON_GetObjectItemCaseSensitive(engine, "signals");
   if (evidence_json_string_is(engine, "schema", "pmfe_result_v1") &&
@@ -9876,22 +9885,7 @@ static int evidence_context_has_positive_signal(const char *context) {
         cJSON_IsString(rule) && rule->valuestring[0] &&
         cJSON_IsNumber(score) && score->valuedouble >= 0.7 && score->valuedouble <= 1.0;
   }
-done:
-  cJSON_Delete(root);
   return positive;
-}
-
-static int evidence_fields_have_high_signal(const char *cmdline,
-                                            const char *script_snippet,
-                                            const char *detection_context) {
-  return evidence_string_has_high_signal(cmdline) ||
-         evidence_string_has_high_signal(script_snippet) ||
-         evidence_context_has_positive_signal(detection_context);
-}
-
-static int evidence_text_has_high_signal(const EdrBehaviorRecord *r) {
-  return r && evidence_fields_have_high_signal(
-                  r->cmdline, r->script_snippet, r->detection_context);
 }
 
 static int evidence_is_high_risk_port(uint32_t port) {
@@ -9914,37 +9908,82 @@ static int evidence_is_high_risk_port(uint32_t port) {
   return 0;
 }
 
-static int evidence_context_json_has_priority(const char *detection_context) {
-  if (!detection_context || !detection_context[0]) {
-    return 0;
-  }
+static int evidence_context_has_priority(const cJSON *root) {
   /* This is only a local-cache reservation. Severity and confidence do not
    * establish an alert or authorize transmission. Read exact typed fields so
    * quoted/unrelated JSON text cannot change the retention class. */
-  cJSON *root = cJSON_ParseWithOpts(detection_context, NULL, 1);
   const cJSON *confidence = cJSON_GetObjectItemCaseSensitive(root, "confidence");
-  int retain = evidence_json_string_is(root, "severity", "P0") ||
+  return evidence_json_string_is(root, "severity", "P0") ||
       evidence_json_string_is(root, "severity", "P1") ||
       evidence_json_string_is(root, "priority", "P0") ||
       evidence_json_string_is(root, "priority", "P1") ||
       (cJSON_IsNumber(confidence) && confidence->valuedouble >= 0.8 &&
        confidence->valuedouble <= 1.0);
+}
+
+static int evidence_context_json_has_priority(const char *context) {
+  if (!context || !context[0]) return 0;
+  cJSON *root = cJSON_ParseWithOpts(context, NULL, 1);
+  int retain = evidence_context_has_priority(root);
   cJSON_Delete(root);
   return retain;
 }
 
-static int evidence_has_priority_or_high_confidence_context(const EdrBehaviorRecord *r) {
-  return r && evidence_context_json_has_priority(r->detection_context);
+static void evidence_read_context_facts(const char *context, EvidenceContextFacts *facts) {
+  if (facts->parsed) return;
+  if (!context || !context[0]) {
+    facts->parsed = 1;
+    return;
+  }
+  cJSON *root = cJSON_ParseWithOpts(context, NULL, 1);
+  /* Preserve retries if allocation fails. The parser also reports malformed
+   * input via NULL, which must never supply trusted facts. */
+  if (!root) return;
+  facts->priority = evidence_context_has_priority(root);
+  facts->positive = evidence_context_has_positive_signal(root);
+  facts->parsed = 1;
+  cJSON_Delete(root);
+}
+
+static int evidence_fields_have_high_signal(const char *cmdline,
+                                            const char *script_snippet,
+                                            const char *context,
+                                            EvidenceContextFacts *facts) {
+  if (evidence_string_has_high_signal(cmdline) ||
+      evidence_string_has_high_signal(script_snippet)) return 1;
+  if (facts) {
+    evidence_read_context_facts(context, facts);
+    return facts->positive;
+  }
+  if (!context || !context[0]) return 0;
+  cJSON *root = cJSON_ParseWithOpts(context, NULL, 1);
+  int positive = evidence_context_has_positive_signal(root);
+  cJSON_Delete(root);
+  return positive;
+}
+
+static int evidence_text_has_high_signal(const EdrBehaviorRecord *r, EvidenceContextFacts *facts) {
+  return r && evidence_fields_have_high_signal(r->cmdline, r->script_snippet,
+                                                r->detection_context, facts);
+}
+
+static int evidence_has_priority_or_high_confidence_context(const EdrBehaviorRecord *r,
+                                                             EvidenceContextFacts *facts) {
+  if (!r) return 0;
+  if (!facts) return evidence_context_json_has_priority(r->detection_context);
+  evidence_read_context_facts(r->detection_context, facts);
+  return facts->priority;
 }
 
 /* Generic reads can dominate a live context window without adding process
  * ancestry or action evidence.  They retain a bounded best-effort pool while
  * process, registry, network, file mutation, and explicitly high-confidence
  * records consume a separate alert-context reservation. */
-static EvidenceWriteClass evidence_context_write_class(const EdrBehaviorRecord *r) {
+static EvidenceWriteClass evidence_context_write_class(const EdrBehaviorRecord *r,
+                                                        EvidenceContextFacts *facts) {
   if (r && r->type == EDR_EVENT_FILE_READ &&
-      !evidence_has_priority_or_high_confidence_context(r) &&
-      !evidence_text_has_high_signal(r)) {
+      !evidence_has_priority_or_high_confidence_context(r, facts) &&
+      !evidence_text_has_high_signal(r, facts)) {
     return EVIDENCE_WRITE_ORDINARY_CONTEXT;
   }
   return EVIDENCE_WRITE_CRITICAL_CONTEXT;
@@ -9977,8 +10016,8 @@ static int evidence_is_high_signal_record(const EdrBehaviorRecord *r,
   if (is_alert_context) return 1;
   if (!r) return 0;
   return r->priority == 0u ||
-         evidence_has_priority_or_high_confidence_context(r) ||
-         evidence_text_has_high_signal(r) ||
+         evidence_has_priority_or_high_confidence_context(r, NULL) ||
+         evidence_text_has_high_signal(r, NULL) ||
          r->pmfe_snapshot[0] != '\0' ||
          r->cert_revoked_ancestor != 0u ||
          r->collector_evidence_gate[0] != '\0' ||
@@ -9994,8 +10033,8 @@ static int evidence_is_routine_non_alert_candidate(const EdrBehaviorRecord *r,
                                                    int is_alert_context) {
   if (!r || is_alert_context) return 0;
   if (r->priority == 0u ||
-      evidence_has_priority_or_high_confidence_context(r) ||
-      evidence_text_has_high_signal(r) ||
+      evidence_has_priority_or_high_confidence_context(r, NULL) ||
+      evidence_text_has_high_signal(r, NULL) ||
       r->pmfe_snapshot[0] != '\0' ||
       r->cert_revoked_ancestor != 0u ||
       r->collector_evidence_gate[0] != '\0') {
@@ -10087,7 +10126,8 @@ static int evidence_checknetisolation_standard_path(const EdrBehaviorRecord *r) 
          evidence_contains_ci(r->cmdline, "/Windows/SysWOW64/CheckNetIsolation.exe");
 }
 
-static int evidence_is_checknetisolation_standard_noise(const EdrBehaviorRecord *r) {
+static int evidence_is_checknetisolation_standard_noise(const EdrBehaviorRecord *r,
+                                                         EvidenceContextFacts *facts) {
   if (!r) {
     return 0;
   }
@@ -10101,26 +10141,27 @@ static int evidence_is_checknetisolation_standard_noise(const EdrBehaviorRecord 
   if (!evidence_checknetisolation_standard_path(r)) {
     return 0;
   }
-  if (evidence_text_has_high_signal(r) || evidence_is_high_risk_port(r->net_dport)) {
+  if (evidence_text_has_high_signal(r, facts) || evidence_is_high_risk_port(r->net_dport)) {
     return 0;
   }
   return 1;
 }
 
-static int evidence_should_store_record(const EdrBehaviorRecord *r) {
+static int evidence_should_store_record(const EdrBehaviorRecord *r,
+                                         EvidenceContextFacts *facts) {
   if (!r) {
     return 0;
   }
-  if (evidence_has_priority_or_high_confidence_context(r)) {
+  if (evidence_has_priority_or_high_confidence_context(r, facts)) {
     return 1;
   }
-  if (evidence_is_low_value_file_noise(r)) {
+  if (evidence_is_low_value_file_noise(r, facts)) {
     return 0;
   }
-  if (evidence_is_checknetisolation_standard_noise(r)) {
+  if (evidence_is_checknetisolation_standard_noise(r, facts)) {
     return 0;
   }
-  if (evidence_file_event_has_weak_fields(r) && !evidence_text_has_high_signal(r)) {
+  if (evidence_file_event_has_weak_fields(r) && !evidence_text_has_high_signal(r, facts)) {
     return 0;
   }
   switch (r->type) {
@@ -10136,7 +10177,7 @@ static int evidence_should_store_record(const EdrBehaviorRecord *r) {
     return edr_windows_event_policy_should_persist(r);
   case EDR_EVENT_NET_CONNECT:
   case EDR_EVENT_NET_LISTEN:
-    return evidence_is_high_risk_port(r->net_dport) || evidence_text_has_high_signal(r);
+    return evidence_is_high_risk_port(r->net_dport) || evidence_text_has_high_signal(r, facts);
   case EDR_EVENT_SCRIPT_POWERSHELL:
     return 0;
   case EDR_EVENT_SCRIPT_WMI:
@@ -10154,14 +10195,15 @@ static int evidence_should_store_record(const EdrBehaviorRecord *r) {
   case EDR_EVENT_AUTH_LOGIN:
     return r->logon_id[0] != '\0' || r->user_sid[0] != '\0';
   case EDR_EVENT_PROCESS_CREATE:
-    return evidence_text_has_high_signal(r);
+    return evidence_text_has_high_signal(r, facts);
   default:
     return 0;
   }
 }
 
 int edr_local_evidence_cache_is_candidate(const EdrBehaviorRecord *r) {
-  return evidence_should_store_record(r);
+  EvidenceContextFacts facts = {0};
+  return evidence_should_store_record(r, &facts);
 }
 
 static int same_context_scope(const ContextWindowSlot *w,
@@ -10708,7 +10750,7 @@ static int sqlite_recover_context_windows(void) {
     sqlite3_int64 alert_protect = sqlite3_column_int64(st, 7);
     int rec_high_signal = alert_protect > 0 ||
         evidence_context_json_has_priority(det_ctx) ||
-        evidence_fields_have_high_signal(cmdline, "", det_ctx) ||
+        evidence_fields_have_high_signal(cmdline, "", det_ctx, NULL) ||
         cand_type == EDR_EVENT_PROTOCOL_SHELLCODE ||
         cand_type == EDR_EVENT_WEBSHELL_DETECTED ||
         cand_type == EDR_EVENT_PMFE_SCAN_RESULT ||
@@ -10717,7 +10759,7 @@ static int sqlite_recover_context_windows(void) {
         cand_type == EDR_EVENT_DEFENDER_ALERT;
     int rec_routine = alert_protect <= 0 &&
         !evidence_context_json_has_priority(det_ctx) &&
-        !evidence_fields_have_high_signal(cmdline, "", det_ctx) &&
+        !evidence_fields_have_high_signal(cmdline, "", det_ctx, NULL) &&
         !evidence_is_non_routine_candidate_type(cand_type);
     sqlite3_finalize(st);
     int terminal_only = first_error[0] && !retrying;
@@ -11267,7 +11309,8 @@ static int evidence_is_local_windows_drive_path(const char *path) {
 
 /* Pre-lock DS-8 check: runs BEFORE evidence_cache_lock(). Calls only leaf
  * s_self_storage_dir_lock via evidence_is_agent_self_storage_write(). */
-static int evidence_should_bind_file_id_prelock(const EdrBehaviorRecord *r) {
+static int evidence_should_bind_file_id_prelock(const EdrBehaviorRecord *r,
+                                                 EvidenceContextFacts *facts) {
   if (!r || r->file_key != 0u || !r->file_path[0]) return 0;
   const char *oh = getenv("EDR_ORDINARY_HISTORY");
   if (!oh || strcmp(oh, "1") != 0) return 0;
@@ -11277,7 +11320,7 @@ static int evidence_should_bind_file_id_prelock(const EdrBehaviorRecord *r) {
     return 0;
   }
   if (!evidence_is_local_windows_drive_path(r->file_path)) return 0;
-  if (evidence_is_agent_self_storage_write(r)) return 0;
+  if (evidence_is_agent_self_storage_write(r, facts)) return 0;
   return 1;
 }
 
@@ -11291,9 +11334,10 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
   const EvidenceProcessGeneration registry_actor = registry_content_eligible(r) ?
       registry_content_prepare_actor(r) : (EvidenceProcessGeneration){0};
 #endif
+  EvidenceContextFacts context_facts = {0};
   uint64_t resolved_file_key = 0u;
 #if defined(EDR_HAVE_SQLITE)
-  if (evidence_should_bind_file_id_prelock(r)) {
+  if (evidence_should_bind_file_id_prelock(r, &context_facts)) {
 #ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
     if (s_test_file_key_resolver) {
       (void)s_test_file_key_resolver(r->file_path, &resolved_file_key);
@@ -11313,8 +11357,8 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
 #if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_REGISTRY_CONTENT_PILOT)
   if (generation_bound(&registry_actor)) registry_content_capture(r, &registry_actor);
 #endif
-  int store_candidate = evidence_should_store_record(r);
-  int low_value_file_noise = evidence_is_low_value_file_noise(r);
+  int store_candidate = evidence_should_store_record(r, &context_facts);
+  int low_value_file_noise = evidence_is_low_value_file_noise(r, &context_facts);
   char candidate_id[160] = "";
   if (store_candidate) {
     s_status.candidate_requests++;
@@ -11340,7 +11384,7 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
         context_candidate_ids, context_candidate_count, candidate_id);
   }
   int store_context = context_candidate_count != 0u;
-  EvidenceWriteClass context_write_class = evidence_context_write_class(r);
+  EvidenceWriteClass context_write_class = evidence_context_write_class(r, &context_facts);
   uint32_t pre_count = 0;
   int activation_gap = 0;
   int64_t post_until_ns = 0;

@@ -1376,27 +1376,42 @@ static void set_suppression(EdrDetectionDecision *out, float score_before, const
   }
 }
 
-static void json_cat(char *dst, size_t cap, const char *fmt, ...) {
-  if (!dst || cap == 0u) {
-    return;
-  }
-  size_t used = strlen(dst);
-  if (used + 1u >= cap) {
+/* One cursor per document. A full buffer stays NUL-terminated at cap-1,
+ * so the caller still takes the whole-field projection path on overflow. */
+typedef struct {
+  char *data;
+  size_t cap;
+  size_t used;
+} ContextWriter;
+
+static void json_cat(ContextWriter *w, const char *fmt, ...) {
+  size_t room = w->cap - w->used;
+  if (room <= 1u) return;
+  char *tail = w->data + w->used;
+  if (!strchr(fmt, '%')) {
+    size_t n = strlen(fmt);
+    if (n >= room) n = room - 1u;
+    memcpy(tail, fmt, n);
+    tail[n] = '\0';
+    w->used += n;
     return;
   }
   va_list ap;
   va_start(ap, fmt);
-  (void)vsnprintf(dst + used, cap - used, fmt, ap);
+  int n = vsnprintf(tail, room, fmt, ap);
   va_end(ap);
-}
-
-static void json_char(char *dst, size_t cap, char c) {
-  size_t used = strlen(dst);
-  if (used + 1u >= cap) {
+  if (n < 0) {
+    tail[room - 1u] = '\0';
+    w->used += strlen(tail);
     return;
   }
-  dst[used] = c;
-  dst[used + 1u] = '\0';
+  w->used += (size_t)n < room ? (size_t)n : room - 1u;
+}
+
+static void json_char(ContextWriter *w, char c) {
+  if (w->used + 1u >= w->cap) return;
+  w->data[w->used++] = c;
+  w->data[w->used] = '\0';
 }
 
 static size_t json_utf8_sequence_length(const unsigned char *s) {
@@ -1430,17 +1445,17 @@ static int json_utf8_valid(const char *s) {
   return 1;
 }
 
-static void json_str(char *dst, size_t cap, const char *s, size_t max_chars) {
-  json_char(dst, cap, '"');
+static void json_str(ContextWriter *w, const char *s, size_t max_chars) {
+  json_char(w, '"');
   if (!s) {
     s = "";
   }
   size_t emitted = 0u;
-  while (*s && emitted < max_chars) {
+  while (*s && emitted < max_chars && w->used + 1u < w->cap) {
     const unsigned char *u = (const unsigned char *)s;
     size_t sequence_length = json_utf8_sequence_length(u);
     if (sequence_length == 0u) {
-      json_cat(dst, cap, "\\ufffd");
+      json_cat(w, "\\ufffd");
       s++;
       emitted++;
       continue;
@@ -1448,30 +1463,30 @@ static void json_str(char *dst, size_t cap, const char *s, size_t max_chars) {
     if (emitted + sequence_length > max_chars) break;
     unsigned char c = *u;
     if (c == '"' || c == '\\') {
-      json_char(dst, cap, '\\');
-      json_char(dst, cap, (char)c);
+      json_char(w, '\\');
+      json_char(w, (char)c);
     } else if (c < 0x20u) {
       static const char hex[] = "0123456789abcdef";
-      json_cat(dst, cap, "\\u00%c%c", hex[c >> 4u], hex[c & 0x0fu]);
+      json_cat(w, "\\u00%c%c", hex[c >> 4u], hex[c & 0x0fu]);
     } else {
       for (size_t i = 0u; i < sequence_length; i++) {
-        json_char(dst, cap, s[i]);
+        json_char(w, s[i]);
       }
     }
     s += sequence_length;
     emitted += sequence_length;
   }
-  json_char(dst, cap, '"');
+  json_char(w, '"');
 }
 
-static void json_record_str(char *dst, size_t cap, const char *s,
+static void json_record_str(ContextWriter *w, const char *s,
                             size_t placeholder_limit, int complete) {
-  json_str(dst, cap, s, complete ? (size_t)-1 : placeholder_limit);
+  json_str(w, s, complete ? (size_t)-1 : placeholder_limit);
 }
 
 /* 把逗号分隔的 reason 串序列化为 JSON 字符串数组：a,b,c -> ["a","b","c"]。 */
-static void json_reason_array(char *dst, size_t cap, const char *csv) {
-  json_char(dst, cap, '[');
+static void json_reason_array(ContextWriter *w, const char *csv) {
+  json_char(w, '[');
   const char *p = csv ? csv : "";
   char tok[96];
   int first = 1;
@@ -1491,12 +1506,12 @@ static void json_reason_array(char *dst, size_t cap, const char *csv) {
       continue;
     }
     if (!first) {
-      json_char(dst, cap, ',');
+      json_char(w, ',');
     }
-    json_str(dst, cap, tok, sizeof(tok));
+    json_str(w, tok, sizeof(tok));
     first = 0;
   }
-  json_char(dst, cap, ']');
+  json_char(w, ']');
 }
 
 static int detail_value(const char *text, const char *key, char *out, size_t cap) {
@@ -1539,12 +1554,12 @@ static const char *engine_name(const EdrBehaviorRecord *r) {
   return "p0_rule";
 }
 
-static void build_recommended_forensics(char *dst, size_t cap, const EdrBehaviorRecord *r, const EdrDetectionDecision *d,
+static void build_recommended_forensics(ContextWriter *w, const EdrBehaviorRecord *r, const EdrDetectionDecision *d,
                                         const EdrDetectionTrigger *t) {
   int first = 1;
 #define ADD_ACTION(name)                          \
   do {                                            \
-    json_cat(dst, cap, "%s\"%s\"", first ? "" : ",", name); \
+    json_cat(w, "%s\"%s\"", first ? "" : ",", name); \
     first = 0;                                    \
   } while (0)
   ADD_ACTION("process_tree");
@@ -1598,6 +1613,7 @@ static void build_recommended_forensics(char *dst, size_t cap, const EdrBehavior
 static void build_detection_context_full(EdrBehaviorRecord *r, const EdrDetectionDecision *d,
                                          const EdrDetectionTrigger *t, char *context,
                                          size_t context_capacity, int complete_record_text) {
+  ContextWriter writer = {context, context_capacity, 0u};
   context[0] = '\0';
   char evidence_detector[48];
   char evidence_rule[96];
@@ -1868,90 +1884,90 @@ static void build_detection_context_full(EdrBehaviorRecord *r, const EdrDetectio
   detail_value(r->script_snippet, "pmfe_status", pmfe_status, sizeof(pmfe_status));
   detail_value(r->script_snippet, "pmfe_verdict", pmfe_verdict, sizeof(pmfe_verdict));
   detail_value(r->script_snippet, "followup_only", pmfe_followup, sizeof(pmfe_followup));
-  json_cat(context, context_capacity,
+  json_cat(&writer,
            "{\"engine\":");
-  json_str(context, context_capacity, engine_name(r), 48u);
+  json_str(&writer, engine_name(r), 48u);
   if (r->type == EDR_EVENT_PROCESS_INJECT || r->type == EDR_EVENT_THREAD_CREATE_REMOTE) {
-    json_cat(context, context_capacity, ",\"event_type\":");
-    json_str(context, context_capacity,
+    json_cat(&writer, ",\"event_type\":");
+    json_str(&writer,
              r->type == EDR_EVENT_PROCESS_INJECT ? "process_inject" : "remote_thread_create", 32u);
   } else if (r->type == EDR_EVENT_DRIVER_LOAD && r->syscall_sensor[0]) {
-    json_cat(context, context_capacity, ",\"event_type\":\"driver_load\"");
+    json_cat(&writer, ",\"event_type\":\"driver_load\"");
   }
-  json_cat(context, context_capacity,
+  json_cat(&writer,
            ",\"rule_id\":\"" EDR_DETECTION_DECISION_RULE_ID "\",\"confidence\":%.3f,\"suppressed\":%s,\"reason\":",
            d->confidence, d->suppress ? "true" : "false");
-  json_str(context, context_capacity, d->reason, 220u);
-  json_cat(context, context_capacity,
+  json_str(&writer, d->reason, 220u);
+  json_cat(&writer,
            ",\"event_quality\":{\"score\":%u,\"suppression_score\":%u,\"selection_action\":",
            (unsigned)d->event_quality_score, (unsigned)d->suppression_score);
-  json_str(context, context_capacity, d->selection_action, 16u);
-  json_cat(context, context_capacity, ",\"signal_reasons\":");
-  json_reason_array(context, context_capacity, d->signal_reasons);
-  json_cat(context, context_capacity, ",\"noise_reasons\":");
-  json_reason_array(context, context_capacity, d->noise_reasons);
-  json_cat(context, context_capacity, "}");
-  json_cat(context, context_capacity,
+  json_str(&writer, d->selection_action, 16u);
+  json_cat(&writer, ",\"signal_reasons\":");
+  json_reason_array(&writer, d->signal_reasons);
+  json_cat(&writer, ",\"noise_reasons\":");
+  json_reason_array(&writer, d->noise_reasons);
+  json_cat(&writer, "}");
+  json_cat(&writer,
            ",\"process\":{\"pid\":%u,\"name\":", r->pid);
-  json_record_str(context, context_capacity, r->process_name, 96u, complete_record_text);
-  json_cat(context, context_capacity, ",\"path\":");
-  json_record_str(context, context_capacity, r->exe_path, 220u, complete_record_text);
-  json_cat(context, context_capacity, ",\"cmdline\":");
-  json_record_str(context, context_capacity, r->cmdline, 360u, complete_record_text);
-  json_cat(context, context_capacity,
+  json_record_str(&writer, r->process_name, 96u, complete_record_text);
+  json_cat(&writer, ",\"path\":");
+  json_record_str(&writer, r->exe_path, 220u, complete_record_text);
+  json_cat(&writer, ",\"cmdline\":");
+  json_record_str(&writer, r->cmdline, 360u, complete_record_text);
+  json_cat(&writer,
            ",\"parent_pid\":%u,\"parent_name\":", r->ppid);
-  json_record_str(context, context_capacity, r->parent_name, 96u, complete_record_text);
-  json_cat(context, context_capacity, "},\"file\":{\"path\":");
-  json_record_str(context, context_capacity, r->file_path[0] ? r->file_path : r->exe_path,
+  json_record_str(&writer, r->parent_name, 96u, complete_record_text);
+  json_cat(&writer, "},\"file\":{\"path\":");
+  json_record_str(&writer, r->file_path[0] ? r->file_path : r->exe_path,
                   220u, complete_record_text);
   if (r->file_old_path[0]) {
-    json_cat(context, context_capacity, ",\"old_path\":");
-    json_record_str(context, context_capacity, r->file_old_path, 220u, complete_record_text);
+    json_cat(&writer, ",\"old_path\":");
+    json_record_str(&writer, r->file_old_path, 220u, complete_record_text);
   }
-  json_cat(context, context_capacity, ",\"sha256\":");
-  json_record_str(context, context_capacity, r->exe_hash, 80u, complete_record_text);
-  json_cat(context, context_capacity,
+  json_cat(&writer, ",\"sha256\":");
+  json_record_str(&writer, r->exe_hash, 80u, complete_record_text);
+  json_cat(&writer,
            ",\"old_ext\":");
-  json_str(context, context_capacity, old_ext_buf, 24u);
-  json_cat(context, context_capacity, ",\"new_ext\":");
-  json_str(context, context_capacity, new_ext_buf, 24u);
-  json_cat(context, context_capacity,
+  json_str(&writer, old_ext_buf, 24u);
+  json_cat(&writer, ",\"new_ext\":");
+  json_str(&writer, new_ext_buf, 24u);
+  json_cat(&writer,
            ",\"extension_changed\":%s,\"content_entropy\":%.2f,\"content_sample_bytes\":%ld,"
            "\"path_entropy\":%.2f,\"signed\":null,\"signature_trust\":{\"status\":",
            extension_changed ? "true" : "false",
            content_entropy_buf[0] ? strtod(content_entropy_buf, NULL) : 0.0,
            content_sample_bytes_buf[0] ? strtol(content_sample_bytes_buf, NULL, 10) : 0L,
            path_entropy_buf[0] ? strtod(path_entropy_buf, NULL) : 0.0);
-  json_str(context, context_capacity,
+  json_str(&writer,
            signature_status_buf[0] ? signature_status_buf : (r->cert_revoked_ancestor ? "revoked_ancestor" : "unknown"),
            80u);
-  json_cat(context, context_capacity, ",\"signer\":");
-  json_str(context, context_capacity, signer_buf, 150u);
-  json_cat(context, context_capacity,
+  json_cat(&writer, ",\"signer\":");
+  json_str(&writer, signer_buf, 150u);
+  json_cat(&writer,
            ",\"signer_allowlisted\":%s,\"cert_revoked_ancestor\":%s}},\"network\":{\"remote_url\":",
            ransom_signer_allowlisted ? "true" : "false", r->cert_revoked_ancestor ? "true" : "false");
-  json_record_str(context, context_capacity, r->dns_query, 180u, complete_record_text);
-  json_cat(context, context_capacity, ",\"remote_ip\":");
-  json_record_str(context, context_capacity, r->net_dst, 64u, complete_record_text);
-  json_cat(context, context_capacity,
+  json_record_str(&writer, r->dns_query, 180u, complete_record_text);
+  json_cat(&writer, ",\"remote_ip\":");
+  json_record_str(&writer, r->net_dst, 64u, complete_record_text);
+  json_cat(&writer,
            ",\"dst_port\":%u},\"registry\":{\"key\":",
            r->net_dport);
-  json_record_str(context, context_capacity, r->reg_key_path, 220u, complete_record_text);
-  json_cat(context, context_capacity, ",\"value_name\":");
-  json_record_str(context, context_capacity, r->reg_value_name, 120u, complete_record_text);
-  json_cat(context, context_capacity, ",\"value_data\":");
-  json_record_str(context, context_capacity, r->reg_value_data, 260u, complete_record_text);
-  json_cat(context, context_capacity, ",\"old_value_data\":");
-  json_record_str(context, context_capacity, r->reg_old_value_data, 260u, complete_record_text);
-  json_cat(context, context_capacity, ",\"op\":");
-  json_record_str(context, context_capacity, r->reg_op, 48u, complete_record_text);
-  json_cat(context, context_capacity, ",\"source\":");
-  json_record_str(context, context_capacity, r->reg_source, 48u, complete_record_text);
-  json_cat(context, context_capacity, ",\"attribution\":");
-  json_record_str(context, context_capacity, r->reg_attribution, 32u, complete_record_text);
-  json_cat(context, context_capacity, ",\"detail_status\":");
-  json_record_str(context, context_capacity, r->reg_detail_status, 48u, complete_record_text);
-  json_cat(context, context_capacity,
+  json_record_str(&writer, r->reg_key_path, 220u, complete_record_text);
+  json_cat(&writer, ",\"value_name\":");
+  json_record_str(&writer, r->reg_value_name, 120u, complete_record_text);
+  json_cat(&writer, ",\"value_data\":");
+  json_record_str(&writer, r->reg_value_data, 260u, complete_record_text);
+  json_cat(&writer, ",\"old_value_data\":");
+  json_record_str(&writer, r->reg_old_value_data, 260u, complete_record_text);
+  json_cat(&writer, ",\"op\":");
+  json_record_str(&writer, r->reg_op, 48u, complete_record_text);
+  json_cat(&writer, ",\"source\":");
+  json_record_str(&writer, r->reg_source, 48u, complete_record_text);
+  json_cat(&writer, ",\"attribution\":");
+  json_record_str(&writer, r->reg_attribution, 32u, complete_record_text);
+  json_cat(&writer, ",\"detail_status\":");
+  json_record_str(&writer, r->reg_detail_status, 48u, complete_record_text);
+  json_cat(&writer,
            "},\"signals\":{\"remote\":%s,\"connection_scope\":\"%s\",\"suspicious_parent\":%s,\"allowlisted_path\":%s,"
            "\"cert_revoked_ancestor\":%s,\"script_sensor\":%s,\"tls_anomaly\":%s,"
            "\"ransom_behavior\":%s,\"ransom_canary\":%s,\"ransom_counter_allowlisted\":%s,"
@@ -1974,27 +1990,27 @@ static void build_detection_context_full(EdrBehaviorRecord *r, const EdrDetectio
            persistence ? "true" : "false", silverfox ? "true" : "false", rmm_policy ? "true" : "false",
            fp_feedback ? "true" : "false",
            d->context_correlated ? "true" : "false");
-  json_cat(context, context_capacity,
+  json_cat(&writer,
            "\"ransom_control\":{\"version\":");
-  json_str(context, context_capacity, EDR_RANSOM_CONTROL_VERSION, 40u);
-  json_cat(context, context_capacity,
+  json_str(&writer, EDR_RANSOM_CONTROL_VERSION, 40u);
+  json_cat(&writer,
            ",\"phase\":\"%s\",\"kind\":",
            ransom_canary ? "p0" : (ransom_chain.score >= chain_p0_score ? "p0" :
            (ransom_chain.score >= chain_candidate_score ? "candidate" :
             (ransom_note ? "single_note_observed" : "baseline"))));
   if (ransomware_kind_buf[0]) {
-    json_str(context, context_capacity, ransomware_kind_buf, 64u);
+    json_str(&writer, ransomware_kind_buf, 64u);
   } else if (ransom_canary) {
-    json_str(context, context_capacity, "DETERMINISTIC_ENCRYPTION", 64u);
+    json_str(&writer, "DETERMINISTIC_ENCRYPTION", 64u);
   } else if (ransom_chain.score >= chain_p0_score) {
     /* A high-scoring precursor chain does not prove file encryption. */
-    json_str(context, context_capacity, "ENCRYPTION_SUSPECTED", 64u);
+    json_str(&writer, "ENCRYPTION_SUSPECTED", 64u);
   } else if (ransom_burst || ransom_chain.score >= chain_candidate_score) {
-    json_str(context, context_capacity, "ENCRYPTION_SUSPECTED", 64u);
+    json_str(&writer, "ENCRYPTION_SUSPECTED", 64u);
   } else {
-    json_str(context, context_capacity, "", 64u);
+    json_str(&writer, "", 64u);
   }
-  json_cat(context, context_capacity,
+  json_cat(&writer,
            ",\"severity\":%ld,\"canary\":%s,\"allowlisted\":%s,\"counter_suppressed\":%s,"
            "\"file_rate_per_min\":%.0f,\"ext_count\":%ld,\"dir_count\":%ld,"
            "\"extension_changed\":%s,\"old_ext\":",
@@ -2008,10 +2024,10 @@ static void build_detection_context_full(EdrBehaviorRecord *r, const EdrDetectio
            ext_burst_buf[0] ? strtol(ext_burst_buf, NULL, 10) : 0L,
            dir_burst_buf[0] ? strtol(dir_burst_buf, NULL, 10) : 0L,
            extension_changed ? "true" : "false");
-  json_str(context, context_capacity, old_ext_buf, 24u);
-  json_cat(context, context_capacity, ",\"new_ext\":");
-  json_str(context, context_capacity, new_ext_buf, 24u);
-  json_cat(context, context_capacity,
+  json_str(&writer, old_ext_buf, 24u);
+  json_cat(&writer, ",\"new_ext\":");
+  json_str(&writer, new_ext_buf, 24u);
+  json_cat(&writer,
            ",\"evidence_version\":%ld,\"file_event_count\":%ld,\"unique_file_count\":%ld,"
            "\"sampled_file_count\":%ld,\"content_changed_file_count\":%ld,"
            "\"tracking_saturated\":%s,\"content_entropy_deferred\":%s,\"confirmation_basis\":",
@@ -2022,13 +2038,13 @@ static void build_detection_context_full(EdrBehaviorRecord *r, const EdrDetectio
            content_changed_file_count_buf[0] ? strtol(content_changed_file_count_buf, NULL, 10) : 0L,
            has_ci(r->script_snippet, "ransom_tracking_saturated=1") ? "true" : "false",
            has_ci(r->script_snippet, "content_entropy_deferred=1") ? "true" : "false");
-  json_str(context, context_capacity, confirmation_basis_buf, 32u);
+  json_str(&writer, confirmation_basis_buf, 32u);
   if (content_sample_regions_buf[0]) {
-    json_cat(context, context_capacity, ",\"content_sample_regions\":%ld,\"content_sample_file_bytes\":",
+    json_cat(&writer, ",\"content_sample_regions\":%ld,\"content_sample_file_bytes\":",
              strtol(content_sample_regions_buf, NULL, 10));
-    json_str(context, context_capacity, content_sample_file_bytes_buf, 32u);
+    json_str(&writer, content_sample_file_bytes_buf, 32u);
   }
-  json_cat(context, context_capacity,
+  json_cat(&writer,
            ",\"entropy_delta\":%.2f,\"high_entropy_ratio\":%.2f,"
            "\"content_entropy\":%.2f,\"content_sample_bytes\":%ld,\"path_entropy\":%.2f,"
            "\"signer_allowlisted\":%s,\"tree_root_pid\":%u,"
@@ -2051,112 +2067,112 @@ static void build_detection_context_full(EdrBehaviorRecord *r, const EdrDetectio
            (unsigned)tree_root_pid);
   if (d->suppress) {
     float before = d->confidence_before_suppression > 0.0f ? d->confidence_before_suppression : d->confidence;
-    json_cat(context, context_capacity,
+    json_cat(&writer,
              "\"suppression\":{\"matched\":true,\"reason\":");
-    json_str(context, context_capacity, d->suppression_reason, 96u);
-    json_cat(context, context_capacity,
+    json_str(&writer, d->suppression_reason, 96u);
+    json_cat(&writer,
              ",\"confidence_before\":%.3f,\"confidence_after\":%.3f,\"policy_version\":",
              before, d->confidence);
-    json_str(context, context_capacity, d->suppression_policy_version, 64u);
-    json_cat(context, context_capacity, ",\"policy_source\":");
-    json_str(context, context_capacity, getenv("EDR_DETECTION_POLICY_SOURCE"), 64u);
-    json_cat(context, context_capacity, ",\"audit_id\":");
-    json_str(context, context_capacity, getenv("EDR_DETECTION_POLICY_AUDIT_ID"), 96u);
-    json_cat(context, context_capacity,
+    json_str(&writer, d->suppression_policy_version, 64u);
+    json_cat(&writer, ",\"policy_source\":");
+    json_str(&writer, getenv("EDR_DETECTION_POLICY_SOURCE"), 64u);
+    json_cat(&writer, ",\"audit_id\":");
+    json_str(&writer, getenv("EDR_DETECTION_POLICY_AUDIT_ID"), 96u);
+    json_cat(&writer,
              ",\"hit_count\":%u,\"rollback_available\":%s,\"rollback_version\":",
              d->suppression_hit_count, d->suppression_rollback_version[0] ? "true" : "false");
-    json_str(context, context_capacity, d->suppression_rollback_version, 64u);
-    json_cat(context, context_capacity, "},");
+    json_str(&writer, d->suppression_rollback_version, 64u);
+    json_cat(&writer, "},");
   }
-  json_cat(context, context_capacity, "\"detection_profile\":{\"name\":");
-  json_str(context, context_capacity, t ? t->profile_name : "", 48u);
-  json_cat(context, context_capacity, ",\"rmm_policy_version\":");
-  json_str(context, context_capacity, rmm_policy_version ? rmm_policy_version : "", 64u);
-  json_cat(context, context_capacity, ",\"false_positive_policy_version\":");
-  json_str(context, context_capacity, fp_policy_version ? fp_policy_version : "", 64u);
-  json_cat(context, context_capacity,
+  json_cat(&writer, "\"detection_profile\":{\"name\":");
+  json_str(&writer, t ? t->profile_name : "", 48u);
+  json_cat(&writer, ",\"rmm_policy_version\":");
+  json_str(&writer, rmm_policy_version ? rmm_policy_version : "", 64u);
+  json_cat(&writer, ",\"false_positive_policy_version\":");
+  json_str(&writer, fp_policy_version ? fp_policy_version : "", 64u);
+  json_cat(&writer,
            "},\"detection_trigger\":{\"pmfe_scan\":%s,\"single_process_minidump\":%s,"
            "\"targeted_files\":%s,\"ioc_lookup\":%s,\"reason\":",
            (t && t->pmfe_scan) ? "true" : "false",
            (t && t->single_process_minidump) ? "true" : "false",
            (t && t->targeted_files) ? "true" : "false",
            (t && t->ioc_lookup) ? "true" : "false");
-  json_str(context, context_capacity, t ? t->reason : "", 180u);
-  json_cat(context, context_capacity, "},\"engine_evidence\":{");
+  json_str(&writer, t ? t->reason : "", 180u);
+  json_cat(&writer, "},\"engine_evidence\":{");
   if (r->type == EDR_EVENT_PROTOCOL_SHELLCODE) {
-    json_cat(context, context_capacity, "\"schema\":\"shellcode_result_v1\",\"alert_id\":");
-    json_str(context, context_capacity, evidence_alert_id, 64u);
-    json_cat(context, context_capacity, ",\"flow\":{\"src\":");
-    json_record_str(context, context_capacity, r->net_src, 64u, complete_record_text);
-    json_cat(context, context_capacity, ",\"spt\":%u,\"dst\":", r->net_sport);
-    json_record_str(context, context_capacity, r->net_dst, 64u, complete_record_text);
-    json_cat(context, context_capacity, ",\"dpt\":%u,\"proto\":", r->net_dport);
-    json_str(context, context_capacity, evidence_proto[0] ? evidence_proto : r->net_proto,
+    json_cat(&writer, "\"schema\":\"shellcode_result_v1\",\"alert_id\":");
+    json_str(&writer, evidence_alert_id, 64u);
+    json_cat(&writer, ",\"flow\":{\"src\":");
+    json_record_str(&writer, r->net_src, 64u, complete_record_text);
+    json_cat(&writer, ",\"spt\":%u,\"dst\":", r->net_sport);
+    json_record_str(&writer, r->net_dst, 64u, complete_record_text);
+    json_cat(&writer, ",\"dpt\":%u,\"proto\":", r->net_dport);
+    json_str(&writer, evidence_proto[0] ? evidence_proto : r->net_proto,
              (complete_record_text && !evidence_proto[0]) ? (size_t)-1 : 48u);
-    json_cat(context, context_capacity, "},\"owner\":{\"pid\":%u},\"detection\":{\"detector\":", r->pid);
-    json_str(context, context_capacity, evidence_detector, 48u);
-    json_cat(context, context_capacity, ",\"rule\":");
-    json_str(context, context_capacity, evidence_rule, 96u);
-    json_cat(context, context_capacity, ",\"score\":%.6f,\"mitre\":", evidence_score[0] ? strtod(evidence_score, NULL) : 0.0);
-    json_str(context, context_capacity, evidence_mitre[0] ? evidence_mitre : "T1210", 32u);
-    json_cat(context, context_capacity, "},\"payload\":{\"sha256\":");
-    json_str(context, context_capacity, evidence_payload_sha256[0] ? evidence_payload_sha256 : r->exe_hash,
+    json_cat(&writer, "},\"owner\":{\"pid\":%u},\"detection\":{\"detector\":", r->pid);
+    json_str(&writer, evidence_detector, 48u);
+    json_cat(&writer, ",\"rule\":");
+    json_str(&writer, evidence_rule, 96u);
+    json_cat(&writer, ",\"score\":%.6f,\"mitre\":", evidence_score[0] ? strtod(evidence_score, NULL) : 0.0);
+    json_str(&writer, evidence_mitre[0] ? evidence_mitre : "T1210", 32u);
+    json_cat(&writer, "},\"payload\":{\"sha256\":");
+    json_str(&writer, evidence_payload_sha256[0] ? evidence_payload_sha256 : r->exe_hash,
              (complete_record_text && !evidence_payload_sha256[0]) ? (size_t)-1 : 80u);
-    json_cat(context, context_capacity, ",\"preview_hex\":");
-    json_str(context, context_capacity, evidence_preview_hex, 160u);
-    json_cat(context, context_capacity, "},\"pmfe_followup\":{\"recommended\":%s,\"trigger\":",
+    json_cat(&writer, ",\"preview_hex\":");
+    json_str(&writer, evidence_preview_hex, 160u);
+    json_cat(&writer, "},\"pmfe_followup\":{\"recommended\":%s,\"trigger\":",
              evidence_pmfe_recommended[0] && strcmp(evidence_pmfe_recommended, "0") != 0 ? "true" : "false");
-    json_str(context, context_capacity, evidence_pmfe_trigger, 48u);
-    json_cat(context, context_capacity, ",\"status\":");
-    json_str(context, context_capacity, evidence_pmfe_status, 32u);
-    json_cat(context, context_capacity, "},\"pcap\":{\"stem\":");
-    json_str(context, context_capacity, evidence_stem, 180u);
-    json_cat(context, context_capacity, ",\"object_key\":");
-    json_str(context, context_capacity, evidence_pcap_object_key, 240u);
-    json_cat(context, context_capacity, ",\"status\":");
-    json_str(context, context_capacity, evidence_pcap_status[0] ? evidence_pcap_status : "disabled", 32u);
-    json_cat(context, context_capacity, ",\"kind\":");
-    json_str(context, context_capacity, evidence_forensic, 32u);
-    json_cat(context, context_capacity, ",\"frames\":%ld},\"response\":{\"status\":\"unknown\"},", evidence_frames[0] ? strtol(evidence_frames, NULL, 10) : 0L);
+    json_str(&writer, evidence_pmfe_trigger, 48u);
+    json_cat(&writer, ",\"status\":");
+    json_str(&writer, evidence_pmfe_status, 32u);
+    json_cat(&writer, "},\"pcap\":{\"stem\":");
+    json_str(&writer, evidence_stem, 180u);
+    json_cat(&writer, ",\"object_key\":");
+    json_str(&writer, evidence_pcap_object_key, 240u);
+    json_cat(&writer, ",\"status\":");
+    json_str(&writer, evidence_pcap_status[0] ? evidence_pcap_status : "disabled", 32u);
+    json_cat(&writer, ",\"kind\":");
+    json_str(&writer, evidence_forensic, 32u);
+    json_cat(&writer, ",\"frames\":%ld},\"response\":{\"status\":\"unknown\"},", evidence_frames[0] ? strtol(evidence_frames, NULL, 10) : 0L);
     if (attrib_cve[0] || attrib_family[0] || attrib_vector[0]) {
-      json_cat(context, context_capacity, "\"vulnerability_attribution\":{\"schema\":");
-      json_str(context, context_capacity, attrib_schema[0] ? attrib_schema : "shellcode_vulnerability_attribution_v1", 64u);
-      json_cat(context, context_capacity, ",\"candidate_cve\":");
-      json_str(context, context_capacity, attrib_cve, 64u);
-      json_cat(context, context_capacity, ",\"family\":");
-      json_str(context, context_capacity, attrib_family, 96u);
-      json_cat(context, context_capacity, ",\"product\":");
-      json_str(context, context_capacity, attrib_product, 96u);
-      json_cat(context, context_capacity, ",\"vector\":");
-      json_str(context, context_capacity, attrib_vector, 48u);
-      json_cat(context, context_capacity, ",\"confidence\":");
-      json_str(context, context_capacity, attrib_confidence[0] ? attrib_confidence : "candidate", 24u);
-      json_cat(context, context_capacity, ",\"source\":");
-      json_str(context, context_capacity, attrib_source, 32u);
-      json_cat(context, context_capacity, ",\"evidence_basis\":");
-      json_reason_array(context, context_capacity, attrib_basis[0] ? attrib_basis : "known_rule_name,protocol_region,safe_signature_metadata");
-      json_cat(context, context_capacity, "},");
+      json_cat(&writer, "\"vulnerability_attribution\":{\"schema\":");
+      json_str(&writer, attrib_schema[0] ? attrib_schema : "shellcode_vulnerability_attribution_v1", 64u);
+      json_cat(&writer, ",\"candidate_cve\":");
+      json_str(&writer, attrib_cve, 64u);
+      json_cat(&writer, ",\"family\":");
+      json_str(&writer, attrib_family, 96u);
+      json_cat(&writer, ",\"product\":");
+      json_str(&writer, attrib_product, 96u);
+      json_cat(&writer, ",\"vector\":");
+      json_str(&writer, attrib_vector, 48u);
+      json_cat(&writer, ",\"confidence\":");
+      json_str(&writer, attrib_confidence[0] ? attrib_confidence : "candidate", 24u);
+      json_cat(&writer, ",\"source\":");
+      json_str(&writer, attrib_source, 32u);
+      json_cat(&writer, ",\"evidence_basis\":");
+      json_reason_array(&writer, attrib_basis[0] ? attrib_basis : "known_rule_name,protocol_region,safe_signature_metadata");
+      json_cat(&writer, "},");
     }
   } else if (r->type == EDR_EVENT_WEBSHELL_DETECTED) {
-    json_cat(context, context_capacity, "\"schema\":\"webshell_result_v1\",\"file\":{\"path\":");
-    json_record_str(context, context_capacity, r->file_path, 220u, complete_record_text);
-    json_cat(context, context_capacity, ",\"sha256\":");
-    json_str(context, context_capacity, r->exe_hash[0] ? r->exe_hash : evidence_file_fp,
+    json_cat(&writer, "\"schema\":\"webshell_result_v1\",\"file\":{\"path\":");
+    json_record_str(&writer, r->file_path, 220u, complete_record_text);
+    json_cat(&writer, ",\"sha256\":");
+    json_str(&writer, r->exe_hash[0] ? r->exe_hash : evidence_file_fp,
              (complete_record_text && r->exe_hash[0]) ? (size_t)-1 : 80u);
-    json_cat(context, context_capacity, "},\"sample\":{\"uploaded\":%s,\"object_key\":", (evidence_file_uploaded[0] && strcmp(evidence_file_uploaded, "0") != 0) ? "true" : "false");
-    json_str(context, context_capacity, evidence_object_key, 240u);
-    json_cat(context, context_capacity, ",\"local_path\":");
-    json_str(context, context_capacity, evidence_local_path, 240u);
-    json_cat(context, context_capacity, "},\"http\":{\"service\":");
-    json_str(context, context_capacity, evidence_service, 96u);
-    json_cat(context, context_capacity, ",\"url\":");
-    json_str(context, context_capacity, evidence_url[0] ? evidence_url : r->dns_query,
+    json_cat(&writer, "},\"sample\":{\"uploaded\":%s,\"object_key\":", (evidence_file_uploaded[0] && strcmp(evidence_file_uploaded, "0") != 0) ? "true" : "false");
+    json_str(&writer, evidence_object_key, 240u);
+    json_cat(&writer, ",\"local_path\":");
+    json_str(&writer, evidence_local_path, 240u);
+    json_cat(&writer, "},\"http\":{\"service\":");
+    json_str(&writer, evidence_service, 96u);
+    json_cat(&writer, ",\"url\":");
+    json_str(&writer, evidence_url[0] ? evidence_url : r->dns_query,
              (complete_record_text && !evidence_url[0]) ? (size_t)-1 : 180u);
-    json_cat(context, context_capacity, "},\"use\":{\"observed\":false},\"detection\":{\"detector\":");
-    json_str(context, context_capacity, evidence_detector, 48u);
-    json_cat(context, context_capacity, ",\"rule\":");
-    json_str(context, context_capacity, evidence_rule, 96u);
-    json_cat(context, context_capacity, ",\"score\":%.6f,\"ast_score\":%.6f,\"token_score\":%.6f},\"response\":{\"quarantine_status\":\"unknown\"},",
+    json_cat(&writer, "},\"use\":{\"observed\":false},\"detection\":{\"detector\":");
+    json_str(&writer, evidence_detector, 48u);
+    json_cat(&writer, ",\"rule\":");
+    json_str(&writer, evidence_rule, 96u);
+    json_cat(&writer, ",\"score\":%.6f,\"ast_score\":%.6f,\"token_score\":%.6f},\"response\":{\"quarantine_status\":\"unknown\"},",
              evidence_score[0] ? strtod(evidence_score, NULL) : 0.0,
              evidence_ast_score[0] ? strtod(evidence_ast_score, NULL) : 0.0,
              evidence_token_score[0] ? strtod(evidence_token_score, NULL) : 0.0);
@@ -2164,14 +2180,14 @@ static void build_detection_context_full(EdrBehaviorRecord *r, const EdrDetectio
     long dns_hits = (pmfe_dns_ascii[0] ? strtol(pmfe_dns_ascii, NULL, 10) : 0L) +
                     (pmfe_dns_utf16[0] ? strtol(pmfe_dns_utf16, NULL, 10) : 0L) +
                     (pmfe_dns_wire[0] ? strtol(pmfe_dns_wire, NULL, 10) : 0L);
-    json_cat(context, context_capacity, "\"schema\":\"pmfe_result_v1\",\"source_alert_id\":");
-    json_str(context, context_capacity, pmfe_source_alert_id, 64u);
-    json_cat(context, context_capacity, ",\"followup_only\":%s,\"status\":",
+    json_cat(&writer, "\"schema\":\"pmfe_result_v1\",\"source_alert_id\":");
+    json_str(&writer, pmfe_source_alert_id, 64u);
+    json_cat(&writer, ",\"followup_only\":%s,\"status\":",
              pmfe_followup[0] && strcmp(pmfe_followup, "0") != 0 ? "true" : "false");
-    json_str(context, context_capacity, pmfe_status, 32u);
-    json_cat(context, context_capacity, ",\"verdict\":");
-    json_str(context, context_capacity, pmfe_verdict, 32u);
-    json_cat(context, context_capacity, ",\"signals\":{\"stomp_suspicious\":%ld,\"mz_hits\":%ld,\"elf_hits\":%ld,\"dns_hits\":%ld,\"dns_best\":%.6f,\"ave_max_score\":%.6f,\"entropy_max\":%.6f,\"regions_scanned\":%ld,\"private_exec\":%ld,\"memfd_exec\":%ld,\"deleted_exec\":%ld,\"thread_start_matches\":%ld,\"read_failures\":%ld,\"injection_observed\":%s,\"module_consistency\":",
+    json_str(&writer, pmfe_status, 32u);
+    json_cat(&writer, ",\"verdict\":");
+    json_str(&writer, pmfe_verdict, 32u);
+    json_cat(&writer, ",\"signals\":{\"stomp_suspicious\":%ld,\"mz_hits\":%ld,\"elf_hits\":%ld,\"dns_hits\":%ld,\"dns_best\":%.6f,\"ave_max_score\":%.6f,\"entropy_max\":%.6f,\"regions_scanned\":%ld,\"private_exec\":%ld,\"memfd_exec\":%ld,\"deleted_exec\":%ld,\"thread_start_matches\":%ld,\"read_failures\":%ld,\"injection_observed\":%s,\"module_consistency\":",
              pmfe_stomp[0] ? strtol(pmfe_stomp, NULL, 10) : 0L,
              pmfe_mz[0] ? strtol(pmfe_mz, NULL, 10) : 0L,
              pmfe_elf[0] ? strtol(pmfe_elf, NULL, 10) : 0L,
@@ -2186,59 +2202,59 @@ static void build_detection_context_full(EdrBehaviorRecord *r, const EdrDetectio
              pmfe_thread_start_matches[0] ? strtol(pmfe_thread_start_matches, NULL, 10) : 0L,
              pmfe_read_failures[0] ? strtol(pmfe_read_failures, NULL, 10) : 0L,
              pmfe_injection_observed[0] && strcmp(pmfe_injection_observed, "0") != 0 ? "true" : "false");
-    json_str(context, context_capacity, pmfe_module_consistency, 64u);
-    json_cat(context, context_capacity,
+    json_str(&writer, pmfe_module_consistency, 64u);
+    json_cat(&writer,
              ",\"private_exec_image_hits\":%ld,\"private_exec_thread_starts\":%ld,\"module_integrity_scope\":",
              pmfe_private_exec_image_hits[0] ? strtol(pmfe_private_exec_image_hits, NULL, 10) : 0L,
              pmfe_private_exec_thread_starts[0] ? strtol(pmfe_private_exec_thread_starts, NULL, 10) : 0L);
-    json_str(context, context_capacity, pmfe_module_integrity_scope, 32u);
-    json_cat(context, context_capacity, ",\"injection_status\":");
-    json_str(context, context_capacity, pmfe_injection_status, 32u);
-    json_cat(context, context_capacity, "},\"samples\":{\"dns_sample\":");
-    json_str(context, context_capacity, pmfe_dns_sample, 96u);
-    json_cat(context, context_capacity, ",\"dns_owner\":");
-    json_str(context, context_capacity, pmfe_dns_owner, 96u);
-    json_cat(context, context_capacity, "},\"evidence\":{\"pmfe_snapshot\":");
-    json_record_str(context, context_capacity, r->pmfe_snapshot, 360u, complete_record_text);
-    json_cat(context, context_capacity, "},");
+    json_str(&writer, pmfe_module_integrity_scope, 32u);
+    json_cat(&writer, ",\"injection_status\":");
+    json_str(&writer, pmfe_injection_status, 32u);
+    json_cat(&writer, "},\"samples\":{\"dns_sample\":");
+    json_str(&writer, pmfe_dns_sample, 96u);
+    json_cat(&writer, ",\"dns_owner\":");
+    json_str(&writer, pmfe_dns_owner, 96u);
+    json_cat(&writer, "},\"evidence\":{\"pmfe_snapshot\":");
+    json_record_str(&writer, r->pmfe_snapshot, 360u, complete_record_text);
+    json_cat(&writer, "},");
   } else {
-    json_cat(context, context_capacity, "\"schema\":\"generic_engine_evidence_v1\",");
+    json_cat(&writer, "\"schema\":\"generic_engine_evidence_v1\",");
   }
   if (r->syscall_name[0] && r->syscall_sensor[0]) {
-    json_cat(context, context_capacity, "\"linux_syscall\":{\"name\":");
-    json_str(context, context_capacity, r->syscall_name, sizeof(r->syscall_name) - 1u);
-    json_cat(context, context_capacity, ",\"sensor\":");
-    json_str(context, context_capacity, r->syscall_sensor, sizeof(r->syscall_sensor) - 1u);
+    json_cat(&writer, "\"linux_syscall\":{\"name\":");
+    json_str(&writer, r->syscall_name, sizeof(r->syscall_name) - 1u);
+    json_cat(&writer, ",\"sensor\":");
+    json_str(&writer, r->syscall_sensor, sizeof(r->syscall_sensor) - 1u);
     if (r->syscall_success_known) {
-      json_cat(context, context_capacity, ",\"success\":%s", r->syscall_success ? "true" : "false");
+      json_cat(&writer, ",\"success\":%s", r->syscall_success ? "true" : "false");
     }
     if (r->syscall_result_known) {
-      json_cat(context, context_capacity, ",\"result\":\"%lld\"", (long long)r->syscall_result);
+      json_cat(&writer, ",\"result\":\"%lld\"", (long long)r->syscall_result);
     }
     if (r->syscall_target_pid) {
-      json_cat(context, context_capacity, ",\"target_pid\":%u", r->syscall_target_pid);
+      json_cat(&writer, ",\"target_pid\":%u", r->syscall_target_pid);
     }
-    json_cat(context, context_capacity, "},");
+    json_cat(&writer, "},");
   }
-  json_cat(context, context_capacity, "\"pmfe_snapshot\":");
-  json_record_str(context, context_capacity, r->pmfe_snapshot, 360u, complete_record_text);
-  json_cat(context, context_capacity, ",\"detector\":");
-  json_str(context, context_capacity, evidence_detector, 48u);
-  json_cat(context, context_capacity, ",\"rule\":");
-  json_str(context, context_capacity, evidence_rule, 96u);
-  json_cat(context, context_capacity, ",\"score\":");
-  json_str(context, context_capacity, evidence_score, 32u);
-  json_cat(context, context_capacity, ",\"proto\":");
-  json_str(context, context_capacity, evidence_proto, 48u);
-  json_cat(context, context_capacity, ",\"mitre\":");
-  json_str(context, context_capacity, evidence_mitre, 32u);
-  json_cat(context, context_capacity, ",\"forensic\":");
-  json_str(context, context_capacity, evidence_forensic, 32u);
-  json_cat(context, context_capacity, ",\"detail\":");
-  json_record_str(context, context_capacity, r->script_snippet, 420u, complete_record_text);
-  json_cat(context, context_capacity, "},\"recommended_forensics\":[");
-  build_recommended_forensics(context, context_capacity, r, d, t);
-  json_cat(context, context_capacity, "]}");
+  json_cat(&writer, "\"pmfe_snapshot\":");
+  json_record_str(&writer, r->pmfe_snapshot, 360u, complete_record_text);
+  json_cat(&writer, ",\"detector\":");
+  json_str(&writer, evidence_detector, 48u);
+  json_cat(&writer, ",\"rule\":");
+  json_str(&writer, evidence_rule, 96u);
+  json_cat(&writer, ",\"score\":");
+  json_str(&writer, evidence_score, 32u);
+  json_cat(&writer, ",\"proto\":");
+  json_str(&writer, evidence_proto, 48u);
+  json_cat(&writer, ",\"mitre\":");
+  json_str(&writer, evidence_mitre, 32u);
+  json_cat(&writer, ",\"forensic\":");
+  json_str(&writer, evidence_forensic, 32u);
+  json_cat(&writer, ",\"detail\":");
+  json_record_str(&writer, r->script_snippet, 420u, complete_record_text);
+  json_cat(&writer, "},\"recommended_forensics\":[");
+  build_recommended_forensics(&writer, r, d, t);
+  json_cat(&writer, "]}");
 }
 
 static cJSON *context_object_at(cJSON *root, const char *path) {

@@ -537,6 +537,49 @@ static uint64_t sqlite_table_count(const char *path, const char *table) {
   return count;
 }
 
+
+static void test_detection_context_facts_are_record_local(void) {
+  static const struct { const char *json; int candidate; } cases[] = {
+    {"{\"priority\":\"P0\"}", 1},
+    {"{\"priority\":\"P1\"}invalid", 0},
+    {"{\"confidence\":\"0.8\"}", 0},
+    {"{\"confidence\":0.8}", 1},
+    {"{\"confidence\":1.01}", 0},
+    {"{\"info\":\"\\\"severity\\\":\\\"P0\\\"\"}", 0},
+    {"{\"schema\":\"agent_decision_v1\",\"engine_evidence\":{\"schema\":\"pmfe_result_v1\","
+     "\"verdict\":\"suspicious\",\"signals\":{\"stomp_suspicious\":1.5}}}", 0},
+    {"{\"schema\":\"agent_decision_v1\",\"engine_evidence\":{\"schema\":\"pmfe_result_v1\","
+     "\"verdict\":\"suspicious\",\"signals\":{\"stomp_suspicious\":1}}}", 1},
+    {"{\"schema\":\"agent_decision_v1\",\"engine_evidence\":{\"schema\":\"pmfe_result_v1\","
+     "\"verdict\":\"clean\",\"signals\":{\"stomp_suspicious\":1}}}", 0},
+    {"{}", 0},
+  };
+  char path[512];
+  assert(make_test_sqlite_path(path, sizeof(path)) == 0);
+  assert(edr_local_evidence_cache_open(path, 8u, 24u) == 0);
+  EdrBehaviorRecord r;
+  init_record(&r, EDR_EVENT_NET_CONNECT);
+  r.net_dport = 80;
+  snprintf(r.net_dst, sizeof(r.net_dst), "127.0.0.1");
+  snprintf(r.endpoint_id, sizeof(r.endpoint_id), "facts-endpoint");
+  snprintf(r.tenant_id, sizeof(r.tenant_id), "facts-tenant");
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    EdrEvidenceCacheStatus before, after;
+    /* Same PID and record storage. Each call must use the current fields. */
+    snprintf(r.event_id, sizeof(r.event_id), "facts-%u", (unsigned)i);
+    snprintf(r.detection_context, sizeof(r.detection_context), "%s", cases[i].json);
+    assert(edr_local_evidence_cache_is_candidate(&r) == cases[i].candidate);
+    edr_local_evidence_cache_get_status(&before);
+    edr_local_evidence_cache_record_behavior(&r);
+    edr_local_evidence_cache_get_status(&after);
+    assert(after.candidate_requests - before.candidate_requests ==
+           (uint64_t)cases[i].candidate);
+  }
+  edr_local_evidence_cache_close();
+  assert(sqlite_table_count(path, "p0_candidates") == 3u);
+  cleanup_test_sqlite_path(path);
+}
+
 static int64_t sqlite_scalar_integer(const char *path, const char *sql) {
   sqlite3 *db = NULL;
   sqlite3_stmt *st = NULL;
@@ -18919,6 +18962,7 @@ int main(int argc, char **argv) {
   }
   RUN_CACHE_CASE("context", test_pmfe_names_and_negative_values_are_not_signals());
 #if defined(EDR_HAVE_SQLITE)
+  RUN_CACHE_CASE("context", test_detection_context_facts_are_record_local());
   RUN_CACHE_CASE("context", test_context_writer_transaction_reuse());
   RUN_CACHE_CASE("context", test_accounting_generation_reopen());
   RUN_CACHE_CASE("context", test_window_entry_order_and_recovery(1));

@@ -768,6 +768,22 @@ static void test_detection_context_preserves_multibyte_field(void) {
   cJSON_Delete(root);
 }
 
+static void test_detection_context_escape_round_trip(void) {
+  EdrBehaviorRecord r;
+  EdrDetectionDecision d;
+  init(&r);
+  const char input[] = "c:\\lab\\\"quoted\"\t\r\n\x01\x1f\xe6\xb5\x8b\xf0\x9f\x90\xbe";
+  memcpy(r.cmdline, input, sizeof(input));
+  edr_detection_decision_evaluate(&r, &d);
+  cJSON *root = parse_context(&r);
+  cJSON *process = context_object(root, "process", NULL);
+  cJSON *cmd = cJSON_GetObjectItemCaseSensitive(process, "cmdline");
+  assert(cJSON_IsString(cmd) && strcmp(cmd->valuestring, input) == 0);
+  assert(!strcmp(r.cmdline, input));
+  assert(strstr(r.detection_context, "\\u0009\\u000d\\u000a\\u0001\\u001f") != NULL);
+  cJSON_Delete(root);
+}
+
 static void test_detection_context_invalid_utf8_is_explicitly_omitted(void) {
   EdrBehaviorRecord r;
   EdrDetectionDecision d;
@@ -973,6 +989,7 @@ int main(void) {
   test_ransom_control_threshold_context();
   test_detection_context_preserves_long_fields_below_total_limit();
   test_detection_context_preserves_multibyte_field();
+  test_detection_context_escape_round_trip();
   test_detection_context_invalid_utf8_is_explicitly_omitted();
   test_detection_context_worst_case_record_omits_whole_fields();
   test_detection_context_allocation_failure_is_explicit();
