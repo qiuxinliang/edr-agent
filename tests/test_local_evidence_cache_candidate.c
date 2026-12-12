@@ -14539,6 +14539,244 @@ static void test_phase2_ds8_prelock_file_id_binding(void) {
 #endif
 }
 
+static void test_ordinary_write_alert_boundary(void) {
+#if defined(EDR_HAVE_SQLITE)
+  char db[512], history[540], bundle[16384];
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  snprintf(history, sizeof(history), "%s.ordinary-history", db);
+  test_setenv("EDR_ORDINARY_HISTORY", "1");
+  edr_pt_cache_init();
+  assert(edr_local_evidence_cache_open(db, 64u, 24u) == 0);
+  EdrBehaviorRecord r;
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  set_record_generation(&r, 7773u);
+  r.file_actor_generation_validated = 1u;
+  r.event_time_ns = (int64_t)time(NULL) * 1000000000LL;
+  strcpy(r.process_name, "writer.exe");
+  strcpy(r.exe_path, "C:/app/__PSScriptPolicyTest_writer.exe");
+  strcpy(r.cmdline, "writer.exe");
+  strcpy(r.source_completeness, "COMPLETE");
+  strcpy(r.event_id, "ordinary-missing");
+  assert(!edr_local_evidence_cache_is_candidate(&r));
+  edr_local_evidence_cache_record_behavior(&r);
+  /* No query or close may be required to publish the older batch first. */
+  strcpy(r.event_id, "alert-missing");
+  r.event_time_ns++;
+  assert(edr_local_evidence_cache_record_alert_context(&r, NULL) == 0);
+  assert(edr_local_evidence_cache_record_alert_context(&r, NULL) == 0);
+  edr_local_evidence_cache_close();
+  assert(edr_local_evidence_cache_open(db, 64u, 24u) == 0);
+  sqlite3 *conn = edr_local_evidence_cache_test_sqlite_connection();
+  assert(compact_scalar(conn, "SELECT committed_seq FROM evidence_anchor") == 2);
+  assert(compact_scalar(conn, "SELECT COUNT(*) FROM p0_candidates WHERE file_path='' AND "
+      "exe_path='C:/app/__PSScriptPolicyTest_writer.exe' AND source_completeness='NOT_EVALUABLE'") == 1);
+  assert(compact_scalar(conn, "SELECT COUNT(*) FROM file_evidence") == 0);
+  sqlite_bundle_manifest_for_source_event(db, r.event_id, bundle, sizeof(bundle));
+  cJSON *root = cJSON_Parse(bundle);
+  assert(root && !strcmp(cJSON_GetObjectItemCaseSensitive(root, "path")->valuestring, ""));
+  assert(!strcmp(cJSON_GetObjectItemCaseSensitive(root, "source_completeness")->valuestring, "NOT_EVALUABLE"));
+  cJSON *context = cJSON_GetObjectItemCaseSensitive(root, "context");
+  assert(cJSON_GetArraySize(context) == 1);
+  cJSON *pre = cJSON_GetArrayItem(context, 0);
+  assert(!strcmp(cJSON_GetObjectItemCaseSensitive(pre, "file_path")->valuestring, ""));
+  assert(!strcmp(cJSON_GetObjectItemCaseSensitive(pre, "source_completeness")->valuestring, "NOT_EVALUABLE"));
+  sqlite3_stmt *st = NULL;
+  assert(sqlite3_prepare_v2(conn, "SELECT agent_epoch,chain_sha256 FROM evidence_anchor", -1, &st, NULL) == SQLITE_OK);
+  assert(sqlite3_step(st) == SQLITE_ROW);
+  char chain[65], input[320];
+  memset(chain, '0', 64u);
+  chain[64] = 0;
+  const char *ids[] = {"ordinary-missing", cJSON_GetObjectItemCaseSensitive(root, "candidate_id")->valuestring};
+  for (int i = 0; i < 2; ++i) {
+    snprintf(input, sizeof(input), "%s:%lld:%d:%s", chain, (long long)sqlite3_column_int64(st, 0), i+1, ids[i]);
+    assert(edr_sha256_hex((const uint8_t *)input, strlen(input), chain) == 0);
+  }
+  assert(!strcmp(chain, (const char *)sqlite3_column_text(st, 1)));
+  sqlite3_finalize(st);
+  cJSON_Delete(root);
+
+  /* A refused alert adds no step. A real write to the writer's own image
+   * on retry must retain the explicitly supplied target. */
+  strcpy(r.event_id, "explicit-self-write");
+  strcpy(r.file_path, r.exe_path);
+  r.event_time_ns++;
+  compact_exec(conn, "CREATE TEMP TRIGGER reject_candidate BEFORE INSERT ON p0_candidates "
+      "BEGIN SELECT RAISE(ABORT,'reject candidate'); END;");
+  assert(edr_local_evidence_cache_record_alert_context(&r, NULL) < 0);
+  assert(compact_scalar(conn, "SELECT committed_seq FROM evidence_anchor") == 2);
+  compact_exec(conn, "DROP TRIGGER reject_candidate;");
+  assert(edr_local_evidence_cache_record_alert_context(&r, NULL) == 0);
+  assert(compact_scalar(conn, "SELECT committed_seq FROM evidence_anchor") == 3);
+  assert(compact_scalar(conn, "SELECT COUNT(*) FROM file_evidence WHERE path='C:/app/__PSScriptPolicyTest_writer.exe'") == 1);
+  sqlite_bundle_manifest_for_source_event(db, r.event_id, bundle, sizeof(bundle));
+  root = cJSON_Parse(bundle);
+  assert(root && !strcmp(cJSON_GetObjectItemCaseSensitive(root, "path")->valuestring, r.file_path));
+  assert(!strcmp(cJSON_GetObjectItemCaseSensitive(root, "source_completeness")->valuestring, "COMPLETE"));
+  cJSON_Delete(root);
+  edr_local_evidence_cache_close();
+  edr_pt_cache_shutdown();
+  test_unsetenv("EDR_ORDINARY_HISTORY");
+  cleanup_test_sqlite_path(history);
+  cleanup_test_sqlite_path(db);
+#endif
+}
+
+static void test_ordinary_write_target_and_intervals(void) {
+#if defined(EDR_HAVE_SQLITE)
+  char db[512], history[540], json[8192];
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  snprintf(history, sizeof(history), "%s.ordinary-history", db);
+  test_setenv("EDR_ORDINARY_HISTORY", "1");
+  edr_pt_cache_init();
+  assert(edr_local_evidence_cache_open(db, 64u, 24u) == 0);
+  EdrBehaviorRecord r;
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  const int64_t base = (int64_t)time(NULL) * 1000000000LL;
+  set_record_generation(&r, 7771u);
+  r.file_actor_generation_validated = 1u;
+  r.file_key = 997u;
+  strcpy(r.exe_path, "C:\\app\\writer.exe");
+  strcpy(r.cmdline, "writer.exe --quiet");
+  strcpy(r.source_completeness, "COMPLETE");
+  strcpy(r.event_id, "target-unknown");
+  r.event_time_ns = base;
+  edr_local_evidence_cache_record_behavior(&r);
+  strcpy(r.event_id, "target-truncated");
+  strcpy(r.source_completeness, "TRUNCATED");
+  r.event_time_ns++;
+  edr_local_evidence_cache_record_behavior(&r);
+
+  /* Adjacent exact replay does not add an observation. A distinct event
+   * with identical facts extends the interval and retains the original ID. */
+  strcpy(r.source_completeness, "COMPLETE");
+  strcpy(r.file_path, "C:\\Documents\\notes.txt");
+  strcpy(r.event_id, "first");
+  r.event_time_ns++;
+  edr_local_evidence_cache_record_behavior(&r);
+  edr_local_evidence_cache_record_behavior(&r);
+  strcpy(r.event_id, "second");
+  r.event_time_ns += 100000000LL;
+  edr_local_evidence_cache_record_behavior(&r);
+  edr_local_evidence_cache_record_behavior(&r);
+  strcpy(r.cmdline, "writer.exe --different");
+  strcpy(r.event_id, "new-command");
+  r.event_time_ns++;
+  edr_local_evidence_cache_record_behavior(&r);
+  strcpy(r.event_id, "other-session");
+  strcpy(r.logon_id, "other");
+  r.event_time_ns++;
+  edr_local_evidence_cache_record_behavior(&r);
+  strcpy(r.event_id, "other-parent");
+  r.ppid = 551u;
+  r.event_time_ns++;
+  edr_local_evidence_cache_record_behavior(&r);
+  strcpy(r.event_id, "other-quality");
+  strcpy(r.source_completeness, "TRUNCATED");
+  r.event_time_ns++;
+  edr_local_evidence_cache_record_behavior(&r);
+  strcpy(r.source_completeness, "COMPLETE");
+  r.file_key = 0u;
+  for (int i = 0; i < 2; ++i) {
+    snprintf(r.event_id, sizeof(r.event_id), "unbound-%d", i);
+    r.event_time_ns++;
+    edr_local_evidence_cache_record_behavior(&r);
+  }
+  /* Same PID with a different generation, tenant or endpoint must never
+   * contribute to this query, even with the narrower on-disk index. */
+  r.file_key = 997u;
+  for (int i = 0; i < 3; ++i) {
+    EdrBehaviorRecord other = r;
+    if (i == 0) set_record_generation(&other, 7772u);
+    if (i == 1) strcpy(other.tenant_id, "other-tenant");
+    if (i == 2) strcpy(other.endpoint_id, "other-host");
+    snprintf(other.event_id, sizeof(other.event_id), "foreign-%d", i);
+    other.event_time_ns = ++r.event_time_ns;
+    edr_local_evidence_cache_record_behavior(&other);
+  }
+  strcpy(r.event_id, "before-read");
+  r.event_time_ns++;
+  edr_local_evidence_cache_record_behavior(&r);
+  r.type = EDR_EVENT_FILE_READ; /* not selected for ordinary history */
+  strcpy(r.event_id, "read");
+  r.event_time_ns++;
+  edr_local_evidence_cache_record_behavior(&r);
+  r.type = EDR_EVENT_FILE_WRITE;
+  strcpy(r.event_id, "after-read");
+  r.event_time_ns++;
+  edr_local_evidence_cache_record_behavior(&r);
+  assert(edr_local_evidence_cache_query_ordinary_history_json(
+      r.tenant_id, r.endpoint_id, r.pid, r.process_start_key, r.process_creation_filetime_100ns,
+      base, base + 1000000000LL, 20u, json, sizeof(json)) == 0);
+  assert(!strstr(json, "foreign-") && strstr(json, "after-read"));
+  edr_local_evidence_cache_close();
+
+  sqlite3 *raw = NULL;
+  assert(sqlite3_open(history, &raw) == SQLITE_OK);
+  assert(compact_scalar(raw, "SELECT COUNT(*) FROM ordinary_events WHERE "
+      "source_event_id LIKE 'foreign-%';") == 3);
+  assert(compact_scalar(raw, "SELECT COUNT(*) FROM ordinary_events WHERE path='' AND "
+      "((source_event_id='target-unknown' AND completeness='NOT_EVALUABLE') OR "
+      "(source_event_id='target-truncated' AND completeness='TRUNCATED'));") == 2);
+  /* An unchanged legacy index and an UPDATE refusal must still allow
+   * individual rows to be read back. */
+  assert(sqlite3_exec(raw,
+      "DROP INDEX idx_ord_hist_gen_time;"
+      "CREATE INDEX idx_ord_hist_gen_time ON ordinary_events(tenant_id,endpoint_id,pid,"
+      "process_start_key,process_creation_filetime_100ns,first_ns);"
+      "CREATE TRIGGER deny_interval BEFORE UPDATE ON ordinary_events "
+      "WHEN OLD.source_event_id='retry-0' "
+      "BEGIN SELECT RAISE(ABORT,'test interval update denied'); END;"
+      "CREATE TRIGGER rollback_interval BEFORE UPDATE ON ordinary_events "
+      "WHEN OLD.source_event_id='retry-2' "
+      "BEGIN SELECT RAISE(ROLLBACK,'test interval rolled back'); END;",
+      NULL, NULL, NULL) == SQLITE_OK);
+  sqlite3_close(raw);
+  assert(edr_local_evidence_cache_open(db, 64u, 24u) == 0);
+  r.file_key = 998u;
+  int committed = 0;
+  for (int i = 0; i < 4; ++i) {
+    if (i == 2) {
+      edr_local_evidence_cache_close();
+      assert(edr_local_evidence_cache_open(db, 64u, 24u) == 0);
+      committed = compact_scalar(edr_local_evidence_cache_test_sqlite_connection(),
+                                 "SELECT committed_seq FROM evidence_anchor");
+    }
+    snprintf(r.event_id, sizeof(r.event_id), "retry-%d", i);
+    r.event_time_ns++;
+    edr_local_evidence_cache_record_behavior(&r);
+  }
+  edr_local_evidence_cache_close();
+  assert(edr_local_evidence_cache_open(db, 64u, 24u) == 0);
+  /* retry-2 was rolled back. Only retry-3 survives and advances the chain. */
+  assert(compact_scalar(edr_local_evidence_cache_test_sqlite_connection(),
+                        "SELECT committed_seq FROM evidence_anchor") == committed + 1);
+  assert(edr_local_evidence_cache_query_ordinary_history_json(
+      r.tenant_id, r.endpoint_id, r.pid, r.process_start_key, r.process_creation_filetime_100ns,
+      base, base + 1000000000LL, 20u, json, sizeof(json)) == 0);
+  cJSON *doc = cJSON_Parse(json);
+  const cJSON *rows = cJSON_GetObjectItemCaseSensitive(doc, "rows");
+  static const char *const ids[] = {"target-unknown", "target-truncated", "first", "new-command",
+      "other-session", "other-parent", "other-quality", "unbound-0", "unbound-1",
+      "before-read", "after-read", "retry-0", "retry-1", "retry-3"};
+  assert(cJSON_GetArraySize(rows) == (int)(sizeof(ids) / sizeof(ids[0])));
+  for (int i = 0; i < cJSON_GetArraySize(rows); ++i) {
+    const cJSON *row = cJSON_GetArrayItem(rows, i);
+    assert(cJSON_GetArraySize(row) == 16); /* closed ordinary_history_v1 contract */
+    assert(!strcmp(cJSON_GetObjectItemCaseSensitive(row, "source_event_id")->valuestring, ids[i]));
+    assert(!strcmp(cJSON_GetObjectItemCaseSensitive(row, "path")->valuestring, i < 2 ? "" : r.file_path));
+    assert(!strcmp(cJSON_GetObjectItemCaseSensitive(row, "cmdline")->valuestring,
+                   i < 3 ? "writer.exe --quiet" : r.cmdline));
+    assert(cJSON_GetObjectItemCaseSensitive(row, "count")->valueint == (i == 2 ? 2 : 1));
+  }
+  cJSON_Delete(doc);
+  edr_local_evidence_cache_close();
+  edr_pt_cache_shutdown();
+  test_unsetenv("EDR_ORDINARY_HISTORY");
+  cleanup_test_sqlite_path(history);
+  cleanup_test_sqlite_path(db);
+#endif
+}
+
 static uint64_t p1_file_size(const char *path) {
   FILE *fp = fopen(path, "rb");
   if (!fp) return 0u;
@@ -18951,6 +19189,8 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("context", test_phase2_ds6_ps4104_reassembly_and_history());
   RUN_CACHE_CASE("context", test_phase2_ds7_selective_dll_load_history());
   RUN_CACHE_CASE("context", test_phase2_ds8_prelock_file_id_binding());
+  RUN_CACHE_CASE("context", test_ordinary_write_alert_boundary());
+  RUN_CACHE_CASE("context", test_ordinary_write_target_and_intervals());
   RUN_CACHE_CASE("retention", test_p1_ordinary_history_auto_vacuum_and_reclaim());
   RUN_CACHE_CASE("context", test_p2_onedrive_noise_filter());
   RUN_CACHE_CASE("context", test_candidate_live_size_query_failure_is_storage());

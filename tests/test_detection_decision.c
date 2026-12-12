@@ -942,7 +942,29 @@ static void test_connection_scope_and_loopback_alert(void) {
   assert(strstr(d.reason, "remote_fetch_intent") != NULL);
 }
 
+static void test_missing_write_target_never_inherits_writer(void) {
+  EdrBehaviorRecord r;
+  EdrDetectionDecision d;
+  for (int limited = 0; limited <= 1; limited++) {
+    for (int self = 0; self <= 1; self++) {
+      init(&r);
+      r.type = EDR_EVENT_FILE_WRITE;
+      strcpy(r.exe_path, "C:\\apps\\writer.exe");
+      if (self) strcpy(r.file_path, r.exe_path);
+      if (limited) r.cmdline[0] = (char)0xff; /* force the validated JSON projection */
+      edr_detection_decision_evaluate(&r, &d);
+      cJSON *root = parse_context(&r);
+      cJSON *actor = cJSON_GetObjectItemCaseSensitive(context_object(root, "process", NULL), "path");
+      cJSON *target = cJSON_GetObjectItemCaseSensitive(context_object(root, "file", NULL), "path");
+      assert(cJSON_IsString(actor) && !strcmp(actor->valuestring, r.exe_path));
+      assert(cJSON_IsString(target) && !strcmp(target->valuestring, r.file_path));
+      cJSON_Delete(root);
+    }
+  }
+}
+
 int main(void) {
+  test_missing_write_target_never_inherits_writer();
   test_priority_is_not_detection_evidence();
   test_connection_scope_and_loopback_alert();
   test_regsvr32_remote_combo_high();

@@ -1902,7 +1902,7 @@ static void build_detection_context_full(EdrBehaviorRecord *r, const EdrDetectio
            ",\"parent_pid\":%u,\"parent_name\":", r->ppid);
   json_record_str(context, context_capacity, r->parent_name, 96u, complete_record_text);
   json_cat(context, context_capacity, "},\"file\":{\"path\":");
-  json_record_str(context, context_capacity, r->file_path[0] ? r->file_path : r->exe_path,
+  json_record_str(context, context_capacity, edr_behavior_event_path(r),
                   220u, complete_record_text);
   if (r->file_old_path[0]) {
     json_cat(context, context_capacity, ",\"old_path\":");
@@ -2384,8 +2384,9 @@ static void build_detection_context(EdrBehaviorRecord *r, const EdrDetectionDeci
   PROJECT("process", "path", r->exe_path, "process.path", "source.exe_path");
   PROJECT("process", "cmdline", r->cmdline, "process.cmdline", "source.cmdline");
   PROJECT("process", "parent_name", r->parent_name, "process.parent_name", "source.parent_name");
-  PROJECT("file", "path", r->file_path[0] ? r->file_path : r->exe_path, "file.path",
-          r->file_path[0] ? "source.file_path" : "source.exe_path");
+  const char *target_path = edr_behavior_event_path(r);
+  const char *path_source = target_path == r->file_path ? "source.file_path" : "source.exe_path";
+  PROJECT("file", "path", target_path, "file.path", path_source);
   PROJECT("file", "old_path", r->file_old_path, "file.old_path", "source.file_old_path");
   PROJECT("file", "sha256", r->exe_hash, "file.sha256", "source.exe_hash");
   PROJECT("network", "remote_url", r->dns_query, "network.remote_url", "source.dns_query");
@@ -2477,7 +2478,7 @@ static void build_detection_context(EdrBehaviorRecord *r, const EdrDetectionDeci
     {"file", "signature_trust", "file.signature_trust", "source.script_snippet"},
     {NULL, "reason", "reason", "decision.reason"},
     {"file", "old_path", "file.old_path", "source.file_old_path"},
-    {"file", "path", "file.path", r->file_path[0] ? "source.file_path" : "source.exe_path"},
+    {"file", "path", "file.path", path_source},
     {"process", "path", "process.path", "source.exe_path"},
     {NULL, "registry", "registry",
      "source.reg_key_path,source.reg_value_name,source.reg_op,source.reg_source,source.reg_attribution,source.reg_detail_status"},

@@ -254,6 +254,17 @@ static inline const char *edr_behavior_image_hash(const EdrBehaviorRecord *r) {
   return r->type == EDR_EVENT_SCRIPT_POWERSHELL ? "" : r->exe_hash;
 }
 
+/* A missing write target cannot be reconstructed from the writer's image.
+ * Preserve any more specific source gap and leave the raw record intact. */
+static inline const char *edr_behavior_event_path(const EdrBehaviorRecord *r) {
+  return r->file_path[0] || r->type == EDR_EVENT_FILE_WRITE ? r->file_path : r->exe_path;
+}
+
+static inline const char *edr_behavior_event_quality(const EdrBehaviorRecord *r) {
+  return !r->file_path[0] && r->type == EDR_EVENT_FILE_WRITE &&
+      !strcmp(r->source_completeness, "COMPLETE") ? "NOT_EVALUABLE" : r->source_completeness;
+}
+
 static inline int edr_has_omission_span(const char *list, const char *item,
                                         size_t item_len) {
   const char *start;

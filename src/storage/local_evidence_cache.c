@@ -1983,7 +1983,7 @@ static int ring_record_to(RingSlot *ring, uint32_t slots, uint32_t *pos,
   copy_s(s->parent_process_generation_source,
          sizeof(s->parent_process_generation_source),
          record_parent_generation_source(r));
-  copy_s(s->source_completeness, sizeof(s->source_completeness), r->source_completeness);
+  copy_s(s->source_completeness, sizeof(s->source_completeness), edr_behavior_event_quality(r));
   copy_s(s->source_truncated_fields, sizeof(s->source_truncated_fields),
          r->source_truncated_fields);
   copy_s(s->process_name, sizeof(s->process_name), r->process_name);
@@ -2757,7 +2757,7 @@ static int ordinary_aggregate_prefix(const EdrBehaviorRecord *r, uint32_t kind,
     return 0;
   }
   if (kind == 1u) {
-    path_parent_prefix(out, cap, r->file_path[0] ? r->file_path : r->exe_path);
+    path_parent_prefix(out, cap, edr_behavior_event_path(r));
   } else if (kind == 2u) {
     normalize_prefix_copy(out, cap, r->reg_key_path);
   } else if (kind == 3u) {
@@ -4744,9 +4744,9 @@ static int upsert_process_sqlite(const EdrBehaviorRecord *r) {
 }
 
 static int upsert_file_sqlite(const EdrBehaviorRecord *r) {
-  if (!s_db || !r || (!r->file_path[0] && !r->exe_path[0])) {
-    return 0;
-  }
+  if (!s_db || !r) return 0;
+  const char *path = edr_behavior_event_path(r);
+  if (!path[0]) return 0;
   /* A script observation supplies no file digest for this legacy index.
    * Even an empty upsert would erase an existing digest at the same path. */
   if (r->type == EDR_EVENT_SCRIPT_POWERSHELL) return 0;
@@ -4760,7 +4760,7 @@ static int upsert_file_sqlite(const EdrBehaviorRecord *r) {
     return -1;
   }
   bind_text(st, 1, r->endpoint_id);
-  bind_text(st, 2, r->file_path[0] ? r->file_path : r->exe_path);
+  bind_text(st, 2, path);
   bind_text(st, 3, r->exe_hash);
   sqlite3_bind_int64(st, 4, (sqlite3_int64)r->pid);
   sqlite3_bind_int64(st, 5, (sqlite3_int64)record_time_ns(r));
@@ -5421,11 +5421,11 @@ static int build_context_manifest_json(const EdrBehaviorRecord *r, const char *c
        manifest_add_u64_text(root, "process_creation_filetime_100ns",
                              generation_known ? generation.creation_filetime_100ns : 0u) &&
        manifest_add_text(root, "process_generation_source", generation_source) &&
-       manifest_add_text(root, "source_completeness", r->source_completeness) &&
+       manifest_add_text(root, "source_completeness", edr_behavior_event_quality(r)) &&
        manifest_add_text(root, "source_truncated_fields", r->source_truncated_fields) &&
        manifest_add_u64(root, "type", (uint32_t)r->type) &&
        manifest_add_text(root, "process_name", r->process_name) &&
-       manifest_add_text(root, "path", r->file_path[0] ? r->file_path : r->exe_path) &&
+       manifest_add_text(root, "path", edr_behavior_event_path(r)) &&
        manifest_add_text(root, "remote_ip", r->net_dst) &&
        manifest_add_u64(root, "remote_port", r->net_dport) &&
        manifest_add_u64(root, "pre_window_s", evidence_context_window_s()) &&
@@ -5547,11 +5547,8 @@ static int build_post_context_manifest_template_json(const EdrBehaviorRecord *r,
     manifest_rejected("post-context manifest missing source record");
     return -1;
   }
-  const char *path = r->file_path;
-  /* The writer's image identifies the actor, not the target of a write. */
-  if (!*path && r->type != EDR_EVENT_FILE_WRITE) path = r->exe_path;
-  const char *quality = !*path && r->type == EDR_EVENT_FILE_WRITE &&
-      !strcmp(r->source_completeness, "COMPLETE") ? "NOT_EVALUABLE" : r->source_completeness;
+  const char *path = edr_behavior_event_path(r);
+  const char *quality = edr_behavior_event_quality(r);
   generation_known = record_process_generation(r, &generation);
   parent_generation_known = record_parent_snapshot(r, &parent_snapshot);
   generation_source = generation_known ? record_process_generation_source(r) : "";
@@ -6756,7 +6753,7 @@ static int sqlite_record_candidate(const EdrBehaviorRecord *r, const char *candi
     bind_text(st, 22, start_key_text);
     bind_text(st, 23, creation_text);
     bind_text(st, 24, generation_source);
-    bind_text(st, 25, r->source_completeness);
+    bind_text(st, 25, edr_behavior_event_quality(r));
     bind_text(st, 26, r->source_truncated_fields);
     bind_text(st, 27, normalized_command);
     sqlite3_bind_int(st, 28, normalized_command_truncated);
@@ -8841,9 +8838,10 @@ static int s_coverage_table_checked;
 static int s_coverage_table_ready;
 static char s_coverage_boot_id[64];
 static void ordinary_history_close_locked(void);
-static void ordinary_history_commit_tx_locked(void);
+static int ordinary_history_commit_tx_locked(void);
+static int ordinary_history_enabled(void);
 static void ordinary_history_record_locked(const EdrBehaviorRecord *r, int64_t ts,
-                                           uint64_t resolved_file_key);
+                                           uint64_t resolved_file_key, int protected_event);
 static void evidence_crypto_anchor_close_locked(void);
 static void evidence_anchor_ensure_loaded_locked(sqlite3 *db);
 static void evidence_anchor_advance_locked(sqlite3 *db, uint64_t epoch, const char *event_id);
@@ -9744,7 +9742,7 @@ static int evidence_is_low_value_file_noise(const EdrBehaviorRecord *r) {
   if (evidence_is_agent_self_storage_write(r)) {
     return 1;
   }
-  const char *path = r->file_path[0] ? r->file_path : r->exe_path;
+  const char *path = edr_behavior_event_path(r);
   if (!path || !path[0]) {
     return 0;
   }
@@ -11307,9 +11305,6 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
   evidence_cache_lock();
   int64_t ts = record_time_ns(r);
   dns_resolution_observe_locked(r, ts);
-#if defined(EDR_HAVE_SQLITE)
-  ordinary_history_record_locked(r, ts, resolved_file_key);
-#endif
 #if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_REGISTRY_CONTENT_PILOT)
   if (generation_bound(&registry_actor)) registry_content_capture(r, &registry_actor);
 #endif
@@ -11327,6 +11322,13 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
       ? 0u
       : context_window_matches(r, ts, context_candidate_ids,
                                EDR_EVIDENCE_CONTEXT_WINDOWS);
+#if defined(EDR_HAVE_SQLITE)
+  int protected_event = store_candidate || context_candidate_count != 0u;
+  if (!protected_event && low_value_file_noise && r->type == EDR_EVENT_FILE_WRITE &&
+      ordinary_history_enabled())
+    protected_event = context_window_matches(r, ts, context_candidate_ids, 1u) != 0u;
+  ordinary_history_record_locked(r, ts, resolved_file_key, protected_event);
+#endif
 #if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
   /* The ordinary replay below excludes its own matched alert window. It
    * remains an anchored source for the pilot even when no join is required. */
@@ -11625,6 +11627,9 @@ int edr_local_evidence_cache_record_alert_context(const EdrBehaviorRecord *r,
   if (s_test_alert_prepare_hook) s_test_alert_prepare_hook(s_test_alert_prepare_context);
 #endif
   evidence_cache_lock();
+  /* A direct alert and ordinary history advance the same evidence chain.
+   * Publish the older batch before this alert can advance the anchor. */
+  ordinary_history_commit_tx_locked();
   if (parent_tuple_conflicted(r->ppid, r->parent_process_start_key,
         r->parent_process_creation_filetime_100ns)) {
     context->parent_known = 0;
