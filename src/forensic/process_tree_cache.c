@@ -48,8 +48,12 @@ typedef struct {
 typedef struct {
   PTStoredEntry entry;
   bool occupied;
+  /* Belongs to the hash bucket, not its current occupant. Removal or LRU
+   * eviction leaves holes, so only a whole-table reset may shrink it. */
+  uint16_t max_probe_count;
 } PTHashSlot;
 
+_Static_assert(PT_HT_CAPACITY <= UINT16_MAX, "process tree probe count must fit");
 static PTHashSlot g_pt_table[PT_HT_CAPACITY];
 static uint64_t g_pt_oldest_ns;
 static bool g_pt_initialized;
@@ -514,6 +518,9 @@ static int pt_put_locked(uint32_t pid, uint32_t ppid,
     g_pt_metrics.entries++;
   }
   if (!was_occupied) {
+    size_t probes = (target + PT_HT_CAPACITY - idx) % PT_HT_CAPACITY + 1u;
+    if (probes > g_pt_table[idx].max_probe_count)
+      g_pt_table[idx].max_probe_count = (uint16_t)probes;
     pt_clear_entry(e);
     e->pid = pid;
     e->ppid = ppid;
@@ -689,15 +696,16 @@ int edr_pt_cache_snapshot_at(uint32_t pid, uint64_t event_time_ns, ProcessTreeEn
   return rc;
 }
 
-int edr_pt_cache_snapshot_verified_at(uint32_t pid, uint64_t at_ns,
-                                    ProcessTreeEntry *out) {
+static int pt_lookup_verified_at(uint32_t pid, uint64_t at_ns, ProcessTreeEntry *out,
+                                 uint64_t *start_key, uint64_t *creation_filetime_100ns) {
   const PTStoredEntry *selected = NULL;
   int had_pid = 0;
-  if (!out) return -1;
-  memset(out, 0, sizeof(*out));
   if (!pid || !at_ns) return -1;
   pt_lock();
-  for (size_t i = 0u; i < PT_HT_CAPACITY && g_pt_initialized; ++i) {
+  size_t idx = pt_hash(pid);
+  size_t count = g_pt_initialized ? g_pt_table[idx].max_probe_count : 0u;
+  for (size_t offset = 0u; offset < count; ++offset) {
+    size_t i = (idx + offset) % PT_HT_CAPACITY;
     const PTStoredEntry *entry = &g_pt_table[i].entry;
     if (!g_pt_table[i].occupied || entry->pid != pid) continue;
     had_pid = 1;
@@ -718,7 +726,12 @@ int edr_pt_cache_snapshot_verified_at(uint32_t pid, uint64_t at_ns,
   int rc = -1;
   if (selected) {
     /* Copy this exact tuple directly; never reselect by PID after unlocking. */
-    pt_copy_snapshot(selected, out);
+    if (out) {
+      pt_copy_snapshot(selected, out);
+    } else {
+      *start_key = selected->process_start_key;
+      *creation_filetime_100ns = selected->creation_filetime_100ns;
+    }
     g_pt_metrics.snapshot_hits++;
     rc = 0;
   } else if (had_pid) {
@@ -729,6 +742,22 @@ int edr_pt_cache_snapshot_verified_at(uint32_t pid, uint64_t at_ns,
   }
   pt_unlock();
   return rc;
+}
+
+int edr_pt_cache_snapshot_verified_at(uint32_t pid, uint64_t at_ns,
+                                       ProcessTreeEntry *out) {
+  if (!out) return -1;
+  int rc = pt_lookup_verified_at(pid, at_ns, out, NULL, NULL);
+  if (rc != 0) memset(out, 0, sizeof(*out));
+  return rc;
+}
+
+int edr_pt_cache_generation_verified_at(uint32_t pid, uint64_t at_ns,
+                                         uint64_t *start_key, uint64_t *creation_filetime_100ns) {
+  if (start_key) *start_key = 0;
+  if (creation_filetime_100ns) *creation_filetime_100ns = 0;
+  if (!start_key || !creation_filetime_100ns || start_key == creation_filetime_100ns) return -1;
+  return pt_lookup_verified_at(pid, at_ns, NULL, start_key, creation_filetime_100ns);
 }
 
 int edr_pt_cache_snapshot_parent_at(uint32_t pid, uint64_t child_birth_ns,

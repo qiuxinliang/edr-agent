@@ -173,9 +173,14 @@ typedef struct {
   /* Collector-owned successful mutation of a regular audit PATH object. */
   uint8_t linux_audit_mutation;
 #endif
-  /* Only the Security 4657 builder supplies this independent of ETW1. */
+  /* Collector-private facts for mutually exclusive event types. The 4104
+   * single-record fast path must not take space from the script preview. */
   union {
     EdrRegistryTransition registry_transition;
+    struct {
+      uint64_t timestamp_ns, start_key, creation_filetime_100ns;
+      uint32_t pid;
+    } ps4104_single;
 #ifdef EDR_ENABLE_FILE_WRITE_HISTORY_PILOT
     EdrFileWriteRequest file_write_request;
 #endif

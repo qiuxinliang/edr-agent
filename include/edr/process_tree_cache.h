@@ -127,6 +127,11 @@ int edr_pt_cache_snapshot_at(uint32_t pid, uint64_t event_time_ns, ProcessTreeEn
  * exit covering at_ns. Inferred PID intervals are insufficient. */
 int edr_pt_cache_snapshot_verified_at(uint32_t pid, uint64_t at_ns, ProcessTreeEntry *out);
 
+/* Same proof as the full snapshot. The 4104 callback needs only this pair,
+ * never the process command line or executable path. Both are zero on miss. */
+int edr_pt_cache_generation_verified_at(uint32_t pid, uint64_t at_ns,
+                                         uint64_t *start_key, uint64_t *creation_filetime_100ns);
+
 /* Parent selector uses the same proof at the child's birth. */
 int edr_pt_cache_snapshot_parent_at(uint32_t pid, uint64_t child_birth_ns,
                                     ProcessTreeEntry *out);

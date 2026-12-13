@@ -2708,6 +2708,17 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
                                     sizeof(r->process_generation_source),
                                     ef.process_generation_source, "process_generation_source");
     }
+    if (r->type == EDR_EVENT_SCRIPT_POWERSHELL && ef.eid == 4104u &&
+        !strcmp(ef.prov, "ps") && slot->ps4104_single.pid) {
+      /* Only the collector's complete, time-bound observation can attest
+       * a single record. Never infer an owner from a live PID or script text. */
+      int verified = slot->ps4104_single.pid == r->pid && slot->timestamp_ns &&
+          slot->ps4104_single.timestamp_ns == slot->timestamp_ns &&
+          slot->ps4104_single.start_key && slot->ps4104_single.creation_filetime_100ns;
+      r->process_start_key = verified ? slot->ps4104_single.start_key : 0u;
+      r->process_creation_filetime_100ns = verified ? slot->ps4104_single.creation_filetime_100ns : 0u;
+      strcpy(r->process_generation_source, verified ? "process_tree_cache_verified" : "ps4104_unverified");
+    }
     /* Only the collector's private slot binding can attest an early token
      * query. A textual identity_source/quality or 4688 tuple cannot grant it.
      * This startup fact remains valid after the target exits; later I/O uses

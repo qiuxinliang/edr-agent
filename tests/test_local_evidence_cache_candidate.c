@@ -14788,6 +14788,14 @@ static void test_phase2_ds5_dns_query_results_enrichment(void) {
   assert(strcmp(rec.net_dst, "198.51.100.7") == 0);
 }
 
+static void ps4104_test_generation(EdrPs4104Source *source, uint64_t at) {
+  assert(at != 0u);
+  if (source->pid == 4104u && at == 1000000u) {
+    source->start_key = UINT64_MAX;
+    source->creation_time = UINT64_C(116444736000009999);
+  }
+}
+
 static void test_phase2_ds6_ps4104_reassembly_and_history(void) {
 #if defined(EDR_HAVE_SQLITE)
   EdrPs4104Source source = {0};
@@ -14818,6 +14826,33 @@ static void test_phase2_ds6_ps4104_reassembly_and_history(void) {
   assert(strstr(rec.script_snippet, "sha256=") == NULL);
   assert(strstr(rec.script_snippet, "script_hash=") == NULL);
   assert(!rec.exe_hash[0]);
+  assert(!rec.process_start_key && !rec.process_creation_filetime_100ns);
+  assert(!strcmp(rec.process_generation_source, "ps4104_unverified"));
+  EdrEventSlot unknown = slot;
+  reasm.resolve_generation = ps4104_test_generation;
+  assert(edr_ps4104_process_xml(&reasm, xml_single, 1000000ULL, 1001ULL, &slot) == 1);
+  assert(!reasm.slots && slot.size == unknown.size && !memcmp(slot.data, unknown.data, slot.size));
+  edr_behavior_from_slot(&slot, &rec);
+  assert(rec.process_start_key == UINT64_MAX && rec.process_creation_filetime_100ns == UINT64_C(116444736000009999));
+  assert(!strcmp(rec.process_generation_source, "process_tree_cache_verified"));
+  slot.ps4104_single.pid++;
+  edr_behavior_from_slot(&slot, &rec);
+  assert(!rec.process_start_key && !rec.process_creation_filetime_100ns);
+  assert(!strcmp(rec.process_generation_source, "ps4104_unverified"));
+  slot.ps4104_single.pid--;
+  slot.ps4104_single.start_key = 0;
+  edr_behavior_from_slot(&slot, &rec);
+  assert(!rec.process_start_key && !rec.process_creation_filetime_100ns);
+  assert(!strcmp(rec.process_generation_source, "ps4104_unverified"));
+  slot.ps4104_single.start_key = UINT64_MAX;
+  slot.timestamp_ns++;
+  edr_behavior_from_slot(&slot, &rec);
+  assert(!rec.process_start_key && !rec.process_creation_filetime_100ns);
+  assert(!strcmp(rec.process_generation_source, "ps4104_unverified"));
+  assert(edr_ps4104_process_xml(&reasm, xml_single, 0u, 1002ULL, &slot) == 1);
+  edr_behavior_from_slot(&slot, &rec);
+  assert(!rec.process_start_key && !strcmp(rec.process_generation_source, "ps4104_unverified"));
+  reasm.resolve_generation = NULL;
 
   /* 2. Single-fragment >4096 bytes triggers bounded preview + exact sha256 + original_length. */
   char big_script[5201];
@@ -14982,6 +15017,89 @@ static void test_phase2_ds6_ps4104_reassembly_and_history(void) {
   cleanup_test_sqlite_path(db);
 #endif
 }
+
+#if defined(EDR_HAVE_SQLITE)
+static void test_ps4104_unverified_cache_identity(void) {
+  const char *xml = "<Event><System><EventID>4104</EventID><Execution ProcessID='4104'/></System>"
+      "<EventData><Data Name='ScriptBlockText'>Write-Host synthetic</Data>"
+      "<Data Name='ScriptBlockId'>{11111111-1111-1111-1111-111111111111}</Data></EventData></Event>";
+  const uint64_t birth = UINT64_C(133700000000004104);
+  const int64_t base = (int64_t)time(NULL) * INT64_C(1000000000);
+  test_setenv("EDR_ORDINARY_HISTORY", "1");
+  for (int verified = 0; verified <= 1; ++verified) {
+    char db[512], history[540], bundle[16384], id[160], answer[8192];
+    EdrEventSlot slot;
+    EdrPs4104Reassembler reasm;
+    EdrBehaviorRecord *r = calloc(1, sizeof(*r));
+    assert(r && make_test_sqlite_path(db, sizeof(db)) == 0);
+    edr_ps4104_reassembler_init(&reasm);
+    edr_pt_cache_init();
+    /* The cached interval is still open because the exit was missed. */
+    assert(put_generation(4104, 0, "powershell.exe", "old command", "C:/powershell.exe",
+                          NULL, test_filetime_unix_ns(birth), 4104) == 0);
+    ProcessTreeEntry old;
+    assert(edr_pt_cache_snapshot_at(4104, base, &old) == 0 && old.process_start_key == 4104);
+    assert(edr_local_evidence_cache_open(db, 16, 24) == 0);
+    /* Ordinary script, known-generation anchor, then a script that is also a candidate. */
+    for (int i = 0; i < 3; ++i) {
+      if (i == 1) {
+        init_record(r, EDR_EVENT_NET_CONNECT);
+        r->pid = 4104;
+        set_record_generation(r, 4104);
+        r->event_time_ns = base + i;
+        strcpy(r->event_id, "script-anchor");
+        strcpy(r->net_dst, "192.0.2.74");
+        r->net_dport = 445;
+      } else {
+        assert(edr_ps4104_process_xml(&reasm, xml, base + i, base + i, &slot) == 1);
+        if (verified) {
+          slot.ps4104_single.start_key = 4104;
+          slot.ps4104_single.creation_filetime_100ns = birth;
+        }
+        edr_behavior_from_slot(&slot, r);
+        assert(r->pid == 4104 && r->process_start_key == (verified ? 4104u : 0u));
+        assert(r->process_creation_filetime_100ns == (verified ? birth : 0u));
+        assert(!strcmp(r->process_generation_source,
+                       verified ? "process_tree_cache_verified" : "ps4104_unverified"));
+        strcpy(r->event_id, i ? "script-post" : "script-pre");
+      }
+      strcpy(r->tenant_id, "t-ds6");
+      strcpy(r->endpoint_id, "ep-ds6");
+      if (i) strcpy(r->detection_context, "{\"severity\":\"P0\"}");
+      assert(!!edr_local_evidence_cache_is_candidate(r) == !!i);
+      edr_local_evidence_cache_record_behavior(r);
+    }
+    edr_local_evidence_cache_close();
+    assert(edr_local_evidence_cache_open(db, 16, 24) == 0);
+    sqlite_candidate_id_for_source_event(db, "script-anchor", id, sizeof(id));
+    sqlite_bundle_manifest_for_source_event(db, "script-anchor", bundle, sizeof(bundle));
+    cJSON *root = cJSON_Parse(bundle);
+    const cJSON *pre = cJSON_GetObjectItemCaseSensitive(root, "pre_context_count");
+    assert(cJSON_IsNumber(pre) && pre->valueint == verified);
+    cJSON_Delete(root);
+    assert(sqlite_post_artifact_count(db, id, "script-post") == (uint64_t)verified);
+    sqlite_bundle_manifest_for_source_event(db, "script-post", bundle, sizeof(bundle));
+    assert(edr_local_evidence_cache_query_ordinary_history_json(
+        "t-ds6", "ep-ds6", 0, 0, 0, base, base + 3, 8, answer, sizeof(answer)) == 0);
+    assert(strstr(answer, "script-pre") && strstr(answer, "script-post"));
+    assert(edr_local_evidence_cache_query_ordinary_history_json(
+        "t-ds6", "ep-ds6", 4104, 4104, birth, base, base + 3, 8, answer, sizeof(answer)) == 0);
+    assert(!!strstr(answer, "script-pre") == verified && !!strstr(answer, "script-post") == verified);
+    if (verified)
+      assert_manifest_generation(bundle, "4104", "133700000000004104", "process_tree_cache_verified");
+    else
+      assert_manifest_generation(bundle, "0", "0", "");
+    edr_local_evidence_cache_close();
+    edr_ps4104_reassembler_shutdown(&reasm);
+    edr_pt_cache_shutdown();
+    snprintf(history, sizeof(history), "%s.ordinary-history", db);
+    cleanup_test_sqlite_path(history);
+    cleanup_test_sqlite_path(db);
+    free(r);
+  }
+  test_unsetenv("EDR_ORDINARY_HISTORY");
+}
+#endif
 
 static void test_phase2_ds7_selective_dll_load_history(void) {
   assert(edr_path_is_os_system_dll("C:\\Windows\\System32\\kernel32.dll") == 1);
@@ -20739,6 +20857,7 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("context", test_phase1_ds2_ds3_ds4_cache_and_history());
   RUN_CACHE_CASE("context", test_phase2_ds5_dns_query_results_enrichment());
   RUN_CACHE_CASE("context", test_phase2_ds6_ps4104_reassembly_and_history());
+  RUN_CACHE_CASE("context", test_ps4104_unverified_cache_identity());
   RUN_CACHE_CASE("context", test_phase2_ds7_selective_dll_load_history());
   RUN_CACHE_CASE("context", test_phase2_ds8_prelock_file_id_binding());
   RUN_CACHE_CASE("context", test_ordinary_write_alert_boundary());

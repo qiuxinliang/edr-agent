@@ -2180,11 +2180,8 @@ static DWORD WINAPI edr_defender_callback(EVT_SUBSCRIBE_NOTIFY_ACTION action,
 /* A PID observation alone cannot prove generation. Only use a verified
  * lifetime at the source timestamp, never a later view of the live PID. */
 static void edr_ps_4104_generation(EdrPs4104Source *source, uint64_t ts) {
-  ProcessTreeEntry entry;
-  if (edr_pt_cache_snapshot_verified_at(source->pid, ts, &entry) == 0) {
-    source->start_key = entry.process_start_key;
-    source->creation_time = entry.creation_filetime_100ns;
-  }
+  (void)edr_pt_cache_generation_verified_at(source->pid, ts, &source->start_key,
+                                             &source->creation_time);
 }
 
 static DWORD WINAPI edr_ps_4104_callback(EVT_SUBSCRIBE_NOTIFY_ACTION action,

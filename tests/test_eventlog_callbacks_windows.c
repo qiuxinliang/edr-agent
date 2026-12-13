@@ -1,0 +1,142 @@
+/* Opt-in Windows lab probe. Include the real internal callbacks; never
+ * start the Agent's ETW sessions or touch an existing bus or evidence DB. */
+#include "../src/collector/collector_win.c"
+
+/* The controlled positive case refreshes the real tree from the same
+ * live fixture process handle. Never infer a lifetime from the event. */
+typedef struct {
+  HANDLE process;
+  EdrLiveProcessGeneration actor;
+  int refresh;
+  volatile LONG failed;
+} LabSource;
+
+static uint64_t sample_alive(LabSource *source) {
+  FILETIME now;
+  GetSystemTimePreciseAsFileTime(&now);
+  uint64_t t = ((uint64_t)now.dwHighDateTime << 32) | now.dwLowDateTime;
+  return WaitForSingleObject(source->process, 0) == WAIT_TIMEOUT ?
+      (t - UINT64_C(116444736000000000)) * 100u : 0;
+}
+
+static DWORD WINAPI observe_script(EVT_SUBSCRIBE_NOTIFY_ACTION action, PVOID ctx, EVT_HANDLE event) {
+  LabSource *s = ctx;
+  if (action != EvtSubscribeActionDeliver || !event ||
+      (s->refresh && edr_pt_cache_mark_alive_generation(s->actor.pid, s->actor.process_start_key,
+                            s->actor.creation_filetime_100ns, sample_alive(s)) != 0)) {
+    InterlockedExchange(&s->failed, 1);
+    return ERROR_SUCCESS;
+  }
+  return edr_ps_4104_callback(action, NULL, event);
+}
+
+static int verify_parent(unsigned pid, LabSource *s) {
+  EdrLiveProcessGeneration self;
+  uint32_t owner;
+  uint8_t state;
+  FILETIME created, exited, kernel, user;
+  if (!edr_process_generation_query_live(GetCurrentProcess(), &self, NULL, 0) ||
+      !edr_process_parent_pid_query_live(GetCurrentProcess(), &self, &owner, &state, NULL, 0) ||
+      owner != pid) return 0;
+  s->process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, owner);
+  if (!s->process || !edr_process_generation_query_live(s->process, &s->actor, NULL, 0) ||
+      s->actor.pid != owner || !GetProcessTimes(s->process, &created, &exited, &kernel, &user) ||
+      ((uint64_t)created.dwHighDateTime << 32 | created.dwLowDateTime) != s->actor.creation_filetime_100ns ||
+      self.creation_filetime_100ns < s->actor.creation_filetime_100ns) return 0;
+  uint64_t at = sample_alive(s);
+  return at && !edr_pt_cache_put_generation(owner, 0, "", "", "", "", at,
+                                            s->actor.process_start_key, s->actor.creation_filetime_100ns) &&
+         !edr_pt_cache_mark_alive_generation(owner, s->actor.process_start_key, s->actor.creation_filetime_100ns, at);
+}
+
+static int observe(unsigned parent, unsigned bytes, const char *digest, int refresh) {
+  LabSource source = {0};
+  source.refresh = refresh;
+  wchar_t query[256];
+  int result = 3;
+  EVT_HANDLE sec = NULL, ps = NULL;
+  EdrBehaviorRecord *r = calloc(1, sizeof(*r));
+  if (!r) return 2;
+  if (!verify_parent(parent, &source)) { fprintf(stderr, "callback parent verification failed\n"); goto done; }
+  swprintf(query, 256, L"*[System[EventID=4688] and EventData[Data[@Name='ProcessId']='0x%x']]", parent);
+  sec = EvtSubscribe(NULL, NULL, L"Security", query, NULL, NULL, edr_security_eventlog_callback,
+                     EvtSubscribeToFutureEvents);
+  if (!sec) { fprintf(stderr, "4688 subscription error=%lu\n", GetLastError()); goto done; }
+  swprintf(query, 256, L"*[System[EventID=4104 and Execution[@ProcessID=%u]]]", parent);
+  ps = EvtSubscribe(NULL, NULL, L"Microsoft-Windows-PowerShell/Operational", query, NULL, &source,
+                    observe_script, EvtSubscribeToFutureEvents);
+  if (!ps) { fprintf(stderr, "4104 subscription error=%lu\n", GetLastError()); goto done; }
+
+  SYSTEM_INFO info;
+  GetNativeSystemInfo(&info);
+  puts("ready");
+  printf("arch=%u\n", (unsigned)info.wProcessorArchitecture);
+  fflush(stdout);
+  DWORD started = GetTickCount();
+  unsigned scripts = 0, children = 0;
+  EdrEventSlot slot;
+  char hash[96], length[64];
+  snprintf(hash, sizeof(hash), "script_hash=%s", digest);
+  snprintf(length, sizeof(length), "original_length=%u", bytes);
+  while (GetTickCount() - started < 12000u) {
+    if (!edr_event_bus_try_pop(s_bus, &slot)) { Sleep(10); continue; }
+    edr_behavior_from_slot(&slot, r);
+    if (r->type == EDR_EVENT_PROCESS_CREATE && r->is_security_4688) {
+      /* The receiver's own 4688 may arrive after subscription. The driver
+       * compares this PID and timestamp to the actual child and audit log. */
+      if (!strstr(r->cmdline, "--fixture-child")) continue;
+      if (!r->pid || r->ppid != parent || r->event_time_ns <= 0 || r->process_start_key ||
+          r->process_creation_filetime_100ns) {
+        result = 4;
+        goto done;
+      }
+      printf("process=%u time=%lld\n", r->pid, (long long)r->event_time_ns);
+      children++;
+    }
+    if (r->type == EDR_EVENT_SCRIPT_POWERSHELL && strstr((char *)slot.data, hash)) {
+      const char *scope = bytes > 65536u ? "script_hash_scope=retained" : "script_hash_scope=full";
+      if (r->pid != parent || r->event_time_ns <= 0 ||
+          r->process_start_key != (refresh ? source.actor.process_start_key : 0u) ||
+          r->process_creation_filetime_100ns != (refresh ? source.actor.creation_filetime_100ns : 0u) ||
+          strcmp(r->process_generation_source, refresh ? "process_tree_cache_verified" : "ps4104_unverified")) {
+        result = 5; goto done;
+      }
+      if (!strstr(r->script_snippet, hash) || !strstr(r->script_snippet, length) ||
+          !strstr(r->script_snippet, scope) || !strstr(r->source_truncated_fields, "source.xml_bounded")) {
+        result = 6;
+        goto done;
+      }
+      printf("script=%u time=%lld\n", bytes, (long long)r->event_time_ns);
+      scripts++;
+    }
+    if (scripts && children) break;
+  }
+  result = scripts == 1 && children == 1 ? 0 : 7;
+done:
+  if (sec) EvtClose(sec);
+  if (ps) EvtClose(ps);
+  if (source.failed) result = 8;
+  if (source.process) CloseHandle(source.process);
+  if (result) fprintf(stderr, "callback result=%d received_4688=%llu completed_4104=%llu\n", result,
+                       (unsigned long long)s_health.security_4688_received, (unsigned long long)s_health.ps_4104_received);
+  free(r);
+  return result;
+}
+
+int main(int argc, char **argv) {
+  if (argc == 2 && !strcmp(argv[1], "--fixture-child")) return 0;
+  if (argc != 5 || (strcmp(argv[4], "fresh") && strcmp(argv[4], "stale")) ||
+      strlen(argv[3]) != 64u || strspn(argv[3], "0123456789abcdef") != 64u) return 2;
+  unsigned parent = (unsigned)strtoul(argv[1], NULL, 10), bytes = (unsigned)strtoul(argv[2], NULL, 10);
+  if (!parent || (bytes != 6144 && bytes != 73728) || getenv("EDR_COLLECTOR_ADMIT_ALL")) return 2;
+  s_bus = edr_event_bus_create(32);
+  if (!s_bus) return 2;
+  edr_pt_cache_init();
+  edr_ps4104_reassembler_init(&s_ps4104_reassembler);
+  s_ps4104_reassembler.resolve_generation = edr_ps_4104_generation;
+  int rc = observe(parent, bytes, argv[3], !strcmp(argv[4], "fresh"));
+  edr_ps4104_reassembler_shutdown(&s_ps4104_reassembler);
+  edr_pt_cache_shutdown();
+  edr_event_bus_destroy(s_bus);
+  return rc;
+}

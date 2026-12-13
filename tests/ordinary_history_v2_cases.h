@@ -1,6 +1,7 @@
 /* Production command replay in an isolated synthetic cache. Every page is
  * signed independently. No process-wide grant or test-only query path. */
 #define HISTORY_V2_DB "signed-history.db"
+#include "../src/collector/ps4104_reassembler.h"
 
 static void history_v2_status(int open, int idle) {
   EdrEvidenceCacheStatus status;
@@ -525,6 +526,94 @@ static void history_v2_windows(void) {
   EVP_PKEY_free(key);
 }
 
+/* Synthetic collector lifetime lookup. Same PID, one recycled generation
+ * and one event with no lifetime. Never populate the parsed record by hand. */
+#define HISTORY_PS_TIME UINT64_C(1797140000000000000)
+static void history_ps_generation(EdrPs4104Source *source, uint64_t when) {
+  assert(source->pid == 42 && when >= HISTORY_PS_TIME && when <= HISTORY_PS_TIME + 4);
+  if (when == HISTORY_PS_TIME + 2) return;
+  source->start_key = UINT64_MAX;
+  source->creation_time = HISTORY_BIRTH + (when == HISTORY_PS_TIME + 1);
+}
+
+static void history_ps_signed(EVP_PKEY *key, EdrBehaviorRecord *r, EdrCommandStateRecord *record) {
+  const char *texts[] = {"Write-Output &apos;same &amp; verified&apos;", "Write-Output other", "Write-Output unknown"};
+  EdrPs4104Reassembler reasm;
+  EdrEventSlot slot;
+  char source[5][EDR_BR_ID_LEN], preview[5][2049];
+  edr_ps4104_reassembler_init(&reasm);
+  reasm.resolve_generation = history_ps_generation;
+  assert(!edr_local_evidence_cache_open_with_policy("script.db", 16, 1, 4));
+  for (unsigned i = 0; i < 5; ++i) {
+    unsigned parts = i == 4 ? 12 : 1;
+    char fragment[6145], xml[7000];
+    memset(fragment, i == 3 ? 'L' : 'M', sizeof(fragment) - 1);
+    fragment[sizeof(fragment) - 1] = 0;
+    for (unsigned n = 1; n <= parts; ++n) {
+      int len = snprintf(xml, sizeof(xml),
+          "<Event><System><Channel>Microsoft-Windows-PowerShell/Operational</Channel><EventID>4104</EventID>"
+          "<Execution ProcessID='42'/></System><EventData><Data Name='MessageNumber'>%u</Data>"
+          "<Data Name='MessageTotal'>%u</Data><Data Name='ScriptBlockId'>synthetic-%u</Data>"
+          "<Data Name='ScriptBlockText'>%s</Data><Data Name='Path'>C:/Synthetic/sample.ps1</Data></EventData></Event>",
+          n, parts, i, i < 3 ? texts[i] : fragment);
+      assert(len > 0 && (size_t)len < sizeof(xml));
+      assert(edr_ps4104_process_xml(&reasm, xml, HISTORY_PS_TIME + i, 1000 + n, &slot) == (n == parts));
+    }
+    edr_behavior_from_slot(&slot, r);
+    assert(r->type == EDR_EVENT_SCRIPT_POWERSHELL && r->pid == 42 && r->event_id[0]);
+    assert(!strcmp(r->process_generation_source, i == 2 ? "ps4104_unverified" : "process_tree_cache_verified"));
+    strcpy(r->tenant_id, "t");
+    strcpy(r->endpoint_id, "ep");
+    strcpy(source[i], r->event_id);
+    size_t bytes = strlen(r->script_snippet);
+    assert(i < 3 ? bytes < 1024 : bytes > 2048);
+    if (bytes > 2048) bytes = 2048; /* AES-GCM plaintext limit includes sensor metadata. */
+    memcpy(preview[i], r->script_snippet, bytes);
+    preview[i][bytes] = 0;
+    edr_local_evidence_cache_record_behavior(r);
+  }
+  edr_ps4104_reassembler_shutdown(&reasm);
+  edr_local_evidence_cache_close();
+
+  /* Both excluded controls must actually be present in the encrypted store. */
+  sqlite3 *db = NULL;
+  sqlite3_stmt *st = NULL;
+  assert(sqlite3_open_v2("script.db.ordinary-history", &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK);
+  const char *sql = "SELECT count(*),sum(process_start_key='0' AND process_creation_filetime_100ns='0'),"
+      "sum(process_start_key='18446744073709551615' AND process_creation_filetime_100ns='133700000000000002') "
+      "FROM ordinary_events WHERE pid=42 AND cmdline LIKE 'enc:v1:%'";
+  assert(sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW);
+  assert(sqlite3_column_int(st, 0) == 5 && sqlite3_column_int(st, 1) == 1 && sqlite3_column_int(st, 2) == 1);
+  assert(sqlite3_finalize(st) == SQLITE_OK && sqlite3_close(db) == SQLITE_OK);
+  assert(!edr_local_evidence_cache_open_with_policy("script.db", 16, 1, 4));
+  history_v2_status(0, 1);
+  int64_t issued = history_pilot_now_ms();
+  cJSON *request = history_v2_request(HISTORY_PS_TIME + 4, issued);
+  cJSON *receipt = history_v2_run(key, request, issued, 0, 0, NULL, record);
+  assert(history_window_body(record) > 0);
+  const cJSON *rows = cJSON_GetObjectItemCaseSensitive(receipt, "rows");
+  assert(cJSON_GetArraySize(rows) == 3 && cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(receipt, "output_truncated")));
+  for (int j = 0; j < 3; ++j) {
+    unsigned i = j ? (unsigned)j + 2 : 0;
+    const cJSON *row = cJSON_GetArrayItem(rows, j);
+    const char *body = fixture_string(row, "cmdline");
+    assert(!strcmp(source[i], fixture_string(row, "source_event_id")) && !strcmp(body, preview[i]) &&
+           !strcmp(fixture_string(row, "path"), "C:/Synthetic/sample.ps1") &&
+           cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(row, "type")) == EDR_EVENT_SCRIPT_POWERSHELL);
+    /* Independent SHA-256 of the entire 6144-byte single and the first
+     * 65536 retained bytes of the 73728-byte multipart script. */
+    if (!i) assert(strstr(body, "Write-Output 'same & verified'"));
+    else if (i == 3) assert(strstr(body, "original_length=6144") && strstr(body, "script_hash_scope=full") &&
+        strstr(body, "script_hash=46648b7c357c5181c2b8bacd70b07f2167721495d57d67bff4a237541438fcdc"));
+    else assert(strstr(body, "original_length=73728") && strstr(body, "script_hash_scope=retained") &&
+        strstr(body, "script_hash=876e939784ea8cec38a15e77b3d5b1b44877c8a4e5a8029982d6710c474fecec"));
+  }
+  printf("P07 signed 4104 encrypted=5 returned=3 preview_bytes=%zu/%zu/%zu\n",
+         strlen(preview[0]), strlen(preview[3]), strlen(preview[4]));
+  cJSON_Delete(receipt);
+  cJSON_Delete(request);
+}
+
 static void test_ordinary_v2(const char *base, int export_pages) {
   EdrConfig cfg = {0};
   strcpy(cfg.agent.tenant_id, "t");
@@ -573,6 +662,8 @@ static void test_ordinary_v2(const char *base, int export_pages) {
     history_v2_byte_boundary(key, t, record);
     history_v2_counterexamples(key, t, request, record);
     history_v2_limit(key, r, record, t);
+    edr_local_evidence_cache_close();
+    history_ps_signed(key, r, record);
   }
   cJSON_Delete(request);
   edr_local_evidence_cache_close();

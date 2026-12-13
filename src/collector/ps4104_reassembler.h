@@ -160,34 +160,25 @@ static inline int edr_ps4104_same_generation(const EdrPs4104Slot *slot,
          slot->source.creation_time == source->creation_time;
 }
 
-/* No slot allocation for singles. Resolve a lifetime only for a pending
- * matching block. Recheck after lookup without nesting the two locks. */
+/* Singles never allocate a fragment slot. Resolve their lifetime before
+ * taking this lock, even when there is no pending multipart block. */
 static inline int edr_ps4104_single_conflicts(
-    EdrPs4104Reassembler *r, EdrPs4104Source *source, const char *id,
-    uint64_t timestamp_ns, uint64_t now_ns) {
+    EdrPs4104Reassembler *r, const EdrPs4104Source *source, const char *id,
+    uint64_t now_ns) {
   if (!r || !r->initialized || !*id || !source->pid) return 0;
-  int lookup = r->resolve_generation && timestamp_ns;
-  for (;;) {
-    edr_ps4104_lock(r);
-    size_t i;
-    for (i = 0u; r->slots && i < EDR_PS4104_MAX_SLOTS; ++i) {
-      EdrPs4104Slot *s = &r->slots[i];
-      if (!s->active || !edr_ps4104_same_block(s, source, id) ||
-          (now_ns >= s->last_seen_ns && now_ns - s->last_seen_ns >= EDR_PS4104_TTL_NS))
-        continue;
-      if (lookup) break;
-      if (!edr_ps4104_same_generation(s, source)) continue;
-      if (!s->conflicted) r->fragment_conflicts++;
-      s->conflicted = 1u;
-      edr_ps4104_unlock(r);
-      return 1;
-    }
-    int found = r->slots && i < EDR_PS4104_MAX_SLOTS;
+  edr_ps4104_lock(r);
+  for (size_t i = 0u; r->slots && i < EDR_PS4104_MAX_SLOTS; ++i) {
+    EdrPs4104Slot *s = &r->slots[i];
+    if (!s->active || !edr_ps4104_same_block(s, source, id) ||
+        (now_ns >= s->last_seen_ns && now_ns - s->last_seen_ns >= EDR_PS4104_TTL_NS) ||
+        !edr_ps4104_same_generation(s, source)) continue;
+    if (!s->conflicted) r->fragment_conflicts++;
+    s->conflicted = 1u;
     edr_ps4104_unlock(r);
-    if (!found) return 0;
-    r->resolve_generation(source, timestamp_ns);
-    lookup = 0;
+    return 1;
   }
+  edr_ps4104_unlock(r);
+  return 0;
 }
 
 static inline int edr_ps4104_reassembler_ingest(
@@ -551,7 +542,9 @@ static inline int edr_ps4104_process_xml(EdrPs4104Reassembler *r,
                                      sizeof(stack_text), &decoded_len, NULL);
   EdrPs4104Assembled assembled;
   if (msg_tot <= 1u) {
-    if (edr_ps4104_single_conflicts(r, &source, sb_id, timestamp_ns, now_ns))
+    if (pid && timestamp_ns && r && r->initialized && r->resolve_generation)
+      r->resolve_generation(&source, timestamp_ns);
+    if (edr_ps4104_single_conflicts(r, &source, sb_id, now_ns))
       return -2;
     size_t avail_in_stack = strlen(stack_text);
     if (decoded_len >= sizeof(stack_text)) {
@@ -567,6 +560,12 @@ static inline int edr_ps4104_process_xml(EdrPs4104Reassembler *r,
     }
     (void)edr_ps4104_build_slot(sb_id, path, pid, timestamp_ns, &assembled,
                                 out_slot);
+    /* Keep the old single-part text byte-for-byte. The private tuple
+     * travels with the event through admission and the in-process bus. */
+    out_slot->ps4104_single.pid = pid;
+    out_slot->ps4104_single.timestamp_ns = timestamp_ns;
+    out_slot->ps4104_single.start_key = source.start_key;
+    out_slot->ps4104_single.creation_filetime_100ns = source.creation_time;
     edr_ps4104_assembled_free(&assembled);
     return 1;
   }

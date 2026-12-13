@@ -1244,6 +1244,10 @@ static int record_process_generation(const EdrBehaviorRecord *r,
     }
     return 1;
   }
+  /* The 4104 collector could not attest this actor. A still-open PID
+   * interval after a missed exit cannot supply the missing generation. */
+  if (r->type == EDR_EVENT_SCRIPT_POWERSHELL &&
+      !strcmp(r->process_generation_source, "ps4104_unverified")) return 0;
   return generation_from_matching_record_snapshot(r, out);
 }
 

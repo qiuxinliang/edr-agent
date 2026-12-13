@@ -71,6 +71,42 @@ static void put_exact(uint32_t pid, uint32_t ppid, uint64_t key, uint64_t birth)
       "C:/parent.exe", "", birth, key, test_unix_ns_to_filetime(birth)) == 0);
 }
 
+static void test_verified_lookup_across_holes(void) {
+  const uint64_t birth = UINT64_C(1700000000000000000);
+  const uint64_t later = birth + 10000u;
+  /* Both PIDs hash to the last slot. The second PID wraps around, and
+   * its older lifetime must remain reachable through a hole at home. */
+  const uint32_t first = 175u, pid = first + 4096u;
+  ProcessTreeEntry entry;
+  reset_exit_test();
+  put_exact(first, 4u, 1u, birth);
+  put_exact(pid, 4u, 2u, birth);
+  assert(edr_pt_cache_mark_exit_generation(pid, 2u, birth + 1000u) == 0);
+  assert(edr_pt_cache_remove(first) == 0);
+  assert(edr_pt_cache_snapshot_verified_at(pid, birth + 100u, &entry) == 0);
+  assert(entry.process_start_key == 2u);
+  put_exact(pid, 4u, 3u, later);
+  assert(edr_pt_cache_mark_alive_generation(pid, 3u, test_unix_ns_to_filetime(later),
+                                            later + 100u) == 0);
+  assert(edr_pt_cache_snapshot_verified_at(pid, birth + 100u, &entry) == 0);
+  assert(entry.process_start_key == 2u);
+  assert(edr_pt_cache_snapshot_verified_at(pid, later + 100u, &entry) == 0);
+  assert(entry.process_start_key == 3u);
+  uint64_t key = 0, ft = 0;
+  assert(edr_pt_cache_generation_verified_at(pid, later + 100u, &key, &ft) == 0);
+  assert(key == entry.process_start_key && ft == entry.creation_filetime_100ns);
+  assert(edr_pt_cache_generation_verified_at(pid, later + 101u, &key, &ft) == -2);
+  assert(!key && !ft);
+  assert(edr_pt_cache_generation_verified_at(pid, birth + 100u, &key, &ft) == 0);
+  assert(key == 2u && ft == test_unix_ns_to_filetime(birth));
+  assert(edr_pt_cache_snapshot_verified_at(pid, later + 101u, &entry) == -2);
+  assert(!entry.pid && !entry.process_start_key && !entry.creation_filetime_100ns);
+  assert(edr_pt_cache_remove(pid) == 0);
+  assert(edr_pt_cache_generation_verified_at(pid, later, &key, &ft) == -1);
+  assert(!key && !ft);
+  assert(edr_pt_cache_snapshot_verified_at(pid, later, &entry) == -1);
+}
+
 static void test_exit_observation_order_and_idempotence(void) {
   const uint64_t birth = UINT64_C(1700000000000000000);
   const uint64_t child = birth + UINT64_C(1000000);
@@ -348,6 +384,7 @@ static void test_concurrent_lifecycle_observations(void) {
 #endif
 
 int main(void) {
+  test_verified_lookup_across_holes();
   ProcessTreeEntry entry;
   edr_pt_cache_init();
   assert(edr_pt_cache_snapshot(4242u, &entry) == -1);
