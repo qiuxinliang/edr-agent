@@ -924,6 +924,7 @@ class WindowsReleaseGateTests(unittest.TestCase):
                 '#define small char\n'
                 'typedef uint32_t DWORD;\n#define WINAPI\n'
                 'typedef void *HANDLE;\ntypedef void *LPVOID;\ntypedef int BOOL;\n'
+                'DWORD WINAPI GetFullPathNameA(const char *, DWORD, char *, char **);\n'
                 '/* Compile-only SDK declarations; no synchronization implementation. */\n'
                 'typedef uint32_t ULONG;\n'
                 'typedef struct { void *Ptr; } SRWLOCK;\n'

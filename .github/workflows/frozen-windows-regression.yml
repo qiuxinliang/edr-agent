@@ -55,6 +55,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          fetch-depth: 4
       - name: Check native host
         shell: pwsh
         run: |
@@ -332,7 +333,7 @@ jobs:
           $u=(Resolve-Path ./scripts/edr_agent_inplace_update.ps1).Path
           $h=(Get-FileHash -LiteralPath $u -Algorithm SHA256).Hash.ToLowerInvariant()
           $bad=@()
-          foreach ($n in 'stop','health_clock','storage_start','admission','task_recovery') {
+          foreach ($n in 'stop','health_clock','admission','task_recovery') {
             try {
               $params=@{UpdaterPath=$u}
               if ($n -in 'stop','health_clock') { $params.UpdaterSha256=$h }
@@ -345,3 +346,87 @@ jobs:
             catch { $bad += $n; Write-Warning $_.Exception.Message }
           }
           if ($bad.Count) { throw "Lifecycle failures $bad" }
+      - name: Validate storage startup with Windows PowerShell 5.1
+        if: always() && !cancelled()
+        shell: powershell
+        run: |
+          & ./tests/test_windows_updater_storage_start.ps1 -UpdaterPath (Resolve-Path ./scripts/edr_agent_inplace_update.ps1).Path
+      - name: Check encrypted and clear learning state across the original 790 reader
+        if: always() && !cancelled() && env.VCPKG_INSTALLED_ROOT != ''
+        timeout-minutes: 6
+        shell: pwsh
+        run: |
+          $scratch = Join-Path $env:RUNNER_TEMP 'learning-rollback'
+          $old = Join-Path $scratch 'legacy'
+          New-Item -Type Directory -Force -Path $old | Out-Null
+          git archive --output="$scratch/old.tar" 144d589720287f8d9dca6d36226f10a0c6ec21d6 include src
+          if ($LASTEXITCODE) { throw 'Legacy archive failed' }
+          tar -xf "$scratch/old.tar" -C $old
+          if ($LASTEXITCODE) { throw 'Legacy extraction failed' }
+          $prefix=$env:VCPKG_INSTALLED_ROOT
+          $env:PATH="$prefix\bin;$env:PATH"
+          @'
+          #include "edr/local_baseline_sidecar.h"
+          #include <stdlib.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <time.h>
+          int main(int argc,char **argv) {
+           if(argc!=2) return 2;
+           if(!strcmp(argv[1],"read")){
+            EdrLocalBaselineSidecar *sc=edr_baseline_sidecar_open("./local_baseline.db");
+            EdrLocalBaselineEngine *e=edr_local_baseline_create(0);
+            if(!sc||!e)return 3;
+            char cohort[128]={0}; int rc=edr_baseline_sidecar_load_checkpoint(sc,e,cohort,sizeof(cohort));
+            printf("{\"read_rc\":%d,\"count\":%u}\n",rc,edr_local_baseline_matured_samples(e));
+            edr_baseline_sidecar_close(sc);edr_local_baseline_destroy(e);return 0;
+           }
+           if(edr_local_baseline_runtime_init("./synthetic-evidence.db","fixture")!=0) return 4;
+           if(!strcmp(argv[1],"learn")){
+            int64_t t=(int64_t)time(NULL)*1000000000LL;
+            for(int i=0;i<20;i++){
+             EdrBaselineObservation obs={0};EdrBaselineVerdict v;
+             obs.event_ns=t+i*1000000000LL;obs.parent_family_hash=0x1111;obs.child_family_hash=0x2222+i%3;
+             obs.cms_keys[EDR_CMS_CH_PROCESS_PATH]=obs.child_family_hash;obs.cms_present[EDR_CMS_CH_PROCESS_PATH]=1;obs.signer_trusted=1;
+             if(edr_local_baseline_runtime_evaluate(&obs,&v))return 5;
+            }
+           }
+           EdrLocalBaselineRuntimeStats st;
+           if(edr_local_baseline_runtime_get_stats(&st)||!st.sidecar_open)return 6;
+           printf("{\"runtime_count\":%llu,\"saves\":%llu}\n",(unsigned long long)st.matured_count,(unsigned long long)st.checkpoint_saves);
+           edr_local_baseline_runtime_shutdown();return 0;
+          }
+          '@ | Set-Content -Path "$scratch/side.c" -Encoding ascii
+          foreach ($arm in 'legacy','current') {
+            $src=if ($arm -eq 'legacy') { $old } else { $env:GITHUB_WORKSPACE }
+            Push-Location $scratch
+            try {
+              cl /nologo /std:c11 /MD /O2 /D_CRT_SECURE_NO_WARNINGS /DEDR_HAVE_SQLITE=1 /DEDR_HAVE_OPENSSL_HTTP=1 "/I$src\include" "/I$prefix\include" side.c "$src\src\storage\local_baseline.c" "$src\src\storage\local_baseline_sidecar.c" "$src\src\command\sha256.c" "/Fe:$arm.exe" /link "/LIBPATH:$prefix\lib" sqlite3.lib libcrypto.lib advapi32.lib bcrypt.lib
+              if ($LASTEXITCODE) { throw "Learning fixture compilation failed for $arm" }
+            } finally { Pop-Location }
+            & ./scripts/Assert-WindowsPeArchitecture.ps1 -Path "$scratch/$arm.exe" -Architecture $env:EDR_RELEASE_ARCH
+          }
+          @'
+          import subprocess as sp,os,pathlib,json,secrets
+          root=pathlib.Path(__file__).parent
+          def run(role,mode):
+              p=sp.run([str(root/(role+'.exe')),mode],cwd=case,env=env,timeout=30,text=True,capture_output=True,check=True)
+              return json.loads(p.stdout)
+          bad=[]
+          for kind in ['clear','key','flag']:
+              case=root/kind
+              case.mkdir()
+              env=os.environ.copy()
+              if kind=='key':env['EDR_BASELINE_KEY_HEX']=secrets.token_hex(32)
+              if kind=='flag':env['EDR_BASELINE_SIDECAR_ENCRYPT']='1'
+              run('current','learn')
+              start=run('current','read')
+              first=run('legacy','read')
+              boot=run('legacy','boot')
+              end=run('current','read')
+              print('Learning rollback',kind,start,first,boot,end,flush=True)
+              if start!={'read_rc':0,'count':20} or first!=start or boot['runtime_count']!=20 or end!=start:bad.append(kind)
+          if bad:raise SystemExit('Learning rollback failed: '+','.join(bad))
+          '@ | Set-Content -Path "$scratch/check.py" -Encoding ascii
+          python "$scratch/check.py"
+          if ($LASTEXITCODE) { throw 'Learning-state preservation check failed' }

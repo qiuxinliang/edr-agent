@@ -266,6 +266,13 @@ add_executable(test_command_process ${CMAKE_CURRENT_SOURCE_DIR}/test_command_pro
 target_include_directories(test_command_process PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party/cjson)
 target_link_libraries(test_command_process PRIVATE Threads::Threads edr_egress_policy)
 if(WIN32)
+  # Both fixtures own their termination stub. Link the real identity query
+  # without replacing that stub or changing the Agent's production object.
+  add_library(edr_test_generation_query OBJECT ${CMAKE_SOURCE_DIR}/src/preprocess/process_generation.c)
+  target_include_directories(edr_test_generation_query PRIVATE ${CMAKE_SOURCE_DIR}/include)
+  target_compile_definitions(edr_test_generation_query PRIVATE
+    edr_process_terminate_checked=edr_test_unused_terminate_checked)
+  target_link_libraries(test_command_process PRIVATE edr_test_generation_query)
   target_link_libraries(test_command_process PRIVATE advapi32 ws2_32)
 endif()
 edr_apply_test_warnings(test_command_process)
@@ -3020,6 +3027,7 @@ if(SQLite3_FOUND)
     target_link_libraries(test_native_v5_capabilities PRIVATE m)
   endif()
   if(WIN32)
+    target_link_libraries(test_native_v5_capabilities PRIVATE edr_test_generation_query)
     target_link_libraries(test_native_v5_capabilities PRIVATE advapi32 ws2_32 psapi)
   endif()
   edr_apply_test_warnings(test_native_v5_capabilities)
