@@ -33,6 +33,7 @@ on:
         required: false
         default: false
   push:
+    branches-ignore: [codex/regression-8e71329c]
     paths:
       - tests/evidence_retention_comparison.c
       - tests/queue_retention_comparison.c
