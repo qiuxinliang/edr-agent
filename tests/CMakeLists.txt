@@ -1380,6 +1380,8 @@ add_test(NAME detection_sensor_bridge COMMAND test_detection_sensor_bridge WORKI
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EDR_WITH_LINUX_COLLECTOR)
   add_executable(test_linux_syscall_evidence
     ${CMAKE_CURRENT_SOURCE_DIR}/test_linux_syscall_evidence.c
+    ${CMAKE_SOURCE_DIR}/src/serialize/behavior_proto.c
+    ${CMAKE_SOURCE_DIR}/src/collector/linux_audit_process.c
     ${CMAKE_SOURCE_DIR}/src/preprocess/behavior_record.c
     ${CMAKE_SOURCE_DIR}/src/preprocess/behavior_from_slot.c
     ${CMAKE_SOURCE_DIR}/src/preprocess/detection_decision.c
@@ -1391,7 +1393,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EDR_WITH_LINUX_COLLECTOR)
   target_compile_options(test_linux_syscall_evidence PRIVATE -ffunction-sections -fdata-sections)
   target_link_options(test_linux_syscall_evidence PRIVATE -Wl,--gc-sections)
   target_include_directories(test_linux_syscall_evidence PRIVATE ${EDR_AUPARSE_INCLUDE})
+  target_compile_definitions(test_linux_syscall_evidence PRIVATE EDR_HAVE_NANOPB=1)
   target_link_libraries(test_linux_syscall_evidence PRIVATE Threads::Threads m
+    edr_egress_policy edr_validation_trace
     ${EDR_AUPARSE_ARCHIVE} ${EDR_AUDIT_ARCHIVE} ${EDR_CAPNG_ARCHIVE})
   edr_apply_test_warnings(test_linux_syscall_evidence)
   add_test(NAME linux_syscall_evidence COMMAND test_linux_syscall_evidence)
@@ -2357,6 +2361,12 @@ add_test(NAME command_result_egress COMMAND test_command_result_egress)
 add_test(NAME command_result_fair_batch COMMAND test_command_result_egress --fair-result-batch)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(test_linux_audit_process test_linux_audit_process.c
+    ${CMAKE_SOURCE_DIR}/src/collector/linux_audit_process.c)
+  target_include_directories(test_linux_audit_process PRIVATE ${CMAKE_SOURCE_DIR}/src/collector)
+  edr_apply_test_warnings(test_linux_audit_process)
+  add_test(NAME linux_audit_process_identity COMMAND test_linux_audit_process)
+
   add_executable(test_alert_file_metadata_linux test_alert_file_metadata_linux.c)
   target_include_directories(test_alert_file_metadata_linux PRIVATE ${CMAKE_SOURCE_DIR}/include)
   edr_apply_test_warnings(test_alert_file_metadata_linux)

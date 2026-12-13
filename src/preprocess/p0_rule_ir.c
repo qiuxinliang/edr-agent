@@ -2171,12 +2171,51 @@ static char *p0_ir_linux_actor_command(const EdrBehaviorRecord *br,const char *c
 
 #endif
 
+#ifdef __linux__
+static int p0_ir_fork_creator_rule(const struct p0_ir_one *rule) {
+  /* The signed Web-spawn rule describes the creator at process birth.
+   * Keep all predicates in the compiled IR, including the child predicate. */
+  return rule->in_use && rule->effect == EDR_P0_EFFECT_SECURITY_ALERT &&
+      !strcmp(rule->id, EDR_LINUX_FORK_CREATOR_RULE_ID) && !strcmp(rule->event_type, "process_create") &&
+      rule->n_pn_rx && rule->n_pr_rx && !rule->chain_gt &&
+      !rule->n_parent_not_in && !rule->n_pr_not_rx && !rule->operation;
+}
+#endif
+
+int edr_p0_rule_ir_fork_child_candidate(const char *process_name) {
+#ifdef __linux__
+  int qualifies = 0;
+  p0_ir_candidate *snapshot = p0_ir_snapshot_acquire();
+  if (process_name && process_name[0] && snapshot && snapshot->ready) {
+    for (int i = 0; i < snapshot->n; ++i) {
+      const struct p0_ir_one *rule = &snapshot->rule[i];
+      if (!p0_ir_fork_creator_rule(rule)) continue;
+      qualifies = any_pcre((pcre2_code *const *)rule->re_pn_rx, rule->n_pn_rx, process_name);
+      break;
+    }
+  }
+  p0_ir_snapshot_release(snapshot);
+  return qualifies;
+#else
+  (void)process_name;
+  return 0;
+#endif
+}
+
 static int p0_ir_match_rule_to_br(const struct p0_ir_one *r, const EdrBehaviorRecord *br,
                                   const EdrCommandFacts *facts, int authoritative) {
   const char *cmd;
   if (!r || !br) {
     return 0;
   }
+  const char *match_parent = br->parent_name[0] ? br->parent_name : NULL;
+#ifdef __linux__
+  if (br->linux_audit_fork_creator[0]) {
+    if (!authoritative || !p0_ir_fork_creator_rule(r)) return 0;
+    match_parent = edr_behavior_audit_fork_parent_name(br);
+    if (!match_parent) return 0;
+  }
+#endif
   if (authoritative && !p0_ir_rule_fields_complete(r, br)) return 0;
   cmd = authoritative ? p0_ir_rule_command(r, br, facts) :
       (strstr(r->event_type,"script") ? br->script_snippet : br->cmdline);
@@ -2203,7 +2242,7 @@ static int p0_ir_match_rule_to_br(const struct p0_ir_one *r, const EdrBehaviorRe
 #endif
     int matched=one_rule_match_process(
         r, pn, br->exe_path[0] ? br->exe_path : NULL, cmd,
-        br->parent_name[0] ? br->parent_name : NULL, (int)br->process_chain_depth, br
+        match_parent, (int)br->process_chain_depth, br
     );
     free(actor_command);
     return matched;
@@ -2992,6 +3031,9 @@ int edr_p0_rule_ir_evaluate_record(const EdrBehaviorRecord *br,
     if (!rule->in_use) {
       continue;
     }
+#ifdef __linux__
+    if (br->linux_audit_fork_creator[0] && !p0_ir_fork_creator_rule(rule)) continue;
+#endif
     hit = p0_br_wants_event_type(br->type, rule->event_type) &&
           p0_ir_match_rule_to_br(rule, br, facts, 1);
     if (collect_stats) p0_ir_stats_record_snapshot(snapshot, i, hit);
@@ -3006,6 +3048,10 @@ int edr_p0_rule_ir_evaluate_record(const EdrBehaviorRecord *br,
       goto done;
     }
     out_evaluation->match_indices[match_count] = (uint16_t)i;
+#ifdef __linux__
+    out_evaluation->match_uses_fork_creator[match_count] =
+        edr_behavior_audit_fork_parent_name(br) != NULL;
+#endif
     match_count++;
   }
   out_evaluation->match_count = match_count;
@@ -3044,6 +3090,7 @@ int edr_p0_rule_ir_evaluation_get_match(const EdrP0RuleIrEvaluation *evaluation,
   out_match->severity = rule->severity > 0 ? rule->severity : 3;
   out_match->effect = rule->effect;
   out_match->required_evidence_fields = rule->required_evidence_fields;
+  out_match->uses_fork_creator = evaluation->match_uses_fork_creator[index];
   snprintf(out_match->operation_evidence,sizeof(out_match->operation_evidence),"%s",p0_operation_evidence(rule->operation));
   return 1;
 }

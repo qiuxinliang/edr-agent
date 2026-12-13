@@ -153,6 +153,16 @@ static void check_case(const char *label,EdrEventType type,const char *name,cons
   }
   unsigned before=frames,local_before=deferred_fake_local_observation_count;
   int emitted=edr_p0_rule_try_emit_with_command_facts(r,&facts);
+#ifdef __linux__
+  if (type == EDR_EVENT_NET_CONNECT && !want_alert) {
+    EdrP0NetworkObservation accepted;
+    int proven_miss;
+    const char *expected = port == 445 ? "R-LMOVE-001" : port == 3389 ? "R-LMOVE-002" : "R-LMOVE-003";
+    assert(edr_p0_rule_try_emit_network_observation(r, &facts, &proven_miss, &accepted) == 0);
+    assert(!proven_miss && !strcmp(accepted.rule_id, expected));
+    assert(accepted.binding.rules_bundle_version[0] && strlen(accepted.binding.artifact_sha256) == 64);
+  }
+#endif
   if ((emitted>0)!=want_alert || ((frames-before)>0)!=want_alert)
     fprintf(stderr,"case=%s expected_alert=%d emitted=%d frames=%u\n",label,want_alert,emitted,frames-before);
   assert((emitted>0)==want_alert && ((frames-before)>0)==want_alert);

@@ -88,3 +88,6 @@ edr.v1.AveBehaviorEventFeed.target_path max_size:4096
 edr.v1.AveBehaviorEventFeed.target_ip max_size:64
 edr.v1.AveBehaviorEventFeed.target_domain max_size:512
 edr.v1.AveBehaviorEventFeed.file_sha256_hex max_size:65
+
+edr.v1.LinuxAuditUsers.local_name max_size:65
+edr.v1.LinuxAuditUsers.parent_local_name max_size:65

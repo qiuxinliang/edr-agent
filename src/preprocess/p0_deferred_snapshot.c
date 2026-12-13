@@ -30,6 +30,7 @@ static const Field fields[] = {
 #undef FIELD
 
 enum { SNAPSHOT_V2_FIELDS = 7, SNAPSHOT_V3_FIELDS = 2, SNAPSHOT_V4_FIELDS = 1 };
+enum { SNAPSHOT_FORK_CREATOR = 6 };
 static size_t snapshot_field_count(int schema) {
   size_t count = sizeof(fields)/sizeof(fields[0]);
   if (schema == 1) return count - SNAPSHOT_V2_FIELDS - SNAPSHOT_V3_FIELDS - SNAPSHOT_V4_FIELDS;
@@ -114,12 +115,24 @@ int edr_p0_deferred_snapshot_encode_facts(const EdrBehaviorRecord *r,
     if (!parent_pid_state_valid(r)) return 0;
     if (r->parent_pid_state != EDR_PARENT_PID_KNOWN) schema = 4;
   }
+#ifdef __linux__
+  if (r->linux_audit_fork_creator[0]) {
+    if (strcmp(rule_id, EDR_LINUX_FORK_CREATOR_RULE_ID) || !edr_behavior_audit_fork_parent_name(r) ||
+        r->parent_name[0] || r->parent_path[0] || r->parent_cmdline[0]) return 0;
+    schema = SNAPSHOT_FORK_CREATOR;
+  }
+#endif
   root = cJSON_CreateObject();
   if (!root || !cJSON_AddNumberToObject(root,"schema",schema) ||
       !cJSON_AddStringToObject(root,"rule_id",rule_id) ||
       !add_text(root,"bundle_version",b->rules_bundle_version,sizeof(b->rules_bundle_version)) ||
       !add_text(root,"bundle_sha256",b->artifact_sha256,sizeof(b->artifact_sha256)) ||
       !(record = cJSON_AddObjectToObject(root,"record"))) goto done;
+#ifdef __linux__
+  if (schema == SNAPSHOT_FORK_CREATOR &&
+      !add_text(root, "fork_creator_name", r->linux_audit_fork_creator,
+                sizeof(r->linux_audit_fork_creator))) goto done;
+#endif
   for (size_t i=0; i<snapshot_field_count(schema); ++i) {
     const Field *f = &fields[i];
     const void *p = (const char *)r + f->offset;
@@ -177,8 +190,16 @@ int edr_p0_deferred_snapshot_decode_facts(const char *json, size_t length,
   if (!root || end != json+length || !cJSON_IsObject(root)) goto done;
   schema=cJSON_GetObjectItemCaseSensitive(root,"schema");
   record=cJSON_GetObjectItemCaseSensitive(root,"record");
-  if (!cJSON_IsNumber(schema) || (schema->valuedouble!=1.0 && schema->valuedouble!=2.0 && schema->valuedouble!=3.0 && schema->valuedouble!=4.0)) goto done;
-  if (cJSON_GetArraySize(root) != (schema->valueint >= 3 ? 6 : 5)) goto done;
+  if (!cJSON_IsNumber(schema) || schema->valuedouble != schema->valueint ||
+      (schema->valueint < 1 || schema->valueint > 4)) {
+#ifdef __linux__
+    if (!cJSON_IsNumber(schema) || schema->valuedouble != SNAPSHOT_FORK_CREATOR) goto done;
+#else
+    goto done;
+#endif
+  }
+  if (cJSON_GetArraySize(root) !=
+      (schema->valueint == SNAPSHOT_FORK_CREATOR ? 7 : schema->valueint >= 3 ? 6 : 5)) goto done;
   field_count = snapshot_field_count(schema->valueint);
   if (!cJSON_IsObject(record) || cJSON_GetArraySize(record)!=(int)field_count ||
       !copy_text(root,"rule_id",rule_id,rule_cap) ||
@@ -226,6 +247,13 @@ int edr_p0_deferred_snapshot_decode_facts(const char *json, size_t length,
   if (!rule_id[0] || !r->event_id[0] || !r->endpoint_id[0] || !r->tenant_id[0] ||
       r->mitre_ttp_count<0 || r->mitre_ttp_count>(int)EDR_BR_MAX_MITRE) goto done;
   if (schema->valueint == 4 && !parent_pid_state_valid(r)) goto done;
+#ifdef __linux__
+  if (schema->valueint == SNAPSHOT_FORK_CREATOR &&
+      (strcmp(rule_id, EDR_LINUX_FORK_CREATOR_RULE_ID) || !parent_pid_state_valid(r) ||
+       r->parent_name[0] || r->parent_path[0] || r->parent_cmdline[0] ||
+       !copy_text(root, "fork_creator_name", r->linux_audit_fork_creator,
+                  sizeof(r->linux_audit_fork_creator)) || !edr_behavior_audit_fork_parent_name(r))) goto done;
+#endif
   /* Restore the bounded walk from the same authenticated source snapshot,
    * including both generations. Existing schemas and exact-depth values do
    * not change. A marker alone cannot supply parent identity. */

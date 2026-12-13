@@ -130,7 +130,9 @@ static size_t discover_windows_tree(uint32_t root_pid, uint64_t root_creation,
       uint64_t ctime = 0u;
       HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
       if (h) {
-        (void)edr_process_generation_query_live(h, &ctime, NULL);
+        EdrLiveProcessGeneration live = {0};
+        if (edr_process_generation_query_live(h, &live, NULL, 0) && live.pid == pe.th32ProcessID)
+          ctime = live.creation_filetime_100ns;
         CloseHandle(h);
       }
       entries[n_entries].pid = (uint32_t)pe.th32ProcessID;
@@ -299,6 +301,10 @@ void edr_isolate_auto_from_ransom_alarm(const EdrBehaviorRecord *record) {
   snprintf(meta.initiated_by, sizeof(meta.initiated_by), "%s", "agent_auto");
   meta.deadline_ms = 30000u;
   uint64_t creation = record->process_creation_filetime_100ns;
+  /* The Linux file audit parent snapshot qualifies display evidence only. */
+  if (record->linux_audit_mutation &&
+      strcmp(record->process_generation_source, "linux_procfs_start_ticks") == 0)
+    creation = 0u;
   /* Missing identity gets a rejection tied to this evidence occurrence, never
    * a live PID lookup that could silently bind to a replacement process. */
   uint64_t identity = creation ? creation : (uint64_t)record->event_time_ns;

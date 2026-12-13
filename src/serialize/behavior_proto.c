@@ -17,6 +17,11 @@
 #include <string.h>
 #include <math.h>
 #include "parent_command_redaction.h"
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 static int captured_decimal(const cJSON *object, const char *key, uint64_t *out) {
   const cJSON *value = cJSON_GetObjectItemCaseSensitive(object, key);
@@ -572,6 +577,63 @@ static void fill_oneof_detail(edr_v1_BehaviorEvent *m, const EdrBehaviorRecord *
   }
 }
 
+#ifdef __linux__
+/* Resolve display labels locally. Directory services never delay alert egress. */
+static void linux_audit_local_names(edr_v1_LinuxAuditUsers *users) {
+  if (!users->has_effective_uid && !users->has_parent_effective_uid) return;
+  int fd = open("/etc/passwd", O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+  if (fd < 0) return;
+  struct stat st;
+  FILE *accounts = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) ? fdopen(fd, "r") : NULL;
+  if (!accounts) { close(fd); return; }
+  char line[512];
+  bool continued = false;
+  for (size_t i = 0; i < 2048 && fgets(line, sizeof(line), accounts); ++i) {
+    bool complete = strchr(line, '\n') != NULL;
+    if (continued || !complete) { continued = !complete; continue; }
+    char *name_end = strchr(line, ':');
+    if (!name_end || name_end == line) continue;
+    size_t name_length = (size_t)(name_end - line);
+    if (name_length >= sizeof(users->local_name) || name_length >= sizeof(users->parent_local_name)) continue;
+    *name_end = '\0';
+    bool printable = true;
+    for (const unsigned char *p = (const unsigned char *)line; *p; ++p)
+      if (*p <= 32 || *p >= 127) { printable = false; break; }
+    if (!printable) continue;
+    const char *password_end = strchr(name_end + 1, ':');
+    if (!password_end || password_end[1] < '0' || password_end[1] > '9') continue;
+    char *end;
+    unsigned long uid = strtoul(password_end + 1, &end, 10);
+    if (*end != ':' || uid >= UINT32_MAX) continue;
+    if (users->has_effective_uid && uid == users->effective_uid && !users->local_name[0])
+      memcpy(users->local_name, line, name_length + 1u);
+    if (users->has_parent_effective_uid && uid == users->parent_effective_uid && !users->parent_local_name[0])
+      memcpy(users->parent_local_name, line, name_length + 1u);
+    if ((!users->has_effective_uid || users->local_name[0]) &&
+        (!users->has_parent_effective_uid || users->parent_local_name[0])) break;
+  }
+  fclose(accounts);
+}
+
+static void fill_linux_audit_users(edr_v1_BehaviorEvent *msg, const EdrBehaviorRecord *r) {
+  const EdrLinuxAuditUserObservation *observed = &r->linux_audit_users;
+  if (!r->linux_canary_mutation || !observed->pid || observed->pid != r->pid) return;
+  edr_v1_LinuxAuditUsers *users = &msg->linux_audit_users;
+  users->has_effective_uid = observed->has_effective_uid;
+  users->effective_uid = observed->effective_uid;
+  users->has_login_uid = observed->has_login_uid;
+  users->login_uid = observed->login_uid;
+  users->has_parent_effective_uid = observed->has_parent_effective_uid &&
+      edr_behavior_parent_context_bound(r) && observed->parent_pid == r->ppid &&
+      r->linux_audit_parent_start_key != 0 &&
+      r->linux_audit_parent_start_key == r->parent_process_start_key &&
+      !strcmp(r->parent_resolution_source, "live_parent_generation");
+  if (users->has_parent_effective_uid) users->parent_effective_uid = observed->parent_effective_uid;
+  msg->has_linux_audit_users = users->has_effective_uid || users->has_login_uid || users->has_parent_effective_uid;
+  if (msg->has_linux_audit_users) linux_audit_local_names(users);
+}
+#endif
+
 static void fill_behavior_record_event_fields(edr_v1_BehaviorEvent *msg,
                                               const EdrBehaviorRecord *r, int outbound) {
   EdrTransportCompleteness transport = {0};
@@ -588,6 +650,9 @@ static void fill_behavior_record_event_fields(edr_v1_BehaviorEvent *msg,
     if (msg->parent_pid_state == EDR_PARENT_PID_UNKNOWN && msg->ppid)
       msg->parent_pid_state = EDR_PARENT_PID_KNOWN;
   }
+#ifdef __linux__
+  if (outbound) fill_linux_audit_users(msg, r);
+#endif
   msg->process_chain_depth = r->process_chain_depth;
   copy_str(msg->process_name, sizeof(msg->process_name), r->process_name);
   copy_record_transport_field(msg->cmdline, sizeof(msg->cmdline), r->cmdline,

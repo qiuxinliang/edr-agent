@@ -3664,6 +3664,9 @@ static int emit_for_rule(const EdrBehaviorRecord *br, const char *rule_id, int s
   authorized.evidence_projection_version = EDR_EVIDENCE_PROJECTION_VERSION;
   authorized.tactic_probability_state = 1u;
   authorized.required_evidence_fields = match->required_evidence_fields;
+#ifdef __linux__
+  if (match->uses_fork_creator && !edr_behavior_audit_fork_parent_name(&authorized)) return 0;
+#endif
   snprintf(authorized.operation_evidence,sizeof(authorized.operation_evidence),"%s",match->operation_evidence);
   br = &authorized;
   EdrPolicyEnforcementResult enforcement;
@@ -3732,6 +3735,13 @@ static int emit_for_rule(const EdrBehaviorRecord *br, const char *rule_id, int s
   /* Planning has no side effect.  The owner claim and durable intent below
    * must happen before a block policy is allowed to touch the process. */
   edr_policy_enforcement_plan(br, mitre_comma, rule_id, &enforcement);
+#ifdef __linux__
+  if (enforcement.requested && match->uses_fork_creator) {
+    enforcement.requested = 0;
+    snprintf(enforcement.action, sizeof(enforcement.action), "fork_creator_alert_only");
+    snprintf(enforcement.message, sizeof(enforcement.message), "block action withheld: fork creator evidence");
+  }
+#endif
   if (frozen_wire && enforcement.requested) return P0_FROZEN_UNSUPPORTED;
   if (match->required_evidence_fields & EDR_EVIDENCE_OPERATION) {
     if (enforcement.requested) {
@@ -3908,6 +3918,7 @@ static int emit_for_rule(const EdrBehaviorRecord *br, const char *rule_id, int s
     char esc_registry_detail_status[96];
     char esc_registry_old_data[512];
     char registry_context_json[900];
+    char fork_creator_context_json[6 * EDR_LINUX_FORK_CREATOR_NAME_CAP + 128] = {0};
     char esc_enforcement_action[96];
     char esc_enforcement_message[320];
     char esc_user_sid[320], esc_logon_id[96], esc_creator_user[320], esc_creator_domain[320];
@@ -3997,6 +4008,16 @@ static int emit_for_rule(const EdrBehaviorRecord *br, const char *rule_id, int s
                             sizeof(esc_registry_detail_status), 48);
     p0_json_escape_or_empty(br->reg_old_value_data, esc_registry_old_data,
                             sizeof(esc_registry_old_data), 220);
+#ifdef __linux__
+    if (match->uses_fork_creator) {
+      char escaped[6 * EDR_LINUX_FORK_CREATOR_NAME_CAP];
+      p0_json_escape_or_empty(br->linux_audit_fork_creator, escaped, sizeof(escaped),
+                              EDR_LINUX_FORK_CREATOR_NAME_CAP - 1u);
+      snprintf(fork_creator_context_json, sizeof(fork_creator_context_json),
+               ",\"fork_creator_name\":\"%s\",\"fork_creator_source\":\"" EDR_LINUX_FORK_CREATOR_SOURCE "\"",
+               escaped);
+    }
+#endif
     registry_context_json[0] = '\0';
     if (br->reg_key_path[0] || br->reg_source[0] || br->reg_op[0]) {
       snprintf(registry_context_json, sizeof(registry_context_json),
@@ -4052,7 +4073,7 @@ static int emit_for_rule(const EdrBehaviorRecord *br, const char *rule_id, int s
           "\"child_pids\":\"%s\","
           "\"powershell_script_block\":\"%s\","
           "\"command_line_origin\":\"%s\","
-          "\"encoded_command_type\":\"%s\"%s"
+          "\"encoded_command_type\":\"%s\"%s%s"
         "},"
         "\"enforcement\":{"
           "\"requested\":%s,"
@@ -4103,6 +4124,7 @@ static int emit_for_rule(const EdrBehaviorRecord *br, const char *rule_id, int s
         esc_clo,
         esc_ect,
         registry_context_json,
+        fork_creator_context_json,
         enforcement.requested ? "true" : "false",
         enforcement.attempted ? "true" : "false",
         enforcement.succeeded ? "true" : "false",
@@ -4150,11 +4172,11 @@ static int emit_for_rule(const EdrBehaviorRecord *br, const char *rule_id, int s
       emitted_metrics.alerts_with_optional_omission++;
       if (compact_ok) {
         n = snprintf(a.user_subject_json, sizeof(a.user_subject_json),
-          "{\"subject_type\":\"edr_dynamic_rule\",\"rule_id\":\"%s\",\"rules_bundle_version\":\"%s\",\"rules_bundle_sha256\":\"%s\",\"context\":{\"context_degraded\":true,\"pid\":%u,\"ppid\":%u,\"event_type\":%d,\"process_name\":\"%s\",\"process_path\":\"%s\",\"canonical_image_path\":\"%s\",\"process_start_key\":%s,\"process_creation_filetime_100ns\":%s,\"file_identity\":\"%s\",\"endpoint_id\":\"%s\",\"tenant_id\":\"%s\",\"source_event_id\":\"%s\"%s},\"enforcement\":{\"requested\":%s,\"attempted\":%s,\"succeeded\":%s,\"action\":\"%s\",\"error_code\":%u,\"message\":\"%s\"}}",
+          "{\"subject_type\":\"edr_dynamic_rule\",\"rule_id\":\"%s\",\"rules_bundle_version\":\"%s\",\"rules_bundle_sha256\":\"%s\",\"context\":{\"context_degraded\":true,\"pid\":%u,\"ppid\":%u,\"event_type\":%d,\"process_name\":\"%s\",\"process_path\":\"%s\",\"canonical_image_path\":\"%s\",\"process_start_key\":%s,\"process_creation_filetime_100ns\":%s,\"file_identity\":\"%s\",\"endpoint_id\":\"%s\",\"tenant_id\":\"%s\",\"source_event_id\":\"%s\"%s%s},\"enforcement\":{\"requested\":%s,\"attempted\":%s,\"succeeded\":%s,\"action\":\"%s\",\"error_code\":%u,\"message\":\"%s\"}}",
           crule, cbundle, cbundle_sha256, br->pid, br->ppid, (int)br->type,
           cproc, cpath, ccanonical, process_start_key_json,
           process_creation_filetime_json, esc_file_identity, cep, ctenant,
-          cevent, identity,
+          cevent, identity, fork_creator_context_json,
           enforcement.requested ? "true" : "false", enforcement.attempted ? "true" : "false",
           enforcement.succeeded ? "true" : "false", caction, enforcement.error_code, cmessage);
       }
@@ -4167,10 +4189,10 @@ static int emit_for_rule(const EdrBehaviorRecord *br, const char *rule_id, int s
             "\"context\":{\"context_degraded\":true,\"context_error\":\"optional_context_capacity\","
             "\"pid\":%u,\"ppid\":%u,\"event_type\":%d,\"process_start_key\":%s,"
             "\"process_creation_filetime_100ns\":%s,\"endpoint_id\":\"%s\","
-            "\"tenant_id\":\"%s\",\"source_event_id\":\"%s\"},"
+            "\"tenant_id\":\"%s\",\"source_event_id\":\"%s\"%s},"
             "\"enforcement\":{\"requested\":%s,\"attempted\":%s,\"succeeded\":%s,\"error_code\":%u}}",
             crule, cbundle, cbundle_sha256, br->pid, br->ppid, (int)br->type,
-            process_start_key_json, process_creation_filetime_json, cep, ctenant, cevent,
+            process_start_key_json, process_creation_filetime_json, cep, ctenant, cevent, fork_creator_context_json,
             enforcement.requested ? "true" : "false", enforcement.attempted ? "true" : "false",
             enforcement.succeeded ? "true" : "false", enforcement.error_code) : -1;
         if (n < 0 || (size_t)n >= sizeof(a.user_subject_json)) {
@@ -4332,6 +4354,9 @@ static int p0_defer_or_already_owned(const EdrBehaviorRecord *br,
   char key[65];
   int owned = -1;
   int source_unowned = 0;
+  /* A creator supplement has no complete generic source frame to replay. Own
+   * its exact typed observation before handing it to the outbound queue. */
+  int retain = gate_closed || match->uses_fork_creator;
   int snapshot=p0_deferred_object_source(br) ? p0_encode_frozen_object(br,binding,match,&json,&length) :
       edr_p0_deferred_snapshot_encode_facts(br,binding,rule_id,facts,&json,&length);
   if (snapshot==P0_FROZEN_UNSUPPORTED) {
@@ -4340,11 +4365,11 @@ static int p0_defer_or_already_owned(const EdrBehaviorRecord *br,
   }
   if (snapshot==P0_FROZEN_POLICY_DENIED) return 1;
   if (snapshot && edr_sha256_hex((const uint8_t *)json,length,key)==0) {
-    owned = gate_closed
+    owned = retain
         ? (edr_storage_queue_p0_deferred_retain(key,p0_source_only_family_for_event(br->type),
                (const uint8_t *)json,length)==EDR_OK ? 1 : -1)
         : edr_storage_queue_p0_deferred_contains(key);
-    if (owned < 0 && !gate_closed) {
+    if (owned < 0 && !retain) {
       /* A failed ownership lookup is not an absent owner. Retain the exact
        * source idempotently before leaving the healthy direct path. */
       owned = edr_storage_queue_p0_deferred_retain(key,
@@ -4378,8 +4403,8 @@ static int p0_defer_or_already_owned(const EdrBehaviorRecord *br,
     return 1;
   }
   if (owned) p0_observe_rule_disposition(br,rule_id,"deferred",
-      gate_closed ? (br->type == EDR_EVENT_FILE_READ ? "file_read_gate_durable" : "family_gate_durable")
-                  : "durable_owner_exists","",0u);
+      gate_closed ? (br->type == EDR_EVENT_FILE_READ ? "file_read_gate_durable" : "family_gate_durable") :
+      match->uses_fork_creator ? "fork_creator_durable" : "durable_owner_exists","",0u);
   return owned;
 }
 
@@ -4695,9 +4720,20 @@ void edr_p0_rule_register_projection_authority(void) {
   edr_egress_set_object_path_validator(edr_p0_rule_ir_object_path_matches);
 }
 
-int edr_p0_rule_try_emit_with_command_facts_status(
+#ifdef __linux__
+static int network_observation_rule(const char *rule_id) {
+  return !strcmp(rule_id, "R-LMOVE-001") || !strcmp(rule_id, "R-LMOVE-002") ||
+         !strcmp(rule_id, "R-LMOVE-003");
+}
+#endif
+
+static int try_emit_with_command_facts(
     const EdrBehaviorRecord *br, const EdrCommandFacts *provided_facts,
-    int *proven_miss) {
+    int *proven_miss
+#ifdef __linux__
+    , EdrP0NetworkObservation *observation
+#endif
+    ) {
   int emitted_count = 0;
   edr_egress_set_rule_projection_validator(p0_projection_validator,NULL);
   edr_egress_set_object_path_validator(edr_p0_rule_ir_object_path_matches);
@@ -4705,6 +4741,10 @@ int edr_p0_rule_try_emit_with_command_facts_status(
   if (!br || !provided_facts) {
     return 0;
   }
+  int fork_supplement = 0;
+#ifdef __linux__
+  fork_supplement = br->linux_audit_fork_creator[0] != '\0';
+#endif
   const char *p0_env = getenv("EDR_P0_DIRECT_EMIT");
   if (!getenv_int01_disabled_on_zero("EDR_P0_DIRECT_EMIT")) {
     static int s_logged_once = 0;
@@ -4723,7 +4763,8 @@ int edr_p0_rule_try_emit_with_command_facts_status(
    * authority was unavailable. */
   if (edr_p0_source_only_ruleset_event_type(br->type) && !edr_p0_rule_ir_is_ready()) {
     edr_p0_rule_observe_validation_stage(br, "ruleset", "p0_ir_not_ready");
-    (void)edr_p0_rule_emit_ruleset_evaluation_gate(br, "p0_ir_not_ready");
+    if (!fork_supplement)
+      (void)edr_p0_rule_emit_ruleset_evaluation_gate(br, "p0_ir_not_ready");
     return 0;
   }
 
@@ -4802,9 +4843,10 @@ int edr_p0_rule_try_emit_with_command_facts_status(
     memset(&evaluation, 0, sizeof(evaluation));
     if (edr_validation_trace_enabled())
       edr_validation_trace_event(br, "p0_full_evaluation", "direct_emit");
+    const char *matcher_stage = fork_supplement ? "fork_creator_matcher" : "matcher";
     if (edr_p0_rule_ir_evaluate_record(br, provided_facts, &evaluation)) {
       edr_p0_rule_observe_validation_stage(
-          br, "matcher",
+          br, matcher_stage,
           p0_validation_target_matched(br, &evaluation) ? "target_match" : "target_no_match");
       /* A previously-retained source-only assertion has not crossed the
        * durable boundary yet. It is still safe (and necessary) to build a
@@ -4847,6 +4889,13 @@ int edr_p0_rule_try_emit_with_command_facts_status(
           /* The pipeline admission owner retains every record once before
            * local-only/drop decisions. A rule match must not write it twice. */
           edr_p0_rule_observe_validation_stage(br,"local_observation",rid);
+#ifdef __linux__
+          if (observation && !gate_closed && br->type == EDR_EVENT_NET_CONNECT &&
+              network_observation_rule(rid)) {
+            snprintf(observation->rule_id, sizeof(observation->rule_id), "%s", rid);
+            observation->binding = evaluation.binding;
+          }
+#endif
           continue;
         }
         if (registry_best_index >= 0 && i != registry_best_index) {
@@ -4890,11 +4939,18 @@ int edr_p0_rule_try_emit_with_command_facts_status(
       if (!descriptor_failure) {
         return emitted_count;
       }
+#ifdef __linux__
+      if (observation) observation->rule_id[0] = '\0';
+#endif
     }
     /* A currently-ready IR which could not be copied (for example, memory
      * pressure) is fail-closed: never mix a legacy rule with unknown active
      * authority.  Record the registered source-only gate before returning;
      * it intentionally has no rule/bundle/action claim. */
+    if (fork_supplement) {
+      edr_p0_rule_observe_validation_stage(br, matcher_stage, "p0_ir_evaluation_unavailable");
+      return 0;
+    }
     if (edr_p0_source_only_ruleset_event_type(br->type) && edr_p0_rule_ir_is_ready()) {
       edr_p0_rule_observe_validation_stage(br, "matcher", "p0_ir_evaluation_unavailable");
       (void)edr_p0_rule_emit_ruleset_evaluation_gate(br, "p0_ir_evaluation_unavailable");
@@ -4906,6 +4962,15 @@ int edr_p0_rule_try_emit_with_command_facts_status(
     }
   }
   return emitted_count;
+}
+
+int edr_p0_rule_try_emit_with_command_facts_status(
+    const EdrBehaviorRecord *br, const EdrCommandFacts *facts, int *proven_miss) {
+  return try_emit_with_command_facts(br, facts, proven_miss
+#ifdef __linux__
+      , NULL
+#endif
+      );
 }
 
 int edr_p0_rule_try_emit_with_command_facts(const EdrBehaviorRecord *br,
@@ -4935,3 +5000,18 @@ int edr_p0_rule_try_emit_status(const EdrBehaviorRecord *br,
 int edr_p0_rule_try_emit(const EdrBehaviorRecord *br) {
   return edr_p0_rule_try_emit_status(br, NULL);
 }
+
+#ifdef __linux__
+int edr_p0_rule_try_emit_network_observation(const EdrBehaviorRecord *br,
+    const EdrCommandFacts *facts, int *proven_miss, EdrP0NetworkObservation *observation) {
+  EdrCommandFacts resolved = {0};
+  memset(observation, 0, sizeof(*observation));
+  if (!facts && getenv_int01_disabled_on_zero("EDR_P0_DIRECT_EMIT") &&
+      !edr_behavior_p0_source_quality_hard_reject(br) && edr_p0_rule_ir_is_ready())
+    edr_local_evidence_cache_resolve_commands(br, &resolved.subject, &resolved.parent);
+  int emitted = try_emit_with_command_facts(br, facts ? facts : &resolved, proven_miss, observation);
+  free(resolved.subject);
+  free(resolved.parent);
+  return emitted;
+}
+#endif

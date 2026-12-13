@@ -22,6 +22,9 @@ PB_BIND(edr_v1_BehaviorAlert, edr_v1_BehaviorAlert, 2)
 PB_BIND(edr_v1_BehaviorEvent, edr_v1_BehaviorEvent, 4)
 
 
+PB_BIND(edr_v1_LinuxAuditUsers, edr_v1_LinuxAuditUsers, AUTO)
+
+
 PB_BIND(edr_v1_ProcessDetail, edr_v1_ProcessDetail, 4)
 
 

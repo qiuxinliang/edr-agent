@@ -1615,6 +1615,9 @@ static void build_detection_context_full(EdrBehaviorRecord *r, const EdrDetectio
                                          size_t context_capacity, int complete_record_text) {
   ContextWriter writer = {context, context_capacity, 0u};
   context[0] = '\0';
+  int linux_canary_alert = r->linux_canary_mutation &&
+      strcmp(d->selection_action, "emit_alert") == 0 &&
+      edr_policy_v2_mode_for_category("impact") >= EDR_POLICY_MODE_ALERT;
   char evidence_detector[48];
   char evidence_rule[96];
   char evidence_score[32];
@@ -1918,7 +1921,7 @@ static void build_detection_context_full(EdrBehaviorRecord *r, const EdrDetectio
            ",\"parent_pid\":%u,\"parent_name\":", r->ppid);
   json_record_str(&writer, r->parent_name, 96u, complete_record_text);
   json_cat(&writer, "},\"file\":{\"path\":");
-  json_record_str(&writer, edr_behavior_event_path(r),
+  json_record_str(&writer, r->linux_canary_old_path ? r->file_old_path : edr_behavior_event_path(r),
                   220u, complete_record_text);
   if (r->file_old_path[0]) {
     json_cat(&writer, ",\"old_path\":");
@@ -1998,7 +2001,9 @@ static void build_detection_context_full(EdrBehaviorRecord *r, const EdrDetectio
            ransom_canary ? "p0" : (ransom_chain.score >= chain_p0_score ? "p0" :
            (ransom_chain.score >= chain_candidate_score ? "candidate" :
             (ransom_note ? "single_note_observed" : "baseline"))));
-  if (ransomware_kind_buf[0]) {
+  if (linux_canary_alert) {
+    json_str(&writer, "CANARY_MUTATION", 64u);
+  } else if (ransomware_kind_buf[0]) {
     json_str(&writer, ransomware_kind_buf, 64u);
   } else if (ransom_canary) {
     json_str(&writer, "DETERMINISTIC_ENCRYPTION", 64u);
@@ -2014,7 +2019,7 @@ static void build_detection_context_full(EdrBehaviorRecord *r, const EdrDetectio
            ",\"severity\":%ld,\"canary\":%s,\"allowlisted\":%s,\"counter_suppressed\":%s,"
            "\"file_rate_per_min\":%.0f,\"ext_count\":%ld,\"dir_count\":%ld,"
            "\"extension_changed\":%s,\"old_ext\":",
-           ransomware_severity_buf[0] ? strtol(ransomware_severity_buf, NULL, 10) :
+           linux_canary_alert ? 4L : ransomware_severity_buf[0] ? strtol(ransomware_severity_buf, NULL, 10) :
            (ransom_canary || ransom_chain.score >= chain_p0_score ? 4L :
             (ransom_burst || ransom_chain.score >= chain_candidate_score ? 3L : 0L)),
            ransom_canary ? "true" : "false",
@@ -2031,14 +2036,14 @@ static void build_detection_context_full(EdrBehaviorRecord *r, const EdrDetectio
            ",\"evidence_version\":%ld,\"file_event_count\":%ld,\"unique_file_count\":%ld,"
            "\"sampled_file_count\":%ld,\"content_changed_file_count\":%ld,"
            "\"tracking_saturated\":%s,\"content_entropy_deferred\":%s,\"confirmation_basis\":",
-           evidence_version_buf[0] ? strtol(evidence_version_buf, NULL, 10) : 0L,
+           linux_canary_alert ? 3L : evidence_version_buf[0] ? strtol(evidence_version_buf, NULL, 10) : 0L,
            file_event_count_buf[0] ? strtol(file_event_count_buf, NULL, 10) : 0L,
            unique_file_count_buf[0] ? strtol(unique_file_count_buf, NULL, 10) : 0L,
            sampled_file_count_buf[0] ? strtol(sampled_file_count_buf, NULL, 10) : 0L,
            content_changed_file_count_buf[0] ? strtol(content_changed_file_count_buf, NULL, 10) : 0L,
            has_ci(r->script_snippet, "ransom_tracking_saturated=1") ? "true" : "false",
            has_ci(r->script_snippet, "content_entropy_deferred=1") ? "true" : "false");
-  json_str(&writer, confirmation_basis_buf, 32u);
+  json_str(&writer, linux_canary_alert ? "canary_mutation" : confirmation_basis_buf, 32u);
   if (content_sample_regions_buf[0]) {
     json_cat(&writer, ",\"content_sample_regions\":%ld,\"content_sample_file_bytes\":",
              strtol(content_sample_regions_buf, NULL, 10));
@@ -2217,6 +2222,29 @@ static void build_detection_context_full(EdrBehaviorRecord *r, const EdrDetectio
     json_cat(&writer, "},\"evidence\":{\"pmfe_snapshot\":");
     json_record_str(&writer, r->pmfe_snapshot, 360u, complete_record_text);
     json_cat(&writer, "},");
+  } else if (linux_canary_alert) {
+    int display_parent = edr_behavior_parent_context_bound(r) && r->parent_name[0] &&
+        strlen(r->parent_name) <= 128u && !strpbrk(r->parent_name, "/\r\n") &&
+        json_utf8_valid(r->parent_name) &&
+        !edr_behavior_source_field_truncated(r, "source.parent_name") &&
+        !strcmp(r->parent_resolution_status, "RESOLVED") &&
+        !strcmp(r->parent_resolution_source, "live_parent_generation") &&
+        !strcmp(r->process_generation_source, "linux_procfs_start_ticks");
+    json_cat(&writer,
+             "\"schema\":\"linux_canary_mutation_v1\",\"source_time_ns\":\"%lld\",\"source_event_id\":",
+             (long long)r->event_time_ns);
+    json_str(&writer, r->event_id, sizeof(r->event_id) - 1u);
+    json_cat(&writer, ",\"endpoint_id\":");
+    json_str(&writer, r->endpoint_id, sizeof(r->endpoint_id) - 1u);
+    json_cat(&writer, ",\"tenant_id\":");
+    json_str(&writer, r->tenant_id, sizeof(r->tenant_id) - 1u);
+    if (display_parent) {
+      json_cat(&writer, ",\"parent\":{\"pid\":%u,\"start_key\":\"%llu\",\"name\":",
+               r->ppid, (unsigned long long)r->parent_process_start_key);
+      json_str(&writer, r->parent_name, 128u);
+      json_cat(&writer, "}");
+    }
+    json_cat(&writer, ",");
   } else {
     json_cat(&writer, "\"schema\":\"generic_engine_evidence_v1\",");
   }
@@ -2400,8 +2428,9 @@ static void build_detection_context(EdrBehaviorRecord *r, const EdrDetectionDeci
   PROJECT("process", "path", r->exe_path, "process.path", "source.exe_path");
   PROJECT("process", "cmdline", r->cmdline, "process.cmdline", "source.cmdline");
   PROJECT("process", "parent_name", r->parent_name, "process.parent_name", "source.parent_name");
-  const char *target_path = edr_behavior_event_path(r);
-  const char *path_source = target_path == r->file_path ? "source.file_path" : "source.exe_path";
+  const char *target_path = r->linux_canary_old_path ? r->file_old_path : edr_behavior_event_path(r);
+  const char *path_source = r->linux_canary_old_path ? "source.file_old_path" :
+                            target_path == r->file_path ? "source.file_path" : "source.exe_path";
   PROJECT("file", "path", target_path, "file.path", path_source);
   PROJECT("file", "old_path", r->file_old_path, "file.old_path", "source.file_old_path");
   PROJECT("file", "sha256", r->exe_hash, "file.sha256", "source.exe_hash");

@@ -6,6 +6,7 @@
 #define EDR_P0_RULE_DIRECT_EMIT_H
 
 #include "edr/behavior_record.h"
+#include "edr/p0_rule_ir.h"
 
 #include <stddef.h>
 
@@ -29,6 +30,17 @@ int edr_p0_rule_try_emit_with_command_facts(const EdrBehaviorRecord *br,
 int edr_p0_rule_try_emit_with_command_facts_status(
     const EdrBehaviorRecord *br, const EdrCommandFacts *facts,
     int *proven_miss);
+#ifdef __linux__
+typedef struct {
+  char rule_id[64];
+  EdrP0RuleIrBinding binding;
+} EdrP0NetworkObservation;
+
+/* Reports an exact enabled local-observation match from the same immutable
+ * evaluation that owns the normal alert path. */
+int edr_p0_rule_try_emit_network_observation(const EdrBehaviorRecord *br,
+    const EdrCommandFacts *facts, int *proven_miss, EdrP0NetworkObservation *observation);
+#endif
 /* Emits one bounded, marker-only validation stage line. Production traffic
  * without an explicit P0CASE marker is a no-op. */
 void edr_p0_rule_observe_validation_stage(const EdrBehaviorRecord *br,
