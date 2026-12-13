@@ -195,6 +195,31 @@ static void test_ambiguous_partial_trigger_cannot_renew_a_lifetime(void) {
   assert(!edr_adaptive_collection_should_admit_interest(&e));
 }
 
+static void test_full_trigger_binds_disjoint_partial_grants(void) {
+  EdrConfig cfg = adaptive_config(1);
+  cfg.collection.adaptive_boost_seconds = 30;
+  edr_adaptive_collection_configure(&cfg);
+  EdrSensorInterestEvent e = event_of(EDR_EVENT_FILE_READ, 912u, 0u, "", "");
+  EdrLiveProcessGeneration generation = {e.pid, e.process_start_key, 0u};
+  edr_adaptive_collection_raise_for_generation(4, "key-only", &generation);
+  generation.process_start_key = 0u;
+  generation.creation_filetime_100ns = e.process_creation_filetime_100ns;
+  edr_adaptive_collection_raise_for_generation(4, "birth-only", &generation);
+  /* A read cannot grant authority to join two otherwise disjoint entries. */
+  assert(!edr_adaptive_collection_should_admit_interest(&e));
+  test_now_ms += 20000u;
+  generation.process_start_key = e.process_start_key;
+  edr_adaptive_collection_raise_for_generation(4, "complete", &generation);
+  assert(edr_adaptive_collection_should_admit_interest(&e));
+  e.process_start_key++;
+  assert(!edr_adaptive_collection_should_admit_interest(&e));
+  e.process_start_key--;
+  test_now_ms += 10001u;
+  assert(edr_adaptive_collection_should_admit_interest(&e));
+  test_now_ms += 20000u;
+  assert(!edr_adaptive_collection_should_admit_interest(&e));
+}
+
 static void test_adaptive_budget_limits_expansion(void) {
   EdrConfig cfg = adaptive_config(1);
   set_env_value("EDR_ADAPTIVE_COLLECTION_ADMIT_BUDGET_PER_MIN", "2");
@@ -326,6 +351,7 @@ int main(void) {
   test_adaptive_generation_and_inherited_deadline();
   test_adaptive_unknown_and_partial_generation();
   test_ambiguous_partial_trigger_cannot_renew_a_lifetime();
+  test_full_trigger_binds_disjoint_partial_grants();
   test_adaptive_budget_limits_expansion();
   test_adaptive_record_rejects_unrepresentable_interest_field();
   test_sensor_interest_fails_full_without_verified_p0_binding();
