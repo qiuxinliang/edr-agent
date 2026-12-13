@@ -20,6 +20,7 @@
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <assert.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -319,11 +320,11 @@ static const char *fixture_string(const cJSON *object, const char *key) {
   return s;
 }
 
-static void ordered_go_receipt(const char *envelope_path, const char *transport_path) {
-  char wire[16384], options[4096], raw_payload[4097];
-  cJSON *job = fixture_object(envelope_path,wire,sizeof(wire));
-  cJSON *transport = fixture_object(transport_path,options,sizeof(options));
-  cJSON *request = fixture_object("payload.json",raw_payload,sizeof(raw_payload));
+/* Verify the exact bytes that Go signed. Re-encoding the payload would
+ * discard its original wire representation. The caller holds the ID until
+ * its synthetic input is ready, then uses the normal inbox replay. */
+static const char *admit_go_fixture(const cJSON *job, const cJSON *request, const char *raw_payload,
+                                    const char *command, EdrSoarCommandMeta *m) {
   const cJSON *env = cJSON_GetObjectItemCaseSensitive(job,"envelope");
   assert(cJSON_Compare(request,cJSON_GetObjectItemCaseSensitive(env,"payload"),1));
   const char *pub = fixture_string(job,"public_key_hex");
@@ -338,22 +339,44 @@ static void ordered_go_receipt(const char *envelope_path, const char *transport_
   assert(key);
   install_test_public_key(key);
   EVP_PKEY_free(key);
+  const char *id = fixture_string(env,"command_id"), *correlation = fixture_string(env,"soar_correlation_id");
+  const char *idem = fixture_string(env,"idempotency_key");
+  assert(!strcmp(fixture_string(env,"command_type"),command) && !strcmp(id,correlation));
+  assert(strlen(correlation)<sizeof(m->soar_correlation_id) && strlen(idem)<sizeof(m->idempotency_key));
+  strcpy(m->soar_correlation_id,correlation);
+  strcpy(m->idempotency_key,idem);
+  double issued = cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(env,"issued_at_unix_ms"));
+  assert(issued > 0 && issued < 9007199254740992.0 && issued == (double)(int64_t)issued);
+  assert(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(env,"deadline_ms")) == 60000);
+  m->issued_at_unix_ms = (int64_t)issued;
+  m->deadline_ms = 60000;
+  start_replay_executor();
+  assert(edr_command_cancel_begin(id));
+  assert(edr_command_receive_envelope(id,command,(const uint8_t *)raw_payload,strlen(raw_payload),m)==1);
+  return id;
+}
 
+static EdrCommandStateRecord *go_fixture_result(const char *id, const char *command, EdrSoarCommandMeta *m) {
+  replay_held_command(id, m);
+  EdrCommandStateRecord *r=calloc(1,sizeof(*r));
+  assert(r && edr_command_state_begin(id,command,m,NULL,r)==EDR_COMMAND_STATE_BEGIN_DUP_FINAL);
+  assert(r->execution_status==1 && !r->exit_code && r->report_pending && !r->report_policy_held);
+  return r;
+}
+
+static void configure_go_transport(const char *transport_path, const EdrConfig *cfg) {
+  char options[4096], user[128];
+  cJSON *transport = fixture_object(transport_path,options,sizeof(options));
   const char *url = fixture_string(transport,"base_url");
   unsigned port;
   int consumed = 0;
   assert(sscanf(url,"https://127.0.0.1:%u/api/v1%n",&port,&consumed)==1 &&
          consumed > 0 && (size_t)consumed==strlen(url) && port>0 && port<=65535);
-  const char *id = fixture_string(env,"command_id"), *correlation = fixture_string(env,"soar_correlation_id");
-  const char *idem = fixture_string(env,"idempotency_key");
-  assert(!strcmp(fixture_string(env,"command_type"),type) && !strcmp(id,correlation));
-  EdrConfig cfg = {0};
-  strcpy(cfg.agent.tenant_id,"t");
-  strcpy(cfg.agent.endpoint_id,"ep");
-  cfg.command.allow_rtq_readonly=1;
-  edr_command_bind_config(&cfg);
-  assert(test_env("EDR_COMMAND_STATE_DIR","command-state")==0);
-  edr_ingest_http_configure(url,"t","agent:ep",fixture_string(transport,"bearer"),"ep","test",
+  int n = snprintf(user, sizeof(user), "agent:%s", cfg->agent.endpoint_id);
+  assert(n > 0 && (size_t)n < sizeof(user));
+  /* A developer's relay settings must never redirect a loopback test. */
+  assert(!test_env("EDR_RELAY_URL", "") && !test_env("EDR_PROXY_MODE", "direct") && !test_env("EDR_PROXY_URL", ""));
+  edr_ingest_http_configure(url,cfg->agent.tenant_id,user,fixture_string(transport,"bearer"),cfg->agent.endpoint_id,"test",
       fixture_string(transport,"ca_file"),fixture_string(transport,"cert_file"),fixture_string(transport,"key_file"),
       "pem",NULL,NULL,"direct",NULL,NULL);
   edr_ingest_http_configure_control_transport_options(0,0,1);
@@ -364,33 +387,40 @@ static void ordered_go_receipt(const char *envelope_path, const char *transport_
   strcpy(signing.key_id,kid);
   strcpy(signing.secret,secret);
   edr_ingest_http_configure_request_signing(&signing);
+  cJSON_Delete(transport);
+}
+
+static void post_go_fixture(const EdrCommandStateRecord *r, EdrSoarCommandMeta *m) {
+  m->result_finished_unix_ms = r->result_finished_unix_ms;
+  assert(edr_ingest_http_post_command_result_typed(r->command_id, r->command_type, m,
+      r->execution_status, r->exit_code, r->detail) == EDR_INGEST_COMMAND_RESULT_OK);
+  assert(edr_command_state_mark_reported(r) == 0);
+}
+
+static void ordered_go_receipt(const char *envelope_path, const char *transport_path) {
+  char wire[16384], raw_payload[4097];
+  cJSON *job = fixture_object(envelope_path,wire,sizeof(wire));
+  cJSON *request = fixture_object("payload.json",raw_payload,sizeof(raw_payload));
+  EdrConfig cfg = {0};
+  strcpy(cfg.agent.tenant_id,"t");
+  strcpy(cfg.agent.endpoint_id,"ep");
+  cfg.command.allow_rtq_readonly=1;
+  edr_command_bind_config(&cfg);
+  assert(test_env("EDR_COMMAND_STATE_DIR","command-state")==0);
+  configure_go_transport(transport_path, &cfg);
   assert(edr_local_evidence_cache_open_with_policy("synthetic-cache.db",16,1,4)==0);
   char fact_id[65];
   record_evidence(strtoll(fixture_string(request,"source_time_ns"),NULL,10),fact_id);
   EdrSoarCommandMeta m={0};
-  assert(strlen(correlation)<sizeof(m.soar_correlation_id) && strlen(idem)<sizeof(m.idempotency_key));
-  strcpy(m.soar_correlation_id,correlation);
-  strcpy(m.idempotency_key,idem);
-  m.issued_at_unix_ms=(int64_t)cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(env,"issued_at_unix_ms"));
-  m.deadline_ms=(uint32_t)cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(env,"deadline_ms"));
-  assert(m.deadline_ms==60000);
-  start_replay_executor();
-  assert(edr_command_cancel_begin(id));
-  assert(edr_command_receive_envelope(id,type,(const uint8_t *)raw_payload,strlen(raw_payload),&m)==1);
-  replay_held_command(id, &m);
-  EdrCommandStateRecord *r=calloc(1,sizeof(*r));
-  assert(r && edr_command_state_begin(id,type,&m,NULL,r)==EDR_COMMAND_STATE_BEGIN_DUP_FINAL);
-  assert(r->execution_status==1 && !r->exit_code && r->report_pending && !r->report_policy_held);
+  const char *id = admit_go_fixture(job, request, raw_payload, type, &m);
+  EdrCommandStateRecord *r = go_fixture_result(id, type, &m);
   assert(strstr(r->detail,fact_id) && !strstr(r->detail,"51744"));
-  m.result_finished_unix_ms=r->result_finished_unix_ms;
-  assert(edr_ingest_http_post_command_result_typed(id,type,&m,1,0,r->detail)==0);
-  assert(edr_command_state_mark_reported(r)==0);
+  post_go_fixture(r, &m);
   assert(edr_command_executor_shutdown_timeout(1000));
   free(r);
   edr_local_evidence_cache_close();
   edr_command_bind_config(NULL);
   cJSON_Delete(request);
-  cJSON_Delete(transport);
   cJSON_Delete(job);
 }
 
@@ -458,6 +488,10 @@ static void signed_window_gap_detail(void) {
 #include "ordinary_history_v2_cases.h"
 
 int main(int argc, char **argv) {
+  if (argc == 2 && !strcmp(argv[1], "--history-v2-signed-input")) {
+    history_v2_signed_input();
+    return 0;
+  }
   if ((argc == 2 && (!strcmp(argv[1], "--history-v2") || !strcmp(argv[1], "--history-v2-receipts"))) ||
       (argc == 3 && !strcmp(argv[1], "--private-history-transport"))) {
     test_ordinary_v2(argc == 3 ? argv[2] : NULL, !strcmp(argv[1], "--history-v2-receipts"));

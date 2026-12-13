@@ -286,16 +286,88 @@ static void history_v2_limit(EVP_PKEY *key, EdrBehaviorRecord *r, EdrCommandStat
   }
 }
 
-static void test_ordinary_v2(const char *base, int export_pages) {
-  EdrConfig cfg = {0};
-  strcpy(cfg.agent.tenant_id, "t");
-  strcpy(cfg.agent.endpoint_id, "ep");
-  cfg.command.allow_rtq_readonly = 1;
-  edr_command_bind_config(&cfg);
+static void history_v2_configure(EdrConfig *cfg) {
+  cfg->command.allow_rtq_readonly = 1;
+  edr_command_bind_config(cfg);
   edr_egress_set_command_result_validator(edr_command_state_result_authorized);
   assert(!test_env("EDR_COMMAND_STATE_DIR", "command-state") && !test_env("EDR_SOAR_REPORT_ALWAYS", "1"));
   assert(!test_env("EDR_ORDINARY_HISTORY", "1") && !test_env("EDR_EVIDENCE_FIELD_ENCRYPT", "1"));
   assert(!test_env("EDR_EVIDENCE_FIELD_KEY_HEX", ""));
+}
+
+static void history_v2_seed(EdrBehaviorRecord *r, const EdrConfig *cfg, int64_t t,
+                            uint32_t pid, uint64_t start, uint64_t birth) {
+  for (unsigned i = 0; i < 41; ++i) {
+    history_actor(r, t - 270 * HISTORY_NS, i);
+    strcpy(r->tenant_id, cfg->agent.tenant_id);
+    strcpy(r->endpoint_id, cfg->agent.endpoint_id);
+    r->pid = pid;
+    r->process_start_key = start;
+    r->process_creation_filetime_100ns = birth + (i == 40);
+    strcpy(r->cmdline, "synthetic");
+    strcpy(r->reg_key_path, "HKCU/synthetic");
+    strcpy(r->scheduled_task_path, "Task");
+    edr_local_evidence_cache_record_behavior(r);
+  }
+  history_v2_status(1, 0);
+}
+
+static int history_v2_exists(const char *path) {
+  FILE *f = fopen(path, "rb");
+  if (!f) { assert(errno == ENOENT); return 0; }
+  assert(!fclose(f));
+  return 1;
+}
+
+/* One Go-signed command per process. Export the exact durable detail only
+ * after the loopback receiver has acknowledged it and the ledger is updated. */
+static void history_v2_signed_input(void) {
+  char wire[16384], raw[4097];
+  cJSON *job = fixture_object("history-envelope.json", wire, sizeof(wire));
+  cJSON *request = fixture_object("payload.json", raw, sizeof(raw));
+  const cJSON *cursor = cJSON_GetObjectItemCaseSensitive(request, "history_page");
+  int first = cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(cursor, "consumed")) == 0;
+  assert(history_v2_exists(HISTORY_V2_DB) == !first);
+  assert(history_v2_exists(HISTORY_V2_DB ".ordinary-history") == !first);
+  assert(!history_v2_exists("history-detail.json"));
+  EdrConfig cfg = {0};
+  strcpy(cfg.agent.tenant_id, "tenant-cache");
+  strcpy(cfg.agent.endpoint_id, "ep-cache");
+  history_v2_configure(&cfg);
+  configure_go_transport("transport.json", &cfg);
+  EdrSoarCommandMeta meta = {0};
+  const char *name = EDR_ORDINARY_HISTORY_COMMAND;
+  const char *id = admit_go_fixture(job, request, raw, name, &meta);
+  assert(!strcmp(fixture_string(request, "alert_id"), "alert-cache"));
+  assert(!edr_local_evidence_cache_open_with_policy(HISTORY_V2_DB, 16, 1, 4));
+  history_v2_status(0, !first);
+  if (first) {
+    EdrBehaviorRecord *r = calloc(1, sizeof(*r));
+    int64_t t = strtoll(fixture_string(request, "source_time_ns"), NULL, 10);
+    assert(r && t > 270 * HISTORY_NS);
+    history_v2_seed(r, &cfg, t, 105, 10234, UINT64_C(133000000000000111));
+    free(r);
+  }
+  EdrCommandStateRecord *r = go_fixture_result(id, name, &meta);
+  if (!first) history_v2_status(0, 1);
+  post_go_fixture(r, &meta);
+  assert(edr_command_executor_shutdown_timeout(1000));
+  edr_local_evidence_cache_close();
+  edr_command_bind_config(NULL);
+  FILE *finished = fopen("history-finished.txt", "wb");
+  assert(finished && fprintf(finished, "%lld", (long long)r->result_finished_unix_ms) > 0 && !fclose(finished));
+  FILE *detail = fopen("history-detail.json", "wb");
+  assert(detail && fputs(r->detail, detail) >= 0 && !fclose(detail));
+  free(r);
+  cJSON_Delete(request);
+  cJSON_Delete(job);
+}
+
+static void test_ordinary_v2(const char *base, int export_pages) {
+  EdrConfig cfg = {0};
+  strcpy(cfg.agent.tenant_id, "t");
+  strcpy(cfg.agent.endpoint_id, "ep");
+  history_v2_configure(&cfg);
   assert(!edr_local_evidence_cache_open_with_policy(HISTORY_V2_DB, 16, 1, 4));
   history_v2_status(0, 0);
   assert(!fopen(HISTORY_V2_DB ".ordinary-history", "rb"));
@@ -304,15 +376,7 @@ static void test_ordinary_v2(const char *base, int export_pages) {
   EdrCommandStateRecord *record = calloc(1, sizeof(*record));
   assert(r && record);
   int64_t t = history_pilot_now_ms() * INT64_C(1000000);
-  for (unsigned i = 0; i < 41; ++i) {
-    history_actor(r, t - 270 * HISTORY_NS, i);
-    strcpy(r->cmdline, "synthetic");
-    strcpy(r->reg_key_path, "HKCU/synthetic");
-    strcpy(r->scheduled_task_path, "Task");
-    if (i == 40) ++r->process_creation_filetime_100ns;
-    edr_local_evidence_cache_record_behavior(r);
-  }
-  history_v2_status(1, 0);
+  history_v2_seed(r, &cfg, t, 42, UINT64_MAX, HISTORY_BIRTH);
   start_replay_executor();
   int64_t issued = history_pilot_now_ms();
   cJSON *request = history_v2_request(t, issued);
