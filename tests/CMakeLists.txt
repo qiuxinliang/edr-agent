@@ -2491,6 +2491,15 @@ if(SQLite3_FOUND AND OpenSSL_FOUND)
     ${_runtime_test_agent_source} ${_runtime_test_pmfe_source})
   target_link_libraries(test_alert_window_signed_replay PRIVATE edr_runtime_test_common)
   edr_apply_test_warnings(test_alert_window_signed_replay)
+  # The 4104 sequence writer needs the real matcher and its test clock.
+  # The canonical tests and history trials both enable the clock.
+  if(EDR_PCRE2_AVAILABLE AND EDR_WITH_P0_RULES_OPENSSL AND
+     (EDR_P0_TEST_CONFIG_AVAILABLE OR EDR_TEST_HISTORY_SEGMENTS))
+    add_test(NAME p0_script_marker_recall COMMAND ${Python3_EXECUTABLE} -B
+      ${CMAKE_CURRENT_SOURCE_DIR}/test_p0_script_markers.py
+      $<TARGET_FILE:test_command_fact_transport> $<TARGET_FILE:test_alert_window_signed_replay>)
+    set_tests_properties(p0_script_marker_recall PROPERTIES TIMEOUT 90)
+  endif()
   if(EDR_TEST_HISTORY_SEGMENTS)
     # Keep experiment definitions off the installed Agent. A stock SQLite
     # library cannot link sqlite3_key and cannot silently run this trial.

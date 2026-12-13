@@ -1,0 +1,121 @@
+"""Check which lab rule inputs survive alert delivery and signed local recall.
+
+Use inert normalized 4104 records. The receiving process signs a lab query
+against the actual P0 candidate. It does not assert a platform grant.
+"""
+from contextlib import closing
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+
+
+MARKER = "EDR4104" + "0123456789abcdef" * 2
+
+
+def observation(stamp, index, offset):
+    text = ("# before", "# " + "x" * 3070, "# after")[index]
+    if index == 1 and offset is not None:
+        text = text[:offset] + MARKER + text[offset + len(MARKER):]
+    snippet = (text + f" source=eventlog_ps_4104 scriptblock_id=00000000-0000-4000-8000-{index + 1:012d}"
+               f" original_length={len(text)}")
+    return dict(event_id=f"e-2a-{stamp:x}-01", event_time_ns=str(stamp), pid=42, ppid=0, priority=1,
+                process_start_key="10234", process_creation_filetime_100ns="133000000000000111",
+                process_generation_source="process_tree_cache_verified", process_name="",
+                source_completeness="", source_truncated_fields="", script_snippet=snippet)
+
+
+def check(writer, reader, start, offset):
+    records = [observation(start + i * 10**9, i, offset) for i in range(3)]
+    expected = [r["script_snippet"][:2048] for r in records]  # ASCII fixture
+    ids = [r["event_id"] for r in records]
+    hashes = [hashlib.sha256(s.encode()).hexdigest() for s in expected]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("EDR_")}
+    with tempfile.TemporaryDirectory(prefix="p0-script-") as directory:
+        work = Path(directory)
+        env.update(EDR_P0_PURPOSE_ARCHIVE_BASE=str(work / "rules"), EDR_EVIDENCE_FIELD_ENCRYPT="1")
+        run = subprocess.run([writer, "--p0-4104-sequence", "lab"], cwd=work, env=env, timeout=20,
+                             input=json.dumps(records).encode(), capture_output=True)
+        assert not run.returncode, f"offset={offset} writer exit={run.returncode}"
+        steps = json.loads(run.stdout)
+        assert len(steps) == len(records)
+        history = work / "ps4104-cache.db.ordinary-history"
+        # The writer has exited. Do not create WAL side files before the
+        # independent cold read, or inspect an uncheckpointed main file.
+        wal = Path(str(history) + "-wal")
+        assert not wal.exists() or not wal.stat().st_size, "cannot inspect a main file with a live WAL"
+        with closing(sqlite3.connect(history.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+            encrypted_ids = db.execute(
+                "SELECT source_event_id FROM ordinary_events WHERE substr(cmdline,1,7)='enc:v1:' ORDER BY host_seq"
+            ).fetchall()
+            assert encrypted_ids == [(event_id,) for event_id in ids]
+        for i, step in enumerate(steps):
+            hit = int(i == 1 and offset is not None)
+            source = records[i]["script_snippet"].encode()
+            assert step["event_id"] == ids[i] and step["snippet_sha256"] == hashlib.sha256(source).hexdigest()
+            for key in ("matched", "emitted", "queued", "delivered"):
+                assert step[key] == hit, f"offset={offset} step={i} {key}={step[key]}"
+            assert step["pending_after"] == 0
+            if hit:
+                assert step["wire_rule_id"] == step["rule_id"] == "R-LAB-4104"
+                assert step["wire_event_id"] == step["wire_outer_event_id"] == ids[i]
+                assert step["wire_script_exact"] == step["wire_marker"] == step["wire_block"] == 1
+                assert step["wire_script_bytes"] == len(source)
+            for prefix in ("", "reopened_"):
+                page = step[prefix + "v2_single"]
+                assert page["rc"] == 0 and page["output_truncated"] is False
+                assert page["ids"] == [ids[i]] and page["sha256"] == [hashes[i]]
+                assert page["bytes"] == [len(expected[i])]
+
+        last = steps[-1]
+        assert last["candidates"] == int(offset is not None)
+        assert last["ordinary_rc"] == last["reopened_rc"] == 0
+        assert last["history_ids"] == last["reopened_history_ids"] == ids
+        assert last["history_sha256"] == last["reopened_history_sha256"] == hashes
+        if offset is not None:
+            run = subprocess.run([reader, "--history-v2-native-script", "encrypted"], cwd=work,
+                                 env=env, timeout=25, capture_output=True)
+            if run.returncode:
+                statuses = [line[:100] for line in run.stderr.decode(errors="replace").splitlines()
+                            if line.startswith("history status=")]
+                raise AssertionError(f"offset={offset} signed reader exit={run.returncode} {statuses}")
+            envelope = json.loads((work / "history-page-1.json").read_bytes())
+            receipt = json.loads(envelope["detail"])
+            scope = receipt["scope"]
+            assert scope == json.loads(envelope["payload"]) and scope["source_event_id"] == ids[1]
+            assert scope["source_time_ns"] == records[1]["event_time_ns"]
+            for field in ("pid", "process_start_key", "process_creation_filetime_100ns"):
+                assert scope[field] == records[1][field]
+            assert receipt["integrity_errors"] == 0 and receipt["output_truncated"] is False
+            rows = receipt["rows"]
+            assert [r["source_event_id"] for r in rows] == ids
+            assert [r["first_ns"] for r in rows] == [r["event_time_ns"] for r in records]
+            assert [r["cmdline"] for r in rows] == expected
+            assert all(r["type"] == 40 for r in rows)
+            assert ["scriptblock_id=" in r["cmdline"] for r in rows] == [True, False, True]
+            assert (MARKER in rows[1]["cmdline"]) == (offset + len(MARKER) <= 2048)
+            print(f"offset={offset} wire={steps[1]['wire_script_bytes']} preview={len(rows[1]['cmdline'])} "
+                  f"marker={int(MARKER in rows[1]['cmdline'])} detail={len(envelope['detail'].encode())}")
+        return steps[1]["snippet_sha256"], last["reopened_history_sha256"][1]
+
+
+def main(writer, reader):
+    if not __debug__:
+        raise RuntimeError("Test assertions must be enabled")
+    start = time.time_ns() - 4 * 10**9
+    # The 39-byte marker at 2003 fits the local preview but starts beyond
+    # the platform source projection. The late and absent cases look alike.
+    offsets = (64, 1500, 2003, 2700, None)
+    cases = [check(writer, reader, start, offset) for offset in offsets]
+    assert len({source for source, _ in cases}) == len(cases)
+    assert len({preview for _, preview in cases}) == len(cases) - 1
+    assert cases[-2][1] == cases[-1][1]
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())
