@@ -1174,6 +1174,12 @@ int edr_local_baseline_runtime_evaluate_detail_with_ref(
   int64_t maturity_ns = (int64_t)(s_rt_staging_hours >= 1u ? s_rt_staging_hours : 24u) * 3600LL * 1000000000LL;
   edr_local_baseline_evaluate_with_delay(s_rt_eng, obs, maturity_ns, out);
   s_rt_stats.evaluated_count++;
+  switch (out->recovery_reset) {
+    case EDR_BASELINE_RESET_HARD_IOA: s_rt_stats.reset_hard_ioa++; break;
+    case EDR_BASELINE_RESET_UNTRUSTED: s_rt_stats.reset_untrusted++; break;
+    case EDR_BASELINE_RESET_SCORE: s_rt_stats.reset_score++; break;
+    case EDR_BASELINE_RESET_NONE: break;
+  }
   if (obs->hard_ioa_score >= 0.5f) {
     s_rt_stats.alert_evaluated_count++;
 #ifdef EDR_HAVE_SQLITE
@@ -1296,6 +1302,8 @@ void edr_local_baseline_runtime_on_alert(int64_t now_ns) {
   int64_t rollback_ns = (int64_t)(s_rt_rollback_hours >= 1u ? s_rt_rollback_hours : 48u) * 3600LL * 1000000000LL;
   if (s_rt_eng) {
     size_t purged = edr_local_baseline_rollback_on_alert_window(s_rt_eng, now_ns, rollback_ns);
+    if (edr_local_baseline_get_state(s_rt_eng) == EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT)
+      s_rt_stats.reset_alert++;
     s_rt_stats.rollback_count += (uint64_t)(purged > 0u ? purged : 1u);
     s_rt_stats.state = edr_local_baseline_get_state(s_rt_eng);
     s_rt_dirty = 1;
@@ -1307,11 +1315,18 @@ void edr_local_baseline_runtime_on_alert(int64_t now_ns) {
   RT_UNLOCK();
 }
 
+static void runtime_stats_locked(EdrLocalBaselineRuntimeStats *out) {
+  *out = s_rt_stats;
+  out->frozen_clean_streak = edr_local_baseline_frozen_streak(s_rt_eng, &out->frozen_since_ns);
+}
+
 size_t edr_local_baseline_runtime_tick(int64_t now_ns) {
   if (now_ns <= 0) {
     now_ns = baseline_now_ns();
   }
   size_t matured = 0u;
+  int report_frozen = 0;
+  EdrLocalBaselineRuntimeStats frozen;
   RT_LOCK();
   if (!s_rt_eng) {
     RT_UNLOCK();
@@ -1341,10 +1356,24 @@ size_t edr_local_baseline_runtime_tick(int64_t now_ns) {
         s_rt_stats.checkpoint_saves++;
         s_rt_stats.last_checkpoint_ns = now_ns;
         s_rt_dirty = 0;
+        if (edr_local_baseline_get_state(s_rt_eng) == EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT) {
+          runtime_stats_locked(&frozen);
+          report_frozen = 1;
+        }
       }
     }
   }
   RT_UNLOCK();
+  /* No per-event I/O. Elapsed time follows the event clock used by recovery. */
+  if (report_frozen) {
+    int64_t elapsed = frozen.frozen_since_ns > 0 && frozen.last_event_ns > frozen.frozen_since_ns
+                          ? frozen.last_event_ns - frozen.frozen_since_ns : 0;
+    fprintf(stderr, "[local_baseline][frozen] streak=%u elapsed_event_s=%lld "
+                    "reset_hard_ioa=%llu reset_untrusted=%llu reset_score=%llu reset_alert=%llu\n",
+            (unsigned)frozen.frozen_clean_streak, (long long)(elapsed / 1000000000LL),
+            (unsigned long long)frozen.reset_hard_ioa, (unsigned long long)frozen.reset_untrusted,
+            (unsigned long long)frozen.reset_score, (unsigned long long)frozen.reset_alert);
+  }
   return matured;
 }
 
@@ -1366,7 +1395,7 @@ int edr_local_baseline_runtime_get_stats(EdrLocalBaselineRuntimeStats *out) {
     }
     s_rt_stats.warmup_ready = (uint8_t)(m >= 512u ? 1u : 0u);
   }
-  *out = s_rt_stats;
+  runtime_stats_locked(out);
   RT_UNLOCK();
   return 0;
 }

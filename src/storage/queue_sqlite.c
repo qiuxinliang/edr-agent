@@ -821,6 +821,31 @@ static int p0_deferred_inventory_locked(uint64_t *pending, uint64_t *failed) {
   return 1;
 }
 
+/* These three health totals require the event table under the queue lock.
+ * Share one traversal. Only the byte subtotal excludes pending deliveries. */
+static int queue_event_inventory_locked(EdrStorageQueueCapacityMetrics *out) {
+  static const char sql[] =
+      "SELECT COALESCE(SUM(CASE WHEN status!='pending' THEN " QUEUE_LEDGER_EVENT_COST("") " END),0),"
+      "COUNT(CASE WHEN retention_class=1 AND retention_policy_version!=2 THEN 1 END),"
+      "COUNT(CASE WHEN recovery_state='retained_unresolved' THEN 1 END) FROM event_queue;";
+  sqlite3_stmt *st = NULL;
+  sqlite3_int64 retained, unclassified, unresolved;
+  if (sqlite3_prepare_v2(s_db, sql, -1, &st, NULL) != SQLITE_OK) return 0;
+  if (sqlite3_step(st) != SQLITE_ROW) {
+    sqlite3_finalize(st);
+    return 0;
+  }
+  retained = sqlite3_column_int64(st, 0);
+  unclassified = sqlite3_column_int64(st, 1);
+  unresolved = sqlite3_column_int64(st, 2);
+  sqlite3_finalize(st);
+  if (retained < 0 || unclassified < 0 || unresolved < 0) return 0;
+  out->retained_nonpending_bytes = (uint64_t)retained;
+  out->local_retention_unclassified_rows = (uint64_t)unclassified;
+  out->retained_unresolved_rows = (uint64_t)unresolved;
+  return 1;
+}
+
 static int queue_capacity_snapshot_locked(EdrStorageQueueCapacityMetrics *out) {
   char wal_path[sizeof(s_path) + 8u];
   char shm_path[sizeof(s_path) + 8u];
@@ -882,9 +907,7 @@ static int queue_capacity_snapshot_locked(EdrStorageQueueCapacityMetrics *out) {
     return 0; /* accounting_available remains false; retain unknown bytes. */
   }
   if (!queue_capacity_ledger_read_locked(&ledger, NULL) ||
-      !queue_sql_sum_locked("SELECT COALESCE(SUM(" QUEUE_LEDGER_EVENT_COST("") "),0) "
-                            "FROM event_queue WHERE status!='pending';",
-                            &out->retained_nonpending_bytes) ||
+      !queue_event_inventory_locked(out) ||
       !queue_sql_sum_locked("SELECT COUNT(*) FROM event_queue WHERE status='local_evidence';",
                             &out->local_evidence_rows) ||
       !queue_sql_sum_locked("SELECT local_retired_rows FROM queue_meta WHERE id=1;",&out->local_retired_rows) ||
@@ -894,13 +917,10 @@ static int queue_capacity_snapshot_locked(EdrStorageQueueCapacityMetrics *out) {
       !queue_sql_sum_locked("SELECT local_retention_protected_slices FROM queue_meta WHERE id=1;",&out->local_retention_protected_slices) ||
       !queue_sql_sum_locked("SELECT local_retention_integrity_failures FROM queue_meta WHERE id=1;",&out->local_retention_integrity_failures) ||
       !queue_sql_sum_locked("SELECT COUNT(*) FROM event_queue WHERE retention_policy_version=2;",&out->local_retention_typed_rows) ||
-      !queue_sql_sum_locked("SELECT COUNT(*) FROM event_queue WHERE retention_class=1 AND retention_policy_version!=2;",&out->local_retention_unclassified_rows) ||
       !queue_sql_sum_locked("SELECT COUNT(*) FROM event_queue WHERE status='policy_held';",
                             &out->policy_held_rows) ||
       !queue_sql_sum_locked("SELECT COUNT(*) FROM queue_meta WHERE length(legacy_lineage)>0;",
                             &out->legacy_owner_unacknowledged) ||
-      !queue_sql_sum_locked("SELECT COUNT(*) FROM event_queue WHERE recovery_state='retained_unresolved';",
-                            &out->retained_unresolved_rows) ||
       !queue_sql_sum_locked("SELECT COUNT(*) FROM queue_projection_relations WHERE receipt_state='pending';",
                             &out->projection_pending_rows) ||
       !queue_sql_sum_locked("SELECT COUNT(*) FROM queue_projection_relations WHERE receipt_state='acked';",

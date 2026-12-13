@@ -253,6 +253,9 @@ bool edr_event_bus_try_snapshot(EdrEventBus *bus, EdrEventBusSnapshot *out) {
   out->used = bus->count;
   out->pushed = bus->pushed;
   out->dropped = bus->dropped;
+  out->high_water_hits = bus->high_water_hits;
+  out->ordinary_rejected = bus->ordinary_reserve_rejected;
+  out->p0_rejected = bus->p0_reserve_rejected;
   LeaveCriticalSection(&bus->mu);
   return true;
 }
@@ -544,6 +547,9 @@ bool edr_event_bus_try_snapshot(EdrEventBus *bus, EdrEventBusSnapshot *out) {
   out->used = edr_event_bus_used_approx(bus);
   out->pushed = atomic_load_explicit(&bus->pushed, memory_order_relaxed);
   out->dropped = atomic_load_explicit(&bus->dropped, memory_order_relaxed);
+  out->high_water_hits = atomic_load_explicit(&bus->high_water_hits, memory_order_relaxed);
+  out->ordinary_rejected = atomic_load_explicit(&bus->ordinary_reserve_rejected, memory_order_relaxed);
+  out->p0_rejected = atomic_load_explicit(&bus->p0_reserve_rejected, memory_order_relaxed);
   return true;
 }
 

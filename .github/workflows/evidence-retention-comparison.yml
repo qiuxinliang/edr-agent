@@ -211,11 +211,19 @@ jobs:
             -DEDR_WITH_INGEST_HTTPS_OPENSSL=ON -DEDR_WITH_P0_RULES_OPENSSL=ON `
             -DEDR_REQUIRE_SQLITE=ON -DEDR_WITH_YARA=ON -DEDR_REQUIRE_YARA=ON `
             -DEDR_ENABLE_IPO=ON "-DEDR_P0_TEST_CONFIG_DIR=$env:EDR_BACKEND_CONFIG_DIR" `
+            "-DEDR_P0_TEST_MATRIX_SHA256=$env:EDR_P0_TEST_MATRIX_SHA256" `
             -DEDR_BUILD_TESTS=ON
           if ($LASTEXITCODE -ne 0) { throw 'Native contract configuration failed' }
           $opensslTools = Join-Path $prefix 'tools/openssl'
           & .\tests\run_telemetry_windows_native.ps1 -BuildDir contract-build -Configuration Release -OpenSslBin $opensslTools -IncludeReleaseGate
           if ($LASTEXITCODE -ne 0) { throw 'Actual native release and telemetry contracts failed before comparison' }
+          if ($env:EDR_P0_TEST_MATRIX_SHA256) {
+            $receipt = "Frozen P0 replay matrix: cases=$env:EDR_P0_TEST_MATRIX_CASES sha256=$env:EDR_P0_TEST_MATRIX_SHA256"
+            if (-not (Select-String -LiteralPath contract-build/native-release-LastTest.log -SimpleMatch $receipt -Quiet)) {
+              throw "Native comparison tests did not confirm the frozen P0 replay matrix"
+            }
+            Write-Host $receipt
+          }
       - name: Attribute bounded ARM64 retention preparation and operation cost
         if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.diagnose_retention_cost && matrix.arch == 'arm64' }}
         shell: pwsh

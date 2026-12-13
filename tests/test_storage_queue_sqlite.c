@@ -2743,6 +2743,43 @@ static void test_event_selection_oom_preserves_durable_payload(void) {
   }
 }
 
+static void test_capacity_snapshot_mixed_retention_and_recovery(void) {
+  char path[256];
+  EdrStorageQueueCapacityMetrics metrics;
+  snprintf(path, sizeof(path), "edr-capacity-mixed-%ld.db", (long)TEST_PID);
+  remove(path);
+  assert(edr_storage_queue_open(path) == EDR_OK);
+  edr_storage_queue_get_capacity_metrics(&metrics);
+  assert(metrics.accounting_available && metrics.retained_nonpending_bytes == 0u);
+  assert(metrics.local_retention_unclassified_rows == 0u && metrics.retained_unresolved_rows == 0u);
+
+  /* Pending delivery excludes bytes from the retained subtotal only. Historical
+   * classification and unresolved recovery are independent of delivery. */
+  sqlite_exec_path(path,
+      "INSERT INTO event_queue(batch_id,payload,created_at,status,retention_class,"
+      "retention_policy_version,recovery_version,recovery_state) VALUES "
+      "('pending-row',x'01',1,'pending',1,1,1,'retained_unresolved');");
+  edr_storage_queue_get_capacity_metrics(&metrics);
+  assert(metrics.accounting_available && metrics.pending_rows == 1u);
+  assert(metrics.retained_nonpending_bytes == 0u);
+  assert(metrics.local_retention_unclassified_rows == 1u && metrics.retained_unresolved_rows == 1u);
+
+  sqlite_exec_path(path,
+      "INSERT INTO event_queue(batch_id,payload,created_at,status,retention_class,"
+      "retention_policy_version,recovery_version,recovery_state) VALUES "
+      "('local',CAST(x'610062' AS TEXT),1,'local_evidence',1,1,0,''),"
+      "('held',x'0001',1,'policy_held',0,0,1,'retained_unresolved'),"
+      "('dead',x'02',1,'dead_letter',0,0,0,'');");
+  edr_storage_queue_get_capacity_metrics(&metrics);
+  assert(metrics.accounting_available && metrics.pending_rows == 1u);
+  assert(metrics.local_evidence_rows == 1u && metrics.policy_held_rows == 1u);
+  assert(metrics.retained_nonpending_bytes == (512u + 5u + 3u) + (1024u + 4u + 2u) + (512u + 4u + 1u));
+  assert(metrics.local_retention_unclassified_rows == 2u && metrics.retained_unresolved_rows == 2u);
+  assert_capacity_matches_inventory(path);
+  edr_storage_queue_close();
+  remove(path);
+}
+
 static void test_retention_runs_while_transport_circuit_is_open(void) {
   char path[256]; uint8_t wire[20]; EdrStorageQueueCapacityMetrics metrics;
   snprintf(path, sizeof(path), "edr-offline-retention-%ld.db", (long)TEST_PID);
@@ -4943,6 +4980,7 @@ int main(void) {
   test_retry_backoff_and_fairness_survive_reopen();
   test_queue_requires_bound_receipt_after_lost_response();
   test_event_selection_oom_preserves_durable_payload();
+  test_capacity_snapshot_mixed_retention_and_recovery();
   test_retention_runs_while_transport_circuit_is_open();
   test_pinned_wal_is_visible_beyond_logical_budget();
   test_unconfigured_transport_preserves_retry_budget();

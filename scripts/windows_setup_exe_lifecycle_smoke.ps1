@@ -20,7 +20,8 @@ param(
   [string] $LegacySetupExe = '',
   [string] $LegacyVersion = '',
   [string] $MigrationInput = '',
-  [string] $StorageToolsInput = ''
+  [string] $StorageToolsInput = '',
+  [ValidateSet('combined','regular','maintenance')] [string] $RebuildPart = 'combined'
 )
 
 $ErrorActionPreference = "Stop"
@@ -582,10 +583,17 @@ function Invoke-BaselineUpdaterUpgrade($InputBinding) {
   $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($source))
   $reportPath = Join-Path $env:ProgramData ("FDSecurity\logs\agent-update-{0}-report.json" -f $commandId)
   Add-Evidence 'old-updater-upgrade' 'started' ("command_id={0} class={1} mode={2} baseline_updater_sha256={3}" -f $commandId, $InputBinding.upgrade_class, $InputBinding.deployment_mode, $InputBinding.baseline_updater_sha256)
-  $process = Start-LifecycleWindowsPowerShell -EncodedCommand $encoded `
-    -StandardOutput (Join-Path $EvidenceDir 'old-updater.stdout.log') `
-    -StandardError (Join-Path $EvidenceDir 'old-updater.stderr.log')
+  $stopObservation = $null
+  if ($env:EDR_LIFECYCLE_OBSERVE_FIRST_HOP -ceq 'true' -and
+      $RuntimeMode -ceq 'service' -and -not $SignedPublisherValidation) {
+    . (Join-Path $PSScriptRoot 'windows_lifecycle_observe_stop.ps1')
+    $stopObservation = Start-LifecycleStopObservation $ServiceName $InstallDir $EvidenceDir
+  }
+  $process = $null
   try {
+    $process = Start-LifecycleWindowsPowerShell -EncodedCommand $encoded `
+      -StandardOutput (Join-Path $EvidenceDir 'old-updater.stdout.log') `
+      -StandardError (Join-Path $EvidenceDir 'old-updater.stderr.log')
     $null = $process.Handle
     if (-not $process.WaitForExit(600000)) {
       $process.Kill()
@@ -612,7 +620,10 @@ function Invoke-BaselineUpdaterUpgrade($InputBinding) {
         Copy-Item -LiteralPath $journalPath -Destination (Join-Path $EvidenceDir 'old-updater-journal.json')
       }
     } catch { Write-Warning ("Unable to retain old updater report: " + $_.Exception.Message) }
-    $process.Dispose()
+    if ($stopObservation) {
+      Complete-LifecycleStopObservation $stopObservation
+    }
+    if ($process) { $process.Dispose() }
   }
 }
 
@@ -849,11 +860,48 @@ function Assert-LifecyclePreservationSnapshot($Snapshot, [string] $Stage) {
   Add-Evidence $Stage 'preserved' "original_config=true mode=$RuntimeMode runtime_owner_identity=true synthetic_queue_evidence_markers=true business_database_readback=false"
 }
 
+# This rehearsal starts with its own offline installation, independent of the direct Setup rollback.
+function Invoke-RebuildMaintenance {
+  . (Join-Path $PSScriptRoot 'Invoke-LifecycleMaintenanceUpgrade.ps1')
+  $maintenanceConfigHash = Initialize-LifecycleOfflineConfig $BaselineConfigTemplate
+  Invoke-Installer $BaselineSetupExe 'maintenance-install-baseline' $false
+  Assert-InstalledRuntime $BaselineVersion 'maintenance-install-baseline' $true $true
+  if ((Get-FileHash -LiteralPath (Join-Path $InstallDir 'agent.toml') -Algorithm SHA256).Hash -ine $maintenanceConfigHash) {
+    throw 'Maintenance Setup changed the prepared offline configuration'
+  }
+  Invoke-LifecycleMaintenanceUpgrade $upgradeBinding
+  Invoke-UninstallerAndAssertCleanup 'uninstall-maintenance-restored'
+}
+
 $status = "failed"
 $script:LastLifecycleStage = "lifecycle"
 $script:LastSetupLog = ""
 try {
   $upgradeBinding = Get-Content -LiteralPath $UpgradeInput -Raw | ConvertFrom-Json
+  $validationRebuild = $env:EDR_VALIDATION_REBUILD -ceq 'true'
+  if ($RebuildPart -cne 'combined' -and
+      ($env:EDR_LIFECYCLE_BENCHMARK -cne 'true' -or -not $validationRebuild -or $RebuildPart -cnotin @('regular','maintenance') -or
+       $TargetVersion -cnotin @('3.2.795','3.2.797') -or $env:GITHUB_REF_NAME -cne "codex/win-$TargetVersion-validation-rebuild" -or
+       $upgradeBinding.architecture -cne $Architecture -or $upgradeBinding.service_name -cne $ServiceName -or
+       $upgradeBinding.deployment_mode -cne 'service' -or
+       (Get-FileHash -LiteralPath $BaselineSetupExe -Algorithm SHA256).Hash -ine $upgradeBinding.baseline_setup_sha256 -or
+       (Get-FileHash -LiteralPath $TargetSetupExe -Algorithm SHA256).Hash -ine $upgradeBinding.installer_sha256)) {
+    throw 'Split lifecycle requires the matching validation branch and immutable service installers'
+  }
+  if ($validationRebuild) {
+    if ($env:GITHUB_ACTIONS -cne 'true' -or $SignedPublisherValidation -or $SkipSetupRollback -or
+        $RuntimeMode -cne 'service' -or -not $ExerciseInstallerTimeout -or
+        $BaselineVersion -cne '3.2.788' -or $TargetVersion -cnotin @('3.2.790','3.2.795','3.2.797') -or
+        $upgradeBinding.baseline_version -cne $BaselineVersion -or $upgradeBinding.target_version -cne $TargetVersion -or
+        $upgradeBinding.signature_status -cne 'unsigned' -or $upgradeBinding.upgrade_class -cne 'installer_required' -or
+        $env:EDR_LIFECYCLE_OBSERVED_BASELINE_SHA256 -cnotmatch '^[0-9a-f]{64}$' -or
+        $env:EDR_LIFECYCLE_COMPLETE_MAINTENANCE -ceq 'true' -or
+        $env:EDR_LIFECYCLE_OBSERVE_MAINTENANCE_DRAIN -ceq 'true' -or
+        ($TargetVersion -cin @('3.2.795','3.2.797') -and $RebuildPart -cne 'regular' -and -not $env:EDR_MAINTENANCE_STORAGE_TOOLS)) {
+      throw 'Validation rebuild requires the reviewed service transition and all release checks'
+    }
+    . (Join-Path $PSScriptRoot 'Observe-LifecycleMaintenanceDrain.ps1')
+  }
   if ($SignedPublisherValidation) {
     $migrationBinding=Get-Content -LiteralPath $MigrationInput -Raw | ConvertFrom-Json
     foreach ($binding in @($migrationBinding,$upgradeBinding)) {
@@ -872,6 +920,11 @@ try {
         (Get-FileHash -LiteralPath $LegacySetupExe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $migrationBinding.baseline_setup_sha256) {
       throw 'signed publisher migration and upgrade inputs do not form one immutable version chain'
     }
+  }
+  if ($RebuildPart -ceq 'maintenance') {
+    Invoke-RebuildMaintenance
+    $status = 'maintenance_rehearsal_verified'
+    return
   }
   # Validate the target independently first. A broken historical baseline must
   # not hide whether the candidate can install and uninstall on a clean host.
@@ -906,6 +959,43 @@ try {
   if ((Get-FileHash -LiteralPath (Join-Path $InstallDir 'agent.toml') -Algorithm SHA256).Hash.ToLowerInvariant() -cne $offlineConfigHash) {
     throw 'baseline Setup changed the prepared offline lifecycle configuration'
   }
+  if ($env:EDR_LIFECYCLE_COMPLETE_MAINTENANCE -ceq 'true') {
+    . (Join-Path $PSScriptRoot 'Observe-LifecycleMaintenanceDrain.ps1')
+    . (Join-Path $PSScriptRoot 'Invoke-LifecycleMaintenanceUpgrade.ps1')
+    Invoke-LifecycleMaintenanceUpgrade $upgradeBinding
+    Invoke-UninstallerAndAssertCleanup 'uninstall-maintenance-restored'
+    $status = 'maintenance_rehearsal_verified'
+    return
+  }
+  if ($env:EDR_LIFECYCLE_OBSERVE_MAINTENANCE_DRAIN -ceq 'true') {
+    $script:LastLifecycleStage = 'maintenance-drain-observation'
+    . (Join-Path $PSScriptRoot 'Observe-LifecycleMaintenanceDrain.ps1')
+    $drain=@{Version=$BaselineVersion;UpdaterSha256=$upgradeBinding.baseline_updater_sha256
+      BaselineBinarySha256=$env:EDR_LIFECYCLE_OBSERVED_BASELINE_SHA256;RequirePressure=$true}
+    Invoke-LifecycleMaintenanceDrainObservation @drain
+    $observation = Get-Content -LiteralPath (Join-Path $EvidenceDir 'maintenance-drain.json') -Raw | ConvertFrom-Json
+    if ($observation.verdict -cne 'original_stop_restart_verified') {
+      throw "Maintenance stop withheld: $($observation.verdict)"
+    }
+    Add-Evidence 'maintenance-drain-observation' 'verified' 'original service stopped and restarted; no candidate migration'
+    $status = 'maintenance_observation_only'
+    return
+  }
+  if ($validationRebuild) {
+    # The legacy updater can time out after its own backup even after an
+    # idle watchdog sample. Verify a maintenance stop before starting it.
+    $script:LastLifecycleStage = 'maintenance-before-original-updater'
+    $offset = (Get-Item -LiteralPath (Join-Path $InstallDir 'logs\agent.log')).Length
+    Invoke-LifecycleMaintenanceDrainObservation $BaselineVersion $upgradeBinding.baseline_updater_sha256 `
+      $env:EDR_LIFECYCLE_OBSERVED_BASELINE_SHA256 -LeaveStopped -LogOffset $offset -ReceiptName 'before-original-updater'
+    $stop = Get-Content -LiteralPath (Join-Path $EvidenceDir 'before-original-updater.json') -Raw | ConvertFrom-Json
+    if ($stop.verdict -cne 'clean_stop_verified' -or $stop.stop_budget_seconds -ne 30 -or
+        $stop.scm_exit -ne 0 -or $stop.service_exit -ne 0 -or $stop.stop_ms -ge 30000 -or
+        (Get-Service -Name $ServiceName).Status -ne 'Stopped') {
+      throw "Original updater requires a verified maintenance stop: $($stop.verdict)"
+    }
+    Add-Evidence 'maintenance-before-original-updater' 'verified' 'original stop contract and process exit confirmed; no remote upgrade claim'
+  }
   Invoke-BaselineUpdaterUpgrade $upgradeBinding
   Assert-InstalledRuntime $TargetVersion 'old-updater-upgrade' $true $true
   if ($SignedPublisherValidation) {
@@ -915,6 +1005,10 @@ try {
     Test-LifecycleStorageReadback $chainStorage 'updater-target-new-data'
   }
   if ($ExerciseInstallerTimeout) {
+    if ($validationRebuild) {
+      Invoke-LifecycleMaintenanceDrainObservation $TargetVersion $upgradeBinding.target_updater_sha256 `
+        $upgradeBinding.binary_sha256 -ObserveOnly -ReceiptName 'before-candidate-timeout'
+    }
     $script:LastLifecycleStage = 'candidate-installer-timeout'
     Add-Evidence 'candidate-installer-timeout' 'started' 'same-version repair with original candidate updater and Setup bytes'
     $candidateUpdater = Wait-LifecycleEmbeddedUpdater $TargetVersion $upgradeBinding.target_updater_sha256
@@ -962,7 +1056,10 @@ try {
     }
     Invoke-UninstallerAndAssertCleanup "uninstall-after-rollback"
   }
-  $status = "succeeded"
+  if ($RebuildPart -ceq 'combined' -and $validationRebuild -and $TargetVersion -cin @('3.2.795','3.2.797')) {
+    Invoke-RebuildMaintenance
+  }
+  $status = if ($RebuildPart -ceq 'regular') { 'regular_rebuild_verified' } else { 'succeeded' }
 } catch {
   $lifecycleFailure = $_
   try {
@@ -1002,7 +1099,8 @@ try {
     signed_publisher_validation = [bool]$SignedPublisherValidation
     legacy_migration_version = $LegacyVersion
     setup_rollback_skipped = [bool]$SkipSetupRollback
-    installer_timeout_requested = [bool]$ExerciseInstallerTimeout
+    installer_timeout_requested = [bool]$ExerciseInstallerTimeout -and $RebuildPart -cne 'maintenance'
+    rebuild_part = $RebuildPart
     install_dir = $InstallDir
     events = $eventArray
   }

@@ -57,7 +57,7 @@ uint32_t edr_event_bus_try_pop_many(EdrEventBus *bus, EdrEventSlot *out_slots, u
 uint32_t edr_event_bus_capacity(const EdrEventBus *bus);
 uint32_t edr_event_bus_used_approx(EdrEventBus *bus);
 
-/* Stop-failure diagnostics only. Windows uses one non-waiting try-lock;
+/* Watchdog and stop diagnostics only. Windows uses one non-waiting try-lock;
  * POSIX reads existing relaxed atomics and is approximate across fields.
  * False means unavailable (including lock busy), never an empty queue.
  * On false, out is untouched. This does not seal or alter admission. */
@@ -65,6 +65,9 @@ typedef struct {
   uint32_t used;
   uint64_t pushed;
   uint64_t dropped;
+  uint64_t high_water_hits;
+  uint64_t ordinary_rejected;
+  uint64_t p0_rejected;
 } EdrEventBusSnapshot;
 bool edr_event_bus_try_snapshot(EdrEventBus *bus, EdrEventBusSnapshot *out);
 

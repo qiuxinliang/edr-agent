@@ -62,14 +62,29 @@ EdrError edr_storage_queue_enqueue(const char *id,const uint8_t *wire,size_t len
   if(dir && dir[0]) {char file[1024];snprintf(file,sizeof(file),"%s/frame-%u.pb",dir,frames);FILE *f=fopen(file,"wb");assert(f);assert(fwrite(wire+16,1,len-16,f)==len-16);assert(fclose(f)==0);}
   if(operation_frame) {
     uint64_t original_mask=e->required_evidence_fields;
-    /* The authenticated IR10 operation rules explicitly allow parent_identity
-     * (name only). Keep that positive contract and reject disclosure beyond it. */
-    assert(original_mask & EDR_EVIDENCE_PARENT_NAME);
+    /* Parent name requires an exact grant in the authenticated rule revision.
+     * Exercise the original and the mutated frame under the same authority. */
+    cJSON *subject = cJSON_Parse(e->behavior_alert.user_subject_json);
+    assert(subject);
+    const char *rule_id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(subject, "rule_id"));
+    const char *bundle_sha = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(subject, "rules_bundle_sha256"));
+    assert(rule_id && bundle_sha);
+    uint64_t with_parent_name = original_mask | EDR_EVIDENCE_PARENT_NAME;
+    uint64_t without_parent_name = original_mask & ~(uint64_t)EDR_EVIDENCE_PARENT_NAME;
+    int parent_name_granted = edr_p0_rule_ir_projection_matches(
+      rule_id, bundle_sha, with_parent_name, e->operation_evidence_json);
+    assert(parent_name_granted == 0 || parent_name_granted == 1);
+    assert(edr_p0_rule_ir_projection_matches(
+      rule_id, bundle_sha, without_parent_name, e->operation_evidence_json) == 1 - parent_name_granted);
+    assert(((original_mask & EDR_EVIDENCE_PARENT_NAME) != 0) == parent_name_granted);
+    cJSON_Delete(subject);
+    e->required_evidence_fields = with_parent_name;
     e->has_process_context=true;e->process_context.has_parent_name=true;
     strcpy(e->process_context.parent_name,"fixture-parent.exe");
     uint8_t parent_mutated[8192];pb_ostream_t parent_out=pb_ostream_from_buffer(parent_mutated,sizeof(parent_mutated));
     assert(pb_encode(&parent_out,edr_v1_BehaviorEvent_fields,e));
-    assert(edr_egress_frame_validate(parent_mutated,parent_out.bytes_written,reason,sizeof(reason)));
+    assert(edr_egress_frame_validate(parent_mutated,parent_out.bytes_written,reason,sizeof(reason)) == parent_name_granted);
+    if (!parent_name_granted) assert(!strcmp(reason,"rule_projection_authority_unproven"));
     e->required_evidence_fields|=EDR_EVIDENCE_PARENT_PATH;
     e->process_context.has_parent_path=true;
     strcpy(e->process_context.parent_path,"C:\\Private\\UNRELATED-PARENT.exe");
