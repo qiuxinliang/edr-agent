@@ -31,6 +31,9 @@ static struct {
   char path[sizeof(s_status.path) + sizeof(ORDINARY_TRIAL_SUFFIX)];
   int segmented;
   int cipher_text;
+  int test_replay;
+  int replay_ready;
+  unsigned char replay_digest[EDR_SHA256_DIGEST_LEN];
 #else
   char path[sizeof(s_status.path) + sizeof(ORDINARY_HISTORY_SUFFIX)];
 #endif
@@ -56,6 +59,9 @@ sqlite3 *edr_local_evidence_cache_test_ordinary_connection(void) {
 #endif
 
 static void ordinary_history_reset_tx_locked(void) {
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+  s_ordinary_history.replay_ready = 0;
+#endif
   s_ordinary_history.previous.rowid = 0;
   s_ordinary_history.tx_anchor_dirty = 0;
   s_ordinary_history.in_tx = 0;
@@ -222,6 +228,9 @@ static void ordinary_history_set_path_locked(void) {
   const char *suffix = ORDINARY_HISTORY_SUFFIX;
 #ifdef EDR_TEST_HISTORY_SEGMENTS
   const char *trial = getenv("EDR_TEST_HISTORY_SEGMENTS");
+  const char *replay = getenv("EDR_TEST_HISTORY_REPLAY");
+  s_ordinary_history.test_replay = replay && !strcmp(replay, "1");
+  if (replay && !strcmp(replay, "sparse")) s_ordinary_history.test_replay = 2;
   s_ordinary_history.segmented = trial && !strcmp(trial, "1");
   s_ordinary_history.cipher_text = trial && !strcmp(trial, "text");
   if (s_ordinary_history.segmented) suffix = ORDINARY_TRIAL_SUFFIX;
@@ -459,6 +468,10 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r,
                                            uint64_t resolved_file_key, int protected_event) {
   sqlite3_int64 previous_id = s_ordinary_history.previous.rowid;
   s_ordinary_history.previous.rowid = 0;
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+  int previous_script = s_ordinary_history.replay_ready;
+  s_ordinary_history.replay_ready = 0;
+#endif
   if (!ordinary_history_scope_supported(r) || !ordinary_history_type_selected(r->type) || ts <= 0) {
     return;
   }
@@ -473,6 +486,20 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r,
   }
   if (!ordinary_history_ensure_open_locked()) return;
   if (s_db && evidence_anchor_ensure_loaded_locked(s_db) != 0) return;
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+  unsigned char script_digest[EDR_SHA256_DIGEST_LEN];
+  int remember_script = trial_script_identity(r, protected_event, script_digest);
+  /* High-signal screening is required only when suppression is possible.
+   * The fingerprint includes all signal inputs, not the clipped preview. */
+  if (remember_script && previous_script && s_ordinary_history.in_tx &&
+      !sqlite3_get_autocommit(s_ordinary_history.db) &&
+      !memcmp(s_ordinary_history.replay_digest, script_digest, sizeof(script_digest)) &&
+      trial_script_may_skip(r)) {
+    s_ordinary_history.replay_ready = 1;
+    ordinary_history_maybe_flush_tx_locked();
+    return;
+  }
+#endif
   coverage_init_boot_id();
   uint64_t epoch = s_coverage_agent_epoch ? s_coverage_agent_epoch : 1u;
   uint64_t effective_file_key = resolved_file_key ? resolved_file_key : r->file_key;
@@ -687,6 +714,12 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r,
   }
 #endif
   if (inserted) {
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+    if (remember_script && s_ordinary_history.in_tx) {
+      memcpy(s_ordinary_history.replay_digest, script_digest, sizeof(script_digest));
+      s_ordinary_history.replay_ready = 1;
+    }
+#endif
     if (can_merge && s_ordinary_history.in_tx) {
       OrdinaryWriteInterval *last = &s_ordinary_history.previous;
       last->rowid = sqlite3_last_insert_rowid(s_ordinary_history.db);

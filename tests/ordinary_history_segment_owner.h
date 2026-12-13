@@ -9,6 +9,61 @@
 #error "Segment trials require field encryption and SQLCipher"
 #endif
 
+/* Compare a full hash with a lossless sparse representation. The record
+ * size is fixed within this process. Offsets uniquely identify skipped
+ * zero blocks, including a partial last block. No temporary record copy. */
+static int trial_sparse_digest(const EdrBehaviorRecord *r, unsigned char *digest, unsigned *n) {
+  static const unsigned char zero[256] = {0};
+  const unsigned char *bytes = (const unsigned char *)r;
+  EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+  if (!ctx) return 0;
+  int ok = EVP_DigestInit_ex(ctx, EVP_sha256(), NULL);
+  for (size_t i = 0; ok && i < sizeof(*r); i += sizeof(zero)) {
+    size_t len = sizeof(*r) - i;
+    if (len > sizeof(zero)) len = sizeof(zero);
+    if (memcmp(bytes + i, zero, len))
+      ok = EVP_DigestUpdate(ctx, &i, sizeof(i)) && EVP_DigestUpdate(ctx, bytes + i, len);
+  }
+  ok = ok && EVP_DigestFinal_ex(ctx, digest, n);
+  EVP_MD_CTX_free(ctx);
+  return ok;
+}
+
+/* Strict experimental upper bound on same-delivery suppression. Only
+ * initialized copies in this one writer are comparable. Hash all bytes,
+ * including facts beyond the stored preview. Different padding can only
+ * cause extra retention. This is never an on-disk identity or wire hash. */
+static int trial_script_identity(const EdrBehaviorRecord *r, int protected_event,
+                                 unsigned char digest[EDR_SHA256_DIGEST_LEN]) {
+  if (!s_ordinary_history.test_replay || protected_event || r->type != EDR_EVENT_SCRIPT_POWERSHELL ||
+      !r->priority || r->cert_revoked_ancestor || r->pmfe_snapshot[0] || r->collector_evidence_gate[0] ||
+      !r->event_id[0] || r->event_time_ns <= 0 || !r->pid || !r->process_start_key ||
+      !r->process_creation_filetime_100ns || strcmp(r->process_generation_source, "process_tree_cache_verified") ||
+      strcmp(r->source_completeness, "COMPLETE") || r->source_truncated_fields[0] ||
+      r->evidence_revision || r->required_evidence_fields || r->evidence_projection_version ||
+      r->operation_evidence[0] || !r->script_snippet[0] || !evidence_field_crypto_enabled()) return 0;
+  unsigned n = 0;
+  int ok = s_ordinary_history.test_replay == 2 ? trial_sparse_digest(r, digest, &n) :
+      EVP_Digest(r, sizeof(*r), digest, &n, EVP_sha256(), NULL);
+  if (!ok || n != EDR_SHA256_DIGEST_LEN) {
+    set_error("trial script identity failed; retaining delivery");
+    return 0;
+  }
+  return 1;
+}
+
+/* Never infer a low signal from missing parser output. */
+static int trial_script_may_skip(const EdrBehaviorRecord *r) {
+  if (r->detection_context[0]) {
+    cJSON *ctx = cJSON_ParseWithOpts(r->detection_context, NULL, 1);
+    int ok = cJSON_IsObject(ctx) && !evidence_context_has_priority(ctx) &&
+             !evidence_context_has_positive_signal(ctx);
+    cJSON_Delete(ctx);
+    if (!ok) return 0;
+  }
+  return !evidence_is_high_signal_record(r, 0);
+}
+
 static int trial_derive(const char *purpose, uint8_t result[32]) {
   unsigned length = 0;
   return HMAC(EVP_sha256(), s_field_crypto.key, 32, (const unsigned char *)purpose,

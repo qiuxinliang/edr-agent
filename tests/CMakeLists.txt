@@ -2523,6 +2523,9 @@ if(SQLite3_FOUND AND OpenSSL_FOUND)
         $<TARGET_FILE:test_alert_window_signed_replay>)
       set_tests_properties(ordinary_history_${layout}_pages PROPERTIES TIMEOUT 30)
     endforeach()
+    add_test(NAME ordinary_history_trial_replay COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/run_ordinary_history_replay_trial.py $<TARGET_FILE:test_alert_window_signed_replay>)
+    set_tests_properties(ordinary_history_trial_replay PROPERTIES TIMEOUT 90)
     foreach(scenario metadata edges)
       add_test(NAME ordinary_history_trial_${scenario} COMMAND ${Python3_EXECUTABLE} -c
         "import os,pathlib,subprocess,sys,tempfile
