@@ -140,6 +140,19 @@ static void history_witness(int64_t t) {
     assert(sqlite3_column_int64(st, 3) == history_stamp(t, i < 40 ? i : 39));
   }
   assert(sqlite3_step(st) == SQLITE_DONE);
+  assert(sqlite3_reset(st) == SQLITE_OK);
+  const int64_t tie = t - 270 * HISTORY_NS;
+  assert(sqlite3_bind_int64(st, 1, tie) == SQLITE_OK && sqlite3_bind_int64(st, 2, tie) == SQLITE_OK);
+  for (unsigned i = 0; i < 40; ++i) {
+    char id[24];
+    snprintf(id, sizeof(id), "history-%03u", i + 100);
+    assert(sqlite3_step(st) == SQLITE_ROW);
+    assert(!strcmp((const char *)sqlite3_column_text(st, 0), id));
+    assert(strtoull((const char *)sqlite3_column_text(st, 1), NULL, 10) == UINT64_MAX);
+    assert(strtoull((const char *)sqlite3_column_text(st, 2), NULL, 10) == HISTORY_BIRTH);
+    assert(sqlite3_column_int64(st, 3) == tie);
+  }
+  assert(sqlite3_step(st) == SQLITE_DONE);
   assert(sqlite3_finalize(st) == SQLITE_OK && sqlite3_close(db) == SQLITE_OK);
 }
 
@@ -176,6 +189,127 @@ static void history_readback(EVP_PKEY *key, const EdrConfig *cfg, const char *pa
   printf("T18 target=40 signed_alert=20/40 signed_history_1x40=budget signed_history_2x20=40/40 wrong_generation=0\n");
 }
 
+/* The signed scope has integer-nanosecond endpoints but no (first_ns,
+ * host_seq) continuation. Check ties separately from interval overlap. */
+static void history_boundaries_write(EdrBehaviorRecord *r, int64_t t) {
+  for (unsigned i = 0; i < 40; ++i) {
+    history_actor(r, t - 270 * HISTORY_NS, 100 + i);
+    edr_local_evidence_cache_record_behavior(r);
+  }
+  history_actor(r, t - 260 * HISTORY_NS - INT64_C(250000000), 201);
+  r->priority = 2;
+  r->type = EDR_EVENT_FILE_WRITE;
+  r->net_dst[0] = 0;
+  r->net_dport = 0;
+  r->file_key = 0xabc111ULL;
+  strcpy(r->file_path, "C:/Work/doc.txt");
+  edr_local_evidence_cache_record_behavior(r);
+  strcpy(r->event_id, "history-202");
+  r->event_time_ns += INT64_C(250000000);
+  edr_local_evidence_cache_record_behavior(r);
+}
+
+static void history_boundaries_read(EVP_PKEY *key, const EdrConfig *cfg, const char *path, int64_t t) {
+  const int64_t tie = t - 270 * HISTORY_NS, end = t - 260 * HISTORY_NS;
+  history_signed(key, cfg, path, tie, tie, 40, 0);
+  /* Measure the response budget for this fixture instead of treating the
+   * chosen limit as proof that the remaining rows are unreachable. */
+  unsigned fits = 0, fails = 40;
+  while (fails - fits > 1) {
+    char out[8193];
+    unsigned limit = (fits + fails) / 2;
+    int rc = edr_local_evidence_cache_query_ordinary_history_json(
+        "t", "ep", 42, UINT64_MAX, HISTORY_BIRTH, tie, tie, limit, out, sizeof(out));
+    if (!rc) fits = limit;
+    else {
+      assert(rc == EDR_PARENT_CONTEXT_ERROR_BUDGET && !out[0]);
+      fails = limit;
+    }
+  }
+  assert(fits && fits < 40);
+  history_signed(key, cfg, path, tie, tie, fails, 0);
+  uint64_t first_seq = 0;
+  for (int retry = 0; retry < 2; ++retry) {
+    cJSON *answer = history_signed(key, cfg, path, tie, tie, fits, 1);
+    const cJSON *rows = cJSON_GetObjectItemCaseSensitive(answer, "rows");
+    assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(answer, "output_truncated")));
+    assert(cJSON_GetArraySize(rows) == (int)fits);
+    uint64_t previous = 0;
+    for (unsigned i = 0; i < fits; ++i) {
+      const cJSON *row = cJSON_GetArrayItem(rows, (int)i);
+      uint64_t seq = strtoull(fixture_string(row, "host_seq"), NULL, 10);
+      char id[24];
+      snprintf(id, sizeof(id), "history-%03u", 100 + i);
+      assert(!strcmp(fixture_string(row, "source_event_id"), id));
+      assert(strtoll(fixture_string(row, "first_ns"), NULL, 10) == tie && seq > previous);
+      if (!retry && !i) first_seq = seq;
+      if (!i) assert(first_seq == seq);
+      previous = seq;
+    }
+    cJSON_Delete(answer);
+  }
+  cJSON *answer = history_signed(key, cfg, path, tie + 1, tie + HISTORY_NS, 16, 1);
+  assert(!cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(answer, "rows")));
+  cJSON_Delete(answer);
+  for (int i = 0; i < 2; ++i) {
+    answer = history_signed(key, cfg, path, end + i, end + i, 16, 1);
+    const cJSON *rows = cJSON_GetObjectItemCaseSensitive(answer, "rows");
+    assert(cJSON_GetArraySize(rows) == 1 - i);
+    if (!i) {
+      const cJSON *row = rows->child;
+      assert(!strcmp(fixture_string(row, "source_event_id"), "history-201"));
+      assert(strtoll(fixture_string(row, "first_ns"), NULL, 10) == end - INT64_C(250000000));
+      assert(strtoll(fixture_string(row, "last_ns"), NULL, 10) == end);
+      assert(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(row, "count")) == 2);
+    }
+    cJSON_Delete(answer);
+  }
+  printf("T18 ties=40 budget=8192 largest_prefix=%u first_rejected=%u repeat=same_prefix "
+         "next_ns=0 overlap=closed_interval first_id_only=1\n", fits, fails);
+}
+
+/* The shared 256-slot ring and 32-record serialisation limit are distinct.
+ * Put the one relevant record first to make global wrap observable. */
+static void history_capacity(EdrBehaviorRecord *r, int64_t t) {
+  const int counts[] = {31, 32, 33, 40, 255, 256, 257};
+  assert(test_env("EDR_ORDINARY_HISTORY", "") == 0);
+  for (unsigned n = 0; n < sizeof(counts) / sizeof(counts[0]); ++n) {
+    int total = counts[n], mixed = total > 40;
+    char path[64];
+    snprintf(path, sizeof(path), "capacity-%d.db", total);
+    assert(!edr_local_evidence_cache_open_with_policy(path, 16, 1, 4));
+    for (int i = 0; i < total; ++i) {
+      history_actor(r, t - HISTORY_NS + i, (unsigned)i);
+      if (mixed && i) {
+        r->pid = 89;
+        r->process_start_key = 89;
+        r->process_creation_filetime_100ns = HISTORY_BIRTH + 89;
+      }
+      edr_local_evidence_cache_record_behavior(r);
+    }
+    history_trigger(r, t);
+    edr_local_evidence_cache_close();
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    const char *sql = "SELECT json_extract(manifest_json,'$.pre_context_count'),"
+        "json_extract(manifest_json,'$.serialized_context_count'),"
+        "json_extract(manifest_json,'$.omitted_context_count'),"
+        "json_extract(manifest_json,'$.context_truncated') "
+        "FROM artifacts WHERE artifact_type='p0_context_bundle' AND json_extract(manifest_json,'$.source_event_id')='e'";
+    assert(sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK);
+    assert(sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW);
+    int observed = mixed ? (total <= 256) : total;
+    int retained = observed > 32 ? 32 : observed;
+    printf("T18 inputs=%d eligible=%d observed=%d retained=%d omitted=%d\n", total, mixed ? 1 : total,
+           sqlite3_column_int(st, 0), sqlite3_column_int(st, 1), sqlite3_column_int(st, 2));
+    for (int col = 0; col < 4; ++col) assert(sqlite3_column_type(st, col) == SQLITE_INTEGER);
+    assert(sqlite3_column_int(st, 0) == observed && sqlite3_column_int(st, 1) == retained);
+    assert(sqlite3_column_int(st, 2) == observed - retained && sqlite3_column_int(st, 3) == (observed > 32));
+    assert(sqlite3_step(st) == SQLITE_DONE);
+    assert(sqlite3_finalize(st) == SQLITE_OK && sqlite3_close(db) == SQLITE_OK);
+  }
+}
+
 static void test_ordinary_history_window(void) {
   EdrConfig cfg = {0};
   EdrBehaviorRecord *r = calloc(1, sizeof(*r));
@@ -204,6 +338,7 @@ static void test_ordinary_history_window(void) {
 #endif
     assert(test_env("EDR_ORDINARY_HISTORY", enabled ? "1" : "") == 0);
     assert(!edr_local_evidence_cache_open_with_policy(path, 16, 1, 4));
+    history_boundaries_write(r, t);
     for (unsigned i = 0; i < 40; ++i) {
       history_actor(r, history_stamp(t, i), i);
       edr_local_evidence_cache_record_behavior(r);
@@ -222,14 +357,16 @@ static void test_ordinary_history_window(void) {
     history_alert_scope(key, t);
     if (enabled) {
       history_readback(key, &cfg, path, t);
+      history_boundaries_read(key, &cfg, path, t);
     } else {
       history_signed(key, &cfg, path, history_stamp(t, 0), history_stamp(t, 19), 20, 0);
       assert(!fopen("history-off.db.ordinary-history", "rb"));
     }
     edr_local_evidence_cache_close();
   }
-  free(r);
   assert(edr_command_executor_shutdown_timeout(1000));
+  history_capacity(r, t);
+  free(r);
   EVP_PKEY_free(key);
   edr_command_bind_config(NULL);
 }
