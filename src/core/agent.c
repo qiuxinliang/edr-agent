@@ -2874,22 +2874,26 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
     fprintf(stderr, "[engine-health] cache snapshot formatting failed\n");
     snprintf(evidence_health_json, sizeof(evidence_health_json), "{}");
   }
-  char local_baseline_health_json[256];
+  char local_baseline_health_json[384];
   {
     EdrLocalBaselineRuntimeStats lb_st;
     if (edr_local_baseline_runtime_get_stats(&lb_st) == 0) {
       snprintf(local_baseline_health_json, sizeof(local_baseline_health_json),
                "{\"state\":\"%s\",\"warmup_ready\":%s,\"evaluated_count\":%llu,"
-               "\"matured_count\":%llu,\"anomaly_count\":%llu}",
+               "\"matured_count\":%llu,\"anomaly_count\":%llu,"
+               "\"sidecar_open\":%s,\"sidecar_encrypted\":%s}",
                edr_local_baseline_state_name(lb_st.state),
                lb_st.warmup_ready ? "true" : "false",
                (unsigned long long)lb_st.evaluated_count,
                (unsigned long long)lb_st.matured_count,
-               (unsigned long long)lb_st.anomaly_count);
+               (unsigned long long)lb_st.anomaly_count,
+               lb_st.sidecar_open ? "true" : "false",
+               lb_st.sidecar_encrypted ? "true" : "false");
     } else {
       snprintf(local_baseline_health_json, sizeof(local_baseline_health_json),
                "{\"state\":\"UNINITIALIZED\",\"warmup_ready\":false,"
-               "\"evaluated_count\":0,\"matured_count\":0,\"anomaly_count\":0}");
+               "\"evaluated_count\":0,\"matured_count\":0,\"anomaly_count\":0,"
+               "\"sidecar_open\":false,\"sidecar_encrypted\":false}");
     }
   }
   if (strcmp(health_profile, "diagnostic") != 0) {

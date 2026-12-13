@@ -1181,7 +1181,7 @@ function Restore-AgentTaskDefinition {
 }
 
 function Assert-AgentStorageStartup {
-  param([Parameter(Mandatory=$true)][string]$ExecutablePath)
+  param([Parameter(Mandatory=$true)][string]$ExecutablePath, [switch]$LegacyBaseline)
   # The restored binary's existing read-only CLI rejects unsupported storage
   # before Agent initialization can replace views. Never repair the cache here.
   $directory = Split-Path -Parent ([IO.Path]::GetFullPath($ExecutablePath))
@@ -1197,20 +1197,26 @@ function Assert-AgentStorageStartup {
     $info.WorkingDirectory = $directory
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
-    $info.Arguments = '--storage-space-preflight --config "' + $config + '" --output "' + $output + '"'
+    $probe = if ($LegacyBaseline) { '--baseline-rollback-preflight' } else { '--storage-space-preflight' }
+    $info.Arguments = $probe + ' --config "' + $config + '" --output "' + $output + '"'
     $process = [Diagnostics.Process]::Start($info)
     if (-not $process.WaitForExit(20000)) {
       $process.Kill()
       if (-not $process.WaitForExit(5000)) { throw 'storage startup preflight termination unconfirmed' }
+      if ($LegacyBaseline) { throw 'legacy learning preflight timed out; rollback blocked' }
       throw 'storage startup preflight timed out; runtime remains stopped'
     }
     if ($process.ExitCode -ne 0) {
+      if ($LegacyBaseline) {
+        throw "rollback blocked: learning checkpoint unreadable by legacy Agent or verification failed (exit=$($process.ExitCode)); preserve state and use a compatible reader"
+      }
       throw "storage startup preflight failed: exit=$($process.ExitCode); preserve cache and use a compatible runtime"
     }
     $file = Get-Item -LiteralPath $output -ErrorAction Stop
     if ($file.Length -lt 1 -or $file.Length -gt 16 -or
         ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'storage startup preflight output invalid' }
     $raw = [IO.File]::ReadAllText($output)
+    if ($LegacyBaseline -and $raw -cne '0') { throw 'legacy learning preflight receipt invalid' }
     [UInt64]$floor = 0
     if ($raw -cnotmatch '^(0|[1-9][0-9]*)$' -or -not [UInt64]::TryParse($raw,[ref]$floor) -or
         $floor -gt 9007199254740991) { throw 'storage startup preflight output invalid' }
@@ -1850,6 +1856,10 @@ try {
     if ($RuntimeManifestSha256 -notmatch '^[0-9A-Fa-f]{64}$') { throw 'RuntimeManifestSha256 is required for runtime manifest' }
     if ((Get-Sha256 -Path $RuntimeManifest) -ne $RuntimeManifestSha256.ToLowerInvariant()) { throw 'runtime manifest SHA256 mismatch' }
   }
+  # The installed reader owns the live database. 790 and 795 cannot
+  # consume encrypted checkpoints. Check both before staging and at stop intent.
+  $legacyLearningRollback = $Operation -eq 'rollback' -and (Compare-SemVer $TargetVersion '3.2.795') -le 0
+  if ($legacyLearningRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyBaseline }
   $verifiedStatus = if ($Operation -eq 'rollback') { 'rolling_back' } else { 'verified' }
   if ($UpgradeClass -eq 'installer_required') {
     $setupPackage = Get-SetupInstallerFromPackage -PackagePath $RuntimeManifest -DestinationDirectory (Split-Path -Parent $stagedPath) `
@@ -1886,6 +1896,7 @@ try {
       $journal['full_installer_task_backup_sha256'] = Save-AgentTaskDefinition `
         -TaskName $ScheduledTaskName -TaskPath $ScheduledTaskPath -Path $fullInstallerTaskBackupPath -AllowMissing:($Operation -eq 'repair')
     }
+    if ($legacyLearningRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyBaseline }
     Assert-UpdateStartDeadline -Deadline $DeadlineUnixMs -Provided $updateDeadlineProvided -Recovering $recoveringUpdate
     Add-UpdateEvent -Status 'installing' -Progress 50 -Detail @{ stage = 'full_installer_upgrade'; preserves_identity = $true; preserves_queue = $true; preserves_evidence = $true }
     # Until the write returns, only the on-disk journal can decide whether stop is owed.
@@ -1975,6 +1986,7 @@ try {
     Set-UpdateStage -Stage "drain"
     Start-Sleep -Seconds $DrainDelaySeconds
   }
+  if ($legacyLearningRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyBaseline }
   Assert-UpdateStartDeadline -Deadline $DeadlineUnixMs -Provided $updateDeadlineProvided -Recovering $recoveringUpdate
   # Until the write returns, only the on-disk journal can decide whether stop is owed.
   $journalRecoveryUnverified = $true
@@ -2178,8 +2190,9 @@ try {
       Set-UpdateStage -Stage "rollback_failed" -Status "failed"
     }
   } elseif (($report['error_code'] -eq 'UPDATE_DEADLINE_EXPIRED' -and -not $recoveringUpdate) -or
+      ($Operation -eq 'rollback' -and -not $recoveringUpdate -and -not $journal['stop_intent']) -or
       ($UpgradeClass -eq 'installer_required' -and -not $journal['stop_intent'])) {
-    # Deadline admission runs before stopping the old owner. A refusal must
+    # An admission or learning compatibility refusal before stop intent must
     # not turn into a stop/start cycle through the generic recovery branch.
     Add-UpdateEvent -Status 'failed' -Progress 100 -Detail @{ stage = 'failed_before_stop'; error = $report['error'] }
     Set-UpdateStage -Stage 'failed_before_stop' -Status 'failed'

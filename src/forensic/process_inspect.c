@@ -46,7 +46,9 @@ static int inspect_windows_pid(uint32_t pid, uint64_t expected_creation,
     return -1;
   }
   uint64_t live_ctime = 0u;
-  (void)edr_process_generation_query_live(h, &live_ctime, NULL);
+  EdrLiveProcessGeneration live = {0};
+  if (edr_process_generation_query_live(h, &live, NULL, 0) && live.pid == pid)
+    live_ctime = live.creation_filetime_100ns;
   if (expected_creation > 0u && live_ctime != expected_creation) {
     CloseHandle(h);
     cJSON_AddStringToObject(root, "status", "process_generation_mismatch");

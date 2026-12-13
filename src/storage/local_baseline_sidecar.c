@@ -2,6 +2,8 @@
 #include "edr/config.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -228,6 +230,13 @@ static const char *kSidecarSchemaSQL =
     "  anchor_hash TEXT NOT NULL,"
     "  adwin_v3 BLOB"
     ");"
+    /* 3.2.790 treats an unreadable checkpoint as a new installation.
+     * Its UPSERT must never replace authenticated state with plaintext. */
+    "CREATE TRIGGER IF NOT EXISTS baseline_keep_ciphertext "
+    "BEFORE UPDATE OF engine_blob ON baseline_checkpoint "
+    "WHEN substr(OLD.engine_blob,1,8)=CAST('EDRBENC1' AS BLOB) "
+    "AND substr(NEW.engine_blob,1,8)<>CAST('EDRBENC1' AS BLOB) "
+    "BEGIN SELECT RAISE(ABORT,'encrypted learning checkpoint requires a compatible reader'); END;"
     "CREATE TABLE IF NOT EXISTS staging_maturity_queue ("
     "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
     "  event_ns INTEGER NOT NULL,"
@@ -905,7 +914,7 @@ static void derive_sidecar_path(const char *evidence_cache_path, char *out, size
   }
   const char *last_fwd = strrchr(evidence_cache_path, '/');
   const char *last_bck = strrchr(evidence_cache_path, '\\');
-  const char *sep = last_fwd > last_bck ? last_fwd : last_bck;
+  const char *sep = !last_bck || (last_fwd && last_fwd > last_bck) ? last_fwd : last_bck;
   if (!sep) {
     snprintf(out, out_cap, "local_baseline.db");
     return;
@@ -917,6 +926,59 @@ static void derive_sidecar_path(const char *evidence_cache_path, char *out, size
   }
   memcpy(out, evidence_cache_path, dir_len);
   snprintf(out + dir_len, out_cap - dir_len, "local_baseline.db");
+}
+
+int edr_baseline_legacy_preflight(const char *evidence_cache_path) {
+#ifndef EDR_HAVE_SQLITE
+  (void)evidence_cache_path;
+  return -1;
+#else
+  char path[1024];
+  if (evidence_cache_path && strlen(evidence_cache_path) + sizeof("local_baseline.db") > sizeof(path))
+    return -1;
+  derive_sidecar_path(evidence_cache_path, path, sizeof(path));
+  const char *hex = getenv("EDR_BASELINE_KEY_HEX");
+  const char *flag = getenv("EDR_BASELINE_SIDECAR_ENCRYPT");
+  if ((hex && hex[0]) || (flag && !strcmp(flag, "1"))) return 1;
+#ifdef _WIN32
+  DWORD attr = GetFileAttributesA(path);
+  if (attr == INVALID_FILE_ATTRIBUTES)
+    return GetLastError() == ERROR_FILE_NOT_FOUND ? 0 : -1;
+  if (attr & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) return -1;
+#else
+  struct stat st;
+  if (lstat(path, &st)) return errno == ENOENT ? 0 : -1;
+  if (!S_ISREG(st.st_mode)) return -1;
+#endif
+  /* Use the live WAL. Never run schema initialization or provision a key here. */
+  sqlite3 *db = NULL;
+  sqlite3_stmt *stmt = NULL;
+  int rc = -1;
+  if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+      sqlite3_prepare_v2(db, "SELECT engine_blob,anchor_hash FROM baseline_checkpoint WHERE id=1",
+                         -1, &stmt, NULL) == SQLITE_OK) {
+    int step = sqlite3_step(stmt);
+    if (step == SQLITE_DONE) rc = 0;
+    if (step == SQLITE_ROW) {
+      size_t len = (size_t)sqlite3_column_bytes(stmt, 0);
+      if (len != edr_local_baseline_v1_memory_bytes() && len != edr_local_baseline_v2_memory_bytes()) {
+        rc = 1;
+      } else {
+        const void *blob = sqlite3_column_blob(stmt, 0);
+        const unsigned char *anchor = sqlite3_column_text(stmt, 1);
+        if (blob && anchor && sqlite3_column_bytes(stmt, 1) == 16 &&
+            memcmp(blob, kSidecarEncMagic, sizeof(kSidecarEncMagic)) != 0) {
+          char expected[32];
+          snprintf(expected, sizeof(expected), "%016llx", (unsigned long long)sidecar_fnv1a_64(blob, len));
+          if (!memcmp(anchor, expected, 16)) rc = 0;
+        }
+      }
+    }
+  }
+  sqlite3_finalize(stmt);
+  if (db) sqlite3_close(db);
+  return rc;
+#endif
 }
 
 int edr_local_baseline_runtime_init(const char *evidence_cache_path,
@@ -950,6 +1012,9 @@ int edr_local_baseline_runtime_init(const char *evidence_cache_path,
   s_rt_sc = edr_baseline_sidecar_open(db_path);
   if (s_rt_sc) {
     s_rt_stats.sidecar_open = 1u;
+#ifdef EDR_HAVE_SQLITE
+    s_rt_stats.sidecar_encrypted = s_rt_sc->enc_enabled;
+#endif
     char loaded_cohort[64] = {0};
     int rc = edr_baseline_sidecar_load_checkpoint(s_rt_sc, s_rt_eng, loaded_cohort, sizeof(loaded_cohort));
     const char *operation = "load";
@@ -971,6 +1036,7 @@ int edr_local_baseline_runtime_init(const char *evidence_cache_path,
       edr_local_baseline_destroy(s_rt_eng);
       s_rt_eng = NULL;
       s_rt_stats.sidecar_open = 0u;
+      s_rt_stats.sidecar_encrypted = 0u;
       RT_UNLOCK();
       return rc;
     }
@@ -1231,9 +1297,6 @@ int edr_local_baseline_runtime_evaluate_detail_with_ref(
   s_rt_stats.last_pht_stat = edr_local_baseline_last_pht_stat(s_rt_eng);
   snprintf(s_rt_stats.last_drift_reason, sizeof(s_rt_stats.last_drift_reason), "%s",
            edr_local_baseline_last_drift_reason(s_rt_eng));
-#ifdef EDR_HAVE_SQLITE
-  s_rt_stats.sidecar_encrypted = (s_rt_sc && s_rt_sc->enc_enabled) ? 1u : 0u;
-#endif
   /* Strict warmup silence gate: stay silent until HS-Trees has completed >= 2
    * full windows (512 matured samples), then require multi-dimensional anomaly
    * confirmation to keep steady-state FPR < 0.5%. */

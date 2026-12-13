@@ -13,6 +13,7 @@
 #include "cJSON.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -149,8 +150,7 @@ static void test_capability_manifest_and_contracts(void) {
                                        strlen(valid_insp), reason, sizeof(reason)) == 1);
 }
 
-static void test_kill_process_tree_and_block_hash(void) {
-  char dir[512];
+static void test_private_dir(char dir[512]) {
 #ifdef _WIN32
   char tmp[MAX_PATH];
   assert(GetTempPathA(sizeof(tmp), tmp));
@@ -158,9 +158,15 @@ static void test_kill_process_tree_and_block_hash(void) {
   assert(DeleteFileA(dir) && CreateDirectoryA(dir, NULL));
 #else
   const char *tmp = getenv("TMPDIR");
-  snprintf(dir, sizeof(dir), "%s/edr-v5.XXXXXX", tmp && tmp[0] ? tmp : "/tmp");
+  int n = snprintf(dir, 512, "%s/edr-v5.XXXXXX", tmp && tmp[0] ? tmp : "/tmp");
+  assert(n > 0 && n < 512);
   assert(mkdtemp(dir) != NULL);
 #endif
+}
+
+static void test_kill_process_tree_and_block_hash(void) {
+  char dir[512];
+  test_private_dir(dir);
   char db_path[640], inbox_dir[640], hb_path[640], lock_path[680];
   snprintf(db_path, sizeof(db_path), "%s/state.jsonl", dir);
   snprintf(inbox_dir, sizeof(inbox_dir), "%s/inbox", dir);
@@ -336,11 +342,10 @@ static void test_process_inspect_and_amsi_context(void) {
 }
 
 static void test_adwin_and_encrypted_sidecar(void) {
-  const char *ev_path = "/tmp/test_v5_enc_ev.db";
-  const char *bl_path = "/tmp/local_baseline.db";
-  (void)remove(bl_path);
-  (void)remove("/tmp/local_baseline.db-wal");
-  (void)remove("/tmp/local_baseline.db-shm");
+  char dir[512], ev_path[640], bl_path[640];
+  test_private_dir(dir);
+  snprintf(ev_path, sizeof(ev_path), "%s/test_v5_enc_ev.db", dir);
+  snprintf(bl_path, sizeof(bl_path), "%s/local_baseline.db", dir);
 
   test_env("EDR_BASELINE_KEY_HEX",
            "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff");
@@ -348,6 +353,12 @@ static void test_adwin_and_encrypted_sidecar(void) {
   int64_t now_ns = (int64_t)time(NULL) * 1000000000LL;
   EdrBaselineObservation obs;
   EdrBaselineVerdict v;
+  /* The drift cases have nonzero IOA and must never train the engine. */
+  memset(&obs, 0, sizeof(obs));
+  obs.event_ns = now_ns - 1000000000LL;
+  obs.child_family_hash = 42u;
+  obs.signer_trusted = 1u;
+  assert(edr_local_baseline_runtime_evaluate(&obs, &v) == 0);
   for (int i = 0; i < 40; i++) {
     memset(&obs, 0, sizeof(obs));
     obs.event_ns = now_ns + (int64_t)i * 1000000000LL;
@@ -357,6 +368,7 @@ static void test_adwin_and_encrypted_sidecar(void) {
   }
   EdrLocalBaselineRuntimeStats st;
   assert(edr_local_baseline_runtime_get_stats(&st) == 0);
+  assert(st.sidecar_open && st.sidecar_encrypted);
   assert(st.last_adwin_delta > 0.0f);
 
   char snap[2048];
@@ -366,10 +378,27 @@ static void test_adwin_and_encrypted_sidecar(void) {
   assert(strstr(snap, "\"sidecar_encrypted\":true") != NULL);
 
   edr_local_baseline_runtime_shutdown();
+  assert(edr_local_baseline_runtime_init(ev_path, "adwin-enc-cohort") == 0);
+  EdrLocalBaselineRuntimeStats loaded;
+  assert(edr_local_baseline_runtime_get_stats(&loaded) == 0);
+  assert(loaded.sidecar_open && loaded.sidecar_encrypted);
+  assert(st.matured_count == 1 && loaded.matured_count == st.matured_count);
+  edr_local_baseline_runtime_shutdown();
   test_env("EDR_BASELINE_KEY_HEX", "");
-  (void)remove(bl_path);
-  (void)remove("/tmp/local_baseline.db-wal");
-  (void)remove("/tmp/local_baseline.db-shm");
+  assert(edr_baseline_legacy_preflight(ev_path) == 1);
+  /* The read-only WAL probe may leave its empty shared-memory pair. */
+  char aux[660];
+  snprintf(aux, sizeof(aux), "%s-wal", bl_path);
+  assert(remove(aux) == 0 || errno == ENOENT);
+  snprintf(aux, sizeof(aux), "%s-shm", bl_path);
+  assert(remove(aux) == 0 || errno == ENOENT);
+  assert(remove(bl_path) == 0);
+  assert(edr_baseline_legacy_preflight(ev_path) == 0);
+#ifdef _WIN32
+  assert(RemoveDirectoryA(dir));
+#else
+  assert(rmdir(dir) == 0);
+#endif
 }
 
 int main(void) {

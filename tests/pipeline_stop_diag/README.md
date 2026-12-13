@@ -64,24 +64,33 @@ and durable owners. It is not a candidate package or a rollback acceptance test.
 Its generated 60-second worker join observes the registered preprocess worker
 at a nominal 10 ms cadence, using an absolute monotonic 60-second deadline and at
 most 6001 samples. It adds no thread or event logging. A single bounded numeric
-version-4 line contains 13 phase buckets and 138 callsite buckets, including
+version-5 line contains 13 phase buckets and 152 callsite buckets, including
 unknown zero. Two raw-byte source proofs bind the unchanged pipeline IDs 1..79,
-cache envelope 80, and 44 direct cache calls 81..124. IDs 125, 126 and 127
+cache envelope 80 and the surviving direct cache IDs in 81..124.
+IDs 106 and 110..115 are retired and stay empty. IDs 99 and 103 follow the
+candidate admission and write-failure helpers. The 47 direct cache probes
+include 142..151 for the secondary context match, ordinary history, pilot
+pressure, recent-commit reuse, alias lookup and post-context processing.
+IDs 138..141 cover signer evidence polling and three Linux branch callsites.
+The original Windows P0 calls retain IDs 48 and 49. Version 5 wraps 31
+transaction expressions, including cached statement acquisition and release.
+The owner group has 15 expressions and the fact group has 10.
+IDs 125, 126 and 127
 are nested function envelopes for `sqlite_prepare_context_artifacts`,
 `sqlite_size_budget_allow` and `sqlite_record_context_artifacts`, respectively.
 They restore their caller ID after every normal return, including error returns,
 and retain the original SQLite conditional-compilation scope. These envelopes
 cover all calls on the registered worker, including callers such as
-`record_alert_context`, rather than only site 114. One frontier identifies the
+`record_alert_context` and post-context sites 148, 150 and 151. One frontier identifies the
 innermost wrapped helper, not its complete caller stack; nested populations must
-not be added together or attributed exclusively to site 114.
+not be added together or attributed exclusively to any one caller.
 Only the generated cache copy renames the public void body to a private
 implementation and adds a thin ABI-preserving wrapper, so NULL, early return
 and goto-done paths all restore the caller frontier. Its bridge uses the
 pipeline's existing atomics and worker-thread gate, with no second cache state.
 Only the registered worker publishes callsite frontiers. Cache calls from other threads publish
-nothing. Exact int and uint32_t wrappers preserve return values; pointer,
-int64_t and enum results remain within envelope 80. Site 54 also covers the
+nothing. Typed wrappers preserve int, uint32_t and SQLite statement pointers.
+Unwrapped results inherit the caller's frontier. Site 54 also covers the
 admission code after the cache call, including should_emit; only active cache
 work switches to 80 or an inner site. Unwrapped callees inherit their caller ID,
 and phase/callsite loads are independent. Counts are sample populations, not
@@ -90,7 +99,7 @@ histogram is explicit. Observer overhead and low-power/suspension equivalence
 to the original single wait are not validated. A signal first observed when
 the observer resumes at or after its deadline remains a timeout; this can
 conservatively reject a timely worker exit after observer scheduling delay.
-It does not measure the worker's exact exit time. The selected consumer accepts only the version-2/128, version-3/135 or version-4/138 callsite tuple with 13 phase buckets, and checks each bucket and both sums; duplicate histogram lines fail instead of expanding
+It does not measure the worker's exact exit time. The selected consumer accepts only the version-2/128, version-3/135, version-4/138 or version-5/152 callsite tuple with 13 phase buckets, and checks each bucket and both sums; duplicate histogram lines fail instead of expanding
 metadata. The original 45-second SCM verdict cannot be promoted by these samples.
 
 Phase 2 covers the interval from PMFE recovery through pending process expiry

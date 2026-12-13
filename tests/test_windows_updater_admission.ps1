@@ -172,6 +172,12 @@ foreach($statement in $main[0].Body.Statements) {
 }
 Check ($stopStatements.Count -gt 0) 'runtime_stop_boundary_available'
 $stopBoundary=[scriptblock]::Create($stopStatements -join "`n")
+function Assert-AgentStorageStartup {
+  param($ExecutablePath,[switch]$LegacyBaseline)
+  if($LegacyBaseline){throw 'fixture_legacy_learning_incompatible'}
+  throw 'unexpected_storage_probe'
+}
+$legacyLearningRollback=$false
 function Stop-AgentRuntime {
   param($Mode,$TaskName,$TaskPath,$WindowsServiceName,$ExecutablePath)
   $script:stopCalls++
@@ -187,6 +193,13 @@ foreach($deadline in @(999,1001)) {
   else{Check ($null -eq $failure -and $script:stopCalls -eq 1) 'admitted_runtime_branch_uses_existing_stop_owner'}
 }
 
+$legacyLearningRollback=$true
+$script:stopCalls=0;$failure=$null;$DeadlineUnixMs=[UInt64]1001
+$journal=@{stop_intent=$false};$report=@{stage='drain'}
+try{. $stopBoundary}catch{$failure=$_.Exception.Message}
+Check ($failure -ceq 'fixture_legacy_learning_incompatible' -and -not $journal.stop_intent -and $script:stopCalls -eq 0) 'incompatible_learning_keeps_runtime_running'
+$legacyLearningRollback=$false
+
 # Run the actual whole recovery dispatch after an admission refusal. Any
 # lifecycle I/O is a test failure, including the old generic restart branch.
 $dispatch=@($verifiedCatch.Statements|Where-Object {$_ -is [Management.Automation.Language.IfStatementAst] -and
@@ -200,11 +213,19 @@ function Test-Path {throw 'unexpected_runtime_probe'}
 foreach($upgradeClass in @('binary_hot','runtime_bundle','installer_required')) {
   $UpgradeClass=$upgradeClass;$fullInstallerStarted=$false;$replacementCommitted=$false;$runtimeCommitted=$false;$resumeRollback=$false;$recoveringUpdate=$false
   $journal=@{last_event_seq=2;events=@();failed_stage=$null;error_code=$null;first_error=$null};$report=@{stage='drain';error_code=$null}
+  $Operation='upgrade'
   try{throw 'UPDATE_DEADLINE_EXPIRED|runtime_stop_not_started'}catch{. $capture}
   . $dispatchBody
   Check ($report.status -ceq 'failed' -and $report.stage -ceq 'failed_before_stop') ('deadline_refuses_without_lifecycle_'+$upgradeClass)
   Check ($journal.error_code -ceq 'UPDATE_DEADLINE_EXPIRED' -and $journal.failed_stage -ceq 'drain') 'deadline_cause_retained_locally'
   Check (-not $journal.events[0].detail.ContainsKey('failed_stage') -and -not $journal.events[0].detail.ContainsKey('error_code')) 'deadline_wire_keeps_legacy_shape'
+  $Operation='rollback'
+  $journal=@{stop_intent=$false;last_event_seq=2;events=@();failed_stage=$null;error_code=$null;first_error=$null}
+  $report=@{stage='drain';error_code=$null}
+  try{throw 'fixture_legacy_learning_incompatible'}catch{. $capture}
+  . $dispatchBody
+  Check ($report.status -ceq 'failed' -and $report.stage -ceq 'failed_before_stop' -and $journal.first_error -ceq 'fixture_legacy_learning_incompatible') ('legacy_refusal_no_restart_'+$upgradeClass)
+  $Operation='upgrade'
 }
 # A failed Replace and a lost acknowledgement have opposite durable states.
 # Both must leave the decision to the next journal reader.

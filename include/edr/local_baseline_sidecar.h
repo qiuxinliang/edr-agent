@@ -19,6 +19,8 @@ typedef struct EdrLocalBaselineSidecar EdrLocalBaselineSidecar;
 
 EdrLocalBaselineSidecar *edr_baseline_sidecar_open(const char *db_path);
 void edr_baseline_sidecar_close(EdrLocalBaselineSidecar *sc);
+/* Read-only preflight. Zero only for absent state or a legacy-readable checkpoint. */
+int edr_baseline_legacy_preflight(const char *evidence_cache_path);
 
 /* Saves or loads engine state atomically in baseline_checkpoint (id=1) with integrity check. */
 int edr_baseline_sidecar_save_checkpoint(EdrLocalBaselineSidecar *sc,
