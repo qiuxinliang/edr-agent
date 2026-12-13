@@ -455,6 +455,13 @@ int edr_local_evidence_cache_query_ordinary_history_json(
     uint64_t process_start_key, uint64_t process_creation_filetime_100ns,
     int64_t from_ns, int64_t until_ns, uint32_t limit, char *out, size_t cap);
 
+/* Only for an authorized ordinary_history_v1 grant. Reject integrity failures
+ * and fit a nonempty prefix of whole rows on byte overflow. cap includes NUL. */
+int edr_local_evidence_cache_query_ordinary_history_receipt_json(
+    const char *tenant_id, const char *endpoint_id, uint32_t pid,
+    uint64_t process_start_key, uint64_t process_creation_filetime_100ns,
+    int64_t from_ns, int64_t until_ns, uint32_t limit, char *out, size_t cap);
+
 typedef enum {
   EDR_REGISTRY_SYSTEM_AUDIT_UNKNOWN = 0,
   EDR_REGISTRY_SYSTEM_AUDIT_SUCCESS_DISABLED,

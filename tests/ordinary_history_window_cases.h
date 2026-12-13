@@ -39,8 +39,9 @@ static void history_trigger(EdrBehaviorRecord *r, int64_t t) {
 
 /* Separately sign each scope, including rejected requests. Every successful
  * one consumes a new private receipt and deletes only its own fixture file. */
-static cJSON *history_signed(EVP_PKEY *key, const EdrConfig *cfg, const char *path,
-                             int64_t from, int64_t until, unsigned limit, int expect_ok) {
+static cJSON *history_signed_budget(EVP_PKEY *key, const EdrConfig *cfg, const char *path,
+                                    int64_t from, int64_t until, unsigned limit,
+                                    unsigned max_bytes, int expect_ok) {
   static unsigned seq;
   char request[640], id[41], issued[32], destination[1200], result[8448];
   EdrSoarCommandMeta meta = {0};
@@ -51,8 +52,8 @@ static cJSON *history_signed(EVP_PKEY *key, const EdrConfig *cfg, const char *pa
   int size = snprintf(request, sizeof(request),
       "{\"tenant_id\":\"t\",\"endpoint_id\":\"ep\",\"pid\":42,"
       "\"process_start_key\":\"18446744073709551615\",\"process_creation_filetime_100ns\":\"133700000000000001\","
-      "\"from_ns\":\"%lld\",\"until_ns\":\"%lld\",\"limit\":%u,\"max_bytes\":8192}",
-      (long long)from, (long long)until, limit);
+      "\"from_ns\":\"%lld\",\"until_ns\":\"%lld\",\"limit\":%u,\"max_bytes\":%u}",
+      (long long)from, (long long)until, limit, max_bytes);
   assert(size > 0 && (size_t)size < sizeof(request));
   sign_named_command(key, id, ORDINARY_HISTORY_COMMAND, request, &meta);
   const char *sig = strrchr(meta.idempotency_key, '|');
@@ -79,8 +80,16 @@ static cJSON *history_signed(EVP_PKEY *key, const EdrConfig *cfg, const char *pa
   cJSON_Delete(body);
   assert(receipt && cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(receipt, "absence_is_evidence")));
   assert(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(receipt, "integrity_errors")) == 0);
+  char *detail = cJSON_PrintUnformatted(receipt);
+  assert(detail && strlen(detail) <= max_bytes);
+  cJSON_free(detail);
   assert(remove(destination) == 0);
   return receipt;
+}
+
+static cJSON *history_signed(EVP_PKEY *key, const EdrConfig *cfg, const char *path,
+                             int64_t from, int64_t until, unsigned limit, int expect_ok) {
+  return history_signed_budget(key, cfg, path, from, until, limit, 8192u, expect_ok);
 }
 
 static cJSON *history_alert_answer(EVP_PKEY *key, int64_t t, unsigned budget, int paged) {
@@ -178,15 +187,63 @@ static void history_witness(int64_t t) {
   assert(sqlite3_finalize(st) == SQLITE_OK && sqlite3_close(db) == SQLITE_OK);
 }
 
+/* Independent test oracle. The strict local reader must still fail on 40.
+ * Find the largest legal prefix for this fixture and compare all fields. */
+static unsigned history_budget_prefix(EVP_PKEY *key, const EdrConfig *cfg, const char *path,
+                                      int64_t from, int64_t until) {
+  char out[8193];
+  assert(edr_local_evidence_cache_query_ordinary_history_json(
+      "t", "ep", 42, UINT64_MAX, HISTORY_BIRTH, from, until, 40, out, sizeof(out)) ==
+      EDR_PARENT_CONTEXT_ERROR_BUDGET && !out[0]);
+  unsigned fits = 0, fails = 40;
+  while (fails - fits > 1) {
+    unsigned limit = (fits + fails) / 2;
+    int rc = edr_local_evidence_cache_query_ordinary_history_json(
+        "t", "ep", 42, UINT64_MAX, HISTORY_BIRTH, from, until, limit, out, sizeof(out));
+    if (!rc) fits = limit;
+    else {
+      assert(rc == EDR_PARENT_CONTEXT_ERROR_BUDGET && !out[0]);
+      fails = limit;
+    }
+  }
+  assert(fits > 1 && fits < 40);
+  assert(!edr_local_evidence_cache_query_ordinary_history_json(
+      "t", "ep", 42, UINT64_MAX, HISTORY_BIRTH, from, until, fits, out, sizeof(out)));
+  cJSON *expected = cJSON_Parse(out);
+  assert(expected && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(expected, "output_truncated")));
+  assert(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(expected, "rows")) == (int)fits);
+  for (unsigned trial = 0; trial < 3; ++trial) {
+    cJSON *answer = history_signed(key, cfg, path, from, until, trial < 2 ? 40 : fails, 1);
+    assert(cJSON_Compare(answer, expected, 1));
+    cJSON_Delete(answer);
+  }
+  unsigned exact = (unsigned)strlen(out);
+  cJSON *answer = history_signed_budget(key, cfg, path, from, until, 40, exact, 1);
+  assert(cJSON_Compare(answer, expected, 1));
+  cJSON_Delete(answer);
+  cJSON_Delete(expected);
+  answer = history_signed_budget(key, cfg, path, from, until, 40, exact - 1, 1);
+  assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(answer, "output_truncated")));
+  assert(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(answer, "rows")) == (int)fits - 1);
+  cJSON_Delete(answer);
+  return fits;
+}
+
 static void history_readback(EVP_PKEY *key, const EdrConfig *cfg, const char *path, int64_t t) {
   char out[8193];
   int64_t from = history_stamp(t, 0), until = history_stamp(t, 39);
   assert(edr_local_evidence_cache_query_ordinary_history_json(
       "t", "ep", 42, 0, 0, from, until, 40, out, sizeof(out)) == EDR_PARENT_CONTEXT_ERROR_INVALID);
-  assert(edr_local_evidence_cache_query_ordinary_history_json(
-      "t", "ep", 42, UINT64_MAX, HISTORY_BIRTH, from, until, 40, out, sizeof(out)) ==
-      EDR_PARENT_CONTEXT_ERROR_BUDGET && !out[0]);
-  history_signed(key, cfg, path, from, until, 40, 0);
+  unsigned fits = history_budget_prefix(key, cfg, path, from, until);
+  /* A complete receipt one byte over budget cannot become a truthful
+   * truncated receipt just by changing false to true. */
+  int64_t cut = history_stamp(t, 19);
+  assert(!edr_local_evidence_cache_query_ordinary_history_json(
+      "t", "ep", 42, UINT64_MAX, HISTORY_BIRTH, from, cut, 20, out, sizeof(out)));
+  cJSON *shorter = history_signed_budget(key, cfg, path, from, cut, 20, (unsigned)strlen(out) - 1, 1);
+  assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(shorter, "output_truncated")));
+  assert(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(shorter, "rows")) == 19);
+  cJSON_Delete(shorter);
   uint64_t previous_seq = 0;
   for (unsigned start = 0; start < 40; start += 20) {
     cJSON *receipt = history_signed(key, cfg, path, history_stamp(t, start),
@@ -208,7 +265,8 @@ static void history_readback(EVP_PKEY *key, const EdrConfig *cfg, const char *pa
     }
     cJSON_Delete(receipt);
   }
-  printf("T18 target=40 signed_alert=20/40 signed_history_1x40=budget signed_history_2x20=40/40 wrong_generation=0\n");
+  printf("T18 target=40 signed_alert=20/40 signed_history_1x40=%u/40 truncated=1 "
+         "signed_history_2x20=40/40 wrong_generation=0\n", fits);
 }
 
 /* The signed scope has integer-nanosecond endpoints but no (first_ns,
@@ -233,23 +291,7 @@ static void history_boundaries_write(EdrBehaviorRecord *r, int64_t t) {
 
 static void history_boundaries_read(EVP_PKEY *key, const EdrConfig *cfg, const char *path, int64_t t) {
   const int64_t tie = t - 270 * HISTORY_NS, end = t - 260 * HISTORY_NS;
-  history_signed(key, cfg, path, tie, tie, 40, 0);
-  /* Measure the response budget for this fixture instead of treating the
-   * chosen limit as proof that the remaining rows are unreachable. */
-  unsigned fits = 0, fails = 40;
-  while (fails - fits > 1) {
-    char out[8193];
-    unsigned limit = (fits + fails) / 2;
-    int rc = edr_local_evidence_cache_query_ordinary_history_json(
-        "t", "ep", 42, UINT64_MAX, HISTORY_BIRTH, tie, tie, limit, out, sizeof(out));
-    if (!rc) fits = limit;
-    else {
-      assert(rc == EDR_PARENT_CONTEXT_ERROR_BUDGET && !out[0]);
-      fails = limit;
-    }
-  }
-  assert(fits && fits < 40);
-  history_signed(key, cfg, path, tie, tie, fails, 0);
+  unsigned fits = history_budget_prefix(key, cfg, path, tie, tie);
   uint64_t first_seq = 0;
   for (int retry = 0; retry < 2; ++retry) {
     cJSON *answer = history_signed(key, cfg, path, tie, tie, fits, 1);
@@ -286,8 +328,26 @@ static void history_boundaries_read(EVP_PKEY *key, const EdrConfig *cfg, const c
     }
     cJSON_Delete(answer);
   }
-  printf("T18 ties=40 budget=8192 largest_prefix=%u first_rejected=%u repeat=same_prefix "
-         "next_ns=0 overlap=closed_interval first_id_only=1\n", fits, fails);
+  /* A damaged row beyond the fitting prefix must still reject the grant.
+   * This database belongs only to the isolated 40-row fixture. */
+  sqlite3 *db = NULL;
+  assert(sqlite3_open_v2("history-on.db.ordinary-history", &db, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK);
+  assert(sqlite3_exec(db, "UPDATE ordinary_events SET cmdline=hex(zeroblob(300)) "
+                           "WHERE source_event_id='history-100'", NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_changes(db) == 1);
+  history_signed_budget(key, cfg, path, tie, tie, 40, 512, 0);
+  answer = history_signed(key, cfg, path, tie, tie, 40, 1);
+  const cJSON *prefix = cJSON_GetObjectItemCaseSensitive(answer, "rows");
+  assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(answer, "output_truncated")));
+  assert(cJSON_GetArraySize(prefix) > 0 && cJSON_GetArraySize(prefix) < (int)fits);
+  assert(strlen(fixture_string(prefix->child, "cmdline")) == 600);
+  cJSON_Delete(answer);
+  assert(sqlite3_exec(db, "UPDATE ordinary_events SET cmdline='enc:v1:invalid' "
+                           "WHERE source_event_id='history-139'", NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_changes(db) == 1 && sqlite3_close(db) == SQLITE_OK);
+  history_signed(key, cfg, path, tie, tie, 40, 0);
+  printf("T18 ties=40 budget=8192 largest_prefix=%u strict_rejected=%u repeat=same_prefix "
+         "next_ns=0 overlap=closed_interval first_id_only=1 first_oversize=reject integrity=reject\n", fits, fits + 1);
 }
 
 static int history_has_gap(const cJSON *answer, const char *gap) {

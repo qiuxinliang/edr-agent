@@ -94,7 +94,7 @@ static int ordinary_history_grant_consume(const EdrConfig *cfg,
   }
   detail = (char *)calloc((size_t)query.max_bytes + 1u, 1u);
   if (!detail) goto done;
-  int rc = edr_local_evidence_cache_query_ordinary_history_json(
+  int rc = edr_local_evidence_cache_query_ordinary_history_receipt_json(
       query.tenant_id, query.endpoint_id, query.pid, query.process_start_key,
       query.process_creation_filetime_100ns, query.from_ns, query.until_ns,
       query.limit, detail, (size_t)query.max_bytes + 1u);

@@ -612,10 +612,11 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r,
   ordinary_history_maybe_flush_tx_locked();
 }
 
-int edr_local_evidence_cache_query_ordinary_history_json(
+static int ordinary_history_query_json(
     const char *tenant_id, const char *endpoint_id, uint32_t pid,
     uint64_t process_start_key, uint64_t process_creation_filetime_100ns,
-    int64_t from_ns, int64_t until_ns, uint32_t limit, char *out, size_t cap) {
+    int64_t from_ns, int64_t until_ns, uint32_t limit, char *out, size_t cap,
+    int signed_receipt) {
   if (!out || cap < 256u) return EDR_PARENT_CONTEXT_ERROR_BUDGET;
   out[0] = '\0';
   int host_query = (pid == 0u && process_start_key == 0u &&
@@ -748,15 +749,50 @@ int edr_local_evidence_cache_query_ordinary_history_json(
     evidence_cache_unlock();
     return EDR_PARENT_CONTEXT_ERROR_STORAGE;
   }
+  if (signed_receipt && integrity_errors) {
+    cJSON_Delete(root);
+    evidence_cache_unlock();
+    return EDR_PARENT_CONTEXT_ERROR_INTEGRITY;
+  }
   if (!cJSON_AddBoolToObject(root, "output_truncated", truncated) ||
       !manifest_add_u64(root, "integrity_errors", integrity_errors)) {
     cJSON_Delete(root);
     evidence_cache_unlock();
     return EDR_PARENT_CONTEXT_ERROR_STORAGE;
   }
-  char *json = cJSON_PrintUnformatted(root);
-  cJSON_Delete(root);
   evidence_cache_unlock();
+  char *json = cJSON_PrintUnformatted(root);
+  if (signed_receipt && json && strlen(json) >= cap) {
+    /* Trim only after the entire authorized scan and all integrity checks.
+     * The detached tree is private. No retry can see a different snapshot.
+     * Compact JSON costs one comma per extra row. Even if changing false to
+     * true saves the one byte needed, truncation must actually omit a row. */
+    size_t length = strlen(json);
+    cJSON_free(json);
+    cJSON *flag = cJSON_GetObjectItemCaseSensitive(root, "output_truncated");
+    if (!truncated) {
+      (void)cJSON_SetBoolValue(flag, 1);
+      length -= sizeof("false") - sizeof("true");
+    }
+    int count = cJSON_GetArraySize(rows);
+    do {
+      if (count <= 1) {
+        cJSON_Delete(root);
+        return EDR_PARENT_CONTEXT_ERROR_BUDGET;
+      }
+      cJSON *last = cJSON_DetachItemFromArray(rows, --count);
+      char *text = cJSON_PrintUnformatted(last);
+      cJSON_Delete(last);
+      if (!text) {
+        cJSON_Delete(root);
+        return EDR_PARENT_CONTEXT_ERROR_STORAGE;
+      }
+      length -= strlen(text) + 1u;
+      cJSON_free(text);
+    } while (length >= cap);
+    json = cJSON_PrintUnformatted(root);
+  }
+  cJSON_Delete(root);
   if (!json) return EDR_PARENT_CONTEXT_ERROR_STORAGE;
   size_t len = strlen(json);
   if (len >= cap) {
@@ -766,4 +802,22 @@ int edr_local_evidence_cache_query_ordinary_history_json(
   memcpy(out, json, len + 1u);
   cJSON_free(json);
   return 0;
+}
+
+int edr_local_evidence_cache_query_ordinary_history_json(
+    const char *tenant_id, const char *endpoint_id, uint32_t pid,
+    uint64_t process_start_key, uint64_t process_creation_filetime_100ns,
+    int64_t from_ns, int64_t until_ns, uint32_t limit, char *out, size_t cap) {
+  return ordinary_history_query_json(tenant_id, endpoint_id, pid, process_start_key,
+                                     process_creation_filetime_100ns, from_ns, until_ns,
+                                     limit, out, cap, 0);
+}
+
+int edr_local_evidence_cache_query_ordinary_history_receipt_json(
+    const char *tenant_id, const char *endpoint_id, uint32_t pid,
+    uint64_t process_start_key, uint64_t process_creation_filetime_100ns,
+    int64_t from_ns, int64_t until_ns, uint32_t limit, char *out, size_t cap) {
+  return ordinary_history_query_json(tenant_id, endpoint_id, pid, process_start_key,
+                                     process_creation_filetime_100ns, from_ns, until_ns,
+                                     limit, out, cap, 1);
 }
