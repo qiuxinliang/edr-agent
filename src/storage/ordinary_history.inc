@@ -7,6 +7,9 @@
 #include "edr/command_result_json.h"
 
 #define ORDINARY_HISTORY_SUFFIX ".ordinary-history"
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+#define ORDINARY_TRIAL_SUFFIX ".ordinary-history.trial"
+#endif
 #define ORDINARY_HISTORY_DEFAULT_QUOTA (64ULL * 1024ULL * 1024ULL)
 #define ORDINARY_HISTORY_DEFAULT_TTL_NS (24LL * 3600LL * 1000000000LL)
 #define ORDINARY_HISTORY_COALESCE_NS INT64_C(250000000)
@@ -23,7 +26,12 @@ typedef struct {
 
 static struct {
   sqlite3 *db;
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+  char path[sizeof(s_status.path) + sizeof(ORDINARY_TRIAL_SUFFIX)];
+  int segmented;
+#else
   char path[sizeof(s_status.path) + sizeof(ORDINARY_HISTORY_SUFFIX)];
+#endif
   uint64_t host_seq;
   uint64_t quota_bytes;
   int64_t ttl_ns;
@@ -52,6 +60,10 @@ static void ordinary_history_reset_tx_locked(void) {
   s_ordinary_history.tx_pending = 0u;
   s_ordinary_history.tx_started_clock_ns = 0u;
 }
+
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+#include "../../tests/ordinary_history_segment_owner.h"
+#endif
 
 static int ordinary_history_commit_tx_locked(void) {
   sqlite3 *db = s_ordinary_history.db;
@@ -174,16 +186,32 @@ static const char ordinary_generation_sql[] =
  * any event. A failed probe disables idle reads, never the primary cache. */
 static sqlite3 *ordinary_history_readonly_locked(void) {
   sqlite3 *db = NULL;
-  if (sqlite3_open_v2(s_ordinary_history.path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK)
+  if (sqlite3_open_v2(s_ordinary_history.path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK) {
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+    if (s_ordinary_history.segmented && (!trial_key_index(db, 0) || !trial_attach_segments(db, 0))) {
+      sqlite3_close(db);
+      return NULL;
+    }
+#endif
     return db;
+  }
   sqlite3_close(db);
   return NULL;
 }
 
+static void ordinary_history_set_path_locked(void) {
+  const char *suffix = ORDINARY_HISTORY_SUFFIX;
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+  const char *trial = getenv("EDR_TEST_HISTORY_SEGMENTS");
+  s_ordinary_history.segmented = trial && !strcmp(trial, "1");
+  if (s_ordinary_history.segmented) suffix = ORDINARY_TRIAL_SUFFIX;
+#endif
+  snprintf(s_ordinary_history.path, sizeof(s_ordinary_history.path), "%s%s", s_status.path, suffix);
+}
+
 static void ordinary_history_probe_locked(void) {
   if (!ordinary_history_enabled() || !s_status.path[0]) return;
-  snprintf(s_ordinary_history.path, sizeof(s_ordinary_history.path), "%s%s",
-           s_status.path, ORDINARY_HISTORY_SUFFIX);
+  ordinary_history_set_path_locked();
   sqlite3 *db = ordinary_history_readonly_locked();
   if (!db) return;
   sqlite3_stmt *st = NULL;
@@ -199,8 +227,7 @@ static int ordinary_history_ensure_open_locked(void) {
   if (s_ordinary_history.db) return 1;
   if (!s_status.path[0]) return 0;
   s_status.ordinary_history_idle = 0;
-  snprintf(s_ordinary_history.path, sizeof(s_ordinary_history.path), "%s%s",
-           s_status.path, ORDINARY_HISTORY_SUFFIX);
+  ordinary_history_set_path_locked();
   s_ordinary_history.quota_bytes = ORDINARY_HISTORY_DEFAULT_QUOTA;
   s_ordinary_history.ttl_ns = ORDINARY_HISTORY_DEFAULT_TTL_NS;
   if (sqlite3_open(s_ordinary_history.path, &s_ordinary_history.db) != SQLITE_OK ||
@@ -211,6 +238,13 @@ static int ordinary_history_ensure_open_locked(void) {
     }
     return 0;
   }
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+  if (s_ordinary_history.segmented && !trial_key_index(s_ordinary_history.db, 1)) {
+    set_error("trial history SQLCipher key unavailable");
+    ordinary_history_close_locked();
+    return 0;
+  }
+#endif
   const char *ddl =
       "PRAGMA journal_mode=WAL;"
       "PRAGMA synchronous=NORMAL;"
@@ -257,6 +291,20 @@ static int ordinary_history_ensure_open_locked(void) {
     ordinary_history_close_locked();
     return 0;
   }
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+  /* Compare the same SQLite durability setting on both measured paths. */
+  if ((s_ordinary_history.segmented || getenv("EDR_TEST_HISTORY_ALLOCATION")) &&
+      sqlite3_exec(s_ordinary_history.db, "PRAGMA synchronous=FULL", NULL, NULL, NULL) != SQLITE_OK) {
+    set_error("trial history full synchronization unavailable");
+    ordinary_history_close_locked();
+    return 0;
+  }
+  if (s_ordinary_history.segmented && !trial_attach_segments(s_ordinary_history.db, 1)) {
+    set_error("trial history index or segment unavailable");
+    ordinary_history_close_locked();
+    return 0;
+  }
+#endif
   if (!s_ordinary_history.in_tx) {
     int av_mode = 0;
     if (ordinary_history_pragma_int_locked("PRAGMA auto_vacuum;", &av_mode) == 0 &&
@@ -578,6 +626,15 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r,
   bind_text(ins, 14, fkey_str);
   bind_text(ins, 15, edr_behavior_event_path(r));
   bind_text(ins, 16, r->file_old_path);
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+  int segmented = s_ordinary_history.segmented && r->type == EDR_EVENT_SCRIPT_POWERSHELL;
+  if (segmented) {
+    if (!trial_stage_segment(ins, seq, r->event_id, enc_cmdline)) {
+      sqlite3_finalize(ins);
+      return;
+    }
+  } else
+#endif
   bind_text(ins, 17, enc_cmdline);
   bind_text(ins, 18, r->net_dst);
   sqlite3_bind_int64(ins, 19, (sqlite3_int64)r->net_dport);
@@ -587,7 +644,14 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r,
   bind_text(ins, 23, enc_task_path);
   bind_text(ins, 24, r->logon_id);
   bind_text(ins, 25, edr_behavior_event_quality(r));
-  if (sqlite3_step(ins) == SQLITE_DONE && sqlite3_changes(s_ordinary_history.db) == 1) {
+  int inserted = sqlite3_step(ins) == SQLITE_DONE && sqlite3_changes(s_ordinary_history.db) == 1;
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+  if (segmented && !trial_finish_segment(inserted)) {
+    sqlite3_finalize(ins);
+    return;
+  }
+#endif
+  if (inserted) {
     if (can_merge && s_ordinary_history.in_tx) {
       OrdinaryWriteInterval *last = &s_ordinary_history.previous;
       last->rowid = sqlite3_last_insert_rowid(s_ordinary_history.db);
@@ -812,10 +876,21 @@ static int ordinary_history_query_json(
     cJSON *row = cJSON_CreateObject();
     uint64_t row_seq = (uint64_t)sqlite3_column_int64(st, 0);
     static char dec_cmdline[ORDINARY_CMDLINE_CAP], dec_reg_key[2200], dec_task_path[2200];
+    const char *stored_command = (const char *)sqlite3_column_text(st, 8);
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+    char envelope[HS_MAX_TEXT + 1];
+    if (s_ordinary_history.segmented && sqlite3_column_int(st, 1) == EDR_EVENT_SCRIPT_POWERSHELL) {
+      if (!trial_read_segment(db, st, envelope)) {
+        cJSON_Delete(row);
+        set_error("trial history segment failed verification");
+        rc = EDR_PARENT_CONTEXT_ERROR_INTEGRITY;
+        goto finish;
+      }
+      stored_command = envelope;
+    }
+#endif
     int c_rc = evidence_field_decrypt_locked(
-        "cmdline", row_seq, tenant_id, endpoint_id,
-        (const char *)sqlite3_column_text(st, 8), dec_cmdline,
-        sizeof(dec_cmdline));
+        "cmdline", row_seq, tenant_id, endpoint_id, stored_command, dec_cmdline, sizeof(dec_cmdline));
     int r_rc = evidence_field_decrypt_locked(
         "reg_key", row_seq, tenant_id, endpoint_id,
         (const char *)sqlite3_column_text(st, 12), dec_reg_key,

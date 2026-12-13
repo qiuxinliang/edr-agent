@@ -3,6 +3,10 @@
 set(EDR_P0_TEST_CONFIG_DIR "" CACHE PATH "External canonical backend P0 config for integration tests only")
 set(EDR_P0_TEST_MATRIX_SHA256 "" CACHE STRING "Verified SHA-256 of optional external P0 replay matrix")
 set(EDR_P0_TEST_CONFIG_AVAILABLE FALSE)
+option(EDR_TEST_HISTORY_SEGMENTS "Build isolated POSIX SQLCipher history trials in a separate test build" OFF)
+if(EDR_TEST_HISTORY_SEGMENTS AND (WIN32 OR NOT SQLite3_FOUND OR NOT OpenSSL_FOUND OR NOT EDR_WITH_ZSTD))
+  message(FATAL_ERROR "The history segment trial needs POSIX, SQLCipher as SQLite3, OpenSSL and Zstd")
+endif()
 if(EDR_P0_TEST_CONFIG_DIR)
   foreach(_p0_input p0_rule_bundle_ir_v1.json p0_rule_bundle_ir_v1.json.enc sensor_interest_manifest.json)
     if(NOT EXISTS "${EDR_P0_TEST_CONFIG_DIR}/${_p0_input}")
@@ -2487,6 +2491,33 @@ if(SQLite3_FOUND AND OpenSSL_FOUND)
     ${_runtime_test_agent_source} ${_runtime_test_pmfe_source})
   target_link_libraries(test_alert_window_signed_replay PRIVATE edr_runtime_test_common)
   edr_apply_test_warnings(test_alert_window_signed_replay)
+  if(EDR_TEST_HISTORY_SEGMENTS)
+    # Keep experiment definitions off the installed Agent. A stock SQLite
+    # library cannot link sqlite3_key and cannot silently run this trial.
+    add_executable(test_ordinary_history_segment test_ordinary_history_segment.c)
+    target_link_libraries(test_ordinary_history_segment PRIVATE edr_ave_test_common)
+    edr_apply_test_warnings(test_ordinary_history_segment)
+    add_test(NAME ordinary_history_segment_recovery COMMAND test_ordinary_history_segment)
+    set_tests_properties(ordinary_history_segment_recovery PROPERTIES TIMEOUT 30)
+    foreach(target edr_runtime_test_common test_command_fact_transport test_ordinary_history_segment)
+      target_compile_definitions(${target} PRIVATE EDR_TEST_HISTORY_SEGMENTS=1
+        EDR_LOCAL_EVIDENCE_CACHE_TESTING=1 SQLITE_HAS_CODEC=1 EDR_HAVE_OPENSSL_FL=1)
+      target_include_directories(${target} BEFORE PRIVATE ${SQLite3_INCLUDE_DIR})
+      target_link_libraries(${target} PRIVATE OpenSSL::Crypto)
+      if(EDR_ZSTD_TARGET)
+        target_link_libraries(${target} PRIVATE ${EDR_ZSTD_TARGET})
+      else()
+        target_include_directories(${target} PRIVATE ${EDR_ZSTD_INCLUDE_DIR})
+        target_link_libraries(${target} PRIVATE ${EDR_ZSTD_LIBRARY})
+      endif()
+    endforeach()
+    target_compile_definitions(test_alert_window_signed_replay PRIVATE
+      EDR_LOCAL_EVIDENCE_CACHE_TESTING=1 EDR_TEST_HISTORY_SEGMENTS=1)
+    add_test(NAME ordinary_history_segment_pages COMMAND ${Python3_EXECUTABLE} -c
+      "import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run([sys.argv[1], '--history-segment-pages'],cwd=d.name,check=True)"
+      $<TARGET_FILE:test_alert_window_signed_replay>)
+    set_tests_properties(ordinary_history_segment_pages PROPERTIES TIMEOUT 30)
+  endif()
   if(EDR_ENABLE_REGISTRY_CONTENT_PILOT AND NOT WIN32)
     # Portable test-only storage. Never set these for the non-Windows product.
     target_compile_definitions(edr_runtime_test_common PRIVATE

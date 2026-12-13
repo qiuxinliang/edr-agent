@@ -282,6 +282,75 @@ static void script_deliver(const char *path, const EdrBehaviorRecord *r, cJSON *
 
 static const char *script_cache = "ps4104-cache.db", *script_queue = "ps4104-queue.db";
 
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+#include <sys/stat.h>
+
+/* Sample actual allocated bytes while all three owners are still open.
+ * The comparison includes WAL, SHM, key and the entire segment reservation. */
+static double script_allocation(const char *stem, const char *extra) {
+  const char *suffixes[] = {"", "-wal", "-shm", extra};
+  int64_t bytes = 0;
+  for (unsigned i = 0; i < 4 && suffixes[i]; ++i) {
+    char path[128];
+    int n = snprintf(path, sizeof(path), "%s%s", stem, suffixes[i]);
+    assert(n > 0 && (size_t)n < sizeof(path));
+    struct stat info;
+    if (stat(path, &info)) {
+      assert(i && i != 3 && errno == ENOENT);
+      continue;
+    }
+    assert(S_ISREG(info.st_mode) && info.st_blocks >= 0);
+    bytes += (int64_t)info.st_blocks * 512;
+  }
+  return (double)bytes;
+}
+
+static void script_space_sample(cJSON *step, const char *name) {
+  sqlite3 *db = edr_local_evidence_cache_test_ordinary_connection();
+  sqlite3_stmt *sync = NULL;
+  assert(db && sqlite3_prepare_v2(db, "PRAGMA synchronous", -1, &sync, NULL) == SQLITE_OK &&
+         sqlite3_step(sync) == SQLITE_ROW && sqlite3_column_int(sync, 0) == 2 && !sqlite3_finalize(sync));
+  const char *trial = getenv("EDR_TEST_HISTORY_SEGMENTS");
+  int segmented = trial && !strcmp(trial, "1");
+  const char *history = segmented ? "ps4104-cache.db.ordinary-history.trial" : "ps4104-cache.db.ordinary-history";
+  cJSON *out = cJSON_AddObjectToObject(step, name);
+  cJSON_AddNumberToObject(out, "history", script_allocation(history, segmented ? ".segments" : NULL));
+  cJSON_AddNumberToObject(out, "owner", script_allocation(script_cache, ".key"));
+  cJSON_AddNumberToObject(out, "queue", script_allocation(script_queue, NULL));
+}
+
+/* Synthetic storage-only negative controls. Same PID, start key and time
+ * as the trigger, different birth. No extra rule or delivery is claimed. */
+static void script_background(const EdrBehaviorRecord *trigger, cJSON *out, const char *profile) {
+  size_t bytes = !strcmp(profile, "short") ? 608 : 2048;
+  assert(bytes == 608 || !strcmp(profile, "long"));
+  EdrBehaviorRecord *r = calloc(1, sizeof(*r));
+  assert(r && trigger->process_creation_filetime_100ns < UINT64_MAX);
+  edr_behavior_record_init(r);
+  r->type = EDR_EVENT_SCRIPT_POWERSHELL;
+  r->pid = trigger->pid;
+  r->priority = 1;
+  r->process_start_key = trigger->process_start_key;
+  r->process_creation_filetime_100ns = trigger->process_creation_filetime_100ns + 1;
+  r->event_time_ns = trigger->event_time_ns;
+  strcpy(r->tenant_id, trigger->tenant_id);
+  strcpy(r->endpoint_id, trigger->endpoint_id);
+  strcpy(r->process_generation_source, trigger->process_generation_source);
+  for (int i = 0; i < 96; ++i) {
+    snprintf(r->event_id, sizeof(r->event_id), "other-birth-%03d", i);
+    memset(r->script_snippet, 'A' + i % 26, bytes);
+    r->script_snippet[bytes] = 0;
+    edr_local_evidence_cache_record_behavior(r);
+    if ((i + 1) % 32 == 0) {
+      char name[32];
+      snprintf(name, sizeof(name), "background_%d", i + 1);
+      script_space_sample(out, name);
+    }
+  }
+  free(r);
+}
+#endif
+
 static cJSON *script_step(const char *mode, const EdrBehaviorRecord *r, int64_t start) {
   edr_local_evidence_cache_test_set_now_unix_ns(r->event_time_ns);
   EdrP0RuleIrEvaluation eval;
@@ -354,8 +423,15 @@ static int test_p0_script_flow(const char *mode, int sequence) {
   for (int i = 0; i < count; ++i) {
     cJSON *step = script_step(mode, &r[i], r->event_time_ns);
     script_v2_step(r, i, step, 0);
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+    if (sequence && getenv("EDR_TEST_HISTORY_ALLOCATION")) script_space_sample(step, "open_allocated");
+#endif
     assert(cJSON_AddItemToArray(report, step));
   }
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+  const char *background = getenv("EDR_TEST_HISTORY_BACKGROUND");
+  if (sequence && background) script_background(&r[1], cJSON_GetArrayItem(report, 2), background);
+#endif
   edr_storage_queue_close();
   edr_local_evidence_cache_close();
   assert(!edr_local_evidence_cache_open(script_cache, 16, 24));

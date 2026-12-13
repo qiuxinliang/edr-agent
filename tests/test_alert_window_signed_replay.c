@@ -497,9 +497,15 @@ static void signed_window_gap_detail(void) {
 #endif
 
 int main(int argc, char **argv) {
-  if (argc == 3 && !strcmp(argv[1], "--history-v2-native-script") &&
-      (!strcmp(argv[2], "encrypted") || !strcmp(argv[2], "clear"))) {
-    history_native_script(!strcmp(argv[2], "encrypted"));
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+  if (argc == 2 && !strcmp(argv[1], "--history-segment-pages")) {
+    history_segment_pages();
+    return 0;
+  }
+#endif
+  if ((argc == 3 || argc == 4) && !strcmp(argv[1], "--history-v2-native-script")) {
+    if (argc == 4) assert(strlen(argv[3]) == 13 && strspn(argv[3], "0123456789") == 13);
+    history_native_script(argv[2], argc == 4 ? strtoll(argv[3], NULL, 10) : 0);
     return 0;
   }
 #ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING

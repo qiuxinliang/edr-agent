@@ -1,0 +1,100 @@
+/* Compiled into isolated test fixtures only. The owner still admits rows,
+ * assigns host sequence, encrypts fields, commits the evidence anchor and
+ * validates every signed page. No alternate production reader or key store. */
+#include "ordinary_history_segment_trial.h"
+#if !defined(EDR_HAVE_FIELD_AES_GCM) || !defined(SQLITE_HAS_CODEC)
+#error "Segment trials require field encryption and SQLCipher"
+#endif
+
+static int trial_derive(const char *purpose, uint8_t result[32]) {
+  unsigned length = 0;
+  return HMAC(EVP_sha256(), s_field_crypto.key, 32, (const unsigned char *)purpose,
+              strlen(purpose), result, &length) && length == 32;
+}
+
+static int trial_key_index(sqlite3 *db, int writable) {
+  char path[sizeof(s_status.path) + 5];
+  snprintf(path, sizeof(path), "%s.key", s_status.path);
+  /* Only a new private writer may initialize a field key. */
+  if (!evidence_field_crypto_enabled() ||
+      ((!writable || path_size_bytes(s_ordinary_history.path)) && access(path, R_OK)) ||
+      evidence_field_crypto_ensure_key_locked() != 1) return 0;
+  uint8_t key[32];
+  if (!trial_derive("edr.history.trial.v1/index", key)) return 0;
+  char raw[68] = "x'";
+  hex_encode_bytes(key, sizeof(key), raw + 2);
+  raw[66] = '\'';
+  raw[67] = 0;
+  int ok = sqlite3_key(db, raw, 67) == SQLITE_OK;
+  OPENSSL_cleanse(raw, sizeof(raw));
+  OPENSSL_cleanse(key, sizeof(key));
+  sqlite3_stmt *st = NULL;
+  ok = ok && sqlite3_prepare_v2(db, "PRAGMA cipher_version", -1, &st, NULL) == SQLITE_OK &&
+       sqlite3_step(st) == SQLITE_ROW && sqlite3_column_bytes(st, 0) > 0;
+  return sqlite3_finalize(st) == SQLITE_OK && ok;
+}
+
+static int trial_attach_segments(sqlite3 *db, int writable) {
+  sqlite3_stmt *st = NULL;
+  int wal = sqlite3_prepare_v2(db, "PRAGMA journal_mode", -1, &st, NULL) == SQLITE_OK &&
+            sqlite3_step(st) == SQLITE_ROW && sqlite3_column_text(st, 0) &&
+            !strcmp((const char *)sqlite3_column_text(st, 0), "wal");
+  if (sqlite3_finalize(st) != SQLITE_OK || !wal) return 0;
+  uint8_t key[32];
+  int ok = trial_derive("edr.history.trial.v1/segment", key) &&
+           !history_segment_register(db, s_ordinary_history.path, key, writable);
+  OPENSSL_cleanse(key, sizeof(key));
+  return ok;
+}
+
+/* The locator and tail must become durable in the same owner transaction.
+ * A failed insert can leave an unreachable frame, never a published tail. */
+static int trial_finish_segment(int inserted) {
+  sqlite3 *db = s_ordinary_history.db;
+  if (inserted && sqlite3_exec(db, "RELEASE history_frame", NULL, NULL, NULL) == SQLITE_OK) return 1;
+  set_error("trial history frame or index insert failed");
+  if (sqlite3_get_autocommit(db) ||
+      sqlite3_exec(db, "ROLLBACK TO history_frame; RELEASE history_frame", NULL, NULL, NULL) != SQLITE_OK) {
+    if (!sqlite3_get_autocommit(db) && sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL) != SQLITE_OK) {
+      sqlite3_close_v2(db);
+      s_ordinary_history.db = NULL;
+      s_status.ordinary_history_open = 0;
+    }
+    ordinary_history_reset_tx_locked();
+  }
+  return 0;
+}
+
+static int trial_stage_segment(sqlite3_stmt *ins, uint64_t seq, const char *source, const char *encrypted) {
+  sqlite3 *db = s_ordinary_history.db;
+  if (!s_ordinary_history.in_tx || sqlite3_get_autocommit(db) ||
+      sqlite3_exec(db, "SAVEPOINT history_frame", NULL, NULL, NULL) != SQLITE_OK) {
+    set_error("trial history requires a write transaction");
+    return 0;
+  }
+  char locator[128];
+  uint8_t key[32];
+  int ok = trial_derive("edr.history.trial.v1/segment", key) &&
+           !history_segment_append(db, s_ordinary_history.path, key, seq, source, encrypted, locator, sizeof(locator)) &&
+           sqlite3_bind_text(ins, 17, locator, -1, SQLITE_TRANSIENT) == SQLITE_OK;
+  OPENSSL_cleanse(key, sizeof(key));
+  return ok || trial_finish_segment(0);
+}
+
+/* Both generation and host readers reach this point only after the original
+ * WHERE clause selected a row. The page loop still visits the unseen tail. */
+static int trial_read_segment(sqlite3 *db, sqlite3_stmt *row, char out[HS_MAX_TEXT + 1]) {
+  sqlite3_stmt *st = NULL;
+  int ok = sqlite3_prepare_v2(db, "SELECT history_segment_read(?1,?2,?3)", -1, &st, NULL) == SQLITE_OK &&
+           sqlite3_bind_value(st, 1, sqlite3_column_value(row, 8)) == SQLITE_OK &&
+           sqlite3_bind_value(st, 2, sqlite3_column_value(row, 0)) == SQLITE_OK &&
+           sqlite3_bind_value(st, 3, sqlite3_column_value(row, 2)) == SQLITE_OK &&
+           sqlite3_step(st) == SQLITE_ROW && sqlite3_column_type(st, 0) == SQLITE_TEXT;
+  if (ok) {
+    const unsigned char *text = sqlite3_column_text(st, 0);
+    int n = sqlite3_column_bytes(st, 0);
+    ok = text && n > 0 && n <= HS_MAX_TEXT && !memchr(text, 0, (size_t)n);
+    if (ok) memcpy(out, text, (size_t)n + 1);
+  }
+  return sqlite3_finalize(st) == SQLITE_OK && ok;
+}

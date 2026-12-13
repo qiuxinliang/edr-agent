@@ -59,7 +59,7 @@ static cJSON *history_v2_run(EVP_PKEY *key, cJSON *request, int64_t issued, int 
   assert(wire);
   sign_named_command(key, task, name, wire, &meta);
   assert(edr_command_cancel_begin(task));
-  /* Oversized time windows are rejected at admission, before replay. */
+  /* An oversized window or another endpoint is rejected before replay. */
   int accepted = edr_command_receive_envelope(task, name, (const uint8_t *)wire, strlen(wire), &meta);
   assert(accepted == (expected != 19));
   if (accepted) replay_held_command(task, &meta);
@@ -654,7 +654,7 @@ static void history_signed_utf8(EVP_PKEY *key, EdrBehaviorRecord *r, EdrCommandS
 /* Only for the private --p0-4104-sequence lab directory. Use the unique
  * recorded candidate, never a replacement row or a wall-clock PID lookup.
  * The alert ID belongs to the test analyst, not the source event. */
-static void history_native_script(int encrypted) {
+static void history_native_script(const char *mode, int64_t issued) {
   const char *path = "ps4104-cache.db";
   EdrConfig cfg = {0};
   strcpy(cfg.agent.tenant_id, "tenant-command-fact");
@@ -676,7 +676,9 @@ static void history_native_script(int encrypted) {
   double pre = cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(manifest, "pre_window_s"));
   assert(pid > 0 && pid <= UINT32_MAX && pre >= 1 && pre <= 1800 && pre == (int)pre &&
          t > 1800 * HISTORY_NS && until > t && until - t <= (1800 - (int)pre) * HISTORY_NS);
-  int64_t issued = history_pilot_now_ms();
+  /* Paired test processes use the same fresh grant. Admission and expiry
+   * are still enforced by the real command receiver in each process. */
+  if (!issued) issued = history_pilot_now_ms();
   cJSON *request = history_v2_request(t, issued);
   history_v2_replace(request, "tenant_id", cfg.agent.tenant_id);
   history_v2_replace(request, "endpoint_id", cfg.agent.endpoint_id);
@@ -693,16 +695,30 @@ static void history_native_script(int encrypted) {
   cJSON_Delete(manifest);
   assert(sqlite3_step(st) == SQLITE_DONE && !sqlite3_finalize(st) && !sqlite3_close(db));
 
+  int expected = 0;
+  int export_page = !strcmp(mode, "encrypted");
+  if (!strcmp(mode, "recycled")) {
+    const char *birth = fixture_string(request, "process_creation_filetime_100ns");
+    history_v2_replace(request, "process_creation_filetime_100ns", !strcmp(birth, "1") ? "2" : "1");
+  } else if (!strcmp(mode, "other-endpoint")) {
+    history_v2_replace(request, "endpoint_id", "ep-other-lab");
+    expected = 19;
+  } else if (!strcmp(mode, "corrupt") || !strcmp(mode, "clear")) {
+    expected = 6;
+  } else if (!strcmp(mode, "unavailable")) {
+    expected = 8;
+  } else assert(export_page);
   history_v2_configure(&cfg);
-  if (!encrypted) assert(!test_env("EDR_EVIDENCE_FIELD_ENCRYPT", "0"));
+  if (!strcmp(mode, "clear")) assert(!test_env("EDR_EVIDENCE_FIELD_ENCRYPT", "0"));
   assert(!edr_local_evidence_cache_open(path, 16, 24));
   EVP_PKEY *key = test_signer();
   EdrCommandStateRecord *record = calloc(1, sizeof(*record));
   assert(key && record);
   start_replay_executor();
-  cJSON *receipt = history_v2_run(key, request, issued, encrypted ? 0 : 6, encrypted, NULL, record);
-  if (encrypted) {
-    assert(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(receipt, "rows")) == 3 &&
+  cJSON *receipt = history_v2_run(key, request, issued, expected, export_page, NULL, record);
+  if (!expected) {
+    const cJSON *rows = cJSON_GetObjectItemCaseSensitive(receipt, "rows");
+    assert(cJSON_IsArray(rows) && cJSON_GetArraySize(rows) == (export_page ? 3 : 0) &&
            cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(receipt, "output_truncated")) &&
            cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(receipt, "integrity_errors")) == 0);
   }
@@ -716,6 +732,100 @@ static void history_native_script(int encrypted) {
   EVP_PKEY_free(key);
   free(record);
 }
+
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+static int history_trial_tail(sqlite3 *db) {
+  sqlite3_stmt *st = NULL;
+  assert(sqlite3_prepare_v2(db, "SELECT tail FROM history_segment_state", -1, &st, NULL) == SQLITE_OK);
+  assert(sqlite3_step(st) == SQLITE_ROW);
+  int tail = sqlite3_column_int(st, 0);
+  assert(tail > 32 && !sqlite3_finalize(st));
+  return tail;
+}
+
+/* A later page is inside the original authorization and must be checked
+ * even when the byte budget prevents its inclusion in the first receipt. */
+static void history_segment_pages(void) {
+  EdrConfig cfg = {0};
+  strcpy(cfg.agent.tenant_id, "t");
+  strcpy(cfg.agent.endpoint_id, "ep");
+  history_v2_configure(&cfg);
+  assert(!test_env("EDR_TEST_HISTORY_SEGMENTS", "1"));
+  const char *path = "segment-page.db";
+  int64_t t = history_pilot_now_ms() * INT64_C(1000000);
+  EdrBehaviorRecord *r = calloc(1, sizeof(*r));
+  EdrCommandStateRecord *record = calloc(1, sizeof(*record));
+  assert(r && record && !edr_local_evidence_cache_open(path, 16, 24));
+  for (unsigned i = 0; i < 5; ++i) {
+    history_actor(r, t - 4 + i, i);
+    if (!i) ++r->process_creation_filetime_100ns;
+    r->type = EDR_EVENT_SCRIPT_POWERSHELL;
+    r->net_dport = 0;
+    r->net_dst[0] = 0;
+    memset(r->script_snippet, 'A' + i, 2048);
+    r->script_snippet[2048] = 0;
+    edr_local_evidence_cache_record_behavior(r);
+    if (i == 1) {
+      sqlite3 *db = edr_local_evidence_cache_test_ordinary_connection();
+      int before = history_trial_tail(db);
+      assert(!sqlite3_exec(db, "CREATE TEMP TRIGGER reject_row BEFORE INSERT ON ordinary_events "
+                               "BEGIN SELECT RAISE(ABORT,'test rollback'); END", NULL, NULL, NULL));
+      strcpy(r->event_id, "insert-rejected");
+      edr_local_evidence_cache_record_behavior(r);
+      assert(history_trial_tail(db) == before);
+      assert(!sqlite3_exec(db, "DROP TRIGGER reject_row", NULL, NULL, NULL));
+      edr_local_evidence_cache_close();
+      assert(!edr_local_evidence_cache_open(path, 16, 24));
+    }
+  }
+  int tail = history_trial_tail(edr_local_evidence_cache_test_ordinary_connection());
+  edr_local_evidence_cache_close();
+  assert(!edr_local_evidence_cache_open(path, 16, 24));
+  history_v2_status(0, 1);
+  EVP_PKEY *key = test_signer();
+  start_replay_executor();
+  int64_t issued = history_pilot_now_ms();
+  cJSON *request = history_v2_request(t, issued);
+  history_v2_replace(request, "source_event_id", r->event_id);
+  int seen = 0;
+  for (int page = 0; page < 2; ++page) {
+    cJSON *receipt = history_v2_run(key, request, page ? history_pilot_now_ms() : issued, 0, 0, NULL, record);
+    const cJSON *rows = cJSON_GetObjectItemCaseSensitive(receipt, "rows"), *row;
+    cJSON_ArrayForEach(row, rows) {
+      ++seen;
+      char id[32];
+      snprintf(id, sizeof(id), "history-%03d", seen);
+      assert(!strcmp(fixture_string(row, "source_event_id"), id));
+      const char *preview = fixture_string(row, "cmdline");
+      assert(strlen(preview) == 2048);
+      for (size_t i = 0; i < 2048; ++i) assert(preview[i] == 'A' + seen);
+    }
+    if (!page) {
+      assert(seen > 0 && seen < 4);
+      history_v2_next(request, receipt, record);
+      edr_local_evidence_cache_close();
+      assert(!edr_local_evidence_cache_open(path, 16, 24));
+    } else assert(seen == 4 && cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(receipt, "output_truncated")));
+    cJSON_Delete(receipt);
+  }
+  cJSON_Delete(request);
+  FILE *f = fopen("segment-page.db.ordinary-history.trial.segments", "r+b");
+  assert(f && !fseek(f, tail-1, SEEK_SET));
+  int byte = fgetc(f);
+  assert(byte != EOF && !fseek(f, tail-1, SEEK_SET) && fputc(byte ^ 1, f) != EOF && !fclose(f));
+  issued = history_pilot_now_ms();
+  request = history_v2_request(t, issued);
+  history_v2_replace(request, "source_event_id", r->event_id);
+  cJSON_Delete(history_v2_run(key, request, issued, 6, 0, NULL, record));
+  cJSON_Delete(request);
+  assert(edr_command_executor_shutdown_timeout(1000));
+  edr_local_evidence_cache_close();
+  edr_command_bind_config(NULL);
+  EVP_PKEY_free(key);
+  free(record);
+  free(r);
+}
+#endif
 
 static void test_ordinary_v2(const char *base, int export_pages) {
   EdrConfig cfg = {0};
