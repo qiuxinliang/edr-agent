@@ -1,5 +1,9 @@
 #include "ps4104_reassembler.h"
 #include <assert.h>
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 static int part(EdrPs4104Reassembler *r, const char *channel, uint32_t pid,
                 const char *id, unsigned number, unsigned total, const char *text,
@@ -143,7 +147,56 @@ static void test_prefix(size_t bytes, int utf8) {
   free(text);
 }
 
-int main(void) {
+/* Opt-in lab probe. The PowerShell driver selects only its own marker and
+ * sends length-prefixed UTF-8 EventLog XML. Never print the script or XML. */
+static int native_xml(int argc, char **argv) {
+  if (argc != 6) return 2;
+  unsigned pid = (unsigned)strtoul(argv[2], NULL, 10);
+  unsigned count = (unsigned)strtoul(argv[3], NULL, 10);
+  unsigned bytes = (unsigned)strtoul(argv[4], NULL, 10);
+  if (!pid || !count || count > EDR_PS4104_MAX_FRAGS_PER_SLOT ||
+      !bytes || strlen(argv[5]) != 64u) return 2;
+#if defined(_WIN32)
+  if (_setmode(_fileno(stdin), _O_BINARY) < 0) return 2;
+#endif
+  EdrPs4104Reassembler r;
+  EdrEventSlot slot;
+  edr_ps4104_reassembler_init(&r);
+  int result = 3;
+  for (unsigned i = 0; i < count; i++) {
+    uint32_t size;
+    if (fread(&size, sizeof(size), 1, stdin) != 1 || !size || size > 524288u) goto done;
+    char *xml = malloc(size + 1u);
+    if (!xml) goto done;
+    size_t got = fread(xml, 1u, size, stdin);
+    xml[got] = 0;
+    int rc = got == size && strlen(xml) == size
+                 ? edr_ps4104_process_xml(&r, xml, 0, i + 1u, &slot) : -1;
+    free(xml);
+    if (rc != (i + 1u == count)) goto done;
+  }
+  {
+    char expected[96];
+    const char *data = (const char *)slot.data;
+    snprintf(expected, sizeof(expected), "\npid=%u\n", pid);
+    if (!strstr(data, expected)) { result = 4; goto done; }
+    snprintf(expected, sizeof(expected), "\noriginal_length=%u\n", bytes);
+    if (!strstr(data, expected)) { result = 5; goto done; }
+    snprintf(expected, sizeof(expected), "\nscript_hash=%s\n", argv[5]);
+    if (!strstr(data, expected)) { result = 6; goto done; }
+    const char *scope = count > 1 && bytes > EDR_PS4104_MAX_BYTES ? "retained" : "full";
+    snprintf(expected, sizeof(expected), "\nscript_hash_scope=%s\n", scope);
+    if (!strstr(data, expected)) { result = 7; goto done; }
+    printf("native_4104 parts=%u bytes=%u scope=%s pid_and_hash=ok\n", count, bytes, scope);
+    result = 0;
+  }
+done:
+  edr_ps4104_reassembler_shutdown(&r);
+  return result;
+}
+
+int main(int argc, char **argv) {
+  if (argc > 1) return !strcmp(argv[1], "--native-xml") ? native_xml(argc, argv) : 2;
   test_sources();
   test_generations_and_conflicts();
   test_limits();
