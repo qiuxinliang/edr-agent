@@ -1,0 +1,308 @@
+/* Test process only. One controlled 4104 observation per private case directory.
+ * There is no shell, script execution, Windows process lookup or live transport. */
+#include "edr/egress_request_policy.h"
+#include <errno.h>
+
+static const char *script_text(const cJSON *object, const char *field) {
+  cJSON *v = cJSON_GetObjectItemCaseSensitive(object, field);
+  assert(cJSON_IsString(v));
+  return v->valuestring;
+}
+
+static uint64_t script_decimal(const cJSON *object, const char *field) {
+  const char *v = script_text(object, field);
+  assert(*v && strspn(v, "0123456789") == strlen(v));
+  errno = 0;
+  uint64_t n = strtoull(v, NULL, 10);
+  assert(!errno);
+  return n;
+}
+
+static uint32_t script_number(const cJSON *object, const char *field) {
+  cJSON *v = cJSON_GetObjectItemCaseSensitive(object, field);
+  assert(cJSON_IsNumber(v) && v->valuedouble >= 0 && v->valuedouble <= UINT32_MAX &&
+         v->valuedouble == (uint32_t)v->valuedouble);
+  return (uint32_t)v->valuedouble;
+}
+
+static void script_record(EdrBehaviorRecord *r, const cJSON *obj) {
+  edr_behavior_record_init(r);
+  strcpy(r->tenant_id, "tenant-command-fact");
+  strcpy(r->endpoint_id, "ep-command-fact");
+  r->type = EDR_EVENT_SCRIPT_POWERSHELL;
+  r->pid = script_number(obj, "pid");
+  r->ppid = script_number(obj, "ppid");
+  uint32_t priority = script_number(obj, "priority");
+  assert(r->pid && priority <= UINT8_MAX);
+  r->priority = (uint8_t)priority;
+  uint64_t t = script_decimal(obj, "event_time_ns");
+  assert(t && t <= INT64_MAX);
+  r->event_time_ns = (int64_t)t;
+  r->process_start_key = script_decimal(obj, "process_start_key");
+  r->process_creation_filetime_100ns = script_decimal(obj, "process_creation_filetime_100ns");
+#define SCRIPT_TEXT(field) do { const char *s = script_text(obj, #field); \
+  assert(strlen(s) < sizeof(r->field)); strcpy(r->field, s); } while (0)
+  SCRIPT_TEXT(event_id);
+  SCRIPT_TEXT(process_generation_source);
+  SCRIPT_TEXT(process_name);
+  SCRIPT_TEXT(script_snippet);
+  SCRIPT_TEXT(source_completeness);
+  SCRIPT_TEXT(source_truncated_fields);
+#undef SCRIPT_TEXT
+  assert(r->event_id[0] && r->script_snippet[0]);
+  assert((!strcmp(r->process_generation_source, "ps4104_unverified") &&
+          !r->process_start_key && !r->process_creation_filetime_100ns) ||
+         (!strcmp(r->process_generation_source, "process_tree_cache_verified") &&
+          r->process_start_key && r->process_creation_filetime_100ns));
+}
+
+static void script_test_env(const char *k, const char *value) {
+#ifdef _WIN32
+  assert(!_putenv_s(k, value));
+#else
+  assert(!setenv(k, value, 1));
+#endif
+}
+
+/* Same isolated parser contract as test_p0_rule_ir_exclusions. Never write to
+ * the provided production bundle or register the lab rule outside this run. */
+static void script_lab_rule(void) {
+  const char *path = "ps4104-lab.json";
+  FILE *f = fopen(path, "wbx");
+  assert(f);
+  int n = fprintf(f,
+    "{\"kind\":\"" EDR_P0_RULE_IR_BUNDLE_KIND "\",\"ir_schema_version\":%u,"
+    "\"rules_bundle_version\":\"synthetic-4104\",\"rule_count\":1,"
+    "\"sensor_interest_manifest_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+    "\"sensor_interest_manifest_hash_mode\":\"raw-json-v1-p0-artifact-sha256-zeroed\","
+    "\"rules\":[{\"effect\":\"security_alert\",\"id\":\"R-LAB-4104\","
+    "\"event_type\":\"script_powershell\","
+    "\"condition\":{\"command_regex_any\":[\"EDR4104[0-9a-fA-F]{32}\"]}}]}",
+    EDR_P0_RULE_IR_SCHEMA_VERSION);
+  assert(n > 0 && !fclose(f));
+  script_test_env("EDR_P0_IR_PATH", path);
+  assert(edr_p0_rule_ir_validate_candidate_path(path));
+}
+
+static void script_history(const EdrBehaviorRecord *r, int64_t start, cJSON *report, int reopen) {
+  char body[16384];
+  cJSON *ids = cJSON_AddArrayToObject(report, reopen ? "reopened_history_ids" : "history_ids");
+  cJSON *hashes = cJSON_AddArrayToObject(report, reopen ? "reopened_history_sha256" : "history_sha256");
+  cJSON *sizes = cJSON_AddArrayToObject(report, reopen ? "reopened_history_bytes" : "history_bytes");
+  int rc = edr_local_evidence_cache_query_ordinary_history_json(
+      r->tenant_id, r->endpoint_id, r->process_start_key ? r->pid : 0, r->process_start_key,
+      r->process_creation_filetime_100ns, start, r->event_time_ns, 3, body, sizeof(body));
+  cJSON_AddNumberToObject(report, reopen ? "reopened_rc" : "ordinary_rc", rc);
+  cJSON *response = rc ? NULL : cJSON_Parse(body);
+  cJSON *rows = cJSON_GetObjectItemCaseSensitive(response, "rows");
+  assert(rc || cJSON_IsArray(rows));
+  cJSON *row;
+  const char *text = NULL;
+  cJSON_ArrayForEach(row, rows) {
+    const char *id = script_text(row, "source_event_id");
+    const char *command = script_text(row, "cmdline");
+    size_t bytes = strlen(command);
+    char hash[65];
+    assert(!edr_sha256_hex((const uint8_t *)command, bytes, hash));
+    assert(cJSON_AddItemToArray(ids, cJSON_CreateString(id)));
+    assert(cJSON_AddItemToArray(hashes, cJSON_CreateString(hash)));
+    assert(cJSON_AddItemToArray(sizes, cJSON_CreateNumber((double)bytes)));
+    if (!strcmp(id, r->event_id)) {
+      assert(!text);
+      text = command;
+    }
+  }
+  if (!reopen) {
+    cJSON_AddNumberToObject(report, "ordinary", text != NULL);
+    cJSON_AddNumberToObject(report, "ordinary_exact", text && !strcmp(text, r->script_snippet));
+    cJSON_AddNumberToObject(report, "ordinary_bytes", text ? strlen(text) : 0);
+    cJSON_AddNumberToObject(report, "ordinary_prefix_exact", text && *text &&
+                            !strncmp(text, r->script_snippet, strlen(text)));
+  }
+  cJSON_Delete(response);
+}
+
+/* The window projection has no script kind. Exercise an exact source lookup
+ * using the existing network reader; an empty network list is not script data. */
+static void script_window(const EdrBehaviorRecord *r, const char *outer_id, cJSON *report) {
+  EdrAlertWindowQuery q = {0};
+  q.tenant_id = r->tenant_id;
+  q.endpoint_id = r->endpoint_id;
+  q.alert_id = outer_id;
+  q.source_event_id = r->event_id;
+  q.pid = r->pid;
+  q.process_start_key = r->process_start_key;
+  q.process_creation_filetime_100ns = r->process_creation_filetime_100ns;
+  q.kind = "network";
+  q.source_time_ns = q.from_ns = q.until_ns = r->event_time_ns;
+  q.expires_unix_ms = r->event_time_ns / 1000000 + 60000;
+  q.limit = 1;
+  q.max_bytes = 8192;
+  char body[8193];
+  int rc = edr_local_evidence_cache_query_alert_window_json(&q, body, sizeof(body));
+  cJSON_AddNumberToObject(report, "network_case_rc", rc);
+  if (!rc) {
+    cJSON *answer = cJSON_Parse(body);
+    cJSON_AddStringToObject(report, "network_case_coverage", script_text(answer, "coverage"));
+    cJSON_AddNumberToObject(report, "network_case_rows",
+                            cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(answer, "rows")));
+    cJSON_Delete(answer);
+  }
+}
+
+static int script_detail_has(const char *detail, const char *token, size_t length) {
+  char bounded[40];
+  if (!token || strlen(token) < length || length >= sizeof(bounded)) return 0;
+  memcpy(bounded, token, length);
+  bounded[length] = '\0';
+  return strstr(detail, bounded) != NULL;
+}
+
+static void script_deliver(const char *path, const EdrBehaviorRecord *r, cJSON *report) {
+  sqlite3 *db = read_queue(path);
+  sqlite3_stmt *st = NULL;
+  assert(sqlite3_prepare_v2(db, "SELECT payload FROM event_queue WHERE status='pending'",
+                            -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW);
+  expected_size = (size_t)sqlite3_column_bytes(st, 0);
+  assert(expected_size > 16);
+  expected_wire = malloc(expected_size);
+  assert(expected_wire);
+  memcpy(expected_wire, sqlite3_column_blob(st, 0), expected_size);
+  assert(sqlite3_step(st) == SQLITE_DONE);
+  sqlite3_finalize(st);
+  sqlite3_close(db);
+  char reason[160];
+  assert(edr_egress_batch_validate(expected_wire, 12u, expected_wire + 12u, expected_size - 12u,
+                                   reason, sizeof(reason)));
+  edr_v1_BehaviorEvent *ev = calloc(1, sizeof(*ev));
+  pb_istream_t stream = pb_istream_from_buffer(expected_wire + 16, expected_size - 16);
+  assert(ev && pb_decode(&stream, edr_v1_BehaviorEvent_fields, ev) && ev->has_behavior_alert);
+  const edr_v1_BehaviorAlert *a = &ev->behavior_alert;
+  cJSON *subject = cJSON_Parse(a->user_subject_json);
+  assert(subject && a->pid == r->pid && a->timestamp_ns == r->event_time_ns);
+  assert(!strcmp(ev->event_id, r->event_id) && ev->event_time_ns == r->event_time_ns);
+  assert(!strcmp(ev->tenant_id, r->tenant_id) && !strcmp(ev->endpoint_id, r->endpoint_id));
+  assert(ev->type == (int)r->type && ev->pid == r->pid && ev->process_start_key == r->process_start_key &&
+         ev->process_creation_filetime_100ns == r->process_creation_filetime_100ns &&
+         !strcmp(ev->process_generation_source, r->process_generation_source));
+  const char *rule = script_text(subject, "rule_id");
+  assert(!strcmp(rule, script_text(report, "rule_id")));
+  const char *detail = ev->which_detail == edr_v1_BehaviorEvent_script_tag ?
+      ev->detail.script.snippet : "";
+  const char *marker = strstr(r->script_snippet, "EDR4104");
+  const char *block = strstr(r->script_snippet, "scriptblock_id=");
+  if (block) block += strlen("scriptblock_id=");
+  cJSON *context = cJSON_GetObjectItemCaseSensitive(subject, "context");
+  const char *id = script_text(context, "source_event_id");
+  assert(!strcmp(id, r->event_id));
+  char ns[32];
+  snprintf(ns, sizeof(ns), "%lld", (long long)a->timestamp_ns);
+  cJSON_AddStringToObject(report, "wire_event_id", id);
+  cJSON_AddStringToObject(report, "wire_outer_event_id", ev->event_id);
+  cJSON_AddStringToObject(report, "wire_event_time_ns", ns);
+  cJSON_AddNumberToObject(report, "wire_pid", a->pid);
+  snprintf(ns, sizeof(ns), "%lld", (long long)ev->event_time_ns);
+  cJSON_AddStringToObject(report, "wire_outer_event_time_ns", ns);
+  cJSON_AddNumberToObject(report, "wire_outer_pid", ev->pid);
+  cJSON_AddStringToObject(report, "wire_rule_id", rule);
+  cJSON_AddNumberToObject(report, "wire_script_exact", !strcmp(detail, r->script_snippet));
+  cJSON_AddNumberToObject(report, "wire_script_bytes", strlen(detail));
+  cJSON_AddNumberToObject(report, "wire_source", !strcmp(id, r->event_id));
+  cJSON_AddNumberToObject(report, "wire_time", a->timestamp_ns == r->event_time_ns);
+  cJSON_AddNumberToObject(report, "wire_marker", script_detail_has(detail, marker, 39));
+  cJSON_AddNumberToObject(report, "wire_block", script_detail_has(detail, block, 36));
+  script_window(r, ev->event_id, report);
+  cJSON_Delete(subject);
+  free(ev);
+  edr_storage_queue_poll_drain();
+  free(expected_wire);
+  expected_wire = NULL;
+}
+
+static const char *script_cache = "ps4104-cache.db", *script_queue = "ps4104-queue.db";
+
+static cJSON *script_step(const char *mode, const EdrBehaviorRecord *r, int64_t start) {
+  edr_local_evidence_cache_test_set_now_unix_ns(r->event_time_ns);
+  EdrP0RuleIrEvaluation eval;
+  assert(edr_p0_rule_ir_evaluate_record(r, NULL, &eval));
+  EdrP0RuleIrMatch first = {0};
+  unsigned matched = eval.match_count;
+  if (matched) assert(edr_p0_rule_ir_evaluation_get_match(&eval, 0, &first));
+  edr_p0_rule_ir_evaluation_free(&eval);
+  unsigned previous = delivered;
+  int emitted = edr_p0_rule_try_emit(r);
+  edr_local_evidence_cache_record_behavior(r);
+  int pending = sql_number(script_queue, "SELECT count(*) FROM event_queue WHERE status='pending'");
+  char hash[65];
+  assert(!edr_sha256_hex((const uint8_t *)r->script_snippet, strlen(r->script_snippet), hash));
+  cJSON *report = cJSON_CreateObject();
+  cJSON_AddStringToObject(report, "mode", mode);
+  cJSON_AddStringToObject(report, "event_id", r->event_id);
+  cJSON_AddStringToObject(report, "snippet_sha256", hash);
+  cJSON_AddStringToObject(report, "rule_id", first.rule_id);
+  cJSON_AddNumberToObject(report, "matched", matched);
+  cJSON_AddNumberToObject(report, "emitted", emitted);
+  cJSON_AddNumberToObject(report, "candidates", sql_number(script_cache, "SELECT count(*) FROM p0_candidates"));
+  script_history(r, start, report, 0);
+  cJSON_AddNumberToObject(report, "queued", pending);
+  if (pending) script_deliver(script_queue, r, report);
+  int after = sql_number(script_queue, "SELECT count(*) FROM event_queue");
+  assert(!after && delivered - previous == (unsigned)pending);
+  cJSON_AddNumberToObject(report, "pending_after", after);
+  cJSON_AddNumberToObject(report, "delivered", delivered - previous);
+  assert(!sql_number(script_queue, "SELECT count(*) FROM enforcement_terminal_journal"));
+  return report;
+}
+
+static int test_p0_script_flow(const char *mode, int sequence) {
+  int lab = !strcmp(mode, "lab");
+  assert(lab || (!sequence && !strcmp(mode, "production")));
+  assert(getenv("EDR_P0_PURPOSE_ARCHIVE_BASE") && *getenv("EDR_P0_PURPOSE_ARCHIVE_BASE"));
+  char input[32768] = "{\"data\":";
+  size_t n = strlen(input);
+  n += fread(input + n, 1, sizeof(input) - n, stdin);
+  assert(n < sizeof(input) && !ferror(stdin));
+  input[n++] = '}';
+  cJSON *obj = edr_egress_parse_purpose_object(input, n);
+  cJSON *data = cJSON_GetObjectItemCaseSensitive(obj, "data");
+  int count = sequence ? 3 : 1;
+  assert(sequence ? cJSON_IsArray(data) && cJSON_GetArraySize(data) == count : cJSON_IsObject(data));
+  EdrBehaviorRecord *r = calloc(count, sizeof(*r));
+  assert(r);
+  for (int i = 0; i < count; ++i) {
+    script_record(&r[i], sequence ? cJSON_GetArrayItem(data, i) : data);
+    if (sequence) {
+      assert(r[i].pid == r->pid && r[i].process_start_key && r[i].process_start_key == r->process_start_key &&
+             r[i].process_creation_filetime_100ns == r->process_creation_filetime_100ns &&
+             (!i || r[i-1].event_time_ns < r[i].event_time_ns));
+    }
+  }
+  cJSON_Delete(obj);
+  script_test_env("EDR_ORDINARY_HISTORY", "1");
+  if (lab) script_lab_rule();
+  else assert(getenv("EDR_P0_IR_PATH") && *getenv("EDR_P0_IR_PATH"));
+  edr_p0_rule_ir_reload();
+  assert(edr_p0_rule_ir_is_ready() && (!lab || edr_p0_rule_ir_rule_count() == 1));
+  edr_local_evidence_cache_test_set_now_unix_ns(r->event_time_ns);
+  assert(!edr_local_evidence_cache_open(script_cache, 16, 24));
+  assert(edr_storage_queue_open(script_queue) == EDR_OK);
+  edr_p0_rule_source_only_set_runtime_identity(r->tenant_id, r->endpoint_id);
+  edr_p0_rule_register_projection_authority();
+  assert(edr_p0_rule_source_only_recover_after_queue_open() == 1);
+  cJSON *report = cJSON_CreateArray();
+  for (int i = 0; i < count; ++i)
+    assert(cJSON_AddItemToArray(report, script_step(mode, &r[i], r->event_time_ns)));
+  edr_storage_queue_close();
+  edr_local_evidence_cache_close();
+  assert(!edr_local_evidence_cache_open(script_cache, 16, 24));
+  for (int i = 0; i < count; ++i)
+    script_history(&r[i], r->event_time_ns, cJSON_GetArrayItem(report, i), 1);
+  edr_local_evidence_cache_close();
+  char *out = cJSON_PrintUnformatted(sequence ? report : cJSON_GetArrayItem(report, 0));
+  assert(out);
+  puts(out);
+  cJSON_free(out);
+  cJSON_Delete(report);
+  free(r);
+  return 0;
+}

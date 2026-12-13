@@ -1,6 +1,7 @@
 # Windows PowerShell lab only. Uses the existing event channels. Log no event bodies.
-param([Parameter(Mandatory=$true)][string] $Executable, [switch] $Shadow)
+param([Parameter(Mandatory=$true)][string] $Executable, [switch] $Shadow, [switch] $NativeFlow)
 $ErrorActionPreference = "Stop"
+if ($NativeFlow) { $Shadow = $true }
 $exe = (Get-Item -LiteralPath $Executable).FullName
 function ConvertTo-UnixNs([DateTime] $time) {
     return ($time.ToUniversalTime().Ticks - 621355968000000000L) * 100L
@@ -48,7 +49,8 @@ function Test-EventLogCapture([int] $size, [string] $mode) {
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = $exe
     $start.Arguments = "$PID $size $hash $mode"
-    if ($Shadow) { $start.Arguments += " --shadow" }
+    if ($NativeFlow) { $start.Arguments += " --native-flow" }
+    elseif ($Shadow) { $start.Arguments += " --shadow" }
     $start.UseShellExecute = $false
     $start.RedirectStandardOutput = $true
     $receiver = [Diagnostics.Process]::Start($start)
@@ -107,17 +109,30 @@ function Test-EventLogCapture([int] $size, [string] $mode) {
         $scriptTime = @($out -match '^script=')
         if ($scriptTime.Count -ne 1 -or $scriptTime[0] -notmatch "^script=$size time=(\d+)$") { throw "Script missing" }
         $scriptNs = [long]$Matches[1]
-        [ordered]@{
+        $report = [ordered]@{
             mode=$mode; bytes=$size; digest=$hash; marker=$marker; block=$block
             actor=@($PID,$key,$birth); observed=$observed; before=$before; t=$scriptNs
             records=@($parts | ForEach-Object { ,@($_.RecordId, (ConvertTo-UnixNs $_.TimeCreated)) })
             children=@($sibling,$action)
-        } | ConvertTo-Json -Depth 6 -Compress
+        }
+        if ($NativeFlow) {
+            $behavior = @($out -match '^behavior=')
+            $pattern = '^behavior=(e-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+) bytes=(\d+) sha=([0-9a-f]{64}) priority=(\d+) generation_source=([a-z0-9_]+) completeness=([A-Z_]*) omissions=([a-z_.,]*)$'
+            if ($behavior.Count -ne 1 -or $behavior[0] -cnotmatch $pattern) { throw "4104 behavior receipt missing" }
+            $report.behavior = [ordered]@{
+                event_id=$Matches[1]; snippet_bytes=[int]$Matches[2]; snippet_sha256=$Matches[3]
+                priority=[int]$Matches[4]; process_generation_source=$Matches[5]
+                source_completeness=$Matches[6]; source_truncated_fields=$Matches[7]
+            }
+        }
+        $report | ConvertTo-Json -Depth 6 -Compress
         return
     }
     Write-Output "verified callbacks $($out[0]) 4688=1 4104=1 parts=$($parts.Count) bytes=$size source_time=exact tree=$mode"
 }
 foreach ($mode in @("stale","fresh")) {
     Test-EventLogCapture 6144 $mode
+    # Keep one observed event on either side of the complete lab-rule input.
+    if ($NativeFlow) { Test-EventLogCapture 512 $mode }
     Test-EventLogCapture 73728 $mode
 }

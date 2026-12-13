@@ -49,7 +49,25 @@ static int verify_parent(unsigned pid, LabSource *s) {
          !edr_pt_cache_mark_alive_generation(owner, s->actor.process_start_key, s->actor.creation_filetime_100ns, at);
 }
 
-static int observe(unsigned parent, unsigned bytes, const char *digest, int refresh, int shadow) {
+/* Export the original identity and a commitment to the normalized bytes.
+ * The host can reconstruct only this test's fixed ASCII template. Never
+ * copy a script body, command line, or unrelated event to the report. */
+static int report_behavior(const EdrBehaviorRecord *r) {
+  char sha[65];
+  size_t n = strlen(r->script_snippet);
+  if (!n || !r->event_id[0] || r->ppid || r->process_name[0] ||
+      r->cmdline[0] || r->powershell_script_block[0] || r->file_path[0] || r->exe_path[0] ||
+      strspn(r->event_id, "0123456789abcdef-") != strlen(r->event_id) ||
+      strspn(r->source_completeness, "ABCDEFGHIJKLMNOPQRSTUVWXYZ_") != strlen(r->source_completeness) ||
+      strspn(r->source_truncated_fields, "abcdefghijklmnopqrstuvwxyz_.,") != strlen(r->source_truncated_fields) ||
+      edr_sha256_hex((const uint8_t *)r->script_snippet, n, sha) != 0) return 0;
+  printf("behavior=%s bytes=%zu sha=%s priority=%u generation_source=%s completeness=%s omissions=%s\n",
+         r->event_id, n, sha, (unsigned)r->priority, r->process_generation_source,
+         r->source_completeness, r->source_truncated_fields);
+  return 1;
+}
+
+static int observe(unsigned parent, unsigned bytes, const char *digest, int refresh, int shadow, int flow) {
   LabSource source = {0};
   source.refresh = refresh;
   wchar_t query[256];
@@ -101,7 +119,14 @@ static int observe(unsigned parent, unsigned bytes, const char *digest, int refr
       putchar('\n');
       children++;
     }
-    if (r->type == EDR_EVENT_SCRIPT_POWERSHELL && strstr((char *)slot.data, hash)) {
+    if (r->type == EDR_EVENT_SCRIPT_POWERSHELL) {
+      if (bytes == 512u) {
+        /* Complete single-part records have no collector-added script_hash. */
+        char actual[65];
+        if (strlen(r->script_snippet) <= bytes || r->script_snippet[bytes] != ' ' ||
+            edr_sha256_hex((const uint8_t *)r->script_snippet, bytes, actual) != 0 ||
+            strcmp(actual, digest)) continue;
+      } else if (!strstr((char *)slot.data, hash)) continue;
       const char *scope = bytes > 65536u ? "script_hash_scope=retained" : "script_hash_scope=full";
       if (r->pid != parent || r->event_time_ns <= 0 ||
           r->process_start_key != (refresh ? source.actor.process_start_key : 0u) ||
@@ -109,8 +134,10 @@ static int observe(unsigned parent, unsigned bytes, const char *digest, int refr
           strcmp(r->process_generation_source, refresh ? "process_tree_cache_verified" : "ps4104_unverified")) {
         result = 5; goto done;
       }
-      if (!strstr(r->script_snippet, hash) || !strstr(r->script_snippet, length) ||
-          !strstr(r->script_snippet, scope) || !strstr(r->source_truncated_fields, "source.xml_bounded")) {
+      if (!strstr(r->script_snippet, length) ||
+          (bytes == 512u ? (strstr(r->script_snippet, "script_hash=") || r->source_truncated_fields[0]) :
+           (!strstr(r->script_snippet, hash) || !strstr(r->script_snippet, scope) ||
+            !strstr(r->source_truncated_fields, "source.xml_bounded")))) {
         result = 6;
         goto done;
       }
@@ -124,6 +151,7 @@ static int observe(unsigned parent, unsigned bytes, const char *digest, int refr
         printf("block=%.36s\n", block);
         printf("generation=%llu birth=%llu\n", (unsigned long long)r->process_start_key,
                (unsigned long long)r->process_creation_filetime_100ns);
+        if (flow && !report_behavior(r)) { result = 10; goto done; }
       }
       scripts++;
     }
@@ -145,17 +173,19 @@ int main(int argc, char **argv) {
   if (argc == 2 && !strcmp(argv[1], "--fixture-child")) return 0;
   if (argc == 3 && !strcmp(argv[1], "--fixture-child") &&
       strlen(argv[2]) == 32 && strspn(argv[2], "0123456789abcdef") == 32) return 0;
-  int shadow = argc == 6 && !strcmp(argv[5], "--shadow");
+  int flow = argc == 6 && !strcmp(argv[5], "--native-flow");
+  int shadow = flow || (argc == 6 && !strcmp(argv[5], "--shadow"));
   if ((argc != 5 && !shadow) || (strcmp(argv[4], "fresh") && strcmp(argv[4], "stale")) ||
       strlen(argv[3]) != 64u || strspn(argv[3], "0123456789abcdef") != 64u) return 2;
   unsigned parent = (unsigned)strtoul(argv[1], NULL, 10), bytes = (unsigned)strtoul(argv[2], NULL, 10);
-  if (!parent || (bytes != 6144 && bytes != 73728) || getenv("EDR_COLLECTOR_ADMIT_ALL")) return 2;
+  if (!parent || (bytes != 6144 && bytes != 73728 && !(flow && bytes == 512)) ||
+      getenv("EDR_COLLECTOR_ADMIT_ALL")) return 2;
   s_bus = edr_event_bus_create(32);
   if (!s_bus) return 2;
   edr_pt_cache_init();
   edr_ps4104_reassembler_init(&s_ps4104_reassembler);
   s_ps4104_reassembler.resolve_generation = edr_ps_4104_generation;
-  int rc = observe(parent, bytes, argv[3], !strcmp(argv[4], "fresh"), shadow);
+  int rc = observe(parent, bytes, argv[3], !strcmp(argv[4], "fresh"), shadow, flow);
   edr_ps4104_reassembler_shutdown(&s_ps4104_reassembler);
   edr_pt_cache_shutdown();
   edr_event_bus_destroy(s_bus);
