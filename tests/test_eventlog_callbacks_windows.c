@@ -49,7 +49,7 @@ static int verify_parent(unsigned pid, LabSource *s) {
          !edr_pt_cache_mark_alive_generation(owner, s->actor.process_start_key, s->actor.creation_filetime_100ns, at);
 }
 
-static int observe(unsigned parent, unsigned bytes, const char *digest, int refresh) {
+static int observe(unsigned parent, unsigned bytes, const char *digest, int refresh, int shadow) {
   LabSource source = {0};
   source.refresh = refresh;
   wchar_t query[256];
@@ -71,6 +71,9 @@ static int observe(unsigned parent, unsigned bytes, const char *digest, int refr
   GetNativeSystemInfo(&info);
   puts("ready");
   printf("arch=%u\n", (unsigned)info.wProcessorArchitecture);
+  if (shadow) printf("actor=%u key=%llu birth=%llu\n", parent,
+                     (unsigned long long)source.actor.process_start_key,
+                     (unsigned long long)source.actor.creation_filetime_100ns);
   fflush(stdout);
   DWORD started = GetTickCount();
   unsigned scripts = 0, children = 0;
@@ -84,13 +87,18 @@ static int observe(unsigned parent, unsigned bytes, const char *digest, int refr
     if (r->type == EDR_EVENT_PROCESS_CREATE && r->is_security_4688) {
       /* The receiver's own 4688 may arrive after subscription. The driver
        * compares this PID and timestamp to the actual child and audit log. */
-      if (!strstr(r->cmdline, "--fixture-child")) continue;
+      const char *arg = strstr(r->cmdline, "--fixture-child");
+      if (!arg) continue;
+      if (shadow && (strncmp(arg, "--fixture-child ", 16) ||
+                     strlen(arg + 16) != 32 || strspn(arg + 16, "0123456789abcdef") != 32)) continue;
       if (!r->pid || r->ppid != parent || r->event_time_ns <= 0 || r->process_start_key ||
           r->process_creation_filetime_100ns) {
         result = 4;
         goto done;
       }
-      printf("process=%u time=%lld\n", r->pid, (long long)r->event_time_ns);
+      printf("process=%u time=%lld", r->pid, (long long)r->event_time_ns);
+      if (shadow) printf(" tag=%s", arg + 16);
+      putchar('\n');
       children++;
     }
     if (r->type == EDR_EVENT_SCRIPT_POWERSHELL && strstr((char *)slot.data, hash)) {
@@ -107,11 +115,21 @@ static int observe(unsigned parent, unsigned bytes, const char *digest, int refr
         goto done;
       }
       printf("script=%u time=%lld\n", bytes, (long long)r->event_time_ns);
+      if (shadow) {
+        const char *block = strstr(r->script_snippet, "scriptblock_id=");
+        if (!block || (block != r->script_snippet && block[-1] != ' ')) { result = 9; goto done; }
+        block += strlen("scriptblock_id=");
+        if (strspn(block, "0123456789abcdefABCDEF-") != 36 || (block[36] && block[36] != ' ') ||
+            strstr(block, "scriptblock_id=")) { result = 9; goto done; }
+        printf("block=%.36s\n", block);
+        printf("generation=%llu birth=%llu\n", (unsigned long long)r->process_start_key,
+               (unsigned long long)r->process_creation_filetime_100ns);
+      }
       scripts++;
     }
-    if (scripts && children) break;
+    if (scripts && children >= (shadow ? 2u : 1u)) break;
   }
-  result = scripts == 1 && children == 1 ? 0 : 7;
+  result = scripts == 1 && children == (shadow ? 2u : 1u) ? 0 : 7;
 done:
   if (sec) EvtClose(sec);
   if (ps) EvtClose(ps);
@@ -125,7 +143,10 @@ done:
 
 int main(int argc, char **argv) {
   if (argc == 2 && !strcmp(argv[1], "--fixture-child")) return 0;
-  if (argc != 5 || (strcmp(argv[4], "fresh") && strcmp(argv[4], "stale")) ||
+  if (argc == 3 && !strcmp(argv[1], "--fixture-child") &&
+      strlen(argv[2]) == 32 && strspn(argv[2], "0123456789abcdef") == 32) return 0;
+  int shadow = argc == 6 && !strcmp(argv[5], "--shadow");
+  if ((argc != 5 && !shadow) || (strcmp(argv[4], "fresh") && strcmp(argv[4], "stale")) ||
       strlen(argv[3]) != 64u || strspn(argv[3], "0123456789abcdef") != 64u) return 2;
   unsigned parent = (unsigned)strtoul(argv[1], NULL, 10), bytes = (unsigned)strtoul(argv[2], NULL, 10);
   if (!parent || (bytes != 6144 && bytes != 73728) || getenv("EDR_COLLECTOR_ADMIT_ALL")) return 2;
@@ -134,7 +155,7 @@ int main(int argc, char **argv) {
   edr_pt_cache_init();
   edr_ps4104_reassembler_init(&s_ps4104_reassembler);
   s_ps4104_reassembler.resolve_generation = edr_ps_4104_generation;
-  int rc = observe(parent, bytes, argv[3], !strcmp(argv[4], "fresh"));
+  int rc = observe(parent, bytes, argv[3], !strcmp(argv[4], "fresh"), shadow);
   edr_ps4104_reassembler_shutdown(&s_ps4104_reassembler);
   edr_pt_cache_shutdown();
   edr_event_bus_destroy(s_bus);

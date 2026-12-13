@@ -1974,7 +1974,9 @@ if(SQLite3_FOUND)
       endif()
       add_test(NAME p0_retention_cutoff_counterexample COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/test_p0_retention.py $<TARGET_FILE:test_command_fact_transport>)
-      set_tests_properties(p0_retention_cutoff_counterexample PROPERTIES TIMEOUT 90
+      add_test(NAME p0_dual_flow COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/test_p0_dual_flow.py $<TARGET_FILE:test_command_fact_transport>)
+      set_tests_properties(p0_retention_cutoff_counterexample p0_dual_flow PROPERTIES TIMEOUT 90
         ENVIRONMENT "EDR_P0_IR_PATH=${EDR_P0_TEST_CONFIG_DIR}/p0_rule_bundle_ir_v1.json.enc")
     endif()
   endif()

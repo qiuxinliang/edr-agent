@@ -35,13 +35,18 @@ static void t19_verify_owner(int framed) {
 }
 #endif
 
-static void t19_net(const EdrBehaviorRecord *src, int offset, unsigned port) {
+static void t19_net_input(const EdrBehaviorRecord *src, int offset, unsigned port,
+                          int prior_generation) {
   EdrBehaviorRecord *net = calloc(1, sizeof(*net));
   assert(net);
   identity(net, src->pid);
   net->type = EDR_EVENT_NET_CONNECT;
   net->priority = 1;
   net->process_creation_filetime_100ns = src->process_creation_filetime_100ns;
+  if (prior_generation) {
+    --net->process_start_key;
+    net->process_creation_filetime_100ns -= UINT64_C(100000000);
+  }
   net->event_time_ns = src->event_time_ns + offset * T19_SEC;
   snprintf(net->event_id, sizeof(net->event_id), "t19-net-%u", port);
   strcpy(net->net_dst, "192.0.2.74");
@@ -49,6 +54,10 @@ static void t19_net(const EdrBehaviorRecord *src, int offset, unsigned port) {
   assert(!edr_local_evidence_cache_is_candidate(net));
   edr_local_evidence_cache_record_behavior(net);
   free(net);
+}
+
+static void t19_net(const EdrBehaviorRecord *src, int offset, unsigned port) {
+  t19_net_input(src, offset, port, 0);
 }
 
 static void t19_read_network(const EdrBehaviorRecord *r, const char *phase, unsigned port) {
@@ -111,6 +120,7 @@ static int test_p0_retention(const char *step, int deferred, int tight, int64_t 
   const char *queue = "t19-queue.db", *cache = "t19-cache.db";
   int start = !strcmp(step, "start"), promote = !strcmp(step, "promote");
   int page_cap = getenv("EDR_TEST_T19_PAGE_CAP") != NULL;
+  int dual_flow = getenv("EDR_TEST_T19_DUAL_FLOW") != NULL;
   int framed = getenv("EDR_TEST_T19_FRAME") != NULL;
   int full = tight && !(page_cap && framed);
   const char *burst = getenv("EDR_TEST_T19_BURST_PAGES");
@@ -212,6 +222,8 @@ static int test_p0_retention(const char *step, int deferred, int tight, int64_t 
   edr_p0_rule_register_projection_authority();
   if (!start || !deferred) assert(edr_p0_rule_source_only_recover_after_queue_open() == 1);
   if (start) {
+    /* Reuse the PID with a different identity before the current process starts at T-5. */
+    if (dual_flow) t19_net_input(r, -6, 51740, 1);
     t19_net(r, -1, port);
     /* Anchor both expected floors to the first attempt. The replay runs at
      * a deliberately different active clock value. */
@@ -236,6 +248,7 @@ static int test_p0_retention(const char *step, int deferred, int tight, int64_t 
     assert(!s.candidate_failure_reasons[EDR_EVIDENCE_FAILURE_CAPACITY] && !s.db_capacity_evicted);
     assert(!full || strstr(s.last_error, "sqlite=13"));
     assert(s.p0_candidates_written == (unsigned)!full);
+    if (dual_flow) t19_read(r, "initial");
     if (pair) {
       t19_net(other, -1, 51751);
       assert(edr_p0_rule_try_emit(other) == !deferred);
@@ -307,6 +320,7 @@ static int test_p0_retention(const char *step, int deferred, int tight, int64_t 
     assert(alert.pid == r->pid && strstr(alert.user_subject_json, "t19-trigger"));
     edr_storage_queue_poll_drain();
     assert(delivered == 1);
+    if (dual_flow) printf("T19_DELIVERED %u\n", delivered);
     free(expected_wire);
   }
   t19_read(r, step);
