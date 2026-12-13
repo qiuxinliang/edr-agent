@@ -8,6 +8,7 @@
 #include "edr/behavior_alert_emit.h"
 #include "edr/correlation_engine.h"
 #include "edr/config.h"
+#include "../config/config_atomic.h"
 #include "edr/deep_collector.h"
 #include "edr/detection_mode.h"
 #include "edr/event_bus.h"
@@ -690,20 +691,6 @@ static int edr_agent_verify_policy_response(const EdrConfig *cfg, const char *qu
   return edr_agent_verify_config_headers(cfg, queue_db_path, tmp, headers, reason, reason_cap);
 }
 
-static int edr_agent_replace_file(const char *src, const char *dst) {
-  if (!src || !src[0] || !dst || !dst[0]) {
-    return -1;
-  }
-#ifdef _WIN32
-  if (MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-    return 0;
-  }
-  return -1;
-#else
-  return rename(src, dst);
-#endif
-}
-
 struct EdrAgent {
   EdrEventBus *event_bus;
   EdrEtwLossCursor etw_loss;
@@ -917,15 +904,14 @@ static void edr_agent_write_toml_string(FILE *fp, const char *key, const char *v
 }
 
 static int edr_agent_write_config_snapshot(const char *path, const EdrConfig *cfg) {
-  char tmp_path[1100];
+  char tmp_path[2304];
   FILE *fp;
   EdrConfig check;
   EdrError ce;
   if (!path || !path[0] || !cfg) {
     return -1;
   }
-  snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
-  fp = fopen(tmp_path, "wb");
+  fp = edr_config_atomic_open(path, tmp_path, sizeof(tmp_path));
   if (!fp) {
     return -1;
   }
@@ -1064,16 +1050,12 @@ static int edr_agent_write_config_snapshot(const char *path, const EdrConfig *cf
   fprintf(fp, "\n[webshell_detector]\n");
   fprintf(fp, "enabled = %s\n", cfg->webshell_detector.enabled ? "true" : "false");
   edr_agent_write_toml_string(fp, "roots", cfg->webshell_detector.roots);
-  fclose(fp);
+  if (ferror(fp) || fflush(fp)) return edr_config_atomic_finish(fp, tmp_path, path, 1);
 
   memset(&check, 0, sizeof(check));
   ce = edr_config_load(tmp_path, &check);
   edr_config_free_heap(&check);
-  if (ce != EDR_OK) {
-    (void)remove(tmp_path);
-    return -1;
-  }
-  return edr_agent_replace_file(tmp_path, path);
+  return edr_config_atomic_finish(fp, tmp_path, path, ce != EDR_OK);
 }
 
 static void edr_agent_apply_config_recovery_safe_mode(EdrConfig *cfg) {

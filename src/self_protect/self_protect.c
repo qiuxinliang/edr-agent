@@ -76,6 +76,27 @@ int edr_self_protect_debugger_attached(void) {
 #endif
 }
 
+/* Use the same per-type snapshot as health reporting. Reading three counters
+ * separately under load can produce a total inconsistent with its two parts.
+ * These are rejected enqueue attempts, not unique lost events. */
+static void format_bus_counters(char *buf, size_t cap) {
+  EdrEventBusRejections rejected;
+  uint64_t ordinary = 0, p0 = 0;
+  edr_event_bus_rejection_snapshot(s_bus, &rejected);
+  for (size_t i = 0; i < EDR_EVENT_BUS_REJECTION_TYPES; ++i) {
+    ordinary += rejected.ordinary[i];
+    p0 += rejected.p0[i];
+  }
+  int n = snprintf(buf, cap, "hw_hits=%llu dropped=%llu",
+                   (unsigned long long)(s_bus ? edr_event_bus_high_water_hits(s_bus) : 0ull),
+                   (unsigned long long)(ordinary + p0));
+  if (n < 0 || (size_t)n >= cap) return;
+  /* Older status callers may only have room for the original aggregate. */
+  int extra = snprintf(buf + n, cap - (size_t)n, " ordinary_reserve_rejected=%llu p0_reserve_rejected=%llu",
+                       (unsigned long long)ordinary, (unsigned long long)p0);
+  if (extra < 0 || (size_t)extra >= cap - (size_t)n) buf[n] = '\0';
+}
+
 static void format_status(char *buf, size_t cap, const EdrEventBusSnapshot *snapshot) {
   if (!buf || cap < 32u) {
     return;
@@ -95,11 +116,17 @@ static void format_status(char *buf, size_t cap, const EdrEventBusSnapshot *snap
 #endif
   int ac = s_active ? 1 : 0;
   int adcfg = (s_cfg && s_cfg->self_protect.anti_debug) ? 1 : 0;
-  uint64_t hits = snapshot ? snapshot->high_water_hits : edr_event_bus_high_water_hits(s_bus);
-  uint64_t drops = snapshot ? snapshot->dropped : edr_event_bus_dropped_total(s_bus);
-  snprintf(buf, cap, "active=%d debugger=%d bus_pct=%u job_win=%d anti_debug_cfg=%d hw_hits=%llu dropped=%llu",
-           ac, edr_self_protect_debugger_attached(), pct, job, adcfg,
-           (unsigned long long)hits, (unsigned long long)drops);
+  int n = snprintf(buf, cap, "active=%d debugger=%d bus_pct=%u job_win=%d anti_debug_cfg=%d ",
+                   ac, edr_self_protect_debugger_attached(), pct, job, adcfg);
+  if (n < 0 || (size_t)n >= cap) return;
+  if (snapshot) {
+    /* Windows watchdog already captured both rejection classes under one
+     * try-lock and prints them with the flow counters. Do not lock again. */
+    snprintf(buf + n, cap - (size_t)n, "hw_hits=%llu dropped=%llu",
+             (unsigned long long)snapshot->high_water_hits, (unsigned long long)snapshot->dropped);
+  } else {
+    format_bus_counters(buf + n, cap - (size_t)n);
+  }
 }
 
 void edr_self_protect_format_status(char *buf, size_t cap) {
@@ -273,10 +300,10 @@ void edr_self_protect_poll(void) {
       unsigned pct = (unsigned)(100u * used / cap);
       if (pct >= s_cfg->self_protect.event_bus_pressure_warn_pct) {
         if ((s_pressure_warn_count++ % 25u) == 0u) {
-          fprintf(stderr, "[self_protect] event bus usage %u%% (threshold %u%%) hw_hits=%llu dropped=%llu\n", pct,
-                  (unsigned)s_cfg->self_protect.event_bus_pressure_warn_pct,
-                  (unsigned long long)edr_event_bus_high_water_hits(s_bus),
-                  (unsigned long long)edr_event_bus_dropped_total(s_bus));
+          char counters[160];
+          format_bus_counters(counters, sizeof(counters));
+          fprintf(stderr, "[self_protect] event bus usage %u%% (threshold %u%%) %s\n", pct,
+                  (unsigned)s_cfg->self_protect.event_bus_pressure_warn_pct, counters);
         }
       }
     }
@@ -304,7 +331,7 @@ void edr_self_protect_poll(void) {
 #ifdef _WIN32
       log_windows_watchdog();
 #else
-      char st[160];
+      char st[256];
       edr_self_protect_format_status(st, sizeof(st));
       fprintf(stderr, "[self_protect] watchdog %s\n", st);
 #endif

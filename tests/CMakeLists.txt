@@ -2031,6 +2031,11 @@ add_executable(test_phase3_policy_contract
   ${CMAKE_SOURCE_DIR}/src/storage/local_baseline_sidecar.c
   ${CMAKE_SOURCE_DIR}/third_party/tomlc99/toml.c)
 target_include_directories(test_phase3_policy_contract PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party/tomlc99)
+if(WIN32)
+  foreach(_target IN ITEMS test_config_fp test_phase2_policy_contract test_phase3_policy_contract)
+    target_link_libraries(${_target} PRIVATE advapi32)
+  endforeach()
+endif()
 edr_apply_test_warnings(test_phase3_policy_contract)
 add_test(NAME phase3_policy_contract COMMAND test_phase3_policy_contract WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 
@@ -2229,6 +2234,8 @@ add_test(NAME net_fanout COMMAND test_net_fanout WORKING_DIRECTORY ${CMAKE_BINAR
 # §B1 子系统心跳逻辑
 add_executable(test_self_protect_heartbeat
   ${CMAKE_CURRENT_SOURCE_DIR}/test_self_protect_heartbeat.c
+  ${CMAKE_SOURCE_DIR}/src/self_protect/self_protect.c
+  ${CMAKE_SOURCE_DIR}/src/core/event_bus.c
   ${CMAKE_SOURCE_DIR}/src/self_protect/heartbeat.c
   ${CMAKE_SOURCE_DIR}/src/core/time_util.c)
 target_include_directories(test_self_protect_heartbeat PRIVATE ${CMAKE_SOURCE_DIR}/include)
