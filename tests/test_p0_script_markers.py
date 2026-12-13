@@ -145,12 +145,27 @@ def check(writer, reader, start, offset, auxiliary="", split="", shared_prefix_c
         return steps[1], last["reopened_history_sha256"][1], rows
 
 
-def check_cold_pair(writer, reader, start, snippet, baseline, mode, *, jobs=(), label_at=2048):
+def signed_page(work, tasks, number):
+    page = work / f"history-page-{number}.json"
+    envelope = json.loads(page.read_bytes())
+    page.unlink()
+    tasks.add(envelope["task_id"])
+    receipt = json.loads(envelope["detail"])
+    assert receipt["scope"] == json.loads(envelope["payload"])
+    assert len(envelope["detail"].encode()) <= receipt["scope"]["max_bytes"] == 8192
+    assert receipt["absence_is_evidence"] is False and not receipt["integrity_errors"]
+    return envelope, receipt
+
+
+def check_cold_pair(writer, reader, start, snippet, baseline, mode, *, jobs=(), label_at=2048, paged=False):
     records = [observation(start + i * 10**9, i, 64) for i in range(3)]
     records[1]["script_snippet"] = snippet
     for i, job in zip((0, 2), jobs):
         # Move the same label without changing the record or metadata length.
         text = ("# synthetic maintenance ".ljust(label_at, "x") + " job=" + job).ljust(2058, "x")
+        if paged:
+            assert text[512:1024] == "x" * 512
+            text = text[:512] + "\t" * 512 + text[1024:]
         records[i]["script_snippet"] = script_snippet(text, i + 1)
     ids = [r["event_id"] for r in records]
     env = {k: v for k, v in os.environ.items() if not k.startswith("EDR_")}
@@ -198,32 +213,45 @@ def check_cold_pair(writer, reader, start, snippet, baseline, mode, *, jobs=(), 
         expected = [dict(baseline[i], host_seq=str(row[1])) for i, row in zip(positions, stored)]
         tasks = set()
         for label in ("lab-4104-A", "lab-4104-B"):
-            run = subprocess.run([reader, "--history-v2-native-script", label], cwd=work, env=env,
+            run = subprocess.run([reader, "--history-v2-native-script", "paged-" + label if paged else label], cwd=work, env=env,
                                  timeout=25, capture_output=True)
             assert not run.returncode, f"{mode} {label} reader exit={run.returncode}"
-            page = work / "history-page-1.json"
-            envelope = json.loads(page.read_bytes())
-            page.unlink()
-            tasks.add(envelope["task_id"])
-            receipt = json.loads(envelope["detail"])
+            envelope, receipt = signed_page(work, tasks, 1)
             scope = receipt["scope"]
-            assert scope == json.loads(envelope["payload"]) and scope["alert_id"] == label
+            assert scope["alert_id"] == label
             assert scope["source_event_id"] == ids[1] and scope["source_time_ns"] == records[1]["event_time_ns"]
             for field in ("pid", "process_start_key", "process_creation_filetime_100ns"):
                 assert scope[field] == records[1][field]
-            assert not receipt["integrity_errors"] and not receipt["output_truncated"]
+            rows = receipt["rows"]
+            if paged:
+                assert receipt["output_truncated"] is True and len(rows) == 2
+                # Reconstruct the exact signed continuation from the first
+                # receipt bytes. The rest of the grant must remain unchanged.
+                cursor = dict(scope["history_page"], consumed=len(rows), after_first_ns=rows[-1]["first_ns"],
+                              after_host_seq=rows[-1]["host_seq"], snapshot_sha256=receipt["snapshot_sha256"],
+                              previous_task_id=envelope["task_id"],
+                              previous_result_sha256=hashlib.sha256(envelope["detail"].encode()).hexdigest())
+                child, receipt = signed_page(work, tasks, 2)
+                seed = b"ordinary_history_v2\0" + envelope["task_id"].encode()
+                assert child["task_id"] == "lcq-" + hashlib.sha256(seed).hexdigest()[:48]
+                assert receipt["scope"] == dict(scope, history_page=cursor)
+                assert receipt["snapshot_sha256"] == cursor["snapshot_sha256"]
+                rows = rows + receipt["rows"]
+                sizes = [len(item["detail"].encode()) for item in (envelope, child)]
+                print(f"paged={label} detail_bytes={sizes} merged={len(rows)}")
+            assert not receipt["output_truncated"]
             if jobs and label == "lab-4104-A":
                 # Accept a longer faithful preview. Both grants must return
                 # the same rows, including any newly visible suffix.
                 for i in (0, 2):
-                    length = len(receipt["rows"][i]["cmdline"].encode())
+                    length = len(rows[i]["cmdline"].encode())
                     assert length >= 2048
                     expected[i]["cmdline"] = records[i]["script_snippet"].encode()[:length].decode()
-            assert receipt["absence_is_evidence"] is False and receipt["rows"] == expected
-        assert len(tasks) == 2
-        preview = next((len(r["cmdline"].encode()) for r in receipt["rows"] if r["source_event_id"] == ids[1]), 0)
+            assert rows == expected
+        assert len(tasks) == (4 if paged else 2)
+        preview = next((len(r["cmdline"].encode()) for r in rows if r["source_event_id"] == ids[1]), 0)
         print(f"{mode} committed={positions} signed={len(tasks)} preview={preview}")
-        return batches, hashes, receipt["rows"]
+        return batches, hashes, rows
 
 
 def main(writer, reader):
@@ -281,10 +309,16 @@ def main(writer, reader):
     # Positive control. A consumer must be able to distinguish the two jobs
     # in execution order when their names are within the retained text.
     for jobs in (("alpha", "bravo"), ("bravo", "alpha")):
-        _, hashes, rows = check_cold_pair(*args, jobs=jobs, label_at=64)
+        batches, hashes, rows = check_cold_pair(*args, jobs=jobs, label_at=64)
         assert hashes[1] == first_hashes[1] and rows[1] == first_rows[1]
+        # The same number of script bytes needs two pages after JSON escaping.
+        reports, escaped, merged = check_cold_pair(*args, jobs=jobs, label_at=64, paged=True)
+        assert reports == batches and merged[1] == rows[1]
+        assert [i for i in range(3) if escaped[i] != hashes[i]] == [0, 2]
         for i, job in zip((0, 2), jobs):
-            assert rows[i]["cmdline"][64:74] == " job=" + job
+            text = rows[i]["cmdline"]
+            assert text[64:74] == " job=" + job
+            assert merged[i] == dict(rows[i], cmdline=text[:512] + "\t" * 512 + text[1024:])
 
     # Change one byte and use the same two-rule bundle for a new event.
     control, _, control_rows = check(writer, reader, start + 3, 64, shared_prefix_case="# y" + long[3:],

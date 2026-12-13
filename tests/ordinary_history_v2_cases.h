@@ -686,6 +686,8 @@ static void history_native_script(const char *mode, int64_t issued) {
   cJSON *request = history_v2_request(t, issued);
   history_v2_replace(request, "tenant_id", cfg.agent.tenant_id);
   history_v2_replace(request, "endpoint_id", cfg.agent.endpoint_id);
+  int paged = !strcmp(mode, "paged-lab-4104-A") || !strcmp(mode, "paged-lab-4104-B");
+  if (paged) mode += strlen("paged-");
   int cold = !strcmp(mode, "lab-4104-A") || !strcmp(mode, "lab-4104-B");
   history_v2_replace(request, "alert_id", cold ? mode : "lab-4104");
   history_v2_replace(request, "source_event_id", fixture_string(manifest, "source_event_id"));
@@ -721,6 +723,18 @@ static void history_native_script(const char *mode, int64_t issued) {
   assert(key && record);
   start_replay_executor();
   cJSON *receipt = history_v2_run(key, request, issued, expected, export_page, NULL, record);
+  if (paged) {
+    /* Escaped whitespace forces the post-alert observation onto a second
+     * page. Reopen the same writer's cache before signing the continuation. */
+    assert(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(receipt, "rows")) == 2 &&
+           cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(receipt, "integrity_errors")) == 0);
+    history_v2_next(request, receipt, record);
+    cJSON_Delete(receipt);
+    edr_local_evidence_cache_close();
+    assert(!edr_local_evidence_cache_open(path, 16, 24));
+    receipt = history_v2_run(key, request, history_pilot_now_ms(), 0, 2, NULL, record);
+    assert(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(receipt, "rows")) == 1);
+  }
   if (!expected) {
     const cJSON *rows = cJSON_GetObjectItemCaseSensitive(receipt, "rows");
     /* The cold test compares the exact rows with a pre-query SQLite copy. */
