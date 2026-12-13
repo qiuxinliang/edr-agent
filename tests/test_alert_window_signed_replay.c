@@ -438,7 +438,13 @@ static void signed_window_gap_detail(void) {
   edr_command_bind_config(NULL);
 }
 
+#include "ordinary_history_window_cases.h"
+
 int main(int argc, char **argv) {
+  if (argc == 2 && !strcmp(argv[1], "--history-window")) {
+    test_ordinary_history_window();
+    return 0;
+  }
   if (argc == 2 && !strcmp(argv[1], "--gap-detail")) {
     signed_window_gap_detail();
     return 0;
