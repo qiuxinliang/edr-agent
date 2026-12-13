@@ -1,0 +1,159 @@
+#include "ps4104_reassembler.h"
+#include <assert.h>
+
+static int part(EdrPs4104Reassembler *r, const char *channel, uint32_t pid,
+                const char *id, unsigned number, unsigned total, const char *text,
+                uint64_t ts, EdrEventSlot *slot) {
+  size_t cap = strlen(text) + strlen(id) + 512u;
+  char *xml = malloc(cap);
+  assert(xml);
+  int n = snprintf(xml, cap,
+      "<Event><System><Channel>%s</Channel><Execution ProcessID='%u'/></System>"
+      "<EventData><Data Name='MessageNumber'>%u</Data><Data Name='MessageTotal'>%u</Data>"
+      "<Data Name='ScriptBlockId'>%s</Data><Data Name='ScriptBlockText'>%s</Data>"
+      "</EventData></Event>", channel, pid, number, total, id, text);
+  assert(n > 0 && (size_t)n < cap);
+  int rc = edr_ps4104_process_xml(r, xml, ts, ts, slot);
+  free(xml);
+  return rc;
+}
+
+static void test_sources(void) {
+  const char *ps = "Microsoft-Windows-PowerShell/Operational";
+  const char *core = "PowerShellCore/Operational";
+  EdrPs4104Reassembler r;
+  EdrEventSlot slot;
+  edr_ps4104_reassembler_init(&r);
+  assert(part(&r, ps, 10, "same", 1, 2, "L1", 1, &slot) == 0);
+  assert(part(&r, core, 10, "same", 2, 2, "C2", 2, &slot) == 0);
+  assert(part(&r, ps, 20, "same", 2, 2, "P2", 3, &slot) == 0);
+  assert(part(&r, ps, 10, "same", 2, 2, "L2", 4, &slot) == 1);
+  assert(strstr((const char *)slot.data, "script=L1L2"));
+  assert(strstr((const char *)slot.data, "process_generation_source=ps4104_unverified"));
+  assert(!strstr((const char *)slot.data, "process_start_key="));
+  assert(part(&r, core, 10, "same", 1, 2, "C1", 5, &slot) == 1);
+  assert(strstr((const char *)slot.data, "script=C1C2"));
+  assert(part(&r, ps, 20, "same", 1, 2, "P1", 6, &slot) == 1);
+  assert(strstr((const char *)slot.data, "script=P1P2"));
+  edr_ps4104_reassembler_shutdown(&r);
+}
+
+static void generation(EdrPs4104Source *source, uint64_t ts) {
+  if (ts < 10u) return;
+  source->start_key = ts / 10u;
+  source->creation_time = ts / 10u + 100u;
+}
+
+static void test_generations_and_conflicts(void) {
+  EdrPs4104Reassembler r;
+  EdrEventSlot slot;
+  edr_ps4104_reassembler_init(&r);
+  r.resolve_generation = generation;
+  assert(part(&r, "ps", 10, "a", 1, 2, "unverified", 2, &slot) == 0);
+  assert(part(&r, "ps", 10, "a", 2, 2, "old", 10, &slot) == 0);
+  assert(part(&r, "ps", 10, "a", 1, 2, "new", 20, &slot) == 0);
+  assert(part(&r, "ps", 10, "a", 2, 2, "2", 21, &slot) == 1);
+  assert(strstr((const char *)slot.data, "script=new2"));
+  assert(strstr((const char *)slot.data, "process_start_key=2\n"));
+  assert(strstr((const char *)slot.data, "process_creation_filetime_100ns=102\n"));
+  assert(part(&r, "ps", 10, "a", 1, 2, "1", 11, &slot) == 1);
+  assert(strstr((const char *)slot.data, "script=1old"));
+  assert(part(&r, "ps", 10, "b", 1, 2, "x", 30, &slot) == 0);
+  assert(part(&r, "ps", 10, "b", 1, 2, "x", 31, &slot) == 0);
+  assert(part(&r, "ps", 10, "b", 1, 2, "y", 32, &slot) == -2);
+  assert(part(&r, "ps", 10, "b", 2, 2, "z", 33, &slot) == -2);
+  assert(part(&r, "ps", 10, "c", 1, 2, "x", 34, &slot) == 0);
+  assert(part(&r, "ps", 10, "c", 2, 3, "y", 35, &slot) == -2);
+  assert(part(&r, "ps", 10, "single", 1, 2, "x", 35, &slot) == 0);
+  assert(part(&r, "ps", 10, "single", 1, 1, "y", 36, &slot) == -2);
+  assert(part(&r, "ps", 10, "single", 2, 2, "z", 37, &slot) == -2);
+  assert(r.fragment_conflicts == 3u);
+  assert(part(&r, "ps", 10, "reused", 1, 2, "old", 35, &slot) == 0);
+  assert(part(&r, "ps", 10, "reused", 1, 1, "new", 40, &slot) == 1);
+  assert(strstr((const char *)slot.data, "script=new"));
+  assert(part(&r, "ps", 10, "reused", 2, 2, "2", 38, &slot) == 1);
+  assert(strstr((const char *)slot.data, "script=old2"));
+  assert(part(&r, "ps", 0, "d", 1, 2, "x", 36, &slot) < 0);
+  assert(part(&r, "ps", 10, "d", 0, 2, "x", 37, &slot) < 0);
+  char overlong[98];
+  memset(overlong, 'A', sizeof(overlong) - 1u);
+  overlong[sizeof(overlong) - 1u] = 0;
+  assert(part(&r, "ps", 10, overlong, 1, 2, "x", 38, &slot) < 0);
+  assert(part(&r, overlong, 10, "d", 1, 2, "x", 39, &slot) < 0);
+  edr_ps4104_reassembler_shutdown(&r);
+}
+
+static void test_limits(void) {
+  EdrPs4104Reassembler r;
+  EdrEventSlot slot;
+  edr_ps4104_reassembler_init(&r);
+  assert(part(&r, "ps", 10, "cap", 1, 129, "x", 1, &slot) < 0);
+  assert(!r.slots);
+  for (unsigned i = 0; i < 128; i++)
+    assert(part(&r, "ps", 10, "cap", 128-i, 128, "x", i, &slot) == (i == 127));
+  assert(strstr((const char *)slot.data, "original_length=128"));
+  for (unsigned i = 0; i < 17; i++) {
+    assert(part(&r, "ps", i+1, "id", 1, 2, "x", i+200, &slot) == 0);
+    assert(r.capacity_evictions == (i == 16));
+  }
+  assert(part(&r, "ps", 2, "id", 1, 2, "x", 200 + EDR_PS4104_TTL_NS, &slot) == 0);
+  assert(r.ttl_evictions == 0u);
+  assert(part(&r, "ps", 2, "id", 2, 2, "z", 201 + EDR_PS4104_TTL_NS, &slot) == 0);
+  assert(r.ttl_evictions == 1u);
+  edr_ps4104_reassembler_shutdown(&r);
+}
+
+static void test_prefix(size_t bytes, int utf8) {
+  const char *orders[] = {"123", "132", "213", "231", "312", "321"};
+  const size_t first = bytes / 3u;
+  size_t len[] = {first, first, bytes - first * 2u};
+  char *text = malloc(bytes + 1u);
+  assert(text);
+  for (unsigned i = 0; i < 3; i++) memset(text + first * i, 'A' + i, len[i]);
+  text[bytes] = 0;
+  size_t retained = bytes < 65536u ? bytes : 65536u;
+  if (utf8) {
+    memcpy(text + 65534u, "\xe4\xb8\xad", 3u);
+    retained = 65534u;
+  }
+  char hash[65], field[100];
+  edr_sha256_hex((const uint8_t *)text, retained, hash);
+  snprintf(field, sizeof(field), "script_hash=%s", hash);
+  EdrPs4104Reassembler r;
+  edr_ps4104_reassembler_init(&r);
+  for (unsigned j = 0; j < 6; ++j) {
+    EdrEventSlot slot;
+    for (unsigned k = 0; k < 3; ++k) {
+      unsigned i = (unsigned)(orders[j][k] - '1');
+      size_t end = first * i + len[i];
+      char save = text[end];
+      text[end] = 0;
+      assert(part(&r, "ps", 10, "test", i + 1, 3, text + first * i,
+                  j * 3u + k, &slot) == (k == 2));
+      text[end] = save;
+    }
+    assert(strstr((const char *)slot.data, field));
+    assert(strstr((const char *)slot.data, bytes <= 65536u ?
+                  "script_hash_scope=full" : "script_hash_scope=retained"));
+    snprintf(field, sizeof(field), "original_length=%zu", bytes);
+    assert(strstr((const char *)slot.data, field));
+    snprintf(field, sizeof(field), "script_hash=%s", hash);
+  }
+  edr_ps4104_reassembler_shutdown(&r);
+  free(text);
+}
+
+int main(void) {
+  test_sources();
+  test_generations_and_conflicts();
+  test_limits();
+  test_prefix(61440, 0);
+  test_prefix(65535, 0);
+  test_prefix(65536, 0);
+  test_prefix(65537, 0);
+  test_prefix(73728, 0);
+  test_prefix(65537, 1);
+  test_prefix(210000, 0);
+  puts("ps4104_reassembly ok");
+  return 0;
+}

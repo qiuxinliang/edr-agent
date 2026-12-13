@@ -2177,6 +2177,16 @@ static DWORD WINAPI edr_defender_callback(EVT_SUBSCRIBE_NOTIFY_ACTION action,
   return ERROR_SUCCESS;
 }
 
+/* A PID observation alone cannot prove generation. Only use a verified
+ * lifetime at the source timestamp, never a later view of the live PID. */
+static void edr_ps_4104_generation(EdrPs4104Source *source, uint64_t ts) {
+  ProcessTreeEntry entry;
+  if (edr_pt_cache_snapshot_verified_at(source->pid, ts, &entry) == 0) {
+    source->start_key = entry.process_start_key;
+    source->creation_time = entry.creation_filetime_100ns;
+  }
+}
+
 static DWORD WINAPI edr_ps_4104_callback(EVT_SUBSCRIBE_NOTIFY_ACTION action,
                                           PVOID user_context,
                                           EVT_HANDLE event) {
@@ -2189,10 +2199,18 @@ static DWORD WINAPI edr_ps_4104_callback(EVT_SUBSCRIBE_NOTIFY_ACTION action,
   if (!edr_evt_render_xml_utf8(event, &xml)) return ERROR_SUCCESS;
   if (edr_xml_event_id(xml) == 4104u) {
     EdrEventSlot slot;
-    if (edr_ps4104_process_xml(&s_ps4104_reassembler, xml,
-                               ts ? ts : now_ns, now_ns, &slot) == 1) {
+    int result = edr_ps4104_process_xml(&s_ps4104_reassembler, xml, ts, now_ns, &slot);
+    if (result == 1) {
+      if (!ts) slot.timestamp_ns = now_ns;
       s_health.ps_4104_received++;
       (void)edr_push_slot_after_policy(&slot, "ps_4104");
+    } else if (result < 0) {
+      static volatile LONG failures;
+      DWORD count = (DWORD)InterlockedIncrement(&failures);
+      if (count <= 3u || (count & (count - 1u)) == 0u) {
+        fprintf(stderr, "[collector] ps_4104_reassembly_rejected result=%d count=%lu\n",
+                result, (unsigned long)count);
+      }
     }
   }
   free(xml);
@@ -5581,6 +5599,7 @@ EdrError edr_collector_start(EdrEventBus *bus, const EdrConfig *cfg) {
   s_bus = bus;
   s_collector_cfg = cfg;
   edr_ps4104_reassembler_init(&s_ps4104_reassembler);
+  s_ps4104_reassembler.resolve_generation = edr_ps_4104_generation;
   edr_agent_self_capture_identity();
   memset(s_pid_cache, 0, sizeof(s_pid_cache));
   s_pid_cache_next = 0u;

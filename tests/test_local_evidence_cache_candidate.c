@@ -14790,6 +14790,7 @@ static void test_phase2_ds5_dns_query_results_enrichment(void) {
 
 static void test_phase2_ds6_ps4104_reassembly_and_history(void) {
 #if defined(EDR_HAVE_SQLITE)
+  EdrPs4104Source source = {0};
   EdrPs4104Reassembler reasm;
   edr_ps4104_reassembler_init(&reasm);
   EdrEventSlot slot;
@@ -14879,6 +14880,7 @@ static void test_phase2_ds6_ps4104_reassembly_and_history(void) {
   assert(edr_ps4104_process_xml(&reasm, xml_f1, 3000000ULL, 3200ULL, &slot) == 0);
   assert(edr_ps4104_process_xml(&reasm, xml_f2, 3000000ULL, 3300ULL, &slot) == 1);
   edr_behavior_from_slot(&slot, &rec);
+  assert(strcmp(rec.process_generation_source, "ps4104_unverified") == 0);
   assert(strstr(rec.script_snippet, "PART1_Invoke-Expression_PART3") != NULL);
   assert(strstr(rec.script_snippet, "original_length=29") != NULL);
 
@@ -14888,9 +14890,9 @@ static void test_phase2_ds6_ps4104_reassembly_and_history(void) {
   memset(frag40k, 'B', 40000u);
   frag40k[40000] = '\0';
   EdrPs4104Assembled out;
-  assert(edr_ps4104_reassembler_ingest(&reasm, "{cap-64k}", 1u, 2u, frag40k, 40000u,
+  assert(edr_ps4104_reassembler_ingest(&reasm, &source, "{cap-64k}", 1u, 2u, frag40k, 40000u,
                                        40000u, 5000ULL, &out) == 0);
-  assert(edr_ps4104_reassembler_ingest(&reasm, "{cap-64k}", 2u, 2u, frag40k, 40000u,
+  assert(edr_ps4104_reassembler_ingest(&reasm, &source, "{cap-64k}", 2u, 2u, frag40k, 40000u,
                                        40000u, 6000ULL, &out) == 1);
   assert(out.capped_64k == 1u);
   assert(out.retained_len == EDR_PS4104_MAX_BYTES);
@@ -14912,11 +14914,11 @@ static void test_phase2_ds6_ps4104_reassembly_and_history(void) {
   for (unsigned i = 0u; i < 17u; ++i) {
     char id[48];
     snprintf(id, sizeof(id), "{ttl-cap-%u}", i);
-    assert(edr_ps4104_reassembler_ingest(&reasm, id, 1u, 2u, "x", 1u, 1u,
+    assert(edr_ps4104_reassembler_ingest(&reasm, &source, id, 1u, 2u, "x", 1u, 1u,
                                          10000ULL + (uint64_t)i, &out) == 0);
   }
   assert(reasm.capacity_evictions == 1u);
-  assert(edr_ps4104_reassembler_ingest(&reasm, "{ttl-fresh}", 1u, 2u, "y", 1u, 1u,
+  assert(edr_ps4104_reassembler_ingest(&reasm, &source, "{ttl-fresh}", 1u, 2u, "y", 1u, 1u,
                                        10020ULL + EDR_PS4104_TTL_NS, &out) == 0);
   assert(reasm.ttl_evictions == 16u);
   edr_ps4104_reassembler_shutdown(&reasm);

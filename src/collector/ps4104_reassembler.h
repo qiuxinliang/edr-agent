@@ -26,23 +26,29 @@
 #define EDR_PS4104_TTL_NS (UINT64_C(60) * UINT64_C(1000000000))
 
 typedef struct {
-  uint32_t msg_no;
-  size_t len;
-  char *data;
+  char channel[96];
+  uint32_t pid;
+  uint64_t start_key;
+  uint64_t creation_time;
+} EdrPs4104Source;
+
+typedef struct {
+  uint8_t received;
+  size_t original_len;
 } EdrPs4104Frag;
 
 typedef struct {
   uint8_t active;
-  uint8_t capped_64k;
+  uint8_t conflicted;
+  EdrPs4104Source source;
   char script_block_id[96];
   uint32_t message_total;
   uint32_t received_count;
   uint64_t last_seen_ns;
   size_t original_len;
   size_t buffered_len;
+  char *prefix;
   EdrPs4104Frag *frags;
-  uint32_t frag_count;
-  uint32_t frag_cap;
 } EdrPs4104Slot;
 
 typedef struct {
@@ -52,14 +58,17 @@ typedef struct {
   pthread_mutex_t lock;
 #endif
   int initialized;
+  void (*resolve_generation)(EdrPs4104Source *, uint64_t);
   EdrPs4104Slot *slots;
   uint64_t ttl_evictions;
   uint64_t capacity_evictions;
+  uint64_t fragment_conflicts;
 } EdrPs4104Reassembler;
 
 typedef struct {
   char *heap_text;
   const char *text;
+  EdrPs4104Source source;
   size_t retained_len;
   size_t original_len;
   uint8_t capped_64k;
@@ -97,12 +106,8 @@ static inline void edr_ps4104_reassembler_init(EdrPs4104Reassembler *r) {
 
 static inline void edr_ps4104_slot_free_contents(EdrPs4104Slot *s) {
   if (!s) return;
-  if (s->frags) {
-    for (uint32_t i = 0u; i < s->frag_count; ++i) {
-      free(s->frags[i].data);
-    }
-    free(s->frags);
-  }
+  free(s->frags);
+  free(s->prefix);
   memset(s, 0, sizeof(*s));
 }
 
@@ -131,23 +136,71 @@ static inline void edr_ps4104_assembled_free(EdrPs4104Assembled *a) {
 
 static inline size_t edr_ps4104_utf8_floor(const char *s, size_t max_len) {
   if (!s || max_len == 0u) return 0u;
-  size_t cut = max_len;
+  /* The next byte may have already been discarded when the cap was hit. */
+  size_t cut = max_len - 1u;
   while (cut > 0u && (((unsigned char)s[cut] & 0xc0u) == 0x80u)) {
     --cut;
   }
-  return cut;
+  unsigned char lead = (unsigned char)s[cut];
+  size_t width = lead < 0x80u ? 1u : lead < 0xe0u ? 2u : lead < 0xf0u ? 3u : 4u;
+  return max_len - cut < width ? cut : max_len;
+}
+
+static inline int edr_ps4104_same_block(const EdrPs4104Slot *slot,
+                                        const EdrPs4104Source *source,
+                                        const char *id) {
+  return slot->source.pid == source->pid &&
+         strcmp(slot->source.channel, source->channel) == 0 &&
+         strcmp(slot->script_block_id, id) == 0;
+}
+
+static inline int edr_ps4104_same_generation(const EdrPs4104Slot *slot,
+                                             const EdrPs4104Source *source) {
+  return slot->source.start_key == source->start_key &&
+         slot->source.creation_time == source->creation_time;
+}
+
+/* No slot allocation for singles. Resolve a lifetime only for a pending
+ * matching block. Recheck after lookup without nesting the two locks. */
+static inline int edr_ps4104_single_conflicts(
+    EdrPs4104Reassembler *r, EdrPs4104Source *source, const char *id,
+    uint64_t timestamp_ns, uint64_t now_ns) {
+  if (!r || !r->initialized || !*id || !source->pid) return 0;
+  int lookup = r->resolve_generation && timestamp_ns;
+  for (;;) {
+    edr_ps4104_lock(r);
+    size_t i;
+    for (i = 0u; r->slots && i < EDR_PS4104_MAX_SLOTS; ++i) {
+      EdrPs4104Slot *s = &r->slots[i];
+      if (!s->active || !edr_ps4104_same_block(s, source, id) ||
+          (now_ns >= s->last_seen_ns && now_ns - s->last_seen_ns >= EDR_PS4104_TTL_NS))
+        continue;
+      if (lookup) break;
+      if (!edr_ps4104_same_generation(s, source)) continue;
+      if (!s->conflicted) r->fragment_conflicts++;
+      s->conflicted = 1u;
+      edr_ps4104_unlock(r);
+      return 1;
+    }
+    int found = r->slots && i < EDR_PS4104_MAX_SLOTS;
+    edr_ps4104_unlock(r);
+    if (!found) return 0;
+    r->resolve_generation(source, timestamp_ns);
+    lookup = 0;
+  }
 }
 
 static inline int edr_ps4104_reassembler_ingest(
-    EdrPs4104Reassembler *r, const char *script_block_id, uint32_t msg_num,
+    EdrPs4104Reassembler *r, const EdrPs4104Source *source,
+    const char *script_block_id, uint32_t msg_num,
     uint32_t msg_total, const char *frag_text, size_t frag_len,
     size_t frag_original_len, uint64_t now_ns, EdrPs4104Assembled *out) {
   if (!out) return -1;
   memset(out, 0, sizeof(*out));
+  if (!frag_text && frag_len) return -1;
   if (!frag_text) frag_text = "";
   if (frag_original_len < frag_len) frag_original_len = frag_len;
 
-  /* Fast-path single fragment: zero mutex, zero slot array, zero heap alloc. */
   if (msg_total <= 1u) {
     out->heap_text = NULL;
     out->text = frag_text;
@@ -159,7 +212,9 @@ static inline int edr_ps4104_reassembler_ingest(
     return 1;
   }
 
-  if (!r || !r->initialized || !script_block_id || !script_block_id[0] ||
+  if (!r || !r->initialized || !source || !script_block_id || !script_block_id[0] ||
+      strlen(script_block_id) >= sizeof(r->slots[0].script_block_id) ||
+      (frag_len < frag_original_len && frag_len < EDR_PS4104_MAX_BYTES) ||
       msg_num == 0u || msg_num > msg_total ||
       msg_total > EDR_PS4104_MAX_FRAGS_PER_SLOT) {
     return -1;
@@ -190,8 +245,8 @@ static inline int edr_ps4104_reassembler_ingest(
       if (free_idx == EDR_PS4104_MAX_SLOTS) free_idx = i;
       continue;
     }
-    if (strncmp(s->script_block_id, script_block_id,
-                sizeof(s->script_block_id)) == 0) {
+    if (edr_ps4104_same_block(s, source, script_block_id) &&
+        edr_ps4104_same_generation(s, source)) {
       match_idx = i;
     }
     if (s->last_seen_ns < oldest_ns) {
@@ -204,6 +259,11 @@ static inline int edr_ps4104_reassembler_ingest(
   if (match_idx < EDR_PS4104_MAX_SLOTS) {
     slot = &r->slots[match_idx];
   } else {
+    EdrPs4104Frag *frags = (EdrPs4104Frag *)calloc(msg_total, sizeof(*frags));
+    if (!frags) {
+      edr_ps4104_unlock(r);
+      return -1;
+    }
     size_t pick = (free_idx < EDR_PS4104_MAX_SLOTS) ? free_idx : oldest_idx;
     slot = &r->slots[pick];
     if (slot->active) {
@@ -211,111 +271,80 @@ static inline int edr_ps4104_reassembler_ingest(
       r->capacity_evictions++;
     }
     slot->active = 1u;
+    slot->source = *source;
+    slot->frags = frags;
     (void)snprintf(slot->script_block_id, sizeof(slot->script_block_id), "%s",
                    script_block_id);
     slot->message_total = msg_total;
     slot->last_seen_ns = now_ns;
   }
 
-  if (slot->message_total != msg_total && msg_total > slot->message_total &&
-      msg_total <= EDR_PS4104_MAX_FRAGS_PER_SLOT) {
-    slot->message_total = msg_total;
+  /* Keep a single bounded prefix in logical order. Inserting a missing
+   * earlier fragment can only push retained bytes to the right, so discarded
+   * bytes will never be needed to reconstruct the prefix. */
+  if (slot->conflicted || slot->message_total != msg_total) goto conflict;
+  size_t pos = 0u;
+  for (uint32_t i = 0u; i < msg_num - 1u; ++i) {
+    size_t len = slot->frags[i].original_len;
+    size_t remaining = EDR_PS4104_MAX_BYTES - pos;
+    pos += len < remaining ? len : remaining;
   }
-
-  for (uint32_t i = 0u; i < slot->frag_count; ++i) {
-    if (slot->frags[i].msg_no == msg_num) {
-      slot->last_seen_ns = now_ns;
-      edr_ps4104_unlock(r);
-      return 0;
-    }
-  }
-
-  if (slot->frag_count >= slot->frag_cap) {
-    uint32_t new_cap = slot->frag_cap ? slot->frag_cap * 2u : 4u;
-    if (new_cap > EDR_PS4104_MAX_FRAGS_PER_SLOT) {
-      new_cap = EDR_PS4104_MAX_FRAGS_PER_SLOT;
-    }
-    if (new_cap <= slot->frag_count) {
-      edr_ps4104_unlock(r);
-      return -1;
-    }
-    EdrPs4104Frag *nf = (EdrPs4104Frag *)realloc(
-        slot->frags, (size_t)new_cap * sizeof(EdrPs4104Frag));
-    if (!nf) {
-      edr_ps4104_unlock(r);
-      return -1;
-    }
-    slot->frags = nf;
-    slot->frag_cap = new_cap;
-  }
-
-  size_t room = slot->buffered_len < EDR_PS4104_MAX_BYTES
-                    ? (EDR_PS4104_MAX_BYTES - slot->buffered_len)
-                    : 0u;
-  size_t keep_len = frag_len <= room ? frag_len : room;
-  if (keep_len < frag_len || frag_original_len > frag_len) {
-    slot->capped_64k = 1u;
-  }
-  char *copy = (char *)malloc(keep_len + 1u);
-  if (!copy) {
+  EdrPs4104Frag *frag = &slot->frags[msg_num - 1u];
+  size_t room = EDR_PS4104_MAX_BYTES - pos;
+  size_t keep = frag_len < room ? frag_len : room;
+  if (frag->received) {
+    /* Only retained bytes can differ in a retained-scope digest. A replay
+     * neither fills another fragment nor renews the idle deadline. */
+    if (frag->original_len != frag_original_len ||
+        (keep && memcmp(slot->prefix + pos, frag_text, keep) != 0)) goto conflict;
     edr_ps4104_unlock(r);
-    return -1;
+    return 0;
   }
-  if (keep_len > 0u) memcpy(copy, frag_text, keep_len);
-  copy[keep_len] = '\0';
-
-  if (slot->original_len <= SIZE_MAX - frag_original_len) {
-    slot->original_len += frag_original_len;
-  } else {
-    slot->original_len = SIZE_MAX;
+  if (frag_original_len > SIZE_MAX - slot->original_len) goto conflict;
+  size_t tail = slot->buffered_len - pos;
+  if (tail > room - keep) tail = room - keep;
+  size_t size = pos + keep + tail;
+  if (!slot->prefix || size > slot->buffered_len) {
+    char *buf = (char *)realloc(slot->prefix, size + 1u);
+    if (!buf) {
+      edr_ps4104_unlock(r);
+      return -1;
+    }
+    slot->prefix = buf;
   }
-  slot->buffered_len += keep_len;
-  slot->received_count++;
-  slot->last_seen_ns = now_ns;
-
-  uint32_t pos = slot->frag_count;
-  while (pos > 0u && slot->frags[pos - 1u].msg_no > msg_num) {
-    slot->frags[pos] = slot->frags[pos - 1u];
-    --pos;
-  }
-  slot->frags[pos].msg_no = msg_num;
-  slot->frags[pos].len = keep_len;
-  slot->frags[pos].data = copy;
-  slot->frag_count++;
-
-  if (slot->received_count < slot->message_total) {
+  if (tail) memmove(slot->prefix + pos + keep, slot->prefix + pos, tail);
+  if (keep) memcpy(slot->prefix + pos, frag_text, keep);
+  slot->prefix[size] = '\0';
+  slot->buffered_len = size;
+  slot->original_len += frag_original_len;
+  frag->original_len = frag_original_len;
+  frag->received = 1u;
+  if (now_ns > slot->last_seen_ns) slot->last_seen_ns = now_ns;
+  if (++slot->received_count < slot->message_total) {
     edr_ps4104_unlock(r);
     return 0;
   }
 
-  char *assembled = (char *)malloc(slot->buffered_len + 1u);
-  if (!assembled) {
-    edr_ps4104_slot_free_contents(slot);
-    edr_ps4104_unlock(r);
-    return -1;
-  }
-  size_t off = 0u;
-  for (uint32_t i = 0u; i < slot->frag_count; ++i) {
-    if (slot->frags[i].len > 0u && slot->frags[i].data) {
-      memcpy(assembled + off, slot->frags[i].data, slot->frags[i].len);
-      off += slot->frags[i].len;
-    }
-  }
-  assembled[off] = '\0';
-  if (slot->capped_64k) {
-    size_t clean_len = edr_ps4104_utf8_floor(assembled, off);
-    assembled[clean_len] = '\0';
-    off = clean_len;
-  }
-  out->heap_text = assembled;
-  out->text = assembled;
-  out->retained_len = off;
+  out->capped_64k = slot->original_len > size;
+  if (out->capped_64k) size = edr_ps4104_utf8_floor(slot->prefix, size);
+  slot->prefix[size] = '\0';
+  out->heap_text = slot->prefix;
+  out->text = slot->prefix;
+  out->source = slot->source;
+  out->retained_len = size;
   out->original_len = slot->original_len;
-  out->capped_64k = slot->capped_64k;
-
+  slot->prefix = NULL;
   edr_ps4104_slot_free_contents(slot);
   edr_ps4104_unlock(r);
   return 1;
+
+conflict:
+  /* Quarantine this incomplete block until the original deadline/eviction.
+   * Never publish a full digest assembled from contradictory fragments. */
+  if (!slot->conflicted) r->fragment_conflicts++;
+  slot->conflicted = 1u;
+  edr_ps4104_unlock(r);
+  return -2;
 }
 
 static inline int edr_ps4104_find_data_span(const char *xml, const char *name,
@@ -402,6 +431,19 @@ static inline int edr_ps4104_build_slot(
   }
   slot->size = (uint32_t)strlen((const char *)slot->data) + 1u;
   (void)edr_collector_slot_append_kv(slot, "source", "eventlog_ps_4104");
+  if (assembled->source.pid) {
+    if (assembled->source.start_key && assembled->source.creation_time) {
+      char key[24], birth[24];
+      snprintf(key, sizeof(key), "%llu", (unsigned long long)assembled->source.start_key);
+      snprintf(birth, sizeof(birth), "%llu", (unsigned long long)assembled->source.creation_time);
+      (void)edr_collector_slot_append_kv(slot, "process_start_key", key);
+      (void)edr_collector_slot_append_kv(slot, "process_creation_filetime_100ns", birth);
+      (void)edr_collector_slot_append_kv(slot, "process_generation_source", "process_tree_cache_verified");
+    } else {
+      /* Preserve legacy block telemetry without claiming a verified owner. */
+      (void)edr_collector_slot_append_kv(slot, "process_generation_source", "ps4104_unverified");
+    }
+  }
   if (script_block_id && script_block_id[0]) {
     (void)edr_collector_slot_append_kv(slot, "scriptblock_id", script_block_id);
   }
@@ -456,7 +498,7 @@ static inline int edr_ps4104_build_slot(
 }
 
 /* Returns 1 if a complete slot was produced into *out_slot, 0 if buffered awaiting
- * more fragments, -1 on invalid XML/error. */
+ * more fragments, -1 on invalid XML/error, -2 on conflicting fragments. */
 static inline int edr_ps4104_process_xml(EdrPs4104Reassembler *r,
                                          const char *xml, uint64_t timestamp_ns,
                                          uint64_t now_ns,
@@ -468,19 +510,33 @@ static inline int edr_ps4104_process_xml(EdrPs4104Reassembler *r,
   char sb_id[96] = "";
   char path[1024] = "";
 
-  (void)edr_security_xml_read_attr(xml, "Execution", "ProcessID", pid_buf,
-                                   sizeof(pid_buf));
-  uint32_t pid = pid_buf[0] ? (uint32_t)strtoul(pid_buf, NULL, 10) : 0u;
-  (void)edr_security_xml_read_data(xml, "MessageNumber", msg_num_buf,
-                                   sizeof(msg_num_buf), NULL, NULL, 0);
-  (void)edr_security_xml_read_data(xml, "MessageTotal", msg_tot_buf,
-                                   sizeof(msg_tot_buf), NULL, NULL, 0);
-  uint32_t msg_num =
-      msg_num_buf[0] ? (uint32_t)strtoul(msg_num_buf, NULL, 10) : 1u;
-  uint32_t msg_tot =
-      msg_tot_buf[0] ? (uint32_t)strtoul(msg_tot_buf, NULL, 10) : 1u;
-  (void)edr_security_xml_read_data(xml, "ScriptBlockId", sb_id, sizeof(sb_id),
-                                   NULL, NULL, 0);
+  EdrSecurityXmlTextStatus pid_status = edr_security_xml_read_attr(
+      xml, "Execution", "ProcessID", pid_buf, sizeof(pid_buf));
+  uint64_t raw_pid = edr_registry_transition_decimal(pid_buf, strlen(pid_buf));
+  uint32_t pid = pid_status == EDR_SECURITY_XML_TEXT_COMPLETE && raw_pid <= UINT32_MAX
+                     ? (uint32_t)raw_pid : 0u;
+  EdrSecurityXmlTextStatus num_status = edr_security_xml_read_data(
+      xml, "MessageNumber", msg_num_buf, sizeof(msg_num_buf), NULL, NULL, 1);
+  EdrSecurityXmlTextStatus total_status = edr_security_xml_read_data(
+      xml, "MessageTotal", msg_tot_buf, sizeof(msg_tot_buf), NULL, NULL, 1);
+  uint32_t msg_num = 1u, msg_tot = 1u;
+  if (num_status != EDR_SECURITY_XML_TEXT_MISSING ||
+      total_status != EDR_SECURITY_XML_TEXT_MISSING) {
+    uint64_t num = edr_registry_transition_decimal(msg_num_buf, strlen(msg_num_buf));
+    uint64_t total = edr_registry_transition_decimal(msg_tot_buf, strlen(msg_tot_buf));
+    if (num_status != EDR_SECURITY_XML_TEXT_COMPLETE ||
+        total_status != EDR_SECURITY_XML_TEXT_COMPLETE || !num || num > total ||
+        total > EDR_PS4104_MAX_FRAGS_PER_SLOT) return -1;
+    msg_num = (uint32_t)num;
+    msg_tot = (uint32_t)total;
+  }
+  EdrSecurityXmlTextStatus id_status = edr_security_xml_read_data(
+      xml, "ScriptBlockId", sb_id, sizeof(sb_id), NULL, NULL, 1);
+  if (id_status != EDR_SECURITY_XML_TEXT_COMPLETE) sb_id[0] = '\0';
+  EdrPs4104Source source = {0};
+  EdrSecurityXmlTextStatus channel = edr_security_xml_read_tag(
+      xml, "Channel", source.channel, sizeof(source.channel), 0);
+  source.pid = pid;
   (void)edr_security_xml_read_data(xml, "Path", path, sizeof(path), NULL, NULL,
                                    0);
 
@@ -495,11 +551,13 @@ static inline int edr_ps4104_process_xml(EdrPs4104Reassembler *r,
                                      sizeof(stack_text), &decoded_len, NULL);
   EdrPs4104Assembled assembled;
   if (msg_tot <= 1u) {
+    if (edr_ps4104_single_conflicts(r, &source, sb_id, timestamp_ns, now_ns))
+      return -2;
     size_t avail_in_stack = strlen(stack_text);
     if (decoded_len >= sizeof(stack_text)) {
       avail_in_stack = edr_ps4104_utf8_floor(stack_text, avail_in_stack);
     }
-    int rc = edr_ps4104_reassembler_ingest(r, sb_id, msg_num, msg_tot,
+    int rc = edr_ps4104_reassembler_ingest(r, &source, sb_id, msg_num, msg_tot,
                                            stack_text, avail_in_stack,
                                            decoded_len, now_ns, &assembled);
     if (rc != 1) return rc;
@@ -513,6 +571,10 @@ static inline int edr_ps4104_process_xml(EdrPs4104Reassembler *r,
     return 1;
   }
 
+  if (!pid || !sb_id[0] || (channel != EDR_SECURITY_XML_TEXT_MISSING &&
+                            channel != EDR_SECURITY_XML_TEXT_COMPLETE)) return -1;
+  if (r && r->resolve_generation && timestamp_ns)
+    r->resolve_generation(&source, timestamp_ns);
   char *heap_frag = NULL;
   const char *frag_ptr = stack_text;
   size_t frag_len = decoded_len;
@@ -526,7 +588,7 @@ static inline int edr_ps4104_process_xml(EdrPs4104Reassembler *r,
     frag_ptr = heap_frag;
     frag_len = cap;
   }
-  int rc = edr_ps4104_reassembler_ingest(r, sb_id, msg_num, msg_tot, frag_ptr,
+  int rc = edr_ps4104_reassembler_ingest(r, &source, sb_id, msg_num, msg_tot, frag_ptr,
                                          frag_len, decoded_len, now_ns,
                                          &assembled);
   free(heap_frag);

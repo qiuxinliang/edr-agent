@@ -1705,6 +1705,14 @@ target_link_libraries(test_collection_admission PRIVATE Threads::Threads)
 edr_apply_test_warnings(test_collection_admission)
 add_test(NAME collection_admission COMMAND test_collection_admission WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 
+add_executable(test_ps4104_reassembly test_ps4104_reassembly.c
+  ${CMAKE_SOURCE_DIR}/src/command/sha256.c)
+target_include_directories(test_ps4104_reassembly PRIVATE
+  ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src/collector)
+target_link_libraries(test_ps4104_reassembly PRIVATE Threads::Threads)
+edr_apply_test_warnings(test_ps4104_reassembly)
+add_test(NAME ps4104_reassembly COMMAND test_ps4104_reassembly)
+
 add_executable(test_p0_rule_ir_stub_health
   ${CMAKE_CURRENT_SOURCE_DIR}/test_p0_rule_ir_stub_health.c
   ${CMAKE_SOURCE_DIR}/src/preprocess/p0_rule_ir_stub.c)
