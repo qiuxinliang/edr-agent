@@ -1214,6 +1214,7 @@ function Add-RegistrySetValueAuditRule {
       foreach ($existing in $security.GetAuditRules($true, $false, [System.Security.Principal.SecurityIdentifier])) {
         if ($existing.IdentityReference.Value -eq $worldSid.Value -and
             (($existing.RegistryRights -band [System.Security.AccessControl.RegistryRights]::SetValue) -ne 0) -and
+            (($existing.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly) -eq 0) -and
             (($existing.AuditFlags -band [System.Security.AccessControl.AuditFlags]::Success) -ne 0)) {
           return $false
         }

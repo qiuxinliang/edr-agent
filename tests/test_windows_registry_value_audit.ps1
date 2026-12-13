@@ -41,7 +41,37 @@ try {
   New-Item -Path $root -Name 'entry[1]' | Out-Null
   New-Item -Path $root -Name 'entry1' | Out-Null
   if (-not (Test-Path -LiteralPath $key)) { throw 'Missing literal-bracket fixture key' }
-  $targetBefore = (Read-RegistryAcl $key).GetSecurityDescriptorSddlForm($nonAudit)
+  # A success audit inherited only by subkeys does not cover this key.
+  $target = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
+    $key.Substring('Registry::HKEY_LOCAL_MACHINE\'.Length),
+    [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
+    [Security.AccessControl.RegistryRights]'ReadPermissions, ChangePermissions')
+  try {
+    $seed = $target.GetAccessControl([Security.AccessControl.AccessControlSections]::Audit)
+    $seed.AddAuditRule([Security.AccessControl.RegistryAuditRule]::new(
+      [Security.Principal.SecurityIdentifier]::new('S-1-1-0'),
+      [Security.AccessControl.RegistryRights]::WriteKey,
+      [Security.AccessControl.InheritanceFlags]::ContainerInherit,
+      [Security.AccessControl.PropagationFlags]::InheritOnly,
+      [Security.AccessControl.AuditFlags]::Success))
+    $target.SetAccessControl($seed)
+  } finally {
+    $target.Dispose()
+  }
+  function Assert-InheritOnlyRule($Acl) {
+    $inheritable = @($Acl.GetAuditRules($true, $false, [Security.Principal.SecurityIdentifier]) |
+      Where-Object {
+        $_.IdentityReference.Value -eq 'S-1-1-0' -and
+        $_.RegistryRights -eq [Security.AccessControl.RegistryRights]::WriteKey -and
+        $_.AuditFlags -eq [Security.AccessControl.AuditFlags]::Success -and
+        $_.InheritanceFlags -eq [Security.AccessControl.InheritanceFlags]::ContainerInherit -and
+        $_.PropagationFlags -eq [Security.AccessControl.PropagationFlags]::InheritOnly
+      })
+    if ($inheritable.Count -ne 1) { throw 'Expected the original subkey-only audit rule' }
+  }
+  $before = Read-RegistryAcl $key
+  Assert-InheritOnlyRule $before
+  $targetBefore = $before.GetSecurityDescriptorSddlForm($nonAudit)
   $siblingBefore = (Read-RegistryAcl $sibling).GetSecurityDescriptorSddlForm($all)
 
   if (Add-RegistrySetValueAuditRule -LiteralPath "$root\absent") {
@@ -51,6 +81,7 @@ try {
     throw 'Initial invocation did not add a success SetValue audit rule'
   }
   $after = Read-RegistryAcl $key
+  Assert-InheritOnlyRule $after
   $matching = @($after.GetAuditRules($true, $false, [Security.Principal.SecurityIdentifier]) |
     Where-Object {
       $_.IdentityReference.Value -eq 'S-1-1-0' -and
