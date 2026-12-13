@@ -172,6 +172,12 @@ foreach($statement in $main[0].Body.Statements) {
 }
 Check ($stopStatements.Count -gt 0) 'runtime_stop_boundary_available'
 $stopBoundary=[scriptblock]::Create($stopStatements -join "`n")
+function Assert-AgentStorageStartup {
+  param($ExecutablePath,[switch]$LegacyBaseline)
+  if($LegacyBaseline){throw 'fixture_legacy_learning_incompatible'}
+  throw 'unexpected_storage_probe'
+}
+$legacyLearningRollback=$false
 function Stop-AgentRuntime {
   param($Mode,$TaskName,$TaskPath,$WindowsServiceName,$ExecutablePath)
   $script:stopCalls++
@@ -186,6 +192,13 @@ foreach($deadline in @(999,1001)) {
   if($deadline -lt 1000){Check ($failure -ceq 'UPDATE_DEADLINE_EXPIRED|runtime_stop_not_started' -and $script:stopCalls -eq 0) 'expired_runtime_branch_never_stops'}
   else{Check ($null -eq $failure -and $script:stopCalls -eq 1) 'admitted_runtime_branch_uses_existing_stop_owner'}
 }
+
+$legacyLearningRollback=$true
+$script:stopCalls=0;$failure=$null;$DeadlineUnixMs=[UInt64]1001
+$journal=@{stop_intent=$false};$report=@{stage='drain'}
+try{. $stopBoundary}catch{$failure=$_.Exception.Message}
+Check ($failure -ceq 'fixture_legacy_learning_incompatible' -and -not $journal.stop_intent -and $script:stopCalls -eq 0) 'incompatible_learning_keeps_runtime_running'
+$legacyLearningRollback=$false
 
 # Run the actual whole recovery dispatch after an admission refusal. Any
 # lifecycle I/O is a test failure, including the old generic restart branch.
