@@ -76,10 +76,12 @@ int edr_amsi_etw_record(uint32_t pid, uint64_t creation_100ns,
     target = &s_ring[s_ring_head % EDR_AMSI_CTX_RING_CAP];
     s_ring_head++;
     if (s_ring_count < EDR_AMSI_CTX_RING_CAP) s_ring_count++;
-    memset(target, 0, sizeof(*target));
-    target->pid = pid;
-    target->process_creation_filetime_100ns = creation_100ns;
   }
+  /* This reader exposes the latest observation, not accumulated facts
+   * about the process. Even identical content can be executed again. */
+  memset(target, 0, sizeof(*target));
+  target->pid = pid;
+  target->process_creation_filetime_100ns = creation_100ns;
   target->amsi_result = amsi_result;
   if (app_name && app_name[0]) {
     sanitize_preview(app_name, target->app_name, sizeof(target->app_name));
@@ -100,14 +102,13 @@ int edr_amsi_etw_record(uint32_t pid, uint64_t creation_100ns,
 int edr_amsi_etw_correlate_ps4104(uint32_t pid, uint64_t creation_100ns,
                                   const char *script_block_id,
                                   const char *ps4104_text) {
-  if (pid == 0u || creation_100ns == 0u) return -1;
+  if (!pid || !creation_100ns || !script_block_id || !*script_block_id ||
+      strlen(script_block_id) >= sizeof(s_ring[0].script_block_id)) return -1;
   ac_lock();
   int matched = 0;
   for (size_t i = 0u; i < s_ring_count; i++) {
     if (s_ring[i].pid == pid && s_ring[i].process_creation_filetime_100ns == creation_100ns) {
-      if (script_block_id && script_block_id[0]) {
-        snprintf(s_ring[i].script_block_id, sizeof(s_ring[i].script_block_id), "%s", script_block_id);
-      }
+      snprintf(s_ring[i].script_block_id, sizeof(s_ring[i].script_block_id), "%s", script_block_id);
       if ((!s_ring[i].snippet_preview[0]) && ps4104_text && ps4104_text[0]) {
         sanitize_preview(ps4104_text, s_ring[i].snippet_preview, sizeof(s_ring[i].snippet_preview));
       }

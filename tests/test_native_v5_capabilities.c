@@ -339,6 +339,26 @@ static void test_process_inspect_and_amsi_context(void) {
   assert(obs.has_ps4104_match == 1u);
   assert(strcmp(obs.script_block_id, "{sb-111}") == 0);
   assert(edr_amsi_etw_lookup(4200u, 2002ULL, &obs) != 0);
+
+  /* A new observation in the same process must never borrow the previous
+   * script's association, optional text or hash. */
+  assert(edr_amsi_etw_record(4200u, 1001ULL, 0u, NULL, "b.txt", "digest-b", "beta") == 0);
+  assert(edr_amsi_etw_lookup(4200u, 1001ULL, &obs) == 0);
+  assert(!obs.has_ps4104_match && !obs.script_block_id[0] && !obs.app_name[0]);
+  assert(strcmp(obs.script_hash, "digest-b") == 0 && strcmp(obs.snippet_preview, "beta") == 0);
+  assert(edr_amsi_etw_correlate_ps4104(4200u, 1001ULL, "", "beta") < 0);
+  assert(edr_amsi_etw_correlate_ps4104(4200u, 1001ULL, "{sb-222}", "beta") == 0);
+  assert(edr_amsi_etw_record(4200u, 1001ULL, 1u, "test", "", NULL, NULL) == 0);
+  assert(edr_amsi_etw_lookup(4200u, 1001ULL, &obs) == 0);
+  assert(obs.amsi_result == 1u && !obs.content_name[0] && !obs.script_hash[0]);
+  assert(!obs.snippet_preview[0] && !obs.script_block_id[0] && !obs.has_ps4104_match);
+  edr_amsi_etw_context_reset();
+  assert(edr_amsi_etw_correlate_ps4104(4200u, 1001ULL, "{early}", "alpha") == 1);
+  assert(edr_amsi_etw_record(4200u, 1001ULL, 0u, "test", "a.txt", "digest-a", "alpha") == 0);
+  char json[2048];
+  assert(edr_amsi_etw_format_json(4200u, 1001ULL, json, sizeof(json)) > 0);
+  assert(strstr(json, "\"has_ps4104_match\":false") && !strstr(json, "{early}"));
+  edr_amsi_etw_context_reset();
 }
 
 static void test_adwin_and_encrypted_sidecar(void) {
