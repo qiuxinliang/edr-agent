@@ -332,6 +332,18 @@ static ProcSlot s_proc[EDR_EVIDENCE_PROC_SLOTS];
 static RingSlot s_ring[EDR_EVIDENCE_RING_SLOTS];
 /* hot ring: never persisted as raw rows; used to build P0 context packages. */
 static RingSlot s_context_ring[EDR_EVIDENCE_CONTEXT_RING_SLOTS];
+/* Retain identity only for one manifest's worth of recent evictions.
+ * Each eviction replaces a witness, even when identity is unavailable.
+ * Missing witnesses never establish a complete pre-window. */
+#define EDR_EVIDENCE_EVICTION_SLOTS 32u
+typedef struct {
+  int64_t event_time_ns;
+  uint64_t start_key, creation;
+  uint32_t pid;
+  char endpoint_id[sizeof(((RingSlot *)0)->endpoint_id)];
+  char tenant_id[sizeof(((RingSlot *)0)->tenant_id)];
+} ContextEviction;
+static ContextEviction s_context_evictions[EDR_EVIDENCE_EVICTION_SLOTS];
 /* Bound to the same physical hot-ring index; never promoted to the RTQ ring.
  * The event type selects exactly one detail. A target PID is an observed
  * syscall argument, never authority to look up its current occupant. */
@@ -2078,7 +2090,18 @@ static LinuxMemoryTransfer linux_memory_transfer(const EdrBehaviorRecord *r) {
 }
 
 static void context_ring_capture(const EdrBehaviorRecord *r) {
-  ContextDetailSlot *detail = &s_context_details[s_context_ring_pos % EDR_EVIDENCE_CONTEXT_RING_SLOTS];
+  uint32_t slot = s_context_ring_pos % EDR_EVIDENCE_CONTEXT_RING_SLOTS;
+  const RingSlot *old = &s_context_ring[slot];
+  if (old->used) {
+    ContextEviction *w = &s_context_evictions[s_context_ring_pos % EDR_EVIDENCE_EVICTION_SLOTS];
+    w->event_time_ns = old->event_time_ns;
+    w->pid = old->pid;
+    w->start_key = old->generation.process_start_key;
+    w->creation = old->generation.creation_filetime_100ns;
+    memcpy(w->endpoint_id, old->endpoint_id, sizeof(w->endpoint_id));
+    memcpy(w->tenant_id, old->tenant_id, sizeof(w->tenant_id));
+  }
+  ContextDetailSlot *detail = &s_context_details[slot];
   if (is_registry_event_type((uint32_t)r->type)) {
     RegistryContextSlot *registry = &detail->registry;
     copy_s(registry->reg_key_path, sizeof(registry->reg_key_path), r->reg_key_path);
@@ -5517,6 +5540,20 @@ done:
   return ok;
 }
 
+/* The signed reader projects only the subject. An evicted parent, child,
+ * unscoped event or PID without both generation keys cannot prove loss. */
+static int pre_subject_evicted(const EdrBehaviorRecord *r, const EvidenceProcessGeneration *subject,
+                               int64_t cutoff, int64_t until) {
+  if (!r->tenant_id[0] || !r->endpoint_id[0] || !generation_bound(subject)) return 0;
+  for (uint32_t i = 0; i < EDR_EVIDENCE_EVICTION_SLOTS; ++i) {
+    const ContextEviction *w = &s_context_evictions[i];
+    if (w->event_time_ns < cutoff || w->event_time_ns > until || w->pid != r->pid) continue;
+    const EvidenceProcessGeneration prior = {w->start_key, w->creation, 0};
+    if (generation_equal(&prior, subject) && !strcmp(w->tenant_id, r->tenant_id) &&
+        !strcmp(w->endpoint_id, r->endpoint_id)) return 1;
+  }
+  return 0;
+}
 #endif
 
 static int build_context_manifest_json(const EdrBehaviorRecord *r, const char *candidate_id,
@@ -5701,6 +5738,11 @@ static int build_context_manifest_json(const EdrBehaviorRecord *r, const char *c
       }
     }
   }
+  /* Freeze positive evidence once. Legacy owners without this optional
+   * field stay unknown even if a later delivery sees a different hot ring. */
+  if (ok && (previous ? cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(previous, "pre_subject_evicted"))
+                      : generation_known && pre_subject_evicted(r, &generation, cutoff, record_time_ns(r))))
+    ok = cJSON_AddTrueToObject(root, "pre_subject_evicted") != NULL;
   /* An enrichment or replay cannot substitute today's system setting into
    * another owner. Preserve its optional point along with the frozen pre-window. */
   if (ok && previous) {
@@ -9629,6 +9671,7 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
   memset(s_proc, 0, sizeof(s_proc));
   memset(s_ring, 0, sizeof(s_ring));
   memset(s_context_ring, 0, sizeof(s_context_ring));
+  memset(s_context_evictions, 0, sizeof(s_context_evictions));
   memset(s_context_details, 0, sizeof(s_context_details));
   memset(s_context_windows, 0, sizeof(s_context_windows));
 #if defined(EDR_HAVE_SQLITE)
@@ -12579,7 +12622,8 @@ void edr_local_evidence_cache_get_status(EdrEvidenceCacheStatus *out) {
   st.oldest_hot_ring_event_time_ns = oldest_hot;
   st.oldest_candidate_dedup_ns = oldest_dedupe;
   st.static_bytes = (uint64_t)sizeof(s_proc) + (uint64_t)sizeof(s_ring) +
-                    (uint64_t)sizeof(s_context_ring) + (uint64_t)sizeof(s_context_windows) +
+                    (uint64_t)sizeof(s_context_ring) + (uint64_t)sizeof(s_context_evictions) +
+                    (uint64_t)sizeof(s_context_windows) +
                     (uint64_t)sizeof(s_metrics) + (uint64_t)sizeof(s_candidate_dedupe) +
                     (uint64_t)sizeof(s_ordinary_agg);
 #if defined(EDR_HAVE_SQLITE)
@@ -13903,7 +13947,7 @@ typedef struct {
   cJSON *rows;
   cJSON *coverage_gaps;
   unsigned examined;
-  int pre_truncated, interrupted, activation_gap, registry_missing, scan_limited, output_truncated;
+  int pre_truncated, pre_subject_evicted, interrupted, activation_gap, registry_missing, scan_limited, output_truncated;
 } AlertWindowRead;
 
 #include "coverage_gaps.inc"
@@ -14113,7 +14157,7 @@ static void window_snapshot_begin(EdrSha256Ctx *hash, const AlertWindowRead *r) 
                            q->source_event_id, q->kind, r->owner};
   const uint64_t numbers[] = {q->pid, q->process_start_key, q->process_creation_filetime_100ns,
                               q->source_time_ns, q->from_ns, q->until_ns, q->limit, q->max_bytes,
-                              r->first_ns, r->last_ns, (uint64_t)r->pre_truncated};
+                              r->first_ns, r->last_ns, (uint64_t)r->pre_truncated | ((uint64_t)r->pre_subject_evicted << 1)};
   for (size_t i = 0; i < sizeof(strings)/sizeof(strings[0]); ++i) candidate_digest_text(hash, strings[i]);
   for (size_t i = 0; i < sizeof(numbers)/sizeof(numbers[0]); ++i) candidate_digest_u64(hash, numbers[i]);
 }
@@ -14261,6 +14305,7 @@ static int window_read_owner(AlertWindowRead *r) {
         ? gap + sizeof(prefix) - 1u : gap);
   }
   r->pre_truncated = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(bundle, "context_truncated"));
+  r->pre_subject_evicted = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(bundle, "pre_subject_evicted"));
   if (edr_registry_audit_window(q->kind)) {
     if (q->from_ns > r->first_ns) r->first_ns = q->from_ns;
     if (q->until_ns < r->last_ns) r->last_ns = q->until_ns;
@@ -14466,6 +14511,15 @@ static int window_encode(AlertWindowRead *r, cJSON *root, char *out, size_t cap)
   }
   int rc = EDR_PARENT_CONTEXT_ERROR_BUDGET;
   size_t final_bytes = strlen(json);
+  /* Preserve the original row, gap and paging budgets. A witnessed eviction
+   * can supplement unknown only in the space left by this exact result. */
+  if (r->pre_subject_evicted && !r->pre_truncated &&
+      final_bytes + sizeof(",\"pre_window_truncated\"") - 1u <= r->query->max_bytes) {
+    cJSON_free(json);
+    if (!window_gap(gaps, "pre_window_truncated") || !(json = cJSON_PrintUnformatted(root)))
+      return EDR_PARENT_CONTEXT_ERROR_STORAGE;
+    final_bytes = strlen(json);
+  }
   if (paged && cJSON_IsTrue(truncated) && !r->rows->child) {
     cJSON_free(json);
     return EDR_PARENT_CONTEXT_ERROR_BUDGET;

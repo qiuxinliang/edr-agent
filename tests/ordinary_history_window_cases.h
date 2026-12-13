@@ -83,12 +83,29 @@ static cJSON *history_signed(EVP_PKEY *key, const EdrConfig *cfg, const char *pa
   return receipt;
 }
 
-static void history_alert_scope(EVP_PKEY *key, int64_t t) {
+static cJSON *history_alert_answer(EVP_PKEY *key, int64_t t, unsigned budget, int paged) {
   char request_id[80], task_id[53];
   EdrSoarCommandMeta meta = {0};
   meta.issued_at_unix_ms = history_pilot_now_ms();
   meta.deadline_ms = 60000;
   make_request(t);
+  if (budget != 8192 || paged) {
+    cJSON *q = cJSON_Parse(payload);
+    assert(q && cJSON_SetNumberValue(cJSON_GetObjectItemCaseSensitive(q, "max_bytes"), budget) == budget);
+    if (paged) {
+      cJSON *page = cJSON_AddObjectToObject(q, "pre_page");
+      assert(cJSON_SetValuestring(cJSON_GetObjectItemCaseSensitive(q, "kind"), "registry"));
+      assert(page && cJSON_AddNumberToObject(page, "start_slot", 0) &&
+             cJSON_AddStringToObject(page, "snapshot_sha256", "") &&
+             cJSON_AddStringToObject(page, "previous_task_id", "") &&
+             cJSON_AddStringToObject(page, "previous_result_sha256", ""));
+    }
+    char *wire = cJSON_PrintUnformatted(q);
+    assert(wire && strlen(wire) < sizeof(payload));
+    strcpy(payload, wire);
+    cJSON_free(wire);
+    cJSON_Delete(q);
+  }
   make_investigation_ids(meta.issued_at_unix_ms, request_id, task_id);
   sign_command(key, task_id, &meta);
   assert(edr_command_cancel_begin(task_id));
@@ -105,6 +122,11 @@ static void history_alert_scope(EVP_PKEY *key, int64_t t) {
   assert(strtoll(fixture_string(scope, "until_ns"), NULL, 10) == t + 120 * HISTORY_NS);
   assert(strtoll(fixture_string(answer, "window_from_ns"), NULL, 10) == t - 60 * HISTORY_NS);
   assert(strtoll(fixture_string(answer, "window_until_ns"), NULL, 10) == t + 60 * HISTORY_NS);
+  return answer;
+}
+
+static void history_alert_scope(EVP_PKEY *key, int64_t t) {
+  cJSON *answer = history_alert_answer(key, t, 8192, 0);
   const cJSON *rows = cJSON_GetObjectItemCaseSensitive(answer, "rows"), *row;
   uint64_t mask = 0;
   cJSON_ArrayForEach(row, rows) {
@@ -268,19 +290,49 @@ static void history_boundaries_read(EVP_PKEY *key, const EdrConfig *cfg, const c
          "next_ns=0 overlap=closed_interval first_id_only=1\n", fits, fails);
 }
 
-/* The shared 256-slot ring and 32-record serialisation limit are distinct.
- * Put the one relevant record first to make global wrap observable. */
-static void history_capacity(EdrBehaviorRecord *r, int64_t t) {
-  const int counts[] = {31, 32, 33, 40, 255, 256, 257};
+static int history_has_gap(const cJSON *answer, const char *gap) {
+  const cJSON *item;
+  cJSON_ArrayForEach(item, cJSON_GetObjectItemCaseSensitive(answer, "gap_reasons"))
+    if (!strcmp(cJSON_GetStringValue(item), gap)) return 1;
+  return 0;
+}
+
+/* Only the oldest input and the last five are related in the budget pair.
+ * Change the oldest tenant for a control with the exact same retained rows. */
+static void history_capacity(EdrBehaviorRecord *r, int64_t t, EVP_PKEY *key) {
+  enum { CONTROL, BUDGET, COUNT, MIX, KEY, BIRTH, NO_ID, TENANT, ENDPOINT, NO_EP, EARLY, LATE,
+         FIRST_NS, LAST_NS, FORGOTTEN, WRONG_PID, NO_TENANT };
+  const struct { int mode, total, observed, evicted; } cases[] = {
+    {CONTROL, 257, 5, 0}, {BUDGET, 257, 5, 1},
+    {COUNT, 31, 31, 0}, {COUNT, 32, 32, 0}, {COUNT, 33, 33, 0}, {COUNT, 40, 40, 0},
+    {MIX, 255, 1, 0}, {MIX, 256, 1, 0}, {MIX, 257, 0, 1},
+    {KEY, 257, 0, 0}, {BIRTH, 257, 0, 0}, {NO_ID, 257, 0, 0},
+    {TENANT, 257, 0, 0}, {ENDPOINT, 257, 0, 0}, {NO_EP, 257, 0, 0},
+    {EARLY, 257, 0, 0}, {LATE, 257, 0, 0}, {FIRST_NS, 257, 0, 1}, {LAST_NS, 257, 0, 1},
+    {FORGOTTEN, 289, 0, 0}, {WRONG_PID, 257, 0, 0}, {NO_TENANT, 257, 0, 0}
+  };
+  unsigned budget = 8192;
   assert(test_env("EDR_ORDINARY_HISTORY", "") == 0);
-  for (unsigned n = 0; n < sizeof(counts) / sizeof(counts[0]); ++n) {
-    int total = counts[n], mixed = total > 40;
+  for (unsigned n = 0; n < sizeof(cases) / sizeof(cases[0]); ++n) {
+    int total = cases[n].total, mode = cases[n].mode, observed = cases[n].observed;
+    int retained = observed > 32 ? 32 : observed;
     char path[64];
-    snprintf(path, sizeof(path), "capacity-%d.db", total);
+    snprintf(path, sizeof(path), "capacity-%u.db", n);
     assert(!edr_local_evidence_cache_open_with_policy(path, 16, 1, 4));
     for (int i = 0; i < total; ++i) {
       history_actor(r, t - HISTORY_NS + i, (unsigned)i);
-      if (mixed && i) {
+      if (!i) {
+        if (mode == WRONG_PID) ++r->pid;
+        if (mode == NO_TENANT) r->tenant_id[0] = 0;
+        if (mode == KEY) --r->process_start_key;
+        if (mode == BIRTH) ++r->process_creation_filetime_100ns;
+        if (mode == NO_ID) r->process_start_key = r->process_creation_filetime_100ns = 0;
+        if (mode == TENANT || mode == CONTROL) strcpy(r->tenant_id, "other");
+        if (mode == ENDPOINT) strcpy(r->endpoint_id, "other");
+        if (mode == NO_EP) r->endpoint_id[0] = 0;
+        if (mode == FIRST_NS || mode == EARLY) r->event_time_ns = t - 60 * HISTORY_NS - (mode == EARLY);
+        if (mode == LAST_NS || mode == LATE) r->event_time_ns = t + (mode == LATE);
+      } else if (mode != COUNT && !((mode == CONTROL || mode == BUDGET) && i >= total - 5)) {
         r->pid = 89;
         r->process_start_key = 89;
         r->process_creation_filetime_100ns = HISTORY_BIRTH + 89;
@@ -289,22 +341,73 @@ static void history_capacity(EdrBehaviorRecord *r, int64_t t) {
     }
     history_trigger(r, t);
     edr_local_evidence_cache_close();
+    assert(!edr_local_evidence_cache_open_with_policy(path, 16, 1, 4));
+    cJSON *answer = history_alert_answer(key, t, 8192, 0);
+    assert(history_has_gap(answer, "unknown"));
+    assert(history_has_gap(answer, "pre_window_truncated") == (observed > 32 || cases[n].evicted));
+    if (mode == CONTROL || mode == BUDGET) {
+      char *wire = cJSON_PrintUnformatted(answer);
+      assert(wire);
+      unsigned full = (unsigned)strlen(wire);
+      if (mode == CONTROL) budget = full;
+      cJSON_free(wire);
+      cJSON_Delete(answer);
+      answer = history_alert_answer(key, t, budget, 0);
+      printf("T18 budget=%u rows=%d gap=%d truncated=%d\n", budget,
+              cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(answer, "rows")),
+              history_has_gap(answer, "pre_window_truncated"),
+              cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(answer, "output_truncated")));
+      assert(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(answer, "rows")) == retained);
+      assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(answer, "output_truncated")));
+      assert(history_has_gap(answer, "unknown") && !history_has_gap(answer, "pre_window_truncated"));
+      cJSON_Delete(answer);
+      if (mode == BUDGET) {
+        assert(full > budget);
+        for (unsigned limit = full - 1; limit <= full; ++limit) {
+          answer = history_alert_answer(key, t, limit, 0);
+          assert(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(answer, "rows")) == retained);
+          assert(history_has_gap(answer, "unknown") &&
+                 history_has_gap(answer, "pre_window_truncated") == (limit == full));
+          cJSON_Delete(answer);
+        }
+      }
+      /* Replay against the opposite live ring. The original owner and
+       * registry paging snapshot must not gain or lose a witness. */
+      cJSON *before = history_alert_answer(key, t, 8192, 1);
+      if (mode == CONTROL) {
+        for (unsigned i = 0; i < 257; ++i) {
+          history_actor(r, t - 10 * HISTORY_NS + i, 1000 + i);
+          edr_local_evidence_cache_record_behavior(r);
+        }
+      }
+      history_trigger(r, t);
+      edr_local_evidence_cache_close();
+      assert(!edr_local_evidence_cache_open_with_policy(path, 16, 1, 4));
+      answer = history_alert_answer(key, t, 8192, 1);
+      assert(!strcmp(fixture_string(before, "snapshot_sha256"), fixture_string(answer, "snapshot_sha256")));
+      assert(history_has_gap(answer, "unknown") &&
+             history_has_gap(answer, "pre_window_truncated") == cases[n].evicted);
+      cJSON_Delete(before);
+    }
+    cJSON_Delete(answer);
+    edr_local_evidence_cache_close();
     sqlite3 *db = NULL;
     sqlite3_stmt *st = NULL;
     const char *sql = "SELECT json_extract(manifest_json,'$.pre_context_count'),"
         "json_extract(manifest_json,'$.serialized_context_count'),"
         "json_extract(manifest_json,'$.omitted_context_count'),"
-        "json_extract(manifest_json,'$.context_truncated') "
+        "json_extract(manifest_json,'$.context_truncated'),"
+        "json_type(manifest_json,'$.pre_subject_evicted') "
         "FROM artifacts WHERE artifact_type='p0_context_bundle' AND json_extract(manifest_json,'$.source_event_id')='e'";
     assert(sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK);
     assert(sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW);
-    int observed = mixed ? (total <= 256) : total;
-    int retained = observed > 32 ? 32 : observed;
-    printf("T18 inputs=%d eligible=%d observed=%d retained=%d omitted=%d\n", total, mixed ? 1 : total,
-           sqlite3_column_int(st, 0), sqlite3_column_int(st, 1), sqlite3_column_int(st, 2));
+    printf("T18 mode=%d inputs=%d observed=%d retained=%d omitted=%d evicted=%d\n", mode, total,
+           sqlite3_column_int(st, 0), sqlite3_column_int(st, 1), sqlite3_column_int(st, 2), cases[n].evicted);
     for (int col = 0; col < 4; ++col) assert(sqlite3_column_type(st, col) == SQLITE_INTEGER);
     assert(sqlite3_column_int(st, 0) == observed && sqlite3_column_int(st, 1) == retained);
     assert(sqlite3_column_int(st, 2) == observed - retained && sqlite3_column_int(st, 3) == (observed > 32));
+    if (cases[n].evicted) assert(sqlite3_column_text(st, 4) && !strcmp((const char *)sqlite3_column_text(st, 4), "true"));
+    else assert(sqlite3_column_type(st, 4) == SQLITE_NULL);
     assert(sqlite3_step(st) == SQLITE_DONE);
     assert(sqlite3_finalize(st) == SQLITE_OK && sqlite3_close(db) == SQLITE_OK);
   }
@@ -364,8 +467,8 @@ static void test_ordinary_history_window(void) {
     }
     edr_local_evidence_cache_close();
   }
+  history_capacity(r, t, key);
   assert(edr_command_executor_shutdown_timeout(1000));
-  history_capacity(r, t);
   free(r);
   EVP_PKEY_free(key);
   edr_command_bind_config(NULL);
