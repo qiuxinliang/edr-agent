@@ -477,6 +477,40 @@ static void replay_check_window(EVP_PKEY *key, int64_t t, EdrCommandStateRecord 
   } else assert(unique == 112 && source == 1);
 }
 
+static void replay_commit_post(EdrBehaviorRecord *r, int64_t t, int allocation) {
+  history_trigger(r, t);
+  history_actor(r, t + HISTORY_NS, 700);
+  edr_local_evidence_cache_record_behavior(r);
+  /* The active alert protects even an otherwise eligible repeated script. */
+  replay_script(r, t + 3 * HISTORY_NS, 111);
+  strcpy(r->event_id, "protected");
+  edr_local_evidence_cache_record_behavior(r);
+  edr_local_evidence_cache_record_behavior(r);
+  assert(replay_rows("protected", 2) > 0);
+  if (allocation) replay_allocation("post");
+  edr_local_evidence_cache_close();
+}
+
+static EVP_PKEY *replay_reopen(const char *path, int64_t t, unsigned n, char hash[65],
+                               EdrCommandStateRecord *record, int report_gaps) {
+  assert(!edr_local_evidence_cache_open_with_policy(path, 16, 1, 4));
+  EVP_PKEY *key = test_signer();
+  start_replay_executor();
+  cJSON *post = history_alert_answer(key, t, 8192, 0);
+  const cJSON *net = cJSON_GetObjectItemCaseSensitive(post, "rows");
+  assert(cJSON_GetArraySize(net) == 1);
+  const cJSON *link = cJSON_GetArrayItem(net, 0);
+  assert(!strcmp(fixture_string(link, "phase"), "post") &&
+         cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(link, "remote_port")) == 51700);
+  if (report_gaps)
+    printf("window_gap truncated=%d unknown=%d\n", history_has_gap(post, "pre_window_truncated"),
+           history_has_gap(post, "unknown"));
+  cJSON_Delete(post);
+  replay_check_owner(path, n, hash);
+  replay_check_post(key, t, record);
+  return key;
+}
+
 static void history_trial_ingress(int copies, int64_t t) {
   const char *path = "ingress.db", *flag = getenv("EDR_TEST_HISTORY_REPLAY");
   int enabled = flag && (!strcmp(flag, "1") || !strcmp(flag, "sparse"));
@@ -548,29 +582,8 @@ static void history_trial_ingress(int copies, int64_t t) {
     assert(writes.rows == 112 && writes.plain == input && writes.packed <= writes.rows);
     replay_allocation("pre");
   }
-  history_trigger(r, t);
-  history_actor(r, t + HISTORY_NS, 700);
-  edr_local_evidence_cache_record_behavior(r);
-  /* The active alert protects even an otherwise eligible repeated script. */
-  replay_script(r, t + 3 * HISTORY_NS, 111);
-  strcpy(r->event_id, "protected");
-  edr_local_evidence_cache_record_behavior(r);
-  edr_local_evidence_cache_record_behavior(r);
-  assert(replay_rows("protected", 2) > 0);
-  if (previews) replay_allocation("post");
-  edr_local_evidence_cache_close();
-  assert(!edr_local_evidence_cache_open_with_policy(path, 16, 1, 4));
-  EVP_PKEY *key = test_signer();
-  start_replay_executor();
-  cJSON *post = history_alert_answer(key, t, 8192, 0);
-  const cJSON *net = cJSON_GetObjectItemCaseSensitive(post, "rows");
-  assert(cJSON_GetArraySize(net) == 1);
-  const cJSON *link = cJSON_GetArrayItem(net, 0);
-  assert(!strcmp(fixture_string(link, "phase"), "post") &&
-         cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(link, "remote_port")) == 51700);
-  cJSON_Delete(post);
-  replay_check_owner(path, n, hash);
-  replay_check_post(key, t, record);
+  replay_commit_post(r, t, previews != NULL);
+  EVP_PKEY *key = replay_reopen(path, t, n, hash, record, 0);
   char summary[128];
   if (copies == 2 && !enabled) {
     replay_check_window(key, t, record, r, ids, n, 1, summary, NULL);
@@ -614,4 +627,5 @@ static void history_trial_ingress(int copies, int64_t t) {
   free(record);
   free(r);
 }
+#include "ordinary_history_scope_cases.h"
 #endif

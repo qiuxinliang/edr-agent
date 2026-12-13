@@ -493,6 +493,9 @@ static void signed_window_gap_detail(void) {
 #include "ordinary_history_v2_cases.h"
 #include "ordinary_history_edges_cases.h"
 #include "ordinary_history_dns_cases.h"
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+#include "ordinary_history_scope_manifest.h"
+#endif
 #include "ordinary_history_replay_cases.h"
 
 #ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
@@ -501,6 +504,10 @@ static void signed_window_gap_detail(void) {
 
 int main(int argc, char **argv) {
 #ifdef EDR_TEST_HISTORY_SEGMENTS
+  if (argc == 4 && !strcmp(argv[1], "--history-trial-scope")) {
+    history_trial_scope(argv[2], strtoll(argv[3], NULL, 10));
+    return 0;
+  }
   if (argc == 4 && !strcmp(argv[1], "--history-trial-ingress")) {
     history_trial_ingress(atoi(argv[2]), strtoll(argv[3], NULL, 10));
     return 0;
