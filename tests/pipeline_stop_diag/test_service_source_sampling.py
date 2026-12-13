@@ -62,7 +62,7 @@ static void verify(const PreprocessJoinSamples *s) {
   assert(s->samples <= 6001u && s->capped <= 1u);
   if (s->capped) assert(s->samples == 6001u);
   for (unsigned i = 0u; i < 13u; ++i) { assert(s->phase_hits[i] <= 6001u); phases += s->phase_hits[i]; }
-  for (unsigned i = 0u; i < 138u; ++i) { assert(s->callsite_hits[i] <= 6001u); sites += s->callsite_hits[i]; }
+  for (unsigned i = 0u; i < PREPROCESS_JOIN_CALLSITE_BINS; ++i) { assert(s->callsite_hits[i] <= 6001u); sites += s->callsite_hits[i]; }
   assert(phases == s->samples && sites == s->samples);
 }
 int main(void) {
@@ -135,6 +135,9 @@ int main(void) {
   reset(5u); atomic_store(&s_worker_phase, 3u); atomic_store(&s_worker_callsite, 137u);
   result = preprocess_join_sampled_wait(NULL, &error, &samples); verify(&samples);
   assert(result == WAIT_OBJECT_0 && samples.samples == 1u && samples.callsite_hits[137] == 1u);
+  reset(5u); atomic_store(&s_worker_callsite, 151u);
+  result = preprocess_join_sampled_wait(NULL, &error, &samples); verify(&samples);
+  assert(result == WAIT_OBJECT_0 && samples.samples == 1u && samples.callsite_hits[151] == 1u);
   reset(4u); result = preprocess_join_sampled_wait(NULL, &error, &samples); verify(&samples);
   assert(result == WAIT_TIMEOUT && waits == 6001u && samples.samples == 6001u && samples.capped == 1u);
   SetLastError(44u); errno = 29; preprocess_join_samples_print(&samples);
@@ -167,6 +170,7 @@ static unsigned called;
 static void check(unsigned site);
 #if defined(EDR_HAVE_SQLITE)
 typedef int sqlite3;
+typedef int sqlite3_stmt;
 #define SQLITE_OK 0
 #define SQLITE_CHECKPOINT_PASSIVE 0
 static uint64_t s_evidence_wal_page_size = 4096u;
@@ -225,6 +229,11 @@ NESTED_SHIM_BODIES = {
   check(127u); ++nested_calls[2];
   if (!r) { SetLastError(67u); errno=27; return -37; }
   uint64_t transaction_previous[7];
+  sqlite3_stmt stmt = 1;
+  assert(SERVICE_TRANSACTION_STMT(129u, transaction_previous[1], (check(129u), &stmt)) == &stmt);
+  check(127u);
+  assert(SERVICE_TRANSACTION_STMT(130u, transaction_previous[2], (check(130u), NULL)) == NULL);
+  check(127u);
   for (unsigned site = 128u; site <= 134u; ++site) {
     if (site == 133u) SERVICE_TRANSACTION_VOID(133u, transaction_previous[5], transaction_void(133u));
     else assert(SERVICE_TRANSACTION_INT(site, transaction_previous[site-128u], transaction_int(site, -17)) == -17);
@@ -320,8 +329,8 @@ class ServiceSampling(unittest.TestCase):
         done = subprocess.run([sys.executable, '-B', str(HERE / 'generate_service_source.py'), str(source_root), str(output)], capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stderr)
         receipt = json.loads(done.stdout)
-        self.assertEqual((receipt['source_count'], receipt['cache_call_transforms'], receipt['cache_nested_envelopes'], receipt['max_assigned_id'], receipt['callsite_bins']), (2, 44, 3, 137, 138))
-        self.assertEqual(receipt['cache_transaction_calls'], 27)
+        self.assertEqual((receipt['source_count'], receipt['cache_call_transforms'], receipt['cache_nested_envelopes'], receipt['max_assigned_id'], receipt['callsite_bins']), (2, 47, 3, 151, 152))
+        self.assertEqual(receipt['cache_transaction_calls'], 31)
         self.assertEqual((receipt['cache_wal_envelopes'],receipt['cache_wal_calls']),(1,2))
         return [json.loads((output / name).read_bytes()) for name in ('SERVICE-SOURCE-TRANSFORM-v2.json', 'SERVICE-CACHE-SOURCE-TRANSFORM-v2.json')]
 
@@ -340,8 +349,25 @@ class ServiceSampling(unittest.TestCase):
                     path.write_bytes(raw)
                 proofs = self.generate(output, source_root)
                 pipeline, cache = proofs
-                self.assertEqual([c['callsite_id'] for c in pipeline['changes']], list(range(1, 80)))
-                self.assertEqual([c['callsite_id'] for c in cache['changes']], list(range(81, 125)))
+                retired = {106,110,111,112,113,114,115}
+                self.assertEqual(set(cache['namespace']['retired_ids']), retired)
+                self.assertEqual(sorted(c['callsite_id'] for c in pipeline['changes']), [*range(1,80), *range(138,142)])
+                self.assertEqual(sorted(c['callsite_id'] for c in cache['changes']),
+                                 sorted((set(range(81,125)) - retired) | set(range(142,152))))
+                # Freeze the owner and callee of each ID, independent of source offsets or line endings.
+                for proof, expected in [(pipeline, '1eb357716884da7c93f50202c446967107759e486df6194af4d2227c6e6558a3'),
+                                        (cache, 'cdb446bd4f0beb96a1b5e8c662ee3564767a04fab5774e5aaf18cfdb14286555')]:
+                    calls = sorted(proof['changes'], key=lambda c: c['callsite_id'])
+                    bindings = '\n'.join(f"{c['callsite_id']} {c['owner']}/{c['old'].split('(')[0]}" for c in calls)
+                    self.assertEqual(hashlib.sha256(bindings.encode()).hexdigest(), expected)
+                pipeline_text = inputs[0].decode()
+                linux = pipeline_text.index('#ifdef __linux__', pipeline_text.index('int p0_proven_miss = 0;'))
+                alternative = pipeline_text.index('#else', linux)
+                for call in pipeline['changes']:
+                    if call['callsite_id'] in (139,140):
+                        self.assertTrue(linux < call['start'] < alternative)
+                    if call['callsite_id'] in (48,49):
+                        self.assertTrue(alternative < call['start'] < pipeline_text.index('#endif', alternative))
                 self.assertEqual(pipeline['namespace'], cache['namespace'])
                 self.assertEqual(pipeline['namespace']['cache_envelope'], 80)
                 self.assertEqual(pipeline['namespace']['unassigned_range'], [])
@@ -350,12 +376,12 @@ class ServiceSampling(unittest.TestCase):
                 self.assertEqual(pipeline['namespace']['cache_wal_envelope'],135)
                 self.assertEqual(pipeline['namespace']['cache_wal_range'],[136,137])
                 self.assertEqual([(c['callsite_id'],c['kind']) for c in cache['wal_changes']],[(136,'INT'),(137,'INT')])
-                self.assertEqual(pipeline['namespace']['sampling_version'], 4)
-                self.assertEqual({site:sum(c['callsite_id']==site for c in cache['transaction_changes']) for site in range(128,135)}, {128:1,129:11,130:10,131:1,132:1,133:2,134:1})
+                self.assertEqual(pipeline['namespace']['sampling_version'], 5)
+                self.assertEqual({site:sum(c['callsite_id']==site for c in cache['transaction_changes']) for site in range(128,135)}, {128:1,129:15,130:10,131:1,132:1,133:2,134:1})
                 self.assertEqual([(c['callsite_id'], c['name']) for c in cache['nested_envelopes']], [
                     (125, 'sqlite_prepare_context_artifacts'), (126, 'sqlite_size_budget_allow'),
                     (127, 'sqlite_record_context_artifacts')])
-                self.assertEqual(len(pipeline['local_previous_arrays']), 18)
+                self.assertEqual(len(pipeline['local_previous_arrays']), 19)
                 self.assertEqual({c['old'].split('(')[0] for c in cache['changes'] if c['kind'] == 'U32'}, {'context_window_matches', 'context_before_count'})
                 self.assertNotIn('record_time_ns', {c['old'].split('(')[0] for c in cache['changes']})
                 case_inventory = []
@@ -460,12 +486,12 @@ class ServiceSampling(unittest.TestCase):
             ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10)
             self.assertEqual(ran.returncode, 0, ran.stderr)
             self.assertEqual(ran.stdout, '')
-            match = re.fullmatch(r'\[preprocess\] worker join samples version=4 interval_ms=10 samples=(\d+) capped=([01]) phase_hits=([0-9,]+) callsite_hits=([0-9,]+)\n', ran.stderr)
+            match = re.fullmatch(r'\[preprocess\] worker join samples version=5 interval_ms=10 samples=(\d+) capped=([01]) phase_hits=([0-9,]+) callsite_hits=([0-9,]+)\n', ran.stderr)
             self.assertIsNotNone(match, ran.stderr)
             self.assertLess(len(ran.stderr.encode()), 4096)
             count, capped = map(int, match.group(1, 2))
             phases, sites = ([int(x) for x in match.group(i).split(',')] for i in (3, 4))
-            self.assertEqual((len(phases), len(sites)), (13, 138))
+            self.assertEqual((len(phases), len(sites)), (13, 152))
             self.assertEqual((count, capped), (6001, 1))
             self.assertEqual(sum(phases), count)
             self.assertEqual(sum(sites), count)
