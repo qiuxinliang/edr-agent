@@ -504,6 +504,10 @@ static void signed_window_gap_detail(void) {
 
 int main(int argc, char **argv) {
 #ifdef EDR_TEST_HISTORY_SEGMENTS
+  if (argc == 4 && !strcmp(argv[1], "--history-trial-hold")) {
+    history_trial_hold(argv[2], strtoll(argv[3], NULL, 10));
+    return 0;
+  }
   if (argc == 4 && !strcmp(argv[1], "--history-trial-scope")) {
     history_trial_scope(argv[2], strtoll(argv[3], NULL, 10));
     return 0;

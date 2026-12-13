@@ -477,8 +477,7 @@ static void replay_check_window(EVP_PKEY *key, int64_t t, EdrCommandStateRecord 
   } else assert(unique == 112 && source == 1);
 }
 
-static void replay_commit_post(EdrBehaviorRecord *r, int64_t t, int allocation) {
-  history_trigger(r, t);
+static int64_t replay_write_post(EdrBehaviorRecord *r, int64_t t) {
   history_actor(r, t + HISTORY_NS, 700);
   edr_local_evidence_cache_record_behavior(r);
   /* The active alert protects even an otherwise eligible repeated script. */
@@ -486,7 +485,12 @@ static void replay_commit_post(EdrBehaviorRecord *r, int64_t t, int allocation) 
   strcpy(r->event_id, "protected");
   edr_local_evidence_cache_record_behavior(r);
   edr_local_evidence_cache_record_behavior(r);
-  assert(replay_rows("protected", 2) > 0);
+  return replay_rows("protected", 2);
+}
+
+static void replay_commit_post(EdrBehaviorRecord *r, int64_t t, int allocation) {
+  history_trigger(r, t);
+  assert(replay_write_post(r, t) > 0);
   if (allocation) replay_allocation("post");
   edr_local_evidence_cache_close();
 }
