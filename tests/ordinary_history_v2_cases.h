@@ -91,7 +91,10 @@ static cJSON *history_v2_run(EVP_PKEY *key, cJSON *request, int64_t issued, int 
              cJSON_AddNumberToObject(o, "deadline_ms", meta.deadline_ms) &&
              cJSON_AddStringToObject(o, "payload", wire) && cJSON_AddStringToObject(o, "detail", record->detail));
       char *json = cJSON_PrintUnformatted(o);
-      FILE *f = fopen(export_page == 1 ? "history-page-1.json" : "history-page-2.json", "wb");
+      char path[48];
+      int n = snprintf(path, sizeof(path), "history-page-%d.json", export_page);
+      assert(n > 0 && (size_t)n < sizeof(path));
+      FILE *f = fopen(path, "wb");
       assert(json && f && fputs(json, f) >= 0 && fclose(f) == 0);
       cJSON_free(json);
       cJSON_Delete(o);

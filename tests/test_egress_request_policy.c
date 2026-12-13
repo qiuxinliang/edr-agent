@@ -812,21 +812,21 @@ static void test_readonly_capability_projection(const char *capability) {
     cJSON_Delete(out); free(wire);
   }
 }
-static void test_alert_window_gap_detail_health_projection(void) {
+static void test_history_health_projection(const char *flag, const char *owner, const char *other) {
   const struct {
     const char *group;
     const char *entry;
     const char *value;
     int expected;
   } cases[] = {
-    {"commands", EDR_ALERT_WINDOW_COMMAND, "true", 1},
-    {"commands", EDR_ALERT_WINDOW_COMMAND, "false", 0},
-    {"commands", EDR_ALERT_WINDOW_COMMAND, NULL, -1},
-    {"commands", EDR_ALERT_WINDOW_COMMAND, "\"true\"", -1},
-    {"commands", EDR_ALERT_WINDOW_COMMAND, "1", -1},
-    {"commands", EDR_ALERT_WINDOW_COMMAND, "null", -1},
-    {"commands", EDR_ALERT_WINDOW_COMMAND, "{\"detail\":true}", -1},
-    {"commands", "ordinary_history_v2", "true", -1},
+    {"commands", owner, "true", 1},
+    {"commands", owner, "false", 0},
+    {"commands", owner, NULL, -1},
+    {"commands", owner, "\"true\"", -1},
+    {"commands", owner, "1", -1},
+    {"commands", owner, "null", -1},
+    {"commands", owner, "{\"detail\":true}", -1},
+    {"commands", other, "true", -1},
     {"commands", "parent_context_query_v1", "true", -1},
     {"features", "pcre2", "true", -1}
   };
@@ -837,9 +837,9 @@ static void test_alert_window_gap_detail_health_projection(void) {
         "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p\","
         "\"engine_health\":{\"capability_manifest\":{\"%s\":{\"%s\":{"
         "\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":true,"
-        "\"runtime_status\":\"healthy\"%s%s}}}}}",
+        "\"runtime_status\":\"healthy\"%s%s%s%s}}}}}",
         cases[i].group, cases[i].entry,
-        value ? ",\"window_gap_detail_v1\":" : "", value ? value : "");
+        value ? ",\"" : "", value ? flag : "", value ? "\":" : "", value ? value : "");
     assert(written > 0 && (size_t)written < sizeof(body));
     char *wire = edr_egress_health_project(body, reason, sizeof(reason));
     assert(wire);
@@ -848,7 +848,7 @@ static void test_alert_window_gap_detail_health_projection(void) {
     cJSON *manifest = cJSON_GetObjectItemCaseSensitive(health, "capability_manifest");
     cJSON *group = cJSON_GetObjectItemCaseSensitive(manifest, cases[i].group);
     cJSON *entry = cJSON_GetObjectItemCaseSensitive(group, cases[i].entry);
-    const cJSON *field = cJSON_GetObjectItemCaseSensitive(entry, "window_gap_detail_v1");
+    const cJSON *field = cJSON_GetObjectItemCaseSensitive(entry, flag);
     if (cases[i].expected >= 0) {
       assert(cJSON_IsBool(field) && cJSON_IsTrue(field) == cases[i].expected);
     } else {
@@ -862,9 +862,12 @@ static void test_alert_window_gap_detail_health_projection(void) {
     cJSON_Delete(raw); cJSON_Delete(out); free(wire);
   }
   /* A client can also remove the optional flag on the next delta. */
-  const char *removed = "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p\","
+  char removed[512];
+  int n = snprintf(removed, sizeof(removed),
+      "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p\","
       "\"engine_health\":{},\"engine_health_update\":{\"version\":2,\"base\":\"rev\",\"removed\":["
-      "\"/capability_manifest/commands/" EDR_ALERT_WINDOW_COMMAND "/window_gap_detail_v1\"]}}";
+      "\"/capability_manifest/commands/%s/%s\"]}}", owner, flag);
+  assert(n > 0 && (size_t)n < sizeof(removed));
   assert(check("POST", "ingest/engine-health/delta", removed) == 0);
 }
 
@@ -902,7 +905,8 @@ static void test_exact_original_preflight(void) {
 
 int main(void) {
   test_exact_original_preflight();
-  test_alert_window_gap_detail_health_projection();
+  test_history_health_projection("window_gap_detail_v1", EDR_ALERT_WINDOW_COMMAND, "ordinary_history_v2");
+  test_history_health_projection("history_edges_v1", "ordinary_history_v2", EDR_ALERT_WINDOW_COMMAND);
   test_readonly_capability_projection(EDR_ALERT_WINDOW_COMMAND);
   test_readonly_capability_projection("ordinary_history_v2");
   test_readonly_capability_projection("listener_summary_v1");

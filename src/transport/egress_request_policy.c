@@ -662,6 +662,9 @@ static int capability_field(const char *path, HealthType *type) {
       (!strcmp(dot, "window_gap_detail_v1") || !strcmp(dot, "coverage_gaps_v1"))) {
     *type = H_BOOL; return 1;
   }
+  if (names == commands && !strcmp(name, EDR_ORDINARY_HISTORY_COMMAND) && !strcmp(dot, "history_edges_v1")) {
+    *type = H_BOOL; return 1;
+  }
   if (names == commands && (!strcmp(name, "parent_context_query_v1") || !strcmp(name, "listener_summary_v1") || !strcmp(name, "attack_surface_task_v1") || edr_is_private_window_command(name) ||
       !strcmp(name, "alert_file_metadata_v1") || !strcmp(name, "collect_case_original_v1") ||
       !strcmp(name, "containment_observation_v2")) &&

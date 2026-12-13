@@ -2523,15 +2523,21 @@ if(SQLite3_FOUND AND OpenSSL_FOUND)
         $<TARGET_FILE:test_alert_window_signed_replay>)
       set_tests_properties(ordinary_history_${layout}_pages PROPERTIES TIMEOUT 30)
     endforeach()
-    add_test(NAME ordinary_history_trial_metadata COMMAND ${Python3_EXECUTABLE} -c
-      "import os,subprocess,sys,tempfile
+    foreach(scenario metadata edges)
+      add_test(NAME ordinary_history_trial_${scenario} COMMAND ${Python3_EXECUTABLE} -c
+        "import os,pathlib,subprocess,sys,tempfile
 for mode,compact,grow in [('0','0','0'),('text','0','0'),('1','1','0'),('1','direct','0'),('1','0','0'),('1','0','1'),('1','0','page')]:
     with tempfile.TemporaryDirectory() as d:
         env = {k:v for k,v in os.environ.items() if not k.startswith('EDR_')}
         env.update(EDR_TEST_HISTORY_SEGMENTS=mode,EDR_TEST_HISTORY_COMPACT=compact,EDR_TEST_HISTORY_GROW=grow)
-        subprocess.run([sys.argv[1],'--history-trial-metadata'],env=env,cwd=d,check=True)"
-      $<TARGET_FILE:test_alert_window_signed_replay>)
-    set_tests_properties(ordinary_history_trial_metadata PROPERTIES TIMEOUT 60)
+        subprocess.run([sys.argv[1],'--history-trial-${scenario}'],env=env,cwd=d,check=True)
+        if '${scenario}' == 'edges':
+            sizes = {p.name:p.stat().st_blocks*512 for p in pathlib.Path(d).glob('script-edges.db*')}
+            history = sum(v for k,v in sizes.items() if '.ordinary-history' in k)
+            print('layout',mode,compact,grow,'history_bytes',history,'cache_bytes',sum(sizes.values()),flush=True)"
+        $<TARGET_FILE:test_alert_window_signed_replay>)
+      set_tests_properties(ordinary_history_trial_${scenario} PROPERTIES TIMEOUT 60)
+    endforeach()
   endif()
   if(EDR_ENABLE_REGISTRY_CONTENT_PILOT AND NOT WIN32)
     # Portable test-only storage. Never set these for the non-Windows product.
@@ -2556,6 +2562,12 @@ for mode,compact,grow in [('0','0','0'),('text','0','0'),('1','1','0'),('1','dir
   add_test(NAME ordinary_history_signed_v2 COMMAND ${Python3_EXECUTABLE} -c
     "import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run([sys.argv[1], '--history-v2'],cwd=d.name,check=True)"
     $<TARGET_FILE:test_alert_window_signed_replay>)
+  foreach(selection windows edges)
+    add_test(NAME ordinary_history_v2_${selection} COMMAND ${Python3_EXECUTABLE} -c
+      "import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run([sys.argv[1], '--history-v2-${selection}'],cwd=d.name,check=True)"
+      $<TARGET_FILE:test_alert_window_signed_replay>)
+    set_tests_properties(ordinary_history_v2_${selection} PROPERTIES TIMEOUT 60)
+  endforeach()
   set_tests_properties(alert_window_history_contract ordinary_history_page_trial ordinary_history_signed_v2 PROPERTIES TIMEOUT 30)
   add_test(NAME alert_window_signed_gap_detail COMMAND ${Python3_EXECUTABLE} -c
     "import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run([sys.argv[1], '--gap-detail'],cwd=d.name,check=True)"

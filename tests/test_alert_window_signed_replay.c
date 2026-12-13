@@ -491,6 +491,7 @@ static void signed_window_gap_detail(void) {
 
 #include "ordinary_history_window_cases.h"
 #include "ordinary_history_v2_cases.h"
+#include "ordinary_history_edges_cases.h"
 
 #ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
 #include "alert_window_overlap_cases.h"
@@ -498,6 +499,10 @@ static void signed_window_gap_detail(void) {
 
 int main(int argc, char **argv) {
 #ifdef EDR_TEST_HISTORY_SEGMENTS
+  if (argc == 2 && !strcmp(argv[1], "--history-trial-edges")) {
+    history_trial_edges();
+    return 0;
+  }
   if (argc == 2 && !strcmp(argv[1], "--history-trial-metadata")) {
     history_trial_metadata();
     return 0;
@@ -521,6 +526,10 @@ int main(int argc, char **argv) {
 #endif
   if (argc == 2 && !strcmp(argv[1], "--history-v2-windows")) {
     history_v2_windows();
+    return 0;
+  }
+  if (argc == 2 && !strcmp(argv[1], "--history-v2-edges")) {
+    history_v2_edges();
     return 0;
   }
   if (argc == 2 && !strcmp(argv[1], "--history-v2-signed-input")) {

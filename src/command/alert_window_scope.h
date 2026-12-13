@@ -127,10 +127,13 @@ static inline int window_scope(const cJSON *request, EdrAlertWindowQuery *q) {
  * or reuse the +/-120 second alert authorization for ordinary history. */
 static inline int ordinary_page_scope(const cJSON *request, EdrOrdinaryHistoryPageQuery *out) {
   const cJSON *page = cJSON_GetObjectItemCaseSensitive(request, "history_page");
+  const cJSON *selection = cJSON_GetObjectItemCaseSensitive(page, "selection");
   uint64_t from, anchor, until, expires, first;
   if (!out || !cJSON_IsObject(request) || cJSON_GetArraySize(request) != 14 ||
-      !cJSON_IsObject(page) || cJSON_GetArraySize(page) != 7) return 0;
+      !cJSON_IsObject(page) || cJSON_GetArraySize(page) != (selection ? 8 : 7) ||
+      (selection && (!cJSON_IsString(selection) || strcmp(selection->valuestring, "edges_v1")))) return 0;
   memset(out, 0, sizeof(*out));
+  out->edges_v1 = selection != NULL;
   EdrAlertWindowQuery *q = &out->scope;
   q->tenant_id = window_string(request, "tenant_id");
   q->endpoint_id = window_string(request, "endpoint_id");
@@ -150,6 +153,7 @@ static inline int ordinary_page_scope(const cJSON *request, EdrOrdinaryHistoryPa
       !window_decimal(request, "source_time_ns", INT64_MAX, &anchor) ||
       !window_decimal(request, "until_ns", INT64_MAX, &until) ||
       from > anchor || until < anchor || until - from > UINT64_C(1800000000000) ||
+      (out->edges_v1 && (until != anchor || from == anchor || q->limit != 200)) ||
       !window_decimal(page, "expires_unix_ms", INT64_MAX, &expires) ||
       !window_uint(page, "consumed", 0, q->limit - 1, &out->consumed) ||
       !(out->snapshot_sha256 = window_string(page, "snapshot_sha256")) ||

@@ -174,14 +174,30 @@ static void ordinary_history_reclaim_locked(int trim_wal) {
   }
 }
 
-static const char ordinary_generation_sql[] =
-      "SELECT host_seq,event_type,source_event_id,first_ns,last_ns,coalesce_count,"
-      "path,old_path,cmdline,net_dst,net_dport,dns_query,reg_key,reg_op,task_path,logon_id "
-      "FROM ordinary_events "
-      "WHERE tenant_id=?1 AND endpoint_id=?2 AND pid=?3 "
-      "AND process_start_key=?4 AND process_creation_filetime_100ns=?5 "
-      "AND last_ns>=?6 AND first_ns<=?7 "
-      "ORDER BY first_ns ASC, host_seq ASC LIMIT ?8;";
+#define HISTORY_PROJECTION "host_seq,event_type,source_event_id,first_ns,last_ns,coalesce_count," \
+    "path,old_path,cmdline,net_dst,net_dport,dns_query,reg_key,reg_op,task_path,logon_id "
+#define HISTORY_GENERATION "FROM ordinary_events WHERE tenant_id=?1 AND endpoint_id=?2 AND pid=?3 " \
+    "AND process_start_key=?4 AND process_creation_filetime_100ns=?5 AND last_ns>=?6 AND first_ns<=?7 "
+static const char ordinary_generation_sql[] = "SELECT " HISTORY_PROJECTION HISTORY_GENERATION
+    "ORDER BY first_ns ASC, host_seq ASC LIMIT ?8;";
+
+/* One SQLite snapshot. Bound the candidate IDs before projecting any fields.
+ * The extra ID on the right detects an omitted middle even at exactly 201.
+ * Preserve a source at the alarm timestamp when a large tie would hide it.
+ * The result stays chronological, including when the two ends overlap. */
+static const char ordinary_edges_sql[] =
+    "WITH early AS (SELECT id " HISTORY_GENERATION "ORDER BY first_ns,host_seq LIMIT 100),"
+    "late AS (SELECT id " HISTORY_GENERATION "ORDER BY first_ns DESC,host_seq DESC LIMIT 101),"
+    "source AS (SELECT id " HISTORY_GENERATION
+        "AND first_ns=?7 AND source_event_id=?9 ORDER BY host_seq DESC LIMIT 1),"
+    "pool AS (SELECT id FROM early UNION SELECT id FROM late UNION SELECT id FROM source),"
+    "chosen AS (SELECT id FROM ordinary_events WHERE id IN (SELECT id FROM pool) "
+        "ORDER BY CASE WHEN id IN (SELECT id FROM early) THEN 0 "
+        "WHEN id IN (SELECT id FROM source) THEN 1 ELSE 2 END,first_ns DESC,host_seq DESC LIMIT ?8) "
+    "SELECT " HISTORY_PROJECTION ",(SELECT count(*) FROM pool)>?8 FROM ordinary_events "
+    "WHERE id IN (SELECT id FROM chosen) ORDER BY first_ns,host_seq;";
+#undef HISTORY_GENERATION
+#undef HISTORY_PROJECTION
 
 /* Restart before the first ordinary write must neither create a sidecar nor
  * run the writer's DDL/VACUUM. Prepare the exact projection without reading
@@ -755,10 +771,12 @@ static int ordinary_page_begin(const EdrOrdinaryHistoryPageQuery *page, AlertWin
   edr_sha256_init(hash);
   candidate_digest_text(hash, "edr.ordinary-history.v2");
   candidate_digest_text(hash, frozen);
+  if (page->edges_v1) candidate_digest_text(hash, "edges_v1");
   cJSON_free(frozen);
   candidate_digest_u64(hash, (uint64_t)page->expires_unix_ms);
   cJSON *cursor = cJSON_AddObjectToObject(scope, "history_page");
   if (!cursor || !manifest_add_u64_text(cursor, "expires_unix_ms", (uint64_t)page->expires_unix_ms) ||
+      (page->edges_v1 && !manifest_add_text(cursor, "selection", "edges_v1")) ||
       !manifest_add_u64(cursor, "consumed", page->consumed) ||
       !manifest_add_u64_text(cursor, "after_first_ns", (uint64_t)page->after_first_ns) ||
       !manifest_add_u64_text(cursor, "after_host_seq", page->after_host_seq) ||
@@ -860,7 +878,8 @@ static int ordinary_history_query_json(
       "AND (event_type IN (?3,?4,?5,?10,?11,?12,?13) OR (event_type=?9 AND process_start_key='0')) "
       "AND last_ns>=?6 AND first_ns<=?7 "
       "ORDER BY first_ns ASC, host_seq ASC LIMIT ?8;";
-  if (sqlite3_prepare_v2(db, host_query ? sql_host : ordinary_generation_sql,
+  int edges = page && page->edges_v1;
+  if (sqlite3_prepare_v2(db, host_query ? sql_host : edges ? ordinary_edges_sql : ordinary_generation_sql,
                          -1, &st, NULL) != SQLITE_OK) goto finish;
   bind_text(st, 1, tenant_id);
   bind_text(st, 2, endpoint_id);
@@ -880,9 +899,11 @@ static int ordinary_history_query_json(
   }
   sqlite3_bind_int64(st, 6, from_ns);
   sqlite3_bind_int64(st, 7, until_ns);
-  sqlite3_bind_int(st, 8, (int)limit + 1);
+  if (sqlite3_bind_int(st, 8, (int)limit + !edges) != SQLITE_OK ||
+      (edges && sqlite3_bind_text(st, 9, page->scope.source_event_id, -1, SQLITE_TRANSIENT) != SQLITE_OK))
+    goto finish;
 
-  int truncated = 0, byte_cut = 0, step;
+  int truncated = 0, byte_cut = 0, omitted = 0, step;
   uint32_t integrity_errors = 0u, scanned = 0;
   int64_t prior_first = 0;
   uint64_t prior_seq = 0;
@@ -893,6 +914,7 @@ static int ordinary_history_query_json(
       break;
     }
     ++scanned;
+    if (edges) omitted = sqlite3_column_int(st, 16);
     if (page) {
       if (alert_window_deadline_error(&read)) goto finish;
       if (!ordinary_page_storage_row(st, prior_first, prior_seq)) {
@@ -998,6 +1020,7 @@ static int ordinary_history_query_json(
   if (page) {
     uint8_t digest[EDR_SHA256_DIGEST_LEN];
     char snapshot[65];
+    truncated |= omitted;
     candidate_digest_u64(&hash, (uint64_t)truncated);
     edr_sha256_final(&hash, digest);
     hex_encode_bytes(digest, sizeof(digest), snapshot);
@@ -1098,6 +1121,8 @@ int edr_local_evidence_cache_query_ordinary_history_page_json(
       !parent_context_scope_text(q->endpoint_id, EDR_BR_ID_LEN) || q->pre_snapshot_sha256 || !edr_window_page_valid(q) ||
       q->include_gap_detail || q->include_coverage_gaps || q->remote_port ||
       q->from_ns > q->source_time_ns || q->source_time_ns > q->until_ns ||
+      (page->edges_v1 && (page->edges_v1 != 1 || q->until_ns != q->source_time_ns ||
+                          q->from_ns >= q->source_time_ns || q->limit != 200)) ||
       q->expires_unix_ms > page->expires_unix_ms || page->consumed >= q->limit ||
       q->max_bytes < 512 || q->max_bytes > EDR_ALERT_WINDOW_RESULT_LIMIT || cap <= q->max_bytes ||
       !page->snapshot_sha256 || !page->previous_task_id || !page->previous_result_sha256)

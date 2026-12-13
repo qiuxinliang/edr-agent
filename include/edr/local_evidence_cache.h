@@ -443,6 +443,8 @@ typedef struct {
   int64_t after_first_ns;
   uint64_t after_host_seq;
   const char *snapshot_sha256, *previous_task_id, *previous_result_sha256;
+  /* Opt-in, signed pre-window selection. Zero preserves the original prefix. */
+  int edges_v1;
 } EdrOrdinaryHistoryPageQuery;
 
 int edr_local_evidence_cache_query_ordinary_history_page_json(
