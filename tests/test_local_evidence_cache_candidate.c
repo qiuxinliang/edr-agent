@@ -15019,6 +15019,71 @@ static void test_phase2_ds6_ps4104_reassembly_and_history(void) {
 }
 
 #if defined(EDR_HAVE_SQLITE)
+static void test_ordinary_history_utf8_prefix(void) {
+  /* A complete U+4E2D at the v1 limit, a crossing at either byte cut,
+   * and malformed input that must never turn into a repaired prefix. */
+  static const struct {
+    size_t ascii, stored, projected;
+    const char *tail;
+  } cases[] = {
+    {2196, 2199, 2199, "\xe4\xb8\xad"},
+    {2198, 2201, 2198, "\xe4\xb8\xad"},
+    {4398, 4398, 2199, "\xe4\xb8\xad"},
+    {2198, 2201, 0, "\xe4\xb8!"}
+  };
+  const int64_t base = (int64_t)time(NULL) * INT64_C(1000000000);
+  char db[512], history[540], answer[8192];
+  EdrBehaviorRecord r;
+  init_record(&r, EDR_EVENT_SCRIPT_POWERSHELL);
+  set_record_generation(&r, 4104);
+  strcpy(r.tenant_id, "t-utf8");
+  strcpy(r.endpoint_id, "ep-utf8");
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  snprintf(history, sizeof(history), "%s.ordinary-history", db);
+  test_setenv("EDR_ORDINARY_HISTORY", "1");
+  edr_pt_cache_init();
+  assert(edr_local_evidence_cache_open(db, 16, 24) == 0);
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    snprintf(r.event_id, sizeof(r.event_id), "utf8-%u", (unsigned)i);
+    r.event_time_ns = base + (int64_t)i;
+    memset(r.cmdline, 'a', cases[i].ascii);
+    strcpy(r.cmdline + cases[i].ascii, cases[i].tail);
+    edr_local_evidence_cache_record_behavior(&r);
+  }
+  edr_local_evidence_cache_close();
+  assert(edr_local_evidence_cache_open(db, 16, 24) == 0);
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    char sql[128];
+    snprintf(sql, sizeof(sql), "SELECT length(CAST(cmdline AS BLOB)) FROM ordinary_events "
+             "WHERE source_event_id='utf8-%u'", (unsigned)i);
+    assert(sqlite_scalar_integer(history, sql) == (int64_t)cases[i].stored);
+    int64_t t = base + (int64_t)i;
+    int rc = edr_local_evidence_cache_query_ordinary_history_json(
+        r.tenant_id, r.endpoint_id, r.pid, r.process_start_key, r.process_creation_filetime_100ns,
+        t, t, 1, answer, sizeof(answer));
+    if (!cases[i].projected) {
+      assert(rc != 0 && !answer[0]);
+      continue;
+    }
+    assert(rc == 0);
+    cJSON *result = cJSON_Parse(answer);
+    cJSON *rows = cJSON_GetObjectItemCaseSensitive(result, "rows");
+    assert(cJSON_GetArraySize(rows) == 1);
+    const char *text = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(
+        cJSON_GetArrayItem(rows, 0), "cmdline"));
+    assert(text && strlen(text) == cases[i].projected);
+    assert(strspn(text, "a") == (cases[i].ascii < 2199 ? cases[i].ascii : 2199));
+    if (cases[i].projected > cases[i].ascii)
+      assert(!strcmp(text + cases[i].ascii, cases[i].tail));
+    cJSON_Delete(result);
+  }
+  edr_local_evidence_cache_close();
+  edr_pt_cache_shutdown();
+  test_unsetenv("EDR_ORDINARY_HISTORY");
+  cleanup_test_sqlite_path(history);
+  cleanup_test_sqlite_path(db);
+}
+
 static void test_ps4104_unverified_cache_identity(void) {
   const char *xml = "<Event><System><EventID>4104</EventID><Execution ProcessID='4104'/></System>"
       "<EventData><Data Name='ScriptBlockText'>Write-Host synthetic</Data>"
@@ -21007,6 +21072,7 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("context", test_phase1_ds2_ds3_ds4_cache_and_history());
   RUN_CACHE_CASE("context", test_phase2_ds5_dns_query_results_enrichment());
   RUN_CACHE_CASE("context", test_phase2_ds6_ps4104_reassembly_and_history());
+  RUN_CACHE_CASE("context", test_ordinary_history_utf8_prefix());
   RUN_CACHE_CASE("context", test_ps4104_unverified_cache_identity());
   RUN_CACHE_CASE("context", test_phase2_ds7_selective_dll_load_history());
   RUN_CACHE_CASE("context", test_phase2_ds8_prelock_file_id_binding());

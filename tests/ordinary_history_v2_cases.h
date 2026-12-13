@@ -38,7 +38,8 @@ static cJSON *history_v2_run(EVP_PKEY *key, cJSON *request, int64_t issued, int 
                              int export_page, const char *base, EdrCommandStateRecord *record) {
   const char *name = EDR_ORDINARY_HISTORY_COMMAND;
   char request_id[80], task[53];
-  make_investigation_ids(issued, request_id, task);
+  fixture_investigation_ids(issued, fixture_string(request, "tenant_id"), fixture_string(request, "alert_id"),
+                            request_id, task);
   const cJSON *cursor = cJSON_GetObjectItemCaseSensitive(request, "history_page");
   const char *parent = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(cursor, "previous_task_id"));
   if (!expected && parent && *parent) {
@@ -614,6 +615,108 @@ static void history_ps_signed(EVP_PKEY *key, EdrBehaviorRecord *r, EdrCommandSta
   cJSON_Delete(request);
 }
 
+/* Check exact, split-three-byte and split-four-byte cuts after a cold
+ * encrypted reopen. Complete pages may still contain only previews. */
+static void history_signed_utf8(EVP_PKEY *key, EdrBehaviorRecord *r, EdrCommandStateRecord *record) {
+  static const struct { size_t prefix; const char *suffix; size_t projected; } cases[] = {
+    {2045, "\xe4\xb8\xad!", 2048}, {2047, "\xe4\xb8\xad", 2047}, {2046, "\xf0\x9f\x8c\x90", 2046}
+  };
+  const char *path = "signed-utf8.db";
+  const int64_t t = history_pilot_now_ms() * INT64_C(1000000);
+  assert(!edr_local_evidence_cache_open_with_policy(path, 16, 1, 4));
+  for (unsigned i = 0; i < 3; ++i) {
+    history_actor(r, t - 2 + i, i);
+    r->type = EDR_EVENT_SCRIPT_POWERSHELL;
+    r->net_dport = 0;
+    r->net_dst[0] = 0;
+    memset(r->script_snippet, 'A' + i, cases[i].prefix);
+    strcpy(r->script_snippet + cases[i].prefix, cases[i].suffix);
+    edr_local_evidence_cache_record_behavior(r);
+  }
+  edr_local_evidence_cache_close();
+  assert(!edr_local_evidence_cache_open_with_policy(path, 16, 1, 4));
+  int64_t issued = history_pilot_now_ms();
+  cJSON *request = history_v2_request(t, issued);
+  history_v2_replace(request, "source_event_id", r->event_id);
+  cJSON *receipt = history_v2_run(key, request, issued, 0, 0, NULL, record);
+  const cJSON *rows = cJSON_GetObjectItemCaseSensitive(receipt, "rows");
+  assert(cJSON_GetArraySize(rows) == 3 && cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(receipt, "output_truncated")));
+  for (int i = 0; i < 3; ++i) {
+    const char *text = fixture_string(cJSON_GetArrayItem(rows, i), "cmdline");
+    assert(strlen(text) == cases[i].projected);
+    for (size_t j = 0; j < cases[i].prefix; ++j) assert(text[j] == 'A' + i);
+    if (!i) assert(!strcmp(text + cases[i].prefix, "\xe4\xb8\xad"));
+  }
+  cJSON_Delete(receipt);
+  cJSON_Delete(request);
+}
+
+/* Only for the private --p0-4104-sequence lab directory. Use the unique
+ * recorded candidate, never a replacement row or a wall-clock PID lookup.
+ * The alert ID belongs to the test analyst, not the source event. */
+static void history_native_script(int encrypted) {
+  const char *path = "ps4104-cache.db";
+  EdrConfig cfg = {0};
+  strcpy(cfg.agent.tenant_id, "tenant-command-fact");
+  strcpy(cfg.agent.endpoint_id, "ep-command-fact");
+  sqlite3 *db = NULL;
+  sqlite3_stmt *st = NULL;
+  assert(sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK);
+  assert(sqlite3_prepare_v2(db,
+      "SELECT c.pid,c.process_start_key,c.process_creation_filetime_100ns,c.event_time_ns,"
+      "c.context_post_until_ns,a.manifest_json FROM p0_candidates c JOIN artifacts a "
+      "USING(candidate_id,tenant_id,endpoint_id) WHERE c.tenant_id=? AND c.endpoint_id=? "
+      "AND a.artifact_type='p0_context_bundle'", -1, &st, NULL) == SQLITE_OK);
+  assert(sqlite3_bind_text(st, 1, cfg.agent.tenant_id, -1, SQLITE_STATIC) == SQLITE_OK &&
+         sqlite3_bind_text(st, 2, cfg.agent.endpoint_id, -1, SQLITE_STATIC) == SQLITE_OK &&
+         sqlite3_step(st) == SQLITE_ROW);
+  int64_t t = sqlite3_column_int64(st, 3), until = sqlite3_column_int64(st, 4);
+  int64_t pid = sqlite3_column_int64(st, 0);
+  cJSON *manifest = cJSON_Parse((const char *)sqlite3_column_text(st, 5));
+  double pre = cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(manifest, "pre_window_s"));
+  assert(pid > 0 && pid <= UINT32_MAX && pre >= 1 && pre <= 1800 && pre == (int)pre &&
+         t > 1800 * HISTORY_NS && until > t && until - t <= (1800 - (int)pre) * HISTORY_NS);
+  int64_t issued = history_pilot_now_ms();
+  cJSON *request = history_v2_request(t, issued);
+  history_v2_replace(request, "tenant_id", cfg.agent.tenant_id);
+  history_v2_replace(request, "endpoint_id", cfg.agent.endpoint_id);
+  history_v2_replace(request, "alert_id", "lab-4104");
+  history_v2_replace(request, "source_event_id", fixture_string(manifest, "source_event_id"));
+  history_v2_replace(request, "process_start_key", (const char *)sqlite3_column_text(st, 1));
+  history_v2_replace(request, "process_creation_filetime_100ns", (const char *)sqlite3_column_text(st, 2));
+  assert(cJSON_SetNumberValue(cJSON_GetObjectItemCaseSensitive(request, "pid"), pid) == pid);
+  char decimal[32];
+  snprintf(decimal, sizeof(decimal), "%lld", (long long)(t - (int64_t)pre * HISTORY_NS));
+  history_v2_replace(request, "from_ns", decimal);
+  snprintf(decimal, sizeof(decimal), "%lld", (long long)until);
+  history_v2_replace(request, "until_ns", decimal);
+  cJSON_Delete(manifest);
+  assert(sqlite3_step(st) == SQLITE_DONE && !sqlite3_finalize(st) && !sqlite3_close(db));
+
+  history_v2_configure(&cfg);
+  if (!encrypted) assert(!test_env("EDR_EVIDENCE_FIELD_ENCRYPT", "0"));
+  assert(!edr_local_evidence_cache_open(path, 16, 24));
+  EVP_PKEY *key = test_signer();
+  EdrCommandStateRecord *record = calloc(1, sizeof(*record));
+  assert(key && record);
+  start_replay_executor();
+  cJSON *receipt = history_v2_run(key, request, issued, encrypted ? 0 : 6, encrypted, NULL, record);
+  if (encrypted) {
+    assert(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(receipt, "rows")) == 3 &&
+           cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(receipt, "output_truncated")) &&
+           cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(receipt, "integrity_errors")) == 0);
+  }
+  printf("native-script exit=%d rows=%d\n", record->exit_code,
+         cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(receipt, "rows")));
+  cJSON_Delete(receipt);
+  cJSON_Delete(request);
+  assert(edr_command_executor_shutdown_timeout(1000));
+  edr_local_evidence_cache_close();
+  edr_command_bind_config(NULL);
+  EVP_PKEY_free(key);
+  free(record);
+}
+
 static void test_ordinary_v2(const char *base, int export_pages) {
   EdrConfig cfg = {0};
   strcpy(cfg.agent.tenant_id, "t");
@@ -664,6 +767,8 @@ static void test_ordinary_v2(const char *base, int export_pages) {
     history_v2_limit(key, r, record, t);
     edr_local_evidence_cache_close();
     history_ps_signed(key, r, record);
+    edr_local_evidence_cache_close();
+    history_signed_utf8(key, r, record);
   }
   cJSON_Delete(request);
   edr_local_evidence_cache_close();

@@ -1,5 +1,6 @@
 /* Test process only. One controlled 4104 observation per private case directory.
  * There is no shell, script execution, Windows process lookup or live transport. */
+#include "edr/command_result_json.h"
 #include "edr/egress_request_policy.h"
 #include <errno.h>
 
@@ -84,6 +85,81 @@ static void script_lab_rule(void) {
   assert(edr_p0_rule_ir_validate_candidate_path(path));
 }
 
+static const char *script_history_rows(cJSON *rows, const char *event_id,
+                                       cJSON *ids, cJSON *hashes, cJSON *sizes) {
+  cJSON *row;
+  const char *text = NULL;
+  cJSON_ArrayForEach(row, rows) {
+    const char *id = script_text(row, "source_event_id");
+    const char *command = script_text(row, "cmdline");
+    size_t bytes = strlen(command);
+    char hash[65];
+    assert(!edr_sha256_hex((const uint8_t *)command, bytes, hash));
+    assert(cJSON_AddItemToArray(ids, cJSON_CreateString(id)));
+    assert(cJSON_AddItemToArray(hashes, cJSON_CreateString(hash)));
+    assert(cJSON_AddItemToArray(sizes, cJSON_CreateNumber((double)bytes)));
+    if (!strcmp(id, event_id)) {
+      assert(!text);
+      text = command;
+    }
+  }
+  return text;
+}
+
+/* Storage-reader fixture only. It has neither a signed command nor a
+ * platform case. The source ID also labels this local first-page query. */
+static void script_v2_read(const EdrBehaviorRecord *source, int64_t from, int64_t until,
+                           cJSON *report, const char *name) {
+  EdrOrdinaryHistoryPageQuery page = {0};
+  EdrAlertWindowQuery *q = &page.scope;
+  q->kind = EDR_ORDINARY_HISTORY_COMMAND;
+  q->tenant_id = source->tenant_id;
+  q->endpoint_id = source->endpoint_id;
+  q->alert_id = q->source_event_id = source->event_id;
+  q->pid = source->pid;
+  q->process_start_key = source->process_start_key;
+  q->process_creation_filetime_100ns = source->process_creation_filetime_100ns;
+  q->source_time_ns = source->event_time_ns;
+  q->from_ns = from;
+  q->until_ns = until;
+  q->max_bytes = EDR_ALERT_WINDOW_RESULT_LIMIT;
+  q->limit = 200;
+  q->expires_unix_ms = until / 1000000 + 60000;
+  page.expires_unix_ms = until / 1000000 + 300000;
+  page.snapshot_sha256 = page.previous_task_id = page.previous_result_sha256 = "";
+  char body[EDR_ALERT_WINDOW_RESULT_LIMIT + 1];
+  int rc = edr_local_evidence_cache_query_ordinary_history_page_json(&page, body, sizeof(body));
+  cJSON *result = cJSON_AddObjectToObject(report, name);
+  cJSON_AddNumberToObject(result, "rc", rc);
+  cJSON_AddNumberToObject(result, "wire_bytes", (double)strlen(body));
+  cJSON *ids = cJSON_AddArrayToObject(result, "ids");
+  cJSON *hashes = cJSON_AddArrayToObject(result, "sha256");
+  cJSON *sizes = cJSON_AddArrayToObject(result, "bytes");
+  if (rc) {
+    assert(!body[0]);
+    return;
+  }
+  cJSON *response = cJSON_Parse(body);
+  cJSON *rows = cJSON_GetObjectItemCaseSensitive(response, "rows");
+  cJSON *flag = cJSON_GetObjectItemCaseSensitive(response, "output_truncated");
+  assert(cJSON_IsArray(rows) && cJSON_IsBool(flag));
+  assert(!strcmp(script_text(response, "schema"), "edr.ordinary-history.v2"));
+  assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(response, "absence_is_evidence")));
+  assert(!script_number(response, "integrity_errors"));
+  cJSON_AddStringToObject(result, "snapshot_sha256", script_text(response, "snapshot_sha256"));
+  cJSON_AddBoolToObject(result, "output_truncated", cJSON_IsTrue(flag));
+  script_history_rows(rows, source->event_id, ids, hashes, sizes);
+  cJSON_Delete(response);
+}
+
+static void script_v2_step(const EdrBehaviorRecord *r, int index, cJSON *out, int reopen) {
+  int64_t t = r[index].event_time_ns;
+  script_v2_read(&r[index], t, t, out, reopen ? "reopened_v2_single" : "v2_single");
+  /* From the second observation on, anchor the growing range to the
+   * middle 512-byte alert, including its original pre-event. */
+  script_v2_read(&r[index ? 1 : 0], r->event_time_ns, t, out, reopen ? "reopened_v2_range" : "v2_range");
+}
+
 static void script_history(const EdrBehaviorRecord *r, int64_t start, cJSON *report, int reopen) {
   char body[16384];
   cJSON *ids = cJSON_AddArrayToObject(report, reopen ? "reopened_history_ids" : "history_ids");
@@ -96,22 +172,7 @@ static void script_history(const EdrBehaviorRecord *r, int64_t start, cJSON *rep
   cJSON *response = rc ? NULL : cJSON_Parse(body);
   cJSON *rows = cJSON_GetObjectItemCaseSensitive(response, "rows");
   assert(rc || cJSON_IsArray(rows));
-  cJSON *row;
-  const char *text = NULL;
-  cJSON_ArrayForEach(row, rows) {
-    const char *id = script_text(row, "source_event_id");
-    const char *command = script_text(row, "cmdline");
-    size_t bytes = strlen(command);
-    char hash[65];
-    assert(!edr_sha256_hex((const uint8_t *)command, bytes, hash));
-    assert(cJSON_AddItemToArray(ids, cJSON_CreateString(id)));
-    assert(cJSON_AddItemToArray(hashes, cJSON_CreateString(hash)));
-    assert(cJSON_AddItemToArray(sizes, cJSON_CreateNumber((double)bytes)));
-    if (!strcmp(id, r->event_id)) {
-      assert(!text);
-      text = command;
-    }
-  }
+  const char *text = script_history_rows(rows, r->event_id, ids, hashes, sizes);
   if (!reopen) {
     cJSON_AddNumberToObject(report, "ordinary", text != NULL);
     cJSON_AddNumberToObject(report, "ordinary_exact", text && !strcmp(text, r->script_snippet));
@@ -290,11 +351,17 @@ static int test_p0_script_flow(const char *mode, int sequence) {
   edr_p0_rule_register_projection_authority();
   assert(edr_p0_rule_source_only_recover_after_queue_open() == 1);
   cJSON *report = cJSON_CreateArray();
-  for (int i = 0; i < count; ++i)
-    assert(cJSON_AddItemToArray(report, script_step(mode, &r[i], r->event_time_ns)));
+  for (int i = 0; i < count; ++i) {
+    cJSON *step = script_step(mode, &r[i], r->event_time_ns);
+    script_v2_step(r, i, step, 0);
+    assert(cJSON_AddItemToArray(report, step));
+  }
   edr_storage_queue_close();
   edr_local_evidence_cache_close();
   assert(!edr_local_evidence_cache_open(script_cache, 16, 24));
+  /* Probe the cold v2 reader before any v1 query can open the sidecar. */
+  for (int i = 0; i < count; ++i)
+    script_v2_step(r, i, cJSON_GetArrayItem(report, i), 1);
   for (int i = 0; i < count; ++i)
     script_history(&r[i], r->event_time_ns, cJSON_GetArrayItem(report, i), 1);
   edr_local_evidence_cache_close();

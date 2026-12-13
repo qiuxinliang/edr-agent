@@ -164,6 +164,22 @@ static int evidence_field_crypto_ensure_key_locked(void) {
 }
 #endif
 
+/* Only move an existing byte cut on well-formed input. Do not repair
+ * malformed source bytes or reinterpret authenticated historical fields. */
+static size_t evidence_field_prefix(const char *text, size_t len, size_t limit) {
+  if (len <= limit) return len;
+  if (edr_utf8_text_valid(text, len)) {
+    while (limit && ((unsigned char)text[limit] & 0xc0u) == 0x80u) --limit;
+  }
+  return limit;
+}
+
+static void evidence_field_copy_text(char *out, size_t cap, const char *text) {
+  size_t len = evidence_field_prefix(text, strlen(text), cap - 1u);
+  memcpy(out, text, len);
+  out[len] = '\0';
+}
+
 static int evidence_field_encrypt_locked(const char *field_name, uint64_t host_seq,
                                          const char *tenant_id, const char *endpoint_id,
                                          const char *plaintext, char *out, size_t cap) {
@@ -171,7 +187,7 @@ static int evidence_field_encrypt_locked(const char *field_name, uint64_t host_s
   out[0] = '\0';
   if (!plaintext || !plaintext[0]) return 0;
   if (!evidence_field_crypto_enabled()) {
-    snprintf(out, cap, "%s", plaintext);
+    evidence_field_copy_text(out, cap, plaintext);
     return 0;
   }
 #if !defined(EDR_HAVE_FIELD_AES_GCM)
@@ -184,7 +200,7 @@ static int evidence_field_encrypt_locked(const char *field_name, uint64_t host_s
   if (evidence_field_crypto_ensure_key_locked() != 1) return -1;
   size_t pt_len = strlen(plaintext);
   if (pt_len > 2048u) {
-    pt_len = 2048u;
+    pt_len = evidence_field_prefix(plaintext, pt_len, 2048u);
     s_field_crypto.encrypt_truncations++;
   }
   uint8_t iv[12], tag[16], ct[2048];
@@ -235,7 +251,7 @@ static int evidence_field_decrypt_locked(const char *field_name, uint64_t host_s
   out[0] = '\0';
   if (!stored || !stored[0]) return 0;
   if (strncmp(stored, "enc:v1:", 7u) != 0) {
-    snprintf(out, cap, "%s", stored);
+    evidence_field_copy_text(out, cap, stored);
     return 0;
   }
 #if !defined(EDR_HAVE_FIELD_AES_GCM)

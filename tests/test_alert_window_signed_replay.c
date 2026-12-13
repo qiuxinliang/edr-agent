@@ -100,14 +100,19 @@ static void make_request(int64_t anchor) {
 
 /* Match cachedInvestigationTaskID's JSON array and 24-byte SHA-256 prefix.
  * Keep the synthetic UUID stable while deriving its time and task from this run. */
-static void make_investigation_ids(int64_t issued_ms, char request_id[80], char task_id[53]) {
+static void fixture_investigation_ids(int64_t issued_ms, const char *tenant, const char *alert,
+                                      char request_id[80], char task_id[53]) {
   char seed[256], digest[65];
   int n = snprintf(request_id, 80, "lcq1.%lld.69c92518-3a30-4201-a51a-081303e114bd", (long long)issued_ms);
   assert(n > 0 && n < 80);
-  n = snprintf(seed, sizeof(seed), "[\"edr.local-cache-investigation.v1\",\"t\",\"a\",\"synthetic-analyst\",\"%s\"]",
-               request_id);
+  n = snprintf(seed, sizeof(seed), "[\"edr.local-cache-investigation.v1\",\"%s\",\"%s\",\"synthetic-analyst\",\"%s\"]",
+               tenant, alert, request_id);
   assert(n > 0 && (size_t)n < sizeof(seed) && edr_sha256_hex((const uint8_t *)seed, (size_t)n, digest) == 0);
   assert(snprintf(task_id, 53, "lcq-%.48s", digest) == 52);
+}
+
+static void make_investigation_ids(int64_t issued_ms, char request_id[80], char task_id[53]) {
+  fixture_investigation_ids(issued_ms, "t", "a", request_id, task_id);
 }
 
 /* Materialize the owner, its actual edge and a recycled PID through the same
@@ -492,6 +497,11 @@ static void signed_window_gap_detail(void) {
 #endif
 
 int main(int argc, char **argv) {
+  if (argc == 3 && !strcmp(argv[1], "--history-v2-native-script") &&
+      (!strcmp(argv[2], "encrypted") || !strcmp(argv[2], "clear"))) {
+    history_native_script(!strcmp(argv[2], "encrypted"));
+    return 0;
+  }
 #ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
   if (argc == 2 && !strcmp(argv[1], "--overlap")) {
     overlap_test();
