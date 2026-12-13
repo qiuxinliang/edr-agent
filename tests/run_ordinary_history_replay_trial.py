@@ -1,4 +1,4 @@
-"""Check signed investigations across synthetic retries or distinct preview workloads."""
+"""Check signed investigations across retries, preview workloads and 4104 projections."""
 import argparse
 import json
 import os
@@ -19,6 +19,13 @@ LAYOUTS = {
     "paged": ("1", "0", "page"),
 }
 PROFILES = ("short", "typical", "mixed", "entropy")
+# Distinct script bodies, ScriptBlockIds and projected fields. These are
+# different from the number of execution identities, always 112 in this trial.
+XML_PROFILES = {
+    "xml-distinct": (1, 112, 112),
+    "xml-stable": (1, 1, 1),
+    "xml-varied": (112, 1, 112),
+}
 LEVELS = (0, 1, 3, 5)
 
 
@@ -79,9 +86,26 @@ def run(exe, layout, mode, *args, profile=None, level=0):
                 raise ValueError("invalid profile byte or read accounting")
             if not level and (values["encoded"] != values["plain"] or values["packed"] or values["expanded"]):
                 raise ValueError("non-compressing control used compression")
-            if level and profile == "typical" and not (values["packed"] and values["expanded"]
-                                                       and values["encoded"] < values["plain"]):
-                raise ValueError("typical preview workload did not exercise the compressed reader")
+            if level and (profile == "typical" or profile in XML_PROFILES):
+                if not (values["packed"] and values["expanded"] and values["encoded"] < values["plain"]):
+                    raise ValueError(f"{profile} did not exercise the compressed reader")
+            if profile in XML_PROFILES:
+                line, = (s for s in result.stdout.splitlines() if s.startswith("projection "))
+                counts = dict(field.split("=") for field in line.split()[1:])
+                observed = tuple(int(counts[k]) for k in ("bodies", "blocks", "previews"))
+                if int(counts["rows"]) != values["rows"] or observed != XML_PROFILES[profile]:
+                    raise ValueError(f"{profile} changed body, block or preview identity: {observed}")
+                bodies, blocks, previews = observed
+                # Each fixture has either all-equal fields or all-distinct
+                # fields. This is a payload bound, never allocated space saved.
+                duplicate_bytes = 0
+                if previews == 1:
+                    width, remainder = divmod(values["encoded"], values["rows"])
+                    if remainder:
+                        raise ValueError("identical fields have inconsistent encoded lengths")
+                    duplicate_bytes = values["encoded"] - width
+                values.update(script_bodies=bodies, script_blocks=blocks, distinct_previews=previews,
+                              duplicate_payload_bytes=duplicate_bytes)
             if layout == "control":
                 del values["reads"], values["expanded"]  # no decoder instrumentation on this path
             values["index_bytes"] = sizes[base + suffix]
@@ -123,7 +147,8 @@ def main():
     parser.add_argument("--rounds", type=int, default=1, choices=range(1, 11))
     parser.add_argument("--layouts", nargs="+", choices=LAYOUTS)
     parser.add_argument("--profiles", nargs="*", metavar="PROFILE",
-                        help="112 distinct previews without ingress retries (default all: short typical mixed entropy)")
+                        help="112 events without retries (default: short typical mixed entropy; "
+                             "optional 4104 projections: xml-distinct xml-stable xml-varied)")
     parser.add_argument("--levels", nargs="+", type=int, choices=LEVELS, help="Zstd trial levels for --profiles")
     args = parser.parse_args()
     exe = args.exe.resolve(strict=True)
@@ -131,8 +156,10 @@ def main():
         profiles = args.profiles or PROFILES
         layouts = args.layouts or ("direct", "paged")
         levels = args.levels or LEVELS
-        if any(p not in PROFILES for p in profiles) or any(l not in ("control", "direct", "paged") for l in layouts):
-            parser.error("--profiles accepts short, typical, mixed or entropy with control/direct/paged only")
+        if any(p not in PROFILES and p not in XML_PROFILES for p in profiles):
+            parser.error("unknown profile, choose from " + ", ".join((*PROFILES, *XML_PROFILES)))
+        if any(l not in ("control", "direct", "paged") for l in layouts):
+            parser.error("--profiles requires control, direct or paged layouts")
         if "control" in layouts and 0 not in levels:
             parser.error("control requires level 0")
         if any(len(set(items)) != len(items) for items in (profiles, layouts, levels)):

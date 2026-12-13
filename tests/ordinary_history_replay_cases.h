@@ -307,6 +307,61 @@ static size_t replay_profile_preview(ReplayPreview out, const char *profile, uns
   return (size_t)n;
 }
 
+/* Only the preview comes from the XML decoder. The ingress fixture keeps its
+ * 112 independent source IDs and timestamps, even for a repeated block. */
+static uint64_t replay_xml_previews(ReplayPreview *previews, const char *profile,
+                                    EdrBehaviorRecord *r) {
+  int distinct = !strcmp(profile, "xml-distinct"), varied = !strcmp(profile, "xml-varied");
+  assert(distinct || varied || !strcmp(profile, "xml-stable"));
+  EdrPs4104Reassembler reasm;
+  edr_ps4104_reassembler_init(&reasm);
+  reasm.resolve_generation = history_ps_generation;
+  ReplayPreview *bodies = calloc(112, sizeof(*bodies));
+  assert(bodies);
+  char blocks[112][37];
+  unsigned body_count = 0, block_count = 0, preview_count = 0;
+  uint64_t bytes = 0;
+  for (unsigned i = 0; i < 112; ++i) {
+    size_t len = replay_profile_preview(bodies[i], "typical", varied ? i : 0);
+    assert(!strpbrk(bodies[i], "<&"));
+    assert(snprintf(blocks[i], sizeof(blocks[i]), "09394c08-e61c-4745-a137-%012u", distinct ? i : 0) == 36);
+    char xml[3072];
+    int n = snprintf(xml, sizeof(xml),
+        "<Event><System><EventID>4104</EventID><Execution ProcessID='42'/></System>"
+        "<EventData><Data Name='ScriptBlockId'>%s</Data>"
+        "<Data Name='ScriptBlockText'>%s</Data></EventData></Event>", blocks[i], bodies[i]);
+    assert(n > 0 && (size_t)n < sizeof(xml));
+    EdrEventSlot slot;
+    assert(edr_ps4104_process_xml(&reasm, xml, HISTORY_PS_TIME, 1000 + i, &slot) == 1);
+    edr_behavior_from_slot(&slot, r);
+    assert(r->type == EDR_EVENT_SCRIPT_POWERSHELL && r->pid == 42 &&
+           r->process_start_key == UINT64_MAX && r->process_creation_filetime_100ns == HISTORY_BIRTH &&
+           !strcmp(r->process_generation_source, "process_tree_cache_verified"));
+    const char *text = r->cmdline[0] ? r->cmdline : r->script_snippet;
+    ReplayPreview normalized;
+    edr_etw1_sanitize_value(normalized, sizeof(normalized), bodies[i]);
+    assert(strlen(text) < sizeof(*previews) && !strncmp(text, normalized, len) &&
+           strstr(text + len, "scriptblock_id=") && strstr(text + len, blocks[i]));
+    strcpy(previews[i], text);
+    bytes += strlen(text);
+    int new_body = 1, new_block = 1, new_preview = 1;
+    for (unsigned j = 0; j < i; ++j) {
+      if (!strcmp(bodies[i], bodies[j])) new_body = 0;
+      if (!strcmp(blocks[i], blocks[j])) new_block = 0;
+      if (!strcmp(previews[i], previews[j])) new_preview = 0;
+    }
+    body_count += new_body;
+    block_count += new_block;
+    preview_count += new_preview;
+  }
+  free(bodies);
+  edr_ps4104_reassembler_shutdown(&reasm);
+  assert(body_count == (varied ? 112u : 1u) && block_count == (distinct ? 112u : 1u) &&
+         preview_count == (varied || distinct ? 112u : 1u));
+  printf("projection rows=112 bodies=%u blocks=%u previews=%u\n", body_count, block_count, preview_count);
+  return bytes;
+}
+
 typedef struct { uint64_t rows, plain, encoded, packed, reads, expanded; } ReplayStats;
 
 static ReplayStats replay_profile_stats(void) {
@@ -441,9 +496,13 @@ static void history_trial_ingress(int copies, int64_t t) {
     assert(copies == 1 && !enabled);
     previews = calloc(112, sizeof(*previews));
     assert(previews);
-    for (unsigned i = 0; i < 112; ++i) {
-      input += replay_profile_preview(previews[i], profile, i);
-      for (unsigned j = 0; j < i; ++j) assert(strcmp(previews[i], previews[j]));
+    if (!strncmp(profile, "xml-", 4)) {
+      input = replay_xml_previews(previews, profile, r);
+    } else {
+      for (unsigned i = 0; i < 112; ++i) {
+        input += replay_profile_preview(previews[i], profile, i);
+        for (unsigned j = 0; j < i; ++j) assert(strcmp(previews[i], previews[j]));
+      }
     }
   }
   uint64_t worst = 0;

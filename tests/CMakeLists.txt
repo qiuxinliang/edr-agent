@@ -2529,6 +2529,9 @@ if(SQLite3_FOUND AND OpenSSL_FOUND)
     add_test(NAME ordinary_history_preview_profiles COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/run_ordinary_history_replay_trial.py $<TARGET_FILE:test_alert_window_signed_replay>
       --profiles --layouts control direct paged --levels 0 1)
+    add_test(NAME ordinary_history_4104_projections COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/run_ordinary_history_replay_trial.py $<TARGET_FILE:test_alert_window_signed_replay>
+      --profiles xml-distinct xml-stable xml-varied --layouts control direct paged --levels 0 1)
     add_test(NAME ordinary_history_preview_format COMMAND ${Python3_EXECUTABLE} -c
       "import os,subprocess,sys,tempfile
 for layout in ['direct','segment']:
@@ -2539,7 +2542,8 @@ for layout in ['direct','segment']:
         with tempfile.TemporaryDirectory() as d:
             subprocess.run([sys.argv[1],'--history-'+test],env=env,cwd=d,check=True,timeout=30)"
       $<TARGET_FILE:test_alert_window_signed_replay>)
-    set_tests_properties(ordinary_history_preview_profiles ordinary_history_preview_format PROPERTIES TIMEOUT 90)
+    set_tests_properties(ordinary_history_preview_profiles ordinary_history_4104_projections
+      ordinary_history_preview_format PROPERTIES TIMEOUT 90)
     foreach(scenario metadata edges)
       add_test(NAME ordinary_history_trial_${scenario} COMMAND ${Python3_EXECUTABLE} -c
         "import os,pathlib,subprocess,sys,tempfile
