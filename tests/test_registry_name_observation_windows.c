@@ -90,6 +90,7 @@ static void check(const WCHAR *name, const WCHAR *alias, uint8_t observation,
   slot.size=(uint32_t)edr_tdh_build_slot_payload_observed(&event,"kreg",slot.data,
       sizeof(slot.data),slot.type,&slot.registry_name_observation);
   assert(slot.size>0); assert(slot.registry_name_observation==observation);
+  assert(!strstr((char *)slot.data,"regop=delete_value"));
   edr_behavior_from_slot(&slot,&r);
   assert(r.pid==42 && prior.pid==42);
   if(expected) assert(strcmp(r.reg_value_name,expected)==0);
@@ -139,12 +140,18 @@ int main(void) {
   check(L"same",L"same",EDR_REG_NAME_OBSERVED,"same");
   check(L"first",L"other",EDR_REG_NAME_CONFLICT,NULL);
   check(L"bad\nname",NULL,EDR_REG_NAME_LOSS,NULL);
+  /* A valid alias cannot repair a malformed primary name or inject an operation. */
+  check(L"bad\nregop=delete_value",L"fallback",EDR_REG_NAME_LOSS,"");
   const WCHAR invalid[]={0xd800,0};
   check(invalid,NULL,EDR_REG_NAME_LOSS,NULL);
   /* Numeric-looking UTF-16 names must never share the TDH integer path. */
   check(L"1234",NULL,EDR_REG_NAME_OBSERVED,"1234");
   WCHAR huge[1025]; for(size_t i=0;i<1024;i++) huge[i]=L'x'; huge[1024]=0;
   check(huge,NULL,EDR_REG_NAME_LOSS,NULL);
+  /* The UTF-16 property fits, but its UTF-8 representation does not. */
+  for(size_t i=0;i<200;i++) huge[i]=0x4e2d;
+  huge[200]=0;
+  check(huge,NULL,EDR_REG_NAME_LOSS,"");
   EVENT_RECORD event={0}; uint8_t bytes[4096], observation=99;
   event.EventHeader.ProviderId=EDR_ETW_GUID_KERNEL_REGISTRY;
   event.EventHeader.EventDescriptor.Opcode=6;
@@ -156,6 +163,15 @@ int main(void) {
   assert(observation==EDR_REG_NAME_UNKNOWN);
   assert(edr_tdh_build_slot_payload_observed(&event,"kreg",bytes,16,
       EDR_EVENT_REG_SET_VALUE,&observation)==0);
+  /* A valid name may still exceed the remaining payload. Preserve key and loss. */
+  for(size_t i=0;i<200;i++) huge[i]=L'A';
+  s_count=0;
+  add(L"KeyName",key,sizeof(key)); add(L"ValueName",huge,201*sizeof(WCHAR));
+  assert(edr_tdh_build_slot_payload_observed(&event,"kreg",bytes,320,
+      EDR_EVENT_REG_SET_VALUE,&observation)>0);
+  assert(observation==EDR_REG_NAME_LOSS && !strstr((char *)bytes,"regname="));
+  assert(strstr((char *)bytes,"regkey=\\REGISTRY\\MACHINE\\Software\\EDRLab\n"));
+  assert(strstr((char *)bytes,"source_truncated_fields=source.reg_value_name\n"));
   puts("registry observation decoder: PASS"); return 0;
 }
 
