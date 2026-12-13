@@ -71,19 +71,22 @@ static void script_test_env(const char *k, const char *value) {
 
 /* Same isolated parser contract as test_p0_rule_ir_exclusions. Never write to
  * the provided production bundle or register the lab rule outside this run. */
-static void script_lab_rule(void) {
+static void script_lab_rule(int pair) {
   const char *path = "ps4104-lab.json";
   FILE *f = fopen(path, "wbx");
   assert(f);
   int n = fprintf(f,
     "{\"kind\":\"" EDR_P0_RULE_IR_BUNDLE_KIND "\",\"ir_schema_version\":%u,"
-    "\"rules_bundle_version\":\"synthetic-4104\",\"rule_count\":1,"
+    "\"rules_bundle_version\":\"synthetic-4104\",\"rule_count\":%d,"
     "\"sensor_interest_manifest_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
     "\"sensor_interest_manifest_hash_mode\":\"raw-json-v1-p0-artifact-sha256-zeroed\","
     "\"rules\":[{\"effect\":\"security_alert\",\"id\":\"R-LAB-4104\","
     "\"event_type\":\"script_powershell\","
-    "\"condition\":{\"command_regex_any\":[\"EDR4104[0-9a-fA-F]{32}\"]}}]}",
-    EDR_P0_RULE_IR_SCHEMA_VERSION);
+    "\"condition\":{\"command_regex_any\":[\"EDR4104[0-9a-fA-F]{32}\"]}}%s]}",
+    EDR_P0_RULE_IR_SCHEMA_VERSION, pair ? 2 : 1,
+    pair ? ",{\"effect\":\"security_alert\",\"id\":\"R-LAB-4104-B\","
+           "\"event_type\":\"script_powershell\","
+           "\"condition\":{\"command_regex_any\":[\"# x{62}EDR4104\"]}}" : "");
   assert(n > 0 && !fclose(f));
   script_test_env("EDR_P0_IR_PATH", path);
   assert(edr_p0_rule_ir_validate_candidate_path(path));
@@ -223,19 +226,7 @@ static int script_detail_has(const char *detail, const char *token, size_t lengt
   return strstr(detail, bounded) != NULL;
 }
 
-static void script_deliver(const char *path, const EdrBehaviorRecord *r, cJSON *report) {
-  sqlite3 *db = read_queue(path);
-  sqlite3_stmt *st = NULL;
-  assert(sqlite3_prepare_v2(db, "SELECT payload FROM event_queue WHERE status='pending'",
-                            -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW);
-  expected_size = (size_t)sqlite3_column_bytes(st, 0);
-  assert(expected_size > 16);
-  expected_wire = malloc(expected_size);
-  assert(expected_wire);
-  memcpy(expected_wire, sqlite3_column_blob(st, 0), expected_size);
-  assert(sqlite3_step(st) == SQLITE_DONE);
-  sqlite3_finalize(st);
-  sqlite3_close(db);
+static void script_frame(const EdrBehaviorRecord *r, cJSON *report, int pair) {
   char reason[160];
   assert(edr_egress_batch_validate(expected_wire, 12u, expected_wire + 12u, expected_size - 12u,
                                    reason, sizeof(reason)));
@@ -251,7 +242,8 @@ static void script_deliver(const char *path, const EdrBehaviorRecord *r, cJSON *
          ev->process_creation_filetime_100ns == r->process_creation_filetime_100ns &&
          !strcmp(ev->process_generation_source, r->process_generation_source));
   const char *rule = script_text(subject, "rule_id");
-  assert(!strcmp(rule, script_text(report, "rule_id")));
+  if (!pair) assert(!strcmp(rule, script_text(report, "rule_id")));
+  else assert(!strcmp(rule, "R-LAB-4104") || !strcmp(rule, "R-LAB-4104-B"));
   const char *detail = ev->which_detail == edr_v1_BehaviorEvent_script_tag ?
       ev->detail.script.snippet : "";
   const char *marker = strstr(r->script_snippet, "EDR4104");
@@ -287,8 +279,57 @@ static void script_deliver(const char *path, const EdrBehaviorRecord *r, cJSON *
   script_window(r, ev->event_id, report);
   cJSON_Delete(subject);
   free(ev);
+}
+
+/* One source may queue two different reports. Verify each delivery against
+ * its own original bytes, independently of the queue's drain order. */
+static struct {
+  char id[256];
+  uint8_t *wire;
+  size_t size;
+  int sent;
+} script_batches[2];
+
+static void script_select_batch(const char *id) {
+  assert(id && *id);
+  int i = 0;
+  while (i < script_batch_count && strcmp(id, script_batches[i].id)) ++i;
+  assert(i < script_batch_count && !script_batches[i].sent);
+  script_batches[i].sent = 1;
+  expected_wire = script_batches[i].wire;
+  expected_size = script_batches[i].size;
+}
+
+static void script_deliver(const char *path, const EdrBehaviorRecord *r, cJSON *report, int pair) {
+  sqlite3 *db = read_queue(path);
+  sqlite3_stmt *st = NULL;
+  assert(!script_batch_count && sqlite3_prepare_v2(db,
+      "SELECT batch_id,payload FROM event_queue WHERE status='pending'", -1, &st, NULL) == SQLITE_OK);
+  cJSON *batches = pair ? cJSON_AddArrayToObject(report, "batches") : NULL;
+  int rc;
+  while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+    assert(script_batch_count < (pair ? 2 : 1));
+    int i = script_batch_count++;
+    const char *id = (const char *)sqlite3_column_text(st, 0);
+    assert(id && *id && strlen(id) < sizeof(script_batches[i].id));
+    strcpy(script_batches[i].id, id);
+    script_batches[i].size = expected_size = (size_t)sqlite3_column_bytes(st, 1);
+    assert(expected_size > 16);
+    script_batches[i].wire = expected_wire = malloc(expected_size);
+    assert(expected_wire);
+    memcpy(expected_wire, sqlite3_column_blob(st, 1), expected_size);
+    cJSON *frame = pair ? cJSON_CreateObject() : report;
+    if (pair) assert(cJSON_AddItemToArray(batches, frame) && cJSON_AddStringToObject(frame, "batch_id", id));
+    script_frame(r, frame, pair);
+  }
+  assert(rc == SQLITE_DONE && script_batch_count > 0 && !sqlite3_finalize(st) && !sqlite3_close(db));
   edr_storage_queue_poll_drain();
-  free(expected_wire);
+  for (int i = 0; i < script_batch_count; ++i) {
+    assert(script_batches[i].sent);
+    free(script_batches[i].wire);
+  }
+  memset(script_batches, 0, sizeof(script_batches));
+  script_batch_count = 0;
   expected_wire = NULL;
 }
 
@@ -386,29 +427,33 @@ static void script_background(const EdrBehaviorRecord *trigger, cJSON *out, cons
 
 static cJSON *script_step(const char *mode, const EdrBehaviorRecord *r, int64_t start) {
   edr_local_evidence_cache_test_set_now_unix_ns(r->event_time_ns);
-  EdrP0RuleIrEvaluation eval;
-  assert(edr_p0_rule_ir_evaluate_record(r, NULL, &eval));
-  EdrP0RuleIrMatch first = {0};
-  unsigned matched = eval.match_count;
-  if (matched) assert(edr_p0_rule_ir_evaluation_get_match(&eval, 0, &first));
-  edr_p0_rule_ir_evaluation_free(&eval);
+  int pair = !strcmp(mode, "lab-pair");
+  cJSON *report = cJSON_CreateObject();
+  /* The paired case observes only the emitter's single evaluation. */
+  if (!pair) {
+    EdrP0RuleIrEvaluation eval;
+    assert(edr_p0_rule_ir_evaluate_record(r, NULL, &eval));
+    EdrP0RuleIrMatch first = {0};
+    unsigned matched = eval.match_count;
+    if (matched) assert(edr_p0_rule_ir_evaluation_get_match(&eval, 0, &first));
+    edr_p0_rule_ir_evaluation_free(&eval);
+    cJSON_AddStringToObject(report, "rule_id", first.rule_id);
+    cJSON_AddNumberToObject(report, "matched", matched);
+  }
   unsigned previous = delivered;
   int emitted = edr_p0_rule_try_emit(r);
   edr_local_evidence_cache_record_behavior(r);
   int pending = sql_number(script_queue, "SELECT count(*) FROM event_queue WHERE status='pending'");
   char hash[65];
   assert(!edr_sha256_hex((const uint8_t *)r->script_snippet, strlen(r->script_snippet), hash));
-  cJSON *report = cJSON_CreateObject();
   cJSON_AddStringToObject(report, "mode", mode);
   cJSON_AddStringToObject(report, "event_id", r->event_id);
   cJSON_AddStringToObject(report, "snippet_sha256", hash);
-  cJSON_AddStringToObject(report, "rule_id", first.rule_id);
-  cJSON_AddNumberToObject(report, "matched", matched);
   cJSON_AddNumberToObject(report, "emitted", emitted);
   cJSON_AddNumberToObject(report, "candidates", sql_number(script_cache, "SELECT count(*) FROM p0_candidates"));
   script_history(r, start, report, 0);
   cJSON_AddNumberToObject(report, "queued", pending);
-  if (pending) script_deliver(script_queue, r, report);
+  if (pending) script_deliver(script_queue, r, report, pair);
   int after = sql_number(script_queue, "SELECT count(*) FROM event_queue");
   assert(!after && delivered - previous == (unsigned)pending);
   cJSON_AddNumberToObject(report, "pending_after", after);
@@ -418,7 +463,8 @@ static cJSON *script_step(const char *mode, const EdrBehaviorRecord *r, int64_t 
 }
 
 static int test_p0_script_flow(const char *mode, int sequence) {
-  int lab = !strcmp(mode, "lab");
+  int pair = sequence && !strcmp(mode, "lab-pair");
+  int lab = pair || !strcmp(mode, "lab");
   assert(lab || (!sequence && !strcmp(mode, "production")));
   assert(getenv("EDR_P0_PURPOSE_ARCHIVE_BASE") && *getenv("EDR_P0_PURPOSE_ARCHIVE_BASE"));
   char input[32768] = "{\"data\":";
@@ -442,10 +488,10 @@ static int test_p0_script_flow(const char *mode, int sequence) {
   }
   cJSON_Delete(obj);
   script_test_env("EDR_ORDINARY_HISTORY", "1");
-  if (lab) script_lab_rule();
+  if (lab) script_lab_rule(pair);
   else assert(getenv("EDR_P0_IR_PATH") && *getenv("EDR_P0_IR_PATH"));
   edr_p0_rule_ir_reload();
-  assert(edr_p0_rule_ir_is_ready() && (!lab || edr_p0_rule_ir_rule_count() == 1));
+  assert(edr_p0_rule_ir_is_ready() && (!lab || edr_p0_rule_ir_rule_count() == (pair ? 2u : 1u)));
   edr_local_evidence_cache_test_set_now_unix_ns(r->event_time_ns);
   assert(!edr_local_evidence_cache_open(script_cache, 16, 24));
   assert(edr_storage_queue_open(script_queue) == EDR_OK);

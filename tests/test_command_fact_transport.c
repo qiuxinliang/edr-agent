@@ -43,8 +43,15 @@ int edr_ingest_http_telemetry_deferred(void) { return 0; }
 static uint8_t *expected_wire;
 static size_t expected_size;
 static unsigned delivered;
+#if defined(EDR_P0_TEST_REAL_IR) && defined(EDR_LOCAL_EVIDENCE_CACHE_TESTING)
+static int script_batch_count;
+static void script_select_batch(const char *id);
+#endif
 int edr_transport_v2_report_events(const char *id, const uint8_t *header, size_t hn,
     const uint8_t *body, size_t bn) {
+#if defined(EDR_P0_TEST_REAL_IR) && defined(EDR_LOCAL_EVIDENCE_CACHE_TESTING)
+  if (script_batch_count) script_select_batch(id);
+#endif
   assert(id && hn == 12 && hn + bn == expected_size);
   assert(!memcmp(header, expected_wire, hn) && !memcmp(body, expected_wire + hn, bn));
   ++delivered;

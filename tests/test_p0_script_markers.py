@@ -41,7 +41,7 @@ def observation(stamp, index, offset, split=""):
                 source_completeness="", source_truncated_fields="", script_snippet=script_snippet(text, index + 1))
 
 
-def check(writer, reader, start, offset, auxiliary="", split="", shared_prefix_case=None):
+def check(writer, reader, start, offset, auxiliary="", split="", shared_prefix_case=None, pair_rules=()):
     records = [observation(start + i * 10**9, i, offset, split) for i in range(3)]
     if shared_prefix_case is not None:
         records[1]["script_snippet"] = shared_prefix_case
@@ -57,7 +57,8 @@ def check(writer, reader, start, offset, auxiliary="", split="", shared_prefix_c
     with tempfile.TemporaryDirectory(prefix="p0-script-") as directory:
         work = Path(directory)
         env.update(EDR_P0_PURPOSE_ARCHIVE_BASE=str(work / "rules"), EDR_EVIDENCE_FIELD_ENCRYPT="1")
-        run = subprocess.run([writer, "--p0-4104-sequence", "lab"], cwd=work, env=env, timeout=20,
+        mode = "lab-pair" if pair_rules else "lab"
+        run = subprocess.run([writer, "--p0-4104-sequence", mode], cwd=work, env=env, timeout=20,
                              input=json.dumps(records, ensure_ascii=False).encode(), capture_output=True)
         assert not run.returncode, f"offset={offset} writer exit={run.returncode}"
         steps = json.loads(run.stdout)
@@ -72,22 +73,33 @@ def check(writer, reader, start, offset, auxiliary="", split="", shared_prefix_c
                 "SELECT source_event_id FROM ordinary_events WHERE substr(cmdline,1,7)='enc:v1:' ORDER BY host_seq"
             ).fetchall()
             assert encrypted_ids == [(event_id,) for event_id in ids]
+            assert db.execute("SELECT count(*) FROM ordinary_events").fetchone() == (len(ids),)
         for i, step in enumerate(steps):
             hit = int(i == 1 and offset is not None)
             source = records[i]["script_snippet"].encode()
             assert step["event_id"] == ids[i] and step["snippet_sha256"] == hashlib.sha256(source).hexdigest()
-            for key in ("matched", "emitted", "queued", "delivered"):
-                assert step[key] == hit, f"offset={offset} step={i} {key}={step[key]}"
+            counts = ("emitted", "queued", "delivered")
+            for key in counts if pair_rules else ("matched", *counts):
+                assert step[key] == hit * (len(pair_rules) or 1), f"offset={offset} step={i} {key}={step[key]}"
             assert step["pending_after"] == 0
-            if hit:
+            if pair_rules:
+                frames = step.get("batches", [])
+                assert sorted(f["wire_rule_id"] for f in frames) == (list(pair_rules) if hit else [])
+                assert len({f["batch_id"] for f in frames}) == len(frames)
+                assert step["candidates"] == int(i >= 1)
+            elif hit:
                 assert step["wire_rule_id"] == step["rule_id"] == "R-LAB-4104"
-                assert step["wire_event_id"] == step["wire_outer_event_id"] == ids[i]
-                assert step["wire_script_exact"] == step["wire_marker"] == step["wire_block"] == 1
-                assert step["wire_script_bytes"] == len(source)
+                frames = [step]
+            else:
+                frames = []
+            for frame in frames:
+                assert frame["wire_event_id"] == frame["wire_outer_event_id"] == ids[i]
+                assert frame["wire_script_exact"] == frame["wire_marker"] == frame["wire_block"] == 1
+                assert frame["wire_script_bytes"] == len(source)
                 # Inspect the subject separately from the protobuf script field.
-                size = step["wire_aux_bytes"]
-                assert step["wire_aux_prefix"] and 0 <= size <= len(auxiliary)
-                assert step["wire_subject_marker"] == step["wire_aux_marker"] == int(MARKER in auxiliary[:size])
+                size = frame["wire_aux_bytes"]
+                assert frame["wire_aux_prefix"] and 0 <= size <= len(auxiliary)
+                assert frame["wire_subject_marker"] == frame["wire_aux_marker"] == int(MARKER in auxiliary[:size])
             for prefix in ("", "reopened_"):
                 page = step[prefix + "v2_single"]
                 assert page["rc"] == 0 and page["output_truncated"] is False
@@ -124,7 +136,10 @@ def check(writer, reader, start, offset, auxiliary="", split="", shared_prefix_c
             # but only the shorter one includes its own trailing metadata.
             assert ["scriptblock_id=" in r["cmdline"] for r in rows] == [True, shared_prefix_case is not None, True]
             assert (MARKER in rows[1]["cmdline"]) == (offset + len(MARKER) <= 2048)
-            print(f"offset={offset} wire={steps[1]['wire_script_bytes']} preview={len(rows[1]['cmdline'].encode())} "
+            frames = steps[1]["batches"] if pair_rules else [steps[1]]
+            bat1_bytes = sum(frame["wire_frame_bytes"] for frame in frames)
+            print(f"offset={offset} wire={frames[0]['wire_script_bytes']} bat1_total={bat1_bytes} "
+                  f"delivered={steps[1]['delivered']} preview={len(rows[1]['cmdline'].encode())} "
                   f"marker={int(MARKER in rows[1]['cmdline'])} detail={len(envelope['detail'].encode())}")
         return steps[1], last["reopened_history_sha256"][1], rows
 
@@ -160,6 +175,20 @@ def main(writer, reader):
     assert first["wire_event_id"] != second["wire_event_id"] and short_hash != long_hash
     assert short_rows[1]["cmdline"] == short
     assert long_rows[1]["cmdline"] == short + "汉" + "x" * 46
+
+    # Replay the same three events in a fresh cache with a second matching
+    # rule. Both reports must preserve the source and share one local fact.
+    paired, paired_hash, paired_rows = check(writer, reader, start + 1, 64, shared_prefix_case=long,
+                                             pair_rules=("R-LAB-4104", "R-LAB-4104-B"))
+    assert paired["event_id"] == second["wire_event_id"]
+    assert paired["snippet_sha256"] == second["snippet_sha256"] and paired_hash == long_hash
+    assert paired_rows == long_rows
+
+    # Change one byte and use the same two-rule bundle for a new event.
+    control, _, control_rows = check(writer, reader, start + 3, 64, shared_prefix_case="# y" + long[3:],
+                                     pair_rules=("R-LAB-4104",))
+    assert paired["event_id"] != control["event_id"]
+    assert control_rows[1]["cmdline"] == "# y" + paired_rows[1]["cmdline"][3:]
 
     # Only the fixture knows this interval. Compare the actual projection,
     # without prescribing a production preview length or a clipping policy.
