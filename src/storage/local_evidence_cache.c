@@ -9453,6 +9453,7 @@ static void ordinary_history_close_locked(void);
 static void ordinary_history_probe_locked(void);
 static int ordinary_history_commit_tx_locked(void);
 static int ordinary_history_enabled(void);
+static int ordinary_history_scope_supported(const EdrBehaviorRecord *r);
 static void ordinary_history_record_locked(const EdrBehaviorRecord *r, int64_t ts,
                                            uint64_t resolved_file_key, int protected_event);
 static void evidence_crypto_anchor_close_locked(void);
@@ -11984,6 +11985,7 @@ void edr_local_evidence_cache_test_set_file_key_resolver(
 }
 #endif
 
+#ifdef EDR_HAVE_SQLITE
 static int evidence_file_has_executable_or_script_ext(const char *path) {
   if (!path || !path[0]) return 0;
   const char *base = path;
@@ -12021,17 +12023,19 @@ static int evidence_is_local_windows_drive_path(const char *path) {
 static int evidence_should_bind_file_id_prelock(const EdrBehaviorRecord *r,
                                                  EvidenceContextFacts *facts) {
   if (!r || r->file_key != 0u || !r->file_path[0]) return 0;
-  const char *oh = getenv("EDR_ORDINARY_HISTORY");
-  if (!oh || strcmp(oh, "1") != 0) return 0;
+  if (!ordinary_history_enabled()) return 0;
   if (r->type != EDR_EVENT_FILE_RENAME &&
       !(r->type == EDR_EVENT_FILE_CREATE &&
         evidence_file_has_executable_or_script_ext(r->file_path))) {
     return 0;
   }
-  if (!evidence_is_local_windows_drive_path(r->file_path)) return 0;
+  /* Only the ordinary writer consumes this key. A file lookup cannot supply
+   * a missing endpoint or generation. Continue normal candidate processing. */
+  if (!ordinary_history_scope_supported(r) || !evidence_is_local_windows_drive_path(r->file_path)) return 0;
   if (evidence_is_agent_self_storage_write(r, facts)) return 0;
   return 1;
 }
+#endif
 
 void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
   if (!r) {

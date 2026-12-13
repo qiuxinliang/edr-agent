@@ -15377,6 +15377,36 @@ static void test_phase2_ds8_prelock_file_id_binding(void) {
   edr_local_evidence_cache_record_behavior(&f);
   assert(s_test_ds8_resolver_calls == 2u);
 
+  /* File identity cannot replace an absent tenant or process lifetime.
+   * The candidate path must still see these records. */
+  EdrBehaviorRecord *partial = malloc(sizeof(*partial));
+  assert(partial);
+  EdrEvidenceCacheStatus before, after;
+  edr_local_evidence_cache_get_status(&before);
+  for (unsigned i = 0; i < 10; ++i) {
+    *partial = f;
+    if (i < 5) {
+      partial->type = EDR_EVENT_FILE_CREATE;
+      partial->file_old_path[0] = 0;
+      strcpy(partial->file_path, "C:\\Users\\alice\\app.exe");
+    }
+    snprintf(partial->event_id, sizeof(partial->event_id), "ds8-partial-%u", i);
+    partial->event_time_ns += i + 1;
+    switch (i % 5) {
+      case 0: partial->pid = 0; break;
+      case 1: partial->process_start_key = 0; break;
+      case 2:
+        partial->process_creation_filetime_100ns = 0;
+        strcpy(partial->detection_context, "{\"priority\":\"P1\"}");
+        break;
+      case 3: partial->tenant_id[0] = 0; break;
+      case 4: partial->endpoint_id[0] = 0; break;
+    }
+    edr_local_evidence_cache_record_behavior(partial);
+  }
+  free(partial);
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.candidate_requests == before.candidate_requests + 2u);
   edr_local_evidence_cache_test_set_file_key_resolver(NULL);
   edr_local_evidence_cache_close();
 
@@ -15393,6 +15423,10 @@ static void test_phase2_ds8_prelock_file_id_binding(void) {
            "AND file_key='%llu'",
            (unsigned long long)(expected_key ^ 0xffULL));
   assert(compact_scalar(oh_conn, sql) == 1);
+  assert(compact_scalar(oh_conn, "SELECT COUNT(*) FROM ordinary_events WHERE source_event_id LIKE 'ds8-partial-%'") == 0);
+  fprintf(stderr, "DS8 partial=10 retained=0 lookups=%u candidates=%llu valid=2\n",
+          s_test_ds8_resolver_calls - 2u, (unsigned long long)(after.candidate_requests - before.candidate_requests));
+  assert(s_test_ds8_resolver_calls == 2u);
   sqlite3_close(oh_conn);
 
   edr_pt_cache_shutdown();

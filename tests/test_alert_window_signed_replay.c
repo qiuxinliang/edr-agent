@@ -492,6 +492,7 @@ static void signed_window_gap_detail(void) {
 #include "ordinary_history_window_cases.h"
 #include "ordinary_history_v2_cases.h"
 #include "ordinary_history_edges_cases.h"
+#include "ordinary_history_dns_cases.h"
 
 #ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
 #include "alert_window_overlap_cases.h"
@@ -1416,6 +1417,7 @@ int main(int argc, char **argv) {
   test_env("EDR_EVIDENCE_FIELD_ENCRYPT", "");
   test_env("EDR_EVIDENCE_FIELD_KEY_HEX", "");
 
+  history_dns_signed();
   edr_command_bind_config(NULL);
   puts("signed alert-window replay: owner miss and exact post connection, final egress verified, duplicate "
        "suppressed, readonly policy enforced");

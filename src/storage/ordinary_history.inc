@@ -354,8 +354,10 @@ static int ordinary_history_ensure_open_locked(void) {
   return 1;
 }
 
-static int ordinary_history_is_host_or_etw_unattributed(const EdrBehaviorRecord *r) {
-  if (!r) return 0;
+/* Pure scope check shared with the pre-lock file identity lookup. */
+static int ordinary_history_scope_supported(const EdrBehaviorRecord *r) {
+  if (!r || !r->tenant_id[0] || !r->endpoint_id[0]) return 0;
+  if (r->pid && r->process_start_key && r->process_creation_filetime_100ns) return 1;
   if (r->type == EDR_EVENT_AUTH_LOGIN ||
       r->type == EDR_EVENT_SERVICE_CREATE ||
       r->type == EDR_EVENT_SCHEDULED_TASK_CREATE ||
@@ -365,11 +367,7 @@ static int ordinary_history_is_host_or_etw_unattributed(const EdrBehaviorRecord 
       r->type == EDR_EVENT_DEFENDER_ALERT) {
     return 1;
   }
-  if (r->type == EDR_EVENT_NET_DNS_QUERY && r->pid != 0u &&
-      (!r->process_start_key || !r->process_creation_filetime_100ns)) {
-    return 1;
-  }
-  return 0;
+  return r->type == EDR_EVENT_NET_DNS_QUERY && r->pid != 0u;
 }
 
 static int ordinary_history_process_has_active_window_locked(const EdrBehaviorRecord *r,
@@ -461,13 +459,7 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r,
                                            uint64_t resolved_file_key, int protected_event) {
   sqlite3_int64 previous_id = s_ordinary_history.previous.rowid;
   s_ordinary_history.previous.rowid = 0;
-  int host_scoped = ordinary_history_is_host_or_etw_unattributed(r);
-  if (!r || !ordinary_history_type_selected(r->type) || ts <= 0 ||
-      !r->tenant_id[0] || !r->endpoint_id[0]) {
-    return;
-  }
-  if (!host_scoped &&
-      (!r->pid || !r->process_start_key || !r->process_creation_filetime_100ns)) {
+  if (!ordinary_history_scope_supported(r) || !ordinary_history_type_selected(r->type) || ts <= 0) {
     return;
   }
   if (r->type == EDR_EVENT_DLL_LOAD && r->priority != 0u &&
@@ -875,7 +867,10 @@ static int ordinary_history_query_json(
       "path,old_path,cmdline,net_dst,net_dport,dns_query,reg_key,reg_op,task_path,logon_id "
       "FROM ordinary_events "
       "WHERE tenant_id=?1 AND endpoint_id=?2 "
-      "AND (event_type IN (?3,?4,?5,?10,?11,?12,?13) OR (event_type=?9 AND process_start_key='0')) "
+      /* An ETW DNS observation with either lifetime key missing is a host
+       * fact. Preserve the key that was observed, including in old caches. */
+      "AND (event_type IN (?3,?4,?5,?10,?11,?12,?13) OR (event_type=?9 AND "
+      "(process_start_key='0' OR (pid>0 AND process_creation_filetime_100ns='0')))) "
       "AND last_ns>=?6 AND first_ns<=?7 "
       "ORDER BY first_ns ASC, host_seq ASC LIMIT ?8;";
   int edges = page && page->edges_v1;
