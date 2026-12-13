@@ -55,7 +55,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          fetch-depth: 8
+          fetch-depth: 12
       - name: Check native host
         shell: pwsh
         run: |

@@ -213,11 +213,19 @@ function Test-Path {throw 'unexpected_runtime_probe'}
 foreach($upgradeClass in @('binary_hot','runtime_bundle','installer_required')) {
   $UpgradeClass=$upgradeClass;$fullInstallerStarted=$false;$replacementCommitted=$false;$runtimeCommitted=$false;$resumeRollback=$false;$recoveringUpdate=$false
   $journal=@{last_event_seq=2;events=@();failed_stage=$null;error_code=$null;first_error=$null};$report=@{stage='drain';error_code=$null}
+  $Operation='upgrade'
   try{throw 'UPDATE_DEADLINE_EXPIRED|runtime_stop_not_started'}catch{. $capture}
   . $dispatchBody
   Check ($report.status -ceq 'failed' -and $report.stage -ceq 'failed_before_stop') ('deadline_refuses_without_lifecycle_'+$upgradeClass)
   Check ($journal.error_code -ceq 'UPDATE_DEADLINE_EXPIRED' -and $journal.failed_stage -ceq 'drain') 'deadline_cause_retained_locally'
   Check (-not $journal.events[0].detail.ContainsKey('failed_stage') -and -not $journal.events[0].detail.ContainsKey('error_code')) 'deadline_wire_keeps_legacy_shape'
+  $Operation='rollback'
+  $journal=@{stop_intent=$false;last_event_seq=2;events=@();failed_stage=$null;error_code=$null;first_error=$null}
+  $report=@{stage='drain';error_code=$null}
+  try{throw 'fixture_legacy_learning_incompatible'}catch{. $capture}
+  . $dispatchBody
+  Check ($report.status -ceq 'failed' -and $report.stage -ceq 'failed_before_stop' -and $journal.first_error -ceq 'fixture_legacy_learning_incompatible') ('legacy_refusal_no_restart_'+$upgradeClass)
+  $Operation='upgrade'
 }
 # A failed Replace and a lost acknowledgement have opposite durable states.
 # Both must leave the decision to the next journal reader.

@@ -2190,8 +2190,9 @@ try {
       Set-UpdateStage -Stage "rollback_failed" -Status "failed"
     }
   } elseif (($report['error_code'] -eq 'UPDATE_DEADLINE_EXPIRED' -and -not $recoveringUpdate) -or
+      ($Operation -eq 'rollback' -and -not $recoveringUpdate -and -not $journal['stop_intent']) -or
       ($UpgradeClass -eq 'installer_required' -and -not $journal['stop_intent'])) {
-    # Deadline admission runs before stopping the old owner. A refusal must
+    # An admission or learning compatibility refusal before stop intent must
     # not turn into a stop/start cycle through the generic recovery branch.
     Add-UpdateEvent -Status 'failed' -Progress 100 -Detail @{ stage = 'failed_before_stop'; error = $report['error'] }
     Set-UpdateStage -Stage 'failed_before_stop' -Status 'failed'
