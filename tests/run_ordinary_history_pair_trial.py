@@ -36,7 +36,7 @@ def phase(exe, work, name, t):
                             env=env, capture_output=True, text=True, timeout=15)
     if result.returncode:
         raise RuntimeError(f"{work.name}/{name} failed ({result.returncode}): {result.stderr[-420:]}")
-    tag = "retire" if name.startswith("retire_") else name
+    tag = "retire" if name.startswith("retire_") else {"read_pending": "read", "seed_prepared": "seed"}.get(name, name)
     return [dict(field.split("=", 1) for field in line.split()[1:])
             for line in result.stdout.splitlines() if line.startswith("pair_" + tag + " ")]
 
@@ -106,11 +106,11 @@ def claim_both(work, t):
         assert db.execute("SELECT count(*),count(DISTINCT row_id) FROM trial_claim").fetchone() == (12, 7)
 
 
-def check_members(work, active, expected):
+def check_members(work, active, expected, identities=CANDIDATE):
     with database(work, HISTORY) as db:
         count, = db.execute("SELECT count(*) FROM trial_claim").fetchone()
         assert count == 6 * len(active)
-        for k, candidate in CANDIDATE.items():
+        for k, candidate in identities.items():
             assert claimed(db, candidate) == (SCOPE[k] if k in active else [])
         events = db.execute("SELECT source_event_id FROM ordinary_events ORDER BY host_seq")
         assert [row[0] for row in events] == expected
@@ -139,23 +139,24 @@ def sweep_model(work, t, retire=None, stop=None):
             os._exit(INTERRUPTED)
 
 
-def interrupt_release(work, t):
-    writer = multiprocessing.get_context("spawn").Process(target=sweep_model, args=(work, t, "a", "interrupt"))
+def interrupt_writer(target, *args):
+    writer = multiprocessing.get_context("spawn").Process(target=target, args=args)
     writer.start()
     writer.join(timeout=10)
     if writer.is_alive():
         writer.kill()
         writer.join(timeout=3)
-        raise TimeoutError("temporary claim writer did not reach the pre-commit exit")
+        raise TimeoutError("temporary claim writer did not reach the requested interruption")
     assert writer.exitcode == INTERRUPTED, writer.exitcode
     writer.close()
 
 
-def read(exe, work, t, active, expected, stage):
-    results = phase(exe, work, "read", t)
+def read(exe, work, t, active, expected, stage, pending=False, **metrics):
+    results = phase(exe, work, "read_pending" if pending else "read", t)
     windows, ordinary = results[::2], results[1::2]
-    assert len(windows) == len(ordinary) == len(ANCHOR)
-    for k, window, r in zip(ANCHOR, windows, ordinary):
+    scopes = "a" if pending else "ab"
+    assert len(windows) == len(ordinary) == len(scopes)
+    for k, window, r in zip(scopes, windows, ordinary):
         assert window["owner"] == r["owner"] == "alert-" + k
         assert window["alert_window_coverage"] == ("retained_window" if k in active else "owner_unavailable")
         ids = [] if r["ids"] == "-" else r["ids"].split(",")
@@ -163,7 +164,7 @@ def read(exe, work, t, active, expected, stage):
         r["result_bytes"] = int(r["result_bytes"])
         r["absence_is_evidence"] = False  # asserted on the actual receipt by history_v2_run
     print(json.dumps(dict(arm=work.name, stage=stage, active=list(active),
-                          network_windows=windows, ordinary=ordinary, space=measure(work, BASE))), flush=True)
+                          network_windows=windows, ordinary=ordinary, space=measure(work, BASE), **metrics)), flush=True)
 
 
 def run(exe, root):
@@ -204,7 +205,7 @@ def run(exe, root):
                     sweep_model(work, t, k, stop="rollback")
                     check_members(work, "ab", EVENTS)
                     read(exe, work, t, active, EVENTS, "rollback")
-                    interrupt_release(work, t)
+                    interrupt_writer(sweep_model, work, t, "a", "interrupt")
                     check_members(work, "ab", EVENTS)
                     read(exe, work, t, active, EVENTS, "interrupted")
                 sweep_model(work, t, k)

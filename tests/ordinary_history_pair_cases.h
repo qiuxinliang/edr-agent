@@ -31,16 +31,46 @@ static int pair_owners(void) {
   return pair_count(PAIR_DB, "SELECT count(*) FROM p0_candidates");
 }
 
-static void pair_seed(EdrBehaviorRecord *r, int64_t t) {
+/* init leaves one zero-valued clock row. Test tables and triggers may be
+ * installed between processes, but no evidence may predate this seed. */
+static void pair_check_empty(void) {
+  assert(pair_count(PAIR_DB, "SELECT count(*) FROM metrics WHERE minute_unix=0 AND endpoint_id='' "
+      "AND metric_name='local_retention_v1_active_ms' AND value=0 AND NOT EXISTS(SELECT 1 FROM event_cache) "
+      "AND NOT EXISTS(SELECT 1 FROM p0_candidates) AND NOT EXISTS(SELECT 1 FROM artifacts) "
+      "AND NOT EXISTS(SELECT 1 FROM evidence_anchor) AND NOT EXISTS(SELECT 1 FROM context_facts)") == 1);
+}
+
+static void pair_seed(EdrBehaviorRecord *r, int64_t t, int pending) {
   for (unsigned i = 0; i < 8; ++i) {
+    if (pending && i == 2) {
+      /* Same PID, different creation time. Leave both valid pre-event
+       * sequences unchanged and put this unrelated event at T - 5 s. */
+      pair_script(r, t - 26 * HISTORY_NS, 6);
+      edr_local_evidence_cache_test_set_now_unix_ns(r->event_time_ns);
+      edr_local_evidence_cache_record_behavior(r);
+    }
     pair_script(r, t, i);
     edr_local_evidence_cache_test_set_now_unix_ns(r->event_time_ns);
     if (i == 4) edr_local_evidence_cache_test_set_retention_monotonic_ms(16000);
     /* Use the real alert writer. No script execution or detector is implied. */
-    if (r->detection_context[0]) assert(!edr_local_evidence_cache_record_alert_context(r, NULL));
+    if (r->detection_context[0]) {
+      assert(!edr_local_evidence_cache_record_alert_context(r, NULL));
+      if (pending) break; /* A committed before its own ordinary delivery. */
+    }
     edr_local_evidence_cache_record_behavior(r);
   }
   edr_local_evidence_cache_close();
+  if (pending) {
+    assert(pair_owners() == 1 && pair_count(PAIR_DB, "SELECT count(*) FROM artifacts "
+        "WHERE artifact_type='p0_context_bundle' AND json_extract(manifest_json,'$.source_event_id')='source-a'") == 1);
+    assert(pair_count(PAIR_DB ".ordinary-history", "SELECT count(*) FROM ordinary_events") == 3 &&
+           pair_count(PAIR_DB ".ordinary-history", "SELECT count(*) FROM ordinary_events WHERE "
+             "source_event_id='wrong-birth' AND process_creation_filetime_100ns='133700000000000002'") == 1 &&
+           pair_count(PAIR_DB ".ordinary-history", "SELECT count(DISTINCT source_event_id) FROM ordinary_events "
+             "WHERE source_event_id IN ('a-only','both-pre') AND event_type=40 AND cmdline LIKE 'enc:v1:%'") == 2);
+    puts("pair_seed_pending stored=3 owners=1");
+    return;
+  }
   assert(pair_owners() == 2 && pair_count(PAIR_DB, "SELECT count(*) FROM p0_candidates c "
       "JOIN artifacts a USING(tenant_id,endpoint_id,candidate_id) WHERE c.type=40 AND c.pid=42 "
       "AND a.artifact_type='p0_context_bundle' AND json_extract(a.manifest_json,'$.source_event_id') "
@@ -88,12 +118,12 @@ static int pair_network(EVP_PKEY *key, int64_t anchor, const char *alert, const 
 }
 
 static void pair_read(EVP_PKEY *key, EdrCommandStateRecord *record, EdrBehaviorRecord *r,
-                      int64_t t, unsigned owner, int owners) {
+                      int64_t t, unsigned owner, int expected, int pending) {
   const char *alert = owner ? "alert-b" : "alert-a";
   const char *source = owner ? "source-b" : "source-a";
   int64_t anchor = t + owner * 15 * HISTORY_NS;
   int retained = pair_network(key, anchor, alert, source);
-  assert(retained == (owners == 2 || (owners == 1 && owner)));
+  assert(retained == expected);
   int64_t issued = history_pilot_now_ms();
   cJSON *q = edges_request(anchor, issued, 30, source, 0);
   history_v2_replace(q, "alert_id", alert);
@@ -123,6 +153,8 @@ static void pair_read(EVP_PKEY *key, EdrCommandStateRecord *record, EdrBehaviorR
     if (ids[0]) strcat(ids, ",");
     strcat(ids, r->event_id);
   }
+  if (pending) assert(!ids[0] || !strcmp(ids, "a-only,both-pre") ||
+                     !strcmp(ids, "a-only,both-pre,source-a"));
   printf("pair_read owner=%s rows=%d ids=%s result_bytes=%zu\n", alert,
          cJSON_GetArraySize(rows), ids[0] ? ids : "-", bytes);
   cJSON_Delete(receipt);
@@ -145,37 +177,67 @@ static void pair_sweep(EdrBehaviorRecord *r, int64_t t) {
 }
 
 static void history_trial_pair(const char *phase, int64_t t) {
-  int seed = !strcmp(phase, "seed"), read = !strcmp(phase, "read"), sweep = !strcmp(phase, "sweep");
-  int retire_a = !strcmp(phase, "retire_a"), retire_b = !strcmp(phase, "retire_b");
-  assert(seed || read || sweep || retire_a || retire_b);
+  int pending = !strcmp(phase, "seed_pending"), read_pending = !strcmp(phase, "read_pending");
+  int deliver = !strcmp(phase, "deliver"), retire_pending = !strcmp(phase, "retire_pending");
+  int only_a = read_pending || deliver || retire_pending;
+  int init = !strcmp(phase, "init"), prepared = !strcmp(phase, "seed_prepared") || pending;
+  int seed = !strcmp(phase, "seed") || prepared, read = !strcmp(phase, "read") || read_pending;
+  int sweep = !strcmp(phase, "sweep");
+  int retire_a = !strcmp(phase, "retire_a") || retire_pending, retire_b = !strcmp(phase, "retire_b");
+  assert(init || seed || read || deliver || sweep || retire_a || retire_b);
   assert(t > 120 * HISTORY_NS && t < INT64_MAX - 90016 * HISTORY_NS);
   assert(getenv("EDR_TEST_HISTORY_SEGMENTS") && !strcmp(getenv("EDR_TEST_HISTORY_SEGMENTS"), "0"));
-  assert(history_v2_exists(PAIR_DB) == !seed && history_v2_exists(PAIR_DB ".ordinary-history") == !seed);
+  int empty = init || seed;
+  assert(history_v2_exists(PAIR_DB) == (!empty || prepared) &&
+         history_v2_exists(PAIR_DB ".ordinary-history") == !empty);
+  if (prepared) pair_check_empty();
   EdrConfig cfg = {0};
   strcpy(cfg.agent.tenant_id, "t");
   strcpy(cfg.agent.endpoint_id, "ep");
   history_v2_configure(&cfg);
   assert(!test_env("EDR_EVIDENCE_CONTEXT_WINDOW_S", "30"));
-  int owners = seed ? 0 : pair_owners();
-  int64_t now = seed ? t - 20 * HISTORY_NS : owners == 2 ? t + 46 * HISTORY_NS :
+  int owners = empty ? 0 : pair_owners();
+  if (only_a) assert(owners == 1);
+  if (owners == 1)
+    assert(pair_count(PAIR_DB, "SELECT count(*) FROM artifacts WHERE artifact_type='p0_context_bundle' "
+        "AND json_extract(manifest_json,'$.source_event_id')='source-a'") == only_a);
+  int64_t now = empty ? t - 20 * HISTORY_NS : (owners == 2 || only_a) ? t + 46 * HISTORY_NS :
                 t + (owners ? 90000 : 90015) * HISTORY_NS + 1;
   edr_local_evidence_cache_test_set_now_unix_ns(now);
   edr_local_evidence_cache_test_set_retention_monotonic_ms(1000);
   edr_local_evidence_cache_test_set_window_recovery_identity(1);
   assert(!edr_local_evidence_cache_open_with_policy(PAIR_DB, 16, 1, 25));
+  if (init) {
+    edr_local_evidence_cache_close();
+    assert(!history_v2_exists(PAIR_DB ".ordinary-history"));
+    pair_check_empty();
+    edr_command_bind_config(NULL);
+    puts("pair_init owners=0");
+    return;
+  }
   EdrBehaviorRecord *r = calloc(1, sizeof(*r));
   assert(r);
-  if (seed) pair_seed(r, t);
+  if (seed) pair_seed(r, t, pending);
   else if (sweep) pair_sweep(r, t);
-  else if (read) {
+  else if (deliver) {
+    /* Deliver only the missing ordinary row, after the wrong generation
+     * has expired. The original alert must not be issued a second time. */
+    assert(pair_count(PAIR_DB ".ordinary-history", "SELECT count(*) FROM ordinary_events") == 2);
+    pair_script(r, t, 2);
+    edr_local_evidence_cache_record_behavior(r);
+    edr_local_evidence_cache_close();
+    assert(pair_owners() == 1 && pair_count(PAIR_DB ".ordinary-history",
+        "SELECT count(*) FROM ordinary_events WHERE source_event_id='source-a' AND event_type=40") == 1);
+    puts("pair_deliver stored=3 owners=1");
+  } else if (read) {
     /* Restore real time before issuing or checking any signed grant. */
     edr_local_evidence_cache_test_set_now_unix_ns(0);
     EVP_PKEY *key = test_signer();
     EdrCommandStateRecord *record = calloc(1, sizeof(*record));
     assert(record);
     start_replay_executor();
-    pair_read(key, record, r, t, 0, owners);
-    pair_read(key, record, r, t, 1, owners);
+    pair_read(key, record, r, t, 0, read_pending || owners == 2, read_pending);
+    if (!read_pending) pair_read(key, record, r, t, 1, owners > 0, 0);
     assert(edr_command_executor_shutdown_timeout(1000));
     free(record);
     EVP_PKEY_free(key);
@@ -183,9 +245,10 @@ static void history_trial_pair(const char *phase, int64_t t) {
   } else {
     /* As in --overlap, replay the original trigger to commit elapsed active
      * time. The caller must allow 30 real seconds for the window to age. */
-    assert(owners == (retire_a ? 2 : 1));
+    assert(owners == (retire_a && !retire_pending ? 2 : 1));
     edr_local_evidence_cache_test_set_now_unix_ns(t + (retire_a ? 90000 : 90015) * HISTORY_NS + 1);
-    edr_local_evidence_cache_test_set_retention_monotonic_ms(1000 + (retire_a ? 90000000 - 15000 : 15000));
+    int elapsed_ms = retire_pending ? 90000000 : retire_a ? 90000000 - 15000 : 15000;
+    edr_local_evidence_cache_test_set_retention_monotonic_ms(1000 + elapsed_ms);
     pair_script(r, t, retire_a ? 2 : 4);
     assert(!edr_local_evidence_cache_record_alert_context(r, NULL));
     edr_local_evidence_cache_close();

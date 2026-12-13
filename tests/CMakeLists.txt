@@ -2538,6 +2538,8 @@ if(SQLite3_FOUND AND OpenSSL_FOUND)
       ${CMAKE_CURRENT_SOURCE_DIR}/run_ordinary_history_hold_trial.py $<TARGET_FILE:test_alert_window_signed_replay>)
     add_test(NAME ordinary_history_script_pair COMMAND ${Python3_EXECUTABLE} -B
       ${CMAKE_CURRENT_SOURCE_DIR}/run_ordinary_history_pair_trial.py $<TARGET_FILE:test_alert_window_signed_replay>)
+    add_test(NAME ordinary_history_script_recovery COMMAND ${Python3_EXECUTABLE} -B
+      ${CMAKE_CURRENT_SOURCE_DIR}/run_ordinary_history_recovery_trial.py $<TARGET_FILE:test_alert_window_signed_replay>)
     add_test(NAME ordinary_history_preview_format COMMAND ${Python3_EXECUTABLE} -c
       "import os,subprocess,sys,tempfile
 for layout in ['direct','segment']:
@@ -2549,7 +2551,8 @@ for layout in ['direct','segment']:
             subprocess.run([sys.argv[1],'--history-'+test],env=env,cwd=d,check=True,timeout=30)"
       $<TARGET_FILE:test_alert_window_signed_replay>)
     set_tests_properties(ordinary_history_preview_profiles ordinary_history_4104_projections ordinary_history_signed_scope
-      ordinary_history_case_hold ordinary_history_script_pair ordinary_history_preview_format PROPERTIES TIMEOUT 90)
+      ordinary_history_case_hold ordinary_history_script_pair ordinary_history_script_recovery
+      ordinary_history_preview_format PROPERTIES TIMEOUT 90)
     foreach(scenario metadata edges)
       add_test(NAME ordinary_history_trial_${scenario} COMMAND ${Python3_EXECUTABLE} -c
         "import os,pathlib,subprocess,sys,tempfile
