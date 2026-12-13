@@ -145,9 +145,13 @@ def check(writer, reader, start, offset, auxiliary="", split="", shared_prefix_c
         return steps[1], last["reopened_history_sha256"][1], rows
 
 
-def check_cold_pair(writer, reader, start, snippet, baseline, mode):
+def check_cold_pair(writer, reader, start, snippet, baseline, mode, *, jobs=(), label_at=2048):
     records = [observation(start + i * 10**9, i, 64) for i in range(3)]
     records[1]["script_snippet"] = snippet
+    for i, job in zip((0, 2), jobs):
+        # Move the same label without changing the record or metadata length.
+        text = ("# synthetic maintenance ".ljust(label_at, "x") + " job=" + job).ljust(2058, "x")
+        records[i]["script_snippet"] = script_snippet(text, i + 1)
     ids = [r["event_id"] for r in records]
     env = {k: v for k, v in os.environ.items() if not k.startswith("EDR_")}
     with tempfile.TemporaryDirectory(prefix="p0-cold-") as directory:
@@ -158,12 +162,16 @@ def check_cold_pair(writer, reader, start, snippet, baseline, mode):
         assert run.returncode == (73 if mode.endswith("-exit") else 0), f"{mode} writer exit={run.returncode}"
         steps = json.loads(run.stdout)
         assert [s["event_id"] for s in steps] == ids
+        hashes = [s["snippet_sha256"] for s in steps]
+        assert hashes == [hashlib.sha256(r["script_snippet"].encode()).hexdigest() for r in records]
         for key in ("emitted", "queued", "delivered"):
             assert [s[key] for s in steps] == [0, 2, 0]
         assert [s["candidates"] for s in steps] == [0, 1, 1]
         frames = steps[1]["batches"]
         assert sorted(f["wire_rule_id"] for f in frames) == ["R-LAB-4104", "R-LAB-4104-B"]
         assert all(f["wire_script_exact"] and f["wire_event_id"] == ids[1] for f in frames)
+        batches = {f["wire_rule_id"]: f["batch_id"] for f in frames}
+        assert len(set(batches.values())) == 2
 
         # Recover the stopped writer's DB and WAL together on a copy. Leave
         # the original untouched until the first signed reader opens it.
@@ -203,10 +211,19 @@ def check_cold_pair(writer, reader, start, snippet, baseline, mode):
             assert scope["source_event_id"] == ids[1] and scope["source_time_ns"] == records[1]["event_time_ns"]
             for field in ("pid", "process_start_key", "process_creation_filetime_100ns"):
                 assert scope[field] == records[1][field]
+            assert not receipt["integrity_errors"] and not receipt["output_truncated"]
+            if jobs and label == "lab-4104-A":
+                # Accept a longer faithful preview. Both grants must return
+                # the same rows, including any newly visible suffix.
+                for i in (0, 2):
+                    length = len(receipt["rows"][i]["cmdline"].encode())
+                    assert length >= 2048
+                    expected[i]["cmdline"] = records[i]["script_snippet"].encode()[:length].decode()
             assert receipt["absence_is_evidence"] is False and receipt["rows"] == expected
         assert len(tasks) == 2
         preview = next((len(r["cmdline"].encode()) for r in receipt["rows"] if r["source_event_id"] == ids[1]), 0)
         print(f"{mode} committed={positions} signed={len(tasks)} preview={preview}")
+        return batches, hashes, receipt["rows"]
 
 
 def main(writer, reader):
@@ -250,6 +267,24 @@ def main(writer, reader):
     assert paired_rows == long_rows
     for mode in ("lab-start", "lab-trigger", "lab-start-exit", "lab-trigger-exit"):
         check_cold_pair(writer, reader, start + 1, long, paired_rows, mode)
+
+    # Swap only the two non-trigger job labels. Observe whether either
+    # the delivered batch IDs or the signed investigation can tell them apart.
+    args = writer, reader, start + 1, long, paired_rows, "lab-start"
+    first_batches, first_hashes, first_rows = check_cold_pair(*args, jobs=("alpha", "bravo"))
+    next_batches, next_hashes, next_rows = check_cold_pair(*args, jobs=("bravo", "alpha"))
+    assert [i for i in range(3) if first_hashes[i] != next_hashes[i]] == [0, 2]
+    same = sum(first_batches[rule] == next_batches[rule] for rule in first_batches)
+    changed = [i for i in range(3) if first_rows[i] != next_rows[i]]
+    print(f"swapped_jobs=2 identical_batches={same}/2 signed_row_changes={changed} "
+          f"preview_bytes={[len(r['cmdline'].encode()) for r in first_rows]}")
+    # Positive control. A consumer must be able to distinguish the two jobs
+    # in execution order when their names are within the retained text.
+    for jobs in (("alpha", "bravo"), ("bravo", "alpha")):
+        _, hashes, rows = check_cold_pair(*args, jobs=jobs, label_at=64)
+        assert hashes[1] == first_hashes[1] and rows[1] == first_rows[1]
+        for i, job in zip((0, 2), jobs):
+            assert rows[i]["cmdline"][64:74] == " job=" + job
 
     # Change one byte and use the same two-rule bundle for a new event.
     control, _, control_rows = check(writer, reader, start + 3, 64, shared_prefix_case="# y" + long[3:],
