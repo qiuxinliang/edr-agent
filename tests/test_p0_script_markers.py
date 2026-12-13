@@ -30,8 +30,10 @@ def observation(stamp, index, offset):
                 source_completeness="", source_truncated_fields="", script_snippet=snippet)
 
 
-def check(writer, reader, start, offset):
+def check(writer, reader, start, offset, auxiliary=""):
     records = [observation(start + i * 10**9, i, offset) for i in range(3)]
+    if auxiliary:
+        records[1]["powershell_script_block"] = auxiliary
     expected = [r["script_snippet"][:2048] for r in records]  # ASCII fixture
     ids = [r["event_id"] for r in records]
     hashes = [hashlib.sha256(s.encode()).hexdigest() for s in expected]
@@ -66,6 +68,10 @@ def check(writer, reader, start, offset):
                 assert step["wire_event_id"] == step["wire_outer_event_id"] == ids[i]
                 assert step["wire_script_exact"] == step["wire_marker"] == step["wire_block"] == 1
                 assert step["wire_script_bytes"] == len(source)
+                # Inspect the subject separately from the protobuf script field.
+                size = step["wire_aux_bytes"]
+                assert step["wire_aux_prefix"] and 0 <= size <= len(auxiliary)
+                assert step["wire_subject_marker"] == step["wire_aux_marker"] == int(MARKER in auxiliary[:size])
             for prefix in ("", "reopened_"):
                 page = step[prefix + "v2_single"]
                 assert page["rc"] == 0 and page["output_truncated"] is False
@@ -77,6 +83,7 @@ def check(writer, reader, start, offset):
         assert last["ordinary_rc"] == last["reopened_rc"] == 0
         assert last["history_ids"] == last["reopened_history_ids"] == ids
         assert last["history_sha256"] == last["reopened_history_sha256"] == hashes
+        rows = []
         if offset is not None:
             run = subprocess.run([reader, "--history-v2-native-script", "encrypted"], cwd=work,
                                  env=env, timeout=25, capture_output=True)
@@ -101,7 +108,7 @@ def check(writer, reader, start, offset):
             assert (MARKER in rows[1]["cmdline"]) == (offset + len(MARKER) <= 2048)
             print(f"offset={offset} wire={steps[1]['wire_script_bytes']} preview={len(rows[1]['cmdline'])} "
                   f"marker={int(MARKER in rows[1]['cmdline'])} detail={len(envelope['detail'].encode())}")
-        return steps[1]["snippet_sha256"], last["reopened_history_sha256"][1]
+        return steps[1], last["reopened_history_sha256"][1], rows
 
 
 def main(writer, reader):
@@ -112,9 +119,26 @@ def main(writer, reader):
     # the platform source projection. The late and absent cases look alike.
     offsets = (64, 1500, 2003, 2700, None)
     cases = [check(writer, reader, start, offset) for offset in offsets]
-    assert len({source for source, _ in cases}) == len(cases)
-    assert len({preview for _, preview in cases}) == len(cases) - 1
+    assert len({step["snippet_sha256"] for step, _, _ in cases}) == len(cases)
+    assert len({preview for _, preview, _ in cases}) == len(cases) - 1
     assert cases[-2][1] == cases[-1][1]
+
+    # Only the fixture knows this interval. Compare the actual projection,
+    # without prescribing a production preview length or a clipping policy.
+    late = offsets[-2]
+    baseline, preview, signed = cases[-2]
+    body = observation(start + 10**9, 1, late)["script_snippet"].split(" source=", 1)[0]
+    nearby = body[late - 60:late + 100]
+    for block in (body, nearby):
+        step, reopened, rows = check(writer, reader, start, late, block)
+        assert step["snippet_sha256"] == baseline["snippet_sha256"]
+        assert reopened == preview and rows == signed
+        delta = step["wire_frame_bytes"] - baseline["wire_frame_bytes"]
+        assert step["wire_aux_bytes"] > 0 and delta > 0
+        if block == nearby:
+            assert step["wire_aux_bytes"] == len(nearby) and step["wire_aux_marker"]
+        print(f"input={len(block)} subject_block={step['wire_aux_bytes']} "
+              f"subject_marker={step['wire_subject_marker']} bat1_delta={delta}")
 
 
 if __name__ == "__main__":

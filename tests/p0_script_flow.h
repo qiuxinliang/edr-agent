@@ -26,7 +26,7 @@ static uint32_t script_number(const cJSON *object, const char *field) {
   return (uint32_t)v->valuedouble;
 }
 
-static void script_record(EdrBehaviorRecord *r, const cJSON *obj) {
+static void script_record(EdrBehaviorRecord *r, const cJSON *obj, int lab) {
   edr_behavior_record_init(r);
   strcpy(r->tenant_id, "tenant-command-fact");
   strcpy(r->endpoint_id, "ep-command-fact");
@@ -47,6 +47,10 @@ static void script_record(EdrBehaviorRecord *r, const cJSON *obj) {
   SCRIPT_TEXT(process_generation_source);
   SCRIPT_TEXT(process_name);
   SCRIPT_TEXT(script_snippet);
+  if (lab && cJSON_GetObjectItemCaseSensitive(obj, "powershell_script_block")) {
+    SCRIPT_TEXT(powershell_script_block);
+    assert(strstr(r->script_snippet, r->powershell_script_block));
+  }
   SCRIPT_TEXT(source_completeness);
   SCRIPT_TEXT(source_truncated_fields);
 #undef SCRIPT_TEXT
@@ -254,6 +258,14 @@ static void script_deliver(const char *path, const EdrBehaviorRecord *r, cJSON *
   const char *block = strstr(r->script_snippet, "scriptblock_id=");
   if (block) block += strlen("scriptblock_id=");
   cJSON *context = cJSON_GetObjectItemCaseSensitive(subject, "context");
+  const cJSON *field = cJSON_GetObjectItemCaseSensitive(context, "powershell_script_block");
+  assert(!field || cJSON_IsString(field));
+  const char *aux = field ? field->valuestring : "";
+  cJSON_AddNumberToObject(report, "wire_frame_bytes", (double)expected_size);
+  cJSON_AddNumberToObject(report, "wire_subject_marker", script_detail_has(a->user_subject_json, marker, 39));
+  cJSON_AddNumberToObject(report, "wire_aux_marker", script_detail_has(aux, marker, 39));
+  cJSON_AddNumberToObject(report, "wire_aux_bytes", strlen(aux));
+  cJSON_AddNumberToObject(report, "wire_aux_prefix", !strncmp(aux, r->powershell_script_block, strlen(aux)));
   const char *id = script_text(context, "source_event_id");
   assert(!strcmp(id, r->event_id));
   char ns[32];
@@ -421,7 +433,7 @@ static int test_p0_script_flow(const char *mode, int sequence) {
   EdrBehaviorRecord *r = calloc(count, sizeof(*r));
   assert(r);
   for (int i = 0; i < count; ++i) {
-    script_record(&r[i], sequence ? cJSON_GetArrayItem(data, i) : data);
+    script_record(&r[i], sequence ? cJSON_GetArrayItem(data, i) : data, lab);
     if (sequence) {
       assert(r[i].pid == r->pid && r[i].process_start_key && r[i].process_start_key == r->process_start_key &&
              r[i].process_creation_filetime_100ns == r->process_creation_filetime_100ns &&
