@@ -1,4 +1,4 @@
-name: Supplemental Windows regression 8e71329c
+name: Isolated v5 test diagnostic 8e71329c
 on:
   push:
     branches: [codex/regression-8e71329c]
@@ -17,7 +17,7 @@ env:
   VCPKG_BINARY_SOURCES: "clear;files,${{ github.workspace }}/.cache/vcpkg-bincache,readwrite"
 jobs:
   windows-build:
-    name: Supplemental regression ${{ matrix.arch }}
+    name: V5 directory diagnosis ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
@@ -237,100 +237,49 @@ jobs:
           }
           if (-not $hasYara) { throw "Generated build files do not contain EDR_HAVE_YARA=1" }
 
-      - name: Build (Ninja)
+      - name: Build the unchanged native v5 test only
         shell: pwsh
         run: |
-          $releaseTargets = @(
-            'edr_agent',
-            'forensic_collector',
-            'test_p0_validation_matrix',
-            'test_p0_candidate_replay',
-            'test_native_v5_capabilities',
-            'telemetry_minimization_tests'
-          )
-          if ($env:EDR_REGISTRY_CONTENT_VALIDATION -eq 'true') {
-            $releaseTargets += 'test_alert_window_signed_replay'
-          }
-          # Report independent build failures together; Ninja still exits nonzero.
-          cmake --build build --config Release --target $releaseTargets --parallel $env:NUMBER_OF_PROCESSORS --verbose -- -k 0
-          if ($LASTEXITCODE -ne 0) {
-            throw "Windows release product, installer or gate-test build failed with exit code $LASTEXITCODE"
-          }
-
-      - name: Verify HTTPS REST and SQLite compiled in
+          cmake --build build --config Release --target test_native_v5_capabilities --parallel 4
+          if ($LASTEXITCODE) { throw 'v5 build failed' }
+          $bins = @(Get-ChildItem -Path build -Recurse -File -Filter test_native_v5_capabilities.exe)
+          if ($bins.Count -ne 1) { throw 'Expected one native test binary' }
+          & ./scripts/Assert-WindowsPeArchitecture.ps1 -Path $bins[0].FullName -Architecture $env:EDR_RELEASE_ARCH
+      - name: Compare absent and present fixture directory using one test binary
+        timeout-minutes: 5
         shell: pwsh
         run: |
-          $exe = @("build\FDSensor.exe", "build\Release\FDSensor.exe") | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-          if (-not $exe) { throw "FDSensor.exe not found after build" }
-          & ./scripts/Assert-WindowsPeArchitecture.ps1 -Path $exe -Architecture $env:EDR_RELEASE_ARCH
-          $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Resolve-Path $exe)))
-          if ($text.Contains("https requested but OpenSSL disabled")) { throw "missing HTTPS REST OpenSSL support" }
-          if ($text.Contains("sqlite disabled")) { throw "missing SQLite local storage support" }
-          if (-not $env:EDR_AGENT_VERSION) {
-            throw "EDR_AGENT_VERSION was not resolved from the release tag"
-          }
-          if (-not $text.Contains($env:EDR_AGENT_VERSION)) {
-            throw "FDSensor.exe does not contain release version '$env:EDR_AGENT_VERSION'"
-          }
-          if ($text.Contains("0.3.0")) {
-            throw "FDSensor.exe still contains legacy agent version fallback 0.3.0"
-          }
-          if ($text.Contains("This Agent build does not include libyara-backed YARA support")) {
-            throw "FDSensor.exe was built without libyara-backed YARA support"
-          }
-
-      - name: Stage vcpkg + MSVC runtime DLLs
-        shell: pwsh
-        run: |
-          ./scripts/stage_vcpkg_runtime_dlls_build_release.ps1
-          ./scripts/stage_msvc_runtime_dlls_build_release.ps1 -Architecture $env:EDR_RELEASE_ARCH
-          if ($env:EDR_INCLUDE_WINDIVERT -eq 'true') {
-            ./scripts/stage_windivert_runtime.ps1 -DestinationDir "build\Release"
-          } else {
-            Write-Host "WinDivert is intentionally omitted from ARM64: upstream WinDivert 2.2.2 has no ARM64 driver."
-          }
-
-          $stagedYara = @(Get-ChildItem -Path "build\Release" -Filter "*.dll" -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '(?i)yara.*\.dll$' })
-          if (-not $stagedYara -or $stagedYara.Count -lt 1) {
-            Write-Warning "No YARA runtime DLL staged; vcpkg libyara may be static for $env:EDR_VCPKG_TRIPLET."
-          } else {
-            Write-Host "Verified staged YARA runtime DLL(s): $($stagedYara.Name -join ', ')"
-          }
-
-      - name: Independent replay receipt and process inspection fixture
-        shell: pwsh
-        run: |
-          & ctest --test-dir build -C Release -R '^p0_validation_matrix$' --no-tests=error --output-on-failure
-          if ($LASTEXITCODE) { throw 'Matrix replay failed' }
-          $receipt = "Frozen P0 replay matrix: cases=$env:EDR_P0_TEST_MATRIX_CASES sha256=$env:EDR_P0_TEST_MATRIX_SHA256"
-          if (-not (Select-String -LiteralPath build/Testing/Temporary/LastTest.log -SimpleMatch $receipt -Quiet)) {
-            throw 'Missing frozen matrix receipt'
-          }
-          Write-Host $receipt
-          & ctest --test-dir build -C Release -R '^native_v5_capabilities$' --no-tests=error --output-on-failure --timeout 150
-          if ($LASTEXITCODE) { throw 'Process inspection fixture failed' }
-      - name: Independent semantic audit with aggregate receipt
-        if: always() && !cancelled() && env.VCPKG_INSTALLED_ROOT != ''
-        shell: pwsh
-        run: |
-          & ctest --test-dir build -C Release -R '^windows_rule_semantic_audit$' --no-tests=error --output-on-failure
-          $auditStatus = $LASTEXITCODE
+          $env:PATH="$env:VCPKG_INSTALLED_ROOT\bin;$env:PATH"
           @'
-          import json,hashlib,pathlib
-          q=json.loads(pathlib.Path("build/windows-rule-audit-result.json").read_text(encoding="utf8"))
-          cases=q["cases"]
-          if len(cases)!=176 or not q["native_windows_verified"]:raise SystemExit("Incomplete native audit")
-          rows=[[c["case_id"],c["expect_match"],c["actual_match"]] for c in cases]
-          digest=hashlib.sha256(json.dumps(rows,separators=(",",":")).encode()).hexdigest()
-          fp=sum(not c["expect_match"] and c["actual_match"] for c in cases)
-          fn=sum(c["expect_match"] and not c["actual_match"] for c in cases)
-          print("Semantic receipt",q["native_windows_arch"],len(rows),fp,fn,digest,flush=True)
+          import hashlib, os, subprocess, tempfile
+          from pathlib import Path
+          binary, = Path('build').resolve().rglob('test_native_v5_capabilities.exe')
+          sha=hashlib.sha256(binary.read_bytes()).hexdigest()
+          print('V5 fixture SHA256',sha,flush=True)
+          # A private drive keeps the test's rooted /tmp path off existing volumes.
+          subst=Path(os.environ["SystemRoot"])/"System32"/"subst.exe"
+          with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as p:
+              drive=next(x+":" for x in "ZYXWVUTSR" if x+":\\" not in os.listdrives())
+              subprocess.run([str(subst),drive,p],check=True,timeout=10)
+              try:
+                  root=Path(drive+"/")
+                  work=root/"run"
+                  work.mkdir()
+                  if not (Path(p)/"run").samefile(work) or (root/"tmp").exists():
+                      raise RuntimeError("Unexpected scratch directory")
+                  results=[]
+                  for label in ("absent","present"):
+                      if label=="present": (root/"tmp").mkdir()
+                      if hashlib.sha256(binary.read_bytes()).hexdigest()!=sha:raise RuntimeError("Binary changed")
+                      r=subprocess.run([str(binary)],cwd=work,timeout=85,capture_output=True)
+                      output=r.stdout+r.stderr
+                      failed=b"Assertion failed" in output and b"sidecar_encrypted" in output
+                      passed=r.returncode==0 and b"all native v5 capability tests passed" in output
+                      print("V5 fixture result",label,"exit",r.returncode,"encryption_assertion",failed,"passed",passed,flush=True)
+                      results.append((r.returncode,failed,passed))
+                  if not results[1][2]: raise SystemExit("V5 with scratch directory failed")
+                  if results[0][0]!=0: raise SystemExit("Original missing-directory fixture still fails")
+              finally:
+                  subprocess.run([str(subst),drive,"/D"],check=True,timeout=10)
           '@ | python -
-          if ($LASTEXITCODE -or $auditStatus) { throw 'Semantic audit failed' }
-      - name: Independent native telemetry contracts
-        if: always() && !cancelled() && env.VCPKG_INSTALLED_ROOT != ''
-        shell: pwsh
-        run: |
-          $opensslTools = Join-Path $env:VCPKG_INSTALLED_ROOT 'tools\openssl'
-          & .\tests\run_telemetry_windows_native.ps1 -BuildDir build -Configuration Release -OpenSslBin $opensslTools
-          if ($LASTEXITCODE) { throw 'Native telemetry failed' }
+          if ($LASTEXITCODE) { throw 'v5 diagnostic contains a failed case' }
