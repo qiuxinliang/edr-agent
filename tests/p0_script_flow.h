@@ -226,7 +226,7 @@ static int script_detail_has(const char *detail, const char *token, size_t lengt
   return strstr(detail, bounded) != NULL;
 }
 
-static void script_frame(const EdrBehaviorRecord *r, cJSON *report, int pair) {
+static void script_frame(const EdrBehaviorRecord *r, cJSON *report, int pair, int cold) {
   char reason[160];
   assert(edr_egress_batch_validate(expected_wire, 12u, expected_wire + 12u, expected_size - 12u,
                                    reason, sizeof(reason)));
@@ -276,7 +276,7 @@ static void script_frame(const EdrBehaviorRecord *r, cJSON *report, int pair) {
   cJSON_AddNumberToObject(report, "wire_time", a->timestamp_ns == r->event_time_ns);
   cJSON_AddNumberToObject(report, "wire_marker", script_detail_has(detail, marker, 39));
   cJSON_AddNumberToObject(report, "wire_block", script_detail_has(detail, block, 36));
-  script_window(r, ev->event_id, report);
+  if (!cold) script_window(r, ev->event_id, report);
   cJSON_Delete(subject);
   free(ev);
 }
@@ -300,7 +300,7 @@ static void script_select_batch(const char *id) {
   expected_size = script_batches[i].size;
 }
 
-static void script_deliver(const char *path, const EdrBehaviorRecord *r, cJSON *report, int pair) {
+static void script_deliver(const char *path, const EdrBehaviorRecord *r, cJSON *report, int pair, int cold) {
   sqlite3 *db = read_queue(path);
   sqlite3_stmt *st = NULL;
   assert(!script_batch_count && sqlite3_prepare_v2(db,
@@ -320,7 +320,7 @@ static void script_deliver(const char *path, const EdrBehaviorRecord *r, cJSON *
     memcpy(expected_wire, sqlite3_column_blob(st, 1), expected_size);
     cJSON *frame = pair ? cJSON_CreateObject() : report;
     if (pair) assert(cJSON_AddItemToArray(batches, frame) && cJSON_AddStringToObject(frame, "batch_id", id));
-    script_frame(r, frame, pair);
+    script_frame(r, frame, pair, cold);
   }
   assert(rc == SQLITE_DONE && script_batch_count > 0 && !sqlite3_finalize(st) && !sqlite3_close(db));
   edr_storage_queue_poll_drain();
@@ -425,9 +425,9 @@ static void script_background(const EdrBehaviorRecord *trigger, cJSON *out, cons
 }
 #endif
 
-static cJSON *script_step(const char *mode, const EdrBehaviorRecord *r, int64_t start) {
+static cJSON *script_step(const char *mode, const EdrBehaviorRecord *r, int64_t start, int cold) {
   edr_local_evidence_cache_test_set_now_unix_ns(r->event_time_ns);
-  int pair = !strcmp(mode, "lab-pair");
+  int pair = cold || !strcmp(mode, "lab-pair");
   cJSON *report = cJSON_CreateObject();
   /* The paired case observes only the emitter's single evaluation. */
   if (!pair) {
@@ -442,6 +442,8 @@ static cJSON *script_step(const char *mode, const EdrBehaviorRecord *r, int64_t 
   }
   unsigned previous = delivered;
   int emitted = edr_p0_rule_try_emit(r);
+  if (emitted && (!strcmp(mode, "lab-trigger") || !strcmp(mode, "lab-trigger-exit")))
+    script_test_env("EDR_ORDINARY_HISTORY", "1");
   edr_local_evidence_cache_record_behavior(r);
   int pending = sql_number(script_queue, "SELECT count(*) FROM event_queue WHERE status='pending'");
   char hash[65];
@@ -451,9 +453,9 @@ static cJSON *script_step(const char *mode, const EdrBehaviorRecord *r, int64_t 
   cJSON_AddStringToObject(report, "snippet_sha256", hash);
   cJSON_AddNumberToObject(report, "emitted", emitted);
   cJSON_AddNumberToObject(report, "candidates", sql_number(script_cache, "SELECT count(*) FROM p0_candidates"));
-  script_history(r, start, report, 0);
+  if (!cold) script_history(r, start, report, 0);
   cJSON_AddNumberToObject(report, "queued", pending);
-  if (pending) script_deliver(script_queue, r, report, pair);
+  if (pending) script_deliver(script_queue, r, report, pair, cold);
   int after = sql_number(script_queue, "SELECT count(*) FROM event_queue");
   assert(!after && delivered - previous == (unsigned)pending);
   cJSON_AddNumberToObject(report, "pending_after", after);
@@ -463,7 +465,11 @@ static cJSON *script_step(const char *mode, const EdrBehaviorRecord *r, int64_t 
 }
 
 static int test_p0_script_flow(const char *mode, int sequence) {
-  int pair = sequence && !strcmp(mode, "lab-pair");
+  /* Leave history and window queries to the reader. Querying ordinary
+   * history here would commit a pending writer batch. */
+  int on_hit = sequence && (!strcmp(mode, "lab-trigger") || !strcmp(mode, "lab-trigger-exit"));
+  int cold = on_hit || (sequence && (!strcmp(mode, "lab-start") || !strcmp(mode, "lab-start-exit")));
+  int pair = cold || (sequence && !strcmp(mode, "lab-pair"));
   int lab = pair || !strcmp(mode, "lab");
   assert(lab || (!sequence && !strcmp(mode, "production")));
   assert(getenv("EDR_P0_PURPOSE_ARCHIVE_BASE") && *getenv("EDR_P0_PURPOSE_ARCHIVE_BASE"));
@@ -487,7 +493,7 @@ static int test_p0_script_flow(const char *mode, int sequence) {
     }
   }
   cJSON_Delete(obj);
-  script_test_env("EDR_ORDINARY_HISTORY", "1");
+  script_test_env("EDR_ORDINARY_HISTORY", on_hit ? "0" : "1");
   if (lab) script_lab_rule(pair);
   else assert(getenv("EDR_P0_IR_PATH") && *getenv("EDR_P0_IR_PATH"));
   edr_p0_rule_ir_reload();
@@ -500,12 +506,24 @@ static int test_p0_script_flow(const char *mode, int sequence) {
   assert(edr_p0_rule_source_only_recover_after_queue_open() == 1);
   cJSON *report = cJSON_CreateArray();
   for (int i = 0; i < count; ++i) {
-    cJSON *step = script_step(mode, &r[i], r->event_time_ns);
-    script_v2_step(r, i, step, 0);
+    cJSON *step = script_step(mode, &r[i], r->event_time_ns, cold);
+    if (!cold) script_v2_step(r, i, step, 0);
 #ifdef EDR_TEST_HISTORY_SEGMENTS
-    if (sequence && getenv("EDR_TEST_HISTORY_ALLOCATION")) script_space_sample(step, "open_allocated");
+    if (!cold && sequence && getenv("EDR_TEST_HISTORY_ALLOCATION")) script_space_sample(step, "open_allocated");
 #endif
     assert(cJSON_AddItemToArray(report, step));
+  }
+  if (cold) {
+    char *out = cJSON_PrintUnformatted(report);
+    assert(out && puts(out) >= 0 && !fflush(stdout));
+    /* A distinct exit status detects a mistaken graceful shutdown. */
+    if (!strcmp(mode, "lab-trigger-exit") || !strcmp(mode, "lab-start-exit")) _Exit(73);
+    edr_storage_queue_close();
+    edr_local_evidence_cache_close();
+    cJSON_free(out);
+    cJSON_Delete(report);
+    free(r);
+    return 0;
   }
 #ifdef EDR_TEST_HISTORY_SEGMENTS
   const char *background = getenv("EDR_TEST_HISTORY_BACKGROUND");

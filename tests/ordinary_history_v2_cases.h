@@ -686,7 +686,8 @@ static void history_native_script(const char *mode, int64_t issued) {
   cJSON *request = history_v2_request(t, issued);
   history_v2_replace(request, "tenant_id", cfg.agent.tenant_id);
   history_v2_replace(request, "endpoint_id", cfg.agent.endpoint_id);
-  history_v2_replace(request, "alert_id", "lab-4104");
+  int cold = !strcmp(mode, "lab-4104-A") || !strcmp(mode, "lab-4104-B");
+  history_v2_replace(request, "alert_id", cold ? mode : "lab-4104");
   history_v2_replace(request, "source_event_id", fixture_string(manifest, "source_event_id"));
   history_v2_replace(request, "process_start_key", (const char *)sqlite3_column_text(st, 1));
   history_v2_replace(request, "process_creation_filetime_100ns", (const char *)sqlite3_column_text(st, 2));
@@ -700,7 +701,7 @@ static void history_native_script(const char *mode, int64_t issued) {
   assert(sqlite3_step(st) == SQLITE_DONE && !sqlite3_finalize(st) && !sqlite3_close(db));
 
   int expected = 0;
-  int export_page = !strcmp(mode, "encrypted");
+  int export_page = cold || !strcmp(mode, "encrypted");
   if (!strcmp(mode, "recycled")) {
     const char *birth = fixture_string(request, "process_creation_filetime_100ns");
     history_v2_replace(request, "process_creation_filetime_100ns", !strcmp(birth, "1") ? "2" : "1");
@@ -722,7 +723,9 @@ static void history_native_script(const char *mode, int64_t issued) {
   cJSON *receipt = history_v2_run(key, request, issued, expected, export_page, NULL, record);
   if (!expected) {
     const cJSON *rows = cJSON_GetObjectItemCaseSensitive(receipt, "rows");
-    assert(cJSON_IsArray(rows) && cJSON_GetArraySize(rows) == (export_page ? 3 : 0) &&
+    /* The cold test compares the exact rows with a pre-query SQLite copy. */
+    int count = cJSON_GetArraySize(rows);
+    assert(cJSON_IsArray(rows) && (cold ? count <= 3 : count == (export_page ? 3 : 0)) &&
            cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(receipt, "output_truncated")) &&
            cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(receipt, "integrity_errors")) == 0);
   }

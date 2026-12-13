@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -144,6 +145,70 @@ def check(writer, reader, start, offset, auxiliary="", split="", shared_prefix_c
         return steps[1], last["reopened_history_sha256"][1], rows
 
 
+def check_cold_pair(writer, reader, start, snippet, baseline, mode):
+    records = [observation(start + i * 10**9, i, 64) for i in range(3)]
+    records[1]["script_snippet"] = snippet
+    ids = [r["event_id"] for r in records]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("EDR_")}
+    with tempfile.TemporaryDirectory(prefix="p0-cold-") as directory:
+        work = Path(directory)
+        env.update(EDR_P0_PURPOSE_ARCHIVE_BASE=str(work / "rules"), EDR_EVIDENCE_FIELD_ENCRYPT="1")
+        run = subprocess.run([writer, "--p0-4104-sequence", mode], cwd=work, env=env, timeout=20,
+                             input=json.dumps(records).encode(), capture_output=True)
+        assert run.returncode == (73 if mode.endswith("-exit") else 0), f"{mode} writer exit={run.returncode}"
+        steps = json.loads(run.stdout)
+        assert [s["event_id"] for s in steps] == ids
+        for key in ("emitted", "queued", "delivered"):
+            assert [s[key] for s in steps] == [0, 2, 0]
+        assert [s["candidates"] for s in steps] == [0, 1, 1]
+        frames = steps[1]["batches"]
+        assert sorted(f["wire_rule_id"] for f in frames) == ["R-LAB-4104", "R-LAB-4104-B"]
+        assert all(f["wire_script_exact"] and f["wire_event_id"] == ids[1] for f in frames)
+
+        # Recover the stopped writer's DB and WAL together on a copy. Leave
+        # the original untouched until the first signed reader opens it.
+        history = work / "ps4104-cache.db.ordinary-history"
+        copy = work / "snapshot.db"
+        shutil.copyfile(history, copy)
+        wal = Path(str(history) + "-wal")
+        if wal.exists():
+            shutil.copyfile(wal, str(copy) + "-wal")
+        with closing(sqlite3.connect(copy)) as db:
+            assert db.execute("PRAGMA quick_check").fetchall() == [("ok",)]
+            stored = db.execute("SELECT source_event_id,host_seq,substr(cmdline,1,7) FROM ordinary_events "
+                                "ORDER BY first_ns,host_seq").fetchall()
+        positions = [ids.index(event) for event, _, _ in stored]
+        assert positions == sorted(set(positions)) and all(tag == "enc:v1:" for _, _, tag in stored)
+        if mode == "lab-start":
+            assert positions == [0, 1, 2]
+        elif mode == "lab-trigger":
+            assert positions[-2:] == [1, 2]
+        elif mode == "lab-start-exit":
+            assert 0 in positions  # The direct alert published the earlier batch.
+        # A future writer may commit earlier. Check every durable fact,
+        # without requiring an interrupted run to lose a particular row.
+        expected = [dict(baseline[i], host_seq=str(row[1])) for i, row in zip(positions, stored)]
+        tasks = set()
+        for label in ("lab-4104-A", "lab-4104-B"):
+            run = subprocess.run([reader, "--history-v2-native-script", label], cwd=work, env=env,
+                                 timeout=25, capture_output=True)
+            assert not run.returncode, f"{mode} {label} reader exit={run.returncode}"
+            page = work / "history-page-1.json"
+            envelope = json.loads(page.read_bytes())
+            page.unlink()
+            tasks.add(envelope["task_id"])
+            receipt = json.loads(envelope["detail"])
+            scope = receipt["scope"]
+            assert scope == json.loads(envelope["payload"]) and scope["alert_id"] == label
+            assert scope["source_event_id"] == ids[1] and scope["source_time_ns"] == records[1]["event_time_ns"]
+            for field in ("pid", "process_start_key", "process_creation_filetime_100ns"):
+                assert scope[field] == records[1][field]
+            assert receipt["absence_is_evidence"] is False and receipt["rows"] == expected
+        assert len(tasks) == 2
+        preview = next((len(r["cmdline"].encode()) for r in receipt["rows"] if r["source_event_id"] == ids[1]), 0)
+        print(f"{mode} committed={positions} signed={len(tasks)} preview={preview}")
+
+
 def main(writer, reader):
     if not __debug__:
         raise RuntimeError("Test assertions must be enabled")
@@ -183,6 +248,8 @@ def main(writer, reader):
     assert paired["event_id"] == second["wire_event_id"]
     assert paired["snippet_sha256"] == second["snippet_sha256"] and paired_hash == long_hash
     assert paired_rows == long_rows
+    for mode in ("lab-start", "lab-trigger", "lab-start-exit", "lab-trigger-exit"):
+        check_cold_pair(writer, reader, start + 1, long, paired_rows, mode)
 
     # Change one byte and use the same two-rule bundle for a new event.
     control, _, control_rows = check(writer, reader, start + 3, 64, shared_prefix_case="# y" + long[3:],
