@@ -51,7 +51,7 @@ static void t19_net(const EdrBehaviorRecord *src, int offset, unsigned port) {
   free(net);
 }
 
-static void t19_read(const EdrBehaviorRecord *r, const char *phase) {
+static void t19_read_network(const EdrBehaviorRecord *r, const char *phase, unsigned port) {
   EdrAlertWindowQuery q = {0};
   char out[8193];
   q.tenant_id = r->tenant_id;
@@ -63,14 +63,19 @@ static void t19_read(const EdrBehaviorRecord *r, const char *phase) {
   q.until_ns = r->event_time_ns + 120 * T19_SEC;
   q.expires_unix_ms = r->event_time_ns / 1000000 + 75000;
   q.include_gap_detail = 1;
-  q.kind = "network";
+  q.kind = port ? "network_port" : "network";
+  q.remote_port = port;
   q.limit = 50;
   q.max_bytes = 8192;
-  q.alert_id = "alert-t19";
+  q.alert_id = !strcmp(r->event_id, "t19-other") ? "alert-t19-b" : "alert-t19";
   q.source_event_id = r->event_id;
   q.source_time_ns = r->event_time_ns;
   assert(edr_local_evidence_cache_query_alert_window_json(&q, out, sizeof(out)) == 0);
   printf("WINDOW %s %s\n", phase, out);
+}
+
+static void t19_read(const EdrBehaviorRecord *r, const char *phase) {
+  t19_read_network(r, phase, 0);
 }
 
 static void t19_limit_first_bundle(const char *path, int page_cap, int headroom) {
@@ -109,6 +114,11 @@ static int test_p0_retention(const char *step, int deferred, int tight, int64_t 
   int framed = getenv("EDR_TEST_T19_FRAME") != NULL;
   int full = tight && !(page_cap && framed);
   const char *burst = getenv("EDR_TEST_T19_BURST_PAGES");
+  const char *stress = getenv("EDR_TEST_T19_STRESS");
+  int pair = stress && !strcmp(stress, "pair");
+  int replay = stress && !strcmp(stress, "replay");
+  assert(!stress || (page_cap && !burst && !framed && (start || promote) &&
+                     (pair || replay || !strcmp(stress, "distinct"))));
   int headroom = burst ? atoi(burst) : page_cap && tight ? 1 : 2;
   const char *profile = getenv("EDR_TEST_T19_PROFILE");
   assert(!burst || (page_cap && profile &&
@@ -157,6 +167,18 @@ static int test_p0_retention(const char *step, int deferred, int tight, int64_t 
   strcpy(r->cmdline, "inert.exe --synthetic -enc");
   strcpy(r->image_path_resolution_status, "RESOLVED");
 
+  EdrBehaviorRecord *other = NULL;
+  if (pair) {
+    other = malloc(sizeof(*other));
+    assert(other);
+    *other = *r;
+    other->pid++;
+    other->process_start_key++;
+    other->process_creation_filetime_100ns++;
+    strcpy(other->event_id, "t19-other");
+    edr_behavior_bind_parent_context(other);
+  }
+
   edr_local_evidence_cache_test_set_now_unix_ns(t + (start ? 0 : promote ? 45 : 47) * T19_SEC);
   /* Isolate the original cutoff from a failed generation check on restart.
    * On the final reopen explicitly exercise the unverified-generation path. */
@@ -167,6 +189,18 @@ static int test_p0_retention(const char *step, int deferred, int tight, int64_t 
   assert(!edr_local_evidence_cache_open(cache, 16, burst && !start ? 72 : 24));
   if (promote) {
     t19_read(r, "reopened");
+    if (pair) t19_read(other, "other_before");
+    if (stress && !pair) {
+      /* The 8 KiB general reply can truncate. Verify each input separately
+       * against the original owner before opening the queue. */
+      t19_read_network(r, "pre", port);
+      for (unsigned i = 0; i <= 32; ++i) {
+        if (!replay || i == 0 || i == 32) t19_read_network(r, "post", 51900u + i);
+      }
+      edr_local_evidence_cache_close();
+      free(r);
+      return 0;
+    }
     printf("FLOORS %d %d\n",
            sql_number(cache, "SELECT coalesce(max(context_window_protect_until_active_ms),0) FROM p0_candidates"),
            sql_number(cache, "SELECT coalesce(max(alert_context_protect_until_active_ms),0) FROM p0_candidates"));
@@ -184,7 +218,7 @@ static int test_p0_retention(const char *step, int deferred, int tight, int64_t 
     assert(!sql_number(cache, "SELECT value FROM metrics WHERE metric_name='local_retention_v1_active_ms'"));
     edr_local_evidence_cache_test_set_retention_monotonic_ms(11750);
     printf("FIRST_TICK 1750\n");
-    if (tight || page_cap) t19_limit_first_bundle(cache, page_cap, headroom);
+    if (tight || (page_cap && !stress)) t19_limit_first_bundle(cache, page_cap, headroom);
     assert(edr_p0_rule_try_emit(r) == !deferred);
     edr_local_evidence_cache_get_status(&s);
     assert(s.candidate_requests == (unsigned)!deferred);
@@ -202,7 +236,21 @@ static int test_p0_retention(const char *step, int deferred, int tight, int64_t 
     assert(!s.candidate_failure_reasons[EDR_EVIDENCE_FAILURE_CAPACITY] && !s.db_capacity_evicted);
     assert(!full || strstr(s.last_error, "sqlite=13"));
     assert(s.p0_candidates_written == (unsigned)!full);
-    if (burst) {
+    if (pair) {
+      t19_net(other, -1, 51751);
+      assert(edr_p0_rule_try_emit(other) == !deferred);
+      edr_local_evidence_cache_record_behavior(other);
+      edr_local_evidence_cache_test_set_now_unix_ns(t + 2 * T19_SEC);
+      t19_net(r, 2, 51742);
+      t19_net(other, 2, 51752);
+      t19_read(other, "other_start");
+    } else if (stress) {
+      for (int i = 0; i <= 32; ++i) {
+        int index = replay && i < 32 ? 0 : i;
+        edr_local_evidence_cache_test_set_now_unix_ns(t + (i / 2) * T19_SEC);
+        t19_net(r, index / 2, 51900u + (unsigned)index);
+      }
+    } else if (burst) {
       for (int i = 0; i <= 4; ++i) {
         edr_local_evidence_cache_test_set_now_unix_ns(t + i * T19_SEC);
         t19_net(r, i, 51900u + (unsigned)i);
@@ -226,6 +274,15 @@ static int test_p0_retention(const char *step, int deferred, int tight, int64_t 
       edr_local_evidence_cache_test_set_now_unix_ns(t + 2 * T19_SEC);
       t19_net(r, 2, port + 1);
     }
+  } else if (promote && pair) {
+    /* One normal poll, then re-deliver B alone under the wider setting. */
+    assert(edr_p0_rule_poll_deferred_match() == deferred);
+    assert(edr_p0_rule_try_emit(other) == !deferred);
+    edr_local_evidence_cache_record_behavior(other);
+    edr_local_evidence_cache_test_set_now_unix_ns(t + 46 * T19_SEC);
+    t19_net(r, 46, 51744);
+    t19_net(other, 46, 51754);
+    t19_read(other, "other_after");
   } else if (promote) {
     int needs_owner = !sql_number(cache, "SELECT count(*) FROM p0_candidates");
     t19_net(r, 44, 51743);
@@ -258,6 +315,7 @@ static int test_p0_retention(const char *step, int deferred, int tight, int64_t 
 #endif
   edr_local_evidence_cache_close();
   edr_storage_queue_close();
+  free(other);
   free(r);
   return 0;
 }

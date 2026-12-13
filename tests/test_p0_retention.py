@@ -1,4 +1,4 @@
-"""T19 cutoff probe. Only --require-recovery can establish recovery.
+"""T19 cutoff probe. Only the --require-* modes assert recovery.
 
 The default and --replay-counterexample reproduce b4bf4b5d's lost bound.
 --page-cap uses a long image path and a one-page margin, without a trigger.
@@ -7,6 +7,8 @@ with and without a checked Zstd frame, including the 1-page pressure case.
 --framed runs the forced failure and control with the test frame writer.
 --require-burst-recovery compares all six facts to a successful TEXT run after
 the first TEXT owner fails. Use a Zstd-capable executable to hash the owners.
+--require-stress-recovery checks two overlapping failures, exact replays and
+33 distinct post facts. It stops before delivery and uses targeted port reads.
 Recovery must retain both original facts before promotion or replay. Each process
 uses a real encrypted rule bundle, queue and cache. Only the external receiver,
 clock and generation check are test inputs. No platform ACK is claimed.
@@ -41,6 +43,7 @@ def probe(args, directory, deferred, tight, t, alternate=False, *,
         start, finish = step == "start", step == "finish"
         env = dict(os.environ, EDR_P0_PURPOSE_ARCHIVE_BASE=str(directory / "rules"),
                    EDR_EVIDENCE_CONTEXT_WINDOW_S="30" if start else "120")
+        env.pop("EDR_TEST_T19_STRESS", None)
         env.pop("EDR_TEST_T19_PROFILE", None)
         if profile:
             env["EDR_TEST_T19_PROFILE"] = profile
@@ -194,6 +197,104 @@ def require_burst_recovery(args):
         raise AssertionError(f"burst recovery failed (deferred, profile, cause): {failures}")
 
 
+def stress_case(exe, kind, deferred, tight, t):
+    with tempfile.TemporaryDirectory() as temp:
+        directory = Path(temp)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("EDR_TEST_T19_")}
+        env.update(EDR_TEST_T19_STRESS=kind, EDR_TEST_T19_PAGE_CAP="1",
+                   EDR_P0_PURPOSE_ARCHIVE_BASE=str(directory / "rules"))
+        queue = []
+        for step, seconds in (("start", "30"), ("promote", "120")):
+            env["EDR_EVIDENCE_CONTEXT_WINDOW_S"] = seconds
+            result = subprocess.run([exe, "--p0-retention", step, str(deferred), str(tight), str(t)],
+                                    cwd=directory, env=env, check=True, timeout=15,
+                                    stdout=subprocess.PIPE, text=True)
+            with closing(sqlite3.connect(directory / "t19-queue.db")) as db:
+                pending = db.execute("SELECT payload FROM event_queue WHERE status='pending' "
+                                     "ORDER BY payload").fetchall()
+                states = db.execute("SELECT state FROM p0_deferred_match ORDER BY state").fetchall()
+                assert not db.execute("SELECT count(*) FROM enforcement_terminal_journal").fetchone()[0]
+                assert db.execute("SELECT count(*) FROM event_queue").fetchone()[0] == len(pending)
+                count = 2 if kind == "pair" else 1
+                promoted = int(deferred and kind == "pair" and step == "promote")
+                assert len(pending) == (promoted if deferred else count)
+                assert states == [("completed",)] * promoted + [("pending",)] * (deferred * count - promoted)
+                queue.append((pending, states))
+        with closing(sqlite3.connect(directory / "t19-cache.db")) as db:
+            owners = db.execute("SELECT candidate_id,context_window_protect_until_active_ms,"
+                                "alert_context_protect_until_active_ms FROM p0_candidates "
+                                "ORDER BY candidate_id").fetchall()
+            anchors = db.execute("SELECT committed_seq,chain_sha256 FROM evidence_anchor").fetchall()
+        views = []
+        for line in result.stdout.splitlines():
+            if line.startswith("WINDOW "):
+                _, name, raw = line.split(" ", 2)
+                views.append((name, json.loads(raw)))
+        return views, queue, owners, anchors
+
+
+def verify_stress_views(kind, views, t):
+    second = 10**9
+    if kind == "pair":
+        a = [(51741, -1), (51742, 2)]
+        b = [(51751, -1), (51752, 2)]
+        expected = [("reopened", a), ("other_before", b), ("other_after", b), ("promote", a)]
+    else:
+        # General reads can run out of bytes. Require the narrow replies even
+        # if the general read has returned exactly the expected row count.
+        assert views and views[0][0] == "reopened"
+        views = views[1:]
+        indices = (0, 32) if kind == "replay" else range(33)
+        expected = [("pre", [(51741, -1)])] + [("post", [(51900 + i, i // 2)]) for i in indices]
+    assert [name for name, _ in views] == [name for name, _ in expected]
+    for (phase, view), (_, facts) in zip(views, expected):
+        scope = view["scope"]
+        other = phase.startswith("other_")
+        assert scope["pid"] == 9000 + int(other)
+        assert scope["source_event_id"] == ("t19-other" if other else "t19-trigger")
+        if kind != "pair":
+            assert scope["remote_port"] == facts[0][0]
+        assert not view["output_truncated"] and not view["scan_limited"]
+        actual = [(row["remote_port"], row["phase"], int(row["event_time_ns"]) - t) for row in view["rows"]]
+        want = [(p, "pre" if offset < 0 else "post", offset * second) for p, offset in facts]
+        assert actual == want, (phase, view["coverage"], actual, want)
+        assert all(row[k] == scope[k] for row in view["rows"] for k in
+                   ("pid", "process_start_key", "process_creation_filetime_100ns"))
+        assert view["coverage"] == "retained_window"
+        assert int(view["window_from_ns"]) == t - 30 * second
+        assert int(view["window_until_ns"]) == t + 30 * second
+
+
+def require_stress_recovery(exe):
+    failures = []
+    for kind in ("pair", "replay", "distinct"):
+        for deferred in (0, 1):
+            t = time.time_ns()
+            control = stress_case(exe, kind, deferred, 0, t)
+            verify_stress_views(kind, control[0], t)
+            expected = 2 if kind == "pair" else 1
+            assert len(control[2]) == expected and len(control[3]) == 1 and control[3][0][0] == expected
+            assert all(row[1:] == (31750, 0 if deferred else 86401750) for row in control[2])
+            print("control passed", kind, deferred, flush=True)
+            try:
+                sample = stress_case(exe, kind, deferred, 1, t)
+                if kind == "pair":
+                    for name, view in sample[0]:
+                        until = view.get("window_until_ns")
+                        cutoff = (int(until) - t) // 10**9 if until else None
+                        ports = [row["remote_port"] for row in view["rows"]]
+                        print("pair", deferred, name, view["coverage"], cutoff, ports, flush=True)
+                assert sample[1] == control[1], "queued alert changed"
+                verify_stress_views(kind, sample[0], t)
+                assert sample[0] == control[0], "changed consumer-visible facts or gaps"
+                assert sample[2:] == control[2:], "changed owner, protection floor or chain"
+                print("recovered", kind, deferred, flush=True)
+            except AssertionError as error:
+                failures.append((kind, deferred, str(error)))
+    if failures:
+        raise AssertionError(f"stress recovery failed (case, deferred, cause): {failures}")
+
+
 def compare_frames(args):
     for delayed in (0, 1):
         for profile in ("repeated", "mixed", "varied"):
@@ -244,13 +345,17 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--require-recovery", action="store_true")
     mode.add_argument("--require-burst-recovery", action="store_true")
+    mode.add_argument("--require-stress-recovery", action="store_true")
     mode.add_argument("--replay-counterexample", action="store_true")
     mode.add_argument("--compare-frames", action="store_true")
     parser.add_argument("--page-cap", action="store_true")
     parser.add_argument("--framed", action="store_true")
     args = parser.parse_args()
-    if args.framed and (args.page_cap or args.compare_frames or args.require_burst_recovery):
+    if args.framed and (args.page_cap or args.compare_frames or args.require_burst_recovery or args.require_stress_recovery):
         parser.error("--framed requires the forced SQLITE_FULL fixture")
+    if args.require_stress_recovery:
+        require_stress_recovery(args.exe)
+        raise SystemExit(0)
     if args.require_burst_recovery:
         args.page_cap = args.require_recovery = True
         require_burst_recovery(args)
