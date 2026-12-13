@@ -18,6 +18,11 @@ import time
 MARKER = "EDR4104" + "0123456789abcdef" * 2
 
 
+def script_snippet(text, block):
+    return (text + f" source=eventlog_ps_4104 scriptblock_id=00000000-0000-4000-8000-{block:012d}"
+            f" original_length={len(text.encode())}")
+
+
 def observation(stamp, index, offset, split=""):
     text = ("# before", "# " + "x" * 3070, "# after")[index]
     if index == 1 and offset is not None:
@@ -30,16 +35,16 @@ def observation(stamp, index, offset, split=""):
             raw[2049 - len(char):2049] = char
             text = raw.decode()
             assert len(raw) == 3072 and raw.index(MARKER.encode()) == offset
-    snippet = (text + f" source=eventlog_ps_4104 scriptblock_id=00000000-0000-4000-8000-{index + 1:012d}"
-               f" original_length={len(text.encode())}")
     return dict(event_id=f"e-2a-{stamp:x}-01", event_time_ns=str(stamp), pid=42, ppid=0, priority=1,
                 process_start_key="10234", process_creation_filetime_100ns="133000000000000111",
                 process_generation_source="process_tree_cache_verified", process_name="",
-                source_completeness="", source_truncated_fields="", script_snippet=snippet)
+                source_completeness="", source_truncated_fields="", script_snippet=script_snippet(text, index + 1))
 
 
-def check(writer, reader, start, offset, auxiliary="", split=""):
+def check(writer, reader, start, offset, auxiliary="", split="", shared_prefix_case=None):
     records = [observation(start + i * 10**9, i, offset, split) for i in range(3)]
+    if shared_prefix_case is not None:
+        records[1]["script_snippet"] = shared_prefix_case
     if auxiliary:
         records[1]["powershell_script_block"] = auxiliary
     expected = [r["script_snippet"].encode()[:2048] for r in records]
@@ -115,7 +120,9 @@ def check(writer, reader, start, offset, auxiliary="", split=""):
             assert [r["first_ns"] for r in rows] == [r["event_time_ns"] for r in records]
             assert [r["cmdline"] for r in rows] == [s.decode() for s in expected]
             assert all(r["type"] == 40 for r in rows)
-            assert ["scriptblock_id=" in r["cmdline"] for r in rows] == [True, False, True]
+            # In the shared-prefix pair both previews contain this literal,
+            # but only the shorter one includes its own trailing metadata.
+            assert ["scriptblock_id=" in r["cmdline"] for r in rows] == [True, shared_prefix_case is not None, True]
             assert (MARKER in rows[1]["cmdline"]) == (offset + len(MARKER) <= 2048)
             print(f"offset={offset} wire={steps[1]['wire_script_bytes']} preview={len(rows[1]['cmdline'].encode())} "
                   f"marker={int(MARKER in rows[1]['cmdline'])} detail={len(envelope['detail'].encode())}")
@@ -142,6 +149,17 @@ def main(writer, reader):
         preview = rows[1]["cmdline"]
         assert len(preview.encode()) == size and preview.count(split) == 1
         assert (MARKER in preview) == kept
+
+    # A long comment contains a complete shorter observation, including
+    # metadata-looking text. Do not infer completeness from those tokens.
+    short = script_snippet(("# " + "x" * 62 + MARKER).ljust(1902, "x"), 2)
+    long = script_snippet(short + "汉" + "x" * 600, 6)
+    first, short_hash, short_rows = check(writer, reader, start, 64, shared_prefix_case=short)
+    second, long_hash, long_rows = check(writer, reader, start + 1, 64, shared_prefix_case=long)
+    assert first["wire_script_bytes"] == 1999 and second["wire_script_bytes"] == 2699
+    assert first["wire_event_id"] != second["wire_event_id"] and short_hash != long_hash
+    assert short_rows[1]["cmdline"] == short
+    assert long_rows[1]["cmdline"] == short + "汉" + "x" * 46
 
     # Only the fixture knows this interval. Compare the actual projection,
     # without prescribing a production preview length or a clipping policy.
