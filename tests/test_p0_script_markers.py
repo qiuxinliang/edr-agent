@@ -18,31 +18,42 @@ import time
 MARKER = "EDR4104" + "0123456789abcdef" * 2
 
 
-def observation(stamp, index, offset):
+def observation(stamp, index, offset, split=""):
     text = ("# before", "# " + "x" * 3070, "# after")[index]
     if index == 1 and offset is not None:
         text = text[:offset] + MARKER + text[offset + len(MARKER):]
+        if split:
+            # The 2000-byte platform cut is just a position in the input.
+            # Keep the marker and the original script length at fixed byte offsets.
+            raw, char = bytearray(text.encode()), split.encode()
+            raw[1999:1999 + len(char)] = char
+            raw[2049 - len(char):2049] = char
+            text = raw.decode()
+            assert len(raw) == 3072 and raw.index(MARKER.encode()) == offset
     snippet = (text + f" source=eventlog_ps_4104 scriptblock_id=00000000-0000-4000-8000-{index + 1:012d}"
-               f" original_length={len(text)}")
+               f" original_length={len(text.encode())}")
     return dict(event_id=f"e-2a-{stamp:x}-01", event_time_ns=str(stamp), pid=42, ppid=0, priority=1,
                 process_start_key="10234", process_creation_filetime_100ns="133000000000000111",
                 process_generation_source="process_tree_cache_verified", process_name="",
                 source_completeness="", source_truncated_fields="", script_snippet=snippet)
 
 
-def check(writer, reader, start, offset, auxiliary=""):
-    records = [observation(start + i * 10**9, i, offset) for i in range(3)]
+def check(writer, reader, start, offset, auxiliary="", split=""):
+    records = [observation(start + i * 10**9, i, offset, split) for i in range(3)]
     if auxiliary:
         records[1]["powershell_script_block"] = auxiliary
-    expected = [r["script_snippet"][:2048] for r in records]  # ASCII fixture
+    expected = [r["script_snippet"].encode()[:2048] for r in records]
+    if split:
+        # The second character ends one byte past the stored preview.
+        expected[1] = expected[1][:2049 - len(split.encode())]
     ids = [r["event_id"] for r in records]
-    hashes = [hashlib.sha256(s.encode()).hexdigest() for s in expected]
+    hashes = [hashlib.sha256(s).hexdigest() for s in expected]
     env = {k: v for k, v in os.environ.items() if not k.startswith("EDR_")}
     with tempfile.TemporaryDirectory(prefix="p0-script-") as directory:
         work = Path(directory)
         env.update(EDR_P0_PURPOSE_ARCHIVE_BASE=str(work / "rules"), EDR_EVIDENCE_FIELD_ENCRYPT="1")
         run = subprocess.run([writer, "--p0-4104-sequence", "lab"], cwd=work, env=env, timeout=20,
-                             input=json.dumps(records).encode(), capture_output=True)
+                             input=json.dumps(records, ensure_ascii=False).encode(), capture_output=True)
         assert not run.returncode, f"offset={offset} writer exit={run.returncode}"
         steps = json.loads(run.stdout)
         assert len(steps) == len(records)
@@ -102,11 +113,11 @@ def check(writer, reader, start, offset, auxiliary=""):
             rows = receipt["rows"]
             assert [r["source_event_id"] for r in rows] == ids
             assert [r["first_ns"] for r in rows] == [r["event_time_ns"] for r in records]
-            assert [r["cmdline"] for r in rows] == expected
+            assert [r["cmdline"] for r in rows] == [s.decode() for s in expected]
             assert all(r["type"] == 40 for r in rows)
             assert ["scriptblock_id=" in r["cmdline"] for r in rows] == [True, False, True]
             assert (MARKER in rows[1]["cmdline"]) == (offset + len(MARKER) <= 2048)
-            print(f"offset={offset} wire={steps[1]['wire_script_bytes']} preview={len(rows[1]['cmdline'])} "
+            print(f"offset={offset} wire={steps[1]['wire_script_bytes']} preview={len(rows[1]['cmdline'].encode())} "
                   f"marker={int(MARKER in rows[1]['cmdline'])} detail={len(envelope['detail'].encode())}")
         return steps[1], last["reopened_history_sha256"][1], rows
 
@@ -122,6 +133,15 @@ def main(writer, reader):
     assert len({step["snippet_sha256"] for step, _, _ in cases}) == len(cases)
     assert len({preview for _, preview, _ in cases}) == len(cases) - 1
     assert cases[-2][1] == cases[-1][1]
+
+    # Each comment crosses both byte boundaries. Only the local preview is
+    # asserted here. BAT1 still carries the entire original UTF-8 text.
+    for split, offset, size, kept in (("测", 2003, 2046, True), ("🧪", 2049, 2045, False)):
+        step, _, rows = check(writer, reader, start, offset, split=split)
+        assert step["wire_script_bytes"] == cases[0][0]["wire_script_bytes"]
+        preview = rows[1]["cmdline"]
+        assert len(preview.encode()) == size and preview.count(split) == 1
+        assert (MARKER in preview) == kept
 
     # Only the fixture knows this interval. Compare the actual projection,
     # without prescribing a production preview length or a clipping policy.
