@@ -92,7 +92,8 @@ static cJSON *history_signed(EVP_PKEY *key, const EdrConfig *cfg, const char *pa
   return history_signed_budget(key, cfg, path, from, until, limit, 8192u, expect_ok);
 }
 
-static cJSON *history_alert_answer(EVP_PKEY *key, int64_t t, unsigned budget, int paged) {
+static cJSON *history_alert_window(EVP_PKEY *key, int64_t t, unsigned budget,
+                                   int paged, unsigned seconds) {
   char request_id[80], task_id[53];
   EdrSoarCommandMeta meta = {0};
   meta.issued_at_unix_ms = history_pilot_now_ms();
@@ -127,25 +128,34 @@ static cJSON *history_alert_answer(EVP_PKEY *key, int64_t t, unsigned budget, in
   free(state);
   assert(answer && !strcmp(fixture_string(answer, "coverage"), "retained_window"));
   const cJSON *scope = cJSON_GetObjectItemCaseSensitive(answer, "scope");
+  assert(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(scope, "limit")) == 50);
+  assert(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(scope, "max_bytes")) == budget);
   assert(strtoll(fixture_string(scope, "from_ns"), NULL, 10) == t - 120 * HISTORY_NS);
   assert(strtoll(fixture_string(scope, "until_ns"), NULL, 10) == t + 120 * HISTORY_NS);
-  assert(strtoll(fixture_string(answer, "window_from_ns"), NULL, 10) == t - 60 * HISTORY_NS);
-  assert(strtoll(fixture_string(answer, "window_until_ns"), NULL, 10) == t + 60 * HISTORY_NS);
+  assert(strtoll(fixture_string(answer, "window_from_ns"), NULL, 10) == t - seconds * HISTORY_NS);
+  assert(strtoll(fixture_string(answer, "window_until_ns"), NULL, 10) == t + seconds * HISTORY_NS);
   return answer;
 }
 
-static void history_alert_scope(EVP_PKEY *key, int64_t t) {
-  cJSON *answer = history_alert_answer(key, t, 8192, 0);
+static cJSON *history_alert_answer(EVP_PKEY *key, int64_t t, unsigned budget, int paged) {
+  return history_alert_window(key, t, budget, paged, 60);
+}
+
+/* Same 40 facts: 60 s must return indices 20..39, 120 s returns 10..39. */
+static void history_alert_scope(EVP_PKEY *key, int64_t t, unsigned seconds) {
+  unsigned first = seconds == 60 ? 20 : 10;
+  cJSON *answer = history_alert_window(key, t, 8192, 0, seconds);
   const cJSON *rows = cJSON_GetObjectItemCaseSensitive(answer, "rows"), *row;
   uint64_t mask = 0;
   cJSON_ArrayForEach(row, rows) {
     unsigned i = (unsigned)cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(row, "remote_port")) - 51000u;
-    assert(i >= 20 && i < 40 && !(mask & (UINT64_C(1) << i)));
+    assert(i >= first && i < 40 && !(mask & (UINT64_C(1) << i)));
     assert(!strcmp(fixture_string(row, "phase"), "pre"));
     assert(strtoll(fixture_string(row, "event_time_ns"), NULL, 10) == history_stamp(t, i));
     mask |= UINT64_C(1) << i;
   }
-  assert(cJSON_GetArraySize(rows) == 20);
+  assert(cJSON_GetArraySize(rows) == (int)(40 - first));
+  printf("T17 owner=%us signed=120s indices=%u..39 rows=%d/40\n", seconds, first, cJSON_GetArraySize(rows));
   assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(answer, "output_truncated")));
   cJSON_Delete(answer);
 }
@@ -492,6 +502,83 @@ static void history_capacity(EdrBehaviorRecord *r, int64_t t, EVP_PKEY *key) {
   }
 }
 
+/* T17. The two distinct facts at T0 arrive on opposite sides of the trigger.
+ * With a 60 s owner expect indices [4,7] pre and [8,14] post. With 120 s
+ * expect [1,7] pre and [8,17] post. All other indices and both recycled
+ * controls must be absent under the identical signed +/-120 s scope. */
+static void history_window_edges(EdrBehaviorRecord *r, int64_t t, EVP_PKEY *key, unsigned seconds) {
+  const int64_t offsets[] = {
+    -120 * HISTORY_NS - 1, -120 * HISTORY_NS, -120 * HISTORY_NS + 1,
+     -60 * HISTORY_NS - 1,  -60 * HISTORY_NS,  -60 * HISTORY_NS + 1,
+     -1, 0, 0, 1,
+      45 * HISTORY_NS - 1,   45 * HISTORY_NS,   45 * HISTORY_NS + 1,
+      60 * HISTORY_NS - 1,   60 * HISTORY_NS,   60 * HISTORY_NS + 1,
+     120 * HISTORY_NS - 1,  120 * HISTORY_NS,  120 * HISTORY_NS + 1
+  };
+  const unsigned first = seconds == 60 ? 4 : 1, last = seconds == 60 ? 14 : 17;
+  const char *path = seconds == 60 ? "edges-60.db" : "edges-120.db";
+  assert(test_env("EDR_EVIDENCE_CONTEXT_WINDOW_S", seconds == 60 ? "60" : "120") == 0);
+  assert(!edr_local_evidence_cache_open_with_policy(path, 16, 1, 4));
+  for (unsigned i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
+    if (i == 8) history_trigger(r, t);
+    history_actor(r, t + offsets[i], i);
+    edr_local_evidence_cache_record_behavior(r);
+    if (i == 6 || i == 11) {
+      history_actor(r, t + offsets[i], 1000 + i);
+      --r->process_start_key;
+      ++r->process_creation_filetime_100ns;
+      edr_local_evidence_cache_record_behavior(r);
+    }
+  }
+  edr_local_evidence_cache_close();
+
+  /* Read owner-linked facts independently, including the precise integer
+   * event timestamp. These IDs must also appear in the signed response. */
+  sqlite3 *db = NULL;
+  sqlite3_stmt *st = NULL;
+  char facts[sizeof(offsets) / sizeof(offsets[0])][65] = {{0}};
+  const char *sql =
+      "SELECT f.fact_id,json_extract(f.manifest_template_json,'$.event_time_ns'),"
+      "json_extract(f.manifest_template_json,'$.remote_port') "
+      "FROM context_facts f JOIN context_reference_projection x ON f.fact_id=x.fact_id "
+      "JOIN artifacts a ON a.candidate_id=x.candidate_id AND a.artifact_type='p0_context_bundle' "
+      "WHERE a.tenant_id='t' AND a.endpoint_id='ep' AND json_extract(a.manifest_json,'$.source_event_id')='e' "
+      "AND json_extract(f.manifest_template_json,'$.type')=?1 ORDER BY 2";
+  assert(sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK);
+  assert(sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK);
+  assert(sqlite3_bind_int(st, 1, EDR_EVENT_NET_CONNECT) == SQLITE_OK);
+  for (unsigned i = 8; i <= last; ++i) {
+    assert(sqlite3_step(st) == SQLITE_ROW && sqlite3_column_bytes(st, 0) == 64);
+    assert(sqlite3_column_int64(st, 1) == t + offsets[i] && sqlite3_column_int(st, 2) == (int)i + 51000);
+    memcpy(facts[i], sqlite3_column_text(st, 0), 64);
+  }
+  assert(sqlite3_step(st) == SQLITE_DONE);
+  assert(sqlite3_finalize(st) == SQLITE_OK && sqlite3_close(db) == SQLITE_OK);
+  assert(test_env("EDR_EVIDENCE_CONTEXT_WINDOW_S", seconds == 60 ? "120" : "60") == 0);
+  assert(!edr_local_evidence_cache_open_with_policy(path, 16, 1, 4));
+  cJSON *answer = history_alert_window(key, t, 8192, 0, seconds);
+  const cJSON *rows = cJSON_GetObjectItemCaseSensitive(answer, "rows"), *row;
+  unsigned seen = 0;
+  cJSON_ArrayForEach(row, rows) {
+    unsigned i = (unsigned)cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(row, "remote_port")) - 51000u;
+    assert(i >= first && i <= last && !(seen & (1u << i)));
+    assert(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(row, "pid")) == 42);
+    assert(!strcmp(fixture_string(row, "process_start_key"), "18446744073709551615"));
+    assert(!strcmp(fixture_string(row, "process_creation_filetime_100ns"), "133700000000000001"));
+    assert(strtoll(fixture_string(row, "event_time_ns"), NULL, 10) == t + offsets[i]);
+    assert(!strcmp(fixture_string(row, "phase"), i < 8 ? "pre" : "post"));
+    if (i >= 8) assert(!strcmp(fixture_string(row, "fact_id"), facts[i]));
+    seen |= 1u << i;
+  }
+  assert(cJSON_GetArraySize(rows) == (int)(last - first + 1));
+  assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(answer, "output_truncated")));
+  assert(history_has_gap(answer, "unknown") && history_has_gap(answer, "window_interrupted"));
+  printf("T17 edges=%us pre=%u post=%u linked_post=%u recycled=0 restart_gap=1\n",
+         seconds, 8 - first, last - 7, last - 7);
+  cJSON_Delete(answer);
+  edr_local_evidence_cache_close();
+}
+
 static void test_ordinary_history_window(void) {
   EdrConfig cfg = {0};
   EdrBehaviorRecord *r = calloc(1, sizeof(*r));
@@ -508,8 +595,11 @@ static void test_ordinary_history_window(void) {
   EVP_PKEY *key = test_signer();
   start_replay_executor();
   int64_t t = history_pilot_now_ms() * INT64_C(1000000);
-  for (int enabled = 0; enabled < 2; ++enabled) {
-    const char *name = enabled ? "history-on.db" : "history-off.db";
+  for (int pass = 0; pass < 3; ++pass) {
+    const int enabled = pass == 1;
+    const unsigned seconds = pass == 2 ? 120 : 60;
+    const char *name = pass == 2 ? "history-wide.db" : enabled ? "history-on.db" : "history-off.db";
+    assert(test_env("EDR_EVIDENCE_CONTEXT_WINDOW_S", seconds == 120 ? "120" : "") == 0);
 #ifdef _WIN32
     DWORD n = GetFullPathNameA(name, (DWORD)sizeof(path), path, NULL);
     assert(n > 0 && n < sizeof(path));
@@ -536,16 +626,19 @@ static void test_ordinary_history_window(void) {
     edr_local_evidence_cache_close();
     if (enabled) history_witness(t);
     assert(!edr_local_evidence_cache_open_with_policy(path, 16, 1, 4));
-    history_alert_scope(key, t);
+    history_alert_scope(key, t, seconds);
     if (enabled) {
       history_readback(key, &cfg, path, t);
       history_boundaries_read(key, &cfg, path, t);
-    } else {
+    } else if (pass == 0) {
       history_signed(key, &cfg, path, history_stamp(t, 0), history_stamp(t, 19), 20, 0);
       assert(!fopen("history-off.db.ordinary-history", "rb"));
     }
     edr_local_evidence_cache_close();
   }
+  history_window_edges(r, t, key, 60);
+  history_window_edges(r, t, key, 120);
+  assert(test_env("EDR_EVIDENCE_CONTEXT_WINDOW_S", "") == 0);
   history_capacity(r, t, key);
   assert(edr_command_executor_shutdown_timeout(1000));
   free(r);
