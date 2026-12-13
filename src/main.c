@@ -937,6 +937,24 @@ int main(int argc, char **argv) {
   edr_response_forensic_register_worker();
   if(argc>=2 && !strcmp(argv[1],EDR_FORENSIC_WORKER_ARG))
     return argc==3 ? edr_forensic_io_worker_main(argv[2]) : 2;
+  if (argc >= 2 && !strcmp(argv[1], "--baseline-rollback-preflight")) {
+    if (argc != 6 || strcmp(argv[2], "--config") || !argv[3][0] ||
+        strcmp(argv[4], "--output") || !argv[5][0]) return 2;
+    EdrConfig cfg = {0};
+    int rc = -1;
+    if (edr_config_load(argv[3], &cfg) == EDR_OK) {
+      const char *path = getenv("EDR_EVIDENCE_CACHE_PATH");
+      if (!path || !path[0]) path = cfg.offline.evidence_cache_path;
+      rc = edr_baseline_legacy_preflight(path);
+    }
+    edr_config_free_heap(&cfg);
+    if (rc) {
+      fprintf(stderr, "legacy rollback blocked: learning checkpoint %s\n",
+              rc > 0 ? "requires a compatible reader" : "cannot be verified");
+      return rc > 0 ? 13 : 14;
+    }
+    return edr_storage_preflight_write_result(argv[5], 0);
+  }
   if (argc >= 2 && !strcmp(argv[1], "--storage-space-preflight"))
     return edr_storage_space_preflight_main(argc, argv);
   if (argc>=2 && !strcmp(argv[1],"--queue-recover-v1"))
