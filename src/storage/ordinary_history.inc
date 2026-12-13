@@ -36,6 +36,12 @@ static struct {
   OrdinaryWriteInterval previous;
 } s_ordinary_history;
 
+#ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
+sqlite3 *edr_local_evidence_cache_test_ordinary_connection(void) {
+  return s_ordinary_history.db;
+}
+#endif
+
 static void ordinary_history_reset_tx_locked(void) {
   s_ordinary_history.previous.rowid = 0;
   s_ordinary_history.tx_anchor_dirty = 0;
@@ -731,9 +737,23 @@ int edr_local_evidence_cache_query_ordinary_history_json(
       return EDR_PARENT_CONTEXT_ERROR_STORAGE;
     }
   }
-  sqlite3_finalize(st);
-  (void)cJSON_AddBoolToObject(root, "output_truncated", truncated);
-  (void)manifest_add_u64(root, "integrity_errors", integrity_errors);
+  /* The lookahead row is the only intentional exit before SQLITE_DONE.
+   * An interrupted scan must not publish its prefix as a complete receipt. */
+  int final_rc = sqlite3_finalize(st);
+  if ((!truncated && step != SQLITE_DONE) || final_rc != SQLITE_OK) {
+    char error[128];
+    snprintf(error, sizeof(error), "ordinary history query failed (step=%d finalize=%d)", step, final_rc);
+    set_error(error);
+    cJSON_Delete(root);
+    evidence_cache_unlock();
+    return EDR_PARENT_CONTEXT_ERROR_STORAGE;
+  }
+  if (!cJSON_AddBoolToObject(root, "output_truncated", truncated) ||
+      !manifest_add_u64(root, "integrity_errors", integrity_errors)) {
+    cJSON_Delete(root);
+    evidence_cache_unlock();
+    return EDR_PARENT_CONTEXT_ERROR_STORAGE;
+  }
   char *json = cJSON_PrintUnformatted(root);
   cJSON_Delete(root);
   evidence_cache_unlock();

@@ -536,6 +536,7 @@ int edr_local_evidence_cache_accounting_json(const EdrEvidenceCacheStatus *statu
 /* A single-threaded fixture may install SQLite callbacks before submitting records. */
 struct sqlite3;
 struct sqlite3 *edr_local_evidence_cache_test_sqlite_connection(void);
+struct sqlite3 *edr_local_evidence_cache_test_ordinary_connection(void);
 int edr_local_evidence_cache_test_last_close_sqlite_rc(void);
 #endif
 /* Exercise the saturating epoch transition without changing the live epoch. */

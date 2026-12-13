@@ -560,9 +560,61 @@ static void test_alert_window_file_actor(void) {
   free(r);
 }
 
+static int interrupt_history_row(unsigned code, void *ctx, void *statement, void *unused) {
+  (void)unused;
+  if (code == SQLITE_TRACE_ROW && ++*(unsigned *)ctx == 1)
+    sqlite3_interrupt(sqlite3_db_handle(statement));
+  return 0;
+}
+
+static void test_history_interrupted_after_first_row(void) {
+  const int64_t base = INT64_C(1750061200000000101);
+  char path[640], sidecar[704], out[8192 + 1];
+  EdrBehaviorRecord *r = calloc(1, sizeof(*r));
+  assert(r && make_test_sqlite_path(path, sizeof(path)) == 0);
+  snprintf(sidecar, sizeof(sidecar), "%s.ordinary-history", path);
+  test_setenv("EDR_ORDINARY_HISTORY", "1");
+  edr_local_evidence_cache_test_set_now_unix_ns(base);
+  edr_local_evidence_cache_test_set_retention_monotonic_ms(1000000);
+  assert(!edr_local_evidence_cache_open(path, 16, 24));
+  window_deliver(r, "first", base, -3000, 51742, 0);
+  window_deliver(r, "second", base, -2000, 51743, 0);
+  window_deliver(r, "third", base, -1000, 51744, 0);
+  sqlite3 *db = edr_local_evidence_cache_test_ordinary_connection();
+  unsigned seen = 0;
+  assert(db && sqlite3_trace_v2(db, SQLITE_TRACE_ROW, interrupt_history_row, &seen) == SQLITE_OK);
+  int rc = edr_local_evidence_cache_query_ordinary_history_json(
+      r->tenant_id, r->endpoint_id, r->pid, r->process_start_key,
+      r->process_creation_filetime_100ns, base - 3000, base, 3, out, sizeof(out));
+  assert(sqlite3_trace_v2(db, 0, NULL, NULL) == SQLITE_OK);
+  if (rc != EDR_PARENT_CONTEXT_ERROR_STORAGE || out[0])
+    fprintf(stderr, "history interrupt rc=%d rows_seen=%u complete=%d bytes=%zu\n",
+            rc, seen, !!strstr(out, "\"output_truncated\":false"), strlen(out));
+  assert(seen == 1 && rc == EDR_PARENT_CONTEXT_ERROR_STORAGE && !out[0]);
+  for (unsigned limit = 2; limit <= 3; ++limit) {
+    assert(!edr_local_evidence_cache_query_ordinary_history_json(
+        r->tenant_id, r->endpoint_id, r->pid, r->process_start_key,
+        r->process_creation_filetime_100ns, base - 3000, base, limit, out, sizeof(out)));
+    cJSON *answer = cJSON_Parse(out);
+    assert(answer && cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(answer, "rows")) == (int)limit);
+    const cJSON *truncated = cJSON_GetObjectItemCaseSensitive(answer, "output_truncated");
+    assert(limit == 2 ? cJSON_IsTrue(truncated) : cJSON_IsFalse(truncated));
+    cJSON_Delete(answer);
+  }
+  edr_local_evidence_cache_close();
+  edr_local_evidence_cache_test_set_now_unix_ns(0);
+  edr_local_evidence_cache_test_set_retention_monotonic_ms(-1);
+  s_test_monotonic_ns = 0;
+  test_unsetenv("EDR_ORDINARY_HISTORY");
+  cleanup_test_sqlite_path(sidecar);
+  cleanup_test_sqlite_path(path);
+  free(r);
+}
+
 static void test_alert_window_recall(void) {
   test_alert_window_recall_contract(1);
   test_alert_window_file_actor();
+  test_history_interrupted_after_first_row();
 }
 
 #if defined(EDR_HAVE_SQLITE)
