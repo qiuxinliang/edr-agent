@@ -1,4 +1,9 @@
 #ifdef EDR_TEST_HISTORY_SEGMENTS
+#include <sys/resource.h>
+
+extern void edr_test_preview_stats(uint64_t *rows, uint64_t *plain, uint64_t *encoded,
+                                   uint64_t *packed, uint64_t *reads, uint64_t *expanded);
+
 /* Observe the real writer connection without committing the batch being
  * tested. A repeated delivery is not a new occurrence or a coalesced run. */
 static int64_t replay_rows(const char *id, int expected) {
@@ -215,6 +220,106 @@ static void replay_script(EdrBehaviorRecord *r, int64_t t, unsigned i) {
   r->script_snippet[608] = 0;
 }
 
+/* Synthetic PowerShell data only. Build once outside the measured loop;
+ * the signed reader must return these exact bytes, including the UTF-8. */
+#include <glob.h>
+typedef char ReplayPreview[2049];
+
+/* Sample only this private fixture, without triggering a flush, opening
+ * a reader or changing the transaction being measured. */
+static void replay_allocation(const char *stage) {
+  glob_t files = {0};
+  assert(glob("ingress.db*", GLOB_ERR, NULL, &files) == 0);
+  uint64_t history = 0, total = 0, segment = 0;
+  for (size_t i = 0; i < files.gl_pathc; ++i) {
+    struct stat st;
+    const char *name = files.gl_pathv[i];
+    assert(!lstat(name, &st) && S_ISREG(st.st_mode) && st.st_blocks >= 0);
+    uint64_t size = (uint64_t)st.st_blocks * 512;
+    total += size;
+    if (strstr(name, ".ordinary-history")) history += size;
+    if (strstr(name, ".segments")) segment += size;
+  }
+  globfree(&files);
+  assert(total > history && history);
+  printf("allocation %s_history=%llu %s_cache=%llu %s_segment=%llu\n",
+         stage, (unsigned long long)history, stage, (unsigned long long)total,
+         stage, (unsigned long long)segment);
+}
+
+static size_t replay_profile_preview(ReplayPreview out, const char *profile, unsigned i) {
+  int mixed = !strcmp(profile, "mixed"), entropy = !strcmp(profile, "entropy");
+  int n;
+  if (!strcmp(profile, "short") || (mixed && i % 4 < 2)) {
+    n = snprintf(out, sizeof(ReplayPreview), i % 2 ?
+        "Test-Path -LiteralPath '.\\reports\\daily-%03u.csv' -PathType Leaf" :
+        "Write-Output '日常巡检：第 %03u 批报表已归档'", i);
+  } else {
+    assert(mixed || entropy || !strcmp(profile, "typical"));
+    static const char *jobs[] = {"backup", "archive", "billing", "shipment", "import"};
+    n = snprintf(out, sizeof(ReplayPreview),
+        "$ErrorActionPreference = 'Stop'\n"
+        "$batch = '%s-%03u'\n"
+        "$folder = Join-Path '.\\reports' $batch\n"
+        "$source = Join-Path $folder 'durations.csv'\n"
+        "if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {\n"
+        "    Write-Warning \"本批次尚未收到耗时统计：$batch\"\n    return\n}\n"
+        "$events = Import-Csv -LiteralPath $source -Encoding UTF8\n"
+        "$summary = $events | Group-Object -Property Stage | ForEach-Object {\n"
+        "    $stats = $_.Group | Measure-Object -Property Seconds -Average -Maximum\n"
+        "    [PSCustomObject]@{\n"
+        "        Batch = $batch\n        Stage = $_.Name\n        Count = $_.Count\n"
+        "        MeanSeconds = [math]::Round($stats.Average, 2)\n"
+        "        PeakSeconds = $stats.Maximum\n    }\n}\n"
+        "$summary | Sort-Object PeakSeconds -Descending | Format-Table -AutoSize\n",
+        jobs[i % 5], i);
+    if (mixed && i % 4 == 3) {
+      assert(n > 0 && (size_t)n < sizeof(ReplayPreview));
+      int extra = snprintf(out + n, sizeof(ReplayPreview) - (size_t)n,
+          "$threshold = %u\n"
+          "$slow = @($summary | Where-Object { $_.PeakSeconds -gt $threshold })\n"
+          "$failures = @($events | Where-Object { $_.Result -eq 'Failed' })\n"
+          "$report = [ordered]@{\n"
+          "    CreatedUtc = (Get-Date).ToUniversalTime().ToString('o')\n"
+          "    Batch = $batch\n    LimitSeconds = $threshold\n"
+          "    FailedJobs = $failures.Count\n    SlowStages = $slow.Count\n"
+          "    Details = @($slow | Select-Object Stage, Count, MeanSeconds, PeakSeconds)\n"
+          "    RecentFailures = @($failures | Sort-Object FinishedAt -Descending |\n"
+          "        Select-Object -First 5 Stage, FinishedAt, Result)\n}\n"
+          "Write-Output ($report | ConvertTo-Json -Depth 4)\n"
+          "if ($slow.Count -gt 0) { Write-Warning '部分步骤超出计划时长' }\n", 120 + i);
+      assert(extra > 0);
+      n += extra;
+    }
+  }
+  assert(n > 0 && (size_t)n < sizeof(ReplayPreview));
+  if (entropy) {
+    /* A deterministic printable comment, byte-matched to the typical arm. */
+    uint32_t state = (i + 1) * UINT32_C(0x9e3779b9);
+    out[0] = '#';
+    for (int j = 1; j < n; ++j) {
+      state ^= state << 13;
+      state ^= state >> 17;
+      state ^= state << 5;
+      out[j] = (char)('!' + state % 94);
+    }
+  }
+  return (size_t)n;
+}
+
+typedef struct { uint64_t rows, plain, encoded, packed, reads, expanded; } ReplayStats;
+
+static ReplayStats replay_profile_stats(void) {
+  ReplayStats s;
+  edr_test_preview_stats(&s.rows, &s.plain, &s.encoded, &s.packed, &s.reads, &s.expanded);
+  return s;
+}
+
+static int replay_compare_ns(const void *a, const void *b) {
+  uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+  return (x > y) - (x < y);
+}
+
 /* A single candidate owns the network observation and one shared post
  * script fact. Ordinary history keeps both protected deliveries. */
 static void replay_check_owner(const char *path, unsigned n, char hash[65]) {
@@ -271,7 +376,8 @@ static void replay_check_post(EVP_PKEY *key, int64_t t, EdrCommandStateRecord *r
 }
 
 static void replay_check_window(EVP_PKEY *key, int64_t t, EdrCommandStateRecord *record,
-                                EdrBehaviorRecord *r, const unsigned *ids, unsigned n, int edges, char summary[128]) {
+                                EdrBehaviorRecord *r, const unsigned *ids, unsigned n, int edges, char summary[128],
+                                ReplayPreview *previews) {
   int64_t issued = history_pilot_now_ms();
   cJSON *request = edges_request(t, issued, 270, "e", edges);
   unsigned seen = 0, unique = 0, pages = 0, source = 0;
@@ -290,7 +396,7 @@ static void replay_check_window(EVP_PKEY *key, int64_t t, EdrCommandStateRecord 
       if (pos < n) {
         replay_script(r, t, ids[pos]);
         assert(!strcmp(fixture_string(row, "source_event_id"), r->event_id) &&
-               !strcmp(fixture_string(row, "cmdline"), r->script_snippet) &&
+               !strcmp(fixture_string(row, "cmdline"), previews ? previews[ids[pos]] : r->script_snippet) &&
                strtoll(fixture_string(row, "first_ns"), NULL, 10) == r->event_time_ns);
         if (!returned[ids[pos]]) ++unique;
         returned[ids[pos]] = 1;
@@ -328,14 +434,28 @@ static void history_trial_ingress(int copies, int64_t t) {
   EdrBehaviorRecord *r = calloc(1, sizeof(*r));
   EdrCommandStateRecord *record = calloc(1, sizeof(*record));
   assert(r && record);
+  const char *profile = getenv("EDR_TEST_HISTORY_PROFILE");
+  ReplayPreview *previews = NULL;
+  uint64_t costs[112], input = 0;
+  if (profile && profile[0]) {
+    assert(copies == 1 && !enabled);
+    previews = calloc(112, sizeof(*previews));
+    assert(previews);
+    for (unsigned i = 0; i < 112; ++i) {
+      input += replay_profile_preview(previews[i], profile, i);
+      for (unsigned j = 0; j < i; ++j) assert(strcmp(previews[i], previews[j]));
+    }
+  }
   uint64_t worst = 0;
   clock_t start = clock();
   for (unsigned i = 0; i < 112; ++i) {
     replay_script(r, t, i);
+    if (previews) strcpy(r->script_snippet, previews[i]);
     for (int k = 0; k < copies; ++k) {
       uint64_t begin = edr_monotonic_ns();
       edr_local_evidence_cache_record_behavior(r);
       uint64_t cost = edr_monotonic_ns() - begin;
+      if (previews) costs[i] = cost;
       if (cost > worst) worst = cost;
     }
   }
@@ -348,6 +468,27 @@ static void history_trial_ingress(int copies, int64_t t) {
   unsigned ids[224];
   char hash[65];
   unsigned n = replay_check_pre(path, copies, enabled, ids, hash);
+  ReplayStats writes = {0};
+  if (previews) {
+    writes = replay_profile_stats();
+    const char *layout = getenv("EDR_TEST_HISTORY_SEGMENTS");
+    assert(layout);
+    if (!strcmp(layout, "0")) {
+      /* No preview hook in the original writer. Measure the actual v1
+       * ciphertext bytes independently, excluding hex and envelope costs. */
+      sqlite3_stmt *stmt = NULL;
+      sqlite3 *db = edr_local_evidence_cache_test_ordinary_connection();
+      assert(!sqlite3_prepare_v2(db, "SELECT count(*),sum((length(cmdline)-65)/2) "
+          "FROM ordinary_events WHERE cmdline LIKE 'enc:v1:%'", -1, &stmt, NULL));
+      assert(sqlite3_step(stmt) == SQLITE_ROW);
+      writes.rows = sqlite3_column_int64(stmt, 0);
+      writes.plain = input;
+      writes.encoded = sqlite3_column_int64(stmt, 1);
+      assert(writes.encoded == input && !sqlite3_finalize(stmt));
+    }
+    assert(writes.rows == 112 && writes.plain == input && writes.packed <= writes.rows);
+    replay_allocation("pre");
+  }
   history_trigger(r, t);
   history_actor(r, t + HISTORY_NS, 700);
   edr_local_evidence_cache_record_behavior(r);
@@ -357,6 +498,7 @@ static void history_trial_ingress(int copies, int64_t t) {
   edr_local_evidence_cache_record_behavior(r);
   edr_local_evidence_cache_record_behavior(r);
   assert(replay_rows("protected", 2) > 0);
+  if (previews) replay_allocation("post");
   edr_local_evidence_cache_close();
   assert(!edr_local_evidence_cache_open_with_policy(path, 16, 1, 4));
   EVP_PKEY *key = test_signer();
@@ -372,10 +514,38 @@ static void history_trial_ingress(int copies, int64_t t) {
   replay_check_post(key, t, record);
   char summary[128];
   if (copies == 2 && !enabled) {
-    replay_check_window(key, t, record, r, ids, n, 1, summary);
+    replay_check_window(key, t, record, r, ids, n, 1, summary, NULL);
     printf("edges %s\n", summary);
   }
-  replay_check_window(key, t, record, r, ids, n, 0, summary);
+  ReplayStats before = {0};
+  clock_t read_start = 0;
+  if (previews) {
+    before = replay_profile_stats();
+    read_start = clock();
+  }
+  replay_check_window(key, t, record, r, ids, n, 0, summary, previews);
+  if (previews) {
+    clock_t read_end = clock();
+    ReplayStats after = replay_profile_stats();
+    assert(read_start != (clock_t)-1 && read_end >= read_start);
+    assert(after.reads >= before.reads && after.expanded >= before.expanded);
+    struct rusage usage;
+    assert(!getrusage(RUSAGE_SELF, &usage) && usage.ru_maxrss > 0);
+    uint64_t rss = (uint64_t)usage.ru_maxrss;
+#ifndef __APPLE__
+    rss *= 1024;
+#endif
+    qsort(costs, 112, sizeof(costs[0]), replay_compare_ns);
+    /* Nearest rank P99 of 112 insert calls is ordered sample 111. */
+    printf("profile rows=%llu plain=%llu encoded=%llu packed=%llu reads=%llu expanded=%llu "
+           "rss_bytes=%llu p99_us=%.3f read_cpu_ms=%.3f\n",
+           (unsigned long long)writes.rows, (unsigned long long)writes.plain,
+           (unsigned long long)writes.encoded, (unsigned long long)writes.packed,
+           (unsigned long long)(after.reads - before.reads), (unsigned long long)(after.expanded - before.expanded),
+           (unsigned long long)rss, (double)costs[110] / 1000.0,
+           1000.0 * (double)(read_end - read_start) / CLOCKS_PER_SEC);
+    free(previews);
+  }
   printf("ingress copies=%d enabled=%d stored=%u post=1 protected=2 cpu_ms=%.3f worst_us=%.3f %s\n",
          copies, enabled, n, cpu_ms, (double)worst / 1000.0, summary);
   assert(edr_command_executor_shutdown_timeout(1000));

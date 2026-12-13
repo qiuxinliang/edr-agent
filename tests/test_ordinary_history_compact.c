@@ -5,6 +5,45 @@
 #include <assert.h>
 #include <stdio.h>
 #include "ordinary_history_compact_trial.h"
+#include "ordinary_history_preview_trial.h"
+
+static void preview_frames(void) {
+  uint8_t buffer[HP_HEADER + ZSTD_COMPRESSBOUND(HP_LIMIT)];
+  char input[HP_LIMIT + 1], output[HP_LIMIT + 1];
+  s_preview.level = trial_preview_level();
+  for (int level = 1; level <= 5; level += 2) {
+    s_preview.level = level;
+    memset(input, 'a', HP_LIMIT);
+    input[HP_LIMIT] = 0;
+    const char *payload = input;
+    size_t n = HP_LIMIT;
+    assert(trial_preview_encode(&payload, &n, buffer) && (const uint8_t *)payload == buffer);
+    assert(n < HP_LIMIT && !buffer[0] && trial_preview_decode(buffer, n, output, sizeof(output)));
+    assert(!strcmp(input, output));
+    assert(!trial_preview_decode(buffer, n, output, HP_LIMIT));
+    assert(!trial_preview_decode(buffer, HP_HEADER, output, sizeof(output)));
+    assert(!trial_preview_decode(buffer, n - 1, output, sizeof(output)));
+    buffer[n] = 1;
+    assert(!trial_preview_decode(buffer, n + 1, output, sizeof(output)));
+    memcpy(buffer + n, buffer + HP_HEADER, n - HP_HEADER);
+    assert(!trial_preview_decode(buffer, n + n - HP_HEADER, output, sizeof(output)));
+    buffer[1] = 9;
+    assert(!trial_preview_decode(buffer, n, output, sizeof(output)));
+    buffer[1] = 7;
+    assert(!trial_preview_decode(buffer, n, output, sizeof(output)));
+    buffer[1] = 8;
+    input[4] = 0;
+    n = ZSTD_compress(buffer + HP_HEADER, sizeof(buffer) - HP_HEADER, input, HP_LIMIT, level);
+    assert(!ZSTD_isError(n) && !trial_preview_decode(buffer, n + HP_HEADER, output, sizeof(output)));
+    assert(!trial_preview_decode((const uint8_t *)input, 5, output, sizeof(output)));
+    input[1] = 0;
+    payload = input;
+    n = 1;
+    assert(trial_preview_encode(&payload, &n, buffer) && payload == input && n == 1);
+    assert(trial_preview_decode((const uint8_t *)payload, n, output, sizeof(output)) && !strcmp(output, "a"));
+    assert(trial_preview_decode((const uint8_t *)"", 0, output, sizeof(output)) && !*output);
+  }
+}
 
 static void round_trip(sqlite3 *db, sqlite3_stmt *ins, int n) {
   uint8_t expected[2076];
@@ -30,6 +69,7 @@ static void round_trip(sqlite3 *db, sqlite3_stmt *ins, int n) {
 }
 
 int main(void) {
+  preview_frames();
   sqlite3 *db = NULL;
   sqlite3_stmt *ins = NULL, *row = NULL;
   assert(!sqlite3_open(":memory:", &db));

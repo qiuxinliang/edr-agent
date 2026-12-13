@@ -181,6 +181,7 @@ static void evidence_field_copy_text(char *out, size_t cap, const char *text) {
 }
 
 #ifdef EDR_TEST_HISTORY_SEGMENTS
+#include "../../tests/ordinary_history_preview_trial.h"
 /* Only the private trial may seal an absent preview or request the binary
  * result. The nonce, field AAD, key, length bound and GCM tag are shared. */
 static int trial_field_encrypt_locked(const char *field_name, uint64_t host_seq,
@@ -220,6 +221,9 @@ static int evidence_field_encrypt_locked(const char *field_name, uint64_t host_s
   }
   uint8_t iv[12], tag[16], ct[2048];
   if (RAND_bytes(iv, sizeof(iv)) != 1) return -1;
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+  if (seal_empty && s_preview.level) field_name = "cmdline.preview.zstd.v1";
+#endif
   char aad[256];
   int aad_len = snprintf(aad, sizeof(aad), "edr.oh.v1|%s|%s|%llu|%s",
                          tenant_id ? tenant_id : "", endpoint_id ? endpoint_id : "",
@@ -228,6 +232,15 @@ static int evidence_field_encrypt_locked(const char *field_name, uint64_t host_s
 
   EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
   if (!ctx) return -1;
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+  uint8_t preview[HP_HEADER + ZSTD_COMPRESSBOUND(HP_LIMIT)];
+  if (seal_empty && !trial_preview_encode(&plaintext, &pt_len, preview)) {
+    EVP_CIPHER_CTX_free(ctx);
+    OPENSSL_cleanse(preview, sizeof(preview));
+    set_error("trial preview encode failed");
+    return -1;
+  }
+#endif
   int len = 0, ct_len = 0, ok = 1;
   if (EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) != 1 ||
       EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, sizeof(iv), NULL) != 1 ||
@@ -245,6 +258,9 @@ static int evidence_field_encrypt_locked(const char *field_name, uint64_t host_s
     }
   }
   EVP_CIPHER_CTX_free(ctx);
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+  if (seal_empty && s_preview.level) OPENSSL_cleanse(preview, sizeof(preview));
+#endif
   if (!ok) return -1;
 
 #ifdef EDR_TEST_HISTORY_SEGMENTS
@@ -335,6 +351,9 @@ static int evidence_field_decrypt_locked(const char *field_name, uint64_t host_s
     return -1;
   }
   uint8_t iv[12], tag[16], ct[2048], pt[2049];
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+  if (sealed_empty && s_preview.level) field_name = "cmdline.preview.zstd.v1";
+#endif
   if (hex_decode_bytes(iv_hex, 24u, iv, sizeof(iv)) != 12 ||
       hex_decode_bytes(ct_hex, ct_hex_len, ct, sizeof(ct)) != (int)(ct_hex_len / 2u) ||
       hex_decode_bytes(c2 + 1u, 32u, tag, sizeof(tag)) != 16 ||
@@ -371,6 +390,17 @@ static int evidence_field_decrypt_locked(const char *field_name, uint64_t host_s
     }
   }
   EVP_CIPHER_CTX_free(ctx);
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+  if (sealed_empty) {
+    ok = ok && trial_preview_decode(pt, (size_t)pt_len, out, cap);
+    OPENSSL_cleanse(pt, sizeof(pt));
+    if (ok) return 0;
+    OPENSSL_cleanse(out, cap);
+    s_field_crypto.integrity_failures++;
+    set_error("trial preview authentication or decoding failed");
+    return -1;
+  }
+#endif
   if (!ok) {
     s_field_crypto.integrity_failures++;
     snprintf(out, cap, "[ENCRYPTED_INTEGRITY_ERROR]");

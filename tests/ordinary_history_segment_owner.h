@@ -78,7 +78,11 @@ static int trial_key_index(sqlite3 *db, int writable) {
       ((!writable || path_size_bytes(s_ordinary_history.path)) && access(path, R_OK)) ||
       evidence_field_crypto_ensure_key_locked() != 1) return 0;
   uint8_t key[32];
-  if (!trial_derive("edr.history.trial.v1/index", key)) return 0;
+  /* A separate SQLCipher key domain rejects a mismatched layout before
+   * either reader or writer can interpret a single legacy field. */
+  if (s_preview.level < 0 ||
+      !trial_derive(s_preview.level ? "edr.history.trial.d05.v1/index" :
+                                      "edr.history.trial.v1/index", key)) return 0;
   char raw[68] = "x'";
   hex_encode_bytes(key, sizeof(key), raw + 2);
   raw[66] = '\'';
@@ -140,6 +144,11 @@ static int trial_compact_attach(sqlite3 *db, int writable, int layout) {
   return 0;
 }
 
+static int trial_segment_key(uint8_t key[32]) {
+  return trial_derive(s_preview.level ? "edr.history.trial.d05.v1/segment" :
+                                       "edr.history.trial.v1/segment", key);
+}
+
 static int trial_attach_segments(sqlite3 *db, int writable) {
   sqlite3_stmt *st = NULL;
   int wal = sqlite3_prepare_v2(db, "PRAGMA journal_mode", -1, &st, NULL) == SQLITE_OK &&
@@ -150,7 +159,7 @@ static int trial_attach_segments(sqlite3 *db, int writable) {
   if (trial_compact()) return trial_compact_attach(db, writable, layout);
   if (layout != 0) return 0;
   uint8_t key[32];
-  int ok = trial_derive("edr.history.trial.v1/segment", key) &&
+  int ok = trial_segment_key(key) &&
            !history_segment_register(db, s_ordinary_history.path, key, writable);
   OPENSSL_cleanse(key, sizeof(key));
   return ok;
@@ -185,7 +194,7 @@ static int trial_stage_segment(sqlite3_stmt *ins, uint64_t seq, const char *sour
     return trial_compact_bind(ins, 17, encrypted) || trial_finish_segment(0);
   char locator[128];
   uint8_t key[32];
-  int ok = trial_derive("edr.history.trial.v1/segment", key) &&
+  int ok = trial_segment_key(key) &&
            !history_segment_append(db, s_ordinary_history.path, key, seq, source, encrypted, locator, sizeof(locator)) &&
            sqlite3_bind_text(ins, 17, locator, -1, SQLITE_TRANSIENT) == SQLITE_OK;
   OPENSSL_cleanse(key, sizeof(key));

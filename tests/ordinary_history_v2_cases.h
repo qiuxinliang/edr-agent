@@ -748,7 +748,7 @@ static void history_trial_anchor(const char *path, int expected) {
 
 /* Verify that a missing preview cannot erase a source identity between two
  * visible script events. Exercise the same owner and cold signed grant. */
-static void history_trial_metadata(void) {
+static void history_trial_metadata(int check_format) {
   EdrConfig cfg = {0};
   strcpy(cfg.agent.tenant_id, "t");
   strcpy(cfg.agent.endpoint_id, "ep");
@@ -768,6 +768,21 @@ static void history_trial_metadata(void) {
   }
   edr_local_evidence_cache_close();
   history_trial_anchor(path, 3);
+  if (check_format) {
+    const char *level = getenv("EDR_TEST_HISTORY_ZSTD");
+    assert(level && (!strcmp(level, "0") || !strcmp(level, "1")));
+    int compressed = *level == '1';
+    assert(!test_env("EDR_TEST_HISTORY_ZSTD", compressed ? "0" : "1"));
+    assert(!edr_local_evidence_cache_open(path, 16, 24));
+    history_v2_status(0, 0);
+    edr_local_evidence_cache_record_behavior(r);
+    history_v2_status(0, 0);
+    assert(!edr_local_evidence_cache_test_ordinary_connection());
+    edr_local_evidence_cache_close();
+    history_trial_anchor(path, 3);
+    /* Encoder level may change without changing the reader format. */
+    assert(!test_env("EDR_TEST_HISTORY_ZSTD", compressed ? "5" : "0"));
+  }
   assert(!edr_local_evidence_cache_open(path, 16, 24));
   EVP_PKEY *key = test_signer();
   start_replay_executor();
@@ -811,7 +826,8 @@ static int history_trial_tail(sqlite3 *db, int compact) {
 
 /* A later page is inside the original authorization and must be checked
  * even when the byte budget prevents its inclusion in the first receipt. */
-static void history_segment_pages(int compact) {
+extern void edr_test_preview_damage_next(void);
+static void history_segment_pages(int compact, int damaged_frame) {
   EdrConfig cfg = {0};
   strcpy(cfg.agent.tenant_id, "t");
   strcpy(cfg.agent.endpoint_id, "ep");
@@ -819,6 +835,9 @@ static void history_segment_pages(int compact) {
   assert(!test_env("EDR_TEST_HISTORY_SEGMENTS", "1"));
   assert(!test_env("EDR_TEST_HISTORY_COMPACT", compact == 2 ? "direct" : compact ? "1" : "0"));
   const char *path = "segment-page.db";
+  const char *level = getenv("EDR_TEST_HISTORY_ZSTD");
+  int zstd = level && *level && strcmp(level, "0");
+  assert(!damaged_frame || zstd);
   int64_t t = history_pilot_now_ms() * INT64_C(1000000);
   EdrBehaviorRecord *r = calloc(1, sizeof(*r));
   EdrCommandStateRecord *record = calloc(1, sizeof(*record));
@@ -831,6 +850,8 @@ static void history_segment_pages(int compact) {
     r->net_dst[0] = 0;
     memset(r->script_snippet, 'A' + i, 2048);
     r->script_snippet[2048] = 0;
+    if (zstd && i == 3) strcpy(r->script_snippet + 2047, "界");
+    if (damaged_frame && i == 4) edr_test_preview_damage_next();
     edr_local_evidence_cache_record_behavior(r);
     if (i == 1) {
       sqlite3 *db = edr_local_evidence_cache_test_ordinary_connection();
@@ -861,6 +882,16 @@ static void history_segment_pages(int compact) {
   int64_t issued = history_pilot_now_ms();
   cJSON *request = history_v2_request(t, issued);
   history_v2_replace(request, "source_event_id", r->event_id);
+  if (damaged_frame) {
+    /* Row four would not fit page one. Both authenticators succeed,
+     * but the inner Zstd frame is short and no rows can be returned. */
+    cJSON_Delete(history_v2_run(key, request, issued, 6, 0, NULL, record));
+    EdrEvidenceCacheStatus status;
+    edr_local_evidence_cache_get_status(&status);
+    assert(strstr(status.last_error, "preview authentication or decoding"));
+    cJSON_Delete(request);
+    goto done;
+  }
   int seen = 0;
   for (int page = 0; page < 2; ++page) {
     cJSON *receipt = history_v2_run(key, request, page ? history_pilot_now_ms() : issued, 0, 0, NULL, record);
@@ -871,8 +902,9 @@ static void history_segment_pages(int compact) {
       snprintf(id, sizeof(id), "history-%03d", seen);
       assert(!strcmp(fixture_string(row, "source_event_id"), id));
       const char *preview = fixture_string(row, "cmdline");
-      assert(strlen(preview) == 2048);
-      for (size_t i = 0; i < 2048; ++i) assert(preview[i] == 'A' + seen);
+      size_t len = zstd && seen == 3 ? 2047u : 2048u;
+      assert(strlen(preview) == len);
+      for (size_t i = 0; i < len; ++i) assert(preview[i] == 'A' + seen);
     }
     if (!page) {
       assert(seen > 0 && seen < 4);
@@ -909,6 +941,7 @@ static void history_segment_pages(int compact) {
   history_v2_replace(request, "source_event_id", r->event_id);
   cJSON_Delete(history_v2_run(key, request, issued, 6, 0, NULL, record));
   cJSON_Delete(request);
+done:
   assert(edr_command_executor_shutdown_timeout(1000));
   edr_local_evidence_cache_close();
   edr_command_bind_config(NULL);

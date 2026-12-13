@@ -129,6 +129,9 @@ static int ordinary_history_enabled(void) {
 }
 
 static void ordinary_history_close_locked(void) {
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+  memset(&s_preview, 0, sizeof(s_preview));
+#endif
   ordinary_history_commit_tx_locked();
   if (s_db) (void)evidence_anchor_flush_locked(s_db);
   if (s_ordinary_history.db) {
@@ -232,6 +235,7 @@ static void ordinary_history_set_path_locked(void) {
   s_ordinary_history.test_replay = replay && !strcmp(replay, "1");
   if (replay && !strcmp(replay, "sparse")) s_ordinary_history.test_replay = 2;
   s_ordinary_history.segmented = trial && !strcmp(trial, "1");
+  s_preview.level = s_ordinary_history.segmented ? trial_preview_level() : 0;
   s_ordinary_history.cipher_text = trial && !strcmp(trial, "text");
   if (s_ordinary_history.segmented) suffix = ORDINARY_TRIAL_SUFFIX;
   if (s_ordinary_history.cipher_text) suffix = ORDINARY_TEXT_SUFFIX;

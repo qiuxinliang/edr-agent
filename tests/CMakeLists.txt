@@ -2526,6 +2526,20 @@ if(SQLite3_FOUND AND OpenSSL_FOUND)
     add_test(NAME ordinary_history_trial_replay COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/run_ordinary_history_replay_trial.py $<TARGET_FILE:test_alert_window_signed_replay>)
     set_tests_properties(ordinary_history_trial_replay PROPERTIES TIMEOUT 90)
+    add_test(NAME ordinary_history_preview_profiles COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/run_ordinary_history_replay_trial.py $<TARGET_FILE:test_alert_window_signed_replay>
+      --profiles --layouts control direct paged --levels 0 1)
+    add_test(NAME ordinary_history_preview_format COMMAND ${Python3_EXECUTABLE} -c
+      "import os,subprocess,sys,tempfile
+for layout in ['direct','segment']:
+    for level,test in [('0','trial-format'),('1','trial-format'),('1',layout+'-pages'),('3',layout+'-corrupt'),('5','trial-edges')]:
+        env = {k:v for k,v in os.environ.items() if not k.startswith('EDR_')}
+        env.update(EDR_TEST_HISTORY_SEGMENTS='1',EDR_TEST_HISTORY_GROW='page',
+                   EDR_TEST_HISTORY_COMPACT='direct' if layout=='direct' else '0',EDR_TEST_HISTORY_ZSTD=level)
+        with tempfile.TemporaryDirectory() as d:
+            subprocess.run([sys.argv[1],'--history-'+test],env=env,cwd=d,check=True,timeout=30)"
+      $<TARGET_FILE:test_alert_window_signed_replay>)
+    set_tests_properties(ordinary_history_preview_profiles ordinary_history_preview_format PROPERTIES TIMEOUT 90)
     foreach(scenario metadata edges)
       add_test(NAME ordinary_history_trial_${scenario} COMMAND ${Python3_EXECUTABLE} -c
         "import os,pathlib,subprocess,sys,tempfile

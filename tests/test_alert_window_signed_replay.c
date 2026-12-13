@@ -513,13 +513,15 @@ int main(int argc, char **argv) {
     history_trial_edges();
     return 0;
   }
-  if (argc == 2 && !strcmp(argv[1], "--history-trial-metadata")) {
-    history_trial_metadata();
+  if (argc == 2 && (!strcmp(argv[1], "--history-trial-metadata") || !strcmp(argv[1], "--history-trial-format"))) {
+    history_trial_metadata(!strcmp(argv[1], "--history-trial-format"));
     return 0;
   }
   if (argc == 2 && (!strcmp(argv[1], "--history-segment-pages") || !strcmp(argv[1], "--history-compact-pages") ||
-                    !strcmp(argv[1], "--history-direct-pages"))) {
-    history_segment_pages(!strcmp(argv[1], "--history-direct-pages") ? 2 : !strcmp(argv[1], "--history-compact-pages"));
+                    !strcmp(argv[1], "--history-direct-pages") || !strcmp(argv[1], "--history-direct-corrupt") ||
+                    !strcmp(argv[1], "--history-segment-corrupt"))) {
+    history_segment_pages(strstr(argv[1], "-direct-") ? 2 : !strcmp(argv[1], "--history-compact-pages"),
+                          strstr(argv[1], "-corrupt") != NULL);
     return 0;
   }
 #endif
