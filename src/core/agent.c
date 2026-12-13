@@ -1362,7 +1362,7 @@ static void AVE_CALL edr_agent_on_behavior_alert(const AVEBehaviorAlert *alert, 
   }
   /* AVE 裁决回灌：Windows 上注入/凭证转储由 AVE 引擎内部多事件推理得出裁决，不以离散
    * 事件流经 process_one_slot。此处仅在这两类高价值裁决（低频、高置信）时：
-   *   1) 对该 pid 提升自适应采集 —— 使其后续 net/file 事件被采集门放行，跨引擎关联
+   *   1) 对已核实的进程代际提升自适应采集，使其后续 net/file 事件可获额外准入，跨引擎关联
    *      （注入后外联 / 凭证转储后外联）方能拿到第二步事件；
    *   2) 把信号回灌关联引擎（经无锁 pending 环，实际入表在预处理线程）。
    * 非命中裁决零额外开销（两次位与判断）；不新增采集、无新线程、不碰 ETW 热路径。 */
@@ -1379,6 +1379,8 @@ static void AVE_CALL edr_agent_on_behavior_alert(const AVEBehaviorAlert *alert, 
     if (!edr_correlation_inject_feedback_enabled()) {
       return;
     }
+    EdrLiveProcessGeneration generation =
+        edr_correlation_ave_generation(alert->pid, alert->timestamp_ns);
     if (bf & EDR_AVE_BEH_INJECTION_MASK) {
       const char *tech = (bf & AVE_BEH_HOLLOW_PROCESS)         ? "hollowing"
                          : (bf & AVE_BEH_REFLECTIVE_LOAD)      ? "reflective"
@@ -1387,8 +1389,9 @@ static void AVE_CALL edr_agent_on_behavior_alert(const AVEBehaviorAlert *alert, 
                          : (bf & AVE_BEH_ALLOC_EXEC_REMOTE)    ? "alloc_exec"
                          : (bf & AVE_BEH_MODULE_STOMP)         ? "module_stomp"
                                                                : "generic";
-      edr_adaptive_collection_raise(4, "R-CORR-INJECT", alert->pid, 0u, alert->process_name);
-      edr_correlation_note_injection(alert->pid, alert->process_name, alert->timestamp_ns, tech);
+      edr_adaptive_collection_raise_for_generation(4, "R-CORR-INJECT", &generation);
+      edr_correlation_note_injection_for_generation(alert->pid, &generation, alert->process_name,
+                                                   alert->timestamp_ns, tech);
     }
     if (bf & EDR_AVE_BEH_CREDACCESS_MASK) {
       /* 凭证转储 → 合成凭证访问信号，接入 R-CORR-CRED-EXFIL-001（凭证访问后外联）。
@@ -1397,7 +1400,7 @@ static void AVE_CALL edr_agent_on_behavior_alert(const AVEBehaviorAlert *alert, 
                           : (bf & AVE_BEH_NTDS_ACCESS) ? "ntds"
                           : (bf & AVE_BEH_SAM_DUMP)    ? "sam_dump"
                                                        : "cred_access";
-      edr_adaptive_collection_raise(4, "R-CORR-CRED", alert->pid, 0u, alert->process_name);
+      edr_adaptive_collection_raise_for_generation(4, "R-CORR-CRED", &generation);
       edr_correlation_note_cred_access(alert->pid, alert->process_name, alert->timestamp_ns, ctech);
     }
   }

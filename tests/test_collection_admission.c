@@ -11,6 +11,9 @@ void edr_correlation_observe_interest(const EdrSensorInterestEvent *ev) {
   (void)ev;
 }
 
+static uint64_t test_now_ms = 1000u;
+uint64_t edr_adaptive_collection_test_monotonic_ms(void) { return test_now_ms; }
+
 #if defined(_WIN32)
 #include <stdlib.h>
 static void set_env_value(const char *name, const char *value) {
@@ -40,15 +43,34 @@ static EdrSensorInterestEvent event_of(EdrEventType type, uint32_t pid,
   e.type = type;
   e.pid = pid;
   e.parent_pid = ppid;
+  e.process_start_key = 10000u + pid;
+  e.process_creation_filetime_100ns = 20000u + pid;
   snprintf(e.process_name, sizeof(e.process_name), "%s", process_name ? process_name : "");
   snprintf(e.path, sizeof(e.path), "%s", path ? path : "");
   return e;
 }
 
+static void set_generation(EdrBehaviorRecord *r, uint32_t pid, uint32_t ppid) {
+  memset(r, 0, sizeof(*r));
+  r->type = EDR_EVENT_PROCESS_CREATE;
+  r->pid = pid;
+  r->process_start_key = 10000u + pid;
+  r->process_creation_filetime_100ns = 20000u + pid;
+  r->ppid = ppid;
+  if (ppid) {
+    r->parent_process_start_key = 10000u + ppid;
+    r->parent_process_creation_filetime_100ns = 20000u + ppid;
+    strcpy(r->parent_resolution_source, "process_tree_cache_verified");
+    edr_behavior_bind_parent_context(r);
+  }
+}
+
 static void test_adaptive_requires_boosted_process_tree(void) {
   EdrConfig cfg = adaptive_config(1);
+  EdrBehaviorRecord record;
+  set_generation(&record, 100u, 50u);
   edr_adaptive_collection_configure(&cfg);
-  edr_adaptive_collection_raise(3, "R-EXEC-002", 100u, 50u, "powershell.exe");
+  edr_adaptive_collection_raise(3, "R-EXEC-002", &record);
 
   EdrSensorInterestEvent unrelated =
       event_of(EDR_EVENT_FILE_READ, 200u, 20u, "powershell.exe",
@@ -62,6 +84,9 @@ static void test_adaptive_requires_boosted_process_tree(void) {
 
   EdrSensorInterestEvent child =
       event_of(EDR_EVENT_PROCESS_CREATE, 101u, 100u, "cmd.exe", "");
+  assert(edr_adaptive_collection_should_admit_interest(&child) == 0);
+  set_generation(&record, 101u, 100u);
+  assert(edr_adaptive_collection_should_admit_record(&record) == 1);
   assert(edr_adaptive_collection_should_admit_interest(&child) == 1);
 
   EdrSensorInterestEvent unrelated_proc =
@@ -69,12 +94,115 @@ static void test_adaptive_requires_boosted_process_tree(void) {
   assert(edr_adaptive_collection_should_admit_interest(&unrelated_proc) == 0);
 }
 
+static void test_adaptive_generation_and_inherited_deadline(void) {
+  EdrConfig cfg = adaptive_config(1);
+  cfg.collection.adaptive_boost_seconds = 30;
+  edr_adaptive_collection_configure(&cfg);
+  EdrBehaviorRecord r;
+  set_generation(&r, 42u, 0u);
+  EdrSensorInterestEvent e = event_of(EDR_EVENT_FILE_WRITE, 42u, 0u, "same.exe", "");
+  edr_adaptive_collection_raise(2, "below", &r);
+  assert(!edr_adaptive_collection_should_admit_interest(&e));
+  edr_adaptive_collection_raise(3, "target", &r);
+  assert(edr_adaptive_collection_should_admit_interest(&e));
+  e.process_start_key++;
+  assert(!edr_adaptive_collection_should_admit_interest(&e));
+  e.process_creation_filetime_100ns++;
+  assert(!edr_adaptive_collection_should_admit_interest(&e));
+  e.process_start_key--;
+  assert(!edr_adaptive_collection_should_admit_interest(&e));
+  e.process_creation_filetime_100ns = 0u;  /* ETW actor key only. */
+  assert(edr_adaptive_collection_should_admit_interest(&e));
+  e.process_start_key = 0u;
+  assert(!edr_adaptive_collection_should_admit_interest(&e));
+  e.process_creation_filetime_100ns = r.process_creation_filetime_100ns;
+  assert(edr_adaptive_collection_should_admit_interest(&e));
+  r.process_creation_filetime_100ns++;
+  assert(!edr_adaptive_collection_should_admit_record(&r));
+
+  test_now_ms += 20000u;
+  set_generation(&r, 57u, 0u);
+  edr_adaptive_collection_raise(3, "unrelated", &r);
+  set_generation(&r, 43u, 42u);
+  e = event_of(EDR_EVENT_FILE_WRITE, 43u, 42u, "child.exe", "");
+  r.parent_process_start_key++;
+  edr_behavior_bind_parent_context(&r);
+  assert(!edr_adaptive_collection_should_admit_record(&r));
+  r.parent_process_start_key--; /* The old proof must not survive this change. */
+  assert(!edr_adaptive_collection_should_admit_record(&r));
+  assert(!edr_adaptive_collection_should_admit_interest(&e));
+  edr_behavior_bind_parent_context(&r);
+  edr_adaptive_collection_observe_parent(&r);
+  e.parent_pid = 0;
+  assert(edr_adaptive_collection_should_admit_interest(&e));
+  e.process_start_key++;
+  assert(!edr_adaptive_collection_should_admit_interest(&e));
+  e.process_start_key--;
+  test_now_ms += 10001u;
+  assert(edr_adaptive_collection_active()); /* Only the unrelated deadline is later. */
+  assert(!edr_adaptive_collection_should_admit_interest(&e));
+  assert(!edr_adaptive_collection_should_admit_record(&r));
+}
+
+static void test_adaptive_unknown_and_partial_generation(void) {
+  EdrConfig cfg = adaptive_config(1);
+  edr_adaptive_collection_configure(&cfg);
+  EdrBehaviorRecord r;
+  set_generation(&r, 710u, 707u);
+  r.process_start_key = r.process_creation_filetime_100ns = 0u;
+  edr_adaptive_collection_raise(4, "unknown", &r);
+  EdrSensorInterestEvent e = event_of(EDR_EVENT_FILE_READ, 710u, 707u, "same.exe", "");
+  assert(!edr_adaptive_collection_should_admit_interest(&e));
+  EdrSensorInterestEvent parent = event_of(EDR_EVENT_FILE_READ, 707u, 0u, "parent.exe", "");
+  assert(!edr_adaptive_collection_should_admit_interest(&parent));
+  EdrLiveProcessGeneration av = {0};
+  edr_adaptive_collection_raise_for_generation(4, "ave-unknown", &av);
+  assert(!edr_adaptive_collection_should_admit_interest(&e));
+  e.type = EDR_EVENT_NET_CONNECT;
+  e.remote_port = 445;
+  assert(edr_adaptive_collection_should_admit_interest(&e));
+  e.remote_port = 32123;
+  assert(!edr_adaptive_collection_should_admit_interest(&e));
+  av.pid = e.pid;
+  av.process_start_key = e.process_start_key;
+  edr_adaptive_collection_raise_for_generation(4, "ave", &av);
+  assert(edr_adaptive_collection_should_admit_interest(&e));
+  e.process_start_key = 0u; /* No common field with a key-only trigger. */
+  assert(!edr_adaptive_collection_should_admit_interest(&e));
+  e.process_start_key = av.process_start_key + 1u;
+  assert(!edr_adaptive_collection_should_admit_interest(&e));
+}
+
+static void test_ambiguous_partial_trigger_cannot_renew_a_lifetime(void) {
+  EdrConfig cfg = adaptive_config(1);
+  cfg.collection.adaptive_boost_seconds = 30;
+  edr_adaptive_collection_configure(&cfg);
+  EdrLiveProcessGeneration generation = {911u, 10911u, 20911u};
+  EdrSensorInterestEvent e = event_of(EDR_EVENT_FILE_READ, generation.pid, 0u, "", "");
+  edr_adaptive_collection_raise_for_generation(4, "first", &generation);
+  generation.process_start_key++;
+  edr_adaptive_collection_raise_for_generation(4, "second", &generation);
+  assert(edr_adaptive_collection_should_admit_interest(&e));
+  test_now_ms += 20000u;
+  generation.process_start_key = e.process_start_key = 0u;
+  edr_adaptive_collection_raise_for_generation(4, "ambiguous", &generation);
+  assert(!edr_adaptive_collection_should_admit_interest(&e));
+  test_now_ms += 10001u;
+  assert(edr_adaptive_collection_active());
+  e.process_start_key = 10911u;
+  assert(!edr_adaptive_collection_should_admit_interest(&e));
+  e.process_start_key++;
+  assert(!edr_adaptive_collection_should_admit_interest(&e));
+}
+
 static void test_adaptive_budget_limits_expansion(void) {
   EdrConfig cfg = adaptive_config(1);
   set_env_value("EDR_ADAPTIVE_COLLECTION_ADMIT_BUDGET_PER_MIN", "2");
   set_env_value("EDR_ADAPTIVE_COLLECTION_SCRIPT_BUDGET_PER_MIN", "1");
   edr_adaptive_collection_configure(&cfg);
-  edr_adaptive_collection_raise(3, "R-FILELESS-001", 1000u, 900u, "powershell.exe");
+  EdrBehaviorRecord r;
+  set_generation(&r, 1000u, 900u);
+  edr_adaptive_collection_raise(3, "R-FILELESS-001", &r);
 
   EdrSensorInterestEvent first =
       event_of(EDR_EVENT_SCRIPT_POWERSHELL, 1000u, 900u, "powershell.exe", "");
@@ -99,12 +227,9 @@ static void test_adaptive_record_rejects_unrepresentable_interest_field(void) {
   EdrConfig cfg = adaptive_config(1);
   EdrBehaviorRecord record;
   edr_adaptive_collection_configure(&cfg);
-  edr_adaptive_collection_raise(3, "R-EXEC-002", 714u, 713u, "scanner.exe");
-
-  memset(&record, 0, sizeof(record));
+  set_generation(&record, 714u, 713u);
+  edr_adaptive_collection_raise(3, "R-EXEC-002", &record);
   record.type = EDR_EVENT_FILE_WRITE;
-  record.pid = 714u;
-  record.ppid = 713u;
   snprintf(record.process_name, sizeof(record.process_name), "%s", "scanner.exe");
   memset(record.file_path, 'p', sizeof(record.file_path) - 1u);
   record.file_path[sizeof(record.file_path) - 1u] = '\0';
@@ -198,6 +323,9 @@ static void test_file_regex_requires_full_event_type_admission(void) {
 
 int main(void) {
   test_adaptive_requires_boosted_process_tree();
+  test_adaptive_generation_and_inherited_deadline();
+  test_adaptive_unknown_and_partial_generation();
+  test_ambiguous_partial_trigger_cannot_renew_a_lifetime();
   test_adaptive_budget_limits_expansion();
   test_adaptive_record_rejects_unrepresentable_interest_field();
   test_sensor_interest_fails_full_without_verified_p0_binding();

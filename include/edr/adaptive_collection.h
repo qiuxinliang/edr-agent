@@ -3,6 +3,7 @@
 
 #include "edr/behavior_record.h"
 #include "edr/config.h"
+#include "edr/process_generation.h"
 #include "edr/sensor_interest.h"
 
 #include <stdint.h>
@@ -20,8 +21,13 @@ typedef struct {
 } EdrAdaptiveCollectionStatus;
 
 void edr_adaptive_collection_configure(const EdrConfig *cfg);
-void edr_adaptive_collection_raise(int severity, const char *rule_id, uint32_t pid,
-                                   uint32_t parent_pid, const char *process_name);
+/* Unknown identities may activate the independent network/detector policy,
+ * but never grant process-specific admission by PID or image name alone. */
+void edr_adaptive_collection_raise(int severity, const char *rule_id,
+                                   const EdrBehaviorRecord *record);
+void edr_adaptive_collection_raise_for_generation(int severity, const char *rule_id,
+                                                  const EdrLiveProcessGeneration *generation);
+void edr_adaptive_collection_observe_parent(const EdrBehaviorRecord *record);
 int edr_adaptive_collection_active(void);
 int edr_adaptive_collection_should_admit_interest(const EdrSensorInterestEvent *event);
 int edr_adaptive_collection_should_admit_record(const EdrBehaviorRecord *record);

@@ -4630,12 +4630,7 @@ int edr_p0_rule_poll_deferred_match(void) {
       found=1;
       emitted=emit_for_rule(record,rule_id,match.severity,match.title,match.mitre_csv,
           &evaluation.binding,&match,"",key,&terminal,NULL,&facts,NULL,NULL);
-      if (emitted) {
-        const char *name = record->process_name;
-        if (!name[0] && record->type == EDR_EVENT_SCRIPT_POWERSHELL) name = "powershell.exe";
-        if (!name[0] && record->type == EDR_EVENT_SCRIPT_WMI) name = "wmiprvse.exe";
-        edr_adaptive_collection_raise(match.severity,rule_id,record->pid,record->ppid,name);
-      }
+      if (emitted) edr_adaptive_collection_raise(match.severity, rule_id, record);
       break;
     }
   }
@@ -4920,8 +4915,7 @@ static int try_emit_with_command_facts(
                           &match, known_fp_reason, NULL, NULL, &delivery_gated, provided_facts, NULL, NULL);
         if (rule_emitted) {
           emitted_count++;
-          edr_adaptive_collection_raise(match.severity, rid, br->pid, br->ppid,
-                                        (pn && pn[0]) ? pn : br->process_name);
+          edr_adaptive_collection_raise(match.severity, rid, br);
           fprintf(stderr, "[P0] IR rule emitted: rid=%s\n", rid);
         } else if (delivery_gated) {
           /* A late gate closure must not lose a record which did not own a

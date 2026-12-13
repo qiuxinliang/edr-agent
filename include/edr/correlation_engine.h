@@ -70,6 +70,10 @@ void edr_correlation_evaluate(const EdrBehaviorRecord *br);
 void edr_correlation_note_injection(uint32_t pid, const char *process_name,
                                     int64_t event_time_ns, const char *technique);
 
+/* Share one live, event-time-bound identity between AVE feedback consumers.
+ * An all-zero result grants no process-specific boost or PMFE attribution. */
+EdrLiveProcessGeneration edr_correlation_ave_generation(uint32_t pid, int64_t event_time_ns);
+
 /* Captured-generation variant. Unknown generation still feeds the existing
  * sequence path, but is never published as PMFE correlation evidence. */
 void edr_correlation_note_injection_for_generation(

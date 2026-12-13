@@ -1700,6 +1700,8 @@ add_executable(test_collection_admission ${CMAKE_CURRENT_SOURCE_DIR}/test_collec
 target_include_directories(test_collection_admission PRIVATE
   ${CMAKE_SOURCE_DIR}/include
   ${CMAKE_SOURCE_DIR}/third_party/cjson)
+target_compile_definitions(test_collection_admission PRIVATE EDR_ADAPTIVE_COLLECTION_TESTING=1)
+target_link_libraries(test_collection_admission PRIVATE Threads::Threads)
 edr_apply_test_warnings(test_collection_admission)
 add_test(NAME collection_admission COMMAND test_collection_admission WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 

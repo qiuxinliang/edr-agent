@@ -2,6 +2,7 @@
 #include "edr/preprocess.h"
 
 #include "edr/resource.h"
+#include "edr/adaptive_collection.h"
 #include "edr/attack_surface_report.h"
 #include "edr/config.h"
 #include "edr/collector.h"
@@ -1148,6 +1149,9 @@ static void enrich_process_integrity_context(EdrBehaviorRecord *br) {
     }
   }
   if (parent_verified && edr_behavior_parent_pid_usable(br)) {
+    /* Raw ETW parent PIDs cannot safely propagate a boost. The binding
+     * here has also survived the process-cache parent conflict check. */
+    edr_adaptive_collection_observe_parent(br);
     uint32_t chain_depth = 0u;
     uint8_t provenance = 0u;
     edr_pt_cache_fill_record_at_with_provenance(

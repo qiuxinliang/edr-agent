@@ -10,6 +10,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <pthread.h>
 #endif
 
 #define EDR_ADAPTIVE_PID_CACHE 96u
@@ -18,10 +20,21 @@
 #define EDR_ADAPTIVE_DEFAULT_SCRIPT_BUDGET_PER_MIN 240L
 
 typedef struct {
-  uint32_t pid;
+  EdrLiveProcessGeneration generation;
   uint64_t until_ms;
-  char process_name[128];
 } EdrAdaptivePidEntry;
+
+/* AVE and preprocess publish while the collector reads. Keep the identity,
+ * expiry and rule label coherent without holding a lock over any OS query. */
+#if defined(_WIN32)
+static SRWLOCK s_generation_lock = SRWLOCK_INIT;
+#define GENERATION_LOCK() AcquireSRWLockExclusive(&s_generation_lock)
+#define GENERATION_UNLOCK() ReleaseSRWLockExclusive(&s_generation_lock)
+#else
+static pthread_mutex_t s_generation_lock = PTHREAD_MUTEX_INITIALIZER;
+#define GENERATION_LOCK() pthread_mutex_lock(&s_generation_lock)
+#define GENERATION_UNLOCK() pthread_mutex_unlock(&s_generation_lock)
+#endif
 
 static volatile long s_enabled = 1;
 static volatile long s_ttl_s = 180;
@@ -36,7 +49,7 @@ static volatile uint64_t s_script_budget_used;
 static volatile long s_admit_budget_per_min = EDR_ADAPTIVE_DEFAULT_ADMIT_BUDGET_PER_MIN;
 static volatile long s_script_budget_per_min = EDR_ADAPTIVE_DEFAULT_SCRIPT_BUDGET_PER_MIN;
 static EdrAdaptivePidEntry s_pid_cache[EDR_ADAPTIVE_PID_CACHE];
-static volatile uint32_t s_pid_next;
+static uint32_t s_pid_next;
 static char s_last_rule_id[64];
 
 /* Sensor-interest matching must never run against a prefix that looks like a
@@ -84,7 +97,10 @@ static long adaptive_env_long(const char *name, long fallback, long minv, long m
 }
 
 static uint64_t adaptive_monotonic_ms(void) {
-#if defined(_WIN32)
+#if defined(EDR_ADAPTIVE_COLLECTION_TESTING)
+  extern uint64_t edr_adaptive_collection_test_monotonic_ms(void);
+  return edr_adaptive_collection_test_monotonic_ms();
+#elif defined(_WIN32)
   return (uint64_t)GetTickCount64();
 #else
   struct timespec ts;
@@ -177,16 +193,6 @@ static void adaptive_store_long(volatile long *p, long v) {
 #endif
 }
 
-static uint32_t adaptive_next_pid_slot(void) {
-#if defined(_WIN32)
-  return (uint32_t)InterlockedIncrement((volatile LONG *)&s_pid_next);
-#elif defined(__GNUC__) || defined(__clang__)
-  return __atomic_add_fetch(&s_pid_next, 1u, __ATOMIC_RELAXED);
-#else
-  return ++s_pid_next;
-#endif
-}
-
 static int adaptive_contains_ci(const char *s, const char *needle) {
   size_t n;
   if (!s || !needle || !needle[0]) {
@@ -276,43 +282,84 @@ static int adaptive_budget_allow(EdrEventType type, uint64_t now_ms) {
   return used <= (uint64_t)limit;
 }
 
-static int adaptive_pid_boosted(uint32_t pid, uint64_t now_ms) {
-  if (pid == 0u) {
-    return 0;
-  }
-  for (size_t i = 0; i < EDR_ADAPTIVE_PID_CACHE; i++) {
-    if (s_pid_cache[i].pid != pid) {
-      continue;
-    }
-    if (now_ms <= s_pid_cache[i].until_ms) {
-      return 1;
-    }
-    s_pid_cache[i].pid = 0u;
-    s_pid_cache[i].until_ms = 0u;
-    s_pid_cache[i].process_name[0] = '\0';
-    return 0;
-  }
-  return 0;
+/* ETW often supplies only the actor StartKey. At least one generation field
+ * must match and every field observed on both sides must agree. */
+static int same_generation(const EdrLiveProcessGeneration *a,
+                           const EdrLiveProcessGeneration *b) {
+  if (!a->pid || a->pid != b->pid) return 0;
+  int key = a->process_start_key && b->process_start_key;
+  int birth = a->creation_filetime_100ns && b->creation_filetime_100ns;
+  return (key || birth) && (!key || a->process_start_key == b->process_start_key) &&
+         (!birth || a->creation_filetime_100ns == b->creation_filetime_100ns);
 }
 
-static void adaptive_mark_pid(uint32_t pid, const char *process_name, uint64_t until_ms) {
-  if (pid == 0u) {
+static uint64_t generation_until_locked(const EdrLiveProcessGeneration *generation,
+                                        uint64_t now_ms) {
+  uint64_t until = 0u;
+  if (!generation->pid || (!generation->process_start_key && !generation->creation_filetime_100ns))
+    return 0u;
+  for (size_t i = 0; i < EDR_ADAPTIVE_PID_CACHE; ++i) {
+    const EdrAdaptivePidEntry *entry = &s_pid_cache[i];
+    if (entry->until_ms < now_ms || !same_generation(&entry->generation, generation)) continue;
+    /* A partial observation cannot choose between two active lifetimes. */
+    if (until) return 0u;
+    until = entry->until_ms;
+  }
+  return until;
+}
+
+static void mark_generation_locked(const EdrLiveProcessGeneration *generation,
+                                   uint64_t now_ms, uint64_t until_ms) {
+  if (!generation || !generation->pid ||
+      (!generation->process_start_key && !generation->creation_filetime_100ns)) return;
+  EdrAdaptivePidEntry *available = NULL, *match = NULL;
+  for (size_t i = 0; i < EDR_ADAPTIVE_PID_CACHE; ++i) {
+    EdrAdaptivePidEntry *entry = &s_pid_cache[i];
+    if (!entry->until_ms || entry->until_ms < now_ms) {
+      if (!available) available = entry;
+      continue;
+    }
+    if (!same_generation(&entry->generation, generation)) continue;
+    if (!match) {
+      match = entry;
+      continue;
+    }
+    /* A partial trigger cannot renew either of two ambiguous lifetimes.
+     * A complete trigger may unify a key-only and a birth-only grant. */
+    if (!generation->process_start_key || !generation->creation_filetime_100ns) return;
+    if (entry->until_ms > until_ms) until_ms = entry->until_ms;
+    entry->until_ms = 0u;
+  }
+  if (match) {
+    if (generation->process_start_key) match->generation.process_start_key = generation->process_start_key;
+    if (generation->creation_filetime_100ns)
+      match->generation.creation_filetime_100ns = generation->creation_filetime_100ns;
+    if (until_ms > match->until_ms) match->until_ms = until_ms;
     return;
   }
-  for (size_t i = 0; i < EDR_ADAPTIVE_PID_CACHE; i++) {
-    if (s_pid_cache[i].pid == pid) {
-      s_pid_cache[i].until_ms = until_ms;
-      if (process_name && process_name[0]) {
-        snprintf(s_pid_cache[i].process_name, sizeof(s_pid_cache[i].process_name), "%s", process_name);
-      }
-      return;
-    }
-  }
-  uint32_t idx = adaptive_next_pid_slot() % EDR_ADAPTIVE_PID_CACHE;
-  s_pid_cache[idx].pid = pid;
-  s_pid_cache[idx].until_ms = until_ms;
-  snprintf(s_pid_cache[idx].process_name, sizeof(s_pid_cache[idx].process_name), "%s",
-           process_name ? process_name : "");
+  if (!available) available = &s_pid_cache[s_pid_next++ % EDR_ADAPTIVE_PID_CACHE];
+  available->generation = *generation;
+  available->until_ms = until_ms;
+}
+
+static EdrLiveProcessGeneration subject_generation(const EdrBehaviorRecord *r) {
+  return (EdrLiveProcessGeneration){r->pid, r->process_start_key, r->process_creation_filetime_100ns};
+}
+
+static EdrLiveProcessGeneration parent_generation(const EdrBehaviorRecord *r) {
+  return (EdrLiveProcessGeneration){r->ppid, r->parent_process_start_key,
+                                   r->parent_process_creation_filetime_100ns};
+}
+
+void edr_adaptive_collection_observe_parent(const EdrBehaviorRecord *record) {
+  if (!record || !edr_adaptive_collection_active() || !edr_behavior_parent_context_bound(record)) return;
+  EdrLiveProcessGeneration child = subject_generation(record);
+  EdrLiveProcessGeneration parent = parent_generation(record);
+  uint64_t now = adaptive_monotonic_ms();
+  GENERATION_LOCK();
+  uint64_t until = generation_until_locked(&parent, now);
+  if (until) mark_generation_locked(&child, now, until);
+  GENERATION_UNLOCK();
 }
 
 void edr_adaptive_collection_configure(const EdrConfig *cfg) {
@@ -341,14 +388,17 @@ void edr_adaptive_collection_configure(const EdrConfig *cfg) {
   adaptive_store_long(&s_min_severity, minsev);
 }
 
-void edr_adaptive_collection_raise(int severity, const char *rule_id, uint32_t pid,
-                                   uint32_t parent_pid, const char *process_name) {
+static void adaptive_raise(int severity, const char *rule_id,
+                           const EdrLiveProcessGeneration *subject,
+                           const EdrLiveProcessGeneration *parent) {
   if (!adaptive_load_long(&s_enabled) || severity < adaptive_load_long(&s_min_severity)) {
     return;
   }
   uint64_t now = adaptive_monotonic_ms();
   uint64_t ttl_ms = (uint64_t)adaptive_load_long(&s_ttl_s) * 1000ULL;
   uint64_t until = now + ttl_ms;
+  uint64_t raised_at = adaptive_unix_ms();
+  GENERATION_LOCK();
   uint64_t current = adaptive_load64(&s_until_ms);
   if (until > current) {
     adaptive_store64(&s_until_ms, until);
@@ -356,13 +406,28 @@ void edr_adaptive_collection_raise(int severity, const char *rule_id, uint32_t p
   if (severity > adaptive_load_long(&s_level)) {
     adaptive_store_long(&s_level, severity);
   }
-  adaptive_mark_pid(pid, process_name, until);
-  adaptive_mark_pid(parent_pid, NULL, until);
-  adaptive_store64(&s_last_boost_unix_ms, adaptive_unix_ms());
+  mark_generation_locked(subject, now, until);
+  mark_generation_locked(parent, now, until);
+  adaptive_store64(&s_last_boost_unix_ms, raised_at);
   adaptive_inc64(&s_boosts);
   if (rule_id && rule_id[0]) {
     snprintf(s_last_rule_id, sizeof(s_last_rule_id), "%s", rule_id);
   }
+  GENERATION_UNLOCK();
+}
+
+void edr_adaptive_collection_raise(int severity, const char *rule_id,
+                                   const EdrBehaviorRecord *record) {
+  if (!record) return;
+  EdrLiveProcessGeneration subject = subject_generation(record);
+  EdrLiveProcessGeneration parent = parent_generation(record);
+  adaptive_raise(severity, rule_id, &subject,
+                 edr_behavior_parent_context_bound(record) ? &parent : NULL);
+}
+
+void edr_adaptive_collection_raise_for_generation(int severity, const char *rule_id,
+                                                  const EdrLiveProcessGeneration *generation) {
+  adaptive_raise(severity, rule_id, generation, NULL);
 }
 
 int edr_adaptive_collection_active(void) {
@@ -379,10 +444,13 @@ int edr_adaptive_collection_should_admit_interest(const EdrSensorInterestEvent *
     return 0;
   }
   now = adaptive_monotonic_ms();
-  pid_hit = adaptive_pid_boosted(event->pid, now) || adaptive_pid_boosted(event->parent_pid, now);
-  if (pid_hit && event->parent_pid && event->pid) {
-    adaptive_mark_pid(event->pid, event->process_name, adaptive_load64(&s_until_ms));
-  }
+  /* Raw parent_pid has no lifetime proof. Inheritance happens only after
+   * the parent binding has been verified at the child's birth. */
+  EdrLiveProcessGeneration subject = {event->pid, event->process_start_key,
+                                       event->process_creation_filetime_100ns};
+  GENERATION_LOCK();
+  pid_hit = generation_until_locked(&subject, now) != 0u;
+  GENERATION_UNLOCK();
   if (!pid_hit &&
       !(event->type == EDR_EVENT_NET_CONNECT || event->type == EDR_EVENT_NET_LISTEN ||
         event->type == EDR_EVENT_NET_DNS_QUERY || event->type == EDR_EVENT_NET_TLS_HANDSHAKE) &&
@@ -441,6 +509,8 @@ int edr_adaptive_collection_should_admit_record(const EdrBehaviorRecord *record)
   event.type = record->type;
   event.pid = record->pid;
   event.parent_pid = record->ppid;
+  event.process_start_key = record->process_start_key;
+  event.process_creation_filetime_100ns = record->process_creation_filetime_100ns;
   event.remote_port = (uint32_t)record->net_dport;
   if (record->file_path[0]) {
     path = record->file_path;
@@ -460,6 +530,7 @@ int edr_adaptive_collection_should_admit_record(const EdrBehaviorRecord *record)
     fprintf(stderr, "[adaptive_collection] record rejected: interest field is not losslessly representable\n");
     return 0;
   }
+  edr_adaptive_collection_observe_parent(record);
   return edr_adaptive_collection_should_admit_interest(&event);
 }
 
@@ -471,6 +542,7 @@ void edr_adaptive_collection_get_status(EdrAdaptiveCollectionStatus *out_status)
   }
   memset(out_status, 0, sizeof(*out_status));
   now = adaptive_monotonic_ms();
+  GENERATION_LOCK();
   until = adaptive_load64(&s_until_ms);
   out_status->enabled = adaptive_load_long(&s_enabled) ? 1 : 0;
   out_status->active = out_status->enabled && now <= until;
@@ -483,4 +555,5 @@ void edr_adaptive_collection_get_status(EdrAdaptiveCollectionStatus *out_status)
     out_status->remaining_s = (uint32_t)((until - now + 999ULL) / 1000ULL);
   }
   snprintf(out_status->last_rule_id, sizeof(out_status->last_rule_id), "%s", s_last_rule_id);
+  GENERATION_UNLOCK();
 }
