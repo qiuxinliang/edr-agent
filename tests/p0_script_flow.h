@@ -480,8 +480,9 @@ static int test_p0_script_flow(const char *mode, int sequence) {
   input[n++] = '}';
   cJSON *obj = edr_egress_parse_purpose_object(input, n);
   cJSON *data = cJSON_GetObjectItemCaseSensitive(obj, "data");
-  int count = sequence ? 3 : 1;
-  assert(sequence ? cJSON_IsArray(data) && cJSON_GetArraySize(data) == count : cJSON_IsObject(data));
+  int count = sequence ? cJSON_GetArraySize(data) : 1;
+  assert(sequence ? cJSON_IsArray(data) && (count == 3 || (count == 2 && !strcmp(mode, "lab-trigger")))
+                  : cJSON_IsObject(data));
   EdrBehaviorRecord *r = calloc(count, sizeof(*r));
   assert(r);
   for (int i = 0; i < count; ++i) {

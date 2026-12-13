@@ -157,6 +157,40 @@ def signed_page(work, tasks, number):
     return envelope, receipt
 
 
+def check_post_context(work, trigger, post, until):
+    # Inspect only the closed owner's DB. The signed command must remain
+    # the first reader of the original ordinary history.
+    with closing(sqlite3.connect((work / "ps4104-cache.db").as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        owner, = db.execute(
+            "SELECT c.candidate_id,c.tenant_id,c.endpoint_id,c.pid,c.process_start_key,c.process_creation_filetime_100ns,"
+            "c.process_generation_source,c.event_time_ns,c.context_post_until_ns,a.manifest_json "
+            "FROM p0_candidates c JOIN artifacts a "
+            "USING(candidate_id,tenant_id,endpoint_id) WHERE a.artifact_type='p0_context_bundle'")
+        bundle = json.loads(owner["manifest_json"])
+        assert bundle["schema"] == "p0_context_bundle.v1" and bundle["candidate_id"] == owner["candidate_id"]
+        assert bundle["source_event_id"] == trigger["event_id"]
+        assert bundle["event_time_ns"] == owner["event_time_ns"] == int(trigger["event_time_ns"])
+        assert bundle["post_until_ns"] == owner["context_post_until_ns"] == until
+        generation = ("pid", "process_start_key", "process_creation_filetime_100ns", "process_generation_source")
+        for field in generation:
+            assert bundle[field] == owner[field] == trigger[field]
+        facts = []
+        for link in db.execute(
+                "SELECT r.candidate_id,f.tenant_id,f.endpoint_id,f.manifest_template_json "
+                "FROM context_reference_projection r JOIN context_facts f USING(fact_id)"):
+            fact = json.loads(link["manifest_template_json"])
+            if fact["schema"] == "p0_post_context_event.v1":
+                for field in ("candidate_id", "tenant_id", "endpoint_id"):
+                    assert link[field] == owner[field]
+                for field in generation:
+                    assert fact[field] == post[field]
+                facts.append((fact["source_event_id"], fact["event_time_ns"], fact["type"]))
+        stamp = int(post["event_time_ns"])
+        assert facts == ([(post["event_id"], stamp, 40)] if stamp <= until else [])
+        return owner["tenant_id"], owner["endpoint_id"]
+
+
 def check_cold_pair(writer, reader, start, snippet, baseline, mode, *, jobs=(), label_at=2048, paged=False):
     records = [observation(start + i * 10**9, i, 64) for i in range(3)]
     records[1]["script_snippet"] = snippet
@@ -167,11 +201,19 @@ def check_cold_pair(writer, reader, start, snippet, baseline, mode, *, jobs=(), 
             assert text[512:1024] == "x" * 512
             text = text[:512] + "\t" * 512 + text[1024:]
         records[i]["script_snippet"] = script_snippet(text, i + 1)
+    return cold_sequence(writer, reader, records, mode, baseline=baseline, jobs=jobs, paged=paged)
+
+
+def cold_sequence(writer, reader, records, mode, *, baseline=None, jobs=(), paged=False, until=None):
+    hit = len(records) - 2
+    trigger = records[hit]
     ids = [r["event_id"] for r in records]
     env = {k: v for k, v in os.environ.items() if not k.startswith("EDR_")}
     with tempfile.TemporaryDirectory(prefix="p0-cold-") as directory:
         work = Path(directory)
         env.update(EDR_P0_PURPOSE_ARCHIVE_BASE=str(work / "rules"), EDR_EVIDENCE_FIELD_ENCRYPT="1")
+        if until is not None:
+            env["EDR_EVIDENCE_CONTEXT_WINDOW_S"] = "60"
         run = subprocess.run([writer, "--p0-4104-sequence", mode], cwd=work, env=env, timeout=20,
                              input=json.dumps(records).encode(), capture_output=True)
         assert run.returncode == (73 if mode.endswith("-exit") else 0), f"{mode} writer exit={run.returncode}"
@@ -180,11 +222,13 @@ def check_cold_pair(writer, reader, start, snippet, baseline, mode, *, jobs=(), 
         hashes = [s["snippet_sha256"] for s in steps]
         assert hashes == [hashlib.sha256(r["script_snippet"].encode()).hexdigest() for r in records]
         for key in ("emitted", "queued", "delivered"):
-            assert [s[key] for s in steps] == [0, 2, 0]
-        assert [s["candidates"] for s in steps] == [0, 1, 1]
-        frames = steps[1]["batches"]
+            assert [s[key] for s in steps] == [0] * hit + [2, 0]
+        assert [s["candidates"] for s in steps] == [0] * hit + [1, 1]
+        frames = steps[hit]["batches"]
         assert sorted(f["wire_rule_id"] for f in frames) == ["R-LAB-4104", "R-LAB-4104-B"]
-        assert all(f["wire_script_exact"] and f["wire_event_id"] == ids[1] for f in frames)
+        for frame in frames:
+            assert frame["wire_script_exact"] and frame["wire_event_id"] == frame["wire_outer_event_id"] == ids[hit]
+            assert frame["wire_event_time_ns"] == frame["wire_outer_event_time_ns"] == trigger["event_time_ns"]
         batches = {f["wire_rule_id"]: f["batch_id"] for f in frames}
         assert len(set(batches.values())) == 2
 
@@ -202,7 +246,13 @@ def check_cold_pair(writer, reader, start, snippet, baseline, mode, *, jobs=(), 
                                 "ORDER BY first_ns,host_seq").fetchall()
         positions = [ids.index(event) for event, _, _ in stored]
         assert positions == sorted(set(positions)) and all(tag == "enc:v1:" for _, _, tag in stored)
-        if mode == "lab-start":
+        if until is not None:
+            # An out-of-window observation must still exist in encrypted
+            # history, even though neither grant may return it.
+            assert positions == [0, 1]
+            owner = check_post_context(work, trigger, records[1], until)
+            visible = [(r, str(st[1])) for r, st in zip(records, stored) if int(r["event_time_ns"]) <= until]
+        elif mode == "lab-start":
             assert positions == [0, 1, 2]
         elif mode == "lab-trigger":
             assert positions[-2:] == [1, 2]
@@ -210,7 +260,8 @@ def check_cold_pair(writer, reader, start, snippet, baseline, mode, *, jobs=(), 
             assert 0 in positions  # The direct alert published the earlier batch.
         # A future writer may commit earlier. Check every durable fact,
         # without requiring an interrupted run to lose a particular row.
-        expected = [dict(baseline[i], host_seq=str(row[1])) for i, row in zip(positions, stored)]
+        if until is None:
+            expected = [dict(baseline[i], host_seq=str(row[1])) for i, row in zip(positions, stored)]
         tasks = set()
         for label in ("lab-4104-A", "lab-4104-B"):
             run = subprocess.run([reader, "--history-v2-native-script", "paged-" + label if paged else label], cwd=work, env=env,
@@ -219,9 +270,9 @@ def check_cold_pair(writer, reader, start, snippet, baseline, mode, *, jobs=(), 
             envelope, receipt = signed_page(work, tasks, 1)
             scope = receipt["scope"]
             assert scope["alert_id"] == label
-            assert scope["source_event_id"] == ids[1] and scope["source_time_ns"] == records[1]["event_time_ns"]
+            assert scope["source_event_id"] == ids[hit] and scope["source_time_ns"] == trigger["event_time_ns"]
             for field in ("pid", "process_start_key", "process_creation_filetime_100ns"):
-                assert scope[field] == records[1][field]
+                assert scope[field] == trigger[field]
             rows = receipt["rows"]
             if paged:
                 assert receipt["output_truncated"] is True and len(rows) == 2
@@ -240,7 +291,19 @@ def check_cold_pair(writer, reader, start, snippet, baseline, mode, *, jobs=(), 
                 sizes = [len(item["detail"].encode()) for item in (envelope, child)]
                 print(f"paged={label} detail_bytes={sizes} merged={len(rows)}")
             assert not receipt["output_truncated"]
-            if jobs and label == "lab-4104-A":
+            if until is not None:
+                assert (scope["tenant_id"], scope["endpoint_id"]) == owner and scope["until_ns"] == str(until)
+                assert len(rows) == len(visible)
+                for row, (source, seq) in zip(rows, visible):
+                    assert row["host_seq"] == seq and row["source_event_id"] == source["event_id"]
+                    assert row["first_ns"] == row["last_ns"] == source["event_time_ns"]
+                    assert row["type"] == 40 and row["count"] == 1 and row["cmdline"] == source["script_snippet"]
+                if label == "lab-4104-A":
+                    # The second signed grant must also agree on every
+                    # remaining field, including the exact row order.
+                    expected = rows
+                    continue
+            elif jobs and label == "lab-4104-A":
                 # Accept a longer faithful preview. Both grants must return
                 # the same rows, including any newly visible suffix.
                 for i in (0, 2):
@@ -249,8 +312,8 @@ def check_cold_pair(writer, reader, start, snippet, baseline, mode, *, jobs=(), 
                     expected[i]["cmdline"] = records[i]["script_snippet"].encode()[:length].decode()
             assert rows == expected
         assert len(tasks) == (4 if paged else 2)
-        preview = next((len(r["cmdline"].encode()) for r in rows if r["source_event_id"] == ids[1]), 0)
-        print(f"{mode} committed={positions} signed={len(tasks)} preview={preview}")
+        preview = next((len(r["cmdline"].encode()) for r in rows if r["source_event_id"] == ids[hit]), 0)
+        print(f"{mode} committed={positions} signed={len(tasks)} rows={len(rows)} preview={preview}")
         return batches, hashes, rows
 
 
@@ -295,6 +358,16 @@ def main(writer, reader):
     assert paired_rows == long_rows
     for mode in ("lab-start", "lab-trigger", "lab-start-exit", "lab-trigger-exit"):
         check_cold_pair(writer, reader, start + 1, long, paired_rows, mode)
+
+    # Same trigger and same follow-up script in two fresh caches. The
+    # configured post window is inclusive at 60 s. Change only the event
+    # timestamp and its derived event ID by one nanosecond.
+    t0 = start - 60 * 10**9
+    until = t0 + 60 * 10**9
+    trigger = dict(observation(t0, 1, 64), script_snippet=short)
+    for delta in (0, 1):
+        post = observation(until + delta, 2, 64)
+        cold_sequence(writer, reader, [trigger, post], "lab-trigger", until=until)
 
     # Swap only the two non-trigger job labels. Observe whether either
     # the delivered batch IDs or the signed investigation can tell them apart.
