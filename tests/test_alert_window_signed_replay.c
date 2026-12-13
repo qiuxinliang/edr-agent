@@ -495,6 +495,7 @@ static void signed_window_gap_detail(void) {
 #include "ordinary_history_dns_cases.h"
 #ifdef EDR_TEST_HISTORY_SEGMENTS
 #include "ordinary_history_scope_manifest.h"
+#include "ordinary_history_script_delivery.h"
 #endif
 #include "ordinary_history_replay_cases.h"
 
@@ -507,6 +508,14 @@ static void signed_window_gap_detail(void) {
 
 int main(int argc, char **argv) {
 #ifdef EDR_TEST_HISTORY_SEGMENTS
+  if (argc == 2 && !strcmp(argv[1], "--history-v2-signed-scripts")) {
+    history_v2_signed_input(history_script_seed);
+    return 0;
+  }
+  if (argc == 2 && !strcmp(argv[1], "--history-v2-script-pages")) {
+    history_script_pages();
+    return 0;
+  }
   if (argc == 4 && !strcmp(argv[1], "--history-trial-pair")) {
     history_trial_pair(argv[2], strtoll(argv[3], NULL, 10));
     return 0;
@@ -563,7 +572,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (argc == 2 && !strcmp(argv[1], "--history-v2-signed-input")) {
-    history_v2_signed_input();
+    history_v2_signed_input(history_v2_seed);
     return 0;
   }
   if ((argc == 2 && (!strcmp(argv[1], "--history-v2") || !strcmp(argv[1], "--history-v2-receipts"))) ||

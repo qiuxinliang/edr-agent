@@ -332,7 +332,8 @@ static int history_v2_exists(const char *path) {
 
 /* One Go-signed command per process. Export the exact durable detail only
  * after the loopback receiver has acknowledged it and the ledger is updated. */
-static void history_v2_signed_input(void) {
+static void history_v2_signed_input(void (*seed)(EdrBehaviorRecord *, const EdrConfig *, int64_t,
+                                                uint32_t, uint64_t, uint64_t)) {
   char wire[16384], raw[4097];
   cJSON *job = fixture_object("history-envelope.json", wire, sizeof(wire));
   cJSON *request = fixture_object("payload.json", raw, sizeof(raw));
@@ -356,7 +357,7 @@ static void history_v2_signed_input(void) {
     EdrBehaviorRecord *r = calloc(1, sizeof(*r));
     int64_t t = strtoll(fixture_string(request, "source_time_ns"), NULL, 10);
     assert(r && t > 270 * HISTORY_NS);
-    history_v2_seed(r, &cfg, t, 105, 10234, UINT64_C(133000000000000111));
+    seed(r, &cfg, t, 105, 10234, UINT64_C(133000000000000111));
     free(r);
   }
   EdrCommandStateRecord *r = go_fixture_result(id, name, &meta);

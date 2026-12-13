@@ -2540,6 +2540,10 @@ if(SQLite3_FOUND AND OpenSSL_FOUND)
       ${CMAKE_CURRENT_SOURCE_DIR}/run_ordinary_history_pair_trial.py $<TARGET_FILE:test_alert_window_signed_replay>)
     add_test(NAME ordinary_history_script_recovery COMMAND ${Python3_EXECUTABLE} -B
       ${CMAKE_CURRENT_SOURCE_DIR}/run_ordinary_history_recovery_trial.py $<TARGET_FILE:test_alert_window_signed_replay>)
+    add_test(NAME ordinary_history_script_pages COMMAND ${Python3_EXECUTABLE} -c
+      "import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run([sys.argv[1], '--history-v2-script-pages'],cwd=d.name,check=True)"
+      $<TARGET_FILE:test_alert_window_signed_replay>)
+    set_tests_properties(ordinary_history_script_pages PROPERTIES TIMEOUT 30)
     add_test(NAME ordinary_history_preview_format COMMAND ${Python3_EXECUTABLE} -c
       "import os,subprocess,sys,tempfile
 for layout in ['direct','segment']:
