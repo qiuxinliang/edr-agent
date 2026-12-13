@@ -3835,6 +3835,325 @@ static void test_candidate_known_to_unknown_keeps_generation_and_completeness(vo
   (void)remove("local_evidence_cache_known_to_unknown.sqlite-shm");
 }
 
+static void init_anonymous_candidate_owners(EdrBehaviorRecord known[2],
+                                            EdrBehaviorRecord *unknown) {
+  const int64_t now = INT64_C(1750062204000000101);
+  init_record(unknown, EDR_EVENT_NET_CONNECT);
+  unknown->priority = 3u;
+  unknown->pid = 74107u;
+  unknown->event_time_ns = now + INT64_C(500000000);
+  snprintf(unknown->endpoint_id, sizeof(unknown->endpoint_id), "ep-anonymous-owner");
+  snprintf(unknown->tenant_id, sizeof(unknown->tenant_id), "fixture-tenant");
+  snprintf(unknown->process_name, sizeof(unknown->process_name), "fixture.exe");
+  snprintf(unknown->net_dst, sizeof(unknown->net_dst), "198.51.100.107");
+  unknown->net_sport = 36997u;
+  unknown->net_dport = 8443u;
+  snprintf(unknown->username, sizeof(unknown->username), "supplement");
+  for (unsigned i = 0; i < 2u; ++i) {
+    known[i] = *unknown;
+    known[i].event_time_ns = now + i * INT64_C(250000000);
+    known[i].process_start_key = 475399u + i;
+    known[i].process_creation_filetime_100ns = test_unix_ns_to_filetime(
+        now + (i == 0u ? -INT64_C(1000000000) : INT64_C(200000000)));
+    snprintf(known[i].username, sizeof(known[i].username), "original");
+  }
+  edr_local_evidence_cache_test_set_now_unix_ns(now);
+}
+
+static void test_candidate_anonymous_exact_owner(void) {
+  char db[512];
+  EdrBehaviorRecord known[2], unknown;
+  EdrEvidenceCacheStatus status;
+  init_anonymous_candidate_owners(known, &unknown);
+
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  assert(edr_local_evidence_cache_open(db, 512u, 72u) == 0);
+  edr_local_evidence_cache_record_behavior(&known[0]);
+  edr_local_evidence_cache_close();
+
+  /* An independent owner exists before either replay can see a hot alias. */
+  assert(edr_local_evidence_cache_open(db, 512u, 72u) == 0);
+  edr_local_evidence_cache_record_behavior(&unknown);
+  const int64_t until = sqlite_scalar_integer(db, "SELECT context_post_until_ns"
+      " FROM p0_candidates WHERE username='supplement';");
+  assert(until > unknown.event_time_ns);
+  for (unsigned replay = 0; replay < 3u; ++replay)
+    edr_local_evidence_cache_record_behavior(&unknown);
+  edr_local_evidence_cache_get_status(&status);
+  assert(status.candidate_admitted == 1u && status.candidate_admission_attempts == 1u);
+  assert(status.candidate_reused == 3u && status.candidate_dedup_slots_used == 1u);
+  assert(status.context_windows_used == 0u);
+  edr_local_evidence_cache_close();
+
+  /* Priming the other owner after reopen cannot redirect the exact replay. */
+  assert(edr_local_evidence_cache_open(db, 512u, 72u) == 0);
+  edr_local_evidence_cache_record_behavior(&known[0]);
+  snprintf(unknown.username, sizeof(unknown.username), "replayed");
+  edr_local_evidence_cache_record_behavior(&unknown);
+  edr_local_evidence_cache_get_status(&status);
+  assert(status.candidate_reused >= 1u && status.candidate_rejected == 0u);
+  assert(sqlite_table_count(db, "p0_candidates") == 2u);
+  assert(sqlite_scalar_integer(db, "SELECT count(*) FROM p0_candidates "
+      "WHERE username='original' AND process_start_key='475399';") == 1);
+  assert(sqlite_scalar_integer(db, "SELECT context_post_until_ns FROM p0_candidates "
+      "WHERE username='replayed' AND process_start_key='0';") == until);
+  edr_local_evidence_cache_close();
+  cleanup_test_sqlite_path(db);
+  edr_local_evidence_cache_test_set_now_unix_ns(0);
+}
+
+static void test_candidate_anonymous_ambiguous_owner(void) {
+  char db[512];
+  EdrBehaviorRecord known[2], unknown;
+  EdrEvidenceCacheStatus status;
+  init_anonymous_candidate_owners(known, &unknown);
+
+  /* Both live owners, neither live owner, either live owner, and an opaque
+   * historical source ID whose source-port identity cannot be recovered. */
+  for (unsigned mode = 0; mode < 5u; ++mode) {
+    assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+    assert(edr_local_evidence_cache_open(db, 512u, 72u) == 0);
+    EdrBehaviorRecord other = known[1];
+    if (mode == 4u) {
+      snprintf(other.event_id, sizeof(other.event_id), "opaque-source");
+      other.net_sport--;
+    }
+    edr_local_evidence_cache_record_behavior(&known[0]);
+    edr_local_evidence_cache_record_behavior(&other);
+    if (mode >= 1u && mode <= 3u) {
+      edr_local_evidence_cache_close();
+      assert(edr_local_evidence_cache_open(db, 512u, 72u) == 0);
+      if (mode >= 2u) edr_local_evidence_cache_record_behavior(&known[mode == 3u]);
+    }
+    if (mode == 0u) {
+      /* After the veto the new admission still obeys post-write accounting.
+       * A failed check rolls the entire U back before the retry. */
+      edr_local_evidence_cache_test_fail_next_live_size_queries(1u);
+      edr_local_evidence_cache_record_behavior(&unknown);
+      edr_local_evidence_cache_get_status(&status);
+      assert(status.candidate_admission_attempts == 3u);
+      assert(status.candidate_admitted == 2u && status.candidate_reused == 0u);
+      assert(status.candidate_rejected == 1u && status.candidate_transaction_failures == 1u);
+      assert(sqlite_table_count(db, "p0_candidates") == 2u);
+    }
+    edr_local_evidence_cache_record_behavior(&unknown);
+    edr_local_evidence_cache_get_status(&status);
+    assert(status.candidate_rejected == (mode == 0u));
+    assert(sqlite_table_count(db, "p0_candidates") == 3u);
+    assert(sqlite_scalar_integer(db, "SELECT count(*) FROM p0_candidates "
+        "WHERE username='original' AND process_start_key IN ('475399','475400');") == 2);
+    assert(sqlite_scalar_integer(db, "SELECT event_time_ns FROM p0_candidates "
+        "WHERE username='supplement' AND process_start_key='0';") == unknown.event_time_ns);
+
+    /* The cold U replay can be the only warm slot when an exact known
+     * lifetime replays. The previously independent owners must stay intact. */
+    edr_local_evidence_cache_close();
+    assert(edr_local_evidence_cache_open(db, 512u, 72u) == 0);
+    edr_local_evidence_cache_record_behavior(&unknown);
+    edr_local_evidence_cache_record_behavior(&known[0]);
+    edr_local_evidence_cache_get_status(&status);
+    assert(status.candidate_admitted == 0u && status.candidate_reused == 2u);
+    assert(status.candidate_dedup_slots_used == 2u);
+    assert(sqlite_scalar_integer(db, "SELECT count(*) FROM p0_candidates "
+        "WHERE username='supplement' AND process_start_key='0';") == 1);
+
+    /* A third, previously unseen g key must also leave U independent. */
+    EdrBehaviorRecord newest = known[1];
+    newest.process_start_key++;
+    newest.process_creation_filetime_100ns = test_unix_ns_to_filetime(unknown.event_time_ns);
+    newest.event_time_ns = unknown.event_time_ns + INT64_C(250000000);
+    snprintf(newest.username, sizeof(newest.username), "third-lifetime");
+    edr_local_evidence_cache_record_behavior(&newest);
+    assert(sqlite_table_count(db, "p0_candidates") == 4u);
+    assert(sqlite_scalar_integer(db, "SELECT count(*) FROM p0_candidates "
+        "WHERE (username='supplement' AND process_start_key='0') OR "
+        "(username='third-lifetime' AND process_start_key='475401');") == 2);
+    edr_local_evidence_cache_close();
+    cleanup_test_sqlite_path(db);
+  }
+  edr_local_evidence_cache_test_set_now_unix_ns(0);
+}
+
+static void test_candidate_anonymous_reverse_ambiguity(void) {
+  char db[512];
+  EdrBehaviorRecord known[2], later_unknown;
+  EdrEvidenceCacheStatus status;
+  init_anonymous_candidate_owners(known, &later_unknown);
+  EdrBehaviorRecord earlier_unknown = later_unknown;
+  --earlier_unknown.event_time_ns;
+  snprintf(earlier_unknown.username, sizeof(earlier_unknown.username), "earlier-unbound");
+  known[0].event_time_ns = later_unknown.event_time_ns + INT64_C(250000000);
+
+  for (unsigned reverse = 0; reverse < 2u; ++reverse) {
+    assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+    assert(edr_local_evidence_cache_open(db, 512u, 72u) == 0);
+    edr_local_evidence_cache_record_behavior(reverse ? &later_unknown : &earlier_unknown);
+    edr_local_evidence_cache_record_behavior(reverse ? &earlier_unknown : &later_unknown);
+    edr_local_evidence_cache_record_behavior(&known[0]);
+
+    edr_local_evidence_cache_get_status(&status);
+    assert(status.candidate_admitted == 3u && status.candidate_reused == 0u);
+    assert(status.candidate_rejected == 0u && sqlite_table_count(db, "p0_candidates") == 3u);
+    assert(sqlite_scalar_integer(db, "SELECT event_time_ns FROM p0_candidates "
+        "WHERE username='earlier-unbound' AND process_start_key='0';") == earlier_unknown.event_time_ns);
+    assert(sqlite_scalar_integer(db, "SELECT event_time_ns FROM p0_candidates "
+        "WHERE username='supplement' AND process_start_key='0';") == later_unknown.event_time_ns);
+    assert(sqlite_scalar_integer(db, "SELECT event_time_ns FROM p0_candidates "
+        "WHERE username='original' AND process_start_key='475399';") == known[0].event_time_ns);
+    edr_local_evidence_cache_close();
+    cleanup_test_sqlite_path(db);
+  }
+  edr_local_evidence_cache_test_set_now_unix_ns(0);
+}
+
+static void test_candidate_anonymous_unproven_alias(void) {
+  char db[512];
+  EdrBehaviorRecord known[2], unknown;
+  EdrEvidenceCacheStatus status;
+  init_anonymous_candidate_owners(known, &unknown);
+  for (unsigned mode = 0; mode < 7u; ++mode) {
+    assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+    assert(edr_local_evidence_cache_open(db, 512u, 72u) == 0);
+    EdrBehaviorRecord incoming = unknown, sibling = known[1];
+    if (mode == 6u) {
+      /* Nullable tuples from pre-generation layouts are opaque. Verify
+       * they preserve independent U instead of rejecting its write. */
+      edr_local_evidence_cache_record_behavior(&sibling);
+      edr_local_evidence_cache_close();
+      sqlite3 *legacy = NULL;
+      assert(sqlite3_open(db, &legacy) == SQLITE_OK);
+      assert(sqlite3_exec(legacy, "UPDATE p0_candidates SET process_start_key=NULL,"
+          "process_creation_filetime_100ns=NULL;", NULL, NULL, NULL) == SQLITE_OK);
+      assert(sqlite3_close(legacy) == SQLITE_OK);
+      assert(edr_local_evidence_cache_open(db, 512u, 72u) == 0);
+    }
+    if (mode == 4u) {
+      /* All peers have missing tuples. The bound prevents treating a
+       * truncated index scan as a complete set of possible competitors. */
+      EdrBehaviorRecord peer = unknown;
+      for (unsigned i = 1; i <= 33; ++i) {
+        peer.event_time_ns = unknown.event_time_ns + i;
+        edr_local_evidence_cache_record_behavior(&peer);
+      }
+      edr_local_evidence_cache_close();
+      assert(edr_local_evidence_cache_open(db, 512u, 72u) == 0);
+    }
+    edr_local_evidence_cache_record_behavior(&known[0]);
+    if (mode < 2u) {
+      EdrBehaviorRecord prior = unknown;
+      prior.event_time_ns -= INT64_C(100000000);
+      snprintf(prior.username, sizeof(prior.username), "original");
+      edr_local_evidence_cache_record_behavior(&prior);
+      edr_local_evidence_cache_record_behavior(&known[0]);
+      assert(sqlite_table_count(db, "p0_candidates") == 1u);
+      edr_local_evidence_cache_close();
+      assert(edr_local_evidence_cache_open(db, 512u, 72u) == 0);
+      if (mode == 1u) edr_local_evidence_cache_record_behavior(&known[0]);
+    } else if (mode == 2u) {
+      /* A second writer can leave the same rows after consuming a bridge
+       * and replaying A. Even when the rows agree, the slot has lost proof. */
+      sqlite3 *other = NULL;
+      assert(sqlite3_open(db, &other) == SQLITE_OK);
+      assert(sqlite3_exec(other, "UPDATE p0_candidates SET username='elsewhere';"
+          "UPDATE p0_candidates SET username='original';", NULL, NULL, NULL) == SQLITE_OK);
+      assert(sqlite3_close(other) == SQLITE_OK);
+    } else if (mode == 3u) {
+      /* A candidate of the same type and PID in another tenant cannot veto
+       * the fresh, unique live bridge for the requesting tenant. */
+      snprintf(sibling.tenant_id, sizeof(sibling.tenant_id), "another-tenant");
+      edr_local_evidence_cache_record_behavior(&sibling);
+    } else if (mode == 5u) {
+      /* A partial raw tuple is a clue, not permission to adopt A. */
+      incoming.process_start_key = sibling.process_start_key;
+    }
+    const uint64_t rows_before = sqlite_table_count(db, "p0_candidates");
+    edr_local_evidence_cache_record_behavior(&incoming);
+    edr_local_evidence_cache_get_status(&status);
+    assert(status.candidate_rejected == 0u);
+    assert(sqlite_table_count(db, "p0_candidates") == rows_before + (mode != 3u));
+    assert(sqlite_scalar_integer(db, "SELECT count(*) FROM p0_candidates "
+        "WHERE username='supplement' AND process_start_key='475399';") == (mode == 3u));
+    edr_local_evidence_cache_close();
+    cleanup_test_sqlite_path(db);
+  }
+  edr_local_evidence_cache_test_set_now_unix_ns(0);
+}
+
+typedef struct {
+  unsigned lookup_seen;
+  int capacity;
+  unsigned rollback_denied;
+} AnonymousAliasFailure;
+
+static int deny_anonymous_alias_scope_and_rollback(void *opaque, int kind,
+    const char *table_or_operation, const char *column, const char *database,
+    const char *trigger) {
+  (void)database;
+  (void)trigger;
+  AnonymousAliasFailure *failure = opaque;
+  if (kind == SQLITE_READ && !strcmp(table_or_operation, "p0_candidates") &&
+      !strcmp(column, "type")) {
+    ++failure->lookup_seen;
+    if (!failure->capacity) return SQLITE_DENY;
+    /* The preflight already passed. Refuse physical admission when the
+     * competing owner converts this proposed reuse into a fresh write. */
+    if (failure->lookup_seen == 1u) test_setenv("EDR_STORAGE_MIN_FREE_MB", "1073741824");
+  }
+  if (kind == SQLITE_TRANSACTION && !strcmp(table_or_operation, "ROLLBACK")) {
+    ++failure->rollback_denied;
+    return SQLITE_DENY;
+  }
+  return SQLITE_OK;
+}
+
+static void test_candidate_anonymous_lookup_rollback(int capacity) {
+  char path[512];
+  EdrBehaviorRecord known[2], unknown;
+  EdrEvidenceCacheStatus status;
+  uint64_t prior_monotonic = s_test_monotonic_ns;
+  AnonymousAliasFailure failure = {.capacity = capacity};
+  test_setenv("EDR_STORAGE_MIN_FREE_MB", "2048");
+  init_anonymous_candidate_owners(known, &unknown);
+  assert(make_test_sqlite_path(path, sizeof(path)) == 0);
+  assert(edr_local_evidence_cache_open(path, 512u, 72u) == 0);
+  edr_local_evidence_cache_record_behavior(&known[0]);
+  if (capacity) edr_local_evidence_cache_record_behavior(&known[1]);
+  sqlite3 *writer = edr_local_evidence_cache_test_sqlite_connection(), *peer = NULL;
+  assert(writer && sqlite3_open(path, &peer) == SQLITE_OK);
+  assert(sqlite3_set_authorizer(writer, deny_anonymous_alias_scope_and_rollback, &failure) == SQLITE_OK);
+  edr_local_evidence_cache_record_behavior(&unknown);
+  edr_local_evidence_cache_get_status(&status);
+  fprintf(stderr,"anonymous_alias_failure capacity=%d lookup=%u rollback=%u db_open=%d reason=%s\n",
+      capacity,failure.lookup_seen,failure.rollback_denied,status.db_open,status.last_error);
+  assert(failure.lookup_seen > 0u && failure.rollback_denied == 1u);
+  assert(!sqlite3_get_autocommit(writer) && !edr_local_evidence_cache_test_sqlite_connection());
+  assert(!status.db_open && status.maintenance_pending && !status.write_budget_ordinary_context_used);
+  assert(status.candidate_rejected == 1u && status.candidate_admitted == 1u + (unsigned)capacity);
+  assert(strstr(status.last_error, capacity ? "volume_free_space_exhausted" : "candidate alias scope lookup failed"));
+  if (capacity) {
+    assert(status.candidate_failure_reasons[EDR_EVIDENCE_FAILURE_CAPACITY] == 1u);
+    assert(status.candidate_capacity_causes[EDR_EVIDENCE_CAPACITY_PHYSICAL_GUARD] == 1u);
+  }
+  assert(sqlite_scalar_integer(path, "SELECT count(*) FROM p0_candidates") == 1 + capacity);
+  assert(sqlite3_exec(peer,"BEGIN IMMEDIATE;",NULL,NULL,NULL) == SQLITE_BUSY);
+  assert(sqlite3_set_authorizer(writer,NULL,NULL) == SQLITE_OK);
+  test_unsetenv("EDR_STORAGE_MIN_FREE_MB");
+  s_test_monotonic_ns += UINT64_C(61000000000);
+  edr_local_evidence_cache_poll_maintenance();
+  assert(sqlite3_get_autocommit(writer) && edr_local_evidence_cache_test_sqlite_connection() == writer);
+  assert(sqlite3_exec(peer,"BEGIN IMMEDIATE;ROLLBACK;",NULL,NULL,NULL) == SQLITE_OK);
+  edr_local_evidence_cache_record_behavior(&unknown);
+  assert(sqlite_scalar_integer(path, capacity ? "SELECT count(*) FROM p0_candidates "
+      "WHERE username='supplement' AND process_start_key='0'" : "SELECT count(*) FROM p0_candidates "
+      "WHERE username='supplement' AND process_start_key='475399'") == 1);
+  assert(sqlite_scalar_integer(path,"SELECT count(*) FROM p0_candidates") == 1 + 2 * capacity);
+  assert(sqlite3_close(peer) == SQLITE_OK);
+  edr_local_evidence_cache_close();
+  cleanup_test_sqlite_path(path);
+  edr_local_evidence_cache_test_set_now_unix_ns(0);
+  s_test_monotonic_ns = prior_monotonic;
+}
+
 static void test_candidate_distinct_source_ids_bridge_only_known_to_unknown(void) {
   const char *db = "local_evidence_cache_cross_source_bridge.sqlite";
   struct timespec ts;
@@ -19844,6 +20163,31 @@ int main(int argc, char **argv) {
   if (argc==2 && !strcmp(argv[1],"--phase2-scheduling-benchmark")) {
     test_phase2_continues_across_ttl(1); return 0;
   }
+  if (argc == 2 && !strcmp(argv[1], "--candidate-anonymous-exact-owner")) {
+    test_candidate_anonymous_exact_owner();
+    return 0;
+  }
+  if (argc == 2 && !strcmp(argv[1], "--candidate-anonymous-ambiguous-owner")) {
+    test_candidate_anonymous_ambiguous_owner();
+    return 0;
+  }
+  if (argc == 2 && !strcmp(argv[1], "--candidate-anonymous-reverse-ambiguity")) {
+    test_candidate_anonymous_reverse_ambiguity();
+    return 0;
+  }
+  if (argc == 2 && !strcmp(argv[1], "--candidate-anonymous-unproven-alias")) {
+    test_candidate_anonymous_unproven_alias();
+    return 0;
+  }
+  if (argc == 2 && !strcmp(argv[1], "--candidate-anonymous-lookup-rollback")) {
+    test_candidate_anonymous_lookup_rollback(0);
+    test_candidate_anonymous_lookup_rollback(1);
+    return 0;
+  }
+  if (argc == 2 && !strcmp(argv[1], "--candidate-anonymous-compatibility")) {
+    test_candidate_enrichment_reuses_stable_fallback_under_context_pressure();
+    return 0;
+  }
   if (argc == 2 && !strcmp(argv[1], "--context-confirmed-rollback")) {
     test_context_confirmed_rollback();
     return 0;
@@ -20261,6 +20605,12 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("retention", test_candidate_enrichment_reuses_stable_fallback_under_context_pressure());
   RUN_CACHE_CASE("context", test_candidate_fallback_preserves_path_and_generation_boundaries());
   RUN_CACHE_CASE("context", test_candidate_known_to_unknown_keeps_generation_and_completeness());
+  RUN_CACHE_CASE("context", test_candidate_anonymous_unproven_alias());
+  RUN_CACHE_CASE("context", test_candidate_anonymous_reverse_ambiguity());
+  RUN_CACHE_CASE("context", test_candidate_anonymous_ambiguous_owner());
+  RUN_CACHE_CASE("context", test_candidate_anonymous_exact_owner());
+  RUN_CACHE_CASE("context", test_candidate_anonymous_lookup_rollback(0));
+  RUN_CACHE_CASE("context", test_candidate_anonymous_lookup_rollback(1));
   RUN_CACHE_CASE("context", test_candidate_distinct_source_ids_bridge_only_known_to_unknown());
   RUN_CACHE_CASE("context", test_candidate_source_generation_presence_ablation());
   RUN_CACHE_CASE("context", test_candidate_provider_provenance_semantic_ablation());

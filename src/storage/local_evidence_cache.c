@@ -268,6 +268,7 @@ typedef struct {
 
 typedef struct {
   uint8_t used;
+  uint8_t anonymous_history; /* Fits the alignment gap before last_ns. */
   int64_t last_ns;
   uint32_t pid;
   uint32_t type;
@@ -641,6 +642,7 @@ typedef struct {
 static RecentCommitSlot s_recent_commits[64];
 static uint32_t s_recent_commits_pos;
 static sqlite3_int64 s_recent_commits_data_version;
+static sqlite3_int64 s_anonymous_alias_data_version;
 
 #define EDR_EVIDENCE_POST_FILE_DEDUP_SLOTS 256u
 #define EDR_EVIDENCE_POST_FILE_DEDUP_WINDOW_NS (10LL * 1000000000LL)
@@ -2568,9 +2570,10 @@ static int candidate_identity_bound(const EdrBehaviorRecord *r) {
   return r && r->pid != 0u;
 }
 
-static void candidate_id_for(const EdrBehaviorRecord *r, char *out, size_t cap) {
+/* Return whether the generated key represents an unresolved lifetime. */
+static int candidate_id_for(const EdrBehaviorRecord *r, char *out, size_t cap) {
   if (!out || cap == 0u) {
-    return;
+    return 0;
   }
   char signal[65];
   EvidenceProcessGeneration generation;
@@ -2588,7 +2591,9 @@ static void candidate_id_for(const EdrBehaviorRecord *r, char *out, size_t cap) 
      * reuse this id only through the short, in-memory skew bridge below. */
     snprintf(out, cap, "p0-%s-u-%lld-%s", endpoint, (long long)record_time_ns(r),
              signal[0] ? signal : "invalid");
+    return 1;
   }
+  return 0;
 }
 
 static uint32_t env_u32_clamped(const char *name, uint32_t fallback, uint32_t min_v,
@@ -3195,17 +3200,32 @@ static void candidate_dedupe_observe_reject_reasons(uint32_t reasons) {
   }
 }
 
+enum {
+  CANDIDATE_ALIAS_NONE,
+  CANDIDATE_ALIAS_PROVIDER,
+  CANDIDATE_ALIAS_ANONYMOUS_TO_BOUND,
+  CANDIDATE_ALIAS_BOUND_TO_ANONYMOUS,
+  CANDIDATE_ALIAS_REPLAY_OF_REVERSE
+};
+
+enum {
+  CANDIDATE_ANONYMOUS_NONE,
+  CANDIDATE_ANONYMOUS_FRESH,
+  CANDIDATE_ANONYMOUS_REVERSE_BOUND
+};
+
 static int candidate_dedupe_reuse(const EdrBehaviorRecord *r, int64_t ts,
-                                  char *candidate_id, size_t candidate_id_cap) {
+                                  char *candidate_id, size_t candidate_id_cap,
+                                  int unresolved) {
   EvidenceProcessGeneration generation;
   int generation_known;
   uint8_t source_generation_shape;
   if (!candidate_identity_bound(r)) {
-    return 0;
+    return CANDIDATE_ALIAS_NONE;
   }
   uint32_t win_s = candidate_dedupe_window_s();
   if (win_s == 0u) {
-    return 0;
+    return CANDIDATE_ALIAS_NONE;
   }
   char signal[65];
   char semantic_signal[65];
@@ -3214,8 +3234,11 @@ static int candidate_dedupe_reuse(const EdrBehaviorRecord *r, int64_t ts,
   candidate_signal_for(r, signal, sizeof(signal));
   candidate_semantic_signal_for(r, semantic_signal, sizeof(semantic_signal));
   int64_t cutoff = ts - (int64_t)win_s * 1000000000LL;
+  int anonymous = !r->event_id[0];
   for (size_t i = 0; i < EDR_EVIDENCE_CANDIDATE_DEDUP_SLOTS; i++) {
     CandidateDedupeSlot *s = &s_candidate_dedupe[i];
+    int reverse = anonymous && generation_known && !s->source_event_id[0] && !s->generation_known;
+    if ((unresolved || reverse) && s->anonymous_history != CANDIDATE_ANONYMOUS_FRESH) continue;
     uint32_t reject_reasons = 0u;
     int evaluation = s->last_ns >= cutoff
                          ? candidate_dedupe_slot_evaluate(
@@ -3229,17 +3252,24 @@ static int candidate_dedupe_reuse(const EdrBehaviorRecord *r, int64_t ts,
       if (candidate_id && candidate_id_cap > 0u && s->candidate_id[0]) {
         copy_s(candidate_id, candidate_id_cap, s->candidate_id);
       }
-      return 1;
+      if (unresolved) return CANDIDATE_ALIAS_ANONYMOUS_TO_BOUND;
+      if (reverse) return CANDIDATE_ALIAS_BOUND_TO_ANONYMOUS;
+      /* A committed reverse bridge keeps its original owner key. A later
+       * same-generation refresh still has to verify the retained owner. */
+      if (anonymous && generation_known && s->anonymous_history == CANDIDATE_ANONYMOUS_REVERSE_BOUND)
+        return CANDIDATE_ALIAS_REPLAY_OF_REVERSE;
+      return CANDIDATE_ALIAS_PROVIDER;
     }
     if (evaluation < 0) {
       candidate_dedupe_observe_reject_reasons(reject_reasons);
     }
   }
-  return 0;
+  return CANDIDATE_ALIAS_NONE;
 }
 
 static void candidate_dedupe_admit(const EdrBehaviorRecord *r, int64_t ts,
-                                   const char *candidate_id) {
+                                   const char *candidate_id, int exact_unbound,
+                                   int newly_admitted, uint8_t anonymous_history) {
   EvidenceProcessGeneration generation;
   int generation_known;
   uint8_t source_generation_shape;
@@ -3258,11 +3288,17 @@ static void candidate_dedupe_admit(const EdrBehaviorRecord *r, int64_t ts,
     CandidateDedupeSlot *s = &s_candidate_dedupe[i];
     /* A durable exact-source owner must not steal another candidate's
      * in-memory aliases. Distinct stored owners retain distinct slots. */
-    if (candidate_id && strcmp(s->candidate_id, candidate_id) == 0 &&
-        candidate_dedupe_slot_evaluate(
+    int same_owner = s->used && strcmp(s->candidate_id, candidate_id) == 0;
+    if (same_owner && (exact_unbound || candidate_dedupe_slot_evaluate(
             s, r, ts, &generation, generation_known, source_generation_shape,
-            signal, semantic_signal, NULL) > 0) {
+            signal, semantic_signal, NULL) > 0)) {
       s->last_ns = ts;
+      if (exact_unbound && (!r->event_time_ns || r->process_start_key ||
+                            r->process_creation_filetime_100ns)) {
+        s->anonymous_history = CANDIDATE_ANONYMOUS_NONE;
+      }
+      if (anonymous_history == CANDIDATE_ANONYMOUS_REVERSE_BOUND)
+        s->anonymous_history = anonymous_history;
       if (generation_known && !s->generation_known) {
         s->generation = generation;
         s->generation_known = 1u;
@@ -3281,10 +3317,14 @@ static void candidate_dedupe_admit(const EdrBehaviorRecord *r, int64_t ts,
       }
       return;
     }
+    if (same_owner) s->anonymous_history = CANDIDATE_ANONYMOUS_NONE;
     if (!s->used) {
-      replace_i = i;
-      oldest = INT64_MIN;
-      break;
+      if (oldest != INT64_MIN) {
+        replace_i = i;
+        oldest = INT64_MIN;
+      }
+      if (newly_admitted || r->event_id[0]) break;
+      continue;
     }
     if (s->last_ns < oldest) {
       oldest = s->last_ns;
@@ -3297,6 +3337,8 @@ static void candidate_dedupe_admit(const EdrBehaviorRecord *r, int64_t ts,
   }
   memset(slot, 0, sizeof(*slot));
   slot->used = 1u;
+  if (!generation_known || source_generation_shape == CANDIDATE_SOURCE_GENERATION_BOUND)
+    slot->anonymous_history = anonymous_history;
   slot->last_ns = ts;
   slot->pid = r->pid;
   slot->type = (uint32_t)r->type;
@@ -4288,7 +4330,9 @@ failed:
 
 static int sqlite_maintenance_checkpoint(int mode);
 
-static int sqlite_size_budget_allow_mode(int allow_retirement) {
+static int sqlite_candidate_exists(const char *candidate_id);
+
+static int sqlite_size_budget_allow_candidate(int allow_retirement, const char *candidate_id) {
   set_capacity_cause(EDR_EVIDENCE_CAPACITY_UNKNOWN, 0);
   if (!sqlite_physical_write_allow(EDR_EVIDENCE_MANIFEST_MAX_BYTES)) return 0;
   int size_state = db_size_over_limit();
@@ -4331,6 +4375,11 @@ static int sqlite_size_budget_allow_mode(int allow_retirement) {
    * WAL above, but otherwise refuses until normal maintenance frees space. */
   if (allow_retirement && (s_last_capacity_failure_ns == 0u ||
       now - s_last_capacity_failure_ns >= 10000000000ULL)) {
+    if (candidate_id) {
+      int exact = sqlite_candidate_exists(candidate_id);
+      if (exact < 0) return 0;
+      if (exact) goto full;
+    }
     set_capacity_cause(EDR_EVIDENCE_CAPACITY_MAINTENANCE_FAILED, 0);
     int maintenance_result = sqlite_maintenance(0);
     size_state = db_size_over_limit();
@@ -4348,10 +4397,15 @@ static int sqlite_size_budget_allow_mode(int allow_retirement) {
       return 0;
     }
   }
+full:
   s_status.db_budget_dropped++;
   set_capacity_cause(EDR_EVIDENCE_CAPACITY_DB_WAL_LIMIT, 0);
   set_error("evidence cache size budget exceeded");
   return 0;
+}
+
+static int sqlite_size_budget_allow_mode(int allow_retirement) {
+  return sqlite_size_budget_allow_candidate(allow_retirement, NULL);
 }
 
 static int sqlite_size_budget_allow(void) {
@@ -6123,6 +6177,19 @@ fail:
  * prefix of candidates looking complete. */
 static int sqlite_commit_candidate_transaction(void);
 
+static void sqlite_fence_failed_rollback(const char *operation) {
+  if (sqlite3_get_autocommit(s_db)) return;
+  sqlite_rollback_silent();
+  if (sqlite3_get_autocommit(s_db)) return;
+  char cause[sizeof(s_status.last_error)];
+  snprintf(cause, sizeof(cause), "%s rollback failed after: %.120s", operation, s_status.last_error);
+  set_error(cause);
+  s_context_rollback.db = s_db;
+  s_context_store.db = s_db = NULL;
+  s_status.db_open = 0;
+  sqlite_maintenance_park(MAINTENANCE_BACKOFF);
+}
+
 static int sqlite_record_context_artifacts(const EdrBehaviorRecord *r,
                                            char candidate_ids[][160],
                                            const PreparedContextArtifacts *prepared) {
@@ -6256,16 +6323,7 @@ owner_prepare_failed:
   set_error("prepare context retained-owner validation failed");
   if (owner_cached) cache_stmt_release(owner); else sqlite3_finalize(owner);
 rollback:
-  if (!sqlite3_get_autocommit(s_db)) sqlite_rollback_silent();
-  if (!sqlite3_get_autocommit(s_db)) {
-    char cause[sizeof(s_status.last_error)];
-    snprintf(cause, sizeof(cause), "context rollback failed after: %.128s", s_status.last_error);
-    set_error(cause);
-    s_context_rollback.db = s_db;
-    s_context_store.db = s_db = NULL;
-    s_status.db_open = 0;
-    sqlite_maintenance_park(MAINTENANCE_BACKOFF);
-  }
+  sqlite_fence_failed_rollback("context");
   return -1;
 }
 
@@ -6580,6 +6638,93 @@ static int sqlite_candidate_exists(const char *candidate_id) {
   return exists;
 }
 
+/* The warm slot proposes an owner. The durable scope can veto a guess, but
+ * cannot reconstruct a legacy cross-provider bridge or prove it was unused.
+ * Read a bounded prefix of the existing index inside the candidate write
+ * transaction. An owner with a possible generation can compete in either
+ * direction. For a bound record selecting an unbound owner, every other
+ * same-type unbound row can also compete. The stored time can be frozen at the
+ * first event, and older owners may lack their original source semantics. */
+static int sqlite_anonymous_alias_scope(const EdrBehaviorRecord *r, const char *owner,
+                                        int owner_bound,
+                                        const EvidenceProcessGeneration *expected_generation) {
+  /* A competing writer can erase earlier bridge history and leave the same
+   * rows. Before linking a different key, require this connection's original
+   * data version. The transaction pins the result through commit. */
+  if (s_anonymous_alias_data_version <= 0) return 0;
+  if (owner) {
+    sqlite3_int64 version;
+    if (sqlite_read_data_version(&version) != 0 || version <= 0) {
+      set_error("candidate alias data version lookup failed");
+      return -1;
+    }
+    if (version != s_anonymous_alias_data_version) {
+      s_anonymous_alias_data_version = 0;
+      return 0;
+    }
+  }
+  enum { candidate_scope_limit = 32 };
+  const char *sql =
+      "SELECT candidate_id,type,process_start_key,process_creation_filetime_100ns,local_retention_state "
+      "FROM p0_candidates INDEXED BY idx_candidates_retention_generation "
+      "WHERE endpoint_id=?1 AND tenant_id=?2 AND pid=?3 LIMIT ?4;";
+  sqlite3_stmt *st = NULL;
+  int result = -1, chosen_retained = owner == NULL;
+  if (sqlite3_prepare_v2(s_db, sql, -1, &st, NULL) != SQLITE_OK ||
+      sqlite3_bind_text(st, 1, r->endpoint_id, -1, SQLITE_STATIC) != SQLITE_OK ||
+      sqlite3_bind_text(st, 2, r->tenant_id, -1, SQLITE_STATIC) != SQLITE_OK ||
+      sqlite3_bind_int64(st, 3, r->pid) != SQLITE_OK ||
+      sqlite3_bind_int(st, 4, candidate_scope_limit + 1) != SQLITE_OK) goto done;
+  int step;
+  unsigned count = 0;
+  while ((step = sqlite3_step(st)) == SQLITE_ROW) {
+    if (++count > candidate_scope_limit || sqlite3_column_type(st, 1) != SQLITE_INTEGER) {
+      result = 0;
+      goto done;
+    }
+    if (sqlite3_column_int64(st, 1) != (sqlite3_int64)r->type) continue;
+    const char *id = (const char *)sqlite3_column_text(st, 0);
+    const char *key = (const char *)sqlite3_column_text(st, 2);
+    const char *birth = (const char *)sqlite3_column_text(st, 3);
+    const char *state = (const char *)sqlite3_column_text(st, 4);
+    if (sqlite3_column_type(st, 0) == SQLITE_NULL ||
+        sqlite3_column_type(st, 4) == SQLITE_NULL) {
+      result = 0;
+      goto done;
+    }
+    if (!id || !state ||
+        (!key && sqlite3_column_type(st, 2) != SQLITE_NULL) ||
+        (!birth && sqlite3_column_type(st, 3) != SQLITE_NULL)) goto done;
+    int tuple_missing = key && (!*key || strcmp(key, "0") == 0) &&
+                        birth && (!*birth || strcmp(birth, "0") == 0);
+    if (owner && strcmp(id, owner) == 0) {
+      uint64_t start_key = 0u, creation = 0u;
+      chosen_retained = strcmp(state, "retained") == 0 &&
+          (owner_bound ? sqlite_decimal_u64(key, &start_key) &&
+                         sqlite_decimal_u64(birth, &creation) : tuple_missing);
+      if (chosen_retained && expected_generation &&
+          (start_key != expected_generation->process_start_key ||
+           creation != expected_generation->creation_filetime_100ns)) chosen_retained = 0;
+    } else if ((owner && !owner_bound) || !tuple_missing) {
+      result = 0;
+      goto done;
+    }
+  }
+  if (step == SQLITE_DONE) result = chosen_retained;
+done:
+  if (result < 0) set_error("candidate alias scope lookup failed");
+  sqlite3_finalize(st);
+  return result;
+}
+
+typedef struct {
+  const char *alias;
+  int alias_kind;
+  int new_unbound_bridge;
+  int existing;
+  int used_alias;
+} CandidateAnonymousOwner;
+
 static int command_fact_key(const EdrBehaviorRecord *r, char key[80]);
 
 typedef struct {
@@ -6741,7 +6886,7 @@ static void record_candidate_write_failure(const EdrBehaviorRecord *r, int64_t t
 static int sqlite_record_candidate(const EdrBehaviorRecord *r, const char *candidate_id,
                                    uint32_t pre_count, int64_t post_until_ns, int activation_gap,
                                    RetainedAlertParentContext *alert_parent, int tx_owned,
-                                   int skip_base_upserts) {
+                                   int skip_base_upserts, CandidateAnonymousOwner *anonymous) {
   EvidenceProcessGeneration generation;
   int generation_known;
   const char *generation_source, *value_reason;
@@ -6772,6 +6917,22 @@ static int sqlite_record_candidate(const EdrBehaviorRecord *r, const char *candi
   }
   if (!tx_owned && exec_sql("BEGIN IMMEDIATE;") != 0) {
     return -1;
+  }
+  if (anonymous && anonymous->alias) {
+    int exact = sqlite_candidate_exists(candidate_id);
+    if (exact < 0) goto alias_lookup_failed;
+    if (!exact) {
+      int replay = anonymous->alias_kind == CANDIDATE_ALIAS_REPLAY_OF_REVERSE;
+      int allowed = replay && !generation_known ? 0 :
+          sqlite_anonymous_alias_scope(r, anonymous->alias,
+              anonymous->alias_kind != CANDIDATE_ALIAS_BOUND_TO_ANONYMOUS,
+              replay ? &generation : NULL);
+      if (allowed < 0) goto alias_lookup_failed;
+      if (allowed) {
+        candidate_id = anonymous->alias;
+        anonymous->used_alias = 1;
+      }
+    }
   }
   sqlite3_stmt *prior = NULL;
   const char *prior_stage = "prepare";
@@ -6815,6 +6976,31 @@ static int sqlite_record_candidate(const EdrBehaviorRecord *r, const char *candi
   }
   if (candidate_existing) post_until_ns = sqlite3_column_int64(prior, 0);
   sqlite3_finalize(prior);
+  if (anonymous) {
+    int possible_update = anonymous->existing;
+    anonymous->existing = candidate_existing;
+    if (!candidate_existing && anonymous->new_unbound_bridge && !anonymous->alias) {
+      int eligible = sqlite_anonymous_alias_scope(r, NULL, 0, NULL);
+      if (eligible < 0) goto alias_lookup_failed;
+      anonymous->new_unbound_bridge = eligible;
+    } else {
+      anonymous->new_unbound_bridge = 0;
+    }
+    if (!candidate_existing && possible_update) {
+      /* An alias veto can turn a reuse into a new write. Check limits inside
+       * the transaction without reclaiming a live owner to make it fit. */
+      int size_state = db_size_over_limit();
+      if (size_state != 0 || !sqlite_physical_write_allow(EDR_EVIDENCE_MANIFEST_MAX_BYTES)) {
+        if (size_state > 0) {
+          ++s_status.db_budget_dropped;
+          set_capacity_cause(EDR_EVIDENCE_CAPACITY_DB_WAL_LIMIT, 0);
+          set_error("evidence cache size budget exceeded during candidate admission");
+        }
+        s_persistence_failure = EDR_EVIDENCE_FAILURE_CAPACITY;
+        goto alias_lookup_failed;
+      }
+    }
+  }
   if (skip_base_upserts && !candidate_existing) {
     skip_base_upserts = 0;
     normalized_command_truncated = edr_p0_normalize_command_for_evidence(
@@ -7103,6 +7289,9 @@ static int sqlite_record_candidate(const EdrBehaviorRecord *r, const char *candi
   if ((unsigned)r->type < EDR_LOCAL_EVIDENCE_EVENT_TYPE_BUCKETS)
     s_status.context_ref_writes_by_event_type[(unsigned)r->type] += parent_refs;
   return 0;
+alias_lookup_failed:
+  sqlite_fence_failed_rollback("candidate alias");
+  return CANDIDATE_STATE_LOOKUP_REJECTED;
 }
 
 /* The cache mutex serializes producers with this bounded batch. Watermarks
@@ -9640,6 +9829,8 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
 #if defined(EDR_ENABLE_REGISTRY_CONTENT_PILOT)
   registry_content_pilot_open();
 #endif
+  s_anonymous_alias_data_version = 0;
+  (void)sqlite_read_data_version(&s_anonymous_alias_data_version);
   evidence_cache_unlock();
   edr_egress_set_pmfe_association_validator(pmfe_association_validate,NULL);
   edr_egress_set_pmfe_receipt_handler(pmfe_receipt_handler,NULL);
@@ -11702,9 +11893,10 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
   int store_candidate = evidence_should_store_record(r, &context_facts);
   int low_value_file_noise = evidence_is_low_value_file_noise(r, &context_facts);
   char candidate_id[160] = "";
+  int unresolved = 0;
   if (store_candidate) {
     s_status.candidate_requests++;
-    candidate_id_for(r, candidate_id, sizeof(candidate_id));
+    unresolved = candidate_id_for(r, candidate_id, sizeof(candidate_id));
   }
   char context_candidate_ids[EDR_EVIDENCE_CONTEXT_WINDOWS][160];
   /* context_window_matches initializes every returned entry. Consumers use
@@ -11800,7 +11992,7 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
         context_candidate_count = context_exclude_trigger_owner(
             context_candidate_ids, context_candidate_count, candidate_id);
         edr_validation_trace_event(r, "local_retention", "candidate_committed");
-        candidate_dedupe_admit(r, ts, candidate_id);
+        candidate_dedupe_admit(r, ts, candidate_id, unresolved, 0, CANDIDATE_ANONYMOUS_NONE);
         s_status.candidate_deduped++;
         s_status.candidate_reused++;
         context_ring_capture(r);
@@ -11817,7 +12009,8 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
     /* Exact source ownership wins over a provider alias. The alert writer
      * and the parent reader both address this durable key, including after
      * reopen. Never route its later ordinary copy to a different candidate. */
-    if (r->event_id[0]) {
+    int consider_anonymous = !r->event_id[0] && r->pid && r->event_time_ns > 0;
+    if (r->event_id[0] || unresolved || consider_anonymous) {
       s_persistence_failure = EDR_EVIDENCE_FAILURE_STORAGE;
       int exists = sqlite_candidate_exists(candidate_id);
       if (exists < 0) {
@@ -11831,20 +12024,39 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
       }
       candidate_existing = exists;
     }
+    CandidateAnonymousOwner anonymous = {0};
+    char alias[sizeof(candidate_id)];
     candidate_reused = candidate_existing;
     if (!candidate_existing) {
-      candidate_reused = candidate_dedupe_reuse(r, ts, candidate_id, sizeof(candidate_id));
+      if (r->event_id[0]) {
+        candidate_reused = candidate_dedupe_reuse(r, ts, candidate_id, sizeof(candidate_id), 0)
+            != CANDIDATE_ALIAS_NONE;
+      } else if (consider_anonymous) {
+        anonymous.new_unbound_bridge = unresolved && !r->process_start_key &&
+                                        !r->process_creation_filetime_100ns;
+        if (!unresolved || anonymous.new_unbound_bridge) {
+          anonymous.alias_kind = candidate_dedupe_reuse(r, ts, alias, sizeof(alias), unresolved);
+          if (anonymous.alias_kind == CANDIDATE_ALIAS_PROVIDER && !strcmp(alias, candidate_id)) {
+            candidate_reused = 1;
+          } else if (anonymous.alias_kind == CANDIDATE_ALIAS_ANONYMOUS_TO_BOUND ||
+                     anonymous.alias_kind == CANDIDATE_ALIAS_BOUND_TO_ANONYMOUS ||
+                     anonymous.alias_kind == CANDIDATE_ALIAS_REPLAY_OF_REVERSE) {
+            anonymous.alias = alias;
+            candidate_reused = 1;
+          }
+        }
+      }
       candidate_existing = candidate_reused;
     }
-    context_candidate_count = context_exclude_trigger_owner(
-        context_candidate_ids, context_candidate_count, candidate_id);
+    anonymous.existing = candidate_existing;
     if (!candidate_existing) {
       s_status.candidate_admission_attempts++;
     }
     /* P0/P1 candidates are outside the telemetry-rate budget, but both new
      * admissions and existing-owner updates obey the same storage budget.
      * Repeated updates can otherwise grow a reader-pinned WAL indefinitely. */
-    if (!sqlite_size_budget_allow_mode(!candidate_existing)) {
+    if (!sqlite_size_budget_allow_candidate(!candidate_existing,
+        consider_anonymous ? candidate_id : NULL)) {
       record_persistence_failure(r, ts, 1, EDR_EVIDENCE_FAILURE_CAPACITY);
       s_status.candidate_rejected++;
       s_status.records_dropped++;
@@ -11853,7 +12065,12 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
       goto done;
     }
     s_persistence_failure = EDR_EVIDENCE_FAILURE_STORAGE;
-    int candidate_result = sqlite_record_candidate(r, candidate_id, pre_count, post_until_ns, activation_gap, NULL, 0, 0);
+    int candidate_result = sqlite_record_candidate(r, candidate_id, pre_count, post_until_ns,
+        activation_gap, NULL, 0, 0, consider_anonymous ? &anonymous : NULL);
+    if (consider_anonymous) {
+      if (candidate_existing && !anonymous.existing) s_status.candidate_admission_attempts++;
+      candidate_reused = candidate_existing = anonymous.existing;
+    }
     if (candidate_result != 0) {
       record_candidate_write_failure(r, ts, candidate_result);
       s_status.candidate_rejected++;
@@ -11863,6 +12080,9 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
       s_status.hot_ring_ingested++;
       goto done;
     }
+    if (anonymous.used_alias) copy_s(candidate_id, sizeof(candidate_id), alias);
+    context_candidate_count = context_exclude_trigger_owner(
+        context_candidate_ids, context_candidate_count, candidate_id);
     if (!recent_commit_bypass()) {
       char record_sha256[65] = "";
       candidate_record_digest_locked(r, ts, record_sha256);
@@ -11881,7 +12101,15 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
             ts, ts, 1u, 1, "");
       }
     }
-    candidate_dedupe_admit(r, ts, candidate_id);
+    uint8_t anonymous_history = CANDIDATE_ANONYMOUS_NONE;
+    if (anonymous.used_alias && anonymous.alias_kind == CANDIDATE_ALIAS_BOUND_TO_ANONYMOUS) {
+      anonymous_history = CANDIDATE_ANONYMOUS_REVERSE_BOUND;
+    } else if (consider_anonymous && !candidate_existing && (!unresolved || anonymous.new_unbound_bridge)) {
+      anonymous_history = CANDIDATE_ANONYMOUS_FRESH;
+    }
+    candidate_dedupe_admit(r, ts, candidate_id,
+        unresolved && candidate_existing && !anonymous.used_alias, !candidate_existing,
+        anonymous_history);
     if (candidate_reused) {
       s_status.candidate_deduped++;
       s_status.candidate_reused++;
@@ -11912,6 +12140,7 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
   }
 #else
   (void)candidate_id;
+  (void)unresolved;
   (void)context_candidate_ids;
   (void)context_candidate_count;
   (void)context_write_class;
@@ -12093,7 +12322,8 @@ int edr_local_evidence_cache_record_alert_context(const EdrBehaviorRecord *r,
     }
   }
   s_persistence_failure = EDR_EVIDENCE_FAILURE_STORAGE;
-  candidate_result = sqlite_record_candidate(r, candidate, pre_count, post_until_ns, activation_gap, context, 1, skip_base_upserts);
+  candidate_result = sqlite_record_candidate(r, candidate, pre_count, post_until_ns,
+      activation_gap, context, 1, skip_base_upserts, NULL);
   if (candidate_result != 0) {
     s_status.candidate_transaction_failures++; goto rejected;
   }
