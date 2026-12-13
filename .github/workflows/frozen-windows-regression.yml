@@ -242,6 +242,7 @@ jobs:
         run: |
           $releaseTargets = @(
             'edr_agent',
+            'forensic_collector',
             'test_p0_validation_matrix',
             'test_p0_candidate_replay',
             'test_native_v5_capabilities',
