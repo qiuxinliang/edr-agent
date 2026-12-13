@@ -5738,10 +5738,12 @@ static int build_context_manifest_json(const EdrBehaviorRecord *r, const char *c
       }
     }
   }
-  /* Freeze positive evidence once. Legacy owners without this optional
-   * field stay unknown even if a later delivery sees a different hot ring. */
+  /* Existing flags are part of the frozen paging snapshot, including older
+   * owners with both flags. New owners need no second signal for a gap
+   * already disclosed by the serialization limit. */
   if (ok && (previous ? cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(previous, "pre_subject_evicted"))
-                      : generation_known && pre_subject_evicted(r, &generation, cutoff, record_time_ns(r))))
+                      : pre_count == added && generation_known &&
+                        pre_subject_evicted(r, &generation, cutoff, record_time_ns(r))))
     ok = cJSON_AddTrueToObject(root, "pre_subject_evicted") != NULL;
   /* An enrichment or replay cannot substitute today's system setting into
    * another owner. Preserve its optional point along with the frozen pre-window. */

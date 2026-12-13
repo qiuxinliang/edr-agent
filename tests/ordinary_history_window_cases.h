@@ -361,8 +361,9 @@ static int history_has_gap(const cJSON *answer, const char *gap) {
  * Change the oldest tenant for a control with the exact same retained rows. */
 static void history_capacity(EdrBehaviorRecord *r, int64_t t, EVP_PKEY *key) {
   enum { CONTROL, BUDGET, COUNT, MIX, KEY, BIRTH, NO_ID, TENANT, ENDPOINT, NO_EP, EARLY, LATE,
-         FIRST_NS, LAST_NS, FORGOTTEN, WRONG_PID, NO_TENANT };
+         FIRST_NS, LAST_NS, FORGOTTEN, WRONG_PID, NO_TENANT, TRUNCATED, LEGACY_BOTH };
   const struct { int mode, total, observed, evicted; } cases[] = {
+    {TRUNCATED, 257, 33, 0}, {LEGACY_BOTH, 257, 33, 1},
     {CONTROL, 257, 5, 0}, {BUDGET, 257, 5, 1},
     {COUNT, 31, 31, 0}, {COUNT, 32, 32, 0}, {COUNT, 33, 33, 0}, {COUNT, 40, 40, 0},
     {MIX, 255, 1, 0}, {MIX, 256, 1, 0}, {MIX, 257, 0, 1},
@@ -376,6 +377,7 @@ static void history_capacity(EdrBehaviorRecord *r, int64_t t, EVP_PKEY *key) {
   for (unsigned n = 0; n < sizeof(cases) / sizeof(cases[0]); ++n) {
     int total = cases[n].total, mode = cases[n].mode, observed = cases[n].observed;
     int retained = observed > 32 ? 32 : observed;
+    int overlap = mode == TRUNCATED || mode == LEGACY_BOTH;
     char path[64];
     snprintf(path, sizeof(path), "capacity-%u.db", n);
     assert(!edr_local_evidence_cache_open_with_policy(path, 16, 1, 4));
@@ -392,7 +394,8 @@ static void history_capacity(EdrBehaviorRecord *r, int64_t t, EVP_PKEY *key) {
         if (mode == NO_EP) r->endpoint_id[0] = 0;
         if (mode == FIRST_NS || mode == EARLY) r->event_time_ns = t - 60 * HISTORY_NS - (mode == EARLY);
         if (mode == LAST_NS || mode == LATE) r->event_time_ns = t + (mode == LATE);
-      } else if (mode != COUNT && !((mode == CONTROL || mode == BUDGET) && i >= total - 5)) {
+      } else if (mode != COUNT && !(overlap && i >= total - 33) &&
+                 !((mode == CONTROL || mode == BUDGET) && i >= total - 5)) {
         r->pid = 89;
         r->process_start_key = 89;
         r->process_creation_filetime_100ns = HISTORY_BIRTH + 89;
@@ -401,6 +404,16 @@ static void history_capacity(EdrBehaviorRecord *r, int64_t t, EVP_PKEY *key) {
     }
     history_trigger(r, t);
     edr_local_evidence_cache_close();
+    if (mode == LEGACY_BOTH) {
+      /* Recreate an 80125b52 TEXT owner with both flags already frozen. */
+      sqlite3 *legacy = NULL;
+      assert(sqlite3_open_v2(path, &legacy, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK);
+      assert(sqlite3_exec(legacy, "UPDATE artifacts SET manifest_json="
+          "json_set(manifest_json,'$.pre_subject_evicted',json('true')) "
+          "WHERE artifact_type='p0_context_bundle' AND json_extract(manifest_json,'$.context_truncated')=1",
+          NULL, NULL, NULL) == SQLITE_OK);
+      assert(sqlite3_changes(legacy) == 1 && sqlite3_close(legacy) == SQLITE_OK);
+    }
     assert(!edr_local_evidence_cache_open_with_policy(path, 16, 1, 4));
     cJSON *answer = history_alert_answer(key, t, 8192, 0);
     assert(history_has_gap(answer, "unknown"));
@@ -420,17 +433,19 @@ static void history_capacity(EdrBehaviorRecord *r, int64_t t, EVP_PKEY *key) {
       assert(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(answer, "rows")) == retained);
       assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(answer, "output_truncated")));
       assert(history_has_gap(answer, "unknown") && !history_has_gap(answer, "pre_window_truncated"));
-      cJSON_Delete(answer);
       if (mode == BUDGET) {
         assert(full > budget);
         for (unsigned limit = full - 1; limit <= full; ++limit) {
+          cJSON_Delete(answer);
           answer = history_alert_answer(key, t, limit, 0);
           assert(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(answer, "rows")) == retained);
           assert(history_has_gap(answer, "unknown") &&
                  history_has_gap(answer, "pre_window_truncated") == (limit == full));
-          cJSON_Delete(answer);
         }
       }
+    }
+    if (mode == CONTROL || mode == BUDGET || overlap) {
+      cJSON_Delete(answer);
       /* Replay against the opposite live ring. The original owner and
        * registry paging snapshot must not gain or lose a witness. */
       cJSON *before = history_alert_answer(key, t, 8192, 1);
@@ -440,13 +455,16 @@ static void history_capacity(EdrBehaviorRecord *r, int64_t t, EVP_PKEY *key) {
           edr_local_evidence_cache_record_behavior(r);
         }
       }
-      history_trigger(r, t);
+      if (overlap) {
+        strcpy(r->process_name, "replayed.exe");
+        assert(!edr_local_evidence_cache_record_alert_context(r, NULL));
+      } else history_trigger(r, t);
       edr_local_evidence_cache_close();
       assert(!edr_local_evidence_cache_open_with_policy(path, 16, 1, 4));
       answer = history_alert_answer(key, t, 8192, 1);
       assert(!strcmp(fixture_string(before, "snapshot_sha256"), fixture_string(answer, "snapshot_sha256")));
       assert(history_has_gap(answer, "unknown") &&
-             history_has_gap(answer, "pre_window_truncated") == cases[n].evicted);
+             history_has_gap(answer, "pre_window_truncated") == (observed > 32 || cases[n].evicted));
       cJSON_Delete(before);
     }
     cJSON_Delete(answer);
@@ -457,7 +475,7 @@ static void history_capacity(EdrBehaviorRecord *r, int64_t t, EVP_PKEY *key) {
         "json_extract(manifest_json,'$.serialized_context_count'),"
         "json_extract(manifest_json,'$.omitted_context_count'),"
         "json_extract(manifest_json,'$.context_truncated'),"
-        "json_type(manifest_json,'$.pre_subject_evicted') "
+        "json_type(manifest_json,'$.pre_subject_evicted'),json_extract(manifest_json,'$.process_name') "
         "FROM artifacts WHERE artifact_type='p0_context_bundle' AND json_extract(manifest_json,'$.source_event_id')='e'";
     assert(sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK);
     assert(sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW);
@@ -468,6 +486,7 @@ static void history_capacity(EdrBehaviorRecord *r, int64_t t, EVP_PKEY *key) {
     assert(sqlite3_column_int(st, 2) == observed - retained && sqlite3_column_int(st, 3) == (observed > 32));
     if (cases[n].evicted) assert(sqlite3_column_text(st, 4) && !strcmp((const char *)sqlite3_column_text(st, 4), "true"));
     else assert(sqlite3_column_type(st, 4) == SQLITE_NULL);
+    if (overlap) assert(!strcmp((const char *)sqlite3_column_text(st, 5), "replayed.exe"));
     assert(sqlite3_step(st) == SQLITE_DONE);
     assert(sqlite3_finalize(st) == SQLITE_OK && sqlite3_close(db) == SQLITE_OK);
   }
