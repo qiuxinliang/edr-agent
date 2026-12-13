@@ -734,9 +734,72 @@ static void history_native_script(const char *mode, int64_t issued) {
 }
 
 #ifdef EDR_TEST_HISTORY_SEGMENTS
-static int history_trial_tail(sqlite3 *db) {
+static void history_trial_anchor(const char *path, int expected) {
+  sqlite3 *db = NULL;
   sqlite3_stmt *st = NULL;
-  assert(sqlite3_prepare_v2(db, "SELECT tail FROM history_segment_state", -1, &st, NULL) == SQLITE_OK);
+  assert(!sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL));
+  assert(!sqlite3_prepare_v2(db, "SELECT committed_seq FROM evidence_anchor WHERE id=1", -1, &st, NULL));
+  assert(sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int64(st, 0) == expected);
+  assert(sqlite3_step(st) == SQLITE_DONE && !sqlite3_finalize(st) && !sqlite3_close(db));
+}
+
+/* Verify that a missing preview cannot erase a source identity between two
+ * visible script events. Exercise the same owner and cold signed grant. */
+static void history_trial_metadata(void) {
+  EdrConfig cfg = {0};
+  strcpy(cfg.agent.tenant_id, "t");
+  strcpy(cfg.agent.endpoint_id, "ep");
+  history_v2_configure(&cfg);
+  const char *path = "script-metadata.db";
+  int64_t t = history_pilot_now_ms() * INT64_C(1000000);
+  EdrBehaviorRecord *r = calloc(1, sizeof(*r));
+  EdrCommandStateRecord *record = calloc(1, sizeof(*record));
+  assert(r && record && !edr_local_evidence_cache_open(path, 16, 24));
+  for (unsigned i = 1; i <= 3; ++i) {
+    history_actor(r, t - 3 + i, i);
+    r->type = EDR_EVENT_SCRIPT_POWERSHELL;
+    r->net_dport = 0;
+    r->net_dst[0] = r->cmdline[0] = r->script_snippet[0] = 0;
+    if (i != 2) strcpy(r->script_snippet, i == 1 ? "before" : "after");
+    edr_local_evidence_cache_record_behavior(r);
+  }
+  edr_local_evidence_cache_close();
+  history_trial_anchor(path, 3);
+  assert(!edr_local_evidence_cache_open(path, 16, 24));
+  EVP_PKEY *key = test_signer();
+  start_replay_executor();
+  int64_t issued = history_pilot_now_ms();
+  cJSON *request = history_v2_request(t, issued);
+  history_v2_replace(request, "source_event_id", r->event_id);
+  cJSON *receipt = history_v2_run(key, request, issued, 0, 0, NULL, record);
+  const cJSON *rows = cJSON_GetObjectItemCaseSensitive(receipt, "rows");
+  fprintf(stderr, "script metadata cold read rows=%d\n", cJSON_GetArraySize(rows));
+  assert(cJSON_GetArraySize(rows) == 3);
+  for (int i = 0; i < 3; ++i) {
+    const cJSON *row = cJSON_GetArrayItem(rows, i);
+    char id[32], when[32];
+    snprintf(id, sizeof(id), "history-%03d", i + 1);
+    snprintf(when, sizeof(when), "%lld", (long long)(t - 2 + i));
+    assert(!strcmp(fixture_string(row, "source_event_id"), id));
+    assert(!strcmp(fixture_string(row, "first_ns"), when));
+    const cJSON *preview = cJSON_GetObjectItemCaseSensitive(row, "cmdline");
+    assert(cJSON_IsString(preview) && !strcmp(preview->valuestring, i == 0 ? "before" : i == 1 ? "" : "after"));
+  }
+  cJSON_Delete(receipt);
+  cJSON_Delete(request);
+  assert(edr_command_executor_shutdown_timeout(1000));
+  edr_local_evidence_cache_close();
+  edr_command_bind_config(NULL);
+  EVP_PKEY_free(key);
+  free(record);
+  free(r);
+}
+
+static int history_trial_tail(sqlite3 *db, int compact) {
+  sqlite3_stmt *st = NULL;
+  const char *query = compact ? "SELECT sum(length(cmdline)) FROM ordinary_events" :
+                                "SELECT tail FROM history_segment_state";
+  assert(sqlite3_prepare_v2(db, query, -1, &st, NULL) == SQLITE_OK);
   assert(sqlite3_step(st) == SQLITE_ROW);
   int tail = sqlite3_column_int(st, 0);
   assert(tail > 32 && !sqlite3_finalize(st));
@@ -745,12 +808,13 @@ static int history_trial_tail(sqlite3 *db) {
 
 /* A later page is inside the original authorization and must be checked
  * even when the byte budget prevents its inclusion in the first receipt. */
-static void history_segment_pages(void) {
+static void history_segment_pages(int compact) {
   EdrConfig cfg = {0};
   strcpy(cfg.agent.tenant_id, "t");
   strcpy(cfg.agent.endpoint_id, "ep");
   history_v2_configure(&cfg);
   assert(!test_env("EDR_TEST_HISTORY_SEGMENTS", "1"));
+  assert(!test_env("EDR_TEST_HISTORY_COMPACT", compact == 2 ? "direct" : compact ? "1" : "0"));
   const char *path = "segment-page.db";
   int64_t t = history_pilot_now_ms() * INT64_C(1000000);
   EdrBehaviorRecord *r = calloc(1, sizeof(*r));
@@ -767,19 +831,26 @@ static void history_segment_pages(void) {
     edr_local_evidence_cache_record_behavior(r);
     if (i == 1) {
       sqlite3 *db = edr_local_evidence_cache_test_ordinary_connection();
-      int before = history_trial_tail(db);
+      int before = history_trial_tail(db, compact);
       assert(!sqlite3_exec(db, "CREATE TEMP TRIGGER reject_row BEFORE INSERT ON ordinary_events "
                                "BEGIN SELECT RAISE(ABORT,'test rollback'); END", NULL, NULL, NULL));
       strcpy(r->event_id, "insert-rejected");
       edr_local_evidence_cache_record_behavior(r);
-      assert(history_trial_tail(db) == before);
+      if (compact == 2) {
+        EdrEvidenceCacheStatus status;
+        edr_local_evidence_cache_get_status(&status);
+        assert(strstr(status.last_error, "direct history insert"));
+      }
+      assert(history_trial_tail(db, compact) == before);
       assert(!sqlite3_exec(db, "DROP TRIGGER reject_row", NULL, NULL, NULL));
       edr_local_evidence_cache_close();
+      history_trial_anchor(path, 2);
       assert(!edr_local_evidence_cache_open(path, 16, 24));
     }
   }
-  int tail = history_trial_tail(edr_local_evidence_cache_test_ordinary_connection());
+  int tail = history_trial_tail(edr_local_evidence_cache_test_ordinary_connection(), compact);
   edr_local_evidence_cache_close();
+  history_trial_anchor(path, 5);
   assert(!edr_local_evidence_cache_open(path, 16, 24));
   history_v2_status(0, 1);
   EVP_PKEY *key = test_signer();
@@ -809,10 +880,27 @@ static void history_segment_pages(void) {
     cJSON_Delete(receipt);
   }
   cJSON_Delete(request);
-  FILE *f = fopen("segment-page.db.ordinary-history.trial.segments", "r+b");
-  assert(f && !fseek(f, tail-1, SEEK_SET));
-  int byte = fgetc(f);
-  assert(byte != EOF && !fseek(f, tail-1, SEEK_SET) && fputc(byte ^ 1, f) != EOF && !fclose(f));
+  if (compact) {
+    /* Reacquire a writer using another generation, then change an encrypted
+     * field outside page one without damaging the SQLCipher page itself. */
+    EdrBehaviorRecord *other = malloc(sizeof(*other));
+    assert(other);
+    *other = *r;
+    ++other->process_creation_filetime_100ns;
+    strcpy(other->event_id, "other-birth");
+    edr_local_evidence_cache_record_behavior(other);
+    free(other);
+    sqlite3 *db = edr_local_evidence_cache_test_ordinary_connection();
+    assert(db && !sqlite3_exec(db, "UPDATE ordinary_events SET cmdline=zeroblob(length(cmdline)) "
+                  "WHERE source_event_id='history-004'", NULL, NULL, NULL) && sqlite3_changes(db) == 1);
+    edr_local_evidence_cache_close();
+    assert(!edr_local_evidence_cache_open(path, 16, 24));
+  } else {
+    FILE *f = fopen("segment-page.db.ordinary-history.trial.segments", "r+b");
+    assert(f && !fseek(f, tail-1, SEEK_SET));
+    int byte = fgetc(f);
+    assert(byte != EOF && !fseek(f, tail-1, SEEK_SET) && fputc(byte ^ 1, f) != EOF && !fclose(f));
+  }
   issued = history_pilot_now_ms();
   request = history_v2_request(t, issued);
   history_v2_replace(request, "source_event_id", r->event_id);

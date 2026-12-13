@@ -2,6 +2,9 @@
  * assigns host sequence, encrypts fields, commits the evidence anchor and
  * validates every signed page. No alternate production reader or key store. */
 #include "ordinary_history_segment_trial.h"
+#include "ordinary_history_compact_trial.h"
+#include <errno.h>
+#include <stdlib.h>
 #if !defined(EDR_HAVE_FIELD_AES_GCM) || !defined(SQLITE_HAS_CODEC)
 #error "Segment trials require field encryption and SQLCipher"
 #endif
@@ -34,12 +37,63 @@ static int trial_key_index(sqlite3 *db, int writable) {
   return sqlite3_finalize(st) == SQLITE_OK && ok;
 }
 
+static int trial_direct(void) {
+  const char *value = getenv("EDR_TEST_HISTORY_COMPACT");
+  return value && !strcmp(value, "direct");
+}
+
+static int trial_compact(void) {
+  const char *value = getenv("EDR_TEST_HISTORY_COMPACT");
+  return value && (!strcmp(value, "1") || !strcmp(value, "direct"));
+}
+
+/* HCB1 marks this private layout, including after the last row expires.
+ * An unmarked reader must never create or guess a layout. */
+static int trial_layout(sqlite3 *db) {
+  sqlite3_stmt *st = NULL;
+  int id = -1;
+  if (sqlite3_prepare_v2(db, "PRAGMA main.application_id", -1, &st, NULL) == SQLITE_OK &&
+      sqlite3_step(st) == SQLITE_ROW && sqlite3_column_type(st, 0) == SQLITE_INTEGER)
+    id = sqlite3_column_int(st, 0);
+  return sqlite3_finalize(st) == SQLITE_OK ? id : -1;
+}
+
+static int trial_no_segments(sqlite3 *db) {
+  char path[PATH_MAX];
+  struct stat info;
+  if (!hs_path(path, s_ordinary_history.path) || lstat(path, &info) == 0 || errno != ENOENT)
+    return 0;
+  sqlite3_stmt *st = NULL;
+  int clear = sqlite3_prepare_v2(db, "SELECT 1 FROM main.sqlite_master "
+      "WHERE name='history_segment_state' COLLATE NOCASE", -1, &st, NULL) == SQLITE_OK &&
+      sqlite3_step(st) == SQLITE_DONE;
+  return sqlite3_finalize(st) == SQLITE_OK && clear;
+}
+
+static int trial_compact_attach(sqlite3 *db, int writable, int layout) {
+  if (layout == 0x48434231) return trial_no_segments(db);
+  if (layout || !writable ||
+      sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) return 0;
+  sqlite3_stmt *st = NULL;
+  int empty = trial_layout(db) == 0 && trial_no_segments(db) && sqlite3_prepare_v2(db,
+      "SELECT 1 FROM main.ordinary_events UNION ALL SELECT 1 FROM main.sqlite_sequence "
+      "WHERE name='ordinary_events' LIMIT 1", -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_DONE;
+  if (sqlite3_finalize(st) == SQLITE_OK && empty && sqlite3_exec(db,
+      "PRAGMA main.application_id=0x48434231; COMMIT", NULL, NULL, NULL) == SQLITE_OK)
+    return trial_layout(db) == 0x48434231;
+  sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+  return 0;
+}
+
 static int trial_attach_segments(sqlite3 *db, int writable) {
   sqlite3_stmt *st = NULL;
   int wal = sqlite3_prepare_v2(db, "PRAGMA journal_mode", -1, &st, NULL) == SQLITE_OK &&
             sqlite3_step(st) == SQLITE_ROW && sqlite3_column_text(st, 0) &&
             !strcmp((const char *)sqlite3_column_text(st, 0), "wal");
   if (sqlite3_finalize(st) != SQLITE_OK || !wal) return 0;
+  int layout = trial_layout(db);
+  if (trial_compact()) return trial_compact_attach(db, writable, layout);
+  if (layout != 0) return 0;
   uint8_t key[32];
   int ok = trial_derive("edr.history.trial.v1/segment", key) &&
            !history_segment_register(db, s_ordinary_history.path, key, writable);
@@ -72,6 +126,8 @@ static int trial_stage_segment(sqlite3_stmt *ins, uint64_t seq, const char *sour
     set_error("trial history requires a write transaction");
     return 0;
   }
+  if (trial_compact())
+    return trial_compact_bind(ins, 17, encrypted) || trial_finish_segment(0);
   char locator[128];
   uint8_t key[32];
   int ok = trial_derive("edr.history.trial.v1/segment", key) &&
@@ -84,6 +140,7 @@ static int trial_stage_segment(sqlite3_stmt *ins, uint64_t seq, const char *sour
 /* Both generation and host readers reach this point only after the original
  * WHERE clause selected a row. The page loop still visits the unseen tail. */
 static int trial_read_segment(sqlite3 *db, sqlite3_stmt *row, char out[HS_MAX_TEXT + 1]) {
+  if (trial_compact()) return trial_compact_read(row, 8, out);
   sqlite3_stmt *st = NULL;
   int ok = sqlite3_prepare_v2(db, "SELECT history_segment_read(?1,?2,?3)", -1, &st, NULL) == SQLITE_OK &&
            sqlite3_bind_value(st, 1, sqlite3_column_value(row, 8)) == SQLITE_OK &&

@@ -284,6 +284,13 @@ static const char *script_cache = "ps4104-cache.db", *script_queue = "ps4104-que
 
 #ifdef EDR_TEST_HISTORY_SEGMENTS
 #include <sys/stat.h>
+#include <time.h>
+
+static uint64_t script_clock_ns(clockid_t clock_id) {
+  struct timespec now;
+  assert(!clock_gettime(clock_id, &now));
+  return (uint64_t)now.tv_sec * UINT64_C(1000000000) + now.tv_nsec;
+}
 
 /* Sample actual allocated bytes while all three owners are still open.
  * The comparison includes WAL, SHM, key and the entire segment reservation. */
@@ -311,8 +318,12 @@ static void script_space_sample(cJSON *step, const char *name) {
   assert(db && sqlite3_prepare_v2(db, "PRAGMA synchronous", -1, &sync, NULL) == SQLITE_OK &&
          sqlite3_step(sync) == SQLITE_ROW && sqlite3_column_int(sync, 0) == 2 && !sqlite3_finalize(sync));
   const char *trial = getenv("EDR_TEST_HISTORY_SEGMENTS");
-  int segmented = trial && !strcmp(trial, "1");
-  const char *history = segmented ? "ps4104-cache.db.ordinary-history.trial" : "ps4104-cache.db.ordinary-history";
+  const char *compact = getenv("EDR_TEST_HISTORY_COMPACT");
+  int private_index = trial && !strcmp(trial, "1");
+  int segmented = private_index && (!compact || (strcmp(compact, "1") && strcmp(compact, "direct")));
+  const char *history = private_index ? "ps4104-cache.db.ordinary-history.trial" :
+                        trial && !strcmp(trial, "text") ? "ps4104-cache.db.ordinary-history.text" :
+                        "ps4104-cache.db.ordinary-history";
   cJSON *out = cJSON_AddObjectToObject(step, name);
   cJSON_AddNumberToObject(out, "history", script_allocation(history, segmented ? ".segments" : NULL));
   cJSON_AddNumberToObject(out, "owner", script_allocation(script_cache, ".key"));
@@ -322,8 +333,10 @@ static void script_space_sample(cJSON *step, const char *name) {
 /* Synthetic storage-only negative controls. Same PID, start key and time
  * as the trigger, different birth. No extra rule or delivery is claimed. */
 static void script_background(const EdrBehaviorRecord *trigger, cJSON *out, const char *profile) {
-  size_t bytes = !strcmp(profile, "short") ? 608 : 2048;
-  assert(bytes == 608 || !strcmp(profile, "long"));
+  int interleaved = !strcmp(profile, "mixed");
+  int mixed = interleaved || !strcmp(profile, "grouped");
+  int short_only = !strcmp(profile, "short");
+  assert(mixed || short_only || !strcmp(profile, "long"));
   EdrBehaviorRecord *r = calloc(1, sizeof(*r));
   assert(r && trigger->process_creation_filetime_100ns < UINT64_MAX);
   edr_behavior_record_init(r);
@@ -336,11 +349,19 @@ static void script_background(const EdrBehaviorRecord *trigger, cJSON *out, cons
   strcpy(r->tenant_id, trigger->tenant_id);
   strcpy(r->endpoint_id, trigger->endpoint_id);
   strcpy(r->process_generation_source, trigger->process_generation_source);
+  cJSON *times = cJSON_AddArrayToObject(out, "background_ns");
+  assert(times);
   for (int i = 0; i < 96; ++i) {
-    snprintf(r->event_id, sizeof(r->event_id), "other-birth-%03d", i);
-    memset(r->script_snippet, 'A' + i % 26, bytes);
+    /* Same 96 records and timestamps, only the arrival order changes. */
+    int id = interleaved ? i / 2 + (i % 2) * 48 : i;
+    size_t bytes = short_only || (mixed && id < 48) ? 608 : 2048;
+    snprintf(r->event_id, sizeof(r->event_id), "other-birth-%03d", id);
+    memset(r->script_snippet, 'A' + id % 26, bytes);
     r->script_snippet[bytes] = 0;
+    uint64_t started = script_clock_ns(CLOCK_MONOTONIC);
     edr_local_evidence_cache_record_behavior(r);
+    uint64_t elapsed = script_clock_ns(CLOCK_MONOTONIC) - started;
+    assert(cJSON_AddItemToArray(times, cJSON_CreateNumber((double)elapsed)));
     if ((i + 1) % 32 == 0) {
       char name[32];
       snprintf(name, sizeof(name), "background_%d", i + 1);
@@ -430,10 +451,18 @@ static int test_p0_script_flow(const char *mode, int sequence) {
   }
 #ifdef EDR_TEST_HISTORY_SEGMENTS
   const char *background = getenv("EDR_TEST_HISTORY_BACKGROUND");
+  uint64_t wall = script_clock_ns(CLOCK_MONOTONIC), cpu = script_clock_ns(CLOCK_PROCESS_CPUTIME_ID);
   if (sequence && background) script_background(&r[1], cJSON_GetArrayItem(report, 2), background);
 #endif
   edr_storage_queue_close();
   edr_local_evidence_cache_close();
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+  if (sequence && background) {
+    cJSON *step = cJSON_GetArrayItem(report, 2);
+    cJSON_AddNumberToObject(step, "background_to_close_ns", (double)(script_clock_ns(CLOCK_MONOTONIC) - wall));
+    cJSON_AddNumberToObject(step, "background_cpu_ns", (double)(script_clock_ns(CLOCK_PROCESS_CPUTIME_ID) - cpu));
+  }
+#endif
   assert(!edr_local_evidence_cache_open(script_cache, 16, 24));
   /* Probe the cold v2 reader before any v1 query can open the sidecar. */
   for (int i = 0; i < count; ++i)

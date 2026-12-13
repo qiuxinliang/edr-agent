@@ -2497,9 +2497,13 @@ if(SQLite3_FOUND AND OpenSSL_FOUND)
     add_executable(test_ordinary_history_segment test_ordinary_history_segment.c)
     target_link_libraries(test_ordinary_history_segment PRIVATE edr_ave_test_common)
     edr_apply_test_warnings(test_ordinary_history_segment)
+    add_executable(test_ordinary_history_compact test_ordinary_history_compact.c)
+    target_link_libraries(test_ordinary_history_compact PRIVATE edr_ave_test_common)
+    edr_apply_test_warnings(test_ordinary_history_compact)
+    add_test(NAME ordinary_history_compact_codec COMMAND test_ordinary_history_compact)
     add_test(NAME ordinary_history_segment_recovery COMMAND test_ordinary_history_segment)
-    set_tests_properties(ordinary_history_segment_recovery PROPERTIES TIMEOUT 30)
-    foreach(target edr_runtime_test_common test_command_fact_transport test_ordinary_history_segment)
+    set_tests_properties(ordinary_history_segment_recovery ordinary_history_compact_codec PROPERTIES TIMEOUT 30)
+    foreach(target edr_runtime_test_common test_command_fact_transport test_ordinary_history_segment test_ordinary_history_compact)
       target_compile_definitions(${target} PRIVATE EDR_TEST_HISTORY_SEGMENTS=1
         EDR_LOCAL_EVIDENCE_CACHE_TESTING=1 SQLITE_HAS_CODEC=1 EDR_HAVE_OPENSSL_FL=1)
       target_include_directories(${target} BEFORE PRIVATE ${SQLite3_INCLUDE_DIR})
@@ -2513,10 +2517,21 @@ if(SQLite3_FOUND AND OpenSSL_FOUND)
     endforeach()
     target_compile_definitions(test_alert_window_signed_replay PRIVATE
       EDR_LOCAL_EVIDENCE_CACHE_TESTING=1 EDR_TEST_HISTORY_SEGMENTS=1)
-    add_test(NAME ordinary_history_segment_pages COMMAND ${Python3_EXECUTABLE} -c
-      "import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run([sys.argv[1], '--history-segment-pages'],cwd=d.name,check=True)"
+    foreach(layout segment compact direct)
+      add_test(NAME ordinary_history_${layout}_pages COMMAND ${Python3_EXECUTABLE} -c
+        "import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run([sys.argv[1], '--history-${layout}-pages'],cwd=d.name,check=True)"
+        $<TARGET_FILE:test_alert_window_signed_replay>)
+      set_tests_properties(ordinary_history_${layout}_pages PROPERTIES TIMEOUT 30)
+    endforeach()
+    add_test(NAME ordinary_history_trial_metadata COMMAND ${Python3_EXECUTABLE} -c
+      "import os,subprocess,sys,tempfile
+for mode,compact,grow in [('0','0','0'),('text','0','0'),('1','1','0'),('1','direct','0'),('1','0','0'),('1','0','1'),('1','0','page')]:
+    with tempfile.TemporaryDirectory() as d:
+        env = {k:v for k,v in os.environ.items() if not k.startswith('EDR_')}
+        env.update(EDR_TEST_HISTORY_SEGMENTS=mode,EDR_TEST_HISTORY_COMPACT=compact,EDR_TEST_HISTORY_GROW=grow)
+        subprocess.run([sys.argv[1],'--history-trial-metadata'],env=env,cwd=d,check=True)"
       $<TARGET_FILE:test_alert_window_signed_replay>)
-    set_tests_properties(ordinary_history_segment_pages PROPERTIES TIMEOUT 30)
+    set_tests_properties(ordinary_history_trial_metadata PROPERTIES TIMEOUT 60)
   endif()
   if(EDR_ENABLE_REGISTRY_CONTENT_PILOT AND NOT WIN32)
     # Portable test-only storage. Never set these for the non-Windows product.

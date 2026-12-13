@@ -180,12 +180,27 @@ static void evidence_field_copy_text(char *out, size_t cap, const char *text) {
   out[len] = '\0';
 }
 
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+/* Only the private trial may seal an absent preview or request the binary
+ * result. The nonce, field AAD, key, length bound and GCM tag are shared. */
+static int trial_field_encrypt_locked(const char *field_name, uint64_t host_seq,
+                                      const char *tenant_id, const char *endpoint_id,
+                                      const char *plaintext, char *out, size_t cap,
+                                      int seal_empty, int *packed_bytes) {
+  if (packed_bytes) *packed_bytes = 0;
+#else
 static int evidence_field_encrypt_locked(const char *field_name, uint64_t host_seq,
                                          const char *tenant_id, const char *endpoint_id,
                                          const char *plaintext, char *out, size_t cap) {
+#endif
   if (!out || cap == 0u) return -1;
   out[0] = '\0';
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+  if ((seal_empty || packed_bytes) && (!plaintext || !evidence_field_crypto_enabled())) return -1;
+  if (!seal_empty && (!plaintext || !plaintext[0])) return 0;
+#else
   if (!plaintext || !plaintext[0]) return 0;
+#endif
   if (!evidence_field_crypto_enabled()) {
     evidence_field_copy_text(out, cap, plaintext);
     return 0;
@@ -232,6 +247,16 @@ static int evidence_field_encrypt_locked(const char *field_name, uint64_t host_s
   EVP_CIPHER_CTX_free(ctx);
   if (!ok) return -1;
 
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+  if (packed_bytes) {
+    if ((size_t)ct_len != pt_len || sizeof(iv) + pt_len + sizeof(tag) > cap) return -1;
+    memcpy(out, iv, sizeof(iv));
+    memcpy(out + sizeof(iv), ct, pt_len);
+    memcpy(out + sizeof(iv) + pt_len, tag, sizeof(tag));
+    *packed_bytes = (int)(sizeof(iv) + pt_len + sizeof(tag));
+    return 0;
+  }
+#endif
   size_t needed = 7u + 24u + 1u + (size_t)ct_len * 2u + 1u + 32u + 1u;
   if (needed > cap) return -1;
   memcpy(out, "enc:v1:", 7u);
@@ -244,9 +269,31 @@ static int evidence_field_encrypt_locked(const char *field_name, uint64_t host_s
 #endif
 }
 
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+static int evidence_field_encrypt_locked(const char *field_name, uint64_t host_seq,
+                                         const char *tenant_id, const char *endpoint_id,
+                                         const char *plaintext, char *out, size_t cap) {
+  return trial_field_encrypt_locked(field_name, host_seq, tenant_id, endpoint_id, plaintext, out, cap, 0, NULL);
+}
+
+static int trial_field_decrypt_locked(const char *field_name, uint64_t host_seq,
+                                      const char *tenant_id, const char *endpoint_id,
+                                      const char *stored, char *out, size_t cap, int sealed_empty);
 static int evidence_field_decrypt_locked(const char *field_name, uint64_t host_seq,
                                          const char *tenant_id, const char *endpoint_id,
                                          const char *stored, char *out, size_t cap) {
+  return trial_field_decrypt_locked(field_name, host_seq, tenant_id, endpoint_id, stored, out, cap, 0);
+}
+
+static int trial_field_decrypt_locked(const char *field_name, uint64_t host_seq,
+                                      const char *tenant_id, const char *endpoint_id,
+                                      const char *stored, char *out, size_t cap, int sealed_empty) {
+  if (sealed_empty && (!stored || strncmp(stored, "enc:v1:", 7u))) return -1;
+#else
+static int evidence_field_decrypt_locked(const char *field_name, uint64_t host_seq,
+                                         const char *tenant_id, const char *endpoint_id,
+                                         const char *stored, char *out, size_t cap) {
+#endif
   if (!out || cap == 0u) return -1;
   out[0] = '\0';
   if (!stored || !stored[0]) return 0;
@@ -278,7 +325,11 @@ static int evidence_field_decrypt_locked(const char *field_name, uint64_t host_s
     return -1;
   }
   size_t ct_hex_len = (size_t)(c2 - ct_hex);
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+  if ((!sealed_empty && ct_hex_len == 0u) || (ct_hex_len & 1u) != 0u || ct_hex_len / 2u > 2048u) {
+#else
   if (ct_hex_len == 0u || (ct_hex_len & 1u) != 0u || ct_hex_len / 2u > 2048u) {
+#endif
     s_field_crypto.integrity_failures++;
     snprintf(out, cap, "[ENCRYPTED_INTEGRITY_ERROR]");
     return -1;

@@ -23,7 +23,7 @@
 #include <zstd.h>
 
 enum {
-  HS_SLOT = 65536, HS_BYTES = 4 * HS_SLOT, HS_START = 32,
+  HS_SLOT = 65536, HS_BYTES = 4 * HS_SLOT, HS_START = 32, HS_PAGE = 4096,
   HS_HEADER = 16, HS_MAX_TEXT = 4161, HS_MAX_ID = 47, HS_LOC = 58
 };
 
@@ -45,9 +45,21 @@ static void hs_be(uint8_t *out, uint64_t n, unsigned bytes) {
   }
 }
 
+/* Change only the granularity of physical reservations. Frame boundaries and
+ * the overall append budget stay identical across the segment variants. */
+static unsigned hs_unit(void) {
+  const char *value = getenv("EDR_TEST_HISTORY_GROW");
+  return value && !strcmp(value, "page") ? HS_PAGE : HS_SLOT;
+}
+
+static const char *hs_format(void) {
+  return hs_unit() == HS_PAGE ? "HSP1" : "HST1";
+}
+
 /* Authenticate the append position even when an in-range SQL value changes. */
 static int hs_guard(const uint8_t key[32], const uint8_t id[16], unsigned tail, uint8_t mac[32]) {
-  uint8_t msg[24] = "HST1";
+  uint8_t msg[24];
+  memcpy(msg, hs_format(), 4);
   memcpy(msg + 4, id, 16);
   hs_be(msg + 20, tail, 4);
   return HMAC(EVP_sha256(), key, 32, msg, sizeof(msg), mac, NULL) != NULL;
@@ -95,7 +107,7 @@ static int hs_path(char path[PATH_MAX], const char *index_path) {
 
 static int hs_incremental(void) {
   const char *value = getenv("EDR_TEST_HISTORY_GROW");
-  return value && !strcmp(value, "1");
+  return value && (!strcmp(value, "1") || !strcmp(value, "page"));
 }
 
 static int hs_all_zero(int fd, unsigned start, unsigned limit) {
@@ -112,7 +124,7 @@ static int hs_all_zero(int fd, unsigned start, unsigned limit) {
  * write. No committed byte can be filled in by this operation. */
 static int hs_reserve(int fd, unsigned start, unsigned limit) {
   static const uint8_t zero[16384] = {0};
-  if (limit % HS_SLOT || start >= limit || limit > HS_BYTES) return 0;
+  if (limit % hs_unit() || start >= limit || limit > HS_BYTES) return 0;
   for (unsigned pos = start; pos < limit; pos += sizeof(zero)) {
     size_t n = limit - pos < sizeof(zero) ? limit - pos : sizeof(zero);
     if (pwrite(fd, zero, n, pos) != (ssize_t)n) return 0;
@@ -124,18 +136,21 @@ static int hs_open(const char *path, const uint8_t id[16], int writable, unsigne
   int fd = open(path, (writable ? O_RDWR : O_RDONLY) | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
   if (fd < 0) return -1;
   struct stat st;
-  uint8_t header[HS_START], expected[HS_START] = "HST1";
+  uint8_t header[HS_START], expected[HS_START] = {0};
+  memcpy(expected, hs_format(), 4);
   memcpy(expected + 4, id, 16);
   if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_nlink == 1 &&
       st.st_size >= tail && st.st_size <= HS_BYTES &&
       pread(fd, header, HS_START, 0) == HS_START && !memcmp(header, expected, HS_START)) {
-    unsigned end = (unsigned)st.st_size, complete = end - end % HS_SLOT;
+    unsigned end = (unsigned)st.st_size, unit = hs_unit(), complete = end - end % unit;
     /* A torn extension above the authenticated prefix cannot hide committed
      * rows. Only the writer can finish it, and only if the suffix is blank. */
     if (tail <= complete) {
       if (required <= complete && (!writable || complete == end)) return fd;
-      if (writable && hs_incremental() && required <= complete + HS_SLOT &&
-          hs_all_zero(fd, complete, end) && hs_reserve(fd, end, complete + HS_SLOT)) return fd;
+      if (writable && hs_incremental() && required <= HS_BYTES && required <= complete + HS_SLOT) {
+        unsigned next = required > complete ? ((required + unit - 1) / unit) * unit : complete + unit;
+        if (hs_all_zero(fd, complete, end) && hs_reserve(fd, end, next)) return fd;
+      }
     }
   }
   close(fd);
@@ -150,7 +165,7 @@ static int hs_empty_reservation(int fd, unsigned capacity, uint8_t header[HS_STA
   static const uint8_t zero[16] = {0};
   if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_uid != geteuid() ||
       (st.st_mode & 0077) || st.st_size != capacity || pread(fd, header, HS_START, 0) != HS_START ||
-      memcmp(header, "HST1", 4) || !memcmp(header + 4, zero, 16) || memcmp(header + 20, zero, 12)) return 0;
+      memcmp(header, hs_format(), 4) || !memcmp(header + 4, zero, 16) || memcmp(header + 20, zero, 12)) return 0;
   return hs_all_zero(fd, HS_START, capacity) && fsync(fd) == 0;
 }
 
@@ -159,9 +174,10 @@ static int hs_create(sqlite3 *db, const char *path, const uint8_t key[32]) {
   int empty = sqlite3_prepare_v2(db, "SELECT 1 FROM main.ordinary_events LIMIT 1", -1,
                                  &s, NULL) == SQLITE_OK && sqlite3_step(s) == SQLITE_DONE;
   if (sqlite3_finalize(s) != SQLITE_OK || !empty) return 0;
-  uint8_t header[HS_START] = "HST1";
+  uint8_t header[HS_START] = {0};
+  memcpy(header, hs_format(), 4);
   if (RAND_bytes(header + 4, 16) != 1) return 0;
-  unsigned capacity = hs_incremental() ? HS_SLOT : HS_BYTES;
+  unsigned capacity = hs_incremental() ? hs_unit() : HS_BYTES;
   int fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
   int ok;
   if (fd >= 0) {
@@ -201,7 +217,7 @@ static int hs_hex(const char *s, unsigned n, unsigned *out) {
 }
 
 static int hs_envelope(const char *s, unsigned n) {
-  return n >= 67 && n <= HS_MAX_TEXT && (n & 1u) && !memcmp(s, "enc:v1:", 7) &&
+  return n >= 65 && n <= HS_MAX_TEXT && (n & 1u) && !memcmp(s, "enc:v1:", 7) &&
          s[31] == ':' && s[n - 33] == ':' && hs_hex(s + 7, 24, NULL) &&
          hs_hex(s + 32, n - 65, NULL) && hs_hex(s + n - 32, 32, NULL);
 }
@@ -276,7 +292,7 @@ static int hs_read(sqlite3 *db, const HistorySegmentReader *reader, sqlite3_valu
   if (!loc || !src || (int)strlen(src) != sqlite3_value_bytes(args[2]) ||
       memcmp(loc, "seg:v1:", 7) || loc[15] != ':' || loc[20] != ':' || loc[25] != ':' ||
       !hs_hex(loc + 7, 8, &off) || !hs_hex(loc + 16, 4, &size) || !hs_hex(loc + 21, 4, &n) ||
-      !size || size > sizeof(compressed) || n < 67 || n > HS_MAX_TEXT ||
+      !size || size > sizeof(compressed) || n < 65 || n > HS_MAX_TEXT ||
       off < HS_START || off > HS_BYTES || off % HS_SLOT + HS_HEADER + size > HS_SLOT ||
       !hs_state(db, reader->key, id, &tail) || off + HS_HEADER + size > tail) return 0;
   for (unsigned i = 0; i < 16; ++i) {

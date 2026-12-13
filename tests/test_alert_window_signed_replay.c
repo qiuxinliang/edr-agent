@@ -498,8 +498,13 @@ static void signed_window_gap_detail(void) {
 
 int main(int argc, char **argv) {
 #ifdef EDR_TEST_HISTORY_SEGMENTS
-  if (argc == 2 && !strcmp(argv[1], "--history-segment-pages")) {
-    history_segment_pages();
+  if (argc == 2 && !strcmp(argv[1], "--history-trial-metadata")) {
+    history_trial_metadata();
+    return 0;
+  }
+  if (argc == 2 && (!strcmp(argv[1], "--history-segment-pages") || !strcmp(argv[1], "--history-compact-pages") ||
+                    !strcmp(argv[1], "--history-direct-pages"))) {
+    history_segment_pages(!strcmp(argv[1], "--history-direct-pages") ? 2 : !strcmp(argv[1], "--history-compact-pages"));
     return 0;
   }
 #endif

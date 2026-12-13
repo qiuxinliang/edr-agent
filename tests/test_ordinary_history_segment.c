@@ -52,10 +52,12 @@ static void expect_error(const char *locator, int seq, const char *source) {
 }
 
 static void interrupted_extension(const char *locator) {
-  /* The writer stopped midway through reserving the second slot. */
+  /* The writer stopped midway through reserving the next allocation. */
   int fd = open(segments, O_RDWR);
+  unsigned unit = hs_unit();
+  size_t chunk = unit / 4;
   uint8_t zeros[16384] = {0}, byte = 1;
-  assert(fd >= 0 && pwrite(fd, zeros, sizeof(zeros), HS_SLOT) == sizeof(zeros) && !fsync(fd));
+  assert(fd >= 0 && pwrite(fd, zeros, chunk, unit) == (ssize_t)chunk && !fsync(fd));
   reopen(0, 0);
   sqlite3_stmt *s = NULL;
   assert(!sqlite3_prepare_v2(db, "SELECT history_segment_read(?1,1,'source')", -1, &s, NULL));
@@ -63,20 +65,20 @@ static void interrupted_extension(const char *locator) {
   assert(sqlite3_step(s) == SQLITE_ROW && sqlite3_column_bytes(s, 0) == (int)strlen(text));
   assert(!memcmp(sqlite3_column_text(s, 0), text, strlen(text)) && !sqlite3_finalize(s));
   struct stat st;
-  assert(!fstat(fd, &st) && st.st_size == HS_SLOT + (off_t)sizeof(zeros));
-  assert(pwrite(fd, &byte, 1, HS_SLOT) == 1);
+  assert(!fstat(fd, &st) && st.st_size == unit + (off_t)chunk);
+  assert(pwrite(fd, &byte, 1, unit) == 1);
   reopen(1, -1);
-  assert(pread(fd, &byte, 1, HS_SLOT) == 1 && byte == 1);
-  assert(!fstat(fd, &st) && st.st_size == HS_SLOT + (off_t)sizeof(zeros));
+  assert(pread(fd, &byte, 1, unit) == 1 && byte == 1);
+  assert(!fstat(fd, &st) && st.st_size == unit + (off_t)chunk);
   /* Leave even a short write in the uncommitted suffix. */
-  assert(pwrite(fd, zeros, sizeof(zeros), HS_SLOT) == sizeof(zeros));
+  assert(pwrite(fd, zeros, chunk, unit) == (ssize_t)chunk);
   assert(pwrite(fd, zeros, 1, st.st_size) == 1);
   reopen(1, 0);
-  assert(!fstat(fd, &st) && st.st_size == 2 * HS_SLOT && !close(fd));
+  assert(!fstat(fd, &st) && st.st_size == 2 * unit && !close(fd));
 }
 
 static void exercise(int grow) {
-  assert(!setenv("EDR_TEST_HISTORY_GROW", grow ? "1" : "0", 1));
+  assert(!setenv("EDR_TEST_HISTORY_GROW", grow == 2 ? "page" : grow ? "1" : "0", 1));
   char dir[] = "history-segment-XXXXXX", loc[128], rolled_back[128];
   assert(mkdtemp(dir));
   snprintf(path, sizeof(path), "%s/index.db", dir);
@@ -95,7 +97,7 @@ static void exercise(int grow) {
   assert(hs_create(db, segments, key));
   sql("ROLLBACK");
   struct stat st;
-  assert(!stat(segments, &st) && st.st_size == (grow ? HS_SLOT : HS_BYTES) && !(st.st_mode & 0077));
+  assert(!stat(segments, &st) && st.st_size == (grow ? hs_unit() : HS_BYTES) && !(st.st_mode & 0077));
   uint8_t old_id[16], id[16], byte = 1;
   unsigned tail;
   int fd = open(segments, O_RDWR);
@@ -126,6 +128,13 @@ static void exercise(int grow) {
   altered[end] = altered[end] == '1' ? '0' : '1';
   expect_error(altered, 1, "source");
   if (grow) interrupted_extension(loc);
+  if (grow == 2) {
+    assert(!setenv("EDR_TEST_HISTORY_GROW", "1", 1));
+    reopen(0, -1);
+    reopen(1, -1);
+    assert(!setenv("EDR_TEST_HISTORY_GROW", "page", 1));
+    reopen(1, 0);
+  }
   sql("CREATE TABLE saved AS SELECT tail,guard FROM history_segment_state");
 
   int seq = 2;
@@ -176,11 +185,12 @@ static void exercise(int grow) {
   assert(!sqlite3_close(db) && !unlink(path) && !rmdir(dir));
   db = NULL;
   printf("Segment trial (%s): %d rows across four slots, exact cold reads, rollback and full rejection\n",
-         grow ? "incremental" : "fixed", seq - 1);
+         grow == 2 ? "page" : grow ? "incremental" : "fixed", seq - 1);
 }
 
 int main(void) {
   exercise(0);
   exercise(1);
+  exercise(2);
   return 0;
 }
