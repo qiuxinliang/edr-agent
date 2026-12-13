@@ -487,7 +487,17 @@ static void signed_window_gap_detail(void) {
 #include "ordinary_history_window_cases.h"
 #include "ordinary_history_v2_cases.h"
 
+#ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
+#include "alert_window_overlap_cases.h"
+#endif
+
 int main(int argc, char **argv) {
+#ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
+  if (argc == 2 && !strcmp(argv[1], "--overlap")) {
+    overlap_test();
+    return 0;
+  }
+#endif
   if (argc == 2 && !strcmp(argv[1], "--history-v2-windows")) {
     history_v2_windows();
     return 0;
