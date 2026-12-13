@@ -37,25 +37,16 @@ static void history_trigger(EdrBehaviorRecord *r, int64_t t) {
   edr_local_evidence_cache_record_behavior(r);
 }
 
-/* Separately sign each scope, including rejected requests. Every successful
- * one consumes a new private receipt and deletes only its own fixture file. */
-static cJSON *history_signed_budget(EVP_PKEY *key, const EdrConfig *cfg, const char *path,
-                                    int64_t from, int64_t until, unsigned limit,
-                                    unsigned max_bytes, int expect_ok) {
+static char *history_test_wire(EVP_PKEY *key, const char *command, const char *request,
+                               int64_t issued_ms, unsigned deadline_ms, char id[41]) {
   static unsigned seq;
-  char request[640], id[41], issued[32], destination[1200], result[8448];
+  char issued[32];
   EdrSoarCommandMeta meta = {0};
-  meta.issued_at_unix_ms = history_pilot_now_ms();
-  meta.deadline_ms = 60000;
-  assert(snprintf(id, sizeof(id), "history-%032x", ++seq) == 40);
-  snprintf(issued, sizeof(issued), "%lld", (long long)meta.issued_at_unix_ms);
-  int size = snprintf(request, sizeof(request),
-      "{\"tenant_id\":\"t\",\"endpoint_id\":\"ep\",\"pid\":42,"
-      "\"process_start_key\":\"18446744073709551615\",\"process_creation_filetime_100ns\":\"133700000000000001\","
-      "\"from_ns\":\"%lld\",\"until_ns\":\"%lld\",\"limit\":%u,\"max_bytes\":%u}",
-      (long long)from, (long long)until, limit, max_bytes);
-  assert(size > 0 && (size_t)size < sizeof(request));
-  sign_named_command(key, id, ORDINARY_HISTORY_COMMAND, request, &meta);
+  meta.issued_at_unix_ms = issued_ms;
+  meta.deadline_ms = deadline_ms;
+  assert(snprintf(id, 41, "history-%032x", ++seq) == 40);
+  snprintf(issued, sizeof(issued), "%lld", (long long)issued_ms);
+  sign_named_command(key, id, command, request, &meta);
   const char *sig = strrchr(meta.idempotency_key, '|');
   cJSON *env = cJSON_CreateObject();
   assert(sig && env && cJSON_AddStringToObject(env, "command_id", id) &&
@@ -65,6 +56,23 @@ static cJSON *history_signed_budget(EVP_PKEY *key, const EdrConfig *cfg, const c
   char *wire = cJSON_PrintUnformatted(env);
   cJSON_Delete(env);
   assert(wire);
+  return wire;
+}
+
+/* Separately sign each scope, including rejected requests. Every successful
+ * one consumes a new private receipt and deletes only its own fixture file. */
+static cJSON *history_signed_budget(EVP_PKEY *key, const EdrConfig *cfg, const char *path,
+                                    int64_t from, int64_t until, unsigned limit,
+                                    unsigned max_bytes, int expect_ok) {
+  char request[640], id[41], destination[1200], result[8448];
+  int size = snprintf(request, sizeof(request),
+      "{\"tenant_id\":\"t\",\"endpoint_id\":\"ep\",\"pid\":42,"
+      "\"process_start_key\":\"18446744073709551615\",\"process_creation_filetime_100ns\":\"133700000000000001\","
+      "\"from_ns\":\"%lld\",\"until_ns\":\"%lld\",\"limit\":%u,\"max_bytes\":%u}",
+      (long long)from, (long long)until, limit, max_bytes);
+  assert(size > 0 && (size_t)size < sizeof(request));
+  char *wire = history_test_wire(key, ORDINARY_HISTORY_COMMAND, request,
+                                 history_pilot_now_ms(), 60000, id);
   int rc = ordinary_history_grant_consume(cfg, path, wire);
   cJSON_free(wire);
   assert((rc == 0) == expect_ok);
@@ -142,7 +150,7 @@ static cJSON *history_alert_answer(EVP_PKEY *key, int64_t t, unsigned budget, in
 }
 
 /* Same 40 facts: 60 s must return indices 20..39, 120 s returns 10..39. */
-static void history_alert_scope(EVP_PKEY *key, int64_t t, unsigned seconds) {
+static cJSON *history_alert_scope(EVP_PKEY *key, int64_t t, unsigned seconds) {
   unsigned first = seconds == 60 ? 20 : 10;
   cJSON *answer = history_alert_window(key, t, 8192, 0, seconds);
   const cJSON *rows = cJSON_GetObjectItemCaseSensitive(answer, "rows"), *row;
@@ -157,7 +165,9 @@ static void history_alert_scope(EVP_PKEY *key, int64_t t, unsigned seconds) {
   assert(cJSON_GetArraySize(rows) == (int)(40 - first));
   printf("T17 owner=%us signed=120s indices=%u..39 rows=%d/40\n", seconds, first, cJSON_GetArraySize(rows));
   assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(answer, "output_truncated")));
+  cJSON *scope = cJSON_DetachItemFromObjectCaseSensitive(answer, "scope");
   cJSON_Delete(answer);
+  return scope;
 }
 
 static void history_witness(int64_t t) {
@@ -579,7 +589,9 @@ static void history_window_edges(EdrBehaviorRecord *r, int64_t t, EVP_PKEY *key,
   edr_local_evidence_cache_close();
 }
 
-static void test_ordinary_history_window(void) {
+#include "ordinary_history_page_trial.h"
+
+static void test_ordinary_history_window(int page_trial) {
   EdrConfig cfg = {0};
   EdrBehaviorRecord *r = calloc(1, sizeof(*r));
   char path[1024];
@@ -597,6 +609,7 @@ static void test_ordinary_history_window(void) {
   int64_t t = history_pilot_now_ms() * INT64_C(1000000);
   for (int pass = 0; pass < 3; ++pass) {
     const int enabled = pass == 1;
+    if (page_trial && !enabled) continue;
     const unsigned seconds = pass == 2 ? 120 : 60;
     const char *name = pass == 2 ? "history-wide.db" : enabled ? "history-on.db" : "history-off.db";
     assert(test_env("EDR_EVIDENCE_CONTEXT_WINDOW_S", seconds == 120 ? "120" : "") == 0);
@@ -626,20 +639,25 @@ static void test_ordinary_history_window(void) {
     edr_local_evidence_cache_close();
     if (enabled) history_witness(t);
     assert(!edr_local_evidence_cache_open_with_policy(path, 16, 1, 4));
-    history_alert_scope(key, t, seconds);
-    if (enabled) {
+    cJSON *scope = history_alert_scope(key, t, seconds);
+    if (page_trial) {
+      history_page_trial(key, &cfg, path, t, scope);
+    } else if (enabled) {
       history_readback(key, &cfg, path, t);
       history_boundaries_read(key, &cfg, path, t);
     } else if (pass == 0) {
       history_signed(key, &cfg, path, history_stamp(t, 0), history_stamp(t, 19), 20, 0);
       assert(!fopen("history-off.db.ordinary-history", "rb"));
     }
+    cJSON_Delete(scope);
     edr_local_evidence_cache_close();
   }
-  history_window_edges(r, t, key, 60);
-  history_window_edges(r, t, key, 120);
-  assert(test_env("EDR_EVIDENCE_CONTEXT_WINDOW_S", "") == 0);
-  history_capacity(r, t, key);
+  if (!page_trial) {
+    history_window_edges(r, t, key, 60);
+    history_window_edges(r, t, key, 120);
+    assert(test_env("EDR_EVIDENCE_CONTEXT_WINDOW_S", "") == 0);
+    history_capacity(r, t, key);
+  }
   assert(edr_command_executor_shutdown_timeout(1000));
   free(r);
   EVP_PKEY_free(key);

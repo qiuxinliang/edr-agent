@@ -441,8 +441,8 @@ static void signed_window_gap_detail(void) {
 #include "ordinary_history_window_cases.h"
 
 int main(int argc, char **argv) {
-  if (argc == 2 && !strcmp(argv[1], "--history-window")) {
-    test_ordinary_history_window();
+  if (argc == 2 && (!strcmp(argv[1], "--history-window") || !strcmp(argv[1], "--history-page-trial"))) {
+    test_ordinary_history_window(!strcmp(argv[1], "--history-page-trial"));
     return 0;
   }
   if (argc == 2 && !strcmp(argv[1], "--gap-detail")) {
