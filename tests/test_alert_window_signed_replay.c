@@ -488,6 +488,10 @@ static void signed_window_gap_detail(void) {
 #include "ordinary_history_v2_cases.h"
 
 int main(int argc, char **argv) {
+  if (argc == 2 && !strcmp(argv[1], "--history-v2-windows")) {
+    history_v2_windows();
+    return 0;
+  }
   if (argc == 2 && !strcmp(argv[1], "--history-v2-signed-input")) {
     history_v2_signed_input();
     return 0;

@@ -57,8 +57,10 @@ static cJSON *history_v2_run(EVP_PKEY *key, cJSON *request, int64_t issued, int 
   assert(wire);
   sign_named_command(key, task, name, wire, &meta);
   assert(edr_command_cancel_begin(task));
-  assert(edr_command_receive_envelope(task, name, (const uint8_t *)wire, strlen(wire), &meta) == 1);
-  replay_held_command(task, &meta);
+  /* Oversized time windows are rejected at admission, before replay. */
+  int accepted = edr_command_receive_envelope(task, name, (const uint8_t *)wire, strlen(wire), &meta);
+  assert(accepted == (expected != 19));
+  if (accepted) replay_held_command(task, &meta);
   assert(edr_command_state_begin(task, name, &meta, NULL, record) == EDR_COMMAND_STATE_BEGIN_DUP_FINAL);
   if (record->exit_code != expected || (record->execution_status == 1) != (expected == 0)) {
     fprintf(stderr, "history status=%d exit=%d expected=%d held=%d\n", record->execution_status,
@@ -295,6 +297,13 @@ static void history_v2_configure(EdrConfig *cfg) {
   assert(!test_env("EDR_EVIDENCE_FIELD_KEY_HEX", ""));
 }
 
+static void history_v2_record(EdrBehaviorRecord *r) {
+  strcpy(r->cmdline, "synthetic");
+  strcpy(r->reg_key_path, "HKCU/synthetic");
+  strcpy(r->scheduled_task_path, "Task");
+  edr_local_evidence_cache_record_behavior(r);
+}
+
 static void history_v2_seed(EdrBehaviorRecord *r, const EdrConfig *cfg, int64_t t,
                             uint32_t pid, uint64_t start, uint64_t birth) {
   for (unsigned i = 0; i < 41; ++i) {
@@ -304,10 +313,7 @@ static void history_v2_seed(EdrBehaviorRecord *r, const EdrConfig *cfg, int64_t 
     r->pid = pid;
     r->process_start_key = start;
     r->process_creation_filetime_100ns = birth + (i == 40);
-    strcpy(r->cmdline, "synthetic");
-    strcpy(r->reg_key_path, "HKCU/synthetic");
-    strcpy(r->scheduled_task_path, "Task");
-    edr_local_evidence_cache_record_behavior(r);
+    history_v2_record(r);
   }
   history_v2_status(1, 0);
 }
@@ -361,6 +367,162 @@ static void history_v2_signed_input(void) {
   free(r);
   cJSON_Delete(request);
   cJSON_Delete(job);
+}
+
+/* T17: run --history-v2-windows in a fresh directory. Read the same retained
+ * synthetic facts after each reopen. This does not measure trigger delivery. */
+static const struct { int pre, post; unsigned truth; } history_windows[] = {
+    {60,45,19}, {120,45,27}, {180,45,35}, {300,45,88},
+    {300,60,92}, {300,120,100}, {300,180,108}, {300,300,122},
+    {120,120,39}, {180,180,55}, {600,0,110}, {1800,0,232}, {1800,1,235}};
+enum { HISTORY_WINDOWS = sizeof(history_windows) / sizeof(history_windows[0]), HISTORY_INPUTS = 306 };
+
+static void history_window_seed(int64_t t, int64_t *stamps) {
+  EdrBehaviorRecord *r = calloc(1, sizeof(*r));
+  assert(r);
+  unsigned n = 0;
+  /* Ten-second grid, both sides of each inclusive endpoint, 40 ties and
+   * two wrong-generation controls at each endpoint and at the ties. */
+  for (int s = -1800; s <= 300; ++s) {
+    int edge = 0;
+    for (unsigned w = 0; w < HISTORY_WINDOWS; ++w)
+      if (s == -history_windows[w].pre || s == history_windows[w].post) edge = 1;
+    if (!edge && s % 10) continue;
+    for (int delta = -edge; delta <= edge; ++delta) {
+      int copies = !delta && s == -270 ? 40 : 1;
+      int controls = !delta && (edge || s == -270) ? 2 : 0;
+      for (int j = 0; j < copies + controls; ++j) {
+        int64_t ns = t + s * HISTORY_NS + delta;
+        assert(n < HISTORY_INPUTS);
+        history_actor(r, ns, n);
+        if (j == copies) --r->process_start_key;
+        if (j == copies + 1) ++r->process_creation_filetime_100ns;
+        history_v2_record(r);
+        stamps[n++] = j < copies ? ns : 0;
+      }
+    }
+  }
+  assert(n == HISTORY_INPUTS);
+  free(r);
+  history_v2_status(1, 0);
+  edr_local_evidence_cache_close();
+
+  /* Prove both sets of controls were retained before testing exclusion. */
+  sqlite3 *db = NULL;
+  sqlite3_stmt *q = NULL;
+  assert(sqlite3_open_v2(HISTORY_V2_DB ".ordinary-history", &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK);
+  assert(sqlite3_prepare_v2(db, "SELECT count(*),sum(process_start_key='18446744073709551614'),"
+                            "sum(process_creation_filetime_100ns='133700000000000002') FROM ordinary_events",
+                            -1, &q, NULL) == SQLITE_OK);
+  assert(sqlite3_step(q) == SQLITE_ROW && sqlite3_column_int(q, 0) == HISTORY_INPUTS &&
+         sqlite3_column_int(q, 1) == 14 && sqlite3_column_int(q, 2) == 14);
+  assert(sqlite3_finalize(q) == SQLITE_OK && sqlite3_close(db) == SQLITE_OK);
+}
+
+static void history_window_row(const cJSON *row, unsigned i, int64_t ns) {
+  char text[512];
+  int n = snprintf(text, sizeof(text),
+      "{\"host_seq\":\"%u\",\"type\":20,\"source_event_id\":\"history-%03u\","
+      "\"first_ns\":\"%lld\",\"last_ns\":\"%lld\",\"count\":1,\"path\":\"\",\"old_path\":\"\","
+      "\"cmdline\":\"synthetic\",\"net_dst\":\"192.0.2.74\",\"net_dport\":%u,\"dns_query\":\"\","
+      "\"reg_key\":\"HKCU/synthetic\",\"reg_op\":\"\",\"task_path\":\"Task\",\"logon_id\":\"\"}",
+      i + 1, i, (long long)ns, (long long)ns, 51000 + i);
+  assert(n > 0 && (size_t)n < sizeof(text));
+  cJSON *expected = cJSON_Parse(text);
+  assert(expected && cJSON_GetArraySize(row) == 16 && cJSON_Compare(expected, row, 1));
+  cJSON_Delete(expected);
+}
+
+static size_t history_window_body(const EdrCommandStateRecord *r) {
+  char reason[256];
+  char *body = edr_command_result_http_json("ep", "test", r->command_id, r->command_type, r->execution_status,
+      r->exit_code, r->detail, r->result_finished_unix_ms, r->soar_correlation_id, r->playbook_run_id, r->playbook_step_id);
+  assert(body);
+  size_t bytes = strlen(body);
+  assert(!edr_egress_request_validate_for_scope("POST", EDR_ALERT_WINDOW_RESULT_SUFFIX, "application/json",
+                                                body, bytes, "t", "ep", reason, sizeof(reason)));
+  assert(edr_egress_request_validate_for_scope("POST", "ingest/report-command-result", "application/json",
+                                               body, bytes, "t", "ep", reason, sizeof(reason)));
+  assert(edr_egress_request_validate_for_scope("POST", EDR_ALERT_WINDOW_RESULT_SUFFIX, "application/json",
+                                               body, bytes, "other", "ep", reason, sizeof(reason)));
+  edr_command_result_json_free(body);
+  return bytes;
+}
+
+static void history_v2_windows(void) {
+  EdrConfig cfg = {0};
+  strcpy(cfg.agent.tenant_id, "t");
+  strcpy(cfg.agent.endpoint_id, "ep");
+  assert(!history_v2_exists(HISTORY_V2_DB) && !history_v2_exists(HISTORY_V2_DB ".ordinary-history"));
+  history_v2_configure(&cfg);
+  assert(!edr_local_evidence_cache_open_with_policy(HISTORY_V2_DB, 16, 1, 4));
+  EVP_PKEY *key = test_signer();
+  EdrCommandStateRecord *record = calloc(1, sizeof(*record));
+  assert(record);
+  int64_t t = (history_pilot_now_ms() - 301000) * INT64_C(1000000), stamps[HISTORY_INPUTS];
+  history_window_seed(t, stamps);
+  start_replay_executor();
+  for (unsigned w = 0; w < HISTORY_WINDOWS; ++w) {
+    int pre = history_windows[w].pre, post = history_windows[w].post;
+    int64_t from = t - pre * HISTORY_NS, until = t + post * HISTORY_NS;
+    unsigned ids[HISTORY_INPUTS], truth = 0, seen = 0, pages = 0;
+    for (unsigned i = 0; i < HISTORY_INPUTS; ++i)
+      if (stamps[i] >= from && stamps[i] <= until) ids[truth++] = i;
+    assert(truth == history_windows[w].truth);
+    assert(!edr_local_evidence_cache_open_with_policy(HISTORY_V2_DB, 16, 1, 4));
+    history_v2_status(0, 1);
+    int64_t issued = history_pilot_now_ms();
+    cJSON *request = history_v2_request(t, issued);
+    char text[32];
+    snprintf(text, sizeof(text), "%lld", (long long)from);
+    history_v2_replace(request, "from_ns", text);
+    snprintf(text, sizeof(text), "%lld", (long long)until);
+    history_v2_replace(request, "until_ns", text);
+    unsigned limit = truth > 200 ? 200 : truth;
+    int reject = pre + post > 1800;
+    size_t detail = 0, body = 0;
+    do {
+      cJSON *receipt = history_v2_run(key, request, pages ? history_pilot_now_ms() : issued,
+                                      reject ? 19 : 0, 0, NULL, record);
+      body += history_window_body(record);
+      detail += strlen(record->detail);
+      if (reject) {
+        assert(record->execution_status == 2 && !strcmp(fixture_string(receipt, "schema"), "edr.command.status.v1"));
+        cJSON_Delete(receipt);
+        break;
+      }
+      const cJSON *cursor = cJSON_GetObjectItemCaseSensitive(request, "history_page");
+      if (pages) assert(!strcmp(fixture_string(cursor, "snapshot_sha256"), fixture_string(receipt, "snapshot_sha256")));
+      ++pages;
+      const cJSON *rows = cJSON_GetObjectItemCaseSensitive(receipt, "rows"), *row;
+      assert(cJSON_IsArray(rows) && cJSON_GetArraySize(rows) > 0);
+      assert(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(receipt, "integrity_errors")) == 0);
+      cJSON_ArrayForEach(row, rows) {
+        assert(seen < limit);
+        unsigned i = ids[seen++];
+        history_window_row(row, i, stamps[i]);
+      }
+      const cJSON *cut = cJSON_GetObjectItemCaseSensitive(receipt, "output_truncated");
+      assert(cJSON_IsBool(cut) && cJSON_IsTrue(cut) == (seen < truth));
+      if (seen < limit) history_v2_next(request, receipt, record);
+      cJSON_Delete(receipt);
+    } while (seen < limit);
+    assert(seen == (reject ? 0 : limit));
+    if (seen) {
+      int64_t last = stamps[ids[seen - 1]] - t;
+      assert(last == (pre == 1800 ? -250 * HISTORY_NS : post * HISTORY_NS));
+      snprintf(text, sizeof(text), "%lld", (long long)last);
+    }
+    printf("T17 pre=%d post=%d truth=%u read=%u pages=%u detail=%zu body=%zu exit=%d last_offset_ns=%s\n",
+           pre, post, truth, seen, pages, detail, body, record->exit_code, seen ? text : "-");
+    cJSON_Delete(request);
+    history_v2_status(0, 1);
+    edr_local_evidence_cache_close();
+  }
+  assert(edr_command_executor_shutdown_timeout(1000));
+  edr_command_bind_config(NULL);
+  free(record);
+  EVP_PKEY_free(key);
 }
 
 static void test_ordinary_v2(const char *base, int export_pages) {
