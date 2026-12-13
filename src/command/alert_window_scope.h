@@ -123,6 +123,56 @@ static inline int window_scope(const cJSON *request, EdrAlertWindowQuery *q) {
   }
   return edr_window_page_valid(q);
 }
+/* Separate signed domain. Never accept a history cursor on an alert window
+ * or reuse the +/-120 second alert authorization for ordinary history. */
+static inline int ordinary_page_scope(const cJSON *request, EdrOrdinaryHistoryPageQuery *out) {
+  const cJSON *page = cJSON_GetObjectItemCaseSensitive(request, "history_page");
+  uint64_t from, anchor, until, expires, first;
+  if (!out || !cJSON_IsObject(request) || cJSON_GetArraySize(request) != 14 ||
+      !cJSON_IsObject(page) || cJSON_GetArraySize(page) != 7) return 0;
+  memset(out, 0, sizeof(*out));
+  EdrAlertWindowQuery *q = &out->scope;
+  q->tenant_id = window_string(request, "tenant_id");
+  q->endpoint_id = window_string(request, "endpoint_id");
+  q->alert_id = window_string(request, "alert_id");
+  q->source_event_id = window_string(request, "source_event_id");
+  q->kind = window_string(request, "kind");
+  if (!window_identifier(q->tenant_id, sizeof(((EdrBehaviorRecord *)0)->tenant_id) - 1u) ||
+      !window_identifier(q->endpoint_id, EDR_BR_ID_LEN - 1u) || !window_identifier(q->alert_id, 127) ||
+      !window_identifier(q->source_event_id, EDR_BR_ID_LEN - 1u) ||
+      !q->kind || strcmp(q->kind, EDR_ORDINARY_HISTORY_COMMAND) ||
+      !window_uint(request, "pid", 1, UINT32_MAX, &q->pid) ||
+      !window_uint(request, "limit", 1, 200, &q->limit) ||
+      !window_uint(request, "max_bytes", 512, ALERT_WINDOW_MAX_BYTES, &q->max_bytes) ||
+      !window_decimal(request, "process_start_key", UINT64_MAX, &q->process_start_key) ||
+      !window_decimal(request, "process_creation_filetime_100ns", UINT64_MAX, &q->process_creation_filetime_100ns) ||
+      !window_decimal(request, "from_ns", INT64_MAX, &from) ||
+      !window_decimal(request, "source_time_ns", INT64_MAX, &anchor) ||
+      !window_decimal(request, "until_ns", INT64_MAX, &until) ||
+      from > anchor || until < anchor || until - from > UINT64_C(1800000000000) ||
+      !window_decimal(page, "expires_unix_ms", INT64_MAX, &expires) ||
+      !window_uint(page, "consumed", 0, q->limit - 1, &out->consumed) ||
+      !(out->snapshot_sha256 = window_string(page, "snapshot_sha256")) ||
+      !(out->previous_task_id = window_string(page, "previous_task_id")) ||
+      !(out->previous_result_sha256 = window_string(page, "previous_result_sha256"))) return 0;
+  q->from_ns = (int64_t)from;
+  q->source_time_ns = (int64_t)anchor;
+  q->until_ns = (int64_t)until;
+  q->expires_unix_ms = out->expires_unix_ms = (int64_t)expires;
+  if (!out->consumed) {
+    const char *zero = window_string(page, "after_first_ns"), *seq = window_string(page, "after_host_seq");
+    return zero && !strcmp(zero, "0") && seq && !strcmp(seq, "0") &&
+           !*out->snapshot_sha256 && !*out->previous_task_id && !*out->previous_result_sha256;
+  }
+  /* A coalesced row may start before from_ns and overlap the closed interval. */
+  if (!window_decimal(page, "after_first_ns", until, &first) ||
+      !window_decimal(page, "after_host_seq", INT64_MAX, &out->after_host_seq) ||
+      !edr_window_hex(out->snapshot_sha256, 64) || !edr_window_hex(out->previous_result_sha256, 64) ||
+      strncmp(out->previous_task_id, "lcq-", 4) || !edr_window_hex(out->previous_task_id + 4, 48)) return 0;
+  out->after_first_ns = (int64_t)first;
+  return 1;
+}
+
 /* Both objects must have passed window_scope, including canonical decimal parsing. */
 static inline int window_same_scope(const EdrAlertWindowQuery *a, const EdrAlertWindowQuery *b) {
   return (a->pre_snapshot_sha256 ? b->pre_snapshot_sha256 && a->pre_start_slot == b->pre_start_slot &&

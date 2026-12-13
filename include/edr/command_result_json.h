@@ -2,13 +2,20 @@
 #define EDR_COMMAND_RESULT_JSON_H
 
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Only this version has a private receiver. Older command types cannot opt in. */
+/* The two command domains share only the private receiver and ACK.
+ * Neither legacy command is allowed on this route. */
 #define EDR_ALERT_WINDOW_COMMAND "alert_window_query_v2"
+#define EDR_ORDINARY_HISTORY_COMMAND "ordinary_history_v2"
+static inline int edr_is_private_window_command(const char *type) {
+  return type && (!strcmp(type, EDR_ALERT_WINDOW_COMMAND) ||
+                  !strcmp(type, EDR_ORDINARY_HISTORY_COMMAND));
+}
 #define EDR_ALERT_WINDOW_RESULT_SUFFIX "ingest/alert-window-result"
 #define EDR_ALERT_FILE_METADATA_RESULT_SUFFIX "ingest/alert-file-metadata-result-v1"
 #define EDR_ALERT_WINDOW_RESULT_LIMIT 8192u

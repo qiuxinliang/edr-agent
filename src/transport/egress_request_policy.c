@@ -638,7 +638,7 @@ static int capability_field(const char *path, HealthType *type) {
     "targeted_forensic_process", "targeted_forensic_registry", "targeted_forensic_memory", "agent_update_v1",
     "endpoint_lifecycle_v1", "endpoint_uninstall_attestation_v1", "velociraptor_query", "result_delivery_renewal",
     "parent_context_query_v1", "listener_summary_v1", "attack_surface_task_v1", "containment_observation_v2",
-    EDR_ALERT_WINDOW_COMMAND, "alert_file_metadata_v1", "collect_case_original_v1"};
+    EDR_ALERT_WINDOW_COMMAND, EDR_ORDINARY_HISTORY_COMMAND, "alert_file_metadata_v1", "collect_case_original_v1"};
   const char *p = NULL;
   const char *prefix = "engine_health.capability_manifest.features.";
   const char *const *names = features;
@@ -662,7 +662,7 @@ static int capability_field(const char *path, HealthType *type) {
       (!strcmp(dot, "window_gap_detail_v1") || !strcmp(dot, "coverage_gaps_v1"))) {
     *type = H_BOOL; return 1;
   }
-  if (names == commands && (!strcmp(name, "parent_context_query_v1") || !strcmp(name, "listener_summary_v1") || !strcmp(name, "attack_surface_task_v1") || !strcmp(name, EDR_ALERT_WINDOW_COMMAND) ||
+  if (names == commands && (!strcmp(name, "parent_context_query_v1") || !strcmp(name, "listener_summary_v1") || !strcmp(name, "attack_surface_task_v1") || edr_is_private_window_command(name) ||
       !strcmp(name, "alert_file_metadata_v1") || !strcmp(name, "collect_case_original_v1") ||
       !strcmp(name, "containment_observation_v2")) &&
       strcmp(dot, "code_supported") && strcmp(dot, "build_supported") &&
@@ -1356,7 +1356,7 @@ int edr_egress_request_validate_for_scope(const char *method, const char *suffix
     const cJSON *result = cJSON_GetObjectItemCaseSensitive(root, "result");
     const char *type = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(result, "command_type"));
     const char *detail = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(result, "detail_utf8"));
-    if (!type || window_result != (!strcmp(type, EDR_ALERT_WINDOW_COMMAND)) ||
+    if (!type || window_result != edr_is_private_window_command(type) ||
         file_metadata_result != (!strcmp(type, "alert_file_metadata_v1")) ||
         (file_metadata_result && (!detail || strlen(detail) > 1024u)) ||
         !strcmp(type,"alert_window_query_v1") ||

@@ -1,0 +1,358 @@
+/* Production command replay in an isolated synthetic cache. Every page is
+ * signed independently. No process-wide grant or test-only query path. */
+#define HISTORY_V2_DB "signed-history.db"
+
+static void history_v2_status(int open, int idle) {
+  EdrEvidenceCacheStatus status;
+  edr_local_evidence_cache_get_status(&status);
+  assert(status.ordinary_history_open == open && status.ordinary_history_idle == idle);
+}
+
+static void history_v2_replace(cJSON *object, const char *key, const char *text) {
+  assert(cJSON_SetValuestring(cJSON_GetObjectItemCaseSensitive(object, key), text));
+}
+
+static cJSON *history_v2_request(int64_t t, int64_t issued) {
+  make_request(t);
+  cJSON *request = cJSON_Parse(payload);
+  char decimal[32];
+  history_v2_replace(request, "kind", EDR_ORDINARY_HISTORY_COMMAND);
+  snprintf(decimal, sizeof(decimal), "%lld", (long long)(t - 270 * HISTORY_NS));
+  history_v2_replace(request, "from_ns", decimal);
+  history_v2_replace(request, "until_ns", fixture_string(request, "source_time_ns"));
+  assert(cJSON_SetNumberValue(cJSON_GetObjectItemCaseSensitive(request, "limit"), 200) == 200);
+  snprintf(decimal, sizeof(decimal), "%lld", (long long)(issued + 300000));
+  cJSON *cursor = cJSON_AddObjectToObject(request, "history_page");
+  assert(cursor && cJSON_AddStringToObject(cursor, "expires_unix_ms", decimal) &&
+         cJSON_AddNumberToObject(cursor, "consumed", 0) &&
+         cJSON_AddStringToObject(cursor, "after_first_ns", "0") &&
+         cJSON_AddStringToObject(cursor, "after_host_seq", "0") &&
+         cJSON_AddStringToObject(cursor, "snapshot_sha256", "") &&
+         cJSON_AddStringToObject(cursor, "previous_task_id", "") &&
+         cJSON_AddStringToObject(cursor, "previous_result_sha256", ""));
+  return request;
+}
+
+static cJSON *history_v2_run(EVP_PKEY *key, cJSON *request, int64_t issued, int expected,
+                             int export_page, const char *base, EdrCommandStateRecord *record) {
+  const char *name = EDR_ORDINARY_HISTORY_COMMAND;
+  char request_id[80], task[53];
+  make_investigation_ids(issued, request_id, task);
+  const cJSON *cursor = cJSON_GetObjectItemCaseSensitive(request, "history_page");
+  const char *parent = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(cursor, "previous_task_id"));
+  if (!expected && parent && *parent) {
+    /* The platform issues only one child per antecedent. Negative tests
+     * deliberately use fresh IDs so durable replay cannot hide a bad scope. */
+    char seed[sizeof(EDR_ORDINARY_HISTORY_COMMAND) + 52], digest[65];
+    assert(strlen(parent) == 52);
+    memcpy(seed, EDR_ORDINARY_HISTORY_COMMAND, sizeof(EDR_ORDINARY_HISTORY_COMMAND));
+    memcpy(seed + sizeof(EDR_ORDINARY_HISTORY_COMMAND), parent, 52);
+    assert(!edr_sha256_hex((const uint8_t *)seed, sizeof(seed), digest));
+    assert(snprintf(task, sizeof(task), "lcq-%.48s", digest) == 52);
+  }
+  EdrSoarCommandMeta meta = {0};
+  meta.issued_at_unix_ms = issued;
+  meta.deadline_ms = 60000;
+  char *wire = cJSON_PrintUnformatted(request);
+  assert(wire);
+  sign_named_command(key, task, name, wire, &meta);
+  assert(edr_command_cancel_begin(task));
+  assert(edr_command_receive_envelope(task, name, (const uint8_t *)wire, strlen(wire), &meta) == 1);
+  replay_held_command(task, &meta);
+  assert(edr_command_state_begin(task, name, &meta, NULL, record) == EDR_COMMAND_STATE_BEGIN_DUP_FINAL);
+  if (record->exit_code != expected || (record->execution_status == 1) != (expected == 0)) {
+    fprintf(stderr, "history status=%d exit=%d expected=%d held=%d\n", record->execution_status,
+            record->exit_code, expected, record->report_policy_held);
+    assert(0);
+  }
+  assert(edr_command_receive_envelope(task, name, (const uint8_t *)wire, strlen(wire), &meta) == 0);
+  assert(edr_command_state_count_inbox() == 0);
+  cJSON *result = cJSON_Parse(record->detail);
+  assert(result && !record->report_policy_held && record->report_pending);
+  if (expected) {
+    assert(!cJSON_HasObjectItem(result, "rows"));
+  } else {
+    assert(!strcmp(fixture_string(result, "schema"), "edr.ordinary-history.v2") &&
+           cJSON_Compare(request, cJSON_GetObjectItemCaseSensitive(result, "scope"), 1) &&
+           cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(result, "absence_is_evidence")) &&
+           record->result_authorization.expires_unix_ms == strtoll(fixture_string(cursor, "expires_unix_ms"), NULL, 10) &&
+           strlen(record->detail) <= 8192);
+    if (base) private_transport(base, record, &meta);
+    if (export_page) {
+      /* Optional cross-language fixture. Only synthetic command and receipt
+       * bytes leave this process. The signing key is never written. */
+      cJSON *o = cJSON_CreateObject();
+      assert(o && cJSON_AddStringToObject(o, "task_id", task) && cJSON_AddStringToObject(o, "request_id", request_id) &&
+             cJSON_AddNumberToObject(o, "issued_unix_ms", (double)issued) &&
+             cJSON_AddNumberToObject(o, "deadline_ms", meta.deadline_ms) &&
+             cJSON_AddStringToObject(o, "payload", wire) && cJSON_AddStringToObject(o, "detail", record->detail));
+      char *json = cJSON_PrintUnformatted(o);
+      FILE *f = fopen(export_page == 1 ? "history-page-1.json" : "history-page-2.json", "wb");
+      assert(json && f && fputs(json, f) >= 0 && fclose(f) == 0);
+      cJSON_free(json);
+      cJSON_Delete(o);
+    }
+  }
+  cJSON_free(wire);
+  return result;
+}
+
+static void history_v2_next(cJSON *request, const cJSON *receipt, const EdrCommandStateRecord *record) {
+  cJSON *cursor = cJSON_GetObjectItemCaseSensitive(request, "history_page");
+  cJSON *consumed = cJSON_GetObjectItemCaseSensitive(cursor, "consumed");
+  const cJSON *rows = cJSON_GetObjectItemCaseSensitive(receipt, "rows");
+  int count = cJSON_GetArraySize(rows);
+  assert(count > 0 && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(receipt, "output_truncated")));
+  const cJSON *last = cJSON_GetArrayItem(rows, count - 1);
+  char hash[65];
+  assert(!edr_sha256_hex((const uint8_t *)record->detail, strlen(record->detail), hash));
+  cJSON_SetNumberValue(consumed, consumed->valueint + count);
+  history_v2_replace(cursor, "after_first_ns", fixture_string(last, "first_ns"));
+  history_v2_replace(cursor, "after_host_seq", fixture_string(last, "host_seq"));
+  history_v2_replace(cursor, "snapshot_sha256", fixture_string(receipt, "snapshot_sha256"));
+  history_v2_replace(cursor, "previous_task_id", record->command_id);
+  history_v2_replace(cursor, "previous_result_sha256", hash);
+}
+
+static void history_v2_admission(EVP_PKEY *key, const cJSON *request, int64_t issued) {
+  const char *name = EDR_ORDINARY_HISTORY_COMMAND;
+  char request_id[80], id[53];
+  make_investigation_ids(issued, request_id, id);
+  char *wire = cJSON_PrintUnformatted(request);
+  assert(wire);
+  EdrSoarCommandMeta m = {0};
+  m.issued_at_unix_ms = issued;
+  m.deadline_ms = 60000;
+  edr_command_on_internal_envelope("auto-history", name, (const uint8_t *)wire, strlen(wire), NULL);
+  assert(!edr_command_state_count_inbox() && !edr_command_state_has_final("auto-history", NULL));
+  assert(!edr_command_receive_envelope(id, name, (const uint8_t *)wire, strlen(wire), &m));
+  sign_named_command(key, id, EDR_ALERT_WINDOW_COMMAND, wire, &m);
+  assert(!edr_command_receive_envelope(id, name, (const uint8_t *)wire, strlen(wire), &m));
+  sign_named_command(key, id, name, wire, &m);
+  assert(!edr_command_receive_envelope(id, name, (const uint8_t *)"{}", 2, &m));
+  assert(!edr_command_state_count_inbox() && !edr_command_state_has_final(id, &m));
+  cJSON_free(wire);
+}
+
+static void history_v2_update(const char *sql) {
+  sqlite3 *db = NULL;
+  assert(sqlite3_open_v2(HISTORY_V2_DB ".ordinary-history", &db, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK);
+  assert(sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK && sqlite3_changes(db) == 1);
+  assert(sqlite3_close(db) == SQLITE_OK);
+}
+
+static void history_v2_byte_boundary(EVP_PKEY *key, int64_t t, EdrCommandStateRecord *record) {
+  int64_t issued = history_pilot_now_ms();
+  cJSON *root = history_v2_request(t, issued);
+  cJSON *result = history_v2_run(key, root, issued, 0, 0, NULL, record);
+  int rows = cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(result, "rows"));
+  cJSON_Delete(result);
+  unsigned padding = 8192u - (unsigned)strlen(record->detail);
+  assert(padding < EDR_BR_STR_LONG - 1 && rows > 1);
+  for (unsigned plus = 0; plus < 2; ++plus) {
+    char sql[160];
+    snprintf(sql, sizeof(sql), "UPDATE ordinary_events SET path=printf('%%*s',%u,'') WHERE host_seq=1", padding + plus);
+    history_v2_update(sql);
+    result = history_v2_run(key, root, history_pilot_now_ms(), 0, 0, NULL, record);
+    assert(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(result, "rows")) == rows - (int)plus &&
+           cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(result, "output_truncated")));
+    if (!plus) assert(strlen(record->detail) == 8192);
+    printf("P07 signed v2 prefix_cost=%u bytes=%zu rows=%d\n", 8192 + plus, strlen(record->detail), rows - (int)plus);
+    cJSON_Delete(result);
+  }
+  history_v2_update("UPDATE ordinary_events SET path=printf('%4095s',''),old_path=printf('%4095s','') WHERE host_seq=1");
+  cJSON_Delete(history_v2_run(key, root, history_pilot_now_ms(), 5, 0, NULL, record));
+  history_v2_update("UPDATE ordinary_events SET path='',old_path='' WHERE host_seq=1");
+  cJSON_Delete(root);
+}
+
+static void history_v2_counterexamples(EVP_PKEY *key, int64_t t, cJSON *next, EdrCommandStateRecord *record) {
+  /* The server owns the previous ACK. Even a newly signed cursor cannot
+   * alter that snapshot, process generation, case or consumed position. */
+  cJSON *bad = cJSON_Duplicate(next, 1);
+  history_v2_replace(cJSON_GetObjectItemCaseSensitive(bad, "history_page"), "after_host_seq", "1");
+  cJSON_Delete(history_v2_run(key, bad, history_pilot_now_ms(), 6, 0, NULL, record));
+  cJSON_Delete(bad);
+  bad = cJSON_Duplicate(next, 1);
+  history_v2_replace(bad, "alert_id", "different");
+  cJSON_Delete(history_v2_run(key, bad, history_pilot_now_ms(), 6, 0, NULL, record));
+  cJSON_Delete(bad);
+  bad = cJSON_Duplicate(next, 1);
+  history_v2_replace(bad, "process_creation_filetime_100ns", "133700000000000002");
+  cJSON_Delete(history_v2_run(key, bad, history_pilot_now_ms(), 6, 0, NULL, record));
+  cJSON_Delete(bad);
+
+  int64_t issued = history_pilot_now_ms();
+  bad = history_v2_request(t, issued);
+  char expiry[32];
+  snprintf(expiry, sizeof(expiry), "%lld", (long long)(issued + 59999));
+  history_v2_replace(cJSON_GetObjectItemCaseSensitive(bad, "history_page"), "expires_unix_ms", expiry);
+  cJSON_Delete(history_v2_run(key, bad, issued, 2, 0, NULL, record));
+  cJSON_Delete(bad);
+
+  /* Previously emitted prefix and unreturned suffix both affect the hash. */
+  history_v2_update("UPDATE ordinary_events SET net_dport=1 WHERE host_seq=1");
+  cJSON_Delete(history_v2_run(key, next, history_pilot_now_ms(), 6, 0, NULL, record));
+  history_v2_update("UPDATE ordinary_events SET net_dport=51000 WHERE host_seq=1");
+  history_v2_update("UPDATE ordinary_events SET net_dport=1 WHERE host_seq=40");
+  cJSON_Delete(history_v2_run(key, next, history_pilot_now_ms(), 6, 0, NULL, record));
+  history_v2_update("UPDATE ordinary_events SET net_dport=51039 WHERE host_seq=40");
+
+  /* Check encrypted storage for all three protected columns. A valid
+   * ciphertext from a different seq must fail before publishing page one. */
+  history_v2_update("UPDATE ordinary_events SET cmdline=(SELECT cmdline FROM ordinary_events WHERE host_seq=1) "
+                    "WHERE host_seq=40 AND cmdline LIKE 'enc:v1:%' AND reg_key LIKE 'enc:v1:%' AND task_path LIKE 'enc:v1:%'");
+  issued = history_pilot_now_ms();
+  cJSON *root = history_v2_request(t, issued);
+  cJSON_Delete(history_v2_run(key, root, issued, 6, 0, NULL, record));
+  /* The v1 plaintext reader clips to 2199 bytes. V2 must fail before
+   * hashing a lossy projection, including on a not-yet-emitted row. */
+  history_v2_update("UPDATE ordinary_events SET cmdline=printf('%2199s','a') WHERE host_seq=40");
+  cJSON *first = history_v2_run(key, root, history_pilot_now_ms(), 0, 0, NULL, record);
+  cJSON *tail = cJSON_Duplicate(root, 1);
+  history_v2_next(tail, first, record);
+  cJSON_Delete(first);
+  cJSON *complete = history_v2_run(key, tail, history_pilot_now_ms(), 0, 0, NULL, record);
+  const cJSON *last_rows = cJSON_GetObjectItemCaseSensitive(complete, "rows");
+  assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(complete, "output_truncated")));
+  assert(strlen(fixture_string(cJSON_GetArrayItem(last_rows, cJSON_GetArraySize(last_rows) - 1), "cmdline")) == 2199);
+  cJSON_Delete(complete);
+  history_v2_update("UPDATE ordinary_events SET cmdline=cmdline||'b' WHERE host_seq=40");
+  cJSON_Delete(history_v2_run(key, tail, history_pilot_now_ms(), 6, 0, NULL, record));
+  cJSON_Delete(history_v2_run(key, root, history_pilot_now_ms(), 6, 0, NULL, record));
+  history_v2_update("UPDATE ordinary_events SET cmdline=cmdline||'c' WHERE host_seq=40");
+  cJSON_Delete(history_v2_run(key, root, history_pilot_now_ms(), 6, 0, NULL, record));
+  cJSON_Delete(tail);
+  history_v2_update("UPDATE ordinary_events SET cmdline='',reg_key=printf('%1024s','r') WHERE host_seq=40");
+  cJSON_Delete(history_v2_run(key, root, history_pilot_now_ms(), 6, 0, NULL, record));
+  history_v2_update("UPDATE ordinary_events SET reg_key='',task_path=printf('%1024s','t') WHERE host_seq=40");
+  cJSON_Delete(history_v2_run(key, root, history_pilot_now_ms(), 6, 0, NULL, record));
+  printf("P07 signed v2 cleartext cmdline=2199 accepted, 2200/2201, reg_key/task_path=1024 rejected\n");
+  assert(!test_env("EDR_RTQ_READONLY_ENABLED", "0"));
+  cJSON_Delete(history_v2_run(key, root, history_pilot_now_ms(), 2, 0, NULL, record));
+  assert(!test_env("EDR_RTQ_READONLY_ENABLED", "1"));
+
+  edr_local_evidence_cache_close();
+  assert(!test_env("EDR_ORDINARY_HISTORY", ""));
+  assert(!edr_local_evidence_cache_open_with_policy(HISTORY_V2_DB, 16, 1, 4));
+  history_v2_status(0, 0);
+  cJSON_Delete(history_v2_run(key, root, history_pilot_now_ms(), 8, 0, NULL, record));
+  edr_local_evidence_cache_close();
+  cJSON_Delete(root);
+  printf("P07 signed v2 rejected cursor, case, generation, root overrun, prefix, suffix, GCM splice, disabled policy/store\n");
+}
+
+static void history_v2_limit(EVP_PKEY *key, EdrBehaviorRecord *r, EdrCommandStateRecord *record, int64_t t) {
+  assert(!test_env("EDR_ORDINARY_HISTORY", "1"));
+  assert(!edr_local_evidence_cache_open_with_policy("limit-history.db", 16, 1, 4));
+  int64_t issued = history_pilot_now_ms();
+  cJSON *scope = history_v2_request(t, issued);
+  /* A missing sidecar cannot be created by the remote query. */
+  cJSON_Delete(history_v2_run(key, scope, issued, 8, 0, NULL, record));
+  assert(!fopen("limit-history.db.ordinary-history", "rb"));
+  history_actor(r, t + 1, 900);
+  edr_local_evidence_cache_record_behavior(r);
+  cJSON *empty = history_v2_run(key, scope, history_pilot_now_ms(), 0, 0, NULL, record);
+  assert(!cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(empty, "rows")) &&
+         cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(empty, "output_truncated")));
+  cJSON_Delete(empty);
+  cJSON_Delete(scope);
+  const unsigned sizes[] = {39, 41, 200, 201};
+  unsigned written = 0;
+  for (size_t i = 0; i < sizeof(sizes)/sizeof(sizes[0]); ++i) {
+    while (written < sizes[i]) {
+      history_actor(r, t, written++);
+      edr_local_evidence_cache_record_behavior(r);
+    }
+    unsigned expected = written > 200 ? 200 : written;
+    unsigned seen = 0, pages = 0;
+    issued = history_pilot_now_ms();
+    scope = history_v2_request(t, issued);
+    while (seen < expected) {
+      cJSON *result = history_v2_run(key, scope, pages ? history_pilot_now_ms() : issued, 0, 0, NULL, record);
+      const cJSON *rows = cJSON_GetObjectItemCaseSensitive(result, "rows"), *row;
+      assert(cJSON_GetArraySize(rows) > 0);
+      cJSON_ArrayForEach(row, rows) {
+        assert(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(row, "net_dport")) == 51000 + seen);
+        ++seen;
+      }
+      assert(seen <= expected && ++pages <= expected);
+      assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(result, "output_truncated")) == (seen < written));
+      if (seen < expected) history_v2_next(scope, result, record);
+      cJSON_Delete(result);
+    }
+    cJSON_Delete(scope);
+    printf("P07 signed v2 cumulative=%u/%u pages=%u final_truncated=%d\n", seen, written, pages, seen < written);
+  }
+}
+
+static void test_ordinary_v2(const char *base, int export_pages) {
+  EdrConfig cfg = {0};
+  strcpy(cfg.agent.tenant_id, "t");
+  strcpy(cfg.agent.endpoint_id, "ep");
+  cfg.command.allow_rtq_readonly = 1;
+  edr_command_bind_config(&cfg);
+  edr_egress_set_command_result_validator(edr_command_state_result_authorized);
+  assert(!test_env("EDR_COMMAND_STATE_DIR", "command-state") && !test_env("EDR_SOAR_REPORT_ALWAYS", "1"));
+  assert(!test_env("EDR_ORDINARY_HISTORY", "1") && !test_env("EDR_EVIDENCE_FIELD_ENCRYPT", "1"));
+  assert(!test_env("EDR_EVIDENCE_FIELD_KEY_HEX", ""));
+  assert(!edr_local_evidence_cache_open_with_policy(HISTORY_V2_DB, 16, 1, 4));
+  history_v2_status(0, 0);
+  assert(!fopen(HISTORY_V2_DB ".ordinary-history", "rb"));
+  EVP_PKEY *key = test_signer();
+  EdrBehaviorRecord *r = calloc(1, sizeof(*r));
+  EdrCommandStateRecord *record = calloc(1, sizeof(*record));
+  assert(r && record);
+  int64_t t = history_pilot_now_ms() * INT64_C(1000000);
+  for (unsigned i = 0; i < 41; ++i) {
+    history_actor(r, t - 270 * HISTORY_NS, i);
+    strcpy(r->cmdline, "synthetic");
+    strcpy(r->reg_key_path, "HKCU/synthetic");
+    strcpy(r->scheduled_task_path, "Task");
+    if (i == 40) ++r->process_creation_filetime_100ns;
+    edr_local_evidence_cache_record_behavior(r);
+  }
+  history_v2_status(1, 0);
+  start_replay_executor();
+  int64_t issued = history_pilot_now_ms();
+  cJSON *request = history_v2_request(t, issued);
+  if (!base) history_v2_admission(key, request, issued);
+  unsigned seen = 0;
+  for (int page = 1; page <= 2; ++page) {
+    cJSON *receipt = history_v2_run(key, request, page == 1 ? issued : history_pilot_now_ms(), 0,
+                                    export_pages ? page : 0, page == 1 ? base : NULL, record);
+    const cJSON *rows = cJSON_GetObjectItemCaseSensitive(receipt, "rows"), *row;
+    cJSON_ArrayForEach(row, rows) {
+      assert(cJSON_GetArraySize(row) == 16 && strtoul(fixture_string(row, "host_seq"), NULL, 10) == seen + 1 &&
+             !strcmp(fixture_string(row, "cmdline"), "synthetic") &&
+             !strcmp(fixture_string(row, "reg_key"), "HKCU/synthetic") && !strcmp(fixture_string(row, "task_path"), "Task") &&
+             cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(row, "net_dport")) == 51000 + seen);
+      ++seen;
+    }
+    printf("P07 signed v2 page=%d rows=%d bytes=%zu cumulative=%u\n", page, cJSON_GetArraySize(rows), strlen(record->detail), seen);
+    if (page == 1) {
+      history_v2_next(request, receipt, record);
+      edr_local_evidence_cache_close();
+      history_v2_status(0, 0);
+      assert(!edr_local_evidence_cache_open_with_policy(HISTORY_V2_DB, 16, 1, 4));
+      history_v2_status(0, 1);
+    } else {
+      assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(receipt, "output_truncated")) && seen == 40);
+      assert(!strcmp(fixture_string(receipt, "snapshot_sha256"),
+                     fixture_string(cJSON_GetObjectItemCaseSensitive(request, "history_page"), "snapshot_sha256")));
+    }
+    cJSON_Delete(receipt);
+  }
+  if (!base && !export_pages) {
+    history_v2_byte_boundary(key, t, record);
+    history_v2_counterexamples(key, t, request, record);
+    history_v2_limit(key, r, record, t);
+  }
+  cJSON_Delete(request);
+  edr_local_evidence_cache_close();
+  assert(edr_command_executor_shutdown_timeout(1000));
+  edr_command_bind_config(NULL);
+  EVP_PKEY_free(key);
+  free(record);
+  free(r);
+}

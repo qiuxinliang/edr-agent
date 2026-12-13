@@ -1232,7 +1232,7 @@ static void fill_record_from_line(const char *line, EdrCommandStateRecord *out) 
   /* A v2 receipt remains pending and reserved while a supported old Agent
    * owns the machine. Old senders honor their generic hold; only the private
    * sender understands the independently persisted window hold. */
-  int window = !strcmp(out->command_type, ALERT_WINDOW_COMMAND);
+  int window = edr_is_private_window_command(out->command_type);
   if (window || !strcmp(out->command_type, "alert_file_metadata_v1"))
     out->result_finished_unix_ms = parse_json_int64_field_line(line, "result_finished_unix_ms", 0);
   if (window) {
@@ -2768,7 +2768,7 @@ int edr_command_state_renew_delivery(const char *renewal_id,const uint8_t *paylo
       !cJSON_IsNumber(expires) || expires->valuedouble<=now || expires->valuedouble>now+86400000LL ||
       expires->valuedouble>(double)authority->expires_unix_ms || (double)(int64_t)expires->valuedouble!=expires->valuedouble)goto done;
   int upgrade=!strcmp(kind->valuestring,"upgrade_payload");
-  if (!strcmp(type->valuestring, ALERT_WINDOW_COMMAND)) goto done;
+  if (edr_is_private_window_command(type->valuestring)) goto done;
   if(upgrade && strcmp(type->valuestring,"agent_update"))goto done;
   FILE *lock=state_lock_acquire();if(!lock){rc=EDR_EGRESS_LOCAL_STATE_FAILURE;goto done;}
   cJSON *target=NULL;char path[1200],sha[65];
@@ -3196,7 +3196,7 @@ static int command_state_finish(const char *command_id, const char *command_type
   }
   int64_t finished = state_now_ms();
   char finished_field[96] = "";
-  int window = command_type && !strcmp(command_type, ALERT_WINDOW_COMMAND);
+  int window = edr_is_private_window_command(command_type);
   if (window) {
     struct timespec utc;
     finished = timespec_get(&utc, TIME_UTC) == TIME_UTC ? (int64_t)utc.tv_sec * 1000 + utc.tv_nsec / 1000000 : 0;
@@ -3471,7 +3471,7 @@ int edr_command_state_result_authorized(const char *tenant, const char *endpoint
   const cJSON *exit_code = cJSON_GetObjectItemCaseSensitive(result, "exit_code");
   valid = valid && cJSON_IsNumber(status) && status->valuedouble == latest->execution_status &&
       cJSON_IsNumber(exit_code) && exit_code->valuedouble == latest->exit_code;
-  if (valid && (!strcmp(latest->command_type, ALERT_WINDOW_COMMAND) ||
+  if (valid && (edr_is_private_window_command(latest->command_type) ||
                 !strcmp(latest->command_type, "alert_file_metadata_v1"))) {
     const cJSON *finished = cJSON_GetObjectItemCaseSensitive(result, "finished_unix_ms");
     valid = latest->result_finished_unix_ms > 0 && !latest->report_policy_held &&
@@ -3542,7 +3542,7 @@ static int mark_report_waiting(const EdrCommandStateRecord *record,
                           ? record->report_attempts + 1u
                           : UINT32_MAX;
   char finished_field[96] = "";
-  int window = !strcmp(record->command_type, ALERT_WINDOW_COMMAND);
+  int window = edr_is_private_window_command(record->command_type);
   if (window)
     snprintf(finished_field, sizeof(finished_field), "\"result_finished_unix_ms\":%lld,\"window_report_held\":%d,",
              (long long)record->result_finished_unix_ms, held);

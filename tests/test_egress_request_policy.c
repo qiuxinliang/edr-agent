@@ -366,6 +366,7 @@ static void test_parent_context_capability_health_projection(void) {
     snprintf(body, sizeof(body), "{\"endpoint_id\":\"ep\",\"agent_version\":\"3.2.692\","
         "\"policy_version\":\"p\",\"engine_health\":{\"capability_manifest\":{\"commands\":{"
         "\"alert_window_query_v1\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":true,\"runtime_status\":\"healthy\"},"
+        "\"ordinary_history_v1\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":true,\"runtime_status\":\"healthy\"},"
         "\"alert_window_query_v2\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":true,\"runtime_status\":\"healthy\",\"cmdline\":\"synthetic-private\"},"
         "\"alert_file_metadata_v1\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":true,\"runtime_status\":\"healthy\",\"rules_count\":7},"
         "\"parent_context_query_v1\":{\"code_supported\":true,\"build_supported\":%s,"
@@ -380,6 +381,8 @@ static void test_parent_context_capability_health_projection(void) {
         cJSON_GetObjectItemCaseSensitive(decoded, "engine_health"), "capability_manifest"), "commands");
     cJSON *entry = cJSON_GetObjectItemCaseSensitive(commands, "parent_context_query_v1");
     assert(!cJSON_HasObjectItem(commands, "alert_window_query_v1"));
+    assert(!cJSON_HasObjectItem(commands, "ordinary_history_v1"));
+    assert(!cJSON_HasObjectItem(commands, "ordinary_history_v2"));
     const cJSON *window = cJSON_GetObjectItemCaseSensitive(commands, "alert_window_query_v2");
     assert(cJSON_IsObject(window) && cJSON_GetArraySize(window) == 4 && !cJSON_HasObjectItem(window,"cmdline"));
     const cJSON *file_metadata = cJSON_GetObjectItemCaseSensitive(commands, "alert_file_metadata_v1");
@@ -823,6 +826,7 @@ static void test_alert_window_gap_detail_health_projection(void) {
     {"commands", EDR_ALERT_WINDOW_COMMAND, "1", -1},
     {"commands", EDR_ALERT_WINDOW_COMMAND, "null", -1},
     {"commands", EDR_ALERT_WINDOW_COMMAND, "{\"detail\":true}", -1},
+    {"commands", "ordinary_history_v2", "true", -1},
     {"commands", "parent_context_query_v1", "true", -1},
     {"features", "pcre2", "true", -1}
   };
@@ -900,6 +904,7 @@ int main(void) {
   test_exact_original_preflight();
   test_alert_window_gap_detail_health_projection();
   test_readonly_capability_projection(EDR_ALERT_WINDOW_COMMAND);
+  test_readonly_capability_projection("ordinary_history_v2");
   test_readonly_capability_projection("listener_summary_v1");
   test_readonly_capability_projection("containment_observation_v2");
   test_linux_sensor_projection();

@@ -3899,8 +3899,10 @@ static void do_rtq_query(const char *cmd_id, const uint8_t *pl, size_t len, cons
   soar_emit(cmd_id, sm, EdrCmdExecOk, 0, detail);
 }
 
-static void do_alert_window_query(const char *id, const uint8_t *payload, size_t len,
-                                  const EdrSoarCommandMeta *meta) {
+static void do_private_window_query(const char *id, const uint8_t *payload, size_t len,
+                                    const EdrSoarCommandMeta *meta, const char *type) {
+  const int history = !strcmp(type, EDR_ORDINARY_HISTORY_COMMAND);
+  EdrOrdinaryHistoryPageQuery page = {0};
   EdrAlertWindowQuery q = {0}, signed_scope = {0};
   cJSON *contract = NULL, *request = NULL;
   char detail[ALERT_WINDOW_MAX_BYTES + 1u];
@@ -3918,7 +3920,7 @@ static void do_alert_window_query(const char *id, const uint8_t *payload, size_t
   const EdrConfig *cfg = edr_command_get_config();
   if (!memchr(auth->command_id, 0, sizeof(auth->command_id)) || strcmp(auth->command_id, id) ||
       !memchr(auth->command_type, 0, sizeof(auth->command_type)) ||
-      strcmp(auth->command_type, ALERT_WINDOW_COMMAND) || !memchr(auth->tenant_id, 0, sizeof(auth->tenant_id)) ||
+      strcmp(auth->command_type, type) || !memchr(auth->tenant_id, 0, sizeof(auth->tenant_id)) ||
       !memchr(auth->endpoint_id, 0, sizeof(auth->endpoint_id)) ||
       !memchr(auth->content_contract, 0, sizeof(auth->content_contract)) || !cfg ||
       strcmp(cfg->agent.tenant_id, auth->tenant_id) || strcmp(cfg->agent.endpoint_id, auth->endpoint_id))
@@ -3927,11 +3929,18 @@ static void do_alert_window_query(const char *id, const uint8_t *payload, size_t
   request = edr_egress_parse_purpose_object(payload, len);
   const char *schema = window_string(contract, "schema"), *kind = window_string(contract, "kind");
   uint32_t bytes, rows;
-  if (!schema || strcmp(schema, "edr.command.result-purpose.v1") || !kind || strcmp(kind, ALERT_WINDOW_COMMAND) ||
+  const cJSON *frozen = cJSON_GetObjectItemCaseSensitive(contract, "request");
+  if (history) {
+    if (!ordinary_page_scope(frozen, &page) || !cJSON_Compare(frozen, request, 1) ||
+        !strcmp(page.previous_task_id, id) || meta->issued_at_unix_ms + meta->deadline_ms > page.expires_unix_ms ||
+        page.expires_unix_ms - meta->issued_at_unix_ms > 300000 || auth->expires_unix_ms > page.expires_unix_ms)
+      goto rejected;
+    q = page.scope;
+  } else if (!window_scope(frozen, &q) || !window_scope(request, &signed_scope) ||
+             !window_same_scope(&q, &signed_scope)) goto rejected;
+  if (!schema || strcmp(schema, "edr.command.result-purpose.v1") || !kind || strcmp(kind, type) ||
       cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(contract, "issued_unix_ms")) !=
           (double)meta->issued_at_unix_ms ||
-      !window_scope(cJSON_GetObjectItemCaseSensitive(contract, "request"), &q) ||
-      !window_scope(request, &signed_scope) || !window_same_scope(&q, &signed_scope) ||
       strcmp(auth->tenant_id, q.tenant_id) || strcmp(auth->endpoint_id, q.endpoint_id) ||
       !window_uint(contract, "max_bytes", q.max_bytes, q.max_bytes, &bytes) ||
       !window_uint(contract, "max_rows", q.limit, q.limit, &rows))
@@ -3943,7 +3952,15 @@ static void do_alert_window_query(const char *id, const uint8_t *payload, size_t
     failure = "alert window authorization expired";
     goto rejected;
   }
-  int rc = edr_local_evidence_cache_query_alert_window_json(&q, detail, (size_t)q.max_bytes + 1u);
+  int rc = EDR_PARENT_CONTEXT_ERROR_STORAGE;
+  if (history) {
+#if defined(EDR_HAVE_SQLITE)
+    page.scope.expires_unix_ms = q.expires_unix_ms;
+    rc = edr_local_evidence_cache_query_ordinary_history_page_json(&page, detail, (size_t)q.max_bytes + 1u);
+#endif
+  } else {
+    rc = edr_local_evidence_cache_query_alert_window_json(&q, detail, (size_t)q.max_bytes + 1u);
+  }
   cJSON_Delete(request);
   cJSON_Delete(contract);
   if (rc) {
@@ -3965,7 +3982,7 @@ static void do_alert_window_query(const char *id, const uint8_t *payload, size_t
   }
   ++s_handled;
   ++s_exec_ok;
-  audit_both(id, "alert window query complete");
+  audit_both(id, history ? "ordinary history page complete" : "alert window query complete");
   soar_emit(id, meta, EdrCmdExecOk, 0, detail);
   return;
 rejected:
@@ -5307,9 +5324,19 @@ static int command_signature_policy_for(const char *cmd_id, const char *cmd_type
                                         const EdrSoarCommandMeta *sm, int internal_trusted,
                                         CommandSignaturePolicy *out, char *reason, size_t reason_cap) {
   const EdrCommandDescriptor *listener_def = edr_command_registry_lookup(cmd_type);
-  if (internal_trusted && (!strcmp(cmd_type,"pull_alert_baseline") || !strcmp(cmd_type,ALERT_WINDOW_COMMAND) || !strcmp(cmd_type,"containment_observation_v2") ||
+  if (internal_trusted && (!strcmp(cmd_type,"pull_alert_baseline") || edr_is_private_window_command(cmd_type) || !strcmp(cmd_type,"containment_observation_v2") ||
       (listener_def && listener_def->kind == EDR_COMMAND_KIND_LISTENER_SUMMARY_V1))) {
     snprintf(reason,reason_cap,"read-only evidence command requires an external signed request");
+    return 0;
+  }
+  /* Both initial admission and durable inbox replay pass here before the
+   * common verifier. Legacy HMAC compatibility cannot authorize this domain. */
+  if (!strcmp(cmd_type, EDR_ORDINARY_HISTORY_COMMAND) &&
+      (!sm || !memchr(sm->idempotency_key, 0, sizeof(sm->idempotency_key)) ||
+       !cmd_id || strncmp(cmd_id, "lcq-", 4) || !edr_window_hex(cmd_id + 4, 48) ||
+       strncmp(sm->idempotency_key, cmd_id, 52) ||
+       strncmp(sm->idempotency_key + 52, "|sigv2|ed25519|", sizeof("|sigv2|ed25519|") - 1))) {
+    snprintf(reason, reason_cap, "ordinary history requires signed Ed25519 investigation identity");
     return 0;
   }
   int required = internal_trusted ? 0 : edr_command_contract_signature_required(cmd_id, cmd_type);
@@ -6659,7 +6686,10 @@ void edr_command_execute_received_envelope(const char *command_id, const char *c
       edr_response_rtq_execute(id, payload, payload_len, sm);
       return;
     case EDR_COMMAND_KIND_ALERT_WINDOW_QUERY:
-      do_alert_window_query(id,payload,payload_len,sm);
+      do_private_window_query(id,payload,payload_len,sm,ALERT_WINDOW_COMMAND);
+      return;
+    case EDR_COMMAND_KIND_ORDINARY_HISTORY_QUERY:
+      do_private_window_query(id,payload,payload_len,sm,EDR_ORDINARY_HISTORY_COMMAND);
       return;
     case EDR_COMMAND_KIND_RTQ_QUERY:
       do_rtq_query(id, payload, payload_len, sm);

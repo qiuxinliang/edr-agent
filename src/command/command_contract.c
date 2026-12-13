@@ -921,7 +921,7 @@ int edr_command_contract_signature_required(const char *command_id, const char *
   (void)command_id;
   const EdrCommandDescriptor *listener_def = edr_command_registry_lookup(command_type);
   if ((listener_def && listener_def->kind == EDR_COMMAND_KIND_LISTENER_SUMMARY_V1) ||
-      !strcmp(command_type ? command_type : "", ALERT_WINDOW_COMMAND) ||
+      edr_is_private_window_command(command_type) ||
       !strcmp(command_type ? command_type : "", "pull_alert_baseline") ||
       !strcmp(command_type ? command_type : "", "containment_observation_v2") ||
       !strcmp(command_type ? command_type : "", "result_delivery_renewal") ||
@@ -966,7 +966,7 @@ int edr_command_contract_validate(const char *command_type, const uint8_t *paylo
   if (payload_len > 0u && !payload) {
     return contract_fail(reason, reason_cap, "command payload pointer is null");
   }
-  if (descriptor->kind == EDR_COMMAND_KIND_ALERT_WINDOW_QUERY &&
+  if (edr_is_private_window_command(command_type) &&
       (payload_len > 4096u || !window_wire_valid(payload,payload_len)))
     return contract_fail(reason,reason_cap,"invalid alert window request size or encoding");
   if ((descriptor->kind == EDR_COMMAND_KIND_RTQ_EXECUTE || descriptor->kind == EDR_COMMAND_KIND_RTQ_QUERY ||
@@ -998,6 +998,12 @@ int edr_command_contract_validate(const char *command_type, const uint8_t *paylo
   }
   free(json);
 
+  if (descriptor->kind == EDR_COMMAND_KIND_ORDINARY_HISTORY_QUERY) {
+    EdrOrdinaryHistoryPageQuery query = {0};
+    int valid = ordinary_page_scope(root, &query);
+    cJSON_Delete(root);
+    return valid || contract_fail(reason, reason_cap, "invalid ordinary history scope or budget");
+  }
   if (descriptor->kind == EDR_COMMAND_KIND_ALERT_WINDOW_QUERY) {
     EdrAlertWindowQuery query = {0};
     int valid = window_scope(root,&query);

@@ -1819,9 +1819,10 @@ static int edr_agent_capability_manifest_json(const EdrAgent *agent,
   int memory_command_build = windows_native || velo_policy;
   const char *allow_unsigned = getenv("EDR_COMMAND_ALLOW_UNSIGNED");
   int signing_policy = !(allow_unsigned && allow_unsigned[0] == '1');
-  int signing_key_configured = agent &&
+  int public_key_configured = agent &&
       (agent->cfg.command.signing_public_key_pem[0] ||
        agent->cfg.command.signing_public_key_path[0]);
+  int signing_key_configured = public_key_configured;
   if (!signing_key_configured) {
     const char *legacy_key = getenv("EDR_COMMAND_SIGNING_KEY");
     signing_key_configured = legacy_key && legacy_key[0];
@@ -1851,6 +1852,15 @@ static int edr_agent_capability_manifest_json(const EdrAgent *agent,
   const char *window_runtime = !window_build ? "unavailable" : !window_policy ? "disabled" :
       signing_key_configured && evidence_status && evidence_status->db_open &&
       http_rt && http_rt->alert_window_transport_ready ? "healthy" : "unavailable";
+  /* Do not offer paging to an old or disabled history store. A lazy reopen
+   * requires a verified, existing store and the same protected transport. */
+  const char *history_capability = "";
+  if (windows_native && public_key_configured && !strcmp(window_runtime, "healthy") && evidence_status) {
+    if (evidence_status->ordinary_history_open)
+      history_capability = "\"" EDR_ORDINARY_HISTORY_COMMAND "\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":true,\"runtime_status\":\"healthy\"},";
+    else if (evidence_status->ordinary_history_idle)
+      history_capability = "\"" EDR_ORDINARY_HISTORY_COMMAND "\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":true,\"runtime_status\":\"idle\"},";
+  }
   char agent_update_script[4096];
   EdrAgentUpdateRuntimeInfo agent_update_info;
   (void)edr_agent_update_get_runtime_info(&agent_update_info, agent_update_script, sizeof(agent_update_script));
@@ -1972,6 +1982,7 @@ static int edr_agent_capability_manifest_json(const EdrAgent *agent,
       "\"result_delivery_renewal\":{\"code_supported\":true,\"build_supported\":%s,\"policy_enabled\":true,\"runtime_status\":\"%s\"},"
       "\"rtq_execute\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":%s,\"runtime_status\":\"healthy\"},"
       "\"" EDR_ALERT_WINDOW_COMMAND "\":{\"code_supported\":true,\"build_supported\":%s,\"policy_enabled\":%s,\"runtime_status\":\"%s\",\"window_gap_detail_v1\":true,\"coverage_gaps_v1\":true},"
+      "%s"
       "\"parent_context_query_v1\":{\"code_supported\":true,\"build_supported\":%s,\"policy_enabled\":%s,\"runtime_status\":\"%s\"},"
       "\"rtq_registry\":{\"code_supported\":true,\"build_supported\":%s,\"policy_enabled\":%s,\"runtime_status\":\"%s\"},"
       "\"rtq_eventlog\":{\"code_supported\":true,\"build_supported\":%s,\"policy_enabled\":%s,\"runtime_status\":\"%s\"},"
@@ -2035,6 +2046,7 @@ static int edr_agent_capability_manifest_json(const EdrAgent *agent,
       signing_build ? "true" : "false", !signing_build ? "unavailable" : signing_key_configured ? "healthy" : "degraded",
       rtq_policy ? "true" : "false",
       window_build ? "true" : "false", window_policy ? "true" : "false", window_runtime,
+      history_capability,
       sqlite_build ? "true" : "false", rtq_policy ? "true" : "false", parent_context_runtime,
       windows_native ? "true" : "false", rtq_policy ? "true" : "false", windows_native ? "healthy" : "unavailable",
       windows_native ? "true" : "false", rtq_policy ? "true" : "false", windows_native ? "healthy" : "unavailable",

@@ -3284,6 +3284,21 @@ static EdrHttpAttemptOutcome read_http_response_from_recv(
       if (!hdr) continue;
       header_len = (size_t)(hdr + 4 - buf);
       status_code = edr_http_status_code_from_line(buf);
+      /* Bind retry classification to this response, even if its body is
+       * interrupted. Never carry a previous local denial into a new reply. */
+      if (status_code > 0 && (status_code < 200 || status_code >= 300)) {
+        char status_message[48];
+        snprintf(status_message, sizeof(status_message),
+                 "http request failed status=%d", status_code);
+        /* Preserve native_request_ex's once-per-failure-streak accounting.
+         * Reclassifying a reply must not accelerate the circuit breaker. */
+        runtime_state_lock();
+        int first_error = !s_last_error[0];
+        if (!first_error)
+          snprintf(s_last_error, sizeof(s_last_error), "%s", status_message);
+        runtime_state_unlock();
+        if (first_error) runtime_failure(status_message);
+      }
       content_len = parse_content_length_header(buf);
       reusable = status_code >= 200 && status_code < 300 && content_len >= 0 &&
                  !headers_connection_close(buf) && !headers_chunked(buf);
@@ -6166,7 +6181,7 @@ int edr_ingest_http_post_command_result_typed(const char *command_id, const char
   char response[512];
   int rc;
   int application_ack_missing = 0;
-  int window = command_type && !strcmp(command_type, EDR_ALERT_WINDOW_COMMAND);
+  int window = edr_is_private_window_command(command_type);
   int file_metadata = command_type && !strcmp(command_type, "alert_file_metadata_v1");
   int scoped_receipt = window || file_metadata;
   const char *result_suffix = file_metadata ? EDR_ALERT_FILE_METADATA_RESULT_SUFFIX :

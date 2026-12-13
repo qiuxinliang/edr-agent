@@ -9374,6 +9374,7 @@ static int s_coverage_table_checked;
 static int s_coverage_table_ready;
 static char s_coverage_boot_id[64];
 static void ordinary_history_close_locked(void);
+static void ordinary_history_probe_locked(void);
 static int ordinary_history_commit_tx_locked(void);
 static int ordinary_history_enabled(void);
 static void ordinary_history_record_locked(const EdrBehaviorRecord *r, int64_t ts,
@@ -9903,6 +9904,7 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
     }
   }
   self_storage_dir_set(s_status.path);
+  ordinary_history_probe_locked();
 #if defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
   file_write_history_pilot_open();
 #endif

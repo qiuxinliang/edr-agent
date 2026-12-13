@@ -47,8 +47,17 @@ static void test_alert_window_contract(void) {
   require_true(!validate("alert_window_query_v2",missing,reason,sizeof(reason)), "port selector required");
   snprintf(missing,sizeof(missing),"%.*s\"kind\":\"network\",\"remote_port\":443%s",(int)(kind_at-payload),payload,kind_end);
   require_true(!validate("alert_window_query_v2",missing,reason,sizeof(reason)), "original network shape stays closed");
+  const EdrCommandDescriptor *history = edr_command_registry_lookup("ordinary_history_v2");
+  require_true(history && history->kind == EDR_COMMAND_KIND_ORDINARY_HISTORY_QUERY &&
+      !strcmp(history->canonical_type, "ordinary_history_v2"), "ordinary history has a separate command domain");
+  require_true(!edr_command_registry_lookup("ordinary_history_v1"), "local history grant is not a dispatch command");
+  require_true(!validate("ordinary_history_v2",payload,reason,sizeof(reason)) && reason[0],
+               "alert authorization cannot authorize ordinary history");
+  test_setenv("EDR_COMMAND_REQUIRE_SIGNATURE","0");
   test_setenv("EDR_COMMAND_ALLOW_UNSIGNED","1");
   require_true(edr_command_contract_signature_required("test","alert_window_query_v2"), "window reads always require a signature");
+  require_true(edr_command_contract_signature_required("test","ordinary_history_v2"),
+               "ordinary history reads always require a signature");
   test_setenv("EDR_COMMAND_ALLOW_UNSIGNED","0");
   const char *changes[][2] = {
     {"18446744073709551615","18446744073709551616"}, {"133700000000000001","0133700000000000001"},

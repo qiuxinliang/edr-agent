@@ -266,12 +266,28 @@ static void sign_command(EVP_PKEY *key, const char *id, EdrSoarCommandMeta *m) {
 static void private_transport(const char *base, EdrCommandStateRecord *r, EdrSoarCommandMeta *meta) {
   edr_ingest_http_configure(base,"t","test","synthetic-token","ep","test","ca.pem","client.pem",
                             "client.key","pem",NULL,NULL,"direct",NULL,NULL);
+  char command[sizeof(r->command_type)];
+  strcpy(command, r->command_type);
+  meta->result_finished_unix_ms = r->result_finished_unix_ms;
+  if (!strcmp(command, EDR_ORDINARY_HISTORY_COMMAND)) {
+    assert(edr_ingest_http_post_command_result_typed(r->command_id, command, meta, 1, 0, r->detail)
+           != EDR_INGEST_COMMAND_RESULT_OK);
+  }
   EdrRequestSigningConfig signing = {1, "synthetic-key", "c3ludGhldGlj"};
   edr_ingest_http_configure_request_signing(&signing);
-  meta->result_finished_unix_ms = r->result_finished_unix_ms;
   const int64_t first_finish = r->result_finished_unix_ms;
   for (int i = 0; i < 3; ++i) {
-    int rc = edr_ingest_http_post_command_result_typed(r->command_id,type,meta,1,0,r->detail);
+    int rc = edr_ingest_http_post_command_result_typed(r->command_id,command,meta,1,0,r->detail);
+    const char *denied = getenv("EDR_TEST_HISTORY_DENIAL_STATUS");
+    if (i == 0 && !strcmp(command, EDR_ORDINARY_HISTORY_COMMAND) && denied && *denied) {
+      int retryable = 1;
+      char error[256];
+      assert(!strcmp(denied, "401") || !strcmp(denied, "403"));
+      edr_ingest_http_get_last_command_result_delivery_error(error, sizeof(error), &retryable);
+      assert(rc == EDR_INGEST_COMMAND_RESULT_REJECTED && !retryable &&
+             !strncmp(error, "HTTP ", 5) && !strncmp(error + 5, denied, 3));
+      return;
+    }
     if (i == 2) {
       assert(rc == EDR_INGEST_COMMAND_RESULT_OK && edr_command_state_mark_reported(r) == 0);
     } else {
@@ -279,7 +295,7 @@ static void private_transport(const char *base, EdrCommandStateRecord *r, EdrSoa
       assert(edr_command_state_mark_report_retry(r,"synthetic receiver unavailable",first_finish) == 0);
       char id[sizeof(r->command_id)];
       strcpy(id,r->command_id);
-      assert(edr_command_state_begin(id,type,meta,NULL,r) == EDR_COMMAND_STATE_BEGIN_DUP_FINAL);
+      assert(edr_command_state_begin(id,command,meta,NULL,r) == EDR_COMMAND_STATE_BEGIN_DUP_FINAL);
       assert(r->report_pending && r->result_finished_unix_ms == first_finish);
     }
   }
@@ -439,8 +455,14 @@ static void signed_window_gap_detail(void) {
 }
 
 #include "ordinary_history_window_cases.h"
+#include "ordinary_history_v2_cases.h"
 
 int main(int argc, char **argv) {
+  if ((argc == 2 && (!strcmp(argv[1], "--history-v2") || !strcmp(argv[1], "--history-v2-receipts"))) ||
+      (argc == 3 && !strcmp(argv[1], "--private-history-transport"))) {
+    test_ordinary_v2(argc == 3 ? argv[2] : NULL, !strcmp(argv[1], "--history-v2-receipts"));
+    return 0;
+  }
   if (argc == 2 && (!strcmp(argv[1], "--history-window") || !strcmp(argv[1], "--history-page-trial"))) {
     test_ordinary_history_window(!strcmp(argv[1], "--history-page-trial"));
     return 0;

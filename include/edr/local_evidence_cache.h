@@ -277,6 +277,8 @@ typedef struct {
   char last_engine[32];
   int64_t last_event_time_ns;
   char last_error[160];
+  int ordinary_history_open; /* Open and initialized, not merely configured. */
+  int ordinary_history_idle; /* Existing sidecar passed the read-only startup probe. */
 } EdrEvidenceCacheStatus;
 
 /* SQLite readers must use this view for artifact delivery. It preserves the
@@ -429,6 +431,22 @@ typedef struct {
 } EdrAlertWindowQuery;
 int edr_local_evidence_cache_query_alert_window_json(
     const EdrAlertWindowQuery *query, char *out, size_t cap);
+
+/* A signed ordinary-history page has its own authorization and lifetime.
+ * scope.expires_unix_ms bounds this page, expires_unix_ms bounds the chain.
+ * consumed counts rows within the cumulative signed limit, never an offset
+ * supplied independently of the snapshot and exact ordering key. */
+typedef struct {
+  EdrAlertWindowQuery scope;
+  int64_t expires_unix_ms;
+  uint32_t consumed;
+  int64_t after_first_ns;
+  uint64_t after_host_seq;
+  const char *snapshot_sha256, *previous_task_id, *previous_result_sha256;
+} EdrOrdinaryHistoryPageQuery;
+
+int edr_local_evidence_cache_query_ordinary_history_page_json(
+    const EdrOrdinaryHistoryPageQuery *query, char *out, size_t cap);
 
 /* Record a bounded, interval-coalesced coverage gap. Yields immediately without
  * competing with p0_candidates when the database is near capacity. Returns 0

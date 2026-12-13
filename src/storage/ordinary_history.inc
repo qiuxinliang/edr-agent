@@ -3,6 +3,9 @@
  * and generation-bound query (ordinary_history_v1).
  * Included inside local_evidence_cache.c under EDR_HAVE_SQLITE. */
 
+#include "ordinary_history_fields.h"
+#include "edr/command_result_json.h"
+
 #define ORDINARY_HISTORY_SUFFIX ".ordinary-history"
 #define ORDINARY_HISTORY_DEFAULT_QUOTA (64ULL * 1024ULL * 1024ULL)
 #define ORDINARY_HISTORY_DEFAULT_TTL_NS (24LL * 3600LL * 1000000000LL)
@@ -64,6 +67,7 @@ static int ordinary_history_commit_tx_locked(void) {
       /* Never reuse a connection whose failed batch is still visible. */
       sqlite3_close_v2(db);
       s_ordinary_history.db = NULL;
+      s_status.ordinary_history_open = 0;
     }
   } else if (s_ordinary_history.tx_anchor_dirty && s_db) {
     evidence_anchor_ensure_loaded_locked(s_db);
@@ -111,6 +115,8 @@ static void ordinary_history_close_locked(void) {
     s_ordinary_history.db = NULL;
   }
   memset(&s_ordinary_history, 0, sizeof(s_ordinary_history));
+  s_status.ordinary_history_idle = 0;
+  s_status.ordinary_history_open = 0;
 }
 
 static int ordinary_history_pragma_int_locked(const char *sql, int *out) {
@@ -153,10 +159,45 @@ static void ordinary_history_reclaim_locked(int trim_wal) {
   }
 }
 
+static const char ordinary_generation_sql[] =
+      "SELECT host_seq,event_type,source_event_id,first_ns,last_ns,coalesce_count,"
+      "path,old_path,cmdline,net_dst,net_dport,dns_query,reg_key,reg_op,task_path,logon_id "
+      "FROM ordinary_events "
+      "WHERE tenant_id=?1 AND endpoint_id=?2 AND pid=?3 "
+      "AND process_start_key=?4 AND process_creation_filetime_100ns=?5 "
+      "AND last_ns>=?6 AND first_ns<=?7 "
+      "ORDER BY first_ns ASC, host_seq ASC LIMIT ?8;";
+
+/* Restart before the first ordinary write must neither create a sidecar nor
+ * run the writer's DDL/VACUUM. Prepare the exact projection without reading
+ * any event. A failed probe disables idle reads, never the primary cache. */
+static sqlite3 *ordinary_history_readonly_locked(void) {
+  sqlite3 *db = NULL;
+  if (sqlite3_open_v2(s_ordinary_history.path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK)
+    return db;
+  sqlite3_close(db);
+  return NULL;
+}
+
+static void ordinary_history_probe_locked(void) {
+  if (!ordinary_history_enabled() || !s_status.path[0]) return;
+  snprintf(s_ordinary_history.path, sizeof(s_ordinary_history.path), "%s%s",
+           s_status.path, ORDINARY_HISTORY_SUFFIX);
+  sqlite3 *db = ordinary_history_readonly_locked();
+  if (!db) return;
+  sqlite3_stmt *st = NULL;
+  s_status.ordinary_history_idle =
+      sqlite3_prepare_v2(db, ordinary_generation_sql, -1, &st, NULL) == SQLITE_OK &&
+      sqlite3_bind_int(st, 8, 0) == SQLITE_OK && sqlite3_step(st) == SQLITE_DONE;
+  sqlite3_finalize(st);
+  sqlite3_close(db);
+}
+
 static int ordinary_history_ensure_open_locked(void) {
   if (!ordinary_history_enabled()) return 0;
   if (s_ordinary_history.db) return 1;
   if (!s_status.path[0]) return 0;
+  s_status.ordinary_history_idle = 0;
   snprintf(s_ordinary_history.path, sizeof(s_ordinary_history.path), "%s%s",
            s_status.path, ORDINARY_HISTORY_SUFFIX);
   s_ordinary_history.quota_bytes = ORDINARY_HISTORY_DEFAULT_QUOTA;
@@ -238,35 +279,8 @@ static int ordinary_history_ensure_open_locked(void) {
     sqlite3_finalize(st);
   }
   s_ordinary_history.enabled = 1;
+  s_status.ordinary_history_open = 1;
   return 1;
-}
-
-static int ordinary_history_type_selected(const EdrBehaviorRecord *r) {
-  if (!r) return 0;
-  switch (r->type) {
-    case EDR_EVENT_PROCESS_CREATE:
-    case EDR_EVENT_PROCESS_TERMINATE:
-    case EDR_EVENT_FILE_CREATE:
-    case EDR_EVENT_FILE_WRITE:
-    case EDR_EVENT_FILE_RENAME:
-    case EDR_EVENT_FILE_DELETE:
-    case EDR_EVENT_REG_CREATE_KEY:
-    case EDR_EVENT_REG_SET_VALUE:
-    case EDR_EVENT_REG_DELETE_KEY:
-    case EDR_EVENT_SERVICE_CREATE:
-    case EDR_EVENT_SCHEDULED_TASK_CREATE:
-    case EDR_EVENT_AUTH_LOGIN:
-    case EDR_EVENT_NET_DNS_QUERY:
-    case EDR_EVENT_NET_CONNECT:
-    case EDR_EVENT_SCRIPT_POWERSHELL:
-    case EDR_EVENT_SCRIPT_WMI:
-    case EDR_EVENT_LOG_CLEARED:
-    case EDR_EVENT_DEFENDER_ALERT:
-    case EDR_EVENT_DLL_LOAD:
-      return 1;
-    default:
-      return 0;
-  }
 }
 
 static int ordinary_history_is_host_or_etw_unattributed(const EdrBehaviorRecord *r) {
@@ -377,7 +391,7 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r,
   sqlite3_int64 previous_id = s_ordinary_history.previous.rowid;
   s_ordinary_history.previous.rowid = 0;
   int host_scoped = ordinary_history_is_host_or_etw_unattributed(r);
-  if (!ordinary_history_type_selected(r) || ts <= 0 ||
+  if (!r || !ordinary_history_type_selected(r->type) || ts <= 0 ||
       !r->tenant_id[0] || !r->endpoint_id[0]) {
     return;
   }
@@ -612,11 +626,82 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r,
   ordinary_history_maybe_flush_tx_locked();
 }
 
+static int window_scope_json(const EdrAlertWindowQuery *q, cJSON *root);
+static int64_t alert_window_now_ms(void);
+static uint64_t alert_window_clock_ns(void);
+static int alert_window_acquire_lock(const AlertWindowRead *read);
+static int alert_window_interrupted(void *arg);
+static int alert_window_deadline_error(const AlertWindowRead *read);
+
+static int ordinary_page_begin(const EdrOrdinaryHistoryPageQuery *page, AlertWindowRead *read,
+                               EdrSha256Ctx *hash, cJSON *root) {
+  const EdrAlertWindowQuery *q = &page->scope;
+  int64_t now = alert_window_now_ms();
+  if (q->expires_unix_ms <= now) return EDR_PARENT_CONTEXT_ERROR_EXPIRED;
+  int64_t ms = q->expires_unix_ms - now;
+  read->deadline.expires_ms = q->expires_unix_ms;
+  read->started_mono_ns = alert_window_clock_ns();
+  if (!read->started_mono_ns || read->started_mono_ns > UINT64_MAX - 2000000000ULL)
+    return EDR_PARENT_CONTEXT_ERROR_BUDGET;
+  read->deadline.until_mono_ns = read->started_mono_ns + (uint64_t)(ms < 2000 ? ms : 2000) * 1000000ULL;
+
+  /* Freeze the immutable scope and root expiry, not per-page deadlines,
+   * offsets or receipt IDs. Bind length-prefixed compact projections in
+   * SQL order below, including rows on either side of this byte prefix. */
+  if (!window_scope_json(q, root)) return EDR_PARENT_CONTEXT_ERROR_STORAGE;
+  cJSON *scope = cJSON_GetObjectItemCaseSensitive(root, "scope");
+  char *frozen = cJSON_PrintUnformatted(scope);
+  if (!frozen) return EDR_PARENT_CONTEXT_ERROR_STORAGE;
+  edr_sha256_init(hash);
+  candidate_digest_text(hash, "edr.ordinary-history.v2");
+  candidate_digest_text(hash, frozen);
+  cJSON_free(frozen);
+  candidate_digest_u64(hash, (uint64_t)page->expires_unix_ms);
+  cJSON *cursor = cJSON_AddObjectToObject(scope, "history_page");
+  if (!cursor || !manifest_add_u64_text(cursor, "expires_unix_ms", (uint64_t)page->expires_unix_ms) ||
+      !manifest_add_u64(cursor, "consumed", page->consumed) ||
+      !manifest_add_u64_text(cursor, "after_first_ns", (uint64_t)page->after_first_ns) ||
+      !manifest_add_u64_text(cursor, "after_host_seq", page->after_host_seq) ||
+      !manifest_add_text(cursor, "snapshot_sha256", page->snapshot_sha256) ||
+      !manifest_add_text(cursor, "previous_task_id", page->previous_task_id) ||
+      !manifest_add_text(cursor, "previous_result_sha256", page->previous_result_sha256))
+    return EDR_PARENT_CONTEXT_ERROR_STORAGE;
+  return alert_window_acquire_lock(read);
+}
+
+/* Validate native storage classes and lengths before any integer cast or
+ * decryption. Encrypted columns have the writer's 4400-byte buffer bound. */
+static int ordinary_page_storage_row(sqlite3_stmt *st, int64_t prior, uint64_t seq) {
+  static const int cap[] = {0, 0, EDR_BR_ID_LEN, 0, 0, 0, EDR_BR_STR_LONG, EDR_BR_STR_LONG,
+                            ORDINARY_CMDLINE_CAP, 64, 0, EDR_BR_STR_MID, ORDINARY_REG_CAP, 32, ORDINARY_TASK_CAP, 64};
+  for (int i = 0; i < 16; ++i) {
+    if (!cap[i]) {
+      if (sqlite3_column_type(st, i) != SQLITE_INTEGER) return 0;
+    } else {
+      if (sqlite3_column_type(st, i) != SQLITE_TEXT) return 0;
+      const unsigned char *s = sqlite3_column_text(st, i);
+      int n = sqlite3_column_bytes(st, i);
+      if (!s || n < 0 || n >= 4400 || memchr(s, 0, (size_t)n)) return 0;
+      /* Only a GCM envelope can exceed its projected plaintext capacity.
+       * Legacy cleartext would otherwise be clipped before snapshot hashing. */
+      int encrypted = (i == 8 || i == 12 || i == 14) && !strncmp((const char *)s, "enc:v1:", 7);
+      if (!encrypted && n >= cap[i]) return 0;
+    }
+  }
+  int64_t first = sqlite3_column_int64(st, 3), id = sqlite3_column_int64(st, 0);
+  int64_t type = sqlite3_column_int64(st, 1), count = sqlite3_column_int64(st, 5);
+  int64_t port = sqlite3_column_int64(st, 10);
+  return id > 0 && first > 0 && first <= sqlite3_column_int64(st, 4) &&
+         (first > prior || (first == prior && (uint64_t)id > seq)) &&
+         type > 0 && type <= UINT32_MAX && ordinary_history_type_selected((uint32_t)type) &&
+         count > 0 && count <= UINT32_MAX && port >= 0 && port <= UINT16_MAX;
+}
+
 static int ordinary_history_query_json(
     const char *tenant_id, const char *endpoint_id, uint32_t pid,
     uint64_t process_start_key, uint64_t process_creation_filetime_100ns,
     int64_t from_ns, int64_t until_ns, uint32_t limit, char *out, size_t cap,
-    int signed_receipt) {
+    int signed_receipt, const EdrOrdinaryHistoryPageQuery *page) {
   if (!out || cap < 256u) return EDR_PARENT_CONTEXT_ERROR_BUDGET;
   out[0] = '\0';
   int host_query = (pid == 0u && process_start_key == 0u &&
@@ -627,23 +712,39 @@ static int ordinary_history_query_json(
       until_ns - from_ns > 1800000000000LL || limit == 0u || limit > 200u) {
     return EDR_PARENT_CONTEXT_ERROR_INVALID;
   }
-  evidence_cache_lock();
-  if (!ordinary_history_ensure_open_locked() || ordinary_history_commit_tx_locked() != 0) {
-    evidence_cache_unlock();
+  cJSON *root = cJSON_CreateObject();
+  cJSON *rows = root ? cJSON_AddArrayToObject(root, "rows") : NULL;
+  if (!rows || !manifest_add_text(root, "schema", page ? "edr.ordinary-history.v2" : "edr.ordinary-history.v1") ||
+      !cJSON_AddFalseToObject(root, "absence_is_evidence")) {
+    cJSON_Delete(root);
     return EDR_PARENT_CONTEXT_ERROR_STORAGE;
+  }
+  AlertWindowRead read = {0};
+  EdrSha256Ctx hash;
+  sqlite3 *db = NULL;
+  sqlite3_stmt *st = NULL;
+  int rc = EDR_PARENT_CONTEXT_ERROR_STORAGE;
+  if (page) {
+    int start = ordinary_page_begin(page, &read, &hash, root);
+    if (start) { cJSON_Delete(root); return start; }
+    if (!s_db || !s_status.db_open || !ordinary_history_enabled()) goto finish;
+  } else {
+    evidence_cache_lock();
+    if (!ordinary_history_ensure_open_locked()) goto finish;
+  }
+  if (ordinary_history_commit_tx_locked() != 0) goto finish;
+  db = s_ordinary_history.db;
+  if (page) {
+    if (!db && s_status.ordinary_history_idle) {
+      db = ordinary_history_readonly_locked();
+      if (!db) s_status.ordinary_history_idle = 0;
+    }
+    if (!db || alert_window_deadline_error(&read)) goto finish;
+    sqlite3_progress_handler(db, 1000, alert_window_interrupted, &read);
   }
   char start_str[32], birth_str[32];
   sqlite_u64_decimal(process_start_key, start_str);
   sqlite_u64_decimal(process_creation_filetime_100ns, birth_str);
-  sqlite3_stmt *st = NULL;
-  const char *sql_gen =
-      "SELECT host_seq,event_type,source_event_id,first_ns,last_ns,coalesce_count,"
-      "path,old_path,cmdline,net_dst,net_dport,dns_query,reg_key,reg_op,task_path,logon_id "
-      "FROM ordinary_events "
-      "WHERE tenant_id=?1 AND endpoint_id=?2 AND pid=?3 "
-      "AND process_start_key=?4 AND process_creation_filetime_100ns=?5 "
-      "AND last_ns>=?6 AND first_ns<=?7 "
-      "ORDER BY first_ns ASC, host_seq ASC LIMIT ?8;";
   const char *sql_host =
       "SELECT host_seq,event_type,source_event_id,first_ns,last_ns,coalesce_count,"
       "path,old_path,cmdline,net_dst,net_dport,dns_query,reg_key,reg_op,task_path,logon_id "
@@ -652,11 +753,8 @@ static int ordinary_history_query_json(
       "AND (event_type IN (?3,?4,?5,?10,?11,?12,?13) OR (event_type=?9 AND process_start_key='0')) "
       "AND last_ns>=?6 AND first_ns<=?7 "
       "ORDER BY first_ns ASC, host_seq ASC LIMIT ?8;";
-  if (sqlite3_prepare_v2(s_ordinary_history.db, host_query ? sql_host : sql_gen,
-                         -1, &st, NULL) != SQLITE_OK) {
-    evidence_cache_unlock();
-    return EDR_PARENT_CONTEXT_ERROR_STORAGE;
-  }
+  if (sqlite3_prepare_v2(db, host_query ? sql_host : ordinary_generation_sql,
+                         -1, &st, NULL) != SQLITE_OK) goto finish;
   bind_text(st, 1, tenant_id);
   bind_text(st, 2, endpoint_id);
   if (host_query) {
@@ -677,27 +775,34 @@ static int ordinary_history_query_json(
   sqlite3_bind_int64(st, 7, until_ns);
   sqlite3_bind_int(st, 8, (int)limit + 1);
 
-  cJSON *root = cJSON_CreateObject();
-  cJSON *rows = root ? cJSON_AddArrayToObject(root, "rows") : NULL;
-  int truncated = 0;
-  uint32_t integrity_errors = 0u;
-  if (!root || !rows ||
-      !manifest_add_text(root, "schema", "edr.ordinary-history.v1") ||
-      !cJSON_AddFalseToObject(root, "absence_is_evidence")) {
-    cJSON_Delete(root);
-    sqlite3_finalize(st);
-    evidence_cache_unlock();
-    return EDR_PARENT_CONTEXT_ERROR_STORAGE;
-  }
-  int step;
+  int truncated = 0, byte_cut = 0, step;
+  uint32_t integrity_errors = 0u, scanned = 0;
+  int64_t prior_first = 0;
+  uint64_t prior_seq = 0;
+  size_t retained_bytes = 0;
   while ((step = sqlite3_step(st)) == SQLITE_ROW) {
-    if ((unsigned)cJSON_GetArraySize(rows) >= limit) {
+    if (scanned >= limit) {
       truncated = 1;
       break;
     }
+    ++scanned;
+    if (page) {
+      if (alert_window_deadline_error(&read)) goto finish;
+      if (!ordinary_page_storage_row(st, prior_first, prior_seq)) {
+        rc = EDR_PARENT_CONTEXT_ERROR_INTEGRITY;
+        goto finish;
+      }
+      prior_first = sqlite3_column_int64(st, 3);
+      prior_seq = (uint64_t)sqlite3_column_int64(st, 0);
+      if (scanned == page->consumed &&
+          (prior_first != page->after_first_ns || prior_seq != page->after_host_seq)) {
+        rc = EDR_PARENT_CONTEXT_ERROR_INTEGRITY;
+        goto finish;
+      }
+    }
     cJSON *row = cJSON_CreateObject();
     uint64_t row_seq = (uint64_t)sqlite3_column_int64(st, 0);
-    static char dec_cmdline[2200], dec_reg_key[2200], dec_task_path[2200];
+    static char dec_cmdline[ORDINARY_CMDLINE_CAP], dec_reg_key[2200], dec_task_path[2200];
     int c_rc = evidence_field_decrypt_locked(
         "cmdline", row_seq, tenant_id, endpoint_id,
         (const char *)sqlite3_column_text(st, 8), dec_cmdline,
@@ -710,7 +815,8 @@ static int ordinary_history_query_json(
         "task_path", row_seq, tenant_id, endpoint_id,
         (const char *)sqlite3_column_text(st, 14), dec_task_path,
         sizeof(dec_task_path));
-    if (c_rc != 0 || r_rc != 0 || t_rc != 0) {
+    if (c_rc != 0 || r_rc != 0 || t_rc != 0 ||
+        (page && (strlen(dec_reg_key) >= ORDINARY_REG_CAP || strlen(dec_task_path) >= ORDINARY_TASK_CAP))) {
       integrity_errors++;
     }
     if (!row ||
@@ -729,38 +835,71 @@ static int ordinary_history_query_json(
         !manifest_add_text(row, "reg_key", dec_reg_key) ||
         !manifest_add_text(row, "reg_op", (const char *)sqlite3_column_text(st, 13)) ||
         !manifest_add_text(row, "task_path", dec_task_path) ||
-        !manifest_add_text(row, "logon_id", (const char *)sqlite3_column_text(st, 15)) ||
-        !cJSON_AddItemToArray(rows, row)) {
+        !manifest_add_text(row, "logon_id", (const char *)sqlite3_column_text(st, 15))) {
       cJSON_Delete(row);
-      cJSON_Delete(root);
-      sqlite3_finalize(st);
-      evidence_cache_unlock();
-      return EDR_PARENT_CONTEXT_ERROR_STORAGE;
+      goto finish;
     }
+    if (page) {
+      char *text = cJSON_PrintUnformatted(row);
+      if (!text) { cJSON_Delete(row); goto finish; }
+      candidate_digest_text(&hash, text);
+      size_t bytes = strlen(text);
+      cJSON_free(text);
+      if (scanned <= page->consumed) { cJSON_Delete(row); continue; }
+      /* Keep one page at most. Never skip an oversized row to fit a later
+       * smaller one. Final header accounting below trims any residual excess. */
+      if (byte_cut || bytes >= cap - retained_bytes) {
+        byte_cut = 1;
+        cJSON_Delete(row);
+        continue;
+      }
+      retained_bytes += bytes;
+    }
+    if (!cJSON_AddItemToArray(rows, row)) { cJSON_Delete(row); goto finish; }
   }
-  /* The lookahead row is the only intentional exit before SQLITE_DONE.
-   * An interrupted scan must not publish its prefix as a complete receipt. */
+  /* Only limit+1 can exit before SQLITE_DONE. Byte cuts still verify the
+   * remaining authorized rows and cannot mask a failed step or GCM tag. */
   int final_rc = sqlite3_finalize(st);
+  st = NULL;
   if ((!truncated && step != SQLITE_DONE) || final_rc != SQLITE_OK) {
     char error[128];
     snprintf(error, sizeof(error), "ordinary history query failed (step=%d finalize=%d)", step, final_rc);
     set_error(error);
-    cJSON_Delete(root);
-    evidence_cache_unlock();
-    return EDR_PARENT_CONTEXT_ERROR_STORAGE;
+    goto finish;
   }
   if (signed_receipt && integrity_errors) {
-    cJSON_Delete(root);
-    evidence_cache_unlock();
-    return EDR_PARENT_CONTEXT_ERROR_INTEGRITY;
+    rc = EDR_PARENT_CONTEXT_ERROR_INTEGRITY;
+    goto finish;
+  }
+  if (page) {
+    uint8_t digest[EDR_SHA256_DIGEST_LEN];
+    char snapshot[65];
+    candidate_digest_u64(&hash, (uint64_t)truncated);
+    edr_sha256_final(&hash, digest);
+    hex_encode_bytes(digest, sizeof(digest), snapshot);
+    if (page->consumed && (scanned <= page->consumed || strcmp(snapshot, page->snapshot_sha256))) {
+      rc = EDR_PARENT_CONTEXT_ERROR_INTEGRITY;
+      goto finish;
+    }
+    if (!manifest_add_text(root, "snapshot_sha256", snapshot)) goto finish;
+    if (byte_cut && !rows->child) { rc = EDR_PARENT_CONTEXT_ERROR_BUDGET; goto finish; }
+    truncated |= byte_cut;
   }
   if (!cJSON_AddBoolToObject(root, "output_truncated", truncated) ||
-      !manifest_add_u64(root, "integrity_errors", integrity_errors)) {
-    cJSON_Delete(root);
-    evidence_cache_unlock();
-    return EDR_PARENT_CONTEXT_ERROR_STORAGE;
+      !manifest_add_u64(root, "integrity_errors", integrity_errors)) goto finish;
+  rc = 0;
+finish:
+  sqlite3_finalize(st);
+  if (page && db) {
+    sqlite3_progress_handler(db, 0, NULL, NULL);
+    if (db != s_ordinary_history.db) sqlite3_close(db);
   }
   evidence_cache_unlock();
+  if (page) {
+    int deadline = alert_window_deadline_error(&read);
+    if (deadline) rc = deadline;
+  }
+  if (rc) { cJSON_Delete(root); return rc; }
   char *json = cJSON_PrintUnformatted(root);
   if (signed_receipt && json && strlen(json) >= cap) {
     /* Trim only after the entire authorized scan and all integrity checks.
@@ -799,6 +938,7 @@ static int ordinary_history_query_json(
     cJSON_free(json);
     return EDR_PARENT_CONTEXT_ERROR_BUDGET;
   }
+  if (page && (rc = alert_window_deadline_error(&read)) != 0) { cJSON_free(json); return rc; }
   memcpy(out, json, len + 1u);
   cJSON_free(json);
   return 0;
@@ -810,7 +950,7 @@ int edr_local_evidence_cache_query_ordinary_history_json(
     int64_t from_ns, int64_t until_ns, uint32_t limit, char *out, size_t cap) {
   return ordinary_history_query_json(tenant_id, endpoint_id, pid, process_start_key,
                                      process_creation_filetime_100ns, from_ns, until_ns,
-                                     limit, out, cap, 0);
+                                     limit, out, cap, 0, NULL);
 }
 
 int edr_local_evidence_cache_query_ordinary_history_receipt_json(
@@ -819,5 +959,34 @@ int edr_local_evidence_cache_query_ordinary_history_receipt_json(
     int64_t from_ns, int64_t until_ns, uint32_t limit, char *out, size_t cap) {
   return ordinary_history_query_json(tenant_id, endpoint_id, pid, process_start_key,
                                      process_creation_filetime_100ns, from_ns, until_ns,
-                                     limit, out, cap, 1);
+                                     limit, out, cap, 1, NULL);
+}
+
+int edr_local_evidence_cache_query_ordinary_history_page_json(
+    const EdrOrdinaryHistoryPageQuery *page, char *out, size_t cap) {
+  if (!out || !cap) return EDR_PARENT_CONTEXT_ERROR_INVALID;
+  *out = 0;
+  if (!page) return EDR_PARENT_CONTEXT_ERROR_INVALID;
+  const EdrAlertWindowQuery *q = &page->scope;
+  if (!q->kind || strcmp(q->kind, EDR_ORDINARY_HISTORY_COMMAND) || !q->pid ||
+      !parent_context_scope_text(q->alert_id, 128) || !parent_context_scope_text(q->source_event_id, EDR_BR_ID_LEN) ||
+      !parent_context_scope_text(q->tenant_id, sizeof(((EdrBehaviorRecord *)0)->tenant_id)) ||
+      !parent_context_scope_text(q->endpoint_id, EDR_BR_ID_LEN) || q->pre_snapshot_sha256 || !edr_window_page_valid(q) ||
+      q->include_gap_detail || q->include_coverage_gaps || q->remote_port ||
+      q->from_ns > q->source_time_ns || q->source_time_ns > q->until_ns ||
+      q->expires_unix_ms > page->expires_unix_ms || page->consumed >= q->limit ||
+      q->max_bytes < 512 || q->max_bytes > EDR_ALERT_WINDOW_RESULT_LIMIT || cap <= q->max_bytes ||
+      !page->snapshot_sha256 || !page->previous_task_id || !page->previous_result_sha256)
+    return EDR_PARENT_CONTEXT_ERROR_INVALID;
+  if (page->consumed) {
+    if (page->after_first_ns <= 0 || page->after_first_ns > q->until_ns ||
+        !page->after_host_seq || page->after_host_seq > INT64_MAX ||
+        !edr_window_hex(page->snapshot_sha256, 64) || !edr_window_hex(page->previous_result_sha256, 64) ||
+        strncmp(page->previous_task_id, "lcq-", 4) || !edr_window_hex(page->previous_task_id + 4, 48))
+      return EDR_PARENT_CONTEXT_ERROR_INVALID;
+  } else if (page->after_first_ns || page->after_host_seq || *page->snapshot_sha256 ||
+             *page->previous_task_id || *page->previous_result_sha256) return EDR_PARENT_CONTEXT_ERROR_INVALID;
+  return ordinary_history_query_json(q->tenant_id, q->endpoint_id, q->pid, q->process_start_key,
+                                     q->process_creation_filetime_100ns, q->from_ns, q->until_ns,
+                                     q->limit, out, (size_t)q->max_bytes + 1u, 1, page);
 }
