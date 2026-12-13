@@ -6068,6 +6068,11 @@ typedef struct {
   uint32_t fact_insert;
 } PreparedContextArtifacts;
 
+static int p0_script_available_locked(void);
+static int p0_script_qualified(const cJSON *event);
+static void p0_script_capture_locked(const EdrBehaviorRecord *r, const char *trigger,
+    unsigned first, char candidates[][160], uint32_t count, const PreparedContextArtifacts *post);
+
 static void sqlite_free_prepared_context_refs(PreparedContextArtifacts *prepared) {
   if (!prepared) return;
   for (uint32_t i = 0u; i < prepared->ref_count; ++i) {
@@ -6443,6 +6448,8 @@ static int sqlite_record_budgeted_context_artifacts(const EdrBehaviorRecord *r,
   budget_units = (prepared.fact_insert || prepared.ref_count) ? 1u : 0u;
   materialized_changes = prepared.ref_count;
   if (budget_units == 0u) {
+    if (r->type == EDR_EVENT_SCRIPT_POWERSHELL)
+      p0_script_capture_locked(r, NULL, 0, candidate_ids, candidate_count, &prepared);
     sqlite_free_prepared_context_artifacts(&prepared);
     return 0;
   }
@@ -6498,6 +6505,8 @@ static int sqlite_record_budgeted_context_artifacts(const EdrBehaviorRecord *r,
     }
   }
   if (written) *written = materialized_changes;
+  if (r->type == EDR_EVENT_SCRIPT_POWERSHELL)
+    p0_script_capture_locked(r, NULL, 0, candidate_ids, candidate_count, &prepared);
   sqlite_free_prepared_context_artifacts(&prepared);
   return 0;
 }
@@ -7411,6 +7420,8 @@ static int sqlite_record_candidate(const EdrBehaviorRecord *r, const char *candi
   s_status.context_facts_written += parent_facts;
   s_status.context_refs_written += parent_refs;
   s_status.retention_parent_protections += parent_refs;
+  if (alert_parent && r->type == EDR_EVENT_SCRIPT_POWERSHELL)
+    p0_script_capture_locked(r, candidate_id, parent_refs, NULL, 0, NULL);
   if ((unsigned)r->type < EDR_LOCAL_EVIDENCE_EVENT_TYPE_BUCKETS)
     s_status.context_ref_writes_by_event_type[(unsigned)r->type] += parent_refs;
   return 0;
@@ -12606,6 +12617,7 @@ void edr_local_evidence_cache_get_status(EdrEvidenceCacheStatus *out) {
   st.write_budget_used = s_write_budget_count;
 #if defined(EDR_HAVE_SQLITE)
   ordinary_history_maybe_flush_tx_locked();
+  st.p0_script_available = p0_script_available_locked();
   EvidenceWriteBudgetLimits write_limits = sqlite_write_budget_limits();
   st.maintenance_state = s_maintenance_work_state;
   st.maintenance_pending = s_context_rollback.db || s_maintenance_pressure_pending || s_retirement_drain_pending || s_maintenance_reclaim_pages != 0u;
@@ -14042,12 +14054,15 @@ typedef struct {
   const char *gap_detail;
   cJSON *rows;
   cJSON *coverage_gaps;
+  struct P0ScriptSelection *scripts;
   unsigned examined;
   int pre_truncated, pre_subject_evicted, interrupted, activation_gap, registry_missing, scan_limited, output_truncated;
 } AlertWindowRead;
 
 #include "coverage_gaps.inc"
 #include "evidence_field_crypto.inc"
+static int p0_script_rows_locked(const EdrOrdinaryHistoryPageQuery *page, AlertWindowRead *read,
+                                 EdrSha256Ctx *hash, int (*emit)(void *, cJSON *), void *context);
 #include "ordinary_history.inc"
 
 static const char *window_column(sqlite3_stmt *st, int n, size_t max) {
@@ -14330,7 +14345,7 @@ static int window_read_owner(AlertWindowRead *r) {
    * timestamp and generation in a neighbouring window cannot authorize it. */
   const char *sql =
       "SELECT p.context_post_until_ns,p.context_window_state,p.context_window_gap_reason,"
-      "a.manifest_json,a.endpoint_id,a.tenant_id,a.upload_status,a.artifact_id "
+      "a.manifest_json,a.endpoint_id,a.tenant_id,a.upload_status,a.artifact_id,p.type,p.alert_context_protect_until_active_ms "
       "FROM p0_candidates p LEFT JOIN artifacts a ON a.candidate_id=p.candidate_id "
       "AND a.artifact_type='p0_context_bundle' WHERE p.candidate_id=?1 AND p.tenant_id=?2 "
       "AND p.endpoint_id=?3 AND p.event_time_ns=?4 AND p.pid=?5 AND p.process_start_key=?6 "
@@ -14410,7 +14425,15 @@ static int window_read_owner(AlertWindowRead *r) {
     (void)edr_registry_audit_json(cJSON_GetObjectItemCaseSensitive(bundle, EDR_REGISTRY_SYSTEM_AUDIT_FIELD),
                                 r->first_ns, q->source_time_ns, &r->registry_audit_sample);
   }
-  rc = window_read_pre(r, raw, bundle, scratch != NULL);
+  if (r->scripts) {
+    uint32_t type;
+    if (sqlite3_column_int64(st, 8) != EDR_EVENT_SCRIPT_POWERSHELL ||
+        sqlite3_column_int64(st, 9) <= 0 || !window_matches(bundle, "source_event_id", q->source_event_id) ||
+        !parent_context_number(bundle, "type", &type) || type != EDR_EVENT_SCRIPT_POWERSHELL ||
+        !p0_script_qualified(bundle))
+      goto done;
+    rc = 0; /* Script grants have no pre-window. */
+  } else rc = window_read_pre(r, raw, bundle, scratch != NULL);
   if (!rc) {
     step = sqlite3_step(st);
     if (step != SQLITE_DONE)
@@ -14449,6 +14472,9 @@ static int window_check_projection(const AlertWindowRead *r) {
   return 0;
 }
 
+static int window_read_post(AlertWindowRead *r);
+#include "p0_script_evidence.inc"
+
 static int window_read_post(AlertWindowRead *r) {
   sqlite3_stmt *st = NULL;
   const char *sql =
@@ -14484,7 +14510,11 @@ static int window_read_post(AlertWindowRead *r) {
       goto done;
     copy_s(previous, sizeof(previous), artifact);
     const char *suffix = artifact + strlen(r->owner);
-    if (!strcmp(suffix, ":alert_parent_context")) continue;
+    if (!strcmp(suffix, ":alert_parent_context")) {
+      if (r->scripts && (!fid || !raw || strcmp(status, "local_manifest") ||
+                         p0_script_trigger_ref(r, fid, raw))) goto done;
+      continue;
+    }
     const char *origin = legacy_context_source_identity(artifact);
     char expected[65];
     int64_t ts;
@@ -14499,7 +14529,7 @@ static int window_read_post(AlertWindowRead *r) {
       cJSON_Delete(event);
       goto done;
     }
-    rc = window_project_event(r, event, ts, fid, 0);
+    rc = r->scripts ? p0_script_post_ref(r, event, ts, fid) : window_project_event(r, event, ts, fid, 0);
     cJSON_Delete(event);
     if (rc) goto done;
   }

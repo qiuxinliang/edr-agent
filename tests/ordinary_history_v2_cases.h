@@ -339,21 +339,32 @@ static void history_v2_signed_input(void (*seed)(EdrBehaviorRecord *, const EdrC
   cJSON *request = fixture_object("payload.json", raw, sizeof(raw));
   const cJSON *cursor = cJSON_GetObjectItemCaseSensitive(request, "history_page");
   int first = cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(cursor, "consumed")) == 0;
-  assert(history_v2_exists(HISTORY_V2_DB) == !first);
-  assert(history_v2_exists(HISTORY_V2_DB ".ordinary-history") == !first);
+  const char *selection = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(cursor, "selection"));
+  int scripts = selection && !strcmp(selection, "p0_script_v1");
+  if (scripts) {
+    /* Created by the isolated native 4104 writer. Never seed a substitute. */
+    assert(history_v2_exists("ps4104-cache.db"));
+  } else {
+    assert(history_v2_exists(HISTORY_V2_DB) == !first);
+    assert(history_v2_exists(HISTORY_V2_DB ".ordinary-history") == !first);
+  }
   assert(!history_v2_exists("history-detail.json"));
   EdrConfig cfg = {0};
-  strcpy(cfg.agent.tenant_id, "tenant-cache");
-  strcpy(cfg.agent.endpoint_id, "ep-cache");
+  strcpy(cfg.agent.tenant_id, scripts ? "tenant-command-fact" : "tenant-cache");
+  strcpy(cfg.agent.endpoint_id, scripts ? "ep-command-fact" : "ep-cache");
   history_v2_configure(&cfg);
   configure_go_transport("transport.json", &cfg);
   EdrSoarCommandMeta meta = {0};
   const char *name = EDR_ORDINARY_HISTORY_COMMAND;
   const char *id = admit_go_fixture(job, request, raw, name, &meta);
-  assert(!strcmp(fixture_string(request, "alert_id"), "alert-cache"));
-  assert(!edr_local_evidence_cache_open_with_policy(HISTORY_V2_DB, 16, 1, 4));
-  history_v2_status(0, !first);
-  if (first) {
+  if (scripts) {
+    assert(!edr_local_evidence_cache_open("ps4104-cache.db", 16, 24));
+  } else {
+    assert(!strcmp(fixture_string(request, "alert_id"), "alert-cache"));
+    assert(!edr_local_evidence_cache_open_with_policy(HISTORY_V2_DB, 16, 1, 4));
+    history_v2_status(0, !first);
+  }
+  if (first && !scripts) {
     EdrBehaviorRecord *r = calloc(1, sizeof(*r));
     int64_t t = strtoll(fixture_string(request, "source_time_ns"), NULL, 10);
     assert(r && t > 270 * HISTORY_NS);
@@ -361,7 +372,7 @@ static void history_v2_signed_input(void (*seed)(EdrBehaviorRecord *, const EdrC
     free(r);
   }
   EdrCommandStateRecord *r = go_fixture_result(id, name, &meta);
-  if (!first) history_v2_status(0, 1);
+  if (!first && !scripts) history_v2_status(0, 1);
   post_go_fixture(r, &meta);
   assert(edr_command_executor_shutdown_timeout(1000));
   edr_local_evidence_cache_close();
@@ -655,6 +666,53 @@ static void history_signed_utf8(EVP_PKEY *key, EdrBehaviorRecord *r, EdrCommandS
   cJSON_Delete(request);
 }
 
+static void history_script_rejections(EVP_PKEY *key, const cJSON *request, int64_t t,
+                                      EdrCommandStateRecord *record) {
+  /* All of these time ranges would fit an ordinary grant. Both valid
+   * but unrelated identities must fail even when a preview is present. */
+  const char *fields[] = {"from_ns", "until_ns", "until_ns", "limit", "source_event_id",
+                          "process_creation_filetime_100ns"};
+  int64_t values[] = {t - 1, t, t + 120 * HISTORY_NS + 1};
+  for (int i = 0; i < 6; ++i) {
+    cJSON *bad = cJSON_Duplicate(request, 1);
+    assert(bad);
+    char alert[32];
+    snprintf(alert, sizeof(alert), "bad-script-%d", i);
+    history_v2_replace(bad, "alert_id", alert);
+    if (i < 3) {
+      char time[32];
+      snprintf(time, sizeof(time), "%lld", (long long)values[i]);
+      history_v2_replace(bad, fields[i], time);
+    } else if (i == 3) {
+      assert(cJSON_SetNumberValue(cJSON_GetObjectItemCaseSensitive(bad, fields[i]), 199) == 199);
+    } else {
+      history_v2_replace(bad, fields[i], i == 4 ? "another-source" : "133700000000000002");
+    }
+    cJSON_Delete(history_v2_run(key, bad, history_pilot_now_ms(), i < 4 ? 19 : 6, 0, NULL, record));
+    edr_command_cancel_end(record->command_id);
+    cJSON_Delete(bad);
+  }
+}
+
+/* An admitted script task cannot release other columns, a preview in
+ * place of the trigger, or a body beyond the normalized source capacity. */
+static void history_script_projection(const cJSON *receipt, const EdrCommandStateRecord *record) {
+  const char *fields[] = {"path", "old_path", "net_dst", "dns_query", "reg_key", "reg_op",
+                          "task_path", "logon_id", "source_event_id", "host_seq", "cmdline"};
+  char out[8197];
+  for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+    cJSON *changed = cJSON_Duplicate(receipt, 1);
+    cJSON *row = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(changed, "rows"), 0);
+    assert(row);
+    history_v2_replace(row, fields[i], !strcmp(fields[i], "cmdline") ? "" : "2");
+    char *wire = cJSON_PrintUnformatted(changed);
+    assert(wire && edr_command_result_project_detail(&record->result_authorization, EDR_ORDINARY_HISTORY_COMMAND,
+                                                     1, 0, wire, out, sizeof(out)) != 0);
+    cJSON_free(wire);
+    cJSON_Delete(changed);
+  }
+}
+
 /* Only for the private --p0-4104-sequence lab directory. Use the unique
  * recorded candidate, never a replacement row or a wall-clock PID lookup.
  * The alert ID belongs to the test analyst, not the source event. */
@@ -686,6 +744,12 @@ static void history_native_script(const char *mode, int64_t issued) {
   cJSON *request = history_v2_request(t, issued);
   history_v2_replace(request, "tenant_id", cfg.agent.tenant_id);
   history_v2_replace(request, "endpoint_id", cfg.agent.endpoint_id);
+  int scripts = !strncmp(mode, "p0-", 3);
+  if (scripts) {
+    mode += 3;
+    assert(cJSON_AddStringToObject(cJSON_GetObjectItemCaseSensitive(request, "history_page"),
+                                   "selection", "p0_script_v1"));
+  }
   int paged = !strcmp(mode, "paged-lab-4104-A") || !strcmp(mode, "paged-lab-4104-B");
   if (paged) mode += strlen("paged-");
   int cold = !strcmp(mode, "lab-4104-A") || !strcmp(mode, "lab-4104-B");
@@ -695,16 +759,22 @@ static void history_native_script(const char *mode, int64_t issued) {
   history_v2_replace(request, "process_creation_filetime_100ns", (const char *)sqlite3_column_text(st, 2));
   assert(cJSON_SetNumberValue(cJSON_GetObjectItemCaseSensitive(request, "pid"), pid) == pid);
   char decimal[32];
-  snprintf(decimal, sizeof(decimal), "%lld", (long long)(t - (int64_t)pre * HISTORY_NS));
+  snprintf(decimal, sizeof(decimal), "%lld", (long long)(scripts ? t : t - (int64_t)pre * HISTORY_NS));
   history_v2_replace(request, "from_ns", decimal);
-  snprintf(decimal, sizeof(decimal), "%lld", (long long)until);
+  /* Request the full allowed radius. The real owner's shorter post
+   * interval must exclude events that are valid only for ordinary recall. */
+  snprintf(decimal, sizeof(decimal), "%lld", (long long)(scripts ? t + 120 * HISTORY_NS : until));
   history_v2_replace(request, "until_ns", decimal);
   cJSON_Delete(manifest);
   assert(sqlite3_step(st) == SQLITE_DONE && !sqlite3_finalize(st) && !sqlite3_close(db));
 
   int expected = 0;
   int export_page = cold || !strcmp(mode, "encrypted");
-  if (!strcmp(mode, "recycled")) {
+  if (scripts && !strcmp(mode, "budget")) {
+    expected = 5;
+  } else if (scripts && !strcmp(mode, "incomplete")) {
+    expected = 6;
+  } else if (!strcmp(mode, "recycled")) {
     const char *birth = fixture_string(request, "process_creation_filetime_100ns");
     history_v2_replace(request, "process_creation_filetime_100ns", !strcmp(birth, "1") ? "2" : "1");
   } else if (!strcmp(mode, "other-endpoint")) {
@@ -722,14 +792,23 @@ static void history_native_script(const char *mode, int64_t issued) {
   EdrCommandStateRecord *record = calloc(1, sizeof(*record));
   assert(key && record);
   start_replay_executor();
+  if (scripts && paged && !strcmp(mode, "lab-4104-A")) history_script_rejections(key, request, t, record);
   cJSON *receipt = history_v2_run(key, request, issued, expected, export_page, NULL, record);
   if (paged) {
+    if (scripts) history_script_projection(receipt, record);
     /* Escaped whitespace forces the post-alert observation onto a second
      * page. Reopen the same writer's cache before signing the continuation. */
-    assert(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(receipt, "rows")) == 2 &&
+    assert(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(receipt, "rows")) == (scripts ? 1 : 2) &&
            cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(receipt, "integrity_errors")) == 0);
     history_v2_next(request, receipt, record);
     cJSON_Delete(receipt);
+    if (scripts) {
+      cJSON *bad = cJSON_Duplicate(request, 1);
+      assert(bad);
+      history_v2_replace(bad, "alert_id", "other-alert");
+      cJSON_Delete(history_v2_run(key, bad, history_pilot_now_ms(), 6, 0, NULL, record));
+      cJSON_Delete(bad);
+    }
     edr_local_evidence_cache_close();
     assert(!edr_local_evidence_cache_open(path, 16, 24));
     receipt = history_v2_run(key, request, history_pilot_now_ms(), 0, 2, NULL, record);

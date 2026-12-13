@@ -204,7 +204,8 @@ def check_cold_pair(writer, reader, start, snippet, baseline, mode, *, jobs=(), 
     return cold_sequence(writer, reader, records, mode, baseline=baseline, jobs=jobs, paged=paged)
 
 
-def cold_sequence(writer, reader, records, mode, *, baseline=None, jobs=(), paged=False, until=None):
+def cold_sequence(writer, reader, records, mode, *, baseline=None, jobs=(), paged=False, until=None,
+                  protected=False, failure=None):
     hit = len(records) - 2
     trigger = records[hit]
     ids = [r["event_id"] for r in records]
@@ -262,9 +263,19 @@ def cold_sequence(writer, reader, records, mode, *, baseline=None, jobs=(), page
         # without requiring an interrupted run to lose a particular row.
         if until is None:
             expected = [dict(baseline[i], host_seq=str(row[1])) for i, row in zip(positions, stored)]
+        if failure:
+            # The native harness checks the exact signed failure code and
+            # absence of rows. No fallback to the encrypted previews.
+            assert protected and failure in ("budget", "incomplete")
+            run = subprocess.run([reader, "--history-v2-native-script", "p0-" + failure], cwd=work, env=env,
+                                 timeout=25, capture_output=True)
+            assert not run.returncode and not list(work.glob("history-page-*.json")), failure
+            print(f"p0_script_v1 rejected={failure}")
+            return
         tasks = set()
+        prefix = ("p0-" if protected else "") + ("paged-" if paged else "")
         for label in ("lab-4104-A", "lab-4104-B"):
-            run = subprocess.run([reader, "--history-v2-native-script", "paged-" + label if paged else label], cwd=work, env=env,
+            run = subprocess.run([reader, "--history-v2-native-script", prefix + label], cwd=work, env=env,
                                  timeout=25, capture_output=True)
             assert not run.returncode, f"{mode} {label} reader exit={run.returncode}"
             envelope, receipt = signed_page(work, tasks, 1)
@@ -275,7 +286,7 @@ def cold_sequence(writer, reader, records, mode, *, baseline=None, jobs=(), page
                 assert scope[field] == trigger[field]
             rows = receipt["rows"]
             if paged:
-                assert receipt["output_truncated"] is True and len(rows) == 2
+                assert receipt["output_truncated"] is True and len(rows) == (1 if protected else 2)
                 # Reconstruct the exact signed continuation from the first
                 # receipt bytes. The rest of the grant must remain unchanged.
                 cursor = dict(scope["history_page"], consumed=len(rows), after_first_ns=rows[-1]["first_ns"],
@@ -292,12 +303,23 @@ def cold_sequence(writer, reader, records, mode, *, baseline=None, jobs=(), page
                 print(f"paged={label} detail_bytes={sizes} merged={len(rows)}")
             assert not receipt["output_truncated"]
             if until is not None:
-                assert (scope["tenant_id"], scope["endpoint_id"]) == owner and scope["until_ns"] == str(until)
+                assert (scope["tenant_id"], scope["endpoint_id"]) == owner
+                if protected:
+                    assert scope["history_page"]["selection"] == "p0_script_v1"
+                    assert scope["from_ns"] == trigger["event_time_ns"]
+                    assert int(scope["until_ns"]) == int(scope["source_time_ns"]) + 120 * 10**9
+                else:
+                    assert scope["until_ns"] == str(until)
                 assert len(rows) == len(visible)
-                for row, (source, seq) in zip(rows, visible):
-                    assert row["host_seq"] == seq and row["source_event_id"] == source["event_id"]
+                for index, (row, (source, seq)) in enumerate(zip(rows, visible), 1):
+                    assert row["host_seq"] == (str(index) if protected else seq)
+                    assert row["source_event_id"] == source["event_id"]
                     assert row["first_ns"] == row["last_ns"] == source["event_time_ns"]
                     assert row["type"] == 40 and row["count"] == 1 and row["cmdline"] == source["script_snippet"]
+                    if protected:
+                        assert row["net_dport"] == 0 and len(row) == 16
+                        for field in ("path", "old_path", "net_dst", "dns_query", "reg_key", "reg_op", "task_path", "logon_id"):
+                            assert row[field] == ""
                 if label == "lab-4104-A":
                     # The second signed grant must also agree on every
                     # remaining field, including the exact row order.
@@ -313,7 +335,7 @@ def cold_sequence(writer, reader, records, mode, *, baseline=None, jobs=(), page
             assert rows == expected
         assert len(tasks) == (4 if paged else 2)
         preview = next((len(r["cmdline"].encode()) for r in rows if r["source_event_id"] == ids[hit]), 0)
-        print(f"{mode} committed={positions} signed={len(tasks)} rows={len(rows)} preview={preview}")
+        print(f"{mode} committed={positions} signed={len(tasks)} rows={len(rows)} preview={preview} protected={protected}")
         return batches, hashes, rows
 
 
@@ -368,6 +390,27 @@ def main(writer, reader):
     for delta in (0, 1):
         post = observation(until + delta, 2, 64)
         cold_sequence(writer, reader, [trigger, post], "lab-trigger", until=until)
+
+    # Enable retention before the first native emission. A 120 s signed
+    # grant cannot expand the actual 60 s owner. Both bodies exceed 2048 B.
+    trigger = dict(trigger, script_snippet=long)
+    for delta in (0, 1):
+        post = observation(until + delta, 2, 64)
+        post["script_snippet"] = script_snippet("# maintenance".ljust(2048, "x") + " job=bravo", 3)
+        cold_sequence(writer, reader, [trigger, post], "lab-start", protected=True, until=until)
+
+    # Each maximum-size body fits a single page. JSON escaping can make
+    # even one complete row exceed the same signed budget.
+    body = "# " + "x" * 62 + MARKER
+    trigger["script_snippet"] = script_snippet(body.ljust(3998, "x"), 2)
+    post = observation(until, 2, 64)
+    post["script_snippet"] = script_snippet("# maintenance".ljust(3998, "y"), 3)
+    assert len(trigger["script_snippet"]) == len(post["script_snippet"]) == 4095
+    cold_sequence(writer, reader, [trigger, post], "lab-start", protected=True, until=until, paged=True)
+    partial = dict(post, source_truncated_fields="script_snippet")
+    cold_sequence(writer, reader, [trigger, partial], "lab-start", protected=True, until=until, failure="incomplete")
+    trigger["script_snippet"] = script_snippet(body.ljust(3998, "\t"), 2)
+    cold_sequence(writer, reader, [trigger, post], "lab-start", protected=True, until=until, failure="budget")
 
     # Swap only the two non-trigger job labels. Observe whether either
     # the delivered batch IDs or the signed investigation can tell them apart.

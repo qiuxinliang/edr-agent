@@ -8,6 +8,7 @@
 #define EDR_HAVE_FIELD_AES_GCM 1
 #endif
 #if !defined(_WIN32)
+#include <fcntl.h>
 #include <sys/stat.h>
 #endif
 
@@ -68,7 +69,24 @@ static int evidence_field_crypto_enabled(void) {
 }
 
 #if defined(EDR_HAVE_FIELD_AES_GCM)
-static int evidence_field_crypto_ensure_key_locked(void) {
+/* A missing file is not permission to rotate the key of existing protected
+ * scripts. No key creation on a read, failed open, or ambiguous inventory. */
+static int evidence_field_key_can_create(int allow_create) {
+  if (!allow_create || errno != ENOENT || !s_db) return 0;
+  sqlite3_stmt *st = NULL;
+  int rc = sqlite3_prepare_v2(s_db, "SELECT 1 FROM sqlite_master WHERE type='table' "
+                              "AND name='p0_script_evidence'", -1, &st, NULL);
+  if (rc == SQLITE_OK) rc = sqlite3_step(st);
+  sqlite3_finalize(st);
+  if (rc != SQLITE_ROW) return rc == SQLITE_DONE;
+  st = NULL;
+  rc = sqlite3_prepare_v2(s_db, "SELECT 1 FROM p0_script_evidence LIMIT 1", -1, &st, NULL);
+  if (rc == SQLITE_OK) rc = sqlite3_step(st);
+  sqlite3_finalize(st);
+  return rc == SQLITE_DONE;
+}
+
+static int evidence_field_crypto_load_key_locked(int allow_create) {
   if (s_field_crypto.key_state != 0) return s_field_crypto.key_state;
   const char *hex = getenv("EDR_EVIDENCE_FIELD_KEY_HEX");
   if (hex && hex[0] != '\0') {
@@ -90,7 +108,8 @@ static int evidence_field_crypto_ensure_key_locked(void) {
   if (rf) {
     uint8_t blob[4096];
     size_t n = fread(blob, 1, sizeof(blob), rf);
-    fclose(rf);
+    if (ferror(rf) || !feof(rf)) n = 0;
+    if (fclose(rf)) n = 0;
     DATA_BLOB in_blob = {(DWORD)n, blob};
     DATA_BLOB out_blob = {0, NULL};
     if (n > 0u && CryptUnprotectData(&in_blob, NULL, NULL, NULL, NULL, 0, &out_blob)) {
@@ -107,25 +126,23 @@ static int evidence_field_crypto_ensure_key_locked(void) {
     s_field_crypto.key_state = -1;
     return -1;
   }
-#if defined(EDR_HAVE_FIELD_AES_GCM)
-  if (RAND_bytes(s_field_crypto.key, 32) == 1) {
+  if (evidence_field_key_can_create(allow_create) && RAND_bytes(s_field_crypto.key, 32) == 1) {
     DATA_BLOB in_blob = {32u, s_field_crypto.key};
     DATA_BLOB out_blob = {0, NULL};
     if (CryptProtectData(&in_blob, L"edr-evidence-field-key", NULL, NULL, NULL,
                          CRYPTPROTECT_LOCAL_MACHINE, &out_blob)) {
-      FILE *wf = fopen(key_path, "wb");
-      if (wf) {
-        (void)fwrite(out_blob.pbData, 1, out_blob.cbData, wf);
-        fclose(wf);
+      HANDLE file = CreateFileA(key_path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+      int saved = 0;
+      if (file != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        saved = WriteFile(file, out_blob.pbData, out_blob.cbData, &written, NULL) &&
+                written == out_blob.cbData && FlushFileBuffers(file);
+        if (!CloseHandle(file)) saved = 0;
       }
       LocalFree(out_blob.pbData);
-      s_field_crypto.key_state = 1;
-      return 1;
+      if (saved) return s_field_crypto.key_state = 1;
     }
   }
-#endif
-  s_field_crypto.key_state = -1;
-  return -1;
 #else
   char key_path[sizeof(s_status.path) + 16];
   snprintf(key_path, sizeof(key_path), "%s.key", s_status.path);
@@ -133,7 +150,8 @@ static int evidence_field_crypto_ensure_key_locked(void) {
   if (rf) {
     char buf[80] = {0};
     size_t n = fread(buf, 1, sizeof(buf) - 1u, rf);
-    fclose(rf);
+    if (ferror(rf) || !feof(rf)) n = 0;
+    if (fclose(rf)) n = 0;
     while (n > 0u && (buf[n - 1u] == '\n' || buf[n - 1u] == '\r' || buf[n - 1u] == ' ')) {
       buf[--n] = '\0';
     }
@@ -144,23 +162,27 @@ static int evidence_field_crypto_ensure_key_locked(void) {
     s_field_crypto.key_state = -1;
     return -1;
   }
-#if defined(EDR_HAVE_FIELD_AES_GCM)
-  if (RAND_bytes(s_field_crypto.key, 32) == 1) {
-    FILE *wf = fopen(key_path, "wb");
-    if (wf) {
+  if (evidence_field_key_can_create(allow_create) && RAND_bytes(s_field_crypto.key, 32) == 1) {
+    int fd = open(key_path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd >= 0) {
       char khex[65];
       hex_encode_bytes(s_field_crypto.key, 32u, khex);
-      fprintf(wf, "%s\n", khex);
-      fclose(wf);
-      (void)chmod(key_path, 0600);
-      s_field_crypto.key_state = 1;
-      return 1;
+      khex[64] = '\n';
+      int saved = write(fd, khex, sizeof(khex)) == (ssize_t)sizeof(khex) && fsync(fd) == 0;
+      OPENSSL_cleanse(khex, sizeof(khex));
+      if (close(fd)) saved = 0;
+      if (saved) return s_field_crypto.key_state = 1;
     }
   }
 #endif
+  OPENSSL_cleanse(s_field_crypto.key, sizeof(s_field_crypto.key));
+  set_error("evidence field key unavailable; existing ciphertext preserved");
   s_field_crypto.key_state = -1;
   return -1;
-#endif
+}
+
+static int evidence_field_crypto_ensure_key_locked(void) {
+  return evidence_field_crypto_load_key_locked(1);
 }
 #endif
 

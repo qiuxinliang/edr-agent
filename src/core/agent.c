@@ -1854,12 +1854,14 @@ static int edr_agent_capability_manifest_json(const EdrAgent *agent,
       http_rt && http_rt->alert_window_transport_ready ? "healthy" : "unavailable";
   /* Do not offer paging to an old or disabled history store. A lazy reopen
    * requires a verified, existing store and the same protected transport. */
-  const char *history_capability = "";
-  if (windows_native && public_key_configured && !strcmp(window_runtime, "healthy") && evidence_status) {
-    if (evidence_status->ordinary_history_open)
-      history_capability = "\"" EDR_ORDINARY_HISTORY_COMMAND "\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":true,\"runtime_status\":\"healthy\",\"history_edges_v1\":true},";
-    else if (evidence_status->ordinary_history_idle)
-      history_capability = "\"" EDR_ORDINARY_HISTORY_COMMAND "\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":true,\"runtime_status\":\"idle\",\"history_edges_v1\":true},";
+  char history_capability[256] = "";
+  if (windows_native && public_key_configured && !strcmp(window_runtime, "healthy") && evidence_status &&
+      (evidence_status->ordinary_history_open || evidence_status->ordinary_history_idle)) {
+    snprintf(history_capability, sizeof(history_capability),
+             "\"" EDR_ORDINARY_HISTORY_COMMAND "\":{\"code_supported\":true,\"build_supported\":true,"
+             "\"policy_enabled\":true,\"runtime_status\":\"%s\",\"history_edges_v1\":true%s},",
+             evidence_status->ordinary_history_open ? "healthy" : "idle",
+             evidence_status->p0_script_available ? ",\"p0_script_v1\":true" : "");
   }
   char agent_update_script[4096];
   EdrAgentUpdateRuntimeInfo agent_update_info;

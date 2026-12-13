@@ -20,10 +20,13 @@ static cJSON *result_ordinary_page(const cJSON *root, const cJSON *contract,
       !edr_window_hex(snapshot, 64) || (page.consumed && strcmp(snapshot, page.snapshot_sha256)) ||
       !cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(root, "absence_is_evidence")) ||
       !result_integer(root, "integrity_errors", 0, 0, NULL) || !cJSON_IsBool(cut) || !cJSON_IsArray(rows) ||
-      (!rows->child && (page.consumed || cJSON_IsTrue(cut))) ||
+      (!rows->child && (page.p0_script_v1 || page.consumed || cJSON_IsTrue(cut))) ||
+      (page.p0_script_v1 && cJSON_IsTrue(cut) &&
+       (uint32_t)cJSON_GetArraySize(rows) == page.scope.limit - page.consumed) ||
       (uint32_t)cJSON_GetArraySize(rows) > page.scope.limit - page.consumed) return NULL;
 
   uint64_t previous_first = (uint64_t)page.after_first_ns, previous_seq = page.after_host_seq;
+  uint64_t next_seq = page.consumed + 1u;
   const cJSON *row;
   cJSON_ArrayForEach(row, rows) {
     static const struct { const char *key; size_t cap; } fields[] = {
@@ -43,7 +46,25 @@ static cJSON *result_ordinary_page(const cJSON *root, const cJSON *contract,
         !result_integer(row, "net_dport", 0, UINT16_MAX, NULL)) return NULL;
     for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
       const char *text = window_string(row, fields[i].key);
-      if (!text || strlen(text) >= fields[i].cap) return NULL;
+      size_t cap = fields[i].cap;
+      if (page.p0_script_v1) {
+        if (!strcmp(fields[i].key, "cmdline")) cap = sizeof(((EdrBehaviorRecord *)0)->script_snippet);
+        else if (strcmp(fields[i].key, "source_event_id")) cap = 1;
+      }
+      if (!text || strlen(text) >= cap) return NULL;
+    }
+    if (page.p0_script_v1) {
+      const char *source = window_string(row, "source_event_id");
+      const char *script = window_string(row, "cmdline");
+      if (type != EDR_EVENT_SCRIPT_POWERSHELL || last != first || seq != next_seq++ ||
+          !window_identifier(source, EDR_BR_ID_LEN - 1u) || !*script || !strncmp(script, "enc:v1:", 7) ||
+          !strcmp(script, "[ENCRYPTED_INTEGRITY_ERROR]") || !strcmp(script, "[ENCRYPTED_CRYPTO_UNAVAILABLE]") ||
+          !result_integer(row, "count", 1, 1, NULL) || !result_integer(row, "net_dport", 0, 0, NULL) ||
+          (seq == 1 ? first != (uint64_t)page.scope.source_time_ns || strcmp(source, page.scope.source_event_id)
+                    : first <= (uint64_t)page.scope.source_time_ns || !strcmp(source, page.scope.source_event_id)))
+        return NULL;
+      for (const cJSON *seen = rows->child; seen != row; seen = seen->next)
+        if (!strcmp(source, window_string(seen, "source_event_id"))) return NULL;
     }
     previous_first = first;
     previous_seq = seq;

@@ -2499,6 +2499,10 @@ if(SQLite3_FOUND AND OpenSSL_FOUND)
       ${CMAKE_CURRENT_SOURCE_DIR}/test_p0_script_markers.py
       $<TARGET_FILE:test_command_fact_transport> $<TARGET_FILE:test_alert_window_signed_replay>)
     set_tests_properties(p0_script_marker_recall PROPERTIES TIMEOUT 90)
+    add_test(NAME p0_script_evidence COMMAND ${Python3_EXECUTABLE} -B -c
+      "import os,subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run([sys.argv[1], '--p0-script-evidence'],cwd=d.name,env={k:v for k,v in os.environ.items() if not k.startswith('EDR_')},check=True)"
+      $<TARGET_FILE:test_command_fact_transport>)
+    set_tests_properties(p0_script_evidence PROPERTIES TIMEOUT 30)
   endif()
   if(EDR_TEST_HISTORY_SEGMENTS)
     # Keep experiment definitions off the installed Agent. A stock SQLite

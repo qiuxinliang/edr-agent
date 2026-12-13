@@ -279,6 +279,7 @@ typedef struct {
   char last_error[160];
   int ordinary_history_open; /* Open and initialized, not merely configured. */
   int ordinary_history_idle; /* Existing sidecar passed the read-only startup probe. */
+  int p0_script_available; /* Encrypted script evidence available to the signed owner reader. */
 } EdrEvidenceCacheStatus;
 
 /* SQLite readers must use this view for artifact delivery. It preserves the
@@ -445,6 +446,8 @@ typedef struct {
   const char *snapshot_sha256, *previous_task_id, *previous_result_sha256;
   /* Opt-in, signed pre-window selection. Zero preserves the original prefix. */
   int edges_v1;
+  /* Select only protected trigger and linked post scripts. Never use the ordinary table. */
+  int p0_script_v1;
 } EdrOrdinaryHistoryPageQuery;
 
 int edr_local_evidence_cache_query_ordinary_history_page_json(

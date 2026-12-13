@@ -800,12 +800,13 @@ static int ordinary_page_begin(const EdrOrdinaryHistoryPageQuery *page, AlertWin
   edr_sha256_init(hash);
   candidate_digest_text(hash, "edr.ordinary-history.v2");
   candidate_digest_text(hash, frozen);
-  if (page->edges_v1) candidate_digest_text(hash, "edges_v1");
+  const char *selection = page->edges_v1 ? "edges_v1" : page->p0_script_v1 ? "p0_script_v1" : NULL;
+  if (selection) candidate_digest_text(hash, selection);
   cJSON_free(frozen);
   candidate_digest_u64(hash, (uint64_t)page->expires_unix_ms);
   cJSON *cursor = cJSON_AddObjectToObject(scope, "history_page");
   if (!cursor || !manifest_add_u64_text(cursor, "expires_unix_ms", (uint64_t)page->expires_unix_ms) ||
-      (page->edges_v1 && !manifest_add_text(cursor, "selection", "edges_v1")) ||
+      (selection && !manifest_add_text(cursor, "selection", selection)) ||
       !manifest_add_u64(cursor, "consumed", page->consumed) ||
       !manifest_add_u64_text(cursor, "after_first_ns", (uint64_t)page->after_first_ns) ||
       !manifest_add_u64_text(cursor, "after_host_seq", page->after_host_seq) ||
@@ -851,6 +852,81 @@ static int ordinary_page_storage_row(sqlite3_stmt *st, int64_t prior, uint64_t s
          count > 0 && count <= UINT32_MAX && port >= 0 && port <= UINT16_MAX;
 }
 
+/* Consume one complete row. Hash the entire authorized sequence even after
+ * the first byte cut. Header accounting may shorten the prefix further. */
+static int ordinary_page_append(cJSON *rows, cJSON *row, EdrSha256Ctx *hash, int consumed,
+                                size_t *remaining, int *byte_cut) {
+  char *text = cJSON_PrintUnformatted(row);
+  if (!text) { cJSON_Delete(row); return 0; }
+  candidate_digest_text(hash, text);
+  size_t bytes = strlen(text);
+  cJSON_free(text);
+  if (!consumed && bytes >= *remaining) *byte_cut = 1;
+  if (consumed || *byte_cut) {
+    cJSON_Delete(row);
+    return 1;
+  }
+  *remaining -= bytes;
+  if (cJSON_AddItemToArray(rows, row)) return 1;
+  cJSON_Delete(row);
+  return 0;
+}
+
+typedef struct {
+  const EdrOrdinaryHistoryPageQuery *page;
+  cJSON *rows;
+  EdrSha256Ctx *hash;
+  size_t remaining;
+  uint64_t prior;
+  uint32_t scanned;
+  int byte_cut;
+} OrdinaryScriptCursor;
+
+/* Take ownership of one decrypted row. Only the current page stays live
+ * while the storage reader authenticates the rest of the selection. */
+static int ordinary_script_emit(void *context, cJSON *row) {
+  OrdinaryScriptCursor *cursor = context;
+  const EdrOrdinaryHistoryPageQuery *page = cursor->page;
+  const EdrAlertWindowQuery *q = &page->scope;
+  uint64_t first, seq;
+  const char *id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(row, "source_event_id"));
+  if (++cursor->scanned > q->limit || !id || !*id ||
+      !sqlite_decimal_u64(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(row, "first_ns")), &first) ||
+      !sqlite_decimal_u64(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(row, "host_seq")), &seq) ||
+      seq != cursor->scanned || first < cursor->prior || first > (uint64_t)q->until_ns ||
+      (seq == 1 ? first != (uint64_t)q->source_time_ns || strcmp(id, q->source_event_id)
+                : first <= (uint64_t)q->source_time_ns || !strcmp(id, q->source_event_id)) ||
+      (seq == page->consumed && first != (uint64_t)page->after_first_ns)) {
+    cJSON_Delete(row);
+    return EDR_PARENT_CONTEXT_ERROR_INTEGRITY;
+  }
+  cursor->prior = first;
+  return ordinary_page_append(cursor->rows, row, cursor->hash, seq <= page->consumed,
+                              &cursor->remaining, &cursor->byte_cut) ? 0 : EDR_PARENT_CONTEXT_ERROR_STORAGE;
+}
+
+/* Read the owner, protected trigger and linked observations together from
+ * the main cache. A missing case must never become an ordinary-history scan. */
+static int ordinary_script_page_locked(OrdinaryScriptCursor *cursor, AlertWindowRead *read) {
+  const EdrAlertWindowQuery *q = &cursor->page->scope;
+  read->query = q;
+  read->rows = cursor->rows;
+  sqlite_u64_decimal(q->process_start_key, read->start);
+  sqlite_u64_decimal(q->process_creation_filetime_100ns, read->birth);
+  int rc = EDR_PARENT_CONTEXT_ERROR_STORAGE;
+  sqlite3_progress_handler(s_db, 1000, alert_window_interrupted, read);
+  int transaction = !exec_sql("BEGIN;");
+  if (transaction) {
+    rc = p0_script_rows_locked(cursor->page, read, cursor->hash, ordinary_script_emit, cursor);
+    if (!rc && !cursor->scanned) rc = EDR_PARENT_CONTEXT_ERROR_INTEGRITY;
+    if (!rc && !exec_sql("COMMIT;")) transaction = 0;
+    else if (!rc) rc = EDR_PARENT_CONTEXT_ERROR_STORAGE;
+  }
+  sqlite3_progress_handler(s_db, 0, NULL, NULL);
+  if (transaction) sqlite_rollback_silent();
+  return rc;
+}
+
 static int ordinary_history_query_json(
     const char *tenant_id, const char *endpoint_id, uint32_t pid,
     uint64_t process_start_key, uint64_t process_creation_filetime_100ns,
@@ -878,10 +954,21 @@ static int ordinary_history_query_json(
   sqlite3 *db = NULL;
   sqlite3_stmt *st = NULL;
   int rc = EDR_PARENT_CONTEXT_ERROR_STORAGE;
+  int truncated = 0, byte_cut = 0, omitted = 0, step;
+  uint32_t integrity_errors = 0u, scanned = 0;
+  size_t remaining = cap;
   if (page) {
     int start = ordinary_page_begin(page, &read, &hash, root);
     if (start) { cJSON_Delete(root); return start; }
     if (!s_db || !s_status.db_open || !ordinary_history_enabled()) goto finish;
+    if (page->p0_script_v1) {
+      OrdinaryScriptCursor cursor = {page, rows, &hash, cap, 0, 0, 0};
+      int status = ordinary_script_page_locked(&cursor, &read);
+      if (status) { rc = status; goto finish; }
+      scanned = cursor.scanned;
+      byte_cut = cursor.byte_cut;
+      goto snapshot;
+    }
   } else {
     evidence_cache_lock();
     if (!ordinary_history_ensure_open_locked()) goto finish;
@@ -935,11 +1022,8 @@ static int ordinary_history_query_json(
       (edges && sqlite3_bind_text(st, 9, page->scope.source_event_id, -1, SQLITE_TRANSIENT) != SQLITE_OK))
     goto finish;
 
-  int truncated = 0, byte_cut = 0, omitted = 0, step;
-  uint32_t integrity_errors = 0u, scanned = 0;
   int64_t prior_first = 0;
   uint64_t prior_seq = 0;
-  size_t retained_bytes = 0;
   while ((step = sqlite3_step(st)) == SQLITE_ROW) {
     if (scanned >= limit) {
       truncated = 1;
@@ -1018,22 +1102,8 @@ static int ordinary_history_query_json(
       goto finish;
     }
     if (page) {
-      char *text = cJSON_PrintUnformatted(row);
-      if (!text) { cJSON_Delete(row); goto finish; }
-      candidate_digest_text(&hash, text);
-      size_t bytes = strlen(text);
-      cJSON_free(text);
-      if (scanned <= page->consumed) { cJSON_Delete(row); continue; }
-      /* Keep one page at most. Never skip an oversized row to fit a later
-       * smaller one. Final header accounting below trims any residual excess. */
-      if (byte_cut || bytes >= cap - retained_bytes) {
-        byte_cut = 1;
-        cJSON_Delete(row);
-        continue;
-      }
-      retained_bytes += bytes;
-    }
-    if (!cJSON_AddItemToArray(rows, row)) { cJSON_Delete(row); goto finish; }
+      if (!ordinary_page_append(rows, row, &hash, scanned <= page->consumed, &remaining, &byte_cut)) goto finish;
+    } else if (!cJSON_AddItemToArray(rows, row)) { cJSON_Delete(row); goto finish; }
   }
   /* Only limit+1 can exit before SQLITE_DONE. Byte cuts still verify the
    * remaining authorized rows and cannot mask a failed step or GCM tag. */
@@ -1049,6 +1119,7 @@ static int ordinary_history_query_json(
     rc = EDR_PARENT_CONTEXT_ERROR_INTEGRITY;
     goto finish;
   }
+snapshot:
   if (page) {
     uint8_t digest[EDR_SHA256_DIGEST_LEN];
     char snapshot[65];
@@ -1155,6 +1226,12 @@ int edr_local_evidence_cache_query_ordinary_history_page_json(
       q->from_ns > q->source_time_ns || q->source_time_ns > q->until_ns ||
       (page->edges_v1 && (page->edges_v1 != 1 || q->until_ns != q->source_time_ns ||
                           q->from_ns >= q->source_time_ns || q->limit != 200)) ||
+      (page->p0_script_v1 && (page->p0_script_v1 != 1 || page->edges_v1 || q->from_ns <= 0 ||
+                              q->from_ns != q->source_time_ns || q->until_ns <= q->source_time_ns ||
+                              q->until_ns - q->source_time_ns > INT64_C(120000000000) || q->limit != 200 ||
+                              page->after_host_seq != page->consumed ||
+                              (page->consumed == 1 && page->after_first_ns != q->source_time_ns) ||
+                              (page->consumed > 1 && page->after_first_ns <= q->source_time_ns))) ||
       q->expires_unix_ms > page->expires_unix_ms || page->consumed >= q->limit ||
       q->max_bytes < 512 || q->max_bytes > EDR_ALERT_WINDOW_RESULT_LIMIT || cap <= q->max_bytes ||
       !page->snapshot_sha256 || !page->previous_task_id || !page->previous_result_sha256)
