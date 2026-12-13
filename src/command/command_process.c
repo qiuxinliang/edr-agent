@@ -9,6 +9,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <tlhelp32.h>
+#endif
 
 int edr_ransom_auto_response_enabled(void) {
   const char *value = getenv("EDR_RANSOM_AUTO_ISOLATE");
@@ -87,6 +91,207 @@ EdrCommandExecutionStatus edr_command_kill_process(const char *id,
       denied ? 7 : 4, reason[0] ? reason : "process_termination_unverified");
 }
 
+static EdrProcessTreeEnumFn s_tree_enum_test_fn = NULL;
+
+void edr_command_set_tree_enumerator_for_test(EdrProcessTreeEnumFn fn) {
+  s_tree_enum_test_fn = fn;
+}
+
+static size_t append_tree_node_unique(EdrProcessTreeNodeSpec *nodes, size_t count, size_t max_nodes,
+                                      uint32_t pid, uint64_t creation) {
+  if (count >= max_nodes || !pid || !creation) return count;
+  for (size_t i = 0u; i < count; i++) {
+    if (nodes[i].pid == pid && nodes[i].process_creation_filetime_100ns == creation) return count;
+  }
+  nodes[count].pid = pid;
+  nodes[count].process_creation_filetime_100ns = creation;
+  return count + 1u;
+}
+
+#ifdef _WIN32
+static size_t discover_windows_tree(uint32_t root_pid, uint64_t root_creation,
+                                    EdrProcessTreeNodeSpec *nodes, size_t count, size_t max_nodes) {
+  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snap == INVALID_HANDLE_VALUE) return count;
+  typedef struct {
+    uint32_t pid;
+    uint32_t ppid;
+    uint64_t creation;
+  } ProcEntry;
+  ProcEntry entries[512];
+  size_t n_entries = 0u;
+  PROCESSENTRY32W pe;
+  memset(&pe, 0, sizeof(pe));
+  pe.dwSize = sizeof(pe);
+  if (Process32FirstW(snap, &pe)) {
+    do {
+      if (n_entries >= 512u) break;
+      if (pe.th32ProcessID <= 4u) continue;
+      uint64_t ctime = 0u;
+      HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+      if (h) {
+        EdrLiveProcessGeneration live = {0};
+        if (edr_process_generation_query_live(h, &live, NULL, 0) && live.pid == pe.th32ProcessID)
+          ctime = live.creation_filetime_100ns;
+        CloseHandle(h);
+      }
+      entries[n_entries].pid = (uint32_t)pe.th32ProcessID;
+      entries[n_entries].ppid = (uint32_t)pe.th32ParentProcessID;
+      entries[n_entries].creation = ctime;
+      n_entries++;
+    } while (Process32NextW(snap, &pe));
+  }
+  CloseHandle(snap);
+
+  /* BFS downward from root_pid ensuring child creation >= parent creation to avoid PID reuse. */
+  size_t scan_idx = 0u;
+  while (scan_idx < count && count < max_nodes) {
+    uint32_t cur_pid = nodes[scan_idx].pid;
+    uint64_t cur_ctime = nodes[scan_idx].process_creation_filetime_100ns;
+    for (size_t i = 0u; i < n_entries && count < max_nodes; i++) {
+      if (entries[i].ppid == cur_pid && entries[i].creation >= cur_ctime && entries[i].creation >= root_creation) {
+        count = append_tree_node_unique(nodes, count, max_nodes, entries[i].pid, entries[i].creation);
+      }
+    }
+    scan_idx++;
+  }
+  return count;
+}
+#endif
+
+static EdrCommandExecutionStatus tree_result(const char *id, const EdrSoarCommandMeta *meta,
+    uint32_t root_pid, uint64_t creation, size_t killed, size_t failed, size_t skipped,
+    EdrCommandExecutionStatus status, int exit_code, const char *reason) {
+  char detail[768];
+  int verified = (status == EdrCmdExecOk && killed > 0u && failed == 0u);
+  snprintf(detail, sizeof(detail),
+      "{\"schema\":\"edr.process_tree_response.v1\",\"action\":\"kill_process_tree\","
+      "\"root_pid\":%u,\"process_creation_filetime_100ns\":\"%llu\","
+      "\"killed_count\":%zu,\"failed_count\":%zu,\"skipped_count\":%zu,"
+      "\"reason\":\"%s\",\"enforcement_verified\":%s}",
+      (unsigned)root_pid, (unsigned long long)creation, killed, failed, skipped,
+      reason ? reason : "", verified ? "true" : "false");
+  int persisted = edr_command_emit_always_typed_status(id, "kill_process_tree", meta, status, exit_code, detail,
+      exit_code == 130 ? "cancelled" : status == EdrCmdExecOk ? "ok" : status == EdrCmdExecRejected ? "denied" : "failed");
+  return persisted == 0 ? status : EdrCmdExecFailed;
+}
+
+EdrCommandExecutionStatus edr_command_kill_process_tree(const char *id,
+    const uint8_t *payload, size_t payload_len, const EdrSoarCommandMeta *meta) {
+  uint32_t root_pid = 0u;
+  uint64_t root_creation = 0u;
+  size_t max_nodes = 64u;
+  EdrProcessTreeNodeSpec nodes[64];
+  memset(nodes, 0, sizeof(nodes));
+  size_t node_count = 0u;
+
+  cJSON *root = payload ? cJSON_ParseWithLength((const char *)payload, payload_len) : NULL;
+  const cJSON *pid_val = cJSON_GetObjectItemCaseSensitive(root, "pid");
+  const cJSON *crt_val = cJSON_GetObjectItemCaseSensitive(root, "process_creation_filetime_100ns");
+  const cJSON *max_val = cJSON_GetObjectItemCaseSensitive(root, "max_nodes");
+  const cJSON *desc = cJSON_GetObjectItemCaseSensitive(root, "descendants");
+
+  if (cJSON_IsNumber(pid_val) && pid_val->valuedouble > 0 &&
+      pid_val->valuedouble <= 2147483647.0 &&
+      (double)(uint32_t)pid_val->valuedouble == pid_val->valuedouble) {
+    root_pid = (uint32_t)pid_val->valuedouble;
+  }
+  if (cJSON_IsString(crt_val) && crt_val->valuestring[0] &&
+      strspn(crt_val->valuestring, "0123456789") == strlen(crt_val->valuestring)) {
+    errno = 0;
+    root_creation = strtoull(crt_val->valuestring, NULL, 10);
+    if (errno) root_creation = 0u;
+  }
+  if (cJSON_IsNumber(max_val) && max_val->valuedouble >= 1 && max_val->valuedouble <= 64) {
+    max_nodes = (size_t)max_val->valuedouble;
+  }
+  node_count = append_tree_node_unique(nodes, node_count, max_nodes, root_pid, root_creation);
+  if (cJSON_IsArray(desc)) {
+    const cJSON *item = NULL;
+    cJSON_ArrayForEach(item, desc) {
+      if (node_count >= max_nodes) break;
+      const cJSON *dp = cJSON_GetObjectItemCaseSensitive(item, "pid");
+      const cJSON *dc = cJSON_GetObjectItemCaseSensitive(item, "process_creation_filetime_100ns");
+      uint32_t c_pid = 0u;
+      uint64_t c_crt = 0u;
+      if (cJSON_IsNumber(dp) && dp->valuedouble > 0 && dp->valuedouble <= 2147483647.0) {
+        c_pid = (uint32_t)dp->valuedouble;
+      }
+      if (cJSON_IsString(dc) && dc->valuestring[0] &&
+          strspn(dc->valuestring, "0123456789") == strlen(dc->valuestring)) {
+        c_crt = strtoull(dc->valuestring, NULL, 10);
+      }
+      node_count = append_tree_node_unique(nodes, node_count, max_nodes, c_pid, c_crt);
+    }
+  }
+  cJSON_Delete(root);
+
+  if (!root_pid || !root_creation) {
+    return tree_result(id, meta, root_pid, root_creation, 0u, 0u, 0u,
+                       EdrCmdExecRejected, 2, "observed_process_identity_required");
+  }
+  if (!edr_command_dangerous_enabled()) {
+    return tree_result(id, meta, root_pid, root_creation, 0u, 0u, 0u,
+                       EdrCmdExecRejected, 1, "policy_disabled");
+  }
+  if (root_pid <= 4u || !edr_command_kill_pid_allowed((long)root_pid)) {
+    return tree_result(id, meta, root_pid, root_creation, 0u, 0u, 1u,
+                       EdrCmdExecRejected, 7, "protected_or_disallowed_process");
+  }
+
+  if (s_tree_enum_test_fn) {
+    EdrProcessTreeNodeSpec extra[64];
+    size_t n_extra = s_tree_enum_test_fn(root_pid, root_creation, extra, 64u);
+    for (size_t i = 0u; i < n_extra && node_count < max_nodes; i++) {
+      node_count = append_tree_node_unique(nodes, node_count, max_nodes,
+                                           extra[i].pid, extra[i].process_creation_filetime_100ns);
+    }
+  }
+#ifdef _WIN32
+  else {
+    node_count = discover_windows_tree(root_pid, root_creation, nodes, node_count, max_nodes);
+  }
+#endif
+
+  /* Terminate bottom-up: descendants first, root process last. */
+  size_t killed = 0u, failed = 0u, skipped = 0u;
+  char last_reason[160] = "process_tree_exit_verified";
+  for (size_t rev = node_count; rev > 0u; rev--) {
+    const EdrProcessTreeNodeSpec *n = &nodes[rev - 1u];
+    if (edr_command_cancel_requested(id)) {
+      return tree_result(id, meta, root_pid, root_creation, killed, failed, skipped,
+                         EdrCmdExecFailed, 130, "cancelled_during_tree_termination");
+    }
+    if (n->pid <= 4u || !edr_command_kill_pid_allowed((long)n->pid)) {
+      skipped++;
+      continue;
+    }
+    char reason[160] = {0};
+    int ok = edr_process_terminate_checked(n->pid, n->process_creation_filetime_100ns,
+                                           5000u, reason, sizeof(reason));
+    if (ok && strcmp(reason, "process_exit_verified") == 0) {
+      killed++;
+    } else if (strcmp(reason, "process_already_gone") == 0 ||
+               strcmp(reason, "protected_process_target") == 0 ||
+               strcmp(reason, "invalid_or_self_process_target") == 0 ||
+               strcmp(reason, "process_generation_mismatch") == 0) {
+      skipped++;
+      snprintf(last_reason, sizeof(last_reason), "%s", reason);
+    } else {
+      failed++;
+      if (reason[0]) snprintf(last_reason, sizeof(last_reason), "%s", reason);
+    }
+  }
+  if (killed > 0u && failed == 0u) {
+    return tree_result(id, meta, root_pid, root_creation, killed, failed, skipped,
+                       EdrCmdExecOk, 0, "process_tree_exit_verified");
+  }
+  int denied = (killed == 0u && failed == 0u);
+  return tree_result(id, meta, root_pid, root_creation, killed, failed, skipped,
+                     denied ? EdrCmdExecRejected : EdrCmdExecFailed,
+                     denied ? 7 : 4, last_reason);
+}
+
 void edr_isolate_auto_from_ransom_alarm(const EdrBehaviorRecord *record) {
   if (!record || !edr_ransom_auto_response_enabled()) return;
   EdrSoarCommandMeta meta;
@@ -96,6 +301,10 @@ void edr_isolate_auto_from_ransom_alarm(const EdrBehaviorRecord *record) {
   snprintf(meta.initiated_by, sizeof(meta.initiated_by), "%s", "agent_auto");
   meta.deadline_ms = 30000u;
   uint64_t creation = record->process_creation_filetime_100ns;
+  /* The Linux file audit parent snapshot qualifies display evidence only. */
+  if (record->linux_audit_mutation &&
+      strcmp(record->process_generation_source, "linux_procfs_start_ticks") == 0)
+    creation = 0u;
   /* Missing identity gets a rejection tied to this evidence occurrence, never
    * a live PID lookup that could silently bind to a replacement process. */
   uint64_t identity = creation ? creation : (uint64_t)record->event_time_ns;

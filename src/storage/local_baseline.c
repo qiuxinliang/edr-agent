@@ -45,6 +45,8 @@ typedef struct {
   uint8_t active;
 } StagingEntry;
 
+#define EDR_BASELINE_ADWIN_CAP 64u
+
 struct EdrLocalBaselineEngine {
   HstNode hst[EDR_BASELINE_HST_TREES][EDR_BASELINE_HST_NODES];
   uint32_t hst_latest_count;
@@ -72,11 +74,22 @@ struct EdrLocalBaselineEngine {
   /* Bounded attack-safe recovery tracking for FROZEN_SUSPICIOUS_DRIFT */
   int64_t frozen_since_ns;
   uint32_t frozen_clean_streak;
-  uint32_t reserved_pad;
+  uint32_t staging_count; /* Previously reserved in v2/v3. Derived from active slots. */
+
+  /* True two-subwindow ADWIN sliding telemetry (v3 checkpoint extension) */
+  float adwin_window[EDR_BASELINE_ADWIN_CAP];
+  uint32_t adwin_count;
+  uint32_t adwin_head;
+  float last_adwin_delta;
+  float adwin_threshold;
+  float last_pht_stat;
+  char last_drift_reason[32];
 };
 
 #define EDR_BASELINE_ENGINE_V1_BYTES \
   offsetof(struct EdrLocalBaselineEngine, frozen_since_ns)
+#define EDR_BASELINE_ENGINE_V2_BYTES \
+  offsetof(struct EdrLocalBaselineEngine, adwin_window)
 
 static uint64_t splitmix64(uint64_t *state) {
   uint64_t z = (*state += UINT64_C(0x9e3779b97f4a7c15));
@@ -99,6 +112,19 @@ size_t edr_local_baseline_memory_bytes(void) {
 
 size_t edr_local_baseline_v1_memory_bytes(void) {
   return EDR_BASELINE_ENGINE_V1_BYTES;
+}
+
+size_t edr_local_baseline_v2_memory_bytes(void) {
+  return EDR_BASELINE_ENGINE_V2_BYTES;
+}
+
+void edr_local_baseline_recount_staging(EdrLocalBaselineEngine *eng) {
+  if (!eng) return;
+  /* An older writer may have changed the queue while preserving the padding. */
+  eng->staging_count = 0u;
+  for (uint32_t i = 0; i < EDR_BASELINE_STAGING_CAP; ++i) {
+    if (eng->staging[i].active) eng->staging_count++;
+  }
 }
 
 static int baseline_is_hex_char(unsigned char c) {
@@ -332,12 +358,68 @@ static void markov_update(EdrLocalBaselineEngine *eng, uint64_t parent, uint64_t
   eng->markov[slot].cohort_prior = 0.01f;
 }
 
-static int pht_update_and_check_drift(EdrLocalBaselineEngine *eng, double z) {
+static int adwin_and_pht_check_drift(EdrLocalBaselineEngine *eng, double z) {
   eng->pht_n++;
   eng->pht_mean += (z - eng->pht_mean) / (double)eng->pht_n;
   eng->pht_cum += (z - eng->pht_mean - 0.05);
   if (eng->pht_cum < eng->pht_min) eng->pht_min = eng->pht_cum;
-  return (eng->pht_n >= 20u && (eng->pht_cum - eng->pht_min) > 2.5) ? 1 : 0;
+  double pht_stat = eng->pht_cum - eng->pht_min;
+  eng->last_pht_stat = (float)pht_stat;
+
+  /* Update bounded ADWIN ring buffer and evaluate all valid two-subwindow splits. */
+  eng->adwin_window[eng->adwin_head % EDR_BASELINE_ADWIN_CAP] = (float)z;
+  eng->adwin_head++;
+  if (eng->adwin_count < EDR_BASELINE_ADWIN_CAP) {
+    eng->adwin_count++;
+  }
+
+  float max_diff = 0.0f;
+  float best_cut = 0.35f;
+  int adwin_hit = 0;
+  uint32_t n = eng->adwin_count;
+  if (n >= 16u) {
+    const double ln_4_over_delta = 7.600902459542082; /* ln(4 / 0.002) */
+    uint32_t oldest = (eng->adwin_head >= n) ? (eng->adwin_head - n) : 0u;
+    for (uint32_t n0 = 8u; n0 <= n - 8u; n0++) {
+      uint32_t n1 = n - n0;
+      double s0 = 0.0, s1 = 0.0;
+      for (uint32_t i = 0u; i < n0; i++) {
+        s0 += (double)eng->adwin_window[(oldest + i) % EDR_BASELINE_ADWIN_CAP];
+      }
+      for (uint32_t i = n0; i < n; i++) {
+        s1 += (double)eng->adwin_window[(oldest + i) % EDR_BASELINE_ADWIN_CAP];
+      }
+      double mu0 = s0 / (double)n0;
+      double mu1 = s1 / (double)n1;
+      double diff = fabs(mu1 - mu0);
+      double inv_m = (1.0 / (double)n0) + (1.0 / (double)n1);
+      double eps_cut = sqrt(0.5 * inv_m * ln_4_over_delta);
+      if ((float)diff > max_diff) {
+        max_diff = (float)diff;
+        best_cut = (float)eps_cut;
+      }
+      if (diff > eps_cut) {
+        adwin_hit = 1;
+        /* Shrink older window half upon confirmed ADWIN change cut. */
+        eng->adwin_count = n1;
+        break;
+      }
+    }
+  }
+  eng->last_adwin_delta = max_diff;
+  eng->adwin_threshold = best_cut;
+
+  int pht_hit = (eng->pht_n >= 20u && pht_stat > 2.5) ? 1 : 0;
+  if (adwin_hit && pht_hit) {
+    snprintf(eng->last_drift_reason, sizeof(eng->last_drift_reason), "%s", "adwin+pht");
+  } else if (adwin_hit) {
+    snprintf(eng->last_drift_reason, sizeof(eng->last_drift_reason), "%s", "adwin_hoeffding_cut");
+  } else if (pht_hit) {
+    snprintf(eng->last_drift_reason, sizeof(eng->last_drift_reason), "%s", "page_hinkley");
+  } else {
+    snprintf(eng->last_drift_reason, sizeof(eng->last_drift_reason), "%s", "none");
+  }
+  return (adwin_hit || pht_hit) ? 1 : 0;
 }
 
 void edr_local_baseline_evaluate_with_delay(EdrLocalBaselineEngine *eng,
@@ -350,7 +432,12 @@ void edr_local_baseline_evaluate_with_delay(EdrLocalBaselineEngine *eng,
   uint32_t now_sec = (uint32_t)(obs->event_ns / 1000000000LL);
 
   out->hst_score = hst_score_and_optionally_update(eng, obs->features, 0);
-  out->markov_score = markov_query(eng, obs->parent_family_hash, obs->child_family_hash, &out->markov_nll);
+  if (obs->parent_family_hash == 0ULL) {
+    out->markov_score = 0.0f;
+    out->markov_nll = 0.0f;
+  } else {
+    out->markov_score = markov_query(eng, obs->parent_family_hash, obs->child_family_hash, &out->markov_nll);
+  }
   out->cms_score = cms_query_rarity(eng, obs->cms_keys, obs->cms_present, now_sec);
 
   float fused = 0.35f * out->hst_score + 0.30f * out->markov_score +
@@ -368,7 +455,13 @@ void edr_local_baseline_evaluate_with_delay(EdrLocalBaselineEngine *eng,
    * While FROZEN_SUSPICIOUS_DRIFT, require sustained trusted clean traffic
    * across a bounded cooldown before resetting PHT and resuming adaptation. */
   if (eng->state == EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT) {
-    if (obs->hard_ioa_score > 0.0f || !obs->signer_trusted || out->total_score >= 0.35f) {
+    /* Allow legitimate newly-seen signed benign traffic (cms=1.0 -> ~0.395, low HST/heur)
+     * to break the freeze deadlock while keeping hard_ioa / high-heur / untrusted blocked. */
+    if (obs->hard_ioa_score > 0.0f) out->recovery_reset = EDR_BASELINE_RESET_HARD_IOA;
+    else if (!obs->signer_trusted) out->recovery_reset = EDR_BASELINE_RESET_UNTRUSTED;
+    else if (out->total_score >= 0.50f || out->hst_score >= 0.45f ||
+             obs->static_heur_score >= 0.20f) out->recovery_reset = EDR_BASELINE_RESET_SCORE;
+    if (out->recovery_reset != EDR_BASELINE_RESET_NONE) {
       eng->frozen_clean_streak = 0u;
       eng->frozen_since_ns = obs->event_ns;
     } else {
@@ -383,13 +476,18 @@ void edr_local_baseline_evaluate_with_delay(EdrLocalBaselineEngine *eng,
         eng->pht_cum = 0.0;
         eng->pht_min = 0.0;
         eng->pht_n = 0u;
+        eng->adwin_count = 0u;
+        eng->adwin_head = 0u;
+        eng->last_adwin_delta = 0.0f;
+        eng->last_pht_stat = 0.0f;
+        snprintf(eng->last_drift_reason, sizeof(eng->last_drift_reason), "%s", "recovered");
         eng->frozen_since_ns = 0;
         eng->frozen_clean_streak = 0u;
         eng->state = EDR_BASELINE_STATE_ADAPTIVE_ACTIVE;
       }
     }
   } else if ((eng->matured_samples >= 512u || obs->hard_ioa_score > 0.0f) &&
-             pht_update_and_check_drift(eng, (double)out->total_score)) {
+             adwin_and_pht_check_drift(eng, (double)out->total_score)) {
     out->drift_triggered = 1u;
     if (obs->maintenance_or_signed_update) {
       eng->state = EDR_BASELINE_STATE_BENIGN_DRIFT_ADAPTING;
@@ -405,20 +503,43 @@ void edr_local_baseline_evaluate_with_delay(EdrLocalBaselineEngine *eng,
      1) Never admit if baseline is frozen due to suspicious drift
      2) Never admit if hard ATT&CK prior triggered
      3) Require trusted code signature and either:
-        - steady state: nominal score < 0.25
-        - cold-start bootstrap (matured_samples < 512): zero hard IOA and static_heur <= 0.10
+        - steady state trusted nominal: low HST (<0.35), low heuristics (<=0.10), total < 0.50
+          so newly installed trusted binaries/tasks with cms=1.0 can still enter 24h Staging
+        - cold-start bootstrap (matured_samples < 512): zero hard IOA and static_heur <= 0.08
      4) Enforce per-family contribution cap per window */
   int cold_bootstrap = (eng->matured_samples < 512u &&
                         obs->hard_ioa_score == 0.0f &&
                         obs->static_heur_score <= 0.08f);
+  int trusted_nominal = (obs->signer_trusted &&
+                         obs->hard_ioa_score == 0.0f &&
+                         obs->static_heur_score <= 0.10f &&
+                         out->hst_score < 0.35f &&
+                         out->total_score < 0.50f);
   if (eng->state != EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT &&
       !out->hard_prior_shortcircuit &&
       obs->signer_trusted &&
-      (out->total_score < 0.25f || cold_bootstrap)) {
-    if (obs->child_family_hash == eng->last_family_hash) {
-      if (eng->last_family_window_cnt >= MAX_FAMILY_CONTRIB_PER_WINDOW) {
+      (trusted_nominal || cold_bootstrap)) {
+    if (obs->child_family_hash == eng->last_family_hash &&
+        eng->last_family_window_cnt >= MAX_FAMILY_CONTRIB_PER_WINDOW) return;
+    StagingEntry *slot = NULL;
+    if (!cold_bootstrap) {
+      /* A partial rollback can leave holes away from the insertion cursor.
+       * At capacity reject in O(1) without spending the family allowance. */
+      if (eng->staging_count < EDR_BASELINE_STAGING_CAP) {
+        for (uint32_t i = 0; i < EDR_BASELINE_STAGING_CAP; ++i) {
+          StagingEntry *next = &eng->staging[eng->staging_head++ % EDR_BASELINE_STAGING_CAP];
+          if (!next->active) {
+            slot = next;
+            break;
+          }
+        }
+      }
+      if (!slot) {
+        out->staging_full = 1u;
         return;
       }
+    }
+    if (obs->child_family_hash == eng->last_family_hash) {
       eng->last_family_window_cnt++;
     } else {
       eng->last_family_hash = obs->child_family_hash;
@@ -428,20 +549,22 @@ void edr_local_baseline_evaluate_with_delay(EdrLocalBaselineEngine *eng,
     if (cold_bootstrap) {
       (void)hst_score_and_optionally_update(eng, obs->features, 1);
       cms_update(eng, obs->cms_keys, obs->cms_present, now_sec);
-      markov_update(eng, obs->parent_family_hash, obs->child_family_hash, now_sec);
+      if (!obs->parent_query_only && obs->parent_family_hash && obs->child_family_hash) {
+        markov_update(eng, obs->parent_family_hash, obs->child_family_hash, now_sec);
+      }
       eng->matured_samples++;
+      return; /* Already learned. Never apply this observation again at maturity. */
     }
 
-    StagingEntry *slot = &eng->staging[eng->staging_head % EDR_BASELINE_STAGING_CAP];
-    eng->staging_head++;
     slot->event_ns = obs->event_ns;
     slot->mature_at_ns = obs->event_ns + maturity_delay_ns;
-    slot->parent_hash = obs->parent_family_hash;
+    slot->parent_hash = obs->parent_query_only ? 0ULL : obs->parent_family_hash;
     slot->child_hash = obs->child_family_hash;
     memcpy(slot->cms_keys, obs->cms_keys, sizeof(slot->cms_keys));
     memcpy(slot->cms_present, obs->cms_present, sizeof(slot->cms_present));
     memcpy(slot->features, obs->features, sizeof(slot->features));
     slot->active = 1u;
+    eng->staging_count++;
     out->admitted_to_staging = 1u;
   }
 }
@@ -461,8 +584,11 @@ size_t edr_local_baseline_mature_staging(EdrLocalBaselineEngine *eng, int64_t no
     if (!e->active || now_ns < e->mature_at_ns) continue;
     (void)hst_score_and_optionally_update(eng, e->features, 1);
     cms_update(eng, e->cms_keys, e->cms_present, now_sec);
-    markov_update(eng, e->parent_hash, e->child_hash, now_sec);
+    if (e->parent_hash != 0ULL && e->child_hash != 0ULL) {
+      markov_update(eng, e->parent_hash, e->child_hash, now_sec);
+    }
     e->active = 0u;
+    eng->staging_count--;
     eng->matured_samples++;
     matured++;
   }
@@ -479,6 +605,7 @@ size_t edr_local_baseline_rollback_on_alert_window(EdrLocalBaselineEngine *eng,
   for (uint32_t i = 0; i < EDR_BASELINE_STAGING_CAP; i++) {
     if (eng->staging[i].active && eng->staging[i].event_ns >= cutoff) {
       eng->staging[i].active = 0u;
+      eng->staging_count--;
       cleared++;
     }
   }
@@ -497,8 +624,29 @@ EdrBaselineState edr_local_baseline_get_state(const EdrLocalBaselineEngine *eng)
   return eng ? eng->state : EDR_BASELINE_STATE_WARMING_UP;
 }
 
+uint32_t edr_local_baseline_frozen_streak(const EdrLocalBaselineEngine *eng, int64_t *since_ns) {
+  if (since_ns) *since_ns = eng ? eng->frozen_since_ns : 0;
+  return eng ? eng->frozen_clean_streak : 0u;
+}
+
 uint32_t edr_local_baseline_matured_samples(const EdrLocalBaselineEngine *eng) {
   return eng ? eng->matured_samples : 0u;
+}
+
+float edr_local_baseline_last_adwin_delta(const EdrLocalBaselineEngine *eng) {
+  return eng ? eng->last_adwin_delta : 0.0f;
+}
+
+float edr_local_baseline_adwin_threshold(const EdrLocalBaselineEngine *eng) {
+  return (eng && eng->adwin_threshold > 0.0f) ? eng->adwin_threshold : 0.35f;
+}
+
+float edr_local_baseline_last_pht_stat(const EdrLocalBaselineEngine *eng) {
+  return eng ? eng->last_pht_stat : 0.0f;
+}
+
+const char *edr_local_baseline_last_drift_reason(const EdrLocalBaselineEngine *eng) {
+  return (eng && eng->last_drift_reason[0]) ? eng->last_drift_reason : "none";
 }
 
 #define EDR_BASELINE_CKPT_MAGIC   0x45445242u /* "EDRB" */
@@ -576,9 +724,11 @@ int edr_local_baseline_load_file(EdrLocalBaselineEngine *eng, const char *path) 
   }
   size_t cur_sz = sizeof(EdrLocalBaselineEngine);
   size_t v1_sz = EDR_BASELINE_ENGINE_V1_BYTES;
+  size_t v2_sz = EDR_BASELINE_ENGINE_V2_BYTES;
   if (hdr.magic != EDR_BASELINE_CKPT_MAGIC ||
       hdr.version != EDR_BASELINE_CKPT_VERSION ||
       (hdr.payload_bytes != (uint64_t)cur_sz &&
+       hdr.payload_bytes != (uint64_t)v2_sz &&
        hdr.payload_bytes != (uint64_t)v1_sz)) {
     fclose(fp);
     return -4;
@@ -603,6 +753,7 @@ int edr_local_baseline_load_file(EdrLocalBaselineEngine *eng, const char *path) 
   }
 
   memcpy(eng, tmp, cur_sz);
+  edr_local_baseline_recount_staging(eng);
   free(tmp);
   return 0;
 }

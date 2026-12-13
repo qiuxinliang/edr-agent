@@ -512,6 +512,29 @@ int main(void) {
                "pre-kernel 4688 is rejected rather than merged into a newer raw generation");
   }
 
+  /* The same measured clock skew is observable in both delivery orders.
+   * Arrival counters do not turn an advisory audit into identity proof. */
+  for (int first = 0; first < 2; ++first) {
+    for (int earlier = 0; earlier < 2; ++earlier) {
+      static EdrBehaviorRecord kernel, security;
+      EdrProcessCoalescerMetrics metrics;
+      edr_process_coalescer_reset();
+      rec(&kernel, 17u, 0, 321u, "C:\\fixture.exe", 3000000000LL);
+      make_kernel_independent(&kernel);
+      rec(&security, 17u, 1, 0u, "C:\\fixture.exe",
+          3000000000LL + (earlier ? -13200LL : 13200LL));
+      edr_process_coalescer_submit(first ? &security : &kernel, 1, 10u, &out);
+      edr_process_coalescer_submit(first ? &kernel : &security, 1, 20u, &out);
+      ok &= need(edr_process_coalescer_poll(WINDOW_NS + 20u, &out) == 1 &&
+                     !strcmp(out.source_completeness, earlier ? "CORRELATION_MISSING" : "COALESCED"),
+                 "timing diagnostics preserve the kernel correlation decision");
+      edr_process_coalescer_get_metrics(&metrics);
+      ok &= need(metrics.audit_seen == 1u && metrics.audit_before_kernel == (uint64_t)earlier &&
+                     metrics.audit_merged == (uint64_t)!earlier && metrics.audit_missing == (uint64_t)earlier,
+                 "audit order and kernel outcomes have separate denominators");
+    }
+  }
+
   /* No 4688 is correlation missing, not inherently unevaluable: the live
    * StartKey/FILETIME/path/file-id token gate gets the final decision. */
   edr_process_coalescer_reset();
@@ -523,6 +546,10 @@ int main(void) {
     ok &= need(edr_process_coalescer_poll(WINDOW_NS + 10u, &out) == 1 &&
                    strcmp(out.source_completeness, "CORRELATION_MISSING") == 0,
                "no-4688 is passed to generation-revalidated token lookup");
+    EdrProcessCoalescerMetrics metrics;
+    edr_process_coalescer_get_metrics(&metrics);
+    ok &= need(!metrics.audit_seen && !metrics.audit_before_kernel && metrics.audit_missing == 1,
+               "absent audit does not increment timestamp rejection");
   }
 
   /* Do not rely on an arbitrary tombstone extension: when B arrives after A

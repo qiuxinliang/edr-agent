@@ -85,6 +85,17 @@ typedef enum EdrCommandExecutionStatus {
 
 EdrCommandExecutionStatus edr_command_kill_process(const char *command_id,
     const uint8_t *payload, size_t payload_len, const EdrSoarCommandMeta *meta);
+EdrCommandExecutionStatus edr_command_kill_process_tree(const char *command_id,
+    const uint8_t *payload, size_t payload_len, const EdrSoarCommandMeta *meta);
+
+typedef struct EdrProcessTreeNodeSpec {
+  uint32_t pid;
+  uint64_t process_creation_filetime_100ns;
+} EdrProcessTreeNodeSpec;
+
+typedef size_t (*EdrProcessTreeEnumFn)(uint32_t root_pid, uint64_t root_creation,
+                                       EdrProcessTreeNodeSpec *out_nodes, size_t max_nodes);
+void edr_command_set_tree_enumerator_for_test(EdrProcessTreeEnumFn fn);
 
 /**
  * 处理服务端下发的指令（来自 HTTPS control stream / long-poll）。

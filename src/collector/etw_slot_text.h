@@ -25,20 +25,26 @@ static inline EdrSlotKvResult edr_collector_slot_append_kv(
     EdrEventSlot *slot, const char *key, const char *value) {
   /* The event envelope is the capacity authority. An unrelated 2 KiB
    * scratch limit rejected commands that fit both the envelope and record. */
-  char safe[EDR_MAX_EVENT_PAYLOAD];
-  size_t used;
-  int n;
   if (!slot || !key || !key[0] || !value || !value[0]) return EDR_SLOT_KV_EMPTY;
-  used = strnlen((const char *)slot->data, sizeof(slot->data));
-  if (used >= sizeof(slot->data) - 4u) return EDR_SLOT_KV_NO_SPACE;
-  if (strlen(value) >= sizeof(safe)) return EDR_SLOT_KV_VALUE_TOO_LONG;
-  edr_etw1_sanitize_value(safe, sizeof(safe), value);
-  n = snprintf(NULL, 0, "%s%s=%s\n",
-               (used && slot->data[used - 1u] != '\n') ? "\n" : "", key, safe);
-  if (n <= 0 || used + (size_t)n >= sizeof(slot->data)) return EDR_SLOT_KV_NO_SPACE;
-  n = snprintf((char *)slot->data + used, sizeof(slot->data) - used, "%s%s=%s\n",
-               (used && slot->data[used - 1u] != '\n') ? "\n" : "", key, safe);
-  slot->size = (uint32_t)(used + (size_t)n + 1u);
+  const size_t cap = sizeof(slot->data);
+  size_t used = strnlen((const char *)slot->data, cap);
+  if (used >= cap - 4u) return EDR_SLOT_KV_NO_SPACE;
+  const size_t value_len = strnlen(value, cap);
+  if (value_len == cap) return EDR_SLOT_KV_VALUE_TOO_LONG;
+  const size_t key_len = strnlen(key, cap);
+  const int newline = used && slot->data[used - 1u] != '\n';
+  /* Preflight the whole line, including '=', LF and NUL, before touching
+   * the slot. Sanitizing CR/LF preserves byte length. */
+  if (used + newline + key_len + value_len + 3u > cap) return EDR_SLOT_KV_NO_SPACE;
+  char *field = (char *)slot->data + used + newline;
+  edr_etw1_sanitize_value(field + key_len + 1u, value_len + 1u, value);
+  memcpy(field, key, key_len);
+  field[key_len] = '=';
+  if (newline) slot->data[used++] = '\n';
+  used += key_len + 1u + value_len;
+  slot->data[used++] = '\n';
+  slot->data[used++] = '\0';
+  slot->size = (uint32_t)used;
   return EDR_SLOT_KV_APPENDED;
 }
 

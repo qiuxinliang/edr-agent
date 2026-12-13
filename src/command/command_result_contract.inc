@@ -2,6 +2,7 @@
  * This file is compiled only as part of command_state.c. */
 #include "edr/shell_session.h"
 #include "alert_window_scope.h"
+#include "baseline_alert_scope.h"
 #include "edr/rtq_contract.h"
 #include "edr/evidence_recall_manifest.h"
 static const char *result_text(const cJSON *o, const char *key) {
@@ -134,8 +135,8 @@ int edr_command_result_bind_contract(EdrCommandResultAuthorization *a,const uint
       !strcmp(a->command_type,"rtr_process_tree") && !strcmp(result_text(request,"view"),"parent_context")?"parent_context":
       !strcmp(a->command_type,"shell_open")?"shell_stream":
       !strcmp(a->command_type,"rtr_shell")?"shell_output":
-      result_member(a->command_type,"get_listener_summary_v1|list_modules|host_process_tree|rtr_file_stat|kill_process|isolate_host|restore_host|isolate_status|pull_local_baseline|pmfe_scan|yara_scan|collect_forensic|forensic|deep_forensic|targeted_forensic|memory_dump|velo_query")?"typed":
-      result_member(a->command_type,"noop|echo|telemetry_profile_update|put_file|forensic_cancel|rtr_rm_file|quarantine_file|unquarantine_file|shell_open|shell_input|shell_close|update_server_address|result_delivery_renewal|agent_update|agent_restart_service|agent_offboard|agent_uninstall")?"status":"unsupported";
+      result_member(a->command_type,"get_listener_summary_v1|list_modules|host_process_tree|rtr_file_stat|kill_process|isolate_host|restore_host|isolate_status|pull_local_baseline|pull_alert_baseline|pmfe_scan|yara_scan|collect_forensic|forensic|deep_forensic|targeted_forensic|memory_dump|velo_query")?"typed":
+      result_member(a->command_type,"noop|echo|telemetry_profile_update|put_file|forensic_cancel|rtr_rm_file|quarantine_file|unquarantine_file|shell_open|shell_input|shell_close|update_server_address|result_delivery_renewal|collect_case_original_v1|agent_update|agent_restart_service|agent_offboard|agent_uninstall")?"status":"unsupported";
   if(!strcmp(kind,"parent_context") && !result_integer(request,"max_bytes",512,EDR_COMMAND_STATE_DETAIL_CAP-1u,NULL)) {
     cJSON_Delete(request);return -1; /* Keep the finite status-only rejection grant above. */
   }
@@ -188,6 +189,10 @@ int edr_command_result_bind_contract(EdrCommandResultAuthorization *a,const uint
     ok=scope && result_copy_fields(scope,request,
         "scope|path|process_creation_filetime_100ns|region_base|target_path|target_type|artifact|preset|mode|source",
         "schema_version|pid|max_modules|max_procs|region_size|max_files|max_depth|max_file_mb", "run_yara|extract_region");
+    if (ok && !strcmp(a->command_type, "pull_alert_baseline")) {
+      const char *ref = baseline_alert_ref(request);
+      ok = ref && cJSON_AddStringToObject(scope, "alert_ref", ref);
+    }
     if(ok){cJSON_Delete(request);request=scope;}else cJSON_Delete(scope);
   }
   if(ok && strcmp(kind,"status") && strcmp(kind,"unsupported")) {

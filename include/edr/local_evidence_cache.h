@@ -154,6 +154,15 @@ typedef struct {
   uint32_t capacity_last_cause;
   uint32_t capacity_last_sqlite_rc; /* 0 when no SQLite result was captured. */
   uint32_t capacity_last_owner; /* 0 none, 1 candidate, 2 context. */
+  struct {
+    uint32_t owner; /* 0 none, 1 candidate, 2 context. */
+    uint32_t page_accounting_available;
+    int64_t observed_unix_ms;
+    uint64_t db_bytes;
+    uint64_t wal_bytes;
+    uint64_t allocated_nonfreelist_bytes;
+    uint64_t freelist_bytes;
+  } first_db_wal_refusal;
   uint64_t maintenance_runs;
   uint32_t maintenance_state; /* 0 idle, 1 runnable, 2 parked, 3 backoff. */
   uint32_t maintenance_pending; /* RAM work intent, not a database row count. */
@@ -540,6 +549,8 @@ void edr_local_evidence_cache_test_set_now_unix_ns(int64_t now_ns);
 void edr_local_evidence_cache_test_set_retention_monotonic_ms(int64_t now_ms);
 /* One-shot sample override after a successful owner commit; -1 disables it. */
 void edr_local_evidence_cache_test_set_retention_after_commit_monotonic_ms(int64_t now_ms);
+/* Isolate a scheduler fixture from host I/O latency using its owner clock. */
+void edr_local_evidence_cache_test_use_owner_clock(int enabled);
 /* Aborts the next candidate-cache transaction commits from SQLite's commit
  * hook. This is test-only evidence that counters and dedupe state move only
  * after the durable boundary succeeds. */
@@ -587,6 +598,11 @@ void edr_local_evidence_cache_status_json(char *out, size_t cap);
 
 /** Read-only compact JSON map of context-reference writes keyed by event type. */
 int edr_local_evidence_cache_context_ref_write_sources_json(char *out, size_t cap);
+
+/** Format the context-reference map from an existing status snapshot. Returns
+ * the bytes written or -1 if the supplied buffer is insufficient. */
+int edr_local_evidence_cache_context_ref_write_sources_json_from_status(
+    const EdrEvidenceCacheStatus *status, char *out, size_t cap);
 
 /**
  * RTQ/RTR 轻量查询：payload_json 支持 event_type/type、pid、endpoint_id、

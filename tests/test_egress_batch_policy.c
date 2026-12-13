@@ -3,6 +3,7 @@
 #include "edr/behavior_proto.h"
 #include "edr/detection_decision.h"
 #include "edr/ave_sdk.h"
+#include "edr/linux_security_observation.h"
 #include "edr/types.h"
 #include "edr/transport_sink.h"
 #include "edr/v1/event.pb.h"
@@ -57,6 +58,107 @@ static void make_alert(AVEBehaviorAlert *a, const EdrBehaviorRecord *r) {
     "\"context\":{\"pid\":42,\"event_type\":%d,\"source_event_id\":\"synthetic-source\","
     "\"endpoint_id\":\"synthetic-endpoint\",\"tenant_id\":\"synthetic-tenant\"}}",1,(int)r->type);
 }
+static void check_canary_egress(EdrBehaviorRecord *r, uint8_t *frame, char *reason, size_t reason_cap) {
+  make_record(r);
+  r->type=EDR_EVENT_FILE_WRITE;
+  r->syscall_success_known=r->syscall_success=r->syscall_result_known=1;
+  strcpy(r->syscall_name,"openat");
+  strcpy(r->syscall_sensor,"auditd");
+  strcpy(r->file_path,"/tmp/edr-owned-canary");
+  strcpy(r->script_snippet,"ransom_canary=1 confirmation_basis=canary_mutation ransomware_severity=4");
+  EdrDetectionDecision decision;
+  edr_detection_decision_evaluate(r,&decision);
+  size_t n=edr_behavior_record_encode_protobuf(r,frame,EDR_EGRESS_FRAME_MAX);
+  assert(n && !edr_egress_frame_validate(frame,n,reason,reason_cap));
+
+  r->linux_canary_mutation=EDR_LINUX_AUDIT_MUTATION_TRUNCATE;
+  edr_detection_decision_evaluate(r,&decision);
+  assert(!strcmp(decision.selection_action,"emit_alert"));
+  n=edr_behavior_record_encode_protobuf(r,frame,EDR_EGRESS_FRAME_MAX);
+  assert(n && edr_egress_frame_validate(frame,n,reason,reason_cap));
+  edr_v1_BehaviorEvent *event=decode_frame(frame,n);
+  assert(!event->has_behavior_alert && !event->which_detail && !event->cmdline[0]);
+  assert(event->pid==r->pid && strstr(event->ave_result_json,r->file_path));
+  assert(strstr(event->ave_result_json,"\"evidence_version\":3"));
+  assert(!strstr(event->ave_result_json,"synthetic.exe"));
+  event->has_linux_audit_users=true;
+  event->linux_audit_users.has_effective_uid=true;
+  event->linux_audit_users.effective_uid=0;
+  strcpy(event->linux_audit_users.local_name,"root");
+  event->linux_audit_users.has_login_uid=true;
+  event->linux_audit_users.login_uid=1000;
+  n=immutable_encode(event,frame);
+  assert(edr_egress_frame_validate(frame,n,reason,reason_cap));
+  event->linux_audit_users.has_parent_effective_uid=true;
+  n=immutable_encode(event,frame);
+  assert(!edr_egress_frame_validate(frame,n,reason,reason_cap));
+  assert(edr_egress_event_project(event,reason,reason_cap));
+  assert(event->has_linux_audit_users && event->linux_audit_users.has_effective_uid &&
+         !event->linux_audit_users.has_parent_effective_uid);
+  event->linux_audit_users.login_uid=UINT32_MAX;
+  n=immutable_encode(event,frame);
+  assert(!edr_egress_frame_validate(frame,n,reason,reason_cap));
+  event->linux_audit_users.login_uid=1000;
+  cJSON *legacy=cJSON_Parse(event->ave_result_json); assert(legacy);
+  cJSON *legacy_engine=cJSON_GetObjectItemCaseSensitive(legacy,"engine_evidence");
+  assert(cJSON_ReplaceItemInObjectCaseSensitive(legacy_engine,"schema",cJSON_CreateString("linux_canary_truncate_v1")));
+  char *legacy_text=cJSON_PrintUnformatted(legacy); assert(legacy_text);
+  assert(strlen(legacy_text)<sizeof(event->ave_result_json));
+  strcpy(event->ave_result_json,legacy_text);
+  free(legacy_text); cJSON_Delete(legacy);
+  n=immutable_encode(event,frame);
+  assert(!edr_egress_frame_validate(frame,n,reason,reason_cap));
+  assert(edr_egress_event_project(event,reason,reason_cap));
+  assert(!event->has_linux_audit_users);
+  n=immutable_encode(event,frame);
+  assert(edr_egress_frame_validate(frame,n,reason,reason_cap));
+
+  event->type=EDR_EVENT_FILE_CREATE;
+  n=immutable_encode(event,frame);
+  assert(!edr_egress_frame_validate(frame,n,reason,reason_cap));
+  event->type=EDR_EVENT_FILE_WRITE;
+  event->event_time_ns++;
+  n=immutable_encode(event,frame);
+  assert(!edr_egress_frame_validate(frame,n,reason,reason_cap));
+  event->event_time_ns--;
+  event->pid++;
+  n=immutable_encode(event,frame);
+  assert(!edr_egress_frame_validate(frame,n,reason,reason_cap));
+  free(event);
+
+  const struct { EdrEventType type; const char *name; unsigned mutation; } cases[] = {
+    {EDR_EVENT_FILE_WRITE,"truncate",EDR_LINUX_AUDIT_MUTATION_TRUNCATE},
+    {EDR_EVENT_FILE_RENAME,"renameat",EDR_LINUX_AUDIT_MUTATION_RENAME},
+    {EDR_EVENT_FILE_DELETE,"unlinkat",EDR_LINUX_AUDIT_MUTATION_UNLINK},
+  };
+  for (size_t i=0;i<sizeof(cases)/sizeof(cases[0]);i++) {
+    r->type=cases[i].type;
+    r->linux_canary_mutation=cases[i].mutation;
+    strcpy(r->syscall_name,cases[i].name);
+    r->syscall_result=0;
+    r->parent_pid_state=EDR_PARENT_PID_KNOWN;
+    r->process_start_key=200;
+    r->process_creation_filetime_100ns=132000000000000002ULL;
+    r->parent_process_start_key=100;
+    r->parent_process_creation_filetime_100ns=132000000000000001ULL;
+    strcpy(r->parent_name,"fixture-parent");
+    strcpy(r->parent_resolution_status,"RESOLVED");
+    strcpy(r->parent_resolution_source,"live_parent_generation");
+    strcpy(r->process_generation_source,"linux_procfs_start_ticks");
+    edr_behavior_bind_parent_context(r);
+    edr_detection_decision_evaluate(r,&decision);
+    n=edr_behavior_record_encode_protobuf(r,frame,EDR_EGRESS_FRAME_MAX);
+    assert(n && edr_egress_frame_validate(frame,n,reason,reason_cap));
+    event=decode_frame(frame,n);
+    assert(!event->parent_name[0] && !event->cmdline[0]);
+    assert(strstr(event->ave_result_json,"\"name\":\"fixture-parent\""));
+    event->ppid++;
+    n=immutable_encode(event,frame);
+    assert(!edr_egress_frame_validate(frame,n,reason,reason_cap));
+    free(event);
+  }
+}
+
 static void matrix(void) {
   EdrBehaviorRecord *r=calloc(1,sizeof(*r)); AVEBehaviorAlert a;
   uint8_t *frame=malloc(EDR_EGRESS_FRAME_MAX), *body=malloc(EDR_EGRESS_BATCH_MAX);
@@ -204,6 +306,7 @@ static void matrix(void) {
     n=edr_behavior_record_encode_protobuf(r,frame,EDR_EGRESS_FRAME_MAX);
     assert((edr_egress_frame_validate(frame,n,reason,sizeof(reason))!=0)==calls[i].eligible);
   }
+  check_canary_egress(r,frame,reason,sizeof(reason));
   /* No embedded alert is required when a typed local engine verdict contains
    * positive findings. A follow-up ID alone is insufficient. */
   make_record(r); r->type=EDR_EVENT_PMFE_SCAN_RESULT;
@@ -539,6 +642,7 @@ static int synthetic_projection_owner(const char *rule,const char *bundle,uint64
   if (!strcmp(rule,"synthetic-network")) return mask==EDR_EVIDENCE_NETWORK;
   if (!strcmp(rule,"synthetic-parent")) return mask==(EDR_EVIDENCE_NETWORK|EDR_EVIDENCE_PARENT_NAME|EDR_EVIDENCE_PARENT_PATH|EDR_EVIDENCE_PARENT_COMMAND);
   if (!strcmp(rule,"synthetic-user")) return mask==EDR_EVIDENCE_USER;
+  if (!strcmp(rule,"synthetic-zero")) return mask==0;
   if (!strcmp(rule,"synthetic-process-file")) return mask==UINT64_C(2063);
   return !strcmp(rule,"synthetic-rule") &&
     mask==(EDR_EVIDENCE_COMMAND|EDR_EVIDENCE_PARENT_COMMAND|EDR_EVIDENCE_NETWORK);
@@ -802,6 +906,37 @@ static void evidence_projection_v2(void) {
  size_t user=edr_behavior_record_alert_encode_protobuf(r,&a,rich,EDR_EGRESS_FRAME_MAX);ev=decode_frame(rich,user);
  assert(!strcmp(ev->username,r->username)&&!strcmp(ev->identity_source,r->identity_source)&&!strcmp(ev->identity_quality,r->identity_quality));
  assert(!ev->domain[0]&&!ev->user_sid[0]&&!ev->creator_username[0]);free(ev);
+ r->type=EDR_EVENT_PROCESS_CREATE;
+ strcpy(r->exe_path,"/usr/bin/fixture");
+ make_alert(&a,r);
+ contract=cJSON_Parse(a.user_subject_json);assert(contract);
+ cJSON_ReplaceItemInObjectCaseSensitive(contract,"rule_id",cJSON_CreateString("synthetic-user"));
+ overwrite_json(a.user_subject_json,sizeof(a.user_subject_json),contract);cJSON_Delete(contract);
+ strcpy(r->identity_source,"linux_audit_euid");strcpy(r->identity_quality,"effective_uid");
+ const char *uids[]={"UID 0","UID 1000","UID 4294967294","UID 4294967295","UID 00","root","UID 0 forged"};
+ for (size_t i=0;i<sizeof(uids)/sizeof(uids[0]);i++) {
+   strcpy(r->username,uids[i]);
+   size_t n=edr_behavior_record_alert_encode_protobuf(r,&a,rich,EDR_EGRESS_FRAME_MAX);
+   ev=decode_frame(rich,n);
+   assert(edr_egress_frame_validate(rich,n,why,sizeof(why)));
+   if (i<3) {
+     assert(!strcmp(ev->username,uids[i])&&!strcmp(ev->identity_quality,"effective_uid"));
+     assert(!ev->has_linux_audit_users);
+   } else {
+     assert(!ev->username[0]&&!ev->identity_source[0]&&!ev->identity_quality[0]);
+     strcpy(ev->username,uids[i]);strcpy(ev->identity_source,"linux_audit_euid");strcpy(ev->identity_quality,"effective_uid");
+     assert(!edr_egress_frame_validate(rich,immutable_encode(ev,rich),why,sizeof(why)));
+   }
+   free(ev);
+ }
+ strcpy(r->username,"UID 0");r->required_evidence_fields=0;
+ contract=cJSON_Parse(a.user_subject_json);assert(contract);
+ cJSON_ReplaceItemInObjectCaseSensitive(contract,"rule_id",cJSON_CreateString("synthetic-zero"));
+ overwrite_json(a.user_subject_json,sizeof(a.user_subject_json),contract);cJSON_Delete(contract);
+ size_t no_purpose=edr_behavior_record_alert_encode_protobuf(r,&a,rich,EDR_EGRESS_FRAME_MAX);
+ ev=decode_frame(rich,no_purpose);
+ assert(!ev->username[0]&&!ev->identity_source[0]&&!ev->identity_quality[0]);
+ assert(edr_egress_frame_validate(rich,no_purpose,why,sizeof(why)));free(ev);
  printf("evidence v2 minimal=%zu unrelated_injection=%zu computed_zero=%zu\n",minimum,injected,calculated);
  free(r);free(plain);free(rich);
 }
@@ -1089,5 +1224,38 @@ static void unknown_writer_object_replay(EdrEventType event_type,int expected) {
   free(record);
 }
 
-int main(void) { engine_parent_alias_contract(); edr_egress_set_rule_projection_validator(synthetic_projection_owner,NULL); unknown_writer_object_replay(EDR_EVENT_FILE_WRITE,1); unknown_writer_object_replay(EDR_EVENT_FILE_CREATE,1); unknown_writer_object_replay(EDR_EVENT_FILE_READ,0); unknown_writer_object_replay(EDR_EVENT_FILE_DELETE,0); unknown_writer_object_replay(EDR_EVENT_FILE_RENAME,0); unknown_writer_object_replay(EDR_EVENT_REG_SET_VALUE,0); process_snapshot_egress(); terminal_snapshot_bytes_unchanged(); parent_relation_projection(); quoted_parent_command_egress(); unavailable_parent_purpose(); parent_resolution_diagnostics(); network_detail_competition(); evidence_projection_v2(); operation_without_user_purpose(); matrix(); purpose_masks(); historical_projection(); association_boundary(); paired_batch_classification();
+static void linux_remote_port_observation_egress(void) {
+  EdrBehaviorRecord record = {0};
+  record.type = EDR_EVENT_NET_CONNECT;
+  record.pid = 42;
+  record.priority = 1;
+  record.event_time_ns = INT64_C(1700000000000000000);
+  strcpy(record.event_id, "fixture-source");
+  strcpy(record.tenant_id, "fixture-tenant");
+  strcpy(record.endpoint_id, "fixture-endpoint");
+  snprintf(record.detection_context, sizeof(record.detection_context),
+      "{\"schema\":\"" EDR_LINUX_OBSERVATION_SCHEMA "\",\"sensor\":\"auditd\","
+      "\"kind\":\"remote_port\",\"peer\":\"192.0.2.12\",\"port\":3389,\"outcome\":\"in_progress\","
+      "\"signal\":\"R-LMOVE-002\",\"bundle\":\"edr-linux-p0-v1-fixture\",\"sha256\":\"%064d\"}", 1);
+  uint8_t *frame = malloc(EDR_EGRESS_FRAME_MAX);
+  assert(frame);
+  size_t n = edr_behavior_record_encode_protobuf(&record, frame, EDR_EGRESS_FRAME_MAX);
+  assert(n && edr_egress_frame_validate(frame, n, NULL, 0));
+  edr_v1_BehaviorEvent *event = decode_frame(frame, n);
+  assert(!event->has_behavior_alert && !event->which_detail && !event->required_evidence_fields);
+
+  strcpy(event->cmdline, "fixture-private-command");
+  n = immutable_encode(event, frame);
+  assert(!edr_egress_frame_validate(frame, n, NULL, 0));
+  event->cmdline[0] = '\0';
+  char *rule = strstr(event->ave_result_json, "R-LMOVE-002");
+  assert(rule);
+  rule[10] = '1'; // This signal is not an observation for the 3389 tuple.
+  n = immutable_encode(event, frame);
+  assert(!edr_egress_frame_validate(frame, n, NULL, 0));
+  free(event);
+  free(frame);
+}
+
+int main(void) { linux_remote_port_observation_egress(); engine_parent_alias_contract(); edr_egress_set_rule_projection_validator(synthetic_projection_owner,NULL); unknown_writer_object_replay(EDR_EVENT_FILE_WRITE,1); unknown_writer_object_replay(EDR_EVENT_FILE_CREATE,1); unknown_writer_object_replay(EDR_EVENT_FILE_READ,0); unknown_writer_object_replay(EDR_EVENT_FILE_DELETE,0); unknown_writer_object_replay(EDR_EVENT_FILE_RENAME,0); unknown_writer_object_replay(EDR_EVENT_REG_SET_VALUE,0); process_snapshot_egress(); terminal_snapshot_bytes_unchanged(); parent_relation_projection(); quoted_parent_command_egress(); unavailable_parent_purpose(); parent_resolution_diagnostics(); network_detail_competition(); evidence_projection_v2(); operation_without_user_purpose(); matrix(); purpose_masks(); historical_projection(); association_boundary(); paired_batch_classification();
   puts("egress batch policy: synthetic matrix passed"); return 0; }

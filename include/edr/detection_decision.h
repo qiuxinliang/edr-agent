@@ -44,4 +44,8 @@ void edr_detection_decision_evaluate(EdrBehaviorRecord *r, EdrDetectionDecision 
 void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
     EdrDetectionDecision *out, int p0_proven_miss);
 
+typedef int (*EdrHashBlocklistLookupFn)(const char *sha256, int64_t now_unix_ms,
+                                        char *out_rule_id, size_t out_rule_cap);
+void edr_detection_register_hash_blocklist_fn(EdrHashBlocklistLookupFn fn);
+
 #endif

@@ -8,6 +8,7 @@ commits precede receipts. Only synthetic counters/hashes appear in the report.
 import argparse
 from contextlib import closing
 import base64
+import errno
 import hashlib
 import http.client
 import http.server
@@ -16,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import sqlite3
 import ssl
 import struct
@@ -284,9 +286,29 @@ def is_paired_p0(frame, db, digest):
 class Receiver(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, certificate_root: Path, certificate: str, database: Path, port=0):
-        self.rule_ir_schema = current_p0_ir_schema()
+    def _bind_loopback(self, port, client_host):
+        # Match tcp_connect_host's first address for DNS scenarios. On Windows
+        # a refused ::1 attempt before every IPv4 request costs about 2 s.
+        # Keep literal-IP clients and existing fixed-port callers on IPv4.
+        if client_host == "localhost" and socket.has_ipv6:
+            addresses = socket.getaddrinfo("localhost", port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+            if addresses[0][0] == socket.AF_INET6 and addresses[0][4][0] == "::1":
+                self.address_family = socket.AF_INET6
+                try:
+                    return super().__init__(("::1", port), Handler)
+                except OSError as exc:
+                    # IPv6 can be compiled in but disabled on this machine.
+                    # Winsock reports the corresponding WSA codes in winerror.
+                    if (exc.errno not in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL, errno.EPROTONOSUPPORT)
+                            and getattr(exc, "winerror", None) not in (10047, 10049, 10043)):
+                        raise
+                    print("mTLS fixture: IPv6 loopback unavailable, using IPv4", file=sys.stderr)
+        self.address_family = socket.AF_INET
         super().__init__(("127.0.0.1", port), Handler)
+
+    def __init__(self, certificate_root: Path, certificate: str, database: Path, port=0, *, client_host="127.0.0.1"):
+        self.rule_ir_schema = current_p0_ir_schema()
+        self._bind_loopback(port, client_host)
         self.database = database
         self.observations = []
         self.errors = []
@@ -732,10 +754,13 @@ def main():
         for mode in modes:
             started = time.monotonic()
             print(f"mTLS scenario begin: {mode}", file=sys.stderr, flush=True)
-            server = Receiver(root, "wrong-host" if mode in ("wrong-host", "wrong-update-download-host") else "server", root / f"receiver-{mode}.db")
+            delivery = mode.startswith("positive-command-delivery-")
+            host = "127.0.0.1" if mode == "positive-ip" or delivery else "localhost"
+            server = Receiver(root, "wrong-host" if mode in ("wrong-host", "wrong-update-download-host") else "server",
+                              root / f"receiver-{mode}.db", client_host=host)
             try:
                 server.rule_downloads_enabled = mode == "positive" and not args.baseline
-                server.command_delivery_mode = mode.startswith("positive-command-delivery-")
+                server.command_delivery_mode = delivery
                 environment = os.environ.copy()
                 environment.pop("EDR_ZSTD_DICT_PATH", None)
                 environment.pop("EDR_CONTROL_DICT_PATH", None)
@@ -836,11 +861,6 @@ def main():
                     environment["EDR_TEST_UPDATE_PAYLOAD"] = payload
                     environment["EDR_TEST_UPDATE_ISSUED"] = issued
                     server.download_paths = {raw_path, runtime_path}
-                # The receiver listens only on IPv4. Delivery deadlines measure
-                # the queue owner, without localhost's refused IPv6 connection
-                # path. The existing IP SAN still requires real TLS identity;
-                # the original scenarios retain DNS/hostname coverage.
-                host = "127.0.0.1" if mode == "positive-ip" or server.command_delivery_mode is True else "localhost"
                 result = subprocess.run([args.client, f"https://{host}:{server.server_port}/api/v1",
                                          str(root / ("other-ca.pem" if mode in ("wrong-ca", "wrong-update-download-ca") else "ca.pem")),
                                          str(root / "client.pem"), str(root / "client.key"),

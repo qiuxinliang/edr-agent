@@ -1,0 +1,347 @@
+name: Frozen Windows regression 8e71329c
+on:
+  push:
+    branches: [codex/regression-8e71329c]
+permissions:
+  contents: read
+  actions: read
+env:
+  EDR_AGENT_VERSION: '3.2.769'
+  EDR_REGISTRY_CONTENT_VALIDATION: 'false'
+  WINDOWS_RELEASE_MODE: unsigned
+  EDR_RELEASE_PACKAGE_SCOPE: headless
+  P0_TEST_INPUTS_REF: 'f93a269b7e9574faef8ebed82b3b10a31ed80ca0'
+  P0_TEST_INPUTS_SHA256: 'c4f3e93c91a8120203e377b94f687a2280bb78a8816d8d6529ab98f1a0302930'
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  VCPKG_DOWNLOADS: ${{ github.workspace }}/.cache/vcpkg-downloads
+  VCPKG_BINARY_SOURCES: "clear;files,${{ github.workspace }}/.cache/vcpkg-bincache,readwrite"
+jobs:
+  windows-build:
+    name: Native regression ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      # AMD64 and ARM64 use separate runners, triplets, cache keys, build
+      # directories, and architecture-qualified release asset names.  Build
+      # both rows concurrently; bounded vcpkg retry still protects the rare
+      # source-cache fallback from transient GitHub archive throttling.
+      max-parallel: 2
+      matrix:
+        include:
+          - arch: amd64
+            runner: windows-2022
+            msvc_arch: x64
+            triplet: x64-windows
+            runtime_identifier: win-x64
+            cmake_processor: AMD64
+            include_windivert: "true"
+          - arch: arm64
+            runner: windows-11-vs2026-arm
+            msvc_arch: arm64
+            triplet: arm64-windows
+            runtime_identifier: win-arm64
+            cmake_processor: ARM64
+            include_windivert: "false"
+    env:
+      VCPKG_ROOT: ${{ github.workspace }}/vcpkg
+      VCPKG_DEFAULT_TRIPLET: ${{ matrix.triplet }}
+      EDR_RELEASE_ARCH: ${{ matrix.arch }}
+      EDR_VCPKG_TRIPLET: ${{ matrix.triplet }}
+      EDR_RUNTIME_IDENTIFIER: ${{ matrix.runtime_identifier }}
+      EDR_CMAKE_PROCESSOR: ${{ matrix.cmake_processor }}
+      EDR_INCLUDE_WINDIVERT: ${{ matrix.include_windivert }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check native host
+        shell: pwsh
+        run: |
+          $cpu=[System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+          $expected=if ($env:EDR_RELEASE_ARCH -eq 'amd64') {'X64'} else {'Arm64'}
+          if ($cpu -ne $expected) { throw 'Runner architecture mismatch' }
+          Write-Host "Native host $cpu | frozen source 8e71329cc4ce181809b6a5e6f8560619a3fd0e96"
+      - name: Restore pinned ARM64-host Python tool cache
+        if: matrix.arch == 'arm64'
+        id: python-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ${{ runner.tool_cache }}/Python/3.12.10/x64
+            ${{ runner.tool_cache }}/Python/3.12.10/x64.complete
+          key: python-tool-${{ runner.os }}-${{ runner.arch }}-3.12.10-x64-v1
+      - name: Set up pinned Python for release tools
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12.10'
+          architecture: x64
+      - name: Test private P0 checkout security and cleanup
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          & .\tests\test_private_p0_checkout.ps1
+      - name: Read frozen private P0 test inputs
+        timeout-minutes: 5
+        env:
+          P0_TEST_INPUTS_SSH_KEY: ${{ secrets.P0_TEST_INPUTS_SSH_KEY }}
+        shell: pwsh
+        run: |
+          & .\scripts\checkout_private_p0_inputs.ps1 -Directory .p0-test-inputs -Ref $env:P0_TEST_INPUTS_REF
+      - name: Install pinned P0 test verification dependency
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary=:all: --requirement .\requirements-release.txt
+          if ($LASTEXITCODE -ne 0) { throw 'P0 test verification dependency installation failed' }
+      - name: Verify frozen private P0 input identity and pair
+        shell: pwsh
+        run: |
+          python scripts/windows_release_checkpoint.py verify-p0-inputs --directory .p0-test-inputs
+          if ($LASTEXITCODE -ne 0) { throw 'P0 test inputs differ from the frozen prepare job' }
+      - name: Require the frozen 549-case matrix
+        shell: pwsh
+        run: |
+          if ($env:EDR_P0_TEST_MATRIX_CASES -ne '549' -or $env:EDR_P0_TEST_MATRIX_SHA256 -ne '6d9aff8ae1922aff318bad61b94c658f888bbfb13b4981815394fa429b25cb45') { throw 'Matrix mismatch' }
+      - name: AVE / behavior chain invariants (no vcpkg, bash)
+        shell: bash
+        run: |
+          chmod +x ./scripts/verify_ave_behavior_chain_invariants.sh
+          ./scripts/verify_ave_behavior_chain_invariants.sh
+
+      - name: Initialize pinned Visual Studio environment
+        shell: pwsh
+        run: .\scripts\Initialize-VSEnvironment.ps1 -Architecture '${{ matrix.msvc_arch }}'
+      - name: Preflight native P0 test compiler before dependencies
+        shell: pwsh
+        run: |
+          python tests/test_windows_release_gate.py WindowsReleaseGateTests.test_p0_direct_emit_windows_compiler_surface -v
+          if ($LASTEXITCODE -ne 0) { throw 'Native P0 compiler preflight failed before dependency installation' }
+      - name: Install build tools
+        shell: pwsh
+        run: .\scripts\Ensure-WindowsBuildTools.ps1
+      - name: Prepare vcpkg cache directories
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path (Join-Path $env:GITHUB_WORKSPACE '.cache/vcpkg-downloads') | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $env:GITHUB_WORKSPACE '.cache/vcpkg-bincache') | Out-Null
+
+      - name: Identify vcpkg cache toolchain
+        id: vcpkg-key
+        shell: pwsh
+        run: |
+          python -m unittest discover -s tests -p 'test_vcpkg_*cache*.py' -v
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg cache regression failed' }
+          & .\tests\test_vcpkg_install_retry.ps1
+          & .\tests\test_vs_host_architecture.ps1
+          python .\scripts\vcpkg_cache_key.py --triplet '${{ matrix.triplet }}'
+      - name: Cache vcpkg source and binary downloads
+        id: vcpkg-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            .cache/vcpkg-downloads
+            .cache/vcpkg-bincache
+          key: ${{ steps.vcpkg-key.outputs.key }}
+          restore-keys: |
+            ${{ steps.vcpkg-key.outputs.restore-prefix }}
+            vcpkg-${{ matrix.triplet }}-release-yara-fast-nogrpc-
+            vcpkg-prebuild-yara-${{ matrix.triplet }}-
+
+      - name: Restore shared vcpkg dependency cache
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python .\scripts\vcpkg_release_cache.py restore --key '${{ steps.vcpkg-key.outputs.key }}' --actions-cache-hit '${{ steps.vcpkg-cache.outputs.cache-hit }}'
+          if ($LASTEXITCODE -ne 0) { throw 'Shared dependency cache restore failed' }
+
+      - name: Bootstrap pinned vcpkg
+        working-directory: ${{ github.workspace }}
+        shell: pwsh
+        run: .\scripts\bootstrap_pinned_vcpkg.ps1
+
+      - name: vcpkg install (manifest)
+        working-directory: ${{ github.workspace }}
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "vcpkg.json")) { throw "missing vcpkg.json" }
+          $installedRoot = Join-Path $env:GITHUB_WORKSPACE "vcpkg_installed\$env:EDR_VCPKG_TRIPLET"
+          $installed_marker = Join-Path $env:GITHUB_WORKSPACE "vcpkg_installed\vcpkg\status"
+          if (Test-Path $installed_marker) {
+            Write-Host "[vcpkg] Packages already installed (from $env:VCPKG_SOURCE), verifying..."
+          }
+          $vroot = (Join-Path $env:GITHUB_WORKSPACE "vcpkg")
+          $env:VCPKG_ROOT = $vroot
+          $env:Path = $vroot + ";" + $env:Path
+          $tc = Join-Path $vroot "vcpkg.exe"
+          if (-not (Test-Path -LiteralPath $tc)) { throw "missing vcpkg.exe" }
+          Write-Host "[vcpkg] release path: curl + sqlite + yara (no grpc/protobuf)"
+          & .\scripts\Invoke-VcpkgInstallWithRetry.ps1 -VcpkgExe $tc -FeatureArgs @('--x-feature=sqlite', '--x-feature=yara') -MaxAttempts 6 -InitialBackoffSeconds 30
+          Write-Host "[vcpkg] YARA package probe under $installedRoot"
+          $yaraProbePaths = @(
+            (Join-Path $installedRoot "share\unofficial-libyara\unofficial-libyara-config.cmake"),
+            (Join-Path $installedRoot "include\yara.h"),
+            (Join-Path $installedRoot "include\yara\yara.h"),
+            (Join-Path $installedRoot "lib\yara.lib"),
+            (Join-Path $installedRoot "lib\libyara.lib")
+          )
+          $yaraFound = $false
+          foreach ($p in $yaraProbePaths) {
+            if (Test-Path -LiteralPath $p) { $yaraFound = $true; Write-Host "[vcpkg] found $p" } else { Write-Host "[vcpkg] missing $p" }
+          }
+          if (-not $yaraFound) {
+            throw "vcpkg install completed without a usable YARA package under $installedRoot"
+          }
+
+          "VCPKG_INSTALLED_ROOT=$installedRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Configure (Ninja, Release, no-gRPC)
+        env:
+          VCPKG_ROOT: ${{ github.workspace }}/vcpkg
+        shell: pwsh
+        run: |
+          $tcf = (Join-Path $env:VCPKG_ROOT "scripts\buildsystems\vcpkg.cmake")
+          if (-not (Test-Path -LiteralPath $tcf)) { throw "toolchain: $tcf" }
+          $registryContent = if ($env:EDR_REGISTRY_CONTENT_VALIDATION -eq 'true') { 'ON' } else { 'OFF' }
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_TOOLCHAIN_FILE="$tcf" `
+            "-DCMAKE_PREFIX_PATH=$env:VCPKG_INSTALLED_ROOT" `
+            "-DVCPKG_INSTALLED_DIR=$env:GITHUB_WORKSPACE/vcpkg_installed" `
+            "-DCMAKE_SYSTEM_PROCESSOR=$env:EDR_CMAKE_PROCESSOR" `
+            "-DEDR_WINDOWS_TARGET_ARCH=$env:EDR_RELEASE_ARCH" `
+            "-DVCPKG_MANIFEST_FEATURES=yara" `
+            "-DEDR_AGENT_VERSION_STRING=$env:EDR_AGENT_VERSION" `
+            "-DEDR_PCRE2_PRODUCER_TARGET=windows/$env:EDR_RELEASE_ARCH" `
+            "-DEDR_PCRE2_VCPKG_ROOT=$env:VCPKG_ROOT" `
+            -DEDR_WITH_INGEST_HTTPS_OPENSSL=ON `
+            -DEDR_WITH_P0_RULES_OPENSSL=ON `
+            -DEDR_REQUIRE_SQLITE=ON `
+            "-DEDR_ENABLE_REGISTRY_CONTENT_PILOT=$registryContent" `
+            -DEDR_WITH_YARA=ON `
+            -DEDR_REQUIRE_YARA=ON `
+            -DEDR_ENABLE_IPO=ON `
+            "-DEDR_P0_TEST_CONFIG_DIR=$env:EDR_BACKEND_CONFIG_DIR" `
+            "-DEDR_P0_TEST_MATRIX_SHA256=$env:EDR_P0_TEST_MATRIX_SHA256" `
+            -DEDR_BUILD_TESTS=ON
+          if (-not $?) { throw "cmake configure failed" }
+
+      - name: Verify YARA compile definition generated
+        shell: pwsh
+        run: |
+          $generated = @("build\build.ninja", "build\CMakeFiles\edr_agent.dir\flags.make") | Where-Object { Test-Path -LiteralPath $_ }
+          if (-not $generated) { throw "No generated build metadata found under build; cannot verify EDR_HAVE_YARA=1" }
+          $hasYara = $false
+          foreach ($p in $generated) {
+            if (Select-String -Path $p -SimpleMatch "EDR_HAVE_YARA=1" -Quiet) { $hasYara = $true; break }
+          }
+          if (-not $hasYara) { throw "Generated build files do not contain EDR_HAVE_YARA=1" }
+
+      - name: Verify release gate build dependencies
+        env:
+          # Keep the selected AMD64/ARM64 prefix available to nested CMake probes.
+          CMAKE_PREFIX_PATH: ${{ env.VCPKG_INSTALLED_ROOT }}
+        shell: pwsh
+        run: |
+          python tests/test_windows_release_gate.py --parallel 2
+          if ($LASTEXITCODE -ne 0) { throw "Windows release gate dependency regression failed" }
+          python tests/test_pcre2_cmake_gate.py PCRE2CMakeGateTests.test_static_matcher_header_wins_over_shared_dependency_prefix -v
+          if ($LASTEXITCODE -ne 0) { throw "Windows PCRE2 header isolation regression failed" }
+
+      - name: Build (Ninja)
+        shell: pwsh
+        run: |
+          $releaseTargets = @(
+            'edr_agent',
+            'forensic_collector',
+            'fd_installer_worker',
+            'fd_headless_uninstaller',
+            'windows_release_gate_tests'
+          )
+          if ($env:EDR_REGISTRY_CONTENT_VALIDATION -eq 'true') {
+            $releaseTargets += 'test_alert_window_signed_replay'
+          }
+          # Report independent build failures together; Ninja still exits nonzero.
+          cmake --build build --config Release --target $releaseTargets --parallel $env:NUMBER_OF_PROCESSORS --verbose -- -k 0
+          if ($LASTEXITCODE -ne 0) {
+            throw "Windows release product, installer or gate-test build failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Verify HTTPS REST and SQLite compiled in
+        shell: pwsh
+        run: |
+          $exe = @("build\FDSensor.exe", "build\Release\FDSensor.exe") | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if (-not $exe) { throw "FDSensor.exe not found after build" }
+          & ./scripts/Assert-WindowsPeArchitecture.ps1 -Path $exe -Architecture $env:EDR_RELEASE_ARCH
+          $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Resolve-Path $exe)))
+          if ($text.Contains("https requested but OpenSSL disabled")) { throw "missing HTTPS REST OpenSSL support" }
+          if ($text.Contains("sqlite disabled")) { throw "missing SQLite local storage support" }
+          if (-not $env:EDR_AGENT_VERSION) {
+            throw "EDR_AGENT_VERSION was not resolved from the release tag"
+          }
+          if (-not $text.Contains($env:EDR_AGENT_VERSION)) {
+            throw "FDSensor.exe does not contain release version '$env:EDR_AGENT_VERSION'"
+          }
+          if ($text.Contains("0.3.0")) {
+            throw "FDSensor.exe still contains legacy agent version fallback 0.3.0"
+          }
+          if ($text.Contains("This Agent build does not include libyara-backed YARA support")) {
+            throw "FDSensor.exe was built without libyara-backed YARA support"
+          }
+
+      - name: Stage vcpkg + MSVC runtime DLLs
+        shell: pwsh
+        run: |
+          ./scripts/stage_vcpkg_runtime_dlls_build_release.ps1
+          ./scripts/stage_msvc_runtime_dlls_build_release.ps1 -Architecture $env:EDR_RELEASE_ARCH
+          if ($env:EDR_INCLUDE_WINDIVERT -eq 'true') {
+            ./scripts/stage_windivert_runtime.ps1 -DestinationDir "build\Release"
+          } else {
+            Write-Host "WinDivert is intentionally omitted from ARM64: upstream WinDivert 2.2.2 has no ARM64 driver."
+          }
+
+          $stagedYara = @(Get-ChildItem -Path "build\Release" -Filter "*.dll" -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '(?i)yara.*\.dll$' })
+          if (-not $stagedYara -or $stagedYara.Count -lt 1) {
+            Write-Warning "No YARA runtime DLL staged; vcpkg libyara may be static for $env:EDR_VCPKG_TRIPLET."
+          } else {
+            Write-Host "Verified staged YARA runtime DLL(s): $($stagedYara.Name -join ', ')"
+          }
+
+      - name: Test
+        shell: pwsh
+        run: |
+          $opensslTools = Join-Path $env:VCPKG_INSTALLED_ROOT 'tools\openssl'
+          if (-not (Test-Path -LiteralPath (Join-Path $opensslTools 'openssl.exe') -PathType Leaf)) { throw 'Pinned vcpkg OpenSSL executable is required for isolated TLS gate fixtures' }
+          $env:PATH = "$opensslTools;$env:PATH"
+          $telemetryArgs = @{ BuildDir = 'build'; Configuration = 'Release' }
+          $telemetryArgs.OpenSslBin = $opensslTools
+          $telemetryArgs.IncludeReleaseGate = $true
+          & .\tests\run_telemetry_windows_native.ps1 @telemetryArgs
+          if ($LASTEXITCODE -ne 0) { throw 'Native telemetry release gate failed' }
+          if ($env:EDR_P0_TEST_MATRIX_SHA256) {
+            $receipt = "Frozen P0 replay matrix: cases=$env:EDR_P0_TEST_MATRIX_CASES sha256=$env:EDR_P0_TEST_MATRIX_SHA256"
+            if (-not (Select-String -LiteralPath build/native-release-LastTest.log -SimpleMatch $receipt -Quiet)) {
+              throw "Native release tests did not confirm the frozen P0 replay matrix"
+            }
+            Write-Host $receipt
+          }
+
+      - name: Exercise updater contracts on the native host
+        if: always() && !cancelled()
+        shell: pwsh
+        run: |
+          $u=(Resolve-Path ./scripts/edr_agent_inplace_update.ps1).Path
+          $h=(Get-FileHash -LiteralPath $u -Algorithm SHA256).Hash.ToLowerInvariant()
+          $bad=@()
+          foreach ($n in 'stop','health_clock','storage_start','admission','task_recovery') {
+            try {
+              $params=@{UpdaterPath=$u}
+              if ($n -in 'stop','health_clock') { $params.UpdaterSha256=$h }
+              & "./tests/test_windows_updater_$n.ps1" @params
+              Write-Host "Updater $n passed"
+            } catch { $bad += $n; Write-Warning $_.Exception.Message }
+          }
+          foreach ($n in 'first_hop','storage') {
+            try { & "./tests/test_windows_lifecycle_$n.ps1" -RepoRoot $PWD.Path; Write-Host "Lifecycle $n passed" }
+            catch { $bad += $n; Write-Warning $_.Exception.Message }
+          }
+          if ($bad.Count) { throw "Lifecycle failures $bad" }

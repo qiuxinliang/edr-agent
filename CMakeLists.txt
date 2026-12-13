@@ -68,6 +68,7 @@ option(EDR_BUILD_TESTS "Build CTest smoke/regression targets" ON)
 option(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT "Build the isolated file-write history pilot" OFF)
 option(EDR_ENABLE_REGISTRY_CONTENT_PILOT "Build the isolated Security 4657 audit text pilot" OFF)
 option(EDR_WITH_LINUX_COLLECTOR "On Linux, build collector_linux.c instead of collector_stub.c" ON)
+option(EDR_LINUX_AUDIT_FORK_READER_ONLY "Disable live fork-creator capture while retaining its durable reader" OFF)
 option(EDR_WITH_LINUX_FILE_WRITE "Build the optional bounded native Linux file writer producer" OFF)
 set(EDR_AGENT_VERSION_STRING
   "${PROJECT_VERSION}"
@@ -582,6 +583,7 @@ set(EDR_AGENT_SOURCES
   src/command/shell_exec.c
   src/command/sha256.c
   src/response/response_actions.c
+  src/response/hash_blocklist.c
   src/response/response_file.c
   src/response/response_file_security.c
   src/response/response_forensic.c
@@ -589,8 +591,11 @@ set(EDR_AGENT_SOURCES
   src/forensic/forensic_path.c
   src/forensic/forensic_worker.c
   src/forensic/deep_collector.c
+  src/forensic/process_inspect.c
+  src/collector/amsi_etw_context.c
   src/shell/shell_session.c
   src/pmfe/pmfe_engine.c
+  src/pmfe/pmfe_export_diff.c
   src/pmfe/pmfe_target_policy.c
   src/pmfe/pmfe_idle_scanner.c
   src/pmfe/pmfe_evidence.c
@@ -674,7 +679,7 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EDR_WITH_LINUX_COLLECTOR)
   find_library(EDR_AUPARSE_ARCHIVE libauparse.a REQUIRED)
   find_library(EDR_AUDIT_ARCHIVE libaudit.a REQUIRED)
   find_library(EDR_CAPNG_ARCHIVE libcap-ng.a REQUIRED)
-  list(APPEND EDR_AGENT_SOURCES src/collector/collector_linux.c)
+  list(APPEND EDR_AGENT_SOURCES src/collector/collector_linux.c src/collector/linux_audit_process.c)
 else()
   list(APPEND EDR_AGENT_SOURCES src/collector/collector_stub.c)
 endif()
@@ -741,6 +746,9 @@ else()
 endif()
 
 add_executable(edr_agent ${EDR_AGENT_SOURCES})
+if(EDR_LINUX_AUDIT_FORK_READER_ONLY AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_compile_definitions(edr_agent PRIVATE EDR_LINUX_AUDIT_FORK_READER_ONLY=1)
+endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set_property(TARGET edr_agent APPEND PROPERTY LINK_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/scripts/linux_isolate_host.sh"

@@ -18,6 +18,7 @@
 #include "edr/event_batch.h"
 #include "edr/event_bus.h"
 #include "edr/heartbeat.h"
+#include "edr/linux_security_observation.h"
 #include "edr/net_fanout_detector.h"
 #include "edr/ave_cross_engine_feed.h"
 #include "edr/ave_sdk.h"
@@ -29,6 +30,7 @@
 #include "edr/p0_rule_ir.h"
 #include "edr/p0_source_only_contract.h"
 #include "edr/pmfe.h"
+#include "pmfe_recovery_poll.h"
 #include "edr/process_tree_cache.h"
 #include "edr/storage_queue.h"
 #include "edr/time_util.h"
@@ -41,6 +43,8 @@
 #include "edr/process_generation.h"
 #include "edr/windows_file_identity.h"
 #include "parent_context_snapshot.h"
+#include "local_baseline_entities.h"
+#include "local_baseline_alert.h"
 
 #include <stddef.h>
 #include <stdio.h>
@@ -1216,12 +1220,12 @@ static int pmfe_enqueue_result_frame(const uint8_t *frame,size_t length) {
   free(wire); return ok;
 }
 
-static void poll_pmfe_followup_recovery(void) {
+static void poll_pmfe_followup_recovery(uint64_t *idle_ns, uint64_t now_ns) {
   EdrPmfeFollowupTask task;
   /* One bounded scan lease and one result handoff per preprocess turn. No
    * evidence-owner mutex is held while entering the PMFE or queue owners. */
-  if (edr_local_evidence_cache_pmfe_take_task(&task) &&
-      edr_pmfe_submit_associated_scan(&task)<0)
+  int taken = edr_local_evidence_cache_pmfe_take_task(&task);
+  if (taken && edr_pmfe_submit_associated_scan(&task)<0)
     edr_local_evidence_cache_pmfe_note_submit_failure(&task);
   uint8_t *frame=NULL; size_t length=0;
   int recovery=edr_local_evidence_cache_pmfe_replay_result(&frame,&length);
@@ -1237,6 +1241,7 @@ static void poll_pmfe_followup_recovery(void) {
     free(wire);
   }
   free(frame);
+  *idle_ns = (taken || recovery) ? 0u : now_ns;
 }
 
 static void emit_behavior_record(const EdrBehaviorRecord *br) {
@@ -1285,6 +1290,65 @@ static void emit_behavior_record(const EdrBehaviorRecord *br) {
   free(buf);
 }
 
+#ifdef __linux__
+static void emit_linux_observation(const EdrBehaviorRecord *source, const char *context) {
+  /* Reserve a separate, bounded allowance for incoming session records. A
+   * noisy connect source must not consume the authentication allowance. */
+  static struct { uint64_t minute; unsigned sent; } allowance[2];
+  const unsigned lane = source->type != EDR_EVENT_NET_CONNECT;
+  uint64_t minute = edr_monotonic_ns() / UINT64_C(60000000000);
+  if (edr_emit_rules_evaluate(source) == 0) return;
+  if (allowance[lane].minute != minute) {
+    allowance[lane].minute = minute;
+    allowance[lane].sent = 0;
+  }
+  if (allowance[lane].sent >= 64u) {
+    if (allowance[lane].sent == 64u) {
+      allowance[lane].sent++;
+      fprintf(stderr, "[preprocess] Linux %s observation rate exceeded (64/minute)\n",
+              lane ? "SSH session" : "connect");
+    }
+    edr_p0_rule_observe_validation_stage(source, "telemetry_disposition", "linux_observation_rate_limited");
+    return;
+  }
+  allowance[lane].sent++;
+  EdrBehaviorRecord event = {0};
+  event.type = source->type;
+  event.pid = source->pid;
+  event.priority = 1;
+  event.event_time_ns = source->event_time_ns;
+  snprintf(event.event_id, sizeof(event.event_id), "%s", source->event_id);
+  snprintf(event.endpoint_id, sizeof(event.endpoint_id), "%s", source->endpoint_id);
+  snprintf(event.tenant_id, sizeof(event.tenant_id), "%s", source->tenant_id);
+  snprintf(event.detection_context, sizeof(event.detection_context), "%s", context);
+  emit_behavior_record(&event);
+}
+
+static void emit_linux_connect_observation(const EdrBehaviorRecord *source,
+                                            const EdrP0NetworkObservation *match) {
+  const int ssh = source->net_dport == 22 &&
+      (!strcmp(source->exe_path, "/usr/bin/ssh") || !strcmp(source->exe_path, "/bin/ssh"));
+  const int in_progress = source->syscall_result == -115;
+  if ((!ssh && !match->rule_id[0]) || !source->pid ||
+      strcmp(source->syscall_sensor, "auditd") || strcmp(source->syscall_name, "connect") ||
+      !source->syscall_result_known || source->source_truncated_fields[0] ||
+      (!in_progress && (source->syscall_result != 0 || !source->syscall_success_known ||
+                        !source->syscall_success))) return;
+  char peer[INET6_ADDRSTRLEN];
+  if (!edr_linux_observation_peer(source->net_dst, peer)) return;
+  char context[EDR_LINUX_OBSERVATION_CAP];
+  int n = snprintf(context, sizeof(context),
+      "{\"schema\":\"" EDR_LINUX_OBSERVATION_SCHEMA "\",\"kind\":\"%s\","
+      "\"sensor\":\"auditd\",\"peer\":\"%s\",\"port\":%u,\"outcome\":\"%s\","
+      "\"signal\":\"%s\",\"bundle\":\"%s\",\"sha256\":\"%s\"}",
+      ssh ? "ssh_connect" : "remote_port", peer, (unsigned)source->net_dport,
+      in_progress ? "in_progress" : "completed", match->rule_id,
+      match->rule_id[0] ? match->binding.rules_bundle_version : "",
+      match->rule_id[0] ? match->binding.artifact_sha256 : "");
+  if (n > 0 && (size_t)n < sizeof(context)) emit_linux_observation(source, context);
+}
+#endif
+
 /* 节流的行为簇摘要 flush：最多每 ~30s 扫描一次已关闭窗口的聚合槽。 */
 static void poll_summary_flush(void) {
   static uint64_t s_last_flush_mono_ns;
@@ -1302,7 +1366,10 @@ static int p0_process_evidence_candidate(const EdrBehaviorRecord *br) {
   if (!br || br->type != EDR_EVENT_PROCESS_CREATE) return 0;
   /* Keep optional hash/signature work on its existing interest surface.
    * Waiting for an incomplete command must not itself start a file scan. */
-  if (edr_p0_rule_ir_br_matches_any(br)) return 1;
+  int matched = edr_p0_rule_ir_br_matches_any(br);
+  if (edr_validation_trace_enabled())
+    edr_validation_trace_event(br, "p0_process_precheck", matched ? "matched" : "no_match");
+  if (matched) return 1;
   return edr_p0_rule_ir_is_interesting_process_name(br->process_name) ||
          edr_p0_rule_ir_is_interesting_process_name(br->exe_path) ||
          edr_p0_rule_ir_is_interesting_process_name(br->image_path_canonical);
@@ -1484,6 +1551,14 @@ static void process_one_record(EdrBehaviorRecord br, const EdrEventSlot *slot) {
   }
 #endif
   apply_agent_ids_to_record(&br);
+#ifdef __linux__
+  if ((br.type == EDR_EVENT_AUTH_LOGIN || br.type == EDR_EVENT_AUTH_LOGOUT ||
+       br.type == EDR_EVENT_AUTH_FAILED) && br.detection_context[0] &&
+      !strcmp(br.syscall_sensor, "auditd")) {
+    if (linux_observations_enabled()) emit_linux_observation(&br, br.detection_context);
+    return;
+  }
+#endif
   (void)edr_local_evidence_cache_pmfe_apply_scope(&br);
   if (p0_process_collector_evidence_gate(&br)) {
     /* A collector capability assertion is intentionally source-only.  It may
@@ -1518,21 +1593,44 @@ static int baseline_path_is_system_trusted(const char *path) {
   lower[i] = '\0';
   return strstr(lower, "\\windows\\system32\\") != NULL ||
          strstr(lower, "\\windows\\syswow64\\") != NULL ||
+         strstr(lower, "\\windows\\microsoft.net\\") != NULL ||
+         strstr(lower, "\\windows\\uus\\") != NULL ||
+         strstr(lower, "\\windows\\servicing\\") != NULL ||
          strstr(lower, "\\program files\\") != NULL ||
          strstr(lower, "\\program files (x86)\\") != NULL ||
          strncmp(lower, "/usr/bin/", 9u) == 0 ||
          strncmp(lower, "/usr/sbin/", 10u) == 0;
 }
 
-static int baseline_resolve_signer_trusted(const EdrBehaviorRecord *br, const char *child_id) {
+static int baseline_path_is_system_task_path(const char *path) {
+  if (!path || !path[0]) return 0;
+  char lower[256];
+  size_t i = 0u;
+  for (; i + 1u < sizeof(lower) && path[i]; ++i) {
+    unsigned char c = (unsigned char)path[i];
+    if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+    lower[i] = (char)c;
+  }
+  lower[i] = '\0';
+  return strstr(lower, "\\microsoft\\windows\\") != NULL;
+}
+
+static int baseline_resolve_signer_trusted(const EdrBehaviorRecord *br,
+                                           const char *actor_or_child_path,
+                                           char *signer_out,
+                                           size_t signer_cap) {
+  if (signer_out && signer_cap > 0u) signer_out[0] = '\0';
   if (!br || br->cert_revoked_ancestor != 0u) {
     return 0;
   }
 #ifdef _WIN32
-  if (child_id && child_id[0] && br->process_start_key != 0u) {
+  if (actor_or_child_path && actor_or_child_path[0] && br->process_start_key != 0u) {
     EdrProcessEvidence ev;
     memset(&ev, 0, sizeof(ev));
-    if (edr_process_evidence_poll(child_id, br->process_start_key, edr_monotonic_ns(), &ev) == 1) {
+    if (edr_process_evidence_poll(actor_or_child_path, br->process_start_key, edr_monotonic_ns(), &ev) == 1) {
+      if (signer_out && signer_cap > 0u && ev.signer[0]) {
+        snprintf(signer_out, signer_cap, "%s", ev.signer);
+      }
       if (strcmp(ev.revocation, "revoked") == 0) {
         return 0;
       }
@@ -1552,10 +1650,21 @@ static int baseline_resolve_signer_trusted(const EdrBehaviorRecord *br, const ch
     }
   }
 #endif
-  if (edr_local_baseline_runtime_match_trusted_publisher(child_id)) {
+  if (edr_local_baseline_runtime_match_trusted_publisher(actor_or_child_path)) {
+    if (signer_out && signer_cap > 0u) snprintf(signer_out, signer_cap, "%s", "Trusted Publisher");
     return 1;
   }
-  return baseline_path_is_system_trusted(child_id);
+  if (baseline_path_is_system_trusted(actor_or_child_path)) {
+    if (signer_out && signer_cap > 0u) snprintf(signer_out, signer_cap, "%s", "Microsoft Windows System");
+    return 1;
+  }
+  if (br->type == EDR_EVENT_SCHEDULED_TASK_CREATE &&
+      br->encoded_command_type[0] == '\0' &&
+      baseline_path_is_system_task_path(br->scheduled_task_path)) {
+    if (signer_out && signer_cap > 0u) snprintf(signer_out, signer_cap, "%s", "Windows Built-in Task");
+    return 1;
+  }
+  return 0;
 }
 
 static void baseline_maybe_emit_active_alert(const EdrBehaviorRecord *br,
@@ -1607,7 +1716,7 @@ static void baseline_maybe_emit_active_alert(const EdrBehaviorRecord *br,
   edr_behavior_alert_emit_to_batch(&a);
 }
 
-static void edr_preprocess_feed_local_baseline(const EdrBehaviorRecord *br) {
+static void edr_preprocess_feed_local_baseline(const EdrBehaviorRecord *br, int p0_emitted) {
   if (!br || br->collector_evidence_gate[0]) {
     return;
   }
@@ -1633,72 +1742,9 @@ static void edr_preprocess_feed_local_baseline(const EdrBehaviorRecord *br) {
   memset(&obs, 0, sizeof(obs));
   obs.event_ns = br->event_time_ns > 0 ? br->event_time_ns : (int64_t)time(NULL) * 1000000000LL;
 
-  const char *child_id = br->image_path_canonical[0]
-                             ? br->image_path_canonical
-                             : (br->exe_path[0] ? br->exe_path : br->process_name);
-  char child_fallback[64];
-  child_fallback[0] = '\0';
-  if (!child_id || !child_id[0]) {
-    if (br->type == EDR_EVENT_SCHEDULED_TASK_CREATE && br->scheduled_task_path[0]) {
-      child_id = br->scheduled_task_path;
-    } else if (br->type == EDR_EVENT_NET_DNS_QUERY && br->dns_query[0]) {
-      child_id = br->dns_query;
-    } else if (br->type == EDR_EVENT_NET_CONNECT && br->net_dst[0]) {
-      child_id = br->net_dst;
-    } else if ((br->type == EDR_EVENT_REG_CREATE_KEY || br->type == EDR_EVENT_REG_SET_VALUE) && br->reg_key_path[0]) {
-      child_id = br->reg_key_path;
-    } else if ((br->type == EDR_EVENT_FILE_WRITE || br->type == EDR_EVENT_DLL_LOAD) && br->file_path[0]) {
-      child_id = br->file_path;
-    } else if (br->pid > 0u) {
-      snprintf(child_fallback, sizeof(child_fallback), "pid:%u", (unsigned)br->pid);
-      child_id = child_fallback;
-    }
-  }
-  const char *parent_id = br->parent_path[0] ? br->parent_path : br->parent_name;
-  char parent_fallback[64];
-  parent_fallback[0] = '\0';
-  if (!parent_id || !parent_id[0]) {
-    if (br->ppid == 4u) {
-      parent_id = "system";
-    } else if (br->ppid > 0u) {
-      snprintf(parent_fallback, sizeof(parent_fallback), "pid:%u", (unsigned)br->ppid);
-      parent_id = parent_fallback;
-    } else if (br->type != EDR_EVENT_PROCESS_CREATE && br->pid > 0u) {
-      snprintf(parent_fallback, sizeof(parent_fallback), "pid:%u", (unsigned)br->pid);
-      parent_id = parent_fallback;
-    }
-  }
-  obs.child_family_hash = edr_local_baseline_hash_normalized(child_id);
-  obs.parent_family_hash = edr_local_baseline_hash_normalized(parent_id);
-
-  if (obs.child_family_hash != 0ULL) {
-    obs.cms_keys[EDR_CMS_CH_PROCESS_PATH] = obs.child_family_hash;
-    obs.cms_present[EDR_CMS_CH_PROCESS_PATH] = 1u;
-  }
-  if (obs.parent_family_hash != 0ULL && obs.child_family_hash != 0ULL) {
-    obs.cms_keys[EDR_CMS_CH_PARENT_CHILD] =
-        obs.parent_family_hash ^ (obs.child_family_hash * 0x9e3779b97f4a7c15ULL);
-    obs.cms_present[EDR_CMS_CH_PARENT_CHILD] = 1u;
-  }
-  if (br->dns_query[0] || br->net_dst[0]) {
-    obs.cms_keys[EDR_CMS_CH_EXT_DOMAIN] =
-        edr_local_baseline_hash_normalized(br->dns_query[0] ? br->dns_query : br->net_dst);
-    obs.cms_present[EDR_CMS_CH_EXT_DOMAIN] = 1u;
-  }
-  if ((br->type == EDR_EVENT_FILE_WRITE || br->kernel_file_write) && br->file_path[0]) {
-    obs.cms_keys[EDR_CMS_CH_SENSITIVE_WR] = edr_local_baseline_hash_normalized(br->file_path);
-    obs.cms_present[EDR_CMS_CH_SENSITIVE_WR] = 1u;
-  }
-  if (br->type == EDR_EVENT_DLL_LOAD && br->file_path[0]) {
-    obs.cms_keys[EDR_CMS_CH_UNSIGNED_DLL] = edr_local_baseline_hash_normalized(br->file_path);
-    obs.cms_present[EDR_CMS_CH_UNSIGNED_DLL] = 1u;
-  }
-  if (br->reg_key_path[0] || br->scheduled_task_path[0]) {
-    obs.cms_keys[EDR_CMS_CH_PERSIST_OBJ] =
-        edr_local_baseline_hash_normalized(
-            br->reg_key_path[0] ? br->reg_key_path : br->scheduled_task_path);
-    obs.cms_present[EDR_CMS_CH_PERSIST_OBJ] = 1u;
-  }
+  const char *child_id, *parent_id;
+  baseline_map_entities(br, edr_process_create_is_lifecycle_authoritative(br),
+                        &obs, &child_id, &parent_id);
 
   size_t cmd_len = strlen(br->cmdline);
   size_t non_alnum = 0u;
@@ -1733,7 +1779,7 @@ static void edr_preprocess_feed_local_baseline(const EdrBehaviorRecord *br) {
                          ? (float)(strlen(br->dns_query) < 128u ? strlen(br->dns_query) : 128u) / 128.0f
                          : 0.0f;
 
-  obs.hard_ioa_score = 0.0f;
+  obs.hard_ioa_score = p0_emitted > 0 ? 0.90f : 0.0f;
   float heur = 0.03f;
   if (br->encoded_command_type[0]) heur += 0.30f;
   if (br->file_target_has_motw) heur += 0.25f;
@@ -1746,10 +1792,29 @@ static void edr_preprocess_feed_local_baseline(const EdrBehaviorRecord *br) {
   }
   if (heur > 1.0f) heur = 1.0f;
   obs.static_heur_score = heur;
-  obs.signer_trusted = (uint8_t)baseline_resolve_signer_trusted(br, child_id);
+  const char *signer_probe_path = child_id;
+  if (br->type == EDR_EVENT_REG_CREATE_KEY || br->type == EDR_EVENT_REG_SET_VALUE ||
+      br->type == EDR_EVENT_SERVICE_CREATE || br->type == EDR_EVENT_SCHEDULED_TASK_CREATE) {
+    if (br->image_path_canonical[0]) signer_probe_path = br->image_path_canonical;
+    else if (br->exe_path[0]) signer_probe_path = br->exe_path;
+    else if (br->parent_path[0]) signer_probe_path = br->parent_path;
+  }
+  char actor_signer[64];
+  obs.signer_trusted = (uint8_t)baseline_resolve_signer_trusted(br, signer_probe_path, actor_signer, sizeof(actor_signer));
+  const char *detail_text = NULL;
+  if (br->scheduled_task_path[0]) detail_text = br->scheduled_task_path;
+  else if (br->reg_key_path[0]) detail_text = br->reg_key_path;
+  else if (br->file_path[0]) detail_text = br->file_path;
+  else if (br->dns_query[0]) detail_text = br->dns_query;
+  else if (br->net_dst[0]) detail_text = br->net_dst;
+  else if (br->cmdline[0]) detail_text = br->cmdline;
   obs.maintenance_or_signed_update =
       (uint8_t)(edr_local_baseline_runtime_in_maintenance((int64_t)time(NULL) * 1000LL) ? 1u : 0u);
-  if (edr_local_baseline_runtime_evaluate_ctx(&obs, (uint32_t)br->type, parent_id, child_id, &verdict) == 0) {
+  uint8_t ref[EDR_SHA256_DIGEST_LEN];
+  int bound = p0_emitted > 0 && baseline_alert_ref_digest(br, ref);
+  if (edr_local_baseline_runtime_evaluate_detail_with_ref(
+          &obs, (uint32_t)br->type, parent_id, child_id, detail_text, actor_signer,
+          bound ? ref : NULL, &verdict) == 0) {
     baseline_maybe_emit_active_alert(br, &obs, &verdict, child_id);
   }
 }
@@ -1766,7 +1831,6 @@ static void process_enriched_record(EdrBehaviorRecord br, const EdrEventSlot *sl
   /* The history owner validates the exact generation for every event family. */
   edr_pid_history_pmfe_fill_record(&br);
   edr_validation_trace_parent_change(&br, previous_ppid, previous_parent_state, "enriched");
-  edr_preprocess_feed_local_baseline(&br);
 #ifdef _WIN32
   {
     const char *file_read_reason = p0_file_read_unavailable_reason(&br);
@@ -1796,6 +1860,8 @@ static void process_enriched_record(EdrBehaviorRecord br, const EdrEventSlot *sl
         edr_local_evidence_cache_resolve_commands(
             &br, &command_facts.subject, &command_facts.parent);
         command_facts_resolved = 1;
+        if (edr_validation_trace_enabled())
+          edr_validation_trace_event(&br, "p0_full_evaluation", "evidence_gate");
         if (!edr_p0_rule_ir_evaluate_record(&br, &command_facts, &evaluation)) {
           /* Failure is not a predicate miss or evidence invalidity. Preserve
            * the source and report the first failure without evaluating again. */
@@ -1856,17 +1922,34 @@ static void process_ready_record(EdrBehaviorRecord br, const EdrEventSlot *slot,
    * policy guards. Evaluate before generic admission so a local-only source
    * can still be represented by one combined source+alert frame. */
   int p0_proven_miss = 0;
+#ifdef __linux__
+  const int linux_connect = br.type == EDR_EVENT_NET_CONNECT && linux_observations_enabled();
+  EdrP0NetworkObservation observation;
+  int p0_emitted;
+  if (linux_connect)
+    p0_emitted = edr_p0_rule_try_emit_network_observation(&br, facts, &p0_proven_miss, &observation);
+  else p0_emitted = facts ? edr_p0_rule_try_emit_with_command_facts_status(
+                               &br, facts, &p0_proven_miss)
+                         : edr_p0_rule_try_emit_status(&br, &p0_proven_miss);
+#else
   int p0_emitted = facts ? edr_p0_rule_try_emit_with_command_facts_status(
                                &br, facts, &p0_proven_miss)
                          : edr_p0_rule_try_emit_status(&br, &p0_proven_miss);
+#endif
   edr_validation_trace_event(&br, "p0_evaluation", p0_emitted > 0 ? "emitted" :
       p0_proven_miss ? "proven_miss" : "not_proven_miss");
+  edr_preprocess_feed_local_baseline(&br, p0_emitted);
   edr_correlation_evaluate(&br); /* 集成点 B：序列/合流关联（总开关默认关时为 no-op） */
   edr_net_fanout_on_event(&br);
   EdrDetectionDecision dd;
   edr_detection_decision_evaluate_after_p0(&br, &dd, p0_proven_miss);
   int pmfe_associated=edr_local_evidence_cache_pmfe_result_pending(&br);
-  if (!edr_preprocess_admit_telemetry(&br, &dd) && !pmfe_associated) {
+  const int admit = edr_preprocess_admit_telemetry(&br, &dd);
+#ifdef __linux__
+  if (linux_connect && !dd.drop && p0_emitted == 0)
+    emit_linux_connect_observation(&br, &observation);
+#endif
+  if (!admit && !pmfe_associated) {
     edr_p0_rule_observe_validation_stage(&br, "telemetry_disposition",
           dd.drop ? "decision_drop" : strcmp(dd.selection_action, "local_only") == 0
               ? "local_only" : "emit_filter_rejected");
@@ -1974,6 +2057,15 @@ static void poll_p0_source_only_durable_retry(void) {
 static void process_one_slot(const EdrEventSlot *slot) {
   EdrBehaviorRecord br;
   edr_behavior_from_slot(slot, &br);
+#ifdef __linux__
+  if (br.linux_audit_fork_creator[0]) {
+    /* The original observation already traversed the ordinary pipeline.
+     * Follow up only the signed creator-aware rule using the same event ID. */
+    apply_agent_ids_to_record(&br);
+    (void)edr_p0_rule_try_emit(&br);
+    return;
+  }
+#endif
   edr_validation_trace_event(&br, "normalized", "decoded");
   if (br.collector_evidence_gate[0]) {
     process_one_record(br, slot);
@@ -2096,6 +2188,7 @@ static DWORD WINAPI preprocess_main(void *arg) {
 #else
 static void *preprocess_main(void *arg) {
 #endif
+  uint64_t pmfe_idle_ns = 0u;
   (void)arg;
   for (;;) {
     if(atomic_load(&s_stop_preprocess)) {
@@ -2110,7 +2203,9 @@ static void *preprocess_main(void *arg) {
     atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_PENDING_EVIDENCE, memory_order_relaxed);
     poll_pending_process_evidence();
     atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_PRE_DEQUEUE, memory_order_relaxed);
-    poll_pmfe_followup_recovery();
+    uint64_t now_ns = edr_monotonic_ns();
+    if (pmfe_recovery_due(pmfe_idle_ns, now_ns, atomic_load(&s_stop_preprocess)))
+      poll_pmfe_followup_recovery(&pmfe_idle_ns, now_ns);
     if(edr_p0_rule_source_only_stop_group_failed()) goto source_unconfirmed;
     /* Expire old process generations before taking the arriving bus owner.
      * If expiry cannot commit, that next slot must remain on the bus. */
@@ -2120,6 +2215,7 @@ static void *preprocess_main(void *arg) {
     if (edr_event_bus_try_pop(s_bus, &slot)) {
       atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_SLOT, memory_order_relaxed);
       process_one_slot(&slot);
+      if (pmfe_recovery_input(slot.type)) pmfe_idle_ns = 0u;
       atomic_fetch_add_explicit(&s_worker_completed_slots, 1u, memory_order_relaxed);
       if(edr_p0_rule_source_only_stop_group_failed()) goto source_unconfirmed;
       atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_PENDING_CREATE, memory_order_relaxed);

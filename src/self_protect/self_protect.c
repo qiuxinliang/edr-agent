@@ -17,6 +17,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <psapi.h>
 #endif
 
 static int s_active;
@@ -75,7 +76,28 @@ int edr_self_protect_debugger_attached(void) {
 #endif
 }
 
-void edr_self_protect_format_status(char *buf, size_t cap) {
+/* Use the same per-type snapshot as health reporting. Reading three counters
+ * separately under load can produce a total inconsistent with its two parts.
+ * These are rejected enqueue attempts, not unique lost events. */
+static void format_bus_counters(char *buf, size_t cap) {
+  EdrEventBusRejections rejected;
+  uint64_t ordinary = 0, p0 = 0;
+  edr_event_bus_rejection_snapshot(s_bus, &rejected);
+  for (size_t i = 0; i < EDR_EVENT_BUS_REJECTION_TYPES; ++i) {
+    ordinary += rejected.ordinary[i];
+    p0 += rejected.p0[i];
+  }
+  int n = snprintf(buf, cap, "hw_hits=%llu dropped=%llu",
+                   (unsigned long long)(s_bus ? edr_event_bus_high_water_hits(s_bus) : 0ull),
+                   (unsigned long long)(ordinary + p0));
+  if (n < 0 || (size_t)n >= cap) return;
+  /* Older status callers may only have room for the original aggregate. */
+  int extra = snprintf(buf + n, cap - (size_t)n, " ordinary_reserve_rejected=%llu p0_reserve_rejected=%llu",
+                       (unsigned long long)ordinary, (unsigned long long)p0);
+  if (extra < 0 || (size_t)extra >= cap - (size_t)n) buf[n] = '\0';
+}
+
+static void format_status(char *buf, size_t cap, const EdrEventBusSnapshot *snapshot) {
   if (!buf || cap < 32u) {
     return;
   }
@@ -83,7 +105,8 @@ void edr_self_protect_format_status(char *buf, size_t cap) {
   if (s_bus) {
     uint32_t c = edr_event_bus_capacity(s_bus);
     if (c > 0u) {
-      pct = (unsigned)(100u * edr_event_bus_used_approx(s_bus) / c);
+      uint32_t used = snapshot ? snapshot->used : edr_event_bus_used_approx(s_bus);
+      pct = (unsigned)(100ull * used / c);
     }
   }
 #ifdef _WIN32
@@ -93,11 +116,60 @@ void edr_self_protect_format_status(char *buf, size_t cap) {
 #endif
   int ac = s_active ? 1 : 0;
   int adcfg = (s_cfg && s_cfg->self_protect.anti_debug) ? 1 : 0;
-  snprintf(buf, cap, "active=%d debugger=%d bus_pct=%u job_win=%d anti_debug_cfg=%d hw_hits=%llu dropped=%llu",
-           ac, edr_self_protect_debugger_attached(), pct, job, adcfg,
-           (unsigned long long)(s_bus ? edr_event_bus_high_water_hits(s_bus) : 0ull),
-           (unsigned long long)(s_bus ? edr_event_bus_dropped_total(s_bus) : 0ull));
+  int n = snprintf(buf, cap, "active=%d debugger=%d bus_pct=%u job_win=%d anti_debug_cfg=%d ",
+                   ac, edr_self_protect_debugger_attached(), pct, job, adcfg);
+  if (n < 0 || (size_t)n >= cap) return;
+  if (snapshot) {
+    /* Windows watchdog already captured both rejection classes under one
+     * try-lock and prints them with the flow counters. Do not lock again. */
+    snprintf(buf + n, cap - (size_t)n, "hw_hits=%llu dropped=%llu",
+             (unsigned long long)snapshot->high_water_hits, (unsigned long long)snapshot->dropped);
+  } else {
+    format_bus_counters(buf + n, cap - (size_t)n);
+  }
 }
+
+void edr_self_protect_format_status(char *buf, size_t cap) {
+  format_status(buf, cap, NULL);
+}
+
+#ifdef _WIN32
+static uint64_t filetime_ticks(FILETIME value) {
+  return ((uint64_t)value.dwHighDateTime << 32) | value.dwLowDateTime;
+}
+
+/* One Windows bus per Agent lifetime. Read counters under the existing lock,
+ * then collect process costs outside it. Never infer a pop from POSIX estimates. */
+static void log_windows_watchdog(void) {
+  char status[192], cost[160] = "";
+  EdrEventBusSnapshot bus;
+  if (!edr_event_bus_try_snapshot(s_bus, &bus)) {
+    fprintf(stderr, "[self_protect] watchdog bus_snapshot=unavailable\n");
+    return;
+  }
+  ULONGLONG tick = GetTickCount64();
+  format_status(status, sizeof(status), &bus);
+  HANDLE process = GetCurrentProcess();
+  FILETIME born, exited, kernel, user;
+  if (!GetProcessTimes(process, &born, &exited, &kernel, &user)) {
+    fprintf(stderr, "[self_protect] watchdog %s process_times_error=%lu\n", status, GetLastError());
+    return;
+  }
+  IO_COUNTERS io;
+  PROCESS_MEMORY_COUNTERS memory;
+  if (GetProcessIoCounters(process, &io) &&
+      GetProcessMemoryInfo(process, &memory, sizeof(memory))) {
+    snprintf(cost, sizeof(cost), " working_set=%llu read_bytes=%llu write_bytes=%llu",
+             (unsigned long long)memory.WorkingSetSize, io.ReadTransferCount, io.WriteTransferCount);
+  }
+  fprintf(stderr, "[self_protect] watchdog %s tick_ms=%llu pid=%lu born_100ns=%llu "
+          "capacity=%u used=%u pushed=%llu ordinary_rejected=%llu p0_rejected=%llu cpu_100ns=%llu%s\n",
+          status, tick, GetCurrentProcessId(), (unsigned long long)filetime_ticks(born),
+          edr_event_bus_capacity(s_bus), bus.used, (unsigned long long)bus.pushed,
+          (unsigned long long)bus.ordinary_rejected, (unsigned long long)bus.p0_rejected,
+          (unsigned long long)(filetime_ticks(kernel) + filetime_ticks(user)), cost);
+}
+#endif
 
 static void try_install_job_windows(void) {
 #ifdef _WIN32
@@ -228,10 +300,10 @@ void edr_self_protect_poll(void) {
       unsigned pct = (unsigned)(100u * used / cap);
       if (pct >= s_cfg->self_protect.event_bus_pressure_warn_pct) {
         if ((s_pressure_warn_count++ % 25u) == 0u) {
-          fprintf(stderr, "[self_protect] event bus usage %u%% (threshold %u%%) hw_hits=%llu dropped=%llu\n", pct,
-                  (unsigned)s_cfg->self_protect.event_bus_pressure_warn_pct,
-                  (unsigned long long)edr_event_bus_high_water_hits(s_bus),
-                  (unsigned long long)edr_event_bus_dropped_total(s_bus));
+          char counters[160];
+          format_bus_counters(counters, sizeof(counters));
+          fprintf(stderr, "[self_protect] event bus usage %u%% (threshold %u%%) %s\n", pct,
+                  (unsigned)s_cfg->self_protect.event_bus_pressure_warn_pct, counters);
         }
       }
     }
@@ -256,9 +328,13 @@ void edr_self_protect_poll(void) {
     unsigned ticks_per_s = 5u;
     unsigned period = s_cfg->self_protect.watchdog_log_interval_s * ticks_per_s;
     if (period > 0u && (s_poll_tick % period) == 0u) {
-      char st[160];
+#ifdef _WIN32
+      log_windows_watchdog();
+#else
+      char st[256];
       edr_self_protect_format_status(st, sizeof(st));
       fprintf(stderr, "[self_protect] watchdog %s\n", st);
+#endif
     }
   }
 

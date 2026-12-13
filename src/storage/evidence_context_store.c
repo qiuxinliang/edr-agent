@@ -87,8 +87,13 @@ static const char compact_schema[] =
     "created_ns INTEGER,upload_status TEXT,minio_key TEXT,"
     "CHECK((source_identity IS NOT NULL AND length(source_identity)=32 AND artifact_override IS NULL) OR "
     "(source_identity IS NULL AND artifact_override IS NOT NULL)),"
-    "UNIQUE(candidate_key,source_identity),UNIQUE(candidate_key,fact_key));"
-    "CREATE INDEX idx_compact_context_candidate_time ON compact_context_refs(candidate_key,created_ns);"
+    /* Keep the table constraint used by retirement's owner/fact cursor. */
+    "UNIQUE(candidate_key,fact_key));"
+    /* Keep the name expected by installed startup cost probes. Rows for one
+     * source arrive together during fanout. Keeping this index unique also
+     * preserves the installed writer's candidate/source conflict target. */
+    "CREATE UNIQUE INDEX idx_compact_context_candidate_time "
+    "ON compact_context_refs(source_identity,candidate_key);"
     "CREATE INDEX idx_compact_context_fact ON compact_context_refs(fact_key);"
     /* INTEGER PRIMARY KEY is already the index's implicit tie-breaker. Keeping
      * candidate_key here widens every entry and forces a sort for oldest-id
@@ -604,7 +609,8 @@ static const char legacy_ref_upsert[] =
     "INSERT INTO candidate_context_refs(artifact_id,candidate_id,fact_id,candidate_id_json,created_ns,upload_status,minio_key) "
     "VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(artifact_id) DO UPDATE SET "
     "candidate_id=excluded.candidate_id,fact_id=excluded.fact_id,candidate_id_json=excluded.candidate_id_json,"
-    "created_ns=excluded.created_ns,upload_status=excluded.upload_status,minio_key=excluded.minio_key;";
+    "created_ns=excluded.created_ns,upload_status=excluded.upload_status,minio_key=excluded.minio_key "
+    "WHERE ?8 IS NULL OR (?8<>'' AND candidate_id=excluded.candidate_id AND fact_id=?8);";
 
 int edr_context_writer_open(EdrContextStore *s, EdrContextWriter *w,
                             int migrate_existing) {
@@ -653,6 +659,12 @@ int edr_context_writer_put(EdrContextWriter *w, const char *artifact, const char
       if (!owner || strcmp(owner, candidate)) {
         snprintf(s->error, sizeof(s->error), "context artifact candidate conflict"); reset(lookup); return -1;
       }
+      if (w->expected_fact) {
+        const char *prior = (const char *)sqlite3_column_text(lookup, 1);
+        if (!prior || !*w->expected_fact || strcmp(prior, w->expected_fact)) {
+          snprintf(s->error, sizeof(s->error), "context fact changed after replay check"); reset(lookup); return -1;
+        }
+      }
       if (sqlite3_column_type(lookup, 3) != SQLITE_INTEGER ||
           (sqlite3_column_int(lookup, 3) != 0 && sqlite3_column_int(lookup, 3) != 1)) {
         snprintf(s->error, sizeof(s->error), "context reference layout invalid"); reset(lookup); return -1;
@@ -673,11 +685,15 @@ int edr_context_writer_put(EdrContextWriter *w, const char *artifact, const char
     if (text(st, 1, artifact) != SQLITE_OK || text(st, 2, candidate) != SQLITE_OK ||
         text(st, 3, fact) != SQLITE_OK || text(st, 4, candidate_json) != SQLITE_OK ||
         (created_null ? sqlite3_bind_null(st, 5) : sqlite3_bind_int64(st, 5, created)) != SQLITE_OK ||
-        text(st, 6, upload) != SQLITE_OK || text(st, 7, key) != SQLITE_OK) {
+        text(st, 6, upload) != SQLITE_OK || text(st, 7, key) != SQLITE_OK ||
+        text(st, 8, w->expected_fact) != SQLITE_OK) {
       int err = fail(s, "bind legacy context reference failed"); reset(st); return err;
     }
     int step_rc = sqlite3_step(st);
     int err = (step_rc == SQLITE_DONE) ? 0 : fail(s, "write legacy context reference failed");
+    if (!err && w->expected_fact && sqlite3_changes(s->db) != 1) {
+      snprintf(s->error, sizeof(s->error), "context fact changed after replay check"); err = -1;
+    }
     reset(st);
     return err;
   }
@@ -1302,6 +1318,7 @@ unfinished:
   sqlite3_finalize(st); st=NULL; sqlite3_finalize(ref); ref=NULL;
   for (unsigned i=0;i<RETIRE_STATEMENT_COUNT;++i) if (repeat[i]) reset(repeat[i]);
   if (counts.progressed && retirement_save_progress(s,candidate_id,phase,pressure,legacy,cursor)!=0) goto done;
+  counts.compact_proof_pending=counts.progressed && phase==1 && cursor>0;
   result=2; goto done;
 storage_failed:
   fail(s,"retirement progress storage failed");

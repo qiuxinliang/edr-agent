@@ -22,6 +22,7 @@
 #include "edr/command_cancel.h"
 #include "edr/command_contract.h"
 #include "alert_window_scope.h"
+#include "baseline_alert_scope.h"
 #include "edr/command_executor.h"
 #include "edr/command_registry.h"
 #include "edr/command_state.h"
@@ -43,6 +44,8 @@
 #include "edr/preprocess.h"
 #include "edr/response.h"
 #include "edr/response_utils.h"
+#include "edr/hash_blocklist.h"
+#include "edr/process_inspect.h"
 #include "edr/process_generation.h"
 #include "edr/resource.h"
 #include "edr/transport_v2.h"
@@ -1126,6 +1129,56 @@ static void do_pull_local_baseline(const char *cmd_id, const EdrSoarCommandMeta 
   } else {
     s_exec_fail++;
     audit_both(cmd_id, detail);
+    soar_emit(cmd_id, sm, EdrCmdExecFailed, 1, detail);
+  }
+}
+
+static void do_pull_alert_baseline(const char *cmd_id, const uint8_t *payload,
+                                    size_t len, const EdrSoarCommandMeta *sm) {
+  char detail[4096] = {0};
+  cJSON *request = edr_egress_parse_purpose_object(payload, len);
+  const char *ref = baseline_alert_ref(request);
+  int rc;
+  if (!ref) {
+    rc = -1;
+    snprintf(detail, sizeof(detail), "invalid baseline scope");
+  } else {
+    /* An unsigned compatibility request has no durable signed grant. Never
+     * use it to look up an event or write its details into the audit log. */
+    const EdrCommandResultAuthorization *auth = sm ? &sm->result_authorization : NULL;
+    const EdrConfig *cfg = edr_command_get_config();
+    cJSON *contract = auth && memchr(auth->content_contract, 0, sizeof(auth->content_contract))
+        ? edr_egress_parse_purpose_object(auth->content_contract, strlen(auth->content_contract)) : NULL;
+    const char *bound = baseline_alert_ref(cJSON_GetObjectItemCaseSensitive(contract, "request"));
+    const char *schema = window_string(contract, "schema"), *kind = window_string(contract, "kind");
+    struct timespec wall;
+    int64_t now = timespec_get(&wall, TIME_UTC) == TIME_UTC
+                    ? (int64_t)wall.tv_sec * 1000 + wall.tv_nsec / 1000000 : 0;
+    if (!auth || !cfg || !bound || strcmp(ref, bound) || !schema || strcmp(schema, "edr.command.result-purpose.v1") ||
+        !kind || strcmp(kind, "typed") || !cmd_id ||
+        !memchr(auth->command_id, 0, sizeof(auth->command_id)) || strcmp(auth->command_id, cmd_id) ||
+        !memchr(auth->command_type, 0, sizeof(auth->command_type)) || strcmp(auth->command_type, "pull_alert_baseline") ||
+        !memchr(auth->tenant_id, 0, sizeof(auth->tenant_id)) || strcmp(auth->tenant_id, cfg->agent.tenant_id) ||
+        !memchr(auth->endpoint_id, 0, sizeof(auth->endpoint_id)) || strcmp(auth->endpoint_id, cfg->agent.endpoint_id) ||
+        sm->issued_at_unix_ms <= 0 || now < sm->issued_at_unix_ms || now >= auth->expires_unix_ms ||
+        sm->deadline_ms > 60000 || now - sm->issued_at_unix_ms >= sm->deadline_ms ||
+        cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(contract, "issued_unix_ms")) != (double)sm->issued_at_unix_ms) {
+      rc = -1;
+      snprintf(detail, sizeof(detail), "baseline alert scope not authorized");
+    } else {
+      rc = edr_local_baseline_runtime_alert_snapshot_json(ref, detail, sizeof(detail));
+    }
+    cJSON_Delete(contract);
+  }
+  cJSON_Delete(request);
+  s_handled++;
+  if (rc == 0) {
+    s_exec_ok++;
+    audit_both(cmd_id, "alert baseline queried");
+    soar_emit(cmd_id, sm, EdrCmdExecOk, 0, detail);
+  } else {
+    s_exec_fail++;
+    audit_both(cmd_id, "alert baseline unavailable");
     soar_emit(cmd_id, sm, EdrCmdExecFailed, 1, detail);
   }
 }
@@ -2546,6 +2599,8 @@ static void do_shell_close(const char *cmd_id, const uint8_t *pl, size_t len,
   audit_both(cmd_id, "shell_close: ok");
   soar_emit_ex(cmd_id, sm, EdrCmdExecOk, 0, "shell session closed", "ok", NULL);
 }
+
+#include "case_original.inc"
 
 static void do_rtr_get_file(const char *cmd_id, const uint8_t *pl, size_t len,
                             const EdrSoarCommandMeta *sm) {
@@ -5252,7 +5307,7 @@ static int command_signature_policy_for(const char *cmd_id, const char *cmd_type
                                         const EdrSoarCommandMeta *sm, int internal_trusted,
                                         CommandSignaturePolicy *out, char *reason, size_t reason_cap) {
   const EdrCommandDescriptor *listener_def = edr_command_registry_lookup(cmd_type);
-  if (internal_trusted && (!strcmp(cmd_type,ALERT_WINDOW_COMMAND) || !strcmp(cmd_type,"containment_observation_v2") ||
+  if (internal_trusted && (!strcmp(cmd_type,"pull_alert_baseline") || !strcmp(cmd_type,ALERT_WINDOW_COMMAND) || !strcmp(cmd_type,"containment_observation_v2") ||
       (listener_def && listener_def->kind == EDR_COMMAND_KIND_LISTENER_SUMMARY_V1))) {
     snprintf(reason,reason_cap,"read-only evidence command requires an external signed request");
     return 0;
@@ -5838,6 +5893,21 @@ static char *pmfe_completion_result_json(PmfeCompletion *completion) {
         "process_level_correlation_not_region_writer_attribution");
   }
   cJSON *artifacts = cJSON_AddArrayToObject(root, "artifacts");
+  if (r->inline_hook_count > 0u) {
+    cJSON *hooks = cJSON_AddArrayToObject(root, "inline_hook_diffs");
+    for (uint8_t hi = 0u; hi < r->inline_hook_count && hi < EDR_PMFE_MAX_INLINE_HOOKS; hi++) {
+      const EdrPmfeInlineHookResult *hk = &r->inline_hooks[hi];
+      cJSON *item = cJSON_CreateObject();
+      cJSON_AddStringToObject(item, "module", hk->module_name);
+      cJSON_AddStringToObject(item, "symbol", hk->symbol_name);
+      cJSON_AddNumberToObject(item, "exportRva", (double)hk->export_rva);
+      cJSON_AddNumberToObject(item, "firstDiffOffset", (double)hk->first_diff_offset);
+      cJSON_AddStringToObject(item, "cleanHex", hk->clean_hex);
+      cJSON_AddStringToObject(item, "patchedHex", hk->patched_hex);
+      cJSON_AddStringToObject(item, "classification", hk->classification);
+      cJSON_AddItemToArray(hooks, item);
+    }
+  }
   cJSON *regions = cJSON_AddArrayToObject(root, "regions");
   int upload_failed = 0;
   for (uint8_t i = 0; i < r->region_count && i < EDR_PMFE_MAX_REGIONS; i++) {
@@ -6234,6 +6304,14 @@ static int command_receive_envelope_impl(const char *command_id, const char *com
     return 0;
   }
 
+  if (!strcmp(t, "collect_case_original_v1") &&
+      (!signature_policy.required || internal_trusted || sm->issued_at_unix_ms <= 0 ||
+       !sm->deadline_ms || sm->deadline_ms > 120000u ||
+       sm->issued_at_unix_ms > INT64_MAX - sm->deadline_ms)) {
+    audit_both(id, "case original requires signed remote authorization and original deadline");
+    return 0;
+  }
+
   int existing_final=edr_command_state_has_final(id,sm);
   if(existing_final) {
     audit_both(id,existing_final>0 ? "duplicate command suppressed before admission; original durable result retained" : "command duplicate check unavailable; receipt deferred");
@@ -6419,6 +6497,49 @@ void edr_command_execute_received_envelope(const char *command_id, const char *c
       else s_exec_fail++;
       return;
     }
+    case EDR_COMMAND_KIND_KILL_PROCESS_TREE: {
+      EdrCommandExecutionStatus status = edr_command_kill_process_tree(id, payload, payload_len, sm);
+      if (status == EdrCmdExecOk) s_exec_ok++;
+      else if (status == EdrCmdExecRejected) s_rejected++;
+      else s_exec_fail++;
+      return;
+    }
+    case EDR_COMMAND_KIND_BLOCK_HASH: {
+      EdrCommandExecutionStatus status = edr_command_block_hash(id, payload, payload_len, sm);
+      if (status == EdrCmdExecOk) s_exec_ok++;
+      else if (status == EdrCmdExecRejected) s_rejected++;
+      else s_exec_fail++;
+      return;
+    }
+    case EDR_COMMAND_KIND_UNBLOCK_HASH: {
+      EdrCommandExecutionStatus status = edr_command_unblock_hash(id, payload, payload_len, sm);
+      if (status == EdrCmdExecOk) s_exec_ok++;
+      else if (status == EdrCmdExecRejected) s_rejected++;
+      else s_exec_fail++;
+      return;
+    }
+    case EDR_COMMAND_KIND_PROCESS_INSPECT: {
+      uint32_t pid = 0u;
+      uint64_t creation = 0u;
+      cJSON *root = payload ? cJSON_ParseWithLength((const char *)payload, payload_len) : NULL;
+      const cJSON *pv = cJSON_GetObjectItemCaseSensitive(root, "pid");
+      const cJSON *cv = cJSON_GetObjectItemCaseSensitive(root, "process_creation_filetime_100ns");
+      if (cJSON_IsNumber(pv) && pv->valuedouble > 0) pid = (uint32_t)pv->valuedouble;
+      if (cJSON_IsString(cv) && cv->valuestring[0]) creation = strtoull(cv->valuestring, NULL, 10);
+      cJSON_Delete(root);
+      char inspect_json[16384];
+      int irc = edr_process_inspect_json(pid, creation, inspect_json, sizeof(inspect_json));
+      if (irc == 0) {
+        s_handled++;
+        s_exec_ok++;
+        edr_command_emit_always_typed(id, "rtr_process_inspect", sm, EdrCmdExecOk, 0, inspect_json);
+      } else {
+        s_exec_fail++;
+        edr_command_emit_always_typed(id, "rtr_process_inspect", sm, EdrCmdExecFailed, irc,
+                                      inspect_json[0] ? inspect_json : "process_inspect_failed");
+      }
+      return;
+    }
     case EDR_COMMAND_KIND_COLLECT_FORENSIC:
       edr_response_collect_forensic(id, payload, payload_len, sm);
       return;
@@ -6575,6 +6696,11 @@ void edr_command_execute_received_envelope(const char *command_id, const char *c
     case EDR_COMMAND_KIND_FILE_STAT:
       do_file_stat(id, payload, payload_len, sm);
       return;
+#ifdef _WIN32
+    case EDR_COMMAND_KIND_CASE_ORIGINAL:
+      do_case_original(id, payload, payload_len, sm);
+      return;
+#endif
     case EDR_COMMAND_KIND_GET_FILE:
       do_rtr_get_file(id, payload, payload_len, sm);
       return;
@@ -6622,6 +6748,9 @@ void edr_command_execute_received_envelope(const char *command_id, const char *c
       return;
     case EDR_COMMAND_KIND_PULL_LOCAL_BASELINE:
       do_pull_local_baseline(id, sm);
+      return;
+    case EDR_COMMAND_KIND_PULL_ALERT_BASELINE:
+      do_pull_alert_baseline(id, payload, payload_len, sm);
       return;
     case EDR_COMMAND_KIND_UPDATE_SERVER_ADDRESS:
       do_update_server_address(id, payload, payload_len, sm);

@@ -4,6 +4,7 @@
 #else
 #include <arpa/inet.h>
 #endif
+#include "case_original_scope.h"
 #include "edr/command_cancel.h"
 #include "edr/command_state.h"
 #include "edr/local_evidence_cache.h"
@@ -2039,6 +2040,38 @@ int edr_command_state_task_scope(const char *command_id,EdrEgressTaskScope *out)
   state_lock_release(lock);
   if(rc)return rc<0 && saved_errno==ENOENT ? EDR_EGRESS_REQUEST_DENIED : EDR_EGRESS_LOCAL_STATE_FAILURE;
   const EdrCommandResultAuthorization *a=&inbox.meta.result_authorization;
+  if (!strcmp(inbox.command_type, "collect_case_original_v1")) {
+    cJSON *payload = edr_egress_parse_purpose_object(inbox.payload, inbox.payload_len);
+    EdrCaseOriginal original;
+    rc = EDR_EGRESS_REQUEST_DENIED;
+    int64_t issued = inbox.meta.issued_at_unix_ms;
+    uint32_t deadline = inbox.meta.deadline_ms;
+    int64_t now = task_authority_now_ms();
+    if (!strcmp(inbox.command_id, command_id) && !strcmp(a->command_id, command_id) &&
+        !strcmp(a->command_type, "collect_case_original_v1") && a->tenant_id[0] &&
+        a->endpoint_id[0] && inbox.payload_len <= 2048u && case_original_scope(payload, &original)) {
+      if (case_original_window_valid(issued, deadline, now) && now < a->expires_unix_ms) {
+        const int64_t expiry = issued + deadline;
+        out->execution_issued_unix_ms = issued;
+        out->execution_expires_unix_ms = expiry > a->expires_unix_ms ? a->expires_unix_ms : expiry;
+        out->execution_authorized = 1;
+        snprintf(out->operation, sizeof(out->operation), "case_original");
+        snprintf(out->command_id, sizeof(out->command_id), "%s", command_id);
+        snprintf(out->tenant_id, sizeof(out->tenant_id), "%s", a->tenant_id);
+        snprintf(out->endpoint_id, sizeof(out->endpoint_id), "%s", a->endpoint_id);
+        snprintf(out->case_alert_id, sizeof(out->case_alert_id), "%s", original.alert);
+        snprintf(out->case_original_path, sizeof(out->case_original_path), "%s", original.path);
+        snprintf(out->artifact_sha256, sizeof(out->artifact_sha256), "%s", original.sha);
+        out->case_original_size = original.bytes;
+        rc = 0;
+      } else if (now >= issued) {
+        rc = EDR_EGRESS_AUTHORIZATION_EXPIRED;
+      }
+    }
+    cJSON_Delete(payload);
+    edr_command_state_free_inbox_record(&inbox);
+    return rc;
+  }
   if (!strcmp(inbox.command_type,"REFRESH_ATTACK_SURFACE")) {
     cJSON *contract=edr_egress_parse_purpose_object(a->content_contract,strlen(a->content_contract));
     cJSON *payload=edr_egress_parse_purpose_object(inbox.payload,inbox.payload_len);

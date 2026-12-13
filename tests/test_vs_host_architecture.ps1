@@ -96,6 +96,7 @@ try {
     $script:capturedTarget = $TargetArchitecture
     [IO.File]::WriteAllLines($EnvironmentDump, [string[]]@(
         "EDR_VS_HOST_TEST_VALUE=$($script:testCase.Name)",
+        "pSmOdUlEpAtH=C:\foreign-pwsh-modules",
         "VCPKG_ROOT=C:\from-vsdevcmd"
       ))
     return 0
@@ -120,6 +121,7 @@ try {
       Compiler = (Join-Path $script:fixtureVsRoot "VC\Tools\MSVC\14.44.35207\bin\HostARM64\x64\cl.exe");
       Version = "18.10.12" }
   )
+  $originalModules = $env:PSModulePath
   foreach ($script:testCase in $cases) {
     $githubEnvironment = Join-Path $testRoot ("github-{0}.env" -f $script:testCase.Name)
     $script:capturedComponents = @()
@@ -133,6 +135,9 @@ try {
     Assert-VsHostTest ($script:capturedComponents[0] -eq $script:testCase.Component) "$($script:testCase.Name) component"
     Assert-VsHostTest ($env:VCPKG_ROOT -eq "C:\caller-vcpkg") "$($script:testCase.Name) caller VCPKG_ROOT"
     $githubText = [IO.File]::ReadAllText($githubEnvironment)
+    Assert-VsHostTest ($env:PSModulePath -ceq $originalModules) 'VS must preserve the current shell module path'
+    Assert-VsHostTest ($githubText -notmatch '(?im)^PSModulePath=') 'Each shell must discover its own modules'
+    Assert-VsHostTest ($githubText -match "EDR_VS_HOST_TEST_VALUE=$($script:testCase.Name)") 'VS exports other build variables'
     Assert-VsHostTest ($githubText -match "VCPKG_ROOT=C:\\caller-vcpkg") "$($script:testCase.Name) exported VCPKG_ROOT"
   }
 
@@ -197,6 +202,7 @@ try {
 
   Write-Host "Visual Studio host architecture selection tests passed; actual_host=$actualHostArchitecture native_host=$actualNativeArchitecture."
 } finally {
+  if (Test-Path variable:originalModules) { $env:PSModulePath = $originalModules }
   $env:RUNNER_TEMP = $savedRunnerTemp
   $env:VCPKG_ROOT = $savedVcpkgRoot
   $env:EDR_VS_HOST_TEST_VALUE = $savedMarker

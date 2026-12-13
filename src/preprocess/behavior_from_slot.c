@@ -1,6 +1,7 @@
 #include "edr/behavior_from_slot.h"
 
 #include "edr/command.h"
+#include "edr/linux_security_observation.h"
 #include "edr/policy_v2.h"
 #include "edr/p0_source_only_contract.h"
 
@@ -112,7 +113,7 @@ static int identity_logon_present(const char *s) {
          strcmp(s, "0x0") != 0 && strcmp(s, "0X0") != 0;
 }
 
-static void edr_gen_event_id(char *out, size_t cap, int64_t time_ns) {
+void edr_behavior_assign_event_id(char *out, size_t cap, int64_t time_ns) {
   uint64_t s = atomic_fetch_add_explicit(&g_event_seq, 1u, memory_order_relaxed) + 1u;
   uint64_t nonce = atomic_load_explicit(&g_event_boot_nonce, memory_order_acquire);
   if (nonce == 0u) {
@@ -276,7 +277,7 @@ static int ransom_ci_equal(const char *a, const char *b) {
   return *a == '\0' && *b == '\0';
 }
 
-static int token_list_has_exact_ci_ascii(const char *list, const char *value) {
+static int token_list_has_exact(const char *list, const char *value, int case_sensitive) {
   if (!list || !list[0] || !value || !value[0]) {
     return 0;
   }
@@ -290,6 +291,7 @@ static int token_list_has_exact_ci_ascii(const char *list, const char *value) {
     while (*p && *p != ',' && *p != ';' && *p != '\n' && *p != '\r' && n + 1u < sizeof(tok)) {
       tok[n++] = *p++;
     }
+    int complete = !*p || *p == ',' || *p == ';' || *p == '\n' || *p == '\r';
     while (*p && *p != ',' && *p != ';' && *p != '\n' && *p != '\r') {
       p++;
     }
@@ -297,16 +299,17 @@ static int token_list_has_exact_ci_ascii(const char *list, const char *value) {
       n--;
     }
     tok[n] = '\0';
-    if (tok[0] && ransom_ci_equal(tok, value)) {
+    if (tok[0] && (case_sensitive ? complete && strcmp(tok, value) == 0 : ransom_ci_equal(tok, value))) {
       return 1;
     }
   }
   return 0;
 }
 
-static int policy_exact_value_match(const char *env_inline, const char *env_file, const char *value) {
+static int policy_exact_value_match(const char *env_inline, const char *env_file,
+                                    const char *value, int case_sensitive) {
   const char *list = getenv(env_inline);
-  if (list && list[0] && token_list_has_exact_ci_ascii(list, value)) {
+  if (list && list[0] && token_list_has_exact(list, value, case_sensitive)) {
     return 1;
   }
   const char *file = getenv(env_file);
@@ -315,9 +318,11 @@ static int policy_exact_value_match(const char *env_inline, const char *env_file
     if (f) {
       char buf[8192];
       size_t n = fread(buf, 1u, sizeof(buf) - 1u, f);
+      int complete = feof(f) || fgetc(f) == EOF;
+      int usable = !case_sensitive || (complete && !ferror(f) && !memchr(buf, '\0', n));
       fclose(f);
       buf[n] = '\0';
-      if (token_list_has_exact_ci_ascii(buf, value)) {
+      if (usable && token_list_has_exact(buf, value, case_sensitive)) {
         return 1;
       }
     }
@@ -334,7 +339,7 @@ static int ransom_process_identity_match(const char *list, const EdrBehaviorReco
   const char *ids[] = {r->process_name, r->exe_path, basename_c(r->process_name), basename_c(r->exe_path),
                        basename_c(first_cmd), r->exe_hash};
   for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
-    if (ids[i][0] && token_list_has_exact_ci_ascii(list, ids[i])) {
+    if (ids[i][0] && token_list_has_exact(list, ids[i], 0)) {
       return 1;
     }
   }
@@ -833,8 +838,15 @@ static int is_ransom_canary_path(const char *path) {
     return 0;
   }
   /* Canary 必须由每台设备下发唯一完整路径；未配置时关闭确定性判定。 */
-  return policy_exact_value_match("EDR_RANSOM_CANARY_PATH", "EDR_RANSOM_CANARY_PATH_FILE", path) ||
-         policy_exact_value_match("EDR_RANSOM_CANARY_TOKENS", "EDR_RANSOM_CANARY_TOKENS_FILE", path);
+#ifdef __linux__
+  const int case_sensitive = 1;
+#else
+  const int case_sensitive = 0;
+#endif
+  return policy_exact_value_match("EDR_RANSOM_CANARY_PATH", "EDR_RANSOM_CANARY_PATH_FILE", path,
+                                  case_sensitive) ||
+         policy_exact_value_match("EDR_RANSOM_CANARY_TOKENS", "EDR_RANSOM_CANARY_TOKENS_FILE", path,
+                                  case_sensitive);
 }
 
 static int ransom_signature_trusted(const EdrBehaviorRecord *r) {
@@ -853,13 +865,13 @@ static int ransom_signer_allowlisted(const EdrBehaviorRecord *r) {
     return 0;
   }
   int signer_ok = policy_exact_value_match("EDR_RANSOM_SIGNER_ALLOWLIST",
-                                           "EDR_RANSOM_SIGNER_ALLOWLIST_FILE", signer);
+                                           "EDR_RANSOM_SIGNER_ALLOWLIST_FILE", signer, 0);
   if (!signer_ok) {
     return 0;
   }
   const char *path = r->exe_path[0] ? r->exe_path : r->process_name;
   int path_ok = policy_exact_value_match("EDR_RANSOM_SIGNED_PATH_ALLOWLIST",
-                                         "EDR_RANSOM_SIGNED_PATH_ALLOWLIST_FILE", path);
+                                         "EDR_RANSOM_SIGNED_PATH_ALLOWLIST_FILE", path, 0);
   if (!path_ok) {
     return 0;
   }
@@ -1040,10 +1052,25 @@ void edr_behavior_enrich_file_activity(EdrBehaviorRecord *r) {
   extension_c(r->file_path, ext, sizeof(ext));
   int ext_changed = has_ci_ascii(r->script_snippet, "ext_changed=1");
   int mutation = r->type == EDR_EVENT_FILE_WRITE || r->type == EDR_EVENT_FILE_RENAME;
-  int canary = honey_enabled && (mutation || r->type == EDR_EVENT_FILE_DELETE) &&
-      (is_ransom_canary_path(r->file_path) ||
-       (r->type == EDR_EVENT_FILE_RENAME && is_ransom_canary_path(r->file_old_path)));
+  int exact_rename = r->type == EDR_EVENT_FILE_RENAME && r->file_old_path[0] &&
+      strcmp(r->file_path, r->file_old_path) != 0 &&
+      !edr_behavior_source_field_truncated(r, "source.file_old_path") &&
+      !edr_behavior_source_field_truncated(r, "source.old_file_path");
+  int rename_qualified = r->type != EDR_EVENT_FILE_RENAME || strcmp(r->syscall_sensor, "auditd") != 0 ||
+      (exact_rename && r->linux_audit_mutation == EDR_LINUX_AUDIT_MUTATION_RENAME);
+  int canary = honey_enabled && rename_qualified && (mutation || r->type == EDR_EVENT_FILE_DELETE) &&
+      is_ransom_canary_path(r->file_path);
+  int old_canary = !canary && honey_enabled && rename_qualified && r->type == EDR_EVENT_FILE_RENAME &&
+      is_ransom_canary_path(r->file_old_path);
+  canary |= old_canary;
   if (canary) {
+    const char *target = old_canary ? r->file_old_path : r->file_path;
+    if (r->linux_audit_mutation && r->pid && target[0] == '/' &&
+        !edr_behavior_source_field_truncated(r, "source.file_path") &&
+        (r->type != EDR_EVENT_FILE_RENAME || exact_rename)) {
+      r->linux_canary_mutation = r->linux_audit_mutation;
+      r->linux_canary_old_path = old_canary;
+    }
     append_record_kv(r, "ransom_canary=1 ransomware_kind=DETERMINISTIC_ENCRYPTION ransomware_severity=4");
   }
   if (!mass_write_enabled && !canary) {
@@ -1207,6 +1234,9 @@ void edr_behavior_enrich_file_activity(EdrBehaviorRecord *r) {
 
 typedef struct {
   char prov[48];
+#ifdef __linux__
+  char linux_observation[EDR_LINUX_OBSERVATION_CAP];
+#endif
   char syscall_name[64];
   char syscall_sensor[16];
   int64_t syscall_result;
@@ -1899,6 +1929,10 @@ static void apply_kv(Etw1Fields *f, const char *key, const char *val) {
   }
   if (strcmp(key, "prov") == 0) {
     snprintf(f->prov, sizeof(f->prov), "%s", val);
+#ifdef __linux__
+  } else if (strcmp(key, "linux_observation") == 0) {
+    (void)copy_text_exact(f->linux_observation, sizeof(f->linux_observation), val);
+#endif
   } else if (strcmp(key, "syscall_name") == 0) {
     (void)copy_text_exact(f->syscall_name, sizeof(f->syscall_name), val);
     append_sensor_kv(f, key, val);
@@ -2164,6 +2198,7 @@ static void apply_kv(Etw1Fields *f, const char *key, const char *val) {
              strcmp(key, "scriptblock_id") == 0 || strcmp(key, "script_block_id") == 0 ||
              strcmp(key, "original_length") == 0 ||
              strcmp(key, "amsi_result") == 0 || strcmp(key, "script_hash") == 0 ||
+             strcmp(key, "script_hash_scope") == 0 ||
              strcmp(key, "module") == 0 ||
              strcmp(key, "ja3") == 0 || strcmp(key, "ja3_hash") == 0 ||
              strcmp(key, "ja3_fingerprint") == 0 || strcmp(key, "ja3_rare") == 0 ||
@@ -2437,10 +2472,22 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
   r->ransom_sample_process_start_key = slot->ransom_sample_process_start_key;
   r->ransom_content = slot->ransom_content;
   r->ransom_content_sampled = slot->ransom_content_sampled;
-  edr_gen_event_id(r->event_id, sizeof(r->event_id), r->event_time_ns);
+#ifdef __linux__
+  if (slot->linux_audit_fork_event_id[0] &&
+      memchr(slot->linux_audit_fork_event_id, '\0', sizeof(slot->linux_audit_fork_event_id)))
+    snprintf(r->event_id, sizeof(r->event_id), "%s", slot->linux_audit_fork_event_id);
+  else
+#endif
+    edr_behavior_assign_event_id(r->event_id, sizeof(r->event_id), r->event_time_ns);
 
   Etw1Fields ef;
   if (slot->size > 0 && etw1_parse(slot->data, slot->size, &ef) == 0) {
+#ifdef __linux__
+    if ((r->type == EDR_EVENT_AUTH_LOGIN || r->type == EDR_EVENT_AUTH_LOGOUT ||
+         r->type == EDR_EVENT_AUTH_FAILED) && !strcmp(ef.prov, "auditd")) {
+      (void)copy_text_exact(r->detection_context, sizeof(r->detection_context), ef.linux_observation);
+    }
+#endif
     r->is_linux_inotify_object = slot->is_linux_inotify_object &&
         (slot->type == EDR_EVENT_FILE_WRITE || slot->type == EDR_EVENT_FILE_CREATE) &&
         strcmp(ef.prov, "inotify") == 0;
@@ -2462,6 +2509,16 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
         r->syscall_success = 0u;
       }
     }
+#ifdef __linux__
+    if (!strcmp(r->syscall_sensor, "auditd") && r->syscall_result_known && r->syscall_result >= 0 &&
+        r->syscall_success_known && r->syscall_success) {
+      r->linux_audit_mutation = slot->linux_audit_mutation;
+      if (r->linux_audit_mutation) {
+        r->linux_audit_users = slot->linux_audit_users;
+        r->linux_audit_users.has_parent_effective_uid = false;
+      }
+    }
+#endif
     r->kernel_file_write = slot->type == EDR_EVENT_FILE_WRITE &&
                            strcmp(ef.prov, "kfile") == 0;
 #ifdef EDR_ENABLE_FILE_WRITE_HISTORY_PILOT
@@ -2599,6 +2656,19 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
       snprintf(r->identity_source, sizeof(r->identity_source), "%s", "creator_fallback");
       snprintf(r->identity_quality, sizeof(r->identity_quality), "%s", "creator_fallback");
     }
+#ifdef __linux__
+    const EdrLinuxAuditUserObservation *audit_users = &slot->linux_audit_users;
+    if (r->type == EDR_EVENT_PROCESS_CREATE && r->pid && r->pid == audit_users->pid &&
+        r->exe_path[0] == '/' && !strcmp(r->syscall_sensor, "auditd") &&
+        (!strcmp(r->syscall_name, "execve") || !strcmp(r->syscall_name, "execveat")) &&
+        r->syscall_result_known && r->syscall_result == 0 &&
+        r->syscall_success_known && r->syscall_success &&
+        audit_users->has_effective_uid && audit_users->effective_uid != UINT32_MAX) {
+      snprintf(r->username, sizeof(r->username), "UID %lu", (unsigned long)audit_users->effective_uid);
+      snprintf(r->identity_source, sizeof(r->identity_source), "%s", "linux_audit_euid");
+      snprintf(r->identity_quality, sizeof(r->identity_quality), "%s", "effective_uid");
+    }
+#endif
     if (ef.has_parent_img) {
       (void)copy_record_source_text(r, r->parent_path, sizeof(r->parent_path),
                                     ef.parent_img, "parent_path");
@@ -2684,11 +2754,29 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
       (void)copy_record_source_text(r, r->dns_query, sizeof(r->dns_query), ef.url,
                                     "dns_query");
     }
-    if (ef.sha256[0]) {
+    /* Older 4104 slots use sha256 for the text. Their original sensor
+     * metadata is retained in script_snippet below. */
+    if (ef.sha256[0] && r->type != EDR_EVENT_SCRIPT_POWERSHELL) {
       (void)copy_record_source_text(r, r->exe_hash, sizeof(r->exe_hash), ef.sha256,
                                     "exe_hash");
     }
-    if (ef.script[0]) {
+    /* The bounded ordinary-history preview may be shorter than the slot.
+     * Keep 4104 length/digest/coverage ahead of the truncated script body. */
+    if (r->type == EDR_EVENT_SCRIPT_POWERSHELL && ef.eid == 4104u &&
+        !strcmp(ef.prov, "ps") && ef.source_truncated && ef.sensor_detail[0]) {
+      size_t meta = strlen(ef.sensor_detail);
+      size_t n = strlen(ef.script);
+      if (n > sizeof(r->script_snippet) - meta - 2u) {
+        n = sizeof(r->script_snippet) - meta - 2u;
+        while (n && ((unsigned char)ef.script[n] & 0xc0u) == 0x80u) --n;
+        mark_source_truncation(r, "script_snippet");
+      }
+      memcpy(r->script_snippet, ef.sensor_detail, meta);
+      r->script_snippet[meta++] = ' ';
+      memcpy(r->script_snippet + meta, ef.script, n);
+      r->script_snippet[meta + n] = 0;
+      ef.sensor_detail[0] = 0;
+    } else if (ef.script[0]) {
       snprintf(r->script_snippet, sizeof(r->script_snippet), "%s", ef.script);
     }
     if (ef.src[0]) {
@@ -2875,10 +2963,57 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
       r->parent_pid_state == EDR_PARENT_PID_INVALID)
     edr_behavior_clear_parent_context(r);
 #ifdef __linux__
+  if (slot->type == EDR_EVENT_PROCESS_CREATE && !strcmp(r->syscall_sensor, "auditd") &&
+      r->pid && r->pid != r->ppid && edr_behavior_parent_pid_usable(r) &&
+      slot->linux_audit_fork_creator[0] &&
+      slot->linux_audit_fork_event_id[0] &&
+      memchr(slot->linux_audit_fork_event_id, '\0', sizeof(slot->linux_audit_fork_event_id)) &&
+      memchr(slot->linux_audit_fork_creator, '\0', sizeof(slot->linux_audit_fork_creator)) &&
+      !strpbrk(slot->linux_audit_fork_creator, "/\r\n")) {
+    snprintf(r->linux_audit_fork_creator, sizeof(r->linux_audit_fork_creator), "%s",
+             slot->linux_audit_fork_creator);
+  }
   if(slot->type==EDR_EVENT_PROCESS_CREATE && !strcmp(ef.prov,"ebpf") &&
      !ef.has_img && ef.linux_exe_basename[0]) {
     /* This identifies only the observed executable basename, not a resolved path. */
     snprintf(r->image_path_resolution_source,sizeof(r->image_path_resolution_source),"linux_task_exe_basename");
+  }
+  const bool scoped_file_actor = (slot->type == EDR_EVENT_FILE_READ || slot->type == EDR_EVENT_FILE_WRITE ||
+      slot->type == EDR_EVENT_FILE_CREATE) && r->syscall_success_known && r->syscall_success &&
+      r->syscall_result_known && r->syscall_result >= 0;
+  if ((slot->type == EDR_EVENT_PROCESS_CREATE || r->linux_audit_mutation || scoped_file_actor) && r->pid &&
+      !strcmp(r->syscall_sensor, "auditd") && slot->linux_child_start_ns &&
+      slot->linux_boot_epoch_s &&
+      slot->linux_boot_epoch_s <= slot->timestamp_ns / UINT64_C(1000000000) &&
+      slot->linux_child_start_ns <= slot->timestamp_ns -
+          slot->linux_boot_epoch_s * UINT64_C(1000000000)) {
+    uint64_t epoch = (slot->linux_boot_epoch_s + UINT64_C(11644473600)) * UINT64_C(10000000);
+    r->process_start_key = slot->linux_child_start_ns;
+    r->process_creation_filetime_100ns = epoch + slot->linux_child_start_ns / 100u;
+    snprintf(r->process_generation_source, sizeof(r->process_generation_source), "linux_procfs_start_ticks");
+    if (!slot->linux_audit_birth_only && r->exe_path[0] &&
+        !edr_behavior_source_field_truncated(r, "source.exe_path")) {
+      (void)copy_record_source_text(r, r->image_path_canonical,
+                                    sizeof(r->image_path_canonical), r->exe_path, "image_path_canonical");
+      snprintf(r->image_path_namespace, sizeof(r->image_path_namespace), "posix");
+      snprintf(r->image_path_resolution_status, sizeof(r->image_path_resolution_status), "RESOLVED");
+      snprintf(r->image_path_resolution_source, sizeof(r->image_path_resolution_source), "linux_audit_procfs_exe");
+    }
+    if (r->evidence_revision == 0u) r->evidence_revision = 1u;
+    if (edr_behavior_parent_pid_usable(r) && r->pid != r->ppid && r->parent_path[0] &&
+        slot->linux_parent_start_ns && slot->linux_parent_start_ns <= slot->linux_child_start_ns) {
+      r->parent_process_start_key = slot->linux_parent_start_ns;
+      r->parent_process_creation_filetime_100ns = epoch + slot->linux_parent_start_ns / 100u;
+      edr_behavior_format_time_ns((int64_t)(slot->linux_boot_epoch_s * UINT64_C(1000000000) +
+          slot->linux_parent_start_ns), r->parent_creation_time, sizeof(r->parent_creation_time));
+      snprintf(r->parent_resolution_status, sizeof(r->parent_resolution_status), "RESOLVED");
+      snprintf(r->parent_resolution_source, sizeof(r->parent_resolution_source), "live_parent_generation");
+      edr_behavior_bind_parent_context(r);
+      if (r->linux_audit_mutation && slot->linux_audit_users.has_parent_effective_uid) {
+        r->linux_audit_users.has_parent_effective_uid = true;
+        r->linux_audit_parent_start_key = slot->linux_parent_start_ns;
+      }
+    }
   }
   if (slot->type == EDR_EVENT_PROCESS_CREATE && !strcmp(r->syscall_sensor, "ebpf") &&
       r->pid && edr_behavior_parent_pid_usable(r) && r->pid != r->ppid &&

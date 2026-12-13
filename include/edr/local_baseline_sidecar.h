@@ -54,6 +54,7 @@ int edr_baseline_sidecar_get_cohort_prior_version(EdrLocalBaselineSidecar *sc,
                                                   int64_t *out_version);
 
 #define EDR_BASELINE_TOP_ANOMALIES_CAP 16u
+#define EDR_BASELINE_ALERT_EVALUATIONS_CAP 1024
 
 /* Bounded deduplicated anomaly entry retained for Top-K forensics & /pull-ml. */
 typedef struct {
@@ -62,6 +63,8 @@ typedef struct {
   uint32_t hit_count;
   char parent_proc[48];
   char child_proc[48];
+  char detail[128];
+  char actor_signer[64];
   float total_score;
   float hst_score;
   float markov_score;
@@ -77,6 +80,13 @@ typedef struct {
   uint64_t staging_admitted_count;
   uint64_t matured_count;
   uint64_t rollback_count;
+  /* Counts since runtime init. The streak and its origin survive checkpoints. */
+  uint64_t reset_hard_ioa;
+  uint64_t reset_untrusted;
+  uint64_t reset_score;
+  uint64_t reset_alert;
+  uint32_t frozen_clean_streak;
+  int64_t frozen_since_ns;
   uint64_t checkpoint_saves;
   uint64_t anomaly_count;
   int64_t last_event_ns;
@@ -93,8 +103,13 @@ typedef struct {
   char peak_process[64];
   uint8_t last_drift_triggered;
   uint8_t sidecar_open;
+  uint8_t sidecar_encrypted;
   uint8_t warmup_ready;
   uint32_t top_anomaly_count;
+  float last_adwin_delta;
+  float adwin_threshold;
+  float last_pht_stat;
+  char last_drift_reason[32];
   EdrBaselineState state;
 } EdrLocalBaselineRuntimeStats;
 
@@ -116,10 +131,23 @@ int edr_local_baseline_runtime_evaluate_ctx(const EdrBaselineObservation *obs,
                                             const char *parent_proc,
                                             const char *child_proc,
                                             EdrBaselineVerdict *out);
+int edr_local_baseline_runtime_evaluate_detail(const EdrBaselineObservation *obs,
+                                               uint32_t event_type,
+                                               const char *parent_proc,
+                                               const char *child_proc,
+                                               const char *detail_text,
+                                               const char *actor_signer,
+                                               EdrBaselineVerdict *out);
+/* Optional SHA-256 digest only for a successfully emitted, generation-bound P0. */
+int edr_local_baseline_runtime_evaluate_detail_with_ref(
+    const EdrBaselineObservation *obs, uint32_t event_type,
+    const char *parent_proc, const char *child_proc, const char *detail_text,
+    const char *actor_signer, const uint8_t alert_ref[32], EdrBaselineVerdict *out);
 void edr_local_baseline_runtime_on_alert(int64_t now_ns);
 size_t edr_local_baseline_runtime_tick(int64_t now_ns);
 int edr_local_baseline_runtime_get_stats(EdrLocalBaselineRuntimeStats *out);
 int edr_local_baseline_runtime_snapshot_json(char *out, size_t out_cap);
+int edr_local_baseline_runtime_alert_snapshot_json(const char *alert_ref, char *out, size_t cap);
 void edr_local_baseline_runtime_shutdown(void);
 
 #ifdef __cplusplus

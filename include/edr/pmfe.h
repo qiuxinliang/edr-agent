@@ -52,6 +52,17 @@ typedef struct EdrPmfeCommandContext {
 #define EDR_PMFE_MAX_REGIONS 8
 #define EDR_PMFE_MAX_YARA_HITS 4
 #define EDR_PMFE_MAX_THREAD_STARTS 8
+#define EDR_PMFE_MAX_INLINE_HOOKS 4
+
+typedef struct EdrPmfeInlineHookResult {
+  char module_name[64];
+  char symbol_name[64];
+  uint32_t export_rva;
+  uint32_t first_diff_offset;
+  char clean_hex[65];
+  char patched_hex[65];
+  char classification[48];
+} EdrPmfeInlineHookResult;
 
 typedef struct EdrPmfeThreadStart {
   uint32_t tid;
@@ -137,8 +148,10 @@ typedef struct EdrPmfeScanResult {
   char cross_process_write_status[32];
   uint8_t truncated;
   uint8_t region_count;
+  uint8_t inline_hook_count;
   char warning[256];
   EdrPmfeRegionResult regions[EDR_PMFE_MAX_REGIONS];
+  EdrPmfeInlineHookResult inline_hooks[EDR_PMFE_MAX_INLINE_HOOKS];
 } EdrPmfeScanResult;
 
 /* Shared by the scan producer and protobuf AVE projection. Aggregate region

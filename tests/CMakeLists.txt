@@ -1,6 +1,7 @@
 # Canonical P0 rules are test inputs supplied explicitly outside the Agent tree.
 # They are never consumed by production targets or copied to release artifacts.
 set(EDR_P0_TEST_CONFIG_DIR "" CACHE PATH "External canonical backend P0 config for integration tests only")
+set(EDR_P0_TEST_MATRIX_SHA256 "" CACHE STRING "Verified SHA-256 of optional external P0 replay matrix")
 set(EDR_P0_TEST_CONFIG_AVAILABLE FALSE)
 if(EDR_P0_TEST_CONFIG_DIR)
   foreach(_p0_input p0_rule_bundle_ir_v1.json p0_rule_bundle_ir_v1.json.enc sensor_interest_manifest.json)
@@ -48,7 +49,7 @@ if(APPLE OR WIN32)
 endif()
 add_test(NAME evidence_ownership_contract
   COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_evidence_ownership_contract.py)
-set_tests_properties(evidence_ownership_contract PROPERTIES TIMEOUT 30)
+set_tests_properties(evidence_ownership_contract PROPERTIES TIMEOUT 30 LABELS telemetry-minimization)
 add_test(NAME evidence_startup_index_manifest
   COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_evidence_startup_index_manifest.py)
 add_test(NAME tdh_property_alias_order_contract
@@ -1233,9 +1234,10 @@ if(EDR_PCRE2_AVAILABLE)
   # binding.  The explicit Debug stub has no matcher and cannot prove that
   # authority; registering a guaranteed-red test would falsely imply that the
   # stub can exercise a production P0 contract.
-  add_executable(test_p0_source_only_durable_contract
+  # These two tests use the same authenticated direct-emission variant.
+  # Keep the assertion-enabled objects separate from the production Agent.
+  add_library(edr_test_p0_direct_common OBJECT
     ${CMAKE_CURRENT_SOURCE_DIR}/stub_command_fact_resolver.c
-    ${CMAKE_CURRENT_SOURCE_DIR}/test_p0_source_only_durable_contract.c
     ${CMAKE_SOURCE_DIR}/src/forensic/process_tree_cache.c
     ${CMAKE_SOURCE_DIR}/src/preprocess/p0_source_only_contract.c
     ${CMAKE_SOURCE_DIR}/src/preprocess/p0_rule_direct_emit.c
@@ -1257,54 +1259,28 @@ if(EDR_PCRE2_AVAILABLE)
     ${CMAKE_SOURCE_DIR}/third_party/nanopb/pb_common.c
     ${CMAKE_SOURCE_DIR}/third_party/nanopb/pb_encode.c
     ${CMAKE_SOURCE_DIR}/third_party/nanopb/pb_decode.c)
-  target_include_directories(test_p0_source_only_durable_contract PRIVATE
+  target_include_directories(edr_test_p0_direct_common PUBLIC
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/third_party/cjson)
-  target_compile_definitions(test_p0_source_only_durable_contract PRIVATE EDR_P0_DIRECT_EMIT_TESTING=1)
+  target_compile_definitions(edr_test_p0_direct_common PUBLIC EDR_P0_DIRECT_EMIT_TESTING=1)
   # Select the verified static header before SQLite's shared vcpkg include
   # directory. vcpkg's dynamic pcre2.h hardcodes the static check to 0, so
   # PCRE2_STATIC alone cannot prevent dllimport declarations from that header.
-  target_link_libraries(test_p0_source_only_durable_contract PRIVATE
+  target_link_libraries(edr_test_p0_direct_common PUBLIC
     ${EDR_PCRE2_TARGET} edr_ave_test_common Threads::Threads)
+  edr_apply_test_warnings(edr_test_p0_direct_common)
+  add_executable(test_p0_source_only_durable_contract
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_p0_source_only_durable_contract.c)
+  target_link_libraries(test_p0_source_only_durable_contract PRIVATE edr_test_p0_direct_common)
   edr_apply_test_warnings(test_p0_source_only_durable_contract)
   add_test(NAME p0_source_only_durable_contract COMMAND test_p0_source_only_durable_contract)
   set_tests_properties(p0_source_only_durable_contract PROPERTIES
     ENVIRONMENT "EDR_P0_IR_PATH=${EDR_P0_TEST_CONFIG_DIR}/p0_rule_bundle_ir_v1.json.enc")
   add_executable(test_p0_observation_semantics
-    ${CMAKE_CURRENT_SOURCE_DIR}/stub_command_fact_resolver.c
     ${CMAKE_CURRENT_SOURCE_DIR}/test_p0_observation_semantics.c
-    ${CMAKE_SOURCE_DIR}/src/forensic/process_tree_cache.c
-    ${CMAKE_SOURCE_DIR}/src/preprocess/p0_source_only_contract.c
-    ${CMAKE_SOURCE_DIR}/src/preprocess/p0_rule_direct_emit.c
-    ${CMAKE_SOURCE_DIR}/src/preprocess/p0_deferred_snapshot.c
-    ${CMAKE_SOURCE_DIR}/src/preprocess/windows_file_identity.c
-    ${EDR_P0_RULE_IR_IMPLEMENTATION_SOURCE}
-    ${CMAKE_SOURCE_DIR}/src/preprocess/p0_rule_match.c
-    ${CMAKE_SOURCE_DIR}/src/preprocess/behavior_record.c
-    ${CMAKE_SOURCE_DIR}/src/preprocess/encrypt_p0_rules.c
-    ${CMAKE_SOURCE_DIR}/src/preprocess/preprocess_env.c
     ${CMAKE_SOURCE_DIR}/src/preprocess/telemetry_admission.c
-    ${CMAKE_SOURCE_DIR}/src/preprocess/windows_event_policy.c
-    ${CMAKE_SOURCE_DIR}/src/detection/policy_enforcement.c
-    ${CMAKE_SOURCE_DIR}/src/detection/policy_v2.c
-    ${CMAKE_SOURCE_DIR}/src/serialize/alert_governor.c
-    ${CMAKE_SOURCE_DIR}/src/serialize/behavior_alert_emit.c
-    ${CMAKE_SOURCE_DIR}/src/serialize/behavior_proto.c
-    ${CMAKE_SOURCE_DIR}/src/command/sha256.c
-    ${CMAKE_SOURCE_DIR}/src/proto/edr/v1/event.pb.c
-    ${CMAKE_SOURCE_DIR}/third_party/cjson/cJSON.c
-    ${CMAKE_SOURCE_DIR}/third_party/nanopb/pb_common.c
-    ${CMAKE_SOURCE_DIR}/third_party/nanopb/pb_encode.c
-    ${CMAKE_SOURCE_DIR}/third_party/nanopb/pb_decode.c)
-  target_include_directories(test_p0_observation_semantics PRIVATE
-    ${CMAKE_SOURCE_DIR}/include
-    ${CMAKE_SOURCE_DIR}/third_party/cjson)
-  target_compile_definitions(test_p0_observation_semantics PRIVATE EDR_P0_DIRECT_EMIT_TESTING=1)
-  # Select the verified static header before SQLite's shared vcpkg include
-  # directory. vcpkg's dynamic pcre2.h hardcodes the static check to 0, so
-  # PCRE2_STATIC alone cannot prevent dllimport declarations from that header.
-  target_link_libraries(test_p0_observation_semantics PRIVATE
-    ${EDR_PCRE2_TARGET} edr_ave_test_common Threads::Threads)
+    ${CMAKE_SOURCE_DIR}/src/preprocess/windows_event_policy.c)
+  target_link_libraries(test_p0_observation_semantics PRIVATE edr_test_p0_direct_common)
   edr_apply_test_warnings(test_p0_observation_semantics)
   add_test(NAME p0_observation_semantics COMMAND test_p0_observation_semantics)
   set_tests_properties(p0_observation_semantics PROPERTIES
@@ -1404,6 +1380,8 @@ add_test(NAME detection_sensor_bridge COMMAND test_detection_sensor_bridge WORKI
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EDR_WITH_LINUX_COLLECTOR)
   add_executable(test_linux_syscall_evidence
     ${CMAKE_CURRENT_SOURCE_DIR}/test_linux_syscall_evidence.c
+    ${CMAKE_SOURCE_DIR}/src/serialize/behavior_proto.c
+    ${CMAKE_SOURCE_DIR}/src/collector/linux_audit_process.c
     ${CMAKE_SOURCE_DIR}/src/preprocess/behavior_record.c
     ${CMAKE_SOURCE_DIR}/src/preprocess/behavior_from_slot.c
     ${CMAKE_SOURCE_DIR}/src/preprocess/detection_decision.c
@@ -1415,7 +1393,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EDR_WITH_LINUX_COLLECTOR)
   target_compile_options(test_linux_syscall_evidence PRIVATE -ffunction-sections -fdata-sections)
   target_link_options(test_linux_syscall_evidence PRIVATE -Wl,--gc-sections)
   target_include_directories(test_linux_syscall_evidence PRIVATE ${EDR_AUPARSE_INCLUDE})
+  target_compile_definitions(test_linux_syscall_evidence PRIVATE EDR_HAVE_NANOPB=1)
   target_link_libraries(test_linux_syscall_evidence PRIVATE Threads::Threads m
+    edr_egress_policy edr_validation_trace
     ${EDR_AUPARSE_ARCHIVE} ${EDR_AUDIT_ARCHIVE} ${EDR_CAPNG_ARCHIVE})
   edr_apply_test_warnings(test_linux_syscall_evidence)
   add_test(NAME linux_syscall_evidence COMMAND test_linux_syscall_evidence)
@@ -1602,6 +1582,17 @@ if(EDR_PCRE2_AVAILABLE)
     ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/third_party/cjson)
   target_compile_definitions(test_p0_validation_matrix PRIVATE EDR_SENSOR_INTEREST_TESTING=1)
+  if(EDR_P0_TEST_MATRIX_SHA256)
+    file(SHA256 "${EDR_P0_TEST_CONFIG_DIR}/p0_validation_matrix_data.inc" _p0_matrix_sha256)
+    if(NOT _p0_matrix_sha256 STREQUAL EDR_P0_TEST_MATRIX_SHA256)
+      message(FATAL_ERROR "Private P0 replay matrix digest changed before compilation")
+    endif()
+    configure_file("${EDR_P0_TEST_CONFIG_DIR}/p0_validation_matrix_data.inc"
+      "${CMAKE_CURRENT_BINARY_DIR}/p0_validation_matrix_frozen.inc" COPYONLY)
+    target_include_directories(test_p0_validation_matrix PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+    target_compile_definitions(test_p0_validation_matrix PRIVATE
+      EDR_P0_TEST_MATRIX_SHA256="${EDR_P0_TEST_MATRIX_SHA256}")
+  endif()
   if(EDR_PCRE2_TARGET)
     target_link_libraries(test_p0_validation_matrix PRIVATE ${EDR_PCRE2_TARGET})
   else()
@@ -2044,6 +2035,11 @@ add_executable(test_phase3_policy_contract
   ${CMAKE_SOURCE_DIR}/src/storage/local_baseline_sidecar.c
   ${CMAKE_SOURCE_DIR}/third_party/tomlc99/toml.c)
 target_include_directories(test_phase3_policy_contract PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party/tomlc99)
+if(WIN32)
+  foreach(_target IN ITEMS test_config_fp test_phase2_policy_contract test_phase3_policy_contract)
+    target_link_libraries(${_target} PRIVATE advapi32)
+  endforeach()
+endif()
 edr_apply_test_warnings(test_phase3_policy_contract)
 add_test(NAME phase3_policy_contract COMMAND test_phase3_policy_contract WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 
@@ -2242,6 +2238,8 @@ add_test(NAME net_fanout COMMAND test_net_fanout WORKING_DIRECTORY ${CMAKE_BINAR
 # §B1 子系统心跳逻辑
 add_executable(test_self_protect_heartbeat
   ${CMAKE_CURRENT_SOURCE_DIR}/test_self_protect_heartbeat.c
+  ${CMAKE_SOURCE_DIR}/src/self_protect/self_protect.c
+  ${CMAKE_SOURCE_DIR}/src/core/event_bus.c
   ${CMAKE_SOURCE_DIR}/src/self_protect/heartbeat.c
   ${CMAKE_SOURCE_DIR}/src/core/time_util.c)
 target_include_directories(test_self_protect_heartbeat PRIVATE ${CMAKE_SOURCE_DIR}/include)
@@ -2363,6 +2361,12 @@ add_test(NAME command_result_egress COMMAND test_command_result_egress)
 add_test(NAME command_result_fair_batch COMMAND test_command_result_egress --fair-result-batch)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(test_linux_audit_process test_linux_audit_process.c
+    ${CMAKE_SOURCE_DIR}/src/collector/linux_audit_process.c)
+  target_include_directories(test_linux_audit_process PRIVATE ${CMAKE_SOURCE_DIR}/src/collector)
+  edr_apply_test_warnings(test_linux_audit_process)
+  add_test(NAME linux_audit_process_identity COMMAND test_linux_audit_process)
+
   add_executable(test_alert_file_metadata_linux test_alert_file_metadata_linux.c)
   target_include_directories(test_alert_file_metadata_linux PRIVATE ${CMAKE_SOURCE_DIR}/include)
   edr_apply_test_warnings(test_alert_file_metadata_linux)
@@ -2603,6 +2607,7 @@ edr_minimization_test(alert_window_private_transport test_alert_window_signed_re
 edr_minimization_test(command_result_compaction test_command_result_compaction)
 edr_minimization_test(authorized_local_query_contract test_egress_tls_client)
 edr_minimization_test(queue_recovery_real_codec test_queue_recovery)
+edr_minimization_test(evidence_recall_contract test_evidence_recall_contract)
 edr_minimization_test(local_evidence_cache_candidate test_local_evidence_cache_candidate)
 edr_minimization_test(local_evidence_cache_migration test_local_evidence_cache_candidate)
 edr_minimization_test(local_evidence_cache_retention test_local_evidence_cache_candidate)
@@ -2675,7 +2680,7 @@ endif()
 # bytes through the real loader, including in matcher and transport fixtures.
 if(EDR_PCRE2_AVAILABLE AND EDR_WITH_P0_RULES_OPENSSL AND OpenSSL_FOUND)
   foreach(_authenticated_p0_fixture
-      test_p0_source_only_durable_contract test_p0_observation_semantics
+      edr_test_p0_direct_common test_p0_source_only_durable_contract test_p0_observation_semantics
       test_p0_candidate_replay test_p0_rule_ir_record_golden
       test_process_command_admission test_p0_validation_matrix test_command_fact_transport)
     if(TARGET ${_authenticated_p0_fixture})
@@ -2830,7 +2835,11 @@ add_library(edr_test_ave_codec OBJECT
 target_link_libraries(edr_test_ave_codec PRIVATE edr_ave_test_common)
 edr_apply_test_warnings(edr_test_ave_codec)
 
+set(_edr_test_json_sha_consumers
+  test_command_inbox test_command_upload_outbox test_command_process
+  test_windows_native_manifest test_behavior_record_alert_emit test_pmfe_injection_generation)
 set(edr_test_cjson_consumers
+  ${_edr_test_json_sha_consumers}
   test_response_capability_manifest test_shell_policy test_response_forensic_paths
   test_command_contract test_rtq_collectors test_telemetry_admission
   test_command_result_json test_attack_surface_inventory_policy test_security_policy_linux
@@ -2839,11 +2848,14 @@ set(edr_test_cjson_consumers
   test_forensic_result_contract test_collector_health_json test_health_upload
   test_report_events_ack test_attack_surface_groups)
 set(edr_test_sha256_consumers
+  ${_edr_test_json_sha_consumers}
+  test_forensic_path_lifecycle test_request_signing test_http_retry
+  test_deep_collector_manifest test_command_result_egress test_command_result_compaction
   test_rtq_collectors test_collection_admission test_report_events_ack)
 set(edr_test_detection_common_consumers
   test_telemetry_admission test_detection_decision test_detection_regression test_detection_sensor_bridge)
 set(edr_test_ave_codec_consumers
-  test_behavior_record_alert_proto test_ave_parent_integrity test_ave_sdk test_ave_pipeline)
+  test_behavior_record_alert_emit test_behavior_record_alert_proto test_ave_parent_integrity test_ave_sdk test_ave_pipeline)
 foreach(_shared_test_target edr_test_cjson edr_test_sha256 edr_test_detection_common edr_test_ave_codec)
   get_target_property(_shared_test_sources ${_shared_test_target} SOURCES)
   foreach(_consumer IN LISTS ${_shared_test_target}_consumers)
@@ -2945,6 +2957,7 @@ add_test(NAME local_baseline_sidecar_contract COMMAND test_local_baseline)
 if(SQLite3_FOUND)
   add_executable(test_local_baseline_sidecar
     ${CMAKE_CURRENT_SOURCE_DIR}/test_local_baseline_sidecar.c
+    ${CMAKE_SOURCE_DIR}/src/command/sha256.c
     ${CMAKE_SOURCE_DIR}/src/storage/local_baseline.c
     ${CMAKE_SOURCE_DIR}/src/storage/local_baseline_sidecar.c)
   target_include_directories(test_local_baseline_sidecar PRIVATE ${CMAKE_SOURCE_DIR}/include)
@@ -2969,6 +2982,50 @@ target_include_directories(test_tuf_verify PRIVATE ${CMAKE_SOURCE_DIR}/include)
 edr_apply_test_warnings(test_tuf_verify)
 add_test(NAME tuf_verify_contract COMMAND test_tuf_verify)
 
+if(SQLite3_FOUND)
+  add_executable(test_native_v5_capabilities
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_native_v5_capabilities.c
+    ${CMAKE_SOURCE_DIR}/src/core/response_capability_manifest.c
+    ${CMAKE_SOURCE_DIR}/src/command/command_contract.c
+    ${CMAKE_SOURCE_DIR}/src/command/command_registry.c
+    ${CMAKE_SOURCE_DIR}/src/command/command_process.c
+    ${CMAKE_SOURCE_DIR}/src/command/command_util.c
+    ${CMAKE_SOURCE_DIR}/src/command/command_state.c
+    ${CMAKE_SOURCE_DIR}/src/command/sha256.c
+    ${CMAKE_SOURCE_DIR}/src/response/hash_blocklist.c
+    ${CMAKE_SOURCE_DIR}/src/preprocess/detection_decision.c
+    ${CMAKE_SOURCE_DIR}/src/preprocess/detection_profile.c
+    ${CMAKE_SOURCE_DIR}/src/preprocess/behavior_record.c
+    ${CMAKE_SOURCE_DIR}/src/detection/policy_v2.c
+    ${CMAKE_SOURCE_DIR}/src/pmfe/pmfe_export_diff.c
+    ${CMAKE_SOURCE_DIR}/src/forensic/process_inspect.c
+    ${CMAKE_SOURCE_DIR}/src/collector/amsi_etw_context.c
+    ${CMAKE_SOURCE_DIR}/src/storage/local_baseline.c
+    ${CMAKE_SOURCE_DIR}/src/storage/local_baseline_sidecar.c
+    ${CMAKE_SOURCE_DIR}/third_party/cjson/cJSON.c)
+  target_include_directories(test_native_v5_capabilities PRIVATE
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party/cjson)
+  target_compile_definitions(test_native_v5_capabilities PRIVATE EDR_HAVE_SQLITE=1)
+  if(TARGET SQLite3::SQLite3)
+    target_link_libraries(test_native_v5_capabilities PRIVATE SQLite3::SQLite3)
+  else()
+    target_link_libraries(test_native_v5_capabilities PRIVATE SQLite::SQLite3)
+  endif()
+  if(OpenSSL_FOUND)
+    target_compile_definitions(test_native_v5_capabilities PRIVATE EDR_HAVE_OPENSSL_FL=1)
+    target_link_libraries(test_native_v5_capabilities PRIVATE OpenSSL::Crypto)
+  endif()
+  target_link_libraries(test_native_v5_capabilities PRIVATE Threads::Threads edr_egress_policy)
+  if(UNIX)
+    target_link_libraries(test_native_v5_capabilities PRIVATE m)
+  endif()
+  if(WIN32)
+    target_link_libraries(test_native_v5_capabilities PRIVATE advapi32 ws2_32 psapi)
+  endif()
+  edr_apply_test_warnings(test_native_v5_capabilities)
+  add_test(NAME native_v5_capabilities COMMAND test_native_v5_capabilities WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+endif()
+
 add_executable(test_spki_pinning
   ${CMAKE_CURRENT_SOURCE_DIR}/test_spki_pinning.c
   ${CMAKE_SOURCE_DIR}/src/transport/spki_pinning.c)
@@ -2988,3 +3045,20 @@ if(WIN32)
 endif()
 edr_apply_test_warnings(test_proxy_discovery)
 add_test(NAME proxy_discovery_contract COMMAND test_proxy_discovery)
+
+add_executable(test_case_original_scope test_case_original_scope.c
+  ${CMAKE_SOURCE_DIR}/third_party/cjson/cJSON.c)
+target_include_directories(test_case_original_scope PRIVATE
+  ${CMAKE_SOURCE_DIR}/src/command ${CMAKE_SOURCE_DIR}/third_party/cjson)
+edr_apply_test_warnings(test_case_original_scope)
+add_test(NAME case_original_scope COMMAND test_case_original_scope)
+
+add_executable(test_case_original_transport test_case_original_transport.c
+  ${CMAKE_SOURCE_DIR}/src/transport/egress_purpose_json.c
+  ${CMAKE_SOURCE_DIR}/src/command/sha256.c
+  ${CMAKE_SOURCE_DIR}/third_party/cjson/cJSON.c)
+target_include_directories(test_case_original_transport PRIVATE
+  ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src/transport
+  ${CMAKE_SOURCE_DIR}/third_party/cjson)
+edr_apply_test_warnings(test_case_original_transport)
+add_test(NAME case_original_transport COMMAND test_case_original_transport)

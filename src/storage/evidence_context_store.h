@@ -32,6 +32,9 @@ typedef struct {
   char last_fact_id[65];
   int last_fact_valid;
   int migrate_existing;
+  /* Only preflighted post-context writes constrain a replacement. Empty
+   * means no prior reference; NULL preserves unplanned writers and migration. */
+  const char *expected_fact;
 } EdrContextWriter;
 
 /* Read-only guard, called before normal startup can change schema or pragmas. */
@@ -91,6 +94,7 @@ int edr_context_store_evict(EdrContextStore *store, int orphans_only,
 typedef struct {
   unsigned candidates, references, artifacts, facts;
   unsigned progressed; /* Durable proof/drain progress, only after caller commit. */
+  int compact_proof_pending; /* This slice advanced compact proof but did not finish it. */
   int pressure; /* Reason frozen at logical retirement, independent of ACK. */
   unsigned work_rows; /* Includes examined dictionaries and shared facts. */
   /* Conservative literal field bytes examined for this group, including

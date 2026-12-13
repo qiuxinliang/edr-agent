@@ -310,6 +310,9 @@ void edr_ingest_http_get_last_command_result_delivery_error(char *out, size_t ca
 int edr_ingest_http_upload_file_multipart(const char *upload_id, const char *file_path,
                                           const char *sha256_hex, char *out_minio_key,
                                           size_t out_minio_key_cap);
+int edr_ingest_http_case_original_ready(void);
+int edr_ingest_http_send_case_original(const char *command, const char *opened_path,
+                                       const uint8_t *snapshot, size_t len);
 int edr_ingest_http_upload_file_multipart_for_command(const char *command_id,
                                                       const char *upload_id,
                                                       const char *file_path,

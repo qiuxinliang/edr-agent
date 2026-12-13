@@ -1705,6 +1705,296 @@
       "expect_match": false,
       "case_id": "defender_variable_name",
       "scope": "command_invocation"
+    },
+    {
+      "case_id": "inventory_SAND-001",
+      "rule_id": "R-SAND-001",
+      "expect_match": false,
+      "scope": "benign",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -Command Get-CimInstance Win32_ComputerSystem | Select Manufacturer,Model"
+      }
+    },
+    {
+      "case_id": "status_EXEC-005",
+      "rule_id": "R-EXEC-005",
+      "expect_match": false,
+      "scope": "benign",
+      "event": {
+        "event_type": "process_create",
+        "parent_name": "explorer.exe",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -Command Invoke-RestMethod https://status.example.invalid/health"
+      }
+    },
+    {
+      "case_id": "status_CLICKFIX-001",
+      "rule_id": "R-CLICKFIX-001",
+      "expect_match": false,
+      "scope": "benign",
+      "event": {
+        "event_type": "process_create",
+        "parent_name": "explorer.exe",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -Command Invoke-RestMethod https://status.example.invalid/health"
+      }
+    },
+    {
+      "case_id": "status2_CLICKFIX-001",
+      "rule_id": "R-CLICKFIX-001",
+      "expect_match": false,
+      "scope": "benign",
+      "event": {
+        "event_type": "process_create",
+        "parent_name": "explorer.exe",
+        "process_name": "curl.exe",
+        "cmdline": "curl.exe -I https://status.example.invalid/health"
+      }
+    },
+    {
+      "case_id": "archive_EXFIL-001",
+      "rule_id": "R-EXFIL-001",
+      "expect_match": false,
+      "scope": "benign",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "cmdline": "powershell.exe -Command Compress-Archive C:/Build/out C:/Build/dist.zip"
+      }
+    },
+    {
+      "case_id": "single_bios",
+      "rule_id": "R-SAND-001",
+      "expect_match": false,
+      "scope": "benign",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "parent_name": "explorer.exe",
+        "cmdline": "powershell.exe Get-WmiObject Win32_BIOS"
+      }
+    },
+    {
+      "case_id": "vm_comparison",
+      "rule_id": "R-SAND-001",
+      "expect_match": true,
+      "scope": "context_required",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "parent_name": "explorer.exe",
+        "cmdline": "powershell.exe (Get-CimInstance Win32_ComputerSystem).Model -match 'virtual machine'"
+      }
+    },
+    {
+      "case_id": "vm_label_first",
+      "rule_id": "R-SAND-001",
+      "expect_match": true,
+      "scope": "context_required",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "parent_name": "explorer.exe",
+        "cmdline": "powershell.exe $label='VMware'; Get-CimInstance -ClassName Win32_BIOS"
+      }
+    },
+    {
+      "case_id": "encoding_guide",
+      "rule_id": "R-EXEC-001",
+      "expect_match": false,
+      "scope": "benign",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "parent_name": "explorer.exe",
+        "cmdline": "powershell.exe Get-Content report-enc.txt"
+      }
+    },
+    {
+      "case_id": "decode_reference",
+      "rule_id": "R-EXEC-001",
+      "expect_match": false,
+      "scope": "benign",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "parent_name": "explorer.exe",
+        "cmdline": "powershell.exe Write-Output FromBase64String"
+      }
+    },
+    {
+      "case_id": "encoded_argument",
+      "rule_id": "R-EXEC-001",
+      "expect_match": true,
+      "scope": "context_required",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "parent_name": "explorer.exe",
+        "cmdline": "powershell.exe -EncodedCommand ZgA="
+      }
+    },
+    {
+      "case_id": "decode_call",
+      "rule_id": "R-EXEC-001",
+      "expect_match": true,
+      "scope": "context_required",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "parent_name": "explorer.exe",
+        "cmdline": "powershell.exe [Convert]::FromBase64String('Zg==')"
+      }
+    },
+    {
+      "case_id": "output_file",
+      "rule_id": "R-EXEC-005",
+      "expect_match": true,
+      "scope": "context_required",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "parent_name": "explorer.exe",
+        "cmdline": "powershell.exe Invoke-WebRequest https://example.invalid/report -OutFile report.csv"
+      }
+    },
+    {
+      "case_id": "hidden_desktop",
+      "rule_id": "R-CLICKFIX-001",
+      "expect_match": true,
+      "scope": "context_required",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "parent_name": "explorer.exe",
+        "cmdline": "powershell.exe -WindowStyle Hidden -Command Get-Date"
+      }
+    },
+    {
+      "case_id": "archive_staging",
+      "rule_id": "R-EXFIL-001",
+      "expect_match": true,
+      "scope": "context_required",
+      "event": {
+        "event_type": "process_create",
+        "process_name": "powershell.exe",
+        "parent_name": "explorer.exe",
+        "cmdline": "powershell.exe Compress-Archive C:\\Temp\\fixture C:\\Temp\\fixture.zip"
+      }
+    },
+    {
+      "case_id": "run_once",
+      "rule_id": "R-PERSIST-001",
+      "expect_match": true,
+      "scope": "context_required",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce"
+      }
+    },
+    {
+      "case_id": "run_lookalike",
+      "rule_id": "R-PERSIST-001",
+      "expect_match": false,
+      "scope": "benign",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Runtime"
+      }
+    },
+    {
+      "case_id": "unrelated_run",
+      "rule_id": "R-PERSIST-001",
+      "expect_match": false,
+      "scope": "benign",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKCU\\Software\\CurrentVersion\\RunOnce"
+      }
+    },
+    {
+      "case_id": "run_single_owner",
+      "rule_id": "R-MITRE-WIN-T1060",
+      "expect_match": false,
+      "scope": "benign",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce"
+      }
+    },
+    {
+      "case_id": "startup_approval",
+      "rule_id": "R-MITRE-WIN-T1060",
+      "expect_match": true,
+      "scope": "context_required",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run32"
+      }
+    },
+    {
+      "case_id": "amsi_sibling",
+      "rule_id": "R-AMSI-002",
+      "expect_match": false,
+      "scope": "benign",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\Software\\Microsoft\\AMSI\\ProvidersBackup"
+      }
+    },
+    {
+      "case_id": "amsi_registration",
+      "rule_id": "R-AMSI-002",
+      "expect_match": true,
+      "scope": "context_required",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\Software\\Microsoft\\AMSI\\Providers\\{fixture}"
+      }
+    },
+    {
+      "case_id": "service_sibling",
+      "rule_id": "R-RMM-004",
+      "expect_match": false,
+      "scope": "benign",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\System\\CurrentControlSet\\Services\\AnyDeskDocumentation"
+      }
+    },
+    {
+      "case_id": "service_instance",
+      "rule_id": "R-RMM-004",
+      "expect_match": true,
+      "scope": "context_required",
+      "event": {
+        "event_type": "registry_set",
+        "registry_path": "HKLM\\System\\CurrentControlSet\\Services\\AnyDesk\\Parameters"
+      }
+    },
+    {
+      "case_id": "web_name_collision",
+      "rule_id": "R-WEBSHELL-001",
+      "expect_match": false,
+      "scope": "benign",
+      "event": {
+        "event_type": "file_write",
+        "process_name": "test-httpd.exe",
+        "file_path": "C:\\Lab\\a.php"
+      }
+    },
+    {
+      "case_id": "web_text_backup",
+      "rule_id": "R-MITRE-WIN-T1100",
+      "expect_match": false,
+      "scope": "benign",
+      "event": {
+        "event_type": "file_write",
+        "process_name": "editor.exe",
+        "file_path": "C:\\inetpub\\wwwroot\\a.aspx.txt"
+      }
     }
   ]
 }

@@ -1,4 +1,5 @@
 #include "collector_file_io_test.h"
+#include "edr/config.h"
 #include "edr/behavior_from_slot.h"
 #include "edr/etw_guids_win.h"
 #include "edr/etw_tdh_win.h"
@@ -257,6 +258,30 @@ static void test_sequence(unsigned version, size_t width) {
   make_event(&create, 12u, version, width, object, 0u, old_name);
   make_event(&read, 15u, version, width, object, key, NULL);
   make_event(&close, 14u, version, width, object, key, NULL);
+
+  reset("diagnostic_read_cost_sampling");
+  {
+    static EdrConfig cfg;
+    EdrCollectorHealth snapshot;
+    cfg.health_monitor.enabled = 1;
+    strcpy(cfg.health_monitor.profile, "diagnostic");
+    cfg.health_monitor.expires_at_unix_ms = 1u;
+    edr_collector_file_io_test_monitor(&cfg);
+    feed(&create, 100u);
+    feed(&read, 150u);
+    edr_collector_file_io_test_health(&snapshot);
+    assert(bus.published == 1 && snapshot.etw_read_resolve_samples == 0u);
+    cfg.health_monitor.expires_at_unix_ms = 0u;
+    edr_collector_file_io_test_monitor(&cfg);
+    for (unsigned i = 0; i < 128u; ++i) feed(&read, 150u);
+    assert(bus.published == 129);
+    feed(&close, 200u);
+    expect_rejected(&read, 201u, EDR_P0_FILE_READ_REASON_CANONICAL_PATH_UNRESOLVED);
+    edr_collector_file_io_test_health(&snapshot);
+    assert(snapshot.etw_read_resolve_samples == 2u);
+    assert(snapshot.etw_read_interest_samples == 1u);
+    assert(snapshot.etw_read_publish_samples == 1u);
+  }
 
   /* Fill the production 4096-slot object cache using real typed metadata.
    * Evict a different object's Close after the target's earlier Create;

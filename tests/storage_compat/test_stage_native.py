@@ -6,7 +6,7 @@ import struct
 import tempfile
 import unittest
 import stage_native
-from prepare import PINS
+from prepare import PINS, PROFILES
 
 
 class TestConfigurationTests(unittest.TestCase):
@@ -71,6 +71,21 @@ class BundleBoundaryTests(unittest.TestCase):
         return stage_native.verify(self.repo,self.root,'amd64',self.sha,'123','1')
 
     def test_exact_closed_bundle(self):self.assertEqual(self.verify()['source_commits'],PINS)
+
+    def test_maintenance_rejects_other_candidate_with_same_baseline(self):
+        old = PROFILES['maintenance-795']
+        new = PROFILES['maintenance-797']
+        self.assertEqual(old['legacy'], new['legacy'])
+        self.assertNotEqual(old['candidate'], new['candidate'])
+        for actual, expected in ((old, new), (new, old)):
+            self.manifest['source_commits'] = dict(actual)
+            for role, commit in actual.items():
+                self.manifest['roles'][role]['source_commit'] = commit
+            (self.root/'manifest.json').write_text(json.dumps(self.manifest))
+            args = (self.repo, self.root, 'amd64', self.sha, '123', '1')
+            self.assertEqual(stage_native.verify(*args, pins=actual)['source_commits'], actual)
+            with self.assertRaisesRegex(ValueError, 'bundle_source_scope'):
+                stage_native.verify(*args, pins=expected)
 
     def test_file_mutation(self):
         with (self.root/self.manifest['files'][0]['path']).open('ab') as f:f.write(b'x')

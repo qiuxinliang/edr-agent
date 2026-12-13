@@ -25,8 +25,15 @@ int edr_response_capability_manifest_json(int platform_supported,
       out, out_cap,
       "\"isolate_host\":{\"code_supported\":true,\"build_supported\":%s,\"policy_enabled\":%s,\"runtime_status\":\"%s\"},"
       "\"restore_host\":{\"code_supported\":true,\"build_supported\":%s,\"policy_enabled\":%s,\"runtime_status\":\"%s\"},"
-      "\"kill_process\":{\"code_supported\":true,\"build_supported\":%s,\"policy_enabled\":%s,\"runtime_status\":\"%s\"},",
-      build, policy, runtime, build, policy, runtime, kill_build, policy, kill_runtime);
+      "\"kill_process\":{\"code_supported\":true,\"build_supported\":%s,\"policy_enabled\":%s,\"runtime_status\":\"%s\"},"
+      "\"kill_process_tree\":{\"code_supported\":true,\"build_supported\":%s,\"policy_enabled\":%s,\"runtime_status\":\"%s\"},"
+      "\"block_hash\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":%s,\"runtime_status\":\"%s\"},"
+      "\"rtr_process_inspect\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":true,\"runtime_status\":\"idle\"},",
+      build, policy, runtime,
+      build, policy, runtime,
+      kill_build, policy, kill_runtime,
+      kill_build, policy, kill_runtime,
+      policy, dangerous_policy ? "idle" : "disabled");
   if (written < 0 || (size_t)written >= out_cap) {
     out[0] = '\0';
     return -1;
