@@ -15337,6 +15337,106 @@ static void test_phase2_ds8_prelock_file_id_binding(void) {
 #endif
 }
 
+static void test_candidate_anchor_transaction(void) {
+#if defined(EDR_HAVE_SQLITE)
+  char path[512], health[32768], expected[65], input[320];
+  assert(make_test_sqlite_path(path, sizeof(path)) == 0);
+  edr_pt_cache_init();
+  assert(edr_local_evidence_cache_open(path, 64, 24) == 0);
+  sqlite3 *db = edr_local_evidence_cache_test_sqlite_connection();
+  EdrBehaviorRecord r;
+  init_record(&r, EDR_EVENT_PROCESS_CREATE);
+  set_record_generation(&r, 7811);
+  r.priority = 3;
+  strcpy(r.tenant_id, "anchor-tenant");
+  strcpy(r.endpoint_id, "anchor-endpoint");
+  strcpy(r.process_name, "anchor.exe");
+  strcpy(r.cmdline, "anchor.exe --sample");
+  strcpy(r.event_id, "first-anchor");
+  r.event_time_ns = (int64_t)time(NULL) * 1000000000LL;
+  edr_local_evidence_cache_status_json(health, sizeof(health));
+  assert(strstr(health, "\"committed_seq\":0,"));
+  compact_exec(db, "CREATE TEMP TRIGGER refuse_anchor BEFORE INSERT ON evidence_anchor "
+                   "BEGIN SELECT RAISE(IGNORE); END;");
+  assert(edr_local_evidence_cache_record_alert_context(&r, NULL) < 0);
+  EdrEvidenceCacheStatus status;
+  edr_local_evidence_cache_get_status(&status);
+  assert(strstr(status.last_error, "evidence anchor write failed"));
+  assert(sqlite3_get_autocommit(db) && !status.candidate_admitted);
+  assert(!compact_scalar(db, "SELECT count(*) FROM p0_candidates"));
+  assert(!compact_scalar(db, "SELECT count(*) FROM artifacts"));
+  assert(!compact_scalar(db, "SELECT count(*) FROM evidence_anchor"));
+  compact_exec(db, "DROP TRIGGER refuse_anchor;");
+  edr_local_evidence_cache_test_fail_next_commits(1);
+  assert(edr_local_evidence_cache_record_alert_context(&r, NULL) < 0);
+  edr_local_evidence_cache_status_json(health, sizeof(health));
+  assert(strstr(health, "\"committed_seq\":0,") && sqlite3_get_autocommit(db));
+  assert(!compact_scalar(db, "SELECT count(*) FROM evidence_anchor"));
+  assert(!compact_scalar(db, "SELECT count(*) FROM p0_candidates"));
+  assert(edr_local_evidence_cache_record_alert_context(&r, NULL) == 0);
+  assert(edr_local_evidence_cache_record_alert_context(&r, NULL) == 0);
+  assert(compact_scalar(db, "SELECT committed_seq FROM evidence_anchor") == 1);
+
+  /* Reject a regular consumer's new owner at the same boundary. */
+  strcpy(r.event_id, "second-anchor");
+  strcpy(r.detection_context, "{\"priority\":\"P1\"}");
+  r.event_time_ns++;
+  assert(edr_local_evidence_cache_is_candidate(&r));
+  compact_exec(db, "CREATE TEMP TRIGGER refuse_anchor BEFORE UPDATE ON evidence_anchor "
+                   "BEGIN SELECT RAISE(ABORT,'anchor refused'); END;");
+  edr_local_evidence_cache_record_behavior(&r);
+  assert(sqlite3_get_autocommit(db));
+  assert(compact_scalar(db, "SELECT count(*) FROM p0_candidates") == 1);
+  assert(compact_scalar(db, "SELECT committed_seq FROM evidence_anchor") == 1);
+  compact_exec(db, "DROP TRIGGER refuse_anchor;");
+  edr_local_evidence_cache_record_behavior(&r);
+  assert(compact_scalar(db, "SELECT count(*) FROM p0_candidates") == 2);
+  edr_local_evidence_cache_close();
+  assert(edr_local_evidence_cache_open(path, 64, 24) == 0);
+  db = edr_local_evidence_cache_test_sqlite_connection();
+  assert(compact_scalar(db, "SELECT committed_seq FROM evidence_anchor") == 2);
+  sqlite3_stmt *st = NULL;
+  assert(sqlite3_prepare_v2(db, "SELECT candidate_id,agent_epoch,chain_sha256 FROM "
+      "p0_candidates CROSS JOIN evidence_anchor ORDER BY p0_candidates.id", -1, &st, NULL) == SQLITE_OK);
+  memset(expected, '0', 64);
+  expected[64] = 0;
+  for (unsigned i = 1; i <= 2; ++i) {
+    assert(sqlite3_step(st) == SQLITE_ROW);
+    int n = snprintf(input, sizeof(input), "%s:%lld:%u:%s", expected,
+                     (long long)sqlite3_column_int64(st, 1), i, sqlite3_column_text(st, 0));
+    assert(n > 0 && (size_t)n < sizeof(input));
+    assert(edr_sha256_hex((const uint8_t *)input, (size_t)n, expected) == 0);
+  }
+  assert(!strcmp(expected, (const char *)sqlite3_column_text(st, 2)));
+  assert(sqlite3_step(st) == SQLITE_DONE && sqlite3_finalize(st) == SQLITE_OK);
+  edr_local_evidence_cache_status_json(health, sizeof(health));
+  assert(strstr(health, "\"committed_seq\":2,") && strstr(health, expected));
+  /* A different writer's head cannot silently be overwritten by stale RAM. */
+  compact_exec(db, "UPDATE evidence_anchor SET committed_seq=3 WHERE id=1;");
+  strcpy(r.event_id, "stale-anchor");
+  r.event_time_ns++;
+  assert(edr_local_evidence_cache_record_alert_context(&r, NULL) < 0);
+  assert(compact_scalar(db, "SELECT committed_seq FROM evidence_anchor") == 3);
+  assert(compact_scalar(db, "SELECT count(*) FROM p0_candidates") == 2);
+  edr_local_evidence_cache_status_json(health, sizeof(health));
+  assert(strstr(health, "\"committed_seq\":2,") && strstr(health, expected));
+  assert(strstr(health, "\"storage_available\":false"));
+  assert(edr_local_evidence_cache_record_alert_context(&r, NULL) < 0);
+  assert(compact_scalar(db, "SELECT committed_seq FROM evidence_anchor") == 3);
+  compact_exec(db, "UPDATE evidence_anchor SET chain_sha256='invalid' WHERE id=1;");
+  edr_local_evidence_cache_close();
+  assert(edr_local_evidence_cache_open(path, 64, 24) == 0);
+  db = edr_local_evidence_cache_test_sqlite_connection();
+  assert(edr_local_evidence_cache_record_alert_context(&r, NULL) < 0);
+  assert(compact_scalar(db, "SELECT count(*) FROM evidence_anchor WHERE chain_sha256='invalid'") == 1);
+  edr_local_evidence_cache_status_json(health, sizeof(health));
+  assert(strstr(health, "\"storage_available\":false"));
+  edr_local_evidence_cache_close();
+  edr_pt_cache_shutdown();
+  cleanup_test_sqlite_path(path);
+#endif
+}
+
 static void test_ordinary_write_alert_boundary(void) {
 #if defined(EDR_HAVE_SQLITE)
   char db[512], history[540], bundle[16384];
@@ -15411,6 +15511,23 @@ static void test_ordinary_write_alert_boundary(void) {
   assert(root && !strcmp(cJSON_GetObjectItemCaseSensitive(root, "path")->valuestring, r.file_path));
   assert(!strcmp(cJSON_GetObjectItemCaseSensitive(root, "source_completeness")->valuestring, "COMPLETE"));
   cJSON_Delete(root);
+  /* Sidecar commits cannot be rolled back after a main-DB fault. Report
+   * the last durable head until the next successful publication. */
+  char health[32768];
+  compact_exec(conn, "CREATE TEMP TRIGGER hold_head BEFORE UPDATE ON evidence_anchor "
+                     "BEGIN SELECT RAISE(IGNORE); END;");
+  strcpy(r.event_id, "ordinary-pending-anchor");
+  r.event_time_ns++;
+  r.file_path[0] = '\0';
+  assert(!edr_local_evidence_cache_is_candidate(&r));
+  edr_local_evidence_cache_record_behavior(&r);
+  edr_local_evidence_cache_status_json(health, sizeof(health));
+  assert(strstr(health, "\"committed_seq\":3,") && strstr(health, "\"persistence_pending\":true"));
+  assert(compact_scalar(conn, "SELECT committed_seq FROM evidence_anchor") == 3);
+  compact_exec(conn, "DROP TRIGGER hold_head;");
+  edr_local_evidence_cache_status_json(health, sizeof(health));
+  assert(strstr(health, "\"committed_seq\":4,") && strstr(health, "\"persistence_pending\":false"));
+  assert(compact_scalar(conn, "SELECT committed_seq FROM evidence_anchor") == 4);
   edr_local_evidence_cache_close();
   edr_pt_cache_shutdown();
   test_unsetenv("EDR_ORDINARY_HISTORY");
@@ -17880,8 +17997,41 @@ static void test_startup_preclock_owner_integrity(void) {
   puts("startup_preclock_integrity frozen_rows_and_refs_unchanged=1 pending_owner_unchanged=1 full_commands=1 pid_reuse_isolated=1 reopen=1");
 }
 
+static void test_legacy_full_without_anchor(void) {
+  char path[512];
+  sqlite3 *db = NULL;
+  assert(make_test_sqlite_path(path, sizeof(path)) == 0);
+  assert(edr_local_evidence_cache_open(path, 1, 24) == 0);
+  edr_local_evidence_cache_close();
+  assert(sqlite3_open(path, &db) == SQLITE_OK);
+  compact_exec(db, "DROP TABLE evidence_anchor; DROP TABLE forensic_jobs;"
+      "CREATE TABLE forensic_jobs(task_id TEXT PRIMARY KEY,status TEXT,evidence_refs TEXT,"
+      "upload_refs TEXT,error TEXT,retryable INTEGER,updated_ns INTEGER);"
+      "INSERT INTO forensic_jobs(rowid,task_id,status) VALUES(7,NULL,'pending');");
+  startup_fill_pages(db, 256);
+  assert(sqlite3_close(db) == SQLITE_OK);
+  assert(edr_local_evidence_cache_open(path, 1, 24) == 0);
+  db = edr_local_evidence_cache_test_sqlite_connection();
+  assert(compact_scalar(db, "PRAGMA page_count") == 256);
+  assert(!compact_scalar(db, "SELECT count(*) FROM sqlite_master WHERE name='evidence_anchor'"));
+  char health[32768];
+  edr_local_evidence_cache_status_json(health, sizeof(health));
+  assert(strstr(health, "\"storage_available\":false"));
+  assert(compact_scalar(db, "SELECT count(*) FROM forensic_jobs WHERE rowid=7 "
+                            "AND task_id IS NULL AND status='pending'") == 1);
+  edr_local_evidence_cache_close();
+  assert(edr_local_evidence_cache_open(path, 2, 24) == 0);
+  db = edr_local_evidence_cache_test_sqlite_connection();
+  assert(!compact_scalar(db, "SELECT count(*) FROM evidence_anchor"));
+  assert(compact_scalar(db, "SELECT count(*) FROM forensic_jobs WHERE rowid=7 "
+                            "AND task_id IS NULL AND status='pending'") == 1);
+  edr_local_evidence_cache_close();
+  cleanup_test_sqlite_path(path);
+}
+
 static void test_startup_logical_budget(void) {
   s_test_pressure=false;
+  test_legacy_full_without_anchor();
   test_startup_retirement_transient_page(0u);
   test_startup_retirement_transient_page(30u);
   test_startup_preclock_full(0,0);
@@ -20860,6 +21010,7 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("context", test_ps4104_unverified_cache_identity());
   RUN_CACHE_CASE("context", test_phase2_ds7_selective_dll_load_history());
   RUN_CACHE_CASE("context", test_phase2_ds8_prelock_file_id_binding());
+  RUN_CACHE_CASE("context", test_candidate_anchor_transaction());
   RUN_CACHE_CASE("context", test_ordinary_write_alert_boundary());
   RUN_CACHE_CASE("context", test_ordinary_write_target_and_intervals());
   RUN_CACHE_CASE("retention", test_p1_ordinary_history_auto_vacuum_and_reclaim());

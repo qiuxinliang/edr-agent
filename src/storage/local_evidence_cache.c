@@ -6981,6 +6981,20 @@ static void record_candidate_write_failure(const EdrBehaviorRecord *r, int64_t t
     memcpy(s_status.last_error, first_error, sizeof(first_error));
 }
 
+typedef struct {
+  int loaded;
+  uint64_t agent_epoch;
+  uint64_t committed_seq;
+  char chain_sha256[65];
+} EvidenceAnchor;
+
+/* A sidecar batch may commit before its main-DB chain write. Keep an
+ * unpublished head for retries, separate from the durable health snapshot. */
+static EvidenceAnchor s_evidence_anchor, s_unpublished_anchor;
+static uint64_t s_coverage_agent_epoch;
+static int evidence_anchor_stage_locked(sqlite3 *db, uint64_t epoch,
+                                        const char *event_id, EvidenceAnchor *next);
+
 static int sqlite_record_candidate(const EdrBehaviorRecord *r, const char *candidate_id,
                                    uint32_t pre_count, int64_t post_until_ns, int activation_gap,
                                    RetainedAlertParentContext *alert_parent, int tx_owned,
@@ -7340,6 +7354,15 @@ static int sqlite_record_candidate(const EdrBehaviorRecord *r, const char *candi
   if (sqlite_prepare_context_window(r, candidate_id, candidate_existing, activation_gap, alert_parent != NULL, &window_plan) != 0) {
     sqlite_rollback_silent(); return -1;
   }
+  /* A first owner and its chain step are one durable admission. An existing
+   * owner can be enriched but never earns another step. */
+  EvidenceAnchor next_anchor;
+  if (!candidate_existing && evidence_anchor_stage_locked(s_db, s_coverage_agent_epoch,
+                                                          candidate_id, &next_anchor) != 0) {
+    s_persistence_failure = EDR_EVIDENCE_FAILURE_STORAGE;
+    sqlite_rollback_silent();
+    return -1;
+  }
   int live_size_over = sqlite_live_size_over_limit(
       (uint64_t)s_status.max_db_mb * 1024u * 1024u);
   if (live_size_over < 0) {
@@ -7373,6 +7396,10 @@ static int sqlite_record_candidate(const EdrBehaviorRecord *r, const char *candi
   }
   if (sqlite_commit_candidate_transaction() != 0) {
     sqlite_rollback_silent(); return -1;
+  }
+  if (!candidate_existing) {
+    s_evidence_anchor = next_anchor;
+    s_unpublished_anchor.loaded = 0;
   }
   publish_context_window_plan(&window_plan);
   /* These counters describe durable candidate commits, never a statement
@@ -9419,7 +9446,6 @@ static int optional_pilot_physical_admit(const char *path, uint64_t growth) {
 #endif
 
 #if defined(EDR_HAVE_SQLITE)
-static uint64_t s_coverage_agent_epoch;
 static int s_coverage_table_checked;
 static int s_coverage_table_ready;
 static char s_coverage_boot_id[64];
@@ -9430,8 +9456,6 @@ static int ordinary_history_enabled(void);
 static void ordinary_history_record_locked(const EdrBehaviorRecord *r, int64_t ts,
                                            uint64_t resolved_file_key, int protected_event);
 static void evidence_crypto_anchor_close_locked(void);
-static void evidence_anchor_ensure_loaded_locked(sqlite3 *db);
-static void evidence_anchor_advance_locked(sqlite3 *db, uint64_t epoch, const char *event_id);
 #endif
 
 static int evidence_cache_close_locked(void) {
@@ -9900,11 +9924,28 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
       "CREATE INDEX IF NOT EXISTS idx_command_results_retention ON command_results(updated_ns);"
       "CREATE INDEX IF NOT EXISTS idx_artifacts_pmfe_terminal_retention ON artifacts(created_ns) "
       "WHERE artifact_type='pmfe_followup_local_v1' AND upload_status IN('completed','expired','conflict');"
+      /* On new databases the task key alone can own this tree. Reserve its
+       * former duplicate index page for the anchor before admitting evidence.
+       * Never rebuild an existing table or rewrite legacy task IDs. */
       "CREATE TABLE IF NOT EXISTS forensic_jobs ("
       "task_id TEXT PRIMARY KEY,status TEXT,evidence_refs TEXT,upload_refs TEXT,error TEXT,"
-      "retryable INTEGER,updated_ns INTEGER);";
-  if (exec_sql(schema) != 0) {
-    goto startup_failed;
+      "retryable INTEGER,updated_ns INTEGER) WITHOUT ROWID;";
+  if (exec_sql(schema) != 0) goto startup_failed;
+  /* Old writers created the anchor lazily. A full legacy cache may have
+   * neither the table nor a free page. Keep that database readable, never
+   * admit an unanchored owner, and retry provisioning on the next open. */
+  int anchor_rc = sqlite3_exec(s_db,
+      "CREATE TABLE IF NOT EXISTS evidence_anchor ("
+      "id INTEGER PRIMARY KEY CHECK (id=1),agent_epoch INTEGER NOT NULL,"
+      "committed_seq INTEGER NOT NULL,chain_sha256 TEXT NOT NULL);", NULL, NULL, NULL);
+  if (anchor_rc != SQLITE_OK) {
+    if ((anchor_rc & 0xff) != SQLITE_FULL || !startup_logical || !sqlite3_get_autocommit(s_db)) {
+      char error[128];
+      snprintf(error, sizeof(error), "evidence anchor initialization failed: sqlite=%d", anchor_rc);
+      set_error(error);
+      goto startup_failed;
+    }
+    set_error("evidence anchor unavailable: full legacy database, retry on reopen");
   }
   if (edr_context_store_open(&s_context_store, s_db) != 0) {
     set_error(s_context_store.error);
@@ -12197,6 +12238,8 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
       goto done;
     }
     s_persistence_failure = EDR_EVIDENCE_FAILURE_STORAGE;
+    /* Publish any older sidecar batch before staging this candidate's step. */
+    ordinary_history_commit_tx_locked();
     int candidate_result = sqlite_record_candidate(r, candidate_id, pre_count, post_until_ns,
         activation_gap, NULL, 0, 0, consider_anonymous ? &anonymous : NULL);
     if (consider_anonymous) {
@@ -12224,8 +12267,6 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
     if (!candidate_existing) {
       s_status.candidate_admitted++;
       promote_context_before_window(r, ts);
-      ordinary_history_commit_tx_locked();
-      evidence_anchor_advance_locked(s_db, s_coverage_agent_epoch, candidate_id);
       if (r->type == EDR_EVENT_LOG_CLEARED && sqlite3_get_autocommit(s_db)) {
         (void)coverage_gaps_record_locked(
             "audit_policy", "audit_policy_disabled", r->tenant_id, r->endpoint_id,
@@ -12464,9 +12505,6 @@ int edr_local_evidence_cache_record_alert_context(const EdrBehaviorRecord *r,
   if (!exists) {
     s_status.candidate_admitted++;
     promote_context_before_window(r, ts);
-#if defined(EDR_HAVE_SQLITE)
-    evidence_anchor_advance_locked(s_db, s_coverage_agent_epoch, candidate);
-#endif
   }
   recent_commit_record_locked(candidate, record_sha256, command_failed == 0,
                               subj_cmd_sha256, par_cmd_sha256);
@@ -15455,12 +15493,15 @@ void edr_local_evidence_cache_status_json(char *out, size_t cap) {
   char context_ref_sources[8192];
   char accounting[EDR_EVIDENCE_ACCOUNTING_JSON_BYTES];
   uint64_t anchor_epoch = 0u, anchor_seq = 0u, crypto_failures = 0u, crypto_truncations = 0u;
+  int anchor_pending = 0, anchor_available = 0;
   char anchor_hash[65] = {0};
   memset(anchor_hash, '0', 64u);
 #if defined(EDR_HAVE_SQLITE)
   evidence_cache_lock();
-  ordinary_history_commit_tx_locked();
-  if (s_db) evidence_anchor_ensure_loaded_locked(s_db);
+  int history_rc = ordinary_history_commit_tx_locked();
+  if (s_db && !history_rc) (void)evidence_anchor_flush_locked(s_db);
+  anchor_available = s_db && evidence_anchor_ensure_loaded_locked(s_db) == 0;
+  anchor_pending = s_unpublished_anchor.loaded;
   anchor_epoch = s_evidence_anchor.agent_epoch;
   anchor_seq = s_evidence_anchor.committed_seq;
   if (s_evidence_anchor.chain_sha256[0]) {
@@ -15507,7 +15548,7 @@ void edr_local_evidence_cache_status_json(char *out, size_t cap) {
            "\"coalesced\":{\"file\":%llu,\"registry\":%llu,\"network\":%llu},"
            "\"drop_counters\":{\"file\":%llu,\"registry\":%llu,\"network\":%llu,\"other\":%llu},"
            "\"accounting\":%s,"
-           "\"evidence_anchor\":{\"agent_epoch\":%llu,\"committed_seq\":%llu,\"chain_sha256\":\"%s\",\"field_encrypt_integrity_failures\":%llu,\"field_encrypt_truncations\":%llu},"
+           "\"evidence_anchor\":{\"agent_epoch\":%llu,\"committed_seq\":%llu,\"chain_sha256\":\"%s\",\"field_encrypt_integrity_failures\":%llu,\"field_encrypt_truncations\":%llu,\"persistence_pending\":%s,\"storage_available\":%s},"
            "\"shm_bytes\":%llu,\"physical_bytes\":%llu}",
            st.db_open ? "true" : "false", st.storage_format, st.compact_startup_deferred, path, st.max_db_mb,
            st.max_db_mb_defaulted ? "default" : "configured", st.retention_hours,
@@ -15606,7 +15647,8 @@ void edr_local_evidence_cache_status_json(char *out, size_t cap) {
            (unsigned long long)st.metric_other_drops, accounting,
            (unsigned long long)anchor_epoch, (unsigned long long)anchor_seq,
            anchor_hash, (unsigned long long)crypto_failures,
-           (unsigned long long)crypto_truncations,
+           (unsigned long long)crypto_truncations, anchor_pending ? "true" : "false",
+           anchor_available ? "true" : "false",
            (unsigned long long)st.shm_bytes, (unsigned long long)st.physical_bytes);
   if (written < 0 || (size_t)written >= cap) {
     /* This function supplies a JSON member, not a complete document.  Keep

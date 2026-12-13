@@ -18,12 +18,9 @@ static struct {
   uint64_t encrypt_truncations;
 } s_field_crypto;
 
-static struct {
-  int loaded;
-  uint64_t agent_epoch;
-  uint64_t committed_seq;
-  char chain_sha256[65];
-} s_evidence_anchor;
+/* After a failed compare-and-set, do not publish a stale cached head as
+ * available or attach pending records to a different predecessor. */
+static int s_anchor_recheck;
 
 static void evidence_crypto_anchor_close_locked(void) {
   memset(s_field_crypto.key, 0, sizeof(s_field_crypto.key));
@@ -31,6 +28,8 @@ static void evidence_crypto_anchor_close_locked(void) {
   s_field_crypto.integrity_failures = 0u;
   s_field_crypto.encrypt_truncations = 0u;
   memset(&s_evidence_anchor, 0, sizeof(s_evidence_anchor));
+  memset(&s_unpublished_anchor, 0, sizeof(s_unpublished_anchor));
+  s_anchor_recheck = 0;
 }
 
 #if defined(EDR_HAVE_FIELD_AES_GCM)
@@ -316,36 +315,47 @@ static int evidence_field_decrypt_locked(const char *field_name, uint64_t host_s
 #endif
 }
 
-static void evidence_anchor_ensure_loaded_locked(sqlite3 *db) {
-  if (s_evidence_anchor.loaded || !db) return;
-  char *err = NULL;
-  (void)sqlite3_exec(
-      db,
-      "CREATE TABLE IF NOT EXISTS evidence_anchor ("
-      "id INTEGER PRIMARY KEY CHECK (id=1),"
-      "agent_epoch INTEGER NOT NULL,"
-      "committed_seq INTEGER NOT NULL,"
-      "chain_sha256 TEXT NOT NULL);",
-      NULL, NULL, &err);
-  sqlite3_free(err);
-  memset(s_evidence_anchor.chain_sha256, '0', 64u);
-  s_evidence_anchor.chain_sha256[64] = '\0';
+static int evidence_anchor_ensure_loaded_locked(sqlite3 *db) {
+  if (s_evidence_anchor.loaded && !s_anchor_recheck) return 0;
   sqlite3_stmt *st = NULL;
-  if (sqlite3_prepare_v2(
-          db,
-          "SELECT agent_epoch, committed_seq, chain_sha256 FROM evidence_anchor WHERE id=1;",
-          -1, &st, NULL) == SQLITE_OK) {
-    if (sqlite3_step(st) == SQLITE_ROW) {
-      s_evidence_anchor.agent_epoch = (uint64_t)sqlite3_column_int64(st, 0);
-      s_evidence_anchor.committed_seq = (uint64_t)sqlite3_column_int64(st, 1);
-      const char *h = (const char *)sqlite3_column_text(st, 2);
-      if (h && strlen(h) == 64u) {
-        memcpy(s_evidence_anchor.chain_sha256, h, 65u);
-      }
+  EvidenceAnchor head = {0};
+  int rc = sqlite3_prepare_v2(db,
+      "SELECT agent_epoch,committed_seq,chain_sha256 FROM evidence_anchor WHERE id=1;",
+      -1, &st, NULL);
+  if (rc == SQLITE_OK) rc = sqlite3_step(st);
+  if (rc == SQLITE_ROW) {
+    const unsigned char *hash = sqlite3_column_type(st, 2) == SQLITE_TEXT ?
+        sqlite3_column_text(st, 2) : NULL;
+    if (sqlite3_column_type(st, 0) != SQLITE_INTEGER || sqlite3_column_int64(st, 0) < 0 ||
+        sqlite3_column_type(st, 1) != SQLITE_INTEGER || sqlite3_column_int64(st, 1) <= 0 ||
+        !hash || sqlite3_column_bytes(st, 2) != 64 ||
+        strspn((const char *)hash, "0123456789abcdef") != 64) {
+      rc = SQLITE_CORRUPT;
+    } else {
+      head.agent_epoch = (uint64_t)sqlite3_column_int64(st, 0);
+      head.committed_seq = (uint64_t)sqlite3_column_int64(st, 1);
+      memcpy(head.chain_sha256, hash, 64);
+      rc = sqlite3_step(st);
     }
-    sqlite3_finalize(st);
+  } else if (rc == SQLITE_DONE) {
+    memset(head.chain_sha256, '0', 64u);
   }
-  s_evidence_anchor.loaded = 1;
+  sqlite3_finalize(st);
+  if (rc != SQLITE_DONE) {
+    set_error("evidence anchor read failed or invalid");
+    return -1;
+  }
+  if (s_evidence_anchor.loaded &&
+      (head.agent_epoch != s_evidence_anchor.agent_epoch ||
+       head.committed_seq != s_evidence_anchor.committed_seq ||
+       strcmp(head.chain_sha256, s_evidence_anchor.chain_sha256))) {
+    set_error("evidence anchor predecessor changed; reopen required");
+    return -1;
+  }
+  s_anchor_recheck = 0;
+  head.loaded = 1;
+  s_evidence_anchor = head;
+  return 0;
 }
 
 static void evidence_anchor_compute_step(const char prev_hash[65], uint64_t epoch,
@@ -365,32 +375,59 @@ static void evidence_anchor_compute_step(const char prev_hash[65], uint64_t epoc
   }
 }
 
-static void evidence_anchor_persist_locked(sqlite3 *db) {
-  if (!db) return;
-  sqlite3_stmt *up = NULL;
-  if (sqlite3_prepare_v2(
-          db,
-          "INSERT OR REPLACE INTO evidence_anchor (id, agent_epoch, committed_seq, chain_sha256) "
-          "VALUES (1, ?1, ?2, ?3);",
-          -1, &up, NULL) == SQLITE_OK) {
-    sqlite3_bind_int64(up, 1, (sqlite3_int64)s_evidence_anchor.agent_epoch);
-    sqlite3_bind_int64(up, 2, (sqlite3_int64)s_evidence_anchor.committed_seq);
-    bind_text(up, 3, s_evidence_anchor.chain_sha256);
-    (void)sqlite3_step(up);
-    sqlite3_finalize(up);
+/* Guard the expected predecessor. Missing, changed or malformed rows may
+ * never be replaced with a freshly initialized chain. */
+static int evidence_anchor_store_locked(sqlite3 *db, const EvidenceAnchor *next) {
+  const EvidenceAnchor *old = &s_evidence_anchor;
+  if (!old->loaded || next->agent_epoch > INT64_MAX || next->agent_epoch < old->agent_epoch ||
+      next->committed_seq > INT64_MAX || next->committed_seq <= old->committed_seq) {
+    set_error("evidence anchor invalid advance");
+    return -1;
   }
+  sqlite3_stmt *st = NULL;
+  const char *sql = old->committed_seq ?
+      "UPDATE evidence_anchor SET agent_epoch=?1,committed_seq=?2,chain_sha256=?3 "
+      "WHERE id=1 AND agent_epoch=?4 AND committed_seq=?5 AND chain_sha256=?6;" :
+      "INSERT INTO evidence_anchor(id,agent_epoch,committed_seq,chain_sha256) VALUES(1,?1,?2,?3);";
+  int rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
+  if (rc == SQLITE_OK) rc = sqlite3_bind_int64(st, 1, (sqlite3_int64)next->agent_epoch);
+  if (rc == SQLITE_OK) rc = sqlite3_bind_int64(st, 2, (sqlite3_int64)next->committed_seq);
+  if (rc == SQLITE_OK) rc = sqlite3_bind_text(st, 3, next->chain_sha256, -1, SQLITE_STATIC);
+  if (old->committed_seq) {
+    if (rc == SQLITE_OK) rc = sqlite3_bind_int64(st, 4, (sqlite3_int64)old->agent_epoch);
+    if (rc == SQLITE_OK) rc = sqlite3_bind_int64(st, 5, (sqlite3_int64)old->committed_seq);
+    if (rc == SQLITE_OK) rc = sqlite3_bind_text(st, 6, old->chain_sha256, -1, SQLITE_STATIC);
+  }
+  if (rc == SQLITE_OK) rc = sqlite3_step(st);
+  int changed = sqlite3_changes(db);
+  sqlite3_finalize(st);
+  if (rc != SQLITE_DONE || changed != 1) {
+    s_anchor_recheck = 1;
+    char error[sizeof(s_status.last_error)];
+    snprintf(error, sizeof(error), "evidence anchor write failed: sqlite=%d changed=%d", rc, changed);
+    set_error(error);
+    return -1;
+  }
+  return 0;
 }
 
-static void evidence_anchor_advance_locked(sqlite3 *db, uint64_t epoch, const char *event_id) {
-  if (!db) return;
-  evidence_anchor_ensure_loaded_locked(db);
-  if (epoch > s_evidence_anchor.agent_epoch) {
-    s_evidence_anchor.agent_epoch = epoch;
-  }
-  s_evidence_anchor.committed_seq++;
-  evidence_anchor_compute_step(s_evidence_anchor.chain_sha256,
-                               s_evidence_anchor.agent_epoch,
-                               s_evidence_anchor.committed_seq, event_id,
-                               s_evidence_anchor.chain_sha256);
-  evidence_anchor_persist_locked(db);
+static int evidence_anchor_flush_locked(sqlite3 *db) {
+  if (!s_unpublished_anchor.loaded) return 0;
+  if (!db || !sqlite3_get_autocommit(db) ||
+      evidence_anchor_ensure_loaded_locked(db) != 0 ||
+      evidence_anchor_store_locked(db, &s_unpublished_anchor) != 0) return -1;
+  s_evidence_anchor = s_unpublished_anchor;
+  s_unpublished_anchor.loaded = 0;
+  return 0;
+}
+
+static int evidence_anchor_stage_locked(sqlite3 *db, uint64_t epoch,
+                                        const char *event_id, EvidenceAnchor *next) {
+  if (evidence_anchor_ensure_loaded_locked(db) != 0) return -1;
+  *next = s_unpublished_anchor.loaded ? s_unpublished_anchor : s_evidence_anchor;
+  if (epoch > next->agent_epoch) next->agent_epoch = epoch;
+  ++next->committed_seq;
+  evidence_anchor_compute_step(next->chain_sha256, next->agent_epoch,
+                               next->committed_seq, event_id, next->chain_sha256);
+  return evidence_anchor_store_locked(db, next);
 }

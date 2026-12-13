@@ -70,12 +70,12 @@ static int ordinary_history_commit_tx_locked(void) {
       s_status.ordinary_history_open = 0;
     }
   } else if (s_ordinary_history.tx_anchor_dirty && s_db) {
-    evidence_anchor_ensure_loaded_locked(s_db);
-    s_evidence_anchor.agent_epoch = s_ordinary_history.tx_anchor_epoch;
-    s_evidence_anchor.committed_seq = s_ordinary_history.tx_anchor_seq;
-    memcpy(s_evidence_anchor.chain_sha256, s_ordinary_history.tx_anchor_sha256,
-           sizeof(s_evidence_anchor.chain_sha256));
-    evidence_anchor_persist_locked(s_db);
+    s_unpublished_anchor.loaded = 1;
+    s_unpublished_anchor.agent_epoch = s_ordinary_history.tx_anchor_epoch;
+    s_unpublished_anchor.committed_seq = s_ordinary_history.tx_anchor_seq;
+    memcpy(s_unpublished_anchor.chain_sha256, s_ordinary_history.tx_anchor_sha256,
+           sizeof(s_unpublished_anchor.chain_sha256));
+    if (evidence_anchor_flush_locked(s_db) != 0) rc = SQLITE_ERROR;
   }
   ordinary_history_reset_tx_locked();
   return rc == SQLITE_OK ? 0 : -1;
@@ -110,6 +110,7 @@ static int ordinary_history_enabled(void) {
 
 static void ordinary_history_close_locked(void) {
   ordinary_history_commit_tx_locked();
+  if (s_db) (void)evidence_anchor_flush_locked(s_db);
   if (s_ordinary_history.db) {
     sqlite3_close(s_ordinary_history.db);
     s_ordinary_history.db = NULL;
@@ -409,6 +410,7 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r,
     }
   }
   if (!ordinary_history_ensure_open_locked()) return;
+  if (s_db && evidence_anchor_ensure_loaded_locked(s_db) != 0) return;
   coverage_init_boot_id();
   uint64_t epoch = s_coverage_agent_epoch ? s_coverage_agent_epoch : 1u;
   uint64_t effective_file_key = resolved_file_key ? resolved_file_key : r->file_key;
@@ -596,11 +598,11 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r,
     if (s_db) {
       if (s_ordinary_history.in_tx) {
         if (!s_ordinary_history.tx_anchor_dirty) {
-          evidence_anchor_ensure_loaded_locked(s_db);
-          s_ordinary_history.tx_anchor_epoch = s_evidence_anchor.agent_epoch;
-          s_ordinary_history.tx_anchor_seq = s_evidence_anchor.committed_seq;
-          memcpy(s_ordinary_history.tx_anchor_sha256,
-                 s_evidence_anchor.chain_sha256,
+          const EvidenceAnchor *head = s_unpublished_anchor.loaded ?
+              &s_unpublished_anchor : &s_evidence_anchor;
+          s_ordinary_history.tx_anchor_epoch = head->agent_epoch;
+          s_ordinary_history.tx_anchor_seq = head->committed_seq;
+          memcpy(s_ordinary_history.tx_anchor_sha256, head->chain_sha256,
                  sizeof(s_ordinary_history.tx_anchor_sha256));
           s_ordinary_history.tx_anchor_dirty = 1;
         }
@@ -614,7 +616,14 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r,
                                      r->event_id,
                                      s_ordinary_history.tx_anchor_sha256);
       } else {
-        evidence_anchor_advance_locked(s_db, epoch, r->event_id);
+        if (!s_unpublished_anchor.loaded) s_unpublished_anchor = s_evidence_anchor;
+        if (epoch > s_unpublished_anchor.agent_epoch) s_unpublished_anchor.agent_epoch = epoch;
+        ++s_unpublished_anchor.committed_seq;
+        evidence_anchor_compute_step(s_unpublished_anchor.chain_sha256,
+                                     s_unpublished_anchor.agent_epoch,
+                                     s_unpublished_anchor.committed_seq, r->event_id,
+                                     s_unpublished_anchor.chain_sha256);
+        (void)evidence_anchor_flush_locked(s_db);
       }
     }
   } else {

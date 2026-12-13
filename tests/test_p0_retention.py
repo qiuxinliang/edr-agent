@@ -5,6 +5,8 @@ The default and --replay-counterexample reproduce b4bf4b5d's lost bound.
 --compare-frames compares the same committed owner and actual consumer output
 with and without a checked Zstd frame, including the 1-page pressure case.
 --framed runs the forced failure and control with the test frame writer.
+--require-burst-recovery compares all six facts to a successful TEXT run after
+the first TEXT owner fails. Use a Zstd-capable executable to hash the owners.
 Recovery must retain both original facts before promotion or replay. Each process
 uses a real encrypted rule bundle, queue and cache. Only the external receiver,
 clock and generation check are test inputs. No platform ACK is claimed.
@@ -13,6 +15,7 @@ from contextlib import closing
 from pathlib import Path
 import argparse
 from copy import copy
+import hashlib
 import json
 import os
 import sqlite3
@@ -27,7 +30,7 @@ def probe(args, directory, deferred, tight, t, alternate=False, *,
     first_tick = None
     port = 51841 if alternate else 51741
     original = [(port, "pre", -1), (port + 1, "post", 2)]
-    missing_tail = burst_pages and not deferred and burst_pages < (4 if framed else 5)
+    missing_tail = burst_pages and not tight and not deferred and burst_pages < (3 if framed else 4)
     if burst_pages:
         original = original[:1] + [(51900 + i, "post", i) for i in range(4 if missing_tail else 5)]
     full = tight and not (args.page_cap and framed)
@@ -126,7 +129,7 @@ def probe(args, directory, deferred, tight, t, alternate=False, *,
             assert not db.execute("SELECT count(*) FROM enforcement_terminal_journal").fetchone()[0]
         with closing(sqlite3.connect(directory / "t19-cache.db")) as db:
             pages.append(db.execute("PRAGMA page_count").fetchone()[0])
-            if burst_pages:
+            if burst_pages and not (start and full):
                 for table in ("context_facts", "context_reference_projection"):
                     assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == len(original) - deferred
             owners = db.execute("SELECT candidate_id,context_window_protect_until_active_ms,"
@@ -140,6 +143,12 @@ def probe(args, directory, deferred, tight, t, alternate=False, *,
                     assert not db.execute("SELECT count(*) FROM evidence_anchor").fetchone()[0]
                 continue
             owner, = owners
+            if first_tick is not None:
+                # Opening the case alone did not prove that its chain survived.
+                epoch, seq, chain = db.execute("SELECT agent_epoch,committed_seq,chain_sha256 "
+                                               "FROM evidence_anchor WHERE id=1").fetchone()
+                step_input = f"{'0' * 64}:{epoch}:1:{owner[0]}".encode()
+                assert seq == 1 and chain == hashlib.sha256(step_input).hexdigest(), step
             assert not frozen or frozen == owner
             frozen = owner
             _, window, parent = owner
@@ -161,6 +170,28 @@ def probe(args, directory, deferred, tight, t, alternate=False, *,
           f"{'BLOCK missing T+4 ' if missing_tail else ''}"
           f"{'BLOCK original cutoff lost' if lost else 'original cutoff retained'}", flush=True)
     return pending, receipts, manifests, stored, pages
+
+
+def require_burst_recovery(args):
+    failures = []
+    for deferred in (0, 1):
+        for profile in ("repeated", "mixed", "varied"):
+            timestamp = time.time_ns()
+            with tempfile.TemporaryDirectory() as case:
+                baseline = probe(args, Path(case), deferred, 0, timestamp, profile=profile, burst_pages=5)
+            assert len(baseline[2]) == 3 and len(baseline[1]) == 6
+            try:
+                with tempfile.TemporaryDirectory() as case:
+                    current = probe(args, Path(case), deferred, 1, timestamp, profile=profile, burst_pages=1)
+                assert current[0] == baseline[0], "changed pending alert"
+                assert current[1][1:] == baseline[1][1:], "changed post-reopen receipts"
+                assert current[2] == baseline[2][1:], "changed owner manifest"
+                print(f"burst recovered deferred={deferred} profile={profile} "
+                      f"pages={baseline[4]}/{current[4]} facts=6 receipts=5", flush=True)
+            except AssertionError as error:
+                failures.append((deferred, profile, str(error)))
+    if failures:
+        raise AssertionError(f"burst recovery failed (deferred, profile, cause): {failures}")
 
 
 def compare_frames(args):
@@ -186,14 +217,14 @@ def compare_frames(args):
                 # A full first manifest and a full context fact are different failures.
                 # Compare the same six source events at matched SQLite limits.
                 reference = sample(0, False, 5)
-                for margin in (2, 4, 5):
+                for margin in (2, 3, 4, 5):
                     plain = reference if margin == 5 else sample(0, False, margin)
                     packed = sample(0, True, margin)
                     assert plain[0] == packed[0] == reference[0]
                     assert plain[2] == packed[2] == reference[2]
-                    assert packed[1] == (reference[1] if margin >= 4 else plain[1])
+                    assert packed[1] == (reference[1] if margin >= 3 else plain[1])
                     counts = [len(case[1][-1][1]["rows"]) for case in (plain, packed)]
-                    assert counts == [5 + (delayed or margin >= 5), 5 + (delayed or margin >= 4)]
+                    assert counts == [5 + (delayed or margin >= 4), 5 + (delayed or margin >= 3)]
                     print(f"burst deferred={delayed} margin={margin} "
                           f"pages={plain[4]}/{packed[4]} returned={counts} expected=6")
 
@@ -212,13 +243,18 @@ if __name__ == "__main__":
     parser.add_argument("exe", type=lambda path: Path(path).resolve())
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--require-recovery", action="store_true")
+    mode.add_argument("--require-burst-recovery", action="store_true")
     mode.add_argument("--replay-counterexample", action="store_true")
     mode.add_argument("--compare-frames", action="store_true")
     parser.add_argument("--page-cap", action="store_true")
     parser.add_argument("--framed", action="store_true")
     args = parser.parse_args()
-    if args.framed and (args.page_cap or args.compare_frames):
+    if args.framed and (args.page_cap or args.compare_frames or args.require_burst_recovery):
         parser.error("--framed requires the forced SQLITE_FULL fixture")
+    if args.require_burst_recovery:
+        args.page_cap = args.require_recovery = True
+        require_burst_recovery(args)
+        raise SystemExit(0)
     if args.compare_frames:
         args.page_cap = True
         compare_frames(args)

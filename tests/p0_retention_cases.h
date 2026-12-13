@@ -111,7 +111,8 @@ static int test_p0_retention(const char *step, int deferred, int tight, int64_t 
   const char *burst = getenv("EDR_TEST_T19_BURST_PAGES");
   int headroom = burst ? atoi(burst) : page_cap && tight ? 1 : 2;
   const char *profile = getenv("EDR_TEST_T19_PROFILE");
-  assert(!burst || (page_cap && profile && !tight && headroom >= 2 && headroom <= 5));
+  assert(!burst || (page_cap && profile &&
+                    (tight ? (full && headroom == 1) : headroom >= 2 && headroom <= 5)));
 #ifdef EDR_HAVE_ZSTD
   edr_local_evidence_cache_test_set_owner_frames(framed);
 #else
@@ -161,7 +162,9 @@ static int test_p0_retention(const char *step, int deferred, int tight, int64_t 
    * On the final reopen explicitly exercise the unverified-generation path. */
   edr_local_evidence_cache_test_set_window_recovery_identity(promote);
   edr_local_evidence_cache_test_set_retention_monotonic_ms(10000);
-  assert(!edr_local_evidence_cache_open(cache, 16, 24));
+  /* A restart can also change the minimum parent residence. The original
+   * floor, not a fresh 72 hours, must survive the burst and its replay. */
+  assert(!edr_local_evidence_cache_open(cache, 16, burst && !start ? 72 : 24));
   if (promote) {
     t19_read(r, "reopened");
     printf("FLOORS %d %d\n",
@@ -204,7 +207,13 @@ static int test_p0_retention(const char *step, int deferred, int tight, int64_t 
         edr_local_evidence_cache_test_set_now_unix_ns(t + i * T19_SEC);
         t19_net(r, i, 51900u + (unsigned)i);
         edr_local_evidence_cache_get_status(&s);
-        int failed = !deferred && i == 4 && headroom < (framed ? 4 : 5);
+        if (full) {
+          /* The first owner transaction rolled back. Check actual recovery
+           * before opening the queue, independently of later write stats. */
+          assert(!s.candidate_admitted && !s.p0_candidates_written);
+          continue;
+        }
+        int failed = !deferred && i == 4 && headroom < (framed ? 3 : 4);
         assert(s.context_failure_reasons[EDR_EVIDENCE_FAILURE_STORAGE] == (unsigned)failed);
         /* The direct path also writes a normalized parent fact. */
         assert(s.context_facts_written == (unsigned)(2 + i - deferred - failed));
