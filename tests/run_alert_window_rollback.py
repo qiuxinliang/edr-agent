@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """T18 offline rollback counterexample. Run python3 -B tests/run_alert_window_rollback.py
-[--maintenance-795] with the pinned Git objects, tar, CMake/Ninja, a native Debug
+[--candidate FULL_SHA] [--maintenance-795] with local Git objects, tar, CMake/Ninja, a Debug
 toolchain, SQLite and OpenSSL. Exit 0 confirms the counterexample, never release
 acceptance. 'read' means no owner delivery: opening a cache still interrupts its
 active window. This tests TEXT owners, not installation or compressed frames.
@@ -10,6 +10,7 @@ from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -39,6 +40,9 @@ def run(directory, args, timeout=30):
 
 
 def build(root, commit):
+    require(re.fullmatch('[0-9a-f]{40}', commit), 'Expected a full lowercase commit SHA')
+    require(run(root, ['git', '-C', TESTS.parent, 'cat-file', '-t', commit]).strip() == 'commit',
+            'Expected a local Git commit')
     source = root / commit
     source.mkdir()
     run(source, ['git', '-C', TESTS.parent, 'archive', '--output', source / 'revision.tar', commit])
@@ -59,7 +63,7 @@ def build(root, commit):
 
 def probe(root, new, old):
     t = str(time.time_ns() // 1000000 * 1000000)
-    identities, rows = set(), []
+    identities, rows, empty = set(), [], {}
 
     def step(binary, action, name='roundtrip'):
         work = root / str(len(rows))
@@ -73,8 +77,13 @@ def probe(root, new, old):
         require(answer['coverage'] == 'retained_window' and 'unknown' in gaps and
                 answer['output_truncated'] is False, 'Unexpected scope or truncation')
         rows.append(answer['rows'])
-        require(sorted(row['remote_port'] for row in rows[-1]) == list(range(51252, 51257))
-                and rows[-1] == rows[0], 'The five readable rows changed')
+        retained = 0 if name in ('sole', 'unrelated') else 5
+        if retained:
+            require(sorted(row['remote_port'] for row in rows[-1]) == list(range(51252, 51257))
+                    and rows[-1] == rows[0], 'The five readable rows changed')
+        else:
+            require(rows[-1] == [], 'Unexpected rows in the empty-window pair')
+            empty[name, action] = answer
         with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)) as db:
             (owner_id, raw), = db.execute("SELECT candidate_id,manifest_json FROM artifacts "
                                           "WHERE artifact_type='p0_context_bundle'")
@@ -84,7 +93,7 @@ def probe(root, new, old):
                 owner['source_event_id'] == 'e' and owner['schema'] == 'p0_context_bundle.v1',
                 'The original owner changed')
         require([owner[k] for k in ('pre_context_count', 'serialized_context_count',
-                                    'omitted_context_count', 'context_truncated')] == [5, 5, 0, False],
+                                    'omitted_context_count', 'context_truncated')] == [retained, retained, 0, False],
                 'Frozen counts changed')
         witness = 'pre_subject_evicted' in owner
         require(not witness or owner['pre_subject_evicted'] is True, 'Unexpected witness encoding')
@@ -92,7 +101,7 @@ def probe(root, new, old):
             require(owner['process_name'] == 'compat-enriched.exe', 'Legacy rewrite did not execute')
         digest = hashlib.sha256(raw.encode()).hexdigest()
         print(name, 'new' if binary == new else 'old', action, f'owner_sha256={digest[:12]}',
-              f'witness={witness}', 'rows=5', 'gaps=' + ','.join(gaps))
+              f'witness={witness}', f'rows={retained}', 'gaps=' + ','.join(gaps))
         return digest, witness, GAP in gaps
 
     frozen, witness, disclosed = step(new, 'freeze')
@@ -105,11 +114,28 @@ def probe(root, new, old):
     legacy, witness, disclosed = step(old, 'freeze', 'legacy')
     require(not witness and not disclosed and step(new, 'read', 'legacy') == (legacy, False, False),
             'New reader changed or invented evidence for an original legacy owner')
+    # Isolate the only relevant eviction. The paired inputs differ solely in
+    # the oldest fact's actor. Prove that an unrelated eviction must not be
+    # reported and compare the *entire* authorized response after rewrite.
+    positive = step(new, 'freeze-sole', 'sole')
+    negative = step(new, 'freeze-unrelated', 'unrelated')
+    require(positive[1:] == (True, True) and negative[1:] == (False, False)
+            and positive[0] != negative[0], 'Missing separation before rewrite')
+    lost = step(old, 'rewrite', 'sole')
+    control = step(old, 'rewrite', 'unrelated')
+    require(lost == control and lost[1:] == (False, False) and
+            empty['sole', 'rewrite'] == empty['unrelated', 'rewrite'],
+            'Old writer did not collapse the two different histories as expected')
+    require(step(new, 'read', 'sole') == step(new, 'read', 'unrelated') == lost and
+            empty['sole', 'read'] == empty['unrelated', 'read'],
+            'Reopened owners or signed responses differ after legacy rewrite')
     print('COUNTEREXAMPLE REPRODUCED | ROLLBACK REJECTED: old rewrite loses the eviction witness')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--candidate', default=NEW, metavar='FULL_SHA',
+                        help='Exact local candidate commit, default %(default)s')
     parser.add_argument('--maintenance-795', action='store_true',
                         help='Also test the win_3.2.795 maintenance storage source pin')
     args = parser.parse_args()
@@ -119,9 +145,9 @@ def main():
         revisions.append(PROFILES['maintenance-795']['candidate'])
     with tempfile.TemporaryDirectory(prefix='alert-rollback-') as directory:
         root = Path(directory).resolve()
-        new = build(root, NEW)
+        new = build(root, args.candidate)
         for revision in revisions:
-            print('new=' + NEW, 'old=' + revision, flush=True)
+            print('new=' + args.candidate, 'old=' + revision, flush=True)
             case = root / ('case-' + revision)
             case.mkdir()
             probe(case, new, build(root, revision))

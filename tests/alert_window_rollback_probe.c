@@ -8,12 +8,11 @@
 #endif
 
 /* Match T18's budget pair. The maintenance baseline predates its helper. */
-static void probe_actor(EdrBehaviorRecord *r, int64_t when, unsigned i) {
+static void probe_actor(EdrBehaviorRecord *r, int64_t when, unsigned i, int other) {
   edr_behavior_record_init(r);
   strcpy(r->tenant_id, "t");
   strcpy(r->endpoint_id, "ep");
   snprintf(r->event_id, sizeof(r->event_id), "history-%03u", i);
-  int other = i > 0 && i < 252;
   r->pid = other ? 89 : 42;
   r->process_start_key = other ? 89 : UINT64_MAX;
   r->process_creation_filetime_100ns = UINT64_C(133700000000000001) + (other ? 89 : 0);
@@ -24,9 +23,12 @@ static void probe_actor(EdrBehaviorRecord *r, int64_t when, unsigned i) {
 static void deliver(const char *op, int64_t t) {
   EdrBehaviorRecord *r = calloc(1, sizeof(*r));
   assert(r);
-  if (!strcmp(op, "freeze")) {
+  int sole = !strcmp(op, "freeze-sole");
+  int unrelated = !strcmp(op, "freeze-unrelated");
+  if (!strcmp(op, "freeze") || sole || unrelated) {
     for (unsigned i = 0; i < 257; ++i) {
-      probe_actor(r, t - INT64_C(1000000000) + i, i);
+      int other = unrelated || (i > 0 && (sole || i < 252));
+      probe_actor(r, t - INT64_C(1000000000) + i, i, other);
       r->type = EDR_EVENT_NET_CONNECT;
       strcpy(r->net_dst, "192.0.2.74");
       r->net_dport = 51000 + i;
@@ -34,7 +36,7 @@ static void deliver(const char *op, int64_t t) {
       edr_local_evidence_cache_record_behavior(r);
     }
   } else assert(!strcmp(op, "rewrite"));
-  probe_actor(r, t, 0);
+  probe_actor(r, t, 0, 0);
   strcpy(r->event_id, "e");
   if (!strcmp(op, "rewrite")) strcpy(r->process_name, "compat-enriched.exe");
   r->type = EDR_EVENT_FILE_WRITE;
