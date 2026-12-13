@@ -42,3 +42,31 @@ reader and the first five minutes of one generation, including PID reuse.
   encoding and disk I/O. Multiply by 10,000 / 4,096 for a per-10k estimate.
   No throughput guarantee, live collector, Windows runtime, peak memory,
   per-device writes, or crash-safe segment behavior is tested.
+
+## Selective read and duplicate storage
+
+Run `python3 -B tests/run_ordinary_history_selective_trial.py` for the D11
+test. It uses the same held-out writer, dictionary-free level 1 compression
+and 512-row delta-Varint blocks. Compare `raw_sha256` with the codec run's
+`profiles.<profile>.512.encoding.delta_varint.sha256`. The copy adds four
+bytes per frame for length and a fixed 452-byte time index with SHA-256
+checksums. The original closed SQLite store stays on disk. The reported
+combined allocation covers that store (including its sidecars) and this
+single indexed copy. The runner rechecks the sum after fault recovery.
+
+A fresh process compares an indexed read and a full scan with every column
+from the original SQLite query, including process birth. Cases cover a point,
+a two-block interval, a five-minute interval and a mismatched birth.
+`bytes_read` counts requested bytes including the index. OS buffering,
+latency and device transfers are outside the measurement. Each raw Zstd
+buffer is bounded at 128 KiB. Full scans retain all eight decoded blocks
+for comparison, so this bound does not describe process memory.
+
+The test flips a selected frame byte, flips an index digest byte, then
+truncates the copy by one byte. Each fault must cause a specific rejection
+in a new reader. The last fault shifts the expected index marker, which is
+detectable but does not identify the unique cause of marker loss. Restoring
+the known-good bytes from test memory must restore the original results.
+Skipped frames are checked only when read. The checksums provide no
+authentication. This trial does not implement crash recovery, a durable
+segment format, a signed command reader or a production migration.
