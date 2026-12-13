@@ -20048,6 +20048,53 @@ static void test_window_entry_order_and_recovery(int enforce) {
 #include "alert_window_pre_page_cases.h"
 #include "owner_manifest_frame_cases.h"
 
+#if defined(EDR_HAVE_SQLITE)
+static void test_alert_manifest_full(void) {
+  char path[640], sql[96];
+  EdrBehaviorRecord *r = calloc(1, sizeof(*r));
+  assert(r && make_test_sqlite_path(path, sizeof(path)) == 0);
+  init_floor_parent(r, (int64_t)time(NULL) * INT64_C(1000000000));
+  assert(edr_local_evidence_cache_open(path, 16, 24) == 0);
+  sqlite3 *db = edr_local_evidence_cache_test_sqlite_connection();
+  assert(db);
+  /* Force real page growth specifically during the first bundle INSERT. */
+  compact_exec(db,
+      "CREATE TABLE manifest_growth(payload BLOB);"
+      "CREATE TRIGGER manifest_full BEFORE INSERT ON artifacts "
+      "WHEN NEW.artifact_type='p0_context_bundle' BEGIN "
+      "INSERT INTO manifest_growth VALUES(zeroblob(1048576)); END;");
+  int64_t original = compact_scalar(db, "PRAGMA max_page_count");
+  int64_t limit = compact_scalar(db, "PRAGMA page_count") + 2;
+  snprintf(sql, sizeof(sql), "PRAGMA max_page_count=%lld", (long long)limit);
+  assert(compact_scalar(db, sql) == limit);
+  assert(edr_local_evidence_cache_record_alert_context(r, NULL) == -1);
+  EdrEvidenceCacheStatus failed;
+  edr_local_evidence_cache_get_status(&failed);
+  assert(failed.candidate_failure_reasons[EDR_EVIDENCE_FAILURE_STORAGE] == 1);
+  assert(!failed.candidate_failure_reasons[EDR_EVIDENCE_FAILURE_CAPACITY]);
+  assert(!failed.db_capacity_evicted && !failed.capacity_last_sqlite_rc);
+  assert(!failed.p0_candidates_written && !failed.artifacts_written);
+  assert(sqlite3_get_autocommit(db));
+  assert(!compact_scalar(db, "SELECT count(*) FROM p0_candidates"));
+  assert(!compact_scalar(db, "SELECT count(*) FROM artifacts"));
+  assert(!compact_scalar(db, "SELECT count(*) FROM context_reference_projection"));
+  assert(strstr(failed.last_error, "sqlite=13"));
+
+  /* Only restore the page limit. The same event and trigger must now commit. */
+  snprintf(sql, sizeof(sql), "PRAGMA max_page_count=%lld", (long long)original);
+  assert(compact_scalar(db, sql) == original);
+  assert(edr_local_evidence_cache_record_alert_context(r, NULL) == 0);
+  edr_local_evidence_cache_close();
+  assert(edr_local_evidence_cache_open(path, 16, 24) == 0);
+  db = edr_local_evidence_cache_test_sqlite_connection();
+  assert(db && compact_scalar(db, "SELECT count(*) FROM p0_candidates") == 1);
+  assert(compact_scalar(db, "SELECT count(*) FROM artifacts WHERE artifact_type='p0_context_bundle'") == 1);
+  edr_local_evidence_cache_close();
+  cleanup_test_sqlite_path(path);
+  free(r);
+}
+#endif
+
 #if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
 #include "file_write_history_pilot_cases.h"
 #endif
@@ -20309,6 +20356,7 @@ int main(int argc, char **argv) {
   }
 #endif
   if (argc == 2 && !strcmp(argv[1], "--alert-window-recall")) {
+    test_alert_manifest_full();
     test_alert_window_recall();
     test_alert_window_pre_page();
     test_registry_source_fidelity(); return 0;

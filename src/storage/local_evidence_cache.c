@@ -6000,7 +6000,10 @@ static int insert_artifact_sqlite(const EdrBehaviorRecord *r, const char *candid
   bind_text(st, 11, "");
   int rc = sqlite3_step(st);
   if (rc != SQLITE_DONE) {
-    set_error("insert artifacts failed");
+    char error[sizeof(s_status.last_error)];
+    snprintf(error, sizeof(error), "insert artifacts failed: sqlite=%d (%s)",
+             rc, sqlite3_errstr(rc));
+    set_error(error);
   }
   cache_stmt_release(st);
   return rc == SQLITE_DONE ? 0 : -1;
