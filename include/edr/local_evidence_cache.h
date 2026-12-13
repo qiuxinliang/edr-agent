@@ -563,6 +563,10 @@ struct sqlite3;
 struct sqlite3 *edr_local_evidence_cache_test_sqlite_connection(void);
 struct sqlite3 *edr_local_evidence_cache_test_ordinary_connection(void);
 int edr_local_evidence_cache_test_last_close_sqlite_rc(void);
+#ifdef EDR_HAVE_ZSTD
+/* Only for the isolated owner-frame trial, before opening the cache. */
+void edr_local_evidence_cache_test_set_owner_frames(int enabled);
+#endif
 #endif
 /* Exercise the saturating epoch transition without changing the live epoch. */
 uint64_t edr_local_evidence_cache_test_next_accounting_generation(uint64_t *counter);

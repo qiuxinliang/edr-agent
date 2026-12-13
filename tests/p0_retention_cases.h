@@ -1,6 +1,39 @@
 /* T19 uses the same real IR and external transport recorder as command_fact_transport.
  * Each phase runs in a fresh process inside one synthetic case directory. */
 #define T19_SEC INT64_C(1000000000)
+#ifdef EDR_HAVE_ZSTD
+#include <zstd.h>
+
+/* Check the actual committed storage and fingerprint the uncompressed bytes.
+ * Compare this to the corresponding TEXT case outside the process. */
+static void t19_verify_owner(int framed) {
+  sqlite3_stmt *st = NULL;
+  sqlite3 *db = edr_local_evidence_cache_test_sqlite_connection();
+  assert(db && sqlite3_prepare_v2(db,
+      "SELECT manifest_json FROM artifacts WHERE artifact_type='p0_context_bundle'",
+      -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW);
+  assert(sqlite3_column_type(st, 0) == (framed ? SQLITE_BLOB : SQLITE_TEXT));
+  const unsigned char *blob = sqlite3_column_blob(st, 0);
+  int n = sqlite3_column_bytes(st, 0);
+  assert(blob && n > 0);
+  size_t length = (size_t)n;
+  unsigned char *decoded = NULL;
+  if (framed) {
+    assert(n >= 10 && (blob[4] & 0x1fu) == 4u);
+    assert(ZSTD_findFrameCompressedSize(blob, n) == (size_t)n);
+    unsigned long long bytes = ZSTD_getFrameContentSize(blob, n);
+    assert(bytes > (unsigned)n && bytes <= 1024u * 1024u);
+    length = (size_t)bytes;
+    decoded = malloc(length);
+    assert(decoded && ZSTD_decompress(decoded, length, blob, n) == length);
+  }
+  char digest[65];
+  assert(edr_sha256_hex(decoded ? decoded : blob, length, digest) == 0);
+  printf("OWNER %d %zu %s\n", n, length, digest);
+  free(decoded);
+  assert(sqlite3_step(st) == SQLITE_DONE && sqlite3_finalize(st) == SQLITE_OK);
+}
+#endif
 
 static void t19_net(const EdrBehaviorRecord *src, int offset, unsigned port) {
   EdrBehaviorRecord *net = calloc(1, sizeof(*net));
@@ -40,24 +73,51 @@ static void t19_read(const EdrBehaviorRecord *r, const char *phase) {
   printf("WINDOW %s %s\n", phase, out);
 }
 
-static void t19_limit_first_bundle(const char *path) {
+static void t19_limit_first_bundle(const char *path, int page_cap, int headroom) {
   sqlite3 *db = edr_local_evidence_cache_test_sqlite_connection();
+  sqlite3_stmt *st = NULL;
   char sql[96];
-  /* This connection alone needs additional pages on the bundle insert.
-   * Reopening removes both the TEMP trigger and the connection's page cap. */
-  assert(db && sqlite3_exec(db,
-      "CREATE TABLE manifest_growth(payload BLOB);"
-      "CREATE TEMP TRIGGER manifest_full BEFORE INSERT ON main.artifacts "
-      "WHEN NEW.artifact_type='p0_context_bundle' BEGIN "
-      "INSERT INTO manifest_growth VALUES(zeroblob(1048576)); END;",
-      NULL, NULL, NULL) == SQLITE_OK);
-  snprintf(sql, sizeof(sql), "PRAGMA max_page_count=%d", sql_number(path, "PRAGMA page_count") + 2);
-  assert(sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK);
+  assert(db);
+  if (!page_cap) {
+    /* Only the original fault injection needs the TEMP trigger. */
+    assert(sqlite3_exec(db,
+        "CREATE TABLE manifest_growth(payload BLOB);"
+        "CREATE TEMP TRIGGER manifest_full BEFORE INSERT ON main.artifacts "
+        "WHEN NEW.artifact_type='p0_context_bundle' BEGIN "
+        "INSERT INTO manifest_growth VALUES(zeroblob(1048576)); END;",
+        NULL, NULL, NULL) == SQLITE_OK);
+  } else {
+    assert(sql_number(path, "PRAGMA page_size") == 4096 && !sql_number(path, "PRAGMA freelist_count"));
+  }
+  int limit = sql_number(path, "PRAGMA page_count") + headroom;
+  snprintf(sql, sizeof(sql), "PRAGMA max_page_count=%d", limit);
+  assert(sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK);
+  assert(sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0) == limit);
+  assert(sqlite3_finalize(st) == SQLITE_OK);
 }
 
-static int test_p0_retention(const char *step, int deferred, int full, int64_t t) {
+static void t19_assert_bundle_full(const EdrEvidenceCacheStatus *s) {
+  assert(strstr(s->last_error, "insert artifacts failed") && strstr(s->last_error, "sqlite=13"));
+  assert(!s->candidate_admitted && !s->p0_candidates_written && !s->artifacts_written);
+  assert(sqlite3_get_autocommit(edr_local_evidence_cache_test_sqlite_connection()));
+}
+
+static int test_p0_retention(const char *step, int deferred, int tight, int64_t t) {
   const char *queue = "t19-queue.db", *cache = "t19-cache.db";
   int start = !strcmp(step, "start"), promote = !strcmp(step, "promote");
+  int page_cap = getenv("EDR_TEST_T19_PAGE_CAP") != NULL;
+  int framed = getenv("EDR_TEST_T19_FRAME") != NULL;
+  int full = tight && !(page_cap && framed);
+  const char *burst = getenv("EDR_TEST_T19_BURST_PAGES");
+  int headroom = burst ? atoi(burst) : page_cap && tight ? 1 : 2;
+  const char *profile = getenv("EDR_TEST_T19_PROFILE");
+  assert(!burst || (page_cap && profile && !tight && headroom >= 2 && headroom <= 5));
+#ifdef EDR_HAVE_ZSTD
+  edr_local_evidence_cache_test_set_owner_frames(framed);
+#else
+  assert(!framed && !profile);
+#endif
+  unsigned port = getenv("EDR_TEST_T19_OTHER_PORTS") ? 51841u : 51741u;
   EdrEvidenceCacheStatus s;
   EdrBehaviorRecord *r = calloc(1, sizeof(*r));
   assert(r && (start || promote || !strcmp(step, "finish")));
@@ -80,6 +140,19 @@ static int test_p0_retention(const char *step, int deferred, int full, int64_t t
   r->event_time_ns = t;
   strcpy(r->process_name, "powershell.exe");
   strcpy(r->exe_path, "C:/test/powershell.exe");
+  if (page_cap) {
+    /* Identical nested image path in both cases. The bundle needs an
+     * overflow page after the first page of candidate metadata. */
+    for (size_t i = 0; i < 2500; ++i) r->exe_path[3 + i] = i % 24 == 23 ? '/' : 'x';
+    unsigned varied = !profile || !strcmp(profile, "repeated") ? 0u :
+                      !strcmp(profile, "mixed") ? 1750u : 2500u;
+    uint32_t seed = 1u;
+    for (unsigned i = 0; i < varied; ++i) {
+      seed = seed * 1664525u + 1013904223u;
+      if (i % 24u != 23u) r->exe_path[3 + i] = (char)('a' + (seed >> 20) % 26u);
+    }
+    strcpy(r->exe_path + 2503, "/powershell.exe");
+  }
   strcpy(r->cmdline, "inert.exe --synthetic -enc");
   strcpy(r->image_path_resolution_status, "RESOLVED");
 
@@ -87,20 +160,38 @@ static int test_p0_retention(const char *step, int deferred, int full, int64_t t
   /* Isolate the original cutoff from a failed generation check on restart.
    * On the final reopen explicitly exercise the unverified-generation path. */
   edr_local_evidence_cache_test_set_window_recovery_identity(promote);
+  edr_local_evidence_cache_test_set_retention_monotonic_ms(10000);
   assert(!edr_local_evidence_cache_open(cache, 16, 24));
+  if (promote) {
+    t19_read(r, "reopened");
+    printf("FLOORS %d %d\n",
+           sql_number(cache, "SELECT coalesce(max(context_window_protect_until_active_ms),0) FROM p0_candidates"),
+           sql_number(cache, "SELECT coalesce(max(alert_context_protect_until_active_ms),0) FROM p0_candidates"));
+    edr_local_evidence_cache_test_set_retention_monotonic_ms(15750);
+  }
   assert(edr_storage_queue_open(queue) == EDR_OK);
   edr_p0_rule_source_only_set_runtime_identity(r->tenant_id, r->endpoint_id);
   assert(has_rule(r, NULL, "R-EXEC-001") && edr_local_evidence_cache_is_candidate(r));
   edr_p0_rule_register_projection_authority();
   if (!start || !deferred) assert(edr_p0_rule_source_only_recover_after_queue_open() == 1);
   if (start) {
-    t19_net(r, -1, 51741);
-    if (full) t19_limit_first_bundle(cache);
+    t19_net(r, -1, port);
+    /* Anchor both expected floors to the first attempt. The replay runs at
+     * a deliberately different active clock value. */
+    assert(!sql_number(cache, "SELECT value FROM metrics WHERE metric_name='local_retention_v1_active_ms'"));
+    edr_local_evidence_cache_test_set_retention_monotonic_ms(11750);
+    printf("FIRST_TICK 1750\n");
+    if (tight || page_cap) t19_limit_first_bundle(cache, page_cap, headroom);
     assert(edr_p0_rule_try_emit(r) == !deferred);
     edr_local_evidence_cache_get_status(&s);
     assert(s.candidate_requests == (unsigned)!deferred);
+    if (full && !deferred) t19_assert_bundle_full(&s);
     /* The regular cache consumer also runs after a deferred or emitted match. */
     edr_local_evidence_cache_record_behavior(r);
+    if (full) {
+      edr_local_evidence_cache_get_status(&s);
+      t19_assert_bundle_full(&s);
+    }
     assert(!edr_p0_rule_try_emit(r));
     edr_local_evidence_cache_get_status(&s);
     assert(s.candidate_requests == 2u - (unsigned)deferred);
@@ -108,9 +199,26 @@ static int test_p0_retention(const char *step, int deferred, int full, int64_t t
     assert(!s.candidate_failure_reasons[EDR_EVIDENCE_FAILURE_CAPACITY] && !s.db_capacity_evicted);
     assert(!full || strstr(s.last_error, "sqlite=13"));
     assert(s.p0_candidates_written == (unsigned)!full);
-    edr_local_evidence_cache_test_set_now_unix_ns(t + 2 * T19_SEC);
-    t19_net(r, 2, 51742);
+    if (burst) {
+      for (int i = 0; i <= 4; ++i) {
+        edr_local_evidence_cache_test_set_now_unix_ns(t + i * T19_SEC);
+        t19_net(r, i, 51900u + (unsigned)i);
+        edr_local_evidence_cache_get_status(&s);
+        int failed = !deferred && i == 4 && headroom < (framed ? 4 : 5);
+        assert(s.context_failure_reasons[EDR_EVIDENCE_FAILURE_STORAGE] == (unsigned)failed);
+        /* The direct path also writes a normalized parent fact. */
+        assert(s.context_facts_written == (unsigned)(2 + i - deferred - failed));
+        if (failed) {
+          assert(strstr(s.last_error, "upsert context fact failed: sqlite=13 ("));
+          assert(sqlite3_get_autocommit(edr_local_evidence_cache_test_sqlite_connection()));
+        }
+      }
+    } else {
+      edr_local_evidence_cache_test_set_now_unix_ns(t + 2 * T19_SEC);
+      t19_net(r, 2, port + 1);
+    }
   } else if (promote) {
+    int needs_owner = !sql_number(cache, "SELECT count(*) FROM p0_candidates");
     t19_net(r, 44, 51743);
     assert(edr_p0_rule_poll_deferred_match() == deferred);
     edr_local_evidence_cache_get_status(&s);
@@ -119,10 +227,10 @@ static int test_p0_retention(const char *step, int deferred, int full, int64_t t
     assert(sql_number(queue, "SELECT count(*) FROM event_queue WHERE status='pending'") == 1);
     assert(edr_p0_rule_try_emit(r) == !deferred);
     edr_local_evidence_cache_get_status(&s);
-    assert(s.candidate_requests == (unsigned)!deferred && s.candidate_admitted == (unsigned)(full && !deferred));
+    assert(s.candidate_requests == (unsigned)!deferred && s.candidate_admitted == (unsigned)(needs_owner && !deferred));
     edr_local_evidence_cache_record_behavior(r);
     edr_local_evidence_cache_get_status(&s);
-    assert(s.candidate_requests == 2u - (unsigned)deferred && s.candidate_admitted == (unsigned)full);
+    assert(s.candidate_requests == 2u - (unsigned)deferred && s.candidate_admitted == (unsigned)needs_owner);
     t19_read(r, "redelivery");
     edr_local_evidence_cache_test_set_now_unix_ns(t + 46 * T19_SEC);
     t19_net(r, 46, 51744);
@@ -136,6 +244,9 @@ static int test_p0_retention(const char *step, int deferred, int full, int64_t t
     free(expected_wire);
   }
   t19_read(r, step);
+#ifdef EDR_HAVE_ZSTD
+  if ((profile || framed) && !(start && full)) t19_verify_owner(framed);
+#endif
   edr_local_evidence_cache_close();
   edr_storage_queue_close();
   free(r);

@@ -1966,6 +1966,12 @@ if(SQLite3_FOUND)
       ENVIRONMENT "EDR_P0_IR_PATH=${EDR_P0_TEST_CONFIG_DIR}/p0_rule_bundle_ir_v1.json.enc")
     if(EDR_P0_TEST_CONFIG_AVAILABLE)
       target_compile_definitions(test_command_fact_transport PRIVATE EDR_LOCAL_EVIDENCE_CACHE_TESTING=1)
+      if(EDR_WITH_ZSTD AND EDR_ZSTD_AVAILABLE)
+        target_compile_definitions(test_command_fact_transport PRIVATE EDR_HAVE_ZSTD=1)
+        if(NOT EDR_ZSTD_TARGET)
+          target_include_directories(test_command_fact_transport PRIVATE ${EDR_ZSTD_INCLUDE_DIR})
+        endif()
+      endif()
       add_test(NAME p0_retention_cutoff_counterexample COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/test_p0_retention.py $<TARGET_FILE:test_command_fact_transport>)
       set_tests_properties(p0_retention_cutoff_counterexample PROPERTIES TIMEOUT 90

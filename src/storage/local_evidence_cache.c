@@ -5967,6 +5967,34 @@ static int artifact_id_for(const EdrBehaviorRecord *r, const char *candidate_id,
   return artifact_id_with_source(r, candidate_id, artifact_type, NULL, out, out_cap);
 }
 
+#if defined(EDR_LOCAL_EVIDENCE_CACHE_TESTING) && defined(EDR_HAVE_ZSTD)
+/* Exercise the existing checksummed reader at the actual transaction boundary.
+ * Do not enable a persistent format change in a shipping build. */
+static int s_test_owner_frames;
+void edr_local_evidence_cache_test_set_owner_frames(int enabled) {
+  s_test_owner_frames = enabled != 0;
+}
+
+static int test_bind_owner_frame(sqlite3_stmt *st, int index, const char *json) {
+  size_t n = json ? strlen(json) : 0;
+  if (!n || n > EDR_EVIDENCE_MANIFEST_MAX_BYTES || !owner_frame_structure_bounded(json, n))
+    return -1;
+  ZSTD_CCtx *ctx = ZSTD_createCCtx();
+  size_t cap = ZSTD_compressBound(n);
+  void *frame = malloc(cap);
+  int rc = -1;
+  if (ctx && frame && !ZSTD_isError(ZSTD_CCtx_setParameter(ctx, ZSTD_c_checksumFlag, 1))) {
+    size_t bytes = ZSTD_compress2(ctx, frame, cap, json, n);
+    if (!ZSTD_isError(bytes) && bytes < n &&
+        sqlite3_bind_blob(st, index, frame, (int)bytes, SQLITE_TRANSIENT) == SQLITE_OK)
+      rc = 0;
+  }
+  ZSTD_freeCCtx(ctx);
+  free(frame);
+  return rc;
+}
+#endif
+
 static int insert_artifact_sqlite(const EdrBehaviorRecord *r, const char *candidate_id,
                                   const char *artifact_type, const char *path,
                                   const char *sha256, const char *manifest_json,
@@ -5998,7 +6026,18 @@ static int insert_artifact_sqlite(const EdrBehaviorRecord *r, const char *candid
   bind_text(st, 5, artifact_type);
   bind_text(st, 6, path);
   bind_text(st, 7, sha256);
-  bind_text(st, 8, manifest_json);
+#if defined(EDR_LOCAL_EVIDENCE_CACHE_TESTING) && defined(EDR_HAVE_ZSTD)
+  if (s_test_owner_frames && !strcmp(artifact_type, "p0_context_bundle")) {
+    if (test_bind_owner_frame(st, 8, manifest_json) != 0) {
+      set_error("test owner frame could not be encoded smaller and bound");
+      cache_stmt_release(st);
+      return -1;
+    }
+  } else
+#endif
+  {
+    bind_text(st, 8, manifest_json);
+  }
   sqlite3_bind_int64(st, 9, (sqlite3_int64)now_unix_ns());
   bind_text(st, 10, upload_status ? upload_status : "local");
   bind_text(st, 11, "");
@@ -6346,8 +6385,12 @@ static int sqlite_record_context_artifacts(const EdrBehaviorRecord *r,
     bind_text(st, 4, prepared->manifest_template);
     sqlite3_bind_int64(st, 5, written_ns);
     sqlite3_bind_int64(st, 6, written_ns);
-    if (sqlite3_step(st) != SQLITE_DONE) {
-      set_error("upsert context fact failed");
+    int fact_rc = sqlite3_step(st);
+    if (fact_rc != SQLITE_DONE) {
+      char error[sizeof(s_status.last_error)];
+      snprintf(error, sizeof(error), "upsert context fact failed: sqlite=%d (%s)",
+               fact_rc, sqlite3_errstr(fact_rc));
+      set_error(error);
       cache_stmt_release(st);
       goto rollback;
     }

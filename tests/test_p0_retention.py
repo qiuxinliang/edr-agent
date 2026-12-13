@@ -1,59 +1,119 @@
-"""T19 counterexample. A passing probe reproduces the lost original cutoff.
+"""T19 cutoff probe. Only --require-recovery can establish recovery.
 
-The desired condition is that a replay cannot add T+46 to the original 30 s
-case. An unsuccessful first freeze currently loses that bound. Each process
+The default and --replay-counterexample reproduce b4bf4b5d's lost bound.
+--page-cap uses a long image path and a one-page margin, without a trigger.
+--compare-frames compares the same committed owner and actual consumer output
+with and without a checked Zstd frame, including the 1-page pressure case.
+--framed runs the forced failure and control with the test frame writer.
+Recovery must retain both original facts before promotion or replay. Each process
 uses a real encrypted rule bundle, queue and cache. Only the external receiver,
 clock and generation check are test inputs. No platform ACK is claimed.
 """
 from contextlib import closing
 from pathlib import Path
+import argparse
+from copy import copy
 import json
 import os
 import sqlite3
 import subprocess
-import sys
 import tempfile
 import time
 
 
-def probe(exe, directory, deferred, full):
-    t = time.time_ns()
+def probe(args, directory, deferred, tight, t, alternate=False, *,
+          profile=None, framed=False, burst_pages=None):
     frozen = pending = None
-    original = [(51741, "pre", -1), (51742, "post", 2)]
+    first_tick = None
+    port = 51841 if alternate else 51741
+    original = [(port, "pre", -1), (port + 1, "post", 2)]
+    missing_tail = burst_pages and not deferred and burst_pages < (4 if framed else 5)
+    if burst_pages:
+        original = original[:1] + [(51900 + i, "post", i) for i in range(4 if missing_tail else 5)]
+    full = tight and not (args.page_cap and framed)
+    receipts, manifests, stored, pages = [], [], [], []
+    lost = full and not args.require_recovery
+    cutoff = 120 if lost else 30
     for step in ("start", "promote", "finish"):
         start, finish = step == "start", step == "finish"
+        env = dict(os.environ, EDR_P0_PURPOSE_ARCHIVE_BASE=str(directory / "rules"),
+                   EDR_EVIDENCE_CONTEXT_WINDOW_S="30" if start else "120")
+        env.pop("EDR_TEST_T19_PROFILE", None)
+        if profile:
+            env["EDR_TEST_T19_PROFILE"] = profile
+        env.pop("EDR_TEST_T19_BURST_PAGES", None)
+        if burst_pages:
+            env["EDR_TEST_T19_BURST_PAGES"] = str(burst_pages)
+        for key, enabled in (("EDR_TEST_T19_PAGE_CAP", args.page_cap),
+                             ("EDR_TEST_T19_FRAME", framed),
+                             ("EDR_TEST_T19_OTHER_PORTS", start and alternate)):
+            env.pop(key, None)
+            if enabled:
+                env[key] = "1"
         process = subprocess.run(
-            [exe, "--p0-retention", step, str(deferred), str(full), str(t)],
-            cwd=directory, env=dict(os.environ, EDR_P0_PURPOSE_ARCHIVE_BASE=str(directory / "rules"),
-                                    EDR_EVIDENCE_CONTEXT_WINDOW_S="30" if start else "120"),
+            [args.exe, "--p0-retention", step, str(deferred), str(tight), str(t)],
+            cwd=directory, env=env,
             check=True, timeout=15, stdout=subprocess.PIPE, text=True)
         phases = []
+        reopened_floors = None
         for line in process.stdout.splitlines():
+            if line.startswith("FIRST_TICK "):
+                assert start
+                first_tick = int(line.split()[1])
+                continue
+            if line.startswith("FLOORS "):
+                assert step == "promote"
+                reopened_floors = tuple(map(int, line.split()[1:]))
+                continue
+            if line.startswith("OWNER "):
+                _, size, length, digest = line.split()
+                manifests.append((int(length), digest))
+                stored.append(int(size))
+                continue
             if not line.startswith("WINDOW "):
                 continue
             _, name, raw = line.split(" ", 2)
             phases.append(name)
             result = json.loads(raw)
+            receipts.append((name, result))
             assert not result["output_truncated"] and not result["scan_limited"]
             assert all(all(row[key] == result["scope"][key] for key in
                            ("pid", "process_start_key", "process_creation_filetime_100ns"))
                        for row in result["rows"])
             rows = [(row["remote_port"], row["phase"], int(row["event_time_ns"]) - t)
                     for row in result["rows"]]
-            if full and name in ("start", "poll"):
+            if (full and start) or (lost and name in ("reopened", "poll")):
                 assert not rows and result["coverage"] == "owner_unavailable"
                 assert "owner_unavailable" in result["gap_reasons"]
                 continue
-            assert result["coverage"] == "retained_window" and "unknown" in result["gap_reasons"]
-            expected = original if not full else [] if name == "redelivery" else [(51744, "post", 46)]
-            assert rows == [(port, phase, seconds * 10**9) for port, phase, seconds in expected], (name, rows)
-            span = (120 if full else 30) * 10**9
+            assert result["coverage"] == "retained_window" and "unknown" in result["gap_reasons"], (
+                name, deferred, full, result["coverage"], result["gap_reasons"])
+            expected = original if not lost else [] if name == "redelivery" else [(51744, "post", 46)]
+            want = [(p, phase, seconds * 10**9) for p, phase, seconds in expected]
+            if burst_pages:
+                # Post references are returned in artifact-ID order. The full
+                # frame-vs-text comparison also checks the original order.
+                assert sorted(rows) == sorted(want), (name, rows)
+            else:
+                assert rows == want, (name, rows)
+            span = cutoff * 10**9
             assert int(result["window_from_ns"]) == t - span
             assert int(result["window_until_ns"]) == t + span
             if not start:
-                detail = "live_generation_unverified" if finish else "activation_gap" if full else "service_restart_gap"
-                assert result["window_gap_detail"] == detail
-        assert phases == (["poll", "redelivery", step] if step == "promote" else [step])
+                detail = "live_generation_unverified" if finish else "activation_gap" if lost else "service_restart_gap"
+                allowed = {detail, "restart_after_window"} if full and args.require_recovery else {detail}
+                assert result["window_gap_detail"] in allowed, (name, result["window_gap_detail"])
+        if step == "promote":
+            # The original b4bf4b5d executable has no before-poll observation.
+            if args.require_recovery or args.page_cap or framed or "reopened" in phases:
+                assert phases == ["reopened", "poll", "redelivery", step]
+                assert first_tick == 1750
+                original_floors = (first_tick + 30000, 0 if deferred else first_tick + 86400000)
+                assert reopened_floors == ((0, 0) if lost else original_floors), reopened_floors
+            else:
+                assert phases == ["poll", "redelivery", step]
+        else:
+            assert phases == [step]
         with closing(sqlite3.connect(directory / "t19-queue.db")) as db:
             frames = db.execute("SELECT payload FROM event_queue WHERE status='pending'").fetchall()
             assert db.execute("SELECT count(*) FROM event_queue").fetchone()[0] == len(frames)
@@ -65,30 +125,122 @@ def probe(exe, directory, deferred, full):
             assert states == ([("pending" if start else "completed",)] if deferred else [])
             assert not db.execute("SELECT count(*) FROM enforcement_terminal_journal").fetchone()[0]
         with closing(sqlite3.connect(directory / "t19-cache.db")) as db:
+            pages.append(db.execute("PRAGMA page_count").fetchone()[0])
+            if burst_pages:
+                for table in ("context_facts", "context_reference_projection"):
+                    assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == len(original) - deferred
             owners = db.execute("SELECT candidate_id,context_window_protect_until_active_ms,"
                                 "alert_context_protect_until_active_ms FROM p0_candidates").fetchall()
             if start and full:
                 assert not owners
+                for table in ("artifacts", "context_candidates", "context_facts",
+                              "context_reference_projection"):
+                    assert not db.execute(f"SELECT count(*) FROM {table}").fetchone()[0], table
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='evidence_anchor'").fetchone():
+                    assert not db.execute("SELECT count(*) FROM evidence_anchor").fetchone()[0]
                 continue
             owner, = owners
             assert not frozen or frozen == owner
             frozen = owner
             _, window, parent = owner
             assert window > 0
+            if first_tick is not None and not lost:
+                assert window == first_tick + 30000, (step, window)
+                assert parent == (0 if deferred else first_tick + 86400000), (step, parent)
             if deferred:
                 assert parent == 0
             else:
                 # Both floors start at the same durable active clock reading.
-                assert parent - window == (86400 - (120 if full else 30)) * 1000
-    print(f"T19 deferred={deferred} full={full} first_errors={full*(2-deferred)} "
-          f"poll_owner={1-full} cutoff={120 if full else 30}s T+46={full} "
-          f"delivery=1 action=0 {'BLOCK original cutoff lost' if full else 'original cutoff retained'}")
+                assert parent - window == (86400 - cutoff) * 1000
+    if framed:
+        assert len(manifests) == (2 if full else 3)
+    inputs = f"{port}/51900..51904" if burst_pages else f"{port}/{port+1}"
+    print(f"T19 deferred={deferred} full={int(full)} first_errors={full*(2-deferred)} "
+          f"poll_owner={int(not lost)} cutoff={cutoff}s T+46={int(lost)} "
+          f"inputs={inputs} delivery=1 action=0 "
+          f"{'BLOCK missing T+4 ' if missing_tail else ''}"
+          f"{'BLOCK original cutoff lost' if lost else 'original cutoff retained'}", flush=True)
+    return pending, receipts, manifests, stored, pages
+
+
+def compare_frames(args):
+    for delayed in (0, 1):
+        for profile in ("repeated", "mixed", "varied"):
+            timestamp = time.time_ns()
+            def sample(tight, framed, burst_pages=None):
+                with tempfile.TemporaryDirectory() as case:
+                    return probe(args, Path(case), delayed, tight, timestamp,
+                                 profile=profile, framed=framed, burst_pages=burst_pages)
+
+            text = sample(0, False)
+            lost = sample(1, False)
+            small = sample(1, True)
+            assert text[0] == lost[0]
+            assert len(text[2]) == len(small[2]) == 3
+            assert text[:3] == small[:3], (profile, delayed, "delivery, receipt or manifest changed")
+            assert all(b < a for a, b in zip(text[3], small[3]))
+            assert small[4][0] < text[4][0], (profile, delayed, text[4], small[4])
+            print(f"owner profile={profile} deferred={delayed} plain={text[3][0]} "
+                  f"frame={small[3][0]} pages={text[4]}/{small[4]} receipts={len(small[1])}")
+            if profile == "repeated":
+                # A full first manifest and a full context fact are different failures.
+                # Compare the same six source events at matched SQLite limits.
+                reference = sample(0, False, 5)
+                for margin in (2, 4, 5):
+                    plain = reference if margin == 5 else sample(0, False, margin)
+                    packed = sample(0, True, margin)
+                    assert plain[0] == packed[0] == reference[0]
+                    assert plain[2] == packed[2] == reference[2]
+                    assert packed[1] == (reference[1] if margin >= 4 else plain[1])
+                    counts = [len(case[1][-1][1]["rows"]) for case in (plain, packed)]
+                    assert counts == [5 + (delayed or margin >= 5), 5 + (delayed or margin >= 4)]
+                    print(f"burst deferred={delayed} margin={margin} "
+                          f"pages={plain[4]}/{packed[4]} returned={counts} expected=6")
+
+        # Even the framed writer must expose the original rollback under a
+        # forced SQLITE_FULL. Passing this probe reproduces the defect.
+        with tempfile.TemporaryDirectory() as case:
+            forced = copy(args)
+            forced.page_cap = False
+            probe(forced, Path(case), delayed, 1, time.time_ns(), framed=True)
 
 
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("T19 requires Python assertions")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("exe", type=lambda path: Path(path).resolve())
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--require-recovery", action="store_true")
+    mode.add_argument("--replay-counterexample", action="store_true")
+    mode.add_argument("--compare-frames", action="store_true")
+    parser.add_argument("--page-cap", action="store_true")
+    parser.add_argument("--framed", action="store_true")
+    args = parser.parse_args()
+    if args.framed and (args.page_cap or args.compare_frames):
+        parser.error("--framed requires the forced SQLITE_FULL fixture")
+    if args.compare_frames:
+        args.page_cap = True
+        compare_frames(args)
+        raise SystemExit(0)
+    failures = []
     for delayed in (0, 1):
-        for failed in (0, 1):
+        timestamp = time.time_ns()
+        with tempfile.TemporaryDirectory() as case:
+            probe(args, Path(case), delayed, 0, timestamp, framed=args.framed)
+        try:
             with tempfile.TemporaryDirectory() as case:
-                probe(Path(sys.argv[1]).resolve(), Path(case), delayed, failed)
+                frame = probe(args, Path(case), delayed, 1, timestamp, framed=args.framed)
+        except AssertionError as error:
+            if not args.require_recovery:
+                raise
+            failures.append((delayed, str(error)))
+            continue
+        if args.require_recovery:
+            # Only the first process knows these input ports. The source and
+            # delivered frame are identical, but both recovered facts differ.
+            with tempfile.TemporaryDirectory() as case:
+                other = probe(args, Path(case), delayed, 1, timestamp, alternate=True, framed=args.framed)
+            assert frame[0] and frame[0] == other[0], "port control changed the alert frame"
+    if failures:
+        raise AssertionError(f"recovery failed (deferred, cause): {failures}")
