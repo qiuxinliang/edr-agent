@@ -26,6 +26,10 @@ HISTORY = BASE + ".ordinary-history"
 PRE = [f"history-{i:03}" for i in range(52, 112)]
 POST = ["history-700", "protected", "protected"]
 SUPPLEMENTED = PRE + ["e"] + POST + ["late-script"]
+CLAIM_TABLE = """CREATE TABLE trial_claim(
+    row_id INTEGER, owner TEXT, seq INTEGER, PRIMARY KEY(row_id,owner)) WITHOUT ROWID"""
+EXCLUDE_CLAIMS = """ AND NOT EXISTS (
+    SELECT 1 FROM trial_claim h WHERE h.row_id=ordinary_events.id AND h.seq=ordinary_events.host_seq)"""
 
 
 def phase(exe, work, name, t):
@@ -44,11 +48,15 @@ def database(work, name, mode="ro"):
     return closing(sqlite3.connect((work / name).as_uri() + "?mode=" + mode, uri=True, timeout=2))
 
 
-def owner(work, t):
+def candidate_id(source):
     # Canonical P0 ID for this fixture's endpoint, tenant and source event.
-    parts = (b"edr-local-evidence-candidate-v3", b"ep", b"t", b"source-event", b"e")
+    parts = (b"edr-local-evidence-candidate-v3", b"ep", b"t", b"source-event", source.encode("ascii"))
     digest = hashlib.sha256(b"".join(len(p).to_bytes(4, "little") + p for p in parts)).hexdigest()
-    candidate = "p0-ep-e-" + digest
+    return "p0-ep-e-" + digest
+
+
+def owner(work, t):
+    candidate = candidate_id("e")
     with database(work, BASE) as db:
         row, = db.execute("""
             SELECT c.context_post_until_ns,c.context_window_protect_until_active_ms,
@@ -88,17 +96,18 @@ def post_facts(work, t, candidate, verified):
     return dict(state=state, reason=reason, facts=len(facts))
 
 
-def measure(work):
-    with database(work, HISTORY) as db:
+def measure(work, base=BASE):
+    history = base + ".ordinary-history"
+    with database(work, history) as db:
         pages, free, size = (db.execute("PRAGMA " + k).fetchone()[0]
                              for k in ("page_count", "freelist_count", "page_size"))
         rows, = db.execute("SELECT count(*) FROM ordinary_events").fetchone()
     # Count allocated blocks after close, including auxiliary files if present.
-    files = {p.name: p.stat().st_blocks * 512 for p in work.glob(BASE + "*")}
+    files = {p.name: p.stat().st_blocks * 512 for p in work.glob(base + "*")}
     return dict(rows=rows, allocated=sum(files.values()), live_pages=pages - free,
                 page_bytes=size, reusable=free * size,
                 wal_shm=sum(v for k, v in files.items() if k.endswith(("-wal", "-shm"))),
-                history=sum(v for k, v in files.items() if k.startswith(HISTORY)))
+                history=sum(v for k, v in files.items() if k.startswith(history)))
 
 
 def mark(work, t, candidate, post=False, late=False):
@@ -107,8 +116,7 @@ def mark(work, t, candidate, post=False, late=False):
     with database(work, HISTORY, "rw") as db, db:
         db.execute("BEGIN IMMEDIATE")
         if not post:
-            db.execute("""CREATE TABLE trial_claim(
-                row_id INTEGER, owner TEXT, seq INTEGER, PRIMARY KEY(row_id,owner)) WITHOUT ROWID""")
+            db.execute(CLAIM_TABLE)
         trigger, = db.execute("""
             SELECT boot_id,agent_epoch,host_seq FROM ordinary_events
             WHERE tenant_id=? AND endpoint_id=? AND pid=? AND process_start_key=?
@@ -145,8 +153,7 @@ def model_sweep(work, cutoff, candidate, release=False):
         if release:
             count = db.execute("DELETE FROM trial_claim WHERE owner=?", (candidate,)).rowcount
             assert count == len(SUPPLEMENTED)
-        guard = "" if not candidate else """ AND NOT EXISTS (
-            SELECT 1 FROM trial_claim h WHERE h.row_id=ordinary_events.id AND h.seq=ordinary_events.host_seq)"""
+        guard = EXCLUDE_CLAIMS if candidate else ""
         removed = db.execute("DELETE FROM ordinary_events WHERE last_ns<?" + guard, (cutoff,)).rowcount
         if candidate:
             assert claimed(db, candidate) == ([] if release else SUPPLEMENTED)

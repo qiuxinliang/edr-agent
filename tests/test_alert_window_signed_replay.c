@@ -501,9 +501,16 @@ static void signed_window_gap_detail(void) {
 #ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
 #include "alert_window_overlap_cases.h"
 #endif
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+#include "ordinary_history_pair_cases.h"
+#endif
 
 int main(int argc, char **argv) {
 #ifdef EDR_TEST_HISTORY_SEGMENTS
+  if (argc == 4 && !strcmp(argv[1], "--history-trial-pair")) {
+    history_trial_pair(argv[2], strtoll(argv[3], NULL, 10));
+    return 0;
+  }
   if (argc == 4 && !strcmp(argv[1], "--history-trial-hold")) {
     history_trial_hold(argv[2], strtoll(argv[3], NULL, 10));
     return 0;
