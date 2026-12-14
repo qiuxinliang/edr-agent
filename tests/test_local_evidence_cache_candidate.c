@@ -8251,6 +8251,21 @@ static int check_rtq_candidate_scan(const char *payload, int scanned, int return
   return flag_matches;
 }
 
+static void check_rtq_row_budget(const char *query, size_t cap, int expect_rows) {
+  char output[12000];
+  assert(cap <= sizeof(output));
+  assert(edr_local_evidence_cache_query_json(query, output, cap) == 0);
+  cJSON *root = cJSON_ParseWithOpts(output, NULL, 1);
+  assert(root && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "partial")));
+  const cJSON *rows = cJSON_GetObjectItemCaseSensitive(root, "rows");
+  assert(cJSON_IsArray(rows));
+  int n = cJSON_GetArraySize(rows);
+  assert(n == cJSON_GetObjectItemCaseSensitive(root, "rows_returned")->valueint);
+  assert(expect_rows ? (n > 0 && n < 50) : n == 0);
+  printf("RTQ row budget: cap=%zu bytes=%zu complete_rows=%d partial=1\n", cap, strlen(output), n);
+  cJSON_Delete(root);
+}
+
 static void test_rtq_candidate_scan_coverage(void) {
   const char *bounded = "{\"limit\":10,\"process_name\":\"scan-target.exe\"}";
   char path[640];
@@ -8269,6 +8284,10 @@ static void test_rtq_candidate_scan_coverage(void) {
   compact_exec(db, sql);
   sqlite3_free(sql);
   int coverage_ok = check_rtq_candidate_scan(bounded, 299, 0, 0, NULL);
+  check_rtq_row_budget("{\"limit\":50}", 12000, 1);
+  check_rtq_row_budget("{\"limit\":50}", 160, 0);
+  char tiny[40];
+  assert(edr_local_evidence_cache_query_json(bounded, tiny, sizeof(tiny)) != 0 && !tiny[0]);
 
   sql = sqlite3_mprintf(
       "INSERT INTO p0_candidates(candidate_id,event_time_ns,process_name) "
@@ -8313,6 +8332,7 @@ static void test_rtq_candidate_scan_coverage(void) {
 
   coverage_ok &= check_rtq_candidate_scan(
       "{\"limit\":1,\"process_name\":\"scan-ring.exe\"}", 1, 1, 1, "scan-ring.exe");
+  check_rtq_row_budget("{\"event_type\":\"network\",\"limit\":50,\"time_window_s\":600}", 160, 0);
   compact_exec(db, "ALTER TABLE p0_candidates RENAME TO hidden_candidates;");
   char failed[12000];
   int query_rc = edr_local_evidence_cache_query_json(bounded, failed, sizeof(failed));

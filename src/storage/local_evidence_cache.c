@@ -13104,7 +13104,7 @@ static void appendf(char *out, size_t cap, size_t *off, const char *fmt, ...) {
   }
 }
 
-static void append_event_json(char *out, size_t cap, size_t *off, int *first,
+static int append_event_json(char *out, size_t cap, size_t *off, int *first,
                               const char *source, int64_t event_time_ns,
                               uint32_t type, uint32_t pid, uint32_t ppid,
                               const char *endpoint_id, const char *process_name,
@@ -13136,7 +13136,12 @@ static void append_event_json(char *out, size_t cap, size_t *off, int *first,
   json_escape(generation_source, sizeof(generation_source), process_generation_source);
   json_escape(source_state, sizeof(source_state), source_completeness);
   json_escape(source_fields, sizeof(source_fields), source_truncated_fields);
-  appendf(out, cap, off, "%s{\"source\":\"%s\",\"event_time_ns\":%lld,\"type\":%u,"
+  /* Commit a row and its leading comma together. Leave space for two
+   * uint32 counters and the closing JSON delimiters even on a full page. */
+  const size_t footer = sizeof("],\"rows_scanned\":4294967295,\"rows_returned\":4294967295}") - 1u;
+  if (*off >= cap || cap - *off <= footer) return 0;
+  size_t available = cap - *off - footer;
+  int written = snprintf(out + *off, available, "%s{\"source\":\"%s\",\"event_time_ns\":%lld,\"type\":%u,"
                           "\"pid\":%u,\"ppid\":%u,\"endpoint_id\":%s,\"process_name\":%s,"
                           "\"exe_path\":%s,\"cmdline\":%s,\"file_path\":%s,\"dns_query\":%s,"
                           "\"remote_ip\":%s,\"dst_port\":%u,\"registry_key\":%s,"
@@ -13146,7 +13151,13 @@ static void append_event_json(char *out, size_t cap, size_t *off, int *first,
           *first ? "" : ",", source ? source : "", (long long)event_time_ns, type, pid, ppid,
           ep, pn, xp, cl, fp, dns, rip, dst_port, rk, rv, ro, start_key, creation,
           generation_source, source_state, source_fields);
+  if (written < 0 || (size_t)written >= available) {
+    out[*off] = '\0';
+    return 0;
+  }
+  *off += (size_t)written;
   *first = 0;
+  return 1;
 }
 
 static int evidence_cache_query_file_hash_json_locked(const char *file_sha256,
@@ -15126,11 +15137,14 @@ int edr_local_evidence_cache_query_json(const char *payload_json, char *out, siz
                      (unsigned long long)r->generation.process_start_key);
       (void)snprintf(creation, sizeof(creation), "%llu",
                      (unsigned long long)r->generation.creation_filetime_100ns);
-      append_event_json(out, cap, &off, &first, "ring", r->event_time_ns, r->type, r->pid,
+      if (!append_event_json(out, cap, &off, &first, "ring", r->event_time_ns, r->type, r->pid,
                         r->ppid, r->endpoint_id, r->process_name, "", "", r->file_path,
                         "", r->net_dst, r->net_dport, "", "", "", start_key, creation,
                         r->process_generation_source, r->source_completeness,
-                        r->source_truncated_fields);
+                        r->source_truncated_fields)) {
+        partial = 1;
+        break;
+      }
       returned++;
     }
   }
@@ -15154,7 +15168,7 @@ int edr_local_evidence_cache_query_json(const char *payload_json, char *out, siz
     }
     free(rows);
   }
-  if (s_db && !hash_query && returned < f.limit) {
+  if (s_db && !hash_query && !partial && returned < f.limit) {
     const char *sql =
         "SELECT event_time_ns,type,pid,ppid,endpoint_id,process_name,exe_path,cmdline,"
         "file_path,dns_query,net_dst,net_dport,reg_key_path,reg_value_name,reg_op,"
@@ -15201,15 +15215,18 @@ int edr_local_evidence_cache_query_json(const char *payload_json, char *out, siz
                               start_key_value, creation_value)) {
           continue;
         }
-        append_event_json(out, cap, &off, &first, "p0_candidates", ts, ty, pid, ppid, ep, pn,
+        if (!append_event_json(out, cap, &off, &first, "p0_candidates", ts, ty, pid, ppid, ep, pn,
                           xp, cl, fp, dns, rip, dport, rk, rv, ro, start_key, creation,
-                          generation_source, source_completeness, source_truncated_fields);
+                          generation_source, source_completeness, source_truncated_fields)) {
+          partial = 1;
+          break;
+        }
         returned++;
       }
       scanned += candidates_scanned;
       /* At the scan limit the available budget cannot establish coverage.
        * The count alone does not establish that more candidates exist. */
-      partial = candidates_scanned == candidate_scan_limit;
+      partial = partial || candidates_scanned == candidate_scan_limit;
       sqlite3_finalize(st);
     }
     if (step != SQLITE_ROW && step != SQLITE_DONE) {
@@ -15225,9 +15242,12 @@ int edr_local_evidence_cache_query_json(const char *payload_json, char *out, siz
       memcpy(partial_flag + 10, "true ", 5u);
     }
   }
-  appendf(out, cap, &off, "],\"rows_scanned\":%u,\"rows_returned\":%u}", scanned, returned);
-  out[cap - 1u] = '\0';
+  int footer = snprintf(out + off, cap - off, "],\"rows_scanned\":%u,\"rows_returned\":%u}", scanned, returned);
   evidence_cache_unlock();
+  if (footer < 0 || (size_t)footer >= cap - off) {
+    out[0] = '\0';
+    return -1;
+  }
   return 0;
 }
 

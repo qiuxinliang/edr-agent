@@ -126,6 +126,13 @@ static void typed_owner_tests(void) {
   typed_owner_case("listener-no-scope","get_listener_summary_v1","{}",listener,0);
   const char *snapshot="{\"count\":1,\"inline_count\":1,\"processes\":[{\"pid\":42,\"ppid\":1,\"name\":\"agent\",\"cmdline\":\"UNRELATED-TEXT\"}],\"artifact_path\":\"UNRELATED-TEXT\"}";
   typed_owner_case("snapshot-ok","host_process_tree","{\"max_procs\":2}",snapshot,1);
+  typed_owner_case("snapshot-partial","host_process_tree","{}",
+      "{\"count\":2,\"inline_count\":0,\"processes\":[],\"upload_status\":\"failed\",\"minio_key\":\"UNRELATED-TEXT\"}",1);
+  char *partial=persisted_body("snapshot-partial","host_process_tree");
+  CHECK(strstr(partial,"upload_status") && strstr(partial,"failed") && !strstr(partial,"minio_key"));
+  free(partial);
+  typed_owner_case("snapshot-invalid","host_process_tree","{}",
+      "{\"count\":0,\"inline_count\":0,\"processes\":[],\"upload_status\":\"UNRELATED-TEXT\"}",0);
   typed_owner_case("snapshot-over-limit","host_process_tree","{\"max_procs\":0}",snapshot,0);
   const char *modules="{\"pid\":42,\"count\":1,\"inline_count\":1,\"modules\":[{\"path\":\"/lib/libc.so\",\"base\":\"0x1234\",\"perms\":\"r-xp\",\"stdout\":\"UNRELATED-TEXT\"}]}";
   typed_owner_case("modules-ok","list_modules","{\"pid\":42,\"max_modules\":2}",modules,1);
