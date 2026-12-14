@@ -44,12 +44,52 @@ static void script_evidence_read(const EdrBehaviorRecord *source, int64_t until,
   cJSON_Delete(result);
 }
 
-static int test_p0_script_evidence(void) {
+/* A missing prerequisite at capture time must not turn ordinary history
+ * into protected evidence, even after reopening with both options on. */
+static void script_evidence_switches(EdrBehaviorRecord *source, EdrBehaviorRecord *post,
+                                     int ordinary, int encrypt) {
+  int captured = ordinary && encrypt;
+  edr_local_evidence_cache_record_behavior(source);
+  *post = *source;
+  strcpy(post->event_id, "alpha");
+  strcpy(post->script_snippet, "alpha");
+  ++post->event_time_ns;
+  edr_local_evidence_cache_record_behavior(post);
+  for (int reopen = 0; reopen < 2; ++reopen) {
+    if (reopen) {
+      script_test_env("EDR_ORDINARY_HISTORY", "1");
+      script_test_env("EDR_EVIDENCE_FIELD_ENCRYPT", "1");
+      assert(!edr_local_evidence_cache_open(script_cache, 16, 24));
+    }
+    EdrEvidenceCacheStatus status;
+    edr_local_evidence_cache_get_status(&status);
+    assert(status.p0_script_available == (reopen || captured));
+    assert(sql_number(script_cache, "SELECT count(*) FROM p0_candidates") == 1);
+    assert(sql_number(script_cache, "SELECT count(*) FROM context_reference_projection") == 2);
+    int has_table = sql_number(script_cache, "SELECT count(*) FROM sqlite_master WHERE name='p0_script_evidence'");
+    int bodies = has_table ? sql_number(script_cache, "SELECT count(*) FROM p0_script_evidence") : 0;
+    assert(bodies == 2 * captured);
+    int expected = captured ? 0 : EDR_PARENT_CONTEXT_ERROR_STORAGE;
+    script_evidence_read(source, source->event_time_ns, expected, captured);
+    script_evidence_read(source, post->event_time_ns, expected, 2 * captured);
+    edr_local_evidence_cache_close();
+  }
+  if (ordinary)
+    assert(sql_number("ps4104-cache.db.ordinary-history", "SELECT count(*) FROM ordinary_events "
+                      "WHERE source_event_id IN ('trigger','alpha') AND length(cmdline)>0") == 2);
+  printf("P0 script history=%d encrypt=%d protected=%d reopen_rows=%d\n", ordinary, encrypt, captured, 2 * captured);
+}
+
+static int test_p0_script_evidence(const char *flags) {
   assert(!getenv("EDR_EVIDENCE_FIELD_KEY_HEX"));
   FILE *new_db = fopen(script_cache, "wbx");
   assert(new_db && !fclose(new_db));
-  script_test_env("EDR_EVIDENCE_FIELD_ENCRYPT", "1");
-  script_test_env("EDR_ORDINARY_HISTORY", "1");
+  if (flags) {
+    assert(strlen(flags) == 2 && strspn(flags, "01") == 2);
+    assert(!getenv("EDR_ORDINARY_HISTORY") && !getenv("EDR_EVIDENCE_FIELD_ENCRYPT"));
+  }
+  if (!flags || flags[1] == '1') script_test_env("EDR_EVIDENCE_FIELD_ENCRYPT", "1");
+  if (!flags || flags[0] == '1') script_test_env("EDR_ORDINARY_HISTORY", "1");
   script_test_env("EDR_EVIDENCE_CONTEXT_WINDOW_S", "60");
   const int64_t t = INT64_C(1797195603874472001), end = t + INT64_C(60000000000);
   edr_local_evidence_cache_test_set_now_unix_ns(t);
@@ -73,6 +113,11 @@ static int test_p0_script_evidence(void) {
   memset(source->script_snippet, 'x', sizeof(source->script_snippet) - 1);
   source->script_snippet[0] = '#';
   assert(!edr_local_evidence_cache_record_alert_context(source, NULL));
+  if (flags) {
+    script_evidence_switches(source, post, flags[0] == '1', flags[1] == '1');
+    free(source);
+    return 0;
+  }
   const char *ids[] = {"same-instant", "bravo", "alpha", "wrong-birth", "deadline", "late"};
   const int64_t at[] = {t, t + 1, t + 1, t + 2, end, end + 1};
   for (unsigned i = 0; i < sizeof(ids) / sizeof(*ids); ++i) {

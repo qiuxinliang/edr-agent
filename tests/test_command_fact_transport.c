@@ -334,7 +334,8 @@ int main(int argc, char **argv) {
 #if defined(EDR_P0_TEST_REAL_IR) && defined(EDR_LOCAL_EVIDENCE_CACHE_TESTING)
   if (argc == 3 && !strcmp(argv[1], "--p0-4104")) return test_p0_script_flow(argv[2], 0);
   if (argc == 3 && !strcmp(argv[1], "--p0-4104-sequence")) return test_p0_script_flow(argv[2], 1);
-  if (argc == 2 && !strcmp(argv[1], "--p0-script-evidence")) return test_p0_script_evidence();
+  if (argc == 2 && !strcmp(argv[1], "--p0-script-evidence")) return test_p0_script_evidence(NULL);
+  if (argc == 3 && !strcmp(argv[1], "--p0-script-switches")) return test_p0_script_evidence(argv[2]);
   if (argc == 6 && !strcmp(argv[1], "--p0-retention"))
     return test_p0_retention(argv[2], atoi(argv[3]), atoi(argv[4]), strtoll(argv[5], NULL, 10));
 #endif

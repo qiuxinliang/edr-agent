@@ -342,6 +342,11 @@ def cold_sequence(writer, reader, records, mode, *, baseline=None, jobs=(), page
 def main(writer, reader):
     if not __debug__:
         raise RuntimeError("Test assertions must be enabled")
+    # One process, new cache and fresh test key per capture configuration.
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("EDR_")}
+    for flags in ("00", "01", "10", "11"):
+        with tempfile.TemporaryDirectory(prefix="p0-switches-") as work:
+            subprocess.run([writer, "--p0-script-switches", flags], cwd=work, env=env, check=True, timeout=15)
     start = time.time_ns() - 4 * 10**9
     # The 39-byte marker at 2003 fits the local preview but starts beyond
     # the platform source projection. The late and absent cases look alike.
