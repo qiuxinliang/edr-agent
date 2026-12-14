@@ -30,6 +30,24 @@ function Read-ModuleProbeDiagnostic([string]$Path) {
   } finally { $stream.Dispose() }
 }
 try {
+  . ([scriptblock]::Create([IO.File]::ReadAllText((Join-Path $RepoRoot 'scripts/Observe-LifecycleMaintenanceDrain.ps1'))))
+  $legacy = '[self_protect] watchdog active=1 debugger=0 bus_pct=0 job_win=1 anti_debug_cfg=0 hw_hits=422 dropped=10'
+  $line = $legacy + ' tick_ms=123000 pid=42 born_100ns=133700000000000001 capacity=8192 used=48 pushed=12345 ordinary_rejected=7 p0_rejected=3 cpu_100ns=456'
+  Check (Test-LifecycleLegacyWatchdog ($legacy+"`r")) 'recognize original CRLF watchdog status'
+  foreach ($extended in @($line, ($legacy + ' process_times_error=5'), $line.Replace(' tick_ms=123000',''))) {
+    Check (-not (Test-LifecycleLegacyWatchdog $extended)) 'extended or failed samples require a valid process identity'
+  }
+  $cost = ' working_set=1048576 read_bytes=18446744074 write_bytes=1250'
+  $flow = Get-LifecycleBusSample ($line+$cost) 42 133700000000000001 0 10
+  Check ($flow.used -eq 48 -and $flow.popped -eq 12297 -and $flow.p0_rejected -eq 3 -and
+    $flow.read_bytes -eq 18446744074 -and $flow.working_set -eq 1048576) 'capture bus flow even when percentage rounds down'
+  $flow = Get-LifecycleBusSample $line 42 133700000000000001 0 10
+  Check ($flow.popped -eq 12297 -and -not $flow.PSObject.Properties['read_bytes']) 'missing costs remain unknown'
+  foreach ($bad in @($legacy, $line.Replace('pid=42','pid=43'), $line.Replace('001 capacity','002 capacity'),
+      $line.Replace('pushed=12345','pushed=1'), $line.Replace('used=48','used=8193'),
+      $line.Replace('p0_rejected=3','p0_rejected=4'), ($line+' pushed=5'), $line.Replace('used=48','used=900'))) {
+    Check ($null -eq (Get-LifecycleBusSample $bad 42 133700000000000001 0 10)) 'reject unbound or inconsistent bus flow'
+  }
   . ([scriptblock]::Create([IO.File]::ReadAllText((Join-Path $RepoRoot 'scripts/Start-LifecycleWindowsPowerShell.ps1'))))
   $tokens=$null; $errors=$null
   $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'scripts/windows_setup_exe_lifecycle_smoke.ps1'),[ref]$tokens,[ref]$errors)
@@ -47,6 +65,33 @@ try {
   }
   $faultAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot 'tests/Invoke-RealInstallerTimeoutRecovery.ps1'),[ref]$tokens,[ref]$errors)
   Check ($errors.Count -eq 0) 'recovery evidence native parser'
+  $faultBudget=@($faultAst.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Get-RepairBudget'},$true))
+  Check ($faultBudget.Count -eq 1) 'unique installer recovery budget'
+  . ([scriptblock]::Create($faultBudget[0].Extent.Text))
+  $priorRebuild=$env:EDR_VALIDATION_REBUILD
+  try {
+    $fixture=@{signature_status='unsigned';baseline_version='3.2.788';target_version='3.2.790'}
+    $env:EDR_VALIDATION_REBUILD='false'
+    $args790=[ordered]@{DeadlineUnixMs=120123L}
+    $normal=Get-RepairBudget $fixture service $args790
+    Check ($normal.recovery -eq 240 -and $args790.Count -eq 1 -and $args790.DeadlineUnixMs -eq 120123) 'normal fault deadline unchanged'
+    $env:EDR_VALIDATION_REBUILD='true'
+    $legacy=Get-RepairBudget $fixture service $args790
+    Check ($args790.StopTimeoutSeconds -eq 180 -and $args790.DeadlineUnixMs -eq 300123 -and $legacy.recovery -eq 600) 'legacy maintenance fault bounds'
+    foreach ($v in @('3.2.795','3.2.797')) {
+      $fixture.target_version=$v
+      $fixture.signature_status='unsigned'
+      $candidateArgs=[ordered]@{DeadlineUnixMs=120123L}
+      $current=Get-RepairBudget $fixture service $candidateArgs
+      Check ($candidateArgs.Count -eq 1 -and $candidateArgs.DeadlineUnixMs -eq 420123 -and $current.recovery -eq 840 -and $current.stop -eq 300) 'candidate relies on installed stop default'
+      Must-Fail {Get-RepairBudget $fixture scheduled_task $candidateArgs} '*exact validation service*'
+      $fixture.signature_status='signed'
+      Must-Fail {Get-RepairBudget $fixture service $candidateArgs} '*exact validation service*'
+    }
+    $fixture.target_version='3.2.796'
+    $fixture.signature_status='unsigned'
+    Must-Fail {Get-RepairBudget $fixture service $candidateArgs} '*exact validation service*'
+  } finally { $env:EDR_VALIDATION_REBUILD=$priorRebuild }
   $copyOwner=@($faultAst.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Copy-RecoveryInstallerEvidence'},$true))
   Check ($copyOwner.Count -eq 1) 'unique recovery evidence owner'
   . ([scriptblock]::Create($copyOwner[0].Extent.Text))

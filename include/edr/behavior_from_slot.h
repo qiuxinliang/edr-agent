@@ -12,6 +12,7 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r);
 int edr_dns_parse_query_results(const char *raw, char *answers_out,
                                 size_t answers_cap, char *first_ip_out,
                                 size_t first_ip_cap, uint8_t *truncated_out);
+void edr_behavior_assign_event_id(char *out, size_t cap, int64_t time_ns);
 /* Bounded pre-queue observation: -1 unrelated/disabled, 0 protected canary or
  * active mass-write burst, 1 ordinary mass-write input. May attach an internal
  * content snapshot to r; it never emits a detection or response action. */

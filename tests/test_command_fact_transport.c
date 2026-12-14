@@ -43,8 +43,15 @@ int edr_ingest_http_telemetry_deferred(void) { return 0; }
 static uint8_t *expected_wire;
 static size_t expected_size;
 static unsigned delivered;
+#if defined(EDR_P0_TEST_REAL_IR) && defined(EDR_LOCAL_EVIDENCE_CACHE_TESTING)
+static int script_batch_count;
+static void script_select_batch(const char *id);
+#endif
 int edr_transport_v2_report_events(const char *id, const uint8_t *header, size_t hn,
     const uint8_t *body, size_t bn) {
+#if defined(EDR_P0_TEST_REAL_IR) && defined(EDR_LOCAL_EVIDENCE_CACHE_TESTING)
+  if (script_batch_count) script_select_batch(id);
+#endif
   assert(id && hn == 12 && hn + bn == expected_size);
   assert(!memcmp(header, expected_wire, hn) && !memcmp(body, expected_wire + hn, bn));
   ++delivered;
@@ -318,7 +325,20 @@ static void verify_cookie_command_generation(void) {
 }
 #endif
 
+#if defined(EDR_P0_TEST_REAL_IR) && defined(EDR_LOCAL_EVIDENCE_CACHE_TESTING)
+#include "p0_retention_cases.h"
+#include "p0_script_flow.h"
+#include "p0_script_evidence_cases.h"
+#endif
 int main(int argc, char **argv) {
+#if defined(EDR_P0_TEST_REAL_IR) && defined(EDR_LOCAL_EVIDENCE_CACHE_TESTING)
+  if (argc == 3 && !strcmp(argv[1], "--p0-4104")) return test_p0_script_flow(argv[2], 0);
+  if (argc == 3 && !strcmp(argv[1], "--p0-4104-sequence")) return test_p0_script_flow(argv[2], 1);
+  if (argc == 2 && !strcmp(argv[1], "--p0-script-evidence")) return test_p0_script_evidence(NULL);
+  if (argc == 3 && !strcmp(argv[1], "--p0-script-switches")) return test_p0_script_evidence(argv[2]);
+  if (argc == 6 && !strcmp(argv[1], "--p0-retention"))
+    return test_p0_retention(argv[2], atoi(argv[3]), atoi(argv[4]), strtoll(argv[5], NULL, 10));
+#endif
 #ifndef EDR_P0_TEST_REAL_IR
   if (argc == 2) {
     fprintf(stderr, "Matcher-stub build cannot export an admitted alert fixture.\n");

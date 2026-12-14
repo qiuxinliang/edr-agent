@@ -96,6 +96,48 @@ static int encode_decode_record(const EdrBehaviorRecord *record, uint8_t *wire,
                                    decoded);
 }
 
+static int verify_script_digest_scope(uint8_t *wire, size_t wire_cap) {
+  static EdrBehaviorRecord r;
+  static edr_v1_BehaviorEvent event;
+  static const char hash[] =
+      "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  r.type = EDR_EVENT_SCRIPT_POWERSHELL;
+  r.pid = 42;
+  strcpy(r.exe_hash, hash); /* Legacy pre-normalized 4104. */
+  snprintf(r.script_snippet, sizeof(r.script_snippet), "source=eventlog_ps_4104 sha256=%s", hash);
+  if (!encode_decode_record(&r, wire, wire_cap, &event) || event.exe_hash[0] ||
+      event.which_detail != edr_v1_BehaviorEvent_script_tag ||
+      strcmp(event.detail.script.snippet, r.script_snippet) || strcmp(r.exe_hash, hash)) return 0;
+  strcpy(r.file_path, "C:/lab/example.ps1");
+  snprintf(r.script_snippet, sizeof(r.script_snippet), "script_hash=%s script_hash_scope=full", hash);
+  size_t n = edr_behavior_record_encode_protobuf_full_facts(&r, NULL, NULL, NULL, wire, wire_cap);
+  pb_istream_t stream = pb_istream_from_buffer(wire, n);
+  memset(&event, 0, sizeof(event));
+  if (!n || !pb_decode(&stream, edr_v1_BehaviorEvent_fields, &event) || event.exe_hash[0] ||
+      event.which_detail != edr_v1_BehaviorEvent_script_tag ||
+      strcmp(event.detail.script.snippet, r.script_snippet) || !event.has_ave_behavior_feed ||
+      strcmp(event.ave_behavior_feed.target_path, r.file_path)) return 0;
+  /* A local preview must not expand an older path-only outbound record. */
+  if (!encode_decode_record(&r, wire, wire_cap, &event) || event.exe_hash[0] ||
+      event.which_detail != edr_v1_BehaviorEvent_file_tag ||
+      strcmp(event.detail.file.target_path, r.file_path)) return 0;
+  r.evidence_projection_version = EDR_EVIDENCE_PROJECTION_VERSION;
+  r.required_evidence_fields = EDR_EVIDENCE_FILE;
+  if (!encode_decode_record(&r, wire, wire_cap, &event) || event.exe_hash[0] ||
+      event.which_detail != edr_v1_BehaviorEvent_file_tag ||
+      strcmp(event.detail.file.target_path, r.file_path)) return 0;
+  r.required_evidence_fields |= EDR_EVIDENCE_SCRIPT;
+  if (!encode_decode_record(&r, wire, wire_cap, &event) || event.exe_hash[0] ||
+      event.which_detail != edr_v1_BehaviorEvent_script_tag ||
+      strcmp(event.detail.script.snippet, r.script_snippet)) return 0;
+  r.type = EDR_EVENT_PROCESS_CREATE;
+  r.evidence_projection_version = 0;
+  r.required_evidence_fields = 0;
+  r.file_path[0] = 0;
+  r.script_snippet[0] = 0;
+  return encode_decode_record(&r, wire, wire_cap, &event) && !strcmp(event.exe_hash, hash);
+}
+
 static int verify_process_chain_depth(uint8_t *wire, size_t wire_cap) {
   const uint32_t depths[] = {0u, 7u, UINT32_MAX};
   const EdrBehaviorRecordEncoder encoders[] = {
@@ -774,6 +816,10 @@ int main(int argc, char **argv) {
       decoded.behavior_alert.user_subject_json[0] != '\0') {
     fprintf(stderr, "pure alert user subject withholding was not explicit\n");
     return 7;
+  }
+  if (!verify_script_digest_scope(wire, sizeof(wire))) {
+    fprintf(stderr, "script/image digest scope mismatch\n");
+    return 1;
   }
   if (!verify_process_chain_depth(wire, sizeof(wire))) {
     return 13;

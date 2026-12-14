@@ -6,6 +6,8 @@
 
 #include "edr/event_bus.h"
 #include "edr/types.h"
+#include "../src/collector/etw_slot_text.h"
+#include "../src/preprocess/pmfe_recovery_poll.h"
 
 #include <inttypes.h>
 #include <stdatomic.h>
@@ -39,6 +41,54 @@ typedef struct {
   EdrEventBus *bus;
   _Atomic int go;
 } TArg;
+
+static int test_slot_envelope(void) {
+  EdrEventSlot slot = {0}, copy;
+  slot.type = EDR_EVENT_PROCESS_CREATE;
+  slot.p0_critical = 1u;
+  memcpy(slot.data, "ETW1", 5u);
+  slot.size = 5u;
+  const char expected[] = "ETW1\ncmd=a  b=c%\nimg=app\n";
+  if (edr_collector_slot_append_kv(&slot, "cmd", "a\r\nb=c%") != EDR_SLOT_KV_APPENDED ||
+      edr_collector_slot_append_kv(&slot, "img", "app") != EDR_SLOT_KV_APPENDED ||
+      slot.size != sizeof(expected) || memcmp(slot.data, expected, sizeof(expected))) return 1;
+
+  /* An oversized field must not mutate an already accepted prefix. */
+  char value[EDR_MAX_EVENT_PAYLOAD + 1u];
+  memset(value, 'v', sizeof(value) - 1u);
+  value[sizeof(value) - 1u] = 0;
+  memcpy(&copy, &slot, sizeof(slot));
+  if (edr_collector_slot_append_kv(&slot, "x", value) != EDR_SLOT_KV_VALUE_TOO_LONG ||
+      memcmp(&copy, &slot, sizeof(slot))) return 1;
+  size_t fit = sizeof(slot.data) - sizeof(expected) - 3u; /* x=, LF */
+  value[fit + 1u] = 0;
+  if (edr_collector_slot_append_kv(&slot, "x", value) != EDR_SLOT_KV_NO_SPACE ||
+      memcmp(&copy, &slot, sizeof(slot))) return 1;
+  value[fit] = 0;
+  if (edr_collector_slot_append_kv(&slot, "x", value) != EDR_SLOT_KV_APPENDED ||
+      slot.size != sizeof(slot.data) || slot.data[slot.size - 2u] != '\n' ||
+      slot.data[slot.size - 1u] != 0 ||
+      memcmp(slot.data + sizeof(expected) + 1u, value, fit)) return 1;
+  EdrEventBus *bus = edr_event_bus_create(1u);
+  if (!bus) return 1;
+  int ok = edr_event_bus_try_push(bus, &slot) && edr_event_bus_try_pop(bus, &copy) &&
+           !memcmp(&slot, &copy, sizeof(slot));
+  edr_event_bus_destroy(bus);
+  return !ok;
+}
+
+static int test_recovery_cadence(void) {
+  const uint64_t start = UINT64_C(123456789);
+  if (!pmfe_recovery_due(0u, start, 0) ||
+      pmfe_recovery_due(start, start + 9999999u, 0) ||
+      !pmfe_recovery_due(start, start + 10000000u, 0) ||
+      !pmfe_recovery_due(start, start + 1u, 1) ||
+      !pmfe_recovery_due(start, start - 1u, 0) ||
+      !pmfe_recovery_input(EDR_EVENT_PROTOCOL_SHELLCODE) ||
+      !pmfe_recovery_input(EDR_EVENT_PMFE_SCAN_RESULT) ||
+      pmfe_recovery_input(EDR_EVENT_PROCESS_CREATE)) return 1;
+  return 0;
+}
 
 static int test_seq(void) {
   EdrEventBus *b = edr_event_bus_create(16u);
@@ -119,10 +169,11 @@ static int test_snapshot_busy(EdrEventBus *bus) {
   thread = CreateThread(NULL, 0, snapshot_hold_lock, a, 0, NULL);
   if (!thread) goto done;
   if (WaitForMultipleObjects(1u, &a->locked, TRUE, 2000u) == WAIT_OBJECT_0) {
-    EdrEventBusSnapshot value = {7u, 999u, 888u};
+    EdrEventBusSnapshot value = {7u, 999u, 888u, 9u, 8u, 7u};
     int known = edr_event_bus_try_snapshot(bus, &value);
     failed = known || value.used != 7u ||
-             value.pushed != 999u || value.dropped != 888u;
+             value.pushed != 999u || value.dropped != 888u ||
+             value.high_water_hits != 9u || value.ordinary_rejected != 8u || value.p0_rejected != 7u;
   }
   SetEvent(a->release);
   /* Finite holder timeout also makes an accidentally waiting snapshot fail. */
@@ -142,7 +193,7 @@ done:
 #endif
 
 static int test_stop_snapshot(void) {
-  EdrEventBusSnapshot value = {7u, 999u, 888u};
+  EdrEventBusSnapshot value = {7u, 999u, 888u, 9u, 8u, 7u};
   EdrEventBus *bus = edr_event_bus_create(8u);
   EdrEventSlot slot, out;
   int failed = 1;
@@ -161,7 +212,8 @@ static int test_stop_snapshot(void) {
   }
   if (edr_event_bus_try_push(bus, &slot) ||
       !edr_event_bus_try_snapshot(bus, &value) || value.used != 8u ||
-      value.pushed != 8u || value.dropped != 1u) goto done;
+      value.pushed != 8u || value.dropped != 1u || value.p0_rejected != 1u ||
+      value.ordinary_rejected || value.high_water_hits != 2u) goto done;
 #if defined(_WIN32) && defined(EDR_EVENT_BUS_TESTING)
   int busy_result = test_snapshot_busy(bus);
   if (busy_result == 2) return 1; /* retain bus until test-process exit */
@@ -169,10 +221,13 @@ static int test_stop_snapshot(void) {
   if (!edr_event_bus_try_snapshot(bus, &value) || value.used != 8u ||
       value.pushed != 8u || value.dropped != 1u) goto done;
 #endif
+  slot.p0_critical = 0u;
+  if (edr_event_bus_try_push(bus, &slot)) goto done;
   for (unsigned i = 0; i < 8u; ++i)
     if (!edr_event_bus_try_pop(bus, &out) || out.timestamp_ns != i + 1u) goto done;
   if (!edr_event_bus_try_snapshot(bus, &value) || value.used ||
-      value.pushed != 8u || value.dropped != 1u) goto done;
+      value.pushed != 8u || value.dropped != 2u || value.p0_rejected != 1u ||
+      value.ordinary_rejected != 1u || value.high_water_hits != 2u) goto done;
   failed = 0;
 done:
   edr_event_bus_destroy(bus);
@@ -449,6 +504,14 @@ static int run_mpmc(uint32_t duration_ms, int nprod, uint32_t cap) {
 }
 
 int main(int argc, char **argv) {
+  if (test_slot_envelope()) {
+    fprintf(stderr, "ETW slot size, atomic append or payload round trip failed\n");
+    return 1;
+  }
+  if (test_recovery_cadence()) {
+    fprintf(stderr, "idle recovery deadline or associated work wakeup failed\n");
+    return 1;
+  }
   if (test_stop_snapshot() != 0) return 1;
   if (test_rejected_types() != 0) {
     fprintf(stderr, "rejected event type accounting failed\n");

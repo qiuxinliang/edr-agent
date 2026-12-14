@@ -58,6 +58,7 @@
 #endif
 
 #include <string.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <time.h>
 #ifdef EDR_COLLECTOR_NETWORK_TESTING
@@ -122,6 +123,9 @@ static volatile LONG s_consumer_open_ok;
 static volatile LONG s_consumer_running;
 static volatile LONG s_network_first_callback_observed;
 static EdrCollectorHealth s_health;
+static volatile LONG64 s_etw_generation;
+static _Atomic uint64_t s_etw_cost_until_ms;
+static volatile LONG64 s_etw_read_sequence;
 
 static void edr_collector_note_drop(EdrCollectorDropReason reason) {
   InterlockedIncrement64((volatile LONG64 *)&s_health.collector_drop_reasons[reason]);
@@ -475,6 +479,33 @@ static uint64_t edr_unix_ns(void) {
   return (t - epoch_100ns) * 100ULL;
 }
 
+/* Only the lifecycle/health polling owner reads the mutable configuration.
+ * No clock or increment on the ordinary FileRead path. */
+static int edr_collector_refresh_diagnostic_lease(void) {
+  uint64_t until = 0u;
+  if (s_collector_cfg && s_collector_cfg->health_monitor.enabled &&
+      strcmp(s_collector_cfg->health_monitor.profile, "diagnostic") == 0) {
+    until = s_collector_cfg->health_monitor.expires_at_unix_ms;
+    if (!until) until = UINT64_MAX;
+    else if (edr_unix_ns() / 1000000u >= until) until = 0u;
+  }
+  atomic_store_explicit(&s_etw_cost_until_ms, until, memory_order_relaxed);
+  return until != 0u;
+}
+
+static int edr_collector_sample_read(void) {
+  uint64_t until = atomic_load_explicit(&s_etw_cost_until_ms, memory_order_relaxed);
+  if (!until || (InterlockedIncrement64(&s_etw_read_sequence) & 127) != 1) return 0;
+  return until == UINT64_MAX || edr_unix_ns() / 1000000u < until;
+}
+
+static void edr_collector_measure(uint64_t start, uint64_t *samples, uint64_t *ns) {
+  uint64_t end = edr_monotonic_ns();
+  if (!start || end < start) return;
+  InterlockedAdd64((volatile LONG64 *)ns, (LONG64)(end - start));
+  InterlockedIncrement64((volatile LONG64 *)samples);
+}
+
 static WCHAR edr_wide_fold_ascii(WCHAR c) {
   if (c >= L'A' && c <= L'Z') {
     return (WCHAR)(c - L'A' + L'a');
@@ -761,6 +792,16 @@ static int edr_map_type_and_tag(PEVENT_RECORD rec, EdrEventType *out_type,
     /* Keep only mutating registry operations. Open/read-style events are too noisy
      * and previously caused sensitive-policy false positives. */
     if (op == 1u) {
+      /* These v0 win:Start descriptors describe hive maintenance. Reject
+       * them before either inline decoding or asynchronous queue admission. */
+      if (rec->EventHeader.EventDescriptor.Version == 0u) {
+        switch (ev_id) {
+          case 16u: case 20u: case 22u:         /* mount, unload, flush */
+          case 32u: case 33u:                   /* shutdown */
+          case 37u: case 39u: case 41u:         /* load, restore, save */
+            return 0;
+        }
+      }
       *out_type = EDR_EVENT_REG_CREATE_KEY;
       return 1;
     }
@@ -2136,6 +2177,39 @@ static DWORD WINAPI edr_defender_callback(EVT_SUBSCRIBE_NOTIFY_ACTION action,
   return ERROR_SUCCESS;
 }
 
+/* Only established lifetimes may be used to group fragments. */
+static void edr_ps_4104_generation(EdrPs4104Source *source, uint64_t ts) {
+  (void)edr_pt_cache_generation_verified_at(source->pid, ts, &source->start_key,
+                                             &source->creation_time);
+}
+
+/* A tree observation before the script ran may lack a covering lifetime.
+ * Prove only that exact candidate on one handle, outside the tree lock.
+ * Never promote the PID alone or extend a shared lifetime from this event. */
+static void edr_ps_4104_prove_single(EdrPs4104Source *source, uint64_t at) {
+  uint64_t key, birth, observed, current_key, current_birth;
+  if (edr_pt_cache_generation_candidate_at(source->pid, at, &key, &birth) != 0) return;
+
+  HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, source->pid);
+  if (!process) return;
+  int proved = edr_process_generation_validate_live(process, source->pid, key, &observed, NULL, 0) &&
+               observed == birth &&
+               edr_process_generation_prove_event_on_handle(process, birth, at);
+  CloseHandle(process);
+  if (!proved ||
+      edr_pt_cache_generation_candidate_at(source->pid, at, &current_key, &current_birth) != 0 ||
+      key != current_key || birth != current_birth) return;
+
+  source->start_key = key;
+  source->creation_time = birth;
+}
+
+static void edr_ps_4104_init(void) {
+  edr_ps4104_reassembler_init(&s_ps4104_reassembler);
+  s_ps4104_reassembler.resolve_generation = edr_ps_4104_generation;
+  s_ps4104_reassembler.prove_single = edr_ps_4104_prove_single;
+}
+
 static DWORD WINAPI edr_ps_4104_callback(EVT_SUBSCRIBE_NOTIFY_ACTION action,
                                           PVOID user_context,
                                           EVT_HANDLE event) {
@@ -2148,10 +2222,18 @@ static DWORD WINAPI edr_ps_4104_callback(EVT_SUBSCRIBE_NOTIFY_ACTION action,
   if (!edr_evt_render_xml_utf8(event, &xml)) return ERROR_SUCCESS;
   if (edr_xml_event_id(xml) == 4104u) {
     EdrEventSlot slot;
-    if (edr_ps4104_process_xml(&s_ps4104_reassembler, xml,
-                               ts ? ts : now_ns, now_ns, &slot) == 1) {
+    int result = edr_ps4104_process_xml(&s_ps4104_reassembler, xml, ts, now_ns, &slot);
+    if (result == 1) {
+      if (!ts) slot.timestamp_ns = now_ns;
       s_health.ps_4104_received++;
       (void)edr_push_slot_after_policy(&slot, "ps_4104");
+    } else if (result < 0) {
+      static volatile LONG failures;
+      DWORD count = (DWORD)InterlockedIncrement(&failures);
+      if (count <= 3u || (count & (count - 1u)) == 0u) {
+        fprintf(stderr, "[collector] ps_4104_reassembly_rejected result=%d count=%lu\n",
+                result, (unsigned long)count);
+      }
     }
   }
   free(xml);
@@ -4448,6 +4530,7 @@ static int edr_collector_should_admit_slot(EdrEventSlot *slot,
   if (network_interest) {
     edr_network_trace_identity(trace, &br);
     network_interest->process_start_key = br.process_start_key;
+    network_interest->process_creation_filetime_100ns = br.process_creation_filetime_100ns;
     edr_copy_trunc(network_interest->process_name, sizeof(network_interest->process_name), br.process_name);
     if (!network_interest->path[0] && br.cmdline[0])
       edr_copy_trunc(network_interest->path, sizeof(network_interest->path), br.cmdline);
@@ -4736,12 +4819,17 @@ static void edr_collector_decode_mapped_event(PEVENT_RECORD event_record, EdrEve
     return;
   }
   file_read_path[0] = '\0';
-  if (is_file_io &&
+  const int measure = ty == EDR_EVENT_FILE_READ && edr_collector_sample_read();
+  uint64_t stage_start = measure ? edr_monotonic_ns() : 0u;
+  int unresolved = is_file_io &&
       !edr_collector_kernel_file_io_resolve(event_record, timestamp_ns, &file_read_key,
                                               file_read_path, sizeof(file_read_path),
                                               &file_read_gate_reason, &file_write_object,
                                               &file_io_binding_quality,
-                                              ty == EDR_EVENT_FILE_WRITE ? &file_write_failure : NULL)) {
+                                              ty == EDR_EVENT_FILE_WRITE ? &file_write_failure : NULL);
+  if (measure) edr_collector_measure(stage_start, &s_health.etw_read_resolve_samples,
+                                     &s_health.etw_read_resolve_ns);
+  if (unresolved) {
     if (ty == EDR_EVENT_FILE_WRITE) {
       /* A kernel pointer is not a path. Missing/ambiguous name lifetimes
        * cannot create a ransomware mutation or borrow the NameCreate actor. */
@@ -4786,7 +4874,11 @@ static void edr_collector_decode_mapped_event(PEVENT_RECORD event_record, EdrEve
     edr_pmfe_on_process_lifecycle_hint();
   }
   {
-    if (edr_tdh_build_sensor_interest_event(event_record, ty, tag, &interest_event)) {
+    if (measure) stage_start = edr_monotonic_ns();
+    int decoded = edr_tdh_build_sensor_interest_event(event_record, ty, tag, &interest_event);
+    if (measure) edr_collector_measure(stage_start, &s_health.etw_read_interest_samples,
+                                      &s_health.etw_read_interest_ns);
+    if (decoded) {
       have_network_interest = is_network;
       have_interest = 1;
       if (!is_network && ty != EDR_EVENT_PROCESS_CREATE && ty != EDR_EVENT_PROCESS_TERMINATE) {
@@ -4962,7 +5054,10 @@ static void edr_collector_decode_mapped_event(PEVENT_RECORD event_record, EdrEve
                                 ave_dom[0] ? ave_dom : NULL);
   }
 
+  if (measure) stage_start = edr_monotonic_ns();
   int published = edr_event_bus_try_push(s_bus, &slot);
+  if (measure) edr_collector_measure(stage_start, &s_health.etw_read_publish_samples,
+                                    &s_health.etw_read_publish_ns);
   if (have_interest) edr_validation_trace_interest(&interest_event, (int64_t)timestamp_ns,
       "event_bus", published ? "published" : "rejected");
   if (!published) {
@@ -4992,6 +5087,8 @@ static void edr_collector_decode_mapped_event(PEVENT_RECORD event_record, EdrEve
  * decoder, including its source-only gate and event-bus publication. */
 void edr_collector_file_io_test_reset(EdrEventBus *bus) {
   s_bus = bus;
+  s_etw_read_sequence = 0;
+  atomic_store_explicit(&s_etw_cost_until_ms, 0u, memory_order_relaxed);
   edr_agent_self_capture_identity();
   memset(&s_health, 0, sizeof(s_health));
   memset(s_pid_cache, 0, sizeof(s_pid_cache));
@@ -5001,6 +5098,12 @@ void edr_collector_file_io_test_reset(EdrEventBus *bus) {
   edr_collector_file_key_cache_reset();
   edr_policy_canary_reset();
   s_policy_canary_test_now_ns = 0u;
+}
+
+void edr_collector_file_io_test_monitor(const EdrConfig *cfg) {
+  s_collector_cfg = cfg;
+  (void)edr_collector_refresh_diagnostic_lease();
+  s_collector_cfg = NULL;
 }
 
 void edr_collector_file_io_test_canary_clock(uint64_t processing_ns) {
@@ -5353,6 +5456,10 @@ static ULONG edr_enable_trace_provider(TRACEHANDLE session, const GUID *guid) {
 
 static ULONG edr_enable_providers(TRACEHANDLE session, const EdrConfig *cfg) {
   memset(&s_health, 0, sizeof(s_health));
+  s_health.etw_session_generation = (uint64_t)InterlockedIncrement64(&s_etw_generation);
+  s_health.etw_session_start_ns = edr_unix_ns();
+  s_etw_read_sequence = 0;
+  (void)edr_collector_refresh_diagnostic_lease();
   /* The FileKey gate intentionally outlives ETW-session restart.  Rehydrate
    * its latched capability view after resetting per-session counters; a new
    * session must not make a previously unsafe FileRead path look healthy. */
@@ -5514,7 +5621,7 @@ EdrError edr_collector_start(EdrEventBus *bus, const EdrConfig *cfg) {
 
   s_bus = bus;
   s_collector_cfg = cfg;
-  edr_ps4104_reassembler_init(&s_ps4104_reassembler);
+  edr_ps_4104_init();
   edr_agent_self_capture_identity();
   memset(s_pid_cache, 0, sizeof(s_pid_cache));
   s_pid_cache_next = 0u;
@@ -5782,11 +5889,17 @@ int edr_collector_get_health(EdrCollectorHealth *out_health) {
   edr_network_trace_flush();
   *out_health = s_health;
   edr_collector_disposition_snapshot(out_health);
-  if (s_collector_cfg && s_collector_cfg->health_monitor.enabled &&
-      strcmp(s_collector_cfg->health_monitor.profile, "diagnostic") == 0 &&
-      (!s_collector_cfg->health_monitor.expires_at_unix_ms ||
-       (uint64_t)time(NULL) * 1000ULL < s_collector_cfg->health_monitor.expires_at_unix_ms))
+  if (edr_collector_refresh_diagnostic_lease()) {
     edr_collector_file_object_history_snapshot(out_health);
+    EdrA44Stats stats;
+    if (edr_a44_get_stats(&stats) == 0 && stats.active_threads) {
+      out_health->etw_decode_capacity = stats.queue_capacity;
+      out_health->etw_decode_depth = stats.current_depth;
+      out_health->etw_decode_peak = stats.queue_depth_max;
+      out_health->etw_decode_queue_rejections = stats.dropped_total;
+      out_health->etw_decode_sync_fallbacks = stats.backoff_sync_total;
+    }
+  }
   edr_collector_file_read_metadata_gate_copy_health(out_health);
   /* Historical self-fuse fields stay zero for health-wire compatibility;
    * event-derived descendant suppression and its fuse no longer exist. */
@@ -5801,11 +5914,15 @@ int edr_collector_get_health(EdrCollectorHealth *out_health) {
     memset(prop_buf, 0, sizeof(prop_buf));
     qprop->Wnode.BufferSize = (ULONG)sizeof(prop_buf);
     qprop->LoggerNameOffset = (ULONG)sizeof(EVENT_TRACE_PROPERTIES);
-    if (ControlTraceW(s_session_handle, g_session_name, qprop,
-                      EVENT_TRACE_CONTROL_QUERY) == ERROR_SUCCESS) {
+    out_health->etw_query_error = (uint32_t)ControlTraceW(
+        s_session_handle, g_session_name, qprop, EVENT_TRACE_CONTROL_QUERY);
+    if (out_health->etw_query_error == ERROR_SUCCESS) {
+      out_health->etw_loss_available = 1;
       out_health->etw_events_lost = (uint64_t)qprop->EventsLost;
       out_health->etw_buffers_lost = (uint64_t)qprop->RealTimeBuffersLost;
     }
+  } else if (out_health->etw_session_generation) {
+    out_health->etw_query_error = ERROR_INVALID_HANDLE;
   }
   memset(&si, 0, sizeof(si));
   edr_sensor_interest_get_status(&si);

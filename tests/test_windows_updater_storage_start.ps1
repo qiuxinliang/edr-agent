@@ -36,8 +36,14 @@ Add-Type -TypeDefinition @'
 using System; using System.IO; using System.Threading;
 public class PublicStorageProbe {
   public static int Main(string[] a) {
-    if(a.Length!=5 || a[0]!="--storage-space-preflight" || a[1]!="--config" || a[3]!="--output")return 2;
+    if(a.Length!=5 || a[1]!="--config" || a[3]!="--output")return 2;
     string mode=File.ReadAllText(a[2]);
+    if(a[0]=="--baseline-rollback-preflight"){
+      if(mode=="encrypted")return 13;
+      if(mode=="unreadable")return 14;
+      File.WriteAllText(a[4],mode=="ok"?"0":"1");return 0;
+    }
+    if(a[0]!="--storage-space-preflight")return 2;
     if(mode=="reject")return 12;
     if(mode=="timeout")Thread.Sleep(30000);
     if(mode=="absent")return 0;
@@ -58,6 +64,13 @@ public static class StorageFixtureClock {
   }
 }
 '@
+  foreach ($fixtureInput in @('encrypted','unreadable','bad','ok')) {
+    [IO.File]::WriteAllText($config,$fixtureInput)
+    $caught=$false
+    try { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyBaseline }
+    catch { $caught=$true }
+    Check ($caught -eq ($fixtureInput -ne 'ok')) ('legacy_learning_'+$fixtureInput)
+  }
   foreach($mode in @('service','scheduled_task')) {
     foreach($fixtureInput in @('reject','absent','bad')) {
       [IO.File]::WriteAllText($config,$fixtureInput);$script:starts=0;$caught=$false

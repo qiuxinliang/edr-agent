@@ -8,6 +8,7 @@
 #include "edr/behavior_alert_emit.h"
 #include "edr/correlation_engine.h"
 #include "edr/config.h"
+#include "../config/config_atomic.h"
 #include "edr/deep_collector.h"
 #include "edr/detection_mode.h"
 #include "edr/event_bus.h"
@@ -31,10 +32,12 @@
 #include "edr/attack_surface_report.h"
 #include "edr/collector.h"
 #include "collector_health_json.h"
+#include "etw_loss.h"
 #include "evidence_cache_health_json.h"
 #include "queue_retention_health_json.h"
 #include "edr/command.h"
 #include "edr/command_executor.h"
+#include "edr/command_util.h"
 #include "edr/response_capability_manifest.h"
 #include "edr/agent_update_command.h"
 #include "edr/agent_update_manifest.h"
@@ -688,22 +691,9 @@ static int edr_agent_verify_policy_response(const EdrConfig *cfg, const char *qu
   return edr_agent_verify_config_headers(cfg, queue_db_path, tmp, headers, reason, reason_cap);
 }
 
-static int edr_agent_replace_file(const char *src, const char *dst) {
-  if (!src || !src[0] || !dst || !dst[0]) {
-    return -1;
-  }
-#ifdef _WIN32
-  if (MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-    return 0;
-  }
-  return -1;
-#else
-  return rename(src, dst);
-#endif
-}
-
 struct EdrAgent {
   EdrEventBus *event_bus;
+  EdrEtwLossCursor etw_loss;
   char *config_path;
   EdrConfig cfg;
   struct {
@@ -914,15 +904,14 @@ static void edr_agent_write_toml_string(FILE *fp, const char *key, const char *v
 }
 
 static int edr_agent_write_config_snapshot(const char *path, const EdrConfig *cfg) {
-  char tmp_path[1100];
+  char tmp_path[2304];
   FILE *fp;
   EdrConfig check;
   EdrError ce;
   if (!path || !path[0] || !cfg) {
     return -1;
   }
-  snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
-  fp = fopen(tmp_path, "wb");
+  fp = edr_config_atomic_open(path, tmp_path, sizeof(tmp_path));
   if (!fp) {
     return -1;
   }
@@ -1061,16 +1050,12 @@ static int edr_agent_write_config_snapshot(const char *path, const EdrConfig *cf
   fprintf(fp, "\n[webshell_detector]\n");
   fprintf(fp, "enabled = %s\n", cfg->webshell_detector.enabled ? "true" : "false");
   edr_agent_write_toml_string(fp, "roots", cfg->webshell_detector.roots);
-  fclose(fp);
+  if (ferror(fp) || fflush(fp)) return edr_config_atomic_finish(fp, tmp_path, path, 1);
 
   memset(&check, 0, sizeof(check));
   ce = edr_config_load(tmp_path, &check);
   edr_config_free_heap(&check);
-  if (ce != EDR_OK) {
-    (void)remove(tmp_path);
-    return -1;
-  }
-  return edr_agent_replace_file(tmp_path, path);
+  return edr_config_atomic_finish(fp, tmp_path, path, ce != EDR_OK);
 }
 
 static void edr_agent_apply_config_recovery_safe_mode(EdrConfig *cfg) {
@@ -1377,7 +1362,7 @@ static void AVE_CALL edr_agent_on_behavior_alert(const AVEBehaviorAlert *alert, 
   }
   /* AVE 裁决回灌：Windows 上注入/凭证转储由 AVE 引擎内部多事件推理得出裁决，不以离散
    * 事件流经 process_one_slot。此处仅在这两类高价值裁决（低频、高置信）时：
-   *   1) 对该 pid 提升自适应采集 —— 使其后续 net/file 事件被采集门放行，跨引擎关联
+   *   1) 对已核实的进程代际提升自适应采集，使其后续 net/file 事件可获额外准入，跨引擎关联
    *      （注入后外联 / 凭证转储后外联）方能拿到第二步事件；
    *   2) 把信号回灌关联引擎（经无锁 pending 环，实际入表在预处理线程）。
    * 非命中裁决零额外开销（两次位与判断）；不新增采集、无新线程、不碰 ETW 热路径。 */
@@ -1394,6 +1379,8 @@ static void AVE_CALL edr_agent_on_behavior_alert(const AVEBehaviorAlert *alert, 
     if (!edr_correlation_inject_feedback_enabled()) {
       return;
     }
+    EdrLiveProcessGeneration generation =
+        edr_correlation_ave_generation(alert->pid, alert->timestamp_ns);
     if (bf & EDR_AVE_BEH_INJECTION_MASK) {
       const char *tech = (bf & AVE_BEH_HOLLOW_PROCESS)         ? "hollowing"
                          : (bf & AVE_BEH_REFLECTIVE_LOAD)      ? "reflective"
@@ -1402,8 +1389,9 @@ static void AVE_CALL edr_agent_on_behavior_alert(const AVEBehaviorAlert *alert, 
                          : (bf & AVE_BEH_ALLOC_EXEC_REMOTE)    ? "alloc_exec"
                          : (bf & AVE_BEH_MODULE_STOMP)         ? "module_stomp"
                                                                : "generic";
-      edr_adaptive_collection_raise(4, "R-CORR-INJECT", alert->pid, 0u, alert->process_name);
-      edr_correlation_note_injection(alert->pid, alert->process_name, alert->timestamp_ns, tech);
+      edr_adaptive_collection_raise_for_generation(4, "R-CORR-INJECT", &generation);
+      edr_correlation_note_injection_for_generation(alert->pid, &generation, alert->process_name,
+                                                   alert->timestamp_ns, tech);
     }
     if (bf & EDR_AVE_BEH_CREDACCESS_MASK) {
       /* 凭证转储 → 合成凭证访问信号，接入 R-CORR-CRED-EXFIL-001（凭证访问后外联）。
@@ -1412,7 +1400,7 @@ static void AVE_CALL edr_agent_on_behavior_alert(const AVEBehaviorAlert *alert, 
                           : (bf & AVE_BEH_NTDS_ACCESS) ? "ntds"
                           : (bf & AVE_BEH_SAM_DUMP)    ? "sam_dump"
                                                        : "cred_access";
-      edr_adaptive_collection_raise(4, "R-CORR-CRED", alert->pid, 0u, alert->process_name);
+      edr_adaptive_collection_raise_for_generation(4, "R-CORR-CRED", &generation);
       edr_correlation_note_cred_access(alert->pid, alert->process_name, alert->timestamp_ns, ctech);
     }
   }
@@ -1781,7 +1769,7 @@ static int edr_agent_capability_manifest_json(const EdrAgent *agent,
                          (command_enabled_env && command_enabled_env[0] == '1') ||
                          (command_dangerous_env && command_dangerous_env[0] == '1');
   const int response_command_build = windows_native || inventory_native;
-  char response_command_capability[1024];
+  char response_command_capability[2048];
   if (edr_response_capability_manifest_json(response_command_build, dangerous_policy,
                                             response_command_capability,
                                             sizeof(response_command_capability)) < 0) {
@@ -1831,9 +1819,10 @@ static int edr_agent_capability_manifest_json(const EdrAgent *agent,
   int memory_command_build = windows_native || velo_policy;
   const char *allow_unsigned = getenv("EDR_COMMAND_ALLOW_UNSIGNED");
   int signing_policy = !(allow_unsigned && allow_unsigned[0] == '1');
-  int signing_key_configured = agent &&
+  int public_key_configured = agent &&
       (agent->cfg.command.signing_public_key_pem[0] ||
        agent->cfg.command.signing_public_key_path[0]);
+  int signing_key_configured = public_key_configured;
   if (!signing_key_configured) {
     const char *legacy_key = getenv("EDR_COMMAND_SIGNING_KEY");
     signing_key_configured = legacy_key && legacy_key[0];
@@ -1850,11 +1839,30 @@ static int edr_agent_capability_manifest_json(const EdrAgent *agent,
         "\"policy_enabled\":true,\"runtime_status\":\"idle\"},");
   }
 #endif
+  if (windows_native && dangerous_policy && edr_command_dangerous_enabled() &&
+      signing_build && signing_policy && signing_key_configured &&
+      edr_ingest_http_case_original_ready()) {
+    size_t used = strlen(response_command_capability);
+    snprintf(response_command_capability + used, sizeof(response_command_capability) - used,
+        "\"collect_case_original_v1\":{\"code_supported\":true,\"build_supported\":true,"
+        "\"policy_enabled\":true,\"runtime_status\":\"idle\"},");
+  }
   int window_build = sqlite_build && signing_build;
   int window_policy = agent && edr_command_rtq_readonly_enabled() && signing_policy;
   const char *window_runtime = !window_build ? "unavailable" : !window_policy ? "disabled" :
       signing_key_configured && evidence_status && evidence_status->db_open &&
       http_rt && http_rt->alert_window_transport_ready ? "healthy" : "unavailable";
+  /* Do not offer paging to an old or disabled history store. A lazy reopen
+   * requires a verified, existing store and the same protected transport. */
+  char history_capability[256] = "";
+  if (windows_native && public_key_configured && !strcmp(window_runtime, "healthy") && evidence_status &&
+      (evidence_status->ordinary_history_open || evidence_status->ordinary_history_idle)) {
+    snprintf(history_capability, sizeof(history_capability),
+             "\"" EDR_ORDINARY_HISTORY_COMMAND "\":{\"code_supported\":true,\"build_supported\":true,"
+             "\"policy_enabled\":true,\"runtime_status\":\"%s\",\"history_edges_v1\":true%s},",
+             evidence_status->ordinary_history_open ? "healthy" : "idle",
+             evidence_status->p0_script_available ? ",\"p0_script_v1\":true,\"p0_script_trigger_v1\":true" : "");
+  }
   char agent_update_script[4096];
   EdrAgentUpdateRuntimeInfo agent_update_info;
   (void)edr_agent_update_get_runtime_info(&agent_update_info, agent_update_script, sizeof(agent_update_script));
@@ -1976,6 +1984,7 @@ static int edr_agent_capability_manifest_json(const EdrAgent *agent,
       "\"result_delivery_renewal\":{\"code_supported\":true,\"build_supported\":%s,\"policy_enabled\":true,\"runtime_status\":\"%s\"},"
       "\"rtq_execute\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":%s,\"runtime_status\":\"healthy\"},"
       "\"" EDR_ALERT_WINDOW_COMMAND "\":{\"code_supported\":true,\"build_supported\":%s,\"policy_enabled\":%s,\"runtime_status\":\"%s\",\"window_gap_detail_v1\":true,\"coverage_gaps_v1\":true},"
+      "%s"
       "\"parent_context_query_v1\":{\"code_supported\":true,\"build_supported\":%s,\"policy_enabled\":%s,\"runtime_status\":\"%s\"},"
       "\"rtq_registry\":{\"code_supported\":true,\"build_supported\":%s,\"policy_enabled\":%s,\"runtime_status\":\"%s\"},"
       "\"rtq_eventlog\":{\"code_supported\":true,\"build_supported\":%s,\"policy_enabled\":%s,\"runtime_status\":\"%s\"},"
@@ -2039,6 +2048,7 @@ static int edr_agent_capability_manifest_json(const EdrAgent *agent,
       signing_build ? "true" : "false", !signing_build ? "unavailable" : signing_key_configured ? "healthy" : "degraded",
       rtq_policy ? "true" : "false",
       window_build ? "true" : "false", window_policy ? "true" : "false", window_runtime,
+      history_capability,
       sqlite_build ? "true" : "false", rtq_policy ? "true" : "false", parent_context_runtime,
       windows_native ? "true" : "false", rtq_policy ? "true" : "false", windows_native ? "healthy" : "unavailable",
       windows_native ? "true" : "false", rtq_policy ? "true" : "false", windows_native ? "healthy" : "unavailable",
@@ -2650,7 +2660,6 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
 #endif
   if (agent && agent->cfg.agent.tenant_id[0] && agent->cfg.agent.endpoint_id[0] &&
       strcmp(agent->cfg.agent.endpoint_id, "auto") != 0) {
-    static uint64_t s_gap_prev_etw_lost;
     static uint64_t s_gap_prev_bus_dropped;
     static int64_t s_gap_prev_poll_ns;
     static int s_gap_audit_recorded;
@@ -2660,13 +2669,18 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
         : (int64_t)time(NULL) * 1000000000LL;
     int64_t gap_from_ns = s_gap_prev_poll_ns > 0 && s_gap_prev_poll_ns <= gap_now_ns
         ? s_gap_prev_poll_ns : gap_now_ns;
-    uint64_t etw_total_lost = ch.etw_events_lost + ch.etw_buffers_lost;
-    if (etw_total_lost > s_gap_prev_etw_lost) {
-      (void)edr_local_evidence_cache_record_coverage_gap(
-          "etw_session", "etw_buffer_loss", agent->cfg.agent.tenant_id,
-          agent->cfg.agent.endpoint_id, 0u, 0u, 0u, gap_from_ns, gap_now_ns,
-          etw_total_lost - s_gap_prev_etw_lost, 1, "");
-      s_gap_prev_etw_lost = etw_total_lost;
+    EdrEtwLossCursor next_etw = agent->etw_loss;
+    int64_t etw_from_ns;
+    int etw_exact;
+    uint64_t etw_count = edr_etw_loss_observe(
+        &next_etw, &ch, gap_now_ns, &etw_from_ns, &etw_exact);
+    if (!etw_count || edr_local_evidence_cache_record_coverage_gap(
+            "etw_session", "etw_buffer_loss", agent->cfg.agent.tenant_id,
+            agent->cfg.agent.endpoint_id, 0u, 0u, 0u, etw_from_ns, gap_now_ns,
+            etw_count, etw_exact, "") == 0) {
+      agent->etw_loss = next_etw;
+    } else {
+      fprintf(stderr, "[health] ETW coverage gap not persisted, retaining last successful sample\n");
     }
     if (ch.queue_dropped > s_gap_prev_bus_dropped) {
       (void)edr_local_evidence_cache_record_coverage_gap(
@@ -2867,8 +2881,8 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
                                       sizeof(queue_retention_json)) != 0)
     snprintf(queue_retention_json, sizeof(queue_retention_json), "{\"accounting_available\":false}");
   edr_storage_queue_enforcement_terminal_get_metrics(&terminal_journal_metrics);
-  if (edr_local_evidence_cache_context_ref_write_sources_json(
-          context_ref_sources_json, sizeof(context_ref_sources_json)) < 0) {
+  if (edr_local_evidence_cache_context_ref_write_sources_json_from_status(
+          &evidence_status, context_ref_sources_json, sizeof(context_ref_sources_json)) < 0) {
     snprintf(context_ref_sources_json, sizeof(context_ref_sources_json), "{}");
   }
   char evidence_health_json[EDR_EVIDENCE_HEALTH_JSON_BYTES];
@@ -2877,22 +2891,26 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
     fprintf(stderr, "[engine-health] cache snapshot formatting failed\n");
     snprintf(evidence_health_json, sizeof(evidence_health_json), "{}");
   }
-  char local_baseline_health_json[256];
+  char local_baseline_health_json[384];
   {
     EdrLocalBaselineRuntimeStats lb_st;
     if (edr_local_baseline_runtime_get_stats(&lb_st) == 0) {
       snprintf(local_baseline_health_json, sizeof(local_baseline_health_json),
                "{\"state\":\"%s\",\"warmup_ready\":%s,\"evaluated_count\":%llu,"
-               "\"matured_count\":%llu,\"anomaly_count\":%llu}",
+               "\"matured_count\":%llu,\"anomaly_count\":%llu,"
+               "\"sidecar_open\":%s,\"sidecar_encrypted\":%s}",
                edr_local_baseline_state_name(lb_st.state),
                lb_st.warmup_ready ? "true" : "false",
                (unsigned long long)lb_st.evaluated_count,
                (unsigned long long)lb_st.matured_count,
-               (unsigned long long)lb_st.anomaly_count);
+               (unsigned long long)lb_st.anomaly_count,
+               lb_st.sidecar_open ? "true" : "false",
+               lb_st.sidecar_encrypted ? "true" : "false");
     } else {
       snprintf(local_baseline_health_json, sizeof(local_baseline_health_json),
                "{\"state\":\"UNINITIALIZED\",\"warmup_ready\":false,"
-               "\"evaluated_count\":0,\"matured_count\":0,\"anomaly_count\":0}");
+               "\"evaluated_count\":0,\"matured_count\":0,\"anomaly_count\":0,"
+               "\"sidecar_open\":false,\"sidecar_encrypted\":false}");
     }
   }
   if (strcmp(health_profile, "diagnostic") != 0) {
@@ -3029,7 +3047,9 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
         "\"metadata_gate\":{\"healthy\":%s,\"reason\":\"%s\",\"staged\":%llu,\"coalesced\":%llu,\"enqueue_attempts\":%llu,\"queue_rejected\":%llu,\"durable_successes\":%llu,\"durable_failures\":%llu,\"retry_attempts\":%llu,\"paused_events\":%llu,\"epoch_restart_attempts\":%llu,\"epoch_restart_successes\":%llu,\"epoch_restart_failures\":%llu,\"recovery_episodes\":%llu,\"post_reset_recovery\":{\"bindings\":%llu,\"failures\":%llu,\"reason\":\"%s\"}},"
         "\"kernel_file_start_key\":{\"requested\":%s,\"enabled\":%s,"
         "\"enable_failures\":%llu,\"reason\":\"%s\"}},"
-        "\"process_identity\":{\"missing_create\":%llu,\"collector_cache_hits\":%llu,"
+        "\"process_identity\":{\"audit_seen\":%llu,\"audit_before_kernel\":%llu,\"audit_merged\":%llu,"
+        "\"audit_missing\":%llu,\"audit_backpressure\":%llu,\"kernel_backpressure\":%llu,"
+        "\"missing_create\":%llu,\"collector_cache_hits\":%llu,"
         "\"collector_cache_misses\":%llu,\"snapshot_hits\":%llu,\"snapshot_misses\":%llu,"
         "\"snapshot_rejects\":%llu,\"exit_invalid\":%llu,\"exit_duplicate\":%llu,\"exit_conflict\":%llu,"
         "\"pending_exits\":%u,\"pending_exits_stored\":%llu,\"pending_exits_applied\":%llu,"
@@ -3268,6 +3288,12 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
         ch.kernel_file_start_key_enabled ? "true" : "false",
         (unsigned long long)ch.kernel_file_start_key_enable_failures,
         ch.kernel_file_start_key_reason[0] ? ch.kernel_file_start_key_reason : "not_requested",
+        (unsigned long long)process_coalescer_metrics.audit_seen,
+        (unsigned long long)process_coalescer_metrics.audit_before_kernel,
+        (unsigned long long)process_coalescer_metrics.audit_merged,
+        (unsigned long long)process_coalescer_metrics.audit_missing,
+        (unsigned long long)process_coalescer_metrics.security_backpressure,
+        (unsigned long long)process_coalescer_metrics.kernel_backpressure,
         (unsigned long long)ch.process_create_missing_identity,
         (unsigned long long)ch.process_identity_cache_hits,
         (unsigned long long)ch.process_identity_cache_misses,
@@ -3730,7 +3756,9 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
       "\"metadata_gate\":{\"healthy\":%s,\"reason\":\"%s\",\"staged\":%llu,\"coalesced\":%llu,\"enqueue_attempts\":%llu,\"queue_rejected\":%llu,\"durable_successes\":%llu,\"durable_failures\":%llu,\"retry_attempts\":%llu,\"paused_events\":%llu,\"epoch_restart_attempts\":%llu,\"epoch_restart_successes\":%llu,\"epoch_restart_failures\":%llu,\"recovery_episodes\":%llu,\"post_reset_recovery\":{\"bindings\":%llu,\"failures\":%llu,\"reason\":\"%s\"}},"
       "\"kernel_file_start_key\":{\"requested\":%s,\"enabled\":%s,"
       "\"enable_failures\":%llu,\"reason\":\"%s\"}},"
-      "\"process_identity\":{\"missing_create\":%llu,\"collector_cache_hits\":%llu,"
+      "\"process_identity\":{\"audit_seen\":%llu,\"audit_before_kernel\":%llu,\"audit_merged\":%llu,"
+      "\"audit_missing\":%llu,\"audit_backpressure\":%llu,\"kernel_backpressure\":%llu,"
+      "\"missing_create\":%llu,\"collector_cache_hits\":%llu,"
       "\"collector_cache_misses\":%llu,\"snapshot_hits\":%llu,\"snapshot_misses\":%llu,"
       "\"snapshot_rejects\":%llu,\"cache_entries\":%u,\"cache_puts\":%llu,"
       "\"cache_updates\":%llu,\"cache_put_rejects\":%llu,\"cache_exits\":%llu,\"cache_evictions\":%llu,"
@@ -4054,6 +4082,12 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
       ch.kernel_file_start_key_enabled ? "true" : "false",
       (unsigned long long)ch.kernel_file_start_key_enable_failures,
       ch.kernel_file_start_key_reason[0] ? ch.kernel_file_start_key_reason : "not_requested",
+      (unsigned long long)process_coalescer_metrics.audit_seen,
+      (unsigned long long)process_coalescer_metrics.audit_before_kernel,
+      (unsigned long long)process_coalescer_metrics.audit_merged,
+      (unsigned long long)process_coalescer_metrics.audit_missing,
+      (unsigned long long)process_coalescer_metrics.security_backpressure,
+      (unsigned long long)process_coalescer_metrics.kernel_backpressure,
       (unsigned long long)ch.process_create_missing_identity,
       (unsigned long long)ch.process_identity_cache_hits,
       (unsigned long long)ch.process_identity_cache_misses,

@@ -56,7 +56,16 @@ typedef struct {
   float static_heur_score;               /* 轻量静态信誉/熵启发式 [0, 1] */
   uint8_t signer_trusted;                /* 1=可信代码签名链，0=未签名/不可信 */
   uint8_t maintenance_or_signed_update;  /* 1=24h 内合法软件更新或 IT 维护窗 */
+  uint8_t parent_query_only; /* A subsequent action is not another process start. */
 } EdrBaselineObservation;
+
+/* First failed recovery condition, distinct from entering the frozen state. */
+typedef enum {
+  EDR_BASELINE_RESET_NONE = 0,
+  EDR_BASELINE_RESET_HARD_IOA,
+  EDR_BASELINE_RESET_UNTRUSTED,
+  EDR_BASELINE_RESET_SCORE
+} EdrBaselineReset;
 
 typedef struct {
   float total_score;
@@ -68,6 +77,8 @@ typedef struct {
   uint8_t drift_triggered;
   uint8_t hard_prior_shortcircuit;
   uint8_t admitted_to_staging;
+  uint8_t staging_full; /* Eligible but refused to preserve pending samples. */
+  EdrBaselineReset recovery_reset;
 } EdrBaselineVerdict;
 
 typedef struct EdrLocalBaselineEngine EdrLocalBaselineEngine;
@@ -77,8 +88,15 @@ void edr_local_baseline_destroy(EdrLocalBaselineEngine *eng);
 
 size_t edr_local_baseline_memory_bytes(void);
 size_t edr_local_baseline_v1_memory_bytes(void);
+size_t edr_local_baseline_v2_memory_bytes(void);
+/* Both checkpoint readers rebuild derived occupancy after integrity validation. */
+void edr_local_baseline_recount_staging(EdrLocalBaselineEngine *eng);
 uint64_t edr_local_baseline_hash_normalized(const char *s);
 const char *edr_local_baseline_state_name(EdrBaselineState state);
+float edr_local_baseline_last_adwin_delta(const EdrLocalBaselineEngine *eng);
+float edr_local_baseline_adwin_threshold(const EdrLocalBaselineEngine *eng);
+float edr_local_baseline_last_pht_stat(const EdrLocalBaselineEngine *eng);
+const char *edr_local_baseline_last_drift_reason(const EdrLocalBaselineEngine *eng);
 
 /* 评估一条行为观测并按抗投毒门控决定是否进入 Staging 队列 */
 void edr_local_baseline_evaluate(EdrLocalBaselineEngine *eng,
@@ -92,13 +110,14 @@ void edr_local_baseline_evaluate_with_delay(EdrLocalBaselineEngine *eng,
 /* 推进成熟度队列：将已满 Staging 成熟期的样本正式合入在线基线 */
 size_t edr_local_baseline_mature_staging(EdrLocalBaselineEngine *eng, int64_t now_ns);
 
-/* 主机爆发 P0/P1 告警时立即回滚清空最近回滚窗内 Staging 与影子基线 */
+/* 清除回滚窗口内尚未成熟的样本。已即时学习的预热样本不在暂存队列内。 */
 size_t edr_local_baseline_rollback_on_alert(EdrLocalBaselineEngine *eng, int64_t now_ns);
 size_t edr_local_baseline_rollback_on_alert_window(EdrLocalBaselineEngine *eng,
                                                    int64_t now_ns,
                                                    int64_t rollback_window_ns);
 
 EdrBaselineState edr_local_baseline_get_state(const EdrLocalBaselineEngine *eng);
+uint32_t edr_local_baseline_frozen_streak(const EdrLocalBaselineEngine *eng, int64_t *since_ns);
 uint32_t edr_local_baseline_matured_samples(const EdrLocalBaselineEngine *eng);
 
 /* 独立 Sidecar 原子检查点持久化（临时文件 + rename，带 magic/version/FNV-64 完整性校验） */

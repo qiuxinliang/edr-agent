@@ -33,6 +33,7 @@
 #include "edr/ingest_http.h"
 #include "edr/local_evidence_cache.h"
 #include "edr/local_baseline_sidecar.h"
+#include "edr/hash_blocklist.h"
 #include "edr/resource.h"
 #include "edr/self_protect.h"
 #include "edr/watchdog.h"
@@ -49,6 +50,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_WIN32) && defined(EDR_HAVE_SQLITE)
+#include <sqlite3.h>
+#endif
 
 #ifndef _WIN32
 static EdrAgent *g_agent_for_sig;
@@ -491,6 +496,22 @@ static int edr_agent_run_main(const char *config) {
     }
     edr_config_free_heap(&logging_config);
   }
+#if defined(_WIN32) && defined(EDR_HAVE_SQLITE)
+#if defined(SQLITE_CONFIG_STMTJRNL_SPILL)
+  /* Set the Windows Agent's process-wide threshold before the first SQLite
+   * connection. Fanout statements can reuse pages dirtied by earlier owners.
+   * Larger statement journals still spill to disk. Other platforms keep
+   * their VFS defaults (macOS rejected 258304-byte spill writes). */
+  int spill_rc = sqlite3_config(SQLITE_CONFIG_STMTJRNL_SPILL, 120 * 1024);
+  if (spill_rc != SQLITE_OK) {
+    fprintf(stderr, "[storage] SQLite statement journal threshold unavailable (rc=%d); "
+                    "continuing with existing SQLite settings\n", spill_rc);
+  }
+#else
+  fprintf(stderr, "[storage] SQLite statement journal threshold unsupported by this build; "
+                  "continuing with existing SQLite settings\n");
+#endif
+#endif
   EdrAgent *agent = edr_agent_create();
   if (!agent) {
     return 1;
@@ -612,6 +633,7 @@ static int edr_agent_run_main(const char *config) {
       const char *cohort = (ac && ac->local_baseline.cohort_tag[0]) ? ac->local_baseline.cohort_tag : "default";
       edr_local_baseline_runtime_apply_config(ac);
       (void)edr_local_baseline_runtime_init(b_ref, cohort);
+      (void)edr_hash_blocklist_init(NULL);
     }
   }
   edr_command_bind_config(edr_agent_get_config(agent));
@@ -915,6 +937,24 @@ int main(int argc, char **argv) {
   edr_response_forensic_register_worker();
   if(argc>=2 && !strcmp(argv[1],EDR_FORENSIC_WORKER_ARG))
     return argc==3 ? edr_forensic_io_worker_main(argv[2]) : 2;
+  if (argc >= 2 && !strcmp(argv[1], "--baseline-rollback-preflight")) {
+    if (argc != 6 || strcmp(argv[2], "--config") || !argv[3][0] ||
+        strcmp(argv[4], "--output") || !argv[5][0]) return 2;
+    EdrConfig cfg = {0};
+    int rc = -1;
+    if (edr_config_load(argv[3], &cfg) == EDR_OK) {
+      const char *path = getenv("EDR_EVIDENCE_CACHE_PATH");
+      if (!path || !path[0]) path = cfg.offline.evidence_cache_path;
+      rc = edr_baseline_legacy_preflight(path);
+    }
+    edr_config_free_heap(&cfg);
+    if (rc) {
+      fprintf(stderr, "legacy rollback blocked: learning checkpoint %s\n",
+              rc > 0 ? "requires a compatible reader" : "cannot be verified");
+      return rc > 0 ? 13 : 14;
+    }
+    return edr_storage_preflight_write_result(argv[5], 0);
+  }
   if (argc >= 2 && !strcmp(argv[1], "--storage-space-preflight"))
     return edr_storage_space_preflight_main(argc, argv);
   if (argc>=2 && !strcmp(argv[1],"--queue-recover-v1"))

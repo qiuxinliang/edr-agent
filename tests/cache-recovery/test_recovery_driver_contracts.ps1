@@ -774,6 +774,17 @@ Start-Sleep -Milliseconds 300
     Checked ($ctx.diagnostic.matches.Count -eq 0) 'join_v3_partial_line_not_projected';PublicAppend ([string][char]10);ReadStopLogSlice $ctx 7
     Checked ($ctx.diagnostic.matches.Count -eq 1 -and $ctx.diagnostic.matches[0].version -eq 3) 'join_v3_partial_completed_once';CloseStopLogContext $ctx
     Checked ([Text.Encoding]::UTF8.GetByteCount($joinV3MaxLine) -lt 4096) 'join_v3_fixed_line_inside_original_limit'
+    # v5 keeps the existing phase and sample bounds, with explicit slots through 151.
+    $joinV5Sites=@('0')*152
+    foreach($id in 138,142,151){$joinV5Sites[$id]='1'}
+    $joinV5Line='[preprocess] worker join samples version=5 interval_ms=10 samples=3 capped=0 phase_hits='+($joinSamplePhases -join ',')+' callsite_hits='+($joinV5Sites -join ',')
+    ResetPublicLog;$ctx=PublicLogContext;PublicAppend ($joinV5Line+[char]10);ReadStopLogSlice $ctx 1
+    $v5=$ctx.diagnostic.matches[0]
+    Checked ($v5.version -eq 5 -and $v5.callsite_hits.Count -eq 152 -and $v5.callsite_hits[138] -eq 1 -and $v5.callsite_hits[142] -eq 1 -and $v5.callsite_hits[151] -eq 1) 'join_v5_extended_sites'
+    CloseStopLogContext $ctx
+    foreach($bad in @($joinV5Line.Replace('version=5','version=4'),$joinV5Line.Replace('version=5','version=6'),$joinV5Line.Replace('samples=3','samples=2'),($joinV5Line+',0'),$joinV5Line.Substring(0,$joinV5Line.Length-2))){
+      ResetPublicLog;$ctx=PublicLogContext;PublicAppend ($bad+[char]10);Fails {ReadStopLogSlice $ctx 1} 'stop_log_numeric_shape';CloseStopLogContext $ctx
+    }
     # v4 adds only guarded-autocheckpoint envelopes 135..137. Old 241
     # source-owned checks remain unchanged, including rejected wrong tuples.
     $joinV4Phases=@('0')*13;$joinV4Phases[3]='3'

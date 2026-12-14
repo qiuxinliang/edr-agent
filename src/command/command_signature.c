@@ -34,6 +34,10 @@ int edr_command_signature_verify(const char *cmd_id, const char *cmd_type, const
     if (!ok) { snprintf(reason, reason_cap, "invalid command sigv2 signature"); return 0; }
     return 1;
   }
+  if (sm && strstr(sm->idempotency_key, "|sigv2|")) {
+    snprintf(reason, reason_cap, "malformed command sigv2 signature");
+    return 0;
+  }
   char configured_public_key[4096]; int has_public_key = command_public_key_pem(configured_public_key, sizeof(configured_public_key));
   const char *accept_legacy = getenv("EDR_COMMAND_ACCEPT_LEGACY_HMAC");
   if (required && has_public_key && !(accept_legacy && accept_legacy[0] == '1')) { snprintf(reason, reason_cap, "missing command sigv2 signature"); return 0; }

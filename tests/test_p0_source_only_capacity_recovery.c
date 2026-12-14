@@ -1,6 +1,7 @@
 /* Real producer + SQLite regression. Only authenticated-IR readiness and
  * unrelated action/network consumers are isolated. No installed Agent data. */
 #include "edr/behavior_record.h"
+#include "edr/adaptive_collection.h"
 #include "edr/behavior_alert_emit.h"
 #include "edr/behavior_proto.h"
 #include "edr/egress_batch_policy.h"
@@ -80,9 +81,8 @@ int edr_p0_rule_ir_artifact_healthy(char *reason,size_t cap) {
   if(reason && cap) reason[0]=0;
   return 1;
 }
-void edr_adaptive_collection_raise(int severity,const char *rule,uint32_t pid,
-    uint32_t parent,const char *name) {
-  (void)severity;(void)rule;(void)pid;(void)parent;(void)name;
+void edr_adaptive_collection_raise(int severity,const char *rule,const EdrBehaviorRecord *record) {
+  (void)severity;(void)rule;(void)record;
   assert(!"source-only capacity recovery cannot emit an alert");
 }
 void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) { (void)r; }

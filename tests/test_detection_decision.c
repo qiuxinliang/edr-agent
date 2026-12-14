@@ -768,6 +768,22 @@ static void test_detection_context_preserves_multibyte_field(void) {
   cJSON_Delete(root);
 }
 
+static void test_detection_context_escape_round_trip(void) {
+  EdrBehaviorRecord r;
+  EdrDetectionDecision d;
+  init(&r);
+  const char input[] = "c:\\lab\\\"quoted\"\t\r\n\x01\x1f\xe6\xb5\x8b\xf0\x9f\x90\xbe";
+  memcpy(r.cmdline, input, sizeof(input));
+  edr_detection_decision_evaluate(&r, &d);
+  cJSON *root = parse_context(&r);
+  cJSON *process = context_object(root, "process", NULL);
+  cJSON *cmd = cJSON_GetObjectItemCaseSensitive(process, "cmdline");
+  assert(cJSON_IsString(cmd) && strcmp(cmd->valuestring, input) == 0);
+  assert(!strcmp(r.cmdline, input));
+  assert(strstr(r.detection_context, "\\u0009\\u000d\\u000a\\u0001\\u001f") != NULL);
+  cJSON_Delete(root);
+}
+
 static void test_detection_context_invalid_utf8_is_explicitly_omitted(void) {
   EdrBehaviorRecord r;
   EdrDetectionDecision d;
@@ -942,7 +958,29 @@ static void test_connection_scope_and_loopback_alert(void) {
   assert(strstr(d.reason, "remote_fetch_intent") != NULL);
 }
 
+static void test_missing_write_target_never_inherits_writer(void) {
+  EdrBehaviorRecord r;
+  EdrDetectionDecision d;
+  for (int limited = 0; limited <= 1; limited++) {
+    for (int self = 0; self <= 1; self++) {
+      init(&r);
+      r.type = EDR_EVENT_FILE_WRITE;
+      strcpy(r.exe_path, "C:\\apps\\writer.exe");
+      if (self) strcpy(r.file_path, r.exe_path);
+      if (limited) r.cmdline[0] = (char)0xff; /* force the validated JSON projection */
+      edr_detection_decision_evaluate(&r, &d);
+      cJSON *root = parse_context(&r);
+      cJSON *actor = cJSON_GetObjectItemCaseSensitive(context_object(root, "process", NULL), "path");
+      cJSON *target = cJSON_GetObjectItemCaseSensitive(context_object(root, "file", NULL), "path");
+      assert(cJSON_IsString(actor) && !strcmp(actor->valuestring, r.exe_path));
+      assert(cJSON_IsString(target) && !strcmp(target->valuestring, r.file_path));
+      cJSON_Delete(root);
+    }
+  }
+}
+
 int main(void) {
+  test_missing_write_target_never_inherits_writer();
   test_priority_is_not_detection_evidence();
   test_connection_scope_and_loopback_alert();
   test_regsvr32_remote_combo_high();
@@ -973,6 +1011,7 @@ int main(void) {
   test_ransom_control_threshold_context();
   test_detection_context_preserves_long_fields_below_total_limit();
   test_detection_context_preserves_multibyte_field();
+  test_detection_context_escape_round_trip();
   test_detection_context_invalid_utf8_is_explicitly_omitted();
   test_detection_context_worst_case_record_omits_whole_fields();
   test_detection_context_allocation_failure_is_explicit();

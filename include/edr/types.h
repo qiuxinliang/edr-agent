@@ -96,6 +96,19 @@ enum {
   EDR_REG_NAME_CONFLICT = 3,
   EDR_REG_NAME_LOSS = 4
 };
+#ifdef __linux__
+typedef struct {
+  uint32_t pid, parent_pid;
+  uint32_t effective_uid, login_uid, parent_effective_uid;
+  bool has_effective_uid, has_login_uid, has_parent_effective_uid;
+} EdrLinuxAuditUserObservation;
+#endif
+#define EDR_LINUX_FORK_CREATOR_NAME_CAP 256u
+#define EDR_LINUX_FORK_CREATOR_SOURCE "linux_audit_fork_creator"
+#define EDR_LINUX_FORK_CREATOR_RULE_ID "R-WS-LINUX-EXEC-001"
+
+#define EDR_EVENT_ID_CAP 48u
+
 typedef struct {
   uint8_t data[EDR_MAX_EVENT_PAYLOAD];
   uint32_t size;
@@ -121,9 +134,18 @@ typedef struct {
   uint64_t process_token_snapshot_creation_filetime_100ns;
   uint32_t process_token_snapshot_pid;
 #ifdef __linux__
-  /* One sched_process_exec observation of both group leaders, carried outside
-   * the text payload. start_boottime is nanoseconds since this kernel boot. */
+  /* Collector-attested Linux lifetimes, carried outside the text payload.
+   * eBPF uses task start_boottime; auditd uses validated live /proc start
+   * ticks converted to nanoseconds since this boot. */
   uint64_t linux_child_start_ns, linux_parent_start_ns, linux_boot_epoch_s;
+  /* A stat-only observation at fork establishes lifetime, and has no
+   * procfs observation of the executable installed by the later exec. */
+  bool linux_audit_birth_only;
+  EdrLinuxAuditUserObservation linux_audit_users;
+  /* Executable basename in the uniquely associated successful fork audit.
+   * This is creator evidence at birth and carries no process start key. */
+  char linux_audit_fork_creator[EDR_LINUX_FORK_CREATOR_NAME_CAP];
+  char linux_audit_fork_event_id[EDR_EVENT_ID_CAP];
   uint16_t linux_process_chain_depth;
   uint8_t linux_process_chain_depth_complete;
   uint8_t linux_process_chain_depth_present;
@@ -147,9 +169,18 @@ typedef struct {
   /* Collector-owned inotify object observation; never a writer identity. */
   uint8_t is_linux_inotify_object;
 #endif
-  /* Only the Security 4657 builder supplies this independent of ETW1. */
+#ifdef __linux__
+  /* Collector-owned successful mutation of a regular audit PATH object. */
+  uint8_t linux_audit_mutation;
+#endif
+  /* Collector-private facts for mutually exclusive event types. The 4104
+   * single-record fast path must not take space from the script preview. */
   union {
     EdrRegistryTransition registry_transition;
+    struct {
+      uint64_t timestamp_ns, start_key, creation_filetime_100ns;
+      uint32_t pid;
+    } ps4104_single;
 #ifdef EDR_ENABLE_FILE_WRITE_HISTORY_PILOT
     EdrFileWriteRequest file_write_request;
 #endif
@@ -161,5 +192,12 @@ _Static_assert(offsetof(EdrEventSlot, registry_name_observation) == 4100u,
                "registry observation occupies existing slot padding");
 _Static_assert(offsetof(EdrEventSlot, timestamp_ns) == 4104u, "slot ABI unchanged");
 #endif
+
+enum {
+  EDR_LINUX_AUDIT_MUTATION_NONE,
+  EDR_LINUX_AUDIT_MUTATION_TRUNCATE,
+  EDR_LINUX_AUDIT_MUTATION_RENAME,
+  EDR_LINUX_AUDIT_MUTATION_UNLINK
+};
 
 #endif

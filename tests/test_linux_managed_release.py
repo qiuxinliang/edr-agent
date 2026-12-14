@@ -77,6 +77,43 @@ class ManagedLinuxReleaseTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exactly"):
             prepare(native, "arm64", self.root / "missing", self.source)
 
+    def test_portable_runtime_is_bound_to_the_package(self):
+        python = "runtime/bin/python3"
+        openssl = "runtime/bin/openssl"
+        stdlib = "runtime/lib/python3.11/encodings/__init__.py"
+        empty_module = "runtime/lib/python3.11/email/mime/__init__.py"
+
+        def add_runtime(data, modes):
+            for name in (python, openssl):
+                data[name] = data["edr_agent"]
+                modes[name] = stat.S_IFREG | 0o755
+            data[stdlib] = b"# fixture\n"
+            data[empty_module] = b""
+
+        output = self.root / "portable"
+        manifest = prepare(self.fixture("amd64", add_runtime), "amd64", output, self.source)
+        package = output / manifest["artifacts"][1]["name"]
+        with zipfile.ZipFile(package) as archive:
+            self.assertTrue({python, openssl, stdlib} <= set(archive.namelist()))
+            self.assertEqual(b"", archive.read(empty_module))
+        self.assertEqual(hashlib.sha256(package.read_bytes()).hexdigest(),
+                         manifest["artifacts"][0]["update"]["runtime_identity_sha256"])
+
+        cases = (
+            lambda data, modes: data.pop(openssl),
+            lambda data, modes: data.update({"runtime/lib/../bin/openssl": b"x"}),
+            lambda data, modes: modes.update({python: stat.S_IFREG | 0o777}),
+            lambda data, modes: data.update({"runtime/lib/libc.so.6": data[python]}),
+            lambda data, modes: data.update({"runtime/lib/python3.11/encodings": b"x"}),
+        )
+        for index, edit in enumerate(cases):
+            def bad_runtime(data, modes):
+                add_runtime(data, modes)
+                edit(data, modes)
+
+            with self.subTest(index=index), self.assertRaises(ValueError):
+                prepare(self.fixture("amd64", bad_runtime), "amd64", self.root / f"bad-{index}", self.source)
+
     def test_rejects_path_symlink_nonexecutable_and_tenant_config(self):
         cases = (
             (lambda data, modes: data.update({"../outside": b"x"}), "exactly"),

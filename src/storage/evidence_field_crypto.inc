@@ -8,6 +8,7 @@
 #define EDR_HAVE_FIELD_AES_GCM 1
 #endif
 #if !defined(_WIN32)
+#include <fcntl.h>
 #include <sys/stat.h>
 #endif
 
@@ -18,12 +19,9 @@ static struct {
   uint64_t encrypt_truncations;
 } s_field_crypto;
 
-static struct {
-  int loaded;
-  uint64_t agent_epoch;
-  uint64_t committed_seq;
-  char chain_sha256[65];
-} s_evidence_anchor;
+/* After a failed compare-and-set, do not publish a stale cached head as
+ * available or attach pending records to a different predecessor. */
+static int s_anchor_recheck;
 
 static void evidence_crypto_anchor_close_locked(void) {
   memset(s_field_crypto.key, 0, sizeof(s_field_crypto.key));
@@ -31,6 +29,8 @@ static void evidence_crypto_anchor_close_locked(void) {
   s_field_crypto.integrity_failures = 0u;
   s_field_crypto.encrypt_truncations = 0u;
   memset(&s_evidence_anchor, 0, sizeof(s_evidence_anchor));
+  memset(&s_unpublished_anchor, 0, sizeof(s_unpublished_anchor));
+  s_anchor_recheck = 0;
 }
 
 #if defined(EDR_HAVE_FIELD_AES_GCM)
@@ -69,7 +69,24 @@ static int evidence_field_crypto_enabled(void) {
 }
 
 #if defined(EDR_HAVE_FIELD_AES_GCM)
-static int evidence_field_crypto_ensure_key_locked(void) {
+/* A missing file is not permission to rotate the key of existing protected
+ * scripts. No key creation on a read, failed open, or ambiguous inventory. */
+static int evidence_field_key_can_create(int allow_create) {
+  if (!allow_create || errno != ENOENT || !s_db) return 0;
+  sqlite3_stmt *st = NULL;
+  int rc = sqlite3_prepare_v2(s_db, "SELECT 1 FROM sqlite_master WHERE type='table' "
+                              "AND name='p0_script_evidence'", -1, &st, NULL);
+  if (rc == SQLITE_OK) rc = sqlite3_step(st);
+  sqlite3_finalize(st);
+  if (rc != SQLITE_ROW) return rc == SQLITE_DONE;
+  st = NULL;
+  rc = sqlite3_prepare_v2(s_db, "SELECT 1 FROM p0_script_evidence LIMIT 1", -1, &st, NULL);
+  if (rc == SQLITE_OK) rc = sqlite3_step(st);
+  sqlite3_finalize(st);
+  return rc == SQLITE_DONE;
+}
+
+static int evidence_field_crypto_load_key_locked(int allow_create) {
   if (s_field_crypto.key_state != 0) return s_field_crypto.key_state;
   const char *hex = getenv("EDR_EVIDENCE_FIELD_KEY_HEX");
   if (hex && hex[0] != '\0') {
@@ -91,7 +108,8 @@ static int evidence_field_crypto_ensure_key_locked(void) {
   if (rf) {
     uint8_t blob[4096];
     size_t n = fread(blob, 1, sizeof(blob), rf);
-    fclose(rf);
+    if (ferror(rf) || !feof(rf)) n = 0;
+    if (fclose(rf)) n = 0;
     DATA_BLOB in_blob = {(DWORD)n, blob};
     DATA_BLOB out_blob = {0, NULL};
     if (n > 0u && CryptUnprotectData(&in_blob, NULL, NULL, NULL, NULL, 0, &out_blob)) {
@@ -108,25 +126,23 @@ static int evidence_field_crypto_ensure_key_locked(void) {
     s_field_crypto.key_state = -1;
     return -1;
   }
-#if defined(EDR_HAVE_FIELD_AES_GCM)
-  if (RAND_bytes(s_field_crypto.key, 32) == 1) {
+  if (evidence_field_key_can_create(allow_create) && RAND_bytes(s_field_crypto.key, 32) == 1) {
     DATA_BLOB in_blob = {32u, s_field_crypto.key};
     DATA_BLOB out_blob = {0, NULL};
     if (CryptProtectData(&in_blob, L"edr-evidence-field-key", NULL, NULL, NULL,
                          CRYPTPROTECT_LOCAL_MACHINE, &out_blob)) {
-      FILE *wf = fopen(key_path, "wb");
-      if (wf) {
-        (void)fwrite(out_blob.pbData, 1, out_blob.cbData, wf);
-        fclose(wf);
+      HANDLE file = CreateFileA(key_path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+      int saved = 0;
+      if (file != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        saved = WriteFile(file, out_blob.pbData, out_blob.cbData, &written, NULL) &&
+                written == out_blob.cbData && FlushFileBuffers(file);
+        if (!CloseHandle(file)) saved = 0;
       }
       LocalFree(out_blob.pbData);
-      s_field_crypto.key_state = 1;
-      return 1;
+      if (saved) return s_field_crypto.key_state = 1;
     }
   }
-#endif
-  s_field_crypto.key_state = -1;
-  return -1;
 #else
   char key_path[sizeof(s_status.path) + 16];
   snprintf(key_path, sizeof(key_path), "%s.key", s_status.path);
@@ -134,7 +150,8 @@ static int evidence_field_crypto_ensure_key_locked(void) {
   if (rf) {
     char buf[80] = {0};
     size_t n = fread(buf, 1, sizeof(buf) - 1u, rf);
-    fclose(rf);
+    if (ferror(rf) || !feof(rf)) n = 0;
+    if (fclose(rf)) n = 0;
     while (n > 0u && (buf[n - 1u] == '\n' || buf[n - 1u] == '\r' || buf[n - 1u] == ' ')) {
       buf[--n] = '\0';
     }
@@ -145,34 +162,70 @@ static int evidence_field_crypto_ensure_key_locked(void) {
     s_field_crypto.key_state = -1;
     return -1;
   }
-#if defined(EDR_HAVE_FIELD_AES_GCM)
-  if (RAND_bytes(s_field_crypto.key, 32) == 1) {
-    FILE *wf = fopen(key_path, "wb");
-    if (wf) {
+  if (evidence_field_key_can_create(allow_create) && RAND_bytes(s_field_crypto.key, 32) == 1) {
+    int fd = open(key_path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd >= 0) {
       char khex[65];
       hex_encode_bytes(s_field_crypto.key, 32u, khex);
-      fprintf(wf, "%s\n", khex);
-      fclose(wf);
-      (void)chmod(key_path, 0600);
-      s_field_crypto.key_state = 1;
-      return 1;
+      khex[64] = '\n';
+      int saved = write(fd, khex, sizeof(khex)) == (ssize_t)sizeof(khex) && fsync(fd) == 0;
+      OPENSSL_cleanse(khex, sizeof(khex));
+      if (close(fd)) saved = 0;
+      if (saved) return s_field_crypto.key_state = 1;
     }
   }
 #endif
+  OPENSSL_cleanse(s_field_crypto.key, sizeof(s_field_crypto.key));
+  set_error("evidence field key unavailable; existing ciphertext preserved");
   s_field_crypto.key_state = -1;
   return -1;
-#endif
+}
+
+static int evidence_field_crypto_ensure_key_locked(void) {
+  return evidence_field_crypto_load_key_locked(1);
 }
 #endif
 
+/* Only move an existing byte cut on well-formed input. Do not repair
+ * malformed source bytes or reinterpret authenticated historical fields. */
+static size_t evidence_field_prefix(const char *text, size_t len, size_t limit) {
+  if (len <= limit) return len;
+  if (edr_utf8_text_valid(text, len)) {
+    while (limit && ((unsigned char)text[limit] & 0xc0u) == 0x80u) --limit;
+  }
+  return limit;
+}
+
+static void evidence_field_copy_text(char *out, size_t cap, const char *text) {
+  size_t len = evidence_field_prefix(text, strlen(text), cap - 1u);
+  memcpy(out, text, len);
+  out[len] = '\0';
+}
+
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+#include "../../tests/ordinary_history_preview_trial.h"
+/* Only the private trial may seal an absent preview or request the binary
+ * result. The nonce, field AAD, key, length bound and GCM tag are shared. */
+static int trial_field_encrypt_locked(const char *field_name, uint64_t host_seq,
+                                      const char *tenant_id, const char *endpoint_id,
+                                      const char *plaintext, char *out, size_t cap,
+                                      int seal_empty, int *packed_bytes) {
+  if (packed_bytes) *packed_bytes = 0;
+#else
 static int evidence_field_encrypt_locked(const char *field_name, uint64_t host_seq,
                                          const char *tenant_id, const char *endpoint_id,
                                          const char *plaintext, char *out, size_t cap) {
+#endif
   if (!out || cap == 0u) return -1;
   out[0] = '\0';
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+  if ((seal_empty || packed_bytes) && (!plaintext || !evidence_field_crypto_enabled())) return -1;
+  if (!seal_empty && (!plaintext || !plaintext[0])) return 0;
+#else
   if (!plaintext || !plaintext[0]) return 0;
+#endif
   if (!evidence_field_crypto_enabled()) {
-    snprintf(out, cap, "%s", plaintext);
+    evidence_field_copy_text(out, cap, plaintext);
     return 0;
   }
 #if !defined(EDR_HAVE_FIELD_AES_GCM)
@@ -185,11 +238,14 @@ static int evidence_field_encrypt_locked(const char *field_name, uint64_t host_s
   if (evidence_field_crypto_ensure_key_locked() != 1) return -1;
   size_t pt_len = strlen(plaintext);
   if (pt_len > 2048u) {
-    pt_len = 2048u;
+    pt_len = evidence_field_prefix(plaintext, pt_len, 2048u);
     s_field_crypto.encrypt_truncations++;
   }
   uint8_t iv[12], tag[16], ct[2048];
   if (RAND_bytes(iv, sizeof(iv)) != 1) return -1;
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+  if (seal_empty && s_preview.level) field_name = "cmdline.preview.zstd.v1";
+#endif
   char aad[256];
   int aad_len = snprintf(aad, sizeof(aad), "edr.oh.v1|%s|%s|%llu|%s",
                          tenant_id ? tenant_id : "", endpoint_id ? endpoint_id : "",
@@ -198,6 +254,15 @@ static int evidence_field_encrypt_locked(const char *field_name, uint64_t host_s
 
   EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
   if (!ctx) return -1;
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+  uint8_t preview[HP_HEADER + ZSTD_COMPRESSBOUND(HP_LIMIT)];
+  if (seal_empty && !trial_preview_encode(&plaintext, &pt_len, preview)) {
+    EVP_CIPHER_CTX_free(ctx);
+    OPENSSL_cleanse(preview, sizeof(preview));
+    set_error("trial preview encode failed");
+    return -1;
+  }
+#endif
   int len = 0, ct_len = 0, ok = 1;
   if (EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) != 1 ||
       EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, sizeof(iv), NULL) != 1 ||
@@ -215,8 +280,21 @@ static int evidence_field_encrypt_locked(const char *field_name, uint64_t host_s
     }
   }
   EVP_CIPHER_CTX_free(ctx);
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+  if (seal_empty && s_preview.level) OPENSSL_cleanse(preview, sizeof(preview));
+#endif
   if (!ok) return -1;
 
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+  if (packed_bytes) {
+    if ((size_t)ct_len != pt_len || sizeof(iv) + pt_len + sizeof(tag) > cap) return -1;
+    memcpy(out, iv, sizeof(iv));
+    memcpy(out + sizeof(iv), ct, pt_len);
+    memcpy(out + sizeof(iv) + pt_len, tag, sizeof(tag));
+    *packed_bytes = (int)(sizeof(iv) + pt_len + sizeof(tag));
+    return 0;
+  }
+#endif
   size_t needed = 7u + 24u + 1u + (size_t)ct_len * 2u + 1u + 32u + 1u;
   if (needed > cap) return -1;
   memcpy(out, "enc:v1:", 7u);
@@ -229,14 +307,36 @@ static int evidence_field_encrypt_locked(const char *field_name, uint64_t host_s
 #endif
 }
 
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+static int evidence_field_encrypt_locked(const char *field_name, uint64_t host_seq,
+                                         const char *tenant_id, const char *endpoint_id,
+                                         const char *plaintext, char *out, size_t cap) {
+  return trial_field_encrypt_locked(field_name, host_seq, tenant_id, endpoint_id, plaintext, out, cap, 0, NULL);
+}
+
+static int trial_field_decrypt_locked(const char *field_name, uint64_t host_seq,
+                                      const char *tenant_id, const char *endpoint_id,
+                                      const char *stored, char *out, size_t cap, int sealed_empty);
 static int evidence_field_decrypt_locked(const char *field_name, uint64_t host_seq,
                                          const char *tenant_id, const char *endpoint_id,
                                          const char *stored, char *out, size_t cap) {
+  return trial_field_decrypt_locked(field_name, host_seq, tenant_id, endpoint_id, stored, out, cap, 0);
+}
+
+static int trial_field_decrypt_locked(const char *field_name, uint64_t host_seq,
+                                      const char *tenant_id, const char *endpoint_id,
+                                      const char *stored, char *out, size_t cap, int sealed_empty) {
+  if (sealed_empty && (!stored || strncmp(stored, "enc:v1:", 7u))) return -1;
+#else
+static int evidence_field_decrypt_locked(const char *field_name, uint64_t host_seq,
+                                         const char *tenant_id, const char *endpoint_id,
+                                         const char *stored, char *out, size_t cap) {
+#endif
   if (!out || cap == 0u) return -1;
   out[0] = '\0';
   if (!stored || !stored[0]) return 0;
   if (strncmp(stored, "enc:v1:", 7u) != 0) {
-    snprintf(out, cap, "%s", stored);
+    evidence_field_copy_text(out, cap, stored);
     return 0;
   }
 #if !defined(EDR_HAVE_FIELD_AES_GCM)
@@ -263,12 +363,19 @@ static int evidence_field_decrypt_locked(const char *field_name, uint64_t host_s
     return -1;
   }
   size_t ct_hex_len = (size_t)(c2 - ct_hex);
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+  if ((!sealed_empty && ct_hex_len == 0u) || (ct_hex_len & 1u) != 0u || ct_hex_len / 2u > 2048u) {
+#else
   if (ct_hex_len == 0u || (ct_hex_len & 1u) != 0u || ct_hex_len / 2u > 2048u) {
+#endif
     s_field_crypto.integrity_failures++;
     snprintf(out, cap, "[ENCRYPTED_INTEGRITY_ERROR]");
     return -1;
   }
   uint8_t iv[12], tag[16], ct[2048], pt[2049];
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+  if (sealed_empty && s_preview.level) field_name = "cmdline.preview.zstd.v1";
+#endif
   if (hex_decode_bytes(iv_hex, 24u, iv, sizeof(iv)) != 12 ||
       hex_decode_bytes(ct_hex, ct_hex_len, ct, sizeof(ct)) != (int)(ct_hex_len / 2u) ||
       hex_decode_bytes(c2 + 1u, 32u, tag, sizeof(tag)) != 16 ||
@@ -305,6 +412,17 @@ static int evidence_field_decrypt_locked(const char *field_name, uint64_t host_s
     }
   }
   EVP_CIPHER_CTX_free(ctx);
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+  if (sealed_empty) {
+    ok = ok && trial_preview_decode(pt, (size_t)pt_len, out, cap);
+    OPENSSL_cleanse(pt, sizeof(pt));
+    if (ok) return 0;
+    OPENSSL_cleanse(out, cap);
+    s_field_crypto.integrity_failures++;
+    set_error("trial preview authentication or decoding failed");
+    return -1;
+  }
+#endif
   if (!ok) {
     s_field_crypto.integrity_failures++;
     snprintf(out, cap, "[ENCRYPTED_INTEGRITY_ERROR]");
@@ -316,36 +434,47 @@ static int evidence_field_decrypt_locked(const char *field_name, uint64_t host_s
 #endif
 }
 
-static void evidence_anchor_ensure_loaded_locked(sqlite3 *db) {
-  if (s_evidence_anchor.loaded || !db) return;
-  char *err = NULL;
-  (void)sqlite3_exec(
-      db,
-      "CREATE TABLE IF NOT EXISTS evidence_anchor ("
-      "id INTEGER PRIMARY KEY CHECK (id=1),"
-      "agent_epoch INTEGER NOT NULL,"
-      "committed_seq INTEGER NOT NULL,"
-      "chain_sha256 TEXT NOT NULL);",
-      NULL, NULL, &err);
-  sqlite3_free(err);
-  memset(s_evidence_anchor.chain_sha256, '0', 64u);
-  s_evidence_anchor.chain_sha256[64] = '\0';
+static int evidence_anchor_ensure_loaded_locked(sqlite3 *db) {
+  if (s_evidence_anchor.loaded && !s_anchor_recheck) return 0;
   sqlite3_stmt *st = NULL;
-  if (sqlite3_prepare_v2(
-          db,
-          "SELECT agent_epoch, committed_seq, chain_sha256 FROM evidence_anchor WHERE id=1;",
-          -1, &st, NULL) == SQLITE_OK) {
-    if (sqlite3_step(st) == SQLITE_ROW) {
-      s_evidence_anchor.agent_epoch = (uint64_t)sqlite3_column_int64(st, 0);
-      s_evidence_anchor.committed_seq = (uint64_t)sqlite3_column_int64(st, 1);
-      const char *h = (const char *)sqlite3_column_text(st, 2);
-      if (h && strlen(h) == 64u) {
-        memcpy(s_evidence_anchor.chain_sha256, h, 65u);
-      }
+  EvidenceAnchor head = {0};
+  int rc = sqlite3_prepare_v2(db,
+      "SELECT agent_epoch,committed_seq,chain_sha256 FROM evidence_anchor WHERE id=1;",
+      -1, &st, NULL);
+  if (rc == SQLITE_OK) rc = sqlite3_step(st);
+  if (rc == SQLITE_ROW) {
+    const unsigned char *hash = sqlite3_column_type(st, 2) == SQLITE_TEXT ?
+        sqlite3_column_text(st, 2) : NULL;
+    if (sqlite3_column_type(st, 0) != SQLITE_INTEGER || sqlite3_column_int64(st, 0) < 0 ||
+        sqlite3_column_type(st, 1) != SQLITE_INTEGER || sqlite3_column_int64(st, 1) <= 0 ||
+        !hash || sqlite3_column_bytes(st, 2) != 64 ||
+        strspn((const char *)hash, "0123456789abcdef") != 64) {
+      rc = SQLITE_CORRUPT;
+    } else {
+      head.agent_epoch = (uint64_t)sqlite3_column_int64(st, 0);
+      head.committed_seq = (uint64_t)sqlite3_column_int64(st, 1);
+      memcpy(head.chain_sha256, hash, 64);
+      rc = sqlite3_step(st);
     }
-    sqlite3_finalize(st);
+  } else if (rc == SQLITE_DONE) {
+    memset(head.chain_sha256, '0', 64u);
   }
-  s_evidence_anchor.loaded = 1;
+  sqlite3_finalize(st);
+  if (rc != SQLITE_DONE) {
+    set_error("evidence anchor read failed or invalid");
+    return -1;
+  }
+  if (s_evidence_anchor.loaded &&
+      (head.agent_epoch != s_evidence_anchor.agent_epoch ||
+       head.committed_seq != s_evidence_anchor.committed_seq ||
+       strcmp(head.chain_sha256, s_evidence_anchor.chain_sha256))) {
+    set_error("evidence anchor predecessor changed; reopen required");
+    return -1;
+  }
+  s_anchor_recheck = 0;
+  head.loaded = 1;
+  s_evidence_anchor = head;
+  return 0;
 }
 
 static void evidence_anchor_compute_step(const char prev_hash[65], uint64_t epoch,
@@ -365,32 +494,59 @@ static void evidence_anchor_compute_step(const char prev_hash[65], uint64_t epoc
   }
 }
 
-static void evidence_anchor_persist_locked(sqlite3 *db) {
-  if (!db) return;
-  sqlite3_stmt *up = NULL;
-  if (sqlite3_prepare_v2(
-          db,
-          "INSERT OR REPLACE INTO evidence_anchor (id, agent_epoch, committed_seq, chain_sha256) "
-          "VALUES (1, ?1, ?2, ?3);",
-          -1, &up, NULL) == SQLITE_OK) {
-    sqlite3_bind_int64(up, 1, (sqlite3_int64)s_evidence_anchor.agent_epoch);
-    sqlite3_bind_int64(up, 2, (sqlite3_int64)s_evidence_anchor.committed_seq);
-    bind_text(up, 3, s_evidence_anchor.chain_sha256);
-    (void)sqlite3_step(up);
-    sqlite3_finalize(up);
+/* Guard the expected predecessor. Missing, changed or malformed rows may
+ * never be replaced with a freshly initialized chain. */
+static int evidence_anchor_store_locked(sqlite3 *db, const EvidenceAnchor *next) {
+  const EvidenceAnchor *old = &s_evidence_anchor;
+  if (!old->loaded || next->agent_epoch > INT64_MAX || next->agent_epoch < old->agent_epoch ||
+      next->committed_seq > INT64_MAX || next->committed_seq <= old->committed_seq) {
+    set_error("evidence anchor invalid advance");
+    return -1;
   }
+  sqlite3_stmt *st = NULL;
+  const char *sql = old->committed_seq ?
+      "UPDATE evidence_anchor SET agent_epoch=?1,committed_seq=?2,chain_sha256=?3 "
+      "WHERE id=1 AND agent_epoch=?4 AND committed_seq=?5 AND chain_sha256=?6;" :
+      "INSERT INTO evidence_anchor(id,agent_epoch,committed_seq,chain_sha256) VALUES(1,?1,?2,?3);";
+  int rc = sqlite3_prepare_v2(db, sql, -1, &st, NULL);
+  if (rc == SQLITE_OK) rc = sqlite3_bind_int64(st, 1, (sqlite3_int64)next->agent_epoch);
+  if (rc == SQLITE_OK) rc = sqlite3_bind_int64(st, 2, (sqlite3_int64)next->committed_seq);
+  if (rc == SQLITE_OK) rc = sqlite3_bind_text(st, 3, next->chain_sha256, -1, SQLITE_STATIC);
+  if (old->committed_seq) {
+    if (rc == SQLITE_OK) rc = sqlite3_bind_int64(st, 4, (sqlite3_int64)old->agent_epoch);
+    if (rc == SQLITE_OK) rc = sqlite3_bind_int64(st, 5, (sqlite3_int64)old->committed_seq);
+    if (rc == SQLITE_OK) rc = sqlite3_bind_text(st, 6, old->chain_sha256, -1, SQLITE_STATIC);
+  }
+  if (rc == SQLITE_OK) rc = sqlite3_step(st);
+  int changed = sqlite3_changes(db);
+  sqlite3_finalize(st);
+  if (rc != SQLITE_DONE || changed != 1) {
+    s_anchor_recheck = 1;
+    char error[sizeof(s_status.last_error)];
+    snprintf(error, sizeof(error), "evidence anchor write failed: sqlite=%d changed=%d", rc, changed);
+    set_error(error);
+    return -1;
+  }
+  return 0;
 }
 
-static void evidence_anchor_advance_locked(sqlite3 *db, uint64_t epoch, const char *event_id) {
-  if (!db) return;
-  evidence_anchor_ensure_loaded_locked(db);
-  if (epoch > s_evidence_anchor.agent_epoch) {
-    s_evidence_anchor.agent_epoch = epoch;
-  }
-  s_evidence_anchor.committed_seq++;
-  evidence_anchor_compute_step(s_evidence_anchor.chain_sha256,
-                               s_evidence_anchor.agent_epoch,
-                               s_evidence_anchor.committed_seq, event_id,
-                               s_evidence_anchor.chain_sha256);
-  evidence_anchor_persist_locked(db);
+static int evidence_anchor_flush_locked(sqlite3 *db) {
+  if (!s_unpublished_anchor.loaded) return 0;
+  if (!db || !sqlite3_get_autocommit(db) ||
+      evidence_anchor_ensure_loaded_locked(db) != 0 ||
+      evidence_anchor_store_locked(db, &s_unpublished_anchor) != 0) return -1;
+  s_evidence_anchor = s_unpublished_anchor;
+  s_unpublished_anchor.loaded = 0;
+  return 0;
+}
+
+static int evidence_anchor_stage_locked(sqlite3 *db, uint64_t epoch,
+                                        const char *event_id, EvidenceAnchor *next) {
+  if (evidence_anchor_ensure_loaded_locked(db) != 0) return -1;
+  *next = s_unpublished_anchor.loaded ? s_unpublished_anchor : s_evidence_anchor;
+  if (epoch > next->agent_epoch) next->agent_epoch = epoch;
+  ++next->committed_seq;
+  evidence_anchor_compute_step(next->chain_sha256, next->agent_epoch,
+                               next->committed_seq, event_id, next->chain_sha256);
+  return evidence_anchor_store_locked(db, next);
 }

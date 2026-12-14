@@ -20,6 +20,7 @@
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <assert.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,6 +47,15 @@ static void start_replay_executor(void) {
   assert(edr_command_executor_start() == 0);
 }
 
+static void replay_pause(void) {
+#ifdef _WIN32
+  Sleep(5);
+#else
+  struct timespec delay = {0, 5000000L};
+  nanosleep(&delay, NULL);
+#endif
+}
+
 /* Hold the normal active-command identity across admission and policy changes.
  * Both manual and background replay must leave that durable inbox untouched. */
 static void replay_held_command(const char *id, const EdrSoarCommandMeta *meta) {
@@ -63,12 +73,7 @@ static void replay_held_command(const char *id, const EdrSoarCommandMeta *meta) 
       fprintf(stderr, "signed command did not reach its durable terminal: %s\n", id);
       assert(0);
     }
-#ifdef _WIN32
-    Sleep(5);
-#else
-    struct timespec delay = {0, 5000000L};
-    nanosleep(&delay, NULL);
-#endif
+    replay_pause();
   }
 }
 
@@ -99,14 +104,19 @@ static void make_request(int64_t anchor) {
 
 /* Match cachedInvestigationTaskID's JSON array and 24-byte SHA-256 prefix.
  * Keep the synthetic UUID stable while deriving its time and task from this run. */
-static void make_investigation_ids(int64_t issued_ms, char request_id[80], char task_id[53]) {
+static void fixture_investigation_ids(int64_t issued_ms, const char *tenant, const char *alert,
+                                      char request_id[80], char task_id[53]) {
   char seed[256], digest[65];
   int n = snprintf(request_id, 80, "lcq1.%lld.69c92518-3a30-4201-a51a-081303e114bd", (long long)issued_ms);
   assert(n > 0 && n < 80);
-  n = snprintf(seed, sizeof(seed), "[\"edr.local-cache-investigation.v1\",\"t\",\"a\",\"synthetic-analyst\",\"%s\"]",
-               request_id);
+  n = snprintf(seed, sizeof(seed), "[\"edr.local-cache-investigation.v1\",\"%s\",\"%s\",\"synthetic-analyst\",\"%s\"]",
+               tenant, alert, request_id);
   assert(n > 0 && (size_t)n < sizeof(seed) && edr_sha256_hex((const uint8_t *)seed, (size_t)n, digest) == 0);
   assert(snprintf(task_id, 53, "lcq-%.48s", digest) == 52);
+}
+
+static void make_investigation_ids(int64_t issued_ms, char request_id[80], char task_id[53]) {
+  fixture_investigation_ids(issued_ms, "t", "a", request_id, task_id);
 }
 
 /* Materialize the owner, its actual edge and a recycled PID through the same
@@ -266,12 +276,28 @@ static void sign_command(EVP_PKEY *key, const char *id, EdrSoarCommandMeta *m) {
 static void private_transport(const char *base, EdrCommandStateRecord *r, EdrSoarCommandMeta *meta) {
   edr_ingest_http_configure(base,"t","test","synthetic-token","ep","test","ca.pem","client.pem",
                             "client.key","pem",NULL,NULL,"direct",NULL,NULL);
+  char command[sizeof(r->command_type)];
+  strcpy(command, r->command_type);
+  meta->result_finished_unix_ms = r->result_finished_unix_ms;
+  if (!strcmp(command, EDR_ORDINARY_HISTORY_COMMAND)) {
+    assert(edr_ingest_http_post_command_result_typed(r->command_id, command, meta, 1, 0, r->detail)
+           != EDR_INGEST_COMMAND_RESULT_OK);
+  }
   EdrRequestSigningConfig signing = {1, "synthetic-key", "c3ludGhldGlj"};
   edr_ingest_http_configure_request_signing(&signing);
-  meta->result_finished_unix_ms = r->result_finished_unix_ms;
   const int64_t first_finish = r->result_finished_unix_ms;
   for (int i = 0; i < 3; ++i) {
-    int rc = edr_ingest_http_post_command_result_typed(r->command_id,type,meta,1,0,r->detail);
+    int rc = edr_ingest_http_post_command_result_typed(r->command_id,command,meta,1,0,r->detail);
+    const char *denied = getenv("EDR_TEST_HISTORY_DENIAL_STATUS");
+    if (i == 0 && !strcmp(command, EDR_ORDINARY_HISTORY_COMMAND) && denied && *denied) {
+      int retryable = 1;
+      char error[256];
+      assert(!strcmp(denied, "401") || !strcmp(denied, "403"));
+      edr_ingest_http_get_last_command_result_delivery_error(error, sizeof(error), &retryable);
+      assert(rc == EDR_INGEST_COMMAND_RESULT_REJECTED && !retryable &&
+             !strncmp(error, "HTTP ", 5) && !strncmp(error + 5, denied, 3));
+      return;
+    }
     if (i == 2) {
       assert(rc == EDR_INGEST_COMMAND_RESULT_OK && edr_command_state_mark_reported(r) == 0);
     } else {
@@ -279,7 +305,7 @@ static void private_transport(const char *base, EdrCommandStateRecord *r, EdrSoa
       assert(edr_command_state_mark_report_retry(r,"synthetic receiver unavailable",first_finish) == 0);
       char id[sizeof(r->command_id)];
       strcpy(id,r->command_id);
-      assert(edr_command_state_begin(id,type,meta,NULL,r) == EDR_COMMAND_STATE_BEGIN_DUP_FINAL);
+      assert(edr_command_state_begin(id,command,meta,NULL,r) == EDR_COMMAND_STATE_BEGIN_DUP_FINAL);
       assert(r->report_pending && r->result_finished_unix_ms == first_finish);
     }
   }
@@ -303,11 +329,11 @@ static const char *fixture_string(const cJSON *object, const char *key) {
   return s;
 }
 
-static void ordered_go_receipt(const char *envelope_path, const char *transport_path) {
-  char wire[16384], options[4096], raw_payload[4097];
-  cJSON *job = fixture_object(envelope_path,wire,sizeof(wire));
-  cJSON *transport = fixture_object(transport_path,options,sizeof(options));
-  cJSON *request = fixture_object("payload.json",raw_payload,sizeof(raw_payload));
+/* Verify the exact bytes that Go signed. Re-encoding the payload would
+ * discard its original wire representation. The caller holds the ID until
+ * its synthetic input is ready, then uses the normal inbox replay. */
+static const char *admit_go_fixture(const cJSON *job, const cJSON *request, const char *raw_payload,
+                                    const char *command, EdrSoarCommandMeta *m) {
   const cJSON *env = cJSON_GetObjectItemCaseSensitive(job,"envelope");
   assert(cJSON_Compare(request,cJSON_GetObjectItemCaseSensitive(env,"payload"),1));
   const char *pub = fixture_string(job,"public_key_hex");
@@ -322,22 +348,44 @@ static void ordered_go_receipt(const char *envelope_path, const char *transport_
   assert(key);
   install_test_public_key(key);
   EVP_PKEY_free(key);
+  const char *id = fixture_string(env,"command_id"), *correlation = fixture_string(env,"soar_correlation_id");
+  const char *idem = fixture_string(env,"idempotency_key");
+  assert(!strcmp(fixture_string(env,"command_type"),command) && !strcmp(id,correlation));
+  assert(strlen(correlation)<sizeof(m->soar_correlation_id) && strlen(idem)<sizeof(m->idempotency_key));
+  strcpy(m->soar_correlation_id,correlation);
+  strcpy(m->idempotency_key,idem);
+  double issued = cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(env,"issued_at_unix_ms"));
+  assert(issued > 0 && issued < 9007199254740992.0 && issued == (double)(int64_t)issued);
+  assert(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(env,"deadline_ms")) == 60000);
+  m->issued_at_unix_ms = (int64_t)issued;
+  m->deadline_ms = 60000;
+  start_replay_executor();
+  assert(edr_command_cancel_begin(id));
+  assert(edr_command_receive_envelope(id,command,(const uint8_t *)raw_payload,strlen(raw_payload),m)==1);
+  return id;
+}
 
+static EdrCommandStateRecord *go_fixture_result(const char *id, const char *command, EdrSoarCommandMeta *m) {
+  replay_held_command(id, m);
+  EdrCommandStateRecord *r=calloc(1,sizeof(*r));
+  assert(r && edr_command_state_begin(id,command,m,NULL,r)==EDR_COMMAND_STATE_BEGIN_DUP_FINAL);
+  assert(r->execution_status==1 && !r->exit_code && r->report_pending && !r->report_policy_held);
+  return r;
+}
+
+static void configure_go_transport(const char *transport_path, const EdrConfig *cfg) {
+  char options[4096], user[128];
+  cJSON *transport = fixture_object(transport_path,options,sizeof(options));
   const char *url = fixture_string(transport,"base_url");
   unsigned port;
   int consumed = 0;
   assert(sscanf(url,"https://127.0.0.1:%u/api/v1%n",&port,&consumed)==1 &&
          consumed > 0 && (size_t)consumed==strlen(url) && port>0 && port<=65535);
-  const char *id = fixture_string(env,"command_id"), *correlation = fixture_string(env,"soar_correlation_id");
-  const char *idem = fixture_string(env,"idempotency_key");
-  assert(!strcmp(fixture_string(env,"command_type"),type) && !strcmp(id,correlation));
-  EdrConfig cfg = {0};
-  strcpy(cfg.agent.tenant_id,"t");
-  strcpy(cfg.agent.endpoint_id,"ep");
-  cfg.command.allow_rtq_readonly=1;
-  edr_command_bind_config(&cfg);
-  assert(test_env("EDR_COMMAND_STATE_DIR","command-state")==0);
-  edr_ingest_http_configure(url,"t","agent:ep",fixture_string(transport,"bearer"),"ep","test",
+  int n = snprintf(user, sizeof(user), "agent:%s", cfg->agent.endpoint_id);
+  assert(n > 0 && (size_t)n < sizeof(user));
+  /* A developer's relay settings must never redirect a loopback test. */
+  assert(!test_env("EDR_RELAY_URL", "") && !test_env("EDR_PROXY_MODE", "direct") && !test_env("EDR_PROXY_URL", ""));
+  edr_ingest_http_configure(url,cfg->agent.tenant_id,user,fixture_string(transport,"bearer"),cfg->agent.endpoint_id,"test",
       fixture_string(transport,"ca_file"),fixture_string(transport,"cert_file"),fixture_string(transport,"key_file"),
       "pem",NULL,NULL,"direct",NULL,NULL);
   edr_ingest_http_configure_control_transport_options(0,0,1);
@@ -348,33 +396,40 @@ static void ordered_go_receipt(const char *envelope_path, const char *transport_
   strcpy(signing.key_id,kid);
   strcpy(signing.secret,secret);
   edr_ingest_http_configure_request_signing(&signing);
+  cJSON_Delete(transport);
+}
+
+static void post_go_fixture(const EdrCommandStateRecord *r, EdrSoarCommandMeta *m) {
+  m->result_finished_unix_ms = r->result_finished_unix_ms;
+  assert(edr_ingest_http_post_command_result_typed(r->command_id, r->command_type, m,
+      r->execution_status, r->exit_code, r->detail) == EDR_INGEST_COMMAND_RESULT_OK);
+  assert(edr_command_state_mark_reported(r) == 0);
+}
+
+static void ordered_go_receipt(const char *envelope_path, const char *transport_path) {
+  char wire[16384], raw_payload[4097];
+  cJSON *job = fixture_object(envelope_path,wire,sizeof(wire));
+  cJSON *request = fixture_object("payload.json",raw_payload,sizeof(raw_payload));
+  EdrConfig cfg = {0};
+  strcpy(cfg.agent.tenant_id,"t");
+  strcpy(cfg.agent.endpoint_id,"ep");
+  cfg.command.allow_rtq_readonly=1;
+  edr_command_bind_config(&cfg);
+  assert(test_env("EDR_COMMAND_STATE_DIR","command-state")==0);
+  configure_go_transport(transport_path, &cfg);
   assert(edr_local_evidence_cache_open_with_policy("synthetic-cache.db",16,1,4)==0);
   char fact_id[65];
   record_evidence(strtoll(fixture_string(request,"source_time_ns"),NULL,10),fact_id);
   EdrSoarCommandMeta m={0};
-  assert(strlen(correlation)<sizeof(m.soar_correlation_id) && strlen(idem)<sizeof(m.idempotency_key));
-  strcpy(m.soar_correlation_id,correlation);
-  strcpy(m.idempotency_key,idem);
-  m.issued_at_unix_ms=(int64_t)cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(env,"issued_at_unix_ms"));
-  m.deadline_ms=(uint32_t)cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(env,"deadline_ms"));
-  assert(m.deadline_ms==60000);
-  start_replay_executor();
-  assert(edr_command_cancel_begin(id));
-  assert(edr_command_receive_envelope(id,type,(const uint8_t *)raw_payload,strlen(raw_payload),&m)==1);
-  replay_held_command(id, &m);
-  EdrCommandStateRecord *r=calloc(1,sizeof(*r));
-  assert(r && edr_command_state_begin(id,type,&m,NULL,r)==EDR_COMMAND_STATE_BEGIN_DUP_FINAL);
-  assert(r->execution_status==1 && !r->exit_code && r->report_pending && !r->report_policy_held);
+  const char *id = admit_go_fixture(job, request, raw_payload, type, &m);
+  EdrCommandStateRecord *r = go_fixture_result(id, type, &m);
   assert(strstr(r->detail,fact_id) && !strstr(r->detail,"51744"));
-  m.result_finished_unix_ms=r->result_finished_unix_ms;
-  assert(edr_ingest_http_post_command_result_typed(id,type,&m,1,0,r->detail)==0);
-  assert(edr_command_state_mark_reported(r)==0);
+  post_go_fixture(r, &m);
   assert(edr_command_executor_shutdown_timeout(1000));
   free(r);
   edr_local_evidence_cache_close();
   edr_command_bind_config(NULL);
   cJSON_Delete(request);
-  cJSON_Delete(transport);
   cJSON_Delete(job);
 }
 
@@ -438,7 +493,102 @@ static void signed_window_gap_detail(void) {
   edr_command_bind_config(NULL);
 }
 
+#include "ordinary_history_window_cases.h"
+#include "ordinary_history_v2_cases.h"
+#include "ordinary_history_edges_cases.h"
+#include "ordinary_history_dns_cases.h"
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+#include "ordinary_history_scope_manifest.h"
+#include "ordinary_history_script_delivery.h"
+#endif
+#include "ordinary_history_replay_cases.h"
+
+#ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
+#include "alert_window_overlap_cases.h"
+#endif
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+#include "ordinary_history_pair_cases.h"
+#endif
+
 int main(int argc, char **argv) {
+#ifdef EDR_TEST_HISTORY_SEGMENTS
+  if (argc == 2 && !strcmp(argv[1], "--history-v2-signed-scripts")) {
+    history_v2_signed_input(history_script_seed, 0);
+    return 0;
+  }
+  if (argc == 2 && !strcmp(argv[1], "--history-v2-script-pages")) {
+    history_script_pages();
+    return 0;
+  }
+  if (argc == 4 && !strcmp(argv[1], "--history-trial-pair")) {
+    history_trial_pair(argv[2], strtoll(argv[3], NULL, 10));
+    return 0;
+  }
+  if (argc == 4 && !strcmp(argv[1], "--history-trial-hold")) {
+    history_trial_hold(argv[2], strtoll(argv[3], NULL, 10));
+    return 0;
+  }
+  if (argc == 4 && !strcmp(argv[1], "--history-trial-scope")) {
+    history_trial_scope(argv[2], strtoll(argv[3], NULL, 10));
+    return 0;
+  }
+  if (argc == 4 && !strcmp(argv[1], "--history-trial-ingress")) {
+    history_trial_ingress(atoi(argv[2]), strtoll(argv[3], NULL, 10));
+    return 0;
+  }
+  if (argc == 2 && !strcmp(argv[1], "--history-trial-replay")) {
+    history_trial_replay_boundaries();
+    return 0;
+  }
+  if (argc == 2 && !strcmp(argv[1], "--history-trial-edges")) {
+    history_trial_edges();
+    return 0;
+  }
+  if (argc == 2 && (!strcmp(argv[1], "--history-trial-metadata") || !strcmp(argv[1], "--history-trial-format"))) {
+    history_trial_metadata(!strcmp(argv[1], "--history-trial-format"));
+    return 0;
+  }
+  if (argc == 2 && (!strcmp(argv[1], "--history-segment-pages") || !strcmp(argv[1], "--history-compact-pages") ||
+                    !strcmp(argv[1], "--history-direct-pages") || !strcmp(argv[1], "--history-direct-corrupt") ||
+                    !strcmp(argv[1], "--history-segment-corrupt"))) {
+    history_segment_pages(strstr(argv[1], "-direct-") ? 2 : !strcmp(argv[1], "--history-compact-pages"),
+                          strstr(argv[1], "-corrupt") != NULL);
+    return 0;
+  }
+#endif
+  if ((argc == 3 || argc == 4) && !strcmp(argv[1], "--history-v2-native-script")) {
+    if (argc == 4) assert(strlen(argv[3]) == 13 && strspn(argv[3], "0123456789") == 13);
+    history_native_script(argv[2], argc == 4 ? strtoll(argv[3], NULL, 10) : 0);
+    return 0;
+  }
+#ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
+  if (argc == 2 && !strcmp(argv[1], "--overlap")) {
+    overlap_test();
+    return 0;
+  }
+#endif
+  if (argc == 2 && !strcmp(argv[1], "--history-v2-windows")) {
+    history_v2_windows();
+    return 0;
+  }
+  if (argc == 2 && !strcmp(argv[1], "--history-v2-edges")) {
+    history_v2_edges();
+    return 0;
+  }
+  if (argc == 2 && (!strcmp(argv[1], "--history-v2-signed-input") ||
+                    !strcmp(argv[1], "--history-v2-signed-delivery"))) {
+    history_v2_signed_input(history_v2_seed, !strcmp(argv[1], "--history-v2-signed-delivery"));
+    return 0;
+  }
+  if ((argc == 2 && (!strcmp(argv[1], "--history-v2") || !strcmp(argv[1], "--history-v2-receipts"))) ||
+      (argc == 3 && !strcmp(argv[1], "--private-history-transport"))) {
+    test_ordinary_v2(argc == 3 ? argv[2] : NULL, !strcmp(argv[1], "--history-v2-receipts"));
+    return 0;
+  }
+  if (argc == 2 && (!strcmp(argv[1], "--history-window") || !strcmp(argv[1], "--history-page-trial"))) {
+    test_ordinary_history_window(!strcmp(argv[1], "--history-page-trial"));
+    return 0;
+  }
   if (argc == 2 && !strcmp(argv[1], "--gap-detail")) {
     signed_window_gap_detail();
     return 0;
@@ -1310,6 +1460,7 @@ int main(int argc, char **argv) {
   test_env("EDR_EVIDENCE_FIELD_ENCRYPT", "");
   test_env("EDR_EVIDENCE_FIELD_KEY_HEX", "");
 
+  history_dns_signed();
   edr_command_bind_config(NULL);
   puts("signed alert-window replay: owner miss and exact post connection, final egress verified, duplicate "
        "suppressed, readonly policy enforced");

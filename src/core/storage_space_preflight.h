@@ -13,6 +13,29 @@
 #include <unistd.h>
 #endif
 
+static int edr_storage_preflight_write_result(const char *output, uint64_t floor) {
+  char decimal[32];
+  int size = snprintf(decimal, sizeof(decimal), "%llu", (unsigned long long)floor);
+  if (size <= 0 || (size_t)size >= sizeof(decimal)) return 4;
+  /* Never overwrite a caller-selected path, follow a link, or expose config. */
+#ifdef _WIN32
+  HANDLE file = CreateFileA(output, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+  if (file == INVALID_HANDLE_VALUE) return 5;
+  DWORD written = 0;
+  int ok = WriteFile(file, decimal, (DWORD)size, &written, NULL) && written == (DWORD)size && FlushFileBuffers(file);
+  if (!CloseHandle(file)) ok = 0;
+  if (!ok) { DeleteFileA(output); return 5; }
+#else
+  int fd = open(output, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+  if (fd < 0) return 5;
+  int ok = write(fd, decimal, (size_t)size) == size && fsync(fd) == 0;
+  if (close(fd)) ok = 0;
+  if (!ok) { unlink(output); return 5; }
+#endif
+  return 0;
+}
+
 /* Explicit local operation only. No Agent init, store maintenance, migration,
  * enrollment, collection, or network. Existing owner's normal lock protects
  * its read/calibration; the JSONL is never appended or compacted here. */
@@ -65,26 +88,7 @@ static int edr_storage_space_preflight_body(int argc, char **argv) {
   if(floor>9007199254740991ULL) {
     fprintf(stderr,"storage preflight: artifact reservation unavailable\n");return 4;
   }
-  char decimal[32];
-  int size = snprintf(decimal, sizeof(decimal), "%llu", (unsigned long long)floor);
-  if (size <= 0 || (size_t)size >= sizeof(decimal)) return 4;
-  /* Never overwrite a caller-selected path, follow a link, or expose config. */
-#ifdef _WIN32
-  HANDLE file = CreateFileA(output, GENERIC_WRITE, 0, NULL, CREATE_NEW,
-                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-  if (file == INVALID_HANDLE_VALUE) return 5;
-  DWORD written = 0;
-  int ok = WriteFile(file, decimal, (DWORD)size, &written, NULL) && written == (DWORD)size && FlushFileBuffers(file);
-  if (!CloseHandle(file)) ok = 0;
-  if (!ok) { DeleteFileA(output); return 5; }
-#else
-  int fd = open(output, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-  if (fd < 0) return 5;
-  int ok = write(fd, decimal, (size_t)size) == size && fsync(fd) == 0;
-  if (close(fd)) ok = 0;
-  if (!ok) { unlink(output); return 5; }
-#endif
-  return 0;
+  return edr_storage_preflight_write_result(output, floor);
 }
 
 #ifdef _WIN32

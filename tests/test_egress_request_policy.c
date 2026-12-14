@@ -2,6 +2,7 @@
 #include "edr/agent_update_manifest.h"
 #include "edr/command_result_json.h"
 #include "../src/core/evidence_cache_health_json.h"
+#include "../src/core/collector_health_json.h"
 #include "cJSON.h"
 #ifdef NDEBUG
 #undef NDEBUG
@@ -24,7 +25,9 @@ static int check(const char *method, const char *path, const char *body) {
 static const char *const parent_exit_metrics[] = {
   "exit_invalid", "exit_duplicate", "exit_conflict", "pending_exits",
   "pending_exits_stored", "pending_exits_applied", "pending_exits_expired",
-  "pending_exits_capacity_rejected"
+  "pending_exits_capacity_rejected",
+  "audit_seen", "audit_before_kernel", "audit_merged", "audit_missing",
+  "audit_backpressure", "kernel_backpressure"
 };
 static cJSON *parent_exit_health(const char *profile, int zero) {
   cJSON *root = cJSON_Parse("{\"endpoint_id\":\"ep\",\"agent_version\":\"3.2.669\","
@@ -51,6 +54,39 @@ static void check_health_routes(cJSON *root, int allowed) {
   body = cJSON_PrintUnformatted(root); assert(body);
   assert((check("POST", "ingest/engine-health/delta", body) == 0) == allowed);
   free(body); cJSON_DeleteItemFromObjectCaseSensitive(root, "engine_health_update");
+}
+static void test_etw_health_projection(void) {
+  EdrCollectorHealth h = {0};
+  h.etw_session_generation = 1;
+  h.etw_loss_available = 1;
+  h.etw_events_lost = 67290;
+  h.etw_buffers_lost = 3;
+  h.etw_read_resolve_samples = 5;
+  h.etw_decode_capacity = 128;
+  h.etw_decode_peak = 7;
+  char fragment[4096], raw[4500], reason[128];
+  assert(edr_collector_health_json(&h, 1, fragment, sizeof(fragment)) == 0);
+  int n = snprintf(raw, sizeof(raw), "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\","
+      "\"policy_version\":\"p\",\"engine_health\":{\"sensor_health\":{%s\"path\":\"private\"}}}", fragment);
+  assert(n > 0 && (size_t)n < sizeof(raw));
+  char *wire = edr_egress_health_project(raw, reason, sizeof(reason));
+  assert(wire && !strstr(wire, "private"));
+  cJSON *out = cJSON_Parse(wire);
+  assert(out);
+  cJSON *sensor = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(out, "engine_health"), "sensor_health");
+  cJSON *loss = cJSON_GetObjectItemCaseSensitive(sensor, "etw_loss");
+  assert(cJSON_GetArraySize(loss) == 5);
+  assert(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(loss, "events_lost")) == 67290);
+  assert(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(loss, "realtime_buffers_lost")) == 3);
+  assert(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(sensor, "etw_file_read_cost")) == 6);
+  assert(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(sensor, "etw_decode_queue")) == 5);
+  check_health_routes(out, 1);
+  assert(cJSON_ReplaceItemInObjectCaseSensitive(loss, "events_lost", cJSON_CreateNumber(4294967296.0)));
+  check_health_routes(out, 0);
+  assert(cJSON_ReplaceItemInObjectCaseSensitive(loss, "events_lost", cJSON_CreateString("private")));
+  check_health_routes(out, 0);
+  cJSON_Delete(out);
+  free(wire);
 }
 static void test_evidence_pressure_health_projection(void) {
   const char *profiles[] = {"basic", "diagnostic"};
@@ -330,6 +366,7 @@ static void test_parent_context_capability_health_projection(void) {
     snprintf(body, sizeof(body), "{\"endpoint_id\":\"ep\",\"agent_version\":\"3.2.692\","
         "\"policy_version\":\"p\",\"engine_health\":{\"capability_manifest\":{\"commands\":{"
         "\"alert_window_query_v1\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":true,\"runtime_status\":\"healthy\"},"
+        "\"ordinary_history_v1\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":true,\"runtime_status\":\"healthy\"},"
         "\"alert_window_query_v2\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":true,\"runtime_status\":\"healthy\",\"cmdline\":\"synthetic-private\"},"
         "\"alert_file_metadata_v1\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":true,\"runtime_status\":\"healthy\",\"rules_count\":7},"
         "\"parent_context_query_v1\":{\"code_supported\":true,\"build_supported\":%s,"
@@ -344,6 +381,8 @@ static void test_parent_context_capability_health_projection(void) {
         cJSON_GetObjectItemCaseSensitive(decoded, "engine_health"), "capability_manifest"), "commands");
     cJSON *entry = cJSON_GetObjectItemCaseSensitive(commands, "parent_context_query_v1");
     assert(!cJSON_HasObjectItem(commands, "alert_window_query_v1"));
+    assert(!cJSON_HasObjectItem(commands, "ordinary_history_v1"));
+    assert(!cJSON_HasObjectItem(commands, "ordinary_history_v2"));
     const cJSON *window = cJSON_GetObjectItemCaseSensitive(commands, "alert_window_query_v2");
     assert(cJSON_IsObject(window) && cJSON_GetArraySize(window) == 4 && !cJSON_HasObjectItem(window,"cmdline"));
     const cJSON *file_metadata = cJSON_GetObjectItemCaseSensitive(commands, "alert_file_metadata_v1");
@@ -773,33 +812,35 @@ static void test_readonly_capability_projection(const char *capability) {
     cJSON_Delete(out); free(wire);
   }
 }
-static void test_alert_window_gap_detail_health_projection(void) {
+static void test_history_health_projection(const char *flag, const char *owner, const char *other) {
   const struct {
     const char *group;
     const char *entry;
     const char *value;
     int expected;
   } cases[] = {
-    {"commands", EDR_ALERT_WINDOW_COMMAND, "true", 1},
-    {"commands", EDR_ALERT_WINDOW_COMMAND, "false", 0},
-    {"commands", EDR_ALERT_WINDOW_COMMAND, NULL, -1},
-    {"commands", EDR_ALERT_WINDOW_COMMAND, "\"true\"", -1},
-    {"commands", EDR_ALERT_WINDOW_COMMAND, "1", -1},
-    {"commands", EDR_ALERT_WINDOW_COMMAND, "null", -1},
-    {"commands", EDR_ALERT_WINDOW_COMMAND, "{\"detail\":true}", -1},
+    {"commands", owner, "true", 1},
+    {"commands", owner, "false", 0},
+    {"commands", owner, NULL, -1},
+    {"commands", owner, "\"true\"", -1},
+    {"commands", owner, "1", -1},
+    {"commands", owner, "null", -1},
+    {"commands", owner, "{\"detail\":true}", -1},
+    {"commands", other, "true", -1},
     {"commands", "parent_context_query_v1", "true", -1},
     {"features", "pcre2", "true", -1}
   };
   for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
     const char *value = cases[i].value;
+    int with_base = !strcmp(flag, "p0_script_trigger_v1") && !strcmp(owner, cases[i].entry);
     char body[640], reason[128];
     int written = snprintf(body, sizeof(body),
         "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p\","
         "\"engine_health\":{\"capability_manifest\":{\"%s\":{\"%s\":{"
         "\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":true,"
-        "\"runtime_status\":\"healthy\"%s%s}}}}}",
-        cases[i].group, cases[i].entry,
-        value ? ",\"window_gap_detail_v1\":" : "", value ? value : "");
+        "\"runtime_status\":\"healthy\"%s%s%s%s%s}}}}}",
+        cases[i].group, cases[i].entry, with_base ? ",\"p0_script_v1\":true" : "",
+        value ? ",\"" : "", value ? flag : "", value ? "\":" : "", value ? value : "");
     assert(written > 0 && (size_t)written < sizeof(body));
     char *wire = edr_egress_health_project(body, reason, sizeof(reason));
     assert(wire);
@@ -808,29 +849,89 @@ static void test_alert_window_gap_detail_health_projection(void) {
     cJSON *manifest = cJSON_GetObjectItemCaseSensitive(health, "capability_manifest");
     cJSON *group = cJSON_GetObjectItemCaseSensitive(manifest, cases[i].group);
     cJSON *entry = cJSON_GetObjectItemCaseSensitive(group, cases[i].entry);
-    const cJSON *field = cJSON_GetObjectItemCaseSensitive(entry, "window_gap_detail_v1");
+    const cJSON *field = cJSON_GetObjectItemCaseSensitive(entry, flag);
     if (cases[i].expected >= 0) {
       assert(cJSON_IsBool(field) && cJSON_IsTrue(field) == cases[i].expected);
     } else {
       assert(field == NULL);
     }
     assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(entry, "policy_enabled")));
-    assert(cJSON_GetArraySize(entry) == (cases[i].expected >= 0 ? 5 : 4));
+    assert(cJSON_GetArraySize(entry) == (cases[i].expected >= 0 ? 5 : 4) + with_base);
     check_health_routes(out, 1);
     cJSON *raw = cJSON_Parse(body); assert(raw);
     check_health_routes(raw, value == NULL || cases[i].expected >= 0);
     cJSON_Delete(raw); cJSON_Delete(out); free(wire);
   }
   /* A client can also remove the optional flag on the next delta. */
-  const char *removed = "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p\","
+  char removed[512];
+  int n = snprintf(removed, sizeof(removed),
+      "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p\","
       "\"engine_health\":{},\"engine_health_update\":{\"version\":2,\"base\":\"rev\",\"removed\":["
-      "\"/capability_manifest/commands/" EDR_ALERT_WINDOW_COMMAND "/window_gap_detail_v1\"]}}";
+      "\"/capability_manifest/commands/%s/%s\"]}}", owner, flag);
+  assert(n > 0 && (size_t)n < sizeof(removed));
   assert(check("POST", "ingest/engine-health/delta", removed) == 0);
 }
 
+static void test_script_trigger_base(void) {
+  const char *cases[] = {"", ",\"p0_script_v1\":false"};
+  for (unsigned i = 0; i < 2; ++i) {
+    char body[512], reason[128];
+    int n = snprintf(body, sizeof(body),
+        "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p\","
+        "\"engine_health\":{\"capability_manifest\":{\"commands\":{\"ordinary_history_v2\":{"
+        "\"runtime_status\":\"healthy\",\"p0_script_trigger_v1\":true%s}}}}}", cases[i]);
+    assert(n > 0 && n < (int)sizeof(body));
+    char *wire = edr_egress_health_project(body, reason, sizeof(reason));
+    assert(wire && !strstr(wire, "p0_script_trigger_v1"));
+    free(wire);
+    assert(check("POST", "ingest/engine-health", body) != 0);
+    /* A previous full heartbeat can supply the unchanged script flag. */
+    strcpy(body + n - 1, ",\"engine_health_update\":{\"version\":2,\"base\":\"rev\",\"removed\":[]}}");
+    assert((check("POST", "ingest/engine-health/delta", body) == 0) == (i == 0));
+  }
+}
+
+static int exact_original_fixture_owner(const char *id, EdrEgressTaskScope *scope) {
+  if (strcmp(id, "fixture-command") && strcmp(id, "fixture-expired"))
+    return EDR_EGRESS_REQUEST_DENIED;
+  snprintf(scope->operation, sizeof(scope->operation), "%s", "case_original");
+  snprintf(scope->command_id, sizeof(scope->command_id), "%s", id);
+  snprintf(scope->tenant_id, sizeof(scope->tenant_id), "%s", "fixture-tenant");
+  snprintf(scope->endpoint_id, sizeof(scope->endpoint_id), "%s", "fixture-endpoint");
+  snprintf(scope->case_alert_id, sizeof(scope->case_alert_id), "%s", "fixture-alert");
+  snprintf(scope->case_original_path, sizeof(scope->case_original_path), "%s", "C:\\fixture.txt");
+  memset(scope->artifact_sha256, 'a', 64);
+  scope->case_original_size = 42;
+  scope->execution_authorized = 1;
+  scope->execution_expires_unix_ms = !strcmp(id, "fixture-expired") ? 1 : INT64_MAX;
+  return 0;
+}
+
+static void test_exact_original_preflight(void) {
+  EdrEgressTaskScope scope;
+  assert(edr_egress_task_preflight(EDR_EGRESS_CASE_ORIGINAL, "fixture-command", &scope) ==
+         EDR_EGRESS_REQUEST_DENIED);
+  edr_egress_set_task_scope_lookup(exact_original_fixture_owner);
+  assert(edr_egress_task_preflight(EDR_EGRESS_CASE_ORIGINAL, "fabricated", &scope) ==
+         EDR_EGRESS_REQUEST_DENIED);
+  assert(edr_egress_task_preflight(EDR_EGRESS_CASE_ORIGINAL, "fixture-expired", &scope) ==
+         EDR_EGRESS_AUTHORIZATION_EXPIRED);
+  assert(edr_egress_task_preflight(EDR_EGRESS_UPGRADE_LOG, "fixture-command", &scope) ==
+         EDR_EGRESS_REQUEST_DENIED);
+  assert(edr_egress_task_preflight(EDR_EGRESS_CASE_ORIGINAL, "fixture-command", &scope) == 0);
+  assert(scope.case_original_size == 42 && !strcmp(scope.case_alert_id, "fixture-alert"));
+  edr_egress_set_task_scope_lookup(NULL);
+}
+
 int main(void) {
-  test_alert_window_gap_detail_health_projection();
+  test_exact_original_preflight();
+  test_history_health_projection("window_gap_detail_v1", EDR_ALERT_WINDOW_COMMAND, "ordinary_history_v2");
+  test_history_health_projection("history_edges_v1", "ordinary_history_v2", EDR_ALERT_WINDOW_COMMAND);
+  test_history_health_projection("p0_script_v1", "ordinary_history_v2", EDR_ALERT_WINDOW_COMMAND);
+  test_history_health_projection("p0_script_trigger_v1", "ordinary_history_v2", EDR_ALERT_WINDOW_COMMAND);
+  test_script_trigger_base();
   test_readonly_capability_projection(EDR_ALERT_WINDOW_COMMAND);
+  test_readonly_capability_projection("ordinary_history_v2");
   test_readonly_capability_projection("listener_summary_v1");
   test_readonly_capability_projection("containment_observation_v2");
   test_linux_sensor_projection();
@@ -838,6 +939,7 @@ int main(void) {
   test_capacity_health_producer_and_projection();
   test_capacity_instance_health_projection();
   test_evidence_pressure_health_projection();
+  test_etw_health_projection();
   test_storage_health_is_numeric_and_bounded();
   test_capacity_failure_health_is_numeric_and_bounded();
   test_retention_floor_health_is_numeric_and_bounded();
@@ -990,7 +1092,7 @@ int main(void) {
     assert(projected && !strstr(projected, "cmdline"));
     free(projected);
   }
-  const char *denied[] = {"ingest/report-command-result", "ingest/upload-file", "endpoints/ep/attack-surface", "ingest/agent-upgrade-event", "unknown", "ingest/report-events?bypass=1"};
+  const char *denied[] = {"ingest/report-command-result", "ingest/upload-file", "ingest/upload-case-original", "endpoints/ep/attack-surface", "ingest/agent-upgrade-event", "unknown", "ingest/report-events?bypass=1"};
   for (size_t i = 0; i < sizeof(denied) / sizeof(denied[0]); ++i) assert(check("POST", denied[i], heartbeat) != 0);
   assert(check("POST", "ingest/report-events", "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"batch_id\":\"id\",\"payload\":\"AAAA\"}") != 0);
   assert(check("GET", "agent/runtime-policy.toml", NULL) == 0);

@@ -810,6 +810,11 @@ class WindowsReleaseGateTests(unittest.TestCase):
                 encoding="utf-8")
             (source / "process.h").write_text(
                 'int _getpid(void);\nint _putenv_s(const char *, const char *);\n', encoding="utf-8")
+            # Windows stderr-capture declarations for the non-Windows compile probe only.
+            if os.name != "nt":
+                (source / "io.h").write_text(
+                    '#include <stdio.h>\nint _dup(int); int _dup2(int, int);\n'
+                    'int _close(int); int _fileno(FILE *);\n', encoding="utf-8")
             (source / "no_posix.h").write_text(
                 '#include <stdlib.h>\n#pragma GCC poison setenv unsetenv getpid usleep\n'
                 '/* DLL annotations only; preserve the real Windows API branch. */\n'
@@ -919,6 +924,7 @@ class WindowsReleaseGateTests(unittest.TestCase):
                 '#define small char\n'
                 'typedef uint32_t DWORD;\n#define WINAPI\n'
                 'typedef void *HANDLE;\ntypedef void *LPVOID;\ntypedef int BOOL;\n'
+                'DWORD WINAPI GetFullPathNameA(const char *, DWORD, char *, char **);\n'
                 '/* Compile-only SDK declarations; no synchronization implementation. */\n'
                 'typedef uint32_t ULONG;\n'
                 'typedef struct { void *Ptr; } SRWLOCK;\n'

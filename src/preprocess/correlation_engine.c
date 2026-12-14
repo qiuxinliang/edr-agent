@@ -1682,8 +1682,7 @@ static void corr_note_ave_signal(CorrSignalKind kind, uint32_t pid, const char *
   p->ready = 1u; /* 发布：字段就绪后再置可读 */
 }
 
-void edr_correlation_note_injection(uint32_t pid, const char *process_name, int64_t event_time_ns,
-                                    const char *technique) {
+EdrLiveProcessGeneration edr_correlation_ave_generation(uint32_t pid, int64_t event_time_ns) {
   EdrLiveProcessGeneration generation;
   memset(&generation, 0, sizeof(generation));
 #ifdef _WIN32
@@ -1708,7 +1707,16 @@ void edr_correlation_note_injection(uint32_t pid, const char *process_name, int6
     }
     CloseHandle(process);
   }
+#else
+  (void)pid;
+  (void)event_time_ns;
 #endif
+  return generation;
+}
+
+void edr_correlation_note_injection(uint32_t pid, const char *process_name, int64_t event_time_ns,
+                                    const char *technique) {
+  EdrLiveProcessGeneration generation = edr_correlation_ave_generation(pid, event_time_ns);
   edr_correlation_note_injection_for_generation(pid, &generation, process_name,
                                                 event_time_ns, technique);
 }

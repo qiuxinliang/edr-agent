@@ -945,6 +945,32 @@ static void test_self_noise_uses_immutable_actor_identity(void) {
   assert(!edr_collector_network_test_self_interest(&interest));
 }
 
+static void test_registry_hive_maintenance(void) {
+  const USHORT starts[] = {16u, 20u, 22u, 32u, 33u, 37u, 39u, 41u};
+  EVENT_RECORD rec = {0};
+  rec.EventHeader.ProviderId = EDR_ETW_GUID_KERNEL_REGISTRY;
+  rec.EventHeader.EventDescriptor.Opcode = 1u;
+  for (size_t i = 0; i < sizeof(starts) / sizeof(starts[0]); ++i) {
+    rec.EventHeader.EventDescriptor.Id = starts[i];
+    assert(edr_collector_network_test_type(&rec) == 0);
+  }
+  rec.EventHeader.EventDescriptor.Version = 1u;
+  assert(edr_collector_network_test_type(&rec) == EDR_EVENT_REG_CREATE_KEY);
+  rec.EventHeader.EventDescriptor.Version = 0u;
+  rec.EventHeader.EventDescriptor.Opcode = 6u;
+  assert(edr_collector_network_test_type(&rec) == EDR_EVENT_REG_SET_VALUE);
+  rec.EventHeader.EventDescriptor.Opcode = 3u;
+  assert(edr_collector_network_test_type(&rec) == EDR_EVENT_REG_DELETE_KEY);
+  rec.EventHeader.EventDescriptor.Opcode = 1u;
+  rec.EventHeader.EventDescriptor.Id = 1u;
+  assert(edr_collector_network_test_type(&rec) == EDR_EVENT_REG_CREATE_KEY);
+  rec.EventHeader.EventDescriptor.Id = starts[0];
+  rec.EventHeader.ProviderId = EDR_ETW_GUID_SYSTEM_REGISTRY;
+  assert(edr_collector_network_test_type(&rec) == EDR_EVENT_REG_CREATE_KEY);
+  rec.EventHeader.ProviderId = EDR_ETW_GUID_LEGACY_REGISTRY;
+  assert(edr_collector_network_test_type(&rec) == EDR_EVENT_REG_CREATE_KEY);
+}
+
 int main(int argc, char **argv) {
   /* Standalone native replay uses literal argv, not a shell which can
    * reinterpret paths or environment assignments. CTest supplies these by env. */
@@ -954,6 +980,7 @@ int main(int argc, char **argv) {
   } else {
     assert(argc == 1);
   }
+  test_registry_hive_maintenance();
   test_kernel_network_raw_ports();
   test_process_interest_target_birth();
   test_kernel_network_malformed_port_sizes();

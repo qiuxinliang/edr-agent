@@ -1,6 +1,7 @@
 #include "edr/sha256.h"
 #define _DARWIN_C_SOURCE
 #include "edr/behavior_record.h"
+#include "edr/adaptive_collection.h"
 #include "edr/ave_sdk.h"
 #include "edr/behavior_alert_emit.h"
 #include "edr/p0_rule_direct_emit.h"
@@ -59,13 +60,14 @@ void edr_test_set_stub_command_fact_fail_after(int successful_calls);
 int edr_test_stub_command_fact_resolve_count(void);
 
 static atomic_int g_adaptive_raises = 0;
-void edr_adaptive_collection_raise(int severity, const char *rule_id, uint32_t pid,
-                                   uint32_t parent_pid, const char *process_name) {
+static atomic_uint_fast64_t g_boost_key, g_boost_birth;
+void edr_adaptive_collection_raise(int severity, const char *rule_id,
+                                   const EdrBehaviorRecord *record) {
   (void)severity;
   (void)rule_id;
-  (void)pid;
-  (void)parent_pid;
-  (void)process_name;
+  assert(record);
+  atomic_store(&g_boost_key, record->process_start_key);
+  atomic_store(&g_boost_birth, record->process_creation_filetime_100ns);
   atomic_fetch_add(&g_adaptive_raises,1);
 }
 
@@ -2246,6 +2248,9 @@ static void test_file_read_durable_wait_preserves_burst_and_both_gates(void) {
   init_complete_process_record(&record, "dedup-test.exe");
   strcpy(record.event_id, "process-outside-file-gate");
   assert(edr_p0_rule_try_emit(&record) == 1 && g_emit_count == 1);
+  assert(record.process_start_key && atomic_load(&g_boost_key) == record.process_start_key);
+  assert(record.process_creation_filetime_100ns &&
+         atomic_load(&g_boost_birth) == record.process_creation_filetime_100ns);
 
   /* More than five seconds and volatile-state reset cannot expire evidence
    * or grant authority while the independent collector gate remains closed. */
@@ -2276,6 +2281,8 @@ static void test_file_read_durable_wait_preserves_burst_and_both_gates(void) {
     snprintf(expected_id, sizeof(expected_id), "file-burst-%u", i);
     assert(!strcmp(g_last_record.event_id, expected_id));
     assert(g_last_record.process_start_key == UINT64_C(11540474045143213));
+    assert(atomic_load(&g_boost_key) == g_last_record.process_start_key);
+    assert(atomic_load(&g_boost_birth) == g_last_record.process_creation_filetime_100ns);
     assert(g_last_record.event_time_ns == INT64_C(1789348253050194800) + i);
     assert(!strcmp(g_last_record.file_path, "C:\\Test\\fixture.dat"));
   }

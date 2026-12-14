@@ -12,6 +12,7 @@
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <auparse.h>
+#include <libaudit.h>
 #include <linux/audit.h>
 #include <errno.h>
 #include <inttypes.h>
@@ -23,14 +24,18 @@
 #include <spawn.h>
 #include <stdbool.h>
 #include <stdatomic.h>
+#include <sched.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/inotify.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/timerfd.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -42,14 +47,23 @@
 
 #include "edr/collector.h"
 #include "edr/adaptive_collection.h"
+#include "edr/behavior_from_slot.h"
 #include "edr/config.h"
 #include "edr/error.h"
 #include "edr/event_bus.h"
 #include "edr/heartbeat.h"
+#include "edr/linux_security_observation.h"
 #include "edr/pmfe.h"
+#include "edr/p0_rule_ir.h"
 #include "edr/sensor_interest.h"
 #include "edr/types.h"
 #include "linux_auth_parse.h"
+#include "linux_audit_process.h"
+
+/* Linux 3.10 supports this UAPI flag, but glibc 2.17 omits it. */
+#ifndef TFD_TIMER_CANCEL_ON_SET
+#define TFD_TIMER_CANCEL_ON_SET (1 << 1)
+#endif
 
 #define MAX_WATCHES 32
 #define INOTIFY_READ_BUF 16384
@@ -88,6 +102,9 @@ static int s_nl_sock = -1;
 static pthread_t s_audit_thread;
 static int s_audit_thread_valid;
 static FILE *s_audit_fp;
+static int s_audit_clock_fd = -1;
+static uint64_t s_audit_clock_since_ns;
+static int s_audit_live_identity_on;
 static char s_audit_path[PATH_MAX];
 static int open_sensor_source(const char *path, int allow_fifo, int *is_fifo);
 static pthread_t s_ebpf_thread;
@@ -124,7 +141,9 @@ static const LinuxAuditSyscallMap kAuditSyscalls[] = {
     {"execve", 59, 221, EDR_EVENT_PROCESS_CREATE},
     {"execveat", 322, 281, EDR_EVENT_PROCESS_CREATE},
     {"connect", 42, 203, EDR_EVENT_NET_CONNECT},
+    {"open", 2, -1, EDR_EVENT_FILE_READ},
     {"openat", 257, 56, EDR_EVENT_FILE_READ},
+    {"truncate", 76, 45, EDR_EVENT_FILE_WRITE},
     {"rename", 82, -1, EDR_EVENT_FILE_RENAME},
     {"renameat", 264, 38, EDR_EVENT_FILE_RENAME},
     {"renameat2", 316, 276, EDR_EVENT_FILE_RENAME},
@@ -553,13 +572,17 @@ static void push_inotify_event(uint32_t mask, const char *fullpath) {
 
 /* auparse delivers one kernel event (timestamp/serial/node), even when the
  * associated records are interleaved with records from other tasks. */
-static const char *audit_record_value(auparse_state_t *au, const char *key) {
-  if (auparse_first_field(au) <= 0) return NULL;
+static bool audit_record_find_field(auparse_state_t *au, const char *key) {
+  if (auparse_first_field(au) <= 0) return false;
   do {
     const char *name = auparse_get_field_name(au);
-    if (name && strcmp(name, key) == 0) return auparse_interpret_field(au);
+    if (name && strcmp(name, key) == 0) return true;
   } while (auparse_next_field(au) > 0);
-  return NULL;
+  return false;
+}
+
+static const char *audit_record_value(auparse_state_t *au, const char *key) {
+  return audit_record_find_field(au, key) ? auparse_interpret_field(au) : NULL;
 }
 
 static int audit_append_exec_args(auparse_state_t *au, char *payload, size_t cap) {
@@ -585,22 +608,40 @@ static int audit_append_exec_args(auparse_state_t *au, char *payload, size_t cap
   return audit_append_field(payload, cap, "source_truncated_fields", "source.cmdline");
 }
 
+static int audit_path_regular(auparse_state_t *au) {
+  const char *mode = audit_record_value(au, "mode") ? auparse_get_field_str(au) : NULL;
+  char *end;
+  unsigned long bits = mode ? strtoul(mode, &end, 8) : 0;
+  return mode && end != mode && !*end && bits <= 0177777UL && S_ISREG(bits);
+}
+
 static int audit_event_details(auparse_state_t *au, const LinuxAuditSyscallMap *m,
                                const char *line, EdrEventSlot *slot) {
   char *payload = (char *)slot->data;
   size_t cap = sizeof(slot->data);
-  int openat = strcmp(m->name, "openat") == 0;
-  unsigned long flags = openat ? audit_hex_field(line, "a2=", ULONG_MAX) : 0;
+  const char *flags_field = strcmp(m->name, "open") == 0 ? "a1=" :
+      strcmp(m->name, "openat") == 0 ? "a2=" : NULL;
+  unsigned long flags = flags_field ? audit_hex_field(line, flags_field, ULONG_MAX) : 0;
   int successful = audit_long_field(line, "exit=", -1) >= 0;
+  int direct_truncate = strcmp(m->name, "truncate") == 0;
   /* An unsuccessful, path-only or directory open establishes no file access.
    * -1 means deliberately omitted; 0 is a malformed/truncated record. */
   /* auditd can replay either supported ABI; O_DIRECTORY is 0x4000 on
    * AArch64 and 0x10000 on x86-64. O_PATH is 0x200000 on both. */
   unsigned long directory = audit_hex_field(line, "arch=", 0) == AUDIT_ARCH_AARCH64 ? 0x4000UL : 0x10000UL;
-  if (openat && (!successful || flags == ULONG_MAX || (flags & (0x200000UL | directory)))) return -1;
+  if ((flags_field && (!successful || flags == ULONG_MAX || (flags & (0x200000UL | directory)))) ||
+      (direct_truncate && !successful)) return -1;
   int rename_target = m->event_type == EDR_EVENT_FILE_RENAME && successful;
+  int delete_target = m->event_type == EDR_EVENT_FILE_DELETE && successful;
   int got_args = 0;
   int got_path = 0;
+  int rename_source_count = 0;
+  int rename_destination_count = 0;
+  int rename_source_regular = 0;
+  int rename_target_exact = 0;
+  char rename_replacement_path[PATH_MAX];
+  rename_replacement_path[0] = '\0';
+  int rename_create_matches_replacement = 0;
   if (auparse_first_record(au) <= 0) return 0;
   do {
     int type = auparse_get_type(au);
@@ -616,23 +657,171 @@ static int audit_event_details(auparse_state_t *au, const LinuxAuditSyscallMap *
         const char *port = auparse_interpret_sock_port(au);
         if (port && !audit_append_field(payload, cap, "dpt", port)) return 0;
       }
-    } else if (type == AUDIT_PATH && (openat || rename_target) && !got_path) {
+    } else if (type == AUDIT_PATH && (flags_field || direct_truncate || rename_target || delete_target) &&
+               (!got_path || rename_target)) {
       const char *kind = audit_record_value(au, "nametype");
-      int created = kind && strcmp(kind, "CREATE") == 0;
-      if (rename_target && !created) continue;
-      if (!created && (!kind || strcmp(kind, "NORMAL") != 0)) continue;
+      /* Legacy kernels call the PATH role objtype. */
+      if (!kind) kind = audit_record_value(au, "objtype");
+      if (!kind) continue;
+      int created = strcmp(kind, "CREATE") == 0;
+      int deleted = strcmp(kind, "DELETE") == 0;
+      if (rename_target && created) {
+        ++rename_destination_count;
+        if (rename_replacement_path[0]) {
+          if (!audit_record_value(au, "name")) continue;
+          const char *path = auparse_interpret_realpath(au);
+          rename_create_matches_replacement = path && !strcmp(path, rename_replacement_path);
+          continue;
+        }
+      }
+      if (rename_target && deleted) {
+        ++rename_source_count;
+        int regular = audit_path_regular(au);
+        if (!audit_record_value(au, "name")) continue;
+        const char *old_path = auparse_interpret_realpath(au);
+        if (!old_path || old_path[0] != '/' || strpbrk(old_path, "\r\n")) continue;
+        if (rename_source_count == 1) {
+          if (!audit_append_field(payload, cap, "old_file", old_path)) return 0;
+          rename_source_regular = regular;
+        } else if (rename_source_count == 2 && regular && !got_path &&
+                   strlen(old_path) < sizeof(rename_replacement_path)) {
+          /* The kernel audits both existing objects as DELETE when a rename
+           * replaces a destination. Either exact pathname can be a canary. */
+          if (!audit_append_field(payload, cap, "file", old_path)) return 0;
+          snprintf(rename_replacement_path, sizeof(rename_replacement_path), "%s", old_path);
+          got_path = 1;
+        }
+        continue;
+      }
+      if (got_path) continue;
+      if (delete_target ? strcmp(kind, "DELETE") != 0 :
+          ((!created && (rename_target || strcmp(kind, "NORMAL") != 0)) ||
+           (direct_truncate && created))) continue;
+      int regular = audit_path_regular(au);
       if (!audit_record_value(au, "name")) continue;
       const char *path = auparse_interpret_realpath(au);
       if (!path || path[0] != '/') continue;
       /* A writable fd alone does not establish that a write occurred. */
-      if (openat && created) slot->type = EDR_EVENT_FILE_CREATE;
-      else if (openat && (flags & O_TRUNC)) slot->type = EDR_EVENT_FILE_WRITE;
-      else if (openat && (flags & O_ACCMODE) != O_RDONLY && (flags & O_ACCMODE) != O_RDWR) return -1;
+      if (flags_field && created) slot->type = EDR_EVENT_FILE_CREATE;
+      else if (flags_field && (flags & O_TRUNC)) slot->type = EDR_EVENT_FILE_WRITE;
+      else if (flags_field && (flags & O_ACCMODE) != O_RDONLY && (flags & O_ACCMODE) != O_RDWR) return -1;
       if (!audit_append_field(payload, cap, "file", path)) return 0;
+      if (!strpbrk(path, "\r\n")) {
+        if (regular && (direct_truncate || (flags_field && !created && (flags & O_TRUNC))))
+          slot->linux_audit_mutation = EDR_LINUX_AUDIT_MUTATION_TRUNCATE;
+        if (regular && delete_target) slot->linux_audit_mutation = EDR_LINUX_AUDIT_MUTATION_UNLINK;
+        if (rename_target) rename_target_exact = 1;
+      }
       got_path = 1;
     }
   } while (auparse_next_record(au) > 0);
-  return openat && !got_path ? -1 : 1;
+  if (rename_source_regular &&
+      ((rename_target_exact && rename_source_count == 1 && rename_destination_count == 1) ||
+       (rename_replacement_path[0] && rename_source_count == 2 &&
+        (rename_destination_count == 0 || (rename_destination_count == 1 && rename_create_matches_replacement)))))
+    slot->linux_audit_mutation = EDR_LINUX_AUDIT_MUTATION_RENAME;
+  return (flags_field || direct_truncate) && !got_path ? -1 : 1;
+}
+
+/* Audit uses wall-clock timestamps. Never bind an old audit record to the
+ * current PID after a discontinuous clock adjustment. The poller owns this
+ * nonblocking timer; unsupported kernels still retain ordinary audit facts. */
+static int arm_audit_clock_guard(void) {
+  struct timespec now;
+  if (s_audit_clock_fd < 0 || clock_gettime(CLOCK_REALTIME, &now) != 0) return 0;
+  struct itimerspec deadline = {0};
+  deadline.it_value.tv_sec = now.tv_sec + 86400;
+  if (timerfd_settime(s_audit_clock_fd, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET,
+                     &deadline, NULL) != 0) return 0;
+  s_audit_clock_since_ns = edr_realtime_ns();
+  return s_audit_clock_since_ns != 0;
+}
+
+static int audit_clock_covers(uint64_t timestamp) {
+  if (s_audit_clock_fd < 0 || !s_audit_clock_since_ns) return 0;
+  uint64_t expired;
+  if (read(s_audit_clock_fd, &expired, sizeof(expired)) < 0 && errno == EAGAIN)
+    return timestamp >= s_audit_clock_since_ns;
+  /* Expiry, ECANCELED, and any other error invalidate this observation. */
+  if (!arm_audit_clock_guard()) s_audit_clock_since_ns = 0;
+  return 0;
+}
+
+#include "linux_audit_fork.inc"
+
+static bool parse_audit_uid(const char *value, uint32_t *out) {
+  if (!value || !value[0] || strspn(value, "0123456789") != strlen(value)) return false;
+  unsigned long long uid = strtoull(value, NULL, 10);
+  if (uid >= UINT32_MAX) return false;
+  *out = (uint32_t)uid;
+  return true;
+}
+
+static bool audit_uid(const char *line, const char *key, uint32_t *out) {
+  char value[16];
+  copy_between_quotes(line, key, value, sizeof(value));
+  return parse_audit_uid(value, out);
+}
+
+/* USER_LOGIN establishes the session after successful authentication.
+ * Only failed USER_AUTH records provide additional evidence. */
+static void push_audit_ssh_session(auparse_state_t *au, int type) {
+  if (!s_bus || !s_boot_epoch_s) return;
+  const char *line = auparse_get_record_text(au);
+  uint32_t pid, session = 0;
+  if (!line || !audit_uid(line, "pid=", &pid) || !pid) return;
+  const char *value = audit_record_value(au, "exe");
+  if (!value || (strcmp(value, "/usr/sbin/sshd") &&
+                 strcmp(value, "/usr/libexec/openssh/sshd-session") &&
+                 strcmp(value, "/usr/lib/openssh/sshd-session") &&
+                 strcmp(value, "/usr/libexec/sshd-session"))) return;
+  value = audit_record_value(au, "terminal");
+  if (!value || (strcmp(value, "ssh") && strncmp(value, "/dev/pts/", 9))) return;
+  value = audit_record_value(au, "res");
+  int failed = type == AUDIT_USER_AUTH;
+  if (!value || (failed ? strcmp(value, "failed") && strcmp(value, "failure")
+                        : strcmp(value, "success"))) return;
+  if (!failed && !audit_uid(line, "ses=", &session)) return;
+  char account[65] = {0}, peer[INET6_ADDRSTRLEN], login_uid_field[40] = {0};
+  value = audit_record_value(au, "acct");
+  if (value && value[0] && strlen(value) < sizeof(account) &&
+      strspn(value, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.@$-") == strlen(value))
+    snprintf(account, sizeof(account), "%s", value);
+  if (!failed) {
+    uint32_t login_uid;
+    if (audit_uid(line, "auid=", &login_uid))
+      snprintf(login_uid_field, sizeof(login_uid_field), ",\"login_uid\":%u", login_uid);
+  }
+  if (!account[0] && !login_uid_field[0]) return;
+  value = audit_record_value(au, "addr");
+  if (!edr_linux_observation_peer(value, peer)) return;
+
+  uint64_t seconds = (uint64_t)auparse_get_time(au);
+  if (seconds < s_boot_epoch_s) return;
+  EdrEventSlot slot = {0};
+  slot.timestamp_ns = seconds * UINT64_C(1000000000) +
+      (uint64_t)auparse_get_milli(au) * UINT64_C(1000000);
+  slot.type = failed ? EDR_EVENT_AUTH_FAILED :
+      type == AUDIT_USER_END ? EDR_EVENT_AUTH_LOGOUT : EDR_EVENT_AUTH_LOGIN;
+  slot.priority = 1;
+  int n = snprintf((char *)slot.data, sizeof(slot.data),
+      "ETW1\nprov=auditd\npid=%u\nlinux_observation="
+      "{\"schema\":\"" EDR_LINUX_OBSERVATION_SCHEMA "\",\"kind\":\"%s\","
+      "\"sensor\":\"auditd\",\"peer\":\"%s\",\"account\":\"%s\","
+      "\"boot\":%" PRIu64 ",\"session\":%u%s}\n",
+      pid, failed ? "ssh_failure" : type == AUDIT_USER_END ? "ssh_end" : "ssh_login",
+      peer, account, s_boot_epoch_s, session, login_uid_field);
+  if (n <= 0 || (size_t)n >= sizeof(slot.data)) {
+    atomic_fetch_add(&s_dropped, 1u);
+    return;
+  }
+  slot.size = (uint32_t)n;
+  pthread_mutex_lock(&s_health_lock);
+  s_health.auditd_events++;
+  s_health.auditd_last_error[0] = 0;
+  s_health.security_audit_visible = 1;
+  pthread_mutex_unlock(&s_health_lock);
+  publish_audit_slot(&slot);
 }
 
 static void push_audit_event(const char *line, auparse_state_t *event) {
@@ -688,18 +877,66 @@ static void push_audit_event(const char *line, auparse_state_t *event) {
     return;
   }
   if (event) {
+    if (slot.type == EDR_EVENT_PROCESS_CREATE && pid > 0 && (unsigned long)pid <= UINT32_MAX &&
+        audit_record_find_field(event, "euid")) {
+      // Preserve the kernel's numeric identity without resolving the account.
+      slot.linux_audit_users.pid = (uint32_t)pid;
+      slot.linux_audit_users.has_effective_uid =
+          parse_audit_uid(auparse_get_field_str(event), &slot.linux_audit_users.effective_uid);
+    }
     int details = audit_event_details(event, m, line, &slot);
     if (details <= 0) {
       if (details == 0) atomic_fetch_add(&s_dropped, 1u);
       return;
     }
   }
+  int canary_configured = getenv("EDR_RANSOM_CANARY_PATH") || getenv("EDR_RANSOM_CANARY_PATH_FILE") ||
+      getenv("EDR_RANSOM_CANARY_TOKENS") || getenv("EDR_RANSOM_CANARY_TOKENS_FILE");
+  if (canary_configured && slot.linux_audit_mutation && pid > 0 && (unsigned long)pid <= UINT32_MAX) {
+    slot.linux_audit_users.pid = (uint32_t)pid;
+    slot.linux_audit_users.has_effective_uid = audit_uid(line, "euid=", &slot.linux_audit_users.effective_uid);
+    slot.linux_audit_users.has_login_uid = audit_uid(line, "auid=", &slot.linux_audit_users.login_uid);
+  }
+  bool managed_file_actor = false;
+  if (s_audit_live_identity_on && event &&
+      (slot.type == EDR_EVENT_FILE_READ || slot.type == EDR_EVENT_FILE_WRITE ||
+       slot.type == EDR_EVENT_FILE_CREATE)) {
+    // Only the installer's bounded file-audit source gets this extra lookup.
+    char key[32];
+    copy_between_quotes(line, "key=", key, sizeof(key));
+    managed_file_actor = !strcmp(key, "edr_file_coverage");
+  }
+  bool has_existing_live_scope = m->event_type == EDR_EVENT_PROCESS_CREATE ||
+      (canary_configured && slot.linux_audit_mutation);
+  if (s_audit_live_identity_on && event && (has_existing_live_scope || managed_file_actor) &&
+      pid > 0 && (unsigned long)pid <= UINT32_MAX) {
+    char success[8];
+    copy_between_quotes(line, "success=", success, sizeof(success));
+    long ppid = audit_long_field(line, "ppid=", 0);
+    uint32_t parent = has_existing_live_scope && ppid > 0 && (unsigned long)ppid <= UINT32_MAX ? (uint32_t)ppid : 0u;
+    char parent_image[PATH_MAX];
+    uint32_t parent_uid = UINT32_MAX;
+    uint64_t child_start, parent_start;
+    if (!strcmp(success, "yes") && audit_clock_covers(slot.timestamp_ns) &&
+        edr_linux_audit_live_context((uint32_t)pid, parent, exe, slot.timestamp_ns,
+            s_boot_epoch_s, &child_start, &parent_start,
+            parent_image, sizeof(parent_image), has_existing_live_scope && slot.linux_audit_mutation ? &parent_uid : NULL) &&
+        audit_clock_covers(slot.timestamp_ns)) {
+      slot.linux_boot_epoch_s = s_boot_epoch_s;
+      slot.linux_child_start_ns = child_start;
+      if (parent_start && audit_append_parent_image(&slot, parent_image)) {
+        slot.linux_parent_start_ns = parent_start;
+        if (parent_uid != UINT32_MAX) {
+          slot.linux_audit_users.parent_pid = parent;
+          slot.linux_audit_users.parent_effective_uid = parent_uid;
+          slot.linux_audit_users.has_parent_effective_uid = true;
+        }
+      }
+    }
+  }
   slot.size = (uint32_t)strlen((char *)slot.data);
-  int admitted = edr_event_bus_try_push(s_bus, &slot);
-  if (!admitted) atomic_fetch_add(&s_dropped, 1u);
   pthread_mutex_lock(&s_health_lock);
   s_health.auditd_events++;
-  if (admitted) s_health.auditd_session_events++;
   s_health.auditd_last_error[0] = 0;
   s_health.security_audit_visible = 1;
   if (m->event_type == EDR_EVENT_PROCESS_CREATE) {
@@ -707,6 +944,21 @@ static void push_audit_event(const char *line, auparse_state_t *event) {
                                     strstr(comm, "pwsh") || strstr(exe, "pwsh")) ? 1 : 0;
   }
   pthread_mutex_unlock(&s_health_lock);
+  if (event && m->event_type == EDR_EVENT_PROCESS_CREATE && !slot.linux_child_start_ns &&
+      pid > 0 && (unsigned long)pid <= UINT32_MAX && s_audit_fork.ack) {
+    char success[8];
+    copy_between_quotes(line, "success=", success, sizeof(success));
+    long ppid = audit_long_field(line, "ppid=", 0);
+    const char *basename = exe[0] == '/' ? strrchr(exe, '/') + 1 : "";
+    int creator_fallback = edr_p0_rule_ir_fork_child_candidate(basename);
+    if (!strcmp(success, "yes") && ppid > 0 && (unsigned long)ppid <= UINT32_MAX &&
+        (s_audit_live_identity_on || creator_fallback)) {
+      edr_behavior_assign_event_id(slot.linux_audit_fork_event_id,
+                                   sizeof(slot.linux_audit_fork_event_id), (int64_t)slot.timestamp_ns);
+      if (audit_fork_defer_child(&slot, (uint32_t)ppid, (uint32_t)pid, exe, creator_fallback)) return;
+    }
+  }
+  publish_audit_slot(&slot);
 }
 
 #include "linux_file_write_decode.inc"
@@ -983,11 +1235,21 @@ static void audit_event_ready(auparse_state_t *au, auparse_cb_event_t kind, void
   do {
     int rtype = auparse_get_type(au);
     if (rtype == AUDIT_SYSCALL) {
-      push_audit_event(auparse_get_record_text(au), au);
+      const char *line = auparse_get_record_text(au);
+      if (line && s_audit_fork.ack)
+        audit_fork_parent_record(line, (uint64_t)auparse_get_time(au) * UINT64_C(1000000000) +
+                                         (uint64_t)auparse_get_milli(au) * UINT64_C(1000000));
+      push_audit_event(line, au);
+
       return;
     }
 #ifdef AUDIT_USER_AUTH
     if (rtype == AUDIT_USER_AUTH || rtype == AUDIT_USER_LOGIN || rtype == AUDIT_USER_END) {
+      if (!atomic_load(&s_auth_logon_anomaly_enabled)) return;
+      if (linux_observations_enabled()) {
+        push_audit_ssh_session(au, rtype);
+        return;
+      }
       const char *rec = auparse_get_record_text(au);
       EdrLinuxAuthParsed parsed;
       if (rec && edr_linux_parse_audit_auth_line(rec, &parsed) == 0) {
@@ -1045,9 +1307,25 @@ static int audit_refresh_source(auparse_state_t *au) {
 
 static void *audit_thread_main(void *arg) {
   auparse_state_t *au = arg;
+  s_audit_live_identity_on = env_truthy("EDR_LINUX_AUDIT_PROCFS_IDENTITY");
+  int fork_identity = 0;
+#ifndef EDR_LINUX_AUDIT_FORK_READER_ONLY
+  fork_identity = env_truthy("EDR_LINUX_AUDIT_FORK_IDENTITY") &&
+      !strcmp(s_audit_path, "/var/log/audit/audit.log");
+#endif
+  if (s_audit_live_identity_on || fork_identity) {
+    s_audit_clock_fd = timerfd_create(CLOCK_REALTIME, TFD_NONBLOCK | TFD_CLOEXEC);
+    if (!arm_audit_clock_guard()) {
+      if (s_audit_clock_fd >= 0) close(s_audit_clock_fd);
+      s_audit_clock_fd = -1;
+      fprintf(stderr, "[collector_linux] audit process identity clock guard unavailable\n");
+    }
+  }
+  if (fork_identity && s_audit_clock_fd >= 0) audit_fork_start();
   char data[8192];
   while (!s_stop_audit) {
     edr_health_beat(EDR_HEALTH_COLLECTOR);
+    audit_fork_drain_connector();
     size_t n = fread(data, 1u, sizeof(data), s_audit_fp);
     if (n && auparse_feed(au, data, n) != 0) {
       pthread_mutex_lock(&s_health_lock);
@@ -1061,8 +1339,10 @@ static void *audit_thread_main(void *arg) {
       pthread_mutex_unlock(&s_health_lock);
       break;
     }
+    if (fork_identity) audit_fork_publish_pending(0);
     if (feof(s_audit_fp)) {
       auparse_feed_age_events(au);
+      if (fork_identity) audit_fork_publish_pending(0);
       clearerr(s_audit_fp);
       int refresh = audit_refresh_source(au);
       if (refresh < 0) {
@@ -1072,11 +1352,18 @@ static void *audit_thread_main(void *arg) {
         break;
       }
       if (refresh > 0) continue;
-      usleep(250000);
+      audit_fork_wait_for_next_audit_read();
     }
   }
   if (auparse_flush_feed(au) != 0) atomic_fetch_add(&s_dropped, 1u);
+  if (fork_identity) {
+    audit_fork_publish_pending(1);
+    audit_fork_disable();
+  }
   auparse_destroy(au);
+  if (s_audit_clock_fd >= 0) close(s_audit_clock_fd);
+  s_audit_clock_fd = -1;
+  s_audit_clock_since_ns = 0;
   pthread_mutex_lock(&s_health_lock);
   s_health.auditd_running = 0;
   s_health.security_audit_visible = 0;

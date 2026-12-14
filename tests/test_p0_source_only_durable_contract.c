@@ -1,4 +1,5 @@
 #include "edr/alert_governor.h"
+#include "edr/adaptive_collection.h"
 #include "edr/behavior_alert_emit.h"
 #include "edr/behavior_record.h"
 #include "edr/config.h"
@@ -376,9 +377,9 @@ void edr_preprocess_copy_agent_ids(char *endpoint_id, size_t endpoint_cap,
   if (tenant_id && tenant_cap) tenant_id[0] = '\0';
 }
 
-void edr_adaptive_collection_raise(int severity, const char *rule_id, uint32_t pid,
-                                   uint32_t parent_pid, const char *process_name) {
-  (void)severity; (void)rule_id; (void)pid; (void)parent_pid; (void)process_name;
+void edr_adaptive_collection_raise(int severity, const char *rule_id,
+                                   const EdrBehaviorRecord *record) {
+  (void)severity; (void)rule_id; (void)record;
 }
 
 int enrich_parent_info_by_pid(uint32_t ppid, char *parent_name, size_t name_len,

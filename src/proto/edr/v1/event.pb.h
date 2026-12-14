@@ -82,6 +82,20 @@ typedef struct _edr_v1_BehaviorAlert {
     char user_subject_withheld_reason[64];
 } edr_v1_BehaviorAlert;
 
+typedef struct _edr_v1_LinuxAuditUsers {
+    /* Effective UID at the audited syscall and original login attribution. */
+    bool has_effective_uid;
+    uint32_t effective_uid;
+    bool has_login_uid;
+    uint32_t login_uid;
+    /* Effective UID sampled from the verified live parent generation. */
+    bool has_parent_effective_uid;
+    uint32_t parent_effective_uid;
+    /* Optional local labels for effective_uid and parent_effective_uid. */
+    char local_name[65];
+    char parent_local_name[65];
+} edr_v1_LinuxAuditUsers;
+
 typedef struct _edr_v1_ProcessDetail {
     char parent_name[256];
     char parent_path[512];
@@ -260,6 +274,9 @@ typedef struct _edr_v1_BehaviorEvent {
  Absent on old frames; a nonzero legacy ppid remains a known observation. */
     bool has_parent_pid_state;
     uint32_t parent_pid_state;
+    /* Display-only identities for a qualified Linux audit canary mutation. */
+    bool has_linux_audit_users;
+    edr_v1_LinuxAuditUsers linux_audit_users;
 } edr_v1_BehaviorEvent;
 
 
@@ -270,7 +287,8 @@ extern "C" {
 /* Initializer values for message structs */
 #define edr_v1_AveBehaviorEventFeed_init_default {0, "", 0, 0, 0, 0, 0, 0, "", "", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, "", false, 0}
 #define edr_v1_BehaviorAlert_init_default        {0, 0, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, "", 0, 0, 0, 0, "", "", "", "", 0, "", "", ""}
-#define edr_v1_BehaviorEvent_init_default        {"", "", "", 0, 0, 0, 0, "", "", "", "", "", 0, 0, 0, {edr_v1_ProcessDetail_init_default}, "", 0, {"", "", "", "", "", "", "", ""}, 0, false, edr_v1_BehaviorAlert_init_default, false, edr_v1_AveBehaviorEventFeed_init_default, "", "", "", "", "", "", "", "", "", 0, 0, "", "", "", "", "", "", "", 0, "", "", "", "", "", "", "", false, edr_v1_ProcessContext_init_default, 0, 0, "", false, 0, false, 0}
+#define edr_v1_BehaviorEvent_init_default        {"", "", "", 0, 0, 0, 0, "", "", "", "", "", 0, 0, 0, {edr_v1_ProcessDetail_init_default}, "", 0, {"", "", "", "", "", "", "", ""}, 0, false, edr_v1_BehaviorAlert_init_default, false, edr_v1_AveBehaviorEventFeed_init_default, "", "", "", "", "", "", "", "", "", 0, 0, "", "", "", "", "", "", "", 0, "", "", "", "", "", "", "", false, edr_v1_ProcessContext_init_default, 0, 0, "", false, 0, false, 0, false, edr_v1_LinuxAuditUsers_init_default}
+#define edr_v1_LinuxAuditUsers_init_default      {false, 0, false, 0, false, 0, "", ""}
 #define edr_v1_ProcessDetail_init_default        {"", "", "", "", "", "", 0, 0, "", ""}
 #define edr_v1_FileDetail_init_default           {"", "", 0, 0}
 #define edr_v1_RegistryDetail_init_default       {"", "", "", ""}
@@ -280,7 +298,8 @@ extern "C" {
 #define edr_v1_ProcessContext_init_default       {false, "", false, "", false, "", false, "", false, "", false, "", false, 0, false, 0, false, "", false, ""}
 #define edr_v1_AveBehaviorEventFeed_init_zero    {0, "", 0, 0, 0, 0, 0, 0, "", "", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, "", false, 0}
 #define edr_v1_BehaviorAlert_init_zero           {0, 0, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, "", 0, 0, 0, 0, "", "", "", "", 0, "", "", ""}
-#define edr_v1_BehaviorEvent_init_zero           {"", "", "", 0, 0, 0, 0, "", "", "", "", "", 0, 0, 0, {edr_v1_ProcessDetail_init_zero}, "", 0, {"", "", "", "", "", "", "", ""}, 0, false, edr_v1_BehaviorAlert_init_zero, false, edr_v1_AveBehaviorEventFeed_init_zero, "", "", "", "", "", "", "", "", "", 0, 0, "", "", "", "", "", "", "", 0, "", "", "", "", "", "", "", false, edr_v1_ProcessContext_init_zero, 0, 0, "", false, 0, false, 0}
+#define edr_v1_BehaviorEvent_init_zero           {"", "", "", 0, 0, 0, 0, "", "", "", "", "", 0, 0, 0, {edr_v1_ProcessDetail_init_zero}, "", 0, {"", "", "", "", "", "", "", ""}, 0, false, edr_v1_BehaviorAlert_init_zero, false, edr_v1_AveBehaviorEventFeed_init_zero, "", "", "", "", "", "", "", "", "", 0, 0, "", "", "", "", "", "", "", 0, "", "", "", "", "", "", "", false, edr_v1_ProcessContext_init_zero, 0, 0, "", false, 0, false, 0, false, edr_v1_LinuxAuditUsers_init_zero}
+#define edr_v1_LinuxAuditUsers_init_zero         {false, 0, false, 0, false, 0, "", ""}
 #define edr_v1_ProcessDetail_init_zero           {"", "", "", "", "", "", 0, 0, "", ""}
 #define edr_v1_FileDetail_init_zero              {"", "", 0, 0}
 #define edr_v1_RegistryDetail_init_zero          {"", "", "", ""}
@@ -334,6 +353,11 @@ extern "C" {
 #define edr_v1_BehaviorAlert_cmdline_tag         13
 #define edr_v1_BehaviorAlert_user_subject_status_tag 14
 #define edr_v1_BehaviorAlert_user_subject_withheld_reason_tag 15
+#define edr_v1_LinuxAuditUsers_effective_uid_tag 1
+#define edr_v1_LinuxAuditUsers_login_uid_tag     2
+#define edr_v1_LinuxAuditUsers_parent_effective_uid_tag 3
+#define edr_v1_LinuxAuditUsers_local_name_tag    4
+#define edr_v1_LinuxAuditUsers_parent_local_name_tag 5
 #define edr_v1_ProcessDetail_parent_name_tag     1
 #define edr_v1_ProcessDetail_parent_path_tag     2
 #define edr_v1_ProcessDetail_integrity_level_tag 3
@@ -427,6 +451,7 @@ extern "C" {
 #define edr_v1_BehaviorEvent_operation_evidence_json_tag 71
 #define edr_v1_BehaviorEvent_tactic_probs_computed_tag 72
 #define edr_v1_BehaviorEvent_parent_pid_state_tag 73
+#define edr_v1_BehaviorEvent_linux_audit_users_tag 74
 
 /* Struct field encoding specification for nanopb */
 #define edr_v1_AveBehaviorEventFeed_FIELDLIST(X, a) \
@@ -538,7 +563,8 @@ X(a, STATIC,   SINGULAR, UINT32,   evidence_projection_version,  69) \
 X(a, STATIC,   SINGULAR, UINT64,   required_evidence_fields,  70) \
 X(a, STATIC,   SINGULAR, STRING,   operation_evidence_json,  71) \
 X(a, STATIC,   OPTIONAL, BOOL,     tactic_probs_computed,  72) \
-X(a, STATIC,   OPTIONAL, UINT32,   parent_pid_state,  73)
+X(a, STATIC,   OPTIONAL, UINT32,   parent_pid_state,  73) \
+X(a, STATIC,   OPTIONAL, MESSAGE,  linux_audit_users,  74)
 #define edr_v1_BehaviorEvent_CALLBACK NULL
 #define edr_v1_BehaviorEvent_DEFAULT NULL
 #define edr_v1_BehaviorEvent_detail_process_MSGTYPE edr_v1_ProcessDetail
@@ -550,6 +576,16 @@ X(a, STATIC,   OPTIONAL, UINT32,   parent_pid_state,  73)
 #define edr_v1_BehaviorEvent_behavior_alert_MSGTYPE edr_v1_BehaviorAlert
 #define edr_v1_BehaviorEvent_ave_behavior_feed_MSGTYPE edr_v1_AveBehaviorEventFeed
 #define edr_v1_BehaviorEvent_process_context_MSGTYPE edr_v1_ProcessContext
+#define edr_v1_BehaviorEvent_linux_audit_users_MSGTYPE edr_v1_LinuxAuditUsers
+
+#define edr_v1_LinuxAuditUsers_FIELDLIST(X, a) \
+X(a, STATIC,   OPTIONAL, UINT32,   effective_uid,     1) \
+X(a, STATIC,   OPTIONAL, UINT32,   login_uid,         2) \
+X(a, STATIC,   OPTIONAL, UINT32,   parent_effective_uid,   3) \
+X(a, STATIC,   SINGULAR, STRING,   local_name,        4) \
+X(a, STATIC,   SINGULAR, STRING,   parent_local_name,   5)
+#define edr_v1_LinuxAuditUsers_CALLBACK NULL
+#define edr_v1_LinuxAuditUsers_DEFAULT NULL
 
 #define edr_v1_ProcessDetail_FIELDLIST(X, a) \
 X(a, STATIC,   SINGULAR, STRING,   parent_name,       1) \
@@ -618,6 +654,7 @@ X(a, STATIC,   OPTIONAL, STRING,   grandparent_path,  10)
 extern const pb_msgdesc_t edr_v1_AveBehaviorEventFeed_msg;
 extern const pb_msgdesc_t edr_v1_BehaviorAlert_msg;
 extern const pb_msgdesc_t edr_v1_BehaviorEvent_msg;
+extern const pb_msgdesc_t edr_v1_LinuxAuditUsers_msg;
 extern const pb_msgdesc_t edr_v1_ProcessDetail_msg;
 extern const pb_msgdesc_t edr_v1_FileDetail_msg;
 extern const pb_msgdesc_t edr_v1_RegistryDetail_msg;
@@ -630,6 +667,7 @@ extern const pb_msgdesc_t edr_v1_ProcessContext_msg;
 #define edr_v1_AveBehaviorEventFeed_fields &edr_v1_AveBehaviorEventFeed_msg
 #define edr_v1_BehaviorAlert_fields &edr_v1_BehaviorAlert_msg
 #define edr_v1_BehaviorEvent_fields &edr_v1_BehaviorEvent_msg
+#define edr_v1_LinuxAuditUsers_fields &edr_v1_LinuxAuditUsers_msg
 #define edr_v1_ProcessDetail_fields &edr_v1_ProcessDetail_msg
 #define edr_v1_FileDetail_fields &edr_v1_FileDetail_msg
 #define edr_v1_RegistryDetail_fields &edr_v1_RegistryDetail_msg
@@ -642,9 +680,10 @@ extern const pb_msgdesc_t edr_v1_ProcessContext_msg;
 #define EDR_V1_EDR_V1_EVENT_PB_H_MAX_SIZE        edr_v1_BehaviorEvent_size
 #define edr_v1_AveBehaviorEventFeed_size         4864
 #define edr_v1_BehaviorAlert_size                11192
-#define edr_v1_BehaviorEvent_size                253511
+#define edr_v1_BehaviorEvent_size                253665
 #define edr_v1_DnsDetail_size                    514
 #define edr_v1_FileDetail_size                   4144
+#define edr_v1_LinuxAuditUsers_size              150
 #define edr_v1_NetworkDetail_size                4257
 #define edr_v1_ProcessContext_size               104089
 #define edr_v1_ProcessDetail_size                13978

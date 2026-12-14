@@ -33,12 +33,25 @@ int edr_egress_task_preflight(EdrEgressPurpose purpose, const char *command_id,
   EdrEgressTaskScope scope = {0};
   if (out) memset(out, 0, sizeof(*out));
   if (purpose != EDR_EGRESS_UPGRADE_EVENT && purpose != EDR_EGRESS_UPGRADE_LOG &&
-      purpose != EDR_EGRESS_UPGRADE_DOWNLOAD && purpose != EDR_EGRESS_ATTACK_SURFACE)
+      purpose != EDR_EGRESS_UPGRADE_DOWNLOAD && purpose != EDR_EGRESS_ATTACK_SURFACE &&
+      purpose != EDR_EGRESS_CASE_ORIGINAL)
     return EDR_EGRESS_REQUEST_DENIED;
   EdrEgressTaskScopeLookup lookup=atomic_load(&task_scope_lookup);
   if (!command_id || !command_id[0] || !lookup) return EDR_EGRESS_REQUEST_DENIED;
   int rc = lookup(command_id, &scope);
   if (rc) return edr_egress_is_policy_hold(rc) ? rc : EDR_EGRESS_LOCAL_STATE_FAILURE;
+  if (purpose == EDR_EGRESS_CASE_ORIGINAL) {
+    if (!scope.tenant_id[0] || !scope.endpoint_id[0] || strcmp(scope.command_id, command_id) ||
+        strcmp(scope.operation, "case_original") || !scope.case_alert_id[0] ||
+        !scope.case_original_path[0] || strlen(scope.artifact_sha256) != 64u ||
+        !scope.case_original_size || scope.case_original_size > 4194304u)
+      return EDR_EGRESS_REQUEST_DENIED;
+    if (scope.execution_authorized != 1 ||
+        scope.execution_expires_unix_ms <= (int64_t)time(NULL) * 1000)
+      return EDR_EGRESS_AUTHORIZATION_EXPIRED;
+    if (out) *out = scope;
+    return 0;
+  }
   if (purpose == EDR_EGRESS_ATTACK_SURFACE) {
     if (!scope.tenant_id[0] || !scope.endpoint_id[0] || strcmp(scope.command_id,command_id) ||
         strcmp(scope.operation,"attack_surface") || scope.collection_mask>511u)
@@ -195,6 +208,13 @@ static const HealthField health_fields[] = {
   {"engine_health.p0_acceptance.evidence_cache.accounting.capacity_failures.last_cause", H_UINT},
   {"engine_health.p0_acceptance.evidence_cache.accounting.capacity_failures.last_sqlite_rc", H_UINT},
   {"engine_health.p0_acceptance.evidence_cache.accounting.capacity_failures.last_owner", H_UINT},
+  {"engine_health.p0_acceptance.evidence_cache.accounting.capacity_failures.first_db_wal_refusal.owner", H_UINT},
+  N("p0_acceptance.evidence_cache.accounting.capacity_failures.first_db_wal_refusal.observed_unix_ms"),
+  N("p0_acceptance.evidence_cache.accounting.capacity_failures.first_db_wal_refusal.db_bytes"),
+  N("p0_acceptance.evidence_cache.accounting.capacity_failures.first_db_wal_refusal.wal_bytes"),
+  B("p0_acceptance.evidence_cache.accounting.capacity_failures.first_db_wal_refusal.page_accounting_available"),
+  N("p0_acceptance.evidence_cache.accounting.capacity_failures.first_db_wal_refusal.allocated_nonfreelist_bytes"),
+  N("p0_acceptance.evidence_cache.accounting.capacity_failures.first_db_wal_refusal.freelist_bytes"),
   N("p0_acceptance.evidence_cache.accounting.pmfe_followup.scheduled"),
   N("p0_acceptance.evidence_cache.accounting.pmfe_followup.running"),
   N("p0_acceptance.evidence_cache.accounting.pmfe_followup.result_bound"),
@@ -364,6 +384,16 @@ static const HealthField health_fields[] = {
   N("sensor_health.etw_callbacks.total"), N("sensor_health.etw_callbacks.process"),
   N("sensor_health.etw_callbacks.file"), N("sensor_health.etw_callbacks.network"),
   N("sensor_health.etw_callbacks.registry"), N("sensor_health.etw_callbacks.prefilter_dropped"),
+  N("sensor_health.etw_loss.session_generation"), B("sensor_health.etw_loss.available"),
+  {"engine_health.sensor_health.etw_loss.query_error", H_UINT},
+  {"engine_health.sensor_health.etw_loss.events_lost", H_UINT},
+  {"engine_health.sensor_health.etw_loss.realtime_buffers_lost", H_UINT},
+  N("sensor_health.etw_file_read_cost.resolve_samples"), N("sensor_health.etw_file_read_cost.resolve_us"),
+  N("sensor_health.etw_file_read_cost.interest_samples"), N("sensor_health.etw_file_read_cost.interest_us"),
+  N("sensor_health.etw_file_read_cost.publish_samples"), N("sensor_health.etw_file_read_cost.publish_us"),
+  N("sensor_health.etw_decode_queue.capacity"), N("sensor_health.etw_decode_queue.depth"),
+  N("sensor_health.etw_decode_queue.peak"), N("sensor_health.etw_decode_queue.queue_rejections"),
+  N("sensor_health.etw_decode_queue.sync_fallbacks"),
   N("sensor_health.file_read_collection.name_bindings"),
   N("sensor_health.file_read_collection.name_cache_misses"),
   N("sensor_health.file_read_collection.critical_binding_capacity_exhausted"),
@@ -386,6 +416,9 @@ static const HealthField health_fields[] = {
   N("sensor_health.file_read_collection.metadata_gate.post_reset_recovery.bindings"),
   N("sensor_health.file_read_collection.metadata_gate.post_reset_recovery.failures"),
   R("sensor_health.file_read_collection.metadata_gate.post_reset_recovery.reason"),
+  N("sensor_health.process_identity.audit_seen"), N("sensor_health.process_identity.audit_before_kernel"),
+  N("sensor_health.process_identity.audit_merged"), N("sensor_health.process_identity.audit_missing"),
+  N("sensor_health.process_identity.audit_backpressure"), N("sensor_health.process_identity.kernel_backpressure"),
   N("sensor_health.process_identity.missing_create"),
   N("sensor_health.process_identity.collector_cache_hits"),
   N("sensor_health.process_identity.collector_cache_misses"),
@@ -605,7 +638,7 @@ static int capability_field(const char *path, HealthType *type) {
     "targeted_forensic_process", "targeted_forensic_registry", "targeted_forensic_memory", "agent_update_v1",
     "endpoint_lifecycle_v1", "endpoint_uninstall_attestation_v1", "velociraptor_query", "result_delivery_renewal",
     "parent_context_query_v1", "listener_summary_v1", "attack_surface_task_v1", "containment_observation_v2",
-    EDR_ALERT_WINDOW_COMMAND, "alert_file_metadata_v1"};
+    EDR_ALERT_WINDOW_COMMAND, EDR_ORDINARY_HISTORY_COMMAND, "alert_file_metadata_v1", "collect_case_original_v1"};
   const char *p = NULL;
   const char *prefix = "engine_health.capability_manifest.features.";
   const char *const *names = features;
@@ -629,8 +662,13 @@ static int capability_field(const char *path, HealthType *type) {
       (!strcmp(dot, "window_gap_detail_v1") || !strcmp(dot, "coverage_gaps_v1"))) {
     *type = H_BOOL; return 1;
   }
-  if (names == commands && (!strcmp(name, "parent_context_query_v1") || !strcmp(name, "listener_summary_v1") || !strcmp(name, "attack_surface_task_v1") || !strcmp(name, EDR_ALERT_WINDOW_COMMAND) ||
-      !strcmp(name, "alert_file_metadata_v1") || !strcmp(name, "containment_observation_v2")) &&
+  if (names == commands && !strcmp(name, EDR_ORDINARY_HISTORY_COMMAND) &&
+      (!strcmp(dot, "history_edges_v1") || !strcmp(dot, "p0_script_v1") || !strcmp(dot, "p0_script_trigger_v1"))) {
+    *type = H_BOOL; return 1;
+  }
+  if (names == commands && (!strcmp(name, "parent_context_query_v1") || !strcmp(name, "listener_summary_v1") || !strcmp(name, "attack_surface_task_v1") || edr_is_private_window_command(name) ||
+      !strcmp(name, "alert_file_metadata_v1") || !strcmp(name, "collect_case_original_v1") ||
+      !strcmp(name, "containment_observation_v2")) &&
       strcmp(dot, "code_supported") && strcmp(dot, "build_supported") &&
       strcmp(dot, "policy_enabled") && strcmp(dot, "runtime_status")) return 0;
   if (strcmp(dot, "code_supported") == 0 || strcmp(dot, "build_supported") == 0 ||
@@ -648,15 +686,22 @@ static int field_type(const char *path, HealthType *type) {
   }
   return capability_field(path, type);
 }
-static int validate_health_node(const cJSON *v, const char *path, unsigned depth) {
+/* Only a v2 leaf delta can refer to an unchanged base capability. */
+static int health_member_supported(const cJSON *parent, const cJSON *child, int leaf_delta) {
+  if (!child->string || strcmp(child->string, "p0_script_trigger_v1")) return 1;
+  const cJSON *base = cJSON_GetObjectItemCaseSensitive(parent, "p0_script_v1");
+  return cJSON_IsTrue(base) || (leaf_delta && !base);
+}
+static int validate_health_node(const cJSON *v, const char *path, unsigned depth, int leaf_delta) {
   if (depth > 10u) return 0;
   if (cJSON_IsObject(v)) {
     const cJSON *child;
     if (!v->child) return 0;
     cJSON_ArrayForEach(child, v) {
+      if (!health_member_supported(v, child, leaf_delta)) return 0;
       char next[256];
       int n = snprintf(next, sizeof(next), "%s.%s", path, child->string ? child->string : "");
-      if (n < 0 || (size_t)n >= sizeof(next) || !validate_health_node(child, next, depth + 1u)) return 0;
+      if (n < 0 || (size_t)n >= sizeof(next) || !validate_health_node(child, next, depth + 1u, leaf_delta)) return 0;
     }
     return 1;
   }
@@ -676,6 +721,7 @@ static cJSON *project_node(const cJSON *v, const char *path, unsigned depth, int
     if (!out) { *allocation_failed = 1; return NULL; }
     const cJSON *child;
     cJSON_ArrayForEach(child, v) {
+      if (!health_member_supported(v, child, 0)) continue;
       char next[256];
       int n = snprintf(next, sizeof(next), "%s.%s", path, child->string ? child->string : "");
       if (n < 0 || (size_t)n >= sizeof(next)) continue;
@@ -714,11 +760,13 @@ static int health_json_valid(const cJSON *root, int delta) {
         (!delta || strcmp(v->string, "engine_health_update"))) return 0;
   }
   const cJSON *health = cJSON_GetObjectItemCaseSensitive(root, "engine_health");
-  if (!cJSON_IsObject(health) || (health->child && !validate_health_node(health, "engine_health", 0u))) return 0;
   const cJSON *update = cJSON_GetObjectItemCaseSensitive(root, "engine_health_update");
+  const cJSON *version = cJSON_GetObjectItemCaseSensitive(update, "version");
+  int leaf_delta = delta && cJSON_GetNumberValue(version) == 2;
+  if (!cJSON_IsObject(health) ||
+      (health->child && !validate_health_node(health, "engine_health", 0u, leaf_delta))) return 0;
   if (!delta) return health->child && update == NULL;
   if (!cJSON_IsObject(update)) return 0;
-  const cJSON *version = cJSON_GetObjectItemCaseSensitive(update, "version");
   const cJSON *base = cJSON_GetObjectItemCaseSensitive(update, "base");
   const cJSON *removed = cJSON_GetObjectItemCaseSensitive(update, "removed");
   if (!cJSON_IsNumber(version) || (version->valuedouble != 1.0 && version->valuedouble != 2.0) || !token(base, 64u) ||
@@ -1322,7 +1370,7 @@ int edr_egress_request_validate_for_scope(const char *method, const char *suffix
     const cJSON *result = cJSON_GetObjectItemCaseSensitive(root, "result");
     const char *type = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(result, "command_type"));
     const char *detail = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(result, "detail_utf8"));
-    if (!type || window_result != (!strcmp(type, EDR_ALERT_WINDOW_COMMAND)) ||
+    if (!type || window_result != edr_is_private_window_command(type) ||
         file_metadata_result != (!strcmp(type, "alert_file_metadata_v1")) ||
         (file_metadata_result && (!detail || strlen(detail) > 1024u)) ||
         !strcmp(type,"alert_window_query_v1") ||

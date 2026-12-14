@@ -32,6 +32,7 @@ extern void edr_pmfe_host_policy_shutdown(void);
 #include "pmfe_evidence.h"
 #include "edr/sha256.h"
 #include "edr/response.h"
+#include "edr/pmfe_export_diff.h"
 #include "pmfe_pe_arch.h"
 
 #if defined(__linux__)
@@ -449,7 +450,20 @@ static void pmfe_owner_for_va(const PmfeModuleRange *mods, int nmod, const void 
   snprintf(out, cap, "[ANONYMOUS_PRIVATE@%p]", (void *)p);
 }
 
-static int pmfe_baseline_windows(HANDLE proc, PmfeBaselineWin *out, int do_integrity) {
+typedef struct {
+  HANDLE proc;
+  uint8_t *base;
+} PmfeWinExportMemCtx;
+
+static int pmfe_win_export_read_mem(void *ctx, uint32_t rva, uint8_t *out, size_t len) {
+  PmfeWinExportMemCtx *mc = (PmfeWinExportMemCtx *)ctx;
+  SIZE_T br = 0u;
+  if (!mc || !mc->proc || !mc->base) return -1;
+  return (ReadProcessMemory(mc->proc, mc->base + rva, out, len, &br) && br == len) ? 0 : -1;
+}
+
+static int pmfe_baseline_windows(HANDLE proc, PmfeBaselineWin *out, int do_integrity,
+                                 EdrPmfeScanResult *scan_result) {
   memset(out, 0, sizeof(*out));
   HMODULE mods[512];
   DWORD cb_needed = 0;
@@ -535,6 +549,44 @@ static int pmfe_baseline_windows(HANDLE proc, PmfeBaselineWin *out, int do_integ
       if (pmfe_sha256_file_prefix(modpath, max_hash, hex65) == 0) {
         (void)hex65;
         out->disk_hash_ok++;
+      }
+      if (scan_result && edr_pmfe_is_watched_hook_module(modpath) &&
+          scan_result->inline_hook_count < EDR_PMFE_MAX_INLINE_HOOKS) {
+        FILE *mfp = fopen(modpath, "rb");
+        if (mfp) {
+          if (fseek(mfp, 0, SEEK_END) == 0) {
+            long msz = ftell(mfp);
+            if (msz > 0 && msz <= 16L * 1024L * 1024L && fseek(mfp, 0, SEEK_SET) == 0) {
+              uint8_t *pe = (uint8_t *)malloc((size_t)msz);
+              if (pe) {
+                size_t nr = fread(pe, 1u, (size_t)msz, mfp);
+                EdrPmfeExportHookDiff diffs[EDR_PMFE_MAX_INLINE_HOOKS];
+                PmfeWinExportMemCtx mc = {proc, base};
+                size_t rem = (size_t)(EDR_PMFE_MAX_INLINE_HOOKS - scan_result->inline_hook_count);
+                int nd = edr_pmfe_scan_module_exports_memory(
+                    pe, nr, modpath, pmfe_win_export_read_mem, &mc, diffs, rem);
+                for (int d = 0; d < nd && scan_result->inline_hook_count < EDR_PMFE_MAX_INLINE_HOOKS; d++) {
+                  EdrPmfeInlineHookResult *dst =
+                      &scan_result->inline_hooks[scan_result->inline_hook_count++];
+                  memset(dst, 0, sizeof(*dst));
+                  snprintf(dst->module_name, sizeof(dst->module_name), "%s", diffs[d].module_name);
+                  snprintf(dst->symbol_name, sizeof(dst->symbol_name), "%s", diffs[d].symbol_name);
+                  dst->export_rva = diffs[d].export_rva;
+                  dst->first_diff_offset = diffs[d].first_diff_offset;
+                  snprintf(dst->clean_hex, sizeof(dst->clean_hex), "%s", diffs[d].clean_hex);
+                  snprintf(dst->patched_hex, sizeof(dst->patched_hex), "%s", diffs[d].patched_hex);
+                  snprintf(dst->classification, sizeof(dst->classification), "%s", diffs[d].classification);
+                  out->stomp_suspicious++;
+                  if (!out->first_stomp_path[0]) {
+                    snprintf(out->first_stomp_path, sizeof(out->first_stomp_path), "%s", modpath);
+                  }
+                }
+                free(pe);
+              }
+            }
+          }
+          fclose(mfp);
+        }
       }
     }
   }
@@ -1631,13 +1683,13 @@ static int pmfe_scan_windows(const EdrPmfeTask *task, char *detail, size_t detai
     (void)QueryFullProcessImageNameA(h, 0, result->image_path, &image_len);
   }
   PmfeBaselineWin bm;
-  (void)pmfe_baseline_windows(h, &bm, do_mod);
+  (void)pmfe_baseline_windows(h, &bm, do_mod, result);
   unsigned regions = 0, cand = 0;
   (void)pmfe_coarse_vad_windows_handle(h, &regions, &cand);
   char vad_extra[896];
   if (result) {
     snprintf(result->module_integrity_scope, sizeof(result->module_integrity_scope),
-             "%s", do_mod ? "module_header_prefix" : "not_requested");
+             "%s", do_mod ? "module_header_and_exports" : "not_requested");
     result->regions_total = regions;
     result->private_exec = cand;
   }

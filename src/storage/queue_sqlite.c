@@ -821,6 +821,31 @@ static int p0_deferred_inventory_locked(uint64_t *pending, uint64_t *failed) {
   return 1;
 }
 
+/* These three health totals require the event table under the queue lock.
+ * Share one traversal. Only the byte subtotal excludes pending deliveries. */
+static int queue_event_inventory_locked(EdrStorageQueueCapacityMetrics *out) {
+  static const char sql[] =
+      "SELECT COALESCE(SUM(CASE WHEN status!='pending' THEN " QUEUE_LEDGER_EVENT_COST("") " END),0),"
+      "COUNT(CASE WHEN retention_class=1 AND retention_policy_version!=2 THEN 1 END),"
+      "COUNT(CASE WHEN recovery_state='retained_unresolved' THEN 1 END) FROM event_queue;";
+  sqlite3_stmt *st = NULL;
+  sqlite3_int64 retained, unclassified, unresolved;
+  if (sqlite3_prepare_v2(s_db, sql, -1, &st, NULL) != SQLITE_OK) return 0;
+  if (sqlite3_step(st) != SQLITE_ROW) {
+    sqlite3_finalize(st);
+    return 0;
+  }
+  retained = sqlite3_column_int64(st, 0);
+  unclassified = sqlite3_column_int64(st, 1);
+  unresolved = sqlite3_column_int64(st, 2);
+  sqlite3_finalize(st);
+  if (retained < 0 || unclassified < 0 || unresolved < 0) return 0;
+  out->retained_nonpending_bytes = (uint64_t)retained;
+  out->local_retention_unclassified_rows = (uint64_t)unclassified;
+  out->retained_unresolved_rows = (uint64_t)unresolved;
+  return 1;
+}
+
 static int queue_capacity_snapshot_locked(EdrStorageQueueCapacityMetrics *out) {
   char wal_path[sizeof(s_path) + 8u];
   char shm_path[sizeof(s_path) + 8u];
@@ -882,9 +907,7 @@ static int queue_capacity_snapshot_locked(EdrStorageQueueCapacityMetrics *out) {
     return 0; /* accounting_available remains false; retain unknown bytes. */
   }
   if (!queue_capacity_ledger_read_locked(&ledger, NULL) ||
-      !queue_sql_sum_locked("SELECT COALESCE(SUM(" QUEUE_LEDGER_EVENT_COST("") "),0) "
-                            "FROM event_queue WHERE status!='pending';",
-                            &out->retained_nonpending_bytes) ||
+      !queue_event_inventory_locked(out) ||
       !queue_sql_sum_locked("SELECT COUNT(*) FROM event_queue WHERE status='local_evidence';",
                             &out->local_evidence_rows) ||
       !queue_sql_sum_locked("SELECT local_retired_rows FROM queue_meta WHERE id=1;",&out->local_retired_rows) ||
@@ -894,13 +917,10 @@ static int queue_capacity_snapshot_locked(EdrStorageQueueCapacityMetrics *out) {
       !queue_sql_sum_locked("SELECT local_retention_protected_slices FROM queue_meta WHERE id=1;",&out->local_retention_protected_slices) ||
       !queue_sql_sum_locked("SELECT local_retention_integrity_failures FROM queue_meta WHERE id=1;",&out->local_retention_integrity_failures) ||
       !queue_sql_sum_locked("SELECT COUNT(*) FROM event_queue WHERE retention_policy_version=2;",&out->local_retention_typed_rows) ||
-      !queue_sql_sum_locked("SELECT COUNT(*) FROM event_queue WHERE retention_class=1 AND retention_policy_version!=2;",&out->local_retention_unclassified_rows) ||
       !queue_sql_sum_locked("SELECT COUNT(*) FROM event_queue WHERE status='policy_held';",
                             &out->policy_held_rows) ||
       !queue_sql_sum_locked("SELECT COUNT(*) FROM queue_meta WHERE length(legacy_lineage)>0;",
                             &out->legacy_owner_unacknowledged) ||
-      !queue_sql_sum_locked("SELECT COUNT(*) FROM event_queue WHERE recovery_state='retained_unresolved';",
-                            &out->retained_unresolved_rows) ||
       !queue_sql_sum_locked("SELECT COUNT(*) FROM queue_projection_relations WHERE receipt_state='pending';",
                             &out->projection_pending_rows) ||
       !queue_sql_sum_locked("SELECT COUNT(*) FROM queue_projection_relations WHERE receipt_state='acked';",
@@ -4090,6 +4110,40 @@ failed:
   fprintf(stderr,"[queue] startup physical estimate unavailable; schema unchanged\n");return 0;
 }
 
+/* A terminal scope mismatch survives restart and protects local evidence.
+ * Report only the fixed condition and local metadata, never identities, keys,
+ * snapshot bytes or free-form last_error. Diagnostics cannot authorize replay. */
+enum { P0_SCOPE_REPORT_LIMIT = 8 };
+static unsigned s_p0_scope_reports;
+
+static void report_deferred_scope_holds_locked(void) {
+  sqlite3_stmt *st = NULL;
+  unsigned shown = 0;
+  int rc = sqlite3_prepare_v2(s_db,
+      "SELECT rowid,family_mask,retry_count,updated_at FROM p0_deferred_match "
+      "INDEXED BY idx_queue_deferred_retention_hold "
+      "WHERE state!='completed' AND state='failed' "
+      "AND last_error='runtime_identity_changed' COLLATE BINARY ORDER BY rowid LIMIT ?;",
+      -1, &st, NULL);
+  s_p0_scope_reports = 0;
+  if (rc == SQLITE_OK) rc = sqlite3_bind_int(st, 1, P0_SCOPE_REPORT_LIMIT + 1);
+  if (rc == SQLITE_OK) {
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+      if (shown++ == P0_SCOPE_REPORT_LIMIT) {
+        fprintf(stderr, "[queue] deferred_retained truncated reason=runtime_identity_changed\n");
+        continue;
+      }
+      fprintf(stderr, "[queue] deferred_retained row_id=%lld family=%lld retries=%lld "
+              "failed_unix_s=%lld reason=runtime_identity_changed action=verify_original_scope\n",
+              (long long)sqlite3_column_int64(st, 0), (long long)sqlite3_column_int64(st, 1),
+              (long long)sqlite3_column_int64(st, 2), (long long)sqlite3_column_int64(st, 3));
+    }
+  }
+  sqlite3_finalize(st);
+  if (rc != SQLITE_DONE)
+    fprintf(stderr, "[queue] deferred scope diagnostics unavailable sqlite_rc=%d\n", rc);
+}
+
 EdrError edr_storage_queue_open(const char *path) {
   queue_state_lock();
   storage_queue_close_unlocked();
@@ -4410,6 +4464,7 @@ EdrError edr_storage_queue_open(const char *path) {
       }
     }
   }
+  report_deferred_scope_holds_locked();
   queue_state_unlock();
   return EDR_OK;
 }
@@ -4712,6 +4767,13 @@ static int p0_deferred_mark_failed_by_id_locked(sqlite3_int64 row_id,
   if (rc != SQLITE_DONE || changed != 1 || p0_deferred_end_durable_locked(1) != 0) {
     (void)p0_deferred_end_durable_locked(0);
     return -1;
+  }
+  if (!strcmp(reason, "runtime_identity_changed")) {
+    if (s_p0_scope_reports++ < P0_SCOPE_REPORT_LIMIT)
+      fprintf(stderr, "[queue] deferred_failed row_id=%lld reason=runtime_identity_changed "
+              "action=verify_original_scope\n", (long long)row_id);
+    else if (s_p0_scope_reports == P0_SCOPE_REPORT_LIMIT + 1)
+      fprintf(stderr, "[queue] deferred_failed truncated reason=runtime_identity_changed\n");
   }
   return 0;
 }

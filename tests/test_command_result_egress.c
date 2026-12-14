@@ -22,7 +22,8 @@
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"FAIL line %d: %s\n",__LINE__,#x); exit(1); } } while(0)
 int edr_local_evidence_cache_record_command_result(const char *id,const char *type,const char *status,
     int execution,int code,const char *detail,const char *artifacts) {
-  (void)id;(void)type;(void)status;(void)execution;(void)code;(void)detail;(void)artifacts;
+  CHECK(!type || strcmp(type, "ordinary_history_v2")); /* No generic cache copy of a private receipt. */
+  (void)id;(void)status;(void)execution;(void)code;(void)detail;(void)artifacts;
   return 0;
 }
 #ifdef _WIN32
@@ -44,16 +45,19 @@ static char *wire(const char *id,const char *type,const char *detail,const char 
   char *body=edr_command_result_http_json("ep","test",id,type,1,0,detail,
       (int64_t)time(NULL)*1000,correlation,"",""); CHECK(body);return body;
 }
-static EdrSoarCommandMeta task(const char *id,const char *type) {
+static EdrSoarCommandMeta task_with_request(const char *id,const char *type,const char *request) {
   EdrSoarCommandMeta m={0};
   snprintf(m.result_authorization.command_id,128,"%s",id);
   snprintf(m.result_authorization.command_type,64,"%s",type);
   snprintf(m.result_authorization.tenant_id,128,"tenant");
   snprintf(m.result_authorization.endpoint_id,128,"ep");
   m.result_authorization.expires_unix_ms=(int64_t)time(NULL)*1000+60000;
-  const char *request=!strcmp(type,"rtq_execute")?"{\"process_name\":\"foo\"}":"{}";
   CHECK(edr_command_result_bind_contract(&m.result_authorization,(const uint8_t*)request,strlen(request),(int64_t)time(NULL)*1000)==0);
   return m;
+}
+static EdrSoarCommandMeta task(const char *id,const char *type) {
+  const char *request=!strcmp(type,"rtq_execute")?"{\"process_name\":\"foo\"}":"{}";
+  return task_with_request(id,type,request);
 }
 static char *renewal(const char *id,const char *type,const char *kind,const char *content,int64_t expires) {
   char hash[65];CHECK(edr_sha256_hex((const uint8_t *)content,strlen(content),hash)==0);
@@ -77,8 +81,7 @@ static char *persisted_body(const char *id,const char *type) {
   free(r); CHECK(b); return b;
 }
 static void typed_owner_case(const char *id,const char *type,const char *request,const char *detail,int allowed_result) {
-  EdrSoarCommandMeta m=task(id,type);
-  CHECK(edr_command_result_bind_contract(&m.result_authorization,(const uint8_t*)request,strlen(request),(int64_t)time(NULL)*1000)==0);
+  EdrSoarCommandMeta m=task_with_request(id,type,request);
   CHECK(edr_command_state_finish(id,type,&m,"ok",1,0,detail,"",1)==0);
   char *body=persisted_body(id,type);CHECK(allowed("tenant","ep",body)==allowed_result);
   if(allowed_result)CHECK(!strstr(body,"UNRELATED-TEXT"));
@@ -89,6 +92,34 @@ static void typed_owner_case(const char *id,const char *type,const char *request
   free(record);free(body);
 }
 static void typed_owner_tests(void) {
+#define ALERT_REF "402e762a0305870c312b3a6c3dc08a462455d009aca4dcd856fda50dae3e0264"
+#define ALERT_REQUEST "{\"alert_ref\":\"" ALERT_REF "\"}"
+#define BASELINE_HEADER "{\"schema\":\"edr.local_baseline.snapshot.v1\",\"status\":\"ok\",\"state\":\"WARMING_UP\""
+#define ALERT_HEADER "{\"schema\":\"edr.local_baseline.alert.v1\",\"status\":\"ok\",\"top_anomalies\":[{\"detail\":\"UNRELATED-TEXT\"}]"
+#define ALERT_SCORE ALERT_HEADER ",\"alert_evaluation\":{\"ref\":\"" ALERT_REF "\",\"status\":\"found\",\"event_ns\":\"1797081400000000001\",\"state\":\"ADAPTIVE_ACTIVE\",\"cms_score\":0,\"total_score\":0.9,\"hst_score\":0.2,\"markov_score\":0.1,\"hard_ioa_score\":0.9,\"static_heur_score\":0.03,\"hard_prior_shortcircuit\":true,\"drift_triggered\":false,\"detail\":\"UNRELATED-TEXT\"}}"
+  typed_owner_case("host-snap","pull_local_baseline","{}",BASELINE_HEADER "}",1);
+  typed_owner_case("event-snap","pull_alert_baseline",ALERT_REQUEST,ALERT_SCORE,1);
+  char *scoped=persisted_body("event-snap","pull_alert_baseline");
+  CHECK(strstr(scoped,ALERT_REF) && strstr(scoped,"1797081400000000001") && strstr(scoped,"hard_prior_shortcircuit"));
+  free(scoped);
+  typed_owner_case("event-no-grant","pull_local_baseline","{}",ALERT_SCORE,0);
+  typed_owner_case("event-other","pull_alert_baseline",ALERT_REQUEST,ALERT_HEADER ",\"alert_evaluation\":{\"ref\":\"a02e762a0305870c312b3a6c3dc08a462455d009aca4dcd856fda50dae3e0264\",\"status\":\"not_available\"}}",0);
+  typed_owner_case("event-missing","pull_alert_baseline",ALERT_REQUEST,ALERT_HEADER ",\"alert_evaluation\":{\"ref\":\"" ALERT_REF "\",\"status\":\"not_available\"}}",1);
+  typed_owner_case("event-incomplete","pull_alert_baseline",ALERT_REQUEST,ALERT_HEADER ",\"alert_evaluation\":{\"ref\":\"" ALERT_REF "\",\"status\":\"found\"}}",0);
+  typed_owner_case("event-absent","pull_alert_baseline",ALERT_REQUEST,ALERT_HEADER "}",0);
+  typed_owner_case("event-host","pull_alert_baseline",ALERT_REQUEST,BASELINE_HEADER "}",0);
+  typed_owner_case("event-unknown","pull_alert_baseline",ALERT_REQUEST,ALERT_HEADER ",\"alert_evaluation\":{\"ref\":\"" ALERT_REF "\",\"status\":\"absent\"}}",0);
+  char corrupt[]=ALERT_SCORE;
+  *strstr(corrupt,"0.9")='2';
+  typed_owner_case("event-invalid","pull_alert_baseline",ALERT_REQUEST,corrupt,0);
+  char incomplete[]=ALERT_SCORE;
+  *strstr(incomplete,"hard_prior_shortcircuit")='Z';
+  typed_owner_case("event-no-prior","pull_alert_baseline",ALERT_REQUEST,incomplete,0);
+#undef ALERT_HEADER
+#undef ALERT_SCORE
+#undef ALERT_REF
+#undef ALERT_REQUEST
+#undef BASELINE_HEADER
   const char *listener="{\"schemaVersion\":1,\"sampledAt\":\"2026-11-15T00:00:00Z\",\"listeners\":[{\"port\":38471,\"protocol\":\"tcp\",\"scope\":\"loopback\"}],\"truncated\":false}";
   typed_owner_case("listener-ok","get_listener_summary_v1","{\"schema_version\":1,\"scope\":\"listeners_minimal\"}",listener,1);
   typed_owner_case("listener-wrong-scope","get_listener_summary_v1","{\"schema_version\":1,\"scope\":\"all\"}",listener,0);
@@ -954,6 +985,84 @@ static void upgrade_denial_projection_tests(void) {
 
 #include "alert_window_command_result_cases.h"
 
+static int history_route_allowed(const char *tenant, const char *endpoint, const char *body) {
+  char why[128];
+  return edr_egress_request_validate_for_scope("POST", EDR_ALERT_WINDOW_RESULT_SUFFIX,
+      "application/json", body, strlen(body), tenant, endpoint, why, sizeof(why)) == 0;
+}
+
+/* Even an empty page is bound to the original scope and private receipt.
+ * Retry and renewal exercise the durable owner rather than a mock validator. */
+static void ordinary_history_receipt(void) {
+  const char *type = "ordinary_history_v2", *id = "lcq-0123456789abcdef0123456789abcdef0123456789abcdef";
+  const int64_t issued = (int64_t)time(NULL) * 1000;
+  char request[1024], detail[1536];
+  int n = snprintf(request, sizeof(request),
+      "{\"tenant_id\":\"tenant\",\"endpoint_id\":\"ep\",\"alert_id\":\"a\",\"source_event_id\":\"evt\","
+      "\"pid\":42,\"process_start_key\":\"18446744073709551615\",\"process_creation_filetime_100ns\":\"133700000000000001\","
+      "\"source_time_ns\":\"1700000000000000001\",\"kind\":\"ordinary_history_v2\",\"from_ns\":\"1699999880000000001\","
+      "\"until_ns\":\"1700000120000000001\",\"limit\":200,\"max_bytes\":8192,\"history_page\":{"
+      "\"expires_unix_ms\":\"%lld\",\"consumed\":0,\"after_first_ns\":\"0\",\"after_host_seq\":\"0\","
+      "\"snapshot_sha256\":\"\",\"previous_task_id\":\"\",\"previous_result_sha256\":\"\"}}",
+      (long long)(issued + 60000));
+  CHECK(n > 0 && (size_t)n < sizeof(request));
+  n = snprintf(detail, sizeof(detail),
+      "{\"schema\":\"edr.ordinary-history.v2\",\"scope\":%s,\"rows\":[],\"absence_is_evidence\":false,"
+      "\"integrity_errors\":0,\"output_truncated\":false,"
+      "\"snapshot_sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}", request);
+  CHECK(n > 0 && (size_t)n < sizeof(detail));
+  EdrSoarCommandMeta m = {0};
+  m.issued_at_unix_ms = issued;
+  m.deadline_ms = 60000;
+  strcpy(m.soar_correlation_id, id);
+  EdrCommandResultAuthorization *a = &m.result_authorization;
+  strcpy(a->command_id, id);
+  strcpy(a->command_type, type);
+  strcpy(a->tenant_id, "tenant");
+  strcpy(a->endpoint_id, "ep");
+  a->expires_unix_ms = issued + 86400000;
+  CHECK(!edr_command_result_bind_contract(a, (const uint8_t *)request, strlen(request), issued));
+  CHECK(a->expires_unix_ms == issued + 60000);
+  /* A legacy renewal writer can extend the outer delivery expiry only.
+   * Reopening that record must never extend the signed page lifetime. */
+  EdrCommandResultAuthorization extended = *a;
+  extended.expires_unix_ms++;
+  char projected[8197];
+  CHECK(edr_command_result_project_detail(&extended, type, 1, 0, detail, projected, sizeof(projected)) != 0);
+  CHECK(!edr_command_result_project_detail(a, type, 3, 2, "synthetic-private", projected, sizeof(projected)));
+  CHECK(strstr(projected, "edr.command.status.v1") && !strstr(projected, "synthetic-private"));
+  CHECK(edr_command_result_project_detail(&extended, type, 3, 2, "synthetic-private", projected, sizeof(projected)) != 0);
+  CHECK(!edr_command_state_finish_once(id, type, &m, "ok", 1, 0, detail, "", 1));
+  EdrCommandStateRecord *r = calloc(1, sizeof(*r));
+  CHECK(r && edr_command_state_begin(id, type, NULL, NULL, r) == EDR_COMMAND_STATE_BEGIN_DUP_FINAL);
+  CHECK(r->report_pending && !r->report_policy_held && r->result_finished_unix_ms >= issued);
+  CHECK(strstr(r->detail, "edr.ordinary-history.v2"));
+  char *body = persisted_body(id, type);
+  CHECK(!allowed("tenant", "ep", body));
+  CHECK(history_route_allowed("tenant", "ep", body));
+  CHECK(!history_route_allowed("other", "ep", body));
+  CHECK(!history_route_allowed("tenant", "other", body));
+  char *changed = edr_command_result_http_json("ep", "test", id, type, 1, 0,
+      r->detail, r->result_finished_unix_ms + 1, id, "", "");
+  CHECK(changed && !history_route_allowed("tenant", "ep", changed));
+  edr_command_result_json_free(changed);
+
+  EdrSoarCommandMeta grant = task("renew-1", "result_delivery_renewal");
+  grant.result_authorization.expires_unix_ms = m.result_authorization.expires_unix_ms + 60000;
+  char *extension = renewal(id, type, "result", r->detail, grant.result_authorization.expires_unix_ms);
+  CHECK(renew(extension, &grant) == EDR_EGRESS_REQUEST_DENIED);
+  free(extension);
+  CHECK(!edr_command_state_mark_report_retry(r, "route unavailable", issued));
+  CHECK(edr_command_state_begin(id, type, NULL, NULL, r) == EDR_COMMAND_STATE_BEGIN_DUP_FINAL);
+  char *retry = persisted_body(id, type);
+  CHECK(!strcmp(body, retry) && history_route_allowed("tenant", "ep", retry));
+  CHECK(!allowed("tenant", "ep", retry));
+  CHECK(!edr_command_state_mark_reported(r));
+  CHECK(!history_route_allowed("tenant", "ep", retry));
+  free(retry);
+  free(body);
+  free(r);
+}
 
 static void alert_file_metadata_receipt_tests(void) {
   const char *type = "alert_file_metadata_v1";
@@ -1059,7 +1168,11 @@ static int fair_command_result_batch(void) {
 
 int main(int argc, char **argv) {
   if(argc==2 && !strcmp(argv[1],"--fair-result-batch"))return fair_command_result_batch();
-  if(argc==2 && !strcmp(argv[1],"--alert-window"))return alert_window_command_results();
+  if(argc==2 && !strcmp(argv[1],"--alert-window")) {
+    CHECK(!alert_window_command_results());
+    ordinary_history_receipt();
+    return 0;
+  }
   if(argc==4 && !strcmp(argv[1],"--project-recall"))return export_recall_projection(argv[2],argv[3]);
   CHECK(argc==1);
   upgrade_denial_projection_tests();

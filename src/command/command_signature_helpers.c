@@ -120,6 +120,9 @@ static int b64url_decode_raw(const char *s, uint8_t *out, size_t out_cap, size_t
       out[o++] = (uint8_t)((acc >> bits) & 0xffu);
     }
   }
+  /* Match the server's raw base64url encoder. Partial bytes must use
+   * zero pad bits so a signature has a unique final character. */
+  if (bits == 6u || (bits && (acc & ((1u << bits) - 1u)) != 0u)) return -1;
   *out_len = o;
   return 0;
 }

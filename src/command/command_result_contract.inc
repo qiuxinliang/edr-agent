@@ -2,6 +2,7 @@
  * This file is compiled only as part of command_state.c. */
 #include "edr/shell_session.h"
 #include "alert_window_scope.h"
+#include "baseline_alert_scope.h"
 #include "edr/rtq_contract.h"
 #include "edr/evidence_recall_manifest.h"
 static const char *result_text(const cJSON *o, const char *key) {
@@ -117,7 +118,7 @@ int edr_command_result_bind_contract(EdrCommandResultAuthorization *a,const uint
   /* A malformed/over-budget request can still receive a finite rejection;
    * it never receives query or raw-output authority. */
   snprintf(a->content_contract,sizeof(a->content_contract),"{\"schema\":\"edr.command.result-purpose.v1\",\"kind\":\"status\",\"max_bytes\":1024}");
-  if (!strcmp(a->command_type,ALERT_WINDOW_COMMAND) &&
+  if (edr_is_private_window_command(a->command_type) &&
       (!payload || !len || len>4096u || !window_wire_valid(payload,len))) return -1;
   cJSON *request=payload && len ? edr_egress_parse_purpose_object(payload,len) : cJSON_CreateObject();
   if(!cJSON_IsObject(request)){cJSON_Delete(request);return -1;}
@@ -129,13 +130,13 @@ int edr_command_result_bind_contract(EdrCommandResultAuthorization *a,const uint
   }
   const char *kind=file_metadata ? "alert_file_metadata_v1" : !strcmp(a->command_type,"REFRESH_ATTACK_SURFACE")?"attack_surface":
       !strcmp(a->command_type,"rtq_execute")?"rtq":
-      !strcmp(a->command_type,ALERT_WINDOW_COMMAND)?ALERT_WINDOW_COMMAND:
+      edr_is_private_window_command(a->command_type)?a->command_type:
       result_member(a->command_type,"rtq_query|rtr_list_connections")?"cached_rtq":
       !strcmp(a->command_type,"rtr_process_tree") && !strcmp(result_text(request,"view"),"parent_context")?"parent_context":
       !strcmp(a->command_type,"shell_open")?"shell_stream":
       !strcmp(a->command_type,"rtr_shell")?"shell_output":
-      result_member(a->command_type,"get_listener_summary_v1|list_modules|host_process_tree|rtr_file_stat|kill_process|isolate_host|restore_host|isolate_status|pull_local_baseline|pmfe_scan|yara_scan|collect_forensic|forensic|deep_forensic|targeted_forensic|memory_dump|velo_query")?"typed":
-      result_member(a->command_type,"noop|echo|telemetry_profile_update|put_file|forensic_cancel|rtr_rm_file|quarantine_file|unquarantine_file|shell_open|shell_input|shell_close|update_server_address|result_delivery_renewal|agent_update|agent_restart_service|agent_offboard|agent_uninstall")?"status":"unsupported";
+      result_member(a->command_type,"get_listener_summary_v1|list_modules|host_process_tree|rtr_file_stat|kill_process|isolate_host|restore_host|isolate_status|pull_local_baseline|pull_alert_baseline|pmfe_scan|yara_scan|collect_forensic|forensic|deep_forensic|targeted_forensic|memory_dump|velo_query")?"typed":
+      result_member(a->command_type,"noop|echo|telemetry_profile_update|put_file|forensic_cancel|rtr_rm_file|quarantine_file|unquarantine_file|shell_open|shell_input|shell_close|update_server_address|result_delivery_renewal|collect_case_original_v1|agent_update|agent_restart_service|agent_offboard|agent_uninstall")?"status":"unsupported";
   if(!strcmp(kind,"parent_context") && !result_integer(request,"max_bytes",512,EDR_COMMAND_STATE_DETAIL_CAP-1u,NULL)) {
     cJSON_Delete(request);return -1; /* Keep the finite status-only rejection grant above. */
   }
@@ -148,6 +149,15 @@ int edr_command_result_bind_contract(EdrCommandResultAuthorization *a,const uint
       cJSON_Delete(request); cJSON_Delete(contract); return -1;
     }
     rows=scope.limit;
+  } else if (!strcmp(kind, EDR_ORDINARY_HISTORY_COMMAND)) {
+    EdrOrdinaryHistoryPageQuery page;
+    if (!ordinary_page_scope(request,&page) || page.expires_unix_ms <= issued_ms ||
+        strcmp(page.scope.tenant_id,a->tenant_id) || strcmp(page.scope.endpoint_id,a->endpoint_id) ||
+        !strcmp(page.previous_task_id,a->command_id)) {
+      cJSON_Delete(request); cJSON_Delete(contract); return -1;
+    }
+    rows=page.scope.limit;
+    if (a->expires_unix_ms > page.expires_unix_ms) a->expires_unix_ms = page.expires_unix_ms;
   }
   if(!strcmp(kind,"cached_rtq")) {
     static const char *aliases[][2]={{"process_name","process_name_contains"},{"process_cmdline","cmdline_contains"},{"file_path","file_path_contains"},{"file_sha256","sha256"},{"event_type","type"}};
@@ -177,7 +187,7 @@ int edr_command_result_bind_contract(EdrCommandResultAuthorization *a,const uint
   if(ok)ok=cJSON_AddStringToObject(contract,"schema","edr.command.result-purpose.v1") &&
       cJSON_AddStringToObject(contract,"kind",kind) &&
       cJSON_AddNumberToObject(contract,"max_bytes",file_metadata || !strcmp(kind,"status")?1024:
-          (!strcmp(kind,"parent_context") || !strcmp(kind,ALERT_WINDOW_COMMAND))?cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(request,"max_bytes")):16383) &&
+          (!strcmp(kind,"parent_context") || edr_is_private_window_command(kind))?cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(request,"max_bytes")):16383) &&
       cJSON_AddNumberToObject(contract,"max_rows",rows) &&
       cJSON_AddNumberToObject(contract,"max_chunks",63) &&
       cJSON_AddNumberToObject(contract,"window_s",window) &&
@@ -188,6 +198,10 @@ int edr_command_result_bind_contract(EdrCommandResultAuthorization *a,const uint
     ok=scope && result_copy_fields(scope,request,
         "scope|path|process_creation_filetime_100ns|region_base|target_path|target_type|artifact|preset|mode|source",
         "schema_version|pid|max_modules|max_procs|region_size|max_files|max_depth|max_file_mb", "run_yara|extract_region");
+    if (ok && !strcmp(a->command_type, "pull_alert_baseline")) {
+      const char *ref = baseline_alert_ref(request);
+      ok = ref && cJSON_AddStringToObject(scope, "alert_ref", ref);
+    }
     if(ok){cJSON_Delete(request);request=scope;}else cJSON_Delete(scope);
   }
   if(ok && strcmp(kind,"status") && strcmp(kind,"unsupported")) {
@@ -668,6 +682,7 @@ static cJSON *result_shell(const cJSON *root,const cJSON *contract,const EdrComm
 #include "command_result_typed.inc"
 #include "command_result_file_metadata.inc"
 #include "command_result_alert_window.inc"
+#include "command_result_ordinary_history.inc"
 
 int edr_command_result_project_detail(const EdrCommandResultAuthorization *a,const char *type,
     int status,int exit_code,const char *detail,char *out,size_t cap) {
@@ -675,6 +690,14 @@ int edr_command_result_project_detail(const EdrCommandResultAuthorization *a,con
   cJSON *contract=edr_egress_parse_purpose_object(a->content_contract,strlen(a->content_contract)),*raw=edr_egress_parse_purpose_object(detail,strlen(detail)),*inner=NULL,*projected=NULL;
   const char *kind=result_text(contract,"kind");double max_bytes;
   if(strcmp(result_text(contract,"schema"),"edr.command.result-purpose.v1")||!result_integer(contract,"max_bytes",1,16383,&max_bytes))goto done;
+  /* A pre-v2 writer can renew a durable grant during rollback. Recheck its
+   * signed root lifetime on every send, including failed executions. */
+  if (status != 1 && !strcmp(kind, EDR_ORDINARY_HISTORY_COMMAND)) {
+    EdrOrdinaryHistoryPageQuery page;
+    if (strcmp(type, a->command_type) || strcmp(type, kind) ||
+        !ordinary_page_scope(cJSON_GetObjectItemCaseSensitive(contract, "request"), &page) ||
+        a->expires_unix_ms <= 0 || a->expires_unix_ms > page.expires_unix_ms) goto done;
+  }
   const cJSON *wrapper_raw=cJSON_GetObjectItemCaseSensitive(raw,"raw_detail");
   const cJSON *body=raw;
   if(cJSON_IsString(wrapper_raw) && !*result_text(raw,"schema") && cJSON_HasObjectItem(raw,"task_id")) {
@@ -708,11 +731,12 @@ int edr_command_result_project_detail(const EdrCommandResultAuthorization *a,con
   else if(!strcmp(type,"shell_stream") && !strcmp(kind,"shell_stream"))projected=result_shell(body,contract,a,1);
   else if(!strcmp(type,"rtr_shell") && !strcmp(kind,"shell_output") && body && cJSON_HasObjectItem(body,"output"))projected=result_shell(body,contract,a,0);
   else if(status==1 && !strcmp(type,"rtq_execute") && !strcmp(kind,"rtq"))projected=result_query(body,contract,a,0);
-  else if(status==1 && !strcmp(type,ALERT_WINDOW_COMMAND)) {
+  else if(status==1 && edr_is_private_window_command(type)) {
     const char *wire=inner ? wrapper_raw->valuestring : detail;
     if (!exit_code && !strcmp(type,a->command_type) && !strcmp(kind,type) &&
         strlen(wire)<=(size_t)max_bytes && window_wire_valid((const uint8_t *)wire,strlen(wire)))
-      projected=result_alert_window(body,contract,a);
+      projected=!strcmp(type,ALERT_WINDOW_COMMAND) ? result_alert_window(body,contract,a)
+                                                   : result_ordinary_page(body,contract,a);
   }
   else if(status==1 && result_member(type,"rtq_query|rtr_list_connections") && !strcmp(type,a->command_type) && !strcmp(kind,"cached_rtq"))projected=result_query(body,contract,a,1);
   else if(status==1 && !strcmp(type,"rtr_process_tree") && !strcmp(kind,"parent_context"))projected=result_parent_context(body,contract,a);

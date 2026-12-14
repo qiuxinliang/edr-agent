@@ -154,6 +154,15 @@ typedef struct {
   uint32_t capacity_last_cause;
   uint32_t capacity_last_sqlite_rc; /* 0 when no SQLite result was captured. */
   uint32_t capacity_last_owner; /* 0 none, 1 candidate, 2 context. */
+  struct {
+    uint32_t owner; /* 0 none, 1 candidate, 2 context. */
+    uint32_t page_accounting_available;
+    int64_t observed_unix_ms;
+    uint64_t db_bytes;
+    uint64_t wal_bytes;
+    uint64_t allocated_nonfreelist_bytes;
+    uint64_t freelist_bytes;
+  } first_db_wal_refusal;
   uint64_t maintenance_runs;
   uint32_t maintenance_state; /* 0 idle, 1 runnable, 2 parked, 3 backoff. */
   uint32_t maintenance_pending; /* RAM work intent, not a database row count. */
@@ -268,6 +277,9 @@ typedef struct {
   char last_engine[32];
   int64_t last_event_time_ns;
   char last_error[160];
+  int ordinary_history_open; /* Open and initialized, not merely configured. */
+  int ordinary_history_idle; /* Existing sidecar passed the read-only startup probe. */
+  int p0_script_available; /* Encrypted script evidence available to the signed owner reader. */
 } EdrEvidenceCacheStatus;
 
 /* SQLite readers must use this view for artifact delivery. It preserves the
@@ -421,6 +433,26 @@ typedef struct {
 int edr_local_evidence_cache_query_alert_window_json(
     const EdrAlertWindowQuery *query, char *out, size_t cap);
 
+/* A signed ordinary-history page has its own authorization and lifetime.
+ * scope.expires_unix_ms bounds this page, expires_unix_ms bounds the chain.
+ * consumed counts rows within the cumulative signed limit, never an offset
+ * supplied independently of the snapshot and exact ordering key. */
+typedef struct {
+  EdrAlertWindowQuery scope;
+  int64_t expires_unix_ms;
+  uint32_t consumed;
+  int64_t after_first_ns;
+  uint64_t after_host_seq;
+  const char *snapshot_sha256, *previous_task_id, *previous_result_sha256;
+  /* Opt-in, signed pre-window selection. Zero preserves the original prefix. */
+  int edges_v1;
+  /* Select only protected trigger and linked post scripts. Never use the ordinary table. */
+  int p0_script_v1;
+} EdrOrdinaryHistoryPageQuery;
+
+int edr_local_evidence_cache_query_ordinary_history_page_json(
+    const EdrOrdinaryHistoryPageQuery *query, char *out, size_t cap);
+
 /* Record a bounded, interval-coalesced coverage gap. Yields immediately without
  * competing with p0_candidates when the database is near capacity. Returns 0
  * when stored/coalesced, 1 when yielded under pressure, -1 on invalid args. */
@@ -442,6 +474,13 @@ int edr_local_evidence_cache_lookup_dns_resolution(
 /* WP8+WP9: Opt-in (EDR_ORDINARY_HISTORY=1) generation-bound ordinary history
  * query with 250ms interval coalescing. Returns 0 on success. */
 int edr_local_evidence_cache_query_ordinary_history_json(
+    const char *tenant_id, const char *endpoint_id, uint32_t pid,
+    uint64_t process_start_key, uint64_t process_creation_filetime_100ns,
+    int64_t from_ns, int64_t until_ns, uint32_t limit, char *out, size_t cap);
+
+/* Only for an authorized ordinary_history_v1 grant. Reject integrity failures
+ * and fit a nonempty prefix of whole rows on byte overflow. cap includes NUL. */
+int edr_local_evidence_cache_query_ordinary_history_receipt_json(
     const char *tenant_id, const char *endpoint_id, uint32_t pid,
     uint64_t process_start_key, uint64_t process_creation_filetime_100ns,
     int64_t from_ns, int64_t until_ns, uint32_t limit, char *out, size_t cap);
@@ -527,7 +566,12 @@ int edr_local_evidence_cache_accounting_json(const EdrEvidenceCacheStatus *statu
 /* A single-threaded fixture may install SQLite callbacks before submitting records. */
 struct sqlite3;
 struct sqlite3 *edr_local_evidence_cache_test_sqlite_connection(void);
+struct sqlite3 *edr_local_evidence_cache_test_ordinary_connection(void);
 int edr_local_evidence_cache_test_last_close_sqlite_rc(void);
+#ifdef EDR_HAVE_ZSTD
+/* Only for the isolated owner-frame trial, before opening the cache. */
+void edr_local_evidence_cache_test_set_owner_frames(int enabled);
+#endif
 #endif
 /* Exercise the saturating epoch transition without changing the live epoch. */
 uint64_t edr_local_evidence_cache_test_next_accounting_generation(uint64_t *counter);
@@ -540,6 +584,8 @@ void edr_local_evidence_cache_test_set_now_unix_ns(int64_t now_ns);
 void edr_local_evidence_cache_test_set_retention_monotonic_ms(int64_t now_ms);
 /* One-shot sample override after a successful owner commit; -1 disables it. */
 void edr_local_evidence_cache_test_set_retention_after_commit_monotonic_ms(int64_t now_ms);
+/* Isolate a scheduler fixture from host I/O latency using its owner clock. */
+void edr_local_evidence_cache_test_use_owner_clock(int enabled);
 /* Aborts the next candidate-cache transaction commits from SQLite's commit
  * hook. This is test-only evidence that counters and dedupe state move only
  * after the durable boundary succeeds. */
@@ -587,6 +633,11 @@ void edr_local_evidence_cache_status_json(char *out, size_t cap);
 
 /** Read-only compact JSON map of context-reference writes keyed by event type. */
 int edr_local_evidence_cache_context_ref_write_sources_json(char *out, size_t cap);
+
+/** Format the context-reference map from an existing status snapshot. Returns
+ * the bytes written or -1 if the supplied buffer is insufficient. */
+int edr_local_evidence_cache_context_ref_write_sources_json_from_status(
+    const EdrEvidenceCacheStatus *status, char *out, size_t cap);
 
 /**
  * RTQ/RTR 轻量查询：payload_json 支持 event_type/type、pid、endpoint_id、

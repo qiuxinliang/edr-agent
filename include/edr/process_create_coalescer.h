@@ -24,6 +24,12 @@ typedef struct {
   uint64_t shutdown_drained;
   uint64_t stale_rejects;
   uint64_t ambiguous_rejects;
+  /* Inputs, rejected pair comparisons, and kernel outcomes have distinct
+   * denominators. The same observation can contribute to multiple counters. */
+  uint64_t audit_seen;
+  uint64_t audit_before_kernel;
+  uint64_t audit_merged;
+  uint64_t audit_missing;
 } EdrProcessCoalescerMetrics;
 
 void edr_process_coalescer_reset(void);

@@ -60,10 +60,23 @@ for name,(stage,kind) in mapping.items():
   c={'start':m.start(),'end':i,'old':old,'previous':prior,'stage':stage,'kind':kind,'owner':owner['name'],'line':s.count('\n',0,m.start())+1}
   owner['calls'].append(c);changes.append(c)
 changes.sort(key=lambda c:c['start']);assert all(a['end']<=c['start'] for a,c in zip(changes,changes[1:]))
-assert len(changes) == 79, 'review fixed pipeline IDs 1..79 before changing probes'
-for callsite_id,c in enumerate(changes,1):
+# Append IDs for new calls. The first two P0 calls in process_ready_record
+# belong to the Linux branch. Keep the original IDs on the Windows #else.
+extra_sites = {
+ ('baseline_resolve_signer_trusted','edr_process_evidence_poll'):138,
+ ('process_ready_record','edr_p0_rule_try_emit_with_command_facts_status'):139,
+ ('process_ready_record','edr_p0_rule_try_emit_status'):140,
+ ('process_one_slot','edr_p0_rule_try_emit'):141,
+}
+legacy_id = 0
+for c in changes:
+ callsite_id = extra_sites.pop((c['owner'],c['old'].split('(')[0]),None)
+ if callsite_id is None:
+  legacy_id += 1
+  callsite_id = legacy_id
  c['callsite_id']=callsite_id
  c['new']=f"PREPROCESS_SUBSTAGE_{c['kind']}({c['stage']}u, {callsite_id}u, {c['previous']}, {c['old']})"
+assert not extra_sites and legacy_id == 79, 'review pipeline IDs before changing probes'
 insertions=[]
 for f in functions:
  if f['calls']:
@@ -133,12 +146,12 @@ manifest = {
     'template_sha256': hashlib.sha256((template_base/'service_substage_frontier.inc').read_bytes()).hexdigest(),
     'closed_set': {'0':'unknown','1':'decode','2':'generation','3':'token',
                    '4':'cache','5':'evidence','6':'P0','7':'correlation','8':'record'},
-    'callsite_inventory': {'unknown':0,'count':79,'order':'ascending raw decoded source offset',
-                          'phase_bins':13,'callsite_bins':138},
-    'join_sampling': {'version':4,'interval_ms':10,'sample_cap':6001,'absolute_deadline_ns':60000000000,
+    'callsite_inventory': {'unknown':0,'count':83,'order':'source order with stable IDs',
+                          'phase_bins':13,'callsite_bins':152},
+    'join_sampling': {'version':5,'interval_ms':10,'sample_cap':6001,'absolute_deadline_ns':60000000000,
                       'clock_owner':'stop observer only','new_threads':0,
                       'deadline_boundary':'post-wait now >= deadline returns WAIT_TIMEOUT; WAIT_FAILED preserves original error',
-                      'line_prefix':'[preprocess] worker join samples version=4',
+                      'line_prefix':'[preprocess] worker join samples version=5',
                       'writer_gate':'preprocess_main registered Windows thread ID'},
     'changes': [c for c in changes if not c.get('declaration')],
     'local_previous_arrays': [{'owner': f['name'], 'size':len(f['calls'])}
@@ -188,10 +201,12 @@ cache_add('U32', 'context_match', 'context_window_matches context_before_count')
 cache_add('INT', 'ordinary_coalesce', 'ordinary_aggregate_should_coalesce')
 cache_add('VOID', 'hot_ring_copy', 'context_ring_capture ring_record')
 cache_add('VOID', 'metric_or_failure_may_flush_sql', 'record_metric_drop record_persistence_failure')
-cache_add('INT', 'candidate_lookup_or_budget_may_maintain', 'sqlite_candidate_exists sqlite_size_budget_allow_mode')
+cache_add('INT', 'candidate_lookup_or_budget_may_maintain', 'sqlite_candidate_exists sqlite_size_budget_allow_candidate')
 cache_add('INT', 'candidate_transaction', 'sqlite_record_candidate')
-cache_add('VOID', 'candidate_post_commit', 'promote_context_before_window mark_context_window candidate_dedupe_admit')
-cache_add('INT', 'context_prepare_budget_transaction', 'sqlite_record_budgeted_context_artifacts')
+cache_add('VOID', 'candidate_post_commit', 'promote_context_before_window candidate_dedupe_admit')
+cache_add('VOID', 'post_context', 'record_post_context_for_windows_locked')
+cache_add('VOID', 'candidate_failure', 'record_candidate_write_failure')
+cache_add('VOID', 'ordinary_history', 'ordinary_history_record_locked')
 cache_changes = []
 for name, (kind, semantic) in cache_mapping.items():
  for m in re.finditer(r'\b'+name+r'\s*\(', cache_masked):
@@ -203,14 +218,18 @@ for name, (kind, semantic) in cache_mapping.items():
                         'kind':kind, 'semantic':semantic, 'owner':'edr_local_evidence_cache_record_behavior',
                         'line':cache_text.count('\n', 0, m.start())+1})
 cache_changes.sort(key=lambda c:c['start'])
-assert len(cache_changes) == 44, 'review the fixed direct-call cache inventory'
+# Preserve surviving v4 IDs, including the admission and failure helpers.
+# Removed sites 106 and 110..115 remain reserved for historical samples.
+cache_sites = (81,82,83,85,142,143,86,87,88,89,144,90,91,92,93,94,95,
+               145,146,147,148,96,97,98,84,149,99,100,101,102,103,104,
+               105,107,108,109,150,151,116,117,118,119,120,121,122,123,124)
+assert len(cache_changes) == len(cache_sites), 'review direct-call cache inventory'
 assert all(a['end'] <= c['start'] for a,c in zip(cache_changes, cache_changes[1:]))
 for index,c in enumerate(cache_changes):
- site = 81 + index
- assert site < 128, 'fixed namespace exhausted; stop instead of growing it'
+ site = cache_sites[index]
  c.update(callsite_id=site, stage=8, previous=f'cache_previous[{index}]')
  c['new'] = f"SERVICE_CACHE_{c['kind']}({site}u, {c['previous']}, {c['old']})"
-cache_declaration = '\n  uint64_t cache_previous[44];'
+cache_declaration = f'\n  uint64_t cache_previous[{len(cache_sites)}];'
 cache_bridge = '''/* Test-only cross-TU bridge: the pipeline owns the sole frontier state. */
 extern uint64_t preprocess_substage_enter(unsigned substage, unsigned callsite);
 extern void preprocess_substage_leave(uint64_t previous);
@@ -270,7 +289,9 @@ owner_begin = cache_text.index('  sqlite3_stmt *owner = NULL;', transaction_open
 fact_begin = cache_text.index('  if (prepared->fact_insert) {', owner_begin, transaction_end)
 writer_begin = cache_text.index('  EdrContextWriter writer;', fact_begin, transaction_end)
 transaction_changes = []
+owner_cleanup = cache_text.index('owner_prepare_failed:',writer_begin,transaction_end)
 transaction_names = {
+ 'cache_stmt_get':('STMT',None,'sql'), 'cache_stmt_release':('VOID',None,'sql'),
  'exec_sql':('INT',128,'begin_immediate'),
  'sqlite3_prepare_v2':('INT',None,'sql'), 'sqlite3_bind_text':('INT',None,'sql'),
  'sqlite3_step':('INT',None,'sql'), 'sqlite3_reset':('INT',None,'sql'),
@@ -287,8 +308,8 @@ for name,(kind,site,semantic) in transaction_names.items():
   while depth:
    depth += (cache_masked[end] == '(') - (cache_masked[end] == ')');end += 1
   if site is None:
-   assert owner_begin <= match.start() < writer_begin
-   actual_site = 129 if match.start() < fact_begin else 130
+   assert owner_begin <= match.start() < writer_begin or match.start() > owner_cleanup
+   actual_site = 130 if fact_begin <= match.start() < writer_begin else 129
    actual_semantic = 'retained_owner_sql' if actual_site == 129 else 'fact_sql'
   else:
    actual_site, actual_semantic = site, semantic
@@ -298,17 +319,22 @@ for name,(kind,site,semantic) in transaction_names.items():
       'semantic':actual_semantic,'owner':'sqlite_record_context_artifacts',
       'line':cache_text.count('\n',0,match.start())+1,'callsite_id':actual_site,'stage':8})
 transaction_changes.sort(key=lambda c:c['start'])
-assert len(transaction_changes) == 27
+assert len(transaction_changes) == 31
 assert all(a['end'] <= c['start'] for a,c in zip(transaction_changes,transaction_changes[1:]))
-assert {site:sum(c['callsite_id']==site for c in transaction_changes) for site in range(128,135)} == {128:1,129:11,130:10,131:1,132:1,133:2,134:1}
+assert {site:sum(c['callsite_id']==site for c in transaction_changes) for site in range(128,135)} == {128:1,129:15,130:10,131:1,132:1,133:2,134:1}
 for index,c in enumerate(transaction_changes):
  c['previous'] = f'transaction_previous[{index}]'
  c['new'] = f"SERVICE_TRANSACTION_{c['kind']}({c['callsite_id']}u, {c['previous']}, {c['old']})"
-transaction_declaration = '\n  uint64_t transaction_previous[27];'
+transaction_declaration = '\n  uint64_t transaction_previous[31];'
 transaction_bridge = '''
 /* Existing int-leave implementation is below; this exact prototype remains
  * in the original SQLite branch. No new frontier state or function body. */
 static int service_cache_int_leave(uint64_t previous, int result);
+static sqlite3_stmt *service_stmt_leave(uint64_t previous, sqlite3_stmt *result) {
+  preprocess_substage_leave(previous); return result;
+}
+#define SERVICE_TRANSACTION_STMT(site, previous, call) \\
+  ((previous) = preprocess_substage_enter(8u, site), service_stmt_leave((previous), (call)))
 #define SERVICE_TRANSACTION_VOID(site, previous, call) \\
   ((previous) = preprocess_substage_enter(8u, site), (call), preprocess_substage_leave(previous))
 #define SERVICE_TRANSACTION_INT(site, previous, call) \\
@@ -408,12 +434,13 @@ assert cache_source.read_bytes() == cache_raw, 'cache source changed during gene
 cache_target = output/'cache.service.instrumented.c'
 cache_target.write_bytes(cache_changed.encode('utf-8'))
 assert cache_target.read_bytes() == cache_changed.encode('utf-8')
-namespace = {'phase_bins':13, 'callsite_bins':138, 'unknown':0,
-             'pipeline_range':[1,79], 'cache_envelope':80, 'cache_direct_range':[81,124],
+namespace = {'phase_bins':13, 'callsite_bins':152, 'unknown':0,
+             'pipeline_range':[1,79], 'pipeline_extra_range':[138,141],
+             'cache_extra_range':[142,151], 'retired_ids':[106,110,111,112,113,114,115], 'cache_envelope':80, 'cache_direct_range':[81,124],
              'cache_nested_range':[125,127], 'cache_transaction_range':[128,134],
-             'cache_wal_envelope':135, 'cache_wal_range':[136,137], 'max_assigned_id':137, 'unassigned_range':[],
+             'cache_wal_envelope':135, 'cache_wal_range':[136,137], 'max_assigned_id':151, 'unassigned_range':[],
              'single_frontier_owner':'generated pipeline registered preprocess worker',
-             'sampling_version':4}
+             'sampling_version':5}
 manifest['namespace'] = namespace
 cache_manifest = {
  'schema':'edr.test.service-cache-source.v2', 'source':str(cache_source), 'output':str(cache_target),
@@ -438,7 +465,7 @@ cache_manifest = {
                 'metric/failure helpers may flush SQL; budget may run maintenance',
                 'context helper includes reads/budget/transaction and exact replay may not write',
                 'nested125/126/127 cover preparation/capacity/transaction helpers, not individual SQL or fsync',
-                'function envelopes cover every registered-worker call, including record_alert_context; not only site114',
+                'function envelopes cover every registered-worker call, including record_alert_context; including new post-context sites',
                 'one frontier identifies the innermost wrapped helper, not its complete caller stack; do not add nested populations',
                 'lock-acquire probe includes existing production lock timing work',
                 'nominal samples are not exact time, SQL attribution or additive nested costs',
@@ -463,7 +490,7 @@ proof_cache = cache_before_proof.decode('utf-8')+proof_append
 assert proof_pipeline.replace(proof_bridge, '', 1).replace(proof_call, '', 1).encode('utf-8') == pipeline_before_proof
 assert proof_cache.removesuffix(proof_append).encode('utf-8') == cache_before_proof
 assert manifest['namespace'] == cache_manifest['namespace'] == namespace
-assert namespace['max_assigned_id'] == 137
+assert namespace['max_assigned_id'] == 151
 assert source.read_bytes() == raw and cache_source.read_bytes() == cache_raw
 target.write_bytes(proof_pipeline.encode('utf-8'))
 cache_target.write_bytes(proof_cache.encode('utf-8'))
@@ -485,9 +512,9 @@ cache_manifest['positive_cache_proof'] = dict(proof_contract, remove_append=proo
 for filename, proof in [('SERVICE-SOURCE-TRANSFORM-v2.json',manifest),
                         ('SERVICE-CACHE-SOURCE-TRANSFORM-v2.json',cache_manifest)]:
  (output/filename).write_bytes((json.dumps(proof, indent=2)+'\n').encode('utf-8'))
-print(json.dumps({'source_count':2,'pipeline_call_transforms':79,'cache_call_transforms':44,
-                  'cache_nested_envelopes':3, 'cache_transaction_calls':27,
+print(json.dumps({'source_count':2,'pipeline_call_transforms':len(manifest['changes']),'cache_call_transforms':len(cache_changes),
+                  'cache_nested_envelopes':3, 'cache_transaction_calls':len(transaction_changes),
                   'cache_wal_envelopes':1, 'cache_wal_calls':2,
-                  'inverse_raw_exact':True, 'max_assigned_id':137, 'callsite_bins':138,
+                  'inverse_raw_exact':True, 'max_assigned_id':151, 'callsite_bins':152,
                   'generated_sha256':manifest['generated_sha256'],
                   'cache_generated_sha256':cache_manifest['generated_sha256']}))
