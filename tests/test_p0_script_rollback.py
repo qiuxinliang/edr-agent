@@ -30,16 +30,36 @@ def invoke(work, *args, expected=0, records=None, **settings):
 def probe(work, agent, expected, override=False):
     db, config, output = work / CACHE, work / "agent.toml", work / "probe.result"
     config.write_text('[offline]\nevidence_cache_path=' + json.dumps(str(work / "unused" if override else db)) + '\n')
-    before = {p.name: hashlib.sha256(p.read_bytes()).digest() for p in (db, work / (CACHE + "-wal")) if p.exists()}
+    wal = work / (CACHE + "-wal")
     env = {"EDR_EVIDENCE_CACHE_PATH": str(db)} if override else {}
-    invoke(work, agent, "--p0-script-rollback-preflight", "--config", config, "--output", output,
-           expected=expected, **env)
-    assert before == {p.name: hashlib.sha256(p.read_bytes()).digest() for p in (db, work / (CACHE + "-wal")) if p.exists()}
-    if expected:
-        assert not output.exists()
-    else:
-        assert output.read_bytes() == b"0"
-        output.unlink()
+
+    def fingerprints():
+        return {p.name: (p.stat().st_size, hashlib.sha256(p.read_bytes()).digest())
+                for p in (db, wal) if p.exists()}
+
+    def check_receipt():
+        invoke(work, agent, "--p0-script-rollback-preflight", "--config", config, "--output", output,
+               expected=expected, **env)
+        if expected:
+            assert not output.exists()
+        else:
+            assert output.read_bytes() == b"0"
+            output.unlink()
+        return fingerprints()
+
+    before = fingerprints()
+    after = check_receipt()
+    if db.name in before and wal.name not in before and wal.name in after:
+        # Stock SQLite can create an empty WAL on the first read-only open
+        # after the last writer closes. Require a stable second cold open.
+        assert wal.is_file() and not wal.is_symlink()
+        with db.open("rb") as f:
+            header = f.read(20)
+        assert header[:16] == b"SQLite format 3\0" and header[18:20] == b"\x02\x02"
+        assert after == {**before, wal.name: (0, hashlib.sha256(b"").digest())}, (before, after)
+        print("P0 rollback probe: read-only open created an empty WAL; checking stable reopen", flush=True)
+        before, after = after, check_receipt()
+    assert before == after, (before, after)
 
 
 def snapshot(work):

@@ -375,12 +375,22 @@ static void clean_close_with_pending(void) {
   unsigned admitted=fill_until_pending(now,first);record(second,admitted+1u,now);
   assert(edr_p0_rule_emit_pre_evaluation_gate(second,"evidence_enrichment_timeout")==2);
   edr_storage_queue_test_set_delivery_time(now+7200);edr_storage_queue_test_set_local_retention_elapsed(7200);
-  edr_storage_queue_test_run_cleanup();edr_p0_rule_test_set_monotonic_ms(1300u);
+  /* A retention slice may stop after one row at its 20 ms budget. Only
+   * expired fill rows exist here. Require progress before retrying the owner. */
+  sqlite3 *db=NULL;assert(sqlite3_open(path,&db)==SQLITE_OK);
+  int64_t remaining=scalar(db,"SELECT COUNT(*) FROM event_queue WHERE " ORDINARY_ROW);
+  assert(remaining==admitted);
+  for(unsigned slice=0;slice<admitted && remaining>0;++slice) {
+    edr_storage_queue_test_run_cleanup();
+    int64_t next=scalar(db,"SELECT COUNT(*) FROM event_queue WHERE " ORDINARY_ROW);
+    assert(next<remaining);remaining=next;
+  }
+  assert(remaining==0);
+  edr_p0_rule_test_set_monotonic_ms(1300u);
   assert(edr_p0_rule_poll_source_only_durable_retry(out)==1 && !strcmp(out->event_id,first->event_id));
   EdrStorageQueueP0SourceOnlyLatch latch;EdrP0EmitMetrics metrics;
   assert(edr_storage_queue_p0_source_only_latch_get(&latch)==EDR_OK && latch.latched && !latch.recovery_required);
   edr_p0_rule_get_emit_metrics(&metrics);assert(metrics.source_only_retry_pending==1u && metrics.source_only_terminal_unhealthy);
-  sqlite3 *db=NULL;assert(sqlite3_open(path,&db)==SQLITE_OK);
   assert_exact_source(db,first);source_row_sha(db,first->event_id,before);
   assert(scalar(db,"SELECT COUNT(*) FROM event_queue WHERE " AUDIT_ROW)==0);
   assert(sqlite3_close(db)==SQLITE_OK);edr_storage_queue_close();
