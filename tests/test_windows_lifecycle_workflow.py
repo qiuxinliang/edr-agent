@@ -250,6 +250,23 @@ class WindowsLifecycleWorkflowTests(unittest.TestCase):
         self.assertIn('run: ./tests/test_windows_lifecycle_first_hop.ps1',regression)
         self.assertLess(self.text.index('- name: Verify old updater lifecycle orchestration'),self.text.index('- name: '+DOWNLOAD_STEP))
 
+    def test_full_796_rebuild_uses_published_baseline_and_no_split(self):
+        release = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+        branch = "codex/win-3.2.796-validation-rebuild"
+        for key in ("EDR_VALIDATION_REBUILD:", "validation_rebuild:"):
+            self.assertIn(branch, next(line for line in release.splitlines() if line.strip().startswith(key)))
+        self.assertIn(branch, step(release, "Reject lifecycle benchmarking outside validation rebuilds"))
+        self.assertIn(branch, step(release, "Select published baseline for this run"))
+        _, full, _ = download_branches(self.text)
+        self.assertIn("$draft.target_commitish -cne $env:GITHUB_SHA", full)
+        self.assertIn("$targetManifestObj.build_provenance.run_id -cne $env:GITHUB_RUN_ID", full)
+        self.assertIn("$oldAgent.digest -cne \"sha256:$oldHash\"", full)
+        self.assertIn("EDR_LIFECYCLE_OBSERVED_BASELINE_SHA256=$oldHash", full)
+        setup = step(self.text, SETUP_STEP)
+        self.assertIn("if ($env:TARGET_TAG -ceq 'win_3.2.796') { 'full' }", setup)
+        self.assertIn("$env:LIFECYCLE_PACKAGE_SCOPE -cne $expectedScope", setup)
+        self.assertIn("if ($expectedScope -ceq 'headless')", setup)
+
     def test_rebuild_binds_storage_pair_to_the_target_version(self):
         release = RELEASE_WORKFLOW.read_text(encoding='utf-8')
         setup = step(self.text, 'Initialize native maintenance compiler and dependencies')

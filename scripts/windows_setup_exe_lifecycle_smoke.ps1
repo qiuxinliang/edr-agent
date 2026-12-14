@@ -891,7 +891,11 @@ try {
   if ($validationRebuild) {
     if ($env:GITHUB_ACTIONS -cne 'true' -or $SignedPublisherValidation -or $SkipSetupRollback -or
         $RuntimeMode -cne 'service' -or -not $ExerciseInstallerTimeout -or
-        $BaselineVersion -cne '3.2.788' -or $TargetVersion -cnotin @('3.2.790','3.2.795','3.2.797') -or
+        $BaselineVersion -cne '3.2.788' -or $TargetVersion -cnotin @('3.2.790','3.2.795','3.2.796','3.2.797') -or
+        ($TargetVersion -ceq '3.2.796' -and
+          ($env:GITHUB_REF_NAME -cne 'codex/win-3.2.796-validation-rebuild' -or $env:LIFECYCLE_PACKAGE_SCOPE -cne 'full' -or
+           (Get-FileHash -LiteralPath $BaselineSetupExe -Algorithm SHA256).Hash -ine $upgradeBinding.baseline_setup_sha256 -or
+           (Get-FileHash -LiteralPath $TargetSetupExe -Algorithm SHA256).Hash -ine $upgradeBinding.installer_sha256)) -or
         $upgradeBinding.baseline_version -cne $BaselineVersion -or $upgradeBinding.target_version -cne $TargetVersion -or
         $upgradeBinding.signature_status -cne 'unsigned' -or $upgradeBinding.upgrade_class -cne 'installer_required' -or
         $env:EDR_LIFECYCLE_OBSERVED_BASELINE_SHA256 -cnotmatch '^[0-9a-f]{64}$' -or

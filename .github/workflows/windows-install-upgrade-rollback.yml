@@ -2,7 +2,16 @@ name: Windows install upgrade rollback
 
 on:
   workflow_call:
+    secrets:
+      P0_TEST_INPUTS_SSH_KEY:
+        required: false
     inputs:
+      parallel_lifecycle_benchmark:
+        type: boolean
+        default: false
+      validation_rebuild:
+        type: boolean
+        default: false
       target_tag:
         description: Target release tag
         required: true
@@ -65,6 +74,26 @@ on:
         required: false
         default: 1
         type: number
+      observe_first_hop:
+        description: Sample SCM and scoped Agent shutdown diagnostics on disposable native runners
+        required: false
+        default: false
+        type: boolean
+      first_hop_source_run:
+        description: Original build run ID of the validation-only Headless draft to observe
+        required: false
+        default: ''
+        type: string
+      observe_maintenance_drain:
+        description: Observe whether the original service drains under load before any maintenance stop
+        required: false
+        default: false
+        type: boolean
+      complete_maintenance_lifecycle:
+        description: Rehearse the exact 3.2.788 to 3.2.795 maintenance upgrade and rollback on native hosted runners
+        required: false
+        default: false
+        type: boolean
       cache_recovery_subset:
         description: 'Manual disposable exact 692-to-695 or closed 697/698/699/701/702/703 cache subset, or installed 704 repair rollback; default keeps the existing lifecycle gate'
         required: false
@@ -120,11 +149,27 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(inputs.architecture == 'all' && '[{"arch":"amd64","runner":"windows-2022"},{"arch":"arm64","runner":"windows-11-arm"}]' || inputs.architecture == 'amd64' && '[{"arch":"amd64","runner":"windows-2022"}]' || inputs.architecture == 'arm64' && '[{"arch":"arm64","runner":"windows-11-arm"}]' || '[{"arch":"invalid","runner":"windows-2022"}]') }}
+        # Only the separate offline rehearsal can run on a second clean host.
+        include: >-
+          ${{ inputs.parallel_lifecycle_benchmark && inputs.baseline_tag == 'win_3.2.788' &&
+          github.event_name == 'workflow_dispatch' && github.repository == 'qiuxinliang/edr-agent' &&
+          inputs.validation_rebuild && (inputs.target_tag == 'win_3.2.795' || inputs.target_tag == 'win_3.2.797') &&
+          inputs.architecture == 'all' && inputs.installer_timeout_recovery && inputs.package_scope == 'headless' &&
+          fromJSON('[{"arch":"amd64","runner":"windows-2022","part":"regular"},{"arch":"arm64","runner":"windows-11-arm","part":"regular"},{"arch":"amd64","runner":"windows-2022","part":"maintenance"},{"arch":"arm64","runner":"windows-11-arm","part":"maintenance"}]') ||
+          fromJSON(inputs.architecture == 'all' && '[{"arch":"amd64","runner":"windows-2022"},{"arch":"arm64","runner":"windows-11-arm"}]' || inputs.architecture == 'amd64' && '[{"arch":"amd64","runner":"windows-2022"}]' || inputs.architecture == 'arm64' && '[{"arch":"arm64","runner":"windows-11-arm"}]' || '[{"arch":"invalid","runner":"windows-2022"}]') }}
+    outputs:
+      regular_amd64: ${{ steps.pair.outputs.regular_amd64 }}
+      regular_arm64: ${{ steps.pair.outputs.regular_arm64 }}
+      maintenance_amd64: ${{ steps.pair.outputs.maintenance_amd64 }}
+      maintenance_arm64: ${{ steps.pair.outputs.maintenance_arm64 }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
       GH_TOKEN: ${{ github.token }}
+      EDR_VALIDATION_REBUILD: ${{ inputs.validation_rebuild || false }}
+      EDR_REBUILD_PART: ${{ matrix.part || 'combined' }}
+      EDR_LIFECYCLE_BENCHMARK: ${{ inputs.parallel_lifecycle_benchmark || false }}
+      EDR_AGENT_RELEASE_TAG: ${{ inputs.target_tag }}
     steps:
       - uses: actions/checkout@v6
 
@@ -136,6 +181,9 @@ jobs:
           LIFECYCLE_MATRIX_ARCH: ${{ matrix.arch }}
           LIFECYCLE_PACKAGE_SCOPE: ${{ inputs.package_scope }}
         run: |
+          if ($env:EDR_LIFECYCLE_BENCHMARK -ceq 'true' -and $env:EDR_REBUILD_PART -ceq 'combined') {
+            throw 'Performance only: require both native architectures, a Headless 788 to 795/797 validation rebuild and timeout recovery'
+          }
           $architecture = $env:LIFECYCLE_ARCHITECTURE
           if ($architecture -cnotin @('all', 'amd64', 'arm64')) {
             throw "invalid architecture input: $architecture"
@@ -178,11 +226,21 @@ jobs:
       - name: Record native runner identity
         shell: pwsh
         env:
+          VALIDATION_RUNNER_ENVIRONMENT: ${{ runner.environment }}
           LIFECYCLE_MATRIX_ARCH: ${{ matrix.arch }}
         run: |
           $native = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
           $expected = if ($env:LIFECYCLE_MATRIX_ARCH -eq 'amd64') { 'x64' } else { 'arm64' }
           if ($native -cne $expected) { throw "Lifecycle must execute on the requested native OS: $native != $expected" }
+          if ($env:EDR_REBUILD_PART -cne 'combined') {
+            if ($env:VALIDATION_RUNNER_ENVIRONMENT -cne 'github-hosted') { throw 'Split rehearsals require a disposable GitHub-hosted runner' }
+            if (Get-CimInstance Win32_Service -Filter "Name='FDSecurityAgent' OR Name='EdrAgent' OR Name='FDSecurityAgentCISmoke'" -ErrorAction Stop) { throw 'Existing Agent service' }
+            if (Get-ScheduledTask -ErrorAction Stop | Where-Object TaskName -in @('FDSecurityAgent','EdrAgent')) { throw 'Existing Agent task' }
+            if (Get-CimInstance Win32_Process -Filter "Name='FDSensor.exe' OR Name='EDRAgent.exe' OR Name='FDSecurityInstallerWorker.exe'" -ErrorAction Stop) { throw 'Existing Agent process' }
+            foreach ($path in @('C:\Program Files\FDSecurity','C:\ProgramData\FDSecurity','C:\edr-agent-setup-lifecycle-smoke','C:\edr-agent-lifecycle-smoke')) {
+              if (Test-Path -LiteralPath $path -ErrorAction Stop) { throw "Existing Agent state at $path" }
+            }
+          }
           $windowsPowerShell = & "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()'
           if ($LASTEXITCODE -ne 0 -or $windowsPowerShell -notmatch '^5\.1\.') { throw 'Installed updater requires native Windows PowerShell 5.1' }
           New-Item -ItemType Directory -Path runner-evidence -ErrorAction Stop | Out-Null
@@ -224,6 +282,25 @@ jobs:
         shell: pwsh
         run: ./tests/test_windows_immutable_download.ps1
 
+      - name: Verify original build for manual first-hop observation
+        if: github.event_name == 'workflow_dispatch' && inputs.observe_first_hop == true && inputs.package_scope == 'headless'
+        shell: pwsh
+        env:
+          FIRST_HOP_SOURCE_RUN: ${{ inputs.first_hop_source_run }}
+        run: |
+          $sourceRun = $env:FIRST_HOP_SOURCE_RUN
+          if ($sourceRun -cnotmatch '^[1-9][0-9]{0,17}$') { throw 'A numeric original build run ID is required' }
+          $runJson = & gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$sourceRun"
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot verify original validation draft run' }
+          $run = $runJson | ConvertFrom-Json -ErrorAction Stop
+          if ("$($run.id)" -cne $sourceRun -or $run.status -cne 'completed' -or
+              $run.path -cne '.github/workflows/edr-agent-client-release.yml' -or
+              $run.head_repository.full_name -cne $env:GITHUB_REPOSITORY -or $run.head_sha -cnotmatch '^[0-9a-f]{40}$') {
+            throw 'Original validation draft build identity mismatch'
+          }
+          "OBSERVED_BUILD_COMMIT=$($run.head_sha)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "OBSERVED_BUILD_RUN=$sourceRun" | Out-File -FilePath $env:GITHUB_ENV -Append
+
       - name: Download immutable runtime and Setup EXE release packages
         shell: pwsh
         env:
@@ -241,9 +318,13 @@ jobs:
               throw "cannot resolve immutable release '$Tag': $($releaseOutput -join ' ')"
             }
             $release = ($releaseOutput -join "`n") | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
+            $expectedRef = $Tag
+            if ($env:EDR_VALIDATION_REBUILD -ceq 'true' -and $Tag -ceq $env:TARGET_TAG) {
+              $expectedRef = "validation-$Tag-$env:GITHUB_RUN_ID"
+            }
             # [pscustomobject] aliases PSObject and also matches wrapped arrays.
             if ($null -eq $release -or $release.GetType() -ne [System.Management.Automation.PSCustomObject] -or
-                $release.tag_name -isnot [string] -or $release.tag_name -cne $Tag) {
+                $release.tag_name -isnot [string] -or $release.tag_name -cne $expectedRef) {
               throw "invalid immutable release identity for '$Tag'"
             }
             $script:immutableReleases[$Tag] = $release
@@ -367,6 +448,21 @@ jobs:
             }
             Expand-Archive -LiteralPath $targetZip[0].FullName -DestinationPath packages\target -Force
             Expand-Archive -LiteralPath $baselineZip[0].FullName -DestinationPath packages\baseline -Force
+            if ($env:EDR_VALIDATION_REBUILD -ceq 'true') {
+              $draft = Get-ImmutableRelease $env:TARGET_TAG
+              if ($env:TARGET_TAG -cne 'win_3.2.796' -or $env:BASELINE_TAG -cne 'win_3.2.788' -or
+                  $draft.draft -ne $true -or $draft.target_commitish -cne $env:GITHUB_SHA -or
+                  $draft.body -cnotmatch '<!-- edr-release-validation-only:true -->' -or
+                  $targetManifestObj.build_provenance.run_id -cne $env:GITHUB_RUN_ID -or
+                  $targetManifestObj.build_provenance.commit -cne $env:GITHUB_SHA) {
+                throw 'Full rebuild must use this validation draft, commit and run'
+              }
+              # Full bundles expand directly. Compare the original binary with its published asset.
+              $oldAgent = Get-ImmutableAsset $env:BASELINE_TAG "edr-agent-$env:BASELINE_TAG-windows-${{ matrix.arch }}-FDSensor.exe"
+              $oldHash = (Get-FileHash -LiteralPath packages\baseline\FDSensor.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($oldAgent.digest -cne "sha256:$oldHash") { throw 'Published baseline Agent SHA-256 mismatch' }
+              "EDR_LIFECYCLE_OBSERVED_BASELINE_SHA256=$oldHash" | Out-File -FilePath $env:GITHUB_ENV -Append
+            }
           } elseif ($env:LIFECYCLE_PACKAGE_SCOPE -ceq 'headless') {
             # Only ZIP + artifact manifest enter each strict staging input directory.
             Download-ImmutableAsset $env:TARGET_TAG "edr-agent-$env:TARGET_TAG-windows-${{ matrix.arch }}-artifact-manifest.json" downloads\target
@@ -400,7 +496,17 @@ jobs:
 
             $targetRelease = Get-ImmutableRelease $env:TARGET_TAG
             $baselineRelease = Get-ImmutableRelease $env:BASELINE_TAG
-            $targetCommit = Resolve-ReleaseTagCommit $env:TARGET_TAG $targetRelease
+            $targetCommit = Resolve-ReleaseTagCommit $targetRelease.tag_name $targetRelease
+            $expectedSource = $env:GITHUB_SHA
+            $expectedRun = $env:GITHUB_RUN_ID
+            if ($env:OBSERVED_BUILD_RUN) {
+              if ($targetRelease.draft -ne $true -or $targetRelease.body -cnotmatch '<!-- edr-release-validation-only:true -->' -or
+                  $env:OBSERVED_BUILD_COMMIT -cne $targetCommit) {
+                throw 'Observed build must match the fixed validation-only draft'
+              }
+              $expectedSource = $env:OBSERVED_BUILD_COMMIT
+              $expectedRun = $env:OBSERVED_BUILD_RUN
+            }
             $baselineCommit = Resolve-ReleaseTagCommit $env:BASELINE_TAG $baselineRelease
             $utf8 = [Text.UTF8Encoding]::new($false)
             [IO.File]::WriteAllText((Join-Path $PWD 'release-metadata/target.json'), ($targetRelease | ConvertTo-Json -Depth 100), $utf8)
@@ -409,7 +515,7 @@ jobs:
               --tag $env:TARGET_TAG --arch '${{ matrix.arch }}' `
               --directory downloads\target --destination packages\target `
               --release-metadata release-metadata\target.json --tag-commit $targetCommit `
-              --expected-source-commit $env:GITHUB_SHA --expected-run-id $env:GITHUB_RUN_ID
+              --expected-source-commit $expectedSource --expected-run-id $expectedRun
             if ($LASTEXITCODE -ne 0) { throw 'target Headless package verification and staging failed' }
             $targetStage = $targetStageJson | ConvertFrom-Json -ErrorAction Stop
             $baselineStageJson = & python .\scripts\windows_release_checkpoint.py stage-headless `
@@ -484,9 +590,130 @@ jobs:
             --destination release-metadata\lifecycle-upgrade @extraArgs
           if ($LASTEXITCODE -ne 0) { throw 'old updater lifecycle input binding failed' }
 
+      - name: Initialize native maintenance compiler and dependencies
+        id: maintenance
+        if: (github.event_name == 'workflow_dispatch' && inputs.complete_maintenance_lifecycle == true) || (inputs.validation_rebuild && (inputs.target_tag == 'win_3.2.795' || inputs.target_tag == 'win_3.2.797'))
+        shell: pwsh
+        run: |
+          $triplet=if('${{ matrix.arch }}' -ceq 'arm64'){'arm64-windows'}else{'x64-windows'}
+          "EDR_VCPKG_TRIPLET=$triplet" | Out-File $env:GITHUB_ENV -Append
+          "VCPKG_DEFAULT_TRIPLET=$triplet" | Out-File $env:GITHUB_ENV -Append
+          "P0_TEST_INPUTS_REF=f93a269b7e9574faef8ebed82b3b10a31ed80ca0" | Out-File $env:GITHUB_ENV -Append
+          "VCPKG_DOWNLOADS=$PWD/.cache/vcpkg-downloads" | Out-File $env:GITHUB_ENV -Append
+          "VCPKG_BINARY_SOURCES=clear;files,$PWD/.cache/vcpkg-bincache,readwrite" | Out-File $env:GITHUB_ENV -Append
+          $storageProfile = switch -CaseSensitive ($env:TARGET_TAG) {
+            'win_3.2.795' { 'maintenance-795' }
+            'win_3.2.797' { 'maintenance-797' }
+            default { throw 'Unsupported maintenance storage target' }
+          }
+          $pins = python -c "import runpy,sys; print(*runpy.run_path('tests/storage_compat/prepare.py')['PROFILES'][sys.argv[1]].values(),sep='\n')" $storageProfile
+          if ($LASTEXITCODE -ne 0 -or @($pins).Count -ne 2 -or $pins[0] -cnotmatch '^[a-f0-9]{40}$' -or $pins[1] -cnotmatch '^[a-f0-9]{40}$') {
+            throw 'Maintenance source pair unavailable'
+          }
+          "EDR_MAINTENANCE_PROFILE=$storageProfile" | Out-File $env:GITHUB_ENV -Append
+          & git fetch --no-tags origin $pins[0] $pins[1]
+          if($LASTEXITCODE -ne 0){throw 'Exact storage owner commits could not be fetched'}
+          if ($storageProfile -ceq 'maintenance-797') {
+            & git diff --quiet $pins[1] $env:GITHUB_SHA -- src include third_party cmake CMakeLists.txt triplets vcpkg.json vcpkg-configuration.json dependencies.lock.json tests/test_local_evidence_cache_candidate.c tests/test_queue_recovery.c
+            if ($LASTEXITCODE -ne 0) { throw 'Maintenance storage sources differ from the candidate' }
+          }
+          & ./scripts/Initialize-VSEnvironment.ps1 -Architecture $(if('${{ matrix.arch }}' -ceq 'arm64'){'arm64'}else{'x64'})
+          & ./scripts/Ensure-WindowsBuildTools.ps1 -NinjaOnly
+          if ($env:EDR_REBUILD_PART -cne 'regular') { 'build=true' | Out-File $env:GITHUB_OUTPUT -Append }
+      - name: Read fixed maintenance test fixtures
+        if: steps.maintenance.outputs.build == 'true'
+        timeout-minutes: 5
+        shell: pwsh
+        env:
+          P0_TEST_INPUTS_SSH_KEY: ${{ secrets.P0_TEST_INPUTS_SSH_KEY }}
+        run: |
+          & ./scripts/checkout_private_p0_inputs.ps1 -Directory .p0-test-inputs -Ref $env:P0_TEST_INPUTS_REF
+      - name: Verify the maintenance test fixtures
+        if: steps.maintenance.outputs.build == 'true'
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check --only-binary=:all: --requirement ./requirements-release.txt
+          if($LASTEXITCODE -ne 0){throw 'Pinned P0 verification dependency installation failed'}
+          python scripts/windows_release_checkpoint.py verify-p0-inputs --directory .p0-test-inputs
+          if($LASTEXITCODE -ne 0){throw 'Frozen P0 test input identity or pair verification failed'}
+      - name: Identify locked dependencies for maintenance storage tools
+        if: steps.maintenance.outputs.build == 'true'
+        id: storage-vcpkg-key
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force .cache/vcpkg-downloads,.cache/vcpkg-bincache|Out-Null
+          python scripts/vcpkg_cache_key.py --triplet $env:EDR_VCPKG_TRIPLET
+          if($LASTEXITCODE -ne 0){throw 'Storage dependency cache identity failed'}
+      - uses: actions/cache/restore@v5
+        if: steps.maintenance.outputs.build == 'true'
+        id: storage-vcpkg-cache
+        with:
+          path: |
+            .cache/vcpkg-downloads
+            .cache/vcpkg-bincache
+          key: ${{ steps.storage-vcpkg-key.outputs.key }}
+          restore-keys: |
+            ${{ steps.storage-vcpkg-key.outputs.restore-prefix }}
+            vcpkg-${{ env.EDR_VCPKG_TRIPLET }}-release-yara-fast-nogrpc-
+      - name: Restore and materialize the existing pinned dependencies
+        if: steps.maintenance.outputs.build == 'true'
+        timeout-minutes: 45
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          python scripts/vcpkg_release_cache.py restore --key '${{ steps.storage-vcpkg-key.outputs.key }}' --actions-cache-hit '${{ steps.storage-vcpkg-cache.outputs.cache-hit }}'
+          if($LASTEXITCODE -ne 0){throw 'Existing shared dependency cache restore failed'}
+          & ./scripts/bootstrap_pinned_vcpkg.ps1
+          $vcpkg=Join-Path $PWD 'vcpkg/vcpkg.exe'
+          & ./scripts/Invoke-VcpkgInstallWithRetry.ps1 -VcpkgExe $vcpkg -FeatureArgs @('--x-feature=sqlite','--x-feature=yara') -MaxAttempts 6 -InitialBackoffSeconds 30
+      - name: Compile exact storage owners for the maintenance rehearsal
+        if: steps.maintenance.outputs.build == 'true'
+        timeout-minutes: 25
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP 'storage-compat-native'
+          New-Item -ItemType Directory -Path $root -ErrorAction Stop|Out-Null
+          $prefix=Join-Path $PWD ('vcpkg_installed/'+$env:EDR_VCPKG_TRIPLET)
+          $processor=if('${{ matrix.arch }}' -ceq 'arm64'){'ARM64'}else{'AMD64'}
+          $toolchain=Join-Path $PWD 'vcpkg/scripts/buildsystems/vcpkg.cmake'
+          foreach($role in @('legacy','candidate')) {
+            $source=Join-Path $root ('source-'+$role)
+            $build=Join-Path $root ('build-'+$role)
+            python tests/storage_compat/prepare.py --repo $PWD --output $source --role $role --profile $env:EDR_MAINTENANCE_PROFILE
+            if($LASTEXITCODE -ne 0){throw 'Frozen storage source export failed'}
+            cmake -S $source -B $build -G Ninja -DCMAKE_BUILD_TYPE:STRING=StorageCompat `
+              '-DCMAKE_MAP_IMPORTED_CONFIG_STORAGECOMPAT:STRING=Release;' -DCMAKE_MSVC_RUNTIME_LIBRARY:STRING=MultiThreadedDLL `
+              "-DCMAKE_TOOLCHAIN_FILE=$toolchain" "-DCMAKE_PREFIX_PATH=$prefix" `
+              "-DVCPKG_INSTALLED_DIR=$PWD/vcpkg_installed" -DVCPKG_MANIFEST_INSTALL=OFF `
+              "-DCMAKE_SYSTEM_PROCESSOR=$processor" '-DEDR_WINDOWS_TARGET_ARCH=${{ matrix.arch }}' `
+              -DEDR_BUILD_TESTS=ON -DEDR_REQUIRE_SQLITE=ON -DEDR_REQUIRE_PCRE2=ON `
+              -DEDR_P0_RULE_IR_ALLOW_TEST_STUB=OFF '-DEDR_PCRE2_PRODUCER_TARGET=windows/${{ matrix.arch }}' `
+              "-DEDR_PCRE2_VCPKG_ROOT=$PWD/vcpkg" -DEDR_WITH_YARA=OFF -DEDR_REQUIRE_YARA=OFF `
+              "-DEDR_P0_TEST_CONFIG_DIR=$env:EDR_BACKEND_CONFIG_DIR" `
+              -DEDR_WITH_FORENSIC_COLLECTOR=OFF -DEDR_WITH_HTTP2_CURL=OFF
+            if($LASTEXITCODE -ne 0){throw 'Real storage owner target configuration failed'}
+            cmake --build $build --target storage_compat_cache storage_compat_queue --parallel 4
+            if($LASTEXITCODE -ne 0){throw 'Real storage consumer compilation failed'}
+          }
+          $compiler=(Get-Command cl.exe -ErrorAction Stop).Source
+          $dumpbin=Join-Path (Split-Path $compiler) 'dumpbin.exe'
+          python tests/storage_compat/stage_native.py stage --repo $PWD --legacy-build "$root/build-legacy" --candidate-build "$root/build-candidate" --source-manifests $root --dependency-prefix $prefix --msvc-redist-root $env:VCToolsRedistDir --compiler $compiler --dumpbin $dumpbin --architecture '${{ matrix.arch }}' --profile $env:EDR_MAINTENANCE_PROFILE --harness-commit $env:GITHUB_SHA --run-id $env:GITHUB_RUN_ID --run-attempt $env:GITHUB_RUN_ATTEMPT --output "$root/bundle"
+          if($LASTEXITCODE -ne 0){throw 'Native cross-version storage readback or dependency closure failed'}
+          $bound=Join-Path $root 'storage-tools-input.json'
+          python tests/storage_compat/stage_native.py bind --repo $PWD --bundle "$root/bundle" --architecture '${{ matrix.arch }}' --profile $env:EDR_MAINTENANCE_PROFILE --harness-commit $env:GITHUB_SHA --run-id $env:GITHUB_RUN_ID --run-attempt $env:GITHUB_RUN_ATTEMPT --python-path (Get-Command python -ErrorAction Stop).Source --output $bound
+          if($LASTEXITCODE -ne 0){throw 'Maintenance storage tools did not bind'}
+          "EDR_MAINTENANCE_STORAGE_TOOLS=$bound" | Out-File $env:GITHUB_ENV -Append
+
       - name: Execute real Setup EXE install, upgrade, rollback, and uninstall
         shell: pwsh
         env:
+          EDR_LIFECYCLE_OBSERVE_FIRST_HOP: ${{ github.event_name == 'workflow_dispatch' && inputs.observe_first_hop == true }}
+          EDR_LIFECYCLE_OBSERVE_MAINTENANCE_DRAIN: ${{ github.event_name == 'workflow_dispatch' && inputs.observe_maintenance_drain == true }}
+          EDR_LIFECYCLE_COMPLETE_MAINTENANCE: ${{ github.event_name == 'workflow_dispatch' && inputs.complete_maintenance_lifecycle == true }}
           LIFECYCLE_PACKAGE_SCOPE: ${{ inputs.package_scope }}
           LIFECYCLE_INSTALLER_TIMEOUT: ${{ inputs.installer_timeout_recovery }}
         run: |
@@ -519,9 +746,35 @@ jobs:
           if ($env:BASELINE_SETUP_ROLLBACK_SUPPORTED -ne 'true') {
             $lifecycleParams.SkipSetupRollback = $true
           }
+          if ($env:EDR_LIFECYCLE_COMPLETE_MAINTENANCE -ceq 'true' -and
+              ($env:TARGET_TAG -cne 'win_3.2.795' -or $env:BASELINE_TAG -cne 'win_3.2.788' -or
+               $env:OBSERVED_BUILD_RUN -cne '48743593207' -or $env:EDR_LIFECYCLE_OBSERVE_MAINTENANCE_DRAIN -ceq 'true')) {
+            throw 'Full maintenance rehearsal requires the reviewed 3.2.795 draft and 3.2.788 baseline'
+          }
+          if ($env:EDR_LIFECYCLE_OBSERVE_MAINTENANCE_DRAIN -ceq 'true' -or $env:EDR_LIFECYCLE_COMPLETE_MAINTENANCE -ceq 'true') {
+            if (-not $env:OBSERVED_BUILD_RUN -or $env:LIFECYCLE_PACKAGE_SCOPE -cne 'headless' -or
+                $env:LIFECYCLE_INSTALLER_TIMEOUT -ceq 'true') {
+              throw 'Maintenance observation requires the bound manual validation-only Headless path'
+            }
+            $baselineStage = Get-Content -LiteralPath release-metadata\baseline-stage.json -Raw | ConvertFrom-Json
+            $env:EDR_LIFECYCLE_OBSERVED_BASELINE_SHA256 = $baselineStage.agent_binary_sha256
+          }
+          if ($env:EDR_VALIDATION_REBUILD -ceq 'true') {
+            $lifecycleParams.RebuildPart = $env:EDR_REBUILD_PART
+            $expectedScope = if ($env:TARGET_TAG -ceq 'win_3.2.796') { 'full' } else { 'headless' }
+            if ($env:BASELINE_TAG -cne 'win_3.2.788' -or $env:LIFECYCLE_PACKAGE_SCOPE -cne $expectedScope -or
+                -not $lifecycleParams.ExerciseInstallerTimeout -or $env:OBSERVED_BUILD_RUN) {
+              throw 'Validation rebuild requires the original baseline, current-run installer and timeout recovery'
+            }
+            if ($expectedScope -ceq 'headless') {
+              $baselineStage = Get-Content -LiteralPath release-metadata\baseline-stage.json -Raw | ConvertFrom-Json
+              $env:EDR_LIFECYCLE_OBSERVED_BASELINE_SHA256 = $baselineStage.agent_binary_sha256
+            }
+          }
           & .\scripts\windows_setup_exe_lifecycle_smoke.ps1 @lifecycleParams
 
       - name: Execute native runtime update lifecycle
+        if: matrix.part != 'maintenance' && (github.event_name != 'workflow_dispatch' || (inputs.observe_maintenance_drain != true && inputs.complete_maintenance_lifecycle != true))
         shell: powershell
         run: |
           [int]$repeatCount = $env:NATIVE_REPEAT_COUNT
@@ -540,13 +793,17 @@ jobs:
         if: always()
         shell: pwsh
         run: |
+          if ($env:EDR_LIFECYCLE_BENCHMARK -ceq 'true') {
+            'Performance-only validation draft. Ineligible for signing or publication.' | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          }
           "## Windows ${{ matrix.arch }} Setup EXE lifecycle evidence" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
-          "Evidence artifact: `windows-lifecycle-evidence-${{ matrix.arch }}` (setup-exe-evidence, runtime-evidence)." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          "Evidence artifact: windows-lifecycle-evidence-${{ matrix.arch }}${{ matrix.part == 'maintenance' && '-maintenance' || '' }}" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
           if (Test-Path -LiteralPath setup-exe-evidence\summary.json) {
             '```json' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
             Get-Content -LiteralPath setup-exe-evidence\summary.json | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
             '```' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
           }
+          if ($env:EDR_REBUILD_PART -ceq 'maintenance') { return }
           "## Windows ${{ matrix.arch }} native runtime lifecycle evidence" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
           if (Test-Path -LiteralPath runtime-evidence\summary.json) {
             '```json' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
@@ -673,16 +930,77 @@ jobs:
 
       - name: Upload Windows lifecycle evidence
         if: always()
+        id: evidence
         uses: actions/upload-artifact@v4
         with:
-          name: windows-lifecycle-evidence-${{ matrix.arch }}
+          name: windows-lifecycle-evidence-${{ matrix.arch }}${{ matrix.part == 'maintenance' && '-maintenance' || '' }}
           path: |
             setup-exe-evidence
+            !setup-exe-evidence/storage-compat-maintenance/**/*.db
             runtime-evidence
             release-metadata
             runner-evidence
           if-no-files-found: warn
           retention-days: 7
+
+      - name: Bind completed rehearsal to uploaded evidence and immutable inputs
+        if: matrix.part == 'regular' || matrix.part == 'maintenance'
+        id: pair
+        shell: pwsh
+        env:
+          ARTIFACT_ID: ${{ steps.evidence.outputs.artifact-id }}
+        run: |
+          if ($env:ARTIFACT_ID -cnotmatch '^[1-9][0-9]*$') { throw 'Missing lifecycle evidence artifact' }
+          $setup = Get-Content -LiteralPath setup-exe-evidence\summary.json -Raw | ConvertFrom-Json
+          $verified = @($setup.events | Where-Object status -CEQ 'verified' | ForEach-Object stage)
+          if ($env:EDR_REBUILD_PART -ceq 'maintenance') {
+            if ($setup.status -cne 'maintenance_rehearsal_verified') { throw 'Incomplete maintenance rehearsal' }
+            $required = @('maintenance-rollback-readback','uninstall-maintenance-restored')
+          } else {
+            if ($setup.status -cne 'regular_rebuild_verified') { throw 'Incomplete regular rehearsal' }
+            $required = @('uninstall-target-fresh','maintenance-before-original-updater','old-updater-upgrade',
+              'candidate-installer-timeout','uninstall-old-updater-target','rollback-baseline','uninstall-after-rollback')
+            for ($round = 1; $round -le [int]$env:NATIVE_REPEAT_COUNT; $round++) {
+              $root = if ($round -eq 1) { 'runtime-evidence' } else { 'runtime-evidence\round-{0:D2}' -f $round }
+              $runtime = Get-Content -LiteralPath (Join-Path $root 'summary.json') -Raw | ConvertFrom-Json
+              if ($runtime.uninstall -cne 'passed') { throw "Incomplete native runtime round $round" }
+            }
+          }
+          foreach ($stage in $required) {
+            if ($verified -cnotcontains $stage) { throw "Missing verified stage: $stage" }
+          }
+          # Absolute paths are host-local. Compare both ZIPs and the target manifest by content.
+          $binding = Get-Content -LiteralPath release-metadata\lifecycle-upgrade\transition.json -Raw | ConvertFrom-Json
+          $hashes = @($binding.baseline_runtime_zip_sha256,$binding.target_runtime_zip_sha256,$binding.target_manifest_sha256)
+          foreach ($hash in $hashes) {
+            if ($hash -cnotmatch '^[0-9a-f]{64}$') { throw 'Invalid immutable input digest' }
+          }
+          "$($env:EDR_REBUILD_PART)_${{ matrix.arch }}=$($hashes -join ':')" | Out-File $env:GITHUB_OUTPUT -Append
+
+  verify-rebuild-pairs:
+    needs: native-lifecycle
+    if: >-
+      inputs.parallel_lifecycle_benchmark && inputs.baseline_tag == 'win_3.2.788' &&
+      github.event_name == 'workflow_dispatch' && github.repository == 'qiuxinliang/edr-agent' &&
+      inputs.validation_rebuild && (inputs.target_tag == 'win_3.2.795' || inputs.target_tag == 'win_3.2.797') &&
+      inputs.architecture == 'all' && inputs.installer_timeout_recovery && inputs.package_scope == 'headless'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 5
+    steps:
+      - name: Require both rehearsals against the same packages on each architecture
+        shell: pwsh
+        env:
+          RECEIPTS: ${{ toJSON(needs.native-lifecycle.outputs) }}
+        run: |
+          $pairs = $env:RECEIPTS | ConvertFrom-Json
+          foreach ($arch in @('amd64','arm64')) {
+            $regular = $pairs."regular_$arch"
+            if ($regular -cnotmatch '^[0-9a-f]{64}(:[0-9a-f]{64}){2}$' -or $regular -cne $pairs."maintenance_$arch") {
+              throw "Missing or inconsistent lifecycle evidence for $arch"
+            }
+          }
 
   recover-synthetic-owner:
     if: github.event_name == 'workflow_dispatch' && inputs.cache_recovery_subset == true && !inputs.publisher_validation_request && github.repository == 'qiuxinliang/edr-agent'

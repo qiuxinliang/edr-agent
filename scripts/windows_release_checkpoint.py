@@ -54,7 +54,7 @@ def release_ref(tag, env=os.environ):
     if env.get("EDR_VALIDATION_REBUILD") != "true" or tag != env.get("EDR_AGENT_RELEASE_TAG"):
         return tag
     run_id = env.get("GITHUB_RUN_ID", "")
-    if (tag not in ("win_3.2.790", "win_3.2.795", "win_3.2.797") or
+    if (tag not in ("win_3.2.790", "win_3.2.795", "win_3.2.796", "win_3.2.797") or
             env.get("GITHUB_REF_NAME") != f"codex/win-{tag[4:]}-validation-rebuild" or
             env.get("GITHUB_EVENT_NAME") != "workflow_dispatch" or
             env.get("GITHUB_REPOSITORY") != "qiuxinliang/edr-agent" or
@@ -67,10 +67,15 @@ def validate_scope(env=os.environ):
     scope = package_scope(env)
     if env.get("EDR_VALIDATION_REBUILD") == "true":
         release_ref(env["EDR_AGENT_RELEASE_TAG"], env)
-        if (not validation_only(env) or scope != "headless" or
+        if env["EDR_AGENT_RELEASE_TAG"] == "win_3.2.796":
+            required_scope, required_ref = "full", "d57384b1cb86c367c422f9de5feaf27573d7f6f0"
+        else:
+            required_scope, required_ref = "headless", "f93a269b7e9574faef8ebed82b3b10a31ed80ca0"
+        if (not validation_only(env) or scope != required_scope or
+                env.get("WINDOWS_RELEASE_MODE") != "unsigned" or
                 env.get("EDR_UPGRADE_CLASS_OVERRIDE") != "installer_required" or
-                env.get("P0_TEST_INPUTS_REF") != "f93a269b7e9574faef8ebed82b3b10a31ed80ca0"):
-            raise ValueError("Validation rebuild requires the frozen Headless installer draft")
+                env.get("P0_TEST_INPUTS_REF") != required_ref):
+            raise ValueError(f"Validation rebuild requires the frozen {required_scope} installer draft")
     if validation_only(env) and env.get("EDR_RELEASE_CANDIDATE") != "true":
         raise ValueError("Validation-only requires candidate=true and cannot publish a release")
     if scope == "headless" and (env.get("WINDOWS_RELEASE_MODE") != "unsigned" or

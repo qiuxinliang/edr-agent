@@ -251,16 +251,20 @@ class FakeGitHub:
 
 class RebuildDraftTests(unittest.TestCase):
     def test_rebuild_keeps_version_and_isolates_runs(self):
-        for version in ("3.2.790", "3.2.795", "3.2.797"):
+        for version in ("3.2.790", "3.2.795", "3.2.796", "3.2.797"):
             tag = "win_" + version
+            scope = "full" if version == "3.2.796" else "headless"
+            other_scope = "headless" if scope == "full" else "full"
+            full_ref = "d57384b1cb86c367c422f9de5feaf27573d7f6f0"
+            headless_ref = "f93a269b7e9574faef8ebed82b3b10a31ed80ca0"
             env = dict(EDR_VALIDATION_REBUILD="true", EDR_AGENT_RELEASE_TAG=tag,
                        GITHUB_REPOSITORY="qiuxinliang/edr-agent", GITHUB_EVENT_NAME="workflow_dispatch",
                        GITHUB_REF_NAME=f"codex/win-{version}-validation-rebuild",
                        GITHUB_RUN_ID="123", GITHUB_SHA="a" * 40,
                        EDR_RELEASE_VALIDATION_ONLY="true", EDR_RELEASE_CANDIDATE="true",
-                       EDR_RELEASE_PACKAGE_SCOPE="headless", WINDOWS_RELEASE_MODE="unsigned",
+                       EDR_RELEASE_PACKAGE_SCOPE=scope, WINDOWS_RELEASE_MODE="unsigned",
                        EDR_UPGRADE_CLASS_OVERRIDE="installer_required",
-                       P0_TEST_INPUTS_REF="f93a269b7e9574faef8ebed82b3b10a31ed80ca0",
+                       P0_TEST_INPUTS_REF=full_ref if scope == "full" else headless_ref,
                        P0_TEST_INPUTS_SHA256="c" * 64)
             expected = cp.source(env)
             self.assertEqual(expected["tag"], tag)
@@ -271,13 +275,31 @@ class RebuildDraftTests(unittest.TestCase):
                 api.repository = env["GITHUB_REPOSITORY"]
                 draft = f"validation-{tag}-123"
                 with patch.object(api, "call", wraps=api.call) as create:
-                    self.assertFalse(cp.prepare(api, expected, package_scope="headless", validation_only=True))
+                    self.assertFalse(cp.prepare(api, expected, package_scope=scope, validation_only=True))
                     self.assertEqual(create.call_args.args[2], draft)
-                cp.verify_owner(api, expected, package_scope="headless", validation_only=True)
+                cp.verify_owner(api, expected, package_scope=scope, validation_only=True)
+                if scope == "full":
+                    api.info["assets"] = [
+                        dict(name=f"edr-agent-{tag}-windows-{arch}-{suffix}")
+                        for arch in ("amd64", "arm64") for suffix in
+                        ("exe.zip", "FDSensor.exe", "artifact-manifest.json", "setup.exe", "setup-ui.zip")
+                    ]
+                    cp.verify_assets(api, expected, package_scope=scope, validation_only=True)
+                    assets = api.info["assets"]
+                    for missing in assets:
+                        if not missing["name"].endswith(("-setup.exe", "-setup-ui.zip")):
+                            continue
+                        api.info["assets"] = [asset for asset in assets if asset != missing]
+                        with self.subTest(missing=missing["name"]), self.assertRaisesRegex(ValueError, "incomplete"):
+                            cp.verify_assets(api, expected, package_scope=scope, validation_only=True)
+                    api.info["assets"] = assets
                 with patch.dict(os.environ, GITHUB_RUN_ID="124"), self.assertRaises(ValueError):
-                    cp.verify_owner(api, expected, package_scope="headless", validation_only=True)
+                    cp.verify_owner(api, expected, package_scope=scope, validation_only=True)
             for key, value in (("EDR_RELEASE_VALIDATION_ONLY", "false"), ("GITHUB_REF_NAME", "main"),
-                               ("GITHUB_RUN_ID", "0"), ("EDR_RELEASE_PACKAGE_SCOPE", "full"),
+                               ("GITHUB_RUN_ID", "0"), ("EDR_RELEASE_PACKAGE_SCOPE", other_scope),
+                               ("EDR_UPGRADE_CLASS_OVERRIDE", "runtime_bundle"), ("EDR_RELEASE_CANDIDATE", "false"),
+                               ("P0_TEST_INPUTS_REF", headless_ref if scope == "full" else full_ref),
+                               ("WINDOWS_RELEASE_MODE", "usb"), ("GITHUB_EVENT_NAME", "push"),
                                ("WINDOWS_RELEASE_MODE", "signed"), ("P0_TEST_INPUTS_REF", "b" * 40)):
                 with self.subTest(key=key), self.assertRaises(ValueError):
                     cp.source({**env, key: value})

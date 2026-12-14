@@ -37,6 +37,11 @@ on:
         required: false
         default: false
         type: boolean
+      parallel_lifecycle_benchmark:
+        description: 'Performance only. Split 795/797 validation rebuilds on clean runners. Never use for signing or publication.'
+        required: false
+        default: false
+        type: boolean
       package_scope:
         description: Headless publishes only runtime, Agent and manifest; currently requires unsigned candidate
         required: true
@@ -69,6 +74,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  EDR_VALIDATION_REBUILD: ${{ github.ref_name == 'codex/win-3.2.795-validation-rebuild' || github.ref_name == 'codex/win-3.2.796-validation-rebuild' || github.ref_name == 'codex/win-3.2.797-validation-rebuild' }}
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   VCPKG_DOWNLOADS: ${{ github.workspace }}/.cache/vcpkg-downloads
   VCPKG_BINARY_SOURCES: "clear;files,${{ github.workspace }}/.cache/vcpkg-bincache,readwrite"
@@ -107,6 +113,11 @@ jobs:
         shell: bash
         run: |
           printf '%s\n' 'Registry-content validation requires manual dispatch on the exact candidate branch with its matching version and unsigned Headless validation-only mode.' >&2
+          exit 1
+      - name: Reject lifecycle benchmarking outside validation rebuilds
+        if: (inputs.parallel_lifecycle_benchmark && env.EDR_VALIDATION_REBUILD != 'true') || (inputs.parallel_lifecycle_benchmark && github.ref_name == 'codex/win-3.2.796-validation-rebuild')
+        run: |
+          echo 'The lifecycle benchmark requires the matching 795 or 797 validation rebuild branch.' >&2
           exit 1
       - name: Validate supported package scope before release operations
         run: python3 scripts/windows_release_checkpoint.py validate-scope
@@ -178,11 +189,14 @@ jobs:
         if: steps.prepare.outputs.published != 'true'
         id: baseline
         env:
+          PERFORMANCE_ONLY: ${{ inputs.parallel_lifecycle_benchmark || false }}
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
-          baseline_json="$(python3 scripts/windows_release_checkpoint.py select-baseline --target-tag "$EDR_AGENT_RELEASE_TAG")"
+          baseline_args=()
+          if [[ "$PERFORMANCE_ONLY" == "true" || "$GITHUB_REF_NAME" == "codex/win-3.2.796-validation-rebuild" ]]; then baseline_args=(--baseline-tag win_3.2.788); fi
+          baseline_json="$(python3 scripts/windows_release_checkpoint.py select-baseline --target-tag "$EDR_AGENT_RELEASE_TAG" "${baseline_args[@]}")"
           baseline_tag="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["tag"])' <<< "$baseline_json")"
           printf 'baseline_tag=%s\n' "$baseline_tag" >> "$GITHUB_OUTPUT"
       - name: Fail early for missing USB configuration
@@ -635,6 +649,7 @@ jobs:
             -DEDR_REQUIRE_YARA=ON `
             -DEDR_ENABLE_IPO=ON `
             "-DEDR_P0_TEST_CONFIG_DIR=$env:EDR_BACKEND_CONFIG_DIR" `
+            "-DEDR_P0_TEST_MATRIX_SHA256=$env:EDR_P0_TEST_MATRIX_SHA256" `
             -DEDR_BUILD_TESTS=ON
           if (-not $?) { throw "cmake configure failed" }
 
@@ -802,6 +817,13 @@ jobs:
           $telemetryArgs.IncludeReleaseGate = $true
           & .\tests\run_telemetry_windows_native.ps1 @telemetryArgs
           if ($LASTEXITCODE -ne 0) { throw 'Native telemetry release gate failed' }
+          if ($env:EDR_P0_TEST_MATRIX_SHA256) {
+            $receipt = "Frozen P0 replay matrix: cases=$env:EDR_P0_TEST_MATRIX_CASES sha256=$env:EDR_P0_TEST_MATRIX_SHA256"
+            if (-not (Select-String -LiteralPath build/native-release-LastTest.log -SimpleMatch $receipt -Quiet)) {
+              throw "Native release tests did not confirm the frozen P0 replay matrix"
+            }
+            Write-Host $receipt
+          }
 
       - name: Bind ARM64 alert-window replay executable to validation run
         if: steps.resume.outputs.restored != 'true' && matrix.arch == 'arm64' && github.event.repository.private == true && env.EDR_RELEASE_VALIDATION_ONLY == 'true' && env.EDR_AGENT_RELEASE_TAG == 'win_3.2.749' && github.ref_name == 'codex/utm-cache-recall-749'
@@ -1671,7 +1693,11 @@ jobs:
       contents: write
       actions: read
     uses: ./.github/workflows/windows-install-upgrade-rollback.yml
+    secrets:
+      P0_TEST_INPUTS_SSH_KEY: ${{ secrets.P0_TEST_INPUTS_SSH_KEY }}
     with:
+      parallel_lifecycle_benchmark: ${{ github.event_name == 'workflow_dispatch' && inputs.parallel_lifecycle_benchmark || false }}
+      validation_rebuild: ${{ github.ref_name == 'codex/win-3.2.795-validation-rebuild' || github.ref_name == 'codex/win-3.2.796-validation-rebuild' || github.ref_name == 'codex/win-3.2.797-validation-rebuild' }}
       target_tag: ${{ github.event_name == 'workflow_dispatch' && format('win_{0}', inputs.version) || github.ref_name }}
       baseline_tag: ${{ needs.prepare-release.outputs.baseline_tag }}
       package_scope: ${{ github.event_name == 'workflow_dispatch' && inputs.package_scope || 'full' }}

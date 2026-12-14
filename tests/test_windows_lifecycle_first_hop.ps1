@@ -90,7 +90,26 @@ try {
     }
     $fixture.target_version='3.2.796'
     $fixture.signature_status='unsigned'
-    Must-Fail {Get-RepairBudget $fixture service $candidateArgs} '*exact validation service*'
+    $fixture.upgrade_class='installer_required'
+    $savedScope=$env:LIFECYCLE_PACKAGE_SCOPE
+    $savedRef=$env:GITHUB_REF_NAME
+    try {
+      $env:LIFECYCLE_PACKAGE_SCOPE='full'
+      $env:GITHUB_REF_NAME='main'
+      Must-Fail {Get-RepairBudget $fixture service $candidateArgs} '*exact validation service*'
+      $env:GITHUB_REF_NAME='codex/win-3.2.796-validation-rebuild'
+      $env:LIFECYCLE_PACKAGE_SCOPE='headless'
+      Must-Fail {Get-RepairBudget $fixture service $candidateArgs} '*exact validation service*'
+      $env:LIFECYCLE_PACKAGE_SCOPE='full'
+      $fullArgs=[ordered]@{DeadlineUnixMs=120123L}
+      $fullBudget=Get-RepairBudget $fixture service $fullArgs
+      Check ($fullArgs.Count -eq 1 -and $fullArgs.DeadlineUnixMs -eq 420123 -and $fullBudget.recovery -eq 840 -and $fullBudget.stop -eq 300) 'full rebuild retains installed stop default'
+      $fixture.upgrade_class='runtime_bundle'
+      Must-Fail {Get-RepairBudget $fixture service $fullArgs} '*exact validation service*'
+    } finally {
+      $env:LIFECYCLE_PACKAGE_SCOPE=$savedScope
+      $env:GITHUB_REF_NAME=$savedRef
+    }
   } finally { $env:EDR_VALIDATION_REBUILD=$priorRebuild }
   $copyOwner=@($faultAst.FindAll({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Copy-RecoveryInstallerEvidence'},$true))
   Check ($copyOwner.Count -eq 1) 'unique recovery evidence owner'
