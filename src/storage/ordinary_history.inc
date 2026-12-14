@@ -1227,7 +1227,8 @@ int edr_local_evidence_cache_query_ordinary_history_page_json(
       (page->edges_v1 && (page->edges_v1 != 1 || q->until_ns != q->source_time_ns ||
                           q->from_ns >= q->source_time_ns || q->limit != 200)) ||
       (page->p0_script_v1 && (page->p0_script_v1 != 1 || page->edges_v1 || q->from_ns <= 0 ||
-                              q->from_ns != q->source_time_ns || q->until_ns <= q->source_time_ns ||
+                              q->from_ns != q->source_time_ns ||
+                              (q->until_ns == q->source_time_ns && page->consumed) ||
                               q->until_ns - q->source_time_ns > INT64_C(120000000000) || q->limit != 200 ||
                               page->after_host_seq != page->consumed ||
                               (page->consumed == 1 && page->after_first_ns != q->source_time_ns) ||

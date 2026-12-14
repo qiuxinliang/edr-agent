@@ -739,11 +739,11 @@ static void history_signed_utf8(EVP_PKEY *key, EdrBehaviorRecord *r, EdrCommandS
 
 static void history_script_rejections(EVP_PKEY *key, const cJSON *request, int64_t t,
                                       EdrCommandStateRecord *record) {
-  /* All of these time ranges would fit an ordinary grant. Both valid
-   * but unrelated identities must fail even when a preview is present. */
+  /* Invalid ranges and unrelated identities must fail even when a
+   * preview is present. The trigger itself is a valid closed interval. */
   const char *fields[] = {"from_ns", "until_ns", "until_ns", "limit", "source_event_id",
                           "process_creation_filetime_100ns"};
-  int64_t values[] = {t - 1, t, t + 120 * HISTORY_NS + 1};
+  int64_t values[] = {t - 1, t - 1, t + 120 * HISTORY_NS + 1};
   for (int i = 0; i < 6; ++i) {
     cJSON *bad = cJSON_Duplicate(request, 1);
     assert(bad);
@@ -765,23 +765,100 @@ static void history_script_rejections(EVP_PKEY *key, const cJSON *request, int64
   }
 }
 
+static void history_script_invalid_receipt(const cJSON *receipt, const EdrCommandStateRecord *record) {
+  char *wire = cJSON_PrintUnformatted(receipt), out[8193];
+  assert(wire && edr_command_result_project_detail(&record->result_authorization, EDR_ORDINARY_HISTORY_COMMAND,
+                                                   1, 0, wire, out, sizeof(out)) != 0);
+  cJSON_free(wire);
+}
+
 /* An admitted script task cannot release other columns, a preview in
  * place of the trigger, or a body beyond the normalized source capacity. */
 static void history_script_projection(const cJSON *receipt, const EdrCommandStateRecord *record) {
   const char *fields[] = {"path", "old_path", "net_dst", "dns_query", "reg_key", "reg_op",
-                          "task_path", "logon_id", "source_event_id", "host_seq", "cmdline"};
-  char out[8197];
+                          "task_path", "logon_id", "source_event_id", "host_seq", "cmdline",
+                          "first_ns", "last_ns"};
   for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
     cJSON *changed = cJSON_Duplicate(receipt, 1);
     cJSON *row = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(changed, "rows"), 0);
     assert(row);
     history_v2_replace(row, fields[i], !strcmp(fields[i], "cmdline") ? "" : "2");
-    char *wire = cJSON_PrintUnformatted(changed);
-    assert(wire && edr_command_result_project_detail(&record->result_authorization, EDR_ORDINARY_HISTORY_COMMAND,
-                                                     1, 0, wire, out, sizeof(out)) != 0);
-    cJSON_free(wire);
+    history_script_invalid_receipt(changed, record);
     cJSON_Delete(changed);
   }
+}
+
+/* Even the smallest positive interval selects 201 references. A fresh
+ * grant for [T0,T0] must still authenticate the original trigger. */
+static void history_script_trigger_only(EVP_PKEY *key, EdrBehaviorRecord *r, EdrCommandStateRecord *record) {
+  const char *path = "signed-trigger.db";
+  const int64_t t = INT64_C(1797195603874472001);
+  char trigger[33];
+  assert(!edr_local_evidence_cache_open(path, 16, 24));
+  for (unsigned i = 0; i <= 200; ++i) {
+    history_actor(r, t + (i != 0), i ? 201 - i : 0);
+    r->type = EDR_EVENT_SCRIPT_POWERSHELL;
+    r->net_dst[0] = 0;
+    r->net_dport = 0;
+    strcpy(r->process_generation_source, "process_tree_cache_verified");
+    strcpy(r->source_completeness, "COMPLETE");
+    memset(r->script_snippet, i ? 'B' : 'A', 32);
+    r->script_snippet[0] = '#';
+    r->script_snippet[32] = 0;
+    if (!i) {
+      memcpy(trigger, r->script_snippet, sizeof(trigger));
+      strcpy(r->event_id, "e");
+      assert(!edr_local_evidence_cache_record_alert_context(r, NULL));
+    }
+    edr_local_evidence_cache_record_behavior(r);
+  }
+  edr_local_evidence_cache_close();
+  assert(!edr_local_evidence_cache_open(path, 16, 24));
+  cJSON *request = history_v2_request(t, history_pilot_now_ms());
+  const char *anchor = fixture_string(request, "source_time_ns");
+  history_v2_replace(request, "from_ns", anchor);
+  cJSON *cursor = cJSON_GetObjectItemCaseSensitive(request, "history_page");
+  assert(cJSON_AddStringToObject(cursor, "selection", "p0_script_v1"));
+  history_script_rejections(key, request, t, record);
+  const int64_t suffix[] = {1, HISTORY_NS, 120 * HISTORY_NS};
+  for (unsigned i = 0; i < 3; ++i) {
+    char end[32];
+    snprintf(end, sizeof(end), "%lld", (long long)(t + suffix[i]));
+    history_v2_replace(request, "until_ns", end);
+    cJSON_Delete(history_v2_run(key, request, history_pilot_now_ms(), 5, 0, NULL, record));
+  }
+  history_v2_replace(request, "until_ns", anchor);
+  cJSON *receipt = history_v2_run(key, request, history_pilot_now_ms(), 0, 0, NULL, record);
+  cJSON *rows = cJSON_GetObjectItemCaseSensitive(receipt, "rows");
+  cJSON *row = cJSON_GetArrayItem(rows, 0);
+  cJSON *cut = cJSON_GetObjectItemCaseSensitive(receipt, "output_truncated");
+  assert(cJSON_IsFalse(cut) && cJSON_GetArraySize(rows) == 1 &&
+         !strcmp(fixture_string(row, "first_ns"), anchor) && !strcmp(fixture_string(row, "last_ns"), anchor) &&
+         !strcmp(fixture_string(row, "source_event_id"), "e") && !strcmp(fixture_string(row, "host_seq"), "1"));
+  assert(!strcmp(fixture_string(row, "cmdline"), trigger));
+  history_script_projection(receipt, record);
+  /* A fabricated continuation using the real first row and digest must
+   * fail admission, as must even one predecessor field on a new root. */
+  cJSON *next = cJSON_Duplicate(request, 1);
+  assert(next && cJSON_SetBoolValue(cut, 1));
+  history_v2_next(next, receipt, record);
+  history_v2_replace(cursor, "previous_task_id", record->command_id);
+  history_script_invalid_receipt(receipt, record); /* truncated */
+  cJSON_SetBoolValue(cut, 0);
+  assert(cJSON_AddItemToArray(rows, cJSON_Duplicate(row, 1)));
+  history_script_invalid_receipt(receipt, record); /* duplicate trigger */
+  cJSON_DeleteItemFromArray(rows, 1);
+  cJSON_DeleteItemFromArray(rows, 0);
+  history_script_invalid_receipt(receipt, record); /* empty */
+  history_v2_replace(request, "alert_id", "root-with-predecessor");
+  cJSON_Delete(history_v2_run(key, request, history_pilot_now_ms(), 19, 0, NULL, record));
+  edr_command_cancel_end(record->command_id);
+  cJSON_Delete(history_v2_run(key, next, history_pilot_now_ms(), 19, 0, NULL, record));
+  edr_command_cancel_end(record->command_id);
+  cJSON_Delete(next);
+  cJSON_Delete(receipt);
+  cJSON_Delete(request);
+  printf("P0 signed trigger-only rows=1, 201 references rejected at +1ns, +1s, +120s\n");
 }
 
 /* Only for the private --p0-4104-sequence lab directory. Use the unique
@@ -1191,6 +1268,8 @@ static void test_ordinary_v2(const char *base, int export_pages) {
     history_ps_signed(key, r, record);
     edr_local_evidence_cache_close();
     history_signed_utf8(key, r, record);
+    edr_local_evidence_cache_close();
+    history_script_trigger_only(key, r, record);
   }
   cJSON_Delete(request);
   edr_local_evidence_cache_close();

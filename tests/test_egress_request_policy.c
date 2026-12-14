@@ -832,13 +832,14 @@ static void test_history_health_projection(const char *flag, const char *owner, 
   };
   for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
     const char *value = cases[i].value;
+    int with_base = !strcmp(flag, "p0_script_trigger_v1") && !strcmp(owner, cases[i].entry);
     char body[640], reason[128];
     int written = snprintf(body, sizeof(body),
         "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p\","
         "\"engine_health\":{\"capability_manifest\":{\"%s\":{\"%s\":{"
         "\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":true,"
-        "\"runtime_status\":\"healthy\"%s%s%s%s}}}}}",
-        cases[i].group, cases[i].entry,
+        "\"runtime_status\":\"healthy\"%s%s%s%s%s}}}}}",
+        cases[i].group, cases[i].entry, with_base ? ",\"p0_script_v1\":true" : "",
         value ? ",\"" : "", value ? flag : "", value ? "\":" : "", value ? value : "");
     assert(written > 0 && (size_t)written < sizeof(body));
     char *wire = edr_egress_health_project(body, reason, sizeof(reason));
@@ -855,7 +856,7 @@ static void test_history_health_projection(const char *flag, const char *owner, 
       assert(field == NULL);
     }
     assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(entry, "policy_enabled")));
-    assert(cJSON_GetArraySize(entry) == (cases[i].expected >= 0 ? 5 : 4));
+    assert(cJSON_GetArraySize(entry) == (cases[i].expected >= 0 ? 5 : 4) + with_base);
     check_health_routes(out, 1);
     cJSON *raw = cJSON_Parse(body); assert(raw);
     check_health_routes(raw, value == NULL || cases[i].expected >= 0);
@@ -869,6 +870,25 @@ static void test_history_health_projection(const char *flag, const char *owner, 
       "\"/capability_manifest/commands/%s/%s\"]}}", owner, flag);
   assert(n > 0 && (size_t)n < sizeof(removed));
   assert(check("POST", "ingest/engine-health/delta", removed) == 0);
+}
+
+static void test_script_trigger_base(void) {
+  const char *cases[] = {"", ",\"p0_script_v1\":false"};
+  for (unsigned i = 0; i < 2; ++i) {
+    char body[512], reason[128];
+    int n = snprintf(body, sizeof(body),
+        "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p\","
+        "\"engine_health\":{\"capability_manifest\":{\"commands\":{\"ordinary_history_v2\":{"
+        "\"runtime_status\":\"healthy\",\"p0_script_trigger_v1\":true%s}}}}}", cases[i]);
+    assert(n > 0 && n < (int)sizeof(body));
+    char *wire = edr_egress_health_project(body, reason, sizeof(reason));
+    assert(wire && !strstr(wire, "p0_script_trigger_v1"));
+    free(wire);
+    assert(check("POST", "ingest/engine-health", body) != 0);
+    /* A previous full heartbeat can supply the unchanged script flag. */
+    strcpy(body + n - 1, ",\"engine_health_update\":{\"version\":2,\"base\":\"rev\",\"removed\":[]}}");
+    assert((check("POST", "ingest/engine-health/delta", body) == 0) == (i == 0));
+  }
 }
 
 static int exact_original_fixture_owner(const char *id, EdrEgressTaskScope *scope) {
@@ -908,6 +928,8 @@ int main(void) {
   test_history_health_projection("window_gap_detail_v1", EDR_ALERT_WINDOW_COMMAND, "ordinary_history_v2");
   test_history_health_projection("history_edges_v1", "ordinary_history_v2", EDR_ALERT_WINDOW_COMMAND);
   test_history_health_projection("p0_script_v1", "ordinary_history_v2", EDR_ALERT_WINDOW_COMMAND);
+  test_history_health_projection("p0_script_trigger_v1", "ordinary_history_v2", EDR_ALERT_WINDOW_COMMAND);
+  test_script_trigger_base();
   test_readonly_capability_projection(EDR_ALERT_WINDOW_COMMAND);
   test_readonly_capability_projection("ordinary_history_v2");
   test_readonly_capability_projection("listener_summary_v1");

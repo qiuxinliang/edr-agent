@@ -158,10 +158,11 @@ static inline int ordinary_page_scope(const cJSON *request, EdrOrdinaryHistoryPa
       !window_decimal(request, "until_ns", INT64_MAX, &until) ||
       from > anchor || until < anchor || until - from > UINT64_C(1800000000000) ||
       (out->edges_v1 && (until != anchor || from == anchor || q->limit != 200)) ||
-      (out->p0_script_v1 && (from != anchor || until == anchor || until - anchor > ALERT_WINDOW_RADIUS_NS ||
+      (out->p0_script_v1 && (from != anchor || until - anchor > ALERT_WINDOW_RADIUS_NS ||
                              q->limit != 200)) ||
       !window_decimal(page, "expires_unix_ms", INT64_MAX, &expires) ||
       !window_uint(page, "consumed", 0, q->limit - 1, &out->consumed) ||
+      (out->p0_script_v1 && until == anchor && out->consumed) ||
       !(out->snapshot_sha256 = window_string(page, "snapshot_sha256")) ||
       !(out->previous_task_id = window_string(page, "previous_task_id")) ||
       !(out->previous_result_sha256 = window_string(page, "previous_result_sha256"))) return 0;

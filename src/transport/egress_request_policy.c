@@ -663,7 +663,7 @@ static int capability_field(const char *path, HealthType *type) {
     *type = H_BOOL; return 1;
   }
   if (names == commands && !strcmp(name, EDR_ORDINARY_HISTORY_COMMAND) &&
-      (!strcmp(dot, "history_edges_v1") || !strcmp(dot, "p0_script_v1"))) {
+      (!strcmp(dot, "history_edges_v1") || !strcmp(dot, "p0_script_v1") || !strcmp(dot, "p0_script_trigger_v1"))) {
     *type = H_BOOL; return 1;
   }
   if (names == commands && (!strcmp(name, "parent_context_query_v1") || !strcmp(name, "listener_summary_v1") || !strcmp(name, "attack_surface_task_v1") || edr_is_private_window_command(name) ||
@@ -686,15 +686,22 @@ static int field_type(const char *path, HealthType *type) {
   }
   return capability_field(path, type);
 }
-static int validate_health_node(const cJSON *v, const char *path, unsigned depth) {
+/* Only a v2 leaf delta can refer to an unchanged base capability. */
+static int health_member_supported(const cJSON *parent, const cJSON *child, int leaf_delta) {
+  if (!child->string || strcmp(child->string, "p0_script_trigger_v1")) return 1;
+  const cJSON *base = cJSON_GetObjectItemCaseSensitive(parent, "p0_script_v1");
+  return cJSON_IsTrue(base) || (leaf_delta && !base);
+}
+static int validate_health_node(const cJSON *v, const char *path, unsigned depth, int leaf_delta) {
   if (depth > 10u) return 0;
   if (cJSON_IsObject(v)) {
     const cJSON *child;
     if (!v->child) return 0;
     cJSON_ArrayForEach(child, v) {
+      if (!health_member_supported(v, child, leaf_delta)) return 0;
       char next[256];
       int n = snprintf(next, sizeof(next), "%s.%s", path, child->string ? child->string : "");
-      if (n < 0 || (size_t)n >= sizeof(next) || !validate_health_node(child, next, depth + 1u)) return 0;
+      if (n < 0 || (size_t)n >= sizeof(next) || !validate_health_node(child, next, depth + 1u, leaf_delta)) return 0;
     }
     return 1;
   }
@@ -714,6 +721,7 @@ static cJSON *project_node(const cJSON *v, const char *path, unsigned depth, int
     if (!out) { *allocation_failed = 1; return NULL; }
     const cJSON *child;
     cJSON_ArrayForEach(child, v) {
+      if (!health_member_supported(v, child, 0)) continue;
       char next[256];
       int n = snprintf(next, sizeof(next), "%s.%s", path, child->string ? child->string : "");
       if (n < 0 || (size_t)n >= sizeof(next)) continue;
@@ -752,11 +760,13 @@ static int health_json_valid(const cJSON *root, int delta) {
         (!delta || strcmp(v->string, "engine_health_update"))) return 0;
   }
   const cJSON *health = cJSON_GetObjectItemCaseSensitive(root, "engine_health");
-  if (!cJSON_IsObject(health) || (health->child && !validate_health_node(health, "engine_health", 0u))) return 0;
   const cJSON *update = cJSON_GetObjectItemCaseSensitive(root, "engine_health_update");
+  const cJSON *version = cJSON_GetObjectItemCaseSensitive(update, "version");
+  int leaf_delta = delta && cJSON_GetNumberValue(version) == 2;
+  if (!cJSON_IsObject(health) ||
+      (health->child && !validate_health_node(health, "engine_health", 0u, leaf_delta))) return 0;
   if (!delta) return health->child && update == NULL;
   if (!cJSON_IsObject(update)) return 0;
-  const cJSON *version = cJSON_GetObjectItemCaseSensitive(update, "version");
   const cJSON *base = cJSON_GetObjectItemCaseSensitive(update, "base");
   const cJSON *removed = cJSON_GetObjectItemCaseSensitive(update, "removed");
   if (!cJSON_IsNumber(version) || (version->valuedouble != 1.0 && version->valuedouble != 2.0) || !token(base, 64u) ||

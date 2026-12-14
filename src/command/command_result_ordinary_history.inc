@@ -21,6 +21,8 @@ static cJSON *result_ordinary_page(const cJSON *root, const cJSON *contract,
       !cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(root, "absence_is_evidence")) ||
       !result_integer(root, "integrity_errors", 0, 0, NULL) || !cJSON_IsBool(cut) || !cJSON_IsArray(rows) ||
       (!rows->child && (page.p0_script_v1 || page.consumed || cJSON_IsTrue(cut))) ||
+      (page.p0_script_v1 && page.scope.until_ns == page.scope.source_time_ns &&
+       (cJSON_IsTrue(cut) || cJSON_GetArraySize(rows) != 1)) ||
       (page.p0_script_v1 && cJSON_IsTrue(cut) &&
        (uint32_t)cJSON_GetArraySize(rows) == page.scope.limit - page.consumed) ||
       (uint32_t)cJSON_GetArraySize(rows) > page.scope.limit - page.consumed) return NULL;
