@@ -1181,7 +1181,8 @@ function Restore-AgentTaskDefinition {
 }
 
 function Assert-AgentStorageStartup {
-  param([Parameter(Mandatory=$true)][string]$ExecutablePath, [switch]$LegacyBaseline)
+  param([Parameter(Mandatory=$true)][string]$ExecutablePath, [switch]$LegacyBaseline, [switch]$LegacyScripts)
+  if ($LegacyBaseline -and $LegacyScripts) { throw 'select one compatibility probe per call' }
   # The restored binary's existing read-only CLI rejects unsupported storage
   # before Agent initialization can replace views. Never repair the cache here.
   $directory = Split-Path -Parent ([IO.Path]::GetFullPath($ExecutablePath))
@@ -1197,16 +1198,23 @@ function Assert-AgentStorageStartup {
     $info.WorkingDirectory = $directory
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
-    $probe = if ($LegacyBaseline) { '--baseline-rollback-preflight' } else { '--storage-space-preflight' }
+    $probe = if ($LegacyScripts) { '--p0-script-rollback-preflight' }
+             elseif ($LegacyBaseline) { '--baseline-rollback-preflight' }
+             else { '--storage-space-preflight' }
     $info.Arguments = $probe + ' --config "' + $config + '" --output "' + $output + '"'
     $process = [Diagnostics.Process]::Start($info)
     if (-not $process.WaitForExit(20000)) {
       $process.Kill()
       if (-not $process.WaitForExit(5000)) { throw 'storage startup preflight termination unconfirmed' }
+      if ($LegacyScripts) { throw 'P0 script preflight timed out. Rollback blocked.' }
       if ($LegacyBaseline) { throw 'legacy learning preflight timed out; rollback blocked' }
       throw 'storage startup preflight timed out; runtime remains stopped'
     }
     if ($process.ExitCode -ne 0) {
+      if ($LegacyScripts) {
+        if ($process.ExitCode -eq 15) { throw 'Rollback blocked. Preserve the P0 script cache and use a compatible reader.' }
+        throw "Rollback blocked. P0 script compatibility could not be verified (exit=$($process.ExitCode))."
+      }
       if ($LegacyBaseline) {
         throw "rollback blocked: learning checkpoint unreadable by legacy Agent or verification failed (exit=$($process.ExitCode)); preserve state and use a compatible reader"
       }
@@ -1216,6 +1224,7 @@ function Assert-AgentStorageStartup {
     if ($file.Length -lt 1 -or $file.Length -gt 16 -or
         ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'storage startup preflight output invalid' }
     $raw = [IO.File]::ReadAllText($output)
+    if ($LegacyScripts -and $raw -cne '0') { throw 'P0 script preflight receipt invalid' }
     if ($LegacyBaseline -and $raw -cne '0') { throw 'legacy learning preflight receipt invalid' }
     [UInt64]$floor = 0
     if ($raw -cnotmatch '^(0|[1-9][0-9]*)$' -or -not [UInt64]::TryParse($raw,[ref]$floor) -or
@@ -1858,8 +1867,13 @@ try {
   }
   # The installed reader owns the live database. 790 and 795 cannot
   # consume encrypted checkpoints. Check both before staging and at stop intent.
+  # 3.2.798 introduced shared bodies without changing SQLite user_version.
+  # Probe persisted references even when sharing is now disabled. Repeat after
+  # quiescence to catch writes between the last live probe and runtime stop.
+  $legacyScriptRollback = $Operation -eq 'rollback' -and (Compare-SemVer $TargetVersion '3.2.798') -lt 0
   $legacyLearningRollback = $Operation -eq 'rollback' -and (Compare-SemVer $TargetVersion '3.2.795') -le 0
   if ($legacyLearningRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyBaseline }
+  if ($legacyScriptRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyScripts }
   $verifiedStatus = if ($Operation -eq 'rollback') { 'rolling_back' } else { 'verified' }
   if ($UpgradeClass -eq 'installer_required') {
     $setupPackage = Get-SetupInstallerFromPackage -PackagePath $RuntimeManifest -DestinationDirectory (Split-Path -Parent $stagedPath) `
@@ -1897,6 +1911,7 @@ try {
         -TaskName $ScheduledTaskName -TaskPath $ScheduledTaskPath -Path $fullInstallerTaskBackupPath -AllowMissing:($Operation -eq 'repair')
     }
     if ($legacyLearningRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyBaseline }
+    if ($legacyScriptRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyScripts }
     Assert-UpdateStartDeadline -Deadline $DeadlineUnixMs -Provided $updateDeadlineProvided -Recovering $recoveringUpdate
     Add-UpdateEvent -Status 'installing' -Progress 50 -Detail @{ stage = 'full_installer_upgrade'; preserves_identity = $true; preserves_queue = $true; preserves_evidence = $true }
     # Until the write returns, only the on-disk journal can decide whether stop is owed.
@@ -1911,6 +1926,7 @@ try {
     # This stage already recovers a crash before the installer replaces files.
     Stop-AgentRuntime -Mode $resolvedDeploymentMode -TaskName $ScheduledTaskName `
       -TaskPath $ScheduledTaskPath -WindowsServiceName $ServiceName -ExecutablePath $currentPath
+    if ($legacyScriptRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyScripts }
     $installerResult = Invoke-FullInstallerUpgrade -SetupPath $setupPath -Mode $resolvedDeploymentMode -RuntimeBackupPath $fullInstallerBackupPath
     $report['installer_exit_code'] = $installerResult.ExitCode
     $report['installer_log_sha256'] = $installerResult.Evidence.Sha256
@@ -1987,6 +2003,7 @@ try {
     Start-Sleep -Seconds $DrainDelaySeconds
   }
   if ($legacyLearningRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyBaseline }
+  if ($legacyScriptRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyScripts }
   Assert-UpdateStartDeadline -Deadline $DeadlineUnixMs -Provided $updateDeadlineProvided -Recovering $recoveringUpdate
   # Until the write returns, only the on-disk journal can decide whether stop is owed.
   $journalRecoveryUnverified = $true
@@ -1995,6 +2012,7 @@ try {
   $journalRecoveryUnverified = $false
   Stop-AgentRuntime -Mode $resolvedDeploymentMode -TaskName $ScheduledTaskName `
     -TaskPath $ScheduledTaskPath -WindowsServiceName $ServiceName -ExecutablePath $currentPath
+  if ($legacyScriptRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyScripts }
   $report["runtime_preparation"] = "$resolvedDeploymentMode-stopped"
 
   Set-UpdateStage -Stage "replace_runtime"

@@ -864,7 +864,7 @@ static void history_script_trigger_only(EVP_PKEY *key, EdrBehaviorRecord *r, Edr
 /* Only for the private --p0-4104-sequence lab directory. Use the unique
  * recorded candidate, never a replacement row or a wall-clock PID lookup.
  * The alert ID belongs to the test analyst, not the source event. */
-static void history_native_script(const char *mode, int64_t issued) {
+static void history_native_script(const char *mode, int64_t issued, int64_t source_ns) {
   const char *path = "ps4104-cache.db";
   EdrConfig cfg = {0};
   strcpy(cfg.agent.tenant_id, "tenant-command-fact");
@@ -876,10 +876,10 @@ static void history_native_script(const char *mode, int64_t issued) {
       "SELECT c.pid,c.process_start_key,c.process_creation_filetime_100ns,c.event_time_ns,"
       "c.context_post_until_ns,a.manifest_json FROM p0_candidates c JOIN artifacts a "
       "USING(candidate_id,tenant_id,endpoint_id) WHERE c.tenant_id=? AND c.endpoint_id=? "
-      "AND a.artifact_type='p0_context_bundle'", -1, &st, NULL) == SQLITE_OK);
+      "AND a.artifact_type='p0_context_bundle' AND (?3=0 OR c.event_time_ns=?3)", -1, &st, NULL) == SQLITE_OK);
   assert(sqlite3_bind_text(st, 1, cfg.agent.tenant_id, -1, SQLITE_STATIC) == SQLITE_OK &&
          sqlite3_bind_text(st, 2, cfg.agent.endpoint_id, -1, SQLITE_STATIC) == SQLITE_OK &&
-         sqlite3_step(st) == SQLITE_ROW);
+         sqlite3_bind_int64(st, 3, source_ns) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW);
   int64_t t = sqlite3_column_int64(st, 3), until = sqlite3_column_int64(st, 4);
   int64_t pid = sqlite3_column_int64(st, 0);
   cJSON *manifest = cJSON_Parse((const char *)sqlite3_column_text(st, 5));

@@ -2505,7 +2505,8 @@ if(SQLite3_FOUND AND OpenSSL_FOUND)
     set_tests_properties(p0_script_evidence PROPERTIES TIMEOUT 30)
     add_test(NAME p0_script_cas COMMAND ${Python3_EXECUTABLE} -B
       ${CMAKE_CURRENT_SOURCE_DIR}/test_p0_script_cas.py
-      $<TARGET_FILE:test_command_fact_transport> $<TARGET_FILE:test_alert_window_signed_replay>)
+      $<TARGET_FILE:test_command_fact_transport> $<TARGET_FILE:test_alert_window_signed_replay>
+      $<TARGET_FILE:edr_agent>)
     set_tests_properties(p0_script_cas PROPERTIES TIMEOUT 120)
   endif()
   if(EDR_TEST_HISTORY_SEGMENTS)

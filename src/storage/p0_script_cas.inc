@@ -3,8 +3,7 @@
  * govern every reference. The new writer is opt-in; reads follow the bytes. */
 #include <openssl/hmac.h>
 
-#define P0_CAS_MAGIC "EDR:P0:CAS:1"
-#define P0_CAS_SQL "CAST('" P0_CAS_MAGIC "' AS BLOB)"
+#include "p0_script_format.h"
 /* Even two incompressible 128-byte copies cost more pooled than inline.
  * Apply the write threshold to the shareable text, excluding block IDs. */
 enum { P0_CAS_MARK = 12, P0_CAS_HEADER = 12 + 32, P0_CAS_MIN = 256, P0_CAS_SUFFIX = 256 };
@@ -186,7 +185,8 @@ static int p0_script_seal(const EdrAlertWindowQuery *scope, const char *owner, c
 }
 
 static int p0_script_open(const EdrAlertWindowQuery *scope, const char *owner, const P0ScriptRef *ref,
-                         const uint8_t *src, int n, uint8_t *out) {
+                         const uint8_t *src, int n, uint8_t *out, int *pooled) {
+  if (pooled) *pooled = 0;
   if (!src || n < 29 || n > (int)EDR_BR_STR_LONG + 27) return 0;
   int bytes = n - 28, suffix = bytes - P0_CAS_HEADER;
   if (suffix >= 0 && suffix <= P0_CAS_SUFFIX && !memcmp(src, P0_CAS_MAGIC, P0_CAS_MARK) &&
@@ -198,6 +198,7 @@ static int p0_script_open(const EdrAlertWindowQuery *scope, const char *owner, c
     memcpy(out + shared, tail, (size_t)suffix);
     OPENSSL_cleanse(tail, sizeof(tail));
     bytes = shared + suffix;
+    if (pooled) *pooled = 1;
   } else if (!p0_script_crypt(0, scope, owner, ref, NULL, src, bytes, out)) {
     /* An arbitrary v1 random IV can start with the marker. Require the
      * original v1 authentication even in this collision case. */
@@ -209,6 +210,3 @@ static int p0_script_open(const EdrAlertWindowQuery *scope, const char *owner, c
       strncmp(text, "enc:v1:", 7) && strcmp(text, "[ENCRYPTED_INTEGRITY_ERROR]") &&
       strcmp(text, "[ENCRYPTED_CRYPTO_UNAVAILABLE]");
 }
-
-#undef P0_CAS_MAGIC
-#undef P0_CAS_SQL

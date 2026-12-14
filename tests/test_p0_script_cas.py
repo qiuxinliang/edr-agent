@@ -9,10 +9,11 @@ import sys
 import tempfile
 import time
 
+from test_p0_script_rollback import handoff, invoke as run_copy, probe, snapshot
 from test_p0_script_markers import cold_sequence, observation, script_snippet
 
 
-def invoke(writer, *args, cas=False):
+def invoke(writer, *args, cas=False, agent=None):
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("EDR_")}
     if cas:
         env["EDR_P0_SCRIPT_CAS"] = "1"
@@ -41,15 +42,33 @@ def invoke(writer, *args, cas=False):
         if all(hasattr(s, "st_blocks") for s in stats):
             totals["allocated_bytes"] = sum(s.st_blocks * 512 for s in stats)
         print("P0 storage comparison " + json.dumps(totals, sort_keys=True), flush=True)
+        if cas and args[1] in ("repeat", "unique", "short"):
+            probe(work, agent, 15 if objects else 0)
+            before = snapshot(work)
+            run_copy(work, writer, "--p0-script-restore")
+            probe(work, agent, 0)
+            if not objects:
+                assert snapshot(work) == before
+            run_copy(work, writer, "--p0-verify-restored", args[1])
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+                assert db.execute("SELECT count(*) FROM p0_script_evidence WHERE conflict=0").fetchone() == (32,)
+                if pool:
+                    assert db.execute("SELECT count(*) FROM p0_script_cas").fetchone() == (0,)
+            restored = [f.stat() for f in work.glob("ps4104-cache.db*") if f.is_file()]
+            cost = dict(profile=args[1], restored_reads=32, db_bytes=path.stat().st_size,
+                        closed_files_bytes=sum(s.st_size for s in restored))
+            if "allocated_bytes" in totals:
+                cost["allocated_bytes"] = sum(s.st_blocks * 512 for s in restored)
+            print("P0 restored comparison " + json.dumps(cost, sort_keys=True), flush=True)
         return totals
 
 
-def main(writer, reader):
+def main(writer, reader, agent):
     if not __debug__:
         raise RuntimeError("Assertions are required")
     invoke(writer, "--p0-script-cas")
     for profile in ("repeat", "unique", "short", "edge128", "edge255", "edge256"):
-        old, new = [invoke(writer, "--p0-script-profile", profile, cas=cas) for cas in (False, True)]
+        old, new = [invoke(writer, "--p0-script-profile", profile, cas=cas, agent=agent) for cas in (False, True)]
         if profile == "repeat":
             assert new["payload_bytes"] < old["payload_bytes"]
     t = time.time_ns() - 65 * 10**9
@@ -64,6 +83,8 @@ def main(writer, reader):
                                   protected=True, until=end, cas=cas)
                     for cas in (False, True)]
         assert old[1:] == new[1:] and len(new[2]) == (2 if delta == 0 else 1)
+
+    handoff(writer, reader, agent)
 
 
 if __name__ == "__main__":

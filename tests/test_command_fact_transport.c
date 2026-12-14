@@ -337,7 +337,16 @@ int main(int argc, char **argv) {
   if (argc == 3 && !strcmp(argv[1], "--p0-4104-sequence")) return test_p0_script_flow(argv[2], 1);
   if (argc == 2 && !strcmp(argv[1], "--p0-script-evidence")) return test_p0_script_evidence(NULL);
   if (argc == 2 && !strcmp(argv[1], "--p0-script-cas")) return test_p0_script_cas();
-  if (argc == 3 && !strcmp(argv[1], "--p0-script-profile")) return test_p0_script_storage_profile(argv[2]);
+  if (argc == 2 && !strcmp(argv[1], "--p0-script-restore")) {
+    char error[192] = {0};
+    if (edr_local_evidence_cache_test_p0_restore(script_cache, 16, 10000, error, sizeof(error))) {
+      fprintf(stderr, "P0 script restore: %s\n", error);
+      return 1;
+    }
+    return 0;
+  }
+  if (argc == 3 && !strcmp(argv[1], "--p0-script-profile")) return test_p0_script_storage_profile(argv[2], 0);
+  if (argc == 3 && !strcmp(argv[1], "--p0-verify-restored")) return test_p0_script_storage_profile(argv[2], 1);
   if (argc == 3 && !strcmp(argv[1], "--p0-script-switches")) return test_p0_script_evidence(argv[2]);
   if (argc == 6 && !strcmp(argv[1], "--p0-retention"))
     return test_p0_retention(argv[2], atoi(argv[3]), atoi(argv[4]), strtoll(argv[5], NULL, 10));

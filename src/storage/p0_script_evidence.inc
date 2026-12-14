@@ -197,7 +197,7 @@ static int p0_script_store_one(const EdrBehaviorRecord *r, const char *owner, in
     if (sqlite3_column_int(st, 4)) { ok = 1; goto done; }
     uint8_t plain[EDR_BR_STR_LONG];
     int opened = sqlite3_column_type(st, 3) == SQLITE_BLOB &&
-        p0_script_open(&scope, owner, &ref, sqlite3_column_blob(st, 3), sqlite3_column_bytes(st, 3), plain);
+        p0_script_open(&scope, owner, &ref, sqlite3_column_blob(st, 3), sqlite3_column_bytes(st, 3), plain, NULL);
     int same = opened && !strcmp((char *)plain, r->script_snippet);
     OPENSSL_cleanse(plain, sizeof(plain));
     if (!opened) goto done; /* Only authenticated bytes can establish a conflict. */
@@ -337,7 +337,7 @@ static int p0_script_rows_locked(const EdrOrdinaryHistoryPageQuery *page, AlertW
     bind_text(st, 1, read->owner); bind_text(st, 2, ref->fact);
     if (sqlite3_step(st) != SQLITE_ROW || sqlite3_column_type(st, 0) != SQLITE_BLOB ||
         sqlite3_column_type(st, 1) != SQLITE_INTEGER || sqlite3_column_int(st, 1) != 0 ||
-        !p0_script_open(&frozen, read->owner, ref, sqlite3_column_blob(st, 0), sqlite3_column_bytes(st, 0), plain) ||
+        !p0_script_open(&frozen, read->owner, ref, sqlite3_column_blob(st, 0), sqlite3_column_bytes(st, 0), plain, NULL) ||
         sqlite3_step(st) != SQLITE_DONE || sqlite3_reset(st) != SQLITE_OK) goto done;
     cJSON *row = cJSON_CreateObject();
     rc = EDR_PARENT_CONTEXT_ERROR_STORAGE;
@@ -370,3 +370,7 @@ done:
   return EDR_PARENT_CONTEXT_ERROR_STORAGE;
 #endif
 }
+
+#ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
+#include "p0_script_restore.inc"
+#endif

@@ -558,7 +558,14 @@ int main(int argc, char **argv) {
 #endif
   if ((argc == 3 || argc == 4) && !strcmp(argv[1], "--history-v2-native-script")) {
     if (argc == 4) assert(strlen(argv[3]) == 13 && strspn(argv[3], "0123456789") == 13);
-    history_native_script(argv[2], argc == 4 ? strtoll(argv[3], NULL, 10) : 0);
+    history_native_script(argv[2], argc == 4 ? strtoll(argv[3], NULL, 10) : 0, 0);
+    return 0;
+  }
+  if (argc == 4 && !strcmp(argv[1], "--history-v2-native-script-at")) {
+    assert(strlen(argv[3]) == 19 && strspn(argv[3], "0123456789") == 19);
+    int64_t source_ns = strtoll(argv[3], NULL, 10);
+    assert(source_ns > 0 && source_ns < INT64_MAX);
+    history_native_script(argv[2], 0, source_ns);
     return 0;
   }
 #ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING

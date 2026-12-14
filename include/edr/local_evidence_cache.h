@@ -303,6 +303,10 @@ typedef struct {
  * Missing/empty stores are fresh installs. No cleanup or capacity change. */
 int edr_local_evidence_cache_startup_preflight(const char *path, uint32_t max_db_mb);
 
+/* Read-only snapshot. 0 = no pooled script dependency, 1 = incompatible
+ * with an inline-only reader, -1 = unknown. Only 0 permits this rollback. */
+int edr_local_evidence_cache_script_rollback_preflight(const char *path);
+
 /* Finite, exclusive maintenance operation for the installed updater/operator.
  * The Agent must be stopped and the selected rollback binary must support
  * formats 1 and 2. No collection, retention cleanup, or whole-file replacement
@@ -568,6 +572,9 @@ struct sqlite3;
 struct sqlite3 *edr_local_evidence_cache_test_sqlite_connection(void);
 struct sqlite3 *edr_local_evidence_cache_test_ordinary_connection(void);
 int edr_local_evidence_cache_test_last_close_sqlite_rc(void);
+/* Offline synthetic copy only. Never starts the Agent or creates a key. */
+int edr_local_evidence_cache_test_p0_restore(const char *path, uint32_t max_db_mb,
+                                             uint32_t timeout_ms, char *error, size_t error_cap);
 #ifdef EDR_HAVE_ZSTD
 /* Only for the isolated owner-frame trial, before opening the cache. */
 void edr_local_evidence_cache_test_set_owner_frames(int enabled);
