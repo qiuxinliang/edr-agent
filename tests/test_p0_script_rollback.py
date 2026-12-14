@@ -129,7 +129,7 @@ def grants(work, reader, records, end, owner=None):
     return pages[0]
 
 
-def new_events(work, writer, reader, agent, old_writer, old_reader, records, end, original):
+def new_events(work, writer, reader, agent, old_writer, old_reader, records, end, original, legacy_pool):
     write = ("--p0-4104-sequence", "lab-start")
     owner = check_post_context(work, *records, end)
     # A restart cannot prove that our synthetic PID still denotes the same
@@ -152,7 +152,8 @@ def new_events(work, writer, reader, agent, old_writer, old_reader, records, end
         for event in pair:
             event["process_start_key"] = str(int(event["process_start_key"]) + generation)
             event["process_creation_filetime_100ns"] = str(int(event["process_creation_filetime_100ns"]) + generation)
-        invoke(work, exe, *write, records=pair, EDR_P0_SCRIPT_CAS=str(generation - 1))
+        invoke(work, exe, *write, records=pair, EDR_P0_SCRIPT_CAS=str(generation - 1),
+               EDR_TEST_P0_FIXTURE_LEGACY_POOL=str(int(legacy_pool and generation == 2)))
         probe(work, agent, 0 if generation == 1 else 15)
         cases.append((pair, start + 60 * 10**9))
         with closing(sqlite3.connect(work / CACHE)) as db:
@@ -166,7 +167,7 @@ def new_events(work, writer, reader, agent, old_writer, old_reader, records, end
     print("restarted window interrupted, independent alerts=3 rows=5 grants_per_alert=2")
 
 
-def handoff(writer, reader, agent, old_writer=None, old_reader=None):
+def handoff(writer, reader, agent, old_writer=None, old_reader=None, *, legacy_pool=False):
     if not __debug__:
         raise RuntimeError("Assertions are required")
     with tempfile.TemporaryDirectory(prefix="p0-admit-") as directory:
@@ -200,6 +201,19 @@ def handoff(writer, reader, agent, old_writer=None, old_reader=None):
             probe(work, agent, 16)
 
     end = time.time_ns() - 130 * 10**9
+    # A short trigger with a changing 4104 trailer must remain available
+    # to an inline-only reader without any restoration step.
+    with tempfile.TemporaryDirectory(prefix="p0-inline-") as directory:
+        work = Path(directory)
+        trigger = observation(end - 60 * 10**9, 1, 64)
+        trigger["script_snippet"] = script_snippet(trigger["script_snippet"][:256], 2)
+        post = observation(end, 2, 64)
+        records = [trigger, post]
+        invoke(work, writer, "--p0-4104-sequence", "lab-start", records=records, EDR_P0_SCRIPT_CAS="1")
+        probe(work, agent, 0)
+        assert grants(work, old_reader or reader, records, end) == grants(work, reader, records, end)
+        print(f"inline handoff rows=2 grants=2 old_binary={bool(old_reader)} conversion=none")
+
     for case in ("boundary", "outside", "mixed"):
         with tempfile.TemporaryDirectory(prefix="p0-handoff-") as directory:
             work = Path(directory)
@@ -208,7 +222,8 @@ def handoff(writer, reader, agent, old_writer=None, old_reader=None):
                 post["script_snippet"] = script_snippet("# maintenance".ljust(2048, "x") + " job=bravo", 3)
             records = [observation(end - 60 * 10**9, 1, 64), post]
             write = ("--p0-4104-sequence", "lab-start")
-            invoke(work, writer, *write, records=records, EDR_P0_SCRIPT_CAS="1")
+            invoke(work, writer, *write, records=records, EDR_P0_SCRIPT_CAS="1",
+                   EDR_TEST_P0_FIXTURE_LEGACY_POOL=str(int(legacy_pool)))
             probe(work, agent, 15)
             original = grants(clone(work, "original"), reader, records, end)
             if case == "boundary":
@@ -224,7 +239,7 @@ def handoff(writer, reader, agent, old_writer=None, old_reader=None):
             assert before == snapshot(work)
             assert grants(work, old_reader or reader, records, end) == original
             if case == "outside":
-                new_events(work, writer, reader, agent, old_writer or writer, old_reader or reader, records, end, original)
+                new_events(work, writer, reader, agent, old_writer or writer, old_reader or reader, records, end, original, legacy_pool)
             if case == "boundary":
                 damaged = clone(work, "lost-pool")
                 with closing(sqlite3.connect(damaged / CACHE)) as db:

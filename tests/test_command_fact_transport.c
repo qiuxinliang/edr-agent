@@ -345,8 +345,14 @@ int main(int argc, char **argv) {
     }
     return 0;
   }
-  if (argc == 3 && !strcmp(argv[1], "--p0-script-profile")) return test_p0_script_storage_profile(argv[2], 0);
-  if (argc == 3 && !strcmp(argv[1], "--p0-verify-restored")) return test_p0_script_storage_profile(argv[2], 1);
+  if (argc == 2 && !strcmp(argv[1], "--p0-script-quota")) return test_p0_script_quota();
+  if (argc == 2 && !strcmp(argv[1], "--p0-script-flood")) return test_p0_script_flood(0);
+  if (argc == 2 && !strcmp(argv[1], "--p0-script-tail-sample")) return test_p0_script_flood(1);
+  if ((argc == 3 || argc == 4) && !strcmp(argv[1], "--p0-script-profile")) {
+    if (argc == 4 && strcmp(argv[3], "1") && strcmp(argv[3], "2") && strcmp(argv[3], "3")) return 2;
+    return test_p0_script_storage_profile(argv[2], 0, argc == 4 ? (unsigned)atoi(argv[3]) : 32);
+  }
+  if (argc == 3 && !strcmp(argv[1], "--p0-verify-restored")) return test_p0_script_storage_profile(argv[2], 1, 32);
   if (argc == 3 && !strcmp(argv[1], "--p0-script-switches")) return test_p0_script_evidence(argv[2]);
   if (argc == 6 && !strcmp(argv[1], "--p0-retention"))
     return test_p0_retention(argv[2], atoi(argv[3]), atoi(argv[4]), strtoll(argv[5], NULL, 10));

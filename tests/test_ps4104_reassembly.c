@@ -5,21 +5,28 @@
 #include <io.h>
 #endif
 
-static int part(EdrPs4104Reassembler *r, const char *channel, uint32_t pid,
-                const char *id, unsigned number, unsigned total, const char *text,
-                uint64_t ts, EdrEventSlot *slot) {
-  size_t cap = strlen(text) + strlen(id) + 512u;
+static int part_with_path(EdrPs4104Reassembler *r, const char *channel, uint32_t pid,
+                          const char *id, unsigned number, unsigned total, const char *text,
+                          const char *path, uint64_t ts, EdrEventSlot *slot) {
+  size_t cap = strlen(text) + strlen(id) + (path ? strlen(path) : 0u) + 512u;
   char *xml = malloc(cap);
   assert(xml);
   int n = snprintf(xml, cap,
       "<Event><System><Channel>%s</Channel><Execution ProcessID='%u'/></System>"
       "<EventData><Data Name='MessageNumber'>%u</Data><Data Name='MessageTotal'>%u</Data>"
       "<Data Name='ScriptBlockId'>%s</Data><Data Name='ScriptBlockText'>%s</Data>"
-      "</EventData></Event>", channel, pid, number, total, id, text);
+      "%s%s%s</EventData></Event>", channel, pid, number, total, id, text,
+      path ? "<Data Name='Path'>" : "", path ? path : "", path ? "</Data>" : "");
   assert(n > 0 && (size_t)n < cap);
   int rc = edr_ps4104_process_xml(r, xml, ts, ts, slot);
   free(xml);
   return rc;
+}
+
+static int part(EdrPs4104Reassembler *r, const char *channel, uint32_t pid,
+                const char *id, unsigned number, unsigned total, const char *text,
+                uint64_t ts, EdrEventSlot *slot) {
+  return part_with_path(r, channel, pid, id, number, total, text, NULL, ts, slot);
 }
 
 static void test_sources(void) {
@@ -146,6 +153,44 @@ static void test_limits(void) {
   edr_ps4104_reassembler_shutdown(&r);
 }
 
+/* A single XML record can attest to bytes beyond its preview. Changing
+ * only the tail must affect the text digest, adding a path must not. */
+static void test_single_digest(size_t bytes) {
+  EdrPs4104Reassembler r;
+  EdrEventSlot slot;
+  edr_ps4104_reassembler_init(&r);
+  char *text = malloc(bytes + 1u);
+  assert(text);
+  memset(text, 'x', bytes);
+  memcpy(text, "#HEAD", 5u);
+  for (size_t i = 5u; i + 3u <= bytes - 5u; i += 3u)
+    memcpy(text + i, "\xe4\xb8\xad", 3u);
+  memcpy(text + bytes - 5u, "TAILA", 6u);
+  for (int i = 0; i < 3; ++i) {
+    const char *path = i ? "C:\\lab\\inert&amp;notes.txt" : NULL;
+    if (i == 2) text[bytes - 1u] = 'B';
+    assert(part_with_path(&r, "ps", 10, "single", 1, 1, text, path, 20, &slot) == 1);
+    const char *data = (const char *)slot.data;
+    assert(path ? strstr(data, "\npath=C:\\lab\\inert&notes.txt\n") != NULL
+                : strstr(data, "\npath=") == NULL);
+    assert(!strstr(data, "\nsha256="));
+    char hash[65], field[100];
+    edr_sha256_hex((const uint8_t *)text, bytes, hash);
+    snprintf(field, sizeof(field), "\nscript_hash=%s\n", hash);
+    assert(strstr(data, field) && strstr(data, "\nscript_hash_scope=full\n"));
+    snprintf(field, sizeof(field), "\noriginal_length=%zu\n", bytes);
+    assert(strstr(data, field) && strstr(data, "\nsource_truncated=1\n"));
+    const char *preview = strstr(data, "\nscript=");
+    assert(preview);
+    preview += strlen("\nscript=");
+    size_t n = strcspn(preview, "\n");
+    assert(n >= 8u && n < bytes && !memcmp(preview, text, n));
+    assert((n - 5u) % 3u == 0u);
+  }
+  free(text);
+  edr_ps4104_reassembler_shutdown(&r);
+}
+
 static void test_prefix(size_t bytes, int utf8) {
   const char *orders[] = {"123", "132", "213", "231", "312", "321"};
   const size_t first = bytes / 3u;
@@ -240,12 +285,17 @@ int main(int argc, char **argv) {
   test_generations_and_conflicts();
   test_single_proof();
   test_limits();
+  test_single_digest(16384);
+  test_single_digest(65536);
+  test_single_digest(131072);
+  test_prefix(16384, 0);
   test_prefix(61440, 0);
   test_prefix(65535, 0);
   test_prefix(65536, 0);
   test_prefix(65537, 0);
   test_prefix(73728, 0);
   test_prefix(65537, 1);
+  test_prefix(131072, 0);
   test_prefix(210000, 0);
   puts("ps4104_reassembly ok");
   return 0;
