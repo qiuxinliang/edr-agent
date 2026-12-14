@@ -900,6 +900,8 @@ static void history_native_script(const char *mode, int64_t issued, int64_t sour
   }
   int paged = !strcmp(mode, "paged-lab-4104-A") || !strcmp(mode, "paged-lab-4104-B");
   if (paged) mode += strlen("paged-");
+  int trigger_only = scripts && !strcmp(mode, "trigger-lab-4104-A");
+  if (trigger_only) mode += strlen("trigger-");
   int cold = !strcmp(mode, "lab-4104-A") || !strcmp(mode, "lab-4104-B");
   history_v2_replace(request, "alert_id", cold ? mode : "lab-4104");
   history_v2_replace(request, "source_event_id", fixture_string(manifest, "source_event_id"));
@@ -911,7 +913,8 @@ static void history_native_script(const char *mode, int64_t issued, int64_t sour
   history_v2_replace(request, "from_ns", decimal);
   /* Request the full allowed radius. The real owner's shorter post
    * interval must exclude events that are valid only for ordinary recall. */
-  snprintf(decimal, sizeof(decimal), "%lld", (long long)(scripts ? t + 120 * HISTORY_NS : until));
+  int64_t finish = trigger_only ? t : scripts ? t + 120 * HISTORY_NS : until;
+  snprintf(decimal, sizeof(decimal), "%lld", (long long)finish);
   history_v2_replace(request, "until_ns", decimal);
   cJSON_Delete(manifest);
   assert(sqlite3_step(st) == SQLITE_DONE && !sqlite3_finalize(st) && !sqlite3_close(db));
@@ -986,6 +989,7 @@ static void history_native_script(const char *mode, int64_t issued, int64_t sour
     const cJSON *rows = cJSON_GetObjectItemCaseSensitive(receipt, "rows");
     /* The cold test compares the exact rows with a pre-query SQLite copy. */
     int count = cJSON_GetArraySize(rows);
+    if (trigger_only) assert(count == 1);
     assert(cJSON_IsArray(rows) && (cold ? count <= 3 : count == (export_page ? 3 : 0)) &&
            cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(receipt, "output_truncated")) &&
            cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(receipt, "integrity_errors")) == 0);

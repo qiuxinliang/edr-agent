@@ -2,6 +2,8 @@
  * There is no shell, script execution, Windows process lookup or live transport. */
 #include "edr/command_result_json.h"
 #include "edr/egress_request_policy.h"
+#include "edr/behavior_from_slot.h"
+#include "../src/collector/ps4104_reassembler.h"
 #include <errno.h>
 
 static const char *script_text(const cJSON *object, const char *field) {
@@ -26,7 +28,46 @@ static uint32_t script_number(const cJSON *object, const char *field) {
   return (uint32_t)v->valuedouble;
 }
 
+/* Only the synthetic process lifetime is supplied here. The XML path, slot,
+ * event ID, script and truncation status come from the normal collector. */
+static void script_xml_generation(EdrPs4104Source *source, uint64_t stamp) {
+  assert(stamp && source->pid == 42);
+  source->start_key = 10234;
+  source->creation_time = UINT64_C(133000000000000111);
+}
+
+static void script_xml_record(EdrBehaviorRecord *r, const cJSON *obj, const cJSON *parts) {
+  uint64_t stamp = script_decimal(obj, "event_time_ns");
+  assert(stamp && stamp <= INT64_MAX && cJSON_IsArray(parts) && cJSON_GetArraySize(parts) > 0);
+  EdrPs4104Reassembler assembler;
+  EdrEventSlot slot;
+  edr_ps4104_reassembler_init(&assembler);
+  assembler.resolve_generation = script_xml_generation;
+  const cJSON *part;
+  cJSON_ArrayForEach(part, parts) {
+    assert(cJSON_IsString(part));
+    int rc = edr_ps4104_process_xml(&assembler, part->valuestring, stamp, stamp, &slot);
+    assert(rc == (part->next == NULL));
+  }
+  edr_ps4104_reassembler_shutdown(&assembler);
+  edr_behavior_from_slot(&slot, r);
+  assert(r->type == EDR_EVENT_SCRIPT_POWERSHELL && r->event_id[0] && r->event_time_ns == (int64_t)stamp);
+  assert(!strcmp(r->file_path, script_text(obj, "expected_path")) && !r->exe_hash[0]);
+  assert(!strcmp(r->process_generation_source, "process_tree_cache_verified"));
+  if (cJSON_GetObjectItemCaseSensitive(obj, "expected_digest")) {
+    assert(!strcmp(r->source_completeness, "TRUNCATED") && r->source_truncated_fields[0]);
+    assert(strstr(r->script_snippet, script_text(obj, "expected_digest")));
+  } else assert(!r->source_truncated_fields[0]);
+  strcpy(r->tenant_id, "tenant-command-fact");
+  strcpy(r->endpoint_id, "ep-command-fact");
+}
+
 static void script_record(EdrBehaviorRecord *r, const cJSON *obj, int lab) {
+  const cJSON *parts = cJSON_GetObjectItemCaseSensitive(obj, "xml_parts");
+  if (lab && parts) {
+    script_xml_record(r, obj, parts);
+    return;
+  }
   edr_behavior_record_init(r);
   strcpy(r->tenant_id, "tenant-command-fact");
   strcpy(r->endpoint_id, "ep-command-fact");
@@ -473,12 +514,17 @@ static int test_p0_script_flow(const char *mode, int sequence) {
   int lab = pair || !strcmp(mode, "lab");
   assert(lab || (!sequence && !strcmp(mode, "production")));
   assert(getenv("EDR_P0_PURPOSE_ARCHIVE_BASE") && *getenv("EDR_P0_PURPOSE_ARCHIVE_BASE"));
-  char input[32768] = "{\"data\":";
+  /* The lab XML case includes a 128 KiB input plus fragment metadata. */
+  const size_t input_cap = lab && sequence ? 192u * 1024u : 32768u;
+  char *input = malloc(input_cap);
+  assert(input);
+  strcpy(input, "{\"data\":");
   size_t n = strlen(input);
-  n += fread(input + n, 1, sizeof(input) - n, stdin);
-  assert(n < sizeof(input) && !ferror(stdin));
+  n += fread(input + n, 1, input_cap - n, stdin);
+  assert(n < input_cap && !ferror(stdin));
   input[n++] = '}';
   cJSON *obj = edr_egress_parse_purpose_object(input, n);
+  free(input);
   cJSON *data = cJSON_GetObjectItemCaseSensitive(obj, "data");
   int count = sequence ? cJSON_GetArraySize(data) : 1;
   assert(sequence ? cJSON_IsArray(data) && (count == 3 || (count == 2 &&

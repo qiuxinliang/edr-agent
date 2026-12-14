@@ -32,6 +32,11 @@
  * model is invoked. The explicit non-production matcher-stub configuration
  * exercises local retention and denial, and cannot claim a detected alert. */
 bool edr_resource_preprocess_throttle_active(void) { return false; }
+#ifdef EDR_P0_TEST_REAL_IR
+/* The 4104 normalizer shares a translation unit with the file activity
+ * response. No script fixture may invoke that unrelated action. */
+void edr_isolate_auto_from_ransom_alarm(const EdrBehaviorRecord *record) { (void)record; abort(); }
+#endif
 int edr_event_batch_push(const uint8_t *p, size_t n) { (void)p; (void)n; return -1; }
 void edr_preprocess_copy_agent_ids(char *ep, size_t ec, char *tn, size_t tc) {
   if (ec) *ep = 0;

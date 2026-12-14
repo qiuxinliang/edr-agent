@@ -1,5 +1,6 @@
 """Compare the actual P0 reader on identical inert inputs, without a live endpoint."""
 from contextlib import closing
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,9 +9,10 @@ import subprocess
 import sys
 import tempfile
 import time
+from xml.sax.saxutils import escape
 
-from test_p0_script_rollback import handoff, invoke as run_copy, probe, snapshot
-from test_p0_script_markers import cold_sequence, observation, script_snippet
+from test_p0_script_rollback import grants, handoff, invoke as run_copy, probe, snapshot
+from test_p0_script_markers import check_post_context, cold_sequence, observation, script_snippet, signed_page
 
 
 def invoke(writer, *args, cas=False, agent=None):
@@ -80,6 +82,76 @@ def invoke(writer, *args, cas=False, agent=None):
         return totals
 
 
+def xml_input(stamp, block, body, paths, reverse):
+    parts = []
+    for i, filename in enumerate(paths):
+        text = body[len(body) * i // len(paths):len(body) * (i + 1) // len(paths)]
+        field = f"<Data Name='Path'>{escape(filename)}</Data>" if filename else ""
+        parts.append("<Event><System><Channel>Microsoft-Windows-PowerShell/Operational</Channel>"
+                     "<EventID>4104</EventID><Execution ProcessID='42'/></System><EventData>"
+                     f"<Data Name='MessageNumber'>{i + 1}</Data><Data Name='MessageTotal'>{len(paths)}</Data>"
+                     f"<Data Name='ScriptBlockId'>00000000-0000-4000-8000-{block:012d}</Data>"
+                     f"<Data Name='ScriptBlockText'>{escape(text)}</Data>{field}</EventData></Event>")
+    return dict(event_time_ns=str(stamp), xml_parts=parts[::-1] if reverse else parts,
+                expected_path=paths[0] if paths[0] and len(set(paths)) == 1 else "")
+
+
+def xml_recall(writer, reader, stamp, zstd):
+    """Real XML reassembly, normalization, two isolated rules and signed recall."""
+    path = r"C:\lab\inert & notes.txt"
+    variants = ((path,), (path, path), (None, None), (path, None), (path, r"C:\lab\other.txt"))
+    cases = [(paths, reverse, 0) for paths in variants for reverse in range(len(paths))]
+    cases.extend([((None, None), True, n * 1024) for n in (16, 64, 128)])
+    for paths, reverse, long_bytes in cases:
+        records = [observation(stamp, 1, 64), observation(stamp + 10**9, 2, 64)]
+        inputs = []
+        for block, record in enumerate(records, 2):
+            body = record["script_snippet"].split(" source=", 1)[0]
+            if long_bytes and block == 3:
+                body = "# after".ljust(long_bytes - 5, "x") + "-TAIL"
+            inputs.append(xml_input(record["event_time_ns"], block, body, paths, reverse))
+        if long_bytes:
+            scope = "full" if long_bytes <= 65536 else "retained"
+            digest = hashlib.sha256(body.encode()[:65536]).hexdigest()
+            inputs[-1]["expected_digest"] = f"script_hash={digest} script_hash_scope={scope}"
+        with tempfile.TemporaryDirectory(prefix="script-xml-") as directory:
+            work = Path(directory)
+            # No normalized records or preassigned event IDs go to the writer.
+            sharing = len(paths) > 1
+            run = run_copy(work, writer, "--p0-4104-sequence", "lab-start", records=inputs,
+                           EDR_EVIDENCE_CONTEXT_WINDOW_S="60", EDR_P0_SCRIPT_CAS=str(int(sharing)))
+            steps = json.loads(run.stdout)
+            assert [s["delivered"] for s in steps] == [2, 0] and [s["candidates"] for s in steps] == [1, 1]
+            assert sorted(f["wire_rule_id"] for f in steps[0]["batches"]) == ["R-LAB-4104", "R-LAB-4104-B"]
+            assert all(f["wire_script_exact"] and f["wire_event_id"] == steps[0]["event_id"]
+                       for f in steps[0]["batches"])
+            assert len({s["event_id"] for s in steps}) == 2
+            for record, step in zip(records, steps):
+                record["event_id"] = step["event_id"]
+            with closing(sqlite3.connect((work / "ps4104-cache.db").as_uri() + "?mode=ro", uri=True)) as db:
+                assert db.execute("SELECT count(*) FROM p0_script_evidence WHERE conflict=0").fetchone() == (
+                    1 if long_bytes else 2,)
+                pooled = db.execute("SELECT count(*) FROM sqlite_master WHERE name='p0_script_cas'").fetchone()[0]
+                assert pooled == int(sharing and zstd)
+            end = stamp + 60 * 10**9
+            if not long_bytes:
+                grants(work, reader, records, end)
+                continue
+            # A partial follow-up must not masquerade as complete or prevent
+            # an independently scoped grant for the original trigger.
+            check_post_context(work, *records, end)
+            run_copy(work, reader, "--history-v2-native-script", "p0-incomplete")
+            assert not list(work.glob("history-page-*.json"))
+            run_copy(work, reader, "--history-v2-native-script", "p0-trigger-lab-4104-A")
+            _, receipt = signed_page(work, set(), 1)
+            scope = receipt["scope"]
+            assert scope["from_ns"] == scope["until_ns"] == str(stamp)
+            assert scope["history_page"]["selection"] == "p0_script_v1"
+            row, = receipt["rows"]
+            assert row["source_event_id"] == records[0]["event_id"] and row["cmdline"] == records[0]["script_snippet"]
+    print("4104 XML through signed recall: 9 path/order cases and 3 partial-window refusals with intact triggers")
+
+
 def main(writer, reader, agent):
     if not __debug__:
         raise RuntimeError("Assertions are required")
@@ -98,6 +170,7 @@ def main(writer, reader, agent):
     legacy_pool = not new["zstd"]
     t = time.time_ns() - 65 * 10**9
     end = t + 60 * 10**9
+    xml_recall(writer, reader, t, new["zstd"])
     trigger = observation(t, 1, 64)
     for delta in (0, 1):
         post = observation(end + delta, 2, 64)

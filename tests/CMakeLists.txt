@@ -1948,6 +1948,7 @@ if(SQLite3_FOUND)
     ${CMAKE_SOURCE_DIR}/third_party/nanopb/pb_decode.c)
   if(EDR_PCRE2_AVAILABLE)
     target_sources(test_command_fact_transport PRIVATE
+      ${CMAKE_SOURCE_DIR}/src/preprocess/behavior_from_slot.c
       ${CMAKE_SOURCE_DIR}/src/preprocess/p0_rule_direct_emit.c
       ${CMAKE_SOURCE_DIR}/src/preprocess/adaptive_collection.c
       ${CMAKE_SOURCE_DIR}/src/detection/policy_enforcement.c
