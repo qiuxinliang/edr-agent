@@ -250,9 +250,9 @@ class WindowsLifecycleWorkflowTests(unittest.TestCase):
         self.assertIn('run: ./tests/test_windows_lifecycle_first_hop.ps1',regression)
         self.assertLess(self.text.index('- name: Verify old updater lifecycle orchestration'),self.text.index('- name: '+DOWNLOAD_STEP))
 
-    def test_full_796_and_798_rebuild_uses_published_baseline_and_no_split(self):
+    def test_full_script_and_796_rebuild_uses_published_baseline_and_no_split(self):
         release = RELEASE_WORKFLOW.read_text(encoding="utf-8")
-        for branch in ("codex/win-3.2.796-validation-rebuild", "codex/win-3.2.798-script-cache"):
+        for branch in ("codex/win-3.2.796-validation-rebuild", "codex/win-3.2.798-script-cache", "codex/win-3.2.799-script-cache"):
             for key in ("EDR_VALIDATION_REBUILD:", "validation_rebuild:"):
                 self.assertIn(branch, next(line for line in release.splitlines() if line.strip().startswith(key)))
             self.assertIn(branch, step(release, "Reject lifecycle benchmarking outside validation rebuilds"))
@@ -263,7 +263,7 @@ class WindowsLifecycleWorkflowTests(unittest.TestCase):
         self.assertIn("$oldAgent.digest -cne \"sha256:$oldHash\"", full)
         self.assertIn("EDR_LIFECYCLE_OBSERVED_BASELINE_SHA256=$oldHash", full)
         setup = step(self.text, SETUP_STEP)
-        self.assertIn("if ($env:TARGET_TAG -cin @('win_3.2.796','win_3.2.798')) { 'full' }", setup)
+        self.assertIn("if ($env:TARGET_TAG -cin @('win_3.2.796','win_3.2.798','win_3.2.799')) { 'full' }", setup)
         self.assertIn("$env:LIFECYCLE_PACKAGE_SCOPE -cne $expectedScope", setup)
         self.assertIn("if ($expectedScope -ceq 'headless')", setup)
 

@@ -5,21 +5,28 @@
 #include <io.h>
 #endif
 
-static int part(EdrPs4104Reassembler *r, const char *channel, uint32_t pid,
-                const char *id, unsigned number, unsigned total, const char *text,
-                uint64_t ts, EdrEventSlot *slot) {
-  size_t cap = strlen(text) + strlen(id) + 512u;
+static int part_with_path(EdrPs4104Reassembler *r, const char *channel, uint32_t pid,
+                          const char *id, unsigned number, unsigned total, const char *text,
+                          const char *path, uint64_t ts, EdrEventSlot *slot) {
+  size_t cap = strlen(text) + strlen(id) + (path ? strlen(path) : 0u) + 512u;
   char *xml = malloc(cap);
   assert(xml);
   int n = snprintf(xml, cap,
       "<Event><System><Channel>%s</Channel><Execution ProcessID='%u'/></System>"
       "<EventData><Data Name='MessageNumber'>%u</Data><Data Name='MessageTotal'>%u</Data>"
       "<Data Name='ScriptBlockId'>%s</Data><Data Name='ScriptBlockText'>%s</Data>"
-      "</EventData></Event>", channel, pid, number, total, id, text);
+      "%s%s%s</EventData></Event>", channel, pid, number, total, id, text,
+      path ? "<Data Name='Path'>" : "", path ? path : "", path ? "</Data>" : "");
   assert(n > 0 && (size_t)n < cap);
   int rc = edr_ps4104_process_xml(r, xml, ts, ts, slot);
   free(xml);
   return rc;
+}
+
+static int part(EdrPs4104Reassembler *r, const char *channel, uint32_t pid,
+                const char *id, unsigned number, unsigned total, const char *text,
+                uint64_t ts, EdrEventSlot *slot) {
+  return part_with_path(r, channel, pid, id, number, total, text, NULL, ts, slot);
 }
 
 static void test_sources(void) {
@@ -146,6 +153,209 @@ static void test_limits(void) {
   edr_ps4104_reassembler_shutdown(&r);
 }
 
+static void test_paths(void) {
+  EdrPs4104Reassembler r;
+  EdrEventSlot slot;
+  edr_ps4104_reassembler_init(&r);
+  r.resolve_generation = generation;
+  const char *a = "C:\\a.txt", *b = "C:\\b.txt";
+  char oversized[1026], limit[1024];
+  memset(oversized, 'x', sizeof(oversized));
+  memcpy(oversized + 1022, "\xe4\xb8\xad", 4u);
+  memset(limit, 'x', sizeof(limit) - 1u);
+  limit[sizeof(limit) - 1u] = 0;
+  const char *pairs[][2] = {
+      {a, a}, {a, b}, {a, NULL}, {a, ""}, {NULL, NULL}, {a, oversized}};
+  for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); ++i) {
+    EdrEventSlot forward;
+    for (unsigned reverse = 0; reverse < 2; ++reverse) {
+      for (unsigned k = 0; k < 2; ++k) {
+        unsigned idx = k ^ reverse;
+        assert(part_with_path(&r, "ps", 10, "paths", idx + 1u, 2,
+            idx ? "TAIL" : "#HEAD", pairs[i][idx], 20, &slot) == (int)k);
+      }
+      const char *data = (const char *)slot.data;
+      assert(strstr(data, "\nscript=#HEADTAIL\n"));
+      if (!i) assert(strstr(data, "\npath=C:\\a.txt\n"));
+      else assert(!strstr(data, "\npath="));
+      if (!reverse) forward = slot;
+      else assert(!strcmp((const char *)forward.data, data));
+    }
+  }
+  /* An identical replay cannot silently change or restore attribution. */
+  assert(part_with_path(&r, "ps", 10, "again", 1, 2, "#", a, 20, &slot) == 0);
+  assert(part_with_path(&r, "ps", 10, "again", 1, 2, "#", b, 20, &slot) == 0);
+  assert(part_with_path(&r, "ps", 10, "again", 2, 2, "!", a, 20, &slot) == 1);
+  assert(!strstr((const char *)slot.data, "\npath=") && !r.fragment_conflicts);
+
+  const char *bad[] = {"C:\\a</Data><Data Name='Path'>C:\\b", "C:\\a\r\nb",
+                       "C:\\unresolved&#65;", "C:\\cut\xe4\xb8"};
+  for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+    assert(part_with_path(&r, "ps", 10, "bad", 1, 1, "#ok", bad[i], 20, &slot) == 1);
+    assert(!strstr((const char *)slot.data, "\npath="));
+    assert(strstr((const char *)slot.data, "\nscript=#ok\n"));
+  }
+  /* This text fits without a path. Withholding a cut path must not promote
+   * an otherwise truncated preview to a complete text candidate. */
+  char body[3201];
+  memset(body, 'x', sizeof(body) - 1u);
+  body[sizeof(body) - 1u] = 0;
+  assert(part(&r, "ps", 10, "len", 1, 1, body, 20, &slot) == 1);
+  assert(!strstr((const char *)slot.data, "\nsource_truncated="));
+  EdrEventSlot valid;
+  assert(part_with_path(&r, "ps", 10, "len", 1, 1, body, limit, 20, &valid) == 1);
+  assert(strstr((const char *)valid.data, limit));
+  assert(part_with_path(&r, "ps", 10, "len", 1, 1, body, oversized, 20, &slot) == 1);
+  const char *data = (const char *)slot.data;
+  assert(!strstr(data, "\npath=") && strstr(data, "\nsource_truncated=1\n"));
+  const char *expected = strstr((const char *)valid.data, "\nscript_hash=");
+  assert(expected && strstr(data, expected));
+  edr_ps4104_reassembler_shutdown(&r);
+}
+
+static void test_unretained_replays(void) {
+  EdrPs4104Reassembler r;
+  EdrEventSlot slot;
+  edr_ps4104_reassembler_init(&r);
+  size_t cap = EDR_PS4104_MAX_BYTES;
+  char *wide = malloc(2u * cap + 1u);
+  assert(wide);
+  memset(wide, 'x', cap + 1u);
+  wide[cap + 1u] = 0;
+  /* The first piece pushes the entire second one out of the prefix. */
+  assert(part(&r, "ps", 10, "evicted", 2, 3, "TAILA", 1, &slot) == 0);
+  assert(part(&r, "ps", 10, "evicted", 1, 3, wide, 2, &slot) == 0);
+  assert(part(&r, "ps", 10, "evicted", 2, 3, "TAILA", 3, &slot) == 0);
+  assert(part(&r, "ps", 10, "evicted", 2, 3, "TAILB", 4, &slot) == -2);
+  assert(part(&r, "ps", 10, "evicted", 3, 3, "!", 5, &slot) == -2);
+  /* The changed byte is beyond even the per-fragment decode buffer. */
+  assert(part(&r, "ps", 10, "wide", 1, 2, wide, 6, &slot) == 0);
+  assert(part(&r, "ps", 10, "wide", 1, 2, wide, 7, &slot) == 0);
+  wide[cap] = 'b';
+  assert(part(&r, "ps", 10, "wide", 1, 2, wide, 8, &slot) == -2);
+  assert(part(&r, "ps", 10, "wide", 2, 2, "!", 9, &slot) == -2);
+  /* Matching both ends does not establish equality of the discarded middle. */
+  memset(wide + cap, 'x', cap);
+  wide[2u * cap] = 0;
+  assert(part(&r, "ps", 10, "middle", 1, 2, wide, 10, &slot) == 0);
+  wide[cap + 1024u] = 'b';
+  assert(part(&r, "ps", 10, "middle", 1, 2, wide, 11, &slot) == -2);
+  assert(r.fragment_conflicts == 3u);
+
+  /* A direct prefix-only caller cannot prove an identical retransmission. */
+  EdrPs4104Source source = {0};
+  source.pid = 10;
+  EdrPs4104Assembled out;
+  assert(edr_ps4104_reassembler_ingest(&r, &source, "partial", 1, 2,
+      wide, cap, cap + 1u, 10, &out) == 0);
+  assert(edr_ps4104_reassembler_ingest(&r, &source, "partial", 1, 2,
+      wide, cap, cap + 1u, 11, &out) == -2);
+  free(wide);
+  edr_ps4104_reassembler_shutdown(&r);
+}
+
+typedef struct {
+  EdrPs4104Reassembler *r;
+  const char *text;
+  int result;
+} Replay;
+
+#if defined(_WIN32)
+static DWORD WINAPI concurrent_part(void *arg) {
+#else
+static void *concurrent_part(void *arg) {
+#endif
+  Replay *job = (Replay *)arg;
+  EdrEventSlot slot;
+  job->result = part(job->r, "ps", 10, "race", 2, 3, job->text, 2, &slot);
+  return 0;
+}
+
+static void test_replay_lifetime(void) {
+  EdrPs4104Reassembler r;
+  EdrEventSlot slot;
+  edr_ps4104_reassembler_init(&r);
+  char *wide = malloc(EDR_PS4104_MAX_BYTES + 1u);
+  assert(wide);
+  memset(wide, 'x', EDR_PS4104_MAX_BYTES);
+  wide[EDR_PS4104_MAX_BYTES] = 0;
+  assert(part(&r, "ps", 10, "race", 1, 3, wide, 1, &slot) == 0);
+  free(wide);
+  Replay jobs[2] = {{&r, "TAILA", -1}, {&r, "TAILB", -1}};
+#if defined(_WIN32)
+  HANDLE threads[2];
+  for (unsigned i = 0; i < 2; ++i) {
+    threads[i] = CreateThread(NULL, 0, concurrent_part, &jobs[i], 0, NULL);
+    assert(threads[i]);
+  }
+  assert(WaitForMultipleObjects(2, threads, TRUE, 5000) == WAIT_OBJECT_0);
+  for (unsigned i = 0; i < 2; ++i) CloseHandle(threads[i]);
+#else
+  pthread_t threads[2];
+  for (unsigned i = 0; i < 2; ++i)
+    assert(pthread_create(&threads[i], NULL, concurrent_part, &jobs[i]) == 0);
+  for (unsigned i = 0; i < 2; ++i) assert(pthread_join(threads[i], NULL) == 0);
+#endif
+  assert((jobs[0].result == 0 && jobs[1].result == -2) ||
+         (jobs[0].result == -2 && jobs[1].result == 0));
+  assert(part(&r, "ps", 10, "race", 3, 3, "!", 3, &slot) == -2);
+  /* A new out-of-order block at expiry must not reuse the stale digest
+   * or count its eviction twice during the out-of-lock hash. */
+  uint64_t now = 2u + EDR_PS4104_TTL_NS;
+  assert(part(&r, "ps", 10, "race", 2, 3, "fresh", now, &slot) == 0);
+  assert(r.ttl_evictions == 1u && r.fragment_conflicts == 1u);
+  assert(part(&r, "ps", 10, "race", 1, 3, "#", now + 1u, &slot) == 0);
+  assert(part(&r, "ps", 10, "race", 3, 3, "!", now + 2u, &slot) == 1);
+  assert(strstr((const char *)slot.data, "\nscript=#fresh!\n"));
+  /* A valid replay must not extend an unfinished block's lifetime. */
+  assert(part(&r, "ps", 10, "ttl", 2, 2, "old", now + 3u, &slot) == 0);
+  now += EDR_PS4104_TTL_NS;
+  assert(part(&r, "ps", 10, "ttl", 2, 2, "old", now + 2u, &slot) == 0);
+  assert(part(&r, "ps", 10, "ttl", 2, 2, "new", now + 3u, &slot) == 0);
+  assert(r.ttl_evictions == 2u && r.fragment_conflicts == 1u);
+  assert(part(&r, "ps", 10, "ttl", 1, 2, "#", now + 4u, &slot) == 1);
+  assert(strstr((const char *)slot.data, "\nscript=#new\n"));
+  edr_ps4104_reassembler_shutdown(&r);
+}
+
+/* A single XML record can attest to bytes beyond its preview. Changing
+ * only the tail must affect the text digest, adding a path must not. */
+static void test_single_digest(size_t bytes) {
+  EdrPs4104Reassembler r;
+  EdrEventSlot slot;
+  edr_ps4104_reassembler_init(&r);
+  char *text = malloc(bytes + 1u);
+  assert(text);
+  memset(text, 'x', bytes);
+  memcpy(text, "#HEAD", 5u);
+  for (size_t i = 5u; i + 3u <= bytes - 5u; i += 3u)
+    memcpy(text + i, "\xe4\xb8\xad", 3u);
+  memcpy(text + bytes - 5u, "TAILA", 6u);
+  for (int i = 0; i < 3; ++i) {
+    const char *path = i ? "C:\\lab\\inert&amp;notes.txt" : NULL;
+    if (i == 2) text[bytes - 1u] = 'B';
+    assert(part_with_path(&r, "ps", 10, "single", 1, 1, text, path, 20, &slot) == 1);
+    const char *data = (const char *)slot.data;
+    assert(path ? strstr(data, "\npath=C:\\lab\\inert&notes.txt\n") != NULL
+                : strstr(data, "\npath=") == NULL);
+    assert(!strstr(data, "\nsha256="));
+    char hash[65], field[100];
+    edr_sha256_hex((const uint8_t *)text, bytes, hash);
+    snprintf(field, sizeof(field), "\nscript_hash=%s\n", hash);
+    assert(strstr(data, field) && strstr(data, "\nscript_hash_scope=full\n"));
+    snprintf(field, sizeof(field), "\noriginal_length=%zu\n", bytes);
+    assert(strstr(data, field) && strstr(data, "\nsource_truncated=1\n"));
+    const char *preview = strstr(data, "\nscript=");
+    assert(preview);
+    preview += strlen("\nscript=");
+    size_t n = strcspn(preview, "\n");
+    assert(n >= 8u && n < bytes && !memcmp(preview, text, n));
+    assert((n - 5u) % 3u == 0u);
+  }
+  free(text);
+  edr_ps4104_reassembler_shutdown(&r);
+}
+
 static void test_prefix(size_t bytes, int utf8) {
   const char *orders[] = {"123", "132", "213", "231", "312", "321"};
   const size_t first = bytes / 3u;
@@ -240,12 +450,20 @@ int main(int argc, char **argv) {
   test_generations_and_conflicts();
   test_single_proof();
   test_limits();
+  test_paths();
+  test_unretained_replays();
+  test_replay_lifetime();
+  test_single_digest(16384);
+  test_single_digest(65536);
+  test_single_digest(131072);
+  test_prefix(16384, 0);
   test_prefix(61440, 0);
   test_prefix(65535, 0);
   test_prefix(65536, 0);
   test_prefix(65537, 0);
   test_prefix(73728, 0);
   test_prefix(65537, 1);
+  test_prefix(131072, 0);
   test_prefix(210000, 0);
   puts("ps4104_reassembly ok");
   return 0;

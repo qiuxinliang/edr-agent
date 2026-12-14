@@ -3,16 +3,15 @@
  * govern every reference. The new writer is opt-in; reads follow the bytes. */
 #include <openssl/hmac.h>
 
-#define P0_CAS_MAGIC "EDR:P0:CAS:1"
-#define P0_CAS_SQL "CAST('" P0_CAS_MAGIC "' AS BLOB)"
+#include "p0_script_format.h"
 /* Even two incompressible 128-byte copies cost more pooled than inline.
  * Apply the write threshold to the shareable text, excluding block IDs. */
 enum { P0_CAS_MARK = 12, P0_CAS_HEADER = 12 + 32, P0_CAS_MIN = 256, P0_CAS_SUFFIX = 256 };
 
-static int p0_cas_schema(void) {
+static int p0_cas_schema(int first_refs) {
   /* The clear part of a reference contains only a format marker and an
    * opaque, keyed address. The index also bounds last-reference cleanup. */
-  return !exec_sql(
+  int ok = !exec_sql(
       "CREATE TABLE IF NOT EXISTS p0_script_cas("
       "key_id BLOB NOT NULL PRIMARY KEY,body BLOB NOT NULL);"
       "CREATE INDEX IF NOT EXISTS p0_script_cas_refs ON p0_script_evidence(substr(body,13,32)) "
@@ -22,6 +21,15 @@ static int p0_cas_schema(void) {
       "DELETE FROM p0_script_cas WHERE key_id=substr(OLD.body,13,32) AND NOT EXISTS("
       "SELECT 1 FROM p0_script_evidence WHERE substr(body,1,12)=" P0_CAS_SQL
       " AND substr(body,13,32)=substr(OLD.body,13,32)); END;");
+  if (!ok || !first_refs) return ok;
+  /* The first index build must find only this transaction's new grants.
+   * Any surplus means a lost pool. Never let new bytes repair old grants. */
+  sqlite3_stmt *st = NULL;
+  ok = sqlite3_prepare_v2(s_db, "SELECT 1 FROM p0_script_evidence INDEXED BY p0_script_cas_refs "
+      "WHERE substr(body,1,12)=" P0_CAS_SQL " LIMIT 1 OFFSET ?1", -1, &st, NULL) == SQLITE_OK &&
+      sqlite3_bind_int(st, 1, first_refs) == SQLITE_OK && sqlite3_step(st) == SQLITE_DONE;
+  sqlite3_finalize(st);
+  return ok;
 }
 
 /* One check after all eligible owners have been attached to this source.
@@ -150,43 +158,123 @@ done:
   return rc;
 }
 
-static int p0_cas_save(const EdrAlertWindowQuery *scope, const uint8_t *id, const char *text, int n) {
-  uint8_t packed[EDR_BR_STR_LONG], sealed[EDR_BR_STR_LONG + 28];
-  int prior = p0_cas_load(scope, id, packed, n);
-  int ok = 0;
+/* Admission estimate only. The decoder still accepts the original 256-byte
+ * minimum. Allow for the reference header, key and boxed codec (105), both
+ * index keys, the owner/fact PK copied into the reference index and record
+ * overhead. SQLite page occupancy is measured separately. */
+enum { P0_CAS_LOGICAL = 105, P0_CAS_COST = P0_CAS_LOGICAL + 2 * 32 + 159 + 64 + 56 };
+typedef struct {
+  int shared, packed_bytes, remember, first_pool;
+  uint8_t id[32], packed[EDR_BR_STR_LONG];
+} P0CasChoice;
+
+/* A bounded hint for future writes only. A collision replaces a hint, never
+ * an authenticated reference. A different open cannot inherit a hit. */
+static int p0_cas_recent(const uint8_t *id, int remember) {
+  static struct { uint64_t generation; uint8_t id[32]; } hints[64];
+  unsigned slot = id[0] % 64u;
+  uint64_t generation = s_status.accounting_generation;
+  if (!generation) return 0;
+  if (remember) {
+    memcpy(hints[slot].id, id, 32);
+    hints[slot].generation = generation;
+  }
+  return hints[slot].generation == generation && !CRYPTO_memcmp(hints[slot].id, id, 32);
+}
+
+/* A missing object with surviving grants is damage, not a first write.
+ * Before pool creation only the schema needs inspection. Never scan all
+ * protected scripts to infer that a key was previously unused. */
+static int p0_cas_unused(int have_pool, const uint8_t *id) {
+  const char *sql = have_pool ?
+      "SELECT 1 FROM p0_script_evidence INDEXED BY p0_script_cas_refs "
+      "WHERE substr(body,1,12)=" P0_CAS_SQL " AND substr(body,13,32)=?1 LIMIT 1" :
+      "SELECT 1 FROM main.sqlite_master WHERE name COLLATE NOCASE IN "
+      "('p0_script_cas','p0_script_cas_refs','p0_script_cas_retire') LIMIT 1";
   sqlite3_stmt *st = NULL;
-  if (prior) { ok = prior == n && !CRYPTO_memcmp(text, packed, (size_t)n); goto done; }
-  packed[0] = 0;
-#ifdef EDR_HAVE_ZSTD
-  size_t size = ZSTD_compress(packed + 1, (size_t)n - 1, text, (size_t)n, 1);
-  if (!ZSTD_isError(size)) { packed[0] = 1; n = (int)size; }
-  else if (ZSTD_getErrorCode(size) != ZSTD_error_dstSize_tooSmall) goto done;
+  int ok = sqlite3_prepare_v2(s_db, sql, -1, &st, NULL) == SQLITE_OK &&
+      (!have_pool || sqlite3_bind_blob(st, 1, id, 32, SQLITE_STATIC) == SQLITE_OK) &&
+      sqlite3_step(st) == SQLITE_DONE;
+  sqlite3_finalize(st);
+  return ok;
+}
+
+/* Called once per newly eligible execution, inside the writer transaction.
+ * Never substitute an inline copy for an existing unreadable object. */
+static int p0_cas_choose(P0CasChoice *c, const EdrAlertWindowQuery *scope, const char *owner,
+                         const char *text, int len) {
+  int n = p0_cas_prefix(text, len);
+  c->shared = c->packed_bytes = c->remember = 0;
+  if (!n) return 1;
+  if (!p0_cas_key(scope, text, n, c->id)) return 0;
+  int have_pool = sqlite3_table_column_metadata(s_db, "main", "p0_script_cas", "key_id",
+                                                NULL, NULL, NULL, NULL, NULL) == SQLITE_OK;
+  int prior = have_pool ? p0_cas_load(scope, c->id, c->packed, n) : 0;
+  if (prior) {
+    if (prior != n || CRYPTO_memcmp(c->packed, text, (size_t)n)) return 0;
+    c->shared = n;
+    return 1;
+  }
+  if (!p0_cas_unused(have_pool, c->id)) return 0;
+  int legacy = 0;
+#ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
+  const char *fixture = getenv("EDR_TEST_P0_FIXTURE_LEGACY_POOL");
+  legacy = fixture && !strcmp(fixture, "1");
 #endif
-  if (!packed[0]) memcpy(packed + 1, text, (size_t)n);
-  ok = p0_cas_box(1, id, packed, n + 1, sealed) &&
+  /* WITHOUT ROWID uses SQLite index pages. Even ignoring record headers,
+   * a v1 payload above (4096-12)*64/255-23 cannot fit locally. Favor the
+   * generation's logical budget there. Large pool rows can still cost more
+   * physical pages; neither estimate bypasses main DB/WAL admission. */
+  int overflow = s_evidence_wal_page_size == 4096u &&
+      (size_t)len + 28u + strlen(owner) + 64u > (4096u - 12u) * 64u / 255u - 23u;
+  int cost = overflow ? P0_CAS_LOGICAL : P0_CAS_COST;
+  if (!legacy && n <= cost) return 1;
+  int stored = n;
+  c->packed[0] = 0;
+#ifdef EDR_HAVE_ZSTD
+  size_t size = ZSTD_compress(c->packed + 1, (size_t)n - 1, text, (size_t)n, 1);
+  if (!ZSTD_isError(size)) { c->packed[0] = 1; stored = (int)size; }
+  else if (ZSTD_getErrorCode(size) != ZSTD_error_dstSize_tooSmall) return 0;
+#endif
+  if (!legacy && n - stored <= cost) {
+    /* Never count or rewrite the earlier inline copy. Even two new pooled
+     * references must have room to amortize the new object. */
+    if (n <= 2 * P0_CAS_COST) return 1;
+    if (!p0_cas_recent(c->id, 0)) { c->remember = 1; return 1; }
+  }
+  if (!c->packed[0]) memcpy(c->packed + 1, text, (size_t)n);
+  c->packed_bytes = stored + 1;
+  c->first_pool = !have_pool;
+  c->shared = n;
+  return 1;
+}
+
+static int p0_cas_save(const P0CasChoice *c) {
+  uint8_t sealed[EDR_BR_STR_LONG + 28];
+  sqlite3_stmt *st = NULL;
+  int ok = p0_cas_box(1, c->id, c->packed, c->packed_bytes, sealed) &&
       sqlite3_prepare_v2(s_db, "INSERT INTO p0_script_cas(key_id,body) VALUES(?1,?2)",
                          -1, &st, NULL) == SQLITE_OK &&
-      sqlite3_bind_blob(st, 1, id, 32, SQLITE_STATIC) == SQLITE_OK &&
-      sqlite3_bind_blob(st, 2, sealed, n + 29, SQLITE_STATIC) == SQLITE_OK &&
+      sqlite3_bind_blob(st, 1, c->id, 32, SQLITE_STATIC) == SQLITE_OK &&
+      sqlite3_bind_blob(st, 2, sealed, c->packed_bytes + 28, SQLITE_STATIC) == SQLITE_OK &&
       sqlite3_step(st) == SQLITE_DONE && sqlite3_changes(s_db) == 1;
-done:
-  OPENSSL_cleanse(packed, sizeof(packed));
   sqlite3_finalize(st);
   return ok;
 }
 
 static int p0_script_seal(const EdrAlertWindowQuery *scope, const char *owner, const P0ScriptRef *ref,
-                         const char *text, int n, int shared, uint8_t *out) {
+                         const char *text, int n, const P0CasChoice *choice, uint8_t *out) {
+  int shared = choice ? choice->shared : 0;
   if (!shared) return p0_script_crypt(1, scope, owner, ref, NULL, text, n, out) ? n + 28 : 0;
   memcpy(out, P0_CAS_MAGIC, P0_CAS_MARK);
-  uint8_t *id = out + P0_CAS_MARK;
-  if (!p0_cas_key(scope, text, shared, id) ||
-      !p0_script_crypt(1, scope, owner, ref, id, text + shared, n - shared, out + P0_CAS_HEADER)) return 0;
+  memcpy(out + P0_CAS_MARK, choice->id, sizeof(choice->id));
+  if (!p0_script_crypt(1, scope, owner, ref, choice->id, text + shared, n - shared, out + P0_CAS_HEADER)) return 0;
   return P0_CAS_HEADER + n - shared + 28;
 }
 
 static int p0_script_open(const EdrAlertWindowQuery *scope, const char *owner, const P0ScriptRef *ref,
-                         const uint8_t *src, int n, uint8_t *out) {
+                         const uint8_t *src, int n, uint8_t *out, int *pooled) {
+  if (pooled) *pooled = 0;
   if (!src || n < 29 || n > (int)EDR_BR_STR_LONG + 27) return 0;
   int bytes = n - 28, suffix = bytes - P0_CAS_HEADER;
   if (suffix >= 0 && suffix <= P0_CAS_SUFFIX && !memcmp(src, P0_CAS_MAGIC, P0_CAS_MARK) &&
@@ -198,6 +286,7 @@ static int p0_script_open(const EdrAlertWindowQuery *scope, const char *owner, c
     memcpy(out + shared, tail, (size_t)suffix);
     OPENSSL_cleanse(tail, sizeof(tail));
     bytes = shared + suffix;
+    if (pooled) *pooled = 1;
   } else if (!p0_script_crypt(0, scope, owner, ref, NULL, src, bytes, out)) {
     /* An arbitrary v1 random IV can start with the marker. Require the
      * original v1 authentication even in this collision case. */
@@ -209,6 +298,3 @@ static int p0_script_open(const EdrAlertWindowQuery *scope, const char *owner, c
       strncmp(text, "enc:v1:", 7) && strcmp(text, "[ENCRYPTED_INTEGRITY_ERROR]") &&
       strcmp(text, "[ENCRYPTED_CRYPTO_UNAVAILABLE]");
 }
-
-#undef P0_CAS_MAGIC
-#undef P0_CAS_SQL

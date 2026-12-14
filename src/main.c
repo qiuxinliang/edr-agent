@@ -937,7 +937,8 @@ int main(int argc, char **argv) {
   edr_response_forensic_register_worker();
   if(argc>=2 && !strcmp(argv[1],EDR_FORENSIC_WORKER_ARG))
     return argc==3 ? edr_forensic_io_worker_main(argv[2]) : 2;
-  if (argc >= 2 && !strcmp(argv[1], "--baseline-rollback-preflight")) {
+  int script_rollback = argc >= 2 && !strcmp(argv[1], "--p0-script-rollback-preflight");
+  if (script_rollback || (argc >= 2 && !strcmp(argv[1], "--baseline-rollback-preflight"))) {
     if (argc != 6 || strcmp(argv[2], "--config") || !argv[3][0] ||
         strcmp(argv[4], "--output") || !argv[5][0]) return 2;
     EdrConfig cfg = {0};
@@ -945,9 +946,25 @@ int main(int argc, char **argv) {
     if (edr_config_load(argv[3], &cfg) == EDR_OK) {
       const char *path = getenv("EDR_EVIDENCE_CACHE_PATH");
       if (!path || !path[0]) path = cfg.offline.evidence_cache_path;
-      rc = edr_baseline_legacy_preflight(path);
+      if (!script_rollback) {
+        rc = edr_baseline_legacy_preflight(path);
+      } else {
+        /* A service and its updater can resolve the same relative path to
+         * different stores. Require an unambiguous installed cache path. */
+#ifdef _WIN32
+        if (edr_path_is_absolute_win(path))
+#else
+        if (path && path[0] == '/')
+#endif
+          rc = edr_local_evidence_cache_script_rollback_preflight(path);
+      }
     }
     edr_config_free_heap(&cfg);
+    if (rc && script_rollback) {
+      fprintf(stderr, "rollback blocked: P0 script storage %s\n",
+              rc > 0 ? "requires a compatible reader" : "cannot be verified");
+      return rc > 0 ? 15 : 16;
+    }
     if (rc) {
       fprintf(stderr, "legacy rollback blocked: learning checkpoint %s\n",
               rc > 0 ? "requires a compatible reader" : "cannot be verified");

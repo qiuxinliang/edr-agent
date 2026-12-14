@@ -1716,6 +1716,7 @@ target_include_directories(test_ps4104_reassembly PRIVATE
 target_link_libraries(test_ps4104_reassembly PRIVATE Threads::Threads)
 edr_apply_test_warnings(test_ps4104_reassembly)
 add_test(NAME ps4104_reassembly COMMAND test_ps4104_reassembly)
+set_tests_properties(ps4104_reassembly PROPERTIES TIMEOUT 60)
 
 add_executable(test_p0_rule_ir_stub_health
   ${CMAKE_CURRENT_SOURCE_DIR}/test_p0_rule_ir_stub_health.c
@@ -1948,6 +1949,7 @@ if(SQLite3_FOUND)
     ${CMAKE_SOURCE_DIR}/third_party/nanopb/pb_decode.c)
   if(EDR_PCRE2_AVAILABLE)
     target_sources(test_command_fact_transport PRIVATE
+      ${CMAKE_SOURCE_DIR}/src/preprocess/behavior_from_slot.c
       ${CMAKE_SOURCE_DIR}/src/preprocess/p0_rule_direct_emit.c
       ${CMAKE_SOURCE_DIR}/src/preprocess/adaptive_collection.c
       ${CMAKE_SOURCE_DIR}/src/detection/policy_enforcement.c
@@ -2505,7 +2507,8 @@ if(SQLite3_FOUND AND OpenSSL_FOUND)
     set_tests_properties(p0_script_evidence PROPERTIES TIMEOUT 30)
     add_test(NAME p0_script_cas COMMAND ${Python3_EXECUTABLE} -B
       ${CMAKE_CURRENT_SOURCE_DIR}/test_p0_script_cas.py
-      $<TARGET_FILE:test_command_fact_transport> $<TARGET_FILE:test_alert_window_signed_replay>)
+      $<TARGET_FILE:test_command_fact_transport> $<TARGET_FILE:test_alert_window_signed_replay>
+      $<TARGET_FILE:edr_agent>)
     set_tests_properties(p0_script_cas PROPERTIES TIMEOUT 120)
   endif()
   if(EDR_TEST_HISTORY_SEGMENTS)

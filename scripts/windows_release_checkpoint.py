@@ -54,9 +54,9 @@ def release_ref(tag, env=os.environ):
     if env.get("EDR_VALIDATION_REBUILD") != "true" or tag != env.get("EDR_AGENT_RELEASE_TAG"):
         return tag
     run_id = env.get("GITHUB_RUN_ID", "")
-    branch = ("codex/win-3.2.798-script-cache" if tag == "win_3.2.798"
+    branch = (f"codex/win-{tag[4:]}-script-cache" if tag in ("win_3.2.798", "win_3.2.799")
               else f"codex/win-{tag[4:]}-validation-rebuild")
-    if (tag not in ("win_3.2.790", "win_3.2.795", "win_3.2.796", "win_3.2.797", "win_3.2.798") or
+    if (tag not in ("win_3.2.790", "win_3.2.795", "win_3.2.796", "win_3.2.797", "win_3.2.798", "win_3.2.799") or
             env.get("GITHUB_REF_NAME") != branch or
             env.get("GITHUB_EVENT_NAME") != "workflow_dispatch" or
             env.get("GITHUB_REPOSITORY") != "qiuxinliang/edr-agent" or
@@ -69,7 +69,7 @@ def validate_scope(env=os.environ):
     scope = package_scope(env)
     if env.get("EDR_VALIDATION_REBUILD") == "true":
         release_ref(env["EDR_AGENT_RELEASE_TAG"], env)
-        if env["EDR_AGENT_RELEASE_TAG"] in ("win_3.2.796", "win_3.2.798"):
+        if env["EDR_AGENT_RELEASE_TAG"] in ("win_3.2.796", "win_3.2.798", "win_3.2.799"):
             required_scope, required_ref = "full", "d57384b1cb86c367c422f9de5feaf27573d7f6f0"
         else:
             required_scope, required_ref = "headless", "f93a269b7e9574faef8ebed82b3b10a31ed80ca0"

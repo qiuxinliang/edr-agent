@@ -47,7 +47,7 @@ function Test-JournalClassAdmission {
   } finally {[IO.File]::Delete($journalPath)}
 }
 Test-JournalClassAdmission
-foreach($name in @('Assert-UpdateStartDeadline','Add-UpdateEvent','Set-UpdateStage')) {
+foreach($name in @('Compare-SemVer','Convert-SemVer','Assert-UpdateStartDeadline','Add-UpdateEvent','Set-UpdateStage')) {
   $definition=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true))
   Check ($definition.Count -eq 1) ('unique_owner_'+$name)
   Invoke-Expression $definition[0].Extent.Text
@@ -159,6 +159,36 @@ try{throw 'synthetic later runtime restore failure'}catch{. $capture}
 Check ($report.first_error -ceq 'synthetic original health observation failure' -and $report.error -ceq 'synthetic later runtime restore failure') 'plain_first_error_survives_reopen_and_second_failure'
 Check ($report.failed_stage -ceq 'health_observation' -and $null -eq $journal.error_code) 'plain_first_error_keeps_original_stage_without_invented_code'
 
+# Exercise the version decision before package staging with the real comparator.
+function Test-StorageAdmission {
+  $probeStatements=@()
+  foreach($statement in $main[0].Body.Statements){
+    if($statement -is [Management.Automation.Language.AssignmentStatementAst] -and
+       $statement.Left.Extent.Text -eq '$verifiedStatus'){break}
+    if($probeStatements.Count -or ($statement -is [Management.Automation.Language.AssignmentStatementAst] -and
+       $statement.Left.Extent.Text -in @('$legacyScriptRollback','$legacyLearningRollback'))){
+      $probeStatements+=@($statement.Extent.Text)
+    }
+  }
+  $admission=[scriptblock]::Create($probeStatements -join "`n")
+  function Assert-AgentStorageStartup {
+    param($ExecutablePath,[switch]$LegacyBaseline,[switch]$LegacyScripts)
+    Check ($ExecutablePath -ceq 'installed.exe') 'installed_reader_owns_probe'
+    if($LegacyBaseline){'learning'}
+    if($LegacyScripts){'script'}
+  }
+  $currentPath='installed.exe'
+  foreach($case in @(
+    @('rollback','3.2.795','learning,script'), @('rollback','3.2.796','script'),
+    @('rollback','3.2.797','script'), @('rollback','3.2.798-rc.1','script'),
+    @('rollback','3.2.798',''), @('upgrade','3.2.796',''), @('repair','3.2.796','')
+  )){
+    $Operation,$TargetVersion,$expected=$case
+    Check ((@(& $admission) -join ',') -ceq $expected) ('storage_admission_'+$Operation+'_'+$TargetVersion)
+  }
+}
+Test-StorageAdmission
+
 # Execute the runtime/binary branch from the end of drain through its stop
 # boundary. An expired preparation must not invoke the existing stop owner.
 $stopStatements=@();$collect=$false
@@ -173,11 +203,17 @@ foreach($statement in $main[0].Body.Statements) {
 Check ($stopStatements.Count -gt 0) 'runtime_stop_boundary_available'
 $stopBoundary=[scriptblock]::Create($stopStatements -join "`n")
 function Assert-AgentStorageStartup {
-  param($ExecutablePath,[switch]$LegacyBaseline)
+  param($ExecutablePath,[switch]$LegacyBaseline,[switch]$LegacyScripts)
+  if($LegacyScripts){
+    $script:probes++
+    if($script:probes -eq $failAt){throw 'fixture_legacy_script_incompatible'}
+    return
+  }
   if($LegacyBaseline){throw 'fixture_legacy_learning_incompatible'}
   throw 'unexpected_storage_probe'
 }
 $legacyLearningRollback=$false
+$legacyScriptRollback=$false
 function Stop-AgentRuntime {
   param($Mode,$TaskName,$TaskPath,$WindowsServiceName,$ExecutablePath)
   $script:stopCalls++
@@ -199,6 +235,17 @@ $journal=@{stop_intent=$false};$report=@{stage='drain'}
 try{. $stopBoundary}catch{$failure=$_.Exception.Message}
 Check ($failure -ceq 'fixture_legacy_learning_incompatible' -and -not $journal.stop_intent -and $script:stopCalls -eq 0) 'incompatible_learning_keeps_runtime_running'
 $legacyLearningRollback=$false
+
+$legacyScriptRollback=$true
+foreach($failAt in @(1,2,3)){
+  $script:stopCalls=0;$script:probes=0;$failure=$null
+  $journal=@{stop_intent=$false};$report=@{stage='drain'}
+  try{. $stopBoundary}catch{$failure=$_.Exception.Message}
+  Check ($script:stopCalls -eq [int]($failAt -gt 1) -and $journal.stop_intent -eq ($failAt -gt 1)) 'script_probe_stop_boundary'
+  if($failAt -lt 3){Check ($failure -ceq 'fixture_legacy_script_incompatible') 'block_script_before_replace'}
+  else{Check ($null -eq $failure -and $script:probes -eq 2) 'compatible_scripts_allow_rollback'}
+}
+$legacyScriptRollback=$false
 
 # Run the actual whole recovery dispatch after an admission refusal. Any
 # lifecycle I/O is a test failure, including the old generic restart branch.

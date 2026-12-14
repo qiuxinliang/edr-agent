@@ -24,7 +24,7 @@ GATE = ROOT / "cmake" / "WindowsReleaseGate.cmake"
 RUNTIME_GATE = ROOT / "cmake" / "AgentRuntimeGate.cmake"
 LABEL = "^windows-release-gate$"
 WINDOWS_EXPECTED = {
-    "p0_script_evidence", "p0_script_cas",
+    "ps4104_reassembly", "p0_script_evidence", "p0_script_cas",
     "agent_update_command_contract", "agent_update_packaging_contract",
     "windows_agent_update_invocation", "windows_updater_publisher",
     "windows_headless_runtime_contract", "command_registry_and_payload_contract",
@@ -476,6 +476,7 @@ class WindowsReleaseGateTests(unittest.TestCase):
         pairs = re.findall(r'^edr_windows_release_gate\((\w+) (\w+|"")\)$',
                            GATE.read_text(encoding="utf-8"), re.MULTILINE)
         self.assertEqual({name for name, _ in pairs}, WINDOWS_EXPECTED)
+        self.assertIn(("ps4104_reassembly", "test_ps4104_reassembly"), pairs)
         runtime_pairs = re.findall(r'^\s*edr_agent_runtime_gate\((\w+) (\w+)\)$',
                                    RUNTIME_GATE.read_text(encoding="utf-8"), re.MULTILINE)
         self.assertEqual({name for name, _ in runtime_pairs},
@@ -540,7 +541,7 @@ class WindowsReleaseGateTests(unittest.TestCase):
                 self.assertLess(source.index(f'add_test(NAME {name} '), source.index(include))
 
     def test_periodic_and_runtime_failures_block_native_release(self):
-        for name in ('periodic_schedule_boundaries', 'attack_surface_sampled_groups',
+        for name in ('ps4104_reassembly', 'periodic_schedule_boundaries', 'attack_surface_sampled_groups',
                      'log_rotation_retention_and_restart', 'conditional_policy_authenticated_cache',
                      'runtime_rule_cold_start_schedule', 'windows_headless_log_stream_initialization'):
             with self.subTest(test=name), tempfile.TemporaryDirectory() as directory:

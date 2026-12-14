@@ -1,9 +1,165 @@
 /* Synthetic marker text only. A trigger and a later execution share a
  * prefix, never an event identity or an authorization. */
-static void cas_test_suffix(EdrBehaviorRecord *r, unsigned block) {
-  int n = snprintf(r->script_snippet + 2047, sizeof(r->script_snippet) - 2047,
-      " source=eventlog_ps_4104 scriptblock_id=00000000-0000-4000-8000-%012u original_length=2047", block);
-  assert(n > 0 && (size_t)n < sizeof(r->script_snippet) - 2047);
+static void cas_test_suffix(EdrBehaviorRecord *r, unsigned block, unsigned bytes) {
+  assert(bytes < sizeof(r->script_snippet));
+  int n = snprintf(r->script_snippet + bytes, sizeof(r->script_snippet) - bytes,
+      " source=eventlog_ps_4104 scriptblock_id=00000000-0000-4000-8000-%012u original_length=%u", block, bytes);
+  assert(n > 0 && (size_t)n < sizeof(r->script_snippet) - bytes);
+}
+
+/* Low compression gain despite the changing 4104 trailer. A provisional
+ * duplicate hint cannot outlive an open cache or be earned by a replay. */
+static void cas_test_choice(EdrBehaviorRecord *r, int64_t t) {
+  const char *path = "cas-choice.db";
+  FILE *fresh = fopen(path, "wbx");
+  assert(fresh && !fclose(fresh));
+  script_test_env("EDR_P0_SCRIPT_CAS", "1");
+  script_test_env("EDR_TEST_P0_FIXTURE_LEGACY_POOL", "0");
+  script_evidence_source(r, t);
+  uint32_t state = 12345;
+  for (unsigned i = 1; i < 960; ++i) {
+    state = state * 1664525u + 1013904223u;
+    r->script_snippet[i] = (char)(1u + (state >> 24) % 127u);
+  }
+  for (unsigned i = 0; i < 4; ++i) {
+    if (i != 2) assert(!edr_local_evidence_cache_open(path, 16, 24));
+    cas_test_suffix(r, i, 960);
+    if (!i) {
+      /* A refused supplement cannot leave a duplicate hint. */
+      script_test_env("EDR_TEST_P0_SCRIPT_CAS_BYTES", "1");
+      strcpy(r->event_id, "uncommitted");
+      assert(!edr_local_evidence_cache_record_alert_context(r, NULL));
+      assert(!sql_number(path, "SELECT count(*) FROM sqlite_master WHERE name='p0_script_evidence'"));
+      script_test_env("EDR_TEST_P0_SCRIPT_CAS_BYTES", "2097152");
+    }
+    snprintf(r->event_id, sizeof(r->event_id), "choice-%u", i);
+    assert(!edr_local_evidence_cache_record_alert_context(r, NULL));
+    assert(!edr_local_evidence_cache_record_alert_context(r, NULL));
+    script_evidence_read(r, t, 0, 1);
+    if (i < 2) {
+      assert(!sql_number(path, "SELECT count(*) FROM sqlite_master WHERE name LIKE 'p0_script_cas%'"));
+    } else {
+      assert(sql_number(path, "SELECT count(*) FROM p0_script_cas") == 1);
+      assert(sql_number(path, "SELECT count(*) FROM p0_script_evidence WHERE length(body)>960") == 2);
+    }
+    if (i != 1) edr_local_evidence_cache_close();
+  }
+  /* An old pool may hold a body below today's write threshold. Authenticate
+   * and reuse it on a new open, even in a build without compression. */
+  memset(r->script_snippet, 'u', 256);
+  r->script_snippet[0] = '#';
+  r->script_snippet[256] = 0;
+  for (unsigned i = 0; i < 2; ++i) {
+    script_test_env("EDR_TEST_P0_FIXTURE_LEGACY_POOL", i ? "0" : "1");
+    assert(!edr_local_evidence_cache_open(path, 16, 24));
+    snprintf(r->event_id, sizeof(r->event_id), "prior-%u", i);
+    assert(!edr_local_evidence_cache_record_alert_context(r, NULL));
+    script_evidence_read(r, t, 0, 1);
+    edr_local_evidence_cache_close();
+  }
+  assert(sql_number(path, "SELECT count(*) FROM p0_script_cas") == 2);
+  assert(sql_number(path, "SELECT count(*) FROM p0_script_evidence WHERE length(body)=72") == 2);
+  /* A dangling old reference must not be hidden by a new inline fallback,
+   * even when another PID would qualify for a separate generation budget. */
+  sqlite3 *db = NULL;
+  assert(sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK);
+  assert(sqlite3_exec(db, "DELETE FROM p0_script_cas WHERE key_id IN "
+      "(SELECT substr(body,13,32) FROM p0_script_evidence WHERE length(body)=72)",
+      NULL, NULL, NULL) == SQLITE_OK && sqlite3_changes(db) == 1);
+  assert(sqlite3_close(db) == SQLITE_OK);
+  assert(!edr_local_evidence_cache_open(path, 16, 24));
+  strcpy(r->event_id, "dangling");
+  ++r->pid;
+  assert(!edr_local_evidence_cache_record_alert_context(r, NULL));
+  script_evidence_read(r, t, EDR_PARENT_CONTEXT_ERROR_INTEGRITY, 0);
+  assert(sql_number(path, "SELECT count(*) FROM p0_script_evidence") == 6);
+  /* Losing all three schema objects must not let an unrelated generation
+   * retroactively make an old grant readable by supplying the same bytes. */
+  script_evidence_source(r, t);
+  r->pid = 48;
+#ifndef EDR_HAVE_ZSTD
+  script_test_env("EDR_TEST_P0_FIXTURE_LEGACY_POOL", "1");
+#endif
+  assert(!edr_local_evidence_cache_record_alert_context(r, NULL));
+  script_evidence_read(r, t, 0, 1);
+  edr_local_evidence_cache_close();
+  assert(sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK);
+  assert(sqlite3_exec(db, "DROP TRIGGER p0_script_cas_retire; DROP INDEX p0_script_cas_refs;"
+      "DROP TABLE p0_script_cas", NULL, NULL, NULL) == SQLITE_OK);
+  assert(sqlite3_close(db) == SQLITE_OK);
+  assert(!edr_local_evidence_cache_open(path, 16, 24));
+  script_evidence_read(r, t, EDR_PARENT_CONTEXT_ERROR_INTEGRITY, 0);
+  ++r->process_creation_filetime_100ns;
+  strcpy(r->event_id, "new-generation");
+  assert(!edr_local_evidence_cache_record_alert_context(r, NULL));
+  --r->process_creation_filetime_100ns;
+  strcpy(r->event_id, "trigger");
+  script_evidence_read(r, t, EDR_PARENT_CONTEXT_ERROR_INTEGRITY, 0);
+  assert(!sql_number(path, "SELECT count(*) FROM sqlite_master WHERE name LIKE 'p0_script_cas%'"));
+  assert(sql_number(path, "SELECT count(*) FROM p0_script_evidence") == 7);
+  edr_local_evidence_cache_close();
+}
+
+/* Inspect committed rows from another connection. No observer may see
+ * only one new grant, or see pooled references before the shared object. */
+typedef struct {
+  const char *path;
+  int pooled, visible;
+} CasPairObservation;
+
+static int cas_test_observe(unsigned mask, void *context, void *statement, void *elapsed) {
+  (void)mask; (void)elapsed;
+  if (!sqlite3_get_autocommit(sqlite3_db_handle(statement))) return 0;
+  CasPairObservation *obs = context;
+  int count = sql_number(obs->path, "SELECT count(*) FROM p0_script_evidence");
+  assert(count == 2 || count == 4);
+  assert(sql_number(obs->path, "SELECT count(*) FROM sqlite_master WHERE name='p0_script_cas'") ==
+         (count == 4 && obs->pooled));
+  if (count == 4) {
+    if (obs->pooled) assert(sql_number(obs->path, "SELECT count(*) FROM p0_script_cas") == 1);
+    obs->visible = 1;
+  }
+  return 0;
+}
+
+static void cas_test_pair(EdrBehaviorRecord *r, int64_t t, int legacy) {
+  const char *path = legacy ? "cas-pair-legacy.db" : "cas-pair.db";
+  CasPairObservation obs = {path, legacy, 0};
+#ifdef EDR_HAVE_ZSTD
+  obs.pooled = 1;
+#endif
+  FILE *fresh = fopen(path, "wbx");
+  assert(fresh && !fclose(fresh));
+  script_test_env("EDR_P0_SCRIPT_CAS", "1");
+  script_test_env("EDR_TEST_P0_FIXTURE_LEGACY_POOL", legacy ? "1" : "0");
+  assert(!edr_local_evidence_cache_open(path, 16, 24));
+  for (unsigned i = 0; i < 2; ++i) {
+    script_evidence_source(&r[i], t + i);
+    snprintf(r[i].event_id, sizeof(r[i].event_id), "owner-%u", i);
+    snprintf(r[i].script_snippet, sizeof(r[i].script_snippet), "# short %u", i);
+    assert(!edr_local_evidence_cache_record_alert_context(&r[i], NULL));
+  }
+  assert(sql_number(path, "SELECT count(*) FROM p0_script_evidence") == 2);
+  assert(!sql_number(path, "SELECT count(*) FROM sqlite_master WHERE name LIKE 'p0_script_cas%'"));
+  EdrBehaviorRecord *post = r + 2;
+  script_evidence_source(post, t + 2);
+  strcpy(post->event_id, "alpha");
+  cas_test_suffix(post, 7, 2047);
+  sqlite3 *writer = edr_local_evidence_cache_test_sqlite_connection();
+  assert(writer && sqlite3_trace_v2(writer, SQLITE_TRACE_PROFILE, cas_test_observe, &obs) == SQLITE_OK);
+  for (int replay = 0; replay < 2; ++replay) {
+    edr_local_evidence_cache_record_behavior(post);
+    assert(obs.visible && sql_number(path, "SELECT count(*) FROM p0_script_evidence") == 4);
+    if (obs.pooled) assert(sql_number(path, "SELECT count(*)=2 AND count(DISTINCT candidate_id)=2 "
+        "AND count(DISTINCT fact_id)=1 AND count(DISTINCT e.body)=2 FROM p0_script_evidence e "
+        "JOIN p0_script_cas c ON c.key_id=substr(e.body,13,32) WHERE e.conflict=0"));
+    else assert(sql_number(path, "SELECT count(*)=2 AND count(DISTINCT candidate_id)=2 "
+        "AND count(DISTINCT fact_id)=1 FROM p0_script_evidence WHERE length(body)>2047 AND conflict=0"));
+    for (unsigned i = 0; i < 2; ++i)
+      script_evidence_read_rows(&r[i], t + 2, 0, 2, post->script_snippet);
+  }
+  assert(sqlite3_trace_v2(writer, 0, NULL, NULL) == SQLITE_OK);
+  edr_local_evidence_cache_close();
 }
 
 static int test_p0_script_cas(void) {
@@ -19,9 +175,21 @@ static int test_p0_script_cas(void) {
   edr_local_evidence_cache_test_set_retention_monotonic_ms(1000);
   EdrBehaviorRecord *source = calloc(4, sizeof(*source));
   assert(source);
+  cas_test_pair(source, t, 0);
+#ifndef EDR_HAVE_ZSTD
+  /* With no codec the new writer's first execution stays inline. Exercise
+   * first-pool fanout as well using the previous admission policy. */
+  cas_test_pair(source, t, 1);
+#endif
+  cas_test_choice(source, t);
+  script_test_env("EDR_P0_SCRIPT_CAS", "0");
+#ifndef EDR_HAVE_ZSTD
+  /* Preserve the original pooled trigger and damage cases without a codec. */
+  script_test_env("EDR_TEST_P0_FIXTURE_LEGACY_POOL", "1");
+#endif
   EdrBehaviorRecord *legacy = source + 1, *post = source + 2, *other = source + 3;
   script_evidence_source(source, t);
-  cas_test_suffix(source, 1);
+  cas_test_suffix(source, 1, 2047);
   *legacy = *source;
   legacy->pid = 41;
   strcpy(legacy->event_id, "legacy");
@@ -45,7 +213,7 @@ static int test_p0_script_cas(void) {
   *post = *source;
   strcpy(post->event_id, "alpha");
   ++post->event_time_ns;
-  cas_test_suffix(post, 2);
+  cas_test_suffix(post, 2, 2047);
   edr_local_evidence_cache_record_behavior(post);
   assert(!edr_local_evidence_cache_record_alert_context(source, NULL));
   script_evidence_read_rows(source, t + 1, 0, 2, post->script_snippet);
@@ -77,7 +245,7 @@ static int test_p0_script_cas(void) {
   *other = *source;
   strcpy(other->event_id, "second-owner");
   other->pid = 43;
-  cas_test_suffix(other, 3);
+  cas_test_suffix(other, 3, 2047);
   assert(!edr_local_evidence_cache_record_alert_context(other, NULL));
   assert(sql_number(script_cache, "SELECT count(*) FROM p0_script_cas") == 1);
   /* Same bytes on a different endpoint must have a different opaque ID. */
@@ -133,6 +301,13 @@ static int test_p0_script_cas(void) {
   assert(!edr_local_evidence_cache_record_alert_context(source, NULL));
   script_evidence_read(source, t, EDR_PARENT_CONTEXT_ERROR_INTEGRITY, 0);
   script_evidence_read(legacy, t, 0, 1);
+  script_test_env("EDR_P0_SCRIPT_CAS", "1");
+  script_test_env("EDR_TEST_P0_FIXTURE_LEGACY_POOL", "0");
+  *other = *source;
+  strcpy(other->event_id, "damaged");
+  other->pid = 47;
+  assert(!edr_local_evidence_cache_record_alert_context(other, NULL));
+  script_evidence_read(other, t, EDR_PARENT_CONTEXT_ERROR_INTEGRITY, 0);
   edr_local_evidence_cache_close();
   assert(!sql_number(script_cache, "SELECT count(*) FROM p0_script_evidence WHERE conflict<>0"));
   script_evidence_sql("UPDATE p0_script_cas SET body=(SELECT body FROM pool_copy "

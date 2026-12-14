@@ -7,6 +7,7 @@
 
 #if defined(EDR_HAVE_SQLITE)
 #include "evidence_context_store.h"
+#include "p0_script_format.h"
 #include <sys/stat.h>
 #if defined(_WIN32)
 #include <windows.h>
@@ -117,6 +118,63 @@ static int physical_bound(sqlite3 *db, const char *wal, uint64_t *out) {
   return 0;
 }
 #endif
+
+int edr_local_evidence_cache_script_rollback_preflight(const char *path) {
+#if defined(EDR_HAVE_SQLITE)
+  if (!path || !*path) return -1;
+  uint64_t bytes = file_bytes(path);
+  if (bytes == UINT64_MAX) return -1;
+  if (!bytes) {
+    /* Detached recovery files require inspection before a downgrade. */
+    char *wal = sqlite3_mprintf("%s-wal", path);
+    char *journal = sqlite3_mprintf("%s-journal", path);
+    int empty = wal && journal && !file_bytes(wal) && !file_bytes(journal);
+    sqlite3_free(journal);
+    sqlite3_free(wal);
+    return empty ? 0 : -1;
+  }
+  sqlite3 *db = NULL;
+  int result = -1;
+  MigrationDeadline deadline = { migration_clock_ms() + 2000u, NULL, NULL };
+  EdrContextStore store = {0};
+  sqlite3_int64 invalid, pool, refs, present;
+  if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) goto done;
+  sqlite3_progress_handler(db, 1000, interrupted, &deadline);
+  if (sqlite3_busy_timeout(db, 200) != SQLITE_OK ||
+      sqlite3_exec(db, "PRAGMA query_only=ON;BEGIN;", NULL, NULL, NULL) != SQLITE_OK ||
+      edr_context_store_check_format(&store, db) ||
+      scalar(db, P0_SCRIPT_INVALID_SCHEMA_SQL, &invalid) || invalid ||
+      scalar(db, "SELECT count(*) FROM main.sqlite_master WHERE type='table' AND "
+                 "name='p0_script_cas' COLLATE NOCASE", &pool) ||
+      scalar(db, "SELECT count(*) FROM main.sqlite_master WHERE type='table' AND "
+                 "name='p0_script_evidence' COLLATE NOCASE", &refs)) goto done;
+  if (pool) {
+    if (scalar(db, "SELECT EXISTS(SELECT key_id,body FROM main.p0_script_cas)", &present)) goto done;
+    if (present) { result = 1; goto done; }
+  }
+  /* A missing or empty pool is insufficient. A coincidental match on a v1
+   * random IV is conservatively refused without opening the field key. */
+  if (refs) {
+    char *sql = sqlite3_mprintf(
+        "SELECT EXISTS(SELECT candidate_id,fact_id,conflict FROM main.p0_script_evidence "
+        "WHERE typeof(body)!='blob' OR length(body) NOT BETWEEN 29 AND %u OR "
+        "substr(body,1,length(" P0_CAS_SQL "))=" P0_CAS_SQL ")", (unsigned)EDR_BR_STR_LONG + 27u);
+    if (!sql) goto done;
+    int rc = scalar(db, sql, &present);
+    sqlite3_free(sql);
+    if (rc) goto done;
+    if (present) { result = 1; goto done; }
+  }
+  result = 0;
+done:
+  if (interrupted(&deadline)) result = -1;
+  if (db && sqlite3_close(db) != SQLITE_OK) result = -1;
+  return result;
+#else
+  (void)path;
+  return -1;
+#endif
+}
 
 int edr_local_evidence_cache_startup_preflight(const char *path, uint32_t max_db_mb) {
 #if defined(EDR_HAVE_SQLITE)

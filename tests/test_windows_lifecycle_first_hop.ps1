@@ -88,7 +88,7 @@ try {
       $fixture.signature_status='signed'
       Must-Fail {Get-RepairBudget $fixture service $candidateArgs} '*exact validation service*'
     }
-    foreach ($v in @('3.2.796','3.2.798')) {
+    foreach ($v in @('3.2.796','3.2.798','3.2.799')) {
       $fixture.target_version=$v
       $fixture.signature_status='unsigned'
       $fixture.upgrade_class='installer_required'
@@ -98,7 +98,7 @@ try {
         $env:LIFECYCLE_PACKAGE_SCOPE='full'
         $env:GITHUB_REF_NAME='main'
         Must-Fail {Get-RepairBudget $fixture service $candidateArgs} '*exact validation service*'
-        $env:GITHUB_REF_NAME=if ($v -ceq '3.2.798') { 'codex/win-3.2.798-script-cache' } else { 'codex/win-3.2.796-validation-rebuild' }
+        $env:GITHUB_REF_NAME=if ($v -cin @('3.2.798','3.2.799')) { "codex/win-$v-script-cache" } else { 'codex/win-3.2.796-validation-rebuild' }
         $env:LIFECYCLE_PACKAGE_SCOPE='headless'
         Must-Fail {Get-RepairBudget $fixture service $candidateArgs} '*exact validation service*'
         $env:LIFECYCLE_PACKAGE_SCOPE='full'

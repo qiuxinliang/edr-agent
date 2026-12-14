@@ -152,7 +152,7 @@ static int p0_script_crypt(int encrypt, const EdrAlertWindowQuery *scope, const 
 #include "p0_script_cas.inc"
 
 static int p0_script_store_one(const EdrBehaviorRecord *r, const char *owner, int first,
-                               const PreparedContextArtifacts *post, int shared, int *added) {
+                               const PreparedContextArtifacts *post, P0CasChoice *choice, int *added) {
   /* Only a newly committed edge may acquire a body. A replay can detect a
    * conflict but never fill an old gap or replace an earlier observation. */
   static const char sql[] =
@@ -197,7 +197,7 @@ static int p0_script_store_one(const EdrBehaviorRecord *r, const char *owner, in
     if (sqlite3_column_int(st, 4)) { ok = 1; goto done; }
     uint8_t plain[EDR_BR_STR_LONG];
     int opened = sqlite3_column_type(st, 3) == SQLITE_BLOB &&
-        p0_script_open(&scope, owner, &ref, sqlite3_column_blob(st, 3), sqlite3_column_bytes(st, 3), plain);
+        p0_script_open(&scope, owner, &ref, sqlite3_column_blob(st, 3), sqlite3_column_bytes(st, 3), plain, NULL);
     int same = opened && !strcmp((char *)plain, r->script_snippet);
     OPENSSL_cleanse(plain, sizeof(plain));
     if (!opened) goto done; /* Only authenticated bytes can establish a conflict. */
@@ -217,15 +217,13 @@ static int p0_script_store_one(const EdrBehaviorRecord *r, const char *owner, in
   if (!exists) {
     uint8_t sealed[EDR_BR_STR_LONG + 28];
     int n = (int)strlen(r->script_snippet);
-    int size = p0_script_seal(&scope, owner, &ref, r->script_snippet, n, shared, sealed);
+    if (choice && choice->shared < 0 && !p0_cas_choose(choice, &scope, owner, r->script_snippet, n)) goto done;
+    int size = p0_script_seal(&scope, owner, &ref, r->script_snippet, n, choice, sealed);
     if (!size || sqlite3_bind_blob(st, 3, sealed, size, SQLITE_TRANSIENT) != SQLITE_OK ||
         sqlite3_bind_int(st, 4, !post) != SQLITE_OK) goto done;
     if (sqlite3_step(st) != SQLITE_DONE) goto done;
     ok = 1;
-    if (sqlite3_changes(s_db)) {
-      *added = 1;
-      if (shared) ok = p0_cas_save(&scope, sealed + P0_CAS_MARK, r->script_snippet, shared);
-    }
+    if (sqlite3_changes(s_db)) ++*added;
   } else {
     ok = sqlite3_step(st) == SQLITE_DONE;
   }
@@ -251,8 +249,7 @@ static void p0_script_capture_locked(const EdrBehaviorRecord *r, const char *tri
    * optional supplement. One bounded transaction per source, not per owner. */
   const char *mode = getenv("EDR_P0_SCRIPT_CAS");
   int cas = mode && !strcmp(mode, "1");
-  int shared = cas ? p0_cas_prefix(r->script_snippet, (int)strlen(r->script_snippet)) : 0;
-  const uint64_t work = (shared ? 65536u : 32768u) + 8192u * (count + 1u);
+  const uint64_t work = 32768u + 8192u * (count + 1u);
   if (db_size_over_limit() != 0 ||
       edr_storage_add_bytes(edr_storage_add_bytes(s_status.db_bytes, s_status.wal_bytes), work) >
           sqlite_capacity_live_target() || !sqlite_database_write_allow(work) ||
@@ -270,14 +267,24 @@ static void p0_script_capture_locked(const EdrBehaviorRecord *r, const char *tri
       "BEGIN DELETE FROM p0_script_evidence WHERE candidate_id=OLD.candidate_id; END;");
   }
   int inserted = 0;
-  if (ok && shared) ok = p0_cas_schema();
-  if (ok && trigger) ok = p0_script_store_one(r, trigger, first, NULL, shared, &inserted);
+  P0CasChoice plan;
+  plan.shared = -1;
+  P0CasChoice *choice = cas ? &plan : NULL;
+  if (ok && trigger) ok = p0_script_store_one(r, trigger, first, NULL, choice, &inserted);
   for (uint32_t i = 0; ok && i < count; ++i) {
     int added = 0;
     for (uint32_t j = 0; j < post->ref_count; ++j) {
       if (post->refs[j].candidate_index == i) { added = !post->refs[j].prior_fact; break; }
     }
-    ok = p0_script_store_one(r, candidates[i], added, post, shared, &inserted);
+    ok = p0_script_store_one(r, candidates[i], added, post, choice, &inserted);
+  }
+  /* A replay, a refused edge or a v1 write needs no pool DDL or object
+   * reserve. All references and the sole new object commit together. */
+  if (ok && inserted && cas && plan.packed_bytes) {
+    uint64_t pooled_work = work + 32768u;
+    ok = edr_storage_add_bytes(edr_storage_add_bytes(s_status.db_bytes, s_status.wal_bytes), pooled_work)
+             <= sqlite_capacity_live_target() && sqlite_database_write_allow(pooled_work) &&
+         p0_cas_schema(plan.first_pool ? inserted : 0) && p0_cas_save(&plan);
   }
   int budget = ok && cas && inserted ? p0_cas_generation_budget(r) : 1;
   if (!ok || budget != 1 || sqlite_live_size_over_limit(sqlite_capacity_live_target()) != 0 || exec_sql("COMMIT;")) {
@@ -286,7 +293,8 @@ static void p0_script_capture_locked(const EdrBehaviorRecord *r, const char *tri
       ++s_status.db_budget_dropped;
       set_error("P0 script process budget exceeded; original context retained");
     } else set_error("P0 script supplement write failed; original context retained");
-  }
+  } else if (inserted && cas && plan.remember) p0_cas_recent(plan.id, 1);
+  if (cas) OPENSSL_cleanse(&plan, sizeof(plan));
 #else
   (void)r; (void)trigger; (void)first; (void)candidates; (void)count; (void)post;
 #endif
@@ -337,7 +345,7 @@ static int p0_script_rows_locked(const EdrOrdinaryHistoryPageQuery *page, AlertW
     bind_text(st, 1, read->owner); bind_text(st, 2, ref->fact);
     if (sqlite3_step(st) != SQLITE_ROW || sqlite3_column_type(st, 0) != SQLITE_BLOB ||
         sqlite3_column_type(st, 1) != SQLITE_INTEGER || sqlite3_column_int(st, 1) != 0 ||
-        !p0_script_open(&frozen, read->owner, ref, sqlite3_column_blob(st, 0), sqlite3_column_bytes(st, 0), plain) ||
+        !p0_script_open(&frozen, read->owner, ref, sqlite3_column_blob(st, 0), sqlite3_column_bytes(st, 0), plain, NULL) ||
         sqlite3_step(st) != SQLITE_DONE || sqlite3_reset(st) != SQLITE_OK) goto done;
     cJSON *row = cJSON_CreateObject();
     rc = EDR_PARENT_CONTEXT_ERROR_STORAGE;
@@ -370,3 +378,7 @@ done:
   return EDR_PARENT_CONTEXT_ERROR_STORAGE;
 #endif
 }
+
+#ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
+#include "p0_script_restore.inc"
+#endif

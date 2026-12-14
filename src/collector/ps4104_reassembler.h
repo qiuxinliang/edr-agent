@@ -18,6 +18,7 @@
 
 #include "edr/sha256.h"
 #include "edr/types.h"
+#include "edr/utf8_text.h"
 #include "security_event_xml.h"
 
 #define EDR_PS4104_MAX_SLOTS 16u
@@ -34,8 +35,18 @@ typedef struct {
 
 typedef struct {
   uint8_t received;
+  uint8_t has_digest;
+  uint8_t digest[EDR_SHA256_DIGEST_LEN];
   size_t original_len;
 } EdrPs4104Frag;
+
+/* Compare decoded paths without retaining a pathname for every window.
+ * A missing path is not a vote for the path in a different fragment. */
+typedef struct {
+  uint8_t digest[EDR_SHA256_DIGEST_LEN];
+  uint16_t bytes;
+  uint8_t ambiguous;
+} EdrPs4104PathProof;
 
 typedef struct {
   uint8_t active;
@@ -49,6 +60,7 @@ typedef struct {
   size_t buffered_len;
   char *prefix;
   EdrPs4104Frag *frags;
+  EdrPs4104PathProof path;
 } EdrPs4104Slot;
 
 typedef struct {
@@ -74,6 +86,7 @@ typedef struct {
   size_t original_len;
   uint8_t capped_64k;
   uint8_t has_sha256;
+  uint16_t omitted_path_bytes;
   char sha256[65];
 } EdrPs4104Assembled;
 
@@ -182,12 +195,21 @@ static inline int edr_ps4104_single_conflicts(
   return 0;
 }
 
-static inline int edr_ps4104_reassembler_ingest(
+static inline void edr_ps4104_digest(const char *bytes, size_t n,
+                                    uint8_t digest[EDR_SHA256_DIGEST_LEN]) {
+  EdrSha256Ctx ctx;
+  edr_sha256_init(&ctx);
+  edr_sha256_update(&ctx, (const uint8_t *)bytes, n);
+  edr_sha256_final(&ctx, digest);
+}
+
+static inline int edr_ps4104_ingest_with_evidence(
     EdrPs4104Reassembler *r, const EdrPs4104Source *source,
     const char *script_block_id, uint32_t msg_num,
     uint32_t msg_total, const char *frag_text, size_t frag_len,
-    size_t frag_original_len, uint64_t now_ns, EdrPs4104Assembled *out) {
-  if (!out) return -1;
+    size_t frag_original_len, uint64_t now_ns, const EdrPs4104PathProof *path,
+    const uint8_t *full_digest, EdrPs4104Assembled *out) {
+  if (!out || !path) return -1;
   memset(out, 0, sizeof(*out));
   if (!frag_text && frag_len) return -1;
   if (!frag_text) frag_text = "";
@@ -201,6 +223,7 @@ static inline int edr_ps4104_reassembler_ingest(
                             : edr_ps4104_utf8_floor(frag_text, EDR_PS4104_MAX_BYTES);
     out->original_len = frag_original_len;
     out->capped_64k = (frag_original_len > EDR_PS4104_MAX_BYTES) ? 1u : 0u;
+    if (path->ambiguous) out->omitted_path_bytes = path->bytes;
     return 1;
   }
 
@@ -212,28 +235,21 @@ static inline int edr_ps4104_reassembler_ingest(
     return -1;
   }
 
+  uint8_t digest[EDR_SHA256_DIGEST_LEN];
+lookup:
   edr_ps4104_lock(r);
-  if (!r->slots) {
-    r->slots = (EdrPs4104Slot *)calloc(EDR_PS4104_MAX_SLOTS, sizeof(EdrPs4104Slot));
-    if (!r->slots) {
-      edr_ps4104_unlock(r);
-      return -1;
-    }
-  }
-
   size_t free_idx = EDR_PS4104_MAX_SLOTS;
   size_t match_idx = EDR_PS4104_MAX_SLOTS;
   size_t oldest_idx = 0u;
   uint64_t oldest_ns = UINT64_MAX;
+  uint8_t expired[EDR_PS4104_MAX_SLOTS];
+  size_t expired_count = 0u;
 
-  for (size_t i = 0u; i < EDR_PS4104_MAX_SLOTS; ++i) {
+  for (size_t i = 0u; r->slots && i < EDR_PS4104_MAX_SLOTS; ++i) {
     EdrPs4104Slot *s = &r->slots[i];
-    if (s->active && now_ns > s->last_seen_ns &&
-        (now_ns - s->last_seen_ns) >= EDR_PS4104_TTL_NS) {
-      edr_ps4104_slot_free_contents(s);
-      r->ttl_evictions++;
-    }
-    if (!s->active) {
+    if (!s->active || (now_ns > s->last_seen_ns &&
+                       now_ns - s->last_seen_ns >= EDR_PS4104_TTL_NS)) {
+      if (s->active) expired[expired_count++] = (uint8_t)i;
       if (free_idx == EDR_PS4104_MAX_SLOTS) free_idx = i;
       continue;
     }
@@ -247,10 +263,44 @@ static inline int edr_ps4104_reassembler_ingest(
     }
   }
 
-  EdrPs4104Slot *slot = NULL;
-  if (match_idx < EDR_PS4104_MAX_SLOTS) {
-    slot = &r->slots[match_idx];
-  } else {
+  EdrPs4104Slot *slot = match_idx < EDR_PS4104_MAX_SLOTS ? &r->slots[match_idx] : NULL;
+  int invalid = slot && (slot->conflicted || slot->message_total != msg_total);
+
+  /* Fully retained bytes at a fixed offset already prove replay equality.
+   * A missing earlier fragment may still push this one out of the prefix.
+   * In that case hash once outside the lock and recheck the whole lookup. */
+  size_t pos = 0u;
+  int fixed = slot || msg_num == 1u;
+  for (uint32_t i = 0u; slot && !invalid && i < msg_num - 1u; ++i) {
+    if (!slot->frags[i].received) fixed = 0;
+    size_t len = slot->frags[i].original_len;
+    size_t remaining = EDR_PS4104_MAX_BYTES - pos;
+    pos += len < remaining ? len : remaining;
+  }
+  size_t room = EDR_PS4104_MAX_BYTES - pos;
+  size_t keep = frag_len < room ? frag_len : room;
+  int completing = slot && !invalid && slot->received_count + 1u == msg_total &&
+                   !slot->frags[msg_num - 1u].received;
+  if (!invalid && !completing && (!fixed || keep < frag_original_len) &&
+      !full_digest && frag_len == frag_original_len) {
+    edr_ps4104_unlock(r);
+    edr_ps4104_digest(frag_text, frag_len, digest);
+    full_digest = digest;
+    goto lookup;
+  }
+  /* Only this final, locked pass may mutate slots or account evictions. */
+  for (size_t i = 0u; i < expired_count; ++i)
+    edr_ps4104_slot_free_contents(&r->slots[expired[i]]);
+  r->ttl_evictions += expired_count;
+  if (invalid) goto conflict;
+  if (!r->slots) {
+    r->slots = (EdrPs4104Slot *)calloc(EDR_PS4104_MAX_SLOTS, sizeof(EdrPs4104Slot));
+    if (!r->slots) {
+      edr_ps4104_unlock(r);
+      return -1;
+    }
+  }
+  if (!slot) {
     EdrPs4104Frag *frags = (EdrPs4104Frag *)calloc(msg_total, sizeof(*frags));
     if (!frags) {
       edr_ps4104_unlock(r);
@@ -271,23 +321,22 @@ static inline int edr_ps4104_reassembler_ingest(
     slot->last_seen_ns = now_ns;
   }
 
-  /* Keep a single bounded prefix in logical order. Inserting a missing
-   * earlier fragment can only push retained bytes to the right, so discarded
-   * bytes will never be needed to reconstruct the prefix. */
-  if (slot->conflicted || slot->message_total != msg_total) goto conflict;
-  size_t pos = 0u;
-  for (uint32_t i = 0u; i < msg_num - 1u; ++i) {
-    size_t len = slot->frags[i].original_len;
-    size_t remaining = EDR_PS4104_MAX_BYTES - pos;
-    pos += len < remaining ? len : remaining;
+  /* Path disagreements, including replays, suppress only the path. Keep
+   * the largest prior path budget so omission cannot promote a preview. */
+  if (!slot->received_count) {
+    slot->path = *path;
+  } else if (path->ambiguous || path->bytes != slot->path.bytes ||
+             (path->bytes && memcmp(path->digest, slot->path.digest, sizeof(path->digest)))) {
+    slot->path.ambiguous = 1u;
+    if (path->bytes > slot->path.bytes) slot->path.bytes = path->bytes;
   }
   EdrPs4104Frag *frag = &slot->frags[msg_num - 1u];
-  size_t room = EDR_PS4104_MAX_BYTES - pos;
-  size_t keep = frag_len < room ? frag_len : room;
   if (frag->received) {
-    /* Only retained bytes can differ in a retained-scope digest. A replay
-     * neither fills another fragment nor renews the idle deadline. */
+    /* Prefix-only callers cannot attest an identical retransmission.
+     * A replay neither fills another fragment nor renews the deadline. */
     if (frag->original_len != frag_original_len ||
+        (keep < frag_original_len && (!frag->has_digest || !full_digest ||
+            memcmp(frag->digest, full_digest, sizeof(frag->digest)) != 0)) ||
         (keep && memcmp(slot->prefix + pos, frag_text, keep) != 0)) goto conflict;
     edr_ps4104_unlock(r);
     return 0;
@@ -310,6 +359,10 @@ static inline int edr_ps4104_reassembler_ingest(
   slot->buffered_len = size;
   slot->original_len += frag_original_len;
   frag->original_len = frag_original_len;
+  if (full_digest) {
+    memcpy(frag->digest, full_digest, sizeof(frag->digest));
+    frag->has_digest = 1u;
+  }
   frag->received = 1u;
   if (now_ns > slot->last_seen_ns) slot->last_seen_ns = now_ns;
   if (++slot->received_count < slot->message_total) {
@@ -325,6 +378,7 @@ static inline int edr_ps4104_reassembler_ingest(
   out->source = slot->source;
   out->retained_len = size;
   out->original_len = slot->original_len;
+  if (slot->path.ambiguous) out->omitted_path_bytes = slot->path.bytes;
   slot->prefix = NULL;
   edr_ps4104_slot_free_contents(slot);
   edr_ps4104_unlock(r);
@@ -337,6 +391,16 @@ conflict:
   slot->conflicted = 1u;
   edr_ps4104_unlock(r);
   return -2;
+}
+
+static inline int edr_ps4104_reassembler_ingest(
+    EdrPs4104Reassembler *r, const EdrPs4104Source *source,
+    const char *script_block_id, uint32_t msg_num,
+    uint32_t msg_total, const char *frag_text, size_t frag_len,
+    size_t frag_original_len, uint64_t now_ns, EdrPs4104Assembled *out) {
+  const EdrPs4104PathProof no_path = {0};
+  return edr_ps4104_ingest_with_evidence(r, source, script_block_id, msg_num,
+      msg_total, frag_text, frag_len, frag_original_len, now_ns, &no_path, NULL, out);
 }
 
 static inline int edr_ps4104_find_data_span(const char *xml, const char *name,
@@ -371,11 +435,9 @@ static inline int edr_ps4104_find_data_span(const char *xml, const char *name,
   return 1;
 }
 
-static inline void edr_ps4104_sha256_xml_span(const char *p, const char *end,
-                                              char out65[65]) {
-  static const char hex[] = "0123456789abcdef";
+static inline void edr_ps4104_xml_digest(const char *p, const char *end,
+                                        uint8_t digest[EDR_SHA256_DIGEST_LEN]) {
   EdrSha256Ctx ctx;
-  uint8_t digest[EDR_SHA256_DIGEST_LEN];
   uint8_t chunk[256];
   size_t n = 0u;
   edr_sha256_init(&ctx);
@@ -397,6 +459,13 @@ static inline void edr_ps4104_sha256_xml_span(const char *p, const char *end,
   }
   if (n > 0u) edr_sha256_update(&ctx, chunk, n);
   edr_sha256_final(&ctx, digest);
+}
+
+static inline void edr_ps4104_sha256_xml_span(const char *p, const char *end,
+                                              char out65[65]) {
+  static const char hex[] = "0123456789abcdef";
+  uint8_t digest[EDR_SHA256_DIGEST_LEN];
+  edr_ps4104_xml_digest(p, end, digest);
   for (size_t i = 0u; i < sizeof(digest); ++i) {
     out65[i * 2u] = hex[digest[i] >> 4u];
     out65[i * 2u + 1u] = hex[digest[i] & 0x0fu];
@@ -444,11 +513,13 @@ static inline int edr_ps4104_build_slot(
     (void)snprintf(len_buf, sizeof(len_buf), "%zu", assembled->original_len);
     (void)edr_collector_slot_append_kv(slot, "original_length", len_buf);
   }
-  if (path && path[0]) {
+  if (!assembled->omitted_path_bytes && path && path[0]) {
     (void)edr_collector_slot_append_kv(slot, "path", path);
   }
 
-  size_t used = strnlen((const char *)slot->data, sizeof(slot->data));
+  size_t reserved = assembled->omitted_path_bytes
+                        ? assembled->omitted_path_bytes + sizeof("path=\n") - 1u : 0u;
+  size_t used = strnlen((const char *)slot->data, sizeof(slot->data)) + reserved;
   size_t avail_no_trunc = (used + 16u < sizeof(slot->data))
                               ? (sizeof(slot->data) - used - 16u)
                               : 0u;
@@ -470,7 +541,7 @@ static inline int edr_ps4104_build_slot(
         assembled->has_sha256 || assembled->retained_len == assembled->original_len
             ? "full" : "retained");
     (void)edr_collector_slot_append_kv(slot, "source_truncated", "1");
-    used = strnlen((const char *)slot->data, sizeof(slot->data));
+    used = strnlen((const char *)slot->data, sizeof(slot->data)) + reserved;
   }
 
   size_t avail = (used + 16u < sizeof(slot->data))
@@ -529,8 +600,21 @@ static inline int edr_ps4104_process_xml(EdrPs4104Reassembler *r,
   EdrSecurityXmlTextStatus channel = edr_security_xml_read_tag(
       xml, "Channel", source.channel, sizeof(source.channel), 0);
   source.pid = pid;
-  (void)edr_security_xml_read_data(xml, "Path", path, sizeof(path), NULL, NULL,
-                                   0);
+  int unresolved = 0;
+  EdrSecurityXmlTextStatus path_status = edr_security_xml_read_data(
+      xml, "Path", path, sizeof(path), NULL, &unresolved, 1);
+  /* For duplicate fields measure the legacy first value only for its
+   * slot budget. Never emit this value or a sanitized/truncated alias. */
+  if (path_status == EDR_SECURITY_XML_TEXT_INVALID)
+    (void)edr_security_xml_read_data(xml, "Path", path, sizeof(path), NULL, NULL, 0);
+  EdrPs4104PathProof path_proof = {0};
+  path_proof.bytes = (uint16_t)strlen(path);
+  path_proof.ambiguous = path_status == EDR_SECURITY_XML_TEXT_INVALID ||
+                         path_status == EDR_SECURITY_XML_TEXT_TRUNCATED ||
+                         unresolved || strpbrk(path, "\r\n") != NULL ||
+                         !edr_utf8_text_valid(path, path_proof.bytes);
+  if (msg_tot > 1u && path[0] && !path_proof.ambiguous)
+    edr_ps4104_digest(path, path_proof.bytes, path_proof.digest);
 
   const char *raw_start = NULL, *raw_end = NULL;
   int span_rc =
@@ -559,9 +643,8 @@ static inline int edr_ps4104_process_xml(EdrPs4104Reassembler *r,
     if (decoded_len >= sizeof(stack_text)) {
       avail_in_stack = edr_ps4104_utf8_floor(stack_text, avail_in_stack);
     }
-    int rc = edr_ps4104_reassembler_ingest(r, &source, sb_id, msg_num, msg_tot,
-                                           stack_text, avail_in_stack,
-                                           decoded_len, now_ns, &assembled);
+    int rc = edr_ps4104_ingest_with_evidence(r, &source, sb_id, msg_num, msg_tot,
+        stack_text, avail_in_stack, decoded_len, now_ns, &path_proof, NULL, &assembled);
     if (rc != 1) return rc;
     if (decoded_len >= sizeof(stack_text)) {
       edr_ps4104_sha256_xml_span(raw_start, raw_end, assembled.sha256);
@@ -596,9 +679,11 @@ static inline int edr_ps4104_process_xml(EdrPs4104Reassembler *r,
     frag_ptr = heap_frag;
     frag_len = cap;
   }
-  int rc = edr_ps4104_reassembler_ingest(r, &source, sb_id, msg_num, msg_tot, frag_ptr,
-                                         frag_len, decoded_len, now_ns,
-                                         &assembled);
+  uint8_t full_digest[EDR_SHA256_DIGEST_LEN];
+  if (frag_len < decoded_len) edr_ps4104_xml_digest(raw_start, raw_end, full_digest);
+  int rc = edr_ps4104_ingest_with_evidence(r, &source, sb_id, msg_num, msg_tot,
+      frag_ptr, frag_len, decoded_len, now_ns, &path_proof,
+      frag_len < decoded_len ? full_digest : NULL, &assembled);
   free(heap_frag);
   if (rc == 1) {
     (void)edr_ps4104_build_slot(sb_id, path, pid, timestamp_ns, &assembled,
