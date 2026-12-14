@@ -205,7 +205,7 @@ def check_cold_pair(writer, reader, start, snippet, baseline, mode, *, jobs=(), 
 
 
 def cold_sequence(writer, reader, records, mode, *, baseline=None, jobs=(), paged=False, until=None,
-                  protected=False, failure=None):
+                  protected=False, failure=None, cas=False):
     hit = len(records) - 2
     trigger = records[hit]
     ids = [r["event_id"] for r in records]
@@ -213,11 +213,20 @@ def cold_sequence(writer, reader, records, mode, *, baseline=None, jobs=(), page
     with tempfile.TemporaryDirectory(prefix="p0-cold-") as directory:
         work = Path(directory)
         env.update(EDR_P0_PURPOSE_ARCHIVE_BASE=str(work / "rules"), EDR_EVIDENCE_FIELD_ENCRYPT="1")
+        if cas:
+            assert protected and until is not None
+            env["EDR_P0_SCRIPT_CAS"] = "1"
         if until is not None:
             env["EDR_EVIDENCE_CONTEXT_WINDOW_S"] = "60"
         run = subprocess.run([writer, "--p0-4104-sequence", mode], cwd=work, env=env, timeout=20,
                              input=json.dumps(records).encode(), capture_output=True)
         assert run.returncode == (73 if mode.endswith("-exit") else 0), f"{mode} writer exit={run.returncode}"
+        if cas:
+            # A newer reader must understand already-committed pooled rows
+            # after the write policy has been disabled.
+            del env["EDR_P0_SCRIPT_CAS"]
+            with closing(sqlite3.connect((work / "ps4104-cache.db").as_uri() + "?mode=ro", uri=True)) as db:
+                assert db.execute("SELECT count(*) FROM p0_script_cas").fetchone()[0] > 0
         steps = json.loads(run.stdout)
         assert [s["event_id"] for s in steps] == ids
         hashes = [s["snippet_sha256"] for s in steps]

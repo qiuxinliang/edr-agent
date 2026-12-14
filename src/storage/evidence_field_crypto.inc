@@ -71,19 +71,28 @@ static int evidence_field_crypto_enabled(void) {
 #if defined(EDR_HAVE_FIELD_AES_GCM)
 /* A missing file is not permission to rotate the key of existing protected
  * scripts. No key creation on a read, failed open, or ambiguous inventory. */
-static int evidence_field_key_can_create(int allow_create) {
-  if (!allow_create || errno != ENOENT || !s_db) return 0;
+static int evidence_field_table_empty(const char *table, const char *probe) {
   sqlite3_stmt *st = NULL;
-  int rc = sqlite3_prepare_v2(s_db, "SELECT 1 FROM sqlite_master WHERE type='table' "
-                              "AND name='p0_script_evidence'", -1, &st, NULL);
+  int rc = sqlite3_prepare_v2(s_db, "SELECT type='table' FROM main.sqlite_master WHERE name=? COLLATE NOCASE",
+                              -1, &st, NULL);
+  if (rc == SQLITE_OK) rc = sqlite3_bind_text(st, 1, table, -1, SQLITE_STATIC);
   if (rc == SQLITE_OK) rc = sqlite3_step(st);
+  if (rc == SQLITE_ROW && sqlite3_column_int(st, 0) != 1) rc = SQLITE_ERROR;
   sqlite3_finalize(st);
   if (rc != SQLITE_ROW) return rc == SQLITE_DONE;
   st = NULL;
-  rc = sqlite3_prepare_v2(s_db, "SELECT 1 FROM p0_script_evidence LIMIT 1", -1, &st, NULL);
+  rc = sqlite3_prepare_v2(s_db, probe, -1, &st, NULL);
   if (rc == SQLITE_OK) rc = sqlite3_step(st);
   sqlite3_finalize(st);
   return rc == SQLITE_DONE;
+}
+
+static int evidence_field_key_can_create(int allow_create) {
+  if (!allow_create || errno != ENOENT || !s_db) return 0;
+  /* An interrupted recovery may have removed the last reference but left
+   * a protected object. Never replace its key, even when CAS writes are off. */
+  return evidence_field_table_empty("p0_script_evidence", "SELECT 1 FROM main.p0_script_evidence LIMIT 1") &&
+         evidence_field_table_empty("p0_script_cas", "SELECT 1 FROM main.p0_script_cas LIMIT 1");
 }
 
 static int evidence_field_crypto_load_key_locked(int allow_create) {

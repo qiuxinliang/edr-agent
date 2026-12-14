@@ -24,6 +24,7 @@ GATE = ROOT / "cmake" / "WindowsReleaseGate.cmake"
 RUNTIME_GATE = ROOT / "cmake" / "AgentRuntimeGate.cmake"
 LABEL = "^windows-release-gate$"
 WINDOWS_EXPECTED = {
+    "p0_script_evidence", "p0_script_cas",
     "agent_update_command_contract", "agent_update_packaging_contract",
     "windows_agent_update_invocation", "windows_updater_publisher",
     "windows_headless_runtime_contract", "command_registry_and_payload_contract",

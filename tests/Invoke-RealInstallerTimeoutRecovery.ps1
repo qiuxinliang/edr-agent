@@ -226,11 +226,12 @@ function Get-RepairBudget($InputBinding, $RuntimeMode, $parameters) {
   $recoverySeconds = 240
   $maintenanceStopSeconds = 0
   if ($env:EDR_VALIDATION_REBUILD -ceq 'true') {
-    $full796 = $InputBinding.target_version -ceq '3.2.796' -and $env:LIFECYCLE_PACKAGE_SCOPE -ceq 'full' -and
-      $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.796-validation-rebuild' -and $InputBinding.upgrade_class -ceq 'installer_required'
+    $fullRebuild = $env:LIFECYCLE_PACKAGE_SCOPE -ceq 'full' -and $InputBinding.upgrade_class -ceq 'installer_required' -and (
+      ($InputBinding.target_version -ceq '3.2.796' -and $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.796-validation-rebuild') -or
+      ($InputBinding.target_version -ceq '3.2.798' -and $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.798-script-cache'))
     if ($RuntimeMode -cne 'service' -or $InputBinding.signature_status -cne 'unsigned' -or
         $InputBinding.baseline_version -cne '3.2.788' -or
-        (-not $full796 -and $InputBinding.target_version -cnotin @('3.2.790','3.2.795','3.2.797'))) {
+        (-not $fullRebuild -and $InputBinding.target_version -cnotin @('3.2.790','3.2.795','3.2.797'))) {
       throw 'Maintenance fault injection requires the exact validation service transition'
     }
     # Start with the live owner and keep the actual job, hang and rollback checks.

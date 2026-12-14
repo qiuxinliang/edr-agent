@@ -3,11 +3,14 @@
 static void script_evidence_sql(const char *sql) {
   sqlite3 *db = NULL;
   assert(sqlite3_open_v2(script_cache, &db, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK);
-  assert(sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK);
+  int rc = sqlite3_exec(db, sql, NULL, NULL, NULL);
+  if (rc != SQLITE_OK) fprintf(stderr, "script fixture SQL error %d\n", sqlite3_extended_errcode(db));
+  assert(rc == SQLITE_OK);
   assert(sqlite3_close(db) == SQLITE_OK);
 }
 
-static void script_evidence_read(const EdrBehaviorRecord *source, int64_t until, int expected, int count) {
+static void script_evidence_read_rows(const EdrBehaviorRecord *source, int64_t until, int expected,
+                                      int count, const char *alpha) {
   EdrOrdinaryHistoryPageQuery page = {0};
   EdrAlertWindowQuery *q = &page.scope;
   q->tenant_id = source->tenant_id;
@@ -34,14 +37,18 @@ static void script_evidence_read(const EdrBehaviorRecord *source, int64_t until,
   assert(cJSON_IsArray(rows) && cJSON_GetArraySize(rows) == count &&
          cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(result, "output_truncated")) &&
          cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(result, "absence_is_evidence")));
-  const char *ids[] = {"trigger", "alpha", "bravo", "deadline"};
+  const char *ids[] = {source->event_id, "alpha", "bravo", "deadline"};
   for (int i = 0; i < count; ++i) {
     const cJSON *row = cJSON_GetArrayItem(rows, i);
     assert(!strcmp(script_text(row, "source_event_id"), ids[i]) &&
-           !strcmp(script_text(row, "cmdline"), i ? ids[i] : source->script_snippet) &&
+           !strcmp(script_text(row, "cmdline"), i == 1 ? alpha : i ? ids[i] : source->script_snippet) &&
            script_decimal(row, "host_seq") == (uint64_t)i + 1);
   }
   cJSON_Delete(result);
+}
+
+static void script_evidence_read(const EdrBehaviorRecord *source, int64_t until, int expected, int count) {
+  script_evidence_read_rows(source, until, expected, count, "alpha");
 }
 
 /* A missing prerequisite at capture time must not turn ordinary history
@@ -80,6 +87,23 @@ static void script_evidence_switches(EdrBehaviorRecord *source, EdrBehaviorRecor
   printf("P0 script history=%d encrypt=%d protected=%d reopen_rows=%d\n", ordinary, encrypt, captured, 2 * captured);
 }
 
+static void script_evidence_source(EdrBehaviorRecord *source, int64_t t) {
+  edr_behavior_record_init(source);
+  source->type = EDR_EVENT_SCRIPT_POWERSHELL;
+  source->pid = 42;
+  source->priority = 1;
+  source->event_time_ns = t;
+  source->process_start_key = 10234;
+  source->process_creation_filetime_100ns = UINT64_C(133000000000000111);
+  strcpy(source->process_generation_source, "process_tree_cache_verified");
+  strcpy(source->tenant_id, "tenant");
+  strcpy(source->endpoint_id, "endpoint");
+  strcpy(source->event_id, "trigger");
+  memset(source->script_snippet, 'x', sizeof(source->script_snippet) - 1);
+  source->script_snippet[0] = '#';
+  source->script_snippet[sizeof(source->script_snippet) - 1] = 0;
+}
+
 static int test_p0_script_evidence(const char *flags) {
   assert(!getenv("EDR_EVIDENCE_FIELD_KEY_HEX"));
   FILE *new_db = fopen(script_cache, "wbx");
@@ -99,19 +123,7 @@ static int test_p0_script_evidence(const char *flags) {
   EdrBehaviorRecord *source = calloc(2, sizeof(*source));
   assert(source);
   EdrBehaviorRecord *post = source + 1;
-  edr_behavior_record_init(source);
-  source->type = EDR_EVENT_SCRIPT_POWERSHELL;
-  source->pid = 42;
-  source->priority = 1;
-  source->event_time_ns = t;
-  source->process_start_key = 10234;
-  source->process_creation_filetime_100ns = UINT64_C(133000000000000111);
-  strcpy(source->process_generation_source, "process_tree_cache_verified");
-  strcpy(source->tenant_id, "tenant");
-  strcpy(source->endpoint_id, "endpoint");
-  strcpy(source->event_id, "trigger");
-  memset(source->script_snippet, 'x', sizeof(source->script_snippet) - 1);
-  source->script_snippet[0] = '#';
+  script_evidence_source(source, t);
   assert(!edr_local_evidence_cache_record_alert_context(source, NULL));
   if (flags) {
     script_evidence_switches(source, post, flags[0] == '1', flags[1] == '1');
@@ -180,3 +192,5 @@ static int test_p0_script_evidence(const char *flags) {
   puts("P0 script storage: trigger=4095 exact_deadline=1 conflict=denied body_failure=owner_retained");
   return 0;
 }
+
+#include "p0_script_cas_cases.h"
