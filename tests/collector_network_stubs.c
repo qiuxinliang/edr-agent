@@ -28,6 +28,11 @@ int edr_policy_v2_ransomware_enabled(const char *control) { abort(); }
 void edr_isolate_auto_from_ransom_alarm(const EdrBehaviorRecord *record) { abort(); }
 void edr_pmfe_on_process_lifecycle_hint(void) { abort(); }
 #ifndef EDR_EVENTLOG_CALLBACK_TEST
+/* Only the event log fixture may resolve a 4104 process generation. */
+int edr_pt_cache_generation_verified_at(uint32_t pid, uint64_t at,
+                                         uint64_t *key, uint64_t *birth) { abort(); }
+int edr_pt_cache_generation_candidate_at(uint32_t pid, uint64_t at,
+                                          uint64_t *key, uint64_t *birth) { abort(); }
 int edr_pt_cache_mark_exit_generation(uint32_t pid, uint64_t key, uint64_t at) { abort(); }
 EdrProcessExitResult edr_pt_cache_observe_exit_generation(
     uint32_t pid, uint64_t key, uint64_t birth, uint64_t at) { abort(); }
