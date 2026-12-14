@@ -71,6 +71,82 @@ static void put_exact(uint32_t pid, uint32_t ppid, uint64_t key, uint64_t birth)
       "C:/parent.exe", "", birth, key, test_unix_ns_to_filetime(birth)) == 0);
 }
 
+static void expect_candidate(uint32_t pid, uint64_t at, int rc, uint64_t key, uint64_t birth) {
+  uint64_t actual_key = UINT64_MAX, actual_ft = UINT64_MAX;
+  assert(edr_pt_cache_generation_candidate_at(pid, at, &actual_key, &actual_ft) == rc);
+  assert(actual_key == key && actual_ft == (birth ? test_unix_ns_to_filetime(birth) : 0));
+}
+
+static void test_generation_candidate(void) {
+  const uint32_t pid = 9000u;
+  const uint64_t birth = UINT64_C(1700000000000000000), later = birth + 1000u;
+  const uint64_t ft = test_unix_ns_to_filetime(birth);
+  uint64_t key = 1, creation = 1;
+  EdrProcessTreeCacheMetrics before, after;
+  reset_exit_test();
+  expect_candidate(pid, birth + 1, -1, 0, 0);
+  put_exact(pid, 4, 7, birth);
+  assert(edr_pt_cache_mark_alive_generation(pid, 7, ft, birth) == 0);
+  assert(edr_pt_cache_generation_verified_at(pid, birth, &key, &creation) == 0);
+  assert(edr_pt_cache_generation_verified_at(pid, birth + 1, &key, &creation) == -2);
+  edr_pt_cache_get_metrics(&before);
+  expect_candidate(pid, 0, -1, 0, 0);
+  expect_candidate(pid, birth - 1, -2, 0, 0);
+  expect_candidate(pid, birth, -2, 0, 0);
+  expect_candidate(pid, birth + 1, 0, 7, birth);
+  key = 7;
+  assert(edr_pt_cache_generation_candidate_at(pid, birth + 1, &key, &key) == -1 && !key);
+  creation = ft;
+  assert(edr_pt_cache_generation_candidate_at(pid, birth + 1, NULL, &creation) == -1 && !creation);
+  edr_pt_cache_get_metrics(&after);
+  assert(after.snapshot_hits == before.snapshot_hits && after.snapshot_misses == before.snapshot_misses &&
+         after.snapshot_time_rejects == before.snapshot_time_rejects);
+  /* Neither the lookup nor a proof for a different tuple extends this one. */
+  assert(edr_pt_cache_mark_alive_generation(pid, 8, ft, birth + 1) == -1);
+  assert(edr_pt_cache_mark_alive_generation(pid, 7, ft + 1, birth + 1) == -1);
+  assert(edr_pt_cache_generation_verified_at(pid, birth + 1, &key, &creation) == -2);
+  assert(edr_pt_cache_mark_exit_generation(pid, 7, birth + 100) == 0);
+  assert(edr_pt_cache_generation_verified_at(pid, birth + 1, &key, &creation) == 0);
+  expect_candidate(pid, birth + 1, -2, 0, 0);
+  put_exact(pid, 4, 8, later);
+  expect_candidate(pid, birth + 101, -2, 0, 0);
+  expect_candidate(pid, later + 1, 0, 8, later);
+
+  reset_exit_test();
+  put_exact(pid, 4, 8, later);
+  put_exact(pid, 4, 7, birth); /* Delayed start has an inferred end. */
+  expect_candidate(pid, birth + 1, -2, 0, 0);
+  expect_candidate(pid, later, -2, 0, 0);
+  expect_candidate(pid, later + 1, 0, 8, later);
+  put_exact(pid, 4, 9, later); /* Same birth, conflicting native key. */
+  expect_candidate(pid, later + 1, -2, 0, 0);
+
+  reset_exit_test();
+  assert(edr_pt_cache_put(pid, 4, "unknown", "", "", "", birth) == 0);
+  expect_candidate(pid, birth + 1, -2, 0, 0);
+  put_exact(pid, 4, 7, birth);
+  expect_candidate(pid, birth + 1, -2, 0, 0);
+
+  reset_exit_test();
+  put_exact(pid, 4, 7, birth);
+  assert(edr_pt_cache_observe_exit_generation(pid, 8, test_unix_ns_to_filetime(later),
+                                              later + 100) == EDR_PTC_EXIT_PENDING);
+  expect_candidate(pid, later + 1, -2, 0, 0);
+  edr_pt_cache_get_metrics(&after);
+  assert(after.pending_exits == 1 && !after.pending_exits_expired);
+  edr_pt_cache_test_set_monotonic_ns(UINT64_C(1000000000) + EDR_PTC_PENDING_EXIT_TTL_NS);
+  expect_candidate(pid, later + 1, 0, 7, birth);
+  /* The metrics reader itself expires pending entries at the TTL. */
+  edr_pt_cache_get_metrics(&after);
+  assert(!after.pending_exits && after.pending_exits_expired == 1);
+  /* A candidate lookup must not pin the oldest entry or recreate it on eviction. */
+  for (uint32_t i = 1; i <= 4096; ++i)
+    assert(edr_pt_cache_put(i, 4, "", "", "", "", later + i) == 0);
+  edr_pt_cache_get_metrics(&after);
+  assert(after.evictions == 1);
+  expect_candidate(pid, later + 1, -1, 0, 0);
+}
+
 static void test_verified_lookup_across_holes(void) {
   const uint64_t birth = UINT64_C(1700000000000000000);
   const uint64_t later = birth + 10000u;
@@ -81,6 +157,7 @@ static void test_verified_lookup_across_holes(void) {
   reset_exit_test();
   put_exact(first, 4u, 1u, birth);
   put_exact(pid, 4u, 2u, birth);
+  expect_candidate(pid, birth + 1, 0, 2, birth);
   assert(edr_pt_cache_mark_exit_generation(pid, 2u, birth + 1000u) == 0);
   assert(edr_pt_cache_remove(first) == 0);
   assert(edr_pt_cache_snapshot_verified_at(pid, birth + 100u, &entry) == 0);
@@ -384,6 +461,7 @@ static void test_concurrent_lifecycle_observations(void) {
 #endif
 
 int main(void) {
+  test_generation_candidate();
   test_verified_lookup_across_holes();
   ProcessTreeEntry entry;
   edr_pt_cache_init();

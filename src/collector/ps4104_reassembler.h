@@ -59,6 +59,7 @@ typedef struct {
 #endif
   int initialized;
   void (*resolve_generation)(EdrPs4104Source *, uint64_t);
+  void (*prove_single)(EdrPs4104Source *, uint64_t);
   EdrPs4104Slot *slots;
   uint64_t ttl_evictions;
   uint64_t capacity_evictions;
@@ -546,6 +547,14 @@ static inline int edr_ps4104_process_xml(EdrPs4104Reassembler *r,
       r->resolve_generation(&source, timestamp_ns);
     if (edr_ps4104_single_conflicts(r, &source, sb_id, now_ns))
       return -2;
+    /* A one-record proof must neither split a multipart group nor bypass
+     * a pending block with the same ID under either identity. */
+    if (pid && timestamp_ns && r && r->initialized && r->prove_single &&
+        !source.start_key && !source.creation_time) {
+      r->prove_single(&source, timestamp_ns);
+      if (source.start_key && edr_ps4104_single_conflicts(r, &source, sb_id, now_ns))
+        return -2;
+    }
     size_t avail_in_stack = strlen(stack_text);
     if (decoded_len >= sizeof(stack_text)) {
       avail_in_stack = edr_ps4104_utf8_floor(stack_text, avail_in_stack);

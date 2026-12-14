@@ -130,9 +130,13 @@ function Test-EventLogCapture([int] $size, [string] $mode) {
     }
     Write-Output "verified callbacks $($out[0]) 4688=1 4104=1 parts=$($parts.Count) bytes=$size source_time=exact tree=$mode"
 }
-foreach ($mode in @("stale","fresh")) {
+# Keep the two-mode offline replay contract. The callback-only prior cases
+# exercise the same live parent without a fixture refresh at delivery.
+$modes = @("stale","fresh")
+if (!$Shadow) { $modes += "prior" }
+foreach ($mode in $modes) {
     Test-EventLogCapture 6144 $mode
     # Keep one observed event on either side of the complete lab-rule input.
-    if ($NativeFlow) { Test-EventLogCapture 512 $mode }
+    if ($NativeFlow -or !$Shadow) { Test-EventLogCapture 512 $mode }
     Test-EventLogCapture 73728 $mode
 }

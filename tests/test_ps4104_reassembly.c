@@ -87,6 +87,45 @@ static void test_generations_and_conflicts(void) {
   edr_ps4104_reassembler_shutdown(&r);
 }
 
+static unsigned proofs;
+static void prove_one(EdrPs4104Source *source, uint64_t ts) {
+  assert(source->pid == 10 && ts && !source->start_key && !source->creation_time);
+  ++proofs;
+  source->start_key = 1;
+  source->creation_time = 101;
+}
+
+static void test_single_proof(void) {
+  EdrPs4104Reassembler r;
+  EdrEventSlot slot;
+  edr_ps4104_reassembler_init(&r);
+  r.resolve_generation = generation;
+  r.prove_single = prove_one;
+  assert(part(&r, "ps", 10, "no-time", 1, 1, "x", 0, &slot) == 1);
+  assert(!slot.ps4104_single.start_key);
+  assert(part(&r, "ps", 10, "verified", 1, 1, "x", 20, &slot) == 1);
+  assert(slot.ps4104_single.start_key == 2 && !proofs);
+  assert(part(&r, "ps", 10, "prior", 1, 1, "x", 1, &slot) == 1);
+  assert(slot.ps4104_single.start_key == 1 && slot.ps4104_single.creation_filetime_100ns == 101);
+  assert(!r.slots && proofs == 1);
+  /* Two out-of-order, unverified parts must complete without borrowing
+   * the handle proof of an unrelated single-record event. */
+  assert(part(&r, "ps", 10, "parts", 2, 2, "b", 4, &slot) == 0);
+  assert(part(&r, "ps", 10, "parts", 1, 2, "a", 3, &slot) == 1);
+  assert(strstr((const char *)slot.data, "script=ab") &&
+         strstr((const char *)slot.data, "process_generation_source=ps4104_unverified"));
+  assert(proofs == 1);
+  /* Reject same-block collisions both before and after the late proof. */
+  assert(part(&r, "ps", 10, "unknown", 1, 2, "a", 3, &slot) == 0);
+  assert(part(&r, "ps", 10, "unknown", 1, 1, "b", 4, &slot) == -2);
+  assert(proofs == 1);
+  assert(part(&r, "ps", 10, "known", 1, 2, "a", 10, &slot) == 0);
+  assert(part(&r, "ps", 10, "known", 1, 1, "b", 8, &slot) == -2);
+  assert(part(&r, "ps", 10, "known", 2, 2, "c", 11, &slot) == -2);
+  assert(proofs == 2 && r.fragment_conflicts == 2);
+  edr_ps4104_reassembler_shutdown(&r);
+}
+
 static void test_limits(void) {
   EdrPs4104Reassembler r;
   EdrEventSlot slot;
@@ -199,6 +238,7 @@ int main(int argc, char **argv) {
   if (argc > 1) return !strcmp(argv[1], "--native-xml") ? native_xml(argc, argv) : 2;
   test_sources();
   test_generations_and_conflicts();
+  test_single_proof();
   test_limits();
   test_prefix(61440, 0);
   test_prefix(65535, 0);

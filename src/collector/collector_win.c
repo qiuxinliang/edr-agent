@@ -2177,11 +2177,37 @@ static DWORD WINAPI edr_defender_callback(EVT_SUBSCRIBE_NOTIFY_ACTION action,
   return ERROR_SUCCESS;
 }
 
-/* A PID observation alone cannot prove generation. Only use a verified
- * lifetime at the source timestamp, never a later view of the live PID. */
+/* Only established lifetimes may be used to group fragments. */
 static void edr_ps_4104_generation(EdrPs4104Source *source, uint64_t ts) {
   (void)edr_pt_cache_generation_verified_at(source->pid, ts, &source->start_key,
                                              &source->creation_time);
+}
+
+/* A tree observation before the script ran may lack a covering lifetime.
+ * Prove only that exact candidate on one handle, outside the tree lock.
+ * Never promote the PID alone or extend a shared lifetime from this event. */
+static void edr_ps_4104_prove_single(EdrPs4104Source *source, uint64_t at) {
+  uint64_t key, birth, observed, current_key, current_birth;
+  if (edr_pt_cache_generation_candidate_at(source->pid, at, &key, &birth) != 0) return;
+
+  HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, source->pid);
+  if (!process) return;
+  int proved = edr_process_generation_validate_live(process, source->pid, key, &observed, NULL, 0) &&
+               observed == birth &&
+               edr_process_generation_prove_event_on_handle(process, birth, at);
+  CloseHandle(process);
+  if (!proved ||
+      edr_pt_cache_generation_candidate_at(source->pid, at, &current_key, &current_birth) != 0 ||
+      key != current_key || birth != current_birth) return;
+
+  source->start_key = key;
+  source->creation_time = birth;
+}
+
+static void edr_ps_4104_init(void) {
+  edr_ps4104_reassembler_init(&s_ps4104_reassembler);
+  s_ps4104_reassembler.resolve_generation = edr_ps_4104_generation;
+  s_ps4104_reassembler.prove_single = edr_ps_4104_prove_single;
 }
 
 static DWORD WINAPI edr_ps_4104_callback(EVT_SUBSCRIBE_NOTIFY_ACTION action,
@@ -5595,8 +5621,7 @@ EdrError edr_collector_start(EdrEventBus *bus, const EdrConfig *cfg) {
 
   s_bus = bus;
   s_collector_cfg = cfg;
-  edr_ps4104_reassembler_init(&s_ps4104_reassembler);
-  s_ps4104_reassembler.resolve_generation = edr_ps_4104_generation;
+  edr_ps_4104_init();
   edr_agent_self_capture_identity();
   memset(s_pid_cache, 0, sizeof(s_pid_cache));
   s_pid_cache_next = 0u;

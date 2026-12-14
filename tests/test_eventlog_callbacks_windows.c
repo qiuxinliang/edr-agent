@@ -2,8 +2,9 @@
  * start the Agent's ETW sessions or touch an existing bus or evidence DB. */
 #include "../src/collector/collector_win.c"
 
-/* The controlled positive case refreshes the real tree from the same
- * live fixture process handle. Never infer a lifetime from the event. */
+/* Fresh refreshes the real tree at delivery. Prior supplies only the
+ * observation before the script ran. Stale models the wrong generation
+ * under the same PID, never a liveness witness for a synthetic tuple. */
 typedef struct {
   HANDLE process;
   EdrLiveProcessGeneration actor;
@@ -30,7 +31,7 @@ static DWORD WINAPI observe_script(EVT_SUBSCRIBE_NOTIFY_ACTION action, PVOID ctx
   return edr_ps_4104_callback(action, NULL, event);
 }
 
-static int verify_parent(unsigned pid, LabSource *s) {
+static int verify_parent(unsigned pid, LabSource *s, int stale) {
   EdrLiveProcessGeneration self;
   uint32_t owner;
   uint8_t state;
@@ -44,6 +45,9 @@ static int verify_parent(unsigned pid, LabSource *s) {
       ((uint64_t)created.dwHighDateTime << 32 | created.dwLowDateTime) != s->actor.creation_filetime_100ns ||
       self.creation_filetime_100ns < s->actor.creation_filetime_100ns) return 0;
   uint64_t at = sample_alive(s);
+  if (stale)
+    return at && !edr_pt_cache_put_generation(owner, 0, "", "", "", "", at,
+        s->actor.process_start_key ^ UINT64_C(0x10000), s->actor.creation_filetime_100ns - 10000000u);
   return at && !edr_pt_cache_put_generation(owner, 0, "", "", "", "", at,
                                             s->actor.process_start_key, s->actor.creation_filetime_100ns) &&
          !edr_pt_cache_mark_alive_generation(owner, s->actor.process_start_key, s->actor.creation_filetime_100ns, at);
@@ -67,15 +71,16 @@ static int report_behavior(const EdrBehaviorRecord *r) {
   return 1;
 }
 
-static int observe(unsigned parent, unsigned bytes, const char *digest, int refresh, int shadow, int flow) {
+static int observe(unsigned parent, unsigned bytes, const char *digest, const char *mode, int shadow, int flow) {
   LabSource source = {0};
-  source.refresh = refresh;
+  source.refresh = !strcmp(mode, "fresh");
+  const int prior = !strcmp(mode, "prior");
   wchar_t query[256];
   int result = 3;
   EVT_HANDLE sec = NULL, ps = NULL;
   EdrBehaviorRecord *r = calloc(1, sizeof(*r));
   if (!r) return 2;
-  if (!verify_parent(parent, &source)) { fprintf(stderr, "callback parent verification failed\n"); goto done; }
+  if (!verify_parent(parent, &source, !strcmp(mode, "stale"))) { fprintf(stderr, "callback parent verification failed\n"); goto done; }
   swprintf(query, 256, L"*[System[EventID=4688] and EventData[Data[@Name='ProcessId']='0x%x']]", parent);
   sec = EvtSubscribe(NULL, NULL, L"Security", query, NULL, NULL, edr_security_eventlog_callback,
                      EvtSubscribeToFutureEvents);
@@ -128,11 +133,17 @@ static int observe(unsigned parent, unsigned bytes, const char *digest, int refr
             strcmp(actual, digest)) continue;
       } else if (!strstr((char *)slot.data, hash)) continue;
       const char *scope = bytes > 65536u ? "script_hash_scope=retained" : "script_hash_scope=full";
+      const int verified = source.refresh || (prior && bytes <= 65536u);
       if (r->pid != parent || r->event_time_ns <= 0 ||
-          r->process_start_key != (refresh ? source.actor.process_start_key : 0u) ||
-          r->process_creation_filetime_100ns != (refresh ? source.actor.creation_filetime_100ns : 0u) ||
-          strcmp(r->process_generation_source, refresh ? "process_tree_cache_verified" : "ps4104_unverified")) {
+          r->process_start_key != (verified ? source.actor.process_start_key : 0u) ||
+          r->process_creation_filetime_100ns != (verified ? source.actor.creation_filetime_100ns : 0u) ||
+          strcmp(r->process_generation_source, verified ? "process_tree_cache_verified" : "ps4104_unverified")) {
         result = 5; goto done;
+      }
+      if (prior) {
+        uint64_t key, birth;
+        if (edr_pt_cache_generation_verified_at(parent, (uint64_t)r->event_time_ns, &key, &birth) != -2 ||
+            key || birth) { result = 11; goto done; }
       }
       if (!strstr(r->script_snippet, length) ||
           (bytes == 512u ? (strstr(r->script_snippet, "script_hash=") || r->source_truncated_fields[0]) :
@@ -175,17 +186,17 @@ int main(int argc, char **argv) {
       strlen(argv[2]) == 32 && strspn(argv[2], "0123456789abcdef") == 32) return 0;
   int flow = argc == 6 && !strcmp(argv[5], "--native-flow");
   int shadow = flow || (argc == 6 && !strcmp(argv[5], "--shadow"));
-  if ((argc != 5 && !shadow) || (strcmp(argv[4], "fresh") && strcmp(argv[4], "stale")) ||
+  if ((argc != 5 && !shadow) || (strcmp(argv[4], "fresh") && strcmp(argv[4], "stale") &&
+      (shadow || strcmp(argv[4], "prior"))) ||
       strlen(argv[3]) != 64u || strspn(argv[3], "0123456789abcdef") != 64u) return 2;
   unsigned parent = (unsigned)strtoul(argv[1], NULL, 10), bytes = (unsigned)strtoul(argv[2], NULL, 10);
-  if (!parent || (bytes != 6144 && bytes != 73728 && !(flow && bytes == 512)) ||
+  if (!parent || (bytes != 6144 && bytes != 73728 && !((flow || !shadow) && bytes == 512)) ||
       getenv("EDR_COLLECTOR_ADMIT_ALL")) return 2;
   s_bus = edr_event_bus_create(32);
   if (!s_bus) return 2;
   edr_pt_cache_init();
-  edr_ps4104_reassembler_init(&s_ps4104_reassembler);
-  s_ps4104_reassembler.resolve_generation = edr_ps_4104_generation;
-  int rc = observe(parent, bytes, argv[3], !strcmp(argv[4], "fresh"), shadow, flow);
+  edr_ps_4104_init();
+  int rc = observe(parent, bytes, argv[3], argv[4], shadow, flow);
   edr_ps4104_reassembler_shutdown(&s_ps4104_reassembler);
   edr_pt_cache_shutdown();
   edr_event_bus_destroy(s_bus);

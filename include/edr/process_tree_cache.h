@@ -132,6 +132,13 @@ int edr_pt_cache_snapshot_verified_at(uint32_t pid, uint64_t at_ns, ProcessTreeE
 int edr_pt_cache_generation_verified_at(uint32_t pid, uint64_t at_ns,
                                          uint64_t *start_key, uint64_t *creation_filetime_100ns);
 
+/* Single-fragment Windows 4104 fallback after a verified lookup misses.
+ * This is only a candidate for independent proof of BOTH keys and liveness
+ * on one native handle. Never attribute an event from this pair alone.
+ * Read-only, without snapshot metrics. Failure clears both outputs. */
+int edr_pt_cache_generation_candidate_at(uint32_t pid, uint64_t at_ns,
+                                         uint64_t *start_key, uint64_t *creation_filetime_100ns);
+
 /* Parent selector uses the same proof at the child's birth. */
 int edr_pt_cache_snapshot_parent_at(uint32_t pid, uint64_t child_birth_ns,
                                     ProcessTreeEntry *out);

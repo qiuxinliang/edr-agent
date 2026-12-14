@@ -696,33 +696,39 @@ int edr_pt_cache_snapshot_at(uint32_t pid, uint64_t event_time_ns, ProcessTreeEn
   return rc;
 }
 
-static int pt_lookup_verified_at(uint32_t pid, uint64_t at_ns, ProcessTreeEntry *out,
-                                 uint64_t *start_key, uint64_t *creation_filetime_100ns) {
+static const PTStoredEntry *pt_select_generation_locked(uint32_t pid, uint64_t at_ns,
+                                                       bool candidate, int *had_pid) {
   const PTStoredEntry *selected = NULL;
-  int had_pid = 0;
-  if (!pid || !at_ns) return -1;
-  pt_lock();
   size_t idx = pt_hash(pid);
   size_t count = g_pt_initialized ? g_pt_table[idx].max_probe_count : 0u;
   for (size_t offset = 0u; offset < count; ++offset) {
     size_t i = (idx + offset) % PT_HT_CAPACITY;
     const PTStoredEntry *entry = &g_pt_table[i].entry;
     if (!g_pt_table[i].occupied || entry->pid != pid) continue;
-    had_pid = 1;
-    if (!entry->process_start_key || !entry->creation_filetime_100ns ||
-        entry->generation_conflict ||
-        !pt_entry_matches_event_time(entry, at_ns, 0u) ||
-        (entry->verified_alive_until_ns < at_ns &&
-         !(entry->exit_time_observed && entry->exit_time_ns >= at_ns)))
+    *had_pid = 1;
+    if (!pt_entry_matches_event_time(entry, at_ns, 0u)) continue;
+    const bool exact = entry->process_start_key && entry->creation_filetime_100ns &&
+                       !entry->generation_conflict;
+    if (candidate) {
+      /* A current handle cannot prove an old, closed generation. Reject
+       * competing PID-only observations instead of guessing between them. */
+      if (!exact || entry->exit_time_ns || at_ns <= entry->start_time_ns) return NULL;
+    } else if (!exact || (entry->verified_alive_until_ns < at_ns &&
+                           !(entry->exit_time_observed && entry->exit_time_ns >= at_ns))) {
       continue;
-    if (selected) {
-      /* Two claimed lifetimes cannot both own the same PID at the event time. */
-      selected = NULL;
-      had_pid = 1;
-      break;
     }
+    if (selected) return NULL;
     selected = entry;
   }
+  return selected;
+}
+
+static int pt_lookup_verified_at(uint32_t pid, uint64_t at_ns, ProcessTreeEntry *out,
+                                 uint64_t *start_key, uint64_t *creation_filetime_100ns) {
+  int had_pid = 0;
+  if (!pid || !at_ns) return -1;
+  pt_lock();
+  const PTStoredEntry *selected = pt_select_generation_locked(pid, at_ns, false, &had_pid);
   int rc = -1;
   if (selected) {
     /* Copy this exact tuple directly; never reselect by PID after unlocking. */
@@ -758,6 +764,37 @@ int edr_pt_cache_generation_verified_at(uint32_t pid, uint64_t at_ns,
   if (creation_filetime_100ns) *creation_filetime_100ns = 0;
   if (!start_key || !creation_filetime_100ns || start_key == creation_filetime_100ns) return -1;
   return pt_lookup_verified_at(pid, at_ns, NULL, start_key, creation_filetime_100ns);
+}
+
+int edr_pt_cache_generation_candidate_at(uint32_t pid, uint64_t at_ns,
+                                         uint64_t *start_key, uint64_t *creation_filetime_100ns) {
+  if (start_key) *start_key = 0;
+  if (creation_filetime_100ns) *creation_filetime_100ns = 0;
+  if (!pid || !at_ns || !start_key || !creation_filetime_100ns ||
+      start_key == creation_filetime_100ns) return -1;
+  int had_pid = 0;
+  pt_lock();
+  const PTStoredEntry *entry = pt_select_generation_locked(pid, at_ns, true, &had_pid);
+  /* A Stop before its Start can disprove an apparently open lifetime.
+   * Ignore expired declarations without consuming them or changing metrics. */
+  if (entry && g_pt_metrics.pending_exits) {
+    const uint64_t now = pt_monotonic_ns();
+    for (size_t i = 0; i < EDR_PTC_PENDING_EXIT_CAPACITY; ++i) {
+      const PTPendingExit *p = &g_pt_pending_exits[i];
+      if (p->pid != pid || (now >= p->retained_at_ns &&
+          now - p->retained_at_ns >= EDR_PTC_PENDING_EXIT_TTL_NS)) continue;
+      if (p->exit_time_ns > entry->start_time_ns || p->process_start_key == entry->process_start_key) {
+        entry = NULL;
+        break;
+      }
+    }
+  }
+  if (entry) {
+    *start_key = entry->process_start_key;
+    *creation_filetime_100ns = entry->creation_filetime_100ns;
+  }
+  pt_unlock();
+  return entry ? 0 : had_pid ? -2 : -1;
 }
 
 int edr_pt_cache_snapshot_parent_at(uint32_t pid, uint64_t child_birth_ns,
