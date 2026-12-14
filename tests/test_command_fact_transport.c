@@ -351,8 +351,12 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (argc == 2 && !strcmp(argv[1], "--p0-script-quota")) return test_p0_script_quota();
-  if (argc == 2 && !strcmp(argv[1], "--p0-script-flood")) return test_p0_script_flood(0);
-  if (argc == 2 && !strcmp(argv[1], "--p0-script-tail-sample")) return test_p0_script_flood(1);
+  if (argc == 2 && !strcmp(argv[1], "--p0-script-flood")) return test_p0_script_flood(0, 0);
+  if (argc == 2 && !strcmp(argv[1], "--p0-script-tail-sample")) return test_p0_script_flood(1, 0);
+  if (argc == 3 && !strcmp(argv[1], "--p0-script-parent-flood")) {
+    if (strcmp(argv[2], "1") && strcmp(argv[2], "2")) return 2;
+    return test_p0_script_flood(0, atoi(argv[2]));
+  }
   if ((argc == 3 || argc == 4) && !strcmp(argv[1], "--p0-script-profile")) {
     if (argc == 4 && strcmp(argv[3], "1") && strcmp(argv[3], "2") && strcmp(argv[3], "3")) return 2;
     return test_p0_script_storage_profile(argv[2], 0, argc == 4 ? (unsigned)atoi(argv[3]) : 32);

@@ -140,38 +140,76 @@ static int test_p0_script_quota(void) {
   return 0;
 }
 
-/* Run the same fixed sequence with the unmodified generation cap. The second
- * run sizes the final 256 inputs on a fresh copy for an offline comparison.
- * No fixture increases the limit or stores a rejected body in the first DB. */
-static int test_p0_script_flood(int sample_tail) {
+/* A synthetic, already-bound parent. This tests persistence and accounting,
+ * not discovery of a real process relationship. */
+static void p0_flood_source(EdrBehaviorRecord *r, int i, int children) {
+  p0_profile_fill(r, "noisy-unique", (unsigned)i);
+  if (!children) return;
+  unsigned child = (unsigned)(i % children);
+  r->pid += child;
+  r->process_start_key += child;
+  r->process_creation_filetime_100ns += child;
+  r->ppid = 41;
+  r->parent_pid_state = EDR_PARENT_PID_KNOWN;
+  r->parent_process_start_key = 10233;
+  r->parent_process_creation_filetime_100ns = UINT64_C(133000000000000110);
+  strcpy(r->parent_resolution_source, "process_tree_cache_verified");
+  strcpy(r->parent_resolution_status, "RESOLVED");
+  edr_behavior_bind_parent_context(r);
+  assert(edr_behavior_parent_context_bound(r));
+}
+
+/* Run the same fixed sequence with the unmodified generation cap. The tail
+ * sample and each parent comparison use fresh databases. Only the original
+ * runs add the independent, same-PID new-birth control after the sequence. */
+static int test_p0_script_flood(int sample_tail, int children) {
+  assert(children >= 0 && children <= 2 && !(sample_tail && children));
   EdrBehaviorRecord *r = p0_profile_quota_start();
   EdrEvidenceCacheStatus a, b = {0};
   edr_local_evidence_cache_get_status(&a);
   enum { events = 1056 };
   int start = sample_tail ? events - 256 : 0, first_refusal = events;
+  uint8_t missing[events] = {0};
+  int rejected = 0, reads[2] = {0};
   for (int i = start; i < events; ++i) {
-    p0_profile_fill(r, "noisy-unique", (unsigned)i);
+    p0_flood_source(r, i, children);
     assert(!edr_local_evidence_cache_record_alert_context(r, NULL));
     edr_local_evidence_cache_get_status(&b);
-    if (first_refusal == events && b.db_budget_dropped > a.db_budget_dropped) first_refusal = i;
+    uint64_t drops = b.db_budget_dropped - a.db_budget_dropped;
+    if (drops > (uint64_t)rejected) {
+      if (first_refusal == events) first_refusal = i;
+      missing[i] = 1;
+      ++rejected;
+    }
+    assert(drops == (uint64_t)rejected);
   }
-  assert(sample_tail ? first_refusal == events : (first_refusal >= events - 256 && first_refusal < events));
-  assert(b.db_budget_dropped - a.db_budget_dropped == (uint64_t)(events - first_refusal));
   assert(sql_number(script_cache, "SELECT count(*) FROM p0_candidates") == events - start);
-  assert(sql_number(script_cache, "SELECT count(*) FROM p0_script_evidence WHERE conflict=0") == first_refusal - start);
-  p0_profile_fill(r, "noisy-unique", events);
-  ++r->process_creation_filetime_100ns;
-  assert(!edr_local_evidence_cache_record_alert_context(r, NULL));
-  script_evidence_read(r, r->event_time_ns, 0, 1);
+  int stored = sql_number(script_cache, "SELECT count(*) FROM p0_script_evidence WHERE conflict=0");
+  assert(stored == events - start - rejected);
+  if (!children) {
+    assert(sample_tail ? first_refusal == events : (first_refusal >= events - 256 && first_refusal < events));
+    assert(b.db_budget_dropped - a.db_budget_dropped == (uint64_t)(events - first_refusal));
+    assert(stored == first_refusal - start);
+    p0_profile_fill(r, "noisy-unique", events);
+    ++r->process_creation_filetime_100ns;
+    assert(!edr_local_evidence_cache_record_alert_context(r, NULL));
+    script_evidence_read(r, r->event_time_ns, 0, 1);
+  }
   edr_local_evidence_cache_close();
   assert(!edr_local_evidence_cache_open(script_cache, 64, 24));
   for (int i = start; i < events; ++i) {
-    p0_profile_fill(r, "noisy-unique", (unsigned)i);
-    if (i < first_refusal) script_evidence_read(r, r->event_time_ns, 0, 1);
-    else script_evidence_read(r, r->event_time_ns, EDR_PARENT_CONTEXT_ERROR_INTEGRITY, 0);
+    p0_flood_source(r, i, children);
+    if (!children) assert(missing[i] == (i >= first_refusal));
+    if (missing[i]) {
+      script_evidence_read(r, r->event_time_ns, EDR_PARENT_CONTEXT_ERROR_INTEGRITY, 0);
+    } else {
+      script_evidence_read(r, r->event_time_ns, 0, 1);
+      ++reads[children ? i % children : 0];
+    }
   }
   edr_local_evidence_cache_close();
   free(r);
-  printf("P0 quota protected=%d rejected=%d new_birth=1\n", first_refusal - start, events - first_refusal);
+  if (children) printf("{\"reads\":[%d,%d],\"refused\":%d}\n", reads[0], reads[1], rejected);
+  else printf("P0 quota protected=%d rejected=%d new_birth=1\n", first_refusal - start, events - first_refusal);
   return 0;
 }
