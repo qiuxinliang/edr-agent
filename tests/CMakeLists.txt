@@ -1716,6 +1716,7 @@ target_include_directories(test_ps4104_reassembly PRIVATE
 target_link_libraries(test_ps4104_reassembly PRIVATE Threads::Threads)
 edr_apply_test_warnings(test_ps4104_reassembly)
 add_test(NAME ps4104_reassembly COMMAND test_ps4104_reassembly)
+set_tests_properties(ps4104_reassembly PROPERTIES TIMEOUT 60)
 
 add_executable(test_p0_rule_ir_stub_health
   ${CMAKE_CURRENT_SOURCE_DIR}/test_p0_rule_ir_stub_health.c
