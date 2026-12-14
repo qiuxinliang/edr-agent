@@ -58,6 +58,11 @@ void edr_adaptive_collection_get_status(EdrAdaptiveCollectionStatus *status) { a
 void edr_sensor_interest_lazy_init(void) { abort(); }
 void edr_sensor_interest_get_status(EdrSensorInterestStatus *status) { abort(); }
 void edr_pmfe_on_process_lifecycle_hint(void) { abort(); }
+/* Only the event log fixture may resolve a 4104 process generation. */
+int edr_pt_cache_generation_verified_at(uint32_t pid, uint64_t at,
+                                         uint64_t *key, uint64_t *birth) { abort(); }
+int edr_pt_cache_generation_candidate_at(uint32_t pid, uint64_t at,
+                                          uint64_t *key, uint64_t *birth) { abort(); }
 int edr_pt_cache_mark_exit_generation(uint32_t pid, uint64_t key, uint64_t at) { abort(); }
 unsigned edr_collector_test_stop_calls;
 uint32_t edr_collector_test_stop_pid;
