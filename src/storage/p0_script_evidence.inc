@@ -103,17 +103,35 @@ static int p0_script_has_owner(char candidates[][160], uint32_t count) {
   return found;
 }
 
-/* Twelve-byte random IV, the exact UTF-8 bytes, and a 16-byte GCM tag.
- * Distinct AAD/domain from the ordinary preview even with the same key.
- * Never use the ordinary field codec's plaintext or clipping paths. */
+/* Twelve-byte random IV, payload, 16-byte GCM tag. The caller supplies
+ * the domain-specific AAD and owns the bounded input/output buffers. */
+static int p0_script_box(int encrypt, const uint8_t *aad, const void *src, int bytes, uint8_t *dst) {
+  if (!src || bytes < 0 || bytes > (int)EDR_BR_STR_LONG || s_field_crypto.key_state != 1) return 0;
+  if (encrypt && RAND_bytes(dst, 12) != 1) return 0;
+  const uint8_t *iv = encrypt ? dst : src, *input = encrypt ? src : iv + 12;
+  uint8_t *out = encrypt ? dst + 12 : dst;
+  EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+  int len = 0;
+  int ok = ctx && EVP_CipherInit_ex(ctx, EVP_aes_256_gcm(), NULL, s_field_crypto.key, iv, encrypt) == 1 &&
+      EVP_CipherUpdate(ctx, NULL, &len, aad, EDR_SHA256_DIGEST_LEN) == 1 &&
+      EVP_CipherUpdate(ctx, out, &len, input, bytes) == 1 && len == bytes &&
+      (encrypt || EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16, (void *)(input + bytes)) == 1) &&
+      EVP_CipherFinal_ex(ctx, out + bytes, &len) == 1 && !len &&
+      (!encrypt || EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, out + bytes) == 1);
+  EVP_CIPHER_CTX_free(ctx);
+  return ok;
+}
+
+/* Preserve v1's exact AAD when key_id is NULL. A pooled reference always
+ * authenticates the content address and its own event-specific suffix. */
 static int p0_script_crypt(int encrypt, const EdrAlertWindowQuery *scope, const char *owner,
-                           const P0ScriptRef *ref, const void *src, int n, uint8_t *dst) {
-  int bytes = encrypt ? n : n - 28;
-  if (!src || bytes < 1 || bytes >= (int)EDR_BR_STR_LONG || s_field_crypto.key_state != 1) return 0;
+                           const P0ScriptRef *ref, const uint8_t *key_id,
+                           const void *src, int bytes, uint8_t *dst) {
+  if (bytes < (key_id ? 0 : 1) || bytes >= (int)EDR_BR_STR_LONG) return 0;
   EdrSha256Ctx hash;
   uint8_t aad[EDR_SHA256_DIGEST_LEN];
   edr_sha256_init(&hash);
-  candidate_digest_text(&hash, "edr.p0-script.v1");
+  candidate_digest_text(&hash, key_id ? "edr.p0-script.cas.ref.v1" : "edr.p0-script.v1");
   candidate_digest_text(&hash, scope->tenant_id);
   candidate_digest_text(&hash, scope->endpoint_id);
   candidate_digest_text(&hash, owner);
@@ -126,31 +144,15 @@ static int p0_script_crypt(int encrypt, const EdrAlertWindowQuery *scope, const 
   candidate_digest_text(&hash, ref->fact);
   candidate_digest_u64(&hash, (uint64_t)ref->at);
   candidate_digest_u64(&hash, (uint64_t)bytes);
+  if (key_id) edr_sha256_update(&hash, key_id, EDR_SHA256_DIGEST_LEN);
   edr_sha256_final(&hash, aad);
-  if (encrypt && RAND_bytes(dst, 12) != 1) return 0;
-  const uint8_t *iv = encrypt ? dst : src, *input = encrypt ? src : iv + 12;
-  uint8_t *out = encrypt ? dst + 12 : dst;
-  EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
-  int len = 0;
-  int ok = ctx && EVP_CipherInit_ex(ctx, EVP_aes_256_gcm(), NULL, s_field_crypto.key, iv, encrypt) == 1 &&
-      EVP_CipherUpdate(ctx, NULL, &len, aad, sizeof(aad)) == 1 &&
-      EVP_CipherUpdate(ctx, out, &len, input, bytes) == 1 && len == bytes &&
-      (encrypt || EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16, (void *)(input + bytes)) == 1) &&
-      EVP_CipherFinal_ex(ctx, out + bytes, &len) == 1 && !len &&
-      (!encrypt || EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, out + bytes) == 1);
-  EVP_CIPHER_CTX_free(ctx);
-  if (ok && !encrypt) {
-    out[bytes] = 0;
-    const char *text = (const char *)out;
-    ok = !memchr(out, 0, (size_t)bytes) && edr_utf8_text_valid(text, (size_t)bytes) &&
-        strncmp(text, "enc:v1:", 7) && strcmp(text, "[ENCRYPTED_INTEGRITY_ERROR]") &&
-        strcmp(text, "[ENCRYPTED_CRYPTO_UNAVAILABLE]");
-  }
-  return ok;
+  return p0_script_box(encrypt, aad, src, bytes, dst);
 }
 
+#include "p0_script_cas.inc"
+
 static int p0_script_store_one(const EdrBehaviorRecord *r, const char *owner, int first,
-                               const PreparedContextArtifacts *post) {
+                               const PreparedContextArtifacts *post, int shared, int *added) {
   /* Only a newly committed edge may acquire a body. A replay can detect a
    * conflict but never fill an old gap or replace an earlier observation. */
   static const char sql[] =
@@ -192,12 +194,14 @@ static int p0_script_store_one(const EdrBehaviorRecord *r, const char *owner, in
   copy_s(ref.fact, sizeof(ref.fact), fid);
   int exists = sqlite3_column_type(st, 3) != SQLITE_NULL;
   if (exists) {
+    if (sqlite3_column_int(st, 4)) { ok = 1; goto done; }
     uint8_t plain[EDR_BR_STR_LONG];
-    int same = sqlite3_column_int(st, 4) == 0 && sqlite3_column_type(st, 3) == SQLITE_BLOB &&
-        p0_script_crypt(0, &scope, owner, &ref, sqlite3_column_blob(st, 3), sqlite3_column_bytes(st, 3), plain) &&
-        !strcmp((char *)plain, r->script_snippet);
+    int opened = sqlite3_column_type(st, 3) == SQLITE_BLOB &&
+        p0_script_open(&scope, owner, &ref, sqlite3_column_blob(st, 3), sqlite3_column_bytes(st, 3), plain);
+    int same = opened && !strcmp((char *)plain, r->script_snippet);
     OPENSSL_cleanse(plain, sizeof(plain));
-    if (same || sqlite3_column_int(st, 4)) { ok = 1; goto done; }
+    if (!opened) goto done; /* Only authenticated bytes can establish a conflict. */
+    if (same) { ok = 1; goto done; }
   } else if (!first) { ok = 1; goto done; }
   if (sqlite3_step(st) != SQLITE_DONE) goto done;
   sqlite3_finalize(st); st = NULL;
@@ -213,11 +217,18 @@ static int p0_script_store_one(const EdrBehaviorRecord *r, const char *owner, in
   if (!exists) {
     uint8_t sealed[EDR_BR_STR_LONG + 28];
     int n = (int)strlen(r->script_snippet);
-    if (!p0_script_crypt(1, &scope, owner, &ref, r->script_snippet, n, sealed) ||
-        sqlite3_bind_blob(st, 3, sealed, n + 28, SQLITE_TRANSIENT) != SQLITE_OK ||
+    int size = p0_script_seal(&scope, owner, &ref, r->script_snippet, n, shared, sealed);
+    if (!size || sqlite3_bind_blob(st, 3, sealed, size, SQLITE_TRANSIENT) != SQLITE_OK ||
         sqlite3_bind_int(st, 4, !post) != SQLITE_OK) goto done;
+    if (sqlite3_step(st) != SQLITE_DONE) goto done;
+    ok = 1;
+    if (sqlite3_changes(s_db)) {
+      *added = 1;
+      if (shared) ok = p0_cas_save(&scope, sealed + P0_CAS_MARK, r->script_snippet, shared);
+    }
+  } else {
+    ok = sqlite3_step(st) == SQLITE_DONE;
   }
-  ok = sqlite3_step(st) == SQLITE_DONE;
 done:
   sqlite3_finalize(st);
   return ok;
@@ -238,7 +249,10 @@ static void p0_script_capture_locked(const EdrBehaviorRecord *r, const char *tri
   if (!trigger && !p0_script_has_owner(candidates, count)) return;
   /* Never run pressure retirement or use reserved headroom to admit an
    * optional supplement. One bounded transaction per source, not per owner. */
-  const uint64_t work = 32768u + 8192u * (count + 1u);
+  const char *mode = getenv("EDR_P0_SCRIPT_CAS");
+  int cas = mode && !strcmp(mode, "1");
+  int shared = cas ? p0_cas_prefix(r->script_snippet, (int)strlen(r->script_snippet)) : 0;
+  const uint64_t work = (shared ? 65536u : 32768u) + 8192u * (count + 1u);
   if (db_size_over_limit() != 0 ||
       edr_storage_add_bytes(edr_storage_add_bytes(s_status.db_bytes, s_status.wal_bytes), work) >
           sqlite_capacity_live_target() || !sqlite_database_write_allow(work) ||
@@ -255,17 +269,23 @@ static void p0_script_capture_locked(const EdrBehaviorRecord *r, const char *tri
       "CREATE TRIGGER IF NOT EXISTS p0_script_evidence_retire AFTER DELETE ON p0_candidates "
       "BEGIN DELETE FROM p0_script_evidence WHERE candidate_id=OLD.candidate_id; END;");
   }
-  if (ok && trigger) ok = p0_script_store_one(r, trigger, first, NULL);
+  int inserted = 0;
+  if (ok && shared) ok = p0_cas_schema();
+  if (ok && trigger) ok = p0_script_store_one(r, trigger, first, NULL, shared, &inserted);
   for (uint32_t i = 0; ok && i < count; ++i) {
     int added = 0;
     for (uint32_t j = 0; j < post->ref_count; ++j) {
       if (post->refs[j].candidate_index == i) { added = !post->refs[j].prior_fact; break; }
     }
-    ok = p0_script_store_one(r, candidates[i], added, post);
+    ok = p0_script_store_one(r, candidates[i], added, post, shared, &inserted);
   }
-  if (!ok || sqlite_live_size_over_limit(sqlite_capacity_live_target()) != 0 || exec_sql("COMMIT;")) {
+  int budget = ok && cas && inserted ? p0_cas_generation_budget(r) : 1;
+  if (!ok || budget != 1 || sqlite_live_size_over_limit(sqlite_capacity_live_target()) != 0 || exec_sql("COMMIT;")) {
     if (!sqlite3_get_autocommit(s_db)) sqlite_fence_failed_rollback("P0 script supplement");
-    set_error("P0 script supplement write failed; original context retained");
+    if (!budget) {
+      ++s_status.db_budget_dropped;
+      set_error("P0 script process budget exceeded; original context retained");
+    } else set_error("P0 script supplement write failed; original context retained");
   }
 #else
   (void)r; (void)trigger; (void)first; (void)candidates; (void)count; (void)post;
@@ -317,7 +337,7 @@ static int p0_script_rows_locked(const EdrOrdinaryHistoryPageQuery *page, AlertW
     bind_text(st, 1, read->owner); bind_text(st, 2, ref->fact);
     if (sqlite3_step(st) != SQLITE_ROW || sqlite3_column_type(st, 0) != SQLITE_BLOB ||
         sqlite3_column_type(st, 1) != SQLITE_INTEGER || sqlite3_column_int(st, 1) != 0 ||
-        !p0_script_crypt(0, &frozen, read->owner, ref, sqlite3_column_blob(st, 0), sqlite3_column_bytes(st, 0), plain) ||
+        !p0_script_open(&frozen, read->owner, ref, sqlite3_column_blob(st, 0), sqlite3_column_bytes(st, 0), plain) ||
         sqlite3_step(st) != SQLITE_DONE || sqlite3_reset(st) != SQLITE_OK) goto done;
     cJSON *row = cJSON_CreateObject();
     rc = EDR_PARENT_CONTEXT_ERROR_STORAGE;
