@@ -330,10 +330,79 @@ static int history_v2_exists(const char *path) {
   return 1;
 }
 
+/* Prime the real worker before releasing the held command. A cold initial
+ * scan that already sees the terminal would hide the wait for the next poll. */
+static void history_delivery_start(void) {
+  EdrCommandDeliveryHealth health;
+  edr_command_poll_reliable_delivery();
+  do {
+    assert(edr_monotonic_ns() < replay_deadline_ns);
+    replay_pause();
+    edr_command_get_delivery_health(&health);
+  } while (!health.poll_count);
+  for (int i = 0; i < 10; ++i) replay_pause();
+}
+
+/* Without a transport the first real attempt must leave a durable retry.
+ * Do not report a successful network receipt in this offline regression. */
+static void history_delivery_retry(EdrCommandStateRecord *r) {
+  char id[sizeof(r->command_id)];
+  strcpy(id, r->command_id);
+  uint64_t end = edr_monotonic_ns() + UINT64_C(2000000000);
+  do {
+    assert(edr_monotonic_ns() < end);
+    replay_pause();
+    assert(edr_command_state_begin(id, EDR_ORDINARY_HISTORY_COMMAND, NULL, NULL, r) ==
+           EDR_COMMAND_STATE_BEGIN_DUP_FINAL);
+  } while (!r->report_attempts);
+  assert(r->report_pending && !r->report_policy_held && r->report_attempts == 1 &&
+         r->report_next_retry_unix_ms > r->report_last_failure_unix_ms);
+}
+
+/* The post-ACK ledger entry omits the original completion time. Observe it
+ * only on the exact request accepted by the production durable owner. */
+static const char *history_delivery_id;
+static int64_t history_delivery_finished;
+static int history_delivery_validator(const char *tenant, const char *endpoint,
+                                      const void *body, size_t len) {
+  int rc = edr_command_state_result_authorized(tenant, endpoint, body, len);
+  if (rc == 1) {
+    cJSON *root = cJSON_ParseWithLength(body, len);
+    const cJSON *result = cJSON_GetObjectItemCaseSensitive(root, "result");
+    assert(!strcmp(fixture_string(result, "command_id"), history_delivery_id));
+    double finished = cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(result, "finished_unix_ms"));
+    assert(finished > 0 && finished < 9007199254740992.0 && finished == (double)(int64_t)finished);
+    history_delivery_finished = (int64_t)finished;
+    cJSON_Delete(root);
+  }
+  return rc;
+}
+
+static EdrCommandStateRecord *history_delivery_result(const char *id, const char *name,
+                                                       EdrSoarCommandMeta *meta) {
+  history_delivery_id = id;
+  edr_egress_set_command_result_validator(history_delivery_validator);
+  history_delivery_start();
+  replay_held_command(id, meta);
+  EdrCommandStateRecord *r = calloc(1, sizeof(*r));
+  do {
+    assert(edr_monotonic_ns() < replay_deadline_ns);
+    replay_pause();
+    assert(r && edr_command_state_begin(id, name, meta, NULL, r) == EDR_COMMAND_STATE_BEGIN_DUP_FINAL);
+    assert(r->execution_status == 1 && !r->exit_code && !r->report_attempts && !r->report_last_error[0]);
+    assert(!r->report_pending || !r->report_policy_held);
+  } while (r->report_pending);
+  assert(edr_command_delivery_shutdown_timeout(3000));
+  edr_egress_set_command_result_validator(edr_command_state_result_authorized);
+  assert(history_delivery_finished > 0);
+  r->result_finished_unix_ms = history_delivery_finished;
+  return r;
+}
+
 /* One Go-signed command per process. Export the exact durable detail only
  * after the loopback receiver has acknowledged it and the ledger is updated. */
 static void history_v2_signed_input(void (*seed)(EdrBehaviorRecord *, const EdrConfig *, int64_t,
-                                                uint32_t, uint64_t, uint64_t)) {
+                                                uint32_t, uint64_t, uint64_t), int use_delivery) {
   char wire[16384], raw[4097];
   cJSON *job = fixture_object("history-envelope.json", wire, sizeof(wire));
   cJSON *request = fixture_object("payload.json", raw, sizeof(raw));
@@ -341,6 +410,7 @@ static void history_v2_signed_input(void (*seed)(EdrBehaviorRecord *, const EdrC
   int first = cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(cursor, "consumed")) == 0;
   const char *selection = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(cursor, "selection"));
   int scripts = selection && !strcmp(selection, "p0_script_v1");
+  assert(!use_delivery || scripts);
   if (scripts) {
     /* Created by the isolated native 4104 writer. Never seed a substitute. */
     assert(history_v2_exists("ps4104-cache.db"));
@@ -371,9 +441,10 @@ static void history_v2_signed_input(void (*seed)(EdrBehaviorRecord *, const EdrC
     seed(r, &cfg, t, 105, 10234, UINT64_C(133000000000000111));
     free(r);
   }
-  EdrCommandStateRecord *r = go_fixture_result(id, name, &meta);
+  EdrCommandStateRecord *r = use_delivery ? history_delivery_result(id, name, &meta) :
+                                           go_fixture_result(id, name, &meta);
   if (!first && !scripts) history_v2_status(0, 1);
-  post_go_fixture(r, &meta);
+  if (!use_delivery) post_go_fixture(r, &meta);
   assert(edr_command_executor_shutdown_timeout(1000));
   edr_local_evidence_cache_close();
   edr_command_bind_config(NULL);
@@ -792,8 +863,16 @@ static void history_native_script(const char *mode, int64_t issued) {
   EdrCommandStateRecord *record = calloc(1, sizeof(*record));
   assert(key && record);
   start_replay_executor();
-  if (scripts && paged && !strcmp(mode, "lab-4104-A")) history_script_rejections(key, request, t, record);
+  int offline = scripts && paged && !strcmp(mode, "lab-4104-A");
+  char rejected[sizeof(record->command_id)];
+  if (offline) {
+    assert(!edr_ingest_http_configured());
+    history_delivery_start();
+    history_script_rejections(key, request, t, record);
+    strcpy(rejected, record->command_id);
+  }
   cJSON *receipt = history_v2_run(key, request, issued, expected, export_page, NULL, record);
+  if (offline) history_delivery_retry(record);
   if (paged) {
     if (scripts) history_script_projection(receipt, record);
     /* Escaped whitespace forces the post-alert observation onto a second
@@ -812,6 +891,18 @@ static void history_native_script(const char *mode, int64_t issued) {
     edr_local_evidence_cache_close();
     assert(!edr_local_evidence_cache_open(path, 16, 24));
     receipt = history_v2_run(key, request, history_pilot_now_ms(), 0, 2, NULL, record);
+    if (offline) {
+      history_delivery_retry(record);
+      assert(edr_command_delivery_shutdown_timeout(1000));
+      EdrCommandDeliveryHealth health;
+      edr_command_get_delivery_health(&health);
+      assert(health.poll_count == 1 && !health.upload_attempted);
+      EdrCommandStateRecord *other = calloc(1, sizeof(*other));
+      assert(other && edr_command_state_begin(rejected, EDR_ORDINARY_HISTORY_COMMAND, NULL, NULL,
+             other) == EDR_COMMAND_STATE_BEGIN_DUP_FINAL);
+      assert(other->report_pending && other->exit_code == 6 && !other->report_attempts);
+      free(other);
+    }
     assert(cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(receipt, "rows")) == 1);
   }
   if (!expected) {

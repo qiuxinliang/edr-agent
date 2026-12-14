@@ -532,7 +532,8 @@ done:
   return out;
 }
 
-static void soar_emit_ex_policy(const char *cmd_id, const EdrSoarCommandMeta *sm,
+/* True only for a successful, reportable terminal persisted in the outbox. */
+static int soar_emit_ex_policy(const char *cmd_id, const EdrSoarCommandMeta *sm,
                                 EdrCommandExecutionStatus st, int exit_code,
                                 const char *detail, const char *response_status,
                                 const char *artifacts,
@@ -604,7 +605,7 @@ static void soar_emit_ex_policy(const char *cmd_id, const EdrSoarCommandMeta *sm
     }
     free(raw);
     free(err);
-    return;
+    return 0;
   }
   persist_detail = detail_json;
   int report_pending = command_should_report(cmd_id, s_active_command_type, sm, (int)st, exit_code);
@@ -624,23 +625,24 @@ static void soar_emit_ex_policy(const char *cmd_id, const EdrSoarCommandMeta *sm
   free(raw);
   free(err);
   free(detail_json);
+  return state_rc == 0 && report_pending && st == EdrCmdExecOk && !exit_code;
 }
 
 #ifdef __linux__
 #include "listener_summary_linux.h"
 #endif
 
-static void soar_emit_ex(const char *cmd_id, const EdrSoarCommandMeta *sm,
+static int soar_emit_ex(const char *cmd_id, const EdrSoarCommandMeta *sm,
                          EdrCommandExecutionStatus st, int exit_code,
                          const char *detail, const char *response_status,
                          const char *artifacts) {
-  soar_emit_ex_policy(cmd_id, sm, st, exit_code, detail, response_status,
-                      artifacts, 0);
+  return soar_emit_ex_policy(cmd_id, sm, st, exit_code, detail, response_status,
+                             artifacts, 0);
 }
 
-static void soar_emit(const char *cmd_id, const EdrSoarCommandMeta *sm, EdrCommandExecutionStatus st,
-                      int exit_code, const char *detail) {
-  soar_emit_ex(cmd_id, sm, st, exit_code, detail, NULL, NULL);
+static int soar_emit(const char *cmd_id, const EdrSoarCommandMeta *sm, EdrCommandExecutionStatus st,
+                     int exit_code, const char *detail) {
+  return soar_emit_ex(cmd_id, sm, st, exit_code, detail, NULL, NULL);
 }
 
 static int parse_json_string_field(const uint8_t *p, size_t len, const char *key,
@@ -3899,6 +3901,8 @@ static void do_rtq_query(const char *cmd_id, const uint8_t *pl, size_t len, cons
   soar_emit(cmd_id, sm, EdrCmdExecOk, 0, detail);
 }
 
+static void command_delivery_notify_script_page(const char *id);
+
 static void do_private_window_query(const char *id, const uint8_t *payload, size_t len,
                                     const EdrSoarCommandMeta *meta, const char *type) {
   const int history = !strcmp(type, EDR_ORDINARY_HISTORY_COMMAND);
@@ -3983,7 +3987,8 @@ static void do_private_window_query(const char *id, const uint8_t *payload, size
   ++s_handled;
   ++s_exec_ok;
   audit_both(id, history ? "ordinary history page complete" : "alert window query complete");
-  soar_emit(id, meta, EdrCmdExecOk, 0, detail);
+  if (soar_emit(id, meta, EdrCmdExecOk, 0, detail) && page.p0_script_v1)
+    command_delivery_notify_script_page(id);
   return;
 rejected:
   cJSON_Delete(request);
@@ -5660,10 +5665,12 @@ static int command_outbox_should_report(const EdrCommandStateRecord *record) {
                                record->execution_status, record->exit_code);
 }
 
-static void flush_command_result_outbox(void) {
-  EdrCommandStateRecord *pending = calloc(16u, sizeof(*pending));
+enum { RESULT_BATCH = 16 };
+
+static void flush_command_result_outbox(EdrCommandResultSelector selector) {
+  EdrCommandStateRecord *pending = calloc(RESULT_BATCH, sizeof(*pending));
   if (!pending) { audit_both("", "command result flush allocation failed; durable results retained"); return; }
-  int n = edr_command_state_collect_pending_filtered(pending, 16u, command_outbox_should_report);
+  int n = edr_command_state_collect_pending_filtered(pending, RESULT_BATCH, selector);
   if (n <= 0) { free(pending); return; }
   for (int i = 0; i < n; i++) {
     EdrSoarCommandMeta sm;
@@ -6082,7 +6089,7 @@ static void command_delivery_run_once(void) {
   delivery_health_unlock();
   if (result_due) {
     step_start = command_monotonic_ms();
-    flush_command_result_outbox();
+    flush_command_result_outbox(command_outbox_should_report);
     result_ms = command_elapsed_ms_u32(step_start);
     int64_t next_flush_ms = 0;
     if (pressure) {
@@ -6130,16 +6137,128 @@ enum {
 #ifdef _WIN32
 static HANDLE s_delivery_thread;
 static SRWLOCK s_delivery_thread_mu = SRWLOCK_INIT;
+static CONDITION_VARIABLE s_delivery_wake = CONDITION_VARIABLE_INIT;
 static LONG s_delivery_thread_state;
 static volatile LONG s_delivery_thread_stop;
 static volatile LONG s_delivery_thread_exited;
 
+static void delivery_lock(void) { AcquireSRWLockExclusive(&s_delivery_thread_mu); }
+static void delivery_unlock(void) { ReleaseSRWLockExclusive(&s_delivery_thread_mu); }
+static void delivery_signal(void) { WakeConditionVariable(&s_delivery_wake); }
+static void delivery_wait(uint32_t ms) {
+  (void)SleepConditionVariableSRW(&s_delivery_wake, &s_delivery_thread_mu, ms, 0);
+}
+#else
+static pthread_t s_delivery_thread;
+static pthread_mutex_t s_delivery_thread_mu = PTHREAD_MUTEX_INITIALIZER;
+static int s_delivery_thread_state;
+static int s_delivery_thread_stop;
+static int s_delivery_thread_exited;
+
+static void delivery_lock(void) { pthread_mutex_lock(&s_delivery_thread_mu); }
+static void delivery_unlock(void) { pthread_mutex_unlock(&s_delivery_thread_mu); }
+#ifdef __APPLE__
+static pthread_cond_t s_delivery_wake = PTHREAD_COND_INITIALIZER;
+static void delivery_signal(void) { pthread_cond_signal(&s_delivery_wake); }
+static void delivery_wait(uint32_t ms) {
+  struct timespec delay = {ms / 1000u, (long)(ms % 1000u) * 1000000L};
+  (void)pthread_cond_timedwait_relative_np(&s_delivery_wake, &s_delivery_thread_mu, &delay);
+}
+#else
+static pthread_cond_t s_delivery_wake;
+static int s_delivery_wake_ready;
+static void delivery_init_wait(void) {
+  if (s_delivery_wake_ready) return;
+  pthread_condattr_t attr;
+  if (pthread_condattr_init(&attr) == 0) {
+    s_delivery_wake_ready = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0 &&
+                            pthread_cond_init(&s_delivery_wake, &attr) == 0;
+    pthread_condattr_destroy(&attr);
+  }
+  if (!s_delivery_wake_ready)
+    audit_both("command_delivery", "monotonic wake unavailable; retaining periodic delivery");
+}
+static void delivery_signal(void) {
+  if (s_delivery_wake_ready) pthread_cond_signal(&s_delivery_wake);
+}
+static void delivery_wait(uint32_t ms) {
+  struct timespec ts;
+  if (!s_delivery_wake_ready || clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+    delivery_unlock();
+    usleep(ms * 1000u);
+    delivery_lock();
+    return;
+  }
+  ts.tv_nsec += (long)ms * 1000000L;
+  ts.tv_sec += ts.tv_nsec / 1000000000L;
+  ts.tv_nsec %= 1000000000L;
+  (void)pthread_cond_timedwait(&s_delivery_wake, &s_delivery_thread_mu, &ts);
+}
+#endif
+#endif
+
+/* Only hints for a first attempt. When stopped, throttled or full, the same
+ * durable outbox is still serviced by the normal poll. No receipt lives here. */
+typedef struct {
+  unsigned count;
+  char ids[RESULT_BATCH][sizeof(((EdrCommandStateRecord *)0)->command_id)];
+} ScriptPageHints;
+static ScriptPageHints s_ready_pages;     /* guarded by s_delivery_thread_mu */
+static ScriptPageHints s_delivery_pages;  /* delivery worker only */
+
+static void command_delivery_notify_script_page(const char *id) {
+  delivery_lock();
+  if (s_delivery_thread_state == COMMAND_DELIVERY_RUNNING && s_ready_pages.count < RESULT_BATCH &&
+      strlen(id) < sizeof(s_ready_pages.ids[0])) {
+    strcpy(s_ready_pages.ids[s_ready_pages.count++], id);
+    if (s_ready_pages.count == 1) delivery_signal();
+  }
+  delivery_unlock();
+}
+
+static int command_first_script_attempt(const EdrCommandStateRecord *r) {
+  if (r->report_attempts || r->report_next_retry_unix_ms || r->report_policy_held ||
+      r->execution_status != EdrCmdExecOk || r->exit_code ||
+      strcmp(r->command_type, EDR_ORDINARY_HISTORY_COMMAND)) return 0;
+  for (unsigned i = 0; i < s_delivery_pages.count; ++i)
+    if (!strcmp(r->command_id, s_delivery_pages.ids[i])) return command_outbox_should_report(r);
+  return 0;
+}
+
+static void command_delivery_loop(void) {
+  uint64_t poll_at = 0, pages_at = 0;
+  delivery_lock();
+  while (!s_delivery_thread_stop) {
+    uint64_t now = command_monotonic_ms();
+    if (!now || now >= poll_at) {
+      delivery_unlock();
+      command_delivery_run_once();
+      poll_at = command_monotonic_ms() + 1000u;
+      delivery_lock();
+      if (!now && !s_delivery_thread_stop) delivery_wait(1000u);
+    } else if (s_ready_pages.count && now >= pages_at) {
+      s_delivery_pages = s_ready_pages;
+      s_ready_pages.count = 0;
+      delivery_unlock();
+      if (!edr_resource_preprocess_throttle_active())
+        flush_command_result_outbox(command_first_script_attempt);
+      /* Coalesce bursts without moving the periodic poll or waking unrelated
+       * uploads, control ACKs, executor work or retries. */
+      pages_at = command_monotonic_ms() + 100u;
+      delivery_lock();
+    } else {
+      uint64_t due = s_ready_pages.count && pages_at < poll_at ? pages_at : poll_at;
+      delivery_wait((uint32_t)(due - now));
+    }
+  }
+  s_ready_pages.count = 0;
+  delivery_unlock();
+}
+
+#ifdef _WIN32
 static DWORD WINAPI command_delivery_thread_main(LPVOID unused) {
   (void)unused;
-  while (InterlockedCompareExchange(&s_delivery_thread_stop, 0, 0) == 0) {
-    command_delivery_run_once();
-    Sleep(1000u);
-  }
+  command_delivery_loop();
   InterlockedExchange(&s_delivery_thread_exited, 1);
   return 0;
 }
@@ -6160,22 +6279,9 @@ static void command_delivery_thread_start(void) {
   ReleaseSRWLockExclusive(&s_delivery_thread_mu);
 }
 #else
-static pthread_t s_delivery_thread;
-static pthread_mutex_t s_delivery_thread_mu = PTHREAD_MUTEX_INITIALIZER;
-static int s_delivery_thread_state;
-static int s_delivery_thread_stop;
-static int s_delivery_thread_exited;
-
 static void *command_delivery_thread_main(void *unused) {
   (void)unused;
-  for (;;) {
-    pthread_mutex_lock(&s_delivery_thread_mu);
-    int stop = s_delivery_thread_stop;
-    pthread_mutex_unlock(&s_delivery_thread_mu);
-    if (stop) break;
-    command_delivery_run_once();
-    usleep(1000000u);
-  }
+  command_delivery_loop();
   pthread_mutex_lock(&s_delivery_thread_mu);
   s_delivery_thread_exited = 1;
   pthread_mutex_unlock(&s_delivery_thread_mu);
@@ -6190,6 +6296,9 @@ static void command_delivery_thread_start(void) {
   }
   s_delivery_thread_stop = 0;
   s_delivery_thread_exited = 0;
+#ifndef __APPLE__
+  delivery_init_wait();
+#endif
   if (pthread_create(&s_delivery_thread, NULL, command_delivery_thread_main, NULL) == 0) {
     s_delivery_thread_state = COMMAND_DELIVERY_RUNNING;
   }
@@ -6213,6 +6322,7 @@ int edr_command_delivery_shutdown_timeout(uint32_t timeout_ms) {
     s_delivery_thread_state = COMMAND_DELIVERY_STOPPING;
   }
   InterlockedExchange(&s_delivery_thread_stop, 1);
+  delivery_signal();
   HANDLE thread = s_delivery_thread;
   ReleaseSRWLockExclusive(&s_delivery_thread_mu);
   DWORD wait_rc = thread ? WaitForSingleObject(thread, (DWORD)timeout_ms) : WAIT_OBJECT_0;
@@ -6238,6 +6348,7 @@ int edr_command_delivery_shutdown_timeout(uint32_t timeout_ms) {
     s_delivery_thread_state = COMMAND_DELIVERY_STOPPING;
   }
   s_delivery_thread_stop = 1;
+  delivery_signal();
   pthread_t thread = s_delivery_thread;
   pthread_mutex_unlock(&s_delivery_thread_mu);
 

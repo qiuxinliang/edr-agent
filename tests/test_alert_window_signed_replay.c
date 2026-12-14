@@ -47,6 +47,15 @@ static void start_replay_executor(void) {
   assert(edr_command_executor_start() == 0);
 }
 
+static void replay_pause(void) {
+#ifdef _WIN32
+  Sleep(5);
+#else
+  struct timespec delay = {0, 5000000L};
+  nanosleep(&delay, NULL);
+#endif
+}
+
 /* Hold the normal active-command identity across admission and policy changes.
  * Both manual and background replay must leave that durable inbox untouched. */
 static void replay_held_command(const char *id, const EdrSoarCommandMeta *meta) {
@@ -64,12 +73,7 @@ static void replay_held_command(const char *id, const EdrSoarCommandMeta *meta) 
       fprintf(stderr, "signed command did not reach its durable terminal: %s\n", id);
       assert(0);
     }
-#ifdef _WIN32
-    Sleep(5);
-#else
-    struct timespec delay = {0, 5000000L};
-    nanosleep(&delay, NULL);
-#endif
+    replay_pause();
   }
 }
 
@@ -509,7 +513,7 @@ static void signed_window_gap_detail(void) {
 int main(int argc, char **argv) {
 #ifdef EDR_TEST_HISTORY_SEGMENTS
   if (argc == 2 && !strcmp(argv[1], "--history-v2-signed-scripts")) {
-    history_v2_signed_input(history_script_seed);
+    history_v2_signed_input(history_script_seed, 0);
     return 0;
   }
   if (argc == 2 && !strcmp(argv[1], "--history-v2-script-pages")) {
@@ -571,8 +575,9 @@ int main(int argc, char **argv) {
     history_v2_edges();
     return 0;
   }
-  if (argc == 2 && !strcmp(argv[1], "--history-v2-signed-input")) {
-    history_v2_signed_input(history_v2_seed);
+  if (argc == 2 && (!strcmp(argv[1], "--history-v2-signed-input") ||
+                    !strcmp(argv[1], "--history-v2-signed-delivery"))) {
+    history_v2_signed_input(history_v2_seed, !strcmp(argv[1], "--history-v2-signed-delivery"));
     return 0;
   }
   if ((argc == 2 && (!strcmp(argv[1], "--history-v2") || !strcmp(argv[1], "--history-v2-receipts"))) ||
