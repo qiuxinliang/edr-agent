@@ -3987,7 +3987,7 @@ static void do_private_window_query(const char *id, const uint8_t *payload, size
   ++s_handled;
   ++s_exec_ok;
   audit_both(id, history ? "ordinary history page complete" : "alert window query complete");
-  if (soar_emit(id, meta, EdrCmdExecOk, 0, detail) && page.p0_script_v1)
+  if (soar_emit(id, meta, EdrCmdExecOk, 0, detail) && edr_ordinary_page_is_script(&page))
     command_delivery_notify_script_page(id);
   return;
 rejected:

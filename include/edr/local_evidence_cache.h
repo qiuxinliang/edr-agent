@@ -303,9 +303,9 @@ typedef struct {
  * Missing/empty stores are fresh installs. No cleanup or capacity change. */
 int edr_local_evidence_cache_startup_preflight(const char *path, uint32_t max_db_mb);
 
-/* Read-only snapshot. 0 = no pooled script dependency, 1 = incompatible
- * with an inline-only reader, -1 = unknown. Only 0 permits this rollback. */
-int edr_local_evidence_cache_script_rollback_preflight(const char *path);
+/* Read-only snapshot. Only 0 permits rollback. A CAS-aware target can
+ * consume pooled trigger bodies but still cannot read process originals. */
+int edr_local_evidence_cache_script_rollback_preflight(const char *path, int target_reads_cas);
 
 /* Finite, exclusive maintenance operation for the installed updater/operator.
  * The Agent must be stopped and the selected rollback binary must support
@@ -452,7 +452,13 @@ typedef struct {
   int edges_v1;
   /* Select only protected trigger and linked post scripts. Never use the ordinary table. */
   int p0_script_v1;
+  /* Signed process-create anchor. Only strictly later scripts may be returned. */
+  int p0_script_post_v1;
 } EdrOrdinaryHistoryPageQuery;
+
+static inline int edr_ordinary_page_is_script(const EdrOrdinaryHistoryPageQuery *page) {
+  return page->p0_script_v1 || page->p0_script_post_v1;
+}
 
 int edr_local_evidence_cache_query_ordinary_history_page_json(
     const EdrOrdinaryHistoryPageQuery *query, char *out, size_t cap);

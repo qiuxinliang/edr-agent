@@ -937,7 +937,8 @@ int main(int argc, char **argv) {
   edr_response_forensic_register_worker();
   if(argc>=2 && !strcmp(argv[1],EDR_FORENSIC_WORKER_ARG))
     return argc==3 ? edr_forensic_io_worker_main(argv[2]) : 2;
-  int script_rollback = argc >= 2 && !strcmp(argv[1], "--p0-script-rollback-preflight");
+  int target_reads_cas = argc >= 2 && !strcmp(argv[1], "--p0-post-rollback-preflight");
+  int script_rollback = target_reads_cas || (argc >= 2 && !strcmp(argv[1], "--p0-script-rollback-preflight"));
   if (script_rollback || (argc >= 2 && !strcmp(argv[1], "--baseline-rollback-preflight"))) {
     if (argc != 6 || strcmp(argv[2], "--config") || !argv[3][0] ||
         strcmp(argv[4], "--output") || !argv[5][0]) return 2;
@@ -956,7 +957,7 @@ int main(int argc, char **argv) {
 #else
         if (path && path[0] == '/')
 #endif
-          rc = edr_local_evidence_cache_script_rollback_preflight(path);
+          rc = edr_local_evidence_cache_script_rollback_preflight(path, target_reads_cas);
       }
     }
     edr_config_free_heap(&cfg);

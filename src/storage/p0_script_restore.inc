@@ -41,7 +41,10 @@ static int p0_restore_room(uint64_t cap, uint64_t wal) {
 }
 
 static int p0_restore_ref(const EdrAlertWindowQuery *scope, const char *owner, const P0ScriptRef *ref) {
-  uint8_t plain[EDR_BR_STR_LONG], verify[EDR_BR_STR_LONG], sealed[EDR_BR_STR_LONG + 28], key[32];
+  uint8_t preview[EDR_BR_STR_LONG], verify[EDR_BR_STR_LONG], sealed[EDR_BR_STR_LONG + 28], key[32];
+  size_t cap = ref->process_post ? EDR_PS4104_ORIGINAL_MAX + 1u : sizeof(preview);
+  uint8_t *plain = ref->process_post ? malloc(cap) : preview;
+  if (!plain) return 0;
   sqlite3_stmt *get = NULL, *write = NULL;
   int ok = 0, pooled = 0;
   if (sqlite3_prepare_v2(s_db, "SELECT body,conflict FROM p0_script_evidence "
@@ -51,7 +54,7 @@ static int p0_restore_ref(const EdrAlertWindowQuery *scope, const char *owner, c
       sqlite3_step(get) != SQLITE_ROW || sqlite3_column_type(get, 0) != SQLITE_BLOB ||
       sqlite3_column_type(get, 1) != SQLITE_INTEGER || sqlite3_column_int64(get, 1) ||
       !p0_script_open(scope, owner, ref, sqlite3_column_blob(get, 0), sqlite3_column_bytes(get, 0),
-                      plain, &pooled)) goto done;
+                      plain, cap, &pooled)) goto done;
   if (!pooled) { ok = sqlite3_step(get) == SQLITE_DONE; goto done; }
   memcpy(key, (const uint8_t *)sqlite3_column_blob(get, 0) + P0_CAS_MARK, sizeof(key));
   int n = (int)strlen((char *)plain);
@@ -80,7 +83,8 @@ static int p0_restore_ref(const EdrAlertWindowQuery *scope, const char *owner, c
 done:
   sqlite3_finalize(get);
   sqlite3_finalize(write);
-  OPENSSL_cleanse(plain, sizeof(plain));
+  OPENSSL_cleanse(plain, cap);
+  if (ref->process_post) free(plain);
   OPENSSL_cleanse(verify, sizeof(verify));
   return ok;
 }
@@ -111,11 +115,14 @@ static int p0_restore_owner(sqlite3_stmt *st, uint64_t until) {
   sqlite_u64_decimal(q.process_creation_filetime_100ns, read.birth);
   read.scripts = calloc(1, sizeof(*read.scripts));
   if (!read.scripts || !parent_context_scope_text(q.source_event_id, EDR_BR_ID_LEN)) goto done;
-  read.scripts->count = 1;
+  uint32_t type;
+  if (!parent_context_number(bundle, "type", &type)) goto done;
+  read.scripts->process_post = type == EDR_EVENT_PROCESS_CREATE;
+  read.scripts->count = !read.scripts->process_post;
   if (window_read_owner(&read) || !read.owner[0] || strcmp(read.owner, owner) ||
       window_check_projection(&read)) goto done;
   q.until_ns = read.last_ns;
-  if (window_read_post(&read) || read.scan_limited || !read.scripts->refs[0].fact[0]) goto done;
+  if (window_read_post(&read) || read.scan_limited || !read.scripts->anchor_seen || !read.scripts->count) goto done;
   for (unsigned i = 0; i < read.scripts->count; ++i) {
     const P0ScriptRef *ref = &read.scripts->refs[i];
     for (unsigned j = 0; j < i; ++j)

@@ -1865,7 +1865,7 @@ static int edr_agent_capability_manifest_json(const EdrAgent *agent,
              history_ready ? EDR_ORDINARY_HISTORY_COMMAND : EDR_P0_SCRIPT_ONLY_CAPABILITY,
              history_ready && !evidence_status->ordinary_history_open ? "idle" : "healthy",
              history_ready ? ",\"history_edges_v1\":true" : "",
-             evidence_status->p0_script_available ? ",\"p0_script_v1\":true,\"p0_script_trigger_v1\":true" : "");
+             evidence_status->p0_script_available ? ",\"p0_script_v1\":true,\"p0_script_trigger_v1\":true,\"p0_script_post_v1\":true" : "");
   }
   char agent_update_script[4096];
   EdrAgentUpdateRuntimeInfo agent_update_info;

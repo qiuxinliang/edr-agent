@@ -1,4 +1,6 @@
 #include "edr/behavior_record.h"
+#include "edr/utf8_text.h"
+#include <stdlib.h>
 
 #include <ctype.h>
 #include <stdio.h>
@@ -8,8 +10,101 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <pthread.h>
 #include <unistd.h>
 #endif
+
+/* The event bus has fixed-size slots. Keep originals only while their
+ * authenticated collector observations are queued, never in previews,
+ * snapshots, serialized records, or a PID-addressable history. */
+typedef struct {
+  uint32_t ticket, pid;
+  uint64_t key, birth, first_ns, last_ns;
+  size_t length;
+  char *bytes;
+} Ps4104Original;
+
+#define PS4104_IN_FLIGHT 16u
+static Ps4104Original originals[PS4104_IN_FLIGHT];
+static uint32_t last_ticket;
+#ifdef _WIN32
+static SRWLOCK original_lock = SRWLOCK_INIT;
+static void originals_lock(void) { AcquireSRWLockExclusive(&original_lock); }
+static void originals_unlock(void) { ReleaseSRWLockExclusive(&original_lock); }
+#else
+static pthread_mutex_t original_lock = PTHREAD_MUTEX_INITIALIZER;
+static void originals_lock(void) { pthread_mutex_lock(&original_lock); }
+static void originals_unlock(void) { pthread_mutex_unlock(&original_lock); }
+#endif
+
+uint32_t edr_behavior_stage_ps4104(uint32_t pid, uint64_t key, uint64_t birth,
+                                   uint64_t first_ns, uint64_t last_ns,
+                                   const char *text, size_t len) {
+  uint32_t ticket = 0;
+  if (!pid || !key || !birth || !first_ns || first_ns > last_ns || last_ns > INT64_MAX ||
+      !len || len > EDR_PS4104_ORIGINAL_MAX || !edr_utf8_text_valid(text, len)) return 0;
+  originals_lock();
+  /* A ticket is never reused, even after the corresponding slot is freed. */
+  for (size_t i = 0; i < PS4104_IN_FLIGHT && last_ticket < UINT32_MAX; ++i) {
+    Ps4104Original *p = &originals[i];
+    if (p->ticket) continue;
+    p->bytes = malloc(len + 1u);
+    if (!p->bytes) break;
+    memcpy(p->bytes, text, len);
+    p->bytes[len] = '\0';
+    p->length = len;
+    p->pid = pid;
+    p->key = key;
+    p->birth = birth;
+    p->first_ns = first_ns;
+    p->last_ns = last_ns;
+    p->ticket = ticket = ++last_ticket;
+    break;
+  }
+  originals_unlock();
+  return ticket;
+}
+
+char *edr_behavior_copy_ps4104(const EdrBehaviorRecord *r, uint64_t *first_ns, size_t *len) {
+  char *copy = NULL;
+  if (!first_ns || !len) return NULL;
+  *first_ns = 0;
+  *len = 0;
+  if (!r || r->type != EDR_EVENT_SCRIPT_POWERSHELL || !r->ps4104_ticket ||
+      strcmp(r->process_generation_source, "process_tree_cache_verified")) return NULL;
+  originals_lock();
+  for (size_t i = 0; i < PS4104_IN_FLIGHT; ++i) {
+    const Ps4104Original *p = &originals[i];
+    if (p->ticket != r->ps4104_ticket) continue;
+    if (p->pid != r->pid || p->key != r->process_start_key ||
+        p->birth != r->process_creation_filetime_100ns ||
+        p->last_ns != (uint64_t)r->event_time_ns) break;
+    copy = malloc(p->length + 1u);
+    if (copy) {
+      memcpy(copy, p->bytes, p->length + 1u);
+      *first_ns = p->first_ns;
+      *len = p->length;
+    }
+    break;
+  }
+  originals_unlock();
+  return copy;
+}
+
+void edr_behavior_release_ps4104(uint32_t ticket) {
+  if (!ticket) return;
+  originals_lock();
+  for (size_t i = 0; i < PS4104_IN_FLIGHT; ++i) {
+    Ps4104Original *p = &originals[i];
+    if (p->ticket != ticket) continue;
+    volatile char *bytes = p->bytes;
+    for (size_t j = 0; j < p->length; ++j) bytes[j] = 0;
+    free(p->bytes);
+    memset(p, 0, sizeof(*p));
+    break;
+  }
+  originals_unlock();
+}
 
 void edr_behavior_record_init(EdrBehaviorRecord *r) {
   if (!r) {

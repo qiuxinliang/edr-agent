@@ -574,6 +574,25 @@ int main(int argc, char **argv) {
     return 0;
   }
 #endif
+  if (argc == 2 && !strcmp(argv[1], "--history-v2-process-post")) {
+    EdrConfig cfg = {0};
+    strcpy(cfg.agent.tenant_id, "t");
+    strcpy(cfg.agent.endpoint_id, "ep");
+    history_v2_configure(&cfg);
+    EVP_PKEY *key = test_signer();
+    EdrBehaviorRecord *r = calloc(1, sizeof(*r));
+    EdrCommandStateRecord *record = calloc(1, sizeof(*record));
+    assert(r && record && !history_v2_exists("signed-post.db"));
+    start_replay_executor();
+    history_post_signed(key, r, record, &cfg);
+    assert(edr_command_executor_shutdown_timeout(1000));
+    edr_local_evidence_cache_close();
+    edr_command_bind_config(NULL);
+    EVP_PKEY_free(key);
+    free(record);
+    free(r);
+    return 0;
+  }
   if (argc == 2 && !strcmp(argv[1], "--history-v2-windows")) {
     history_v2_windows();
     return 0;

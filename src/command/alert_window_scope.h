@@ -136,6 +136,7 @@ static inline int ordinary_page_scope(const cJSON *request, EdrOrdinaryHistoryPa
   if (selection) {
     if (!strcmp(selection->valuestring, "edges_v1")) out->edges_v1 = 1;
     else if (!strcmp(selection->valuestring, "p0_script_v1")) out->p0_script_v1 = 1;
+    else if (!strcmp(selection->valuestring, "p0_script_post_v1")) out->p0_script_post_v1 = 1;
     else return 0;
   }
   EdrAlertWindowQuery *q = &out->scope;
@@ -158,8 +159,9 @@ static inline int ordinary_page_scope(const cJSON *request, EdrOrdinaryHistoryPa
       !window_decimal(request, "until_ns", INT64_MAX, &until) ||
       from > anchor || until < anchor || until - from > UINT64_C(1800000000000) ||
       (out->edges_v1 && (until != anchor || from == anchor || q->limit != 200)) ||
-      (out->p0_script_v1 && (from != anchor || until - anchor > ALERT_WINDOW_RADIUS_NS ||
-                             q->limit != 200)) ||
+      (edr_ordinary_page_is_script(out) &&
+       (from != anchor || until - anchor > ALERT_WINDOW_RADIUS_NS || q->limit != 200)) ||
+      (out->p0_script_post_v1 && (until == anchor || (until - anchor) % UINT64_C(1000000000))) ||
       !window_decimal(page, "expires_unix_ms", INT64_MAX, &expires) ||
       !window_uint(page, "consumed", 0, q->limit - 1, &out->consumed) ||
       (out->p0_script_v1 && until == anchor && out->consumed) ||
@@ -178,8 +180,9 @@ static inline int ordinary_page_scope(const cJSON *request, EdrOrdinaryHistoryPa
   /* A coalesced row may start before from_ns and overlap the closed interval. */
   if (!window_decimal(page, "after_first_ns", until, &first) ||
       !window_decimal(page, "after_host_seq", INT64_MAX, &out->after_host_seq) ||
-      (out->p0_script_v1 && (out->after_host_seq != out->consumed ||
-                             (out->consumed == 1 ? first != anchor : first <= anchor))) ||
+      (edr_ordinary_page_is_script(out) &&
+       (out->after_host_seq != out->consumed ||
+        (out->p0_script_v1 && out->consumed == 1 ? first != anchor : first <= anchor))) ||
       !edr_window_hex(out->snapshot_sha256, 64) || !edr_window_hex(out->previous_result_sha256, 64) ||
       strncmp(out->previous_task_id, "lcq-", 4) || !edr_window_hex(out->previous_task_id + 4, 48)) return 0;
   out->after_first_ns = (int64_t)first;

@@ -27,10 +27,10 @@ def invoke(work, *args, expected=0, records=None, **settings):
     return result
 
 
-def probe(work, agent, expected, override=False):
-    db, config, output = work / CACHE, work / "agent.toml", work / "probe.result"
+def probe(work, agent, expected, override=False, *, target_reads_cas=False, cache=CACHE):
+    db, config, output = work / cache, work / "agent.toml", work / "probe.result"
     config.write_text('[offline]\nevidence_cache_path=' + json.dumps(str(work / "unused" if override else db)) + '\n')
-    wal = work / (CACHE + "-wal")
+    wal = work / (cache + "-wal")
     env = {"EDR_EVIDENCE_CACHE_PATH": str(db)} if override else {}
 
     def fingerprints():
@@ -38,7 +38,8 @@ def probe(work, agent, expected, override=False):
                 for p in (db, wal) if p.exists()}
 
     def check_receipt():
-        invoke(work, agent, "--p0-script-rollback-preflight", "--config", config, "--output", output,
+        flag = "--p0-post-rollback-preflight" if target_reads_cas else "--p0-script-rollback-preflight"
+        invoke(work, agent, flag, "--config", config, "--output", output,
                expected=expected, **env)
         if expected:
             assert not output.exists()
@@ -213,6 +214,15 @@ def handoff(writer, reader, agent, old_writer=None, old_reader=None, *, legacy_p
             db.commit()
             assert (work / (CACHE + "-wal")).stat().st_size > 0
             probe(work, agent, 15, override=True)
+            probe(work, agent, 0, target_reads_cas=True)
+            db.execute("CREATE TABLE p0_script_evidence(candidate_id,fact_id,body,conflict)")
+            for length in (1, 29096):
+                db.execute("INSERT INTO p0_script_evidence VALUES('process','post',?,0)",
+                           (b"EDR:P0:4104:1" + bytes(36 + length),))
+                db.commit()
+                probe(work, agent, 15, target_reads_cas=True)
+                db.execute("DELETE FROM p0_script_evidence")
+            db.execute("DROP TABLE p0_script_evidence")
             db.executescript("DROP TABLE p0_script_cas; CREATE VIEW p0_script_cas AS SELECT 1;")
             probe(work, agent, 16)
             db.executescript("DROP VIEW p0_script_cas; CREATE TABLE p0_script_evidence(body);")
@@ -245,6 +255,7 @@ def handoff(writer, reader, agent, old_writer=None, old_reader=None, *, legacy_p
             invoke(work, writer, *write, records=records, EDR_P0_SCRIPT_CAS="1",
                    EDR_TEST_P0_FIXTURE_LEGACY_POOL=str(int(legacy_pool)))
             probe(work, agent, 15)
+            probe(work, agent, 0, target_reads_cas=True)
             original = grants(clone(work, "original"), reader, records, end)
             if case == "boundary":
                 failures(work, writer, agent)

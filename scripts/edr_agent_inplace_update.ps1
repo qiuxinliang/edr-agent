@@ -1181,7 +1181,7 @@ function Restore-AgentTaskDefinition {
 }
 
 function Assert-AgentStorageStartup {
-  param([Parameter(Mandatory=$true)][string]$ExecutablePath, [switch]$LegacyBaseline, [switch]$LegacyScripts)
+  param([Parameter(Mandatory=$true)][string]$ExecutablePath, [switch]$LegacyBaseline, [switch]$LegacyScripts, [switch]$TargetReadsCas)
   if ($LegacyBaseline -and $LegacyScripts) { throw 'select one compatibility probe per call' }
   # The restored binary's existing read-only CLI rejects unsupported storage
   # before Agent initialization can replace views. Never repair the cache here.
@@ -1198,7 +1198,8 @@ function Assert-AgentStorageStartup {
     $info.WorkingDirectory = $directory
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
-    $probe = if ($LegacyScripts) { '--p0-script-rollback-preflight' }
+    $probe = if ($LegacyScripts -and $TargetReadsCas) { '--p0-post-rollback-preflight' }
+             elseif ($LegacyScripts) { '--p0-script-rollback-preflight' }
              elseif ($LegacyBaseline) { '--baseline-rollback-preflight' }
              else { '--storage-space-preflight' }
     $info.Arguments = $probe + ' --config "' + $config + '" --output "' + $output + '"'
@@ -1867,13 +1868,15 @@ try {
   }
   # The installed reader owns the live database. 790 and 795 cannot
   # consume encrypted checkpoints. Check both before staging and at stop intent.
-  # 3.2.798 introduced shared bodies without changing SQLite user_version.
+  # 3.2.798 reads shared bodies. Process-bound originals require 3.2.801.
+  # Neither optional format changes the main SQLite user_version.
   # Probe persisted references even when sharing is now disabled. Repeat after
   # quiescence to catch writes between the last live probe and runtime stop.
-  $legacyScriptRollback = $Operation -eq 'rollback' -and (Compare-SemVer $TargetVersion '3.2.798') -lt 0
+  $legacyScriptRollback = $Operation -eq 'rollback' -and (Compare-SemVer $TargetVersion '3.2.801') -lt 0
+  $scriptTargetReadsCas = $legacyScriptRollback -and (Compare-SemVer $TargetVersion '3.2.798') -ge 0
   $legacyLearningRollback = $Operation -eq 'rollback' -and (Compare-SemVer $TargetVersion '3.2.795') -le 0
   if ($legacyLearningRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyBaseline }
-  if ($legacyScriptRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyScripts }
+  if ($legacyScriptRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyScripts -TargetReadsCas:$scriptTargetReadsCas }
   $verifiedStatus = if ($Operation -eq 'rollback') { 'rolling_back' } else { 'verified' }
   if ($UpgradeClass -eq 'installer_required') {
     $setupPackage = Get-SetupInstallerFromPackage -PackagePath $RuntimeManifest -DestinationDirectory (Split-Path -Parent $stagedPath) `
@@ -1911,7 +1914,7 @@ try {
         -TaskName $ScheduledTaskName -TaskPath $ScheduledTaskPath -Path $fullInstallerTaskBackupPath -AllowMissing:($Operation -eq 'repair')
     }
     if ($legacyLearningRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyBaseline }
-    if ($legacyScriptRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyScripts }
+    if ($legacyScriptRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyScripts -TargetReadsCas:$scriptTargetReadsCas }
     Assert-UpdateStartDeadline -Deadline $DeadlineUnixMs -Provided $updateDeadlineProvided -Recovering $recoveringUpdate
     Add-UpdateEvent -Status 'installing' -Progress 50 -Detail @{ stage = 'full_installer_upgrade'; preserves_identity = $true; preserves_queue = $true; preserves_evidence = $true }
     # Until the write returns, only the on-disk journal can decide whether stop is owed.
@@ -1926,7 +1929,7 @@ try {
     # This stage already recovers a crash before the installer replaces files.
     Stop-AgentRuntime -Mode $resolvedDeploymentMode -TaskName $ScheduledTaskName `
       -TaskPath $ScheduledTaskPath -WindowsServiceName $ServiceName -ExecutablePath $currentPath
-    if ($legacyScriptRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyScripts }
+    if ($legacyScriptRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyScripts -TargetReadsCas:$scriptTargetReadsCas }
     $installerResult = Invoke-FullInstallerUpgrade -SetupPath $setupPath -Mode $resolvedDeploymentMode -RuntimeBackupPath $fullInstallerBackupPath
     $report['installer_exit_code'] = $installerResult.ExitCode
     $report['installer_log_sha256'] = $installerResult.Evidence.Sha256
@@ -2003,7 +2006,7 @@ try {
     Start-Sleep -Seconds $DrainDelaySeconds
   }
   if ($legacyLearningRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyBaseline }
-  if ($legacyScriptRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyScripts }
+  if ($legacyScriptRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyScripts -TargetReadsCas:$scriptTargetReadsCas }
   Assert-UpdateStartDeadline -Deadline $DeadlineUnixMs -Provided $updateDeadlineProvided -Recovering $recoveringUpdate
   # Until the write returns, only the on-disk journal can decide whether stop is owed.
   $journalRecoveryUnverified = $true
@@ -2012,7 +2015,7 @@ try {
   $journalRecoveryUnverified = $false
   Stop-AgentRuntime -Mode $resolvedDeploymentMode -TaskName $ScheduledTaskName `
     -TaskPath $ScheduledTaskPath -WindowsServiceName $ServiceName -ExecutablePath $currentPath
-  if ($legacyScriptRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyScripts }
+  if ($legacyScriptRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyScripts -TargetReadsCas:$scriptTargetReadsCas }
   $report["runtime_preparation"] = "$resolvedDeploymentMode-stopped"
 
   Set-UpdateStage -Stage "replace_runtime"

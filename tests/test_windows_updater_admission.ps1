@@ -172,16 +172,18 @@ function Test-StorageAdmission {
   }
   $admission=[scriptblock]::Create($probeStatements -join "`n")
   function Assert-AgentStorageStartup {
-    param($ExecutablePath,[switch]$LegacyBaseline,[switch]$LegacyScripts)
+    param($ExecutablePath,[switch]$LegacyBaseline,[switch]$LegacyScripts,[switch]$TargetReadsCas)
     Check ($ExecutablePath -ceq 'installed.exe') 'installed_reader_owns_probe'
     if($LegacyBaseline){'learning'}
-    if($LegacyScripts){'script'}
+    if($LegacyScripts){if($TargetReadsCas){'post'}else{'script'}}
   }
   $currentPath='installed.exe'
   foreach($case in @(
     @('rollback','3.2.795','learning,script'), @('rollback','3.2.796','script'),
     @('rollback','3.2.797','script'), @('rollback','3.2.798-rc.1','script'),
-    @('rollback','3.2.798',''), @('upgrade','3.2.796',''), @('repair','3.2.796','')
+    @('rollback','3.2.798','post'), @('rollback','3.2.799','post'), @('rollback','3.2.800','post'),
+    @('rollback','3.2.801-rc.1','post'), @('rollback','3.2.801',''),
+    @('upgrade','3.2.796',''), @('repair','3.2.796','')
   )){
     $Operation,$TargetVersion,$expected=$case
     Check ((@(& $admission) -join ',') -ceq $expected) ('storage_admission_'+$Operation+'_'+$TargetVersion)
@@ -203,7 +205,7 @@ foreach($statement in $main[0].Body.Statements) {
 Check ($stopStatements.Count -gt 0) 'runtime_stop_boundary_available'
 $stopBoundary=[scriptblock]::Create($stopStatements -join "`n")
 function Assert-AgentStorageStartup {
-  param($ExecutablePath,[switch]$LegacyBaseline,[switch]$LegacyScripts)
+  param($ExecutablePath,[switch]$LegacyBaseline,[switch]$LegacyScripts,[switch]$TargetReadsCas)
   if($LegacyScripts){
     $script:probes++
     if($script:probes -eq $failAt){throw 'fixture_legacy_script_incompatible'}
@@ -236,6 +238,7 @@ try{. $stopBoundary}catch{$failure=$_.Exception.Message}
 Check ($failure -ceq 'fixture_legacy_learning_incompatible' -and -not $journal.stop_intent -and $script:stopCalls -eq 0) 'incompatible_learning_keeps_runtime_running'
 $legacyLearningRollback=$false
 
+$scriptTargetReadsCas=$false
 $legacyScriptRollback=$true
 foreach($failAt in @(1,2,3)){
   $script:stopCalls=0;$script:probes=0;$failure=$null

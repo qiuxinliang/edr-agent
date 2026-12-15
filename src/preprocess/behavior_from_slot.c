@@ -2715,6 +2715,7 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
       int verified = slot->ps4104_single.pid == r->pid && slot->timestamp_ns &&
           slot->ps4104_single.timestamp_ns == slot->timestamp_ns &&
           slot->ps4104_single.start_key && slot->ps4104_single.creation_filetime_100ns;
+      r->ps4104_ticket = verified ? slot->ps4104_single.original_ticket : 0u;
       r->process_start_key = verified ? slot->ps4104_single.start_key : 0u;
       r->process_creation_filetime_100ns = verified ? slot->ps4104_single.creation_filetime_100ns : 0u;
       strcpy(r->process_generation_source, verified ? "process_tree_cache_verified" : "ps4104_unverified");

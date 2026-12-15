@@ -14537,6 +14537,8 @@ done:
   return rc;
 }
 
+static int p0_script_owner_qualified(AlertWindowRead *r, sqlite3_stmt *st, const cJSON *bundle);
+
 static int window_read_owner(AlertWindowRead *r) {
   const EdrAlertWindowQuery *q = r->query;
   EdrBehaviorRecord *source = calloc(1, sizeof(*source));
@@ -14551,7 +14553,8 @@ static int window_read_owner(AlertWindowRead *r) {
    * timestamp and generation in a neighbouring window cannot authorize it. */
   const char *sql =
       "SELECT p.context_post_until_ns,p.context_window_state,p.context_window_gap_reason,"
-      "a.manifest_json,a.endpoint_id,a.tenant_id,a.upload_status,a.artifact_id,p.type,p.alert_context_protect_until_active_ms "
+      "a.manifest_json,a.endpoint_id,a.tenant_id,a.upload_status,a.artifact_id,p.type,p.alert_context_protect_until_active_ms,"
+      "p.process_name,p.process_generation_source,p.source_completeness,p.source_truncated_fields "
       "FROM p0_candidates p LEFT JOIN artifacts a ON a.candidate_id=p.candidate_id "
       "AND a.artifact_type='p0_context_bundle' WHERE p.candidate_id=?1 AND p.tenant_id=?2 "
       "AND p.endpoint_id=?3 AND p.event_time_ns=?4 AND p.pid=?5 AND p.process_start_key=?6 "
@@ -14632,12 +14635,7 @@ static int window_read_owner(AlertWindowRead *r) {
                                 r->first_ns, q->source_time_ns, &r->registry_audit_sample);
   }
   if (r->scripts) {
-    uint32_t type;
-    if (sqlite3_column_int64(st, 8) != EDR_EVENT_SCRIPT_POWERSHELL ||
-        sqlite3_column_int64(st, 9) <= 0 || !window_matches(bundle, "source_event_id", q->source_event_id) ||
-        !parent_context_number(bundle, "type", &type) || type != EDR_EVENT_SCRIPT_POWERSHELL ||
-        !p0_script_qualified(bundle))
-      goto done;
+    if (!p0_script_owner_qualified(r, st, bundle)) goto done;
     rc = 0; /* Script grants have no pre-window. */
   } else rc = window_read_pre(r, raw, bundle, scratch != NULL);
   if (!rc) {

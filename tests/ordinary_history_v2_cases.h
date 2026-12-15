@@ -402,6 +402,82 @@ static EdrCommandStateRecord *history_delivery_result(const char *id, const char
 
 /* One Go-signed command per process. Export the exact durable detail only
  * after the loopback receiver has acknowledged it and the ledger is updated. */
+/* Exercise the actual XML, isolated encrypted writer and signed reader.
+ * Only the Windows process lifetime observation is supplied by this fixture. */
+static void history_post_generation(EdrPs4104Source *s, uint64_t at) {
+  assert(at && (s->pid == 42 || s->pid == 105));
+  s->start_key = s->pid == 42 ? UINT64_MAX : 10234;
+  s->creation_time = s->pid == 42 ? HISTORY_BIRTH : UINT64_C(133000000000000111);
+}
+
+#define HISTORY_POST_SHORT "# lab & \xe4\xb8\xad\r\n# second"
+#define HISTORY_POST_TAIL "\r\n# \xe4\xb8\xad\xf0\x9f\x8c\x90\r\n"
+#define HISTORY_POST_LENGTH 29096u
+static void history_post_original(char *body) {
+  size_t prefix = HISTORY_POST_LENGTH - strlen(HISTORY_POST_TAIL);
+  memset(body, 'B', prefix);
+  body[0] = '#';
+  strcpy(body + prefix, HISTORY_POST_TAIL);
+}
+
+static void history_post_seed(EdrBehaviorRecord *r, const EdrConfig *cfg, int64_t t, uint32_t pid) {
+  EdrPs4104Source s = {0};
+  s.pid = pid;
+  history_post_generation(&s, t);
+  edr_behavior_record_init(r);
+  r->type = EDR_EVENT_PROCESS_CREATE;
+  r->priority = 1;
+  r->pid = pid;
+  r->event_time_ns = t;
+  r->process_start_key = s.start_key;
+  r->process_creation_filetime_100ns = s.creation_time;
+  strcpy(r->tenant_id, cfg->agent.tenant_id);
+  strcpy(r->endpoint_id, cfg->agent.endpoint_id);
+  strcpy(r->event_id, "e");
+  strcpy(r->process_name, "PowerShell.EXE");
+  strcpy(r->process_generation_source, "kernel_payload_live_telemetry");
+  strcpy(r->source_completeness, "COALESCED");
+  assert(!edr_local_evidence_cache_record_alert_context(r, NULL));
+
+  EdrPs4104Reassembler reasm;
+  edr_ps4104_reassembler_init(&reasm);
+  reasm.resolve_generation = history_post_generation;
+  reasm.stage_original = edr_behavior_stage_ps4104;
+  char *body = malloc(HISTORY_POST_LENGTH + 1u), *xml = malloc(17000);
+  assert(body && xml);
+  history_post_original(body);
+  for (unsigned i = 0; i < 3; ++i) {
+    EdrEventSlot slot;
+    const char *fragment = i ? body + (i - 1) * (HISTORY_POST_LENGTH / 2u) : "# lab &amp; \xe4\xb8\xad\r\n# second";
+    int n = snprintf(xml, 17000,
+        "<Event><System><Channel>Microsoft-Windows-PowerShell/Operational</Channel><EventID>4104</EventID>"
+        "<Execution ProcessID='%u'/></System><EventData><Data Name='MessageNumber'>%u</Data>"
+        "<Data Name='MessageTotal'>%u</Data><Data Name='ScriptBlockId'>lab-%u</Data>"
+        "<Data Name='ScriptBlockText'>%.*s</Data><Data Name='Path'/></EventData></Event>",
+        pid, i ? i : 1, i ? 2 : 1, i != 0, (int)(HISTORY_POST_LENGTH / 2u), fragment);
+    assert(n > 0 && n < 17000);
+    assert(edr_ps4104_process_xml(&reasm, xml, t + (i + 1) * HISTORY_NS, 1000 + i, &slot) == (i != 1));
+    if (i == 1) continue;
+    edr_behavior_from_slot(&slot, r);
+    assert(r->type == EDR_EVENT_SCRIPT_POWERSHELL && r->pid == pid && r->ps4104_ticket);
+    uint64_t first = 0;
+    size_t len = 0;
+    char *copy = edr_behavior_copy_ps4104(r, &first, &len);
+    assert(copy && first == (uint64_t)(t + (i ? 2 : 1) * HISTORY_NS) &&
+           len == (i ? HISTORY_POST_LENGTH : strlen(HISTORY_POST_SHORT)) &&
+           !strcmp(copy, i ? body : HISTORY_POST_SHORT) && strcmp(copy, r->script_snippet));
+    free(copy);
+    strcpy(r->tenant_id, cfg->agent.tenant_id);
+    strcpy(r->endpoint_id, cfg->agent.endpoint_id);
+    edr_local_evidence_cache_record_behavior(r);
+    edr_behavior_release_ps4104(r->ps4104_ticket);
+    assert(!edr_behavior_copy_ps4104(r, &first, &len));
+  }
+  free(body);
+  free(xml);
+  edr_ps4104_reassembler_shutdown(&reasm);
+}
+
 static void history_v2_signed_input(void (*seed)(EdrBehaviorRecord *, const EdrConfig *, int64_t,
                                                 uint32_t, uint64_t, uint64_t), int use_delivery) {
   char wire[16384], raw[4097];
@@ -411,6 +487,7 @@ static void history_v2_signed_input(void (*seed)(EdrBehaviorRecord *, const EdrC
   int first = cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(cursor, "consumed")) == 0;
   const char *selection = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(cursor, "selection"));
   int scripts = selection && !strcmp(selection, "p0_script_v1");
+  int process = selection && !strcmp(selection, "p0_script_post_v1");
   assert(!use_delivery || scripts);
   if (scripts) {
     /* Created by the isolated native 4104 writer. Never seed a substitute. */
@@ -439,7 +516,13 @@ static void history_v2_signed_input(void (*seed)(EdrBehaviorRecord *, const EdrC
     EdrBehaviorRecord *r = calloc(1, sizeof(*r));
     int64_t t = strtoll(fixture_string(request, "source_time_ns"), NULL, 10);
     assert(r && t > 270 * HISTORY_NS);
-    seed(r, &cfg, t, 105, 10234, UINT64_C(133000000000000111));
+    if (process) {
+      history_post_seed(r, &cfg, t, 105);
+      /* Reopen before freezing the cursor. A different collection state
+       * between pages cannot be combined into one snapshot. */
+      edr_local_evidence_cache_close();
+      assert(!edr_local_evidence_cache_open_with_policy(HISTORY_V2_DB, 16, 1, 4));
+    } else seed(r, &cfg, t, 105, 10234, UINT64_C(133000000000000111));
     free(r);
   }
   EdrCommandStateRecord *r = use_delivery ? history_delivery_result(id, name, &meta) :
@@ -771,6 +854,77 @@ static void history_script_invalid_receipt(const cJSON *receipt, const EdrComman
   assert(wire && edr_command_result_project_detail(&record->result_authorization, EDR_ORDINARY_HISTORY_COMMAND,
                                                    1, 0, wire, out, sizeof(out)) != 0);
   cJSON_free(wire);
+}
+
+static void history_post_signed(EVP_PKEY *key, EdrBehaviorRecord *r, EdrCommandStateRecord *record,
+                                const EdrConfig *cfg) {
+  const char *path = "signed-post.db";
+  const int64_t t = history_pilot_now_ms() * INT64_C(1000000) - 60 * HISTORY_NS;
+  assert(!edr_local_evidence_cache_open(path, 16, 24));
+  history_post_seed(r, cfg, t, 42);
+  edr_local_evidence_cache_close();
+  assert(!edr_local_evidence_cache_open(path, 16, 24));
+  cJSON *request = history_v2_request(t, history_pilot_now_ms());
+  history_v2_replace(request, "from_ns", fixture_string(request, "source_time_ns"));
+  history_v2_replace(request, "alert_id", "process-post");
+  char end[32], digest[65], id[EDR_BR_ID_LEN] = "";
+  snprintf(end, sizeof(end), "%lld", (long long)(t + 45 * HISTORY_NS));
+  history_v2_replace(request, "until_ns", end);
+  cJSON *cursor = cJSON_GetObjectItemCaseSensitive(request, "history_page");
+  assert(cJSON_AddStringToObject(cursor, "selection", "p0_script_post_v1"));
+  char *body = malloc(HISTORY_POST_LENGTH + 1u);
+  assert(body);
+  history_post_original(body);
+  assert(!edr_sha256_hex((const uint8_t *)body, HISTORY_POST_LENGTH, digest));
+  unsigned used = 0, index = 0, total = 0, pages = 0, rows = 0;
+  for (;;) {
+    assert(++pages <= 66);
+    cJSON *receipt = history_v2_run(key, request, history_pilot_now_ms(), 0, 0, NULL, record);
+    const cJSON *window = cJSON_GetObjectItemCaseSensitive(receipt, "script_window");
+    assert(window && cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(window, "interrupted")) &&
+           strtoll(fixture_string(window, "planned_until_ns"), NULL, 10) > t);
+    const cJSON *row;
+    cJSON_ArrayForEach(row, cJSON_GetObjectItemCaseSensitive(receipt, "rows")) {
+      const char *text = fixture_string(row, "cmdline");
+      const char *source = fixture_string(row, "source_event_id");
+      const cJSON *part = cJSON_GetObjectItemCaseSensitive(row, "script_part");
+      assert(strcmp(source, "e"));
+      if (!rows++) {
+        assert(!part && !strcmp(text, HISTORY_POST_SHORT));
+        continue;
+      }
+      assert(part && !strcmp(fixture_string(part, "sha256"), digest));
+      if (!index) {
+        strcpy(id, source);
+        total = (unsigned)cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(part, "total"));
+        assert(total >= 2 && total <= 65);
+      }
+      ++index;
+      assert(!strcmp(id, source) && cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(part, "index")) == index &&
+             cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(part, "total")) == total &&
+             strlen(text) <= HISTORY_POST_LENGTH - used && !memcmp(body + used, text, strlen(text)));
+      used += (unsigned)strlen(text);
+    }
+    int more = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(receipt, "output_truncated"));
+    if (more) history_v2_next(request, receipt, record);
+    else {
+      cJSON *missing = cJSON_Duplicate(receipt, 1);
+      cJSON_DeleteItemFromObjectCaseSensitive(missing, "script_window");
+      history_script_invalid_receipt(missing, record);
+      cJSON_Delete(missing);
+      cJSON *tail = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(receipt, "rows"), 0);
+      cJSON *part = cJSON_GetObjectItemCaseSensitive(tail, "script_part");
+      assert(part && cJSON_AddNumberToObject(part, "extra", 1));
+      history_script_invalid_receipt(receipt, record);
+    }
+    cJSON_Delete(receipt);
+    if (!more) break;
+  }
+  assert(pages > 1 && index == total && used == HISTORY_POST_LENGTH);
+  printf("P0 process 4104 signed original_bytes=%u short_bytes=%zu pages=%u parts=%u\n",
+         used, strlen(HISTORY_POST_SHORT), pages, total);
+  free(body);
+  cJSON_Delete(request);
 }
 
 /* An admitted script task cannot release other columns, a preview in
@@ -1275,6 +1429,8 @@ static void test_ordinary_v2(const char *base, int export_pages) {
     history_signed_utf8(key, r, record);
     edr_local_evidence_cache_close();
     history_script_trigger_only(key, r, record);
+    edr_local_evidence_cache_close();
+    history_post_signed(key, r, record, &cfg);
   }
   cJSON_Delete(request);
   edr_local_evidence_cache_close();

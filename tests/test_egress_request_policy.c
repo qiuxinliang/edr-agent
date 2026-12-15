@@ -832,7 +832,8 @@ static void test_history_health_projection(const char *flag, const char *owner, 
   };
   for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
     const char *value = cases[i].value;
-    int with_base = !strcmp(flag, "p0_script_trigger_v1") && !strcmp(owner, cases[i].entry);
+    int with_base = (!strcmp(flag, "p0_script_trigger_v1") || !strcmp(flag, "p0_script_post_v1")) &&
+                    !strcmp(owner, cases[i].entry);
     char body[640], reason[128];
     int written = snprintf(body, sizeof(body),
         "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p\","
@@ -929,12 +930,14 @@ int main(void) {
   test_history_health_projection("history_edges_v1", "ordinary_history_v2", EDR_ALERT_WINDOW_COMMAND);
   test_history_health_projection("p0_script_v1", "ordinary_history_v2", EDR_ALERT_WINDOW_COMMAND);
   test_history_health_projection("p0_script_trigger_v1", "ordinary_history_v2", EDR_ALERT_WINDOW_COMMAND);
+  test_history_health_projection("p0_script_post_v1", "ordinary_history_v2", EDR_ALERT_WINDOW_COMMAND);
   test_script_trigger_base();
   test_readonly_capability_projection(EDR_ALERT_WINDOW_COMMAND);
   test_readonly_capability_projection("ordinary_history_v2");
   test_readonly_capability_projection(EDR_P0_SCRIPT_ONLY_CAPABILITY);
   test_history_health_projection("p0_script_v1", EDR_P0_SCRIPT_ONLY_CAPABILITY, EDR_ALERT_WINDOW_COMMAND);
   test_history_health_projection("p0_script_trigger_v1", EDR_P0_SCRIPT_ONLY_CAPABILITY, EDR_ALERT_WINDOW_COMMAND);
+  test_history_health_projection("p0_script_post_v1", EDR_P0_SCRIPT_ONLY_CAPABILITY, EDR_ALERT_WINDOW_COMMAND);
   test_history_health_projection("history_edges_v1", EDR_ORDINARY_HISTORY_COMMAND, EDR_P0_SCRIPT_ONLY_CAPABILITY);
   test_readonly_capability_projection("listener_summary_v1");
   test_readonly_capability_projection("containment_observation_v2");

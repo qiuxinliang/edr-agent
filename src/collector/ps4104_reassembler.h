@@ -22,7 +22,7 @@
 #include "security_event_xml.h"
 
 #define EDR_PS4104_MAX_SLOTS 16u
-#define EDR_PS4104_MAX_BYTES 65536u
+#define EDR_PS4104_MAX_BYTES EDR_PS4104_ORIGINAL_MAX
 #define EDR_PS4104_MAX_FRAGS_PER_SLOT 128u
 #define EDR_PS4104_TTL_NS (UINT64_C(60) * UINT64_C(1000000000))
 
@@ -56,6 +56,7 @@ typedef struct {
   uint32_t message_total;
   uint32_t received_count;
   uint64_t last_seen_ns;
+  uint64_t first_event_ns, last_event_ns;
   size_t original_len;
   size_t buffered_len;
   char *prefix;
@@ -72,6 +73,8 @@ typedef struct {
   int initialized;
   void (*resolve_generation)(EdrPs4104Source *, uint64_t);
   void (*prove_single)(EdrPs4104Source *, uint64_t);
+  uint32_t (*stage_original)(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                             const char *, size_t);
   EdrPs4104Slot *slots;
   uint64_t ttl_evictions;
   uint64_t capacity_evictions;
@@ -82,6 +85,7 @@ typedef struct {
   char *heap_text;
   const char *text;
   EdrPs4104Source source;
+  uint64_t first_event_ns, last_event_ns;
   size_t retained_len;
   size_t original_len;
   uint8_t capped_64k;
@@ -208,7 +212,7 @@ static inline int edr_ps4104_ingest_with_evidence(
     const char *script_block_id, uint32_t msg_num,
     uint32_t msg_total, const char *frag_text, size_t frag_len,
     size_t frag_original_len, uint64_t now_ns, const EdrPs4104PathProof *path,
-    const uint8_t *full_digest, EdrPs4104Assembled *out) {
+    const uint8_t *full_digest, uint64_t event_ns, EdrPs4104Assembled *out) {
   if (!out || !path) return -1;
   memset(out, 0, sizeof(*out));
   if (!frag_text && frag_len) return -1;
@@ -321,6 +325,12 @@ lookup:
     slot->last_seen_ns = now_ns;
   }
 
+  /* Event times, including identical replays, bound the whole block.
+   * A missing clock or ambiguous field disqualifies the original only. */
+  if (!slot->received_count || event_ns < slot->first_event_ns)
+    slot->first_event_ns = event_ns;
+  if (event_ns > slot->last_event_ns) slot->last_event_ns = event_ns;
+
   /* Path disagreements, including replays, suppress only the path. Keep
    * the largest prior path budget so omission cannot promote a preview. */
   if (!slot->received_count) {
@@ -376,6 +386,8 @@ lookup:
   out->heap_text = slot->prefix;
   out->text = slot->prefix;
   out->source = slot->source;
+  out->first_event_ns = slot->first_event_ns;
+  out->last_event_ns = slot->last_event_ns;
   out->retained_len = size;
   out->original_len = slot->original_len;
   if (slot->path.ambiguous) out->omitted_path_bytes = slot->path.bytes;
@@ -400,12 +412,12 @@ static inline int edr_ps4104_reassembler_ingest(
     size_t frag_original_len, uint64_t now_ns, EdrPs4104Assembled *out) {
   const EdrPs4104PathProof no_path = {0};
   return edr_ps4104_ingest_with_evidence(r, source, script_block_id, msg_num,
-      msg_total, frag_text, frag_len, frag_original_len, now_ns, &no_path, NULL, out);
+      msg_total, frag_text, frag_len, frag_original_len, now_ns, &no_path, NULL, 0u, out);
 }
 
 static inline int edr_ps4104_find_data_span(const char *xml, const char *name,
                                             const char **out_start,
-                                            const char **out_end) {
+                                            const char **out_end, int *unique) {
   char needle_single[96], needle_double[96];
   if (!xml || !name || !out_start || !out_end) return -1;
   *out_start = NULL;
@@ -419,6 +431,8 @@ static inline int edr_ps4104_find_data_span(const char *xml, const char *name,
     prefix = strlen(needle_double);
   }
   if (!p) return 0;
+  *unique = !strstr(p + prefix, needle_single) && !strstr(p + prefix, needle_double) &&
+            (strncmp(p, needle_single, prefix) || !strstr(xml, needle_double));
   p += prefix;
   p += strspn(p, " \t\r\n");
   if (p[0] == '/' && p[1] == '>') {
@@ -617,14 +631,17 @@ static inline int edr_ps4104_process_xml(EdrPs4104Reassembler *r,
     edr_ps4104_digest(path, path_proof.bytes, path_proof.digest);
 
   const char *raw_start = NULL, *raw_end = NULL;
-  int span_rc =
-      edr_ps4104_find_data_span(xml, "ScriptBlockText", &raw_start, &raw_end);
+  int unique = 0, unsupported = 0;
+  int span_rc = edr_ps4104_find_data_span(xml, "ScriptBlockText", &raw_start, &raw_end, &unique);
   if (span_rc <= 0) return -1;
 
   char stack_text[4096];
   size_t decoded_len = 0u;
   (void)edr_security_xml_decode_span(raw_start, raw_end, stack_text,
-                                     sizeof(stack_text), &decoded_len, NULL);
+                                     sizeof(stack_text), &decoded_len, &unsupported);
+  uint64_t event_ns = unique && !unsupported && decoded_len && sb_id[0] &&
+      num_status == EDR_SECURITY_XML_TEXT_COMPLETE && total_status == EDR_SECURITY_XML_TEXT_COMPLETE &&
+      !memchr(raw_start, '<', (size_t)(raw_end - raw_start)) ? timestamp_ns : 0u;
   EdrPs4104Assembled assembled;
   if (msg_tot <= 1u) {
     if (pid && timestamp_ns && r && r->initialized && r->resolve_generation)
@@ -644,7 +661,7 @@ static inline int edr_ps4104_process_xml(EdrPs4104Reassembler *r,
       avail_in_stack = edr_ps4104_utf8_floor(stack_text, avail_in_stack);
     }
     int rc = edr_ps4104_ingest_with_evidence(r, &source, sb_id, msg_num, msg_tot,
-        stack_text, avail_in_stack, decoded_len, now_ns, &path_proof, NULL, &assembled);
+        stack_text, avail_in_stack, decoded_len, now_ns, &path_proof, NULL, event_ns, &assembled);
     if (rc != 1) return rc;
     if (decoded_len >= sizeof(stack_text)) {
       edr_ps4104_sha256_xml_span(raw_start, raw_end, assembled.sha256);
@@ -658,6 +675,19 @@ static inline int edr_ps4104_process_xml(EdrPs4104Reassembler *r,
     out_slot->ps4104_single.timestamp_ns = timestamp_ns;
     out_slot->ps4104_single.start_key = source.start_key;
     out_slot->ps4104_single.creation_filetime_100ns = source.creation_time;
+    if (event_ns && source.start_key && source.creation_time && r && r->stage_original &&
+        decoded_len <= EDR_PS4104_MAX_BYTES) {
+      char *full = NULL;
+      const char *original = stack_text;
+      if (decoded_len >= sizeof(stack_text)) {
+        full = (char *)malloc(decoded_len + 1u);
+        if (full) edr_security_xml_decode_span(raw_start, raw_end, full, decoded_len + 1u, NULL, NULL);
+        original = full;
+      }
+      if (original) out_slot->ps4104_single.original_ticket = r->stage_original(
+          pid, source.start_key, source.creation_time, event_ns, event_ns, original, decoded_len);
+      free(full);
+    }
     edr_ps4104_assembled_free(&assembled);
     return 1;
   }
@@ -683,11 +713,39 @@ static inline int edr_ps4104_process_xml(EdrPs4104Reassembler *r,
   if (frag_len < decoded_len) edr_ps4104_xml_digest(raw_start, raw_end, full_digest);
   int rc = edr_ps4104_ingest_with_evidence(r, &source, sb_id, msg_num, msg_tot,
       frag_ptr, frag_len, decoded_len, now_ns, &path_proof,
-      frag_len < decoded_len ? full_digest : NULL, &assembled);
+      frag_len < decoded_len ? full_digest : NULL, event_ns, &assembled);
   free(heap_frag);
   if (rc == 1) {
-    (void)edr_ps4104_build_slot(sb_id, path, pid, timestamp_ns, &assembled,
-                                out_slot);
+    int complete = assembled.first_event_ns && assembled.last_event_ns == timestamp_ns &&
+                   assembled.retained_len == assembled.original_len && r->stage_original;
+    /* A start observation alone cannot prove a later 4104. For a complete
+     * unbound block, independently prove both bounds against the same exact
+     * lifetime. Never repair a partial tuple, extend a tree lifetime, combine
+     * different source groups or borrow a prior single-event proof. */
+    if (complete && !source.start_key && !source.creation_time && r->prove_single) {
+      EdrPs4104Source head = source, tail = source;
+      r->prove_single(&head, assembled.first_event_ns);
+      if (assembled.first_event_ns == timestamp_ns) tail = head;
+      else r->prove_single(&tail, timestamp_ns);
+      if (head.pid == pid && tail.pid == pid && head.start_key && head.creation_time &&
+          head.start_key == tail.start_key && head.creation_time == tail.creation_time) {
+        if (edr_ps4104_single_conflicts(r, &head, sb_id, now_ns)) {
+          edr_ps4104_assembled_free(&assembled);
+          return -2;
+        }
+        assembled.source = source = head;
+      }
+    }
+    (void)edr_ps4104_build_slot(sb_id, path, pid, timestamp_ns, &assembled, out_slot);
+    if (complete && source.start_key && source.creation_time) {
+      out_slot->ps4104_single.pid = pid;
+      out_slot->ps4104_single.timestamp_ns = timestamp_ns;
+      out_slot->ps4104_single.start_key = source.start_key;
+      out_slot->ps4104_single.creation_filetime_100ns = source.creation_time;
+      out_slot->ps4104_single.original_ticket = r->stage_original(
+          pid, source.start_key, source.creation_time, assembled.first_event_ns, timestamp_ns,
+          assembled.text, assembled.retained_len);
+    }
     edr_ps4104_assembled_free(&assembled);
   }
   return rc;

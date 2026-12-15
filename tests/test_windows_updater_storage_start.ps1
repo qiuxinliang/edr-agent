@@ -38,6 +38,12 @@ public class PublicStorageProbe {
   public static int Main(string[] a) {
     if(a.Length!=5 || a[1]!="--config" || a[3]!="--output")return 2;
     string mode=File.ReadAllText(a[2]);
+    if(a[0]=="--p0-post-rollback-preflight"){
+      if(mode=="process")return 15;
+      if(mode=="unreadable")return 16;
+      if(mode=="missing")return 0;
+      File.WriteAllText(a[4],mode=="pooled"?"0":"1");return 0;
+    }
     if(a[0]=="--p0-script-rollback-preflight"){
       if(mode=="pooled")return 15;
       if(mode=="unreadable")return 16;
@@ -76,6 +82,13 @@ public static class StorageFixtureClock {
     try { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyScripts }
     catch { $caught=$true }
     Check ($caught -eq ($fixtureInput -ne 'ok')) ('legacy_script_'+$fixtureInput)
+  }
+  foreach ($fixtureInput in @('process','pooled','unreadable','missing','bad')) {
+    [IO.File]::WriteAllText($config,$fixtureInput)
+    $caught=$false
+    try { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyScripts -TargetReadsCas }
+    catch { $caught=$true }
+    Check ($caught -eq ($fixtureInput -ne 'pooled')) ('post_script_'+$fixtureInput)
   }
   foreach ($fixtureInput in @('encrypted','unreadable','bad','ok')) {
     [IO.File]::WriteAllText($config,$fixtureInput)

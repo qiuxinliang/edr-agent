@@ -2066,7 +2066,7 @@ static void poll_p0_source_only_durable_retry(void) {
   (void)edr_p0_rule_poll_deferred_match();
 }
 
-static void process_one_slot(const EdrEventSlot *slot) {
+static void process_slot_contents(const EdrEventSlot *slot) {
   EdrBehaviorRecord br;
   edr_behavior_from_slot(slot, &br);
 #ifdef __linux__
@@ -2193,6 +2193,12 @@ static void process_one_slot(const EdrEventSlot *slot) {
   }
 #endif
   process_one_record(br, slot);
+}
+
+static void process_one_slot(const EdrEventSlot *slot) {
+  process_slot_contents(slot);
+  if (slot->type == EDR_EVENT_SCRIPT_POWERSHELL)
+    edr_behavior_release_ps4104(slot->ps4104_single.original_ticket);
 }
 
 #ifdef _WIN32

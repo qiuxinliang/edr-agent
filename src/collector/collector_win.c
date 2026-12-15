@@ -46,7 +46,7 @@
 
 #include "ave_etw_feed_win.h"
 #include "security_event_xml.h"
-#include "ps4104_reassembler.h"
+#include "ps4104_generation_win.h"
 #include "security_event_time_win.h"
 #include "security_subscription_win.h"
 #include "security_registry_slot.h"
@@ -2179,37 +2179,9 @@ static DWORD WINAPI edr_defender_callback(EVT_SUBSCRIBE_NOTIFY_ACTION action,
   return ERROR_SUCCESS;
 }
 
-/* Only established lifetimes may be used to group fragments. */
-static void edr_ps_4104_generation(EdrPs4104Source *source, uint64_t ts) {
-  (void)edr_pt_cache_generation_verified_at(source->pid, ts, &source->start_key,
-                                             &source->creation_time);
-}
-
-/* A tree observation before the script ran may lack a covering lifetime.
- * Prove only that exact candidate on one handle, outside the tree lock.
- * Never promote the PID alone or extend a shared lifetime from this event. */
-static void edr_ps_4104_prove_single(EdrPs4104Source *source, uint64_t at) {
-  uint64_t key, birth, observed, current_key, current_birth;
-  if (edr_pt_cache_generation_candidate_at(source->pid, at, &key, &birth) != 0) return;
-
-  HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, source->pid);
-  if (!process) return;
-  int proved = edr_process_generation_validate_live(process, source->pid, key, &observed, NULL, 0) &&
-               observed == birth &&
-               edr_process_generation_prove_event_on_handle(process, birth, at);
-  CloseHandle(process);
-  if (!proved ||
-      edr_pt_cache_generation_candidate_at(source->pid, at, &current_key, &current_birth) != 0 ||
-      key != current_key || birth != current_birth) return;
-
-  source->start_key = key;
-  source->creation_time = birth;
-}
-
 static void edr_ps_4104_init(void) {
   edr_ps4104_reassembler_init(&s_ps4104_reassembler);
-  s_ps4104_reassembler.resolve_generation = edr_ps_4104_generation;
-  s_ps4104_reassembler.prove_single = edr_ps_4104_prove_single;
+  edr_ps4104_bind_windows(&s_ps4104_reassembler);
 }
 
 static DWORD WINAPI edr_ps_4104_callback(EVT_SUBSCRIBE_NOTIFY_ACTION action,
@@ -2228,7 +2200,8 @@ static DWORD WINAPI edr_ps_4104_callback(EVT_SUBSCRIBE_NOTIFY_ACTION action,
     if (result == 1) {
       if (!ts) slot.timestamp_ns = now_ns;
       s_health.ps_4104_received++;
-      (void)edr_push_slot_after_policy(&slot, "ps_4104");
+      if (!edr_push_slot_after_policy(&slot, "ps_4104"))
+        edr_behavior_release_ps4104(slot.ps4104_single.original_ticket);
     } else if (result < 0) {
       static volatile LONG failures;
       DWORD count = (DWORD)InterlockedIncrement(&failures);
