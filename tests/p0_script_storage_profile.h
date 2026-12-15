@@ -83,7 +83,6 @@ static EdrBehaviorRecord *p0_profile_quota_start(void) {
   assert(empty && !fclose(empty));
   script_test_env("EDR_EVIDENCE_FIELD_ENCRYPT", "1");
   script_test_env("EDR_ORDINARY_HISTORY", "1");
-  script_test_env("EDR_P0_SCRIPT_CAS", "1");
   EdrBehaviorRecord *r = calloc(1, sizeof(*r));
   assert(r);
   p0_profile_fill(r, "short", 0);
@@ -164,6 +163,7 @@ static void p0_flood_source(EdrBehaviorRecord *r, int i, int children) {
  * runs add the independent, same-PID new-birth control after the sequence. */
 static int test_p0_script_flood(int sample_tail, int children) {
   assert(children >= 0 && children <= 2 && !(sample_tail && children));
+  if (!getenv("EDR_P0_SCRIPT_CAS")) script_test_env("EDR_P0_SCRIPT_CAS", "1");
   EdrBehaviorRecord *r = p0_profile_quota_start();
   EdrEvidenceCacheStatus a, b = {0};
   edr_local_evidence_cache_get_status(&a);

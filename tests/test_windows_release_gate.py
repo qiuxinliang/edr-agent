@@ -1479,6 +1479,7 @@ static HANDLE s_registry_watch_stop_event, s_security_sub, s_security_persistenc
   s_system_service_sub, s_task_sched_sub, s_wmi_activity_sub, s_defender_sub,
   s_ps_4104_sub, s_consumer_thread,
   s_registry_watch_thread, s_consumer_ready_event;
+static EdrCollectorHealth s_health;
 static int s_ps4104_reassembler;
 static unsigned s_consumer_thread_id, s_registry_watch_thread_id;
 static void *s_bus, *s_collector_cfg;
@@ -1533,6 +1534,7 @@ static void reset_collector(void) {
   s_started=1; s_stopping=0; s_consumer_running=1; s_consumer_open_ok=1;
   s_session_handle=1; s_consumer_thread=(HANDLE)(uintptr_t)2;
   s_registry_watch_thread=(HANDLE)(uintptr_t)3; s_registry_watch_stop_event=(HANDLE)(uintptr_t)4;
+  s_health.security_subscription_ready=1;
   s_consumer_ready_event=(HANDLE)(uintptr_t)5; s_security_sub=(HANDLE)(uintptr_t)6;
   s_security_persistence_sub=NULL; s_system_service_sub=NULL; s_task_sched_sub=NULL;
   s_wmi_activity_sub=NULL; s_defender_sub=NULL; s_ps_4104_sub=NULL;
@@ -1578,6 +1580,7 @@ int main(void) {
   int before=attempts;
   edr_service_shutdown_progress(NULL, EDR_SHUTDOWN_AGENT_DESTROY_RETURNED); assert(attempts == before);
   reset_collector(); assert(edr_collector_stop(NULL) == 1); unsigned plain_actions=actions;
+  assert(!s_security_sub && !s_health.security_subscription_ready);
   assert(reports == 0 && s_started == 0 && !s_bus && !s_consumer_thread);
   edr_service_set_status(SERVICE_RUNNING, NO_ERROR, 0);
   edr_service_ctrl_handler(SERVICE_CONTROL_STOP);
@@ -1592,6 +1595,7 @@ int main(void) {
   reset_collector(); assert(edr_collector_stop(&observer) == 1 && actions == plain_actions);
   assert(reports == 9 && reported[0] == EDR_SHUTDOWN_COLLECTOR_ENTERED && reported[8] == EDR_SHUTDOWN_COLLECTOR_CLEANUP_DONE);
   reset_collector(); fail_wait=1; assert(edr_collector_stop(&observer) == 0);
+  assert(!s_security_sub && !s_health.security_subscription_ready);
   assert(reported[reports-1] == EDR_SHUTDOWN_SECURITY_CLOSE_RETURNED && s_started == 1 && s_bus && s_consumer_thread && close_count == 0);
   reset_collector(); fail_wait=2; assert(edr_collector_stop(&observer) == 0);
   assert(reported[reports-1] == EDR_SHUTDOWN_ETW_JOIN_PHASE_DONE && s_started == 1 && s_registry_watch_thread && close_count == 0);

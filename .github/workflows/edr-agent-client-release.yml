@@ -74,7 +74,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  EDR_VALIDATION_REBUILD: ${{ github.ref_name == 'codex/win-3.2.795-validation-rebuild' || github.ref_name == 'codex/win-3.2.796-validation-rebuild' || github.ref_name == 'codex/win-3.2.798-script-cache' || github.ref_name == 'codex/win-3.2.799-script-cache' || github.ref_name == 'codex/win-3.2.797-validation-rebuild' }}
+  EDR_VALIDATION_REBUILD: ${{ github.ref_name == 'codex/win-3.2.795-validation-rebuild' || github.ref_name == 'codex/win-3.2.796-validation-rebuild' || github.ref_name == 'codex/win-3.2.798-script-cache' || github.ref_name == 'codex/win-3.2.799-script-cache' || github.ref_name == 'codex/win-3.2.800-cache-validation' || github.ref_name == 'codex/win-3.2.797-validation-rebuild' }}
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   VCPKG_DOWNLOADS: ${{ github.workspace }}/.cache/vcpkg-downloads
   VCPKG_BINARY_SOURCES: "clear;files,${{ github.workspace }}/.cache/vcpkg-bincache,readwrite"
@@ -115,7 +115,7 @@ jobs:
           printf '%s\n' 'Registry-content validation requires manual dispatch on the exact candidate branch with its matching version and unsigned Headless validation-only mode.' >&2
           exit 1
       - name: Reject lifecycle benchmarking outside validation rebuilds
-        if: (inputs.parallel_lifecycle_benchmark && env.EDR_VALIDATION_REBUILD != 'true') || (inputs.parallel_lifecycle_benchmark && (github.ref_name == 'codex/win-3.2.796-validation-rebuild' || github.ref_name == 'codex/win-3.2.798-script-cache' || github.ref_name == 'codex/win-3.2.799-script-cache'))
+        if: (inputs.parallel_lifecycle_benchmark && env.EDR_VALIDATION_REBUILD != 'true') || (inputs.parallel_lifecycle_benchmark && (github.ref_name == 'codex/win-3.2.796-validation-rebuild' || github.ref_name == 'codex/win-3.2.798-script-cache' || github.ref_name == 'codex/win-3.2.799-script-cache' || github.ref_name == 'codex/win-3.2.800-cache-validation'))
         run: |
           echo 'The lifecycle benchmark requires the matching 795 or 797 validation rebuild branch.' >&2
           exit 1
@@ -195,7 +195,7 @@ jobs:
         run: |
           set -euo pipefail
           baseline_args=()
-          if [[ "$PERFORMANCE_ONLY" == "true" || "$GITHUB_REF_NAME" == "codex/win-3.2.796-validation-rebuild" || "$GITHUB_REF_NAME" == "codex/win-3.2.798-script-cache" || "$GITHUB_REF_NAME" == "codex/win-3.2.799-script-cache" ]]; then baseline_args=(--baseline-tag win_3.2.788); fi
+          if [[ "$PERFORMANCE_ONLY" == "true" || "$GITHUB_REF_NAME" == "codex/win-3.2.796-validation-rebuild" || "$GITHUB_REF_NAME" == "codex/win-3.2.798-script-cache" || "$GITHUB_REF_NAME" == "codex/win-3.2.799-script-cache" || "$GITHUB_REF_NAME" == "codex/win-3.2.800-cache-validation" ]]; then baseline_args=(--baseline-tag win_3.2.788); fi
           baseline_json="$(python3 scripts/windows_release_checkpoint.py select-baseline --target-tag "$EDR_AGENT_RELEASE_TAG" "${baseline_args[@]}")"
           baseline_tag="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["tag"])' <<< "$baseline_json")"
           printf 'baseline_tag=%s\n' "$baseline_tag" >> "$GITHUB_OUTPUT"
@@ -817,7 +817,7 @@ jobs:
           $telemetryArgs.IncludeReleaseGate = $true
           & .\tests\run_telemetry_windows_native.ps1 @telemetryArgs
           if ($LASTEXITCODE -ne 0) { throw 'Native telemetry release gate failed' }
-          if ($env:GITHUB_REF_NAME -ceq 'codex/win-3.2.799-script-cache') {
+          if ($env:GITHUB_REF_NAME -ceq 'codex/win-3.2.799-script-cache' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.800-cache-validation') {
             $results = @(Select-String -LiteralPath build/native-release-LastTest.log -Pattern '^P0 storage comparison (\{.+\})$')
             $profiles = @('repeat','unique','short','edge128','edge255','edge256','edge512','noisy-unique','noisy-repeat')
             $observed = @{}
@@ -843,7 +843,7 @@ jobs:
           }
 
       - name: Verify script quota and same-PID restart on inert inputs
-        if: steps.resume.outputs.restored != 'true' && github.ref_name == 'codex/win-3.2.799-script-cache'
+        if: steps.resume.outputs.restored != 'true' && (github.ref_name == 'codex/win-3.2.799-script-cache' || github.ref_name == 'codex/win-3.2.800-cache-validation')
         shell: pwsh
         run: |
           $writers = @(Get-ChildItem -LiteralPath build -Recurse -File -Filter test_command_fact_transport.exe)
@@ -1723,7 +1723,7 @@ jobs:
       P0_TEST_INPUTS_SSH_KEY: ${{ secrets.P0_TEST_INPUTS_SSH_KEY }}
     with:
       parallel_lifecycle_benchmark: ${{ github.event_name == 'workflow_dispatch' && inputs.parallel_lifecycle_benchmark || false }}
-      validation_rebuild: ${{ github.ref_name == 'codex/win-3.2.795-validation-rebuild' || github.ref_name == 'codex/win-3.2.796-validation-rebuild' || github.ref_name == 'codex/win-3.2.798-script-cache' || github.ref_name == 'codex/win-3.2.799-script-cache' || github.ref_name == 'codex/win-3.2.797-validation-rebuild' }}
+      validation_rebuild: ${{ github.ref_name == 'codex/win-3.2.795-validation-rebuild' || github.ref_name == 'codex/win-3.2.796-validation-rebuild' || github.ref_name == 'codex/win-3.2.798-script-cache' || github.ref_name == 'codex/win-3.2.799-script-cache' || github.ref_name == 'codex/win-3.2.800-cache-validation' || github.ref_name == 'codex/win-3.2.797-validation-rebuild' }}
       target_tag: ${{ github.event_name == 'workflow_dispatch' && format('win_{0}', inputs.version) || github.ref_name }}
       baseline_tag: ${{ needs.prepare-release.outputs.baseline_tag }}
       package_scope: ${{ github.event_name == 'workflow_dispatch' && inputs.package_scope || 'full' }}

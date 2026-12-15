@@ -1978,8 +1978,14 @@ if(SQLite3_FOUND)
           target_include_directories(test_command_fact_transport PRIVATE ${EDR_ZSTD_INCLUDE_DIR})
         endif()
       endif()
+      # A protected recovery build must pass the positive contract. The
+      # original lost-window probe remains available for legacy configurations.
+      set(_p0_cutoff_mode --replay-counterexample)
+      if(EDR_WITH_ZSTD AND EDR_ZSTD_AVAILABLE AND EDR_WITH_P0_RULES_OPENSSL AND OpenSSL_FOUND)
+        set(_p0_cutoff_mode --require-recovery)
+      endif()
       add_test(NAME p0_retention_cutoff_counterexample COMMAND ${Python3_EXECUTABLE}
-        ${CMAKE_CURRENT_SOURCE_DIR}/test_p0_retention.py $<TARGET_FILE:test_command_fact_transport>)
+        ${CMAKE_CURRENT_SOURCE_DIR}/test_p0_retention.py $<TARGET_FILE:test_command_fact_transport> ${_p0_cutoff_mode})
       add_test(NAME p0_dual_flow COMMAND ${Python3_EXECUTABLE}
         ${CMAKE_CURRENT_SOURCE_DIR}/test_p0_dual_flow.py $<TARGET_FILE:test_command_fact_transport>)
       set_tests_properties(p0_retention_cutoff_counterexample p0_dual_flow PROPERTIES TIMEOUT 90

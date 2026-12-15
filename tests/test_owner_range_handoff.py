@@ -46,6 +46,9 @@ def create_standard(path):
                 FROM compact_context_refs r
                 JOIN context_candidates c ON c.id=r.candidate_key
                 JOIN context_fact_keys f ON f.id=r.fact_key;
+            CREATE TABLE pending (job TEXT, sequence INTEGER, payload BLOB NOT NULL,
+                PRIMARY KEY(sequence,job)) WITHOUT ROWID;
+            INSERT INTO pending VALUES('a',2,x'01'),('b',1,x'00'),('c',1,x'02');
             CREATE TABLE artifacts (id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL);
             INSERT INTO artifacts(body) VALUES('first'),('removed'),('last');
             DELETE FROM artifacts WHERE id=2;

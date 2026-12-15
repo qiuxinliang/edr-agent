@@ -541,7 +541,7 @@ static int test_p0_script_flow(const char *mode, int sequence) {
     }
   }
   cJSON_Delete(obj);
-  script_test_env("EDR_ORDINARY_HISTORY", on_hit ? "0" : "1");
+  if (!getenv("EDR_TEST_P0_INSTALL_PROFILE")) script_test_env("EDR_ORDINARY_HISTORY", on_hit ? "0" : "1");
   if (lab) script_lab_rule(pair);
   else assert(getenv("EDR_P0_IR_PATH") && *getenv("EDR_P0_IR_PATH"));
   edr_p0_rule_ir_reload();

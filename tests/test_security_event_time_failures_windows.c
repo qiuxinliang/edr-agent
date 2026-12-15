@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "../src/collector/security_subscription_win.h"
 
 enum Mode { OK, CONTEXT_FAIL, QUERY_FAIL, QUERY_SUCCESS, SMALL, HUGE, NO_MEMORY,
             RENDER_FAIL, SIZE_CHANGED, SHORT_COUNT, BAD_USED, SHORT_USED,
@@ -89,7 +90,29 @@ static int check(enum Mode next, DWORD bytes, DWORD expected_error,
   return 1;
 }
 
+static int check_subscription(void) {
+  EdrSecuritySubscription s = {0};
+  EVT_HANDLE stale = (EVT_HANDLE)(uintptr_t)ERROR_EVT_QUERY_RESULT_STALE;
+  EVT_HANDLE denied = (EVT_HANDLE)(uintptr_t)ERROR_ACCESS_DENIED;
+  if (edr_security_subscription_ready(&s, 0) || !edr_security_subscription_ready(&s, 1)) return 0;
+  /* Callback can arrive before subscription startup returns. Neither
+   * repeated errors nor an empty delivery is proof of recovery. */
+  if (edr_security_subscription_deliver(&s, EvtSubscribeActionError, stale) ||
+      edr_security_subscription_ready(&s, 1) ||
+      edr_security_subscription_deliver(&s, EvtSubscribeActionError, stale) ||
+      edr_security_subscription_deliver(&s, EvtSubscribeActionError, denied) ||
+      edr_security_subscription_deliver(&s, EvtSubscribeActionDeliver, NULL) ||
+      edr_security_subscription_ready(&s, 1) || s.episodes != 2) return 0;
+  if (!edr_security_subscription_deliver(&s, EvtSubscribeActionDeliver, (EVT_HANDLE)(uintptr_t)1) ||
+      !edr_security_subscription_ready(&s, 1) || edr_security_subscription_ready(&s, 0)) return 0;
+  return 1;
+}
+
 int main(void) {
+  if (!check_subscription()) {
+    fprintf(stderr, "Security subscription error or recovery state incorrect\n");
+    return 1;
+  }
   int ok = 1;
   DWORD error = 0u;
   if (edr_security_event_time_ns(NULL, &error) != 0u || error != ERROR_INVALID_HANDLE) return 1;

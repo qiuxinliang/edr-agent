@@ -98,6 +98,18 @@ static void typed_owner_tests(void) {
 #define ALERT_HEADER "{\"schema\":\"edr.local_baseline.alert.v1\",\"status\":\"ok\",\"top_anomalies\":[{\"detail\":\"UNRELATED-TEXT\"}]"
 #define ALERT_SCORE ALERT_HEADER ",\"alert_evaluation\":{\"ref\":\"" ALERT_REF "\",\"status\":\"found\",\"event_ns\":\"1797081400000000001\",\"state\":\"ADAPTIVE_ACTIVE\",\"cms_score\":0,\"total_score\":0.9,\"hst_score\":0.2,\"markov_score\":0.1,\"hard_ioa_score\":0.9,\"static_heur_score\":0.03,\"hard_prior_shortcircuit\":true,\"drift_triggered\":false,\"detail\":\"UNRELATED-TEXT\"}}"
   typed_owner_case("host-snap","pull_local_baseline","{}",BASELINE_HEADER "}",1);
+  typed_owner_case("weight-snap","pull_local_baseline","{}",BASELINE_HEADER ",\"weight_restores\":1,\"weight_gaps\":0}",1);
+  char *weights=persisted_body("weight-snap","pull_local_baseline");
+  cJSON *envelope=cJSON_Parse(weights);
+  cJSON *result=cJSON_GetObjectItemCaseSensitive(envelope,"result");
+  const char *text=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(result,"detail_utf8"));
+  CHECK(text);
+  cJSON *metrics=cJSON_Parse(text);
+  CHECK(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(metrics,"weight_restores"))==1);
+  CHECK(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(metrics,"weight_gaps"))==0);
+  cJSON_Delete(metrics);
+  cJSON_Delete(envelope);
+  free(weights);
   typed_owner_case("event-snap","pull_alert_baseline",ALERT_REQUEST,ALERT_SCORE,1);
   char *scoped=persisted_body("event-snap","pull_alert_baseline");
   CHECK(strstr(scoped,ALERT_REF) && strstr(scoped,"1797081400000000001") && strstr(scoped,"hard_prior_shortcircuit"));
@@ -126,6 +138,13 @@ static void typed_owner_tests(void) {
   typed_owner_case("listener-no-scope","get_listener_summary_v1","{}",listener,0);
   const char *snapshot="{\"count\":1,\"inline_count\":1,\"processes\":[{\"pid\":42,\"ppid\":1,\"name\":\"agent\",\"cmdline\":\"UNRELATED-TEXT\"}],\"artifact_path\":\"UNRELATED-TEXT\"}";
   typed_owner_case("snapshot-ok","host_process_tree","{\"max_procs\":2}",snapshot,1);
+  typed_owner_case("snapshot-partial","host_process_tree","{}",
+      "{\"count\":2,\"inline_count\":0,\"processes\":[],\"upload_status\":\"failed\",\"minio_key\":\"UNRELATED-TEXT\"}",1);
+  char *partial=persisted_body("snapshot-partial","host_process_tree");
+  CHECK(strstr(partial,"upload_status") && strstr(partial,"failed") && !strstr(partial,"minio_key"));
+  free(partial);
+  typed_owner_case("snapshot-invalid","host_process_tree","{}",
+      "{\"count\":0,\"inline_count\":0,\"processes\":[],\"upload_status\":\"UNRELATED-TEXT\"}",0);
   typed_owner_case("snapshot-over-limit","host_process_tree","{\"max_procs\":0}",snapshot,0);
   const char *modules="{\"pid\":42,\"count\":1,\"inline_count\":1,\"modules\":[{\"path\":\"/lib/libc.so\",\"base\":\"0x1234\",\"perms\":\"r-xp\",\"stdout\":\"UNRELATED-TEXT\"}]}";
   typed_owner_case("modules-ok","list_modules","{\"pid\":42,\"max_modules\":2}",modules,1);

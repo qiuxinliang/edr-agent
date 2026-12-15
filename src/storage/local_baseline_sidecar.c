@@ -1,5 +1,6 @@
 #include "edr/local_baseline_sidecar.h"
 #include "edr/config.h"
+#include "edr/sha256.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -34,6 +35,12 @@ struct EdrLocalBaselineSidecar {
   uint8_t alert_time_index_checked;
   sqlite3_stmt *alert_insert;
   uint64_t alert_write_errors;
+  int64_t loaded_checkpoint_ns;
+  /* Across restarts only an authenticated envelope proves origin. */
+  uint8_t weight_digests[4][EDR_SHA256_DIGEST_LEN];
+  unsigned next_digest;
+  int64_t verified_cutoff_ns;
+  uint32_t verified_samples;
 #else
   int unused;
 #endif
@@ -221,6 +228,11 @@ static const char *kSidecarSchemaSQL =
     "PRAGMA synchronous=NORMAL;"
     "PRAGMA busy_timeout=" BASELINE_STRING(SIDECAR_BUSY_MS) ";"
     "PRAGMA auto_vacuum=INCREMENTAL;"
+    "CREATE TABLE IF NOT EXISTS baseline_weights_v1("
+    " saved_ns INTEGER PRIMARY KEY, payload BLOB NOT NULL);"
+    "CREATE TRIGGER IF NOT EXISTS baseline_weights_bound AFTER INSERT ON baseline_weights_v1 BEGIN "
+    " DELETE FROM baseline_weights_v1 WHERE saved_ns < "
+    " (SELECT saved_ns FROM baseline_weights_v1 ORDER BY saved_ns DESC LIMIT 1 OFFSET 3); END;"
     "CREATE TABLE IF NOT EXISTS baseline_checkpoint ("
     "  id INTEGER PRIMARY KEY CHECK (id = 1),"
     "  cohort_tag TEXT NOT NULL,"
@@ -529,6 +541,7 @@ int edr_baseline_sidecar_save_checkpoint(EdrLocalBaselineSidecar *sc,
   if (!ok) {
     return -3;
   }
+  if (!sqlite3_get_autocommit(sc->db)) return 0;
   char *vac_err = NULL;
   (void)sqlite3_exec(sc->db, "PRAGMA incremental_vacuum(64);", NULL, NULL, &vac_err);
   if (vac_err) sqlite3_free(vac_err);
@@ -617,6 +630,7 @@ int edr_baseline_sidecar_load_checkpoint(EdrLocalBaselineSidecar *sc,
   memcpy(eng, plain_ptr, load_sz);
   if (suffix) memcpy((uint8_t *)eng + v2_sz, suffix, expected_sz - v2_sz);
   edr_local_baseline_recount_staging(eng);
+  sc->loaded_checkpoint_ns = sqlite3_column_int64(stmt, 3);
   free(opened);
   if (out_cohort_tag && out_cohort_cap > 0u) {
     snprintf(out_cohort_tag, out_cohort_cap, "%s", cohort ? (const char *)cohort : "");
@@ -824,6 +838,7 @@ static EdrLocalBaselineAnomaly s_rt_anomalies[EDR_BASELINE_TOP_ANOMALIES_CAP];
 static uint32_t s_rt_anomaly_used = 0u;
 static int s_rt_dirty = 0;
 static int64_t s_rt_last_mature_ns = 0;
+static int64_t s_retry_cutoff_ns, s_retry_alert_ns;
 
 static void ensure_rt_lock(void) {
 #ifdef _WIN32
@@ -852,6 +867,9 @@ void edr_local_baseline_runtime_apply_config(const EdrConfig *cfg) {
   ensure_rt_lock();
   RT_LOCK();
   s_rt_enabled = cfg->local_baseline.enabled ? 1 : 0;
+#ifdef EDR_HAVE_SQLITE
+  if (s_rt_sc) s_rt_sc->verified_cutoff_ns = 0;
+#endif
   if (cfg->local_baseline.cohort_tag[0]) {
     snprintf(s_rt_cohort, sizeof(s_rt_cohort), "%s", cfg->local_baseline.cohort_tag);
   } else {
@@ -1018,6 +1036,12 @@ int edr_local_baseline_runtime_init(const char *evidence_cache_path,
     char loaded_cohort[64] = {0};
     int rc = edr_baseline_sidecar_load_checkpoint(s_rt_sc, s_rt_eng, loaded_cohort, sizeof(loaded_cohort));
     const char *operation = "load";
+#ifdef EDR_HAVE_SQLITE
+    if (rc == 0) {
+      int64_t stamp = s_rt_sc->loaded_checkpoint_ns, now = baseline_now_ns();
+      s_rt_stats.last_checkpoint_ns = stamp > 0 && stamp <= now ? stamp : now;
+    }
+#endif
     if (rc == -3) { /* Only SQLITE_DONE establishes that no checkpoint exists. */
       operation = "initialize";
       int64_t now_ns = baseline_now_ns();
@@ -1304,6 +1328,7 @@ int edr_local_baseline_runtime_evaluate_detail_with_ref(
   if (matured >= 512u && obs->hard_ioa_score < 0.5f) {
     if (out->total_score >= 0.62f && (out->markov_score >= 0.45f || out->hst_score >= 0.40f)) {
       is_anomaly = 1;
+      out->request_collection = (uint8_t)!obs->maintenance_or_signed_update;
     } else if (!obs->signer_trusted && out->total_score >= 0.42f &&
                out->markov_score >= 0.45f && out->cms_score >= 0.90f) {
       is_anomaly = 1;
@@ -1359,21 +1384,215 @@ int edr_local_baseline_runtime_evaluate(const EdrBaselineObservation *obs,
   return edr_local_baseline_runtime_evaluate_ctx(obs, 0u, NULL, NULL, out);
 }
 
+#ifdef EDR_HAVE_SQLITE
+/* Keep the time, cohort and count inside the model's protection envelope.
+ * Never restore a historical staging queue, freeze state or alert receipt. */
+typedef struct {
+  uint64_t checksum;
+  int64_t saved_ns;
+  uint32_t version;
+  uint32_t samples;
+  char cohort[64];
+  uint8_t policy[EDR_SHA256_DIGEST_LEN];
+} WeightHeader;
+
+static void weight_policy(uint8_t out[EDR_SHA256_DIGEST_LEN]) {
+  /* A different feature mapping, model, publisher set or training policy
+   * cannot supply an interchangeable generation. */
+  static const uint8_t origin[] = "local-trusted-admission:hst-cms-markov-v1:features16-v1";
+  EdrSha256Ctx ctx;
+  edr_sha256_init(&ctx);
+  edr_sha256_update(&ctx, origin, sizeof(origin));
+  edr_sha256_update(&ctx, (const uint8_t *)&s_rt_staging_hours, sizeof(s_rt_staging_hours));
+  edr_sha256_update(&ctx, (const uint8_t *)&s_rt_rollback_hours, sizeof(s_rt_rollback_hours));
+  edr_sha256_update(&ctx, (const uint8_t *)&s_rt_maintenance_until_ms, sizeof(s_rt_maintenance_until_ms));
+  edr_sha256_update(&ctx, (const uint8_t *)s_rt_trusted_publishers, strlen(s_rt_trusted_publishers));
+  edr_sha256_final(&ctx, out);
+}
+
+static void weight_digest(const uint8_t *p, size_t n, uint8_t out[EDR_SHA256_DIGEST_LEN]) {
+  EdrSha256Ctx ctx;
+  edr_sha256_init(&ctx);
+  edr_sha256_update(&ctx, p, n);
+  edr_sha256_final(&ctx, out);
+}
+
+static uint64_t weight_checksum(const uint8_t *p, size_t len) {
+  return sidecar_fnv1a_64(p + sizeof(uint64_t), len - sizeof(uint64_t));
+}
+
+/* At most twice per rollback window, only on an existing dirty flush. */
+static int archive_weights(int64_t now) {
+  EdrLocalBaselineSidecar *sc = s_rt_sc;
+  uint32_t samples = edr_local_baseline_matured_samples(s_rt_eng);
+  if (!samples || s_retry_alert_ns ||
+      edr_local_baseline_get_state(s_rt_eng) != EDR_BASELINE_STATE_ADAPTIVE_ACTIVE) return 0;
+  sqlite3_stmt *q = NULL;
+  if (sqlite3_prepare_v2(sc->db, "SELECT max(saved_ns) FROM baseline_weights_v1", -1,
+                         &q, NULL) != SQLITE_OK) return -1;
+  int rc = sqlite3_step(q);
+  int64_t last = rc == SQLITE_ROW ? sqlite3_column_int64(q, 0) : 0;
+  sqlite3_finalize(q);
+  if (rc != SQLITE_ROW) return -1;
+  if (last > 0 && now - last < (int64_t)s_rt_rollback_hours * 1800LL * 1000000000LL) return 0;
+  size_t bytes = edr_local_baseline_weight_bytes(), len = sizeof(WeightHeader) + bytes;
+  WeightHeader *h = (WeightHeader *)calloc(1, len);
+  if (!h) return -1;
+  h->version = 1u;
+  h->saved_ns = now;
+  h->samples = samples;
+  weight_policy(h->policy);
+  snprintf(h->cohort, sizeof(h->cohort), "%s", s_rt_cohort);
+  memcpy(h + 1, s_rt_eng, bytes);
+  h->checksum = weight_checksum((const uint8_t *)h, len);
+  uint8_t *sealed = NULL;
+  size_t n = 0u;
+  q = NULL;
+  int ok = sidecar_seal_blob(sc, h, len, &sealed, &n) >= 0 &&
+           (!(sc->enc_enabled || sc->alert_requires_crypto) || sealed) &&
+           sqlite3_prepare_v2(sc->db, "INSERT INTO baseline_weights_v1 VALUES(?,?)", -1, &q, NULL) == SQLITE_OK &&
+           sqlite3_bind_int64(q, 1, now) == SQLITE_OK &&
+           sqlite3_bind_blob(q, 2, sealed ? (void *)sealed : (void *)h,
+                             (int)(sealed ? n : len), SQLITE_STATIC) == SQLITE_OK &&
+           sqlite3_step(q) == SQLITE_DONE;
+  sqlite3_finalize(q);
+  if (ok && !sealed)
+    weight_digest((const uint8_t *)h, len, sc->weight_digests[sc->next_digest++ % 4u]);
+  free(sealed);
+  free(h);
+  return ok ? 0 : -1;
+}
+
+static int decode_weights(sqlite3_stmt *q, EdrLocalBaselineEngine *target) {
+  size_t len = sizeof(WeightHeader) + edr_local_baseline_weight_bytes();
+  size_t n = (size_t)sqlite3_column_bytes(q, 1);
+  if (n != len + (s_rt_sc->enc_enabled ? 36u : 0u)) return -1;
+  const uint8_t *raw = (const uint8_t *)sqlite3_column_blob(q, 1);
+  uint8_t *opened = NULL;
+  size_t decrypted = 0;
+  int rc = -1;
+  if (raw && sidecar_open_blob(s_rt_sc, raw, n, &opened, &decrypted) >= 0 &&
+      (opened ? decrypted : n) == len && (!s_rt_sc->enc_enabled || opened)) {
+    const uint8_t *plain = opened ? opened : raw;
+    WeightHeader h;
+    memcpy(&h, plain, sizeof(h));
+    uint8_t policy[EDR_SHA256_DIGEST_LEN];
+    weight_policy(policy);
+    int trusted = opened != NULL;
+    if (!trusted) {
+      uint8_t digest[EDR_SHA256_DIGEST_LEN];
+      weight_digest(plain, len, digest);
+      for (unsigned i = 0; i < 4; ++i)
+        if (!memcmp(digest, s_rt_sc->weight_digests[i], sizeof(digest))) trusted = 1;
+    }
+    if (trusted && !memcmp(h.policy, policy, sizeof(policy)) && h.version == 1 && h.checksum == weight_checksum(plain, len) &&
+        h.saved_ns == sqlite3_column_int64(q, 0) && h.saved_ns > 0 &&
+        !strncmp(h.cohort, s_rt_cohort, sizeof(h.cohort))) {
+      rc = edr_local_baseline_restore_weights(target, plain + sizeof(h), len - sizeof(h), h.samples);
+    }
+  }
+  free(opened);
+  return rc;
+}
+
+/* The inclusive alert window rules out even a snapshot at the cutoff.
+ * Remove later generations atomically with checkpoint replacement. */
+static int rollback_weights(int64_t now, int64_t cutoff, int checkpoint_needed) {
+  sqlite3 *db = s_rt_sc->db;
+  if (sqlite3_exec(db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) return -2;
+  EdrLocalBaselineEngine *copy = NULL;
+  sqlite3_stmt *q = NULL;
+  const char *sql = "SELECT saved_ns,payload FROM baseline_weights_v1 "
+                    "WHERE saved_ns<? ORDER BY saved_ns DESC LIMIT 1";
+  /* The weights only change on admission or maturity, both counted.
+   * A burst with no intervening learning can reuse the already verified
+   * in-memory model for later cutoffs. Still prune staging and history. */
+  int current = s_rt_sc->verified_cutoff_ns > 0 && cutoff >= s_rt_sc->verified_cutoff_ns &&
+                s_rt_sc->verified_samples == edr_local_baseline_matured_samples(s_rt_eng);
+  int rc = current ? 0 : -1;
+  if (!current && sqlite3_prepare_v2(db, sql, -1, &q, NULL) == SQLITE_OK &&
+      sqlite3_bind_int64(q, 1, cutoff) == SQLITE_OK) {
+    int step = sqlite3_step(q);
+    if (step == SQLITE_DONE) rc = 1;
+    if (step == SQLITE_ROW && (copy = (EdrLocalBaselineEngine *)malloc(edr_local_baseline_memory_bytes())) != NULL) {
+      memcpy(copy, s_rt_eng, edr_local_baseline_memory_bytes());
+      rc = decode_weights(q, copy);
+    }
+  }
+  sqlite3_finalize(q);
+  q = NULL;
+  int changed = rc == 0 && copy &&
+      (edr_local_baseline_matured_samples(copy) != edr_local_baseline_matured_samples(s_rt_eng) ||
+       memcmp(copy, s_rt_eng, edr_local_baseline_weight_bytes()));
+  int ok = sqlite3_prepare_v2(db, "DELETE FROM baseline_weights_v1 WHERE saved_ns>=?", -1, &q, NULL) == SQLITE_OK &&
+           sqlite3_bind_int64(q, 1, cutoff) == SQLITE_OK && sqlite3_step(q) == SQLITE_DONE;
+  sqlite3_finalize(q);
+  int was_frozen = edr_local_baseline_get_state(s_rt_eng) == EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT;
+  if (rc != 0) edr_local_baseline_freeze_learning(s_rt_eng, now);
+  int persist = changed || checkpoint_needed || (rc && !was_frozen);
+  ok = ok && edr_baseline_sidecar_purge_staging_since(s_rt_sc, cutoff, NULL) == 0 &&
+       (!persist || edr_baseline_sidecar_save_checkpoint(s_rt_sc, s_rt_cohort, changed ? copy : s_rt_eng, now) == 0) &&
+       sqlite3_exec(db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+  if (!ok) {
+    sqlite3_exec(db, "ROLLBACK", NULL, NULL, NULL);
+    rc = -2;
+  } else {
+    if (changed) {
+      memcpy(s_rt_eng, copy, edr_local_baseline_memory_bytes());
+      s_rt_stats.matured_count = edr_local_baseline_matured_samples(s_rt_eng);
+      s_rt_stats.warmup_ready = (uint8_t)(s_rt_stats.matured_count >= 512);
+      s_rt_stats.weight_restores++;
+    }
+    if (!current) {
+      s_rt_sc->verified_cutoff_ns = rc == 0 ? cutoff : 0;
+      s_rt_sc->verified_samples = edr_local_baseline_matured_samples(s_rt_eng);
+    }
+    if (persist) {
+      s_rt_stats.checkpoint_saves++;
+      s_rt_stats.last_checkpoint_ns = now;
+      s_rt_dirty = 0;
+    }
+  }
+  free(copy);
+  return rc;
+}
+#endif
+
 void edr_local_baseline_runtime_on_alert(int64_t now_ns) {
+  if (now_ns <= 0) now_ns = baseline_now_ns();
   ensure_rt_lock();
   RT_LOCK();
   int64_t rollback_ns = (int64_t)(s_rt_rollback_hours >= 1u ? s_rt_rollback_hours : 48u) * 3600LL * 1000000000LL;
-  if (s_rt_eng) {
+  if (s_rt_eng && s_rt_enabled) {
+    if (s_retry_alert_ns && s_retry_cutoff_ns < now_ns - rollback_ns)
+      rollback_ns = now_ns - s_retry_cutoff_ns;
+#ifdef EDR_HAVE_SQLITE
+    uint32_t previous_streak = edr_local_baseline_frozen_streak(s_rt_eng, NULL);
+#endif
     size_t purged = edr_local_baseline_rollback_on_alert_window(s_rt_eng, now_ns, rollback_ns);
     if (edr_local_baseline_get_state(s_rt_eng) == EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT)
       s_rt_stats.reset_alert++;
     s_rt_stats.rollback_count += (uint64_t)(purged > 0u ? purged : 1u);
     s_rt_stats.state = edr_local_baseline_get_state(s_rt_eng);
     s_rt_dirty = 1;
-  }
-  if (s_rt_sc) {
-    int64_t cutoff = now_ns - rollback_ns;
-    (void)edr_baseline_sidecar_purge_staging_since(s_rt_sc, cutoff, NULL);
+    int rc = 1;
+#ifdef EDR_HAVE_SQLITE
+    if (s_rt_sc) {
+      sqlite3_busy_timeout(s_rt_sc->db, 0);
+      rc = rollback_weights(now_ns, now_ns - rollback_ns, purged || previous_streak || s_retry_alert_ns);
+      sqlite3_busy_timeout(s_rt_sc->db, SIDECAR_BUSY_MS);
+    }
+#endif
+    s_retry_alert_ns = rc == -2 ? now_ns : 0;
+    s_retry_cutoff_ns = rc == -2 ? now_ns - rollback_ns : 0;
+    if (rc != 0) {
+      if (!s_rt_sc || rc == -2) edr_local_baseline_freeze_learning(s_rt_eng, now_ns);
+      s_rt_stats.state = edr_local_baseline_get_state(s_rt_eng);
+      uint64_t gaps = ++s_rt_stats.weight_gaps;
+      if ((gaps & (gaps - 1)) == 0)
+        fprintf(stderr, "[local_baseline] weight rollback unavailable rc=%d count=%llu\n",
+                rc, (unsigned long long)gaps);
+    }
   }
   RT_UNLOCK();
 }
@@ -1391,7 +1610,7 @@ size_t edr_local_baseline_runtime_tick(int64_t now_ns) {
   int report_frozen = 0;
   EdrLocalBaselineRuntimeStats frozen;
   RT_LOCK();
-  if (!s_rt_eng) {
+  if (!s_rt_eng || !s_rt_enabled) {
     RT_UNLOCK();
     return 0u;
   }
@@ -1399,6 +1618,15 @@ size_t edr_local_baseline_runtime_tick(int64_t now_ns) {
   if (s_rt_last_mature_ns == 0 ||
       (now_ns > s_rt_last_mature_ns && (now_ns - s_rt_last_mature_ns) >= 60LL * 1000000000LL)) {
     s_rt_last_mature_ns = now_ns;
+#ifdef EDR_HAVE_SQLITE
+    if (s_retry_alert_ns && s_rt_sc &&
+        rollback_weights(now_ns, s_retry_cutoff_ns, 1u) != -2)
+      s_retry_alert_ns = s_retry_cutoff_ns = 0;
+#endif
+    if (s_retry_alert_ns) {
+      RT_UNLOCK();
+      return 0u;
+    }
     matured = edr_local_baseline_mature_staging(s_rt_eng, now_ns);
     if (matured > 0u) {
       s_rt_stats.matured_count += (uint64_t)matured;
@@ -1419,6 +1647,10 @@ size_t edr_local_baseline_runtime_tick(int64_t now_ns) {
         s_rt_stats.checkpoint_saves++;
         s_rt_stats.last_checkpoint_ns = now_ns;
         s_rt_dirty = 0;
+#ifdef EDR_HAVE_SQLITE
+        if (archive_weights(now_ns) != 0)
+          fprintf(stderr, "[local_baseline] weight archive failed sqlite=%d\n", sqlite3_extended_errcode(s_rt_sc->db));
+#endif
         if (edr_local_baseline_get_state(s_rt_eng) == EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT) {
           runtime_stats_locked(&frozen);
           report_frozen = 1;
@@ -1535,6 +1767,7 @@ int edr_local_baseline_runtime_snapshot_json(char *out, size_t out_cap) {
       "\"staging_admitted_count\":%llu,"
       "\"matured_count\":%llu,"
       "\"rollback_count\":%llu,"
+      "\"weight_restores\":%llu,\"weight_gaps\":%llu,"
       "\"checkpoint_saves\":%llu,"
       "\"anomaly_count\":%llu,"
       "\"last_total_score\":%.4f,"
@@ -1567,6 +1800,8 @@ int edr_local_baseline_runtime_snapshot_json(char *out, size_t out_cap) {
       (unsigned long long)s_rt_stats.staging_admitted_count,
       (unsigned long long)s_rt_stats.matured_count,
       (unsigned long long)s_rt_stats.rollback_count,
+      (unsigned long long)s_rt_stats.weight_restores,
+      (unsigned long long)s_rt_stats.weight_gaps,
       (unsigned long long)s_rt_stats.checkpoint_saves,
       (unsigned long long)s_rt_stats.anomaly_count,
       (double)s_rt_stats.last_total_score,
@@ -1651,8 +1886,11 @@ int edr_local_baseline_runtime_snapshot_json(char *out, size_t out_cap) {
 
 void edr_local_baseline_runtime_shutdown(void) {
   RT_LOCK();
-  if (s_rt_eng && s_rt_sc) {
+  if (s_rt_eng && s_rt_sc && s_rt_enabled) {
     int64_t now_ns = baseline_now_ns();
+#ifdef EDR_HAVE_SQLITE
+    if (s_retry_alert_ns) (void)rollback_weights(now_ns, s_retry_cutoff_ns, 1u);
+#endif
     if (edr_baseline_sidecar_save_checkpoint(s_rt_sc, s_rt_cohort, s_rt_eng, now_ns) == 0) {
       s_rt_stats.checkpoint_saves++;
       s_rt_stats.last_checkpoint_ns = now_ns;
@@ -1672,6 +1910,7 @@ void edr_local_baseline_runtime_shutdown(void) {
   s_rt_anomaly_used = 0u;
   s_rt_dirty = 0;
   s_rt_last_mature_ns = 0;
+  s_retry_alert_ns = s_retry_cutoff_ns = 0;
   s_rt_enabled = 1;
   s_rt_staging_full_count = 0u;
   s_rt_staging_hours = 24u;

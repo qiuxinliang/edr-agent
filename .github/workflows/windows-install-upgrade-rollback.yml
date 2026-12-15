@@ -450,7 +450,7 @@ jobs:
             Expand-Archive -LiteralPath $baselineZip[0].FullName -DestinationPath packages\baseline -Force
             if ($env:EDR_VALIDATION_REBUILD -ceq 'true') {
               $draft = Get-ImmutableRelease $env:TARGET_TAG
-              if ($env:TARGET_TAG -cnotin @('win_3.2.796','win_3.2.798','win_3.2.799') -or $env:BASELINE_TAG -cne 'win_3.2.788' -or
+              if ($env:TARGET_TAG -cnotin @('win_3.2.796','win_3.2.798','win_3.2.799','win_3.2.800') -or $env:BASELINE_TAG -cne 'win_3.2.788' -or
                   $draft.draft -ne $true -or $draft.target_commitish -cne $env:GITHUB_SHA -or
                   $draft.body -cnotmatch '<!-- edr-release-validation-only:true -->' -or
                   $targetManifestObj.build_provenance.run_id -cne $env:GITHUB_RUN_ID -or
@@ -761,7 +761,7 @@ jobs:
           }
           if ($env:EDR_VALIDATION_REBUILD -ceq 'true') {
             $lifecycleParams.RebuildPart = $env:EDR_REBUILD_PART
-            $expectedScope = if ($env:TARGET_TAG -cin @('win_3.2.796','win_3.2.798','win_3.2.799')) { 'full' } else { 'headless' }
+            $expectedScope = if ($env:TARGET_TAG -cin @('win_3.2.796','win_3.2.798','win_3.2.799','win_3.2.800')) { 'full' } else { 'headless' }
             if ($env:BASELINE_TAG -cne 'win_3.2.788' -or $env:LIFECYCLE_PACKAGE_SCOPE -cne $expectedScope -or
                 -not $lifecycleParams.ExerciseInstallerTimeout -or $env:OBSERVED_BUILD_RUN) {
               throw 'Validation rebuild requires the original baseline, current-run installer and timeout recovery'

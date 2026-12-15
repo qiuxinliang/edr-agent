@@ -251,15 +251,16 @@ class FakeGitHub:
 
 class RebuildDraftTests(unittest.TestCase):
     def test_rebuild_keeps_version_and_isolates_runs(self):
-        for version in ("3.2.790", "3.2.795", "3.2.796", "3.2.797", "3.2.798", "3.2.799"):
+        for version in ("3.2.790", "3.2.795", "3.2.796", "3.2.797", "3.2.798", "3.2.799", "3.2.800"):
             tag = "win_" + version
-            scope = "full" if version in ("3.2.796", "3.2.798", "3.2.799") else "headless"
+            scope = "full" if version in ("3.2.796", "3.2.798", "3.2.799", "3.2.800") else "headless"
             other_scope = "headless" if scope == "full" else "full"
             full_ref = "d57384b1cb86c367c422f9de5feaf27573d7f6f0"
             headless_ref = "f93a269b7e9574faef8ebed82b3b10a31ed80ca0"
             env = dict(EDR_VALIDATION_REBUILD="true", EDR_AGENT_RELEASE_TAG=tag,
                        GITHUB_REPOSITORY="qiuxinliang/edr-agent", GITHUB_EVENT_NAME="workflow_dispatch",
-                       GITHUB_REF_NAME=(f"codex/win-{version}-script-cache" if version in ("3.2.798", "3.2.799")
+                       GITHUB_REF_NAME=("codex/win-3.2.800-cache-validation" if version == "3.2.800"
+                                        else f"codex/win-{version}-script-cache" if version in ("3.2.798", "3.2.799")
                                         else f"codex/win-{version}-validation-rebuild"),
                        GITHUB_RUN_ID="123", GITHUB_SHA="a" * 40,
                        EDR_RELEASE_VALIDATION_ONLY="true", EDR_RELEASE_CANDIDATE="true",

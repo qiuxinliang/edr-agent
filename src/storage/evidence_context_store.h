@@ -13,7 +13,7 @@ typedef struct {
   int use_fact_octet_length; /* UTF-8 stores on SQLite with native octet_length. */
   int sqlite_error_code; /* Original SQLite failure; rollback does not overwrite it. */
   int cache_stmts;
-  sqlite3_stmt *cached_lookup;
+  sqlite3_stmt *cached_lookup, *cached_fresh_source;
   sqlite3_stmt *cached_candidate_find, *cached_candidate_insert;
   sqlite3_stmt *cached_fact_find, *cached_fact_number;
   sqlite3_stmt *cached_ref_insert, *cached_old_delete;
@@ -69,6 +69,9 @@ int edr_context_store_migrate_batch(EdrContextStore *store, unsigned limit,
 sqlite3_stmt *edr_context_store_prepare_lookup(EdrContextStore *store);
 sqlite3_stmt *edr_context_store_acquire_lookup(EdrContextStore *store);
 void edr_context_store_release_lookup(EdrContextStore *store, sqlite3_stmt *stmt);
+/* Requires the fact lookup's pinned read snapshot. Positive only when no
+ * owner could have the canonical source or an alias. Errors are negative. */
+int edr_context_store_fresh_source(EdrContextStore *store, const char *artifact);
 int edr_context_store_bind_lookup(EdrContextStore *store, sqlite3_stmt *stmt,
                                   const char *artifact_id);
 /* Normal writes keep an existing legacy identity in place. Only the explicit

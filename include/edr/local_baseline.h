@@ -79,6 +79,7 @@ typedef struct {
   uint8_t admitted_to_staging;
   uint8_t staging_full; /* Eligible but refused to preserve pending samples. */
   EdrBaselineReset recovery_reset;
+  uint8_t request_collection; /* Warm, corroborated shadow score. Never a verdict. */
 } EdrBaselineVerdict;
 
 typedef struct EdrLocalBaselineEngine EdrLocalBaselineEngine;
@@ -87,6 +88,11 @@ EdrLocalBaselineEngine *edr_local_baseline_create(uint64_t seed);
 void edr_local_baseline_destroy(EdrLocalBaselineEngine *eng);
 
 size_t edr_local_baseline_memory_bytes(void);
+/* Only the learned prefix is restored; never revive staging or clear a freeze. */
+size_t edr_local_baseline_weight_bytes(void);
+void edr_local_baseline_freeze_learning(EdrLocalBaselineEngine *eng, int64_t now_ns);
+int edr_local_baseline_restore_weights(EdrLocalBaselineEngine *eng, const void *data,
+                                       size_t bytes, uint32_t samples);
 size_t edr_local_baseline_v1_memory_bytes(void);
 size_t edr_local_baseline_v2_memory_bytes(void);
 /* Both checkpoint readers rebuild derived occupancy after integrity validation. */

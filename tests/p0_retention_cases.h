@@ -119,6 +119,7 @@ static void t19_assert_bundle_full(const EdrEvidenceCacheStatus *s) {
 static int test_p0_retention(const char *step, int deferred, int tight, int64_t t) {
   const char *queue = "t19-queue.db", *cache = "t19-cache.db";
   int start = !strcmp(step, "start"), promote = !strcmp(step, "promote");
+  int retry = !strcmp(step, "retry");
   int page_cap = getenv("EDR_TEST_T19_PAGE_CAP") != NULL;
   int dual_flow = getenv("EDR_TEST_T19_DUAL_FLOW") != NULL;
   int framed = getenv("EDR_TEST_T19_FRAME") != NULL;
@@ -141,7 +142,7 @@ static int test_p0_retention(const char *step, int deferred, int tight, int64_t 
   unsigned port = getenv("EDR_TEST_T19_OTHER_PORTS") ? 51841u : 51741u;
   EdrEvidenceCacheStatus s;
   EdrBehaviorRecord *r = calloc(1, sizeof(*r));
-  assert(r && (start || promote || !strcmp(step, "finish")));
+  assert(r && (start || retry || promote || !strcmp(step, "finish")));
   assert(getenv("EDR_P0_PURPOSE_ARCHIVE_BASE") && *getenv("EDR_P0_PURPOSE_ARCHIVE_BASE"));
   identity(r, 9000);
   r->type = EDR_EVENT_PROCESS_CREATE;
@@ -189,14 +190,46 @@ static int test_p0_retention(const char *step, int deferred, int tight, int64_t 
     edr_behavior_bind_parent_context(other);
   }
 
-  edr_local_evidence_cache_test_set_now_unix_ns(t + (start ? 0 : promote ? 45 : 47) * T19_SEC);
+  edr_local_evidence_cache_test_set_now_unix_ns(t + (start ? 0 : retry ? 3 : promote ? 45 : 47) * T19_SEC);
   /* Isolate the original cutoff from a failed generation check on restart.
    * On the final reopen explicitly exercise the unverified-generation path. */
-  edr_local_evidence_cache_test_set_window_recovery_identity(promote);
+  edr_local_evidence_cache_test_set_window_recovery_identity(promote || retry);
   edr_local_evidence_cache_test_set_retention_monotonic_ms(10000);
   /* A restart can also change the minimum parent residence. The original
    * floor, not a fresh 72 hours, must survive the burst and its replay. */
   assert(!edr_local_evidence_cache_open(cache, 16, burst && !start ? 72 : 24));
+  if (retry) {
+    /* Read and ingest under sustained pressure before opening the queue. */
+    t19_read(r, "blocked");
+    assert(!sql_number(cache, "SELECT count(*) FROM p0_candidates"));
+    t19_net_input(r, 3, 51739, 1);
+    const char *gap = getenv("EDR_TEST_T19_RETRY_GAP");
+    if (gap) {
+      EdrBehaviorRecord *extra = calloc(1, sizeof(*extra));
+      assert(extra);
+      identity(extra, r->pid);
+      extra->event_time_ns = t + 3 * T19_SEC;
+      strcpy(extra->event_id, "t19-extra");
+      if (!strcmp(gap, "parent")) {
+        extra->pid = r->ppid;
+        extra->process_start_key = r->parent_process_start_key;
+        extra->process_creation_filetime_100ns = r->parent_process_creation_filetime_100ns;
+        extra->type = EDR_EVENT_NET_CONNECT;
+        extra->net_dport = 51738;
+        strcpy(extra->net_dst, "192.0.2.74");
+      } else {
+        assert(!strcmp(gap, "script"));
+        extra->type = EDR_EVENT_SCRIPT_POWERSHELL;
+        extra->process_creation_filetime_100ns = r->process_creation_filetime_100ns;
+      }
+      edr_local_evidence_cache_record_behavior(extra);
+      free(extra);
+    }
+    t19_net(r, 3, 51743);
+    edr_local_evidence_cache_close();
+    free(r);
+    return 0;
+  }
   if (promote) {
     t19_read(r, "reopened");
     if (pair) t19_read(other, "other_before");

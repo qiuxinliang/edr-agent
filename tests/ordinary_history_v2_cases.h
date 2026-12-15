@@ -298,6 +298,7 @@ static void history_v2_configure(EdrConfig *cfg) {
   edr_command_bind_config(cfg);
   edr_egress_set_command_result_validator(edr_command_state_result_authorized);
   assert(!test_env("EDR_COMMAND_STATE_DIR", "command-state") && !test_env("EDR_SOAR_REPORT_ALWAYS", "1"));
+  if (getenv("EDR_TEST_P0_INSTALL_PROFILE")) return;
   assert(!test_env("EDR_ORDINARY_HISTORY", "1") && !test_env("EDR_EVIDENCE_FIELD_ENCRYPT", "1"));
   assert(!test_env("EDR_EVIDENCE_FIELD_KEY_HEX", ""));
 }

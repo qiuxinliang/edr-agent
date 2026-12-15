@@ -93,11 +93,26 @@ def data_tables(objects):
             name not in ("compact_context_refs", "probe_owner_ranges")]
 
 
+def fixture_rows(db, name):
+    table = quote(name)
+    # For a WITHOUT ROWID table index_info(table) returns the primary key
+    # in storage order. Keep rowid as part of every other table's identity.
+    keys = [quote(row[2]) for row in db.execute(f"PRAGMA index_info({table})")]
+    fields = [quote(row[1]) for row in db.execute(f"PRAGMA table_info({table})")]
+    if not keys:
+        fields.insert(0, "rowid")
+        keys = ["rowid"]
+    return fields, db.execute(f"SELECT {','.join(fields)} FROM {table} ORDER BY {','.join(keys)}")
+
+
+def copy_fixture_rows(source, dest, name):
+    fields, rows = fixture_rows(source, name)
+    params = ",".join("?" for _ in fields)
+    dest.executemany(f"INSERT INTO {quote(name)}({','.join(fields)}) VALUES({params})", rows)
+
+
 def protected_rows(db, tables):
-    rows = [
-        (name, *fingerprint(db.execute(f"SELECT rowid,* FROM {quote(name)} ORDER BY rowid")))
-        for name in tables
-    ]
+    rows = [(name, *fingerprint(fixture_rows(db, name)[1])) for name in tables]
     rows.append(("sqlite_sequence", *fingerprint(db.execute("SELECT * FROM sqlite_sequence ORDER BY name"))))
     return fingerprint(rows)[0]
 
@@ -135,11 +150,7 @@ def pack_fixture(standard: Path, packed: Path) -> Manifest:
                 if kind == "table":
                     dest.execute(ddl)
             for name in tables:
-                table = quote(name)
-                width = len(source.execute(f"PRAGMA table_info({table})").fetchall()) + 1
-                params = ",".join("?" for _ in range(width))
-                dest.executemany(f"INSERT INTO {table}(rowid,{columns(source, table)}) VALUES({params})",
-                                 source.execute(f"SELECT rowid,* FROM {table} ORDER BY rowid"))
+                copy_fixture_rows(source, dest, name)
             dest.execute("DELETE FROM sqlite_sequence")
             dest.executemany("INSERT INTO sqlite_sequence VALUES (?,?)",
                              source.execute("SELECT * FROM sqlite_sequence ORDER BY rowid"))
@@ -167,10 +178,6 @@ def pack_fixture(standard: Path, packed: Path) -> Manifest:
             dest.commit()
     return Manifest(fingerprint(objects)[0], packed_schema, expect_protected,
                     expect_refs, expect_projection, count, auto_vacuum, encoding, application_id)
-
-
-def columns(db, table):
-    return ",".join(quote(row[1]) for row in db.execute(f"PRAGMA table_info({table})"))
 
 
 def enforce_budget(db, path, page_budget, max_db_bytes, reserve_bytes):

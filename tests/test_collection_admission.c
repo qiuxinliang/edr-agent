@@ -346,7 +346,71 @@ static void test_file_regex_requires_full_event_type_admission(void) {
   remove(manifest_path);
 }
 
+static void test_baseline_collection_stays_local(void) {
+  EdrConfig cfg = adaptive_config(1);
+  EdrBehaviorRecord r, child;
+  set_generation(&r, 331, 0);
+  set_generation(&child, 332, 331);
+  test_now_ms += 3600000u;
+  cfg.collection.adaptive_boost_seconds = 30;
+  edr_adaptive_collection_configure(&cfg);
+  EdrSensorInterestEvent e = event_of(EDR_EVENT_FILE_WRITE, 331, 0, "actor", "file");
+  edr_adaptive_collection_observe_baseline(&r);
+  assert(!edr_adaptive_collection_should_admit_interest(&e));
+  strcpy(r.process_generation_source, "kernel_payload_live_telemetry");
+  edr_adaptive_collection_observe_baseline(&r);
+  assert(edr_adaptive_collection_should_admit_interest(&e));
+  e.process_creation_filetime_100ns++;
+  assert(!edr_adaptive_collection_should_admit_interest(&e));
+  e.process_creation_filetime_100ns = 0;
+  assert(edr_adaptive_collection_should_admit_interest(&e));
+  e.process_start_key = 0;
+  assert(!edr_adaptive_collection_should_admit_interest(&e));
+  e = event_of(EDR_EVENT_SCRIPT_POWERSHELL, 331, 0, "actor", "");
+  assert(!edr_adaptive_collection_should_admit_interest(&e));
+  e = event_of(EDR_EVENT_NET_CONNECT, 999, 0, "powershell.exe", "");
+  assert(!edr_adaptive_collection_should_admit_interest(&e));
+  e = event_of(EDR_EVENT_REG_SET_VALUE, 332, 331, "child", "");
+  assert(!edr_adaptive_collection_should_admit_interest(&e));
+  test_now_ms += 29000u;
+  edr_adaptive_collection_observe_baseline(&r);
+  edr_adaptive_collection_observe_parent(&child);
+  assert(edr_adaptive_collection_should_admit_interest(&e));
+  test_now_ms += 1000u;
+  assert(!edr_adaptive_collection_should_admit_interest(&e));
+  assert(!edr_adaptive_collection_active());
+  set_env_value("EDR_ADAPTIVE_COLLECTION_ADMIT_BUDGET_PER_MIN", "4");
+  edr_adaptive_collection_configure(&cfg);
+  edr_adaptive_collection_observe_baseline(&r);
+  e = event_of(EDR_EVENT_FILE_WRITE, 331, 0, "actor", "file");
+  assert(edr_adaptive_collection_should_admit_interest(&e));
+  assert(!edr_adaptive_collection_should_admit_interest(&e));
+  set_generation(&child, 333, 0);
+  edr_adaptive_collection_raise(4, "other-alert", &child);
+  set_env_value("EDR_ADAPTIVE_COLLECTION_KEEP_ALL_NET", "1");
+  e.type = EDR_EVENT_NET_CONNECT;
+  assert(edr_adaptive_collection_should_admit_interest(&e));
+  set_env_value("EDR_ADAPTIVE_COLLECTION_KEEP_ALL_NET", "");
+  e.type = EDR_EVENT_FILE_WRITE;
+  edr_adaptive_collection_raise(4, "priority", &r);
+  for (int i = 0; i < 2; ++i) assert(edr_adaptive_collection_should_admit_interest(&e));
+  assert(!edr_adaptive_collection_should_admit_interest(&e));
+  set_env_value("EDR_ADAPTIVE_COLLECTION_ADMIT_BUDGET_PER_MIN", "");
+  test_now_ms += 60000u;
+  edr_adaptive_collection_configure(&cfg);
+  edr_adaptive_collection_observe_baseline(&r);
+  r.process_creation_filetime_100ns++;
+  edr_adaptive_collection_observe_baseline(&r);
+  e.process_creation_filetime_100ns = 0;
+  assert(!edr_adaptive_collection_should_admit_interest(&e));
+  cfg.collection.adaptive_enabled = false;
+  edr_adaptive_collection_configure(&cfg);
+  edr_adaptive_collection_observe_baseline(&r);
+  assert(!edr_adaptive_collection_active());
+}
+
 int main(void) {
+  test_baseline_collection_stays_local();
   test_adaptive_requires_boosted_process_tree();
   test_adaptive_generation_and_inherited_deadline();
   test_adaptive_unknown_and_partial_generation();

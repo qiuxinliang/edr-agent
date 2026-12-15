@@ -48,6 +48,7 @@
 #include "security_event_xml.h"
 #include "ps4104_reassembler.h"
 #include "security_event_time_win.h"
+#include "security_subscription_win.h"
 #include "security_registry_slot.h"
 #include "process_command_preview.h"
 #include "registry_name_observation.h"
@@ -108,6 +109,7 @@ static HANDLE s_registry_watch_thread;
 static HANDLE s_registry_watch_stop_event;
 static DWORD s_registry_watch_thread_id;
 static EVT_HANDLE s_security_sub;
+static EdrSecuritySubscription s_security_delivery;
 static EVT_HANDLE s_security_persistence_sub;
 static EVT_HANDLE s_system_service_sub;
 static EVT_HANDLE s_task_sched_sub;
@@ -2244,7 +2246,7 @@ static DWORD WINAPI edr_security_eventlog_callback(EVT_SUBSCRIBE_NOTIFY_ACTION a
                                                    PVOID user_context,
                                                    EVT_HANDLE event) {
   (void)user_context;
-  if (action != EvtSubscribeActionDeliver || !s_bus || !event) {
+  if (!s_bus || !edr_security_subscription_deliver(&s_security_delivery, action, event)) {
     return ERROR_SUCCESS;
   }
   DWORD time_error = ERROR_SUCCESS;
@@ -5515,6 +5517,8 @@ static void edr_start_security_eventlog_subscription(void) {
   if (s_security_sub) {
     return;
   }
+  /* An error callback can precede the return from EvtSubscribe. */
+  InterlockedExchange(&s_security_delivery.pending, 0);
   s_security_sub = EvtSubscribe(NULL, NULL, L"Security",
                                 L"*[System[(EventID=4688 or EventID=4657)]]",
                                 NULL, NULL, edr_security_eventlog_callback,
@@ -5786,6 +5790,7 @@ int edr_collector_stop(const EdrShutdownObserver *shutdown_observer) {
   if (s_security_sub) {
     EvtClose(s_security_sub);
     s_security_sub = NULL;
+    s_health.security_subscription_ready = 0;
   }
   if (s_security_persistence_sub) {
     EvtClose(s_security_persistence_sub);
@@ -5888,6 +5893,8 @@ int edr_collector_get_health(EdrCollectorHealth *out_health) {
   }
   edr_network_trace_flush();
   *out_health = s_health;
+  out_health->security_subscription_ready = edr_security_subscription_ready(
+      &s_security_delivery, out_health->security_subscription_ready);
   edr_collector_disposition_snapshot(out_health);
   if (edr_collector_refresh_diagnostic_lease()) {
     edr_collector_file_object_history_snapshot(out_health);

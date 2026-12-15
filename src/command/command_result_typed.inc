@@ -203,7 +203,12 @@ static int result_typed(const char *type,const char *command_id,const cJSON *bod
       else ok=ok&&result_integer(item,"pid",0,2147483647,NULL)&&result_integer(item,"ppid",0,2147483647,NULL)&&*result_text(item,"name");
       if(!ok||!cJSON_AddItemToArray(projected,item)){cJSON_Delete(item);cJSON_Delete(projected);return -1;}
     }
-    *out=typed_fields(body,"",modules?"pid|count|inline_count":"count|inline_count","");
+    /* Report attachment outcome independently of the inline snapshot. Paths,
+     * object identifiers and arbitrary diagnostics remain local. */
+    if(!modules && !typed_enum(body,"upload_status","ok|failed|policy_held|not_requested",1)){
+      cJSON_Delete(projected);return -1;
+    }
+    *out=typed_fields(body,modules?"":"upload_status",modules?"pid|count|inline_count":"count|inline_count","");
     if(!*out){cJSON_Delete(projected);return -1;}
     if(!typed_add_object(*out,key,projected)){cJSON_Delete(*out);*out=NULL;return -1;}
     return 1;
@@ -271,7 +276,7 @@ static int result_typed(const char *type,const char *command_id,const cJSON *bod
     if(!typed_enum(body,"state","WARMING_UP|ADAPTIVE_ACTIVE|BENIGN_DRIFT_ADAPTING|FROZEN_SUSPICIOUS_DRIFT",0))return -1;
     cJSON *obj=typed_fields(body,
         "schema|status|state|cohort|peak_process",
-        "engine_bytes|evaluated_count|benign_evaluated_count|alert_evaluated_count|staging_admitted_count|matured_count|rollback_count|checkpoint_saves|anomaly_count",
+        "engine_bytes|evaluated_count|benign_evaluated_count|alert_evaluated_count|staging_admitted_count|matured_count|rollback_count|weight_restores|weight_gaps|checkpoint_saves|anomaly_count",
         "sidecar_open|warmup_ready|last_drift_triggered");
     if(!obj)return -1;
     if(!typed_real(obj,body,"last_total_score",10.0) ||

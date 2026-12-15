@@ -27,6 +27,8 @@ void edr_adaptive_collection_raise(int severity, const char *rule_id,
                                    const EdrBehaviorRecord *record);
 void edr_adaptive_collection_raise_for_generation(int severity, const char *rule_id,
                                                   const EdrLiveProcessGeneration *generation);
+/* Grant collection to this verified lifetime without raising a global alert. */
+void edr_adaptive_collection_observe_baseline(const EdrBehaviorRecord *record);
 void edr_adaptive_collection_observe_parent(const EdrBehaviorRecord *record);
 int edr_adaptive_collection_active(void);
 int edr_adaptive_collection_should_admit_interest(const EdrSensorInterestEvent *event);
