@@ -800,7 +800,8 @@ static int ordinary_page_begin(const EdrOrdinaryHistoryPageQuery *page, AlertWin
   edr_sha256_init(hash);
   candidate_digest_text(hash, "edr.ordinary-history.v2");
   candidate_digest_text(hash, frozen);
-  const char *selection = page->edges_v1 ? "edges_v1" : page->p0_script_v1 ? "p0_script_v1" : NULL;
+  const char *selection = page->edges_v1 ? "edges_v1" : page->p0_script_v1 ? "p0_script_v1" :
+                          page->p0_script_post_v1 ? "p0_script_post_v1" : NULL;
   if (selection) candidate_digest_text(hash, selection);
   cJSON_free(frozen);
   candidate_digest_u64(hash, (uint64_t)page->expires_unix_ms);
@@ -894,7 +895,7 @@ static int ordinary_script_emit(void *context, cJSON *row) {
       !sqlite_decimal_u64(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(row, "first_ns")), &first) ||
       !sqlite_decimal_u64(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(row, "host_seq")), &seq) ||
       seq != cursor->scanned || first < cursor->prior || first > (uint64_t)q->until_ns ||
-      (seq == 1 ? first != (uint64_t)q->source_time_ns || strcmp(id, q->source_event_id)
+      (page->p0_script_v1 && seq == 1 ? first != (uint64_t)q->source_time_ns || strcmp(id, q->source_event_id)
                 : first <= (uint64_t)q->source_time_ns || !strcmp(id, q->source_event_id)) ||
       (seq == page->consumed && first != (uint64_t)page->after_first_ns)) {
     cJSON_Delete(row);
@@ -960,11 +961,19 @@ static int ordinary_history_query_json(
   if (page) {
     int start = ordinary_page_begin(page, &read, &hash, root);
     if (start) { cJSON_Delete(root); return start; }
-    if (!s_db || !s_status.db_open || (!page->p0_script_v1 && !ordinary_history_enabled())) goto finish;
-    if (page->p0_script_v1) {
+    if (!s_db || !s_status.db_open || (!edr_ordinary_page_is_script(page) && !ordinary_history_enabled())) goto finish;
+    if (edr_ordinary_page_is_script(page)) {
       OrdinaryScriptCursor cursor = {page, rows, &hash, cap, 0, 0, 0};
       int status = ordinary_script_page_locked(&cursor, &read);
       if (status) { rc = status; goto finish; }
+      if (page->p0_script_post_v1) {
+        /* The owner's planned deadline is already in p0_script_rows_locked's
+         * snapshot. It is not a claim of capture through that instant. */
+        cJSON *window = cJSON_AddObjectToObject(root, "script_window");
+        if (!window || !cJSON_AddBoolToObject(window, "interrupted", read.interrupted) ||
+            !manifest_add_u64_text(window, "planned_until_ns", (uint64_t)read.last_ns)) goto finish;
+        candidate_digest_u64(&hash, (uint64_t)!!read.interrupted);
+      }
       scanned = cursor.scanned;
       byte_cut = cursor.byte_cut;
       goto snapshot;
@@ -1226,13 +1235,18 @@ int edr_local_evidence_cache_query_ordinary_history_page_json(
       q->from_ns > q->source_time_ns || q->source_time_ns > q->until_ns ||
       (page->edges_v1 && (page->edges_v1 != 1 || q->until_ns != q->source_time_ns ||
                           q->from_ns >= q->source_time_ns || q->limit != 200)) ||
-      (page->p0_script_v1 && (page->p0_script_v1 != 1 || page->edges_v1 || q->from_ns <= 0 ||
-                              q->from_ns != q->source_time_ns ||
-                              (q->until_ns == q->source_time_ns && page->consumed) ||
-                              q->until_ns - q->source_time_ns > INT64_C(120000000000) || q->limit != 200 ||
-                              page->after_host_seq != page->consumed ||
-                              (page->consumed == 1 && page->after_first_ns != q->source_time_ns) ||
-                              (page->consumed > 1 && page->after_first_ns <= q->source_time_ns))) ||
+      (edr_ordinary_page_is_script(page) &&
+       ((page->p0_script_v1 != 1 && page->p0_script_post_v1 != 1) ||
+        (page->p0_script_v1 && page->p0_script_post_v1) || page->edges_v1 ||
+        q->from_ns <= 0 || q->from_ns != q->source_time_ns || !q->process_start_key ||
+        !q->process_creation_filetime_100ns || q->limit != 200 || page->after_host_seq != page->consumed ||
+        q->until_ns - q->source_time_ns > INT64_C(120000000000) ||
+        (page->p0_script_post_v1 && (q->until_ns - q->source_time_ns < INT64_C(1000000000) ||
+                                   (q->until_ns - q->source_time_ns) % INT64_C(1000000000))) ||
+        (q->until_ns == q->source_time_ns && page->consumed) ||
+        (page->consumed && (page->p0_script_v1 && page->consumed == 1
+                                ? page->after_first_ns != q->source_time_ns
+                                : page->after_first_ns <= q->source_time_ns)))) ||
       q->expires_unix_ms > page->expires_unix_ms || page->consumed >= q->limit ||
       q->max_bytes < 512 || q->max_bytes > EDR_ALERT_WINDOW_RESULT_LIMIT || cap <= q->max_bytes ||
       !page->snapshot_sha256 || !page->previous_task_id || !page->previous_result_sha256)

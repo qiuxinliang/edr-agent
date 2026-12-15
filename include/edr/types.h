@@ -14,6 +14,7 @@
 
 /** 单条事件载荷上限（§2.3） */
 #define EDR_MAX_EVENT_PAYLOAD 4096u
+#define EDR_PS4104_ORIGINAL_MAX 65536u
 
 /**
  * 环形槽位数量：设计文档 §2.3 为 65536（全量预分配约 256MB 量级载荷区）。
@@ -180,6 +181,7 @@ typedef struct {
     struct {
       uint64_t timestamp_ns, start_key, creation_filetime_100ns;
       uint32_t pid;
+      uint32_t original_ticket;
     } ps4104_single;
 #ifdef EDR_ENABLE_FILE_WRITE_HISTORY_PILOT
     EdrFileWriteRequest file_write_request;

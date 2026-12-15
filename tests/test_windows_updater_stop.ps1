@@ -299,7 +299,7 @@ foreach($name in @('Assert-UpdateStartDeadline','Get-UnixTimeMilliseconds')) {
 }
 $DeadlineUnixMs=[UInt64]2;$updateDeadlineProvided=$false;$recoveringUpdate=$false
 function Assert-AgentStorageStartup {
-  param($ExecutablePath,[switch]$LegacyBaseline,[switch]$LegacyScripts)
+  param($ExecutablePath,[switch]$LegacyBaseline,[switch]$LegacyScripts,[switch]$TargetReadsCas)
   if($LegacyScripts){
     if($script:flowCase -eq 'legacy_script' -or $script:installStops -gt 0){throw 'fixture_legacy_script_incompatible'}
     return
@@ -312,6 +312,7 @@ foreach($mode in @('scheduled_task','service')){
   foreach($flowCase in @('success','legacy_learning','legacy_script','late_script','backup_failure','backup_identity_failure','task_backup_failure','deadline_expired','stop_failure','inventory_failure','interrupted')){
     if($mode -eq 'service' -and $flowCase -eq 'task_backup_failure'){continue}
     $legacyLearningRollback=$flowCase -eq 'legacy_learning'
+    $scriptTargetReadsCas=$false
     $legacyScriptRollback=$flowCase -in @('legacy_script','late_script')
     $Operation=if($legacyLearningRollback -or $legacyScriptRollback){'rollback'}else{'upgrade'}
     $script:flowCase=$flowCase;$resolvedDeploymentMode=$mode

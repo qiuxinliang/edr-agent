@@ -208,6 +208,23 @@ def main(writer, reader, agent):
     t = time.time_ns() - 65 * 10**9
     end = t + 60 * 10**9
     install_profile(writer, reader, t)
+    with tempfile.TemporaryDirectory(prefix="p0-process-post-") as directory:
+        work = Path(directory)
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("EDR_")}
+        env["EDR_P0_PURPOSE_ARCHIVE_BASE"] = str(work / "rules")
+        if sys.platform == "win32":
+            env["EDR_TEST_P0_INSTALL_PROFILE"] = "1"
+        subprocess.run([reader, "--history-v2-process-post"], cwd=work, env=env, check=True, timeout=25)
+        cache = "signed-post.db"
+        with closing(sqlite3.connect((work / cache).as_uri() + "?mode=ro", uri=True)) as db:
+            rows = db.execute("SELECT body FROM p0_script_evidence WHERE conflict=0").fetchall()
+            assert len(rows) == 2 and all(body.startswith(b"EDR:P0:4104:1") for body, in rows)
+            assert all(b"BBBBBBBBBBBBBBBB" not in body and b"# lab &" not in body for body, in rows)
+        if sys.platform == "win32":
+            assert (work / (cache + ".key.dpapi")).stat().st_size > 0
+            assert not list(work.glob(cache + ".ordinary-history*"))
+        for cas in (False, True):
+            probe(work, agent, 15, target_reads_cas=cas, cache=cache)
     xml_recall(writer, reader, t, new["zstd"])
     trigger = observation(t, 1, 64)
     for delta in (0, 1):

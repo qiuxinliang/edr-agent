@@ -1,6 +1,8 @@
 #include "ps4104_reassembler.h"
+#include "edr/behavior_record.h"
 #include <assert.h>
 #if defined(_WIN32)
+#include "ps4104_generation_win.h"
 #include <fcntl.h>
 #include <io.h>
 #endif
@@ -132,6 +134,124 @@ static void test_single_proof(void) {
   assert(proofs == 2 && r.fragment_conflicts == 2);
   edr_ps4104_reassembler_shutdown(&r);
 }
+
+static void prove_fragment(EdrPs4104Source *source, uint64_t ts) {
+  assert(!source->start_key && !source->creation_time);
+  if (ts != 7) generation(source, ts + 10);
+}
+
+static void test_original_ticket(void) {
+  EdrPs4104Reassembler r;
+  EdrEventSlot slot;
+  EdrBehaviorRecord *br = calloc(1, sizeof(*br));
+  assert(br);
+  edr_ps4104_reassembler_init(&r);
+  r.prove_single = prove_fragment;
+  r.stage_original = edr_behavior_stage_ps4104;
+  assert(part(&r, "ps", 10, "raw", 1, 2, "# &amp;\r\n", 1, &slot) == 0);
+  assert(part(&r, "ps", 10, "raw", 2, 2, "b", 3, &slot) == 1);
+  assert(slot.ps4104_single.original_ticket && slot.ps4104_single.start_key == 1);
+  br->ps4104_ticket = slot.ps4104_single.original_ticket;
+  br->pid = 10;
+  br->type = EDR_EVENT_SCRIPT_POWERSHELL;
+  strcpy(br->process_generation_source, "process_tree_cache_verified");
+  br->process_start_key = 1;
+  br->process_creation_filetime_100ns = 101;
+  br->event_time_ns = 3;
+  uint64_t first = 0;
+  size_t len = 0;
+  char *raw = edr_behavior_copy_ps4104(br, &first, &len);
+  assert(raw && first == 1 && len == 6 && !strcmp(raw, "# &\r\nb"));
+  free(raw);
+  br->event_time_ns++;
+  assert(!edr_behavior_copy_ps4104(br, &first, &len));
+  br->event_time_ns--;
+  br->process_creation_filetime_100ns++;
+  assert(!edr_behavior_copy_ps4104(br, &first, &len));
+  br->process_creation_filetime_100ns--;
+  edr_behavior_release_ps4104(br->ps4104_ticket);
+  assert(!edr_behavior_copy_ps4104(br, &first, &len));
+  free(br);
+  /* Each endpoint of an unverified group must be proved independently.
+   * A different lifetime or partial proof cannot attest an original. */
+  assert(part(&r, "ps", 10, "partial", 1, 2, "x", 6, &slot) == 0);
+  assert(part(&r, "ps", 10, "partial", 2, 2, "y", 7, &slot) == 1);
+  assert(!slot.ps4104_single.original_ticket);
+  assert(part(&r, "ps", 10, "changed", 1, 2, "x", 8, &slot) == 0);
+  assert(part(&r, "ps", 10, "changed", 2, 2, "y", 10, &slot) == 1);
+  assert(!slot.ps4104_single.original_ticket);
+  assert(part(&r, "ps", 10, "ambiguous", 1, 1, "x</Data><Data Name=\"ScriptBlockText\">y", 11, &slot) == 1);
+  assert(!slot.ps4104_single.original_ticket);
+  assert(part(&r, "ps", 10, "bad", 1, 1, "x&unknown;", 12, &slot) == 1);
+  assert(!slot.ps4104_single.original_ticket);
+  assert(part(&r, "ps", 10, "bad-two", 1, 2, "&unknown;", 13, &slot) == 0);
+  assert(part(&r, "ps", 10, "bad-two", 2, 2, "y", 14, &slot) == 1);
+  assert(!slot.ps4104_single.original_ticket);
+  char *long_text = malloc(EDR_PS4104_MAX_BYTES + 2u);
+  assert(long_text);
+  memset(long_text, 'X', EDR_PS4104_MAX_BYTES + 1u);
+  long_text[EDR_PS4104_MAX_BYTES + 1u] = 0;
+  assert(part(&r, "ps", 10, "long", 1, 1, long_text, 15, &slot) == 1);
+  assert(!slot.ps4104_single.original_ticket);
+  long_text[EDR_PS4104_MAX_BYTES] = 0;
+  assert(part(&r, "ps", 10, "limit", 1, 1, long_text, 16, &slot) == 1);
+  assert(slot.ps4104_single.original_ticket);
+  edr_behavior_release_ps4104(slot.ps4104_single.original_ticket);
+  free(long_text);
+  assert(!edr_behavior_stage_ps4104(10, 1, 101, 1, 1, "a\0b", 3));
+  uint32_t tickets[16];
+  for (size_t i = 0; i < 16; ++i) {
+    tickets[i] = edr_behavior_stage_ps4104(10, 1, 101, 1, 1, "x", 1);
+    assert(tickets[i]);
+  }
+  assert(!edr_behavior_stage_ps4104(10, 1, 101, 1, 1, "y", 1));
+  edr_behavior_release_ps4104(tickets[0]);
+  uint32_t next = edr_behavior_stage_ps4104(10, 1, 101, 1, 1, "z", 1);
+  assert(next && next != tickets[0]);
+  for (size_t i = 0; i < 16; ++i) edr_behavior_release_ps4104(tickets[i]);
+  edr_behavior_release_ps4104(next);
+  edr_ps4104_reassembler_shutdown(&r);
+}
+
+#ifdef _WIN32
+/* Use the real Windows handle and tree. The only tree observation precedes
+ * both events. Neither the single nor multipart proof may extend it. */
+static void test_live_generation(void) {
+  EdrLiveProcessGeneration self = {0};
+  assert(edr_process_generation_query_live(GetCurrentProcess(), &self, NULL, 0));
+  assert(self.pid == GetCurrentProcessId() && self.process_start_key && self.creation_filetime_100ns);
+  uint64_t birth_ns = (self.creation_filetime_100ns - UINT64_C(116444736000000000)) * 100u;
+  edr_pt_cache_init();
+  assert(!edr_pt_cache_put_generation(self.pid, 0, "", "", "", "", birth_ns,
+                                     self.process_start_key, self.creation_filetime_100ns));
+  EdrPs4104Reassembler r;
+  EdrEventSlot slot;
+  edr_ps4104_reassembler_init(&r);
+  edr_ps4104_bind_windows(&r);
+  FILETIME now;
+  GetSystemTimePreciseAsFileTime(&now);
+  uint64_t t = ((((uint64_t)now.dwHighDateTime << 32) | now.dwLowDateTime) -
+                UINT64_C(116444736000000000)) * 100u;
+  assert(t > birth_ns);
+  Sleep(2);
+  uint64_t key = 0, birth = 0;
+  assert(edr_pt_cache_generation_verified_at(self.pid, t, &key, &birth) == -2 && !key && !birth);
+  for (unsigned n = 1; n <= 2; ++n) {
+    for (unsigned i = 1; i <= n; ++i) {
+      assert(part(&r, "Microsoft-Windows-PowerShell/Operational", self.pid,
+                  n == 1 ? "single" : "multi", i, n, "# test", t + i, &slot) == (i == n));
+    }
+    assert(slot.ps4104_single.original_ticket && slot.ps4104_single.start_key == self.process_start_key &&
+           slot.ps4104_single.creation_filetime_100ns == self.creation_filetime_100ns);
+    edr_behavior_release_ps4104(slot.ps4104_single.original_ticket);
+    assert(edr_pt_cache_generation_verified_at(self.pid, t + n, &key, &birth) == -2 && !key && !birth);
+  }
+  edr_pt_cache_shutdown();
+  assert(part(&r, "ps", self.pid, "no-tree", 1, 1, "# test", t, &slot) == 1);
+  assert(!slot.ps4104_single.original_ticket);
+  edr_ps4104_reassembler_shutdown(&r);
+}
+#endif
 
 static void test_limits(void) {
   EdrPs4104Reassembler r;
@@ -449,6 +569,11 @@ int main(int argc, char **argv) {
   test_sources();
   test_generations_and_conflicts();
   test_single_proof();
+  test_original_ticket();
+#ifdef _WIN32
+  test_live_generation();
+  puts("P0 4104 live generation: single and multipart verified without extending tree");
+#endif
   test_limits();
   test_paths();
   test_unretained_replays();

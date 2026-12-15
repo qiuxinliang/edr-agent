@@ -262,8 +262,22 @@ static int p0_cas_save(const P0CasChoice *c) {
   return ok;
 }
 
+/* One authenticated body per post fact, independent of page size. The
+ * clear header has a format marker and the first fragment's big-endian
+ * event time, which is bound into the AAD together with the last time. */
+enum { P0_POST_MARK = sizeof(P0_POST_MAGIC) - 1, P0_POST_HEADER = P0_POST_MARK + 8,
+       P0_POST_OVERHEAD = P0_POST_HEADER + 28 };
+
 static int p0_script_seal(const EdrAlertWindowQuery *scope, const char *owner, const P0ScriptRef *ref,
                          const char *text, int n, const P0CasChoice *choice, uint8_t *out) {
+  if (ref->process_post) {
+    if (choice) return 0;
+    memcpy(out, P0_POST_MAGIC, P0_POST_MARK);
+    for (unsigned i = 0; i < 8; ++i)
+      out[P0_POST_MARK + i] = (uint8_t)(ref->first_ns >> (56 - 8 * i));
+    return p0_script_crypt(1, scope, owner, ref, NULL, text, n, out + P0_POST_HEADER)
+               ? n + P0_POST_OVERHEAD : 0;
+  }
   int shared = choice ? choice->shared : 0;
   if (!shared) return p0_script_crypt(1, scope, owner, ref, NULL, text, n, out) ? n + 28 : 0;
   memcpy(out, P0_CAS_MAGIC, P0_CAS_MARK);
@@ -273,11 +287,22 @@ static int p0_script_seal(const EdrAlertWindowQuery *scope, const char *owner, c
 }
 
 static int p0_script_open(const EdrAlertWindowQuery *scope, const char *owner, const P0ScriptRef *ref,
-                         const uint8_t *src, int n, uint8_t *out, int *pooled) {
+                         const uint8_t *src, int n, uint8_t *out, size_t cap, int *pooled) {
   if (pooled) *pooled = 0;
-  if (!src || n < 29 || n > (int)EDR_BR_STR_LONG + 27) return 0;
+  if (!src || n < 29 || cap < EDR_BR_STR_LONG) return 0;
   int bytes = n - 28, suffix = bytes - P0_CAS_HEADER;
-  if (suffix >= 0 && suffix <= P0_CAS_SUFFIX && !memcmp(src, P0_CAS_MAGIC, P0_CAS_MARK) &&
+  if (ref->process_post) {
+    bytes = n - P0_POST_OVERHEAD;
+    if (bytes < 1 || (size_t)bytes >= cap || (size_t)bytes > EDR_PS4104_ORIGINAL_MAX ||
+        memcmp(src, P0_POST_MAGIC, P0_POST_MARK)) return 0;
+    P0ScriptRef bound = *ref;
+    bound.first_ns = 0;
+    for (unsigned i = 0; i < 8; ++i)
+      bound.first_ns = (bound.first_ns << 8) | src[P0_POST_MARK + i];
+    if (!p0_script_crypt(0, scope, owner, &bound, NULL, src + P0_POST_HEADER, bytes, out)) return 0;
+  } else if (n > (int)EDR_BR_STR_LONG + 27) {
+    return 0;
+  } else if (suffix >= 0 && suffix <= P0_CAS_SUFFIX && !memcmp(src, P0_CAS_MAGIC, P0_CAS_MARK) &&
       p0_script_crypt(0, scope, owner, ref, src + P0_CAS_MARK, src + P0_CAS_HEADER, suffix, out)) {
     uint8_t tail[P0_CAS_SUFFIX];
     memcpy(tail, out, (size_t)suffix);

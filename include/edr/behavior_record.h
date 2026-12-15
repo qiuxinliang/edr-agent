@@ -244,6 +244,7 @@ typedef struct {
   /* Local alert-window metadata, independent of general behavior wire fields. */
   union {
     EdrRegistryTransition registry_transition;
+    uint32_t ps4104_ticket; /* Private, valid only while processing this 4104 slot. */
 #ifdef EDR_ENABLE_FILE_WRITE_HISTORY_PILOT
     EdrFileWriteRequest file_write_request;
 #endif
@@ -256,6 +257,13 @@ _Static_assert(offsetof(EdrBehaviorRecord, registry_name_observation) == 21490u,
 _Static_assert(offsetof(EdrBehaviorRecord, evidence_revision) == 21492u,
                "record ABI unchanged");
 #endif
+
+uint32_t edr_behavior_stage_ps4104(uint32_t pid, uint64_t key, uint64_t birth,
+                                   uint64_t first_ns, uint64_t last_ns,
+                                   const char *text, size_t len);
+/* The caller owns and must wipe/free the returned UTF-8 buffer. */
+char *edr_behavior_copy_ps4104(const EdrBehaviorRecord *r, uint64_t *first_ns, size_t *len);
+void edr_behavior_release_ps4104(uint32_t ticket);
 
 /* Older PowerShell records can carry a 4104 text digest in exe_hash.
  * Their untyped value cannot attest to the interpreter image. Keep the

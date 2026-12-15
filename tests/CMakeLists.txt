@@ -1710,10 +1710,17 @@ edr_apply_test_warnings(test_collection_admission)
 add_test(NAME collection_admission COMMAND test_collection_admission WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 
 add_executable(test_ps4104_reassembly test_ps4104_reassembly.c
+  ${CMAKE_SOURCE_DIR}/src/preprocess/behavior_record.c
   ${CMAKE_SOURCE_DIR}/src/command/sha256.c)
 target_include_directories(test_ps4104_reassembly PRIVATE
   ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src/collector)
 target_link_libraries(test_ps4104_reassembly PRIVATE Threads::Threads)
+if(WIN32)
+  target_sources(test_ps4104_reassembly PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/forensic/process_tree_cache.c
+    ${CMAKE_SOURCE_DIR}/src/preprocess/process_generation.c)
+  target_link_libraries(test_ps4104_reassembly PRIVATE advapi32)
+endif()
 edr_apply_test_warnings(test_ps4104_reassembly)
 add_test(NAME ps4104_reassembly COMMAND test_ps4104_reassembly)
 set_tests_properties(ps4104_reassembly PROPERTIES TIMEOUT 60)

@@ -666,7 +666,8 @@ static int capability_field(const char *path, HealthType *type) {
   if (names == commands &&
       ((!strcmp(name, EDR_ORDINARY_HISTORY_COMMAND) && !strcmp(dot, "history_edges_v1")) ||
        ((!strcmp(name, EDR_ORDINARY_HISTORY_COMMAND) || !strcmp(name, EDR_P0_SCRIPT_ONLY_CAPABILITY)) &&
-        (!strcmp(dot, "p0_script_v1") || !strcmp(dot, "p0_script_trigger_v1"))))) {
+        (!strcmp(dot, "p0_script_v1") || !strcmp(dot, "p0_script_trigger_v1") ||
+         !strcmp(dot, "p0_script_post_v1"))))) {
     *type = H_BOOL; return 1;
   }
   if (names == commands && (!strcmp(name, "parent_context_query_v1") || !strcmp(name, "listener_summary_v1") || !strcmp(name, "attack_surface_task_v1") || edr_is_private_window_command(name) ||
@@ -692,7 +693,8 @@ static int field_type(const char *path, HealthType *type) {
 }
 /* Only a v2 leaf delta can refer to an unchanged base capability. */
 static int health_member_supported(const cJSON *parent, const cJSON *child, int leaf_delta) {
-  if (!child->string || strcmp(child->string, "p0_script_trigger_v1")) return 1;
+  if (!child->string || (strcmp(child->string, "p0_script_trigger_v1") &&
+                         strcmp(child->string, "p0_script_post_v1"))) return 1;
   const cJSON *base = cJSON_GetObjectItemCaseSensitive(parent, "p0_script_v1");
   return cJSON_IsTrue(base) || (leaf_delta && !base);
 }

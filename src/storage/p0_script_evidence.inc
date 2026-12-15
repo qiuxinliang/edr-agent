@@ -5,11 +5,14 @@
  * separate script grant fail closed. No lookup of pre-trigger observations. */
 typedef struct {
   int64_t at;
+  uint64_t first_ns;
+  int process_post;
   char id[EDR_BR_ID_LEN], fact[65];
 } P0ScriptRef;
 
 struct P0ScriptSelection {
   unsigned count;
+  int process_post, anchor_seen;
   P0ScriptRef refs[200];
 };
 
@@ -37,6 +40,32 @@ static int p0_script_qualified(const cJSON *event) {
           window_matches(event, "source_completeness", "COMPLETE"));
 }
 
+/* The live process-create source may be coalesced, but never a truncated
+ * name, a PID-only lookup or an inferred script. Use the same predicate at
+ * first observation, transactional admission and signed readback. */
+static int p0_script_process_row(sqlite3_stmt *st, int col, const cJSON *bundle) {
+  const char *name = window_column(st, col, 63);
+  const char *source = window_column(st, col + 1, 63);
+  const char *quality = window_column(st, col + 2, 31);
+  const char *omissions = window_column(st, col + 3, 0);
+  return name && (!sqlite3_stricmp(name, "powershell.exe") || !sqlite3_stricmp(name, "pwsh.exe")) &&
+         source && (!strcmp(source, "kernel_payload_live_telemetry") || !strcmp(source, "target_live_telemetry")) &&
+         quality && (!strcmp(quality, "COMPLETE") || !strcmp(quality, "COALESCED")) && omissions &&
+         (!bundle || (window_matches(bundle, "process_name", name) &&
+                      window_matches(bundle, "process_generation_source", source) &&
+                      window_matches(bundle, "source_completeness", quality) &&
+                      window_matches(bundle, "source_truncated_fields", "")));
+}
+
+static int p0_script_owner_qualified(AlertWindowRead *r, sqlite3_stmt *st, const cJSON *bundle) {
+  uint32_t type;
+  const unsigned expected = r->scripts->process_post ? EDR_EVENT_PROCESS_CREATE : EDR_EVENT_SCRIPT_POWERSHELL;
+  return sqlite3_column_int64(st, 8) == expected && sqlite3_column_int64(st, 9) > 0 &&
+         window_matches(bundle, "source_event_id", r->query->source_event_id) &&
+         parent_context_number(bundle, "type", &type) && type == expected &&
+         (r->scripts->process_post ? p0_script_process_row(st, 10, bundle) : p0_script_qualified(bundle));
+}
+
 static int p0_script_trigger_ref(AlertWindowRead *r, const char *fid, const char *raw) {
   const EdrAlertWindowQuery *q = r->query;
   cJSON *fact = edr_egress_parse_purpose_object(raw, strlen(raw));
@@ -59,7 +88,9 @@ static int p0_script_trigger_ref(AlertWindowRead *r, const char *fid, const char
       window_matches(child, "process_creation_filetime_100ns", r->birth);
   free(source);
   cJSON_Delete(fact);
-  if (!ok || r->scripts->refs[0].fact[0]) return -1;
+  if (!ok || r->scripts->anchor_seen) return -1;
+  r->scripts->anchor_seen = 1;
+  if (r->scripts->process_post) return 0; /* Verify the process, never emit it as script text. */
   P0ScriptRef *ref = r->scripts->refs;
   ref->at = q->source_time_ns;
   copy_s(ref->id, sizeof(ref->id), q->source_event_id);
@@ -77,9 +108,11 @@ static int p0_script_post_ref(AlertWindowRead *r, const cJSON *event, int64_t ts
       !window_matches(event, "process_creation_filetime_100ns", r->birth)) return 0;
   const char *id = parent_context_text(event, "source_event_id");
   if (!parent_context_scope_text(id, EDR_BR_ID_LEN) || !strcmp(id, q->source_event_id) ||
-      !p0_script_qualified(event)) return EDR_PARENT_CONTEXT_ERROR_INTEGRITY;
+      (r->scripts->process_post ? !window_matches(event, "process_generation_source", "process_tree_cache_verified")
+                                : !p0_script_qualified(event))) return EDR_PARENT_CONTEXT_ERROR_INTEGRITY;
   if (r->scripts->count >= q->limit) return EDR_PARENT_CONTEXT_ERROR_BUDGET;
   P0ScriptRef *ref = &r->scripts->refs[r->scripts->count++];
+  ref->process_post = r->scripts->process_post;
   ref->at = ts;
   copy_s(ref->id, sizeof(ref->id), id);
   copy_s(ref->fact, sizeof(ref->fact), fid);
@@ -92,28 +125,75 @@ static int p0_script_order(const void *a, const void *b) {
   return x->at != y->at ? (x->at < y->at ? -1 : 1) : strcmp(x->id, y->id);
 }
 
-/* Avoid starting a transaction or initializing a key for a script merely
- * related to a non-script alarm. The writer rechecks the exact owner and
- * source reference inside its transaction. */
-static int p0_script_has_owner(char candidates[][160], uint32_t count) {
+typedef struct {
+  int preview_ok;
+  char *original;
+  uint64_t first_ns;
+  size_t length;
+  unsigned owners;
+  uint8_t *scratch;
+  int raw_added;
+} P0ScriptInput;
+
+/* No original is copied for ordinary activity. A verified 4104 can have a
+ * truncated ETW preview. Only the distinct, live, generation-bound ticket
+ * can supply the process-anchored body. Never fall back to a preview. */
+static int p0_script_has_owner(const EdrBehaviorRecord *r, char candidates[][160], uint32_t count,
+                                int table, P0ScriptInput *input) {
   sqlite3_stmt *st = NULL;
-  int found = 0;
-  if (sqlite3_prepare_v2(s_db, "SELECT 1 FROM p0_script_evidence WHERE candidate_id=? LIMIT 1",
-                         -1, &st, NULL) == SQLITE_OK) {
-    for (uint32_t i = 0; i < count && !found; ++i) {
-      bind_text(st, 1, candidates[i]);
-      found = sqlite3_step(st) == SQLITE_ROW;
-      if (sqlite3_reset(st) != SQLITE_OK) break;
+  int found = 0, attempted = 0;
+  char start[32], birth[32], canonical[160];
+  sqlite_u64_decimal(r->process_start_key, start);
+  sqlite_u64_decimal(r->process_creation_filetime_100ns, birth);
+  candidate_id_for(r, canonical, sizeof(canonical));
+#define P0_SCRIPT_PREFLIGHT \
+      "SELECT p.type,p.process_name,p.process_generation_source,p.source_completeness,p.source_truncated_fields,p.event_time_ns " \
+      "FROM p0_candidates p WHERE p.candidate_id=?1 AND p.alert_context_protect_until_active_ms>0 " \
+      "AND p.event_time_ns<?2 AND p.context_post_until_ns>=?2 AND p.local_retention_state='retained' " \
+      "AND p.pid=?3 AND p.process_start_key=?4 AND p.process_creation_filetime_100ns=?5 " \
+      "AND p.tenant_id=?6 AND p.endpoint_id=?7 "
+  const char *sql = table && input->preview_ok ?
+      P0_SCRIPT_PREFLIGHT "AND (p.type=1 OR (p.type=40 AND EXISTS(SELECT 1 FROM p0_script_evidence WHERE candidate_id=?1)))" :
+      P0_SCRIPT_PREFLIGHT "AND p.type=1";
+#undef P0_SCRIPT_PREFLIGHT
+  if (sqlite3_prepare_v2(s_db, sql, -1, &st, NULL) == SQLITE_OK) {
+    sqlite3_bind_int64(st, 2, r->event_time_ns);
+    sqlite3_bind_int64(st, 3, r->pid);
+    bind_text(st, 4, start); bind_text(st, 5, birth);
+    bind_text(st, 6, r->tenant_id); bind_text(st, 7, r->endpoint_id);
+    for (uint32_t i = 0; i < count; ++i) {
+      if (!strcmp(candidates[i], canonical)) continue;
+      if (sqlite3_bind_text(st, 1, candidates[i], -1, SQLITE_TRANSIENT) != SQLITE_OK) goto failed;
+      int step = sqlite3_step(st);
+      if (step == SQLITE_ROW) {
+        if (sqlite3_column_int(st, 0) == EDR_EVENT_SCRIPT_POWERSHELL) {
+          found = 1;
+        } else if (p0_script_process_row(st, 1, NULL)) {
+          if (!attempted) {
+            attempted = 1;
+            input->original = edr_behavior_copy_ps4104(r, &input->first_ns, &input->length);
+            if (input->original && (!input->length || input->length > EDR_PS4104_ORIGINAL_MAX ||
+                input->first_ns > (uint64_t)r->event_time_ns || input->original[input->length] ||
+                !edr_utf8_text_valid(input->original, input->length))) goto failed;
+          }
+          if (input->original && input->first_ns > (uint64_t)sqlite3_column_int64(st, 5)) ++input->owners;
+        }
+      } else if (step != SQLITE_DONE) goto failed;
+      if (sqlite3_reset(st) != SQLITE_OK) goto failed;
     }
   }
   sqlite3_finalize(st);
-  return found;
+  return found || input->owners;
+failed:
+  sqlite3_finalize(st);
+  return 0;
 }
 
 /* Twelve-byte random IV, payload, 16-byte GCM tag. The caller supplies
  * the domain-specific AAD and owns the bounded input/output buffers. */
-static int p0_script_box(int encrypt, const uint8_t *aad, const void *src, int bytes, uint8_t *dst) {
-  if (!src || bytes < 0 || bytes > (int)EDR_BR_STR_LONG || s_field_crypto.key_state != 1) return 0;
+static int p0_script_box_bounded(int encrypt, const uint8_t *aad, const void *src,
+                                  int bytes, uint8_t *dst, int max_bytes) {
+  if (!src || bytes < 0 || bytes > max_bytes || s_field_crypto.key_state != 1) return 0;
   if (encrypt && RAND_bytes(dst, 12) != 1) return 0;
   const uint8_t *iv = encrypt ? dst : src, *input = encrypt ? src : iv + 12;
   uint8_t *out = encrypt ? dst + 12 : dst;
@@ -129,16 +209,28 @@ static int p0_script_box(int encrypt, const uint8_t *aad, const void *src, int b
   return ok;
 }
 
+static int p0_script_box(int encrypt, const uint8_t *aad, const void *src, int bytes, uint8_t *dst) {
+  return p0_script_box_bounded(encrypt, aad, src, bytes, dst, (int)EDR_BR_STR_LONG);
+}
+
 /* Preserve v1's exact AAD when key_id is NULL. A pooled reference always
  * authenticates the content address and its own event-specific suffix. */
 static int p0_script_crypt(int encrypt, const EdrAlertWindowQuery *scope, const char *owner,
                            const P0ScriptRef *ref, const uint8_t *key_id,
                            const void *src, int bytes, uint8_t *dst) {
-  if (bytes < (key_id ? 0 : 1) || bytes >= (int)EDR_BR_STR_LONG) return 0;
+  int max_bytes = ref->process_post ? (int)EDR_PS4104_ORIGINAL_MAX : (int)EDR_BR_STR_LONG - 1;
+  if (bytes < (key_id ? 0 : 1) || bytes > max_bytes ||
+      (ref->process_post && (key_id || scope->source_time_ns <= 0 ||
+       ref->first_ns <= (uint64_t)scope->source_time_ns || ref->first_ns > (uint64_t)ref->at ||
+       ref->at > scope->until_ns))) return 0;
   EdrSha256Ctx hash;
   uint8_t aad[EDR_SHA256_DIGEST_LEN];
   edr_sha256_init(&hash);
   candidate_digest_text(&hash, key_id ? "edr.p0-script.cas.ref.v1" : "edr.p0-script.v1");
+  if (ref->process_post) {
+    candidate_digest_text(&hash, "edr.p0-script.4104.original.v1");
+    candidate_digest_u64(&hash, ref->first_ns);
+  }
   candidate_digest_text(&hash, scope->tenant_id);
   candidate_digest_text(&hash, scope->endpoint_id);
   candidate_digest_text(&hash, owner);
@@ -153,20 +245,24 @@ static int p0_script_crypt(int encrypt, const EdrAlertWindowQuery *scope, const 
   candidate_digest_u64(&hash, (uint64_t)bytes);
   if (key_id) edr_sha256_update(&hash, key_id, EDR_SHA256_DIGEST_LEN);
   edr_sha256_final(&hash, aad);
-  return p0_script_box(encrypt, aad, src, bytes, dst);
+  return p0_script_box_bounded(encrypt, aad, src, bytes, dst, max_bytes);
 }
 
 #include "p0_script_cas.inc"
 
 static int p0_script_store_one(const EdrBehaviorRecord *r, const char *owner, int first,
-                               const PreparedContextArtifacts *post, P0CasChoice *choice, int *added) {
+                               const PreparedContextArtifacts *post, P0CasChoice *choice, int *added,
+                               P0ScriptInput *input) {
   /* Only a newly committed edge may acquire a body. A replay can detect a
    * conflict but never fill an old gap or replace an earlier observation. */
   static const char sql[] =
-      "SELECT p.event_time_ns,p.context_post_until_ns,r.fact_id,e.body,e.conflict "
+      "SELECT p.event_time_ns,p.context_post_until_ns,r.fact_id,e.body,e.conflict,p.type,"
+      "p.process_name,p.process_generation_source,p.source_completeness,p.source_truncated_fields "
       "FROM p0_candidates p JOIN context_reference_projection r ON p.candidate_id=r.candidate_id "
       "LEFT JOIN p0_script_evidence e ON e.candidate_id=p.candidate_id AND e.fact_id=r.fact_id "
-      "WHERE p.candidate_id=?1 AND p.type=40 AND p.alert_context_protect_until_active_ms>0 "
+      "WHERE p.candidate_id=?1 AND p.alert_context_protect_until_active_ms>0 "
+      "AND (p.type=40 OR (p.type=1 AND EXISTS(SELECT 1 FROM context_reference_projection v "
+      "WHERE v.candidate_id=?1 AND v.artifact_id=?1||':alert_parent_context' AND v.upload_status='local_manifest'))) "
       "AND p.local_retention_state='retained' AND p.tenant_id=?2 AND p.endpoint_id=?3 AND p.pid=?4 "
       "AND p.process_start_key=?5 AND p.process_creation_filetime_100ns=?6 "
       "AND r.artifact_id=?7 AND r.upload_status='local_manifest'";
@@ -185,6 +281,15 @@ static int p0_script_store_one(const EdrBehaviorRecord *r, const char *owner, in
   int step = sqlite3_step(st);
   if (step == SQLITE_DONE) { ok = 1; goto done; } /* Unrelated parent or non-script owner. */
   if (step != SQLITE_ROW) goto done;
+  int process_post = sqlite3_column_int(st, 5) == EDR_EVENT_PROCESS_CREATE;
+  if (process_post) {
+    char source[160];
+    if (!post || !input->original || !input->scratch || !p0_script_process_row(st, 6, NULL) ||
+        candidate_id_for(r, source, sizeof(source)) || !strcmp(source, owner) ||
+        input->first_ns <= (uint64_t)sqlite3_column_int64(st, 0)) { ok = 1; goto done; }
+    choice = NULL; /* A raw 4104 body is never a preview CAS object or suffix. */
+  } else if (!input->preview_ok) { ok = 1; goto done; }
+  const char *text = process_post ? input->original : r->script_snippet;
   EdrAlertWindowQuery scope = {0};
   scope.tenant_id = r->tenant_id; scope.endpoint_id = r->endpoint_id;
   scope.pid = r->pid; scope.process_start_key = r->process_start_key;
@@ -196,17 +301,21 @@ static int p0_script_store_one(const EdrBehaviorRecord *r, const char *owner, in
   const char *fid = window_column(st, 2, 64);
   if (!fid || strlen(fid) != 64 || (post && strcmp(post->fact_id, fid))) goto done;
   P0ScriptRef ref = {0};
+  ref.process_post = process_post;
+  if (process_post) ref.first_ns = input->first_ns;
   ref.at = r->event_time_ns;
   copy_s(ref.id, sizeof(ref.id), r->event_id);
   copy_s(ref.fact, sizeof(ref.fact), fid);
   int exists = sqlite3_column_type(st, 3) != SQLITE_NULL;
   if (exists) {
     if (sqlite3_column_int(st, 4)) { ok = 1; goto done; }
-    uint8_t plain[EDR_BR_STR_LONG];
+    uint8_t preview[EDR_BR_STR_LONG];
+    uint8_t *plain = process_post ? input->scratch : preview;
+    size_t cap = process_post ? EDR_PS4104_ORIGINAL_MAX + 1u : sizeof(preview);
     int opened = sqlite3_column_type(st, 3) == SQLITE_BLOB &&
-        p0_script_open(&scope, owner, &ref, sqlite3_column_blob(st, 3), sqlite3_column_bytes(st, 3), plain, NULL);
-    int same = opened && !strcmp((char *)plain, r->script_snippet);
-    OPENSSL_cleanse(plain, sizeof(plain));
+        p0_script_open(&scope, owner, &ref, sqlite3_column_blob(st, 3), sqlite3_column_bytes(st, 3), plain, cap, NULL);
+    int same = opened && !strcmp((char *)plain, text);
+    OPENSSL_cleanse(plain, cap);
     if (!opened) goto done; /* Only authenticated bytes can establish a conflict. */
     if (same) { ok = 1; goto done; }
   } else if (!first) { ok = 1; goto done; }
@@ -222,21 +331,76 @@ static int p0_script_store_one(const EdrBehaviorRecord *r, const char *owner, in
   if (sqlite3_prepare_v2(s_db, write, -1, &st, NULL) != SQLITE_OK) goto done;
   bind_text(st, 1, owner); bind_text(st, 2, ref.fact);
   if (!exists) {
-    uint8_t sealed[EDR_BR_STR_LONG + 28];
-    int n = (int)strlen(r->script_snippet);
-    if (choice && choice->shared < 0 && !p0_cas_choose(choice, &scope, owner, r->script_snippet, n)) goto done;
-    int size = p0_script_seal(&scope, owner, &ref, r->script_snippet, n, choice, sealed);
+    uint8_t preview[EDR_BR_STR_LONG + 28];
+    uint8_t *sealed = process_post ? input->scratch : preview;
+    int n = process_post ? (int)input->length : (int)strlen(text);
+    if (choice && choice->shared < 0 && !p0_cas_choose(choice, &scope, owner, text, n)) goto done;
+    int size = p0_script_seal(&scope, owner, &ref, text, n, choice, sealed);
     if (!size || sqlite3_bind_blob(st, 3, sealed, size, SQLITE_TRANSIENT) != SQLITE_OK ||
-        sqlite3_bind_int(st, 4, !post) != SQLITE_OK) goto done;
+        sqlite3_bind_int(st, 4, !post || process_post) != SQLITE_OK) goto done;
     if (sqlite3_step(st) != SQLITE_DONE) goto done;
     ok = 1;
-    if (sqlite3_changes(s_db)) ++*added;
+    if (sqlite3_changes(s_db)) {
+      ++*added;
+      if (process_post) ++input->raw_added;
+    }
   } else {
     ok = sqlite3_step(st) == SQLITE_DONE;
   }
 done:
   sqlite3_finalize(st);
   return ok;
+}
+
+/* A complete UTF-8 string is already authenticated here. Bound both the raw
+ * field and its compact JSON encoding; split only at character boundaries.
+ * The retained body and evidence identity are independent of result pages. */
+enum { P0_SCRIPT_MAX_PARTS = 65, P0_SCRIPT_PART_JSON_BYTES = 4800 };
+static unsigned p0_script_parts(const uint8_t *text, size_t len, size_t ends[P0_SCRIPT_MAX_PARTS]) {
+  unsigned parts = 0;
+  for (size_t start = 0; start < len;) {
+    if (parts == P0_SCRIPT_MAX_PARTS) return 0;
+    size_t end = start, json = 0;
+    while (end < len && end - start < EDR_BR_STR_LONG - 1u) {
+      uint8_t c = text[end];
+      size_t bytes = c == '"' || c == '\\' ? 2u : c >= 32 ? 1u : strchr("\b\f\n\r\t", c) ? 2u : 6u;
+      if (json + bytes > P0_SCRIPT_PART_JSON_BYTES) break;
+      json += bytes;
+      ++end;
+    }
+    while (end > start && end < len && (text[end] & 0xc0u) == 0x80u) --end;
+    if (end == start) return 0;
+    ends[parts++] = end;
+    start = end;
+  }
+  return parts;
+}
+
+static cJSON *p0_script_row(const P0ScriptRef *ref, const char *text, unsigned sequence,
+                             unsigned index, unsigned total, const char *sha256) {
+  cJSON *row = cJSON_CreateObject();
+  if (!row || !manifest_add_u64_text(row, "host_seq", sequence) ||
+      !manifest_add_u64(row, "type", EDR_EVENT_SCRIPT_POWERSHELL) ||
+      !manifest_add_text(row, "source_event_id", ref->id) ||
+      !manifest_add_u64_text(row, "first_ns", (uint64_t)ref->at) ||
+      !manifest_add_u64_text(row, "last_ns", (uint64_t)ref->at) ||
+      !manifest_add_u64(row, "count", 1) || !manifest_add_text(row, "path", "") ||
+      !manifest_add_text(row, "old_path", "") || !manifest_add_text(row, "cmdline", text) ||
+      !manifest_add_text(row, "net_dst", "") || !manifest_add_u64(row, "net_dport", 0) ||
+      !manifest_add_text(row, "dns_query", "") || !manifest_add_text(row, "reg_key", "") ||
+      !manifest_add_text(row, "reg_op", "") || !manifest_add_text(row, "task_path", "") ||
+      !manifest_add_text(row, "logon_id", "")) {
+    goto failed;
+  }
+  if (total > 1) {
+    cJSON *part = cJSON_AddObjectToObject(row, "script_part");
+    if (!part || !manifest_add_u64(part, "index", index) || !manifest_add_u64(part, "total", total) ||
+        !manifest_add_text(part, "sha256", sha256)) goto failed;
+  }
+  return row;
+failed:
+  cJSON_Delete(row);
+  return NULL;
 }
 #endif
 
@@ -245,27 +409,39 @@ static void p0_script_capture_locked(const EdrBehaviorRecord *r, const char *tri
 #ifdef EDR_HAVE_FIELD_AES_GCM
   if (!p0_script_available_locked() || !sqlite3_get_autocommit(s_db) ||
       !parent_context_scope_text(r->event_id, sizeof(r->event_id)) ||
-      !r->pid || !r->process_start_key || !r->process_creation_filetime_100ns ||
-      strcmp(r->process_generation_source, "process_tree_cache_verified") ||
-      (*r->source_completeness && strcmp(r->source_completeness, "COMPLETE")) ||
-      *r->source_truncated_fields || !r->script_snippet[0] ||
-      !memchr(r->script_snippet, 0, sizeof(r->script_snippet)) ||
-      !edr_utf8_text_valid(r->script_snippet, strlen(r->script_snippet))) return;
-  if (!trigger && !p0_script_has_owner(candidates, count)) return;
+      r->type != EDR_EVENT_SCRIPT_POWERSHELL || !r->pid || !r->process_start_key ||
+      !r->process_creation_filetime_100ns || strcmp(r->process_generation_source, "process_tree_cache_verified")) return;
+  P0ScriptInput input = {0};
+  input.preview_ok = (!*r->source_completeness || !strcmp(r->source_completeness, "COMPLETE")) &&
+      !*r->source_truncated_fields && r->script_snippet[0] &&
+      memchr(r->script_snippet, 0, sizeof(r->script_snippet)) &&
+      edr_utf8_text_valid(r->script_snippet, strlen(r->script_snippet));
+  if (trigger && !input.preview_ok) return;
+  int create = trigger ? !!first :
+      sqlite3_table_column_metadata(s_db, "main", "p0_script_evidence", "body", NULL, NULL, NULL, NULL, NULL) != SQLITE_OK;
+  if (!trigger && !p0_script_has_owner(r, candidates, count, !create, &input)) goto finish;
+  if (input.owners) {
+    input.scratch = malloc(EDR_PS4104_ORIGINAL_MAX + P0_POST_OVERHEAD);
+    if (!input.scratch) {
+      set_error("P0 script supplement buffer unavailable; original context retained");
+      goto finish;
+    }
+  }
   /* Never run pressure retirement or use reserved headroom to admit an
    * optional supplement. One bounded transaction per source, not per owner. */
   const char *mode = getenv("EDR_P0_SCRIPT_CAS");
   int cas = mode && !strcmp(mode, "1");
-  const uint64_t work = 32768u + 8192u * (count + 1u);
+  const uint64_t work = 32768u + 8192u * (count + 1u) +
+      2ULL * input.owners * (input.length + P0_POST_OVERHEAD);
   if (db_size_over_limit() != 0 ||
       edr_storage_add_bytes(edr_storage_add_bytes(s_status.db_bytes, s_status.wal_bytes), work) >
           sqlite_capacity_live_target() || !sqlite_database_write_allow(work) ||
       evidence_field_crypto_ensure_key_locked() != 1 || exec_sql("BEGIN IMMEDIATE;")) {
     set_error("P0 script supplement unavailable; original context retained");
-    return;
+    goto finish;
   }
   int ok = 1;
-  if (trigger && first) {
+  if (create) {
     ok = !exec_sql(
       "CREATE TABLE IF NOT EXISTS p0_script_evidence("
       "candidate_id TEXT NOT NULL,fact_id TEXT NOT NULL,body BLOB NOT NULL,"
@@ -274,24 +450,24 @@ static void p0_script_capture_locked(const EdrBehaviorRecord *r, const char *tri
       "BEGIN DELETE FROM p0_script_evidence WHERE candidate_id=OLD.candidate_id; END;");
   }
   int inserted = 0;
-  P0CasChoice plan;
+  P0CasChoice plan = {0};
   plan.shared = -1;
   P0CasChoice *choice = cas ? &plan : NULL;
-  if (ok && trigger) ok = p0_script_store_one(r, trigger, first, NULL, choice, &inserted);
+  if (ok && trigger) ok = p0_script_store_one(r, trigger, first, NULL, choice, &inserted, &input);
   for (uint32_t i = 0; ok && i < count; ++i) {
     int added = 0;
     for (uint32_t j = 0; j < post->ref_count; ++j) {
       if (post->refs[j].candidate_index == i) { added = !post->refs[j].prior_fact; break; }
     }
-    ok = p0_script_store_one(r, candidates[i], added, post, choice, &inserted);
+    ok = p0_script_store_one(r, candidates[i], added, post, choice, &inserted, &input);
   }
   /* A replay, a refused edge or a v1 write needs no pool DDL or object
    * reserve. All references and the sole new object commit together. */
-  if (ok && inserted && cas && plan.packed_bytes) {
+  if (ok && inserted > input.raw_added && cas && plan.packed_bytes) {
     uint64_t pooled_work = work + 32768u;
     ok = edr_storage_add_bytes(edr_storage_add_bytes(s_status.db_bytes, s_status.wal_bytes), pooled_work)
              <= sqlite_capacity_live_target() && sqlite_database_write_allow(pooled_work) &&
-         p0_cas_schema(plan.first_pool ? inserted : 0) && p0_cas_save(&plan);
+         p0_cas_schema(plan.first_pool ? inserted - input.raw_added : 0) && p0_cas_save(&plan);
   }
   int budget = ok && inserted ? p0_cas_generation_budget(r) : 1;
   if (!ok || budget != 1 || sqlite_live_size_over_limit(sqlite_capacity_live_target()) != 0 || exec_sql("COMMIT;")) {
@@ -300,8 +476,17 @@ static void p0_script_capture_locked(const EdrBehaviorRecord *r, const char *tri
       ++s_status.db_budget_dropped;
       set_error("P0 script process budget exceeded; original context retained");
     } else set_error("P0 script supplement write failed; original context retained");
-  } else if (inserted && cas && plan.remember) p0_cas_recent(plan.id, 1);
+  } else if (inserted > input.raw_added && cas && plan.remember) p0_cas_recent(plan.id, 1);
   if (cas) OPENSSL_cleanse(&plan, sizeof(plan));
+finish:
+  if (input.original) {
+    OPENSSL_cleanse(input.original, input.length + 1u);
+    free(input.original);
+  }
+  if (input.scratch) {
+    OPENSSL_cleanse(input.scratch, EDR_PS4104_ORIGINAL_MAX + P0_POST_OVERHEAD);
+    free(input.scratch);
+  }
 #else
   (void)r; (void)trigger; (void)first; (void)candidates; (void)count; (void)post;
 #endif
@@ -315,17 +500,21 @@ static int p0_script_rows_locked(const EdrOrdinaryHistoryPageQuery *page, AlertW
   struct P0ScriptSelection *selection = calloc(1, sizeof(*selection));
   if (!selection) return EDR_PARENT_CONTEXT_ERROR_STORAGE;
   read->scripts = selection;
-  selection->count = 1; /* Slot 0 belongs exclusively to the trigger's parent ref. */
+  selection->process_post = page->p0_script_post_v1;
+  selection->count = !selection->process_post;
   int rc = window_read_owner(read);
   if (!rc && !read->owner[0]) rc = EDR_PARENT_CONTEXT_ERROR_INTEGRITY;
   if (!rc) rc = window_check_projection(read);
   if (!rc) rc = window_read_post(read);
   if (!rc && read->scan_limited) rc = EDR_PARENT_CONTEXT_ERROR_BUDGET;
-  if (!rc && !selection->refs[0].fact[0]) rc = EDR_PARENT_CONTEXT_ERROR_INTEGRITY;
+  if (!rc && (!selection->anchor_seen || !selection->count)) rc = EDR_PARENT_CONTEXT_ERROR_INTEGRITY;
   sqlite3_stmt *st = NULL;
-  uint8_t plain[EDR_BR_STR_LONG];
+  uint8_t preview[EDR_BR_STR_LONG], *plain = NULL;
+  size_t cap = selection->process_post ? EDR_PS4104_ORIGINAL_MAX + 1u : sizeof(preview);
   if (rc) goto done;
   rc = EDR_PARENT_CONTEXT_ERROR_STORAGE;
+  plain = selection->process_post ? malloc(cap) : preview;
+  if (!plain) goto done;
   /* A hidden/removed reference cannot turn a surviving protected supplement
    * into a successful shorter answer. Verify the reverse edge as well. */
   if (sqlite3_prepare_v2(s_db, "SELECT 1 FROM p0_script_evidence e WHERE e.candidate_id=?1 "
@@ -342,6 +531,7 @@ static int p0_script_rows_locked(const EdrOrdinaryHistoryPageQuery *page, AlertW
   candidate_digest_u64(hash, (uint64_t)read->last_ns);
   EdrAlertWindowQuery frozen = *q;
   frozen.until_ns = read->last_ns;
+  unsigned sequence = 0;
   qsort(selection->refs, selection->count, sizeof(*selection->refs), p0_script_order);
   for (unsigned i = 0; i < selection->count; ++i) {
     const P0ScriptRef *ref = &selection->refs[i];
@@ -352,30 +542,30 @@ static int p0_script_rows_locked(const EdrOrdinaryHistoryPageQuery *page, AlertW
     bind_text(st, 1, read->owner); bind_text(st, 2, ref->fact);
     if (sqlite3_step(st) != SQLITE_ROW || sqlite3_column_type(st, 0) != SQLITE_BLOB ||
         sqlite3_column_type(st, 1) != SQLITE_INTEGER || sqlite3_column_int(st, 1) != 0 ||
-        !p0_script_open(&frozen, read->owner, ref, sqlite3_column_blob(st, 0), sqlite3_column_bytes(st, 0), plain, NULL) ||
+        !p0_script_open(&frozen, read->owner, ref, sqlite3_column_blob(st, 0), sqlite3_column_bytes(st, 0), plain, cap, NULL) ||
         sqlite3_step(st) != SQLITE_DONE || sqlite3_reset(st) != SQLITE_OK) goto done;
-    cJSON *row = cJSON_CreateObject();
-    rc = EDR_PARENT_CONTEXT_ERROR_STORAGE;
-    if (!row || !manifest_add_u64_text(row, "host_seq", i + 1u) ||
-        !manifest_add_u64(row, "type", EDR_EVENT_SCRIPT_POWERSHELL) ||
-        !manifest_add_text(row, "source_event_id", ref->id) ||
-        !manifest_add_u64_text(row, "first_ns", (uint64_t)ref->at) ||
-        !manifest_add_u64_text(row, "last_ns", (uint64_t)ref->at) ||
-        !manifest_add_u64(row, "count", 1) || !manifest_add_text(row, "path", "") ||
-        !manifest_add_text(row, "old_path", "") || !manifest_add_text(row, "cmdline", (char *)plain) ||
-        !manifest_add_text(row, "net_dst", "") || !manifest_add_u64(row, "net_dport", 0) ||
-        !manifest_add_text(row, "dns_query", "") || !manifest_add_text(row, "reg_key", "") ||
-        !manifest_add_text(row, "reg_op", "") || !manifest_add_text(row, "task_path", "") ||
-        !manifest_add_text(row, "logon_id", "")) {
-      cJSON_Delete(row);
-      goto done;
+    size_t ends[P0_SCRIPT_MAX_PARTS], len = strlen((char *)plain);
+    unsigned parts = 1;
+    ends[0] = len;
+    if (ref->process_post) parts = p0_script_parts(plain, len, ends);
+    if (!parts || parts > q->limit - sequence) { rc = EDR_PARENT_CONTEXT_ERROR_BUDGET; goto done; }
+    char digest[65] = "";
+    if (parts > 1 && edr_sha256_hex(plain, len, digest)) goto done;
+    for (unsigned j = 0; j < parts; ++j) {
+      if ((rc = alert_window_deadline_error(read)) != 0) goto done;
+      uint8_t saved = plain[ends[j]];
+      plain[ends[j]] = 0;
+      cJSON *row = p0_script_row(ref, (char *)plain + (j ? ends[j - 1] : 0), ++sequence, j + 1, parts, digest);
+      plain[ends[j]] = saved;
+      if (!row) { rc = EDR_PARENT_CONTEXT_ERROR_STORAGE; goto done; }
+      rc = emit(context, row); /* Consumes the row, even on error. */
+      if (rc) goto done;
     }
-    rc = emit(context, row); /* Consumes the row, even on error. */
-    if (rc) goto done;
   }
   rc = 0;
 done:
-  OPENSSL_cleanse(plain, sizeof(plain));
+  if (plain) OPENSSL_cleanse(plain, cap);
+  if (selection->process_post) free(plain);
   sqlite3_finalize(st);
   free(selection);
   read->scripts = NULL;

@@ -12,6 +12,47 @@ layout version. An inline-only writer from 3.2.796 replayed a synthetic trigger
 against an unconverted copy, exited successfully and marked one row conflicted.
 Disabling shared writes leaves existing references in place.
 
+## 3.2.801 process-triggered evidence
+
+The post-only reader binds the first fragment time and original text to the
+process alert. These inline records carry the `EDR:P0:4104:1` marker even
+when shared writes are disabled. The SQLite user version does not distinguish
+this format. A script-triggered alert keeps its original read contract.
+
+| Explicit rollback target | Installed 3.2.801 check | Incompatible records |
+| --- | --- | --- |
+| Earlier than 3.2.798 | `--p0-script-rollback-preflight` | Shared records, references or post-only originals |
+| 3.2.798 through 3.2.800 | `--p0-post-rollback-preflight` | Post-only originals |
+| At least 3.2.801 | No legacy script probe | Other admission checks still apply |
+
+Both legacy probes use the same read-only receipt and stop boundaries below.
+An unknown or damaged layout must fail admission. Opening an existing WAL
+database read-only can create an empty WAL file. The test permits only this
+new empty file and still checks the main database and existing WAL bytes.
+The offline CAS converter rejects mixed formats. Preserve the original
+database, WAL and protected key material on refusal.
+
+On 2026-12-15, six disposable macOS copies exercised the 3.2.801 Debug CLI
+with the common probe for 3.2.799 and 3.2.800. Each target covered a closed
+cache, three originals committed only in the WAL, and two short originals
+committed only in the WAL. All six probes returned 15 without a success
+receipt. The main file and existing WAL hashes stayed unchanged. The current
+reader recovered the 16, 35 and 29,096 byte inputs in seven pages and the
+short pair in one page. No old reader opened a refused copy.
+
+Separate script-triggered fixtures used the original test readers from
+`07a14760` and `5dbfe47f`. Both inline and shared formats passed eight
+admission checks before old reads. Across 32 signed local queries all
+64 returned records matched the expected text and retained their ciphertext
+and ownership. These tests exercised storage compatibility on macOS. They
+did not launch the installed Windows updaters.
+
+A successful clean lifecycle test or a pass using the new probe leaves the
+first upgrade from an older installed updater unverified. That original
+updater owns automatic recovery. Exercise its failed upgrade after a real
+post-only write, re-open the same cache with the recovery build, then upgrade
+again and check pending obligations and the signed text against the input.
+
 ## Explicit rollback
 
 For a target below 3.2.798, the updater runs the installed Agent's
@@ -92,4 +133,5 @@ installed updaters, supported source versions and real deployment modes. Cover
 both explicit downgrade and a failed first upgrade that invokes automatic
 recovery, including restart and another upgrade. A candidate-side check cannot
 protect that first automatic rollback. The offline test writer is not an
-operator migration tool. No production conversion or default change is approved.
+operator migration tool. Production conversion and default shared writes
+remain unapproved.
