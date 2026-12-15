@@ -12,6 +12,8 @@ extern "C" {
  * Neither legacy command is allowed on this route. */
 #define EDR_ALERT_WINDOW_COMMAND "alert_window_query_v2"
 #define EDR_ORDINARY_HISTORY_COMMAND "ordinary_history_v2"
+/* Manifest only. Script requests retain the signed ordinary_history_v2 domain. */
+#define EDR_P0_SCRIPT_ONLY_CAPABILITY "p0_script_only_v1"
 static inline int edr_is_private_window_command(const char *type) {
   return type && (!strcmp(type, EDR_ALERT_WINDOW_COMMAND) ||
                   !strcmp(type, EDR_ORDINARY_HISTORY_COMMAND));

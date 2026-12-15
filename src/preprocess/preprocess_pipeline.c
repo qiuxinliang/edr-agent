@@ -1819,6 +1819,8 @@ static void edr_preprocess_feed_local_baseline(const EdrBehaviorRecord *br, int 
   if (edr_local_baseline_runtime_evaluate_detail_with_ref(
           &obs, (uint32_t)br->type, parent_id, child_id, detail_text, actor_signer,
           bound ? ref : NULL, &verdict) == 0) {
+    if (!p0_emitted && verdict.request_collection)
+      edr_adaptive_collection_observe_baseline(br);
     baseline_maybe_emit_active_alert(br, &obs, &verdict, child_id);
   }
 }
@@ -1943,6 +1945,12 @@ static void process_ready_record(EdrBehaviorRecord br, const EdrEventSlot *slot,
   edr_validation_trace_event(&br, "p0_evaluation", p0_emitted > 0 ? "emitted" :
       p0_proven_miss ? "proven_miss" : "not_proven_miss");
   edr_preprocess_feed_local_baseline(&br, p0_emitted);
+  /* Even event families outside the scoring feature set can produce a P0.
+   * Preserve the event-time cutoff without accepting a future clock. */
+  if (p0_emitted > 0) {
+    int64_t now = (int64_t)time(NULL) * 1000000000LL;
+    edr_local_baseline_runtime_on_alert(br.event_time_ns > 0 && br.event_time_ns < now ? br.event_time_ns : now);
+  }
   edr_correlation_evaluate(&br); /* 集成点 B：序列/合流关联（总开关默认关时为 no-op） */
   edr_net_fanout_on_event(&br);
   EdrDetectionDecision dd;

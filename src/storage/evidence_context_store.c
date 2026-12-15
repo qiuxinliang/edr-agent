@@ -228,7 +228,7 @@ int edr_context_store_open(EdrContextStore *s, sqlite3 *db) {
 static void store_finalize_cached_stmts(EdrContextStore *s) {
   if (!s) return;
   sqlite3_stmt **slots[] = {
-      &s->cached_lookup,
+      &s->cached_lookup, &s->cached_fresh_source,
       &s->cached_candidate_find,
       &s->cached_candidate_insert,
       &s->cached_fact_find,
@@ -530,6 +530,34 @@ static int decode_source(const char *artifact, size_t *prefix, unsigned char out
     else out[i / 2] |= (unsigned char)nibble;
   }
   return 1;
+}
+
+int edr_context_store_fresh_source(EdrContextStore *s, const char *artifact) {
+  /* Older layouts lead with candidate_key. Do not scan a whole ledger to
+   * discover an absent source. Check both alternate identity paths as well. */
+  static const char query[] =
+      "SELECT CASE WHEN (SELECT name FROM pragma_index_info('idx_compact_context_candidate_time') "
+      "WHERE seqno=0)='source_identity' THEN "
+      "NOT EXISTS(SELECT 1 FROM candidate_context_refs) AND "
+      "NOT EXISTS(SELECT 1 FROM compact_context_refs WHERE artifact_override>'') AND "
+      "NOT EXISTS(SELECT 1 FROM compact_context_refs INDEXED BY idx_compact_context_candidate_time "
+      "WHERE source_identity=?1) ELSE 0 END";
+  unsigned char source[32];
+  size_t prefix;
+  if (!s->format || !decode_source(artifact, &prefix, source)) return 0;
+  sqlite3_stmt *st = s->cached_fresh_source;
+  if (!st && prepare(s, &st, query)) return -1;
+  if (s->cache_stmts) s->cached_fresh_source = st;
+  int fresh = -1;
+  if (sqlite3_bind_blob(st, 1, source, sizeof(source), SQLITE_STATIC) == SQLITE_OK &&
+      sqlite3_step(st) == SQLITE_ROW) {
+    int absent = sqlite3_column_int(st, 0);
+    if (sqlite3_step(st) == SQLITE_DONE) fresh = absent;
+  }
+  if (fresh < 0) fail(s, "read shared context source failed");
+  if (s->cache_stmts) reset(st);
+  else sqlite3_finalize(st);
+  return fresh;
 }
 
 sqlite3_stmt *edr_context_store_prepare_lookup(EdrContextStore *s) {

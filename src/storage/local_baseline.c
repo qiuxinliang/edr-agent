@@ -110,6 +110,34 @@ size_t edr_local_baseline_memory_bytes(void) {
   return sizeof(struct EdrLocalBaselineEngine);
 }
 
+void edr_local_baseline_freeze_learning(EdrLocalBaselineEngine *eng, int64_t now_ns) {
+  if (!eng) return;
+  eng->state = EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT;
+  eng->frozen_clean_streak = 0;
+  eng->frozen_since_ns = now_ns;
+}
+
+size_t edr_local_baseline_weight_bytes(void) {
+  return offsetof(EdrLocalBaselineEngine, pht_mean);
+}
+
+int edr_local_baseline_restore_weights(EdrLocalBaselineEngine *eng, const void *data,
+                                       size_t bytes, uint32_t samples) {
+  if (!eng || !data || bytes != edr_local_baseline_weight_bytes() ||
+      samples > eng->matured_samples) return -1;
+  const uint8_t *raw = (const uint8_t *)data;
+  uint32_t edges, latest;
+  memcpy(&edges, raw + offsetof(EdrLocalBaselineEngine, markov_used), sizeof(edges));
+  memcpy(&latest, raw + offsetof(EdrLocalBaselineEngine, hst_latest_count), sizeof(latest));
+  if (edges > EDR_BASELINE_MARKOV_MAX_EDGES || latest >= EDR_BASELINE_HST_WINDOW) return -1;
+  for (size_t i = 0; i < sizeof(eng->hst); i += sizeof(HstNode)) {
+    if (raw[i + offsetof(HstNode, split_dim)] >= EDR_BASELINE_FEAT_DIM) return -1;
+  }
+  memcpy(eng, data, bytes);
+  eng->matured_samples = samples;
+  return 0;
+}
+
 size_t edr_local_baseline_v1_memory_bytes(void) {
   return EDR_BASELINE_ENGINE_V1_BYTES;
 }

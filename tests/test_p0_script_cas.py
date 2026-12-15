@@ -152,11 +152,48 @@ def xml_recall(writer, reader, stamp, zstd):
     print("4104 XML through signed recall: 9 path/order cases and 3 partial-window refusals with intact triggers")
 
 
+def install_profile(writer, reader, stamp):
+    """No history, encryption or CAS overrides in the two fresh processes."""
+    records = [observation(stamp - 10**9, 0, None), observation(stamp, 1, 64),
+               observation(stamp + 10**9, 2, None)]
+    with tempfile.TemporaryDirectory(prefix="p0-install-") as directory:
+        work = Path(directory)
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("EDR_")}
+        env.update(EDR_TEST_P0_INSTALL_PROFILE="1", EDR_P0_PURPOSE_ARCHIVE_BASE=str(work / "rules"))
+        result = subprocess.run([writer, "--p0-4104-sequence", "lab-start"], cwd=work, env=env,
+                                input=json.dumps(records).encode(), stdout=subprocess.PIPE, check=True, timeout=25)
+        assert [s["delivered"] for s in json.loads(result.stdout)] == [0, 2, 0]
+        cache = work / "ps4104-cache.db"
+        with closing(sqlite3.connect(cache.as_uri() + "?mode=ro", uri=True)) as db:
+            assert db.execute("SELECT count(*) FROM p0_candidates").fetchone() == (1,)
+            assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='p0_script_cas'").fetchone()
+            if sys.platform != "win32":
+                assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='p0_script_evidence'").fetchone()
+                return
+            rows = db.execute("SELECT body FROM p0_script_evidence WHERE conflict=0").fetchall()
+            assert len(rows) == 2 and all(record["script_snippet"].encode() not in body
+                                          for body, in rows for record in records)
+        assert (work / "ps4104-cache.db.key.dpapi").stat().st_size > 0
+        for mode, override in (("p0-lab-4104-A", {}), ("unavailable", {}),
+                               ("p0-unavailable", {"EDR_ORDINARY_HISTORY": "0"}),
+                               ("p0-unavailable", {"EDR_EVIDENCE_FIELD_ENCRYPT": "0"})):
+            subprocess.run([reader, "--history-v2-native-script", mode], cwd=work,
+                           env=dict(env, **override), check=True, timeout=25)
+            if mode == "p0-lab-4104-A":
+                _, page = signed_page(work, set(), 1)
+                assert [(r["source_event_id"], r["cmdline"]) for r in page["rows"]] == [
+                    (r["event_id"], r["script_snippet"]) for r in records[1:]]
+            assert not (work / "history-page-1.json").exists()
+        assert not list(work.glob("ps4104-cache.db.ordinary-history*"))
+        print("Windows default: protected trigger+post reopened, ordinary and disabled queries refused")
+
+
 def main(writer, reader, agent):
     if not __debug__:
         raise RuntimeError("Assertions are required")
     invoke(writer, "--p0-script-cas")
     invoke(writer, "--p0-script-quota")
+    invoke(writer, "--p0-script-quota", cas=True)
     for profile in ("repeat", "unique", "short", "edge128", "edge255", "edge256", "edge512",
                     "noisy-unique", "noisy-repeat"):
         old, new = [invoke(writer, "--p0-script-profile", profile, cas=cas, agent=agent) for cas in (False, True)]
@@ -170,6 +207,7 @@ def main(writer, reader, agent):
     legacy_pool = not new["zstd"]
     t = time.time_ns() - 65 * 10**9
     end = t + 60 * 10**9
+    install_profile(writer, reader, t)
     xml_recall(writer, reader, t, new["zstd"])
     trigger = observation(t, 1, 64)
     for delta in (0, 1):

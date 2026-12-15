@@ -82,6 +82,8 @@ typedef struct {
   uint64_t staging_admitted_count;
   uint64_t matured_count;
   uint64_t rollback_count;
+  uint64_t weight_restores;
+  uint64_t weight_gaps;
   /* Counts since runtime init. The streak and its origin survive checkpoints. */
   uint64_t reset_hard_ioa;
   uint64_t reset_untrusted;

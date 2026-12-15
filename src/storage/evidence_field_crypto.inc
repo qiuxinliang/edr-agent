@@ -91,7 +91,8 @@ static int evidence_field_key_can_create(int allow_create) {
   if (!allow_create || errno != ENOENT || !s_db) return 0;
   /* An interrupted recovery may have removed the last reference but left
    * a protected object. Never replace its key, even when CAS writes are off. */
-  return evidence_field_table_empty("p0_script_evidence", "SELECT 1 FROM main.p0_script_evidence LIMIT 1") &&
+  return evidence_field_table_empty("p0_pending_owner_v1", "SELECT 1 FROM main.p0_pending_owner_v1 LIMIT 1") &&
+         evidence_field_table_empty("p0_script_evidence", "SELECT 1 FROM main.p0_script_evidence LIMIT 1") &&
          evidence_field_table_empty("p0_script_cas", "SELECT 1 FROM main.p0_script_cas LIMIT 1");
 }
 

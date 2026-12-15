@@ -15,8 +15,15 @@ struct P0ScriptSelection {
 
 static int p0_script_available_locked(void) {
 #ifdef EDR_HAVE_FIELD_AES_GCM
-  return s_db && s_status.db_open && ordinary_history_enabled() &&
-      evidence_field_crypto_enabled() && s_field_crypto.key_state >= 0 &&
+  /* Native installs protect only the P0 supplement by default. Its own
+   * GCM writer requires the DPAPI key. Never enable ordinary history or
+   * change the encoding of unrelated fields. Preserve explicit profiles. */
+  int enabled = ordinary_history_enabled() && evidence_field_crypto_enabled();
+#ifdef _WIN32
+  if (!getenv("EDR_ORDINARY_HISTORY") && !getenv("EDR_EVIDENCE_FIELD_ENCRYPT") &&
+      !getenv("EDR_EVIDENCE_FIELD_KEY_HEX")) enabled = 1;
+#endif
+  return enabled && s_db && s_status.db_open && s_field_crypto.key_state >= 0 &&
       sqlite3_db_readonly(s_db, "main") == 0;
 #else
   return 0;
@@ -286,7 +293,7 @@ static void p0_script_capture_locked(const EdrBehaviorRecord *r, const char *tri
              <= sqlite_capacity_live_target() && sqlite_database_write_allow(pooled_work) &&
          p0_cas_schema(plan.first_pool ? inserted : 0) && p0_cas_save(&plan);
   }
-  int budget = ok && cas && inserted ? p0_cas_generation_budget(r) : 1;
+  int budget = ok && inserted ? p0_cas_generation_budget(r) : 1;
   if (!ok || budget != 1 || sqlite_live_size_over_limit(sqlite_capacity_live_target()) != 0 || exec_sql("COMMIT;")) {
     if (!sqlite3_get_autocommit(s_db)) sqlite_fence_failed_rollback("P0 script supplement");
     if (!budget) {

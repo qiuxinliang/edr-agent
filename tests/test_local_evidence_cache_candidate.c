@@ -1624,8 +1624,17 @@ static void test_context_fanout_owner_set_is_atomic(void) {
 static int s_retention_cost_diagnostic;
 static void retention_cost_mark(const char *stage, unsigned step);
 
+static unsigned fanout_probes, fanout_rechecks;
 static int trace_context_owner_query(unsigned code, void *arg, void *stmt, void *detail) {
   (void)detail;
+  if (code == SQLITE_TRACE_STMT && sqlite3_stmt_readonly(stmt)) {
+    const char *q = sqlite3_sql(stmt);
+    if (q && (strstr(q, "FROM candidate_context_refs WHERE artifact_id=?3;") ||
+              strstr(q, "pragma_index_info('idx_compact_context_candidate_time')"))) {
+      if (sqlite3_get_autocommit(sqlite3_db_handle(stmt))) ++fanout_probes;
+      else ++fanout_rechecks;
+    }
+  }
   if (code != SQLITE_TRACE_STMT || !sqlite3_stmt_readonly(stmt) ||
       sqlite3_bind_parameter_count(stmt) != 258) return 0;
   const char *query = sqlite3_sql(stmt);
@@ -1694,6 +1703,7 @@ static void test_context_fanout_owner_set_maximum(void) {
   char *sql = NULL, id[160];
   if (!s_retention_cost_diagnostic)
     assert(sqlite3_trace_v2(owner, SQLITE_TRACE_STMT, trace_context_owner_query, &sql) == SQLITE_OK);
+  fanout_probes = fanout_rechecks = 0;
   retention_cost_mark("fanout_ready",256u);
   edr_local_evidence_cache_record_behavior(&r);
   retention_cost_mark("fanout_written",256u);
@@ -1702,6 +1712,8 @@ static void test_context_fanout_owner_set_maximum(void) {
     sqlite_candidate_id_for_source_event(db, "maximum-owner-0", id, sizeof(id));
     check_context_owner_lookup(owner, sql, id);
     sqlite3_free(sql);
+    fprintf(stderr, "fanout_preflight=%u writer_rechecks=%u\n", fanout_probes, fanout_rechecks);
+    assert(fanout_probes == 1u && fanout_rechecks == 256u);
   }
   edr_local_evidence_cache_get_status(&after);
   assert(after.context_refs_written==before.context_refs_written+256u);
@@ -19212,7 +19224,21 @@ static void test_context_writer_transaction_reuse(void) {
 
   /* Lazy legacy SQL must preserve an existing mixed-format identity and every
    * nullable/overridden projection column. It must not convert the old row. */
+  char source[128];
+  snprintf(source, sizeof(source), "owner:post_context:%064x", 1);
+  assert(edr_context_store_fresh_source(&store, source) == 0);
+  snprintf(source, sizeof(source), "owner:post_context:%064x", 99);
+  assert(edr_context_store_fresh_source(&store, source) == 1);
+  compact_exec(db, "BEGIN;UPDATE compact_context_refs SET source_identity=NULL,artifact_override='alias' "
+                   "WHERE id=(SELECT MIN(id) FROM compact_context_refs);");
+  assert(edr_context_store_fresh_source(&store, source) == 0);
+  compact_exec(db, "ROLLBACK;BEGIN;DROP INDEX idx_compact_context_candidate_time;"
+                   "CREATE UNIQUE INDEX idx_compact_context_candidate_time "
+                   "ON compact_context_refs(candidate_key,source_identity);");
+  assert(edr_context_store_fresh_source(&store, source) == 0);
+  compact_exec(db, "ROLLBACK;");
   retention_ref_fixture(db, "writer-legacy", fact, 23);
+  assert(edr_context_store_fresh_source(&store, source) == 0);
   char legacy_artifact[192]; snprintf(legacy_artifact, sizeof(legacy_artifact), "writer-legacy-%s", fact);
   compact_exec(db, "BEGIN IMMEDIATE;");
   assert(edr_context_writer_open(&store, &writer, 0) == 0);
@@ -21120,6 +21146,10 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("retention", test_opt_a1_preserve_page_cache_and_forced_trim());
   RUN_CACHE_CASE("context", test_opt_b1_agent_self_storage_write_exclusion());
   RUN_CACHE_CASE("context", test_opt_d_routine_window_cap());
+#if defined(EDR_HAVE_SQLITE)
+  RUN_CACHE_CASE("context", test_capped_alert_promotion(0));
+  RUN_CACHE_CASE("context", test_capped_alert_promotion(1));
+#endif
   RUN_CACHE_CASE("context", test_opt_b2_post_context_file_dedup());
   RUN_CACHE_CASE("retention", test_opt_b3_post_context_per_window_cap());
   RUN_CACHE_CASE("context", test_opt_e3_alert_owner_window_protection());

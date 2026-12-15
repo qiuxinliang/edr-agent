@@ -36,6 +36,107 @@ static void legacy_checkpoint_write(sqlite3 *db, EdrLocalBaselineEngine *eng, si
   sqlite3_finalize(q);
 }
 
+/* Use actual checkpoints across restart. A successful rollback must replace
+ * the HST/CMS/Markov bytes and discard new staging, not just decrement stats. */
+static void test_weight_rollback(const char *cache) {
+  const char *path = "/tmp/local_baseline.db";
+  (void)remove(path);
+  (void)remove("/tmp/local_baseline.db-wal");
+  (void)remove("/tmp/local_baseline.db-shm");
+  const int64_t hour = 3600000000000LL;
+  int64_t start = (int64_t)time(NULL) * 1000000000LL;
+  EdrBaselineObservation o = {0};
+  EdrBaselineVerdict v;
+  EdrLocalBaselineRuntimeStats stats;
+  assert(edr_local_baseline_runtime_init(cache, "weights") == 0);
+  o.signer_trusted = 1;
+  o.parent_family_hash = 1;
+  o.cms_present[EDR_CMS_CH_PROCESS_PATH] = 1;
+  for (unsigned i = 0; i < 512; ++i) {
+    o.event_ns = start + i * 1000000000LL;
+    o.cms_keys[EDR_CMS_CH_PROCESS_PATH] = o.child_family_hash = 2 + i % 4;
+    assert(!edr_local_baseline_runtime_evaluate(&o, &v) && !v.request_collection);
+  }
+  assert(!edr_local_baseline_runtime_tick(start + hour));
+  EdrLocalBaselineEngine *before = edr_local_baseline_create(0);
+  EdrLocalBaselineEngine *after = edr_local_baseline_create(0);
+  EdrLocalBaselineSidecar *reader = edr_baseline_sidecar_open(path);
+  assert(reader && before && after);
+  assert(!edr_baseline_sidecar_load_checkpoint(reader, before, NULL, 0));
+  assert(edr_local_baseline_matured_samples(before) == 512);
+  o.event_ns = start + 3 * hour;
+  o.parent_family_hash = 77;
+  o.cms_keys[EDR_CMS_CH_PROCESS_PATH] = o.child_family_hash = 99;
+  assert(!edr_local_baseline_runtime_evaluate(&o, &v) && v.admitted_to_staging);
+  assert(edr_local_baseline_runtime_tick(start + 28 * hour) == 1);
+  assert(!edr_baseline_sidecar_load_checkpoint(reader, after, NULL, 0));
+  size_t bytes = edr_local_baseline_weight_bytes();
+  assert(memcmp(before, after, bytes) && edr_local_baseline_matured_samples(after) == 513);
+  o.event_ns = start + 49 * hour;
+  assert(!edr_local_baseline_runtime_evaluate(&o, &v) && v.admitted_to_staging);
+  assert(!edr_local_baseline_runtime_get_stats(&stats));
+  if (stats.sidecar_encrypted) {
+    edr_local_baseline_runtime_shutdown();
+    assert(!edr_local_baseline_runtime_init(cache, "weights"));
+  }
+  sqlite3 *db = NULL;
+  assert(sqlite3_open(path, &db) == SQLITE_OK);
+  assert(sqlite3_exec(db, "CREATE TRIGGER block_replace BEFORE UPDATE ON baseline_checkpoint "
+                          "BEGIN SELECT RAISE(ABORT,'blocked'); END;", NULL, NULL, NULL) == SQLITE_OK);
+  edr_local_baseline_runtime_on_alert(start + 50 * hour);
+  assert(!edr_local_baseline_runtime_get_stats(&stats));
+  assert(stats.weight_gaps == 1 && !stats.weight_restores && stats.matured_count == 513);
+  assert(sqlite3_exec(db, "DROP TRIGGER block_replace", NULL, NULL, NULL) == SQLITE_OK);
+  assert(stats.state == EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT);
+  assert(!edr_local_baseline_runtime_tick(start + 51 * hour));
+  assert(!edr_local_baseline_runtime_get_stats(&stats));
+  assert(stats.weight_restores == 1 && stats.matured_count == 512 && stats.warmup_ready);
+  assert(!edr_baseline_sidecar_load_checkpoint(reader, after, NULL, 0));
+  assert(!memcmp(before, after, bytes));
+  uint64_t saved_count = stats.checkpoint_saves;
+  for (unsigned i = 0; i < 32; ++i) edr_local_baseline_runtime_on_alert(start + 52 * hour + i);
+  assert(!edr_local_baseline_runtime_get_stats(&stats));
+  assert(stats.weight_restores == 1 && stats.weight_gaps == 1 && stats.checkpoint_saves == saved_count);
+  edr_local_baseline_runtime_shutdown();
+  assert(!edr_local_baseline_runtime_init(cache, "weights"));
+  assert(!edr_local_baseline_runtime_tick(start + 80 * hour));
+  assert(!edr_local_baseline_runtime_get_stats(&stats) && stats.matured_count == 512);
+  sqlite3_stmt *q = NULL;
+  assert(sqlite3_prepare_v2(db, "SELECT count(*),length(payload),substr(payload,1,8) FROM baseline_weights_v1",
+                            -1, &q, NULL) == SQLITE_OK && sqlite3_step(q) == SQLITE_ROW);
+  assert(sqlite3_column_int(q, 0) == 1);
+  if (stats.sidecar_encrypted) assert(!memcmp(sqlite3_column_blob(q, 2), "EDRBENC1", 8));
+  printf("weight rollback 513 -> 512, prefix=%zu, snapshot=%d bytes\n", bytes, sqlite3_column_int(q, 1));
+  sqlite3_finalize(q);
+  assert(sqlite3_exec(db, "UPDATE baseline_weights_v1 SET payload=zeroblob(length(payload))",
+                      NULL, NULL, NULL) == SQLITE_OK);
+  edr_local_baseline_runtime_on_alert(start + 81 * hour);
+  assert(!edr_local_baseline_runtime_get_stats(&stats));
+  assert(stats.weight_gaps == 1 && !stats.weight_restores && stats.matured_count == 512);
+  assert(stats.state == EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT);
+  assert(!edr_local_baseline_runtime_tick(start + 82 * hour));
+  for (unsigned i = 0; i < 64; ++i) {
+    o.event_ns = start + 83 * hour + i * 1000000000LL;
+    o.cms_keys[EDR_CMS_CH_PROCESS_PATH] = o.child_family_hash = 2 + i % 4;
+    o.parent_family_hash = 1;
+    assert(!edr_local_baseline_runtime_evaluate(&o, &v));
+  }
+  assert(v.state == EDR_BASELINE_STATE_ADAPTIVE_ACTIVE);
+  for (unsigned i = 0; i < 6; ++i) {
+    o.event_ns = start + (84 + 25 * i) * hour;
+    assert(!edr_local_baseline_runtime_evaluate(&o, &v));
+    edr_local_baseline_runtime_tick(o.event_ns);
+  }
+  assert(sqlite3_prepare_v2(db, "SELECT count(*) FROM baseline_weights_v1", -1, &q, NULL) == SQLITE_OK);
+  assert(sqlite3_step(q) == SQLITE_ROW && sqlite3_column_int(q, 0) == 4);
+  sqlite3_finalize(q);
+  sqlite3_close(db);
+  edr_baseline_sidecar_close(reader);
+  edr_local_baseline_destroy(before);
+  edr_local_baseline_destroy(after);
+  edr_local_baseline_runtime_shutdown();
+}
+
 static void test_checkpoint_compat(const char *path, EdrLocalBaselineSidecar *sc,
                                    EdrLocalBaselineEngine *eng, EdrLocalBaselineEngine *loaded) {
   size_t v2 = edr_local_baseline_v2_memory_bytes();
@@ -333,6 +434,9 @@ int main(void) {
   /* Attribute recovery resets without modifying the stored engine or trusting
    * a high score. Only the current streak and its origin survive restart. */
   const char *cache = "/tmp/local_evidence_cache.db";
+#ifdef EDR_HAVE_SQLITE
+  test_weight_rollback(cache);
+#endif
   (void)remove("/tmp/local_baseline.db");
   (void)remove("/tmp/local_baseline.db-wal");
   (void)remove("/tmp/local_baseline.db-shm");
@@ -372,6 +476,25 @@ int main(void) {
   assert(after.reset_hard_ioa == before.reset_hard_ioa);
   assert(after.frozen_clean_streak == 63 && after.frozen_since_ns == alert_ns);
   (void)edr_local_baseline_runtime_tick((int64_t)time(NULL) * 1000000000LL + 901000000000LL);
+#ifdef EDR_HAVE_SQLITE
+  /* Read the durable state independently without a graceful shutdown flush. */
+  EdrLocalBaselineSidecar *reader = edr_baseline_sidecar_open("/tmp/local_baseline.db");
+  EdrLocalBaselineEngine *saved = edr_local_baseline_create(0);
+  assert(reader && saved && !edr_baseline_sidecar_load_checkpoint(reader, saved, NULL, 0));
+  assert(edr_local_baseline_frozen_streak(saved, NULL) == 63);
+  alert_ns = obs.event_ns + 1000;
+  edr_local_baseline_runtime_on_alert(alert_ns);
+  int64_t origin = 0;
+  assert(!edr_baseline_sidecar_load_checkpoint(reader, saved, NULL, 0));
+  assert(!edr_local_baseline_frozen_streak(saved, &origin) && origin == alert_ns);
+  edr_local_baseline_destroy(saved);
+  edr_baseline_sidecar_close(reader);
+  for (int i = 1; i <= 63; i++) {
+    obs.event_ns = alert_ns + (int64_t)i * 30000000000LL;
+    assert(!edr_local_baseline_runtime_evaluate(&obs, &v));
+    assert(v.state == EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT);
+  }
+#endif
   edr_local_baseline_runtime_shutdown();
   assert(edr_local_baseline_runtime_init(cache, "recovery-test") == 0);
   assert(edr_local_baseline_runtime_get_stats(&after) == 0);
@@ -428,8 +551,10 @@ int main(void) {
   assert(v.hard_prior_shortcircuit == 1u);
   edr_local_baseline_runtime_on_alert(obs.event_ns + 1000LL);
 
-  /* Warm up to 512 matured samples and verify pid:<ppid> & trailing-slash task object labels survive */
-  for (int i = 0; i < 520; ++i) {
+  /* No pre-window checkpoint: recover with the usual clean streak before warmup. */
+  assert(!edr_local_baseline_runtime_get_stats(&st));
+  assert(st.weight_gaps == 1 && st.state == EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT);
+  for (int i = 0; i < 64 + 520; ++i) {
     memset(&obs, 0, sizeof(obs));
     obs.event_ns = rt_now + 27LL * 3600LL * 1000000000LL + (int64_t)i * 1000000LL;
     obs.parent_family_hash = 0x1111ULL;
@@ -504,6 +629,7 @@ int main(void) {
   assert(edr_local_baseline_runtime_evaluate_detail(
       &obs, 61u, NULL, task, NULL, "", &v) == 0);
   assert(v.total_score > first_score);
+  assert(obs.signer_trusted && v.request_collection);
   assert(edr_local_baseline_runtime_snapshot_json(snap_anom, sizeof(snap_anom)) == 0);
   snprintf(peak_time, sizeof(peak_time), "\"event_ns\":%lld", (long long)obs.event_ns);
   snprintf(peak_score, sizeof(peak_score), "\"total_score\":%.4f", (double)v.total_score);

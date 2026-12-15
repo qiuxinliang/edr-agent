@@ -932,6 +932,10 @@ int main(void) {
   test_script_trigger_base();
   test_readonly_capability_projection(EDR_ALERT_WINDOW_COMMAND);
   test_readonly_capability_projection("ordinary_history_v2");
+  test_readonly_capability_projection(EDR_P0_SCRIPT_ONLY_CAPABILITY);
+  test_history_health_projection("p0_script_v1", EDR_P0_SCRIPT_ONLY_CAPABILITY, EDR_ALERT_WINDOW_COMMAND);
+  test_history_health_projection("p0_script_trigger_v1", EDR_P0_SCRIPT_ONLY_CAPABILITY, EDR_ALERT_WINDOW_COMMAND);
+  test_history_health_projection("history_edges_v1", EDR_ORDINARY_HISTORY_COMMAND, EDR_P0_SCRIPT_ONLY_CAPABILITY);
   test_readonly_capability_projection("listener_summary_v1");
   test_readonly_capability_projection("containment_observation_v2");
   test_linux_sensor_projection();

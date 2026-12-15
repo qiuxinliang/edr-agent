@@ -175,6 +175,110 @@ def probe(args, directory, deferred, tight, t, alternate=False, *,
     return pending, receipts, manifests, stored, pages
 
 
+def require_repeated_full(exe):
+    """A second FULL on startup cannot silence observation until a third open."""
+    for deferred, gap in ((0, None), (1, None), (0, "parent"), (1, "script")):
+        with tempfile.TemporaryDirectory() as case:
+            root = Path(case)
+            cache = root / "t19-cache.db"
+            t = time.time_ns()
+            env = {k: v for k, v in os.environ.items() if not k.startswith("EDR_TEST_T19_")}
+            env.update(EDR_P0_PURPOSE_ARCHIVE_BASE=str(root / "rules"),
+                       EDR_TEST_T19_PAGE_CAP="1", EDR_EVIDENCE_CONTEXT_WINDOW_S="30")
+
+            def phase(step):
+                p = subprocess.run([exe, "--p0-retention", step, str(deferred), "1", str(t)],
+                                   cwd=root, check=True, timeout=15, env=env,
+                                   text=True, stdout=subprocess.PIPE)
+                return {line.split()[1]: json.loads(line.split(" ", 2)[2])
+                        for line in p.stdout.splitlines() if line.startswith("WINDOW ")}
+
+            assert phase("start")["start"]["coverage"] == "owner_unavailable"
+            with closing(sqlite3.connect(cache)) as db:
+                # The second process retains the ordinary 16 MiB startup ceiling.
+                db.executescript("CREATE TABLE retry_growth(payload BLOB);"
+                                 "CREATE TRIGGER retry_full BEFORE INSERT ON artifacts "
+                                 "WHEN NEW.artifact_type='p0_context_bundle' BEGIN "
+                                 "INSERT INTO retry_growth VALUES(zeroblob(17825792)); END;")
+            env["EDR_EVIDENCE_CONTEXT_WINDOW_S"] = "120"
+            if gap:
+                env["EDR_TEST_T19_RETRY_GAP"] = gap
+            assert phase("retry")["blocked"]["coverage"] == "owner_unavailable"
+            with closing(sqlite3.connect(cache)) as db:
+                assert not db.execute("SELECT * FROM retry_growth").fetchall()
+                assert db.execute("SELECT missing FROM p0_pending_owner_v1").fetchall() == [(int(bool(gap)),)]
+                assert not db.execute("SELECT count(*) FROM evidence_anchor").fetchone()[0]
+                db.executescript("DROP TRIGGER retry_full; DROP TABLE retry_growth;")
+            views = phase("promote")
+            assert list(views) == ["reopened", "poll", "redelivery", "promote"]
+            for name, view in views.items():
+                assert view["coverage"] == "retained_window" and not view["output_truncated"]
+                assert not view["scan_limited"] and int(view["window_until_ns"]) == t + 30 * 10**9
+                assert "window_interrupted" in view["gap_reasons"]
+                actual = [(row["remote_port"], int(row["event_time_ns"]) - t) for row in view["rows"]]
+                assert sorted(actual) == [(51741, -10**9), (51742, 2 * 10**9),
+                                          (51743, 3 * 10**9)], (name, actual)
+            with closing(sqlite3.connect(cache)) as db:
+                assert db.execute("SELECT committed_seq FROM evidence_anchor").fetchall() == [(1,)]
+                assert db.execute("SELECT context_window_protect_until_active_ms, "
+                                  "alert_context_protect_until_active_ms FROM p0_candidates").fetchall() == [
+                                      (31750, 0 if deferred else 86401750)]
+                reason, = db.execute("SELECT context_window_gap_reason FROM p0_candidates").fetchone()
+                assert reason.startswith("activation_gap+") == bool(gap), reason
+            print(f"T19 repeated FULL deferred={deferred} gap={gap} T+3 retained, other generation and T+46 excluded")
+
+
+def require_pending_integrity(exe):
+    """Tampering cannot create a fresh, wider window or destroy the first copy."""
+    with tempfile.TemporaryDirectory() as case:
+        root = Path(case)
+        cache = root / "t19-cache.db"
+        t = time.time_ns()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("EDR_TEST_T19_")}
+        env.update(EDR_P0_PURPOSE_ARCHIVE_BASE=str(root / "rules"),
+                   EDR_EVIDENCE_CONTEXT_WINDOW_S="30")
+        command = [exe, "--p0-retention", "start", "0", "1", str(t)]
+        subprocess.run(command, cwd=root, check=True, timeout=15, env=env, stdout=subprocess.PIPE)
+        with closing(sqlite3.connect(cache)) as db:
+            owner, packet = db.execute("SELECT owner,packet FROM p0_pending_owner_v1").fetchone()
+            assert 28 < len(packet) <= 4096
+            assert b"inert.exe" not in packet and b"t19-trigger" not in packet
+            damaged = packet[:-1] + bytes([packet[-1] ^ 1])
+            db.execute("UPDATE p0_pending_owner_v1 SET packet=?", (damaged,))
+            db.commit()
+        # The targeted reader stops before opening the alert delivery queue.
+        command[2] = "promote"
+        env.update(EDR_TEST_T19_PAGE_CAP="1", EDR_TEST_T19_STRESS="replay",
+                   EDR_EVIDENCE_CONTEXT_WINDOW_S="120")
+        def read():
+            p = subprocess.run(command, cwd=root, check=True, timeout=15, env=env,
+                               text=True, stdout=subprocess.PIPE)
+            return next(json.loads(line.split(" ", 2)[2]) for line in p.stdout.splitlines()
+                        if line.startswith("WINDOW reopened "))
+        failed = read()
+        assert failed["coverage"] == "owner_unavailable" and not failed["rows"]
+        with closing(sqlite3.connect(cache)) as db:
+            assert db.execute("SELECT packet FROM p0_pending_owner_v1").fetchall() == [(damaged,)]
+            assert not db.execute("SELECT count(*) FROM p0_candidates").fetchone()[0]
+            assert not db.execute("SELECT count(*) FROM evidence_anchor").fetchone()[0]
+            try:
+                db.execute("INSERT INTO p0_candidates(candidate_id) VALUES(?)", (owner,))
+            except sqlite3.IntegrityError as error:
+                assert "first retention pending" in str(error)
+            else:
+                raise AssertionError("pending owner allowed a replacement")
+            db.execute("UPDATE p0_pending_owner_v1 SET packet=?", (packet,))
+            db.commit()
+        restored = read()
+        assert restored["coverage"] == "retained_window"
+        assert [row["remote_port"] for row in restored["rows"]] == [51741, 51742]
+        assert int(restored["window_until_ns"]) == t + 30 * 10**9
+        with closing(sqlite3.connect(cache)) as db:
+            assert not db.execute("SELECT 1 FROM sqlite_master WHERE name IN "
+                                  "('p0_pending_owner_v1','p0_pending_owner_fence_v1')").fetchall()
+        print("T19 tamper refused, original packet recovered, temporary schema released")
+
+
 def require_burst_recovery(args):
     failures = []
     for deferred in (0, 1):
@@ -385,3 +489,6 @@ if __name__ == "__main__":
             assert frame[0] and frame[0] == other[0], "port control changed the alert frame"
     if failures:
         raise AssertionError(f"recovery failed (deferred, cause): {failures}")
+    if args.require_recovery and not args.page_cap and not args.framed:
+        require_pending_integrity(args.exe)
+        require_repeated_full(args.exe)

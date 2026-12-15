@@ -45,11 +45,15 @@ static volatile uint64_t s_boosts;
 static volatile uint64_t s_last_boost_unix_ms;
 static volatile uint64_t s_budget_window_ms;
 static volatile uint64_t s_budget_used;
+static volatile uint64_t s_shadow_used;
 static volatile uint64_t s_script_budget_used;
 static volatile long s_admit_budget_per_min = EDR_ADAPTIVE_DEFAULT_ADMIT_BUDGET_PER_MIN;
 static volatile long s_script_budget_per_min = EDR_ADAPTIVE_DEFAULT_SCRIPT_BUDGET_PER_MIN;
 static EdrAdaptivePidEntry s_pid_cache[EDR_ADAPTIVE_PID_CACHE];
 static uint32_t s_pid_next;
+/* Shadow scores cannot evict an alert grant or activate global collection. */
+static EdrAdaptivePidEntry s_baseline_cache[EDR_ADAPTIVE_PID_CACHE];
+static volatile uint64_t s_baseline_until_ms;
 static char s_last_rule_id[64];
 
 /* Sensor-interest matching must never run against a prefix that looks like a
@@ -259,7 +263,7 @@ static int adaptive_event_is_script(EdrEventType type) {
   return type == EDR_EVENT_SCRIPT_POWERSHELL || type == EDR_EVENT_SCRIPT_WMI;
 }
 
-static int adaptive_budget_allow(EdrEventType type, uint64_t now_ms) {
+static int adaptive_budget_allow(EdrEventType type, uint64_t now_ms, int shadow) {
   long limit = adaptive_load_long(&s_admit_budget_per_min);
   long script_limit = adaptive_load_long(&s_script_budget_per_min);
   uint64_t window = adaptive_load64(&s_budget_window_ms);
@@ -270,8 +274,12 @@ static int adaptive_budget_allow(EdrEventType type, uint64_t now_ms) {
   if (window == 0u || now_ms < window || now_ms - window >= EDR_ADAPTIVE_BUDGET_WINDOW_MS) {
     adaptive_store64(&s_budget_window_ms, now_ms);
     adaptive_exchange64(&s_budget_used, 0u);
+    adaptive_exchange64(&s_shadow_used, 0u);
     adaptive_exchange64(&s_script_budget_used, 0u);
   }
+  /* Shadow traffic shares the configured hard cap. Reserve at least three
+   * quarters of it for existing alert collection, including very small caps. */
+  if (shadow && adaptive_inc64(&s_shadow_used) > (uint64_t)limit / 4u) return 0;
   if (adaptive_event_is_script(type) && script_limit > 0) {
     used = adaptive_inc64(&s_script_budget_used);
     if (used > (uint64_t)script_limit) {
@@ -351,6 +359,47 @@ static EdrLiveProcessGeneration parent_generation(const EdrBehaviorRecord *r) {
                                    r->parent_process_creation_filetime_100ns};
 }
 
+static uint64_t baseline_until_locked(const EdrLiveProcessGeneration *g, uint64_t now) {
+  /* ETW file and registry feeds may have only StartKey. Never use a bare
+   * PID, and refuse a partial match spanning two different lifetimes. */
+  if (!g->pid || !g->process_start_key || now >= adaptive_load64(&s_baseline_until_ms)) return 0u;
+  uint64_t until = 0;
+  for (size_t i = 0; i < EDR_ADAPTIVE_PID_CACHE; ++i) {
+    const EdrAdaptivePidEntry *entry = &s_baseline_cache[i];
+    if (entry->until_ms <= now || !same_generation(&entry->generation, g)) continue;
+    if (until) return 0;
+    until = entry->until_ms;
+  }
+  return until;
+}
+
+static void baseline_grant_locked(const EdrLiveProcessGeneration *g, uint64_t now, uint64_t until) {
+  if (!g->pid || !g->process_start_key || !g->creation_filetime_100ns ||
+      baseline_until_locked(g, now)) return; /* Repeats do not slide the deadline. */
+  for (size_t i = 0; i < EDR_ADAPTIVE_PID_CACHE; ++i) {
+    if (s_baseline_cache[i].until_ms > now) continue;
+    s_baseline_cache[i].generation = *g;
+    s_baseline_cache[i].until_ms = until;
+    if (until > adaptive_load64(&s_baseline_until_ms)) adaptive_store64(&s_baseline_until_ms, until);
+    break;
+  }
+}
+
+void edr_adaptive_collection_observe_baseline(const EdrBehaviorRecord *record) {
+  if (!record || !adaptive_load_long(&s_enabled) ||
+      !memchr(record->process_generation_source, 0, sizeof(record->process_generation_source))) return;
+  const char *source = record->process_generation_source;
+  if (strcmp(source, "kernel_payload_live_telemetry") &&
+      strcmp(source, "etw_start_key_live_telemetry") &&
+      strcmp(source, "process_tree_cache_verified")) return;
+  EdrLiveProcessGeneration g = subject_generation(record);
+  uint64_t now = adaptive_monotonic_ms();
+  GENERATION_LOCK();
+  if (adaptive_load_long(&s_enabled))
+    baseline_grant_locked(&g, now, now + (uint64_t)adaptive_load_long(&s_ttl_s) * 1000u);
+  GENERATION_UNLOCK();
+}
+
 void edr_adaptive_collection_observe_parent(const EdrBehaviorRecord *record) {
   if (!record || !edr_adaptive_collection_active() || !edr_behavior_parent_context_bound(record)) return;
   EdrLiveProcessGeneration child = subject_generation(record);
@@ -359,6 +408,8 @@ void edr_adaptive_collection_observe_parent(const EdrBehaviorRecord *record) {
   GENERATION_LOCK();
   uint64_t until = generation_until_locked(&parent, now);
   if (until) mark_generation_locked(&child, now, until);
+  else if ((until = baseline_until_locked(&parent, now)) != 0u)
+    baseline_grant_locked(&child, now, until);
   GENERATION_UNLOCK();
 }
 
@@ -383,7 +434,11 @@ void edr_adaptive_collection_configure(const EdrConfig *cfg) {
   adaptive_store64(&s_budget_window_ms, 0u);
   adaptive_exchange64(&s_budget_used, 0u);
   adaptive_exchange64(&s_script_budget_used, 0u);
+  GENERATION_LOCK();
+  memset(s_baseline_cache, 0, sizeof(s_baseline_cache));
+  adaptive_store64(&s_baseline_until_ms, 0u);
   adaptive_store_long(&s_enabled, enabled);
+  GENERATION_UNLOCK();
   adaptive_store_long(&s_ttl_s, ttl);
   adaptive_store_long(&s_min_severity, minsev);
 }
@@ -434,7 +489,8 @@ int edr_adaptive_collection_active(void) {
   if (!adaptive_load_long(&s_enabled)) {
     return 0;
   }
-  return adaptive_monotonic_ms() <= adaptive_load64(&s_until_ms);
+  uint64_t now = adaptive_monotonic_ms();
+  return now <= adaptive_load64(&s_until_ms) || now < adaptive_load64(&s_baseline_until_ms);
 }
 
 int edr_adaptive_collection_should_admit_interest(const EdrSensorInterestEvent *event) {
@@ -450,7 +506,28 @@ int edr_adaptive_collection_should_admit_interest(const EdrSensorInterestEvent *
                                        event->process_creation_filetime_100ns};
   GENERATION_LOCK();
   pid_hit = generation_until_locked(&subject, now) != 0u;
+  int shadow = !pid_hit && baseline_until_locked(&subject, now) != 0u;
   GENERATION_UNLOCK();
+  if (shadow) {
+    switch (event->type) {
+      case EDR_EVENT_PROCESS_CREATE:
+      case EDR_EVENT_NET_CONNECT:
+      case EDR_EVENT_NET_LISTEN:
+      case EDR_EVENT_NET_DNS_QUERY:
+      case EDR_EVENT_NET_TLS_HANDSHAKE:
+      case EDR_EVENT_FILE_CREATE:
+      case EDR_EVENT_FILE_WRITE:
+      case EDR_EVENT_FILE_DELETE:
+      case EDR_EVENT_FILE_RENAME:
+      case EDR_EVENT_REG_CREATE_KEY:
+      case EDR_EVENT_REG_SET_VALUE:
+      case EDR_EVENT_REG_DELETE_KEY:
+        if (adaptive_budget_allow(event->type, now, 1)) return 1;
+        break; /* An independent alert can still admit this event. */
+      default: break;
+    }
+  }
+  if (now > adaptive_load64(&s_until_ms)) return 0;
   if (!pid_hit &&
       !(event->type == EDR_EVENT_NET_CONNECT || event->type == EDR_EVENT_NET_LISTEN ||
         event->type == EDR_EVENT_NET_DNS_QUERY || event->type == EDR_EVENT_NET_TLS_HANDSHAKE) &&
@@ -458,7 +535,7 @@ int edr_adaptive_collection_should_admit_interest(const EdrSensorInterestEvent *
         event->type == EDR_EVENT_BEHAVIOR_ONNX_ALERT)) {
     return 0;
   }
-  if (!adaptive_budget_allow(event->type, now)) {
+  if (!adaptive_budget_allow(event->type, now, 0)) {
     return 0;
   }
   switch (event->type) {
@@ -544,6 +621,8 @@ void edr_adaptive_collection_get_status(EdrAdaptiveCollectionStatus *out_status)
   now = adaptive_monotonic_ms();
   GENERATION_LOCK();
   until = adaptive_load64(&s_until_ms);
+  uint64_t shadow = adaptive_load64(&s_baseline_until_ms);
+  if (shadow > until && shadow > now) until = shadow;
   out_status->enabled = adaptive_load_long(&s_enabled) ? 1 : 0;
   out_status->active = out_status->enabled && now <= until;
   out_status->ttl_s = (uint32_t)adaptive_load_long(&s_ttl_s);

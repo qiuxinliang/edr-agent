@@ -112,8 +112,8 @@ static int test_p0_script_evidence(const char *flags) {
     assert(strlen(flags) == 2 && strspn(flags, "01") == 2);
     assert(!getenv("EDR_ORDINARY_HISTORY") && !getenv("EDR_EVIDENCE_FIELD_ENCRYPT"));
   }
-  if (!flags || flags[1] == '1') script_test_env("EDR_EVIDENCE_FIELD_ENCRYPT", "1");
-  if (!flags || flags[0] == '1') script_test_env("EDR_ORDINARY_HISTORY", "1");
+  script_test_env("EDR_EVIDENCE_FIELD_ENCRYPT", flags && flags[1] == '0' ? "0" : "1");
+  script_test_env("EDR_ORDINARY_HISTORY", flags && flags[0] == '0' ? "0" : "1");
   script_test_env("EDR_EVIDENCE_CONTEXT_WINDOW_S", "60");
   const int64_t t = INT64_C(1797195603874472001), end = t + INT64_C(60000000000);
   edr_local_evidence_cache_test_set_now_unix_ns(t);

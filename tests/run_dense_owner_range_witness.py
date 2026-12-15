@@ -7,12 +7,9 @@ import sqlite3
 import subprocess
 import tempfile
 
+from owner_range_handoff import copy_fixture_rows
 from probe_evidence_owner_ranges import REFERENCE_ROWS
 from probe_live_owner_ranges import COLUMNS, assert_matches_writer, install, logical_rows
-
-
-def quote_identifier(name):
-    return '"' + name.replace('"', '""') + '"'
 
 
 def restore_fixture(source, target, original):
@@ -34,12 +31,7 @@ def restore_fixture(source, target, original):
             target.executemany(f"INSERT INTO compact_context_refs({COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?)",
                                logical_rows(source))
             continue
-        table = quote_identifier(name)
-        cols = [quote_identifier(col[1]) for col in source.execute(f"PRAGMA table_info({table})")]
-        fields = ",".join(cols)
-        marks = ",".join("?" for _ in cols)
-        target.executemany(f"INSERT INTO {table}(rowid,{fields}) VALUES(?,{marks})",
-                           source.execute(f"SELECT rowid,{fields} FROM {table} ORDER BY rowid"))
+        copy_fixture_rows(source, target, name)
     target.execute("DELETE FROM sqlite_sequence")
     target.executemany("INSERT INTO sqlite_sequence VALUES(?,?)", source.execute("SELECT name,seq FROM sqlite_sequence"))
     for kind, _, ddl in rows:
@@ -81,7 +73,9 @@ def run_packed_handoff(binary):
         standard.mkdir()
         restored.mkdir()
         native(binary, standard, "init")
-        native(binary, standard, "write")
+        # Preserve the 585-reference dense handoff independently of the
+        # ordinary per-generation cap. run() retains the original mixed case.
+        native(binary, standard, "write-high")
         receipt = pack_fixture(standard / dbname, restored / dbname)
         before = state(standard)
         assert restore(restored / dbname, receipt) == len(before[3]) == 585

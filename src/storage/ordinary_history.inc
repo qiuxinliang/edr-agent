@@ -960,7 +960,7 @@ static int ordinary_history_query_json(
   if (page) {
     int start = ordinary_page_begin(page, &read, &hash, root);
     if (start) { cJSON_Delete(root); return start; }
-    if (!s_db || !s_status.db_open || !ordinary_history_enabled()) goto finish;
+    if (!s_db || !s_status.db_open || (!page->p0_script_v1 && !ordinary_history_enabled())) goto finish;
     if (page->p0_script_v1) {
       OrdinaryScriptCursor cursor = {page, rows, &hash, cap, 0, 0, 0};
       int status = ordinary_script_page_locked(&cursor, &read);
