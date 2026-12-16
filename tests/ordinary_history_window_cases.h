@@ -61,14 +61,16 @@ static char *history_test_wire(EVP_PKEY *key, const char *command, const char *r
 
 /* Separately sign each scope, including rejected requests. Every successful
  * one consumes a new private receipt and deletes only its own fixture file. */
-static cJSON *history_signed_budget(EVP_PKEY *key, const EdrConfig *cfg, const char *path,
+static cJSON *history_signed_actor(EVP_PKEY *key, const EdrConfig *cfg, const char *path,
+                                    uint32_t pid, uint64_t start, uint64_t birth,
                                     int64_t from, int64_t until, unsigned limit,
                                     unsigned max_bytes, int expect_ok) {
   char request[640], id[41], destination[1200], result[8448];
   int size = snprintf(request, sizeof(request),
-      "{\"tenant_id\":\"t\",\"endpoint_id\":\"ep\",\"pid\":42,"
-      "\"process_start_key\":\"18446744073709551615\",\"process_creation_filetime_100ns\":\"133700000000000001\","
+      "{\"tenant_id\":\"t\",\"endpoint_id\":\"ep\",\"pid\":%u,"
+      "\"process_start_key\":\"%llu\",\"process_creation_filetime_100ns\":\"%llu\","
       "\"from_ns\":\"%lld\",\"until_ns\":\"%lld\",\"limit\":%u,\"max_bytes\":%u}",
+      (unsigned)pid, (unsigned long long)start, (unsigned long long)birth,
       (long long)from, (long long)until, limit, max_bytes);
   assert(size > 0 && (size_t)size < sizeof(request));
   char *wire = history_test_wire(key, ORDINARY_HISTORY_COMMAND, request,
@@ -93,6 +95,13 @@ static cJSON *history_signed_budget(EVP_PKEY *key, const EdrConfig *cfg, const c
   cJSON_free(detail);
   assert(remove(destination) == 0);
   return receipt;
+}
+
+static cJSON *history_signed_budget(EVP_PKEY *key, const EdrConfig *cfg, const char *path,
+                                    int64_t from, int64_t until, unsigned limit,
+                                    unsigned max_bytes, int expect_ok) {
+  return history_signed_actor(key, cfg, path, 42, UINT64_MAX, HISTORY_BIRTH,
+                              from, until, limit, max_bytes, expect_ok);
 }
 
 static cJSON *history_signed(EVP_PKEY *key, const EdrConfig *cfg, const char *path,

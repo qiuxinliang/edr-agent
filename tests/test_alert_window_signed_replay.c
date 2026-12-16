@@ -498,6 +498,7 @@ static void signed_window_gap_detail(void) {
 #include "ordinary_history_edges_cases.h"
 #include "ordinary_history_dns_cases.h"
 #include "ordinary_history_admission_cases.h"
+#include "history_write_cases.h"
 #ifdef EDR_HAVE_SQLCIPHER
 #include "ordinary_history_dual_cases.h"
 #endif
@@ -515,6 +516,10 @@ static void signed_window_gap_detail(void) {
 #endif
 
 int main(int argc, char **argv) {
+  if (argc == 5 && (!strcmp(argv[1], "--history-vfs") || !strcmp(argv[1], "--history-vfs-read"))) {
+    history_write_case(argv[2], argv[3], strtoll(argv[4], NULL, 10), !strcmp(argv[1], "--history-vfs-read"));
+    return 0;
+  }
 #ifdef EDR_HAVE_SQLCIPHER
   if (argc == 4 && !strcmp(argv[1], "--history-dual")) {
     history_dual_case(argv[2], strtoll(argv[3], NULL, 10));
