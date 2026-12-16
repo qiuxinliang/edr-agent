@@ -8,6 +8,7 @@
 #define EDR_LOCAL_EVIDENCE_CACHE_H
 
 #include "edr/behavior_record.h"
+#include "edr/evidence_cache_policy.h"
 #include "edr/pmfe.h"
 
 #include <stddef.h>
@@ -18,6 +19,10 @@
 #define EDR_LOCAL_EVIDENCE_EVENT_TYPE_BUCKETS 256u
 /* Feature discovery for the existing baseline/current comparison harness. */
 #define EDR_PARENT_CONTEXT_ACTIVE_RETENTION_V1 1
+
+/* Bound at startup and only after successful acceptance of a policy. */
+void edr_local_evidence_cache_apply_policy(const EdrEvidenceCachePolicy *policy);
+EdrEvidenceCachePolicyReceipt edr_local_evidence_cache_policy_receipt(void);
 
 /* Disjoint decisions for ordinary inputs that did not request durable storage. */
 typedef enum {
@@ -576,6 +581,7 @@ int edr_local_evidence_cache_accounting_json(const EdrEvidenceCacheStatus *statu
 /* A single-threaded fixture may install SQLite callbacks before submitting records. */
 struct sqlite3;
 struct sqlite3 *edr_local_evidence_cache_test_sqlite_connection(void);
+size_t edr_local_evidence_cache_test_optional_pre_bytes(void);
 struct sqlite3 *edr_local_evidence_cache_test_ordinary_connection(void);
 int edr_local_evidence_cache_test_last_close_sqlite_rc(void);
 /* Offline synthetic copy only. Never starts the Agent or creates a key. */

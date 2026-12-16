@@ -1,4 +1,4 @@
-/* WP8 + WP9: Bounded, opt-in ordinary history sidecar with 250ms safe
+/* WP8 + WP9: Bounded, opt-in ordinary history sidecar with at most 250ms safe
  * interval coalescing (never crossing rename/delete/execute/alert boundaries)
  * and generation-bound query (ordinary_history_v1).
  * Included inside local_evidence_cache.c under EDR_HAVE_SQLITE. */
@@ -13,7 +13,6 @@
 #endif
 #define ORDINARY_HISTORY_DEFAULT_QUOTA (64ULL * 1024ULL * 1024ULL)
 #define ORDINARY_HISTORY_DEFAULT_TTL_NS (24LL * 3600LL * 1000000000LL)
-#define ORDINARY_HISTORY_COALESCE_NS INT64_C(250000000)
 #define ORDINARY_HISTORY_BATCH_ROWS 32u
 
 /* Only the immediately preceding write in this IMMEDIATE transaction can
@@ -435,14 +434,15 @@ static int ordinary_extend_write_locked(const EdrBehaviorRecord *r, int64_t ts,
                                         const uint8_t *digest, sqlite3_int64 rowid) {
   OrdinaryWriteInterval *last = &s_ordinary_history.previous;
   if (!rowid || !s_ordinary_history.in_tx || sqlite3_get_autocommit(s_ordinary_history.db) ||
-      ts < last->last_ns || ts - last->first_ns > ORDINARY_HISTORY_COALESCE_NS ||
-      memcmp(last->digest, digest, sizeof(last->digest))) return 0;
+      ts < last->last_ns || memcmp(last->digest, digest, sizeof(last->digest))) return 0;
   if (!strcmp(last->last_event_id, r->event_id)) {
     if (ts != last->last_ns) return 0;
     last->rowid = rowid; /* exact immediate replay */
     ordinary_history_maybe_flush_tx_locked();
     return 1;
   }
+  if (!last->first_ns || !s_cache_policy.file_write_coalesce_ms ||
+      ts - last->first_ns > (int64_t)s_cache_policy.file_write_coalesce_ms * INT64_C(1000000)) return 0;
   sqlite3_stmt *upd = NULL;
   int updated = 0;
   if (sqlite3_prepare_v2(s_ordinary_history.db,
@@ -482,7 +482,7 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r,
   if (r->type == EDR_EVENT_DLL_LOAD && r->priority != 0u &&
       r->cert_revoked_ancestor == 0u) {
     const char *dll_path = r->file_path[0] ? r->file_path : r->exe_path;
-    if (!dll_path[0] || edr_path_is_os_system_dll(dll_path)) {
+    if (!dll_path[0] || (!s_cache_policy.include_system_dll && edr_path_is_os_system_dll(dll_path))) {
       if (!ordinary_history_process_has_active_window_locked(r, ts)) {
         return;
       }

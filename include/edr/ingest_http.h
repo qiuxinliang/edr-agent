@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include "edr/request_signing.h"
+#include "edr/evidence_cache_policy.h"
 
 struct EdrSoarCommandMeta;
 
@@ -262,7 +263,8 @@ int edr_ingest_http_post_config_status(const char *tenant_id,
                                        const char *desired_version,
                                        const char *desired_hash,
                                        const char *apply_status,
-                                       int restart_required);
+                                       int restart_required,
+                                       const EdrEvidenceCachePolicyReceipt *cache);
 
 /**
  * 发送一批（12B BAT1/BLZ4 头 + payload）；成功返回 0。

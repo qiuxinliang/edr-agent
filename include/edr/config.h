@@ -7,6 +7,7 @@
 
 #include "edr/error.h"
 #include "edr/emit_rules.h"
+#include "edr/evidence_cache_policy.h"
 #include "edr/managed_ransom_bait.h"
 
 #include <stdbool.h>
@@ -87,6 +88,8 @@ typedef struct EdrConfig {
     char temp_xml_patterns[1024];
     char agent_internal_patterns[1024];
   } event_filter;
+
+  EdrEvidenceCachePolicy evidence_cache;
 
   struct {
     uint32_t dedup_window_s;

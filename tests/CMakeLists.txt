@@ -2899,6 +2899,13 @@ if(SQLite3_FOUND AND OpenSSL_FOUND AND EDR_WITH_INGEST_HTTPS_OPENSSL)
     ${CMAKE_SOURCE_DIR}/tests/test_conditional_policy.py --client $<TARGET_FILE:test_conditional_policy>)
   set_tests_properties(conditional_policy_authenticated_cache PROPERTIES TIMEOUT 60)
 
+  add_executable(test_evidence_cache_policy test_evidence_cache_policy.c ${_runtime_test_pmfe_source})
+  target_link_libraries(test_evidence_cache_policy PRIVATE edr_runtime_test_common)
+  edr_apply_test_warnings(test_evidence_cache_policy)
+  add_test(NAME evidence_cache_signed_policy COMMAND ${Python3_EXECUTABLE} -B
+    ${CMAKE_SOURCE_DIR}/tests/test_evidence_cache_policy.py --client $<TARGET_FILE:test_evidence_cache_policy>)
+  set_tests_properties(evidence_cache_signed_policy PROPERTIES TIMEOUT 60)
+
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EDR_WITH_LINUX_COLLECTOR)
     add_executable(test_linux_collector_policy test_linux_collector_policy.c ${_runtime_test_pmfe_source})
     target_link_libraries(test_linux_collector_policy PRIVATE edr_runtime_test_common)

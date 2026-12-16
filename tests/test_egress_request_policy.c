@@ -924,7 +924,38 @@ static void test_exact_original_preflight(void) {
   edr_egress_set_task_scope_lookup(NULL);
 }
 
+static void test_evidence_cache_receipt(void) {
+  static const char receipt[] =
+      "{\"endpoint_id\":\"synthetic-endpoint\",\"agent_version\":\"v1\",\"policy_version\":\"p1\","
+      "\"verified\":true,\"apply_status\":\"applied\",\"config_signature\":\"test\","
+      "\"payload\":{\"source\":\"agent-runtime-policy\",\"verified\":true,\"evidence_cache_policy\":{"
+      "\"include_runtime_writes\":true,\"include_system_dll\":false,\"ordinary_dedup\":false,"
+      "\"file_write_coalesce_ms\":0,\"ordinary_history\":\"idle\"}}}";
+  assert(check("POST", "ingest/config-status", receipt) == 0);
+  for (unsigned i = 0; i < 9u; ++i) {
+    cJSON *root = cJSON_Parse(receipt);
+    cJSON *payload = cJSON_GetObjectItemCaseSensitive(root, "payload");
+    cJSON *policy = cJSON_GetObjectItemCaseSensitive(payload, "evidence_cache_policy");
+    switch (i) {
+      case 0: cJSON_AddStringToObject(policy, "path", "private"); break;
+      case 1: cJSON_ReplaceItemInObject(policy, "ordinary_history", cJSON_CreateString("private")); break;
+      case 2: cJSON_ReplaceItemInObject(policy, "ordinary_dedup", cJSON_CreateNumber(0)); break;
+      case 3: cJSON_ReplaceItemInObject(policy, "file_write_coalesce_ms", cJSON_CreateNumber(251)); break;
+      case 4: cJSON_ReplaceItemInObject(policy, "file_write_coalesce_ms", cJSON_CreateNumber(1.5)); break;
+      case 5: cJSON_DeleteItemFromObject(policy, "include_runtime_writes"); break;
+      case 6: cJSON_ReplaceItemInObject(payload, "verified", cJSON_CreateFalse()); break;
+      case 7: cJSON_DeleteItemFromObject(root, "config_signature"); break;
+      case 8: cJSON_ReplaceItemInObject(root, "apply_status", cJSON_CreateString("failed")); break;
+    }
+    char *body = cJSON_PrintUnformatted(root);
+    assert(body && check("POST", "ingest/config-status", body) != 0);
+    cJSON_free(body);
+    cJSON_Delete(root);
+  }
+}
+
 int main(void) {
+  test_evidence_cache_receipt();
   test_exact_original_preflight();
   test_history_health_projection("window_gap_detail_v1", EDR_ALERT_WINDOW_COMMAND, "ordinary_history_v2");
   test_history_health_projection("history_edges_v1", "ordinary_history_v2", EDR_ALERT_WINDOW_COMMAND);

@@ -1198,13 +1198,13 @@ int main(int argc, char **argv) {
    * The authenticated request header owns the suppression capability. */
   CHECK(edr_ingest_http_post_config_status(NULL, NULL, NULL, "synthetic-p2",
       "synthetic-hash2", "42", "bm9uY2U=", "c2lnbmF0dXJl", "synthetic-key",
-      1, NULL, "synthetic-p2", "synthetic-hash2", "applied", 0) == 0);
+      1, NULL, "synthetic-p2", "synthetic-hash2", "applied", 0, NULL) == 0);
   CHECK(edr_ingest_http_post_config_status(NULL, NULL, NULL, "synthetic-p1",
       "synthetic-hash1", "43", "bm9uY2U=", "c2lnbmF0dXJl", "synthetic-key",
-      0, "synthetic-secret-validation-detail", "synthetic-p2", "synthetic-hash2", "failed", 0) == 0);
+      0, "synthetic-secret-validation-detail", "synthetic-p2", "synthetic-hash2", "failed", 0, NULL) == 0);
   CHECK(edr_ingest_http_post_config_status("foreign-tenant", NULL, NULL, "synthetic-p2",
       "synthetic-hash2", "42", "bm9uY2U=", "c2lnbmF0dXJl", "synthetic-key",
-      1, NULL, "synthetic-p2", "synthetic-hash2", "applied", 0) != 0);
+      1, NULL, "synthetic-p2", "synthetic-hash2", "applied", 0, NULL) != 0);
   CHECK(edr_ingest_http_post_json_suffix("ingest/config-status",
       "{\"tenant_id\":\"synthetic-tenant\",\"endpoint_id\":\"synthetic-endpoint\","
       "\"agent_version\":\"test-v1\",\"policy_version\":\"synthetic-p2\","
