@@ -170,14 +170,17 @@ static void admission_optional_check(void) {
   assert(ordinary == 2u * history);
 }
 
-/* Two snapshots of this private cache only, including both WALs and the field
- * key. Not a peak, cumulative I/O or an endpoint-wide storage measurement. */
-static uint64_t admission_allocated(void) {
+/* Sample at write, first close and close after a read-only reopen. SQLite can
+ * leave an empty WAL and a newly allocated SHM after the read. Charge both. */
+static uint64_t admission_allocated(uint64_t *history_shm) {
   static const char *paths[] = {ADMISSION_DB, ADMISSION_DB "-wal", ADMISSION_DB "-shm",
       ADMISSION_DB ".key", ADMISSION_DB ".key.dpapi", ADMISSION_DB ".ordinary-history",
-      ADMISSION_DB ".ordinary-history-wal", ADMISSION_DB ".ordinary-history-shm"};
+      ADMISSION_DB ".ordinary-history-wal", ADMISSION_DB ".ordinary-history-shm",
+      ADMISSION_DB ".ordinary-history.segments"};
   uint64_t total = 0;
+  if (history_shm) *history_shm = 0;
   for (unsigned i = 0; i < sizeof(paths) / sizeof(*paths); ++i) {
+    uint64_t previous = total;
 #ifdef _WIN32
     HANDLE h = CreateFileA(paths[i], FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
@@ -198,6 +201,8 @@ static uint64_t admission_allocated(void) {
     assert(S_ISREG(st.st_mode) && st.st_blocks >= 0);
     total += (uint64_t)st.st_blocks * 512u;
 #endif
+    if (history_shm && !strcmp(paths[i], ADMISSION_DB ".ordinary-history-shm"))
+      *history_shm = total - previous;
   }
   return total;
 }
@@ -289,9 +294,18 @@ static void admission_trial(const char *mode) {
       "t", "ep", r->pid, r->process_start_key, r->process_creation_filetime_100ns,
       r->event_time_ns, r->event_time_ns, 1, post_result, sizeof(post_result)));
   assert(strstr(post_result, "required-after.txt"));
-  uint64_t open_bytes = admission_allocated();
+  const char *engine = getenv("EDR_ORDINARY_HISTORY_ENGINE");
+  int dual = engine && !strcmp(engine, "dual");
+  edr_local_evidence_cache_get_status(&after);
+  uint64_t committed = after.ordinary_history_segment_used;
+  uint64_t reserved = after.ordinary_history_segment_bytes;
+  if (dual) {
+    assert(!strcmp(after.ordinary_history_engine, "dual") && after.ordinary_history_open);
+    assert(!after.ordinary_history_engine_error[0] && committed && committed <= reserved);
+  }
+  uint64_t open_bytes = admission_allocated(NULL), closed_shm = 0, reopened_shm = 0;
   edr_local_evidence_cache_close();
-  uint64_t closed_bytes = admission_allocated();
+  uint64_t closed_bytes = admission_allocated(&closed_shm);
 
   assert(!edr_local_evidence_cache_open_with_policy(ADMISSION_DB, 16, 1, 4));
   unsigned recovered = 0;
@@ -302,6 +316,11 @@ static void admission_trial(const char *mode) {
     first = end;
   }
   assert(retained == recovered);
+  if (dual) {
+    edr_local_evidence_cache_get_status(&after);
+    assert(!strcmp(after.ordinary_history_engine, "dual") && !after.ordinary_history_engine_error[0]);
+    assert(after.ordinary_history_segment_used == committed && after.ordinary_history_segment_bytes == reserved);
+  }
   EVP_PKEY *key = test_signer();
   start_replay_executor();
   file_write_mode = 1;
@@ -325,12 +344,18 @@ static void admission_trial(const char *mode) {
   assert(edr_command_executor_shutdown_timeout(1000));
   EVP_PKEY_free(key);
   edr_local_evidence_cache_close();
+  uint64_t reopened = admission_allocated(&reopened_shm);
+  assert(closed_bytes - closed_shm == reopened - reopened_shm);
   edr_command_bind_config(NULL);
   free(r);
-  printf("{\"cache_open_allocated\":%llu,\"cache_closed_allocated\":%llu,"
+  printf("{\"segment_used\":%llu,\"segment_reserved\":%llu,"
+         "\"cache_open_allocated\":%llu,\"cache_closed_allocated\":%llu,"
+         "\"cache_reopened_allocated\":%llu,\"history_shm_closed\":%llu,\"history_shm_reopened\":%llu,"
          "\"protected\":%u,\"inputs\":%u,\"main_filtered\":%llu,\"hot\":%llu,\"ordinary_rows\":%u,"
          "\"ordinary_actions\":%u,\"replayed\":%u,\"signed_before\":%u,\"signed_after\":%u,"
-         "\"signed_runtime\":%u}\n", (unsigned long long)open_bytes, (unsigned long long)closed_bytes,
+         "\"signed_runtime\":%u}\n", (unsigned long long)committed, (unsigned long long)reserved,
+         (unsigned long long)open_bytes, (unsigned long long)closed_bytes,
+         (unsigned long long)reopened, (unsigned long long)closed_shm, (unsigned long long)reopened_shm,
          protected_count, n * (1u + replay), (unsigned long long)skipped,
          (unsigned long long)hot, retained, n, replay ? n : 0u, pre, post, optional);
 }

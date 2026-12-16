@@ -2732,6 +2732,19 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
   edr_command_get_delivery_health(&cdh);
   edr_command_executor_get_health(&ceh);
   edr_local_evidence_cache_get_status(&evidence_status);
+  /* Report the writer's own committed byte count, not just the requested
+   * mode or file reservation. Keep the remote health contract unchanged. */
+  if (evidence_status.ordinary_history_engine_error[0] ||
+      !strcmp(evidence_status.ordinary_history_engine, "dual")) {
+    fprintf(stderr, "[ordinary-history] engine=%.15s open=%d idle=%d segments=%u "
+                    "reserved_bytes=%llu committed_bytes=%llu error=%.63s\n",
+            evidence_status.ordinary_history_engine,
+            (int)evidence_status.ordinary_history_open, (int)evidence_status.ordinary_history_idle,
+            (unsigned)evidence_status.ordinary_history_segments,
+            (unsigned long long)evidence_status.ordinary_history_segment_bytes,
+            (unsigned long long)evidence_status.ordinary_history_segment_used,
+            evidence_status.ordinary_history_engine_error[0] ? evidence_status.ordinary_history_engine_error : "none");
+  }
   ave_ok = (AVE_GetStatus(&avst) == AVE_OK);
   int capability_manifest_ok = edr_agent_capability_manifest_json(
       agent, &http_rt, &evidence_status, capability_manifest_json,

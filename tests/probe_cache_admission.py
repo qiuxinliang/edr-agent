@@ -64,32 +64,52 @@ def trace(path):
                        excluded_interval_rows=rows-len(data))
 
 
-def run(exe, mode, buf):
+def run(exe, mode, buf, dual=False):
     with tempfile.TemporaryDirectory() as tmp:
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("EDR_")}
+        if dual:
+            env["EDR_ORDINARY_HISTORY_ENGINE"] = "dual"
         result = subprocess.run([exe, "--history-admission", mode], cwd=tmp, input=buf, text=True,
-                                env={k: v for k, v in os.environ.items() if not k.startswith("EDR_")},
+                                env=env,
                                 timeout=30, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if result.returncode:
             detail = [line for line in result.stderr.splitlines()
                       if line.startswith(("checks mode=", "incomplete-source", "Assertion failed"))]
             raise RuntimeError(f"failed {mode} ({result.returncode}): " + " ".join(detail))
         counts = json.loads(result.stdout.splitlines()[-1])
+        history = Path(tmp) / "admission.db.ordinary-history"
+        segments = Path(str(history) + ".segments")
+        active = mode != "optional" or buf.split()[1] == "1"
+        if active:
+            with history.open("rb") as source:
+                header = source.read(16)
+            if len(header) != 16 or (header == b"SQLite format 3\0") == dual:
+                raise ValueError("history index format does not match selected mode")
+        if segments.exists() != (dual and active):
+            raise ValueError("unexpected segment state")
         if mode != "optional":
             files = list(Path(tmp).glob("admission.db*"))
-            history = Path(tmp) / "admission.db.ordinary-history"
+            if dual and not (0 < counts["segment_used"] <= counts["segment_reserved"] == segments.stat().st_size):
+                raise ValueError("missing or inconsistent committed segment data")
             if hasattr(history.stat(), "st_blocks"):
-                counts["history_closed_allocated"] = history.stat().st_blocks * 512
-                if sum(p.stat().st_blocks * 512 for p in files) != counts["cache_closed_allocated"]:
-                    raise ValueError("closed allocation changed on reopen")
+                counts["history_reopened_allocated"] = sum(
+                    p.stat().st_blocks * 512 for p in files if p.name.startswith(history.name))
+                if sum(p.stat().st_blocks * 512 for p in files) != counts["cache_reopened_allocated"]:
+                    raise ValueError("host and client disagree on allocation after reopen")
+                shm = Path(str(history) + "-shm")
+                if counts["history_shm_reopened"] != (shm.stat().st_blocks * 512 if shm.exists() else 0):
+                    raise ValueError("history shared memory not accounted for")
+                counts["history_closed_allocated"] = (counts["history_reopened_allocated"]
+                    - counts["history_shm_reopened"] + counts["history_shm_closed"])
     return counts
 
 
-def replay(exe, shape, mode, ms, allow):
+def replay(exe, shape, mode, ms, allow, dual=False):
     buf = f"{ms} {allow} {len(shape)}\n" + "".join("%d %d %d %d %d\n" % row for row in shape)
-    return run(exe, mode, buf)
+    return run(exe, mode, buf, dual)
 
 
-def measure(exe, backup=None):
+def measure(exe, backup=None, dual=False):
     if backup:
         shape, report = trace(backup)
         report["input"] = "archived_timing_synthetic_fields"
@@ -97,12 +117,13 @@ def measure(exe, backup=None):
         shape = [(1, 1, ms*10**6, 79, 36) for ms in (0, 75, 76, 250, 251)]
         shape += [(2, 2, (260+i)*10**6, 140, 36) for i in range(59)]
         report = dict(input="synthetic")
-    report.update(singletons=len(shape), generations=len({x[0] for x in shape}), runs=shape[-1][1])
+    report.update(engine="dual" if dual else "sqlite", singletons=len(shape),
+                  generations=len({x[0] for x in shape}), runs=shape[-1][1])
     cases = report["cases"] = {}
     for mode, ms, allow in [("ordinary", 0, 0), ("ordinary", 75, 0), ("ordinary", 250, 0),
                             ("ordinary", 250, 1), ("replay", 0, 0), ("changed", 250, 0),
                             ("no-key", 250, 0), ("truncated", 250, 0), ("active", 250, 1)]:
-        case = cases[f"{mode}-{ms}-{allow}"] = replay(exe, shape, mode, ms, allow)
+        case = cases[f"{mode}-{ms}-{allow}"] = replay(exe, shape, mode, ms, allow, dual)
         if case["ordinary_actions"] != len(shape) or case["signed_before"] != 1 or case["signed_after"] != 1:
             raise ValueError("missing evidence")
         if (not ms or mode not in ("ordinary", "active", "truncated")) and case["ordinary_rows"] != len(shape):
@@ -111,7 +132,7 @@ def measure(exe, backup=None):
                        cases["ordinary-250-0"]["ordinary_rows"] != 3):
         raise ValueError("interval boundary regression")
     report["optional_retry"] = {
-        f"{n}-{history}-{dedup}": run(exe, "optional", f"{n} {history} {dedup}\n")
+        f"{n}-{history}-{dedup}": run(exe, "optional", f"{n} {history} {dedup}\n", dual)
         for n, history, dedup in [(1, 1, 1), (2, 1, 1), (31, 1, 1), (32, 1, 1), (96, 1, 1),
                                   (32, 0, 0), (32, 0, 1), (32, 1, 0)]
     }
@@ -122,6 +143,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("exe", type=Path)
     parser.add_argument("--closed-history", type=Path)
+    parser.add_argument("--dual", action="store_true", help="require actual SQLCipher and committed segments")
     parser.add_argument("--stress-truncation", action="store_true",
                         help="standalone negative control: mark all archived writes truncated")
     args = parser.parse_args()
@@ -130,7 +152,7 @@ if __name__ == "__main__":
     if args.stress_truncation:
         if not backup:
             parser.error("the incomplete-source stress control requires --closed-history")
-        output = replay(exe, trace(backup)[0], "all-truncated", 250, 0)
+        output = replay(exe, trace(backup)[0], "all-truncated", 250, 0, args.dual)
     else:
-        output = measure(exe, backup)
+        output = measure(exe, backup, args.dual)
     print(json.dumps(output, indent=2))
