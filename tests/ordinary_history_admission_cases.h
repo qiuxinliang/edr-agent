@@ -277,6 +277,8 @@ static void admission_trial(const char *mode) {
   const uint64_t skipped = after.ordinary_reasons[EDR_EVIDENCE_POLICY_FILTERED] -
                            before.ordinary_reasons[EDR_EVIDENCE_POLICY_FILTERED];
   const uint64_t hot = after.hot_ring_ingested - before.hot_ring_ingested;
+  /* Later snapshots include the post-event or a freshly reopened cache. */
+  const uint64_t evicted = after.hot_ring_evictions - before.hot_ring_evictions;
   assert(skipped + hot == n * (1u + replay));
   unsigned truncated = stress ? n : single ? 1u : 0u;
   assert(hot == (truncated ? truncated : allow ? n * (1u + replay) - protected_count : 0u));
@@ -337,7 +339,7 @@ static void admission_trial(const char *mode) {
   if (stress) {
     fprintf(stderr, "incomplete-source stress, mixed query cut=%d evictions=%llu\n",
         cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(answer, "output_truncated")),
-        (unsigned long long)after.hot_ring_evictions);
+        (unsigned long long)evicted);
   }
   assert(pre == 1 && post == 1 && !!optional == (truncated || (allow && !active)));
   cJSON_Delete(answer);
