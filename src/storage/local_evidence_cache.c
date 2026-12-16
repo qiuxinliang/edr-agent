@@ -4299,10 +4299,11 @@ static void sqlite_rollback_silent(void);
 /* A requested page size on an already created database can be applied by a
  * later VACUUM. Finalize the size only inside a transaction whose SQLite
  * snapshot is still empty, before startup can reach any VACUUM. */
-static int sqlite_initialize_page_size(uint64_t *logical, uint64_t *page_size) {
-  if (exec_sql("PRAGMA main.page_size=4096;") != 0 || exec_sql("BEGIN;") != 0) return -1;
+static int sqlite_initialize_page_size(uint64_t *logical, uint64_t *page_size, unsigned requested) {
+  const char *pragma = requested == 2048u ? "PRAGMA main.page_size=2048;" : "PRAGMA main.page_size=4096;";
+  if (exec_sql(pragma) != 0 || exec_sql("BEGIN;") != 0) return -1;
   if (!sqlite_database_page_bytes(logical, page_size)) goto failed;
-  if (*logical || *page_size != 4096u) {
+  if (*logical || *page_size != requested) {
     set_error("evidence cache changed while selecting new SQLite page size");
     goto failed;
   }
@@ -4310,8 +4311,8 @@ static int sqlite_initialize_page_size(uint64_t *logical, uint64_t *page_size) {
    * that wins after the empty read can prevent the upgrade to a write lock. */
   if (exec_sql("PRAGMA main.user_version=0;") != 0 ||
       !sqlite_database_page_bytes(logical, page_size)) goto failed;
-  if (*logical != 4096u || *page_size != 4096u) {
-    set_error("new evidence cache requires a 4096-byte SQLite page");
+  if (*logical != requested || *page_size != requested) {
+    set_error("new evidence cache could not establish requested SQLite page size");
     goto failed;
   }
   if (exec_sql("COMMIT;") == 0) return 0;
@@ -4371,6 +4372,7 @@ static int sqlite_startup_page_limit(uint64_t logical_bytes, uint64_t page_size,
 }
 
 static uint64_t s_evidence_wal_page_size;
+static int ordinary_history_dual_reclaim(void);
 /* Guard the entire WAL even when a long reader pins more than the trigger
  * threshold. The threshold is neither a size limit nor a space reservation;
  * a fixed per-event allowance cannot authorize copying that entire backlog.
@@ -8472,7 +8474,11 @@ static int sqlite_maintenance(int defer_reclaim) {
     refresh_db_size_status();
     if (!s_status.physical_accounting_available) goto failed;
     if (edr_storage_add_bytes(s_status.db_bytes,s_status.wal_bytes)>target) {
-      s_maintenance_reclaim_pages=4096u;
+      /* An opted-in 2 KiB main store gets the same 16 MiB cycle, in
+       * more independently scheduled polls. Never enlarge a 256-page
+       * statement, the time slice, or the budget of a legacy profile. */
+      s_maintenance_reclaim_pages = s_evidence_wal_page_size == 2048u &&
+          ordinary_history_dual_reclaim() ? 8192u : 4096u;
       /* One current 256-page reclamation statement, then later owner polls.
        * Startup/admission obey the same bound and may reject until it drains. */
       if(!defer_reclaim && !sqlite_maintenance_yield(&slice) &&
@@ -9748,6 +9754,7 @@ static int s_coverage_table_ready;
 static char s_coverage_boot_id[64];
 static void ordinary_history_close_locked(void);
 static void ordinary_history_probe_locked(void);
+static int ordinary_history_new_dual_pair(void);
 static int ordinary_history_commit_tx_locked(void);
 static int ordinary_history_enabled(void);
 static int ordinary_history_scope_supported(const EdrBehaviorRecord *r);
@@ -10092,6 +10099,10 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
   if (!sqlite_physical_write_allow(startup_work)) {
     evidence_cache_unlock(); return -1;
   }
+  /* Sample before sqlite3_open can create an empty file. Unknown or
+   * previously provisioned state never opts an installation into small pages. */
+  unsigned requested_page_size = !startup_bytes && !startup_wal_bytes &&
+      ordinary_history_new_dual_pair() ? 2048u : 4096u;
   if (sqlite3_open(s_status.path, &s_db) != SQLITE_OK || !s_db) {
     char err[160];
     snprintf(err, sizeof(err), "sqlite open failed: %s",
@@ -10130,11 +10141,10 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
     sqlite3_close(s_db); s_db=NULL; s_status.db_open=0;
     evidence_cache_unlock(); return -1;
   }
-  /* The fixed reclaim page quotas assume 4 KiB for newly created caches.
-   * Check the opened connection as well as the earlier file samples: another
+  /* Check the opened connection as well as the earlier file samples: another
    * connection may already have initialized the file or committed to WAL. */
-  if (!startup_bytes && !startup_wal_bytes && !startup_logical && startup_page_size != 4096u &&
-      sqlite_initialize_page_size(&startup_logical, &startup_page_size) != 0) {
+  if (!startup_bytes && !startup_wal_bytes && !startup_logical && startup_page_size != requested_page_size &&
+      sqlite_initialize_page_size(&startup_logical, &startup_page_size, requested_page_size) != 0) {
     sqlite3_close(s_db); s_db=NULL; s_status.db_open=0;
     evidence_cache_unlock(); return -1;
   }
@@ -10282,6 +10292,9 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
       goto startup_failed;
     }
   }
+  /* Read-only profile selection must precede the first reclaim decision.
+   * An idle store can require a full cycle without another history write. */
+  ordinary_history_probe_locked();
   /* Ordinary retirement may grow a row transiently before freeing its group.
    * Finish all bounded startup metadata first, then let the existing runtime
    * maintenance owner run with its normal pager limit and physical guard. */
@@ -10300,7 +10313,6 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
     }
   }
   self_storage_dir_set(s_status.path);
-  ordinary_history_probe_locked();
 #if defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
   file_write_history_pilot_open();
 #endif

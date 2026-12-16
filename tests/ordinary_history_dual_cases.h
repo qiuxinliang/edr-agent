@@ -72,7 +72,56 @@ static void dual_fixture_check(const cJSON *answer, int appended) {
   if (appended) assert(!strcmp(fixture_string(cJSON_GetArrayItem(rows, 7), "source_event_id"), "history-009"));
 }
 
+/* Real production owner, with a real clock. Reopen an idle pressure
+ * fixture without ever using an ordinary writer. A bounded cycle consists
+ * of at most 32 separately polled statements and never more than 16 MiB. */
+static sqlite3_int64 dual_free_pages(void) {
+  sqlite3 *db = NULL;
+  sqlite3_stmt *st = NULL;
+  assert(sqlite3_open_v2(DUAL_DB, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK);
+  assert(sqlite3_prepare_v2(db, "PRAGMA freelist_count", -1, &st, NULL) == SQLITE_OK);
+  assert(sqlite3_step(st) == SQLITE_ROW);
+  sqlite3_int64 value = sqlite3_column_int64(st, 0);
+  assert(value >= 0 && sqlite3_finalize(st) == SQLITE_OK && sqlite3_close(db) == SQLITE_OK);
+  return value;
+}
+
+static void dual_idle_case(int shrink) {
+  sqlite3_int64 initial = shrink ? dual_free_pages() : 0;
+  assert(!edr_local_evidence_cache_open(DUAL_DB, shrink ? 1 : 64, 24));
+  EdrEvidenceCacheStatus st;
+  edr_local_evidence_cache_get_status(&st);
+  assert(st.db_open && !st.ordinary_history_open);
+  if (!shrink) {
+    assert(edr_local_evidence_cache_record_command_result("keep", "test", "complete", 0, 0,
+           "retained", "[]") == EDR_EVIDENCE_COMMAND_RESULT_STORED);
+  } else {
+    sqlite3_int64 remaining = dual_free_pages();
+    assert(initial >= remaining && initial - remaining <= 256);
+    if (st.db_bytes + st.wal_bytes > (1u << 20)) {
+      assert(edr_local_evidence_cache_record_command_result("over", "test", "complete", 0, 0,
+             "refuse", "[]") == EDR_EVIDENCE_COMMAND_RESULT_CAPACITY);
+    }
+    uint64_t runs = st.maintenance_runs;
+    for (unsigned i = 0; i < 52; ++i) {
+      edr_local_evidence_cache_poll_maintenance();
+      sqlite3_int64 next = dual_free_pages();
+      assert(next <= remaining && remaining - next <= 256);
+      if (i >= 32) assert(next == remaining);
+      remaining = next;
+    }
+    edr_local_evidence_cache_get_status(&st);
+    assert(st.maintenance_runs == runs && !st.db_capacity_evicted);
+    printf("reclaim-pages=%lld\n", (long long)(initial - remaining));
+  }
+  edr_local_evidence_cache_close();
+}
+
 static void history_dual_case(const char *mode, int64_t t) {
+  if (!strcmp(mode, "idle") || !strcmp(mode, "shrink")) {
+    dual_idle_case(!strcmp(mode, "shrink"));
+    return;
+  }
   int create = !strcmp(mode, "write"), append = !strcmp(mode, "append"), read = !strcmp(mode, "read");
   int blocked = !strcmp(mode, "blocked"), damaged = !strcmp(mode, "damaged");
   assert(t > 0 && (create || append || read || blocked || damaged));

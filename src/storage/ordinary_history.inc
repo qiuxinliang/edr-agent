@@ -317,6 +317,41 @@ static uint64_t ordinary_history_size(const char *suffix) {
   return path_size_bytes(path);
 }
 
+#ifdef EDR_DUAL_HISTORY
+static int ordinary_history_dual_encryption(void) {
+  const char *crypto = getenv("EDR_EVIDENCE_FIELD_ENCRYPT");
+  return crypto && !strcmp(crypto, "1");
+}
+
+static int ordinary_history_dual_room(const char *path) {
+  return !edr_storage_physical_admit(path, 2u * 1024u * 1024u, 0, NULL);
+}
+#endif
+
+/* Eligibility for changing a *new main file*, not authority to open history.
+ * The writer still performs its complete checks before admitting any event. */
+static int ordinary_history_new_dual_pair(void) {
+#ifdef EDR_DUAL_HISTORY
+  const char *mode = getenv("EDR_ORDINARY_HISTORY_ENGINE");
+  const char *external = getenv("EDR_EVIDENCE_FIELD_KEY_HEX");
+  if (!ordinary_history_enabled() || !mode || strcmp(mode, "dual") ||
+      !ordinary_history_dual_encryption() || (external && *external)) return 0;
+  static const char *const suffixes[] = {
+    "", "-wal", "-shm", "-journal", ".key", ".key.dpapi", ORDINARY_HISTORY_SUFFIX,
+    ORDINARY_HISTORY_SUFFIX "-wal", ORDINARY_HISTORY_SUFFIX "-shm",
+    ORDINARY_HISTORY_SUFFIX "-journal", ORDINARY_HISTORY_SUFFIX ".segments"
+  };
+  for (size_t i = 0; i < sizeof(suffixes)/sizeof(*suffixes); ++i) {
+    char path[sizeof(s_status.path) + 40];
+    snprintf(path, sizeof(path), "%s%s", s_status.path, suffixes[i]);
+    if (history_probe_file(path, NULL, 0) != 0) return 0;
+  }
+  return ordinary_history_dual_room(s_status.path);
+#else
+  return 0;
+#endif
+}
+
 static int ordinary_history_select_locked(int writable) {
   ordinary_history_set_path_locked();
   const char *mode = getenv("EDR_ORDINARY_HISTORY_ENGINE");
@@ -347,13 +382,12 @@ static int ordinary_history_select_locked(int writable) {
     (void)writable;
     return ordinary_history_block_locked("history_dual_not_built");
 #else
-    const char *crypto = getenv("EDR_EVIDENCE_FIELD_ENCRYPT");
-    if (!crypto || strcmp(crypto, "1"))
+    if (!ordinary_history_dual_encryption())
       return ordinary_history_block_locked("history_dual_requires_encryption");
     if (!bytes && (data || ordinary_history_size("-wal") || ordinary_history_size("-journal") ||
                    ordinary_history_size("-shm")))
       return ordinary_history_block_locked("history_dual_detached_files");
-    if (writable && edr_storage_physical_admit(s_ordinary_history.path, 2u * 1024u * 1024u, 0, NULL))
+    if (writable && !ordinary_history_dual_room(s_ordinary_history.path))
       return ordinary_history_block_locked("history_dual_reserve_failed");
     if ((bytes || writable) && evidence_field_crypto_load_key_locked(writable && !bytes) != 1)
       return ordinary_history_block_locked("history_dual_key_unavailable");
@@ -378,6 +412,12 @@ static void ordinary_history_probe_locked(void) {
   if (!s_status.ordinary_history_idle && sqlite3_errcode(db) == SQLITE_NOTADB)
     ordinary_history_block_locked("history_format_mismatch");
   sqlite3_close(db);
+}
+
+/* Do not treat a failed probe of an existing file as a new idle store. */
+static int ordinary_history_dual_reclaim(void) {
+  return !strcmp(s_status.ordinary_history_engine, "dual") &&
+         (s_status.ordinary_history_open || s_status.ordinary_history_idle || !ordinary_history_size(""));
 }
 
 static int ordinary_history_ensure_open_locked(void) {
