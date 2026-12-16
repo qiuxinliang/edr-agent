@@ -125,7 +125,6 @@ static void remove_tree(const char *path) {
 static void test_multiflush_and_rollback(const char *tmp_dir) {
   char db_path[4096];
   snprintf(db_path, sizeof(db_path), "%s/dual_multiflush.db", tmp_dir);
-  remove_tree(db_path);
   HistoryDualCore hd;
   sqlite3 *db = open_dual_test_db(db_path, &hd);
 
@@ -213,7 +212,6 @@ static void test_tamper_and_crypto_isolation(const char *tmp_dir) {
   char db_path[4096], link_path[4200];
   snprintf(db_path, sizeof(db_path), "%s/dual_tamper.db", tmp_dir);
   snprintf(link_path, sizeof(link_path), "%s.segments.hardlink", db_path);
-  remove_tree(db_path);
   HistoryDualCore hd;
   sqlite3 *db = open_dual_test_db(db_path, &hd);
 
@@ -306,7 +304,6 @@ static void test_tamper_and_crypto_isolation(const char *tmp_dir) {
 static void test_wraparound_partial_slot_and_ttl(const char *tmp_dir) {
   char db_path[4096];
   snprintf(db_path, sizeof(db_path), "%s/dual_wrap.db", tmp_dir);
-  remove_tree(db_path);
   HistoryDualCore hd;
   sqlite3 *db = open_dual_test_db(db_path, &hd);
 
@@ -448,7 +445,6 @@ static void bench_dual_core_vs_legacy(const char *tmp_dir) {
   char p_old[4096], p_new[4096];
   snprintf(p_old, sizeof(p_old), "%s/bench_old.db", tmp_dir);
   snprintf(p_new, sizeof(p_new), "%s/bench_new.db", tmp_dir);
-  remove_tree(p_old); remove_tree(p_new);
   uint8_t sample[4096];
   memset(sample, 'A', sizeof(sample));
   for (unsigned i = 0; i < sizeof(sample); i += 64u) {
@@ -494,17 +490,30 @@ static void bench_dual_core_vs_legacy(const char *tmp_dir) {
 }
 
 int main(void) {
-  const char *tmp = getenv("TMPDIR");
-  if (!tmp || !tmp[0]) tmp = "/tmp";
-  char work[2048];
-  snprintf(work, sizeof(work), "%s", tmp);
-  size_t n = strlen(work);
-  while (n && (work[n - 1] == '/' || work[n - 1] == '\\')) work[--n] = 0;
+  /* CTest supplies a writable work directory. Use a new relative ASCII
+   * child so SQLite, the CRT and the wide segment API share one path. */
+  char work[] = "dual-core-XXXXXX";
+#ifdef _WIN32
+  if (_mktemp_s(work, sizeof(work)) != 0 || _mkdir(work) != 0) {
+#else
+  if (!mkdtemp(work)) {
+#endif
+    perror("create dual core test directory");
+    return 1;
+  }
 
   test_multiflush_and_rollback(work);
   test_tamper_and_crypto_isolation(work);
   test_wraparound_partial_slot_and_ttl(work);
   bench_dual_core_vs_legacy(work);
+#ifdef _WIN32
+  if (_rmdir(work) != 0) {
+#else
+  if (rmdir(work) != 0) {
+#endif
+    perror("remove dual core test directory");
+    return 1;
+  }
   puts("test_ordinary_history_dual_core: ok");
   return 0;
 }
