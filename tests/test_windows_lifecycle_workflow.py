@@ -252,7 +252,7 @@ class WindowsLifecycleWorkflowTests(unittest.TestCase):
 
     def test_full_script_and_796_rebuild_uses_published_baseline_and_no_split(self):
         release = RELEASE_WORKFLOW.read_text(encoding="utf-8")
-        for branch in ("codex/win-3.2.796-validation-rebuild", "codex/win-3.2.798-script-cache", "codex/win-3.2.799-script-cache", "codex/win-3.2.800-cache-validation", "codex/win-3.2.801-p0-script-post", "codex/win-3.2.802-dual-engine"):
+        for branch in ("codex/win-3.2.796-validation-rebuild", "codex/win-3.2.798-script-cache", "codex/win-3.2.799-script-cache", "codex/win-3.2.800-cache-validation", "codex/win-3.2.801-p0-script-post", "codex/win-3.2.802-dual-engine", "codex/win-3.2.803-cache-write-filter"):
             for key in ("EDR_VALIDATION_REBUILD:", "validation_rebuild:"):
                 self.assertIn(branch, next(line for line in release.splitlines() if line.strip().startswith(key)))
             self.assertIn(branch, step(release, "Reject lifecycle benchmarking outside validation rebuilds"))
@@ -263,7 +263,7 @@ class WindowsLifecycleWorkflowTests(unittest.TestCase):
         self.assertIn("$oldAgent.digest -cne \"sha256:$oldHash\"", full)
         self.assertIn("EDR_LIFECYCLE_OBSERVED_BASELINE_SHA256=$oldHash", full)
         setup = step(self.text, SETUP_STEP)
-        self.assertIn("if ($env:TARGET_TAG -cin @('win_3.2.796','win_3.2.798','win_3.2.799','win_3.2.800','win_3.2.801','win_3.2.802')) { 'full' }", setup)
+        self.assertIn("if ($env:TARGET_TAG -cin @('win_3.2.796','win_3.2.798','win_3.2.799','win_3.2.800','win_3.2.801','win_3.2.802','win_3.2.803')) { 'full' }", setup)
         self.assertIn("$env:LIFECYCLE_PACKAGE_SCOPE -cne $expectedScope", setup)
         self.assertIn("if ($expectedScope -ceq 'headless')", setup)
 
@@ -275,7 +275,7 @@ class WindowsLifecycleWorkflowTests(unittest.TestCase):
             self.assertIn(check, configure)
         self.assertIn("$releaseTargets += 'test_sqlcipher_provider'", step(release, "Build (Ninja)"))
         gate = step(release, "Verify dual history and rollback natively")
-        self.assertIn("if: steps.resume.outputs.restored != 'true' && github.ref_name == 'codex/win-3.2.802-dual-engine'", gate)
+        self.assertIn("if: steps.resume.outputs.restored != 'true' && (github.ref_name == 'codex/win-3.2.802-dual-engine' || github.ref_name == 'codex/win-3.2.803-cache-write-filter')", gate)
         for proof in ("sqlcipher_provider =", "evidence_history_dual =", "dual_history_rollback =",
                       "-V --no-tests=error", "Assert-WindowsPeArchitecture.ps1", "dumpbin /nologo /dependents",
                       "if ($LASTEXITCODE -ne 0)", "if ($proof.Count -ne 1 -or $passed.Count -ne 1)", "1[4-9]"):
@@ -286,7 +286,7 @@ class WindowsLifecycleWorkflowTests(unittest.TestCase):
     def test_802_runs_native_signed_policy_and_synthetic_admission_before_packaging(self):
         release = RELEASE_WORKFLOW.read_text(encoding="utf-8")
         gate = step(release, "Verify signed cache policy and synthetic admission")
-        self.assertIn("if: steps.resume.outputs.restored != 'true' && github.ref_name == 'codex/win-3.2.802-dual-engine'", gate)
+        self.assertIn("if: steps.resume.outputs.restored != 'true' && (github.ref_name == 'codex/win-3.2.802-dual-engine' || github.ref_name == 'codex/win-3.2.803-cache-write-filter')", gate)
         self.assertNotIn("continue-on-error:", gate)
         self.assertIn("$releaseTargets += 'test_evidence_cache_policy'", step(release, "Build (Ninja)"))
         self.assertIn("Assert-WindowsPeArchitecture.ps1", gate)
@@ -295,8 +295,23 @@ class WindowsLifecycleWorkflowTests(unittest.TestCase):
         self.assertNotIn("--closed-history", gate)
         self.assertIn("& python -B ./tests/probe_cache_admission.py $native['test_alert_window_signed_replay'] --dual", gate)
         self.assertEqual(gate.count("& python -B ./tests/probe_cache_admission.py "), 2)
-        self.assertEqual(gate.count("if ($LASTEXITCODE -ne 0) { throw"), 3)
+        self.assertEqual(gate.count("if ($LASTEXITCODE -ne 0) { throw"), 4)
         self.assertLess(release.index(gate), release.index("name: Package (setup exe + runtime zip)"))
+
+    def test_803_adds_synthetic_write_checks_only_on_its_full_rebuild(self):
+        release = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+        gate = step(release, "Verify signed cache policy and synthetic admission")
+        rule = "if ($env:GITHUB_REF_NAME -ceq 'codex/win-3.2.803-cache-write-filter') {"
+        self.assertEqual(release.count("probe_cache_writes.py"), 1)
+        self.assertLess(gate.index("Assert-WindowsPeArchitecture.ps1"), gate.index(rule))
+        probe = gate.split(rule, 1)[1]
+        for check in ("foreach ($engine in @('sqlite','dual'))",
+                      "probe_cache_writes.py $native['test_alert_window_signed_replay'] --engine $engine --base-ns $baseNs",
+                      "if ($LASTEXITCODE -ne 0) { throw", "$report.base_ns -ne $baseNs",
+                      "$ordinary.generations -ne 16", "$ordinary.files -ne 460", "$ordinary.foreign -ne 0",
+                      "'ordinary','single','priority','dense','budget','feedback'", "$null -eq $row.stages.work.vfs_bytes"):
+            self.assertIn(check, probe)
+        self.assertNotIn("--profiles", probe)
 
     def test_rebuild_binds_storage_pair_to_the_target_version(self):
         release = RELEASE_WORKFLOW.read_text(encoding='utf-8')

@@ -4,6 +4,8 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import shutil
+import sqlite3
+from contextlib import closing
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -41,14 +43,72 @@ def preserve(work):
             for file in (work / INDEX, work / SEGMENTS, work / KEY) if file.is_file()}
 
 
+def page_size(work):
+    with closing(sqlite3.connect((work / MAIN).as_uri() + "?mode=ro", uri=True)) as db:
+        return db.execute("PRAGMA page_size").fetchone()[0]
+
+
+def test_main_pages(exe, root):
+    def start(work, mode, **values):
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("EDR_")}
+        env.update(EDR_ORDINARY_HISTORY="1", EDR_ORDINARY_HISTORY_ENGINE="dual",
+                   EDR_EVIDENCE_FIELD_ENCRYPT="1")
+        env.update(values)
+        return subprocess.run([exe, "--history-dual", mode, "0"], cwd=work, env=env, check=True,
+                              timeout=20, text=True, stdout=subprocess.PIPE).stdout
+
+    for name, options in (("small", {}), ("plain", {"EDR_ORDINARY_HISTORY_ENGINE": "sqlite"}),
+                          ("off", {"EDR_ORDINARY_HISTORY": "0"}),
+                          ("no-crypto", {"EDR_EVIDENCE_FIELD_ENCRYPT": "0"})):
+        work = root / ("pages-" + name)
+        work.mkdir()
+        start(work, "idle", **options)
+        expected = 2048 if name == "small" else 4096
+        check(page_size(work) == expected, "wrong page size for " + name)
+        # Reversing the runtime profile must not rearrange an installed file.
+        start(work, "idle", EDR_ORDINARY_HISTORY_ENGINE="sqlite" if name == "small" else "dual")
+        check(page_size(work) == expected, "existing page size changed")
+        check(not (work / INDEX).exists() and not (work / SEGMENTS).exists() and
+              not (work / KEY).exists(), "idle selection created history or keys")
+
+    # Existing sidecars or unverified files never authorize fresh geometry.
+    for name in (INDEX, SEGMENTS, KEY):
+        work = root / ("old-" + name)
+        work.mkdir()
+        marker = work / name
+        marker.write_bytes(b"unverified")
+        start(work, "idle")
+        check(page_size(work) == 4096 and marker.read_bytes() == b"unverified",
+              "existing state was changed")
+
+    for name, pg in (("small", 2048), ("plain", 4096)):
+        work = root / ("pages-" + name)
+        with closing(sqlite3.connect(work / MAIN)) as db:
+            db.executescript("CREATE TABLE fill(b BLOB); INSERT INTO fill VALUES(zeroblob(33554432));"
+                             "DROP TABLE fill; PRAGMA wal_checkpoint(TRUNCATE);")
+        for _ in range(2):
+            result = start(work, "shrink", EDR_ORDINARY_HISTORY_ENGINE="dual" if pg == 2048 else "sqlite")
+            [count] = [int(line.split("=")[1]) for line in result.splitlines() if line.startswith("reclaim-pages=")]
+            check(count * pg <= 16 << 20, "cycle exceeded 16 MiB")
+        main, wal = work / MAIN, work / (MAIN + "-wal")
+        check(main.stat().st_size + (wal.stat().st_size if wal.exists() else 0) <= 1 << 20,
+              "idle recovery missed the original 1 MiB target")
+        with closing(sqlite3.connect(main.as_uri() + "?mode=ro", uri=True)) as db:
+            check(db.execute("SELECT command_id,detail FROM command_results").fetchall() == [("keep", "retained")],
+                  "reclaim lost evidence or admitted an over-budget write")
+        check(page_size(work) == pg and not (work / INDEX).exists(), "pressure activated ordinary storage")
+
+
 def main(exe):
     stamp = time.time_ns() - 3_000_000_000
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
+        test_main_pages(exe, root)
         for name in ("sqlite", "dual"):
             d = root / name
             d.mkdir()
             exercise(exe, d, stamp, "write", name)
+            check(page_size(d) == (2048 if name == "dual" else 4096), "active main geometry")
             header = (d / INDEX).read_bytes()[:16]
             check(len(header) == 16 and (header == b"SQLite format 3\0") == (name == "sqlite"), "index format")
             check((d / SEGMENTS).exists() == (name == "dual"), "incorrect segment selection")
