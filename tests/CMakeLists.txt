@@ -2506,6 +2506,36 @@ if(SQLite3_FOUND AND OpenSSL_FOUND)
     ${_runtime_test_agent_source} ${_runtime_test_pmfe_source})
   target_link_libraries(test_alert_window_signed_replay PRIVATE edr_runtime_test_common)
   edr_apply_test_warnings(test_alert_window_signed_replay)
+  if(EDR_WITH_SQLCIPHER)
+    add_executable(test_sqlcipher_provider test_sqlcipher_provider.c)
+    target_link_libraries(test_sqlcipher_provider PRIVATE SQLite3::SQLite3)
+    target_compile_definitions(test_sqlcipher_provider PRIVATE EDR_SQLCIPHER_VERSION="${EDR_SQLCIPHER_VERSION}")
+    edr_apply_test_warnings(test_sqlcipher_provider)
+    # Stock SQLite owns the input and final read. Never point the probe at
+    # installed data. An immutable read is safe after both writers closed and
+    # the WAL is confirmed empty, even when the host cannot open WAL mode=ro.
+    add_test(NAME sqlcipher_provider COMMAND ${Python3_EXECUTABLE} -B -c [=[
+import pathlib, sqlite3, subprocess, sys, tempfile
+from contextlib import closing
+with tempfile.TemporaryDirectory() as work:
+    path = pathlib.Path(work) / "legacy.db"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE items(value TEXT)")
+        db.execute("INSERT INTO items VALUES('plain')")
+    subprocess.run([sys.argv[1]], cwd=work, timeout=60, check=True)
+    wal = path.with_name("legacy.db-wal")
+    if wal.exists() and wal.stat().st_size:
+        raise ValueError("legacy writer left outstanding WAL data")
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        if db.execute("SELECT value FROM items ORDER BY rowid").fetchall() != [("plain",), ("retained",)]:
+            raise ValueError("stock SQLite could not verify legacy rows")
+]=] $<TARGET_FILE:test_sqlcipher_provider>)
+    add_test(NAME evidence_history_dual COMMAND ${Python3_EXECUTABLE} -B
+      ${CMAKE_CURRENT_SOURCE_DIR}/test_history_dual.py $<TARGET_FILE:test_alert_window_signed_replay>)
+    add_test(NAME dual_history_rollback COMMAND ${Python3_EXECUTABLE} -B
+      ${CMAKE_CURRENT_SOURCE_DIR}/test_history_rollback.py $<TARGET_FILE:edr_agent>)
+    set_tests_properties(sqlcipher_provider evidence_history_dual dual_history_rollback PROPERTIES TIMEOUT 120)
+  endif()
   # The 4104 sequence writer needs the real matcher and its test clock.
   # The canonical tests and history trials both enable the clock.
   if(EDR_PCRE2_AVAILABLE AND EDR_WITH_P0_RULES_OPENSSL AND
