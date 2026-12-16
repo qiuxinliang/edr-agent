@@ -590,6 +590,57 @@ int main(int argc, char **argv) {
   test_prefix(65537, 1);
   test_prefix(131072, 0);
   test_prefix(210000, 0);
+  {
+    /* 32 KiB single-part whitespace padding evasion -> preserves ws metrics and unmangled script_tail. */
+    EdrPs4104Reassembler rw;
+    EdrEventSlot wslot;
+    edr_ps4104_reassembler_init(&rw);
+    size_t body_len = 32768u + 48u;
+    char *body = malloc(body_len + 1u);
+    assert(body);
+    memcpy(body, "#HEAD ", 6u);
+    for (size_t i = 6u; i < 32768u; ++i) body[i] = (i % 5u == 0u) ? '\t' : ' ';
+    const char *evil = "IEX (New-Object Net.WebClient)";
+    memcpy(body + 32768u, evil, strlen(evil) + 1u);
+    assert(part(&rw, "ps", 10, "wspad", 1, 1, body, 100, &wslot) == 1);
+    const char *sdata = (const char *)wslot.data;
+    assert(strstr(sdata, "\nscript_ws_padding=1\n") != NULL);
+    assert(strstr(sdata, "\nscript_ws_pct=99\n") != NULL);
+    const char *st = strstr(sdata, "\nscript_tail=");
+    assert(st != NULL);
+    const char *se = strchr(st + 1u, '\n');
+    assert(se != NULL && (size_t)(se - st) < 420u);
+    assert(strstr(st, evil) != NULL && strstr(st, evil) < se);
+
+    /* Multi-part out-of-order with tiny 8-byte whitespace final fragment + duplicate replay. */
+    memset(body, 'A', 4000u);
+    memcpy(body + 3980u, "INVOKE_PENULT_TAIL!!", 20u);
+    body[4000] = '\0';
+    assert(part(&rw, "ps", 10, "short-final", 2, 2, "        ", 101, &wslot) == 0);
+    assert(part(&rw, "ps", 10, "short-final", 2, 2, "        ", 102, &wslot) == 0);
+    assert(part(&rw, "ps", 10, "short-final", 1, 2, body, 103, &wslot) == 1);
+    assert(strstr((const char *)wslot.data, "script_ws_padding=") == NULL);
+    assert(strstr((const char *)wslot.data, "INVOKE_PENULT_TAIL!!") != NULL);
+
+    /* >64 KiB multi-part retains real tail from final fragment and avoids double-counting replays. */
+    char *big = malloc(70001u);
+    assert(big);
+    memset(big, ' ', 70000u);
+    memcpy(big, "#BIG ", 5u);
+    big[70000] = '\0';
+    const char *f2 = "   IEX (Real-Tail-Over-64K)";
+    assert(part(&rw, "ps", 10, "big-multi", 1, 2, big, 104, &wslot) == 0);
+    assert(part(&rw, "ps", 10, "big-multi", 1, 2, big, 105, &wslot) == 0);
+    assert(part(&rw, "ps", 10, "big-multi", 2, 2, f2, 106, &wslot) == 1);
+    sdata = (const char *)wslot.data;
+    assert(strstr(sdata, "\nscript_ws_padding=1\n") != NULL);
+    assert(strstr(sdata, "\nscript_ws_pct=100\n") == NULL); /* 5 chars '#BIG ' + non-ws tail */
+    st = strstr(sdata, "\nscript_tail=");
+    assert(st != NULL && strstr(st, "IEX (Real-Tail-Over-64K)") != NULL);
+    free(big);
+    free(body);
+    edr_ps4104_reassembler_shutdown(&rw);
+  }
   puts("ps4104_reassembly ok");
   return 0;
 }

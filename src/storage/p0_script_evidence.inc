@@ -120,6 +120,200 @@ static int p0_script_post_ref(AlertWindowRead *r, const cJSON *event, int64_t ts
 }
 
 #ifdef EDR_HAVE_FIELD_AES_GCM
+enum { P0_SCRIPT_DELAY_SLOTS = 8u };
+static const uint64_t P0_SCRIPT_DELAY_TTL_MS = 10000u;
+
+typedef struct {
+  int used;
+  EdrBehaviorRecord *record;
+  char *original;
+  size_t length;
+  uint64_t first_ns;
+  uint64_t enqueued_ms;
+} P0ScriptDelaySlot;
+
+static P0ScriptDelaySlot s_p0_script_delay[P0_SCRIPT_DELAY_SLOTS];
+static uint32_t s_p0_script_delay_next;
+
+typedef struct {
+  const char *original;
+  size_t length;
+  uint64_t first_ns;
+} P0ScriptDelayOverride;
+
+static const P0ScriptDelayOverride *s_p0_script_delay_override;
+
+static void p0_script_delay_free_slot_locked(P0ScriptDelaySlot *s) {
+  if (!s) return;
+  if (s->original) {
+    OPENSSL_cleanse(s->original, s->length + 1u);
+    free(s->original);
+  }
+  if (s->record) {
+    OPENSSL_cleanse(s->record, sizeof(*s->record));
+    free(s->record);
+  }
+  memset(s, 0, sizeof(*s));
+}
+#endif
+
+static void p0_script_delay_clear_locked(void) {
+#ifdef EDR_HAVE_FIELD_AES_GCM
+  for (size_t i = 0u; i < P0_SCRIPT_DELAY_SLOTS; ++i) {
+    p0_script_delay_free_slot_locked(&s_p0_script_delay[i]);
+  }
+  s_p0_script_delay_next = 0u;
+  s_p0_script_delay_override = NULL;
+#endif
+}
+
+static void p0_script_delay_stage_locked(const EdrBehaviorRecord *r) {
+#ifdef EDR_HAVE_FIELD_AES_GCM
+  if (!r || !p0_script_available_locked() || r->type != EDR_EVENT_SCRIPT_POWERSHELL ||
+      !r->ps4104_ticket || !r->pid || !r->process_start_key ||
+      !r->process_creation_filetime_100ns || r->event_time_ns <= 0 ||
+      strcmp(r->process_generation_source, "process_tree_cache_verified") ||
+      !parent_context_scope_text(r->event_id, sizeof(r->event_id))) {
+    return;
+  }
+  for (size_t i = 0u; i < P0_SCRIPT_DELAY_SLOTS; ++i) {
+    const P0ScriptDelaySlot *s = &s_p0_script_delay[i];
+    if (s->used && s->record &&
+        s->record->pid == r->pid &&
+        s->record->process_start_key == r->process_start_key &&
+        s->record->process_creation_filetime_100ns == r->process_creation_filetime_100ns &&
+        !strcmp(s->record->tenant_id, r->tenant_id) &&
+        !strcmp(s->record->endpoint_id, r->endpoint_id) &&
+        !strcmp(s->record->event_id, r->event_id)) {
+      return;
+    }
+  }
+  uint64_t first_ns = 0u;
+  size_t len = 0u;
+  char *orig = edr_behavior_copy_ps4104(r, &first_ns, &len);
+  if (!orig || !len || len > EDR_PS4104_ORIGINAL_MAX || !first_ns ||
+      first_ns > (uint64_t)r->event_time_ns || orig[len] ||
+      !edr_utf8_text_valid(orig, len)) {
+    if (orig) {
+      OPENSSL_cleanse(orig, len + 1u);
+      free(orig);
+    }
+    return;
+  }
+  EdrBehaviorRecord *copy = (EdrBehaviorRecord *)malloc(sizeof(*copy));
+  if (!copy) {
+    OPENSSL_cleanse(orig, len + 1u);
+    free(orig);
+    return;
+  }
+  *copy = *r;
+  copy->ps4104_ticket = 0u;
+  uint64_t now_ms = retention_monotonic_ms();
+  size_t pick = P0_SCRIPT_DELAY_SLOTS;
+  for (size_t i = 0u; i < P0_SCRIPT_DELAY_SLOTS; ++i) {
+    P0ScriptDelaySlot *s = &s_p0_script_delay[i];
+    if (!s->used) {
+      pick = i;
+      break;
+    }
+    if (now_ms < s->enqueued_ms || now_ms - s->enqueued_ms > P0_SCRIPT_DELAY_TTL_MS) {
+      p0_script_delay_free_slot_locked(s);
+      pick = i;
+      break;
+    }
+  }
+  if (pick == P0_SCRIPT_DELAY_SLOTS) {
+    pick = s_p0_script_delay_next++ % P0_SCRIPT_DELAY_SLOTS;
+    p0_script_delay_free_slot_locked(&s_p0_script_delay[pick]);
+  }
+  P0ScriptDelaySlot *dst = &s_p0_script_delay[pick];
+  dst->used = 1;
+  dst->record = copy;
+  dst->original = orig;
+  dst->length = len;
+  dst->first_ns = first_ns;
+  dst->enqueued_ms = now_ms;
+#else
+  (void)r;
+#endif
+}
+
+static void p0_script_delay_drain_locked(const EdrBehaviorRecord *owner_rec,
+                                         const char *candidate_id,
+                                         int64_t post_until_ns) {
+#ifdef EDR_HAVE_FIELD_AES_GCM
+  if (!owner_rec || !candidate_id || !candidate_id[0] || !p0_script_available_locked() ||
+      owner_rec->type != EDR_EVENT_PROCESS_CREATE || owner_rec->event_time_ns <= 0 ||
+      post_until_ns <= owner_rec->event_time_ns || !owner_rec->pid ||
+      !owner_rec->process_start_key || !owner_rec->process_creation_filetime_100ns ||
+      (sqlite3_stricmp(owner_rec->process_name, "powershell.exe") &&
+       sqlite3_stricmp(owner_rec->process_name, "pwsh.exe")) ||
+      (strcmp(owner_rec->process_generation_source, "kernel_payload_live_telemetry") &&
+       strcmp(owner_rec->process_generation_source, "target_live_telemetry")) ||
+      (strcmp(owner_rec->source_completeness, "COMPLETE") &&
+       strcmp(owner_rec->source_completeness, "COALESCED")) ||
+      owner_rec->source_truncated_fields[0]) {
+    return;
+  }
+  uint64_t now_ms = retention_monotonic_ms();
+  size_t matched[P0_SCRIPT_DELAY_SLOTS];
+  size_t mcount = 0u;
+  for (size_t i = 0u; i < P0_SCRIPT_DELAY_SLOTS; ++i) {
+    P0ScriptDelaySlot *s = &s_p0_script_delay[i];
+    if (!s->used) continue;
+    if (!s->record || !s->original || now_ms < s->enqueued_ms ||
+        now_ms - s->enqueued_ms > P0_SCRIPT_DELAY_TTL_MS) {
+      p0_script_delay_free_slot_locked(s);
+      continue;
+    }
+    const EdrBehaviorRecord *rec = s->record;
+    if (rec->pid == owner_rec->pid &&
+        rec->process_start_key == owner_rec->process_start_key &&
+        rec->process_creation_filetime_100ns == owner_rec->process_creation_filetime_100ns &&
+        !strcmp(rec->tenant_id, owner_rec->tenant_id) &&
+        !strcmp(rec->endpoint_id, owner_rec->endpoint_id) &&
+        s->first_ns > (uint64_t)owner_rec->event_time_ns &&
+        rec->event_time_ns > owner_rec->event_time_ns &&
+        rec->event_time_ns <= post_until_ns &&
+        strcmp(rec->event_id, owner_rec->event_id) != 0) {
+      matched[mcount++] = i;
+    }
+  }
+  for (size_t i = 1u; i < mcount; ++i) {
+    size_t idx = matched[i], j = i;
+    while (j > 0u) {
+      const EdrBehaviorRecord *a = s_p0_script_delay[matched[j - 1u]].record;
+      const EdrBehaviorRecord *b = s_p0_script_delay[idx].record;
+      if (a->event_time_ns < b->event_time_ns ||
+          (a->event_time_ns == b->event_time_ns && strcmp(a->event_id, b->event_id) <= 0)) break;
+      matched[j] = matched[j - 1u];
+      --j;
+    }
+    matched[j] = idx;
+  }
+  for (size_t i = 0u; i < mcount; ++i) {
+    P0ScriptDelaySlot *s = &s_p0_script_delay[matched[i]];
+    P0ScriptDelayOverride ov = { s->original, s->length, s->first_ns };
+    char ids[1][160];
+    uint32_t written = 0u;
+    copy_s(ids[0], sizeof(ids[0]), candidate_id);
+    s_p0_script_delay_override = &ov;
+    int rc = sqlite_record_budgeted_context_artifacts(
+        s->record, ids, 1u, EVIDENCE_WRITE_ORDINARY_CONTEXT, &written, NULL);
+    s_p0_script_delay_override = NULL;
+    if (rc == 0) {
+      s_status.artifacts_written += written;
+    } else {
+      record_persistence_failure(s->record, s->record->event_time_ns, 0, s_persistence_failure);
+    }
+    p0_script_delay_free_slot_locked(s);
+  }
+#else
+  (void)owner_rec; (void)candidate_id; (void)post_until_ns;
+#endif
+}
+
+#ifdef EDR_HAVE_FIELD_AES_GCM
 static int p0_script_order(const void *a, const void *b) {
   const P0ScriptRef *x = a, *y = b;
   return x->at != y->at ? (x->at < y->at ? -1 : 1) : strcmp(x->id, y->id);
@@ -133,6 +327,7 @@ typedef struct {
   unsigned owners;
   uint8_t *scratch;
   int raw_added;
+  int post_cas_added;
 } P0ScriptInput;
 
 /* No original is copied for ordinary activity. A verified 4104 can have a
@@ -171,7 +366,21 @@ static int p0_script_has_owner(const EdrBehaviorRecord *r, char candidates[][160
         } else if (p0_script_process_row(st, 1, NULL)) {
           if (!attempted) {
             attempted = 1;
-            input->original = edr_behavior_copy_ps4104(r, &input->first_ns, &input->length);
+            if (s_p0_script_delay_override) {
+              size_t n = s_p0_script_delay_override->length;
+              if (n && n <= EDR_PS4104_ORIGINAL_MAX &&
+                  s_p0_script_delay_override->first_ns <= (uint64_t)r->event_time_ns &&
+                  edr_utf8_text_valid(s_p0_script_delay_override->original, n)) {
+                input->original = malloc(n + 1u);
+                if (!input->original) goto failed;
+                memcpy(input->original, s_p0_script_delay_override->original, n);
+                input->original[n] = '\0';
+                input->first_ns = s_p0_script_delay_override->first_ns;
+                input->length = n;
+              }
+            } else {
+              input->original = edr_behavior_copy_ps4104(r, &input->first_ns, &input->length);
+            }
             if (input->original && (!input->length || input->length > EDR_PS4104_ORIGINAL_MAX ||
                 input->first_ns > (uint64_t)r->event_time_ns || input->original[input->length] ||
                 !edr_utf8_text_valid(input->original, input->length))) goto failed;
@@ -218,17 +427,19 @@ static int p0_script_box(int encrypt, const uint8_t *aad, const void *src, int b
 static int p0_script_crypt(int encrypt, const EdrAlertWindowQuery *scope, const char *owner,
                            const P0ScriptRef *ref, const uint8_t *key_id,
                            const void *src, int bytes, uint8_t *dst) {
-  int max_bytes = ref->process_post ? (int)EDR_PS4104_ORIGINAL_MAX : (int)EDR_BR_STR_LONG - 1;
-  if (bytes < (key_id ? 0 : 1) || bytes > max_bytes ||
-      (ref->process_post && (key_id || scope->source_time_ns <= 0 ||
+  int post_cas = ref->process_post && key_id != NULL;
+  int max_bytes = post_cas ? 0 : (ref->process_post ? (int)EDR_PS4104_ORIGINAL_MAX : (int)EDR_BR_STR_LONG - 1);
+  if (bytes < ((key_id && !ref->process_post) || post_cas ? 0 : 1) || bytes > max_bytes ||
+      (ref->process_post && ((!post_cas && key_id) || scope->source_time_ns <= 0 ||
        ref->first_ns <= (uint64_t)scope->source_time_ns || ref->first_ns > (uint64_t)ref->at ||
        ref->at > scope->until_ns))) return 0;
   EdrSha256Ctx hash;
   uint8_t aad[EDR_SHA256_DIGEST_LEN];
   edr_sha256_init(&hash);
-  candidate_digest_text(&hash, key_id ? "edr.p0-script.cas.ref.v1" : "edr.p0-script.v1");
+  candidate_digest_text(&hash, post_cas ? "edr.p0-script.4104.cas.ref.v1"
+                                        : (key_id ? "edr.p0-script.cas.ref.v1" : "edr.p0-script.v1"));
   if (ref->process_post) {
-    candidate_digest_text(&hash, "edr.p0-script.4104.original.v1");
+    if (!post_cas) candidate_digest_text(&hash, "edr.p0-script.4104.original.v1");
     candidate_digest_u64(&hash, ref->first_ns);
   }
   candidate_digest_text(&hash, scope->tenant_id);
@@ -251,8 +462,8 @@ static int p0_script_crypt(int encrypt, const EdrAlertWindowQuery *scope, const 
 #include "p0_script_cas.inc"
 
 static int p0_script_store_one(const EdrBehaviorRecord *r, const char *owner, int first,
-                               const PreparedContextArtifacts *post, P0CasChoice *choice, int *added,
-                               P0ScriptInput *input) {
+                               const PreparedContextArtifacts *post, P0CasChoice *choice,
+                               P0PostCasPlan *post_cas_plan, int *added, P0ScriptInput *input) {
   /* Only a newly committed edge may acquire a body. A replay can detect a
    * conflict but never fill an old gap or replace an earlier observation. */
   static const char sql[] =
@@ -334,15 +545,20 @@ static int p0_script_store_one(const EdrBehaviorRecord *r, const char *owner, in
     uint8_t preview[EDR_BR_STR_LONG + 28];
     uint8_t *sealed = process_post ? input->scratch : preview;
     int n = process_post ? (int)input->length : (int)strlen(text);
-    if (choice && choice->shared < 0 && !p0_cas_choose(choice, &scope, owner, text, n)) goto done;
-    int size = p0_script_seal(&scope, owner, &ref, text, n, choice, sealed);
+    int use_post_cas = process_post && post_cas_plan != NULL;
+    if (use_post_cas) {
+      if (!post_cas_plan->ready && !p0_post_cas_prepare(post_cas_plan, &scope, text, n)) goto done;
+    } else if (choice && choice->shared < 0 && !p0_cas_choose(choice, &scope, owner, text, n)) goto done;
+    int size = p0_script_seal(&scope, owner, &ref, text, n, choice,
+                              use_post_cas ? post_cas_plan : NULL, sealed);
     if (!size || sqlite3_bind_blob(st, 3, sealed, size, SQLITE_TRANSIENT) != SQLITE_OK ||
         sqlite3_bind_int(st, 4, !post || process_post) != SQLITE_OK) goto done;
     if (sqlite3_step(st) != SQLITE_DONE) goto done;
     ok = 1;
     if (sqlite3_changes(s_db)) {
       ++*added;
-      if (process_post) ++input->raw_added;
+      if (use_post_cas) ++input->post_cas_added;
+      else if (process_post) ++input->raw_added;
     }
   } else {
     ok = sqlite3_step(st) == SQLITE_DONE;
@@ -430,9 +646,13 @@ static void p0_script_capture_locked(const EdrBehaviorRecord *r, const char *tri
   /* Never run pressure retirement or use reserved headroom to admit an
    * optional supplement. One bounded transaction per source, not per owner. */
   const char *mode = getenv("EDR_P0_SCRIPT_CAS");
+  const char *post_mode = getenv("EDR_P0_POST_SCRIPT_CAS");
   int cas = mode && !strcmp(mode, "1");
+  int post_cas = post_mode && !strcmp(post_mode, "1");
   const uint64_t work = 32768u + 8192u * (count + 1u) +
-      2ULL * input.owners * (input.length + P0_POST_OVERHEAD);
+      (post_cas ? (2ULL * input.owners * P0_POST_CAS_REF_BYTES +
+                   (input.owners ? input.length + 128u : 0u))
+                : 2ULL * input.owners * (input.length + P0_POST_OVERHEAD));
   if (db_size_over_limit() != 0 ||
       edr_storage_add_bytes(edr_storage_add_bytes(s_status.db_bytes, s_status.wal_bytes), work) >
           sqlite_capacity_live_target() || !sqlite_database_write_allow(work) ||
@@ -452,22 +672,32 @@ static void p0_script_capture_locked(const EdrBehaviorRecord *r, const char *tri
   int inserted = 0;
   P0CasChoice plan = {0};
   plan.shared = -1;
+  P0PostCasPlan post_plan = {0};
   P0CasChoice *choice = cas ? &plan : NULL;
-  if (ok && trigger) ok = p0_script_store_one(r, trigger, first, NULL, choice, &inserted, &input);
+  P0PostCasPlan *post_cas_plan = post_cas ? &post_plan : NULL;
+  if (ok && trigger) ok = p0_script_store_one(r, trigger, first, NULL, choice, NULL, &inserted, &input);
   for (uint32_t i = 0; ok && i < count; ++i) {
     int added = 0;
     for (uint32_t j = 0; j < post->ref_count; ++j) {
       if (post->refs[j].candidate_index == i) { added = !post->refs[j].prior_fact; break; }
     }
-    ok = p0_script_store_one(r, candidates[i], added, post, choice, &inserted, &input);
+    ok = p0_script_store_one(r, candidates[i], added, post, choice, post_cas_plan, &inserted, &input);
   }
+  int preview_added = inserted - input.raw_added - input.post_cas_added;
   /* A replay, a refused edge or a v1 write needs no pool DDL or object
    * reserve. All references and the sole new object commit together. */
-  if (ok && inserted > input.raw_added && cas && plan.packed_bytes) {
+  if (ok && preview_added > 0 && cas && plan.packed_bytes) {
     uint64_t pooled_work = work + 32768u;
     ok = edr_storage_add_bytes(edr_storage_add_bytes(s_status.db_bytes, s_status.wal_bytes), pooled_work)
              <= sqlite_capacity_live_target() && sqlite_database_write_allow(pooled_work) &&
-         p0_cas_schema(plan.first_pool ? inserted - input.raw_added : 0) && p0_cas_save(&plan);
+         p0_cas_schema(plan.first_pool ? preview_added : 0) && p0_cas_save(&plan);
+  }
+  if (ok && input.post_cas_added > 0 && post_cas && post_plan.save_needed) {
+    uint64_t post_work = 32768u + (uint64_t)post_plan.packed_bytes;
+    ok = edr_storage_add_bytes(edr_storage_add_bytes(s_status.db_bytes, s_status.wal_bytes), post_work)
+             <= sqlite_capacity_live_target() && sqlite_database_write_allow(post_work) &&
+         p0_post_cas_schema(post_plan.first_pool ? input.post_cas_added : 0) &&
+         p0_post_cas_save(&post_plan);
   }
   int budget = ok && inserted ? p0_cas_generation_budget(r) : 1;
   if (!ok || budget != 1 || sqlite_live_size_over_limit(sqlite_capacity_live_target()) != 0 || exec_sql("COMMIT;")) {
@@ -476,8 +706,9 @@ static void p0_script_capture_locked(const EdrBehaviorRecord *r, const char *tri
       ++s_status.db_budget_dropped;
       set_error("P0 script process budget exceeded; original context retained");
     } else set_error("P0 script supplement write failed; original context retained");
-  } else if (inserted > input.raw_added && cas && plan.remember) p0_cas_recent(plan.id, 1);
+  } else if (preview_added > 0 && cas && plan.remember) p0_cas_recent(plan.id, 1);
   if (cas) OPENSSL_cleanse(&plan, sizeof(plan));
+  p0_post_cas_plan_free(&post_plan);
 finish:
   if (input.original) {
     OPENSSL_cleanse(input.original, input.length + 1u);

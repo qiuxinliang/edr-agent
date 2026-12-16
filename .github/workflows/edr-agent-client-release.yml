@@ -74,7 +74,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  EDR_VALIDATION_REBUILD: ${{ github.ref_name == 'codex/win-3.2.795-validation-rebuild' || github.ref_name == 'codex/win-3.2.796-validation-rebuild' || github.ref_name == 'codex/win-3.2.798-script-cache' || github.ref_name == 'codex/win-3.2.799-script-cache' || github.ref_name == 'codex/win-3.2.800-cache-validation' || github.ref_name == 'codex/win-3.2.801-p0-script-post' || github.ref_name == 'codex/win-3.2.802-dual-engine' || github.ref_name == 'codex/win-3.2.803-cache-write-filter' || github.ref_name == 'codex/win-3.2.797-validation-rebuild' }}
+  EDR_VALIDATION_REBUILD: ${{ github.ref_name == 'codex/win-3.2.795-validation-rebuild' || github.ref_name == 'codex/win-3.2.796-validation-rebuild' || github.ref_name == 'codex/win-3.2.798-script-cache' || github.ref_name == 'codex/win-3.2.799-script-cache' || github.ref_name == 'codex/win-3.2.800-cache-validation' || github.ref_name == 'codex/win-3.2.801-p0-script-post' || github.ref_name == 'codex/win-3.2.802-dual-engine' || github.ref_name == 'codex/win-3.2.803-cache-write-filter' || github.ref_name == 'codex/win-3.2.804-cache-ranges' || github.ref_name == 'codex/win-3.2.797-validation-rebuild' }}
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   VCPKG_DOWNLOADS: ${{ github.workspace }}/.cache/vcpkg-downloads
   VCPKG_BINARY_SOURCES: "clear;files,${{ github.workspace }}/.cache/vcpkg-bincache,readwrite"
@@ -115,7 +115,7 @@ jobs:
           printf '%s\n' 'Registry-content validation requires manual dispatch on the exact candidate branch with its matching version and unsigned Headless validation-only mode.' >&2
           exit 1
       - name: Reject lifecycle benchmarking outside validation rebuilds
-        if: (inputs.parallel_lifecycle_benchmark && env.EDR_VALIDATION_REBUILD != 'true') || (inputs.parallel_lifecycle_benchmark && (github.ref_name == 'codex/win-3.2.796-validation-rebuild' || github.ref_name == 'codex/win-3.2.798-script-cache' || github.ref_name == 'codex/win-3.2.799-script-cache' || github.ref_name == 'codex/win-3.2.800-cache-validation' || github.ref_name == 'codex/win-3.2.801-p0-script-post' || github.ref_name == 'codex/win-3.2.802-dual-engine' || github.ref_name == 'codex/win-3.2.803-cache-write-filter'))
+        if: (inputs.parallel_lifecycle_benchmark && env.EDR_VALIDATION_REBUILD != 'true') || (inputs.parallel_lifecycle_benchmark && (github.ref_name == 'codex/win-3.2.796-validation-rebuild' || github.ref_name == 'codex/win-3.2.798-script-cache' || github.ref_name == 'codex/win-3.2.799-script-cache' || github.ref_name == 'codex/win-3.2.800-cache-validation' || github.ref_name == 'codex/win-3.2.801-p0-script-post' || github.ref_name == 'codex/win-3.2.802-dual-engine' || github.ref_name == 'codex/win-3.2.803-cache-write-filter' || github.ref_name == 'codex/win-3.2.804-cache-ranges'))
         run: |
           echo 'The lifecycle benchmark requires the matching 795 or 797 validation rebuild branch.' >&2
           exit 1
@@ -195,7 +195,7 @@ jobs:
         run: |
           set -euo pipefail
           baseline_args=()
-          if [[ "$PERFORMANCE_ONLY" == "true" || "$GITHUB_REF_NAME" == "codex/win-3.2.796-validation-rebuild" || "$GITHUB_REF_NAME" == "codex/win-3.2.798-script-cache" || "$GITHUB_REF_NAME" == "codex/win-3.2.799-script-cache" || "$GITHUB_REF_NAME" == "codex/win-3.2.800-cache-validation" || "$GITHUB_REF_NAME" == "codex/win-3.2.801-p0-script-post" || "$GITHUB_REF_NAME" == "codex/win-3.2.802-dual-engine" || "$GITHUB_REF_NAME" == "codex/win-3.2.803-cache-write-filter" ]]; then baseline_args=(--baseline-tag win_3.2.788); fi
+          if [[ "$PERFORMANCE_ONLY" == "true" || "$GITHUB_REF_NAME" == "codex/win-3.2.796-validation-rebuild" || "$GITHUB_REF_NAME" == "codex/win-3.2.798-script-cache" || "$GITHUB_REF_NAME" == "codex/win-3.2.799-script-cache" || "$GITHUB_REF_NAME" == "codex/win-3.2.800-cache-validation" || "$GITHUB_REF_NAME" == "codex/win-3.2.801-p0-script-post" || "$GITHUB_REF_NAME" == "codex/win-3.2.802-dual-engine" || "$GITHUB_REF_NAME" == "codex/win-3.2.803-cache-write-filter" || "$GITHUB_REF_NAME" == "codex/win-3.2.804-cache-ranges" ]]; then baseline_args=(--baseline-tag win_3.2.788); fi
           baseline_json="$(python3 scripts/windows_release_checkpoint.py select-baseline --target-tag "$EDR_AGENT_RELEASE_TAG" "${baseline_args[@]}")"
           baseline_tag="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["tag"])' <<< "$baseline_json")"
           printf 'baseline_tag=%s\n' "$baseline_tag" >> "$GITHUB_OUTPUT"
@@ -632,7 +632,7 @@ jobs:
           if (-not (Test-Path -LiteralPath $tcf)) { throw "toolchain: $tcf" }
           $registryContent = if ($env:EDR_REGISTRY_CONTENT_VALIDATION -eq 'true') { 'ON' } else { 'OFF' }
           $provider = @()
-          if ($env:GITHUB_REF_NAME -ceq 'codex/win-3.2.802-dual-engine' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.803-cache-write-filter') {
+          if ($env:GITHUB_REF_NAME -ceq 'codex/win-3.2.802-dual-engine' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.803-cache-write-filter' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.804-cache-ranges') {
             $dependency = (Get-Content -LiteralPath 'dependencies.lock.json' -Raw | ConvertFrom-Json).sqlcipher
             $source = Join-Path $env:RUNNER_TEMP "sqlcipher-$($dependency.sha256).tar.gz"
             if ($dependency.sha256 -cnotmatch '^[a-f0-9]{64}$' -or $dependency.archive -cnotmatch '^https://files[.]pythonhosted[.]org/packages/[a-f0-9/]+/sqlcipher3-0[.]6[.]5[.]tar[.]gz$') {
@@ -702,9 +702,12 @@ jobs:
             'fd_headless_uninstaller',
             'windows_release_gate_tests'
           )
-          if ($env:GITHUB_REF_NAME -ceq 'codex/win-3.2.802-dual-engine' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.803-cache-write-filter') {
+          if ($env:GITHUB_REF_NAME -ceq 'codex/win-3.2.802-dual-engine' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.803-cache-write-filter' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.804-cache-ranges') {
             $releaseTargets += 'test_evidence_cache_policy'
             $releaseTargets += 'test_sqlcipher_provider'
+          }
+          if ($env:GITHUB_REF_NAME -ceq 'codex/win-3.2.804-cache-ranges') {
+            $releaseTargets += @('test_ordinary_history_dual_core','test_script_preview','test_p0_script_stage3')
           }
           if ($env:EDR_REGISTRY_CONTENT_VALIDATION -eq 'true') {
             $releaseTargets += 'test_alert_window_signed_replay'
@@ -835,7 +838,18 @@ jobs:
           $telemetryArgs.IncludeReleaseGate = $true
           & .\tests\run_telemetry_windows_native.ps1 @telemetryArgs
           if ($LASTEXITCODE -ne 0) { throw 'Native telemetry release gate failed' }
-          if ($env:GITHUB_REF_NAME -ceq 'codex/win-3.2.801-p0-script-post' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.802-dual-engine' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.803-cache-write-filter') {
+          if ($env:GITHUB_REF_NAME -ceq 'codex/win-3.2.804-cache-ranges') {
+            foreach ($proof in @('owner_ranges_adversarial left_split=1 replay=1 eqp_indexed=1 dup_integrity=1',
+                                  'owner_ranges_retire dual_phase2=1 dense_facts=1100 turns=',
+                                  'ps4104_reassembly ok', 'typed Stop target fields: exact widths',
+                                  'kernel_file_io_windows: v0/v1', 'registry observation decoder: PASS',
+                                  'evidence startup index cost manifest:')) {
+              $verified = @(Select-String -LiteralPath build/native-release-LastTest.log -SimpleMatch $proof)
+              if ($verified.Count -ne 1) { throw "Missing or duplicate native cache or collector receipt: $proof" }
+              Write-Host $verified[0].Line
+            }
+          }
+          if ($env:GITHUB_REF_NAME -ceq 'codex/win-3.2.801-p0-script-post' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.802-dual-engine' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.803-cache-write-filter' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.804-cache-ranges') {
             foreach ($proof in @('P0 4104 live generation: single and multipart verified without extending tree',
                                   'P0 process 4104 signed original_bytes=29096 short_bytes=21 ',
                                   'P0 4104 original bytes=65536 ')) {
@@ -844,7 +858,7 @@ jobs:
               Write-Host $verified[0].Line
             }
           }
-          if ($env:GITHUB_REF_NAME -ceq 'codex/win-3.2.799-script-cache' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.800-cache-validation' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.801-p0-script-post' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.802-dual-engine' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.803-cache-write-filter') {
+          if ($env:GITHUB_REF_NAME -ceq 'codex/win-3.2.799-script-cache' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.800-cache-validation' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.801-p0-script-post' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.802-dual-engine' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.803-cache-write-filter' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.804-cache-ranges') {
             $results = @(Select-String -LiteralPath build/native-release-LastTest.log -Pattern '^P0 storage comparison (\{.+\})$')
             $profiles = @('repeat','unique','short','edge128','edge255','edge256','edge512','noisy-unique','noisy-repeat')
             $observed = @{}
@@ -870,7 +884,7 @@ jobs:
           }
 
       - name: Verify signed cache policy and synthetic admission
-        if: steps.resume.outputs.restored != 'true' && (github.ref_name == 'codex/win-3.2.802-dual-engine' || github.ref_name == 'codex/win-3.2.803-cache-write-filter')
+        if: steps.resume.outputs.restored != 'true' && (github.ref_name == 'codex/win-3.2.802-dual-engine' || github.ref_name == 'codex/win-3.2.803-cache-write-filter' || github.ref_name == 'codex/win-3.2.804-cache-ranges')
         shell: pwsh
         run: |
           $opensslTools = Join-Path $env:VCPKG_INSTALLED_ROOT 'tools\openssl'
@@ -894,33 +908,89 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Synthetic cache admission verification failed' }
           & python -B ./tests/probe_cache_admission.py $native['test_alert_window_signed_replay'] --dual
           if ($LASTEXITCODE -ne 0) { throw 'Encrypted dual-engine cache admission verification failed' }
-          if ($env:GITHUB_REF_NAME -ceq 'codex/win-3.2.803-cache-write-filter') {
+          if ($env:GITHUB_REF_NAME -ceq 'codex/win-3.2.803-cache-write-filter' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.804-cache-ranges') {
             $baseNs = ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - 45000) * 1000000L
-            foreach ($engine in @('sqlite','dual')) {
+            $layouts = @('sqlite','dual')
+            if ($env:GITHUB_REF_NAME -ceq 'codex/win-3.2.804-cache-ranges') { $layouts += 'dual-ranges' }
+            foreach ($layout in $layouts) {
+              $ranges = $layout -ceq 'dual-ranges'
+              $engine = if ($ranges) { 'dual' } else { $layout }
+              $options = @()
+              if ($ranges) { $options += '--owner-ranges' }
               # Windows Python may lack dbstat. The native VFS and signed cold reads remain mandatory.
-              $json = & python -B ./tests/probe_cache_writes.py $native['test_alert_window_signed_replay'] --engine $engine --base-ns $baseNs --without-dbstat
+              $json = & python -B ./tests/probe_cache_writes.py $native['test_alert_window_signed_replay'] --engine $engine --base-ns $baseNs --without-dbstat @options
               if ($LASTEXITCODE -ne 0) { throw "Synthetic cache write verification failed for $engine" }
               $report = ($json -join "`n") | ConvertFrom-Json -ErrorAction Stop
               if ($report.engine -cne $engine -or $report.base_ns -ne $baseNs) { throw 'Wrong synthetic write scope' }
+              if ($env:GITHUB_REF_NAME -ceq 'codex/win-3.2.804-cache-ranges') {
+                if ($report.owner_ranges -isnot [bool] -or $report.owner_ranges -ne $ranges) { throw 'Wrong owner range selection' }
+                $dense = $report.profiles.dense
+                $priority = $report.profiles.priority
+                if ($dense.observed.refs -ne 65664 -or $dense.prior_ownership_verified -ne 66547 -or
+                    $priority.prior_ownership_verified -ne 8436) { throw "Incomplete signed membership for $layout" }
+                if ($ranges -and ($dense.storage_format -ne 6 -or $dense.owner_ranges_count -ne 553 -or
+                    $dense.compact_refs_count -ne 1 -or $priority.owner_ranges_count -ne 432 -or
+                    $priority.compact_refs_count -ne 12)) { throw 'Missing format 3 ownership' }
+                if (-not $ranges -and ($dense.storage_format -ne 1 -or $dense.owner_ranges_count -ne 0 -or
+                    $dense.compact_refs_count -ne 66547)) { throw 'Unexpected reference layout' }
+                Write-Host ('Synthetic dense {0} user_version={1} ranges={2} compact={3} verified={4}' -f
+                  $layout,$dense.storage_format,$dense.owner_ranges_count,$dense.compact_refs_count,$dense.prior_ownership_verified)
+              }
               $ordinary = $report.profiles.ordinary.signed_readback.recalled
               if ($ordinary.generations -ne 16 -or $ordinary.files -ne 460 -or $ordinary.foreign -ne 0) {
                 throw "Incomplete signed ordinary readback for $engine"
               }
               Write-Host ('Synthetic signed readback {0} generations={1} files={2} foreign={3}. DBSTAT attribution not measured.' -f
-                $engine,$ordinary.generations,$ordinary.files,$ordinary.foreign)
+                $layout,$ordinary.generations,$ordinary.files,$ordinary.foreign)
               foreach ($caseName in @('ordinary','single','priority','dense','budget','feedback')) {
                 $row = $report.profiles.$caseName
                 if ($null -eq $row.stages.work.vfs_bytes -or $row.page_attribution -cne 'not_measured') { throw "Missing $engine write receipt for $caseName" }
+                if ($env:GITHUB_REF_NAME -ceq 'codex/win-3.2.804-cache-ranges') {
+                  $pageSize = if ($engine -ceq 'dual') { 2048 } else { 4096 }
+                  if ($row.page_size -ne $pageSize) { throw "Wrong page size for $layout/$caseName" }
+                }
                 $work = $row.stages.work
                 Write-Host ('Synthetic SQLite VFS {0}/{1} bytes work={2} main={3} main_wal={4} history={5} history_wal={6} segments_at_close={7}' -f
-                  $engine,$caseName,$work.vfs_bytes,$work.files.main.bytes,$work.files.main_wal.bytes,
+                  $layout,$caseName,$work.vfs_bytes,$work.files.main.bytes,$work.files.main_wal.bytes,
                   $work.files.history.bytes,$work.files.history_wal.bytes,$row.committed_at_close)
               }
             }
           }
 
+          if ($env:GITHUB_REF_NAME -ceq 'codex/win-3.2.804-cache-ranges') {
+            @'
+          from contextlib import closing
+          from pathlib import Path
+          import os, re, sqlite3, subprocess, sys, tempfile
+
+          with tempfile.TemporaryDirectory(prefix="signed-4104-ranges-") as folder:
+              root = Path(folder).resolve()
+              env = {k: v for k, v in os.environ.items() if not k.upper().startswith("EDR_")}
+              env.update(EDR_ORDINARY_HISTORY="1", EDR_ORDINARY_HISTORY_ENGINE="dual",
+                         EDR_EVIDENCE_FIELD_ENCRYPT="1", EDR_EVIDENCE_OWNER_RANGES="1",
+                         EDR_P0_POST_SCRIPT_CAS="1", EDR_P0_PURPOSE_ARCHIVE_BASE=str(root / "rules"))
+              run = subprocess.run([sys.argv[1], "--history-v2-process-post"], cwd=root, env=env,
+                                   check=True, timeout=35, capture_output=True, text=True, errors="replace")
+              receipts = re.findall(r"^P0 process 4104 signed original_bytes=29096 short_bytes=21 pages=([0-9]+) parts=([0-9]+)$",
+                                    run.stdout, re.MULTILINE)
+              if len(receipts) != 1 or min(map(int, receipts[0])) < 2:
+                  raise RuntimeError("Missing signed multi-page process-post receipt")
+              with closing(sqlite3.connect((root / "signed-post.db").as_uri() + "?mode=ro", uri=True)) as db:
+                  if db.execute("PRAGMA quick_check").fetchall() != [("ok",)] or db.execute("PRAGMA user_version").fetchone() != (6,):
+                      raise RuntimeError("Invalid format 3 signed-post database")
+                  objects = db.execute("SELECT count(*) FROM p0_script_post_cas").fetchone()[0]
+                  refs = db.execute("SELECT count(*),count(DISTINCT p.key_id) FROM p0_script_evidence AS e "
+                                    "JOIN p0_script_post_cas AS p ON p.key_id=substr(e.body,13,32) "
+                                    "WHERE e.conflict=0 AND substr(e.body,1,12)=?", (b"EDR:P0:41C:1",)).fetchone()
+                  if objects != 2 or refs != (2, 2):
+                      raise RuntimeError("Missing authenticated post-script pool references")
+              print("Signed process-post with ranges: pages={} parts={} objects={} refs={}".format(*receipts[0], objects, refs[0]))
+          '@ | & python -B - $native['test_alert_window_signed_replay']
+            if ($LASTEXITCODE -ne 0) { throw 'Signed process-post range verification failed' }
+          }
+
       - name: Verify dual history and rollback natively
-        if: steps.resume.outputs.restored != 'true' && (github.ref_name == 'codex/win-3.2.802-dual-engine' || github.ref_name == 'codex/win-3.2.803-cache-write-filter')
+        if: steps.resume.outputs.restored != 'true' && (github.ref_name == 'codex/win-3.2.802-dual-engine' || github.ref_name == 'codex/win-3.2.803-cache-write-filter' || github.ref_name == 'codex/win-3.2.804-cache-ranges')
         shell: pwsh
         run: |
           $env:PYTHONOPTIMIZE = '0'
@@ -937,6 +1007,16 @@ jobs:
             evidence_history_dual = '^dual history: encrypted file records, signed restart and failure controls passed$'
             dual_history_rollback = '^ordinary history: (?:1[4-9]|[2-9][0-9]|[1-9][0-9]{2,}) checks, original inputs unchanged$'
           }
+          if ($env:GITHUB_REF_NAME -ceq 'codex/win-3.2.804-cache-ranges') {
+            $receipts['ordinary_history_dual_core'] = '^test_ordinary_history_dual_core: ok$'
+            $receipts['script_preview'] = '^script_preview ok$'
+            $receipts['p0_script_stage3'] = '^p0_script_stage3 ok$'
+            foreach ($name in @('test_ordinary_history_dual_core','test_script_preview','test_p0_script_stage3')) {
+              $files = @(Get-ChildItem -LiteralPath build -Recurse -File -Filter "$name.exe")
+              if ($files.Count -ne 1) { throw "Expected one native $name executable" }
+              & ./scripts/Assert-WindowsPeArchitecture.ps1 -Path $files[0].FullName -Architecture $env:EDR_RELEASE_ARCH
+            }
+          }
           foreach ($case in $receipts.Keys) {
             & ctest --test-dir build -C Release -V --no-tests=error --output-on-failure -R ('^' + $case + '$')
             if ($LASTEXITCODE -ne 0) { throw "Native dual history test failed: $case" }
@@ -947,7 +1027,7 @@ jobs:
           }
 
       - name: Verify script quota and same-PID restart on inert inputs
-        if: steps.resume.outputs.restored != 'true' && (github.ref_name == 'codex/win-3.2.799-script-cache' || github.ref_name == 'codex/win-3.2.800-cache-validation' || github.ref_name == 'codex/win-3.2.801-p0-script-post' || github.ref_name == 'codex/win-3.2.802-dual-engine' || github.ref_name == 'codex/win-3.2.803-cache-write-filter')
+        if: steps.resume.outputs.restored != 'true' && (github.ref_name == 'codex/win-3.2.799-script-cache' || github.ref_name == 'codex/win-3.2.800-cache-validation' || github.ref_name == 'codex/win-3.2.801-p0-script-post' || github.ref_name == 'codex/win-3.2.802-dual-engine' || github.ref_name == 'codex/win-3.2.803-cache-write-filter' || github.ref_name == 'codex/win-3.2.804-cache-ranges')
         shell: pwsh
         run: |
           $writers = @(Get-ChildItem -LiteralPath build -Recurse -File -Filter test_command_fact_transport.exe)
@@ -1827,7 +1907,7 @@ jobs:
       P0_TEST_INPUTS_SSH_KEY: ${{ secrets.P0_TEST_INPUTS_SSH_KEY }}
     with:
       parallel_lifecycle_benchmark: ${{ github.event_name == 'workflow_dispatch' && inputs.parallel_lifecycle_benchmark || false }}
-      validation_rebuild: ${{ github.ref_name == 'codex/win-3.2.795-validation-rebuild' || github.ref_name == 'codex/win-3.2.796-validation-rebuild' || github.ref_name == 'codex/win-3.2.798-script-cache' || github.ref_name == 'codex/win-3.2.799-script-cache' || github.ref_name == 'codex/win-3.2.800-cache-validation' || github.ref_name == 'codex/win-3.2.801-p0-script-post' || github.ref_name == 'codex/win-3.2.802-dual-engine' || github.ref_name == 'codex/win-3.2.803-cache-write-filter' || github.ref_name == 'codex/win-3.2.797-validation-rebuild' }}
+      validation_rebuild: ${{ github.ref_name == 'codex/win-3.2.795-validation-rebuild' || github.ref_name == 'codex/win-3.2.796-validation-rebuild' || github.ref_name == 'codex/win-3.2.798-script-cache' || github.ref_name == 'codex/win-3.2.799-script-cache' || github.ref_name == 'codex/win-3.2.800-cache-validation' || github.ref_name == 'codex/win-3.2.801-p0-script-post' || github.ref_name == 'codex/win-3.2.802-dual-engine' || github.ref_name == 'codex/win-3.2.803-cache-write-filter' || github.ref_name == 'codex/win-3.2.804-cache-ranges' || github.ref_name == 'codex/win-3.2.797-validation-rebuild' }}
       target_tag: ${{ github.event_name == 'workflow_dispatch' && format('win_{0}', inputs.version) || github.ref_name }}
       baseline_tag: ${{ needs.prepare-release.outputs.baseline_tag }}
       package_scope: ${{ github.event_name == 'workflow_dispatch' && inputs.package_scope || 'full' }}

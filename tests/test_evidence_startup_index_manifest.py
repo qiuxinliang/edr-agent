@@ -14,9 +14,15 @@ def declared(source, context_owner=False):
     # Adjacent C string literals may split an index name from its ON clause.
     source = re.sub(r'"\s*"', "", source)
     # Retirement progress is shared by legacy, mixed and compact stores.
-    # Other context indexes belong to the optional legacy or compact DDL.
-    return {(name, table, (1 if optional else 2)
-             if context_owner and table != "context_retirement_progress" else 0)
+    # Other context indexes belong to legacy (1), compact (2), or owner-range (3) DDL.
+    def layout_for(optional, table):
+        if not context_owner or table == "context_retirement_progress":
+            return 0
+        if table == "compact_context_owner_ranges":
+            return 3
+        return 1 if optional else 2
+
+    return {(name, table, layout_for(optional, table))
             for optional, name, table in declarations.findall(source)}
 
 

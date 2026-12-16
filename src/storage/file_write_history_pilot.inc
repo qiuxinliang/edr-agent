@@ -820,7 +820,7 @@ done:
 /* When the physical scan ends at its row budget, an older committed edge
  * can still contradict a selected sidecar fact. Find these existing links
  * by owner and source, independently of how many other facts were written. */
-static int file_history_check_context_sources(sqlite3 *db, int compact, sqlite3_stmt *link,
+static int file_history_check_context_sources(sqlite3 *db, int format, sqlite3_stmt *link,
     EdrBehaviorRecord *source, const EdrFileWriteHistoryQuery *q, const char *lab_root,
     const char *start_key, const char *creation, int64_t from, uint64_t birth_ns,
     FileHistoryReadRows *result, size_t sidecar_count) {
@@ -837,10 +837,20 @@ static int file_history_check_context_sources(sqlite3 *db, int compact, sqlite3_
       "JOIN context_fact_keys f ON f.id=r.fact_key WHERE c.candidate_id=?2 AND r.source_identity=?3 "
       "UNION SELECT f.fact_id FROM compact_context_refs r JOIN context_fact_keys f ON f.id=r.fact_key "
       "WHERE r.artifact_override=?1)";
+  static const char compact_ranges_sql[] = FILE_HISTORY_CONTEXT_COLUMNS
+      "WHERE fact_id IN (SELECT fact_id FROM candidate_context_refs WHERE artifact_id=?1 "
+      "UNION SELECT f.fact_id FROM context_candidates c JOIN compact_context_refs r ON r.candidate_key=c.id "
+      "JOIN context_fact_keys f ON f.id=r.fact_key WHERE c.candidate_id=?2 AND r.source_identity=?3 "
+      "UNION SELECT f.fact_id FROM compact_context_refs r JOIN context_fact_keys f ON f.id=r.fact_key "
+      "WHERE r.artifact_override=?1 "
+      "UNION SELECT f.fact_id FROM compact_context_owner_ranges g JOIN context_candidates c ON c.candidate_id=?2 "
+      "JOIN context_fact_keys f ON f.id=g.fact_key "
+      "WHERE g.source_identity=?3 AND g.first_candidate_key BETWEEN c.id-255 AND c.id AND g.last_candidate_key>=c.id)";
+  const char *facts_sql = format >= 3 ? compact_ranges_sql : (format ? compact_sql : legacy_sql);
   sqlite3_stmt *owners = NULL, *facts = NULL;
   int rc = sqlite3_prepare_v2(db, owners_sql, -1, &owners, NULL);
   if (rc != SQLITE_OK) goto done;
-  rc = sqlite3_prepare_v2(db, compact ? compact_sql : legacy_sql, -1, &facts, NULL);
+  rc = sqlite3_prepare_v2(db, facts_sql, -1, &facts, NULL);
   if (rc != SQLITE_OK) goto done;
   if (sqlite3_bind_text(owners, 1, q->endpoint_id, -1, SQLITE_STATIC) != SQLITE_OK ||
       sqlite3_bind_text(owners, 2, q->tenant_id, -1, SQLITE_STATIC) != SQLITE_OK ||
@@ -867,7 +877,7 @@ static int file_history_check_context_sources(sqlite3 *db, int compact, sqlite3_
       sqlite3_reset(facts);
       rc = sqlite3_bind_text(facts, 1, artifact, -1, SQLITE_TRANSIENT);
       if (rc != SQLITE_OK) goto done;
-      if (compact) {
+      if (format) {
         unsigned char digest[EDR_SHA256_DIGEST_LEN];
         for (size_t byte = 0u; byte < sizeof(digest); ++byte) {
           unsigned char hi = (unsigned char)origins[i][byte * 2u];
@@ -973,7 +983,7 @@ static int file_history_read_context(const char *primary, const EdrFileWriteHist
   }
   rc = SQLITE_OK;
   if (scan_limited && sidecar_count)
-    rc = file_history_check_context_sources(db, shape.format != 0, link, source, q, lab_root,
+    rc = file_history_check_context_sources(db, shape.format, link, source, q, lab_root,
                                             start_key, creation, from, birth_ns, result, sidecar_count);
 done:
   free(source);

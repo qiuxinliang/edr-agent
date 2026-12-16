@@ -16,6 +16,7 @@
 #include <pthread.h>
 #endif
 
+#include "edr/script_preview.h"
 #include "edr/sha256.h"
 #include "edr/types.h"
 #include "edr/utf8_text.h"
@@ -59,9 +60,14 @@ typedef struct {
   uint64_t first_event_ns, last_event_ns;
   size_t original_len;
   size_t buffered_len;
+  size_t total_ws_bytes;
   char *prefix;
   EdrPs4104Frag *frags;
   EdrPs4104PathProof path;
+  char penult_tail[512];
+  size_t penult_tail_len;
+  char final_tail[512];
+  size_t final_tail_len;
 } EdrPs4104Slot;
 
 typedef struct {
@@ -88,10 +94,13 @@ typedef struct {
   uint64_t first_event_ns, last_event_ns;
   size_t retained_len;
   size_t original_len;
+  size_t total_ws_bytes;
   uint8_t capped_64k;
   uint8_t has_sha256;
   uint16_t omitted_path_bytes;
   char sha256[65];
+  char tail[512];
+  size_t tail_len;
 } EdrPs4104Assembled;
 
 static inline void edr_ps4104_lock(EdrPs4104Reassembler *r) {
@@ -207,12 +216,109 @@ static inline void edr_ps4104_digest(const char *bytes, size_t n,
   edr_sha256_final(&ctx, digest);
 }
 
-static inline int edr_ps4104_ingest_with_evidence(
+static inline size_t edr_ps4104_count_ws(const char *s, size_t n) {
+  size_t ws = 0u;
+  if (!s) return 0u;
+  for (size_t i = 0u; i < n; ++i) {
+    if (edr_script_is_ws((unsigned char)s[i])) ws++;
+  }
+  return ws;
+}
+
+static inline void edr_ps4104_extract_tail(const char *s, size_t n,
+                                           char *tail_out, size_t tail_cap,
+                                           size_t *tail_len) {
+  if (!tail_out || tail_cap == 0u) {
+    if (tail_len) *tail_len = 0u;
+    return;
+  }
+  tail_out[0] = '\0';
+  if (!s || n == 0u || tail_cap < 2u) {
+    if (tail_len) *tail_len = 0u;
+    return;
+  }
+  size_t copy = n < (tail_cap - 1u) ? n : (tail_cap - 1u);
+  size_t start = n - copy;
+  start = edr_script_utf8_ceil(s, n, start);
+  copy = n - start;
+  if (copy > 0u) memcpy(tail_out, s + start, copy);
+  tail_out[copy] = '\0';
+  if (tail_len) *tail_len = copy;
+}
+
+static inline void edr_ps4104_combine_tails(const char *first, size_t first_len,
+                                            const char *second, size_t second_len,
+                                            char *tail_out, size_t tail_cap,
+                                            size_t *tail_len) {
+  if (second_len >= tail_cap - 1u || first_len == 0u) {
+    edr_ps4104_extract_tail(second, second_len, tail_out, tail_cap, tail_len);
+    return;
+  }
+  char combined[1024];
+  size_t total = first_len + second_len;
+  if (total > sizeof(combined)) {
+    size_t trim = total - sizeof(combined);
+    first += trim;
+    first_len -= trim;
+    total = sizeof(combined);
+  }
+  if (first_len > 0u) memcpy(combined, first, first_len);
+  if (second_len > 0u) memcpy(combined + first_len, second, second_len);
+  edr_ps4104_extract_tail(combined, total, tail_out, tail_cap, tail_len);
+}
+
+static inline void edr_ps4104_xml_scan_ws_and_tail(const char *p, const char *end,
+                                                   size_t *out_ws_bytes,
+                                                   char *tail_out, size_t tail_cap,
+                                                   size_t *tail_len) {
+  size_t ws = 0u;
+  char ring[512];
+  const size_t ring_cap = sizeof(ring);
+  size_t ring_pos = 0u, ring_total = 0u;
+  while (p < end) {
+    char c = *p++;
+    size_t rem = (size_t)(end - p);
+    if (c == '&') {
+      if (rem >= 4u && memcmp(p, "amp;", 4u) == 0) { c = '&'; p += 4u; }
+      else if (rem >= 3u && memcmp(p, "lt;", 3u) == 0) { c = '<'; p += 3u; }
+      else if (rem >= 3u && memcmp(p, "gt;", 3u) == 0) { c = '>'; p += 3u; }
+      else if (rem >= 5u && memcmp(p, "quot;", 5u) == 0) { c = '"'; p += 5u; }
+      else if (rem >= 5u && memcmp(p, "apos;", 5u) == 0) { c = '\''; p += 5u; }
+    }
+    if (edr_script_is_ws((unsigned char)c)) ws++;
+    ring[ring_pos] = c;
+    ring_pos = (ring_pos + 1u) % ring_cap;
+    ring_total++;
+  }
+  if (out_ws_bytes) *out_ws_bytes = ws;
+  if (tail_out && tail_cap > 0u) {
+    size_t avail = ring_total < ring_cap ? ring_total : ring_cap;
+    size_t copy = avail < (tail_cap - 1u) ? avail : (tail_cap - 1u);
+    size_t start = (ring_pos + ring_cap - copy) % ring_cap;
+    for (size_t i = 0u; i < copy; ++i) {
+      tail_out[i] = ring[(start + i) % ring_cap];
+    }
+    size_t aligned = edr_script_utf8_ceil(tail_out, copy, 0u);
+    if (aligned > 0u && aligned < copy) {
+      memmove(tail_out, tail_out + aligned, copy - aligned);
+      copy -= aligned;
+    } else if (aligned >= copy) {
+      copy = 0u;
+    }
+    tail_out[copy] = '\0';
+    if (tail_len) *tail_len = copy;
+  } else if (tail_len) {
+    *tail_len = 0u;
+  }
+}
+
+static inline int edr_ps4104_ingest_with_evidence_ext(
     EdrPs4104Reassembler *r, const EdrPs4104Source *source,
     const char *script_block_id, uint32_t msg_num,
     uint32_t msg_total, const char *frag_text, size_t frag_len,
     size_t frag_original_len, uint64_t now_ns, const EdrPs4104PathProof *path,
-    const uint8_t *full_digest, uint64_t event_ns, EdrPs4104Assembled *out) {
+    const uint8_t *full_digest, uint64_t event_ns, size_t frag_ws_bytes,
+    const char *frag_tail, size_t frag_tail_len, EdrPs4104Assembled *out) {
   if (!out || !path) return -1;
   memset(out, 0, sizeof(*out));
   if (!frag_text && frag_len) return -1;
@@ -226,6 +332,16 @@ static inline int edr_ps4104_ingest_with_evidence(
                             ? frag_len
                             : edr_ps4104_utf8_floor(frag_text, EDR_PS4104_MAX_BYTES);
     out->original_len = frag_original_len;
+    out->total_ws_bytes = (frag_ws_bytes != SIZE_MAX)
+                              ? frag_ws_bytes
+                              : edr_ps4104_count_ws(frag_text, frag_len);
+    if (frag_tail && frag_tail_len > 0u) {
+      edr_ps4104_extract_tail(frag_tail, frag_tail_len, out->tail,
+                              sizeof(out->tail), &out->tail_len);
+    } else {
+      edr_ps4104_extract_tail(frag_text, frag_len, out->tail,
+                              sizeof(out->tail), &out->tail_len);
+    }
     out->capped_64k = (frag_original_len > EDR_PS4104_MAX_BYTES) ? 1u : 0u;
     if (path->ambiguous) out->omitted_path_bytes = path->bytes;
     return 1;
@@ -352,6 +468,9 @@ lookup:
     return 0;
   }
   if (frag_original_len > SIZE_MAX - slot->original_len) goto conflict;
+  size_t actual_ws = (frag_ws_bytes != SIZE_MAX)
+                         ? frag_ws_bytes
+                         : edr_ps4104_count_ws(frag_text, frag_len);
   size_t tail = slot->buffered_len - pos;
   if (tail > room - keep) tail = room - keep;
   size_t size = pos + keep + tail;
@@ -368,6 +487,24 @@ lookup:
   slot->prefix[size] = '\0';
   slot->buffered_len = size;
   slot->original_len += frag_original_len;
+  slot->total_ws_bytes += actual_ws;
+  if (msg_num == slot->message_total) {
+    if (frag_tail && frag_tail_len > 0u) {
+      edr_ps4104_extract_tail(frag_tail, frag_tail_len, slot->final_tail,
+                              sizeof(slot->final_tail), &slot->final_tail_len);
+    } else {
+      edr_ps4104_extract_tail(frag_text, frag_len, slot->final_tail,
+                              sizeof(slot->final_tail), &slot->final_tail_len);
+    }
+  } else if (slot->message_total > 1u && msg_num == slot->message_total - 1u) {
+    if (frag_tail && frag_tail_len > 0u) {
+      edr_ps4104_extract_tail(frag_tail, frag_tail_len, slot->penult_tail,
+                              sizeof(slot->penult_tail), &slot->penult_tail_len);
+    } else {
+      edr_ps4104_extract_tail(frag_text, frag_len, slot->penult_tail,
+                              sizeof(slot->penult_tail), &slot->penult_tail_len);
+    }
+  }
   frag->original_len = frag_original_len;
   if (full_digest) {
     memcpy(frag->digest, full_digest, sizeof(frag->digest));
@@ -390,6 +527,15 @@ lookup:
   out->last_event_ns = slot->last_event_ns;
   out->retained_len = size;
   out->original_len = slot->original_len;
+  out->total_ws_bytes = slot->total_ws_bytes;
+  if (!out->capped_64k) {
+    edr_ps4104_extract_tail(slot->prefix, size, out->tail,
+                            sizeof(out->tail), &out->tail_len);
+  } else {
+    edr_ps4104_combine_tails(slot->penult_tail, slot->penult_tail_len,
+                             slot->final_tail, slot->final_tail_len,
+                             out->tail, sizeof(out->tail), &out->tail_len);
+  }
   if (slot->path.ambiguous) out->omitted_path_bytes = slot->path.bytes;
   slot->prefix = NULL;
   edr_ps4104_slot_free_contents(slot);
@@ -403,6 +549,18 @@ conflict:
   slot->conflicted = 1u;
   edr_ps4104_unlock(r);
   return -2;
+}
+
+static inline int edr_ps4104_ingest_with_evidence(
+    EdrPs4104Reassembler *r, const EdrPs4104Source *source,
+    const char *script_block_id, uint32_t msg_num,
+    uint32_t msg_total, const char *frag_text, size_t frag_len,
+    size_t frag_original_len, uint64_t now_ns, const EdrPs4104PathProof *path,
+    const uint8_t *full_digest, uint64_t event_ns, EdrPs4104Assembled *out) {
+  return edr_ps4104_ingest_with_evidence_ext(
+      r, source, script_block_id, msg_num, msg_total, frag_text, frag_len,
+      frag_original_len, now_ns, path, full_digest, event_ns, SIZE_MAX,
+      NULL, 0u, out);
 }
 
 static inline int edr_ps4104_reassembler_ingest(
@@ -555,7 +713,30 @@ static inline int edr_ps4104_build_slot(
         assembled->has_sha256 || assembled->retained_len == assembled->original_len
             ? "full" : "retained");
     (void)edr_collector_slot_append_kv(slot, "source_truncated", "1");
+    if (assembled->original_len >= 512u && assembled->original_len > 0u) {
+      unsigned ws_pct = (unsigned)((assembled->total_ws_bytes * 100u) / assembled->original_len);
+      if (ws_pct >= 50u) {
+        char pct_buf[16];
+        (void)snprintf(pct_buf, sizeof(pct_buf), "%u", ws_pct);
+        (void)edr_collector_slot_append_kv(slot, "script_ws_padding", "1");
+        (void)edr_collector_slot_append_kv(slot, "script_ws_pct", pct_buf);
+      }
+    }
     used = strnlen((const char *)slot->data, sizeof(slot->data)) + reserved;
+    size_t tail_avail = (used + 32u < sizeof(slot->data))
+                            ? (sizeof(slot->data) - used - 32u)
+                            : 0u;
+    size_t tail_budget = tail_avail / 3u;
+    if (tail_budget > 384u) tail_budget = 384u;
+    if (assembled->tail_len > 0u && tail_budget >= 32u) {
+      char tail_fmt[385];
+      if (edr_script_tail_format(assembled->tail, assembled->tail_len,
+                                 tail_fmt, tail_budget + 1u) > 0u &&
+          tail_fmt[0]) {
+        (void)edr_collector_slot_append_kv(slot, "script_tail", tail_fmt);
+        used = strnlen((const char *)slot->data, sizeof(slot->data)) + reserved;
+      }
+    }
   }
 
   size_t avail = (used + 16u < sizeof(slot->data))
@@ -657,11 +838,19 @@ static inline int edr_ps4104_process_xml(EdrPs4104Reassembler *r,
         return -2;
     }
     size_t avail_in_stack = strlen(stack_text);
+    size_t single_ws = SIZE_MAX, single_tail_len = 0u;
+    char single_tail[512];
+    const char *single_tail_ptr = NULL;
     if (decoded_len >= sizeof(stack_text)) {
       avail_in_stack = edr_ps4104_utf8_floor(stack_text, avail_in_stack);
+      edr_ps4104_xml_scan_ws_and_tail(raw_start, raw_end, &single_ws,
+                                      single_tail, sizeof(single_tail),
+                                      &single_tail_len);
+      single_tail_ptr = single_tail;
     }
-    int rc = edr_ps4104_ingest_with_evidence(r, &source, sb_id, msg_num, msg_tot,
-        stack_text, avail_in_stack, decoded_len, now_ns, &path_proof, NULL, event_ns, &assembled);
+    int rc = edr_ps4104_ingest_with_evidence_ext(r, &source, sb_id, msg_num, msg_tot,
+        stack_text, avail_in_stack, decoded_len, now_ns, &path_proof, NULL, event_ns,
+        single_ws, single_tail_ptr, single_tail_len, &assembled);
     if (rc != 1) return rc;
     if (decoded_len >= sizeof(stack_text)) {
       edr_ps4104_sha256_xml_span(raw_start, raw_end, assembled.sha256);
@@ -710,10 +899,19 @@ static inline int edr_ps4104_process_xml(EdrPs4104Reassembler *r,
     frag_len = cap;
   }
   uint8_t full_digest[EDR_SHA256_DIGEST_LEN];
-  if (frag_len < decoded_len) edr_ps4104_xml_digest(raw_start, raw_end, full_digest);
-  int rc = edr_ps4104_ingest_with_evidence(r, &source, sb_id, msg_num, msg_tot,
+  size_t frag_ws = SIZE_MAX, frag_tail_len = 0u;
+  char frag_tail[512];
+  const char *frag_tail_ptr = NULL;
+  if (frag_len < decoded_len) {
+    edr_ps4104_xml_digest(raw_start, raw_end, full_digest);
+    edr_ps4104_xml_scan_ws_and_tail(raw_start, raw_end, &frag_ws,
+                                    frag_tail, sizeof(frag_tail), &frag_tail_len);
+    frag_tail_ptr = frag_tail;
+  }
+  int rc = edr_ps4104_ingest_with_evidence_ext(r, &source, sb_id, msg_num, msg_tot,
       frag_ptr, frag_len, decoded_len, now_ns, &path_proof,
-      frag_len < decoded_len ? full_digest : NULL, event_ns, &assembled);
+      frag_len < decoded_len ? full_digest : NULL, event_ns,
+      frag_ws, frag_tail_ptr, frag_tail_len, &assembled);
   free(heap_frag);
   if (rc == 1) {
     int complete = assembled.first_event_ns && assembled.last_event_ns == timestamp_ns &&

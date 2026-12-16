@@ -10610,7 +10610,7 @@ static void test_reject_committed_wal_format(const char *entry) {
   assert(sqlite3_wal_checkpoint_v2(db, NULL, SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL) == SQLITE_OK);
   uint8_t main_before[32], wal_before[32], after[32];
   long main_size = rejected_format_file_digest(path, main_before);
-  compact_exec(db, "BEGIN;INSERT INTO retained VALUES(42);PRAGMA user_version=6;COMMIT;");
+  compact_exec(db, "BEGIN;INSERT INTO retained VALUES(42);PRAGMA user_version=8;COMMIT;");
   assert(sqlite3_close(db) == SQLITE_OK);
   assert(main_size > 0 && rejected_format_file_digest(path, after) == main_size);
   assert(!memcmp(main_before, after, sizeof(after)));
@@ -10623,12 +10623,12 @@ static void test_reject_committed_wal_format(const char *entry) {
     EdrEvidenceCacheStatus status;
     assert(edr_local_evidence_cache_open(path, 32, 24) == -1);
     edr_local_evidence_cache_get_status(&status);
-    assert(!status.db_open && !strcmp(status.last_error, "unsupported evidence cache format 6"));
+    assert(!status.db_open && !strcmp(status.last_error, "unsupported evidence cache format 8"));
   } else {
     assert(!strcmp(entry, "migrate"));
     EdrEvidenceMigrationResult result;
     assert(edr_local_evidence_cache_migrate(path, 32, 2000, NULL, NULL, &result) == -1);
-    assert(!result.complete && !result.moved_refs && result.format == 6 && strstr(result.error, "unsupported"));
+    assert(!result.complete && !result.moved_refs && result.format == 8 && strstr(result.error, "unsupported"));
   }
   long wal_after = rejected_format_file_digest(wal, after);
   int wal_equal = wal_after == wal_size && !memcmp(wal_before, after, sizeof(after));
@@ -10639,7 +10639,7 @@ static void test_reject_committed_wal_format(const char *entry) {
   fflush(stdout);
   assert(main_equal && wal_equal);
   assert(sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK);
-  assert(compact_scalar(db, "PRAGMA user_version") == 6 && compact_scalar(db, "SELECT id FROM retained") == 42);
+  assert(compact_scalar(db, "PRAGMA user_version") == 8 && compact_scalar(db, "SELECT id FROM retained") == 42);
   assert(sqlite3_close(db) == SQLITE_OK);
   cleanup_test_sqlite_path(path);
 }
@@ -21246,6 +21246,320 @@ static void test_context_confirmed_rollback(void) {
     cleanup_test_sqlite_path(db);
   }
 }
+static void compact_assert_no_range_scan(sqlite3 *db, const char *sql) {
+  char *eqp = sqlite3_mprintf("EXPLAIN QUERY PLAN %s", sql);
+  sqlite3_stmt *st = NULL;
+  assert(eqp && sqlite3_prepare_v2(db, eqp, -1, &st, NULL) == SQLITE_OK);
+  int step;
+  while ((step = sqlite3_step(st)) == SQLITE_ROW) {
+    const char *detail = (const char *)sqlite3_column_text(st, 3);
+    assert(detail);
+    if (strstr(detail, "SCAN compact_context_owner_ranges") ||
+        strstr(detail, "SCAN TABLE compact_context_owner_ranges")) {
+      fprintf(stderr, "unexpected full table scan in plan: %s\nSQL: %s\n", detail, sql);
+      assert(0);
+    }
+  }
+  assert(step == SQLITE_DONE);
+  sqlite3_finalize(st);
+  sqlite3_free(eqp);
+}
+
+static void test_owner_ranges_dual_phase2_and_sliced_retirement(void) {
+  char path[512];
+  sqlite3 *db = NULL;
+  EdrContextStore store;
+  EdrContextWriter writer;
+  EdrContextRetirement out;
+  assert(make_test_sqlite_path(path, sizeof(path)) == 0);
+  assert(test_open_legacy_context(path, 32, 1) == 0);
+  edr_local_evidence_cache_close();
+  assert(sqlite3_open(path, &db) == SQLITE_OK);
+  assert(edr_context_store_open(&store, db) == 0);
+  assert(edr_context_store_begin_owner_ranges(&store) == 0);
+  assert(compact_scalar(db, "PRAGMA user_version") == 6);
+
+  /* Case 1: Dual concurrent phase=2 retirement splitting inside shared range [10, 20]. */
+  for (unsigned i = 1; i <= 20; ++i) {
+    char id[32];
+    snprintf(id, sizeof(id), "writer-%u", i);
+    retention_group_fixture(db, id, 1, (int64_t)i, (int64_t)i, (int64_t)(i + 10));
+  }
+  compact_exec(db,
+      "INSERT INTO context_facts(fact_id,endpoint_id,tenant_id,manifest_template_json,created_ns,updated_ns) "
+      "VALUES('f-prefix','retention-endpoint','retention-tenant','{}',1,1);"
+      "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<20) "
+      "INSERT INTO context_facts(fact_id,endpoint_id,tenant_id,manifest_template_json,created_ns,updated_ns) "
+      "SELECT printf('f-shared-%02d',x),'retention-endpoint','retention-tenant','{}',1,1 FROM n;");
+  char fact_ids[20][16];
+  for (unsigned k = 0; k < 20; ++k) {
+    snprintf(fact_ids[k], sizeof(fact_ids[k]), "f-shared-%02u", k + 1u);
+  }
+  compact_exec(db, "BEGIN IMMEDIATE;");
+  assert(edr_context_writer_open(&store, &writer, 0) == 0);
+  for (unsigned i = 1; i <= 9; ++i) {
+    assert(context_writer_fixture_put(&writer, i, 10, "f-prefix") == 0);
+  }
+  for (unsigned k = 0; k < 20; ++k) {
+    for (unsigned i = 10; i <= 20; ++i) {
+      assert(context_writer_fixture_put(&writer, i, 11u + k, fact_ids[k]) == 0);
+    }
+  }
+  assert(edr_context_writer_flush(&writer) == 0);
+  edr_context_writer_close(&writer);
+  compact_exec(db, "COMMIT;");
+  assert(compact_scalar(db, "SELECT COUNT(*) FROM compact_context_owner_ranges WHERE first_candidate_key=10 AND last_candidate_key=20") == 20);
+
+  /* Advance both writer-13 and writer-17 to phase=2 before draining either. */
+  const char *dual_targets[2] = {"writer-13", "writer-17"};
+  for (int t = 0; t < 2; ++t) {
+    unsigned turns = 0;
+    while (compact_scalar(db, t == 0
+        ? "SELECT COUNT(*) FROM context_retirement_progress WHERE candidate_id='writer-13' AND phase=2"
+        : "SELECT COUNT(*) FROM context_retirement_progress WHERE candidate_id='writer-17' AND phase=2") == 0) {
+      assert(++turns < 64);
+      compact_exec(db, "BEGIN IMMEDIATE;");
+      int rc = edr_context_store_retire_candidate(&store, dual_targets[t], 1, 8u, 4096000u, NULL, NULL, &out);
+      if (rc != 2) fprintf(stderr, "dual phase1 rc=%d err=%s\n", rc, store.error);
+      assert(rc == 2);
+      compact_exec(db, "COMMIT;");
+    }
+  }
+  assert(compact_scalar(db, "PRAGMA user_version") == 7);
+  assert(compact_scalar(db, "SELECT COUNT(*) FROM context_retirement_progress WHERE phase=2") == 2);
+
+  for (int t = 0; t < 2; ++t) {
+    unsigned turns = 0;
+    int rc;
+    do {
+      assert(++turns < 128);
+      compact_exec(db, "BEGIN IMMEDIATE;");
+      rc = edr_context_store_retire_candidate(&store, dual_targets[t], 0, 8u, 4096000u, NULL, NULL, &out);
+      if (rc < 0) fprintf(stderr, "dual phase2 err=%s\n", store.error);
+      assert(rc == 0 || rc == 2);
+      compact_exec(db, "COMMIT;");
+    } while (rc == 2);
+  }
+  assert(compact_scalar(db, "PRAGMA user_version") == 6);
+  assert(compact_scalar(db, "SELECT COUNT(*) FROM context_retirement_progress") == 0);
+  assert(compact_scalar(db, "SELECT COUNT(*) FROM pragma_foreign_key_check") == 0);
+  assert(compact_scalar(db, "SELECT COUNT(*) FROM context_reference_projection WHERE candidate_id IN('writer-13','writer-17')") == 0);
+  assert(compact_scalar(db, "SELECT COUNT(*) FROM context_reference_projection WHERE fact_id LIKE 'f-shared-%'") == 180);
+  assert(sqlite3_close(db) == SQLITE_OK);
+  cleanup_test_sqlite_path(path);
+
+  /* Case 3a: Dense 1,100-fact sliced Phase-1/Phase-2 retirement on format=3. */
+  assert(make_test_sqlite_path(path, sizeof(path)) == 0);
+  assert(test_open_legacy_context(path, 32, 1) == 0);
+  edr_local_evidence_cache_close();
+  assert(sqlite3_open(path, &db) == SQLITE_OK);
+  assert(edr_context_store_open(&store, db) == 0);
+  assert(edr_context_store_begin_owner_ranges(&store) == 0);
+  const unsigned dense_owners = 10u;
+  const unsigned dense_facts = 1100u;
+  for (unsigned i = 0; i < dense_owners; ++i) {
+    char id[32];
+    snprintf(id, sizeof(id), "writer-%u", i);
+    retention_group_fixture(db, id, 1, (int64_t)i + 1, 100, 200);
+  }
+  compact_exec(db, "BEGIN IMMEDIATE;"
+      "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1100) "
+      "INSERT INTO context_facts(fact_id,endpoint_id,tenant_id,manifest_template_json,created_ns,updated_ns) "
+      "SELECT printf('dense-fact-%04d',x),'retention-endpoint','retention-tenant','{}',1,1 FROM n;"
+      "COMMIT;");
+  compact_exec(db, "BEGIN IMMEDIATE;");
+  assert(edr_context_writer_open(&store, &writer, 0) == 0);
+  for (unsigned f = 1; f <= dense_facts; ++f) {
+    char fact[32];
+    snprintf(fact, sizeof(fact), "dense-fact-%04u", f);
+    for (unsigned i = 0; i < dense_owners; ++i) {
+      assert(context_writer_fixture_put(&writer, i, f, fact) == 0);
+    }
+  }
+  assert(edr_context_writer_flush(&writer) == 0);
+  edr_context_writer_close(&writer);
+  compact_exec(db, "COMMIT;");
+  assert(compact_scalar(db, "SELECT COUNT(*) FROM compact_context_owner_ranges") == (sqlite3_int64)dense_facts);
+  assert(compact_scalar(db, "SELECT COUNT(*) FROM compact_context_refs") == 0);
+
+  unsigned turns = 0, progressed_turns = 0;
+  int rc;
+  do {
+    assert(++turns < 256);
+    compact_exec(db, "BEGIN IMMEDIATE;");
+    rc = edr_context_store_retire_candidate(&store, "writer-5", 1, 64u, 4096000u, NULL, NULL, &out);
+    assert(rc == 0 || rc == 2);
+    if (out.progressed > 0) ++progressed_turns;
+    assert(out.work_rows <= 64u);
+    compact_exec(db, "COMMIT;");
+  } while (rc == 2);
+  assert(turns > 10u && progressed_turns > 10u);
+  assert(compact_scalar(db, "PRAGMA user_version") == 6);
+  assert(compact_scalar(db, "SELECT COUNT(*) FROM context_retirement_progress") == 0);
+  assert(compact_scalar(db, "SELECT COUNT(*) FROM context_reference_projection WHERE candidate_id='writer-5'") == 0);
+  assert(compact_scalar(db, "SELECT COUNT(*) FROM context_reference_projection") == (sqlite3_int64)((dense_owners - 1u) * dense_facts));
+
+  /* Micro-case: duplicate overlapping compact_context_owner_ranges with same fact_key
+   * must be rejected by Phase-1 streaming retirement (fk <= cursor). */
+  compact_exec(db,
+      "INSERT INTO compact_context_owner_ranges(first_candidate_key,last_candidate_key,fact_key,source_identity,created_ns) "
+      "VALUES(2,4,1,zeroblob(32),1);");
+  compact_exec(db, "BEGIN IMMEDIATE;");
+  rc = edr_context_store_retire_candidate(&store, "writer-1", 1, 64u, 4096000u, NULL, NULL, &out);
+  assert(rc < 0 && strstr(store.error, "retirement fact dictionary identity invalid"));
+  compact_exec(db, "ROLLBACK;");
+
+  assert(sqlite3_close(db) == SQLITE_OK);
+  cleanup_test_sqlite_path(path);
+  printf("owner_ranges_retire dual_phase2=1 dense_facts=%u turns=%u\n", dense_facts, turns);
+}
+
+static void test_owner_ranges_adversarial_contracts(void) {
+  char path[512];
+  sqlite3 *db = NULL;
+  EdrContextStore store;
+  EdrContextWriter writer;
+
+  /* Case 4: Alert-protected left endpoint + pressure middle split + replay + EXPLAIN QUERY PLAN. */
+  assert(make_test_sqlite_path(path, sizeof(path)) == 0);
+  assert(test_open_legacy_context(path, 32, 1) == 0);
+  edr_local_evidence_cache_close();
+  assert(sqlite3_open(path, &db) == SQLITE_OK);
+  assert(edr_context_store_open(&store, db) == 0);
+  assert(edr_context_store_begin_owner_ranges(&store) == 0);
+  for (unsigned i = 0; i < 6; ++i) {
+    if (i == 2) continue; /* writer-2 is an orphan inside the contiguous [1,6] range */
+    char id[32];
+    snprintf(id, sizeof(id), "writer-%u", i);
+    retention_group_fixture(db, id, 1, (int64_t)(i + 1), 50, 100);
+  }
+  compact_exec(db, "UPDATE p0_candidates SET alert_context_protect_until_active_ms=999999999 WHERE candidate_id IN('writer-0','writer-4');");
+  context_writer_fact_fixture(db, "f-bulk");
+  context_writer_fact_fixture(db, "f-new");
+  compact_exec(db, "BEGIN IMMEDIATE;");
+  assert(edr_context_writer_open(&store, &writer, 0) == 0);
+  for (unsigned i = 0; i < 6; ++i) {
+    if (context_writer_fixture_put(&writer, i, 1, "f-bulk") != 0) {
+      fprintf(stderr, "case4 put i=%u err=%s\n", i, store.error);
+      assert(0);
+    }
+  }
+  assert(edr_context_writer_flush(&writer) == 0);
+  edr_context_writer_close(&writer);
+  compact_exec(db, "COMMIT;");
+  assert(compact_scalar(db, "SELECT COUNT(*) FROM compact_context_owner_ranges WHERE first_candidate_key=1 AND last_candidate_key=6") == 1);
+
+  unsigned removed = 0, facts_removed = 0;
+  assert(edr_context_store_evict(&store, 1, 10u, &removed, &facts_removed) == 0);
+  assert(removed == 1u && facts_removed == 0u);
+  assert(compact_scalar(db, "SELECT COUNT(*) FROM context_reference_projection WHERE candidate_id='writer-2'") == 0);
+  assert(compact_scalar(db, "SELECT COUNT(*) FROM context_reference_projection WHERE candidate_id IN('writer-0','writer-1','writer-3','writer-4','writer-5') AND fact_id='f-bulk'") == 5);
+
+  /* Replay update on writer-3 inside surviving [4, 6] range (layout_kind=2), negative & positive. */
+  compact_exec(db, "BEGIN IMMEDIATE;");
+  assert(edr_context_writer_open(&store, &writer, 0) == 0);
+  writer.expected_fact = "f-wrong";
+  assert(context_writer_fixture_put(&writer, 3, 1, "f-new") < 0);
+  edr_context_writer_close(&writer);
+  compact_exec(db, "ROLLBACK;");
+
+  compact_exec(db, "BEGIN IMMEDIATE;");
+  assert(edr_context_writer_open(&store, &writer, 0) == 0);
+  writer.expected_fact = "f-bulk";
+  if (context_writer_fixture_put(&writer, 3, 1, "f-new") != 0) {
+    fprintf(stderr, "case4 replay err=%s\n", store.error);
+    assert(0);
+  }
+  assert(edr_context_writer_flush(&writer) == 0);
+  edr_context_writer_close(&writer);
+  compact_exec(db, "COMMIT;");
+  assert(compact_scalar(db, "SELECT COUNT(*) FROM context_reference_projection WHERE candidate_id='writer-3' AND fact_id='f-new'") == 1);
+  assert(compact_scalar(db, "SELECT COUNT(*) FROM context_reference_projection WHERE fact_id='f-bulk'") == 4);
+
+  /* Micro-case: cross-range R1(source=1,f-bulk) vs R2(source=2,f-other) replay must
+   * reject updating (writer-4, source=1) to f-other in writer_split_and_upsert_singleton. */
+  context_writer_fact_fixture(db, "f-other");
+  compact_exec(db, "BEGIN IMMEDIATE;");
+  assert(edr_context_writer_open(&store, &writer, 0) == 0);
+  assert(context_writer_fixture_put(&writer, 4, 2, "f-other") == 0);
+  assert(context_writer_fixture_put(&writer, 5, 2, "f-other") == 0);
+  assert(edr_context_writer_flush(&writer) == 0);
+  edr_context_writer_close(&writer);
+  compact_exec(db, "COMMIT;");
+  compact_exec(db, "BEGIN IMMEDIATE;");
+  assert(edr_context_writer_open(&store, &writer, 0) == 0);
+  writer.expected_fact = "f-bulk";
+  assert(context_writer_fixture_put(&writer, 4, 1, "f-other") < 0);
+  assert(!strcmp(store.error, "compact context fact overlaps owner range"));
+  edr_context_writer_close(&writer);
+  compact_exec(db, "ROLLBACK;");
+  assert(compact_scalar(db, "SELECT COUNT(*) FROM compact_context_owner_ranges") == 3);
+
+  /* Verify EXPLAIN QUERY PLAN uses indexed seeks/lookups (no SCAN compact_context_owner_ranges). */
+  compact_assert_no_range_scan(db, "SELECT * FROM context_reference_projection WHERE candidate_id='writer-0'");
+  compact_assert_no_range_scan(db, "SELECT * FROM context_reference_projection WHERE fact_id='f-bulk'");
+  compact_assert_no_range_scan(db,
+      "SELECT c.candidate_id,f.fact_id,0,2 FROM compact_context_owner_ranges g "
+      "JOIN context_candidates c ON c.id BETWEEN g.first_candidate_key AND g.last_candidate_key "
+      "JOIN context_fact_keys f ON f.id=g.fact_key WHERE g.source_identity=zeroblob(32) AND c.id=1");
+  compact_assert_no_range_scan(db,
+      "SELECT 1 FROM context_candidates c JOIN compact_context_owner_ranges g "
+      "ON g.first_candidate_key BETWEEN c.id-255 AND c.id AND g.last_candidate_key>=c.id "
+      "LEFT JOIN context_fact_keys f ON f.id=g.fact_key WHERE c.candidate_id='writer-0' AND f.id IS NULL LIMIT 1");
+  assert(sqlite3_close(db) == SQLITE_OK);
+  cleanup_test_sqlite_path(path);
+
+  /* Case 3b: Real alert window query + duplicate (compact_context_refs + owner_ranges) integrity detection. */
+  EdrBehaviorRecord *r = calloc(1, sizeof(*r));
+  assert(r && make_test_sqlite_path(path, sizeof(path)) == 0);
+  test_setenv("EDR_EVIDENCE_CONTEXT_WINDOW_S", "45");
+  test_setenv("EDR_EVIDENCE_OWNER_RANGES", "1");
+  dense_range_tick(-45 * DENSE_SEC);
+  assert(edr_local_evidence_cache_open(path, 32, 24) == 0);
+  dense_range_write(r, 0, 0);
+  db = edr_local_evidence_cache_test_sqlite_connection();
+  assert(compact_scalar(db, "PRAGMA user_version") == 6);
+  assert(compact_scalar(db, "SELECT COUNT(*) FROM compact_context_owner_ranges") > 0);
+  edr_local_evidence_cache_close();
+
+  dense_range_tick(46 * DENSE_SEC);
+  assert(edr_local_evidence_cache_open(path, 32, 24) == 0);
+  db = edr_local_evidence_cache_test_sqlite_connection();
+  init_floor_parent(r, DENSE_BASE - 90 * DENSE_SEC);
+  EdrAlertWindowQuery q = {0};
+  q.kind = "network";
+  q.tenant_id = r->tenant_id;
+  q.endpoint_id = r->endpoint_id;
+  q.pid = r->pid;
+  q.process_start_key = r->process_start_key;
+  q.process_creation_filetime_100ns = r->process_creation_filetime_100ns;
+  q.from_ns = DENSE_BASE - 46 * DENSE_SEC;
+  q.until_ns = DENSE_BASE + 46 * DENSE_SEC;
+  q.expires_unix_ms = q.until_ns / DENSE_MS + 30000;
+  q.max_bytes = 8192;
+  q.limit = 50;
+  q.source_event_id = "range-write-00";
+  q.alert_id = "range-write-00";
+  q.source_time_ns = DENSE_BASE;
+  char answer[8193];
+  assert(edr_local_evidence_cache_query_alert_window_json(&q, answer, sizeof(answer)) == 0);
+  compact_exec(db,
+      "INSERT INTO compact_context_refs(candidate_key,fact_key,source_identity,created_ns,upload_status,minio_key) "
+      "SELECT c.id,g.fact_key,g.source_identity,g.created_ns,'local_manifest','' "
+      "FROM p0_candidates p JOIN context_candidates c ON c.candidate_id=p.candidate_id "
+      "JOIN compact_context_owner_ranges g ON g.first_candidate_key BETWEEN c.id-255 AND c.id AND g.last_candidate_key>=c.id "
+      "WHERE p.event_time_ns=1750061200000000101 LIMIT 1;");
+  assert(edr_local_evidence_cache_query_alert_window_json(&q, answer, sizeof(answer)) == EDR_PARENT_CONTEXT_ERROR_INTEGRITY);
+  edr_local_evidence_cache_close();
+  test_unsetenv("EDR_EVIDENCE_OWNER_RANGES");
+  test_unsetenv("EDR_EVIDENCE_CONTEXT_WINDOW_S");
+  edr_local_evidence_cache_test_set_retention_monotonic_ms(-1);
+  edr_local_evidence_cache_test_set_now_unix_ns(0);
+  s_test_monotonic_ns = UINT64_C(1000000000);
+  cleanup_test_sqlite_path(path);
+  free(r);
+  puts("owner_ranges_adversarial left_split=1 replay=1 eqp_indexed=1 dup_integrity=1");
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -21663,6 +21977,8 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("context", test_context_transfer_snapshot(0));
   RUN_CACHE_CASE("context", test_context_transfer_snapshot(1));
   RUN_CACHE_CASE("context", test_context_writer_transaction_reuse());
+  RUN_CACHE_CASE("context", test_owner_ranges_adversarial_contracts());
+  RUN_CACHE_CASE("retention", test_owner_ranges_dual_phase2_and_sliced_retirement());
   RUN_CACHE_CASE("context", test_accounting_generation_reopen());
   RUN_CACHE_CASE("context", test_window_entry_order_and_recovery(1));
   RUN_CACHE_CASE("context", test_candidate_state_read_once());
