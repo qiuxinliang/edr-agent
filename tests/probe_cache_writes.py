@@ -26,9 +26,11 @@ def check(ok, cause):
         raise ValueError(cause)
 
 
-def run(exe, work, profile, engine, base, recall=False):
+def run(exe, work, profile, engine, base, recall=False, owner_ranges=False):
     command = [exe, "--history-vfs-read" if recall else "--history-vfs", profile, engine, str(base)]
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("EDR_")}
+    if owner_ranges:
+        env["EDR_EVIDENCE_OWNER_RANGES"] = "1"
     result = subprocess.run(command, env=env, cwd=work, capture_output=True, timeout=180,
                             text=True, errors="replace")
     if result.returncode:
@@ -64,33 +66,55 @@ def closed(work):
     return db
 
 
-def prior_membership(db, high):
+def prior_membership(db, high, range_high):
     # Never accept an equal row count with a different member or deadline.
     digest = hashlib.sha256()
-    for sql, args in [
+    has_ranges = bool(db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='compact_context_owner_ranges'").fetchone())
+    queries = [
         ("SELECT id,candidate_id,tenant_id,endpoint_id,pid,process_start_key,"
          "process_creation_filetime_100ns,event_time_ns,context_post_until_ns "
          "FROM p0_candidates ORDER BY id", ()),
         ("SELECT r.*,c.candidate_id,f.fact_id FROM compact_context_refs r "
          "JOIN context_candidates c ON c.id=r.candidate_key "
          "JOIN context_fact_keys f ON f.id=r.fact_key WHERE r.id<=? ORDER BY r.id", (high,)),
-    ]:
+    ]
+    if has_ranges:
+        queries.append((
+            "SELECT g.id,g.first_candidate_key,g.last_candidate_key,f.fact_id,hex(g.source_identity),g.created_ns "
+            "FROM compact_context_owner_ranges g JOIN context_fact_keys f ON f.id=g.fact_key "
+            "WHERE g.id<=? ORDER BY g.id", (range_high,)))
+    for sql, args in queries:
         for row in db.execute(sql, args):
             digest.update(repr(row).encode("utf-8"))
     return digest.digest()
+
+
+def projection_snapshot(db):
+    return set(db.execute(
+        "SELECT artifact_id,candidate_id,fact_id,created_ns FROM context_reference_projection"))
 
 
 def attribute(work, data, work_wal, pages):
     with closing(closed(work)) as db:
         check(db.execute("PRAGMA quick_check").fetchall() == [("ok",)], "invalid closed database")
         size, = db.execute("PRAGMA page_size").fetchone()
+        user_version, = db.execute("PRAGMA user_version").fetchone()
+        page_count, = db.execute("PRAGMA page_count").fetchone()
+        freelist_count, = db.execute("PRAGMA freelist_count").fetchone()
         check(size == data["page_counts"]["wal_page_size"], "database/WAL page size mismatch")
         mapping = dict(db.execute("SELECT pageno,name FROM dbstat")) if pages else None
         index = [r[0] for r in db.execute("SELECT name FROM pragma_index_info("
                                           "'sqlite_autoindex_compact_context_refs_2') ORDER BY seqno")]
         check(index == ["candidate_key", "fact_key"], "owner index not recognized")
+        has_ranges = bool(db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='compact_context_owner_ranges'").fetchone())
         high = db.execute("SELECT coalesce(max(id),0) FROM compact_context_refs").fetchone()[0]
-        before = prior_membership(db, high)
+        range_high = db.execute("SELECT coalesce(max(id),0) FROM compact_context_owner_ranges").fetchone()[0] if has_ranges else 0
+        owner_ranges_count = db.execute("SELECT COUNT(*) FROM compact_context_owner_ranges").fetchone()[0] if has_ranges else 0
+        compact_refs_count = db.execute("SELECT COUNT(*) FROM compact_context_refs").fetchone()[0]
+        before = prior_membership(db, high, range_high)
+        before_projection = projection_snapshot(db)
         refused = 0
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='coverage_gaps'").fetchone():
             refused = db.execute("SELECT coalesce(sum(count),0) FROM coverage_gaps "
@@ -108,19 +132,29 @@ def attribute(work, data, work_wal, pages):
             grouped[mapping.get(int(page), "unmapped")] += count
         check(grouped["unmapped"] < total, "no WAL frame could be attributed")
     headers = work_wal["bytes"] - total * (size + 24)
-    check(total > 0 and headers >= 0 and headers % 32 == 0 and work_wal["calls"] == total * 2 + headers // 32,
+    check(total > 0 and headers >= 0 and headers % 32 == 0 and
+          total <= work_wal["calls"] - headers // 32 <= total * 2,
           "unrecognized SQLite WAL frame split")
-    return high, before, dict(closed_main_bytes=(work / "write-case.db").stat().st_size,
-                              wal_headers_bytes=headers, work_frames=total,
-                              page_size=size, budget_gap_count=refused,
-                              page_attribution="closed_dbstat" if pages else "not_measured",
-                              final_page_attribution=dict(grouped.most_common()) if pages else None)
+    return high, range_high, before, before_projection, dict(
+        closed_main_bytes=(work / "write-case.db").stat().st_size,
+        storage_format=user_version,
+        owner_ranges_count=owner_ranges_count,
+        compact_refs_count=compact_refs_count,
+        page_count=page_count,
+        freelist_count=freelist_count,
+        allocated_bytes=page_count * size,
+        reusable_freelist_bytes=freelist_count * size,
+        net_live_bytes=(page_count - freelist_count) * size,
+        wal_headers_bytes=headers, work_frames=total,
+        page_size=size, budget_gap_count=refused,
+        page_attribution="closed_dbstat" if pages else "not_measured",
+        final_page_attribution=dict(grouped.most_common()) if pages else None)
 
 
-def measure(exe, profile, engine, base, pages=True):
+def measure(exe, profile, engine, base, pages=True, owner_ranges=False):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
-        raw = run(exe, root, profile, engine, base)
+        raw = run(exe, root, profile, engine, base, owner_ranges=owner_ranges)
         stages = {}
         previous = None
         for name in ("open", "seed", "work", "close"):
@@ -128,7 +162,8 @@ def measure(exe, profile, engine, base, pages=True):
             previous = raw[name]
         observed = {k: raw["work"][k] - raw["seed"][k] for k in ("candidates", "facts", "refs", "refusals")}
         result = dict(stages=stages, observed=observed, work_cpu_seconds=raw["page_counts"]["cpu_seconds"])
-        high, before, inventory = attribute(root, raw, stages["work"]["files"]["main_wal"], pages)
+        high, range_high, before, before_projection, inventory = attribute(
+            root, raw, stages["work"]["files"]["main_wal"], pages)
         result.update(inventory)
         segment = root / "write-case.db.ordinary-history.segments"
         result["reserved_at_close"] = raw["close"]["segments_reserved"]
@@ -148,11 +183,12 @@ def measure(exe, profile, engine, base, pages=True):
                         "priority": (460, 444, 8436), "dense": (0, 513, 65664)}
             check(tuple(observed.values()) == expected[profile] + (0,), "scope, fanout or budget changed")
             start = time.monotonic()
-            receipts = run(exe, root, profile, engine, base, True)
+            receipts = run(exe, root, profile, engine, base, recall=True, owner_ranges=owner_ranges)
             result["cold_process_seconds"] = round(time.monotonic() - start, 6)
             result["signed_readback"] = receipts
             with closing(closed(root)) as db:
-                check(before == prior_membership(db, high), "prior membership or deadlines changed")
+                check(before == prior_membership(db, high, range_high), "prior membership or deadlines changed")
+                check(before_projection <= projection_snapshot(db), "projection lost prior ownership")
                 if profile != "ordinary":
                     stamp = base + 1 if profile == "priority" else base - 10**9 + (630000 if profile == "dense" else 0)
                     promoted = db.execute("SELECT count(*) FROM p0_candidates WHERE pid=42 AND event_time_ns=? "
@@ -173,7 +209,11 @@ if __name__ == "__main__":
     ap.add_argument("--base-ns", type=int, default=time.time_ns() - 45_000_000_000)
     ap.add_argument("--without-dbstat", action="store_true",
                     help="verify VFS and signed recall on systems without dbstat; omit object attribution")
+    ap.add_argument("--owner-ranges", action="store_true",
+                    help="enable EDR_EVIDENCE_OWNER_RANGES=1 (format 3) during measurement and recall")
     args = ap.parse_args()
-    output = {p: measure(args.exe.resolve(strict=True), p, args.engine, args.base_ns, not args.without_dbstat) for p in args.profiles}
+    output = {p: measure(args.exe.resolve(strict=True), p, args.engine, args.base_ns,
+                         not args.without_dbstat, args.owner_ranges) for p in args.profiles}
     print(json.dumps({"scope": "synthetic SQLite VFS, not physical disk", "engine": args.engine,
+                      "owner_ranges": args.owner_ranges,
                       "base_ns": args.base_ns, "profiles": output}, indent=2))

@@ -49,7 +49,8 @@ static int write_observe(sqlite3_file *file, const void *bytes, int count, sqlit
     assert(!write_geometry[i] || write_geometry[i] == size);
     write_geometry[i] = size;
   }
-  if (count == 24 && off >= 32 && write_geometry[i] &&
+  if ((count == 24 || (write_geometry[i] && count == (int)(24u + write_geometry[i]))) &&
+      off >= 32 && write_geometry[i] &&
       (off - 32) % (24 + write_geometry[i]) == 0) {
     if (write_big_endian(header + 4)) ++write_totals[i].commits;
     if (i == WRITE_WAL) {

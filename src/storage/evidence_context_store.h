@@ -5,8 +5,9 @@
 #include <stdint.h>
 
 /* Private SQLite owner for context format compatibility. Version 0 is the
- * shipped string-key layout; 1 is resumable migration; 2 is compact. On disk,
- * layout+3 fences old readers while a logical retirement is being drained. */
+ * shipped string-key layout; 1 is resumable migration; 2 is compact; 3 is
+ * compact + lossless owner ranges. On disk, layout+3 fences old readers while
+ * a logical retirement is being drained (6/7 for format 3). */
 typedef struct {
   sqlite3 *db;
   int format;
@@ -18,8 +19,11 @@ typedef struct {
   sqlite3_stmt *cached_fact_find, *cached_fact_number;
   sqlite3_stmt *cached_ref_insert, *cached_old_delete;
   sqlite3_stmt *cached_legacy_insert;
+  sqlite3_stmt *cached_range_insert, *cached_batch_fresh;
   char error[192];
 } EdrContextStore;
+
+enum { EDR_CONTEXT_RANGE_MAX = 256u };
 
 typedef struct {
   EdrContextStore *store;
@@ -28,6 +32,7 @@ typedef struct {
   sqlite3_stmt *ref_insert, *old_delete;
   sqlite3_stmt *lookup;
   sqlite3_stmt *legacy_insert;
+  sqlite3_stmt *range_insert, *batch_fresh;
   sqlite3_int64 last_fact_key;
   char last_fact_id[65];
   int last_fact_valid;
@@ -35,6 +40,12 @@ typedef struct {
   /* Only preflighted post-context writes constrain a replacement. Empty
    * means no prior reference; NULL preserves unplanned writers and migration. */
   const char *expected_fact;
+  sqlite3_int64 batch_keys[EDR_CONTEXT_RANGE_MAX];
+  unsigned batch_count;
+  sqlite3_int64 batch_fact_key;
+  unsigned char batch_source[32];
+  sqlite3_int64 batch_created_ns;
+  int batch_expected_empty;
 } EdrContextWriter;
 
 /* Read-only guard, called before normal startup can change schema or pragmas. */
@@ -43,6 +54,7 @@ int edr_context_store_open(EdrContextStore *store, sqlite3 *db);
 void edr_context_store_enable_stmt_cache(EdrContextStore *store);
 void edr_context_store_close(EdrContextStore *store);
 int edr_context_store_begin_upgrade(EdrContextStore *store);
+int edr_context_store_begin_owner_ranges(EdrContextStore *store);
 /* Installed by the cache owner after its additive retention metadata exists.
  * Durable SQL guards keep older maintenance from independently breaking groups. */
 int edr_context_store_install_retention_guards(EdrContextStore *store);
@@ -85,6 +97,7 @@ int edr_context_writer_put(EdrContextWriter *writer, const char *artifact_id,
                            const char *candidate_id, const char *fact_id,
                            const char *candidate_json, sqlite3_int64 created_ns, int created_null,
                            const char *upload_status, const char *minio_key);
+int edr_context_writer_flush(EdrContextWriter *writer);
 void edr_context_writer_close(EdrContextWriter *writer);
 int edr_context_store_collect_facts(EdrContextStore *store, unsigned *removed);
 int edr_context_store_expire(EdrContextStore *store, sqlite3_int64 cutoff,

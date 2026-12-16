@@ -4432,6 +4432,9 @@ static const struct { const char *name, *table; unsigned layout; } startup_index
     {"idx_compact_context_candidate_time", "compact_context_refs", 2},
     {"idx_compact_context_fact", "compact_context_refs", 2},
     {"idx_compact_context_time", "compact_context_refs", 2},
+    {"idx_owner_ranges_owner", "compact_context_owner_ranges", 3},
+    {"idx_owner_ranges_fact", "compact_context_owner_ranges", 3},
+    {"idx_owner_ranges_time", "compact_context_owner_ranges", 3},
 };
 
 static int sqlite_startup_probe_cancel(void *deadline) {
@@ -4448,7 +4451,9 @@ static int sqlite_startup_schema_write_allow(void) {
   sqlite3_progress_handler(s_db,10000,sqlite_startup_probe_cancel,&deadline);
   for(unsigned i=0;i<sizeof(startup_index_cost_manifest)/sizeof(startup_index_cost_manifest[0]);++i) {
     unsigned layout=startup_index_cost_manifest[i].layout;
-    if((layout==1u && s_context_store.format) || (layout==2u && !s_context_store.format)) continue;
+    if((layout==1u && s_context_store.format) ||
+       (layout==2u && !s_context_store.format) ||
+       (layout==3u && s_context_store.format<3)) continue;
     if(sqlite3_prepare_v2(s_db,"SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1;",-1,&st,NULL)!=SQLITE_OK ||
         sqlite3_bind_text(st,1,startup_index_cost_manifest[i].name,-1,SQLITE_STATIC)!=SQLITE_OK) goto failed;
     int rc=sqlite3_step(st);
@@ -6544,6 +6549,11 @@ static int sqlite_record_context_artifacts(const EdrBehaviorRecord *r,
       goto rollback;
     }
   }
+  if (edr_context_writer_flush(&writer) != 0) {
+    set_error(s_context_store.error);
+    edr_context_writer_close(&writer);
+    goto rollback;
+  }
   edr_context_writer_close(&writer);
   if (!tx_owned && sqlite_commit_candidate_transaction() != 0) {
     goto rollback;
@@ -6877,6 +6887,10 @@ row_done:
     cJSON_free(candidate_json);
     goto done;
   }
+  if (edr_context_writer_flush(&writer) != 0) {
+    set_error(s_context_store.error);
+    goto done;
+  }
   edr_context_writer_close(&writer);
   if (exec_sql("COMMIT;") != 0) {
     goto done;
@@ -7112,6 +7126,7 @@ static int sqlite_record_alert_parent_context(const EdrBehaviorRecord *r,
   if (!candidate_json || edr_context_writer_open(&s_context_store, &writer, 0) != 0) goto done;
   result = edr_context_writer_put(&writer, artifact_id, candidate_id, fact_id,
       candidate_json, written, 0, "local_manifest", "");
+  if (result == 0) result = edr_context_writer_flush(&writer);
   edr_context_writer_close(&writer);
   if (result == 0) *refs_written = 1u;
 done:
@@ -9923,15 +9938,30 @@ static int sqlite_compact_namespace_empty(void) {
   int empty = -1;
   if (sqlite3_prepare_v2(s_db,
       "SELECT COUNT(*) FROM sqlite_master WHERE name COLLATE NOCASE IN ("
-      "'context_fact_keys','context_candidates','compact_context_refs',"
+      "'context_fact_keys','context_candidates','compact_context_refs','compact_context_owner_ranges',"
       "'idx_compact_context_candidate_time','idx_compact_context_fact','idx_compact_context_time',"
-      "'context_compact_ref_retention_delete','context_fact_key_retention_delete','context_candidate_key_retention_delete');",
+      "'idx_owner_ranges_owner','idx_owner_ranges_fact','idx_owner_ranges_time',"
+      "'context_compact_ref_retention_delete','context_owner_range_retention_delete',"
+      "'context_owner_range_retention_update','context_fact_key_retention_delete',"
+      "'context_candidate_key_retention_delete','context_candidate_key_range_update');",
       -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW &&
       sqlite3_column_type(st, 0) == SQLITE_INTEGER) {
     empty = sqlite3_column_int64(st, 0) == 0;
     if (sqlite3_step(st) != SQLITE_DONE) empty = -1;
   }
   sqlite3_finalize(st);
+  return empty;
+}
+
+static int sqlite_legacy_context_refs_empty(void) {
+  sqlite3_stmt *st = NULL;
+  int empty = -1;
+  if (sqlite3_prepare_v2(s_db, "SELECT 1 FROM candidate_context_refs LIMIT 1;", -1, &st, NULL) == SQLITE_OK) {
+    int rc = sqlite3_step(st);
+    if (rc == SQLITE_DONE) empty = 1;
+    else if (rc == SQLITE_ROW) empty = 0;
+  }
+  if (sqlite3_finalize(st) != SQLITE_OK) empty = -1;
   return empty;
 }
 
@@ -9961,7 +9991,7 @@ static int sqlite_compact_capacity_rollback_valid(void) {
 
 /* Add only the mixed-layout schema. Historical rows are not migrated here;
  * normal writers keep existing legacy identities in their original layout. */
-static int sqlite_enable_compact_context_writes(void) {
+static int sqlite_enable_compact_context_writes(int new_dual_pair) {
   sqlite3_stmt *st = NULL;
   uint64_t logical = 0u, page_size = 0u, ceiling = 0u;
   const uint64_t limit = (uint64_t)s_status.max_db_mb * UINT64_C(1048576);
@@ -9975,6 +10005,16 @@ static int sqlite_enable_compact_context_writes(void) {
   /* Never hide an ambiguous format-0 namespace under capacity deferral. */
   if (sqlite_compact_namespace_empty() != 1) {
     set_error("compact context startup namespace unavailable or inconsistent"); return -1;
+  }
+  const char *owner_ranges_env = getenv("EDR_EVIDENCE_OWNER_RANGES");
+  int want_owner_ranges = (owner_ranges_env && !strcmp(owner_ranges_env, "1")) ||
+      (new_dual_pair && (!owner_ranges_env || strcmp(owner_ranges_env, "0")));
+  if (want_owner_ranges) {
+    int legacy_empty = sqlite_legacy_context_refs_empty();
+    if (legacy_empty < 0) {
+      set_error("compact context legacy probe failed"); return -1;
+    }
+    if (!legacy_empty) want_owner_ranges = 0;
   }
   if (!sqlite_database_page_bytes(&logical, &page_size) ||
       sqlite_startup_max_pages(0u, &ceiling) != 0) return -1;
@@ -9997,7 +10037,10 @@ static int sqlite_enable_compact_context_writes(void) {
     }
     return -1;
   }
-  if (edr_context_store_begin_upgrade(&s_context_store) != 0) {
+  int upgrade_rc = want_owner_ranges
+      ? edr_context_store_begin_owner_ranges(&s_context_store)
+      : edr_context_store_begin_upgrade(&s_context_store);
+  if (upgrade_rc != 0) {
     const int original_code = s_context_store.sqlite_error_code;
     if ((original_code & 0xff) == SQLITE_FULL) {
       if (!sqlite_compact_capacity_rollback_valid()) {
@@ -10012,17 +10055,25 @@ static int sqlite_enable_compact_context_writes(void) {
     }
     set_error(s_context_store.error); return -1;
   }
+  int expected_format = want_owner_ranges ? 3 : 1;
   if (!sqlite3_get_autocommit(s_db) ||
       edr_context_store_open(&s_context_store, s_db) != 0 ||
-      s_context_store.format != 1 || !sqlite3_get_autocommit(s_db)) {
+      s_context_store.format != expected_format || !sqlite3_get_autocommit(s_db)) {
     set_error("compact context startup committed format validation failed"); return -1;
   }
   st = NULL;
-  if (sqlite3_prepare_v2(s_db,
-      "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN ("
-      "'context_compact_ref_retention_delete','context_fact_key_retention_delete','context_candidate_key_retention_delete');",
-      -1, &st, NULL) != SQLITE_OK || sqlite3_step(st) != SQLITE_ROW ||
-      sqlite3_column_int64(st, 0) != 3 || sqlite3_step(st) != SQLITE_DONE) {
+  const char *trigger_sql = expected_format >= 3
+      ? "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN ("
+        "'context_compact_ref_retention_delete','context_owner_range_retention_delete',"
+        "'context_owner_range_retention_update','context_fact_key_retention_delete',"
+        "'context_candidate_key_retention_delete','context_candidate_key_range_update');"
+      : "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN ("
+        "'context_compact_ref_retention_delete','context_fact_key_retention_delete','context_candidate_key_retention_delete');";
+  sqlite3_int64 expected_triggers = expected_format >= 3 ? 6 : 3;
+  if (sqlite3_prepare_v2(s_db, trigger_sql, -1, &st, NULL) != SQLITE_OK ||
+      sqlite3_step(st) != SQLITE_ROW ||
+      sqlite3_column_int64(st, 0) != expected_triggers ||
+      sqlite3_step(st) != SQLITE_DONE) {
     sqlite3_finalize(st);
     set_error("compact context startup retention guards unavailable"); return -1;
   }
@@ -10101,8 +10152,9 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
   }
   /* Sample before sqlite3_open can create an empty file. Unknown or
    * previously provisioned state never opts an installation into small pages. */
-  unsigned requested_page_size = !startup_bytes && !startup_wal_bytes &&
-      ordinary_history_new_dual_pair() ? 2048u : 4096u;
+  const int new_dual_pair = !startup_bytes && !startup_wal_bytes &&
+      ordinary_history_new_dual_pair();
+  unsigned requested_page_size = new_dual_pair ? 2048u : 4096u;
   if (sqlite3_open(s_status.path, &s_db) != SQLITE_OK || !s_db) {
     char err[160];
     snprintf(err, sizeof(err), "sqlite open failed: %s",
@@ -10271,9 +10323,10 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
     goto startup_failed;
   }
   const int was_legacy_context = s_context_store.format == 0;
-  if (sqlite_enable_compact_context_writes() != 0) goto startup_failed;
+  if (sqlite_enable_compact_context_writes(new_dual_pair) != 0) goto startup_failed;
   edr_context_store_enable_stmt_cache(&s_context_store);
-  const int enabled_compact_context = was_legacy_context && s_context_store.format == 1;
+  const int enabled_compact_context = was_legacy_context && s_context_store.format != 0;
+  const int enabled_owner_ranges = was_legacy_context && s_context_store.format >= 3;
   if (!sqlite_database_write_allow(EDR_EVIDENCE_MANIFEST_MAX_BYTES) ||
       exec_sql("UPDATE artifacts SET upload_status='scheduled' WHERE artifact_type='pmfe_followup_local_v1' AND upload_status='running';") != 0) {
     goto startup_failed;
@@ -10306,7 +10359,7 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
   /* Maintenance can copy the new schema into the DB while retaining WAL
    * allocation. Finish this activation after all startup writes, through the
    * existing physical guard; normal format-1/2 opens and cadence are unchanged. */
-  if (enabled_compact_context && db_size_over_limit()) {
+  if (enabled_owner_ranges || (enabled_compact_context && db_size_over_limit())) {
     if (sqlite_maintenance_checkpoint(SQLITE_CHECKPOINT_TRUNCATE) != 0) goto startup_failed;
     if (db_size_over_limit()) {
       set_error("compact context startup remains above DB/WAL budget"); goto startup_failed;
@@ -14841,8 +14894,20 @@ static int window_check_projection(const AlertWindowRead *r) {
   const char *dangling_compact =
       "SELECT 1 FROM compact_context_refs r JOIN context_candidates c ON r.candidate_key=c.id "
       "LEFT JOIN context_fact_keys f ON f.id=r.fact_key WHERE c.candidate_id=?1 AND f.id IS NULL LIMIT 1;";
-  const char *queries[] = {unmapped_legacy, dangling_compact};
-  int count = s_context_store.format ? 2 : 1;
+  const char *dangling_range =
+      "SELECT 1 FROM context_candidates c JOIN compact_context_owner_ranges g "
+      "ON g.first_candidate_key BETWEEN c.id-255 AND c.id AND g.last_candidate_key>=c.id "
+      "LEFT JOIN context_fact_keys f ON f.id=g.fact_key WHERE c.candidate_id=?1 AND f.id IS NULL LIMIT 1;";
+  const char *duplicate_range =
+      "SELECT 1 FROM context_candidates c JOIN compact_context_owner_ranges g "
+      "ON g.first_candidate_key BETWEEN c.id-255 AND c.id AND g.last_candidate_key>=c.id "
+      "WHERE c.candidate_id=?1 AND (EXISTS(SELECT 1 FROM compact_context_refs r "
+      "WHERE r.candidate_key=c.id AND (r.source_identity=g.source_identity OR r.fact_key=g.fact_key)) OR EXISTS("
+      "SELECT 1 FROM compact_context_owner_ranges g2 WHERE g2.id!=g.id "
+      "AND g2.first_candidate_key BETWEEN c.id-255 AND c.id AND g2.last_candidate_key>=c.id "
+      "AND (g2.source_identity=g.source_identity OR g2.fact_key=g.fact_key))) LIMIT 1;";
+  const char *queries[] = {unmapped_legacy, dangling_compact, dangling_range, duplicate_range};
+  int count = s_context_store.format >= 3 ? 4 : (s_context_store.format ? 2 : 1);
   for (int i = 0; i < count; ++i) {
     sqlite3_stmt *st = NULL;
     int step = sqlite3_prepare_v2(s_db, queries[i], -1, &st, NULL);

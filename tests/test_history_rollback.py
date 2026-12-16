@@ -58,6 +58,7 @@ def run(agent):
         history.write_bytes(os.urandom(4096))
         check(17)
         check(17, root / "another.db", EDR_EVIDENCE_CACHE_PATH=str(base))
+        check(17, EDR_EVIDENCE_OWNER_RANGES="1")
         history.unlink()
         with closing(sqlite3.connect(history)) as db:
             db.execute("CREATE TABLE ordinary_events(id INTEGER PRIMARY KEY)")
@@ -72,6 +73,55 @@ def run(agent):
         with closing(sqlite3.connect(history)) as db:
             db.execute("PRAGMA application_id=0x45444831")
         check(17)
+
+        # Uncheckpointed format-3 upgrade: main file header has user_version=0 on disk,
+        # while a committed WAL frame holds pgno=1 user_version=6 without any EDR_* env vars.
+        import struct
+        main3 = root / "main-format3.db"
+        wal3 = Path(str(main3) + "-wal")
+        with closing(sqlite3.connect(main3)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA wal_autocheckpoint=0")
+            db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+            db.execute("PRAGMA user_version=0")
+            db.commit()
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        with closing(sqlite3.connect(main3)) as rconn:
+            rconn.execute("BEGIN")
+            rconn.execute("SELECT id FROM t").fetchall()
+            with closing(sqlite3.connect(main3)) as wconn:
+                wconn.execute("PRAGMA wal_autocheckpoint=0")
+                wconn.execute("BEGIN IMMEDIATE")
+                wconn.execute("INSERT INTO t VALUES (1)")
+                wconn.execute("PRAGMA user_version=6")
+                wconn.commit()
+            assert struct.unpack(">I", main3.read_bytes()[60:64])[0] == 0
+            assert wal3.exists() and wal3.stat().st_size > 32
+            check(17, main3)
+            rconn.rollback()
+        wal3.write_bytes(b"bad")
+        check(18, main3)
+        wal3.write_bytes(b"\x37\x7f\x06\x82" + b"\x00" * 28)
+        check(18, main3)
+
+        # Zero-byte main DB with leftover -wal/-journal must fail closed (exit 18).
+        main_empty = root / "empty-main.db"
+        main_empty.write_bytes(b"")
+        wal_empty = Path(str(main_empty) + "-wal")
+        wal_empty.write_bytes(b"uncheckpointed")
+        check(18, main_empty)
+        wal_empty.unlink()
+
+        # Valid main DB (uv=0) with active rollback -journal must fail closed (exit 18).
+        main_jrn = root / "journal-main.db"
+        with closing(sqlite3.connect(main_jrn)) as db:
+            db.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+            db.execute("PRAGMA user_version=0")
+            db.commit()
+        jrn = Path(str(main_jrn) + "-journal")
+        jrn.write_bytes(b"rollback-journal")
+        check(18, main_jrn)
+        jrn.unlink()
         print(f"ordinary history: {probes} checks, original inputs unchanged", flush=True)
 
 
