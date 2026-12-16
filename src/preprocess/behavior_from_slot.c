@@ -2204,6 +2204,7 @@ static void apply_kv(Etw1Fields *f, const char *key, const char *val) {
              strcmp(key, "amsi_content_oversized") == 0 || strcmp(key, "amsi_original_bytes") == 0 ||
              strcmp(key, "amsi_result") == 0 || strcmp(key, "script_hash") == 0 ||
              strcmp(key, "script_hash_scope") == 0 ||
+             (f->eid == 4104u && !strcmp(f->prov, "ps") && !strcmp(key, "script_fragment_sha256")) ||
              strcmp(key, "module") == 0 ||
              strcmp(key, "ja3") == 0 || strcmp(key, "ja3_hash") == 0 ||
              strcmp(key, "ja3_fingerprint") == 0 || strcmp(key, "ja3_rare") == 0 ||
@@ -2780,7 +2781,8 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
     /* The bounded ordinary-history preview may be shorter than the slot.
      * Keep 4104 length/digest/coverage/tail ahead of the truncated script body. */
     if (r->type == EDR_EVENT_SCRIPT_POWERSHELL && ef.eid == 4104u &&
-        !strcmp(ef.prov, "ps") && ef.source_truncated &&
+        !strcmp(ef.prov, "ps") && (ef.source_truncated ||
+          comma_list_has_exact(ef.source_truncated_fields, "source.script_snippet")) &&
         (ef.sensor_detail[0] || ef.script_tail[0])) {
       size_t meta = 0u;
       if (ef.sensor_detail[0]) {

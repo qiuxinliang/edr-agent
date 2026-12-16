@@ -1,6 +1,8 @@
 #include "edr/etw_guids_win.h"
 #include "edr/etw_tdh_win.h"
 #include "edr/behavior_from_slot.h"
+#include "edr/sha256.h"
+#include "edr/utf8_text.h"
 
 #include <tdh.h>
 #include <assert.h>
@@ -121,6 +123,94 @@ static void test_payload(size_t command_chars, int duplicate_alias, WCHAR charac
   assert(edr_tdh_build_slot_payload(&event, security_audit ? "sec" : "kproc", slot.data, 32u) == 0u);
 }
 
+enum ScriptCase { INTACT, PREVIEW, INVALID_TEXT, OTHER_EVENT };
+
+static void test_script_text(const WCHAR *text, size_t bytes, enum ScriptCase expected) {
+  EVENT_RECORD event = {0};
+  EdrEventSlot slot = {0};
+  EdrBehaviorRecord record;
+  const WCHAR id[] = L"22d922c7-2222-2222-2222-edc201193899";
+  const WCHAR path[] = L"C:\\Fixture\\lab.ps1";
+  event.EventHeader.ProviderId = EDR_ETW_GUID_POWERSHELL;
+  event.EventHeader.ProcessId = 9001u;
+  event.EventHeader.EventDescriptor.Id = expected == OTHER_EVENT ? 4103u : 4104u;
+  s_record = &event;
+  s_count = 0u;
+  add(L"ScriptBlockId", id, sizeof(id));
+  add(L"ScriptBlockText", text, bytes);
+  add(L"Path", path, sizeof(path));
+  slot.type = EDR_EVENT_SCRIPT_POWERSHELL;
+  slot.timestamp_ns = UINT64_C(1791454000000000000);
+  slot.size = (uint32_t)edr_tdh_build_slot_payload_observed(&event, "ps", slot.data,
+      sizeof(slot.data), slot.type, &slot.registry_name_observation);
+  assert(slot.size && slot.size <= sizeof(slot.data) && !slot.data[slot.size - 1u]);
+  const char *wire = (const char *)slot.data;
+  edr_behavior_from_slot(&slot, &record);
+  assert(record.pid == 9001u && !record.exe_hash[0] && !record.process_start_key);
+  assert(!slot.ps4104_single.original_ticket && !record.ps4104_ticket);
+  assert(!strcmp(record.file_path, "C:\\Fixture\\lab.ps1"));
+  assert(strstr(record.script_snippet, "scriptblock_id=22d922c7-2222-2222-2222-edc201193899"));
+  assert(!strstr(wire, "\nscript_hash=") && !strstr(wire, "\nscript_hash_scope="));
+  assert(!strstr(wire, "\nepid=") && !strstr(wire, "\nsource_truncated="));
+  assert(!edr_behavior_source_field_truncated(&record, "source.xml_bounded"));
+  assert(edr_utf8_text_valid(record.script_snippet, strlen(record.script_snippet)));
+  int loss = expected == PREVIEW || expected == INVALID_TEXT;
+  assert(edr_behavior_source_field_truncated(&record, "source.script_snippet") == loss);
+  assert((strcmp(record.source_completeness, "TRUNCATED") == 0) == loss);
+  if (expected != PREVIEW)
+    assert(!strstr(wire, "\nscript_fragment_sha256=") && !strstr(wire, "\noriginal_length="));
+  if (expected == INVALID_TEXT || expected == OTHER_EVENT) {
+    assert(!strstr(wire, "\nscript="));
+    return;
+  }
+  static char utf8[3u * 32768u + 1u];
+  int len = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text, -1,
+                                utf8, (int)sizeof(utf8), NULL, NULL) - 1;
+  assert(len > 0);
+  if (expected == INTACT) {
+    assert(!strncmp(record.script_snippet, utf8, (size_t)len));
+    return;
+  }
+  char sha[65], digest[96], length[48], prefix[2049] = {0};
+  assert(!edr_sha256_hex((const uint8_t *)utf8, (size_t)len, sha));
+  snprintf(digest, sizeof(digest), "script_fragment_sha256=%s", sha);
+  snprintf(length, sizeof(length), "original_length=%d", len);
+  /* The ordinary history command field retains at most 2048 UTF-8 bytes. */
+  memcpy(prefix, record.script_snippet, sizeof(prefix) - 1u);
+  assert(strstr(prefix, "HEAD") && strstr(prefix, "TAIL"));
+  assert(strstr(prefix, digest) && strstr(prefix, length));
+}
+
+static void test_script_fragments(void) {
+  static WCHAR text[32769];
+  const size_t sizes[] = {3119u, 6191u, 9263u, 32767u};
+  for (size_t i = 0u; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+    size_t n = sizes[i];
+    wmemset(text, L'B', n);
+    memcpy(text, L"HEAD", 4u * sizeof(WCHAR));
+    memcpy(text + n - 4u, L"TAIL", sizeof(L"TAIL"));
+    test_script_text(text, (n + 1u) * sizeof(WCHAR), i ? PREVIEW : INTACT);
+  }
+  test_script_text(text, 65536u, OTHER_EVENT);
+  test_script_text(text, sizeof(text), INVALID_TEXT);
+  test_script_text(text, 5u, INVALID_TEXT);
+  test_script_text(L"A\0B", sizeof(L"A\0B"), INVALID_TEXT);
+  test_script_text(L"\xd800", sizeof(L"\xd800"), INVALID_TEXT);
+  test_script_text(L"A", sizeof(L"A"), INTACT);
+  const WCHAR escaped[] = L"\x4e2d\x6587\t  '\"\\=<>&";
+  test_script_text(escaped, sizeof(escaped), INTACT);
+  const WCHAR lines[] = L"HEAD\r\nepid=42\nsource_truncated=1\nscript_hash_scope=full\nTAIL";
+  test_script_text(lines, sizeof(lines), PREVIEW);
+  for (size_t i = 4u; i < 6004u; i += 3u) {
+    text[i] = 0x4e2du;
+    text[i + 1u] = 0xd83du;
+    text[i + 2u] = 0xde80u;
+  }
+  memcpy(text + 6004u, L"TAIL", sizeof(L"TAIL"));
+  test_script_text(text, 6009u * sizeof(WCHAR), PREVIEW);
+  puts("PowerShell TDH 4104: intact, bounded, Unicode, malformed and non-4104 controls passed");
+}
+
 static void test_stop_target_fields(void) {
   const uint64_t epoch = UINT64_C(116444736000000000);
   for (int fault = 0; fault <= 15; ++fault) {
@@ -167,6 +257,7 @@ static void test_stop_target_fields(void) {
 
 int main(void) {
   test_stop_target_fields();
+  test_script_fragments();
   for (int security_audit = 0; security_audit <= 1; ++security_audit) {
     test_payload(16u, 0, L'x', security_audit);
     test_payload(4050u, 0, L'x', security_audit);
