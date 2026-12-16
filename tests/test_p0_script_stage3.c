@@ -591,10 +591,93 @@ static void test_delayed_alert_race(void) {
   remove_db_files(db_race);
 }
 
+/* A real read exhausts this minute's ordinary context allowance before the
+ * matching process alert arrives. The script must not borrow or reset it. */
+static void test_delayed_script_read_budget(int cas) {
+  const int64_t sec = INT64_C(1000000000), t0 = INT64_C(1797201000000000000);
+  const uint64_t birth = UINT64_C(133000000000000888);
+  const char body[] = "# delayed original";
+  char db[256];
+  make_db_path(db, sizeof(db), "delay-budget");
+  remove_db_files(db);
+  s3_setenv("EDR_ORDINARY_HISTORY", "1");
+  s3_setenv("EDR_EVIDENCE_FIELD_ENCRYPT", "1");
+  s3_setenv("EDR_EVIDENCE_CONTEXT_WINDOW_S", "60");
+  s3_setenv("EDR_EVIDENCE_CACHE_WRITE_BUDGET_PER_MIN", "2");
+  s3_setenv("EDR_EVIDENCE_CACHE_ORDINARY_CONTEXT_WRITE_BUDGET_PER_MIN", "1");
+  s3_setenv("EDR_P0_POST_SCRIPT_CAS", cas ? "1" : "0");
+  s3_setenv("EDR_EVIDENCE_OWNER_RANGES", cas ? "1" : "0");
+#ifdef EDR_HAVE_SQLCIPHER
+  s3_setenv("EDR_ORDINARY_HISTORY_ENGINE", cas ? "dual" : "sqlite");
+#endif
+  edr_local_evidence_cache_test_set_now_unix_ns(t0 + sec);
+  edr_local_evidence_cache_test_set_retention_monotonic_ms(1000);
+  assert(edr_local_evidence_cache_open(db, 32u, 24u) == 0);
+  EdrBehaviorRecord *proc = calloc(1, sizeof(*proc)), *ps = calloc(1, sizeof(*ps));
+  EdrBehaviorRecord *read_event = calloc(1, sizeof(*read_event));
+  assert(proc && ps && read_event);
+  init_proc_p0(proc, t0 - sec, 889u, 8002u, birth + 1, "read-owner");
+  assert(!edr_local_evidence_cache_record_alert_context(proc, NULL));
+  *read_event = *proc;
+  read_event->type = EDR_EVENT_FILE_READ;
+  read_event->event_time_ns = t0;
+  strcpy(read_event->event_id, "read-1");
+  strcpy(read_event->process_name, "reader.exe");
+  read_event->cmdline[0] = 0;
+  strcpy(read_event->file_path, "C:/Synthetic/one.txt");
+  assert(!edr_local_evidence_cache_is_candidate(read_event));
+  edr_local_evidence_cache_record_behavior(read_event);
+  EdrEvidenceCacheStatus st;
+  edr_local_evidence_cache_get_status(&st);
+  assert(st.write_budget_ordinary_context_limit == 1 && st.write_budget_ordinary_context_used == 1);
+
+  init_ps4104_rec(ps, t0 + 1, 888u, 8001u, birth, "before", "preview");
+  record_post_original(ps, t0 - 1, "#pre", 4);
+  init_ps4104_rec(ps, t0 + 2, 888u, 8001u, birth, "equal", "preview");
+  record_post_original(ps, t0, "#same", 5);
+  init_ps4104_rec(ps, t0 + 3, 888u, 8001u, birth + 1, "other", "preview");
+  record_post_original(ps, t0 + 1, "#other", 6);
+  init_ps4104_rec(ps, t0 + 4, 888u, 8001u, birth, "delayed", "preview");
+  record_post_original(ps, t0 + 1, body, sizeof(body) - 1);
+  init_proc_p0(proc, t0, 888u, 8001u, birth, "delayed-owner");
+  assert(!edr_local_evidence_cache_record_alert_context(proc, NULL));
+  edr_local_evidence_cache_get_status(&st);
+  assert(st.write_budget_ordinary_context_used == 1 && !st.write_budget_ordinary_context_dropped);
+  assert(sql_i64(db, "SELECT count(*) FROM p0_script_evidence WHERE conflict=0") == 1);
+  record_post_original(ps, t0 + 1, body, sizeof(body) - 1);
+  read_event->event_time_ns = t0 + 5;
+  strcpy(read_event->event_id, "read-2");
+  strcpy(read_event->file_path, "C:/Synthetic/two.txt");
+  edr_local_evidence_cache_record_behavior(read_event);
+  edr_local_evidence_cache_get_status(&st);
+  assert(st.write_budget_ordinary_context_used == 1 && st.write_budget_ordinary_context_dropped == 1);
+  edr_local_evidence_cache_close();
+
+  assert(sql_i64(db, "SELECT sum(count) FROM coverage_gaps "
+                    "WHERE reason='policy_write_budget' AND pid=889") == 1);
+  assert(sql_i64(db, "SELECT count(*) FROM p0_script_evidence") == 1);
+  assert(sql_i64(db, "SELECT count(*) FROM context_reference_projection r "
+                    "JOIN p0_script_evidence e USING(candidate_id,fact_id) "
+                    "JOIN p0_candidates c USING(candidate_id) WHERE c.pid=888 AND e.conflict=0") == 1);
+  assert(sql_i64(db, "PRAGMA user_version") == (cas ? 6 : 1));
+  if (cas) assert(sql_i64(db, "SELECT count(*) FROM p0_script_post_cas") == 1);
+  assert(!edr_local_evidence_cache_open(db, 32u, 24u));
+  const char *originals[] = {body};
+  const size_t lengths[] = {sizeof(body) - 1};
+  verify_post_scripts_paginated(proc, t0 + 60 * sec, 1u, originals, lengths);
+  edr_local_evidence_cache_close();
+  free(proc);
+  free(ps);
+  free(read_event);
+  remove_db_files(db);
+}
+
 int main(void) {
   test_4104_whitespace_end_to_end();
   test_post_script_cas_and_restore();
   test_delayed_alert_race();
+  test_delayed_script_read_budget(0);
+  test_delayed_script_read_budget(1);
   puts("p0_script_stage3 ok");
   return 0;
 }

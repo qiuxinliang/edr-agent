@@ -299,7 +299,7 @@ static void p0_script_delay_drain_locked(const EdrBehaviorRecord *owner_rec,
     copy_s(ids[0], sizeof(ids[0]), candidate_id);
     s_p0_script_delay_override = &ov;
     int rc = sqlite_record_budgeted_context_artifacts(
-        s->record, ids, 1u, EVIDENCE_WRITE_ORDINARY_CONTEXT, &written, NULL);
+        s->record, ids, 1u, evidence_context_write_class(s->record, NULL), &written, NULL);
     s_p0_script_delay_override = NULL;
     if (rc == 0) {
       s_status.artifacts_written += written;
