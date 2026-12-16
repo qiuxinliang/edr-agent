@@ -1880,6 +1880,12 @@ if(SQLite3_FOUND AND OpenSSL_FOUND)
     EDR_HAVE_OPENSSL_FL=1)
   target_link_libraries(test_p0_script_stage3 PRIVATE
     $<TARGET_PROPERTY:test_local_evidence_cache_candidate,LINK_LIBRARIES> OpenSSL::Crypto)
+  if(EDR_WITH_SQLCIPHER)
+    target_compile_definitions(test_p0_script_stage3 PRIVATE EDR_HAVE_SQLCIPHER=1)
+  endif()
+  if(WIN32)
+    target_link_libraries(test_p0_script_stage3 PRIVATE crypt32)
+  endif()
   edr_apply_test_warnings(test_p0_script_stage3)
   add_test(NAME p0_script_stage3 COMMAND test_p0_script_stage3
            WORKING_DIRECTORY ${CMAKE_BINARY_DIR})

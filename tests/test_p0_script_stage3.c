@@ -14,8 +14,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <errno.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 static void s3_setenv(const char *name, const char *value) {
 #if defined(_WIN32)
@@ -48,7 +53,12 @@ int edr_transport_v2_report_events(const char *id, const uint8_t *header, size_t
 
 static int s_db_seq = 0;
 static void make_db_path(char *out, size_t cap, const char *tag) {
-  int n = snprintf(out, cap, "s3-%s-%d-%d.db", tag, (int)getpid(), ++s_db_seq);
+#ifdef _WIN32
+  unsigned long pid = GetCurrentProcessId();
+#else
+  unsigned long pid = (unsigned long)getpid();
+#endif
+  int n = snprintf(out, cap, "s3-%s-%lu-%d.db", tag, pid, ++s_db_seq);
   assert(n > 0 && (size_t)n < cap);
 }
 
@@ -57,7 +67,7 @@ static void remove_db_files(const char *path) {
   static const char *const suffixes[] = {
       "", "-wal", "-shm", "-journal", ".key", ".key.dpapi",
       ".ordinary-history", ".ordinary-history-wal", ".ordinary-history-shm",
-      ".ordinary-history.key", ".ordinary-history.key.dpapi"
+      ".ordinary-history.key", ".ordinary-history.key.dpapi", ".ordinary-history.segments"
   };
   for (size_t i = 0u; i < sizeof(suffixes) / sizeof(suffixes[0]); ++i) {
     snprintf(buf, sizeof(buf), "%s%s", path, suffixes[i]);
@@ -105,19 +115,33 @@ static void measure_db_metrics(const char *path, DbSizeMetrics *m) {
   char wal[512], shm[512];
   snprintf(wal, sizeof(wal), "%s-wal", path);
   snprintf(shm, sizeof(shm), "%s-shm", path);
-  struct stat st;
-  uint64_t main_sz = 0, wal_sz = 0;
-  if (stat(path, &st) == 0) {
-    main_sz = (uint64_t)st.st_size;
+  const char *files[] = {path, wal, shm};
+  uint64_t sizes[3] = {0};
+  for (size_t i = 0; i < 3; ++i) {
+#ifdef _WIN32
+    HANDLE h = CreateFileA(files[i], FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+      assert(i && GetLastError() == ERROR_FILE_NOT_FOUND);
+      continue;
+    }
+    FILE_STANDARD_INFO info;
+    assert(GetFileInformationByHandleEx(h, FileStandardInfo, &info, sizeof(info)) && CloseHandle(h));
+    assert(info.EndOfFile.QuadPart >= 0 && info.AllocationSize.QuadPart >= 0);
+    sizes[i] = (uint64_t)info.EndOfFile.QuadPart;
+    m->allocated_bytes += (uint64_t)info.AllocationSize.QuadPart;
+#else
+    struct stat st;
+    if (stat(files[i], &st)) {
+      assert(i && errno == ENOENT);
+      continue;
+    }
+    assert(S_ISREG(st.st_mode) && st.st_size >= 0 && st.st_blocks >= 0);
+    sizes[i] = (uint64_t)st.st_size;
     m->allocated_bytes += (uint64_t)st.st_blocks * 512u;
+#endif
   }
-  if (stat(wal, &st) == 0) {
-    wal_sz = (uint64_t)st.st_size;
-    m->allocated_bytes += (uint64_t)st.st_blocks * 512u;
-  }
-  if (stat(shm, &st) == 0) {
-    m->allocated_bytes += (uint64_t)st.st_blocks * 512u;
-  }
+  uint64_t main_sz = sizes[0], wal_sz = sizes[1];
   sqlite3_int64 psize = sql_i64(path, "PRAGMA page_size");
   sqlite3_int64 fcnt = sql_i64(path, "PRAGMA freelist_count");
   m->freelist_bytes = (psize > 0 && fcnt > 0) ? (uint64_t)psize * (uint64_t)fcnt : 0u;

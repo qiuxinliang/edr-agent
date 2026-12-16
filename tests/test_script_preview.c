@@ -8,8 +8,10 @@
 #include <string.h>
 
 static void test_whitespace_padding_collapse(void) {
-  size_t len = 32768u + 48u;
-  char *buf = (char *)malloc(len + 1u);
+  const char *tail = "-NoP -Enc SQBFAFgA IEX (New-Object Net.WebClient)";
+  size_t tlen = strlen(tail);
+  size_t total = 32768u + tlen;
+  char *buf = (char *)malloc(total + 1u);
   assert(buf != NULL);
   const char *head = "powershell.exe ";
   size_t hlen = strlen(head);
@@ -17,10 +19,7 @@ static void test_whitespace_padding_collapse(void) {
   for (size_t i = hlen; i < 32768u; ++i) {
     buf[i] = (i % 7u == 0u) ? '\t' : (i % 11u == 0u) ? '\n' : ' ';
   }
-  const char *tail = "-NoP -Enc SQBFAFgA IEX (New-Object Net.WebClient)";
-  size_t tlen = strlen(tail);
   memcpy(buf + 32768u, tail, tlen);
-  size_t total = 32768u + tlen;
   buf[total] = '\0';
 
   EdrScriptPreviewStats stats;

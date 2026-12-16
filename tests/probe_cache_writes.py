@@ -29,8 +29,8 @@ def check(ok, cause):
 def run(exe, work, profile, engine, base, recall=False, owner_ranges=False):
     command = [exe, "--history-vfs-read" if recall else "--history-vfs", profile, engine, str(base)]
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("EDR_")}
-    if owner_ranges:
-        env["EDR_EVIDENCE_OWNER_RANGES"] = "1"
+    # Fresh dual pairs opt into ranges by default. Pin both sides of the comparison.
+    env["EDR_EVIDENCE_OWNER_RANGES"] = "1" if owner_ranges else "0"
     result = subprocess.run(command, env=env, cwd=work, capture_output=True, timeout=180,
                             text=True, errors="replace")
     if result.returncode:
@@ -151,6 +151,18 @@ def attribute(work, data, work_wal, pages):
         final_page_attribution=dict(grouped.most_common()) if pages else None)
 
 
+def check_layout(db, owner_ranges):
+    version, = db.execute("PRAGMA user_version").fetchone()
+    tables = {name for name, in db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+        "('compact_context_refs','compact_context_owner_ranges')")}
+    expected = {"compact_context_refs"}
+    if owner_ranges:
+        expected.add("compact_context_owner_ranges")
+    check(version == (6 if owner_ranges else 1) and tables == expected,
+          f"unexpected fresh layout for owner_ranges={owner_ranges}: version={version}, tables={tables}")
+
+
 def measure(exe, profile, engine, base, pages=True, owner_ranges=False):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
@@ -165,6 +177,8 @@ def measure(exe, profile, engine, base, pages=True, owner_ranges=False):
         high, range_high, before, before_projection, inventory = attribute(
             root, raw, stages["work"]["files"]["main_wal"], pages)
         result.update(inventory)
+        with closing(closed(root)) as db:
+            check_layout(db, owner_ranges)
         segment = root / "write-case.db.ordinary-history.segments"
         result["reserved_at_close"] = raw["close"]["segments_reserved"]
         result["committed_at_close"] = raw["close"]["segments_committed"]
@@ -187,6 +201,7 @@ def measure(exe, profile, engine, base, pages=True, owner_ranges=False):
             result["cold_process_seconds"] = round(time.monotonic() - start, 6)
             result["signed_readback"] = receipts
             with closing(closed(root)) as db:
+                check_layout(db, owner_ranges)
                 check(before == prior_membership(db, high, range_high), "prior membership or deadlines changed")
                 check(before_projection <= projection_snapshot(db), "projection lost prior ownership")
                 if profile != "ordinary":
