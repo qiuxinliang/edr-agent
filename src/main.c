@@ -2,6 +2,7 @@
 #include "edr/forensic_worker.h"
 #include "edr/response.h"
 #include "core/storage_space_preflight.h"
+#include "core/history_rollback_preflight.h"
 #ifdef EDR_ENABLE_FILE_WRITE_HISTORY_PILOT
 #include "command/file_write_history_pilot_grant.h"
 #endif
@@ -454,6 +455,7 @@ static int edr_windows_install(const EdrWindowsInstallOptions *opt) {
 static void print_usage(const char *argv0) {
   fprintf(stderr, "       %s --evidence-cache-format-capabilities\n", argv0);
   fprintf(stderr, "       %s --storage-space-preflight (--config <path>|--defaults) --output <new file>\n", argv0);
+  fprintf(stderr, "       %s --history-rollback-preflight --config <path> --output <new file>\n", argv0);
 #ifdef _WIN32
   fprintf(stderr, "       %s --evidence-cache-migrate --config <absolute path> "
                   "--evidence-cache-rollback-exe <absolute path> [--migration-timeout-ms <1..600000>]\n", argv0);
@@ -939,7 +941,8 @@ int main(int argc, char **argv) {
     return argc==3 ? edr_forensic_io_worker_main(argv[2]) : 2;
   int target_reads_cas = argc >= 2 && !strcmp(argv[1], "--p0-post-rollback-preflight");
   int script_rollback = target_reads_cas || (argc >= 2 && !strcmp(argv[1], "--p0-script-rollback-preflight"));
-  if (script_rollback || (argc >= 2 && !strcmp(argv[1], "--baseline-rollback-preflight"))) {
+  int history_rollback = argc >= 2 && !strcmp(argv[1], "--history-rollback-preflight");
+  if (history_rollback || script_rollback || (argc >= 2 && !strcmp(argv[1], "--baseline-rollback-preflight"))) {
     if (argc != 6 || strcmp(argv[2], "--config") || !argv[3][0] ||
         strcmp(argv[4], "--output") || !argv[5][0]) return 2;
     EdrConfig cfg = {0};
@@ -947,7 +950,7 @@ int main(int argc, char **argv) {
     if (edr_config_load(argv[3], &cfg) == EDR_OK) {
       const char *path = getenv("EDR_EVIDENCE_CACHE_PATH");
       if (!path || !path[0]) path = cfg.offline.evidence_cache_path;
-      if (!script_rollback) {
+      if (!script_rollback && !history_rollback) {
         rc = edr_baseline_legacy_preflight(path);
       } else {
         /* A service and its updater can resolve the same relative path to
@@ -957,10 +960,16 @@ int main(int argc, char **argv) {
 #else
         if (path && path[0] == '/')
 #endif
-          rc = edr_local_evidence_cache_script_rollback_preflight(path, target_reads_cas);
+          rc = history_rollback ? history_rollback_preflight(path)
+                                : edr_local_evidence_cache_script_rollback_preflight(path, target_reads_cas);
       }
     }
     edr_config_free_heap(&cfg);
+    if (rc && history_rollback) {
+      fprintf(stderr, "rollback blocked: ordinary history %s\n",
+              rc > 0 ? "requires the dual-engine reader" : "cannot be verified");
+      return rc > 0 ? 17 : 18;
+    }
     if (rc && script_rollback) {
       fprintf(stderr, "rollback blocked: P0 script storage %s\n",
               rc > 0 ? "requires a compatible reader" : "cannot be verified");
