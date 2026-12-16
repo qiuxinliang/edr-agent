@@ -600,6 +600,97 @@ static void edr_try_append_all(PEVENT_RECORD rec, const EdrPropTry *tries, size_
   }
 }
 
+/* TDH 4104 is one UnicodeString fragment, not a reassembled XML record.
+ * Keep an intact line when it fits. Only a preview receives a fragment
+ * digest; it is never a complete-script ticket or an interpreter hash. */
+static int edr_tdh_ps4104(PEVENT_RECORD rec, const EdrPropTry *props, size_t count,
+                          char *line, size_t line_cap, char *out, size_t cap, size_t *off) {
+  char lost[128] = {0};
+  /* Reserve loss, fragment metadata, a 384-byte tail and a short preview. */
+  if (*off >= cap || cap - *off <= 896u) return 0;
+  for (size_t i = 0u; i < count;) {
+    size_t end = i + 1u;
+    const char *key = props[i].key;
+    while (end < count && !strcmp(key, props[end].key)) ++end;
+    if (strcmp(key, "script")) {
+      const char *field = !strcmp(key, "epid") ? "source.pid" :
+                          !strcmp(key, "path") ? "source.file_path" : "source.scriptblock_id";
+      (void)edr_append_process_alias(rec, props + i, end - i, line, line_cap,
+                                     out, cap - 896u, off, lost, sizeof(lost), field);
+    }
+    i = end;
+  }
+
+  PROPERTY_DATA_DESCRIPTOR d = {0};
+  d.PropertyName = (ULONGLONG)(ULONG_PTR)L"ScriptBlockText";
+  d.ArrayIndex = ULONG_MAX;
+  ULONG cb = 0;
+  ULONG status = EDR_TDH_GET_PROPERTY_SIZE(rec, 0, NULL, 1, &d, &cb);
+  WCHAR stack[2048], *raw = NULL;
+  char *text = NULL;
+  size_t bytes = 0u;
+  int n = 0;
+  if (status == ERROR_SUCCESS) {
+    if (!cb || cb % sizeof(WCHAR)) status = ERROR_INVALID_DATA;
+    else if (cb > 65536u) status = ERROR_INSUFFICIENT_BUFFER;
+  }
+  if (status == ERROR_SUCCESS) {
+    /* At most three UTF-8 bytes per UTF-16 code unit, plus a terminator. */
+    bytes = cb + 3u * (cb / sizeof(WCHAR)) + 1u;
+    raw = bytes <= sizeof(stack) ? stack : (WCHAR *)HeapAlloc(GetProcessHeap(), 0, bytes);
+    status = raw ? EDR_TDH_GET_PROPERTY(rec, 0, NULL, 1, &d, cb, (PBYTE)raw)
+                 : ERROR_NOT_ENOUGH_MEMORY;
+  }
+  if (status == ERROR_SUCCESS) {
+    int units = (int)(cb / sizeof(WCHAR));
+    if (!raw[units - 1]) --units;
+    text = (char *)raw + cb;
+    if (units) n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, raw, units,
+                                        text, 3 * units, NULL, NULL);
+    if (!n || memchr(text, 0, (size_t)n)) status = ERROR_INVALID_DATA;
+    text[n] = 0;
+  }
+  edr_tdh_note_property_status(status);
+
+  int ok = 1;
+  size_t loss_bytes = lost[0] ? sizeof("source_completeness=TRUNCATED\nsource_truncated_fields=\n") - 1u + strlen(lost) : 0u;
+  if (status == ERROR_SUCCESS && !strpbrk(text, "\r\n") &&
+      (size_t)n + sizeof("script=\n") + loss_bytes <= cap - *off) {
+    ok = edr_append_process_kv(out, cap, off, "script", text);
+    n = 0;
+  } else {
+    edr_process_loss(lost, sizeof(lost), "source.script_snippet");
+    if (status != ERROR_SUCCESS) n = 0;
+  }
+  if (lost[0]) {
+    ok = ok && append_utf8(out, cap, off, "source_completeness=TRUNCATED\nsource_truncated_fields=%s\n", lost);
+  }
+  if (n) {
+    char sha[65];
+    EdrScriptPreviewStats stats;
+    edr_script_preview_analyze(text, (size_t)n, &stats);
+    ok = ok && append_utf8(out, cap, off, "original_length=%d\n", n);
+    if (edr_sha256_hex((const uint8_t *)text, (size_t)n, sha) == 0)
+      ok = ok && append_utf8(out, cap, off, "script_fragment_sha256=%s\n", sha);
+    if (stats.ws_padding_suspected)
+      ok = ok && append_utf8(out, cap, off, "script_ws_padding=1\nscript_ws_pct=%u\n", stats.ws_pct);
+    /* The history command field retains only a prefix. Place the tail in
+     * the existing metadata prefix as for the bounded XML preview. */
+    if (ok && stats.collapsed_len > 1024u &&
+        edr_script_tail_format(text, (size_t)n, line, 385u))
+      ok = edr_append_process_kv(out, cap, off, "script_tail", line);
+    size_t room = cap - *off - (sizeof("script=\n") - 1u);
+    if (ok && edr_script_preview_format(text, (size_t)n, line, room < line_cap ? room : line_cap, NULL))
+      ok = edr_append_process_kv(out, cap, off, "script", line);
+    SecureZeroMemory(line, line_cap);
+  }
+  if (raw) {
+    SecureZeroMemory(raw, bytes);
+    if (raw != stack) HeapFree(GetProcessHeap(), 0, raw);
+  }
+  return ok;
+}
+
 static void edr_try_append_network_all(PEVENT_RECORD rec,
                                        const EdrPropTry *tries, size_t n,
                                        char *line_buf, size_t line_cap,
@@ -1209,8 +1300,13 @@ size_t edr_tdh_build_slot_payload_observed(PEVENT_RECORD rec, const char *prov_t
   } else if (memcmp(g, &EDR_ETW_GUID_POWERSHELL, sizeof(GUID)) == 0) {
     append_utf8((char *)out, out_cap, &off, "sensor=scriptblock\n");
     append_utf8((char *)out, out_cap, &off, "provider=Microsoft-Windows-PowerShell\n");
-    edr_try_append_all(rec, ps_try, sizeof(ps_try) / sizeof(ps_try[0]), line,
-                       sizeof(line), (char *)out, out_cap, &off);
+    if (rec->EventHeader.EventDescriptor.Id == 4104u) {
+      if (!edr_tdh_ps4104(rec, ps_try, sizeof(ps_try) / sizeof(ps_try[0]), line,
+                           sizeof(line), (char *)out, out_cap, &off)) return 0u;
+    } else {
+      edr_try_append_all(rec, ps_try, sizeof(ps_try) / sizeof(ps_try[0]), line,
+                         sizeof(line), (char *)out, out_cap, &off);
+    }
   } else if (memcmp(g, &EDR_ETW_GUID_AMSI, sizeof(GUID)) == 0) {
     const size_t amsi_start = off;
     append_utf8((char *)out, out_cap, &off, "sensor=amsi\n");

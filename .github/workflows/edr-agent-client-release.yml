@@ -842,6 +842,7 @@ jobs:
             foreach ($proof in @('owner_ranges_adversarial left_split=1 replay=1 eqp_indexed=1 dup_integrity=1',
                                   'owner_ranges_retire dual_phase2=1 dense_facts=1100 turns=',
                                   'ps4104_reassembly ok', 'typed Stop target fields: exact widths',
+                                  'PowerShell TDH 4104: intact, bounded, Unicode, malformed and non-4104 controls passed',
                                   'kernel_file_io_windows: v0/v1', 'registry observation decoder: PASS',
                                   'evidence startup index cost manifest:')) {
               $verified = @(Select-String -LiteralPath build/native-release-LastTest.log -SimpleMatch $proof)
