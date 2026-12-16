@@ -1,4 +1,5 @@
 #include "edr/amsi_etw_context.h"
+#include "edr/script_preview.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -38,16 +39,7 @@ static void sanitize_preview(const char *src, char *dst, size_t cap) {
     dst[0] = '\0';
     return;
   }
-  size_t pos = 0u;
-  for (size_t i = 0u; src[i] && pos + 1u < cap; i++) {
-    unsigned char c = (unsigned char)src[i];
-    if (c == '\r' || c == '\n' || c == '\t') c = ' ';
-    if (c == '"' || c == '\\') c = '\'';
-    if (c >= 0x20u && c != 0x7fu) {
-      dst[pos++] = (char)c;
-    }
-  }
-  dst[pos] = '\0';
+  (void)edr_script_preview_format_ex(src, strlen(src), dst, cap, 1, NULL);
 }
 
 void edr_amsi_etw_context_reset(void) {

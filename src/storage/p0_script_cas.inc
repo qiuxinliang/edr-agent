@@ -32,28 +32,42 @@ static int p0_cas_schema(int first_refs) {
   return ok;
 }
 
-/* One check after all eligible owners have been attached to this source.
- * Charge reference bytes (including identity), plus each pool entry once
- * within this verified generation. The database/WAL guard remains separate. */
+/* Return 1 when within generation budget, 0 when over budget, or -1 on
+ * missing/unreadable pool metadata so integrity gaps never masquerade as quota drops. */
 static int p0_cas_generation_budget(const EdrBehaviorRecord *r) {
   uint32_t limit = 2u * 1024u * 1024u;
 #ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
   limit = env_u32_clamped("EDR_TEST_P0_SCRIPT_CAS_BYTES", limit, 1, limit);
 #endif
-  /* A short-only workload has no pool. Never ignore a marked reference
-   * if the pool cannot be opened. */
+  int have_cas = sqlite3_table_column_metadata(s_db, "main", "p0_script_cas", "key_id",
+      NULL, NULL, NULL, NULL, NULL) == SQLITE_OK;
+  int have_post = sqlite3_table_column_metadata(s_db, "main", "p0_script_post_cas", "key_id",
+      NULL, NULL, NULL, NULL, NULL) == SQLITE_OK;
+  /* Never ignore a marked reference when its backing pool cannot be opened. */
 #define P0_CAS_SCOPE \
-      "WITH refs(k,n) AS (SELECT CASE WHEN substr(e.body,1,12)=" P0_CAS_SQL \
-      " THEN substr(e.body,13,32) END,sum(length(e.body)+length(e.candidate_id)+length(e.fact_id)) " \
+      "WITH refs(k,pk,n) AS (SELECT " \
+      "CASE WHEN substr(e.body,1,12)=" P0_CAS_SQL " THEN substr(e.body,13,32) END," \
+      "CASE WHEN substr(e.body,1,12)=" P0_POST_CAS_SQL " THEN substr(e.body,13,32) END," \
+      "sum(length(e.body)+length(e.candidate_id)+length(e.fact_id)) " \
       "FROM p0_candidates p INDEXED BY idx_candidates_retention_generation " \
       "CROSS JOIN p0_script_evidence e ON e.candidate_id=p.candidate_id " \
       "WHERE p.endpoint_id=?1 AND p.tenant_id=?2 AND p.pid=?3 AND p.process_start_key=?4 " \
-      "AND p.process_creation_filetime_100ns=?5 GROUP BY 1) "
-  const char *sql = sqlite3_table_column_metadata(s_db, "main", "p0_script_cas", "key_id",
-      NULL, NULL, NULL, NULL, NULL) == SQLITE_OK ?
-      P0_CAS_SCOPE "SELECT sum(refs.n+coalesce(32+length(c.body),0)) FROM refs "
-      "LEFT JOIN p0_script_cas c ON c.key_id=refs.k HAVING count(refs.k)=count(c.key_id)" :
-      P0_CAS_SCOPE "SELECT sum(n) FROM refs HAVING count(k)=0";
+      "AND p.process_creation_filetime_100ns=?5 GROUP BY 1,2) "
+  const char *sql =
+      (have_cas && have_post) ?
+          P0_CAS_SCOPE "SELECT sum(refs.n+coalesce(32+length(c.body),0)+coalesce(32+length(pc.body),0)) "
+          "FROM refs LEFT JOIN p0_script_cas c ON c.key_id=refs.k "
+          "LEFT JOIN p0_script_post_cas pc ON pc.key_id=refs.pk "
+          "HAVING count(refs.k)=count(c.key_id) AND count(refs.pk)=count(pc.key_id)" :
+      have_cas ?
+          P0_CAS_SCOPE "SELECT sum(refs.n+coalesce(32+length(c.body),0)) "
+          "FROM refs LEFT JOIN p0_script_cas c ON c.key_id=refs.k "
+          "HAVING count(refs.k)=count(c.key_id) AND count(refs.pk)=0" :
+      have_post ?
+          P0_CAS_SCOPE "SELECT sum(refs.n+coalesce(32+length(pc.body),0)) "
+          "FROM refs LEFT JOIN p0_script_post_cas pc ON pc.key_id=refs.pk "
+          "HAVING count(refs.k)=0 AND count(refs.pk)=count(pc.key_id)" :
+          P0_CAS_SCOPE "SELECT sum(n) FROM refs HAVING count(k)=0 AND count(pk)=0";
 #undef P0_CAS_SCOPE
   sqlite3_stmt *st = NULL;
   char start[32], birth[32];
@@ -266,12 +280,212 @@ static int p0_cas_save(const P0CasChoice *c) {
  * clear header has a format marker and the first fragment's big-endian
  * event time, which is bound into the AAD together with the last time. */
 enum { P0_POST_MARK = sizeof(P0_POST_MAGIC) - 1, P0_POST_HEADER = P0_POST_MARK + 8,
-       P0_POST_OVERHEAD = P0_POST_HEADER + 28 };
+       P0_POST_OVERHEAD = P0_POST_HEADER + 28,
+       P0_POST_CAS_MARK = sizeof(P0_POST_CAS_MAGIC) - 1,
+       P0_POST_CAS_HEADER = P0_POST_CAS_MARK + 32 + 8,
+       P0_POST_CAS_REF_BYTES = P0_POST_CAS_HEADER + 28 };
+
+typedef struct {
+  int ready, save_needed, first_pool;
+  uint8_t id[32];
+  uint8_t *packed;
+  int packed_bytes;
+  size_t packed_cap;
+} P0PostCasPlan;
+
+static void p0_post_cas_plan_free(P0PostCasPlan *plan) {
+  if (!plan) return;
+  if (plan->packed) {
+    OPENSSL_cleanse(plan->packed, plan->packed_cap);
+    free(plan->packed);
+  }
+  OPENSSL_cleanse(plan, sizeof(*plan));
+}
+
+static int p0_post_cas_schema(int first_refs) {
+  int ok = !exec_sql(
+      "CREATE TABLE IF NOT EXISTS p0_script_post_cas("
+      "key_id BLOB NOT NULL PRIMARY KEY,body BLOB NOT NULL);"
+      "CREATE INDEX IF NOT EXISTS p0_script_post_cas_refs ON p0_script_evidence(substr(body,13,32)) "
+      "WHERE substr(body,1,12)=" P0_POST_CAS_SQL ";"
+      "CREATE TRIGGER IF NOT EXISTS p0_script_post_cas_retire AFTER DELETE ON p0_script_evidence "
+      "WHEN substr(OLD.body,1,12)=" P0_POST_CAS_SQL " BEGIN "
+      "DELETE FROM p0_script_post_cas WHERE key_id=substr(OLD.body,13,32) AND NOT EXISTS("
+      "SELECT 1 FROM p0_script_evidence WHERE substr(body,1,12)=" P0_POST_CAS_SQL
+      " AND substr(body,13,32)=substr(OLD.body,13,32)); END;");
+  if (!ok || !first_refs) return ok;
+  sqlite3_stmt *st = NULL;
+  ok = sqlite3_prepare_v2(s_db, "SELECT 1 FROM p0_script_evidence INDEXED BY p0_script_post_cas_refs "
+      "WHERE substr(body,1,12)=" P0_POST_CAS_SQL " LIMIT 1 OFFSET ?1", -1, &st, NULL) == SQLITE_OK &&
+      sqlite3_bind_int(st, 1, first_refs) == SQLITE_OK && sqlite3_step(st) == SQLITE_DONE;
+  sqlite3_finalize(st);
+  return ok;
+}
+
+static int p0_post_cas_key(const EdrAlertWindowQuery *scope, const void *text, int n, uint8_t *id) {
+  EdrSha256Ctx hash;
+  uint8_t digest[32];
+  unsigned len = 0;
+  edr_sha256_init(&hash);
+  candidate_digest_text(&hash, "edr.p0-script.4104.cas.key.v1");
+  candidate_digest_text(&hash, scope->tenant_id);
+  candidate_digest_text(&hash, scope->endpoint_id);
+  edr_sha256_update(&hash, text, (size_t)n);
+  edr_sha256_final(&hash, digest);
+  int ok = HMAC(EVP_sha256(), s_field_crypto.key, 32, digest, sizeof(digest), id, &len) && len == 32;
+  OPENSSL_cleanse(digest, sizeof(digest));
+  return ok;
+}
+
+static int p0_post_cas_box(int encrypt, const uint8_t *id, const void *src, int bytes, uint8_t *dst) {
+  EdrSha256Ctx hash;
+  uint8_t aad[32];
+  edr_sha256_init(&hash);
+  candidate_digest_text(&hash, "edr.p0-script.4104.cas.body.v1");
+  edr_sha256_update(&hash, id, 32);
+  candidate_digest_u64(&hash, (uint64_t)bytes);
+  edr_sha256_final(&hash, aad);
+  return p0_script_box_bounded(encrypt, aad, src, bytes, dst, (int)EDR_PS4104_ORIGINAL_MAX + 1);
+}
+
+static int p0_post_cas_unused(int have_pool, const uint8_t *id) {
+  const char *sql = have_pool ?
+      "SELECT 1 FROM p0_script_evidence INDEXED BY p0_script_post_cas_refs "
+      "WHERE substr(body,1,12)=" P0_POST_CAS_SQL " AND substr(body,13,32)=?1 LIMIT 1" :
+      "SELECT 1 FROM main.sqlite_master WHERE name COLLATE NOCASE IN "
+      "('p0_script_post_cas','p0_script_post_cas_refs','p0_script_post_cas_retire') LIMIT 1";
+  sqlite3_stmt *st = NULL;
+  int ok = sqlite3_prepare_v2(s_db, sql, -1, &st, NULL) == SQLITE_OK &&
+      (!have_pool || sqlite3_bind_blob(st, 1, id, 32, SQLITE_STATIC) == SQLITE_OK) &&
+      sqlite3_step(st) == SQLITE_DONE;
+  sqlite3_finalize(st);
+  return ok;
+}
+
+static int p0_post_cas_load(const EdrAlertWindowQuery *scope, const uint8_t *id, uint8_t *out, int cap) {
+  sqlite3_stmt *st = NULL;
+  size_t packed_cap = (size_t)EDR_PS4104_ORIGINAL_MAX + 1u;
+  uint8_t *packed = malloc(packed_cap);
+  uint8_t actual[32];
+  int rc = -1;
+  if (!packed) return -1;
+  if (sqlite3_prepare_v2(s_db, "SELECT body FROM p0_script_post_cas WHERE key_id=?1",
+                         -1, &st, NULL) != SQLITE_OK ||
+      sqlite3_bind_blob(st, 1, id, 32, SQLITE_STATIC) != SQLITE_OK) goto done;
+  int step = sqlite3_step(st);
+  if (step == SQLITE_DONE) { rc = 0; goto done; }
+  if (step != SQLITE_ROW || sqlite3_column_type(st, 0) != SQLITE_BLOB) goto done;
+  int n = sqlite3_column_bytes(st, 0) - 29;
+  if (n <= 0 || n > (int)EDR_PS4104_ORIGINAL_MAX ||
+      !p0_post_cas_box(0, id, sqlite3_column_blob(st, 0), n + 1, packed)) goto done;
+  if (!packed[0]) {
+    if (n > cap) goto done;
+    memcpy(out, packed + 1, (size_t)n);
+#ifdef EDR_HAVE_ZSTD
+  } else if (packed[0] == 1) {
+    const void *frame = packed + 1;
+    size_t size = (size_t)n;
+    unsigned long long raw = ZSTD_getFrameContentSize(frame, size);
+    if (raw <= size || raw > (unsigned)cap || ZSTD_getDictID_fromFrame(frame, size) ||
+        ZSTD_findFrameCompressedSize(frame, size) != size ||
+        ZSTD_decompress(out, (size_t)raw, frame, size) != raw) goto done;
+    n = (int)raw;
+#endif
+  } else goto done;
+  if (n >= 1 && p0_post_cas_key(scope, out, n, actual) && !CRYPTO_memcmp(id, actual, 32)) rc = n;
+done:
+  OPENSSL_cleanse(packed, packed_cap);
+  free(packed);
+  sqlite3_finalize(st);
+  return rc;
+}
+
+static int p0_post_cas_prepare(P0PostCasPlan *plan, const EdrAlertWindowQuery *scope,
+                               const char *text, int len) {
+  if (!plan || !text || len < 1 || len > (int)EDR_PS4104_ORIGINAL_MAX) return 0;
+  p0_post_cas_plan_free(plan);
+  if (!p0_post_cas_key(scope, text, len, plan->id)) return 0;
+  int have_pool = sqlite3_table_column_metadata(s_db, "main", "p0_script_post_cas", "key_id",
+                                                NULL, NULL, NULL, NULL, NULL) == SQLITE_OK;
+  uint8_t *existing = malloc((size_t)len);
+  if (!existing) return 0;
+  int prior = have_pool ? p0_post_cas_load(scope, plan->id, existing, len) : 0;
+  if (prior < 0) {
+    OPENSSL_cleanse(existing, (size_t)len);
+    free(existing);
+    return 0;
+  }
+  if (prior > 0) {
+    int match = prior == len && !CRYPTO_memcmp(existing, text, (size_t)len);
+    OPENSSL_cleanse(existing, (size_t)len);
+    free(existing);
+    if (!match) return 0;
+    plan->ready = 1;
+    plan->save_needed = 0;
+    return 1;
+  }
+  OPENSSL_cleanse(existing, (size_t)len);
+  free(existing);
+  if (!p0_post_cas_unused(have_pool, plan->id)) return 0;
+  plan->packed_cap = (size_t)len + 1u;
+  plan->packed = malloc(plan->packed_cap);
+  if (!plan->packed) {
+    plan->packed_cap = 0u;
+    return 0;
+  }
+  int stored = len;
+  plan->packed[0] = 0;
+#ifdef EDR_HAVE_ZSTD
+  if (len > 1) {
+    size_t zsz = ZSTD_compress(plan->packed + 1, (size_t)len - 1u, text, (size_t)len, 1);
+    if (!ZSTD_isError(zsz)) {
+      plan->packed[0] = 1;
+      stored = (int)zsz;
+    } else if (ZSTD_getErrorCode(zsz) != ZSTD_error_dstSize_tooSmall) {
+      p0_post_cas_plan_free(plan);
+      return 0;
+    }
+  }
+#endif
+  if (!plan->packed[0]) memcpy(plan->packed + 1, text, (size_t)len);
+  plan->packed_bytes = stored + 1;
+  plan->first_pool = !have_pool;
+  plan->save_needed = 1;
+  plan->ready = 1;
+  return 1;
+}
+
+static int p0_post_cas_save(const P0PostCasPlan *plan) {
+  if (!plan || !plan->ready || !plan->save_needed || !plan->packed) return 0;
+  size_t sealed_cap = (size_t)plan->packed_bytes + 28u;
+  uint8_t *sealed = malloc(sealed_cap);
+  if (!sealed) return 0;
+  sqlite3_stmt *st = NULL;
+  int ok = p0_post_cas_box(1, plan->id, plan->packed, plan->packed_bytes, sealed) &&
+      sqlite3_prepare_v2(s_db, "INSERT INTO p0_script_post_cas(key_id,body) VALUES(?1,?2)",
+                         -1, &st, NULL) == SQLITE_OK &&
+      sqlite3_bind_blob(st, 1, plan->id, 32, SQLITE_STATIC) == SQLITE_OK &&
+      sqlite3_bind_blob(st, 2, sealed, plan->packed_bytes + 28, SQLITE_STATIC) == SQLITE_OK &&
+      sqlite3_step(st) == SQLITE_DONE && sqlite3_changes(s_db) == 1;
+  sqlite3_finalize(st);
+  OPENSSL_cleanse(sealed, sealed_cap);
+  free(sealed);
+  return ok;
+}
 
 static int p0_script_seal(const EdrAlertWindowQuery *scope, const char *owner, const P0ScriptRef *ref,
-                         const char *text, int n, const P0CasChoice *choice, uint8_t *out) {
+                         const char *text, int n, const P0CasChoice *choice,
+                         const P0PostCasPlan *post_cas, uint8_t *out) {
   if (ref->process_post) {
     if (choice) return 0;
+    if (post_cas && post_cas->ready) {
+      memcpy(out, P0_POST_CAS_MAGIC, P0_POST_CAS_MARK);
+      memcpy(out + P0_POST_CAS_MARK, post_cas->id, sizeof(post_cas->id));
+      for (unsigned i = 0; i < 8; ++i)
+        out[P0_POST_CAS_MARK + 32u + i] = (uint8_t)(ref->first_ns >> (56 - 8 * i));
+      return p0_script_crypt(1, scope, owner, ref, post_cas->id, "", 0, out + P0_POST_CAS_HEADER)
+                 ? P0_POST_CAS_REF_BYTES : 0;
+    }
     memcpy(out, P0_POST_MAGIC, P0_POST_MARK);
     for (unsigned i = 0; i < 8; ++i)
       out[P0_POST_MARK + i] = (uint8_t)(ref->first_ns >> (56 - 8 * i));
@@ -292,14 +506,28 @@ static int p0_script_open(const EdrAlertWindowQuery *scope, const char *owner, c
   if (!src || n < 29 || cap < EDR_BR_STR_LONG) return 0;
   int bytes = n - 28, suffix = bytes - P0_CAS_HEADER;
   if (ref->process_post) {
-    bytes = n - P0_POST_OVERHEAD;
-    if (bytes < 1 || (size_t)bytes >= cap || (size_t)bytes > EDR_PS4104_ORIGINAL_MAX ||
-        memcmp(src, P0_POST_MAGIC, P0_POST_MARK)) return 0;
-    P0ScriptRef bound = *ref;
-    bound.first_ns = 0;
-    for (unsigned i = 0; i < 8; ++i)
-      bound.first_ns = (bound.first_ns << 8) | src[P0_POST_MARK + i];
-    if (!p0_script_crypt(0, scope, owner, &bound, NULL, src + P0_POST_HEADER, bytes, out)) return 0;
+    if (n == P0_POST_CAS_REF_BYTES && !memcmp(src, P0_POST_CAS_MAGIC, P0_POST_CAS_MARK)) {
+      P0ScriptRef bound = *ref;
+      uint8_t dummy = 0;
+      bound.first_ns = 0;
+      for (unsigned i = 0; i < 8; ++i)
+        bound.first_ns = (bound.first_ns << 8) | src[P0_POST_CAS_MARK + 32u + i];
+      if (!p0_script_crypt(0, scope, owner, &bound, src + P0_POST_CAS_MARK,
+                           src + P0_POST_CAS_HEADER, 0, &dummy)) return 0;
+      bytes = p0_post_cas_load(scope, src + P0_POST_CAS_MARK, out,
+                               (int)(cap > EDR_PS4104_ORIGINAL_MAX + 1u ? EDR_PS4104_ORIGINAL_MAX : cap - 1u));
+      if (bytes <= 0) return 0;
+      if (pooled) *pooled = 1;
+    } else {
+      bytes = n - P0_POST_OVERHEAD;
+      if (bytes < 1 || (size_t)bytes >= cap || (size_t)bytes > EDR_PS4104_ORIGINAL_MAX ||
+          memcmp(src, P0_POST_MAGIC, P0_POST_MARK)) return 0;
+      P0ScriptRef bound = *ref;
+      bound.first_ns = 0;
+      for (unsigned i = 0; i < 8; ++i)
+        bound.first_ns = (bound.first_ns << 8) | src[P0_POST_MARK + i];
+      if (!p0_script_crypt(0, scope, owner, &bound, NULL, src + P0_POST_HEADER, bytes, out)) return 0;
+    }
   } else if (n > (int)EDR_BR_STR_LONG + 27) {
     return 0;
   } else if (suffix >= 0 && suffix <= P0_CAS_SUFFIX && !memcmp(src, P0_CAS_MAGIC, P0_CAS_MARK) &&

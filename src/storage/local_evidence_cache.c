@@ -6197,6 +6197,10 @@ static int p0_script_available_locked(void);
 static int p0_script_qualified(const cJSON *event);
 static void p0_script_capture_locked(const EdrBehaviorRecord *r, const char *trigger,
     unsigned first, char candidates[][160], uint32_t count, const PreparedContextArtifacts *post);
+static void p0_script_delay_clear_locked(void);
+static void p0_script_delay_stage_locked(const EdrBehaviorRecord *r);
+static void p0_script_delay_drain_locked(const EdrBehaviorRecord *owner_rec,
+    const char *candidate_id, int64_t post_until_ns);
 
 static void sqlite_free_prepared_context_refs(PreparedContextArtifacts *prepared) {
   if (!prepared) return;
@@ -7710,6 +7714,9 @@ static int sqlite_record_candidate(const EdrBehaviorRecord *r, const char *candi
   s_status.retention_parent_protections += parent_refs;
   if (alert_parent && r->type == EDR_EVENT_SCRIPT_POWERSHELL)
     p0_script_capture_locked(r, candidate_id, parent_refs, NULL, 0, NULL);
+  if (!restore && alert_parent && r->type == EDR_EVENT_PROCESS_CREATE &&
+      window_plan.count && window_plan.slots[0].pid == r->pid)
+    p0_script_delay_drain_locked(r, candidate_id, window_plan.slots[0].until_ns);
   if ((unsigned)r->type < EDR_LOCAL_EVIDENCE_EVENT_TYPE_BUCKETS)
     s_status.context_ref_writes_by_event_type[(unsigned)r->type] += parent_refs;
   return 0;
@@ -9784,6 +9791,7 @@ static int evidence_cache_close_locked(void) {
   s_pending_owner_count = 0;
 #endif
 #if defined(EDR_HAVE_SQLITE)
+  p0_script_delay_clear_locked();
   int rolled_back_on_close = 0;
   char rollback_cause[sizeof(s_status.last_error)] = "";
   if (s_context_rollback.db && !s_context_rollback.closing)
@@ -12533,6 +12541,9 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
   if (!store_candidate && !store_context) {
     if (!extra) {
       context_ring_capture(r);
+#if defined(EDR_HAVE_SQLITE)
+      p0_script_delay_stage_locked(r);
+#endif
     } else {
       int capture = optional_pre_capture(r, runtime_write, previous_runtime, ts);
       if (capture != 0) {

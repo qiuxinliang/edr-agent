@@ -16,6 +16,8 @@
 
 #include "edr/etw_guids_win.h"
 #include "edr/etw_tdh_win.h"
+#include "edr/script_preview.h"
+#include "edr/sha256.h"
 
 #include <stddef.h>
 #include <stdarg.h>
@@ -1210,6 +1212,7 @@ size_t edr_tdh_build_slot_payload_observed(PEVENT_RECORD rec, const char *prov_t
     edr_try_append_all(rec, ps_try, sizeof(ps_try) / sizeof(ps_try[0]), line,
                        sizeof(line), (char *)out, out_cap, &off);
   } else if (memcmp(g, &EDR_ETW_GUID_AMSI, sizeof(GUID)) == 0) {
+    const size_t amsi_start = off;
     append_utf8((char *)out, out_cap, &off, "sensor=amsi\n");
     append_utf8((char *)out, out_cap, &off, "provider=Microsoft-Antimalware-Scan-Interface\n");
     edr_try_append_all(rec, amsi_try, sizeof(amsi_try) / sizeof(amsi_try[0]), line,
@@ -1240,32 +1243,70 @@ size_t edr_tdh_build_slot_payload_observed(PEVENT_RECORD rec, const char *prov_t
         }
       }
     }
+    if (off < out_cap) out[off] = '\0';
+    int have_hash = (off > amsi_start && strstr((const char *)out + amsi_start, "script_hash=") != NULL);
     {
+      enum { EDR_AMSI_TDH_MAX_BYTES = 131072u };
       static const PCWSTR content_names[] = {L"content", L"Content"};
       for (size_t ci = 0u; ci < 2u; ci++) {
         PROPERTY_DATA_DESCRIPTOR pdd;
         ULONG cb = 0u;
-        BYTE raw[512];
         memset(&pdd, 0, sizeof(pdd));
         pdd.PropertyName = (ULONGLONG)(ULONG_PTR)content_names[ci];
         pdd.ArrayIndex = ULONG_MAX;
         if (EDR_TDH_GET_PROPERTY_SIZE(rec, 0, NULL, 1, &pdd, &cb) == ERROR_SUCCESS && cb > 0u) {
-          ULONG rsz = cb > (ULONG)sizeof(raw) ? (ULONG)sizeof(raw) : cb;
-          if (EDR_TDH_GET_PROPERTY(rec, 0, NULL, 1, &pdd, rsz, raw) == ERROR_SUCCESS) {
-            char preview[256];
-            size_t p = 0u;
-            int looks_utf16 = (rsz >= 4u && raw[1] == 0u && raw[3] == 0u);
-            size_t step = looks_utf16 ? 2u : 1u;
-            for (size_t b = 0u; b < (size_t)rsz && p + 1u < sizeof(preview); b += step) {
-              unsigned char ch = raw[b];
-              if (ch == '\r' || ch == '\n' || ch == '\t') ch = ' ';
-              if (ch >= 0x20u && ch < 0x7fu) preview[p++] = (char)ch;
+          if (cb > EDR_AMSI_TDH_MAX_BYTES) {
+            append_utf8((char *)out, out_cap, &off, "amsi_content_oversized=1\n");
+            append_utf8((char *)out, out_cap, &off, "amsi_original_bytes=%lu\n", (unsigned long)cb);
+            break;
+          }
+          BYTE stack_raw[4096];
+          BYTE *raw_buf = (cb <= (ULONG)sizeof(stack_raw))
+                              ? stack_raw
+                              : (BYTE *)HeapAlloc(GetProcessHeap(), 0, cb);
+          if (!raw_buf) break;
+          if (EDR_TDH_GET_PROPERTY(rec, 0, NULL, 1, &pdd, cb, raw_buf) == ERROR_SUCCESS) {
+            if (!have_hash) {
+              char computed_hash[65];
+              if (edr_sha256_hex(raw_buf, (size_t)cb, computed_hash) == 0) {
+                append_utf8((char *)out, out_cap, &off, "script_hash=%s\n", computed_hash);
+              }
             }
-            preview[p] = '\0';
-            if (preview[0]) {
-              append_utf8((char *)out, out_cap, &off, "amsi_content=%s\n", preview);
+            char stack_dec[8192];
+            size_t dec_cap = (size_t)cb * 2u + 8u;
+            char *dec_buf = (dec_cap <= sizeof(stack_dec))
+                                ? stack_dec
+                                : (char *)HeapAlloc(GetProcessHeap(), 0, dec_cap);
+            size_t actual_dec_cap = (dec_buf == stack_dec) ? sizeof(stack_dec) : dec_cap;
+            if (dec_buf) {
+              size_t dec_len = 0u;
+              (void)edr_amsi_decode_raw_to_utf8(raw_buf, (size_t)cb, dec_buf, actual_dec_cap, &dec_len);
+              if (dec_len > 0u) {
+                EdrScriptPreviewStats stats;
+                edr_script_preview_analyze(dec_buf, dec_len, &stats);
+                /* Emit short metadata before amsi_content so long scripts cannot starve metadata. */
+                append_utf8((char *)out, out_cap, &off, "original_length=%zu\n", dec_len);
+                if (stats.ws_padding_suspected) {
+                  append_utf8((char *)out, out_cap, &off, "script_ws_padding=1\n");
+                  append_utf8((char *)out, out_cap, &off, "script_ws_pct=%u\n", stats.ws_pct);
+                }
+                size_t remain = (out_cap > off + 32u) ? (out_cap - off - 32u) : 0u;
+                size_t preview_cap = remain < 2048u ? remain : 2048u;
+                if (preview_cap >= 16u) {
+                  char preview[2048];
+                  (void)edr_script_preview_format(dec_buf, dec_len, preview, preview_cap, NULL);
+                  if (preview[0]) {
+                    append_utf8((char *)out, out_cap, &off, "amsi_content=%s\n", preview);
+                  }
+                  SecureZeroMemory(preview, sizeof(preview));
+                }
+              }
+              SecureZeroMemory(dec_buf, actual_dec_cap);
+              if (dec_buf != stack_dec) HeapFree(GetProcessHeap(), 0, dec_buf);
             }
           }
+          SecureZeroMemory(raw_buf, cb);
+          if (raw_buf != stack_raw) HeapFree(GetProcessHeap(), 0, raw_buf);
           break;
         }
       }

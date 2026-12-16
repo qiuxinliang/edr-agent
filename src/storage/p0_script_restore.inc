@@ -12,7 +12,8 @@ static int p0_restore_authorize(void *arg, int action, const char *table, const 
   (void)arg;
   if (action != SQLITE_INSERT && action != SQLITE_UPDATE && action != SQLITE_DELETE) return SQLITE_OK;
   if (!db || strcmp(db, "main") || !table || origin) return SQLITE_DENY;
-  if (action == SQLITE_DELETE && !strcmp(table, "p0_script_cas")) return SQLITE_OK;
+  if (action == SQLITE_DELETE &&
+      (!strcmp(table, "p0_script_cas") || !strcmp(table, "p0_script_post_cas"))) return SQLITE_OK;
   return action == SQLITE_UPDATE && !strcmp(table, "p0_script_evidence") &&
       column && !strcmp(column, "body") ? SQLITE_OK : SQLITE_DENY;
 }
@@ -44,6 +45,8 @@ static int p0_restore_ref(const EdrAlertWindowQuery *scope, const char *owner, c
   uint8_t preview[EDR_BR_STR_LONG], verify[EDR_BR_STR_LONG], sealed[EDR_BR_STR_LONG + 28], key[32];
   size_t cap = ref->process_post ? EDR_PS4104_ORIGINAL_MAX + 1u : sizeof(preview);
   uint8_t *plain = ref->process_post ? malloc(cap) : preview;
+  uint8_t *post_sealed = NULL, *post_verify = NULL;
+  size_t post_sealed_cap = 0u, post_verify_cap = 0u;
   if (!plain) return 0;
   sqlite3_stmt *get = NULL, *write = NULL;
   int ok = 0, pooled = 0;
@@ -56,8 +59,50 @@ static int p0_restore_ref(const EdrAlertWindowQuery *scope, const char *owner, c
       !p0_script_open(scope, owner, ref, sqlite3_column_blob(get, 0), sqlite3_column_bytes(get, 0),
                       plain, cap, &pooled)) goto done;
   if (!pooled) { ok = sqlite3_step(get) == SQLITE_DONE; goto done; }
-  memcpy(key, (const uint8_t *)sqlite3_column_blob(get, 0) + P0_CAS_MARK, sizeof(key));
+  const uint8_t *blob = (const uint8_t *)sqlite3_column_blob(get, 0);
   int n = (int)strlen((char *)plain);
+  if (ref->process_post) {
+    P0ScriptRef inline_ref = *ref;
+    inline_ref.first_ns = 0u;
+    memcpy(key, blob + P0_POST_CAS_MARK, sizeof(key));
+    for (unsigned i = 0; i < 8; ++i)
+      inline_ref.first_ns = (inline_ref.first_ns << 8) | blob[P0_POST_CAS_MARK + 32u + i];
+    post_sealed_cap = (size_t)n + P0_POST_OVERHEAD;
+    post_verify_cap = (size_t)n + 1u;
+    post_sealed = malloc(post_sealed_cap);
+    post_verify = malloc(post_verify_cap);
+    if (!post_sealed || !post_verify) goto done;
+    int slen = p0_script_seal(scope, owner, &inline_ref, (const char *)plain, n, NULL, NULL, post_sealed);
+    if (slen != n + (int)P0_POST_OVERHEAD ||
+        sqlite3_step(get) != SQLITE_DONE || sqlite3_reset(get) != SQLITE_OK ||
+        sqlite3_prepare_v2(s_db, "UPDATE p0_script_evidence SET body=?3 "
+            "WHERE candidate_id=?1 AND fact_id=?2 AND conflict=0", -1, &write, NULL) != SQLITE_OK ||
+        sqlite3_bind_text(write, 1, owner, -1, SQLITE_STATIC) != SQLITE_OK ||
+        sqlite3_bind_text(write, 2, ref->fact, -1, SQLITE_STATIC) != SQLITE_OK ||
+        sqlite3_bind_blob(write, 3, post_sealed, slen, SQLITE_STATIC) != SQLITE_OK ||
+        sqlite3_step(write) != SQLITE_DONE || sqlite3_changes(s_db) != 1) goto done;
+    sqlite3_finalize(write); write = NULL;
+    if (sqlite3_step(get) != SQLITE_ROW || sqlite3_column_type(get, 0) != SQLITE_BLOB ||
+        sqlite3_column_type(get, 1) != SQLITE_INTEGER || sqlite3_column_int64(get, 1) ||
+        sqlite3_column_bytes(get, 0) != slen) goto done;
+    const uint8_t *rblob = (const uint8_t *)sqlite3_column_blob(get, 0);
+    P0ScriptRef rebound = *ref;
+    rebound.first_ns = 0u;
+    if (memcmp(rblob, P0_POST_MAGIC, P0_POST_MARK) != 0) goto done;
+    for (unsigned i = 0; i < 8; ++i)
+      rebound.first_ns = (rebound.first_ns << 8) | rblob[P0_POST_MARK + i];
+    if (rebound.first_ns != inline_ref.first_ns ||
+        !p0_script_crypt(0, scope, owner, &rebound, NULL, rblob + P0_POST_HEADER, n, post_verify) ||
+        CRYPTO_memcmp(plain, post_verify, (size_t)n) != 0 ||
+        sqlite3_step(get) != SQLITE_DONE) goto done;
+    ok = sqlite3_prepare_v2(s_db, "DELETE FROM p0_script_post_cas WHERE key_id=?1 AND NOT EXISTS("
+        "SELECT 1 FROM p0_script_evidence WHERE substr(body,1,12)=" P0_POST_CAS_SQL
+        " AND substr(body,13,32)=?1)", -1, &write, NULL) == SQLITE_OK &&
+        sqlite3_bind_blob(write, 1, key, sizeof(key), SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_step(write) == SQLITE_DONE && sqlite3_changes(s_db) <= 1;
+    goto done;
+  }
+  memcpy(key, blob + P0_CAS_MARK, sizeof(key));
   if (sqlite3_step(get) != SQLITE_DONE || sqlite3_reset(get) != SQLITE_OK ||
       !p0_script_crypt(1, scope, owner, ref, NULL, plain, n, sealed) ||
       sqlite3_prepare_v2(s_db, "UPDATE p0_script_evidence SET body=?3 "
@@ -85,6 +130,8 @@ done:
   sqlite3_finalize(write);
   OPENSSL_cleanse(plain, cap);
   if (ref->process_post) free(plain);
+  if (post_sealed) { OPENSSL_cleanse(post_sealed, post_sealed_cap); free(post_sealed); }
+  if (post_verify) { OPENSSL_cleanse(post_verify, post_verify_cap); free(post_verify); }
   OPENSSL_cleanse(verify, sizeof(verify));
   return ok;
 }
@@ -153,9 +200,10 @@ static const char *p0_restore_copy(uint64_t cap, uint64_t until) {
       !p0_restore_room(cap, wal)) return "insufficient restore budget for main database and WAL";
   sqlite3_int64 refs = p0_restore_number("SELECT count(*) FROM sqlite_master WHERE name='p0_script_evidence' COLLATE NOCASE");
   sqlite3_int64 pool = p0_restore_number("SELECT count(*) FROM sqlite_master WHERE name='p0_script_cas' COLLATE NOCASE");
+  sqlite3_int64 post_pool = p0_restore_number("SELECT count(*) FROM sqlite_master WHERE name='p0_script_post_cas' COLLATE NOCASE");
   if (refs == 1) refs = p0_restore_number("SELECT count(*) FROM "
       "(SELECT candidate_id,fact_id,body,conflict FROM p0_script_evidence)");
-  if (refs < 0 || pool < 0) return "cannot inspect script tables";
+  if (refs < 0 || pool < 0 || post_pool < 0) return "cannot inspect script tables";
   if (refs) {
     if (!evidence_field_crypto_enabled() || evidence_field_crypto_load_key_locked(0) != 1)
       return "original field encryption key unavailable; preserve copy and supply original key";
@@ -190,6 +238,8 @@ static const char *p0_restore_copy(uint64_t cap, uint64_t until) {
   }
   if (pool && p0_restore_number("SELECT count(*) FROM (SELECT key_id,body FROM p0_script_cas)"))
     return "unverified or orphaned script objects remain; preserve copy";
+  if (post_pool && p0_restore_number("SELECT count(*) FROM (SELECT key_id,body FROM p0_script_post_cas)"))
+    return "unverified or orphaned post script objects remain; preserve copy";
   return NULL;
 }
 #endif

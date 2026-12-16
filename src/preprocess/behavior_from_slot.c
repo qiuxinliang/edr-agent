@@ -1290,6 +1290,7 @@ typedef struct {
   char attrib_source[32];
   char attrib_basis[160];
   char sensor_detail[2048];
+  char script_tail[400];
   char fw_id[96];
   char fw_rule[256];
   char fw_mod[512];
@@ -2194,9 +2195,13 @@ static void apply_kv(Etw1Fields *f, const char *key, const char *val) {
              strcmp(key, "linux_writer_tid") == 0 || strcmp(key, "linux_task_start_ns") == 0 ||
              strcmp(key, "linux_event_boot_ns") == 0) {
     append_sensor_kv(f, key, val);
+  } else if (strcmp(key, "script_tail") == 0) {
+    snprintf(f->script_tail, sizeof(f->script_tail), "%s", val);
   } else if (strcmp(key, "sensor") == 0 || strcmp(key, "source") == 0 || strcmp(key, "provider") == 0 ||
              strcmp(key, "scriptblock_id") == 0 || strcmp(key, "script_block_id") == 0 ||
              strcmp(key, "original_length") == 0 ||
+             strcmp(key, "script_ws_padding") == 0 || strcmp(key, "script_ws_pct") == 0 ||
+             strcmp(key, "amsi_content_oversized") == 0 || strcmp(key, "amsi_original_bytes") == 0 ||
              strcmp(key, "amsi_result") == 0 || strcmp(key, "script_hash") == 0 ||
              strcmp(key, "script_hash_scope") == 0 ||
              strcmp(key, "module") == 0 ||
@@ -2773,21 +2778,47 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
                                     "exe_hash");
     }
     /* The bounded ordinary-history preview may be shorter than the slot.
-     * Keep 4104 length/digest/coverage ahead of the truncated script body. */
+     * Keep 4104 length/digest/coverage/tail ahead of the truncated script body. */
     if (r->type == EDR_EVENT_SCRIPT_POWERSHELL && ef.eid == 4104u &&
-        !strcmp(ef.prov, "ps") && ef.source_truncated && ef.sensor_detail[0]) {
-      size_t meta = strlen(ef.sensor_detail);
-      size_t n = strlen(ef.script);
-      if (n > sizeof(r->script_snippet) - meta - 2u) {
-        n = sizeof(r->script_snippet) - meta - 2u;
-        while (n && ((unsigned char)ef.script[n] & 0xc0u) == 0x80u) --n;
+        !strcmp(ef.prov, "ps") && ef.source_truncated &&
+        (ef.sensor_detail[0] || ef.script_tail[0])) {
+      size_t meta = 0u;
+      if (ef.sensor_detail[0]) {
+        meta = strlen(ef.sensor_detail);
+        if (meta >= sizeof(r->script_snippet) - 2u) {
+          meta = sizeof(r->script_snippet) - 2u;
+        }
+        memcpy(r->script_snippet, ef.sensor_detail, meta);
+      }
+      if (ef.script_tail[0] && meta + 16u < sizeof(r->script_snippet)) {
+        int tn = snprintf(r->script_snippet + meta, sizeof(r->script_snippet) - meta,
+                          "%sscript_tail=%s", meta > 0u ? " " : "", ef.script_tail);
+        if (tn > 0) {
+          size_t added = (size_t)tn;
+          if (meta + added >= sizeof(r->script_snippet)) {
+            meta = sizeof(r->script_snippet) - 1u;
+          } else {
+            meta += added;
+          }
+        }
+      }
+      if (meta + 2u < sizeof(r->script_snippet)) {
+        size_t n = strlen(ef.script);
+        size_t max_script = sizeof(r->script_snippet) - meta - 2u;
+        if (n > max_script) {
+          n = max_script;
+          while (n && ((unsigned char)ef.script[n] & 0xc0u) == 0x80u) --n;
+          mark_source_truncation(r, "script_snippet");
+        }
+        r->script_snippet[meta++] = ' ';
+        memcpy(r->script_snippet + meta, ef.script, n);
+        r->script_snippet[meta + n] = 0;
+      } else {
+        r->script_snippet[meta] = 0;
         mark_source_truncation(r, "script_snippet");
       }
-      memcpy(r->script_snippet, ef.sensor_detail, meta);
-      r->script_snippet[meta++] = ' ';
-      memcpy(r->script_snippet + meta, ef.script, n);
-      r->script_snippet[meta + n] = 0;
       ef.sensor_detail[0] = 0;
+      ef.script_tail[0] = 0;
     } else if (ef.script[0]) {
       snprintf(r->script_snippet, sizeof(r->script_snippet), "%s", ef.script);
     }

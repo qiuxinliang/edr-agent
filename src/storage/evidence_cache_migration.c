@@ -137,7 +137,7 @@ int edr_local_evidence_cache_script_rollback_preflight(const char *path, int tar
   int result = -1;
   MigrationDeadline deadline = { migration_clock_ms() + 2000u, NULL, NULL };
   EdrContextStore store = {0};
-  sqlite3_int64 invalid, pool, refs, present = 0;
+  sqlite3_int64 invalid, pool, post_pool, refs, present = 0;
   if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) goto done;
   sqlite3_progress_handler(db, 1000, interrupted, &deadline);
   if (sqlite3_busy_timeout(db, 200) != SQLITE_OK ||
@@ -147,10 +147,17 @@ int edr_local_evidence_cache_script_rollback_preflight(const char *path, int tar
       scalar(db, "SELECT count(*) FROM main.sqlite_master WHERE type='table' AND "
                  "name='p0_script_cas' COLLATE NOCASE", &pool) ||
       scalar(db, "SELECT count(*) FROM main.sqlite_master WHERE type='table' AND "
+                 "name='p0_script_post_cas' COLLATE NOCASE", &post_pool) ||
+      scalar(db, "SELECT count(*) FROM main.sqlite_master WHERE type='table' AND "
                  "name='p0_script_evidence' COLLATE NOCASE", &refs)) goto done;
   if (pool) {
     if (scalar(db, "SELECT EXISTS(SELECT key_id,body FROM main.p0_script_cas)", &present)) goto done;
     if (present && !target_reads_cas) { result = 1; goto done; }
+  }
+  if (post_pool) {
+    sqlite3_int64 post_present = 0;
+    if (scalar(db, "SELECT EXISTS(SELECT key_id,body FROM main.p0_script_post_cas)", &post_present)) goto done;
+    if (post_present) { result = 1; goto done; }
   }
   /* A missing or empty pool is insufficient. A coincidental match on a v1
    * random IV is conservatively refused without opening the field key. */
@@ -159,7 +166,8 @@ int edr_local_evidence_cache_script_rollback_preflight(const char *path, int tar
         "SELECT EXISTS(SELECT candidate_id,fact_id,conflict FROM main.p0_script_evidence "
         "WHERE typeof(body)!='blob' OR length(body) NOT BETWEEN 29 AND %u OR "
         "(%d AND substr(body,1,length(" P0_CAS_SQL "))=" P0_CAS_SQL ") OR "
-        "substr(body,1,length(" P0_POST_SQL "))=" P0_POST_SQL ")",
+        "substr(body,1,length(" P0_POST_SQL "))=" P0_POST_SQL " OR "
+        "substr(body,1,length(" P0_POST_CAS_SQL "))=" P0_POST_CAS_SQL ")",
         (unsigned)EDR_BR_STR_LONG + 27u, !target_reads_cas || !pool || !present);
     if (!sql) goto done;
     int rc = scalar(db, sql, &present);

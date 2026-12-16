@@ -665,7 +665,8 @@ if(WIN32)
     ${CMAKE_CURRENT_SOURCE_DIR}/test_kernel_file_io_windows.c
     ${CMAKE_CURRENT_SOURCE_DIR}/test_file_object_binding.c
     ${CMAKE_SOURCE_DIR}/src/collector/etw_tdh_win.c
-    ${CMAKE_SOURCE_DIR}/src/preprocess/process_generation.c)
+    ${CMAKE_SOURCE_DIR}/src/preprocess/process_generation.c
+    ${CMAKE_SOURCE_DIR}/src/command/sha256.c)
   target_include_directories(test_kernel_file_io_windows PRIVATE ${CMAKE_SOURCE_DIR}/include)
   target_link_libraries(test_kernel_file_io_windows PRIVATE tdh)
   target_compile_definitions(test_kernel_file_io_windows PRIVATE EDR_FILE_OBJECT_BINDING_NO_MAIN=1)
@@ -680,7 +681,8 @@ if(WIN32)
     ${CMAKE_SOURCE_DIR}/src/collector/etw_tdh_win.c
     ${CMAKE_SOURCE_DIR}/src/preprocess/behavior_record.c
     ${CMAKE_SOURCE_DIR}/src/preprocess/behavior_from_slot.c
-    ${CMAKE_SOURCE_DIR}/src/detection/policy_v2.c)
+    ${CMAKE_SOURCE_DIR}/src/detection/policy_v2.c
+    ${CMAKE_SOURCE_DIR}/src/command/sha256.c)
   target_include_directories(test_etw_process_payload_windows PRIVATE ${CMAKE_SOURCE_DIR}/include)
   target_compile_definitions(test_etw_process_payload_windows PRIVATE EDR_TDH_TESTING=1)
   target_link_libraries(test_etw_process_payload_windows PRIVATE tdh)
@@ -1725,6 +1727,14 @@ edr_apply_test_warnings(test_ps4104_reassembly)
 add_test(NAME ps4104_reassembly COMMAND test_ps4104_reassembly)
 set_tests_properties(ps4104_reassembly PROPERTIES TIMEOUT 60)
 
+add_executable(test_script_preview ${CMAKE_CURRENT_SOURCE_DIR}/test_script_preview.c
+  ${CMAKE_SOURCE_DIR}/src/collector/amsi_etw_context.c)
+target_include_directories(test_script_preview PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(test_script_preview PRIVATE Threads::Threads)
+edr_apply_test_warnings(test_script_preview)
+add_test(NAME script_preview COMMAND test_script_preview)
+set_tests_properties(script_preview PROPERTIES TIMEOUT 30)
+
 add_executable(test_p0_rule_ir_stub_health
   ${CMAKE_CURRENT_SOURCE_DIR}/test_p0_rule_ir_stub_health.c
   ${CMAKE_SOURCE_DIR}/src/preprocess/p0_rule_ir_stub.c)
@@ -1855,6 +1865,26 @@ if(SQLite3_FOUND AND OpenSSL_FOUND AND EDR_WITH_ZSTD AND EDR_ZSTD_AVAILABLE)
   add_test(NAME ordinary_history_dual_core COMMAND test_ordinary_history_dual_core
            WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
   set_tests_properties(ordinary_history_dual_core PROPERTIES TIMEOUT 60)
+endif()
+if(SQLite3_FOUND AND OpenSSL_FOUND)
+  get_target_property(stage3_script_sources test_local_evidence_cache_candidate SOURCES)
+  list(REMOVE_ITEM stage3_script_sources ${CMAKE_CURRENT_SOURCE_DIR}/test_local_evidence_cache_candidate.c)
+  add_executable(test_p0_script_stage3
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_p0_script_stage3.c
+    ${stage3_script_sources})
+  target_include_directories(test_p0_script_stage3 PRIVATE
+    $<TARGET_PROPERTY:test_local_evidence_cache_candidate,INCLUDE_DIRECTORIES>
+    ${CMAKE_SOURCE_DIR}/src/collector)
+  target_compile_definitions(test_p0_script_stage3 PRIVATE
+    $<TARGET_PROPERTY:test_local_evidence_cache_candidate,COMPILE_DEFINITIONS>
+    EDR_HAVE_OPENSSL_FL=1)
+  target_link_libraries(test_p0_script_stage3 PRIVATE
+    $<TARGET_PROPERTY:test_local_evidence_cache_candidate,LINK_LIBRARIES> OpenSSL::Crypto)
+  edr_apply_test_warnings(test_p0_script_stage3)
+  add_test(NAME p0_script_stage3 COMMAND test_p0_script_stage3
+           WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+  set_tests_properties(p0_script_stage3 PROPERTIES TIMEOUT 90
+    RESOURCE_LOCK local_evidence_cache_fixture)
 endif()
 if(SQLite3_FOUND)
   # Only this explicitly built diagnostic wraps SQLite calls. The production
