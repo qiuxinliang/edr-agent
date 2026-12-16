@@ -1200,6 +1200,10 @@ class WindowsReleaseGateTests(unittest.TestCase):
         # Compare the drain/control actions after removing diagnostics against
         # their established ownership order, not a fictitious successful stop.
         collector = win[win.index("int edr_collector_stop("):win.index("\nint edr_collector_get_health(")]
+        self.assertIn("edr_stop_named_trace_session(g_proc_session_name);", win)
+        cb = win[win.index("static VOID WINAPI edr_event_record_callback("):win.index("static DWORD WINAPI edr_etw_consumer_thread(")]
+        self.assertIn("etw_stop_drain_events", cb)
+        self.assertNotIn("InterlockedCompareExchange(&s_stopping, 0, 0) != 0) {\n    return;\n  }", cb)
         actions = ("InterlockedExchange(&s_stopping, 1);", "ControlTraceW(",
                    "SetEvent(s_registry_watch_stop_event)", "EvtClose(s_security_sub)",
                    "WaitForSingleObject(s_consumer_thread, 30000)",
@@ -1480,12 +1484,13 @@ static HANDLE s_registry_watch_stop_event, s_security_sub, s_security_persistenc
   s_ps_4104_sub, s_consumer_thread,
   s_registry_watch_thread, s_consumer_ready_event;
 static int s_ps4104_reassembler;
+static EdrCollectorHealth s_health;
 static unsigned s_consumer_thread_id, s_registry_watch_thread_id;
 static void *s_bus, *s_collector_cfg;
 static const wchar_t *g_session_name = L"synthetic";
 static unsigned waits, close_count, actions, reports;
 static DWORD fail_wait;
-static int a44_ok;
+static int a44_ok, proc_join_ok;
 static EdrShutdownStage reported[32];
 static int fake_collector_InterlockedCompareExchange(volatile int *p, int desired, int expected) {
   int old=*p; if (old == expected) *p=desired; return old;
@@ -1503,6 +1508,9 @@ static void edr_network_trace_stop(void) { actions++; }
 static void edr_collector_file_key_cache_reset(void) { actions++; }
 static void edr_collector_file_read_metadata_gate_session_reset(void) { actions++; }
 static void edr_ps4104_reassembler_shutdown(void *r) { (void)r; }
+static void edr_collector_proc_session_stop_control(void) { actions++; }
+static int edr_collector_proc_session_join(void) { actions++; return proc_join_ok; }
+static void edr_collector_proc_session_cleanup(void) { actions++; }
 
 #undef InterlockedCompareExchange
 #define InterlockedCompareExchange fake_collector_InterlockedCompareExchange
@@ -1537,7 +1545,8 @@ static void reset_collector(void) {
   s_security_persistence_sub=NULL; s_system_service_sub=NULL; s_task_sched_sub=NULL;
   s_wmi_activity_sub=NULL; s_defender_sub=NULL; s_ps_4104_sub=NULL;
   s_bus=(void *)(uintptr_t)7; s_collector_cfg=(void *)(uintptr_t)8;
-  waits=close_count=actions=reports=0; fail_wait=0; a44_ok=1;
+  memset(&s_health, 0, sizeof(s_health));
+  waits=close_count=actions=reports=0; fail_wait=0; a44_ok=1; proc_join_ok=1;
 }
 int main(void) {
   EdrShutdownObserver observer={collect_report, &reports}, empty={0};
@@ -1592,6 +1601,8 @@ int main(void) {
   reset_collector(); assert(edr_collector_stop(&observer) == 1 && actions == plain_actions);
   assert(reports == 9 && reported[0] == EDR_SHUTDOWN_COLLECTOR_ENTERED && reported[8] == EDR_SHUTDOWN_COLLECTOR_CLEANUP_DONE);
   reset_collector(); fail_wait=1; assert(edr_collector_stop(&observer) == 0);
+  assert(reported[reports-1] == EDR_SHUTDOWN_SECURITY_CLOSE_RETURNED && s_started == 1 && s_bus && s_consumer_thread && close_count == 0);
+  reset_collector(); proc_join_ok=0; assert(edr_collector_stop(&observer) == 0);
   assert(reported[reports-1] == EDR_SHUTDOWN_SECURITY_CLOSE_RETURNED && s_started == 1 && s_bus && s_consumer_thread && close_count == 0);
   reset_collector(); fail_wait=2; assert(edr_collector_stop(&observer) == 0);
   assert(reported[reports-1] == EDR_SHUTDOWN_ETW_JOIN_PHASE_DONE && s_started == 1 && s_registry_watch_thread && close_count == 0);

@@ -97,6 +97,7 @@ typedef struct {
 } EdrEventExtendedItemProcessStartKey;
 
 static WCHAR g_session_name[] = L"EDR_Agent_RT_001";
+static WCHAR g_proc_session_name[] = L"EDR_Agent_Proc_001";
 static WCHAR g_registry_session_name[] = L"EDR_Agent_KReg_001";
 
 static EdrEventBus *s_bus;
@@ -105,6 +106,13 @@ static TRACEHANDLE s_session_handle = INVALID_PROCESSTRACE_HANDLE;
 static HANDLE s_consumer_thread;
 static HANDLE s_consumer_ready_event;
 static DWORD s_consumer_thread_id;
+static TRACEHANDLE s_proc_session_handle = INVALID_PROCESSTRACE_HANDLE;
+static HANDLE s_proc_consumer_thread;
+static HANDLE s_proc_consumer_ready_event;
+static DWORD s_proc_consumer_thread_id;
+static volatile LONG s_proc_consumer_open_ok;
+static volatile LONG s_proc_consumer_running;
+static SRWLOCK s_sensor_interest_cb_lock = SRWLOCK_INIT;
 static HANDLE s_registry_watch_thread;
 static HANDLE s_registry_watch_stop_event;
 static DWORD s_registry_watch_thread_id;
@@ -228,6 +236,19 @@ static const EdrConfig *s_collector_cfg;
 #define EDR_KERNEL_NETWORK_KEYWORD_IPV6 0x00000020ULL
 #define EDR_KERNEL_NETWORK_PROVIDER_KEYWORDS \
   (EDR_KERNEL_NETWORK_KEYWORD_IPV4 | EDR_KERNEL_NETWORK_KEYWORD_IPV6)
+
+/* Microsoft-Windows-Kernel-Registry manifest keywords. The mapper consumes
+ * only mutating create/set/delete operations; open/query/enum/close volume
+ * must not fill real-time ETW buffers or starve ProcessStart. */
+#define EDR_KERNEL_REGISTRY_KEYWORD_SET_VALUE    0x00000100ULL
+#define EDR_KERNEL_REGISTRY_KEYWORD_DELETE_VALUE 0x00000200ULL
+#define EDR_KERNEL_REGISTRY_KEYWORD_CREATE_KEY   0x00001000ULL
+#define EDR_KERNEL_REGISTRY_KEYWORD_DELETE_KEY   0x00004000ULL
+#define EDR_KERNEL_REGISTRY_PROVIDER_KEYWORDS \
+  (EDR_KERNEL_REGISTRY_KEYWORD_SET_VALUE | \
+   EDR_KERNEL_REGISTRY_KEYWORD_DELETE_VALUE | \
+   EDR_KERNEL_REGISTRY_KEYWORD_CREATE_KEY | \
+   EDR_KERNEL_REGISTRY_KEYWORD_DELETE_KEY)
 
 typedef struct {
   uint32_t pid;
@@ -453,17 +474,17 @@ static const char *edr_provider_tag(const GUID *g) {
 }
 
 static void edr_note_provider_callback(const GUID *g) {
-  s_health.etw_callbacks_total++;
+  InterlockedIncrement64((volatile LONG64 *)&s_health.etw_callbacks_total);
   if (memcmp(g, &EDR_ETW_GUID_KERNEL_PROCESS, sizeof(GUID)) == 0) {
-    s_health.etw_callbacks_process++;
+    InterlockedIncrement64((volatile LONG64 *)&s_health.etw_callbacks_process);
   } else if (memcmp(g, &EDR_ETW_GUID_KERNEL_FILE, sizeof(GUID)) == 0) {
-    s_health.etw_callbacks_file++;
+    InterlockedIncrement64((volatile LONG64 *)&s_health.etw_callbacks_file);
   } else if (memcmp(g, &EDR_ETW_GUID_KERNEL_NETWORK, sizeof(GUID)) == 0) {
-    s_health.etw_callbacks_network++;
+    InterlockedIncrement64((volatile LONG64 *)&s_health.etw_callbacks_network);
   } else if (memcmp(g, &EDR_ETW_GUID_KERNEL_REGISTRY, sizeof(GUID)) == 0 ||
              memcmp(g, &EDR_ETW_GUID_SYSTEM_REGISTRY, sizeof(GUID)) == 0 ||
              memcmp(g, &EDR_ETW_GUID_LEGACY_REGISTRY, sizeof(GUID)) == 0) {
-    s_health.etw_callbacks_registry++;
+    InterlockedIncrement64((volatile LONG64 *)&s_health.etw_callbacks_registry);
   }
 }
 
@@ -2432,7 +2453,7 @@ static void edr_collector_pid_cache_enrich(EdrBehaviorRecord *br) {
     if (!edr_collector_pid_cache_same_generation(slot, br)) {
       continue;
     }
-    s_health.process_identity_cache_hits++;
+    InterlockedIncrement64((volatile LONG64 *)&s_health.process_identity_cache_hits);
     if (!br->process_name[0] && slot->process_name[0]) {
       edr_copy_trunc(br->process_name, sizeof(br->process_name), slot->process_name);
     }
@@ -4024,14 +4045,21 @@ static int edr_agent_self_suppress_file_read_source(const EVENT_RECORD *record,
  * and is validated against a handle for that target PID.  The extended
  * ProcessStartKey belongs to the process logging the event, so it is used
  * only for actor events such as Kernel-File Read. */
-static void edr_collector_append_event_process_generation(EdrEventSlot *slot,
-                                                           const EVENT_RECORD *record) {
+static void edr_collector_append_event_process_generation_with_handle(
+    EdrEventSlot *slot, const EVENT_RECORD *record,
+    HANDLE *preopened_process_inout, uint32_t preopened_pid) {
   char value[32];
   uint64_t event_filetime;
   uint64_t start_key = 0u;
   int is_kernel_process;
   int is_kernel_file_read;
+  HANDLE preopened_process = NULL;
+  if (preopened_process_inout && *preopened_process_inout) {
+    preopened_process = *preopened_process_inout;
+    *preopened_process_inout = NULL;
+  }
   if (!slot || !record) {
+    if (preopened_process) CloseHandle(preopened_process);
     return;
   }
   is_kernel_process = slot->type == EDR_EVENT_PROCESS_CREATE &&
@@ -4051,7 +4079,10 @@ static void edr_collector_append_event_process_generation(EdrEventSlot *slot,
        slot->type == EDR_EVENT_FILE_DELETE) &&
       memcmp(&record->EventHeader.ProviderId, &EDR_ETW_GUID_KERNEL_FILE, sizeof(GUID)) == 0;
   if (!is_kernel_process && !is_kernel_file_read && !is_kernel_file_write &&
-      !is_kernel_file_context) return;
+      !is_kernel_file_context) {
+    if (preopened_process) CloseHandle(preopened_process);
+    return;
+  }
   event_filetime = edr_collector_event_timestamp_filetime_100ns(record);
   if (event_filetime) {
     snprintf(value, sizeof(value), "%llu", (unsigned long long)event_filetime);
@@ -4062,6 +4093,8 @@ static void edr_collector_append_event_process_generation(EdrEventSlot *slot,
     EdrLiveProcessGeneration live;
     char reason[96];
     HANDLE process = NULL;
+    DWORD live_err = ERROR_SUCCESS;
+    int query_ok = 0;
     /* The documented Kernel-Process manifest carries target PID/CreateTime,
      * but no target ProcessStartKey. EVENT_HEADER_EXT_TYPE_PROCESS_START_KEY
      * identifies the process logging the event (normally System here).
@@ -4072,18 +4105,35 @@ static void edr_collector_append_event_process_generation(EdrEventSlot *slot,
     edr_behavior_from_slot(slot, &process_start);
     if (process_start.process_start_key != 0u &&
         process_start.process_creation_filetime_100ns != 0u) {
+      if (preopened_process) CloseHandle(preopened_process);
       return;
     }
     memset(&live, 0, sizeof(live));
     reason[0] = '\0';
     if (process_start.pid != 0u &&
         process_start.process_creation_filetime_100ns != 0u) {
-      process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
-                            (DWORD)process_start.pid);
+      if (preopened_process && preopened_pid == process_start.pid) {
+        process = preopened_process;
+        preopened_process = NULL;
+      } else {
+        if (preopened_process) {
+          CloseHandle(preopened_process);
+          preopened_process = NULL;
+        }
+        process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                              (DWORD)process_start.pid);
+        if (!process) live_err = GetLastError();
+      }
+    } else if (preopened_process) {
+      CloseHandle(preopened_process);
+      preopened_process = NULL;
     }
-    if (process &&
-        edr_process_generation_query_live(process, &live, reason,
-                                          sizeof(reason)) &&
+    if (process) {
+      query_ok = edr_process_generation_query_live(process, &live, reason,
+                                                   sizeof(reason));
+      if (!query_ok) live_err = GetLastError();
+    }
+    if (process && query_ok &&
         live.pid == process_start.pid &&
         live.creation_filetime_100ns ==
             process_start.process_creation_filetime_100ns &&
@@ -4111,30 +4161,55 @@ static void edr_collector_append_event_process_generation(EdrEventSlot *slot,
              * its provenance fit. Preserve an explicit loss marker when the
              * envelope rejects either append; never publish an unlabelled
              * missing enrichment. */
-            s_health.metadata_dropped++;
+            InterlockedIncrement64((volatile LONG64 *)&s_health.metadata_dropped);
             if (edr_collector_slot_append_kv(
                     slot, "source_completeness", "TRUNCATED") !=
                 EDR_SLOT_KV_APPENDED) {
-              s_health.metadata_dropped++;
+              InterlockedIncrement64((volatile LONG64 *)&s_health.metadata_dropped);
             }
             if (edr_collector_slot_append_kv(
                     slot, "source_truncated_fields", "source.cmdline") !=
                 EDR_SLOT_KV_APPENDED) {
-              s_health.metadata_dropped++;
+              InterlockedIncrement64((volatile LONG64 *)&s_health.metadata_dropped);
             }
           }
         }
       }
       if (edr_process_start_token_capture(process, &live, &process_start, slot) < 0) {
-        s_health.metadata_dropped++;
+        InterlockedIncrement64((volatile LONG64 *)&s_health.metadata_dropped);
       }
       CloseHandle(process);
       return;
     }
+    const char *diag_reason = "kernel_process_live_generation_unavailable";
+    if (process_start.process_creation_filetime_100ns == 0u) {
+      diag_reason = "kernel_process_create_time_unavailable";
+    } else if (process_start.pid == 0u) {
+      diag_reason = "kernel_process_target_pid_unavailable";
+    } else if (!process) {
+      InterlockedIncrement64((volatile LONG64 *)&s_health.process_start_live_open_failed);
+      diag_reason = "process_start_live_open_failed";
+    } else if (!query_ok) {
+      InterlockedIncrement64((volatile LONG64 *)&s_health.process_start_live_query_failed);
+      diag_reason = reason[0] ? reason : "process_start_live_query_failed";
+    } else {
+      InterlockedIncrement64((volatile LONG64 *)&s_health.process_start_live_birth_mismatch);
+      diag_reason = "process_start_live_birth_mismatch";
+    }
     if (process) {
       CloseHandle(process);
     }
-    s_health.process_start_key_missing_events++;
+    uint64_t miss_count = (uint64_t)InterlockedIncrement64(
+        (volatile LONG64 *)&s_health.process_start_key_missing_events);
+    if (miss_count <= 3u || (miss_count & (miss_count - 1u)) == 0u) {
+      fprintf(stderr,
+              "[collector] process_start generation unavailable pid=%u birth=%llu winerr=%lu count=%llu reason=%s\n",
+              process_start.pid,
+              (unsigned long long)process_start.process_creation_filetime_100ns,
+              (unsigned long)live_err,
+              (unsigned long long)miss_count,
+              diag_reason);
+    }
     (void)edr_collector_slot_append_kv(
         slot, "process_generation_source",
         process_start.process_creation_filetime_100ns == 0u
@@ -4143,6 +4218,10 @@ static void edr_collector_append_event_process_generation(EdrEventSlot *slot,
                    ? "kernel_process_target_pid_unavailable"
                    : "kernel_process_live_generation_unavailable"));
     return;
+  }
+  if (preopened_process) {
+    CloseHandle(preopened_process);
+    preopened_process = NULL;
   }
   if (edr_collector_event_process_start_key(record, &start_key)) {
     snprintf(value, sizeof(value), "%llu", (unsigned long long)start_key);
@@ -4154,7 +4233,7 @@ static void edr_collector_append_event_process_generation(EdrEventSlot *slot,
                                          "etw_process_start_key");
     }
   } else {
-    s_health.process_start_key_missing_events++;
+    InterlockedIncrement64((volatile LONG64 *)&s_health.process_start_key_missing_events);
     (void)edr_collector_slot_append_kv(slot, "process_generation_source",
                                        "etw_process_start_key_unavailable");
     if (is_kernel_file_read) {
@@ -4165,6 +4244,11 @@ static void edr_collector_append_event_process_generation(EdrEventSlot *slot,
                                          "process_start_key_unavailable");
     }
   }
+}
+
+static void edr_collector_append_event_process_generation(EdrEventSlot *slot,
+                                                           const EVENT_RECORD *record) {
+  edr_collector_append_event_process_generation_with_handle(slot, record, NULL, 0u);
 }
 
 static void edr_collector_registry_writeback_identity(EdrEventSlot *slot,
@@ -4476,7 +4560,7 @@ static int edr_collector_should_admit_slot(EdrEventSlot *slot,
   if (network_interest) {
     /* An absent Kernel-Network payload PID cannot be replaced by the logger. */
     if (!network_interest->pid || br.pid != network_interest->pid) {
-      s_health.metadata_dropped++;
+      InterlockedIncrement64((volatile LONG64 *)&s_health.metadata_dropped);
       return edr_network_trace_admission(trace, 0, "payload_pid_unavailable_or_mismatch");
     }
     DWORD actor_error = ERROR_SUCCESS;
@@ -4509,12 +4593,15 @@ static int edr_collector_should_admit_slot(EdrEventSlot *slot,
     edr_copy_trunc(network_interest->process_name, sizeof(network_interest->process_name), br.process_name);
     if (!network_interest->path[0] && br.cmdline[0])
       edr_copy_trunc(network_interest->path, sizeof(network_interest->path), br.cmdline);
+    AcquireSRWLockExclusive(&s_sensor_interest_cb_lock);
     int interest_admitted = edr_sensor_interest_should_admit(network_interest);
+    ReleaseSRWLockExclusive(&s_sensor_interest_cb_lock);
     edr_validation_trace_event(&br, "sensor_interest", interest_admitted ? "admitted" : "rejected");
     if (trace) trace->interest = interest_admitted;
     if (!interest_admitted) {
       if (!network_actor_bound) {
-        uint64_t count = ++s_health.process_start_key_missing_events;
+        uint64_t count = (uint64_t)InterlockedIncrement64(
+            (volatile LONG64 *)&s_health.process_start_key_missing_events);
         if (count <= 3u || (count & (count - 1u)) == 0u)
           fprintf(stderr, "[collector] network interest unresolved pid=%u at=%lld port=%u count=%llu reason=%s\n",
                   br.pid, (long long)br.event_time_ns, br.net_dport,
@@ -4524,7 +4611,7 @@ static int edr_collector_should_admit_slot(EdrEventSlot *slot,
     }
     if (!edr_collector_network_writeback_actor(slot, &br, network_actor_bound) ||
         (br.cmdline[0] && edr_collector_slot_append_command(slot, &br) != EDR_SLOT_KV_APPENDED)) {
-      s_health.metadata_dropped++;
+      InterlockedIncrement64((volatile LONG64 *)&s_health.metadata_dropped);
       if (trace) trace->writeback = 0;
       /* A partial identity is never published or used downstream. */
       return edr_network_trace_admission(trace, 0, "identity_writeback_incomplete");
@@ -4605,7 +4692,7 @@ static int edr_collector_should_admit_slot(EdrEventSlot *slot,
       }
     }
     if (!keep) {
-      s_health.lifecycle_dropped++;
+      InterlockedIncrement64((volatile LONG64 *)&s_health.lifecycle_dropped);
     }
     return keep;
   }
@@ -4647,9 +4734,9 @@ static int edr_collector_should_admit_slot(EdrEventSlot *slot,
   }
   if (slot->type == EDR_EVENT_PROCESS_CREATE) {
     if (!edr_collector_valid_process_create_record(&br)) {
-      s_health.invalid_process_dropped++;
+      InterlockedIncrement64((volatile LONG64 *)&s_health.invalid_process_dropped);
       if (br.pid != 0u && !br.process_name[0] && !br.exe_path[0] && !br.cmdline[0]) {
-        s_health.process_create_missing_identity++;
+        InterlockedIncrement64((volatile LONG64 *)&s_health.process_create_missing_identity);
       }
       return 0;
     }
@@ -4710,14 +4797,15 @@ static int edr_collector_should_admit_slot(EdrEventSlot *slot,
   {
     int keep = edr_env_bool_default("EDR_COLLECTOR_KEEP_METADATA", 0);
     if (!keep) {
-      s_health.metadata_dropped++;
+      InterlockedIncrement64((volatile LONG64 *)&s_health.metadata_dropped);
     }
     return keep;
   }
 }
 
 static void edr_collector_file_context_failure(EdrEventType type, const char *reason) {
-  uint64_t count = ++s_health.metadata_dropped;
+  uint64_t count = (uint64_t)InterlockedIncrement64(
+      (volatile LONG64 *)&s_health.metadata_dropped);
   if (count <= 3u || (count & (count - 1u)) == 0u)
     fprintf(stderr, "[collector] file context unavailable type=%u count=%llu reason=%s\n",
             (unsigned)type, (unsigned long long)count, reason ? reason : "binding_unavailable");
@@ -4763,9 +4851,19 @@ static int edr_collector_observe_process_stop(PEVENT_RECORD record) {
   return result;
 }
 
+static int edr_collector_requires_live_process_snapshot(
+    const EVENT_RECORD *event_record, EdrEventType type) {
+  return event_record && type == EDR_EVENT_PROCESS_CREATE &&
+         memcmp(&event_record->EventHeader.ProviderId,
+                &EDR_ETW_GUID_KERNEL_PROCESS, sizeof(GUID)) == 0 &&
+         event_record->EventHeader.EventDescriptor.Opcode == 1u;
+}
+
 static void edr_collector_decode_mapped_event(PEVENT_RECORD event_record, EdrEventType ty,
                                               const char *tag, uint64_t timestamp_ns) {
   EdrSensorInterestEvent interest_event;
+  HANDLE preopened_process = NULL;
+  uint32_t preopened_pid = 0u;
   const int is_network = ty == EDR_EVENT_NET_CONNECT || ty == EDR_EVENT_NET_LISTEN;
   int have_network_interest = 0;
   int have_interest = 0;
@@ -4824,6 +4922,9 @@ static void edr_collector_decode_mapped_event(PEVENT_RECORD event_record, EdrEve
       return;
     }
     if (ty != EDR_EVENT_FILE_READ) {
+      if (ty == EDR_EVENT_FILE_CREATE) {
+        InterlockedIncrement64((volatile LONG64 *)&s_health.file_create_path_unresolved);
+      }
       edr_collector_file_context_failure(ty, file_read_gate_reason);
       return;
     }
@@ -4854,6 +4955,15 @@ static void edr_collector_decode_mapped_event(PEVENT_RECORD event_record, EdrEve
     if (measure) edr_collector_measure(stage_start, &s_health.etw_read_interest_samples,
                                       &s_health.etw_read_interest_ns);
     if (decoded) {
+      if (edr_collector_requires_live_process_snapshot(event_record, ty) &&
+          interest_event.pid != 0u) {
+        /* Pin the target kernel process handle immediately so a short-lived
+         * child exiting during admission/TDH formatting still yields its
+         * ProcessStartKey, command line, and token identity below. */
+        preopened_process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                                        (DWORD)interest_event.pid);
+        preopened_pid = interest_event.pid;
+      }
       have_network_interest = is_network;
       have_interest = 1;
       if (!is_network && ty != EDR_EVENT_PROCESS_CREATE && ty != EDR_EVENT_PROCESS_TERMINATE) {
@@ -4894,14 +5004,18 @@ static void edr_collector_decode_mapped_event(PEVENT_RECORD event_record, EdrEve
         memcpy(interest_event.path, file_read_path, file_read_path_len + 1u);
       }
       if (!is_network && edr_agent_self_suppress_interest(&interest_event, event_record, timestamp_ns)) {
+        if (preopened_process) CloseHandle(preopened_process);
         edr_agent_self_count_drop_source(EDR_AGENT_SELF_DROP_INTEREST);
         return;
       }
       if (!is_network && ty != EDR_EVENT_NET_DNS_QUERY) {
+        AcquireSRWLockExclusive(&s_sensor_interest_cb_lock);
         int admitted = edr_sensor_interest_should_admit(&interest_event);
+        ReleaseSRWLockExclusive(&s_sensor_interest_cb_lock);
         edr_validation_trace_interest(&interest_event, (int64_t)timestamp_ns,
                                       "sensor_interest", admitted ? "admitted" : "rejected");
         if (!admitted) {
+          if (preopened_process) CloseHandle(preopened_process);
           edr_collector_note_drop(EDR_COLLECTOR_DROP_SENSOR_INTEREST);
           return;
         }
@@ -4934,14 +5048,22 @@ static void edr_collector_decode_mapped_event(PEVENT_RECORD event_record, EdrEve
           file_read_path[0] ? file_read_path : NULL,
           EDR_P0_FILE_READ_REASON_PAYLOAD_UNAVAILABLE);
     }
+    if (preopened_process) CloseHandle(preopened_process);
     return;
   }
   if (plen > EDR_MAX_EVENT_PAYLOAD) {
     plen = EDR_MAX_EVENT_PAYLOAD;
   }
   slot.size = (uint32_t)plen;
-  edr_collector_append_event_process_generation(&slot, event_record);
+  /* Canonicalize img_canonical before generation/token capture so NT device
+   * paths already match the live queried path in edr_process_start_token_capture. */
   edr_collector_append_image_path_metadata(&slot);
+  edr_collector_append_event_process_generation_with_handle(
+      &slot, event_record, &preopened_process, preopened_pid);
+  if (preopened_process) {
+    CloseHandle(preopened_process);
+    preopened_process = NULL;
+  }
 #ifdef EDR_COLLECTOR_FILE_IO_TESTING
   edr_collector_file_io_test_before_binding(&slot);
 #endif
@@ -5036,7 +5158,13 @@ static void edr_collector_decode_mapped_event(PEVENT_RECORD event_record, EdrEve
   if (have_interest) edr_validation_trace_interest(&interest_event, (int64_t)timestamp_ns,
       "event_bus", published ? "published" : "rejected");
   if (!published) {
-    s_health.queue_dropped++;
+    uint64_t bus_drop_count = (uint64_t)InterlockedIncrement64(
+        (volatile LONG64 *)&s_health.queue_dropped);
+    if (bus_drop_count <= 3u || (bus_drop_count & (bus_drop_count - 1u)) == 0u) {
+      fprintf(stderr, "[collector] event_bus full dropped type=%u p0=%u count=%llu\n",
+              (unsigned)ty, (unsigned)slot.p0_critical,
+              (unsigned long long)bus_drop_count);
+    }
     if (ty == EDR_EVENT_FILE_READ && slot.p0_critical) {
       /* The bus reserve protected this slot from ordinary flood.  If the P0
        * class itself is exhausted, retain this already parsed subject through
@@ -5178,17 +5306,12 @@ void edr_collector_decode_from_a44_item(const EdrA44QueueItem *item) {
   edr_collector_decode_mapped_event(&event_record, item->ty, item->tag, item->ts_ns);
 }
 
-static int edr_collector_requires_live_process_snapshot(
-    const EVENT_RECORD *event_record, EdrEventType type) {
-  return event_record && type == EDR_EVENT_PROCESS_CREATE &&
-         memcmp(&event_record->EventHeader.ProviderId,
-                &EDR_ETW_GUID_KERNEL_PROCESS, sizeof(GUID)) == 0 &&
-         event_record->EventHeader.EventDescriptor.Opcode == 1u;
-}
-
 static VOID WINAPI edr_event_record_callback(PEVENT_RECORD event_record) {
-  if (!s_bus || !event_record || InterlockedCompareExchange(&s_stopping, 0, 0) != 0) {
+  if (!s_bus || !event_record) {
     return;
+  }
+  if (InterlockedCompareExchange(&s_stopping, 0, 0) != 0) {
+    InterlockedIncrement64((volatile LONG64 *)&s_health.etw_stop_drain_events);
   }
   const GUID *provider = &event_record->EventHeader.ProviderId;
   const char *provider_tag = edr_provider_tag(provider);
@@ -5233,13 +5356,13 @@ static VOID WINAPI edr_event_record_callback(PEVENT_RECORD event_record) {
           event_record, 0u, file_key, NULL,
           EDR_P0_FILE_READ_REASON_EVENT_TIME_UNAVAILABLE);
     }
-    s_health.etw_prefilter_dropped++;
+    InterlockedIncrement64((volatile LONG64 *)&s_health.etw_prefilter_dropped);
     return;
   }
   EdrEventType ty;
   const char *tag;
   if (!edr_map_type_and_tag(event_record, &ty, &tag)) {
-    s_health.etw_prefilter_dropped++;
+    InterlockedIncrement64((volatile LONG64 *)&s_health.etw_prefilter_dropped);
     /* Unmapped provider events are an intentional ETW prefilter decision,
      * not a failed collection attempt. */
     return;
@@ -5338,6 +5461,7 @@ static void edr_stop_named_trace_session(const WCHAR *session_name) {
 
 void edr_collector_stop_orphan_etw_session(void) {
   edr_stop_named_trace_session(g_session_name);
+  edr_stop_named_trace_session(g_proc_session_name);
   edr_stop_named_trace_session(g_registry_session_name);
 }
 
@@ -5363,6 +5487,9 @@ static ULONGLONG edr_trace_provider_keywords(const GUID *guid) {
   }
   if (guid && memcmp(guid, &EDR_ETW_GUID_KERNEL_NETWORK, sizeof(GUID)) == 0) {
     return EDR_KERNEL_NETWORK_PROVIDER_KEYWORDS;
+  }
+  if (guid && memcmp(guid, &EDR_ETW_GUID_KERNEL_REGISTRY, sizeof(GUID)) == 0) {
+    return EDR_KERNEL_REGISTRY_PROVIDER_KEYWORDS;
   }
   return 0xFFFFFFFFFFFFFFFFULL;
 }
@@ -5429,7 +5556,7 @@ static ULONG edr_enable_trace_provider(TRACEHANDLE session, const GUID *guid) {
   return status;
 }
 
-static ULONG edr_enable_providers(TRACEHANDLE session, const EdrConfig *cfg) {
+static void edr_collector_reset_session_health(void) {
   memset(&s_health, 0, sizeof(s_health));
   s_health.etw_session_generation = (uint64_t)InterlockedIncrement64(&s_etw_generation);
   s_health.etw_session_start_ns = edr_unix_ns();
@@ -5440,6 +5567,159 @@ static ULONG edr_enable_providers(TRACEHANDLE session, const EdrConfig *cfg) {
    * session must not make a previously unsafe FileRead path look healthy. */
   edr_collector_file_read_metadata_gate_copy_health(&s_health);
   s_health.etw_or_inotify_enabled = 1;
+}
+
+static DWORD WINAPI edr_etw_proc_consumer_thread(void *arg) {
+  (void)arg;
+  EVENT_TRACE_LOGFILEW logfile;
+  memset(&logfile, 0, sizeof(logfile));
+  logfile.LoggerName = g_proc_session_name;
+  logfile.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME |
+                             PROCESS_TRACE_MODE_EVENT_RECORD;
+  logfile.EventRecordCallback = edr_event_record_callback;
+
+  TRACEHANDLE th = OpenTraceW(&logfile);
+  if (th == INVALID_PROCESSTRACE_HANDLE) {
+    InterlockedExchange(&s_proc_consumer_open_ok, 0);
+    InterlockedExchange(&s_proc_consumer_running, 0);
+    if (s_proc_consumer_ready_event) {
+      SetEvent(s_proc_consumer_ready_event);
+    }
+    return 1u;
+  }
+
+  (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+  InterlockedExchange(&s_proc_consumer_running, 1);
+  InterlockedExchange(&s_proc_consumer_open_ok, 1);
+  if (s_proc_consumer_ready_event) {
+    SetEvent(s_proc_consumer_ready_event);
+  }
+  (void)ProcessTrace(&th, 1, NULL, NULL);
+
+  CloseTrace(th);
+  InterlockedExchange(&s_proc_consumer_running, 0);
+  return 0;
+}
+
+static void edr_collector_proc_session_stop_control(void) {
+  if (s_proc_session_handle != INVALID_PROCESSTRACE_HANDLE) {
+    EVENT_TRACE_PROPERTIES stop = {0};
+    stop.Wnode.BufferSize = sizeof(stop);
+    ControlTraceW(s_proc_session_handle, g_proc_session_name, &stop,
+                  EVENT_TRACE_CONTROL_STOP);
+    s_proc_session_handle = INVALID_PROCESSTRACE_HANDLE;
+  }
+}
+
+static int edr_collector_proc_session_join(void) {
+  if (s_proc_consumer_thread) {
+    DWORD wait_status = WaitForSingleObject(s_proc_consumer_thread, 30000);
+    if (wait_status != WAIT_OBJECT_0) {
+      fprintf(stderr,
+              "[collector_win] dedicated Kernel-Process ETW consumer join incomplete status=%lu; retaining resources\n",
+              (unsigned long)wait_status);
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static void edr_collector_proc_session_cleanup(void) {
+  if (s_proc_consumer_thread) {
+    CloseHandle(s_proc_consumer_thread);
+    s_proc_consumer_thread = NULL;
+  }
+  if (s_proc_consumer_ready_event) {
+    CloseHandle(s_proc_consumer_ready_event);
+    s_proc_consumer_ready_event = NULL;
+  }
+  s_proc_consumer_thread_id = 0u;
+  InterlockedExchange(&s_proc_consumer_open_ok, 0);
+  InterlockedExchange(&s_proc_consumer_running, 0);
+}
+
+static int edr_collector_proc_session_start(void) {
+  ULONG name_bytes =
+      (ULONG)((wcslen(g_proc_session_name) + 1u) * sizeof(WCHAR));
+  ULONG buffer_size = (ULONG)sizeof(EVENT_TRACE_PROPERTIES) + name_bytes;
+  EVENT_TRACE_PROPERTIES *prop =
+      (EVENT_TRACE_PROPERTIES *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, buffer_size);
+  if (!prop) {
+    goto fallback;
+  }
+  InterlockedExchange(&s_proc_consumer_open_ok, 0);
+  InterlockedExchange(&s_proc_consumer_running, 0);
+
+  prop->Wnode.BufferSize = buffer_size;
+  prop->Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+  prop->Wnode.ClientContext = EDR_ETW_CLIENT_CONTEXT_SYSTEM_TIME;
+  prop->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
+  memcpy((BYTE *)prop + prop->LoggerNameOffset, g_proc_session_name, name_bytes);
+  /* 4 KB page-sized buffers keep low-rate ProcessStart delivery near-immediate
+   * instead of lingering up to FlushTimer seconds behind bulk file telemetry. */
+  prop->BufferSize = 4;
+  prop->MinimumBuffers = 32;
+  prop->MaximumBuffers = 128;
+  prop->FlushTimer = 1;
+  prop->LogFileMode =
+      EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING;
+
+  ULONG status = StartTraceW(&s_proc_session_handle, g_proc_session_name, prop);
+  if (status == ERROR_ALREADY_EXISTS) {
+    edr_stop_named_trace_session(g_proc_session_name);
+    status = StartTraceW(&s_proc_session_handle, g_proc_session_name, prop);
+  }
+  HeapFree(GetProcessHeap(), 0, prop);
+  prop = NULL;
+  if (status != ERROR_SUCCESS) {
+    s_proc_session_handle = INVALID_PROCESSTRACE_HANDLE;
+    goto fallback;
+  }
+
+  status = edr_enable_trace_provider(s_proc_session_handle, &EDR_ETW_GUID_KERNEL_PROCESS);
+  if (status != ERROR_SUCCESS) {
+    goto fallback_stop;
+  }
+
+  s_proc_consumer_ready_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+  if (!s_proc_consumer_ready_event) {
+    goto fallback_stop;
+  }
+  s_proc_consumer_thread = CreateThread(NULL, 0, edr_etw_proc_consumer_thread,
+                                        NULL, 0, &s_proc_consumer_thread_id);
+  if (!s_proc_consumer_thread) {
+    goto fallback_stop;
+  }
+
+  {
+    DWORD ready_status = WaitForSingleObject(s_proc_consumer_ready_event, 10000);
+    if (ready_status != WAIT_OBJECT_0 ||
+        InterlockedCompareExchange(&s_proc_consumer_open_ok, 0, 0) == 0 ||
+        InterlockedCompareExchange(&s_proc_consumer_running, 0, 0) == 0) {
+      goto fallback_stop;
+    }
+  }
+
+  s_health.proc_etw_dedicated_session = 1;
+  return 1;
+
+fallback_stop:
+  edr_collector_proc_session_stop_control();
+  if (edr_collector_proc_session_join()) {
+    edr_collector_proc_session_cleanup();
+  }
+fallback:
+  s_health.proc_etw_dedicated_session = 0;
+  s_health.process_start_key_requested = 0;
+  s_health.process_start_key_enabled = 0;
+  s_health.process_start_key_reason[0] = '\0';
+  fprintf(stderr,
+          "[collector_win] dedicated Kernel-Process ETW session unavailable; falling back to shared session\n");
+  return 0;
+}
+
+static ULONG edr_enable_providers(TRACEHANDLE session, const EdrConfig *cfg,
+                                  int skip_kernel_process) {
   const GUID *mandatory[] = {
       &EDR_ETW_GUID_KERNEL_PROCESS,
       &EDR_ETW_GUID_KERNEL_FILE,
@@ -5447,6 +5727,10 @@ static ULONG edr_enable_providers(TRACEHANDLE session, const EdrConfig *cfg) {
       &EDR_ETW_GUID_KERNEL_REGISTRY,
   };
   for (size_t i = 0; i < sizeof(mandatory) / sizeof(mandatory[0]); i++) {
+    if (skip_kernel_process &&
+        memcmp(mandatory[i], &EDR_ETW_GUID_KERNEL_PROCESS, sizeof(GUID)) == 0) {
+      continue;
+    }
     ULONG err = edr_enable_trace_provider(session, mandatory[i]);
     if (err != ERROR_SUCCESS) {
       return err;
@@ -5630,9 +5914,9 @@ EdrError edr_collector_start(EdrEventBus *bus, const EdrConfig *cfg) {
   prop->Wnode.ClientContext = EDR_ETW_CLIENT_CONTEXT_SYSTEM_TIME;
   prop->LoggerNameOffset = sizeof(EVENT_TRACE_PROPERTIES);
   memcpy((BYTE *)prop + prop->LoggerNameOffset, g_session_name, name_bytes);
-  prop->BufferSize = 64;
-  prop->MinimumBuffers = 32;
-  prop->MaximumBuffers = 128;
+  prop->BufferSize = 32;
+  prop->MinimumBuffers = 64;
+  prop->MaximumBuffers = 512;
   prop->FlushTimer = 1;
   prop->LogFileMode =
       EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING;
@@ -5656,10 +5940,18 @@ EdrError edr_collector_start(EdrEventBus *bus, const EdrConfig *cfg) {
     return EDR_ERR_ETW_SESSION_CREATE;
   }
 
-  status = edr_enable_providers(s_session_handle, cfg);
+  edr_collector_reset_session_health();
+  int dedicated_proc = edr_collector_proc_session_start();
+  status = edr_enable_providers(s_session_handle, cfg, dedicated_proc);
   if (status != ERROR_SUCCESS) {
     fprintf(stderr, "[collector_win] EnableTraceEx2 failed session=EDR_Agent_RT_001 status=%lu\n",
             (unsigned long)status);
+    if (dedicated_proc) {
+      edr_collector_proc_session_stop_control();
+      if (edr_collector_proc_session_join()) {
+        edr_collector_proc_session_cleanup();
+      }
+    }
     EVENT_TRACE_PROPERTIES stop = {0};
     stop.Wnode.BufferSize = sizeof(stop);
     ControlTraceW(s_session_handle, g_session_name, &stop, EVENT_TRACE_CONTROL_STOP);
@@ -5751,6 +6043,7 @@ int edr_collector_stop(const EdrShutdownObserver *shutdown_observer) {
     ControlTraceW(s_session_handle, g_session_name, &stop, EVENT_TRACE_CONTROL_STOP);
     s_session_handle = INVALID_PROCESSTRACE_HANDLE;
   }
+  edr_collector_proc_session_stop_control();
 
   edr_shutdown_progress(shutdown_observer, EDR_SHUTDOWN_ETW_CONTROL_RETURNED);
 
@@ -5802,6 +6095,9 @@ int edr_collector_stop(const EdrShutdownObserver *shutdown_observer) {
       return 0;
     }
   }
+  if (!edr_collector_proc_session_join()) {
+    return 0;
+  }
 
   edr_shutdown_progress(shutdown_observer, EDR_SHUTDOWN_ETW_JOIN_PHASE_DONE);
 
@@ -5843,6 +6139,7 @@ int edr_collector_stop(const EdrShutdownObserver *shutdown_observer) {
     s_registry_watch_stop_event = NULL;
   }
 
+  edr_collector_proc_session_cleanup();
   edr_collector_file_key_cache_reset();
   edr_collector_file_read_metadata_gate_session_reset();
 
@@ -5866,6 +6163,23 @@ int edr_collector_get_health(EdrCollectorHealth *out_health) {
   }
   edr_network_trace_flush();
   *out_health = s_health;
+  out_health->etw_callbacks_total = (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s_health.etw_callbacks_total, 0, 0);
+  out_health->etw_callbacks_process = (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s_health.etw_callbacks_process, 0, 0);
+  out_health->etw_callbacks_file = (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s_health.etw_callbacks_file, 0, 0);
+  out_health->etw_callbacks_network = (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s_health.etw_callbacks_network, 0, 0);
+  out_health->etw_callbacks_registry = (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s_health.etw_callbacks_registry, 0, 0);
+  out_health->etw_prefilter_dropped = (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s_health.etw_prefilter_dropped, 0, 0);
+  out_health->etw_stop_drain_events = (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s_health.etw_stop_drain_events, 0, 0);
+  out_health->process_start_key_missing_events = (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s_health.process_start_key_missing_events, 0, 0);
+  out_health->process_start_live_open_failed = (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s_health.process_start_live_open_failed, 0, 0);
+  out_health->process_start_live_query_failed = (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s_health.process_start_live_query_failed, 0, 0);
+  out_health->process_start_live_birth_mismatch = (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s_health.process_start_live_birth_mismatch, 0, 0);
+  out_health->file_create_path_unresolved = (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s_health.file_create_path_unresolved, 0, 0);
+  out_health->process_identity_cache_hits = (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s_health.process_identity_cache_hits, 0, 0);
+  out_health->metadata_dropped = (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s_health.metadata_dropped, 0, 0);
+  out_health->lifecycle_dropped = (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s_health.lifecycle_dropped, 0, 0);
+  out_health->invalid_process_dropped = (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s_health.invalid_process_dropped, 0, 0);
+  out_health->process_create_missing_identity = (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s_health.process_create_missing_identity, 0, 0);
   out_health->security_subscription_ready = edr_security_subscription_ready(
       &s_security_delivery, out_health->security_subscription_ready);
   edr_collector_disposition_snapshot(out_health);
@@ -5903,6 +6217,23 @@ int edr_collector_get_health(EdrCollectorHealth *out_health) {
     }
   } else if (out_health->etw_session_generation) {
     out_health->etw_query_error = ERROR_INVALID_HANDLE;
+  }
+  if (s_proc_session_handle != INVALID_PROCESSTRACE_HANDLE) {
+    uint8_t pbuf[sizeof(EVENT_TRACE_PROPERTIES) + sizeof(g_proc_session_name) + 64u];
+    EVENT_TRACE_PROPERTIES *pqprop = (EVENT_TRACE_PROPERTIES *)pbuf;
+    memset(pbuf, 0, sizeof(pbuf));
+    pqprop->Wnode.BufferSize = (ULONG)sizeof(pbuf);
+    pqprop->LoggerNameOffset = (ULONG)sizeof(EVENT_TRACE_PROPERTIES);
+    ULONG pq_err = ControlTraceW(
+        s_proc_session_handle, g_proc_session_name, pqprop, EVENT_TRACE_CONTROL_QUERY);
+    if (pq_err == ERROR_SUCCESS) {
+      out_health->proc_etw_events_lost = (uint64_t)pqprop->EventsLost;
+      out_health->proc_etw_buffers_lost = (uint64_t)pqprop->RealTimeBuffersLost;
+      out_health->etw_events_lost += out_health->proc_etw_events_lost;
+      out_health->etw_buffers_lost += out_health->proc_etw_buffers_lost;
+    } else if (out_health->etw_query_error == ERROR_SUCCESS) {
+      out_health->etw_query_error = (uint32_t)pq_err;
+    }
   }
   memset(&si, 0, sizeof(si));
   edr_sensor_interest_get_status(&si);

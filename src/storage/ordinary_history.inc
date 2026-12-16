@@ -699,6 +699,25 @@ static int ordinary_extend_write_locked(const EdrBehaviorRecord *r, int64_t ts,
   return 1;
 }
 
+static int ordinary_history_is_generation_bound_actor_event(EdrEventType type) {
+  switch (type) {
+    case EDR_EVENT_PROCESS_CREATE:
+    case EDR_EVENT_FILE_CREATE:
+    case EDR_EVENT_FILE_WRITE:
+    case EDR_EVENT_FILE_RENAME:
+    case EDR_EVENT_FILE_DELETE:
+    case EDR_EVENT_FILE_READ:
+    case EDR_EVENT_NET_CONNECT:
+    case EDR_EVENT_NET_LISTEN:
+    case EDR_EVENT_REG_CREATE_KEY:
+    case EDR_EVENT_REG_SET_VALUE:
+    case EDR_EVENT_REG_DELETE_KEY:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
 static void ordinary_history_record_locked(const EdrBehaviorRecord *r,
                                            int64_t ts,
                                            uint64_t resolved_file_key, int protected_event) {
@@ -708,6 +727,13 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r,
   int previous_script = s_ordinary_history.replay_ready;
   s_ordinary_history.replay_ready = 0;
 #endif
+  if (r && r->tenant_id[0] && r->endpoint_id[0] && r->pid != 0u &&
+      (!r->process_start_key || !r->process_creation_filetime_100ns) &&
+      ordinary_history_is_generation_bound_actor_event(r->type) &&
+      ordinary_history_type_selected(r->type) && ts > 0 &&
+      ordinary_history_enabled()) {
+    s_status.ordinary_history_unbound_generation_skipped++;
+  }
   if (!ordinary_history_scope_supported(r) || !ordinary_history_type_selected(r->type) || ts <= 0) {
     return;
   }

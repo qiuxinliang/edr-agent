@@ -96,6 +96,14 @@ static void test_snapshot(int available, int diagnostic) {
   health.etw_decode_capacity = 512u;
   health.etw_decode_peak = 12u;
   health.etw_decode_depth = 4u;
+  health.proc_etw_dedicated_session = 1;
+  health.proc_etw_events_lost = 2u;
+  health.proc_etw_buffers_lost = 1u;
+  health.etw_stop_drain_events = 9u;
+  health.process_start_live_open_failed = 4u;
+  health.process_start_live_query_failed = 3u;
+  health.process_start_live_birth_mismatch = 1u;
+  health.file_create_path_unresolved = 5u;
   health.disposition_accounting_available = available;
   health.queue_dropped = 7u;
 #ifdef __linux__
@@ -145,11 +153,17 @@ static void test_snapshot(int available, int diagnostic) {
   }
   const cJSON *cost = cJSON_GetObjectItemCaseSensitive(parsed, "etw_file_read_cost");
   const cJSON *queue = cJSON_GetObjectItemCaseSensitive(parsed, "etw_decode_queue");
+  const cJSON *proc_coll = cJSON_GetObjectItemCaseSensitive(parsed, "etw_process_collection");
   if (diagnostic) {
     assert(number(cost, "resolve_samples") == 4u && number(cost, "resolve_us") == 23u);
     assert(number(cost, "interest_samples") == 3u && number(cost, "publish_samples") == 2u);
     assert(number(queue, "capacity") == 512u && number(queue, "depth") == 4u && number(queue, "peak") == 12u);
-  } else assert(!cost && !queue);
+    assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(proc_coll, "dedicated_session")));
+    assert(number(proc_coll, "proc_events_lost") == 2u && number(proc_coll, "proc_buffers_lost") == 1u);
+    assert(number(proc_coll, "stop_drain_events") == 9u && number(proc_coll, "start_open_failed") == 4u);
+    assert(number(proc_coll, "start_query_failed") == 3u && number(proc_coll, "start_birth_mismatch") == 1u);
+    assert(number(proc_coll, "file_create_path_unresolved") == 5u);
+  } else assert(!cost && !queue && !proc_coll);
 #ifdef __linux__
   const cJSON *writer = cJSON_GetObjectItemCaseSensitive(parsed, "linux_file_writer");
   assert(cJSON_GetArraySize(writer) == (available ? 5 : 4) && number(writer, "scope_count") == 1);

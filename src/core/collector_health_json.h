@@ -70,6 +70,18 @@ static inline int edr_collector_health_json(const EdrCollectorHealth *health,
             health->etw_decode_capacity, health->etw_decode_depth, health->etw_decode_peak,
             (unsigned long long)health->etw_decode_queue_rejections,
             (unsigned long long)health->etw_decode_sync_fallbacks);
+      EDR_COLLECTOR_JSON_APPEND(
+          "\"etw_process_collection\":{\"dedicated_session\":%s,\"proc_events_lost\":%llu,"
+          "\"proc_buffers_lost\":%llu,\"stop_drain_events\":%llu,\"start_open_failed\":%llu,"
+          "\"start_query_failed\":%llu,\"start_birth_mismatch\":%llu,\"file_create_path_unresolved\":%llu},",
+          health->proc_etw_dedicated_session ? "true" : "false",
+          (unsigned long long)health->proc_etw_events_lost,
+          (unsigned long long)health->proc_etw_buffers_lost,
+          (unsigned long long)health->etw_stop_drain_events,
+          (unsigned long long)health->process_start_live_open_failed,
+          (unsigned long long)health->process_start_live_query_failed,
+          (unsigned long long)health->process_start_live_birth_mismatch,
+          (unsigned long long)health->file_create_path_unresolved);
     }
   }
   EDR_COLLECTOR_JSON_APPEND(
