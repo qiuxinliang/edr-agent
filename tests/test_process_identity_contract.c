@@ -171,6 +171,13 @@ int main(void) {
 
   ok &= require_contains(callback, "edr_collector_decode_mapped_event(event_record, ty, tag, event_ns)",
                          "callback must send mapped events through the shared decode path");
+  ok &= require_contains(callback, "etw_stop_drain_events",
+                         "callback must count and drain flushed tail events during stop");
+  ok &= require_absent(callback, "InterlockedCompareExchange(&s_stopping, 0, 0) != 0) {\n    return;\n  }",
+                       "callback must not discard flushed ETW tail events while stopping");
+  ok &= require_before(decode, "edr_collector_append_image_path_metadata(&slot)",
+                       "edr_collector_append_event_process_generation",
+                       "canonical image path must precede ProcessStart generation/token capture");
   ok &= require_contains(decode, "edr_tdh_build_sensor_interest_event",
                          "terminate handling must use the TDH-parsed target PID");
   ok &= require_contains(decode,
@@ -210,6 +217,14 @@ int main(void) {
   ok &= require_contains(collector,
                          "prop->Wnode.ClientContext = EDR_ETW_CLIENT_CONTEXT_SYSTEM_TIME",
                          "collector must apply the System Time clock to the ETW session");
+  ok &= require_contains(collector, "EDR_KERNEL_REGISTRY_PROVIDER_KEYWORDS",
+                         "Kernel-Registry subscription must filter to mutating keywords");
+  ok &= require_contains(collector, "L\"EDR_Agent_Proc_001\"",
+                         "Kernel-Process must use a dedicated low-latency ETW session name");
+  ok &= require_contains(collector, "prop->BufferSize = 4;",
+                         "dedicated Kernel-Process ETW session must use 4 KB buffers");
+  ok &= require_contains(collector, "falling back to shared session",
+                         "dedicated Kernel-Process ETW session must fall back safely on failure");
   ok &= require_contains(collector, "QueryDosDeviceA",
                          "NT device paths must use the startup device map");
   ok &= require_contains(collector, "NOT_EVALUABLE",

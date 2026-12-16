@@ -292,6 +292,7 @@ typedef struct {
   uint32_t ordinary_history_segments;
   uint64_t ordinary_history_segment_bytes;
   uint64_t ordinary_history_segment_used;
+  uint64_t ordinary_history_unbound_generation_skipped;
 } EdrEvidenceCacheStatus;
 
 /* SQLite readers must use this view for artifact delivery. It preserves the

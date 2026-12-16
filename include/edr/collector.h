@@ -311,6 +311,14 @@ typedef struct {
     uint64_t etw_read_publish_samples, etw_read_publish_ns;
     uint32_t etw_decode_capacity, etw_decode_depth, etw_decode_peak;
     uint64_t etw_decode_queue_rejections, etw_decode_sync_fallbacks;
+    int proc_etw_dedicated_session;
+    uint64_t proc_etw_events_lost;
+    uint64_t proc_etw_buffers_lost;
+    uint64_t etw_stop_drain_events;
+    uint64_t process_start_live_open_failed;
+    uint64_t process_start_live_query_failed;
+    uint64_t process_start_live_birth_mismatch;
+    uint64_t file_create_path_unresolved;
 } EdrCollectorHealth;
 
 int edr_collector_get_event_filter_config(EdrCollectorEventFilterConfig *out_config);

@@ -1506,6 +1506,69 @@ int main(int argc, char **argv) {
   test_env("EDR_EVIDENCE_FIELD_KEY_HEX", "");
 
   history_dns_signed();
+  {
+    remove("unbound_gen_skip.db");
+    remove("unbound_gen_skip.db-wal");
+    remove("unbound_gen_skip.db-shm");
+    remove("unbound_gen_skip.db.ordinary-history");
+    remove("unbound_gen_skip.db.ordinary-history-wal");
+    remove("unbound_gen_skip.db.ordinary-history-shm");
+    test_env("EDR_ORDINARY_HISTORY", "1");
+    assert(edr_local_evidence_cache_open("unbound_gen_skip.db", 128u, 24u) == 0);
+    EdrEvidenceCacheStatus st_before, st_mid, st_after;
+    edr_local_evidence_cache_get_status(&st_before);
+
+    EdrBehaviorRecord unbound;
+    edr_behavior_record_init(&unbound);
+    strcpy(unbound.tenant_id, "t");
+    strcpy(unbound.endpoint_id, "e");
+    strcpy(unbound.event_id, "unbound-fw-1");
+    unbound.type = EDR_EVENT_FILE_WRITE;
+    unbound.priority = 2u;
+    unbound.event_time_ns = g_base;
+    unbound.pid = 4242u;
+    unbound.process_start_key = 0u;
+    unbound.process_creation_filetime_100ns = 0u;
+    strcpy(unbound.file_path, "C:\\work\\unbound.txt");
+    edr_local_evidence_cache_record_behavior(&unbound);
+    edr_local_evidence_cache_get_status(&st_mid);
+    assert(st_mid.ordinary_history_unbound_generation_skipped ==
+           st_before.ordinary_history_unbound_generation_skipped + 1u);
+
+    EdrBehaviorRecord bound = unbound;
+    strcpy(bound.event_id, "bound-fw-1");
+    bound.process_start_key = 8888u;
+    bound.process_creation_filetime_100ns = UINT64_C(133700000000010101);
+    bound.file_key = 7777u;
+    strcpy(bound.process_name, "tool.exe");
+    strcpy(bound.exe_path, "C:\\Tools\\tool.exe");
+    strcpy(bound.file_path, "C:\\work\\bound.txt");
+    edr_local_evidence_cache_record_behavior(&bound);
+    edr_local_evidence_cache_get_status(&st_after);
+    assert(st_after.ordinary_history_unbound_generation_skipped ==
+           st_mid.ordinary_history_unbound_generation_skipped);
+
+    char oh_out[8192];
+    assert(edr_local_evidence_cache_query_ordinary_history_json(
+               "t", "e", 4242u, 8888u, UINT64_C(133700000000010101),
+               g_base - 1000000000LL, g_base + 1000000000LL, 16u, oh_out,
+               sizeof(oh_out)) == 0);
+    assert(strstr(oh_out, "bound.txt") != NULL);
+    assert(strstr(oh_out, "unbound.txt") == NULL);
+    assert(edr_local_evidence_cache_query_ordinary_history_json(
+               "t", "e", 0u, 0u, 0u, g_base - 1000000000LL,
+               g_base + 1000000000LL, 16u, oh_out, sizeof(oh_out)) == 0);
+    assert(strstr(oh_out, "unbound.txt") == NULL);
+
+    edr_local_evidence_cache_close();
+    test_env("EDR_ORDINARY_HISTORY", "");
+    remove("unbound_gen_skip.db");
+    remove("unbound_gen_skip.db-wal");
+    remove("unbound_gen_skip.db-shm");
+    remove("unbound_gen_skip.db.ordinary-history");
+    remove("unbound_gen_skip.db.ordinary-history-wal");
+    remove("unbound_gen_skip.db.ordinary-history-shm");
+  }
   edr_command_bind_config(NULL);
   puts("signed alert-window replay: owner miss and exact post connection, final egress verified, duplicate "
        "suppressed, readonly policy enforced");
