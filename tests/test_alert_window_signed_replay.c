@@ -498,6 +498,9 @@ static void signed_window_gap_detail(void) {
 #include "ordinary_history_edges_cases.h"
 #include "ordinary_history_dns_cases.h"
 #include "ordinary_history_admission_cases.h"
+#ifdef EDR_HAVE_SQLCIPHER
+#include "ordinary_history_dual_cases.h"
+#endif
 #ifdef EDR_TEST_HISTORY_SEGMENTS
 #include "ordinary_history_scope_manifest.h"
 #include "ordinary_history_script_delivery.h"
@@ -512,6 +515,12 @@ static void signed_window_gap_detail(void) {
 #endif
 
 int main(int argc, char **argv) {
+#ifdef EDR_HAVE_SQLCIPHER
+  if (argc == 4 && !strcmp(argv[1], "--history-dual")) {
+    history_dual_case(argv[2], strtoll(argv[3], NULL, 10));
+    return 0;
+  }
+#endif
   if (argc == 3 && !strcmp(argv[1], "--history-admission")) {
     admission_trial(argv[2]);
     return 0;

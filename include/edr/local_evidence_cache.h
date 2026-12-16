@@ -285,6 +285,13 @@ typedef struct {
   int ordinary_history_open; /* Open and initialized, not merely configured. */
   int ordinary_history_idle; /* Existing sidecar passed the read-only startup probe. */
   int p0_script_available; /* Encrypted script evidence available to the signed owner reader. */
+  /* Local diagnostics. Segment bytes include reserved space. Used bytes count
+   * the authenticated blocks referenced by committed ordinary history only. */
+  char ordinary_history_engine[16];
+  char ordinary_history_engine_error[64];
+  uint32_t ordinary_history_segments;
+  uint64_t ordinary_history_segment_bytes;
+  uint64_t ordinary_history_segment_used;
 } EdrEvidenceCacheStatus;
 
 /* SQLite readers must use this view for artifact delivery. It preserves the

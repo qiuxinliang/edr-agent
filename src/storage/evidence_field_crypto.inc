@@ -4,6 +4,7 @@
 
 #if defined(EDR_HAVE_OPENSSL_FL) || defined(EDR_HAVE_OPENSSL_HTTP)
 #include <openssl/evp.h>
+#include "history_probe_file.h"
 #include <openssl/rand.h>
 #define EDR_HAVE_FIELD_AES_GCM 1
 #endif
@@ -87,8 +88,45 @@ static int evidence_field_table_empty(const char *table, const char *probe) {
   return rc == SQLITE_DONE;
 }
 
+static int evidence_field_inventory_timeout(void *p) {
+  return evidence_cache_clock_ns() >= *(uint64_t *)p;
+}
+
+/* A plain ordinary-history database can predate field encryption. Distinguish
+ * first provisioning from lost ciphertext. Only inspect a closed, recognizable
+ * schema with no detached/recovery content and a bounded read-only scan. */
+static int evidence_history_key_can_create(void) {
+  char path[sizeof(s_status.path) + 40];
+  const char *suffix[] = {".segments", "-wal", "-journal"};
+  for (unsigned i = 0; i < sizeof(suffix)/sizeof(*suffix); ++i) {
+    snprintf(path, sizeof(path), "%s.ordinary-history%s", s_status.path, suffix[i]);
+    int found = history_probe_file(path, NULL, 0);
+    if (found < 0 || (found && (i == 0 || path_size_bytes(path)))) return 0;
+  }
+  snprintf(path, sizeof(path), "%s.ordinary-history", s_status.path);
+  unsigned char header[100];
+  int found = history_probe_file(path, header, sizeof(header));
+  if (!found) return 1;
+  if (found < 0 || memcmp(header, "SQLite format 3", 16) || !memcmp(header+68, "EDH1", 4)) return 0;
+  uint64_t until = evidence_cache_clock_ns() + 200000000u;
+  sqlite3 *db = NULL;
+  sqlite3_stmt *st = NULL;
+  int ok = sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK;
+  if (ok) {
+    sqlite3_progress_handler(db, 500, evidence_field_inventory_timeout, &until);
+    const char *sql = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ordinary_events')"
+        " AND NOT EXISTS(SELECT 1 FROM ordinary_events WHERE typeof(cmdline)<>'text' OR "
+        "typeof(reg_key)<>'text' OR typeof(task_path)<>'text' OR cmdline GLOB 'enc:*' "
+        "OR reg_key GLOB 'enc:*' OR task_path GLOB 'enc:*')";
+    ok = sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK &&
+         sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0) == 1;
+  }
+  int finalized = sqlite3_finalize(st);
+  return sqlite3_close(db) == SQLITE_OK && finalized == SQLITE_OK && ok;
+}
+
 static int evidence_field_key_can_create(int allow_create) {
-  if (!allow_create || errno != ENOENT || !s_db) return 0;
+  if (!allow_create || errno != ENOENT || !s_db || !evidence_history_key_can_create()) return 0;
   /* An interrupted recovery may have removed the last reference but left
    * a protected object. Never replace its key, even when CAS writes are off. */
   return evidence_field_table_empty("p0_pending_owner_v1", "SELECT 1 FROM main.p0_pending_owner_v1 LIMIT 1") &&

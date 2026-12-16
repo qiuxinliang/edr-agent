@@ -12947,12 +12947,14 @@ void edr_local_evidence_cache_get_status(EdrEvidenceCacheStatus *out) {
     return;
   }
   evidence_cache_lock();
+#if defined(EDR_HAVE_SQLITE)
+  ordinary_history_maybe_flush_tx_locked();
+#endif
   EdrEvidenceCacheStatus st = s_status;
   int capacity_pressure = 0;
   st.query_pin_exhausted=atomic_load_explicit(&s_query_pin_exhausted,memory_order_relaxed);
   st.write_budget_used = s_write_budget_count;
 #if defined(EDR_HAVE_SQLITE)
-  ordinary_history_maybe_flush_tx_locked();
   st.p0_script_available = p0_script_available_locked();
   EvidenceWriteBudgetLimits write_limits = sqlite_write_budget_limits();
   st.maintenance_state = s_maintenance_work_state;
