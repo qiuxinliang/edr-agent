@@ -497,6 +497,7 @@ static void signed_window_gap_detail(void) {
 #include "ordinary_history_v2_cases.h"
 #include "ordinary_history_edges_cases.h"
 #include "ordinary_history_dns_cases.h"
+#include "ordinary_history_admission_cases.h"
 #ifdef EDR_TEST_HISTORY_SEGMENTS
 #include "ordinary_history_scope_manifest.h"
 #include "ordinary_history_script_delivery.h"
@@ -511,6 +512,10 @@ static void signed_window_gap_detail(void) {
 #endif
 
 int main(int argc, char **argv) {
+  if (argc == 3 && !strcmp(argv[1], "--history-admission")) {
+    admission_trial(argv[2]);
+    return 0;
+  }
 #ifdef EDR_TEST_HISTORY_SEGMENTS
   if (argc == 2 && !strcmp(argv[1], "--history-v2-signed-scripts")) {
     history_v2_signed_input(history_script_seed, 0);

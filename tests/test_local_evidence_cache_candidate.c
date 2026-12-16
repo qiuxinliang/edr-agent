@@ -5328,6 +5328,93 @@ static void test_policy_partial_withdrawal(int keep_runtime) {
   cleanup_test_sqlite_path(db);
 }
 
+static void test_policy_runtime_retry_identity(void) {
+  char db[640];
+  EdrBehaviorRecord r;
+  EdrEvidenceCachePolicy p = EDR_EVIDENCE_CACHE_POLICY_DEFAULT;
+  p.configured = p.include_runtime_writes = true;
+  p.ordinary_dedup = false;
+  assert(!make_test_sqlite_path(db, sizeof(db)));
+  assert(!edr_local_evidence_cache_open(db, 8u, 24u));
+  edr_pt_cache_init();
+  edr_local_evidence_cache_apply_policy(&p);
+  init_ordinary_aggregate_record(&r, EDR_EVENT_FILE_WRITE, ordinary_test_minute());
+  strcpy(r.process_name, "OneDrive.exe");
+  strcpy(r.exe_path, "C:/synthetic/OneDrive.exe");
+  strcpy(r.cmdline, "sync folder-a");
+  strcpy(r.source_completeness, "COMPLETE");
+  strcpy(r.process_generation_source, "etw_start_key_live_telemetry");
+  strcpy(r.file_path, "C:/Users/test/AppData/Local/Microsoft/OneDrive/logs/Business1/1.aodl");
+  r.file_key = 32;
+  r.file_actor_generation_validated = 1;
+  strcpy(r.event_id, "runtime-A");
+  record_ordinary_expected(&r, 0);
+  record_ordinary_expected(&r, 1);
+  strcpy(r.event_id, "runtime-B");
+  record_ordinary_expected(&r, 0);
+  ++r.event_time_ns;
+  record_ordinary_expected(&r, 0);
+  ++r.file_key;
+  record_ordinary_expected(&r, 0);
+  ++r.session_id;
+  record_ordinary_expected(&r, 0);
+  ++r.parent_process_start_key;
+  record_ordinary_expected(&r, 0);
+  ++r.parent_process_creation_filetime_100ns;
+  record_ordinary_expected(&r, 0);
+  strcpy(r.file_op, "append");
+  record_ordinary_expected(&r, 0);
+  strcpy(r.cmdline, "sync folder-b");
+  record_ordinary_expected(&r, 0);
+  ++r.process_start_key;
+  record_ordinary_expected(&r, 0);
+  ++r.process_creation_filetime_100ns;
+  record_ordinary_expected(&r, 0);
+  record_ordinary_expected(&r, 1);
+
+  /* An intervening operation can be filtered from both rings. */
+  char path[sizeof(r.file_path)];
+  strcpy(path, r.file_path);
+  strcpy(r.file_path, "C:/Temp/__PSScriptPolicyTest_ignored.bin");
+  edr_local_evidence_cache_record_behavior(&r);
+  strcpy(r.file_path, path);
+  record_ordinary_expected(&r, 0);
+  edr_local_evidence_cache_apply_policy(&p);
+  record_ordinary_expected(&r, 0);
+  edr_local_evidence_cache_apply_policy(NULL);
+  assert(!edr_local_evidence_cache_test_optional_pre_bytes());
+  edr_local_evidence_cache_apply_policy(&p);
+  record_ordinary_expected(&r, 0);
+
+  for (unsigned i = 0; i < 10; ++i) {
+    EdrBehaviorRecord incomplete = r;
+    switch (i) {
+      case 0: incomplete.event_id[0] = 0; break;
+      case 1: incomplete.file_key = 0; break;
+      case 2: incomplete.file_actor_generation_validated = 0; break;
+      case 3: incomplete.source_completeness[0] = 0; break;
+      case 4: strcpy(incomplete.source_truncated_fields, "cmdline"); break;
+      case 5: incomplete.process_generation_source[0] = 0; break;
+      case 6: incomplete.cmdline[0] = 0; break;
+      case 7: incomplete.exe_path[0] = 0; break;
+      case 8: incomplete.file_target_has_motw = 1; break;
+      case 9: incomplete.type = EDR_EVENT_FILE_CREATE; break;
+    }
+    record_ordinary_expected(&incomplete, 0);
+    record_ordinary_expected(&incomplete, 0);
+  }
+  edr_local_evidence_cache_close();
+  assert(!edr_local_evidence_cache_test_optional_pre_bytes());
+  assert(!edr_local_evidence_cache_open(db, 8u, 24u));
+  edr_local_evidence_cache_apply_policy(&p);
+  record_ordinary_expected(&r, 0);
+  record_ordinary_expected(&r, 1);
+  edr_local_evidence_cache_close();
+  edr_local_evidence_cache_apply_policy(NULL);
+  edr_pt_cache_shutdown();
+  cleanup_test_sqlite_path(db);
+}
+
 static void test_policy_only_optional_eviction(void) {
   char db[640], bundle[65536];
   EdrBehaviorRecord r;
@@ -21627,6 +21714,7 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("context", test_policy_partial_withdrawal(0));
   RUN_CACHE_CASE("context", test_policy_partial_withdrawal(1));
   RUN_CACHE_CASE("context", test_policy_only_optional_eviction());
+  RUN_CACHE_CASE("context", test_policy_runtime_retry_identity());
   RUN_CACHE_CASE("context", test_policy_registry_pre_pages());
   RUN_CACHE_CASE("context", test_policy_no_pre_script_capture());
   RUN_CACHE_CASE("context", test_policy_ordinary_write_intervals());

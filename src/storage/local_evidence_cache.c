@@ -368,6 +368,12 @@ typedef union {
   NetworkContextLink network;
   RegistryContextSlot registry;
   LinuxMemoryTransfer transfer;
+  /* File writes do not use the other projections. This is RAM-only. */
+  struct {
+    uint8_t digest[EDR_SHA256_DIGEST_LEN];
+    char source[EDR_BR_ID_LEN];
+    char op[sizeof(((EdrBehaviorRecord *)0)->file_op)];
+  } runtime;
 } ContextDetailSlot;
 static ContextDetailSlot s_context_details[EDR_EVIDENCE_CONTEXT_RING_SLOTS];
 _Static_assert(sizeof(s_context_details) == 409600u, "context detail budget");
@@ -379,6 +385,7 @@ typedef struct {
   ContextDetailSlot details[EDR_PRE_CONTEXT_LIMIT];
   ContextEviction last_eviction;
   uint32_t pos;
+  uint8_t last_runtime_valid;
 } OptionalPreContext;
 _Static_assert(sizeof(OptionalPreContext) <= 90u * 1024u, "optional pre-context memory budget");
 static OptionalPreContext *s_optional_pre;
@@ -2139,7 +2146,15 @@ static void context_eviction_capture(ContextEviction *w, const RingSlot *old) {
   memcpy(w->tenant_id, old->tenant_id, sizeof(w->tenant_id));
 }
 
-static int optional_pre_capture(const EdrBehaviorRecord *r, int runtime_write) {
+#if defined(EDR_HAVE_SQLITE)
+static void optional_write_digest_locked(const EdrBehaviorRecord *r, uint8_t *out);
+#endif
+
+/* Only an exact immediate retransmission may reuse the most recent optional
+ * slot. An older identical projection may hide distinct sources or actions.
+ * Return 1 for a retry, 0 for a newly stored detail and -1 on failure. */
+static int optional_pre_capture(const EdrBehaviorRecord *r, int runtime_write,
+                                int previous_runtime, int64_t ts) {
   if (!s_optional_pre) {
     s_optional_pre = calloc(1u, sizeof(*s_optional_pre));
     if (!s_optional_pre) {
@@ -2148,6 +2163,38 @@ static int optional_pre_capture(const EdrBehaviorRecord *r, int runtime_write) {
     }
   }
   uint32_t slot = s_optional_pre->pos % EDR_PRE_CONTEXT_LIMIT;
+#if defined(EDR_HAVE_SQLITE)
+  if (runtime_write && r->type == EDR_EVENT_FILE_WRITE && r->event_id[0] &&
+      memchr(r->event_id, 0, sizeof(r->event_id)) &&
+      r->event_time_ns > 0 && r->tenant_id[0] && r->endpoint_id[0] && r->pid &&
+      r->process_start_key && r->process_creation_filetime_100ns &&
+      r->process_generation_source[0] && r->file_actor_generation_validated == 1 &&
+      r->process_name[0] && r->exe_path[0] && r->cmdline[0] &&
+      r->file_key && !r->file_old_path[0] && !r->file_target_has_motw &&
+      !r->operation_evidence[0] && !r->script_snippet[0] && !r->powershell_script_block[0] &&
+      !r->net_dst[0] && !r->net_dport && !r->dns_query[0] && !r->reg_key_path[0] &&
+      !r->reg_op[0] && !r->scheduled_task_path[0] &&
+      !r->source_truncated_fields[0] && !strcmp(r->source_completeness, "COMPLETE")) {
+    uint8_t digest[EDR_SHA256_DIGEST_LEN];
+    optional_write_digest_locked(r, digest);
+    s_optional_pre->last_runtime_valid = 1;
+    uint32_t prior = (slot + EDR_PRE_CONTEXT_LIMIT - 1u) % EDR_PRE_CONTEXT_LIMIT;
+    const ContextDetailSlot *last = &s_optional_pre->details[prior];
+    const RingSlot *position = &s_optional_pre->records[prior];
+    if (previous_runtime && position->event_time_ns == ts &&
+        !strcmp(last->runtime.source, r->event_id) && !strcmp(last->runtime.op, r->file_op) &&
+        !memcmp(last->runtime.digest, digest, sizeof(digest))) {
+      EvidenceProcessGeneration parent = {0};
+      (void)record_parent_generation(r, &parent);
+      if (!memcmp(&position->parent_generation, &parent, sizeof(parent)) &&
+          !strcmp(position->parent_process_generation_source, record_parent_generation_source(r))) return 1;
+    }
+    ContextDetailSlot *detail = &s_optional_pre->details[slot];
+    memcpy(detail->runtime.digest, digest, sizeof(digest));
+    copy_s(detail->runtime.source, sizeof(detail->runtime.source), r->event_id);
+    copy_s(detail->runtime.op, sizeof(detail->runtime.op), r->file_op);
+  }
+#endif
   if (s_optional_pre->records[slot].used)
     context_eviction_capture(&s_optional_pre->last_eviction, &s_optional_pre->records[slot]);
   context_detail_capture(&s_optional_pre->details[slot], r);
@@ -12332,6 +12379,9 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
   }
 #endif
   evidence_cache_lock();
+  /* Even a rejected or protected observation breaks adjacency. */
+  int previous_runtime = s_optional_pre && s_optional_pre->last_runtime_valid;
+  if (s_optional_pre) s_optional_pre->last_runtime_valid = 0;
   int64_t ts = record_time_ns(r);
   dns_resolution_observe_locked(r, ts);
 #if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_REGISTRY_CONTENT_PILOT)
@@ -12418,11 +12468,20 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
   if (!store_candidate && !store_context) {
     if (!extra) {
       context_ring_capture(r);
-    } else if (optional_pre_capture(r, runtime_write) != 0) {
-      record_metric_drop(r, ts, EDR_EVIDENCE_PRESSURE_SKIPPED);
-      s_status.pressure_dropped++;
-      s_status.records_skipped++;
-      goto done;
+    } else {
+      int capture = optional_pre_capture(r, runtime_write, previous_runtime, ts);
+      if (capture != 0) {
+        if (capture > 0) {
+          record_metric_drop(r, ts, EDR_EVIDENCE_COALESCED);
+          s_status.ordinary_coalesced++;
+          s_status.file_coalesced++;
+        } else {
+          record_metric_drop(r, ts, EDR_EVIDENCE_PRESSURE_SKIPPED);
+          s_status.pressure_dropped++;
+        }
+        s_status.records_skipped++;
+        goto done;
+      }
     }
     s_status.hot_ring_ingested++;
     record_metric_drop(r, ts, EDR_EVIDENCE_HOT_RING_ONLY);
@@ -12711,6 +12770,7 @@ int edr_local_evidence_cache_record_alert_context(const EdrBehaviorRecord *r,
   if (s_test_alert_prepare_hook) s_test_alert_prepare_hook(s_test_alert_prepare_context);
 #endif
   evidence_cache_lock();
+  if (s_optional_pre) s_optional_pre->last_runtime_valid = 0;
   /* A direct alert and ordinary history advance the same evidence chain.
    * Publish the older batch before this alert can advance the anchor. */
   ordinary_history_commit_tx_locked();
@@ -14354,6 +14414,18 @@ static int p0_script_rows_locked(const EdrOrdinaryHistoryPageQuery *page, AlertW
                                  EdrSha256Ctx *hash, int (*emit)(void *, cJSON *), void *context);
 #include "ordinary_history.inc"
 
+/* The writer invalidates previous.rowid on every observation and commit.
+ * Reuse this observation's complete write projection only in its transaction. */
+static void optional_write_digest_locked(const EdrBehaviorRecord *r, uint8_t *out) {
+  const OrdinaryWriteInterval *last = &s_ordinary_history.previous;
+  if (s_ordinary_history.in_tx && last->rowid && last->last_ns == r->event_time_ns &&
+      !strcmp(last->last_event_id, r->event_id)) {
+    memcpy(out, last->digest, sizeof(last->digest));
+  } else {
+    ordinary_write_digest(r, r->file_key, out);
+  }
+}
+
 static const char *window_column(sqlite3_stmt *st, int n, size_t max) {
   const char *s = (const char *)sqlite3_column_text(st, n);
   int size = sqlite3_column_bytes(st, n);
@@ -15859,6 +15931,7 @@ void edr_local_evidence_cache_apply_policy(const EdrEvidenceCachePolicy *policy)
   static const EdrEvidenceCachePolicy defaults = EDR_EVIDENCE_CACHE_POLICY_DEFAULT;
   if (!policy || !policy->configured) policy = &defaults;
   evidence_cache_lock();
+  if (s_optional_pre) s_optional_pre->last_runtime_valid = 0;
   if (s_optional_pre && ((s_cache_policy.include_runtime_writes && !policy->include_runtime_writes) ||
                          (!s_cache_policy.ordinary_dedup && policy->ordinary_dedup))) {
     int retained = 0;

@@ -2620,6 +2620,9 @@ for mode,compact,grow in [('0','0','0'),('text','0','0'),('1','1','0'),('1','dir
     "import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run([sys.argv[1]],cwd=d.name,check=True)"
     $<TARGET_FILE:test_alert_window_signed_replay>)
   set_tests_properties(alert_window_signed_replay PROPERTIES TIMEOUT 30)
+  add_test(NAME evidence_cache_admission COMMAND ${Python3_EXECUTABLE} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/probe_cache_admission.py $<TARGET_FILE:test_alert_window_signed_replay>)
+  set_tests_properties(evidence_cache_admission PROPERTIES TIMEOUT 90)
   add_test(NAME alert_window_history_contract COMMAND ${Python3_EXECUTABLE} -c
     "import subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run([sys.argv[1], '--history-window'],cwd=d.name,check=True)"
     $<TARGET_FILE:test_alert_window_signed_replay>)
