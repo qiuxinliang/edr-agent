@@ -15,6 +15,7 @@
 #define ORDINARY_HISTORY_DEFAULT_QUOTA (64ULL * 1024ULL * 1024ULL)
 #define ORDINARY_HISTORY_DEFAULT_TTL_NS (24LL * 3600LL * 1000000000LL)
 #define ORDINARY_HISTORY_BATCH_ROWS 32u
+#define ORDINARY_HISTORY_DUAL_BATCH_ROWS 64u
 
 /* Only the immediately preceding write in this IMMEDIATE transaction can
  * extend its interval. No plaintext command or stale row survives a commit. */
@@ -51,7 +52,26 @@ static struct {
   uint64_t tx_anchor_seq;
   char tx_anchor_sha256[65];
   OrdinaryWriteInterval previous;
+  sqlite3_stmt *stmt_insert;
+  int stmt_insert_dual;
+  sqlite3_stmt *stmt_merge;
 } s_ordinary_history;
+
+static unsigned ordinary_history_batch_rows(void) {
+  return s_ordinary_history.dual ? ORDINARY_HISTORY_DUAL_BATCH_ROWS : ORDINARY_HISTORY_BATCH_ROWS;
+}
+
+static void ordinary_history_finalize_stmts_locked(void) {
+  if (s_ordinary_history.stmt_insert) {
+    sqlite3_finalize(s_ordinary_history.stmt_insert);
+    s_ordinary_history.stmt_insert = NULL;
+  }
+  s_ordinary_history.stmt_insert_dual = -1;
+  if (s_ordinary_history.stmt_merge) {
+    sqlite3_finalize(s_ordinary_history.stmt_merge);
+    s_ordinary_history.stmt_merge = NULL;
+  }
+}
 
 #ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
 sqlite3 *edr_local_evidence_cache_test_ordinary_connection(void) {
@@ -61,6 +81,14 @@ sqlite3 *edr_local_evidence_cache_test_ordinary_connection(void) {
 
 static uint64_t ordinary_history_size(const char *suffix);
 #include "ordinary_history_dual.inc"
+
+static void ordinary_history_release_db_locked(sqlite3 *db) {
+  if (!db) return;
+  if (db == s_ordinary_history.db) ordinary_history_finalize_stmts_locked();
+#ifdef EDR_DUAL_HISTORY
+  hd_detach_db(db);
+#endif
+}
 
 static int ordinary_history_block_locked(const char *reason) {
   s_ordinary_history.blocked = 1;
@@ -93,10 +121,14 @@ static void ordinary_history_abort_locked(const char *reason) {
   sqlite3 *db = s_ordinary_history.db;
   if (db && !sqlite3_get_autocommit(db)) {
     if (sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL) != SQLITE_OK) {
+      ordinary_history_release_db_locked(db);
       sqlite3_close_v2(db);
       s_ordinary_history.db = NULL;
     }
   }
+#ifdef EDR_DUAL_HISTORY
+  hd_invalidate_alloc();
+#endif
   ordinary_history_reset_tx_locked();
   ordinary_history_block_locked(reason);
 }
@@ -110,6 +142,9 @@ static int ordinary_history_commit_tx_locked(void) {
 #endif
   if (rc == SQLITE_OK) rc = sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
   if (rc != SQLITE_OK) {
+#ifdef EDR_DUAL_HISTORY
+    hd_invalidate_alloc();
+#endif
     int rollback = sqlite3_get_autocommit(db) ? SQLITE_OK :
         sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
     char error[128];
@@ -117,6 +152,7 @@ static int ordinary_history_commit_tx_locked(void) {
     set_error(error);
     if (!sqlite3_get_autocommit(db)) {
       /* Never reuse a connection whose failed batch is still visible. */
+      ordinary_history_release_db_locked(db);
       sqlite3_close_v2(db);
       s_ordinary_history.db = NULL;
       s_status.ordinary_history_open = 0;
@@ -126,6 +162,7 @@ static int ordinary_history_commit_tx_locked(void) {
   }
 #ifdef EDR_DUAL_HISTORY
   else if (s_ordinary_history.dual) {
+    hd_commit_alloc();
     s_status.ordinary_history_segment_used += s_hd->staged;
   }
 #endif
@@ -155,7 +192,7 @@ static void ordinary_history_begin_tx_locked(void) {
 static void ordinary_history_maybe_flush_tx_locked(void) {
   if (!s_ordinary_history.db || !s_ordinary_history.in_tx) return;
   uint64_t now_clock = evidence_cache_clock_ns();
-  if (s_ordinary_history.tx_pending >= ORDINARY_HISTORY_BATCH_ROWS ||
+  if (s_ordinary_history.tx_pending >= ordinary_history_batch_rows() ||
       (s_ordinary_history.tx_started_clock_ns > 0u &&
        now_clock >= s_ordinary_history.tx_started_clock_ns &&
        now_clock - s_ordinary_history.tx_started_clock_ns >= UINT64_C(1000000000))) {
@@ -175,6 +212,7 @@ static void ordinary_history_close_locked(void) {
   ordinary_history_commit_tx_locked();
   if (s_db) (void)evidence_anchor_flush_locked(s_db);
   if (s_ordinary_history.db) {
+    ordinary_history_release_db_locked(s_ordinary_history.db);
     sqlite3_close(s_ordinary_history.db);
     s_ordinary_history.db = NULL;
   }
@@ -277,6 +315,7 @@ static sqlite3 *ordinary_history_readonly_locked(void) {
   if (sqlite3_open_v2(s_ordinary_history.path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK) {
 #ifdef EDR_DUAL_HISTORY
     if (s_ordinary_history.dual && !hd_open(db, 0, 0)) {
+      ordinary_history_release_db_locked(db);
       sqlite3_close(db);
       ordinary_history_block_locked("history_dual_probe_failed");
       return NULL;
@@ -285,12 +324,14 @@ static sqlite3 *ordinary_history_readonly_locked(void) {
 #ifdef EDR_TEST_HISTORY_SEGMENTS
     if (((s_ordinary_history.segmented || s_ordinary_history.cipher_text) && !trial_key_index(db, 0)) ||
         (s_ordinary_history.segmented && !trial_attach_segments(db, 0))) {
+      ordinary_history_release_db_locked(db);
       sqlite3_close(db);
       return NULL;
     }
 #endif
     return db;
   }
+  ordinary_history_release_db_locked(db);
   sqlite3_close(db);
   return NULL;
 }
@@ -411,6 +452,7 @@ static void ordinary_history_probe_locked(void) {
   sqlite3_finalize(st);
   if (!s_status.ordinary_history_idle && sqlite3_errcode(db) == SQLITE_NOTADB)
     ordinary_history_block_locked("history_format_mismatch");
+  ordinary_history_release_db_locked(db);
   sqlite3_close(db);
 }
 
@@ -627,16 +669,22 @@ static int ordinary_extend_write_locked(const EdrBehaviorRecord *r, int64_t ts,
   }
   if (!last->first_ns || !s_cache_policy.file_write_coalesce_ms ||
       ts - last->first_ns > (int64_t)s_cache_policy.file_write_coalesce_ms * INT64_C(1000000)) return 0;
-  sqlite3_stmt *upd = NULL;
   int updated = 0;
-  if (sqlite3_prepare_v2(s_ordinary_history.db,
-      "UPDATE ordinary_events SET last_ns=?1,coalesce_count=coalesce_count+1 WHERE id=?2;",
-      -1, &upd, NULL) == SQLITE_OK) {
-    sqlite3_bind_int64(upd, 1, ts);
-    sqlite3_bind_int64(upd, 2, rowid);
-    updated = sqlite3_step(upd) == SQLITE_DONE && sqlite3_changes(s_ordinary_history.db) == 1;
+  if (!s_ordinary_history.stmt_merge &&
+      sqlite3_prepare_v2(s_ordinary_history.db,
+          "UPDATE ordinary_events SET last_ns=?1,coalesce_count=coalesce_count+1 WHERE id=?2;",
+          -1, &s_ordinary_history.stmt_merge, NULL) != SQLITE_OK) {
+    s_ordinary_history.stmt_merge = NULL;
   }
-  sqlite3_finalize(upd);
+  if (s_ordinary_history.stmt_merge) {
+    sqlite3_stmt *upd = s_ordinary_history.stmt_merge;
+    if (sqlite3_bind_int64(upd, 1, ts) == SQLITE_OK &&
+        sqlite3_bind_int64(upd, 2, rowid) == SQLITE_OK) {
+      updated = sqlite3_step(upd) == SQLITE_DONE && sqlite3_changes(s_ordinary_history.db) == 1;
+    }
+    sqlite3_reset(upd);
+    sqlite3_clear_bindings(upd);
+  }
   if (!updated) {
     /* SQLite may have rolled back the whole batch. In that case the new
      * observation needs a fresh transaction and a fresh anchor snapshot. */
@@ -749,6 +797,9 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r,
             deleted = sqlite3_changes(s_ordinary_history.db);
           sqlite3_finalize(ttl_del);
         }
+#ifdef EDR_DUAL_HISTORY
+        hd_invalidate_alloc();
+#endif
         if ((uint64_t)deleted != ttl_cnt) set_error("ordinary history TTL delete incomplete");
         if (deleted > 0 && ttl_first > 0 && ttl_last >= ttl_first) {
           (void)coverage_gaps_record_locked(
@@ -808,6 +859,9 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r,
             "(SELECT id FROM ordinary_events ORDER BY id ASC LIMIT 256);",
             NULL, NULL, NULL);
         int deleted = rc == SQLITE_OK ? sqlite3_changes(s_ordinary_history.db) : 0;
+#ifdef EDR_DUAL_HISTORY
+        hd_invalidate_alloc();
+#endif
         if (rc != SQLITE_OK || (uint64_t)deleted != ev_cnt)
           set_error("ordinary history capacity delete incomplete");
         if (deleted > 0) {
@@ -826,7 +880,7 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r,
   }
   /* Leave the last row of the batch for non-mergeable events. Beginning
    * a new write run there would commit it before its first continuation. */
-  if (can_merge && s_ordinary_history.tx_pending >= ORDINARY_HISTORY_BATCH_ROWS - 1u)
+  if (can_merge && s_ordinary_history.tx_pending >= ordinary_history_batch_rows() - 1u)
     ordinary_history_commit_tx_locked();
   if (!s_ordinary_history.db) return;
   if (s_ordinary_history.blocked) return;
@@ -854,24 +908,35 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r,
                                     r->scheduled_task_path, enc_task_path, sizeof(enc_task_path)) != 0)) {
     return;
   }
-  sqlite3_stmt *ins = NULL;
-  const char *insert_sql = s_ordinary_history.dual ?
-          "INSERT INTO ordinary_events(id,boot_id,agent_epoch,host_seq,tenant_id,"
-          "endpoint_id,pid,process_start_key,process_creation_filetime_100ns,"
-          "parent_pid,event_type,source_event_id,first_ns,last_ns,coalesce_count,"
-          "file_key,net_dport,completeness,block_id,payload_at,payload_len)"
-          " VALUES(?3,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,1,?14,?15,?16,?17,?18,?19);" :
-          "INSERT INTO ordinary_events(boot_id,agent_epoch,host_seq,tenant_id,"
-          "endpoint_id,pid,process_start_key,process_creation_filetime_100ns,"
-          "parent_pid,event_type,source_event_id,first_ns,last_ns,coalesce_count,"
-          "file_key,path,old_path,cmdline,net_dst,net_dport,dns_query,reg_key,"
-          "reg_op,task_path,logon_id,completeness) "
-          "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,1,?14,?15,?16,"
-          "?17,?18,?19,?20,?21,?22,?23,?24,?25);";
-  if (sqlite3_prepare_v2(s_ordinary_history.db, insert_sql, -1, &ins, NULL) != SQLITE_OK) {
-    if (s_ordinary_history.dual) ordinary_history_block_locked("history_dual_prepare_failed");
-    return;
+  sqlite3_stmt *ins = s_ordinary_history.stmt_insert;
+  if (!ins || s_ordinary_history.stmt_insert_dual != s_ordinary_history.dual) {
+    if (ins) {
+      sqlite3_finalize(ins);
+      s_ordinary_history.stmt_insert = NULL;
+      s_ordinary_history.stmt_insert_dual = -1;
+    }
+    const char *insert_sql = s_ordinary_history.dual ?
+            "INSERT INTO ordinary_events(id,boot_id,agent_epoch,host_seq,tenant_id,"
+            "endpoint_id,pid,process_start_key,process_creation_filetime_100ns,"
+            "parent_pid,event_type,source_event_id,first_ns,last_ns,coalesce_count,"
+            "file_key,net_dport,completeness,block_id,payload_at,payload_len)"
+            " VALUES(?3,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,1,?14,?15,?16,?17,?18,?19);" :
+            "INSERT INTO ordinary_events(boot_id,agent_epoch,host_seq,tenant_id,"
+            "endpoint_id,pid,process_start_key,process_creation_filetime_100ns,"
+            "parent_pid,event_type,source_event_id,first_ns,last_ns,coalesce_count,"
+            "file_key,path,old_path,cmdline,net_dst,net_dport,dns_query,reg_key,"
+            "reg_op,task_path,logon_id,completeness) "
+            "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,1,?14,?15,?16,"
+            "?17,?18,?19,?20,?21,?22,?23,?24,?25);";
+    if (sqlite3_prepare_v2(s_ordinary_history.db, insert_sql, -1, &ins, NULL) != SQLITE_OK) {
+      if (s_ordinary_history.dual) ordinary_history_block_locked("history_dual_prepare_failed");
+      return;
+    }
+    s_ordinary_history.stmt_insert = ins;
+    s_ordinary_history.stmt_insert_dual = s_ordinary_history.dual;
   }
+  sqlite3_reset(ins);
+  sqlite3_clear_bindings(ins);
   bind_text(ins, 1, s_coverage_boot_id);
   sqlite3_bind_int64(ins, 2, (sqlite3_int64)epoch);
   sqlite3_bind_int64(ins, 3, (sqlite3_int64)seq);
@@ -902,12 +967,14 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r,
         packed < HC_MIN || packed > HC_MAX ||
         sqlite3_bind_blob(ins, 17, enc_cmdline, packed, SQLITE_TRANSIENT) != SQLITE_OK) {
       set_error("trial direct history field binding failed");
-      sqlite3_finalize(ins);
+      sqlite3_reset(ins);
+      sqlite3_clear_bindings(ins);
       return;
     }
   } else if (segmented) {
     if (!trial_stage_segment(ins, seq, r->event_id, enc_cmdline)) {
-      sqlite3_finalize(ins);
+      sqlite3_reset(ins);
+      sqlite3_clear_bindings(ins);
       return;
     }
   } else
@@ -924,14 +991,16 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r,
   }
 #ifdef EDR_DUAL_HISTORY
   if (!staged && s_ordinary_history.dual) {
-    sqlite3_finalize(ins);
+    sqlite3_reset(ins);
+    sqlite3_clear_bindings(ins);
     ordinary_history_abort_locked("history_dual_stage_failed");
     return;
   }
 #endif
   int inserted = sqlite3_step(ins) == SQLITE_DONE && sqlite3_changes(s_ordinary_history.db) == 1;
   if (!inserted && s_ordinary_history.dual) {
-    sqlite3_finalize(ins);
+    sqlite3_reset(ins);
+    sqlite3_clear_bindings(ins);
     ordinary_history_abort_locked("history_dual_insert_failed");
     return;
   }
@@ -939,11 +1008,13 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r,
   if (direct && !inserted) {
     set_error("trial direct history insert failed");
     if (sqlite3_get_autocommit(s_ordinary_history.db)) ordinary_history_reset_tx_locked();
-    sqlite3_finalize(ins);
+    sqlite3_reset(ins);
+    sqlite3_clear_bindings(ins);
     return;
   }
   if (segmented && !direct && !trial_finish_segment(inserted)) {
-    sqlite3_finalize(ins);
+    sqlite3_reset(ins);
+    sqlite3_clear_bindings(ins);
     return;
   }
 #endif
@@ -996,7 +1067,8 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r,
     set_error("ordinary history insert failed");
     if (sqlite3_get_autocommit(s_ordinary_history.db)) ordinary_history_reset_tx_locked();
   }
-  sqlite3_finalize(ins);
+  sqlite3_reset(ins);
+  sqlite3_clear_bindings(ins);
   s_ordinary_history.tx_pending++;
   ordinary_history_maybe_flush_tx_locked();
 }
@@ -1408,7 +1480,10 @@ finish:
   sqlite3_finalize(st);
   if (db) {
     if (page) sqlite3_progress_handler(db, 0, NULL, NULL);
-    if (db != s_ordinary_history.db) sqlite3_close(db);
+    if (db != s_ordinary_history.db) {
+      ordinary_history_release_db_locked(db);
+      sqlite3_close(db);
+    }
   }
   evidence_cache_unlock();
   if (page) {
