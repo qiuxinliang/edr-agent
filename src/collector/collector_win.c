@@ -5356,13 +5356,17 @@ static VOID WINAPI edr_event_record_callback(PEVENT_RECORD event_record) {
           event_record, 0u, file_key, NULL,
           EDR_P0_FILE_READ_REASON_EVENT_TIME_UNAVAILABLE);
     }
-    InterlockedIncrement64((volatile LONG64 *)&s_health.etw_prefilter_dropped);
+    if (!event_record->UserContext) {
+      s_health.etw_prefilter_dropped++;
+    }
     return;
   }
   EdrEventType ty;
   const char *tag;
   if (!edr_map_type_and_tag(event_record, &ty, &tag)) {
-    InterlockedIncrement64((volatile LONG64 *)&s_health.etw_prefilter_dropped);
+    if (!event_record->UserContext) {
+      s_health.etw_prefilter_dropped++;
+    }
     /* Unmapped provider events are an intentional ETW prefilter decision,
      * not a failed collection attempt. */
     return;
@@ -5403,6 +5407,7 @@ static DWORD WINAPI edr_etw_consumer_thread(void *arg) {
   logfile.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME |
                              PROCESS_TRACE_MODE_EVENT_RECORD;
   logfile.EventRecordCallback = edr_event_record_callback;
+  logfile.Context = (PVOID)(uintptr_t)1u;
 
   TRACEHANDLE th = OpenTraceW(&logfile);
   if (th == INVALID_PROCESSTRACE_HANDLE) {
@@ -5577,6 +5582,7 @@ static DWORD WINAPI edr_etw_proc_consumer_thread(void *arg) {
   logfile.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME |
                              PROCESS_TRACE_MODE_EVENT_RECORD;
   logfile.EventRecordCallback = edr_event_record_callback;
+  logfile.Context = (PVOID)(uintptr_t)1u;
 
   TRACEHANDLE th = OpenTraceW(&logfile);
   if (th == INVALID_PROCESSTRACE_HANDLE) {
@@ -6168,7 +6174,6 @@ int edr_collector_get_health(EdrCollectorHealth *out_health) {
   out_health->etw_callbacks_file = (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s_health.etw_callbacks_file, 0, 0);
   out_health->etw_callbacks_network = (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s_health.etw_callbacks_network, 0, 0);
   out_health->etw_callbacks_registry = (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s_health.etw_callbacks_registry, 0, 0);
-  out_health->etw_prefilter_dropped = (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s_health.etw_prefilter_dropped, 0, 0);
   out_health->etw_stop_drain_events = (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s_health.etw_stop_drain_events, 0, 0);
   out_health->process_start_key_missing_events = (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s_health.process_start_key_missing_events, 0, 0);
   out_health->process_start_live_open_failed = (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&s_health.process_start_live_open_failed, 0, 0);
