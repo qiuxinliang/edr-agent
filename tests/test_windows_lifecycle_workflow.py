@@ -252,7 +252,7 @@ class WindowsLifecycleWorkflowTests(unittest.TestCase):
 
     def test_full_script_and_796_rebuild_uses_published_baseline_and_no_split(self):
         release = RELEASE_WORKFLOW.read_text(encoding="utf-8")
-        for branch in ("codex/win-3.2.796-validation-rebuild", "codex/win-3.2.798-script-cache", "codex/win-3.2.799-script-cache", "codex/win-3.2.800-cache-validation", "codex/win-3.2.801-p0-script-post"):
+        for branch in ("codex/win-3.2.796-validation-rebuild", "codex/win-3.2.798-script-cache", "codex/win-3.2.799-script-cache", "codex/win-3.2.800-cache-validation", "codex/win-3.2.801-p0-script-post", "codex/win-3.2.802-dual-engine"):
             for key in ("EDR_VALIDATION_REBUILD:", "validation_rebuild:"):
                 self.assertIn(branch, next(line for line in release.splitlines() if line.strip().startswith(key)))
             self.assertIn(branch, step(release, "Reject lifecycle benchmarking outside validation rebuilds"))
@@ -263,9 +263,40 @@ class WindowsLifecycleWorkflowTests(unittest.TestCase):
         self.assertIn("$oldAgent.digest -cne \"sha256:$oldHash\"", full)
         self.assertIn("EDR_LIFECYCLE_OBSERVED_BASELINE_SHA256=$oldHash", full)
         setup = step(self.text, SETUP_STEP)
-        self.assertIn("if ($env:TARGET_TAG -cin @('win_3.2.796','win_3.2.798','win_3.2.799','win_3.2.800','win_3.2.801')) { 'full' }", setup)
+        self.assertIn("if ($env:TARGET_TAG -cin @('win_3.2.796','win_3.2.798','win_3.2.799','win_3.2.800','win_3.2.801','win_3.2.802')) { 'full' }", setup)
         self.assertIn("$env:LIFECYCLE_PACKAGE_SCOPE -cne $expectedScope", setup)
         self.assertIn("if ($expectedScope -ceq 'headless')", setup)
+
+    def test_802_requires_sqlcipher_and_dual_history_before_packaging(self):
+        release = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+        configure = step(release, "Configure (Ninja, Release, no-gRPC)")
+        for check in ("dependencies.lock.json", "Get-FileHash", "EDR_WITH_SQLCIPHER=ON",
+                      "EDR_SQLCIPHER_ARCHIVE=$source", "EDR_WITH_ZSTD=ON", "@provider"):
+            self.assertIn(check, configure)
+        self.assertIn("$releaseTargets += 'test_sqlcipher_provider'", step(release, "Build (Ninja)"))
+        gate = step(release, "Verify dual history and rollback natively")
+        self.assertIn("if: steps.resume.outputs.restored != 'true' && github.ref_name == 'codex/win-3.2.802-dual-engine'", gate)
+        for proof in ("sqlcipher_provider =", "evidence_history_dual =", "dual_history_rollback =",
+                      "-V --no-tests=error", "Assert-WindowsPeArchitecture.ps1", "dumpbin /nologo /dependents",
+                      "if ($LASTEXITCODE -ne 0)", "if ($proof.Count -ne 1 -or $passed.Count -ne 1)", "1[4-9]"):
+            self.assertIn(proof, gate)
+        self.assertNotIn("continue-on-error:", gate)
+        self.assertLess(release.index(gate), release.index("name: Package (setup exe + runtime zip)"))
+
+    def test_802_runs_native_signed_policy_and_synthetic_admission_before_packaging(self):
+        release = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+        gate = step(release, "Verify signed cache policy and synthetic admission")
+        self.assertIn("if: steps.resume.outputs.restored != 'true' && github.ref_name == 'codex/win-3.2.802-dual-engine'", gate)
+        self.assertNotIn("continue-on-error:", gate)
+        self.assertIn("$releaseTargets += 'test_evidence_cache_policy'", step(release, "Build (Ninja)"))
+        self.assertIn("Assert-WindowsPeArchitecture.ps1", gate)
+        self.assertIn("--no-tests=error --output-on-failure -R '^evidence_cache_signed_policy$'", gate)
+        self.assertIn("& python -B ./tests/probe_cache_admission.py $native['test_alert_window_signed_replay']", gate)
+        self.assertNotIn("--closed-history", gate)
+        self.assertIn("& python -B ./tests/probe_cache_admission.py $native['test_alert_window_signed_replay'] --dual", gate)
+        self.assertEqual(gate.count("& python -B ./tests/probe_cache_admission.py "), 2)
+        self.assertEqual(gate.count("if ($LASTEXITCODE -ne 0) { throw"), 3)
+        self.assertLess(release.index(gate), release.index("name: Package (setup exe + runtime zip)"))
 
     def test_rebuild_binds_storage_pair_to_the_target_version(self):
         release = RELEASE_WORKFLOW.read_text(encoding='utf-8')

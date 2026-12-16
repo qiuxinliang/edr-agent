@@ -6,6 +6,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define EDR_CACHE_POLICY_HEADER "X-EDR-Evidence-Cache-Policy: 1"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -37,6 +39,7 @@ typedef struct EdrHttpRequestAttemptSpec {
   const char *permission_set;
   int keepalive;
   int alert_file_metadata;
+  int evidence_cache_policy;
 } EdrHttpRequestAttemptSpec;
 
 /* Returns a three-digit HTTP status code, or zero for a malformed/non-HTTP

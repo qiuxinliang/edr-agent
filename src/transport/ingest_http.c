@@ -1578,6 +1578,19 @@ static int alert_file_metadata_delivery_header(const char *method, const char *t
 #endif
 }
 
+static int evidence_cache_policy_header(const char *method, const char *target) {
+#if defined(EDR_HAVE_OPENSSL_HTTP) && defined(EDR_HAVE_SQLITE)
+  if (!method || !target) return 0;
+  const char *path = !strncmp(target, "https://", 8) ? strchr(target + 8, '/') : target;
+  return path && ((!strcmp(method, "GET") && !strcmp(path, "/api/v1/agent/runtime-policy.toml")) ||
+                  (!strcmp(method, "POST") && !strcmp(path, "/api/v1/ingest/config-status")));
+#else
+  (void)method;
+  (void)target;
+  return 0;
+#endif
+}
+
 int edr_ingest_http_configured(void) {
   runtime_state_lock();
   int configured = s_rest[0] != 0 && s_endpoint[0] != 0;
@@ -3086,6 +3099,7 @@ static int append_request_headers(char *req, size_t cap, const char *method, con
   spec.permission_set = "telemetry:write,endpoint:attack_surface_report";
   spec.keepalive = http_keepalive_enabled();
   spec.alert_file_metadata = alert_file_metadata_delivery_header(method, path);
+  spec.evidence_cache_policy = evidence_cache_policy_header(method, path);
   return edr_http_build_request_headers(&spec, unix_ms_now(), req, cap);
 }
 
@@ -4457,6 +4471,8 @@ static int curl_h2_request(const char *method, const char *url, const char *cont
   rb.cap = resp_body_cap;
   headers = curl_common_headers(content_type);
   headers = curl_append_signature_headers(headers, method, url, body, body_len);
+  if (evidence_cache_policy_header(method, url))
+    headers = curl_slist_append(headers, EDR_CACHE_POLICY_HEADER);
   if (alert_file_metadata_delivery_header(method, url))
     headers = curl_slist_append(headers, "X-EDR-Alert-File-Metadata-V1: 1");
   if (!window_curl_headers_ready(url,headers)) {
@@ -4574,6 +4590,8 @@ static int curl_h1_request(const char *method, const char *url, const char *cont
   rb.cap = resp_body_cap;
   headers = curl_common_headers(content_type);
   headers = curl_append_signature_headers(headers, method, url, body, body_len);
+  if (evidence_cache_policy_header(method, url))
+    headers = curl_slist_append(headers, EDR_CACHE_POLICY_HEADER);
   if (alert_file_metadata_delivery_header(method, url))
     headers = curl_slist_append(headers, "X-EDR-Alert-File-Metadata-V1: 1");
   if (!window_curl_headers_ready(url,headers)) {
@@ -4899,6 +4917,7 @@ static int native_request_ex(const char *method, const char *url, const char *co
   request_spec.permission_set = "telemetry:write,endpoint:attack_surface_report";
   request_spec.keepalive = http_keepalive_enabled();
   request_spec.alert_file_metadata = https && alert_file_metadata_delivery_header(method, path);
+  request_spec.evidence_cache_policy = https && evidence_cache_policy_header(method, path);
   http_lock();
   EdrHttpAttemptOutcome outcome =
       edr_http_execute_request_attempts(&request_spec, 2u,
@@ -6056,7 +6075,8 @@ int edr_ingest_http_post_config_status(const char *tenant_id,
                                        const char *desired_version,
                                        const char *desired_hash,
                                        const char *apply_status,
-                                       int restart_required) {
+                                       int restart_required,
+                                       const EdrEvidenceCachePolicyReceipt *cache) {
   char *tenant = NULL;
   char *endpoint = NULL;
   char *agent = NULL;
@@ -6069,6 +6089,20 @@ int edr_ingest_http_post_config_status(const char *tenant_id,
   char *desired_ver = NULL;
   char *desired_h = NULL;
   char *status = NULL;
+  char cache_json[256] = "";
+  if (cache) {
+    if (!verified || !apply_status || strcmp(apply_status, "applied") || !cache->policy.configured ||
+        !edr_evidence_cache_history_valid(cache->ordinary_history) ||
+        !config_signature || !config_signature[0]) return -1;
+    int len = snprintf(cache_json, sizeof(cache_json),
+        ",\"evidence_cache_policy\":{\"include_runtime_writes\":%s,\"include_system_dll\":%s,"
+        "\"ordinary_dedup\":%s,\"file_write_coalesce_ms\":%u,\"ordinary_history\":\"%s\"}",
+        cache->policy.include_runtime_writes ? "true" : "false",
+        cache->policy.include_system_dll ? "true" : "false",
+        cache->policy.ordinary_dedup ? "true" : "false",
+        cache->policy.file_write_coalesce_ms, cache->ordinary_history);
+    if (len <= 0 || (size_t)len >= sizeof(cache_json)) return -1;
+  }
   char body[4096];
   int rc;
   if (!edr_ingest_http_configured()) {
@@ -6092,19 +6126,20 @@ int edr_ingest_http_post_config_status(const char *tenant_id,
     free(tenant); free(endpoint); free(agent); free(policy); free(hash); free(nonce); free(sig); free(key_id); free(reject); free(desired_ver); free(desired_h); free(status);
     return -1;
   }
-  snprintf(body, sizeof(body),
+  int size = snprintf(body, sizeof(body),
            "{\"tenant_id\":\"%s\",\"endpoint_id\":\"%s\",\"agent_version\":\"%s\","
            "\"policy_version\":\"%s\",\"config_hash\":\"%s\",\"config_sequence\":%lld,"
            "\"config_nonce\":\"%s\",\"config_signature\":\"%s\",\"signing_key_id\":\"%s\","
            "\"verified\":%s,\"reject_reason\":\"%s\",\"desired_version\":\"%s\","
            "\"desired_hash\":\"%s\",\"apply_status\":\"%s\",\"restart_required\":%s,"
-           "\"payload\":{\"source\":\"agent-runtime-policy\",\"verified\":%s}}",
+           "\"payload\":{\"source\":\"agent-runtime-policy\",\"verified\":%s%s}}",
            tenant, endpoint, agent, policy, hash,
            (long long)(config_sequence && config_sequence[0] ? atoll(config_sequence) : 0),
            nonce, sig, key_id, verified ? "true" : "false", reject, desired_ver, desired_h, status,
            restart_required ? "true" : "false",
-           verified ? "true" : "false");
-  rc = request_to_suffix("POST", "ingest/config-status", "application/json", body, strlen(body), NULL, 0u);
+           verified ? "true" : "false", cache_json);
+  rc = size <= 0 || (size_t)size >= sizeof(body) ? -1 :
+      request_to_suffix("POST", "ingest/config-status", "application/json", body, (size_t)size, NULL, 0u);
   free(tenant); free(endpoint); free(agent); free(policy); free(hash); free(nonce); free(sig); free(key_id); free(reject); free(desired_ver); free(desired_h); free(status);
   if (rc != 0) {
     log_native_post_failure("config_status", rc);

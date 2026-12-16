@@ -2274,6 +2274,8 @@ void edr_config_free_heap(EdrConfig *cfg) {
 
 void edr_config_apply_defaults(EdrConfig *cfg) {
   memset(cfg, 0, sizeof(*cfg));
+  static const EdrEvidenceCachePolicy cache_defaults = EDR_EVIDENCE_CACHE_POLICY_DEFAULT;
+  cfg->evidence_cache = cache_defaults;
   cfg->server.address[0] = '\0';
   cfg->server.grpc_enabled = false;
   cfg->server.grpc_insecure = false;
@@ -3058,6 +3060,27 @@ static int load_linux_collectors(toml_table_t *table, EdrConfig *cfg) {
   return 0;
 }
 
+static int load_evidence_cache_policy(toml_table_t *table, EdrEvidenceCachePolicy *policy) {
+  if (!table) return -1;
+  const char *key;
+  for (int i = 0; (key = toml_key_in(table, i)) != NULL; ++i) {
+    if (!strcmp(key, "file_write_coalesce_ms")) {
+      toml_datum_t value = toml_int_in(table, key);
+      if (!value.ok || value.u.i < 0 || value.u.i > EDR_ORDINARY_WRITE_MAX_MS) return -1;
+      policy->file_write_coalesce_ms = (uint32_t)value.u.i;
+    } else {
+      toml_datum_t value = toml_bool_in(table, key);
+      if (!value.ok) return -1;
+      if (!strcmp(key, "include_runtime_writes")) policy->include_runtime_writes = value.u.b != 0;
+      else if (!strcmp(key, "include_system_dll")) policy->include_system_dll = value.u.b != 0;
+      else if (!strcmp(key, "ordinary_dedup")) policy->ordinary_dedup = value.u.b != 0;
+      else return -1;
+    }
+    policy->configured = true;
+  }
+  return policy->configured ? 0 : -1;
+}
+
 EdrError edr_config_load(const char *path, EdrConfig *cfg) {
   if (!cfg) {
     return EDR_ERR_INVALID_ARG;
@@ -3113,6 +3136,12 @@ EdrError edr_config_load(const char *path, EdrConfig *cfg) {
     if (t) {
       load_event_filter(t, cfg);
     }
+  }
+  if (toml_key_exists(root, "evidence_cache") &&
+      load_evidence_cache_policy(toml_table_in(root, "evidence_cache"), &cfg->evidence_cache) != 0) {
+    fprintf(stderr, "[config] invalid evidence_cache policy: expected boolean options and file_write_coalesce_ms in 0..250\n");
+    toml_free(root);
+    return EDR_ERR_CONFIG_PARSE;
   }
   {
     toml_table_t *t = toml_table_in(root, "preprocessing");
@@ -3399,6 +3428,10 @@ static const PolicyField policy_fields[] = {
   POLICY_FIELD("event_filter", "low_value_suffixes", event_filter.low_value_suffixes, STRING),
   POLICY_FIELD("event_filter", "temp_xml_patterns", event_filter.temp_xml_patterns, STRING),
   POLICY_FIELD("event_filter", "agent_internal_patterns", event_filter.agent_internal_patterns, STRING),
+  POLICY_FIELD("evidence_cache", "include_runtime_writes", evidence_cache.include_runtime_writes, BOOL),
+  POLICY_FIELD("evidence_cache", "include_system_dll", evidence_cache.include_system_dll, BOOL),
+  POLICY_FIELD("evidence_cache", "ordinary_dedup", evidence_cache.ordinary_dedup, BOOL),
+  POLICY_FIELD("evidence_cache", "file_write_coalesce_ms", evidence_cache.file_write_coalesce_ms, U32),
   POLICY_FIELD("detection", "auto_profile", detection.auto_profile, BOOL),
   POLICY_FIELD("detection", "shellcode_mode", detection.shellcode_mode, INT),
   POLICY_FIELD("detection", "webshell_mode", detection.webshell_mode, INT),
@@ -3978,6 +4011,7 @@ int edr_config_save_effective_policy(const char *source, const char *path, const
   for (i = 0; (key = toml_key_in(root, i)) != NULL; ++i) {
     toml_table_t *table = toml_table_in(root, key);
     if (!table) continue;
+    if (!strcmp(key, "evidence_cache") && !cfg->evidence_cache.configured) continue;
     fputs("\n[", out); policy_key(out, key); fputs("]\n", out);
     if (policy_table(out, table, key, cfg, 0, 0)) failed = 1;
   }
@@ -3986,6 +4020,7 @@ int edr_config_save_effective_policy(const char *source, const char *path, const
     if (strchr(section, '.') || toml_table_in(root, section)) continue;
     for (prev = 0; prev < n; ++prev) if (!strcmp(section, policy_fields[prev].section)) break;
     if (prev != n || (!strcmp(section, "correlation") && !cfg->correlation.configured)) continue;
+    if (!strcmp(section, "evidence_cache") && !cfg->evidence_cache.configured) continue;
     if (!strcmp(section, "linux_collectors") && cfg->linux_collectors.inotify < 0 &&
         cfg->linux_collectors.auditd < 0 && cfg->linux_collectors.ebpf < 0) continue;
     fprintf(out, "\n[%s]\n", section);

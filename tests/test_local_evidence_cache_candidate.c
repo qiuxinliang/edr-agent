@@ -2022,6 +2022,24 @@ static void test_startup_cache_context_filter_preserves_risk_and_boundaries(void
   assert(after.context_refs_written == before.context_refs_written);
   assert(after.records_skipped == before.records_skipped + 64u);
 
+  EdrEvidenceCachePolicy policy = EDR_EVIDENCE_CACHE_POLICY_DEFAULT;
+  policy.configured = true;
+  policy.include_runtime_writes = true;
+  edr_local_evidence_cache_apply_policy(&policy);
+  context.event_time_ns++;
+  strcpy(context.event_id, "policy-startup-context");
+  assert(!edr_local_evidence_cache_is_candidate(&context));
+  edr_local_evidence_cache_record_behavior(&context);
+  /* An active owner retains the same protected post-window budget. */
+  assert(sqlite_post_artifact_count(db, candidate_id, context.event_id) == 0u);
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.candidate_admitted == before.candidate_admitted);
+  edr_local_evidence_cache_apply_policy(NULL);
+  context.event_time_ns++;
+  strcpy(context.event_id, "policy-startup-withdrawn");
+  edr_local_evidence_cache_record_behavior(&context);
+  assert(sqlite_post_artifact_count(db, candidate_id, context.event_id) == 0u);
+
   /* Neither a matching basename nor an ordinary name establishes a blanket
    * exclusion. Risk, another actor, another object and destructive operations
    * must remain retrievable through the production materialized view. */
@@ -2073,6 +2091,7 @@ static void test_startup_cache_context_filter_preserves_risk_and_boundaries(void
   }
   edr_local_evidence_cache_close();
   assert(edr_local_evidence_cache_open(db, 8u, 24u) == 0);
+  assert(sqlite_post_artifact_count(db, candidate_id, "policy-startup-context") == 0u);
   for (unsigned i = 0; i < 21; ++i) {
     char source[64];
     snprintf(source, sizeof(source), "startup-keep-%u", i);
@@ -5095,6 +5114,440 @@ static void record_ordinary_expected(const EdrBehaviorRecord *r, int coalesced) 
 
 static int64_t ordinary_test_minute(void) {
   return ((int64_t)time(NULL) / 60LL) * 60000000000LL + 5000000000LL;
+}
+
+static void test_policy_ordinary_minute_toggle(void) {
+  EdrEvidenceCachePolicy policy = EDR_EVIDENCE_CACHE_POLICY_DEFAULT;
+  policy.configured = true;
+  policy.ordinary_dedup = false;
+  const int64_t base = ordinary_test_minute();
+  EdrBehaviorRecord r;
+  assert(edr_local_evidence_cache_open(":memory:", 8u, 24u) == 0);
+  edr_pt_cache_init();
+  for (unsigned kind = 0; kind < 3; ++kind) {
+    int64_t ts = base + (int64_t)kind * INT64_C(60000000000);
+    init_ordinary_aggregate_record(&r, kind == 0 ? EDR_EVENT_FILE_WRITE :
+        kind == 1 ? EDR_EVENT_REG_SET_VALUE : EDR_EVENT_NET_CONNECT, ts);
+    if (!kind) strcpy(r.file_path, "C:\\UserData\\ordinary\\test.bin");
+    else if (kind == 1) {
+      strcpy(r.reg_key_path, "HKCU\\Software\\OrdinaryFixture");
+      strcpy(r.reg_value_name, "ValueA");
+      strcpy(r.reg_value_data, "first");
+    } else {
+      strcpy(r.net_src, "192.0.2.1");
+      strcpy(r.net_dst, "192.0.2.2");
+      strcpy(r.net_proto, "tcp");
+      r.net_sport = 50000u;
+      r.net_dport = 80u;
+    }
+    for (unsigned i = 0; i < 6; ++i) {
+      if (i == 2) edr_local_evidence_cache_apply_policy(&policy);
+      if (i == 4) edr_local_evidence_cache_apply_policy(NULL);
+      snprintf(r.event_id, sizeof(r.event_id), "cache-policy-%u-%u", kind, i);
+      r.event_time_ns++;
+      record_ordinary_expected(&r, i == 1 || i >= 4);
+      if (i >= 4) assert(!edr_local_evidence_cache_test_optional_pre_bytes());
+    }
+    /* Disabling hot-ring filtering does not reset the accounting window. */
+    g_summary_count = 0;
+    edr_local_evidence_cache_flush_summaries(ts + INT64_C(60000000000), summary_capture);
+    assert(g_summary_count == 1);
+    cJSON *summary = cJSON_Parse(g_summary_last.detection_context);
+    assert(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(summary, "count")) == 6);
+    cJSON_Delete(summary);
+  }
+  edr_local_evidence_cache_close();
+  edr_pt_cache_shutdown();
+}
+
+static void test_policy_pre_context_priority(unsigned mode, unsigned repeats) {
+  char db[640], bundle[65536];
+  EdrBehaviorRecord r, trigger;
+  EdrEvidenceCachePolicy policy = EDR_EVIDENCE_CACHE_POLICY_DEFAULT;
+  policy.configured = mode != 0u;
+  policy.ordinary_dedup = mode != 1u && mode != 3u;
+  policy.include_runtime_writes = mode == 2u || mode == 4u;
+  edr_local_evidence_cache_apply_policy(&policy);
+  const int64_t base = ordinary_test_minute();
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  assert(edr_local_evidence_cache_open(db, 8u, 24u) == 0);
+  edr_pt_cache_init();
+  init_ordinary_aggregate_record(&r, EDR_EVENT_FILE_WRITE, base);
+  strcpy(r.process_name, "OneDrive.exe");
+  strcpy(r.file_path, "C:\\Documents\\necessary.txt");
+  strcpy(r.event_id, "policy-required-source");
+  record_ordinary_expected(&r, 0);
+  trigger = r;
+  assert(!edr_local_evidence_cache_test_optional_pre_bytes());
+  for (unsigned i = 0; i < repeats; ++i) {
+    if (policy.include_runtime_writes) snprintf(r.file_path, sizeof(r.file_path),
+        "C:\\Users\\alice\\AppData\\Local\\Microsoft\\OneDrive\\logs\\Business1\\%u.aodl", i);
+    else strcpy(r.file_path, "C:\\Documents\\repeated.txt");
+    snprintf(r.event_id, sizeof(r.event_id), "ordinary-repeat-%u", i);
+    r.event_time_ns++;
+    edr_local_evidence_cache_record_behavior(&r);
+  }
+  size_t additional_bytes = edr_local_evidence_cache_test_optional_pre_bytes();
+  assert((mode == 0u) == (additional_bytes == 0u) && additional_bytes <= 90u * 1024u);
+  if (mode >= 3u) {
+    edr_local_evidence_cache_apply_policy(NULL);
+    assert(!edr_local_evidence_cache_test_optional_pre_bytes());
+  }
+  trigger.type = EDR_EVENT_NET_CONNECT;
+  trigger.priority = 0u;
+  trigger.file_path[0] = '\0';
+  trigger.event_time_ns = base + INT64_C(1000000000);
+  trigger.net_dport = 445u;
+  strcpy(trigger.net_dst, "192.0.2.10");
+  strcpy(trigger.event_id, "policy-p0-consumer");
+  strcpy(trigger.detection_context, "{\"severity\":\"P0\"}");
+  assert(edr_local_evidence_cache_is_candidate(&trigger));
+  edr_local_evidence_cache_record_behavior(&trigger);
+  char owner[160];
+  sqlite_candidate_id_for_source_event(db, trigger.event_id, owner, sizeof(owner));
+  EdrEvidenceCacheStatus before, after;
+  edr_local_evidence_cache_get_status(&before);
+  assert(before.candidate_admitted == 1u);
+  /* More than the high-signal post cap. Newly allowed runtime files must
+   * never displace the non-exempt document write that follows. */
+  if (repeats == 40u || mode == 2u) {
+    for (unsigned i = 0; i < 2050u; ++i) {
+      r.event_time_ns = trigger.event_time_ns + 1 + i;
+      snprintf(r.file_path, sizeof(r.file_path),
+          "C:\\Users\\alice\\AppData\\Local\\Microsoft\\OneDrive\\logs\\Business1\\%u.aodl", i);
+      snprintf(r.event_id, sizeof(r.event_id), "optional-post-%u", i);
+      edr_local_evidence_cache_record_behavior(&r);
+    }
+    edr_local_evidence_cache_get_status(&after);
+    assert(after.candidate_admitted == before.candidate_admitted);
+    assert(after.context_refs_written == before.context_refs_written);
+    assert(after.write_budget_ordinary_context_used == before.write_budget_ordinary_context_used);
+  }
+  r.event_time_ns = trigger.event_time_ns + 3000;
+  strcpy(r.event_id, "required-doc-after");
+  strcpy(r.file_path, "C:\\Documents\\required-after.txt");
+  assert(!edr_local_evidence_cache_is_candidate(&r));
+  edr_local_evidence_cache_record_behavior(&r);
+  EdrAlertWindowQuery query = {
+      .tenant_id = trigger.tenant_id, .endpoint_id = trigger.endpoint_id,
+      .alert_id = "policy-alert", .source_event_id = trigger.event_id,
+      .pid = trigger.pid, .process_start_key = trigger.process_start_key,
+      .process_creation_filetime_100ns = trigger.process_creation_filetime_100ns,
+      .source_time_ns = trigger.event_time_ns, .from_ns = base, .until_ns = r.event_time_ns,
+      .expires_unix_ms = (int64_t)time(NULL) * 1000 + 30000,
+      .kind = "file_write", .limit = 50, .max_bytes = 8192};
+  char result[8193];
+  assert(edr_local_evidence_cache_query_alert_window_json(&query, result, sizeof(result)) == 0);
+  fprintf(stderr, "policy-query mode=%u repeats=%u pre=%d post=%d truncated=%d bytes=%zu\n", mode,
+      repeats, strstr(result, "necessary.txt") != NULL, strstr(result, "required-after.txt") != NULL,
+      strstr(result, "\"output_truncated\":true") != NULL, strlen(result));
+  assert(strstr(result, "necessary.txt") && strstr(result, "required-after.txt"));
+  assert(strstr(result, "optional_pre") == NULL);
+  query.limit = 3;
+  query.max_bytes = 1536;
+  assert(edr_local_evidence_cache_query_alert_window_json(&query, result, sizeof(result)) == 0);
+  assert(strlen(result) <= query.max_bytes);
+  assert(strstr(result, "necessary.txt") && strstr(result, "required-after.txt"));
+  if (mode == 1u || mode == 2u) assert(strstr(result, "\"output_truncated\":true"));
+  edr_local_evidence_cache_close();
+  assert(!edr_local_evidence_cache_test_optional_pre_bytes());
+  assert(sqlite_post_artifact_count(db, owner, r.event_id) == 1u);
+  sqlite_bundle_manifest_for_source_event(db, trigger.event_id, bundle, sizeof(bundle));
+  cJSON *root = cJSON_Parse(bundle);
+  const cJSON *context = cJSON_GetObjectItemCaseSensitive(root, "context");
+  assert(cJSON_IsArray(context));
+  int required = 0;
+  const cJSON *item;
+  cJSON_ArrayForEach(item, context) {
+    const char *path = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(item, "file_path"));
+    if (path && !strcmp(path, "C:\\Documents\\necessary.txt")) ++required;
+  }
+  uint64_t allocated = 0u;
+#ifndef _WIN32
+  struct stat stored;
+  assert(stat(db, &stored) == 0);
+  allocated = (uint64_t)stored.st_blocks * 512u;
+#endif
+  fprintf(stderr, "policy-priority mode=%u repeats=%u visible=%d required=%d required_post=1 "
+                  "bundle_bytes=%zu optional_bytes=%zu closed_main_allocated=%llu\n",
+          mode, repeats, cJSON_GetArraySize(context), required, strlen(bundle),
+          additional_bytes, (unsigned long long)allocated);
+  int expected = mode == 4u ? 1 : (mode == 0u || mode == 3u) ? 2 : 32;
+  assert(required == 1 && cJSON_GetArraySize(context) == expected);
+  cJSON_Delete(root);
+  edr_pt_cache_shutdown();
+  edr_local_evidence_cache_apply_policy(NULL);
+  cleanup_test_sqlite_path(db);
+}
+
+static void test_policy_partial_withdrawal(int keep_runtime) {
+  char db[640], bundle[32768];
+  EdrBehaviorRecord r;
+  EdrEvidenceCachePolicy policy = EDR_EVIDENCE_CACHE_POLICY_DEFAULT;
+  policy.configured = true;
+  policy.ordinary_dedup = false;
+  policy.include_runtime_writes = true;
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  assert(edr_local_evidence_cache_open(db, 8u, 24u) == 0);
+  edr_pt_cache_init();
+  edr_local_evidence_cache_apply_policy(&policy);
+  init_ordinary_aggregate_record(&r, EDR_EVENT_FILE_WRITE, ordinary_test_minute());
+  strcpy(r.process_name, "powershell.exe");
+  strcpy(r.file_path, "C:\\Documents\\required.txt");
+  strcpy(r.event_id, "required-before");
+  record_ordinary_expected(&r, 0);
+  r.event_time_ns++;
+  strcpy(r.event_id, "extra-before");
+  record_ordinary_expected(&r, 0);
+  r.event_time_ns++;
+  strcpy(r.event_id, "runtime-before");
+  strcpy(r.file_path, "C:\\WINDOWS\\system32\\config\\systemprofile\\AppData\\Local\\Microsoft\\Windows\\PowerShell\\StartupProfileData-NonInteractive");
+  record_ordinary_expected(&r, 0);
+  policy.ordinary_dedup = keep_runtime != 0;
+  policy.include_runtime_writes = keep_runtime != 0;
+  edr_local_evidence_cache_apply_policy(&policy);
+  assert(edr_local_evidence_cache_test_optional_pre_bytes() != 0u);
+  r.type = EDR_EVENT_NET_CONNECT;
+  r.priority = 0u;
+  r.file_path[0] = '\0';
+  r.event_time_ns++;
+  r.net_dport = 445u;
+  strcpy(r.net_dst, "192.0.2.11");
+  strcpy(r.event_id, "partial-withdrawal");
+  edr_local_evidence_cache_record_behavior(&r);
+  edr_local_evidence_cache_close();
+  sqlite_bundle_manifest_for_source_event(db, r.event_id, bundle, sizeof(bundle));
+  cJSON *root = cJSON_Parse(bundle);
+  const cJSON *context = cJSON_GetObjectItemCaseSensitive(root, "context");
+  assert(cJSON_IsArray(context) && cJSON_GetArraySize(context) == 2);
+  assert(strstr(bundle, "required.txt"));
+  assert((strstr(bundle, "StartupProfileData-NonInteractive") != NULL) == keep_runtime);
+  cJSON_Delete(root);
+  edr_pt_cache_shutdown();
+  edr_local_evidence_cache_apply_policy(NULL);
+  cleanup_test_sqlite_path(db);
+}
+
+static void test_policy_runtime_retry_identity(void) {
+  char db[640];
+  EdrBehaviorRecord r;
+  EdrEvidenceCachePolicy p = EDR_EVIDENCE_CACHE_POLICY_DEFAULT;
+  p.configured = p.include_runtime_writes = true;
+  p.ordinary_dedup = false;
+  assert(!make_test_sqlite_path(db, sizeof(db)));
+  assert(!edr_local_evidence_cache_open(db, 8u, 24u));
+  edr_pt_cache_init();
+  edr_local_evidence_cache_apply_policy(&p);
+  init_ordinary_aggregate_record(&r, EDR_EVENT_FILE_WRITE, ordinary_test_minute());
+  strcpy(r.process_name, "OneDrive.exe");
+  strcpy(r.exe_path, "C:/synthetic/OneDrive.exe");
+  strcpy(r.cmdline, "sync folder-a");
+  strcpy(r.source_completeness, "COMPLETE");
+  strcpy(r.process_generation_source, "etw_start_key_live_telemetry");
+  strcpy(r.file_path, "C:/Users/test/AppData/Local/Microsoft/OneDrive/logs/Business1/1.aodl");
+  r.file_key = 32;
+  r.file_actor_generation_validated = 1;
+  strcpy(r.event_id, "runtime-A");
+  record_ordinary_expected(&r, 0);
+  record_ordinary_expected(&r, 1);
+  strcpy(r.event_id, "runtime-B");
+  record_ordinary_expected(&r, 0);
+  ++r.event_time_ns;
+  record_ordinary_expected(&r, 0);
+  ++r.file_key;
+  record_ordinary_expected(&r, 0);
+  ++r.session_id;
+  record_ordinary_expected(&r, 0);
+  ++r.parent_process_start_key;
+  record_ordinary_expected(&r, 0);
+  ++r.parent_process_creation_filetime_100ns;
+  record_ordinary_expected(&r, 0);
+  strcpy(r.file_op, "append");
+  record_ordinary_expected(&r, 0);
+  strcpy(r.cmdline, "sync folder-b");
+  record_ordinary_expected(&r, 0);
+  ++r.process_start_key;
+  record_ordinary_expected(&r, 0);
+  ++r.process_creation_filetime_100ns;
+  record_ordinary_expected(&r, 0);
+  record_ordinary_expected(&r, 1);
+
+  /* An intervening operation can be filtered from both rings. */
+  char path[sizeof(r.file_path)];
+  strcpy(path, r.file_path);
+  strcpy(r.file_path, "C:/Temp/__PSScriptPolicyTest_ignored.bin");
+  edr_local_evidence_cache_record_behavior(&r);
+  strcpy(r.file_path, path);
+  record_ordinary_expected(&r, 0);
+  edr_local_evidence_cache_apply_policy(&p);
+  record_ordinary_expected(&r, 0);
+  edr_local_evidence_cache_apply_policy(NULL);
+  assert(!edr_local_evidence_cache_test_optional_pre_bytes());
+  edr_local_evidence_cache_apply_policy(&p);
+  record_ordinary_expected(&r, 0);
+
+  for (unsigned i = 0; i < 10; ++i) {
+    EdrBehaviorRecord incomplete = r;
+    switch (i) {
+      case 0: incomplete.event_id[0] = 0; break;
+      case 1: incomplete.file_key = 0; break;
+      case 2: incomplete.file_actor_generation_validated = 0; break;
+      case 3: incomplete.source_completeness[0] = 0; break;
+      case 4: strcpy(incomplete.source_truncated_fields, "cmdline"); break;
+      case 5: incomplete.process_generation_source[0] = 0; break;
+      case 6: incomplete.cmdline[0] = 0; break;
+      case 7: incomplete.exe_path[0] = 0; break;
+      case 8: incomplete.file_target_has_motw = 1; break;
+      case 9: incomplete.type = EDR_EVENT_FILE_CREATE; break;
+    }
+    record_ordinary_expected(&incomplete, 0);
+    record_ordinary_expected(&incomplete, 0);
+  }
+  edr_local_evidence_cache_close();
+  assert(!edr_local_evidence_cache_test_optional_pre_bytes());
+  assert(!edr_local_evidence_cache_open(db, 8u, 24u));
+  edr_local_evidence_cache_apply_policy(&p);
+  record_ordinary_expected(&r, 0);
+  record_ordinary_expected(&r, 1);
+  edr_local_evidence_cache_close();
+  edr_local_evidence_cache_apply_policy(NULL);
+  edr_pt_cache_shutdown();
+  cleanup_test_sqlite_path(db);
+}
+
+static void test_policy_only_optional_eviction(void) {
+  char db[640], bundle[65536];
+  EdrBehaviorRecord r;
+  EdrEvidenceCachePolicy policy = EDR_EVIDENCE_CACHE_POLICY_DEFAULT;
+  policy.configured = true;
+  policy.include_runtime_writes = true;
+  assert(!make_test_sqlite_path(db, sizeof(db)));
+  assert(!edr_local_evidence_cache_open(db, 8u, 24u));
+  edr_pt_cache_init();
+  edr_local_evidence_cache_apply_policy(&policy);
+  init_ordinary_aggregate_record(&r, EDR_EVENT_FILE_WRITE, ordinary_test_minute());
+  strcpy(r.process_name, "OneDrive.exe");
+  for (unsigned i = 0; i < 40; ++i) {
+    snprintf(r.file_path, sizeof(r.file_path),
+        "C:\\Users\\alice\\AppData\\Local\\Microsoft\\OneDrive\\logs\\Business1\\%u.aodl", i);
+    snprintf(r.event_id, sizeof(r.event_id), "runtime-%u", i);
+    r.event_time_ns++;
+    edr_local_evidence_cache_record_behavior(&r);
+  }
+  r.type = EDR_EVENT_NET_CONNECT;
+  r.priority = 0;
+  r.file_path[0] = '\0';
+  r.event_time_ns++;
+  r.net_dport = 445u;
+  strcpy(r.net_dst, "192.0.2.20");
+  strcpy(r.event_id, "policy-extra-eviction");
+  edr_local_evidence_cache_record_behavior(&r);
+  edr_local_evidence_cache_close();
+  sqlite_bundle_manifest_for_source_event(db, r.event_id, bundle, sizeof(bundle));
+  assert(strstr(bundle, "\"pre_subject_evicted\":true"));
+  edr_pt_cache_shutdown();
+  edr_local_evidence_cache_apply_policy(NULL);
+  cleanup_test_sqlite_path(db);
+}
+
+static void test_policy_registry_pre_pages(void) {
+  char db[640], result[8193], snapshot[65], previous[65];
+  EdrBehaviorRecord r;
+  EdrEvidenceCachePolicy policy = EDR_EVIDENCE_CACHE_POLICY_DEFAULT;
+  policy.configured = true;
+  policy.ordinary_dedup = false;
+  const int64_t base = ordinary_test_minute();
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  assert(edr_local_evidence_cache_open(db, 8u, 24u) == 0);
+  edr_pt_cache_init();
+  edr_local_evidence_cache_apply_policy(&policy);
+  init_ordinary_aggregate_record(&r, EDR_EVENT_REG_SET_VALUE, base);
+  strcpy(r.reg_key_path, "HKCU\\Software\\OrdinaryFixture");
+  strcpy(r.reg_value_name, "ValueA");
+  strcpy(r.reg_value_data, "private-value");
+  strcpy(r.reg_op, "set_value");
+  strcpy(r.source_completeness, "COMPLETE");
+  for (int i = 0; i < 4; ++i) {
+    snprintf(r.event_id, sizeof(r.event_id), "policy-reg-%d", i);
+    r.event_time_ns++;
+    record_ordinary_expected(&r, 0);
+  }
+  assert(edr_local_evidence_cache_test_optional_pre_bytes());
+  init_ordinary_aggregate_record(&r, EDR_EVENT_NET_CONNECT, base + 1000);
+  r.net_dport = 445u;
+  r.priority = 0u;
+  strcpy(r.net_dst, "192.0.2.20");
+  strcpy(r.event_id, "policy-registry-consumer");
+  edr_local_evidence_cache_record_behavior(&r);
+  edr_local_evidence_cache_apply_policy(NULL);
+  EdrAlertWindowQuery q = {
+      .tenant_id = r.tenant_id, .endpoint_id = r.endpoint_id, .alert_id = "registry-consumer",
+      .source_event_id = r.event_id, .pid = r.pid, .process_start_key = r.process_start_key,
+      .process_creation_filetime_100ns = r.process_creation_filetime_100ns,
+      .source_time_ns = r.event_time_ns, .from_ns = base, .until_ns = r.event_time_ns,
+      .expires_unix_ms = (int64_t)time(NULL) * 1000 + 30000, .kind = "registry",
+      .limit = 2, .max_bytes = 2048, .pre_snapshot_sha256 = "",
+      .previous_task_id = "", .previous_result_sha256 = ""};
+  for (int page = 0; page < 2; ++page) {
+    assert(edr_local_evidence_cache_query_alert_window_json(&q, result, sizeof(result)) == 0);
+    assert(!strstr(result, "private-value") && !strstr(result, "optional_pre"));
+    cJSON *root = cJSON_Parse(result);
+    const cJSON *rows = cJSON_GetObjectItemCaseSensitive(root, "rows");
+    assert(cJSON_GetArraySize(rows) == 2);
+    for (int i = 0; i < 2; ++i)
+      assert(cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(rows, i), "slot")->valueint == 2 * page + i);
+    const char *hash = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "snapshot_sha256"));
+    assert(hash && strlen(hash) == 64u);
+    if (!page) strcpy(snapshot, hash);
+    else assert(!strcmp(snapshot, hash));
+    assert(!!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "output_truncated")) == !page);
+    cJSON_Delete(root);
+    if (!page) {
+      assert(!edr_sha256_hex((const uint8_t *)result, strlen(result), previous));
+      q.pre_start_slot = 2u;
+      q.pre_snapshot_sha256 = snapshot;
+      q.previous_result_sha256 = previous;
+      q.previous_task_id = "lcq-0123456789abcdef0123456789abcdef0123456789abcdef";
+      edr_local_evidence_cache_close();
+      assert(!edr_local_evidence_cache_open(db, 8u, 24u));
+    }
+  }
+  snapshot[0] = snapshot[0] == '0' ? '1' : '0';
+  assert(edr_local_evidence_cache_query_alert_window_json(&q, result, sizeof(result)) ==
+         EDR_PARENT_CONTEXT_ERROR_INTEGRITY && !result[0]);
+  edr_local_evidence_cache_close();
+  edr_pt_cache_shutdown();
+  cleanup_test_sqlite_path(db);
+}
+
+static void test_policy_no_pre_script_capture(void) {
+  char db[640], bundle[32768];
+  EdrBehaviorRecord r;
+  EdrEvidenceCachePolicy policy = {true, true, true, false, 0};
+  const int64_t base = ordinary_test_minute();
+  assert(!make_test_sqlite_path(db, sizeof(db)));
+  assert(!edr_local_evidence_cache_open(db, 8u, 24u));
+  edr_pt_cache_init();
+  edr_local_evidence_cache_apply_policy(&policy);
+  init_ordinary_aggregate_record(&r, EDR_EVENT_SCRIPT_POWERSHELL, base);
+  strcpy(r.event_id, "earlier-script");
+  strcpy(r.process_name, "powershell.exe");
+  strcpy(r.script_snippet, "Write-Output synthetic_pre_only");
+  record_ordinary_expected(&r, 0);
+  assert(!edr_local_evidence_cache_test_optional_pre_bytes());
+  init_ordinary_aggregate_record(&r, EDR_EVENT_PROCESS_CREATE, base + 1000);
+  strcpy(r.event_id, "policy-script-owner");
+  strcpy(r.process_name, "powershell.exe");
+  strcpy(r.exe_path, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+  assert(!edr_local_evidence_cache_record_alert_context(&r, NULL));
+  edr_local_evidence_cache_close();
+  sqlite_bundle_manifest_for_source_event(db, r.event_id, bundle, sizeof(bundle));
+  assert(!strstr(bundle, "synthetic_pre_only") && !strstr(bundle, "script_snippet"));
+  if (sqlite_scalar_integer(db, "SELECT count(*) FROM sqlite_master WHERE name='p0_script_evidence'"))
+    assert(!sqlite_scalar_integer(db, "SELECT count(*) FROM p0_script_evidence"));
+  edr_pt_cache_shutdown();
+  edr_local_evidence_cache_apply_policy(NULL);
+  cleanup_test_sqlite_path(db);
 }
 
 static void test_ordinary_aggregation_preserves_pre_context_actions(void) {
@@ -13911,6 +14364,17 @@ static void test_opt_b1_agent_self_storage_write_exclusion(void) {
   assert(after.p0_candidates_written == before.p0_candidates_written);
   assert(after.hot_ring_ingested == before.hot_ring_ingested);
 
+  EdrEvidenceCachePolicy policy = EDR_EVIDENCE_CACHE_POLICY_DEFAULT;
+  policy.configured = true;
+  policy.include_runtime_writes = true;
+  edr_local_evidence_cache_apply_policy(&policy);
+  strcpy(r.event_id, "b1-policy-self-write");
+  edr_local_evidence_cache_record_behavior(&r);
+  edr_local_evidence_cache_get_status(&after);
+  assert(after.hot_ring_ingested == before.hot_ring_ingested);
+  assert(after.p0_candidates_written == before.p0_candidates_written);
+  edr_local_evidence_cache_apply_policy(NULL);
+
   r.type = EDR_EVENT_FILE_CREATE;
   snprintf(r.event_id, sizeof(r.event_id), "b1-self-create");
   snprintf(r.file_path, sizeof(r.file_path), "%s\\sub\\evidence.tmp", dir);
@@ -15243,6 +15707,20 @@ static void test_phase2_ds7_selective_dll_load_history(void) {
   strcpy(dll.file_path, "C:\\Windows\\System32\\ntdll.dll");
   edr_local_evidence_cache_record_behavior(&dll);
 
+  EdrEvidenceCachePolicy policy = EDR_EVIDENCE_CACHE_POLICY_DEFAULT;
+  policy.configured = true;
+  policy.include_system_dll = true;
+  edr_local_evidence_cache_apply_policy(&policy);
+  EdrBehaviorRecord opt_in = dll;
+  opt_in.event_time_ns++;
+  strcpy(opt_in.event_id, "policy-system-dll");
+  edr_local_evidence_cache_record_behavior(&opt_in);
+  opt_in.file_path[0] = opt_in.exe_path[0] = '\0';
+  opt_in.event_time_ns++;
+  strcpy(opt_in.event_id, "policy-no-dll-path");
+  edr_local_evidence_cache_record_behavior(&opt_in);
+  edr_local_evidence_cache_apply_policy(NULL);
+
   dll.event_time_ns = base + 2000000LL;
   strcpy(dll.event_id, "ds7-spoof-admit");
   strcpy(dll.file_path, "C:\\Users\\Public\\Windows\\System32\\evil.dll");
@@ -15277,6 +15755,8 @@ static void test_phase2_ds7_selective_dll_load_history(void) {
              dll.process_creation_filetime_100ns, base, base + 10000000LL, 32u,
              qjson, sizeof(qjson)) == 0);
   assert(strstr(qjson, "ds7-sys32-drop") == NULL);
+  assert(strstr(qjson, "policy-system-dll") != NULL);
+  assert(strstr(qjson, "policy-no-dll-path") == NULL);
   assert(strstr(qjson, "ds7-spoof-admit") != NULL);
   assert(strstr(qjson, "ds7-trav-admit") != NULL);
   assert(strstr(qjson, "ds7-progdata-admit") != NULL);
@@ -15665,6 +16145,68 @@ static void test_ordinary_write_alert_boundary(void) {
   cleanup_test_sqlite_path(history);
   cleanup_test_sqlite_path(db);
 #endif
+}
+
+static void test_policy_ordinary_write_intervals(void) {
+  char db[512], history[540], json[8192];
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  snprintf(history, sizeof(history), "%s.ordinary-history", db);
+  test_setenv("EDR_ORDINARY_HISTORY", "1");
+  edr_pt_cache_init();
+  assert(edr_local_evidence_cache_open(db, 64u, 24u) == 0);
+  /* A new sidecar is created lazily. Idle requires a successful read-only
+   * probe of an existing, queryable history file after restart. */
+  assert(!strcmp(edr_local_evidence_cache_policy_receipt().ordinary_history, "unavailable"));
+  EdrEvidenceCachePolicy policy = EDR_EVIDENCE_CACHE_POLICY_DEFAULT;
+  policy.configured = true;
+  EdrBehaviorRecord r;
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  const int64_t base = (int64_t)time(NULL) * INT64_C(1000000000);
+  set_record_generation(&r, 7771u);
+  r.file_actor_generation_validated = 1u;
+  r.file_key = 997u;
+  strcpy(r.exe_path, "C:\\app\\writer.exe");
+  strcpy(r.file_path, "C:\\Documents\\notes.txt");
+  strcpy(r.source_completeness, "COMPLETE");
+  /* Milliseconds. Event 3 must not join the older interval after a switch.
+   * A zero cap also separates two distinct sources at exactly the same time. */
+  static const int times[] = {0, 250, 251, 252, 262, 263, 263, 263, 264, 514};
+  for (unsigned i = 0; i < sizeof(times) / sizeof(times[0]); i++) {
+    if (i == 3u || i == 6u) {
+      policy.file_write_coalesce_ms = i == 3u ? 10u : 0u;
+      edr_local_evidence_cache_apply_policy(&policy);
+      edr_local_evidence_cache_record_behavior(&r); /* immediate same-source replay */
+    }
+    if (i == 8u) edr_local_evidence_cache_apply_policy(NULL);
+    r.event_time_ns = base + (int64_t)times[i] * INT64_C(1000000);
+    snprintf(r.event_id, sizeof(r.event_id), "interval-%u", i);
+    edr_local_evidence_cache_record_behavior(&r);
+    if (i == 7u) edr_local_evidence_cache_record_behavior(&r);
+  }
+  assert(!strcmp(edr_local_evidence_cache_policy_receipt().ordinary_history, "open"));
+  assert(edr_local_evidence_cache_query_ordinary_history_json(r.tenant_id, r.endpoint_id,
+      r.pid, r.process_start_key, r.process_creation_filetime_100ns, base, base + INT64_C(1000000000),
+      20u, json, sizeof(json)) == 0);
+  cJSON *doc = cJSON_Parse(json);
+  const cJSON *rows = cJSON_GetObjectItemCaseSensitive(doc, "rows");
+  static const int counts[] = {2, 0, 1, 2, 0, 1, 1, 1, 2, 0};
+  assert(cJSON_GetArraySize(rows) == 7);
+  for (unsigned i = 0, j = 0; i < sizeof(counts) / sizeof(counts[0]); ++i) {
+    if (!counts[i]) continue;
+    const cJSON *row = cJSON_GetArrayItem(rows, (int)j++);
+    snprintf(r.event_id, sizeof(r.event_id), "interval-%u", i);
+    assert(!strcmp(cJSON_GetObjectItemCaseSensitive(row, "source_event_id")->valuestring, r.event_id));
+    assert(cJSON_GetObjectItemCaseSensitive(row, "count")->valueint == counts[i]);
+  }
+  cJSON_Delete(doc);
+  edr_local_evidence_cache_close();
+  assert(edr_local_evidence_cache_open(db, 64u, 24u) == 0);
+  assert(!strcmp(edr_local_evidence_cache_policy_receipt().ordinary_history, "idle"));
+  edr_local_evidence_cache_close();
+  edr_pt_cache_shutdown();
+  test_unsetenv("EDR_ORDINARY_HISTORY");
+  cleanup_test_sqlite_path(history);
+  cleanup_test_sqlite_path(db);
 }
 
 static void test_ordinary_write_target_and_intervals(void) {
@@ -21162,6 +21704,20 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("context", test_phase2_ds8_prelock_file_id_binding());
   RUN_CACHE_CASE("context", test_candidate_anchor_transaction());
   RUN_CACHE_CASE("context", test_ordinary_write_alert_boundary());
+  RUN_CACHE_CASE("context", test_policy_ordinary_minute_toggle());
+  RUN_CACHE_CASE("context", test_policy_pre_context_priority(0u, 40u));
+  RUN_CACHE_CASE("context", test_policy_pre_context_priority(1u, 40u));
+  RUN_CACHE_CASE("context", test_policy_pre_context_priority(2u, 320u));
+  RUN_CACHE_CASE("context", test_policy_pre_context_priority(1u, 320u));
+  RUN_CACHE_CASE("context", test_policy_pre_context_priority(3u, 320u));
+  RUN_CACHE_CASE("context", test_policy_pre_context_priority(4u, 320u));
+  RUN_CACHE_CASE("context", test_policy_partial_withdrawal(0));
+  RUN_CACHE_CASE("context", test_policy_partial_withdrawal(1));
+  RUN_CACHE_CASE("context", test_policy_only_optional_eviction());
+  RUN_CACHE_CASE("context", test_policy_runtime_retry_identity());
+  RUN_CACHE_CASE("context", test_policy_registry_pre_pages());
+  RUN_CACHE_CASE("context", test_policy_no_pre_script_capture());
+  RUN_CACHE_CASE("context", test_policy_ordinary_write_intervals());
   RUN_CACHE_CASE("context", test_ordinary_write_target_and_intervals());
   RUN_CACHE_CASE("retention", test_p1_ordinary_history_auto_vacuum_and_reclaim());
   RUN_CACHE_CASE("context", test_p2_onedrive_noise_filter());

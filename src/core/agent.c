@@ -1625,6 +1625,7 @@ EdrError edr_agent_init(EdrAgent *agent, const char *config_path) {
   edr_deep_collector_schedule_runtime_refresh();
   edr_adaptive_collection_configure(&agent->cfg);
   edr_agent_apply_event_filter_config(&agent->cfg);
+  edr_local_evidence_cache_apply_policy(&agent->cfg.evidence_cache);
   edr_resource_init(&agent->cfg);
   {
     int ar = AVE_InitFromEdrConfig(&agent->cfg);
@@ -2731,6 +2732,19 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
   edr_command_get_delivery_health(&cdh);
   edr_command_executor_get_health(&ceh);
   edr_local_evidence_cache_get_status(&evidence_status);
+  /* Report the writer's own committed byte count, not just the requested
+   * mode or file reservation. Keep the remote health contract unchanged. */
+  if (evidence_status.ordinary_history_engine_error[0] ||
+      !strcmp(evidence_status.ordinary_history_engine, "dual")) {
+    fprintf(stderr, "[ordinary-history] engine=%.15s open=%d idle=%d segments=%u "
+                    "reserved_bytes=%llu committed_bytes=%llu error=%.63s\n",
+            evidence_status.ordinary_history_engine,
+            (int)evidence_status.ordinary_history_open, (int)evidence_status.ordinary_history_idle,
+            (unsigned)evidence_status.ordinary_history_segments,
+            (unsigned long long)evidence_status.ordinary_history_segment_bytes,
+            (unsigned long long)evidence_status.ordinary_history_segment_used,
+            evidence_status.ordinary_history_engine_error[0] ? evidence_status.ordinary_history_engine_error : "none");
+  }
   ave_ok = (AVE_GetStatus(&avst) == AVE_OK);
   int capability_manifest_ok = edr_agent_capability_manifest_json(
       agent, &http_rt, &evidence_status, capability_manifest_json,
@@ -4321,6 +4335,7 @@ static void edr_agent_poll_config_reload(EdrAgent *agent, uint64_t *last_reload_
   }
   *last_reload_ns = now;
   int rel = 0;
+  const EdrEvidenceCachePolicy previous_cache = agent->cfg.evidence_cache;
   EdrError cr =
       edr_config_reload_if_modified(agent->config_path, &agent->cfg, &agent->config_mtime, &rel);
   if (cr == EDR_OK && rel) {
@@ -4330,6 +4345,11 @@ static void edr_agent_poll_config_reload(EdrAgent *agent, uint64_t *last_reload_
     edr_preprocess_apply_config(&agent->cfg);
     edr_adaptive_collection_configure(&agent->cfg);
     edr_agent_apply_event_filter_config(&agent->cfg);
+    if (memcmp(&previous_cache, &agent->cfg.evidence_cache, sizeof(previous_cache)) != 0) {
+      /* A local edit cannot stand in for the next signed policy receipt. */
+      agent->applied_remote_config_hash[0] = '\0';
+      edr_local_evidence_cache_apply_policy(&agent->cfg.evidence_cache);
+    }
     edr_resource_reconfigure(&agent->cfg);
     edr_self_protect_apply_config(&agent->cfg);
     agent->asurf_last_post_ns = 0;
@@ -5009,7 +5029,7 @@ static void edr_agent_report_remote_config_failure(EdrAgent *agent,
           headers ? headers->policy_version : "",
           headers ? headers->config_hash : "",
           "failed",
-          0) == 0) {
+          0, NULL) == 0) {
     s_remote_config_failure_report_ns = now;
     snprintf(s_remote_config_failure_reason, sizeof(s_remote_config_failure_reason), "%s", failure);
     /* A failure receipt replaces the applied receipt on the server. Re-arm the
@@ -5022,6 +5042,18 @@ static void edr_agent_report_remote_config_failure(EdrAgent *agent,
 static void edr_agent_clear_remote_config_failure(void) {
   s_remote_config_failure_report_ns = 0u;
   s_remote_config_failure_reason[0] = '\0';
+}
+
+static int edr_agent_ack_remote_config(EdrAgent *agent, const EdrAgentConfigHeaders *headers) {
+  EdrEvidenceCachePolicyReceipt receipt;
+  if (agent->cfg.evidence_cache.configured) receipt = edr_local_evidence_cache_policy_receipt();
+  return edr_ingest_http_post_config_status(
+      agent->cfg.agent.tenant_id, agent->cfg.agent.endpoint_id,
+      EDR_AGENT_VERSION_STRING, headers->policy_version,
+      headers->config_hash, headers->sequence, headers->nonce,
+      headers->signature, headers->signing_key_id, 1, "",
+      headers->policy_version, headers->config_hash, "applied", 0,
+      agent->cfg.evidence_cache.configured ? &receipt : NULL);
 }
 
 static void edr_agent_cache_remote_body(EdrAgent *agent, const char *path, const char *hash) {
@@ -5137,7 +5169,18 @@ static void edr_agent_poll_remote_config(EdrAgent *agent, uint64_t *last_remote_
     }
   }
 
-  if (config_headers.config_hash[0] &&
+  int authenticated = 0;
+#ifdef EDR_HAVE_OPENSSL_HTTP
+  authenticated = config_headers.signature[0] && config_headers.signed_payload_b64[0] &&
+                  config_headers.sequence[0] && config_headers.config_hash[0];
+#endif
+  /* An unsigned legacy response must neither withdraw nor re-ack an override. */
+  if (agent->cfg.evidence_cache.configured && !authenticated) {
+    edr_agent_report_remote_config_failure(agent, &config_headers, "evidence_cache_requires_signed_policy", now);
+    (void)remove(tmp);
+    return;
+  }
+  if (config_headers.config_hash[0] && authenticated &&
       strcmp(agent->applied_remote_config_hash, config_headers.config_hash) == 0) {
     long long sequence = 0;
     (void)edr_agent_parse_config_sequence(config_headers.sequence, &sequence);
@@ -5153,13 +5196,7 @@ static void edr_agent_poll_remote_config(EdrAgent *agent, uint64_t *last_remote_
       agent->applied_remote_config_status_reported = 0;
     }
     if (!agent->applied_remote_config_status_reported &&
-        edr_ingest_http_post_config_status(
-            agent->cfg.agent.tenant_id, agent->cfg.agent.endpoint_id,
-            EDR_AGENT_VERSION_STRING, config_headers.policy_version,
-            config_headers.config_hash, config_headers.sequence, config_headers.nonce,
-            config_headers.signature, config_headers.signing_key_id, 1, "",
-            config_headers.policy_version, config_headers.config_hash,
-            "applied", 0) == 0) {
+        edr_agent_ack_remote_config(agent, &config_headers) == 0) {
       agent->applied_remote_config_status_reported = 1;
     }
     agent->remote_config_unchanged_count++;
@@ -5202,10 +5239,19 @@ static void edr_agent_poll_remote_config(EdrAgent *agent, uint64_t *last_remote_
 #ifdef EDR_HAVE_LINUX_COLLECTOR
     collector_requires_signature = edr_linux_collectors_explicit(&remote) || edr_linux_collectors_explicit(&agent->cfg);
 #endif
-    int authenticated = 0;
-#ifdef EDR_HAVE_OPENSSL_HTTP
-    authenticated = config_headers.signature[0] && config_headers.signed_payload_b64[0] &&
-                    config_headers.sequence[0] && config_headers.config_hash[0];
+    if (remote.evidence_cache.configured && !authenticated) {
+      edr_agent_report_remote_config_failure(agent, &config_headers, "evidence_cache_requires_signed_policy", now);
+      edr_config_free_heap(&remote);
+      (void)remove(tmp);
+      return;
+    }
+#ifndef EDR_HAVE_SQLITE
+    if (remote.evidence_cache.configured) {
+      edr_agent_report_remote_config_failure(agent, &config_headers, "evidence_cache_unsupported", now);
+      edr_config_free_heap(&remote);
+      (void)remove(tmp);
+      return;
+    }
 #endif
     if (!authenticated && (managed_bait_requires_signature || collector_requires_signature)) {
       edr_agent_report_remote_config_failure(agent, &config_headers, managed_bait_requires_signature
@@ -5217,6 +5263,7 @@ static void edr_agent_poll_remote_config(EdrAgent *agent, uint64_t *last_remote_
   }
   agent->managed_bait_policy_pending = 1;
   changed = edr_agent_apply_remote_policy(agent, &remote, tmp);
+  const EdrEvidenceCachePolicy next_cache = remote.evidence_cache;
   edr_config_free_heap(&remote);
   if ((changed & EDR_REMOTE_POLICY_COLLECTION_CHANGED) != 0) {
 #ifdef EDR_HAVE_LINUX_COLLECTOR
@@ -5263,14 +5310,24 @@ static void edr_agent_poll_remote_config(EdrAgent *agent, uint64_t *last_remote_
     const char *source = agent->config_recovery_active && agent->config_recovery_source[0]
                              ? agent->config_recovery_source : agent->config_path;
     (void)edr_agent_parse_config_sequence(config_headers.sequence, &sequence);
+    /* A signed omission withdraws any cache override. Publish to writers only
+     * after persistence, preserving the previous snapshot on failure. */
+    const EdrEvidenceCachePolicy previous_cache = agent->cfg.evidence_cache;
+    unsigned char previous_identity[sizeof(agent->cfg.applied_remote_policy)];
+    memcpy(previous_identity, &agent->cfg.applied_remote_policy, sizeof(previous_identity));
+    agent->cfg.evidence_cache = next_cache;
     snprintf(agent->cfg.applied_remote_policy.version,
              sizeof(agent->cfg.applied_remote_policy.version), "%s", config_headers.policy_version);
     snprintf(agent->cfg.applied_remote_policy.hash,
              sizeof(agent->cfg.applied_remote_policy.hash), "%s", config_headers.config_hash);
     if (sequence > 0) agent->cfg.applied_remote_policy.sequence = (uint64_t)sequence;
-    if (!agent->config_path ||
-        edr_config_save_effective_policy(source, agent->config_path, &agent->cfg) != 0 ||
-        edr_agent_save_last_good_config(agent, agent->config_path) != 0) {
+    int saved = agent->config_path &&
+        edr_config_save_effective_policy(source, agent->config_path, &agent->cfg) == 0;
+    if (!saved || edr_agent_save_last_good_config(agent, agent->config_path) != 0) {
+      agent->cfg.evidence_cache = previous_cache;
+      memcpy(&agent->cfg.applied_remote_policy, previous_identity, sizeof(previous_identity));
+      if (saved && edr_config_save_effective_policy(source, agent->config_path, &agent->cfg) != 0)
+        fprintf(stderr, "[config] could not restore prior persisted policy after last-good failure\n");
       edr_agent_report_remote_config_failure(agent, &config_headers,
                                              "remote_config_persistence_failed", now);
       /* Keep the old applied identity so the next delivery retries persistence.
@@ -5281,6 +5338,7 @@ static void edr_agent_poll_remote_config(EdrAgent *agent, uint64_t *last_remote_
     if (stat(agent->config_path, &persisted) == 0) agent->config_mtime = persisted.st_mtime;
     edr_agent_clear_config_recovery(agent);
   }
+  edr_local_evidence_cache_apply_policy(&agent->cfg.evidence_cache);
   agent->managed_bait_policy_pending = 0;
   edr_ingest_http_set_policy_version(config_headers.policy_version);
   if (config_headers.sequence[0] || config_headers.config_hash[0]) {
@@ -5294,21 +5352,7 @@ static void edr_agent_poll_remote_config(EdrAgent *agent, uint64_t *last_remote_
     snprintf(agent->applied_remote_config_sequence, sizeof(agent->applied_remote_config_sequence), "%s",
              config_headers.sequence);
     agent->applied_remote_config_status_reported =
-        edr_ingest_http_post_config_status(agent->cfg.agent.tenant_id,
-                                           agent->cfg.agent.endpoint_id,
-                                           EDR_AGENT_VERSION_STRING,
-                                           config_headers.policy_version,
-                                           config_headers.config_hash,
-                                           config_headers.sequence,
-                                           config_headers.nonce,
-                                           config_headers.signature,
-                                           config_headers.signing_key_id,
-                                           1,
-                                           "",
-                                           config_headers.policy_version,
-                                           config_headers.config_hash,
-                                           "applied",
-                                           0) == 0;
+        edr_agent_ack_remote_config(agent, &config_headers) == 0;
     fprintf(stderr, "[config] signed remote policy applied sequence=%s hash=%s rollout=%s/%s\n",
             config_headers.sequence[0] ? config_headers.sequence : "0",
             config_headers.config_hash[0] ? config_headers.config_hash : "-",

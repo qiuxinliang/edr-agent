@@ -144,6 +144,7 @@ typedef struct {
 typedef struct {
   uint8_t used;
   uint8_t registry_name_observation;
+  uint8_t runtime_write; /* Only used by the optional pre-context buffer. */
   int64_t event_time_ns;
   uint32_t type;
   uint32_t pid;
@@ -367,14 +368,37 @@ typedef union {
   NetworkContextLink network;
   RegistryContextSlot registry;
   LinuxMemoryTransfer transfer;
+  /* File writes do not use the other projections. This is RAM-only. */
+  struct {
+    uint8_t digest[EDR_SHA256_DIGEST_LEN];
+    char source[EDR_BR_ID_LEN];
+    char op[sizeof(((EdrBehaviorRecord *)0)->file_op)];
+  } runtime;
 } ContextDetailSlot;
 static ContextDetailSlot s_context_details[EDR_EVIDENCE_CONTEXT_RING_SLOTS];
 _Static_assert(sizeof(s_context_details) == 409600u, "context detail budget");
+/* Extra detail must never advance the primary FIFO, take a normal summary
+ * slot, or displace an entry in the 32-row frozen alert projection. */
+#define EDR_PRE_CONTEXT_LIMIT 32u
+typedef struct {
+  RingSlot records[EDR_PRE_CONTEXT_LIMIT];
+  ContextDetailSlot details[EDR_PRE_CONTEXT_LIMIT];
+  ContextEviction last_eviction;
+  uint32_t pos;
+  uint8_t last_runtime_valid;
+} OptionalPreContext;
+_Static_assert(sizeof(OptionalPreContext) <= 90u * 1024u, "optional pre-context memory budget");
+static OptionalPreContext *s_optional_pre;
+static void optional_pre_clear(void) {
+  free(s_optional_pre);
+  s_optional_pre = NULL;
+}
 static ContextWindowSlot s_context_windows[EDR_EVIDENCE_CONTEXT_WINDOWS];
 static MetricSlot s_metrics[EDR_EVIDENCE_METRIC_SLOTS];
 static uint64_t s_metric_retry_after_ns;
 static CandidateDedupeSlot s_candidate_dedupe[EDR_EVIDENCE_CANDIDATE_DEDUP_SLOTS];
 static OrdinaryAggregateSlot s_ordinary_agg[EDR_EVIDENCE_AGG_SLOTS];
+static EdrEvidenceCachePolicy s_cache_policy = EDR_EVIDENCE_CACHE_POLICY_DEFAULT;
 #define EDR_DNS_RESOLUTION_SLOTS 2048u
 #define EDR_DNS_RESOLUTION_TTL_NS (600LL * 1000000000LL)
 typedef struct {
@@ -2098,19 +2122,7 @@ static LinuxMemoryTransfer linux_memory_transfer(const EdrBehaviorRecord *r) {
                               !strcmp(r->syscall_sensor, "ebpf")};
 }
 
-static void context_ring_capture(const EdrBehaviorRecord *r) {
-  uint32_t slot = s_context_ring_pos % EDR_EVIDENCE_CONTEXT_RING_SLOTS;
-  const RingSlot *old = &s_context_ring[slot];
-  if (old->used) {
-    ContextEviction *w = &s_context_evictions[s_context_ring_pos % EDR_EVIDENCE_EVICTION_SLOTS];
-    w->event_time_ns = old->event_time_ns;
-    w->pid = old->pid;
-    w->start_key = old->generation.process_start_key;
-    w->creation = old->generation.creation_filetime_100ns;
-    memcpy(w->endpoint_id, old->endpoint_id, sizeof(w->endpoint_id));
-    memcpy(w->tenant_id, old->tenant_id, sizeof(w->tenant_id));
-  }
-  ContextDetailSlot *detail = &s_context_details[slot];
+static void context_detail_capture(ContextDetailSlot *detail, const EdrBehaviorRecord *r) {
   if (r->type == EDR_EVENT_NET_CONNECT) detail->network.fact_id[0] = 0;
   if (is_registry_event_type((uint32_t)r->type)) {
     RegistryContextSlot *registry = &detail->registry;
@@ -2123,6 +2135,100 @@ static void context_ring_capture(const EdrBehaviorRecord *r) {
     /* An incomplete observation must also overwrite a previous valid one. */
     detail->transfer = linux_memory_transfer(r);
   }
+}
+
+static void context_eviction_capture(ContextEviction *w, const RingSlot *old) {
+  w->event_time_ns = old->event_time_ns;
+  w->pid = old->pid;
+  w->start_key = old->generation.process_start_key;
+  w->creation = old->generation.creation_filetime_100ns;
+  memcpy(w->endpoint_id, old->endpoint_id, sizeof(w->endpoint_id));
+  memcpy(w->tenant_id, old->tenant_id, sizeof(w->tenant_id));
+}
+
+#if defined(EDR_HAVE_SQLITE)
+static void optional_write_digest_locked(const EdrBehaviorRecord *r, uint8_t *out);
+#endif
+
+/* Only an exact immediate retransmission may reuse the most recent optional
+ * slot. An older identical projection may hide distinct sources or actions.
+ * Return 1 for a retry, 0 for a newly stored detail and -1 on failure. */
+static int optional_pre_capture(const EdrBehaviorRecord *r, int runtime_write,
+                                int previous_runtime, int64_t ts) {
+  if (!s_optional_pre) {
+    s_optional_pre = calloc(1u, sizeof(*s_optional_pre));
+    if (!s_optional_pre) {
+      set_error("optional pre-context allocation failed");
+      return -1;
+    }
+  }
+  uint32_t slot = s_optional_pre->pos % EDR_PRE_CONTEXT_LIMIT;
+#if defined(EDR_HAVE_SQLITE)
+  if (runtime_write && r->type == EDR_EVENT_FILE_WRITE && r->event_id[0] &&
+      memchr(r->event_id, 0, sizeof(r->event_id)) &&
+      r->event_time_ns > 0 && r->tenant_id[0] && r->endpoint_id[0] && r->pid &&
+      r->process_start_key && r->process_creation_filetime_100ns &&
+      r->process_generation_source[0] && r->file_actor_generation_validated == 1 &&
+      r->process_name[0] && r->exe_path[0] && r->cmdline[0] &&
+      r->file_key && !r->file_old_path[0] && !r->file_target_has_motw &&
+      !r->operation_evidence[0] && !r->script_snippet[0] && !r->powershell_script_block[0] &&
+      !r->net_dst[0] && !r->net_dport && !r->dns_query[0] && !r->reg_key_path[0] &&
+      !r->reg_op[0] && !r->scheduled_task_path[0] &&
+      !r->source_truncated_fields[0] && !strcmp(r->source_completeness, "COMPLETE")) {
+    uint8_t digest[EDR_SHA256_DIGEST_LEN];
+    optional_write_digest_locked(r, digest);
+    s_optional_pre->last_runtime_valid = 1;
+    uint32_t prior = (slot + EDR_PRE_CONTEXT_LIMIT - 1u) % EDR_PRE_CONTEXT_LIMIT;
+    const ContextDetailSlot *last = &s_optional_pre->details[prior];
+    const RingSlot *position = &s_optional_pre->records[prior];
+    if (previous_runtime && position->event_time_ns == ts &&
+        !strcmp(last->runtime.source, r->event_id) && !strcmp(last->runtime.op, r->file_op) &&
+        !memcmp(last->runtime.digest, digest, sizeof(digest))) {
+      EvidenceProcessGeneration parent = {0};
+      (void)record_parent_generation(r, &parent);
+      if (!memcmp(&position->parent_generation, &parent, sizeof(parent)) &&
+          !strcmp(position->parent_process_generation_source, record_parent_generation_source(r))) return 1;
+    }
+    ContextDetailSlot *detail = &s_optional_pre->details[slot];
+    memcpy(detail->runtime.digest, digest, sizeof(digest));
+    copy_s(detail->runtime.source, sizeof(detail->runtime.source), r->event_id);
+    copy_s(detail->runtime.op, sizeof(detail->runtime.op), r->file_op);
+  }
+#endif
+  if (s_optional_pre->records[slot].used)
+    context_eviction_capture(&s_optional_pre->last_eviction, &s_optional_pre->records[slot]);
+  context_detail_capture(&s_optional_pre->details[slot], r);
+  if (ring_record_to(s_optional_pre->records, EDR_PRE_CONTEXT_LIMIT, &s_optional_pre->pos, r))
+    s_status.hot_ring_evictions++;
+  s_optional_pre->records[slot].runtime_write = runtime_write != 0;
+  return 0;
+}
+
+/* Always consider the original ring first, including when a late alert
+ * refers to a past generation. Only the unused projection slots are extra. */
+static uint32_t pre_context_slots(void) {
+  return EDR_EVIDENCE_CONTEXT_RING_SLOTS + (s_optional_pre ? EDR_PRE_CONTEXT_LIMIT : 0u);
+}
+
+static const RingSlot *pre_context_at(uint32_t i, const ContextDetailSlot **detail) {
+  if (i < EDR_EVIDENCE_CONTEXT_RING_SLOTS) {
+    uint32_t slot = (s_context_ring_pos - 1u - i) % EDR_EVIDENCE_CONTEXT_RING_SLOTS;
+    if (detail) *detail = &s_context_details[slot];
+    return &s_context_ring[slot];
+  }
+  uint32_t slot = (s_optional_pre->pos - 1u - (i - EDR_EVIDENCE_CONTEXT_RING_SLOTS)) % EDR_PRE_CONTEXT_LIMIT;
+  if (detail) *detail = &s_optional_pre->details[slot];
+  return &s_optional_pre->records[slot];
+}
+
+static void context_ring_capture(const EdrBehaviorRecord *r) {
+  uint32_t slot = s_context_ring_pos % EDR_EVIDENCE_CONTEXT_RING_SLOTS;
+  const RingSlot *old = &s_context_ring[slot];
+  if (old->used) {
+    ContextEviction *w = &s_context_evictions[s_context_ring_pos % EDR_EVIDENCE_EVICTION_SLOTS];
+    context_eviction_capture(w, old);
+  }
+  context_detail_capture(&s_context_details[slot], r);
   if (ring_record_to(s_context_ring, EDR_EVIDENCE_CONTEXT_RING_SLOTS, &s_context_ring_pos, r)) {
     s_status.hot_ring_evictions++;
   }
@@ -2962,7 +3068,7 @@ static int ordinary_aggregate_digest(const EdrBehaviorRecord *r, uint32_t kind,
   return 1;
 }
 
-static int ordinary_aggregate_should_coalesce(const EdrBehaviorRecord *r, int64_t ts) {
+static int ordinary_aggregate_should_coalesce(const EdrBehaviorRecord *r, int64_t ts, int *extra) {
   uint32_t kind = 0u;
   if (!ordinary_aggregate_kind(r, &kind)) {
     return 0;
@@ -2996,6 +3102,12 @@ static int ordinary_aggregate_should_coalesce(const EdrBehaviorRecord *r, int64_
       if (s->suppression_reason[0] == '\0' && r->detection_context[0]) {
         extract_json_string_field(r->detection_context, "\"reason\":\"", s->suppression_reason,
                                   sizeof(s->suppression_reason));
+      }
+      /* The original representative is always retained in the primary
+       * ring. Keep its accounting intact across a filter toggle. */
+      if (!s_cache_policy.ordinary_dedup) {
+        *extra = 1;
+        return 0;
       }
       s_status.ordinary_coalesced++;
       if (kind == 1u) {
@@ -5555,8 +5667,10 @@ done:
 static int pre_subject_evicted(const EdrBehaviorRecord *r, const EvidenceProcessGeneration *subject,
                                int64_t cutoff, int64_t until) {
   if (!r->tenant_id[0] || !r->endpoint_id[0] || !generation_bound(subject)) return 0;
-  for (uint32_t i = 0; i < EDR_EVIDENCE_EVICTION_SLOTS; ++i) {
-    const ContextEviction *w = &s_context_evictions[i];
+  uint32_t count = EDR_EVIDENCE_EVICTION_SLOTS + (s_optional_pre != NULL);
+  for (uint32_t i = 0; i < count; ++i) {
+    const ContextEviction *w = i == EDR_EVIDENCE_EVICTION_SLOTS
+        ? &s_optional_pre->last_eviction : &s_context_evictions[i];
     if (w->event_time_ns < cutoff || w->event_time_ns > until || w->pid != r->pid) continue;
     const EvidenceProcessGeneration prior = {w->start_key, w->creation, 0};
     if (generation_equal(&prior, subject) && !strcmp(w->tenant_id, r->tenant_id) &&
@@ -5641,19 +5755,16 @@ static int build_context_manifest_json(const EdrBehaviorRecord *r, const char *c
        manifest_add_u64(root, "pre_context_count", pre_count) &&
        manifest_add_i64(root, "post_until_ns", post_until_ns);
   int64_t cutoff = record_time_ns(r) - (int64_t)evidence_context_window_s() * 1000000000LL;
-  uint32_t pos = s_context_ring_pos;
   uint32_t added = 0u;
   ContextRingRelation relation = {0};
-  for (uint32_t i = 0u; ok && !frozen_complete && i < EDR_EVIDENCE_CONTEXT_RING_SLOTS && added < 32u; ++i) {
-    const RingSlot *s = &s_context_ring[(pos + EDR_EVIDENCE_CONTEXT_RING_SLOTS - 1u - i) %
-                                        EDR_EVIDENCE_CONTEXT_RING_SLOTS];
+  for (uint32_t i = 0u; ok && !frozen_complete && i < pre_context_slots() && added < EDR_PRE_CONTEXT_LIMIT; ++i) {
+    const ContextDetailSlot *detail;
+    const RingSlot *s = pre_context_at(i, &detail);
     cJSON *item;
     if (!s->used || s->event_time_ns < cutoff ||
         s->event_time_ns > record_time_ns(r) || !ring_related_to_record(s, r, &relation)) {
       continue;
     }
-    const ContextDetailSlot *detail = &s_context_details[
-        (pos + EDR_EVIDENCE_CONTEXT_RING_SLOTS - 1u - i) % EDR_EVIDENCE_CONTEXT_RING_SLOTS];
     const RegistryContextSlot *registry = &detail->registry;
     /* Signed recall defaults absent optional fields to empty. Preserve
      * explicit unknowns for the action itself, and every nonempty value.
@@ -5663,6 +5774,7 @@ static int build_context_manifest_json(const EdrBehaviorRecord *r, const char *c
     int network = is_network_event_type(s->type) || s->net_dst[0] || s->net_dport;
     item = cJSON_CreateObject();
     ok = item &&
+         (i < EDR_EVIDENCE_CONTEXT_RING_SLOTS || cJSON_AddTrueToObject(item, "optional_pre")) &&
          (s->type != EDR_EVENT_PROCESS_INJECT || manifest_linux_transfer(item, detail->transfer)) &&
          (!is_registry_event_type(s->type) ||
           (manifest_add_text(item, "registry_key", registry->reg_key_path) &&
@@ -9645,6 +9757,7 @@ static void evidence_crypto_anchor_close_locked(void);
 #endif
 
 static int evidence_cache_close_locked(void) {
+  optional_pre_clear();
 #ifdef EDR_PENDING_OWNER
   s_pending_owner_count = 0;
 #endif
@@ -10233,6 +10346,10 @@ void edr_local_evidence_cache_close(void) {
 }
 
 #if defined(EDR_HAVE_SQLITE) && defined(EDR_LOCAL_EVIDENCE_CACHE_TESTING)
+size_t edr_local_evidence_cache_test_optional_pre_bytes(void) {
+  return s_optional_pre ? sizeof(*s_optional_pre) : 0u;
+}
+
 sqlite3 *edr_local_evidence_cache_test_sqlite_connection(void) {
   return s_db;
 }
@@ -10609,7 +10726,8 @@ static int evidence_is_onedrive_internal_state_noise(const EdrBehaviorRecord *r,
 }
 
 static int evidence_is_low_value_file_noise(const EdrBehaviorRecord *r,
-                                             EvidenceContextFacts *facts) {
+                                             EvidenceContextFacts *facts,
+                                             int include_runtime_writes) {
   if (!r || !is_file_event_type((uint32_t)r->type)) {
     return 0;
   }
@@ -10620,10 +10738,9 @@ static int evidence_is_low_value_file_noise(const EdrBehaviorRecord *r,
   if (!path || !path[0]) {
     return 0;
   }
-  if (evidence_is_powershell_startup_cache_noise(r, facts)) {
-    return 1;
-  }
-  if (evidence_is_onedrive_internal_state_noise(r, facts)) {
+  if (!include_runtime_writes &&
+      (evidence_is_powershell_startup_cache_noise(r, facts) ||
+       evidence_is_onedrive_internal_state_noise(r, facts))) {
     return 1;
   }
   if (evidence_contains_ci(path, ":WofCompressedData")) {
@@ -11014,7 +11131,7 @@ static int evidence_should_store_record(const EdrBehaviorRecord *r,
   if (evidence_has_priority_or_high_confidence_context(r, facts)) {
     return 1;
   }
-  if (evidence_is_low_value_file_noise(r, facts)) {
+  if (evidence_is_low_value_file_noise(r, facts, 0)) {
     return 0;
   }
   if (evidence_is_checknetisolation_standard_noise(r, facts)) {
@@ -11785,13 +11902,11 @@ static uint32_t context_before_count(const EdrBehaviorRecord *r, int64_t now_ns,
                                      int64_t until_ns, int *activation_gap) {
   uint32_t win_s = evidence_context_window_s();
   int64_t cutoff = now_ns - (int64_t)win_s * 1000000000LL;
-  uint32_t pos = s_context_ring_pos;
   uint32_t count = 0;
   ContextRingRelation relation = {0};
   *activation_gap = 0;
-  for (uint32_t i = 0; i < EDR_EVIDENCE_CONTEXT_RING_SLOTS; i++) {
-    const RingSlot *s = &s_context_ring[(pos + EDR_EVIDENCE_CONTEXT_RING_SLOTS - 1u - i) %
-                                        EDR_EVIDENCE_CONTEXT_RING_SLOTS];
+  for (uint32_t i = 0; i < pre_context_slots(); i++) {
+    const RingSlot *s = pre_context_at(i, NULL);
     if (!s->used) {
       continue;
     }
@@ -12264,13 +12379,16 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
   }
 #endif
   evidence_cache_lock();
+  /* Even a rejected or protected observation breaks adjacency. */
+  int previous_runtime = s_optional_pre && s_optional_pre->last_runtime_valid;
+  if (s_optional_pre) s_optional_pre->last_runtime_valid = 0;
   int64_t ts = record_time_ns(r);
   dns_resolution_observe_locked(r, ts);
 #if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_REGISTRY_CONTENT_PILOT)
   if (generation_bound(&registry_actor)) registry_content_capture(r, &registry_actor);
 #endif
   int store_candidate = evidence_should_store_record(r, &context_facts);
-  int low_value_file_noise = evidence_is_low_value_file_noise(r, &context_facts);
+  int low_value_file_noise = evidence_is_low_value_file_noise(r, &context_facts, 0);
   char candidate_id[160] = "";
   int unresolved = 0;
   if (store_candidate) {
@@ -12318,14 +12436,20 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
     post_until_ns = context_window_until(ts);
     pre_count = context_before_count(r, ts, post_until_ns, &activation_gap);
   }
-  if (!store_candidate && !store_context && low_value_file_noise) {
+  /* Opt-in runtime writes may fill spare pre-context only. Never spend an
+   * active owner's post-window limit, summary slots or upload budget on them. */
+  int runtime_write = !store_candidate && low_value_file_noise && s_cache_policy.include_runtime_writes &&
+      !evidence_is_low_value_file_noise(r, &context_facts, 1) &&
+      context_window_matches(r, ts, context_candidate_ids, 1u) == 0u;
+  int extra = runtime_write;
+  if (!store_candidate && !store_context && low_value_file_noise && !extra) {
     record_metric_drop(r, ts, EDR_EVIDENCE_POLICY_FILTERED);
     s_status.records_skipped++;
     goto done;
   }
   if (!store_candidate && !store_context && evidence_cache_pressure_active()) {
 #if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
-    if (pilot_unanchored) file_write_history_pilot_capture(r, 1, 1);
+    if (!extra && pilot_unanchored) file_write_history_pilot_capture(r, 1, 1);
 #endif
     record_metric_drop(r, ts, EDR_EVIDENCE_PRESSURE_SKIPPED);
     s_status.pressure_dropped++;
@@ -12333,16 +12457,32 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
     goto done;
   }
 #if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
-  if (r->type == EDR_EVENT_FILE_WRITE)
+  if (!extra && r->type == EDR_EVENT_FILE_WRITE)
     file_write_history_pilot_capture(r, !pilot_unanchored && evidence_cache_pressure_active(), pilot_unanchored);
 #endif
-  if (!store_candidate && !store_context && ordinary_aggregate_should_coalesce(r, ts)) {
+  if (!store_candidate && !store_context && !extra && ordinary_aggregate_should_coalesce(r, ts, &extra)) {
     record_metric_drop(r, ts, EDR_EVIDENCE_COALESCED);
     s_status.records_skipped++;
     goto done;
   }
   if (!store_candidate && !store_context) {
-    context_ring_capture(r);
+    if (!extra) {
+      context_ring_capture(r);
+    } else {
+      int capture = optional_pre_capture(r, runtime_write, previous_runtime, ts);
+      if (capture != 0) {
+        if (capture > 0) {
+          record_metric_drop(r, ts, EDR_EVIDENCE_COALESCED);
+          s_status.ordinary_coalesced++;
+          s_status.file_coalesced++;
+        } else {
+          record_metric_drop(r, ts, EDR_EVIDENCE_PRESSURE_SKIPPED);
+          s_status.pressure_dropped++;
+        }
+        s_status.records_skipped++;
+        goto done;
+      }
+    }
     s_status.hot_ring_ingested++;
     record_metric_drop(r, ts, EDR_EVIDENCE_HOT_RING_ONLY);
     s_status.records_skipped++;
@@ -12630,6 +12770,7 @@ int edr_local_evidence_cache_record_alert_context(const EdrBehaviorRecord *r,
   if (s_test_alert_prepare_hook) s_test_alert_prepare_hook(s_test_alert_prepare_context);
 #endif
   evidence_cache_lock();
+  if (s_optional_pre) s_optional_pre->last_runtime_valid = 0;
   /* A direct alert and ordinary history advance the same evidence chain.
    * Publish the older batch before this alert can advance the anchor. */
   ordinary_history_commit_tx_locked();
@@ -12806,12 +12947,14 @@ void edr_local_evidence_cache_get_status(EdrEvidenceCacheStatus *out) {
     return;
   }
   evidence_cache_lock();
+#if defined(EDR_HAVE_SQLITE)
+  ordinary_history_maybe_flush_tx_locked();
+#endif
   EdrEvidenceCacheStatus st = s_status;
   int capacity_pressure = 0;
   st.query_pin_exhausted=atomic_load_explicit(&s_query_pin_exhausted,memory_order_relaxed);
   st.write_budget_used = s_write_budget_count;
 #if defined(EDR_HAVE_SQLITE)
-  ordinary_history_maybe_flush_tx_locked();
   st.p0_script_available = p0_script_available_locked();
   EvidenceWriteBudgetLimits write_limits = sqlite_write_budget_limits();
   st.maintenance_state = s_maintenance_work_state;
@@ -14260,6 +14403,8 @@ typedef struct {
   const char *gap_detail;
   cJSON *rows;
   cJSON *coverage_gaps;
+  cJSON *optional_pre[EDR_PRE_CONTEXT_LIMIT];
+  unsigned optional_count;
   struct P0ScriptSelection *scripts;
   unsigned examined;
   int pre_truncated, pre_subject_evicted, interrupted, activation_gap, registry_missing, scan_limited, output_truncated;
@@ -14270,6 +14415,18 @@ typedef struct {
 static int p0_script_rows_locked(const EdrOrdinaryHistoryPageQuery *page, AlertWindowRead *read,
                                  EdrSha256Ctx *hash, int (*emit)(void *, cJSON *), void *context);
 #include "ordinary_history.inc"
+
+/* The writer invalidates previous.rowid on every observation and commit.
+ * Reuse this observation's complete write projection only in its transaction. */
+static void optional_write_digest_locked(const EdrBehaviorRecord *r, uint8_t *out) {
+  const OrdinaryWriteInterval *last = &s_ordinary_history.previous;
+  if (s_ordinary_history.in_tx && last->rowid && last->last_ns == r->event_time_ns &&
+      !strcmp(last->last_event_id, r->event_id)) {
+    memcpy(out, last->digest, sizeof(last->digest));
+  } else {
+    ordinary_write_digest(r, r->file_key, out);
+  }
+}
 
 static const char *window_column(sqlite3_stmt *st, int n, size_t max) {
   const char *s = (const char *)sqlite3_column_text(st, n);
@@ -14461,8 +14618,18 @@ static int window_project_event(AlertWindowRead *r, const cJSON *event, int64_t 
       cJSON_Delete(row);
       return EDR_PARENT_CONTEXT_ERROR_STORAGE;
     }
-    if (window_insert_transition(r, row)) return 0;
-  } else if (cJSON_AddItemToArray(r->rows, row)) return 0;
+  }
+  /* Mixed recall spends its budget on the original pre/post facts first.
+   * Pre-only pages keep the signed slot order and snapshot hash unchanged. */
+  if (!fact_id && !q->pre_snapshot_sha256 && !r->registry_content_key &&
+      cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(event, "optional_pre"))) {
+    if (r->optional_count < EDR_PRE_CONTEXT_LIMIT) {
+      r->optional_pre[r->optional_count++] = row;
+      return 0;
+    }
+  } else if (transition_query ? window_insert_transition(r, row) : cJSON_AddItemToArray(r->rows, row)) {
+    return 0;
+  }
   cJSON_Delete(row);
   return EDR_PARENT_CONTEXT_ERROR_STORAGE;
 }
@@ -14853,6 +15020,36 @@ static int window_encode(AlertWindowRead *r, cJSON *root, char *out, size_t cap)
       return EDR_PARENT_CONTEXT_ERROR_STORAGE;
     final_bytes = strlen(json);
   }
+  if (r->optional_count && cJSON_IsFalse(truncated)) {
+    unsigned count = (unsigned)cJSON_GetArraySize(r->rows);
+    cJSON_free(json);
+    for (unsigned i = 0; i < r->optional_count; ++i) {
+      cJSON *row = r->optional_pre[i];
+      char *item = cJSON_PrintUnformatted(row);
+      if (!item) return EDR_PARENT_CONTEXT_ERROR_STORAGE;
+      size_t growth = strlen(item) + (count != 0);
+      cJSON_free(item);
+      if (count >= r->query->limit || final_bytes + growth > r->query->max_bytes) {
+        cJSON_SetBoolValue(truncated, 1);
+        if (byte_limited) {
+          cJSON *limits = cJSON_GetObjectItemCaseSensitive(root, "output_limits");
+          cJSON *hit = count >= r->query->limit ?
+              cJSON_GetObjectItemCaseSensitive(limits, "row_limit_hit") : byte_limited;
+          cJSON_SetBoolValue(hit, 1);
+        }
+        break;
+      }
+      if (!(edr_registry_transition_window(r->query->kind) ?
+            window_insert_transition(r, row) : cJSON_AddItemToArray(r->rows, row)))
+        return EDR_PARENT_CONTEXT_ERROR_STORAGE;
+      r->optional_pre[i] = NULL;
+      ++count;
+      final_bytes += growth;
+    }
+    json = cJSON_PrintUnformatted(root);
+    if (!json) return EDR_PARENT_CONTEXT_ERROR_STORAGE;
+    final_bytes = strlen(json);
+  }
   if (paged && cJSON_IsTrue(truncated) && !r->rows->child) {
     cJSON_free(json);
     return EDR_PARENT_CONTEXT_ERROR_BUDGET;
@@ -15013,6 +15210,7 @@ done:
   deadline_error = alert_window_deadline_error(&read);
   if (deadline_error) rc = deadline_error;
   if (rc) *out = 0;
+  for (unsigned i = 0; i < read.optional_count; ++i) cJSON_Delete(read.optional_pre[i]);
   cJSON_Delete(root);
   evidence_cache_unlock();
   return rc;
@@ -15729,6 +15927,53 @@ int edr_local_evidence_cache_accounting_json(const EdrEvidenceCacheStatus *st, c
       (unsigned long long)st->retention_parent_protections,(unsigned long long)st->retention_floor_held);
   if (written < 0 || (size_t)written >= cap) { out[0] = '\0'; return -1; }
   return 0;
+}
+
+void edr_local_evidence_cache_apply_policy(const EdrEvidenceCachePolicy *policy) {
+  static const EdrEvidenceCachePolicy defaults = EDR_EVIDENCE_CACHE_POLICY_DEFAULT;
+  if (!policy || !policy->configured) policy = &defaults;
+  evidence_cache_lock();
+  if (s_optional_pre) s_optional_pre->last_runtime_valid = 0;
+  if (s_optional_pre && ((s_cache_policy.include_runtime_writes && !policy->include_runtime_writes) ||
+                         (!s_cache_policy.ordinary_dedup && policy->ordinary_dedup))) {
+    int retained = 0;
+    memset(&s_optional_pre->last_eviction, 0, sizeof(s_optional_pre->last_eviction));
+    for (uint32_t i = 0; i < EDR_PRE_CONTEXT_LIMIT; ++i) {
+      RingSlot *row = &s_optional_pre->records[i];
+      if (!row->used) continue;
+      if (row->runtime_write ? policy->include_runtime_writes : !policy->ordinary_dedup) {
+        retained = 1;
+      } else {
+        memset(row, 0, sizeof(*row));
+        memset(&s_optional_pre->details[i], 0, sizeof(s_optional_pre->details[i]));
+      }
+    }
+    if (!retained) optional_pre_clear();
+  }
+#if defined(EDR_HAVE_SQLITE)
+  if (s_cache_policy.file_write_coalesce_ms != policy->file_write_coalesce_ms ||
+      s_cache_policy.include_runtime_writes != policy->include_runtime_writes ||
+      s_cache_policy.include_system_dll != policy->include_system_dll) {
+    /* Keep the identity of an exact immediate replay only. */
+    s_ordinary_history.previous.first_ns = 0;
+  }
+#endif
+  s_cache_policy = *policy;
+  evidence_cache_unlock();
+}
+
+EdrEvidenceCachePolicyReceipt edr_local_evidence_cache_policy_receipt(void) {
+  EdrEvidenceCachePolicyReceipt receipt;
+  evidence_cache_lock();
+  receipt.policy = s_cache_policy;
+  receipt.ordinary_history = "unavailable";
+#if defined(EDR_HAVE_SQLITE)
+  if (!ordinary_history_enabled()) receipt.ordinary_history = "disabled";
+  else if (s_status.ordinary_history_open) receipt.ordinary_history = "open";
+  else if (s_status.ordinary_history_idle) receipt.ordinary_history = "idle";
+#endif
+  evidence_cache_unlock();
+  return receipt;
 }
 
 void edr_local_evidence_cache_status_json(char *out, size_t cap) {

@@ -37,14 +37,14 @@ static void history_trigger(EdrBehaviorRecord *r, int64_t t) {
   edr_local_evidence_cache_record_behavior(r);
 }
 
+static unsigned history_wire_sequence;
 static char *history_test_wire(EVP_PKEY *key, const char *command, const char *request,
                                int64_t issued_ms, unsigned deadline_ms, char id[41]) {
-  static unsigned seq;
   char issued[32];
   EdrSoarCommandMeta meta = {0};
   meta.issued_at_unix_ms = issued_ms;
   meta.deadline_ms = deadline_ms;
-  assert(snprintf(id, 41, "history-%032x", ++seq) == 40);
+  assert(snprintf(id, 41, "history-%032x", ++history_wire_sequence) == 40);
   snprintf(issued, sizeof(issued), "%lld", (long long)issued_ms);
   sign_named_command(key, id, command, request, &meta);
   const char *sig = strrchr(meta.idempotency_key, '|');

@@ -74,7 +74,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  EDR_VALIDATION_REBUILD: ${{ github.ref_name == 'codex/win-3.2.795-validation-rebuild' || github.ref_name == 'codex/win-3.2.796-validation-rebuild' || github.ref_name == 'codex/win-3.2.798-script-cache' || github.ref_name == 'codex/win-3.2.799-script-cache' || github.ref_name == 'codex/win-3.2.800-cache-validation' || github.ref_name == 'codex/win-3.2.801-p0-script-post' || github.ref_name == 'codex/win-3.2.797-validation-rebuild' }}
+  EDR_VALIDATION_REBUILD: ${{ github.ref_name == 'codex/win-3.2.795-validation-rebuild' || github.ref_name == 'codex/win-3.2.796-validation-rebuild' || github.ref_name == 'codex/win-3.2.798-script-cache' || github.ref_name == 'codex/win-3.2.799-script-cache' || github.ref_name == 'codex/win-3.2.800-cache-validation' || github.ref_name == 'codex/win-3.2.801-p0-script-post' || github.ref_name == 'codex/win-3.2.802-dual-engine' || github.ref_name == 'codex/win-3.2.797-validation-rebuild' }}
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   VCPKG_DOWNLOADS: ${{ github.workspace }}/.cache/vcpkg-downloads
   VCPKG_BINARY_SOURCES: "clear;files,${{ github.workspace }}/.cache/vcpkg-bincache,readwrite"
@@ -115,7 +115,7 @@ jobs:
           printf '%s\n' 'Registry-content validation requires manual dispatch on the exact candidate branch with its matching version and unsigned Headless validation-only mode.' >&2
           exit 1
       - name: Reject lifecycle benchmarking outside validation rebuilds
-        if: (inputs.parallel_lifecycle_benchmark && env.EDR_VALIDATION_REBUILD != 'true') || (inputs.parallel_lifecycle_benchmark && (github.ref_name == 'codex/win-3.2.796-validation-rebuild' || github.ref_name == 'codex/win-3.2.798-script-cache' || github.ref_name == 'codex/win-3.2.799-script-cache' || github.ref_name == 'codex/win-3.2.800-cache-validation' || github.ref_name == 'codex/win-3.2.801-p0-script-post'))
+        if: (inputs.parallel_lifecycle_benchmark && env.EDR_VALIDATION_REBUILD != 'true') || (inputs.parallel_lifecycle_benchmark && (github.ref_name == 'codex/win-3.2.796-validation-rebuild' || github.ref_name == 'codex/win-3.2.798-script-cache' || github.ref_name == 'codex/win-3.2.799-script-cache' || github.ref_name == 'codex/win-3.2.800-cache-validation' || github.ref_name == 'codex/win-3.2.801-p0-script-post' || github.ref_name == 'codex/win-3.2.802-dual-engine'))
         run: |
           echo 'The lifecycle benchmark requires the matching 795 or 797 validation rebuild branch.' >&2
           exit 1
@@ -195,7 +195,7 @@ jobs:
         run: |
           set -euo pipefail
           baseline_args=()
-          if [[ "$PERFORMANCE_ONLY" == "true" || "$GITHUB_REF_NAME" == "codex/win-3.2.796-validation-rebuild" || "$GITHUB_REF_NAME" == "codex/win-3.2.798-script-cache" || "$GITHUB_REF_NAME" == "codex/win-3.2.799-script-cache" || "$GITHUB_REF_NAME" == "codex/win-3.2.800-cache-validation" || "$GITHUB_REF_NAME" == "codex/win-3.2.801-p0-script-post" ]]; then baseline_args=(--baseline-tag win_3.2.788); fi
+          if [[ "$PERFORMANCE_ONLY" == "true" || "$GITHUB_REF_NAME" == "codex/win-3.2.796-validation-rebuild" || "$GITHUB_REF_NAME" == "codex/win-3.2.798-script-cache" || "$GITHUB_REF_NAME" == "codex/win-3.2.799-script-cache" || "$GITHUB_REF_NAME" == "codex/win-3.2.800-cache-validation" || "$GITHUB_REF_NAME" == "codex/win-3.2.801-p0-script-post" || "$GITHUB_REF_NAME" == "codex/win-3.2.802-dual-engine" ]]; then baseline_args=(--baseline-tag win_3.2.788); fi
           baseline_json="$(python3 scripts/windows_release_checkpoint.py select-baseline --target-tag "$EDR_AGENT_RELEASE_TAG" "${baseline_args[@]}")"
           baseline_tag="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["tag"])' <<< "$baseline_json")"
           printf 'baseline_tag=%s\n' "$baseline_tag" >> "$GITHUB_OUTPUT"
@@ -631,6 +631,19 @@ jobs:
           $tcf = (Join-Path $env:VCPKG_ROOT "scripts\buildsystems\vcpkg.cmake")
           if (-not (Test-Path -LiteralPath $tcf)) { throw "toolchain: $tcf" }
           $registryContent = if ($env:EDR_REGISTRY_CONTENT_VALIDATION -eq 'true') { 'ON' } else { 'OFF' }
+          $provider = @()
+          if ($env:GITHUB_REF_NAME -ceq 'codex/win-3.2.802-dual-engine') {
+            $dependency = (Get-Content -LiteralPath 'dependencies.lock.json' -Raw | ConvertFrom-Json).sqlcipher
+            $source = Join-Path $env:RUNNER_TEMP "sqlcipher-$($dependency.sha256).tar.gz"
+            if ($dependency.sha256 -cnotmatch '^[a-f0-9]{64}$' -or $dependency.archive -cnotmatch '^https://files[.]pythonhosted[.]org/packages/[a-f0-9/]+/sqlcipher3-0[.]6[.]5[.]tar[.]gz$') {
+              throw 'Invalid pinned SQLCipher dependency'
+            }
+            Invoke-WebRequest -Uri $dependency.archive -OutFile $source -TimeoutSec 120 -MaximumRetryCount 2 -RetryIntervalSec 3
+            if ((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant() -cne $dependency.sha256) {
+              throw 'SQLCipher source SHA-256 mismatch'
+            }
+            $provider = @('-DEDR_WITH_SQLCIPHER=ON', "-DEDR_SQLCIPHER_ARCHIVE=$source", '-DEDR_WITH_ZSTD=ON')
+          }
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_TOOLCHAIN_FILE="$tcf" `
             "-DCMAKE_PREFIX_PATH=$env:VCPKG_INSTALLED_ROOT" `
@@ -644,6 +657,7 @@ jobs:
             -DEDR_WITH_INGEST_HTTPS_OPENSSL=ON `
             -DEDR_WITH_P0_RULES_OPENSSL=ON `
             -DEDR_REQUIRE_SQLITE=ON `
+            @provider `
             "-DEDR_ENABLE_REGISTRY_CONTENT_PILOT=$registryContent" `
             -DEDR_WITH_YARA=ON `
             -DEDR_REQUIRE_YARA=ON `
@@ -688,6 +702,10 @@ jobs:
             'fd_headless_uninstaller',
             'windows_release_gate_tests'
           )
+          if ($env:GITHUB_REF_NAME -ceq 'codex/win-3.2.802-dual-engine') {
+            $releaseTargets += 'test_evidence_cache_policy'
+            $releaseTargets += 'test_sqlcipher_provider'
+          }
           if ($env:EDR_REGISTRY_CONTENT_VALIDATION -eq 'true') {
             $releaseTargets += 'test_alert_window_signed_replay'
           }
@@ -817,7 +835,7 @@ jobs:
           $telemetryArgs.IncludeReleaseGate = $true
           & .\tests\run_telemetry_windows_native.ps1 @telemetryArgs
           if ($LASTEXITCODE -ne 0) { throw 'Native telemetry release gate failed' }
-          if ($env:GITHUB_REF_NAME -ceq 'codex/win-3.2.801-p0-script-post') {
+          if ($env:GITHUB_REF_NAME -ceq 'codex/win-3.2.801-p0-script-post' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.802-dual-engine') {
             foreach ($proof in @('P0 4104 live generation: single and multipart verified without extending tree',
                                   'P0 process 4104 signed original_bytes=29096 short_bytes=21 ',
                                   'P0 4104 original bytes=65536 ')) {
@@ -826,7 +844,7 @@ jobs:
               Write-Host $verified[0].Line
             }
           }
-          if ($env:GITHUB_REF_NAME -ceq 'codex/win-3.2.799-script-cache' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.800-cache-validation' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.801-p0-script-post') {
+          if ($env:GITHUB_REF_NAME -ceq 'codex/win-3.2.799-script-cache' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.800-cache-validation' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.801-p0-script-post' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.802-dual-engine') {
             $results = @(Select-String -LiteralPath build/native-release-LastTest.log -Pattern '^P0 storage comparison (\{.+\})$')
             $profiles = @('repeat','unique','short','edge128','edge255','edge256','edge512','noisy-unique','noisy-repeat')
             $observed = @{}
@@ -851,8 +869,61 @@ jobs:
             Write-Host $receipt
           }
 
+      - name: Verify signed cache policy and synthetic admission
+        if: steps.resume.outputs.restored != 'true' && github.ref_name == 'codex/win-3.2.802-dual-engine'
+        shell: pwsh
+        run: |
+          $opensslTools = Join-Path $env:VCPKG_INSTALLED_ROOT 'tools\openssl'
+          if (-not (Test-Path -LiteralPath (Join-Path $opensslTools 'openssl.exe') -PathType Leaf)) { throw 'Missing pinned OpenSSL tools' }
+          $env:PATH = "$opensslTools;$env:PATH"
+          $env:PYTHONOPTIMIZE = '0'
+          $native = @{}
+          foreach ($name in @('test_evidence_cache_policy','test_alert_window_signed_replay')) {
+            $files = @(Get-ChildItem -LiteralPath build -Recurse -File -Filter "$name.exe")
+            if ($files.Count -ne 1) { throw "Expected one native $name executable" }
+            $native[$name] = $files[0].FullName
+            & ./scripts/Assert-WindowsPeArchitecture.ps1 -Path $native[$name] -Architecture $env:EDR_RELEASE_ARCH
+          }
+          & ctest --test-dir build -C Release -V --no-tests=error --output-on-failure -R '^evidence_cache_signed_policy$'
+          if ($LASTEXITCODE -ne 0) { throw 'Signed cache policy verification failed' }
+          $proof = @(Select-String -LiteralPath 'build/Testing/Temporary/LastTest.log' -Pattern '^16 authenticated transport pulls, 9 receipts; live, persisted and restarted cache policies agree$')
+          $passed = @(Select-String -LiteralPath 'build/Testing/Temporary/LastTest.log' -Pattern '^Test Passed[.]$')
+          if ($proof.Count -ne 1 -or $passed.Count -ne 1) { throw 'Missing or duplicate signed cache policy evidence' }
+          Write-Host $proof[0].Line
+          & python -B ./tests/probe_cache_admission.py $native['test_alert_window_signed_replay']
+          if ($LASTEXITCODE -ne 0) { throw 'Synthetic cache admission verification failed' }
+          & python -B ./tests/probe_cache_admission.py $native['test_alert_window_signed_replay'] --dual
+          if ($LASTEXITCODE -ne 0) { throw 'Encrypted dual-engine cache admission verification failed' }
+
+      - name: Verify dual history and rollback natively
+        if: steps.resume.outputs.restored != 'true' && github.ref_name == 'codex/win-3.2.802-dual-engine'
+        shell: pwsh
+        run: |
+          $env:PYTHONOPTIMIZE = '0'
+          $env:PATH = "$env:VCPKG_INSTALLED_ROOT\bin;$env:PATH"
+          $provider = @(Get-ChildItem -LiteralPath build -Recurse -File -Filter 'test_sqlcipher_provider.exe')
+          if ($provider.Count -ne 1) { throw 'Expected one native SQLCipher provider test' }
+          & ./scripts/Assert-WindowsPeArchitecture.ps1 -Path $provider[0].FullName -Architecture $env:EDR_RELEASE_ARCH
+          $imports = & dumpbin /nologo /dependents build\Release\FDSensor.exe
+          if ($LASTEXITCODE -ne 0 -or -not ($imports -match '(?i)libcrypto.*[.]dll') -or ($imports -match '(?i)(sqlite3|sqlcipher).*?[.]dll')) {
+            throw 'Agent must link OpenSSL and the pinned static SQLCipher provider only'
+          }
+          $receipts = [ordered]@{
+            sqlcipher_provider = '^SQLCipher 4[.]20[.]0: WAL, unkeyed legacy, wrong or missing key, reopen passed$'
+            evidence_history_dual = '^dual history: encrypted file records, signed restart and failure controls passed$'
+            dual_history_rollback = '^ordinary history: (?:1[4-9]|[2-9][0-9]|[1-9][0-9]{2,}) checks, original inputs unchanged$'
+          }
+          foreach ($case in $receipts.Keys) {
+            & ctest --test-dir build -C Release -V --no-tests=error --output-on-failure -R ('^' + $case + '$')
+            if ($LASTEXITCODE -ne 0) { throw "Native dual history test failed: $case" }
+            $proof = @(Select-String -LiteralPath 'build/Testing/Temporary/LastTest.log' -Pattern $receipts[$case])
+            $passed = @(Select-String -LiteralPath 'build/Testing/Temporary/LastTest.log' -Pattern '^Test Passed[.]$')
+            if ($proof.Count -ne 1 -or $passed.Count -ne 1) { throw "Missing or duplicate dual history receipt: $case" }
+            Write-Host $proof[0].Line
+          }
+
       - name: Verify script quota and same-PID restart on inert inputs
-        if: steps.resume.outputs.restored != 'true' && (github.ref_name == 'codex/win-3.2.799-script-cache' || github.ref_name == 'codex/win-3.2.800-cache-validation' || github.ref_name == 'codex/win-3.2.801-p0-script-post')
+        if: steps.resume.outputs.restored != 'true' && (github.ref_name == 'codex/win-3.2.799-script-cache' || github.ref_name == 'codex/win-3.2.800-cache-validation' || github.ref_name == 'codex/win-3.2.801-p0-script-post' || github.ref_name == 'codex/win-3.2.802-dual-engine')
         shell: pwsh
         run: |
           $writers = @(Get-ChildItem -LiteralPath build -Recurse -File -Filter test_command_fact_transport.exe)
@@ -1732,7 +1803,7 @@ jobs:
       P0_TEST_INPUTS_SSH_KEY: ${{ secrets.P0_TEST_INPUTS_SSH_KEY }}
     with:
       parallel_lifecycle_benchmark: ${{ github.event_name == 'workflow_dispatch' && inputs.parallel_lifecycle_benchmark || false }}
-      validation_rebuild: ${{ github.ref_name == 'codex/win-3.2.795-validation-rebuild' || github.ref_name == 'codex/win-3.2.796-validation-rebuild' || github.ref_name == 'codex/win-3.2.798-script-cache' || github.ref_name == 'codex/win-3.2.799-script-cache' || github.ref_name == 'codex/win-3.2.800-cache-validation' || github.ref_name == 'codex/win-3.2.801-p0-script-post' || github.ref_name == 'codex/win-3.2.797-validation-rebuild' }}
+      validation_rebuild: ${{ github.ref_name == 'codex/win-3.2.795-validation-rebuild' || github.ref_name == 'codex/win-3.2.796-validation-rebuild' || github.ref_name == 'codex/win-3.2.798-script-cache' || github.ref_name == 'codex/win-3.2.799-script-cache' || github.ref_name == 'codex/win-3.2.800-cache-validation' || github.ref_name == 'codex/win-3.2.801-p0-script-post' || github.ref_name == 'codex/win-3.2.802-dual-engine' || github.ref_name == 'codex/win-3.2.797-validation-rebuild' }}
       target_tag: ${{ github.event_name == 'workflow_dispatch' && format('win_{0}', inputs.version) || github.ref_name }}
       baseline_tag: ${{ needs.prepare-release.outputs.baseline_tag }}
       package_scope: ${{ github.event_name == 'workflow_dispatch' && inputs.package_scope || 'full' }}

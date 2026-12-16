@@ -1,6 +1,7 @@
 #include "edr/linux_file_writer_status.h"
 #include <stdatomic.h>
 #include "edr/egress_request_policy.h"
+#include "edr/evidence_cache_policy.h"
 #include "edr/managed_ransom_bait.h"
 #include "edr/command_result_json.h"
 #include "edr/egress_batch_policy.h"
@@ -1165,8 +1166,23 @@ static int control_leaf_valid(const cJSON *v, char kind) {
   }
   return !strcmp(s, "client_hello") || !strcmp(s, "agent-runtime-policy") || !strcmp(s, "edr.endpoint.uninstall.attestation.v1");
 }
+/* Only a complete, typed policy receipt can cross this control boundary. */
+static int cache_receipt_valid(const cJSON *o) {
+  const cJSON *ms = cJSON_GetObjectItemCaseSensitive(o, "file_write_coalesce_ms");
+  const cJSON *state = cJSON_GetObjectItemCaseSensitive(o, "ordinary_history");
+  return cJSON_IsObject(o) && cJSON_GetArraySize(o) == 5 &&
+      cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(o, "include_runtime_writes")) &&
+      cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(o, "include_system_dll")) &&
+      cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(o, "ordinary_dedup")) &&
+      cJSON_IsNumber(ms) && ms->valueint >= 0 && ms->valueint <= (int)EDR_ORDINARY_WRITE_MAX_MS &&
+      ms->valuedouble == ms->valueint && cJSON_IsString(state) &&
+      edr_evidence_cache_history_valid(state->valuestring);
+}
+
 static int control_object_valid(const cJSON *root, const char *path, const ControlField *fields, size_t count, unsigned depth) {
   if (depth > 3u) return 0;
+  if (fields == config_fields && depth == 2u && !strcmp(path, "payload.evidence_cache_policy"))
+    return cache_receipt_valid(root);
   if (cJSON_IsObject(root)) {
     const cJSON *v;
     if (!root->child) return 0;
@@ -1194,6 +1210,15 @@ static int control_post_valid(const char *path, const cJSON *root) {
   } else if (!strcmp(path, "ingest/config-status")) {
     fields = config_fields; count = sizeof(config_fields) / sizeof(config_fields[0]);
     required[0] = "endpoint_id"; required[1] = "agent_version"; required[2] = "policy_version"; required_count = 3u;
+    const cJSON *payload = cJSON_GetObjectItemCaseSensitive(root, "payload");
+    if (cJSON_GetObjectItemCaseSensitive(payload, "evidence_cache_policy")) {
+      const cJSON *status = cJSON_GetObjectItemCaseSensitive(root, "apply_status");
+      const cJSON *signature = cJSON_GetObjectItemCaseSensitive(root, "config_signature");
+      if (!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "verified")) ||
+          !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(payload, "verified")) ||
+          !cJSON_IsString(status) || strcmp(status->valuestring, "applied") ||
+          !cJSON_IsString(signature) || !signature->valuestring[0]) return 0;
+    }
   } else if (!strcmp(path, "agent/lifecycle/uninstall-attest")) {
     fields = attestation_fields; count = sizeof(attestation_fields) / sizeof(attestation_fields[0]);
     required[0] = "endpoint_id"; required[1] = "task_id"; required[2] = "schema"; required[3] = "completed_at"; required_count = 4u;

@@ -172,12 +172,14 @@ function Test-StorageAdmission {
   }
   $admission=[scriptblock]::Create($probeStatements -join "`n")
   function Assert-AgentStorageStartup {
-    param($ExecutablePath,[switch]$LegacyBaseline,[switch]$LegacyScripts,[switch]$TargetReadsCas)
+    param($ExecutablePath,[switch]$LegacyBaseline,[switch]$LegacyScripts,[switch]$TargetReadsCas,[switch]$LegacyHistory)
     Check ($ExecutablePath -ceq 'installed.exe') 'installed_reader_owns_probe'
+    if($LegacyHistory){'history'}
     if($LegacyBaseline){'learning'}
     if($LegacyScripts){if($TargetReadsCas){'post'}else{'script'}}
   }
   $currentPath='installed.exe'
+  $currentIdentity=[pscustomobject]@{ProductVersion='3.2.801'}
   foreach($case in @(
     @('rollback','3.2.795','learning,script'), @('rollback','3.2.796','script'),
     @('rollback','3.2.797','script'), @('rollback','3.2.798-rc.1','script'),
@@ -187,6 +189,15 @@ function Test-StorageAdmission {
   )){
     $Operation,$TargetVersion,$expected=$case
     Check ((@(& $admission) -join ',') -ceq $expected) ('storage_admission_'+$Operation+'_'+$TargetVersion)
+  }
+  $currentIdentity.ProductVersion='3.2.802'
+  foreach($case in @(
+    @('rollback','3.2.795','learning,script,history'),@('rollback','3.2.800','post,history'),
+    @('rollback','3.2.801','history'),@('rollback','3.2.802-rc.1','history'),
+    @('rollback','3.2.802',''),@('upgrade','3.2.803',''),@('repair','3.2.802','')
+  )){
+    $Operation,$TargetVersion,$expected=$case
+    Check ((@(& $admission) -join ',') -ceq $expected) ('history_admission_'+$Operation+'_'+$TargetVersion)
   }
 }
 Test-StorageAdmission
@@ -205,7 +216,12 @@ foreach($statement in $main[0].Body.Statements) {
 Check ($stopStatements.Count -gt 0) 'runtime_stop_boundary_available'
 $stopBoundary=[scriptblock]::Create($stopStatements -join "`n")
 function Assert-AgentStorageStartup {
-  param($ExecutablePath,[switch]$LegacyBaseline,[switch]$LegacyScripts,[switch]$TargetReadsCas)
+  param($ExecutablePath,[switch]$LegacyBaseline,[switch]$LegacyScripts,[switch]$TargetReadsCas,[switch]$LegacyHistory)
+  if($LegacyHistory){
+    $script:probes++
+    if($script:probes -eq $failAt){throw 'fixture_legacy_history_incompatible'}
+    return
+  }
   if($LegacyScripts){
     $script:probes++
     if($script:probes -eq $failAt){throw 'fixture_legacy_script_incompatible'}
@@ -216,6 +232,7 @@ function Assert-AgentStorageStartup {
 }
 $legacyLearningRollback=$false
 $legacyScriptRollback=$false
+$legacyHistoryRollback=$false
 function Stop-AgentRuntime {
   param($Mode,$TaskName,$TaskPath,$WindowsServiceName,$ExecutablePath)
   $script:stopCalls++
@@ -249,6 +266,16 @@ foreach($failAt in @(1,2,3)){
   else{Check ($null -eq $failure -and $script:probes -eq 2) 'compatible_scripts_allow_rollback'}
 }
 $legacyScriptRollback=$false
+$legacyHistoryRollback=$true
+foreach($failAt in @(1,2,3)){
+  $script:stopCalls=0;$script:probes=0;$failure=$null
+  $journal=@{stop_intent=$false};$report=@{stage='drain'}
+  try{. $stopBoundary}catch{$failure=$_.Exception.Message}
+  Check ($script:stopCalls -eq [int]($failAt -gt 1) -and $journal.stop_intent -eq ($failAt -gt 1)) 'history_probe_stop_boundary'
+  if($failAt -lt 3){Check ($failure -ceq 'fixture_legacy_history_incompatible') 'block_history_before_replace'}
+  else{Check ($null -eq $failure -and $script:probes -eq 2) 'compatible_history_allows_rollback'}
+}
+$legacyHistoryRollback=$false
 
 # Run the actual whole recovery dispatch after an admission refusal. Any
 # lifecycle I/O is a test failure, including the old generic restart branch.
