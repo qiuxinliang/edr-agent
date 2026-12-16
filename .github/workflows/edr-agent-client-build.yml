@@ -275,6 +275,19 @@ jobs:
         run: |
           $tcf = (Join-Path $env:VCPKG_ROOT "scripts\buildsystems\vcpkg.cmake")
           if (-not (Test-Path -LiteralPath $tcf)) { throw "toolchain: $tcf" }
+          $provider = @()
+          if ($env:GITHUB_REF_NAME -ceq 'codex/win-3.2.805-etw-proc-session') {
+            $dependency = (Get-Content -LiteralPath 'dependencies.lock.json' -Raw | ConvertFrom-Json).sqlcipher
+            $source = Join-Path $env:RUNNER_TEMP "sqlcipher-$($dependency.sha256).tar.gz"
+            if ($dependency.sha256 -cnotmatch '^[a-f0-9]{64}$' -or $dependency.archive -cnotmatch '^https://files[.]pythonhosted[.]org/packages/[a-f0-9/]+/sqlcipher3-0[.]6[.]5[.]tar[.]gz$') {
+              throw 'Invalid pinned SQLCipher dependency'
+            }
+            Invoke-WebRequest -Uri $dependency.archive -OutFile $source -TimeoutSec 120 -MaximumRetryCount 2 -RetryIntervalSec 3
+            if ((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant() -cne $dependency.sha256) {
+              throw 'SQLCipher source SHA-256 mismatch'
+            }
+            $provider = @('-DEDR_WITH_SQLCIPHER=ON', "-DEDR_SQLCIPHER_ARCHIVE=$source", '-DEDR_WITH_ZSTD=ON')
+          }
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_TOOLCHAIN_FILE="$tcf" `
             "-DCMAKE_PREFIX_PATH=$env:VCPKG_INSTALLED_ROOT" `
@@ -287,6 +300,7 @@ jobs:
             -DEDR_WITH_INGEST_HTTPS_OPENSSL=ON `
             -DEDR_WITH_P0_RULES_OPENSSL=ON `
             -DEDR_REQUIRE_SQLITE=ON `
+            @provider `
             "-DVCPKG_INSTALLED_DIR=$env:GITHUB_WORKSPACE/vcpkg_installed" `
             -DEDR_WITH_YARA=ON `
             -DEDR_REQUIRE_YARA=ON `
