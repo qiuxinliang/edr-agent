@@ -55,6 +55,7 @@ int edr_p0_rule_ir_is_interesting_remote_port(uint32_t port) { abort(); }
 int edr_p0_rule_ir_is_interesting_process_name(const char *name) { abort(); }
 int edr_adaptive_collection_should_admit_record(const EdrBehaviorRecord *record) { abort(); }
 void edr_adaptive_collection_get_status(EdrAdaptiveCollectionStatus *status) { abort(); }
+void edr_sensor_interest_set_ordinary_history(int enabled) { (void)enabled; abort(); }
 void edr_sensor_interest_lazy_init(void) { abort(); }
 void edr_sensor_interest_get_status(EdrSensorInterestStatus *status) { abort(); }
 void edr_pmfe_on_process_lifecycle_hint(void) { abort(); }
