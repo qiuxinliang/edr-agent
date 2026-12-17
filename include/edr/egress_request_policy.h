@@ -18,7 +18,8 @@ typedef enum EdrEgressPurpose {
   EDR_EGRESS_UPGRADE_EVENT = 3,
   EDR_EGRESS_UPGRADE_LOG = 4,
   EDR_EGRESS_UPGRADE_DOWNLOAD = 5,
-  EDR_EGRESS_CASE_ORIGINAL = 6
+  EDR_EGRESS_CASE_ORIGINAL = 6,
+  EDR_EGRESS_FORENSIC_ARTIFACT = 7
 } EdrEgressPurpose;
 typedef struct EdrEgressTaskScope {
   char tenant_id[128], endpoint_id[128], command_id[128], task_id[129];

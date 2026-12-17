@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #ifdef EDR_HAVE_ZSTD
 #include <zstd.h>
@@ -35,12 +36,22 @@ int edr_egress_task_preflight(EdrEgressPurpose purpose, const char *command_id,
   if (out) memset(out, 0, sizeof(*out));
   if (purpose != EDR_EGRESS_UPGRADE_EVENT && purpose != EDR_EGRESS_UPGRADE_LOG &&
       purpose != EDR_EGRESS_UPGRADE_DOWNLOAD && purpose != EDR_EGRESS_ATTACK_SURFACE &&
-      purpose != EDR_EGRESS_CASE_ORIGINAL)
+      purpose != EDR_EGRESS_CASE_ORIGINAL && purpose != EDR_EGRESS_FORENSIC_ARTIFACT)
     return EDR_EGRESS_REQUEST_DENIED;
   EdrEgressTaskScopeLookup lookup=atomic_load(&task_scope_lookup);
   if (!command_id || !command_id[0] || !lookup) return EDR_EGRESS_REQUEST_DENIED;
   int rc = lookup(command_id, &scope);
   if (rc) return edr_egress_is_policy_hold(rc) ? rc : EDR_EGRESS_LOCAL_STATE_FAILURE;
+  if (purpose == EDR_EGRESS_FORENSIC_ARTIFACT) {
+    if (!scope.tenant_id[0] || !scope.endpoint_id[0] || strcmp(scope.command_id, command_id) ||
+        strcmp(scope.operation, "forensic_upload"))
+      return EDR_EGRESS_REQUEST_DENIED;
+    if (scope.execution_authorized != 1 ||
+        scope.execution_expires_unix_ms <= (int64_t)time(NULL) * 1000)
+      return EDR_EGRESS_AUTHORIZATION_EXPIRED;
+    if (out) *out = scope;
+    return 0;
+  }
   if (purpose == EDR_EGRESS_CASE_ORIGINAL) {
     if (!scope.tenant_id[0] || !scope.endpoint_id[0] || strcmp(scope.command_id, command_id) ||
         strcmp(scope.operation, "case_original") || !scope.case_alert_id[0] ||
@@ -73,19 +84,45 @@ int edr_egress_task_preflight(EdrEgressPurpose purpose, const char *command_id,
   if (out) *out = scope;
   return 0;
 }
+static int forensic_regular_file_size(const char *path, uint64_t *out_size) {
+  if (!path || !path[0] || !out_size) return -1;
+#ifdef _WIN32
+  struct _stat64 st;
+  if (_stat64(path, &st) != 0 || (st.st_mode & _S_IFMT) != _S_IFREG || st.st_size <= 0) return -1;
+  *out_size = (uint64_t)st.st_size;
+#else
+  struct stat st;
+  if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return -1;
+  *out_size = (uint64_t)st.st_size;
+#endif
+  return 0;
+}
+
 int edr_egress_upload_preflight(const char *command_id, const char *upload_id,
     const char *path, const char *sha256, uint64_t *expected_size) {
   if (expected_size) *expected_size = 0;
   EdrEgressTaskScope scope;
   int rc = edr_egress_task_preflight(EDR_EGRESS_UPGRADE_LOG, command_id, &scope);
+  if (!rc) {
+    EdrEgressUpgradeLogValidator validator=atomic_load(&upgrade_log_validator);
+    if (!validator || !upload_id || !path || !sha256 || strlen(sha256) != 64u)
+      return EDR_EGRESS_REQUEST_DENIED;
+    uint64_t size = 0;
+    rc = validator(&scope, upload_id, path, sha256, &size);
+    if (rc) return edr_egress_is_policy_hold(rc) ? rc : EDR_EGRESS_LOCAL_STATE_FAILURE;
+    if (!size || size > 1024u * 1024u) return EDR_EGRESS_REQUEST_DENIED;
+    if (expected_size) *expected_size = size;
+    return 0;
+  }
+  if (rc != EDR_EGRESS_REQUEST_DENIED) return rc;
+  rc = edr_egress_task_preflight(EDR_EGRESS_FORENSIC_ARTIFACT, command_id, &scope);
   if (rc) return rc;
-  EdrEgressUpgradeLogValidator validator=atomic_load(&upgrade_log_validator);
-  if (!validator || !upload_id || !path || !sha256 || strlen(sha256) != 64u)
-    return EDR_EGRESS_REQUEST_DENIED;
+  if (!upload_id || !upload_id[0] || !path || !path[0]) return EDR_EGRESS_REQUEST_DENIED;
+  if (sha256 && sha256[0] && strlen(sha256) != 64u) return EDR_EGRESS_REQUEST_DENIED;
   uint64_t size = 0;
-  rc = validator(&scope, upload_id, path, sha256, &size);
-  if (rc) return edr_egress_is_policy_hold(rc) ? rc : EDR_EGRESS_LOCAL_STATE_FAILURE;
-  if (!size || size > 1024u * 1024u) return EDR_EGRESS_REQUEST_DENIED;
+  if (forensic_regular_file_size(path, &size) != 0 || size > 64ULL * 1024ULL * 1024ULL) {
+    return EDR_EGRESS_REQUEST_DENIED;
+  }
   if (expected_size) *expected_size = size;
   return 0;
 }

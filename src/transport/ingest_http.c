@@ -6749,21 +6749,35 @@ static int case_original_post(const char *content_type,
 
 #include "case_original_transport.inc"
 
-static int upgrade_upload_acked(const char *response,const EdrEgressTaskScope *scope,char *key,size_t cap) {
-  cJSON *root=cJSON_Parse(response?response:"");
-  const cJSON *data=cJSON_GetObjectItemCaseSensitive(root,"data");
-  if(!cJSON_IsObject(data))data=root;
-  const cJSON *success=cJSON_GetObjectItemCaseSensitive(data,"success");
-  const cJSON *object=cJSON_GetObjectItemCaseSensitive(data,"minio_key");
-  const char *names[]={"tenant_id","endpoint_id","command_id","evidence_status"};
-  const char *values[]={scope->tenant_id,scope->endpoint_id,scope->command_id,"linked"};
-  int valid=cJSON_IsTrue(success) && cJSON_IsString(object) && object->valuestring[0] && key && strlen(object->valuestring)<cap;
-  for(size_t i=0;valid && i<4u;i++) {
-    const cJSON *v=cJSON_GetObjectItemCaseSensitive(data,names[i]);
-    valid=cJSON_IsString(v)&&!strcmp(v->valuestring,values[i]);
+static int upload_ack_matches(const char *response, const EdrEgressTaskScope *scope,
+                            char *key, size_t cap, int allow_not_applicable) {
+  cJSON *root = cJSON_Parse(response ? response : "");
+  const cJSON *data = cJSON_GetObjectItemCaseSensitive(root, "data");
+  if (!cJSON_IsObject(data)) data = root;
+  const cJSON *success = cJSON_GetObjectItemCaseSensitive(data, "success");
+  const cJSON *object = cJSON_GetObjectItemCaseSensitive(data, "minio_key");
+  const cJSON *ev_status = cJSON_GetObjectItemCaseSensitive(data, "evidence_status");
+  const char *names[] = {"tenant_id", "endpoint_id", "command_id"};
+  const char *values[] = {scope->tenant_id, scope->endpoint_id, scope->command_id};
+  int valid = cJSON_IsTrue(success) && cJSON_IsString(object) && object->valuestring[0] &&
+              key && strlen(object->valuestring) < cap && cJSON_IsString(ev_status) &&
+              (!strcmp(ev_status->valuestring, "linked") ||
+               (allow_not_applicable && !strcmp(ev_status->valuestring, "not_applicable")));
+  for (size_t i = 0; valid && i < 3u; i++) {
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(data, names[i]);
+    valid = cJSON_IsString(v) && !strcmp(v->valuestring, values[i]);
   }
-  if(valid)snprintf(key,cap,"%s",object->valuestring);
-  cJSON_Delete(root);return valid;
+  if (valid) snprintf(key, cap, "%s", object->valuestring);
+  cJSON_Delete(root);
+  return valid;
+}
+
+static int upgrade_upload_acked(const char *response, const EdrEgressTaskScope *scope, char *key, size_t cap) {
+  return upload_ack_matches(response, scope, key, cap, 0);
+}
+
+static int forensic_upload_acked(const char *response, const EdrEgressTaskScope *scope, char *key, size_t cap) {
+  return upload_ack_matches(response, scope, key, cap, 1);
 }
 
 int edr_ingest_http_upload_file_multipart_for_command(const char *command_id,
@@ -6798,7 +6812,14 @@ int edr_ingest_http_upload_file_multipart_for_command(const char *command_id,
   uint64_t expected_size=0;
   int admission=edr_egress_upload_preflight(command_id,upload_id,file_path,sha256_hex,&expected_size);
   EdrEgressTaskScope scope;
-  if(!admission)admission=edr_egress_task_preflight(EDR_EGRESS_UPGRADE_LOG,command_id,&scope);
+  int is_upgrade_log = 0;
+  if(!admission) {
+    if (edr_egress_task_preflight(EDR_EGRESS_UPGRADE_LOG, command_id, &scope) == 0) {
+      is_upgrade_log = 1;
+    } else {
+      admission = edr_egress_task_preflight(EDR_EGRESS_FORENSIC_ARTIFACT, command_id, &scope);
+    }
+  }
   if(!admission && (strcmp(scope.tenant_id,s_tenant) || strcmp(scope.endpoint_id,s_endpoint)))admission=EDR_EGRESS_REQUEST_DENIED;
   if(admission) {
     runtime_string_set(s_upload_status,sizeof(s_upload_status),"policy_held");
@@ -6821,7 +6842,8 @@ int edr_ingest_http_upload_file_multipart_for_command(const char *command_id,
   }
   sz = ftell(file);
   max_mb = upload_max_mb();
-  if (sz <= 0 || (uint64_t)sz != expected_size || (uint64_t)sz > 1048576u ||
+  if (sz <= 0 || (uint64_t)sz != expected_size ||
+      (is_upgrade_log && (uint64_t)sz > 1048576u) ||
       (unsigned long)sz > (unsigned long)max_mb * 1024ul * 1024ul) {
     fclose(file);
     runtime_string_set(s_upload_status, sizeof(s_upload_status), "failed_too_large");
@@ -6845,8 +6867,20 @@ int edr_ingest_http_upload_file_multipart_for_command(const char *command_id,
   if(fclose(file))snapshot_ok=0;
   if(!snapshot_ok){free(snapshot);return EDR_EGRESS_LOCAL_STATE_FAILURE;}
   char actual_sha[65];
-  if(edr_sha256_hex(snapshot,file_len,actual_sha) || !sha256_hex || strcmp(actual_sha,sha256_hex)) {
-    free(snapshot);runtime_failure("authorized upgrade log hash mismatch");return EDR_EGRESS_REQUEST_DENIED;
+  if (edr_sha256_hex(snapshot, file_len, actual_sha) != 0) {
+    free(snapshot);
+    return EDR_EGRESS_LOCAL_STATE_FAILURE;
+  }
+  if (is_upgrade_log) {
+    if (!sha256_hex || strcmp(actual_sha, sha256_hex) != 0) {
+      free(snapshot);
+      runtime_failure("authorized upgrade log hash mismatch");
+      return EDR_EGRESS_REQUEST_DENIED;
+    }
+  } else if (sha256_hex && sha256_hex[0] && strcmp(actual_sha, sha256_hex) != 0) {
+    free(snapshot);
+    runtime_failure("forensic artifact hash mismatch");
+    return EDR_EGRESS_REQUEST_DENIED;
   }
   admission=edr_egress_upload_preflight(command_id,upload_id,file_path,actual_sha,&expected_size);
   if(admission || expected_size!=file_len) {free(snapshot);return admission?admission:EDR_EGRESS_REQUEST_DENIED;}
@@ -6856,9 +6890,10 @@ int edr_ingest_http_upload_file_multipart_for_command(const char *command_id,
     runtime_string_set(s_upload_status, sizeof(s_upload_status), "uploading_h2");
     resp[0] = '\0';
     rc = curl_upload_multipart_file(command_id, upload_id, file_path, snapshot, file_len,
-	                                sha256_hex ? sha256_hex : "", resp, sizeof(resp));
-    if (rc == 0 && !upgrade_upload_acked(resp,&scope,out_minio_key,out_minio_key_cap)) {
-      free(snapshot);runtime_failure("upgrade log application ACK missing or mismatched");
+	                                actual_sha, resp, sizeof(resp));
+    if (rc == 0 && !(is_upgrade_log ? upgrade_upload_acked(resp, &scope, out_minio_key, out_minio_key_cap)
+                                    : forensic_upload_acked(resp, &scope, out_minio_key, out_minio_key_cap))) {
+      free(snapshot);runtime_failure("upload application ACK missing or mismatched");
       return EDR_EGRESS_OUTCOME_UNKNOWN;
     }
     if (rc == 0) {
@@ -6938,8 +6973,9 @@ int edr_ingest_http_upload_file_multipart_for_command(const char *command_id,
                                         pre, strlen(pre), snapshot, file_len,
                                         post, strlen(post), multipart_sha256,
                                         resp, sizeof(resp));
-  if (rc == 0 && !upgrade_upload_acked(resp,&scope,out_minio_key,out_minio_key_cap)) {
-    runtime_failure("upgrade log application ACK missing or mismatched");rc=EDR_EGRESS_OUTCOME_UNKNOWN;
+  if (rc == 0 && !(is_upgrade_log ? upgrade_upload_acked(resp, &scope, out_minio_key, out_minio_key_cap)
+                                  : forensic_upload_acked(resp, &scope, out_minio_key, out_minio_key_cap))) {
+    runtime_failure("upload application ACK missing or mismatched");rc=EDR_EGRESS_OUTCOME_UNKNOWN;
   }
   if (rc == 0) {
     note_http_request_success();

@@ -1185,6 +1185,34 @@ static int fair_command_result_batch(void) {
   return 0;
 }
 
+static void forensic_upload_scope_tests(void) {
+  edr_egress_set_task_scope_lookup(edr_command_state_task_scope);
+  EdrEgressTaskScope scope;
+  const char *velo_payload = "{\"scope\":\"inspect_process\",\"limit\":50}";
+  EdrSoarCommandMeta m = task("cmd-velo-scope", "velo_query");
+  CHECK(edr_command_state_store_inbox("cmd-velo-scope", "velo_query",
+      (const uint8_t *)velo_payload, strlen(velo_payload), &m) == 0);
+  CHECK(edr_command_state_task_scope("cmd-velo-scope", &scope) == 0);
+  CHECK(!strcmp(scope.operation, "forensic_upload"));
+  CHECK(!strcmp(scope.command_id, "cmd-velo-scope"));
+  CHECK(edr_egress_task_preflight(EDR_EGRESS_FORENSIC_ARTIFACT, "cmd-velo-scope", &scope) == 0);
+  CHECK(edr_egress_task_preflight(EDR_EGRESS_UPGRADE_LOG, "cmd-velo-scope", &scope) == EDR_EGRESS_REQUEST_DENIED);
+  edr_command_state_delete_inbox("cmd-velo-scope");
+
+  EdrSoarCommandMeta m_exp = task("cmd-velo-expired", "collect_forensic");
+  m_exp.result_authorization.expires_unix_ms = 1;
+  CHECK(edr_command_state_store_inbox("cmd-velo-expired", "collect_forensic",
+      (const uint8_t *)velo_payload, strlen(velo_payload), &m_exp) == 0);
+  CHECK(edr_command_state_task_scope("cmd-velo-expired", &scope) == EDR_EGRESS_AUTHORIZATION_EXPIRED);
+  edr_command_state_delete_inbox("cmd-velo-expired");
+
+  EdrSoarCommandMeta m_other = task("cmd-nonforensic", "kill_process");
+  CHECK(edr_command_state_store_inbox("cmd-nonforensic", "kill_process",
+      (const uint8_t *)"{\"pid\":1}", 9, &m_other) == 0);
+  CHECK(edr_command_state_task_scope("cmd-nonforensic", &scope) == EDR_EGRESS_REQUEST_DENIED);
+  edr_command_state_delete_inbox("cmd-nonforensic");
+}
+
 int main(int argc, char **argv) {
   if(argc==2 && !strcmp(argv[1],"--fair-result-batch"))return fair_command_result_batch();
   if(argc==2 && !strcmp(argv[1],"--alert-window")) {
@@ -1373,6 +1401,7 @@ int main(int argc, char **argv) {
   local_ransom_purpose_tests();
   download_authority_tests();
   parent_context_result_tests();
+  forensic_upload_scope_tests();
   puts("PASS: admitted task scope, exact terminal, durable retry, expiry, session binding, attachment denial");
   return 0;
 }

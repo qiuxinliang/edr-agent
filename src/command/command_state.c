@@ -2030,6 +2030,21 @@ static int command_inbox_read_file(const char *path, EdrCommandInboxRecord *out)
   return 0;
 }
 
+static int is_forensic_upload_command_type(const char *t) {
+  static const char *const kAllowed[] = {
+    "velo_query", "RTR_VELO_QUERY", "host_process_tree", "process_snapshot",
+    "RTR_PROCESS_SNAPSHOT", "collect_forensic", "forensic", "deep_forensic",
+    "targeted_forensic", "forensic_targeted", "memory_dump", "memdump",
+    "rtr_get_file", "RTR_GET_FILE", "eventlog", "eventlog_view",
+    "rtr_eventlog", "RTR_EVENTLOG", "yara_scan", "pmfe_scan"
+  };
+  if (!t || !t[0]) return 0;
+  for (size_t i = 0; i < sizeof(kAllowed) / sizeof(kAllowed[0]); ++i) {
+    if (!strcmp(t, kAllowed[i])) return 1;
+  }
+  return 0;
+}
+
 static int scope_string(const cJSON *root,const char *name,char *out,size_t cap) {
   const cJSON *v=cJSON_GetObjectItemCaseSensitive(root,name);
   if(!cJSON_IsString(v) || !v->valuestring || !v->valuestring[0] || strlen(v->valuestring)>=cap)return 0;
@@ -2046,6 +2061,32 @@ int edr_command_state_task_scope(const char *command_id,EdrEgressTaskScope *out)
   state_lock_release(lock);
   if(rc)return rc<0 && saved_errno==ENOENT ? EDR_EGRESS_REQUEST_DENIED : EDR_EGRESS_LOCAL_STATE_FAILURE;
   const EdrCommandResultAuthorization *a=&inbox.meta.result_authorization;
+  if (is_forensic_upload_command_type(inbox.command_type)) {
+    int64_t now = task_authority_now_ms();
+    int valid = !strcmp(inbox.command_id, command_id) &&
+                !strcmp(a->command_id, command_id) &&
+                is_forensic_upload_command_type(a->command_type) &&
+                a->tenant_id[0] && a->endpoint_id[0] && a->expires_unix_ms > 0;
+    rc = EDR_EGRESS_REQUEST_DENIED;
+    if (!valid) {
+      rc = EDR_EGRESS_REQUEST_DENIED;
+    } else if (now < 0) {
+      rc = EDR_EGRESS_LOCAL_STATE_FAILURE;
+    } else if (a->expires_unix_ms <= now) {
+      rc = EDR_EGRESS_AUTHORIZATION_EXPIRED;
+    } else {
+      snprintf(out->operation, sizeof(out->operation), "forensic_upload");
+      snprintf(out->command_id, sizeof(out->command_id), "%s", command_id);
+      snprintf(out->tenant_id, sizeof(out->tenant_id), "%s", a->tenant_id);
+      snprintf(out->endpoint_id, sizeof(out->endpoint_id), "%s", a->endpoint_id);
+      out->execution_issued_unix_ms = inbox.meta.issued_at_unix_ms;
+      out->execution_expires_unix_ms = a->expires_unix_ms;
+      out->execution_authorized = 1;
+      rc = 0;
+    }
+    edr_command_state_free_inbox_record(&inbox);
+    return rc;
+  }
   if (!strcmp(inbox.command_type, "collect_case_original_v1")) {
     cJSON *payload = edr_egress_parse_purpose_object(inbox.payload, inbox.payload_len);
     EdrCaseOriginal original;
