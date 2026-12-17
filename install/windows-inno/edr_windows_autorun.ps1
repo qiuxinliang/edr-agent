@@ -385,7 +385,13 @@ namespace FDSecurity {
       "EDR_FORENSIC_PREFETCH_RETRY_SEC",
       "EDR_FORENSIC_COLLECTOR_AUTOFETCH",
       "EDR_FORENSIC_ADAPTER_MANIFEST_URL",
-      "EDR_FORENSIC_COLLECTOR_MANIFEST_URL")) {
+      "EDR_FORENSIC_COLLECTOR_MANIFEST_URL",
+      "EDR_ORDINARY_HISTORY",
+      "EDR_ORDINARY_HISTORY_ENGINE",
+      "EDR_EVIDENCE_OWNER_RANGES",
+      "EDR_EVIDENCE_FIELD_ENCRYPT",
+      "EDR_P0_POST_SCRIPT_CAS",
+      "EDR_BASELINE_SIDECAR_ENCRYPT")) {
     `$machineValue = [Environment]::GetEnvironmentVariable(`$envName, "Machine")
     if (-not [string]::IsNullOrWhiteSpace(`$machineValue)) {
       [Environment]::SetEnvironmentVariable(`$envName, `$machineValue, "Process")
@@ -458,7 +464,13 @@ if ($Action -eq "Remove") {
       "EDR_VELOCIRAPTOR_BIN",
       "EDR_FORENSIC_COLLECTOR_AUTOFETCH",
       "EDR_FORENSIC_ADAPTER_MANIFEST_URL",
-      "EDR_FORENSIC_COLLECTOR_MANIFEST_URL")) {
+      "EDR_FORENSIC_COLLECTOR_MANIFEST_URL",
+      "EDR_ORDINARY_HISTORY",
+      "EDR_ORDINARY_HISTORY_ENGINE",
+      "EDR_EVIDENCE_OWNER_RANGES",
+      "EDR_EVIDENCE_FIELD_ENCRYPT",
+      "EDR_P0_POST_SCRIPT_CAS",
+      "EDR_BASELINE_SIDECAR_ENCRYPT")) {
     try { [Environment]::SetEnvironmentVariable($n, $null, "Machine") } catch {}
   }
   exit 0

@@ -1607,6 +1607,136 @@ static void test_linux_syscall_evidence_keeps_unknown_distinct(void) {
   assert(!edr_behavior_is_injection_evidence(&record));
 }
 
+static void test_settingbackup_noise_and_security_boundaries(void) {
+  EdrEventSlot slot;
+  EdrBehaviorRecord r;
+  test_setenv("EDR_RANSOM_CANARY_PATH",
+              "C:\\Users\\alice\\AppData\\Local\\Microsoft\\Windows\\SettingBackup\\canary.dat");
+  for (int i = 0; i < 60; ++i) {
+    char payload[1024];
+    snprintf(payload, sizeof(payload),
+             "ETW1\nprov=kfile\npid=59920\nprocess_start_key=9920\n"
+             "process_creation_filetime_100ns=134238120000000000\n"
+             "img=C:\\Windows\\System32\\dllhost.exe\n"
+             "file=C:\\Users\\alice\\AppData\\Local\\Microsoft\\Windows\\SettingBackup\\item_%d.dat\n",
+             i);
+    fill_slot(&slot, EDR_EVENT_FILE_WRITE, payload);
+    slot.timestamp_ns += (uint64_t)i * 1000000ULL;
+    edr_behavior_from_slot(&slot, &r);
+    assert(edr_behavior_file_activity_priority(&r) == 1);
+    assert(r.ransom_admission_promoted == 0u);
+    r.file_actor_generation_validated = 1u;
+    edr_behavior_enrich_file_activity(&r);
+    assert(strstr(r.script_snippet, "low_value_ransom_process=1") != NULL);
+    assert(strstr(r.script_snippet, "ransom_counter=1") == NULL);
+    assert(r.priority == 1u);
+  }
+
+  /* Negative security cases must NOT be treated as SettingBackup noise. */
+  memset(&r, 0, sizeof(r));
+  r.type = EDR_EVENT_FILE_WRITE;
+  r.priority = 1u;
+  snprintf(r.exe_path, sizeof(r.exe_path), "C:\\Windows\\System32\\dllhost.exe");
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Users\\alice\\AppData\\Local\\Microsoft\\Windows\\SettingBackup\\evil.ps1");
+  assert(!edr_windows_is_dllhost_settingbackup_noise(&r, r.file_path));
+  r.type = EDR_EVENT_FILE_RENAME;
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Users\\alice\\AppData\\Local\\Microsoft\\Windows\\SettingBackup\\locked.enc");
+  assert(!edr_windows_is_dllhost_settingbackup_noise(&r, r.file_path));
+  r.type = EDR_EVENT_FILE_WRITE;
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Users\\alice\\AppData\\Local\\Microsoft\\Windows\\SettingBackup\\plain.dat");
+  r.exe_path[0] = '\0';
+  assert(!edr_windows_is_dllhost_settingbackup_noise(&r, r.file_path));
+  snprintf(r.exe_path, sizeof(r.exe_path), "C:\\evil\\Windows\\System32\\dllhost.exe");
+  assert(!edr_windows_is_dllhost_settingbackup_noise(&r, r.file_path));
+  snprintf(r.exe_path, sizeof(r.exe_path), "C:\\Windows\\System32\\dllhost.exe");
+  snprintf(r.detection_context, sizeof(r.detection_context), "{\"confidence\":0.95}");
+  assert(!edr_windows_is_dllhost_settingbackup_noise(&r, r.file_path));
+
+  /* Canary under SettingBackup still triggers priority=0 and deterministic canary. */
+  fill_slot(&slot, EDR_EVENT_FILE_WRITE,
+            "ETW1\nprov=kfile\npid=59920\nprocess_start_key=9920\n"
+            "process_creation_filetime_100ns=134238120000000000\n"
+            "img=C:\\Windows\\System32\\dllhost.exe\n"
+            "file=C:\\Users\\alice\\AppData\\Local\\Microsoft\\Windows\\SettingBackup\\canary.dat\n");
+  edr_behavior_from_slot(&slot, &r);
+  assert(edr_behavior_file_activity_priority(&r) == 0);
+  assert(r.ransom_admission_promoted == 0u);
+  enrich_slot_fixture(&slot, &r);
+  assert(strstr(r.script_snippet, "ransom_canary=1") != NULL);
+  assert(r.priority == 0u);
+  test_unsetenv("EDR_RANSOM_CANARY_PATH");
+
+  /* Collector bus promotion does not leak priority=0 into unverified-actor records. */
+  fill_slot(&slot, EDR_EVENT_FILE_WRITE,
+            "ETW1\nprov=kfile\npid=59921\nprocess_start_key=9921\n"
+            "img=C:\\Tools\\burst.exe\nfile=C:\\Tools\\a.dat\n");
+  slot.priority = 0u;
+  slot.p0_critical = 1u;
+  slot.ransom_admission_promoted = 1u;
+  edr_behavior_from_slot(&slot, &r);
+  assert(r.ransom_admission_promoted == 1u);
+  assert(r.priority == 1u);
+}
+
+static void test_ransom_admission_semantic_burst_budget(void) {
+  EdrEventSlot slot;
+  EdrBehaviorRecord r;
+  int p0_bus_slots = 0;
+  int coalesced_priority_one = 0;
+  int transition_priority_zero = 0;
+  for (int i = 0; i < 1000; ++i) {
+    char payload[1024];
+    snprintf(payload, sizeof(payload),
+             "ETW1\nprov=kfile\npid=59925\nprocess_start_key=9925\n"
+             "process_creation_filetime_100ns=134238120000000000\n"
+             "img=C:\\Tools\\unsampled_flood.exe\n"
+             "file=C:\\Tools\\unsampled\\f_%04d.dat\n", i);
+    fill_slot(&slot, EDR_EVENT_FILE_WRITE, payload);
+    slot.timestamp_ns += (uint64_t)i * 100000ULL;
+    edr_behavior_from_slot(&slot, &r);
+    int prio = edr_behavior_file_activity_priority(&r);
+    if (prio == 0) {
+      p0_bus_slots++;
+      slot.priority = 0u;
+      slot.p0_critical = 1u;
+      slot.ransom_admission_promoted = r.ransom_admission_promoted;
+    }
+    enrich_slot_fixture(&slot, &r);
+    if (strstr(r.script_snippet, "ransom_counter=1")) {
+      assert(r.priority == 0u);
+      transition_priority_zero++;
+    } else if (i >= 19) {
+      assert(r.priority == 1u);
+      coalesced_priority_one++;
+    }
+  }
+  /* First 450 burst slots + bounded checkpoints (<= 32) instead of 981 unbounded. */
+  assert(p0_bus_slots > 440 && p0_bus_slots <= 500);
+  assert(transition_priority_zero >= 1 && transition_priority_zero <= 3);
+  assert(coalesced_priority_one > 900);
+
+  /* Post-budget rename & note semantics retain dedicated bounded P0 quotas. */
+  fill_slot(&slot, EDR_EVENT_FILE_RENAME,
+            "ETW1\nprov=kfile\npid=59925\nprocess_start_key=9925\n"
+            "img=C:\\Tools\\unsampled_flood.exe\n"
+            "old_file=C:\\Tools\\unsampled\\f_0001.dat\n"
+            "file=C:\\Tools\\unsampled\\f_0001.dat.locked\n");
+  slot.timestamp_ns += 200000000LL;
+  edr_behavior_from_slot(&slot, &r);
+  assert(edr_behavior_file_activity_priority(&r) == 0);
+
+  fill_slot(&slot, EDR_EVENT_FILE_WRITE,
+            "ETW1\nprov=kfile\npid=59925\nprocess_start_key=9925\n"
+            "img=C:\\Tools\\unsampled_flood.exe\n"
+            "file=C:\\Tools\\unsampled\\HOW_TO_DECRYPT.txt\n");
+  slot.timestamp_ns += 200000000LL;
+  edr_behavior_from_slot(&slot, &r);
+  assert(edr_behavior_file_activity_priority(&r) == 0);
+}
+
 int main(void) {
   test_linux_syscall_evidence_keeps_unknown_distinct();
   test_ransom_admission_snapshot_is_internal_only();
@@ -1650,6 +1780,8 @@ int main(void) {
   test_kernel_file_read_generation_bridge();
   test_windows_image_resolution_and_4688_identity();
   test_source_truncation_withholds_and_names_rule_fields();
+  test_settingbackup_noise_and_security_boundaries();
+  test_ransom_admission_semantic_burst_budget();
   puts("detection_sensor_bridge ok");
   return 0;
 }

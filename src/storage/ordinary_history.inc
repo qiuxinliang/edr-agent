@@ -201,8 +201,9 @@ static void ordinary_history_maybe_flush_tx_locked(void) {
 }
 
 static int ordinary_history_enabled(void) {
-  const char *v = getenv("EDR_ORDINARY_HISTORY");
-  return v && strcmp(v, "1") == 0;
+  return cache_opt_bool("EDR_ORDINARY_HISTORY",
+                        s_storage_opts.ordinary_history,
+                        s_storage_opts.ordinary_history_configured, 0);
 }
 
 static void ordinary_history_close_locked(void) {
@@ -360,8 +361,9 @@ static uint64_t ordinary_history_size(const char *suffix) {
 
 #ifdef EDR_DUAL_HISTORY
 static int ordinary_history_dual_encryption(void) {
-  const char *crypto = getenv("EDR_EVIDENCE_FIELD_ENCRYPT");
-  return crypto && !strcmp(crypto, "1");
+  return cache_opt_bool("EDR_EVIDENCE_FIELD_ENCRYPT",
+                        s_storage_opts.evidence_field_encrypt,
+                        s_storage_opts.evidence_field_encrypt_configured, 0);
 }
 
 static int ordinary_history_dual_room(const char *path) {
@@ -373,7 +375,7 @@ static int ordinary_history_dual_room(const char *path) {
  * The writer still performs its complete checks before admitting any event. */
 static int ordinary_history_new_dual_pair(void) {
 #ifdef EDR_DUAL_HISTORY
-  const char *mode = getenv("EDR_ORDINARY_HISTORY_ENGINE");
+  const char *mode = cache_opt_history_engine();
   const char *external = getenv("EDR_EVIDENCE_FIELD_KEY_HEX");
   if (!ordinary_history_enabled() || !mode || strcmp(mode, "dual") ||
       !ordinary_history_dual_encryption() || (external && *external)) return 0;
@@ -395,7 +397,7 @@ static int ordinary_history_new_dual_pair(void) {
 
 static int ordinary_history_select_locked(int writable) {
   ordinary_history_set_path_locked();
-  const char *mode = getenv("EDR_ORDINARY_HISTORY_ENGINE");
+  const char *mode = cache_opt_history_engine();
   s_ordinary_history.dual = mode && !strcmp(mode, "dual");
   if (mode && *mode && !s_ordinary_history.dual && strcmp(mode, "sqlite"))
     return ordinary_history_block_locked("history_engine_unsupported");

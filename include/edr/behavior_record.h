@@ -116,6 +116,7 @@ typedef struct {
   uint8_t linux_audit_mutation : 2;
   uint8_t linux_canary_mutation : 2;
   uint8_t linux_canary_old_path : 1;
+  uint8_t ransom_admission_promoted : 1;
 #ifdef __linux__
   EdrLinuxAuditUserObservation linux_audit_users;
   uint64_t linux_audit_parent_start_key;

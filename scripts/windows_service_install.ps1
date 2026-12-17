@@ -324,7 +324,13 @@ function Uninstall-AgentService {
       "EDR_SELF_PROTECT_PIDFILE",
       "EDR_ISOLATE_STAMP_PATH",
       "EDR_ISOLATE_HOOK",
-      "EDR_CMD_ENABLED"
+      "EDR_CMD_ENABLED",
+      "EDR_ORDINARY_HISTORY",
+      "EDR_ORDINARY_HISTORY_ENGINE",
+      "EDR_EVIDENCE_OWNER_RANGES",
+      "EDR_EVIDENCE_FIELD_ENCRYPT",
+      "EDR_P0_POST_SCRIPT_CAS",
+      "EDR_BASELINE_SIDECAR_ENCRYPT"
     )) {
     Remove-MachineEnv $name
   }

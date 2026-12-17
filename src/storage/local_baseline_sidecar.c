@@ -52,6 +52,9 @@ static int64_t baseline_now_ns(void) {
   return (int64_t)time(NULL) * 1000000000LL;
 }
 
+static uint8_t s_rt_sidecar_encrypt_cfg = 0u;
+static uint8_t s_rt_sidecar_encrypt_configured = 0u;
+
 #ifdef EDR_HAVE_SQLITE
 static const char kSidecarEncMagic[8] = {'E', 'D', 'R', 'B', 'E', 'N', 'C', '1'};
 static int sidecar_hex_val(char c) {
@@ -66,7 +69,11 @@ static void sidecar_init_crypto(EdrLocalBaselineSidecar *sc, const char *db_path
   memset(sc->enc_key, 0, sizeof(sc->enc_key));
   const char *hex = getenv("EDR_BASELINE_KEY_HEX");
   const char *enc_flag = getenv("EDR_BASELINE_SIDECAR_ENCRYPT");
-  sc->alert_requires_crypto = (hex && hex[0]) || (enc_flag && !strcmp(enc_flag, "1"));
+  int env_enc_set = enc_flag && enc_flag[0] != '\0';
+  int want_enc = env_enc_set
+      ? (strcmp(enc_flag, "1") == 0)
+      : (s_rt_sidecar_encrypt_configured ? (s_rt_sidecar_encrypt_cfg != 0u) : 0);
+  sc->alert_requires_crypto = (hex && hex[0]) || want_enc;
 #ifdef EDR_BASELINE_HAVE_AES_GCM
   if (hex && strlen(hex) == 64u) {
     int ok = 1;
@@ -85,7 +92,7 @@ static void sidecar_init_crypto(EdrLocalBaselineSidecar *sc, const char *db_path
     }
     memset(sc->enc_key, 0, sizeof(sc->enc_key));
   }
-  if (enc_flag && strcmp(enc_flag, "1") == 0 && db_path && db_path[0]) {
+  if (want_enc && db_path && db_path[0]) {
 #ifdef _WIN32
     char dpapi_path[640];
     snprintf(dpapi_path, sizeof(dpapi_path), "%s.key.dpapi", db_path);
@@ -962,6 +969,8 @@ void edr_local_baseline_runtime_apply_config(const EdrConfig *cfg) {
   s_rt_maintenance_until_ms = cfg->local_baseline.maintenance_until_unix_ms;
   snprintf(s_rt_trusted_publishers, sizeof(s_rt_trusted_publishers), "%s",
            cfg->local_baseline.trusted_publishers);
+  s_rt_sidecar_encrypt_cfg = cfg->offline.storage.baseline_sidecar_encrypt ? 1u : 0u;
+  s_rt_sidecar_encrypt_configured = cfg->offline.storage.baseline_sidecar_encrypt_configured ? 1u : 0u;
   RT_UNLOCK();
 }
 
@@ -1063,33 +1072,66 @@ static void derive_sidecar_path(const char *evidence_cache_path, char *out, size
   snprintf(out + dir_len, out_cap - dir_len, "local_baseline.db");
 }
 
-int edr_baseline_legacy_preflight(const char *evidence_cache_path) {
+static int sidecar_path_exists(const char *path) {
+  if (!path || !path[0]) return -1;
+#ifdef _WIN32
+  DWORD attr = GetFileAttributesA(path);
+  if (attr == INVALID_FILE_ATTRIBUTES) {
+    DWORD err = GetLastError();
+    return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? 0 : -1;
+  }
+  if (attr & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) return -1;
+  return 1;
+#else
+  struct stat st;
+  if (lstat(path, &st)) return errno == ENOENT ? 0 : -1;
+  return S_ISREG(st.st_mode) ? 1 : -1;
+#endif
+}
+
+int edr_baseline_legacy_preflight_with_options(const char *evidence_cache_path,
+                                               const EdrOfflineStorageOptions *opts) {
 #ifndef EDR_HAVE_SQLITE
   (void)evidence_cache_path;
+  (void)opts;
   return -1;
 #else
   char path[1024];
+  char aux[1040];
   if (evidence_cache_path && strlen(evidence_cache_path) + sizeof("local_baseline.db") > sizeof(path))
     return -1;
   derive_sidecar_path(evidence_cache_path, path, sizeof(path));
   const char *hex = getenv("EDR_BASELINE_KEY_HEX");
   const char *flag = getenv("EDR_BASELINE_SIDECAR_ENCRYPT");
-  if ((hex && hex[0]) || (flag && !strcmp(flag, "1"))) return 1;
-#ifdef _WIN32
-  DWORD attr = GetFileAttributesA(path);
-  if (attr == INVALID_FILE_ATTRIBUTES)
-    return GetLastError() == ERROR_FILE_NOT_FOUND ? 0 : -1;
-  if (attr & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) return -1;
-#else
-  struct stat st;
-  if (lstat(path, &st)) return errno == ENOENT ? 0 : -1;
-  if (!S_ISREG(st.st_mode)) return -1;
-#endif
+  int want_enc = (hex && hex[0]) ||
+      ((flag && flag[0]) ? !strcmp(flag, "1") : (opts && opts->baseline_sidecar_encrypt));
+  if (want_enc) return 1;
+  if (snprintf(aux, sizeof(aux), "%s.key.dpapi", path) < 0 ||
+      strlen(path) + sizeof(".key.dpapi") > sizeof(aux)) {
+    return -1;
+  }
+  int dpapi_state = sidecar_path_exists(aux);
+  if (dpapi_state < 0) return -1;
+  if (dpapi_state > 0) return 1;
+
+  int db_state = sidecar_path_exists(path);
+  if (db_state < 0) return -1;
+  if (db_state == 0) {
+    static const char *const kDetached[] = {"-wal", "-journal"};
+    for (size_t i = 0; i < sizeof(kDetached) / sizeof(kDetached[0]); ++i) {
+      if (snprintf(aux, sizeof(aux), "%s%s", path, kDetached[i]) < 0 ||
+          sidecar_path_exists(aux) != 0) {
+        return -1;
+      }
+    }
+    return 0;
+  }
   /* Use the live WAL. Never run schema initialization or provision a key here. */
   sqlite3 *db = NULL;
   sqlite3_stmt *stmt = NULL;
   int rc = -1;
   if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+      sqlite3_exec(db, "PRAGMA query_only=ON;", NULL, NULL, NULL) == SQLITE_OK &&
       sqlite3_prepare_v2(db, "SELECT engine_blob,anchor_hash FROM baseline_checkpoint WHERE id=1",
                          -1, &stmt, NULL) == SQLITE_OK) {
     int step = sqlite3_step(stmt);
@@ -1111,9 +1153,39 @@ int edr_baseline_legacy_preflight(const char *evidence_cache_path) {
     }
   }
   sqlite3_finalize(stmt);
+  stmt = NULL;
+  if (rc == 0 && db) {
+    int has_alerts = 0;
+    if (sqlite3_prepare_v2(db,
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='baseline_alert_v1')",
+            -1, &stmt, NULL) != SQLITE_OK ||
+        sqlite3_step(stmt) != SQLITE_ROW) {
+      rc = -1;
+    } else {
+      has_alerts = sqlite3_column_int(stmt, 0) != 0;
+    }
+    sqlite3_finalize(stmt);
+    stmt = NULL;
+    if (rc == 0 && has_alerts) {
+      if (sqlite3_prepare_v2(db,
+              "SELECT EXISTS(SELECT 1 FROM baseline_alert_v1 WHERE typeof(evaluation)='blob' "
+              "AND length(evaluation)>=8 AND substr(evaluation,1,8)=CAST('EDRBENC1' AS BLOB))",
+              -1, &stmt, NULL) != SQLITE_OK ||
+          sqlite3_step(stmt) != SQLITE_ROW) {
+        rc = -1;
+      } else if (sqlite3_column_int(stmt, 0) != 0) {
+        rc = 1;
+      }
+      sqlite3_finalize(stmt);
+    }
+  }
   if (db) sqlite3_close(db);
   return rc;
 #endif
+}
+
+int edr_baseline_legacy_preflight(const char *evidence_cache_path) {
+  return edr_baseline_legacy_preflight_with_options(evidence_cache_path, NULL);
 }
 
 int edr_local_baseline_runtime_init(const char *evidence_cache_path,

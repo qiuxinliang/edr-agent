@@ -399,6 +399,24 @@ static uint64_t s_metric_retry_after_ns;
 static CandidateDedupeSlot s_candidate_dedupe[EDR_EVIDENCE_CANDIDATE_DEDUP_SLOTS];
 static OrdinaryAggregateSlot s_ordinary_agg[EDR_EVIDENCE_AGG_SLOTS];
 static EdrEvidenceCachePolicy s_cache_policy = EDR_EVIDENCE_CACHE_POLICY_DEFAULT;
+static EdrOfflineStorageOptions s_storage_opts = EDR_OFFLINE_STORAGE_OPTIONS_DEFAULT;
+
+static int cache_opt_bool(const char *env_name, bool cfg_val, bool cfg_set, int fallback) {
+  const char *v = env_name ? getenv(env_name) : NULL;
+  if (v && v[0]) return strcmp(v, "1") == 0;
+  if (cfg_set) return cfg_val ? 1 : 0;
+  return fallback;
+}
+
+static const char *cache_opt_history_engine(void) {
+  const char *v = getenv("EDR_ORDINARY_HISTORY_ENGINE");
+  if (v && v[0]) return v;
+  if (s_storage_opts.ordinary_history_engine_configured &&
+      s_storage_opts.ordinary_history_engine[0]) {
+    return s_storage_opts.ordinary_history_engine;
+  }
+  return NULL;
+}
 #define EDR_DNS_RESOLUTION_SLOTS 2048u
 #define EDR_DNS_RESOLUTION_TTL_NS (600LL * 1000000000LL)
 typedef struct {
@@ -1183,6 +1201,7 @@ static int evidence_generation_is_elevated_locked(const EdrBehaviorRecord *r, in
 }
 
 #define EDR_PROCESS_FLOOD_BUCKETS 64u
+#define EDR_PROCESS_FLOOD_PENDING_CAP 8u
 typedef struct {
   int used;
   int64_t minute;
@@ -1192,13 +1211,20 @@ typedef struct {
   char tenant_id[64];
   char endpoint_id[64];
   uint32_t count;
+  uint32_t threshold_per_min;
+  uint64_t dropped_in_minute;
+  int64_t last_drop_ns;
+  char last_event_id[64];
+  char process_name[128];
+  char process_path[260];
   int alerted;
 } ProcessFloodBucket;
 
 static ProcessFloodBucket s_process_flood_buckets[EDR_PROCESS_FLOOD_BUCKETS];
 static uint32_t s_process_flood_next;
-static EdrTelemetryFloodAlert s_process_flood_pending;
-static int s_process_flood_pending_ready;
+static EdrTelemetryFloodAlert s_process_flood_pending[EDR_PROCESS_FLOOD_PENDING_CAP];
+static uint32_t s_process_flood_pending_head;
+static uint32_t s_process_flood_pending_count;
 static EdrTelemetryFloodCallback s_process_flood_cb = NULL;
 static void *s_process_flood_user = NULL;
 
@@ -1214,15 +1240,51 @@ static void process_flood_reset_locked(void) {
   s_elevated_generations_next = 0u;
   memset(s_process_flood_buckets, 0, sizeof(s_process_flood_buckets));
   s_process_flood_next = 0u;
-  memset(&s_process_flood_pending, 0, sizeof(s_process_flood_pending));
-  s_process_flood_pending_ready = 0;
+  memset(s_process_flood_pending, 0, sizeof(s_process_flood_pending));
+  s_process_flood_pending_head = 0u;
+  s_process_flood_pending_count = 0u;
+}
+
+static void process_flood_enqueue_locked(const EdrTelemetryFloodAlert *alert) {
+  if (!alert || s_process_flood_pending_count >= EDR_PROCESS_FLOOD_PENDING_CAP) return;
+  uint32_t slot = (s_process_flood_pending_head + s_process_flood_pending_count) %
+      EDR_PROCESS_FLOOD_PENDING_CAP;
+  s_process_flood_pending[slot] = *alert;
+  s_process_flood_pending_count++;
+}
+
+static void process_flood_flush_bucket_summary_locked(ProcessFloodBucket *b) {
+  if (!b || !b->used || b->dropped_in_minute <= 1u || !b->last_event_id[0] ||
+      !b->pid || !b->process_start_key || !b->process_creation_filetime_100ns ||
+      b->last_drop_ns <= 0) {
+    return;
+  }
+  EdrTelemetryFloodAlert summary;
+  memset(&summary, 0, sizeof(summary));
+  copy_s(summary.tenant_id, sizeof(summary.tenant_id), b->tenant_id);
+  copy_s(summary.endpoint_id, sizeof(summary.endpoint_id), b->endpoint_id);
+  copy_s(summary.source_event_id, sizeof(summary.source_event_id), b->last_event_id);
+  copy_s(summary.process_name, sizeof(summary.process_name), b->process_name);
+  copy_s(summary.process_path, sizeof(summary.process_path), b->process_path);
+  summary.pid = b->pid;
+  summary.process_start_key = b->process_start_key;
+  summary.process_creation_filetime_100ns = b->process_creation_filetime_100ns;
+  summary.timestamp_ns = b->last_drop_ns;
+  summary.threshold_per_min = b->threshold_per_min;
+  summary.dropped_count = b->dropped_in_minute;
+  process_flood_enqueue_locked(&summary);
+  b->dropped_in_minute = 0u;
+  b->alerted = 0;
 }
 
 static int process_flood_take_locked(EdrTelemetryFloodAlert *out) {
-  if (!out || !s_process_flood_pending_ready) return 0;
-  *out = s_process_flood_pending;
-  memset(&s_process_flood_pending, 0, sizeof(s_process_flood_pending));
-  s_process_flood_pending_ready = 0;
+  if (!out || s_process_flood_pending_count == 0u) return 0;
+  *out = s_process_flood_pending[s_process_flood_pending_head];
+  memset(&s_process_flood_pending[s_process_flood_pending_head], 0,
+         sizeof(s_process_flood_pending[s_process_flood_pending_head]));
+  s_process_flood_pending_head = (s_process_flood_pending_head + 1u) %
+      EDR_PROCESS_FLOOD_PENDING_CAP;
+  s_process_flood_pending_count--;
   return 1;
 }
 
@@ -10134,8 +10196,14 @@ static int sqlite_enable_compact_context_writes(int new_dual_pair) {
     set_error("compact context startup namespace unavailable or inconsistent"); return -1;
   }
   const char *owner_ranges_env = getenv("EDR_EVIDENCE_OWNER_RANGES");
-  int want_owner_ranges = (owner_ranges_env && !strcmp(owner_ranges_env, "1")) ||
-      (new_dual_pair && (!owner_ranges_env || strcmp(owner_ranges_env, "0")));
+  int want_owner_ranges = 0;
+  if (owner_ranges_env && owner_ranges_env[0]) {
+    want_owner_ranges = !strcmp(owner_ranges_env, "1");
+  } else if (s_storage_opts.evidence_owner_ranges_configured) {
+    want_owner_ranges = s_storage_opts.evidence_owner_ranges ? 1 : 0;
+  } else {
+    want_owner_ranges = new_dual_pair;
+  }
   if (want_owner_ranges) {
     int legacy_empty = sqlite_legacy_context_refs_empty();
     if (legacy_empty < 0) {
@@ -10932,7 +11000,8 @@ static int evidence_is_low_value_file_noise(const EdrBehaviorRecord *r,
   }
   if (!include_runtime_writes &&
       (evidence_is_powershell_startup_cache_noise(r, facts) ||
-       evidence_is_onedrive_internal_state_noise(r, facts))) {
+       evidence_is_onedrive_internal_state_noise(r, facts) ||
+       edr_windows_is_dllhost_settingbackup_noise(r, path))) {
     return 1;
   }
   if (evidence_contains_ci(path, ":WofCompressedData")) {
@@ -12575,8 +12644,8 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
   int has_flood = 0;
   EdrP0ScriptFloodCallback flood_cb = NULL;
   void *flood_user = NULL;
-  EdrTelemetryFloodAlert proc_flood_alert;
-  int has_proc_flood = 0;
+  EdrTelemetryFloodAlert proc_flood_alerts[EDR_PROCESS_FLOOD_PENDING_CAP];
+  uint32_t proc_flood_count = 0u;
   EdrTelemetryFloodCallback proc_flood_cb = NULL;
   void *proc_flood_user = NULL;
 #endif
@@ -12617,8 +12686,12 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
   if (!protected_event && low_value_file_noise && r->type == EDR_EVENT_FILE_WRITE &&
       ordinary_history_enabled())
     protected_event = context_window_matches(r, ts, context_candidate_ids, 1u) != 0u;
+  int runtime_write_preview = !store_candidate && low_value_file_noise &&
+      s_cache_policy.include_runtime_writes &&
+      !evidence_is_low_value_file_noise(r, &context_facts, 1);
   if (!store_candidate && context_candidate_count == 0u && !gen_elevated &&
-      !evidence_is_high_signal_record(r, 0)) {
+      !evidence_is_high_signal_record(r, 0) &&
+      (!low_value_file_noise || runtime_write_preview)) {
     uint32_t flood_limit = env_u32_clamped("EDR_EVIDENCE_PROCESS_FLOOD_PER_MIN", 2000u, 0u, 100000u);
 #ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
     flood_limit = env_u32_clamped("EDR_TEST_PROCESS_FLOOD_PER_MIN", flood_limit, 0u, 100000u);
@@ -12644,6 +12717,7 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
       if (!bucket) {
         bucket = free_bucket ? free_bucket
             : &s_process_flood_buckets[s_process_flood_next++ % EDR_PROCESS_FLOOD_BUCKETS];
+        process_flood_flush_bucket_summary_locked(bucket);
         memset(bucket, 0, sizeof(*bucket));
         bucket->used = 1;
         bucket->minute = minute;
@@ -12653,8 +12727,12 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
         copy_s(bucket->tenant_id, sizeof(bucket->tenant_id), r->tenant_id);
         copy_s(bucket->endpoint_id, sizeof(bucket->endpoint_id), r->endpoint_id);
       } else if (bucket->minute != minute) {
+        process_flood_flush_bucket_summary_locked(bucket);
         bucket->minute = minute;
         bucket->count = 0u;
+        bucket->dropped_in_minute = 0u;
+        bucket->last_drop_ns = 0;
+        bucket->last_event_id[0] = '\0';
         bucket->alerted = 0;
       }
       if (bucket->count < flood_limit) {
@@ -12662,6 +12740,14 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
       } else {
         s_status.process_flood_dropped++;
         s_status.records_skipped++;
+        bucket->dropped_in_minute++;
+        bucket->last_drop_ns = ts;
+        bucket->threshold_per_min = flood_limit;
+        if (r->event_id[0]) {
+          copy_s(bucket->last_event_id, sizeof(bucket->last_event_id), r->event_id);
+        }
+        copy_s(bucket->process_name, sizeof(bucket->process_name), r->process_name);
+        copy_s(bucket->process_path, sizeof(bucket->process_path), r->exe_path);
         if (s_db && sqlite3_get_autocommit(s_db)) {
           (void)coverage_gaps_record_locked(
               "cache_capacity", "policy_write_budget",
@@ -12671,19 +12757,20 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
         }
         if (!bucket->alerted && r->event_id[0]) {
           bucket->alerted = 1;
-          memset(&s_process_flood_pending, 0, sizeof(s_process_flood_pending));
-          copy_s(s_process_flood_pending.tenant_id, sizeof(s_process_flood_pending.tenant_id), r->tenant_id);
-          copy_s(s_process_flood_pending.endpoint_id, sizeof(s_process_flood_pending.endpoint_id), r->endpoint_id);
-          copy_s(s_process_flood_pending.source_event_id, sizeof(s_process_flood_pending.source_event_id), r->event_id);
-          copy_s(s_process_flood_pending.process_name, sizeof(s_process_flood_pending.process_name), r->process_name);
-          copy_s(s_process_flood_pending.process_path, sizeof(s_process_flood_pending.process_path), r->exe_path);
-          s_process_flood_pending.pid = r->pid;
-          s_process_flood_pending.process_start_key = r->process_start_key;
-          s_process_flood_pending.process_creation_filetime_100ns = r->process_creation_filetime_100ns;
-          s_process_flood_pending.timestamp_ns = ts;
-          s_process_flood_pending.threshold_per_min = flood_limit;
-          s_process_flood_pending.dropped_count = 1u;
-          s_process_flood_pending_ready = 1;
+          EdrTelemetryFloodAlert immediate;
+          memset(&immediate, 0, sizeof(immediate));
+          copy_s(immediate.tenant_id, sizeof(immediate.tenant_id), r->tenant_id);
+          copy_s(immediate.endpoint_id, sizeof(immediate.endpoint_id), r->endpoint_id);
+          copy_s(immediate.source_event_id, sizeof(immediate.source_event_id), r->event_id);
+          copy_s(immediate.process_name, sizeof(immediate.process_name), r->process_name);
+          copy_s(immediate.process_path, sizeof(immediate.process_path), r->exe_path);
+          immediate.pid = r->pid;
+          immediate.process_start_key = r->process_start_key;
+          immediate.process_creation_filetime_100ns = r->process_creation_filetime_100ns;
+          immediate.timestamp_ns = ts;
+          immediate.threshold_per_min = flood_limit;
+          immediate.dropped_count = 1u;
+          process_flood_enqueue_locked(&immediate);
         }
         goto done;
       }
@@ -12975,7 +13062,10 @@ done:
   has_flood = p0_script_flood_take_locked(&flood_alert);
   flood_cb = s_script_flood_cb;
   flood_user = s_script_flood_user;
-  has_proc_flood = process_flood_take_locked(&proc_flood_alert);
+  while (proc_flood_count < EDR_PROCESS_FLOOD_PENDING_CAP &&
+         process_flood_take_locked(&proc_flood_alerts[proc_flood_count])) {
+    proc_flood_count++;
+  }
   proc_flood_cb = s_process_flood_cb;
   proc_flood_user = s_process_flood_user;
 #endif
@@ -12984,8 +13074,8 @@ done:
   if (has_flood && flood_cb) {
     flood_cb(&flood_alert, flood_user);
   }
-  if (has_proc_flood && proc_flood_cb) {
-    proc_flood_cb(&proc_flood_alert, proc_flood_user);
+  for (uint32_t i = 0u; i < proc_flood_count && proc_flood_cb; ++i) {
+    proc_flood_cb(&proc_flood_alerts[i], proc_flood_user);
   }
 #endif
 }
@@ -16282,6 +16372,14 @@ void edr_local_evidence_cache_apply_policy(const EdrEvidenceCachePolicy *policy)
   }
 #endif
   s_cache_policy = *policy;
+  evidence_cache_unlock();
+}
+
+void edr_local_evidence_cache_apply_storage_options(const EdrOfflineStorageOptions *opts) {
+  static const EdrOfflineStorageOptions defaults = EDR_OFFLINE_STORAGE_OPTIONS_DEFAULT;
+  evidence_cache_lock();
+  s_storage_opts = opts ? *opts : defaults;
+  s_storage_opts.ordinary_history_engine[sizeof(s_storage_opts.ordinary_history_engine) - 1u] = '\0';
   evidence_cache_unlock();
 }
 

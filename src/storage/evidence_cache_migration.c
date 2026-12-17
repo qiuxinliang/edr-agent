@@ -119,9 +119,15 @@ static int physical_bound(sqlite3 *db, const char *wal, uint64_t *out) {
 }
 #endif
 
-int edr_local_evidence_cache_script_rollback_preflight(const char *path, int target_reads_cas) {
+int edr_local_evidence_cache_script_rollback_preflight_with_options(
+    const char *path, int target_reads_cas, const EdrOfflineStorageOptions *opts) {
 #if defined(EDR_HAVE_SQLITE)
   if (!path || !*path) return -1;
+  const char *post_cas_env = getenv("EDR_P0_POST_SCRIPT_CAS");
+  int want_post_cas = (post_cas_env && post_cas_env[0])
+      ? !strcmp(post_cas_env, "1")
+      : (opts && opts->p0_post_script_cas);
+  if (want_post_cas) return 1;
   uint64_t bytes = file_bytes(path);
   if (bytes == UINT64_MAX) return -1;
   if (!bytes) {
@@ -181,9 +187,13 @@ done:
   if (db && sqlite3_close(db) != SQLITE_OK) result = -1;
   return result;
 #else
-  (void)path; (void)target_reads_cas;
+  (void)path; (void)target_reads_cas; (void)opts;
   return -1;
 #endif
+}
+
+int edr_local_evidence_cache_script_rollback_preflight(const char *path, int target_reads_cas) {
+  return edr_local_evidence_cache_script_rollback_preflight_with_options(path, target_reads_cas, NULL);
 }
 
 int edr_local_evidence_cache_startup_preflight(const char *path, uint32_t max_db_mb) {

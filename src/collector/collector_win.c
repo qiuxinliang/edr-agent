@@ -4658,6 +4658,7 @@ static int edr_collector_should_admit_slot(EdrEventSlot *slot,
       slot->ransom_sample_process_start_key = br.ransom_sample_process_start_key;
       slot->ransom_content = br.ransom_content;
       slot->ransom_content_sampled = br.ransom_content_sampled;
+      slot->ransom_admission_promoted = br.ransom_admission_promoted;
       slot->priority = (uint32_t)file_priority;
       slot->p0_critical = file_priority == 0 ? 1u : 0u;
       return 1;
@@ -4692,7 +4693,11 @@ static int edr_collector_should_admit_slot(EdrEventSlot *slot,
     }
     int keep = edr_env_bool_default("EDR_COLLECTOR_KEEP_LIFECYCLE", 0);
     if (!keep && slot->type == EDR_EVENT_DLL_LOAD &&
-        edr_env_bool_default("EDR_ORDINARY_HISTORY", 0)) {
+        (getenv("EDR_ORDINARY_HISTORY") && getenv("EDR_ORDINARY_HISTORY")[0]
+             ? edr_env_bool_default("EDR_ORDINARY_HISTORY", 0)
+             : (s_collector_cfg && s_collector_cfg->offline.storage.ordinary_history_configured
+                    ? (s_collector_cfg->offline.storage.ordinary_history ? 1 : 0)
+                    : 0))) {
       const char *dll_path = br.file_path[0] ? br.file_path : br.exe_path;
       if (br.priority == 0u || br.cert_revoked_ancestor != 0u ||
           (dll_path[0] && !edr_path_is_os_system_dll(dll_path))) {
@@ -4711,7 +4716,11 @@ static int edr_collector_should_admit_slot(EdrEventSlot *slot,
       return 1;
     }
     int keep = edr_env_bool_default("EDR_COLLECTOR_KEEP_AUTH", 0) ||
-               edr_env_bool_default("EDR_ORDINARY_HISTORY", 0);
+               (getenv("EDR_ORDINARY_HISTORY") && getenv("EDR_ORDINARY_HISTORY")[0]
+                    ? edr_env_bool_default("EDR_ORDINARY_HISTORY", 0)
+                    : (s_collector_cfg && s_collector_cfg->offline.storage.ordinary_history_configured
+                           ? (s_collector_cfg->offline.storage.ordinary_history ? 1 : 0)
+                           : 0));
     if (!keep) {
       s_health.auth_dropped++;
     }
@@ -5906,6 +5915,10 @@ EdrError edr_collector_start(EdrEventBus *bus, const EdrConfig *cfg) {
   memset(s_device_map, 0, sizeof(s_device_map));
   edr_collector_init_device_map();
   edr_policy_canary_reset();
+  edr_sensor_interest_set_ordinary_history(
+      cfg->offline.storage.ordinary_history_configured
+          ? (cfg->offline.storage.ordinary_history ? 1 : 0)
+          : -1);
   edr_sensor_interest_lazy_init();
 
   ULONG name_bytes =

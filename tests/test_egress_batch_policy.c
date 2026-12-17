@@ -637,6 +637,17 @@ static void purpose_masks(void) {
     "\"process_creation_filetime_100ns\":\"133000000000000000\",\"source_event_id\":\"synthetic-source\"}}");
   n=edr_behavior_record_alert_encode_protobuf(r,&a,frame,EDR_EGRESS_FRAME_MAX);
   assert(n && edr_egress_frame_validate(frame,n,reason,sizeof(reason)));
+  r->event_time_ns=1700000060000000000LL;
+  a.timestamp_ns=r->event_time_ns;
+  strcpy(a.user_subject_json,"{\"subject_type\":\"telemetry_flood\",\"evaluation_basis\":{"
+    "\"schema\":\"agent_detection_basis_v1\",\"owner\":\"process_flood_limiter\","
+    "\"tactic_probs_computed\":false,\"predicate_matched\":true,\"pid\":42,\"timestamp_ns\":\"1700000060000000000\","
+    "\"threshold_per_min\":2000,\"dropped_count\":6386,\"process_start_key\":\"777\","
+    "\"process_creation_filetime_100ns\":\"133000000000000000\",\"source_event_id\":\"synthetic-rollover\"}}");
+  n=edr_behavior_record_alert_encode_protobuf(r,&a,frame,EDR_EGRESS_FRAME_MAX);
+  assert(n && edr_egress_frame_validate(frame,n,reason,sizeof(reason)));
+  r->event_time_ns=1700000000000000000LL;
+  a.timestamp_ns=r->event_time_ns;
   ev=decode_frame(frame,n);
   subject=cJSON_Parse(ev->behavior_alert.user_subject_json); assert(subject);
   ctx=cJSON_GetObjectItemCaseSensitive(subject,"evaluation_basis");

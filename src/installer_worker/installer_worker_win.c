@@ -864,7 +864,10 @@ static void clear_runtime_env(const wchar_t *log_path) {
                             L"EDR_FORENSIC_COLLECTOR_AUTOFETCH",
                             L"EDR_FORENSIC_ADAPTER_MANIFEST_URL", L"EDR_FORENSIC_COLLECTOR_MANIFEST_URL",
                             L"EDR_CMD_AUDIT_PATH", L"EDR_SELF_PROTECT_PIDFILE", L"EDR_ISOLATE_STAMP_PATH",
-                            L"EDR_GRPC_REQUIRE_MTLS", L"EDR_ISOLATE_HOOK", L"EDR_CMD_ENABLED", NULL};
+                            L"EDR_GRPC_REQUIRE_MTLS", L"EDR_ISOLATE_HOOK", L"EDR_CMD_ENABLED",
+                            L"EDR_ORDINARY_HISTORY", L"EDR_ORDINARY_HISTORY_ENGINE",
+                            L"EDR_EVIDENCE_OWNER_RANGES", L"EDR_EVIDENCE_FIELD_ENCRYPT",
+                            L"EDR_P0_POST_SCRIPT_CAS", L"EDR_BASELINE_SIDECAR_ENCRYPT", NULL};
   for (int i = 0; names[i]; ++i) set_machine_env(names[i], L"", log_path);
   broadcast_env_changed();
 }

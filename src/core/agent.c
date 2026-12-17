@@ -1000,6 +1000,34 @@ static int edr_agent_write_config_snapshot(const char *path, const EdrConfig *cf
   fprintf(fp, "evidence_cache_selected_retention_hours = %u\n", cfg->offline.evidence_cache_selected_retention_hours);
   fprintf(fp, "command_state_owner_budget_mb = %u\n", cfg->offline.command_state_owner_budget_mb);
   fprintf(fp, "storage_min_free_mb = %u\n", cfg->offline.storage_min_free_mb);
+  if (cfg->offline.storage.ordinary_history_configured || cfg->offline.storage.ordinary_history) {
+    fprintf(fp, "ordinary_history = %s\n", cfg->offline.storage.ordinary_history ? "true" : "false");
+  }
+  if (cfg->offline.storage.ordinary_history_engine_configured ||
+      cfg->offline.storage.ordinary_history_engine[0]) {
+    edr_agent_write_toml_string(fp, "ordinary_history_engine",
+                                cfg->offline.storage.ordinary_history_engine);
+  }
+  if (cfg->offline.storage.evidence_owner_ranges_configured ||
+      cfg->offline.storage.evidence_owner_ranges) {
+    fprintf(fp, "evidence_owner_ranges = %s\n",
+            cfg->offline.storage.evidence_owner_ranges ? "true" : "false");
+  }
+  if (cfg->offline.storage.evidence_field_encrypt_configured ||
+      cfg->offline.storage.evidence_field_encrypt) {
+    fprintf(fp, "evidence_field_encrypt = %s\n",
+            cfg->offline.storage.evidence_field_encrypt ? "true" : "false");
+  }
+  if (cfg->offline.storage.p0_post_script_cas_configured ||
+      cfg->offline.storage.p0_post_script_cas) {
+    fprintf(fp, "p0_post_script_cas = %s\n",
+            cfg->offline.storage.p0_post_script_cas ? "true" : "false");
+  }
+  if (cfg->offline.storage.baseline_sidecar_encrypt_configured ||
+      cfg->offline.storage.baseline_sidecar_encrypt) {
+    fprintf(fp, "baseline_sidecar_encrypt = %s\n",
+            cfg->offline.storage.baseline_sidecar_encrypt ? "true" : "false");
+  }
   fprintf(fp, "\n[resource_limit]\n");
   fprintf(fp, "cpu_limit_percent = %u\n", cfg->resource_limit.cpu_limit_percent);
   fprintf(fp, "memory_limit_mb = %u\n", cfg->resource_limit.memory_limit_mb);
