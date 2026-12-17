@@ -282,6 +282,12 @@ static const JsonField fanout_basis_fields[]={E("schema",64,"agent_detection_bas
   U("threshold"),U("distinct_ips"),U("window_s"),P("dport"),S("source_event_id",255),END};
 static const JsonField fanout_fields[]={E("subject_type",32,"net_fanout"),
   O("evaluation_basis",fanout_basis_fields),END};
+static const JsonField script_flood_basis_fields[]={E("schema",64,"agent_detection_basis_v1"),
+  E("owner",48,"p0_script_budget_guard"),B("tactic_probs_computed"),B("predicate_matched"),
+  U("pid"),D("timestamp_ns"),U("budget_bytes"),U("dropped_count"),
+  D("process_start_key"),D("process_creation_filetime_100ns"),S("source_event_id",255),END};
+static const JsonField script_flood_fields[]={E("subject_type",32,"p0_script_flood"),
+  O("evaluation_basis",script_flood_basis_fields),END};
 static const JsonField fanout_ioc_fields[]={E("detector",32,"net_fanout"),P("dport"),
   U("distinct_ips"),U("window_s"),END};
 static const JsonField ioc_fields[]={E("type",16,"ip|domain|sha256"),S("value",253),
@@ -452,6 +458,7 @@ static const JsonField *subject_fields(const cJSON *subject) {
   if (!strcmp(type,"detection_context")) return ave_fields;
   if (!strcmp(type,"edr_correlation")) return correlation_fields;
   if (!strcmp(type,"net_fanout")) return fanout_fields;
+  if (!strcmp(type,"p0_script_flood")) return script_flood_fields;
   return NULL;
 }
 static int positive_decimal(const char *text, uint64_t *out) {
@@ -806,6 +813,18 @@ static int alert_valid(const edr_v1_BehaviorEvent *ev) {
       equal_uint(basis,"window_s",(uint32_t)cJSON_GetObjectItemCaseSensitive(fanout,"window_s")->valuedouble);
   cJSON_Delete(subject);
   cJSON_Delete(fanout);
+  if (allowed) return 1;
+  subject = object(a->user_subject_json);
+  basis = cJSON_GetObjectItemCaseSensitive(subject, "evaluation_basis");
+  allowed = same(subject, "subject_type", "p0_script_flood") &&
+      basis_valid(ev, basis, "p0_script_budget_guard") &&
+      count_signal(basis, "budget_bytes") &&
+      count_signal(basis, "dropped_count") &&
+      decimal_value(cJSON_GetObjectItemCaseSensitive(basis, "process_start_key")) &&
+      decimal_value(cJSON_GetObjectItemCaseSensitive(basis, "process_creation_filetime_100ns")) &&
+      string(basis, "source_event_id")[0] &&
+      !a->related_iocs_json[0];
+  cJSON_Delete(subject);
   return allowed;
 }
 

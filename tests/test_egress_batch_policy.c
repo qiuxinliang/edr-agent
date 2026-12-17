@@ -601,6 +601,32 @@ static void purpose_masks(void) {
   cJSON_Delete(subject); n=immutable_encode(ev,frame);
   assert(!edr_egress_frame_validate(frame,n,reason,sizeof(reason))); free(ev);
 
+  make_record(r); make_alert(&a,r);
+  strcpy(a.triggered_tactics,"TA0112,T1059.001");
+  strcpy(a.user_subject_json,"{\"subject_type\":\"p0_script_flood\",\"evaluation_basis\":{"
+    "\"schema\":\"agent_detection_basis_v1\",\"owner\":\"p0_script_budget_guard\","
+    "\"tactic_probs_computed\":false,\"predicate_matched\":true,\"pid\":42,"
+    "\"timestamp_ns\":\"1700000000000000000\",\"budget_bytes\":2097152,\"dropped_count\":1,"
+    "\"process_start_key\":\"777\",\"process_creation_filetime_100ns\":\"133000000000000000\","
+    "\"source_event_id\":\"synthetic-source\"}}");
+  n=edr_behavior_record_alert_encode_protobuf(r,&a,frame,EDR_EGRESS_FRAME_MAX);
+  assert(n && edr_egress_frame_validate(frame,n,reason,sizeof(reason)));
+  ev=decode_frame(frame,n);
+  subject=cJSON_Parse(ev->behavior_alert.user_subject_json); assert(subject);
+  ctx=cJSON_GetObjectItemCaseSensitive(subject,"evaluation_basis");
+  cJSON_AddStringToObject(ctx,"raw_script","secret");
+  overwrite_json(ev->behavior_alert.user_subject_json,sizeof(ev->behavior_alert.user_subject_json),subject);
+  cJSON_Delete(subject); n=immutable_encode(ev,frame);
+  assert(!edr_egress_frame_validate(frame,n,reason,sizeof(reason)));
+  subject=cJSON_Parse("{\"subject_type\":\"p0_script_flood\",\"evaluation_basis\":{"
+    "\"schema\":\"agent_detection_basis_v1\",\"owner\":\"p0_script_budget_guard\","
+    "\"predicate_matched\":true,\"pid\":42,\"timestamp_ns\":\"1700000000000000000\","
+    "\"budget_bytes\":0,\"dropped_count\":1,\"process_start_key\":\"777\","
+    "\"process_creation_filetime_100ns\":\"133000000000000000\",\"source_event_id\":\"synthetic-source\"}}");
+  overwrite_json(ev->behavior_alert.user_subject_json,sizeof(ev->behavior_alert.user_subject_json),subject);
+  cJSON_Delete(subject); n=immutable_encode(ev,frame);
+  assert(!edr_egress_frame_validate(frame,n,reason,sizeof(reason))); free(ev);
+
   make_record(r); r->type=EDR_EVENT_PROTOCOL_SHELLCODE;
   strcpy(r->detection_context,"{\"rule_id\":\"agent_decision_v1\",\"process\":{\"pid\":42},"
     "\"engine_evidence\":{\"schema\":\"shellcode_result_v1\",\"alert_id\":\"synthetic-shellcode\","

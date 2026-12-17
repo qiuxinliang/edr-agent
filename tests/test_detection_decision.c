@@ -979,8 +979,64 @@ static void test_missing_write_target_never_inherits_writer(void) {
   }
 }
 
+static void test_script_whitespace_padding_evasion_scoring(void) {
+  EdrBehaviorRecord r;
+  EdrDetectionDecision d;
+
+  /* 1. Standalone 4104 script with script_ws_padding=1 (no IEX/LOLBin) -> emit_context */
+  init(&r);
+  r.type = EDR_EVENT_SCRIPT_POWERSHELL;
+  snprintf(r.process_name, sizeof(r.process_name), "customhost.exe");
+  snprintf(r.script_snippet, sizeof(r.script_snippet),
+           "source=eventlog_ps_4104 script_ws_padding=1 script_ws_pct=99 Write-Host ok");
+  edr_detection_decision_evaluate(&r, &d);
+  assert(!d.drop);
+  assert(!d.suppress);
+  assert(d.confidence >= 0.50f);
+  assert(strcmp(d.selection_action, "emit_context") == 0);
+  assert(strstr(d.reason, "script_whitespace_padding_evasion") != NULL);
+  assert(strstr(d.signal_reasons, "script_whitespace_padding_evasion") != NULL);
+
+  /* 2. Padded 4104 script with powershell.exe + IEX -> emit_alert + script_content forensics */
+  init(&r);
+  r.type = EDR_EVENT_SCRIPT_POWERSHELL;
+  snprintf(r.process_name, sizeof(r.process_name), "powershell.exe");
+  snprintf(r.script_snippet, sizeof(r.script_snippet),
+           "source=eventlog_ps_4104 script_ws_padding=1 script_ws_pct=99 IEX $payload");
+  edr_detection_decision_evaluate(&r, &d);
+  assert(!d.drop);
+  assert(!d.suppress);
+  assert(d.confidence >= 0.80f);
+  assert(strcmp(d.selection_action, "emit_alert") == 0);
+  assert(strstr(d.reason, "script_whitespace_padding_evasion") != NULL);
+  assert(strstr(r.detection_context, "\"script_content\"") != NULL);
+
+  /* 3. Allowlisted path does not suppress a whitespace-padded evasion script */
+  init(&r);
+  r.type = EDR_EVENT_SCRIPT_POWERSHELL;
+  snprintf(r.process_name, sizeof(r.process_name), "tool.exe");
+  snprintf(r.exe_path, sizeof(r.exe_path), "C:\\Program Files\\Vendor\\tool.exe");
+  snprintf(r.script_snippet, sizeof(r.script_snippet),
+           "source=eventlog_ps_4104 script_ws_padding=1 script_ws_pct=95 Write-Output hi");
+  edr_detection_decision_evaluate(&r, &d);
+  assert(!d.suppress);
+  assert(strstr(d.reason, "allowlisted_path") == NULL);
+  assert(strstr(d.reason, "script_whitespace_padding_evasion") != NULL);
+
+  /* 4. Non-padded control (script_ws_padding=0) does not trigger padding evasion */
+  init(&r);
+  r.type = EDR_EVENT_SCRIPT_POWERSHELL;
+  snprintf(r.process_name, sizeof(r.process_name), "customhost.exe");
+  snprintf(r.script_snippet, sizeof(r.script_snippet),
+           "source=eventlog_ps_4104 script_ws_padding=0 script_ws_pct=12 Get-Date");
+  edr_detection_decision_evaluate(&r, &d);
+  assert(strstr(d.reason, "script_whitespace_padding_evasion") == NULL);
+  assert(d.confidence < 0.35f);
+}
+
 int main(void) {
   test_missing_write_target_never_inherits_writer();
+  test_script_whitespace_padding_evasion_scoring();
   test_priority_is_not_detection_evidence();
   test_connection_scope_and_loopback_alert();
   test_regsvr32_remote_combo_high();

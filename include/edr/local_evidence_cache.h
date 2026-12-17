@@ -136,6 +136,7 @@ typedef struct {
   uint32_t write_budget_ordinary_context_used;
   uint32_t write_budget_ordinary_context_limit;
   uint64_t db_budget_dropped;
+  uint64_t p0_script_budget_dropped;
   uint64_t physical_refusals, physical_guard_failures, query_pin_exhausted;
   /* 0 none, 1 volume floor, 2 guard/config query failure, 3 size overflow. */
   uint32_t physical_cause_code;
@@ -709,5 +710,23 @@ int edr_local_evidence_cache_process_tree_json(uint32_t pid, const char *endpoin
 int edr_local_evidence_cache_process_tree_generation_json(
     uint32_t pid, const char *endpoint_id, uint64_t process_start_key,
     uint64_t process_creation_filetime_100ns, char *out, size_t cap);
+
+typedef struct {
+  char tenant_id[64];
+  char endpoint_id[64];
+  char source_event_id[64];
+  char process_name[128];
+  char process_path[260];
+  uint32_t pid;
+  uint64_t process_start_key;
+  uint64_t process_creation_filetime_100ns;
+  int64_t timestamp_ns;
+  uint64_t budget_bytes;
+  uint64_t dropped_count;
+} EdrP0ScriptFloodAlert;
+
+typedef void (*EdrP0ScriptFloodCallback)(const EdrP0ScriptFloodAlert *alert, void *user);
+
+void edr_local_evidence_cache_set_script_flood_callback(EdrP0ScriptFloodCallback cb, void *user);
 
 #endif
