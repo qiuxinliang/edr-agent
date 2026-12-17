@@ -736,6 +736,66 @@ static void test_invalid_storage_reload_preserves_active_config(void) {
   remove(path);
 }
 
+static void test_offline_storage_options_config_and_validation(void) {
+  const char *path = "edr_test_offline_storage_opts.toml";
+  const char *out_path = "edr_test_offline_storage_opts_out.toml";
+  FILE *f = fopen(path, "wb");
+  assert(f != NULL);
+  fputs("[agent]\nendpoint_id = \"ep-opt\"\n"
+        "[offline]\n"
+        "ordinary_history = true\n"
+        "ordinary_history_engine = \"dual\"\n"
+        "evidence_owner_ranges = true\n"
+        "evidence_field_encrypt = true\n"
+        "p0_post_script_cas = true\n"
+        "baseline_sidecar_encrypt = true\n", f);
+  fclose(f);
+
+  EdrConfig cfg = {0};
+  assert(edr_config_load(path, &cfg) == EDR_OK);
+  assert(cfg.offline.storage.ordinary_history_configured && cfg.offline.storage.ordinary_history);
+  assert(cfg.offline.storage.ordinary_history_engine_configured &&
+         strcmp(cfg.offline.storage.ordinary_history_engine, "dual") == 0);
+  assert(cfg.offline.storage.evidence_owner_ranges_configured && cfg.offline.storage.evidence_owner_ranges);
+  assert(cfg.offline.storage.evidence_field_encrypt_configured && cfg.offline.storage.evidence_field_encrypt);
+  assert(cfg.offline.storage.p0_post_script_cas_configured && cfg.offline.storage.p0_post_script_cas);
+  assert(cfg.offline.storage.baseline_sidecar_encrypt_configured && cfg.offline.storage.baseline_sidecar_encrypt);
+  assert(edr_config_save_effective_policy(path, out_path, &cfg) == 0);
+  EdrConfig saved = {0};
+  assert(edr_config_load(out_path, &saved) == EDR_OK);
+  assert(saved.offline.storage.ordinary_history && !strcmp(saved.offline.storage.ordinary_history_engine, "dual"));
+  assert(saved.offline.storage.evidence_owner_ranges && saved.offline.storage.evidence_field_encrypt);
+  assert(saved.offline.storage.p0_post_script_cas && saved.offline.storage.baseline_sidecar_encrypt);
+  edr_config_free_heap(&saved);
+  edr_config_free_heap(&cfg);
+  remove(out_path);
+
+  /* Defaults remain legacy off. */
+  f = fopen(path, "wb"); assert(f != NULL);
+  fputs("[agent]\nendpoint_id = \"ep-default\"\n", f);
+  fclose(f);
+  memset(&cfg, 0, sizeof(cfg));
+  assert(edr_config_load(path, &cfg) == EDR_OK);
+  assert(!cfg.offline.storage.ordinary_history && !cfg.offline.storage.ordinary_history_configured);
+  assert(!cfg.offline.storage.evidence_owner_ranges && !cfg.offline.storage.p0_post_script_cas);
+  assert(!cfg.offline.storage.baseline_sidecar_encrypt && cfg.offline.storage.ordinary_history_engine[0] == '\0');
+  edr_config_free_heap(&cfg);
+
+  /* Invalid engine value & invalid bool must reject cleanly. */
+  f = fopen(path, "wb"); assert(f != NULL);
+  fputs("[offline]\nordinary_history_engine = \"bogus\"\n", f);
+  fclose(f);
+  memset(&cfg, 0, sizeof(cfg));
+  assert(edr_config_load(path, &cfg) == EDR_ERR_CONFIG_PARSE);
+
+  f = fopen(path, "wb"); assert(f != NULL);
+  fputs("[offline]\nordinary_history = 123\n", f);
+  fclose(f);
+  memset(&cfg, 0, sizeof(cfg));
+  assert(edr_config_load(path, &cfg) == EDR_ERR_CONFIG_PARSE);
+  remove(path);
+}
+
 int main(void) {
   const char *fn = "edr_test_cfg_fp.toml";
   FILE *f = fopen(fn, "wb");
@@ -768,6 +828,7 @@ int main(void) {
   test_control_http2_policy_parse_and_legacy_fallback();
   test_legacy_windows_path_escape_compatibility();
   test_remote_preprocessing_rules_replace_only_rule_section();
+  test_offline_storage_options_config_and_validation();
   puts("config_fp ok");
   return 0;
 }

@@ -11,7 +11,9 @@
 
 #include "edr/behavior_record.h"
 
+#include <ctype.h>
 #include <stdint.h>
+#include <string.h>
 
 typedef struct {
   uint8_t applies;
@@ -71,5 +73,136 @@ int edr_windows_event_policy_should_emit(const EdrBehaviorRecord *r);
 
 /** Return 0 for ordinary Windows file/registry noise that should stay ring-only. */
 int edr_windows_event_policy_should_persist(const EdrBehaviorRecord *r);
+
+static inline char edr_win_fold_path_ch(char c) {
+  if (c == '/') c = '\\';
+  return (char)tolower((unsigned char)c);
+}
+
+static inline int edr_win_path_eq_ci(const char *a, const char *b) {
+  if (!a || !b) return 0;
+  while (*a && *b) {
+    if (edr_win_fold_path_ch(*a) != edr_win_fold_path_ch(*b)) return 0;
+    a++;
+    b++;
+  }
+  return *a == '\0' && *b == '\0';
+}
+
+static inline int edr_win_path_contains_ci(const char *hay, const char *needle) {
+  if (!needle || !needle[0]) return 1;
+  if (!hay || !hay[0]) return 0;
+  for (; *hay; ++hay) {
+    const char *a = hay;
+    const char *b = needle;
+    while (*a && *b && edr_win_fold_path_ch(*a) == edr_win_fold_path_ch(*b)) {
+      ++a;
+      ++b;
+    }
+    if (!*b) return 1;
+  }
+  return 0;
+}
+
+static inline int edr_win_path_ends_ci(const char *s, const char *suffix) {
+  size_t a, b;
+  if (!s || !suffix) return 0;
+  a = strlen(s);
+  b = strlen(suffix);
+  if (b == 0u || a < b) return 0;
+  return edr_win_path_eq_ci(s + (a - b), suffix);
+}
+
+static inline int edr_windows_is_trusted_dllhost_exe_path(const char *exe) {
+  static const char *const kSys32 = "\\windows\\system32\\dllhost.exe";
+  static const char *const kWow64 = "\\windows\\syswow64\\dllhost.exe";
+  static const char *const kDevPrefix = "\\device\\harddiskvolume";
+  if (!exe || !exe[0]) return 0;
+  if (isalpha((unsigned char)exe[0]) && exe[1] == ':') {
+    return edr_win_path_eq_ci(exe + 2, kSys32) || edr_win_path_eq_ci(exe + 2, kWow64);
+  }
+  if (edr_win_path_eq_ci(exe, kSys32) || edr_win_path_eq_ci(exe, kWow64)) return 1;
+  const char *p = exe;
+  const char *q = kDevPrefix;
+  while (*p && *q && edr_win_fold_path_ch(*p) == *q) { ++p; ++q; }
+  if (!*q && isdigit((unsigned char)*p)) {
+    while (isdigit((unsigned char)*p)) ++p;
+    return edr_win_path_eq_ci(p, kSys32) || edr_win_path_eq_ci(p, kWow64);
+  }
+  return 0;
+}
+
+static inline int edr_windows_is_settingbackup_risk_ext(const char *path) {
+  static const char *const kRiskExts[] = {
+    ".exe", ".dll", ".ps1", ".psm1", ".bat", ".cmd", ".vbs", ".vbe",
+    ".js", ".jse", ".wsf", ".msi", ".scr", ".hta", ".sct", ".com", ".cpl", ".ocx", ".sys"
+  };
+  for (size_t i = 0; i < sizeof(kRiskExts) / sizeof(kRiskExts[0]); ++i) {
+    if (edr_win_path_ends_ci(path, kRiskExts[i])) return 1;
+  }
+  return 0;
+}
+
+static inline int edr_windows_is_settingbackup_note_path(const char *path) {
+  static const char *const kNoteExts[] = {".txt", ".hta", ".htm", ".html"};
+  static const char *const kNoteTokens[] = {
+    "readme", "read_me", "read___me", "decrypt", "encrypted", "recover",
+    "restore", "restore-files", "restore_files", "get_your_files_back",
+    "help_instruction", "help_to_save_files", "how_to_decrypt", "how_to_back",
+    "how_to_restore", "howtobackyourfiles", "howtorestoreyourfiles",
+    "return_files", "your_files_back", "use_to_repair", "ransom"
+  };
+  int ext_ok = 0;
+  for (size_t i = 0; i < sizeof(kNoteExts) / sizeof(kNoteExts[0]); ++i) {
+    if (edr_win_path_ends_ci(path, kNoteExts[i])) {
+      ext_ok = 1;
+      break;
+    }
+  }
+  if (!ext_ok) return 0;
+  for (size_t i = 0; i < sizeof(kNoteTokens) / sizeof(kNoteTokens[0]); ++i) {
+    if (edr_win_path_contains_ci(path, kNoteTokens[i])) return 1;
+  }
+  return 0;
+}
+
+static inline int edr_windows_settingbackup_has_high_signal(const EdrBehaviorRecord *r) {
+  if (!r) return 0;
+  if (r->priority == 0u && !r->ransom_admission_promoted) return 1;
+  if (r->pmfe_snapshot[0] || r->cert_revoked_ancestor || r->collector_evidence_gate[0]) return 1;
+  const char *ctx = r->detection_context;
+  if (!ctx || !ctx[0]) return 0;
+  return edr_win_path_contains_ci(ctx, "\"severity\":\"p0\"") ||
+         edr_win_path_contains_ci(ctx, "\"severity\":\"p1\"") ||
+         edr_win_path_contains_ci(ctx, "\"priority\":\"p0\"") ||
+         edr_win_path_contains_ci(ctx, "\"priority\":\"p1\"") ||
+         edr_win_path_contains_ci(ctx, "\"confidence\":0.7") ||
+         edr_win_path_contains_ci(ctx, "\"confidence\":0.8") ||
+         edr_win_path_contains_ci(ctx, "\"confidence\":0.9") ||
+         edr_win_path_contains_ci(ctx, "\"confidence\":1");
+}
+
+/* Narrow, COM-hijack-resistant exclusion for OS SettingBackup writes by
+ * legitimate System32/SysWOW64 dllhost.exe. Never exempts FILE_RENAME,
+ * empty exe_path, executable/script drops, ransom notes, or high signals. */
+static inline int edr_windows_is_dllhost_settingbackup_noise(const EdrBehaviorRecord *r,
+                                                             const char *path) {
+  if (!r || !path || !path[0]) return 0;
+  if (r->type != EDR_EVENT_FILE_CREATE && r->type != EDR_EVENT_FILE_WRITE &&
+      r->type != EDR_EVENT_FILE_READ && r->type != EDR_EVENT_FILE_DELETE &&
+      r->type != EDR_EVENT_FILE_PERMISSION_CHANGE) {
+    return 0;
+  }
+  if (!edr_windows_is_trusted_dllhost_exe_path(r->exe_path)) return 0;
+  if (!edr_win_path_contains_ci(path, "\\appdata\\local\\microsoft\\windows\\settingbackup\\")) {
+    return 0;
+  }
+  if (edr_windows_is_settingbackup_risk_ext(path) ||
+      edr_windows_is_settingbackup_note_path(path) ||
+      edr_windows_settingbackup_has_high_signal(r)) {
+    return 0;
+  }
+  return 1;
+}
 
 #endif

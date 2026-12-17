@@ -67,6 +67,7 @@ typedef struct {
 
 void edr_sensor_interest_lazy_init(void);
 void edr_sensor_interest_reload(void);
+void edr_sensor_interest_set_ordinary_history(int enabled);
 int edr_sensor_interest_should_admit(const EdrSensorInterestEvent *event);
 /* Pure path classification for collector metadata that must be retained
  * before a full behavioral event exists.  It intentionally does not update

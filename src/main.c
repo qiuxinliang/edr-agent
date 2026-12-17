@@ -33,6 +33,7 @@
 #include "edr/command_executor.h"
 #include "edr/ingest_http.h"
 #include "edr/local_evidence_cache.h"
+#include "edr/sensor_interest.h"
 #include "edr/local_baseline_sidecar.h"
 #include "edr/hash_blocklist.h"
 #include "edr/resource.h"
@@ -589,6 +590,10 @@ static int edr_agent_run_main(const char *config) {
   }
   {
     const EdrConfig *ac = edr_agent_get_config(agent);
+    edr_local_evidence_cache_apply_storage_options(ac ? &ac->offline.storage : NULL);
+    edr_sensor_interest_set_ordinary_history(
+        (ac && ac->offline.storage.ordinary_history_configured)
+            ? (ac->offline.storage.ordinary_history ? 1 : 0) : -1);
     uint32_t recent_hours = ac ? ac->offline.evidence_cache_retention_hours : 24u;
     uint32_t selected_hours = ac ? ac->offline.evidence_cache_selected_retention_hours : 0u;
     if (!selected_hours) selected_hours = ac ? ac->offline.retention_hours : 72u;
@@ -951,7 +956,13 @@ int main(int argc, char **argv) {
       const char *path = getenv("EDR_EVIDENCE_CACHE_PATH");
       if (!path || !path[0]) path = cfg.offline.evidence_cache_path;
       if (!script_rollback && !history_rollback) {
-        rc = edr_baseline_legacy_preflight(path);
+        /* Keep baseline path consistency across service and updater processes. */
+#ifdef _WIN32
+        if (edr_path_is_absolute_win(path))
+#else
+        if (path && path[0] == '/')
+#endif
+          rc = edr_baseline_legacy_preflight_with_options(path, &cfg.offline.storage);
       } else {
         /* A service and its updater can resolve the same relative path to
          * different stores. Require an unambiguous installed cache path. */
@@ -960,8 +971,10 @@ int main(int argc, char **argv) {
 #else
         if (path && path[0] == '/')
 #endif
-          rc = history_rollback ? history_rollback_preflight(path)
-                                : edr_local_evidence_cache_script_rollback_preflight(path, target_reads_cas);
+          rc = history_rollback
+              ? history_rollback_preflight(path, &cfg.offline.storage)
+              : edr_local_evidence_cache_script_rollback_preflight_with_options(
+                    path, target_reads_cas, &cfg.offline.storage);
       }
     }
     edr_config_free_heap(&cfg);

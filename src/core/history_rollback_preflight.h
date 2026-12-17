@@ -5,6 +5,7 @@
  * drains. Never create a key, open the SQLite pager or checkpoint the WAL.
  * Return 1 for a known newer format, -1 when compatibility is uncertain. */
 #include <stdint.h>
+#include "edr/evidence_cache_policy.h"
 #include "../storage/history_probe_file.h"
 
 static uint32_t history_preflight_be32(const unsigned char *p) {
@@ -263,15 +264,26 @@ static int history_probe_main_user_version(const char *path) {
   return history_preflight_has_sidecar(path, 0) ? -1 : 0;
 }
 
-static int history_rollback_preflight(const char *path) {
+static int history_rollback_preflight(const char *path, const EdrOfflineStorageOptions *opts) {
   char sidecar[2048];
   unsigned char header[100];
   const char *engine = getenv("EDR_ORDINARY_HISTORY_ENGINE");
   const char *enabled = getenv("EDR_ORDINARY_HISTORY");
   const char *owner_ranges = getenv("EDR_EVIDENCE_OWNER_RANGES");
   if (!path || !path[0]) return -1;
-  if (owner_ranges && !strcmp(owner_ranges, "1")) return 1;
-  if (enabled && !strcmp(enabled, "1") && engine && !strcmp(engine, "dual")) return 1;
+  int want_owner_ranges = (owner_ranges && owner_ranges[0])
+      ? !strcmp(owner_ranges, "1")
+      : (opts && opts->evidence_owner_ranges);
+  if (want_owner_ranges) return 1;
+  int want_history = (enabled && enabled[0])
+      ? !strcmp(enabled, "1")
+      : (opts && opts->ordinary_history);
+  const char *eff_engine = (engine && engine[0])
+      ? engine
+      : ((opts && opts->ordinary_history_engine_configured && opts->ordinary_history_engine[0])
+             ? opts->ordinary_history_engine
+             : NULL);
+  if (want_history && eff_engine && !strcmp(eff_engine, "dual")) return 1;
   int main_newer = history_probe_main_user_version(path);
   if (main_newer != 0) return main_newer;
   int n = snprintf(sidecar, sizeof(sidecar), "%s.ordinary-history", path);

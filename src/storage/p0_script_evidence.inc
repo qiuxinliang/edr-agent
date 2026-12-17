@@ -24,7 +24,9 @@ static int p0_script_available_locked(void) {
   int enabled = ordinary_history_enabled() && evidence_field_crypto_enabled();
 #ifdef _WIN32
   if (!getenv("EDR_ORDINARY_HISTORY") && !getenv("EDR_EVIDENCE_FIELD_ENCRYPT") &&
-      !getenv("EDR_EVIDENCE_FIELD_KEY_HEX")) enabled = 1;
+      !getenv("EDR_EVIDENCE_FIELD_KEY_HEX") &&
+      !s_storage_opts.ordinary_history_configured &&
+      !s_storage_opts.evidence_field_encrypt_configured) enabled = 1;
 #endif
   return enabled && s_db && s_status.db_open && s_field_crypto.key_state >= 0 &&
       sqlite3_db_readonly(s_db, "main") == 0;
@@ -721,9 +723,10 @@ static void p0_script_capture_locked(const EdrBehaviorRecord *r, const char *tri
   /* Never run pressure retirement or use reserved headroom to admit an
    * optional supplement. One bounded transaction per source, not per owner. */
   const char *mode = getenv("EDR_P0_SCRIPT_CAS");
-  const char *post_mode = getenv("EDR_P0_POST_SCRIPT_CAS");
   int cas = mode && !strcmp(mode, "1");
-  int post_cas = post_mode && !strcmp(post_mode, "1");
+  int post_cas = cache_opt_bool("EDR_P0_POST_SCRIPT_CAS",
+                                s_storage_opts.p0_post_script_cas,
+                                s_storage_opts.p0_post_script_cas_configured, 0);
   const uint64_t work = 32768u + 8192u * (count + 1u) +
       (post_cas ? (2ULL * input.owners * P0_POST_CAS_REF_BYTES +
                    (input.owners ? input.length + 128u : 0u))

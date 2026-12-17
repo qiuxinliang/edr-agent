@@ -4,6 +4,7 @@
 #include "edr/linux_security_observation.h"
 #include "edr/policy_v2.h"
 #include "edr/p0_source_only_contract.h"
+#include "edr/windows_event_policy.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -29,6 +30,11 @@ static atomic_uint_fast64_t g_event_boot_nonce = ATOMIC_VAR_INIT(0);
 #define RANSOM_ADMISSION_BUCKETS 128u
 #define RANSOM_ADMISSION_FILES 256u
 #define RANSOM_ADMISSION_SAMPLE_FILES 64u
+#define RANSOM_ADMISSION_BURST_BUDGET 450u
+#define RANSOM_ADMISSION_NOTE_CAP 16u
+#define RANSOM_ADMISSION_RENAME_CAP 64u
+#define RANSOM_ADMISSION_CHECKPOINT_STRIDE 16u
+#define RANSOM_ADMISSION_CHECKPOINT_CAP 32u
 #define RANSOM_NOTE_BUCKETS 128u
 #define RANSOM_NOTE_FILES 16u
 
@@ -78,7 +84,11 @@ typedef struct {
   int64_t window_start_ns;
   uint32_t file_events;
   uint32_t unique_files;
+  uint32_t promoted_events;
   uint16_t sample_files;
+  uint16_t note_promoted;
+  uint16_t rename_promoted;
+  uint16_t checkpoint_promoted;
   uint8_t promoted;
   RansomAdmissionFile files[RANSOM_ADMISSION_FILES];
 } RansomAdmissionBucket;
@@ -933,7 +943,9 @@ static void append_record_kv(EdrBehaviorRecord *r, const char *fmt, ...) {
 }
 
 int edr_behavior_file_activity_priority(EdrBehaviorRecord *r) {
-  if (!r || !file_path_usable_for_ransom(r->file_path)) return -1;
+  if (!r) return -1;
+  r->ransom_admission_promoted = 0u;
+  if (!file_path_usable_for_ransom(r->file_path)) return -1;
   int mutation = r->type == EDR_EVENT_FILE_WRITE || r->type == EDR_EVENT_FILE_RENAME;
   if ((mutation || r->type == EDR_EVENT_FILE_DELETE) &&
       edr_policy_v2_ransomware_enabled("honey") &&
@@ -949,7 +961,8 @@ int edr_behavior_file_activity_priority(EdrBehaviorRecord *r) {
    * only protects a generation-bound candidate burst from the ordinary queue
    * reservation and captures bounded event-adjacent content snapshots. */
   if (!mutation || !r->pid || !r->process_start_key ||
-      known_low_value_ransom_counter_process(r) || ransom_counter_allowlisted(r)) {
+      known_low_value_ransom_counter_process(r) || ransom_counter_allowlisted(r) ||
+      edr_windows_is_dllhost_settingbackup_noise(r, r->file_path)) {
     return 1;
   }
   const char *window_value = getenv("EDR_RANSOM_COUNTER_WINDOW_S");
@@ -1011,7 +1024,36 @@ int edr_behavior_file_activity_priority(EdrBehaviorRecord *r) {
       r->ransom_sample_process_start_key = r->process_start_key;
     }
   }
-  return promoted ? 0 : 1;
+  if (!promoted) {
+    return 1;
+  }
+  int note_like = is_ransom_note_like_path(r->file_path);
+  int is_rename = r->type == EDR_EVENT_FILE_RENAME;
+  int promote_slot = 0;
+  ransom_admission_lock();
+  b = ransom_admission_bucket_for(r, now_ns, window_ns);
+  if (b->promoted_events < RANSOM_ADMISSION_BURST_BUDGET) {
+    b->promoted_events++;
+    promote_slot = 1;
+  } else if (r->ransom_content_sampled) {
+    promote_slot = 1;
+  } else if (note_like && b->note_promoted < RANSOM_ADMISSION_NOTE_CAP) {
+    b->note_promoted++;
+    promote_slot = 1;
+  } else if (is_rename && b->rename_promoted < RANSOM_ADMISSION_RENAME_CAP) {
+    b->rename_promoted++;
+    promote_slot = 1;
+  } else if (added && (b->unique_files % RANSOM_ADMISSION_CHECKPOINT_STRIDE) == 0u &&
+             b->checkpoint_promoted < RANSOM_ADMISSION_CHECKPOINT_CAP) {
+    b->checkpoint_promoted++;
+    promote_slot = 1;
+  }
+  ransom_admission_unlock();
+  if (promote_slot) {
+    r->ransom_admission_promoted = 1u;
+    return 0;
+  }
+  return 1;
 }
 
 void edr_behavior_enrich_file_activity(EdrBehaviorRecord *r) {
@@ -1071,12 +1113,15 @@ void edr_behavior_enrich_file_activity(EdrBehaviorRecord *r) {
       r->linux_canary_mutation = r->linux_audit_mutation;
       r->linux_canary_old_path = old_canary;
     }
+    r->priority = 0u;
     append_record_kv(r, "ransom_canary=1 ransomware_kind=DETERMINISTIC_ENCRYPTION ransomware_severity=4");
   }
   if (!mass_write_enabled && !canary) {
     return;
   }
-  if (!canary && known_low_value_ransom_counter_process(r)) {
+  if (!canary &&
+      (known_low_value_ransom_counter_process(r) ||
+       edr_windows_is_dllhost_settingbackup_noise(r, r->file_path))) {
     append_record_kv(r, "ransom_counter_suppressed=1 low_value_ransom_process=1");
     return;
   }
@@ -1087,8 +1132,10 @@ void edr_behavior_enrich_file_activity(EdrBehaviorRecord *r) {
   if ((mutation || r->type == EDR_EVENT_FILE_CREATE) && is_ransom_note_like_path(r->file_path)) {
     RansomNoteBucket *nb = ransom_note_bucket_for(r->pid ? r->pid : 1u, now_ns, ransom_note_window_ns());
     (void)note_file_seen_or_add(nb, r->file_path);
+    int note_burst = nb->note_count >= (uint32_t)ransom_note_threshold();
+    if (note_burst) r->priority = 0u;
     append_record_kv(r, "ransom_note_count=%u%s", nb->note_count,
-                     nb->note_count >= (uint32_t)ransom_note_threshold() ? " ransom_note_burst=1" : "");
+                     note_burst ? " ransom_note_burst=1" : "");
   }
   if (r->type == EDR_EVENT_FILE_DELETE && !canary) {
     append_record_kv(r, "ransom_operation_context=1");
@@ -1196,6 +1243,7 @@ void edr_behavior_enrich_file_activity(EdrBehaviorRecord *r) {
     if (level > b->emitted_level) b->emitted_level = level;
     b->last_signal_ns = now_ns;
     b->coalesced_events = 0u;
+    r->priority = 0u;
     append_record_kv(r,
                      "file_rate=%.0f ext_burst=%u dir_burst=%u entropy_delta=%.2f high_entropy_ratio=%.2f "
                      "path_entropy=%.2f content_entropy=%.2f content_sample_bytes=%u content_entropy_ok=%d "
@@ -2477,7 +2525,10 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
 
   r->event_time_ns = (int64_t)slot->timestamp_ns;
   r->type = slot->type;
-  r->priority = slot->priority;
+  r->ransom_admission_promoted = slot->ransom_admission_promoted ? 1u : 0u;
+  /* Collector mass-write admission protects bus slots only; restore record
+   * priority to 1 unless enrichment emits canary/ransom_counter/note_burst. */
+  r->priority = (slot->priority == 0u && slot->ransom_admission_promoted) ? 1u : slot->priority;
   r->ransom_sample_process_start_key = slot->ransom_sample_process_start_key;
   r->ransom_content = slot->ransom_content;
   r->ransom_content_sampled = slot->ransom_content_sampled;

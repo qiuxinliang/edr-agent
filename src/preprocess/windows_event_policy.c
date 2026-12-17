@@ -626,6 +626,10 @@ static void classify_file(const EdrBehaviorRecord *r, EdrWindowsEventPolicy *p) 
       }
     }
   }
+  if (!p->high_value && edr_windows_is_dllhost_settingbackup_noise(r, path)) {
+    mark_noisy(p, "windows_settingbackup_noise", "noise_settingbackup");
+    return;
+  }
   if (ransom_note_like_path(path) || has_ci_path(r->script_snippet, "ransom_counter=1") ||
       has_ci_path(r->script_snippet, "ransom_note_burst=1")) {
     mark_suspicious(p, "ransomware_note_or_file_burst", "ransomware_behavior");

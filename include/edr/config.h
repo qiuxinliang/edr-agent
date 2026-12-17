@@ -208,6 +208,8 @@ typedef struct EdrConfig {
     /* Independent owner budget and volume free-space floor; 0 derives safely. */
     uint32_t command_state_owner_budget_mb;
     uint32_t storage_min_free_mb;
+    /* Opt-in local cache & sidecar storage modes. Defaults remain legacy. */
+    EdrOfflineStorageOptions storage;
   } offline;
 
   struct {

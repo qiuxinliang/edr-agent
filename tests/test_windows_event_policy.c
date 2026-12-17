@@ -723,6 +723,54 @@ static void test_user_temp_payload_drops_remain_high_value(void) {
   }
 }
 
+static void test_dllhost_settingbackup_noise_and_com_hijack_guards(void) {
+  EdrBehaviorRecord r;
+  EdrWindowsEventPolicy p;
+
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  snprintf(r.process_name, sizeof(r.process_name), "dllhost.exe");
+  snprintf(r.exe_path, sizeof(r.exe_path), "C:\\Windows\\System32\\dllhost.exe");
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Users\\alice\\AppData\\Local\\Microsoft\\Windows\\SettingBackup\\data.dat");
+  edr_windows_event_policy_apply(&r);
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(p.applies && p.noisy && !p.high_value && !p.should_emit && !p.should_persist);
+  assert(r.priority == 2u);
+  assert(strstr(p.reason, "windows_settingbackup_noise") != NULL);
+
+  /* Negative cases: FILE_RENAME, executable drop, empty exe_path, high confidence. */
+  init_record(&r, EDR_EVENT_FILE_RENAME);
+  snprintf(r.process_name, sizeof(r.process_name), "dllhost.exe");
+  snprintf(r.exe_path, sizeof(r.exe_path), "C:\\Windows\\System32\\dllhost.exe");
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Users\\alice\\AppData\\Local\\Microsoft\\Windows\\SettingBackup\\doc.locked");
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(!p.noisy);
+
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  snprintf(r.exe_path, sizeof(r.exe_path), "C:\\Windows\\System32\\dllhost.exe");
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Users\\alice\\AppData\\Local\\Microsoft\\Windows\\SettingBackup\\drop.dll");
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(!p.noisy);
+
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  snprintf(r.process_name, sizeof(r.process_name), "dllhost.exe");
+  r.exe_path[0] = '\0';
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Users\\alice\\AppData\\Local\\Microsoft\\Windows\\SettingBackup\\data.dat");
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(!p.noisy);
+
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  snprintf(r.exe_path, sizeof(r.exe_path), "C:\\Windows\\System32\\dllhost.exe");
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Users\\alice\\AppData\\Local\\Microsoft\\Windows\\SettingBackup\\data.dat");
+  snprintf(r.detection_context, sizeof(r.detection_context), "{\"confidence\":0.9}");
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(!p.noisy && p.should_emit && p.should_persist);
+}
+
 int main(void) {
   edr_windows_event_policy_configure(NULL);
   test_registry_hive_path_boundary();
@@ -760,6 +808,7 @@ int main(void) {
   test_policy_status_marks_overlong_drop_context();
   test_winsxs_temp_and_delete_are_excluded_from_temp_drop();
   test_user_temp_payload_drops_remain_high_value();
+  test_dllhost_settingbackup_noise_and_com_hijack_guards();
   puts("windows_event_policy ok");
   return 0;
 }

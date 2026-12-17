@@ -22,6 +22,7 @@
 
 /* Bound at startup and only after successful acceptance of a policy. */
 void edr_local_evidence_cache_apply_policy(const EdrEvidenceCachePolicy *policy);
+void edr_local_evidence_cache_apply_storage_options(const EdrOfflineStorageOptions *opts);
 EdrEvidenceCachePolicyReceipt edr_local_evidence_cache_policy_receipt(void);
 
 /* Disjoint decisions for ordinary inputs that did not request durable storage. */
@@ -321,6 +322,8 @@ int edr_local_evidence_cache_startup_preflight(const char *path, uint32_t max_db
 /* Read-only snapshot. Only 0 permits rollback. A CAS-aware target can
  * consume pooled trigger bodies but still cannot read process originals. */
 int edr_local_evidence_cache_script_rollback_preflight(const char *path, int target_reads_cas);
+int edr_local_evidence_cache_script_rollback_preflight_with_options(
+    const char *path, int target_reads_cas, const EdrOfflineStorageOptions *opts);
 
 /* Finite, exclusive maintenance operation for the installed updater/operator.
  * The Agent must be stopped and the selected rollback binary must support

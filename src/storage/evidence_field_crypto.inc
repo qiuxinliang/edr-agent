@@ -64,9 +64,11 @@ static void hex_encode_bytes(const uint8_t *in, size_t len, char *out) {
 }
 
 static int evidence_field_crypto_enabled(void) {
-  const char *enc = getenv("EDR_EVIDENCE_FIELD_ENCRYPT");
   const char *hex = getenv("EDR_EVIDENCE_FIELD_KEY_HEX");
-  return (enc && strcmp(enc, "1") == 0) || (hex && hex[0] != '\0');
+  return cache_opt_bool("EDR_EVIDENCE_FIELD_ENCRYPT",
+                        s_storage_opts.evidence_field_encrypt,
+                        s_storage_opts.evidence_field_encrypt_configured, 0) ||
+         (hex && hex[0] != '\0');
 }
 
 #if defined(EDR_HAVE_FIELD_AES_GCM)

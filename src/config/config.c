@@ -1474,6 +1474,49 @@ static int load_offline(toml_table_t *t, EdrConfig *cfg) {
     fprintf(stderr, "offline.evidence_cache_selected_retention_hours must cover the recent window\n");
     return -1;
   }
+  struct {
+    const char *name;
+    bool *value;
+    bool *configured;
+  } bool_fields[] = {
+    {"ordinary_history", &cfg->offline.storage.ordinary_history,
+     &cfg->offline.storage.ordinary_history_configured},
+    {"evidence_owner_ranges", &cfg->offline.storage.evidence_owner_ranges,
+     &cfg->offline.storage.evidence_owner_ranges_configured},
+    {"evidence_field_encrypt", &cfg->offline.storage.evidence_field_encrypt,
+     &cfg->offline.storage.evidence_field_encrypt_configured},
+    {"p0_post_script_cas", &cfg->offline.storage.p0_post_script_cas,
+     &cfg->offline.storage.p0_post_script_cas_configured},
+    {"baseline_sidecar_encrypt", &cfg->offline.storage.baseline_sidecar_encrypt,
+     &cfg->offline.storage.baseline_sidecar_encrypt_configured},
+  };
+  for (size_t i = 0; i < sizeof(bool_fields) / sizeof(bool_fields[0]); ++i) {
+    if (!toml_raw_in(t, bool_fields[i].name)) continue;
+    toml_datum_t d = toml_bool_in(t, bool_fields[i].name);
+    if (!d.ok) {
+      fprintf(stderr, "invalid offline.%s (expected bool)\n", bool_fields[i].name);
+      return -1;
+    }
+    *bool_fields[i].value = d.u.b != 0;
+    *bool_fields[i].configured = true;
+  }
+  if (toml_raw_in(t, "ordinary_history_engine")) {
+    toml_datum_t d = toml_string_in(t, "ordinary_history_engine");
+    if (!d.ok || !d.u.s) {
+      free(d.u.s);
+      fprintf(stderr, "invalid offline.ordinary_history_engine (expected string)\n");
+      return -1;
+    }
+    if (d.u.s[0] && strcmp(d.u.s, "sqlite") != 0 && strcmp(d.u.s, "dual") != 0) {
+      free(d.u.s);
+      fprintf(stderr, "invalid offline.ordinary_history_engine (expected \"sqlite\" or \"dual\")\n");
+      return -1;
+    }
+    snprintf(cfg->offline.storage.ordinary_history_engine,
+             sizeof(cfg->offline.storage.ordinary_history_engine), "%s", d.u.s);
+    cfg->offline.storage.ordinary_history_engine_configured = true;
+    free(d.u.s);
+  }
   return 0;
 }
 
@@ -2404,6 +2447,10 @@ void edr_config_apply_defaults(EdrConfig *cfg) {
   cfg->offline.evidence_cache_selected_retention_hours = 0u;
   cfg->offline.command_state_owner_budget_mb = 0u;
   cfg->offline.storage_min_free_mb = 0u;
+  {
+    const EdrOfflineStorageOptions storage_defaults = EDR_OFFLINE_STORAGE_OPTIONS_DEFAULT;
+    cfg->offline.storage = storage_defaults;
+  }
 
   cfg->resource_limit.cpu_limit_percent = 1u;
   cfg->resource_limit.memory_limit_mb = 100u;

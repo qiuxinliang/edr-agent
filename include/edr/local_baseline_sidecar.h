@@ -1,6 +1,7 @@
 #ifndef EDR_LOCAL_BASELINE_SIDECAR_H
 #define EDR_LOCAL_BASELINE_SIDECAR_H
 
+#include "edr/evidence_cache_policy.h"
 #include "edr/local_baseline.h"
 
 #include <stddef.h>
@@ -21,6 +22,8 @@ EdrLocalBaselineSidecar *edr_baseline_sidecar_open(const char *db_path);
 void edr_baseline_sidecar_close(EdrLocalBaselineSidecar *sc);
 /* Read-only preflight. Zero only for absent state or a legacy-readable checkpoint. */
 int edr_baseline_legacy_preflight(const char *evidence_cache_path);
+int edr_baseline_legacy_preflight_with_options(const char *evidence_cache_path,
+                                               const EdrOfflineStorageOptions *opts);
 
 /* Saves or loads engine state atomically in baseline_checkpoint (id=1) with integrity check. */
 int edr_baseline_sidecar_save_checkpoint(EdrLocalBaselineSidecar *sc,

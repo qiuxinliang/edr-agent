@@ -19,6 +19,7 @@
 #include <unistd.h>
 #endif
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -238,6 +239,22 @@ static int edr_si_env_bool(const char *name, int fallback) {
     return fallback;
   }
   return !(v[0] == '0' || v[0] == 'n' || v[0] == 'N' || v[0] == 'f' || v[0] == 'F');
+}
+
+static atomic_int s_si_ordinary_history_cfg = -1;
+
+void edr_sensor_interest_set_ordinary_history(int enabled) {
+  int val = enabled < 0 ? -1 : (enabled ? 1 : 0);
+  atomic_store_explicit(&s_si_ordinary_history_cfg, val, memory_order_release);
+}
+
+static int edr_si_ordinary_history_enabled(void) {
+  const char *v = getenv("EDR_ORDINARY_HISTORY");
+  if (v && v[0]) {
+    return !(v[0] == '0' || v[0] == 'n' || v[0] == 'N' || v[0] == 'f' || v[0] == 'F');
+  }
+  int cfg_val = atomic_load_explicit(&s_si_ordinary_history_cfg, memory_order_acquire);
+  return cfg_val >= 0 ? cfg_val : 0;
 }
 
 static char edr_si_fold(char c) {
@@ -1560,7 +1577,7 @@ int edr_sensor_interest_should_admit(const EdrSensorInterestEvent *event) {
     break;
   case EDR_EVENT_DLL_LOAD:
     matched = edr_si_env_bool("EDR_COLLECTOR_KEEP_LIFECYCLE", 0) ||
-              edr_si_env_bool("EDR_ORDINARY_HISTORY", 0);
+              edr_si_ordinary_history_enabled();
     break;
   case EDR_EVENT_AUTH_LOGIN:
   case EDR_EVENT_AUTH_LOGOUT:

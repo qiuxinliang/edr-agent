@@ -795,11 +795,13 @@ static void test_p0_script_budget_flood_observability(void) {
 typedef struct {
   int count;
   EdrTelemetryFloodAlert last;
+  EdrTelemetryFloodAlert items[16];
 } S3TelemetryFloodCapture;
 
 static void s3_proc_flood_cb(const EdrTelemetryFloodAlert *alert, void *user) {
   S3TelemetryFloodCapture *cap = (S3TelemetryFloodCapture *)user;
   if (!cap || !alert) return;
+  if (cap->count < 16) cap->items[cap->count] = *alert;
   cap->count++;
   cap->last = *alert;
 }
@@ -895,6 +897,105 @@ static void test_process_flood_limiter_and_generation_elevation(void) {
   s3_unsetenv("EDR_TEST_PROCESS_FLOOD_PER_MIN");
 }
 
+static void test_flood_rollover_settingbackup_and_storage_options(void) {
+  const int64_t sec = INT64_C(1000000000);
+  const int64_t t0 = INT64_C(1797204000000000000);
+  char db[256];
+  make_db_path(db, sizeof(db), "flood-sb-opts");
+  remove_db_files(db);
+
+  s3_unsetenv("EDR_ORDINARY_HISTORY");
+  s3_unsetenv("EDR_ORDINARY_HISTORY_ENGINE");
+  s3_unsetenv("EDR_EVIDENCE_OWNER_RANGES");
+  s3_unsetenv("EDR_EVIDENCE_FIELD_ENCRYPT");
+  s3_unsetenv("EDR_P0_POST_SCRIPT_CAS");
+  s3_setenv("EDR_TEST_PROCESS_FLOOD_PER_MIN", "3");
+
+  /* Apply [offline] storage options via config contract without env vars. */
+  EdrOfflineStorageOptions opts = EDR_OFFLINE_STORAGE_OPTIONS_DEFAULT;
+  opts.ordinary_history = true;
+  opts.ordinary_history_configured = true;
+  snprintf(opts.ordinary_history_engine, sizeof(opts.ordinary_history_engine), "sqlite");
+  opts.ordinary_history_engine_configured = true;
+  opts.evidence_owner_ranges = true;
+  opts.evidence_owner_ranges_configured = true;
+  opts.p0_post_script_cas = true;
+  opts.p0_post_script_cas_configured = true;
+  edr_local_evidence_cache_apply_storage_options(&opts);
+
+  edr_local_evidence_cache_test_set_now_unix_ns(t0);
+  edr_local_evidence_cache_test_set_retention_monotonic_ms(1000);
+  assert(edr_local_evidence_cache_open(db, 32u, 24u) == 0);
+  assert(sql_i64(db, "PRAGMA user_version") == 6);
+  assert(sql_i64(db, "SELECT count(*) FROM sqlite_master WHERE type='table' "
+                     "AND name='compact_context_owner_ranges'") == 1);
+  assert(edr_local_evidence_cache_script_rollback_preflight_with_options(db, 1, &opts) == 1);
+
+  S3TelemetryFloodCapture cap = {0};
+  edr_local_evidence_cache_set_process_flood_callback(s3_proc_flood_cb, &cap);
+  EdrBehaviorRecord *rec = calloc(1, sizeof(*rec));
+  assert(rec != NULL);
+
+  /* 1. Legitimate dllhost.exe SettingBackup writes stay noise: no p0_candidates, no flood alert. */
+  for (int i = 0; i < 8; ++i) {
+    char eid[32], fpath[160];
+    snprintf(eid, sizeof(eid), "sb-%d", i);
+    snprintf(fpath, sizeof(fpath),
+             "C:\\Users\\alice\\AppData\\Local\\Microsoft\\Windows\\SettingBackup\\item_%d.dat", i);
+    edr_local_evidence_cache_test_set_now_unix_ns(t0 + (int64_t)i * 1000000LL);
+    init_ordinary_file_rec(rec, t0 + (int64_t)i * 1000000LL, 930u, 9301u,
+                           UINT64_C(133000000000000930), eid, fpath);
+    snprintf(rec->process_name, sizeof(rec->process_name), "dllhost.exe");
+    snprintf(rec->exe_path, sizeof(rec->exe_path), "C:\\Windows\\System32\\dllhost.exe");
+    edr_local_evidence_cache_record_behavior(rec);
+  }
+  EdrEvidenceCacheStatus st;
+  edr_local_evidence_cache_get_status(&st);
+  assert(st.p0_candidates_written == 0u);
+  assert(st.artifacts_written == 0u);
+  assert(st.process_flood_dropped == 0u);
+  assert(cap.count == 0);
+
+  /* 2. Two distinct non-noise processes flooding + minute rollover summary alert. */
+  for (int i = 0; i < 6; ++i) {
+    char eid[32], fpath[64];
+    snprintf(eid, sizeof(eid), "f1-%d", i);
+    snprintf(fpath, sizeof(fpath), "C:\\Temp\\f1_%d.txt", i);
+    edr_local_evidence_cache_test_set_now_unix_ns(t0 + 10000000LL + (int64_t)i * 1000000LL);
+    init_ordinary_file_rec(rec, t0 + 10000000LL + (int64_t)i * 1000000LL, 931u, 9311u,
+                           UINT64_C(133000000000000931), eid, fpath);
+    edr_local_evidence_cache_record_behavior(rec);
+  }
+  for (int i = 0; i < 5; ++i) {
+    char eid[32], fpath[64];
+    snprintf(eid, sizeof(eid), "f2-%d", i);
+    snprintf(fpath, sizeof(fpath), "C:\\Temp\\f2_%d.txt", i);
+    edr_local_evidence_cache_test_set_now_unix_ns(t0 + 20000000LL + (int64_t)i * 1000000LL);
+    init_ordinary_file_rec(rec, t0 + 20000000LL + (int64_t)i * 1000000LL, 932u, 9321u,
+                           UINT64_C(133000000000000932), eid, fpath);
+    edr_local_evidence_cache_record_behavior(rec);
+  }
+  assert(cap.count == 2);
+  assert(cap.items[0].pid == 931u && cap.items[0].dropped_count == 1u);
+  assert(cap.items[1].pid == 932u && cap.items[1].dropped_count == 1u);
+
+  /* Advance to next minute for pid 931 -> flushes rollover summary with dropped_count=3. */
+  edr_local_evidence_cache_test_set_now_unix_ns(t0 + 65 * sec);
+  init_ordinary_file_rec(rec, t0 + 65 * sec, 931u, 9311u,
+                         UINT64_C(133000000000000931), "f1-nextmin", "C:\\Temp\\f1_next.txt");
+  edr_local_evidence_cache_record_behavior(rec);
+  assert(cap.count == 3);
+  assert(cap.items[2].pid == 931u && cap.items[2].dropped_count == 3u);
+  assert(strcmp(cap.items[2].source_event_id, "f1-5") == 0);
+
+  edr_local_evidence_cache_set_process_flood_callback(NULL, NULL);
+  edr_local_evidence_cache_close();
+  edr_local_evidence_cache_apply_storage_options(NULL);
+  free(rec);
+  remove_db_files(db);
+  s3_unsetenv("EDR_TEST_PROCESS_FLOOD_PER_MIN");
+}
+
 int main(void) {
   test_4104_whitespace_end_to_end();
   test_post_script_cas_and_restore();
@@ -903,6 +1004,7 @@ int main(void) {
   test_delayed_script_read_budget(1);
   test_p0_script_budget_flood_observability();
   test_process_flood_limiter_and_generation_elevation();
+  test_flood_rollover_settingbackup_and_storage_options();
   puts("p0_script_stage3 ok");
   return 0;
 }

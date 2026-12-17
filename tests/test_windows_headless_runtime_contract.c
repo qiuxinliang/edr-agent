@@ -203,6 +203,12 @@ int main(void) {
                          "native worker must install the bounded 15-minute forensic version check");
   ok &= require_contains(worker, "EDR_FORENSIC_PREFETCH_RETRY_SEC\", L\"900",
                          "native worker must install the bounded 15-minute forensic prefetch retry");
+  ok &= require_contains(worker, "EDR_ORDINARY_HISTORY",
+                         "native worker uninstall cleanup must clear ordinary history setting");
+  ok &= require_contains(worker, "EDR_EVIDENCE_OWNER_RANGES",
+                         "native worker uninstall cleanup must clear owner range format setting");
+  ok &= require_contains(worker, "EDR_BASELINE_SIDECAR_ENCRYPT",
+                         "native worker uninstall cleanup must clear baseline sidecar encryption setting");
   ok &= require_absent(worker, "--attestation-token",
                        "worker must not pass the token through a command-line argument");
   ok &= require_absent(worker, "INFINITE",
@@ -227,6 +233,18 @@ int main(void) {
                          "scheduled-task installation must preserve the 15-minute forensic version check");
   ok &= require_contains(autorun, "SetEnvironmentVariable(\"EDR_FORENSIC_PREFETCH_RETRY_SEC\", \"900\"",
                          "scheduled-task installation must preserve the 15-minute forensic prefetch retry");
+  ok &= require_contains(autorun, "\"EDR_ORDINARY_HISTORY\"",
+                         "task launcher must forward EDR_ORDINARY_HISTORY across upgrades");
+  ok &= require_contains(autorun, "\"EDR_ORDINARY_HISTORY_ENGINE\"",
+                         "task launcher must forward EDR_ORDINARY_HISTORY_ENGINE across upgrades");
+  ok &= require_contains(autorun, "\"EDR_EVIDENCE_OWNER_RANGES\"",
+                         "task launcher must forward EDR_EVIDENCE_OWNER_RANGES across upgrades");
+  ok &= require_contains(autorun, "\"EDR_EVIDENCE_FIELD_ENCRYPT\"",
+                         "task launcher must forward EDR_EVIDENCE_FIELD_ENCRYPT across upgrades");
+  ok &= require_contains(autorun, "\"EDR_P0_POST_SCRIPT_CAS\"",
+                         "task launcher must forward EDR_P0_POST_SCRIPT_CAS across upgrades");
+  ok &= require_contains(autorun, "\"EDR_BASELINE_SIDECAR_ENCRYPT\"",
+                         "task launcher must forward EDR_BASELINE_SIDECAR_ENCRYPT across upgrades");
   free(autorun);
 
   char *service_installer = read_source(root, "scripts/windows_service_install.ps1");
@@ -249,6 +267,12 @@ int main(void) {
                          "service uninstall must remove the forensic version check setting");
   ok &= require_contains(service_installer, "EDR_FORENSIC_PREFETCH_RETRY_SEC",
                          "service uninstall must remove the forensic prefetch retry setting");
+  ok &= require_contains(service_installer, "EDR_ORDINARY_HISTORY",
+                         "service uninstall must remove EDR_ORDINARY_HISTORY");
+  ok &= require_contains(service_installer, "EDR_EVIDENCE_OWNER_RANGES",
+                         "service uninstall must remove EDR_EVIDENCE_OWNER_RANGES");
+  ok &= require_contains(service_installer, "EDR_BASELINE_SIDECAR_ENCRYPT",
+                         "service uninstall must remove EDR_BASELINE_SIDECAR_ENCRYPT");
   free(service_installer);
 
   char *installer_ps = read_source(root, "scripts/edr_agent_install.ps1");
@@ -773,6 +797,16 @@ int main(void) {
   ok &= require_contains(legacy_inno, "#ifndef EDR_ALLOW_LEGACY_INSTALLER",
                          "legacy GUI installer must be disabled unless a lab-only flag is explicit");
   free(legacy_inno);
+
+  char *uninst = read_source(root, "src/installer_worker/headless_uninstaller_win.c");
+  if (!uninst) return 1;
+  ok &= require_contains(uninst, "EDR_ORDINARY_HISTORY",
+                         "headless uninstaller must clean up EDR_ORDINARY_HISTORY");
+  ok &= require_contains(uninst, "EDR_EVIDENCE_OWNER_RANGES",
+                         "headless uninstaller must clean up EDR_EVIDENCE_OWNER_RANGES");
+  ok &= require_contains(uninst, "EDR_BASELINE_SIDECAR_ENCRYPT",
+                         "headless uninstaller must clean up EDR_BASELINE_SIDECAR_ENCRYPT");
+  free(uninst);
 
   return ok ? 0 : 1;
 }
