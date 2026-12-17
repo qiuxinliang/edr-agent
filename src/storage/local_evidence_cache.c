@@ -397,6 +397,24 @@ static ContextWindowSlot s_context_windows[EDR_EVIDENCE_CONTEXT_WINDOWS];
 static MetricSlot s_metrics[EDR_EVIDENCE_METRIC_SLOTS];
 static uint64_t s_metric_retry_after_ns;
 static CandidateDedupeSlot s_candidate_dedupe[EDR_EVIDENCE_CANDIDATE_DEDUP_SLOTS];
+#define EDR_EVIDENCE_FILE_WRITE_FOLD_SLOTS 64u
+typedef struct {
+  uint8_t used;
+  uint32_t pid;
+  uint64_t process_start_key;
+  uint64_t process_creation_filetime_100ns;
+  uint64_t file_key;
+  int64_t first_ns;
+  int64_t last_ns;
+  uint32_t folded_count;
+  char endpoint_id[48];
+  char tenant_id[48];
+  char path_sha256[65];
+  char policy_reason[64];
+  char candidate_id[160];
+} FileWriteCandidateFoldSlot;
+static FileWriteCandidateFoldSlot s_file_write_fold[EDR_EVIDENCE_FILE_WRITE_FOLD_SLOTS];
+static uint32_t s_file_write_fold_next = 0u;
 static OrdinaryAggregateSlot s_ordinary_agg[EDR_EVIDENCE_AGG_SLOTS];
 static EdrEvidenceCachePolicy s_cache_policy = EDR_EVIDENCE_CACHE_POLICY_DEFAULT;
 static EdrOfflineStorageOptions s_storage_opts = EDR_OFFLINE_STORAGE_OPTIONS_DEFAULT;
@@ -8477,6 +8495,8 @@ next_candidate:
       if (!strcmp(s_context_windows[j].candidate_id, ids[i])) memset(&s_context_windows[j], 0, sizeof(s_context_windows[j]));
     for (unsigned j = 0; j < EDR_EVIDENCE_CANDIDATE_DEDUP_SLOTS; ++j)
       if (!strcmp(s_candidate_dedupe[j].candidate_id, ids[i])) memset(&s_candidate_dedupe[j], 0, sizeof(s_candidate_dedupe[j]));
+    for (unsigned j = 0; j < EDR_EVIDENCE_FILE_WRITE_FOLD_SLOTS; ++j)
+      if (!strcmp(s_file_write_fold[j].candidate_id, ids[i])) memset(&s_file_write_fold[j], 0, sizeof(s_file_write_fold[j]));
   }
   s_status.retention_groups_retired += groups;
   s_status.retention_groups_held += held;
@@ -10081,6 +10101,8 @@ static int evidence_cache_close_locked(void) {
   recent_commit_clear_all();
   post_file_dedup_clear_all();
 #endif
+  memset(s_file_write_fold, 0, sizeof(s_file_write_fold));
+  s_file_write_fold_next = 0u;
   self_storage_dir_clear();
   s_status.db_open = 0;
   return 0;
@@ -10312,6 +10334,8 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
   memset(s_metrics, 0, sizeof(s_metrics));
   s_metric_retry_after_ns = 0u;
   memset(s_candidate_dedupe, 0, sizeof(s_candidate_dedupe));
+  memset(s_file_write_fold, 0, sizeof(s_file_write_fold));
+  s_file_write_fold_next = 0u;
   memset(s_ordinary_agg, 0, sizeof(s_ordinary_agg));
   memset(s_dns_resolutions, 0, sizeof(s_dns_resolutions));
   s_dns_resolution_next = 0u;
@@ -11442,6 +11466,139 @@ int edr_local_evidence_cache_is_candidate(const EdrBehaviorRecord *r) {
   EvidenceContextFacts facts = {0};
   return evidence_should_store_record(r, &facts);
 }
+
+#if defined(EDR_HAVE_SQLITE)
+static uint32_t file_write_candidate_fold_window_s(void) {
+  return env_u32_clamped("EDR_EVIDENCE_FILE_WRITE_CANDIDATE_FOLD_SEC", 60u, 0u, 300u);
+}
+
+static void file_write_candidate_fold_path_sha256(const char *path, char out[65]) {
+  char norm[1024];
+  size_t len = 0u;
+  out[0] = '\0';
+  if (path) {
+    for (; path[len] && len + 1u < sizeof(norm); ++len) {
+      norm[len] = edr_win_fold_path_ch(path[len]);
+    }
+  }
+  norm[len] = '\0';
+  (void)edr_sha256_hex((const uint8_t *)norm, len, out);
+}
+
+static int file_write_candidate_fold_eligible(const EdrBehaviorRecord *r,
+                                              EvidenceContextFacts *facts,
+                                              char *reason_out, size_t reason_cap) {
+  if (reason_out && reason_cap > 0u) reason_out[0] = '\0';
+  if (!r || r->type != EDR_EVENT_FILE_WRITE) return 0;
+  if (r->pid == 0u || r->process_start_key == 0u ||
+      r->process_creation_filetime_100ns == 0u ||
+      !r->endpoint_id[0] || !r->tenant_id[0]) {
+    return 0;
+  }
+  const char *path = edr_behavior_event_path(r);
+  if (!path || !path[0]) return 0;
+  if (evidence_has_priority_or_high_confidence_context(r, facts)) return 0;
+  if (evidence_text_has_high_signal(r, facts)) return 0;
+  if (r->pmfe_snapshot[0] || r->cert_revoked_ancestor || r->collector_evidence_gate[0]) return 0;
+  if (strstr(r->script_snippet, "ransom_counter=1") ||
+      strstr(r->script_snippet, "ransom_note_burst=1") ||
+      strstr(r->script_snippet, "canary")) {
+    return 0;
+  }
+  EdrWindowsEventPolicy pol;
+  memset(&pol, 0, sizeof(pol));
+  edr_windows_event_policy_evaluate(r, &pol);
+  if (!pol.should_persist) return 0;
+  if (reason_out && reason_cap > 0u) {
+    copy_s(reason_out, reason_cap, pol.reason[0] ? pol.reason : "policy_file_write");
+  }
+  return 1;
+}
+
+static int file_write_candidate_fold_match_locked(const EdrBehaviorRecord *r,
+                                                  int64_t ts, uint64_t file_key,
+                                                  const char *policy_reason,
+                                                  const char *candidate_id) {
+  uint32_t win_s = file_write_candidate_fold_window_s();
+  if (win_s == 0u || !r || !policy_reason || !policy_reason[0]) return 0;
+  char path_sha[65];
+  file_write_candidate_fold_path_sha256(edr_behavior_event_path(r), path_sha);
+  int64_t win_ns = (int64_t)win_s * 1000000000LL;
+  for (size_t i = 0u; i < EDR_EVIDENCE_FILE_WRITE_FOLD_SLOTS; ++i) {
+    FileWriteCandidateFoldSlot *s = &s_file_write_fold[i];
+    if (!s->used) continue;
+    if (candidate_id && candidate_id[0] &&
+        strcmp(s->candidate_id, candidate_id) == 0) {
+      return 0;
+    }
+    if (s->pid != r->pid ||
+        s->process_start_key != r->process_start_key ||
+        s->process_creation_filetime_100ns != r->process_creation_filetime_100ns ||
+        s->file_key != file_key ||
+        strcmp(s->endpoint_id, r->endpoint_id) != 0 ||
+        strcmp(s->tenant_id, r->tenant_id) != 0 ||
+        strcmp(s->policy_reason, policy_reason) != 0 ||
+        strcmp(s->path_sha256, path_sha) != 0) {
+      continue;
+    }
+    if (ts >= s->first_ns && (ts - s->first_ns) <= win_ns) {
+      s->last_ns = ts;
+      s->folded_count++;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static void file_write_candidate_fold_admit_locked(const EdrBehaviorRecord *r,
+                                                   int64_t ts, uint64_t file_key,
+                                                   const char *policy_reason,
+                                                   const char *candidate_id) {
+  if (file_write_candidate_fold_window_s() == 0u || !r ||
+      !policy_reason || !policy_reason[0] || !candidate_id || !candidate_id[0]) {
+    return;
+  }
+  char path_sha[65];
+  file_write_candidate_fold_path_sha256(edr_behavior_event_path(r), path_sha);
+  FileWriteCandidateFoldSlot *target = NULL;
+  for (size_t i = 0u; i < EDR_EVIDENCE_FILE_WRITE_FOLD_SLOTS; ++i) {
+    FileWriteCandidateFoldSlot *s = &s_file_write_fold[i];
+    if (!s->used && !target) {
+      target = s;
+      continue;
+    }
+    if (s->used &&
+        s->pid == r->pid &&
+        s->process_start_key == r->process_start_key &&
+        s->process_creation_filetime_100ns == r->process_creation_filetime_100ns &&
+        s->file_key == file_key &&
+        strcmp(s->endpoint_id, r->endpoint_id) == 0 &&
+        strcmp(s->tenant_id, r->tenant_id) == 0 &&
+        strcmp(s->policy_reason, policy_reason) == 0 &&
+        strcmp(s->path_sha256, path_sha) == 0) {
+      target = s;
+      break;
+    }
+  }
+  if (!target) {
+    target = &s_file_write_fold[s_file_write_fold_next++ % EDR_EVIDENCE_FILE_WRITE_FOLD_SLOTS];
+  }
+  memset(target, 0, sizeof(*target));
+  target->used = 1u;
+  target->pid = r->pid;
+  target->process_start_key = r->process_start_key;
+  target->process_creation_filetime_100ns = r->process_creation_filetime_100ns;
+  target->file_key = file_key;
+  target->first_ns = ts;
+  target->last_ns = ts;
+  target->folded_count = 0u;
+  copy_s(target->endpoint_id, sizeof(target->endpoint_id), r->endpoint_id);
+  copy_s(target->tenant_id, sizeof(target->tenant_id), r->tenant_id);
+  copy_s(target->path_sha256, sizeof(target->path_sha256), path_sha);
+  copy_s(target->policy_reason, sizeof(target->policy_reason), policy_reason);
+  copy_s(target->candidate_id, sizeof(target->candidate_id), candidate_id);
+}
+#endif
 
 static int same_context_scope(const ContextWindowSlot *w,
                               const EdrBehaviorRecord *r) {
@@ -12877,6 +13034,21 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
       s_status.hot_ring_ingested++;
       goto done;
     }
+    char fw_fold_reason[64] = "";
+    int fw_fold_eligible = file_write_candidate_fold_window_s() > 0u &&
+        file_write_candidate_fold_eligible(r, &context_facts, fw_fold_reason,
+                                           sizeof(fw_fold_reason));
+    if (fw_fold_eligible &&
+        file_write_candidate_fold_match_locked(r, ts, resolved_file_key,
+                                               fw_fold_reason, candidate_id)) {
+      s_status.candidate_deduped++;
+      s_status.candidate_reused++;
+      s_status.file_coalesced++;
+      s_status.ordinary_coalesced++;
+      s_status.records_skipped++;
+      record_metric_drop(r, ts, EDR_EVIDENCE_COALESCED);
+      goto done;
+    }
     const RecentCommitSlot *recent = recent_commit_lookup_locked(candidate_id);
     if (recent && recent->alert_parent_frozen) {
       char record_sha256[65] = "";
@@ -12887,6 +13059,10 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
         context_candidate_count = context_exclude_trigger_owner(
             context_candidate_ids, context_candidate_count, candidate_id);
         edr_validation_trace_event(r, "local_retention", "candidate_committed");
+        if (fw_fold_eligible) {
+          file_write_candidate_fold_admit_locked(
+              r, ts, resolved_file_key, fw_fold_reason, candidate_id);
+        }
         candidate_dedupe_admit(r, ts, candidate_id, unresolved, 0, CANDIDATE_ANONYMOUS_NONE);
         s_status.candidate_deduped++;
         s_status.candidate_reused++;
@@ -12986,6 +13162,9 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
       recent_commit_record_locked(candidate_id, record_sha256, 0, "", "");
     }
     edr_validation_trace_event(r, "local_retention", "candidate_committed");
+    if (fw_fold_eligible) {
+      file_write_candidate_fold_admit_locked(r, ts, resolved_file_key, fw_fold_reason, candidate_id);
+    }
     if (!candidate_existing) {
       s_status.candidate_admitted++;
       promote_context_before_window(r, ts);

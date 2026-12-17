@@ -73,20 +73,27 @@ static uint32_t executor_env_u32(const char *name, uint32_t fallback,
 #ifdef _WIN32
 static void executor_lock(void) { EnterCriticalSection(&s_executor.lock); }
 static void executor_unlock(void) { LeaveCriticalSection(&s_executor.lock); }
-static void executor_wait(void) {
-  (void)SleepConditionVariableCS(&s_executor.wake, &s_executor.lock, 1000u);
+static void executor_wait_ms(uint32_t timeout_ms) {
+  if (timeout_ms < 1u) timeout_ms = 1u;
+  (void)SleepConditionVariableCS(&s_executor.wake, &s_executor.lock, (DWORD)timeout_ms);
 }
 static void executor_signal_all(void) { WakeAllConditionVariable(&s_executor.wake); }
 #else
 static void executor_lock(void) { pthread_mutex_lock(&s_executor.lock); }
 static void executor_unlock(void) { pthread_mutex_unlock(&s_executor.lock); }
-static void executor_wait(void) {
+static void executor_wait_ms(uint32_t timeout_ms) {
+  if (timeout_ms < 1u) timeout_ms = 1u;
   struct timespec deadline;
   if (clock_gettime(CLOCK_REALTIME, &deadline) != 0) {
     pthread_cond_wait(&s_executor.wake, &s_executor.lock);
     return;
   }
-  deadline.tv_sec += 1;
+  deadline.tv_sec += (time_t)(timeout_ms / 1000u);
+  deadline.tv_nsec += (long)(timeout_ms % 1000u) * 1000000L;
+  if (deadline.tv_nsec >= 1000000000L) {
+    deadline.tv_sec += 1;
+    deadline.tv_nsec -= 1000000000L;
+  }
   (void)pthread_cond_timedwait(&s_executor.wake, &s_executor.lock, &deadline);
 }
 static void executor_signal_all(void) { pthread_cond_broadcast(&s_executor.wake); }
@@ -110,6 +117,8 @@ static void *executor_main(void *arg)
 #endif
 {
   EdrCommandWorker *worker = (EdrCommandWorker *)arg;
+  uint32_t idle_wait_ms = 1000u;
+  uint32_t max_idle_ms = executor_env_u32("EDR_COMMAND_EXECUTOR_IDLE_MAX_MS", 15000u, 1000u, 60000u);
   for (;;) {
     executor_lock();
     if (!s_executor.accepting) {
@@ -117,6 +126,7 @@ static void *executor_main(void *arg)
       break;
     }
     s_executor.active_workers++;
+    uint64_t wake_before = s_executor.wake_count;
     executor_unlock();
 
     int rc = edr_command_replay_persisted_inbox_once_for_lane((int)worker->lane);
@@ -128,11 +138,22 @@ static void *executor_main(void *arg)
     if (rc > 0) {
       s_executor.executed_count++;
       s_executor.lane_executed[worker->lane]++;
+      idle_wait_ms = 1000u;
     } else if (rc < 0) {
       s_executor.replay_error_count++;
     }
     if (rc <= 0 && s_executor.accepting) {
-      executor_wait();
+      if (s_executor.wake_count != wake_before) {
+        idle_wait_ms = 1000u;
+      } else {
+        executor_wait_ms(idle_wait_ms);
+        if (s_executor.wake_count != wake_before) {
+          idle_wait_ms = 1000u;
+        } else {
+          uint32_t doubled = idle_wait_ms <= max_idle_ms / 2u ? idle_wait_ms * 2u : max_idle_ms;
+          idle_wait_ms = doubled;
+        }
+      }
     }
     executor_unlock();
   }

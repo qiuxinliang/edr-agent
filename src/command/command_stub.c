@@ -3573,6 +3573,138 @@ static void forensic_copy_lines(const char *jobdir, const uint8_t *pl, size_t le
   }
 }
 
+typedef struct {
+  int used;
+  int retry_count;
+  int64_t next_audit_ms;
+  char command_id[128];
+} DupRunningAuditThrottleSlot;
+
+typedef struct {
+  int used;
+  int64_t next_check_ms;
+  char path[1000];
+} OutboxPolicyHoldCooldownSlot;
+
+static DupRunningAuditThrottleSlot s_dup_running_audit[16];
+static uint32_t s_dup_running_audit_next = 0u;
+static OutboxPolicyHoldCooldownSlot s_outbox_policy_hold[32];
+static uint32_t s_outbox_policy_hold_next = 0u;
+
+#ifdef _WIN32
+static CRITICAL_SECTION s_command_throttle_lock;
+static volatile LONG s_command_throttle_lock_ready;
+static void command_throttle_lock(void) {
+  LONG state = InterlockedCompareExchange(&s_command_throttle_lock_ready, 1, 0);
+  if (state == 0) {
+    InitializeCriticalSection(&s_command_throttle_lock);
+    InterlockedExchange(&s_command_throttle_lock_ready, 2);
+  } else {
+    while (InterlockedCompareExchange(&s_command_throttle_lock_ready, 0, 0) == 1) {
+      Sleep(0);
+    }
+  }
+  EnterCriticalSection(&s_command_throttle_lock);
+}
+static void command_throttle_unlock(void) { LeaveCriticalSection(&s_command_throttle_lock); }
+#else
+static pthread_mutex_t s_command_throttle_lock = PTHREAD_MUTEX_INITIALIZER;
+static void command_throttle_lock(void) { pthread_mutex_lock(&s_command_throttle_lock); }
+static void command_throttle_unlock(void) { pthread_mutex_unlock(&s_command_throttle_lock); }
+#endif
+
+static int command_dup_running_audit_due(const char *command_id, int retry_count, int64_t now_ms) {
+  const char *raw = getenv("EDR_COMMAND_DUP_RUNNING_AUDIT_MS");
+  uint32_t cooldown_ms = 60000u;
+  if (raw && strcmp(raw, "0") == 0) {
+    return 1;
+  }
+  cooldown_ms = command_u32_env_clamped("EDR_COMMAND_DUP_RUNNING_AUDIT_MS", 60000u, 1000u, 300000u);
+  if (!command_id || !command_id[0]) return 1;
+  command_throttle_lock();
+  DupRunningAuditThrottleSlot *slot = NULL;
+  DupRunningAuditThrottleSlot *free_slot = NULL;
+  for (size_t i = 0u; i < 16u; ++i) {
+    DupRunningAuditThrottleSlot *s = &s_dup_running_audit[i];
+    if (!s->used) {
+      if (!free_slot) free_slot = s;
+      continue;
+    }
+    if (strcmp(s->command_id, command_id) == 0) {
+      slot = s;
+      break;
+    }
+  }
+  if (slot && slot->retry_count == retry_count && now_ms < slot->next_audit_ms) {
+    command_throttle_unlock();
+    return 0;
+  }
+  if (!slot) {
+    slot = free_slot ? free_slot : &s_dup_running_audit[s_dup_running_audit_next++ % 16u];
+  }
+  slot->used = 1;
+  slot->retry_count = retry_count;
+  slot->next_audit_ms = now_ms + (int64_t)cooldown_ms;
+  snprintf(slot->command_id, sizeof(slot->command_id), "%s", command_id);
+  command_throttle_unlock();
+  return 1;
+}
+
+static uint32_t outbox_policy_hold_recheck_ms(void) {
+  const char *raw = getenv("EDR_FORENSIC_POLICY_HOLD_RECHECK_MS");
+  if (raw && strcmp(raw, "0") == 0) {
+    return 0u;
+  }
+  return command_u32_env_clamped("EDR_FORENSIC_POLICY_HOLD_RECHECK_MS", 60000u, 1000u, 300000u);
+}
+
+static int outbox_policy_hold_skip(const char *path, int64_t now_ms) {
+  uint32_t recheck_ms = outbox_policy_hold_recheck_ms();
+  if (recheck_ms == 0u || !path || !path[0]) return 0;
+  command_throttle_lock();
+  int skip = 0;
+  for (size_t i = 0u; i < 32u; ++i) {
+    OutboxPolicyHoldCooldownSlot *s = &s_outbox_policy_hold[i];
+    if (s->used && strcmp(s->path, path) == 0) {
+      if (now_ms < s->next_check_ms) skip = 1;
+      break;
+    }
+  }
+  command_throttle_unlock();
+  return skip;
+}
+
+static void outbox_policy_hold_record(const char *path, int64_t now_ms, int is_held) {
+  uint32_t recheck_ms = outbox_policy_hold_recheck_ms();
+  if (!path || !path[0]) return;
+  command_throttle_lock();
+  OutboxPolicyHoldCooldownSlot *slot = NULL;
+  OutboxPolicyHoldCooldownSlot *free_slot = NULL;
+  for (size_t i = 0u; i < 32u; ++i) {
+    OutboxPolicyHoldCooldownSlot *s = &s_outbox_policy_hold[i];
+    if (!s->used) {
+      if (!free_slot) free_slot = s;
+      continue;
+    }
+    if (strcmp(s->path, path) == 0) {
+      slot = s;
+      break;
+    }
+  }
+  if (!is_held || recheck_ms == 0u) {
+    if (slot) memset(slot, 0, sizeof(*slot));
+    command_throttle_unlock();
+    return;
+  }
+  if (!slot) {
+    slot = free_slot ? free_slot : &s_outbox_policy_hold[s_outbox_policy_hold_next++ % 32u];
+  }
+  slot->used = 1;
+  slot->next_check_ms = now_ms + (int64_t)recheck_ms;
+  snprintf(slot->path, sizeof(slot->path), "%s", path);
+  command_throttle_unlock();
+}
+
 static void flush_upload_outbox(void) {
   static char scan_dir[700];
   static uint32_t next_scan_index;
@@ -3618,10 +3750,15 @@ static void flush_upload_outbox(void) {
        * can defer a record to the next wrap, but cannot pin every poll to it. */
       if (seen_this_poll - 1u < scan_start || examined_this_poll >= max_per_poll ||
           attempted_this_poll >= max_per_poll) continue;
+      if (outbox_policy_hold_skip(path, now_ms)) {
+        next_scan_index = seen_this_poll;
+        continue;
+      }
       examined_this_poll++;
       next_scan_index = seen_this_poll;
       int attempted = 0;
       int rc = edr_command_upload_outbox_flush_one(path, &attempted);
+      outbox_policy_hold_record(path, now_ms, edr_egress_is_policy_hold(rc));
       if (rc == -6) delivery_health_upload_backoff_skipped();
       if (attempted) {
         attempted_this_poll++;
@@ -3653,10 +3790,15 @@ static void flush_upload_outbox(void) {
        * can defer a record to the next wrap, but cannot pin every poll to it. */
       if (seen_this_poll - 1u < scan_start || examined_this_poll >= max_per_poll ||
           attempted_this_poll >= max_per_poll) continue;
+      if (outbox_policy_hold_skip(path, now_ms)) {
+        next_scan_index = seen_this_poll;
+        continue;
+      }
       examined_this_poll++;
       next_scan_index = seen_this_poll;
       int attempted = 0;
       int rc = edr_command_upload_outbox_flush_one(path, &attempted);
+      outbox_policy_hold_record(path, now_ms, edr_egress_is_policy_hold(rc));
       if (rc == -6) delivery_health_upload_backoff_skipped();
       if (attempted) {
         attempted_this_poll++;
@@ -5524,7 +5666,9 @@ int edr_command_replay_persisted_inbox_once_for_lane(int lane) {
         saw_error = 1;
         continue;
       }
-      audit_both(inbox[i].command_id, detail);
+      if (command_dup_running_audit_due(inbox[i].command_id, retry_count, command_now_ms())) {
+        audit_both(inbox[i].command_id, detail);
+      }
       edr_command_cancel_end(inbox[i].command_id);
       continue;
     }

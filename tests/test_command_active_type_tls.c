@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -12,6 +13,7 @@ static CONDITION_VARIABLE s_cv;
 typedef HANDLE TestThread;
 #else
 #include <pthread.h>
+#include <unistd.h>
 static pthread_mutex_t s_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t s_cv = PTHREAD_COND_INITIALIZER;
 typedef pthread_t TestThread;
@@ -196,5 +198,58 @@ int main(void) {
 #ifdef _WIN32
   DeleteCriticalSection(&s_mu);
 #endif
+  /* Verify edr_command_audit_both rotates bounded backups without unbounded growth. */
+  {
+    char audit_path[256], b1[280], b2[280], b3[280];
+    unsigned long pid_num =
+#ifdef _WIN32
+        (unsigned long)GetCurrentProcessId();
+#else
+        (unsigned long)getpid();
+#endif
+    snprintf(audit_path, sizeof(audit_path), "./cmd-audit-rotate-%lu.log", pid_num);
+    snprintf(b1, sizeof(b1), "%s.1", audit_path);
+    snprintf(b2, sizeof(b2), "%s.2", audit_path);
+    snprintf(b3, sizeof(b3), "%s.3", audit_path);
+    (void)remove(audit_path);
+    (void)remove(b1);
+    (void)remove(b2);
+    (void)remove(b3);
+#ifdef _WIN32
+    _putenv_s("EDR_CMD_AUDIT_PATH", audit_path);
+    _putenv_s("EDR_CMD_AUDIT_MAX_BYTES", "4096");
+    _putenv_s("EDR_CMD_AUDIT_MAX_BACKUPS", "2");
+#else
+    setenv("EDR_CMD_AUDIT_PATH", audit_path, 1);
+    setenv("EDR_CMD_AUDIT_MAX_BYTES", "4096", 1);
+    setenv("EDR_CMD_AUDIT_MAX_BACKUPS", "2", 1);
+#endif
+    char payload[240];
+    memset(payload, 'x', sizeof(payload) - 1u);
+    payload[sizeof(payload) - 1u] = '\0';
+    for (int i = 0; i < 60; ++i) {
+      char id[32];
+      snprintf(id, sizeof(id), "rot-%02d", i);
+      edr_command_audit_both(id, payload);
+    }
+    struct stat st_active, st_b1, st_b2, st_b3;
+    if (stat(audit_path, &st_active) != 0 || st_active.st_size >= 8192 ||
+        stat(b1, &st_b1) != 0 || stat(b2, &st_b2) != 0 || stat(b3, &st_b3) == 0) {
+      fprintf(stderr, "command_audit rotation contract failed\n");
+      return 1;
+    }
+#ifdef _WIN32
+    _putenv_s("EDR_CMD_AUDIT_PATH", "");
+    _putenv_s("EDR_CMD_AUDIT_MAX_BYTES", "");
+    _putenv_s("EDR_CMD_AUDIT_MAX_BACKUPS", "");
+#else
+    unsetenv("EDR_CMD_AUDIT_PATH");
+    unsetenv("EDR_CMD_AUDIT_MAX_BYTES");
+    unsetenv("EDR_CMD_AUDIT_MAX_BACKUPS");
+#endif
+    (void)remove(audit_path);
+    (void)remove(b1);
+    (void)remove(b2);
+  }
   return 0;
 }

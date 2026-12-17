@@ -5019,5 +5019,20 @@ int main(void) {
   test_terminal_journal_stale_generation_cannot_ack_reopened_row();
   test_terminal_local_reserved_bound_and_event_time();
   test_terminal_state_ledger_transaction_and_constant_read();
+  {
+    char qvac_path[256];
+    snprintf(qvac_path, sizeof(qvac_path), "edr-storage-queue-autovacuum-%ld.db", (long)TEST_PID);
+    (void)remove(qvac_path);
+    assert(edr_storage_queue_open(qvac_path) == EDR_OK);
+    sqlite3 *qdb = NULL;
+    assert(sqlite3_open(qvac_path, &qdb) == SQLITE_OK);
+    sqlite3_stmt *vst = NULL;
+    assert(sqlite3_prepare_v2(qdb, "PRAGMA auto_vacuum;", -1, &vst, NULL) == SQLITE_OK);
+    assert(sqlite3_step(vst) == SQLITE_ROW && sqlite3_column_int(vst, 0) == 2);
+    sqlite3_finalize(vst);
+    sqlite3_close(qdb);
+    edr_storage_queue_close();
+    (void)remove(qvac_path);
+  }
   return 0;
 }

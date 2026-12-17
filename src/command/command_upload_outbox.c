@@ -50,6 +50,42 @@ static int remove_metadata(const char *path);
 #define UPLOAD_DELIVERY_WINDOW_MS (24LL * 60LL * 60LL * 1000LL)
 
 typedef struct {
+  int used;
+  int admission;
+  int64_t next_audit_ms;
+  char command_id[128];
+} OutboxHoldAuditThrottle;
+
+static OutboxHoldAuditThrottle s_outbox_hold_audit[16];
+static uint32_t s_outbox_hold_audit_next = 0u;
+
+static int outbox_hold_audit_due(const char *command_id, int admission, int already_held, int64_t now_ms) {
+  if (!already_held || !command_id || !command_id[0]) return 1;
+  OutboxHoldAuditThrottle *slot = NULL;
+  OutboxHoldAuditThrottle *free_slot = NULL;
+  for (size_t i = 0u; i < 16u; ++i) {
+    OutboxHoldAuditThrottle *s = &s_outbox_hold_audit[i];
+    if (!s->used) {
+      if (!free_slot) free_slot = s;
+      continue;
+    }
+    if (strcmp(s->command_id, command_id) == 0) {
+      slot = s;
+      break;
+    }
+  }
+  if (slot && slot->admission == admission && now_ms < slot->next_audit_ms) {
+    return 0;
+  }
+  if (!slot) slot = free_slot ? free_slot : &s_outbox_hold_audit[s_outbox_hold_audit_next++ % 16u];
+  slot->used = 1;
+  slot->admission = admission;
+  slot->next_audit_ms = now_ms + 300000LL;
+  snprintf(slot->command_id, sizeof(slot->command_id), "%s", command_id);
+  return 1;
+}
+
+typedef struct {
   char raw[UPLOAD_RECORD_CAP];
   char command_id[128], bundle[1024], sha[65], manifest[1024];
   char kind[48], type[80], source[80], object_key[1024], failure_reason[32];
@@ -562,11 +598,16 @@ static int flush_guarded(const char *path, int *upload_attempted, EdrForensicPat
     uint64_t permitted_size=0;
     int admission=edr_egress_upload_preflight(r.command_id,r.command_id,r.bundle,r.sha,&permitted_size);
     if (edr_egress_is_policy_hold(admission)) {
+      char prev_held_cmd[160] = "";
+      int already_held = edr_hold_read(hold_path, prev_held_cmd, sizeof(prev_held_cmd)) == admission &&
+          strcmp(prev_held_cmd, r.command_id) == 0;
       int held=metadata_space_available(hold_path)
           ? edr_hold_write(hold_path,r.command_id,admission) : EDR_EGRESS_LOCAL_STATE_FAILURE;
-      edr_command_audit_both(r.command_id, held==EDR_EGRESS_LOCAL_STATE_FAILURE
-          ? "forensic policy hold persistence failed; original pending and artifact retained"
-          : "forensic upload policy held; original pending and artifact retained");
+      if (held == EDR_EGRESS_LOCAL_STATE_FAILURE) {
+        edr_command_audit_both(r.command_id, "forensic policy hold persistence failed; original pending and artifact retained");
+      } else if (outbox_hold_audit_due(r.command_id, admission, already_held, now)) {
+        edr_command_audit_both(r.command_id, "forensic upload policy held; original pending and artifact retained");
+      }
       return held;
     }
     if (admission || edr_hold_clear(hold_path)) return -2;
