@@ -908,6 +908,70 @@ static int exact_original_fixture_owner(const char *id, EdrEgressTaskScope *scop
   return 0;
 }
 
+#ifdef _WIN32
+#include <windows.h>
+#include <process.h>
+#define edr_test_pid() ((int)_getpid())
+static void format_forensic_temp_path(char *out, size_t cap) {
+  char dir[MAX_PATH] = ".";
+  DWORD n = GetTempPathA((DWORD)sizeof(dir), dir);
+  if (n == 0 || n >= sizeof(dir)) snprintf(dir, sizeof(dir), ".");
+  snprintf(out, cap, "%sedr-forensic-preflight-%d.ndjson", dir, edr_test_pid());
+}
+#else
+#include <unistd.h>
+#define edr_test_pid() ((int)getpid())
+static void format_forensic_temp_path(char *out, size_t cap) {
+  const char *dir = getenv("TMPDIR");
+  if (!dir || !dir[0]) dir = ".";
+  snprintf(out, cap, "%s/edr-forensic-preflight-%d.ndjson", dir, edr_test_pid());
+}
+#endif
+
+static int forensic_artifact_fixture_owner(const char *id, EdrEgressTaskScope *scope) {
+  if (strcmp(id, "cmd_velo_ok") && strcmp(id, "cmd_velo_expired"))
+    return EDR_EGRESS_REQUEST_DENIED;
+  snprintf(scope->operation, sizeof(scope->operation), "%s", "forensic_upload");
+  snprintf(scope->command_id, sizeof(scope->command_id), "%s", id);
+  snprintf(scope->tenant_id, sizeof(scope->tenant_id), "%s", "fixture-tenant");
+  snprintf(scope->endpoint_id, sizeof(scope->endpoint_id), "%s", "fixture-endpoint");
+  scope->execution_authorized = 1;
+  scope->execution_expires_unix_ms = !strcmp(id, "cmd_velo_expired") ? 1 : INT64_MAX;
+  return 0;
+}
+
+static void test_forensic_artifact_preflight(void) {
+  EdrEgressTaskScope scope;
+  char tmp_path[512];
+  uint64_t expected_size = 0;
+  format_forensic_temp_path(tmp_path, sizeof(tmp_path));
+  FILE *f = fopen(tmp_path, "wb");
+  assert(f != NULL);
+  fwrite("{\"pid\":11324}\n", 1, 14, f);
+  fclose(f);
+
+  edr_egress_set_task_scope_lookup(forensic_artifact_fixture_owner);
+  assert(edr_egress_task_preflight(EDR_EGRESS_FORENSIC_ARTIFACT, "cmd_velo_ok", &scope) == 0);
+  assert(edr_egress_task_preflight(EDR_EGRESS_FORENSIC_ARTIFACT, "cmd_velo_expired", &scope) ==
+         EDR_EGRESS_AUTHORIZATION_EXPIRED);
+  assert(edr_egress_task_preflight(EDR_EGRESS_FORENSIC_ARTIFACT, "fabricated", &scope) ==
+         EDR_EGRESS_REQUEST_DENIED);
+  assert(edr_egress_task_preflight(EDR_EGRESS_UPGRADE_LOG, "cmd_velo_ok", &scope) ==
+         EDR_EGRESS_REQUEST_DENIED);
+
+  assert(edr_egress_upload_preflight("cmd_velo_ok", "cmd_velo_ok", tmp_path, "", &expected_size) == 0);
+  assert(expected_size == 14u);
+  assert(edr_egress_upload_preflight("cmd_velo_ok", "cmd_velo_ok", tmp_path, "bad-sha", &expected_size) ==
+         EDR_EGRESS_REQUEST_DENIED);
+  assert(edr_egress_upload_preflight("cmd_velo_expired", "cmd_velo_expired", tmp_path, "", &expected_size) ==
+         EDR_EGRESS_AUTHORIZATION_EXPIRED);
+  assert(edr_egress_upload_preflight("fabricated", "fabricated", tmp_path, "", &expected_size) ==
+         EDR_EGRESS_REQUEST_DENIED);
+
+  remove(tmp_path);
+  edr_egress_set_task_scope_lookup(NULL);
+}
+
 static void test_exact_original_preflight(void) {
   EdrEgressTaskScope scope;
   assert(edr_egress_task_preflight(EDR_EGRESS_CASE_ORIGINAL, "fixture-command", &scope) ==
@@ -957,6 +1021,7 @@ static void test_evidence_cache_receipt(void) {
 int main(void) {
   test_evidence_cache_receipt();
   test_exact_original_preflight();
+  test_forensic_artifact_preflight();
   test_history_health_projection("window_gap_detail_v1", EDR_ALERT_WINDOW_COMMAND, "ordinary_history_v2");
   test_history_health_projection("history_edges_v1", "ordinary_history_v2", EDR_ALERT_WINDOW_COMMAND);
   test_history_health_projection("p0_script_v1", "ordinary_history_v2", EDR_ALERT_WINDOW_COMMAND);
