@@ -67,6 +67,7 @@ fi
 "$ENGINE" run --rm \
   "${PROXY_ARGS[@]}" \
   -e "EDR_MINGW_DEPS_PREFIX=${DEPS_PREFIX}" \
+  -e "EDR_MINGW_CLEAN=${EDR_MINGW_CLEAN:-0}" \
   ${EXTRA} \
   -v "$ROOT:/work" \
   -v "$DEPS_PREFIX:$DEPS_PREFIX:ro" \
@@ -114,9 +115,11 @@ if [[ ${#yara_dlls[@]} -lt 1 && ${#yara_static[@]} -lt 1 ]]; then
   echo "Install the vcpkg yara feature for x64-mingw-dynamic; manual YARA_ROOT fallback is not accepted."
   exit 2
 fi
-rm -rf build-mingw
+if [[ "${EDR_MINGW_CLEAN:-0}" == "1" ]]; then
+  rm -rf build-mingw
+fi
 cmake -B build-mingw -G Ninja -DCMAKE_TOOLCHAIN_FILE='"$TOOLCHAIN"' -DCMAKE_BUILD_TYPE=Debug -DEDR_BUILD_TESTS=ON -DCMAKE_PREFIX_PATH="${EDR_MINGW_DEPS_PREFIX}" -DOPENSSL_ROOT_DIR="${EDR_MINGW_DEPS_PREFIX}" -DOPENSSL_USE_STATIC_LIBS=OFF -DOPENSSL_SSL_LIBRARY="${EDR_MINGW_DEPS_PREFIX}/lib/libssl.dll.a" -DOPENSSL_CRYPTO_LIBRARY="${EDR_MINGW_DEPS_PREFIX}/lib/libcrypto.dll.a" -DSSL_EAY="${EDR_MINGW_DEPS_PREFIX}/lib/libssl.dll.a" -DLIB_EAY="${EDR_MINGW_DEPS_PREFIX}/lib/libcrypto.dll.a" -Dzstd_DIR="${EDR_MINGW_DEPS_PREFIX}/share/zstd" -DEDR_REQUIRE_PCRE2=OFF -DEDR_P0_RULE_IR_ALLOW_TEST_STUB=ON -DEDR_WITH_HTTP2_CURL=ON -DEDR_REQUIRE_CURL_HTTP2=ON -DEDR_WITH_YARA=ON -DEDR_REQUIRE_YARA=ON -DVCPKG_MANIFEST_FEATURES=yara -S .
-cmake --build build-mingw --target edr_agent -j4
+cmake --build build-mingw --target edr_agent -j"${NPROC:-$(nproc 2>/dev/null || echo 4)}"
 bash scripts/stage_mingw_runtime_dlls.sh build-mingw/FDSensor.exe "${EDR_MINGW_DEPS_PREFIX}" x86_64-w64-mingw32-gcc x86_64-w64-mingw32-objdump
 '
 

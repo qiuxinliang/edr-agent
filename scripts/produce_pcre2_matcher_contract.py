@@ -19,6 +19,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 import shutil
 
@@ -376,22 +377,79 @@ def create_isolated_work_roots(vcpkg_root: Path, producer_root: Path) -> dict[st
     return roots
 
 
-def build_static_pcre2(vcpkg_root: Path, producer_root: Path, triplet: str, cc: str | None) -> Path:
+_RETRYABLE_CURL_CODES = frozenset({5, 6, 7, 18, 28, 35, 52, 55, 56})
+
+
+def _is_retryable_pcre2_download_failure(output_text: str) -> bool:
+    """Return True only for transient download/rate-limit failures; never hide cert, hash, or compiler errors."""
+    if re.search(
+        r"(?im)(curl operation failed with error code\s+(60|77)\b|ssl certificate problem|certificate verify failed|certificate verification failed|problem with the ssl ca cert|CERT_E_[A-Z_]+)",
+        output_text,
+    ):
+        return False
+    if re.search(
+        r"(?im)(hash mismatch|sha-?(256|512)[^\r\n]*mismatch|unexpected hash|does not have the expected hash)",
+        output_text,
+    ):
+        return False
+    if re.search(
+        r"(?im)(\b(fatal\s+)?error\s+C\d{4}\b|\b(fatal\s+)?error\s+LNK\d+\b|[^\r\n:]+:\d+:\d+:\s+(fatal\s+)?error:|ninja:\s+build stopped|MSB\d+:\s*error|linker command failed|compilation terminated)",
+        output_text,
+    ):
+        return False
+    rate_limited = bool(
+        re.search(r"(?im)(response\s+code\s+429|http\s*429|too\s+many\s+requests|rate\s*limit)", output_text)
+    )
+    curl_codes = [int(match) for match in re.findall(r"(?im)curl operation failed with error code\s+(\d+)\b", output_text)]
+    if curl_codes:
+        for code in curl_codes:
+            if code not in _RETRYABLE_CURL_CODES and not (code == 22 and rate_limited):
+                return False
+        return True
+    return rate_limited
+
+
+def build_static_pcre2(
+    vcpkg_root: Path,
+    producer_root: Path,
+    triplet: str,
+    cc: str | None,
+    *,
+    max_attempts: int = 3,
+    initial_backoff_seconds: float = 10.0,
+    sleep_fn=time.sleep,
+) -> Path:
     vcpkg_candidates = (vcpkg_root / "vcpkg", vcpkg_root / "vcpkg.exe")
     vcpkg = next((candidate for candidate in vcpkg_candidates if candidate.is_file()), None)
     if vcpkg is None or not os.access(vcpkg, os.X_OK):
         names = ", ".join(str(candidate) for candidate in vcpkg_candidates)
         raise ContractError(f"pinned vcpkg executable is missing or not executable: {names}")
-    roots = create_isolated_work_roots(vcpkg_root, producer_root)
-    command = [
-        str(vcpkg), "install", "pcre2", "--classic", "--triplet", triplet,
-        "--overlay-triplets", str(TRIPLETS_DIR),
-        "--x-buildtrees-root", str(roots["buildtrees"]),
-        "--x-packages-root", str(roots["packages"]),
-        "--x-install-root", str(roots["installed"]),
-        "--downloads-root", str(roots["downloads"]),
-    ]
-    run_checked(command, env=static_build_environment(cc))
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be >= 1")
+    resolved_root = producer_root.resolve()
+    roots: dict[str, Path] | None = None
+    for attempt in range(1, max_attempts + 1):
+        if roots is not None:
+            for path in roots.values():
+                if path.exists():
+                    shutil.rmtree(path)
+        roots = create_isolated_work_roots(vcpkg_root, resolved_root)
+        command = [
+            str(vcpkg), "install", "pcre2", "--classic", "--triplet", triplet,
+            "--overlay-triplets", str(TRIPLETS_DIR),
+            "--x-buildtrees-root", str(roots["buildtrees"]),
+            "--x-packages-root", str(roots["packages"]),
+            "--x-install-root", str(roots["installed"]),
+            "--downloads-root", str(roots["downloads"]),
+        ]
+        try:
+            run_checked(command, env=static_build_environment(cc))
+            break
+        except ContractError as exc:
+            if attempt >= max_attempts or not _is_retryable_pcre2_download_failure(str(exc)):
+                raise
+            sleep_fn(initial_backoff_seconds * (2 ** (attempt - 1)))
+    assert roots is not None
     prefix = roots["installed"] / triplet
     try:
         prefix.resolve().relative_to(roots["installed"].resolve())

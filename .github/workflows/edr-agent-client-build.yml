@@ -312,7 +312,7 @@ jobs:
           CMAKE_PREFIX_PATH: ${{ env.VCPKG_INSTALLED_ROOT }}
         shell: pwsh
         run: |
-          python -m unittest discover -s tests -p test_windows_release_gate.py -v
+          python tests/test_windows_release_gate.py --parallel 2
           if ($LASTEXITCODE -ne 0) { throw "Windows release gate dependency regression failed" }
           python tests/test_pcre2_cmake_gate.py PCRE2CMakeGateTests.test_static_matcher_header_wins_over_shared_dependency_prefix -v
           if ($LASTEXITCODE -ne 0) { throw "Windows PCRE2 header isolation regression failed" }

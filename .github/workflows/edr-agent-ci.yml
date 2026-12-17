@@ -177,20 +177,18 @@ jobs:
           CMAKE_PREFIX_PATH: ${{ github.workspace }}/vcpkg_installed/x64-windows
         shell: pwsh
         run: |
-          python -m unittest discover -s tests -p test_windows_release_gate.py -v
+          python tests/test_windows_release_gate.py --parallel 2
           if ($LASTEXITCODE -ne 0) { throw "CI gate scheduling contract failed" }
           python tests/test_pcre2_cmake_gate.py PCRE2CMakeGateTests.test_static_matcher_header_wins_over_shared_dependency_prefix -v
           if ($LASTEXITCODE -ne 0) { throw "Windows PCRE2 header isolation regression failed" }
           $windowsTargets = @(
             'edr_agent',
+            'fd_installer_worker',
+            'fd_headless_uninstaller',
             'windows_release_gate_tests'
           )
           cmake --build build --target $windowsTargets --parallel $env:NUMBER_OF_PROCESSORS
-          if ($LASTEXITCODE -ne 0) { throw "Windows product or gate-test build failed with exit code $LASTEXITCODE" }
-          foreach ($nativeTarget in @('fd_installer_worker', 'fd_headless_uninstaller')) {
-            cmake --build build --target $nativeTarget --parallel $env:NUMBER_OF_PROCESSORS
-            if ($LASTEXITCODE -ne 0) { throw "Windows native target $nativeTarget failed with exit code $LASTEXITCODE" }
-          }
+          if ($LASTEXITCODE -ne 0) { throw "Windows product, native helper, or gate-test build failed with exit code $LASTEXITCODE" }
       - name: Verify HTTPS REST and SQLite compiled in
         shell: pwsh
         run: |

@@ -106,7 +106,8 @@ try {
     $buildTargets += 'windows_release_gate_tests'
     $telemetryExclusions = @('--label-exclude', '^windows-release-gate$')
   }
-  & cmake --build $build --config $Configuration --target $buildTargets --parallel 4
+  $buildJobs = [Math]::Max(4, [Environment]::ProcessorCount)
+  & cmake --build $build --config $Configuration --target $buildTargets --parallel $buildJobs
   if ($LASTEXITCODE -ne 0) { throw 'Native contract executables failed to build.' }
   if ($IncludeReleaseGate) {
     # Keep the original per-test release deadlines and sequential execution.

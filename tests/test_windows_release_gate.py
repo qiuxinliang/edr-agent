@@ -472,7 +472,9 @@ class WindowsReleaseGateTests(unittest.TestCase):
                         verify_sqlite_package_location(cache, include, library)
 
     def fixture(self, directory, missing_target="", missing_test="", failing_test="", p0_inputs_available=True,
-                failing_executable=""):
+                failing_executable="", compile_c=False):
+        if failing_executable:
+            compile_c = True
         pairs = re.findall(r'^edr_windows_release_gate\((\w+) (\w+|"")\)$',
                            GATE.read_text(encoding="utf-8"), re.MULTILINE)
         self.assertEqual({name for name, _ in pairs}, WINDOWS_EXPECTED)
@@ -484,19 +486,20 @@ class WindowsReleaseGateTests(unittest.TestCase):
         # Model the host's registered tests after checking the full declaration list.
         pairs.extend((name, target) for name, target in runtime_pairs if name in HOST_RUNTIME_EXPECTED)
         source = Path(directory)
-        (source / "main.c").write_text("int main(void) { return 0; }\n", encoding="utf-8")
-        if failing_executable:
-            (source / "failure.c").write_text("int main(void) { return 23; }\n", encoding="utf-8")
-        lines = ["cmake_minimum_required(VERSION 3.19)", "project(GateFixture C)", "enable_testing()",
-                 # Each executable must still be a distinct build dependency.
-                 # Its identical body need only be compiled once per fixture.
-                 "add_library(gate_fixture_success OBJECT main.c)",
+        project_lang = "C" if compile_c else "NONE"
+        lines = ["cmake_minimum_required(VERSION 3.19)", f"project(GateFixture {project_lang})", "enable_testing()",
                  "set(OpenSSL_FOUND TRUE)", "set(SQLite3_FOUND TRUE)", "set(EDR_WITH_ZSTD TRUE)", "set(EDR_PCRE2_AVAILABLE TRUE)",
-                 # This fixture tests scheduling with tiny executables; real
-                 # canonical bytes are verified by the native product tests.
+                 # This fixture tests scheduling with tiny targets/executables;
+                 # real canonical bytes are verified by the native product tests.
                  f"set(EDR_P0_TEST_CONFIG_AVAILABLE {'TRUE' if p0_inputs_available else 'FALSE'})"]
-        if failing_executable:
-            lines.append("add_library(gate_fixture_failure OBJECT failure.c)")
+        if compile_c:
+            (source / "main.c").write_text("int main(void) { return 0; }\n", encoding="utf-8")
+            # Each executable must still be a distinct build dependency.
+            # Its identical body need only be compiled once per fixture.
+            lines.append("add_library(gate_fixture_success OBJECT main.c)")
+            if failing_executable:
+                (source / "failure.c").write_text("int main(void) { return 23; }\n", encoding="utf-8")
+                lines.append("add_library(gate_fixture_failure OBJECT failure.c)")
         # Preserve the logger declarations' order relative to the actual gate
         # include; a fixture must not hide an early production include.
         production = (ROOT / "tests/CMakeLists.txt").read_text(encoding="utf-8")
@@ -508,9 +511,12 @@ class WindowsReleaseGateTests(unittest.TestCase):
         for name, target in pairs:
             declarations = after_gate if name in late_loggers else lines
             if target != '""' and target != missing_target and target not in registered_targets:
-                executable_object = ("gate_fixture_failure" if target == failing_executable
-                                     else "gate_fixture_success")
-                declarations.append(f"add_executable({target} $<TARGET_OBJECTS:{executable_object}>)")
+                if compile_c:
+                    executable_object = ("gate_fixture_failure" if target == failing_executable
+                                         else "gate_fixture_success")
+                    declarations.append(f"add_executable({target} $<TARGET_OBJECTS:{executable_object}>)")
+                else:
+                    declarations.append(f"add_custom_target({target})")
                 registered_targets.add(target)
             if name != missing_test:
                 command = target if target != '""' else '"${CMAKE_COMMAND}" -E true'
@@ -526,7 +532,7 @@ class WindowsReleaseGateTests(unittest.TestCase):
     def test_external_canonical_inputs_are_required_by_release_gate(self):
         with tempfile.TemporaryDirectory() as directory:
             source, build, _ = self.fixture(directory, p0_inputs_available=False)
-            result = self.run_command('cmake', '-S', str(source), '-B', str(build), success=False)
+            result = self.run_command('cmake', '-S', str(source), '-B', str(build), '-G', 'Ninja', success=False)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('requires external canonical P0 inputs', result.stdout + result.stderr)
 
@@ -559,19 +565,21 @@ class WindowsReleaseGateTests(unittest.TestCase):
                 self.assertIn('0% tests passed, 1 tests failed out of 1', result.stdout + result.stderr)
 
     def test_build_target_covers_every_selected_test_in_both_generators(self):
+        build_jobs = str(max(2, min(8, os.cpu_count() or 2)))
         for generator in ("Ninja", "Ninja Multi-Config"):
             with self.subTest(generator=generator), tempfile.TemporaryDirectory() as directory:
-                source, build, pairs = self.fixture(directory)
+                source, build, pairs = self.fixture(directory, compile_c=True)
                 self.run_command("cmake", "-S", str(source), "-B", str(build), "-G", generator,
                                  "-DCMAKE_BUILD_TYPE=Release")
                 if generator == "Ninja":
                     old_targets = [target for _, target in pairs if target != '""' and target not in PREVIOUSLY_UNBUILT]
-                    self.run_command("cmake", "--build", str(build), "--target", *old_targets)
+                    self.run_command("cmake", "--build", str(build), "--target", *old_targets,
+                                     "--parallel", build_jobs)
                     failed = self.run_command("ctest", "--test-dir", str(build), "-C", "Release",
                                               "-L", LABEL, "--parallel", "4", "--no-tests=error", success=False)
                     self.assertEqual(failed.stdout.count("***Not Run"), 3, failed.stdout + failed.stderr)
                 self.run_command("cmake", "--build", str(build), "--config", "Release",
-                                 "--target", "windows_release_gate_tests", "--parallel", "2")
+                                 "--target", "windows_release_gate_tests", "--parallel", build_jobs)
                 listed = self.run_command("ctest", "--test-dir", str(build), "-C", "Release",
                                           "-L", LABEL, "--show-only=json-v1")
                 tests = json.loads(listed.stdout)["tests"]

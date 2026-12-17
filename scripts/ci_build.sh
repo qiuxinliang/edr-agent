@@ -45,8 +45,13 @@ case "$(uname -m)" in
 esac
 mkdir -p "$BUILD_DIR"
 
+GENERATOR_ARGS=()
+if command -v ninja >/dev/null 2>&1; then
+  GENERATOR_ARGS=(-G Ninja)
+fi
+
 echo "=== CMake: product build (HTTP ingest/control, no gRPC) ==="
-cmake -B "$BUILD_DIR" -DEDR_REQUIRE_PCRE2=ON \
+cmake -B "$BUILD_DIR" "${GENERATOR_ARGS[@]}" -DEDR_REQUIRE_PCRE2=ON \
   -DEDR_WITH_INGEST_HTTPS_OPENSSL=ON -DEDR_REQUIRE_HTTPS_REST=ON \
   -DCMAKE_BUILD_TYPE=Release \
   "-DEDR_PCRE2_PRODUCER_TARGET=$PCRE2_TARGET" \

@@ -3081,14 +3081,26 @@ set_tests_properties(storage_space_preflight PROPERTIES TIMEOUT 60)
 # independently compiled, and every shared object keeps test assertions on.
 add_library(edr_test_cjson OBJECT ${CMAKE_SOURCE_DIR}/third_party/cjson/cJSON.c)
 add_library(edr_test_sha256 OBJECT ${CMAKE_SOURCE_DIR}/src/command/sha256.c)
+add_library(edr_test_behavior_record OBJECT ${CMAKE_SOURCE_DIR}/src/preprocess/behavior_record.c)
+add_library(edr_test_policy_v2 OBJECT ${CMAKE_SOURCE_DIR}/src/detection/policy_v2.c)
+add_library(edr_test_time_util OBJECT ${CMAKE_SOURCE_DIR}/src/core/time_util.c)
+add_library(edr_test_command_cancel OBJECT ${CMAKE_SOURCE_DIR}/src/command/command_cancel.c)
+add_library(edr_test_windows_event_policy OBJECT ${CMAKE_SOURCE_DIR}/src/preprocess/windows_event_policy.c)
+add_library(edr_test_preprocess_env OBJECT ${CMAKE_SOURCE_DIR}/src/preprocess/preprocess_env.c)
+add_library(edr_test_toml OBJECT ${CMAKE_SOURCE_DIR}/third_party/tomlc99/toml.c)
 add_library(edr_test_detection_common OBJECT
   ${CMAKE_SOURCE_DIR}/src/preprocess/behavior_record.c
   ${CMAKE_SOURCE_DIR}/src/preprocess/detection_decision.c
   ${CMAKE_SOURCE_DIR}/src/preprocess/detection_profile.c
   ${CMAKE_SOURCE_DIR}/src/detection/policy_v2.c)
-foreach(_shared_test_target edr_test_cjson edr_test_sha256 edr_test_detection_common)
+foreach(_shared_test_target
+    edr_test_cjson edr_test_sha256 edr_test_behavior_record edr_test_policy_v2
+    edr_test_time_util edr_test_command_cancel edr_test_windows_event_policy
+    edr_test_preprocess_env edr_test_toml edr_test_detection_common)
   target_include_directories(${_shared_test_target} PRIVATE
-    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party/cjson)
+    ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_SOURCE_DIR}/third_party/cjson
+    ${CMAKE_SOURCE_DIR}/third_party/tomlc99)
   edr_apply_test_warnings(${_shared_test_target})
 endforeach()
 
@@ -3101,28 +3113,11 @@ add_library(edr_test_ave_codec OBJECT
 target_link_libraries(edr_test_ave_codec PRIVATE edr_ave_test_common)
 edr_apply_test_warnings(edr_test_ave_codec)
 
-set(_edr_test_json_sha_consumers
-  test_command_inbox test_command_upload_outbox test_command_process
-  test_windows_native_manifest test_behavior_record_alert_emit test_pmfe_injection_generation)
-set(edr_test_cjson_consumers
-  ${_edr_test_json_sha_consumers}
-  test_response_capability_manifest test_shell_policy test_response_forensic_paths
-  test_command_contract test_rtq_collectors test_telemetry_admission
-  test_command_result_json test_attack_surface_inventory_policy test_security_policy_linux
-  test_detection_decision test_detection_regression test_detection_sensor_bridge
-  test_p0_deferred_snapshot test_collection_admission
-  test_forensic_result_contract test_collector_health_json test_health_upload
-  test_report_events_ack test_attack_surface_groups)
-set(edr_test_sha256_consumers
-  ${_edr_test_json_sha_consumers}
-  test_forensic_path_lifecycle test_request_signing test_http_retry
-  test_deep_collector_manifest test_command_result_egress test_command_result_compaction
-  test_rtq_collectors test_collection_admission test_report_events_ack)
 set(edr_test_detection_common_consumers
   test_telemetry_admission test_detection_decision test_detection_regression test_detection_sensor_bridge)
 set(edr_test_ave_codec_consumers
   test_behavior_record_alert_emit test_behavior_record_alert_proto test_ave_parent_integrity test_ave_sdk test_ave_pipeline)
-foreach(_shared_test_target edr_test_cjson edr_test_sha256 edr_test_detection_common edr_test_ave_codec)
+foreach(_shared_test_target edr_test_detection_common edr_test_ave_codec)
   get_target_property(_shared_test_sources ${_shared_test_target} SOURCES)
   foreach(_consumer IN LISTS ${_shared_test_target}_consumers)
     if(TARGET ${_consumer})
@@ -3332,3 +3327,27 @@ target_include_directories(test_case_original_transport PRIVATE
   ${CMAKE_SOURCE_DIR}/third_party/cjson)
 edr_apply_test_warnings(test_case_original_transport)
 add_test(NAME case_original_transport COMMAND test_case_original_transport)
+
+# Deduplicate pure macro-free helper sources across all test executables in
+# this directory (including targets registered after the gate includes above).
+get_directory_property(_edr_test_dir_targets BUILDSYSTEM_TARGETS)
+foreach(_shared_test_target
+    edr_test_cjson edr_test_sha256 edr_test_behavior_record edr_test_policy_v2
+    edr_test_time_util edr_test_command_cancel edr_test_windows_event_policy
+    edr_test_preprocess_env edr_test_toml)
+  get_target_property(_shared_test_source ${_shared_test_target} SOURCES)
+  foreach(_consumer IN LISTS _edr_test_dir_targets)
+    get_target_property(_consumer_type ${_consumer} TYPE)
+    if(_consumer_type STREQUAL "EXECUTABLE")
+      get_target_property(_consumer_sources ${_consumer} SOURCES)
+      if(_consumer_sources)
+        list(FIND _consumer_sources "${_shared_test_source}" _found_idx)
+        if(NOT _found_idx EQUAL -1)
+          list(REMOVE_ITEM _consumer_sources "${_shared_test_source}")
+          set_property(TARGET ${_consumer} PROPERTY SOURCES ${_consumer_sources})
+          target_sources(${_consumer} PRIVATE $<TARGET_OBJECTS:${_shared_test_target}>)
+        endif()
+      endif()
+    endif()
+  endforeach()
+endforeach()

@@ -6,6 +6,22 @@ project(edr_agent
   LANGUAGES C CXX
 )
 
+option(EDR_ENABLE_COMPILER_CACHE "Use sccache or ccache as compiler launcher when available" OFF)
+if(EDR_ENABLE_COMPILER_CACHE AND NOT CMAKE_C_COMPILER_LAUNCHER)
+  find_program(_EDR_COMPILER_CACHE NAMES sccache ccache)
+  if(_EDR_COMPILER_CACHE)
+    set(CMAKE_C_COMPILER_LAUNCHER "${_EDR_COMPILER_CACHE}")
+    set(CMAKE_CXX_COMPILER_LAUNCHER "${_EDR_COMPILER_CACHE}")
+    if(MSVC AND _EDR_COMPILER_CACHE MATCHES "sccache" AND POLICY CMP0141)
+      cmake_policy(SET CMP0141 NEW)
+      set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>")
+    endif()
+    message(STATUS "Compiler cache enabled: ${_EDR_COMPILER_CACHE}")
+  else()
+    message(STATUS "EDR_ENABLE_COMPILER_CACHE=ON requested, but neither sccache nor ccache was found on PATH")
+  endif()
+endif()
+
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)

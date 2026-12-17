@@ -1083,6 +1083,84 @@ class PCRE2CMakeGateTests(unittest.TestCase):
             self.assertIn("EDR_P0_RULE_IR_ALLOW_TEST_STUB=ON", source)
             self.assertIn("non-production", source)
 
+    def test_static_pcre2_triplets_build_release_only(self):
+        for triplet in (
+            "edr-x64-windows-static.cmake",
+            "edr-arm64-windows-static.cmake",
+            "edr-x64-linux-static.cmake",
+            "edr-arm64-linux-static.cmake",
+        ):
+            text = (AGENT_ROOT / "triplets" / triplet).read_text(encoding="utf-8")
+            self.assertIn("set(VCPKG_LIBRARY_LINKAGE static)", text, triplet)
+            self.assertIn("set(VCPKG_BUILD_TYPE release)", text, triplet)
+
+    def test_build_static_pcre2_retries_only_transient_download_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            vcpkg_root = root / "vcpkg"
+            vcpkg_root.mkdir()
+            for name in ("vcpkg", "vcpkg.exe"):
+                exe = vcpkg_root / name
+                exe.write_text("", encoding="utf-8")
+                exe.chmod(0o755)
+
+            for message in (
+                "curl operation failed with error code 35",
+                "HTTP 429 too many requests",
+            ):
+                with self.subTest(retryable=message):
+                    producer_root = root / ("retry-" + str(abs(hash(message))))
+                    calls = []
+                    sleeps = []
+
+                    def fake_run(command, *, env=None):
+                        calls.append(command)
+                        if len(calls) < 3:
+                            raise PRODUCER.ContractError(f"vcpkg install: {message}")
+                        return "ok"
+
+                    with mock.patch.object(PRODUCER, "run_checked", side_effect=fake_run):
+                        prefix = PRODUCER.build_static_pcre2(
+                            vcpkg_root,
+                            producer_root,
+                            "edr-x64-linux-static",
+                            None,
+                            max_attempts=3,
+                            initial_backoff_seconds=10.0,
+                            sleep_fn=sleeps.append,
+                        )
+                    self.assertEqual(3, len(calls))
+                    self.assertEqual([10.0, 20.0], sleeps)
+                    self.assertEqual(producer_root.resolve() / "installed" / "edr-x64-linux-static", prefix)
+
+            for fatal in (
+                "error: File does not have the expected hash",
+                "curl operation failed with error code 60: ssl certificate problem",
+                "pcre2_compile.c(12): error C2095: invalid atomic assignment",
+            ):
+                with self.subTest(fatal=fatal):
+                    producer_root = root / ("fatal-" + str(abs(hash(fatal))))
+                    calls = []
+                    sleeps = []
+
+                    def fake_fatal(command, *, env=None):
+                        calls.append(command)
+                        raise PRODUCER.ContractError(f"vcpkg install: {fatal}")
+
+                    with mock.patch.object(PRODUCER, "run_checked", side_effect=fake_fatal):
+                        with self.assertRaises(PRODUCER.ContractError):
+                            PRODUCER.build_static_pcre2(
+                                vcpkg_root,
+                                producer_root,
+                                "edr-x64-linux-static",
+                                None,
+                                max_attempts=3,
+                                initial_backoff_seconds=10.0,
+                                sleep_fn=sleeps.append,
+                            )
+                    self.assertEqual(1, len(calls))
+                    self.assertEqual([], sleeps)
+
 
 if __name__ == "__main__":
     unittest.main()
