@@ -10,6 +10,53 @@
 #ifdef EDR_HAVE_SQLITE
 #include <sqlite3.h>
 #endif
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
+static char s_test_dir[512];
+static char s_baseline_db[600];
+
+static void init_test_dir(void) {
+#ifdef _WIN32
+  char tmp[MAX_PATH];
+  assert(GetTempPathA((DWORD)sizeof(tmp), tmp) > 0u);
+  assert(GetTempFileNameA(tmp, "edr", 0u, s_test_dir) != 0u);
+  assert(DeleteFileA(s_test_dir) && CreateDirectoryA(s_test_dir, NULL));
+#else
+  const char *tmp = getenv("TMPDIR");
+  int n = snprintf(s_test_dir, sizeof(s_test_dir), "%s/edr-bls.XXXXXX",
+                   (tmp && tmp[0]) ? tmp : "/tmp");
+  assert(n > 0 && (size_t)n < sizeof(s_test_dir));
+  assert(mkdtemp(s_test_dir) != NULL);
+#endif
+  int bn = snprintf(s_baseline_db, sizeof(s_baseline_db), "%s/local_baseline.db", s_test_dir);
+  assert(bn > 0 && (size_t)bn < sizeof(s_baseline_db));
+}
+
+static void make_test_path(char *out, size_t cap, const char *name) {
+  int n = snprintf(out, cap, "%s/%s", s_test_dir, name);
+  assert(n > 0 && (size_t)n < cap);
+}
+
+static void remove_db_trio(const char *path) {
+  char aux[640];
+  (void)remove(path);
+  snprintf(aux, sizeof(aux), "%s-wal", path);
+  (void)remove(aux);
+  snprintf(aux, sizeof(aux), "%s-shm", path);
+  (void)remove(aux);
+}
+
+static void cleanup_test_dir(void) {
+#ifdef _WIN32
+  (void)RemoveDirectoryA(s_test_dir);
+#else
+  (void)rmdir(s_test_dir);
+#endif
+}
 
 static uint64_t test_sidecar_fnv1a_64(const void *data, size_t len) {
   const uint8_t *p = (const uint8_t *)data;
@@ -39,10 +86,8 @@ static void legacy_checkpoint_write(sqlite3 *db, EdrLocalBaselineEngine *eng, si
 /* Use actual checkpoints across restart. A successful rollback must replace
  * the HST/CMS/Markov bytes and discard new staging, not just decrement stats. */
 static void test_weight_rollback(const char *cache) {
-  const char *path = "/tmp/local_baseline.db";
-  (void)remove(path);
-  (void)remove("/tmp/local_baseline.db-wal");
-  (void)remove("/tmp/local_baseline.db-shm");
+  const char *path = s_baseline_db;
+  remove_db_trio(path);
   const int64_t hour = 3600000000000LL;
   int64_t start = (int64_t)time(NULL) * 1000000000LL;
   EdrBaselineObservation o = {0};
@@ -183,7 +228,7 @@ static void test_checkpoint_compat(const char *path, EdrLocalBaselineSidecar *sc
 
 static void test_corrupt_checkpoint(const char *evidence_path) {
   sqlite3 *db = NULL;
-  assert(sqlite3_open("/tmp/local_baseline.db", &db) == SQLITE_OK);
+  assert(sqlite3_open(s_baseline_db, &db) == SQLITE_OK);
   assert(sqlite3_exec(db, "UPDATE baseline_checkpoint SET "
                          "anchor_hash=CASE WHEN adwin_v3 IS NULL THEN 'invalid' ELSE anchor_hash END,"
                          "adwin_v3=zeroblob(length(adwin_v3))",
@@ -243,7 +288,7 @@ static void test_alert_snapshots(const char *evidence_path) {
   assert(strstr(snap, "\"status\":\"not_available\"}"));
   sqlite3 *db = NULL;
   sqlite3_stmt *q = NULL;
-  assert(sqlite3_open("/tmp/local_baseline.db", &db) == SQLITE_OK);
+  assert(sqlite3_open(s_baseline_db, &db) == SQLITE_OK);
   assert(sqlite3_prepare_v2(db, "PRAGMA page_size", -1, &q, NULL) == SQLITE_OK);
   assert(sqlite3_step(q) == SQLITE_ROW && sqlite3_column_int(q, 0) == 2048);
   sqlite3_finalize(q);
@@ -295,7 +340,7 @@ static void test_alert_snapshots(const char *evidence_path) {
   assert(edr_local_baseline_runtime_alert_snapshot_json(hex, snap, sizeof(snap)) == 0 && strstr(snap, first));
 
   /* Check binding, corruption and the hard cap through a second connection. */
-  assert(sqlite3_open("/tmp/local_baseline.db", &db) == SQLITE_OK);
+  assert(sqlite3_open(s_baseline_db, &db) == SQLITE_OK);
   /* A previous writer may have added its time index before handing back
    * the same store. A replay must still resolve to the original score. */
   assert(sqlite3_exec(db, "CREATE INDEX baseline_alert_time ON baseline_alert_v1(event_ns)",
@@ -375,10 +420,10 @@ static void test_alert_snapshots(const char *evidence_path) {
 #endif
 
 int main(void) {
-  const char *db_path = "/tmp/test_local_baseline_sidecar.db";
-  (void)remove(db_path);
-  (void)remove("/tmp/test_local_baseline_sidecar.db-wal");
-  (void)remove("/tmp/test_local_baseline_sidecar.db-shm");
+  init_test_dir();
+  char db_path[600];
+  make_test_path(db_path, sizeof(db_path), "test_local_baseline_sidecar.db");
+  remove_db_trio(db_path);
 
   EdrLocalBaselineSidecar *sc = edr_baseline_sidecar_open(db_path);
   assert(sc != NULL);
@@ -427,19 +472,16 @@ int main(void) {
   edr_local_baseline_destroy(loaded);
   edr_local_baseline_destroy(eng);
   edr_baseline_sidecar_close(sc);
-  (void)remove(db_path);
-  (void)remove("/tmp/test_local_baseline_sidecar.db-wal");
-  (void)remove("/tmp/test_local_baseline_sidecar.db-shm");
+  remove_db_trio(db_path);
 
   /* Attribute recovery resets without modifying the stored engine or trusting
    * a high score. Only the current streak and its origin survive restart. */
-  const char *cache = "/tmp/local_evidence_cache.db";
+  char cache[600];
+  make_test_path(cache, sizeof(cache), "local_evidence_cache.db");
 #ifdef EDR_HAVE_SQLITE
   test_weight_rollback(cache);
 #endif
-  (void)remove("/tmp/local_baseline.db");
-  (void)remove("/tmp/local_baseline.db-wal");
-  (void)remove("/tmp/local_baseline.db-shm");
+  remove_db_trio(s_baseline_db);
   assert(edr_local_baseline_runtime_init(cache, "recovery-test") == 0);
   for (int i = 0; i < 40; i++) {
     memset(&obs, 0, sizeof(obs));
@@ -478,7 +520,7 @@ int main(void) {
   (void)edr_local_baseline_runtime_tick((int64_t)time(NULL) * 1000000000LL + 901000000000LL);
 #ifdef EDR_HAVE_SQLITE
   /* Read the durable state independently without a graceful shutdown flush. */
-  EdrLocalBaselineSidecar *reader = edr_baseline_sidecar_open("/tmp/local_baseline.db");
+  EdrLocalBaselineSidecar *reader = edr_baseline_sidecar_open(s_baseline_db);
   EdrLocalBaselineEngine *saved = edr_local_baseline_create(0);
   assert(reader && saved && !edr_baseline_sidecar_load_checkpoint(reader, saved, NULL, 0));
   assert(edr_local_baseline_frozen_streak(saved, NULL) == 63);
@@ -509,9 +551,7 @@ int main(void) {
   edr_local_baseline_runtime_shutdown();
 
   /* 4. Runtime facade lifecycle (init -> benign feed -> tick -> snapshot -> on_alert -> shutdown) */
-  (void)remove("/tmp/local_baseline.db");
-  (void)remove("/tmp/local_baseline.db-wal");
-  (void)remove("/tmp/local_baseline.db-shm");
+  remove_db_trio(s_baseline_db);
   assert(edr_local_baseline_runtime_init(cache, "win11-arm64-test") == 0);
   int64_t rt_now = (int64_t)time(NULL) * 1000000000LL;
   for (int i = 0; i < 20; i++) {
@@ -660,10 +700,9 @@ int main(void) {
 #ifdef EDR_HAVE_SQLITE
   test_corrupt_checkpoint(cache);
   /* 5. Sidecar legacy auto_vacuum=0 + >64 freelist reclamation & v1 checkpoint load */
-  const char *legacy_db = "/tmp/test_local_baseline_legacy_hygiene.db";
-  (void)remove(legacy_db);
-  (void)remove("/tmp/test_local_baseline_legacy_hygiene.db-wal");
-  (void)remove("/tmp/test_local_baseline_legacy_hygiene.db-shm");
+  char legacy_db[600];
+  make_test_path(legacy_db, sizeof(legacy_db), "test_local_baseline_legacy_hygiene.db");
+  remove_db_trio(legacy_db);
 
   sqlite3 *raw_db = NULL;
   assert(sqlite3_open(legacy_db, &raw_db) == SQLITE_OK && raw_db != NULL);
@@ -734,18 +773,15 @@ int main(void) {
   assert(av == 2);
   assert(fl == 0);
 
-  (void)remove(legacy_db);
-  (void)remove("/tmp/test_local_baseline_legacy_hygiene.db-wal");
-  (void)remove("/tmp/test_local_baseline_legacy_hygiene.db-shm");
+  remove_db_trio(legacy_db);
 #endif
 
   /* Confirm local_baseline.db materialized independently */
-  FILE *chk = fopen("/tmp/local_baseline.db", "rb");
+  FILE *chk = fopen(s_baseline_db, "rb");
   assert(chk != NULL);
   fclose(chk);
-  (void)remove("/tmp/local_baseline.db");
-  (void)remove("/tmp/local_baseline.db-wal");
-  (void)remove("/tmp/local_baseline.db-shm");
+  remove_db_trio(s_baseline_db);
+  cleanup_test_dir();
 
   printf("PASS: test_local_baseline_sidecar\n");
   return 0;
