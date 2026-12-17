@@ -38,6 +38,7 @@
  * working window at two maximal records per owner. MAX_BYTES stays soft. */
 #define EDR_COMMAND_STATE_OWNER_DEFAULT_BYTES EDR_COMMAND_STATE_DEFAULT_OWNER_BUDGET_BYTES
 #define EDR_COMMAND_STATE_CAPACITY_OWNER_LIMIT 65536u
+#define EDR_COMMAND_STATE_ACK_EXPIRY_GRACE_MS 300000LL
 
 #ifdef _WIN32
 #include <io.h>
@@ -100,6 +101,11 @@ static int s_collect_cache_pending_zero;
 static int64_t s_last_compact_check_ms;
 static long s_compact_retained_floor;
 static char s_compact_retained_path[1024];
+static EdrCommandStateFileInfo s_compact_noop_file;
+static char s_compact_noop_path[1024];
+static int64_t s_compact_noop_ms;
+static int64_t s_compact_noop_retention_ms;
+static int s_compact_noop_valid;
 
 static long state_env_long_clamped(const char *name, long defv, long minv, long maxv);
 static int state_compact_locked(int force, int reserved_write);
@@ -3667,8 +3673,35 @@ typedef struct CommandCompactRow {
   char command_id[128], idempotency_key[128];
   long offset;
   size_t length;
+  int64_t updated_unix_ms;
+  int64_t auth_expires_unix_ms;
   unsigned final_record, retain;
+  unsigned report_pending, report_policy_held, active_artifact, retire_blocked;
 } CommandCompactRow;
+static int64_t state_ack_retention_ms(void) {
+  const char *value=getenv("EDR_COMMAND_STATE_ACK_RETENTION_MS");
+  uint64_t parsed=0u;
+  if(!value || !value[0] || edr_storage_parse_u64(value,&parsed)!=0 || parsed==0u)
+    return 86400000LL;
+  const uint64_t min_ms=60000ULL;
+  const uint64_t max_ms=30ULL*86400000ULL;
+  if(parsed<min_ms)return (int64_t)min_ms;
+  if(parsed>max_ms)return (int64_t)max_ms;
+  return (int64_t)parsed;
+}
+static int compact_row_is_retirable_acked(const CommandCompactRow *r,int64_t now_ms,int64_t retention_ms) {
+  if(!r->final_record || r->report_pending || r->report_policy_held || r->active_artifact)
+    return 0;
+  if(r->auth_expires_unix_ms>0) {
+    if(r->auth_expires_unix_ms>INT64_MAX-EDR_COMMAND_STATE_ACK_EXPIRY_GRACE_MS ||
+        now_ms<=r->auth_expires_unix_ms+EDR_COMMAND_STATE_ACK_EXPIRY_GRACE_MS)
+      return 0;
+    return r->updated_unix_ms<=0 ||
+           (now_ms>=r->updated_unix_ms && now_ms-r->updated_unix_ms>=retention_ms);
+  }
+  return r->updated_unix_ms>0 && now_ms>=r->updated_unix_ms &&
+         now_ms-r->updated_unix_ms>=retention_ms;
+}
 static int compact_compare_offset(const void *a,const void *b) {
   const CommandCompactRow *x=a,*y=b;
   return x->offset<y->offset?-1:x->offset>y->offset;
@@ -3697,14 +3730,67 @@ static void compact_keep_latest(CommandCompactRow *rows,size_t count,int by_idem
     first=end;
   }
 }
+static size_t compact_retire_expired_acked(CommandCompactRow *rows,size_t count,int64_t now_ms,int64_t retention_ms) {
+  if(!count)return 0u;
+  qsort(rows,count,sizeof(*rows),compact_compare_command);
+  for(size_t first=0;first<count;) {
+    const char *key=rows[first].command_id;
+    size_t end=first+1;
+    while(end<count && !strcmp(key,rows[end].command_id))end++;
+    int blocked=!key[0] || !compact_row_is_retirable_acked(&rows[end-1],now_ms,retention_ms);
+    for(size_t i=first;!blocked && i<end;i++) {
+      if(rows[i].auth_expires_unix_ms>0 &&
+          (rows[i].auth_expires_unix_ms>INT64_MAX-EDR_COMMAND_STATE_ACK_EXPIRY_GRACE_MS ||
+           now_ms<=rows[i].auth_expires_unix_ms+EDR_COMMAND_STATE_ACK_EXPIRY_GRACE_MS)) {
+        blocked=1;
+      }
+    }
+    if(blocked) {
+      for(size_t i=first;i<end;i++)rows[i].retire_blocked=1u;
+    }
+    first=end;
+  }
+  qsort(rows,count,sizeof(*rows),compact_compare_idempotency);
+  for(size_t first=0;first<count;) {
+    const char *key=rows[first].idempotency_key;
+    size_t end=first+1;
+    while(end<count && !strcmp(key,rows[end].idempotency_key))end++;
+    if(key[0]) {
+      int blocked=0;
+      for(size_t i=first;i<end;i++) {
+        if(rows[i].retain && rows[i].retire_blocked){blocked=1;break;}
+      }
+      if(blocked) {
+        for(size_t i=first;i<end;i++)rows[i].retire_blocked=1u;
+      }
+    }
+    first=end;
+  }
+  size_t retired=0u;
+  for(size_t i=0;i<count;i++) {
+    if(rows[i].retain && !rows[i].retire_blocked) {
+      rows[i].retain=0u;
+      retired++;
+    }
+  }
+  return retired;
+}
 
 static int state_compact_locked(int force, int reserved_write) {
   char path[1024];state_default_path(path,sizeof(path));
   long max_bytes=state_env_long_clamped("EDR_COMMAND_STATE_MAX_BYTES",1024L*1024L,65536L,LONG_MAX);
   int64_t now_ms=state_now_ms();
   long interval_ms=state_env_long_clamped("EDR_COMMAND_STATE_COMPACT_INTERVAL_MS",60000L,5000L,3600000L);
+  int64_t retention_ms=state_ack_retention_ms();
   EdrCommandStateFileInfo current_info={0};
   int have_current_info=state_file_info(path,&current_info)==0;
+  /* Unchanged files whose latest compaction retained every row cannot free
+   * budget on immediate retry loops until the file changes or interval/TTL advances. */
+  if(have_current_info && s_compact_noop_valid && !strcmp(path,s_compact_noop_path) &&
+      state_file_info_same(current_info,s_compact_noop_file) &&
+      s_compact_noop_retention_ms==retention_ms &&
+      now_ms>=s_compact_noop_ms && now_ms-s_compact_noop_ms<interval_ms)
+    return 0;
   long emergency_bytes=max_bytes<=LONG_MAX/2L?max_bytes*2L:max_bytes;
   int emergency_compact=have_current_info && current_info.size>emergency_bytes;
   /* Necessary owners can exceed the soft target indefinitely. Revisit that
@@ -3727,7 +3813,7 @@ static int state_compact_locked(int force, int reserved_write) {
   const size_t row_limit=65536u;
   CommandCompactRow *rows=calloc(capacity,sizeof(*rows));
   char *buf=malloc(EDR_COMMAND_STATE_LINE_CAP);
-  size_t count=0,retained=0,retained_bytes=0;int ok=rows && buf;
+  size_t count=0,retained=0,retained_bytes=0,retired_acked=0;int ok=rows && buf;
   const char *failure="allocation_failed";
   while(ok) {
     long offset=ftell(f);
@@ -3754,13 +3840,38 @@ static int state_compact_locked(int force, int reserved_write) {
     CommandCompactRow *row=&rows[count++];memset(row,0,sizeof(*row));
     strcpy(row->command_id,id->valuestring);strcpy(row->idempotency_key,idem->valuestring);
     row->offset=offset;row->length=length;row->final_record=final->valueint==1;
+    const cJSON *pend=cJSON_GetObjectItemCaseSensitive(o,"report_pending");
+    const cJSON *held=cJSON_GetObjectItemCaseSensitive(o,"report_policy_held");
+    const cJSON *res=cJSON_GetObjectItemCaseSensitive(o,"reserved_state_bytes");
+    const cJSON *art=cJSON_GetObjectItemCaseSensitive(o,"artifact_stage");
+    const cJSON *upd=cJSON_GetObjectItemCaseSensitive(o,"updated_unix_ms");
+    const cJSON *auth=cJSON_GetObjectItemCaseSensitive(o,"result_authorization");
+    const cJSON *exp=cJSON_IsObject(auth) ? cJSON_GetObjectItemCaseSensitive(auth,"expires_unix_ms") : NULL;
+    if((pend && (cJSON_IsNumber(pend) ? pend->valuedouble!=0.0 : (cJSON_IsBool(pend) ? cJSON_IsTrue(pend) : 1))) ||
+        (res && cJSON_IsNumber(res) && res->valuedouble>0.0))
+      row->report_pending=1u;
+    if(held && (cJSON_IsNumber(held) ? held->valuedouble!=0.0 : (cJSON_IsBool(held) ? cJSON_IsTrue(held) : 1)))
+      row->report_policy_held=1u;
+    if(art) {
+      const cJSON *phase=cJSON_IsObject(art) ? cJSON_GetObjectItemCaseSensitive(art,"phase") : NULL;
+      if(!cJSON_IsObject(art) || !cJSON_IsNumber(phase) || phase->valueint!=3)
+        row->active_artifact=1u;
+    }
+    if(cJSON_IsNumber(upd) && upd->valuedouble>0.0 && upd->valuedouble<(double)INT64_MAX)
+      row->updated_unix_ms=(int64_t)upd->valuedouble;
+    if(cJSON_IsNumber(exp) && exp->valuedouble>0.0 && exp->valuedouble<(double)INT64_MAX)
+      row->auth_expires_unix_ms=(int64_t)exp->valuedouble;
     cJSON_Delete(o);
   }
   if(ferror(f)){ok=0;failure="read_failed";}
   if(ok) {
     compact_keep_latest(rows,count,0);compact_keep_latest(rows,count,1);
+    retired_acked=compact_retire_expired_acked(rows,count,now_ms,retention_ms);
     qsort(rows,count,sizeof(*rows),compact_compare_offset);
     for(size_t i=0;i<count;i++)if(rows[i].retain){retained++;retained_bytes+=rows[i].length;}
+    if(retired_acked>0)
+      fprintf(stderr,"[command_state] compact retired expired ack owners retired=%zu retained=%zu bytes=%zu\n",
+              retired_acked,retained,retained_bytes);
     if(retained_bytes>(size_t)target_bytes)
       fprintf(stderr,"[command_state] compact retained necessary owners rows=%zu bytes=%zu target=%ld\n",retained,retained_bytes,target_bytes);
   }
@@ -3790,7 +3901,18 @@ static int state_compact_locked(int force, int reserved_write) {
   if(!ok)fprintf(stderr,"[command_state] compact retained original state: %s\n",failure);
   s_compact_retained_floor=ok ? (retained_bytes>(size_t)target_bytes ? (long)retained_bytes : 0) : current_info.size;
   snprintf(s_compact_retained_path,sizeof(s_compact_retained_path),"%s",path);
-  free(buf);free(rows);s_collect_cache_pending_zero=0;s_capacity.valid=0;
+  if(ok && retained==count) {
+    s_compact_noop_file=current_info;
+    snprintf(s_compact_noop_path,sizeof(s_compact_noop_path),"%s",path);
+    s_compact_noop_ms=now_ms;
+    s_compact_noop_retention_ms=retention_ms;
+    s_compact_noop_valid=have_current_info;
+  } else {
+    s_compact_noop_valid=0;
+    s_collect_cache_pending_zero=0;
+    s_capacity.valid=0;
+  }
+  free(buf);free(rows);
   return ok ? 0 : -1;
 }
 

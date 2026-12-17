@@ -317,6 +317,142 @@ static void test_owner_record_slot_reservation(const char *directory) {
   remove(path);snprintf(lock,sizeof(lock),"%s.lock",path);remove(lock);
 }
 
+static void write_synthetic_ack_row(FILE *f,const char *cid,const char *idem,int final_val,
+    int pending,int held,int artifact_phase,int64_t updated_ms,int64_t auth_exp_ms,
+    const char *pad_detail) {
+  char auth_buf[512];
+  if(auth_exp_ms>0) {
+    snprintf(auth_buf,sizeof(auth_buf),
+        ",\"result_authorization\":{\"command_id\":\"%s\",\"command_type\":\"noop\","
+        "\"tenant_id\":\"tenant\",\"endpoint_id\":\"ep\",\"expires_unix_ms\":%lld}",
+        cid,(long long)auth_exp_ms);
+  } else {
+    auth_buf[0]=0;
+  }
+  char art_buf[256];
+  if(artifact_phase>0) {
+    snprintf(art_buf,sizeof(art_buf),
+        ",\"artifact_stage\":{\"phase\":%d,\"peak_bytes\":135266304}",artifact_phase);
+  } else {
+    art_buf[0]=0;
+  }
+  uint64_t res = final_val ? (pending ? (uint64_t)EDR_COMMAND_STATE_SERIALIZED_RECORD_CAP : 0ULL)
+                           : (2ULL * (uint64_t)EDR_COMMAND_STATE_SERIALIZED_RECORD_CAP);
+  CHECK(fprintf(f,
+      "{\"record\":\"command_state\",\"final\":%d,\"command_id\":\"%s\",\"command_type\":\"noop\","
+      "\"idempotency_key\":\"%s\",\"response_status\":\"ok\",\"execution_status\":1,\"exit_code\":0,"
+      "\"report_pending\":%d,\"report_policy_held\":%d,\"updated_unix_ms\":%lld,"
+      "\"detail\":\"%s\"%s%s,\"storage_policy_version\":1,\"reserved_state_bytes\":%llu}\n",
+      final_val,cid,idem,pending,held,(long long)updated_ms,pad_detail,art_buf,auth_buf,
+      (unsigned long long)res)>0);
+}
+
+static void test_expired_ack_retirement(const char *directory) {
+  char path[1024],lock[1100],limit[64];
+  snprintf(path,sizeof(path),"%s/expired_ack.jsonl",directory);
+  snprintf(lock,sizeof(lock),"%s.lock",path);
+  remove(path);remove(lock);
+  CHECK(env("EDR_COMMAND_STATE_DB",path)==0);
+  CHECK(env("EDR_COMMAND_STATE_MAX_BYTES","104857600")==0);
+  CHECK(env("EDR_COMMAND_STATE_ACK_RETENTION_MS","60000")==0);
+
+  int64_t now_ms=(int64_t)time(NULL)*1000LL;
+  int64_t old_upd=now_ms-48LL*3600000LL;
+  int64_t exp_auth=now_ms-24LL*3600000LL;
+  int64_t live_auth=now_ms+600000LL;
+  int64_t recent_upd=now_ms-10000LL;
+  char pad[2048];memset(pad,'p',sizeof(pad)-1u);pad[sizeof(pad)-1u]=0;
+
+  FILE *f=fopen(path,"wb");CHECK(f);
+  /* 200 expired signed & unsigned ACKs (~440 KiB > 6 * LINE_CAP budget) */
+  for(unsigned i=0;i<100u;i++) {
+    char cid[64];
+    snprintf(cid,sizeof(cid),"exp-signed-%u",i);
+    write_synthetic_ack_row(f,cid,"",1,0,0,0,old_upd,exp_auth,pad);
+    snprintf(cid,sizeof(cid),"exp-unsigned-%u",i);
+    write_synthetic_ack_row(f,cid,"",1,0,0,0,old_upd,0,pad);
+  }
+  /* Protected owners that must NEVER be retired */
+  write_synthetic_ack_row(f,"keep-unexpired-auth","",1,0,0,0,old_upd,live_auth,"keep");
+  write_synthetic_ack_row(f,"keep-recent-unsigned","",1,0,0,0,recent_upd,0,"keep");
+  write_synthetic_ack_row(f,"keep-pending","",1,1,0,0,old_upd,exp_auth,"keep");
+  write_synthetic_ack_row(f,"keep-held","",1,0,1,0,old_upd,exp_auth,"keep");
+  write_synthetic_ack_row(f,"keep-artifact","",1,0,0,1,old_upd,exp_auth,"keep");
+  write_synthetic_ack_row(f,"keep-undated","",1,0,0,0,0,0,"keep");
+  write_synthetic_ack_row(f,"shared-idem-expired","shared-idem",1,0,0,0,old_upd,exp_auth,"keep");
+  write_synthetic_ack_row(f,"shared-idem-live","shared-idem",1,0,0,0,old_upd,live_auth,"keep");
+  CHECK(fclose(f)==0);
+#ifndef _WIN32
+  CHECK(chmod(path,0600)==0);
+#endif
+
+  size_t before_n=0,after_n=0;
+  free(file_bytes(path,&before_n));
+  snprintf(limit,sizeof(limit),"%llu",(unsigned long long)(6u*EDR_COMMAND_STATE_SERIALIZED_RECORD_CAP));
+  CHECK(before_n>(size_t)(6u*EDR_COMMAND_STATE_SERIALIZED_RECORD_CAP));
+  CHECK(env("EDR_COMMAND_STATE_OWNER_BUDGET_BYTES",limit)==0);
+
+  /* Forced compaction on budget pressure must retire expired ACKs and admit new command */
+  CHECK(edr_command_state_begin("admitted-after-retire","noop",NULL,NULL,NULL)==EDR_COMMAND_STATE_BEGIN_READY);
+  free(file_bytes(path,&after_n));
+  CHECK(after_n<before_n/4u);
+
+  /* Verify expired owners are gone while every protected owner survived */
+  CHECK(env("EDR_COMMAND_STATE_OWNER_BUDGET_BYTES","0")==0);
+  CHECK(edr_command_state_has_final("exp-signed-0",NULL)==0);
+  CHECK(edr_command_state_has_final("exp-unsigned-0",NULL)==0);
+  CHECK(edr_command_state_begin("exp-signed-0","noop",NULL,NULL,NULL)==EDR_COMMAND_STATE_BEGIN_READY);
+  CHECK(edr_command_state_begin("exp-unsigned-0","noop",NULL,NULL,NULL)==EDR_COMMAND_STATE_BEGIN_READY);
+
+  EdrCommandStateRecord *r=record("keep-unexpired-auth");CHECK(!r->report_pending);free(r);
+  r=record("keep-recent-unsigned");CHECK(!r->report_pending);free(r);
+  r=record("keep-pending");CHECK(r->report_pending);free(r);
+  r=record("keep-held");CHECK(r->report_policy_held);free(r);
+  r=record("keep-artifact");CHECK(!r->report_pending);free(r);
+  r=record("keep-undated");CHECK(!r->report_pending);free(r);
+  r=record("shared-idem-expired");CHECK(!r->report_pending);free(r);
+  r=record("shared-idem-live");CHECK(!r->report_pending);free(r);
+
+  CHECK(env("EDR_COMMAND_STATE_OWNER_BUDGET_BYTES","0")==0);
+  CHECK(env("EDR_COMMAND_STATE_ACK_RETENTION_MS","0")==0);
+  remove(path);remove(lock);
+}
+
+static void test_noop_compaction_avoids_rescan_storm(const char *directory) {
+  char path[1024],lock[1100],limit[64];
+  snprintf(path,sizeof(path),"%s/noop_rescan.jsonl",directory);
+  snprintf(lock,sizeof(lock),"%s.lock",path);
+  remove(path);remove(lock);
+  snprintf(limit,sizeof(limit),"%llu",(unsigned long long)(5u*EDR_COMMAND_STATE_SERIALIZED_RECORD_CAP));
+  CHECK(env("EDR_COMMAND_STATE_DB",path)==0);
+  CHECK(env("EDR_COMMAND_STATE_OWNER_BUDGET_BYTES",limit)==0);
+  CHECK(env("EDR_COMMAND_STATE_MAX_BYTES","104857600")==0);
+
+  CHECK(edr_command_state_begin("budget-hold-0","noop",NULL,NULL,NULL)==EDR_COMMAND_STATE_BEGIN_READY);
+  EdrCommandStateCapacityStats before,after;
+  /* First denied begin triggers forced compaction + no-op cache population. */
+  CHECK(edr_command_state_begin("storm-prime","noop",NULL,NULL,NULL)==EDR_COMMAND_STATE_BEGIN_ERROR);
+  CHECK(edr_command_state_get_capacity_stats(&before)==0);
+  CHECK(!strcmp(before.last_error,"state_owner_budget_exhausted"));
+
+  for(unsigned i=0;i<20u;i++) {
+    char id[64];snprintf(id,sizeof(id),"storm-rejected-%u",i);
+    CHECK(edr_command_state_begin(id,"noop",NULL,NULL,NULL)==EDR_COMMAND_STATE_BEGIN_ERROR);
+  }
+  CHECK(edr_command_state_get_capacity_stats(&after)==0);
+  CHECK(after.calibrations==before.calibrations);
+  CHECK(after.admission_rejected==before.admission_rejected+20u);
+
+  /* Mutating the state file invalidates the no-op cache and unblocks new commands. */
+  CHECK(edr_command_state_finish_once("budget-hold-0","noop",NULL,"ok",1,0,"done","",1)==0);
+  EdrCommandStateRecord *r=record("budget-hold-0");
+  CHECK(edr_command_state_mark_reported(r)==0);free(r);
+  CHECK(edr_command_state_begin("storm-recovered","noop",NULL,NULL,NULL)==EDR_COMMAND_STATE_BEGIN_READY);
+
+  CHECK(env("EDR_COMMAND_STATE_OWNER_BUDGET_BYTES","0")==0);
+  remove(path);remove(lock);
+}
+
 int main(int argc,char **argv) {
   if(argc==3) {
     CHECK(env("EDR_COMMAND_STATE_DB",argv[2])==0);
@@ -353,5 +489,7 @@ int main(int argc,char **argv) {
   test_physical_owner_completion(directory);
   test_owner_budget_reduction(directory);
   test_owner_record_slot_reservation(directory);
+  test_expired_ack_retirement(directory);
+  test_noop_compaction_avoids_rescan_storm(directory);
   puts("command compaction: pending/held/ACK owners survive compaction and process restart; replay cannot reopen ACK; corrupt owner/tail retained; soft-floor retry scans bounded; >512 ACK owners cannot starve pending batches");return 0;
 }
