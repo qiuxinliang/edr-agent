@@ -627,6 +627,41 @@ static void purpose_masks(void) {
   cJSON_Delete(subject); n=immutable_encode(ev,frame);
   assert(!edr_egress_frame_validate(frame,n,reason,sizeof(reason))); free(ev);
 
+  /* telemetry_flood closed schema validation */
+  make_record(r); make_alert(&a,r);
+  strcpy(a.triggered_tactics,"TA0112");
+  strcpy(a.user_subject_json,"{\"subject_type\":\"telemetry_flood\",\"evaluation_basis\":{"
+    "\"schema\":\"agent_detection_basis_v1\",\"owner\":\"process_flood_limiter\","
+    "\"tactic_probs_computed\":false,\"predicate_matched\":true,\"pid\":42,\"timestamp_ns\":\"1700000000000000000\","
+    "\"threshold_per_min\":2000,\"dropped_count\":5,\"process_start_key\":\"777\","
+    "\"process_creation_filetime_100ns\":\"133000000000000000\",\"source_event_id\":\"synthetic-source\"}}");
+  n=edr_behavior_record_alert_encode_protobuf(r,&a,frame,EDR_EGRESS_FRAME_MAX);
+  assert(n && edr_egress_frame_validate(frame,n,reason,sizeof(reason)));
+  ev=decode_frame(frame,n);
+  subject=cJSON_Parse(ev->behavior_alert.user_subject_json); assert(subject);
+  ctx=cJSON_GetObjectItemCaseSensitive(subject,"evaluation_basis");
+  cJSON_AddStringToObject(ctx,"raw_payload","blocked");
+  overwrite_json(ev->behavior_alert.user_subject_json,sizeof(ev->behavior_alert.user_subject_json),subject);
+  cJSON_Delete(subject); n=immutable_encode(ev,frame);
+  assert(!edr_egress_frame_validate(frame,n,reason,sizeof(reason)));
+  subject=cJSON_Parse("{\"subject_type\":\"telemetry_flood\",\"evaluation_basis\":{"
+    "\"schema\":\"agent_detection_basis_v1\",\"owner\":\"process_flood_limiter\","
+    "\"predicate_matched\":true,\"pid\":42,\"timestamp_ns\":\"1700000000000000000\","
+    "\"threshold_per_min\":0,\"dropped_count\":5,\"process_start_key\":\"777\","
+    "\"process_creation_filetime_100ns\":\"133000000000000000\",\"source_event_id\":\"synthetic-source\"}}");
+  overwrite_json(ev->behavior_alert.user_subject_json,sizeof(ev->behavior_alert.user_subject_json),subject);
+  cJSON_Delete(subject); n=immutable_encode(ev,frame);
+  assert(!edr_egress_frame_validate(frame,n,reason,sizeof(reason))); free(ev);
+
+  /* standalone PMFE positive via semi-public signals */
+  make_record(r); r->type=EDR_EVENT_PMFE_SCAN_RESULT;
+  strcpy(r->detection_context,"{\"rule_id\":\"agent_decision_v1\",\"process\":{\"pid\":42},"
+    "\"engine_evidence\":{\"schema\":\"pmfe_result_v1\",\"status\":\"completed_suspicious\","
+    "\"verdict\":\"suspicious\",\"detector\":\"pmfe\","
+    "\"signals\":{\"cow_dirty_image_pages\":1,\"hw_breakpoint_threads\":1,\"sensitive_handle_hits\":2}}}");
+  n=edr_behavior_record_encode_protobuf(r,frame,EDR_EGRESS_FRAME_MAX);
+  assert(n && edr_egress_frame_validate(frame,n,reason,sizeof(reason)));
+
   make_record(r); r->type=EDR_EVENT_PROTOCOL_SHELLCODE;
   strcpy(r->detection_context,"{\"rule_id\":\"agent_decision_v1\",\"process\":{\"pid\":42},"
     "\"engine_evidence\":{\"schema\":\"shellcode_result_v1\",\"alert_id\":\"synthetic-shellcode\","

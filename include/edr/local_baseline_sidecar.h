@@ -124,6 +124,9 @@ int edr_local_baseline_runtime_init(const char *evidence_cache_path,
                                     const char *cohort_tag);
 void edr_local_baseline_runtime_apply_config(const struct EdrConfig *cfg);
 int edr_local_baseline_runtime_in_maintenance(int64_t now_unix_ms);
+void edr_local_baseline_runtime_record_signed_change(int64_t now_unix_ms, const char *source_tag);
+int edr_local_baseline_runtime_has_recent_signed_change(int64_t now_unix_ms);
+int edr_local_baseline_runtime_drift_authorized(int64_t now_unix_ms);
 int edr_local_baseline_runtime_match_trusted_publisher(const char *signer_or_path);
 int edr_local_baseline_runtime_evaluate(const EdrBaselineObservation *obs,
                                         EdrBaselineVerdict *out);

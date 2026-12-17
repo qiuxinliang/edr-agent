@@ -1026,17 +1026,61 @@ static void test_script_whitespace_padding_evasion_scoring(void) {
   /* 4. Non-padded control (script_ws_padding=0) does not trigger padding evasion */
   init(&r);
   r.type = EDR_EVENT_SCRIPT_POWERSHELL;
-  snprintf(r.process_name, sizeof(r.process_name), "customhost.exe");
+  snprintf(r.process_name, sizeof(r.process_name), "%s", "customhost.exe");
   snprintf(r.script_snippet, sizeof(r.script_snippet),
-           "source=eventlog_ps_4104 script_ws_padding=0 script_ws_pct=12 Get-Date");
+           "%s", "source=eventlog_ps_4104 script_ws_padding=0 script_ws_pct=12 Get-Date");
   edr_detection_decision_evaluate(&r, &d);
   assert(strstr(d.reason, "script_whitespace_padding_evasion") == NULL);
   assert(d.confidence < 0.35f);
 }
 
+static void test_wfp_5447_tamper_and_semipublic_pmfe_signals(void) {
+  EdrBehaviorRecord r;
+  EdrDetectionDecision d;
+
+  /* 1. Event 5447 WFP tamper cannot be suppressed even under allowlisted vendor path. */
+  init(&r);
+  r.type = EDR_EVENT_FIREWALL_RULE_CHANGE;
+  snprintf(r.process_name, sizeof(r.process_name), "%s", "tool.exe");
+  snprintf(r.exe_path, sizeof(r.exe_path), "%s", "C:\\Program Files\\Vendor\\tool.exe");
+  snprintf(r.script_snippet, sizeof(r.script_snippet), "%s",
+           "source=eventlog_wfp_5447 change_type=Delete filter_name=EDR Outbound");
+  edr_detection_decision_evaluate(&r, &d);
+  assert(!d.drop);
+  assert(!d.suppress);
+  assert(d.confidence >= 0.80f);
+  assert(strcmp(d.selection_action, "emit_alert") == 0);
+  assert(strstr(d.reason, "wfp_filter_tamper_blinding") != NULL);
+
+  /* 2. Routine firewall rule change without eventlog_wfp_5447 does not trigger 5447 rule. */
+  init(&r);
+  r.type = EDR_EVENT_FIREWALL_RULE_CHANGE;
+  snprintf(r.process_name, sizeof(r.process_name), "%s", "netsh.exe");
+  snprintf(r.script_snippet, sizeof(r.script_snippet), "%s",
+           "source=firewall_rule action=add name=AllowApp");
+  edr_detection_decision_evaluate(&r, &d);
+  assert(strstr(d.reason, "wfp_filter_tamper_blinding") == NULL);
+
+  /* 3. PMFE result serializes CoW, HW breakpoint, and sensitive handle counts. */
+  init(&r);
+  r.type = EDR_EVENT_PMFE_SCAN_RESULT;
+  snprintf(r.script_snippet, sizeof(r.script_snippet), "%s",
+           "detector=pmfe pmfe_status=completed_suspicious pmfe_verdict=suspicious "
+           "score=0.88 mitre=T1055");
+  snprintf(r.cmdline, sizeof(r.cmdline), "%s",
+           "regions=6 private_exec=0 cow_dirty_image_pages=2 "
+           "hw_breakpoint_threads=1 sensitive_handle_hits=3 ave_max_score=0.10");
+  edr_detection_decision_evaluate(&r, &d);
+  assert(!d.drop);
+  assert(strstr(r.detection_context, "\"cow_dirty_image_pages\":2") != NULL);
+  assert(strstr(r.detection_context, "\"hw_breakpoint_threads\":1") != NULL);
+  assert(strstr(r.detection_context, "\"sensitive_handle_hits\":3") != NULL);
+}
+
 int main(void) {
   test_missing_write_target_never_inherits_writer();
   test_script_whitespace_padding_evasion_scoring();
+  test_wfp_5447_tamper_and_semipublic_pmfe_signals();
   test_priority_is_not_detection_evidence();
   test_connection_scope_and_loopback_alert();
   test_regsvr32_remote_combo_high();

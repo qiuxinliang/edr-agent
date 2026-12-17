@@ -2100,6 +2100,13 @@ static void edr_persistence_emit_defender(const char *xml, uint64_t event_time_n
   (void)edr_push_slot_after_policy(&slot, "defender");
 }
 
+static void edr_persistence_emit_wfp_5447(const char *xml, uint64_t event_time_ns) {
+  EdrEventSlot slot;
+  uint64_t ts = event_time_ns ? event_time_ns : edr_monotonic_ns();
+  if (edr_security_build_wfp_5447_slot(xml, ts, &slot) != 0) return;
+  (void)edr_push_slot_after_policy(&slot, "sec_5447");
+}
+
 static DWORD WINAPI edr_security_persistence_callback(EVT_SUBSCRIBE_NOTIFY_ACTION action,
                                                       PVOID user_context,
                                                       EVT_HANDLE event) {
@@ -2124,6 +2131,8 @@ static DWORD WINAPI edr_security_persistence_callback(EVT_SUBSCRIBE_NOTIFY_ACTIO
     edr_persistence_emit_task(xml, ts, eid, "sec");
   } else if (eid == 1102u) {
     edr_persistence_emit_log_cleared(xml, ts, eid, "Security");
+  } else if (eid == 5447u) {
+    edr_persistence_emit_wfp_5447(xml, ts);
   }
   free(xml);
   return ERROR_SUCCESS;
@@ -5803,7 +5812,7 @@ static void edr_start_persistence_eventlog_subscriptions(void) {
   if (!s_security_persistence_sub) {
     s_security_persistence_sub = EvtSubscribe(
         NULL, NULL, L"Security",
-        L"*[System[(EventID=4624 or EventID=4625 or EventID=4634 or EventID=4647 or EventID=4648 or EventID=4672 or EventID=4697 or EventID=4698 or EventID=4699 or EventID=4702 or EventID=1102)]]",
+        L"*[System[(EventID=4624 or EventID=4625 or EventID=4634 or EventID=4647 or EventID=4648 or EventID=4672 or EventID=4697 or EventID=4698 or EventID=4699 or EventID=4702 or EventID=1102 or EventID=5447)]]",
         NULL, NULL, edr_security_persistence_callback, EvtSubscribeToFutureEvents);
     if (!s_security_persistence_sub) {
       s_health.security_persistence_sub_error = (uint32_t)GetLastError();

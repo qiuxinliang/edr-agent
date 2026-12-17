@@ -5897,6 +5897,9 @@ static char *pmfe_completion_result_json(PmfeCompletion *completion) {
   cJSON_AddNumberToObject(signals, "private_exec", r->private_exec);
   cJSON_AddNumberToObject(signals, "private_exec_image_hits", r->private_exec_image_hits);
   cJSON_AddNumberToObject(signals, "private_exec_thread_starts", r->private_exec_thread_starts);
+  cJSON_AddNumberToObject(signals, "cow_dirty_image_pages", r->cow_dirty_image_pages);
+  cJSON_AddNumberToObject(signals, "hw_breakpoint_threads", r->hw_breakpoint_threads);
+  cJSON_AddNumberToObject(signals, "sensitive_handle_hits", r->sensitive_handle_hits);
   cJSON_AddStringToObject(signals, "module_integrity_scope", r->module_integrity_scope);
   cJSON_AddNumberToObject(signals, "memfd_exec", r->memfd_exec);
   cJSON_AddNumberToObject(signals, "deleted_exec", r->deleted_exec);

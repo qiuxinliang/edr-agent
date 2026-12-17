@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "edr/registry_transition.h"
@@ -295,6 +296,19 @@ typedef struct {
   char subject_logon_id[64];
   uint8_t truncated;
 } EdrSecurity4625Event;
+
+typedef struct {
+  char process_id[32];
+  char process_name[512];
+  char user_sid[256];
+  char user_name[256];
+  char provider_name[256];
+  char change_type[64];
+  char filter_name[256];
+  char layer_name[128];
+  char callout_name[256];
+  uint8_t truncated;
+} EdrSecurityWfp5447Event;
 
 typedef struct {
   char subject_username[256];
@@ -811,6 +825,90 @@ static inline int edr_security_build_defender_slot(
   edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "action_name", ev.action_name, &ev.truncated);
   edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "old_value", ev.old_value, &ev.truncated);
   edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "new_value", ev.new_value, &ev.truncated);
+  if (script_buf[0] && edr_collector_slot_append_kv(slot, "script", script_buf) != EDR_SLOT_KV_APPENDED)
+    ev.truncated = 1u;
+  if (ev.truncated) (void)edr_collector_slot_append_kv(slot, "source_truncated", "1");
+  return 0;
+}
+
+static inline int edr_security_parse_wfp_5447(const char *xml, EdrSecurityWfp5447Event *out) {
+  if (!xml || !out) return -1;
+  memset(out, 0, sizeof(*out));
+  if (edr_security_xml_get_data_or_tag(xml, "ProcessId", out->process_id,
+                                       sizeof(out->process_id), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_or_tag(xml, "ProcessName", out->process_name,
+                                       sizeof(out->process_name), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_or_tag(xml, "UserSid", out->user_sid,
+                                       sizeof(out->user_sid), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_or_tag(xml, "UserName", out->user_name,
+                                       sizeof(out->user_name), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_or_tag(xml, "ProviderName", out->provider_name,
+                                       sizeof(out->provider_name), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_or_tag(xml, "ChangeType", out->change_type,
+                                       sizeof(out->change_type), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_or_tag(xml, "FilterName", out->filter_name,
+                                       sizeof(out->filter_name), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_or_tag(xml, "LayerName", out->layer_name,
+                                       sizeof(out->layer_name), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_or_tag(xml, "CalloutName", out->callout_name,
+                                       sizeof(out->callout_name), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (!out->filter_name[0] && !out->layer_name[0] && !out->provider_name[0] &&
+      !out->change_type[0] && !out->process_name[0]) {
+    return -1;
+  }
+  return 0;
+}
+
+static inline int edr_security_build_wfp_5447_slot(
+    const char *xml, uint64_t timestamp_ns, EdrEventSlot *slot) {
+  EdrSecurityWfp5447Event ev;
+  if (!slot || edr_security_parse_wfp_5447(xml, &ev) != 0) return -1;
+  memset(slot, 0, sizeof(*slot));
+  slot->timestamp_ns = timestamp_ns;
+  slot->type = EDR_EVENT_FIREWALL_RULE_CHANGE;
+  slot->priority = 0u;
+  slot->p0_critical = 1u;
+  uint32_t parsed_pid_u32 = 0u;
+  if (ev.process_id[0]) {
+    char *end = NULL;
+    unsigned long parsed_pid = strtoul(ev.process_id, &end, 0);
+    if (end && *end == '\0' && parsed_pid > 0ul && parsed_pid <= UINT32_MAX) {
+      parsed_pid_u32 = (uint32_t)parsed_pid;
+    }
+  }
+  if (parsed_pid_u32 > 0u) {
+    (void)snprintf((char *)slot->data, sizeof(slot->data),
+                   "ETW1\nprov=sec\npid=%u\neid=5447\nop=0\n", parsed_pid_u32);
+  } else {
+    (void)snprintf((char *)slot->data, sizeof(slot->data), "ETW1\nprov=sec\neid=5447\nop=0\n");
+  }
+  slot->size = (uint32_t)strlen((const char *)slot->data);
+  (void)edr_collector_slot_append_kv(slot, "source", "eventlog_wfp_5447");
+  if (ev.process_name[0]) {
+    if (edr_collector_slot_append_kv(slot, "path", ev.process_name) != EDR_SLOT_KV_APPENDED)
+      ev.truncated = 1u;
+  }
+  if (ev.user_name[0]) (void)edr_collector_slot_append_kv(slot, "user", ev.user_name);
+  if (ev.user_sid[0]) (void)edr_collector_slot_append_kv(slot, "user_sid", ev.user_sid);
+  char script_buf[2048] = "";
+  size_t off = 0u;
+  edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "event_id", "5447", &ev.truncated);
+  edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "process_id", ev.process_id, &ev.truncated);
+  edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "process_name", ev.process_name, &ev.truncated);
+  edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "change_type", ev.change_type, &ev.truncated);
+  edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "provider_name", ev.provider_name, &ev.truncated);
+  edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "filter_name", ev.filter_name, &ev.truncated);
+  edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "layer_name", ev.layer_name, &ev.truncated);
+  edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "callout_name", ev.callout_name, &ev.truncated);
   if (script_buf[0] && edr_collector_slot_append_kv(slot, "script", script_buf) != EDR_SLOT_KV_APPENDED)
     ev.truncated = 1u;
   if (ev.truncated) (void)edr_collector_slot_append_kv(slot, "source_truncated", "1");

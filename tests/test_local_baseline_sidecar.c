@@ -645,6 +645,18 @@ int main(void) {
 #endif
   edr_local_baseline_runtime_shutdown();
 
+  /* 4b. Signed change ledger authorizes bounded drift for 24h and resets on shutdown */
+  assert(edr_local_baseline_runtime_init(cache, "signed-change-test") == 0);
+  int64_t sc_now_ms = 1700000000000LL;
+  assert(edr_local_baseline_runtime_has_recent_signed_change(sc_now_ms) == 0);
+  edr_local_baseline_runtime_record_signed_change(sc_now_ms, "signed_installer_msi");
+  assert(edr_local_baseline_runtime_has_recent_signed_change(sc_now_ms + 3600000LL) == 1);
+  assert(edr_local_baseline_runtime_drift_authorized(sc_now_ms + 3600000LL) == 1);
+  assert(edr_local_baseline_runtime_has_recent_signed_change(sc_now_ms + 25LL * 3600000LL) == 0);
+  assert(edr_local_baseline_runtime_drift_authorized(sc_now_ms + 25LL * 3600000LL) == 0);
+  edr_local_baseline_runtime_shutdown();
+  assert(edr_local_baseline_runtime_has_recent_signed_change(sc_now_ms + 3600000LL) == 0);
+
 #ifdef EDR_HAVE_SQLITE
   test_corrupt_checkpoint(cache);
   /* 5. Sidecar legacy auto_vacuum=0 + >64 freelist reclamation & v1 checkpoint load */

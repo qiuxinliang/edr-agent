@@ -12,6 +12,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <wincrypt.h>
 #else
 #include <pthread.h>
 #endif
@@ -21,6 +22,7 @@
 #endif
 
 #if defined(EDR_HAVE_OPENSSL_FL) || defined(EDR_HAVE_OPENSSL_HTTP)
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #define EDR_BASELINE_HAVE_AES_GCM 1
@@ -84,6 +86,70 @@ static void sidecar_init_crypto(EdrLocalBaselineSidecar *sc, const char *db_path
     memset(sc->enc_key, 0, sizeof(sc->enc_key));
   }
   if (enc_flag && strcmp(enc_flag, "1") == 0 && db_path && db_path[0]) {
+#ifdef _WIN32
+    char dpapi_path[640];
+    snprintf(dpapi_path, sizeof(dpapi_path), "%s.key.dpapi", db_path);
+    HANDLE drf = CreateFileA(dpapi_path, GENERIC_READ, FILE_SHARE_READ, NULL,
+                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (drf != INVALID_HANDLE_VALUE) {
+      BYTE blob[4096];
+      DWORD nr = 0;
+      BOOL read_ok = ReadFile(drf, blob, sizeof(blob), &nr, NULL);
+      CloseHandle(drf);
+      if (read_ok && nr > 0u) {
+        DATA_BLOB in_blob = {nr, blob};
+        DATA_BLOB out_blob = {0, NULL};
+        if (CryptUnprotectData(&in_blob, NULL, NULL, NULL, NULL, 0, &out_blob)) {
+          if (out_blob.cbData == sizeof(sc->enc_key)) {
+            memcpy(sc->enc_key, out_blob.pbData, sizeof(sc->enc_key));
+            sc->enc_enabled = 1u;
+          }
+          SecureZeroMemory(out_blob.pbData, out_blob.cbData);
+          LocalFree(out_blob.pbData);
+        }
+      }
+      SecureZeroMemory(blob, sizeof(blob));
+      if (!sc->enc_enabled) {
+        OPENSSL_cleanse(sc->enc_key, sizeof(sc->enc_key));
+      }
+      return;
+    }
+    /* Read-only fallback for legacy plaintext key files when .key.dpapi is absent. */
+    char legacy_path[640];
+    snprintf(legacy_path, sizeof(legacy_path), "%s.key", db_path);
+    FILE *rf = fopen(legacy_path, "rb");
+    if (rf) {
+      size_t nr = fread(sc->enc_key, 1u, sizeof(sc->enc_key), rf);
+      fclose(rf);
+      if (nr == sizeof(sc->enc_key)) {
+        sc->enc_enabled = 1u;
+        return;
+      }
+      OPENSSL_cleanse(sc->enc_key, sizeof(sc->enc_key));
+    }
+    if (RAND_bytes(sc->enc_key, (int)sizeof(sc->enc_key)) == 1) {
+      DATA_BLOB in_blob = {(DWORD)sizeof(sc->enc_key), sc->enc_key};
+      DATA_BLOB out_blob = {0, NULL};
+      if (CryptProtectData(&in_blob, L"edr-baseline-sidecar-key", NULL, NULL, NULL,
+                           CRYPTPROTECT_LOCAL_MACHINE, &out_blob)) {
+        HANDLE wf = CreateFileA(dpapi_path, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                                FILE_ATTRIBUTE_NORMAL, NULL);
+        int saved = 0;
+        if (wf != INVALID_HANDLE_VALUE) {
+          DWORD written = 0;
+          saved = WriteFile(wf, out_blob.pbData, out_blob.cbData, &written, NULL) &&
+                  written == out_blob.cbData && FlushFileBuffers(wf);
+          if (!CloseHandle(wf)) saved = 0;
+        }
+        LocalFree(out_blob.pbData);
+        if (saved) {
+          sc->enc_enabled = 1u;
+          return;
+        }
+      }
+      OPENSSL_cleanse(sc->enc_key, sizeof(sc->enc_key));
+    }
+#else
     char key_path[640];
     snprintf(key_path, sizeof(key_path), "%s.key", db_path);
     FILE *rf = fopen(key_path, "rb");
@@ -104,6 +170,7 @@ static void sidecar_init_crypto(EdrLocalBaselineSidecar *sc, const char *db_path
         fclose(wf);
       }
     }
+#endif
   }
 #else
   (void)db_path;
@@ -457,7 +524,13 @@ void edr_baseline_sidecar_close(EdrLocalBaselineSidecar *sc) {
   if (!sc) {
     return;
   }
+#ifdef EDR_BASELINE_HAVE_AES_GCM
+  OPENSSL_cleanse(sc->enc_key, sizeof(sc->enc_key));
+#elif defined(_WIN32)
+  SecureZeroMemory(sc->enc_key, sizeof(sc->enc_key));
+#else
   memset(sc->enc_key, 0, sizeof(sc->enc_key));
+#endif
   if (sc->db) {
     sqlite3_finalize(sc->alert_insert);
     sqlite3_close(sc->db);
@@ -840,6 +913,15 @@ static int s_rt_dirty = 0;
 static int64_t s_rt_last_mature_ns = 0;
 static int64_t s_retry_cutoff_ns, s_retry_alert_ns;
 
+#define EDR_BASELINE_SIGNED_CHANGE_CAP 64u
+#define EDR_BASELINE_SIGNED_CHANGE_WINDOW_MS 86400000LL
+typedef struct {
+  int64_t ts_ms;
+  char tag[48];
+} BaselineSignedChangeEntry;
+static BaselineSignedChangeEntry s_signed_changes[EDR_BASELINE_SIGNED_CHANGE_CAP];
+static uint32_t s_signed_change_head = 0u;
+
 static void ensure_rt_lock(void) {
 #ifdef _WIN32
   if (!s_rt_cs_init) {
@@ -893,6 +975,41 @@ int edr_local_baseline_runtime_in_maintenance(int64_t now_unix_ms) {
     now_unix_ms = (int64_t)time(NULL) * 1000LL;
   }
   return now_unix_ms <= until_ms ? 1 : 0;
+}
+
+void edr_local_baseline_runtime_record_signed_change(int64_t now_unix_ms, const char *source_tag) {
+  int64_t ts = now_unix_ms > 0 ? now_unix_ms : (int64_t)time(NULL) * 1000LL;
+  if (ts <= 0) return;
+  ensure_rt_lock();
+  RT_LOCK();
+  BaselineSignedChangeEntry *slot =
+      &s_signed_changes[s_signed_change_head % EDR_BASELINE_SIGNED_CHANGE_CAP];
+  s_signed_change_head++;
+  slot->ts_ms = ts;
+  snprintf(slot->tag, sizeof(slot->tag), "%s", (source_tag && source_tag[0]) ? source_tag : "signed_change");
+  RT_UNLOCK();
+}
+
+int edr_local_baseline_runtime_has_recent_signed_change(int64_t now_unix_ms) {
+  int64_t ts = now_unix_ms > 0 ? now_unix_ms : (int64_t)time(NULL) * 1000LL;
+  if (ts <= 0) return 0;
+  int found = 0;
+  ensure_rt_lock();
+  RT_LOCK();
+  for (size_t i = 0u; i < EDR_BASELINE_SIGNED_CHANGE_CAP; i++) {
+    int64_t entry_ts = s_signed_changes[i].ts_ms;
+    if (entry_ts > 0 && ts >= entry_ts && (ts - entry_ts) <= EDR_BASELINE_SIGNED_CHANGE_WINDOW_MS) {
+      found = 1;
+      break;
+    }
+  }
+  RT_UNLOCK();
+  return found;
+}
+
+int edr_local_baseline_runtime_drift_authorized(int64_t now_unix_ms) {
+  return edr_local_baseline_runtime_in_maintenance(now_unix_ms) ||
+         edr_local_baseline_runtime_has_recent_signed_change(now_unix_ms);
 }
 
 int edr_local_baseline_runtime_match_trusted_publisher(const char *signer_or_path) {
@@ -1014,6 +1131,8 @@ int edr_local_baseline_runtime_init(const char *evidence_cache_path,
   }
   memset(&s_rt_stats, 0, sizeof(s_rt_stats));
   memset(s_rt_anomalies, 0, sizeof(s_rt_anomalies));
+  memset(s_signed_changes, 0, sizeof(s_signed_changes));
+  s_signed_change_head = 0u;
   s_rt_anomaly_used = 0u;
   s_rt_dirty = 0;
   s_rt_last_mature_ns = 0;
@@ -1907,6 +2026,8 @@ void edr_local_baseline_runtime_shutdown(void) {
   }
   memset(&s_rt_stats, 0, sizeof(s_rt_stats));
   memset(s_rt_anomalies, 0, sizeof(s_rt_anomalies));
+  memset(s_signed_changes, 0, sizeof(s_signed_changes));
+  s_signed_change_head = 0u;
   s_rt_anomaly_used = 0u;
   s_rt_dirty = 0;
   s_rt_last_mature_ns = 0;

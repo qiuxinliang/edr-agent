@@ -288,6 +288,12 @@ static const JsonField script_flood_basis_fields[]={E("schema",64,"agent_detecti
   D("process_start_key"),D("process_creation_filetime_100ns"),S("source_event_id",255),END};
 static const JsonField script_flood_fields[]={E("subject_type",32,"p0_script_flood"),
   O("evaluation_basis",script_flood_basis_fields),END};
+static const JsonField telemetry_flood_basis_fields[]={E("schema",64,"agent_detection_basis_v1"),
+  E("owner",48,"process_flood_limiter"),B("tactic_probs_computed"),B("predicate_matched"),
+  U("pid"),D("timestamp_ns"),U("threshold_per_min"),U("dropped_count"),
+  D("process_start_key"),D("process_creation_filetime_100ns"),S("source_event_id",255),END};
+static const JsonField telemetry_flood_fields[]={E("subject_type",32,"telemetry_flood"),
+  O("evaluation_basis",telemetry_flood_basis_fields),END};
 static const JsonField fanout_ioc_fields[]={E("detector",32,"net_fanout"),P("dport"),
   U("distinct_ips"),U("window_s"),END};
 static const JsonField ioc_fields[]={E("type",16,"ip|domain|sha256"),S("value",253),
@@ -299,7 +305,9 @@ static const JsonField pmfe_signal_fields[]={U("stomp_suspicious"),U("mz_hits"),
   U("dns_hits"),F("dns_best"),F("ave_max_score"),{"entropy_max",JS_ENTROPY,0,NULL,NULL},
   U("regions_scanned"),U("private_exec"),U("memfd_exec"),U("deleted_exec"),U("thread_start_matches"),
   U("read_failures"),B("injection_observed"),S("module_consistency",64),
-  U("private_exec_image_hits"),U("private_exec_thread_starts"),S("module_integrity_scope",32),
+  U("private_exec_image_hits"),U("private_exec_thread_starts"),
+  U("cow_dirty_image_pages"),U("hw_breakpoint_threads"),U("sensitive_handle_hits"),
+  S("module_integrity_scope",32),
   S("injection_status",32),END};
 static const JsonField pmfe_fields[]={E("schema",64,"pmfe_result_v1"),
   S("source_alert_id",64),B("followup_only"),
@@ -459,6 +467,7 @@ static const JsonField *subject_fields(const cJSON *subject) {
   if (!strcmp(type,"edr_correlation")) return correlation_fields;
   if (!strcmp(type,"net_fanout")) return fanout_fields;
   if (!strcmp(type,"p0_script_flood")) return script_flood_fields;
+  if (!strcmp(type,"telemetry_flood")) return telemetry_flood_fields;
   return NULL;
 }
 static int positive_decimal(const char *text, uint64_t *out) {
@@ -679,7 +688,8 @@ static int pmfe_independent_positive(const cJSON *engine) {
   if (!pmfe_status_coherent(engine) || strcmp(string(engine,"verdict"),"suspicious")) return 0;
   const cJSON *signals=cJSON_GetObjectItemCaseSensitive(engine,"signals");
   static const char *const counts[]={"stomp_suspicious","dns_hits","memfd_exec","deleted_exec",
-    "private_exec_image_hits","private_exec_thread_starts"};
+    "private_exec_image_hits","private_exec_thread_starts",
+    "cow_dirty_image_pages","hw_breakpoint_threads","sensitive_handle_hits"};
   for (size_t i=0;i<sizeof(counts)/sizeof(counts[0]);i++) if(count_signal(signals,counts[i])) return 1;
   return unit_signal(signals,"ave_max_score") ||
     cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(signals,"injection_observed"));
@@ -774,6 +784,20 @@ static int unknown_writer_file_alert(const edr_v1_BehaviorEvent *ev, const cJSON
       cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(action,"succeeded"));
 }
 
+static int generation_flood_alert_valid(
+    const edr_v1_BehaviorEvent *ev, const edr_v1_BehaviorAlert *a,
+    const cJSON *subject, const cJSON *basis,
+    const char *subject_type, const char *owner, const char *metric_key) {
+  return same(subject, "subject_type", subject_type) &&
+      basis_valid(ev, basis, owner) &&
+      count_signal(basis, metric_key) &&
+      count_signal(basis, "dropped_count") &&
+      decimal_value(cJSON_GetObjectItemCaseSensitive(basis, "process_start_key")) &&
+      decimal_value(cJSON_GetObjectItemCaseSensitive(basis, "process_creation_filetime_100ns")) &&
+      string(basis, "source_event_id")[0] &&
+      !a->related_iocs_json[0];
+}
+
 static int alert_valid(const edr_v1_BehaviorEvent *ev) {
   const edr_v1_BehaviorAlert *a = &ev->behavior_alert;
   if (!ev->has_behavior_alert || !ev->event_id[0] || !ev->endpoint_id[0] ||
@@ -816,14 +840,10 @@ static int alert_valid(const edr_v1_BehaviorEvent *ev) {
   if (allowed) return 1;
   subject = object(a->user_subject_json);
   basis = cJSON_GetObjectItemCaseSensitive(subject, "evaluation_basis");
-  allowed = same(subject, "subject_type", "p0_script_flood") &&
-      basis_valid(ev, basis, "p0_script_budget_guard") &&
-      count_signal(basis, "budget_bytes") &&
-      count_signal(basis, "dropped_count") &&
-      decimal_value(cJSON_GetObjectItemCaseSensitive(basis, "process_start_key")) &&
-      decimal_value(cJSON_GetObjectItemCaseSensitive(basis, "process_creation_filetime_100ns")) &&
-      string(basis, "source_event_id")[0] &&
-      !a->related_iocs_json[0];
+  allowed = generation_flood_alert_valid(ev, a, subject, basis,
+                "p0_script_flood", "p0_script_budget_guard", "budget_bytes") ||
+            generation_flood_alert_valid(ev, a, subject, basis,
+                "telemetry_flood", "process_flood_limiter", "threshold_per_min");
   cJSON_Delete(subject);
   return allowed;
 }
