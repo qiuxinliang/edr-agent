@@ -32,13 +32,18 @@ static int p0_cas_schema(int first_refs) {
   return ok;
 }
 
-/* Return 1 when within generation budget, 0 when over budget, or -1 on
- * missing/unreadable pool metadata so integrity gaps never masquerade as quota drops. */
-static int p0_cas_generation_budget(const EdrBehaviorRecord *r) {
+static uint32_t p0_cas_generation_budget_limit(void) {
   uint32_t limit = 2u * 1024u * 1024u;
 #ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
   limit = env_u32_clamped("EDR_TEST_P0_SCRIPT_CAS_BYTES", limit, 1, limit);
 #endif
+  return limit;
+}
+
+/* Return 1 when within generation budget, 0 when over budget, or -1 on
+ * missing/unreadable pool metadata so integrity gaps never masquerade as quota drops. */
+static int p0_cas_generation_budget(const EdrBehaviorRecord *r) {
+  uint32_t limit = p0_cas_generation_budget_limit();
   int have_cas = sqlite3_table_column_metadata(s_db, "main", "p0_script_cas", "key_id",
       NULL, NULL, NULL, NULL, NULL) == SQLITE_OK;
   int have_post = sqlite3_table_column_metadata(s_db, "main", "p0_script_post_cas", "key_id",

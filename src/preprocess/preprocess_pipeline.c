@@ -46,6 +46,7 @@
 #include "parent_context_snapshot.h"
 #include "local_baseline_entities.h"
 #include "local_baseline_alert.h"
+#include "cJSON.h"
 
 #include <stddef.h>
 #include <stdio.h>
@@ -2361,6 +2362,56 @@ source_unconfirmed:
 #endif
 }
 
+static void on_p0_script_flood(const EdrP0ScriptFloodAlert *flood, void *user) {
+  (void)user;
+  if (!flood || !flood->pid || flood->timestamp_ns <= 0 ||
+      !flood->process_start_key || !flood->process_creation_filetime_100ns ||
+      !flood->source_event_id[0] || !flood->budget_bytes || !flood->dropped_count) {
+    return;
+  }
+  AVEBehaviorAlert a;
+  memset(&a, 0, sizeof(a));
+  a.pid = flood->pid;
+  snprintf(a.process_name, sizeof(a.process_name), "%s",
+           flood->process_name[0] ? flood->process_name : "unknown");
+  snprintf(a.process_path, sizeof(a.process_path), "%s", flood->process_path);
+  a.anomaly_score = 0.85f;
+  a.needs_l2_review = true;
+  a.timestamp_ns = flood->timestamp_ns;
+  snprintf(a.triggered_tactics, sizeof(a.triggered_tactics), "%s", "TA0112,T1059.001");
+
+  char timestamp[32], start_key[32], birth[32];
+  snprintf(timestamp, sizeof(timestamp), "%lld", (long long)flood->timestamp_ns);
+  snprintf(start_key, sizeof(start_key), "%llu", (unsigned long long)flood->process_start_key);
+  snprintf(birth, sizeof(birth), "%llu", (unsigned long long)flood->process_creation_filetime_100ns);
+
+  cJSON *subject = cJSON_CreateObject();
+  cJSON *basis = subject ? cJSON_AddObjectToObject(subject, "evaluation_basis") : NULL;
+  int basis_ready = basis &&
+      cJSON_AddStringToObject(subject, "subject_type", "p0_script_flood") &&
+      cJSON_AddStringToObject(basis, "schema", "agent_detection_basis_v1") &&
+      cJSON_AddStringToObject(basis, "owner", "p0_script_budget_guard") &&
+      cJSON_AddBoolToObject(basis, "tactic_probs_computed", 0) &&
+      cJSON_AddBoolToObject(basis, "predicate_matched", 1) &&
+      cJSON_AddNumberToObject(basis, "pid", a.pid) &&
+      cJSON_AddStringToObject(basis, "timestamp_ns", timestamp) &&
+      cJSON_AddNumberToObject(basis, "budget_bytes", (double)flood->budget_bytes) &&
+      cJSON_AddNumberToObject(basis, "dropped_count", (double)flood->dropped_count) &&
+      cJSON_AddStringToObject(basis, "process_start_key", start_key) &&
+      cJSON_AddStringToObject(basis, "process_creation_filetime_100ns", birth) &&
+      cJSON_AddStringToObject(basis, "source_event_id", flood->source_event_id) &&
+      cJSON_PrintPreallocated(subject, a.user_subject_json, (int)sizeof(a.user_subject_json), 0);
+  cJSON_Delete(subject);
+  if (!basis_ready) {
+    fprintf(stderr, "[p0_script_flood] alert serialization failed pid=%u source_event=%s\n",
+            flood->pid, flood->source_event_id);
+    return;
+  }
+  edr_behavior_alert_emit_to_batch(&a);
+  fprintf(stderr, "[p0_script_flood] generation budget exceeded pid=%u budget_bytes=%llu source_event=%s\n",
+          flood->pid, (unsigned long long)flood->budget_bytes, flood->source_event_id);
+}
+
 EdrError edr_preprocess_start(EdrEventBus *bus, const EdrConfig *cfg) {
   EdrConfig defaults;
   if (!bus) {
@@ -2399,6 +2450,7 @@ EdrError edr_preprocess_start(EdrEventBus *bus, const EdrConfig *cfg) {
     return EDR_ERR_INTERNAL;
   }
   sync_agent_ids_from_cfg(cfg);
+  edr_local_evidence_cache_set_script_flood_callback(on_p0_script_flood, NULL);
   s_bus = bus;
   s_preprocess_joined = 0;
   atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_NOT_STARTED, memory_order_relaxed);
@@ -2451,6 +2503,7 @@ int edr_preprocess_stop(void) {
   if (!s_preprocess_active) {
     return 1;
   }
+  edr_local_evidence_cache_set_script_flood_callback(NULL, NULL);
 #ifdef _WIN32
   const unsigned phase_before = atomic_load_explicit(&s_worker_phase, memory_order_relaxed);
   const uint64_t loops_before = atomic_load_explicit(&s_worker_completed_loops, memory_order_relaxed);

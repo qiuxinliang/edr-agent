@@ -620,6 +620,81 @@ failed:
 }
 #endif
 
+#define EDR_P0_SCRIPT_FLOOD_DEDUP_SLOTS 32u
+
+typedef struct {
+  int used;
+  char tenant_id[64];
+  char endpoint_id[64];
+  uint32_t pid;
+  uint64_t process_start_key;
+  uint64_t process_creation_filetime_100ns;
+} P0ScriptFloodDedupSlot;
+
+static P0ScriptFloodDedupSlot s_p0_script_flood_notified[EDR_P0_SCRIPT_FLOOD_DEDUP_SLOTS];
+static uint32_t s_p0_script_flood_next_slot;
+static EdrP0ScriptFloodAlert s_p0_script_flood_pending;
+static int s_p0_script_flood_pending_ready;
+
+static void p0_script_flood_reset_locked(void) {
+  memset(s_p0_script_flood_notified, 0, sizeof(s_p0_script_flood_notified));
+  s_p0_script_flood_next_slot = 0u;
+  memset(&s_p0_script_flood_pending, 0, sizeof(s_p0_script_flood_pending));
+  s_p0_script_flood_pending_ready = 0;
+}
+
+static int p0_script_flood_take_locked(EdrP0ScriptFloodAlert *out) {
+  if (!out || !s_p0_script_flood_pending_ready) return 0;
+  *out = s_p0_script_flood_pending;
+  memset(&s_p0_script_flood_pending, 0, sizeof(s_p0_script_flood_pending));
+  s_p0_script_flood_pending_ready = 0;
+  return 1;
+}
+
+#ifdef EDR_HAVE_FIELD_AES_GCM
+static void p0_script_flood_note_locked(const EdrBehaviorRecord *r, uint64_t budget_bytes) {
+  if (!r || !r->pid || !r->process_start_key || !r->process_creation_filetime_100ns ||
+      !r->tenant_id[0] || !r->endpoint_id[0] || !r->event_id[0] || r->event_time_ns <= 0 ||
+      !budget_bytes) {
+    return;
+  }
+  for (size_t i = 0u; i < EDR_P0_SCRIPT_FLOOD_DEDUP_SLOTS; ++i) {
+    const P0ScriptFloodDedupSlot *slot = &s_p0_script_flood_notified[i];
+    if (slot->used && slot->pid == r->pid &&
+        slot->process_start_key == r->process_start_key &&
+        slot->process_creation_filetime_100ns == r->process_creation_filetime_100ns &&
+        !strcmp(slot->tenant_id, r->tenant_id) &&
+        !strcmp(slot->endpoint_id, r->endpoint_id)) {
+      return;
+    }
+  }
+  P0ScriptFloodDedupSlot *dst =
+      &s_p0_script_flood_notified[s_p0_script_flood_next_slot % EDR_P0_SCRIPT_FLOOD_DEDUP_SLOTS];
+  s_p0_script_flood_next_slot++;
+  memset(dst, 0, sizeof(*dst));
+  dst->used = 1;
+  copy_s(dst->tenant_id, sizeof(dst->tenant_id), r->tenant_id);
+  copy_s(dst->endpoint_id, sizeof(dst->endpoint_id), r->endpoint_id);
+  dst->pid = r->pid;
+  dst->process_start_key = r->process_start_key;
+  dst->process_creation_filetime_100ns = r->process_creation_filetime_100ns;
+
+  memset(&s_p0_script_flood_pending, 0, sizeof(s_p0_script_flood_pending));
+  copy_s(s_p0_script_flood_pending.tenant_id, sizeof(s_p0_script_flood_pending.tenant_id), r->tenant_id);
+  copy_s(s_p0_script_flood_pending.endpoint_id, sizeof(s_p0_script_flood_pending.endpoint_id), r->endpoint_id);
+  copy_s(s_p0_script_flood_pending.source_event_id, sizeof(s_p0_script_flood_pending.source_event_id), r->event_id);
+  copy_s(s_p0_script_flood_pending.process_name, sizeof(s_p0_script_flood_pending.process_name), r->process_name);
+  copy_s(s_p0_script_flood_pending.process_path, sizeof(s_p0_script_flood_pending.process_path), r->exe_path);
+  s_p0_script_flood_pending.pid = r->pid;
+  s_p0_script_flood_pending.process_start_key = r->process_start_key;
+  s_p0_script_flood_pending.process_creation_filetime_100ns = r->process_creation_filetime_100ns;
+  s_p0_script_flood_pending.timestamp_ns = r->event_time_ns;
+  s_p0_script_flood_pending.budget_bytes = budget_bytes;
+  s_p0_script_flood_pending.dropped_count = 1u;
+  s_p0_script_flood_pending_ready = 1;
+}
+#endif
+
 static void p0_script_capture_locked(const EdrBehaviorRecord *r, const char *trigger,
     unsigned first, char candidates[][160], uint32_t count, const PreparedContextArtifacts *post) {
 #ifdef EDR_HAVE_FIELD_AES_GCM
@@ -704,6 +779,17 @@ static void p0_script_capture_locked(const EdrBehaviorRecord *r, const char *tri
     if (!sqlite3_get_autocommit(s_db)) sqlite_fence_failed_rollback("P0 script supplement");
     if (!budget) {
       ++s_status.db_budget_dropped;
+      ++s_status.p0_script_budget_dropped;
+      if (s_db && sqlite3_get_autocommit(s_db) && r->event_time_ns > 0 &&
+          r->tenant_id[0] && r->endpoint_id[0]) {
+        (void)coverage_gaps_record_locked(
+            "cache_capacity", "policy_write_budget",
+            r->tenant_id, r->endpoint_id,
+            r->pid, r->process_start_key, r->process_creation_filetime_100ns,
+            r->event_time_ns, r->event_time_ns, 1u, 1,
+            "p0_script_generation_budget_v1");
+      }
+      p0_script_flood_note_locked(r, (uint64_t)p0_cas_generation_budget_limit());
       set_error("P0 script process budget exceeded; original context retained");
     } else set_error("P0 script supplement write failed; original context retained");
   } else if (preview_added > 0 && cas && plan.remember) p0_cas_recent(plan.id, 1);

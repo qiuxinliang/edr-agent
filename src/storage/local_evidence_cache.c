@@ -1111,6 +1111,16 @@ static int identity_quality_rank(const char *q) {
   return 0;
 }
 
+static EdrP0ScriptFloodCallback s_script_flood_cb = NULL;
+static void *s_script_flood_user = NULL;
+
+void edr_local_evidence_cache_set_script_flood_callback(EdrP0ScriptFloodCallback cb, void *user) {
+  evidence_cache_lock();
+  s_script_flood_cb = cb;
+  s_script_flood_user = cb ? user : NULL;
+  evidence_cache_unlock();
+}
+
 #ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
 static int64_t s_test_now_unix_ns;
 static int64_t s_test_retention_monotonic_ms = -1;
@@ -6201,6 +6211,8 @@ static void p0_script_delay_clear_locked(void);
 static void p0_script_delay_stage_locked(const EdrBehaviorRecord *r);
 static void p0_script_delay_drain_locked(const EdrBehaviorRecord *owner_rec,
     const char *candidate_id, int64_t post_until_ns);
+static void p0_script_flood_reset_locked(void);
+static int p0_script_flood_take_locked(EdrP0ScriptFloodAlert *out);
 
 static void sqlite_free_prepared_context_refs(PreparedContextArtifacts *prepared) {
   if (!prepared) return;
@@ -9792,6 +9804,7 @@ static int evidence_cache_close_locked(void) {
 #endif
 #if defined(EDR_HAVE_SQLITE)
   p0_script_delay_clear_locked();
+  p0_script_flood_reset_locked();
   int rolled_back_on_close = 0;
   char rollback_cause[sizeof(s_status.last_error)] = "";
   if (s_context_rollback.db && !s_context_rollback.closing)
@@ -12451,6 +12464,12 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
     }
   }
 #endif
+#if defined(EDR_HAVE_SQLITE)
+  EdrP0ScriptFloodAlert flood_alert;
+  int has_flood = 0;
+  EdrP0ScriptFloodCallback flood_cb = NULL;
+  void *flood_user = NULL;
+#endif
   evidence_cache_lock();
   /* Even a rejected or protected observation breaks adjacency. */
   int previous_runtime = s_optional_pre && s_optional_pre->last_runtime_valid;
@@ -12762,7 +12781,17 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
   }
 #endif
 done:
+#if defined(EDR_HAVE_SQLITE)
+  has_flood = p0_script_flood_take_locked(&flood_alert);
+  flood_cb = s_script_flood_cb;
+  flood_user = s_script_flood_user;
+#endif
   evidence_cache_unlock();
+#if defined(EDR_HAVE_SQLITE)
+  if (has_flood && flood_cb) {
+    flood_cb(&flood_alert, flood_user);
+  }
+#endif
 }
 
 int edr_local_evidence_cache_record_alert_context(const EdrBehaviorRecord *r,
@@ -12784,6 +12813,10 @@ int edr_local_evidence_cache_record_alert_context(const EdrBehaviorRecord *r,
 #if defined(EDR_HAVE_SQLITE)
   RetainedAlertParentContext *context = calloc(1u, sizeof(*context));
   if (!context) { free(resolved.subject); free(resolved.parent); return -1; }
+  EdrP0ScriptFloodAlert flood_alert;
+  int has_flood = 0;
+  EdrP0ScriptFloodCallback flood_cb = NULL;
+  void *flood_user = NULL;
   context->parent_known = record_parent_context_proven(r) &&
       record_parent_snapshot(r, &context->parent);
   context->parent_generation_conflict = !strcmp(r->parent_resolution_source, "parent_generation_conflict") ||
@@ -12947,7 +12980,13 @@ rejected:
   s_status.candidate_rejected++;
   s_status.records_dropped++;
 finished:
+  has_flood = p0_script_flood_take_locked(&flood_alert);
+  flood_cb = s_script_flood_cb;
+  flood_user = s_script_flood_user;
   evidence_cache_unlock();
+  if (has_flood && flood_cb) {
+    flood_cb(&flood_alert, flood_user);
+  }
   free(parent_identity);
   free(context);
 #else
@@ -16111,7 +16150,7 @@ void edr_local_evidence_cache_status_json(char *out, size_t cap) {
            "\"candidate_deduped\":%llu,\"candidate_dedup_reject_reasons\":{\"scope\":\"comparable_slot_checks\",\"overlapping\":true,\"generation_conflict\":%llu,\"source_shape\":%llu,\"semantic_mismatch\":%llu,\"skew\":%llu},\"candidate_admission\":{\"reuse_scope\":\"local_in_process_evidence\",\"requests\":%llu,\"reused\":%llu,\"attempts\":%llu,\"admitted\":%llu,\"rejected\":%llu,\"transaction_failures\":%llu},\"bounded_string_truncations\":%llu,\"manifest_rejections\":%llu,\"write_budget_dropped\":%llu,\"write_budget\":{\"scope\":\"context_only\",\"used\":%u,\"limit\":%u,\"base_limit\":%u,\"dropped\":%llu,\"candidate\":{\"mode\":\"exempt\",\"dropped\":%llu},\"critical_context\":{\"mode\":\"capacity_bound\",\"used\":%u,\"limit\":%u,\"dropped\":%llu},\"ordinary_context\":{\"used\":%u,\"limit\":%u,\"dropped\":%llu},\"context_dropped\":%llu},"
            "\"process_cache\":{\"hits\":%llu,\"misses\":%llu,\"evictions\":%llu,\"used\":%u,\"capacity\":%u},"
            "\"identity\":{\"observations_total\":%llu,\"none\":%llu,\"hits\":%llu,\"misses\":%llu,\"enrich_attempts\":%llu,\"upgrades\":%llu,\"stale_rejects\":%llu,\"generation_unknown_rejects\":%llu,\"generation_mismatch_rejects\":%llu,\"generation_unknown_update_rejects\":%llu,\"generation_mismatch_update_rejects\":%llu,\"generation_resets\":%llu,\"late_generation_rejects\":%llu,\"target_4688\":%llu,\"creator_fallback\":%llu,\"token_sid\":%llu},"
-           "\"db_budget_dropped\":%llu,\"pressure_dropped\":%llu,"
+           "\"db_budget_dropped\":%llu,\"p0_script_budget_dropped\":%llu,\"pressure_dropped\":%llu,"
            "\"pressure_active\":%s,\"lock_observability\":{\"histogram\":\"log2_ns_64\",\"samples\":%llu,\"wait_total_ns\":%llu,\"wait_max_ns\":%llu,\"wait_p95_ns\":%llu,\"wait_p99_ns\":%llu,\"hold_total_ns\":%llu,\"hold_max_ns\":%llu,\"hold_p95_ns\":%llu,\"hold_p99_ns\":%llu},\"ordinary_coalesced\":%llu,"
            "\"aggregate_slots_used\":%u,\"static_bytes\":%llu,"
            "\"capacity\":{\"process_slots\":%u,\"ring_events\":%u,"
@@ -16173,6 +16212,7 @@ void edr_local_evidence_cache_status_json(char *out, size_t cap) {
            (unsigned long long)st.late_generation_rejects, (unsigned long long)st.identity_target_4688,
            (unsigned long long)st.identity_creator_fallback, (unsigned long long)st.identity_token_sid,
            (unsigned long long)st.db_budget_dropped,
+           (unsigned long long)st.p0_script_budget_dropped,
            (unsigned long long)st.pressure_dropped,
            st.pressure_active ? "true" : "false",
            (unsigned long long)st.mutex_lock_samples,

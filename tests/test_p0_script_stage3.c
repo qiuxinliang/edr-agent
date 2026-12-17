@@ -672,12 +672,133 @@ static void test_delayed_script_read_budget(int cas) {
   remove_db_files(db);
 }
 
+typedef struct {
+  int count;
+  EdrP0ScriptFloodAlert last;
+} S3FloodCapture;
+
+static void s3_flood_cb(const EdrP0ScriptFloodAlert *alert, void *user) {
+  S3FloodCapture *cap = (S3FloodCapture *)user;
+  if (!cap || !alert) return;
+  cap->count++;
+  cap->last = *alert;
+}
+
+static void test_p0_script_budget_flood_observability(void) {
+  const int64_t sec = INT64_C(1000000000);
+  const int64_t t0 = INT64_C(1797202000000000000);
+  const uint64_t birth_a = UINT64_C(133000000000000910);
+  const uint64_t birth_b = UINT64_C(133000000000000911);
+  char db[256];
+  make_db_path(db, sizeof(db), "flood-obs");
+  remove_db_files(db);
+
+  s3_setenv("EDR_ORDINARY_HISTORY", "1");
+  s3_setenv("EDR_EVIDENCE_FIELD_ENCRYPT", "1");
+  s3_setenv("EDR_EVIDENCE_CONTEXT_WINDOW_S", "60");
+  s3_setenv("EDR_P0_SCRIPT_CAS", "0");
+  s3_setenv("EDR_P0_POST_SCRIPT_CAS", "0");
+  s3_unsetenv("EDR_TEST_P0_SCRIPT_CAS_BYTES");
+  edr_local_evidence_cache_test_set_now_unix_ns(t0);
+  edr_local_evidence_cache_test_set_retention_monotonic_ms(1000);
+  assert(edr_local_evidence_cache_open(db, 32u, 24u) == 0);
+
+  S3FloodCapture cap = {0};
+  edr_local_evidence_cache_set_script_flood_callback(s3_flood_cb, &cap);
+
+  EdrBehaviorRecord *proc = calloc(1, sizeof(*proc));
+  EdrBehaviorRecord *ps = calloc(1, sizeof(*ps));
+  assert(proc && ps);
+  init_proc_p0(proc, t0, 910u, 9101u, birth_a, "proc-flood-a");
+  assert(edr_local_evidence_cache_record_alert_context(proc, NULL) == 0);
+
+  s3_setenv("EDR_TEST_P0_SCRIPT_CAS_BYTES", "1");
+  EdrEvidenceCacheStatus st0, st1, st2;
+  edr_local_evidence_cache_get_status(&st0);
+
+  edr_local_evidence_cache_test_set_now_unix_ns(t0 + sec);
+  init_ps4104_rec(ps, t0 + sec, 910u, 9101u, birth_a, "flood-a-1", "preview");
+  record_post_original(ps, (uint64_t)(t0 + sec - 1000), "# flood payload 1", 17u);
+  edr_local_evidence_cache_get_status(&st1);
+  assert(st1.db_budget_dropped == st0.db_budget_dropped + 1u);
+  assert(st1.p0_script_budget_dropped == st0.p0_script_budget_dropped + 1u);
+  assert(cap.count == 1);
+  assert(cap.last.pid == 910u && cap.last.process_start_key == 9101u);
+  assert(cap.last.process_creation_filetime_100ns == birth_a);
+  assert(strcmp(cap.last.source_event_id, "flood-a-1") == 0);
+  assert(cap.last.budget_bytes == 1u && cap.last.dropped_count == 1u);
+
+  /* Second drop in same generation increments counters and coverage gap, NOT callback. */
+  edr_local_evidence_cache_test_set_now_unix_ns(t0 + 2 * sec);
+  init_ps4104_rec(ps, t0 + 2 * sec, 910u, 9101u, birth_a, "flood-a-2", "preview");
+  record_post_original(ps, (uint64_t)(t0 + 2 * sec - 1000), "# flood payload 2", 17u);
+  edr_local_evidence_cache_get_status(&st2);
+  assert(st2.db_budget_dropped == st0.db_budget_dropped + 2u);
+  assert(st2.p0_script_budget_dropped == st0.p0_script_budget_dropped + 2u);
+  assert(cap.count == 1);
+
+  /* Signed alert-window coverage_gaps surfaces the cache_capacity/policy_write_budget gap. */
+  EdrAlertWindowQuery wq = {0};
+  wq.tenant_id = proc->tenant_id;
+  wq.endpoint_id = proc->endpoint_id;
+  wq.alert_id = "flood-alert-1";
+  wq.source_event_id = proc->event_id;
+  wq.kind = "network";
+  wq.pid = proc->pid;
+  wq.process_start_key = proc->process_start_key;
+  wq.process_creation_filetime_100ns = proc->process_creation_filetime_100ns;
+  wq.source_time_ns = proc->event_time_ns;
+  wq.from_ns = proc->event_time_ns;
+  wq.until_ns = t0 + 60 * sec;
+  wq.limit = 50u;
+  wq.max_bytes = EDR_ALERT_WINDOW_RESULT_LIMIT;
+  wq.expires_unix_ms = (t0 + 600 * sec) / 1000000;
+  wq.include_coverage_gaps = 1;
+  char wout[EDR_ALERT_WINDOW_RESULT_LIMIT + 1];
+  assert(edr_local_evidence_cache_query_alert_window_json(&wq, wout, sizeof(wout)) == 0);
+  cJSON *wdoc = cJSON_Parse(wout);
+  assert(wdoc != NULL);
+  const cJSON *gaps = cJSON_GetObjectItemCaseSensitive(wdoc, "coverage_gaps");
+  assert(cJSON_IsArray(gaps) && cJSON_GetArraySize(gaps) == 1);
+  const cJSON *gap0 = cJSON_GetArrayItem(gaps, 0);
+  assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(gap0, "source")), "cache_capacity"));
+  assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(gap0, "reason")), "policy_write_budget"));
+  assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(gap0, "scope")), "process_generation"));
+  assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(gap0, "count")), "2"));
+  cJSON_Delete(wdoc);
+
+  /* Distinct generation with same PID gets its own single flood notification. */
+  init_proc_p0(proc, t0 + 3 * sec, 910u, 9101u, birth_b, "proc-flood-b");
+  assert(edr_local_evidence_cache_record_alert_context(proc, NULL) == 0);
+  edr_local_evidence_cache_test_set_now_unix_ns(t0 + 4 * sec);
+  init_ps4104_rec(ps, t0 + 4 * sec, 910u, 9101u, birth_b, "flood-b-1", "preview");
+  record_post_original(ps, (uint64_t)(t0 + 4 * sec - 1000), "# flood payload b", 17u);
+  assert(cap.count == 2);
+  assert(cap.last.process_creation_filetime_100ns == birth_b);
+  assert(strcmp(cap.last.source_event_id, "flood-b-1") == 0);
+
+  char status_json[16384];
+  edr_local_evidence_cache_status_json(status_json, sizeof(status_json));
+  assert(strstr(status_json, "\"p0_script_budget_dropped\":3") != NULL);
+
+  edr_local_evidence_cache_set_script_flood_callback(NULL, NULL);
+  edr_local_evidence_cache_close();
+  assert(sql_i64(db, "SELECT COALESCE(SUM(count),0) FROM coverage_gaps "
+                     "WHERE source='cache_capacity' AND reason='policy_write_budget' "
+                     "AND policy_version='p0_script_generation_budget_v1'") == 3);
+  free(proc);
+  free(ps);
+  remove_db_files(db);
+  s3_unsetenv("EDR_TEST_P0_SCRIPT_CAS_BYTES");
+}
+
 int main(void) {
   test_4104_whitespace_end_to_end();
   test_post_script_cas_and_restore();
   test_delayed_alert_race();
   test_delayed_script_read_budget(0);
   test_delayed_script_read_budget(1);
+  test_p0_script_budget_flood_observability();
   puts("p0_script_stage3 ok");
   return 0;
 }

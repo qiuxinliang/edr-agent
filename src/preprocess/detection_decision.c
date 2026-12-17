@@ -1541,6 +1541,15 @@ static int detail_value(const char *text, const char *key, char *out, size_t cap
   return 0;
 }
 
+static int has_script_ws_padding_indicator(const EdrBehaviorRecord *r) {
+  char val[16];
+  if (!r || !has_script_sensor_indicator(r)) {
+    return 0;
+  }
+  return detail_value(r->script_snippet, "script_ws_padding", val, sizeof(val)) &&
+      strcmp(val, "1") == 0;
+}
+
 static const char *engine_name(const EdrBehaviorRecord *r) {
   if (r->type == EDR_EVENT_PROTOCOL_SHELLCODE) {
     return "shellcode";
@@ -2587,6 +2596,7 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
   int exfil = has_exfil_indicator(r);
   int inject = is_injection_event(r);
   int script_sensor = has_script_sensor_indicator(r);
+  int script_ws_padding = has_script_ws_padding_indicator(r);
   int tls_anomaly = has_tls_anomaly_indicator(r);
   int ransom_canary = has_ransom_canary_indicator(r);
   int ransom_burst = has_ransom_burst_indicator(r);
@@ -2676,6 +2686,10 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
   } else if (script_sensor) {
     score += 0.08f;
     add_reason(out->reason, sizeof(out->reason), "script_sensor_observed");
+  }
+  if (script_ws_padding) {
+    score += (script || remote || remote_fetch_intent || lolbin) ? 0.28f : 0.24f;
+    add_reason(out->reason, sizeof(out->reason), "script_whitespace_padding_evasion");
   }
   if (tls_anomaly) {
     score += remote ? 0.18f : 0.12f;
@@ -2793,7 +2807,7 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
     }
   }
 
-  if (fp_feedback && !cred && !ransom && !ransom_burst && !ransom_note && !security_kill && !exfil && !inject && !persistence && !silverfox &&
+  if (fp_feedback && !script_ws_padding && !cred && !ransom && !ransom_burst && !ransom_note && !security_kill && !exfil && !inject && !persistence && !silverfox &&
       r->type != EDR_EVENT_PROTOCOL_SHELLCODE && r->type != EDR_EVENT_WEBSHELL_DETECTED &&
       r->type != EDR_EVENT_PMFE_SCAN_RESULT && r->type != EDR_EVENT_LOG_CLEARED &&
       r->type != EDR_EVENT_DEFENDER_ALERT) {
@@ -2801,19 +2815,19 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
     score -= remote ? 0.16f : 0.24f;
     add_reason(out->reason, sizeof(out->reason), "false_positive_feedback_policy");
   }
-  if (mgmt && !remote && !script) {
+  if (mgmt && !remote && !script && !script_ws_padding) {
     set_suppression(out, score, "management_tool_noise", "EDR_DETECTION_POLICY_VERSION");
     score -= 0.22f;
     add_reason(out->reason, sizeof(out->reason), "management_tool_noise");
   }
-  if (mgmt && rmm_policy && !script && !parent && !cred && !ransom && !ransom_burst && !ransom_note && !security_kill && !exfil && !inject &&
+  if (mgmt && rmm_policy && !script && !script_ws_padding && !parent && !cred && !ransom && !ransom_burst && !ransom_note && !security_kill && !exfil && !inject &&
       !silverfox &&
       !r->cert_revoked_ancestor) {
     set_suppression(out, score, "rmm_enterprise_allowlist_policy", "EDR_DETECTION_RMM_POLICY_VERSION");
     score -= remote ? 0.18f : 0.28f;
     add_reason(out->reason, sizeof(out->reason), "rmm_enterprise_allowlist_policy");
   }
-  if (allow && !remote && !script && !parent && !silverfox && !ransom_canary && !ransom_burst &&
+  if (allow && !remote && !script && !script_ws_padding && !parent && !silverfox && !ransom_canary && !ransom_burst &&
       !ransom_note && !security_kill && r->type != EDR_EVENT_PROTOCOL_SHELLCODE &&
       r->type != EDR_EVENT_WEBSHELL_DETECTED && r->type != EDR_EVENT_LOG_CLEARED &&
       r->type != EDR_EVENT_DEFENDER_ALERT) {
@@ -2823,7 +2837,7 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
   }
 
   /* 二期条件化 suppression：仅在非高危信号时应用，保留同进程其它形态的告警能力。 */
-  if (!cred && !ransom && !ransom_canary && !ransom_burst && !ransom_note && !security_kill &&
+  if (!script_ws_padding && !cred && !ransom && !ransom_canary && !ransom_burst && !ransom_note && !security_kill &&
       !exfil && !inject && !persistence && !silverfox && !r->cert_revoked_ancestor &&
       r->type != EDR_EVENT_PROTOCOL_SHELLCODE && r->type != EDR_EVENT_WEBSHELL_DETECTED &&
       r->type != EDR_EVENT_PMFE_SCAN_RESULT && r->type != EDR_EVENT_LOG_CLEARED &&
@@ -2843,7 +2857,7 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
     }
   }
 
-  if (lolbin && !context_correlated && !remote && !script && !script_sensor && !tls_anomaly && !persistence && !silverfox && !cred && !ransom &&
+  if (lolbin && !context_correlated && !remote && !script && !script_sensor && !script_ws_padding && !tls_anomaly && !persistence && !silverfox && !cred && !ransom &&
       !ransom_burst && !ransom_note && !security_kill && !exfil && !inject) {
     set_suppression(out, score, "lolbin_without_combo_condition", "EDR_DETECTION_POLICY_VERSION");
     score = score > 0.32f ? 0.32f : score;
