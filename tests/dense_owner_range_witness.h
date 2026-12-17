@@ -19,7 +19,8 @@ static void dense_range_write(EdrBehaviorRecord *r, int high_signal, int wrap) {
     r->type = EDR_EVENT_FILE_WRITE;
     if (high_signal) r->priority = 0u;
     r->file_actor_generation_validated = 1;
-    strcpy(r->file_path, "C:\\Users\\lab\\AppData\\Local\\Temp\\updater.exe");
+    snprintf(r->file_path, sizeof(r->file_path),
+             "C:\\Users\\lab\\AppData\\Local\\Temp\\updater-%02u.exe", i);
     snprintf(r->event_id, sizeof(r->event_id), "range-write-%02u", i);
     r->event_time_ns = DENSE_BASE + i * DENSE_MS;
     dense_range_tick(i * DENSE_MS);

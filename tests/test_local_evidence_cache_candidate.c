@@ -21562,6 +21562,73 @@ static void test_owner_ranges_adversarial_contracts(void) {
 }
 #endif
 
+#if defined(EDR_HAVE_SQLITE)
+static void test_single_file_write_p0_candidate_folding(void) {
+  char db[512];
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  cleanup_test_sqlite_path(db);
+  assert(edr_local_evidence_cache_open(db, 32u, 24u) == 0);
+
+  EdrBehaviorRecord r;
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  snprintf(r.tenant_id, sizeof(r.tenant_id), "t-fold");
+  snprintf(r.endpoint_id, sizeof(r.endpoint_id), "ep-fold");
+  r.pid = 7771u;
+  r.process_start_key = 88001u;
+  r.process_creation_filetime_100ns = UINT64_C(133700000000088001);
+  snprintf(r.process_name, sizeof(r.process_name), "qemu-ga.exe");
+  snprintf(r.exe_path, sizeof(r.exe_path), "C:\\Program Files\\Qemu-ga\\qemu-ga.exe");
+  snprintf(r.file_path, sizeof(r.file_path), "C:\\Temp\\edr-agent-win_3.2.806-windows-arm64-setup.exe");
+  int64_t base_ns = INT64_C(1797490000000000000);
+
+  /* 1. 100 chunked writes to the same executable in Temp collapse to 1 candidate + artifact. */
+  for (int i = 0; i < 100; ++i) {
+    snprintf(r.event_id, sizeof(r.event_id), "fold-chunk-%d", i);
+    r.event_time_ns = base_ns + (int64_t)i * INT64_C(10000000);
+    edr_local_evidence_cache_record_behavior(&r);
+  }
+  EdrEvidenceCacheStatus st;
+  edr_local_evidence_cache_get_status(&st);
+  assert(sqlite_scalar_integer(db, "SELECT COUNT(*) FROM p0_candidates;") == 1);
+  assert(sqlite_scalar_integer(db, "SELECT COUNT(*) FROM artifacts;") == 1);
+  assert(st.candidate_deduped == 99u);
+  assert(st.file_coalesced == 99u);
+
+  /* 2. A distinct target file in the same generation is NOT folded. */
+  snprintf(r.event_id, sizeof(r.event_id), "fold-other-file");
+  snprintf(r.file_path, sizeof(r.file_path), "C:\\Temp\\other-setup.exe");
+  r.event_time_ns = base_ns + INT64_C(2000000000);
+  edr_local_evidence_cache_record_behavior(&r);
+  assert(sqlite_scalar_integer(db, "SELECT COUNT(*) FROM p0_candidates;") == 2);
+
+  /* 3. Same file from a different process generation is NOT folded. */
+  snprintf(r.file_path, sizeof(r.file_path), "C:\\Temp\\edr-agent-win_3.2.806-windows-arm64-setup.exe");
+  snprintf(r.event_id, sizeof(r.event_id), "fold-other-gen");
+  r.process_start_key = 88002u;
+  r.event_time_ns = base_ns + INT64_C(3000000000);
+  edr_local_evidence_cache_record_behavior(&r);
+  assert(sqlite_scalar_integer(db, "SELECT COUNT(*) FROM p0_candidates;") == 3);
+
+  /* 4. High-signal priority alert on the same file/generation is NOT folded. */
+  r.process_start_key = 88001u;
+  snprintf(r.event_id, sizeof(r.event_id), "fold-high-signal");
+  snprintf(r.detection_context, sizeof(r.detection_context), "{\"severity\":\"P0\",\"rule\":\"test\"}");
+  r.event_time_ns = base_ns + INT64_C(4000000000);
+  edr_local_evidence_cache_record_behavior(&r);
+  assert(sqlite_scalar_integer(db, "SELECT COUNT(*) FROM p0_candidates;") == 4);
+
+  /* 5. After the 60s fold window expires, a fresh checkpoint is admitted. */
+  r.detection_context[0] = '\0';
+  snprintf(r.event_id, sizeof(r.event_id), "fold-after-window");
+  r.event_time_ns = base_ns + INT64_C(62000000000);
+  edr_local_evidence_cache_record_behavior(&r);
+  assert(sqlite_scalar_integer(db, "SELECT COUNT(*) FROM p0_candidates;") == 5);
+
+  edr_local_evidence_cache_close();
+  cleanup_test_sqlite_path(db);
+}
+#endif
+
 int main(int argc, char **argv) {
 #if defined(EDR_HAVE_SQLITE) && defined(EDR_ENABLE_FILE_WRITE_HISTORY_PILOT)
   if (argc == 2 && !strcmp(argv[1], "--file-write-history-pilot")) {
@@ -22217,6 +22284,7 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("context", test_parent_edge_repairs_late_real_generation_at_child_birth());
 #if defined(EDR_HAVE_SQLITE)
   RUN_CACHE_CASE("context", test_rtq_candidate_scan_coverage());
+  RUN_CACHE_CASE("context", test_single_file_write_p0_candidate_folding());
 #endif
   RUN_CACHE_CASE("context", test_rtq_signed_scope_and_legacy_aliases());
   RUN_CACHE_CASE("context", test_file_sha256_query_uses_file_evidence_cache());

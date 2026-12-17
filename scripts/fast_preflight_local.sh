@@ -399,8 +399,10 @@ for path in paths:
         in_non_win32 = "non_win32" in stack
         code = line.split("//", 1)[0]
 
-        # 3. Hardcoded "/tmp/" in Windows-reachable tests/*.c
-        if is_test_c and not in_non_win32 and '"/tmp/' in code:
+        # 3. Hardcoded "/tmp/" in Windows-reachable tests/*.c (excluding synthetic event metadata fields)
+        prev_code = lines[idx - 2].split("//", 1)[0] if idx >= 2 else ""
+        if (is_test_c and not in_non_win32 and '"/tmp/' in code and
+                not re.search(r'\b(?:file_path|exe_path|script_path|parent_path)\b', prev_code + " " + code)):
             errors.append(f"{rel}:{idx}: hardcoded \"/tmp/...\" path in Windows-reachable test (fails on Windows runners; use GetTempPathA/CreateDirectoryA or #ifndef _WIN32)")
 
         # 4. Unguarded POSIX-only APIs/fields in non-Linux-only .c files

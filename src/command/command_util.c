@@ -11,7 +11,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <time.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sched.h>
+#include <stdatomic.h>
+#endif
 
 unsigned long g_cmd_handled;
 unsigned long g_cmd_rejected;
@@ -150,14 +159,93 @@ int edr_command_kill_pid_allowed(long pid) {
   return 0;
 }
 
+#ifdef _WIN32
+static CRITICAL_SECTION s_cmd_audit_lock;
+static volatile LONG s_cmd_audit_lock_ready;
+static void command_audit_lock(void) {
+  LONG state = InterlockedCompareExchange(&s_cmd_audit_lock_ready, 1, 0);
+  if (state == 0) {
+    InitializeCriticalSection(&s_cmd_audit_lock);
+    InterlockedExchange(&s_cmd_audit_lock_ready, 2);
+  } else {
+    while (InterlockedCompareExchange(&s_cmd_audit_lock_ready, 0, 0) == 1) {
+      Sleep(0);
+    }
+  }
+  EnterCriticalSection(&s_cmd_audit_lock);
+}
+static void command_audit_unlock(void) { LeaveCriticalSection(&s_cmd_audit_lock); }
+#else
+static atomic_flag s_cmd_audit_lock = ATOMIC_FLAG_INIT;
+static void command_audit_lock(void) {
+  while (atomic_flag_test_and_set_explicit(&s_cmd_audit_lock, memory_order_acquire)) {
+    sched_yield();
+  }
+}
+static void command_audit_unlock(void) {
+  atomic_flag_clear_explicit(&s_cmd_audit_lock, memory_order_release);
+}
+#endif
+
+static uint64_t command_audit_max_bytes(void) {
+  const char *raw = getenv("EDR_CMD_AUDIT_MAX_BYTES");
+  if (!raw || !raw[0]) {
+    return 16ULL * 1024ULL * 1024ULL;
+  }
+  char *end = NULL;
+  unsigned long long v = strtoull(raw, &end, 10);
+  if (end == raw || *end != '\0') {
+    return 16ULL * 1024ULL * 1024ULL;
+  }
+  if (v == 0ULL) return 0ULL;
+  if (v < 4096ULL) v = 4096ULL;
+  if (v > 128ULL * 1024ULL * 1024ULL) v = 128ULL * 1024ULL * 1024ULL;
+  return (uint64_t)v;
+}
+
+static unsigned command_audit_max_backups(void) {
+  const char *raw = getenv("EDR_CMD_AUDIT_MAX_BACKUPS");
+  if (!raw || !raw[0]) return 2u;
+  char *end = NULL;
+  unsigned long v = strtoul(raw, &end, 10);
+  if (end == raw || *end != '\0') return 2u;
+  if (v < 1u) v = 1u;
+  if (v > 5u) v = 5u;
+  return (unsigned)v;
+}
+
+static void command_audit_rotate_if_needed_locked(const char *ap) {
+  uint64_t max_bytes = command_audit_max_bytes();
+  if (!ap || !ap[0] || max_bytes == 0ULL) return;
+#ifdef _WIN32
+  struct __stat64 st;
+  if (_stat64(ap, &st) != 0) return;
+#else
+  struct stat st;
+  if (stat(ap, &st) != 0) return;
+#endif
+  if (st.st_size <= 0 || (uint64_t)st.st_size < max_bytes) return;
+  unsigned backups = command_audit_max_backups();
+  char src[1100], dst[1100];
+  for (unsigned idx = backups; idx >= 1u; --idx) {
+    if (idx == 1u) {
+      snprintf(src, sizeof(src), "%s", ap);
+    } else {
+      snprintf(src, sizeof(src), "%s.%u", ap, idx - 1u);
+    }
+    snprintf(dst, sizeof(dst), "%s.%u", ap, idx);
+#ifdef _WIN32
+    (void)MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING);
+#else
+    (void)rename(src, dst);
+#endif
+  }
+}
+
 void edr_command_audit_both(const char *cmd_id, const char *msg) {
   fprintf(stderr, "[command][audit] id=%s %s\n", cmd_id ? cmd_id : "", msg);
   const char *ap = getenv("EDR_CMD_AUDIT_PATH");
   if (!ap || !ap[0]) {
-    return;
-  }
-  FILE *f = fopen(ap, "a");
-  if (!f) {
     return;
   }
   time_t t = time(NULL);
@@ -170,8 +258,14 @@ void edr_command_audit_both(const char *cmd_id, const char *msg) {
 #endif
   char ts[40];
   strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%S", &tmst);
-  fprintf(f, "%s id=%s %s\n", ts, cmd_id ? cmd_id : "", msg);
-  fclose(f);
+  command_audit_lock();
+  command_audit_rotate_if_needed_locked(ap);
+  FILE *f = fopen(ap, "a");
+  if (f) {
+    fprintf(f, "%s id=%s %s\n", ts, cmd_id ? cmd_id : "", msg);
+    fclose(f);
+  }
+  command_audit_unlock();
 }
 
 int edr_command_soar_want_report(const EdrSoarCommandMeta *m) {

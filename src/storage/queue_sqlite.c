@@ -1702,6 +1702,19 @@ failed:
   fprintf(stderr,"[queue] maintenance transaction unavailable; owner retained\n");return -1;
 }
 
+static sqlite3_int64 queue_pragma_i64_locked(const char *sql) {
+  sqlite3_stmt *st = NULL;
+  sqlite3_int64 value = -1;
+  if (!s_db || !sql) return -1;
+  if (sqlite3_prepare_v2(s_db, sql, -1, &st, NULL) == SQLITE_OK &&
+      sqlite3_step(st) == SQLITE_ROW &&
+      sqlite3_column_type(st, 0) == SQLITE_INTEGER) {
+    value = sqlite3_column_int64(st, 0);
+  }
+  sqlite3_finalize(st);
+  return value;
+}
+
 static void cleanup_expired_rows(void) {
   static unsigned first_stage;
   if(!s_db || !sqlite3_get_autocommit(s_db)) return;
@@ -1724,6 +1737,11 @@ static void cleanup_expired_rows(void) {
   first_stage=(first_stage+1u)%5u;
   terminal_journal_refresh_locked();
   (void)queue_local_retention_slice_locked();
+  if (sqlite3_get_autocommit(s_db) &&
+      queue_pragma_i64_locked("PRAGMA auto_vacuum;") == 2 &&
+      queue_pragma_i64_locked("PRAGMA freelist_count;") >= 64) {
+    (void)exec_simple(s_db, "PRAGMA incremental_vacuum(64);");
+  }
 }
 
 /**
@@ -4190,6 +4208,29 @@ EdrError edr_storage_queue_open(const char *path) {
 #ifdef EDR_STORAGE_QUEUE_TESTING
   (void)sqlite3_commit_hook(s_db, terminal_journal_test_commit_hook, NULL);
 #endif
+  {
+    sqlite3_int64 init_pages = queue_pragma_i64_locked("PRAGMA page_count;");
+    sqlite3_int64 init_vacuum = queue_pragma_i64_locked("PRAGMA auto_vacuum;");
+    if (init_pages == 0) {
+      (void)exec_simple(s_db, "PRAGMA auto_vacuum=INCREMENTAL;");
+    } else if (init_pages > 0 && init_vacuum == 0) {
+      const char *mig = getenv("EDR_QUEUE_MIGRATE_INCREMENTAL_VACUUM");
+      if (mig && strcmp(mig, "1") == 0) {
+        sqlite3_int64 pg_sz = queue_pragma_i64_locked("PRAGMA page_size;");
+        uint64_t db_bytes = (pg_sz > 0) ? (uint64_t)init_pages * (uint64_t)pg_sz : 0ULL;
+        if (db_bytes > 0ULL && queue_physical_admit_locked(db_bytes + 65536ULL, 0)) {
+          if (exec_simple(s_db, "PRAGMA auto_vacuum=INCREMENTAL;") == SQLITE_OK &&
+              exec_simple(s_db, "VACUUM;") == SQLITE_OK) {
+            (void)sqlite3_wal_checkpoint_v2(s_db, NULL, SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL);
+          } else {
+            fprintf(stderr, "[queue] incremental vacuum migration failed; preserving existing database\n");
+          }
+        } else {
+          fprintf(stderr, "[queue] incremental vacuum migration skipped: insufficient physical headroom\n");
+        }
+      }
+    }
+  }
   (void)exec_simple(s_db, "PRAGMA journal_mode=WAL;");
   (void)exec_simple(s_db, "PRAGMA synchronous=NORMAL;");
   (void)sqlite3_wal_hook(s_db,queue_guarded_wal_hook,NULL);

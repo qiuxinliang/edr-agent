@@ -2773,6 +2773,21 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
             (unsigned long long)evidence_status.ordinary_history_segment_used,
             evidence_status.ordinary_history_engine_error[0] ? evidence_status.ordinary_history_engine_error : "none");
   }
+  if (evidence_status.db_open && evidence_status.mutex_lock_samples > 0u) {
+    fprintf(stderr,
+            "[evidence-cache] lock_observability samples=%llu wait_p95_ns=%llu wait_p99_ns=%llu "
+            "wait_max_ns=%llu hold_p95_ns=%llu hold_p99_ns=%llu hold_max_ns=%llu "
+            "candidate_deduped=%llu file_coalesced=%llu\n",
+            (unsigned long long)evidence_status.mutex_lock_samples,
+            (unsigned long long)evidence_status.mutex_wait_p95_ns,
+            (unsigned long long)evidence_status.mutex_wait_p99_ns,
+            (unsigned long long)evidence_status.mutex_wait_max_ns,
+            (unsigned long long)evidence_status.mutex_hold_p95_ns,
+            (unsigned long long)evidence_status.mutex_hold_p99_ns,
+            (unsigned long long)evidence_status.mutex_hold_max_ns,
+            (unsigned long long)evidence_status.candidate_deduped,
+            (unsigned long long)evidence_status.file_coalesced);
+  }
   ave_ok = (AVE_GetStatus(&avst) == AVE_OK);
   int capability_manifest_ok = edr_agent_capability_manifest_json(
       agent, &http_rt, &evidence_status, capability_manifest_json,
