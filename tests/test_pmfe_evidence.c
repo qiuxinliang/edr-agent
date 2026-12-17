@@ -1,4 +1,5 @@
 #include "pmfe_evidence.h"
+#include "edr/pmfe_semipublic.h"
 #include <assert.h>
 #include <string.h>
 
@@ -80,5 +81,29 @@ int main(void) {
   assert(edr_pmfe_evidence_score(0, 0, 0, 0, 1, 0, 0, 0, 0) == 0.90f);
   assert(edr_pmfe_evidence_score(0, 0, 0, 0, 0, 1, 0, 0, 0) == 0.92f);
   assert(edr_pmfe_evidence_score(0, 0, 0, 0, 0, 0, 1, 0, 0) == 0.94f);
+
+  assert(edr_pmfe_working_set_page_is_cow_dirty(1u, 0u) == 1);
+  assert(edr_pmfe_working_set_page_is_cow_dirty(1u, 1u) == 0);
+  assert(edr_pmfe_working_set_page_is_cow_dirty(0u, 0u) == 0);
+
+  assert(edr_pmfe_debug_regs_hw_bp_active_x64(0u, 0u, 0u, 0u, 0u) == 0);
+  assert(edr_pmfe_debug_regs_hw_bp_active_x64(0x1234u, 0u, 0u, 0u, 1u) == 1);
+  assert(edr_pmfe_debug_regs_hw_bp_active_x64(0u, 0x5678u, 0u, 0u, (1u << 2)) == 1);
+  assert(edr_pmfe_debug_regs_hw_bp_active_x64(0u, 0u, 0u, 0u, 1u) == 0);
+
+  uint32_t arm_bcr[4] = {1u, 0u, 0u, 0u};
+  uint64_t arm_bvr[4] = {0x1000u, 0u, 0u, 0u};
+  assert(edr_pmfe_debug_regs_hw_bp_active_arm64(arm_bcr, arm_bvr, 4u) == 1);
+  arm_bcr[0] = 0u;
+  assert(edr_pmfe_debug_regs_hw_bp_active_arm64(arm_bcr, arm_bvr, 4u) == 0);
+
+  assert(edr_pmfe_handle_access_is_sensitive(0x0010u) == 1);
+  assert(edr_pmfe_handle_access_is_sensitive(0x0020u) == 1);
+  assert(edr_pmfe_handle_access_is_sensitive(0x1000u) == 0);
+  assert(edr_pmfe_handle_access_is_sensitive(0u) == 0);
+
+  assert(edr_pmfe_is_script_host_path("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\PowerShell.exe") == 1);
+  assert(edr_pmfe_is_script_host_path("mshta.exe") == 1);
+  assert(edr_pmfe_is_script_host_path("explorer.exe") == 0);
   return 0;
 }

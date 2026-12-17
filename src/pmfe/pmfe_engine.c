@@ -33,6 +33,7 @@ extern void edr_pmfe_host_policy_shutdown(void);
 #include "edr/sha256.h"
 #include "edr/response.h"
 #include "edr/pmfe_export_diff.h"
+#include "edr/pmfe_semipublic.h"
 #include "pmfe_pe_arch.h"
 
 #if defined(__linux__)
@@ -544,6 +545,18 @@ static int pmfe_baseline_windows(HANDLE proc, PmfeBaselineWin *out, int do_integ
       }
     }
 
+    if (scan_result && i < 16u && edr_pmfe_is_watched_hook_module(modpath)) {
+      PSAPI_WORKING_SET_EX_INFORMATION wsi;
+      memset(&wsi, 0, sizeof(wsi));
+      wsi.VirtualAddress = (PVOID)(base + (mi.SizeOfImage > 0x1000u ? 0x1000u : 0u));
+      if (QueryWorkingSetEx(proc, &wsi, (DWORD)sizeof(wsi)) &&
+          edr_pmfe_working_set_page_is_cow_dirty(
+              (uint64_t)wsi.VirtualAttributes.Valid,
+              (uint64_t)wsi.VirtualAttributes.Shared)) {
+        scan_result->cow_dirty_image_pages++;
+      }
+    }
+
     if (modpath[0]) {
       char hex65[65];
       if (pmfe_sha256_file_prefix(modpath, max_hash, hex65) == 0) {
@@ -888,16 +901,41 @@ static void pmfe_map_thread_starts(uint32_t pid, EdrPmfeScanResult *result) {
     result->thread_query_failures++;
     return;
   }
+  int inspect_hw_bp = edr_pmfe_is_script_host_path(result->image_path);
   do {
     if (entry.th32OwnerProcessID != pid) continue;
     result->threads_total++;
-    HANDLE thread = OpenThread(THREAD_QUERY_INFORMATION, FALSE, entry.th32ThreadID);
+    HANDLE thread = OpenThread(
+        inspect_hw_bp ? (THREAD_QUERY_INFORMATION | THREAD_GET_CONTEXT) : THREAD_QUERY_INFORMATION,
+        FALSE, entry.th32ThreadID);
+    int have_get_ctx = inspect_hw_bp && thread != NULL;
+    if (!thread && inspect_hw_bp) {
+      thread = OpenThread(THREAD_QUERY_INFORMATION, FALSE, entry.th32ThreadID);
+      have_get_ctx = 0;
+    }
     if (!thread) {
       result->thread_query_failures++;
       continue;
     }
     PVOID start = NULL;
     LONG status = query(thread, 9u, &start, (ULONG)sizeof(start), NULL);
+    if (have_get_ctx) {
+      CONTEXT ctx;
+      memset(&ctx, 0, sizeof(ctx));
+      ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+      if (GetThreadContext(thread, &ctx)) {
+#if defined(_M_AMD64) || defined(__x86_64__)
+        if (edr_pmfe_debug_regs_hw_bp_active_x64(ctx.Dr0, ctx.Dr1, ctx.Dr2, ctx.Dr3, ctx.Dr7)) {
+          result->hw_breakpoint_threads++;
+        }
+#elif defined(_M_ARM64) || defined(__aarch64__)
+        size_t nb = sizeof(ctx.Bcr) / sizeof(ctx.Bcr[0]);
+        if (edr_pmfe_debug_regs_hw_bp_active_arm64(ctx.Bcr, ctx.Bvr, nb)) {
+          result->hw_breakpoint_threads++;
+        }
+#endif
+      }
+    }
     CloseHandle(thread);
     if (status < 0 || !start) {
       result->thread_query_failures++;
@@ -907,6 +945,95 @@ static void pmfe_map_thread_starts(uint32_t pid, EdrPmfeScanResult *result) {
                                       (uint64_t)(uintptr_t)start);
   } while (Thread32Next(snapshot, &entry));
   CloseHandle(snapshot);
+}
+
+typedef LONG(NTAPI *PmfeNtQuerySystemInformation)(ULONG, PVOID, ULONG, PULONG);
+typedef struct {
+  PVOID Object;
+  ULONG_PTR UniqueProcessId;
+  ULONG_PTR HandleValue;
+  ULONG GrantedAccess;
+  USHORT CreatorBackTraceIndex;
+  USHORT ObjectTypeIndex;
+  ULONG HandleAttributes;
+  ULONG Reserved;
+} PmfeSysHandleEntryEx;
+typedef struct {
+  ULONG_PTR NumberOfHandles;
+  ULONG_PTR Reserved;
+  PmfeSysHandleEntryEx Handles[1];
+} PmfeSysHandleInfoEx;
+
+static uint32_t pmfe_find_lsass_pid(void) {
+  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0u);
+  if (snap == INVALID_HANDLE_VALUE) return 0u;
+  PROCESSENTRY32 pe;
+  memset(&pe, 0, sizeof(pe));
+  pe.dwSize = sizeof(pe);
+  uint32_t found = 0u;
+  if (Process32First(snap, &pe)) {
+    do {
+      if (edr_pmfe_ascii_icmp_local(pe.szExeFile, "lsass.exe") == 0) {
+        found = (uint32_t)pe.th32ProcessID;
+        break;
+      }
+    } while (Process32Next(snap, &pe));
+  }
+  CloseHandle(snap);
+  return found;
+}
+
+static void pmfe_scan_sensitive_handles(uint32_t pid, EdrPmfeScanResult *result) {
+  if (!result || pid == 0u) return;
+  uint32_t lsass_pid = pmfe_find_lsass_pid();
+  if (lsass_pid == 0u || pid == lsass_pid) return;
+  HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+  PmfeNtQuerySystemInformation qsi = ntdll
+      ? (PmfeNtQuerySystemInformation)(void *)GetProcAddress(ntdll, "NtQuerySystemInformation")
+      : NULL;
+  if (!qsi) return;
+  HANDLE proc = OpenProcess(PROCESS_DUP_HANDLE, FALSE, (DWORD)pid);
+  if (!proc) return;
+  size_t buf_cap = 512u * 1024u;
+  uint8_t *buf = NULL;
+  LONG status = 0;
+  for (int attempt = 0; attempt < 5; ++attempt) {
+    buf = (uint8_t *)malloc(buf_cap);
+    if (!buf) break;
+    ULONG ret_len = 0u;
+    status = qsi(64u /*SystemExtendedHandleInformation*/, buf, (ULONG)buf_cap, &ret_len);
+    if (status >= 0) break;
+    free(buf);
+    buf = NULL;
+    if (status != (LONG)0xC0000004L || buf_cap >= 8u * 1024u * 1024u) break;
+    buf_cap = ret_len > buf_cap && ret_len <= 8u * 1024u * 1024u ? (size_t)ret_len + 65536u
+                                                                  : buf_cap * 2u;
+  }
+  if (buf && status >= 0) {
+    const PmfeSysHandleInfoEx *info = (const PmfeSysHandleInfoEx *)buf;
+    size_t max_entries = (buf_cap - offsetof(PmfeSysHandleInfoEx, Handles)) /
+                         sizeof(PmfeSysHandleEntryEx);
+    size_t count = (size_t)info->NumberOfHandles;
+    if (count > max_entries) count = max_entries;
+    unsigned checked = 0u;
+    HANDLE self = GetCurrentProcess();
+    for (size_t i = 0u; i < count && checked < 64u; ++i) {
+      const PmfeSysHandleEntryEx *e = &info->Handles[i];
+      if ((uint32_t)e->UniqueProcessId != pid) continue;
+      if (!edr_pmfe_handle_access_is_sensitive((uint32_t)e->GrantedAccess)) continue;
+      checked++;
+      HANDLE dup = NULL;
+      if (DuplicateHandle(proc, (HANDLE)(uintptr_t)e->HandleValue, self, &dup,
+                          PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0)) {
+        if ((uint32_t)GetProcessId(dup) == lsass_pid) {
+          result->sensitive_handle_hits++;
+        }
+        CloseHandle(dup);
+      }
+    }
+  }
+  free(buf);
+  CloseHandle(proc);
 }
 
 /** 任意长度字节串 Shannon 熵（DNS 等短串亦可用） */
@@ -1696,6 +1823,7 @@ static int pmfe_scan_windows(const EdrPmfeTask *task, char *detail, size_t detai
   pmfe_win_vad_deep_scan(h, pid, peek_cap, full_vad, task->dns_path != 0u ? 1 : 0, task->vad_hint_va, vad_extra,
                          sizeof(vad_extra), task, result);
   pmfe_map_thread_starts(pid, result);
+  pmfe_scan_sensitive_handles(pid, result);
   CloseHandle(h);
 
   char vh[28];
@@ -2476,6 +2604,9 @@ static void pmfe_try_emit_scan_result(const EdrPmfeTask *task, const char *detai
   unsigned thread_start_matches = scan_result ? scan_result->thread_start_matches : 0u;
   unsigned private_exec_image_hits = scan_result ? scan_result->private_exec_image_hits : 0u;
   unsigned private_exec_thread_starts = scan_result ? scan_result->private_exec_thread_starts : 0u;
+  unsigned cow_dirty_image_pages = scan_result ? scan_result->cow_dirty_image_pages : 0u;
+  unsigned hw_breakpoint_threads = scan_result ? scan_result->hw_breakpoint_threads : 0u;
+  unsigned sensitive_handle_hits = scan_result ? scan_result->sensitive_handle_hits : 0u;
   unsigned read_failures = scan_result ? scan_result->read_failures : pmfe_detail_u(detail, "vm_read_failures=");
   int injection_observed = scan_result && scan_result->injection_observed != 0u;
   char dns_sample[256];
@@ -2492,7 +2623,9 @@ static void pmfe_try_emit_scan_result(const EdrPmfeTask *task, const char *detai
     want = 1;
   }
   if (private_exec_image_hits > 0u ||
-      private_exec_thread_starts > 0u || injection_observed) {
+      private_exec_thread_starts > 0u || injection_observed ||
+      cow_dirty_image_pages > 0u || hw_breakpoint_threads > 0u ||
+      sensitive_handle_hits > 0u) {
     want = 1;
   }
   if (memfd_exec > 0u || deleted_exec > 0u) {
@@ -2531,6 +2664,10 @@ static void pmfe_try_emit_scan_result(const EdrPmfeTask *task, const char *detai
   float score = edr_pmfe_evidence_score(stomp, dns_hits, dns_best, ave_max,
       private_exec_image_hits, private_exec_thread_starts, injection_observed,
       memfd_exec, deleted_exec);
+  if ((cow_dirty_image_pages > 0u || hw_breakpoint_threads > 0u || sensitive_handle_hits > 0u) &&
+      score < 0.90f) {
+    score = 0.90f;
+  }
   int clean_followup = shellcode_followup && scan_result && strcmp(scan_result->verdict, "clean") == 0;
   if (clean_followup) {
     score = 0.05f;
@@ -2546,8 +2683,12 @@ static void pmfe_try_emit_scan_result(const EdrPmfeTask *task, const char *detai
   memset(&slot, 0, sizeof(slot));
   slot.timestamp_ns = pmfe_wall_time_ns();
   slot.type = EDR_EVENT_PMFE_SCAN_RESULT;
-  slot.priority = pmfe_emit_priority(stomp, dns_hits, ave_max, private_exec_image_hits, memfd_exec, deleted_exec,
-                                     private_exec_thread_starts, injection_observed);
+  slot.priority = (cow_dirty_image_pages > 0u || hw_breakpoint_threads > 0u ||
+                   sensitive_handle_hits > 0u)
+                      ? 0u
+                      : pmfe_emit_priority(stomp, dns_hits, ave_max, private_exec_image_hits,
+                                           memfd_exec, deleted_exec, private_exec_thread_starts,
+                                           injection_observed);
   slot.consumed = false;
   slot.attack_surface_hint = 0u;
 
@@ -2589,6 +2730,7 @@ static void pmfe_try_emit_scan_result(const EdrPmfeTask *task, const char *detai
                    "pmfe_status=%s\npmfe_verdict=%s\nprivate_exec=%u\nmemfd_exec=%u\ndeleted_exec=%u\nmz_hits=%u\n"
                    "stomp_suspicious=%u\nthread_start_matches=%u\nread_failures=%u\n"
                    "private_exec_image_hits=%u\nprivate_exec_thread_starts=%u\n"
+                   "cow_dirty_image_pages=%u\nhw_breakpoint_threads=%u\nsensitive_handle_hits=%u\n"
                    "module_integrity_scope=%s\ninjection_status=%s\n"
                    "injection_observed=%u\nimg=%s\ncmd=%s\nqname=%s\nscore=%.4f\nmitre=%s\n"
                    "detector=pmfe\n",
@@ -2596,6 +2738,7 @@ static void pmfe_try_emit_scan_result(const EdrPmfeTask *task, const char *detai
                    generation_lines, status, verdict,
                    private_exec, memfd_exec, deleted_exec, mz_hits, stomp, thread_start_matches, read_failures,
                    private_exec_image_hits, private_exec_thread_starts,
+                   cow_dirty_image_pages, hw_breakpoint_threads, sensitive_handle_hits,
                    scan_result ? scan_result->module_integrity_scope : "unknown",
                    scan_result ? scan_result->injection_status : "unknown",
                    (unsigned)injection_observed, img, cmdline_buf,
@@ -2774,7 +2917,10 @@ static void pmfe_worker_body(unsigned worker_index) {
                        scan_result.memfd_exec > 0u || scan_result.deleted_exec > 0u ||
                        scan_result.ave_max_score >= 0.5f ||
                        scan_result.thread_start_matches > 0u ||
-                       scan_result.injection_observed;
+                       scan_result.injection_observed ||
+                       scan_result.cow_dirty_image_pages > 0u ||
+                       scan_result.hw_breakpoint_threads > 0u ||
+                       scan_result.sensitive_handle_hits > 0u;
       snprintf(scan_result.verdict, sizeof(scan_result.verdict), "%s",
                suspicious ? "suspicious" : "inconclusive");
       size_t warning_len = strlen(scan_result.warning);
@@ -2786,7 +2932,10 @@ static void pmfe_worker_body(unsigned worker_index) {
                scan_result.memfd_exec > 0u || scan_result.deleted_exec > 0u ||
                scan_result.ave_max_score >= 0.5f ||
                scan_result.thread_start_matches > 0u ||
-               scan_result.injection_observed) {
+               scan_result.injection_observed ||
+               scan_result.cow_dirty_image_pages > 0u ||
+               scan_result.hw_breakpoint_threads > 0u ||
+               scan_result.sensitive_handle_hits > 0u) {
       snprintf(scan_result.status, sizeof(scan_result.status), "%s", "completed_suspicious");
       snprintf(scan_result.verdict, sizeof(scan_result.verdict), "%s", "suspicious");
     } else {

@@ -1672,6 +1672,69 @@ static int baseline_resolve_signer_trusted(const EdrBehaviorRecord *br,
   return 0;
 }
 
+static int baseline_ci_contains(const char *hay, const char *needle) {
+  if (!hay || !hay[0] || !needle || !needle[0]) return 0;
+  size_t nlen = strlen(needle);
+  for (size_t i = 0u; hay[i]; ++i) {
+    size_t j = 0u;
+    while (j < nlen && hay[i + j]) {
+      unsigned char a = (unsigned char)hay[i + j];
+      unsigned char b = (unsigned char)needle[j];
+      if (a >= 'A' && a <= 'Z') a = (unsigned char)(a + ('a' - 'A'));
+      if (b >= 'A' && b <= 'Z') b = (unsigned char)(b + ('a' - 'A'));
+      if (a != b) break;
+      ++j;
+    }
+    if (j == nlen) return 1;
+  }
+  return 0;
+}
+
+static int baseline_is_signed_installer_name(const char *name) {
+  static const char *const kInstallers[] = {
+      "msiexec.exe", "tiworker.exe", "trustedinstaller.exe",
+      "wuauclt.exe", "usoclient.exe", "dism.exe",
+  };
+  if (!name || !name[0]) return 0;
+  for (size_t i = 0u; i < sizeof(kInstallers) / sizeof(kInstallers[0]); ++i) {
+    if (baseline_ci_contains(name, kInstallers[i])) return 1;
+  }
+  return 0;
+}
+
+static float baseline_immutable_hard_prior_score(const EdrBehaviorRecord *br, int signer_trusted) {
+  if (!br) return 0.0f;
+  if (br->type == EDR_EVENT_LOG_CLEARED ||
+      br->type == EDR_EVENT_DEFENDER_ALERT ||
+      br->type == EDR_EVENT_PROCESS_INJECT ||
+      br->type == EDR_EVENT_THREAD_CREATE_REMOTE) {
+    return 0.95f;
+  }
+  if (br->type == EDR_EVENT_FIREWALL_RULE_CHANGE &&
+      (baseline_ci_contains(br->script_snippet, "source=eventlog_wfp_5447") ||
+       baseline_ci_contains(br->script_snippet, "event_id=5447"))) {
+    return 0.95f;
+  }
+  if (baseline_ci_contains(br->script_snippet, "script_ws_padding=1")) {
+    return 0.95f;
+  }
+  if (!signer_trusted) {
+    static const char *const kHighRiskTokens[] = {
+        "lsass", "sekurlsa", "comsvcs.dll", "minidump", "ntds.dit",
+        "amsiinitfailed", "amsiscanbuffer",
+        "vssadmin delete shadows", "wbadmin delete catalog", "wevtutil cl",
+    };
+    for (size_t i = 0u; i < sizeof(kHighRiskTokens) / sizeof(kHighRiskTokens[0]); ++i) {
+      if (baseline_ci_contains(br->cmdline, kHighRiskTokens[i]) ||
+          baseline_ci_contains(br->script_snippet, kHighRiskTokens[i]) ||
+          baseline_ci_contains(br->file_path, kHighRiskTokens[i])) {
+        return 0.95f;
+      }
+    }
+  }
+  return 0.0f;
+}
+
 static void baseline_maybe_emit_active_alert(const EdrBehaviorRecord *br,
                                              const EdrBaselineObservation *obs,
                                              const EdrBaselineVerdict *verdict,
@@ -1737,6 +1800,12 @@ static void edr_preprocess_feed_local_baseline(const EdrBehaviorRecord *br, int 
   case EDR_EVENT_REG_SET_VALUE:
   case EDR_EVENT_SERVICE_CREATE:
   case EDR_EVENT_SCHEDULED_TASK_CREATE:
+  case EDR_EVENT_PROCESS_INJECT:
+  case EDR_EVENT_THREAD_CREATE_REMOTE:
+  case EDR_EVENT_FIREWALL_RULE_CHANGE:
+  case EDR_EVENT_LOG_CLEARED:
+  case EDR_EVENT_DEFENDER_ALERT:
+  case EDR_EVENT_SCRIPT_POWERSHELL:
     break;
   default:
     return;
@@ -1784,7 +1853,19 @@ static void edr_preprocess_feed_local_baseline(const EdrBehaviorRecord *br, int 
                          ? (float)(strlen(br->dns_query) < 128u ? strlen(br->dns_query) : 128u) / 128.0f
                          : 0.0f;
 
-  obs.hard_ioa_score = p0_emitted > 0 ? 0.90f : 0.0f;
+  const char *signer_probe_path = child_id;
+  if (br->type == EDR_EVENT_REG_CREATE_KEY || br->type == EDR_EVENT_REG_SET_VALUE ||
+      br->type == EDR_EVENT_SERVICE_CREATE || br->type == EDR_EVENT_SCHEDULED_TASK_CREATE) {
+    if (br->image_path_canonical[0]) signer_probe_path = br->image_path_canonical;
+    else if (br->exe_path[0]) signer_probe_path = br->exe_path;
+    else if (br->parent_path[0]) signer_probe_path = br->parent_path;
+  }
+  char actor_signer[64];
+  obs.signer_trusted = (uint8_t)baseline_resolve_signer_trusted(br, signer_probe_path, actor_signer, sizeof(actor_signer));
+
+  float hard = p0_emitted > 0 ? 0.90f : 0.0f;
+  float imm = baseline_immutable_hard_prior_score(br, obs.signer_trusted);
+  obs.hard_ioa_score = imm > hard ? imm : hard;
   float heur = 0.03f;
   if (br->encoded_command_type[0]) heur += 0.30f;
   if (br->file_target_has_motw) heur += 0.25f;
@@ -1797,15 +1878,6 @@ static void edr_preprocess_feed_local_baseline(const EdrBehaviorRecord *br, int 
   }
   if (heur > 1.0f) heur = 1.0f;
   obs.static_heur_score = heur;
-  const char *signer_probe_path = child_id;
-  if (br->type == EDR_EVENT_REG_CREATE_KEY || br->type == EDR_EVENT_REG_SET_VALUE ||
-      br->type == EDR_EVENT_SERVICE_CREATE || br->type == EDR_EVENT_SCHEDULED_TASK_CREATE) {
-    if (br->image_path_canonical[0]) signer_probe_path = br->image_path_canonical;
-    else if (br->exe_path[0]) signer_probe_path = br->exe_path;
-    else if (br->parent_path[0]) signer_probe_path = br->parent_path;
-  }
-  char actor_signer[64];
-  obs.signer_trusted = (uint8_t)baseline_resolve_signer_trusted(br, signer_probe_path, actor_signer, sizeof(actor_signer));
   const char *detail_text = NULL;
   if (br->scheduled_task_path[0]) detail_text = br->scheduled_task_path;
   else if (br->reg_key_path[0]) detail_text = br->reg_key_path;
@@ -1813,15 +1885,28 @@ static void edr_preprocess_feed_local_baseline(const EdrBehaviorRecord *br, int 
   else if (br->dns_query[0]) detail_text = br->dns_query;
   else if (br->net_dst[0]) detail_text = br->net_dst;
   else if (br->cmdline[0]) detail_text = br->cmdline;
+  int64_t now_unix_ms = (int64_t)time(NULL) * 1000LL;
+  if (br->type == EDR_EVENT_PROCESS_CREATE && obs.signer_trusted && obs.hard_ioa_score == 0.0f &&
+      (baseline_is_signed_installer_name(br->process_name) ||
+       (actor_signer[0] && edr_local_baseline_runtime_match_trusted_publisher(actor_signer)))) {
+    edr_local_baseline_runtime_record_signed_change(
+        now_unix_ms, br->process_name[0] ? br->process_name : actor_signer);
+  }
   obs.maintenance_or_signed_update =
-      (uint8_t)(edr_local_baseline_runtime_in_maintenance((int64_t)time(NULL) * 1000LL) ? 1u : 0u);
+      (uint8_t)(edr_local_baseline_runtime_drift_authorized(now_unix_ms) ? 1u : 0u);
   uint8_t ref[EDR_SHA256_DIGEST_LEN];
   int bound = p0_emitted > 0 && baseline_alert_ref_digest(br, ref);
   if (edr_local_baseline_runtime_evaluate_detail_with_ref(
           &obs, (uint32_t)br->type, parent_id, child_id, detail_text, actor_signer,
           bound ? ref : NULL, &verdict) == 0) {
-    if (!p0_emitted && verdict.request_collection)
+    if (!p0_emitted && verdict.request_collection) {
       edr_adaptive_collection_observe_baseline(br);
+      edr_local_evidence_cache_elevate_generation(
+          br->pid, br->process_start_key, br->process_creation_filetime_100ns, obs.event_ns);
+      if (br->pid > 0u) {
+        (void)edr_pmfe_submit_etw_scan_ex("local_baseline_gray_zone", br->pid, EDR_PMFE_BAND_P1, 0u);
+      }
+    }
     baseline_maybe_emit_active_alert(br, &obs, &verdict, child_id);
   }
 }
@@ -2362,54 +2447,77 @@ source_unconfirmed:
 #endif
 }
 
-static void on_p0_script_flood(const EdrP0ScriptFloodAlert *flood, void *user) {
-  (void)user;
-  if (!flood || !flood->pid || flood->timestamp_ns <= 0 ||
-      !flood->process_start_key || !flood->process_creation_filetime_100ns ||
-      !flood->source_event_id[0] || !flood->budget_bytes || !flood->dropped_count) {
+static void emit_generation_flood_alert(
+    const char *subject_type, const char *owner, const char *metric_key,
+    uint64_t metric_val, uint64_t dropped_count, const char *tactics, float score,
+    uint32_t pid, uint64_t start_key_u64, uint64_t birth_u64, int64_t timestamp_ns,
+    const char *source_event_id, const char *process_name, const char *process_path) {
+  if (!subject_type || !owner || !metric_key || !tactics || !pid || timestamp_ns <= 0 ||
+      !start_key_u64 || !birth_u64 || !source_event_id || !source_event_id[0] ||
+      !metric_val || !dropped_count) {
     return;
   }
   AVEBehaviorAlert a;
   memset(&a, 0, sizeof(a));
-  a.pid = flood->pid;
+  a.pid = pid;
   snprintf(a.process_name, sizeof(a.process_name), "%s",
-           flood->process_name[0] ? flood->process_name : "unknown");
-  snprintf(a.process_path, sizeof(a.process_path), "%s", flood->process_path);
-  a.anomaly_score = 0.85f;
+           (process_name && process_name[0]) ? process_name : "unknown");
+  snprintf(a.process_path, sizeof(a.process_path), "%s", process_path ? process_path : "");
+  a.anomaly_score = score;
   a.needs_l2_review = true;
-  a.timestamp_ns = flood->timestamp_ns;
-  snprintf(a.triggered_tactics, sizeof(a.triggered_tactics), "%s", "TA0112,T1059.001");
+  a.timestamp_ns = timestamp_ns;
+  snprintf(a.triggered_tactics, sizeof(a.triggered_tactics), "%s", tactics);
 
   char timestamp[32], start_key[32], birth[32];
-  snprintf(timestamp, sizeof(timestamp), "%lld", (long long)flood->timestamp_ns);
-  snprintf(start_key, sizeof(start_key), "%llu", (unsigned long long)flood->process_start_key);
-  snprintf(birth, sizeof(birth), "%llu", (unsigned long long)flood->process_creation_filetime_100ns);
+  snprintf(timestamp, sizeof(timestamp), "%lld", (long long)timestamp_ns);
+  snprintf(start_key, sizeof(start_key), "%llu", (unsigned long long)start_key_u64);
+  snprintf(birth, sizeof(birth), "%llu", (unsigned long long)birth_u64);
 
   cJSON *subject = cJSON_CreateObject();
   cJSON *basis = subject ? cJSON_AddObjectToObject(subject, "evaluation_basis") : NULL;
   int basis_ready = basis &&
-      cJSON_AddStringToObject(subject, "subject_type", "p0_script_flood") &&
+      cJSON_AddStringToObject(subject, "subject_type", subject_type) &&
       cJSON_AddStringToObject(basis, "schema", "agent_detection_basis_v1") &&
-      cJSON_AddStringToObject(basis, "owner", "p0_script_budget_guard") &&
+      cJSON_AddStringToObject(basis, "owner", owner) &&
       cJSON_AddBoolToObject(basis, "tactic_probs_computed", 0) &&
       cJSON_AddBoolToObject(basis, "predicate_matched", 1) &&
       cJSON_AddNumberToObject(basis, "pid", a.pid) &&
       cJSON_AddStringToObject(basis, "timestamp_ns", timestamp) &&
-      cJSON_AddNumberToObject(basis, "budget_bytes", (double)flood->budget_bytes) &&
-      cJSON_AddNumberToObject(basis, "dropped_count", (double)flood->dropped_count) &&
+      cJSON_AddNumberToObject(basis, metric_key, (double)metric_val) &&
+      cJSON_AddNumberToObject(basis, "dropped_count", (double)dropped_count) &&
       cJSON_AddStringToObject(basis, "process_start_key", start_key) &&
       cJSON_AddStringToObject(basis, "process_creation_filetime_100ns", birth) &&
-      cJSON_AddStringToObject(basis, "source_event_id", flood->source_event_id) &&
+      cJSON_AddStringToObject(basis, "source_event_id", source_event_id) &&
       cJSON_PrintPreallocated(subject, a.user_subject_json, (int)sizeof(a.user_subject_json), 0);
   cJSON_Delete(subject);
   if (!basis_ready) {
-    fprintf(stderr, "[p0_script_flood] alert serialization failed pid=%u source_event=%s\n",
-            flood->pid, flood->source_event_id);
+    fprintf(stderr, "[%s] alert serialization failed pid=%u source_event=%s\n",
+            subject_type, pid, source_event_id);
     return;
   }
   edr_behavior_alert_emit_to_batch(&a);
-  fprintf(stderr, "[p0_script_flood] generation budget exceeded pid=%u budget_bytes=%llu source_event=%s\n",
-          flood->pid, (unsigned long long)flood->budget_bytes, flood->source_event_id);
+  fprintf(stderr, "[%s] threshold exceeded pid=%u %s=%llu source_event=%s\n",
+          subject_type, pid, metric_key, (unsigned long long)metric_val, source_event_id);
+}
+
+static void on_p0_script_flood(const EdrP0ScriptFloodAlert *flood, void *user) {
+  (void)user;
+  if (!flood) return;
+  emit_generation_flood_alert(
+      "p0_script_flood", "p0_script_budget_guard", "budget_bytes",
+      flood->budget_bytes, flood->dropped_count, "TA0112,T1059.001", 0.85f,
+      flood->pid, flood->process_start_key, flood->process_creation_filetime_100ns,
+      flood->timestamp_ns, flood->source_event_id, flood->process_name, flood->process_path);
+}
+
+static void on_process_telemetry_flood(const EdrTelemetryFloodAlert *flood, void *user) {
+  (void)user;
+  if (!flood) return;
+  emit_generation_flood_alert(
+      "telemetry_flood", "process_flood_limiter", "threshold_per_min",
+      flood->threshold_per_min, flood->dropped_count, "TA0112", 0.82f,
+      flood->pid, flood->process_start_key, flood->process_creation_filetime_100ns,
+      flood->timestamp_ns, flood->source_event_id, flood->process_name, flood->process_path);
 }
 
 EdrError edr_preprocess_start(EdrEventBus *bus, const EdrConfig *cfg) {
@@ -2451,6 +2559,7 @@ EdrError edr_preprocess_start(EdrEventBus *bus, const EdrConfig *cfg) {
   }
   sync_agent_ids_from_cfg(cfg);
   edr_local_evidence_cache_set_script_flood_callback(on_p0_script_flood, NULL);
+  edr_local_evidence_cache_set_process_flood_callback(on_process_telemetry_flood, NULL);
   s_bus = bus;
   s_preprocess_joined = 0;
   atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_NOT_STARTED, memory_order_relaxed);
@@ -2504,6 +2613,7 @@ int edr_preprocess_stop(void) {
     return 1;
   }
   edr_local_evidence_cache_set_script_flood_callback(NULL, NULL);
+  edr_local_evidence_cache_set_process_flood_callback(NULL, NULL);
 #ifdef _WIN32
   const unsigned phase_before = atomic_load_explicit(&s_worker_phase, memory_order_relaxed);
   const uint64_t loops_before = atomic_load_explicit(&s_worker_completed_loops, memory_order_relaxed);

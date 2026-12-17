@@ -124,6 +124,9 @@ typedef struct EdrPmfeScanResult {
   uint32_t private_exec;
   uint32_t private_exec_image_hits;
   uint32_t private_exec_thread_starts;
+  uint32_t cow_dirty_image_pages;
+  uint32_t hw_breakpoint_threads;
+  uint32_t sensitive_handle_hits;
   uint32_t memfd_exec;
   uint32_t deleted_exec;
   uint32_t stomp_suspicious;

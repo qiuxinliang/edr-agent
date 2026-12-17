@@ -792,6 +792,109 @@ static void test_p0_script_budget_flood_observability(void) {
   s3_unsetenv("EDR_TEST_P0_SCRIPT_CAS_BYTES");
 }
 
+typedef struct {
+  int count;
+  EdrTelemetryFloodAlert last;
+} S3TelemetryFloodCapture;
+
+static void s3_proc_flood_cb(const EdrTelemetryFloodAlert *alert, void *user) {
+  S3TelemetryFloodCapture *cap = (S3TelemetryFloodCapture *)user;
+  if (!cap || !alert) return;
+  cap->count++;
+  cap->last = *alert;
+}
+
+static void init_ordinary_file_rec(EdrBehaviorRecord *r, int64_t ts_ns, uint32_t pid,
+                                   uint64_t start_key, uint64_t birth,
+                                   const char *eid, const char *path) {
+  memset(r, 0, sizeof(*r));
+  r->type = EDR_EVENT_FILE_WRITE;
+  r->priority = 2u;
+  r->event_time_ns = ts_ns;
+  r->pid = pid;
+  r->ppid = 100u;
+  r->process_start_key = start_key;
+  r->process_creation_filetime_100ns = birth;
+  snprintf(r->tenant_id, sizeof(r->tenant_id), "tenant-s3");
+  snprintf(r->endpoint_id, sizeof(r->endpoint_id), "endpoint-s3");
+  snprintf(r->event_id, sizeof(r->event_id), "%s", eid);
+  snprintf(r->process_name, sizeof(r->process_name), "noisy.exe");
+  snprintf(r->exe_path, sizeof(r->exe_path), "C:\\Temp\\noisy.exe");
+  snprintf(r->file_path, sizeof(r->file_path), "%s", path);
+}
+
+static void test_process_flood_limiter_and_generation_elevation(void) {
+  const int64_t sec = INT64_C(1000000000);
+  const int64_t t0 = INT64_C(1797203000000000000);
+  const uint64_t birth_a = UINT64_C(133000000000000920);
+  const uint64_t birth_b = UINT64_C(133000000000000921);
+  char db[256];
+  make_db_path(db, sizeof(db), "proc-flood");
+  remove_db_files(db);
+
+  s3_setenv("EDR_ORDINARY_HISTORY", "1");
+  s3_setenv("EDR_EVIDENCE_CONTEXT_WINDOW_S", "60");
+  s3_setenv("EDR_TEST_PROCESS_FLOOD_PER_MIN", "3");
+  edr_local_evidence_cache_test_set_now_unix_ns(t0);
+  edr_local_evidence_cache_test_set_retention_monotonic_ms(1000);
+  assert(edr_local_evidence_cache_open(db, 32u, 24u) == 0);
+
+  S3TelemetryFloodCapture cap = {0};
+  edr_local_evidence_cache_set_process_flood_callback(s3_proc_flood_cb, &cap);
+
+  EdrBehaviorRecord *rec = calloc(1, sizeof(*rec));
+  assert(rec != NULL);
+
+  EdrEvidenceCacheStatus st0, st1;
+  edr_local_evidence_cache_get_status(&st0);
+
+  /* First 3 ordinary events for generation A pass through; 4th & 5th are throttled. */
+  for (int i = 0; i < 5; i++) {
+    char eid[32], fpath[64];
+    snprintf(eid, sizeof(eid), "pf-a-%d", i);
+    snprintf(fpath, sizeof(fpath), "C:\\Temp\\noise_%d.log", i);
+    edr_local_evidence_cache_test_set_now_unix_ns(t0 + (int64_t)i * 1000000LL);
+    init_ordinary_file_rec(rec, t0 + (int64_t)i * 1000000LL, 920u, 9201u, birth_a, eid, fpath);
+    edr_local_evidence_cache_record_behavior(rec);
+  }
+  edr_local_evidence_cache_get_status(&st1);
+  assert(st1.process_flood_dropped == st0.process_flood_dropped + 2u);
+  assert(cap.count == 1);
+  assert(cap.last.pid == 920u && cap.last.process_start_key == 9201u);
+  assert(cap.last.process_creation_filetime_100ns == birth_a);
+  assert(cap.last.threshold_per_min == 3u && cap.last.dropped_count == 1u);
+  assert(strcmp(cap.last.source_event_id, "pf-a-3") == 0);
+
+  char status_json[16384];
+  edr_local_evidence_cache_status_json(status_json, sizeof(status_json));
+  assert(strstr(status_json, "\"process_flood_dropped\":2") != NULL);
+
+  /* Distinct generation with same PID stays unthrottled and triggers no extra flood alert. */
+  edr_local_evidence_cache_test_set_now_unix_ns(t0 + sec);
+  init_ordinary_file_rec(rec, t0 + sec, 920u, 9202u, birth_b, "pf-b-0", "C:\\Temp\\clean_b.log");
+  edr_local_evidence_cache_record_behavior(rec);
+  edr_local_evidence_cache_get_status(&st1);
+  assert(st1.process_flood_dropped == st0.process_flood_dropped + 2u);
+  assert(cap.count == 1);
+
+  /* Elevating generation A exempts its subsequent ordinary events from flood throttling. */
+  edr_local_evidence_cache_elevate_generation(920u, 9201u, birth_a, t0 + 2 * sec);
+  edr_local_evidence_cache_test_set_now_unix_ns(t0 + 2 * sec);
+  init_ordinary_file_rec(rec, t0 + 2 * sec, 920u, 9201u, birth_a, "pf-a-elev", "C:\\Temp\\elevated.log");
+  edr_local_evidence_cache_record_behavior(rec);
+  edr_local_evidence_cache_get_status(&st1);
+  assert(st1.process_flood_dropped == st0.process_flood_dropped + 2u);
+
+  edr_local_evidence_cache_set_process_flood_callback(NULL, NULL);
+  edr_local_evidence_cache_close();
+  assert(sql_i64(db, "SELECT COALESCE(SUM(count),0) FROM coverage_gaps "
+                     "WHERE source='cache_capacity' AND reason='policy_write_budget' "
+                     "AND policy_version='process_flood_limiter_v1'") == 2);
+  free(rec);
+  remove_db_files(db);
+  s3_unsetenv("EDR_TEST_PROCESS_FLOOD_PER_MIN");
+}
+
 int main(void) {
   test_4104_whitespace_end_to_end();
   test_post_script_cas_and_restore();
@@ -799,6 +902,7 @@ int main(void) {
   test_delayed_script_read_budget(0);
   test_delayed_script_read_budget(1);
   test_p0_script_budget_flood_observability();
+  test_process_flood_limiter_and_generation_elevation();
   puts("p0_script_stage3 ok");
   return 0;
 }

@@ -2116,6 +2116,9 @@ static void apply_kv(Etw1Fields *f, const char *key, const char *val) {
              strcmp(key, "pmfe_verdict") == 0 || strcmp(key, "private_exec") == 0 ||
              strcmp(key, "private_exec_image_hits") == 0 ||
              strcmp(key, "private_exec_thread_starts") == 0 ||
+             strcmp(key, "cow_dirty_image_pages") == 0 ||
+             strcmp(key, "hw_breakpoint_threads") == 0 ||
+             strcmp(key, "sensitive_handle_hits") == 0 ||
              strcmp(key, "module_integrity_scope") == 0 ||
              strcmp(key, "injection_status") == 0 ||
              strcmp(key, "mz_hits") == 0 || strcmp(key, "stomp_suspicious") == 0 ||

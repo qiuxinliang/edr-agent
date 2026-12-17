@@ -523,6 +523,14 @@ static int has_ransom_signer_allowlist_indicator(const EdrBehaviorRecord *r) {
   return has_ci(s, "ransom_signer_allowlisted=1");
 }
 
+static int has_wfp_5447_tamper_indicator(const EdrBehaviorRecord *r) {
+  if (!r || r->type != EDR_EVENT_FIREWALL_RULE_CHANGE) {
+    return 0;
+  }
+  return has_ci(r->script_snippet, "source=eventlog_wfp_5447") ||
+         has_ci(r->script_snippet, "event_id=5447");
+}
+
 static int token_list_match_count_ci(const char *list, const char *value) {
   if (!list || !list[0] || !value || !value[0]) {
     return 0;
@@ -1675,6 +1683,9 @@ static void build_detection_context_full(EdrBehaviorRecord *r, const EdrDetectio
   char pmfe_private_exec[32];
   char pmfe_private_exec_image_hits[32];
   char pmfe_private_exec_thread_starts[32];
+  char pmfe_cow_dirty_image_pages[32];
+  char pmfe_hw_breakpoint_threads[32];
+  char pmfe_sensitive_handle_hits[32];
   char pmfe_module_integrity_scope[32];
   char pmfe_injection_status[32];
   char pmfe_memfd_exec[32];
@@ -1786,6 +1797,9 @@ static void build_detection_context_full(EdrBehaviorRecord *r, const EdrDetectio
   pmfe_private_exec[0] = '\0';
   pmfe_private_exec_image_hits[0] = '\0';
   pmfe_private_exec_thread_starts[0] = '\0';
+  pmfe_cow_dirty_image_pages[0] = '\0';
+  pmfe_hw_breakpoint_threads[0] = '\0';
+  pmfe_sensitive_handle_hits[0] = '\0';
   pmfe_module_integrity_scope[0] = '\0';
   pmfe_injection_status[0] = '\0';
   pmfe_memfd_exec[0] = '\0';
@@ -1877,6 +1891,24 @@ static void build_detection_context_full(EdrBehaviorRecord *r, const EdrDetectio
                sizeof(pmfe_private_exec_image_hits));
   detail_value(r->script_snippet, "private_exec_thread_starts", pmfe_private_exec_thread_starts,
                sizeof(pmfe_private_exec_thread_starts));
+  detail_value(r->script_snippet, "cow_dirty_image_pages", pmfe_cow_dirty_image_pages,
+               sizeof(pmfe_cow_dirty_image_pages));
+  if (!pmfe_cow_dirty_image_pages[0]) {
+    detail_value(r->cmdline, "cow_dirty_image_pages", pmfe_cow_dirty_image_pages,
+                 sizeof(pmfe_cow_dirty_image_pages));
+  }
+  detail_value(r->script_snippet, "hw_breakpoint_threads", pmfe_hw_breakpoint_threads,
+               sizeof(pmfe_hw_breakpoint_threads));
+  if (!pmfe_hw_breakpoint_threads[0]) {
+    detail_value(r->cmdline, "hw_breakpoint_threads", pmfe_hw_breakpoint_threads,
+                 sizeof(pmfe_hw_breakpoint_threads));
+  }
+  detail_value(r->script_snippet, "sensitive_handle_hits", pmfe_sensitive_handle_hits,
+               sizeof(pmfe_sensitive_handle_hits));
+  if (!pmfe_sensitive_handle_hits[0]) {
+    detail_value(r->cmdline, "sensitive_handle_hits", pmfe_sensitive_handle_hits,
+                 sizeof(pmfe_sensitive_handle_hits));
+  }
   detail_value(r->script_snippet, "module_integrity_scope", pmfe_module_integrity_scope,
                sizeof(pmfe_module_integrity_scope));
   detail_value(r->script_snippet, "injection_status", pmfe_injection_status,
@@ -2217,13 +2249,20 @@ static void build_detection_context_full(EdrBehaviorRecord *r, const EdrDetectio
              pmfe_read_failures[0] ? strtol(pmfe_read_failures, NULL, 10) : 0L,
              pmfe_injection_observed[0] && strcmp(pmfe_injection_observed, "0") != 0 ? "true" : "false");
     json_str(&writer, pmfe_module_consistency, 64u);
+    long cow_dirty = pmfe_cow_dirty_image_pages[0] ? strtol(pmfe_cow_dirty_image_pages, NULL, 10) : 0L;
+    long hw_bp = pmfe_hw_breakpoint_threads[0] ? strtol(pmfe_hw_breakpoint_threads, NULL, 10) : 0L;
+    long sens_handles = pmfe_sensitive_handle_hits[0] ? strtol(pmfe_sensitive_handle_hits, NULL, 10) : 0L;
     json_cat(&writer,
-             ",\"private_exec_image_hits\":%ld,\"private_exec_thread_starts\":%ld,\"module_integrity_scope\":",
+             ",\"private_exec_image_hits\":%ld,\"private_exec_thread_starts\":%ld"
+             ",\"module_integrity_scope\":",
              pmfe_private_exec_image_hits[0] ? strtol(pmfe_private_exec_image_hits, NULL, 10) : 0L,
              pmfe_private_exec_thread_starts[0] ? strtol(pmfe_private_exec_thread_starts, NULL, 10) : 0L);
     json_str(&writer, pmfe_module_integrity_scope, 32u);
     json_cat(&writer, ",\"injection_status\":");
     json_str(&writer, pmfe_injection_status, 32u);
+    if (cow_dirty > 0L) json_cat(&writer, ",\"cow_dirty_image_pages\":%ld", cow_dirty);
+    if (hw_bp > 0L) json_cat(&writer, ",\"hw_breakpoint_threads\":%ld", hw_bp);
+    if (sens_handles > 0L) json_cat(&writer, ",\"sensitive_handle_hits\":%ld", sens_handles);
     json_cat(&writer, "},\"samples\":{\"dns_sample\":");
     json_str(&writer, pmfe_dns_sample, 96u);
     json_cat(&writer, ",\"dns_owner\":");
@@ -2598,6 +2637,7 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
   int script_sensor = has_script_sensor_indicator(r);
   int script_ws_padding = has_script_ws_padding_indicator(r);
   int tls_anomaly = has_tls_anomaly_indicator(r);
+  int wfp_5447_tamper = has_wfp_5447_tamper_indicator(r);
   int ransom_canary = has_ransom_canary_indicator(r);
   int ransom_burst = has_ransom_burst_indicator(r);
   int ransom_counter_allowlisted = has_ransom_counter_allowlist_indicator(r);
@@ -2659,6 +2699,9 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
   } else if (r->type == EDR_EVENT_DEFENDER_ALERT) {
     score = 0.84f;
     add_reason(out->reason, sizeof(out->reason), "defender_alert_or_tamper");
+  } else if (wfp_5447_tamper) {
+    score = 0.84f;
+    add_reason(out->reason, sizeof(out->reason), "wfp_filter_tamper_blinding");
   } else if (inject) {
     score = 0.74f;
     add_reason(out->reason, sizeof(out->reason), "process_injection_signal");
@@ -2807,7 +2850,7 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
     }
   }
 
-  if (fp_feedback && !script_ws_padding && !cred && !ransom && !ransom_burst && !ransom_note && !security_kill && !exfil && !inject && !persistence && !silverfox &&
+  if (fp_feedback && !script_ws_padding && !wfp_5447_tamper && !cred && !ransom && !ransom_burst && !ransom_note && !security_kill && !exfil && !inject && !persistence && !silverfox &&
       r->type != EDR_EVENT_PROTOCOL_SHELLCODE && r->type != EDR_EVENT_WEBSHELL_DETECTED &&
       r->type != EDR_EVENT_PMFE_SCAN_RESULT && r->type != EDR_EVENT_LOG_CLEARED &&
       r->type != EDR_EVENT_DEFENDER_ALERT) {
@@ -2815,19 +2858,19 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
     score -= remote ? 0.16f : 0.24f;
     add_reason(out->reason, sizeof(out->reason), "false_positive_feedback_policy");
   }
-  if (mgmt && !remote && !script && !script_ws_padding) {
+  if (mgmt && !remote && !script && !script_ws_padding && !wfp_5447_tamper) {
     set_suppression(out, score, "management_tool_noise", "EDR_DETECTION_POLICY_VERSION");
     score -= 0.22f;
     add_reason(out->reason, sizeof(out->reason), "management_tool_noise");
   }
-  if (mgmt && rmm_policy && !script && !script_ws_padding && !parent && !cred && !ransom && !ransom_burst && !ransom_note && !security_kill && !exfil && !inject &&
+  if (mgmt && rmm_policy && !script && !script_ws_padding && !wfp_5447_tamper && !parent && !cred && !ransom && !ransom_burst && !ransom_note && !security_kill && !exfil && !inject &&
       !silverfox &&
       !r->cert_revoked_ancestor) {
     set_suppression(out, score, "rmm_enterprise_allowlist_policy", "EDR_DETECTION_RMM_POLICY_VERSION");
     score -= remote ? 0.18f : 0.28f;
     add_reason(out->reason, sizeof(out->reason), "rmm_enterprise_allowlist_policy");
   }
-  if (allow && !remote && !script && !script_ws_padding && !parent && !silverfox && !ransom_canary && !ransom_burst &&
+  if (allow && !remote && !script && !script_ws_padding && !wfp_5447_tamper && !parent && !silverfox && !ransom_canary && !ransom_burst &&
       !ransom_note && !security_kill && r->type != EDR_EVENT_PROTOCOL_SHELLCODE &&
       r->type != EDR_EVENT_WEBSHELL_DETECTED && r->type != EDR_EVENT_LOG_CLEARED &&
       r->type != EDR_EVENT_DEFENDER_ALERT) {
@@ -2837,7 +2880,7 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
   }
 
   /* 二期条件化 suppression：仅在非高危信号时应用，保留同进程其它形态的告警能力。 */
-  if (!script_ws_padding && !cred && !ransom && !ransom_canary && !ransom_burst && !ransom_note && !security_kill &&
+  if (!script_ws_padding && !wfp_5447_tamper && !cred && !ransom && !ransom_canary && !ransom_burst && !ransom_note && !security_kill &&
       !exfil && !inject && !persistence && !silverfox && !r->cert_revoked_ancestor &&
       r->type != EDR_EVENT_PROTOCOL_SHELLCODE && r->type != EDR_EVENT_WEBSHELL_DETECTED &&
       r->type != EDR_EVENT_PMFE_SCAN_RESULT && r->type != EDR_EVENT_LOG_CLEARED &&

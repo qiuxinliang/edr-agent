@@ -79,7 +79,7 @@ static cJSON *typed_pmfe(const char *command_id,const cJSON *body,const cJSON *r
   const cJSON *scan=cJSON_GetObjectItemCaseSensitive(body,"scan");
   ok=typed_add_object(out,"scan",typed_fields(scan,"","started_unix_ms|finished_unix_ms|duration_ms|regions_total|regions_read|read_failures|threads_total|thread_start_matches|thread_query_failures|bytes_sampled","truncated"))&&ok;
   const cJSON *signals=cJSON_GetObjectItemCaseSensitive(body,"signals");
-  cJSON *s=typed_fields(signals,"yara_status|ave_status|dns_status|module_consistency|module_integrity_scope","stomp_suspicious|mz_hits|dns_hits|regions_scanned|private_exec|private_exec_image_hits|private_exec_thread_starts|memfd_exec|deleted_exec","");
+  cJSON *s=typed_fields(signals,"yara_status|ave_status|dns_status|module_consistency|module_integrity_scope","stomp_suspicious|mz_hits|dns_hits|regions_scanned|private_exec|private_exec_image_hits|private_exec_thread_starts|cow_dirty_image_pages|hw_breakpoint_threads|sensitive_handle_hits|memfd_exec|deleted_exec","");
   if(s){ok=typed_real(s,signals,"dns_best",1)&&typed_real(s,signals,"ave_max_score",1)&&typed_real(s,signals,"entropy_max",8)&&ok;const char *names[]={"yara_status","ave_status","dns_status"};for(unsigned i=0;i<3;i++)ok=typed_enum(s,names[i],i==0?"disabled|no_candidate|running|failed|completed|unsupported|unavailable":"disabled|no_candidate|running|failed|completed|unsupported",1)&&ok;}
   if(s){const char *consistency=result_text(s,"module_consistency"),*scope=result_text(s,"module_integrity_scope");ok=(!*consistency||result_member(consistency,"ok|mismatch|unknown"))&&(!*scope||result_member(scope,"module_header_prefix|file_header_prefix|not_requested"))&&ok;}
   ok=typed_add_object(out,"signals",s)&&ok;

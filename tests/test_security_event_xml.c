@@ -281,6 +281,51 @@ static int verify_auth_4625_4648_4672(void) {
   return 1;
 }
 
+static int verify_wfp_5447_xml_and_slots(void) {
+  const char *xml_hex_pid =
+      "<Event><EventData>"
+      "<Data Name='ProcessId'>0x1a4</Data>"
+      "<Data Name='ProcessName'>C:\\Temp\\silencer.exe</Data>"
+      "<Data Name='UserSid'>S-1-5-18</Data>"
+      "<Data Name='UserName'>SYSTEM</Data>"
+      "<Data Name='ProviderName'>CustomWfpProvider</Data>"
+      "<Data Name='ChangeType'>Delete</Data>"
+      "<Data Name='FilterName'>EDR Outbound Block</Data>"
+      "<Data Name='LayerName'>FWPM_LAYER_ALE_AUTH_CONNECT_V4</Data>"
+      "</EventData></Event>";
+  EdrSecurityWfp5447Event ev;
+  EdrEventSlot slot;
+  if (edr_security_parse_wfp_5447(xml_hex_pid, &ev) != 0) return 0;
+  if (strcmp(ev.process_id, "0x1a4") != 0 ||
+      strcmp(ev.change_type, "Delete") != 0 ||
+      strcmp(ev.filter_name, "EDR Outbound Block") != 0)
+    return 0;
+  if (edr_security_build_wfp_5447_slot(xml_hex_pid, UINT64_C(1700000000000000000), &slot) != 0)
+    return 0;
+  if (slot.type != EDR_EVENT_FIREWALL_RULE_CHANGE || slot.priority != 0u || slot.p0_critical != 1u)
+    return 0;
+  if (strstr((const char *)slot.data, "ETW1\nprov=sec\npid=420\neid=5447\nop=0\n") == NULL ||
+      strstr((const char *)slot.data, "source=eventlog_wfp_5447") == NULL ||
+      strstr((const char *)slot.data, "filter_name=EDR Outbound Block") == NULL)
+    return 0;
+
+  const char *xml_dec_pid =
+      "<Event><EventData>"
+      "<Data Name='ProcessId'>888</Data>"
+      "<Data Name='FilterName'>Block Rule</Data>"
+      "</EventData></Event>";
+  if (edr_security_build_wfp_5447_slot(xml_dec_pid, UINT64_C(1700000000000000001), &slot) != 0 ||
+      strstr((const char *)slot.data, "pid=888\neid=5447\n") == NULL)
+    return 0;
+
+  const char *xml_empty =
+      "<Event><EventData><Data Name='Unrelated'>nothing</Data></EventData></Event>";
+  if (edr_security_parse_wfp_5447(xml_empty, &ev) == 0 ||
+      edr_security_build_wfp_5447_slot(xml_empty, UINT64_C(1700000000000000002), &slot) == 0)
+    return 0;
+  return 1;
+}
+
 int main(void) {
   char name[512], xml[1024], input[513];
   memset(input, 'v', 511);
@@ -317,5 +362,6 @@ int main(void) {
   return verify_long_command_line() && verify_entities_and_bounds() &&
          verify_registry_operation() && verify_wp2_persistence_xml() &&
          verify_phase1_ds2_ds3_ds4_xml_and_slots() &&
-         verify_auth_4625_4648_4672() ? 0 : 1;
+         verify_auth_4625_4648_4672() &&
+         verify_wfp_5447_xml_and_slots() ? 0 : 1;
 }

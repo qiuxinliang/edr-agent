@@ -137,6 +137,7 @@ typedef struct {
   uint32_t write_budget_ordinary_context_limit;
   uint64_t db_budget_dropped;
   uint64_t p0_script_budget_dropped;
+  uint64_t process_flood_dropped;
   uint64_t physical_refusals, physical_guard_failures, query_pin_exhausted;
   /* 0 none, 1 volume floor, 2 guard/config query failure, 3 size overflow. */
   uint32_t physical_cause_code;
@@ -728,5 +729,26 @@ typedef struct {
 typedef void (*EdrP0ScriptFloodCallback)(const EdrP0ScriptFloodAlert *alert, void *user);
 
 void edr_local_evidence_cache_set_script_flood_callback(EdrP0ScriptFloodCallback cb, void *user);
+
+typedef struct {
+  char tenant_id[64];
+  char endpoint_id[64];
+  char source_event_id[64];
+  char process_name[128];
+  char process_path[260];
+  uint32_t pid;
+  uint64_t process_start_key;
+  uint64_t process_creation_filetime_100ns;
+  int64_t timestamp_ns;
+  uint32_t threshold_per_min;
+  uint64_t dropped_count;
+} EdrTelemetryFloodAlert;
+
+typedef void (*EdrTelemetryFloodCallback)(const EdrTelemetryFloodAlert *alert, void *user);
+
+void edr_local_evidence_cache_set_process_flood_callback(EdrTelemetryFloodCallback cb, void *user);
+void edr_local_evidence_cache_elevate_generation(uint32_t pid, uint64_t process_start_key,
+                                                 uint64_t process_creation_filetime_100ns,
+                                                 int64_t now_ns);
 
 #endif
