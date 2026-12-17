@@ -234,7 +234,8 @@ function Get-RepairBudget($InputBinding, $RuntimeMode, $parameters) {
       ($InputBinding.target_version -ceq '3.2.801' -and $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.801-p0-script-post') -or
       ($InputBinding.target_version -ceq '3.2.802' -and $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.802-dual-engine') -or
       ($InputBinding.target_version -ceq '3.2.803' -and $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.803-cache-write-filter') -or
-      ($InputBinding.target_version -ceq '3.2.804' -and $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.804-cache-ranges'))
+      ($InputBinding.target_version -ceq '3.2.804' -and $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.804-cache-ranges') -or
+      ($InputBinding.target_version -ceq '3.2.806' -and $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.806-hardening'))
     if ($RuntimeMode -cne 'service' -or $InputBinding.signature_status -cne 'unsigned' -or
         $InputBinding.baseline_version -cne '3.2.788' -or
         (-not $fullRebuild -and $InputBinding.target_version -cnotin @('3.2.790','3.2.795','3.2.797'))) {

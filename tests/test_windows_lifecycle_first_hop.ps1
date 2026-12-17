@@ -88,7 +88,7 @@ try {
       $fixture.signature_status='signed'
       Must-Fail {Get-RepairBudget $fixture service $candidateArgs} '*exact validation service*'
     }
-    foreach ($v in @('3.2.796','3.2.798','3.2.799','3.2.800','3.2.801','3.2.802','3.2.803','3.2.804')) {
+    foreach ($v in @('3.2.796','3.2.798','3.2.799','3.2.800','3.2.801','3.2.802','3.2.803','3.2.804','3.2.806')) {
       $fixture.target_version=$v
       $fixture.signature_status='unsigned'
       $fixture.upgrade_class='installer_required'
@@ -98,7 +98,7 @@ try {
         $env:LIFECYCLE_PACKAGE_SCOPE='full'
         $env:GITHUB_REF_NAME='main'
         Must-Fail {Get-RepairBudget $fixture service $candidateArgs} '*exact validation service*'
-        $env:GITHUB_REF_NAME=if ($v -ceq '3.2.804') { 'codex/win-3.2.804-cache-ranges' } elseif ($v -ceq '3.2.803') { 'codex/win-3.2.803-cache-write-filter' } elseif ($v -ceq '3.2.802') { 'codex/win-3.2.802-dual-engine' } elseif ($v -ceq '3.2.801') { 'codex/win-3.2.801-p0-script-post' } elseif ($v -ceq '3.2.800') { 'codex/win-3.2.800-cache-validation' } elseif ($v -cin @('3.2.798','3.2.799')) { "codex/win-$v-script-cache" } else { 'codex/win-3.2.796-validation-rebuild' }
+        $env:GITHUB_REF_NAME=if ($v -ceq '3.2.806') { 'codex/win-3.2.806-hardening' } elseif ($v -ceq '3.2.804') { 'codex/win-3.2.804-cache-ranges' } elseif ($v -ceq '3.2.803') { 'codex/win-3.2.803-cache-write-filter' } elseif ($v -ceq '3.2.802') { 'codex/win-3.2.802-dual-engine' } elseif ($v -ceq '3.2.801') { 'codex/win-3.2.801-p0-script-post' } elseif ($v -ceq '3.2.800') { 'codex/win-3.2.800-cache-validation' } elseif ($v -cin @('3.2.798','3.2.799')) { "codex/win-$v-script-cache" } else { 'codex/win-3.2.796-validation-rebuild' }
         $env:LIFECYCLE_PACKAGE_SCOPE='headless'
         Must-Fail {Get-RepairBudget $fixture service $candidateArgs} '*exact validation service*'
         $env:LIFECYCLE_PACKAGE_SCOPE='full'

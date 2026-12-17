@@ -252,7 +252,7 @@ class WindowsLifecycleWorkflowTests(unittest.TestCase):
 
     def test_full_script_and_796_rebuild_uses_published_baseline_and_no_split(self):
         release = RELEASE_WORKFLOW.read_text(encoding="utf-8")
-        for branch in ("codex/win-3.2.796-validation-rebuild", "codex/win-3.2.798-script-cache", "codex/win-3.2.799-script-cache", "codex/win-3.2.800-cache-validation", "codex/win-3.2.801-p0-script-post", "codex/win-3.2.802-dual-engine", "codex/win-3.2.803-cache-write-filter", "codex/win-3.2.804-cache-ranges"):
+        for branch in ("codex/win-3.2.796-validation-rebuild", "codex/win-3.2.798-script-cache", "codex/win-3.2.799-script-cache", "codex/win-3.2.800-cache-validation", "codex/win-3.2.801-p0-script-post", "codex/win-3.2.802-dual-engine", "codex/win-3.2.803-cache-write-filter", "codex/win-3.2.804-cache-ranges", "codex/win-3.2.806-hardening"):
             for key in ("EDR_VALIDATION_REBUILD:", "validation_rebuild:"):
                 self.assertIn(branch, next(line for line in release.splitlines() if line.strip().startswith(key)))
             self.assertIn(branch, step(release, "Reject lifecycle benchmarking outside validation rebuilds"))
@@ -263,7 +263,7 @@ class WindowsLifecycleWorkflowTests(unittest.TestCase):
         self.assertIn("$oldAgent.digest -cne \"sha256:$oldHash\"", full)
         self.assertIn("EDR_LIFECYCLE_OBSERVED_BASELINE_SHA256=$oldHash", full)
         setup = step(self.text, SETUP_STEP)
-        self.assertIn("if ($env:TARGET_TAG -cin @('win_3.2.796','win_3.2.798','win_3.2.799','win_3.2.800','win_3.2.801','win_3.2.802','win_3.2.803','win_3.2.804')) { 'full' }", setup)
+        self.assertIn("if ($env:TARGET_TAG -cin @('win_3.2.796','win_3.2.798','win_3.2.799','win_3.2.800','win_3.2.801','win_3.2.802','win_3.2.803','win_3.2.804','win_3.2.806')) { 'full' }", setup)
         self.assertIn("$env:LIFECYCLE_PACKAGE_SCOPE -cne $expectedScope", setup)
         self.assertIn("if ($expectedScope -ceq 'headless')", setup)
 
@@ -275,7 +275,7 @@ class WindowsLifecycleWorkflowTests(unittest.TestCase):
             self.assertIn(check, configure)
         self.assertIn("$releaseTargets += 'test_sqlcipher_provider'", step(release, "Build (Ninja)"))
         gate = step(release, "Verify dual history and rollback natively")
-        self.assertIn("if: steps.resume.outputs.restored != 'true' && (github.ref_name == 'codex/win-3.2.802-dual-engine' || github.ref_name == 'codex/win-3.2.803-cache-write-filter' || github.ref_name == 'codex/win-3.2.804-cache-ranges')", gate)
+        self.assertIn("if: steps.resume.outputs.restored != 'true' && (github.ref_name == 'codex/win-3.2.802-dual-engine' || github.ref_name == 'codex/win-3.2.803-cache-write-filter' || github.ref_name == 'codex/win-3.2.804-cache-ranges' || github.ref_name == 'codex/win-3.2.806-hardening')", gate)
         for proof in ("sqlcipher_provider =", "evidence_history_dual =", "dual_history_rollback =",
                       "-V --no-tests=error", "Assert-WindowsPeArchitecture.ps1", "dumpbin /nologo /dependents",
                       "if ($LASTEXITCODE -ne 0)", "if ($proof.Count -ne 1 -or $passed.Count -ne 1)", "1[4-9]"):
@@ -286,7 +286,7 @@ class WindowsLifecycleWorkflowTests(unittest.TestCase):
     def test_802_runs_native_signed_policy_and_synthetic_admission_before_packaging(self):
         release = RELEASE_WORKFLOW.read_text(encoding="utf-8")
         gate = step(release, "Verify signed cache policy and synthetic admission")
-        self.assertIn("if: steps.resume.outputs.restored != 'true' && (github.ref_name == 'codex/win-3.2.802-dual-engine' || github.ref_name == 'codex/win-3.2.803-cache-write-filter' || github.ref_name == 'codex/win-3.2.804-cache-ranges')", gate)
+        self.assertIn("if: steps.resume.outputs.restored != 'true' && (github.ref_name == 'codex/win-3.2.802-dual-engine' || github.ref_name == 'codex/win-3.2.803-cache-write-filter' || github.ref_name == 'codex/win-3.2.804-cache-ranges' || github.ref_name == 'codex/win-3.2.806-hardening')", gate)
         self.assertNotIn("continue-on-error:", gate)
         self.assertIn("$releaseTargets += 'test_evidence_cache_policy'", step(release, "Build (Ninja)"))
         self.assertIn("Assert-WindowsPeArchitecture.ps1", gate)
@@ -301,7 +301,7 @@ class WindowsLifecycleWorkflowTests(unittest.TestCase):
     def test_803_and_804_require_synthetic_writes_on_full_rebuild(self):
         release = RELEASE_WORKFLOW.read_text(encoding="utf-8")
         gate = step(release, "Verify signed cache policy and synthetic admission")
-        rule = "if ($env:GITHUB_REF_NAME -ceq 'codex/win-3.2.803-cache-write-filter' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.804-cache-ranges') {"
+        rule = "if ($env:GITHUB_REF_NAME -ceq 'codex/win-3.2.803-cache-write-filter' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.804-cache-ranges' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.806-hardening') {"
         self.assertEqual(release.count("probe_cache_writes.py"), 1)
         self.assertLess(gate.index("Assert-WindowsPeArchitecture.ps1"), gate.index(rule))
         probe = gate.split(rule, 1)[1]
@@ -316,7 +316,7 @@ class WindowsLifecycleWorkflowTests(unittest.TestCase):
     def test_804_preserves_reference_layouts_and_checks_native_ranges_and_script_consumers(self):
         release = RELEASE_WORKFLOW.read_text(encoding="utf-8")
         probe = step(release, "Verify signed cache policy and synthetic admission")
-        self.assertIn("if ($env:GITHUB_REF_NAME -ceq 'codex/win-3.2.804-cache-ranges') { $layouts += 'dual-ranges' }", probe)
+        self.assertIn("if ($env:GITHUB_REF_NAME -ceq 'codex/win-3.2.804-cache-ranges' -or $env:GITHUB_REF_NAME -ceq 'codex/win-3.2.806-hardening') { $layouts += 'dual-ranges' }", probe)
         for check in ("if ($ranges) { $options += '--owner-ranges' }", "--without-dbstat @options",
                       "$report.owner_ranges -ne $ranges", "$dense.storage_format -ne 6",
                       "$dense.owner_ranges_count -ne 553", "$dense.prior_ownership_verified -ne 66547",

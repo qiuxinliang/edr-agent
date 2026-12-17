@@ -889,11 +889,11 @@ try {
     throw 'Split lifecycle requires the matching validation branch and immutable service installers'
   }
   if ($validationRebuild) {
-    $fullBranch = if ($TargetVersion -ceq '3.2.804') { 'codex/win-3.2.804-cache-ranges' } elseif ($TargetVersion -ceq '3.2.803') { 'codex/win-3.2.803-cache-write-filter' } elseif ($TargetVersion -ceq '3.2.802') { 'codex/win-3.2.802-dual-engine' } elseif ($TargetVersion -ceq '3.2.801') { 'codex/win-3.2.801-p0-script-post' } elseif ($TargetVersion -ceq '3.2.800') { 'codex/win-3.2.800-cache-validation' } elseif ($TargetVersion -cin @('3.2.798','3.2.799')) { "codex/win-$TargetVersion-script-cache" } else { 'codex/win-3.2.796-validation-rebuild' }
+    $fullBranch = if ($TargetVersion -ceq '3.2.806') { 'codex/win-3.2.806-hardening' } elseif ($TargetVersion -ceq '3.2.804') { 'codex/win-3.2.804-cache-ranges' } elseif ($TargetVersion -ceq '3.2.803') { 'codex/win-3.2.803-cache-write-filter' } elseif ($TargetVersion -ceq '3.2.802') { 'codex/win-3.2.802-dual-engine' } elseif ($TargetVersion -ceq '3.2.801') { 'codex/win-3.2.801-p0-script-post' } elseif ($TargetVersion -ceq '3.2.800') { 'codex/win-3.2.800-cache-validation' } elseif ($TargetVersion -cin @('3.2.798','3.2.799')) { "codex/win-$TargetVersion-script-cache" } else { 'codex/win-3.2.796-validation-rebuild' }
     if ($env:GITHUB_ACTIONS -cne 'true' -or $SignedPublisherValidation -or $SkipSetupRollback -or
         $RuntimeMode -cne 'service' -or -not $ExerciseInstallerTimeout -or
-        $BaselineVersion -cne '3.2.788' -or $TargetVersion -cnotin @('3.2.790','3.2.795','3.2.796','3.2.797','3.2.798','3.2.799','3.2.800','3.2.801','3.2.802','3.2.803','3.2.804') -or
-        ($TargetVersion -cin @('3.2.796','3.2.798','3.2.799','3.2.800','3.2.801','3.2.802','3.2.803','3.2.804') -and
+        $BaselineVersion -cne '3.2.788' -or $TargetVersion -cnotin @('3.2.790','3.2.795','3.2.796','3.2.797','3.2.798','3.2.799','3.2.800','3.2.801','3.2.802','3.2.803','3.2.804','3.2.806') -or
+        ($TargetVersion -cin @('3.2.796','3.2.798','3.2.799','3.2.800','3.2.801','3.2.802','3.2.803','3.2.804','3.2.806') -and
           ($env:GITHUB_REF_NAME -cne $fullBranch -or $env:LIFECYCLE_PACKAGE_SCOPE -cne 'full' -or
            (Get-FileHash -LiteralPath $BaselineSetupExe -Algorithm SHA256).Hash -ine $upgradeBinding.baseline_setup_sha256 -or
            (Get-FileHash -LiteralPath $TargetSetupExe -Algorithm SHA256).Hash -ine $upgradeBinding.installer_sha256)) -or

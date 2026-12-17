@@ -251,15 +251,16 @@ class FakeGitHub:
 
 class RebuildDraftTests(unittest.TestCase):
     def test_rebuild_keeps_version_and_isolates_runs(self):
-        for version in ("3.2.790", "3.2.795", "3.2.796", "3.2.797", "3.2.798", "3.2.799", "3.2.800", "3.2.801", "3.2.802", "3.2.803", "3.2.804"):
+        for version in ("3.2.790", "3.2.795", "3.2.796", "3.2.797", "3.2.798", "3.2.799", "3.2.800", "3.2.801", "3.2.802", "3.2.803", "3.2.804", "3.2.806"):
             tag = "win_" + version
-            scope = "full" if version in ("3.2.796", "3.2.798", "3.2.799", "3.2.800", "3.2.801", "3.2.802", "3.2.803", "3.2.804") else "headless"
+            scope = "full" if version in ("3.2.796", "3.2.798", "3.2.799", "3.2.800", "3.2.801", "3.2.802", "3.2.803", "3.2.804", "3.2.806") else "headless"
             other_scope = "headless" if scope == "full" else "full"
             full_ref = "d57384b1cb86c367c422f9de5feaf27573d7f6f0"
             headless_ref = "f93a269b7e9574faef8ebed82b3b10a31ed80ca0"
             env = dict(EDR_VALIDATION_REBUILD="true", EDR_AGENT_RELEASE_TAG=tag,
                        GITHUB_REPOSITORY="qiuxinliang/edr-agent", GITHUB_EVENT_NAME="workflow_dispatch",
-                       GITHUB_REF_NAME=("codex/win-3.2.804-cache-ranges" if version == "3.2.804"
+                       GITHUB_REF_NAME=("codex/win-3.2.806-hardening" if version == "3.2.806"
+                                        else "codex/win-3.2.804-cache-ranges" if version == "3.2.804"
                                         else "codex/win-3.2.803-cache-write-filter" if version == "3.2.803"
                                         else "codex/win-3.2.802-dual-engine" if version == "3.2.802"
                                         else "codex/win-3.2.801-p0-script-post" if version == "3.2.801"
