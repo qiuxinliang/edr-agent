@@ -107,12 +107,14 @@ try {
     $telemetryExclusions = @('--label-exclude', '^windows-release-gate$')
   }
   $buildJobs = [Math]::Max(4, [Environment]::ProcessorCount)
+  $ctestJobs = [Math]::Min(4, [Math]::Max(2, [Environment]::ProcessorCount))
   & cmake --build $build --config $Configuration --target $buildTargets --parallel $buildJobs
   if ($LASTEXITCODE -ne 0) { throw 'Native contract executables failed to build.' }
   if ($IncludeReleaseGate) {
-    # Keep the original per-test release deadlines and sequential execution.
+    # Keep the original per-test release deadlines, phase ordering, and
+    # RESOURCE_LOCK / RUN_SERIAL guards while allowing bounded parallelism.
     # Only a successful release gate permits excluding its tests below.
-    & ctest --test-dir $build -C $Configuration --output-on-failure --no-tests=error --label-regex '^windows-release-gate$' --output-junit (Join-Path $build 'native-release-results.xml')
+    & ctest --test-dir $build -C $Configuration --parallel $ctestJobs --output-on-failure --no-tests=error --label-regex '^windows-release-gate$' --output-junit (Join-Path $build 'native-release-results.xml')
     if ($LASTEXITCODE -ne 0) { throw 'Native Windows release gate failed.' }
     Save-NativeReleaseLog $build
   }
@@ -121,7 +123,7 @@ try {
   # An empty remainder is legitimate only after all telemetry tests passed in
   # the release gate. Standalone telemetry still runs its complete label.
   if ($remaining.Count -gt 0) {
-    & ctest --test-dir $build -C $Configuration -L '^telemetry-minimization$' @telemetryExclusions --output-on-failure --no-tests=error --timeout 150 --output-junit (Join-Path $build 'native-telemetry-results.xml')
+    & ctest --test-dir $build -C $Configuration -L '^telemetry-minimization$' @telemetryExclusions --output-on-failure --no-tests=error --timeout 150 --parallel $ctestJobs --output-junit (Join-Path $build 'native-telemetry-results.xml')
     if ($LASTEXITCODE -ne 0) { throw 'Native telemetry contract failed; no release or deployment performed.' }
   }
   Write-Output 'PASS: native synthetic contracts and loopback mTLS. This does not certify native sensor collection or execute real queue migration.'

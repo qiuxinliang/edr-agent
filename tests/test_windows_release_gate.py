@@ -1793,6 +1793,24 @@ int main(void) {
         self.assertEqual(source.count("--no-tests=error"), 3)
         self.assertIn("--target agent_runtime_gate_tests", source)
 
+    def test_native_ctest_tiered_concurrency_and_resource_locks(self):
+        tests_cmake = (ROOT / "tests/CMakeLists.txt").read_text(encoding="utf-8")
+        self.assertIn("RUN_SERIAL TRUE", tests_cmake)
+        for lock_name in ("build_dir_command_state", "loopback_network", "windows_ps_host"):
+            self.assertIn(f"APPEND PROPERTY RESOURCE_LOCK {lock_name}", tests_cmake)
+        self.assertIn("egress_loopback_mtls", tests_cmake)
+        self.assertIn("command_inbox_persistence", tests_cmake)
+
+        runner = (ROOT / "tests/run_telemetry_windows_native.ps1").read_text(encoding="utf-8")
+        self.assertIn("$ctestJobs = [Math]::Min(4, [Math]::Max(2, [Environment]::ProcessorCount))", runner)
+        release_cmd = next(line for line in runner.splitlines() if "--label-regex '^windows-release-gate$'" in line)
+        telemetry_cmd = next(line for line in runner.splitlines() if "-L '^telemetry-minimization$'" in line)
+        self.assertIn("--parallel $ctestJobs", release_cmd)
+        self.assertNotIn("--timeout", release_cmd)
+        self.assertIn("--parallel $ctestJobs", telemetry_cmd)
+        self.assertIn("--no-tests=error", release_cmd)
+        self.assertIn("--no-tests=error", telemetry_cmd)
+
 
 def run_parallel_cases(cases, workers, stream):
     """Independent temp-dir fixtures; bounded concurrency, no test selection loss.

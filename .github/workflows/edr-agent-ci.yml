@@ -204,7 +204,8 @@ jobs:
           $opensslTools = Join-Path $env:GITHUB_WORKSPACE 'vcpkg_installed\x64-windows\tools\openssl'
           if (-not (Test-Path -LiteralPath (Join-Path $opensslTools 'openssl.exe') -PathType Leaf)) { throw 'Pinned vcpkg OpenSSL executable is required for isolated TLS gate fixtures' }
           $env:PATH = "$opensslTools;$env:PATH"
-          & ctest --test-dir build -C Release --output-on-failure --no-tests=error --label-regex '^windows-release-gate$'
+          $ctestJobs = [Math]::Min(4, [Math]::Max(2, [Environment]::ProcessorCount))
+          & ctest --test-dir build -C Release --output-on-failure --no-tests=error --label-regex '^windows-release-gate$' --parallel $ctestJobs
           if ($LASTEXITCODE -ne 0) { throw "CI tests failed" }
 
   build-linux:

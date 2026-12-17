@@ -3351,3 +3351,65 @@ foreach(_shared_test_target
     endif()
   endforeach()
 endforeach()
+
+# Tiered concurrency safety: guard shared working-directory files, fixed
+# loopback network ports, and Windows PowerShell host execution with
+# explicit RESOURCE_LOCK groups so CTest --parallel remains deterministic
+# while preserving existing local_evidence_cache_fixture locks and RUN_SERIAL.
+foreach(_cmd_state_test IN ITEMS
+    command_inbox_persistence
+    command_upload_outbox_recovery
+    command_executor_thread_isolation
+    command_active_type_thread_isolation
+    command_cancellation_registry
+    storage_space_preflight)
+  if(TEST ${_cmd_state_test})
+    set_property(TEST ${_cmd_state_test} APPEND PROPERTY RESOURCE_LOCK build_dir_command_state)
+  endif()
+endforeach()
+
+foreach(_loopback_test IN ITEMS
+    egress_loopback_mtls
+    egress_command_delivery_mtls
+    egress_update_download_mtls
+    egress_receiver_resources
+    conditional_policy_authenticated_cache
+    alert_window_private_transport
+    alert_window_signed_file_write
+    alert_window_signed_network_port
+    alert_window_signed_replay
+    openssl_tls_handshake
+    socket_connect_timeout_contract
+    runtime_rule_cold_start_schedule)
+  if(TEST ${_loopback_test})
+    set_property(TEST ${_loopback_test} APPEND PROPERTY RESOURCE_LOCK loopback_network)
+  endif()
+endforeach()
+
+foreach(_win_ps_test IN ITEMS
+    windows_agent_update_invocation
+    windows_autorun_acl
+    windows_autorun_task
+    windows_inno_evidence_space
+    windows_inplace_collector_transaction
+    windows_installer_acl_behavior
+    windows_installer_health_behavior
+    windows_installer_log_redaction
+    windows_isolation_mock_behavior
+    windows_release_collector_pe_closure
+    windows_storage_space_preflight
+    windows_task_exit_behavior
+    windows_task_trace_environment
+    windows_update_physical_guard
+    windows_updater_admission
+    windows_updater_atomic_json
+    windows_updater_health_clock
+    windows_updater_installer_job
+    windows_updater_publisher
+    windows_updater_stop
+    windows_updater_storage_start
+    windows_updater_task_recovery)
+  if(TEST ${_win_ps_test})
+    set_property(TEST ${_win_ps_test} APPEND PROPERTY RESOURCE_LOCK windows_ps_host)
+  endif()
+endforeach()

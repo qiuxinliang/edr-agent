@@ -149,8 +149,11 @@ endpoint overrides, and runs `windows-release-gate` first. Only after that succe
 does it run `telemetry-minimization` excluding the already-passed release label.
 Required telemetry contracts must be present in the labelled inventory; an empty
 release gate fails. Without `-IncludeReleaseGate`, the standalone runner still
-executes the entire telemetry group. Both phases remain sequential with their
-original deadlines, including the isolated loopback mTLS receiver. The runner
+executes the entire telemetry group. Both phases retain their two-phase ordering
+and original deadlines, including the isolated loopback mTLS receiver, and use
+bounded CTest concurrency (`--parallel`, max 4) guarded by explicit
+`RESOURCE_LOCK` (`build_dir_command_state`, `loopback_network`,
+`windows_ps_host`, `local_evidence_cache_fixture`) and `RUN_SERIAL` properties. The runner
 uses the configured vcpkg `tools/openssl` executable
 when available, otherwise the installed OpenSSL executable. Missing dependencies
 or failed tests stop packaging and checkpoint sealing; a source-bound checkpoint
@@ -168,8 +171,9 @@ Python installer. No new runner, service or signing system is needed.
 
 Release gate fixture tests run with at most two independent workers, with per-case
 logs and timings. All discovered cases and negative controls remain selected;
-native product CTest and lifecycle jobs remain mandatory and sequential. The
-fixture driver fails on an empty selection or any failed case.
+native lifecycle jobs remain mandatory and sequential, while native CTest uses
+bounded `--parallel` concurrency guarded by explicit `RESOURCE_LOCK` /
+`RUN_SERIAL` groups. The fixture driver fails on an empty selection or any failed case.
 
 ## Build performance investigation (2026-10-15)
 
@@ -205,8 +209,10 @@ Three changes remove repeated work while retaining the existing contracts:
   Product objects, feature definitions, dependency verification, and native
   installer CRT settings are unchanged.
 - Native release and telemetry execution uses the two-phase selection above.
-  The telemetry-only path remains available and complete. Runtime tests are
-  not broadly parallelized: existing fixtures can share build-directory state.
+  The telemetry-only path remains available and complete. Tests that share
+  build-directory command/cache state, fixed loopback ports, or PowerShell hosts
+  are serialized by explicit `RESOURCE_LOCK` groups (and `RUN_SERIAL` on setup
+  compatibility), allowing bounded `--parallel` execution for isolated tests.
 
 Validation: full fixture dependency/negative-control checks; real CTest execution
 counts and failure propagation for both labels; nine orchestration cases executed

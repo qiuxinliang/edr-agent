@@ -92,9 +92,7 @@
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
         "EDR_WITH_YARA": "OFF",
         "EDR_BUILD_TESTS": "OFF",
-        "EDR_ENABLE_COMPILER_CACHE": "ON",
-        "EDR_ENABLE_UNITY_BUILD": "OFF",
-        "EDR_ENABLE_IPO": "OFF"
+        "EDR_ENABLE_COMPILER_CACHE": "ON"
       }
     },
     {
@@ -106,9 +104,7 @@
         "CMAKE_BUILD_TYPE": "Release",
         "EDR_WITH_YARA": "OFF",
         "EDR_BUILD_TESTS": "OFF",
-        "EDR_ENABLE_COMPILER_CACHE": "ON",
-        "EDR_ENABLE_UNITY_BUILD": "OFF",
-        "EDR_ENABLE_IPO": "ON"
+        "EDR_ENABLE_COMPILER_CACHE": "ON"
       }
     }
   ],

@@ -647,7 +647,6 @@ jobs:
             "-DEDR_ENABLE_REGISTRY_CONTENT_PILOT=$registryContent" `
             -DEDR_WITH_YARA=ON `
             -DEDR_REQUIRE_YARA=ON `
-            -DEDR_ENABLE_IPO=ON `
             "-DEDR_P0_TEST_CONFIG_DIR=$env:EDR_BACKEND_CONFIG_DIR" `
             "-DEDR_P0_TEST_MATRIX_SHA256=$env:EDR_P0_TEST_MATRIX_SHA256" `
             -DEDR_BUILD_TESTS=ON
