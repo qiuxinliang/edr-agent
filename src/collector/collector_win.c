@@ -3887,7 +3887,7 @@ static int edr_collector_kernel_file_io_resolve(const EVENT_RECORD *record,
     int cache_self_unresolved =
         edr_kernel_file_write_descriptor(descriptor) && !have_problem &&
         best_name_event_ns == 0u && file_key != 0u && file_object != 0u &&
-        object_resolution.status == EDR_FILE_OBJECT_NO_LIFETIME &&
+        object_resolution.status == EDR_FILE_OBJECT_MISSING &&
         edr_collector_self_unresolved_write_actor_matches(record, event_ns,
                                                           &cache_has_start_key);
     /* Count final failures only; successful mutation-path fallback must not
