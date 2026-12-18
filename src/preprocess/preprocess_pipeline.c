@@ -2469,8 +2469,10 @@ static void emit_generation_flood_alert(
   snprintf(a.process_name, sizeof(a.process_name), "%s",
            (process_name && process_name[0]) ? process_name : "unknown");
   snprintf(a.process_path, sizeof(a.process_path), "%s", process_path ? process_path : "");
+  const int is_telemetry_flood = (strcmp(subject_type, "telemetry_flood") == 0);
   a.anomaly_score = score;
-  a.needs_l2_review = true;
+  a.skip_ai_analysis = is_telemetry_flood ? true : false;
+  a.needs_l2_review = is_telemetry_flood ? false : true;
   a.timestamp_ns = timestamp_ns;
   snprintf(a.triggered_tactics, sizeof(a.triggered_tactics), "%s", tactics);
 
@@ -2519,9 +2521,33 @@ static void on_p0_script_flood(const EdrP0ScriptFloodAlert *flood, void *user) {
 static void on_process_telemetry_flood(const EdrTelemetryFloodAlert *flood, void *user) {
   (void)user;
   if (!flood) return;
+  /* Cap telemetry_flood alert noise to at most 1 alert per (pid, generation) per 300s;
+   * local_evidence_cache coverage_gaps still records every dropped event. */
+  static atomic_flag s_tf_lock = ATOMIC_FLAG_INIT;
+  static uint64_t s_tf_keys[32];
+  static int64_t s_tf_ts[32];
+  static uint32_t s_tf_head = 0u;
+  uint64_t gen_key = ((uint64_t)flood->pid * 0x9e3779b97f4a7c15ULL) ^ flood->process_start_key;
+  int64_t now_sec = flood->timestamp_ns > 0 ? (flood->timestamp_ns / 1000000000LL) : (int64_t)time(NULL);
+  int suppress = 0;
+  while (atomic_flag_test_and_set_explicit(&s_tf_lock, memory_order_acquire)) {}
+  for (uint32_t i = 0u; i < 32u; ++i) {
+    if (s_tf_keys[i] == gen_key && gen_key != 0u && now_sec >= s_tf_ts[i] && (now_sec - s_tf_ts[i]) < 300) {
+      suppress = 1;
+      break;
+    }
+  }
+  if (!suppress && gen_key != 0u) {
+    s_tf_keys[s_tf_head & 31u] = gen_key;
+    s_tf_ts[s_tf_head & 31u] = now_sec;
+    s_tf_head++;
+  }
+  atomic_flag_clear_explicit(&s_tf_lock, memory_order_release);
+  if (suppress) return;
+
   emit_generation_flood_alert(
       "telemetry_flood", "process_flood_limiter", "threshold_per_min",
-      flood->threshold_per_min, flood->dropped_count, "TA0112", 0.82f,
+      flood->threshold_per_min, flood->dropped_count, "TELEMETRY_FLOOD", 0.35f,
       flood->pid, flood->process_start_key, flood->process_creation_filetime_100ns,
       flood->timestamp_ns, flood->source_event_id, flood->process_name, flood->process_path);
 }
