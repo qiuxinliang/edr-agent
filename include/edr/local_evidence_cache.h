@@ -748,8 +748,13 @@ typedef struct {
 } EdrTelemetryFloodAlert;
 
 typedef void (*EdrTelemetryFloodCallback)(const EdrTelemetryFloodAlert *alert, void *user);
+typedef int (*EdrConditionalSuppressionMatcherFn)(const EdrBehaviorRecord *r);
 
 void edr_local_evidence_cache_set_process_flood_callback(EdrTelemetryFloodCallback cb, void *user);
+/** Register or clear a read-only Tier-2 conditional suppression matcher used to
+ * demote suppressed routine file/registry candidates out of p0_candidates. */
+void edr_local_evidence_cache_set_conditional_suppression_matcher(
+    EdrConditionalSuppressionMatcherFn fn);
 void edr_local_evidence_cache_elevate_generation(uint32_t pid, uint64_t process_start_key,
                                                  uint64_t process_creation_filetime_100ns,
                                                  int64_t now_ns);

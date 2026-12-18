@@ -22111,6 +22111,55 @@ static void test_configurable_noise_toggles_and_self_storage_guard(void) {
   cleanup_test_sqlite_path(db);
 }
 
+static int test_cache_conditional_suppression_matcher(const EdrBehaviorRecord *r) {
+  return edr_detection_decision_matches_conditional_suppression(r, NULL, 0u, NULL);
+}
+
+static void test_conditional_suppression_demotes_routine_candidate_only(void) {
+  EdrBehaviorRecord r;
+  init_record(&r, EDR_EVENT_FILE_READ);
+  r.priority = 2u;
+  snprintf(r.process_name, sizeof(r.process_name), "ECAgent.exe");
+  snprintf(r.exe_path, sizeof(r.exe_path),
+           "C:\\Program Files (x86)\\Sangfor\\SSL\\ECAgent\\ECAgent.exe");
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Users\\testpc\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\gjersxdt.default\\key3.db");
+
+  test_setenv("EDR_DETECTION_SUPPRESSION_RULES",
+              "agent_decision_v1\x1f" "ECAgent.exe\x1f" "downgrade\x1f"
+              "tier2_ecagent_key3db\x1f"
+              "\\sangfor\\\x1d\\mozilla\\firefox\\profiles\\\x1d\\key3.db");
+  edr_local_evidence_cache_set_conditional_suppression_matcher(
+      test_cache_conditional_suppression_matcher);
+
+  /* Suppressed type=6 and type=11 are demoted out of p0_candidates. */
+  assert(edr_local_evidence_cache_is_candidate(&r) == 0);
+  r.type = EDR_EVENT_FILE_WRITE;
+  assert(edr_local_evidence_cache_is_candidate(&r) == 0);
+
+  /* Non-suppressed process touching key3.db remains a P0 candidate. */
+  snprintf(r.process_name, sizeof(r.process_name), "evil.exe");
+  snprintf(r.exe_path, sizeof(r.exe_path), "C:\\Users\\Public\\evil.exe");
+  assert(edr_local_evidence_cache_is_candidate(&r) == 1);
+
+  /* P0 priority, high confidence (>=0.8), or positive PMFE keep candidate status. */
+  snprintf(r.process_name, sizeof(r.process_name), "ECAgent.exe");
+  snprintf(r.exe_path, sizeof(r.exe_path),
+           "C:\\Program Files (x86)\\Sangfor\\SSL\\ECAgent\\ECAgent.exe");
+  r.priority = 0u;
+  assert(edr_local_evidence_cache_is_candidate(&r) == 1);
+  r.priority = 2u;
+  snprintf(r.detection_context, sizeof(r.detection_context), "{\"confidence\":0.85}");
+  assert(edr_local_evidence_cache_is_candidate(&r) == 1);
+  r.detection_context[0] = '\0';
+  snprintf(r.pmfe_snapshot, sizeof(r.pmfe_snapshot),
+           "{\"verdict\":\"suspicious\",\"stomp_suspicious\":1}");
+  assert(edr_local_evidence_cache_is_candidate(&r) == 1);
+
+  edr_local_evidence_cache_set_conditional_suppression_matcher(NULL);
+  test_unsetenv("EDR_DETECTION_SUPPRESSION_RULES");
+}
+
 static void test_post_file_dedup_per_candidate_and_ransom_guard(void) {
   char db[512], cand_a[160], cand_b[160];
   assert(make_test_sqlite_path(db, sizeof(db)) == 0);
@@ -23403,6 +23452,7 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("context", test_ordinary_history_skips_low_value_noise_keeps_driver_write());
   RUN_CACHE_CASE("context", test_configured_noise_dir_filters_context_facts_and_honors_guardrails());
   RUN_CACHE_CASE("context", test_configurable_noise_toggles_and_self_storage_guard());
+  RUN_CACHE_CASE("context", test_conditional_suppression_demotes_routine_candidate_only());
 #endif
   RUN_CACHE_CASE("context", test_rtq_signed_scope_and_legacy_aliases());
   RUN_CACHE_CASE("context", test_file_sha256_query_uses_file_evidence_cache());

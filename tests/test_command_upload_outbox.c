@@ -683,6 +683,27 @@ static void test_owner_final_preserved(void) {
   assert(edr_command_upload_outbox_flush_one(path,&attempted)==0 && !attempted && !exists(path) && exists(bundle));
   assert(!upload_calls && !terminal_calls);
   assert(file_hash(getenv("EDR_COMMAND_STATE_DB"),after)==0 && !strcmp(before,after));
+
+  /* Regression: an already-uploaded record whose durable terminal state was later
+   * finalized differently must also retire cleanly instead of spinning on -2. */
+  setup("owner-final-after-object-key");
+  char failed[1240], failed_raw[8192];
+  assert(edr_command_queue_forensic_upload("cmd_final_obj","collect_forensic",&meta,bundle,sha,"builtin",0)==0);
+  pending_path(path,sizeof(path),"cmd_final_obj");
+  terminal_fail = 1;
+  assert(edr_command_upload_outbox_flush_one(path,&attempted)==-2 && attempted==1 && exists(path));
+  terminal_fail = 0;
+  contents(path, failed_raw, sizeof(failed_raw));
+  assert(strstr(failed_raw, "object_key=evidence/cmd_final_obj/"));
+  assert(edr_command_state_finish_once("cmd_final_obj","collect_forensic",&meta,"cancelled",EdrCmdExecFailed,130,"cancelled","",1)==0);
+  assert(file_hash(getenv("EDR_COMMAND_STATE_DB"),before)==0);
+  assert(edr_command_upload_outbox_flush_one(path,&attempted)==0 && !attempted && !exists(path) && exists(bundle));
+  assert(upload_calls==1 && terminal_calls==2);
+  assert(file_hash(getenv("EDR_COMMAND_STATE_DB"),after)==0 && !strcmp(before,after));
+  snprintf(failed, sizeof(failed), "%s.failed", path);
+  assert(exists(failed));
+  contents(failed, failed_raw, sizeof(failed_raw));
+  assert(strstr(failed_raw, "failure_reason=command_owner_final\n"));
 }
 
 static void test_staging_owner_recovery(void) {

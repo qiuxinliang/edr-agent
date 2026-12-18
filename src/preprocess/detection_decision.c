@@ -2688,6 +2688,26 @@ void edr_detection_register_hash_blocklist_fn(EdrHashBlocklistLookupFn fn) {
   s_hash_blocklist_fn = fn;
 }
 
+static int conditional_suppression_signals_clear(const EdrBehaviorRecord *r,
+                                                 int script_ws_padding,
+                                                 int wfp_5447_tamper, int cred,
+                                                 int ransom, int ransom_canary,
+                                                 int ransom_burst,
+                                                 int ransom_note,
+                                                 int security_kill, int exfil,
+                                                 int inject, int persistence,
+                                                 int silverfox) {
+  return r && !script_ws_padding && !wfp_5447_tamper && !cred && !ransom &&
+         !ransom_canary && !ransom_burst && !ransom_note && !security_kill &&
+         !exfil && !inject && !persistence && !silverfox &&
+         !r->cert_revoked_ancestor &&
+         r->type != EDR_EVENT_PROTOCOL_SHELLCODE &&
+         r->type != EDR_EVENT_WEBSHELL_DETECTED &&
+         r->type != EDR_EVENT_PMFE_SCAN_RESULT &&
+         r->type != EDR_EVENT_LOG_CLEARED &&
+         r->type != EDR_EVENT_DEFENDER_ALERT;
+}
+
 void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
     EdrDetectionDecision *out, int p0_proven_miss) {
   if (!out) {
@@ -2956,11 +2976,11 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
   }
 
   /* 二期条件化 suppression：仅在非高危信号时应用，保留同进程其它形态的告警能力。 */
-  if (!script_ws_padding && !wfp_5447_tamper && !cred && !ransom && !ransom_canary && !ransom_burst && !ransom_note && !security_kill &&
-      !exfil && !inject && !persistence && !silverfox && !r->cert_revoked_ancestor &&
-      r->type != EDR_EVENT_PROTOCOL_SHELLCODE && r->type != EDR_EVENT_WEBSHELL_DETECTED &&
-      r->type != EDR_EVENT_PMFE_SCAN_RESULT && r->type != EDR_EVENT_LOG_CLEARED &&
-      r->type != EDR_EVENT_DEFENDER_ALERT) {
+  if (conditional_suppression_signals_clear(r, script_ws_padding,
+                                            wfp_5447_tamper, cred, ransom,
+                                            ransom_canary, ransom_burst,
+                                            ransom_note, security_kill, exfil,
+                                            inject, persistence, silverfox)) {
     char cond_reason[96] = "";
     int cond_action = 0;
     if (conditional_suppression_match(r, cond_reason, sizeof(cond_reason), &cond_action)) {
@@ -3043,4 +3063,29 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
 
 void edr_detection_decision_evaluate(EdrBehaviorRecord *r, EdrDetectionDecision *out) {
   edr_detection_decision_evaluate_after_p0(r, out, 0);
+}
+
+int edr_detection_decision_matches_conditional_suppression(
+    const EdrBehaviorRecord *r, char *reason_out, size_t reason_cap,
+    int *drop_out) {
+  if (reason_out && reason_cap) reason_out[0] = '\0';
+  if (drop_out) *drop_out = 0;
+  if (!r || r->priority == 0u) return 0;
+  int ransom_burst = has_ransom_burst_indicator(r);
+  int ransom_note = has_ransom_note_indicator(r);
+  if (decision_suppress_ransom_file_signal(r)) {
+    ransom_burst = 0;
+    ransom_note = 0;
+  }
+  if (!conditional_suppression_signals_clear(
+          r, has_script_ws_padding_indicator(r),
+          has_wfp_5447_tamper_indicator(r), has_credential_dump_indicator(r),
+          has_ransom_recovery_tamper_indicator(r),
+          has_ransom_canary_indicator(r), ransom_burst, ransom_note,
+          has_security_product_kill_indicator(r), has_exfil_indicator(r),
+          is_injection_event(r), has_persistence_change_indicator(r),
+          has_silverfox_indicator(r))) {
+    return 0;
+  }
+  return conditional_suppression_match(r, reason_out, reason_cap, drop_out);
 }

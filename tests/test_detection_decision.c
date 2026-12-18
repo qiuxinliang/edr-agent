@@ -646,6 +646,60 @@ static void test_powershell_passthru_not_webshell_and_php_kept(void) {
   assert(strstr(d.reason, "webshell_ast_token_semantic") != NULL);
 }
 
+static void test_conditional_suppression_helper_matches_and_guards(void) {
+  char reason[96] = "";
+  int drop = 0;
+  EdrBehaviorRecord r;
+
+  test_setenv("EDR_DETECTION_SUPPRESSION_RULES",
+              "agent_decision_v1\x1f" "ECAgent.exe\x1f" "downgrade\x1f"
+              "tier2_ecagent_key3db\x1f"
+              "\\sangfor\\\x1d\\mozilla\\firefox\\profiles\\\x1d\\key3.db");
+
+  /* Matching type=6 FileRead & type=11 FileWrite for ECAgent.exe -> key3.db */
+  init(&r);
+  r.type = EDR_EVENT_FILE_READ;
+  r.priority = 2u;
+  snprintf(r.process_name, sizeof(r.process_name), "%s", "ECAgent.exe");
+  snprintf(r.exe_path, sizeof(r.exe_path), "%s",
+           "C:\\Program Files (x86)\\Sangfor\\SSL\\ECAgent\\ECAgent.exe");
+  snprintf(r.file_path, sizeof(r.file_path), "%s",
+           "C:\\Users\\testpc\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\gjersxdt.default\\key3.db");
+  assert(edr_detection_decision_matches_conditional_suppression(
+             &r, reason, sizeof(reason), &drop) == 1);
+  assert(strcmp(reason, "tier2_ecagent_key3db") == 0);
+  assert(drop == 0);
+
+  r.type = EDR_EVENT_FILE_WRITE;
+  assert(edr_detection_decision_matches_conditional_suppression(&r, NULL, 0u, NULL) == 1);
+
+  /* Non-ECAgent process accessing key3.db must NOT match. */
+  snprintf(r.process_name, sizeof(r.process_name), "%s", "python.exe");
+  snprintf(r.exe_path, sizeof(r.exe_path), "%s", "C:\\Python312\\python.exe");
+  assert(edr_detection_decision_matches_conditional_suppression(&r, NULL, 0u, NULL) == 0);
+
+  /* ECAgent accessing lsass.dmp or Login Data must NOT match. */
+  snprintf(r.process_name, sizeof(r.process_name), "%s", "ECAgent.exe");
+  snprintf(r.exe_path, sizeof(r.exe_path), "%s",
+           "C:\\Program Files (x86)\\Sangfor\\SSL\\ECAgent\\ECAgent.exe");
+  snprintf(r.file_path, sizeof(r.file_path), "%s", "C:\\Temp\\lsass.dmp");
+  assert(edr_detection_decision_matches_conditional_suppression(&r, NULL, 0u, NULL) == 0);
+  snprintf(r.file_path, sizeof(r.file_path), "%s",
+           "C:\\Users\\testpc\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Login Data");
+  assert(edr_detection_decision_matches_conditional_suppression(&r, NULL, 0u, NULL) == 0);
+
+  /* P0 priority or revoked cert ancestor vetoes helper match. */
+  snprintf(r.file_path, sizeof(r.file_path), "%s",
+           "C:\\Users\\testpc\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\gjersxdt.default\\key3.db");
+  r.priority = 0u;
+  assert(edr_detection_decision_matches_conditional_suppression(&r, NULL, 0u, NULL) == 0);
+  r.priority = 2u;
+  r.cert_revoked_ancestor = 1u;
+  assert(edr_detection_decision_matches_conditional_suppression(&r, NULL, 0u, NULL) == 0);
+
+  test_unsetenv("EDR_DETECTION_SUPPRESSION_RULES");
+}
+
 static void test_builtin_powershell_manifest_persistence_and_versioned_suppression(void) {
   const char *rules =
       "agent_decision_v1\037powershell.exe\037downgrade\037builtin_ps_module_manifest_downgrade\037"
@@ -1218,6 +1272,7 @@ int main(void) {
   test_conditional_suppression_requires_complete_counterexample_text();
   test_powershell_passthru_not_webshell_and_php_kept();
   test_builtin_powershell_manifest_persistence_and_versioned_suppression();
+  test_conditional_suppression_helper_matches_and_guards();
   test_ransom_recovery_requires_dangerous_args();
   test_ransom_single_counter_does_not_emit_burst();
   test_ransom_recovery_plus_file_burst_still_alerts();

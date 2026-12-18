@@ -179,6 +179,7 @@ static const EdrConfig *s_collector_cfg;
 #define EDR_COLLECTOR_FILETIME_UNIX_EPOCH_100NS 116444736000000000ULL
 #define EDR_COLLECTOR_DEVICE_MAP 26u
 #define EDR_POLICY_CANARY_PID_CACHE 32u
+#define EDR_COLLECTOR_SELF_UNRESOLVED_WRITE_CACHE 32u
 #define EDR_FILE_READ_METADATA_COALESCE_SLOTS 64u
 #define EDR_FILE_READ_METADATA_MAX_CONSECUTIVE_RESTARTS 3u
 #define EDR_FILE_READ_METADATA_MARKER_LEN 96u
@@ -367,8 +368,18 @@ static SRWLOCK s_file_key_cache_lock = SRWLOCK_INIT;
 /* Uses the same lock and joined-session reset as the FileKey cache. */
 static EdrFileObjectBinding s_file_object_cache[EDR_COLLECTOR_FILE_OBJECT_CACHE];
 static EdrFileObjectHistory s_file_object_history;
+typedef struct {
+  uint64_t session_epoch;
+  uint64_t file_key;
+  uint64_t file_object;
+  uint8_t has_start_key;
+} EdrCollectorSelfUnresolvedWriteEntry;
+
 /* Protected by s_file_key_cache_lock; logarithmically sampled local diagnostics. */
 static uint64_t s_file_io_binding_failures;
+static EdrCollectorSelfUnresolvedWriteEntry
+    s_self_unresolved_write_cache[EDR_COLLECTOR_SELF_UNRESOLVED_WRITE_CACHE];
+static uint32_t s_self_unresolved_write_next;
 static EdrFileReadMetadataGate s_file_read_metadata_gate;
 static EdrFileReadMetadataCoalesceEntry
     s_file_read_metadata_coalesce[EDR_FILE_READ_METADATA_COALESCE_SLOTS];
@@ -438,6 +449,8 @@ static void edr_collector_file_read_metadata_gate_start_succeeded(void);
 static void edr_collector_file_read_metadata_recovery_observe_locked(
     const char *phase, const char *result);
 static void edr_collector_file_read_metadata_recovery_clear_subject_locked(void);
+static int edr_collector_self_unresolved_write_actor_matches(
+    const EVENT_RECORD *record, uint64_t event_ns, uint8_t *out_has_start_key);
 
 /* The realtime session explicitly requests the WNODE System Time clock and
  * OpenTrace deliberately omits PROCESS_TRACE_MODE_RAW_TIMESTAMP.  Therefore
@@ -2554,6 +2567,24 @@ static void edr_collector_file_key_cache_purge_locked(uint64_t event_ns) {
   }
 }
 
+/* Caller holds s_file_key_cache_lock exclusively. */
+static void edr_collector_self_unresolved_write_clear_locked(void) {
+  memset(s_self_unresolved_write_cache, 0, sizeof(s_self_unresolved_write_cache));
+  s_self_unresolved_write_next = 0u;
+}
+
+/* Caller holds s_file_key_cache_lock exclusively. */
+static void edr_collector_self_unresolved_write_invalidate_locked(
+    uint64_t file_key, uint64_t file_object) {
+  for (size_t i = 0u; i < EDR_COLLECTOR_SELF_UNRESOLVED_WRITE_CACHE; ++i) {
+    EdrCollectorSelfUnresolvedWriteEntry *e = &s_self_unresolved_write_cache[i];
+    if ((file_key && e->file_key == file_key) ||
+        (file_object && e->file_object == file_object)) {
+      memset(e, 0, sizeof(*e));
+    }
+  }
+}
+
 /* The FileKey namespace is provider-session-local.  Clear only when the
  * A4.4 decoder pool has been joined (stop), or before it is started (start),
  * so a stale NameCreate can never cross an ETW session boundary. */
@@ -2564,6 +2595,7 @@ static void edr_collector_file_key_cache_reset(void) {
   s_file_io_binding_failures = 0u;
   memset(s_file_key_cache, 0, sizeof(s_file_key_cache));
   s_file_key_cache_next = 0u;
+  edr_collector_self_unresolved_write_clear_locked();
   s_file_key_session_epoch++;
   if (s_file_key_session_epoch == 0u) s_file_key_session_epoch = 1u;
   ReleaseSRWLockExclusive(&s_file_key_cache_lock);
@@ -2574,9 +2606,11 @@ static void edr_collector_file_key_cache_invalidate_locked(uint64_t file_key) {
   if (file_key == 0u) {
     memset(s_file_key_cache, 0, sizeof(s_file_key_cache));
     s_file_key_cache_next = 0u;
+    edr_collector_self_unresolved_write_clear_locked();
     s_file_key_session_epoch++;
     if (s_file_key_session_epoch == 0u) s_file_key_session_epoch = 1u;
   } else {
+    edr_collector_self_unresolved_write_invalidate_locked(file_key, 0u);
     for (size_t i = 0u; i < EDR_COLLECTOR_FILE_KEY_CACHE; ++i) {
       if (s_file_key_cache[i].file_key == file_key) {
         memset(&s_file_key_cache[i], 0, sizeof(s_file_key_cache[i]));
@@ -3502,14 +3536,17 @@ static int edr_collector_kernel_file_track_metadata(const EVENT_RECORD *record,
     if (!file_object) {
       /* An unidentifiable boundary makes older object lifetimes unsafe.
        * Retain the watermark so delayed metadata cannot resurrect them. */
+      edr_collector_self_unresolved_write_clear_locked();
       edr_file_object_binding_unknown_boundary(
           s_file_object_cache, EDR_COLLECTOR_FILE_OBJECT_CACHE,
           &s_file_object_history, event_ns);
     } else if (is_create) {
+      edr_collector_self_unresolved_write_invalidate_locked(0u, file_object);
       edr_file_object_binding_open(s_file_object_cache, EDR_COLLECTOR_FILE_OBJECT_CACHE,
                                   &s_file_object_history, file_object, event_ns,
                                   named ? canonical_path : NULL);
     } else {
+      edr_collector_self_unresolved_write_invalidate_locked(0u, file_object);
       edr_file_object_binding_close(s_file_object_cache, EDR_COLLECTOR_FILE_OBJECT_CACHE,
                                    &s_file_object_history, file_object, event_ns);
     }
@@ -3552,6 +3589,7 @@ static int edr_collector_kernel_file_track_metadata(const EVENT_RECORD *record,
      * Bind the actual actor from the Read event below, then validate that
      * generation live in preprocess. */
     AcquireSRWLockExclusive(&s_file_key_cache_lock);
+    edr_collector_self_unresolved_write_invalidate_locked(file_key, 0u);
     session_epoch = s_file_key_session_epoch;
     edr_collector_file_key_cache_purge_locked(event_ns);
     EdrCollectorFileKeyCacheEntry *entry = NULL;
@@ -3627,6 +3665,7 @@ static int edr_collector_kernel_file_track_metadata(const EVENT_RECORD *record,
     if (edr_tdh_kernel_file_extract_file_key((PEVENT_RECORD)record, &file_key) && file_key) {
       EdrCollectorFileKeyCacheEntry *latest = NULL;
       AcquireSRWLockExclusive(&s_file_key_cache_lock);
+      edr_collector_self_unresolved_write_invalidate_locked(file_key, 0u);
       for (size_t i = 0u; i < EDR_COLLECTOR_FILE_KEY_CACHE; ++i) {
         EdrCollectorFileKeyCacheEntry *entry = &s_file_key_cache[i];
         if (entry->file_key != file_key || entry->session_epoch != s_file_key_session_epoch ||
@@ -3844,10 +3883,39 @@ static int edr_collector_kernel_file_io_resolve(const EVENT_RECORD *record,
     }
   }
   if (!resolved) {
+    uint8_t cache_has_start_key = 0u;
+    int cache_self_unresolved =
+        edr_kernel_file_write_descriptor(descriptor) && !have_problem &&
+        best_name_event_ns == 0u && file_key != 0u && file_object != 0u &&
+        object_resolution.status == EDR_FILE_OBJECT_NO_LIFETIME &&
+        edr_collector_self_unresolved_write_actor_matches(record, event_ns,
+                                                          &cache_has_start_key);
     /* Count final failures only; successful mutation-path fallback must not
      * consume the first/power-of-two diagnostic samples. */
     AcquireSRWLockExclusive(&s_file_key_cache_lock);
     diagnostic_ordinal = ++s_file_io_binding_failures;
+    if (cache_self_unresolved && session_epoch == s_file_key_session_epoch) {
+      int already_cached = 0;
+      for (size_t i = 0u; i < EDR_COLLECTOR_SELF_UNRESOLVED_WRITE_CACHE; ++i) {
+        const EdrCollectorSelfUnresolvedWriteEntry *e =
+            &s_self_unresolved_write_cache[i];
+        if (e->session_epoch == session_epoch && e->file_key == file_key &&
+            e->file_object == file_object &&
+            e->has_start_key == cache_has_start_key) {
+          already_cached = 1;
+          break;
+        }
+      }
+      if (!already_cached) {
+        EdrCollectorSelfUnresolvedWriteEntry *slot_e =
+            &s_self_unresolved_write_cache[s_self_unresolved_write_next++ %
+                                           EDR_COLLECTOR_SELF_UNRESOLVED_WRITE_CACHE];
+        slot_e->session_epoch = session_epoch;
+        slot_e->file_key = file_key;
+        slot_e->file_object = file_object;
+        slot_e->has_start_key = cache_has_start_key;
+      }
+    }
     ReleaseSRWLockExclusive(&s_file_key_cache_lock);
     /* Keep diagnostic subreasons local: the durable source-only contract is
      * unchanged. Snapshot under the cache lock above, print outside it. The
@@ -4045,6 +4113,67 @@ static int edr_agent_self_suppress_file_read_source(const EVENT_RECORD *record,
   (void)edr_collector_event_process_start_key(record, &start_key);
   if (!edr_collector_self_identity_matches_file_actor(
           &s_agent_self_identity, pid, event_ns, start_key)) return 0;
+  edr_agent_self_count_drop_source(EDR_AGENT_SELF_DROP_DIRECT_PID);
+  return 1;
+}
+
+static int edr_collector_self_unresolved_write_actor_matches(
+    const EVENT_RECORD *record, uint64_t event_ns, uint8_t *out_has_start_key) {
+  uint64_t start_key = 0u;
+  uint32_t pid;
+  if (out_has_start_key) *out_has_start_key = 0u;
+  if (!record || !event_ns || edr_collector_keep_agent_self_events() ||
+      memcmp(&record->EventHeader.ProviderId, &EDR_ETW_GUID_KERNEL_FILE,
+             sizeof(GUID)) != 0 ||
+      !edr_kernel_file_write_descriptor(&record->EventHeader.EventDescriptor)) {
+    return 0;
+  }
+  pid = record->EventHeader.ProcessId;
+  if (!s_agent_self_identity.pid || pid != s_agent_self_identity.pid) return 0;
+  if (edr_policy_canary_pid_seen(pid, edr_policy_canary_now_ns())) return 0;
+  (void)edr_collector_event_process_start_key(record, &start_key);
+  if (!edr_collector_self_identity_matches_file_actor(
+          &s_agent_self_identity, pid, event_ns, start_key)) {
+    return 0;
+  }
+  if (out_has_start_key) *out_has_start_key = start_key != 0u ? 1u : 0u;
+  return 1;
+}
+
+static int edr_agent_self_suppress_cached_unresolved_file_write(
+    const EVENT_RECORD *record, uint64_t event_ns) {
+  uint8_t has_start_key = 0u;
+  uint64_t file_key = 0u;
+  uint64_t file_object = 0u;
+  int matched = 0;
+  if (!record || !s_agent_self_identity.pid ||
+      record->EventHeader.ProcessId != s_agent_self_identity.pid) {
+    return 0;
+  }
+  if (!edr_collector_self_unresolved_write_actor_matches(record, event_ns,
+                                                        &has_start_key)) {
+    return 0;
+  }
+  if (!edr_tdh_kernel_file_extract_file_key((PEVENT_RECORD)record, &file_key) ||
+      !file_key ||
+      !edr_tdh_kernel_file_extract_file_object((PEVENT_RECORD)record,
+                                               &file_object) ||
+      !file_object) {
+    return 0;
+  }
+  AcquireSRWLockShared(&s_file_key_cache_lock);
+  for (size_t i = 0u; i < EDR_COLLECTOR_SELF_UNRESOLVED_WRITE_CACHE; ++i) {
+    const EdrCollectorSelfUnresolvedWriteEntry *e =
+        &s_self_unresolved_write_cache[i];
+    if (e->session_epoch == s_file_key_session_epoch &&
+        e->file_key == file_key && e->file_object == file_object &&
+        e->has_start_key == has_start_key) {
+      matched = 1;
+      break;
+    }
+  }
+  ReleaseSRWLockShared(&s_file_key_cache_lock);
+  if (!matched) return 0;
   edr_agent_self_count_drop_source(EDR_AGENT_SELF_DROP_DIRECT_PID);
   return 1;
 }
@@ -4920,6 +5049,11 @@ static void edr_collector_decode_mapped_event(PEVENT_RECORD event_record, EdrEve
    * for synchronous fallback and test feeds that enter this decoder directly. */
   if (ty == EDR_EVENT_FILE_READ &&
       edr_agent_self_suppress_file_read_source(event_record, timestamp_ns)) return;
+  if (ty == EDR_EVENT_FILE_WRITE &&
+      edr_agent_self_suppress_cached_unresolved_file_write(event_record,
+                                                           timestamp_ns)) {
+    return;
+  }
   if (is_network && !timestamp_ns) {
     /* The callback clock cannot authorize a PID generation for an event
      * whose provider timestamp is missing. */
@@ -5283,6 +5417,9 @@ void edr_collector_file_io_test_health(EdrCollectorHealth *health) {
 }
 
 void edr_collector_file_io_test_self_identity(const EdrLiveProcessGeneration *identity) {
+  AcquireSRWLockExclusive(&s_file_key_cache_lock);
+  edr_collector_self_unresolved_write_clear_locked();
+  ReleaseSRWLockExclusive(&s_file_key_cache_lock);
   memset(&s_agent_self_identity, 0, sizeof(s_agent_self_identity));
   if (identity) s_agent_self_identity = *identity;
 }
@@ -5409,6 +5546,11 @@ static VOID WINAPI edr_event_record_callback(PEVENT_RECORD event_record) {
 
   if (ty == EDR_EVENT_FILE_READ &&
       edr_agent_self_suppress_file_read_source(event_record, event_ns)) return;
+  if (ty == EDR_EVENT_FILE_WRITE &&
+      edr_agent_self_suppress_cached_unresolved_file_write(event_record,
+                                                           event_ns)) {
+    return;
+  }
 
   /* The shared decode path resolves exact new-session bindings before it
    * enforces a pending gate, allowing only recovery evidence through here. */

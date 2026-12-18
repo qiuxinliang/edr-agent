@@ -691,8 +691,21 @@ static int flush_guarded(const char *path, int *upload_attempted, EdrForensicPat
         return retire_record(path, r.command_id, "failed");
       }
     }
-    if (edr_response_forensic_complete_queued_upload(r.command_id, r.type, &r.meta, r.bundle, r.sha,
-          r.object_key, r.source, r.partial, r.object_key[0] != 0, error) != 0) {
+    int complete_rc = edr_response_forensic_complete_queued_upload(
+        r.command_id, r.type, &r.meta, r.bundle, r.sha,
+        r.object_key, r.source, r.partial, r.object_key[0] != 0, error);
+    if (complete_rc == -2) {
+      int final = edr_command_state_has_final(r.command_id, &r.meta);
+      if (final > 0) {
+        if (add_receipt(path, &r, "failure_reason", "command_owner_final")) {
+          return -2;
+        }
+        edr_command_audit_both(r.command_id,
+            "forensic upload command owner already final with conflicting terminal state; retiring stale pending record");
+        return retire_record(path, r.command_id, "failed");
+      }
+    }
+    if (complete_rc != 0) {
       edr_command_audit_both(r.command_id, "forensic upload terminal state persist failed; pending record retained");
       return -2;
     }

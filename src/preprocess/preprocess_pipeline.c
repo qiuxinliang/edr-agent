@@ -2552,6 +2552,10 @@ static void on_process_telemetry_flood(const EdrTelemetryFloodAlert *flood, void
       flood->timestamp_ns, flood->source_event_id, flood->process_name, flood->process_path);
 }
 
+static int match_conditional_suppression_for_cache(const EdrBehaviorRecord *r) {
+  return edr_detection_decision_matches_conditional_suppression(r, NULL, 0u, NULL);
+}
+
 EdrError edr_preprocess_start(EdrEventBus *bus, const EdrConfig *cfg) {
   EdrConfig defaults;
   if (!bus) {
@@ -2592,6 +2596,8 @@ EdrError edr_preprocess_start(EdrEventBus *bus, const EdrConfig *cfg) {
   sync_agent_ids_from_cfg(cfg);
   edr_local_evidence_cache_set_script_flood_callback(on_p0_script_flood, NULL);
   edr_local_evidence_cache_set_process_flood_callback(on_process_telemetry_flood, NULL);
+  edr_local_evidence_cache_set_conditional_suppression_matcher(
+      match_conditional_suppression_for_cache);
   s_bus = bus;
   s_preprocess_joined = 0;
   atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_NOT_STARTED, memory_order_relaxed);
@@ -2646,6 +2652,7 @@ int edr_preprocess_stop(void) {
   }
   edr_local_evidence_cache_set_script_flood_callback(NULL, NULL);
   edr_local_evidence_cache_set_process_flood_callback(NULL, NULL);
+  edr_local_evidence_cache_set_conditional_suppression_matcher(NULL);
 #ifdef _WIN32
   const unsigned phase_before = atomic_load_explicit(&s_worker_phase, memory_order_relaxed);
   const uint64_t loops_before = atomic_load_explicit(&s_worker_completed_loops, memory_order_relaxed);

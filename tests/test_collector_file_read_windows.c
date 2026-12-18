@@ -1064,6 +1064,56 @@ static void test_process_stop_target_binding(void) {
   }
 }
 
+static void test_self_unresolved_write_cache_and_canary_invalidation(void) {
+  const uint64_t object = UINT64_C(0x721191);
+  const uint64_t key = UINT64_C(0x721192);
+  EdrLiveProcessGeneration self = {
+      reader_pid, UINT64_C(0x7211), UINT64_C(116444736000000001)};
+  Fixture write, create;
+  EdrCollectorHealth health;
+
+  case_version = 1u;
+  case_width = 8u;
+  reset("self_unresolved_write_cache_and_canary_invalidation");
+  edr_collector_file_io_test_self_identity(&self);
+  make_event(&write, 16u, 1u, 8u, object, key, NULL);
+
+  /* 1st pre-session self FileWrite keeps NO_LIFETIME accounting (0fa0c4cd),
+   * while writes #2..#10 are suppressed in O(1) without growing unresolved counters. */
+  feed(&write, 150u);
+  edr_collector_file_io_test_health(&health);
+  assert(health.file_write_path_unresolved == 1u);
+  assert(health.file_write_no_lifetime_reasons[EDR_FILE_WRITE_NO_LIFETIME_SELF_PID_OBJECT] == 1u);
+  assert(health.agent_self_direct_pid_suppressed == 0u);
+
+  for (unsigned i = 0u; i < 9u; ++i) {
+    feed(&write, 160u + i);
+  }
+  edr_collector_file_io_test_health(&health);
+  assert(health.file_write_path_unresolved == 1u);
+  assert(health.file_write_no_lifetime_reasons[EDR_FILE_WRITE_NO_LIFETIME_SELF_PID_OBJECT] == 1u);
+  assert(health.agent_self_direct_pid_suppressed == 9u);
+  assert(bus.published == 0u);
+
+  /* Reusing the same FileObject for a Create of a canary path immediately invalidates
+   * the cached entry so the subsequent FileWrite is resolved and published. */
+  make_event(&create, 12u, 1u, 8u, object, 0u,
+             L"C:\\Fixture\\EDR_POLICY_CANARY_reused.txt");
+  feed(&create, 200u);
+  feed(&write, 210u);
+  edr_collector_file_io_test_health(&health);
+  assert(bus.published == 1u);
+  assert(health.file_write_path_unresolved == 1u);
+
+  /* Non-self PID unresolved writes continue accounting every event. */
+  make_event(&write, 16u, 1u, 8u, object + 10u, key + 10u, NULL);
+  write.record.EventHeader.ProcessId = opener_pid;
+  feed(&write, 220u);
+  feed(&write, 230u);
+  edr_collector_file_io_test_health(&health);
+  assert(health.file_write_path_unresolved == 3u);
+}
+
 int main(void) {
   test_process_stop_target_binding();
   setvbuf(stderr, NULL, _IONBF, 0);
@@ -1139,6 +1189,8 @@ int main(void) {
                   EDR_P0_FILE_READ_REASON_CANONICAL_PATH_UNRESOLVED);
   edr_collector_file_io_test_health(&health);
   assert(health.agent_self_direct_pid_suppressed == 0u);
+
+  test_self_unresolved_write_cache_and_canary_invalidation();
 
   puts("collector_file_read_windows: real metadata/resolver/slot/gate cases passed (v0/v1, 32/64-bit)");
   return 0;

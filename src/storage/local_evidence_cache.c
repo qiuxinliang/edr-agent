@@ -1279,6 +1279,14 @@ void edr_local_evidence_cache_set_process_flood_callback(EdrTelemetryFloodCallba
   evidence_cache_unlock();
 }
 
+static _Atomic(EdrConditionalSuppressionMatcherFn) s_conditional_suppression_matcher = NULL;
+
+void edr_local_evidence_cache_set_conditional_suppression_matcher(
+    EdrConditionalSuppressionMatcherFn fn) {
+  atomic_store_explicit(&s_conditional_suppression_matcher, fn,
+                        memory_order_release);
+}
+
 static void process_flood_reset_locked(void) {
   memset(s_elevated_generations, 0, sizeof(s_elevated_generations));
   s_elevated_generations_next = 0u;
@@ -11648,8 +11656,20 @@ static int evidence_should_store_record(const EdrBehaviorRecord *r,
   case EDR_EVENT_FILE_PERMISSION_CHANGE:
   case EDR_EVENT_REG_CREATE_KEY:
   case EDR_EVENT_REG_SET_VALUE:
-  case EDR_EVENT_REG_DELETE_KEY:
+  case EDR_EVENT_REG_DELETE_KEY: {
+    if (r->priority != 0u &&
+        !evidence_text_has_high_signal(r, facts) &&
+        !evidence_pmfe_snapshot_is_positive(r->pmfe_snapshot) &&
+        !r->cert_revoked_ancestor &&
+        !r->collector_evidence_gate[0]) {
+      EdrConditionalSuppressionMatcherFn matcher = atomic_load_explicit(
+          &s_conditional_suppression_matcher, memory_order_acquire);
+      if (matcher && matcher(r)) {
+        return 0;
+      }
+    }
     return edr_windows_event_policy_should_persist(r);
+  }
   case EDR_EVENT_NET_CONNECT:
   case EDR_EVENT_NET_LISTEN:
     return (evidence_is_high_risk_port(r->net_dport) &&
