@@ -682,8 +682,7 @@ static int is_builtin_powershell_module_manifest(const EdrBehaviorRecord *r) {
   static const char *const danger[] = {
       "invoke-expression", "downloadstring", "frombase64string",
       "amsiinitfailed",    "amsiutils",      "-encodedcommand",
-      "start-process",     "schtasks /create", "sc create",
-      "new-object net.webclient",
+      "schtasks /create",  "sc create",      "new-object net.webclient",
   };
   if (!r || r->type != EDR_EVENT_SCRIPT_POWERSHELL || r->cmdline[0] != '\0') {
     return 0;

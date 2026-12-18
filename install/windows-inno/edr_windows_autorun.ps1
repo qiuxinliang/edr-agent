@@ -466,14 +466,61 @@ namespace FDSecurity {
   exit 1
 }
 "@
-  for ($attempt = 1; $attempt -le 10; $attempt++) {
+  $needsWrite = $true
+  if (Test-Path -LiteralPath $launcher) {
     try {
-      Set-Content -LiteralPath $launcher -Value $body -Encoding UTF8 -ErrorAction Stop
-      break
-    } catch [System.IO.IOException] {
-      if ($attempt -eq 10) { throw }
-      Stop-AgentProcess
-      Start-Sleep -Milliseconds 300
+      $existingBody = Get-Content -LiteralPath $launcher -Raw -Encoding UTF8 -ErrorAction Stop
+      if ($null -ne $existingBody) {
+        $normExisting = ($existingBody -replace "`r`n", "`n").TrimEnd("`n")
+        $normDesired = ($body -replace "`r`n", "`n").TrimEnd("`n")
+        if ($normExisting -ceq $normDesired) {
+          $needsWrite = $false
+          Write-Host "autorun_launcher_unchanged=1"
+        }
+      }
+    } catch {}
+  }
+  if ($needsWrite) {
+    $tmp = "$launcher.$PID.tmp"
+    try {
+      Set-Content -LiteralPath $tmp -Value $body -Encoding UTF8 -ErrorAction Stop
+      for ($attempt = 1; $attempt -le 10; $attempt++) {
+        try {
+          if (Test-Path -LiteralPath $launcher) {
+            try {
+              [IO.File]::Replace($tmp, $launcher, $null)
+            } catch [System.IO.IOException] {
+              throw
+            } catch {
+              Move-Item -LiteralPath $tmp -Destination $launcher -Force -ErrorAction Stop
+            }
+          } else {
+            [IO.File]::Move($tmp, $launcher)
+          }
+          break
+        } catch [System.IO.IOException] {
+          if ($attempt -eq 10) {
+            try {
+              $holders = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+                Where-Object { $_.CommandLine -like '*FDSensor*' -or $_.Name -like 'FDSensor*' } |
+                ForEach-Object { "$($_.ProcessId):$($_.Name):$($_.CommandLine)" }
+              if ($holders) {
+                Write-Warning ("launcher_lock_holders=" + ($holders -join ' | '))
+              }
+            } catch {}
+            throw
+          }
+          foreach ($name in @($TaskName, $LegacyTaskName)) {
+            Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
+          }
+          Stop-AgentProcess
+          Start-Sleep -Milliseconds 300
+        }
+      }
+    } finally {
+      if (Test-Path -LiteralPath $tmp) {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+      }
     }
   }
   try { Unblock-File -LiteralPath $launcher -ErrorAction SilentlyContinue } catch {}

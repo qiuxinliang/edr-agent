@@ -665,7 +665,7 @@ static void test_builtin_powershell_manifest_persistence_and_versioned_suppressi
            "Microsoft.PowerShell.Management\\Microsoft.PowerShell.Management.psd1");
   snprintf(r.script_snippet, sizeof(r.script_snippet), "%s",
            "sensor=amsi provider=Microsoft-Antimalware-Scan-Interface "
-           "FunctionsToExport = @('New-Service', 'Set-ItemProperty')");
+           "FunctionsToExport = @('Start-Process', 'New-Service', 'Set-ItemProperty')");
   edr_detection_decision_evaluate(&r, &d);
   assert(!d.persistence_change);
   assert(d.suppress);
