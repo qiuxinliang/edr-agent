@@ -1477,6 +1477,10 @@ static void edr_agent_apply_event_filter_config(const EdrConfig *cfg) {
   fc.low_value_file_process = cfg->event_filter.low_value_file_process ? 1u : 0u;
   fc.low_value_file_suffix = cfg->event_filter.low_value_file_suffix ? 1u : 0u;
   fc.temp_xml = cfg->event_filter.temp_xml ? 1u : 0u;
+  fc.disable_builtin_windows_noise = cfg->event_filter.builtin_windows_noise ? 0u : 1u;
+  fc.disable_builtin_registry_noise = cfg->event_filter.builtin_registry_noise ? 0u : 1u;
+  fc.disable_powershell_startup_cache_noise =
+      cfg->event_filter.powershell_startup_cache_noise ? 0u : 1u;
   snprintf(fc.version, sizeof(fc.version), "%s", cfg->event_filter.version);
   snprintf(fc.low_value_process_names, sizeof(fc.low_value_process_names), "%s",
            cfg->event_filter.low_value_process_names);
@@ -1488,6 +1492,12 @@ static void edr_agent_apply_event_filter_config(const EdrConfig *cfg) {
            cfg->event_filter.agent_internal_patterns);
   snprintf(fc.low_value_noise_dirs, sizeof(fc.low_value_noise_dirs), "%s",
            cfg->event_filter.low_value_noise_dirs);
+  snprintf(fc.low_value_registry_keys, sizeof(fc.low_value_registry_keys), "%s",
+           cfg->event_filter.low_value_registry_keys);
+  snprintf(fc.noise_exclude_paths, sizeof(fc.noise_exclude_paths), "%s",
+           cfg->event_filter.noise_exclude_paths);
+  snprintf(fc.noise_exclude_processes, sizeof(fc.noise_exclude_processes), "%s",
+           cfg->event_filter.noise_exclude_processes);
   edr_windows_event_policy_configure(&fc);
 }
 

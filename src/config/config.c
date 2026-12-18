@@ -841,6 +841,24 @@ static void load_event_filter(toml_table_t *t, EdrConfig *cfg) {
       cfg->event_filter.temp_xml = d.u.b ? true : false;
     }
   }
+  {
+    toml_datum_t d = toml_bool_in(t, "builtin_windows_noise");
+    if (d.ok) {
+      cfg->event_filter.builtin_windows_noise = d.u.b ? true : false;
+    }
+  }
+  {
+    toml_datum_t d = toml_bool_in(t, "builtin_registry_noise");
+    if (d.ok) {
+      cfg->event_filter.builtin_registry_noise = d.u.b ? true : false;
+    }
+  }
+  {
+    toml_datum_t d = toml_bool_in(t, "powershell_startup_cache_noise");
+    if (d.ok) {
+      cfg->event_filter.powershell_startup_cache_noise = d.u.b ? true : false;
+    }
+  }
   take_string(toml_string_in(t, "low_value_process_names"),
               cfg->event_filter.low_value_process_names,
               sizeof(cfg->event_filter.low_value_process_names));
@@ -856,6 +874,15 @@ static void load_event_filter(toml_table_t *t, EdrConfig *cfg) {
   take_string(toml_string_in(t, "low_value_noise_dirs"),
               cfg->event_filter.low_value_noise_dirs,
               sizeof(cfg->event_filter.low_value_noise_dirs));
+  take_string(toml_string_in(t, "low_value_registry_keys"),
+              cfg->event_filter.low_value_registry_keys,
+              sizeof(cfg->event_filter.low_value_registry_keys));
+  take_string(toml_string_in(t, "noise_exclude_paths"),
+              cfg->event_filter.noise_exclude_paths,
+              sizeof(cfg->event_filter.noise_exclude_paths));
+  take_string(toml_string_in(t, "noise_exclude_processes"),
+              cfg->event_filter.noise_exclude_processes,
+              sizeof(cfg->event_filter.noise_exclude_processes));
 }
 
 static void rule_take_str(toml_table_t *rt, const char *key, char *dst, size_t cap) {
@@ -2374,6 +2401,9 @@ void edr_config_apply_defaults(EdrConfig *cfg) {
   cfg->event_filter.low_value_file_process = true;
   cfg->event_filter.low_value_file_suffix = true;
   cfg->event_filter.temp_xml = true;
+  cfg->event_filter.builtin_windows_noise = true;
+  cfg->event_filter.builtin_registry_noise = true;
+  cfg->event_filter.powershell_startup_cache_noise = true;
   snprintf(cfg->event_filter.low_value_process_names,
            sizeof(cfg->event_filter.low_value_process_names), "%s",
            "svchost.exe, runtimebroker.exe, backgroundtaskhost.exe, "
@@ -2387,6 +2417,9 @@ void edr_config_apply_defaults(EdrConfig *cfg) {
            "\\edr_forensic\\, /edr_forensic/, cmd_forensic_, auto-forensic_, "
            "forensic_bundle, source=agent_internal");
   cfg->event_filter.low_value_noise_dirs[0] = '\0';
+  cfg->event_filter.low_value_registry_keys[0] = '\0';
+  cfg->event_filter.noise_exclude_paths[0] = '\0';
+  cfg->event_filter.noise_exclude_processes[0] = '\0';
 
   cfg->preprocessing.dedup_window_s = 30u;
   cfg->preprocessing.high_freq_threshold = 100u;
@@ -3496,6 +3529,12 @@ static const PolicyField policy_fields[] = {
   POLICY_FIELD("event_filter", "temp_xml_patterns", event_filter.temp_xml_patterns, STRING),
   POLICY_FIELD("event_filter", "agent_internal_patterns", event_filter.agent_internal_patterns, STRING),
   POLICY_FIELD("event_filter", "low_value_noise_dirs", event_filter.low_value_noise_dirs, STRING),
+  POLICY_FIELD("event_filter", "builtin_windows_noise", event_filter.builtin_windows_noise, BOOL),
+  POLICY_FIELD("event_filter", "builtin_registry_noise", event_filter.builtin_registry_noise, BOOL),
+  POLICY_FIELD("event_filter", "powershell_startup_cache_noise", event_filter.powershell_startup_cache_noise, BOOL),
+  POLICY_FIELD("event_filter", "low_value_registry_keys", event_filter.low_value_registry_keys, STRING),
+  POLICY_FIELD("event_filter", "noise_exclude_paths", event_filter.noise_exclude_paths, STRING),
+  POLICY_FIELD("event_filter", "noise_exclude_processes", event_filter.noise_exclude_processes, STRING),
   POLICY_FIELD("evidence_cache", "include_runtime_writes", evidence_cache.include_runtime_writes, BOOL),
   POLICY_FIELD("evidence_cache", "include_system_dll", evidence_cache.include_system_dll, BOOL),
   POLICY_FIELD("evidence_cache", "ordinary_dedup", evidence_cache.ordinary_dedup, BOOL),

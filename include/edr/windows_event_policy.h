@@ -32,12 +32,20 @@ typedef struct {
   uint8_t low_value_file_process;
   uint8_t low_value_file_suffix;
   uint8_t temp_xml;
+  /* Zero-init-safe disable flags: callers zero-initializing this struct
+   * preserve built-in Windows/registry/startup-cache noise filtering by default. */
+  uint8_t disable_builtin_windows_noise;
+  uint8_t disable_builtin_registry_noise;
+  uint8_t disable_powershell_startup_cache_noise;
   char version[64];
   char low_value_process_names[1024];
   char low_value_suffixes[1024];
   char temp_xml_patterns[1024];
   char agent_internal_patterns[1024];
   char low_value_noise_dirs[1024];
+  char low_value_registry_keys[1024];
+  char noise_exclude_paths[1024];
+  char noise_exclude_processes[1024];
 } EdrWindowsEventFilterConfig;
 
 typedef struct {
@@ -79,6 +87,19 @@ int edr_windows_event_policy_should_persist(const EdrBehaviorRecord *r);
  * low_value_noise_dirs entry and is eligible as policy-filtered noise
  * without overriding high-value, suspicious, or priority signals. */
 int edr_windows_event_policy_is_configured_noise_dir(const EdrBehaviorRecord *r);
+
+/** Return 1 when [event_filter] built-in Windows file noise filtering is enabled. */
+int edr_windows_event_policy_builtin_windows_noise_enabled(void);
+
+/** Return 1 when [event_filter] PowerShell StartupProfileData noise suppression is enabled. */
+int edr_windows_event_policy_powershell_startup_cache_noise_enabled(void);
+
+/** Return 1 when record r matches [event_filter] noise_exclude_paths or noise_exclude_processes. */
+int edr_windows_event_policy_is_noise_excluded(const EdrBehaviorRecord *r);
+
+/** Return 1 when record r matches built-in Windows system cache/service noise
+ * while [event_filter] builtin_windows_noise is enabled and r is not excluded. */
+int edr_windows_event_policy_is_builtin_system_file_noise(const EdrBehaviorRecord *r);
 
 static inline char edr_win_fold_path_ch(char c) {
   if (c == '/') c = '\\';

@@ -10896,6 +10896,10 @@ static int evidence_is_powershell_startup_cache_noise(const EdrBehaviorRecord *r
   static const char object[] =
       "\\windows\\system32\\config\\systemprofile\\appdata\\local\\microsoft"
       "\\windows\\powershell\\startupprofiledata-noninteractive";
+  if (!edr_windows_event_policy_powershell_startup_cache_noise_enabled() ||
+      edr_windows_event_policy_is_noise_excluded(r)) {
+    return 0;
+  }
   if (!r ||
       (r->type != EDR_EVENT_FILE_WRITE && r->type != EDR_EVENT_FILE_CREATE &&
        r->type != EDR_EVENT_FILE_READ) ||
@@ -11118,70 +11122,21 @@ static int evidence_is_low_value_file_noise(const EdrBehaviorRecord *r,
   if (!path || !path[0]) {
     return 0;
   }
+  if (edr_windows_event_policy_is_noise_excluded(r)) {
+    return 0;
+  }
   if (!include_runtime_writes &&
       (evidence_is_powershell_startup_cache_noise(r, facts) ||
-       evidence_is_onedrive_internal_state_noise(r, facts) ||
-       edr_windows_is_dllhost_settingbackup_noise(r, path))) {
+       (edr_windows_event_policy_builtin_windows_noise_enabled() &&
+        (evidence_is_onedrive_internal_state_noise(r, facts) ||
+         edr_windows_is_dllhost_settingbackup_noise(r, path))))) {
     return 1;
   }
-  if (evidence_contains_ci(path, ":WofCompressedData")) {
+  if (edr_windows_event_policy_builtin_windows_noise_enabled() &&
+      evidence_contains_ci(path, ":WofCompressedData")) {
     return 1;
   }
-  if (evidence_contains_ci(path, "__PSScriptPolicyTest_")) {
-    return 1;
-  }
-  if (evidence_contains_ci(path,
-                           "\\Windows\\System32\\config\\systemprofile\\AppData\\Local\\Microsoft\\Windows\\Caches\\")) {
-    return 1;
-  }
-  if (evidence_contains_ci(path,
-                           "\\Windows\\System32\\config\\systemprofile\\AppData\\Local\\Microsoft\\InstallService\\") &&
-      evidence_contains_ci(path, ".catalogItem")) {
-    return 1;
-  }
-  if (evidence_contains_ci(path,
-                           "\\Windows\\System32\\config\\systemprofile\\AppData\\LocalLow\\Microsoft\\CryptnetUrlCache\\MetaData\\") ||
-      evidence_contains_ci(path,
-                           "\\Windows\\System32\\config\\systemprofile\\AppData\\LocalLow\\Microsoft\\CryptnetUrlCache\\Content\\")) {
-    return 1;
-  }
-  if (evidence_contains_ci(path,
-                           "\\Windows\\System32\\config\\systemprofile\\AppData\\Local\\Microsoft\\WindowsApps")) {
-    return 1;
-  }
-  if (evidence_contains_ci(r->process_name, "svchost.exe") &&
-      evidence_contains_ci(path, "\\Program Files\\WindowsApps\\MicrosoftWindows.Client.WebExperience_") &&
-      evidence_contains_ci(path, "\\Dashboard\\WebContent\\wwwroot\\")) {
-    return 1;
-  }
-  if (evidence_contains_ci(r->process_name, "MicrosoftEdgeUpdate.exe") &&
-      (evidence_contains_ci(path, "\\Program Files (x86)\\Microsoft\\Temp\\EUF") ||
-       evidence_contains_ci(r->exe_path, "\\Program Files (x86)\\Microsoft\\Temp\\EUF") ||
-       evidence_contains_ci(r->cmdline, "\\Program Files (x86)\\Microsoft\\Temp\\EUF"))) {
-    return 1;
-  }
-  if (evidence_contains_ci(r->process_name, "MoUsoCoreWorker.exe") &&
-      evidence_contains_ci(path, "\\Windows\\System32\\drivers\\UMDF\\") &&
-      evidence_contains_ci(path, ".dll.mui")) {
-    return 1;
-  }
-  if (evidence_contains_ci(r->process_name, "backgroundTaskHost.exe") &&
-      evidence_contains_ci(path, "\\Windows\\System32\\Tasks\\Microsoft\\Windows\\InstallService\\SmartRetry")) {
-    return 1;
-  }
-  if (evidence_contains_ci(path, "\\Program Files\\WindowsApps\\") ||
-      evidence_contains_ci(path, "/Program Files/WindowsApps/")) {
-    if (evidence_contains_ci(path, "LanguageExperiencePack") ||
-        evidence_contains_ci(path, ".js.map")) {
-      return 1;
-    }
-  }
-  if ((evidence_contains_ci(path, "\\Windows\\System32\\drivers\\") ||
-       evidence_contains_ci(path, "/Windows/System32/drivers/")) &&
-      (r->type == EDR_EVENT_FILE_READ ||
-       evidence_contains_ci(path, ".sys.mui") ||
-       evidence_contains_ci(path, ":WofCompressedData")) &&
-      (evidence_contains_ci(path, ".sys.mui") || evidence_contains_ci(path, ".sys"))) {
+  if (edr_windows_event_policy_is_builtin_system_file_noise(r)) {
     return 1;
   }
   if (!evidence_has_priority_or_high_confidence_context(r, facts) &&

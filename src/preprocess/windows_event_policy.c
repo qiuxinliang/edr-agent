@@ -59,6 +59,9 @@ static EdrWindowsEventFilterConfig g_event_filter_cfg = {
     .temp_xml_patterns = "",
     .agent_internal_patterns = "",
     .low_value_noise_dirs = "",
+    .low_value_registry_keys = "",
+    .noise_exclude_paths = "",
+    .noise_exclude_processes = "",
 };
 static uint64_t g_event_filter_dropped = 0u;
 static uint64_t g_event_filter_agent_internal = 0u;
@@ -96,6 +99,12 @@ void edr_windows_event_policy_configure(const EdrWindowsEventFilterConfig *cfg) 
     g_event_filter_cfg.low_value_file_process = cfg->low_value_file_process ? 1u : 0u;
     g_event_filter_cfg.low_value_file_suffix = cfg->low_value_file_suffix ? 1u : 0u;
     g_event_filter_cfg.temp_xml = cfg->temp_xml ? 1u : 0u;
+    g_event_filter_cfg.disable_builtin_windows_noise =
+        cfg->disable_builtin_windows_noise ? 1u : 0u;
+    g_event_filter_cfg.disable_builtin_registry_noise =
+        cfg->disable_builtin_registry_noise ? 1u : 0u;
+    g_event_filter_cfg.disable_powershell_startup_cache_noise =
+        cfg->disable_powershell_startup_cache_noise ? 1u : 0u;
     snprintf(g_event_filter_cfg.version, sizeof(g_event_filter_cfg.version), "%s",
              cfg->version[0] ? cfg->version : EDR_EVENT_FILTER_VERSION_DEFAULT);
     snprintf(g_event_filter_cfg.low_value_process_names,
@@ -111,12 +120,24 @@ void edr_windows_event_policy_configure(const EdrWindowsEventFilterConfig *cfg) 
     snprintf(g_event_filter_cfg.low_value_noise_dirs,
              sizeof(g_event_filter_cfg.low_value_noise_dirs), "%s",
              cfg->low_value_noise_dirs);
+    snprintf(g_event_filter_cfg.low_value_registry_keys,
+             sizeof(g_event_filter_cfg.low_value_registry_keys), "%s",
+             cfg->low_value_registry_keys);
+    snprintf(g_event_filter_cfg.noise_exclude_paths,
+             sizeof(g_event_filter_cfg.noise_exclude_paths), "%s",
+             cfg->noise_exclude_paths);
+    snprintf(g_event_filter_cfg.noise_exclude_processes,
+             sizeof(g_event_filter_cfg.noise_exclude_processes), "%s",
+             cfg->noise_exclude_processes);
   } else {
     g_event_filter_cfg.enabled = 1u;
     g_event_filter_cfg.agent_internal_forensic = 1u;
     g_event_filter_cfg.low_value_file_process = 1u;
     g_event_filter_cfg.low_value_file_suffix = 1u;
     g_event_filter_cfg.temp_xml = 1u;
+    g_event_filter_cfg.disable_builtin_windows_noise = 0u;
+    g_event_filter_cfg.disable_builtin_registry_noise = 0u;
+    g_event_filter_cfg.disable_powershell_startup_cache_noise = 0u;
     snprintf(g_event_filter_cfg.version, sizeof(g_event_filter_cfg.version), "%s",
              EDR_EVENT_FILTER_VERSION_DEFAULT);
     snprintf(g_event_filter_cfg.low_value_process_names,
@@ -132,6 +153,9 @@ void edr_windows_event_policy_configure(const EdrWindowsEventFilterConfig *cfg) 
              "\\edr_forensic\\, /edr_forensic/, cmd_forensic_, auto-forensic_, "
              "forensic_bundle, source=agent_internal");
     g_event_filter_cfg.low_value_noise_dirs[0] = '\0';
+    g_event_filter_cfg.low_value_registry_keys[0] = '\0';
+    g_event_filter_cfg.noise_exclude_paths[0] = '\0';
+    g_event_filter_cfg.noise_exclude_processes[0] = '\0';
   }
   event_filter_wunlock();
   /* Never nest config and stats locks; acquire sequentially to prevent AB-BA deadlocks. */
@@ -407,6 +431,222 @@ static int list_contains_valid_noise_dir_ci(const char *hay, const char *list) {
     if (valid_low_value_noise_dir_token(token, norm, sizeof(norm)) &&
         has_ci_path(hay, norm)) {
       return 1;
+    }
+  }
+  return 0;
+}
+
+/* Configured registry noise keys must be concrete subtrees; reject wildcards,
+ * broad parent prefixes, or bidirectional overlap with persistence/credential roots. */
+static int valid_low_value_registry_key_token(const char *raw, char *norm_out, size_t cap) {
+  static const char *const forbidden_roots[] = {
+      "\\software\\",
+      "\\system\\",
+      "\\software\\microsoft\\",
+      "\\software\\microsoft\\windows\\",
+      "\\software\\microsoft\\windows\\currentversion\\",
+      "\\software\\wow6432node\\microsoft\\windows\\currentversion\\",
+      "\\software\\microsoft\\windows nt\\currentversion\\",
+      "\\system\\currentcontrolset\\",
+      "\\system\\currentcontrolset\\control\\",
+      "\\software\\classes\\",
+      "\\software\\policies\\",
+  };
+  static const char *const protected_roots[] = {
+      "\\software\\microsoft\\windows\\currentversion\\run",
+      "\\software\\microsoft\\windows\\currentversion\\runonce",
+      "\\software\\wow6432node\\microsoft\\windows\\currentversion\\run",
+      "\\system\\currentcontrolset\\services\\",
+      "\\windows nt\\currentversion\\winlogon",
+      "\\image file execution options\\",
+      "\\silentprocessexit\\",
+      "\\windows nt\\currentversion\\windows",
+      "\\control\\lsa",
+      "\\securitypackages",
+      "\\wdigest",
+      "\\windows defender",
+      "\\policies\\microsoft\\windows defender",
+      "\\security center",
+      "\\terminal server",
+      "\\firewallpolicy\\",
+      "\\sharedaccess\\parameters\\firewallpolicy",
+      "\\software\\microsoft\\office\\",
+      "\\software\\microsoft\\windows\\currentversion\\policies\\system",
+  };
+  static const char *const hive_prefixes[] = {
+      "hklm\\", "hkcu\\", "hkcr\\", "hku\\", "hkcc\\",
+      "hkey_local_machine\\", "hkey_current_user\\", "hkey_classes_root\\",
+      "hkey_users\\", "hkey_current_config\\",
+      "\\registry\\machine\\", "\\registry\\user\\",
+  };
+  if (!raw || !raw[0] || !norm_out || cap == 0u) {
+    return 0;
+  }
+  size_t len = 0u;
+  size_t seps = 0u;
+  for (const char *p = raw; *p; ++p) {
+    if (*p == '*' || *p == '?') {
+      return 0;
+    }
+    char c = fold_char(*p);
+    if (len + 1u >= cap) {
+      return 0;
+    }
+    norm_out[len++] = c;
+    if (c == '\\') {
+      seps++;
+    }
+  }
+  norm_out[len] = '\0';
+  if (len < 12u || seps < 2u) {
+    return 0;
+  }
+  const char *stripped = norm_out;
+  for (size_t i = 0u; i < sizeof(hive_prefixes) / sizeof(hive_prefixes[0]); ++i) {
+    size_t hlen = strlen(hive_prefixes[i]);
+    if (strncmp(stripped, hive_prefixes[i], hlen) == 0) {
+      stripped += hlen;
+      break;
+    }
+  }
+  char cmp[264];
+  size_t clen = 0u;
+  if (stripped[0] != '\\') {
+    cmp[clen++] = '\\';
+  }
+  for (const char *p = stripped; *p; ++p) {
+    if (clen + 2u >= sizeof(cmp)) {
+      return 0;
+    }
+    cmp[clen++] = *p;
+  }
+  if (clen == 0u || cmp[clen - 1u] != '\\') {
+    cmp[clen++] = '\\';
+  }
+  cmp[clen] = '\0';
+  for (size_t i = 0u; i < sizeof(forbidden_roots) / sizeof(forbidden_roots[0]); ++i) {
+    if (strcmp(cmp, forbidden_roots[i]) == 0) {
+      return 0;
+    }
+  }
+  for (size_t i = 0u; i < sizeof(protected_roots) / sizeof(protected_roots[0]); ++i) {
+    if (has_ci_path(cmp, protected_roots[i]) || has_ci_path(protected_roots[i], cmp)) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static int list_contains_valid_registry_key_ci(const char *hay, const char *list) {
+  const char *cursor = list;
+  char token[256];
+  char norm[256];
+  if (!hay || !hay[0] || !list || !list[0]) {
+    return 0;
+  }
+  while (next_list_token(&cursor, token, sizeof(token))) {
+    if (valid_low_value_registry_key_token(token, norm, sizeof(norm)) &&
+        has_ci_path(hay, norm)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int valid_noise_exclude_path_token(const char *raw, char *norm_out, size_t cap) {
+  if (!raw || !raw[0] || !norm_out || cap == 0u) {
+    return 0;
+  }
+  size_t len = 0u;
+  size_t seps = 0u;
+  for (const char *p = raw; *p; ++p) {
+    if (*p == '*' || *p == '?') {
+      return 0;
+    }
+    char c = fold_char(*p);
+    if (len + 1u >= cap) {
+      return 0;
+    }
+    norm_out[len++] = c;
+    if (c == '\\') {
+      seps++;
+    }
+  }
+  norm_out[len] = '\0';
+  if (len < 4u || seps < 1u) {
+    return 0;
+  }
+  if (strcmp(norm_out, "\\") == 0 || strcmp(norm_out, "\\\\") == 0 ||
+      (isalpha((unsigned char)norm_out[0]) && strcmp(norm_out + 1, ":\\") == 0)) {
+    return 0;
+  }
+  return 1;
+}
+
+static int valid_noise_exclude_process_token(const char *raw, char *norm_out, size_t cap) {
+  if (!raw || !raw[0] || !norm_out || cap == 0u) {
+    return 0;
+  }
+  size_t len = 0u;
+  for (const char *p = raw; *p; ++p) {
+    if (*p == '*' || *p == '?' || *p == '\\' || *p == '/') {
+      return 0;
+    }
+    if (len + 1u >= cap) {
+      return 0;
+    }
+    norm_out[len++] = (char)tolower((unsigned char)*p);
+  }
+  norm_out[len] = '\0';
+  return len >= 3u;
+}
+
+static const char *path_basename_ci(const char *path) {
+  if (!path || !path[0]) {
+    return "";
+  }
+  const char *base = path;
+  for (const char *p = path; *p; ++p) {
+    if (*p == '\\' || *p == '/') {
+      base = p + 1;
+    }
+  }
+  return base;
+}
+
+static int record_is_noise_excluded(const EdrBehaviorRecord *r,
+                                    const EdrWindowsEventFilterConfig *cfg) {
+  if (!r || !cfg) {
+    return 0;
+  }
+  if (cfg->noise_exclude_paths[0]) {
+    const char *cursor = cfg->noise_exclude_paths;
+    char token[256];
+    char norm[256];
+    while (next_list_token(&cursor, token, sizeof(token))) {
+      if (!valid_noise_exclude_path_token(token, norm, sizeof(norm))) {
+        continue;
+      }
+      if ((r->file_path[0] && has_ci_path(r->file_path, norm)) ||
+          (r->exe_path[0] && has_ci_path(r->exe_path, norm)) ||
+          (r->reg_key_path[0] && has_ci_path(r->reg_key_path, norm))) {
+        return 1;
+      }
+    }
+  }
+  if (cfg->noise_exclude_processes[0]) {
+    const char *cursor = cfg->noise_exclude_processes;
+    char token[160];
+    char norm[160];
+    const char *exe_base = path_basename_ci(r->exe_path);
+    while (next_list_token(&cursor, token, sizeof(token))) {
+      if (!valid_noise_exclude_process_token(token, norm, sizeof(norm))) {
+        continue;
+      }
+      if ((r->process_name[0] && edr_win_path_eq_ci(r->process_name, norm)) ||
+          (exe_base[0] && edr_win_path_eq_ci(exe_base, norm))) {
+        return 1;
+      }
     }
   }
   return 0;
@@ -810,10 +1050,90 @@ static int record_has_priority_signal(const EdrBehaviorRecord *r) {
          has_ci_path(r->detection_context, "\"confidence\":1");
 }
 
+static int match_builtin_system_file_noise(const EdrBehaviorRecord *r, const char *path,
+                                           int include_late_rules,
+                                           const char **out_reason, const char **out_tag) {
+  static const char *const system_driver_exts[] = {".sys", ".sys.mui"};
+  const char *reason = NULL;
+  const char *tag = NULL;
+  if (!r || !path || !path[0]) {
+    return 0;
+  }
+  if (has_ci_path(path, "__PSScriptPolicyTest_")) {
+    reason = "powershell_script_policy_probe";
+    tag = "noise_powershell_policy";
+  } else if (has_ci_path(path,
+                         "\\windows\\system32\\config\\systemprofile\\appdata\\local\\microsoft\\windows\\caches\\")) {
+    reason = "systemprofile_windows_cache_db";
+    tag = "noise_system_cache";
+  } else if (has_ci_path(path,
+                         "\\windows\\system32\\config\\systemprofile\\appdata\\local\\microsoft\\installservice\\") &&
+             has_ci_path(path, ".catalogitem")) {
+    reason = "systemprofile_installservice_catalog";
+    tag = "noise_installservice_cache";
+  } else if (has_ci_path(path,
+                         "\\windows\\system32\\config\\systemprofile\\appdata\\locallow\\microsoft\\cryptneturlcache\\metadata\\") ||
+             has_ci_path(path,
+                         "\\windows\\system32\\config\\systemprofile\\appdata\\locallow\\microsoft\\cryptneturlcache\\content\\")) {
+    reason = "systemprofile_cryptnet_url_cache";
+    tag = "noise_cryptnet_cache";
+  } else if (has_ci_path(path,
+                         "\\windows\\system32\\config\\systemprofile\\appdata\\local\\microsoft\\windowsapps")) {
+    reason = "systemprofile_windowsapps_cache";
+    tag = "noise_windowsapps_cache";
+  } else if (process_name_is(r, "svchost.exe") &&
+             has_ci_path(path, "\\program files\\windowsapps\\microsoftwindows.client.webexperience_") &&
+             has_ci_path(path, "\\dashboard\\webcontent\\wwwroot\\")) {
+    reason = "windowsapps_webexperience_assets";
+    tag = "noise_windowsapps_cache";
+  } else if (process_name_is(r, "microsoftedgeupdate.exe") &&
+             (has_ci_path(path, "\\program files (x86)\\microsoft\\temp\\euf") ||
+              has_ci_path(r->exe_path, "\\program files (x86)\\microsoft\\temp\\euf") ||
+              has_ci_path(r->cmdline, "\\program files (x86)\\microsoft\\temp\\euf"))) {
+    reason = "microsoft_edge_update_temp_staging";
+    tag = "noise_edge_update";
+  } else if (process_name_is(r, "mousocoreworker.exe") &&
+             has_ci_path(path, "\\windows\\system32\\drivers\\umdf\\") &&
+             has_ci_path(path, ".dll.mui")) {
+    reason = "windows_update_umdf_mui";
+    tag = "noise_windows_update";
+  } else if (process_name_is(r, "backgroundtaskhost.exe") &&
+             has_ci_path(path, "\\windows\\system32\\tasks\\microsoft\\windows\\installservice\\smartretry")) {
+    reason = "installservice_smartretry_task";
+    tag = "noise_installservice_task";
+  } else if (include_late_rules) {
+    if ((has_ci_path(path, "\\windows\\system32\\drivers\\") ||
+         has_ci_path(path, "\\windows\\system32\\driverstore\\") ||
+         has_ci_path(path, "/windows/system32/drivers/") ||
+         has_ci_path(path, "/windows/system32/driverstore/")) &&
+        (r->type == EDR_EVENT_FILE_READ ||
+         has_ci_path(path, ":wofcompresseddata") ||
+         ends_ci_path(path, ".sys.mui")) &&
+        (any_ends(path, system_driver_exts, sizeof(system_driver_exts) / sizeof(system_driver_exts[0])) ||
+         has_ci_path(path, ".sys.mui") || has_ci_path(path, ".sys"))) {
+      reason = "known_windows_driver_enumeration";
+      tag = "noise_driver";
+    } else if ((has_ci_path(path, "\\program files\\windowsapps\\") ||
+                has_ci_path(path, "/program files/windowsapps/")) &&
+               (has_ci_path(path, "languageexperiencepack") || has_ci_path(path, ".js.map"))) {
+      reason = "windowsapps_language_or_sourcemap_noise";
+      tag = "noise_windowsapps_cache";
+    }
+  }
+  if (!reason) {
+    return 0;
+  }
+  if (out_reason) *out_reason = reason;
+  if (out_tag) *out_tag = tag;
+  return 1;
+}
+
 static void classify_file(const EdrBehaviorRecord *r,
                           const EdrWindowsEventFilterConfig *cfg,
                           EdrWindowsEventPolicy *p) {
   const char *path = r->file_path[0] ? r->file_path : r->exe_path;
+  int excluded = record_is_noise_excluded(r, cfg);
+  int builtin_win = !cfg || !cfg->disable_builtin_windows_noise;
   static const char *const web_roots[] = {
       "\\inetpub\\wwwroot\\", "\\wwwroot\\", "\\xampp\\htdocs\\",
       "\\phpstudy\\", "\\tomcat\\webapps\\", "\\nginx\\html\\",
@@ -839,9 +1159,6 @@ static void classify_file(const EdrBehaviorRecord *r,
       "\\windows\\system32\\drivers\\", "\\windows\\system32\\driverstore\\",
       "\\windows\\system32\\spool\\drivers\\", "\\windows\\system32\\tasks\\",
   };
-  static const char *const system_driver_exts[] = {
-      ".sys", ".sys.mui",
-  };
   static const char *const noisy_dirs[] = {
       "\\windows\\prefetch\\", "\\windows\\softwaredistribution\\",
       "\\windows\\logs\\", "\\windows\\temp\\", "\\windows\\system32\\winevt\\logs\\",
@@ -863,7 +1180,8 @@ static void classify_file(const EdrBehaviorRecord *r,
     return;
   }
   if (!path || !path[0]) {
-    if (cfg && cfg->low_value_file_process && low_value_file_process_record(r, cfg)) {
+    if (!excluded && cfg && cfg->low_value_file_process &&
+        low_value_file_process_record(r, cfg)) {
       mark_noisy(p, "known_low_value_file_process", "noise_process");
       return;
     }
@@ -876,55 +1194,11 @@ static void classify_file(const EdrBehaviorRecord *r,
      * exemption; the ordinary file classification still runs below. */
     add_tag(p, "agent_internal_marker");
   }
-  if (has_ci_path(path, "__PSScriptPolicyTest_")) {
-    mark_noisy(p, "powershell_script_policy_probe", "noise_powershell_policy");
-    return;
-  }
-  if (has_ci_path(path,
-                  "\\windows\\system32\\config\\systemprofile\\appdata\\local\\microsoft\\windows\\caches\\")) {
-    mark_noisy(p, "systemprofile_windows_cache_db", "noise_system_cache");
-    return;
-  }
-  if (has_ci_path(path,
-                  "\\windows\\system32\\config\\systemprofile\\appdata\\local\\microsoft\\installservice\\") &&
-      has_ci_path(path, ".catalogitem")) {
-    mark_noisy(p, "systemprofile_installservice_catalog", "noise_installservice_cache");
-    return;
-  }
-  if (has_ci_path(path,
-                  "\\windows\\system32\\config\\systemprofile\\appdata\\locallow\\microsoft\\cryptneturlcache\\metadata\\") ||
-      has_ci_path(path,
-                  "\\windows\\system32\\config\\systemprofile\\appdata\\locallow\\microsoft\\cryptneturlcache\\content\\")) {
-    mark_noisy(p, "systemprofile_cryptnet_url_cache", "noise_cryptnet_cache");
-    return;
-  }
-  if (has_ci_path(path,
-                  "\\windows\\system32\\config\\systemprofile\\appdata\\local\\microsoft\\windowsapps")) {
-    mark_noisy(p, "systemprofile_windowsapps_cache", "noise_windowsapps_cache");
-    return;
-  }
-  if (process_name_is(r, "svchost.exe") &&
-      has_ci_path(path, "\\program files\\windowsapps\\microsoftwindows.client.webexperience_") &&
-      has_ci_path(path, "\\dashboard\\webcontent\\wwwroot\\")) {
-    mark_noisy(p, "windowsapps_webexperience_assets", "noise_windowsapps_cache");
-    return;
-  }
-  if (process_name_is(r, "microsoftedgeupdate.exe") &&
-      (has_ci_path(path, "\\program files (x86)\\microsoft\\temp\\euf") ||
-       has_ci_path(r->exe_path, "\\program files (x86)\\microsoft\\temp\\euf") ||
-       has_ci_path(r->cmdline, "\\program files (x86)\\microsoft\\temp\\euf"))) {
-    mark_noisy(p, "microsoft_edge_update_temp_staging", "noise_edge_update");
-    return;
-  }
-  if (process_name_is(r, "mousocoreworker.exe") &&
-      has_ci_path(path, "\\windows\\system32\\drivers\\umdf\\") &&
-      has_ci_path(path, ".dll.mui")) {
-    mark_noisy(p, "windows_update_umdf_mui", "noise_windows_update");
-    return;
-  }
-  if (process_name_is(r, "backgroundtaskhost.exe") &&
-      has_ci_path(path, "\\windows\\system32\\tasks\\microsoft\\windows\\installservice\\smartretry")) {
-    mark_noisy(p, "installservice_smartretry_task", "noise_installservice_task");
+  const char *sys_reason = NULL;
+  const char *sys_tag = NULL;
+  if (builtin_win && !excluded &&
+      match_builtin_system_file_noise(r, path, 0, &sys_reason, &sys_tag)) {
+    mark_noisy(p, sys_reason, sys_tag);
     return;
   }
 
@@ -953,16 +1227,10 @@ static void classify_file(const EdrBehaviorRecord *r,
       mark_suspicious(p, "startup_or_scheduled_task_path", "persistence_path");
     }
   }
-  if ((has_ci_path(path, "\\windows\\system32\\drivers\\") ||
-       has_ci_path(path, "\\windows\\system32\\driverstore\\") ||
-       has_ci_path(path, "/windows/system32/drivers/") ||
-       has_ci_path(path, "/windows/system32/driverstore/")) &&
-      (r->type == EDR_EVENT_FILE_READ ||
-       has_ci_path(path, ":wofcompresseddata") ||
-       ends_ci_path(path, ".sys.mui")) &&
-      (any_ends(path, system_driver_exts, sizeof(system_driver_exts) / sizeof(system_driver_exts[0])) ||
-       has_ci_path(path, ".sys.mui") || has_ci_path(path, ".sys"))) {
-    mark_noisy(p, "known_windows_driver_enumeration", "noise_driver");
+  if (builtin_win && !excluded &&
+      match_builtin_system_file_noise(r, path, 1, &sys_reason, &sys_tag) &&
+      strcmp(sys_reason, "known_windows_driver_enumeration") == 0) {
+    mark_noisy(p, sys_reason, sys_tag);
     return;
   }
   if (any_contains(path, service_driver_dirs, sizeof(service_driver_dirs) / sizeof(service_driver_dirs[0])) &&
@@ -972,7 +1240,7 @@ static void classify_file(const EdrBehaviorRecord *r,
        r->type == EDR_EVENT_FILE_PERMISSION_CHANGE)) {
     mark_suspicious(p, "service_or_driver_path_modified", "service_driver_path");
   }
-  if (!p->high_value && service_temp_dav_cache_activity(r, path)) {
+  if (!p->high_value && builtin_win && !excluded && service_temp_dav_cache_activity(r, path)) {
     mark_noisy(p, "service_temp_dav_cache", "noise_service_cache");
     return;
   }
@@ -997,7 +1265,8 @@ static void classify_file(const EdrBehaviorRecord *r,
       }
     }
   }
-  if (!p->high_value && edr_windows_is_dllhost_settingbackup_noise(r, path)) {
+  if (!p->high_value && builtin_win && !excluded &&
+      edr_windows_is_dllhost_settingbackup_noise(r, path)) {
     mark_noisy(p, "windows_settingbackup_noise", "noise_settingbackup");
     return;
   }
@@ -1016,31 +1285,30 @@ static void classify_file(const EdrBehaviorRecord *r,
       is_browser_credential_path(path) ||
       is_browser_profile_credential_path(path, NULL) ||
       is_cloud_or_dev_credential_path(path);
-  if (!p->high_value && !protected_noise_guard &&
+  if (!p->high_value && !protected_noise_guard && builtin_win && !excluded &&
       any_contains(path, noisy_dirs, sizeof(noisy_dirs) / sizeof(noisy_dirs[0]))) {
     mark_noisy(p, "known_windows_noise_path", "noise_path");
   }
-  if (!p->high_value && !protected_noise_guard && cfg &&
+  if (!p->high_value && !protected_noise_guard && !excluded && cfg &&
       list_contains_valid_noise_dir_ci(path, cfg->low_value_noise_dirs)) {
     mark_noisy(p, "configured_low_value_noise_dir", "noise_path");
   }
-  if (!p->high_value &&
-      (has_ci_path(path, "\\program files\\windowsapps\\") ||
-       has_ci_path(path, "/program files/windowsapps/")) &&
-      (has_ci_path(path, "languageexperiencepack") || has_ci_path(path, ".js.map"))) {
-    mark_noisy(p, "windowsapps_language_or_sourcemap_noise", "noise_windowsapps_cache");
+  if (!p->high_value && builtin_win && !excluded &&
+      match_builtin_system_file_noise(r, path, 1, &sys_reason, &sys_tag) &&
+      strcmp(sys_reason, "windowsapps_language_or_sourcemap_noise") == 0) {
+    mark_noisy(p, sys_reason, sys_tag);
   }
-  if (!p->high_value && cfg && cfg->temp_xml &&
+  if (!p->high_value && !excluded && cfg && cfg->temp_xml &&
       (has_ci_path(path, "\\appdata\\local\\temp\\xml_file") ||
        list_contains_ci(path, cfg->temp_xml_patterns))) {
     mark_noisy(p, "temp_xml_low_value_file", "noise_temp_xml");
     return;
   }
-  if (!p->high_value && cfg && cfg->low_value_file_process &&
+  if (!p->high_value && !excluded && cfg && cfg->low_value_file_process &&
       low_value_file_process_record(r, cfg)) {
     mark_noisy(p, "known_low_value_file_process", "noise_process");
   }
-  if (!p->high_value && cfg && cfg->low_value_file_suffix &&
+  if (!p->high_value && !excluded && cfg && cfg->low_value_file_suffix &&
       (has_ci_path(path, ":wofcompresseddata") || has_ci_path(path, ".js.map") ||
        has_ci_path(path, ".tmp") || has_ci_path(path, ".etl") || has_ci_path(path, ".blf") ||
        has_ci_path(path, ".regtrans-ms") || has_ci_path(path, ".cache") ||
@@ -1057,8 +1325,12 @@ static int reg_value_is(const EdrBehaviorRecord *r, const char *name) {
   return has_ci_path(r->reg_value_name, name) || has_ci_path(r->reg_value_data, name);
 }
 
-static void classify_registry(const EdrBehaviorRecord *r, EdrWindowsEventPolicy *p) {
+static void classify_registry(const EdrBehaviorRecord *r,
+                              const EdrWindowsEventFilterConfig *cfg,
+                              EdrWindowsEventPolicy *p) {
   const char *key = r->reg_key_path;
+  int excluded = record_is_noise_excluded(r, cfg);
+  int builtin_reg = !cfg || !cfg->disable_builtin_registry_noise;
   static const char *const noisy_keys[] = {
       "\\software\\classes\\local settings\\software\\microsoft\\windows\\shell\\bags",
       "\\software\\microsoft\\windows\\currentversion\\explorer\\",
@@ -1115,8 +1387,13 @@ static void classify_registry(const EdrBehaviorRecord *r, EdrWindowsEventPolicy 
       (reg_value_is(r, "enablelua") || reg_value_is(r, "consentpromptbehavioradmin"))) {
     mark_high(p, "uac_policy_modified", "uac_policy");
   }
-  if (!p->high_value && any_contains(key, noisy_keys, sizeof(noisy_keys) / sizeof(noisy_keys[0]))) {
+  if (!p->high_value && !excluded && builtin_reg &&
+      any_contains(key, noisy_keys, sizeof(noisy_keys) / sizeof(noisy_keys[0]))) {
     mark_noisy(p, "known_windows_registry_noise", "noise_registry");
+  }
+  if (!p->high_value && !excluded && cfg &&
+      list_contains_valid_registry_key_ci(key, cfg->low_value_registry_keys)) {
+    mark_noisy(p, "configured_low_value_registry_key", "noise_registry");
   }
 }
 
@@ -1144,7 +1421,7 @@ static void edr_windows_event_policy_evaluate_with_cfg(
     out->applies = 1u;
     out->should_emit = 0u;
     out->should_persist = 0u;
-    classify_registry(r, out);
+    classify_registry(r, cfg, out);
   } else {
     return;
   }
@@ -1191,6 +1468,49 @@ int edr_windows_event_policy_is_configured_noise_dir(const EdrBehaviorRecord *r)
     return 0;
   }
   return list_contains_valid_noise_dir_ci(path, cfg.low_value_noise_dirs);
+}
+
+int edr_windows_event_policy_builtin_windows_noise_enabled(void) {
+  EdrWindowsEventFilterConfig cfg;
+  snapshot_event_filter_cfg(&cfg);
+  return (cfg.enabled && !cfg.disable_builtin_windows_noise) ? 1 : 0;
+}
+
+int edr_windows_event_policy_powershell_startup_cache_noise_enabled(void) {
+  EdrWindowsEventFilterConfig cfg;
+  snapshot_event_filter_cfg(&cfg);
+  return (cfg.enabled && !cfg.disable_powershell_startup_cache_noise) ? 1 : 0;
+}
+
+int edr_windows_event_policy_is_noise_excluded(const EdrBehaviorRecord *r) {
+  EdrWindowsEventFilterConfig cfg;
+  if (!r) {
+    return 0;
+  }
+  snapshot_event_filter_cfg(&cfg);
+  return (cfg.enabled && record_is_noise_excluded(r, &cfg)) ? 1 : 0;
+}
+
+int edr_windows_event_policy_is_builtin_system_file_noise(const EdrBehaviorRecord *r) {
+  const char *path;
+  EdrWindowsEventFilterConfig cfg;
+  if (!r || !is_file_event(r->type)) {
+    return 0;
+  }
+  if (record_has_priority_signal(r) || r->pmfe_snapshot[0] ||
+      r->cert_revoked_ancestor || r->collector_evidence_gate[0]) {
+    return 0;
+  }
+  path = r->file_path[0] ? r->file_path : r->exe_path;
+  if (!path || !path[0]) {
+    return 0;
+  }
+  snapshot_event_filter_cfg(&cfg);
+  if (!cfg.enabled || cfg.disable_builtin_windows_noise ||
+      record_is_noise_excluded(r, &cfg)) {
+    return 0;
+  }
+  return match_builtin_system_file_noise(r, path, 1, NULL, NULL);
 }
 
 void edr_windows_event_policy_apply(EdrBehaviorRecord *r) {

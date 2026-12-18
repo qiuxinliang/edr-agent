@@ -85,11 +85,17 @@ typedef struct EdrConfig {
     bool low_value_file_process;
     bool low_value_file_suffix;
     bool temp_xml;
+    bool builtin_windows_noise;
+    bool builtin_registry_noise;
+    bool powershell_startup_cache_noise;
     char low_value_process_names[1024];
     char low_value_suffixes[1024];
     char temp_xml_patterns[1024];
     char agent_internal_patterns[1024];
     char low_value_noise_dirs[1024];
+    char low_value_registry_keys[1024];
+    char noise_exclude_paths[1024];
+    char noise_exclude_processes[1024];
   } event_filter;
 
   EdrEvidenceCachePolicy evidence_cache;

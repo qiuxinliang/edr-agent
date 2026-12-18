@@ -22007,6 +22007,110 @@ static void test_configured_noise_dir_filters_context_facts_and_honors_guardrail
   cleanup_test_sqlite_path(db);
 }
 
+static void test_configurable_noise_toggles_and_self_storage_guard(void) {
+  char db[512], db_dir[512], owner_id[160];
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  cleanup_test_sqlite_path(db);
+  snprintf(db_dir, sizeof(db_dir), "%s", db);
+  char *slash = strrchr(db_dir, '/');
+  if (!slash) slash = strrchr(db_dir, '\\');
+  assert(slash != NULL);
+  *slash = '\0';
+
+  test_setenv("EDR_EVIDENCE_CONTEXT_WINDOW_S", "120");
+  edr_pt_cache_init();
+  assert(edr_local_evidence_cache_open(db, 32u, 24u) == 0);
+
+  struct timespec now_ts;
+  assert(timespec_get(&now_ts, TIME_UTC) == TIME_UTC);
+  int64_t t0 = (int64_t)now_ts.tv_sec * 1000000000LL;
+  assert(put_generation(8941u, 500u, "powershell.exe", "powershell.exe",
+                        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+                        "cmd.exe", (uint64_t)t0 - 1000000000ULL, 89411u) == 0);
+
+  EdrBehaviorRecord owner;
+  init_record(&owner, EDR_EVENT_NET_CONNECT);
+  snprintf(owner.tenant_id, sizeof(owner.tenant_id), "t-cfg-toggle");
+  snprintf(owner.endpoint_id, sizeof(owner.endpoint_id), "ep-cfg-toggle");
+  snprintf(owner.event_id, sizeof(owner.event_id), "toggle-owner");
+  owner.pid = 8941u;
+  owner.ppid = 500u;
+  owner.priority = 1u;
+  owner.event_time_ns = t0;
+  set_record_generation(&owner, 89411u);
+  snprintf(owner.process_name, sizeof(owner.process_name), "powershell.exe");
+  snprintf(owner.net_dst, sizeof(owner.net_dst), "10.0.0.10");
+  owner.net_dport = 445u;
+  edr_local_evidence_cache_record_behavior(&owner);
+  sqlite_candidate_id_for_source_event(db, owner.event_id, owner_id, sizeof(owner_id));
+
+  /* Disable powershell_startup_cache_noise & builtin_windows_noise and exclude db_dir:
+   * 1) StartupProfileData-NonInteractive is preserved even under gen_elevated=1.
+   * 2) OneDrive internal state noise is preserved when builtin_windows_noise=0.
+   * 3) Agent self-storage write STILL stays protected against infinite feedback! */
+  EdrWindowsEventFilterConfig cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.enabled = 1u;
+  cfg.low_value_file_process = 1u;
+  cfg.low_value_file_suffix = 1u;
+  cfg.temp_xml = 1u;
+  cfg.disable_builtin_windows_noise = 1u;
+  cfg.disable_powershell_startup_cache_noise = 1u;
+  snprintf(cfg.noise_exclude_paths, sizeof(cfg.noise_exclude_paths), "%s/", db_dir);
+  edr_windows_event_policy_configure(&cfg);
+
+  edr_local_evidence_cache_elevate_generation(
+      owner.pid, owner.process_start_key, owner.process_creation_filetime_100ns, t0);
+
+  EdrBehaviorRecord ev;
+  init_record(&ev, EDR_EVENT_FILE_WRITE);
+  snprintf(ev.tenant_id, sizeof(ev.tenant_id), "t-cfg-toggle");
+  snprintf(ev.endpoint_id, sizeof(ev.endpoint_id), "ep-cfg-toggle");
+  ev.pid = owner.pid;
+  ev.ppid = owner.ppid;
+  ev.priority = 1u;
+  set_record_generation(&ev, 89411u);
+  snprintf(ev.process_name, sizeof(ev.process_name), "powershell.exe");
+  snprintf(ev.event_id, sizeof(ev.event_id), "toggle-startup-kept");
+  ev.event_time_ns = t0 + 100000000LL;
+  snprintf(ev.file_path, sizeof(ev.file_path),
+           "C:\\WINDOWS\\system32\\config\\systemprofile\\AppData\\Local\\Microsoft\\Windows\\PowerShell\\StartupProfileData-NonInteractive");
+  edr_local_evidence_cache_record_behavior(&ev);
+  assert(sqlite_post_artifact_count(db, owner_id, "toggle-startup-kept") == 1u);
+
+  snprintf(ev.event_id, sizeof(ev.event_id), "toggle-onedrive-kept");
+  ev.event_time_ns = t0 + 200000000LL;
+  snprintf(ev.process_name, sizeof(ev.process_name), "OneDrive.exe");
+  snprintf(ev.file_path, sizeof(ev.file_path),
+           "C:\\Users\\alice\\AppData\\Local\\Microsoft\\OneDrive\\logs\\SyncDiagnostics.log");
+  edr_local_evidence_cache_record_behavior(&ev);
+  assert(sqlite_post_artifact_count(db, owner_id, "toggle-onedrive-kept") == 1u);
+
+  /* Self-storage write under current PID cannot be bypassed by noise_exclude_paths or disable_builtin_windows_noise. */
+#ifdef _WIN32
+  uint32_t self_pid = (uint32_t)GetCurrentProcessId();
+#else
+  uint32_t self_pid = (uint32_t)getpid();
+#endif
+  ev.pid = self_pid;
+  snprintf(ev.process_name, sizeof(ev.process_name), "FDSensor.exe");
+  snprintf(ev.event_id, sizeof(ev.event_id), "toggle-self-write-blocked");
+  ev.event_time_ns = t0 + 300000000LL;
+  snprintf(ev.file_path, sizeof(ev.file_path), "%s/local_evidence_cache.db-wal", db_dir);
+  assert(edr_local_evidence_cache_is_candidate(&ev) == 0);
+  EdrEvidenceCacheStatus st_before, st_after;
+  edr_local_evidence_cache_get_status(&st_before);
+  edr_local_evidence_cache_record_behavior(&ev);
+  edr_local_evidence_cache_get_status(&st_after);
+  assert(st_after.records_skipped == st_before.records_skipped + 1u);
+  assert(st_after.hot_ring_ingested == st_before.hot_ring_ingested);
+
+  edr_windows_event_policy_configure(NULL);
+  edr_local_evidence_cache_close();
+  edr_pt_cache_shutdown();
+  cleanup_test_sqlite_path(db);
+}
+
 static void test_post_file_dedup_per_candidate_and_ransom_guard(void) {
   char db[512], cand_a[160], cand_b[160];
   assert(make_test_sqlite_path(db, sizeof(db)) == 0);
@@ -22847,6 +22951,7 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("context", test_net_connect_empty_actor_target_rejected_auth_login_preserved());
   RUN_CACHE_CASE("context", test_ordinary_history_skips_low_value_noise_keeps_driver_write());
   RUN_CACHE_CASE("context", test_configured_noise_dir_filters_context_facts_and_honors_guardrails());
+  RUN_CACHE_CASE("context", test_configurable_noise_toggles_and_self_storage_guard());
 #endif
   RUN_CACHE_CASE("context", test_rtq_signed_scope_and_legacy_aliases());
   RUN_CACHE_CASE("context", test_file_sha256_query_uses_file_evidence_cache());

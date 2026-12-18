@@ -1156,6 +1156,126 @@ static void test_configured_noise_dir_helper_and_concurrency(void) {
   edr_windows_event_policy_configure(NULL);
 }
 
+static void test_zero_init_cfg_preserves_builtin_filters(void) {
+  EdrWindowsEventFilterConfig cfg;
+  EdrBehaviorRecord r;
+  EdrWindowsEventPolicy p;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.enabled = 1u;
+  cfg.low_value_file_process = 1u;
+  cfg.low_value_file_suffix = 1u;
+  cfg.temp_xml = 1u;
+  edr_windows_event_policy_configure(&cfg);
+
+  assert(edr_windows_event_policy_builtin_windows_noise_enabled() == 1);
+  assert(edr_windows_event_policy_powershell_startup_cache_noise_enabled() == 1);
+
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  snprintf(r.process_name, sizeof(r.process_name), "app.exe");
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Windows\\Prefetch\\NOTEPAD.EXE-1234.pf");
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(p.noisy == 1u);
+
+  init_record(&r, EDR_EVENT_REG_SET_VALUE);
+  snprintf(r.reg_key_path, sizeof(r.reg_key_path),
+           "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\RunMRU");
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(p.noisy == 1u);
+
+  edr_windows_event_policy_configure(NULL);
+}
+
+static void test_builtin_toggles_registry_keys_and_exclusions(void) {
+  EdrWindowsEventFilterConfig cfg;
+  EdrBehaviorRecord r;
+  EdrWindowsEventPolicy p;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.enabled = 1u;
+  cfg.low_value_file_process = 1u;
+  cfg.low_value_file_suffix = 1u;
+  cfg.temp_xml = 1u;
+  cfg.disable_builtin_windows_noise = 1u;
+  cfg.disable_builtin_registry_noise = 1u;
+  snprintf(cfg.low_value_noise_dirs, sizeof(cfg.low_value_noise_dirs),
+           "\\appdata\\local\\vendor\\cache\\");
+  snprintf(cfg.low_value_registry_keys, sizeof(cfg.low_value_registry_keys),
+           "\\software\\vendor\\app\\cache\\, \\software\\microsoft\\windows\\currentversion\\, "
+           "\\system\\currentcontrolset\\control\\, \\software\\microsoft\\windows\\currentversion\\run, "
+           "\\control\\lsa, *");
+  edr_windows_event_policy_configure(&cfg);
+
+  assert(edr_windows_event_policy_builtin_windows_noise_enabled() == 0);
+
+  /* Built-in Windows noise dir no longer marked noisy, but configured dir still is. */
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  snprintf(r.process_name, sizeof(r.process_name), "app.exe");
+  snprintf(r.file_path, sizeof(r.file_path), "C:\\Windows\\Prefetch\\NOTEPAD.EXE-1234.pf");
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(p.noisy == 0u && p.suspicious == 0u);
+
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Users\\alice\\AppData\\Local\\Vendor\\Cache\\state.db");
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(p.noisy == 1u);
+
+  /* Built-in registry noise no longer noisy when disabled. */
+  init_record(&r, EDR_EVENT_REG_SET_VALUE);
+  snprintf(r.reg_key_path, sizeof(r.reg_key_path),
+           "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\RunMRU");
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(p.noisy == 0u && p.suspicious == 0u);
+
+  /* Custom concrete low_value_registry_keys works; broad parent prefixes / protected roots rejected fail-closed. */
+  snprintf(r.reg_key_path, sizeof(r.reg_key_path),
+           "HKLM\\Software\\Vendor\\App\\Cache\\Telemetry");
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(p.noisy == 1u && strcmp(p.reason, "configured_low_value_registry_key") == 0);
+
+  snprintf(r.reg_key_path, sizeof(r.reg_key_path),
+           "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\ShellServiceObjectDelayLoad");
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(p.noisy == 0u);
+
+  snprintf(r.reg_key_path, sizeof(r.reg_key_path),
+           "HKLM\\System\\CurrentControlSet\\Control\\SecurityProviders\\WDigest");
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(p.noisy == 0u);
+
+  /* noise_exclude_paths & noise_exclude_processes exempt from ALL noise filtering without escalating to suspicious. */
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.enabled = 1u;
+  cfg.low_value_file_process = 1u;
+  cfg.low_value_file_suffix = 1u;
+  cfg.temp_xml = 1u;
+  snprintf(cfg.noise_exclude_paths, sizeof(cfg.noise_exclude_paths),
+           "\\prefetch\\, \\software\\vendor\\watch\\, \\, C:\\");
+  snprintf(cfg.noise_exclude_processes, sizeof(cfg.noise_exclude_processes),
+           "svchost.exe, app*, a\\b");
+  edr_windows_event_policy_configure(&cfg);
+
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  snprintf(r.process_name, sizeof(r.process_name), "app.exe");
+  snprintf(r.file_path, sizeof(r.file_path), "C:\\Windows\\Prefetch\\CUSTOM.EXE-1.pf");
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(p.noisy == 0u && p.suspicious == 0u);
+
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  snprintf(r.process_name, sizeof(r.process_name), "svchost.exe");
+  snprintf(r.file_path, sizeof(r.file_path), "C:\\Data\\ordinary.tmp");
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(p.noisy == 0u && p.suspicious == 0u);
+
+  /* Wildcards / bare root tokens are ignored, so non-matching svchost vs other processes still filtered. */
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  snprintf(r.process_name, sizeof(r.process_name), "runtimebroker.exe");
+  snprintf(r.file_path, sizeof(r.file_path), "C:\\Data\\ordinary.tmp");
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(p.noisy == 1u);
+
+  edr_windows_event_policy_configure(NULL);
+}
+
 int main(void) {
   edr_windows_event_policy_configure(NULL);
   test_registry_hive_path_boundary();
@@ -1200,6 +1320,8 @@ int main(void) {
   test_configured_low_value_noise_dirs_and_guardrails();
   test_credential_store_anti_bypass_and_browser_self_read();
   test_configured_noise_dir_helper_and_concurrency();
+  test_zero_init_cfg_preserves_builtin_filters();
+  test_builtin_toggles_registry_keys_and_exclusions();
   puts("windows_event_policy ok");
   return 0;
 }
