@@ -47,6 +47,7 @@ static volatile uint64_t s_budget_window_ms;
 static volatile uint64_t s_budget_used;
 static volatile uint64_t s_shadow_used;
 static volatile uint64_t s_script_budget_used;
+static volatile uint64_t s_boost_expires_unix_ms;
 static volatile long s_admit_budget_per_min = EDR_ADAPTIVE_DEFAULT_ADMIT_BUDGET_PER_MIN;
 static volatile long s_script_budget_per_min = EDR_ADAPTIVE_DEFAULT_SCRIPT_BUDGET_PER_MIN;
 static EdrAdaptivePidEntry s_pid_cache[EDR_ADAPTIVE_PID_CACHE];
@@ -417,20 +418,30 @@ void edr_adaptive_collection_configure(const EdrConfig *cfg) {
   long enabled = 1;
   long ttl = 180;
   long minsev = 3;
+  long admit_budget = EDR_ADAPTIVE_DEFAULT_ADMIT_BUDGET_PER_MIN;
+  uint64_t boost_expires_ms = 0u;
   if (cfg) {
     enabled = cfg->collection.adaptive_enabled ? 1 : 0;
     ttl = (long)cfg->collection.adaptive_boost_seconds;
     minsev = (long)cfg->collection.adaptive_min_severity;
+    if (cfg->collection.adaptive_admit_budget_per_min > 0u) {
+      long b = (long)cfg->collection.adaptive_admit_budget_per_min;
+      if (b < 100L) b = 100L;
+      if (b > 6000L) b = 6000L;
+      admit_budget = b;
+    }
+    boost_expires_ms = cfg->collection.boost_expires_at_unix_ms;
   }
   enabled = adaptive_env_bool("EDR_ADAPTIVE_COLLECTION", (int)enabled) ? 1 : 0;
   ttl = adaptive_env_long("EDR_ADAPTIVE_COLLECTION_TTL_S", ttl, 30, 1800);
   minsev = adaptive_env_long("EDR_ADAPTIVE_COLLECTION_MIN_SEVERITY", minsev, 1, 5);
   adaptive_store_long(&s_admit_budget_per_min,
                       adaptive_env_long("EDR_ADAPTIVE_COLLECTION_ADMIT_BUDGET_PER_MIN",
-                                        EDR_ADAPTIVE_DEFAULT_ADMIT_BUDGET_PER_MIN, 0, 100000));
+                                        admit_budget, 0, 100000));
   adaptive_store_long(&s_script_budget_per_min,
                       adaptive_env_long("EDR_ADAPTIVE_COLLECTION_SCRIPT_BUDGET_PER_MIN",
                                         EDR_ADAPTIVE_DEFAULT_SCRIPT_BUDGET_PER_MIN, 0, 100000));
+  adaptive_store64(&s_boost_expires_unix_ms, boost_expires_ms);
   adaptive_store64(&s_budget_window_ms, 0u);
   adaptive_exchange64(&s_budget_used, 0u);
   adaptive_exchange64(&s_script_budget_used, 0u);
@@ -443,10 +454,19 @@ void edr_adaptive_collection_configure(const EdrConfig *cfg) {
   adaptive_store_long(&s_min_severity, minsev);
 }
 
+static int adaptive_cohort_boost_active(void) {
+  uint64_t expires_ms = adaptive_load64(&s_boost_expires_unix_ms);
+  return expires_ms > 0u && adaptive_unix_ms() < expires_ms;
+}
+
 static void adaptive_raise(int severity, const char *rule_id,
                            const EdrLiveProcessGeneration *subject,
                            const EdrLiveProcessGeneration *parent) {
-  if (!adaptive_load_long(&s_enabled) || severity < adaptive_load_long(&s_min_severity)) {
+  long effective_min_severity = adaptive_load_long(&s_min_severity);
+  if (adaptive_cohort_boost_active() && effective_min_severity > 2L) {
+    effective_min_severity = 2L;
+  }
+  if (!adaptive_load_long(&s_enabled) || severity < effective_min_severity) {
     return;
   }
   uint64_t now = adaptive_monotonic_ms();
@@ -490,7 +510,8 @@ int edr_adaptive_collection_active(void) {
     return 0;
   }
   uint64_t now = adaptive_monotonic_ms();
-  return now <= adaptive_load64(&s_until_ms) || now < adaptive_load64(&s_baseline_until_ms);
+  return now <= adaptive_load64(&s_until_ms) || now < adaptive_load64(&s_baseline_until_ms) ||
+         adaptive_cohort_boost_active();
 }
 
 int edr_adaptive_collection_should_admit_interest(const EdrSensorInterestEvent *event) {
@@ -527,7 +548,7 @@ int edr_adaptive_collection_should_admit_interest(const EdrSensorInterestEvent *
       default: break;
     }
   }
-  if (now > adaptive_load64(&s_until_ms)) return 0;
+  if (now > adaptive_load64(&s_until_ms) && !adaptive_cohort_boost_active()) return 0;
   if (!pid_hit &&
       !(event->type == EDR_EVENT_NET_CONNECT || event->type == EDR_EVENT_NET_LISTEN ||
         event->type == EDR_EVENT_NET_DNS_QUERY || event->type == EDR_EVENT_NET_TLS_HANDSHAKE) &&
@@ -632,6 +653,20 @@ void edr_adaptive_collection_get_status(EdrAdaptiveCollectionStatus *out_status)
   out_status->last_boost_unix_ms = adaptive_load64(&s_last_boost_unix_ms);
   if (out_status->active && until > now) {
     out_status->remaining_s = (uint32_t)((until - now + 999ULL) / 1000ULL);
+  }
+  {
+    uint64_t unix_now = adaptive_unix_ms();
+    uint64_t boost_exp = adaptive_load64(&s_boost_expires_unix_ms);
+    if (adaptive_load_long(&s_enabled) && boost_exp > unix_now) {
+      uint32_t boost_rem_s = (uint32_t)((boost_exp - unix_now + 999ULL) / 1000ULL);
+      out_status->active = 1;
+      if (boost_rem_s > out_status->remaining_s) {
+        out_status->remaining_s = boost_rem_s;
+      }
+      if (out_status->min_severity > 2u) {
+        out_status->min_severity = 2u;
+      }
+    }
   }
   snprintf(out_status->last_rule_id, sizeof(out_status->last_rule_id), "%s", s_last_rule_id);
   GENERATION_UNLOCK();

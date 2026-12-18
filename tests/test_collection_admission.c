@@ -6,6 +6,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 void edr_correlation_observe_interest(const EdrSensorInterestEvent *ev) {
   (void)ev;
@@ -409,6 +410,34 @@ static void test_baseline_collection_stays_local(void) {
   assert(!edr_adaptive_collection_active());
 }
 
+static void test_combat_boost_ttl_and_budget(void) {
+  EdrConfig cfg = adaptive_config(1);
+  test_now_ms += 120000u;
+  cfg.collection.adaptive_min_severity = 4u;
+  cfg.collection.adaptive_admit_budget_per_min = 100u;
+  cfg.collection.boost_expires_at_unix_ms = ((uint64_t)time(NULL) + 120ULL) * 1000ULL;
+  edr_adaptive_collection_configure(&cfg);
+  assert(edr_adaptive_collection_active());
+  EdrAdaptiveCollectionStatus st;
+  edr_adaptive_collection_get_status(&st);
+  assert(st.active == 1 && st.min_severity <= 2u && st.remaining_s >= 100u);
+
+  /* During active cohort boost, severity=2 alert temporarily lowers threshold and admits script/network. */
+  EdrBehaviorRecord r;
+  set_generation(&r, 551, 0);
+  edr_adaptive_collection_raise(2, "combat-sev2", &r);
+  EdrSensorInterestEvent net = event_of(EDR_EVENT_NET_CONNECT, 551, 0, "powershell.exe", "");
+  assert(edr_adaptive_collection_should_admit_interest(&net));
+
+  /* Expired boost_expires_at_unix_ms cleanly reverts to min_severity=4 and inactive baseline. */
+  test_now_ms += 240000u;
+  cfg.collection.boost_expires_at_unix_ms = 1ULL;
+  edr_adaptive_collection_configure(&cfg);
+  assert(!edr_adaptive_collection_active());
+  edr_adaptive_collection_raise(3, "below-minsev4", &r);
+  assert(!edr_adaptive_collection_should_admit_interest(&net));
+}
+
 int main(void) {
   test_baseline_collection_stays_local();
   test_adaptive_requires_boosted_process_tree();
@@ -420,6 +449,7 @@ int main(void) {
   test_adaptive_record_rejects_unrepresentable_interest_field();
   test_sensor_interest_fails_full_without_verified_p0_binding();
   test_file_regex_requires_full_event_type_admission();
+  test_combat_boost_ttl_and_budget();
   puts("collection_admission ok");
   return 0;
 }

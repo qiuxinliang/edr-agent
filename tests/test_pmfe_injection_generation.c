@@ -13,10 +13,25 @@
 
 uint64_t edr_monotonic_ns(void) { return UINT64_C(20000000000); }
 static unsigned emitted;
-static int threshold_fixture;
+static const char *expected_rule_id = "R-CORR-INJECT-C2-001";
+static const char *expected_kind = "sequence";
+static double expected_threshold = 2.0;
+static int expected_chain_len = 2;
+static unsigned adaptive_raises;
+static char last_raised_rule[64];
+static uint64_t last_raised_start_key;
+
+static void record_adaptive_raise(int severity, const char *rule_id,
+                                  const EdrLiveProcessGeneration *gen) {
+  assert(severity >= 3);
+  assert(gen && gen->pid > 0 && gen->process_start_key > 0);
+  adaptive_raises++;
+  snprintf(last_raised_rule, sizeof(last_raised_rule), "%s", rule_id ? rule_id : "");
+  last_raised_start_key = gen->process_start_key;
+}
+
 void edr_behavior_alert_emit_to_batch(const AVEBehaviorAlert *alert) {
-  assert(strstr(alert->user_subject_json, threshold_fixture ?
-                "R-CORR-THRESHOLD-ONE" : "R-CORR-INJECT-C2-001") != NULL);
+  assert(strstr(alert->user_subject_json, expected_rule_id) != NULL);
   cJSON *subject = cJSON_ParseWithOpts(alert->user_subject_json, NULL, 1);
   const cJSON *basis = cJSON_GetObjectItemCaseSensitive(subject, "evaluation_basis");
   const cJSON *owner = cJSON_GetObjectItemCaseSensitive(basis, "owner");
@@ -29,14 +44,13 @@ void edr_behavior_alert_emit_to_batch(const AVEBehaviorAlert *alert) {
   char expected_time[32];
   snprintf(expected_time, sizeof(expected_time), "%lld", (long long)alert->timestamp_ns);
   assert(cJSON_IsString(owner) && strcmp(owner->valuestring, "correlation_engine") == 0);
-  assert(cJSON_IsString(kind) && strcmp(kind->valuestring,
-                                      threshold_fixture ? "threshold" : "sequence") == 0);
+  assert(cJSON_IsString(kind) && strcmp(kind->valuestring, expected_kind) == 0);
   assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(basis, "predicate_matched")));
-  assert(cJSON_IsNumber(threshold) && threshold->valuedouble == (threshold_fixture ? 1.0 : 2.0));
-  assert(cJSON_IsNumber(matched) && matched->valuedouble == (threshold_fixture ? 1.0 : 2.0));
+  assert(cJSON_IsNumber(threshold) && threshold->valuedouble == expected_threshold);
+  assert(cJSON_IsNumber(matched) && matched->valuedouble == expected_threshold);
   assert(cJSON_IsNumber(pid) && pid->valuedouble == alert->pid);
   assert(cJSON_IsString(timestamp) && strcmp(timestamp->valuestring, expected_time) == 0);
-  assert(cJSON_IsArray(chain) && cJSON_GetArraySize(chain) == (threshold_fixture ? 1 : 2));
+  assert(cJSON_IsArray(chain) && cJSON_GetArraySize(chain) == expected_chain_len);
   assert(cJSON_IsString(cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(chain, 0), "event_time_ns")));
   cJSON_Delete(subject);
   emitted++;
@@ -63,7 +77,10 @@ static void verify_single_event_threshold_match(void) {
       "\"window_ms\":10000,\"th_event_type\":20,\"th_distinct\":false,\"th_threshold\":1}]}";
   assert(fwrite(rules, 1, sizeof(rules) - 1u, file) == sizeof(rules) - 1u);
   assert(fclose(file) == 0);
-  threshold_fixture = 1;
+  expected_rule_id = "R-CORR-THRESHOLD-ONE";
+  expected_kind = "threshold";
+  expected_threshold = 1.0;
+  expected_chain_len = 1;
   edr_correlation_reload();
   EdrSensorInterestEvent interest = {0};
   interest.type = EDR_EVENT_NET_CONNECT;
@@ -72,13 +89,83 @@ static void verify_single_event_threshold_match(void) {
   unsigned before = emitted;
   edr_correlation_observe_interest(&interest);
   assert(emitted == before + 1u);
-  threshold_fixture = 0;
+  expected_rule_id = "R-CORR-INJECT-C2-001";
+  expected_kind = "sequence";
+  expected_threshold = 2.0;
+  expected_chain_len = 2;
 #ifdef _WIN32
   assert(_putenv_s("EDR_CORRELATION_RULES_PATH", "") == 0);
 #else
   assert(unsetenv("EDR_CORRELATION_RULES_PATH") == 0);
 #endif
   assert(remove(path) == 0);
+}
+
+static void verify_script_portscan_and_beacon_rules(void) {
+  edr_correlation_configure(1, 1);
+  edr_correlation_set_adaptive_raise_fn(record_adaptive_raise);
+  edr_correlation_reload();
+  unsigned before_emit = emitted;
+  unsigned before_raise = adaptive_raises;
+
+  /* Benign chrome.exe probing 6 ports must NOT trigger R-CORR-SCAN-SCRIPT-001. */
+  EdrSensorInterestEvent benign = {0};
+  benign.type = EDR_EVENT_NET_CONNECT;
+  benign.pid = 7101u;
+  benign.process_start_key = 9001u;
+  benign.process_creation_filetime_100ns = UINT64_C(134348800000000000);
+  snprintf(benign.process_name, sizeof(benign.process_name), "%s", "chrome.exe");
+  snprintf(benign.remote_ip, sizeof(benign.remote_ip), "%s", "93.184.216.34");
+  for (uint32_t p = 8000u; p < 8006u; p++) {
+    benign.remote_port = p;
+    edr_correlation_observe_interest(&benign);
+  }
+  assert(emitted == before_emit);
+
+  /* powershell.exe connecting to 6 distinct ports fires R-CORR-SCAN-SCRIPT-001 (T1046)
+   * and raises generation-bound adaptive collection. */
+  expected_rule_id = "R-CORR-SCAN-SCRIPT-001";
+  expected_kind = "threshold";
+  expected_threshold = 6.0;
+  expected_chain_len = 6;
+  EdrSensorInterestEvent scan = benign;
+  scan.pid = 7102u;
+  scan.process_start_key = 9002u;
+  snprintf(scan.process_name, sizeof(scan.process_name), "%s", "powershell.exe");
+  for (uint32_t p = 9001u; p <= 9006u; p++) {
+    scan.remote_port = p;
+    edr_correlation_observe_interest(&scan);
+  }
+  assert(emitted == before_emit + 1u);
+  assert(adaptive_raises == before_raise + 1u);
+  assert(strcmp(last_raised_rule, "R-CORR-SCAN-SCRIPT-001") == 0);
+  assert(last_raised_start_key == 9002u);
+
+  /* powershell.exe connecting 4 times to the same (remote_ip, remote_port) fires
+   * R-CORR-BEACON-001 (T1071.001). */
+  expected_rule_id = "R-CORR-BEACON-001";
+  expected_kind = "threshold";
+  expected_threshold = 4.0;
+  expected_chain_len = 4;
+  EdrSensorInterestEvent beacon = benign;
+  beacon.pid = 7103u;
+  beacon.process_start_key = 9003u;
+  snprintf(beacon.process_name, sizeof(beacon.process_name), "%s", "pwsh.exe");
+  snprintf(beacon.remote_ip, sizeof(beacon.remote_ip), "%s", "203.0.113.55");
+  beacon.remote_port = 8443u;
+  for (int i = 0; i < 4; i++) {
+    edr_correlation_observe_interest(&beacon);
+  }
+  assert(emitted == before_emit + 2u);
+  assert(adaptive_raises == before_raise + 2u);
+  assert(strcmp(last_raised_rule, "R-CORR-BEACON-001") == 0);
+  assert(last_raised_start_key == 9003u);
+
+  edr_correlation_set_adaptive_raise_fn(NULL);
+  expected_rule_id = "R-CORR-INJECT-C2-001";
+  expected_kind = "sequence";
+  expected_threshold = 2.0;
+  expected_chain_len = 2;
 }
 
 static void verify_syscall_outcomes_do_not_seed_injection_sequences(void) {
@@ -144,5 +231,6 @@ int main(void) {
   assert(!edr_correlation_latest_injection(NULL, 14 * second, 2 * second, &observation));
   verify_syscall_outcomes_do_not_seed_injection_sequences();
   verify_single_event_threshold_match();
+  verify_script_portscan_and_beacon_rules();
   return 0;
 }

@@ -2059,7 +2059,8 @@ static void process_ready_record(EdrBehaviorRecord br, const EdrEventSlot *slot,
   int local_forensics_dispatched = edr_command_dispatch_recommended_forensics(&br);
   edr_validation_trace_event(&br, "local_consumers", "dispatched");
   if (!edr_local_evidence_cache_is_candidate(&br) && !pmfe_associated &&
-      !edr_behavior_linux_syscall_reportable(&br)) {
+      !edr_behavior_linux_syscall_reportable(&br) &&
+      !edr_preprocess_high_signal_network_context_match(&br, &dd)) {
     edr_p0_rule_observe_validation_stage(&br, "telemetry_disposition", "not_retention_candidate");
     return;
   }

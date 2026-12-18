@@ -25,6 +25,7 @@ typedef struct {
   char parent_process_name[256];
   char path[1024];
   char registry_path[1024];
+  char remote_ip[64];
 } EdrSensorInterestEvent;
 
 typedef struct {

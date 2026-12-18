@@ -295,6 +295,67 @@ static void test_uncombined_tool_file_upload(void) {
   assert(edr_preprocess_upload_admit(&r, &d, 1, 0));
 }
 
+static int test_adaptive_network_admit(const EdrBehaviorRecord *r) {
+  return r && r->pid == 88002u && r->process_start_key == 555u;
+}
+
+static void test_narrow_high_signal_network_context_admission(void) {
+  EdrBehaviorRecord r = {0};
+  EdrDetectionDecision d = {0};
+  strcpy(d.selection_action, "local_only");
+  r.type = EDR_EVENT_NET_CONNECT;
+  r.priority = 2u;
+  r.pid = 88001u;
+  r.process_start_key = 444u;
+  r.process_creation_filetime_100ns = 134348800000000000ull;
+  r.event_time_ns = INT64_C(1700000000000000000);
+  strcpy(r.event_id, "net-benign-443");
+  strcpy(r.process_name, "chrome.exe");
+  strcpy(r.net_dst, "93.184.216.34");
+  r.net_dport = 443u;
+  allow = 1;
+  assert(!edr_preprocess_admit_telemetry(&r, &d));
+  assert(!edr_preprocess_upload_admit(&r, &d, 1, 0));
+
+  /* Script/LOLBin local_only network_connect is admitted, but throttled within 10s per (pid_gen, dst, port). */
+  strcpy(r.process_name, "powershell.exe");
+  strcpy(r.event_id, "net-ps-beacon-1");
+  assert(edr_preprocess_admit_telemetry(&r, &d));
+  assert(edr_preprocess_upload_admit(&r, &d, 1, 0));
+  r.event_time_ns += INT64_C(2000000000); /* +2s -> throttled */
+  assert(!edr_preprocess_upload_admit(&r, &d, 1, 0));
+  r.event_time_ns += INT64_C(9000000000); /* +11s total -> allowed again */
+  assert(edr_preprocess_upload_admit(&r, &d, 1, 0));
+
+  /* Distinct destination ports bypass per-target cadence throttle for multi-port scan correlation. */
+  for (uint32_t port = 9101u; port <= 9106u; port++) {
+    r.net_dport = port;
+    assert(edr_preprocess_upload_admit(&r, &d, 1, 0));
+  }
+
+  /* High-risk lateral ports and IMDS metadata IP are admitted even for non-script processes. */
+  strcpy(r.process_name, "custom.exe");
+  strcpy(r.net_dst, "10.0.0.25");
+  r.net_dport = 445u;
+  assert(edr_preprocess_admit_telemetry(&r, &d));
+  assert(edr_preprocess_upload_admit(&r, &d, 1, 0));
+
+  /* Drop/suppress flags are never bypassed. */
+  d.suppress = 1u;
+  assert(!edr_preprocess_admit_telemetry(&r, &d));
+  d.suppress = 0u;
+
+  /* Generation-bound adaptive predicate admits non-script PID only with full generation. */
+  edr_preprocess_set_adaptive_network_admit_fn(test_adaptive_network_admit);
+  r.pid = 88002u;
+  r.process_start_key = 555u;
+  r.net_dport = 8080u;
+  assert(edr_preprocess_admit_telemetry(&r, &d));
+  r.process_start_key = 0u;
+  assert(!edr_preprocess_admit_telemetry(&r, &d));
+  edr_preprocess_set_adaptive_network_admit_fn(NULL);
+}
+
 int main(void) {
   EdrBehaviorRecord r = {0};
   EdrDetectionDecision d = {0};
@@ -479,5 +540,6 @@ int main(void) {
   test_uncombined_tool_file_upload();
   test_proven_baseline_read_stays_local();
   test_priority_does_not_create_detection_authority();
+  test_narrow_high_signal_network_context_admission();
   return 0;
 }

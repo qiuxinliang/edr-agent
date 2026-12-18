@@ -30,6 +30,11 @@ int edr_correlation_enabled(void);
 /** Apply product policy without requiring process-level environment changes. */
 void edr_correlation_configure(int enabled, int inject_feedback_enabled);
 
+/** Register an optional generation-aware adaptive boost callback when a rule fires. */
+typedef void (*EdrCorrelationAdaptiveRaiseFn)(int severity, const char *rule_id,
+                                              const EdrLiveProcessGeneration *generation);
+void edr_correlation_set_adaptive_raise_fn(EdrCorrelationAdaptiveRaiseFn fn);
+
 /** Whether AVE injection/credential verdicts may be fed into correlation. */
 int edr_correlation_inject_feedback_enabled(void);
 

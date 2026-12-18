@@ -13,6 +13,16 @@ struct EdrDetectionDecision;
 void edr_preprocess_project_registry_pilot_egress(EdrBehaviorRecord *record);
 #endif
 
+/* Optional adaptive-collection record predicate wired by runtime startup. */
+typedef int (*EdrPreprocessAdaptiveRecordFn)(const EdrBehaviorRecord *record);
+void edr_preprocess_set_adaptive_network_admit_fn(EdrPreprocessAdaptiveRecordFn fn);
+
+/* Narrow-scope high-signal network_connect context gate (adaptive generation,
+ * script/LOLBin process, or high-risk lateral/IMDS target; never overrides drops). */
+int edr_preprocess_high_signal_network_context_match(
+    const EdrBehaviorRecord *record,
+    const struct EdrDetectionDecision *decision);
+
 /* Evidence owner sees every evaluated record, independent of upload selection
  * and deduplication. Returns nonzero only for telemetry admission. */
 int edr_preprocess_admit_telemetry(const EdrBehaviorRecord *record,

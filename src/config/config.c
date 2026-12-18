@@ -794,6 +794,18 @@ static void load_collection(toml_table_t *t, EdrConfig *cfg) {
       cfg->collection.adaptive_min_severity = (uint32_t)d.u.i;
     }
   }
+  {
+    toml_datum_t d = toml_int_in(t, "adaptive_admit_budget_per_min");
+    if (d.ok && d.u.i >= 0 && d.u.i <= 0x7fffffffLL) {
+      cfg->collection.adaptive_admit_budget_per_min = (uint32_t)d.u.i;
+    }
+  }
+  {
+    toml_datum_t d = toml_int_in(t, "boost_expires_at_unix_ms");
+    if (d.ok && d.u.i >= 0) {
+      cfg->collection.boost_expires_at_unix_ms = (uint64_t)d.u.i;
+    }
+  }
 }
 
 static void load_event_filter(toml_table_t *t, EdrConfig *cfg) {
@@ -2352,6 +2364,8 @@ void edr_config_apply_defaults(EdrConfig *cfg) {
   cfg->collection.adaptive_enabled = true;
   cfg->collection.adaptive_boost_seconds = 180u;
   cfg->collection.adaptive_min_severity = 3u;
+  cfg->collection.adaptive_admit_budget_per_min = 1200u;
+  cfg->collection.boost_expires_at_unix_ms = 0u;
 
   cfg->event_filter.enabled = true;
   snprintf(cfg->event_filter.version, sizeof(cfg->event_filter.version), "%s",
@@ -3466,6 +3480,8 @@ static const PolicyField policy_fields[] = {
   POLICY_FIELD("collection", "adaptive_enabled", collection.adaptive_enabled, BOOL),
   POLICY_FIELD("collection", "adaptive_boost_seconds", collection.adaptive_boost_seconds, U32),
   POLICY_FIELD("collection", "adaptive_min_severity", collection.adaptive_min_severity, U32),
+  POLICY_FIELD("collection", "adaptive_admit_budget_per_min", collection.adaptive_admit_budget_per_min, U32),
+  POLICY_FIELD("collection", "boost_expires_at_unix_ms", collection.boost_expires_at_unix_ms, U64),
   POLICY_FIELD("linux_collectors", "inotify_enabled", linux_collectors.inotify, OPTIONAL_BOOL),
   POLICY_FIELD("linux_collectors", "auditd_enabled", linux_collectors.auditd, OPTIONAL_BOOL),
   POLICY_FIELD("linux_collectors", "ebpf_enabled", linux_collectors.ebpf, OPTIONAL_BOOL),

@@ -13,6 +13,124 @@ static _Atomic uint64_t s_baseline_rename_upload_skipped;
 static _Atomic uint64_t s_baseline_file_upload_skipped;
 static _Atomic uint64_t s_baseline_process_upload_skipped;
 static _Atomic uint64_t s_baseline_registry_upload_skipped;
+static _Atomic uint64_t s_baseline_network_upload_skipped;
+static EdrPreprocessAdaptiveRecordFn s_adaptive_network_admit_fn;
+
+#define EDR_NET_CONTEXT_CADENCE_CAP 256u
+#define EDR_NET_CONTEXT_CADENCE_NS INT64_C(10000000000)
+
+typedef struct {
+  uint8_t used;
+  uint32_t pid;
+  uint64_t process_start_key;
+  uint16_t net_dport;
+  char net_dst[64];
+  int64_t last_emit_ns;
+} EdrNetCadenceEntry;
+
+static EdrNetCadenceEntry s_net_cadence[EDR_NET_CONTEXT_CADENCE_CAP];
+static uint32_t s_net_cadence_next;
+
+void edr_preprocess_set_adaptive_network_admit_fn(EdrPreprocessAdaptiveRecordFn fn) {
+  s_adaptive_network_admit_fn = fn;
+}
+
+static const char *admit_basename(const char *s) {
+  const char *last = s ? s : "";
+  if (!s) return "";
+  for (const char *p = s; *p; ++p) {
+    if (*p == '\\' || *p == '/') last = p + 1;
+  }
+  return last;
+}
+
+static int admit_ascii_eq_ci(const char *a, const char *b) {
+  if (!a || !b) return 0;
+  while (*a && *b) {
+    char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a - 'A' + 'a') : *a;
+    char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b - 'A' + 'a') : *b;
+    if (ca != cb) return 0;
+    ++a;
+    ++b;
+  }
+  return *a == '\0' && *b == '\0';
+}
+
+static int is_script_or_lolbin_proc(const char *proc) {
+  static const char *const procs[] = {
+      "powershell.exe", "pwsh.exe", "cmd.exe", "wscript.exe", "cscript.exe",
+      "mshta.exe", "python.exe", "python3.exe", "certutil.exe", "rundll32.exe",
+      "regsvr32.exe", "curl.exe",
+  };
+  const char *base = admit_basename(proc);
+  if (!base[0]) return 0;
+  for (size_t i = 0; i < sizeof(procs) / sizeof(procs[0]); ++i) {
+    if (admit_ascii_eq_ci(base, procs[i])) return 1;
+  }
+  return 0;
+}
+
+static int is_high_risk_network_target(const char *dst, uint32_t port) {
+  if (dst && strcmp(dst, "169.254.169.254") == 0) return 1;
+  switch (port) {
+    case 135u:
+    case 389u:
+    case 445u:
+    case 636u:
+    case 3389u:
+    case 5985u:
+    case 5986u:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+int edr_preprocess_high_signal_network_context_match(
+    const EdrBehaviorRecord *record, const EdrDetectionDecision *decision) {
+  if (!record || !decision || record->type != EDR_EVENT_NET_CONNECT) return 0;
+  if (!record->net_dst[0] || record->net_dport == 0u) return 0;
+  if (decision->drop || decision->suppress) return 0;
+  if (s_adaptive_network_admit_fn && record->pid && record->process_start_key &&
+      record->process_creation_filetime_100ns && s_adaptive_network_admit_fn(record)) {
+    return 1;
+  }
+  if (is_script_or_lolbin_proc(record->process_name)) return 1;
+  return is_high_risk_network_target(record->net_dst, record->net_dport);
+}
+
+static int network_context_cadence_allow(const EdrBehaviorRecord *record) {
+  if (!record || !record->net_dst[0] || record->net_dport == 0u) return 0;
+  const int64_t now_ns = record->event_time_ns;
+  EdrNetCadenceEntry *free_slot = NULL;
+  for (size_t i = 0; i < EDR_NET_CONTEXT_CADENCE_CAP; ++i) {
+    EdrNetCadenceEntry *e = &s_net_cadence[i];
+    if (!e->used) {
+      if (!free_slot) free_slot = e;
+      continue;
+    }
+    if (e->pid == record->pid && e->process_start_key == record->process_start_key &&
+        e->net_dport == (uint16_t)record->net_dport &&
+        strcmp(e->net_dst, record->net_dst) == 0) {
+      if (now_ns > 0 && e->last_emit_ns > 0 && now_ns >= e->last_emit_ns &&
+          now_ns - e->last_emit_ns < EDR_NET_CONTEXT_CADENCE_NS) {
+        return 0;
+      }
+      e->last_emit_ns = now_ns;
+      return 1;
+    }
+  }
+  EdrNetCadenceEntry *dst = free_slot
+      ? free_slot
+      : &s_net_cadence[s_net_cadence_next++ % EDR_NET_CONTEXT_CADENCE_CAP];
+  dst->used = 1u;
+  dst->pid = record->pid;
+  dst->process_start_key = record->process_start_key;
+  dst->net_dport = (uint16_t)record->net_dport;
+  snprintf(dst->net_dst, sizeof(dst->net_dst), "%s", record->net_dst);
+  dst->last_emit_ns = now_ns;
+  return 1;
+}
 
 static int is_uncombined_tool_file(const EdrBehaviorRecord *r,
                                   const EdrDetectionDecision *d) {
@@ -67,7 +185,8 @@ int edr_preprocess_admit_telemetry(const EdrBehaviorRecord *record,
    * local-only decision nor duplicate transport is authority to skip it. */
   edr_local_evidence_cache_record_behavior(record);
   if (decision->drop || (strcmp(decision->selection_action, "local_only") == 0 &&
-                         !decision->p0_miss_local_only))
+                         !decision->p0_miss_local_only &&
+                         !edr_preprocess_high_signal_network_context_match(record, decision)))
     return 0;
   return edr_preprocess_should_emit(record);
 }
@@ -75,6 +194,15 @@ int edr_preprocess_admit_telemetry(const EdrBehaviorRecord *record,
 int edr_preprocess_upload_admit(const EdrBehaviorRecord *record,
                                const EdrDetectionDecision *decision,
                                int p0_proven_miss, int local_forensics_dispatched) {
+  if (record && decision && record->type == EDR_EVENT_NET_CONNECT &&
+      strcmp(decision->selection_action, "local_only") == 0) {
+    if (!edr_preprocess_high_signal_network_context_match(record, decision) ||
+        !network_context_cadence_allow(record)) {
+      atomic_fetch_add_explicit(&s_baseline_network_upload_skipped, 1u, memory_order_relaxed);
+      return 0;
+    }
+    return 1;
+  }
   const int is_process = record && record->type == EDR_EVENT_PROCESS_CREATE;
   const int is_file_read = record && record->type == EDR_EVENT_FILE_READ;
   const int is_registry = record && (record->type == EDR_EVENT_REG_CREATE_KEY ||

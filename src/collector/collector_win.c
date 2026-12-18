@@ -4600,6 +4600,8 @@ static int edr_collector_should_admit_slot(EdrEventSlot *slot,
     network_interest->process_start_key = br.process_start_key;
     network_interest->process_creation_filetime_100ns = br.process_creation_filetime_100ns;
     edr_copy_trunc(network_interest->process_name, sizeof(network_interest->process_name), br.process_name);
+    if (!network_interest->remote_ip[0] && br.net_dst[0])
+      edr_copy_trunc(network_interest->remote_ip, sizeof(network_interest->remote_ip), br.net_dst);
     if (!network_interest->path[0] && br.cmdline[0])
       edr_copy_trunc(network_interest->path, sizeof(network_interest->path), br.cmdline);
     AcquireSRWLockExclusive(&s_sensor_interest_cb_lock);

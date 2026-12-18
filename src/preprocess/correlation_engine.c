@@ -57,6 +57,7 @@ typedef enum {
   CORR_DIM_NONE = 0,   /* 纯计数 */
   CORR_DIM_PORT = 1,   /* 远程端口（SCAN） */
   CORR_DIM_PATH = 2,   /* 文件路径（RANSOM，可按目录归并） */
+  CORR_DIM_TARGET = 3, /* 远程目标 (ip, port)（BEACON） */
 } CorrDimSel;
 
 /* ------------------------------------------------------------ 规则 IR */
@@ -87,6 +88,7 @@ typedef struct {
   uint32_t th_threshold;
   int th_skip_safe_proc;     /* 1=白名单进程（备份/索引/编译器等）不计入，降误报 */
   int th_dns_long_label;     /* 1=仅统计“长标签/隧道特征”的 DNS 查询（DNS 隧道降误报） */
+  int th_script_proc_only;   /* 1=仅统计脚本解释器/LOLBin 进程 */
 
   /* 序列类 */
   CorrStep steps[CORR_MAX_STEPS];
@@ -294,6 +296,12 @@ int edr_correlation_enabled(void) {
   return enabled_cache != 0;
 }
 
+static EdrCorrelationAdaptiveRaiseFn s_adaptive_raise_fn = NULL;
+
+void edr_correlation_set_adaptive_raise_fn(EdrCorrelationAdaptiveRaiseFn fn) {
+  s_adaptive_raise_fn = fn;
+}
+
 void edr_correlation_configure(int enabled, int inject_feedback_enabled) {
   corr_store_long(&s_enabled_override, enabled ? 1 : 0);
   corr_store_long(&s_inject_feedback_override, inject_feedback_enabled ? 1 : 0);
@@ -357,6 +365,30 @@ static void corr_load_builtin_rules(void) {
     r->th_dim = CORR_DIM_PORT;
     r->th_distinct = 1;
     r->th_threshold = corr_env_u32("EDR_CORR_SCAN_THRESHOLD", 30);
+  }
+
+  /* R-CORR-SCAN-SCRIPT-001：脚本/LOLBin 低慢速端口探测（60s 内 >=6 不同端口，T1046）。 */
+  r = corr_rule_new("R-CORR-SCAN-SCRIPT-001", "脚本/LOLBin 端口扫描（低慢速探测）", 3, "T1046",
+                    CORR_KIND_THRESHOLD, CORR_KEY_PID,
+                    (int64_t)corr_env_u32("EDR_CORR_SCRIPT_SCAN_WINDOW_MS", 60000));
+  if (r) {
+    r->th_event_type = EDR_EVENT_NET_CONNECT;
+    r->th_dim = CORR_DIM_PORT;
+    r->th_distinct = 1;
+    r->th_threshold = corr_env_u32("EDR_CORR_SCRIPT_SCAN_THRESHOLD", 6);
+    r->th_script_proc_only = 1;
+  }
+
+  /* R-CORR-BEACON-001：脚本/LOLBin 周期性连接同一远端目标（300s 内 >=4 次，T1071.001）。 */
+  r = corr_rule_new("R-CORR-BEACON-001", "脚本/LOLBin 周期性外联信标", 3, "T1071.001",
+                    CORR_KIND_THRESHOLD, CORR_KEY_PID,
+                    (int64_t)corr_env_u32("EDR_CORR_BEACON_WINDOW_MS", 300000));
+  if (r) {
+    r->th_event_type = EDR_EVENT_NET_CONNECT;
+    r->th_dim = CORR_DIM_TARGET;
+    r->th_distinct = 0;
+    r->th_threshold = corr_env_u32("EDR_CORR_BEACON_THRESHOLD", 4);
+    r->th_script_proc_only = 1;
   }
 
   /* R-CORR-RANSOM-001：单进程短窗口内改写大量不同文件 → 批量加密。
@@ -494,6 +526,9 @@ static CorrDimSel corr_parse_dim(const char *s) {
   if (strcmp(s, "path") == 0) {
     return CORR_DIM_PATH;
   }
+  if (strcmp(s, "target") == 0) {
+    return CORR_DIM_TARGET;
+  }
   return CORR_DIM_NONE;
 }
 
@@ -563,6 +598,8 @@ static int corr_parse_one_rule(cJSON *o) {
     r->th_skip_safe_proc = cJSON_IsTrue(j) ? 1 : 0;
     j = cJSON_GetObjectItemCaseSensitive(o, "th_dns_long_label");
     r->th_dns_long_label = cJSON_IsTrue(j) ? 1 : 0;
+    j = cJSON_GetObjectItemCaseSensitive(o, "th_script_proc_only");
+    r->th_script_proc_only = cJSON_IsTrue(j) ? 1 : 0;
   } else {
     cJSON *steps = cJSON_GetObjectItemCaseSensitive(o, "steps");
     cJSON *st;
@@ -1022,7 +1059,7 @@ static float corr_alert_score(const CorrRule *rule, const CorrStateSlot *s) {
 }
 
 static void corr_emit(const CorrRule *rule, CorrStateSlot *s, uint32_t pid,
-                      const char *process_name) {
+                      const char *process_name, const EdrLiveProcessGeneration *generation) {
   AVEBehaviorAlert a;
   int64_t now_ms;
   if (!edr_correlation_enabled()) {
@@ -1047,10 +1084,23 @@ static void corr_emit(const CorrRule *rule, CorrStateSlot *s, uint32_t pid,
   snprintf(a.triggered_tactics, sizeof(a.triggered_tactics), "%s", rule->mitre_csv);
   corr_build_subject_json(rule, s, pid, a.user_subject_json, sizeof(a.user_subject_json));
   edr_behavior_alert_emit_to_batch(&a);
+  if (s_adaptive_raise_fn && rule && rule->severity >= 3 && generation &&
+      generation->pid > 0u &&
+      (generation->process_start_key != 0u || generation->creation_filetime_100ns != 0u)) {
+    s_adaptive_raise_fn(rule->severity, rule->id, generation);
+  }
   corr_inc64(&s_stat_fired);
 }
 
 /* ------------------------------------------------------ 集成点 A：阈值 */
+
+static int corr_proc_is_script_or_lolbin(const char *process_name); /* 定义见下 */
+
+static const char *corr_target_ip_of(const EdrSensorInterestEvent *ev) {
+  if (!ev) return "";
+  if (ev->remote_ip[0]) return ev->remote_ip;
+  return ev->path;
+}
 
 static uint64_t corr_interest_key(const CorrRule *rule, const EdrSensorInterestEvent *ev) {
   uint64_t h = corr_fnv64_u32(0, (uint32_t)rule->kind);
@@ -1083,6 +1133,13 @@ static uint32_t corr_dimension_fp(const CorrRule *rule, const EdrSensorInterestE
       snprintf(dim_out, dim_cap, "%.80s", ev->path);
     }
     return (uint32_t)(corr_fnv64_str(0, ev->path) & 0xffffffffu);
+  case CORR_DIM_TARGET: {
+    const char *dst = corr_target_ip_of(ev);
+    if (dim_out && dim_cap) {
+      snprintf(dim_out, dim_cap, "target=%.64s:%u", dst, ev->remote_port);
+    }
+    return (uint32_t)(corr_fnv64_u32(corr_fnv64_str(0, dst), ev->remote_port) & 0xffffffffu);
+  }
   case CORR_DIM_NONE:
   default:
     return 0u;
@@ -1104,16 +1161,26 @@ void edr_correlation_observe_interest(const EdrSensorInterestEvent *ev) {
     return; /* 骨架：无规则即 no-op */
   }
   now_ns = (int64_t)edr_monotonic_ns();
+  EdrLiveProcessGeneration gen = {ev->pid, ev->process_start_key, ev->process_creation_filetime_100ns};
   for (uint32_t r = 0; r < s_rule_count; r++) {
     CorrRule *rule = &s_rules[r];
     CorrStateSlot *slot;
     uint32_t hit;
     int is_new = 1;
     char dim[CORR_EV_FIELD];
+    uint32_t fp;
+    uint64_t slot_key;
     if (!rule->in_use || rule->kind != CORR_KIND_THRESHOLD) {
       continue;
     }
     if (rule->th_event_type != 0 && ev->type != (EdrEventType)rule->th_event_type) {
+      continue;
+    }
+    if (rule->th_script_proc_only && !corr_proc_is_script_or_lolbin(ev->process_name)) {
+      continue;
+    }
+    if (rule->th_dim == CORR_DIM_TARGET &&
+        (ev->remote_port == 0u || corr_target_ip_of(ev)[0] == '\0')) {
       continue;
     }
     /* 白名单进程（备份/索引/编译等）不计入 RANSOM 类阈值，避免合法批量改写误报。 */
@@ -1127,18 +1194,21 @@ void edr_correlation_observe_interest(const EdrSensorInterestEvent *ev) {
     if (rule->th_dns_long_label && !corr_dns_is_tunnel_like(ev->path)) {
       continue;
     }
+    fp = corr_dimension_fp(rule, ev, dim, sizeof(dim));
+    slot_key = corr_interest_key(rule, ev);
+    if (rule->th_dim == CORR_DIM_TARGET && !rule->th_distinct) {
+      slot_key = corr_fnv64_u32(slot_key, fp);
+    }
     slot = corr_slot_acquire(s_threshold, CORR_THRESHOLD_SLOTS,
-                             corr_interest_key(rule, ev), (uint16_t)r, now_ns,
-                             rule->window_ms);
+                             slot_key, (uint16_t)r, now_ns, rule->window_ms);
     if (!slot) {
       continue;
     }
     slot->last_seen_ns = now_ns;
     if (rule->th_distinct) {
-      is_new = corr_distinct_add(slot, corr_dimension_fp(rule, ev, dim, sizeof(dim)));
+      is_new = corr_distinct_add(slot, fp);
       hit = slot->n_distinct;
     } else {
-      (void)corr_dimension_fp(rule, ev, dim, sizeof(dim));
       slot->count++;
       hit = slot->count;
     }
@@ -1146,7 +1216,7 @@ void edr_correlation_observe_interest(const EdrSensorInterestEvent *ev) {
       corr_evidence_push(slot, (uint32_t)ev->type, ev->pid, now_ns, dim, sizeof(dim));
     }
     if (hit >= rule->th_threshold) {
-      corr_emit(rule, slot, ev->pid, ev->process_name);
+      corr_emit(rule, slot, ev->pid, ev->process_name, &gen);
       corr_slot_reset_window(slot, now_ns);
     }
   }
@@ -1426,6 +1496,16 @@ static int corr_token_list_exact_ci(const char *list, const char *value) {
   return 0;
 }
 
+static int corr_proc_is_script_or_lolbin(const char *process_name) {
+  static const char *const scripts =
+      "powershell.exe,pwsh.exe,cmd.exe,wscript.exe,cscript.exe,mshta.exe,"
+      "python.exe,python3.exe,certutil.exe,rundll32.exe,regsvr32.exe,curl.exe";
+  if (!process_name || !process_name[0]) {
+    return 0;
+  }
+  return corr_token_list_exact_ci(scripts, corr_basename(process_name));
+}
+
 /* 进程是否属于“会合法地批量改写大量文件”的白名单（备份/索引/压缩/编译/同步）。
  * 用于 RANSOM 阈值规则的降误报；EDR_CORR_RANSOM_ALLOW 逗号分隔可追加。 */
 static int corr_proc_is_bulk_file_safe(const char *process_name) {
@@ -1544,6 +1624,7 @@ static void corr_run_sequences(const EdrBehaviorRecord *br, int64_t now_ns,
                                const char *evidence_detail, size_t evidence_detail_cap) {
   const char *detail = (evidence_detail && evidence_detail[0]) ? evidence_detail : br->process_name;
   size_t detail_cap = (evidence_detail && evidence_detail[0]) ? evidence_detail_cap : sizeof(br->process_name);
+  EdrLiveProcessGeneration gen = {br->pid, br->process_start_key, br->process_creation_filetime_100ns};
   for (uint32_t r = 0; r < s_rule_count; r++) {
     CorrRule *rule = &s_rules[r];
     CorrStateSlot *slot = NULL;
@@ -1574,7 +1655,7 @@ static void corr_run_sequences(const EdrBehaviorRecord *br, int64_t now_ns,
         slot->step++;
         corr_evidence_push(slot, (uint32_t)br->type, br->pid, now_ns, detail, detail_cap);
         if (slot->step >= (uint16_t)rule->n_steps) {
-          corr_emit(rule, slot, br->pid, br->process_name);
+          corr_emit(rule, slot, br->pid, br->process_name, &gen);
         }
       }
     } else {
@@ -1591,7 +1672,7 @@ static void corr_run_sequences(const EdrBehaviorRecord *br, int64_t now_ns,
         corr_evidence_push(slot, (uint32_t)br->type, br->pid, now_ns, detail, detail_cap);
       }
       if (corr_popcount(slot->count) >= (uint32_t)rule->n_steps) {
-        corr_emit(rule, slot, br->pid, br->process_name);
+        corr_emit(rule, slot, br->pid, br->process_name, &gen);
       }
     }
   }

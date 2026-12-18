@@ -1646,6 +1646,8 @@ EdrError edr_agent_init(EdrAgent *agent, const char *config_path) {
     fprintf(stderr, "[storage] command owner accounting unavailable; disk admission held\n");
   edr_detection_apply_profile(&agent->cfg);
   edr_policy_v2_configure(&agent->cfg);
+  edr_correlation_set_adaptive_raise_fn(edr_adaptive_collection_raise_for_generation);
+  edr_preprocess_set_adaptive_network_admit_fn(edr_adaptive_collection_should_admit_record);
   if (agent->cfg.correlation.configured) {
     edr_correlation_configure(agent->cfg.correlation.enabled ? 1 : 0,
                               agent->cfg.correlation.inject_feedback_enabled ? 1 : 0);
@@ -4720,6 +4722,8 @@ static int edr_agent_apply_remote_policy(EdrAgent *agent, const EdrConfig *remot
     agent->cfg.collection.adaptive_enabled = remote->collection.adaptive_enabled;
     agent->cfg.collection.adaptive_boost_seconds = remote->collection.adaptive_boost_seconds;
     agent->cfg.collection.adaptive_min_severity = remote->collection.adaptive_min_severity;
+    agent->cfg.collection.adaptive_admit_budget_per_min = remote->collection.adaptive_admit_budget_per_min;
+    agent->cfg.collection.boost_expires_at_unix_ms = remote->collection.boost_expires_at_unix_ms;
     edr_adaptive_collection_configure(&agent->cfg);
   }
 #ifdef EDR_HAVE_LINUX_COLLECTOR

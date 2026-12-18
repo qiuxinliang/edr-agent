@@ -67,6 +67,8 @@ typedef struct EdrConfig {
     bool adaptive_enabled;
     uint32_t adaptive_boost_seconds;
     uint32_t adaptive_min_severity;
+    uint32_t adaptive_admit_budget_per_min;
+    uint64_t boost_expires_at_unix_ms;
   } collection;
 
   /* -1 inherits the local collector settings, 0 stops, 1 starts. */
