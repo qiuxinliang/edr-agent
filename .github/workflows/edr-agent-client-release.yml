@@ -622,13 +622,6 @@ jobs:
             .cache/vcpkg-bincache
           key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
 
-      - name: Restore cached SQLCipher source archive
-        if: steps.resume.outputs.restored != 'true'
-        uses: actions/cache@v5
-        with:
-          path: .cache/sqlcipher
-          key: sqlcipher-v1-${{ hashFiles('dependencies.lock.json') }}
-
       - name: Prepare pinned SQLCipher archive
         if: steps.resume.outputs.restored != 'true'
         shell: pwsh

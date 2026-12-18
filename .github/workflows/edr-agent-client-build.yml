@@ -268,12 +268,6 @@ jobs:
             .cache/vcpkg-bincache
           key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
 
-      - name: Restore cached SQLCipher source archive
-        uses: actions/cache@v5
-        with:
-          path: .cache/sqlcipher
-          key: sqlcipher-v1-${{ hashFiles('dependencies.lock.json') }}
-
       - name: Prepare pinned SQLCipher archive
         shell: pwsh
         run: |
@@ -365,8 +359,6 @@ jobs:
             'forensic_collector',
             'fd_installer_worker',
             'fd_headless_uninstaller',
-            'test_alert_window_signed_replay',
-            'test_sqlcipher_provider',
             'windows_release_gate_tests'
           )
           # Report independent build failures together; Ninja still exits nonzero.
@@ -503,6 +495,8 @@ jobs:
           $ctestJobs = [Math]::Min(4, [Math]::Max(2, [Environment]::ProcessorCount))
           & ctest --test-dir build -C Release --output-on-failure --no-tests=error --label-regex '^windows-release-gate$' --parallel $ctestJobs
           if ($LASTEXITCODE -ne 0) { throw "Client build gate tests failed" }
+          cmake --build build --config Release --target test_sqlcipher_provider --parallel $env:NUMBER_OF_PROCESSORS --verbose
+          if ($LASTEXITCODE -ne 0) { throw "Failed to build test_sqlcipher_provider" }
           & ctest --test-dir build -C Release --output-on-failure --no-tests=error -R '^(sqlcipher_provider|evidence_history_dual|dual_history_rollback)$'
           if ($LASTEXITCODE -ne 0) { throw "Client dual-history SQLCipher gate tests failed" }
 
