@@ -222,7 +222,7 @@ static int result_typed(const char *type,const char *command_id,const cJSON *bod
        !result_integer(body,"mtime",-9007199254740991.0,9007199254740991.0,NULL))return -1;
     *out=typed_fields(body,"path|sha256","size|mtime","");return *out?1:-1;
   }
-  if(!result_member(type,"kill_process|isolate_host|restore_host|isolate_status|pull_local_baseline|pull_alert_baseline|pmfe_scan|yara_scan|collect_forensic|forensic|deep_forensic|forensic_deep|targeted_forensic|forensic_targeted|memory_dump|memdump"))return 0;
+  if(!result_member(type,"kill_process|isolate_host|restore_host|isolate_status|pull_local_baseline|pull_alert_baseline|pmfe_scan|yara_scan|collect_forensic|forensic|deep_forensic|forensic_deep|targeted_forensic|forensic_targeted|memory_dump|memdump|velo_query"))return 0;
   if(!cJSON_IsObject(body))return status==1?-1:0;
   const char *schema=result_text(body,"schema");
   /* OS/queue errors may carry an untyped diagnostic object. Only their finite
@@ -319,7 +319,7 @@ static int result_typed(const char *type,const char *command_id,const cJSON *bod
   }
   if(!strcmp(type,"pmfe_scan")){if(strcmp(schema,"pmfe_result_v1") || (status==1&&!strcmp(result_text(body,"status"),"failed")))return -1;*out=typed_pmfe(command_id,body,request);return *out?1:-1;}
   if(!strcmp(type,"yara_scan")){if(strcmp(schema,"edr.yara_scan.result.v1") || (status==1&&!result_member(result_text(body,"status"),"success|partial_success")))return -1;*out=typed_yara(body,request,exit_code);return *out?1:-1;}
-  if(result_member(type,"collect_forensic|forensic|deep_forensic|forensic_deep|targeted_forensic|forensic_targeted|memory_dump|memdump")) {
+  if(result_member(type,"collect_forensic|forensic|deep_forensic|forensic_deep|targeted_forensic|forensic_targeted|memory_dump|memdump|velo_query")) {
     if(strcmp(schema,"edr.forensic.result.v1") || (status==1&&!result_member(result_text(body,"status"),"success|partial_success")))return -1;*out=typed_forensic(body,request,exit_code);return *out?1:-1;
   }
   return 0;
