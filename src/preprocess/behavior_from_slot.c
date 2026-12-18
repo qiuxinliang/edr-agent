@@ -1426,6 +1426,7 @@ typedef struct {
   int has_process_creation_filetime;
   int has_process_generation_source;
   int has_file_key;
+  int sensor_detail_truncated;
 } Etw1Fields;
 
 static void etw1_clear(Etw1Fields *f) { memset(f, 0, sizeof(*f)); }
@@ -1695,6 +1696,7 @@ static void append_sensor_kv(Etw1Fields *f, const char *key, const char *val) {
   }
   size_t l = strlen(f->sensor_detail);
   if (l + 4u >= sizeof(f->sensor_detail)) {
+    f->sensor_detail_truncated = 1;
     return;
   }
   if (l > 0u) {
@@ -1703,6 +1705,7 @@ static void append_sensor_kv(Etw1Fields *f, const char *key, const char *val) {
   }
   int n = snprintf(f->sensor_detail + l, sizeof(f->sensor_detail) - l, "%s=", key);
   if (n <= 0 || (size_t)n >= sizeof(f->sensor_detail) - l) {
+    f->sensor_detail_truncated = 1;
     return;
   }
   l += (size_t)n;
@@ -1712,6 +1715,9 @@ static void append_sensor_kv(Etw1Fields *f, const char *key, const char *val) {
       c = '_';
     }
     f->sensor_detail[l++] = c;
+  }
+  if (*val != '\0') {
+    f->sensor_detail_truncated = 1;
   }
   f->sensor_detail[l] = '\0';
 }
@@ -2881,7 +2887,10 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
       ef.sensor_detail[0] = 0;
       ef.script_tail[0] = 0;
     } else if (ef.script[0]) {
-      snprintf(r->script_snippet, sizeof(r->script_snippet), "%s", ef.script);
+      int sn = snprintf(r->script_snippet, sizeof(r->script_snippet), "%s", ef.script);
+      if (sn < 0 || (size_t)sn >= sizeof(r->script_snippet)) {
+        mark_source_truncation(r, "script_snippet");
+      }
     }
     if (ef.src[0]) {
       snprintf(r->net_src, sizeof(r->net_src), "%s", ef.src);
@@ -3041,8 +3050,25 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
     append_snippet_kv(r->script_snippet, sizeof(r->script_snippet), "token_score", ef.webshell_token_score);
     if (ef.sensor_detail[0]) {
       size_t L = strlen(r->script_snippet);
-      snprintf(r->script_snippet + L, sizeof(r->script_snippet) - L, "%s%s",
-               L > 0u ? " " : "", ef.sensor_detail);
+      int sn = snprintf(r->script_snippet + L, sizeof(r->script_snippet) - L, "%s%s",
+                        L > 0u ? " " : "", ef.sensor_detail);
+      if (sn < 0 || (size_t)sn >= sizeof(r->script_snippet) - L) {
+        ef.sensor_detail_truncated = 1;
+      }
+    }
+    if (r->type == EDR_EVENT_SCRIPT_POWERSHELL && r->source_completeness[0] == '\0' &&
+        strstr(r->script_snippet, "sensor=amsi") != NULL) {
+      int amsi_truncated = ef.sensor_detail_truncated ||
+          strstr(r->script_snippet, "amsi_content_oversized=1") != NULL ||
+          strstr(r->script_snippet, "[TRUNCATED]") != NULL ||
+          ef.truncation_mask != 0u ||
+          r->source_truncated_fields[0] != '\0';
+      if (amsi_truncated) {
+        mark_source_truncation(r, "script_snippet");
+      } else {
+        (void)copy_text_exact(r->source_completeness, sizeof(r->source_completeness),
+                              "COMPLETE");
+      }
     }
     if (r->kernel_file_write && r->file_key) {
       append_record_kv(r, "file_write_file_key=0x%llx", (unsigned long long)r->file_key);

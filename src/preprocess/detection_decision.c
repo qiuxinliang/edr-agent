@@ -657,6 +657,63 @@ static int has_silverfox_indicator(const EdrBehaviorRecord *r) {
   return 0;
 }
 
+static int eq_ci_prefix(const char *s, const char *prefix, size_t n) {
+  for (size_t i = 0; i < n; i++) {
+    if (!s[i] || tolower((unsigned char)s[i]) != tolower((unsigned char)prefix[i])) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static int eq_ci_exact(const char *a, const char *b) {
+  while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) {
+    a++;
+    b++;
+  }
+  return *a == '\0' && *b == '\0';
+}
+
+static int is_builtin_powershell_module_manifest(const EdrBehaviorRecord *r) {
+  static const char *const sys32_prefix =
+      "\\windows\\system32\\windowspowershell\\v1.0\\modules\\microsoft.powershell.";
+  static const char *const syswow_prefix =
+      "\\windows\\syswow64\\windowspowershell\\v1.0\\modules\\microsoft.powershell.";
+  static const char *const danger[] = {
+      "invoke-expression", "downloadstring", "frombase64string",
+      "amsiinitfailed",    "amsiutils",      "-encodedcommand",
+      "start-process",     "schtasks /create", "sc create",
+      "new-object net.webclient",
+  };
+  if (!r || r->type != EDR_EVENT_SCRIPT_POWERSHELL || r->cmdline[0] != '\0') {
+    return 0;
+  }
+  const char *fp = r->file_path;
+  if (!isalpha((unsigned char)fp[0]) || fp[1] != ':' || strstr(fp, "..") != NULL) {
+    return 0;
+  }
+  const char *tail = fp + 2;
+  size_t s32_len = strlen(sys32_prefix);
+  size_t swow_len = strlen(syswow_prefix);
+  if (!eq_ci_prefix(tail, sys32_prefix, s32_len) &&
+      !eq_ci_prefix(tail, syswow_prefix, swow_len)) {
+    return 0;
+  }
+  size_t fp_len = strlen(fp);
+  if (fp_len < 5u || !eq_ci_exact(fp + fp_len - 5u, ".psd1")) {
+    return 0;
+  }
+  if (!has_ci(r->script_snippet, "sensor=amsi")) {
+    return 0;
+  }
+  for (size_t i = 0; i < sizeof(danger) / sizeof(danger[0]); i++) {
+    if (has_ci(r->script_snippet, danger[i])) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
 static int has_persistence_change_indicator(const EdrBehaviorRecord *r) {
   const char *key = r->reg_key_path;
   const char *name = r->reg_value_name;
@@ -682,6 +739,9 @@ static int has_persistence_change_indicator(const EdrBehaviorRecord *r) {
         has_ci(data, "mshta") || has_ci(data, "rundll32") || has_ci(data, "wscript")) {
       return 1;
     }
+  }
+  if (is_builtin_powershell_module_manifest(r)) {
+    return 0;
   }
   return has_ci(cmd, "schtasks /create") || has_ci(cmd, "sc create") || has_ci(cmd, "new-service") ||
          has_ci(cmd, "set-itemproperty") || has_ci(cmd, "\\currentversion\\run") ||
@@ -762,7 +822,7 @@ static int has_webshell_semantic_indicator(const EdrBehaviorRecord *r) {
   return r->type == EDR_EVENT_WEBSHELL_DETECTED || ast >= 0.70 || tok >= 0.70 ||
          has_ci(s, "ast=webshell") || has_ci(s, "token=webshell") || has_ci(s, "token_eval") ||
          has_ci(s, "base64_decode") || has_ci(s, "assert(") || has_ci(s, "preg_replace") ||
-         has_ci(s, "shell_exec") || has_ci(s, "passthru") || has_ci(s, "cmd=") ||
+         has_ci(s, "shell_exec") || has_ci(s, "passthru(") || has_ci(s, "cmd=") ||
          has_ci(s, "ast_tokens=") || has_ci(s, "token_features=") || sem >= 0.70 ||
          has_ci(r->file_path, ".php") || has_ci(r->file_path, ".aspx") || has_ci(r->file_path, ".jsp");
 }
@@ -802,14 +862,31 @@ static int record_text_has_ci(const EdrBehaviorRecord *r, const char *needle) {
          has_ci(r->process_name, needle) || has_ci(r->reg_key_path, needle);
 }
 
-static int suppression_process_name_matches(const char *expected, const char *actual) {
+static int suppression_process_name_matches(const char *expected, const char *actual,
+                                            EdrEventType event_type) {
   if (!expected[0]) return 1;
   while (*expected && *actual &&
          tolower((unsigned char)*expected) == tolower((unsigned char)*actual)) {
     expected++;
     actual++;
   }
-  return *expected == '\0' && *actual == '\0';
+  if (*expected != '\0') return 0;
+  if (*actual == '\0') return 1;
+  /* Windows AMSI providers append an OS/runtime build suffix to script host
+   * names (e.g. powershell.exe_10.0.26100.9949). Accept only strict dotted digits. */
+  if (event_type != EDR_EVENT_SCRIPT_POWERSHELL || *actual != '_') return 0;
+  actual++;
+  if (!isdigit((unsigned char)*actual)) return 0;
+  while (*actual) {
+    if (isdigit((unsigned char)*actual)) {
+      actual++;
+    } else if (*actual == '.' && isdigit((unsigned char)*(actual + 1))) {
+      actual++;
+    } else {
+      return 0;
+    }
+  }
+  return 1;
 }
 
 static int suppression_counterexample_text_complete(const EdrBehaviorRecord *r) {
@@ -910,7 +987,7 @@ static int conditional_suppression_match(const EdrBehaviorRecord *r, char *reaso
     if (target[0] && strcmp(target, EDR_DETECTION_DECISION_RULE_ID) != 0) ok = 0;
     if (process[0] && (edr_behavior_p0_source_quality_hard_reject(r) ||
                       edr_behavior_source_field_truncated(r, "source.process_name"))) ok = 0;
-    if (!suppression_process_name_matches(process, r->process_name)) ok = 0;
+    if (!suppression_process_name_matches(process, r->process_name, r->type)) ok = 0;
     if (action[0] && strcmp(action, "downgrade") && strcmp(action, "drop")) ok = 0;
     int any_contains = 0;
     const char *all_end = q;

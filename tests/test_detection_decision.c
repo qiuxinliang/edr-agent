@@ -620,6 +620,117 @@ static void test_conditional_suppression_requires_complete_counterexample_text(v
   test_unsetenv("EDR_DETECTION_SUPPRESSION_RULES");
 }
 
+static void test_powershell_passthru_not_webshell_and_php_kept(void) {
+  EdrBehaviorRecord r;
+  EdrDetectionDecision d;
+  init(&r);
+  r.type = EDR_EVENT_SCRIPT_POWERSHELL;
+  snprintf(r.process_name, sizeof(r.process_name), "%s", "powershell.exe");
+  snprintf(r.exe_path, sizeof(r.exe_path), "%s",
+           "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+  snprintf(r.cmdline, sizeof(r.cmdline), "%s",
+           "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass "
+           "-File \"C:\\Program Files\\FDSecurity\\windows_isolate_host.ps1\" -Action Observe");
+  snprintf(r.script_snippet, sizeof(r.script_snippet), "%s",
+           "sensor=scriptblock provider=Microsoft-Windows-PowerShell "
+           "ProcessRecord($__cmdletization_methodInvocationInfo, $__cmdletization_PassThru)");
+  edr_detection_decision_evaluate(&r, &d);
+  assert(strstr(d.reason, "webshell_ast_token_semantic") == NULL);
+
+  init(&r);
+  r.type = EDR_EVENT_SCRIPT_BASH;
+  snprintf(r.process_name, sizeof(r.process_name), "%s", "php");
+  snprintf(r.file_path, sizeof(r.file_path), "%s", "/var/www/html/shell.php");
+  snprintf(r.script_snippet, sizeof(r.script_snippet), "%s", "passthru($_GET['c']);");
+  edr_detection_decision_evaluate(&r, &d);
+  assert(strstr(d.reason, "webshell_ast_token_semantic") != NULL);
+}
+
+static void test_builtin_powershell_manifest_persistence_and_versioned_suppression(void) {
+  const char *rules =
+      "agent_decision_v1\037powershell.exe\037downgrade\037builtin_ps_module_manifest_downgrade\037"
+      "\\windows\\system32\\windowspowershell\\v1.0\\modules\\microsoft.powershell.\035.psd1\037"
+      "invoke-expression\035downloadstring";
+  test_setenv("EDR_DETECTION_SUPPRESSION_RULES", rules);
+
+  /* 1. Built-in System32 Management.psd1 AMSI load with dotted version suffix is suppressed. */
+  EdrBehaviorRecord r;
+  EdrDetectionDecision d;
+  init(&r);
+  r.type = EDR_EVENT_SCRIPT_POWERSHELL;
+  snprintf(r.source_completeness, sizeof(r.source_completeness), "%s", "COMPLETE");
+  snprintf(r.process_name, sizeof(r.process_name), "%s", "powershell.exe_10.0.26100.9949");
+  snprintf(r.file_path, sizeof(r.file_path), "%s",
+           "C:\\WINDOWS\\system32\\WindowsPowerShell\\v1.0\\Modules\\"
+           "Microsoft.PowerShell.Management\\Microsoft.PowerShell.Management.psd1");
+  snprintf(r.script_snippet, sizeof(r.script_snippet), "%s",
+           "sensor=amsi provider=Microsoft-Antimalware-Scan-Interface "
+           "FunctionsToExport = @('New-Service', 'Set-ItemProperty')");
+  edr_detection_decision_evaluate(&r, &d);
+  assert(!d.persistence_change);
+  assert(d.suppress);
+  assert(strstr(d.reason, "persistence_change_indicator") == NULL);
+  assert(strstr(d.reason, "conditional_suppression") != NULL);
+
+  /* 2. Reject spoofed non-numeric suffixes, path traversal, evil prefix, and non-PS types. */
+  const char *bad_names[] = {
+      "powershell.exe_evil", "powershell.exe_", "powershell.exe_10.", "evilpowershell.exe"
+  };
+  for (size_t i = 0; i < sizeof(bad_names) / sizeof(bad_names[0]); i++) {
+    EdrBehaviorRecord b;
+    EdrDetectionDecision bd;
+    init(&b);
+    b.type = EDR_EVENT_SCRIPT_POWERSHELL;
+    snprintf(b.source_completeness, sizeof(b.source_completeness), "%s", "COMPLETE");
+    snprintf(b.process_name, sizeof(b.process_name), "%s", bad_names[i]);
+    snprintf(b.file_path, sizeof(b.file_path), "%s",
+             "C:\\WINDOWS\\system32\\WindowsPowerShell\\v1.0\\Modules\\"
+             "Microsoft.PowerShell.Management\\Microsoft.PowerShell.Management.psd1");
+    snprintf(b.script_snippet, sizeof(b.script_snippet), "%s", "sensor=amsi module=ok");
+    edr_detection_decision_evaluate(&b, &bd);
+    assert(!bd.suppress);
+  }
+  EdrBehaviorRecord non_ps;
+  EdrDetectionDecision non_ps_d;
+  init(&non_ps);
+  non_ps.type = EDR_EVENT_PROCESS_CREATE;
+  snprintf(non_ps.source_completeness, sizeof(non_ps.source_completeness), "%s", "COMPLETE");
+  snprintf(non_ps.process_name, sizeof(non_ps.process_name), "%s", "powershell.exe_10.0.26100.9949");
+  snprintf(non_ps.cmdline, sizeof(non_ps.cmdline), "%s",
+           "\\windows\\system32\\windowspowershell\\v1.0\\modules\\microsoft.powershell.test.psd1");
+  edr_detection_decision_evaluate(&non_ps, &non_ps_d);
+  assert(strstr(non_ps_d.reason, "conditional_suppression") == NULL);
+
+  /* 3. Tampered manifest or non-empty cmdline still preserves persistence_change and is NOT suppressed. */
+  init(&r);
+  r.type = EDR_EVENT_SCRIPT_POWERSHELL;
+  snprintf(r.source_completeness, sizeof(r.source_completeness), "%s", "COMPLETE");
+  snprintf(r.process_name, sizeof(r.process_name), "%s", "powershell.exe_10.0.26100.9949");
+  snprintf(r.file_path, sizeof(r.file_path), "%s",
+           "C:\\WINDOWS\\system32\\WindowsPowerShell\\v1.0\\Modules\\"
+           "Microsoft.PowerShell.Management\\Microsoft.PowerShell.Management.psd1");
+  snprintf(r.script_snippet, sizeof(r.script_snippet), "%s",
+           "sensor=amsi New-Service -Name Backdoor; Invoke-Expression $x");
+  edr_detection_decision_evaluate(&r, &d);
+  assert(d.persistence_change);
+  assert(!d.suppress);
+
+  init(&r);
+  r.type = EDR_EVENT_SCRIPT_POWERSHELL;
+  snprintf(r.source_completeness, sizeof(r.source_completeness), "%s", "COMPLETE");
+  snprintf(r.process_name, sizeof(r.process_name), "%s", "powershell.exe");
+  snprintf(r.cmdline, sizeof(r.cmdline), "%s", "powershell.exe -Command \"New-Service -Name Evil\"");
+  snprintf(r.file_path, sizeof(r.file_path), "%s",
+           "C:\\WINDOWS\\system32\\WindowsPowerShell\\v1.0\\Modules\\"
+           "Microsoft.PowerShell.Management\\Microsoft.PowerShell.Management.psd1");
+  snprintf(r.script_snippet, sizeof(r.script_snippet), "%s", "sensor=amsi New-Service");
+  edr_detection_decision_evaluate(&r, &d);
+  assert(d.persistence_change);
+  assert(!d.suppress);
+
+  test_unsetenv("EDR_DETECTION_SUPPRESSION_RULES");
+}
+
 static void test_ransom_recovery_requires_dangerous_args(void) {
   EdrBehaviorRecord r;
   EdrDetectionDecision d;
@@ -1105,6 +1216,8 @@ int main(void) {
   test_conditional_suppression_skips_high_signal();
   test_conditional_suppression_preserves_scope_and_counterexamples();
   test_conditional_suppression_requires_complete_counterexample_text();
+  test_powershell_passthru_not_webshell_and_php_kept();
+  test_builtin_powershell_manifest_persistence_and_versioned_suppression();
   test_ransom_recovery_requires_dangerous_args();
   test_ransom_single_counter_does_not_emit_burst();
   test_ransom_recovery_plus_file_burst_still_alerts();

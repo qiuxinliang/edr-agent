@@ -191,6 +191,48 @@ static void test_amsi_sensor_bridge(void) {
   assert(strstr(r.detection_context, "\"script_sensor\":true") != NULL);
 }
 
+static void test_amsi_source_completeness_and_truncation(void) {
+  EdrEventSlot slot;
+  EdrBehaviorRecord r;
+  fill_slot(&slot, EDR_EVENT_SCRIPT_POWERSHELL,
+            "ETW1\n"
+            "prov=amsi\n"
+            "pid=4303\n"
+            "img=PowerShell_C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe_10.0.26100.9949\n"
+            "file=C:\\WINDOWS\\system32\\WindowsPowerShell\\v1.0\\Modules\\Microsoft.PowerShell.Utility\\Microsoft.PowerShell.Utility.psd1\n"
+            "sensor=amsi\n"
+            "provider=Microsoft-Antimalware-Scan-Interface\n"
+            "amsi_content=ModuleVersion = '3.1.0.0'\n");
+  edr_behavior_from_slot(&slot, &r);
+  assert(strcmp(r.source_completeness, "COMPLETE") == 0);
+  assert(r.source_truncated_fields[0] == '\0');
+
+  fill_slot(&slot, EDR_EVENT_SCRIPT_POWERSHELL,
+            "ETW1\n"
+            "prov=amsi\n"
+            "pid=4304\n"
+            "img=PowerShell_C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe_10.0.26100.9949\n"
+            "sensor=amsi\n"
+            "provider=Microsoft-Antimalware-Scan-Interface\n"
+            "amsi_content=Write-Host head ...[TRUNCATED]... Write-Host tail\n");
+  edr_behavior_from_slot(&slot, &r);
+  assert(strcmp(r.source_completeness, "TRUNCATED") == 0);
+  assert(edr_behavior_source_field_truncated(&r, "source.script_snippet"));
+
+  fill_slot(&slot, EDR_EVENT_SCRIPT_POWERSHELL,
+            "ETW1\n"
+            "prov=amsi\n"
+            "pid=4305\n"
+            "img=PowerShell_C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe_10.0.26100.9949\n"
+            "sensor=amsi\n"
+            "provider=Microsoft-Antimalware-Scan-Interface\n"
+            "amsi_content_oversized=1\n"
+            "amsi_original_bytes=200000\n");
+  edr_behavior_from_slot(&slot, &r);
+  assert(strcmp(r.source_completeness, "TRUNCATED") == 0);
+  assert(edr_behavior_source_field_truncated(&r, "source.script_snippet"));
+}
+
 static void test_tls_sensor_bridge(void) {
   EdrEventSlot slot;
   EdrBehaviorRecord r;
@@ -1787,6 +1829,7 @@ int main(void) {
   test_scriptblock_sensor_bridge();
   test_script_digest_scope();
   test_amsi_sensor_bridge();
+  test_amsi_source_completeness_and_truncation();
   test_tls_sensor_bridge();
   test_schannel_cert_error_bridge();
   test_ransom_counter_bridge();
