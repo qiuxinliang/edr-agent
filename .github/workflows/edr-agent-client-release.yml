@@ -622,6 +622,42 @@ jobs:
             .cache/vcpkg-bincache
           key: ${{ steps.vcpkg-cache.outputs.cache-primary-key }}
 
+      - name: Restore cached SQLCipher source archive
+        if: steps.resume.outputs.restored != 'true'
+        uses: actions/cache@v5
+        with:
+          path: .cache/sqlcipher
+          key: sqlcipher-v1-${{ hashFiles('dependencies.lock.json') }}
+
+      - name: Prepare pinned SQLCipher archive
+        if: steps.resume.outputs.restored != 'true'
+        shell: pwsh
+        run: |
+          $lock = Get-Content -LiteralPath "dependencies.lock.json" -Raw | ConvertFrom-Json
+          $archiveUrl = [string]$lock.sqlcipher.archive
+          $expectedSha = [string]$lock.sqlcipher.sha256
+          if (-not $archiveUrl -or -not $expectedSha) { throw "dependencies.lock.json missing sqlcipher archive metadata" }
+          New-Item -ItemType Directory -Force -Path ".cache/sqlcipher" | Out-Null
+          $archiveName = Split-Path -Path $archiveUrl -Leaf
+          $archivePath = (Join-Path (Resolve-Path ".cache/sqlcipher").Path $archiveName)
+          $needDownload = -not (Test-Path -LiteralPath $archivePath -PathType Leaf)
+          if (-not $needDownload) {
+            $cachedSha = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($cachedSha -ne $expectedSha.ToLowerInvariant()) {
+              Remove-Item -LiteralPath $archivePath -Force
+              $needDownload = $true
+            }
+          }
+          if ($needDownload) {
+            Write-Host "[sqlcipher] Downloading pinned archive $archiveUrl"
+            Invoke-WebRequest -Uri $archiveUrl -OutFile $archivePath -UseBasicParsing
+          }
+          $actualSha = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha -ne $expectedSha.ToLowerInvariant()) {
+            throw "SQLCipher archive SHA-256 mismatch: expected=$expectedSha actual=$actualSha"
+          }
+          "EDR_SQLCIPHER_ARCHIVE=$archivePath" | Out-File -FilePath $env:GITHUB_ENV -Append
+
       - name: Configure (Ninja, Release, no-gRPC)
         if: steps.resume.outputs.restored != 'true'
         env:
@@ -643,6 +679,9 @@ jobs:
             "-DEDR_PCRE2_VCPKG_ROOT=$env:VCPKG_ROOT" `
             -DEDR_WITH_INGEST_HTTPS_OPENSSL=ON `
             -DEDR_WITH_P0_RULES_OPENSSL=ON `
+            -DEDR_WITH_ZSTD=ON `
+            -DEDR_WITH_SQLCIPHER=ON `
+            "-DEDR_SQLCIPHER_ARCHIVE=$env:EDR_SQLCIPHER_ARCHIVE" `
             -DEDR_REQUIRE_SQLITE=ON `
             "-DEDR_ENABLE_REGISTRY_CONTENT_PILOT=$registryContent" `
             -DEDR_WITH_YARA=ON `
@@ -652,17 +691,19 @@ jobs:
             -DEDR_BUILD_TESTS=ON
           if (-not $?) { throw "cmake configure failed" }
 
-      - name: Verify YARA compile definition generated
+      - name: Verify YARA and dual-history compile definitions generated
         if: steps.resume.outputs.restored != 'true'
         shell: pwsh
         run: |
           $generated = @("build\build.ninja", "build\CMakeFiles\edr_agent.dir\flags.make") | Where-Object { Test-Path -LiteralPath $_ }
-          if (-not $generated) { throw "No generated build metadata found under build; cannot verify EDR_HAVE_YARA=1" }
-          $hasYara = $false
-          foreach ($p in $generated) {
-            if (Select-String -Path $p -SimpleMatch "EDR_HAVE_YARA=1" -Quiet) { $hasYara = $true; break }
+          if (-not $generated) { throw "No generated build metadata found under build; cannot verify compile definitions" }
+          foreach ($def in @("EDR_HAVE_YARA=1", "EDR_HAVE_SQLCIPHER=1", "EDR_HAVE_ZSTD=1")) {
+            $found = $false
+            foreach ($p in $generated) {
+              if (Select-String -Path $p -SimpleMatch $def -Quiet) { $found = $true; break }
+            }
+            if (-not $found) { throw "Generated build files do not contain $def" }
           }
-          if (-not $hasYara) { throw "Generated build files do not contain EDR_HAVE_YARA=1" }
 
       - name: Verify release gate build dependencies
         if: steps.resume.outputs.restored != 'true'
@@ -761,6 +802,9 @@ jobs:
           }
           if ($text.Contains("This Agent build does not include libyara-backed YARA support")) {
             throw "FDSensor.exe was built without libyara-backed YARA support"
+          }
+          if ($text.Contains("history_dual_not_built")) {
+            throw "FDSensor.exe was built without dual-engine ordinary history support (history_dual_not_built)"
           }
 
       - name: Authenticode sign release executables

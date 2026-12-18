@@ -147,7 +147,8 @@ class WindowsReleaseWorkflowTests(unittest.TestCase):
         normal_targets = steps['Build (Ninja)'].split('$buildTargets = @(', 1)[1].split(')', 1)[0]
         self.assertEqual(re.findall(r"'([^']+)'", normal_targets),
                          ['edr_agent', 'forensic_collector', 'fd_installer_worker',
-                          'fd_headless_uninstaller', 'windows_release_gate_tests'])
+                          'fd_headless_uninstaller', 'test_alert_window_signed_replay',
+                          'test_sqlcipher_provider', 'windows_release_gate_tests'])
         run = steps[diagnostic_only[1]]
         call = 'python -B tests/run_retention_cost_diagnostic.py --build-dir build --preserve-contract-volumes --sync-attribution --output "$env:RUNNER_TEMP/retention-cost-diagnosis"'
         self.assertEqual(source.count(call), 1)
