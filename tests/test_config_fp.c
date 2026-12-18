@@ -480,6 +480,7 @@ static void test_effective_policy_survives_restart_and_recovery(void) {
         "[platform.request_signing]\nenabled = true\nkey_id = 'request-key'\nsecret = 'on-disk-test-secret'\n"
         "[offline]\nretention_hours = 37\nevidence_cache_retention_hours = 19\n"
         "[event_filter]\nenabled = true\nlow_value_file_process = false\n"
+        "low_value_noise_dirs = '\\\\appdata\\\\local\\\\vendor\\\\cache\\\\'\n"
         "[command.rtr_shell]\nallowlist = ['old-command']\nmax_timeout_sec = 40\n"
         "[upload]\nbatch_max_events = 123\n"
         "[future_extension]\nvalue = { items = [1, 2], child = { active = true } }\n"
@@ -505,6 +506,11 @@ static void test_effective_policy_survives_restart_and_recovery(void) {
   assert(edr_config_load(primary, &loaded) == EDR_OK);
   assert(loaded.upload.batch_max_events == 456);
   assert(loaded.event_filter.low_value_file_process);
+  assert(strcmp(loaded.event_filter.low_value_noise_dirs, "\\\\appdata\\\\local\\\\vendor\\\\cache\\\\") == 0);
+  EdrConfig default_cfg;
+  edr_config_apply_defaults(&default_cfg);
+  assert(default_cfg.event_filter.low_value_noise_dirs[0] == '\0');
+  edr_config_free_heap(&default_cfg);
   assert(loaded.offline.retention_hours == 37);
   assert(loaded.offline.evidence_cache_retention_hours == 19);
   assert(loaded.config_signing.signature_required);

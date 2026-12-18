@@ -429,6 +429,8 @@ static void test_post_script_cas_and_restore(void) {
   }
   rand64k[len64k] = '\0';
 
+  s3_setenv("EDR_ORDINARY_HISTORY", "1");
+  s3_setenv("EDR_EVIDENCE_FIELD_ENCRYPT", "1");
   s3_setenv("EDR_P0_SCRIPT_CAS", "1");
   s3_setenv("EDR_P0_POST_SCRIPT_CAS", "1");
   edr_local_evidence_cache_test_set_now_unix_ns(t0);
@@ -996,6 +998,61 @@ static void test_flood_rollover_settingbackup_and_storage_options(void) {
   s3_unsetenv("EDR_TEST_PROCESS_FLOOD_PER_MIN");
 }
 
+static void test_p0_script_unqualified_noise_isolated_on_readback(void) {
+  const int64_t sec = INT64_C(1000000000);
+  const int64_t t0 = INT64_C(1797205000000000000);
+  char db[256];
+  make_db_path(db, sizeof(db), "script-noise-filter");
+  remove_db_files(db);
+
+  s3_setenv("EDR_ORDINARY_HISTORY", "1");
+  s3_setenv("EDR_EVIDENCE_FIELD_ENCRYPT", "1");
+  s3_setenv("EDR_P0_SCRIPT_CAS", "1");
+  s3_setenv("EDR_P0_POST_SCRIPT_CAS", "1");
+  edr_local_evidence_cache_test_set_now_unix_ns(t0);
+  edr_local_evidence_cache_test_set_retention_monotonic_ms(1000);
+  assert(edr_local_evidence_cache_open(db, 32u, 24u) == 0);
+
+  EdrBehaviorRecord *proc = calloc(1, sizeof(*proc));
+  EdrBehaviorRecord *post = calloc(1, sizeof(*post));
+  assert(proc && post);
+  init_proc_p0(proc, t0, 950u, 9501u, UINT64_C(133000000000000950), "proc-noise-owner");
+  assert(edr_local_evidence_cache_record_alert_context(proc, NULL) == 0);
+
+  /* 1. Unqualified process_tree_snapshot type=40 (e.g. windows_isolate_host.ps1 callback). */
+  edr_local_evidence_cache_test_set_now_unix_ns(t0 + sec);
+  init_ps4104_rec(post, t0 + sec, 950u, 9501u,
+                  UINT64_C(133000000000000950), "noise-snapshot-1", "snap");
+  snprintf(post->process_generation_source, sizeof(post->process_generation_source),
+           "process_tree_snapshot");
+  edr_local_evidence_cache_record_behavior(post);
+
+  /* 2. Verified type=40 without a ps4104_ticket inside type=1 powershell window. */
+  init_ps4104_rec(post, t0 + 2 * sec, 950u, 9501u,
+                  UINT64_C(133000000000000950), "noise-noticket-2", "preview");
+  edr_local_evidence_cache_record_behavior(post);
+
+  /* 3. Valid staged 4104 block succeeds and reads back cleanly with zero integrity errors. */
+  const char *orig_text = "Write-Output 'legit-p0-script-body'";
+  init_ps4104_rec(post, t0 + 3 * sec, 950u, 9501u,
+                  UINT64_C(133000000000000950), "valid-post-3", orig_text);
+  record_post_original(post, (uint64_t)(t0 + 2 * sec + 500), orig_text, strlen(orig_text));
+
+  assert(sql_i64(db, "SELECT count(*) FROM context_facts WHERE json_extract(manifest_template_json,'$.type')=40") == 1);
+  const char *origs[1] = {orig_text};
+  const size_t lens[1] = {strlen(orig_text)};
+  verify_post_scripts_paginated(proc, t0 + 60 * sec, 1u, origs, lens);
+
+  edr_local_evidence_cache_close();
+  free(proc);
+  free(post);
+  remove_db_files(db);
+  s3_unsetenv("EDR_ORDINARY_HISTORY");
+  s3_unsetenv("EDR_EVIDENCE_FIELD_ENCRYPT");
+  s3_unsetenv("EDR_P0_SCRIPT_CAS");
+  s3_unsetenv("EDR_P0_POST_SCRIPT_CAS");
+}
+
 int main(void) {
   test_4104_whitespace_end_to_end();
   test_post_script_cas_and_restore();
@@ -1005,6 +1062,7 @@ int main(void) {
   test_p0_script_budget_flood_observability();
   test_process_flood_limiter_and_generation_elevation();
   test_flood_rollover_settingbackup_and_storage_options();
+  test_p0_script_unqualified_noise_isolated_on_readback();
   puts("p0_script_stage3 ok");
   return 0;
 }

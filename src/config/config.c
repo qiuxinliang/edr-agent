@@ -841,6 +841,9 @@ static void load_event_filter(toml_table_t *t, EdrConfig *cfg) {
   take_string(toml_string_in(t, "agent_internal_patterns"),
               cfg->event_filter.agent_internal_patterns,
               sizeof(cfg->event_filter.agent_internal_patterns));
+  take_string(toml_string_in(t, "low_value_noise_dirs"),
+              cfg->event_filter.low_value_noise_dirs,
+              sizeof(cfg->event_filter.low_value_noise_dirs));
 }
 
 static void rule_take_str(toml_table_t *rt, const char *key, char *dst, size_t cap) {
@@ -2369,6 +2372,7 @@ void edr_config_apply_defaults(EdrConfig *cfg) {
            sizeof(cfg->event_filter.agent_internal_patterns), "%s",
            "\\edr_forensic\\, /edr_forensic/, cmd_forensic_, auto-forensic_, "
            "forensic_bundle, source=agent_internal");
+  cfg->event_filter.low_value_noise_dirs[0] = '\0';
 
   cfg->preprocessing.dedup_window_s = 30u;
   cfg->preprocessing.high_freq_threshold = 100u;
@@ -3475,6 +3479,7 @@ static const PolicyField policy_fields[] = {
   POLICY_FIELD("event_filter", "low_value_suffixes", event_filter.low_value_suffixes, STRING),
   POLICY_FIELD("event_filter", "temp_xml_patterns", event_filter.temp_xml_patterns, STRING),
   POLICY_FIELD("event_filter", "agent_internal_patterns", event_filter.agent_internal_patterns, STRING),
+  POLICY_FIELD("event_filter", "low_value_noise_dirs", event_filter.low_value_noise_dirs, STRING),
   POLICY_FIELD("evidence_cache", "include_runtime_writes", evidence_cache.include_runtime_writes, BOOL),
   POLICY_FIELD("evidence_cache", "include_system_dll", evidence_cache.include_system_dll, BOOL),
   POLICY_FIELD("evidence_cache", "ordinary_dedup", evidence_cache.ordinary_dedup, BOOL),

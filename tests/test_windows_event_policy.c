@@ -272,7 +272,7 @@ static void test_cleanmgr_temp_xml_is_not_emitted(void) {
 static void test_system_driver_enumeration_is_not_emitted(void) {
   EdrBehaviorRecord r;
   EdrWindowsEventPolicy p;
-  init_record(&r, EDR_EVENT_FILE_WRITE);
+  init_record(&r, EDR_EVENT_FILE_READ);
   snprintf(r.process_name, sizeof(r.process_name), "svchost.exe");
   snprintf(r.file_path, sizeof(r.file_path),
            "\\Device\\HarddiskVolume3\\Windows\\System32\\drivers\\ndisuio.sys");
@@ -284,6 +284,33 @@ static void test_system_driver_enumeration_is_not_emitted(void) {
   assert(!p.should_emit);
   assert(!p.should_persist);
   assert(strstr(p.reason, "known_windows_driver_enumeration") != NULL);
+}
+
+static void test_system_driver_write_remains_suspicious_byovd(void) {
+  static const EdrEventType write_types[] = {
+      EDR_EVENT_FILE_CREATE,
+      EDR_EVENT_FILE_WRITE,
+      EDR_EVENT_FILE_RENAME,
+      EDR_EVENT_FILE_PERMISSION_CHANGE,
+  };
+  for (size_t i = 0u; i < sizeof(write_types) / sizeof(write_types[0]); ++i) {
+    EdrBehaviorRecord r;
+    EdrWindowsEventPolicy p;
+    init_record(&r, write_types[i]);
+    snprintf(r.process_name, sizeof(r.process_name), "svchost.exe");
+    snprintf(r.file_path, sizeof(r.file_path),
+             "C:\\Windows\\System32\\drivers\\evil.sys");
+    edr_windows_event_policy_apply(&r);
+    edr_windows_event_policy_evaluate(&r, &p);
+    assert(p.applies);
+    assert(!p.noisy);
+    assert(p.suspicious);
+    assert(p.high_value);
+    assert(p.should_emit);
+    assert(p.should_persist);
+    assert(r.priority == 0u);
+    assert(strstr(p.reason, "service_or_driver_path_modified") != NULL);
+  }
 }
 
 static void test_powershell_policy_probe_is_not_emitted(void) {
@@ -771,6 +798,122 @@ static void test_dllhost_settingbackup_noise_and_com_hijack_guards(void) {
   assert(!p.noisy && p.should_emit && p.should_persist);
 }
 
+static void test_startup_task_read_vs_mutation(void) {
+  EdrBehaviorRecord r;
+  EdrWindowsEventPolicy p;
+  init_record(&r, EDR_EVENT_FILE_READ);
+  snprintf(r.process_name, sizeof(r.process_name), "MsMpEng.exe");
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Windows\\System32\\Tasks\\Microsoft\\Windows\\UpdateOrchestrator\\ScheduleScan");
+  edr_windows_event_policy_apply(&r);
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(p.applies);
+  assert(!p.suspicious && !p.high_value);
+  assert(!p.should_emit && !p.should_persist);
+  assert(r.priority != 0u);
+
+  static const EdrEventType mutations[] = {
+      EDR_EVENT_FILE_CREATE,
+      EDR_EVENT_FILE_WRITE,
+      EDR_EVENT_FILE_RENAME,
+      EDR_EVENT_FILE_DELETE,
+      EDR_EVENT_FILE_PERMISSION_CHANGE,
+  };
+  for (size_t i = 0u; i < sizeof(mutations) / sizeof(mutations[0]); ++i) {
+    init_record(&r, mutations[i]);
+    snprintf(r.process_name, sizeof(r.process_name), "powershell.exe");
+    snprintf(r.file_path, sizeof(r.file_path),
+             "C:\\Windows\\System32\\Tasks\\EvilPersistTask");
+    edr_windows_event_policy_apply(&r);
+    edr_windows_event_policy_evaluate(&r, &p);
+    assert(p.suspicious && p.high_value);
+    assert(p.should_emit && p.should_persist);
+    assert(r.priority == 0u);
+  }
+
+  init_record(&r, EDR_EVENT_FILE_READ);
+  r.priority = 0u;
+  snprintf(r.process_name, sizeof(r.process_name), "powershell.exe");
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Windows\\System32\\Tasks\\SensitiveTask.xml");
+  edr_windows_event_policy_apply(&r);
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(p.high_value && p.should_emit && p.should_persist);
+}
+
+static void test_copilot_user_data_noise_and_credential_guard(void) {
+  EdrBehaviorRecord r;
+  EdrWindowsEventPolicy p;
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  snprintf(r.process_name, sizeof(r.process_name), "copilotapp.exe");
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Users\\testpc\\AppData\\Local\\Microsoft\\Copilot\\User Data\\Default\\load_statistics.db-wal");
+  edr_windows_event_policy_apply(&r);
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(p.noisy && !p.high_value && !p.should_emit && !p.should_persist);
+  assert(strstr(p.reason, "known_windows_noise_path") != NULL);
+
+  static const char *const protected_paths[] = {
+      "C:\\Users\\testpc\\AppData\\Local\\Microsoft\\Copilot\\User Data\\Default\\Login Data",
+      "C:\\Users\\testpc\\AppData\\Local\\Microsoft\\Copilot\\User Data\\Default\\Network\\Cookies",
+      "C:\\Users\\testpc\\AppData\\Local\\Microsoft\\Copilot\\User Data\\Local State",
+      "C:\\Users\\testpc\\AppData\\Local\\Microsoft\\Copilot\\User Data\\Default\\Web Data",
+      "C:\\Users\\testpc\\AppData\\Local\\Microsoft\\Copilot\\User Data\\Default\\evil.dll",
+      "C:\\Users\\testpc\\AppData\\Local\\Microsoft\\Copilot\\User Data\\Default\\evil.ps1",
+  };
+  for (size_t i = 0u; i < sizeof(protected_paths) / sizeof(protected_paths[0]); ++i) {
+    init_record(&r, (i < 4u) ? EDR_EVENT_FILE_READ : EDR_EVENT_FILE_WRITE);
+    snprintf(r.process_name, sizeof(r.process_name), "copilotapp.exe");
+    snprintf(r.file_path, sizeof(r.file_path), "%s", protected_paths[i]);
+    edr_windows_event_policy_evaluate(&r, &p);
+    assert(!p.noisy);
+  }
+}
+
+static void test_configured_low_value_noise_dirs_and_guardrails(void) {
+  EdrWindowsEventFilterConfig cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.enabled = 1u;
+  cfg.agent_internal_forensic = 1u;
+  cfg.low_value_file_process = 1u;
+  cfg.low_value_file_suffix = 1u;
+  cfg.temp_xml = 1u;
+  snprintf(cfg.version, sizeof(cfg.version), "agent-event-filter-v1");
+  snprintf(cfg.low_value_noise_dirs, sizeof(cfg.low_value_noise_dirs),
+           "\\, \\users\\, c:\\windows\\, \\appdata\\, *\\cache\\, \\appdata\\local\\vendor\\cache\\");
+  edr_windows_event_policy_configure(&cfg);
+
+  EdrBehaviorRecord r;
+  EdrWindowsEventPolicy p;
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  snprintf(r.process_name, sizeof(r.process_name), "app.exe");
+  snprintf(r.file_path, sizeof(r.file_path), "C:\\Users\\alice\\Documents\\report.txt");
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(!p.noisy);
+
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  snprintf(r.process_name, sizeof(r.process_name), "vendor.exe");
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Users\\alice\\AppData\\Local\\Vendor\\Cache\\state.db-wal");
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(p.noisy && !p.high_value && !p.should_persist);
+  assert(strcmp(p.reason, "configured_low_value_noise_dir") == 0);
+
+  static const char *const blocked_in_dir[] = {
+      "C:\\Users\\alice\\AppData\\Local\\Vendor\\Cache\\evil.exe",
+      "C:\\Users\\alice\\AppData\\Local\\Vendor\\Cache\\evil.ps1",
+      "C:\\Users\\alice\\AppData\\Local\\Vendor\\Cache\\Login Data",
+  };
+  for (size_t i = 0u; i < sizeof(blocked_in_dir) / sizeof(blocked_in_dir[0]); ++i) {
+    init_record(&r, EDR_EVENT_FILE_WRITE);
+    snprintf(r.process_name, sizeof(r.process_name), "vendor.exe");
+    snprintf(r.file_path, sizeof(r.file_path), "%s", blocked_in_dir[i]);
+    edr_windows_event_policy_evaluate(&r, &p);
+    assert(!p.noisy);
+  }
+  edr_windows_event_policy_configure(NULL);
+}
+
 int main(void) {
   edr_windows_event_policy_configure(NULL);
   test_registry_hive_path_boundary();
@@ -787,6 +930,7 @@ int main(void) {
   test_agent_forensic_marker_preserves_file_classification();
   test_cleanmgr_temp_xml_is_not_emitted();
   test_system_driver_enumeration_is_not_emitted();
+  test_system_driver_write_remains_suspicious_byovd();
   test_powershell_policy_probe_is_not_emitted();
   test_systemprofile_cache_db_is_not_emitted();
   test_installservice_catalog_is_not_emitted();
@@ -809,6 +953,9 @@ int main(void) {
   test_winsxs_temp_and_delete_are_excluded_from_temp_drop();
   test_user_temp_payload_drops_remain_high_value();
   test_dllhost_settingbackup_noise_and_com_hijack_guards();
+  test_startup_task_read_vs_mutation();
+  test_copilot_user_data_noise_and_credential_guard();
+  test_configured_low_value_noise_dirs_and_guardrails();
   puts("windows_event_policy ok");
   return 0;
 }

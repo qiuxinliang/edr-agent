@@ -21627,6 +21627,337 @@ static void test_single_file_write_p0_candidate_folding(void) {
   edr_local_evidence_cache_close();
   cleanup_test_sqlite_path(db);
 }
+
+static void test_ps4104_unqualified_context_not_persisted(void) {
+  char db[512];
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  cleanup_test_sqlite_path(db);
+  edr_pt_cache_init();
+  assert(edr_local_evidence_cache_open(db, 32u, 24u) == 0);
+
+  int64_t t0 = INT64_C(1797491000000000000);
+  EdrBehaviorRecord owner1, owner40, post;
+
+  /* Open qualified type=1 powershell.exe alert owner (pid=8901, start_key=89101). */
+  init_record(&owner1, EDR_EVENT_PROCESS_CREATE);
+  snprintf(owner1.tenant_id, sizeof(owner1.tenant_id), "t-ps-gate");
+  snprintf(owner1.endpoint_id, sizeof(owner1.endpoint_id), "ep-ps-gate");
+  snprintf(owner1.event_id, sizeof(owner1.event_id), "ps-owner-1");
+  owner1.pid = 8901u;
+  owner1.ppid = 500u;
+  owner1.event_time_ns = t0;
+  set_record_generation(&owner1, 89101u);
+  snprintf(owner1.process_name, sizeof(owner1.process_name), "powershell.exe");
+  snprintf(owner1.exe_path, sizeof(owner1.exe_path), "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+  snprintf(owner1.cmdline, sizeof(owner1.cmdline), "powershell.exe -NoProfile -Command test");
+  snprintf(owner1.process_generation_source, sizeof(owner1.process_generation_source), "kernel_payload_live_telemetry");
+  snprintf(owner1.source_completeness, sizeof(owner1.source_completeness), "COMPLETE");
+  assert(put_generation(8901u, 500u, "powershell.exe", owner1.cmdline, owner1.exe_path,
+                        "cmd.exe", (uint64_t)t0 - 1000000000ULL, 89101u) == 0);
+  assert(edr_local_evidence_cache_record_alert_context(&owner1, NULL) == 0);
+
+  /* Open qualified type=40 alert owner on a distinct generation (pid=8902, start_key=89102). */
+  init_record(&owner40, EDR_EVENT_SCRIPT_POWERSHELL);
+  snprintf(owner40.tenant_id, sizeof(owner40.tenant_id), "t-ps-gate");
+  snprintf(owner40.endpoint_id, sizeof(owner40.endpoint_id), "ep-ps-gate");
+  snprintf(owner40.event_id, sizeof(owner40.event_id), "ps-owner-40");
+  owner40.pid = 8902u;
+  owner40.ppid = 500u;
+  owner40.event_time_ns = t0;
+  set_record_generation(&owner40, 89102u);
+  snprintf(owner40.process_name, sizeof(owner40.process_name), "powershell.exe");
+  snprintf(owner40.process_generation_source, sizeof(owner40.process_generation_source), "process_tree_cache_verified");
+  snprintf(owner40.source_completeness, sizeof(owner40.source_completeness), "COMPLETE");
+  snprintf(owner40.script_snippet, sizeof(owner40.script_snippet), "Invoke-Mimikatz");
+  assert(edr_local_evidence_cache_record_alert_context(&owner40, NULL) == 0);
+
+  /* Feed unqualified and qualified type=40 records into owner1 (type=1). */
+  init_record(&post, EDR_EVENT_SCRIPT_POWERSHELL);
+  snprintf(post.tenant_id, sizeof(post.tenant_id), "t-ps-gate");
+  snprintf(post.endpoint_id, sizeof(post.endpoint_id), "ep-ps-gate");
+  post.pid = 8901u;
+  post.ppid = 500u;
+  set_record_generation(&post, 89101u);
+  snprintf(post.process_name, sizeof(post.process_name), "powershell.exe");
+  snprintf(post.script_snippet, sizeof(post.script_snippet), "Write-Host test");
+
+  /* Unqualified: process_tree_snapshot (must NOT be stored in context_facts). */
+  post.event_time_ns = t0 + 1000000000LL;
+  snprintf(post.event_id, sizeof(post.event_id), "ps-bad-snapshot");
+  snprintf(post.process_generation_source, sizeof(post.process_generation_source), "process_tree_snapshot");
+  edr_local_evidence_cache_record_behavior(&post);
+
+  /* Unqualified for type=1 owner: verified source, no ps4104_ticket. */
+  post.event_time_ns = t0 + 2000000000LL;
+  snprintf(post.event_id, sizeof(post.event_id), "ps-bad-noticket");
+  snprintf(post.process_generation_source, sizeof(post.process_generation_source), "process_tree_cache_verified");
+  edr_local_evidence_cache_record_behavior(&post);
+
+  /* Qualified for type=1 owner: verified source + staged ps4104_ticket. */
+  post.event_time_ns = t0 + 3000000000LL;
+  snprintf(post.event_id, sizeof(post.event_id), "ps-good-ticket");
+  post.ps4104_ticket = edr_behavior_stage_ps4104(
+      post.pid, post.process_start_key, post.process_creation_filetime_100ns,
+      (uint64_t)(t0 + 2500000000LL), (uint64_t)post.event_time_ns,
+      "Write-Output ok", 15u);
+  assert(post.ps4104_ticket != 0u);
+  edr_local_evidence_cache_record_behavior(&post);
+  edr_behavior_release_ps4104(post.ps4104_ticket);
+  post.ps4104_ticket = 0u;
+
+  /* Feed truncated vs qualified type=40 into owner40 (type=40). */
+  post.pid = 8902u;
+  set_record_generation(&post, 89102u);
+  post.event_time_ns = t0 + 4000000000LL;
+  snprintf(post.event_id, sizeof(post.event_id), "ps-bad-trunc");
+  snprintf(post.source_truncated_fields, sizeof(post.source_truncated_fields), "script_snippet");
+  snprintf(post.source_completeness, sizeof(post.source_completeness), "TRUNCATED");
+  edr_local_evidence_cache_record_behavior(&post);
+
+  post.event_time_ns = t0 + 5000000000LL;
+  snprintf(post.event_id, sizeof(post.event_id), "ps-good-snippet");
+  post.source_truncated_fields[0] = '\0';
+  snprintf(post.source_completeness, sizeof(post.source_completeness), "COMPLETE");
+  edr_local_evidence_cache_record_behavior(&post);
+
+  assert(sqlite_scalar_integer(
+      db, "SELECT COUNT(*) FROM context_facts WHERE json_extract(manifest_template_json,'$.type')=40;") == 2);
+
+  edr_local_evidence_cache_close();
+  edr_pt_cache_shutdown();
+  cleanup_test_sqlite_path(db);
+}
+
+static void test_gen_elevated_keeps_startup_cache_filtered(void) {
+  char db[512], owner_id[160];
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  cleanup_test_sqlite_path(db);
+  edr_pt_cache_init();
+  assert(edr_local_evidence_cache_open(db, 32u, 24u) == 0);
+
+  int64_t t0 = INT64_C(1797492000000000000);
+  EdrBehaviorRecord owner, f;
+  init_record(&owner, EDR_EVENT_NET_CONNECT);
+  snprintf(owner.tenant_id, sizeof(owner.tenant_id), "t-elev");
+  snprintf(owner.endpoint_id, sizeof(owner.endpoint_id), "ep-elev");
+  snprintf(owner.event_id, sizeof(owner.event_id), "elev-owner");
+  owner.pid = 8911u;
+  owner.ppid = 500u;
+  owner.event_time_ns = t0;
+  set_record_generation(&owner, 89111u);
+  snprintf(owner.process_name, sizeof(owner.process_name), "powershell.exe");
+  snprintf(owner.net_dst, sizeof(owner.net_dst), "10.0.0.8");
+  owner.net_dport = 445u;
+  edr_local_evidence_cache_record_behavior(&owner);
+  sqlite_candidate_id_for_source_event(db, owner.event_id, owner_id, sizeof(owner_id));
+
+  edr_local_evidence_cache_elevate_generation(
+      owner.pid, owner.process_start_key, owner.process_creation_filetime_100ns, t0);
+
+  /* StartupProfileData-NonInteractive stays filtered even with gen_elevated == 1. */
+  init_record(&f, EDR_EVENT_FILE_WRITE);
+  snprintf(f.tenant_id, sizeof(f.tenant_id), "t-elev");
+  snprintf(f.endpoint_id, sizeof(f.endpoint_id), "ep-elev");
+  snprintf(f.event_id, sizeof(f.event_id), "elev-startup-noise");
+  f.pid = owner.pid;
+  f.ppid = owner.ppid;
+  f.priority = 1u;
+  f.event_time_ns = t0 + 1000000000LL;
+  set_record_generation(&f, 89111u);
+  snprintf(f.process_name, sizeof(f.process_name), "powershell.exe");
+  snprintf(f.file_path, sizeof(f.file_path),
+           "C:\\WINDOWS\\system32\\config\\systemprofile\\AppData\\Local\\Microsoft\\Windows\\PowerShell\\StartupProfileData-NonInteractive");
+  edr_local_evidence_cache_record_behavior(&f);
+  assert(sqlite_post_artifact_count(db, owner_id, "elev-startup-noise") == 0u);
+
+  /* Real file write in C:\Temp\drop.dat IS still persisted for elevated generation. */
+  snprintf(f.event_id, sizeof(f.event_id), "elev-real-drop");
+  f.event_time_ns = t0 + 2000000000LL;
+  snprintf(f.file_path, sizeof(f.file_path), "C:\\Temp\\drop.dat");
+  edr_local_evidence_cache_record_behavior(&f);
+  assert(sqlite_post_artifact_count(db, owner_id, "elev-real-drop") == 1u);
+
+  edr_local_evidence_cache_close();
+  edr_pt_cache_shutdown();
+  cleanup_test_sqlite_path(db);
+}
+
+static void test_post_file_dedup_per_candidate_and_ransom_guard(void) {
+  char db[512], cand_a[160], cand_b[160];
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  cleanup_test_sqlite_path(db);
+  test_setenv("EDR_EVIDENCE_CONTEXT_WINDOW_S", "120");
+  edr_pt_cache_init();
+  assert(edr_local_evidence_cache_open(db, 32u, 24u) == 0);
+
+  struct timespec now_ts;
+  assert(timespec_get(&now_ts, TIME_UTC) == TIME_UTC);
+  int64_t t0 = (int64_t)now_ts.tv_sec * 1000000000LL;
+  assert(put_generation(8921u, 500u, "powershell.exe", "powershell.exe",
+                        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+                        "cmd.exe", (uint64_t)t0 - 1000000000ULL, 89211u) == 0);
+
+  /* Open window A. */
+  EdrBehaviorRecord anchor;
+  init_record(&anchor, EDR_EVENT_FILE_WRITE);
+  snprintf(anchor.tenant_id, sizeof(anchor.tenant_id), "t-dedup-cand");
+  snprintf(anchor.endpoint_id, sizeof(anchor.endpoint_id), "ep-dedup-cand");
+  snprintf(anchor.event_id, sizeof(anchor.event_id), "cand-a");
+  anchor.pid = 8921u;
+  anchor.ppid = 500u;
+  anchor.priority = 1u;
+  anchor.event_time_ns = t0;
+  set_record_generation(&anchor, 89211u);
+  snprintf(anchor.process_name, sizeof(anchor.process_name), "powershell.exe");
+  snprintf(anchor.file_path, sizeof(anchor.file_path), "C:\\Temp\\trigger-a.exe");
+  edr_local_evidence_cache_record_behavior(&anchor);
+  sqlite_candidate_id_for_source_event(db, "cand-a", cand_a, sizeof(cand_a));
+
+  /* Write C:\UserData\archive.zip (non-candidate FILE_WRITE) 10 times -> 1 fact for A. */
+  EdrBehaviorRecord post = anchor;
+  post.priority = 1u;
+  post.file_key = 777u;
+  snprintf(post.file_path, sizeof(post.file_path), "C:\\UserData\\archive.zip");
+  assert(edr_local_evidence_cache_is_candidate(&post) == 0);
+  for (int i = 0; i < 10; ++i) {
+    snprintf(post.event_id, sizeof(post.event_id), "zip-a-%d", i);
+    post.event_time_ns = t0 + 1000000000LL + (int64_t)i * 100000000LL;
+    edr_local_evidence_cache_record_behavior(&post);
+  }
+  assert(sqlite_post_artifact_count(db, cand_a, "zip-a-0") == 1u);
+  assert(sqlite_post_artifact_count(db, cand_a, "zip-a-1") == 0u);
+
+  /* Open window B for the same generation -> write 10 more chunks within 10s window. */
+  snprintf(anchor.event_id, sizeof(anchor.event_id), "cand-b");
+  anchor.event_time_ns = t0 + 3000000000LL;
+  snprintf(anchor.file_path, sizeof(anchor.file_path), "C:\\Temp\\trigger-b.exe");
+  edr_local_evidence_cache_record_behavior(&anchor);
+  sqlite_candidate_id_for_source_event(db, "cand-b", cand_b, sizeof(cand_b));
+
+  for (int i = 0; i < 10; ++i) {
+    snprintf(post.event_id, sizeof(post.event_id), "zip-b-%d", i);
+    post.event_time_ns = t0 + 4000000000LL + (int64_t)i * 100000000LL;
+    edr_local_evidence_cache_record_behavior(&post);
+  }
+  /* Window B MUST receive zip-b-0 while window A must NOT receive duplicates. */
+  assert(sqlite_post_artifact_count(db, cand_b, "zip-b-0") == 1u);
+  assert(sqlite_post_artifact_count(db, cand_b, "zip-b-1") == 0u);
+  assert(sqlite_post_artifact_count(db, cand_a, "zip-b-0") == 0u);
+
+  /* FILE_CREATE and ransom_content_sampled=1 writes are NEVER deduped. */
+  post.type = EDR_EVENT_FILE_CREATE;
+  post.event_time_ns = t0 + 6000000000LL;
+  snprintf(post.event_id, sizeof(post.event_id), "zip-create-1");
+  edr_local_evidence_cache_record_behavior(&post);
+  assert(sqlite_post_artifact_count(db, cand_b, "zip-create-1") == 1u);
+
+  post.type = EDR_EVENT_FILE_WRITE;
+  post.ransom_content_sampled = 1u;
+  post.event_time_ns = t0 + 6500000000LL;
+  snprintf(post.event_id, sizeof(post.event_id), "zip-ransom-1");
+  edr_local_evidence_cache_record_behavior(&post);
+  assert(sqlite_post_artifact_count(db, cand_b, "zip-ransom-1") == 1u);
+
+  edr_local_evidence_cache_close();
+  edr_pt_cache_shutdown();
+  test_unsetenv("EDR_EVIDENCE_CONTEXT_WINDOW_S");
+  cleanup_test_sqlite_path(db);
+}
+
+static void test_net_connect_empty_actor_target_rejected_auth_login_preserved(void) {
+  static const char *const empty_dsts[] = {"", "0.0.0.0", "::"};
+  for (size_t i = 0u; i < sizeof(empty_dsts) / sizeof(empty_dsts[0]); ++i) {
+    EdrBehaviorRecord net;
+    edr_behavior_record_init(&net);
+    net.type = EDR_EVENT_NET_CONNECT;
+    net.priority = 1u;
+    net.pid = 0u;
+    net.net_dport = 445u;
+    snprintf(net.net_dst, sizeof(net.net_dst), "%s", empty_dsts[i]);
+    assert(edr_local_evidence_cache_is_candidate(&net) == 0);
+  }
+
+  EdrBehaviorRecord remote_445;
+  edr_behavior_record_init(&remote_445);
+  remote_445.type = EDR_EVENT_NET_CONNECT;
+  remote_445.priority = 1u;
+  remote_445.pid = 0u;
+  remote_445.net_dport = 445u;
+  snprintf(remote_445.net_dst, sizeof(remote_445.net_dst), "10.0.0.5");
+  assert(edr_local_evidence_cache_is_candidate(&remote_445) == 1);
+
+  EdrBehaviorRecord auth;
+  edr_behavior_record_init(&auth);
+  auth.type = EDR_EVENT_AUTH_LOGIN;
+  auth.priority = 1u;
+  auth.pid = 0u;
+  snprintf(auth.logon_id, sizeof(auth.logon_id), "0x3e7");
+  assert(edr_local_evidence_cache_is_candidate(&auth) == 1);
+}
+
+static void test_ordinary_history_skips_low_value_noise_keeps_driver_write(void) {
+  char db[512], oh_db[544], oh_wal[544], oh_shm[544];
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  cleanup_test_sqlite_path(db);
+  snprintf(oh_db, sizeof(oh_db), "%s.ordinary-history", db);
+  snprintf(oh_wal, sizeof(oh_wal), "%s.ordinary-history-wal", db);
+  snprintf(oh_shm, sizeof(oh_shm), "%s.ordinary-history-shm", db);
+  remove(oh_db); remove(oh_wal); remove(oh_shm);
+
+  test_setenv("EDR_ORDINARY_HISTORY", "1");
+  edr_pt_cache_init();
+  assert(edr_local_evidence_cache_open(db, 32u, 24u) == 0);
+
+  int64_t t0 = INT64_C(1797493000000000000);
+  EdrBehaviorRecord r;
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  snprintf(r.tenant_id, sizeof(r.tenant_id), "t-oh-noise");
+  snprintf(r.endpoint_id, sizeof(r.endpoint_id), "ep-oh-noise");
+  r.pid = 8931u;
+  r.ppid = 500u;
+  r.priority = 1u;
+  set_record_generation(&r, 89311u);
+  snprintf(r.process_name, sizeof(r.process_name), "powershell.exe");
+
+  /* 1. StartupProfileData-NonInteractive is blocked from p0_candidates and context_facts,
+   * while ordinary-history retains runtime writes when EDR_ORDINARY_HISTORY=1. */
+  r.event_time_ns = t0;
+  snprintf(r.event_id, sizeof(r.event_id), "oh-startup-noise");
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\WINDOWS\\system32\\config\\systemprofile\\AppData\\Local\\Microsoft\\Windows\\PowerShell\\StartupProfileData-NonInteractive");
+  assert(edr_local_evidence_cache_is_candidate(&r) == 0);
+  edr_local_evidence_cache_record_behavior(&r);
+
+  /* 2. Routine FILE_READ of ndisuio.sys is blocked from p0_candidates/context_facts. */
+  r.type = EDR_EVENT_FILE_READ;
+  r.event_time_ns = t0 + 1000000LL;
+  snprintf(r.event_id, sizeof(r.event_id), "oh-driver-read");
+  snprintf(r.file_path, sizeof(r.file_path), "C:\\Windows\\System32\\drivers\\ndisuio.sys");
+  assert(edr_local_evidence_cache_is_candidate(&r) == 0);
+  edr_local_evidence_cache_record_behavior(&r);
+
+  /* 3. BYOVD FILE_WRITE of evil.sys MUST enter both p0_candidates and ordinary_events. */
+  r.type = EDR_EVENT_FILE_WRITE;
+  r.event_time_ns = t0 + 2000000LL;
+  snprintf(r.event_id, sizeof(r.event_id), "oh-driver-write");
+  snprintf(r.file_path, sizeof(r.file_path), "C:\\Windows\\System32\\drivers\\evil.sys");
+  assert(edr_local_evidence_cache_is_candidate(&r) == 1);
+  edr_local_evidence_cache_record_behavior(&r);
+
+  edr_local_evidence_cache_close();
+
+  assert(sqlite_scalar_integer(db, "SELECT COUNT(*) FROM p0_candidates WHERE file_path LIKE '%evil.sys'") == 1);
+  assert(sqlite_scalar_integer(db, "SELECT COUNT(*) FROM p0_candidates WHERE file_path LIKE '%ndisuio.sys'") == 0);
+  sqlite3 *oh_conn = NULL;
+  assert(sqlite3_open_v2(oh_db, &oh_conn, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK && oh_conn != NULL);
+  assert(compact_scalar(oh_conn, "SELECT COUNT(*) FROM ordinary_events WHERE source_event_id='oh-driver-write'") == 1);
+  sqlite3_close(oh_conn);
+
+  edr_pt_cache_shutdown();
+  test_unsetenv("EDR_ORDINARY_HISTORY");
+  remove(oh_db); remove(oh_wal); remove(oh_shm);
+  cleanup_test_sqlite_path(db);
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -22285,6 +22616,11 @@ int main(int argc, char **argv) {
 #if defined(EDR_HAVE_SQLITE)
   RUN_CACHE_CASE("context", test_rtq_candidate_scan_coverage());
   RUN_CACHE_CASE("context", test_single_file_write_p0_candidate_folding());
+  RUN_CACHE_CASE("context", test_ps4104_unqualified_context_not_persisted());
+  RUN_CACHE_CASE("context", test_gen_elevated_keeps_startup_cache_filtered());
+  RUN_CACHE_CASE("context", test_post_file_dedup_per_candidate_and_ransom_guard());
+  RUN_CACHE_CASE("context", test_net_connect_empty_actor_target_rejected_auth_login_preserved());
+  RUN_CACHE_CASE("context", test_ordinary_history_skips_low_value_noise_keeps_driver_write());
 #endif
   RUN_CACHE_CASE("context", test_rtq_signed_scope_and_legacy_aliases());
   RUN_CACHE_CASE("context", test_file_sha256_query_uses_file_evidence_cache());

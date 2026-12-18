@@ -145,6 +145,10 @@ typedef struct {
 
 static const P0ScriptDelayOverride *s_p0_script_delay_override;
 
+static int p0_script_delay_override_active(void) {
+  return s_p0_script_delay_override != NULL;
+}
+
 static void p0_script_delay_free_slot_locked(P0ScriptDelaySlot *s) {
   if (!s) return;
   if (s->original) {
@@ -168,6 +172,12 @@ static void p0_script_delay_clear_locked(void) {
   s_p0_script_delay_override = NULL;
 #endif
 }
+
+#ifndef EDR_HAVE_FIELD_AES_GCM
+static int p0_script_delay_override_active(void) {
+  return 0;
+}
+#endif
 
 static void p0_script_delay_stage_locked(const EdrBehaviorRecord *r) {
 #ifdef EDR_HAVE_FIELD_AES_GCM

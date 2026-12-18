@@ -1486,6 +1486,8 @@ static void edr_agent_apply_event_filter_config(const EdrConfig *cfg) {
            cfg->event_filter.temp_xml_patterns);
   snprintf(fc.agent_internal_patterns, sizeof(fc.agent_internal_patterns), "%s",
            cfg->event_filter.agent_internal_patterns);
+  snprintf(fc.low_value_noise_dirs, sizeof(fc.low_value_noise_dirs), "%s",
+           cfg->event_filter.low_value_noise_dirs);
   edr_windows_event_policy_configure(&fc);
 }
 

@@ -87,6 +87,7 @@ typedef struct EdrConfig {
     char low_value_suffixes[1024];
     char temp_xml_patterns[1024];
     char agent_internal_patterns[1024];
+    char low_value_noise_dirs[1024];
   } event_filter;
 
   EdrEvidenceCachePolicy evidence_cache;
