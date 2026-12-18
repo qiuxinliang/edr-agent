@@ -1623,6 +1623,7 @@ add_executable(test_windows_event_policy ${CMAKE_CURRENT_SOURCE_DIR}/test_window
   ${CMAKE_SOURCE_DIR}/src/preprocess/behavior_record.c
   ${CMAKE_SOURCE_DIR}/src/preprocess/windows_event_policy.c)
 target_include_directories(test_windows_event_policy PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(test_windows_event_policy PRIVATE Threads::Threads)
 edr_apply_test_warnings(test_windows_event_policy)
 add_test(NAME windows_event_policy COMMAND test_windows_event_policy WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 

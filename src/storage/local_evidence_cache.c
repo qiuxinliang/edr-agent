@@ -10808,6 +10808,36 @@ static int evidence_string_has_high_signal(const char *text);
 static int evidence_has_priority_or_high_confidence_context(const EdrBehaviorRecord *r,
                                                              EvidenceContextFacts *facts);
 
+static int evidence_is_trusted_powershell_exe_path(const char *exe) {
+  static const char *const kSys32 =
+      "\\windows\\system32\\windowspowershell\\v1.0\\powershell.exe";
+  static const char *const kWow64 =
+      "\\windows\\syswow64\\windowspowershell\\v1.0\\powershell.exe";
+  static const char *const kDevPrefix = "\\device\\harddiskvolume";
+  if (!exe || !exe[0]) {
+    return 0;
+  }
+  if (isalpha((unsigned char)exe[0]) && exe[1] == ':') {
+    return edr_win_path_eq_ci(exe + 2, kSys32) || edr_win_path_eq_ci(exe + 2, kWow64);
+  }
+  if (edr_win_path_eq_ci(exe, kSys32) || edr_win_path_eq_ci(exe, kWow64)) {
+    return 1;
+  }
+  const char *p = exe;
+  const char *q = kDevPrefix;
+  while (*p && *q && edr_win_fold_path_ch(*p) == *q) {
+    ++p;
+    ++q;
+  }
+  if (!*q && isdigit((unsigned char)*p)) {
+    while (isdigit((unsigned char)*p)) {
+      ++p;
+    }
+    return edr_win_path_eq_ci(p, kSys32) || edr_win_path_eq_ci(p, kWow64);
+  }
+  return 0;
+}
+
 /* This runtime-generated cache adds no command or target evidence. Limit the
  * exclusion to the observed ordinary writer, exact system-profile object and
  * non-destructive operations; never turn the surrounding directory into an
@@ -10817,14 +10847,17 @@ static int evidence_is_powershell_startup_cache_noise(const EdrBehaviorRecord *r
   static const char object[] =
       "\\windows\\system32\\config\\systemprofile\\appdata\\local\\microsoft"
       "\\windows\\powershell\\startupprofiledata-noninteractive";
-  if (!r || (r->type != EDR_EVENT_FILE_WRITE && r->type != EDR_EVENT_FILE_CREATE) ||
+  if (!r ||
+      (r->type != EDR_EVENT_FILE_WRITE && r->type != EDR_EVENT_FILE_CREATE &&
+       r->type != EDR_EVENT_FILE_READ) ||
       r->priority == 0u || evidence_has_priority_or_high_confidence_context(r, facts) ||
       r->pmfe_snapshot[0] || r->cert_revoked_ancestor ||
       r->collector_evidence_gate[0] || r->source_truncated_fields[0] ||
       evidence_string_has_high_signal(r->cmdline) ||
       evidence_string_has_high_signal(r->script_snippet) ||
       strlen(r->process_name) != strlen("powershell.exe") ||
-      !evidence_contains_ci(r->process_name, "powershell.exe")) {
+      !evidence_contains_ci(r->process_name, "powershell.exe") ||
+      (r->exe_path[0] && !evidence_is_trusted_powershell_exe_path(r->exe_path))) {
     return 0;
   }
   const char *path = r->file_path;
@@ -10844,9 +10877,13 @@ static int evidence_is_powershell_startup_cache_noise(const EdrBehaviorRecord *r
     const cJSON *score = cJSON_GetObjectItemCaseSensitive(quality, "score");
     const cJSON *action = cJSON_GetObjectItemCaseSensitive(quality, "selection_action");
     const cJSON *trigger = cJSON_GetObjectItemCaseSensitive(root, "detection_trigger");
-    int baseline = baseline_context_has_no_server_signal(root, 1, 0) &&
-        cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "suppressed")) &&
-        cJSON_IsNumber(score) && score->valuedouble == 32.0 &&
+    const cJSON *suppressed = cJSON_GetObjectItemCaseSensitive(root, "suppressed");
+    int baseline_score =
+        ((baseline_context_has_no_server_signal(root, 1, 0) &&
+          cJSON_IsTrue(suppressed) && cJSON_IsNumber(score) && score->valuedouble == 32.0) ||
+         (baseline_context_has_no_server_signal(root, 0, 0) &&
+          cJSON_IsFalse(suppressed) && cJSON_IsNumber(score) && score->valuedouble == 20.0));
+    int baseline = baseline_score &&
         cJSON_IsString(action) &&
         (strcmp(action->valuestring, "emit_context") == 0 ||
          strcmp(action->valuestring, "local_only") == 0) &&
@@ -11096,6 +11133,11 @@ static int evidence_is_low_value_file_noise(const EdrBehaviorRecord *r,
        evidence_contains_ci(path, ".sys.mui") ||
        evidence_contains_ci(path, ":WofCompressedData")) &&
       (evidence_contains_ci(path, ".sys.mui") || evidence_contains_ci(path, ".sys"))) {
+    return 1;
+  }
+  if (!evidence_has_priority_or_high_confidence_context(r, facts) &&
+      !evidence_text_has_high_signal(r, facts) &&
+      edr_windows_event_policy_is_configured_noise_dir(r)) {
     return 1;
   }
   return 0;

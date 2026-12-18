@@ -161,6 +161,10 @@ typedef struct {
   /* Collector-only admission flag: bus priority=0 was granted solely for
    * ransomware burst admission (never parsed from ETW1 payloads). */
   uint8_t ransom_admission_promoted : 1;
+  /* Collector-only admission flag: bus priority=0 was granted solely for
+   * speculative P0-lane protection when IR is unready or file_read path
+   * projection matched before rule evaluation (never parsed from ETW1 payloads). */
+  uint8_t p0_admission_promoted : 1;
   /** §19.10：来自 Microsoft-Windows-TCPIP / WFAS 的 ETW，供攻击面增量刷新去抖联动 */
   uint8_t attack_surface_hint;
   uint8_t process_token_snapshot_truncated;

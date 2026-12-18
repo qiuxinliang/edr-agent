@@ -4,6 +4,14 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
 
 static void init_record(EdrBehaviorRecord *r, EdrEventType t) {
   edr_behavior_record_init(r);
@@ -914,6 +922,193 @@ static void test_configured_low_value_noise_dirs_and_guardrails(void) {
   edr_windows_event_policy_configure(NULL);
 }
 
+static void test_credential_store_anti_bypass_and_browser_self_read(void) {
+  EdrWindowsEventFilterConfig cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.enabled = 1u;
+  cfg.agent_internal_forensic = 1u;
+  cfg.low_value_file_process = 1u;
+  cfg.low_value_file_suffix = 1u;
+  cfg.temp_xml = 1u;
+  snprintf(cfg.version, sizeof(cfg.version), "agent-event-filter-v1");
+  snprintf(cfg.low_value_noise_dirs, sizeof(cfg.low_value_noise_dirs),
+           "\\google\\chrome\\user data\\, \\users\\alice\\.aws\\");
+  edr_windows_event_policy_configure(&cfg);
+
+  const char *chrome_login =
+      "C:\\Users\\alice\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Login Data";
+  const struct {
+    const char *proc;
+    const char *exe;
+  } hostile_readers[] = {
+      {"ordinary_worker.exe", "C:\\EdrEval\\ordinary_worker.exe"},
+      {"chrome.exe", "C:\\Temp\\chrome.exe"},
+      {"chrome.exe", ""},
+      {"msedge.exe", "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"},
+  };
+  for (size_t i = 0u; i < sizeof(hostile_readers) / sizeof(hostile_readers[0]); ++i) {
+    EdrBehaviorRecord r;
+    EdrWindowsEventPolicy p;
+    init_record(&r, EDR_EVENT_FILE_READ);
+    snprintf(r.process_name, sizeof(r.process_name), "%s", hostile_readers[i].proc);
+    snprintf(r.exe_path, sizeof(r.exe_path), "%s", hostile_readers[i].exe);
+    snprintf(r.file_path, sizeof(r.file_path), "%s", chrome_login);
+    edr_windows_event_policy_evaluate(&r, &p);
+    assert(p.high_value && p.should_emit && p.should_persist && !p.noisy);
+    assert(strstr(p.tags, "credential_access") != NULL);
+  }
+
+  /* Same-brand trusted browser self-reads and unrelated Web Data do not mark_high. */
+  const struct {
+    const char *proc;
+    const char *exe;
+    const char *path;
+  } benign_reads[] = {
+      {"msedge.exe", "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+       "C:\\Users\\alice\\AppData\\Local\\Microsoft\\Edge\\User Data\\Default\\Login Data"},
+      {"chrome.exe", "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+       "C:\\Users\\alice\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Network\\Cookies"},
+      {"app.exe", "C:\\Program Files\\MyApp\\app.exe",
+       "C:\\App\\Web Data\\x.json"},
+  };
+  for (size_t i = 0u; i < sizeof(benign_reads) / sizeof(benign_reads[0]); ++i) {
+    EdrBehaviorRecord r;
+    EdrWindowsEventPolicy p;
+    init_record(&r, EDR_EVENT_FILE_READ);
+    snprintf(r.process_name, sizeof(r.process_name), "%s", benign_reads[i].proc);
+    snprintf(r.exe_path, sizeof(r.exe_path), "%s", benign_reads[i].exe);
+    snprintf(r.file_path, sizeof(r.file_path), "%s", benign_reads[i].path);
+    edr_windows_event_policy_evaluate(&r, &p);
+    assert(!p.high_value && !p.suspicious);
+  }
+
+  /* Cloud/dev credentials always mark_high for any process and resist noise dirs. */
+  static const char *const cloud_dev_creds[] = {
+      "C:\\Users\\alice\\.aws\\credentials",
+      "C:\\Users\\alice\\.ssh\\id_rsa",
+      "C:\\Users\\alice\\.kube\\config",
+      "C:\\Users\\alice\\.docker\\config.json",
+      "C:\\Users\\alice\\.git-credentials",
+      "C:\\Users\\alice\\.npmrc",
+      "C:\\Users\\alice\\.pypirc",
+  };
+  for (size_t i = 0u; i < sizeof(cloud_dev_creds) / sizeof(cloud_dev_creds[0]); ++i) {
+    EdrBehaviorRecord r;
+    EdrWindowsEventPolicy p;
+    init_record(&r, EDR_EVENT_FILE_READ);
+    snprintf(r.process_name, sizeof(r.process_name), "chrome.exe");
+    snprintf(r.exe_path, sizeof(r.exe_path),
+             "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe");
+    snprintf(r.file_path, sizeof(r.file_path), "%s", cloud_dev_creds[i]);
+    edr_windows_event_policy_evaluate(&r, &p);
+    assert(p.high_value && p.should_emit && p.should_persist && !p.noisy);
+    assert(strstr(p.tags, "credential_access") != NULL);
+  }
+  EdrBehaviorRecord pub;
+  EdrWindowsEventPolicy pub_p;
+  init_record(&pub, EDR_EVENT_FILE_READ);
+  snprintf(pub.process_name, sizeof(pub.process_name), "git.exe");
+  snprintf(pub.file_path, sizeof(pub.file_path), "C:\\Users\\alice\\.ssh\\id_rsa.pub");
+  edr_windows_event_policy_evaluate(&pub, &pub_p);
+  assert(!pub_p.high_value);
+
+  edr_windows_event_policy_configure(NULL);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI policy_race_writer(LPVOID arg) {
+#else
+static void *policy_race_writer(void *arg) {
+#endif
+  (void)arg;
+  EdrWindowsEventFilterConfig cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.enabled = 1u;
+  cfg.agent_internal_forensic = 1u;
+  cfg.low_value_file_process = 1u;
+  cfg.low_value_file_suffix = 1u;
+  cfg.temp_xml = 1u;
+  snprintf(cfg.version, sizeof(cfg.version), "race-v1");
+  for (int i = 0; i < 2000; ++i) {
+    if (i & 1) {
+      snprintf(cfg.low_value_noise_dirs, sizeof(cfg.low_value_noise_dirs),
+               "\\appdata\\local\\vendor\\cache\\");
+    } else {
+      snprintf(cfg.low_value_noise_dirs, sizeof(cfg.low_value_noise_dirs),
+               "\\google\\chrome\\user data\\");
+    }
+    edr_windows_event_policy_configure(&cfg);
+  }
+  return 0;
+}
+
+static void test_configured_noise_dir_helper_and_concurrency(void) {
+  EdrWindowsEventFilterConfig cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.enabled = 1u;
+  cfg.agent_internal_forensic = 1u;
+  cfg.low_value_file_process = 1u;
+  cfg.low_value_file_suffix = 1u;
+  cfg.temp_xml = 1u;
+  snprintf(cfg.version, sizeof(cfg.version), "helper-v1");
+  snprintf(cfg.low_value_noise_dirs, sizeof(cfg.low_value_noise_dirs),
+           "\\google\\chrome\\user data\\, \\appdata\\local\\vendor\\cache\\");
+  edr_windows_event_policy_configure(&cfg);
+
+  /* Overlaps built-in noisy_dirs AND configured dir -> still returns 1. */
+  EdrBehaviorRecord r;
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  snprintf(r.process_name, sizeof(r.process_name), "chrome.exe");
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Users\\alice\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Cache\\f_1");
+  assert(edr_windows_event_policy_is_configured_noise_dir(&r) == 1);
+
+  /* Protected files & signals must never match configured noise helper. */
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Users\\alice\\AppData\\Local\\Vendor\\Cache\\payload.ps1");
+  assert(edr_windows_event_policy_is_configured_noise_dir(&r) == 0);
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Users\\alice\\AppData\\Local\\Vendor\\Cache\\Login Data");
+  assert(edr_windows_event_policy_is_configured_noise_dir(&r) == 0);
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Users\\alice\\AppData\\Local\\Vendor\\Cache\\data.db");
+  assert(edr_windows_event_policy_is_configured_noise_dir(&r) == 1);
+  r.priority = 0u;
+  assert(edr_windows_event_policy_is_configured_noise_dir(&r) == 0);
+  r.priority = 1u;
+  snprintf(r.pmfe_snapshot, sizeof(r.pmfe_snapshot), "pmfe");
+  assert(edr_windows_event_policy_is_configured_noise_dir(&r) == 0);
+  r.pmfe_snapshot[0] = '\0';
+  snprintf(r.collector_evidence_gate, sizeof(r.collector_evidence_gate), "gate");
+  assert(edr_windows_event_policy_is_configured_noise_dir(&r) == 0);
+
+  cfg.enabled = 0u;
+  edr_windows_event_policy_configure(&cfg);
+  r.collector_evidence_gate[0] = '\0';
+  assert(edr_windows_event_policy_is_configured_noise_dir(&r) == 0);
+
+  /* Concurrent configure + evaluate + is_configured_noise_dir race test. */
+#ifdef _WIN32
+  HANDLE th = CreateThread(NULL, 0, policy_race_writer, NULL, 0, NULL);
+  assert(th != NULL);
+#else
+  pthread_t th;
+  assert(pthread_create(&th, NULL, policy_race_writer, NULL) == 0);
+#endif
+  for (int i = 0; i < 2000; ++i) {
+    EdrWindowsEventPolicy p;
+    edr_windows_event_policy_evaluate(&r, &p);
+    (void)edr_windows_event_policy_is_configured_noise_dir(&r);
+  }
+#ifdef _WIN32
+  WaitForSingleObject(th, INFINITE);
+  CloseHandle(th);
+#else
+  pthread_join(th, NULL);
+#endif
+  edr_windows_event_policy_configure(NULL);
+}
+
 int main(void) {
   edr_windows_event_policy_configure(NULL);
   test_registry_hive_path_boundary();
@@ -956,6 +1151,8 @@ int main(void) {
   test_startup_task_read_vs_mutation();
   test_copilot_user_data_noise_and_credential_guard();
   test_configured_low_value_noise_dirs_and_guardrails();
+  test_credential_store_anti_bypass_and_browser_self_read();
+  test_configured_noise_dir_helper_and_concurrency();
   puts("windows_event_policy ok");
   return 0;
 }

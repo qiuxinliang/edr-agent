@@ -132,7 +132,8 @@ void edr_forensic_trigger_evaluate(const EdrEventSlot *slot,
   bool should = false;
   EdrForensicTriggerScope scope = EDR_FT_SCOPE_QUICK;
 
-  if (g_cfg.trigger_on_p0 && slot->priority == 0) {
+  if (g_cfg.trigger_on_p0 && slot->priority == 0 &&
+      !slot->ransom_admission_promoted && !slot->p0_admission_promoted) {
     should = true;
     scope = EDR_FT_SCOPE_FULL;
   }

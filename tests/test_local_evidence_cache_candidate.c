@@ -19,6 +19,7 @@
 #include "../src/collector/process_command_preview.h"
 #include "../src/collector/ps4104_reassembler.h"
 #include "edr/windows_file_identity.h"
+#include "edr/windows_event_policy.h"
 #include "cJSON.h"
 
 #include <assert.h>
@@ -2089,6 +2090,42 @@ static void test_startup_cache_context_filter_preserves_risk_and_boundaries(void
     edr_local_evidence_cache_record_behavior(&keep);
     assert(sqlite_post_artifact_count(db, candidate_id, keep.event_id) == 1u);
   }
+  /* Verify trusted PowerShell FILE_READ + score=20 baseline is filtered,
+   * while spoofed C:\Temp\powershell.exe is retained (before DB close). */
+  {
+    EdrBehaviorRecord read_noise = context;
+    read_noise.type = EDR_EVENT_FILE_READ;
+    read_noise.priority = 1u;
+    read_noise.event_time_ns += 500u;
+    snprintf(read_noise.event_id, sizeof(read_noise.event_id), "startup-read-noise");
+    snprintf(read_noise.exe_path, sizeof(read_noise.exe_path),
+             "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    snprintf(read_noise.cmdline, sizeof(read_noise.cmdline),
+             "powershell.exe -NoProfile -ExecutionPolicy Bypass -File script.ps1");
+    snprintf(read_noise.detection_context, sizeof(read_noise.detection_context),
+             "{\"suppressed\":false,\"event_quality\":{\"score\":20,\"selection_action\":\"local_only\","
+             "\"signal_reasons\":[]},\"detection_trigger\":{\"pmfe_scan\":false,"
+             "\"single_process_minidump\":false,\"targeted_files\":false,\"ioc_lookup\":false},"
+             "\"ransom_control\":{\"phase\":\"baseline\",\"kind\":\"\",\"file_rate_per_min\":0,"
+             "\"canary\":false,\"extension_changed\":false},\"signals\":{\"ransom_chain_score\":0,"
+             "\"remote\":false,\"ransom_note\":false,\"tls_anomaly\":false,\"ransom_canary\":false,"
+             "\"script_sensor\":false,\"process_context\":false,\"ransom_behavior\":false,"
+             "\"rmm_policy_match\":false,\"extension_changed\":false,\"ransom_note_burst\":false,"
+             "\"suspicious_parent\":false,\"webshell_semantic\":false,\"persistence_change\":false,"
+             "\"high_content_entropy\":false,\"cert_revoked_ancestor\":false,"
+             "\"security_product_kill\":false,\"ransom_recovery_tamper\":false,"
+             "\"silverfox_attack_chain\":false}}");
+    edr_local_evidence_cache_record_behavior(&read_noise);
+    assert(sqlite_post_artifact_count(db, candidate_id, "startup-read-noise") == 0u);
+
+    EdrBehaviorRecord spoofed = read_noise;
+    spoofed.type = EDR_EVENT_FILE_WRITE;
+    spoofed.event_time_ns += 10u;
+    snprintf(spoofed.event_id, sizeof(spoofed.event_id), "startup-spoofed-exe");
+    snprintf(spoofed.exe_path, sizeof(spoofed.exe_path), "C:\\Temp\\powershell.exe");
+    edr_local_evidence_cache_record_behavior(&spoofed);
+    assert(sqlite_post_artifact_count(db, candidate_id, "startup-spoofed-exe") == 1u);
+  }
   edr_local_evidence_cache_close();
   assert(edr_local_evidence_cache_open(db, 8u, 24u) == 0);
   assert(sqlite_post_artifact_count(db, candidate_id, "policy-startup-context") == 0u);
@@ -2097,6 +2134,8 @@ static void test_startup_cache_context_filter_preserves_risk_and_boundaries(void
     snprintf(source, sizeof(source), "startup-keep-%u", i);
     assert(sqlite_post_artifact_count(db, candidate_id, source) == 1u);
   }
+  assert(sqlite_post_artifact_count(db, candidate_id, "startup-read-noise") == 0u);
+  assert(sqlite_post_artifact_count(db, candidate_id, "startup-spoofed-exe") == 1u);
   edr_local_evidence_cache_close();
   cleanup_test_sqlite_path(db);
 }
@@ -21794,6 +21833,103 @@ static void test_gen_elevated_keeps_startup_cache_filtered(void) {
   cleanup_test_sqlite_path(db);
 }
 
+static void test_configured_noise_dir_filters_context_facts_and_honors_guardrails(void) {
+  char db[512], owner_id[160];
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  cleanup_test_sqlite_path(db);
+  test_setenv("EDR_EVIDENCE_CONTEXT_WINDOW_S", "120");
+  edr_pt_cache_init();
+  assert(edr_local_evidence_cache_open(db, 32u, 24u) == 0);
+
+  struct timespec now_ts;
+  assert(timespec_get(&now_ts, TIME_UTC) == TIME_UTC);
+  int64_t t0 = (int64_t)now_ts.tv_sec * 1000000000LL;
+  assert(put_generation(8931u, 500u, "app.exe", "app.exe",
+                        "C:\\Vendor\\app.exe", "cmd.exe",
+                        (uint64_t)t0 - 1000000000ULL, 89311u) == 0);
+
+  EdrWindowsEventFilterConfig cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.enabled = 1u;
+  cfg.agent_internal_forensic = 1u;
+  cfg.low_value_file_process = 1u;
+  cfg.low_value_file_suffix = 1u;
+  cfg.temp_xml = 1u;
+  snprintf(cfg.version, sizeof(cfg.version), "cache-cfg-v1");
+  snprintf(cfg.low_value_noise_dirs, sizeof(cfg.low_value_noise_dirs),
+           "\\appdata\\local\\vendor\\cache\\");
+  edr_windows_event_policy_configure(&cfg);
+
+  EdrBehaviorRecord owner;
+  init_record(&owner, EDR_EVENT_NET_CONNECT);
+  snprintf(owner.tenant_id, sizeof(owner.tenant_id), "t-cfg-noise");
+  snprintf(owner.endpoint_id, sizeof(owner.endpoint_id), "ep-cfg-noise");
+  snprintf(owner.event_id, sizeof(owner.event_id), "cfg-noise-owner");
+  owner.pid = 8931u;
+  owner.ppid = 500u;
+  owner.priority = 1u;
+  owner.event_time_ns = t0;
+  set_record_generation(&owner, 89311u);
+  snprintf(owner.process_name, sizeof(owner.process_name), "app.exe");
+  snprintf(owner.net_dst, sizeof(owner.net_dst), "10.0.0.9");
+  owner.net_dport = 445u;
+  edr_local_evidence_cache_record_behavior(&owner);
+  sqlite_candidate_id_for_source_event(db, owner.event_id, owner_id, sizeof(owner_id));
+
+  EdrBehaviorRecord ev;
+  init_record(&ev, EDR_EVENT_FILE_WRITE);
+  snprintf(ev.tenant_id, sizeof(ev.tenant_id), "t-cfg-noise");
+  snprintf(ev.endpoint_id, sizeof(ev.endpoint_id), "ep-cfg-noise");
+  ev.pid = owner.pid;
+  ev.ppid = owner.ppid;
+  ev.priority = 1u;
+  set_record_generation(&ev, 89311u);
+  snprintf(ev.process_name, sizeof(ev.process_name), "app.exe");
+
+  /* Non-elevated ordinary file in configured noise dir is filtered from context_facts. */
+  snprintf(ev.event_id, sizeof(ev.event_id), "cfg-noise-filtered");
+  ev.event_time_ns = t0 + 100000000LL;
+  snprintf(ev.file_path, sizeof(ev.file_path),
+           "C:\\Users\\alice\\AppData\\Local\\Vendor\\Cache\\data.db");
+  edr_local_evidence_cache_record_behavior(&ev);
+  assert(sqlite_post_artifact_count(db, owner_id, "cfg-noise-filtered") == 0u);
+
+  /* Scripts, executables, Login Data inside configured noise dir remain protected. */
+  snprintf(ev.event_id, sizeof(ev.event_id), "cfg-noise-ps1");
+  ev.event_time_ns = t0 + 200000000LL;
+  snprintf(ev.file_path, sizeof(ev.file_path),
+           "C:\\Users\\alice\\AppData\\Local\\Vendor\\Cache\\drop.ps1");
+  edr_local_evidence_cache_record_behavior(&ev);
+  assert(sqlite_post_artifact_count(db, owner_id, "cfg-noise-ps1") == 1u);
+
+  /* Disabling event_filter stops filtering ordinary files in configured noise dir. */
+  cfg.enabled = 0u;
+  edr_windows_event_policy_configure(&cfg);
+  snprintf(ev.event_id, sizeof(ev.event_id), "cfg-noise-disabled");
+  ev.event_time_ns = t0 + 300000000LL;
+  snprintf(ev.file_path, sizeof(ev.file_path),
+           "C:\\Users\\alice\\AppData\\Local\\Vendor\\Cache\\data2.db");
+  edr_local_evidence_cache_record_behavior(&ev);
+  assert(sqlite_post_artifact_count(db, owner_id, "cfg-noise-disabled") == 1u);
+
+  /* Re-enable, then elevate generation: gen_elevated=1 preserves full context! */
+  cfg.enabled = 1u;
+  edr_windows_event_policy_configure(&cfg);
+  edr_local_evidence_cache_elevate_generation(
+      owner.pid, owner.process_start_key, owner.process_creation_filetime_100ns, t0);
+  snprintf(ev.event_id, sizeof(ev.event_id), "cfg-noise-elevated");
+  ev.event_time_ns = t0 + 400000000LL;
+  snprintf(ev.file_path, sizeof(ev.file_path),
+           "C:\\Users\\alice\\AppData\\Local\\Vendor\\Cache\\data3.db");
+  edr_local_evidence_cache_record_behavior(&ev);
+  assert(sqlite_post_artifact_count(db, owner_id, "cfg-noise-elevated") == 1u);
+
+  edr_windows_event_policy_configure(NULL);
+  edr_local_evidence_cache_close();
+  edr_pt_cache_shutdown();
+  cleanup_test_sqlite_path(db);
+}
+
 static void test_post_file_dedup_per_candidate_and_ransom_guard(void) {
   char db[512], cand_a[160], cand_b[160];
   assert(make_test_sqlite_path(db, sizeof(db)) == 0);
@@ -22633,6 +22769,7 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("context", test_post_file_dedup_per_candidate_and_ransom_guard());
   RUN_CACHE_CASE("context", test_net_connect_empty_actor_target_rejected_auth_login_preserved());
   RUN_CACHE_CASE("context", test_ordinary_history_skips_low_value_noise_keeps_driver_write());
+  RUN_CACHE_CASE("context", test_configured_noise_dir_filters_context_facts_and_honors_guardrails());
 #endif
   RUN_CACHE_CASE("context", test_rtq_signed_scope_and_legacy_aliases());
   RUN_CACHE_CASE("context", test_file_sha256_query_uses_file_evidence_cache());

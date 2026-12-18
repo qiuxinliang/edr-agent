@@ -4642,9 +4642,16 @@ static int edr_collector_should_admit_slot(EdrEventSlot *slot,
      * such as Login Data/Cookies remain P0 candidates until preprocess has
      * completed its generation and evidence checks.  An unavailable snapshot
      * is conservative here by contract and therefore cannot cause a drop. */
-    if (strcmp(br.source_completeness, "NOT_EVALUABLE") == 0 ||
-        edr_p0_rule_ir_file_read_path_may_match(
+    if (strcmp(br.source_completeness, "NOT_EVALUABLE") == 0) {
+      slot->priority = 0u;
+      slot->p0_critical = 1u;
+      return 1;
+    }
+    if (edr_p0_rule_ir_file_read_path_may_match(
             br.file_path[0] ? br.file_path : br.exe_path, NULL)) {
+      if (slot->priority != 0u && !br.collector_evidence_gate[0]) {
+        slot->p0_admission_promoted = 1u;
+      }
       slot->priority = 0u;
       slot->p0_critical = 1u;
       return 1;
@@ -4667,7 +4674,15 @@ static int edr_collector_should_admit_slot(EdrEventSlot *slot,
     }
     /* A diagnostic internal marker may affect ordinary telemetry labeling,
      * never admission of a P0 match or an unavailable authoritative ruleset. */
-    if (!edr_p0_rule_ir_is_ready() || edr_p0_rule_ir_br_matches_any(&br)) {
+    if (!edr_p0_rule_ir_is_ready()) {
+      if (slot->priority != 0u && !br.collector_evidence_gate[0]) {
+        slot->p0_admission_promoted = 1u;
+      }
+      slot->priority = 0u;
+      slot->p0_critical = 1u;
+      return 1;
+    }
+    if (edr_p0_rule_ir_br_matches_any(&br)) {
       slot->priority = 0u;
       slot->p0_critical = 1u;
       return 1;

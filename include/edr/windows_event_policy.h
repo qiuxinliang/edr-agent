@@ -75,6 +75,11 @@ int edr_windows_event_policy_should_emit(const EdrBehaviorRecord *r);
 /** Return 0 for ordinary Windows file/registry noise that should stay ring-only. */
 int edr_windows_event_policy_should_persist(const EdrBehaviorRecord *r);
 
+/** Return 1 when record r matches a valid configured [event_filter]
+ * low_value_noise_dirs entry and is eligible as policy-filtered noise
+ * without overriding high-value, suspicious, or priority signals. */
+int edr_windows_event_policy_is_configured_noise_dir(const EdrBehaviorRecord *r);
+
 static inline char edr_win_fold_path_ch(char c) {
   if (c == '/') c = '\\';
   return (char)tolower((unsigned char)c);
@@ -169,7 +174,7 @@ static inline int edr_windows_is_settingbackup_note_path(const char *path) {
 
 static inline int edr_windows_settingbackup_has_high_signal(const EdrBehaviorRecord *r) {
   if (!r) return 0;
-  if (r->priority == 0u && !r->ransom_admission_promoted) return 1;
+  if (r->priority == 0u && !r->ransom_admission_promoted && !r->p0_admission_promoted) return 1;
   if (r->pmfe_snapshot[0] || r->cert_revoked_ancestor || r->collector_evidence_gate[0]) return 1;
   const char *ctx = r->detection_context;
   if (!ctx || !ctx[0]) return 0;

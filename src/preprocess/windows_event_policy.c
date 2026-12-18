@@ -3,6 +3,24 @@
 #include <ctype.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+static SRWLOCK g_event_filter_lock = SRWLOCK_INIT;
+static void event_filter_rlock(void) { AcquireSRWLockShared(&g_event_filter_lock); }
+static void event_filter_runlock(void) { ReleaseSRWLockShared(&g_event_filter_lock); }
+static void event_filter_wlock(void) { AcquireSRWLockExclusive(&g_event_filter_lock); }
+static void event_filter_wunlock(void) { ReleaseSRWLockExclusive(&g_event_filter_lock); }
+#else
+#include <pthread.h>
+static pthread_mutex_t g_event_filter_lock = PTHREAD_MUTEX_INITIALIZER;
+static void event_filter_rlock(void) { (void)pthread_mutex_lock(&g_event_filter_lock); }
+static void event_filter_runlock(void) { (void)pthread_mutex_unlock(&g_event_filter_lock); }
+static void event_filter_wlock(void) { (void)pthread_mutex_lock(&g_event_filter_lock); }
+static void event_filter_wunlock(void) { (void)pthread_mutex_unlock(&g_event_filter_lock); }
+#endif
 
 #define EDR_EVENT_FILTER_VERSION_DEFAULT "agent-event-filter-v1"
 
@@ -48,6 +66,7 @@ static void reset_event_filter_counters(void) {
 }
 
 void edr_windows_event_policy_configure(const EdrWindowsEventFilterConfig *cfg) {
+  event_filter_wlock();
   memset(&g_event_filter_cfg, 0, sizeof(g_event_filter_cfg));
   if (cfg) {
     g_event_filter_cfg.enabled = cfg->enabled ? 1u : 0u;
@@ -93,6 +112,13 @@ void edr_windows_event_policy_configure(const EdrWindowsEventFilterConfig *cfg) 
     g_event_filter_cfg.low_value_noise_dirs[0] = '\0';
   }
   reset_event_filter_counters();
+  event_filter_wunlock();
+}
+
+static void snapshot_event_filter_cfg(EdrWindowsEventFilterConfig *dst) {
+  event_filter_rlock();
+  *dst = g_event_filter_cfg;
+  event_filter_runlock();
 }
 
 void edr_windows_event_policy_get_status(EdrWindowsEventFilterStatus *out) {
@@ -100,6 +126,7 @@ void edr_windows_event_policy_get_status(EdrWindowsEventFilterStatus *out) {
     return;
   }
   memset(out, 0, sizeof(*out));
+  event_filter_rlock();
   out->enabled = g_event_filter_cfg.enabled;
   snprintf(out->version, sizeof(out->version), "%s",
            g_event_filter_cfg.version[0] ? g_event_filter_cfg.version
@@ -120,6 +147,7 @@ void edr_windows_event_policy_get_status(EdrWindowsEventFilterStatus *out) {
            g_event_filter_last_drop_path);
   snprintf(out->last_drop_cmdline, sizeof(out->last_drop_cmdline), "%s",
            g_event_filter_last_drop_cmdline);
+  event_filter_runlock();
 }
 
 static int is_file_event(EdrEventType t) {
@@ -356,6 +384,57 @@ static int list_contains_valid_noise_dir_ci(const char *hay, const char *list) {
   return 0;
 }
 
+static int has_ci_boundary_token(const char *path, const char *needle) {
+  if (!path || !path[0] || !needle || !needle[0]) {
+    return 0;
+  }
+  size_t n = strlen(needle);
+  for (const char *at = path; *at; ++at) {
+    size_t j = 0u;
+    while (j < n && at[j] && fold_char(at[j]) == needle[j]) {
+      j++;
+    }
+    if (j == n && (at[n] == '\0' || at[n] == ':' || at[n] == '.' || at[n] == '-')) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int is_cloud_or_dev_credential_path(const char *path) {
+  static const char *const kExactOrStream[] = {
+      "\\.aws\\credentials",
+      "\\.kube\\config",
+      "\\.docker\\config.json",
+      "\\.git-credentials",
+      "\\.npmrc",
+      "\\.pypirc",
+      "\\.azure\\accesstokens.json",
+      "\\.azure\\msal_token_cache",
+  };
+  if (!path || !path[0]) {
+    return 0;
+  }
+  for (size_t i = 0u; i < sizeof(kExactOrStream) / sizeof(kExactOrStream[0]); ++i) {
+    const char *needle = kExactOrStream[i];
+    size_t n = strlen(needle);
+    for (const char *at = path; *at; ++at) {
+      size_t j = 0u;
+      while (j < n && at[j] && fold_char(at[j]) == needle[j]) {
+        j++;
+      }
+      if (j == n && (at[n] == '\0' || at[n] == ':')) {
+        return 1;
+      }
+    }
+  }
+  if (has_ci_path(path, "\\.ssh\\id_") && !ends_ci_path(path, ".pub") &&
+      !has_ci_path(path, ".pub:")) {
+    return 1;
+  }
+  return 0;
+}
+
 static int is_browser_credential_path(const char *path) {
   static const char *const targets[] = {
       "\\login data",
@@ -388,6 +467,145 @@ static int is_browser_credential_path(const char *path) {
   return 0;
 }
 
+static int is_browser_profile_credential_path(const char *path, int *out_brand) {
+  static const struct {
+    const char *root;
+    int brand;
+  } kRoots[] = {
+      {"\\google\\chrome\\user data\\", 1},
+      {"\\microsoft\\edge\\user data\\", 2},
+      {"\\bravesoftware\\brave-browser\\user data\\", 3},
+      {"\\mozilla\\firefox\\profiles\\", 4},
+      {"\\opera software\\", 5},
+      {"\\vivaldi\\user data\\", 6},
+  };
+  static const char *const kFirefoxCreds[] = {
+      "\\logins.json",
+      "\\key4.db",
+      "\\key3.db",
+      "\\cookies.sqlite",
+  };
+  if (out_brand) {
+    *out_brand = 0;
+  }
+  if (!path || !path[0]) {
+    return 0;
+  }
+  int brand = 0;
+  for (size_t i = 0u; i < sizeof(kRoots) / sizeof(kRoots[0]); ++i) {
+    if (has_ci_path(path, kRoots[i].root)) {
+      brand = kRoots[i].brand;
+      break;
+    }
+  }
+  if (brand == 0) {
+    return 0;
+  }
+  if (is_browser_credential_path(path)) {
+    if (out_brand) {
+      *out_brand = brand;
+    }
+    return 1;
+  }
+  for (size_t i = 0u; i < sizeof(kFirefoxCreds) / sizeof(kFirefoxCreds[0]); ++i) {
+    if (has_ci_boundary_token(path, kFirefoxCreds[i])) {
+      if (out_brand) {
+        *out_brand = brand;
+      }
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static const char *strip_windows_volume_prefix(const char *exe) {
+  static const char kDevPrefix[] = "\\device\\harddiskvolume";
+  if (!exe || !exe[0]) {
+    return NULL;
+  }
+  if (isalpha((unsigned char)exe[0]) && exe[1] == ':') {
+    return exe + 2;
+  }
+  if (fold_char(exe[0]) == '\\') {
+    const char *p = exe;
+    const char *q = kDevPrefix;
+    while (*p && *q && fold_char(*p) == *q) {
+      ++p;
+      ++q;
+    }
+    if (!*q && isdigit((unsigned char)*p)) {
+      while (isdigit((unsigned char)*p)) {
+        ++p;
+      }
+      return p;
+    }
+    return exe;
+  }
+  return NULL;
+}
+
+static int path_matches_user_appdata_suffix(const char *rel, const char *suffix) {
+  static const char kUsersPrefix[] = "\\users\\";
+  if (!rel || !suffix) {
+    return 0;
+  }
+  for (size_t i = 0u; kUsersPrefix[i]; ++i) {
+    if (fold_char(rel[i]) != kUsersPrefix[i]) {
+      return 0;
+    }
+  }
+  const char *user = rel + sizeof(kUsersPrefix) - 1u;
+  if (!*user || fold_char(*user) == '\\') {
+    return 0;
+  }
+  while (*user && fold_char(*user) != '\\') {
+    user++;
+  }
+  if (fold_char(*user) != '\\') {
+    return 0;
+  }
+  return edr_win_path_eq_ci(user, suffix);
+}
+
+static int is_trusted_browser_self_read(const EdrBehaviorRecord *r, int brand) {
+  if (!r || !r->exe_path[0] || brand <= 0) {
+    return 0;
+  }
+  const char *rel = strip_windows_volume_prefix(r->exe_path);
+  if (!rel || !rel[0]) {
+    return 0;
+  }
+  switch (brand) {
+    case 1:
+      return edr_win_path_eq_ci(rel, "\\program files\\google\\chrome\\application\\chrome.exe") ||
+             edr_win_path_eq_ci(
+                 rel, "\\program files (x86)\\google\\chrome\\application\\chrome.exe") ||
+             path_matches_user_appdata_suffix(
+                 rel, "\\appdata\\local\\google\\chrome\\application\\chrome.exe");
+    case 2:
+      return edr_win_path_eq_ci(rel, "\\program files\\microsoft\\edge\\application\\msedge.exe") ||
+             edr_win_path_eq_ci(
+                 rel, "\\program files (x86)\\microsoft\\edge\\application\\msedge.exe") ||
+             path_matches_user_appdata_suffix(
+                 rel, "\\appdata\\local\\microsoft\\edge\\application\\msedge.exe");
+    case 3:
+      return edr_win_path_eq_ci(
+                 rel, "\\program files\\bravesoftware\\brave-browser\\application\\brave.exe") ||
+             edr_win_path_eq_ci(
+                 rel,
+                 "\\program files (x86)\\bravesoftware\\brave-browser\\application\\brave.exe") ||
+             path_matches_user_appdata_suffix(
+                 rel, "\\appdata\\local\\bravesoftware\\brave-browser\\application\\brave.exe");
+    case 4:
+      return edr_win_path_eq_ci(rel, "\\program files\\mozilla firefox\\firefox.exe") ||
+             edr_win_path_eq_ci(rel, "\\program files (x86)\\mozilla firefox\\firefox.exe") ||
+             path_matches_user_appdata_suffix(
+                 rel, "\\appdata\\local\\mozilla firefox\\firefox.exe");
+    default:
+      return 0;
+  }
+}
+
 static int process_name_is(const EdrBehaviorRecord *r, const char *name) {
   return r && name && name[0] && has_ci_path(r->process_name, name);
 }
@@ -416,7 +634,8 @@ static int record_mentions_process(const EdrBehaviorRecord *r, const char *name)
           has_ci_path(r->cmdline, name) || has_ci_path(r->file_path, name));
 }
 
-static int low_value_file_process_record(const EdrBehaviorRecord *r) {
+static int low_value_file_process_record(const EdrBehaviorRecord *r,
+                                         const EdrWindowsEventFilterConfig *cfg) {
   static const char *const names[] = {
       "cleanmgr.exe",       "taskmgr.exe",          "wmiprvse.exe",
       "trustedinstaller.exe", "tiworker.exe",       "searchindexer.exe",
@@ -429,10 +648,10 @@ static int low_value_file_process_record(const EdrBehaviorRecord *r) {
   if (!r) {
     return 0;
   }
-  if (list_contains_ci(r->process_name, g_event_filter_cfg.low_value_process_names) ||
-      list_contains_ci(r->exe_path, g_event_filter_cfg.low_value_process_names) ||
-      list_contains_ci(r->cmdline, g_event_filter_cfg.low_value_process_names) ||
-      list_contains_ci(r->file_path, g_event_filter_cfg.low_value_process_names)) {
+  if (cfg && (list_contains_ci(r->process_name, cfg->low_value_process_names) ||
+              list_contains_ci(r->exe_path, cfg->low_value_process_names) ||
+              list_contains_ci(r->cmdline, cfg->low_value_process_names) ||
+              list_contains_ci(r->file_path, cfg->low_value_process_names))) {
     return 1;
   }
   for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
@@ -454,14 +673,15 @@ static void mark_noisy(EdrWindowsEventPolicy *p, const char *reason, const char 
   add_tag(p, tag);
 }
 
-static int agent_internal_forensic_marker(const EdrBehaviorRecord *r) {
+static int agent_internal_forensic_marker(const EdrBehaviorRecord *r,
+                                          const EdrWindowsEventFilterConfig *cfg) {
   if (!r) {
     return 0;
   }
-  if (list_contains_ci(r->file_path, g_event_filter_cfg.agent_internal_patterns) ||
-      list_contains_ci(r->cmdline, g_event_filter_cfg.agent_internal_patterns) ||
-      list_contains_ci(r->script_snippet, g_event_filter_cfg.agent_internal_patterns) ||
-      list_contains_ci(r->detection_context, g_event_filter_cfg.agent_internal_patterns)) {
+  if (cfg && (list_contains_ci(r->file_path, cfg->agent_internal_patterns) ||
+              list_contains_ci(r->cmdline, cfg->agent_internal_patterns) ||
+              list_contains_ci(r->script_snippet, cfg->agent_internal_patterns) ||
+              list_contains_ci(r->detection_context, cfg->agent_internal_patterns))) {
     return 1;
   }
   return has_ci_path(r->file_path, "\\edr_forensic\\") ||
@@ -554,13 +774,16 @@ static int registry_hive_file_path(const char *path) {
 }
 
 static int record_has_priority_signal(const EdrBehaviorRecord *r) {
-  return r->priority == 0u || has_ci_path(r->detection_context, "\"confidence\":0.7") ||
+  return (r->priority == 0u && !r->ransom_admission_promoted && !r->p0_admission_promoted) ||
+         has_ci_path(r->detection_context, "\"confidence\":0.7") ||
          has_ci_path(r->detection_context, "\"confidence\":0.8") ||
          has_ci_path(r->detection_context, "\"confidence\":0.9") ||
          has_ci_path(r->detection_context, "\"confidence\":1");
 }
 
-static void classify_file(const EdrBehaviorRecord *r, EdrWindowsEventPolicy *p) {
+static void classify_file(const EdrBehaviorRecord *r,
+                          const EdrWindowsEventFilterConfig *cfg,
+                          EdrWindowsEventPolicy *p) {
   const char *path = r->file_path[0] ? r->file_path : r->exe_path;
   static const char *const web_roots[] = {
       "\\inetpub\\wwwroot\\", "\\wwwroot\\", "\\xampp\\htdocs\\",
@@ -611,14 +834,14 @@ static void classify_file(const EdrBehaviorRecord *r, EdrWindowsEventPolicy *p) 
     return;
   }
   if (!path || !path[0]) {
-    if (g_event_filter_cfg.low_value_file_process && low_value_file_process_record(r)) {
+    if (cfg && cfg->low_value_file_process && low_value_file_process_record(r, cfg)) {
       mark_noisy(p, "known_low_value_file_process", "noise_process");
       return;
     }
     mark_noisy(p, "empty_file_metadata", "metadata_only");
     return;
   }
-  if (g_event_filter_cfg.agent_internal_forensic && agent_internal_forensic_marker(r)) {
+  if (cfg && cfg->agent_internal_forensic && agent_internal_forensic_marker(r, cfg)) {
     /* Paths and command/context labels can be supplied by any process. Keep
      * the configured diagnostic hint without granting a telemetry or P0
      * exemption; the ordinary file classification still runs below. */
@@ -676,8 +899,15 @@ static void classify_file(const EdrBehaviorRecord *r, EdrWindowsEventPolicy *p) 
     return;
   }
 
+  int browser_brand = 0;
   if (registry_hive_file_path(path) || any_contains(path, cred_files, sizeof(cred_files) / sizeof(cred_files[0]))) {
     mark_suspicious(p, "credential_store_or_dump_path", "credential_access");
+  }
+  if (is_cloud_or_dev_credential_path(path)) {
+    mark_high(p, "credential_store_file_access", "credential_access");
+  } else if (is_browser_profile_credential_path(path, &browser_brand) &&
+             !is_trusted_browser_self_read(r, browser_brand)) {
+    mark_high(p, "non_browser_credential_store_access", "credential_access");
   }
   if (any_contains(path, web_roots, sizeof(web_roots) / sizeof(web_roots[0]))) {
     mark_high(p, "web_root_file_activity", "web_root");
@@ -754,13 +984,15 @@ static void classify_file(const EdrBehaviorRecord *r, EdrWindowsEventPolicy *p) 
   const int protected_noise_guard =
       any_ends(path, executable_exts, sizeof(executable_exts) / sizeof(executable_exts[0])) ||
       any_ends(path, script_exts, sizeof(script_exts) / sizeof(script_exts[0])) ||
-      is_browser_credential_path(path);
+      is_browser_credential_path(path) ||
+      is_browser_profile_credential_path(path, NULL) ||
+      is_cloud_or_dev_credential_path(path);
   if (!p->high_value && !protected_noise_guard &&
       any_contains(path, noisy_dirs, sizeof(noisy_dirs) / sizeof(noisy_dirs[0]))) {
     mark_noisy(p, "known_windows_noise_path", "noise_path");
   }
-  if (!p->high_value && !protected_noise_guard &&
-      list_contains_valid_noise_dir_ci(path, g_event_filter_cfg.low_value_noise_dirs)) {
+  if (!p->high_value && !protected_noise_guard && cfg &&
+      list_contains_valid_noise_dir_ci(path, cfg->low_value_noise_dirs)) {
     mark_noisy(p, "configured_low_value_noise_dir", "noise_path");
   }
   if (!p->high_value &&
@@ -769,21 +1001,21 @@ static void classify_file(const EdrBehaviorRecord *r, EdrWindowsEventPolicy *p) 
       (has_ci_path(path, "languageexperiencepack") || has_ci_path(path, ".js.map"))) {
     mark_noisy(p, "windowsapps_language_or_sourcemap_noise", "noise_windowsapps_cache");
   }
-  if (!p->high_value && g_event_filter_cfg.temp_xml &&
+  if (!p->high_value && cfg && cfg->temp_xml &&
       (has_ci_path(path, "\\appdata\\local\\temp\\xml_file") ||
-       list_contains_ci(path, g_event_filter_cfg.temp_xml_patterns))) {
+       list_contains_ci(path, cfg->temp_xml_patterns))) {
     mark_noisy(p, "temp_xml_low_value_file", "noise_temp_xml");
     return;
   }
-  if (!p->high_value && g_event_filter_cfg.low_value_file_process &&
-      low_value_file_process_record(r)) {
+  if (!p->high_value && cfg && cfg->low_value_file_process &&
+      low_value_file_process_record(r, cfg)) {
     mark_noisy(p, "known_low_value_file_process", "noise_process");
   }
-  if (!p->high_value && g_event_filter_cfg.low_value_file_suffix &&
+  if (!p->high_value && cfg && cfg->low_value_file_suffix &&
       (has_ci_path(path, ":wofcompresseddata") || has_ci_path(path, ".js.map") ||
        has_ci_path(path, ".tmp") || has_ci_path(path, ".etl") || has_ci_path(path, ".blf") ||
        has_ci_path(path, ".regtrans-ms") || has_ci_path(path, ".cache") ||
-       list_ends_or_contains_ci(path, g_event_filter_cfg.low_value_suffixes) ||
+       list_ends_or_contains_ci(path, cfg->low_value_suffixes) ||
        (has_ci_path(path, "\\appdata\\local\\temp\\") &&
         (has_ci_path(path, ".log") || has_ci_path(path, ".dat") ||
          has_ci_path(path, ".json") || has_ci_path(path, ".xml"))))) {
@@ -859,8 +1091,9 @@ static void classify_registry(const EdrBehaviorRecord *r, EdrWindowsEventPolicy 
   }
 }
 
-void edr_windows_event_policy_evaluate(const EdrBehaviorRecord *r,
-                                       EdrWindowsEventPolicy *out) {
+static void edr_windows_event_policy_evaluate_with_cfg(
+    const EdrBehaviorRecord *r, const EdrWindowsEventFilterConfig *cfg,
+    EdrWindowsEventPolicy *out) {
   if (!out) {
     return;
   }
@@ -870,14 +1103,14 @@ void edr_windows_event_policy_evaluate(const EdrBehaviorRecord *r,
   if (!r) {
     return;
   }
-  if (!g_event_filter_cfg.enabled) {
+  if (!cfg || !cfg->enabled) {
     return;
   }
   if (is_file_event(r->type)) {
     out->applies = 1u;
     out->should_emit = 0u;
     out->should_persist = 0u;
-    classify_file(r, out);
+    classify_file(r, cfg, out);
   } else if (is_registry_event(r->type)) {
     out->applies = 1u;
     out->should_emit = 0u;
@@ -897,6 +1130,38 @@ void edr_windows_event_policy_evaluate(const EdrBehaviorRecord *r,
   if (!out->tags[0]) {
     add_tag(out, out->noisy ? "noise" : "metadata_only");
   }
+}
+
+void edr_windows_event_policy_evaluate(const EdrBehaviorRecord *r,
+                                       EdrWindowsEventPolicy *out) {
+  EdrWindowsEventFilterConfig cfg;
+  snapshot_event_filter_cfg(&cfg);
+  edr_windows_event_policy_evaluate_with_cfg(r, &cfg, out);
+}
+
+int edr_windows_event_policy_is_configured_noise_dir(const EdrBehaviorRecord *r) {
+  if (!r || !is_file_event(r->type)) {
+    return 0;
+  }
+  if (record_has_priority_signal(r) || r->pmfe_snapshot[0] ||
+      r->cert_revoked_ancestor || r->collector_evidence_gate[0]) {
+    return 0;
+  }
+  const char *path = r->file_path[0] ? r->file_path : r->exe_path;
+  if (!path || !path[0]) {
+    return 0;
+  }
+  EdrWindowsEventFilterConfig cfg;
+  snapshot_event_filter_cfg(&cfg);
+  if (!cfg.enabled || !cfg.low_value_noise_dirs[0]) {
+    return 0;
+  }
+  EdrWindowsEventPolicy pol;
+  edr_windows_event_policy_evaluate_with_cfg(r, &cfg, &pol);
+  if (!pol.applies || !pol.noisy || pol.high_value || pol.suspicious) {
+    return 0;
+  }
+  return list_contains_valid_noise_dir_ci(path, cfg.low_value_noise_dirs);
 }
 
 void edr_windows_event_policy_apply(EdrBehaviorRecord *r) {
@@ -973,8 +1238,10 @@ static void record_event_filter_decision(const EdrBehaviorRecord *r,
   if (!p || !p->applies) {
     return;
   }
+  event_filter_wlock();
   g_event_filter_evaluated++;
   if (p->should_emit) {
+    event_filter_wunlock();
     return;
   }
   g_event_filter_dropped++;
@@ -1007,6 +1274,7 @@ static void record_event_filter_decision(const EdrBehaviorRecord *r,
   copy_event_filter_status_text(g_event_filter_last_drop_cmdline,
                                 sizeof(g_event_filter_last_drop_cmdline),
                                 r ? r->cmdline : "");
+  event_filter_wunlock();
 }
 
 int edr_windows_event_policy_should_emit(const EdrBehaviorRecord *r) {

@@ -2526,9 +2526,14 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
   r->event_time_ns = (int64_t)slot->timestamp_ns;
   r->type = slot->type;
   r->ransom_admission_promoted = slot->ransom_admission_promoted ? 1u : 0u;
-  /* Collector mass-write admission protects bus slots only; restore record
-   * priority to 1 unless enrichment emits canary/ransom_counter/note_burst. */
-  r->priority = (slot->priority == 0u && slot->ransom_admission_promoted) ? 1u : slot->priority;
+  r->p0_admission_promoted = slot->p0_admission_promoted ? 1u : 0u;
+  /* Collector mass-write admission and speculative P0 lane protection guard
+   * bus/throttle slots only; restore record priority to 1 unless enrichment or
+   * downstream policy emits an authoritative signal. */
+  r->priority = (slot->priority == 0u &&
+                 (slot->ransom_admission_promoted || slot->p0_admission_promoted))
+                    ? 1u
+                    : slot->priority;
   r->ransom_sample_process_start_key = slot->ransom_sample_process_start_key;
   r->ransom_content = slot->ransom_content;
   r->ransom_content_sampled = slot->ransom_content_sampled;

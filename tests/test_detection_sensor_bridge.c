@@ -1737,6 +1737,45 @@ static void test_ransom_admission_semantic_burst_budget(void) {
   assert(edr_behavior_file_activity_priority(&r) == 0);
 }
 
+static void test_p0_admission_promotion_decoupling(void) {
+  EdrEventSlot slot;
+  EdrBehaviorRecord r;
+
+  fill_slot(&slot, EDR_EVENT_FILE_READ,
+            "ETW1\nprov=kfile\npid=59930\nprocess_start_key=9930\n"
+            "img=C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\n"
+            "file=C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\config\\machine.config\n");
+  slot.priority = 0u;
+  slot.p0_critical = 1u;
+  slot.p0_admission_promoted = 1u;
+  edr_behavior_from_slot(&slot, &r);
+  assert(slot.priority == 0u && slot.p0_critical == 1u);
+  assert(r.p0_admission_promoted == 1u);
+  assert(r.priority == 1u);
+
+  /* Native priority=0 without speculative admission promotion must remain 0. */
+  fill_slot(&slot, EDR_EVENT_FILE_READ,
+            "ETW1\nprov=kfile\npid=59931\nprocess_start_key=9931\n"
+            "img=C:\\Tools\\mimikatz.exe\n"
+            "file=C:\\Users\\alice\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Login Data\n");
+  slot.priority = 0u;
+  slot.p0_critical = 1u;
+  slot.p0_admission_promoted = 0u;
+  slot.ransom_admission_promoted = 0u;
+  edr_behavior_from_slot(&slot, &r);
+  assert(r.p0_admission_promoted == 0u);
+  assert(r.priority == 0u);
+
+  /* SettingBackup high-signal guard must not elevate speculative p0_admission_promoted. */
+  memset(&r, 0, sizeof(r));
+  r.type = EDR_EVENT_FILE_WRITE;
+  r.priority = 0u;
+  r.p0_admission_promoted = 1u;
+  assert(edr_windows_settingbackup_has_high_signal(&r) == 0);
+  r.p0_admission_promoted = 0u;
+  assert(edr_windows_settingbackup_has_high_signal(&r) == 1);
+}
+
 int main(void) {
   test_linux_syscall_evidence_keeps_unknown_distinct();
   test_ransom_admission_snapshot_is_internal_only();
@@ -1782,6 +1821,7 @@ int main(void) {
   test_source_truncation_withholds_and_names_rule_fields();
   test_settingbackup_noise_and_security_boundaries();
   test_ransom_admission_semantic_burst_budget();
+  test_p0_admission_promotion_decoupling();
   puts("detection_sensor_bridge ok");
   return 0;
 }
