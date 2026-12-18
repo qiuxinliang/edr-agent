@@ -1273,6 +1273,51 @@ static void test_builtin_toggles_registry_keys_and_exclusions(void) {
   edr_windows_event_policy_evaluate(&r, &p);
   assert(p.noisy == 1u);
 
+  /* Hive-prefixed custom registry noise keys match both HKLM\... and kernel ETW \REGISTRY\MACHINE\... */
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.enabled = 1u;
+  cfg.low_value_file_process = 1u;
+  cfg.low_value_file_suffix = 1u;
+  cfg.temp_xml = 1u;
+  snprintf(cfg.low_value_registry_keys, sizeof(cfg.low_value_registry_keys),
+           "HKLM\\Software\\Vendor\\App\\Cache, HKEY_LOCAL_MACHINE\\x, HKLM\\Software\\Microsoft\\Windows\\CurrentVersion");
+  snprintf(cfg.low_value_noise_dirs, sizeof(cfg.low_value_noise_dirs),
+           "\\appdata\\local\\vendor\\cache\\");
+  edr_windows_event_policy_configure(&cfg);
+
+  init_record(&r, EDR_EVENT_REG_SET_VALUE);
+  snprintf(r.reg_key_path, sizeof(r.reg_key_path),
+           "\\REGISTRY\\MACHINE\\Software\\Vendor\\App\\Cache\\Telemetry");
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(p.noisy == 1u && strcmp(p.reason, "configured_low_value_registry_key") == 0);
+
+  snprintf(r.reg_key_path, sizeof(r.reg_key_path),
+           "HKLM\\Software\\Vendor\\App\\Cache\\Telemetry");
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(p.noisy == 1u && strcmp(p.reason, "configured_low_value_registry_key") == 0);
+
+  snprintf(r.reg_key_path, sizeof(r.reg_key_path),
+           "\\REGISTRY\\MACHINE\\x\\subkey");
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(p.noisy == 0u);
+
+  /* Single-lock inspect_cache_file helper populates all 5 flags accurately. */
+  EdrWindowsCacheFileFlags wf;
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  snprintf(r.process_name, sizeof(r.process_name), "app.exe");
+  snprintf(r.file_path, sizeof(r.file_path), "C:\\Users\\alice\\AppData\\Local\\Vendor\\Cache\\f.db");
+  edr_windows_event_policy_inspect_cache_file(&r, &wf);
+  assert(wf.builtin_windows_noise == 1u);
+  assert(wf.powershell_startup_cache_noise == 1u);
+  assert(wf.noise_excluded == 0u);
+  assert(wf.builtin_system_file_noise == 0u);
+  assert(wf.configured_noise_dir == 1u);
+
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\WINDOWS\\System32\\config\\systemprofile\\AppData\\Local\\Microsoft\\Windows\\Caches\\c.db");
+  edr_windows_event_policy_inspect_cache_file(&r, &wf);
+  assert(wf.builtin_system_file_noise == 1u);
+
   edr_windows_event_policy_configure(NULL);
 }
 

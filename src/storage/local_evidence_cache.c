@@ -10896,10 +10896,6 @@ static int evidence_is_powershell_startup_cache_noise(const EdrBehaviorRecord *r
   static const char object[] =
       "\\windows\\system32\\config\\systemprofile\\appdata\\local\\microsoft"
       "\\windows\\powershell\\startupprofiledata-noninteractive";
-  if (!edr_windows_event_policy_powershell_startup_cache_noise_enabled() ||
-      edr_windows_event_policy_is_noise_excluded(r)) {
-    return 0;
-  }
   if (!r ||
       (r->type != EDR_EVENT_FILE_WRITE && r->type != EDR_EVENT_FILE_CREATE &&
        r->type != EDR_EVENT_FILE_READ) ||
@@ -10920,6 +10916,10 @@ static int evidence_is_powershell_startup_cache_noise(const EdrBehaviorRecord *r
     char c = (char)tolower((unsigned char)path[i + 2]);
     if (c == '/') c = '\\';
     if (c != object[i]) return 0;
+  }
+  if (!edr_windows_event_policy_powershell_startup_cache_noise_enabled() ||
+      edr_windows_event_policy_is_noise_excluded(r)) {
+    return 0;
   }
   if (r->detection_context[0]) {
     /* Decision metadata contains negative keys such as pmfe_scan:false.
@@ -11122,26 +11122,28 @@ static int evidence_is_low_value_file_noise(const EdrBehaviorRecord *r,
   if (!path || !path[0]) {
     return 0;
   }
-  if (edr_windows_event_policy_is_noise_excluded(r)) {
+  EdrWindowsCacheFileFlags wf;
+  edr_windows_event_policy_inspect_cache_file(r, &wf);
+  if (wf.noise_excluded) {
     return 0;
   }
   if (!include_runtime_writes &&
-      (evidence_is_powershell_startup_cache_noise(r, facts) ||
-       (edr_windows_event_policy_builtin_windows_noise_enabled() &&
+      ((wf.powershell_startup_cache_noise &&
+        evidence_is_powershell_startup_cache_noise(r, facts)) ||
+       (wf.builtin_windows_noise &&
         (evidence_is_onedrive_internal_state_noise(r, facts) ||
          edr_windows_is_dllhost_settingbackup_noise(r, path))))) {
     return 1;
   }
-  if (edr_windows_event_policy_builtin_windows_noise_enabled() &&
-      evidence_contains_ci(path, ":WofCompressedData")) {
+  if (wf.builtin_windows_noise && evidence_contains_ci(path, ":WofCompressedData")) {
     return 1;
   }
-  if (edr_windows_event_policy_is_builtin_system_file_noise(r)) {
+  if (wf.builtin_system_file_noise) {
     return 1;
   }
   if (!evidence_has_priority_or_high_confidence_context(r, facts) &&
       !evidence_text_has_high_signal(r, facts) &&
-      edr_windows_event_policy_is_configured_noise_dir(r)) {
+      wf.configured_noise_dir) {
     return 1;
   }
   return 0;

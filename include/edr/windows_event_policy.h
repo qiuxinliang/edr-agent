@@ -88,6 +88,15 @@ int edr_windows_event_policy_should_persist(const EdrBehaviorRecord *r);
  * without overriding high-value, suspicious, or priority signals. */
 int edr_windows_event_policy_is_configured_noise_dir(const EdrBehaviorRecord *r);
 
+/** Snapshot of policy flags and file-noise classification for local cache admission. */
+typedef struct {
+  uint8_t builtin_windows_noise;
+  uint8_t powershell_startup_cache_noise;
+  uint8_t noise_excluded;
+  uint8_t builtin_system_file_noise;
+  uint8_t configured_noise_dir;
+} EdrWindowsCacheFileFlags;
+
 /** Return 1 when [event_filter] built-in Windows file noise filtering is enabled. */
 int edr_windows_event_policy_builtin_windows_noise_enabled(void);
 
@@ -100,6 +109,10 @@ int edr_windows_event_policy_is_noise_excluded(const EdrBehaviorRecord *r);
 /** Return 1 when record r matches built-in Windows system cache/service noise
  * while [event_filter] builtin_windows_noise is enabled and r is not excluded. */
 int edr_windows_event_policy_is_builtin_system_file_noise(const EdrBehaviorRecord *r);
+
+/** Evaluate all cache file-noise flags under a single shared policy read lock. */
+void edr_windows_event_policy_inspect_cache_file(const EdrBehaviorRecord *r,
+                                                 EdrWindowsCacheFileFlags *out);
 
 static inline char edr_win_fold_path_ch(char c) {
   if (c == '/') c = '\\';
