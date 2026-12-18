@@ -2043,11 +2043,16 @@ static void process_ready_record(EdrBehaviorRecord br, const EdrEventSlot *slot,
   edr_detection_decision_evaluate_after_p0(&br, &dd, p0_proven_miss);
   int pmfe_associated=edr_local_evidence_cache_pmfe_result_pending(&br);
   const int admit = edr_preprocess_admit_telemetry(&br, &dd);
+  const int high_signal_net_ctx =
+      !admit && !dd.drop && !dd.suppress &&
+      strcmp(dd.selection_action, "local_only") == 0 &&
+      edr_preprocess_high_signal_network_context_match(&br, &dd) &&
+      edr_preprocess_should_emit(&br);
 #ifdef __linux__
   if (linux_connect && !dd.drop && p0_emitted == 0)
     emit_linux_connect_observation(&br, &observation);
 #endif
-  if (!admit && !pmfe_associated) {
+  if (!admit && !pmfe_associated && !high_signal_net_ctx) {
     edr_p0_rule_observe_validation_stage(&br, "telemetry_disposition",
           dd.drop ? "decision_drop" : strcmp(dd.selection_action, "local_only") == 0
               ? "local_only" : "emit_filter_rejected");
@@ -2059,8 +2064,7 @@ static void process_ready_record(EdrBehaviorRecord br, const EdrEventSlot *slot,
   int local_forensics_dispatched = edr_command_dispatch_recommended_forensics(&br);
   edr_validation_trace_event(&br, "local_consumers", "dispatched");
   if (!edr_local_evidence_cache_is_candidate(&br) && !pmfe_associated &&
-      !edr_behavior_linux_syscall_reportable(&br) &&
-      !edr_preprocess_high_signal_network_context_match(&br, &dd)) {
+      !edr_behavior_linux_syscall_reportable(&br) && !high_signal_net_ctx) {
     edr_p0_rule_observe_validation_stage(&br, "telemetry_disposition", "not_retention_candidate");
     return;
   }

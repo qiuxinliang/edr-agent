@@ -185,8 +185,7 @@ int edr_preprocess_admit_telemetry(const EdrBehaviorRecord *record,
    * local-only decision nor duplicate transport is authority to skip it. */
   edr_local_evidence_cache_record_behavior(record);
   if (decision->drop || (strcmp(decision->selection_action, "local_only") == 0 &&
-                         !decision->p0_miss_local_only &&
-                         !edr_preprocess_high_signal_network_context_match(record, decision)))
+                         !decision->p0_miss_local_only))
     return 0;
   return edr_preprocess_should_emit(record);
 }
