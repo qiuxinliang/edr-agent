@@ -2125,6 +2125,79 @@ static void test_startup_cache_context_filter_preserves_risk_and_boundaries(void
     snprintf(spoofed.exe_path, sizeof(spoofed.exe_path), "C:\\Temp\\powershell.exe");
     edr_local_evidence_cache_record_behavior(&spoofed);
     assert(sqlite_post_artifact_count(db, candidate_id, "startup-spoofed-exe") == 1u);
+
+    /* Suppressed baseline score=32 lolbin with inherited ctx->remote
+     * (ransom_chain_score=35) is filtered, whereas score=50, remote=true,
+     * candidate phase, or score=20 with ransom_chain_score=35 are kept. */
+    EdrBehaviorRecord chain35 = read_noise;
+    chain35.type = EDR_EVENT_FILE_WRITE;
+    chain35.priority = 1u;
+    chain35.event_time_ns += 20u;
+    snprintf(chain35.event_id, sizeof(chain35.event_id), "startup-chain35-filtered");
+    snprintf(chain35.cmdline, sizeof(chain35.cmdline),
+             "powershell.exe -NoProfile -Command Write-Output ok");
+    snprintf(chain35.detection_context, sizeof(chain35.detection_context),
+             "{\"suppressed\":true,\"event_quality\":{\"score\":32,\"selection_action\":\"local_only\","
+             "\"signal_reasons\":[\"lolbin\"]},\"detection_trigger\":{\"pmfe_scan\":false,"
+             "\"single_process_minidump\":false,\"targeted_files\":false,\"ioc_lookup\":false},"
+             "\"ransom_control\":{\"phase\":\"baseline\",\"kind\":\"\",\"file_rate_per_min\":0,"
+             "\"canary\":false,\"extension_changed\":false,\"tracking_saturated\":false,"
+             "\"state_transition\":false,\"periodic_summary\":false},\"signals\":{\"ransom_chain_score\":35,"
+             "\"remote\":false,\"ransom_note\":false,\"tls_anomaly\":false,\"ransom_canary\":false,"
+             "\"script_sensor\":false,\"process_context\":false,\"ransom_behavior\":false,"
+             "\"rmm_policy_match\":false,\"extension_changed\":false,\"ransom_note_burst\":false,"
+             "\"suspicious_parent\":false,\"webshell_semantic\":false,\"persistence_change\":false,"
+             "\"high_content_entropy\":false,\"cert_revoked_ancestor\":false,"
+             "\"security_product_kill\":false,\"ransom_recovery_tamper\":false,"
+             "\"silverfox_attack_chain\":false}}");
+    edr_local_evidence_cache_record_behavior(&chain35);
+    assert(sqlite_post_artifact_count(db, candidate_id, "startup-chain35-filtered") == 0u);
+
+    EdrBehaviorRecord chain50 = chain35;
+    chain50.event_time_ns += 1u;
+    snprintf(chain50.event_id, sizeof(chain50.event_id), "startup-chain50-kept");
+    cJSON *c50 = cJSON_Parse(chain35.detection_context);
+    assert(c50);
+    cJSON_ReplaceItemInObjectCaseSensitive(
+        cJSON_GetObjectItemCaseSensitive(c50, "signals"), "ransom_chain_score", cJSON_CreateNumber(50));
+    char *c50_str = cJSON_PrintUnformatted(c50);
+    assert(c50_str && strlen(c50_str) < sizeof(chain50.detection_context));
+    snprintf(chain50.detection_context, sizeof(chain50.detection_context), "%s", c50_str);
+    cJSON_free(c50_str);
+    cJSON_Delete(c50);
+    edr_local_evidence_cache_record_behavior(&chain50);
+    assert(sqlite_post_artifact_count(db, candidate_id, "startup-chain50-kept") == 1u);
+
+    EdrBehaviorRecord chain35_remote = chain35;
+    chain35_remote.event_time_ns += 2u;
+    snprintf(chain35_remote.event_id, sizeof(chain35_remote.event_id), "startup-chain35-remote-kept");
+    cJSON *c35r = cJSON_Parse(chain35.detection_context);
+    assert(c35r);
+    cJSON_ReplaceItemInObjectCaseSensitive(
+        cJSON_GetObjectItemCaseSensitive(c35r, "signals"), "remote", cJSON_CreateTrue());
+    char *c35r_str = cJSON_PrintUnformatted(c35r);
+    assert(c35r_str && strlen(c35r_str) < sizeof(chain35_remote.detection_context));
+    snprintf(chain35_remote.detection_context, sizeof(chain35_remote.detection_context), "%s", c35r_str);
+    cJSON_free(c35r_str);
+    cJSON_Delete(c35r);
+    edr_local_evidence_cache_record_behavior(&chain35_remote);
+    assert(sqlite_post_artifact_count(db, candidate_id, "startup-chain35-remote-kept") == 1u);
+
+    EdrBehaviorRecord score20_chain35 = read_noise;
+    score20_chain35.type = EDR_EVENT_FILE_WRITE;
+    score20_chain35.event_time_ns += 3u;
+    snprintf(score20_chain35.event_id, sizeof(score20_chain35.event_id), "startup-score20-chain35-kept");
+    cJSON *s20 = cJSON_Parse(read_noise.detection_context);
+    assert(s20);
+    cJSON_ReplaceItemInObjectCaseSensitive(
+        cJSON_GetObjectItemCaseSensitive(s20, "signals"), "ransom_chain_score", cJSON_CreateNumber(35));
+    char *s20_str = cJSON_PrintUnformatted(s20);
+    assert(s20_str && strlen(s20_str) < sizeof(score20_chain35.detection_context));
+    snprintf(score20_chain35.detection_context, sizeof(score20_chain35.detection_context), "%s", s20_str);
+    cJSON_free(s20_str);
+    cJSON_Delete(s20);
+    edr_local_evidence_cache_record_behavior(&score20_chain35);
+    assert(sqlite_post_artifact_count(db, candidate_id, "startup-score20-chain35-kept") == 1u);
   }
   edr_local_evidence_cache_close();
   assert(edr_local_evidence_cache_open(db, 8u, 24u) == 0);
@@ -2136,6 +2209,10 @@ static void test_startup_cache_context_filter_preserves_risk_and_boundaries(void
   }
   assert(sqlite_post_artifact_count(db, candidate_id, "startup-read-noise") == 0u);
   assert(sqlite_post_artifact_count(db, candidate_id, "startup-spoofed-exe") == 1u);
+  assert(sqlite_post_artifact_count(db, candidate_id, "startup-chain35-filtered") == 0u);
+  assert(sqlite_post_artifact_count(db, candidate_id, "startup-chain50-kept") == 1u);
+  assert(sqlite_post_artifact_count(db, candidate_id, "startup-chain35-remote-kept") == 1u);
+  assert(sqlite_post_artifact_count(db, candidate_id, "startup-score20-chain35-kept") == 1u);
   edr_local_evidence_cache_close();
   cleanup_test_sqlite_path(db);
 }

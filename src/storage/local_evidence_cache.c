@@ -10838,6 +10838,55 @@ static int evidence_is_trusted_powershell_exe_path(const char *exe) {
   return 0;
 }
 
+/* StartupProfileData-NonInteractive writes happen inside a baseline suppressed
+ * powershell.exe context whose process history may have carried a prior
+ * remote indicator (ransom_chain_score = 20 + 15 = 35 while still baseline).
+ * Keep baseline_context.h strict for upload admission and allow only 20 or 35
+ * locally for this exact file-cache noise predicate. */
+static int startup_cache_context_is_baseline_lolbin(const cJSON *root) {
+  static const char *const positive_signals[] = {
+      "remote", "ransom_note", "tls_anomaly", "ransom_canary",
+      "script_sensor", "process_context", "ransom_behavior",
+      "rmm_policy_match", "extension_changed", "ransom_note_burst",
+      "suspicious_parent", "webshell_semantic", "persistence_change",
+      "high_content_entropy", "cert_revoked_ancestor",
+      "security_product_kill", "ransom_recovery_tamper",
+      "silverfox_attack_chain"};
+  if (!cJSON_IsObject(root)) return 0;
+  const cJSON *signals = cJSON_GetObjectItemCaseSensitive(root, "signals");
+  const cJSON *control = cJSON_GetObjectItemCaseSensitive(root, "ransom_control");
+  const cJSON *quality = cJSON_GetObjectItemCaseSensitive(root, "event_quality");
+  const cJSON *phase = cJSON_GetObjectItemCaseSensitive(control, "phase");
+  const cJSON *kind = cJSON_GetObjectItemCaseSensitive(control, "kind");
+  const cJSON *rate = cJSON_GetObjectItemCaseSensitive(control, "file_rate_per_min");
+  const cJSON *chain = cJSON_GetObjectItemCaseSensitive(signals, "ransom_chain_score");
+  const cJSON *reasons = cJSON_GetObjectItemCaseSensitive(quality, "signal_reasons");
+  const cJSON *reason0 = cJSON_IsArray(reasons) ? cJSON_GetArrayItem(reasons, 0) : NULL;
+  if (!cJSON_IsObject(signals) || !cJSON_IsObject(control) ||
+      !cJSON_IsObject(quality) || !cJSON_IsString(phase) ||
+      strcmp(phase->valuestring, "baseline") != 0 ||
+      !cJSON_IsString(kind) || kind->valuestring[0] ||
+      !cJSON_IsNumber(rate) || rate->valuedouble < 0.0 ||
+      rate->valuedouble >= 80.0 ||
+      !cJSON_IsNumber(chain) ||
+      (chain->valuedouble != 20.0 && chain->valuedouble != 35.0) ||
+      !cJSON_IsArray(reasons) || cJSON_GetArraySize(reasons) != 1 ||
+      !cJSON_IsString(reason0) || strcmp(reason0->valuestring, "lolbin") != 0 ||
+      !cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(control, "canary")) ||
+      !cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(control, "extension_changed")) ||
+      !cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(control, "tracking_saturated")) ||
+      !cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(control, "state_transition")) ||
+      !cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(control, "periodic_summary"))) {
+    return 0;
+  }
+  for (size_t i = 0u; i < sizeof(positive_signals) / sizeof(positive_signals[0]); ++i) {
+    if (!cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(signals, positive_signals[i]))) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
 /* This runtime-generated cache adds no command or target evidence. Limit the
  * exclusion to the observed ordinary writer, exact system-profile object and
  * non-destructive operations; never turn the surrounding directory into an
@@ -10879,7 +10928,7 @@ static int evidence_is_powershell_startup_cache_noise(const EdrBehaviorRecord *r
     const cJSON *trigger = cJSON_GetObjectItemCaseSensitive(root, "detection_trigger");
     const cJSON *suppressed = cJSON_GetObjectItemCaseSensitive(root, "suppressed");
     int baseline_score =
-        ((baseline_context_has_no_server_signal(root, 1, 0) &&
+        ((startup_cache_context_is_baseline_lolbin(root) &&
           cJSON_IsTrue(suppressed) && cJSON_IsNumber(score) && score->valuedouble == 32.0) ||
          (baseline_context_has_no_server_signal(root, 0, 0) &&
           cJSON_IsFalse(suppressed) && cJSON_IsNumber(score) && score->valuedouble == 20.0));

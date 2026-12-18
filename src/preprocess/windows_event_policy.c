@@ -9,17 +9,40 @@
 #endif
 #include <windows.h>
 static SRWLOCK g_event_filter_lock = SRWLOCK_INIT;
+static SRWLOCK g_event_filter_stats_lock = SRWLOCK_INIT;
+static volatile LONG64 g_event_filter_evaluated_atomic = 0;
 static void event_filter_rlock(void) { AcquireSRWLockShared(&g_event_filter_lock); }
 static void event_filter_runlock(void) { ReleaseSRWLockShared(&g_event_filter_lock); }
 static void event_filter_wlock(void) { AcquireSRWLockExclusive(&g_event_filter_lock); }
 static void event_filter_wunlock(void) { ReleaseSRWLockExclusive(&g_event_filter_lock); }
+static void event_filter_stats_lock(void) { AcquireSRWLockExclusive(&g_event_filter_stats_lock); }
+static void event_filter_stats_unlock(void) { ReleaseSRWLockExclusive(&g_event_filter_stats_lock); }
+static void event_filter_eval_inc(void) { (void)InterlockedIncrement64(&g_event_filter_evaluated_atomic); }
+static void event_filter_eval_reset(void) { (void)InterlockedExchange64(&g_event_filter_evaluated_atomic, 0); }
+static uint64_t event_filter_eval_load(void) {
+  return (uint64_t)InterlockedCompareExchange64(&g_event_filter_evaluated_atomic, 0, 0);
+}
 #else
 #include <pthread.h>
+#include <stdatomic.h>
 static pthread_mutex_t g_event_filter_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_event_filter_stats_lock = PTHREAD_MUTEX_INITIALIZER;
+static atomic_uint_fast64_t g_event_filter_evaluated_atomic = ATOMIC_VAR_INIT(0u);
 static void event_filter_rlock(void) { (void)pthread_mutex_lock(&g_event_filter_lock); }
 static void event_filter_runlock(void) { (void)pthread_mutex_unlock(&g_event_filter_lock); }
 static void event_filter_wlock(void) { (void)pthread_mutex_lock(&g_event_filter_lock); }
 static void event_filter_wunlock(void) { (void)pthread_mutex_unlock(&g_event_filter_lock); }
+static void event_filter_stats_lock(void) { (void)pthread_mutex_lock(&g_event_filter_stats_lock); }
+static void event_filter_stats_unlock(void) { (void)pthread_mutex_unlock(&g_event_filter_stats_lock); }
+static void event_filter_eval_inc(void) {
+  (void)atomic_fetch_add_explicit(&g_event_filter_evaluated_atomic, 1u, memory_order_relaxed);
+}
+static void event_filter_eval_reset(void) {
+  atomic_store_explicit(&g_event_filter_evaluated_atomic, 0u, memory_order_relaxed);
+}
+static uint64_t event_filter_eval_load(void) {
+  return (uint64_t)atomic_load_explicit(&g_event_filter_evaluated_atomic, memory_order_relaxed);
+}
 #endif
 
 #define EDR_EVENT_FILTER_VERSION_DEFAULT "agent-event-filter-v1"
@@ -37,7 +60,6 @@ static EdrWindowsEventFilterConfig g_event_filter_cfg = {
     .agent_internal_patterns = "",
     .low_value_noise_dirs = "",
 };
-static uint64_t g_event_filter_evaluated = 0u;
 static uint64_t g_event_filter_dropped = 0u;
 static uint64_t g_event_filter_agent_internal = 0u;
 static uint64_t g_event_filter_low_value_process = 0u;
@@ -50,8 +72,8 @@ static char g_event_filter_last_drop_process[96];
 static char g_event_filter_last_drop_path[256];
 static char g_event_filter_last_drop_cmdline[256];
 
-static void reset_event_filter_counters(void) {
-  g_event_filter_evaluated = 0u;
+static void reset_event_filter_counters_locked(void) {
+  event_filter_eval_reset();
   g_event_filter_dropped = 0u;
   g_event_filter_agent_internal = 0u;
   g_event_filter_low_value_process = 0u;
@@ -111,8 +133,11 @@ void edr_windows_event_policy_configure(const EdrWindowsEventFilterConfig *cfg) 
              "forensic_bundle, source=agent_internal");
     g_event_filter_cfg.low_value_noise_dirs[0] = '\0';
   }
-  reset_event_filter_counters();
   event_filter_wunlock();
+  /* Never nest config and stats locks; acquire sequentially to prevent AB-BA deadlocks. */
+  event_filter_stats_lock();
+  reset_event_filter_counters_locked();
+  event_filter_stats_unlock();
 }
 
 static void snapshot_event_filter_cfg(EdrWindowsEventFilterConfig *dst) {
@@ -131,7 +156,10 @@ void edr_windows_event_policy_get_status(EdrWindowsEventFilterStatus *out) {
   snprintf(out->version, sizeof(out->version), "%s",
            g_event_filter_cfg.version[0] ? g_event_filter_cfg.version
                                          : EDR_EVENT_FILTER_VERSION_DEFAULT);
-  out->evaluated = g_event_filter_evaluated;
+  event_filter_runlock();
+
+  out->evaluated = event_filter_eval_load();
+  event_filter_stats_lock();
   out->dropped = g_event_filter_dropped;
   out->agent_internal_forensic = g_event_filter_agent_internal;
   out->low_value_file_process = g_event_filter_low_value_process;
@@ -147,7 +175,7 @@ void edr_windows_event_policy_get_status(EdrWindowsEventFilterStatus *out) {
            g_event_filter_last_drop_path);
   snprintf(out->last_drop_cmdline, sizeof(out->last_drop_cmdline), "%s",
            g_event_filter_last_drop_cmdline);
-  event_filter_runlock();
+  event_filter_stats_unlock();
 }
 
 static int is_file_event(EdrEventType t) {
@@ -478,6 +506,7 @@ static int is_browser_profile_credential_path(const char *path, int *out_brand) 
       {"\\mozilla\\firefox\\profiles\\", 4},
       {"\\opera software\\", 5},
       {"\\vivaldi\\user data\\", 6},
+      {"\\microsoft\\copilot\\user data\\", 7},
   };
   static const char *const kFirefoxCreds[] = {
       "\\logins.json",
@@ -1238,12 +1267,11 @@ static void record_event_filter_decision(const EdrBehaviorRecord *r,
   if (!p || !p->applies) {
     return;
   }
-  event_filter_wlock();
-  g_event_filter_evaluated++;
+  event_filter_eval_inc();
   if (p->should_emit) {
-    event_filter_wunlock();
     return;
   }
+  event_filter_stats_lock();
   g_event_filter_dropped++;
   if (has_ci_path(p->reason, "agent_internal_forensic")) {
     g_event_filter_agent_internal++;
@@ -1274,7 +1302,7 @@ static void record_event_filter_decision(const EdrBehaviorRecord *r,
   copy_event_filter_status_text(g_event_filter_last_drop_cmdline,
                                 sizeof(g_event_filter_last_drop_cmdline),
                                 r ? r->cmdline : "");
-  event_filter_wunlock();
+  event_filter_stats_unlock();
 }
 
 int edr_windows_event_policy_should_emit(const EdrBehaviorRecord *r) {

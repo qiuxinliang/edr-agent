@@ -1012,6 +1012,35 @@ static void test_credential_store_anti_bypass_and_browser_self_read(void) {
   edr_windows_event_policy_evaluate(&pub, &pub_p);
   assert(!pub_p.high_value);
 
+  /* Verify Copilot User Data profile credentials mark_high for non-Copilot
+   * readers even if low_value_noise_dirs lists the Copilot directory, while
+   * load_statistics.db-wal remains noisy. */
+  const char *copilot_login =
+      "C:\\Users\\alice\\AppData\\Local\\Microsoft\\Copilot\\User Data\\Default\\Login Data";
+  EdrBehaviorRecord copilot_r;
+  EdrWindowsEventPolicy copilot_p;
+  init_record(&copilot_r, EDR_EVENT_FILE_READ);
+  snprintf(copilot_r.process_name, sizeof(copilot_r.process_name), "ordinary_worker.exe");
+  snprintf(copilot_r.exe_path, sizeof(copilot_r.exe_path), "C:\\EdrEval\\ordinary_worker.exe");
+  snprintf(copilot_r.file_path, sizeof(copilot_r.file_path), "%s", copilot_login);
+  snprintf(cfg.low_value_noise_dirs, sizeof(cfg.low_value_noise_dirs),
+           "\\microsoft\\copilot\\user data\\");
+  edr_windows_event_policy_configure(&cfg);
+  edr_windows_event_policy_apply(&copilot_r);
+  edr_windows_event_policy_evaluate(&copilot_r, &copilot_p);
+  assert(copilot_p.high_value && copilot_p.should_emit && copilot_p.should_persist &&
+         !copilot_p.noisy);
+  assert(copilot_r.priority <= 1u);
+  assert(strstr(copilot_p.tags, "credential_access") != NULL);
+  assert(strstr(copilot_p.reason, "non_browser_credential_store_access") != NULL);
+
+  init_record(&copilot_r, EDR_EVENT_FILE_WRITE);
+  snprintf(copilot_r.process_name, sizeof(copilot_r.process_name), "copilotapp.exe");
+  snprintf(copilot_r.file_path, sizeof(copilot_r.file_path),
+           "C:\\Users\\alice\\AppData\\Local\\Microsoft\\Copilot\\User Data\\Default\\load_statistics.db-wal");
+  edr_windows_event_policy_evaluate(&copilot_r, &copilot_p);
+  assert(copilot_p.noisy && !copilot_p.high_value && !copilot_p.should_persist);
+
   edr_windows_event_policy_configure(NULL);
 }
 
@@ -1097,8 +1126,11 @@ static void test_configured_noise_dir_helper_and_concurrency(void) {
 #endif
   for (int i = 0; i < 2000; ++i) {
     EdrWindowsEventPolicy p;
+    EdrWindowsEventFilterStatus st;
     edr_windows_event_policy_evaluate(&r, &p);
+    (void)edr_windows_event_policy_should_emit(&r);
     (void)edr_windows_event_policy_is_configured_noise_dir(&r);
+    edr_windows_event_policy_get_status(&st);
   }
 #ifdef _WIN32
   WaitForSingleObject(th, INFINITE);
@@ -1106,6 +1138,21 @@ static void test_configured_noise_dir_helper_and_concurrency(void) {
 #else
   pthread_join(th, NULL);
 #endif
+  /* High-signal event must keep evaluated counter working without locking. */
+  {
+    EdrWindowsEventFilterStatus st_before, st_after;
+    EdrBehaviorRecord emit_rec;
+    init_record(&emit_rec, EDR_EVENT_FILE_WRITE);
+    snprintf(emit_rec.process_name, sizeof(emit_rec.process_name), "powershell.exe");
+    snprintf(emit_rec.file_path, sizeof(emit_rec.file_path),
+             "C:\\Users\\alice\\AppData\\Local\\Temp\\payload.ps1");
+    edr_windows_event_policy_configure(NULL);
+    edr_windows_event_policy_get_status(&st_before);
+    assert(edr_windows_event_policy_should_emit(&emit_rec) == 1);
+    edr_windows_event_policy_get_status(&st_after);
+    assert(st_after.evaluated == st_before.evaluated + 1u);
+    assert(st_after.dropped == st_before.dropped);
+  }
   edr_windows_event_policy_configure(NULL);
 }
 
