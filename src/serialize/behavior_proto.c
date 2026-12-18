@@ -57,7 +57,9 @@ int edr_behavior_alert_process_identity(const AVEBehaviorAlert *alert,
   const cJSON *basis = cJSON_GetObjectItemCaseSensitive(subject, "evaluation_basis");
   const cJSON *owner = cJSON_GetObjectItemCaseSensitive(basis, "owner");
   uint32_t state;
-  int valid = cJSON_IsString(owner) && !strcmp(owner->valuestring, "ave_behavior_pipeline") &&
+  int valid = cJSON_IsString(owner) &&
+    (!strcmp(owner->valuestring, "ave_behavior_pipeline") ||
+     !strcmp(owner->valuestring, "correlation_engine")) &&
     cJSON_IsObject(capture) && cJSON_GetArraySize(capture) == 6 &&
     captured_u32(capture, "pid", &identity->pid) && identity->pid == alert->pid &&
     captured_u32(capture, "parent_pid", &identity->parent_pid) && identity->parent_pid == alert->ppid &&

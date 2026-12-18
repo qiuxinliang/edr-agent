@@ -19,6 +19,11 @@ static double expected_threshold = 2.0;
 static int expected_chain_len = 2;
 static unsigned adaptive_raises;
 static char last_raised_rule[64];
+static int expect_captured_process;
+static uint32_t expected_captured_ppid;
+static const char *expected_captured_start_key;
+static const char *expected_captured_birth;
+
 static uint64_t last_raised_start_key;
 
 static void record_adaptive_raise(int severity, const char *rule_id,
@@ -54,6 +59,24 @@ void edr_behavior_alert_emit_to_batch(const AVEBehaviorAlert *alert) {
   assert(cJSON_IsArray(chain) && cJSON_GetArraySize(chain) == expected_chain_len);
   const cJSON *ev_ts = cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(chain, 0), "event_time_ns");
   assert(cJSON_IsString(ev_ts) && strtoll(ev_ts->valuestring, NULL, 10) >= 1577836800000000000LL);
+  if (expect_captured_process) {
+    const cJSON *captured = cJSON_GetObjectItemCaseSensitive(subject, "captured_process");
+    char expected_source_id[64];
+    snprintf(expected_source_id, sizeof(expected_source_id), "bahv_%s_%u",
+             expected_time, (unsigned)alert->pid);
+    assert(cJSON_IsObject(captured) && cJSON_GetArraySize(captured) == 6);
+    assert((uint32_t)cJSON_GetObjectItemCaseSensitive(captured, "pid")->valuedouble == alert->pid);
+    assert((uint32_t)cJSON_GetObjectItemCaseSensitive(captured, "parent_pid")->valuedouble == expected_captured_ppid);
+    assert(alert->ppid == expected_captured_ppid);
+    assert((uint32_t)cJSON_GetObjectItemCaseSensitive(captured, "parent_pid_state")->valuedouble ==
+           (expected_captured_ppid ? 1u : 0u));
+    assert(strcmp(cJSON_GetObjectItemCaseSensitive(captured, "process_start_key")->valuestring,
+                  expected_captured_start_key) == 0);
+    assert(strcmp(cJSON_GetObjectItemCaseSensitive(captured, "process_creation_filetime_100ns")->valuestring,
+                  expected_captured_birth) == 0);
+    assert(strcmp(cJSON_GetObjectItemCaseSensitive(captured, "source_event_id")->valuestring,
+                  expected_source_id) == 0);
+  }
   cJSON_Delete(subject);
   emitted++;
 }
@@ -125,15 +148,26 @@ static void verify_script_portscan_and_beacon_rules(void) {
   assert(emitted == before_emit);
 
   /* powershell.exe connecting to 6 distinct ports fires R-CORR-SCAN-SCRIPT-001 (T1046)
-   * and raises generation-bound adaptive collection. */
+   * and raises generation-bound adaptive collection. Port-0 probes must be ignored. */
   expected_rule_id = "R-CORR-SCAN-SCRIPT-001";
   expected_kind = "threshold";
   expected_threshold = 6.0;
   expected_chain_len = 6;
   EdrSensorInterestEvent scan = benign;
   scan.pid = 7102u;
+  scan.parent_pid = 4100u;
   scan.process_start_key = 9002u;
   snprintf(scan.process_name, sizeof(scan.process_name), "%s", "powershell.exe");
+  scan.remote_port = 0u;
+  for (int i = 0; i < 6; i++) {
+    edr_correlation_observe_interest(&scan);
+  }
+  assert(emitted == before_emit);
+
+  expect_captured_process = 1;
+  expected_captured_ppid = 4100u;
+  expected_captured_start_key = "9002";
+  expected_captured_birth = "134348800000000000";
   for (uint32_t p = 9001u; p <= 9006u; p++) {
     scan.remote_port = p;
     edr_correlation_observe_interest(&scan);
@@ -151,7 +185,9 @@ static void verify_script_portscan_and_beacon_rules(void) {
   expected_chain_len = 4;
   EdrSensorInterestEvent beacon = benign;
   beacon.pid = 7103u;
+  beacon.parent_pid = 4100u;
   beacon.process_start_key = 9003u;
+  expected_captured_start_key = "9003";
   snprintf(beacon.process_name, sizeof(beacon.process_name), "%s", "pwsh.exe");
   snprintf(beacon.remote_ip, sizeof(beacon.remote_ip), "%s", "203.0.113.55");
   beacon.remote_port = 8443u;
@@ -163,6 +199,7 @@ static void verify_script_portscan_and_beacon_rules(void) {
   assert(strcmp(last_raised_rule, "R-CORR-BEACON-001") == 0);
   assert(last_raised_start_key == 9003u);
 
+  expect_captured_process = 0;
   edr_correlation_set_adaptive_raise_fn(NULL);
   expected_rule_id = "R-CORR-INJECT-C2-001";
   expected_kind = "sequence";

@@ -10,6 +10,7 @@
 
 #include "edr/ave_sdk.h"
 #include "edr/behavior_alert_emit.h"
+#include "edr/parent_pid.h"
 #include "edr/sha256.h"
 #include "edr/time_util.h"
 
@@ -1026,10 +1027,14 @@ done:
 
 /* 构造证据链 JSON 到 user_subject_json（≤4KiB）。 */
 static void corr_build_subject_json(const CorrRule *rule, const CorrStateSlot *s,
-                                    uint32_t pid, char *out, size_t cap) {
+                                    uint32_t pid, uint32_t ppid, uint8_t ppid_state,
+                                    int64_t emit_ts_ns,
+                                    const EdrLiveProcessGeneration *generation,
+                                    char *out, size_t cap) {
   char rule_id[96];
   char bundle[192];
   char title[384];
+  char captured_buf[256];
   uint32_t count;
   uint32_t distinct;
   uint32_t matched_count = 0u;
@@ -1048,19 +1053,42 @@ static void corr_build_subject_json(const CorrRule *rule, const CorrStateSlot *s
     for (uint32_t bits = s->count; bits; bits >>= 1u) matched_count += bits & 1u;
   }
   if (rule->kind == CORR_KIND_SEQUENCE) count = matched_count;
-  int64_t basis_ts_ns = s->last_wall_ns >= CORR_MIN_WALL_UNIX_NS ? s->last_wall_ns : corr_wall_unix_ns();
+  int64_t basis_ts_ns = emit_ts_ns >= CORR_MIN_WALL_UNIX_NS ? emit_ts_ns : corr_wall_unix_ns();
+  captured_buf[0] = '\0';
+  if (generation && generation->pid > 0u && generation->pid == pid &&
+      generation->process_start_key != 0u && generation->creation_filetime_100ns != 0u &&
+      basis_ts_ns > 0) {
+    uint8_t resolved_state = edr_parent_pid_effective_state(ppid, ppid_state);
+    if (ppid > 0u && resolved_state != EDR_PARENT_PID_CONFLICT) {
+      resolved_state = EDR_PARENT_PID_KNOWN;
+    } else if (ppid == 0u && resolved_state != EDR_PARENT_PID_UNKNOWN &&
+               resolved_state != EDR_PARENT_PID_EXPLICIT_ZERO &&
+               resolved_state != EDR_PARENT_PID_INVALID &&
+               resolved_state != EDR_PARENT_PID_CONFLICT) {
+      resolved_state = EDR_PARENT_PID_UNKNOWN;
+    }
+    snprintf(captured_buf, sizeof(captured_buf),
+             "\"captured_process\":{\"pid\":%u,\"parent_pid\":%u,\"parent_pid_state\":%u,"
+             "\"process_start_key\":\"%llu\",\"process_creation_filetime_100ns\":\"%llu\","
+             "\"source_event_id\":\"bahv_%lld_%u\"},",
+             pid, ppid, (unsigned)resolved_state,
+             (unsigned long long)generation->process_start_key,
+             (unsigned long long)generation->creation_filetime_100ns,
+             (long long)basis_ts_ns, (unsigned)pid);
+  }
   n = snprintf(out, cap,
                "{\"subject_type\":\"edr_correlation\",\"rule_id\":\"%s\","
                "\"rules_bundle_version\":\"%s\",\"display_title\":\"%s\","
                "\"evaluation_basis\":{\"schema\":\"agent_detection_basis_v1\","
                "\"owner\":\"correlation_engine\",\"tactic_probs_computed\":false,\"predicate_matched\":true,"
                "\"pid\":%u,\"timestamp_ns\":\"%lld\",\"kind\":\"%s\","
-               "\"threshold\":%u,\"matched_count\":%u,\"window_ms\":%lld,\"ordered\":%s},"
+               "\"threshold\":%u,\"matched_count\":%u,\"window_ms\":%lld,\"ordered\":%s},%s"
                "\"window_ms\":%lld,\"count\":%u,\"distinct\":%u,\"evidence_chain\":[",
                rule_id, bundle, title, pid, (long long)basis_ts_ns,
                rule->kind == CORR_KIND_THRESHOLD ? "threshold" : "sequence",
                rule->kind == CORR_KIND_THRESHOLD ? rule->th_threshold : (uint32_t)rule->n_steps,
                matched_count, (long long)rule->window_ms, rule->ordered ? "true" : "false",
+               captured_buf,
                (long long)rule->window_ms, count, distinct);
   for (uint8_t i = 0; i < s->ev_count && n > 0 && (size_t)n < cap; i++) {
     char detail[256];
@@ -1093,6 +1121,7 @@ static float corr_alert_score(const CorrRule *rule, const CorrStateSlot *s) {
 }
 
 static void corr_emit(const CorrRule *rule, CorrStateSlot *s, uint32_t pid,
+                      uint32_t ppid, uint8_t ppid_state,
                       const char *process_name, const EdrLiveProcessGeneration *generation) {
   AVEBehaviorAlert a;
   int64_t now_ms;
@@ -1110,6 +1139,7 @@ static void corr_emit(const CorrRule *rule, CorrStateSlot *s, uint32_t pid,
   s->last_wall_ns = emit_ts_ns;
   memset(&a, 0, sizeof(a));
   a.pid = pid;
+  a.ppid = ppid;
   if (process_name && process_name[0]) {
     snprintf(a.process_name, sizeof(a.process_name), "%s", process_name);
   }
@@ -1118,7 +1148,8 @@ static void corr_emit(const CorrRule *rule, CorrStateSlot *s, uint32_t pid,
   a.skip_ai_analysis = false;
   a.timestamp_ns = emit_ts_ns;
   snprintf(a.triggered_tactics, sizeof(a.triggered_tactics), "%s", rule->mitre_csv);
-  corr_build_subject_json(rule, s, pid, a.user_subject_json, sizeof(a.user_subject_json));
+  corr_build_subject_json(rule, s, pid, ppid, ppid_state, emit_ts_ns, generation,
+                          a.user_subject_json, sizeof(a.user_subject_json));
   edr_behavior_alert_emit_to_batch(&a);
   if (s_adaptive_raise_fn && rule && rule->severity >= 3 && generation &&
       generation->pid > 0u &&
@@ -1217,8 +1248,11 @@ void edr_correlation_observe_interest(const EdrSensorInterestEvent *ev) {
     if (rule->th_script_proc_only && !corr_proc_is_script_or_lolbin(ev->process_name)) {
       continue;
     }
-    if (rule->th_dim == CORR_DIM_TARGET &&
-        (ev->remote_port == 0u || corr_target_ip_of(ev)[0] == '\0')) {
+    if ((rule->th_dim == CORR_DIM_TARGET || rule->th_dim == CORR_DIM_PORT) &&
+        ev->remote_port == 0u) {
+      continue;
+    }
+    if (rule->th_dim == CORR_DIM_TARGET && corr_target_ip_of(ev)[0] == '\0') {
       continue;
     }
     /* 白名单进程（备份/索引/编译等）不计入 RANSOM 类阈值，避免合法批量改写误报。 */
@@ -1255,7 +1289,9 @@ void edr_correlation_observe_interest(const EdrSensorInterestEvent *ev) {
       corr_evidence_push(slot, (uint32_t)ev->type, ev->pid, wall_ns, dim, sizeof(dim));
     }
     if (hit >= rule->th_threshold) {
-      corr_emit(rule, slot, ev->pid, ev->process_name, &gen);
+      corr_emit(rule, slot, ev->pid, ev->parent_pid,
+                ev->parent_pid > 0u ? EDR_PARENT_PID_KNOWN : EDR_PARENT_PID_UNKNOWN,
+                ev->process_name, &gen);
       corr_slot_reset_window(slot, now_ns);
     }
   }
@@ -1696,7 +1732,7 @@ static void corr_run_sequences(const EdrBehaviorRecord *br, int64_t now_ns,
         slot->step++;
         corr_evidence_push(slot, (uint32_t)br->type, br->pid, wall_ns, detail, detail_cap);
         if (slot->step >= (uint16_t)rule->n_steps) {
-          corr_emit(rule, slot, br->pid, br->process_name, &gen);
+          corr_emit(rule, slot, br->pid, br->ppid, br->parent_pid_state, br->process_name, &gen);
         }
       }
     } else {
@@ -1714,7 +1750,7 @@ static void corr_run_sequences(const EdrBehaviorRecord *br, int64_t now_ns,
         corr_evidence_push(slot, (uint32_t)br->type, br->pid, wall_ns, detail, detail_cap);
       }
       if (corr_popcount(slot->count) >= (uint32_t)rule->n_steps) {
-        corr_emit(rule, slot, br->pid, br->process_name, &gen);
+        corr_emit(rule, slot, br->pid, br->ppid, br->parent_pid_state, br->process_name, &gen);
       }
     }
   }

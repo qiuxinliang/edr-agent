@@ -214,6 +214,33 @@ static void real_parent_allocation_failure_cannot_emit(void) {
   printf("actual cJSON allocation %u failed: helper rejected, sticky CONFLICT, raw/combined queued=0\n",
     rebuild_allocation);
 }
+static void correlation_engine_capture_is_accepted_and_enriched(void) {
+  edr_pt_cache_init();
+  assert(edr_pt_cache_put_generation_with_parent_state(42,299,"powershell.exe",NULL,
+    "C:/Windows/System32/powershell.exe","-NoP",now-1000000000ULL,111,birth,0,EDR_PARENT_PID_KNOWN)==0);
+  AVEBehaviorAlert alert;
+  memset(&alert, 0, sizeof(alert));
+  alert.pid = 42;
+  alert.ppid = 0;
+  alert.timestamp_ns = (int64_t)now;
+  snprintf(alert.process_name, sizeof(alert.process_name), "%s", "powershell.exe");
+  snprintf(alert.user_subject_json, sizeof(alert.user_subject_json),
+    "{\"subject_type\":\"edr_correlation\",\"rule_id\":\"R-CORR-SCAN-SCRIPT-001\","
+    "\"evaluation_basis\":{\"owner\":\"correlation_engine\"},"
+    "\"captured_process\":{\"pid\":42,\"parent_pid\":0,\"parent_pid_state\":0,"
+    "\"process_start_key\":\"111\",\"process_creation_filetime_100ns\":\"%llu\","
+    "\"source_event_id\":\"bahv_%lld_42\"}}",
+    (unsigned long long)birth, (long long)now);
+  EdrAveProcessIdentity identity;
+  assert(edr_behavior_alert_process_identity(&alert, &identity) == 1);
+  assert(identity.process_start_key == 111 && identity.process_creation_filetime_100ns == birth);
+  assert(enrich_alert_process_snapshot(&alert) == 1);
+  assert(alert.ppid == 299);
+  assert(strcmp(alert.process_path, "C:/Windows/System32/powershell.exe") == 0);
+  assert(edr_behavior_alert_process_identity(&alert, &identity) == 1);
+  assert(identity.parent_pid == 299 && identity.parent_pid_state == EDR_PARENT_PID_KNOWN);
+  edr_pt_cache_shutdown();
+}
 int main(void) {
   run_relation("legacy_no_capture",0,0,0,0,0,299,EDR_PARENT_PID_KNOWN,0,0,EDR_PARENT_PID_UNKNOWN);
   run_relation("legacy_conflict_cache",0,0,0,0,0,299,EDR_PARENT_PID_CONFLICT,0,0,EDR_PARENT_PID_UNKNOWN);
@@ -236,5 +263,6 @@ int main(void) {
   failed_parent_projection_cannot_emit(1);
   parser_allocation_failure_is_not_legacy_absence();
   real_parent_allocation_failure_cannot_emit();
+  correlation_engine_capture_is_accepted_and_enriched();
   return 0;
 }

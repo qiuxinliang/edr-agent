@@ -108,10 +108,11 @@ static int enrich_alert_process_snapshot(AVEBehaviorAlert *alert) {
     cJSON *captured = cJSON_GetObjectItemCaseSensitive(subject, "captured_process");
     cJSON *ctx = cJSON_GetObjectItemCaseSensitive(subject, "detection_context");
     cJSON *process = cJSON_GetObjectItemCaseSensitive(ctx, "process");
-    int updated = cJSON_IsObject(captured) && cJSON_IsObject(process) &&
+    int updated = cJSON_IsObject(captured) &&
       cJSON_ReplaceItemInObjectCaseSensitive(captured, "parent_pid", cJSON_CreateNumber(merged_pid)) &&
       cJSON_ReplaceItemInObjectCaseSensitive(captured, "parent_pid_state", cJSON_CreateNumber(merged_state)) &&
-      cJSON_ReplaceItemInObjectCaseSensitive(process, "parent_pid", cJSON_CreateNumber(merged_pid));
+      (!cJSON_IsObject(process) ||
+       cJSON_ReplaceItemInObjectCaseSensitive(process, "parent_pid", cJSON_CreateNumber(merged_pid)));
     char *text = updated ? cJSON_PrintUnformatted(subject) : NULL;
     if (!text || strlen(text) >= sizeof(alert->user_subject_json)) {
       free(text); cJSON_Delete(subject);

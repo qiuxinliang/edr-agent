@@ -20,10 +20,40 @@ $TaskName = "FDSecurityAgent"
 $LegacyTaskName = "EdrAgent"
 $instDir = $PSScriptRoot
 
+function Get-LauncherProcessIds {
+  $launcherTag = "FDSensorTaskLaunch.ps1"
+  $procs = $null
+  try {
+    $procs = Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe' OR Name = 'pwsh.exe'" -ErrorAction Stop
+  } catch {
+    try {
+      $procs = Get-WmiObject Win32_Process -Filter "Name = 'powershell.exe' OR Name = 'pwsh.exe'" -ErrorAction SilentlyContinue
+    } catch {}
+  }
+  $ids = @()
+  foreach ($proc in @($procs)) {
+    if (-not $proc -or $proc.ProcessId -eq $PID) { continue }
+    $cmdLine = [string]$proc.CommandLine
+    if ($cmdLine -and $cmdLine.IndexOf($launcherTag, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+      $ids += [int]$proc.ProcessId
+    }
+  }
+  return $ids
+}
+
 function Stop-AgentProcess {
+  foreach ($procId in @(Get-LauncherProcessIds)) {
+    Stop-Process -Id $procId -Force -ErrorAction SilentlyContinue
+  }
   Stop-Process -Name "FDSensor" -Force -ErrorAction SilentlyContinue
   Stop-Process -Name "edr_agent" -Force -ErrorAction SilentlyContinue
-  Start-Sleep -Milliseconds 400
+  $deadline = [DateTime]::UtcNow.AddSeconds(5)
+  while ([DateTime]::UtcNow -lt $deadline) {
+    $remaining = @(Get-Process -Name "FDSensor", "edr_agent" -ErrorAction SilentlyContinue)
+    $launcherIds = @(Get-LauncherProcessIds)
+    if ($remaining.Count -eq 0 -and $launcherIds.Count -eq 0) { break }
+    Start-Sleep -Milliseconds 200
+  }
 }
 
 function Remove-StaleQueueLock {
@@ -436,7 +466,16 @@ namespace FDSecurity {
   exit 1
 }
 "@
-  Set-Content -LiteralPath $launcher -Value $body -Encoding UTF8
+  for ($attempt = 1; $attempt -le 10; $attempt++) {
+    try {
+      Set-Content -LiteralPath $launcher -Value $body -Encoding UTF8 -ErrorAction Stop
+      break
+    } catch [System.IO.IOException] {
+      if ($attempt -eq 10) { throw }
+      Stop-AgentProcess
+      Start-Sleep -Milliseconds 300
+    }
+  }
   try { Unblock-File -LiteralPath $launcher -ErrorAction SilentlyContinue } catch {}
   try {
     & icacls.exe $launcher /grant:r "*S-1-5-18:F" /grant:r "*S-1-5-32-544:F" /grant:r "*S-1-5-32-545:RX" /C /Q | Out-Null
