@@ -31,6 +31,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -727,6 +728,7 @@ static sqlite3_int64 s_recent_commits_data_version;
 static sqlite3_int64 s_anonymous_alias_data_version;
 
 #define EDR_EVIDENCE_POST_FILE_DEDUP_SLOTS 512u
+#define EDR_EVIDENCE_POST_NET_DEDUP_SLOTS 512u
 #define EDR_EVIDENCE_POST_FILE_DEDUP_WINDOW_NS (10LL * 1000000000LL)
 #define EDR_EVIDENCE_WINDOW_POST_CAP_ROUTINE 512u
 #define EDR_EVIDENCE_WINDOW_POST_CAP_HIGH_SIGNAL 2048u
@@ -743,12 +745,31 @@ typedef struct {
   int64_t first_seen_ns;
 } PostFileDedupSlot;
 
+typedef struct {
+  uint8_t used;
+  uint32_t pid;
+  uint64_t process_start_key;
+  uint64_t creation_filetime_100ns;
+  uint32_t event_type;
+  uint32_t net_dport;
+  uint64_t endpoint_hash;
+  uint64_t candidate_id_hash;
+  int64_t first_seen_ns;
+} PostNetDedupSlot;
+
 static PostFileDedupSlot s_post_file_dedup[EDR_EVIDENCE_POST_FILE_DEDUP_SLOTS];
 static uint32_t s_post_file_dedup_next;
+static PostNetDedupSlot s_post_net_dedup[EDR_EVIDENCE_POST_NET_DEDUP_SLOTS];
+static uint32_t s_post_net_dedup_next;
 
 static void post_file_dedup_clear_all(void) {
   memset(s_post_file_dedup, 0, sizeof(s_post_file_dedup));
   s_post_file_dedup_next = 0u;
+}
+
+static void post_net_dedup_clear_all(void) {
+  memset(s_post_net_dedup, 0, sizeof(s_post_net_dedup));
+  s_post_net_dedup_next = 0u;
 }
 
 static sqlite3_stmt *cache_stmt_get(sqlite3_stmt **slot, const char *sql) {
@@ -10110,6 +10131,7 @@ static int evidence_cache_close_locked(void) {
   }
   recent_commit_clear_all();
   post_file_dedup_clear_all();
+  post_net_dedup_clear_all();
 #endif
   memset(s_file_write_fold, 0, sizeof(s_file_write_fold));
   s_file_write_fold_next = 0u;
@@ -10340,6 +10362,7 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
   memset(s_context_windows, 0, sizeof(s_context_windows));
 #if defined(EDR_HAVE_SQLITE)
   post_file_dedup_clear_all();
+  post_net_dedup_clear_all();
 #endif
   memset(s_metrics, 0, sizeof(s_metrics));
   s_metric_retry_after_ns = 0u;
@@ -10808,6 +10831,133 @@ static int evidence_string_has_high_signal(const char *text);
 static int evidence_has_priority_or_high_confidence_context(const EdrBehaviorRecord *r,
                                                              EvidenceContextFacts *facts);
 
+/* Strict fail-closed classifier for r->pmfe_snapshot. Only an exact 13-key
+ * pid_history_pmfe JSON object with zero positive findings returns 0; clean
+ * metadata keys (private_exec, read_failures) alone remain non-positive, while
+ * any positive value, malformed/non-JSON string, negative/NaN number, missing
+ * key, duplicate key, or unknown future key fails closed as positive (1). */
+static int evidence_pmfe_snapshot_is_positive(const char *snapshot) {
+  static const char *const positive_num_keys[] = {
+      "stomp", "dns", "mz", "elf", "memfd_exec",
+      "deleted_exec", "image_hits", "ave", "dns_best"};
+  static const char *const metadata_num_keys[] = {"private_exec", "read_failures"};
+  static const char *const text_keys[] = {"sample", "owner"};
+  if (!snapshot || !snapshot[0]) {
+    return 0;
+  }
+  cJSON *root = cJSON_ParseWithOpts(snapshot, NULL, 1);
+  if (!cJSON_IsObject(root)) {
+    cJSON_Delete(root);
+    return 1;
+  }
+  uint32_t seen_mask = 0u;
+  int positive = 0;
+  for (const cJSON *item = root->child; item; item = item->next) {
+    const char *key = item->string;
+    if (!key) {
+      positive = 1;
+      break;
+    }
+    int matched = 0;
+    uint32_t key_idx = 0u;
+    for (size_t i = 0u; i < sizeof(positive_num_keys) / sizeof(positive_num_keys[0]); ++i) {
+      if (strcmp(key, positive_num_keys[i]) == 0) {
+        uint32_t bit = 1u << key_idx;
+        if ((seen_mask & bit) != 0u || !cJSON_IsNumber(item) ||
+            !isfinite(item->valuedouble) || item->valuedouble < 0.0 ||
+            item->valuedouble > 0.0) {
+          positive = 1;
+        } else {
+          seen_mask |= bit;
+        }
+        matched = 1;
+        break;
+      }
+      key_idx++;
+    }
+    if (positive) break;
+    if (matched) continue;
+    for (size_t i = 0u; i < sizeof(metadata_num_keys) / sizeof(metadata_num_keys[0]); ++i) {
+      if (strcmp(key, metadata_num_keys[i]) == 0) {
+        uint32_t bit = 1u << key_idx;
+        if ((seen_mask & bit) != 0u || !cJSON_IsNumber(item) ||
+            !isfinite(item->valuedouble) || item->valuedouble < 0.0) {
+          positive = 1;
+        } else {
+          seen_mask |= bit;
+        }
+        matched = 1;
+        break;
+      }
+      key_idx++;
+    }
+    if (positive) break;
+    if (matched) continue;
+    for (size_t i = 0u; i < sizeof(text_keys) / sizeof(text_keys[0]); ++i) {
+      if (strcmp(key, text_keys[i]) == 0) {
+        uint32_t bit = 1u << key_idx;
+        if ((seen_mask & bit) != 0u || !cJSON_IsString(item) ||
+            (item->valuestring[0] != '\0' && strcmp(item->valuestring, "-") != 0)) {
+          positive = 1;
+        } else {
+          seen_mask |= bit;
+        }
+        matched = 1;
+        break;
+      }
+      key_idx++;
+    }
+    if (positive) break;
+    if (!matched) {
+      positive = 1;
+      break;
+    }
+  }
+  if (!positive && seen_mask != ((1u << 13u) - 1u)) {
+    positive = 1;
+  }
+  cJSON_Delete(root);
+  return positive;
+}
+
+static int evidence_is_powershell_startup_profile_path(const char *path) {
+  static const char kSysProfileObj[] =
+      "\\windows\\system32\\config\\systemprofile\\appdata\\local\\microsoft"
+      "\\windows\\powershell\\startupprofiledata-noninteractive";
+  static const char kUsersPrefix[] = "\\users\\";
+  static const char kUserSuffix[] =
+      "\\appdata\\local\\microsoft\\windows\\powershell\\startupprofiledata-noninteractive";
+  if (!path || !isalpha((unsigned char)path[0]) || path[1] != ':' ||
+      (path[2] != '\\' && path[2] != '/')) {
+    return 0;
+  }
+  const char *rest = path + 2;
+  if (edr_win_path_eq_ci(rest, kSysProfileObj)) {
+    return 1;
+  }
+  size_t prefix_len = sizeof(kUsersPrefix) - 1u;
+  for (size_t i = 0u; i < prefix_len; ++i) {
+    if (!rest[i] || edr_win_fold_path_ch(rest[i]) != kUsersPrefix[i]) {
+      return 0;
+    }
+  }
+  const char *user = rest + prefix_len;
+  const char *sep = user;
+  while (*sep && *sep != '\\' && *sep != '/') {
+    if (*sep == ':') {
+      return 0;
+    }
+    ++sep;
+  }
+  size_t user_len = (size_t)(sep - user);
+  if (user_len == 0u || (!*sep) ||
+      (user_len == 1u && user[0] == '.') ||
+      (user_len == 2u && user[0] == '.' && user[1] == '.')) {
+    return 0;
+  }
+  return edr_win_path_eq_ci(sep, kUserSuffix);
+}
+
 static int evidence_is_trusted_powershell_exe_path(const char *exe) {
   static const char *const kSys32 =
       "\\windows\\system32\\windowspowershell\\v1.0\\powershell.exe";
@@ -10893,14 +11043,11 @@ static int startup_cache_context_is_baseline_lolbin(const cJSON *root) {
  * evidence allowlist. P0 evaluation and upload policy are independent. */
 static int evidence_is_powershell_startup_cache_noise(const EdrBehaviorRecord *r,
                                                        EvidenceContextFacts *facts) {
-  static const char object[] =
-      "\\windows\\system32\\config\\systemprofile\\appdata\\local\\microsoft"
-      "\\windows\\powershell\\startupprofiledata-noninteractive";
   if (!r ||
       (r->type != EDR_EVENT_FILE_WRITE && r->type != EDR_EVENT_FILE_CREATE &&
        r->type != EDR_EVENT_FILE_READ) ||
       r->priority == 0u || evidence_has_priority_or_high_confidence_context(r, facts) ||
-      r->pmfe_snapshot[0] || r->cert_revoked_ancestor ||
+      evidence_pmfe_snapshot_is_positive(r->pmfe_snapshot) || r->cert_revoked_ancestor ||
       r->collector_evidence_gate[0] || r->source_truncated_fields[0] ||
       evidence_string_has_high_signal(r->cmdline) ||
       evidence_string_has_high_signal(r->script_snippet) ||
@@ -10909,13 +11056,8 @@ static int evidence_is_powershell_startup_cache_noise(const EdrBehaviorRecord *r
       (r->exe_path[0] && !evidence_is_trusted_powershell_exe_path(r->exe_path))) {
     return 0;
   }
-  const char *path = r->file_path;
-  if (!isalpha((unsigned char)path[0]) || path[1] != ':' ||
-      strlen(path + 2) != sizeof(object) - 1u) return 0;
-  for (size_t i = 0; i < sizeof(object) - 1u; ++i) {
-    char c = (char)tolower((unsigned char)path[i + 2]);
-    if (c == '/') c = '\\';
-    if (c != object[i]) return 0;
+  if (!evidence_is_powershell_startup_profile_path(r->file_path)) {
+    return 0;
   }
   if (!edr_windows_event_policy_powershell_startup_cache_noise_enabled() ||
       edr_windows_event_policy_is_noise_excluded(r)) {
@@ -11036,7 +11178,7 @@ static int evidence_is_onedrive_internal_state_noise(const EdrBehaviorRecord *r,
   if (r->priority == 0u ||
       evidence_has_priority_or_high_confidence_context(r, facts) ||
       evidence_text_has_high_signal(r, facts) ||
-      r->pmfe_snapshot[0] ||
+      evidence_pmfe_snapshot_is_positive(r->pmfe_snapshot) ||
       r->cert_revoked_ancestor ||
       r->collector_evidence_gate[0]) {
     return 0;
@@ -11122,8 +11264,9 @@ static int evidence_is_low_value_file_noise(const EdrBehaviorRecord *r,
   if (!path || !path[0]) {
     return 0;
   }
+  int pmfe_positive = evidence_pmfe_snapshot_is_positive(r->pmfe_snapshot);
   EdrWindowsCacheFileFlags wf;
-  edr_windows_event_policy_inspect_cache_file(r, &wf);
+  edr_windows_event_policy_inspect_cache_file_ex(r, pmfe_positive, &wf);
   if (wf.noise_excluded) {
     return 0;
   }
@@ -11132,7 +11275,7 @@ static int evidence_is_low_value_file_noise(const EdrBehaviorRecord *r,
         evidence_is_powershell_startup_cache_noise(r, facts)) ||
        (wf.builtin_windows_noise &&
         (evidence_is_onedrive_internal_state_noise(r, facts) ||
-         edr_windows_is_dllhost_settingbackup_noise(r, path))))) {
+         edr_windows_is_dllhost_settingbackup_noise_ex(r, path, pmfe_positive))))) {
     return 1;
   }
   if (wf.builtin_windows_noise && evidence_contains_ci(path, ":WofCompressedData")) {
@@ -11340,7 +11483,7 @@ static int evidence_is_high_signal_record(const EdrBehaviorRecord *r,
   return r->priority == 0u ||
          evidence_has_priority_or_high_confidence_context(r, NULL) ||
          evidence_text_has_high_signal(r, NULL) ||
-         r->pmfe_snapshot[0] != '\0' ||
+         evidence_pmfe_snapshot_is_positive(r->pmfe_snapshot) ||
          r->cert_revoked_ancestor != 0u ||
          r->collector_evidence_gate[0] != '\0' ||
          r->type == EDR_EVENT_PROTOCOL_SHELLCODE ||
@@ -11357,7 +11500,7 @@ static int evidence_is_routine_non_alert_candidate(const EdrBehaviorRecord *r,
   if (r->priority == 0u ||
       evidence_has_priority_or_high_confidence_context(r, NULL) ||
       evidence_text_has_high_signal(r, NULL) ||
-      r->pmfe_snapshot[0] != '\0' ||
+      evidence_pmfe_snapshot_is_positive(r->pmfe_snapshot) ||
       r->cert_revoked_ancestor != 0u ||
       r->collector_evidence_gate[0] != '\0') {
     return 0;
@@ -11572,7 +11715,8 @@ static int file_write_candidate_fold_eligible(const EdrBehaviorRecord *r,
   if (!path || !path[0]) return 0;
   if (evidence_has_priority_or_high_confidence_context(r, facts)) return 0;
   if (evidence_text_has_high_signal(r, facts)) return 0;
-  if (r->pmfe_snapshot[0] || r->cert_revoked_ancestor || r->collector_evidence_gate[0]) return 0;
+  if (evidence_pmfe_snapshot_is_positive(r->pmfe_snapshot) ||
+      r->cert_revoked_ancestor || r->collector_evidence_gate[0]) return 0;
   if (strstr(r->script_snippet, "ransom_counter=1") ||
       strstr(r->script_snippet, "ransom_note_burst=1") ||
       strstr(r->script_snippet, "canary")) {
@@ -12653,7 +12797,7 @@ static int post_file_dedup_build_base_key(const EdrBehaviorRecord *r,
   }
   if (evidence_has_priority_or_high_confidence_context(r, NULL) ||
       evidence_text_has_high_signal(r, NULL) ||
-      r->pmfe_snapshot[0] != '\0' ||
+      evidence_pmfe_snapshot_is_positive(r->pmfe_snapshot) ||
       r->cert_revoked_ancestor != 0u ||
       r->collector_evidence_gate[0] != '\0' ||
       r->ransom_content_sampled != 0u ||
@@ -12736,6 +12880,121 @@ static void post_file_dedup_record_locked(const PostFileDedupSlot *key, int64_t 
       (s_post_file_dedup_next++ % EDR_EVIDENCE_POST_FILE_DEDUP_SLOTS);
   s_post_file_dedup[idx] = *key;
   s_post_file_dedup[idx].first_seen_ns = ts;
+}
+
+static int64_t post_net_dedup_window_ns(void) {
+  uint32_t sec = env_u32_clamped("EDR_EVIDENCE_POST_NET_DEDUP_SEC", 10u, 0u, 300u);
+  return (int64_t)sec * 1000000000LL;
+}
+
+static uint64_t evidence_fnv1a64_lower_str(uint64_t h, const char *s) {
+  if (!s) s = "";
+  size_t len = strlen(s);
+  h = evidence_fnv1a64_bytes(h, &len, sizeof(len));
+  for (size_t i = 0u; i < len; ++i) {
+    uint8_t c = (uint8_t)tolower((unsigned char)s[i]);
+    h = evidence_fnv1a64_bytes(h, &c, 1u);
+  }
+  return h;
+}
+
+static uint64_t post_net_dedup_endpoint_hash(const EdrBehaviorRecord *r) {
+  static const uint8_t sep = 0x1fu;
+  uint64_t h = UINT64_C(14695981039346656037);
+  h = evidence_fnv1a64_lower_str(h, r->net_dst);
+  h = evidence_fnv1a64_bytes(h, &sep, 1u);
+  h = evidence_fnv1a64_lower_str(h, r->dns_query);
+  h = evidence_fnv1a64_bytes(h, &sep, 1u);
+  h = evidence_fnv1a64_lower_str(h, r->net_proto);
+  return h;
+}
+
+static int post_net_dedup_build_base_key(const EdrBehaviorRecord *r,
+                                         PostNetDedupSlot *out) {
+  if (!r || !out) {
+    return 0;
+  }
+  if (r->type != EDR_EVENT_NET_CONNECT || !r->pid || !r->net_dst[0] || !r->net_dport) {
+    return 0;
+  }
+  if (r->priority == 0u ||
+      evidence_has_priority_or_high_confidence_context(r, NULL) ||
+      evidence_text_has_high_signal(r, NULL) ||
+      evidence_pmfe_snapshot_is_positive(r->pmfe_snapshot) ||
+      r->cert_revoked_ancestor != 0u ||
+      r->collector_evidence_gate[0] != '\0' ||
+      evidence_is_high_risk_port(r->net_dport)) {
+    return 0;
+  }
+  memset(out, 0, sizeof(*out));
+  out->used = 1u;
+  out->pid = r->pid;
+  out->process_start_key = r->process_start_key;
+  out->creation_filetime_100ns = r->process_creation_filetime_100ns;
+  out->event_type = (uint32_t)r->type;
+  out->net_dport = r->net_dport;
+  out->endpoint_hash = post_net_dedup_endpoint_hash(r);
+  return 1;
+}
+
+static int post_net_dedup_key_equal(const PostNetDedupSlot *a,
+                                    const PostNetDedupSlot *b) {
+  return a->used && b->used &&
+         a->pid == b->pid &&
+         a->process_start_key == b->process_start_key &&
+         a->creation_filetime_100ns == b->creation_filetime_100ns &&
+         a->event_type == b->event_type &&
+         a->net_dport == b->net_dport &&
+         a->endpoint_hash == b->endpoint_hash &&
+         a->candidate_id_hash == b->candidate_id_hash;
+}
+
+static int post_net_dedup_hit_locked(const PostNetDedupSlot *key, int64_t ts) {
+  int64_t win_ns = post_net_dedup_window_ns();
+  if (!key || !key->used || ts <= 0 || win_ns <= 0) {
+    return 0;
+  }
+  for (size_t i = 0u; i < EDR_EVIDENCE_POST_NET_DEDUP_SLOTS; ++i) {
+    const PostNetDedupSlot *s = &s_post_net_dedup[i];
+    if (!post_net_dedup_key_equal(s, key)) {
+      continue;
+    }
+    return ts >= s->first_seen_ns &&
+           (uint64_t)(ts - s->first_seen_ns) <= (uint64_t)win_ns;
+  }
+  return 0;
+}
+
+static void post_net_dedup_record_locked(const PostNetDedupSlot *key, int64_t ts) {
+  int64_t win_ns = post_net_dedup_window_ns();
+  if (!key || !key->used || ts <= 0 || win_ns <= 0) {
+    return;
+  }
+  size_t empty_idx = EDR_EVIDENCE_POST_NET_DEDUP_SLOTS;
+  size_t expired_idx = EDR_EVIDENCE_POST_NET_DEDUP_SLOTS;
+  for (size_t i = 0u; i < EDR_EVIDENCE_POST_NET_DEDUP_SLOTS; ++i) {
+    PostNetDedupSlot *s = &s_post_net_dedup[i];
+    if (!s->used) {
+      if (empty_idx == EDR_EVIDENCE_POST_NET_DEDUP_SLOTS) empty_idx = i;
+      continue;
+    }
+    if (post_net_dedup_key_equal(s, key)) {
+      if (ts > s->first_seen_ns) {
+        s->first_seen_ns = ts;
+      }
+      return;
+    }
+    if (expired_idx == EDR_EVIDENCE_POST_NET_DEDUP_SLOTS &&
+        ts >= s->first_seen_ns &&
+        (uint64_t)(ts - s->first_seen_ns) > (uint64_t)win_ns) {
+      expired_idx = i;
+    }
+  }
+  size_t idx = empty_idx != EDR_EVIDENCE_POST_NET_DEDUP_SLOTS ? empty_idx :
+      expired_idx != EDR_EVIDENCE_POST_NET_DEDUP_SLOTS ? expired_idx :
+      (s_post_net_dedup_next++ % EDR_EVIDENCE_POST_NET_DEDUP_SLOTS);
+  s_post_net_dedup[idx] = *key;
+  s_post_net_dedup[idx].first_seen_ns = ts;
 }
 
 typedef struct {
@@ -12837,6 +13096,31 @@ static void record_post_context_for_windows_locked(
     }
     candidate_count = dedup_kept;
   }
+  PostNetDedupSlot net_dedup_base;
+  int have_net_dedup_base = non_candidate_path &&
+      post_net_dedup_window_ns() > 0 &&
+      post_net_dedup_build_base_key(r, &net_dedup_base);
+  if (have_net_dedup_base) {
+    uint32_t dedup_kept = 0u;
+    for (uint32_t i = 0u; i < candidate_count; ++i) {
+      PostNetDedupSlot probe = net_dedup_base;
+      probe.candidate_id_hash = post_file_dedup_candidate_hash(
+          r->tenant_id, r->endpoint_id, candidate_ids[i]);
+      if (!post_net_dedup_hit_locked(&probe, ts)) {
+        if (dedup_kept != i) {
+          copy_s(candidate_ids[dedup_kept], sizeof(candidate_ids[dedup_kept]),
+                 candidate_ids[i]);
+        }
+        dedup_kept++;
+      }
+    }
+    if (dedup_kept == 0u) {
+      s_status.records_skipped++;
+      s_status.network_coalesced++;
+      return;
+    }
+    candidate_count = dedup_kept;
+  }
   PostBudgetGapTarget gap_targets[2];
   uint32_t gap_target_count = 0u;
   uint32_t kept_count = 0u;
@@ -12923,6 +13207,14 @@ static void record_post_context_for_windows_locked(
       probe.candidate_id_hash = post_file_dedup_candidate_hash(
           r->tenant_id, r->endpoint_id, candidate_ids[i]);
       post_file_dedup_record_locked(&probe, ts);
+    }
+  }
+  if (have_net_dedup_base && context_artifacts_written > 0u) {
+    for (uint32_t i = 0u; i < kept_count; ++i) {
+      PostNetDedupSlot probe = net_dedup_base;
+      probe.candidate_id_hash = post_file_dedup_candidate_hash(
+          r->tenant_id, r->endpoint_id, candidate_ids[i]);
+      post_net_dedup_record_locked(&probe, ts);
     }
   }
   if (gap_target_count > 0u && sqlite3_get_autocommit(s_db)) {

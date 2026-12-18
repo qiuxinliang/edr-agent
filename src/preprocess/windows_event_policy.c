@@ -1466,12 +1466,13 @@ void edr_windows_event_policy_evaluate(const EdrBehaviorRecord *r,
 }
 
 static int is_configured_noise_dir_with_cfg(const EdrBehaviorRecord *r,
-                                            const EdrWindowsEventFilterConfig *cfg) {
+                                            const EdrWindowsEventFilterConfig *cfg,
+                                            int pmfe_positive) {
   if (!r || !cfg || !cfg->enabled || !cfg->low_value_noise_dirs[0] ||
       !is_file_event(r->type)) {
     return 0;
   }
-  if (record_has_priority_signal(r) || r->pmfe_snapshot[0] ||
+  if (record_has_priority_signal(r) || pmfe_positive ||
       r->cert_revoked_ancestor || r->collector_evidence_gate[0]) {
     return 0;
   }
@@ -1489,13 +1490,14 @@ static int is_configured_noise_dir_with_cfg(const EdrBehaviorRecord *r,
 
 static int is_builtin_system_file_noise_with_cfg(const EdrBehaviorRecord *r,
                                                  const EdrWindowsEventFilterConfig *cfg,
-                                                 int noise_excluded) {
+                                                 int noise_excluded,
+                                                 int pmfe_positive) {
   const char *path;
   if (!r || !cfg || !cfg->enabled || cfg->disable_builtin_windows_noise ||
       noise_excluded || !is_file_event(r->type)) {
     return 0;
   }
-  if (record_has_priority_signal(r) || r->pmfe_snapshot[0] ||
+  if (record_has_priority_signal(r) || pmfe_positive ||
       r->cert_revoked_ancestor || r->collector_evidence_gate[0]) {
     return 0;
   }
@@ -1508,7 +1510,8 @@ static int is_builtin_system_file_noise_with_cfg(const EdrBehaviorRecord *r,
 
 int edr_windows_event_policy_is_configured_noise_dir(const EdrBehaviorRecord *r) {
   event_filter_rlock();
-  int res = is_configured_noise_dir_with_cfg(r, &g_event_filter_cfg);
+  int res = is_configured_noise_dir_with_cfg(
+      r, &g_event_filter_cfg, (r && r->pmfe_snapshot[0] != '\0') ? 1 : 0);
   event_filter_runlock();
   return res;
 }
@@ -1547,13 +1550,15 @@ int edr_windows_event_policy_is_builtin_system_file_noise(const EdrBehaviorRecor
   int excluded = (r && g_event_filter_cfg.enabled)
                      ? record_is_noise_excluded(r, &g_event_filter_cfg)
                      : 0;
-  int res = is_builtin_system_file_noise_with_cfg(r, &g_event_filter_cfg, excluded);
+  int res = is_builtin_system_file_noise_with_cfg(
+      r, &g_event_filter_cfg, excluded, (r && r->pmfe_snapshot[0] != '\0') ? 1 : 0);
   event_filter_runlock();
   return res;
 }
 
-void edr_windows_event_policy_inspect_cache_file(const EdrBehaviorRecord *r,
-                                                 EdrWindowsCacheFileFlags *out) {
+void edr_windows_event_policy_inspect_cache_file_ex(const EdrBehaviorRecord *r,
+                                                    int pmfe_positive,
+                                                    EdrWindowsCacheFileFlags *out) {
   if (!out) {
     return;
   }
@@ -1570,11 +1575,18 @@ void edr_windows_event_policy_inspect_cache_file(const EdrBehaviorRecord *r,
     out->noise_excluded = record_is_noise_excluded(r, cfg) ? 1u : 0u;
     if (!out->noise_excluded) {
       out->builtin_system_file_noise =
-          is_builtin_system_file_noise_with_cfg(r, cfg, 0) ? 1u : 0u;
-      out->configured_noise_dir = is_configured_noise_dir_with_cfg(r, cfg) ? 1u : 0u;
+          is_builtin_system_file_noise_with_cfg(r, cfg, 0, pmfe_positive) ? 1u : 0u;
+      out->configured_noise_dir =
+          is_configured_noise_dir_with_cfg(r, cfg, pmfe_positive) ? 1u : 0u;
     }
   }
   event_filter_runlock();
+}
+
+void edr_windows_event_policy_inspect_cache_file(const EdrBehaviorRecord *r,
+                                                 EdrWindowsCacheFileFlags *out) {
+  edr_windows_event_policy_inspect_cache_file_ex(
+      r, (r && r->pmfe_snapshot[0] != '\0') ? 1 : 0, out);
 }
 
 void edr_windows_event_policy_apply(EdrBehaviorRecord *r) {

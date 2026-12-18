@@ -22287,6 +22287,454 @@ static void test_ordinary_history_skips_low_value_noise_keeps_driver_write(void)
   remove(oh_db); remove(oh_wal); remove(oh_shm);
   cleanup_test_sqlite_path(db);
 }
+
+static void make_clean_pmfe_snapshot_json(char *out, size_t cap,
+                                          unsigned private_exec,
+                                          unsigned read_failures,
+                                          const char *owner_val) {
+  snprintf(out, cap,
+           "{\"stomp\":0,\"dns\":0,\"mz\":0,\"elf\":0,"
+           "\"private_exec\":%u,\"memfd_exec\":0,\"deleted_exec\":0,"
+           "\"read_failures\":%u,\"image_hits\":0,\"ave\":0.0000,"
+           "\"dns_best\":0.0000,\"sample\":\"\",\"owner\":\"%s\"}",
+           private_exec, read_failures, owner_val ? owner_val : "");
+}
+
+static void test_pmfe_snapshot_clean_vs_positive_and_fail_closed(void) {
+  char db[512], owner_id[160], clean_snap[512];
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  cleanup_test_sqlite_path(db);
+  make_clean_pmfe_snapshot_json(clean_snap, sizeof(clean_snap), 12u, 3u, "-");
+  test_setenv("EDR_EVIDENCE_CONTEXT_WINDOW_S", "120");
+  test_setenv("EDR_EVIDENCE_CACHE_WRITE_BUDGET_PER_MIN", "4");
+  edr_pt_cache_init();
+  assert(edr_local_evidence_cache_open(db, 32u, 24u) == 0);
+
+  struct timespec now_ts;
+  assert(timespec_get(&now_ts, TIME_UTC) == TIME_UTC);
+  int64_t t0 = (int64_t)now_ts.tv_sec * 1000000000LL;
+  assert(put_generation(8951u, 500u, "powershell.exe", "powershell.exe",
+                        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+                        "cmd.exe", (uint64_t)t0 - 1000000000ULL, 89511u) == 0);
+
+  EdrWindowsEventFilterConfig cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.enabled = 1u;
+  cfg.agent_internal_forensic = 1u;
+  cfg.low_value_file_process = 1u;
+  cfg.low_value_file_suffix = 1u;
+  cfg.temp_xml = 1u;
+  snprintf(cfg.version, sizeof(cfg.version), "pmfe-clean-v1");
+  snprintf(cfg.low_value_noise_dirs, sizeof(cfg.low_value_noise_dirs),
+           "\\appdata\\local\\vendor\\cache\\");
+  edr_windows_event_policy_configure(&cfg);
+
+  /* Open one candidate window. */
+  EdrBehaviorRecord owner;
+  init_record(&owner, EDR_EVENT_NET_CONNECT);
+  snprintf(owner.tenant_id, sizeof(owner.tenant_id), "t-pmfe-clean");
+  snprintf(owner.endpoint_id, sizeof(owner.endpoint_id), "ep-pmfe-clean");
+  snprintf(owner.event_id, sizeof(owner.event_id), "pmfe-owner");
+  owner.pid = 8951u;
+  owner.ppid = 500u;
+  owner.priority = 1u;
+  owner.event_time_ns = t0;
+  set_record_generation(&owner, 89511u);
+  snprintf(owner.process_name, sizeof(owner.process_name), "powershell.exe");
+  snprintf(owner.net_dst, sizeof(owner.net_dst), "10.0.0.15");
+  owner.net_dport = 445u;
+  edr_local_evidence_cache_record_behavior(&owner);
+  sqlite_candidate_id_for_source_event(db, owner.event_id, owner_id, sizeof(owner_id));
+
+  /* 1. Clean 13-key PMFE snapshot must NOT suppress configured_noise_dir,
+   * builtin_system_file_noise, or StartupProfileData-NonInteractive. */
+  EdrBehaviorRecord ev;
+  init_record(&ev, EDR_EVENT_FILE_WRITE);
+  snprintf(ev.tenant_id, sizeof(ev.tenant_id), "t-pmfe-clean");
+  snprintf(ev.endpoint_id, sizeof(ev.endpoint_id), "ep-pmfe-clean");
+  ev.pid = owner.pid;
+  ev.ppid = owner.ppid;
+  ev.priority = 1u;
+  ev.file_key = 9901u;
+  set_record_generation(&ev, 89511u);
+  snprintf(ev.process_name, sizeof(ev.process_name), "powershell.exe");
+  snprintf(ev.exe_path, sizeof(ev.exe_path),
+           "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+  snprintf(ev.pmfe_snapshot, sizeof(ev.pmfe_snapshot), "%s", clean_snap);
+
+  snprintf(ev.event_id, sizeof(ev.event_id), "pmfe-clean-noise-dir");
+  ev.event_time_ns = t0 + 100000000LL;
+  snprintf(ev.file_path, sizeof(ev.file_path),
+           "C:\\Users\\alice\\AppData\\Local\\Vendor\\Cache\\data.db");
+  assert(edr_local_evidence_cache_is_candidate(&ev) == 0);
+  edr_local_evidence_cache_record_behavior(&ev);
+  assert(sqlite_post_artifact_count(db, owner_id, "pmfe-clean-noise-dir") == 0u);
+
+  snprintf(ev.event_id, sizeof(ev.event_id), "pmfe-clean-startup");
+  ev.event_time_ns = t0 + 200000000LL;
+  snprintf(ev.file_path, sizeof(ev.file_path),
+           "C:\\WINDOWS\\system32\\config\\systemprofile\\AppData\\Local\\Microsoft\\Windows\\PowerShell\\StartupProfileData-NonInteractive");
+  assert(edr_local_evidence_cache_is_candidate(&ev) == 0);
+  edr_local_evidence_cache_record_behavior(&ev);
+  assert(sqlite_post_artifact_count(db, owner_id, "pmfe-clean-startup") == 0u);
+
+  snprintf(ev.event_id, sizeof(ev.event_id), "pmfe-clean-sysfile");
+  ev.event_time_ns = t0 + 300000000LL;
+  ev.type = EDR_EVENT_FILE_READ;
+  snprintf(ev.file_path, sizeof(ev.file_path),
+           "C:\\Windows\\System32\\drivers\\ndisuio.sys");
+  assert(edr_local_evidence_cache_is_candidate(&ev) == 0);
+  edr_local_evidence_cache_record_behavior(&ev);
+  assert(sqlite_post_artifact_count(db, owner_id, "pmfe-clean-sysfile") == 0u);
+
+  /* 2. Clean PMFE snapshot must STILL allow post_file_dedup to collapse chunks. */
+  ev.type = EDR_EVENT_FILE_WRITE;
+  snprintf(ev.file_path, sizeof(ev.file_path), "C:\\UserData\\bundle.zip");
+  EdrEvidenceCacheStatus st_before, st_after;
+  edr_local_evidence_cache_get_status(&st_before);
+  for (int i = 0; i < 10; ++i) {
+    snprintf(ev.event_id, sizeof(ev.event_id), "pmfe-clean-zip-%d", i);
+    ev.event_time_ns = t0 + 400000000LL + (int64_t)i * 10000000LL;
+    edr_local_evidence_cache_record_behavior(&ev);
+  }
+  edr_local_evidence_cache_get_status(&st_after);
+  assert(sqlite_post_artifact_count(db, owner_id, "pmfe-clean-zip-0") == 1u);
+  assert(sqlite_post_artifact_count(db, owner_id, "pmfe-clean-zip-1") == 0u);
+  assert(st_after.file_coalesced - st_before.file_coalesced == 9u);
+
+  /* 3. Clean PMFE snapshot does NOT exempt routine FILE_READ from ordinary context write budget. */
+  ev.type = EDR_EVENT_FILE_READ;
+  for (int i = 0; i < 6; ++i) {
+    snprintf(ev.event_id, sizeof(ev.event_id), "pmfe-budget-read-%d", i);
+    ev.file_key = 9950u + (uint64_t)i;
+    ev.event_time_ns = t0 + 600000000LL + (int64_t)i * 10000000LL;
+    snprintf(ev.file_path, sizeof(ev.file_path), "C:\\UserData\\read-%d.dat", i);
+    edr_local_evidence_cache_record_behavior(&ev);
+  }
+  edr_local_evidence_cache_get_status(&st_after);
+  assert(st_after.write_budget_context_dropped > st_before.write_budget_context_dropped);
+
+  /* 4. Every positive indicator and every malformed/unknown/negative fail-closed
+   * snapshot MUST remain positive (bypass budget, skip noise drop, skip dedup). */
+  static const char *const kPositiveOrFailClosed[] = {
+      "{\"stomp\":1,\"dns\":0,\"mz\":0,\"elf\":0,\"private_exec\":0,\"memfd_exec\":0,\"deleted_exec\":0,\"read_failures\":0,\"image_hits\":0,\"ave\":0.0000,\"dns_best\":0.0000,\"sample\":\"\",\"owner\":\"\"}",
+      "{\"stomp\":0,\"dns\":1,\"mz\":0,\"elf\":0,\"private_exec\":0,\"memfd_exec\":0,\"deleted_exec\":0,\"read_failures\":0,\"image_hits\":0,\"ave\":0.0000,\"dns_best\":0.0000,\"sample\":\"\",\"owner\":\"\"}",
+      "{\"stomp\":0,\"dns\":0,\"mz\":1,\"elf\":0,\"private_exec\":0,\"memfd_exec\":0,\"deleted_exec\":0,\"read_failures\":0,\"image_hits\":0,\"ave\":0.0000,\"dns_best\":0.0000,\"sample\":\"\",\"owner\":\"\"}",
+      "{\"stomp\":0,\"dns\":0,\"mz\":0,\"elf\":1,\"private_exec\":0,\"memfd_exec\":0,\"deleted_exec\":0,\"read_failures\":0,\"image_hits\":0,\"ave\":0.0000,\"dns_best\":0.0000,\"sample\":\"\",\"owner\":\"\"}",
+      "{\"stomp\":0,\"dns\":0,\"mz\":0,\"elf\":0,\"private_exec\":0,\"memfd_exec\":1,\"deleted_exec\":0,\"read_failures\":0,\"image_hits\":0,\"ave\":0.0000,\"dns_best\":0.0000,\"sample\":\"\",\"owner\":\"\"}",
+      "{\"stomp\":0,\"dns\":0,\"mz\":0,\"elf\":0,\"private_exec\":0,\"memfd_exec\":0,\"deleted_exec\":1,\"read_failures\":0,\"image_hits\":0,\"ave\":0.0000,\"dns_best\":0.0000,\"sample\":\"\",\"owner\":\"\"}",
+      "{\"stomp\":0,\"dns\":0,\"mz\":0,\"elf\":0,\"private_exec\":0,\"memfd_exec\":0,\"deleted_exec\":0,\"read_failures\":0,\"image_hits\":1,\"ave\":0.0000,\"dns_best\":0.0000,\"sample\":\"\",\"owner\":\"\"}",
+      "{\"stomp\":0,\"dns\":0,\"mz\":0,\"elf\":0,\"private_exec\":0,\"memfd_exec\":0,\"deleted_exec\":0,\"read_failures\":0,\"image_hits\":0,\"ave\":0.0100,\"dns_best\":0.0000,\"sample\":\"\",\"owner\":\"\"}",
+      "{\"stomp\":0,\"dns\":0,\"mz\":0,\"elf\":0,\"private_exec\":0,\"memfd_exec\":0,\"deleted_exec\":0,\"read_failures\":0,\"image_hits\":0,\"ave\":0.0000,\"dns_best\":0.0100,\"sample\":\"\",\"owner\":\"\"}",
+      "{\"stomp\":0,\"dns\":0,\"mz\":0,\"elf\":0,\"private_exec\":0,\"memfd_exec\":0,\"deleted_exec\":0,\"read_failures\":0,\"image_hits\":0,\"ave\":0.0000,\"dns_best\":0.0000,\"sample\":\"evil.com\",\"owner\":\"\"}",
+      "{\"stomp\":0,\"dns\":0,\"mz\":0,\"elf\":0,\"private_exec\":0,\"memfd_exec\":0,\"deleted_exec\":0,\"read_failures\":0,\"image_hits\":0,\"ave\":0.0000,\"dns_best\":0.0000,\"sample\":\"\",\"owner\":\"foo\"}",
+      "observed memory evidence",
+      "{\"stomp\":0,\"dns\":0",
+      "{\"stomp\":0,\"dns\":0,\"mz\":-1,\"elf\":0,\"private_exec\":0,\"memfd_exec\":0,\"deleted_exec\":0,\"read_failures\":0,\"image_hits\":0,\"ave\":0.0000,\"dns_best\":0.0000,\"sample\":\"\",\"owner\":\"\"}",
+      "{\"stomp\":0,\"dns\":0,\"mz\":0,\"elf\":0,\"private_exec\":0,\"memfd_exec\":0,\"deleted_exec\":0,\"read_failures\":0,\"image_hits\":0,\"ave\":0.0000,\"dns_best\":0.0000,\"sample\":\"\"}",
+      "{\"stomp\":0,\"dns\":0,\"mz\":0,\"elf\":0,\"private_exec\":0,\"memfd_exec\":0,\"deleted_exec\":0,\"read_failures\":0,\"image_hits\":0,\"ave\":0.0000,\"dns_best\":0.0000,\"sample\":\"\",\"owner\":\"\",\"cow_dirty\":1}",
+      "{\"stomp\":0,\"dns\":0,\"mz\":0,\"elf\":0,\"private_exec\":0,\"memfd_exec\":0,\"deleted_exec\":0,\"read_failures\":0,\"image_hits\":0,\"ave\":0.0000,\"dns_best\":0.0000,\"sample\":\"\",\"owner\":\"\",\"cow_dirty\":0}"
+  };
+  for (size_t i = 0u; i < sizeof(kPositiveOrFailClosed) / sizeof(kPositiveOrFailClosed[0]); ++i) {
+    EdrBehaviorRecord pos = ev;
+    pos.type = EDR_EVENT_FILE_WRITE;
+    pos.file_key = 9990u + (uint64_t)i;
+    pos.event_time_ns = t0 + 1500000000LL + (int64_t)i * 10000000LL;
+    snprintf(pos.event_id, sizeof(pos.event_id), "pmfe-pos-%zu", i);
+    snprintf(pos.file_path, sizeof(pos.file_path),
+             "C:\\Users\\alice\\AppData\\Local\\Vendor\\Cache\\pos-%zu.db", i);
+    snprintf(pos.pmfe_snapshot, sizeof(pos.pmfe_snapshot), "%s", kPositiveOrFailClosed[i]);
+    edr_local_evidence_cache_record_behavior(&pos);
+    assert(sqlite_post_artifact_count(db, owner_id, pos.event_id) == 1u);
+  }
+
+  edr_windows_event_policy_configure(NULL);
+  edr_local_evidence_cache_close();
+  edr_pt_cache_shutdown();
+  test_unsetenv("EDR_EVIDENCE_CACHE_WRITE_BUDGET_PER_MIN");
+  test_unsetenv("EDR_EVIDENCE_CONTEXT_WINDOW_S");
+  cleanup_test_sqlite_path(db);
+}
+
+static void test_post_net_dedup_per_candidate_and_forensic_invariants(void) {
+  char db[512], cand_a[160], cand_b[160];
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  cleanup_test_sqlite_path(db);
+  test_setenv("EDR_EVIDENCE_CONTEXT_WINDOW_S", "120");
+  edr_pt_cache_init();
+  assert(edr_local_evidence_cache_open(db, 32u, 24u) == 0);
+
+  struct timespec now_ts;
+  assert(timespec_get(&now_ts, TIME_UTC) == TIME_UTC);
+  int64_t t0 = (int64_t)now_ts.tv_sec * 1000000000LL;
+  assert(put_generation(8961u, 500u, "node.exe", "node.exe",
+                        "C:\\Program Files\\nodejs\\node.exe",
+                        "cmd.exe", (uint64_t)t0 - 1000000000ULL, 89611u) == 0);
+
+  EdrBehaviorRecord anchor;
+  init_record(&anchor, EDR_EVENT_FILE_WRITE);
+  snprintf(anchor.tenant_id, sizeof(anchor.tenant_id), "t-net-dedup");
+  snprintf(anchor.endpoint_id, sizeof(anchor.endpoint_id), "ep-net-dedup");
+  snprintf(anchor.event_id, sizeof(anchor.event_id), "net-anchor-a");
+  anchor.pid = 8961u;
+  anchor.ppid = 500u;
+  anchor.priority = 1u;
+  anchor.event_time_ns = t0;
+  set_record_generation(&anchor, 89611u);
+  snprintf(anchor.process_name, sizeof(anchor.process_name), "node.exe");
+  snprintf(anchor.file_path, sizeof(anchor.file_path), "C:\\Temp\\net-trigger-a.exe");
+  edr_local_evidence_cache_record_behavior(&anchor);
+  sqlite_candidate_id_for_source_event(db, "net-anchor-a", cand_a, sizeof(cand_a));
+
+  /* 1. 100 rapid identical connects within 10s collapse to 1 fact, network_coalesced=99. */
+  EdrBehaviorRecord net;
+  init_record(&net, EDR_EVENT_NET_CONNECT);
+  snprintf(net.tenant_id, sizeof(net.tenant_id), "t-net-dedup");
+  snprintf(net.endpoint_id, sizeof(net.endpoint_id), "ep-net-dedup");
+  net.pid = 8961u;
+  net.ppid = 500u;
+  net.priority = 1u;
+  set_record_generation(&net, 89611u);
+  snprintf(net.process_name, sizeof(net.process_name), "node.exe");
+  snprintf(net.net_dst, sizeof(net.net_dst), "198.18.0.224");
+  snprintf(net.dns_query, sizeof(net.dns_query), "api.example.com");
+  snprintf(net.net_proto, sizeof(net.net_proto), "tcp");
+  net.net_dport = 443u;
+  assert(edr_local_evidence_cache_is_candidate(&net) == 0);
+
+  EdrEvidenceCacheStatus st_before, st_after;
+  edr_local_evidence_cache_get_status(&st_before);
+  for (int i = 0; i < 100; ++i) {
+    snprintf(net.event_id, sizeof(net.event_id), "net-burst-%d", i);
+    net.event_time_ns = t0 + 100000000LL + (int64_t)i * 50000000LL; /* t0+0.1s .. t0+5.05s */
+    edr_local_evidence_cache_record_behavior(&net);
+  }
+  edr_local_evidence_cache_get_status(&st_after);
+  assert(sqlite_post_artifact_count(db, cand_a, "net-burst-0") == 1u);
+  assert(sqlite_post_artifact_count(db, cand_a, "net-burst-1") == 0u);
+  assert(st_after.network_coalesced - st_before.network_coalesced == 99u);
+
+  /* 2. Distinct port (port scan) is NOT deduped. */
+  net.net_dport = 8444u;
+  net.event_time_ns = t0 + 6000000000LL;
+  snprintf(net.event_id, sizeof(net.event_id), "net-port-scan");
+  edr_local_evidence_cache_record_behavior(&net);
+  assert(sqlite_post_artifact_count(db, cand_a, "net-port-scan") == 1u);
+
+  /* 3. Distinct destination IP (lateral sweep) is NOT deduped. */
+  net.net_dport = 443u;
+  snprintf(net.net_dst, sizeof(net.net_dst), "198.18.0.225");
+  snprintf(net.event_id, sizeof(net.event_id), "net-lateral");
+  edr_local_evidence_cache_record_behavior(&net);
+  assert(sqlite_post_artifact_count(db, cand_a, "net-lateral") == 1u);
+
+  /* 4. Distinct dns_query and delimiter-boundary collision pairs are NOT deduped. */
+  snprintf(net.net_dst, sizeof(net.net_dst), "1.2.3.4");
+  snprintf(net.dns_query, sizeof(net.dns_query), "a.com");
+  snprintf(net.event_id, sizeof(net.event_id), "net-delim-1");
+  edr_local_evidence_cache_record_behavior(&net);
+  assert(sqlite_post_artifact_count(db, cand_a, "net-delim-1") == 1u);
+
+  snprintf(net.net_dst, sizeof(net.net_dst), "1.2.3.4a");
+  snprintf(net.dns_query, sizeof(net.dns_query), ".com");
+  snprintf(net.event_id, sizeof(net.event_id), "net-delim-2");
+  edr_local_evidence_cache_record_behavior(&net);
+  assert(sqlite_post_artifact_count(db, cand_a, "net-delim-2") == 1u);
+
+  /* 5. Distinct net_proto (udp vs tcp) is NOT deduped. */
+  snprintf(net.net_dst, sizeof(net.net_dst), "198.18.0.224");
+  snprintf(net.dns_query, sizeof(net.dns_query), "api.example.com");
+  snprintf(net.net_proto, sizeof(net.net_proto), "udp");
+  snprintf(net.event_id, sizeof(net.event_id), "net-proto-udp");
+  edr_local_evidence_cache_record_behavior(&net);
+  assert(sqlite_post_artifact_count(db, cand_a, "net-proto-udp") == 1u);
+
+  /* 6. Fixed-window invariant (NOT sliding): continuous 1s ticks from 0..12s emit
+   * at 10.1s+ (first expiry after t0+0.1s). */
+  snprintf(net.net_proto, sizeof(net.net_proto), "tcp");
+  for (int sec = 6; sec <= 12; ++sec) {
+    snprintf(net.event_id, sizeof(net.event_id), "net-beacon-%d", sec);
+    net.event_time_ns = t0 + (int64_t)sec * 1000000000LL;
+    edr_local_evidence_cache_record_behavior(&net);
+  }
+  /* t=6..10s are within [0.1s, 10.1s] and suppressed; t=11s exceeds 10s so persists;
+   * t=12s is within [11s, 21s] and suppressed. */
+  assert(sqlite_post_artifact_count(db, cand_a, "net-beacon-9") == 0u);
+  assert(sqlite_post_artifact_count(db, cand_a, "net-beacon-11") == 1u);
+  assert(sqlite_post_artifact_count(db, cand_a, "net-beacon-12") == 0u);
+
+  /* 7. Second candidate B within 10s receives its own row, and positive PMFE stays exempt. */
+  snprintf(anchor.event_id, sizeof(anchor.event_id), "net-anchor-b");
+  anchor.event_time_ns = t0 + 13000000000LL;
+  snprintf(anchor.file_path, sizeof(anchor.file_path), "C:\\Temp\\net-trigger-b.exe");
+  edr_local_evidence_cache_record_behavior(&anchor);
+  sqlite_candidate_id_for_source_event(db, "net-anchor-b", cand_b, sizeof(cand_b));
+
+  snprintf(net.event_id, sizeof(net.event_id), "net-cand-b-first");
+  net.event_time_ns = t0 + 14000000000LL;
+  edr_local_evidence_cache_record_behavior(&net);
+  assert(sqlite_post_artifact_count(db, cand_b, "net-cand-b-first") == 1u);
+
+  snprintf(net.pmfe_snapshot, sizeof(net.pmfe_snapshot), "observed memory evidence");
+  snprintf(net.event_id, sizeof(net.event_id), "net-pmfe-pos");
+  net.event_time_ns = t0 + 15000000000LL;
+  edr_local_evidence_cache_record_behavior(&net);
+  assert(sqlite_post_artifact_count(db, cand_b, "net-pmfe-pos") == 1u);
+
+  /* 8. Close + reopen clears s_post_net_dedup so within-10s write persists. */
+  edr_local_evidence_cache_close();
+  edr_local_evidence_cache_test_set_window_recovery_identity(1);
+  assert(edr_local_evidence_cache_open(db, 32u, 24u) == 0);
+  net.pmfe_snapshot[0] = '\0';
+  snprintf(net.event_id, sizeof(net.event_id), "net-after-reopen");
+  net.event_time_ns = t0 + 16000000000LL;
+  edr_local_evidence_cache_record_behavior(&net);
+  assert(sqlite_post_artifact_count(db, cand_b, "net-after-reopen") == 1u);
+
+  edr_local_evidence_cache_close();
+  edr_local_evidence_cache_test_set_window_recovery_identity(-1);
+  edr_pt_cache_shutdown();
+  test_unsetenv("EDR_EVIDENCE_CONTEXT_WINDOW_S");
+  cleanup_test_sqlite_path(db);
+}
+
+static void test_powershell_startup_profile_user_path_guards(void) {
+  char db[512], owner_id[160], clean_snap[512];
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  cleanup_test_sqlite_path(db);
+  make_clean_pmfe_snapshot_json(clean_snap, sizeof(clean_snap), 4u, 0u, "");
+  test_setenv("EDR_EVIDENCE_CONTEXT_WINDOW_S", "120");
+  edr_pt_cache_init();
+  assert(edr_local_evidence_cache_open(db, 32u, 24u) == 0);
+
+  struct timespec now_ts;
+  assert(timespec_get(&now_ts, TIME_UTC) == TIME_UTC);
+  int64_t t0 = (int64_t)now_ts.tv_sec * 1000000000LL;
+  assert(put_generation(8971u, 500u, "powershell.exe", "powershell.exe",
+                        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+                        "cmd.exe", (uint64_t)t0 - 1000000000ULL, 89711u) == 0);
+
+  EdrBehaviorRecord owner;
+  init_record(&owner, EDR_EVENT_NET_CONNECT);
+  snprintf(owner.tenant_id, sizeof(owner.tenant_id), "t-ps-user");
+  snprintf(owner.endpoint_id, sizeof(owner.endpoint_id), "ep-ps-user");
+  snprintf(owner.event_id, sizeof(owner.event_id), "ps-user-owner");
+  owner.pid = 8971u;
+  owner.ppid = 500u;
+  owner.priority = 1u;
+  owner.event_time_ns = t0;
+  set_record_generation(&owner, 89711u);
+  snprintf(owner.process_name, sizeof(owner.process_name), "powershell.exe");
+  snprintf(owner.net_dst, sizeof(owner.net_dst), "10.0.0.19");
+  owner.net_dport = 445u;
+  edr_local_evidence_cache_record_behavior(&owner);
+  sqlite_candidate_id_for_source_event(db, "ps-user-owner", owner_id, sizeof(owner_id));
+
+  EdrBehaviorRecord r;
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  snprintf(r.tenant_id, sizeof(r.tenant_id), "t-ps-user");
+  snprintf(r.endpoint_id, sizeof(r.endpoint_id), "ep-ps-user");
+  r.pid = 8971u;
+  r.ppid = 500u;
+  r.priority = 1u;
+  r.file_key = 5501u;
+  set_record_generation(&r, 89711u);
+  snprintf(r.process_name, sizeof(r.process_name), "powershell.exe");
+  snprintf(r.exe_path, sizeof(r.exe_path),
+           "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+
+  /* 1. Benign C:\Users\<user>\...\StartupProfileData-NonInteractive is filtered when enabled. */
+  snprintf(r.event_id, sizeof(r.event_id), "ps-user-filtered");
+  r.event_time_ns = t0 + 100000000LL;
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Users\\testpc\\AppData\\Local\\Microsoft\\Windows\\PowerShell\\StartupProfileData-NonInteractive");
+  assert(edr_local_evidence_cache_is_candidate(&r) == 0);
+  edr_local_evidence_cache_record_behavior(&r);
+  assert(sqlite_post_artifact_count(db, owner_id, "ps-user-filtered") == 0u);
+
+  /* 2. Disable powershell_startup_cache_noise -> user-profile path IS kept. */
+  EdrWindowsEventFilterConfig cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.enabled = 1u;
+  cfg.disable_powershell_startup_cache_noise = 1u;
+  edr_windows_event_policy_configure(&cfg);
+  snprintf(r.event_id, sizeof(r.event_id), "ps-user-disabled");
+  r.event_time_ns = t0 + 200000000LL;
+  edr_local_evidence_cache_record_behavior(&r);
+  assert(sqlite_post_artifact_count(db, owner_id, "ps-user-disabled") == 1u);
+  edr_windows_event_policy_configure(NULL);
+
+  /* 3. Guardrails: traversal .., multi-segment user, untrusted exe, DELETE -> all KEPT. */
+  snprintf(r.event_id, sizeof(r.event_id), "ps-user-dotdot");
+  r.event_time_ns = t0 + 300000000LL;
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Users\\..\\AppData\\Local\\Microsoft\\Windows\\PowerShell\\StartupProfileData-NonInteractive");
+  edr_local_evidence_cache_record_behavior(&r);
+  assert(sqlite_post_artifact_count(db, owner_id, "ps-user-dotdot") == 1u);
+
+  snprintf(r.event_id, sizeof(r.event_id), "ps-user-multiseg");
+  r.event_time_ns = t0 + 400000000LL;
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Users\\a\\b\\AppData\\Local\\Microsoft\\Windows\\PowerShell\\StartupProfileData-NonInteractive");
+  edr_local_evidence_cache_record_behavior(&r);
+  assert(sqlite_post_artifact_count(db, owner_id, "ps-user-multiseg") == 1u);
+
+  snprintf(r.event_id, sizeof(r.event_id), "ps-user-bad-exe");
+  r.file_key = 5502u;
+  r.event_time_ns = t0 + 500000000LL;
+  snprintf(r.exe_path, sizeof(r.exe_path), "C:\\Temp\\powershell.exe");
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Users\\bob\\AppData\\Local\\Microsoft\\Windows\\PowerShell\\StartupProfileData-NonInteractive");
+  edr_local_evidence_cache_record_behavior(&r);
+  assert(sqlite_post_artifact_count(db, owner_id, "ps-user-bad-exe") == 1u);
+
+  snprintf(r.exe_path, sizeof(r.exe_path),
+           "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+  snprintf(r.event_id, sizeof(r.event_id), "ps-user-delete");
+  r.type = EDR_EVENT_FILE_DELETE;
+  r.event_time_ns = t0 + 600000000LL;
+  edr_local_evidence_cache_record_behavior(&r);
+  assert(sqlite_post_artifact_count(db, owner_id, "ps-user-delete") == 1u);
+
+  /* 4. Parent-correlated child powershell.exe (score=0.58, process_context=true) +
+   * clean PMFE snapshot preserves 1st row via strict startup_cache_context_is_baseline_lolbin
+   * and collapses 45 rapid type=11 chunks to 1 via post_file_dedup. */
+  r.type = EDR_EVENT_FILE_WRITE;
+  r.file_key = 5599u;
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\WINDOWS\\system32\\config\\systemprofile\\AppData\\Local\\Microsoft\\Windows\\PowerShell\\StartupProfileData-NonInteractive");
+  snprintf(r.pmfe_snapshot, sizeof(r.pmfe_snapshot), "%s", clean_snap);
+  snprintf(r.detection_context, sizeof(r.detection_context),
+           "{\"schema\":\"agent_decision_v1\",\"confidence\":0.58,\"suppressed\":false,"
+           "\"event_quality\":{\"score\":58,\"selection_action\":\"emit_context\","
+           "\"signal_reasons\":[\"lolbin\",\"process_tree_parent_remote_script\"]},"
+           "\"signals\":{\"remote\":false,\"ransom_note\":false,\"tls_anomaly\":false,"
+           "\"ransom_canary\":false,\"script_sensor\":false,\"process_context\":true,"
+           "\"ransom_behavior\":false,\"rmm_policy_match\":false,\"extension_changed\":false,"
+           "\"ransom_note_burst\":false,\"suspicious_parent\":false,\"webshell_semantic\":false,"
+           "\"persistence_change\":false,\"high_content_entropy\":false,"
+           "\"cert_revoked_ancestor\":false,\"security_product_kill\":false,"
+           "\"ransom_recovery_tamper\":false,\"silverfox_attack_chain\":false,"
+           "\"ransom_chain_score\":35},"
+           "\"ransom_control\":{\"phase\":\"baseline\",\"kind\":\"\",\"file_rate_per_min\":0,"
+           "\"canary\":false,\"extension_changed\":false,\"tracking_saturated\":false,"
+           "\"state_transition\":false,\"periodic_summary\":false},"
+           "\"detection_trigger\":{\"pmfe_scan\":false,\"single_process_minidump\":false,"
+           "\"targeted_files\":false,\"ioc_lookup\":false}}");
+  for (int i = 0; i < 45; ++i) {
+    snprintf(r.event_id, sizeof(r.event_id), "ps-parent-corr-%d", i);
+    r.event_time_ns = t0 + 1000000000LL + (int64_t)i * 10000LL;
+    edr_local_evidence_cache_record_behavior(&r);
+  }
+  assert(sqlite_post_artifact_count(db, owner_id, "ps-parent-corr-0") == 1u);
+  assert(sqlite_post_artifact_count(db, owner_id, "ps-parent-corr-1") == 0u);
+  assert(sqlite_post_artifact_count(db, owner_id, "ps-parent-corr-44") == 0u);
+
+  edr_local_evidence_cache_close();
+  edr_pt_cache_shutdown();
+  test_unsetenv("EDR_EVIDENCE_CONTEXT_WINDOW_S");
+  cleanup_test_sqlite_path(db);
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -22948,6 +23396,9 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("context", test_ps4104_unqualified_context_not_persisted());
   RUN_CACHE_CASE("context", test_gen_elevated_keeps_startup_cache_filtered());
   RUN_CACHE_CASE("context", test_post_file_dedup_per_candidate_and_ransom_guard());
+  RUN_CACHE_CASE("context", test_pmfe_snapshot_clean_vs_positive_and_fail_closed());
+  RUN_CACHE_CASE("context", test_post_net_dedup_per_candidate_and_forensic_invariants());
+  RUN_CACHE_CASE("context", test_powershell_startup_profile_user_path_guards());
   RUN_CACHE_CASE("context", test_net_connect_empty_actor_target_rejected_auth_login_preserved());
   RUN_CACHE_CASE("context", test_ordinary_history_skips_low_value_noise_keeps_driver_write());
   RUN_CACHE_CASE("context", test_configured_noise_dir_filters_context_facts_and_honors_guardrails());

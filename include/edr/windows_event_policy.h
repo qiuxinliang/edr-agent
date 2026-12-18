@@ -110,6 +110,12 @@ int edr_windows_event_policy_is_noise_excluded(const EdrBehaviorRecord *r);
  * while [event_filter] builtin_windows_noise is enabled and r is not excluded. */
 int edr_windows_event_policy_is_builtin_system_file_noise(const EdrBehaviorRecord *r);
 
+/** Evaluate all cache file-noise flags under a single shared policy read lock,
+ * allowing callers with a parsed PMFE finding check to pass pmfe_positive. */
+void edr_windows_event_policy_inspect_cache_file_ex(const EdrBehaviorRecord *r,
+                                                    int pmfe_positive,
+                                                    EdrWindowsCacheFileFlags *out);
+
 /** Evaluate all cache file-noise flags under a single shared policy read lock. */
 void edr_windows_event_policy_inspect_cache_file(const EdrBehaviorRecord *r,
                                                  EdrWindowsCacheFileFlags *out);
@@ -206,10 +212,11 @@ static inline int edr_windows_is_settingbackup_note_path(const char *path) {
   return 0;
 }
 
-static inline int edr_windows_settingbackup_has_high_signal(const EdrBehaviorRecord *r) {
+static inline int edr_windows_settingbackup_has_high_signal_ex(const EdrBehaviorRecord *r,
+                                                              int pmfe_positive) {
   if (!r) return 0;
   if (r->priority == 0u && !r->ransom_admission_promoted && !r->p0_admission_promoted) return 1;
-  if (r->pmfe_snapshot[0] || r->cert_revoked_ancestor || r->collector_evidence_gate[0]) return 1;
+  if (pmfe_positive || r->cert_revoked_ancestor || r->collector_evidence_gate[0]) return 1;
   const char *ctx = r->detection_context;
   if (!ctx || !ctx[0]) return 0;
   return edr_win_path_contains_ci(ctx, "\"severity\":\"p0\"") ||
@@ -222,11 +229,17 @@ static inline int edr_windows_settingbackup_has_high_signal(const EdrBehaviorRec
          edr_win_path_contains_ci(ctx, "\"confidence\":1");
 }
 
+static inline int edr_windows_settingbackup_has_high_signal(const EdrBehaviorRecord *r) {
+  return edr_windows_settingbackup_has_high_signal_ex(
+      r, (r && r->pmfe_snapshot[0] != '\0') ? 1 : 0);
+}
+
 /* Narrow, COM-hijack-resistant exclusion for OS SettingBackup writes by
  * legitimate System32/SysWOW64 dllhost.exe. Never exempts FILE_RENAME,
  * empty exe_path, executable/script drops, ransom notes, or high signals. */
-static inline int edr_windows_is_dllhost_settingbackup_noise(const EdrBehaviorRecord *r,
-                                                             const char *path) {
+static inline int edr_windows_is_dllhost_settingbackup_noise_ex(const EdrBehaviorRecord *r,
+                                                                 const char *path,
+                                                                 int pmfe_positive) {
   if (!r || !path || !path[0]) return 0;
   if (r->type != EDR_EVENT_FILE_CREATE && r->type != EDR_EVENT_FILE_WRITE &&
       r->type != EDR_EVENT_FILE_READ && r->type != EDR_EVENT_FILE_DELETE &&
@@ -239,10 +252,16 @@ static inline int edr_windows_is_dllhost_settingbackup_noise(const EdrBehaviorRe
   }
   if (edr_windows_is_settingbackup_risk_ext(path) ||
       edr_windows_is_settingbackup_note_path(path) ||
-      edr_windows_settingbackup_has_high_signal(r)) {
+      edr_windows_settingbackup_has_high_signal_ex(r, pmfe_positive)) {
     return 0;
   }
   return 1;
+}
+
+static inline int edr_windows_is_dllhost_settingbackup_noise(const EdrBehaviorRecord *r,
+                                                             const char *path) {
+  return edr_windows_is_dllhost_settingbackup_noise_ex(
+      r, path, (r && r->pmfe_snapshot[0] != '\0') ? 1 : 0);
 }
 
 #endif
