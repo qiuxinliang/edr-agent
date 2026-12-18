@@ -183,6 +183,11 @@ static uint64_t edr_target_fingerprint(const EdrBehaviorRecord *r) {
     h = fnv64_update(h, (const unsigned char *)s, strlen(s));
     h ^= 0xFFULL;
   }
+  if (r->net_dport > 0u) {
+    uint32_t dp = r->net_dport;
+    h = fnv64_update(h, (const unsigned char *)&dp, sizeof(dp));
+    h ^= 0x55ULL;
+  }
   return h;
 }
 
@@ -319,6 +324,13 @@ static int dedup_allow(const EdrBehaviorRecord *r) {
   uint64_t k = edr_dedup_key(r);
   int64_t t = r->event_time_ns;
   uint64_t now = (uint64_t)(t < 0 ? 0 : t);
+  uint64_t window_ns = s_dedup_window_ns;
+  if (r->type == EDR_EVENT_NET_CONNECT && r->net_dst[0] && r->net_dport > 0u &&
+      window_ns > 10ULL * 1000000000ULL) {
+    /* Align with telemetry_admission's 10s per-target cadence so 12s C2 beacons
+     * reach streamcorrelate while high-frequency packet bursts still coalesce. */
+    window_ns = 10ULL * 1000000000ULL;
+  }
   uint32_t idx = (uint32_t)(k & (EDR_DEDUP_SLOTS - 1u));
   size_t probe;
   for (probe = 0; probe < 64u; probe++) {
@@ -326,14 +338,14 @@ static int dedup_allow(const EdrBehaviorRecord *r) {
     DedupSlot *sl = &s_dedup[i];
     int empty = (sl->key == 0 && sl->last_ns == 0);
     int expired =
-        (!empty && (now - sl->last_ns >= s_dedup_window_ns));
+        (!empty && (now - sl->last_ns >= window_ns));
     if (empty || expired) {
       sl->key = k;
       sl->last_ns = now;
       return 1;
     }
     if (sl->key == k) {
-      if (now - sl->last_ns < s_dedup_window_ns) {
+      if (now - sl->last_ns < window_ns) {
         s_stat_dedup_drop++;
         return 0;
       }

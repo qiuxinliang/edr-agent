@@ -2978,6 +2978,18 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
                "\"sidecar_open\":false,\"sidecar_encrypted\":false}");
     }
   }
+  edr_windows_event_policy_get_status(&event_filter_status);
+  /* 关联引擎状态（含注入回灌/发射限流指标）随健康周期上报，供后端看板评估误报/数据量。
+   * 拼成 `,"correlation":{...}` 片段（basic 与 diagnostic 共用）；关闭时留空，
+   * 既不改 body 结构也不产生悬挂逗号。同时打一行 stderr 便于本地/验证脚本读取。 */
+  corr_health_json[0] = '\0';
+  if (edr_correlation_enabled()) {
+    char corr_json[512];
+    if (edr_correlation_status_json(corr_json, sizeof(corr_json)) > 0) {
+      fprintf(stderr, "[correlation] %s\n", corr_json);
+      (void)snprintf(corr_health_json, sizeof(corr_health_json), ",\"correlation\":%s", corr_json);
+    }
+  }
   if (strcmp(health_profile, "diagnostic") != 0) {
     char body_basic[49152];
     int n_basic = snprintf(
@@ -3129,7 +3141,11 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
         "\"drop_breakdown\":{\"agent_self\":%llu,\"lifecycle\":%llu,"
         "\"auth\":%llu,\"invalid_process\":%llu,\"ordinary_file\":%llu,"
         "\"ordinary_registry\":%llu,\"ordinary_network\":%llu,"
-        "\"metadata\":%llu}}"
+        "\"metadata\":%llu},"
+        "\"event_filter\":{\"enabled\":%s,\"evaluated\":%llu,\"dropped\":%llu},"
+        "\"adaptive_collection\":{\"enabled\":%s,\"active\":%s,\"min_severity\":%u,\"boosts\":%llu},"
+        "\"sensor_interest\":{\"enabled\":%s,\"loaded\":%s,\"checked\":%llu,\"matched\":%llu,\"dropped\":%llu,\"adaptive_hits\":%llu}}"
+        "%s"
         "}}",
         agent->cfg.agent.endpoint_id, EDR_AGENT_VERSION_STRING,
         runtime_policy_ver[0] ? runtime_policy_ver : (rules_ver[0] ? rules_ver : "local"),
@@ -3394,7 +3410,21 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
         (unsigned long long)ch.ordinary_file_dropped,
         (unsigned long long)ch.ordinary_registry_dropped,
         (unsigned long long)ch.ordinary_network_dropped,
-        (unsigned long long)ch.metadata_dropped);
+        (unsigned long long)ch.metadata_dropped,
+        event_filter_status.enabled ? "true" : "false",
+        (unsigned long long)event_filter_status.evaluated,
+        (unsigned long long)event_filter_status.dropped,
+        ch.adaptive_collection_enabled ? "true" : "false",
+        ch.adaptive_collection_active ? "true" : "false",
+        ch.adaptive_collection_min_severity,
+        (unsigned long long)ch.adaptive_collection_boosts,
+        ch.sensor_interest_enabled ? "true" : "false",
+        ch.sensor_interest_loaded ? "true" : "false",
+        (unsigned long long)ch.sensor_interest_checked,
+        (unsigned long long)ch.sensor_interest_matched,
+        (unsigned long long)ch.sensor_interest_dropped,
+        (unsigned long long)ch.sensor_interest_adaptive_hits,
+        corr_health_json);
     if (n_basic > 0 && (size_t)n_basic < sizeof(body_basic)) {
       int health_rc = edr_ingest_http_post_engine_health_json(body_basic);
       fprintf(stderr, "[engine-health] post %s profile=basic http2_enabled=%d negotiated=%s protocol=%s\n",
@@ -3428,7 +3458,6 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
   edr_pmfe_get_stats(&pmfe_sub, &pmfe_done, &pmfe_drop);
   edr_pmfe_get_runtime_stats(&pmfe_runtime);
   pmfe_q = edr_pmfe_queue_depth();
-  edr_windows_event_policy_get_status(&event_filter_status);
   edr_local_evidence_cache_status_json(evidence_json, sizeof(evidence_json));
   size_t p0_health_used = 0u;
   int p0_health_ok;
@@ -3580,17 +3609,6 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
     /* Omit optional P0 metrics rather than append a syntactically incomplete
      * fragment to the enclosing engine-health JSON document. */
     p0_health_json[0] = '\0';
-  }
-  /* 关联引擎状态（含注入回灌/发射限流指标）随健康周期上报，供后端看板评估误报/数据量。
-   * 拼成 `,"correlation":{...}` 片段挂到 body 末尾（evidence_cache 之后）；关闭时留空，
-   * 既不改 body 结构也不产生悬挂逗号。同时打一行 stderr 便于本地/验证脚本读取。 */
-  corr_health_json[0] = '\0';
-  if (edr_correlation_enabled()) {
-    char corr_json[512];
-    if (edr_correlation_status_json(corr_json, sizeof(corr_json)) > 0) {
-      fprintf(stderr, "[correlation] %s\n", corr_json);
-      (void)snprintf(corr_health_json, sizeof(corr_health_json), ",\"correlation\":%s", corr_json);
-    }
   }
   EdrShellcodeRulesStatus shell_rules;
   EdrShellcodeDetectorRuntime shell_runtime;

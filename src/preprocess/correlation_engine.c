@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -27,6 +28,36 @@
 #else
 #include <pthread.h>
 #endif
+
+#define CORR_MIN_WALL_UNIX_NS 1577836800000000000LL /* 2020-01-01T00:00:00Z */
+
+static int64_t corr_wall_unix_ns(void) {
+#if defined(_WIN32)
+  FILETIME ft;
+  ULARGE_INTEGER ui;
+  const uint64_t unix_epoch_100ns = 116444736000000000ULL;
+  GetSystemTimeAsFileTime(&ft);
+  ui.LowPart = ft.dwLowDateTime;
+  ui.HighPart = ft.dwHighDateTime;
+  if (ui.QuadPart <= unix_epoch_100ns) {
+    return 0;
+  }
+  return (int64_t)((ui.QuadPart - unix_epoch_100ns) * 100ULL);
+#else
+  struct timespec ts;
+  if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+  }
+  return (int64_t)time(NULL) * 1000000000LL;
+#endif
+}
+
+static int64_t corr_normalize_wall_ns(int64_t candidate_ns) {
+  if (candidate_ns >= CORR_MIN_WALL_UNIX_NS) {
+    return candidate_ns;
+  }
+  return corr_wall_unix_ns();
+}
 
 /* ------------------------------------------------------------------ 常量 */
 
@@ -118,6 +149,7 @@ typedef struct {
   uint32_t distinct[CORR_DISTINCT_CAP]; /* 去重维度指纹（open-addressed 小集合） */
   int64_t first_seen_ns;
   int64_t last_seen_ns;
+  int64_t last_wall_ns;
   int64_t last_emit_ms;
   CorrEvidence ev[CORR_EVIDENCE_MAX];
   uint8_t ev_count;
@@ -872,6 +904,7 @@ static void corr_slot_reset_window(CorrStateSlot *s, int64_t now_ns) {
   s->rule_idx = rule_idx;
   s->first_seen_ns = now_ns;
   s->last_seen_ns = now_ns;
+  s->last_wall_ns = 0;
   s->last_emit_ms = last_emit_ms;
 }
 
@@ -1015,6 +1048,7 @@ static void corr_build_subject_json(const CorrRule *rule, const CorrStateSlot *s
     for (uint32_t bits = s->count; bits; bits >>= 1u) matched_count += bits & 1u;
   }
   if (rule->kind == CORR_KIND_SEQUENCE) count = matched_count;
+  int64_t basis_ts_ns = s->last_wall_ns >= CORR_MIN_WALL_UNIX_NS ? s->last_wall_ns : corr_wall_unix_ns();
   n = snprintf(out, cap,
                "{\"subject_type\":\"edr_correlation\",\"rule_id\":\"%s\","
                "\"rules_bundle_version\":\"%s\",\"display_title\":\"%s\","
@@ -1023,7 +1057,7 @@ static void corr_build_subject_json(const CorrRule *rule, const CorrStateSlot *s
                "\"pid\":%u,\"timestamp_ns\":\"%lld\",\"kind\":\"%s\","
                "\"threshold\":%u,\"matched_count\":%u,\"window_ms\":%lld,\"ordered\":%s},"
                "\"window_ms\":%lld,\"count\":%u,\"distinct\":%u,\"evidence_chain\":[",
-               rule_id, bundle, title, pid, (long long)s->last_seen_ns,
+               rule_id, bundle, title, pid, (long long)basis_ts_ns,
                rule->kind == CORR_KIND_THRESHOLD ? "threshold" : "sequence",
                rule->kind == CORR_KIND_THRESHOLD ? rule->th_threshold : (uint32_t)rule->n_steps,
                matched_count, (long long)rule->window_ms, rule->ordered ? "true" : "false",
@@ -1072,6 +1106,8 @@ static void corr_emit(const CorrRule *rule, CorrStateSlot *s, uint32_t pid,
   if (!corr_global_emit_allow(now_ms)) {
     return; /* 引擎级上限：本分钟发射过多，丢弃（计入 rate_dropped） */
   }
+  int64_t emit_ts_ns = s->last_wall_ns >= CORR_MIN_WALL_UNIX_NS ? s->last_wall_ns : corr_wall_unix_ns();
+  s->last_wall_ns = emit_ts_ns;
   memset(&a, 0, sizeof(a));
   a.pid = pid;
   if (process_name && process_name[0]) {
@@ -1080,7 +1116,7 @@ static void corr_emit(const CorrRule *rule, CorrStateSlot *s, uint32_t pid,
   a.anomaly_score = corr_alert_score(rule, s);
   a.needs_l2_review = false;
   a.skip_ai_analysis = false;
-  a.timestamp_ns = s->last_seen_ns;
+  a.timestamp_ns = emit_ts_ns;
   snprintf(a.triggered_tactics, sizeof(a.triggered_tactics), "%s", rule->mitre_csv);
   corr_build_subject_json(rule, s, pid, a.user_subject_json, sizeof(a.user_subject_json));
   edr_behavior_alert_emit_to_batch(&a);
@@ -1152,6 +1188,7 @@ static int corr_ransom_interest_ok(const EdrSensorInterestEvent *ev); /* 定义�
 
 void edr_correlation_observe_interest(const EdrSensorInterestEvent *ev) {
   int64_t now_ns;
+  int64_t wall_ns;
   if (!edr_correlation_enabled() || !ev) {
     return;
   }
@@ -1161,6 +1198,7 @@ void edr_correlation_observe_interest(const EdrSensorInterestEvent *ev) {
     return; /* 骨架：无规则即 no-op */
   }
   now_ns = (int64_t)edr_monotonic_ns();
+  wall_ns = corr_wall_unix_ns();
   EdrLiveProcessGeneration gen = {ev->pid, ev->process_start_key, ev->process_creation_filetime_100ns};
   for (uint32_t r = 0; r < s_rule_count; r++) {
     CorrRule *rule = &s_rules[r];
@@ -1205,6 +1243,7 @@ void edr_correlation_observe_interest(const EdrSensorInterestEvent *ev) {
       continue;
     }
     slot->last_seen_ns = now_ns;
+    slot->last_wall_ns = wall_ns;
     if (rule->th_distinct) {
       is_new = corr_distinct_add(slot, fp);
       hit = slot->n_distinct;
@@ -1213,7 +1252,7 @@ void edr_correlation_observe_interest(const EdrSensorInterestEvent *ev) {
       hit = slot->count;
     }
     if (is_new) {
-      corr_evidence_push(slot, (uint32_t)ev->type, ev->pid, now_ns, dim, sizeof(dim));
+      corr_evidence_push(slot, (uint32_t)ev->type, ev->pid, wall_ns, dim, sizeof(dim));
     }
     if (hit >= rule->th_threshold) {
       corr_emit(rule, slot, ev->pid, ev->process_name, &gen);
@@ -1624,6 +1663,7 @@ static void corr_run_sequences(const EdrBehaviorRecord *br, int64_t now_ns,
                                const char *evidence_detail, size_t evidence_detail_cap) {
   const char *detail = (evidence_detail && evidence_detail[0]) ? evidence_detail : br->process_name;
   size_t detail_cap = (evidence_detail && evidence_detail[0]) ? evidence_detail_cap : sizeof(br->process_name);
+  int64_t wall_ns = corr_normalize_wall_ns(br ? br->event_time_ns : 0);
   EdrLiveProcessGeneration gen = {br->pid, br->process_start_key, br->process_creation_filetime_100ns};
   for (uint32_t r = 0; r < s_rule_count; r++) {
     CorrRule *rule = &s_rules[r];
@@ -1652,8 +1692,9 @@ static void corr_run_sequences(const EdrBehaviorRecord *br, int64_t now_ns,
       }
       if (corr_seq_step_matches(rule, (int)slot->step, br)) {
         slot->last_seen_ns = now_ns;
+        slot->last_wall_ns = wall_ns;
         slot->step++;
-        corr_evidence_push(slot, (uint32_t)br->type, br->pid, now_ns, detail, detail_cap);
+        corr_evidence_push(slot, (uint32_t)br->type, br->pid, wall_ns, detail, detail_cap);
         if (slot->step >= (uint16_t)rule->n_steps) {
           corr_emit(rule, slot, br->pid, br->process_name, &gen);
         }
@@ -1667,9 +1708,10 @@ static void corr_run_sequences(const EdrBehaviorRecord *br, int64_t now_ns,
         continue;
       }
       slot->last_seen_ns = now_ns;
+      slot->last_wall_ns = wall_ns;
       if ((slot->count & (1u << mi)) == 0u) {
         slot->count |= (1u << mi);
-        corr_evidence_push(slot, (uint32_t)br->type, br->pid, now_ns, detail, detail_cap);
+        corr_evidence_push(slot, (uint32_t)br->type, br->pid, wall_ns, detail, detail_cap);
       }
       if (corr_popcount(slot->count) >= (uint32_t)rule->n_steps) {
         corr_emit(rule, slot, br->pid, br->process_name, &gen);

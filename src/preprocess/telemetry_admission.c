@@ -194,7 +194,9 @@ int edr_preprocess_upload_admit(const EdrBehaviorRecord *record,
                                const EdrDetectionDecision *decision,
                                int p0_proven_miss, int local_forensics_dispatched) {
   if (record && decision && record->type == EDR_EVENT_NET_CONNECT &&
-      strcmp(decision->selection_action, "local_only") == 0) {
+      !decision->drop && !decision->suppress &&
+      (strcmp(decision->selection_action, "local_only") == 0 ||
+       strcmp(decision->selection_action, "emit_context") == 0)) {
     if (!edr_preprocess_high_signal_network_context_match(record, decision) ||
         !network_context_cadence_allow(record)) {
       atomic_fetch_add_explicit(&s_baseline_network_upload_skipped, 1u, memory_order_relaxed);

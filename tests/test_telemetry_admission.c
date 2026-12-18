@@ -363,6 +363,19 @@ static void test_narrow_high_signal_network_context_admission(void) {
   r.process_start_key = 0u;
   assert(!edr_preprocess_high_signal_network_context_match(&r, &d));
   edr_preprocess_set_adaptive_network_admit_fn(NULL);
+
+  /* emit_context LOLBin network_connect (e.g. powershell -> local_network:8080) matches and honors 10s cadence. */
+  strcpy(d.selection_action, "emit_context");
+  strcpy(r.process_name, "powershell.exe");
+  strcpy(r.net_dst, "192.168.1.155");
+  r.net_dport = 8080u;
+  r.event_time_ns += INT64_C(1000000000);
+  assert(edr_preprocess_high_signal_network_context_match(&r, &d));
+  assert(edr_preprocess_upload_admit(&r, &d, 1, 0));
+  r.event_time_ns += INT64_C(3000000000); /* +3s -> throttled */
+  assert(!edr_preprocess_upload_admit(&r, &d, 1, 0));
+  r.event_time_ns += INT64_C(8000000000); /* +11s -> allowed */
+  assert(edr_preprocess_upload_admit(&r, &d, 1, 0));
 }
 
 int main(void) {

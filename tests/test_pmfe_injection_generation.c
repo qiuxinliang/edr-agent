@@ -49,9 +49,11 @@ void edr_behavior_alert_emit_to_batch(const AVEBehaviorAlert *alert) {
   assert(cJSON_IsNumber(threshold) && threshold->valuedouble == expected_threshold);
   assert(cJSON_IsNumber(matched) && matched->valuedouble == expected_threshold);
   assert(cJSON_IsNumber(pid) && pid->valuedouble == alert->pid);
+  assert(alert->timestamp_ns >= 1577836800000000000LL);
   assert(cJSON_IsString(timestamp) && strcmp(timestamp->valuestring, expected_time) == 0);
   assert(cJSON_IsArray(chain) && cJSON_GetArraySize(chain) == expected_chain_len);
-  assert(cJSON_IsString(cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(chain, 0), "event_time_ns")));
+  const cJSON *ev_ts = cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(chain, 0), "event_time_ns");
+  assert(cJSON_IsString(ev_ts) && strtoll(ev_ts->valuestring, NULL, 10) >= 1577836800000000000LL);
   cJSON_Delete(subject);
   emitted++;
 }

@@ -235,7 +235,7 @@ static void test_diagnostic_health_commitments(void) {
       assert(cJSON_AddStringToObject(interest, "path", "synthetic-private-path"));
       assert(cJSON_AddStringToObject(interest, "raw_event", "synthetic-private-event"));
       assert(cJSON_AddNumberToObject(interest, "process_names", 12));
-      assert(cJSON_AddNumberToObject(interest, "matched", 99));
+      assert(cJSON_AddNumberToObject(interest, "cmd_tokens", 99));
       cJSON *admission = cJSON_GetObjectItemCaseSensitive(interest, "full_admission");
       assert(cJSON_AddStringToObject(admission, "username", "synthetic-private-user"));
     }
@@ -308,6 +308,27 @@ static void test_diagnostic_health_commitments(void) {
   const char *removed = "{\"endpoint_id\":\"ep\",\"agent_version\":\"3.2.648\",\"policy_version\":\"p\",\"engine_health\":{},"
       "\"engine_health_update\":{\"version\":2,\"base\":\"rev\",\"removed\":[\"/monitor/request_id\",\"/command_delivery/executor/accepting\",\"/sensor_health/sensor_interest\"]}}";
   assert(check("POST", "ingest/engine-health/delta", removed) == 0);
+  const char *basic_eff = "{\"endpoint_id\":\"ep\",\"agent_version\":\"3.2.813\",\"policy_version\":\"p1\","
+      "\"engine_health\":{\"monitor\":{\"enabled\":true,\"profile\":\"basic\"},"
+      "\"correlation\":{\"enabled\":1,\"loaded\":1,\"rules\":15,\"observed\":40,\"evaluated\":25,\"fired\":1},"
+      "\"sensor_health\":{"
+      "\"event_filter\":{\"enabled\":true,\"evaluated\":200,\"dropped\":50,\"last_drop\":{\"path\":\"C:\\\\secret\",\"cmdline\":\"secret\"}},"
+      "\"adaptive_collection\":{\"enabled\":true,\"active\":false,\"min_severity\":3,\"boosts\":2,\"last_rule_id\":\"R-SECRET\"},"
+      "\"sensor_interest\":{\"enabled\":true,\"loaded\":true,\"checked\":500,\"matched\":120,\"dropped\":380,\"adaptive_hits\":4,\"process_names\":10}"
+      "}}}";
+  char *basic_wire = edr_egress_health_project(basic_eff, reason, sizeof(reason));
+  assert(basic_wire != NULL);
+  assert(!strstr(basic_wire, "last_drop") && !strstr(basic_wire, "R-SECRET") && !strstr(basic_wire, "process_names"));
+  assert(check("POST", "ingest/engine-health", basic_wire) == 0);
+  cJSON *basic_json = cJSON_Parse(basic_wire); assert(basic_json);
+  cJSON *bh = cJSON_GetObjectItemCaseSensitive(basic_json, "engine_health");
+  cJSON *bsh = cJSON_GetObjectItemCaseSensitive(bh, "sensor_health");
+  assert(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(bh, "correlation"), "enabled")) == 1);
+  assert(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(bsh, "sensor_interest"), "checked")) == 500);
+  assert(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(bsh, "event_filter"), "dropped")) == 50);
+  assert(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(bsh, "adaptive_collection"), "boosts")) == 2);
+  cJSON_Delete(basic_json);
+  free(basic_wire);
 }
 static void test_control_ack_transports(void) {
   /* Existing server CommandEnvelope transports, including queued ACK replay. */
