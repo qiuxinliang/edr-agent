@@ -1941,6 +1941,9 @@ add_test(NAME local_evidence_cache_pressure_continuation COMMAND test_local_evid
 set_tests_properties(local_evidence_cache_candidate local_evidence_cache_migration
   local_evidence_cache_context_layout local_evidence_cache_startup_budget local_evidence_cache_pressure_continuation PROPERTIES TIMEOUT 150
   RESOURCE_LOCK local_evidence_cache_fixture)
+# Startup pre-clock expiry exercises a real 20ms wall-clock maintenance slice;
+# avoid parallel CTest CPU/disk contention on hosted Windows runners.
+set_tests_properties(local_evidence_cache_startup_budget PROPERTIES RUN_SERIAL TRUE)
 # Override the telemetry runner's default timeout for this suite only.
 set_tests_properties(local_evidence_cache_retention PROPERTIES TIMEOUT 0
   RESOURCE_LOCK local_evidence_cache_fixture)
