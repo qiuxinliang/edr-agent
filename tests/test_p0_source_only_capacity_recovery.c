@@ -375,7 +375,8 @@ static void clean_close_with_pending(void) {
   unsigned admitted=fill_until_pending(now,first);record(second,admitted+1u,now);
   assert(edr_p0_rule_emit_pre_evaluation_gate(second,"evidence_enrichment_timeout")==2);
   edr_storage_queue_test_set_delivery_time(now+7200);edr_storage_queue_test_set_local_retention_elapsed(7200);
-  edr_storage_queue_test_run_cleanup();edr_p0_rule_test_set_monotonic_ms(1300u);
+  for(unsigned turn=0;turn<16u;++turn) edr_storage_queue_test_run_cleanup();
+  edr_p0_rule_test_set_monotonic_ms(1300u);
   assert(edr_p0_rule_poll_source_only_durable_retry(out)==1 && !strcmp(out->event_id,first->event_id));
   EdrStorageQueueP0SourceOnlyLatch latch;EdrP0EmitMetrics metrics;
   assert(edr_storage_queue_p0_source_only_latch_get(&latch)==EDR_OK && latch.latched && !latch.recovery_required);
