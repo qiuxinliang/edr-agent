@@ -12388,9 +12388,7 @@ static uint32_t context_window_matches(const EdrBehaviorRecord *r, int64_t now_n
       if (w->is_alert_owner && w->script_owner_kind == 1u) {
         ok = (r->ps4104_ticket != 0u || p0_script_delay_override_active());
       } else if (w->is_alert_owner && w->script_owner_kind == 2u) {
-        ok = !r->source_truncated_fields[0] &&
-             (!r->source_completeness[0] || !strcmp(r->source_completeness, "COMPLETE")) &&
-             r->script_snippet[0] != '\0';
+        ok = r->script_snippet[0] != '\0';
       } else if (!w->is_alert_owner || w->script_owner_kind == 0u) {
         ok = w->is_high_signal && !r->source_truncated_fields[0] &&
              (!r->source_completeness[0] || !strcmp(r->source_completeness, "COMPLETE")) &&

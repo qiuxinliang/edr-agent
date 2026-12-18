@@ -21705,11 +21705,19 @@ static void test_ps4104_unqualified_context_not_persisted(void) {
   edr_behavior_release_ps4104(post.ps4104_ticket);
   post.ps4104_ticket = 0u;
 
-  /* Feed truncated vs qualified type=40 into owner40 (type=40). */
+  /* Feed empty, truncated gap, and complete type=40 into owner40 (type=40). */
   post.pid = 8902u;
   set_record_generation(&post, 89102u);
+
   post.event_time_ns = t0 + 4000000000LL;
-  snprintf(post.event_id, sizeof(post.event_id), "ps-bad-trunc");
+  snprintf(post.event_id, sizeof(post.event_id), "ps-bad-empty");
+  post.script_snippet[0] = '\0';
+  snprintf(post.source_completeness, sizeof(post.source_completeness), "COMPLETE");
+  edr_local_evidence_cache_record_behavior(&post);
+
+  post.event_time_ns = t0 + 4500000000LL;
+  snprintf(post.event_id, sizeof(post.event_id), "ps-trunc-gap");
+  snprintf(post.script_snippet, sizeof(post.script_snippet), "Write-Host test");
   snprintf(post.source_truncated_fields, sizeof(post.source_truncated_fields), "script_snippet");
   snprintf(post.source_completeness, sizeof(post.source_completeness), "TRUNCATED");
   edr_local_evidence_cache_record_behavior(&post);
@@ -21721,7 +21729,11 @@ static void test_ps4104_unqualified_context_not_persisted(void) {
   edr_local_evidence_cache_record_behavior(&post);
 
   assert(sqlite_scalar_integer(
-      db, "SELECT COUNT(*) FROM context_facts WHERE json_extract(manifest_template_json,'$.type')=40;") == 2);
+      db, "SELECT COUNT(*) FROM context_facts WHERE json_extract(manifest_template_json,'$.type')=40;") == 3);
+  assert(sqlite_scalar_integer(
+      db, "SELECT COUNT(*) FROM context_facts WHERE json_extract(manifest_template_json,'$.source_event_id') IN ('ps-bad-snapshot','ps-bad-noticket','ps-bad-empty');") == 0);
+  assert(sqlite_scalar_integer(
+      db, "SELECT COUNT(*) FROM context_facts WHERE json_extract(manifest_template_json,'$.source_event_id') IN ('ps-good-ticket','ps-trunc-gap','ps-good-snippet');") == 3);
 
   edr_local_evidence_cache_close();
   edr_pt_cache_shutdown();
