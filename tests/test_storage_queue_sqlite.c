@@ -5044,19 +5044,16 @@ int main(void) {
     sqlite3_finalize(vst);
     assert(used_partial_idx == 1);
     {
-      extern uint64_t edr_storage_queue_test_event_inventory_scans(void);
-      EdrStorageQueueCapacityMetrics m1, m2, m3, m4;
-      uint64_t s0 = edr_storage_queue_test_event_inventory_scans();
-      edr_storage_queue_get_capacity_metrics(&m1);
-      uint64_t s1 = edr_storage_queue_test_event_inventory_scans();
-      assert(m1.accounting_available && s1 == s0 + 1u);
-      edr_storage_queue_get_capacity_metrics(&m2);
-      assert(m2.accounting_available && edr_storage_queue_test_event_inventory_scans() == s1);
-      assert(m2.retained_nonpending_bytes == m1.retained_nonpending_bytes);
-      assert(m2.local_retention_unclassified_rows == m1.local_retention_unclassified_rows);
-      /* External commit must invalidate via PRAGMA data_version. */
+      EdrStorageQueueCapacityMetrics m1, m2, m3, m4, m5;
       char *ext_err = NULL;
-      int ext_rc = sqlite3_exec(
+      int ext_rc;
+      edr_storage_queue_get_capacity_metrics(&m1);
+      assert(m1.accounting_available);
+      assert(m1.retained_nonpending_bytes == 0u);
+      assert(m1.local_retention_unclassified_rows == 0u);
+      assert(m1.retained_unresolved_rows == 0u);
+      /* External INSERT updates trigger-maintained counters directly. */
+      ext_rc = sqlite3_exec(
           qdb,
           "INSERT INTO event_queue(batch_id,payload,status,created_at,severity,retention_class,retention_policy_version)"
           " VALUES('ext-inv',X'01020304','dead_letter',1,0,0,0);",
@@ -5066,16 +5063,37 @@ int main(void) {
       }
       sqlite3_free(ext_err);
       assert(ext_rc == SQLITE_OK);
+      edr_storage_queue_get_capacity_metrics(&m2);
+      assert(m2.accounting_available && m2.retained_nonpending_bytes > 0u);
+      assert(m2.retained_unresolved_rows == 0u);
+      /* External UPDATE transitions status & recovery_state accurately. */
+      assert(sqlite3_exec(
+                 qdb,
+                 "UPDATE event_queue SET status='pending',recovery_state='retained_unresolved' WHERE batch_id='ext-inv';",
+                 NULL, NULL, NULL) == SQLITE_OK);
       edr_storage_queue_get_capacity_metrics(&m3);
-      assert(m3.accounting_available && edr_storage_queue_test_event_inventory_scans() == s1 + 1u);
-      assert(m3.retained_nonpending_bytes > m1.retained_nonpending_bytes);
-      sqlite3_close(qdb);
-      edr_storage_queue_close();
-      /* Reopen must invalidate via open_epoch even if handle pointer is reused. */
-      assert(edr_storage_queue_open(qvac_path) == EDR_OK);
+      assert(m3.accounting_available);
+      assert(m3.retained_nonpending_bytes == 0u);
+      assert(m3.retained_unresolved_rows == 1u);
+      /* External DELETE decrements back to zero cleanly. */
+      assert(sqlite3_exec(qdb, "DELETE FROM event_queue WHERE batch_id='ext-inv';",
+                          NULL, NULL, NULL) == SQLITE_OK);
       edr_storage_queue_get_capacity_metrics(&m4);
-      assert(m4.accounting_available && edr_storage_queue_test_event_inventory_scans() == s1 + 2u);
-      assert(m4.retained_nonpending_bytes == m3.retained_nonpending_bytes);
+      assert(m4.accounting_available);
+      assert(m4.retained_nonpending_bytes == 0u);
+      assert(m4.retained_unresolved_rows == 0u);
+      /* Reopen recalibrates even after stale metadata values from an older writer. */
+      edr_storage_queue_close();
+      assert(sqlite3_exec(qdb,
+                          "UPDATE queue_meta SET event_inv_retained_nonpending_bytes=99999,"
+                          "event_inv_retained_unresolved_rows=7 WHERE id=1;",
+                          NULL, NULL, NULL) == SQLITE_OK);
+      sqlite3_close(qdb);
+      assert(edr_storage_queue_open(qvac_path) == EDR_OK);
+      edr_storage_queue_get_capacity_metrics(&m5);
+      assert(m5.accounting_available);
+      assert(m5.retained_nonpending_bytes == 0u);
+      assert(m5.retained_unresolved_rows == 0u);
       edr_storage_queue_close();
       (void)remove(qvac_path);
     }
