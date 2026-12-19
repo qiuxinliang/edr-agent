@@ -822,14 +822,80 @@ static int p0_deferred_inventory_locked(uint64_t *pending, uint64_t *failed) {
 }
 
 /* These three health totals require the event table under the queue lock.
- * Share one traversal. Only the byte subtotal excludes pending deliveries. */
+ * Share one traversal, and cache committed results against the open epoch,
+ * sqlite3_total_changes, and PRAGMA data_version so idle heartbeats never
+ * rescan the entire event_queue table and payload pages. */
+typedef struct {
+  sqlite3 *db;
+  uint64_t open_epoch;
+  sqlite3_int64 total_changes;
+  sqlite3_int64 data_version;
+  uint64_t retained_nonpending_bytes;
+  uint64_t local_retention_unclassified_rows;
+  uint64_t retained_unresolved_rows;
+  int valid;
+} QueueEventInventoryCache;
+
+static uint64_t s_db_open_epoch;
+static QueueEventInventoryCache s_event_inventory_cache;
+#ifdef EDR_STORAGE_QUEUE_TESTING
+static uint64_t s_test_event_inventory_scans;
+uint64_t edr_storage_queue_test_event_inventory_scans(void) {
+  uint64_t value;
+  queue_state_lock();
+  value = s_test_event_inventory_scans;
+  queue_state_unlock();
+  return value;
+}
+#endif
+
+static sqlite3_int64 queue_total_changes_locked(void) {
+#if SQLITE_VERSION_NUMBER >= 3037000
+  return sqlite3_total_changes64(s_db);
+#else
+  return (sqlite3_int64)sqlite3_total_changes(s_db);
+#endif
+}
+
+static int queue_data_version_locked(sqlite3_int64 *out) {
+  sqlite3_stmt *st = NULL;
+  int ok = 0;
+  if (!s_db || !out) return 0;
+  if (sqlite3_prepare_v2(s_db, "PRAGMA data_version;", -1, &st, NULL) == SQLITE_OK &&
+      sqlite3_step(st) == SQLITE_ROW &&
+      sqlite3_column_type(st, 0) == SQLITE_INTEGER) {
+    *out = sqlite3_column_int64(st, 0);
+    ok = 1;
+  }
+  sqlite3_finalize(st);
+  return ok;
+}
+
 static int queue_event_inventory_locked(EdrStorageQueueCapacityMetrics *out) {
   static const char sql[] =
       "SELECT COALESCE(SUM(CASE WHEN status!='pending' THEN " QUEUE_LEDGER_EVENT_COST("") " END),0),"
       "COUNT(CASE WHEN retention_class=1 AND retention_policy_version!=2 THEN 1 END),"
       "COUNT(CASE WHEN recovery_state='retained_unresolved' THEN 1 END) FROM event_queue;";
+  sqlite3_int64 tc = queue_total_changes_locked();
+  sqlite3_int64 dv = 0;
+  int have_dv = queue_data_version_locked(&dv);
+  int autocommit = sqlite3_get_autocommit(s_db) != 0;
+  if (have_dv && autocommit && s_event_inventory_cache.valid &&
+      s_event_inventory_cache.db == s_db &&
+      s_event_inventory_cache.open_epoch == s_db_open_epoch &&
+      s_event_inventory_cache.total_changes == tc &&
+      s_event_inventory_cache.data_version == dv) {
+    out->retained_nonpending_bytes = s_event_inventory_cache.retained_nonpending_bytes;
+    out->local_retention_unclassified_rows =
+        s_event_inventory_cache.local_retention_unclassified_rows;
+    out->retained_unresolved_rows = s_event_inventory_cache.retained_unresolved_rows;
+    return 1;
+  }
   sqlite3_stmt *st = NULL;
   sqlite3_int64 retained, unclassified, unresolved;
+#ifdef EDR_STORAGE_QUEUE_TESTING
+  s_test_event_inventory_scans++;
+#endif
   if (sqlite3_prepare_v2(s_db, sql, -1, &st, NULL) != SQLITE_OK) return 0;
   if (sqlite3_step(st) != SQLITE_ROW) {
     sqlite3_finalize(st);
@@ -843,6 +909,16 @@ static int queue_event_inventory_locked(EdrStorageQueueCapacityMetrics *out) {
   out->retained_nonpending_bytes = (uint64_t)retained;
   out->local_retention_unclassified_rows = (uint64_t)unclassified;
   out->retained_unresolved_rows = (uint64_t)unresolved;
+  if (have_dv && autocommit) {
+    s_event_inventory_cache.db = s_db;
+    s_event_inventory_cache.open_epoch = s_db_open_epoch;
+    s_event_inventory_cache.total_changes = tc;
+    s_event_inventory_cache.data_version = dv;
+    s_event_inventory_cache.retained_nonpending_bytes = (uint64_t)retained;
+    s_event_inventory_cache.local_retention_unclassified_rows = (uint64_t)unclassified;
+    s_event_inventory_cache.retained_unresolved_rows = (uint64_t)unresolved;
+    s_event_inventory_cache.valid = 1;
+  }
   return 1;
 }
 
@@ -4198,6 +4274,8 @@ EdrError edr_storage_queue_open(const char *path) {
     queue_state_unlock();
     return EDR_ERR_SQLITE_OPEN;
   }
+  s_db_open_epoch++;
+  s_event_inventory_cache.valid = 0;
   if(sqlite3_db_config(s_db,SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,1,NULL)!=SQLITE_OK) {
     sqlite3_close(s_db);s_db=NULL;queue_lock_release();queue_state_unlock();return EDR_ERR_SQLITE_OPEN;
   }

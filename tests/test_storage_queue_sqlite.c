@@ -5043,9 +5043,42 @@ int main(void) {
     }
     sqlite3_finalize(vst);
     assert(used_partial_idx == 1);
-    sqlite3_close(qdb);
-    edr_storage_queue_close();
-    (void)remove(qvac_path);
+    {
+      extern uint64_t edr_storage_queue_test_event_inventory_scans(void);
+      EdrStorageQueueCapacityMetrics m1, m2, m3, m4;
+      uint64_t s0 = edr_storage_queue_test_event_inventory_scans();
+      edr_storage_queue_get_capacity_metrics(&m1);
+      uint64_t s1 = edr_storage_queue_test_event_inventory_scans();
+      assert(m1.accounting_available && s1 == s0 + 1u);
+      edr_storage_queue_get_capacity_metrics(&m2);
+      assert(m2.accounting_available && edr_storage_queue_test_event_inventory_scans() == s1);
+      assert(m2.retained_nonpending_bytes == m1.retained_nonpending_bytes);
+      assert(m2.local_retention_unclassified_rows == m1.local_retention_unclassified_rows);
+      /* External commit must invalidate via PRAGMA data_version. */
+      char *ext_err = NULL;
+      int ext_rc = sqlite3_exec(
+          qdb,
+          "INSERT INTO event_queue(batch_id,payload,status,created_at,severity,retention_class,retention_policy_version)"
+          " VALUES('ext-inv',X'01020304','dead_letter',1,0,0,0);",
+          NULL, NULL, &ext_err);
+      if (ext_rc != SQLITE_OK) {
+        fprintf(stderr, "ext insert failed rc=%d err=%s\n", ext_rc, ext_err ? ext_err : "");
+      }
+      sqlite3_free(ext_err);
+      assert(ext_rc == SQLITE_OK);
+      edr_storage_queue_get_capacity_metrics(&m3);
+      assert(m3.accounting_available && edr_storage_queue_test_event_inventory_scans() == s1 + 1u);
+      assert(m3.retained_nonpending_bytes > m1.retained_nonpending_bytes);
+      sqlite3_close(qdb);
+      edr_storage_queue_close();
+      /* Reopen must invalidate via open_epoch even if handle pointer is reused. */
+      assert(edr_storage_queue_open(qvac_path) == EDR_OK);
+      edr_storage_queue_get_capacity_metrics(&m4);
+      assert(m4.accounting_available && edr_storage_queue_test_event_inventory_scans() == s1 + 2u);
+      assert(m4.retained_nonpending_bytes == m3.retained_nonpending_bytes);
+      edr_storage_queue_close();
+      (void)remove(qvac_path);
+    }
   }
   return 0;
 }
