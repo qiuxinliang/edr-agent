@@ -62,11 +62,12 @@ class WindowsReleaseWorkflowTests(unittest.TestCase):
                          '"-DEDR_WINDOWS_TARGET_ARCH=$env:EDR_RELEASE_ARCH"',
                          '"-DEDR_PCRE2_PRODUCER_TARGET=windows/$env:EDR_RELEASE_ARCH"',
                          'Write-HeadlessInstallerManifest.ps1',
+                         'write_windows_package_capabilities.ps1',
                          'stage_msvc_runtime_dlls_build_release.ps1 -Architecture $env:EDR_RELEASE_ARCH',
                          '-TargetArch $env:EDR_RELEASE_ARCH',
                          '-MaxAttempts 6 -InitialBackoffSeconds 30'):
             self.assertIn(consumer, build)
-        self.assertEqual(build.count('-TargetArch $env:EDR_RELEASE_ARCH'), 2)
+        self.assertEqual(build.count('-TargetArch $env:EDR_RELEASE_ARCH'), 3)
         # Reuse the release owner's PE closure and architecture-dependent gates.
         for start, end in (
                 ('$runtimePeFiles = @(Get-ChildItem -LiteralPath $outDir -File', '          foreach ($p in @(\n'),

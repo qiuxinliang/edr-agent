@@ -650,6 +650,15 @@ jobs:
           Copy-Item -LiteralPath $setupArchSrc -Destination ($setupDest + ".arch") -Force
           $null = $items.Add($setupDest)
 
+          $packageCapabilitiesPath = Join-Path $env:GITHUB_WORKSPACE 'package-capabilities.json'
+          & '.\scripts\write_windows_package_capabilities.ps1' `
+            -OutputPath $packageCapabilitiesPath `
+            -TargetArch $env:EDR_RELEASE_ARCH `
+            -SignatureStatus 'unsigned'
+          if (-not $?) { throw 'package capabilities generation failed' }
+          if (-not (Test-Path -LiteralPath $packageCapabilitiesPath -PathType Leaf)) { throw 'missing package-capabilities.json' }
+          $null = $items.Add($packageCapabilitiesPath)
+
           $agentBinarySha256 = (Get-FileHash -LiteralPath (Join-Path $outDir "FDSensor.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
           $runtimeIdentitySha256 = (Get-FileHash -LiteralPath $nativeIntegrityPath -Algorithm SHA256).Hash.ToLowerInvariant()
           $manifestDest = Join-Path $env:GITHUB_WORKSPACE 'full-installer-manifest.json'
