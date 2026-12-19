@@ -386,7 +386,10 @@ int main(void) {
     "{\"registry_path\":\"HKEY_CURRENT_USER\"}",
     "{\"file_sha256\":\"ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789\"}",
     "{\"process_name\":\"powershell\",\"registry_path\":\"\",\"registry_mode\":\"\"}",
-    "{\"process_cmdline\":\"literal \\\\u0000 text\"}"
+    "{\"process_cmdline\":\"literal \\\\u0000 text\"}",
+    "{\"persist_name\":\"launch\",\"guardrail_profile\":\"STRICT\"}",
+    "{\"driver_name\":\"vboxdrv.sys\",\"driver_sha256\":\"ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789\"}",
+    "{\"artifact_source\":\"runmru\",\"artifact_value\":\"mshta\"}"
   };
   for (size_t i = 0; i < COUNT_OF(valid_rtq); i++) {
     if (!validate("rtq_execute", valid_rtq[i], reason, sizeof(reason))) {
@@ -394,6 +397,14 @@ int main(void) {
       return 1;
     }
   }
+  require_true(!validate("rtq_execute", "{\"persist_name\":\"x\",\"guardrail_profile\":\"TURBO\"}", reason, sizeof(reason)),
+               "reject invalid guardrail_profile");
+  require_true(!validate("rtq_execute", "{\"persist_name\":\"x\",\"driver_name\":\"y\"}", reason, sizeof(reason)),
+               "reject mixed persistence and kernel_driver collectors");
+  require_true(!validate("rtq_execute", "{\"driver_sha256\":\"nothex\"}", reason, sizeof(reason)),
+               "reject invalid driver_sha256");
+  require_true(!validate("rtq_execute", "{\"artifact_source\":\"prefetch\"}", reason, sizeof(reason)),
+               "reject unsupported artifact_source");
   test_cached_query_identity();
   require_true(validate("velo_query", "{\"scope\":\"inspect_process\",\"pid\":42,\"limit\":100,\"backend\":\"local_collector\",\"provider_requested\":\"auto\",\"fallback_reason\":\"\",\"initiated_by\":\"operator\"}", reason, sizeof(reason)),
                "current backend velo payload satisfies strict contract");

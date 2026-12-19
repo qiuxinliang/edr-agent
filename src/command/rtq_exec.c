@@ -116,6 +116,22 @@ typedef struct rtq_filter {
     int has_script;
     char script_content[1024];
     char script_engine[64];
+
+    int has_persistence;
+    char persist_name[260];
+    char persist_path[520];
+    char persist_type[64];
+
+    int has_kernel_driver;
+    char driver_name[260];
+    char driver_path[520];
+    char driver_sha256[65];
+
+    int has_artifact;
+    char artifact_source[32];
+    char artifact_value[520];
+
+    int guardrail_strict;
 } rtq_filter;
 
 #ifdef _WIN32
@@ -141,6 +157,8 @@ static int rtq_cancelled(const rtq_filter *f) {
 static int rtq_sampler_cancel_check(void *user) {
     return rtq_cancelled((const rtq_filter *)user);
 }
+
+static int str_contains_icase(const char *haystack, const char *needle);
 
 static int parse_rtq_filter(const uint8_t *pl, size_t len, rtq_filter *f) {
     (void)pl; (void)len;
@@ -259,8 +277,57 @@ static int parse_rtq_filter(const uint8_t *pl, size_t len, rtq_filter *f) {
             snprintf(f->script_engine, sizeof(f->script_engine), "%s", v);
         }
     }
+    {
+        char v[260] = {0};
+        edr_parse_json_string(pl, len, "persist_name", v, sizeof(v));
+        if (v[0]) { f->has_persistence = 1; snprintf(f->persist_name, sizeof(f->persist_name), "%s", v); }
+    }
+    {
+        char v[520] = {0};
+        edr_parse_json_string(pl, len, "persist_path", v, sizeof(v));
+        if (v[0]) { f->has_persistence = 1; snprintf(f->persist_path, sizeof(f->persist_path), "%s", v); }
+    }
+    {
+        char v[64] = {0};
+        edr_parse_json_string(pl, len, "persist_type", v, sizeof(v));
+        if (v[0]) { f->has_persistence = 1; snprintf(f->persist_type, sizeof(f->persist_type), "%s", v); }
+    }
+    {
+        char v[260] = {0};
+        edr_parse_json_string(pl, len, "driver_name", v, sizeof(v));
+        if (v[0]) { f->has_kernel_driver = 1; snprintf(f->driver_name, sizeof(f->driver_name), "%s", v); }
+    }
+    {
+        char v[520] = {0};
+        edr_parse_json_string(pl, len, "driver_path", v, sizeof(v));
+        if (v[0]) { f->has_kernel_driver = 1; snprintf(f->driver_path, sizeof(f->driver_path), "%s", v); }
+    }
+    {
+        char v[65] = {0};
+        edr_parse_json_string(pl, len, "driver_sha256", v, sizeof(v));
+        if (v[0]) { f->has_kernel_driver = 1; snprintf(f->driver_sha256, sizeof(f->driver_sha256), "%s", v); }
+    }
+    {
+        char v[32] = {0};
+        edr_parse_json_string(pl, len, "artifact_source", v, sizeof(v));
+        if (v[0]) { f->has_artifact = 1; snprintf(f->artifact_source, sizeof(f->artifact_source), "%s", v); }
+    }
+    {
+        char v[520] = {0};
+        edr_parse_json_string(pl, len, "artifact_value", v, sizeof(v));
+        if (v[0]) { f->has_artifact = 1; snprintf(f->artifact_value, sizeof(f->artifact_value), "%s", v); }
+    }
+    {
+        char v[16] = {0};
+        edr_parse_json_string(pl, len, "guardrail_profile", v, sizeof(v));
+        if (v[0] && str_contains_icase(v, "STRICT")) {
+            f->guardrail_strict = 1;
+        }
+    }
 
-    return (f->has_process || f->has_network || f->has_file || f->has_registry || f->has_eventlog || f->has_script) ? 0 : -1;
+    return (f->has_process || f->has_network || f->has_file || f->has_registry ||
+            f->has_eventlog || f->has_script || f->has_persistence ||
+            f->has_kernel_driver || f->has_artifact) ? 0 : -1;
 }
 
 static int rtq_appendf(char *buf, int cap, int *offset, const char *fmt, ...) {
@@ -2040,6 +2107,251 @@ static int match_files_cache_first(rtq_filter *f, char *buf, int cap, int *offse
     return *total - before;
 }
 
+static int rtq_append_persistence_row(rtq_filter *f, const char *name, const char *path,
+                                      const char *ptype, long long size, const char *note,
+                                      char *buf, int cap, int *offset, int *total, int *truncated) {
+    if (f->persist_name[0] && !str_contains_icase(name, f->persist_name)) return 0;
+    if (f->persist_path[0] && !str_contains_icase(path, f->persist_path)) return 0;
+    if (f->persist_type[0] && !str_contains_icase(ptype, f->persist_type)) return 0;
+    if (*total >= RTQ_MAX_RESULTS) { *truncated = 1; return 0; }
+    int saved = *offset;
+    if (*total > 0 && !rtq_appendf(buf, cap, offset, ",\n")) { *offset = saved; buf[saved] = '\0'; *truncated = 1; return 0; }
+    int ok = rtq_appendf(buf, cap, offset, "{\"type\":\"persistence\",\"name\":\"") &&
+             append_json_escaped(buf, cap, offset, name) &&
+             rtq_appendf(buf, cap, offset, "\",\"path\":\"") &&
+             append_json_escaped(buf, cap, offset, path) &&
+             rtq_appendf(buf, cap, offset, "\",\"persist_type\":\"") &&
+             append_json_escaped(buf, cap, offset, ptype) &&
+             rtq_appendf(buf, cap, offset, "\",\"size\":%lld,\"suspicious_note\":\"", size) &&
+             append_json_escaped(buf, cap, offset, note ? note : "") &&
+             rtq_appendf(buf, cap, offset, "\"}");
+    if (!ok) { *offset = saved; buf[saved] = '\0'; *truncated = 1; return 0; }
+    (*total)++;
+    return 1;
+}
+
+#ifdef _WIN32
+static const char *rtq_driver_suspicious_note(const char *path, const char *name) {
+    if (str_contains_icase(path, "\\temp\\") || str_contains_icase(path, "\\users\\public\\") ||
+        str_contains_icase(path, "\\appdata\\")) return "driver_in_writable_user_path";
+    size_t nlen = name ? strlen(name) : 0;
+    if (nlen >= 4 && !str_contains_icase(name + nlen - 4, ".sys")) return "non_sys_extension";
+    return "";
+}
+
+static int rtq_artifact_is_suspicious(const char *value) {
+    return str_contains_icase(value, "mshta") || str_contains_icase(value, "powershell") ||
+           str_contains_icase(value, "cmd.exe") || str_contains_icase(value, "curl") ||
+           str_contains_icase(value, "http://") || str_contains_icase(value, "https://") ||
+           str_contains_icase(value, "\\\\");
+}
+
+static int match_persistence(rtq_filter *f, char *buf, int cap, int *offset, int *total,
+                             rtq_errors *errs, int *truncated) {
+    static const struct { HKEY root; const wchar_t *subkey; const char *label; } keys[] = {
+        { HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", "hklm_run" },
+        { HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce", "hklm_runonce" },
+        { HKEY_CURRENT_USER,  L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", "hkcu_run" },
+        { HKEY_CURRENT_USER,  L"Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce", "hkcu_runonce" },
+    };
+    int before = *total;
+    for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
+        if (rtq_cancelled(f) || *truncated) break;
+        HKEY h = NULL;
+        LONG rc = RegOpenKeyExW(keys[k].root, keys[k].subkey, 0, KEY_READ, &h);
+        if (rc != ERROR_SUCCESS) {
+            if (rc == ERROR_ACCESS_DENIED) {
+                rtq_error_append(errs, "persistence", "partial_access", "autorun key access denied", 0);
+            }
+            continue;
+        }
+        for (DWORD idx = 0; idx < 256 && !rtq_cancelled(f) && !*truncated; idx++) {
+            WCHAR vname[260];
+            DWORD vname_len = 260;
+            BYTE vdata[1024];
+            DWORD vdata_len = sizeof(vdata);
+            DWORD vtype = 0;
+            LONG er = RegEnumValueW(h, idx, vname, &vname_len, NULL, &vtype, vdata, &vdata_len);
+            if (er == ERROR_NO_MORE_ITEMS) break;
+            if (er != ERROR_SUCCESS) continue;
+            char name[260] = {0}, val[520] = {0};
+            if (!wide_to_utf8_str(vname, name, sizeof(name))) continue;
+            if (vtype == REG_SZ || vtype == REG_EXPAND_SZ) {
+                vdata[sizeof(vdata) - 2] = 0;
+                vdata[sizeof(vdata) - 1] = 0;
+                (void)wide_to_utf8_str((LPCWSTR)vdata, val, sizeof(val));
+            }
+            const char *note = (str_contains_icase(val, "\\temp\\") || str_contains_icase(val, "\\appdata\\") ||
+                                str_contains_icase(val, "powershell") || str_contains_icase(val, "mshta"))
+                               ? "suspicious_autorun_target" : "";
+            (void)rtq_append_persistence_row(f, name, val[0] ? val : "(non-string)", keys[k].label,
+                                             (long long)vdata_len, note, buf, cap, offset, total, truncated);
+        }
+        RegCloseKey(h);
+    }
+    return *total - before;
+}
+
+static int match_kernel_drivers(rtq_filter *f, char *buf, int cap, int *offset, int *total,
+                                rtq_errors *errs, int *truncated) {
+    LPVOID drivers[512];
+    DWORD needed = 0;
+    if (!EnumDeviceDrivers(drivers, sizeof(drivers), &needed)) {
+        rtq_error_append(errs, "kernel_driver", "enumeration_failed", "EnumDeviceDrivers failed", 1);
+        return 0;
+    }
+    DWORD count = needed / (DWORD)sizeof(drivers[0]);
+    if (count > 512) count = 512;
+    int before = *total;
+    for (DWORD i = 0; i < count && !rtq_cancelled(f) && !*truncated; i++) {
+        WCHAR wname[260] = {0}, wpath[520] = {0};
+        if (!GetDeviceDriverBaseNameW(drivers[i], wname, 260)) continue;
+        (void)GetDeviceDriverFileNameW(drivers[i], wpath, 520);
+        char name[260] = {0}, path[520] = {0}, sha[65] = {0};
+        if (!wide_to_utf8_str(wname, name, sizeof(name))) continue;
+        (void)wide_to_utf8_str(wpath, path, sizeof(path));
+        if (f->driver_name[0] && !str_contains_icase(name, f->driver_name)) continue;
+        if (f->driver_path[0] && !str_contains_icase(path, f->driver_path)) continue;
+        if (f->driver_sha256[0]) {
+            char norm[520];
+            snprintf(norm, sizeof(norm), "%s", path);
+            if (!strncmp(norm, "\\SystemRoot\\", 12)) {
+                char sysroot[260] = {0};
+                if (GetWindowsDirectoryA(sysroot, sizeof(sysroot)) > 0) {
+                    char full[520];
+                    snprintf(full, sizeof(full), "%s\\%s", sysroot, path + 12);
+                    snprintf(norm, sizeof(norm), "%s", full);
+                }
+            }
+            if (hash_file_if_needed(f, norm, f->driver_sha256, sha) != 1) continue;
+        }
+        const char *note = rtq_driver_suspicious_note(path, name);
+        if (*total >= RTQ_MAX_RESULTS) { *truncated = 1; break; }
+        int saved = *offset;
+        if (*total > 0 && !rtq_appendf(buf, cap, offset, ",\n")) { *offset = saved; buf[saved] = '\0'; *truncated = 1; break; }
+        int ok = rtq_appendf(buf, cap, offset, "{\"type\":\"driver\",\"name\":\"") &&
+                 append_json_escaped(buf, cap, offset, name) &&
+                 rtq_appendf(buf, cap, offset, "\",\"path\":\"") &&
+                 append_json_escaped(buf, cap, offset, path) &&
+                 rtq_appendf(buf, cap, offset, "\",\"sha256\":\"") &&
+                 append_json_escaped(buf, cap, offset, sha) &&
+                 rtq_appendf(buf, cap, offset, "\",\"suspicious_note\":\"") &&
+                 append_json_escaped(buf, cap, offset, note) &&
+                 rtq_appendf(buf, cap, offset, "\"}");
+        if (!ok) { *offset = saved; buf[saved] = '\0'; *truncated = 1; break; }
+        (*total)++;
+    }
+    return *total - before;
+}
+
+static int match_artifacts(rtq_filter *f, char *buf, int cap, int *offset, int *total,
+                           rtq_errors *errs, int *truncated) {
+    static const struct { const wchar_t *subkey; const char *source; } keys[] = {
+        { L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\RunMRU", "runmru" },
+        { L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\TypedPaths", "typedpaths" },
+    };
+    int before = *total;
+    for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
+        if (f->artifact_source[0] && !str_contains_icase(f->artifact_source, "all") &&
+            !str_contains_icase(f->artifact_source, keys[k].source)) continue;
+        if (rtq_cancelled(f) || *truncated) break;
+        HKEY h = NULL;
+        LONG rc = RegOpenKeyExW(HKEY_CURRENT_USER, keys[k].subkey, 0, KEY_READ, &h);
+        if (rc != ERROR_SUCCESS) {
+            if (rc == ERROR_ACCESS_DENIED) {
+                rtq_error_append(errs, "artifact", "access_denied", "artifact key access denied", 0);
+            }
+            continue;
+        }
+        for (DWORD idx = 0; idx < 256 && !rtq_cancelled(f) && !*truncated; idx++) {
+            WCHAR vname[128];
+            DWORD vname_len = 128;
+            BYTE vdata[1024];
+            DWORD vdata_len = sizeof(vdata);
+            DWORD vtype = 0;
+            LONG er = RegEnumValueW(h, idx, vname, &vname_len, NULL, &vtype, vdata, &vdata_len);
+            if (er == ERROR_NO_MORE_ITEMS) break;
+            if (er != ERROR_SUCCESS || (vtype != REG_SZ && vtype != REG_EXPAND_SZ)) continue;
+            vdata[sizeof(vdata) - 2] = 0;
+            vdata[sizeof(vdata) - 1] = 0;
+            char name[128] = {0}, val[520] = {0};
+            if (!wide_to_utf8_str(vname, name, sizeof(name))) continue;
+            if (!wide_to_utf8_str((LPCWSTR)vdata, val, sizeof(val))) continue;
+            if (f->artifact_value[0] && !str_contains_icase(val, f->artifact_value)) continue;
+            if (*total >= RTQ_MAX_RESULTS) { *truncated = 1; break; }
+            int saved = *offset;
+            if (*total > 0 && !rtq_appendf(buf, cap, offset, ",\n")) { *offset = saved; buf[saved] = '\0'; *truncated = 1; break; }
+            int ok = rtq_appendf(buf, cap, offset, "{\"type\":\"artifact\",\"source\":\"") &&
+                     append_json_escaped(buf, cap, offset, keys[k].source) &&
+                     rtq_appendf(buf, cap, offset, "\",\"value_name\":\"") &&
+                     append_json_escaped(buf, cap, offset, name) &&
+                     rtq_appendf(buf, cap, offset, "\",\"raw_value\":\"") &&
+                     append_json_escaped(buf, cap, offset, val) &&
+                     rtq_appendf(buf, cap, offset, "\",\"suspicious\":%s}",
+                                 rtq_artifact_is_suspicious(val) ? "true" : "false");
+            if (!ok) { *offset = saved; buf[saved] = '\0'; *truncated = 1; break; }
+            (*total)++;
+        }
+        RegCloseKey(h);
+    }
+    return *total - before;
+}
+#else
+static void rtq_scan_persistence_dir(rtq_filter *f, const char *dir_path, const char *ptype,
+                                     int *scanned, char *buf, int cap, int *offset, int *total,
+                                     int *truncated) {
+    DIR *dp = opendir(dir_path);
+    if (!dp) return;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL && !rtq_cancelled(f) && !*truncated) {
+        if (de->d_name[0] == '.') continue;
+        if (++(*scanned) > RTQ_FILE_SCAN_MAX) { *truncated = 1; break; }
+        char full[520];
+        int n = snprintf(full, sizeof(full), "%s/%s", dir_path, de->d_name);
+        if (n < 0 || (size_t)n >= sizeof(full)) continue;
+        struct stat st;
+        if (lstat(full, &st) != 0) continue;
+        const char *note = (str_contains_icase(full, "/tmp/") || str_contains_icase(full, "/users/shared/"))
+                           ? "suspicious_persist_path" : "";
+        (void)rtq_append_persistence_row(f, de->d_name, full, ptype, (long long)st.st_size,
+                                         note, buf, cap, offset, total, truncated);
+    }
+    closedir(dp);
+}
+
+static int match_persistence(rtq_filter *f, char *buf, int cap, int *offset, int *total,
+                             rtq_errors *errs, int *truncated) {
+    (void)errs;
+    int before = *total;
+    int scanned = 0;
+#ifdef __APPLE__
+    rtq_scan_persistence_dir(f, "/Library/LaunchDaemons", "launch_daemon", &scanned, buf, cap, offset, total, truncated);
+    rtq_scan_persistence_dir(f, "/Library/LaunchAgents", "launch_agent", &scanned, buf, cap, offset, total, truncated);
+    const char *home = getenv("HOME");
+    if (home && home[0]) {
+        char user_agents[520];
+        int n = snprintf(user_agents, sizeof(user_agents), "%s/Library/LaunchAgents", home);
+        if (n > 0 && (size_t)n < sizeof(user_agents)) {
+            rtq_scan_persistence_dir(f, user_agents, "user_launch_agent", &scanned, buf, cap, offset, total, truncated);
+        }
+    }
+#else
+    rtq_scan_persistence_dir(f, "/etc/cron.d", "cron", &scanned, buf, cap, offset, total, truncated);
+    rtq_scan_persistence_dir(f, "/etc/systemd/system", "systemd_unit", &scanned, buf, cap, offset, total, truncated);
+    struct stat st;
+    if (stat("/etc/ld.so.preload", &st) == 0 && st.st_size > 0) {
+        (void)rtq_append_persistence_row(f, "ld.so.preload", "/etc/ld.so.preload", "ld_preload",
+                                         (long long)st.st_size, "ld_preload_present",
+                                         buf, cap, offset, total, truncated);
+    }
+#endif
+    if (scanned > RTQ_FILE_SCAN_MAX) {
+        rtq_error_append(errs, "persistence", "scan_limit", "persistence scan item limit reached", 0);
+    }
+    return *total - before;
+}
+#endif
+
 static uint64_t rtq_now_ms(void) {
 #ifdef _WIN32
     return (uint64_t)GetTickCount64();
@@ -2118,6 +2430,9 @@ void edr_response_rtq_execute(const char *cmd_id, const uint8_t *pl,
     int has_file = filter.has_file;
     int has_registry = filter.has_registry;
     int has_eventlog = filter.has_eventlog;
+    int has_persistence = filter.has_persistence;
+    int has_driver = filter.has_kernel_driver;
+    int has_artifact = filter.has_artifact;
     char eventlog_meta[4096];
     int eventlog_meta_len = eventlog_batch_metadata(&filter, eventlog_meta, (int)sizeof(eventlog_meta));
     if (eventlog_meta_len < 0 || eventlog_meta_len >= RTQ_COLLECTOR_RESULT_CAP) {
@@ -2129,6 +2444,7 @@ void edr_response_rtq_execute(const char *cmd_id, const uint8_t *pl,
     }
 #ifdef _WIN32
     filter.process_batch_enabled = has_proc && !has_net && !has_file && !has_registry && !has_eventlog &&
+        !has_persistence && !has_driver && !has_artifact &&
         (filter.process_pid_max <= 0 || filter.process_pid_max >= (filter.process_pid_min > 0 ? filter.process_pid_min : 1));
 #endif
     const int collector_result_cap = RTQ_COLLECTOR_RESULT_CAP - eventlog_meta_len -
@@ -2137,7 +2453,7 @@ void edr_response_rtq_execute(const char *cmd_id, const uint8_t *pl,
     rtq_errors errors;
     rtq_error_init(&errors);
     const uint64_t rtq_start_ms = rtq_now_ms();
-    const int rtq_cpu_cap_pct = edr_rtq_core_aware_cpu_cap_pct(rtq_logical_cores(), 0);
+    const int rtq_cpu_cap_pct = edr_rtq_core_aware_cpu_cap_pct(rtq_logical_cores(), filter.guardrail_strict);
 
     (void)rtq_appendf(result, RTQ_MAX_RESULT_STR, &offset, "{\"results\":[\n");
 
@@ -2167,6 +2483,21 @@ void edr_response_rtq_execute(const char *cmd_id, const uint8_t *pl,
                              &errors, &output_truncated);
     }
     if (rtq_cancelled(&filter)) goto cancelled;
+    if (has_persistence) {
+        (void)match_persistence(&filter, result, collector_result_cap, &offset, &total,
+                                &errors, &output_truncated);
+    }
+    if (rtq_cancelled(&filter)) goto cancelled;
+    if (has_driver) {
+        (void)match_kernel_drivers(&filter, result, collector_result_cap, &offset, &total,
+                                   &errors, &output_truncated);
+    }
+    if (rtq_cancelled(&filter)) goto cancelled;
+    if (has_artifact) {
+        (void)match_artifacts(&filter, result, collector_result_cap, &offset, &total,
+                              &errors, &output_truncated);
+    }
+    if (rtq_cancelled(&filter)) goto cancelled;
 #else
     if (has_proc) {
         (void)match_processes(&filter, result, collector_result_cap, &offset, &total,
@@ -2183,6 +2514,19 @@ void edr_response_rtq_execute(const char *cmd_id, const uint8_t *pl,
                                       &total, &errors, &output_truncated);
     }
     if (rtq_cancelled(&filter)) goto cancelled;
+    if (has_persistence) {
+        (void)match_persistence(&filter, result, collector_result_cap, &offset, &total,
+                                &errors, &output_truncated);
+    }
+    if (rtq_cancelled(&filter)) goto cancelled;
+    if (has_driver) {
+        rtq_error_append(&errors, "kernel_driver", "platform_unsupported",
+                         "kernel_driver user-mode enumeration is only available on Windows", 0);
+    }
+    if (has_artifact) {
+        rtq_error_append(&errors, "artifact", "platform_unsupported",
+                         "RunMRU/TypedPaths artifacts are only available on Windows", 0);
+    }
     if (has_registry) {
         rtq_error_append(&errors, "registry", "platform_unsupported",
                          "registry collector is only available on Windows", 0);
@@ -2220,16 +2564,18 @@ void edr_response_rtq_execute(const char *cmd_id, const uint8_t *pl,
                            : (filter.file_path[0] ? "path_scan" : "bounded_default_roots");
     const uint64_t rtq_elapsed_ms = rtq_now_ms() >= rtq_start_ms ? (rtq_now_ms() - rtq_start_ms) : 0u;
     const uint64_t rtq_rss_mb = rtq_current_rss_mb();
+    const unsigned rtq_mem_limit_mb = filter.guardrail_strict ? EDR_RTQ_GUARDRAIL_STRICT_MEM_MB : EDR_RTQ_GUARDRAIL_STD_MEM_MB;
     const edr_rtq_guardrail_state rtq_guard_state =
-        edr_rtq_eval_guardrail(rtq_rss_mb, (int)(rtq_elapsed_ms / 1000u), 0);
+        edr_rtq_eval_guardrail(rtq_rss_mb, (int)(rtq_elapsed_ms / 1000u), filter.guardrail_strict);
     if (rtq_guard_state == EDR_RTQ_GUARD_WATCHDOG_KILLED) {
         rtq_error_append(&errors, "watchdog", "watchdog_killed",
                          "RTQ resource guardrail exceeded; results may be incomplete", 0);
     }
-    char guardrail_meta[192];
+    char guardrail_meta[224];
     int gm_len = snprintf(guardrail_meta, sizeof(guardrail_meta),
-        "\"guardrail\":{\"cpu_cap_pct\":%d,\"mem_limit_mb\":%u,\"rss_mb\":%llu,\"elapsed_ms\":%llu,\"state\":\"%s\"},",
-        rtq_cpu_cap_pct, (unsigned)EDR_RTQ_GUARDRAIL_STD_MEM_MB,
+        "\"guardrail\":{\"profile\":\"%s\",\"cpu_cap_pct\":%d,\"mem_limit_mb\":%u,\"rss_mb\":%llu,\"elapsed_ms\":%llu,\"state\":\"%s\"},",
+        filter.guardrail_strict ? "STRICT" : "STANDARD",
+        rtq_cpu_cap_pct, rtq_mem_limit_mb,
         (unsigned long long)rtq_rss_mb, (unsigned long long)rtq_elapsed_ms,
         edr_rtq_guardrail_state_name(rtq_guard_state));
     if (gm_len < 0 || (size_t)gm_len >= sizeof(guardrail_meta)) {

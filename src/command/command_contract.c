@@ -211,6 +211,15 @@ static const CommandFieldRule k_rtq_rules[] = {
     RULE("eventlog_query", FIELD_STRING, 0, 0, 0, 511, 0),
     RULE("script_content", FIELD_STRING, 0, 0, 0, 1023, 0),
     RULE("script_engine", FIELD_STRING, 0, 0, 0, 63, 0),
+    RULE("guardrail_profile", FIELD_STRING, 0, 0, 0, 15, 0),
+    RULE("persist_name", FIELD_STRING, 0, 0, 0, 259, 0),
+    RULE("persist_path", FIELD_STRING, 0, 0, 0, 519, 0),
+    RULE("persist_type", FIELD_STRING, 0, 0, 0, 63, 0),
+    RULE("driver_name", FIELD_STRING, 0, 0, 0, 259, 0),
+    RULE("driver_path", FIELD_STRING, 0, 0, 0, 519, 0),
+    RULE("driver_sha256", FIELD_STRING, 0, 0, 0, 64, 0),
+    RULE("artifact_source", FIELD_STRING, 0, 0, 0, 31, 0),
+    RULE("artifact_value", FIELD_STRING, 0, 0, 0, 519, 0),
 };
 
 static const CommandFieldRule k_cached_query_rules[] = {
@@ -567,6 +576,13 @@ static int validate_rtq_semantics(const cJSON *root, char *reason, size_t reason
   int collector = 0;
   for (const cJSON *item = root->child; item; item = item->next) {
     if (!find_rule(k_rtq_rules, COUNT_OF(k_rtq_rules), item->string)) continue;
+    if (!strcmp(item->string, "guardrail_profile")) {
+      const char *gp = cJSON_IsString(item) && item->valuestring ? item->valuestring : "";
+      if (*gp && !contract_equals_icase(gp, "STANDARD") && !contract_equals_icase(gp, "STRICT")) {
+        return contract_fail(reason, reason_cap, "guardrail_profile must be STANDARD or STRICT");
+      }
+      continue;
+    }
     int active = 0;
     if (cJSON_IsString(item) && item->valuestring && item->valuestring[0]) {
       const char *p = item->valuestring;
@@ -580,7 +596,10 @@ static int validate_rtq_semantics(const cJSON *root, char *reason, size_t reason
     int source = !strncmp(item->string, "process_", 8u) || !strncmp(item->string, "script_", 7u) ? 1 :
                  !strncmp(item->string, "network_", 8u) ? 2 :
                  !strncmp(item->string, "file_", 5u) ? 3 :
-                 !strncmp(item->string, "registry_", 9u) ? 4 : 5;
+                 !strncmp(item->string, "registry_", 9u) ? 4 :
+                 !strncmp(item->string, "eventlog_", 9u) ? 5 :
+                 !strncmp(item->string, "persist_", 8u) ? 6 :
+                 !strncmp(item->string, "driver_", 7u) ? 7 : 8;
     if (collector && collector != source) {
       return contract_fail(reason, reason_cap, "mixed RTQ collectors cannot be combined with AND; run separate queries");
     }
@@ -619,6 +638,14 @@ static int validate_rtq_semantics(const cJSON *root, char *reason, size_t reason
   const char *sha = contract_string(root, "file_sha256");
   if (*sha && (strlen(sha) != 64u || strspn(sha, "0123456789abcdefABCDEF") != 64u)) {
     return contract_fail(reason, reason_cap, "file_sha256 must contain 64 hex characters");
+  }
+  const char *drv_sha = contract_string(root, "driver_sha256");
+  if (*drv_sha && (strlen(drv_sha) != 64u || strspn(drv_sha, "0123456789abcdefABCDEF") != 64u)) {
+    return contract_fail(reason, reason_cap, "driver_sha256 must contain 64 hex characters");
+  }
+  const char *art_src = contract_string(root, "artifact_source");
+  if (*art_src && !contract_equals_icase(art_src, "runmru") && !contract_equals_icase(art_src, "typedpaths") && !contract_equals_icase(art_src, "all")) {
+    return contract_fail(reason, reason_cap, "artifact_source must be runmru, typedpaths, or all");
   }
   const char *content = contract_string(root, "script_content");
   const char *cmdline = contract_string(root, "process_cmdline");

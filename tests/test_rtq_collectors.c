@@ -996,6 +996,39 @@ static void windows_ipv6_test(void) {
 }
 #endif
 
+#ifndef _WIN32
+static void posix_user_mode_domains_and_guardrail_profile_tests(void) {
+  reset_boundaries();
+  cJSON *req = cJSON_CreateObject(); CHECK(req);
+  CHECK(cJSON_AddStringToObject(req, "persist_type", "launch_daemon"));
+  CHECK(cJSON_AddStringToObject(req, "guardrail_profile", "STRICT"));
+  cJSON *res = collect(req);
+  const cJSON *meta = member(res, "meta");
+  const cJSON *guard = member(meta, "guardrail");
+  CHECK(guard && cJSON_IsObject(guard));
+  CHECK(!strcmp(text(guard, "profile"), "STRICT"));
+  CHECK(member(guard, "mem_limit_mb") && member(guard, "mem_limit_mb")->valueint == 100);
+  CHECK(member(res, "results") && cJSON_IsArray(member(res, "results")));
+  cJSON_Delete(res); cJSON_Delete(req);
+
+  /* Test non-Windows explicit platform_unsupported for kernel_driver and artifact. */
+  reset_boundaries();
+  req = cJSON_CreateObject(); CHECK(req);
+  CHECK(cJSON_AddStringToObject(req, "driver_name", "vboxdrv"));
+  res = collect(req);
+  CHECK(has_diagnostic(res, "platform_unsupported", "error"));
+  cJSON_Delete(res); cJSON_Delete(req);
+
+  reset_boundaries();
+  req = cJSON_CreateObject(); CHECK(req);
+  CHECK(cJSON_AddStringToObject(req, "artifact_source", "runmru"));
+  res = collect(req);
+  CHECK(has_diagnostic(res, "platform_unsupported", "error"));
+  cJSON_Delete(res); cJSON_Delete(req);
+  puts("PASS: POSIX persistence, STRICT guardrail profile, and explicit platform_unsupported diagnostics");
+}
+#endif
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
   if (argc == 2 && !strcmp(argv[1], "--rtq-fixture-child")) { Sleep(15000); return 0; }
@@ -1005,7 +1038,7 @@ int main(int argc, char **argv) {
   char root[520]; fixture_root(root);
   file_semantics_tests(root); file_boundary_tests(root); diagnostic_and_cache_budget_tests(); complete_row_and_cancellation_tests(root); eventlog_batch_budget_tests(); process_batch_budget_tests(); escaped_string_tests();
 #ifndef _WIN32
-  process_field_tests(); process_capacity_tests(); sampler_tests();
+  process_field_tests(); process_capacity_tests(); sampler_tests(); posix_user_mode_domains_and_guardrail_profile_tests();
   puts("SKIP: Windows native process, event metadata, System events, registry and IPv6 branches require a Windows test host");
 #else
   windows_process_batch_tests(); windows_process_fields_test(); windows_unicode_process_test(root); windows_event_metadata_tests(); windows_system_event_test(); windows_registry_tests(); windows_ipv6_test();

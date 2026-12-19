@@ -82,8 +82,10 @@ static inline int edr_rtq_network_state_supported(const char *input) {
 #define EDR_RTQ_GUARDRAIL_STRICT_IOPS         50u
 #define EDR_RTQ_GUARDRAIL_STRICT_TIMEOUT_SEC  30
 
-/* Planned Phase 2 adversarial domain identifiers (metadata contract only). */
+/* User-mode adversarial domain identifiers (driver-free). */
 #define EDR_RTQ_DOMAIN_KERNEL_DRIVER          "kernel_driver"
+#define EDR_RTQ_DOMAIN_PERSISTENCE            "persistence"
+#define EDR_RTQ_DOMAIN_ARTIFACT               "artifact"
 #define EDR_RTQ_DOMAIN_ARTIFACT_RUNMRU        "artifact_runmru"
 #define EDR_RTQ_DOMAIN_ARTIFACT_TYPEDPATHS    "artifact_typedpaths"
 #define EDR_RTQ_DOMAIN_MEMORY_REGION          "memory_region"
