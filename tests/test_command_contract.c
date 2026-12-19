@@ -389,7 +389,8 @@ int main(void) {
     "{\"process_cmdline\":\"literal \\\\u0000 text\"}",
     "{\"persist_name\":\"launch\",\"guardrail_profile\":\"STRICT\"}",
     "{\"driver_name\":\"vboxdrv.sys\",\"driver_sha256\":\"ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789\"}",
-    "{\"artifact_source\":\"runmru\",\"artifact_value\":\"mshta\"}"
+    "{\"artifact_source\":\"runmru\",\"artifact_value\":\"mshta\"}",
+    "{\"memory_protect\":\"RWX\",\"memory_process\":\"powershell\"}"
   };
   for (size_t i = 0; i < COUNT_OF(valid_rtq); i++) {
     if (!validate("rtq_execute", valid_rtq[i], reason, sizeof(reason))) {
@@ -405,6 +406,10 @@ int main(void) {
                "reject invalid driver_sha256");
   require_true(!validate("rtq_execute", "{\"artifact_source\":\"prefetch\"}", reason, sizeof(reason)),
                "reject unsupported artifact_source");
+  require_true(!validate("rtq_execute", "{\"memory_protect\":\"PAGE_NOACCESS\"}", reason, sizeof(reason)),
+               "reject unsupported memory_protect");
+  require_true(!validate("rtq_execute", "{\"memory_protect\":\"RWX\",\"driver_name\":\"x\"}", reason, sizeof(reason)),
+               "reject mixed memory_region and kernel_driver collectors");
   test_cached_query_identity();
   require_true(validate("velo_query", "{\"scope\":\"inspect_process\",\"pid\":42,\"limit\":100,\"backend\":\"local_collector\",\"provider_requested\":\"auto\",\"fallback_reason\":\"\",\"initiated_by\":\"operator\"}", reason, sizeof(reason)),
                "current backend velo payload satisfies strict contract");

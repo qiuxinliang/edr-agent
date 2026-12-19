@@ -1025,6 +1025,15 @@ static void posix_user_mode_domains_and_guardrail_profile_tests(void) {
   res = collect(req);
   CHECK(has_diagnostic(res, "platform_unsupported", "error"));
   cJSON_Delete(res); cJSON_Delete(req);
+
+#ifdef __APPLE__
+  reset_boundaries();
+  req = cJSON_CreateObject(); CHECK(req);
+  CHECK(cJSON_AddStringToObject(req, "memory_protect", "RWX"));
+  res = collect(req);
+  CHECK(has_diagnostic(res, "platform_unsupported", "error"));
+  cJSON_Delete(res); cJSON_Delete(req);
+#endif
   puts("PASS: POSIX persistence, STRICT guardrail profile, and explicit platform_unsupported diagnostics");
 }
 #endif

@@ -131,6 +131,11 @@ typedef struct rtq_filter {
     char artifact_source[32];
     char artifact_value[520];
 
+    int has_memory_region;
+    char memory_process[260];
+    char memory_protect[32];
+    int memory_pid;
+
     int guardrail_strict;
 } rtq_filter;
 
@@ -318,6 +323,22 @@ static int parse_rtq_filter(const uint8_t *pl, size_t len, rtq_filter *f) {
         if (v[0]) { f->has_artifact = 1; snprintf(f->artifact_value, sizeof(f->artifact_value), "%s", v); }
     }
     {
+        char v[260] = {0};
+        edr_parse_json_string(pl, len, "memory_process", v, sizeof(v));
+        if (v[0]) { f->has_memory_region = 1; snprintf(f->memory_process, sizeof(f->memory_process), "%s", v); }
+    }
+    {
+        char v[32] = {0};
+        edr_parse_json_string(pl, len, "memory_protect", v, sizeof(v));
+        if (v[0]) { f->has_memory_region = 1; snprintf(f->memory_protect, sizeof(f->memory_protect), "%s", v); }
+    }
+    {
+        int v = 0;
+        if (edr_parse_json_int(pl, len, "memory_pid", &v) && v > 0) {
+            f->has_memory_region = 1; f->memory_pid = v;
+        }
+    }
+    {
         char v[16] = {0};
         edr_parse_json_string(pl, len, "guardrail_profile", v, sizeof(v));
         if (v[0] && str_contains_icase(v, "STRICT")) {
@@ -327,7 +348,7 @@ static int parse_rtq_filter(const uint8_t *pl, size_t len, rtq_filter *f) {
 
     return (f->has_process || f->has_network || f->has_file || f->has_registry ||
             f->has_eventlog || f->has_script || f->has_persistence ||
-            f->has_kernel_driver || f->has_artifact) ? 0 : -1;
+            f->has_kernel_driver || f->has_artifact || f->has_memory_region) ? 0 : -1;
 }
 
 static int rtq_appendf(char *buf, int cap, int *offset, const char *fmt, ...) {
@@ -2352,6 +2373,176 @@ static int match_persistence(rtq_filter *f, char *buf, int cap, int *offset, int
 }
 #endif
 
+#if defined(_WIN32) || defined(__linux__)
+static int rtq_append_memory_region_row(rtq_filter *f, int pid, const char *proc_name,
+                                        const char *base_addr, unsigned long long size,
+                                        const char *alloc_type, const char *protect,
+                                        const char *backed_file,
+                                        char *buf, int cap, int *offset, int *total, int *truncated) {
+    if (*total >= RTQ_MAX_RESULTS) { *truncated = 1; return 0; }
+    (void)f;
+    int saved = *offset;
+    if (*total > 0 && !rtq_appendf(buf, cap, offset, ",\n")) { *offset = saved; buf[saved] = '\0'; *truncated = 1; return 0; }
+    int ok = rtq_appendf(buf, cap, offset, "{\"type\":\"memory_region\",\"pid\":%d,\"process_name\":\"", pid) &&
+             append_json_escaped(buf, cap, offset, proc_name) &&
+             rtq_appendf(buf, cap, offset, "\",\"base_addr\":\"") &&
+             append_json_escaped(buf, cap, offset, base_addr) &&
+             rtq_appendf(buf, cap, offset, "\",\"region_size\":%llu,\"alloc_type\":\"", size) &&
+             append_json_escaped(buf, cap, offset, alloc_type) &&
+             rtq_appendf(buf, cap, offset, "\",\"protect\":\"") &&
+             append_json_escaped(buf, cap, offset, protect) &&
+             rtq_appendf(buf, cap, offset, "\",\"backed_file\":\"") &&
+             append_json_escaped(buf, cap, offset, backed_file ? backed_file : "") &&
+             rtq_appendf(buf, cap, offset, "\"}");
+    if (!ok) { *offset = saved; buf[saved] = '\0'; *truncated = 1; return 0; }
+    (*total)++;
+    return 1;
+}
+#endif
+
+#ifdef _WIN32
+static const char *rtq_win_mem_protect_label(DWORD prot, const char *want) {
+    DWORD base = prot & 0xFFu;
+    int is_rwx = (base == PAGE_EXECUTE_READWRITE || base == PAGE_EXECUTE_WRITECOPY);
+    int is_rx = (base == PAGE_EXECUTE_READ);
+    if (is_rwx && (!want[0] || str_contains_icase(want, "RWX") || str_contains_icase(want, "ANY_EXEC"))) {
+        return base == PAGE_EXECUTE_WRITECOPY ? "PAGE_EXECUTE_WRITECOPY" : "PAGE_EXECUTE_READWRITE";
+    }
+    if (is_rx && (str_contains_icase(want, "ANY_EXEC") || (want[0] && str_contains_icase(want, "RX") && !str_contains_icase(want, "RWX")))) {
+        return "PAGE_EXECUTE_READ";
+    }
+    return NULL;
+}
+
+static int match_memory_regions(rtq_filter *f, char *buf, int cap, int *offset, int *total,
+                                rtq_errors *errs, int *truncated) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) {
+        rtq_error_append(errs, "memory_region", "snapshot_failed", "process snapshot failed", 1);
+        return 0;
+    }
+    PROCESSENTRY32W pe;
+    pe.dwSize = sizeof(pe);
+    int before = *total;
+    int procs_scanned = 0;
+    int partial_access = 0;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (rtq_cancelled(f) || *truncated) break;
+            if (f->memory_pid > 0 && (int)pe.th32ProcessID != f->memory_pid) continue;
+            char pname[260] = {0};
+            if (!wide_to_utf8_str(pe.szExeFile, pname, sizeof(pname))) continue;
+            if (f->memory_process[0] && !str_contains_icase(pname, f->memory_process)) continue;
+            if (++procs_scanned > 256) {
+                rtq_error_append(errs, "memory_region", "scan_limit", "memory_region process scan limit reached", 0);
+                break;
+            }
+            HANDLE hp = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, pe.th32ProcessID);
+            if (!hp) { partial_access = 1; continue; }
+            unsigned char *addr = NULL;
+            MEMORY_BASIC_INFORMATION mbi;
+            int regions = 0;
+            while (regions < 4096 && !rtq_cancelled(f) && !*truncated &&
+                   VirtualQueryEx(hp, addr, &mbi, sizeof(mbi)) == sizeof(mbi)) {
+                regions++;
+                if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE) {
+                    const char *plabel = rtq_win_mem_protect_label(mbi.Protect, f->memory_protect);
+                    if (plabel) {
+                        char base[32];
+                        snprintf(base, sizeof(base), "0x%llx", (unsigned long long)(uintptr_t)mbi.BaseAddress);
+                        (void)rtq_append_memory_region_row(f, (int)pe.th32ProcessID, pname, base,
+                                                           (unsigned long long)mbi.RegionSize,
+                                                           "MEM_PRIVATE", plabel, "",
+                                                           buf, cap, offset, total, truncated);
+                    }
+                }
+                uintptr_t next = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+                if (next <= (uintptr_t)addr) break;
+                addr = (unsigned char *)next;
+            }
+            CloseHandle(hp);
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    if (partial_access) {
+        rtq_error_append(errs, "memory_region", "partial_access", "some processes denied memory query access", 0);
+    }
+    return *total - before;
+}
+#elif defined(__linux__)
+static int match_memory_regions(rtq_filter *f, char *buf, int cap, int *offset, int *total,
+                                rtq_errors *errs, int *truncated) {
+    DIR *dp = opendir("/proc");
+    if (!dp) {
+        rtq_error_append(errs, "memory_region", "enumeration_failed", "cannot open /proc", 1);
+        return 0;
+    }
+    int before = *total;
+    int procs_scanned = 0;
+    int partial_access = 0;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL && !rtq_cancelled(f) && !*truncated) {
+        if (!isdigit((unsigned char)de->d_name[0])) continue;
+        int pid = atoi(de->d_name);
+        if (pid <= 0) continue;
+        if (f->memory_pid > 0 && pid != f->memory_pid) continue;
+        if (++procs_scanned > 256) {
+            rtq_error_append(errs, "memory_region", "scan_limit", "memory_region process scan limit reached", 0);
+            break;
+        }
+        char comm_path[64], pname[260] = {0};
+        snprintf(comm_path, sizeof(comm_path), "/proc/%d/comm", pid);
+        FILE *cf = fopen(comm_path, "r");
+        if (cf) {
+            if (fgets(pname, sizeof(pname), cf)) {
+                size_t l = strlen(pname);
+                while (l > 0 && (pname[l - 1] == '\n' || pname[l - 1] == '\r')) pname[--l] = '\0';
+            }
+            fclose(cf);
+        }
+        if (f->memory_process[0] && !str_contains_icase(pname, f->memory_process)) continue;
+        char maps_path[64];
+        snprintf(maps_path, sizeof(maps_path), "/proc/%d/maps", pid);
+        FILE *mf = fopen(maps_path, "r");
+        if (!mf) { partial_access = 1; continue; }
+        char line[1024];
+        int regions = 0;
+        while (regions < 4096 && !rtq_cancelled(f) && !*truncated && fgets(line, sizeof(line), mf)) {
+            regions++;
+            unsigned long long start = 0, end = 0;
+            char perms[8] = {0};
+            if (sscanf(line, "%llx-%llx %7s", &start, &end, perms) != 3) continue;
+            int is_rwx = !strncmp(perms, "rwxp", 4);
+            int is_rx = !strncmp(perms, "r-xp", 4);
+            int want_match = (is_rwx && (!f->memory_protect[0] || str_contains_icase(f->memory_protect, "RWX") || str_contains_icase(f->memory_protect, "ANY_EXEC"))) ||
+                             (is_rx && (str_contains_icase(f->memory_protect, "ANY_EXEC") || (f->memory_protect[0] && str_contains_icase(f->memory_protect, "RX") && !str_contains_icase(f->memory_protect, "RWX"))));
+            if (!want_match) continue;
+            /* Check whether the mapping has a backing path or is anonymous. */
+            const char *path = strchr(line, '/');
+            if (path && is_rx && !str_contains_icase(f->memory_protect, "ANY_EXEC")) continue;
+            char backed[260] = {0};
+            if (path) {
+                snprintf(backed, sizeof(backed), "%s", path);
+                size_t l = strlen(backed);
+                while (l > 0 && (backed[l - 1] == '\n' || backed[l - 1] == '\r')) backed[--l] = '\0';
+            }
+            char base[32];
+            snprintf(base, sizeof(base), "0x%llx", start);
+            (void)rtq_append_memory_region_row(f, pid, pname[0] ? pname : "unknown", base,
+                                               end > start ? end - start : 0ull,
+                                               backed[0] ? "FILE_BACKED" : "ANONYMOUS",
+                                               perms, backed, buf, cap, offset, total, truncated);
+        }
+        fclose(mf);
+    }
+    closedir(dp);
+    if (partial_access) {
+        rtq_error_append(errs, "memory_region", "partial_access", "some /proc maps denied access", 0);
+    }
+    return *total - before;
+}
+#endif
+
 static uint64_t rtq_now_ms(void) {
 #ifdef _WIN32
     return (uint64_t)GetTickCount64();
@@ -2433,6 +2624,7 @@ void edr_response_rtq_execute(const char *cmd_id, const uint8_t *pl,
     int has_persistence = filter.has_persistence;
     int has_driver = filter.has_kernel_driver;
     int has_artifact = filter.has_artifact;
+    int has_memory_region = filter.has_memory_region;
     char eventlog_meta[4096];
     int eventlog_meta_len = eventlog_batch_metadata(&filter, eventlog_meta, (int)sizeof(eventlog_meta));
     if (eventlog_meta_len < 0 || eventlog_meta_len >= RTQ_COLLECTOR_RESULT_CAP) {
@@ -2444,7 +2636,7 @@ void edr_response_rtq_execute(const char *cmd_id, const uint8_t *pl,
     }
 #ifdef _WIN32
     filter.process_batch_enabled = has_proc && !has_net && !has_file && !has_registry && !has_eventlog &&
-        !has_persistence && !has_driver && !has_artifact &&
+        !has_persistence && !has_driver && !has_artifact && !has_memory_region &&
         (filter.process_pid_max <= 0 || filter.process_pid_max >= (filter.process_pid_min > 0 ? filter.process_pid_min : 1));
 #endif
     const int collector_result_cap = RTQ_COLLECTOR_RESULT_CAP - eventlog_meta_len -
@@ -2498,6 +2690,11 @@ void edr_response_rtq_execute(const char *cmd_id, const uint8_t *pl,
                               &errors, &output_truncated);
     }
     if (rtq_cancelled(&filter)) goto cancelled;
+    if (has_memory_region) {
+        (void)match_memory_regions(&filter, result, collector_result_cap, &offset, &total,
+                                   &errors, &output_truncated);
+    }
+    if (rtq_cancelled(&filter)) goto cancelled;
 #else
     if (has_proc) {
         (void)match_processes(&filter, result, collector_result_cap, &offset, &total,
@@ -2517,6 +2714,16 @@ void edr_response_rtq_execute(const char *cmd_id, const uint8_t *pl,
     if (has_persistence) {
         (void)match_persistence(&filter, result, collector_result_cap, &offset, &total,
                                 &errors, &output_truncated);
+    }
+    if (rtq_cancelled(&filter)) goto cancelled;
+    if (has_memory_region) {
+#ifdef __linux__
+        (void)match_memory_regions(&filter, result, collector_result_cap, &offset, &total,
+                                   &errors, &output_truncated);
+#else
+        rtq_error_append(&errors, "memory_region", "platform_unsupported",
+                         "memory_region user-mode scan is only available on Windows and Linux", 0);
+#endif
     }
     if (rtq_cancelled(&filter)) goto cancelled;
     if (has_driver) {

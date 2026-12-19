@@ -349,7 +349,8 @@ static int result_query_category(const cJSON *q,const char *type) {
       !strcmp(type,"eventlog")?"eventlog_channel|eventlog_query":
       !strcmp(type,"persistence")?"persist_name|persist_path|persist_type":
       !strcmp(type,"kernel_driver")||!strcmp(type,"driver")?"driver_name|driver_path|driver_sha256":
-      !strcmp(type,"artifact")?"artifact_source|artifact_value":"";
+      !strcmp(type,"artifact")?"artifact_source|artifact_value":
+      !strcmp(type,"memory_region")?"memory_process|memory_protect|memory_pid":"";
   for(const cJSON *v=q?q->child:NULL;v;v=v->next)
     if(result_member(v->string,keys) &&
        ((cJSON_IsString(v)&&v->valuestring&&v->valuestring[0])||(cJSON_IsNumber(v)&&v->valuedouble>0)))return 1;
@@ -380,7 +381,7 @@ static int result_rtq_process_batch(const cJSON *q,const cJSON *root,const cJSON
       result_query_category(q,"network") || result_query_category(q,"file") ||
       result_query_category(q,"registry") || result_query_category(q,"eventlog") ||
       result_query_category(q,"persistence") || result_query_category(q,"kernel_driver") ||
-      result_query_category(q,"artifact") ||
+      result_query_category(q,"artifact") || result_query_category(q,"memory_region") ||
       strcmp(result_text(batch,"schema"),EDR_RTQ_PROCESS_BATCH_SCHEMA) ||
       strcmp(result_text(batch,"order"),"pid_asc"))return 0;
   double minimum=1,maximum=INT_MAX,n;
@@ -484,6 +485,10 @@ static cJSON *result_live_row(const cJSON *q,const cJSON *row,const cJSON *event
     ok=(!*want_src || result_equal_icase(want_src,"all") || result_equal_icase(want_src,result_text(row,"source"))) &&
        result_filter_text(q,"artifact_value",row,"raw_value",0) &&
        result_copy_fields(out,row,"type|source|value_name|raw_value","","suspicious");
+  } else if(!strcmp(type,"memory_region")) {
+    ok=result_filter_text(q,"memory_process",row,"process_name",0) &&
+       result_rtq_optional_number(q,"memory_pid",row,"pid",0) &&
+       result_copy_fields(out,row,"type|process_name|base_addr|alloc_type|protect|backed_file","pid|region_size","");
   }
   if(!ok){cJSON_Delete(out);return NULL;}return out;
 }
@@ -658,7 +663,7 @@ static cJSON *result_query(const cJSON *root,const cJSON *contract,const EdrComm
     int warnings=0;
     for(const cJSON *error=input?input->child:NULL;error;error=error->next) {
       const char *source=result_text(error,"source"),*code=result_text(error,"code");
-      if(!result_member(source,"process|process_cmdline|parent_cmdline|network|registry|eventlog|file|file_hash_cache|command_result_transport|watchdog|persistence|kernel_driver|artifact") ||
+      if(!result_member(source,"process|process_cmdline|parent_cmdline|network|registry|eventlog|file|file_hash_cache|command_result_transport|watchdog|persistence|kernel_driver|artifact|memory_region") ||
          !result_member(code,"snapshot_failed|too_long|collector_unavailable|partial_access|collector_failed|partial_failure|invalid_hive|access_denied|key_not_found|invalid_utf8|query_failed|render_context_failed|enumeration_failed|oom|sampler_timeout|sampler_failed|process_path_unsupported|cache_query_failed|platform_unsupported|result_truncated|scan_limit|scan_depth_limit|field_unavailable|hash_size_limit|path_not_found|watchdog_killed")) {cJSON_Delete(out);return NULL;}
       cJSON *item=cJSON_CreateObject();if(!item){cJSON_Delete(out);return NULL;}
       const cJSON *retryable=cJSON_GetObjectItemCaseSensitive(error,"retryable");

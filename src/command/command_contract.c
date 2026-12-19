@@ -220,6 +220,9 @@ static const CommandFieldRule k_rtq_rules[] = {
     RULE("driver_sha256", FIELD_STRING, 0, 0, 0, 64, 0),
     RULE("artifact_source", FIELD_STRING, 0, 0, 0, 31, 0),
     RULE("artifact_value", FIELD_STRING, 0, 0, 0, 519, 0),
+    RULE("memory_process", FIELD_STRING, 0, 0, 0, 259, 0),
+    RULE("memory_protect", FIELD_STRING, 0, 0, 0, 31, 0),
+    RULE("memory_pid", FIELD_NUMBER, 0, 0, 2147483647.0, 0, 0),
 };
 
 static const CommandFieldRule k_cached_query_rules[] = {
@@ -599,7 +602,8 @@ static int validate_rtq_semantics(const cJSON *root, char *reason, size_t reason
                  !strncmp(item->string, "registry_", 9u) ? 4 :
                  !strncmp(item->string, "eventlog_", 9u) ? 5 :
                  !strncmp(item->string, "persist_", 8u) ? 6 :
-                 !strncmp(item->string, "driver_", 7u) ? 7 : 8;
+                 !strncmp(item->string, "driver_", 7u) ? 7 :
+                 !strncmp(item->string, "memory_", 7u) ? 9 : 8;
     if (collector && collector != source) {
       return contract_fail(reason, reason_cap, "mixed RTQ collectors cannot be combined with AND; run separate queries");
     }
@@ -646,6 +650,10 @@ static int validate_rtq_semantics(const cJSON *root, char *reason, size_t reason
   const char *art_src = contract_string(root, "artifact_source");
   if (*art_src && !contract_equals_icase(art_src, "runmru") && !contract_equals_icase(art_src, "typedpaths") && !contract_equals_icase(art_src, "all")) {
     return contract_fail(reason, reason_cap, "artifact_source must be runmru, typedpaths, or all");
+  }
+  const char *mem_prot = contract_string(root, "memory_protect");
+  if (*mem_prot && !contract_equals_icase(mem_prot, "RWX") && !contract_equals_icase(mem_prot, "RX") && !contract_equals_icase(mem_prot, "ANY_EXEC")) {
+    return contract_fail(reason, reason_cap, "memory_protect must be RWX, RX, or ANY_EXEC");
   }
   const char *content = contract_string(root, "script_content");
   const char *cmdline = contract_string(root, "process_cmdline");
