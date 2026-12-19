@@ -167,20 +167,23 @@ static void edr_collector_disposition_snapshot(EdrCollectorHealth *out) {
 static const EdrConfig *s_collector_cfg;
 
 #define EDR_COLLECTOR_PID_CACHE 512u
-#define EDR_COLLECTOR_FILE_KEY_CACHE 1024u
-#define EDR_COLLECTOR_FILE_OBJECT_CACHE 4096u
+#define EDR_COLLECTOR_FILE_KEY_CRITICAL_CACHE 256u
+#define EDR_COLLECTOR_FILE_KEY_ORDINARY_CACHE 2048u
+#define EDR_COLLECTOR_FILE_KEY_CACHE \
+  (EDR_COLLECTOR_FILE_KEY_CRITICAL_CACHE + EDR_COLLECTOR_FILE_KEY_ORDINARY_CACHE)
+#define EDR_COLLECTOR_FILE_KEY_BUCKETS 4096u
+#define EDR_COLLECTOR_FILE_KEY_PURGE_INTERVAL_NS 1000000000ULL
+#define EDR_COLLECTOR_FILE_OBJECT_CACHE 8192u
+#define EDR_COLLECTOR_FILE_OBJECT_BUCKETS 16384u
 /* Keep P0-interest NameCreate bindings out of the best-effort ordinary
  * namespace.  Ordinary held handles may churn their own partition but can
  * never evict a live protected binding. */
-#define EDR_COLLECTOR_FILE_KEY_CRITICAL_CACHE 256u
-#define EDR_COLLECTOR_FILE_KEY_ORDINARY_CACHE \
-  (EDR_COLLECTOR_FILE_KEY_CACHE - EDR_COLLECTOR_FILE_KEY_CRITICAL_CACHE)
 #define EDR_COLLECTOR_FILE_KEY_TTL_NS (5ULL * 60ULL * 1000000000ULL)
 #define EDR_COLLECTOR_FILETIME_UNIX_EPOCH_100NS 116444736000000000ULL
 #define EDR_COLLECTOR_DEVICE_MAP 26u
 #define EDR_POLICY_CANARY_PID_CACHE 32u
 #define EDR_COLLECTOR_SELF_UNRESOLVED_WRITE_CACHE 32u
-#define EDR_FILE_READ_METADATA_COALESCE_SLOTS 64u
+#define EDR_FILE_READ_METADATA_COALESCE_SLOTS 256u
 #define EDR_FILE_READ_METADATA_MAX_CONSECUTIVE_RESTARTS 3u
 #define EDR_FILE_READ_METADATA_MARKER_LEN 96u
 #define EDR_FILE_READ_METADATA_RECOVERY_TIMEOUT_NS (60ULL * 1000000000ULL)
@@ -362,11 +365,34 @@ static uint32_t s_pid_cache_next;
  * PID-generation cache mutation is serialized; readers see one whole entry. */
 static SRWLOCK s_pid_cache_lock = SRWLOCK_INIT;
 static EdrCollectorFileKeyCacheEntry s_file_key_cache[EDR_COLLECTOR_FILE_KEY_CACHE];
+static uint32_t s_file_key_buckets[EDR_COLLECTOR_FILE_KEY_BUCKETS];
+static uint32_t s_file_key_hash_next[EDR_COLLECTOR_FILE_KEY_CACHE];
+static int s_file_key_hash_inited;
+static uint64_t s_file_key_last_purge_ns;
+static uint32_t s_file_key_crit_used;
+static uint32_t s_file_key_ord_used;
 static uint32_t s_file_key_cache_next;
 static uint64_t s_file_key_session_epoch;
 static SRWLOCK s_file_key_cache_lock = SRWLOCK_INIT;
 /* Uses the same lock and joined-session reset as the FileKey cache. */
 static EdrFileObjectBinding s_file_object_cache[EDR_COLLECTOR_FILE_OBJECT_CACHE];
+static uint32_t s_file_object_buckets[EDR_COLLECTOR_FILE_OBJECT_BUCKETS];
+static uint32_t s_file_object_hash_next[EDR_COLLECTOR_FILE_OBJECT_CACHE];
+static uint32_t s_file_object_heap_slot[EDR_COLLECTOR_FILE_OBJECT_CACHE];
+static uint64_t s_file_object_heap_at[EDR_COLLECTOR_FILE_OBJECT_CACHE];
+static int32_t s_file_object_heap_pos[EDR_COLLECTOR_FILE_OBJECT_CACHE];
+static EdrFileObjectIndex s_file_object_index = {
+    s_file_object_buckets,
+    EDR_COLLECTOR_FILE_OBJECT_BUCKETS - 1u,
+    s_file_object_hash_next,
+    s_file_object_heap_slot,
+    s_file_object_heap_at,
+    s_file_object_heap_pos,
+    EDR_COLLECTOR_FILE_OBJECT_CACHE,
+    0u,
+    0u,
+};
+static int s_file_object_index_inited;
 static EdrFileObjectHistory s_file_object_history;
 typedef struct {
   uint64_t session_epoch;
@@ -377,6 +403,8 @@ typedef struct {
 
 /* Protected by s_file_key_cache_lock; logarithmically sampled local diagnostics. */
 static uint64_t s_file_io_binding_failures;
+static uint64_t s_file_io_binding_missing_no_eviction;
+static uint64_t s_file_io_binding_missing_after_eviction;
 static EdrCollectorSelfUnresolvedWriteEntry
     s_self_unresolved_write_cache[EDR_COLLECTOR_SELF_UNRESOLVED_WRITE_CACHE];
 static uint32_t s_self_unresolved_write_next;
@@ -404,7 +432,10 @@ static void edr_collector_file_object_history_snapshot(EdrCollectorHealth *out) 
   out->file_object_history_close_boundaries = 0u;
   AcquireSRWLockShared(&s_file_key_cache_lock);
   out->file_object_history_evictions = s_file_object_history.evictions;
-  for (size_t i = 0u; i < EDR_COLLECTOR_FILE_OBJECT_CACHE; ++i) {
+  const size_t scan_limit =
+      s_file_object_index_inited ? s_file_object_index.used_high_water
+                                 : 0u;
+  for (size_t i = 0u; i < scan_limit; ++i) {
     const EdrFileObjectBinding *entry = &s_file_object_cache[i];
     if (!entry->object) continue;
     if (!entry->opened_at) out->file_object_history_close_boundaries++;
@@ -2552,9 +2583,83 @@ static void edr_collector_file_read_metadata_capture_subject(
   ReleaseSRWLockShared(&s_pid_cache_lock);
 }
 
-static void edr_collector_file_key_cache_purge_locked(uint64_t event_ns) {
-  if (event_ns == 0u) return;
+static uint32_t edr_collector_file_key_bucket(uint64_t file_key) {
+  uint64_t h = file_key;
+  h ^= h >> 33u;
+  h *= 0xff51afd7ed558ccdULL;
+  h ^= h >> 33u;
+  h *= 0xc4ceb9fe1a85ec53ULL;
+  h ^= h >> 33u;
+  return (uint32_t)(h & (uint64_t)(EDR_COLLECTOR_FILE_KEY_BUCKETS - 1u));
+}
+
+/* Caller holds s_file_key_cache_lock exclusively. */
+static void edr_collector_file_key_index_reset_locked(void) {
+  for (size_t i = 0u; i < EDR_COLLECTOR_FILE_KEY_BUCKETS; ++i) {
+    s_file_key_buckets[i] = UINT32_MAX;
+  }
   for (size_t i = 0u; i < EDR_COLLECTOR_FILE_KEY_CACHE; ++i) {
+    s_file_key_hash_next[i] = UINT32_MAX;
+  }
+  s_file_key_crit_used = 0u;
+  s_file_key_ord_used = 0u;
+  s_file_key_last_purge_ns = 0u;
+  s_file_key_hash_inited = 1;
+}
+
+static void edr_collector_file_key_index_ensure_locked(void) {
+  if (!s_file_key_hash_inited) {
+    edr_collector_file_key_index_reset_locked();
+  }
+}
+
+static void edr_collector_file_object_index_ensure_locked(void) {
+  if (!s_file_object_index_inited) {
+    edr_file_object_index_reset(&s_file_object_index);
+    s_file_object_index_inited = 1;
+  }
+}
+
+static void edr_collector_file_key_hash_insert_locked(uint32_t idx, uint64_t file_key) {
+  uint32_t b = edr_collector_file_key_bucket(file_key);
+  s_file_key_hash_next[idx] = s_file_key_buckets[b];
+  s_file_key_buckets[b] = idx;
+  if (idx < EDR_COLLECTOR_FILE_KEY_CRITICAL_CACHE) s_file_key_crit_used++;
+  else s_file_key_ord_used++;
+}
+
+static void edr_collector_file_key_clear_slot_locked(uint32_t idx) {
+  uint64_t key = s_file_key_cache[idx].file_key;
+  if (key != 0u) {
+    uint32_t b = edr_collector_file_key_bucket(key);
+    uint32_t *link = &s_file_key_buckets[b];
+    while (*link != UINT32_MAX) {
+      if (*link == idx) {
+        *link = s_file_key_hash_next[idx];
+        s_file_key_hash_next[idx] = UINT32_MAX;
+        break;
+      }
+      link = &s_file_key_hash_next[*link];
+    }
+    if (idx < EDR_COLLECTOR_FILE_KEY_CRITICAL_CACHE) {
+      if (s_file_key_crit_used > 0u) s_file_key_crit_used--;
+    } else if (s_file_key_ord_used > 0u) {
+      s_file_key_ord_used--;
+    }
+  }
+  memset(&s_file_key_cache[idx], 0, sizeof(s_file_key_cache[idx]));
+}
+
+static void edr_collector_file_key_cache_purge_locked(uint64_t event_ns, int force) {
+  if (event_ns == 0u) return;
+  edr_collector_file_key_index_ensure_locked();
+  if (!force && s_file_key_last_purge_ns != 0u &&
+      event_ns >= s_file_key_last_purge_ns &&
+      event_ns - s_file_key_last_purge_ns < EDR_COLLECTOR_FILE_KEY_PURGE_INTERVAL_NS) {
+    return;
+  }
+  s_file_key_last_purge_ns = event_ns;
+  for (uint32_t i = 0u; i < EDR_COLLECTOR_FILE_KEY_CACHE; ++i) {
     EdrCollectorFileKeyCacheEntry *entry = &s_file_key_cache[i];
     if (entry->file_key == 0u || entry->name_event_ns == 0u) {
       continue;
@@ -2563,7 +2668,7 @@ static void edr_collector_file_key_cache_purge_locked(uint64_t event_ns) {
                                       EDR_COLLECTOR_FILE_KEY_TTL_NS)) {
       continue;
     }
-    memset(entry, 0, sizeof(*entry));
+    edr_collector_file_key_clear_slot_locked(i);
   }
 }
 
@@ -2591,9 +2696,14 @@ static void edr_collector_self_unresolved_write_invalidate_locked(
 static void edr_collector_file_key_cache_reset(void) {
   AcquireSRWLockExclusive(&s_file_key_cache_lock);
   memset(s_file_object_cache, 0, sizeof(s_file_object_cache));
+  edr_file_object_index_reset(&s_file_object_index);
+  s_file_object_index_inited = 1;
   memset(&s_file_object_history, 0, sizeof(s_file_object_history));
   s_file_io_binding_failures = 0u;
+  s_file_io_binding_missing_no_eviction = 0u;
+  s_file_io_binding_missing_after_eviction = 0u;
   memset(s_file_key_cache, 0, sizeof(s_file_key_cache));
+  edr_collector_file_key_index_reset_locked();
   s_file_key_cache_next = 0u;
   edr_collector_self_unresolved_write_clear_locked();
   s_file_key_session_epoch++;
@@ -2603,18 +2713,24 @@ static void edr_collector_file_key_cache_reset(void) {
 
 /* Caller holds s_file_key_cache_lock exclusively. */
 static void edr_collector_file_key_cache_invalidate_locked(uint64_t file_key) {
+  edr_collector_file_key_index_ensure_locked();
   if (file_key == 0u) {
     memset(s_file_key_cache, 0, sizeof(s_file_key_cache));
+    edr_collector_file_key_index_reset_locked();
     s_file_key_cache_next = 0u;
     edr_collector_self_unresolved_write_clear_locked();
     s_file_key_session_epoch++;
     if (s_file_key_session_epoch == 0u) s_file_key_session_epoch = 1u;
   } else {
+    uint32_t b = edr_collector_file_key_bucket(file_key);
+    uint32_t s = s_file_key_buckets[b];
     edr_collector_self_unresolved_write_invalidate_locked(file_key, 0u);
-    for (size_t i = 0u; i < EDR_COLLECTOR_FILE_KEY_CACHE; ++i) {
-      if (s_file_key_cache[i].file_key == file_key) {
-        memset(&s_file_key_cache[i], 0, sizeof(s_file_key_cache[i]));
+    while (s != UINT32_MAX) {
+      uint32_t next = s_file_key_hash_next[s];
+      if (s_file_key_cache[s].file_key == file_key) {
+        edr_collector_file_key_clear_slot_locked(s);
       }
+      s = next;
     }
   }
 }
@@ -3470,13 +3586,21 @@ static void edr_collector_file_read_metadata_gate_start_succeeded(void) {
  * dedicated range.  A full critical range is explicit fail-closed pressure;
  * no closed binding is reused before its event-time TTL, because A4.4 may
  * still hold a Read that precedes NameDelete. */
-static EdrCollectorFileKeyCacheEntry *edr_collector_file_key_cache_alloc_locked(int critical) {
+static EdrCollectorFileKeyCacheEntry *edr_collector_file_key_cache_alloc_locked(
+    int critical, uint64_t event_ns) {
   const uint32_t first = critical ? 0u : EDR_COLLECTOR_FILE_KEY_CRITICAL_CACHE;
   const uint32_t count = critical ? EDR_COLLECTOR_FILE_KEY_CRITICAL_CACHE
                                   : EDR_COLLECTOR_FILE_KEY_ORDINARY_CACHE;
-  for (uint32_t i = 0u; i < count; ++i) {
-    EdrCollectorFileKeyCacheEntry *entry = &s_file_key_cache[first + i];
-    if (entry->file_key == 0u) return entry;
+  uint32_t used = critical ? s_file_key_crit_used : s_file_key_ord_used;
+  if (used >= count) {
+    edr_collector_file_key_cache_purge_locked(event_ns, 1);
+    used = critical ? s_file_key_crit_used : s_file_key_ord_used;
+  }
+  if (used < count) {
+    for (uint32_t i = 0u; i < count; ++i) {
+      EdrCollectorFileKeyCacheEntry *entry = &s_file_key_cache[first + i];
+      if (entry->file_key == 0u) return entry;
+    }
   }
   if (critical) {
     s_health.file_read_critical_binding_capacity_exhausted++;
@@ -3485,9 +3609,9 @@ static EdrCollectorFileKeyCacheEntry *edr_collector_file_key_cache_alloc_locked(
   /* Recycling only an ordinary live binding can produce a later ordinary
    * cache miss.  A path reaches this range only after the exact immutable IR
    * path projection proved every current file_read P0 rule cannot match it. */
-  EdrCollectorFileKeyCacheEntry *entry =
-      &s_file_key_cache[first + (s_file_key_cache_next++ % count)];
-  return entry;
+  uint32_t idx = first + (s_file_key_cache_next++ % count);
+  edr_collector_file_key_clear_slot_locked(idx);
+  return &s_file_key_cache[idx];
 }
 
 /* ETW can report a duplicate NameCreate delivery.  Treat it as idempotent
@@ -3533,22 +3657,23 @@ static int edr_collector_kernel_file_track_metadata(const EVENT_RECORD *record,
       (void)edr_tdh_kernel_file_extract_file_object((PEVENT_RECORD)record, &file_object);
     }
     AcquireSRWLockExclusive(&s_file_key_cache_lock);
+    edr_collector_file_object_index_ensure_locked();
     if (!file_object) {
       /* An unidentifiable boundary makes older object lifetimes unsafe.
        * Retain the watermark so delayed metadata cannot resurrect them. */
       edr_collector_self_unresolved_write_clear_locked();
-      edr_file_object_binding_unknown_boundary(
-          s_file_object_cache, EDR_COLLECTOR_FILE_OBJECT_CACHE,
+      edr_file_object_index_unknown_boundary(
+          s_file_object_cache, &s_file_object_index,
           &s_file_object_history, event_ns);
     } else if (is_create) {
       edr_collector_self_unresolved_write_invalidate_locked(0u, file_object);
-      edr_file_object_binding_open(s_file_object_cache, EDR_COLLECTOR_FILE_OBJECT_CACHE,
-                                  &s_file_object_history, file_object, event_ns,
-                                  named ? canonical_path : NULL);
+      edr_file_object_index_open(s_file_object_cache, &s_file_object_index,
+                                 &s_file_object_history, file_object, event_ns,
+                                 named ? canonical_path : NULL);
     } else {
       edr_collector_self_unresolved_write_invalidate_locked(0u, file_object);
-      edr_file_object_binding_close(s_file_object_cache, EDR_COLLECTOR_FILE_OBJECT_CACHE,
-                                   &s_file_object_history, file_object, event_ns);
+      edr_file_object_index_close(s_file_object_cache, &s_file_object_index,
+                                  &s_file_object_history, file_object, event_ns);
     }
     ReleaseSRWLockExclusive(&s_file_key_cache_lock);
     /* Opening is metadata, not evidence of access or mutation. A real Read
@@ -3589,17 +3714,20 @@ static int edr_collector_kernel_file_track_metadata(const EVENT_RECORD *record,
      * Bind the actual actor from the Read event below, then validate that
      * generation live in preprocess. */
     AcquireSRWLockExclusive(&s_file_key_cache_lock);
+    edr_collector_file_key_index_ensure_locked();
     edr_collector_self_unresolved_write_invalidate_locked(file_key, 0u);
     session_epoch = s_file_key_session_epoch;
-    edr_collector_file_key_cache_purge_locked(event_ns);
+    edr_collector_file_key_cache_purge_locked(event_ns, 0);
     EdrCollectorFileKeyCacheEntry *entry = NULL;
-    for (size_t i = 0u; i < EDR_COLLECTOR_FILE_KEY_CACHE; ++i) {
-      if (s_file_key_cache[i].file_key == file_key &&
-          s_file_key_cache[i].name_event_ns == event_ns) {
-        if (edr_collector_file_key_binding_exact(&s_file_key_cache[i], file_key, event_ns,
+    uint32_t fk_bucket = edr_collector_file_key_bucket(file_key);
+    for (uint32_t s = s_file_key_buckets[fk_bucket]; s != UINT32_MAX;
+         s = s_file_key_hash_next[s]) {
+      if (s_file_key_cache[s].file_key == file_key &&
+          s_file_key_cache[s].name_event_ns == event_ns) {
+        if (edr_collector_file_key_binding_exact(&s_file_key_cache[s], file_key, event_ns,
                                                  session_epoch,
                                                  canonical_path)) {
-          entry = &s_file_key_cache[i];
+          entry = &s_file_key_cache[s];
           existing = 1;
         } else {
           ambiguous = 1;
@@ -3608,7 +3736,7 @@ static int edr_collector_kernel_file_track_metadata(const EVENT_RECORD *record,
       }
     }
     if (!entry && !ambiguous) {
-      entry = edr_collector_file_key_cache_alloc_locked(critical);
+      entry = edr_collector_file_key_cache_alloc_locked(critical, event_ns);
       allocated = entry != NULL;
     }
     if (ambiguous) {
@@ -3634,6 +3762,7 @@ static int edr_collector_kernel_file_track_metadata(const EVENT_RECORD *record,
       return 1;
     }
     if (!existing) {
+      uint32_t entry_idx = (uint32_t)(entry - s_file_key_cache);
       memset(entry, 0, sizeof(*entry));
       entry->file_key = file_key;
       entry->name_event_ns = event_ns;
@@ -3642,8 +3771,9 @@ static int edr_collector_kernel_file_track_metadata(const EVENT_RECORD *record,
       snprintf(entry->path, sizeof(entry->path), "%s", canonical_path);
       /* Bound both directions because callbacks can arrive out of order.
        * Retain the earlier path for delayed Reads, never for a newer lifetime. */
-      for (size_t i = 0u; i < EDR_COLLECTOR_FILE_KEY_CACHE; ++i) {
-        EdrCollectorFileKeyCacheEntry *other = &s_file_key_cache[i];
+      for (uint32_t s = s_file_key_buckets[fk_bucket]; s != UINT32_MAX;
+           s = s_file_key_hash_next[s]) {
+        EdrCollectorFileKeyCacheEntry *other = &s_file_key_cache[s];
         if (other == entry || other->file_key != file_key ||
             other->session_epoch != session_epoch) continue;
         other->name_end_event_ns = edr_file_key_lifetime_end(
@@ -3651,6 +3781,7 @@ static int edr_collector_kernel_file_track_metadata(const EVENT_RECORD *record,
         entry->name_end_event_ns = edr_file_key_lifetime_end(
             entry->name_event_ns, entry->name_end_event_ns, other->name_event_ns);
       }
+      edr_collector_file_key_hash_insert_locked(entry_idx, file_key);
     }
     ReleaseSRWLockExclusive(&s_file_key_cache_lock);
     if (critical && allocated) {
@@ -3665,9 +3796,12 @@ static int edr_collector_kernel_file_track_metadata(const EVENT_RECORD *record,
     if (edr_tdh_kernel_file_extract_file_key((PEVENT_RECORD)record, &file_key) && file_key) {
       EdrCollectorFileKeyCacheEntry *latest = NULL;
       AcquireSRWLockExclusive(&s_file_key_cache_lock);
+      edr_collector_file_key_index_ensure_locked();
       edr_collector_self_unresolved_write_invalidate_locked(file_key, 0u);
-      for (size_t i = 0u; i < EDR_COLLECTOR_FILE_KEY_CACHE; ++i) {
-        EdrCollectorFileKeyCacheEntry *entry = &s_file_key_cache[i];
+      uint32_t fk_bucket = edr_collector_file_key_bucket(file_key);
+      for (uint32_t s = s_file_key_buckets[fk_bucket]; s != UINT32_MAX;
+           s = s_file_key_hash_next[s]) {
+        EdrCollectorFileKeyCacheEntry *entry = &s_file_key_cache[s];
         if (entry->file_key != file_key || entry->session_epoch != s_file_key_session_epoch ||
             !entry->path[0] ||
             entry->name_event_ns > event_ns ||
@@ -3792,10 +3926,14 @@ static int edr_collector_kernel_file_io_resolve(const EVENT_RECORD *record,
   (void)edr_tdh_kernel_file_extract_file_object((PEVENT_RECORD)record, &file_object);
   if (out_file_object) *out_file_object = file_object;
   AcquireSRWLockExclusive(&s_file_key_cache_lock);
+  edr_collector_file_key_index_ensure_locked();
+  edr_collector_file_object_index_ensure_locked();
   session_epoch = s_file_key_session_epoch;
-  edr_collector_file_key_cache_purge_locked(event_ns);
-  for (size_t i = 0u; i < EDR_COLLECTOR_FILE_KEY_CACHE; ++i) {
-    const EdrCollectorFileKeyCacheEntry *entry = &s_file_key_cache[i];
+  edr_collector_file_key_cache_purge_locked(event_ns, 0);
+  uint32_t fk_bucket = edr_collector_file_key_bucket(file_key);
+  for (uint32_t s = s_file_key_buckets[fk_bucket]; s != UINT32_MAX;
+       s = s_file_key_hash_next[s]) {
+    const EdrCollectorFileKeyCacheEntry *entry = &s_file_key_cache[s];
     if (entry->file_key != file_key || !entry->path[0] ||
         entry->session_epoch != session_epoch ||
         !edr_file_key_lifetime_is_newer(entry->name_event_ns, event_ns,
@@ -3839,8 +3977,8 @@ static int edr_collector_kernel_file_io_resolve(const EVENT_RECORD *record,
     resolved = 1;
   }
   if (read_pid && file_object) {
-    const char *object_path = edr_file_object_binding_resolve_detail(
-        s_file_object_cache, EDR_COLLECTOR_FILE_OBJECT_CACHE, &s_file_object_history,
+    const char *object_path = edr_file_object_index_resolve_detail(
+        s_file_object_cache, &s_file_object_index, &s_file_object_history,
         file_object, event_ns, &object_resolution);
     int conflict = 0;
     const char *selected = edr_file_mutation_binding_select(
@@ -3894,6 +4032,16 @@ static int edr_collector_kernel_file_io_resolve(const EVENT_RECORD *record,
      * consume the first/power-of-two diagnostic samples. */
     AcquireSRWLockExclusive(&s_file_key_cache_lock);
     diagnostic_ordinal = ++s_file_io_binding_failures;
+    uint64_t missing_no_eviction = s_file_io_binding_missing_no_eviction;
+    uint64_t missing_after_eviction = s_file_io_binding_missing_after_eviction;
+    if (!have_problem && best_name_event_ns == 0u &&
+        object_resolution.status == EDR_FILE_OBJECT_MISSING) {
+      if (object_history.evictions == 0u) {
+        missing_no_eviction = ++s_file_io_binding_missing_no_eviction;
+      } else {
+        missing_after_eviction = ++s_file_io_binding_missing_after_eviction;
+      }
+    }
     if (cache_self_unresolved && session_epoch == s_file_key_session_epoch) {
       int already_cached = 0;
       for (size_t i = 0u; i < EDR_COLLECTOR_SELF_UNRESOLVED_WRITE_CACHE; ++i) {
@@ -3926,7 +4074,8 @@ static int edr_collector_kernel_file_io_resolve(const EVENT_RECORD *record,
           "[collector] file_binding_unresolved count=%llu event_id=%u pid=%lu "
           "event_ns=%llu session_epoch=%llu file_key=0x%llx file_object=0x%llx "
           "key_name_ns=%llu key_rejected=%d object_status=%s opened_at=%llu closed_at=%llu "
-          "admission_watermark=%llu evictions=%llu last_evicted_object=0x%llx last_evicted_at=%llu\n",
+          "admission_watermark=%llu evictions=%llu no_eviction_missing=%llu "
+          "after_eviction_missing=%llu last_evicted_object=0x%llx last_evicted_at=%llu\n",
           (unsigned long long)diagnostic_ordinal, (unsigned)descriptor->Id,
           (unsigned long)read_pid, (unsigned long long)event_ns,
           (unsigned long long)session_epoch, (unsigned long long)file_key,
@@ -3936,6 +4085,8 @@ static int edr_collector_kernel_file_io_resolve(const EVENT_RECORD *record,
           (unsigned long long)object_resolution.closed_at,
           (unsigned long long)object_history.discarded_through,
           (unsigned long long)object_history.evictions,
+          (unsigned long long)missing_no_eviction,
+          (unsigned long long)missing_after_eviction,
           (unsigned long long)object_history.last_evicted_object,
           (unsigned long long)object_history.last_evicted_at);
     }

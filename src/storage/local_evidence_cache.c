@@ -421,6 +421,23 @@ typedef struct {
 } FileWriteCandidateFoldSlot;
 static FileWriteCandidateFoldSlot s_file_write_fold[EDR_EVIDENCE_FILE_WRITE_FOLD_SLOTS];
 static uint32_t s_file_write_fold_next = 0u;
+#define EDR_EVIDENCE_SCRIPT_FOLD_SLOTS 32u
+typedef struct {
+  uint8_t used;
+  uint32_t pid;
+  uint64_t process_start_key;
+  uint64_t process_creation_filetime_100ns;
+  int64_t first_ns;
+  int64_t last_ns;
+  uint32_t folded_count;
+  char endpoint_id[48];
+  char tenant_id[48];
+  char content_sha256[65];
+  char context_sha256[65];
+  char candidate_id[160];
+} ScriptCandidateFoldSlot;
+static ScriptCandidateFoldSlot s_script_fold[EDR_EVIDENCE_SCRIPT_FOLD_SLOTS];
+static uint32_t s_script_fold_next = 0u;
 static OrdinaryAggregateSlot s_ordinary_agg[EDR_EVIDENCE_AGG_SLOTS];
 static EdrEvidenceCachePolicy s_cache_policy = EDR_EVIDENCE_CACHE_POLICY_DEFAULT;
 static EdrOfflineStorageOptions s_storage_opts = EDR_OFFLINE_STORAGE_OPTIONS_DEFAULT;
@@ -8536,6 +8553,8 @@ next_candidate:
       if (!strcmp(s_candidate_dedupe[j].candidate_id, ids[i])) memset(&s_candidate_dedupe[j], 0, sizeof(s_candidate_dedupe[j]));
     for (unsigned j = 0; j < EDR_EVIDENCE_FILE_WRITE_FOLD_SLOTS; ++j)
       if (!strcmp(s_file_write_fold[j].candidate_id, ids[i])) memset(&s_file_write_fold[j], 0, sizeof(s_file_write_fold[j]));
+    for (unsigned j = 0; j < EDR_EVIDENCE_SCRIPT_FOLD_SLOTS; ++j)
+      if (!strcmp(s_script_fold[j].candidate_id, ids[i])) memset(&s_script_fold[j], 0, sizeof(s_script_fold[j]));
   }
   s_status.retention_groups_retired += groups;
   s_status.retention_groups_held += held;
@@ -10143,6 +10162,8 @@ static int evidence_cache_close_locked(void) {
 #endif
   memset(s_file_write_fold, 0, sizeof(s_file_write_fold));
   s_file_write_fold_next = 0u;
+  memset(s_script_fold, 0, sizeof(s_script_fold));
+  s_script_fold_next = 0u;
   self_storage_dir_clear();
   s_status.db_open = 0;
   return 0;
@@ -10377,6 +10398,8 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
   memset(s_candidate_dedupe, 0, sizeof(s_candidate_dedupe));
   memset(s_file_write_fold, 0, sizeof(s_file_write_fold));
   s_file_write_fold_next = 0u;
+  memset(s_script_fold, 0, sizeof(s_script_fold));
+  s_script_fold_next = 0u;
   memset(s_ordinary_agg, 0, sizeof(s_ordinary_agg));
   memset(s_dns_resolutions, 0, sizeof(s_dns_resolutions));
   s_dns_resolution_next = 0u;
@@ -11120,6 +11143,117 @@ static int evidence_path_prefix_equal(const char *a, const char *b, size_t len) 
   return 1;
 }
 
+/* PowerShell emits transient empty __PSScriptPolicyTest_<8>.<3>.ps1/.psm1
+ * files under Temp when probing ExecutionPolicy/CLM. Restrict suppression to
+ * the verified system powershell.exe image, exact Temp parent directory and
+ * exact random-probe basename, with no PMFE/cert/gate/script signal. This
+ * prevents spoofing by attackers naming payloads __PSScriptPolicyTest_*. */
+static int evidence_is_alnum_ascii(char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+         (c >= '0' && c <= '9');
+}
+
+static int evidence_is_powershell_policy_test_probe(const EdrBehaviorRecord *r) {
+  static const char *const kPrefix = "__psscriptpolicytest_";
+  if (!r ||
+      (r->type != EDR_EVENT_FILE_CREATE && r->type != EDR_EVENT_FILE_WRITE &&
+       r->type != EDR_EVENT_FILE_DELETE)) {
+    return 0;
+  }
+  if (!r->file_path[0] || !r->exe_path[0]) {
+    return 0;
+  }
+  if (strlen(r->process_name) != strlen("powershell.exe") ||
+      !evidence_contains_ci(r->process_name, "powershell.exe") ||
+      !evidence_is_trusted_powershell_exe_path(r->exe_path)) {
+    return 0;
+  }
+  if (evidence_pmfe_snapshot_is_positive(r->pmfe_snapshot) ||
+      r->cert_revoked_ancestor || r->collector_evidence_gate[0] ||
+      r->source_truncated_fields[0] ||
+      evidence_string_has_high_signal(r->script_snippet)) {
+    return 0;
+  }
+  if (!edr_windows_event_policy_builtin_windows_noise_enabled() ||
+      edr_windows_event_policy_is_noise_excluded(r)) {
+    return 0;
+  }
+  for (const char *q = r->file_path; *q;) {
+    const char *seg = q;
+    while (*q && *q != '/' && *q != '\\') ++q;
+    if ((size_t)(q - seg) == 2u && seg[0] == '.' && seg[1] == '.') {
+      return 0;
+    }
+    if (*q) ++q;
+  }
+  char norm[sizeof(r->file_path)];
+  size_t len = 0u;
+  while (r->file_path[len] && len + 1u < sizeof(norm)) {
+    char c = (char)tolower((unsigned char)r->file_path[len]);
+    norm[len++] = (c == '\\') ? '/' : c;
+  }
+  if (r->file_path[len] != '\0') {
+    return 0;
+  }
+  norm[len] = '\0';
+  const char *slash = strrchr(norm, '/');
+  if (!slash || slash == norm) {
+    return 0;
+  }
+  const char *base = slash + 1;
+  size_t base_len = len - (size_t)(base - norm);
+  size_t pfx_len = strlen(kPrefix);
+  /* Exact pattern: __psscriptpolicytest_<8 alnum>.<3 alnum>.ps1|.psm1 */
+  if ((base_len != pfx_len + 8u + 1u + 3u + 4u &&
+       base_len != pfx_len + 8u + 1u + 3u + 5u) ||
+      strncmp(base, kPrefix, pfx_len) != 0) {
+    return 0;
+  }
+  const char *rand_part = base + pfx_len;
+  for (size_t i = 0u; i < 8u; ++i) {
+    if (!evidence_is_alnum_ascii(rand_part[i])) return 0;
+  }
+  if (rand_part[8] != '.') return 0;
+  for (size_t i = 9u; i < 12u; ++i) {
+    if (!evidence_is_alnum_ascii(rand_part[i])) return 0;
+  }
+  const char *ext = rand_part + 12;
+  if (strcmp(ext, ".ps1") != 0 && strcmp(ext, ".psm1") != 0) {
+    return 0;
+  }
+  /* Require exact Temp parent directory (no nested subdirs, no ADS). */
+  size_t dir_len = (size_t)(slash - norm);
+  const char *dir = norm;
+  if (dir_len >= 2u && isalpha((unsigned char)dir[0]) && dir[1] == ':') {
+    dir += 2;
+    dir_len -= 2;
+  } else {
+    return 0;
+  }
+  if ((dir_len == strlen("/windows/systemtemp") &&
+       strncmp(dir, "/windows/systemtemp", dir_len) == 0) ||
+      (dir_len == strlen("/windows/temp") &&
+       strncmp(dir, "/windows/temp", dir_len) == 0)) {
+    return 1;
+  }
+  static const char *const kUsers = "/users/";
+  static const char *const kTail = "/appdata/local/temp";
+  size_t users_len = strlen(kUsers);
+  size_t tail_len = strlen(kTail);
+  if (dir_len > users_len + tail_len &&
+      strncmp(dir, kUsers, users_len) == 0 &&
+      strncmp(dir + dir_len - tail_len, kTail, tail_len) == 0) {
+    const char *user_start = dir + users_len;
+    const char *user_end = dir + dir_len - tail_len;
+    if (user_end <= user_start) return 0;
+    for (const char *p = user_start; p < user_end; ++p) {
+      if (*p == '/') return 0;
+    }
+    return 1;
+  }
+  return 0;
+}
+
 static int evidence_is_agent_self_storage_write(const EdrBehaviorRecord *r,
                                                  EvidenceContextFacts *facts) {
   if (!r || !r->pid || !r->file_path[0]) {
@@ -11265,7 +11399,8 @@ static int evidence_is_low_value_file_noise(const EdrBehaviorRecord *r,
   if (!r || !is_file_event_type((uint32_t)r->type)) {
     return 0;
   }
-  if (evidence_is_agent_self_storage_write(r, facts)) {
+  if (evidence_is_agent_self_storage_write(r, facts) ||
+      evidence_is_powershell_policy_test_probe(r)) {
     return 1;
   }
   const char *path = edr_behavior_event_path(r);
@@ -11635,6 +11770,9 @@ static int evidence_should_store_record(const EdrBehaviorRecord *r,
   if (!r) {
     return 0;
   }
+  if (evidence_is_powershell_policy_test_probe(r)) {
+    return 0;
+  }
   if (evidence_has_priority_or_high_confidence_context(r, facts)) {
     return 1;
   }
@@ -11704,6 +11842,130 @@ int edr_local_evidence_cache_is_candidate(const EdrBehaviorRecord *r) {
 }
 
 #if defined(EDR_HAVE_SQLITE)
+static uint32_t script_candidate_fold_window_s(void) {
+  return env_u32_clamped("EDR_EVIDENCE_SCRIPT_CANDIDATE_FOLD_SEC", 5u, 0u, 60u);
+}
+
+static void script_candidate_fold_digests(const EdrBehaviorRecord *r,
+                                          char content_sha[65],
+                                          char context_sha[65]) {
+  char snip_sha[65] = "";
+  char block_sha[65] = "";
+  char path_sha[65] = "";
+  char norm_path[sizeof(r->file_path)];
+  size_t path_len = 0u;
+  const char *sp = r->file_path;
+  for (; sp[path_len] && path_len + 1u < sizeof(norm_path); ++path_len) {
+    norm_path[path_len] = edr_win_fold_path_ch(sp[path_len]);
+  }
+  norm_path[path_len] = '\0';
+  (void)edr_sha256_hex((const uint8_t *)r->script_snippet, strlen(r->script_snippet), snip_sha);
+  (void)edr_sha256_hex((const uint8_t *)r->powershell_script_block,
+                       strlen(r->powershell_script_block), block_sha);
+  (void)edr_sha256_hex((const uint8_t *)norm_path, path_len, path_sha);
+  char combined[448];
+  int n = snprintf(combined, sizeof(combined), "%s|%s|%s|%s|%s",
+                   snip_sha, block_sha, path_sha,
+                   r->source_completeness, r->source_truncated_fields);
+  size_t clen = (n > 0 && (size_t)n < sizeof(combined)) ? (size_t)n : strlen(combined);
+  (void)edr_sha256_hex((const uint8_t *)combined, clen, content_sha);
+  (void)edr_sha256_hex((const uint8_t *)r->detection_context, strlen(r->detection_context),
+                       context_sha);
+}
+
+static int script_candidate_fold_eligible(const EdrBehaviorRecord *r) {
+  if (!r || r->type != EDR_EVENT_SCRIPT_POWERSHELL) return 0;
+  if (r->pid == 0u || r->process_start_key == 0u ||
+      r->process_creation_filetime_100ns == 0u ||
+      !r->endpoint_id[0] || !r->tenant_id[0]) {
+    return 0;
+  }
+  if (evidence_pmfe_snapshot_is_positive(r->pmfe_snapshot) ||
+      r->cert_revoked_ancestor || r->collector_evidence_gate[0]) {
+    return 0;
+  }
+  return 1;
+}
+
+static int script_candidate_fold_match_locked(const EdrBehaviorRecord *r,
+                                              int64_t ts,
+                                              const char *content_sha,
+                                              const char *context_sha,
+                                              const char *candidate_id) {
+  uint32_t win_s = script_candidate_fold_window_s();
+  if (win_s == 0u || !r || !content_sha || !context_sha) return 0;
+  int64_t win_ns = (int64_t)win_s * 1000000000LL;
+  for (size_t i = 0u; i < EDR_EVIDENCE_SCRIPT_FOLD_SLOTS; ++i) {
+    ScriptCandidateFoldSlot *s = &s_script_fold[i];
+    if (!s->used) continue;
+    if (candidate_id && candidate_id[0] &&
+        strcmp(s->candidate_id, candidate_id) == 0) {
+      return 0;
+    }
+    if (s->pid != r->pid ||
+        s->process_start_key != r->process_start_key ||
+        s->process_creation_filetime_100ns != r->process_creation_filetime_100ns ||
+        strcmp(s->endpoint_id, r->endpoint_id) != 0 ||
+        strcmp(s->tenant_id, r->tenant_id) != 0 ||
+        strcmp(s->content_sha256, content_sha) != 0 ||
+        strcmp(s->context_sha256, context_sha) != 0) {
+      continue;
+    }
+    if (ts >= s->first_ns && (ts - s->first_ns) <= win_ns) {
+      s->last_ns = ts;
+      s->folded_count++;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static void script_candidate_fold_admit_locked(const EdrBehaviorRecord *r,
+                                               int64_t ts,
+                                               const char *content_sha,
+                                               const char *context_sha,
+                                               const char *candidate_id) {
+  if (script_candidate_fold_window_s() == 0u || !r ||
+      !content_sha || !context_sha || !candidate_id || !candidate_id[0]) {
+    return;
+  }
+  ScriptCandidateFoldSlot *target = NULL;
+  for (size_t i = 0u; i < EDR_EVIDENCE_SCRIPT_FOLD_SLOTS; ++i) {
+    ScriptCandidateFoldSlot *s = &s_script_fold[i];
+    if (!s->used && !target) {
+      target = s;
+      continue;
+    }
+    if (s->used &&
+        s->pid == r->pid &&
+        s->process_start_key == r->process_start_key &&
+        s->process_creation_filetime_100ns == r->process_creation_filetime_100ns &&
+        strcmp(s->endpoint_id, r->endpoint_id) == 0 &&
+        strcmp(s->tenant_id, r->tenant_id) == 0 &&
+        strcmp(s->content_sha256, content_sha) == 0 &&
+        strcmp(s->context_sha256, context_sha) == 0) {
+      target = s;
+      break;
+    }
+  }
+  if (!target) {
+    target = &s_script_fold[s_script_fold_next++ % EDR_EVIDENCE_SCRIPT_FOLD_SLOTS];
+  }
+  memset(target, 0, sizeof(*target));
+  target->used = 1u;
+  target->pid = r->pid;
+  target->process_start_key = r->process_start_key;
+  target->process_creation_filetime_100ns = r->process_creation_filetime_100ns;
+  target->first_ns = ts;
+  target->last_ns = ts;
+  target->folded_count = 0u;
+  copy_s(target->endpoint_id, sizeof(target->endpoint_id), r->endpoint_id);
+  copy_s(target->tenant_id, sizeof(target->tenant_id), r->tenant_id);
+  copy_s(target->content_sha256, sizeof(target->content_sha256), content_sha);
+  copy_s(target->context_sha256, sizeof(target->context_sha256), context_sha);
+  copy_s(target->candidate_id, sizeof(target->candidate_id), candidate_id);
+}
+
 static uint32_t file_write_candidate_fold_window_s(void) {
   return env_u32_clamped("EDR_EVIDENCE_FILE_WRITE_CANDIDATE_FOLD_SEC", 60u, 0u, 300u);
 }
@@ -13357,7 +13619,8 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
   int low_value_file_noise = evidence_is_low_value_file_noise(r, &context_facts, 0);
   int always_low_value_cache_noise =
       evidence_is_agent_self_storage_write(r, &context_facts) ||
-      evidence_is_powershell_startup_cache_noise(r, &context_facts);
+      evidence_is_powershell_startup_cache_noise(r, &context_facts) ||
+      evidence_is_powershell_policy_test_probe(r);
   int gen_elevated = evidence_generation_is_elevated_locked(r, ts);
   if (gen_elevated) {
     low_value_file_noise = always_low_value_cache_noise;
@@ -13592,6 +13855,22 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
       record_metric_drop(r, ts, EDR_EVIDENCE_COALESCED);
       goto done;
     }
+    char ps_content_sha[65] = "";
+    char ps_context_sha[65] = "";
+    int ps_fold_eligible = script_candidate_fold_window_s() > 0u &&
+        script_candidate_fold_eligible(r);
+    if (ps_fold_eligible) {
+      script_candidate_fold_digests(r, ps_content_sha, ps_context_sha);
+      if (script_candidate_fold_match_locked(r, ts, ps_content_sha, ps_context_sha,
+                                             candidate_id)) {
+        s_status.candidate_deduped++;
+        s_status.candidate_reused++;
+        s_status.ordinary_coalesced++;
+        s_status.records_skipped++;
+        record_metric_drop(r, ts, EDR_EVIDENCE_COALESCED);
+        goto done;
+      }
+    }
     const RecentCommitSlot *recent = recent_commit_lookup_locked(candidate_id);
     if (recent && recent->alert_parent_frozen) {
       char record_sha256[65] = "";
@@ -13605,6 +13884,10 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
         if (fw_fold_eligible) {
           file_write_candidate_fold_admit_locked(
               r, ts, resolved_file_key, fw_fold_reason, candidate_id);
+        }
+        if (ps_fold_eligible) {
+          script_candidate_fold_admit_locked(
+              r, ts, ps_content_sha, ps_context_sha, candidate_id);
         }
         candidate_dedupe_admit(r, ts, candidate_id, unresolved, 0, CANDIDATE_ANONYMOUS_NONE);
         s_status.candidate_deduped++;
@@ -13707,6 +13990,9 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
     edr_validation_trace_event(r, "local_retention", "candidate_committed");
     if (fw_fold_eligible) {
       file_write_candidate_fold_admit_locked(r, ts, resolved_file_key, fw_fold_reason, candidate_id);
+    }
+    if (ps_fold_eligible) {
+      script_candidate_fold_admit_locked(r, ts, ps_content_sha, ps_context_sha, candidate_id);
     }
     if (!candidate_existing) {
       s_status.candidate_admitted++;

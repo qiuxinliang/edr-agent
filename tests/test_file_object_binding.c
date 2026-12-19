@@ -202,7 +202,58 @@ static void test_generated_histories_match_retained_facts(void) {
   }
 }
 
+static void test_indexed_matches_unindexed_histories(void) {
+  uint32_t random = 0x51a9u;
+  for (unsigned trial = 0; trial < 200; ++trial) {
+    size_t capacity = (size_t)1u << (trial % 4u); /* 1, 2, 4, 8 */
+    size_t bucket_count = capacity * 2u;
+    if (bucket_count < 2u) bucket_count = 2u;
+    EdrFileObjectBinding plain[8] = {{0}}, indexed[8] = {{0}};
+    uint32_t buckets[16], hash_next[8], heap_slot[8];
+    uint64_t heap_at[8];
+    int32_t heap_pos[8];
+    EdrFileObjectIndex idx = {buckets, bucket_count - 1u, hash_next, heap_slot, heap_at, heap_pos,
+                              capacity, 0u, 0u};
+    EdrFileObjectHistory hp = {0}, hi = {0};
+    edr_file_object_index_reset(&idx);
+    for (unsigned step = 0; step < 40; ++step) {
+      random = random * 1664525u + 1013904223u;
+      uint64_t object = 11u + ((random >> 8u) % 5u);
+      uint64_t at = 100u + ((random >> 12u) % 30u) * 100u;
+      unsigned op = (random >> 24u) % 10u;
+      if (op == 0u) {
+        edr_file_object_binding_unknown_boundary(plain, capacity, &hp, at);
+        edr_file_object_index_unknown_boundary(indexed, &idx, &hi, at);
+      } else if (op <= 3u) {
+        edr_file_object_binding_close(plain, capacity, &hp, object, at);
+        edr_file_object_index_close(indexed, &idx, &hi, object, at);
+      } else {
+        const char *path = (op == 4u) ? NULL : ((random & 1u) ? "path_A" : "path_B");
+        edr_file_object_binding_open(plain, capacity, &hp, object, at, path);
+        edr_file_object_index_open(indexed, &idx, &hi, object, at, path);
+      }
+      assert(hp.evictions == hi.evictions);
+      assert(hp.discarded_through == hi.discarded_through);
+      assert(hp.last_evicted_object == hi.last_evicted_object);
+      assert(hp.last_evicted_at == hi.last_evicted_at);
+      for (uint64_t target = 11; target <= 15; ++target) {
+        for (uint64_t query = 100; query <= 3100; query += 500) {
+          EdrFileObjectResolution dp, di;
+          const char *rp = edr_file_object_binding_resolve_detail(plain, capacity, &hp, target, query, &dp);
+          const char *ri = edr_file_object_index_resolve_detail(indexed, &idx, &hi, target, query, &di);
+          assert((rp == NULL) == (ri == NULL));
+          if (rp) assert(strcmp(rp, ri) == 0);
+          assert(dp.status == di.status);
+          assert(dp.opened_at == di.opened_at);
+          assert(dp.closed_at == di.closed_at);
+        }
+      }
+    }
+  }
+}
+
 void edr_test_file_object_binding_contract(void) {
+  test_indexed_matches_unindexed_histories();
   test_new_generation_does_not_evict_its_own_boundary();
   test_unrelated_eviction(4, 150);
   test_unrelated_eviction(4, 400);

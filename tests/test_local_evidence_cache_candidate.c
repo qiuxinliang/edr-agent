@@ -22160,6 +22160,118 @@ static void test_conditional_suppression_demotes_routine_candidate_only(void) {
   test_unsetenv("EDR_DETECTION_SUPPRESSION_RULES");
 }
 
+static void test_powershell_policy_test_probe_anti_bypass(void) {
+  EdrBehaviorRecord r;
+  init_record(&r, EDR_EVENT_FILE_CREATE);
+  r.priority = 0u;
+  snprintf(r.process_name, sizeof(r.process_name), "powershell.exe");
+  snprintf(r.exe_path, sizeof(r.exe_path),
+           "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+  snprintf(r.cmdline, sizeof(r.cmdline),
+           "powershell.exe -NoProfile -EncodedCommand VwByAGkAdABlAA==");
+  snprintf(r.detection_context, sizeof(r.detection_context),
+           "{\"confidence\":0.98,\"reason\":\"lolbin,script_or_encoded_payload,silverfox_attack_chain_indicator\"}");
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Windows\\SystemTemp\\__PSScriptPolicyTest_0y0lgqoi.12g.ps1");
+  assert(edr_local_evidence_cache_is_candidate(&r) == 0);
+  r.type = EDR_EVENT_FILE_WRITE;
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Windows\\SystemTemp\\__PSScriptPolicyTest_usitg5ps.iud.psm1");
+  assert(edr_local_evidence_cache_is_candidate(&r) == 0);
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Users\\alice\\AppData\\Local\\Temp\\__PSScriptPolicyTest_abcd1234.x9y.ps1");
+  assert(edr_local_evidence_cache_is_candidate(&r) == 0);
+
+  /* Anti-bypass: wrong actor, untrusted exe, wrong name pattern, nested dir, ADS, PMFE, cert, script. */
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Windows\\SystemTemp\\__PSScriptPolicyTest_0y0lgqoi.12g.ps1");
+  snprintf(r.process_name, sizeof(r.process_name), "cmd.exe");
+  assert(edr_local_evidence_cache_is_candidate(&r) == 1);
+  snprintf(r.process_name, sizeof(r.process_name), "powershell.exe");
+  snprintf(r.exe_path, sizeof(r.exe_path), "C:\\Temp\\powershell.exe");
+  assert(edr_local_evidence_cache_is_candidate(&r) == 1);
+  snprintf(r.exe_path, sizeof(r.exe_path),
+           "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Windows\\SystemTemp\\__PSScriptPolicyTest_evil.ps1");
+  assert(edr_local_evidence_cache_is_candidate(&r) == 1);
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Windows\\SystemTemp\\sub\\__PSScriptPolicyTest_0y0lgqoi.12g.ps1");
+  assert(edr_local_evidence_cache_is_candidate(&r) == 1);
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Windows\\SystemTemp\\__PSScriptPolicyTest_0y0lgqoi.12g.ps1:ads");
+  assert(edr_local_evidence_cache_is_candidate(&r) == 1);
+  snprintf(r.file_path, sizeof(r.file_path),
+           "C:\\Windows\\SystemTemp\\__PSScriptPolicyTest_0y0lgqoi.12g.ps1");
+  snprintf(r.pmfe_snapshot, sizeof(r.pmfe_snapshot),
+           "{\"verdict\":\"suspicious\",\"stomp_suspicious\":1}");
+  assert(edr_local_evidence_cache_is_candidate(&r) == 1);
+  r.pmfe_snapshot[0] = '\0';
+  r.cert_revoked_ancestor = 1u;
+  assert(edr_local_evidence_cache_is_candidate(&r) == 1);
+  r.cert_revoked_ancestor = 0u;
+  snprintf(r.script_snippet, sizeof(r.script_snippet), "Invoke-Expression $payload");
+  assert(edr_local_evidence_cache_is_candidate(&r) == 1);
+}
+
+static void test_script_candidate_exact_duplicate_folding(void) {
+  char db[512];
+  assert(make_test_sqlite_path(db, sizeof(db)) == 0);
+  cleanup_test_sqlite_path(db);
+  test_setenv("EDR_EVIDENCE_SCRIPT_CANDIDATE_FOLD_SEC", "5");
+  assert(edr_local_evidence_cache_open(db, 32u, 24u) == 0);
+
+  EdrBehaviorRecord r;
+  init_record(&r, EDR_EVENT_SCRIPT_POWERSHELL);
+  snprintf(r.tenant_id, sizeof(r.tenant_id), "t-psfold");
+  snprintf(r.endpoint_id, sizeof(r.endpoint_id), "ep-psfold");
+  r.pid = 7976u;
+  r.process_start_key = 99001u;
+  r.process_creation_filetime_100ns = UINT64_C(133700000000099001);
+  r.priority = 0u;
+  snprintf(r.process_name, sizeof(r.process_name), "powershell.exe");
+  snprintf(r.exe_path, sizeof(r.exe_path),
+           "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+  snprintf(r.detection_context, sizeof(r.detection_context),
+           "{\"engine\":\"p0_rule\",\"confidence\":1.0,\"priority\":0,\"reason\":\"script_sensor_content\"}");
+  int64_t base_ns = INT64_C(1797655092000000000);
+
+  /* 1. 10 duplicate type=40 events with identical snippet+context collapse to 1. */
+  for (int i = 0; i < 10; ++i) {
+    snprintf(r.event_id, sizeof(r.event_id), "ps-dup-%d", i);
+    r.event_time_ns = base_ns + (int64_t)i * INT64_C(100000000);
+    edr_local_evidence_cache_record_behavior(&r);
+  }
+  assert(sqlite_scalar_integer(db, "SELECT COUNT(*) FROM p0_candidates;") == 1);
+
+  /* 2. Distinct script_snippet with identical detection_context is NOT folded. */
+  snprintf(r.event_id, sizeof(r.event_id), "ps-distinct-chunk");
+  snprintf(r.script_snippet, sizeof(r.script_snippet), "Write-Output 'chunk-2'");
+  r.event_time_ns = base_ns + INT64_C(1500000000);
+  edr_local_evidence_cache_record_behavior(&r);
+  assert(sqlite_scalar_integer(db, "SELECT COUNT(*) FROM p0_candidates;") == 2);
+
+  /* 2b. Distinct powershell_script_block with empty script_snippet and identical context is NOT folded. */
+  r.script_snippet[0] = '\0';
+  snprintf(r.event_id, sizeof(r.event_id), "ps-distinct-block");
+  snprintf(r.powershell_script_block, sizeof(r.powershell_script_block), "Write-Output 'block-2'");
+  r.event_time_ns = base_ns + INT64_C(2000000000);
+  edr_local_evidence_cache_record_behavior(&r);
+  assert(sqlite_scalar_integer(db, "SELECT COUNT(*) FROM p0_candidates;") == 3);
+
+  /* 3. After the 5s window expires, the original snippet+context is admitted again. */
+  r.script_snippet[0] = '\0';
+  r.powershell_script_block[0] = '\0';
+  snprintf(r.event_id, sizeof(r.event_id), "ps-after-window");
+  r.event_time_ns = base_ns + INT64_C(7000000000);
+  edr_local_evidence_cache_record_behavior(&r);
+  assert(sqlite_scalar_integer(db, "SELECT COUNT(*) FROM p0_candidates;") == 4);
+
+  edr_local_evidence_cache_close();
+  cleanup_test_sqlite_path(db);
+  test_unsetenv("EDR_EVIDENCE_SCRIPT_CANDIDATE_FOLD_SEC");
+}
+
 static void test_post_file_dedup_per_candidate_and_ransom_guard(void) {
   char db[512], cand_a[160], cand_b[160];
   assert(make_test_sqlite_path(db, sizeof(db)) == 0);
@@ -23453,6 +23565,8 @@ int main(int argc, char **argv) {
   RUN_CACHE_CASE("context", test_configured_noise_dir_filters_context_facts_and_honors_guardrails());
   RUN_CACHE_CASE("context", test_configurable_noise_toggles_and_self_storage_guard());
   RUN_CACHE_CASE("context", test_conditional_suppression_demotes_routine_candidate_only());
+  RUN_CACHE_CASE("context", test_powershell_policy_test_probe_anti_bypass());
+  RUN_CACHE_CASE("context", test_script_candidate_exact_duplicate_folding());
 #endif
   RUN_CACHE_CASE("context", test_rtq_signed_scope_and_legacy_aliases());
   RUN_CACHE_CASE("context", test_file_sha256_query_uses_file_evidence_cache());
