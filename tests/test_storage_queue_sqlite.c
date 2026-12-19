@@ -5030,6 +5030,19 @@ int main(void) {
     assert(sqlite3_prepare_v2(qdb, "PRAGMA auto_vacuum;", -1, &vst, NULL) == SQLITE_OK);
     assert(sqlite3_step(vst) == SQLITE_ROW && sqlite3_column_int(vst, 0) == 2);
     sqlite3_finalize(vst);
+    assert(sqlite3_prepare_v2(
+               qdb,
+               "EXPLAIN QUERY PLAN SELECT id "
+               "FROM event_queue INDEXED BY idx_queue_pending_retention "
+               "WHERE status='pending' AND id>0 ORDER BY id LIMIT 32;",
+               -1, &vst, NULL) == SQLITE_OK);
+    int used_partial_idx = 0;
+    while (sqlite3_step(vst) == SQLITE_ROW) {
+      const char *detail = (const char *)sqlite3_column_text(vst, 3);
+      if (detail && strstr(detail, "idx_queue_pending_retention")) used_partial_idx = 1;
+    }
+    sqlite3_finalize(vst);
+    assert(used_partial_idx == 1);
     sqlite3_close(qdb);
     edr_storage_queue_close();
     (void)remove(qvac_path);

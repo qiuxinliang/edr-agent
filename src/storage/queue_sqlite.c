@@ -1636,7 +1636,7 @@ static int queue_maintenance_stage_locked(unsigned stage,QueueMaintenanceBudget 
   static const char *selects[]={
     "SELECT id," QUEUE_LEDGER_EVENT_COST("") ","
       "(created_at<?2 AND status='pending' AND (severity=0 OR (severity=1 AND origin_row_id=0))) "
-      "FROM event_queue WHERE id>?1 ORDER BY id LIMIT ?3;",
+      "FROM event_queue INDEXED BY idx_queue_pending_retention WHERE status='pending' AND id>?1 ORDER BY id LIMIT ?3;",
     "SELECT id," QUEUE_LEDGER_JOURNAL_COST("") ",(state='pending_intent' AND created_at<?2) "
       "FROM enforcement_terminal_journal WHERE id>?1 ORDER BY id LIMIT ?3;",
     "SELECT id," QUEUE_LEDGER_JOURNAL_COST("") ","
