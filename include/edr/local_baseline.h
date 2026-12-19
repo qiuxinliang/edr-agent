@@ -57,7 +57,20 @@ typedef struct {
   uint8_t signer_trusted;                /* 1=可信代码签名链，0=未签名/不可信 */
   uint8_t maintenance_or_signed_update;  /* 1=24h 内合法软件更新或 IT 维护窗 */
   uint8_t parent_query_only; /* A subsequent action is not another process start. */
+  uint8_t untrusted_reason;  /* Optional EdrBaselineUntrustedReason diagnostic cause. */
 } EdrBaselineObservation;
+
+typedef enum {
+  EDR_BASELINE_UNTRUSTED_UNKNOWN = 0,
+  EDR_BASELINE_UNTRUSTED_MISSING_PATH,
+  EDR_BASELINE_UNTRUSTED_CERT_REVOKED,
+  EDR_BASELINE_UNTRUSTED_EXPLICIT_UNSIGNED,
+  EDR_BASELINE_UNTRUSTED_PENDING_OR_PATH
+} EdrBaselineUntrustedReason;
+
+#define EDR_BASELINE_SCORE_REASON_TOTAL 0x01u
+#define EDR_BASELINE_SCORE_REASON_HST   0x02u
+#define EDR_BASELINE_SCORE_REASON_HEUR  0x04u
 
 /* First failed recovery condition, distinct from entering the frozen state. */
 typedef enum {
@@ -79,6 +92,7 @@ typedef struct {
   uint8_t admitted_to_staging;
   uint8_t staging_full; /* Eligible but refused to preserve pending samples. */
   EdrBaselineReset recovery_reset;
+  uint8_t reset_score_reason; /* Bitmask of EDR_BASELINE_SCORE_REASON_*. */
   uint8_t request_collection; /* Warm, corroborated shadow score. Never a verdict. */
 } EdrBaselineVerdict;
 

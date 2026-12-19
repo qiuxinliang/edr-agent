@@ -490,9 +490,16 @@ void edr_local_baseline_evaluate_with_delay(EdrLocalBaselineEngine *eng,
      * static_heur <= 0.03, so enforce total_score >= 0.50 only post-warmup. */
     if (obs->hard_ioa_score > 0.0f) out->recovery_reset = EDR_BASELINE_RESET_HARD_IOA;
     else if (!obs->signer_trusted) out->recovery_reset = EDR_BASELINE_RESET_UNTRUSTED;
-    else if ((eng->matured_samples >= 512u && out->total_score >= 0.50f) ||
-             out->hst_score >= 0.45f ||
-             obs->static_heur_score >= 0.20f) out->recovery_reset = EDR_BASELINE_RESET_SCORE;
+    else {
+      uint8_t score_mask = 0u;
+      if (eng->matured_samples >= 512u && out->total_score >= 0.50f) score_mask |= EDR_BASELINE_SCORE_REASON_TOTAL;
+      if (out->hst_score >= 0.45f) score_mask |= EDR_BASELINE_SCORE_REASON_HST;
+      if (obs->static_heur_score >= 0.20f) score_mask |= EDR_BASELINE_SCORE_REASON_HEUR;
+      if (score_mask) {
+        out->recovery_reset = EDR_BASELINE_RESET_SCORE;
+        out->reset_score_reason = score_mask;
+      }
+    }
     if (out->recovery_reset != EDR_BASELINE_RESET_NONE) {
       eng->frozen_clean_streak = 0u;
       eng->frozen_since_ns = obs->event_ns;

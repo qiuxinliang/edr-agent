@@ -1623,9 +1623,12 @@ static int baseline_path_is_system_task_path(const char *path) {
 static int baseline_resolve_signer_trusted(const EdrBehaviorRecord *br,
                                            const char *actor_or_child_path,
                                            char *signer_out,
-                                           size_t signer_cap) {
+                                           size_t signer_cap,
+                                           uint8_t *untrusted_reason_out) {
   if (signer_out && signer_cap > 0u) signer_out[0] = '\0';
+  if (untrusted_reason_out) *untrusted_reason_out = EDR_BASELINE_UNTRUSTED_UNKNOWN;
   if (!br || br->cert_revoked_ancestor != 0u) {
+    if (untrusted_reason_out) *untrusted_reason_out = EDR_BASELINE_UNTRUSTED_CERT_REVOKED;
     return 0;
   }
 #ifdef _WIN32
@@ -1637,6 +1640,7 @@ static int baseline_resolve_signer_trusted(const EdrBehaviorRecord *br,
         snprintf(signer_out, signer_cap, "%s", ev.signer);
       }
       if (strcmp(ev.revocation, "revoked") == 0) {
+        if (untrusted_reason_out) *untrusted_reason_out = EDR_BASELINE_UNTRUSTED_CERT_REVOKED;
         return 0;
       }
       if (strcmp(ev.signature_status, "verified") == 0 ||
@@ -1647,6 +1651,7 @@ static int baseline_resolve_signer_trusted(const EdrBehaviorRecord *br,
       }
       if (strcmp(ev.signature_status, "unsigned") == 0 ||
           strcmp(ev.signature_status, "invalid") == 0) {
+        if (untrusted_reason_out) *untrusted_reason_out = EDR_BASELINE_UNTRUSTED_EXPLICIT_UNSIGNED;
         return 0;
       }
       if (ev.signer[0] && edr_local_baseline_runtime_match_trusted_publisher(ev.signer)) {
@@ -1668,6 +1673,11 @@ static int baseline_resolve_signer_trusted(const EdrBehaviorRecord *br,
       baseline_path_is_system_task_path(br->scheduled_task_path)) {
     if (signer_out && signer_cap > 0u) snprintf(signer_out, signer_cap, "%s", "Windows Built-in Task");
     return 1;
+  }
+  if (untrusted_reason_out) {
+    *untrusted_reason_out = (!actor_or_child_path || !actor_or_child_path[0])
+                                ? EDR_BASELINE_UNTRUSTED_MISSING_PATH
+                                : EDR_BASELINE_UNTRUSTED_PENDING_OR_PATH;
   }
   return 0;
 }
@@ -1861,7 +1871,10 @@ static void edr_preprocess_feed_local_baseline(const EdrBehaviorRecord *br, int 
     else if (br->parent_path[0]) signer_probe_path = br->parent_path;
   }
   char actor_signer[64];
-  obs.signer_trusted = (uint8_t)baseline_resolve_signer_trusted(br, signer_probe_path, actor_signer, sizeof(actor_signer));
+  uint8_t untrusted_reason = EDR_BASELINE_UNTRUSTED_UNKNOWN;
+  obs.signer_trusted = (uint8_t)baseline_resolve_signer_trusted(
+      br, signer_probe_path, actor_signer, sizeof(actor_signer), &untrusted_reason);
+  obs.untrusted_reason = obs.signer_trusted ? EDR_BASELINE_UNTRUSTED_UNKNOWN : untrusted_reason;
 
   float hard = p0_emitted > 0 ? 0.90f : 0.0f;
   float imm = baseline_immutable_hard_prior_score(br, obs.signer_trusted);

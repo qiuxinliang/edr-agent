@@ -913,6 +913,24 @@ static uint32_t s_rt_rollback_hours = 48u;
 static int64_t s_rt_maintenance_until_ms = 0;
 static char s_rt_trusted_publishers[1024] = "";
 static EdrLocalBaselineRuntimeStats s_rt_stats;
+typedef struct {
+  uint64_t untrusted_missing_path;
+  uint64_t untrusted_revoked;
+  uint64_t untrusted_unsigned;
+  uint64_t untrusted_pending;
+  uint64_t score_total;
+  uint64_t score_hst;
+  uint64_t score_heur;
+  uint32_t last_untrusted_type;
+  uint8_t last_untrusted_reason;
+  char last_untrusted_proc[48];
+  uint32_t last_score_type;
+  float last_score_heur;
+  float last_score_hst;
+  float last_score_total;
+  char last_score_proc[48];
+} BaselineResetDiag;
+static BaselineResetDiag s_rt_reset_diag;
 static uint64_t s_rt_staging_full_count;
 static EdrLocalBaselineAnomaly s_rt_anomalies[EDR_BASELINE_TOP_ANOMALIES_CAP];
 static uint32_t s_rt_anomaly_used = 0u;
@@ -1202,6 +1220,7 @@ int edr_local_baseline_runtime_init(const char *evidence_cache_path,
     return 0;
   }
   memset(&s_rt_stats, 0, sizeof(s_rt_stats));
+  memset(&s_rt_reset_diag, 0, sizeof(s_rt_reset_diag));
   memset(s_rt_anomalies, 0, sizeof(s_rt_anomalies));
   memset(s_signed_changes, 0, sizeof(s_signed_changes));
   s_signed_change_head = 0u;
@@ -1457,8 +1476,32 @@ int edr_local_baseline_runtime_evaluate_detail_with_ref(
   s_rt_stats.evaluated_count++;
   switch (out->recovery_reset) {
     case EDR_BASELINE_RESET_HARD_IOA: s_rt_stats.reset_hard_ioa++; break;
-    case EDR_BASELINE_RESET_UNTRUSTED: s_rt_stats.reset_untrusted++; break;
-    case EDR_BASELINE_RESET_SCORE: s_rt_stats.reset_score++; break;
+    case EDR_BASELINE_RESET_UNTRUSTED:
+      s_rt_stats.reset_untrusted++;
+      switch (obs->untrusted_reason) {
+        case EDR_BASELINE_UNTRUSTED_MISSING_PATH: s_rt_reset_diag.untrusted_missing_path++; break;
+        case EDR_BASELINE_UNTRUSTED_CERT_REVOKED: s_rt_reset_diag.untrusted_revoked++; break;
+        case EDR_BASELINE_UNTRUSTED_EXPLICIT_UNSIGNED: s_rt_reset_diag.untrusted_unsigned++; break;
+        case EDR_BASELINE_UNTRUSTED_PENDING_OR_PATH: s_rt_reset_diag.untrusted_pending++; break;
+        default: break;
+      }
+      s_rt_reset_diag.last_untrusted_type = event_type;
+      s_rt_reset_diag.last_untrusted_reason = obs->untrusted_reason;
+      snprintf(s_rt_reset_diag.last_untrusted_proc, sizeof(s_rt_reset_diag.last_untrusted_proc),
+               "%s", (child_proc && child_proc[0]) ? child_proc : "unknown");
+      break;
+    case EDR_BASELINE_RESET_SCORE:
+      s_rt_stats.reset_score++;
+      if (out->reset_score_reason & EDR_BASELINE_SCORE_REASON_TOTAL) s_rt_reset_diag.score_total++;
+      if (out->reset_score_reason & EDR_BASELINE_SCORE_REASON_HST) s_rt_reset_diag.score_hst++;
+      if (out->reset_score_reason & EDR_BASELINE_SCORE_REASON_HEUR) s_rt_reset_diag.score_heur++;
+      s_rt_reset_diag.last_score_type = event_type;
+      s_rt_reset_diag.last_score_heur = obs->static_heur_score;
+      s_rt_reset_diag.last_score_hst = out->hst_score;
+      s_rt_reset_diag.last_score_total = out->total_score;
+      snprintf(s_rt_reset_diag.last_score_proc, sizeof(s_rt_reset_diag.last_score_proc),
+               "%s", (child_proc && child_proc[0]) ? child_proc : "unknown");
+      break;
     case EDR_BASELINE_RESET_NONE: break;
   }
   if (obs->hard_ioa_score >= 0.5f) {
@@ -1800,6 +1843,7 @@ size_t edr_local_baseline_runtime_tick(int64_t now_ns) {
   size_t matured = 0u;
   int report_frozen = 0;
   EdrLocalBaselineRuntimeStats frozen;
+  BaselineResetDiag reset_diag;
   RT_LOCK();
   if (!s_rt_eng || !s_rt_enabled) {
     RT_UNLOCK();
@@ -1844,6 +1888,7 @@ size_t edr_local_baseline_runtime_tick(int64_t now_ns) {
 #endif
         if (edr_local_baseline_get_state(s_rt_eng) == EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT) {
           runtime_stats_locked(&frozen);
+          reset_diag = s_rt_reset_diag;
           report_frozen = 1;
         }
       }
@@ -1855,10 +1900,30 @@ size_t edr_local_baseline_runtime_tick(int64_t now_ns) {
     int64_t elapsed = frozen.frozen_since_ns > 0 && frozen.last_event_ns > frozen.frozen_since_ns
                           ? frozen.last_event_ns - frozen.frozen_since_ns : 0;
     fprintf(stderr, "[local_baseline][frozen] streak=%u elapsed_event_s=%lld "
-                    "reset_hard_ioa=%llu reset_untrusted=%llu reset_score=%llu reset_alert=%llu\n",
+                    "reset_hard_ioa=%llu "
+                    "reset_untrusted=%llu(nopath=%llu,rev=%llu,unsig=%llu,pend=%llu,last=%s/t%u/r%u) "
+                    "reset_score=%llu(tot=%llu,hst=%llu,heur=%llu,last=%s/t%u/h=%.2f/s=%.2f/tot=%.2f) "
+                    "reset_alert=%llu\n",
             (unsigned)frozen.frozen_clean_streak, (long long)(elapsed / 1000000000LL),
-            (unsigned long long)frozen.reset_hard_ioa, (unsigned long long)frozen.reset_untrusted,
-            (unsigned long long)frozen.reset_score, (unsigned long long)frozen.reset_alert);
+            (unsigned long long)frozen.reset_hard_ioa,
+            (unsigned long long)frozen.reset_untrusted,
+            (unsigned long long)reset_diag.untrusted_missing_path,
+            (unsigned long long)reset_diag.untrusted_revoked,
+            (unsigned long long)reset_diag.untrusted_unsigned,
+            (unsigned long long)reset_diag.untrusted_pending,
+            reset_diag.last_untrusted_proc[0] ? reset_diag.last_untrusted_proc : "-",
+            (unsigned)reset_diag.last_untrusted_type,
+            (unsigned)reset_diag.last_untrusted_reason,
+            (unsigned long long)frozen.reset_score,
+            (unsigned long long)reset_diag.score_total,
+            (unsigned long long)reset_diag.score_hst,
+            (unsigned long long)reset_diag.score_heur,
+            reset_diag.last_score_proc[0] ? reset_diag.last_score_proc : "-",
+            (unsigned)reset_diag.last_score_type,
+            (double)reset_diag.last_score_heur,
+            (double)reset_diag.last_score_hst,
+            (double)reset_diag.last_score_total,
+            (unsigned long long)frozen.reset_alert);
   }
   return matured;
 }
@@ -2097,6 +2162,7 @@ void edr_local_baseline_runtime_shutdown(void) {
     s_rt_eng = NULL;
   }
   memset(&s_rt_stats, 0, sizeof(s_rt_stats));
+  memset(&s_rt_reset_diag, 0, sizeof(s_rt_reset_diag));
   memset(s_rt_anomalies, 0, sizeof(s_rt_anomalies));
   memset(s_signed_changes, 0, sizeof(s_signed_changes));
   s_signed_change_head = 0u;

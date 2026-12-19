@@ -352,6 +352,7 @@ static void test_cold_start_frozen_recovery(void) {
   obs.static_heur_score = 0.25f;
   edr_local_baseline_evaluate(eng, &obs, &v);
   assert(v.recovery_reset == EDR_BASELINE_RESET_SCORE);
+  assert(v.reset_score_reason == EDR_BASELINE_SCORE_REASON_HEUR);
 
   memset(&obs, 0, sizeof(obs));
   obs.event_ns = t0 + 1200LL * 1000000000LL;
