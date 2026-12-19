@@ -199,9 +199,16 @@ int main(int argc,char **argv) {
   pf = fopen(keep_file, "wb"); assert(pf && fputs("keep", pf) >= 0 && !fclose(pf));
   time_t old_t = time(NULL) - 120;
 #ifdef _WIN32
-  struct _utimbuf tb = {old_t, old_t};
-  assert(_utime(old_work, &tb) == 0);
-  assert(_utime(keep_dir, &tb) == 0);
+  unsigned long long ticks = ((unsigned long long)old_t + 11644473600ULL) * 10000000ULL;
+  FILETIME old_ft = {(DWORD)(ticks & 0xFFFFFFFFULL), (DWORD)(ticks >> 32)};
+  HANDLE h_old = CreateFileA(old_work, FILE_WRITE_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  assert(h_old != INVALID_HANDLE_VALUE && SetFileTime(h_old, NULL, &old_ft, &old_ft) && CloseHandle(h_old));
+  HANDLE h_keep = CreateFileA(keep_dir, FILE_WRITE_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  assert(h_keep != INVALID_HANDLE_VALUE && SetFileTime(h_keep, NULL, &old_ft, &old_ft) && CloseHandle(h_keep));
 #else
   char outside_target[900], link_work[900], link_escape[950];
   snprintf(outside_target, sizeof(outside_target), "%s/outside_target.txt", prune_dir);

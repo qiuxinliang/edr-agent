@@ -96,7 +96,9 @@ $passed=@($ast.FindAll({param($n) $n -is [Management.Automation.Language.IfState
 Check ($passed.Count -eq 1) 'durable_passed_branch_unique'
 function Get-Sha256([string]$Path){return 'fixture-hash'}
 function Remove-Item { [CmdletBinding()]param([string]$LiteralPath,[switch]$Force) }
-$resumeHealthObservationPassed=$true;$running=$true;$report=@{};$currentPath='fixture';$stagedPath='fixture';$script:stages.Clear()
+function Get-SnapshotTagsFromPaths { param([string[]]$Paths) return @() }
+function Invoke-PruneOldRollbackSnapshots { param([string]$InstallDirectory,[int]$KeepRollbackSnapshots,[int]$KeepFailedSnapshots,[string[]]$PreserveTags) }
+$resumeHealthObservationPassed=$true;$running=$true;$report=@{};$currentPath='fixture';$stagedPath='fixture';$backupPath='';$runtimePlan=@();$installFull='';$script:stages.Clear()
 & ([scriptblock]::Create($passed[0].Extent.Text+"`nthrow 'durable_passed_did_not_return'"))
 Check ($report.status -eq 'succeeded' -and $script:stages.Count -eq 1 -and $script:stages[0] -eq 'completed') 'durable_passed_no_reobservation'
 $running=$false;$caught=$false
