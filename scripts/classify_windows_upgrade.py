@@ -17,7 +17,6 @@ CLASS_RISK = {"binary_hot": 0, "runtime_bundle": 1, "installer_required": 2}
 INSTALLER_REQUIRED_PREFIXES = (
     "config/",
     "install/windows-inno/",
-    "install/windows-setup-ui/",
     "models/",
     "rules/",
     "third_party/windivert/",

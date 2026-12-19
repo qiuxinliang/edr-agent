@@ -82,15 +82,11 @@ def stage(assets, destination, expected, arch, candidate):
     shutil.copytree(assets, destination / 'assets')
     prefix = f'edr-agent-{expected["tag"]}-windows-{arch}-'
     unpack(assets / (prefix + 'exe.zip'), destination / 'runtime')
-    unpack(assets / (prefix + 'setup-ui.zip'), destination / 'ui')
-    runtime, ui = destination / 'runtime', destination / 'ui'
+    runtime = destination / 'runtime'
     if (runtime / 'VERSION').read_text().strip() != expected['tag'][4:]:
         raise ValueError('Runtime version mismatch')
     identities = [(runtime / 'FDSensor.exe', assets / (prefix + 'FDSensor.exe')),
                   (runtime / 'edr_agent_setup.exe', assets / (prefix + 'setup.exe'))]
-    if candidate:
-        identities.extend(((ui / 'FDSecuritySetup.exe', assets / (prefix + 'setup.exe')),
-                           (ui / 'setup-ui-manifest.json', runtime / 'full-installer-manifest.json')))
     for left, right in identities:
         if cp.digest(left) != cp.digest(right):
             raise ValueError('Installer/runtime/raw asset identity mismatch')
@@ -104,24 +100,17 @@ def stage(assets, destination, expected, arch, candidate):
         if cp.digest(child(runtime, entry['name'])) != entry['sha256']:
             raise ValueError('Runtime component hash mismatch')
     runtime_status = 'unsigned' if candidate else 'signed'
-    for root, manifest_name, setup_name, status in (
-            (ui, 'setup-ui-manifest.json', 'FDSecuritySetup.exe', 'unsigned'),
-            (runtime, 'full-installer-manifest.json', 'edr_agent_setup.exe', runtime_status)):
-        manifest = read(root / manifest_name)
-        hashes = {'setup_exe_sha256': root / setup_name,
-                  'agent_binary_sha256': runtime / 'FDSensor.exe',
-                  'runtime_identity_sha256': runtime / 'native-package-integrity.json'}
-        if root == ui:
-            hashes['ui_exe_sha256'] = ui / 'FDSecuritySetupUI.exe'
-            if manifest.get('ui_exe_signed') is not False:
-                raise ValueError('Setup UI executable must remain unsigned')
-        for key, path in hashes.items():
-            if manifest.get(key) != cp.digest(path):
-                raise ValueError('Installer manifest hash mismatch: ' + key)
-        if (manifest['version'] != expected['tag'][4:] or manifest['target_arch'] != arch
-                or manifest['setup_target_arch'] != arch or manifest['capabilities']['signature_status'] != status
-                or manifest.get('setup_exe_signed') is not (status == 'signed')):
-            raise ValueError('Installer version/architecture/signature closure mismatch')
+    manifest = read(runtime / 'full-installer-manifest.json')
+    hashes = {'setup_exe_sha256': runtime / 'edr_agent_setup.exe',
+              'agent_binary_sha256': runtime / 'FDSensor.exe',
+              'runtime_identity_sha256': runtime / 'native-package-integrity.json'}
+    for key, path in hashes.items():
+        if manifest.get(key) != cp.digest(path):
+            raise ValueError('Installer manifest hash mismatch: ' + key)
+    if (manifest['version'] != expected['tag'][4:] or manifest['target_arch'] != arch
+            or manifest['setup_target_arch'] != arch or manifest['capabilities']['signature_status'] != runtime_status
+            or manifest.get('setup_exe_signed') is not (runtime_status == 'signed')):
+        raise ValueError('Installer version/architecture/signature closure mismatch')
     if read(runtime / 'package-capabilities.json')['signature_status'] != runtime_status:
         raise ValueError('Runtime signature closure mismatch')
     if not candidate:
@@ -133,8 +122,7 @@ def stage(assets, destination, expected, arch, candidate):
 def compare(original, signed, thumbprint, subject):
     for root, allowed, additions in (
         ('runtime', NATIVE | {'native-package-integrity.json', 'package-capabilities.json',
-                             'edr_agent_setup.exe', 'full-installer-manifest.json'}, {'full-installer-manifest.p7s'}),
-        ('ui', {'FDSecuritySetup.exe', 'setup-ui-manifest.json'}, {'setup-ui-manifest.p7s'})):
+                             'edr_agent_setup.exe', 'full-installer-manifest.json'}, {'full-installer-manifest.p7s'}),):
         before, after = inventory(original / root), inventory(signed / root)
         if set(after) != set(before) | additions:
             raise ValueError('Signed package file set changed: ' + root)
@@ -149,14 +137,8 @@ def compare(original, signed, thumbprint, subject):
                 entry['sha256'] = cp.digest(child(signed / 'runtime', entry['name']))
         if before != after:
             raise ValueError('Runtime metadata changed outside signing contract')
-    before, after = read(original / 'ui/setup-ui-manifest.json'), read(signed / 'ui/setup-ui-manifest.json')
-    for key in ('setup_exe_sha256', 'agent_binary_sha256', 'runtime_identity_sha256', 'generated_at_utc'):
-        before[key] = after[key]  # Hashes were independently checked by stage().
-    before.update(publisher_thumbprint=thumbprint)
-    if before != after:
-        raise ValueError('Installer contract changed outside signing fields')
     full = read(signed / 'runtime/full-installer-manifest.json')
-    if full != headless_manifest(signed / 'runtime', read(original / 'ui/setup-ui-manifest.json'),
+    if full != headless_manifest(signed / 'runtime', read(original / 'runtime/full-installer-manifest.json'),
                                  thumbprint, full.get('generated_at_utc')):
         raise ValueError('Headless installer contract changed outside signing fields')
     before = read(next((original / 'assets').glob('*artifact-manifest.json')))

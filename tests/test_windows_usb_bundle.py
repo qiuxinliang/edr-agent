@@ -58,15 +58,11 @@ class BundleTests(unittest.TestCase):
             full.update(name='FDSecurity Headless Installer', setup_exe='FDSecuritySetup.exe', setup_exe_signed=True,
                         setup_exe_sha256=cp.hashlib.sha256(runtime['edr_agent_setup.exe']).hexdigest(), capabilities=caps)
         runtime['full-installer-manifest.json'] = json.dumps(full).encode()
-        ui = {'FDSecuritySetupUI.exe': b'ui', 'FDSecuritySetup.exe': ui_setup,
-              'setup-ui-manifest.json': json.dumps(m).encode()}
         if not candidate:
             runtime['full-installer-manifest.p7s'] = b'headless-cms'
-            ui['setup-ui-manifest.p7s'] = b'ui-cms'
-        for suffix, files in [('exe.zip', runtime), ('setup-ui.zip', ui)]:
-            with zipfile.ZipFile(assets / (prefix+suffix), 'w') as z:
-                for name, value in files.items():
-                    z.writestr(name, value)
+        with zipfile.ZipFile(assets / (prefix+'exe.zip'), 'w') as z:
+            for name, value in runtime.items():
+                z.writestr(name, value)
         for suffix, value in [('FDSensor.exe', runtime['FDSensor.exe']), ('setup.exe', runtime['edr_agent_setup.exe'])]:
             (assets / (prefix+suffix)).write_bytes(value)
         signature = dict(status='unsigned') if candidate else dict(status='signed', authenticode_scope='headless', format='cms-detached-sha256', signer_thumbprint=PIN, signer_subject='publisher')
@@ -120,11 +116,11 @@ class BundleTests(unittest.TestCase):
     def test_metadata_changes_outside_signing_rejected(self):
         for candidate, name in [(True, 'before'), (False, 'after')]:
             bundle.stage(self.fixture(candidate), self.root/name, SOURCE, self.arch, candidate)
-        path = self.root/'after/ui/setup-ui-manifest.json'
+        path = self.root/'after/runtime/full-installer-manifest.json'
         m = bundle.read(path)
         m['preserves_existing_identity'] = False
         path.write_text(json.dumps(m))
-        with self.assertRaisesRegex(ValueError, 'Installer contract'):
+        with self.assertRaisesRegex(ValueError, 'Headless installer contract'):
             bundle.compare(self.root/'before', self.root/'after', PIN, 'publisher')
 
     def test_cross_architecture_input_rejected(self):
@@ -139,63 +135,26 @@ class BundleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             bundle.compare(self.root/'before',self.root/'after',PIN,'publisher')
 
-    def test_unsigned_ui_wrapper_is_immutable(self):
-        for candidate, name in [(True, 'before'), (False, 'after')]:
-            bundle.stage(self.fixture(candidate), self.root/name, SOURCE, self.arch, candidate)
-        path = self.root/'after/ui/FDSecuritySetupUI.exe'
-        path.write_bytes(b'ui-signed-or-replaced')
-        with self.assertRaisesRegex(ValueError, 'immutable'):
-            bundle.compare(self.root/'before', self.root/'after', PIN, 'publisher')
-
-    def test_self_consistent_unsigned_gui_replacement_rejected(self):
-        for candidate, name in [(True, 'before'), (False, 'after')]:
-            bundle.stage(self.fixture(candidate), self.root/name, SOURCE, self.arch, candidate)
-        gui = self.root/'after/ui/FDSecuritySetupUI.exe'
-        gui.write_bytes(b'replaced-but-self-consistent-unsigned-gui')
-        manifest_path=self.root/'after/ui/setup-ui-manifest.json'
-        manifest=bundle.read(manifest_path)
-        manifest['ui_exe_sha256']=cp.digest(gui)
-        manifest_path.write_text(json.dumps(manifest))
-        with self.assertRaisesRegex(ValueError,'immutable'):
-            bundle.compare(self.root/'before',self.root/'after',PIN,'publisher')
-
-    def test_ui_entry_point_signature_claim_cannot_change(self):
-        for candidate, name in [(True, 'before'), (False, 'after')]:
-            bundle.stage(self.fixture(candidate), self.root/name, SOURCE, self.arch, candidate)
-        path = self.root/'after/ui/setup-ui-manifest.json'
-        manifest = bundle.read(path)
-        for key in ('ui_exe_signed', 'setup_exe_signed'):
-            invalid = dict(manifest, **{key: True})
-            path.write_text(json.dumps(invalid))
-            with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'Installer contract'):
-                bundle.compare(self.root/'before', self.root/'after', PIN, 'publisher')
-        invalid = copy.deepcopy(manifest)
-        invalid['capabilities']['signature_status'] = 'signed'
-        path.write_text(json.dumps(invalid))
-        with self.assertRaisesRegex(ValueError, 'Installer contract'):
-            bundle.compare(self.root/'before', self.root/'after', PIN, 'publisher')
-
     def test_headless_manifest_independently_binds_signed_setup_and_preservation(self):
         for candidate, name in [(True, 'before'), (False, 'after')]:
             bundle.stage(self.fixture(candidate), self.root/name, SOURCE, self.arch, candidate)
         path = self.root/'after/runtime/full-installer-manifest.json'
         manifest = bundle.read(path)
         self.assertNotIn('ui_exe_sha256', manifest)
-        self.assertNotEqual(manifest['setup_exe_sha256'], bundle.read(self.root/'after/ui/setup-ui-manifest.json')['setup_exe_sha256'])
         for key, value in (('setup_exe_signed', False), ('preserves_offline_queue', False),
                            ('setup_exe_sha256', '0'*64), ('publisher_thumbprint', 'B'*40), ('ui_exe_signed', True)):
             path.write_text(json.dumps(dict(manifest, **{key: value})))
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'Headless installer contract'):
                 bundle.compare(self.root/'before', self.root/'after', PIN, 'publisher')
 
-    def test_ui_manifest_hashes_are_bound_to_current_signed_runtime(self):
+    def test_installer_manifest_hashes_are_bound_to_current_signed_runtime(self):
         assets = self.fixture(False)
-        archive = next(assets.glob('*setup-ui.zip'))
+        archive = next(assets.glob('*exe.zip'))
         with zipfile.ZipFile(archive) as z:
             entries = {info.filename: z.read(info) for info in z.infolist()}
-        manifest = json.loads(entries['setup-ui-manifest.json'])
+        manifest = json.loads(entries['full-installer-manifest.json'])
         manifest['agent_binary_sha256'] = cp.hashlib.sha256(b'sensor').hexdigest()
-        entries['setup-ui-manifest.json'] = json.dumps(manifest).encode()
+        entries['full-installer-manifest.json'] = json.dumps(manifest).encode()
         with zipfile.ZipFile(archive, 'w') as z:
             for name, value in entries.items():
                 z.writestr(name, value)

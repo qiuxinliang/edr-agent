@@ -319,10 +319,6 @@ jobs:
           $command = if ($env:WINDOWS_RELEASE_MODE -eq 'usb') { 'restore-input' } else { 'restore' }
           python scripts/windows_release_checkpoint.py $command --arch $env:EDR_RELEASE_ARCH
           if ($LASTEXITCODE -ne 0) { throw 'Release checkpoint verification failed; refusing unsafe reuse' }
-      - uses: actions/setup-dotnet@v5
-        if: steps.resume.outputs.restored != 'true' && env.EDR_RELEASE_PACKAGE_SCOPE == 'full'
-        with:
-          global-json-file: global.json
       - name: Validate release scripts with Windows PowerShell 5.1
         if: steps.resume.outputs.restored != 'true'
         shell: powershell
@@ -339,16 +335,12 @@ jobs:
         if: steps.resume.outputs.restored != 'true'
         shell: powershell
         run: .\tests\test_windows_usb_signatures.ps1
-      - name: Verify locked Setup UI NuGet closure and publish before native dependency build
-        if: steps.resume.outputs.restored != 'true' && env.EDR_RELEASE_PACKAGE_SCOPE == 'full'
-        shell: pwsh
-        run: .\scripts\Restore-SetupUiLocked.ps1 -RuntimeIdentifier $env:EDR_RUNTIME_IDENTIFIER -SelfContained true -PublishReadyToRun false -Configuration Release -VerifyPublish
       - name: Round-trip Windows package capabilities for AMD64 and ARM64
         if: steps.resume.outputs.restored != 'true'
         shell: pwsh
         run: .\scripts\test_windows_package_capabilities_contract.ps1
       - name: Verify Headless installer manifest contract
-        if: steps.resume.outputs.restored != 'true' && env.EDR_RELEASE_PACKAGE_SCOPE == 'headless'
+        if: steps.resume.outputs.restored != 'true'
         shell: powershell
         run: .\tests\test_headless_installer_manifest.ps1
       - name: Resolve Windows release signing mode
@@ -1137,55 +1129,36 @@ jobs:
 
           $agentBinarySha256 = (Get-FileHash -LiteralPath (Join-Path $outDir "FDSensor.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
           $runtimeIdentitySha256 = (Get-FileHash -LiteralPath $nativeIntegrityPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($env:EDR_RELEASE_PACKAGE_SCOPE -eq 'headless') {
-            $manifestDest = Join-Path $env:GITHUB_WORKSPACE 'full-installer-manifest.json'
-            & .\scripts\Write-HeadlessInstallerManifest.ps1 `
-              -SetupExe $setupDest `
-              -AppVersion $env:EDR_AGENT_VERSION `
-              -TargetArch $env:EDR_RELEASE_ARCH `
-              -AgentBinarySha256 $agentBinarySha256 `
-              -RuntimeIdentitySha256 $runtimeIdentitySha256 `
-              -PackageCapabilitiesPath $packageCapabilitiesPath `
-              -OutputPath $manifestDest
-            if (-not $?) { throw 'Headless full installer manifest generation failed' }
-            if (-not (Test-Path -LiteralPath $manifestDest -PathType Leaf)) { throw 'missing Headless full installer manifest' }
-            $null = $items.Add($manifestDest)
-          } else {
-            $releasePackageDir = Join-Path $env:GITHUB_WORKSPACE "build\Release"
-            New-Item -ItemType Directory -Path $releasePackageDir -Force | Out-Null
-            $releaseSetup = Join-Path $releasePackageDir "FDSecuritySetup.exe"
-            Copy-Item -LiteralPath $setupDest -Destination $releaseSetup -Force
-            Copy-Item -LiteralPath ($setupDest + ".arch") -Destination ($releaseSetup + ".arch") -Force
-            $setupUiZip = Join-Path $env:GITHUB_WORKSPACE "edr_agent_setup_ui.zip"
-            if ($env:WINDOWS_RELEASE_SIGNED -eq 'true') {
-              $env:EDR_WINDOWS_SIGNING_CERT_BASE64 = $env:WINDOWS_SIGNING_PFX_BASE64
-              $env:EDR_WINDOWS_SIGNING_CERT_PASSWORD = $env:WINDOWS_SIGNING_PFX_PASSWORD
-            }
-            & ".\install\windows-setup-ui\Build-SetupUi.ps1" -SetupExe $setupDest -AppVersion $env:EDR_AGENT_VERSION -AgentBinarySha256 $agentBinarySha256 -RuntimeIdentitySha256 $runtimeIdentitySha256 -RuntimeIdentifier $env:EDR_RUNTIME_IDENTIFIER -SetupTargetArch $env:EDR_RELEASE_ARCH -ExpectedSignatureStatus $signatureStatus -OutputZip $setupUiZip
-            if ($LASTEXITCODE -ne 0) { throw "Setup UI build failed" }
-            if (-not (Test-Path -LiteralPath $setupUiZip)) { throw "missing setup UI package: $setupUiZip" }
-            Copy-Item -LiteralPath $setupUiZip -Destination (Join-Path $releasePackageDir "FDSecuritySetupUI.zip") -Force
-            Write-Host "Setup UI package is uploaded as a separate release asset and is not nested into the runtime zip."
-
-            # Full bundles retain the existing shared installer manifest/CMS.
-            Add-Type -AssemblyName System.IO.Compression.FileSystem
-            $setupUiArchive = [System.IO.Compression.ZipFile]::OpenRead($setupUiZip)
-            try {
-              foreach ($extension in @('json', 'p7s')) {
-                $entry = $setupUiArchive.GetEntry("setup-ui-manifest.$extension")
-                if ($null -eq $entry) {
-                  if ($extension -eq 'json' -or $env:WINDOWS_RELEASE_SIGNED -eq 'true') {
-                    throw "missing full installer manifest component: $extension"
-                  }
-                  continue
-                }
-                $manifestDest = Join-Path $env:GITHUB_WORKSPACE "full-installer-manifest.$extension"
-                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $manifestDest, $true)
-                $null = $items.Add($manifestDest)
-              }
-            } finally {
-              $setupUiArchive.Dispose()
-            }
+          $manifestDest = Join-Path $env:GITHUB_WORKSPACE 'full-installer-manifest.json'
+          $manifestArgs = @{
+            SetupExe = $setupDest
+            AppVersion = $env:EDR_AGENT_VERSION
+            TargetArch = $env:EDR_RELEASE_ARCH
+            AgentBinarySha256 = $agentBinarySha256
+            RuntimeIdentitySha256 = $runtimeIdentitySha256
+            PackageCapabilitiesPath = $packageCapabilitiesPath
+            OutputPath = $manifestDest
+            ExpectedSignatureStatus = $signatureStatus
+          }
+          if ($signatureStatus -eq 'signed') {
+            $manifestArgs.PublisherThumbprint = $env:WINDOWS_SIGNING_THUMBPRINT
+          }
+          & .\scripts\Write-HeadlessInstallerManifest.ps1 @manifestArgs
+          if (-not $?) { throw 'Headless full installer manifest generation failed' }
+          if (-not (Test-Path -LiteralPath $manifestDest -PathType Leaf)) { throw 'missing Headless full installer manifest' }
+          $null = $items.Add($manifestDest)
+          if ($signatureStatus -eq 'signed') {
+            $manifestSigDest = "$manifestDest.p7s"
+            Add-Type -AssemblyName System.Security
+            $securePassword = ConvertTo-SecureString $env:WINDOWS_SIGNING_PFX_PASSWORD -AsPlainText -Force
+            $certificate = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($env:WINDOWS_SIGNING_PFX_PATH, $securePassword, 'Exportable')
+            $content = New-Object System.Security.Cryptography.Pkcs.ContentInfo(,[IO.File]::ReadAllBytes($manifestDest))
+            $cms = New-Object System.Security.Cryptography.Pkcs.SignedCms($content, $true)
+            $signer = New-Object System.Security.Cryptography.Pkcs.CmsSigner($certificate)
+            $signer.IncludeOption = [System.Security.Cryptography.X509Certificates.X509IncludeOption]::EndCertOnly
+            $cms.ComputeSignature($signer)
+            [IO.File]::WriteAllBytes($manifestSigDest, $cms.Encode())
+            $null = $items.Add($manifestSigDest)
           }
 
           Compress-Archive -Path $items.ToArray() -DestinationPath $zip -Force
@@ -1195,9 +1168,8 @@ jobs:
           try {
             $entries = $zipObj.Entries.FullName
             $normalizedEntries = @($entries | ForEach-Object { $_.Replace('\', '/') })
-            if ($env:EDR_RELEASE_PACKAGE_SCOPE -eq 'headless' -and
-                $normalizedEntries -match '(?i)(^|/)(FDSecuritySetupUI\.exe|(?:edr_agent_setup_ui|FDSecuritySetupUI)\.zip|setup-ui-manifest\.(?:json|p7s))$') {
-              throw 'Headless runtime package contains a Setup UI component'
+            if ($normalizedEntries -match '(?i)(^|/)(FDSecuritySetupUI\.exe|(?:edr_agent_setup_ui|FDSecuritySetupUI)\.zip|setup-ui-manifest\.(?:json|p7s))$') {
+              throw 'Runtime package contains a removed Setup UI component'
             }
             if ($normalizedEntries -match '(^|/)p0_rule_[^/]*$' -or
                 $normalizedEntries -match '(^|/)sensor_interest_manifest\.json$' -or
@@ -1408,11 +1380,8 @@ jobs:
           Copy-Item -LiteralPath $src -Destination $runtimeAsset -Force
 
           if ($env:EDR_RELEASE_PACKAGE_SCOPE -eq 'full') {
-            if (-not (Test-Path -LiteralPath "edr_agent_setup_ui.zip")) { throw "missing edr_agent_setup_ui.zip" }
             $setupAsset = Join-Path $dist "edr-agent-$ref-windows-$env:EDR_RELEASE_ARCH-setup.exe"
-            $setupUiAsset = Join-Path $dist "edr-agent-$ref-windows-$env:EDR_RELEASE_ARCH-setup-ui.zip"
             Copy-Item -LiteralPath "edr_agent_setup.exe" -Destination $setupAsset -Force
-            Copy-Item -LiteralPath "edr_agent_setup_ui.zip" -Destination $setupUiAsset -Force
           }
           $agentBinary = @("build\Release\FDSensor.exe", "build\FDSensor.exe") | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
           if (-not $agentBinary) { throw "FDSensor.exe not found for raw update asset" }

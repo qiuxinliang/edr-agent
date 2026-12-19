@@ -621,9 +621,9 @@ class ReleaseCheckpointTests(unittest.TestCase):
         self.api.upload_error = subprocess.TimeoutExpired("gh", 300)
         with patch.object(cp.time, "sleep"):
             cp.upload(self.api, self.directory, SOURCE, "arm64")
-        self.assertEqual(len(self.api.uploads), 5)
+        self.assertEqual(len(self.api.uploads), 4)
         cp.upload(self.api, self.directory, SOURCE, "arm64")
-        self.assertEqual(len(self.api.uploads), 5)  # Verified, not uploaded again.
+        self.assertEqual(len(self.api.uploads), 4)  # Verified, not uploaded again.
 
     def test_both_architecture_bundles_remain_in_draft_until_publication(self):
         original_body = self.api.info["body"]
@@ -638,7 +638,7 @@ class ReleaseCheckpointTests(unittest.TestCase):
                     self.assertEqual(self.api.blobs[name], (self.directory / name).read_bytes())
         self.assertEqual(set(self.api.blobs),
                          cp.asset_names(SOURCE, "amd64") | cp.asset_names(SOURCE, "arm64"))
-        self.assertEqual(len(self.api.uploads), 10)
+        self.assertEqual(len(self.api.uploads), 8)
 
     def test_existing_same_size_different_hash_is_never_overwritten(self):
         self.bundle()
@@ -655,7 +655,7 @@ class ReleaseCheckpointTests(unittest.TestCase):
         for asset in self.api.info["assets"]:
             asset.pop("digest")
         cp.upload(self.api, self.directory, SOURCE, "arm64")
-        self.assertEqual(len(self.api.downloads), 5)
+        self.assertEqual(len(self.api.downloads), 4)
 
     def test_network_failure_has_bounded_retries(self):
         self.bundle()

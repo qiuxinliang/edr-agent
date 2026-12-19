@@ -221,14 +221,12 @@ class WindowsReleaseGateTests(unittest.TestCase):
                         self.assertEqual((work / "CMakeLists.txt").read_text(),
                                          original.replace("3.2.642", expected) if mutated else original)
 
-    def test_client_build_supplies_setup_ui_signature_expectation(self):
+    def test_client_build_omits_removed_setup_ui_and_writes_headless_manifest(self):
         source = (ROOT / ".github/workflows/edr-agent-client-build.yml").read_text(encoding="utf-8")
-        calls = [line for line in source.splitlines() if '& ".\\install\\windows-setup-ui\\Build-SetupUi.ps1"' in line]
-        self.assertEqual(len(calls), 1)
-        # The build-only workflow has no signing identity. Its UI package must
-        # explicitly declare that contract; the packager still verifies the
-        # actual executable signatures and rejects mixed/mismatched closures.
-        self.assertRegex(calls[0], r"-ExpectedSignatureStatus\s+unsigned(?:\s|$)")
+        self.assertNotIn("Build-SetupUi.ps1", source)
+        self.assertNotIn("Restore-SetupUiLocked.ps1", source)
+        self.assertNotIn("edr_agent_setup_ui.zip", source)
+        self.assertIn("Write-HeadlessInstallerManifest.ps1", source)
 
     def test_packaging_powershell_launchers_isolate_inherited_module_path(self):
         """Exercise the launcher; the native gate runs each packaging fixture."""

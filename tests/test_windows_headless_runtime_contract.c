@@ -662,40 +662,10 @@ int main(void) {
                        "plain Inno must not expose the removed native coordination marker");
   free(plain_inno);
 
-  char *setup_ui = read_source(root, "install/windows-setup-ui/MainWindow.xaml.cs");
-  if (!setup_ui) return 1;
-  ok &= require_contains(setup_ui, "await fallbackSetup.WaitForExitAsync();",
-                         "WebView2 fallback must wait for the traditional installer");
-  ok &= require_contains(setup_ui, "if (fallbackSetup.ExitCode != 0)",
-                         "WebView2 fallback must surface a failed installer exit code");
-  ok &= require_contains(setup_ui, "if (!summary.AgentRunning ||",
-                         "GUI completion must require a live Agent process");
-  ok &= require_contains(setup_ui, "Process.GetProcessesByName(\"FDSensor\")",
-                         "GUI health collection must verify live process state directly");
-  ok &= require_contains(setup_ui, "public string RuntimeMode { get; set; } = \"windows_service\";",
-                         "commercial Setup UI defaults to the Windows service");
-  ok &= require_contains(setup_ui, "[\"harden_acl\"] = true",
-                         "commercial Setup UI makes ACL hardening invariant");
-  ok &= require_contains(setup_ui, "[\"strict_health_check\"] = true",
-                         "commercial Setup UI makes health validation invariant");
-  ok &= require_contains(setup_ui, "return normalizedMode == \"upgrade_keep\";",
-                         "commercial Setup UI preserves upgrade data without a checkbox");
-  free(setup_ui);
-
-  char *setup_html = read_source(root, "install/windows-setup-ui/Assets/installer.html");
-  if (!setup_html) return 1;
-  ok &= require_contains(setup_html, "自动安装 / 升级（保留终端身份、队列和证据）",
-                         "commercial Setup presents one automatic installation policy");
-  ok &= require_contains(setup_html, "正式部署固定使用 Windows Service、ACL 加固和严格健康校验",
-                         "commercial Setup explains its fixed safety defaults");
-  ok &= require_true(!strstr(setup_html, "<div class=\"tl\">跳过证书校验</div>"),
-                     "commercial Setup does not offer a clickable TLS verification bypass");
-  free(setup_html);
-
   char *build_ps = read_source(root, "install/windows-inno/Build-BundledInstaller.ps1");
   if (!build_ps) return 1;
   ok &= require_contains(build_ps, "write_windows_package_capabilities.ps1",
-                         "Setup UI and headless packages must use the shared capability contract writer");
+                         "headless packages must use the shared capability contract writer");
   ok &= require_contains(build_ps, "-SignatureStatus $SignatureStatus",
                          "bundled installer capability metadata must bind the Agent signature mode");
   ok &= require_contains(build_ps, "Verified executable signature closure",
@@ -715,64 +685,6 @@ int main(void) {
   ok &= require_contains(build_ps, "/DEDR_ALLOW_POWERSHELL_FALLBACK=1",
                          "lab-only PowerShell fallback must be explicit in the Inno build contract");
   free(build_ps);
-
-  char *setup_ui_build = read_source(root, "install/windows-setup-ui/Build-SetupUi.ps1");
-  if (!setup_ui_build) return 1;
-  ok &= require_contains(setup_ui_build, "edr.windows.package-capabilities.v1",
-                         "Setup UI manifest uses the canonical package capability schema");
-  ok &= require_contains(setup_ui_build, "[string] $ExpectedSignatureStatus",
-                         "Setup UI packaging requires an explicit Release signature expectation");
-  ok &= require_contains(setup_ui_build, "$actualSignatureStatus -eq \"mixed\"",
-                         "Setup UI packaging rejects partially signed executable closures");
-  ok &= require_contains(setup_ui_build, "notin @('Valid', 'NotSigned')",
-                         "Setup UI packaging rejects corrupt or unverifiable executable signatures");
-  ok &= require_contains(setup_ui_build, "signature_status = $actualSignatureStatus",
-                         "Setup UI capability metadata records the verified executable closure state");
-  ok &= require_contains(setup_ui_build, "target_arch = $targetArch",
-                         "Setup UI capability metadata binds the native target architecture");
-  ok &= require_contains(setup_ui_build, "windows_x64_emulation",
-                         "Setup UI metadata exposes the isolated Velociraptor emulation mode");
-  ok &= require_contains(setup_ui_build, "Assert-WindowsInstallerBootstrapArchitecture.ps1",
-                         "Setup UI packaging must preserve the explicit Inno bootstrap architecture exception");
-  ok &= require_contains(setup_ui_build, "packages.$runtime.lock.json",
-                         "Setup UI build must select the immutable NuGet lock for its target RID");
-  ok &= require_contains(setup_ui_build, "Restore-SetupUiLocked.ps1",
-                         "Setup UI build must run the shared immutable NuGet restore gate before publish");
-  ok &= require_contains(setup_ui_build, "-SelfContained $selfContained",
-                         "Setup UI restore must receive the same self-contained mode as publish");
-  ok &= require_contains(setup_ui_build, "-PublishReadyToRun $readyToRun",
-                         "Setup UI restore must receive the same ReadyToRun mode as publish");
-  ok &= require_contains(setup_ui_build, "-Configuration $Configuration",
-                         "Setup UI restore must receive the same configuration as publish");
-  ok &= require_contains(setup_ui_build, "--no-restore",
-                         "Setup UI publish must consume the already verified locked restore closure");
-  free(setup_ui_build);
-
-  char *setup_ui_restore = read_source(root, "scripts/Restore-SetupUiLocked.ps1");
-  if (!setup_ui_restore) return 1;
-  ok &= require_contains(setup_ui_restore, "-p:SelfContained=$SelfContained",
-                         "locked restore must explicitly resolve self-contained runtime packs");
-  ok &= require_contains(setup_ui_restore, "-p:PublishReadyToRun=$PublishReadyToRun",
-                         "locked restore must resolve the selected ReadyToRun closure");
-  ok &= require_contains(setup_ui_restore, "-p:Configuration=$Configuration",
-                         "locked restore must match the selected publish configuration");
-  ok &= require_contains(setup_ui_restore, "if ($VerifyPublish)",
-                         "locked restore gate must support a real publish smoke");
-  ok &= require_contains(setup_ui_restore, "Setup UI publish smoke did not produce FDSecuritySetupUI.exe",
-                         "publish smoke must require the product executable");
-  free(setup_ui_restore);
-
-  char *dependency_locks = read_source(root, "scripts/Validate-DependencyLocks.ps1");
-  if (!dependency_locks) return 1;
-  ok &= require_contains(dependency_locks, "packages.win-x64.lock.json",
-                         "dependency validation must require the immutable Windows x64 Setup UI lock");
-  ok &= require_contains(dependency_locks, "packages.win-arm64.lock.json",
-                         "dependency validation must require the immutable Windows ARM64 Setup UI lock");
-  ok &= require_contains(dependency_locks, "committed RID lock during MSBuild project evaluation",
-                         "dependency validation must reject a project that stops selecting RID-specific locks during evaluation");
-  ok &= require_contains(dependency_locks, "preserve packages.lock.json for portable restores",
-                         "dependency validation must retain a portable NuGet lock for no-RID restores");
-  free(dependency_locks);
 
   char *bootstrap_arch = read_source(root, "scripts/Assert-WindowsInstallerBootstrapArchitecture.ps1");
   if (!bootstrap_arch) return 1;

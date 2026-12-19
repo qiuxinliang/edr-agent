@@ -504,7 +504,7 @@ def asset_names(expected, arch, *, candidate=False, package_scope="full"):
     if package_scope not in ("full", "headless") or (package_scope == "headless" and expected["mode"] != "unsigned"):
         raise ValueError("Unsupported release package scope/mode")
     suffixes = (("exe.zip", "FDSensor.exe", "artifact-manifest.json") if package_scope == "headless" else
-                ("exe.zip", "setup.exe", "setup-ui.zip", "FDSensor.exe", "artifact-manifest.json"))
+                ("exe.zip", "setup.exe", "FDSensor.exe", "artifact-manifest.json"))
     names = {prefix + s for s in suffixes}
     if expected["mode"] in ("signed", "usb") and not candidate:
         names.add(prefix + "artifact-manifest.json.p7s")

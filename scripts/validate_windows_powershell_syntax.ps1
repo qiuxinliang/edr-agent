@@ -14,7 +14,6 @@ $relativePaths = @(
   "scripts\validate_windows_powershell_syntax.ps1",
   "scripts\Start-LifecycleWindowsPowerShell.ps1",
   "scripts\Validate-DependencyLocks.ps1",
-  "scripts\Restore-SetupUiLocked.ps1",
   "scripts\Ensure-WindowsBuildTools.ps1",
   "tests\test_windows_build_tools.ps1",
   "scripts\checkout_private_p0_inputs.ps1",
@@ -57,8 +56,7 @@ $relativePaths = @(
   "tests\test_windows_task_exit.ps1",
   "install\windows-inno\Build-BundledInstaller.ps1",
   "install\windows-inno\edr_install_wizard_enroll.ps1",
-  "install\windows-inno\edr_windows_autorun.ps1",
-  "install\windows-setup-ui\Build-SetupUi.ps1"
+  "install\windows-inno\edr_windows_autorun.ps1"
 )
 
 $failureCount = 0

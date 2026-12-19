@@ -61,12 +61,12 @@ class WindowsReleaseWorkflowTests(unittest.TestCase):
                          '"-DCMAKE_SYSTEM_PROCESSOR=$env:EDR_CMAKE_PROCESSOR"',
                          '"-DEDR_WINDOWS_TARGET_ARCH=$env:EDR_RELEASE_ARCH"',
                          '"-DEDR_PCRE2_PRODUCER_TARGET=windows/$env:EDR_RELEASE_ARCH"',
-                         'Restore-SetupUiLocked.ps1 -RuntimeIdentifier $env:EDR_RUNTIME_IDENTIFIER',
+                         'Write-HeadlessInstallerManifest.ps1',
                          'stage_msvc_runtime_dlls_build_release.ps1 -Architecture $env:EDR_RELEASE_ARCH',
                          '-TargetArch $env:EDR_RELEASE_ARCH',
-                         '-RuntimeIdentifier $env:EDR_RUNTIME_IDENTIFIER -SetupTargetArch $env:EDR_RELEASE_ARCH',
                          '-MaxAttempts 6 -InitialBackoffSeconds 30'):
             self.assertIn(consumer, build)
+        self.assertEqual(build.count('-TargetArch $env:EDR_RELEASE_ARCH'), 2)
         # Reuse the release owner's PE closure and architecture-dependent gates.
         for start, end in (
                 ('$runtimePeFiles = @(Get-ChildItem -LiteralPath $outDir -File', '          foreach ($p in @(\n'),
@@ -115,8 +115,7 @@ class WindowsReleaseWorkflowTests(unittest.TestCase):
         self.assertIn(guard, steps['Validate selected architecture'])
         self.assertLess(source.index(guard), source.index('uses: actions/checkout'))
         normal_only = (
-            'actions/setup-dotnet@v5', 'Validate release scripts with Windows PowerShell 5.1',
-            'Verify locked Setup UI NuGet closure and publish before native dependency build',
+            'Validate release scripts with Windows PowerShell 5.1',
             'Verify release gate build dependencies', 'Build (Ninja)',
             'Verify native uninstall attestation capabilities', 'Verify HTTPS REST and SQLite compiled in',
             'Stage vcpkg + MSVC runtime DLLs', 'Test', 'Package (setup exe + runtime zip)',
@@ -226,10 +225,10 @@ class WindowsReleaseWorkflowTests(unittest.TestCase):
         self.assertIn(hash_line, package)
         self.assertLess(package.index('Set-Content -LiteralPath $nativeIntegrityPath'), package.index(hash_line))
         self.assertLess(package.index('Build-BundledInstaller.ps1'), package.index(hash_line))
-        self.assertLess(package.index(hash_line), package.index('Build-SetupUi.ps1'))
+        self.assertLess(package.index(hash_line), package.index('Write-HeadlessInstallerManifest.ps1'))
         self.assertIn('-RuntimeIdentitySha256 $runtimeIdentitySha256', package)
         self.assertIn('runtime_identity_sha256 = $RuntimeIdentitySha256',
-                      (ROOT / 'install/windows-setup-ui/Build-SetupUi.ps1').read_text(encoding='utf-8'))
+                      (ROOT / 'scripts/Write-HeadlessInstallerManifest.ps1').read_text(encoding='utf-8'))
 
     def test_client_build_version_and_identity_bind_existing_consumers(self):
         source = (ROOT / '.github/workflows/edr-agent-client-build.yml').read_text(encoding='utf-8')
@@ -345,50 +344,40 @@ class WindowsReleaseWorkflowTests(unittest.TestCase):
 
     def test_headless_never_restores_or_builds_setup_ui(self):
         build = self.jobs['windows-build']
-        for step_prefix in ('uses: actions/setup-dotnet@v5',
-                            'name: Verify locked Setup UI NuGet closure and publish before native dependency build'):
-            step = build.split('- ' + step_prefix + '\n', 1)[1].split('\n      - ', 1)[0]
-            self.assertIn("if: steps.resume.outputs.restored != 'true' && env.EDR_RELEASE_PACKAGE_SCOPE == 'full'", step)
+        self.assertNotIn('actions/setup-dotnet@v5', build)
+        self.assertNotIn('Restore-SetupUiLocked.ps1', build)
         regression = build.split('- name: Verify Headless installer manifest contract\n', 1)[1].split('\n      - ', 1)[0]
-        self.assertIn("if: steps.resume.outputs.restored != 'true' && env.EDR_RELEASE_PACKAGE_SCOPE == 'headless'", regression)
+        self.assertIn("if: steps.resume.outputs.restored != 'true'", regression)
         self.assertIn('shell: powershell', regression)
         self.assertIn(r'run: .\tests\test_headless_installer_manifest.ps1', regression)
         self.assertLess(build.index('name: Verify Headless installer manifest contract'),
                         build.index('name: Package (setup exe + runtime zip)'))
         package = build.split('- name: Package (setup exe + runtime zip)\n', 1)[1].split('\n      - ', 1)[0]
-        headless, full = package.split("if ($env:EDR_RELEASE_PACKAGE_SCOPE -eq 'headless') {", 1)[1].split('          } else {', 1)
-        for required in (r'& .\scripts\Write-HeadlessInstallerManifest.ps1', '-SetupExe $setupDest',
-                         '-AppVersion $env:EDR_AGENT_VERSION', '-TargetArch $env:EDR_RELEASE_ARCH',
-                         '-AgentBinarySha256 $agentBinarySha256', '-RuntimeIdentitySha256 $runtimeIdentitySha256',
-                         '-PackageCapabilitiesPath $packageCapabilitiesPath', '-OutputPath $manifestDest',
+        for required in (r'& .\scripts\Write-HeadlessInstallerManifest.ps1', 'SetupExe = $setupDest',
+                         'AppVersion = $env:EDR_AGENT_VERSION', 'TargetArch = $env:EDR_RELEASE_ARCH',
+                         'AgentBinarySha256 = $agentBinarySha256', 'RuntimeIdentitySha256 = $runtimeIdentitySha256',
+                         'PackageCapabilitiesPath = $packageCapabilitiesPath', 'OutputPath = $manifestDest',
+                         'ExpectedSignatureStatus = $signatureStatus',
                          '$null = $items.Add($manifestDest)'):
-            self.assertIn(required, headless)
-        self.assertNotIn('Build-SetupUi.ps1', headless)
-        self.assertNotIn('setup-ui-manifest', headless)
-        for standalone in ('$releasePackageDir = ', '$releaseSetup = ',
-                           'Copy-Item -LiteralPath $setupDest -Destination $releaseSetup',
-                           'Copy-Item -LiteralPath ($setupDest + ".arch") -Destination ($releaseSetup + ".arch")'):
-            self.assertIn(standalone, full)
-            self.assertEqual(package.count(standalone), 1)
-            self.assertNotIn(standalone, headless)
+            self.assertIn(required, package)
+        self.assertNotIn('Build-SetupUi.ps1', package)
         self.assertNotIn('Restore-SetupUiLocked.ps1', package)
-        self.assertEqual(package.count('Build-SetupUi.ps1'), 1)
-        self.assertIn('Build-SetupUi.ps1', full)
-        self.assertIn('GetEntry("setup-ui-manifest.$extension")', full)
-        self.assertLess(package.index('Build-BundledInstaller.ps1'), package.index("if ($env:EDR_RELEASE_PACKAGE_SCOPE -eq 'headless')"))
+        self.assertNotIn('setup-ui-manifest.$extension', package)
+        self.assertNotIn('edr_agent_setup_ui.zip', package)
         self.assertIn('$null = $items.Add($setupDest)', package)
-        self.assertIn('Headless runtime package contains a Setup UI component', package)
+        self.assertIn('Runtime package contains a removed Setup UI component', package)
         self.assertIn("'full-installer-manifest\\.json'", package)
 
     def test_headless_assets_share_the_checkpoint_and_publication_owner(self):
         build = self.jobs['windows-build']
         assets = build.split('- name: Prepare release assets\n', 1)[1].split('\n      - ', 1)[0]
         full_assets = assets.split("if ($env:EDR_RELEASE_PACKAGE_SCOPE -eq 'full') {", 1)[1].split('          }', 1)[0]
-        for required in ('$setupAsset = ', '$setupUiAsset = ',
-                         'Copy-Item -LiteralPath "edr_agent_setup.exe" -Destination $setupAsset',
-                         'Copy-Item -LiteralPath "edr_agent_setup_ui.zip" -Destination $setupUiAsset'):
+        for required in ('$setupAsset = ',
+                         'Copy-Item -LiteralPath "edr_agent_setup.exe" -Destination $setupAsset'):
             self.assertIn(required, full_assets)
             self.assertEqual(assets.count(required), 1)
+        self.assertNotIn('edr_agent_setup_ui.zip', assets)
+        self.assertNotIn('setup-ui.zip', assets)
         self.assertIn('Copy-Item -LiteralPath $src -Destination $runtimeAsset', assets)
         self.assertIn('Copy-Item -LiteralPath $agentBinary -Destination $agentAsset', assets)
         # Scope is release/checkpoint ownership metadata, outside the closed

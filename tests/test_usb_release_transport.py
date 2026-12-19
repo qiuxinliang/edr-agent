@@ -137,10 +137,10 @@ class TransportTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             t.check_owner(release, t.result_tag(signer), altered)
 
-    def test_asset_digest_is_mandatory_and_unsigned_ui_is_required(self):
+    def test_asset_digest_is_mandatory_without_setup_ui(self):
         names = t.expected_names('3.2.621')
-        self.assertEqual(len(names), 12)
-        self.assertEqual(sum(name.endswith('setup-ui.zip') for name in names), 2)
+        self.assertEqual(len(names), 10)
+        self.assertEqual(sum(name.endswith('setup-ui.zip') for name in names), 0)
         with self.assertRaises(ValueError):
             t.check_asset(dict(id=1, name='a', size=1, state='uploaded'), 'a', 1, '0'*64)
 

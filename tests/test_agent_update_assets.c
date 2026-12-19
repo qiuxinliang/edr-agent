@@ -603,8 +603,8 @@ int main(void) {
            "release runs the AMD64 and ARM64 capability round-trip gate");
   contains(workflow, "-SignatureStatus $signatureStatus",
            "release passes signed versus unsigned launch policy context to the contract writer");
-  contains(workflow, "-ExpectedSignatureStatus $signatureStatus",
-           "release binds the outer Setup UI signature state to the same verified release mode");
+  contains(workflow, "ExpectedSignatureStatus = $signatureStatus",
+           "release binds the headless full installer manifest signature state to the same verified release mode");
   contains(workflow, "package root must contain exactly one package-capabilities.json",
            "release gate verifies the architecture capability manifest is packaged exactly once");
   contains(workflow, "python scripts/windows_release_checkpoint.py upload --arch $env:EDR_RELEASE_ARCH",
@@ -972,14 +972,10 @@ int main(void) {
            "release workflow runs P0 encryption with the portable x64 Python wheel on both Windows architectures");
   contains(client_release, "--only-binary=:all: --requirement .\\requirements-release.txt",
            "release workflow forbids cryptography source builds");
-  contains(client_release, "Verify locked Setup UI NuGet closure and publish before native dependency build",
-           "release workflow verifies the target RID Setup UI lock and real publish before native work");
-  contains(client_release, "-RuntimeIdentifier $env:EDR_RUNTIME_IDENTIFIER -SelfContained true -PublishReadyToRun false -Configuration Release -VerifyPublish",
-           "release workflow supplies one complete compact Setup UI build profile to the shared gate");
-  contains_before(client_release,
-                  "Verify locked Setup UI NuGet closure and publish before native dependency build",
-                  "vcpkg install (manifest)",
-                  "release workflow fails a bad Setup UI restore or publish before the expensive vcpkg build");
+  require_true(!strstr(client_release, "Restore-SetupUiLocked.ps1"),
+               "release workflow no longer restores removed Setup UI");
+  require_true(!strstr(client_release, "Build-SetupUi.ps1"),
+               "release workflow no longer builds removed Setup UI");
   require_true(!strstr(client_release, "ilammy/msvc-dev-cmd"),
                "release workflow has no Node 20 MSVC action");
   require_true(!strstr(client_release, "mozilla-actions/sccache-action"),
@@ -1008,20 +1004,16 @@ int main(void) {
            "client build waits for GUI subsystem capability probes through the shared runner");
   contains(client_build, "-RequireSelfContainedMsvcRuntime",
            "client build rejects an uninstaller that imports the installed MSVC runtime");
-  contains(client_build, "actions/setup-dotnet@v5",
-           "client build uses the Node 24 setup-dotnet action");
   contains(client_build, "actions/setup-python@v6",
            "client build uses the Node 24 Python setup action");
   contains(client_build, "--only-binary=:all: --requirement .\\requirements-release.txt",
            "client build forbids cryptography source builds");
-  contains(client_build, "Verify locked Setup UI NuGet closure and publish before native dependency build",
-           "client build verifies the selected Setup UI lock and real publish before native work");
-  contains(client_build, "-RuntimeIdentifier $env:EDR_RUNTIME_IDENTIFIER -SelfContained true -PublishReadyToRun false -Configuration Release -VerifyPublish",
-           "client build supplies one complete compact Setup UI build profile to the shared gate");
-  contains_before(client_build,
-                  "Verify locked Setup UI NuGet closure and publish before native dependency build",
-                  "vcpkg install (manifest)",
-                  "client build fails a bad Setup UI restore or publish before the expensive vcpkg build");
+  require_true(!strstr(client_build, "Restore-SetupUiLocked.ps1"),
+               "client build no longer restores removed Setup UI");
+  require_true(!strstr(client_build, "Build-SetupUi.ps1"),
+               "client build no longer builds removed Setup UI");
+  require_true(!strstr(client_build, "actions/setup-dotnet@v5"),
+               "client build no longer installs .NET for removed Setup UI");
   contains(client_build, "Invoke-VcpkgInstallWithRetry.ps1",
            "client build retries bounded GitHub source-archive rate limits");
   contains(client_build, "vcpkg_release_cache.py restore --key '${{ steps.vcpkg-key.outputs.key }}'",
@@ -1104,12 +1096,6 @@ int main(void) {
            "dependency validation prevents .NET lock drift");
   contains(dependency_validator, "vcpkg builtin-baseline is invalid or inconsistent",
            "dependency validation prevents vcpkg baseline drift");
-  contains(dependency_validator, "Setup UI package '$name' is not exactly bound",
-           "dependency validation enforces NuGet locked restore inputs");
-  contains(dependency_validator, "must contain exactly runtime graph",
-           "dependency validation requires one immutable NuGet graph per restore runtime");
-  contains(dependency_validator, "NuGet source policy must clear runner-local feeds",
-           "dependency validation rejects runner-specific NuGet fallback feeds");
   contains(dependency_validator, "cryptography==44.0.3",
            "dependency validation pins the P0 encryption root dependency");
   free(dependency_validator);
@@ -1297,9 +1283,7 @@ int main(void) {
   contains(powershell_validator, "stage_msvc_runtime_dlls_build_release.ps1",
            "release validation parses the target-aware MSVC runtime staging script on Windows PowerShell 5.1");
   contains(powershell_validator, "Build-BundledInstaller.ps1",
-           "release validation parses the complete Setup UI build entrypoint on Windows PowerShell 5.1");
-  contains(powershell_validator, "windows-setup-ui\\Build-SetupUi.ps1",
-           "release validation parses the outer Setup UI package producer on Windows PowerShell 5.1");
+           "release validation parses the complete Setup build entrypoint on Windows PowerShell 5.1");
   contains(powershell_validator, "Non-ASCII Windows PowerShell 5.1 script must be UTF-8 with BOM",
            "release validation rejects ambiguous ANSI decoding of non-ASCII runtime scripts");
   free(powershell_validator);

@@ -98,18 +98,10 @@ jobs:
             if (-not (Test-Path -LiteralPath (Join-Path $inputs $name) -PathType Leaf)) { throw "Missing canonical P0 integration test input: $name" }
           }
           "EDR_BACKEND_CONFIG_DIR=$inputs" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-      - uses: actions/setup-dotnet@v5
-        if: ${{ !inputs.retention_cost_diagnostic_only }}
-        with:
-          global-json-file: global.json
       - name: Validate release scripts with Windows PowerShell 5.1
         if: ${{ !inputs.retention_cost_diagnostic_only }}
         shell: powershell
         run: .\scripts\validate_windows_powershell_syntax.ps1
-      - name: Verify locked Setup UI NuGet closure and publish before native dependency build
-        if: ${{ !inputs.retention_cost_diagnostic_only }}
-        shell: pwsh
-        run: .\scripts\Restore-SetupUiLocked.ps1 -RuntimeIdentifier $env:EDR_RUNTIME_IDENTIFIER -SelfContained true -PublishReadyToRun false -Configuration Release -VerifyPublish
       - name: AVE / behavior chain invariants (no vcpkg, bash)
         shell: bash
         run: |
@@ -658,13 +650,20 @@ jobs:
           Copy-Item -LiteralPath $setupArchSrc -Destination ($setupDest + ".arch") -Force
           $null = $items.Add($setupDest)
 
-          $setupUiZip = Join-Path $env:GITHUB_WORKSPACE "edr_agent_setup_ui.zip"
           $agentBinarySha256 = (Get-FileHash -LiteralPath (Join-Path $outDir "FDSensor.exe") -Algorithm SHA256).Hash.ToLowerInvariant()
           $runtimeIdentitySha256 = (Get-FileHash -LiteralPath $nativeIntegrityPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          & ".\install\windows-setup-ui\Build-SetupUi.ps1" -SetupExe $setupDest -AppVersion $env:EDR_AGENT_VERSION -AgentBinarySha256 $agentBinarySha256 -RuntimeIdentitySha256 $runtimeIdentitySha256 -RuntimeIdentifier $env:EDR_RUNTIME_IDENTIFIER -SetupTargetArch $env:EDR_RELEASE_ARCH -ExpectedSignatureStatus unsigned -OutputZip $setupUiZip
-          if ($LASTEXITCODE -ne 0) { throw "Setup UI build failed" }
-          if (-not (Test-Path -LiteralPath $setupUiZip)) { throw "missing setup UI package: $setupUiZip" }
-          Write-Host "Setup UI package is uploaded as a separate artifact and is not nested into the runtime zip."
+          $manifestDest = Join-Path $env:GITHUB_WORKSPACE 'full-installer-manifest.json'
+          & .\scripts\Write-HeadlessInstallerManifest.ps1 `
+            -SetupExe $setupDest `
+            -AppVersion $env:EDR_AGENT_VERSION `
+            -TargetArch $env:EDR_RELEASE_ARCH `
+            -AgentBinarySha256 $agentBinarySha256 `
+            -RuntimeIdentitySha256 $runtimeIdentitySha256 `
+            -PackageCapabilitiesPath $packageCapabilitiesPath `
+            -OutputPath $manifestDest
+          if (-not $?) { throw 'Headless full installer manifest generation failed' }
+          if (-not (Test-Path -LiteralPath $manifestDest -PathType Leaf)) { throw 'missing Headless full installer manifest' }
+          $null = $items.Add($manifestDest)
 
           Compress-Archive -Path $items.ToArray() -DestinationPath $zip -Force
           if (-not (Test-Path -LiteralPath $zip)) { throw "package was not created: $zip" }
@@ -801,7 +800,6 @@ jobs:
           if (-not (Test-Path -LiteralPath $src)) { throw "missing $src" }
           Copy-Item -Path $src -Destination (Join-Path $env:GITHUB_WORKSPACE "edr-agent-win-exe.zip") -Force
           if (-not (Test-Path -LiteralPath "edr_agent_setup.exe")) { throw "missing edr_agent_setup.exe" }
-          if (-not (Test-Path -LiteralPath "edr_agent_setup_ui.zip")) { throw "missing edr_agent_setup_ui.zip" }
 
       - uses: actions/upload-artifact@v6
         if: ${{ !inputs.retention_cost_diagnostic_only }}
@@ -810,6 +808,5 @@ jobs:
           path: |
             edr-agent-win-exe.zip
             edr_agent_setup.exe
-            edr_agent_setup_ui.zip
           retention-days: 1
           if-no-files-found: error

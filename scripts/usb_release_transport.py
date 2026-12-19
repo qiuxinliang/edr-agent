@@ -14,7 +14,7 @@ import time
 
 REPOSITORY = 'qiuxinliang/edr-agent-signing'
 PREFIX = 'edr-private-transfer-v1\n'
-SUFFIXES = ('exe.zip', 'setup.exe', 'setup-ui.zip', 'FDSensor.exe',
+SUFFIXES = ('exe.zip', 'setup.exe', 'FDSensor.exe',
             'artifact-manifest.json', 'artifact-manifest.json.p7s')
 
 
