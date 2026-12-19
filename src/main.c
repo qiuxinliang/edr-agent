@@ -942,6 +942,7 @@ static void WINAPI edr_service_main(DWORD argc, LPSTR *argv) {
 
 int main(int argc, char **argv) {
   edr_response_forensic_register_worker();
+  (void)edr_response_forensic_prune_stale_work_dirs();
   if(argc>=2 && !strcmp(argv[1],EDR_FORENSIC_WORKER_ARG))
     return argc==3 ? edr_forensic_io_worker_main(argv[2]) : 2;
   int target_reads_cas = argc >= 2 && !strcmp(argv[1], "--p0-post-rollback-preflight");

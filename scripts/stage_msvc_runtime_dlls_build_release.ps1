@@ -106,6 +106,50 @@ Get-ChildItem -LiteralPath $releaseDir -Filter "*.dll" -File -ErrorAction Silent
   Where-Object { $_.Name -match '^(?i:concrt|msvcp|vccorlib|vcruntime)\d.*\.dll$' } |
   Remove-Item -Force
 
+# Build the transitive set of MSVC CRT DLLs actually imported by staged
+# executables and vcpkg DLLs. If dumpbin.exe is unavailable or fails on any
+# binary, fall back safely to copying all target-architecture CRT DLLs.
+$neededMsvcDlls = $null
+$dumpbinCmd = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
+if ($dumpbinCmd) {
+  $msvcPattern = '^(?i:concrt|msvcp|vccorlib|vcruntime)\d.*\.dll$'
+  $neededSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+  $scannedSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+  $queue = New-Object 'System.Collections.Generic.Queue[string]'
+  foreach ($req in $requiredDlls) {
+    [void]$neededSet.Add($req)
+    $reqPath = Join-Path $crtDir $req
+    if (Test-Path -LiteralPath $reqPath -PathType Leaf) { $queue.Enqueue($reqPath) }
+  }
+  Get-ChildItem -LiteralPath $releaseDir -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.Extension -in @('.exe', '.dll') -and $_.Name -notmatch $msvcPattern } |
+    ForEach-Object { $queue.Enqueue($_.FullName) }
+  $scanOk = $true
+  while ($queue.Count -gt 0 -and $scanOk) {
+    $binPath = $queue.Dequeue()
+    if (-not $scannedSet.Add($binPath)) { continue }
+    $depOutput = & $dumpbinCmd.Source /DEPENDENTS $binPath 2>&1
+    if ($LASTEXITCODE -ne 0) {
+      Write-Warning "dumpbin /DEPENDENTS failed for $binPath; falling back to full target-arch MSVC runtime staging."
+      $scanOk = $false
+      break
+    }
+    foreach ($line in @($depOutput)) {
+      if ($line -match '^\s+([A-Za-z0-9_.-]+\.dll)\s*$') {
+        $depName = $Matches[1]
+        if ($depName -match $msvcPattern -and $neededSet.Add($depName)) {
+          $depPath = Join-Path $crtDir $depName
+          if (Test-Path -LiteralPath $depPath -PathType Leaf) { $queue.Enqueue($depPath) }
+        }
+      }
+    }
+  }
+  if ($scanOk) {
+    $neededMsvcDlls = $neededSet
+    Write-Host ("Computed transitive MSVC runtime dependency closure: {0}" -f ((@($neededMsvcDlls) | Sort-Object) -join ', '))
+  }
+}
+
 $staged = 0
 Get-ChildItem -LiteralPath $crtDir -Filter "*.dll" -File | ForEach-Object {
   $machine = Get-PeMachine -Path $_.FullName
@@ -115,6 +159,10 @@ Get-ChildItem -LiteralPath $crtDir -Filter "*.dll" -File | ForEach-Object {
   if ($machine -ne $expectedMachine) {
     Write-Warning ("Skipping non-target MSVC runtime DLL: path={0} expected={1}/0x{2:x4} actual=0x{3:x4}" -f `
       $_.FullName, $Architecture, $expectedMachine, $machine)
+    return
+  }
+  if ($null -ne $neededMsvcDlls -and -not $neededMsvcDlls.Contains($_.Name)) {
+    Write-Host "Skipping unreferenced MSVC runtime DLL: $($_.Name)"
     return
   }
   Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $releaseDir $_.Name) -Force

@@ -87,10 +87,10 @@ if (-not (Test-Path -LiteralPath $matcherContract -PathType Leaf)) {
 }
 $n = 0
 Get-ChildItem -Path $bin -Filter "*.dll" -File -ErrorAction SilentlyContinue | ForEach-Object {
-  if ($_.Name -match '^(?i:lib)?pcre2-8\.dll$') {
+  if ($_.Name -match '^(?i:lib)?pcre2-(8|16|32|posix)\.dll$') {
     # Release CMake links the separately verified static producer archive.
-    # Keeping the ordinary manifest's dynamic PCRE2 DLL beside FDSensor would
-    # weaken the package proof and could mask an unintended import regression.
+    # Keeping unused dynamic PCRE2 DLLs beside FDSensor bloats the package and
+    # could mask an unintended import regression.
     Write-Host "Skipping dynamic PCRE2 runtime DLL for verified static matcher: $($_.Name)"
     return
   }
@@ -99,7 +99,7 @@ Get-ChildItem -Path $bin -Filter "*.dll" -File -ErrorAction SilentlyContinue | F
 }
 if ($matcherContract) {
   Get-ChildItem -LiteralPath $releaseDir -File -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -match '^(?i:lib)?pcre2-8\.dll$' } |
+    Where-Object { $_.Name -match '^(?i:lib)?pcre2-(8|16|32|posix)\.dll$' } |
     Remove-Item -Force
   if (-not (Get-Command dumpbin.exe -ErrorAction SilentlyContinue)) {
     throw "Verified static PCRE2 release staging requires dumpbin.exe to prove FDSensor has no PCRE2 DLL import"
@@ -108,7 +108,7 @@ if ($matcherContract) {
   if ($LASTEXITCODE -ne 0) {
     throw "dumpbin /DEPENDENTS failed for $releaseExe"
   }
-  if (($imports -join "`n") -match '(?i)(lib)?pcre2-8\.dll') {
+  if (($imports -join "`n") -match '(?i)(lib)?pcre2-(8|16|32|posix)\.dll') {
     throw "FDSensor unexpectedly imports a dynamic PCRE2 DLL after static matcher linking"
   }
 }

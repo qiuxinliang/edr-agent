@@ -18,12 +18,14 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <io.h>
+#include <sys/utime.h>
 #define env(k,v) _putenv_s(k,v)
 #else
 #include <unistd.h>
 #include <sys/file.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#include <utime.h>
 #include <signal.h>
 #define env(k,v) setenv(k,v,1)
 #endif
@@ -179,5 +181,54 @@ int main(int argc,char **argv) {
   edr_command_executor_shutdown();
   printf("baseline_producer archive_bytes=%llu stage_published=1 false_upload_success=0 strict_external_refused=1 expired_writer_not_started=1 bounded_copy_cause_terminal=1\n",
       (unsigned long long)bytes);
+  /* Stale forensic *.work TTL pruning test. */
+  char prune_dir[800], old_work[900], old_nested[950], old_file[1000];
+  char fresh_work[900], fresh_file[950], keep_dir[900], keep_file[950];
+  snprintf(prune_dir, sizeof(prune_dir), "%s/prune_test", root);
+  assert(response_mkdir_p(prune_dir) == 0);
+  snprintf(old_work, sizeof(old_work), "%s/old_case.tar.gz.work", prune_dir);
+  snprintf(old_nested, sizeof(old_nested), "%s/nested", old_work);
+  snprintf(old_file, sizeof(old_file), "%s/file.txt", old_nested);
+  snprintf(fresh_work, sizeof(fresh_work), "%s/fresh_case.tar.gz.work", prune_dir);
+  snprintf(fresh_file, sizeof(fresh_file), "%s/keep.txt", fresh_work);
+  snprintf(keep_dir, sizeof(keep_dir), "%s/keep_non_work", prune_dir);
+  snprintf(keep_file, sizeof(keep_file), "%s/file.txt", keep_dir);
+  assert(response_mkdir_p(old_nested) == 0 && response_mkdir_p(fresh_work) == 0 && response_mkdir_p(keep_dir) == 0);
+  FILE *pf = fopen(old_file, "wb"); assert(pf && fputs("old", pf) >= 0 && !fclose(pf));
+  pf = fopen(fresh_file, "wb"); assert(pf && fputs("fresh", pf) >= 0 && !fclose(pf));
+  pf = fopen(keep_file, "wb"); assert(pf && fputs("keep", pf) >= 0 && !fclose(pf));
+  time_t old_t = time(NULL) - 120;
+#ifdef _WIN32
+  struct _utimbuf tb = {old_t, old_t};
+  assert(_utime(old_work, &tb) == 0);
+  assert(_utime(keep_dir, &tb) == 0);
+#else
+  char outside_target[900], link_work[900], link_escape[950];
+  snprintf(outside_target, sizeof(outside_target), "%s/outside_target.txt", prune_dir);
+  pf = fopen(outside_target, "wb"); assert(pf && fputs("safe", pf) >= 0 && !fclose(pf));
+  snprintf(link_work, sizeof(link_work), "%s/old_link.work", prune_dir);
+  snprintf(link_escape, sizeof(link_escape), "%s/escape", link_work);
+  assert(response_mkdir_p(link_work) == 0);
+  assert(symlink(outside_target, link_escape) == 0);
+  struct utimbuf tb = {old_t, old_t};
+  assert(utime(old_work, &tb) == 0);
+  assert(utime(link_work, &tb) == 0);
+  assert(utime(keep_dir, &tb) == 0);
+#endif
+  env("EDR_FORENSIC_OUT", prune_dir);
+  env("EDR_FORENSIC_WORK_TTL_SEC", "60");
+  size_t pruned = edr_response_forensic_prune_stale_work_dirs();
+#ifdef _WIN32
+  assert(pruned == 1u);
+#else
+  assert(pruned == 2u);
+  assert(edr_storage_file_size(outside_target) == 4u);
+  struct stat lst;
+  assert(lstat(link_work, &lst) != 0);
+#endif
+  assert(edr_storage_file_size(old_file) == 0u);
+  assert(edr_storage_file_size(fresh_file) == 5u);
+  assert(edr_storage_file_size(keep_file) == 4u);
+  printf("forensic_work_prune pruned=%zu fresh_kept=1 non_work_kept=1\n", pruned);
   return 0;
 }

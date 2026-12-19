@@ -872,6 +872,83 @@ function Get-RuntimeUpdatePlan {
   return $plan
 }
 
+function Invoke-PruneOldRollbackSnapshots {
+  param(
+    [Parameter(Mandatory = $true)][string]$InstallDirectory,
+    [int]$KeepRollbackSnapshots = 2,
+    [int]$KeepFailedSnapshots = 1,
+    [string[]]$PreserveTags = @()
+  )
+  try {
+    if (-not $InstallDirectory -or -not (Test-Path -LiteralPath $InstallDirectory -PathType Container)) {
+      return
+    }
+    $preserve = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($tag in @($PreserveTags)) {
+      if (-not [string]::IsNullOrWhiteSpace($tag)) { [void]$preserve.Add($tag.Trim()) }
+    }
+    $dirs = New-Object System.Collections.Generic.List[string]
+    [void]$dirs.Add($InstallDirectory)
+    $collectorDir = Join-Path $InstallDirectory 'collector'
+    if (Test-Path -LiteralPath $collectorDir -PathType Container) {
+      [void]$dirs.Add($collectorDir)
+    }
+    $pattern = '\.(rollback|failed)-([^-]+-\d{8}T\d{6}Z)$'
+    $groups = @{
+      rollback = @{}
+      failed = @{}
+    }
+    foreach ($dir in $dirs) {
+      $items = Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue
+      foreach ($item in $items) {
+        if ($item.Name -match $pattern) {
+          $kind = $Matches[1].ToLowerInvariant()
+          $tag = $Matches[2]
+          if (-not $groups[$kind].ContainsKey($tag)) {
+            $groups[$kind][$tag] = @{
+              Tag = $tag
+              LatestUtc = $item.LastWriteTimeUtc
+              Files = New-Object System.Collections.Generic.List[string]
+            }
+          }
+          $entry = $groups[$kind][$tag]
+          if ($item.LastWriteTimeUtc -gt $entry.LatestUtc) {
+            $entry.LatestUtc = $item.LastWriteTimeUtc
+          }
+          [void]$entry.Files.Add($item.FullName)
+        }
+      }
+    }
+    foreach ($kind in @('rollback', 'failed')) {
+      $keep = if ($kind -eq 'rollback') { [Math]::Max(0, $KeepRollbackSnapshots) } else { [Math]::Max(0, $KeepFailedSnapshots) }
+      $ordered = @($groups[$kind].Values | Sort-Object -Property @{ Expression = { $_.LatestUtc }; Descending = $true }, @{ Expression = { $_.Tag }; Descending = $true })
+      for ($i = 0; $i -lt $ordered.Count; $i++) {
+        $entry = $ordered[$i]
+        if ($i -lt $keep -or $preserve.Contains($entry.Tag)) { continue }
+        foreach ($path in $entry.Files) {
+          Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+        }
+      }
+    }
+  } catch {
+    # Best-effort housekeeping only; never fail a completed update.
+  }
+}
+
+function Get-SnapshotTagsFromPaths {
+  param([string[]]$Paths)
+  $tags = New-Object System.Collections.Generic.List[string]
+  $pattern = '\.(rollback|failed)-([^-]+-\d{8}T\d{6}Z)$'
+  foreach ($p in @($Paths)) {
+    if ([string]::IsNullOrWhiteSpace($p)) { continue }
+    $leaf = Split-Path -Leaf $p
+    if ($leaf -match $pattern) {
+      [void]$tags.Add($Matches[2])
+    }
+  }
+  return $tags.ToArray()
+}
+
 function Stage-RuntimeUpdatePlan {
   param([object[]]$Plan)
 
@@ -1798,6 +1875,8 @@ try {
       $report['status'] = 'succeeded'
       Set-UpdateStage -Stage 'completed' -Status 'succeeded'
       Remove-Item -LiteralPath $stagedPath -Force -ErrorAction SilentlyContinue
+      $snapshotPaths = @($backupPath) + @($runtimePlan | ForEach-Object { $_.BackupPath; $_.FailedPath })
+      Invoke-PruneOldRollbackSnapshots -InstallDirectory $installFull -KeepRollbackSnapshots 2 -KeepFailedSnapshots 1 -PreserveTags (Get-SnapshotTagsFromPaths -Paths $snapshotPaths)
       return
     }
     if ($resumeHealthObservation -and -not $running) {
@@ -2066,6 +2145,8 @@ try {
   $report["status"] = "succeeded"
   Set-UpdateStage -Stage "completed" -Status "succeeded"
   Remove-Item -LiteralPath $stagedPath -Force -ErrorAction SilentlyContinue
+  $snapshotPaths = @($backupPath) + @($runtimePlan | ForEach-Object { $_.BackupPath; $_.FailedPath })
+  Invoke-PruneOldRollbackSnapshots -InstallDirectory $installFull -KeepRollbackSnapshots 2 -KeepFailedSnapshots 1 -PreserveTags (Get-SnapshotTagsFromPaths -Paths $snapshotPaths)
 } catch {
   $failureMessage = $_.Exception.Message
   if ($journalRecoveryUnverified) {

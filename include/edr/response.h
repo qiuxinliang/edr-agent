@@ -19,6 +19,8 @@ void edr_response_collect_forensic(const char *cmd_id, const uint8_t *pl, size_t
                                    const EdrSoarCommandMeta *sm);
 /* Installs the private bounded command worker before self-exec dispatch. */
 void edr_response_forensic_register_worker(void);
+/* Best-effort startup/periodic TTL pruning of stale *.work directories. */
+size_t edr_response_forensic_prune_stale_work_dirs(void);
 void edr_response_targeted_forensic(const char *cmd_id, const uint8_t *pl, size_t len,
                                     const EdrSoarCommandMeta *sm);
 void edr_response_deep_forensic(const char *cmd_id, const uint8_t *pl, size_t len,

@@ -89,8 +89,52 @@ static int write_capability_probe(const wchar_t *path, const char *payload) {
   return 1;
 }
 
+static unsigned long long installer_worker_log_max_bytes(void) {
+  wchar_t raw[64];
+  DWORD n = GetEnvironmentVariableW(L"EDR_INSTALLER_WORKER_LOG_MAX_BYTES", raw,
+                                    (DWORD)(sizeof(raw) / sizeof(raw[0])));
+  if (n == 0 || n >= (DWORD)(sizeof(raw) / sizeof(raw[0]))) {
+    return 4ULL * 1024ULL * 1024ULL;
+  }
+  wchar_t *end = NULL;
+  errno = 0;
+  unsigned long long v = _wcstoui64(raw, &end, 10);
+  if (errno == ERANGE || !end || *end != L'\0') return 4ULL * 1024ULL * 1024ULL;
+  if (v == 0ULL) return 0ULL;
+  if (v < 65536ULL) return 65536ULL;
+  if (v > 67108864ULL) return 67108864ULL;
+  return v;
+}
+
+static void rotate_log_if_needed(const wchar_t *path) {
+  if (!path || !path[0]) return;
+  unsigned long long max_bytes = installer_worker_log_max_bytes();
+  if (max_bytes == 0ULL) return;
+  WIN32_FILE_ATTRIBUTE_DATA fad;
+  if (!GetFileAttributesExW(path, GetFileExInfoStandard, &fad)) return;
+  if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return;
+  unsigned long long size = ((unsigned long long)fad.nFileSizeHigh << 32) |
+                            (unsigned long long)fad.nFileSizeLow;
+  if (size < max_bytes) return;
+  wchar_t backup1[MAX_PATH * 2 + 8];
+  wchar_t backup2[MAX_PATH * 2 + 8];
+  int n1 = _snwprintf(backup1, sizeof(backup1) / sizeof(backup1[0]), L"%ls.1", path);
+  int n2 = _snwprintf(backup2, sizeof(backup2) / sizeof(backup2[0]), L"%ls.2", path);
+  if (n1 <= 0 || n2 <= 0) return;
+  backup1[(sizeof(backup1) / sizeof(backup1[0])) - 1] = 0;
+  backup2[(sizeof(backup2) / sizeof(backup2[0])) - 1] = 0;
+  if (!MoveFileExW(backup1, backup2, MOVEFILE_REPLACE_EXISTING)) {
+    DWORD err = GetLastError();
+    if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
+      /* Continue trying to rotate active log so disk growth stays bounded. */
+    }
+  }
+  (void)MoveFileExW(path, backup1, MOVEFILE_REPLACE_EXISTING);
+}
+
 static void append_log_utf8(const wchar_t *path, const wchar_t *line) {
   if (!path || !path[0]) return;
+  rotate_log_if_needed(path);
   HANDLE h = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
                          FILE_ATTRIBUTE_NORMAL, NULL);
   if (h == INVALID_HANDLE_VALUE) return;

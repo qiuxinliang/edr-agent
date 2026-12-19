@@ -644,6 +644,137 @@ static int forensic_join_path_exact(char *dst, size_t dst_cap, const char *base,
   return 0;
 }
 
+static int forensic_path_ends_with_work(const char *path) {
+  if (!path || !path[0]) return 0;
+  size_t len = strlen(path);
+  while (len > 0u && (path[len - 1u] == '/' || path[len - 1u] == '\\')) {
+    len--;
+  }
+  if (len <= 5u) return 0;
+  const char *slash = path;
+  for (size_t i = 0u; i < len; ++i) {
+    if (path[i] == '/' || path[i] == '\\') slash = path + i + 1u;
+  }
+  size_t base_len = (size_t)((path + len) - slash);
+  if (base_len <= 5u) return 0;
+  const char *suffix = path + len - 5u;
+#ifdef _WIN32
+  return _strnicmp(suffix, ".work", 5u) == 0;
+#else
+  return strncmp(suffix, ".work", 5u) == 0;
+#endif
+}
+
+static uint32_t forensic_work_ttl_sec(void) {
+  const char *raw = getenv("EDR_FORENSIC_WORK_TTL_SEC");
+  if (!raw || !raw[0]) return 86400u;
+  char *end = NULL;
+  unsigned long val = strtoul(raw, &end, 10);
+  if (!end || *end != '\0') return 86400u;
+  if (val == 0ul) return 0u;
+  if (val < 60ul) return 60u;
+  if (val > 604800ul) return 604800u;
+  return (uint32_t)val;
+}
+
+static void forensic_remove_work_dir_depth(const char *dir, int depth, size_t *budget) {
+  if (!dir || !dir[0] || !budget || *budget == 0u || depth < 0 || depth > 8) return;
+  if (depth == 0 && !forensic_path_ends_with_work(dir)) return;
+#ifdef _WIN32
+  wchar_t wdir[1024];
+  if (!MultiByteToWideChar(CP_UTF8, 0, dir, -1, wdir, (int)(sizeof(wdir) / sizeof(wdir[0])))) {
+    return;
+  }
+  size_t wlen = wcslen(wdir);
+  while (wlen > 0u && (wdir[wlen - 1u] == L'\\' || wdir[wlen - 1u] == L'/')) {
+    wdir[--wlen] = L'\0';
+  }
+  DWORD attrs = GetFileAttributesW(wdir);
+  if (attrs == INVALID_FILE_ATTRIBUTES) return;
+  if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) {
+    (*budget)--;
+    if (attrs & FILE_ATTRIBUTE_DIRECTORY) (void)RemoveDirectoryW(wdir);
+    else (void)DeleteFileW(wdir);
+    return;
+  }
+  if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) return;
+  wchar_t pattern[1088];
+  if (swprintf(pattern, sizeof(pattern) / sizeof(pattern[0]), L"%ls\\*", wdir) < 0) return;
+  WIN32_FIND_DATAW fd;
+  HANDLE h = FindFirstFileW(pattern, &fd);
+  if (h != INVALID_HANDLE_VALUE) {
+    do {
+      if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+      if (*budget == 0u) break;
+      wchar_t wchild[1088];
+      if (swprintf(wchild, sizeof(wchild) / sizeof(wchild[0]), L"%ls\\%ls", wdir, fd.cFileName) < 0) {
+        continue;
+      }
+      if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+        (*budget)--;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) (void)RemoveDirectoryW(wchild);
+        else (void)DeleteFileW(wchild);
+      } else if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        char child[1088];
+        if (WideCharToMultiByte(CP_UTF8, 0, wchild, -1, child, (int)sizeof(child), NULL, NULL) > 0) {
+          forensic_remove_work_dir_depth(child, depth + 1, budget);
+        }
+      } else {
+        (*budget)--;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_READONLY) {
+          (void)SetFileAttributesW(wchild, fd.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY);
+        }
+        (void)DeleteFileW(wchild);
+      }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+  }
+  if (*budget > 0u) {
+    (*budget)--;
+    (void)RemoveDirectoryW(wdir);
+  }
+#else
+  struct stat st;
+  if (lstat(dir, &st) != 0) return;
+  if (S_ISLNK(st.st_mode)) {
+    (*budget)--;
+    (void)unlink(dir);
+    return;
+  }
+  if (!S_ISDIR(st.st_mode)) return;
+  DIR *dp = opendir(dir);
+  if (dp) {
+    struct dirent *ent;
+    while ((ent = readdir(dp)) != NULL && *budget > 0u) {
+      if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+      char child[1088];
+      int n = snprintf(child, sizeof(child), "%s/%s", dir, ent->d_name);
+      if (n < 0 || (size_t)n >= sizeof(child)) continue;
+      struct stat cst;
+      if (lstat(child, &cst) != 0) continue;
+      if (S_ISLNK(cst.st_mode) || !S_ISDIR(cst.st_mode)) {
+        (*budget)--;
+        (void)unlink(child);
+      } else {
+        forensic_remove_work_dir_depth(child, depth + 1, budget);
+      }
+    }
+    closedir(dp);
+  }
+  if (*budget > 0u) {
+    (*budget)--;
+    (void)rmdir(dir);
+  }
+#endif
+}
+
+static void forensic_remove_work_dir(const char *dir) {
+  size_t budget = 4096u;
+  forensic_remove_work_dir_depth(dir, 0, &budget);
+}
+
+static void forensic_maybe_prune_stale_work_dirs(void);
+
 /* P1/P2 共享:跑外部 collector 生成产物,成功后由 agent 经 transport v2 上传(通信只走 agent)。
  * 统一契约:把命令 payload 写成 .req 文件交给 collector;collector 读 --request、落 --out-file;agent 上传 out-file。
  * 返回 0=成功(do_upload 时 minio_key 已填);>0=collector 非0退出;<0=启动/超时/崩溃;
@@ -651,6 +782,7 @@ static int forensic_join_path_exact(char *dst, size_t dst_cap, const char *base,
 static int forensic_external_run(const char *cmd_id, const char *scope, const uint8_t *payload,
                                  size_t payload_len, const char *artifact_ext, int do_upload,
                                  char *minio_key, size_t key_cap, char *detail, size_t detail_cap) {
+  forensic_maybe_prune_stale_work_dirs();
   const char *base = forensic_output_dir();
   char outdir[1000];
   char job[96];
@@ -733,6 +865,7 @@ static int forensic_external_run(const char *cmd_id, const char *scope, const ui
   }
 
   (void)remove(reqpath);
+  forensic_remove_work_dir(outdir);
   if (rc != 0 && rc != 2) (void)remove(artifact);
 
   if (rc == 0 && do_upload) {
@@ -795,6 +928,104 @@ typedef struct {
   char extra[2048];
 } ForensicAsyncJob;
 static ForensicAsyncJob g_fx; /* 受 g_fx_lock 保护 */
+static time_t g_fx_last_work_prune = 0;
+
+size_t edr_response_forensic_prune_stale_work_dirs(void) {
+  uint32_t ttl_sec = forensic_work_ttl_sec();
+  if (ttl_sec == 0u) return 0u;
+  const char *base = forensic_output_dir();
+  if (!base || !base[0]) return 0u;
+  char active_outdir[1000];
+  active_outdir[0] = '\0';
+  fx_lock();
+  if (g_fx.active && g_fx.outdir[0]) {
+    snprintf(active_outdir, sizeof(active_outdir), "%s", g_fx.outdir);
+  }
+  fx_unlock();
+  time_t now = time(NULL);
+  size_t pruned = 0u;
+  const size_t max_prune = 64u;
+#ifdef _WIN32
+  wchar_t wbase[1024];
+  if (!MultiByteToWideChar(CP_UTF8, 0, base, -1, wbase, (int)(sizeof(wbase) / sizeof(wbase[0])))) {
+    return 0u;
+  }
+  size_t wlen = wcslen(wbase);
+  while (wlen > 0u && (wbase[wlen - 1u] == L'\\' || wbase[wlen - 1u] == L'/')) {
+    wbase[--wlen] = L'\0';
+  }
+  wchar_t pattern[1088];
+  if (swprintf(pattern, sizeof(pattern) / sizeof(pattern[0]), L"%ls\\*", wbase) < 0) return 0u;
+  WIN32_FIND_DATAW fd;
+  HANDLE h = FindFirstFileW(pattern, &fd);
+  if (h == INVALID_HANDLE_VALUE) return 0u;
+  ULARGE_INTEGER now_ft;
+  FILETIME sys_ft;
+  GetSystemTimeAsFileTime(&sys_ft);
+  now_ft.LowPart = sys_ft.dwLowDateTime;
+  now_ft.HighPart = sys_ft.dwHighDateTime;
+  ULONGLONG ttl_100ns = (ULONGLONG)ttl_sec * 10000000ULL;
+  do {
+    if (pruned >= max_prune) break;
+    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+      continue;
+    }
+    if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+    wchar_t wchild[1088];
+    if (swprintf(wchild, sizeof(wchild) / sizeof(wchild[0]), L"%ls\\%ls", wbase, fd.cFileName) < 0) {
+      continue;
+    }
+    char child[1088];
+    if (WideCharToMultiByte(CP_UTF8, 0, wchild, -1, child, (int)sizeof(child), NULL, NULL) <= 0) {
+      continue;
+    }
+    if (!forensic_path_ends_with_work(child)) continue;
+    if (active_outdir[0] && _stricmp(child, active_outdir) == 0) continue;
+    ULARGE_INTEGER mtime_ft;
+    mtime_ft.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+    mtime_ft.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+    if (now_ft.QuadPart <= mtime_ft.QuadPart || (now_ft.QuadPart - mtime_ft.QuadPart) < ttl_100ns) {
+      continue;
+    }
+    forensic_remove_work_dir(child);
+    if (GetFileAttributesW(wchild) == INVALID_FILE_ATTRIBUTES) pruned++;
+  } while (FindNextFileW(h, &fd));
+  FindClose(h);
+#else
+  DIR *dp = opendir(base);
+  if (!dp) return 0u;
+  struct dirent *ent;
+  while ((ent = readdir(dp)) != NULL && pruned < max_prune) {
+    if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+    char child[1088];
+    int n = snprintf(child, sizeof(child), "%s/%s", base, ent->d_name);
+    if (n < 0 || (size_t)n >= sizeof(child)) continue;
+    if (!forensic_path_ends_with_work(child)) continue;
+    if (active_outdir[0] && strcmp(child, active_outdir) == 0) continue;
+    struct stat st;
+    if (lstat(child, &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) continue;
+    if (now <= st.st_mtime || (uint64_t)(now - st.st_mtime) < (uint64_t)ttl_sec) continue;
+    forensic_remove_work_dir(child);
+    if (lstat(child, &st) != 0 && errno == ENOENT) pruned++;
+  }
+  closedir(dp);
+#endif
+  return pruned;
+}
+
+static void forensic_maybe_prune_stale_work_dirs(void) {
+  time_t now = time(NULL);
+  fx_lock();
+  if (g_fx_last_work_prune != 0 && now >= g_fx_last_work_prune &&
+      (now - g_fx_last_work_prune) < 3600) {
+    fx_unlock();
+    return;
+  }
+  g_fx_last_work_prune = now;
+  fx_unlock();
+  (void)edr_response_forensic_prune_stale_work_dirs();
+}
 
 #ifdef _WIN32
 static DWORD WINAPI fx_monitor_thread(LPVOID unused) {
@@ -890,6 +1121,7 @@ int edr_response_forensic_async_accept(const char *cmd_id, const char *command_t
                                        const uint8_t *payload, size_t payload_len,
                                        const char *artifact_ext, int do_upload,
                                        char *detail, size_t detail_cap) {
+  forensic_maybe_prune_stale_work_dirs();
   fx_lock();
   if (g_fx.active) { fx_unlock(); if (detail) snprintf(detail, detail_cap, "collector busy"); return 1; }
   (void)memset(&g_fx, 0, sizeof(g_fx));
@@ -1062,13 +1294,16 @@ void edr_response_forensic_async_poll(void) {
   if (g_fx.cancel_requested) {
     edr_deep_collector_kill();
     char cmd_id[96]; char command_type[64]; EdrSoarCommandMeta sm; char req[900]; char artifact[900];
+    char workdir[1000];
     snprintf(cmd_id, sizeof(cmd_id), "%s", g_fx.cmd_id); sm = g_fx.sm;
     snprintf(command_type, sizeof(command_type), "%s", g_fx.command_type);
     snprintf(req, sizeof(req), "%s", g_fx.reqpath);
     snprintf(artifact, sizeof(artifact), "%s", g_fx.artifact);
+    snprintf(workdir, sizeof(workdir), "%s", g_fx.outdir);
     (void)memset(&g_fx, 0, sizeof(g_fx));
     fx_unlock();
     (void)remove(req);
+    forensic_remove_work_dir(workdir);
     fx_report_terminal(cmd_id, &sm, 0, command_type, artifact, 0, "cancelled", 1, "");
     return;
   }
@@ -1110,15 +1345,18 @@ void edr_response_forensic_async_poll(void) {
 
   /* 终态:快照后出锁上报+上传 */
   char cmd_id[96]; char command_type[64]; EdrSoarCommandMeta sm; char artifact[900]; char req[900];
+  char workdir[1000];
   int do_upload = g_fx.do_upload;
   snprintf(cmd_id, sizeof(cmd_id), "%s", g_fx.cmd_id); sm = g_fx.sm;
   snprintf(command_type, sizeof(command_type), "%s", g_fx.command_type);
   snprintf(artifact, sizeof(artifact), "%s", g_fx.artifact);
   snprintf(req, sizeof(req), "%s", g_fx.reqpath);
+  snprintf(workdir, sizeof(workdir), "%s", g_fx.outdir);
   const char *tier_final = tier;
   (void)memset(&g_fx, 0, sizeof(g_fx));
   fx_unlock();
   (void)remove(req);
+  forensic_remove_work_dir(workdir);
   fx_report_terminal(cmd_id, &sm, do_upload, command_type, artifact, rc, tier_final, 0, pd);
 }
 
@@ -1140,13 +1378,16 @@ void edr_response_forensic_async_abort_shutdown(void) {
   if (!g_fx.active) { fx_unlock(); return; }
   edr_deep_collector_kill();
   char cmd_id[96]; char command_type[64]; EdrSoarCommandMeta sm; char req[900]; char artifact[900];
+  char workdir[1000];
   snprintf(cmd_id, sizeof(cmd_id), "%s", g_fx.cmd_id); sm = g_fx.sm;
   snprintf(command_type, sizeof(command_type), "%s", g_fx.command_type);
   snprintf(req, sizeof(req), "%s", g_fx.reqpath);
   snprintf(artifact, sizeof(artifact), "%s", g_fx.artifact);
+  snprintf(workdir, sizeof(workdir), "%s", g_fx.outdir);
   (void)memset(&g_fx, 0, sizeof(g_fx));
   fx_unlock();
   (void)remove(req);
+  forensic_remove_work_dir(workdir);
   fx_report_terminal(cmd_id, &sm, 0, command_type, artifact, 0, "shutdown", 1, "");
 }
 
