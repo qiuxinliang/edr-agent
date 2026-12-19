@@ -283,26 +283,30 @@ static void test_sequence(unsigned version, size_t width) {
     assert(snapshot.etw_read_publish_samples == 1u);
   }
 
-  /* Fill the production 4096-slot object cache using real typed metadata.
+  /* Fill the production object cache using real typed metadata.
    * Evict a different object's Close after the target's earlier Create;
    * the complete target Read must still cross the publication boundary. */
   reset("unrelated_object_eviction_preserves_read");
+  EdrCollectorHealth cap_health;
+  edr_collector_file_io_test_health(&cap_health);
+  const unsigned obj_cap = cap_health.file_object_history_capacity;
+  assert(obj_cap == 8192u);
   Fixture pressure;
   make_event(&pressure, 14u, version, width, object + 1u, key + 1u, NULL);
   feed(&pressure, 400u);
   feed(&create, 200u);
-  for (unsigned i = 2u; i < 4096u; ++i) {
+  for (unsigned i = 2u; i < obj_cap; ++i) {
     make_event(&pressure, 12u, version, width, object + i, 0u, new_name);
     feed(&pressure, 500u + i);
   }
-  make_event(&pressure, 12u, version, width, object + 5000u, 0u, new_name);
-  feed(&pressure, 9000u);
-  expect_read(&read, 10000u, old_path, key, object,
+  make_event(&pressure, 12u, version, width, object + obj_cap + 1000u, 0u, new_name);
+  feed(&pressure, (uint64_t)obj_cap + 5000u);
+  expect_read(&read, (uint64_t)obj_cap + 6000u, old_path, key, object,
               "file_read_binding_quality=etw_fileobject_create");
   begin_case("unidentified_boundary_still_rejects_read");
   make_event(&pressure, 14u, version, width, 0u, 0u, NULL);
-  feed(&pressure, 11000u);
-  expect_rejected(&read, 11500u, EDR_P0_FILE_READ_REASON_CANONICAL_PATH_UNRESOLVED);
+  feed(&pressure, (uint64_t)obj_cap + 7000u);
+  expect_rejected(&read, (uint64_t)obj_cap + 7500u, EDR_P0_FILE_READ_REASON_CANONICAL_PATH_UNRESOLVED);
 
   reset("no_namecreate_read");
   feed(&create, 100u);
@@ -578,8 +582,12 @@ static void test_write_accounting(unsigned version, size_t width) {
   expect_write_failure(&write, 150u, EDR_FILE_WRITE_UNRESOLVED_UNKNOWN_BOUNDARY);
 
   reset("write_history_discarded");
-  /* Fill the production 4096-entry history and evict the oldest lifetime. */
-  for (size_t i = 0u; i <= 4096u; ++i) {
+  /* Fill the production object history and evict the oldest lifetime. */
+  EdrCollectorHealth cap_health;
+  edr_collector_file_io_test_health(&cap_health);
+  const size_t obj_cap = cap_health.file_object_history_capacity;
+  assert(obj_cap == 8192u);
+  for (size_t i = 0u; i <= obj_cap; ++i) {
     make_event(&create, 12u, version, width, object + i, 0u, old_name);
     feed(&create, 100u + i);
   }
@@ -901,7 +909,7 @@ static void test_no_lifetime_diagnostics(unsigned version, size_t width) {
   make_event(&create, 12u, version, width, object + 2u, 0u, old_name); feed(&create, 120u);
   make_event(&create, 12u, version, width, object + 2u, 0u, new_name); feed(&create, 120u);
   EdrCollectorHealth h; edr_collector_file_io_test_health(&h);
-  assert(h.file_object_history_available && h.file_object_history_capacity == 4096u);
+  assert(h.file_object_history_available && h.file_object_history_capacity == 8192u);
   assert(h.file_object_history_open_paths == 1u && h.file_object_history_open_unusable == 1u);
   assert(h.file_object_history_closed_lifetimes == 1u && h.file_object_history_close_boundaries == 1u);
   assert(!h.file_object_history_evictions);
