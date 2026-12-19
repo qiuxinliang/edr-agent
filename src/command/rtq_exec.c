@@ -15,13 +15,16 @@
 #include <tlhelp32.h>
 #include <iphlpapi.h>
 #include <winevt.h>
+#include <psapi.h>
 #ifdef _MSC_VER
 #pragma comment(lib, "iphlpapi.lib")
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "wevtapi.lib")
+#pragma comment(lib, "psapi.lib")
 #endif
 #else
 #include <dirent.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -2037,6 +2040,49 @@ static int match_files_cache_first(rtq_filter *f, char *buf, int cap, int *offse
     return *total - before;
 }
 
+static uint64_t rtq_now_ms(void) {
+#ifdef _WIN32
+    return (uint64_t)GetTickCount64();
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L);
+    }
+    return (uint64_t)time(NULL) * 1000u;
+#endif
+}
+
+static uint64_t rtq_current_rss_mb(void) {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS pmc;
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+        return (uint64_t)(pmc.WorkingSetSize / (1024u * 1024u));
+    }
+    return 0;
+#else
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) == 0) {
+#ifdef __APPLE__
+        return (uint64_t)ru.ru_maxrss / (1024u * 1024u);
+#else
+        return (uint64_t)ru.ru_maxrss / 1024u;
+#endif
+    }
+    return 0;
+#endif
+}
+
+static int rtq_logical_cores(void) {
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return si.dwNumberOfProcessors > 0 ? (int)si.dwNumberOfProcessors : 1;
+#else
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (int)n : 1;
+#endif
+}
+
 void edr_response_rtq_execute(const char *cmd_id, const uint8_t *pl,
                                size_t len, const EdrSoarCommandMeta *sm) {
     if (!edr_command_rtq_readonly_enabled()) {
@@ -2090,6 +2136,8 @@ void edr_response_rtq_execute(const char *cmd_id, const uint8_t *pl,
     int output_truncated = 0;
     rtq_errors errors;
     rtq_error_init(&errors);
+    const uint64_t rtq_start_ms = rtq_now_ms();
+    const int rtq_cpu_cap_pct = edr_rtq_core_aware_cpu_cap_pct(rtq_logical_cores(), 0);
 
     (void)rtq_appendf(result, RTQ_MAX_RESULT_STR, &offset, "{\"results\":[\n");
 
@@ -2170,12 +2218,29 @@ void edr_response_rtq_execute(const char *cmd_id, const uint8_t *pl,
     const char *scope = filter.file_sha256[0]
                            ? (filter.file_path[0] ? "cache_and_exact_path" : "cache_only")
                            : (filter.file_path[0] ? "path_scan" : "bounded_default_roots");
+    const uint64_t rtq_elapsed_ms = rtq_now_ms() >= rtq_start_ms ? (rtq_now_ms() - rtq_start_ms) : 0u;
+    const uint64_t rtq_rss_mb = rtq_current_rss_mb();
+    const edr_rtq_guardrail_state rtq_guard_state =
+        edr_rtq_eval_guardrail(rtq_rss_mb, (int)(rtq_elapsed_ms / 1000u), 0);
+    if (rtq_guard_state == EDR_RTQ_GUARD_WATCHDOG_KILLED) {
+        rtq_error_append(&errors, "watchdog", "watchdog_killed",
+                         "RTQ resource guardrail exceeded; results may be incomplete", 0);
+    }
+    char guardrail_meta[192];
+    int gm_len = snprintf(guardrail_meta, sizeof(guardrail_meta),
+        "\"guardrail\":{\"cpu_cap_pct\":%d,\"mem_limit_mb\":%u,\"rss_mb\":%llu,\"elapsed_ms\":%llu,\"state\":\"%s\"},",
+        rtq_cpu_cap_pct, (unsigned)EDR_RTQ_GUARDRAIL_STD_MEM_MB,
+        (unsigned long long)rtq_rss_mb, (unsigned long long)rtq_elapsed_ms,
+        edr_rtq_guardrail_state_name(rtq_guard_state));
+    if (gm_len < 0 || (size_t)gm_len >= sizeof(guardrail_meta)) {
+        guardrail_meta[0] = '\0';
+    }
     if (errors.count) (void)rtq_appendf(result, RTQ_MAX_RESULT_STR, &offset, "\n],\"partial\":true");
     else (void)rtq_appendf(result, RTQ_MAX_RESULT_STR, &offset, "\n]");
     (void)rtq_appendf(result, RTQ_MAX_RESULT_STR, &offset,
-        ",\"total\":%d,\"truncated\":%s,\"meta\":{%s%s\"file_hash\":{\"scope\":\"%s\",\"cache_status\":\"%s\",\"cache_attempted\":%s,"
+        ",\"total\":%d,\"truncated\":%s,\"meta\":{%s%s%s\"file_hash\":{\"scope\":\"%s\",\"cache_status\":\"%s\",\"cache_attempted\":%s,"
         "\"cache_hits\":%d,\"cache_candidates_scanned\":%u,\"path_scanned\":%s}},\"error\":",
-        total, output_truncated ? "true" : "false", eventlog_meta, process_meta, scope, cache_status,
+        total, output_truncated ? "true" : "false", eventlog_meta, process_meta, guardrail_meta, scope, cache_status,
         filter.file_cache_attempted ? "true" : "false",
         filter.file_cache_hits, filter.file_cache_candidates,
         filter.file_path_scanned ? "true" : "false");

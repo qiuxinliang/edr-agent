@@ -261,6 +261,11 @@ edr_apply_test_warnings(test_rtq_collectors)
 add_test(NAME rtq_collector_behavior COMMAND test_rtq_collectors)
 set_tests_properties(rtq_collector_behavior PROPERTIES TIMEOUT 60)
 
+add_executable(test_rtq_guardrails ${CMAKE_CURRENT_SOURCE_DIR}/test_rtq_guardrails.c)
+target_include_directories(test_rtq_guardrails PRIVATE ${CMAKE_SOURCE_DIR}/include)
+edr_apply_test_warnings(test_rtq_guardrails)
+add_test(NAME rtq_guardrails_contract COMMAND test_rtq_guardrails)
+
 add_executable(test_command_process ${CMAKE_CURRENT_SOURCE_DIR}/test_command_process.c
   ${CMAKE_SOURCE_DIR}/src/command/command_process.c
   ${CMAKE_SOURCE_DIR}/src/command/command_util.c
