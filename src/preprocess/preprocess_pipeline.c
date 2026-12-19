@@ -1879,11 +1879,20 @@ static void edr_preprocess_feed_local_baseline(const EdrBehaviorRecord *br, int 
   float hard = p0_emitted > 0 ? 0.90f : 0.0f;
   float imm = baseline_immutable_hard_prior_score(br, obs.signer_trusted);
   obs.hard_ioa_score = imm > hard ? imm : hard;
+  /* Events without any resolved actor path (e.g. unenriched PowerShell 4104
+   * script-block telemetry) cannot be trusted for learning, nor should they be
+   * conflated with unsigned/revoked binaries to starve frozen recovery. */
+  if (!obs.signer_trusted &&
+      obs.untrusted_reason == EDR_BASELINE_UNTRUSTED_MISSING_PATH &&
+      obs.hard_ioa_score == 0.0f &&
+      p0_emitted <= 0) {
+    return;
+  }
   float heur = 0.03f;
   if (br->encoded_command_type[0]) heur += 0.30f;
   if (br->file_target_has_motw) heur += 0.25f;
   if (br->ransom_content_sampled && br->ransom_content_entropy >= 7.2f) heur += 0.25f;
-  if (cmd_len >= 180u && obs.features[2] >= 0.22f) heur += 0.20f;
+  if (cmd_len >= 180u && obs.features[2] >= 0.22f) heur += obs.signer_trusted ? 0.15f : 0.20f;
   if (br->process_chain_depth >= 5u) heur += 0.15f;
   if (br->net_dport >= 10000u) heur += 0.15f;
   if (br->type == EDR_EVENT_DLL_LOAD && br->file_path[0] && !baseline_path_is_system_trusted(br->file_path)) {
