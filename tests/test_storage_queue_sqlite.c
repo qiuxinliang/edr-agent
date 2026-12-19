@@ -5052,6 +5052,9 @@ int main(void) {
       assert(m1.retained_nonpending_bytes == 0u);
       assert(m1.local_retention_unclassified_rows == 0u);
       assert(m1.retained_unresolved_rows == 0u);
+      assert(m1.local_evidence_rows == 0u);
+      assert(m1.local_retention_typed_rows == 0u);
+      assert(m1.policy_held_rows == 0u);
       /* External INSERT updates trigger-maintained counters directly. */
       ext_rc = sqlite3_exec(
           qdb,
@@ -5066,15 +5069,24 @@ int main(void) {
       edr_storage_queue_get_capacity_metrics(&m2);
       assert(m2.accounting_available && m2.retained_nonpending_bytes > 0u);
       assert(m2.retained_unresolved_rows == 0u);
+      assert(m2.policy_held_rows == 0u);
       /* External UPDATE transitions status & recovery_state accurately. */
       assert(sqlite3_exec(
                  qdb,
-                 "UPDATE event_queue SET status='pending',recovery_state='retained_unresolved' WHERE batch_id='ext-inv';",
+                 "UPDATE event_queue SET status='policy_held',recovery_state='retained_unresolved' WHERE batch_id='ext-inv';",
                  NULL, NULL, NULL) == SQLITE_OK);
       edr_storage_queue_get_capacity_metrics(&m3);
       assert(m3.accounting_available);
-      assert(m3.retained_nonpending_bytes == 0u);
+      assert(m3.retained_nonpending_bytes > 0u);
       assert(m3.retained_unresolved_rows == 1u);
+      assert(m3.policy_held_rows == 1u);
+      /* Transition back to pending clears retained_nonpending_bytes and policy_held_rows. */
+      assert(sqlite3_exec(qdb,
+                          "UPDATE event_queue SET status='pending' WHERE batch_id='ext-inv';",
+                          NULL, NULL, NULL) == SQLITE_OK);
+      edr_storage_queue_get_capacity_metrics(&m3);
+      assert(m3.accounting_available && m3.retained_nonpending_bytes == 0u);
+      assert(m3.policy_held_rows == 0u && m3.retained_unresolved_rows == 1u);
       /* External DELETE decrements back to zero cleanly. */
       assert(sqlite3_exec(qdb, "DELETE FROM event_queue WHERE batch_id='ext-inv';",
                           NULL, NULL, NULL) == SQLITE_OK);
@@ -5082,11 +5094,14 @@ int main(void) {
       assert(m4.accounting_available);
       assert(m4.retained_nonpending_bytes == 0u);
       assert(m4.retained_unresolved_rows == 0u);
+      assert(m4.policy_held_rows == 0u);
+      assert(m4.local_evidence_rows == 0u);
       /* Reopen recalibrates even after stale metadata values from an older writer. */
       edr_storage_queue_close();
       assert(sqlite3_exec(qdb,
                           "UPDATE queue_meta SET event_inv_retained_nonpending_bytes=99999,"
-                          "event_inv_retained_unresolved_rows=7 WHERE id=1;",
+                          "event_inv_retained_unresolved_rows=7,event_inv_policy_held_rows=5,"
+                          "event_inv_local_evidence_rows=9,event_inv_retention_v2_rows=3 WHERE id=1;",
                           NULL, NULL, NULL) == SQLITE_OK);
       sqlite3_close(qdb);
       assert(edr_storage_queue_open(qvac_path) == EDR_OK);
@@ -5094,6 +5109,9 @@ int main(void) {
       assert(m5.accounting_available);
       assert(m5.retained_nonpending_bytes == 0u);
       assert(m5.retained_unresolved_rows == 0u);
+      assert(m5.local_evidence_rows == 0u);
+      assert(m5.local_retention_typed_rows == 0u);
+      assert(m5.policy_held_rows == 0u);
       edr_storage_queue_close();
       (void)remove(qvac_path);
     }

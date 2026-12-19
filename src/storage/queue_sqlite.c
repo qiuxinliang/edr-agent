@@ -411,25 +411,6 @@ static uint64_t queue_p0_source_only_reserve_bytes(uint64_t terminal_reserve) {
   return reserve;
 }
 
-static int queue_sql_sum_locked(const char *sql, uint64_t *out) {
-  sqlite3_stmt *st = NULL;
-  sqlite3_int64 value;
-  int rc;
-  if (!s_db || !sql || !out || sqlite3_prepare_v2(s_db, sql, -1, &st, NULL) != SQLITE_OK) {
-    return 0;
-  }
-  rc = sqlite3_step(st);
-  if (rc != SQLITE_ROW) {
-    sqlite3_finalize(st);
-    return 0;
-  }
-  value = sqlite3_column_int64(st, 0);
-  sqlite3_finalize(st);
-  if (value < 0) return 0;
-  *out = (uint64_t)value;
-  return 1;
-}
-
 /* Capacity accounting is deliberately independent of delivery state. Every
  * retained payload, including dead-letter and policy-held payloads, remains
  * charged. Text is measured as UTF-8 bytes (SQLite length(TEXT) counts Unicode
@@ -821,25 +802,30 @@ static int p0_deferred_inventory_locked(uint64_t *pending, uint64_t *failed) {
   return 1;
 }
 
-/* O(1) singleton metadata read combining the 3 trigger-maintained event_queue
- * inventory counters and 6 retired/retention queue_meta fields in one PK lookup. */
+/* O(1) singleton metadata read combining the 6 trigger-maintained event_queue
+ * inventory counters, legacy_lineage presence, and 6 retired/retention
+ * queue_meta fields in one PK lookup (zero event_queue table/index scans). */
 static int queue_meta_snapshot_locked(EdrStorageQueueCapacityMetrics *out) {
   static const char sql[] =
       "SELECT event_inv_retained_nonpending_bytes,"
       "event_inv_local_unclassified_rows,"
       "event_inv_retained_unresolved_rows,"
+      "event_inv_local_evidence_rows,"
+      "event_inv_retention_v2_rows,"
+      "event_inv_policy_held_rows,"
+      "CASE WHEN length(legacy_lineage)>0 THEN 1 ELSE 0 END,"
       "local_retired_rows,local_retired_bytes,"
       "terminal_local_retired_rows,terminal_local_retired_bytes,"
       "local_retention_protected_slices,local_retention_integrity_failures "
       "FROM queue_meta WHERE id=1;";
   sqlite3_stmt *st = NULL;
-  sqlite3_int64 vals[9];
+  sqlite3_int64 vals[13];
   int ok = 0;
   if (!s_db || !out) return 0;
   if (sqlite3_prepare_v2(s_db, sql, -1, &st, NULL) == SQLITE_OK &&
       sqlite3_step(st) == SQLITE_ROW) {
     ok = 1;
-    for (int i = 0; i < 9; ++i) {
+    for (int i = 0; i < 13; ++i) {
       if (sqlite3_column_type(st, i) != SQLITE_INTEGER) { ok = 0; break; }
       vals[i] = sqlite3_column_int64(st, i);
       if (vals[i] < 0) { ok = 0; break; }
@@ -850,12 +836,38 @@ static int queue_meta_snapshot_locked(EdrStorageQueueCapacityMetrics *out) {
   out->retained_nonpending_bytes = (uint64_t)vals[0];
   out->local_retention_unclassified_rows = (uint64_t)vals[1];
   out->retained_unresolved_rows = (uint64_t)vals[2];
-  out->local_retired_rows = (uint64_t)vals[3];
-  out->local_retired_bytes = (uint64_t)vals[4];
-  out->terminal_local_retired_rows = (uint64_t)vals[5];
-  out->terminal_local_retired_bytes = (uint64_t)vals[6];
-  out->local_retention_protected_slices = (uint64_t)vals[7];
-  out->local_retention_integrity_failures = (uint64_t)vals[8];
+  out->local_evidence_rows = (uint64_t)vals[3];
+  out->local_retention_typed_rows = (uint64_t)vals[4];
+  out->policy_held_rows = (uint64_t)vals[5];
+  out->legacy_owner_unacknowledged = (uint64_t)vals[6];
+  out->local_retired_rows = (uint64_t)vals[7];
+  out->local_retired_bytes = (uint64_t)vals[8];
+  out->terminal_local_retired_rows = (uint64_t)vals[9];
+  out->terminal_local_retired_bytes = (uint64_t)vals[10];
+  out->local_retention_protected_slices = (uint64_t)vals[11];
+  out->local_retention_integrity_failures = (uint64_t)vals[12];
+  return 1;
+}
+
+static int queue_projection_inventory_locked(uint64_t *pending, uint64_t *acked) {
+  sqlite3_stmt *st = NULL;
+  sqlite3_int64 p = 0, a = 0;
+  int ok = 0;
+  if (!s_db || !pending || !acked) return 0;
+  if (sqlite3_prepare_v2(
+          s_db,
+          "SELECT COALESCE(SUM(receipt_state='pending'),0),"
+          "COALESCE(SUM(receipt_state='acked'),0) FROM queue_projection_relations;",
+          -1, &st, NULL) == SQLITE_OK &&
+      sqlite3_step(st) == SQLITE_ROW) {
+    p = sqlite3_column_int64(st, 0);
+    a = sqlite3_column_int64(st, 1);
+    if (p >= 0 && a >= 0) ok = 1;
+  }
+  sqlite3_finalize(st);
+  if (!ok) return 0;
+  *pending = (uint64_t)p;
+  *acked = (uint64_t)a;
   return 1;
 }
 
@@ -921,17 +933,8 @@ static int queue_capacity_snapshot_locked(EdrStorageQueueCapacityMetrics *out) {
   }
   if (!queue_capacity_ledger_read_locked(&ledger, NULL) ||
       !queue_meta_snapshot_locked(out) ||
-      !queue_sql_sum_locked("SELECT COUNT(*) FROM event_queue WHERE status='local_evidence';",
-                            &out->local_evidence_rows) ||
-      !queue_sql_sum_locked("SELECT COUNT(*) FROM event_queue WHERE retention_policy_version=2;",&out->local_retention_typed_rows) ||
-      !queue_sql_sum_locked("SELECT COUNT(*) FROM event_queue WHERE status='policy_held';",
-                            &out->policy_held_rows) ||
-      !queue_sql_sum_locked("SELECT COUNT(*) FROM queue_meta WHERE length(legacy_lineage)>0;",
-                            &out->legacy_owner_unacknowledged) ||
-      !queue_sql_sum_locked("SELECT COUNT(*) FROM queue_projection_relations WHERE receipt_state='pending';",
-                            &out->projection_pending_rows) ||
-      !queue_sql_sum_locked("SELECT COUNT(*) FROM queue_projection_relations WHERE receipt_state='acked';",
-                            &out->projection_acked_rows) ||
+      !queue_projection_inventory_locked(&out->projection_pending_rows,
+                                         &out->projection_acked_rows) ||
       !queue_pending_inventory_locked(&out->pending_rows, &out->oldest_pending_created_unix_s) ||
       !p0_deferred_inventory_locked(&out->p0_deferred_pending_rows,
                                     &out->p0_deferred_failed_rows)) {
@@ -4069,6 +4072,12 @@ failed:
   "CASE WHEN " p "retention_class=1 AND " p "retention_policy_version!=2 THEN 1 ELSE 0 END"
 #define EVENT_INV_UNRESOLVED(p) \
   "CASE WHEN " p "recovery_state='retained_unresolved' THEN 1 ELSE 0 END"
+#define EVENT_INV_LOCAL_EVIDENCE(p) \
+  "CASE WHEN " p "status='local_evidence' THEN 1 ELSE 0 END"
+#define EVENT_INV_RETENTION_V2(p) \
+  "CASE WHEN " p "retention_policy_version=2 THEN 1 ELSE 0 END"
+#define EVENT_INV_POLICY_HELD(p) \
+  "CASE WHEN " p "status='policy_held' THEN 1 ELSE 0 END"
 static int event_inventory_counts_initialize_locked(void) {
   static const struct { const char *name,*row,*added,*removed; } fields[] = {
     {"event_inv_retained_nonpending_bytes",
@@ -4076,11 +4085,17 @@ static int event_inventory_counts_initialize_locked(void) {
     {"event_inv_local_unclassified_rows",
       EVENT_INV_UNCLASSIFIED(""), EVENT_INV_UNCLASSIFIED("NEW."), EVENT_INV_UNCLASSIFIED("OLD.")},
     {"event_inv_retained_unresolved_rows",
-      EVENT_INV_UNRESOLVED(""), EVENT_INV_UNRESOLVED("NEW."), EVENT_INV_UNRESOLVED("OLD.")}
+      EVENT_INV_UNRESOLVED(""), EVENT_INV_UNRESOLVED("NEW."), EVENT_INV_UNRESOLVED("OLD.")},
+    {"event_inv_local_evidence_rows",
+      EVENT_INV_LOCAL_EVIDENCE(""), EVENT_INV_LOCAL_EVIDENCE("NEW."), EVENT_INV_LOCAL_EVIDENCE("OLD.")},
+    {"event_inv_retention_v2_rows",
+      EVENT_INV_RETENTION_V2(""), EVENT_INV_RETENTION_V2("NEW."), EVENT_INV_RETENTION_V2("OLD.")},
+    {"event_inv_policy_held_rows",
+      EVENT_INV_POLICY_HELD(""), EVENT_INV_POLICY_HELD("NEW."), EVENT_INV_POLICY_HELD("OLD.")}
   };
   char sql[8192], definition[256];
   if (exec_simple(s_db, "BEGIN IMMEDIATE;") != SQLITE_OK) return -1;
-  for (unsigned i = 0; i < 3u; ++i) {
+  for (unsigned i = 0; i < 6u; ++i) {
     snprintf(definition, sizeof(definition),
              "INTEGER NOT NULL DEFAULT 0 CHECK(typeof(%s)='integer' AND %s>=0)",
              fields[i].name, fields[i].name);
@@ -4090,8 +4105,10 @@ static int event_inventory_counts_initialize_locked(void) {
   size_t used = (size_t)snprintf(
       sql, sizeof(sql),
       "UPDATE queue_meta SET (event_inv_retained_nonpending_bytes,"
-      "event_inv_local_unclassified_rows,event_inv_retained_unresolved_rows)=(SELECT ");
-  for (unsigned i = 0; i < 3u; ++i) {
+      "event_inv_local_unclassified_rows,event_inv_retained_unresolved_rows,"
+      "event_inv_local_evidence_rows,event_inv_retention_v2_rows,"
+      "event_inv_policy_held_rows)=(SELECT ");
+  for (unsigned i = 0; i < 6u; ++i) {
     int n = snprintf(sql + used, sizeof(sql) - used, "%sCOALESCE(SUM(%s),0)",
                      i ? "," : "", fields[i].row);
     if (n < 0 || (size_t)n >= sizeof(sql) - used) goto failed;
@@ -4117,7 +4134,7 @@ static int event_inventory_counts_initialize_locked(void) {
         "CREATE TRIGGER event_inventory_counts_v1_%s AFTER %s ON event_queue "
         "BEGIN UPDATE queue_meta SET ",
         names[operation], names[operation], operations[operation]);
-    for (unsigned i = 0; i < 3u; ++i) {
+    for (unsigned i = 0; i < 6u; ++i) {
       n = snprintf(sql + used, sizeof(sql) - used, "%s%s=%s+(%s)-(%s)",
                    i ? "," : "", fields[i].name, fields[i].name,
                    operation == 2u ? "0" : fields[i].added,
@@ -4142,6 +4159,9 @@ failed:
 #undef EVENT_INV_RETAINED_BYTES
 #undef EVENT_INV_UNCLASSIFIED
 #undef EVENT_INV_UNRESOLVED
+#undef EVENT_INV_LOCAL_EVIDENCE
+#undef EVENT_INV_RETENTION_V2
+#undef EVENT_INV_POLICY_HELD
 
 /* A read-only estimate precedes every schema/WAL write. Each missing index
  * may copy keys from every existing page: four times the visible page image
