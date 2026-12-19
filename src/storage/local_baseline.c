@@ -483,11 +483,15 @@ void edr_local_baseline_evaluate_with_delay(EdrLocalBaselineEngine *eng,
    * While FROZEN_SUSPICIOUS_DRIFT, require sustained trusted clean traffic
    * across a bounded cooldown before resetting PHT and resuming adaptation. */
   if (eng->state == EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT) {
-    /* Allow legitimate newly-seen signed benign traffic (cms=1.0 -> ~0.395, low HST/heur)
-     * to break the freeze deadlock while keeping hard_ioa / high-heur / untrusted blocked. */
+    /* Allow legitimate newly-seen signed benign traffic to break the freeze
+     * deadlock while keeping hard_ioa / high-heur / untrusted / anomalous HST
+     * blocked. Before warmup (<512 matured samples), uniform HST (~0.3533),
+     * unseen Markov (~0.4605) and CMS (1.0) fuse to ~0.5148 even when
+     * static_heur <= 0.03, so enforce total_score >= 0.50 only post-warmup. */
     if (obs->hard_ioa_score > 0.0f) out->recovery_reset = EDR_BASELINE_RESET_HARD_IOA;
     else if (!obs->signer_trusted) out->recovery_reset = EDR_BASELINE_RESET_UNTRUSTED;
-    else if (out->total_score >= 0.50f || out->hst_score >= 0.45f ||
+    else if ((eng->matured_samples >= 512u && out->total_score >= 0.50f) ||
+             out->hst_score >= 0.45f ||
              obs->static_heur_score >= 0.20f) out->recovery_reset = EDR_BASELINE_RESET_SCORE;
     if (out->recovery_reset != EDR_BASELINE_RESET_NONE) {
       eng->frozen_clean_streak = 0u;

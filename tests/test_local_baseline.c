@@ -321,6 +321,86 @@ static void test_steady_state_staging_and_missing_parent_markov(void) {
   edr_local_baseline_destroy(eng);
 }
 
+static void test_cold_start_frozen_recovery(void) {
+  EdrLocalBaselineEngine *eng = edr_local_baseline_create(77);
+  assert(eng != NULL);
+
+  int64_t t0 = 1767000000LL * 1000000000LL;
+  EdrBaselineObservation obs;
+  EdrBaselineVerdict v;
+
+  /* Freeze before warmup completes (matured_samples = 151 < 512, matching WIN-FAC3AC1PS5O). */
+  for (int i = 0; i < 151; i++) {
+    memset(&obs, 0, sizeof(obs));
+    obs.event_ns = t0 + (int64_t)i * 1000000LL;
+    obs.parent_family_hash = 0x1001ULL;
+    obs.child_family_hash = 0x2001ULL + (uint64_t)(i % 4);
+    obs.cms_keys[EDR_CMS_CH_PROCESS_PATH] = obs.child_family_hash;
+    obs.cms_present[EDR_CMS_CH_PROCESS_PATH] = 1u;
+    obs.signer_trusted = 1u;
+    obs.static_heur_score = 0.03f;
+    edr_local_baseline_evaluate(eng, &obs, &v);
+  }
+  assert(edr_local_baseline_matured_samples(eng) == 151u);
+  edr_local_baseline_freeze_learning(eng, t0 + 1000LL * 1000000000LL);
+  assert(edr_local_baseline_get_state(eng) == EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT);
+
+  /* High static_heur (>=0.20), untrusted, and hard_ioa must still reset during cold start. */
+  memset(&obs, 0, sizeof(obs));
+  obs.event_ns = t0 + 1100LL * 1000000000LL;
+  obs.signer_trusted = 1u;
+  obs.static_heur_score = 0.25f;
+  edr_local_baseline_evaluate(eng, &obs, &v);
+  assert(v.recovery_reset == EDR_BASELINE_RESET_SCORE);
+
+  memset(&obs, 0, sizeof(obs));
+  obs.event_ns = t0 + 1200LL * 1000000000LL;
+  obs.signer_trusted = 0u;
+  obs.static_heur_score = 0.03f;
+  edr_local_baseline_evaluate(eng, &obs, &v);
+  assert(v.recovery_reset == EDR_BASELINE_RESET_UNTRUSTED);
+
+  memset(&obs, 0, sizeof(obs));
+  obs.event_ns = t0 + 1300LL * 1000000000LL;
+  obs.signer_trusted = 1u;
+  obs.hard_ioa_score = 0.50f;
+  edr_local_baseline_evaluate(eng, &obs, &v);
+  assert(v.recovery_reset == EDR_BASELINE_RESET_HARD_IOA);
+
+  /* Unseen trusted low-heur events with a parent fuse to >=0.50 pre-warmup
+   * (uniform HST + unseen Markov + CMS=1.0), yet must recover after 64 samples & 30 min. */
+  int64_t t_rec = t0 + 2000LL * 1000000000LL;
+  int saw_fused_ge_half = 0;
+  for (int i = 0; i < 63; i++) {
+    memset(&obs, 0, sizeof(obs));
+    obs.event_ns = t_rec + (int64_t)i * 30LL * 1000000000LL;
+    obs.parent_family_hash = 0x55550000ULL + (uint64_t)i;
+    obs.child_family_hash = 0x66660000ULL + (uint64_t)i;
+    obs.cms_keys[EDR_CMS_CH_PROCESS_PATH] = obs.child_family_hash;
+    obs.cms_present[EDR_CMS_CH_PROCESS_PATH] = 1u;
+    obs.signer_trusted = 1u;
+    obs.static_heur_score = 0.03f;
+    edr_local_baseline_evaluate(eng, &obs, &v);
+    if (v.total_score >= 0.50f) saw_fused_ge_half = 1;
+    assert(v.recovery_reset == EDR_BASELINE_RESET_NONE);
+    assert(v.state == EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT);
+  }
+  assert(saw_fused_ge_half == 1);
+  memset(&obs, 0, sizeof(obs));
+  obs.event_ns = t_rec + 63LL * 30LL * 1000000000LL; /* 1890s >= 1800s */
+  obs.parent_family_hash = 0x55559999ULL;
+  obs.child_family_hash = 0x66669999ULL;
+  obs.cms_keys[EDR_CMS_CH_PROCESS_PATH] = obs.child_family_hash;
+  obs.cms_present[EDR_CMS_CH_PROCESS_PATH] = 1u;
+  obs.signer_trusted = 1u;
+  obs.static_heur_score = 0.03f;
+  edr_local_baseline_evaluate(eng, &obs, &v);
+  assert(v.recovery_reset == EDR_BASELINE_RESET_NONE);
+  assert(v.state == EDR_BASELINE_STATE_ADAPTIVE_ACTIVE);
+
+  edr_local_baseline_destroy(eng);
+}
+
 static void test_process_entities_and_launch_counts(void) {
   EdrBehaviorRecord r = {0};
   EdrBaselineObservation o = {0};
@@ -490,6 +570,7 @@ int main(void) {
   test_frozen_recovery_and_v1_load();
   test_bootstrap_once_and_staging_capacity();
   test_steady_state_staging_and_missing_parent_markov();
+  test_cold_start_frozen_recovery();
   printf("test_local_baseline: ALL PASS\n");
   return 0;
 }
