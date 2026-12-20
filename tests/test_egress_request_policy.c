@@ -673,6 +673,38 @@ static void test_complete_cache_accounting_projection(void) {
   }
 }
 
+static void test_mtls_health_projection(void) {
+  const char *statuses[] = {"pem_ready", "schannel_store_ready", "schannel_needs_store_cert",
+    "not_configured", "unknown", "native_http_cng_pending_adapter", "native_http_tpm_pending_adapter",
+    "native_http_pkcs11_pending_adapter", "native_http_private-path_pending_adapter", "verified"};
+  for (size_t i = 0; i < sizeof(statuses)/sizeof(statuses[0]); ++i) {
+    cJSON *root = parent_exit_health(i % 2 ? "diagnostic" : "basic", 0);
+    cJSON *health = cJSON_GetObjectItemCaseSensitive(root, "engine_health");
+    cJSON *enterprise = cJSON_AddObjectToObject(cJSON_AddObjectToObject(health, "communication"), "enterprise");
+    assert(cJSON_AddStringToObject(enterprise, "mtls_status", statuses[i]));
+    int valid = i < 8;
+    check_health_routes(root, valid);
+    char reason[128], *body = cJSON_PrintUnformatted(root);
+    char *wire = edr_egress_health_project(body, reason, sizeof(reason));
+    assert(wire && !strstr(wire, "private-path"));
+    cJSON *projected = cJSON_Parse(wire);
+    check_health_routes(projected, 1);
+    cJSON *h = cJSON_GetObjectItemCaseSensitive(projected, "engine_health");
+    cJSON *comm = cJSON_GetObjectItemCaseSensitive(h, "communication");
+    cJSON *ent = cJSON_GetObjectItemCaseSensitive(comm, "enterprise");
+    const char *status = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(ent, "mtls_status"));
+    assert(status && !strcmp(status, valid ? statuses[i] : "unknown"));
+    cJSON_Delete(projected); free(wire); free(body); cJSON_Delete(root);
+  }
+  cJSON *other = parent_exit_health("basic", 0);
+  cJSON *h = cJSON_GetObjectItemCaseSensitive(other, "engine_health");
+  cJSON *protocol = cJSON_AddObjectToObject(cJSON_AddObjectToObject(
+      cJSON_AddObjectToObject(h, "communication"), "enterprise"), "protocol");
+  assert(cJSON_AddStringToObject(protocol, "control_stream_status", "pem_ready"));
+  check_health_routes(other, 0);
+  cJSON_Delete(other);
+}
+
 static void test_capacity_instance_health_projection(void) {
   const char *profiles[] = {"basic", "diagnostic"};
   for (unsigned i = 0; i < 2; ++i) {
@@ -1080,6 +1112,7 @@ int main(void) {
   test_linux_sensor_projection();
   test_complete_cache_accounting_projection();
   test_capacity_health_producer_and_projection();
+  test_mtls_health_projection();
   test_capacity_instance_health_projection();
   test_evidence_pressure_health_projection();
   test_etw_health_projection();

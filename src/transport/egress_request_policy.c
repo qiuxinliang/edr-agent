@@ -127,7 +127,7 @@ int edr_egress_upload_preflight(const char *command_id, const char *upload_id,
   return 0;
 }
 
-typedef enum { H_NUMBER, H_BOOL, H_TOKEN, H_STATUS, H_REASON, H_PROFILE,
+typedef enum { H_NUMBER, H_BOOL, H_TOKEN, H_STATUS, H_MTLS_STATUS, H_REASON, H_PROFILE,
   H_PROTOCOL, H_UINT, H_UPDATE_PROTOCOL, H_UPDATE_SOURCE, H_UPDATE_VERSION,
   H_SHA256, H_UPDATE_ERROR, H_INSTALLER_REASON, H_ACCOUNTING_SCOPE, H_LINUX_WRITER_STATE, H_LINUX_WRITER_CAUSE,
   H_MANAGED_BAIT_STATUS, H_MANAGED_BAIT_MUTATION, H_MANAGED_BAIT_LOCATIONS } HealthType;
@@ -167,7 +167,7 @@ static const HealthField health_fields[] = {
   N("communication.control_ack.retry_attempt"), N("communication.control_ack.retry_ok"),
   N("communication.control_ack.retry_fail"), N("communication.control_ack.outbox_persist_fail"),
   N("communication.control_ack.last_failure_unix_ms"), N("communication.control_ack.next_retry_unix_ms"),
-  B("communication.enterprise.mtls_configured"), S("communication.enterprise.mtls_status"),
+  B("communication.enterprise.mtls_configured"), {"engine_health.communication.enterprise.mtls_status", H_MTLS_STATUS},
   B("communication.enterprise.circuit_open"), N("communication.enterprise.circuit_until_unix_ms"),
   R("communication.enterprise.circuit_reason"), N("communication.enterprise.pending_upload_queue"),
   N("communication.enterprise.poll_backoff_ms"), N("communication.enterprise.ws_backoff_ms"),
@@ -622,6 +622,16 @@ static int valid_value(const cJSON *v, HealthType type) {
   if (type == H_TOKEN) return token(v, 160u);
   if (type == H_UPDATE_VERSION) return token(v, 64u);
   if (!cJSON_IsString(v) || !v->valuestring) return 0;
+  if (type == H_MTLS_STATUS) {
+    /* Local credential material only. Peer verification is observed by the
+     * receiver. Never export an arbitrary provider name or certificate path. */
+    static const char *const states[] = {
+      "unknown", "not_configured", "pem_ready", "schannel_store_ready",
+      "schannel_needs_store_cert", "native_http_cng_pending_adapter",
+      "native_http_tpm_pending_adapter", "native_http_pkcs11_pending_adapter"
+    };
+    return listed(v->valuestring, states, sizeof(states) / sizeof(states[0]));
+  }
   if (type == H_ACCOUNTING_SCOPE) return !strcmp(v->valuestring, "current_process");
   if (type == H_PROTOCOL) return !strcmp(v->valuestring, "h2") ||
       !strcmp(v->valuestring, "http/1.1") || !strcmp(v->valuestring, "");
@@ -789,7 +799,8 @@ static cJSON *project_node(const cJSON *v, const char *path, unsigned depth, int
   cJSON *out = NULL;
   if (type == H_REASON && cJSON_IsString(v))
     out = cJSON_CreateString(health_reason(v->valuestring) ? v->valuestring : "detail_available_locally");
-  else if (type == H_STATUS && cJSON_IsString(v) && !valid_value(v, type)) out = cJSON_CreateString("unknown");
+  else if ((type == H_STATUS || type == H_MTLS_STATUS) && cJSON_IsString(v) && !valid_value(v, type))
+    out = cJSON_CreateString("unknown");
   else if (valid_value(v, type)) out = cJSON_Duplicate(v, 1);
   else return NULL;
   if (!out) *allocation_failed = 1;
