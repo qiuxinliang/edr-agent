@@ -1395,6 +1395,17 @@ static int64_t now_unix_ns(void) {
   return (int64_t)t * 1000000000LL;
 }
 
+/* Signed query authorization carries millisecond expiry. Cache retention uses
+ * a separate wall clock sampled in whole seconds. */
+static int64_t alert_window_now_ms(void) {
+#ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
+  if (s_test_now_unix_ns > 0) return s_test_now_unix_ns / 1000000LL;
+#endif
+  struct timespec wall;
+  if (timespec_get(&wall, TIME_UTC) != TIME_UTC) return INT64_MAX;
+  return (int64_t)wall.tv_sec * 1000 + wall.tv_nsec / 1000000;
+}
+
 static int64_t record_time_ns(const EdrBehaviorRecord *r) {
   if (r && r->event_time_ns > 0) {
     return r->event_time_ns;
@@ -15105,7 +15116,7 @@ failed:
 typedef struct { int64_t expires_ms; uint64_t until_mono_ns; } EvidenceQueryDeadline;
 static int authorized_query_interrupted(void *arg) {
   const EvidenceQueryDeadline *deadline = (const EvidenceQueryDeadline *)arg;
-  return now_unix_ns()/1000000LL >= deadline->expires_ms ||
+  return alert_window_now_ms() >= deadline->expires_ms ||
          edr_monotonic_ns() >= deadline->until_mono_ns;
 }
 
@@ -15534,7 +15545,7 @@ int edr_local_evidence_cache_query_authorized_json(const char *command_id,
       !memchr(a->endpoint_id, 0, sizeof(a->endpoint_id)) || !a->endpoint_id[0] ||
       !memchr(a->content_contract, 0, sizeof(a->content_contract)) ||
       strcmp(a->command_id, command_id) || strcmp(a->command_type, "rtq_query")) return -1;
-  int64_t now_ms = now_unix_ns()/1000000LL;
+  int64_t now_ms = alert_window_now_ms();
   if (meta->issued_at_unix_ms <= 0 || !meta->deadline_ms ||
       meta->issued_at_unix_ms > INT64_MAX-(int64_t)meta->deadline_ms ||
       now_ms < meta->issued_at_unix_ms || now_ms >= meta->issued_at_unix_ms+meta->deadline_ms ||
@@ -16483,17 +16494,6 @@ static int window_encode(AlertWindowRead *r, cJSON *root, char *out, size_t cap)
   return rc;
 }
 
-/* Alert-window authorization carries millisecond expiry. Cache retention uses
- * a separate wall clock sampled in whole seconds. */
-static int64_t alert_window_now_ms(void) {
-#ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
-  if (s_test_now_unix_ns > 0) return s_test_now_unix_ns / 1000000LL;
-#endif
-  struct timespec wall;
-  if (timespec_get(&wall, TIME_UTC) != TIME_UTC) return INT64_MAX;
-  return (int64_t)wall.tv_sec * 1000 + wall.tv_nsec / 1000000;
-}
-
 static uint64_t alert_window_clock_ns(void) {
 #ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
   if (s_test_alert_window_step) return edr_monotonic_ns();
@@ -16732,7 +16732,7 @@ int edr_local_evidence_cache_query_parent_context_json(
       q->from_ns <= 0 || q->until_ns < q->from_ns || q->until_ns - q->from_ns > 600000000000LL ||
       (q->fields & ~(EDR_PARENT_CONTEXT_FIELD_NAME | EDR_PARENT_CONTEXT_FIELD_PATH | EDR_PARENT_CONTEXT_FIELD_CMDLINE)))
     return EDR_PARENT_CONTEXT_ERROR_INVALID;
-  int64_t now_ms = now_unix_ns() / 1000000LL;
+  int64_t now_ms = alert_window_now_ms();
   if (q->expires_unix_ms <= now_ms) return EDR_PARENT_CONTEXT_ERROR_EXPIRED;
   if (!evidence_cache_try_query_lock()) {
     atomic_fetch_add_explicit(&s_query_pin_exhausted, 1u, memory_order_relaxed);

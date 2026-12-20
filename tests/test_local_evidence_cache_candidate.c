@@ -9111,7 +9111,7 @@ static void *authorized_query_pin_holder(void *unused) {
 }
 
 static void test_authorized_query_scope_and_absence(void) {
-  const int64_t now=INT64_C(1700000000000000000);
+  const int64_t now=INT64_C(1700000000612000000);
   char path[512], queue_path[512], out[12000]; sqlite3 *db=NULL;
   EdrSoarCommandMeta meta; memset(&meta,0,sizeof(meta));
   meta.issued_at_unix_ms=now/1000000LL; meta.deadline_ms=60000;
@@ -9145,6 +9145,28 @@ static void test_authorized_query_scope_and_absence(void) {
   assert(!strcmp(cJSON_GetObjectItemCaseSensitive(root,"availability_reason")->valuestring,"available"));
   assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(root,"absence_is_evidence")));
   cJSON_Delete(root);
+  /* A fake nanosecond clock also made the old time(NULL) path look
+   * precise. Exercise production clock precision against a fresh issue. */
+  edr_local_evidence_cache_test_set_now_unix_ns(0);
+  struct timespec wall;
+  assert(timespec_get(&wall, TIME_UTC)==TIME_UTC);
+  EdrSoarCommandMeta live=meta;
+  live.issued_at_unix_ms=(int64_t)wall.tv_sec*1000+wall.tv_nsec/1000000;
+  live.result_authorization.expires_unix_ms=live.issued_at_unix_ms+60000;
+  snprintf(live.result_authorization.content_contract,sizeof(live.result_authorization.content_contract),
+      "{\"schema\":\"edr.command.result-purpose.v1\",\"kind\":\"cached_rtq\",\"max_bytes\":16383,\"max_rows\":50,\"window_s\":600,\"issued_unix_ms\":%lld,\"request\":{}}",(long long)live.issued_at_unix_ms);
+  assert(edr_local_evidence_cache_query_authorized_json("query-task",&live,out,sizeof(out))==0);
+  /* The issue and expiry boundaries are in milliseconds, including when
+   * delivery and issue fall in the same wall-clock second. */
+  edr_local_evidence_cache_test_set_now_unix_ns(now-INT64_C(1000000));
+  assert(edr_local_evidence_cache_query_authorized_json("query-task",&meta,out,sizeof(out))<0);
+  assert(strstr(out,"expired"));
+  edr_local_evidence_cache_test_set_now_unix_ns(now+INT64_C(60000000000));
+  assert(edr_local_evidence_cache_query_authorized_json("query-task",&meta,out,sizeof(out))<0);
+  assert(strstr(out,"expired"));
+  edr_local_evidence_cache_test_set_now_unix_ns(now+INT64_C(1000000));
+  assert(edr_local_evidence_cache_query_authorized_json("query-task",&meta,out,sizeof(out))==0);
+  edr_local_evidence_cache_test_set_now_unix_ns(now);
   /* A live cache owner exhausts this one-snapshot query lease rather than
    * making the caller wait indefinitely or racing retirement. */
 #if defined(_WIN32)
