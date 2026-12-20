@@ -63,7 +63,6 @@ static TestThread start_thread(void *(*entry)(void *),void *arg) {
 }
 static void join_thread(TestThread h) {assert(!pthread_join(h,NULL));}
 #endif
-static char pause_event[EDR_BR_ID_LEN];
 static int wire_entered,release_wire,source_started;
 #define AUDIT_ROW "retention_class=1 AND retention_policy_version=2 AND terminal_reason='source_only_local_recovery_v3'"
 #define ORDINARY_ROW "retention_class=1 AND terminal_reason='source_only_local_v3'"
@@ -103,12 +102,6 @@ int edr_transport_v2_report_events(const char *id,const uint8_t *head,size_t hle
 uint8_t *edr_behavior_record_alloc_durable_wire_facts(const EdrBehaviorRecord *r,
     const AVEBehaviorAlert *alert,const EdrCommandFacts *facts,size_t *length) {
   (void)facts;
-  barrier_lock();
-  if(pause_event[0] && !strcmp(pause_event,r->event_id)) {
-    pause_event[0]=0;wire_entered=1;barrier_notify();
-    while(!release_wire) barrier_wait();
-  }
-  barrier_unlock();
   /* Test adapter for a mutable command resolver; protobuf framing remains
    * real. The stop owner must retain the bytes resolved at admission. */
   EdrBehaviorRecord *changed=NULL;
@@ -242,6 +235,17 @@ static THREAD_ENTRY producer_thread(void *opaque) {
     edr_p0_rule_emit_pre_evaluation_gate(call->record,"evidence_enrichment_timeout");
   return 0;
 }
+/* Pause at the SQLite write boundary, including a replay that correctly
+ * reuses already frozen bytes without calling the command resolver again. */
+static void pause_retry_write(void *unused) {
+  (void)unused;
+  barrier_lock();
+  wire_entered=1;
+  barrier_notify();
+  while(!release_wire) barrier_wait();
+  barrier_unlock();
+}
+
 static void run_case(int concurrent,int overflow) {
   char path[256];snprintf(path,sizeof(path),"p0_capacity_recovery_%ld_%d_%d.db",(long)TEST_PID,concurrent,overflow);
   FILE *prior=fopen(path,"rb");assert(!prior);
@@ -322,7 +326,8 @@ static void run_case(int concurrent,int overflow) {
   if(concurrent) {
     edr_storage_queue_test_run_cleanup();
     edr_p0_rule_test_set_monotonic_ms(1300u);
-    barrier_lock();strcpy(pause_event,failed[0].event_id);wire_entered=release_wire=source_started=0;barrier_unlock();
+    barrier_lock();wire_entered=release_wire=source_started=0;barrier_unlock();
+    edr_storage_queue_test_before_source_replay_transaction(pause_retry_write,NULL);
     ProducerCall retry={r,0,1},source={&failed[1],0,0};
     TestThread first=start_thread(producer_thread,&retry);
     barrier_lock();while(!wire_entered) barrier_wait();barrier_unlock();
@@ -859,6 +864,142 @@ static void stop_group_crash_restart(int after_commit) {
   assert(!remove(path) && !remove(receipt));
   printf("stop crash after_commit=%d: real process exit, exact restart ownership and no fabricated ACK passed\n",after_commit);
 }
+#ifdef __linux__
+/* Reproduce a previous process's unresolved local-v3 loss before any IR
+ * is usable. Keep the recovery obligation separate from the new sources. */
+static void linux_recovery_sources(unsigned count, int stall) {
+  char path[256], hashes[24][65], after[65];
+  snprintf(path,sizeof(path),"linux_p0_recovery_%ld_%u_%d.db",(long)TEST_PID,count,stall);
+  int64_t now=(int64_t)time(NULL);
+  fixture_ir_ready=1;
+  open_synthetic(path,now);
+  EdrStorageQueueP0SourceOnlyLatch before,current;
+  assert(edr_storage_queue_p0_source_only_latch_prepare_local(&before)==EDR_OK);
+  assert(edr_storage_queue_p0_source_only_latch_prepare_local(&before)==EDR_OK && before.recovery_required);
+  edr_storage_queue_close();
+  edr_p0_rule_test_reset_dedup();
+  edr_p0_rule_test_force_source_only_startup();
+  edr_p0_rule_source_only_set_runtime_identity("synthetic-tenant","synthetic-endpoint");
+  fixture_ir_ready=0;
+  assert(edr_storage_queue_open(path)==EDR_OK);
+  assert(!edr_p0_rule_source_only_recover_after_queue_open());
+  sqlite3 *db=NULL;
+  assert(sqlite3_open(path,&db)==SQLITE_OK);
+  EdrBehaviorRecord *raw=calloc(1,sizeof(*raw)),*expected=calloc(count,sizeof(*expected));
+  assert(raw && expected && count<=24);
+  EdrP0EmitMetrics metrics;
+  if (stall) edr_storage_queue_test_fail_next_p0_latch_commits((unsigned)stall);
+  for (unsigned i=0;i<count;++i) {
+    record(raw,3000+i,now);
+    raw->type=i%2 ? EDR_EVENT_FILE_WRITE : EDR_EVENT_FILE_CREATE;
+    /* Only the ninth source legitimately sees the subsequent resolution. */
+    if (stall && i==8) strcpy(raw->cmdline,"synthetic later command fact");
+    snprintf(raw->file_path,sizeof(raw->file_path),"/tmp/p0-original-%u.txt",i/2);
+    raw->detection_context[0]=0;
+    assert(edr_p0_rule_test_build_source_only_ruleset_evaluation_record(
+        raw,"p0_ir_not_ready",&expected[i]));
+    if (!stall && i==count-4) edr_p0_rule_source_only_set_stop_group(1);
+    int result=edr_p0_rule_emit_ruleset_evaluation_gate(raw,"p0_ir_not_ready");
+    assert(result==(stall && i<8 ? 2 : 1));
+    if (stall && i==7) {
+      edr_p0_rule_get_emit_metrics(&metrics);
+      assert(metrics.source_only_retry_pending==8 && !metrics.source_only_retry_committed);
+      assert(scalar(db,"SELECT count(*) FROM event_queue")==0);
+      /* The resolver may have moved on by the time the write is retried. */
+      changed_command_fact=1;
+    } else if (i>=8) changed_command_fact=0;
+    if (stall==2 && i==8) {
+      edr_p0_rule_get_emit_metrics(&metrics);
+      assert(metrics.source_only_retry_pending==8 && !metrics.source_only_retry_capacity_exhausted);
+      assert_exact_source(db,&expected[8]);
+    }
+    assert(!edr_p0_rule_source_only_capability_healthy(NULL,0));
+  }
+  assert(edr_p0_rule_source_only_flush_stop_group());
+  edr_p0_rule_source_only_set_stop_group(0);
+  edr_p0_rule_source_only_drain_before_exit();
+  changed_command_fact=0;
+  edr_p0_rule_get_emit_metrics(&metrics);
+  assert(metrics.source_only_retry_pending==0 && metrics.source_only_retry_capacity_exhausted==0);
+  assert(metrics.source_only_retry_committed==(stall?8u:0u));
+  assert(metrics.source_only_terminal_unhealthy && !edr_p0_rule_source_only_recover_after_queue_open());
+  assert(edr_storage_queue_p0_source_only_latch_get(&current)==EDR_OK);
+  assert(current.latched && current.recovery_required && current.owner_version==3 &&
+         current.latch_counter==before.latch_counter && current.latch_epoch==before.latch_epoch &&
+         !memcmp(current.queue_nonce,before.queue_nonce,sizeof(before.queue_nonce)));
+  assert(scalar(db,"SELECT count(*) FROM event_queue WHERE " ORDINARY_ROW)==count);
+  assert(scalar(db,"SELECT count(*) FROM event_queue WHERE " AUDIT_ROW)==0);
+  for (unsigned i=0;i<count;++i) {
+    assert_exact_source(db,&expected[i]);
+    source_row_sha(db,expected[i].event_id,hashes[i]);
+  }
+  assert_local_only(db);
+  assert(sqlite3_close(db)==SQLITE_OK);
+  edr_storage_queue_close();
+  edr_p0_rule_test_reset_dedup();
+  edr_p0_rule_test_force_source_only_startup();
+  edr_p0_rule_source_only_set_runtime_identity("synthetic-tenant","synthetic-endpoint");
+  assert(edr_storage_queue_open(path)==EDR_OK);
+  assert(!edr_p0_rule_source_only_recover_after_queue_open());
+  assert(!edr_p0_rule_source_only_capability_healthy(NULL,0));
+  fixture_ir_ready=1;
+  assert(!edr_p0_rule_source_only_recover_after_queue_open());
+  assert(edr_p0_rule_source_only_recover_after_queue_open());
+  assert(!edr_storage_queue_p0_source_only_latch_is_set());
+  assert(sqlite3_open(path,&db)==SQLITE_OK);
+  edr_storage_queue_test_run_cleanup();
+  assert(scalar(db,"SELECT count(*) FROM event_queue WHERE " ORDINARY_ROW)==count);
+  assert(scalar(db,"SELECT count(*) FROM event_queue WHERE " AUDIT_ROW)==1);
+  for (unsigned i=0;i<count;++i) {
+    assert_exact_source(db,&expected[i]);
+    source_row_sha(db,expected[i].event_id,after);
+    assert(!strcmp(hashes[i],after));
+  }
+  assert_local_only(db);
+  assert(sqlite3_close(db)==SQLITE_OK);
+  edr_storage_queue_close();
+  assert(!remove(path));
+  free(raw);free(expected);
+  printf("linux recovery: %u exact sources, stalled=%d, one separate loss audit, no ACK\n",count,stall);
+}
+
+static void linux_failed_stop_group(void) {
+  char path[256];
+  snprintf(path,sizeof(path),"linux_p0_failed_stop_%ld.db",(long)TEST_PID);
+  int64_t now=(int64_t)time(NULL);
+  open_synthetic(path,now);
+  fixture_ir_ready=0;
+  edr_p0_rule_source_only_set_stop_group(1);
+  EdrBehaviorRecord *sources=calloc(8,sizeof(*sources));
+  assert(sources);
+  for (unsigned i=0;i<8;++i) {
+    record(&sources[i],4000+i,now);
+    if (i==7) edr_storage_queue_test_fail_next_p0_latch_commits(1);
+    assert(edr_p0_rule_emit_pre_evaluation_gate(&sources[i],"evidence_enrichment_timeout")==2);
+  }
+  assert(edr_p0_rule_source_only_stop_group_failed());
+  edr_p0_rule_source_only_set_stop_group(0);
+  changed_command_fact=1;
+  edr_p0_rule_source_only_drain_before_exit();
+  changed_command_fact=0;
+  EdrP0EmitMetrics metrics;
+  edr_p0_rule_get_emit_metrics(&metrics);
+  assert(metrics.source_only_retry_committed==8 && metrics.source_only_retry_pending==0);
+  assert(edr_p0_rule_source_only_stop_group_failed() && metrics.source_only_terminal_unhealthy);
+  edr_storage_queue_close();
+  assert(edr_storage_queue_open(path)==EDR_OK);
+  sqlite3 *db=NULL;
+  assert(sqlite3_open(path,&db)==SQLITE_OK);
+  for (unsigned i=0;i<8;++i) assert_exact_source(db,&sources[i]);
+  assert_local_only(db);
+  assert(sqlite3_close(db)==SQLITE_OK);
+  edr_storage_queue_close();
+  assert(!remove(path));
+  free(sources);
+  fixture_ir_ready=1;
+}
+#endif
+
 int main(int argc,char **argv) {
   if(argc==3 && !strcmp(argv[1],"--crash-child")) {crash_after_audit(argv[2]);return 96;}
   if(argc==4 && !strcmp(argv[1],"--stop-crash-child")) {stop_group_crash_child(argv[2],atoi(argv[3]));return 96;}
@@ -866,6 +1007,12 @@ int main(int argc,char **argv) {
   run_case(0,0);run_case(1,0);run_case(0,1);
   clean_close_with_pending();abrupt_restart_with_pending();recreated_queue_with_pending();
   legacy_remote_owner_remains_protected();maximum_canonical_audit();
+#ifdef __linux__
+  linux_recovery_sources(8,0);linux_recovery_sources(24,0);
+  linux_recovery_sources(8,1);linux_recovery_sources(24,1);
+  linux_recovery_sources(24,2);
+  linux_failed_stop_group();
+#endif
   ruleset_source_event_families(0);ruleset_source_event_families(1);
   stop_group_contract();
   stop_group_mixed_and_frozen();stop_group_first_prepare_failure();

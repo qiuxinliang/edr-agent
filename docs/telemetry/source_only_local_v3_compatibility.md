@@ -47,6 +47,7 @@ stateDiagram-v2
   clear --> prepared_local_v3: FULL local owner prepare
   prepared_local_v3 --> clear: exact local_evidence INSERT and local latch resolve, FULL commit
   prepared_local_v3 --> recovery_required_local_v3: crash before retention
+  recovery_required_local_v3 --> recovery_required_local_v3: Linux retains a new diagnostic, same loss owner
   recovery_required_local_v3 --> clear: explicit local loss audit, FULL commit
   prepared_local_v3 --> prepared_local_v3: storage failure, bounded RAM retry
 ```
@@ -60,6 +61,28 @@ metrics through a separate explicit whitelist; a raw source event is not renamed
 health. Local durability recovery still requires healthy authenticated IR, no
 pending retry owner and the existing FULL probe. Retaining another source cannot
 erase an overflow loss: an explicit local loss audit must be committed first.
+
+### Linux retention while recovery is pending
+
+On Linux, a local-v3 queue awaiting an earlier loss audit can retain new
+source-only diagnostics even while the authenticated rule bundle is unavailable.
+Each new record uses the ordinary admission limit and a FULL SQLite commit.
+The queue checks the original nonce, counter, epoch, owner and recovery state
+inside the transaction. The new record leaves that state intact. A successful
+write grants no detection, enforcement or transmission authority. The existing
+audit and recovery probe still require a healthy authenticated rule bundle.
+
+The eight retry slots retain the original encoded payload and batch identity
+when encoding succeeds. At saturation, Linux tries a bounded drain before
+refusing another record. If the head retry fails, an incoming source can still
+commit independently under an existing local recovery marker. The last stop
+pass can retry before the normal delay expires. A failed stop still reports
+its first failure separately from any subsequent successful writes.
+
+Storage limits and the existing remote-v2 ACK requirement remain in force.
+If SQLite remains unwritable or capacity is exhausted, an uncommitted RAM
+record cannot survive arbitrary process termination. A loss audit describes
+that gap and cannot reconstruct the original bytes.
 
 Local wires and held wires count toward the configured queue logical byte limit.
 New local-v3 writes use the ordinary admission ceiling, leaving the existing
@@ -296,6 +319,13 @@ and reopening a queue whose unchanged retained evidence exceeds a lowered limit.
 
 `test_p0_direct_emit_suppression` calls the production source/detection owner and
 isolates persistence. It verifies local-v3 retry, overflow loss audit and IR gates.
+`test_p0_source_only_capacity_recovery` also exercises the Linux producer with
+real SQLite, a historical recovery marker and an unavailable IR. It compares
+the complete encoded bytes and stored row hashes for 8 and 24 sources before
+and after reopening, including two successive failed commits and changed
+command resolution. It checks the separate loss audit, the failed group stop
+path, and the absence of upload or ACK side effects.
+
 `bash tests/run_p0_source_only_real_ir.sh` builds the existing durable fixture
 with the actual production IR matcher and system PCRE2/OpenSSL **TEST ONLY**,
 without changing CMake release provenance. It runs the current 180-rule plaintext

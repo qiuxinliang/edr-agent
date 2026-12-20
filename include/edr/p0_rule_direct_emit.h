@@ -79,6 +79,10 @@ int edr_p0_rule_poll_source_only_durable_retry(EdrBehaviorRecord *committed_out)
 void edr_p0_rule_source_only_set_stop_group(int enabled);
 int edr_p0_rule_source_only_flush_stop_group(void);
 int edr_p0_rule_source_only_stop_group_failed(void);
+#ifdef __linux__
+/* Final bounded local retry after the stop group has been flushed. */
+void edr_p0_rule_source_only_drain_before_exit(void);
+#endif
 
 /* One due, healthy-family deferred match per call; invoked by the existing
  * preprocess loop. Snapshot and atomic queue handoff survive process restart. */

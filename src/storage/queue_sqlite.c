@@ -4673,6 +4673,14 @@ static EdrError source_only_latch_prepare(
     }
     changed = 1;
   } else if (bound_pending >= 0) {
+    /* A previous loss is already durable. A new local diagnostic must not
+     * rewrite its reason or manufacture another recovery generation. */
+    if (owner == EDR_STORAGE_QUEUE_P0_SOURCE_ONLY_OWNER_LOCAL_V3 &&
+        !strcmp(row.latch_state, EDR_QUEUE_META_STATE_RECOVERY_REQUIRED)) {
+      queue_meta_export_latch(&row, out);
+      queue_state_unlock();
+      return EDR_OK;
+    }
     /* Prepared/recovery metadata has no exact durable queue owner. */
     if (queue_meta_convert_to_recovery_locked(&row,
                                               "source_only_assertion_unresolved") != 0) {
@@ -5537,6 +5545,7 @@ static EdrError source_only_enqueue(
   int existing = 0;
   int add_pending = 0;
   int should_bind = 0;
+  int keep_recovery = 0;
   EdrError result = EDR_ERR_SQLITE_WRITE;
   char payload_sha[65]="",owner_sha[65]="";
   if (!expected || expected->owner_version != (local_owner ? 3u : 2u) ||
@@ -5567,7 +5576,16 @@ static EdrError source_only_enqueue(
     queue_state_unlock();
     return EDR_ERR_SQLITE_WRITE;
   }
-  if (recovery_audit) {
+  if (local_owner && !recovery_audit &&
+      (expected->recovery_required || !strcmp(row.latch_state, EDR_QUEUE_META_STATE_RECOVERY_REQUIRED))) {
+    /* Retain under the ordinary ceiling. Only the canonical audit may
+     * resolve this tuple, even when the queue is otherwise writable. */
+    if (!expected->recovery_required || strcmp(row.latch_state, EDR_QUEUE_META_STATE_RECOVERY_REQUIRED)) {
+      queue_state_unlock();
+      return EDR_ERR_SQLITE_WRITE;
+    }
+    keep_recovery = 1;
+  } else if (recovery_audit) {
     if (strcmp(row.latch_state, EDR_QUEUE_META_STATE_RECOVERY_REQUIRED) != 0) {
       queue_state_unlock();
       return EDR_ERR_INVALID_ARG;
@@ -5588,7 +5606,7 @@ static EdrError source_only_enqueue(
   if(add_pending && local_owner) queue_local_retention_pressure_locked(
       queue_add_bytes(queue_event_live_cost(batch_id,payload_len),owner?local_owner_cost(event_id,owner):0u));
 #ifdef EDR_STORAGE_QUEUE_TESTING
-  if(existing && s_test_before_source_replay_transaction) {
+  if(s_test_before_source_replay_transaction) {
     void (*callback)(void *)=s_test_before_source_replay_transaction;
     void *user=s_test_before_source_replay_user;
     s_test_before_source_replay_transaction=NULL;s_test_before_source_replay_user=NULL;callback(user);
@@ -5601,7 +5619,7 @@ static EdrError source_only_enqueue(
   /* External SQLite writers cannot move the tuple between the prior read and
    * BEGIN. Recheck under the write lock before payload or ownership changes. */
   if(queue_meta_read_locked(&row)!=0 || !queue_meta_matches_latch(&row,expected) ||
-      (recovery_audit && strcmp(row.latch_state,EDR_QUEUE_META_STATE_RECOVERY_REQUIRED)) ||
+      ((recovery_audit || keep_recovery) && strcmp(row.latch_state,EDR_QUEUE_META_STATE_RECOVERY_REQUIRED)) ||
       (!recovery_audit && should_bind && strcmp(row.latch_state,EDR_QUEUE_META_STATE_PREPARED))) {
     (void)queue_p0_latch_end_durable_locked(0);queue_state_unlock();return EDR_ERR_SQLITE_WRITE;
   }
@@ -5629,7 +5647,7 @@ static EdrError source_only_enqueue(
     snprintf(row.recovery_batch_id, sizeof(row.recovery_batch_id), "%s", batch_id);
     row.last_error[0] = '\0';
   }
-  if (queue_meta_write_locked(&row) != 0 || queue_p0_latch_end_durable_locked(1) != 0) {
+  if ((!keep_recovery && queue_meta_write_locked(&row) != 0) || queue_p0_latch_end_durable_locked(1) != 0) {
     (void)queue_p0_latch_end_durable_locked(0);
     queue_state_unlock();
     return EDR_ERR_SQLITE_WRITE;

@@ -93,6 +93,12 @@ static uint64_t s_p0_emit_critical_reservations;
 static uint64_t s_p0_emit_governor_suppressed;
 static uint64_t s_p0_emit_source_only_backpressure_emitted;
 static uint64_t s_p0_emit_source_only_backpressure_failed;
+typedef struct {
+  uint8_t *bytes;
+  size_t len;
+  char batch_id[EDR_STORAGE_QUEUE_P0_SOURCE_ONLY_BATCH_ID_MAX];
+} P0SourceWire;
+
 typedef struct p0_source_only_retry_slot {
   EdrBehaviorRecord record;
   EdrStorageQueueP0SourceOnlyLatch latch;
@@ -103,9 +109,7 @@ typedef struct p0_source_only_retry_slot {
   uint8_t pending;
   uint8_t latch_valid;
   uint8_t stop_group;
-  uint8_t *stop_wire;
-  size_t stop_wire_len;
-  char stop_batch_id[EDR_STORAGE_QUEUE_P0_SOURCE_ONLY_BATCH_ID_MAX];
+  P0SourceWire frozen;
 } p0_source_only_retry_slot;
 typedef struct p0_source_only_committed_slot {
   char source_event_id[EDR_BR_ID_LEN];
@@ -172,7 +176,7 @@ void edr_p0_rule_test_reset_dedup(void) {
   s_stop_group_mode=s_stop_group_failed=0;
   p0_state_lock();
   memset(s_p0_dedup, 0, sizeof(s_p0_dedup));
-  for(unsigned i=0;i<P0_SOURCE_ONLY_RETRY_SLOTS;++i) free(s_p0_source_only_retry[i].stop_wire);
+  for(unsigned i=0;i<P0_SOURCE_ONLY_RETRY_SLOTS;++i) free(s_p0_source_only_retry[i].frozen.bytes);
   memset(s_p0_source_only_retry, 0, sizeof(s_p0_source_only_retry));
   memset(s_p0_source_only_committed, 0, sizeof(s_p0_source_only_committed));
   s_p0_dedup_next = 0u;
@@ -215,7 +219,7 @@ void edr_p0_rule_test_reset_dedup(void) {
 void edr_p0_rule_test_force_source_only_startup(void) {
   s_stop_group_mode=s_stop_group_failed=0;
   p0_state_lock();
-  for(unsigned i=0;i<P0_SOURCE_ONLY_RETRY_SLOTS;++i) free(s_p0_source_only_retry[i].stop_wire);
+  for(unsigned i=0;i<P0_SOURCE_ONLY_RETRY_SLOTS;++i) free(s_p0_source_only_retry[i].frozen.bytes);
   memset(s_p0_source_only_retry, 0, sizeof(s_p0_source_only_retry));
   s_p0_source_only_terminal_unhealthy = 1;
   s_p0_source_only_unrecoverable = 0;
@@ -1430,23 +1434,25 @@ static int p0_source_only_enqueue_frozen(const EdrBehaviorRecord *record,
   return status==EDR_OK;
 }
 
+static int p0_source_only_freeze(const EdrBehaviorRecord *record, P0SourceWire *wire) {
+  wire->bytes = edr_behavior_record_alloc_durable_wire(record, NULL, &wire->len);
+  if (wire->bytes && wire->len &&
+      edr_behavior_durable_wire_batch_id("p0-source",wire->bytes,wire->len,
+                                         wire->batch_id,sizeof(wire->batch_id))) return 1;
+  free(wire->bytes);
+  memset(wire,0,sizeof(*wire));
+  return 0;
+}
+
 static int p0_source_only_enqueue_record(const EdrBehaviorRecord *record,
                                          const EdrStorageQueueP0SourceOnlyLatch *latch,
                                          int recovery_audit,
                                          EdrStorageQueueP0SourceOnlyLatch *successor) {
-  uint8_t *wire;
-  char batch_id[EDR_STORAGE_QUEUE_P0_SOURCE_ONLY_BATCH_ID_MAX];
-  size_t wire_len;
-  if (!record || !latch || !latch->latched) return 0;
-  wire = edr_behavior_record_alloc_durable_wire(record, NULL, &wire_len);
-  if (wire_len == 0u ||
-      !edr_behavior_durable_wire_batch_id("p0-source", wire, wire_len,
-                                          batch_id, sizeof(batch_id))) {
-    free(wire);
-    return 0;
-  }
-  int ok=p0_source_only_enqueue_frozen(record,latch,recovery_audit,successor,wire,wire_len,batch_id);
-  free(wire);
+  P0SourceWire wire={0};
+  if (!record || !latch || !latch->latched || !p0_source_only_freeze(record,&wire)) return 0;
+  int ok=p0_source_only_enqueue_frozen(record,latch,recovery_audit,successor,
+                                       wire.bytes,wire.len,wire.batch_id);
+  free(wire.bytes);
   return ok;
 }
 
@@ -1464,29 +1470,37 @@ static int p0_source_only_flush_stop_group_io_owned(void);
 static int p0_source_only_store_retry(const EdrBehaviorRecord *record,
                                       const char *semantic_sha256,
                                       const EdrStorageQueueP0SourceOnlyLatch *latch,
-                                      int latch_valid, int stop_group) {
+                                      int latch_valid, int stop_group,
+                                      P0SourceWire *attempt) {
+  /* Take ownership even on replay/refusal. Linux retries must never resolve
+   * mutable command facts a second time after a failed SQLite commit. */
+  P0SourceWire frozen={0};
+  if (attempt) frozen=*attempt;
   p0_state_lock();
   int already_pending=p0_source_only_exact_pending_locked(record->event_id,semantic_sha256);
   p0_state_unlock();
-  if(already_pending) return P0_SOURCE_ONLY_DURABLE_PENDING;
-  uint8_t *frozen=NULL;
-  size_t frozen_len=0;
-  char frozen_batch[EDR_STORAGE_QUEUE_P0_SOURCE_ONLY_BATCH_ID_MAX]="";
-  if(stop_group) {
-    frozen=edr_behavior_record_alloc_durable_wire(record,NULL,&frozen_len);
-    if(!frozen || !frozen_len || !edr_behavior_durable_wire_batch_id("p0-source",
-        frozen,frozen_len,frozen_batch,sizeof(frozen_batch))) {
-      free(frozen);frozen=NULL;frozen_len=0;
-      s_stop_group_failed=1;
-      stop_group=0; /* Retain the record for explicit failure recovery. */
-    }
+  if (already_pending) {
+    free(frozen.bytes);
+    return P0_SOURCE_ONLY_DURABLE_PENDING;
+  }
+#ifdef __linux__
+  int freeze=1;
+#else
+  int freeze=stop_group;
+  free(frozen.bytes);
+  memset(&frozen,0,sizeof(frozen));
+#endif
+  if (freeze && !frozen.bytes && !p0_source_only_freeze(record,&frozen)) {
+    /* No bytes were produced. Keep the original record for a later encode. */
+    if (stop_group) s_stop_group_failed=1;
+    stop_group=0;
   }
   uint64_t now = p0_monotonic_ms();
   uint32_t free_index = P0_SOURCE_ONLY_RETRY_SLOTS;
   p0_state_lock();
   if (p0_source_only_exact_pending_locked(record->event_id, semantic_sha256)) {
     p0_state_unlock();
-    free(frozen);
+    free(frozen.bytes);
     return P0_SOURCE_ONLY_DURABLE_PENDING;
   }
   for (uint32_t offset = 0u; offset < P0_SOURCE_ONLY_RETRY_SLOTS; ++offset) {
@@ -1502,7 +1516,7 @@ static int p0_source_only_store_retry(const EdrBehaviorRecord *record,
     p0_source_only_mark_unhealthy_for_event_locked(
         "source_only_retry_capacity_exhausted", 1, record->type);
     p0_state_unlock();
-    free(frozen);
+    free(frozen.bytes);
     p0_source_only_sync_persistent_latch_io_owned();
     return P0_SOURCE_ONLY_DURABLE_UNHEALTHY;
   }
@@ -1519,9 +1533,7 @@ static int p0_source_only_store_retry(const EdrBehaviorRecord *record,
     slot->next_retry_ms = now == 0u ? 0u : now + P0_SOURCE_ONLY_RETRY_MS;
     slot->pending = 1u;
     slot->stop_group = stop_group ? 1u : 0u;
-    slot->stop_wire=frozen;
-    slot->stop_wire_len=frozen_len;
-    snprintf(slot->stop_batch_id,sizeof(slot->stop_batch_id),"%s",frozen_batch);
+    slot->frozen=frozen;
     s_p0_source_only_retry_next = (free_index + 1u) % P0_SOURCE_ONLY_RETRY_SLOTS;
   }
   p0_source_only_mark_unhealthy_for_event_locked(
@@ -1572,9 +1584,9 @@ static int p0_source_only_flush_stop_group_io_owned(void) {
     if(!slot->latch_valid || !p0_source_only_latch_equal(&slot->latch,&latch) ||
         !p0_source_only_record_owner(r,&entries[i].owner)) goto done;
     entries[i].event_id=r->event_id;
-    entries[i].batch_id=slot->stop_batch_id;
-    entries[i].payload=slot->stop_wire;
-    entries[i].payload_len=slot->stop_wire_len;
+    entries[i].batch_id=slot->frozen.batch_id;
+    entries[i].payload=slot->frozen.bytes;
+    entries[i].payload_len=slot->frozen.len;
     if(!entries[i].payload || !entries[i].payload_len || !entries[i].batch_id[0]) goto done;
   }
   if(edr_storage_queue_p0_source_only_commit_local_group(&latch,entries,count,
@@ -1583,7 +1595,7 @@ static int p0_source_only_flush_stop_group_io_owned(void) {
   for(unsigned i=0;i<count;++i) {
     p0_source_only_retry_slot *slot=&s_p0_source_only_retry[selected[i]];
     p0_source_only_remember_committed_locked(slot->source_event_id,slot->source_semantic_sha256);
-    free(slot->stop_wire);
+    free(slot->frozen.bytes);
     memset(slot,0,sizeof(*slot));
   }
   p0_source_only_note_commit_latch_locked(&latch,&successor);
@@ -1616,6 +1628,68 @@ int edr_p0_rule_source_only_flush_stop_group(void) {
 }
 int edr_p0_rule_source_only_stop_group_failed(void) { return s_stop_group_failed; }
 
+static int p0_source_only_poll_durable_retry_io_owned(EdrBehaviorRecord *committed_out, int force);
+
+static int p0_source_only_keep_recovery(const EdrStorageQueueP0SourceOnlyLatch *latch) {
+#ifdef __linux__
+  return latch->latched && latch->recovery_required &&
+      latch->owner_version == EDR_STORAGE_QUEUE_P0_SOURCE_ONLY_OWNER_LOCAL_V3;
+#else
+  (void)latch;
+  return 0;
+#endif
+}
+
+/* A source committed while an older local loss is outstanding must leave
+ * that owner intact. Its audit and the authenticated IR probe are separate. */
+static int p0_source_only_commit_or_retry(const EdrBehaviorRecord *record,
+    const char *semantic_sha256, const EdrStorageQueueP0SourceOnlyLatch *latch) {
+  int keep = p0_source_only_keep_recovery(latch);
+  p0_state_lock();
+  p0_source_only_set_latch_locked(latch);
+  p0_state_unlock();
+  P0SourceWire wire={0};
+  if ((!latch->recovery_required || keep) && p0_source_only_freeze(record,&wire) &&
+      p0_source_only_enqueue_frozen(record,latch,0,NULL,wire.bytes,wire.len,wire.batch_id)) {
+    free(wire.bytes);
+    p0_state_lock();
+    if (keep) {
+      p0_source_only_wait_for_recovery_locked("source_only_recovery_pending");
+    } else {
+      p0_source_only_note_commit_latch_locked(latch,NULL);
+      p0_source_only_mark_unhealthy_for_event_locked(
+          "source_only_local_recovery_probe_pending", 0, record->type);
+    }
+    p0_source_only_remember_committed_locked(record->event_id,semantic_sha256);
+    s_p0_emit_source_only_backpressure_emitted++;
+    p0_state_unlock();
+    return P0_SOURCE_ONLY_DURABLE_COMMITTED;
+  }
+  p0_state_lock();
+  s_p0_emit_source_only_backpressure_failed++;
+  p0_source_only_mark_unhealthy_for_event_locked("source_only_durable_unavailable",0,record->type);
+  p0_state_unlock();
+  return p0_source_only_store_retry(record,semantic_sha256,latch,1,0,&wire);
+}
+
+#ifdef __linux__
+/* No collector completion callback on Linux. At saturation and final stop,
+ * try at most the existing owners once, even inside the normal 250 ms delay.
+ * Never acknowledge an unsuccessful write or spin on unavailable storage. */
+static unsigned p0_source_only_drain_io_owned(void) {
+  unsigned committed=0;
+  while (committed<P0_SOURCE_ONLY_RETRY_SLOTS &&
+         p0_source_only_poll_durable_retry_io_owned(NULL,1)) ++committed;
+  return committed;
+}
+
+void edr_p0_rule_source_only_drain_before_exit(void) {
+  p0_source_io_lock();
+  p0_source_only_drain_io_owned();
+  p0_source_io_unlock();
+}
+#endif
+
 static int p0_source_only_submit_record_io_owned(const EdrBehaviorRecord *record) {
   EdrBehaviorRecord durable;
   EdrStorageQueueP0SourceOnlyLatch latch;
@@ -1636,6 +1710,25 @@ static int p0_source_only_submit_record_io_owned(const EdrBehaviorRecord *record
     return P0_SOURCE_ONLY_DURABLE_COMMITTED;
   }
   int pending = p0_source_only_retry_has_pending_locked();
+#ifdef __linux__
+  if (pending && !s_stop_group_failed && !p0_source_only_exact_pending_locked(durable.event_id,semantic_sha256)) {
+    unsigned used=0;
+    for (unsigned i=0;i<P0_SOURCE_ONLY_RETRY_SLOTS;++i)
+      used+=s_p0_source_only_retry[i].pending;
+    if (used==P0_SOURCE_ONLY_RETRY_SLOTS) {
+      p0_state_unlock();
+      /* If the head retry was refused, the incoming source can still
+       * commit independently under the same unresolved loss boundary. */
+      if (!p0_source_only_drain_io_owned() &&
+          edr_storage_queue_p0_source_only_latch_get(&latch)==EDR_OK &&
+          p0_source_only_keep_recovery(&latch)) {
+        return p0_source_only_commit_or_retry(&durable,semantic_sha256,&latch);
+      }
+      p0_state_lock();
+      pending=p0_source_only_retry_has_pending_locked();
+    }
+  }
+#endif
   p0_state_unlock();
 
   if(s_stop_group_mode && !s_stop_group_failed && !edr_p0_rule_ir_is_ready()) {
@@ -1646,13 +1739,17 @@ static int p0_source_only_submit_record_io_owned(const EdrBehaviorRecord *record
                   reason->stage==EDR_P0_SOURCE_ONLY_STAGE_RULESET_EVALUATION)) {
       EdrError status=pending ? edr_storage_queue_p0_source_only_latch_get(&latch) :
           edr_storage_queue_p0_source_only_latch_prepare_local(&latch);
+      if(status==EDR_OK && p0_source_only_keep_recovery(&latch)) {
+        if (pending) return p0_source_only_store_retry(&durable,semantic_sha256,&latch,1,0,NULL);
+        return p0_source_only_commit_or_retry(&durable,semantic_sha256,&latch);
+      }
       if(status==EDR_OK && latch.latched && !latch.recovery_required &&
           latch.owner_version==EDR_STORAGE_QUEUE_P0_SOURCE_ONLY_OWNER_LOCAL_V3 &&
           !latch.recovery_batch_id[0]) {
         p0_state_lock();
         p0_source_only_set_latch_locked(&latch);
         p0_state_unlock();
-        int result=p0_source_only_store_retry(&durable,semantic_sha256,&latch,1,1);
+        int result=p0_source_only_store_retry(&durable,semantic_sha256,&latch,1,1,NULL);
         if(result==P0_SOURCE_ONLY_DURABLE_UNHEALTHY) s_stop_group_failed=1;
         return result; /* PENDING never authorizes a collector callback. */
       }
@@ -1664,7 +1761,7 @@ static int p0_source_only_submit_record_io_owned(const EdrBehaviorRecord *record
       s_p0_emit_source_only_backpressure_failed++;
       p0_state_unlock();
       return p0_source_only_store_retry(&durable,semantic_sha256,
-          status==EDR_OK?&latch:NULL,status==EDR_OK,1);
+          status==EDR_OK?&latch:NULL,status==EDR_OK,1,NULL);
     }
     if(pending && reason && reason->stage==EDR_P0_SOURCE_ONLY_STAGE_COLLECTOR_EVIDENCE_GATE) {
       /* Collector assertions need their individual durable callback. Flush
@@ -1672,7 +1769,7 @@ static int p0_source_only_submit_record_io_owned(const EdrBehaviorRecord *record
        * otherwise healthy storage still fills the eight retry slots behind
        * a deliberately deferred group. Never group away that callback. */
       if(!p0_source_only_flush_stop_group_io_owned())
-        return p0_source_only_store_retry(&durable,semantic_sha256,NULL,0,0);
+        return p0_source_only_store_retry(&durable,semantic_sha256,NULL,0,0,NULL);
       p0_state_lock();
       pending=p0_source_only_retry_has_pending_locked();
       p0_state_unlock();
@@ -1683,34 +1780,12 @@ static int p0_source_only_submit_record_io_owned(const EdrBehaviorRecord *record
    * would turn it into an unknown-loss boundary and prohibit TTL reclamation
    * needed by that exact retry. Retain later sources without touching it. */
   if (pending) {
-    return p0_source_only_store_retry(&durable, semantic_sha256, NULL, 0, 0);
+    return p0_source_only_store_retry(&durable, semantic_sha256, NULL, 0, 0,NULL);
   }
 
   memset(&latch, 0, sizeof(latch));
   if (edr_storage_queue_p0_source_only_latch_prepare_local(&latch) == EDR_OK && latch.latched) {
-    p0_state_lock();
-    p0_source_only_set_latch_locked(&latch);
-    p0_state_unlock();
-    if (!latch.recovery_required && p0_source_only_enqueue_record(&durable, &latch,0,NULL)) {
-      p0_state_lock();
-      /* v3 owns the full diagnostic wire locally. A FULL local commit is
-       * distinct from delivery/ACK and clears only the exact local-v3 latch.
-       * The normal recovery probe still checks IR and pending retry ownership
-       * before restoring the affected detection capability. */
-      p0_source_only_note_commit_latch_locked(&latch,NULL);
-      p0_source_only_mark_unhealthy_for_event_locked(
-          "source_only_local_recovery_probe_pending", 0, durable.type);
-      p0_source_only_remember_committed_locked(durable.event_id, semantic_sha256);
-      s_p0_emit_source_only_backpressure_emitted++;
-      p0_state_unlock();
-      return P0_SOURCE_ONLY_DURABLE_COMMITTED;
-    }
-    p0_state_lock();
-    s_p0_emit_source_only_backpressure_failed++;
-    p0_source_only_mark_unhealthy_for_event_locked(
-        "source_only_durable_unavailable", 0, durable.type);
-    p0_state_unlock();
-    return p0_source_only_store_retry(&durable, semantic_sha256, &latch, 1, 0);
+    return p0_source_only_commit_or_retry(&durable,semantic_sha256,&latch);
   }
 
   p0_state_lock();
@@ -1718,7 +1793,7 @@ static int p0_source_only_submit_record_io_owned(const EdrBehaviorRecord *record
   p0_source_only_mark_unhealthy_for_event_locked(
       "source_only_latch_prepare_failed", 0, durable.type);
   p0_state_unlock();
-  return p0_source_only_store_retry(&durable, semantic_sha256, NULL, 0, 0);
+  return p0_source_only_store_retry(&durable, semantic_sha256, NULL, 0, 0,NULL);
 }
 
 static int p0_source_only_submit_record(const EdrBehaviorRecord *record) {
@@ -1732,7 +1807,7 @@ static int p0_source_only_submit(const EdrBehaviorRecord *record) {
   return p0_source_only_submit_record(record);
 }
 
-static int p0_source_only_poll_durable_retry_io_owned(EdrBehaviorRecord *committed_out) {
+static int p0_source_only_poll_durable_retry_io_owned(EdrBehaviorRecord *committed_out, int force) {
   EdrBehaviorRecord record;
   EdrStorageQueueP0SourceOnlyLatch latch;
   uint64_t generation = 0u;
@@ -1743,17 +1818,17 @@ static int p0_source_only_poll_durable_retry_io_owned(EdrBehaviorRecord *committ
 
   p0_source_only_sync_persistent_latch_io_owned();
   p0_state_lock();
-  int unresolved_loss = s_p0_source_only_latch_sync_required ||
-      (s_p0_source_only_unrecoverable && !s_p0_source_only_loss_audit_durable);
+  int sync_pending = s_p0_source_only_latch_sync_required;
+  int unresolved_loss = s_p0_source_only_unrecoverable && !s_p0_source_only_loss_audit_durable;
   p0_state_unlock();
-  if (unresolved_loss) return 0;
+  if (sync_pending || (unresolved_loss && !force)) return 0;
 
   p0_state_lock();
   for (uint32_t offset = 0u; offset < P0_SOURCE_ONLY_RETRY_SLOTS; ++offset) {
     uint32_t candidate = (s_p0_source_only_retry_next + offset) %
                          P0_SOURCE_ONLY_RETRY_SLOTS;
     p0_source_only_retry_slot *slot = &s_p0_source_only_retry[candidate];
-    if (!slot->pending || (s_stop_group_mode && slot->stop_group) || (slot->next_retry_ms != 0u && now != 0u &&
+    if (!slot->pending || (s_stop_group_mode && slot->stop_group) || (!force && slot->next_retry_ms != 0u && now != 0u &&
                            now < slot->next_retry_ms)) {
       continue;
     }
@@ -1773,7 +1848,15 @@ static int p0_source_only_poll_durable_retry_io_owned(EdrBehaviorRecord *committ
   {
     EdrStorageQueueP0SourceOnlyLatch current;
     int current_valid=edr_storage_queue_p0_source_only_latch_get(&current)==EDR_OK;
-    if (current_valid && current.recovery_required) return 0;
+    /* Under pressure we may still save exact sources behind a durable
+     * local loss marker. Never advance that marker on their behalf. */
+    if (unresolved_loss && (!current_valid || !p0_source_only_keep_recovery(&current))) return 0;
+    if (current_valid && current.recovery_required) {
+      if (!p0_source_only_keep_recovery(&current) ||
+          (latch_valid && !p0_source_only_latch_equal(&current,&latch))) return 0;
+      latch=current;
+      latch_valid=1;
+    }
     /* A prior owner may have resolved or the database may have reopened.
      * Never retry against a tuple that the current queue no longer owns. */
     if (latch_valid && (!current_valid || !current.latched ||
@@ -1816,11 +1899,13 @@ static int p0_source_only_poll_durable_retry_io_owned(EdrBehaviorRecord *committ
     if(i!=selected && s_p0_source_only_retry[i].pending) other_pending=1;
   p0_state_unlock();
   EdrStorageQueueP0SourceOnlyLatch successor={0};
+  int keep=p0_source_only_keep_recovery(&latch);
+  EdrStorageQueueP0SourceOnlyLatch *handoff=other_pending && !keep ? &successor : NULL;
   const p0_source_only_retry_slot *selected_slot=&s_p0_source_only_retry[selected];
-  int committed=selected_slot->stop_wire ? p0_source_only_enqueue_frozen(&record,&latch,0,
-      other_pending?&successor:NULL,selected_slot->stop_wire,selected_slot->stop_wire_len,
-      selected_slot->stop_batch_id) :
-      p0_source_only_enqueue_record(&record,&latch,0,other_pending?&successor:NULL);
+  int committed=selected_slot->frozen.bytes ? p0_source_only_enqueue_frozen(&record,&latch,0,
+      handoff,selected_slot->frozen.bytes,selected_slot->frozen.len,
+      selected_slot->frozen.batch_id) :
+      p0_source_only_enqueue_record(&record,&latch,0,handoff);
   if (!committed) {
     EdrStorageQueueP0SourceOnlyLatch current;
     /* A queue lifecycle or external recovery can replace this tuple despite
@@ -1860,9 +1945,9 @@ static int p0_source_only_poll_durable_retry_io_owned(EdrBehaviorRecord *committ
   p0_source_only_remember_committed_locked(
       s_p0_source_only_retry[selected].source_event_id,
       s_p0_source_only_retry[selected].source_semantic_sha256);
-  free(s_p0_source_only_retry[selected].stop_wire);
+  free(s_p0_source_only_retry[selected].frozen.bytes);
   memset(&s_p0_source_only_retry[selected], 0, sizeof(s_p0_source_only_retry[selected]));
-  p0_source_only_note_commit_latch_locked(&latch,&successor);
+  p0_source_only_note_commit_latch_locked(&latch,keep ? &latch : &successor);
   s_p0_source_only_retry_committed++;
   s_p0_emit_source_only_backpressure_emitted++;
   p0_state_unlock();
@@ -1871,7 +1956,7 @@ static int p0_source_only_poll_durable_retry_io_owned(EdrBehaviorRecord *committ
 
 int edr_p0_rule_poll_source_only_durable_retry(EdrBehaviorRecord *committed_out) {
   p0_source_io_lock();
-  int result = p0_source_only_poll_durable_retry_io_owned(committed_out);
+  int result = p0_source_only_poll_durable_retry_io_owned(committed_out,0);
   p0_source_io_unlock();
   return result;
 }

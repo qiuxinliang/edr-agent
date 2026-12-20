@@ -2439,6 +2439,9 @@ static void *preprocess_main(void *arg) {
   edr_p0_rule_source_only_set_stop_group(0);
   atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_P0_RETRY, memory_order_relaxed);
   poll_p0_source_only_durable_retry();
+#ifdef __linux__
+  edr_p0_rule_source_only_drain_before_exit();
+#endif
   EdrP0EmitMetrics source_state={0};
   edr_p0_rule_get_emit_metrics(&source_state);
   if(source_state.source_only_retry_pending || edr_event_bus_used_approx(s_bus) ||
@@ -2465,6 +2468,21 @@ source_unconfirmed:
         failed_state.source_only_loss_detected,
         edr_p0_rule_source_only_stop_group_failed(),
         (unsigned long long)edr_event_bus_used_approx(s_bus));
+#ifdef __linux__
+    if (failed_state.source_only_retry_pending) {
+      /* Preserve the failed shutdown above. A final bounded pass can still
+       * save frozen originals after a transient group or commit failure. */
+      edr_p0_rule_source_only_set_stop_group(0);
+      struct timespec delay = {0, 250000000L};
+      nanosleep(&delay, NULL);
+      edr_p0_rule_source_only_drain_before_exit();
+      EdrP0EmitMetrics final_state={0};
+      edr_p0_rule_get_emit_metrics(&final_state);
+      fprintf(stderr,"[preprocess] shutdown evidence retry: pending=%llu committed=%llu\n",
+          (unsigned long long)final_state.source_only_retry_pending,
+          (unsigned long long)(final_state.source_only_retry_committed-failed_state.source_only_retry_committed));
+    }
+#endif
   }
   atomic_store_explicit(&s_worker_phase,PREPROCESS_PHASE_WORKER_EXIT,memory_order_relaxed);
   atomic_store(&s_preprocess_exited,1);
