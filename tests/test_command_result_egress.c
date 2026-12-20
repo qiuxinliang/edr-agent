@@ -91,7 +91,37 @@ static void typed_owner_case(const char *id,const char *type,const char *request
   CHECK(!strcmp(record->result_authorization.content_contract,m.result_authorization.content_contract));
   free(record);free(body);
 }
+/* The scoped upload owns the file. Its terminal receipt can carry only
+ * the normal finite status, even after reopening an interrupted outbox. */
+static void file_status_receipt(void) {
+  const char *id = "cmd_file_download_fixture";
+  const char *type = "rtr_get_file";
+  const char *request = "{\"path\":\"fixture.bin\",\"max_size_bytes\":1048576,\"pe_only\":false}";
+  const char *detail = "{\"task_id\":\"cmd_file_download_fixture\",\"raw_detail\":"
+                       "\"{\\\"path\\\":\\\"fixture.bin\\\",\\\"minio_key\\\":\\\"private-object\\\"}\"}";
+  typed_owner_case(id, type, request, detail, 1);
+  char *wire = persisted_body(id, type);
+  CHECK(wire && strstr(wire, "edr.command.status.v1") && strstr(wire, "command_completed"));
+  CHECK(!strstr(wire, "private-object") && !strstr(wire, "fixture.bin") && !strstr(wire, "raw_detail"));
+  CHECK(!allowed("other", "ep", wire) && !allowed("tenant", "other", wire));
+  free(wire);
+  EdrSoarCommandMeta m = task_with_request(id, type, request);
+  char projected[2048];
+  CHECK(edr_command_result_project_detail(&m.result_authorization, type, 1, 0,
+      "{\"task_id\":\"other\",\"raw_detail\":\"{}\"}", projected, sizeof(projected)) != 0);
+  CHECK(edr_command_result_project_detail(&m.result_authorization, "unrelated", 1, 0,
+      detail, projected, sizeof(projected)) != 0);
+  CHECK(!edr_command_result_project_detail(&m.result_authorization, type, 3, 6,
+      detail, projected, sizeof(projected)));
+  CHECK(strstr(projected, "command_failed") && !strstr(projected, "private-object"));
+  strcpy(m.result_authorization.content_contract,
+      "{\"schema\":\"edr.command.result-purpose.v1\",\"kind\":\"unsupported\",\"max_bytes\":1024}");
+  CHECK(edr_command_result_project_detail(&m.result_authorization, type, 1, 0,
+      detail, projected, sizeof(projected)) != 0);
+}
+
 static void typed_owner_tests(void) {
+  file_status_receipt();
 #define ALERT_REF "402e762a0305870c312b3a6c3dc08a462455d009aca4dcd856fda50dae3e0264"
 #define ALERT_REQUEST "{\"alert_ref\":\"" ALERT_REF "\"}"
 #define BASELINE_HEADER "{\"schema\":\"edr.local_baseline.snapshot.v1\",\"status\":\"ok\",\"state\":\"WARMING_UP\""
