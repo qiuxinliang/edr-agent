@@ -2588,10 +2588,14 @@ static int rtq_logical_cores(void) {
 
 void edr_response_rtq_execute(const char *cmd_id, const uint8_t *pl,
                                size_t len, const EdrSoarCommandMeta *sm) {
+    int registry_batch = sm && cmd_id && !strcmp(sm->result_authorization.command_type, "reg_query") &&
+                         !strcmp(sm->result_authorization.command_id, cmd_id) &&
+                         !strncmp(cmd_id, "cmd_registry_query_", sizeof("cmd_registry_query_")-1);
+    const char *reply_type = registry_batch ? "reg_query" : "rtq_execute";
     if (!edr_command_rtq_readonly_enabled()) {
         g_cmd_rejected++;
         edr_command_audit_both(cmd_id, "reject rtq_execute: readonly RTQ disabled");
-        edr_command_emit_always_typed(cmd_id, "rtq_execute", sm, EdrCmdExecRejected, 1, "readonly RTQ disabled");
+        edr_command_emit_always_typed(cmd_id, reply_type, sm, EdrCmdExecRejected, 1, "readonly RTQ disabled");
         return;
     }
 
@@ -2599,7 +2603,7 @@ void edr_response_rtq_execute(const char *cmd_id, const uint8_t *pl,
     if (parse_rtq_filter(pl, len, &filter) != 0) {
         g_cmd_exec_fail++;
         edr_command_audit_both(cmd_id, "rtq_execute: no filter conditions");
-        edr_command_emit_always_typed(cmd_id, "rtq_execute", sm, EdrCmdExecFailed, 2, "no filter conditions");
+        edr_command_emit_always_typed(cmd_id, reply_type, sm, EdrCmdExecFailed, 2, "no filter conditions");
         return;
     }
     filter.command_id = cmd_id;
@@ -2610,7 +2614,7 @@ void edr_response_rtq_execute(const char *cmd_id, const uint8_t *pl,
     char *result = (char *)malloc(RTQ_MAX_RESULT_STR);
     if (!result) {
         g_cmd_exec_fail++;
-        edr_command_emit_always_typed(cmd_id, "rtq_execute", sm, EdrCmdExecFailed, 3, "oom");
+        edr_command_emit_always_typed(cmd_id, reply_type, sm, EdrCmdExecFailed, 3, "oom");
         return;
     }
 
@@ -2630,7 +2634,7 @@ void edr_response_rtq_execute(const char *cmd_id, const uint8_t *pl,
     if (eventlog_meta_len < 0 || eventlog_meta_len >= RTQ_COLLECTOR_RESULT_CAP) {
         free(result);
         g_cmd_exec_fail++;
-        edr_command_emit_always_typed(cmd_id, "rtq_execute", sm, EdrCmdExecFailed, 3,
+        edr_command_emit_always_typed(cmd_id, reply_type, sm, EdrCmdExecFailed, 3,
                                       "eventlog batch metadata exceeds result budget");
         return;
     }
@@ -2758,7 +2762,7 @@ void edr_response_rtq_execute(const char *cmd_id, const uint8_t *pl,
     if (process_batch_metadata(&filter, process_meta, (int)sizeof(process_meta)) < 0) {
         free(result);
         g_cmd_exec_fail++;
-        edr_command_emit_always_typed(cmd_id, "rtq_execute", sm, EdrCmdExecFailed, 3,
+        edr_command_emit_always_typed(cmd_id, reply_type, sm, EdrCmdExecFailed, 3,
                                       "process batch metadata exceeds result budget");
         return;
     }
@@ -2810,9 +2814,16 @@ void edr_response_rtq_execute(const char *cmd_id, const uint8_t *pl,
                           errors.json, errors.warning_count);
     }
 
+    if (registry_batch && errors.count > errors.warning_count && !total) {
+        g_cmd_exec_fail++;
+        edr_command_audit_both(cmd_id, "registry batch: collection unavailable");
+        edr_command_emit_always_typed(cmd_id, reply_type, sm, EdrCmdExecFailed, 4, "registry collection unavailable");
+        free(result);
+        return;
+    }
     g_cmd_handled++; g_cmd_exec_ok++;
     edr_command_audit_both(cmd_id, "rtq_execute: ok");
-    edr_command_emit_always_typed(cmd_id, "rtq_execute", sm, EdrCmdExecOk, 0, result);
+    edr_command_emit_always_typed(cmd_id, reply_type, sm, EdrCmdExecOk, 0, result);
     free(result);
     return;
 
@@ -2820,6 +2831,6 @@ cancelled:
     free(result);
     g_cmd_exec_fail++;
     edr_command_audit_both(cmd_id, "rtq_execute: cancelled during collection");
-    edr_command_emit_always_typed_status(cmd_id, "rtq_execute", sm, EdrCmdExecFailed, 130,
+    edr_command_emit_always_typed_status(cmd_id, reply_type, sm, EdrCmdExecFailed, 130,
                                          "RTQ collection cancelled", "cancelled");
 }

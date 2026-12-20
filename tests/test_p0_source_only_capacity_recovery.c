@@ -935,13 +935,28 @@ static void linux_recovery_sources(unsigned count, int stall) {
   }
   assert_local_only(db);
   assert(sqlite3_close(db)==SQLITE_OK);
-  edr_storage_queue_close();
-  edr_p0_rule_test_reset_dedup();
-  edr_p0_rule_test_force_source_only_startup();
-  edr_p0_rule_source_only_set_runtime_identity("synthetic-tenant","synthetic-endpoint");
-  assert(edr_storage_queue_open(path)==EDR_OK);
-  assert(!edr_p0_rule_source_only_recover_after_queue_open());
-  assert(!edr_p0_rule_source_only_capability_healthy(NULL,0));
+  /* Reopening with no authenticated IR must neither consume the prior
+   * recovery obligation nor spend retry capacity on already durable rows. */
+  for (unsigned restart=0; restart<3; ++restart) {
+    edr_storage_queue_close();
+    edr_p0_rule_test_reset_dedup();
+    edr_p0_rule_test_force_source_only_startup();
+    edr_p0_rule_source_only_set_runtime_identity("synthetic-tenant","synthetic-endpoint");
+    assert(edr_storage_queue_open(path)==EDR_OK);
+    assert(!edr_p0_rule_source_only_recover_after_queue_open());
+    assert(!edr_p0_rule_source_only_capability_healthy(NULL,0));
+    assert(edr_storage_queue_p0_source_only_latch_get(&current)==EDR_OK);
+    assert(current.latched && current.recovery_required && current.latch_epoch==before.latch_epoch);
+    assert(sqlite3_open(path,&db)==SQLITE_OK);
+    assert(scalar(db,"SELECT count(*) FROM event_queue WHERE " ORDINARY_ROW)==count);
+    assert(scalar(db,"SELECT count(*) FROM event_queue WHERE " AUDIT_ROW)==0);
+    for (unsigned i=0;i<count;++i) {
+      source_row_sha(db,expected[i].event_id,after);
+      assert(!strcmp(hashes[i],after));
+    }
+    assert_local_only(db);
+    assert(sqlite3_close(db)==SQLITE_OK);
+  }
   fixture_ir_ready=1;
   assert(!edr_p0_rule_source_only_recover_after_queue_open());
   assert(edr_p0_rule_source_only_recover_after_queue_open());

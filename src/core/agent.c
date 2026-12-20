@@ -13,6 +13,7 @@
 #include "edr/detection_mode.h"
 #include "edr/event_bus.h"
 #include "edr/response.h"
+#include "edr/response_utils.h"
 #include "edr/preprocess.h"
 #include "edr/resource.h"
 #include "cgroup_limits.h"
@@ -1856,6 +1857,7 @@ static int edr_agent_capability_manifest_json(const EdrAgent *agent,
   const int ort_policy = 0;
   int sqlite_policy = agent && agent->cfg.offline.queue_db_path[0];
   int velo_policy = edr_response_forensic_external_enabled();
+  const int targeted_policy = dangerous_policy && (velo_policy || response_forensic_copy_paths_enabled());
   int yara_external_policy = edr_response_yara_external_enabled();
   int memory_command_build = windows_native || velo_policy;
   const char *allow_unsigned = getenv("EDR_COMMAND_ALLOW_UNSIGNED");
@@ -2121,7 +2123,7 @@ static int edr_agent_capability_manifest_json(const EdrAgent *agent,
       yara_command_runtime, yara_external_policy ? "true" : "false",
       memory_command_build ? "true" : "false", dangerous_policy ? "true" : "false",
       windows_native ? "healthy" : (velo_policy ? "idle" : "unavailable"),
-      dangerous_policy ? "true" : "false",
+      targeted_policy ? "true" : "false",
       dangerous_policy ? "true" : "false",
       agent_update_manifest_fragment,
       windows_native ? "true" : "false", lifecycle_policy ? "true" : "false", lifecycle_runtime,

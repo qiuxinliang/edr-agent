@@ -5,6 +5,7 @@
 #include "edr/config.h"
 #include "edr/deep_collector.h"
 #include "edr/error.h"
+#include "edr/egress_request_policy.h"
 #include "edr/ingest_http.h"
 #include "edr/pmfe.h"
 #include "edr/sha256.h"
@@ -1400,6 +1401,44 @@ int edr_response_forensic_async_active(void) {
 }
 
 
+/* The baseline worker consumes a line list. Never allow one signed item
+ * to expand into two paths, a comment or an empty manifest-only success. */
+static int targeted_file_list(const uint8_t *pl, size_t len, uint8_t *dst, size_t cap,
+                              uint32_t *written) {
+  cJSON *root = edr_egress_parse_purpose_object(pl, len);
+  const cJSON *items = cJSON_GetObjectItemCaseSensitive(root, "items");
+  int count = cJSON_GetArraySize(items);
+  size_t used = 0;
+  int ok = cJSON_IsArray(items) && count > 0 && count <= 20;
+  for (int i = 0; ok && i < count; i++) {
+    const cJSON *item = cJSON_GetArrayItem(items, i);
+    const char *type = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(item, "type"));
+    const char *path = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(item, "path"));
+    if (!type || strcmp(type, "file") || !path || !*path || *path == '#' ||
+        *path == ' ' || strpbrk(path, "\r\n")) {
+      ok = 0;
+      break;
+    }
+    size_t n = strlen(path);
+    if (used) dst[used++] = '\n';
+    if (used >= cap || n >= cap - used) {
+      ok = 0;
+      break;
+    }
+    memcpy(dst + used, path, n);
+    used += n;
+  }
+  cJSON_Delete(root);
+  if (!ok) return -1;
+  *written = (uint32_t)used;
+  return 0;
+}
+
+static int targeted_owner(const EdrSoarCommandMeta *sm, const char *cmd_id) {
+  return sm && cmd_id && !strcmp(sm->result_authorization.command_type, "targeted_forensic") &&
+         !strcmp(sm->result_authorization.command_id, cmd_id);
+}
+
 static void forensic_collect_owned(const char *cmd_id, const uint8_t *pl, size_t len,
                                     const EdrSoarCommandMeta *sm,EdrForensicPath **publication_guard,
                                     const char *endpoint_id,const char *tenant_id) {
@@ -1410,6 +1449,23 @@ static void forensic_collect_owned(const char *cmd_id, const uint8_t *pl, size_t
     return;
   }
 
+  int targeted = targeted_owner(sm, cmd_id);
+  uint8_t paths[sizeof(((EdrForensicIoRequest *)0)->payload)];
+  uint32_t paths_len = 0;
+  if (targeted) {
+    if (!response_forensic_copy_paths_enabled() || !*tenant_id || !*endpoint_id ||
+        strcmp(tenant_id, sm->result_authorization.tenant_id) ||
+        strcmp(endpoint_id, sm->result_authorization.endpoint_id)) {
+      edr_cmd_inc_rejected();
+      edr_command_emit_always(cmd_id, sm, EdrCmdExecRejected, 1, "targeted file policy or scope unavailable");
+      return;
+    }
+    if (targeted_file_list(pl, len, paths, sizeof(paths), &paths_len)) {
+      edr_cmd_inc_exec_fail();
+      edr_command_emit_always(cmd_id, sm, EdrCmdExecFailed, 8, "invalid targeted file list");
+      return;
+    }
+  }
   /* The installed external baseline helpers cannot prove the common 64 MiB
    * write-time output bound. Respect STRICT, otherwise reuse the bounded
    * isolated built-in worker before creating any external workspace/request/owner. */
@@ -1479,7 +1535,7 @@ static void forensic_collect_owned(const char *cmd_id, const uint8_t *pl, size_t
   }
   EdrCommandArtifactStage stage={0};
   snprintf(stage.command_id,sizeof(stage.command_id),"%s",cmd_id);
-  snprintf(stage.command_type,sizeof(stage.command_type),"collect_forensic");
+  snprintf(stage.command_type,sizeof(stage.command_type),"%s",targeted ? "targeted_forensic" : "collect_forensic");
   snprintf(stage.workspace,sizeof(stage.workspace),"%s",dir);
   if(sm)stage.meta=*sm;
 #ifdef _WIN32
@@ -1518,7 +1574,10 @@ static void forensic_collect_owned(const char *cmd_id, const uint8_t *pl, size_t
   }
   snprintf(request->workspace,sizeof(request->workspace),"%s",dir);
   snprintf(request->staging,sizeof(request->staging),"%s",stage.staging);
-  if(pl && len){memcpy(request->payload,pl,len);request->payload_len=(uint32_t)len;}
+  if (targeted) {
+    memcpy(request->payload, paths, paths_len);
+    request->payload_len = paths_len;
+  } else if(pl && len){memcpy(request->payload,pl,len);request->payload_len=(uint32_t)len;}
   char payload_sha[65]="",hostname[256]="";
   if(pl && len)(void)edr_sha256_hex(pl,len,payload_sha);
 #ifdef _WIN32
@@ -1571,7 +1630,7 @@ static int forensic_command_worker(const EdrForensicIoRequest *q,EdrForensicIoRe
    * audit, owner reservation, content, sealing, outbox and terminal persistence.
    * No transport or executor is initialized in this process. */
   edr_command_bind_worker_context(q->allow_dangerous,q->report_pending);
-  edr_command_set_active_type("collect_forensic");
+  edr_command_set_active_type(targeted_owner(&q->meta, q->command_id) ? "targeted_forensic" : "collect_forensic");
   EdrForensicPath *guard=NULL;
   if(q->preflight_failure) {
     const char *cause=q->preflight_failure==EDR_DC_ERR_CANCELLED ? "baseline forensic copy cancelled; local evidence retained" :
@@ -1773,87 +1832,12 @@ void edr_response_targeted_forensic(const char *cmd_id, const uint8_t *pl, size_
     edr_command_audit_both(cmd_id, "targeted_forensic: external unavailable, fallback in-process");
   }
 
-  char out[4096];
-  int count = 0;
-  int copy_failures = 0;
-  out[0] = '\0';
-  char *json = (char *)malloc(len + 1u);
-  if (!json) {
-    edr_cmd_inc_exec_fail();
-    edr_command_emit_always(cmd_id, sm, EdrCmdExecFailed, 4,
-                            "targeted_forensic payload allocation failed");
+  if (!targeted_owner(sm, cmd_id)) {
+    edr_cmd_inc_rejected();
+    edr_command_emit_always(cmd_id, sm, EdrCmdExecRejected, 1, "targeted forensic requires a bound command");
     return;
   }
-  memcpy(json, pl, len);
-  json[len] = '\0';
-  const char *parse_end = NULL;
-  cJSON *root = cJSON_ParseWithLengthOpts(json, len + 1u, &parse_end, 1);
-  free(json);
-  if (!cJSON_IsObject(root)) {
-    cJSON_Delete(root);
-    edr_cmd_inc_exec_fail();
-    edr_command_emit_always(cmd_id, sm, EdrCmdExecFailed, 2,
-                            "targeted_forensic payload is not a JSON object");
-    return;
-  }
-
-  const cJSON *items = cJSON_GetObjectItemCaseSensitive(root, "items");
-  const cJSON *item = NULL;
-  cJSON_ArrayForEach(item, items) {
-    if (count >= 20 || edr_command_cancel_requested(cmd_id)) {
-      break;
-    }
-    const cJSON *type = cJSON_GetObjectItemCaseSensitive(item, "type");
-    if (!cJSON_IsString(type) || !type->valuestring) {
-      continue;
-    }
-    if (strcmp(type->valuestring, "file") == 0) {
-      const cJSON *path = cJSON_GetObjectItemCaseSensitive(item, "path");
-      if (!cJSON_IsString(path) || !path->valuestring || !path->valuestring[0]) {
-        continue;
-      }
-      const char *fbname = strrchr(path->valuestring, '/');
-      if (!fbname) fbname = strrchr(path->valuestring, '\\');
-      if (!fbname) fbname = path->valuestring; else fbname++;
-      char dest[800];
-      if (forensic_join_path_exact(dest, sizeof(dest), "files", '/', fbname) != 0) {
-        copy_failures++;
-        continue;
-      }
-      if (response_forensic_copy_one_file(path->valuestring, dest) == 0) {
-        count++;
-      } else {
-        copy_failures++;
-      }
-    }
-    /* Registry/process/memory items require a dedicated platform backend.
-     * The local fallback does not count unsupported targets as evidence. */
-  }
-  cJSON_Delete(root);
-  if (edr_command_cancel_requested(cmd_id)) {
-    edr_cmd_inc_exec_fail();
-    edr_command_emit_always_typed_status(cmd_id, "targeted_forensic", sm,
-                                         EdrCmdExecFailed, 130,
-                                         "targeted_forensic cancelled at item checkpoint",
-                                         "cancelled");
-    return;
-  }
-  if (count == 0) {
-    edr_cmd_inc_exec_fail();
-    edr_command_audit_both(cmd_id, "targeted_forensic: no evidence collected");
-    if (copy_failures > 0) {
-      char fail[256];
-      snprintf(fail, sizeof(fail), "targeted_forensic collected no evidence; file_copy_failures=%d", copy_failures);
-      edr_command_emit_always(cmd_id, sm, EdrCmdExecFailed, 8, fail);
-    } else {
-      edr_command_emit_always(cmd_id, sm, EdrCmdExecFailed, 8, "targeted_forensic collected no evidence");
-    }
-    return;
-  }
-  snprintf(out, sizeof(out), "TARGETED_OK items=%d file_copy_failures=%d", count, copy_failures);
-  edr_cmd_inc_handled(); edr_cmd_inc_exec_ok();
-  edr_command_audit_both(cmd_id, "targeted_forensic: ok");
-  edr_command_emit_always(cmd_id, sm, EdrCmdExecOk, 0, out);
+  edr_response_collect_forensic(cmd_id, pl, len, sm);
 }
 
 #ifdef _WIN32

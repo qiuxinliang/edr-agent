@@ -1,6 +1,7 @@
 /* Actual bounded producer -> tar -> command owner -> outbox, synthetic files
  * only. No Agent init, collectors, transport grants or service loop. */
 #include "edr/response.h"
+#include "cJSON.h"
 #include "edr/forensic_worker.h"
 #include "edr/response_utils.h"
 #include "edr/command_state.h"
@@ -93,6 +94,58 @@ static void test_blocked_audit(const char *root,const char *source) {
 }
 #endif
 
+static void targeted_staging(const EdrConfig *cfg, const char *root, const char *source) {
+  env("EDR_FORENSIC_COLLECTOR","0");
+  const char *type = "targeted_forensic";
+  const char *ids[] = {"targeted-ok","targeted-disabled","targeted-injection","targeted-other"};
+  for (int i=0; i<4; ++i) {
+    const char *id = ids[i];
+    env("EDR_FORENSIC_COPY_PATHS",i==1 ? "0" : "1");
+    EdrSoarCommandMeta meta={0};
+    strcpy(meta.idempotency_key,id);
+    meta.issued_at_unix_ms=(int64_t)time(NULL)*1000LL;
+    meta.deadline_ms=300000;
+    EdrCommandResultAuthorization *a=&meta.result_authorization;
+    strcpy(a->command_id,id);
+    strcpy(a->command_type,type);
+    strcpy(a->endpoint_id,cfg->agent.endpoint_id);
+    strcpy(a->tenant_id,i==3 ? "other" : cfg->agent.tenant_id);
+    a->expires_unix_ms=meta.issued_at_unix_ms+300000;
+    cJSON *request=cJSON_CreateObject();
+    cJSON *items=cJSON_AddArrayToObject(request,"items");
+    assert(items && cJSON_AddStringToObject(request,"initiated_by","operator"));
+    for (int j=0; j<2; ++j) {
+      cJSON *item=cJSON_CreateObject();
+      assert(cJSON_AddItemToArray(items,item) && cJSON_AddStringToObject(item,"type","file"));
+      assert(cJSON_AddStringToObject(item,"path",(i==2 && j) ? "first\nsecond" : source));
+    }
+    char *pl=cJSON_PrintUnformatted(request);
+    cJSON_Delete(request);
+    assert(pl && !edr_command_result_bind_contract(a,(const uint8_t *)pl,strlen(pl),meta.issued_at_unix_ms));
+    int retry=0;
+    assert(!edr_command_state_begin(id,type,&meta,&retry,NULL));
+    edr_response_targeted_forensic(id,(const uint8_t *)pl,strlen(pl),&meta);
+    cJSON_free(pl);
+    char artifact[1024];
+    snprintf(artifact,sizeof(artifact),"%s/%s.tgz",root,id);
+    if (!i) {
+      assert(edr_storage_file_size(artifact)>0 && !edr_command_state_has_final(id,&meta));
+      EdrSoarCommandMeta owned;
+      assert(edr_command_state_artifact_meta(id,type,&owned)==1);
+      for (int j=0; j<2; ++j) {
+        snprintf(artifact,sizeof(artifact),"%s/%s.work/copied_%02d",root,id,j);
+        assert(edr_storage_file_size(artifact)==edr_storage_file_size(source));
+      }
+    } else {
+      EdrCommandStateRecord r;
+      assert(!edr_storage_file_size(artifact));
+      assert(edr_command_state_begin(id,type,&meta,&retry,&r)==EDR_COMMAND_STATE_BEGIN_DUP_FINAL);
+      assert(r.execution_status!=1 && r.exit_code!=0);
+    }
+  }
+  env("EDR_FORENSIC_COLLECTOR","1");
+}
+
 int main(int argc,char **argv) {
   edr_response_forensic_register_worker();
   if(argc==3 && !strcmp(argv[1],EDR_FORENSIC_WORKER_ARG))return edr_forensic_io_worker_main(argv[2]);
@@ -128,6 +181,7 @@ int main(int argc,char **argv) {
   strcpy(config->agent.endpoint_id,"synthetic-manifest-endpoint");
   strcpy(config->agent.tenant_id,"synthetic-manifest-tenant");
   edr_command_bind_config(config);
+  targeted_staging(config,root,path);
   edr_response_collect_forensic("bounded",(const uint8_t *)path,strlen(path),&meta);
   edr_command_bind_config(NULL);free(config);
   edr_command_executor_shutdown();

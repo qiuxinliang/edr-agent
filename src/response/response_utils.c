@@ -255,12 +255,16 @@ done:
   return result;
 }
 
+int response_forensic_copy_paths_enabled(void) {
+  const char *e = getenv("EDR_FORENSIC_COPY_PATHS");
+  return e && e[0] == '1';
+}
+
 static int response_forensic_copy_lines_until(const char *jobdir, const uint8_t *pl, size_t len,
                                                uint64_t deadline, EdrResponseCancelCheck cancel, void *user) {
   int checkpoint = response_copy_checkpoint(deadline, cancel, user);
   if (checkpoint) return checkpoint;
-  const char *e = getenv("EDR_FORENSIC_COPY_PATHS");
-  if (!e || e[0] != '1' || !pl || len == 0u) {
+  if (!response_forensic_copy_paths_enabled() || !pl || len == 0u) {
     return 0;
   }
   char work[8192];

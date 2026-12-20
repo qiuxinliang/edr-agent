@@ -2863,7 +2863,7 @@ static int eventlog_query_to_file(const char *channel, int max_events, FILE *f,
   if (!channel || !channel[0]) {
     channel = "Security";
   }
-  MultiByteToWideChar(CP_UTF8, 0, channel, -1, wchannel, 256);
+  if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, channel, -1, wchannel, 256)) return -1;
   EVT_HANDLE hq = EvtQuery(NULL, wchannel, L"*", EvtQueryChannelPath);
   if (!hq) {
     return -1;
@@ -2878,6 +2878,7 @@ static int eventlog_query_to_file(const char *channel, int max_events, FILE *f,
       return -2;
     }
     if (!EvtNext(hq, 16, events, 1000, 0, &returned)) {
+      if (GetLastError() != ERROR_NO_MORE_ITEMS) total = -1;
       break;
     }
     for (DWORD i = 0; i < returned; i++) {
@@ -2892,6 +2893,7 @@ static int eventlog_query_to_file(const char *channel, int max_events, FILE *f,
         EvtClose(events[i]);
         continue;
       }
+      int prior = total;
       DWORD used = 0;
       DWORD props = 0;
       (void)EvtRender(NULL, events[i], EvtRenderEventXml, 0, NULL, &used, &props);
@@ -2916,6 +2918,11 @@ static int eventlog_query_to_file(const char *channel, int max_events, FILE *f,
         free(wxml);
       }
       EvtClose(events[i]);
+      if (prior == total) {
+        for (DWORD j = i + 1; j < returned; j++) EvtClose(events[j]);
+        EvtClose(hq);
+        return -1;
+      }
     }
   }
   EvtClose(hq);
@@ -2927,7 +2934,7 @@ static int eventlog_query_to_file(const char *channel, int max_events, FILE *f,
   if (max_events <= 0) {
     max_events = 100;
   }
-  /* 把 Windows 风格 channel 映射到 journalctl 过滤，未识别时回退全量。 */
+  /* 把 Windows 风格 channel 映射到 journalctl 过滤，不扩大未知通道的范围。 */
   const char *filt = "";
   if (channel && channel[0]) {
     if (strcasecmp(channel, "Security") == 0) {
@@ -2938,6 +2945,7 @@ static int eventlog_query_to_file(const char *channel, int max_events, FILE *f,
       filt = " SYSLOG_FACILITY=1 SYSLOG_FACILITY=3"; /* user / daemon */
     }
   }
+  if (!*filt) return -1;
   char cmd[256];
   snprintf(cmd, sizeof(cmd), "journalctl --output=json -n %d%s 2>/dev/null", max_events, filt);
   size_t output_cap = (size_t)max_events * 8192u + 1u;
@@ -2958,6 +2966,10 @@ static int eventlog_query_to_file(const char *channel, int max_events, FILE *f,
     free(output);
     return -2;
   }
+  if (exit_code != 0 || strlen(output) >= output_cap - 1) {
+    free(output);
+    return -1;
+  }
   int first = 1;
   int count = 0;
   char *line = output;
@@ -2974,6 +2986,13 @@ static int eventlog_query_to_file(const char *channel, int max_events, FILE *f,
       line = next;
       continue;
     }
+    cJSON *record = cJSON_ParseWithOpts(line, NULL, 1);
+    int valid = cJSON_IsObject(record);
+    cJSON_Delete(record);
+    if (!valid) {
+      free(output);
+      return -1;
+    }
     if (!first) {
       fputs(",\n", f);
     }
@@ -2984,9 +3003,6 @@ static int eventlog_query_to_file(const char *channel, int max_events, FILE *f,
     line = next;
   }
   free(output);
-  if (exit_code != 0 && count == 0) {
-    return -1;
-  }
   return count;
 }
 #endif
@@ -2999,8 +3015,14 @@ static void do_eventlog_view(const char *cmd_id, const uint8_t *pl, size_t len,
     soar_emit(cmd_id, sm, EdrCmdExecRejected, 1, "policy disabled");
     return;
   }
+  int batch = cmd_id && !strncmp(cmd_id, "cmd_eventlog_query_", sizeof("cmd_eventlog_query_") - 1);
   char channel[96];
-  if (parse_json_string_field(pl, len, "channel", channel, sizeof(channel)) != 0) {
+  if (parse_json_string_field(pl, len, "channel", channel, sizeof(channel)) != 0 || !channel[0]) {
+    if (batch) {
+      s_rejected++;
+      soar_emit(cmd_id, sm, EdrCmdExecRejected, 2, "invalid eventlog channel");
+      return;
+    }
     snprintf(channel, sizeof(channel), "%s", "Security");
   }
   int max_events = parse_int_json_default(pl, len, "max_events", 100);
@@ -3036,14 +3058,28 @@ static void do_eventlog_view(const char *cmd_id, const uint8_t *pl, size_t len,
     return;
   }
   fprintf(f, "\n],\"total\":%d}\n", count);
-  fclose(f);
-  char sha[65];
-  sha[0] = '\0';
-  (void)file_sha256_hex(path, sha);
+  int write_failed = ferror(f);
+  char sha[65] = {0};
+  if (fclose(f) || write_failed || file_sha256_hex(path, sha) != 0) {
+    s_exec_fail++;
+    soar_emit(cmd_id, sm, EdrCmdExecFailed, 4, "cannot finalize eventlog artifact");
+    return;
+  }
   char minio_key[1024];
   minio_key[0] = '\0';
   int upload_rc = edr_transport_v2_upload_file(cmd_id ? cmd_id : "eventlog", path, sha,
                                                         minio_key, sizeof(minio_key));
+  if (batch) {
+    if (upload_rc != 0) {
+      s_exec_fail++;
+      soar_emit(cmd_id, sm, EdrCmdExecFailed, 5, "eventlog artifact upload failed");
+      return;
+    }
+    s_handled++;
+    s_exec_ok++;
+    soar_emit(cmd_id, sm, EdrCmdExecOk, 0, "eventlog artifact uploaded");
+    return;
+  }
   char pathj[1200], channelj[256], keyj[1200], artifacts[3200], detail[4096];
   json_escape_to(pathj, sizeof(pathj), path);
   json_escape_to(channelj, sizeof(channelj), channel);
@@ -3181,6 +3217,29 @@ static void do_registry_query(const char *cmd_id, const uint8_t *pl, size_t len,
     s_rejected++;
     audit_both(cmd_id, "reject registry_query: 设置 EDR_CMD_ENABLED=1 或 TOML [command] allow_dangerous=true");
     soar_emit(cmd_id, sm, EdrCmdExecRejected, 1, "policy disabled");
+    return;
+  }
+  if (cmd_id && !strncmp(cmd_id, "cmd_registry_query_", sizeof("cmd_registry_query_")-1)) {
+#ifdef _WIN32
+    const EdrCommandResultAuthorization *a = sm ? &sm->result_authorization : NULL;
+    cJSON *contract = a && !strcmp(a->command_id, cmd_id) && !strcmp(a->command_type, "reg_query")
+        ? edr_egress_parse_purpose_object(a->content_contract, strlen(a->content_contract)) : NULL;
+    const char *kind = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(contract, "kind"));
+    cJSON *filter = cJSON_GetObjectItemCaseSensitive(contract, "request");
+    char query[4096], reason[160];
+    int valid = kind && !strcmp(kind, "batch_registry") && cJSON_IsObject(filter) &&
+                cJSON_GetArraySize(filter) == 2 && cJSON_HasObjectItem(filter, "registry_path") &&
+                cJSON_HasObjectItem(filter, "registry_mode") &&
+                cJSON_PrintPreallocated(filter, query, sizeof(query), 0) &&
+                edr_command_contract_validate("rtq_execute", (const uint8_t *)query, strlen(query), reason, sizeof(reason));
+    cJSON_Delete(contract);
+    if (valid) {
+      edr_response_rtq_execute(cmd_id, (const uint8_t *)query, strlen(query), sm);
+      return;
+    }
+#endif
+    s_rejected++;
+    soar_emit(cmd_id, sm, EdrCmdExecRejected, 2, "Windows signed registry scope required");
     return;
   }
   char key[1024];
@@ -3536,8 +3595,7 @@ static void do_unquarantine_file(const char *cmd_id, const uint8_t *pl, size_t l
 }
 
 static void forensic_copy_lines(const char *jobdir, const uint8_t *pl, size_t len) {
-  const char *e = getenv("EDR_FORENSIC_COPY_PATHS");
-  if (!e || e[0] != '1' || !pl || len == 0u) {
+  if (!response_forensic_copy_paths_enabled() || !pl || len == 0u) {
     return;
   }
   char work[8192];

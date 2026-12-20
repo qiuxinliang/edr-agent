@@ -11,6 +11,7 @@
 extern "C" {
 #endif
 
+int response_forensic_copy_paths_enabled(void);
 int response_forensic_copy_one_file(const char *src, const char *dst);
 /* Bounded copy failures are carried into the command's terminal diagnosis.
  * No path or file content is included in these finite cause codes. */

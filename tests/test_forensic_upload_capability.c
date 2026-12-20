@@ -48,6 +48,9 @@ static void check_report(EdrAgent *agent, const char *expected, int policy, int 
   assert(cJSON_IsTrue(cJSON_GetObjectItem(upload,"request_signing_configured")) == signed_request);
   assert(cJSON_IsTrue(cJSON_GetObjectItem(cJSON_GetObjectItem(commands,"targeted_forensic_file"),"artifact_upload_required")));
   assert(cJSON_IsTrue(cJSON_GetObjectItem(cJSON_GetObjectItem(commands,"memory_dump"),"artifact_upload_required")));
+  assert(cJSON_IsFalse(cJSON_GetObjectItem(cJSON_GetObjectItem(commands,"targeted_forensic"),"policy_enabled")));
+  assert(cJSON_IsTrue(cJSON_GetObjectItem(cJSON_GetObjectItem(commands,"targeted_forensic_file"),"policy_enabled")) ==
+         agent->cfg.command.allow_dangerous);
   cJSON_Delete(root);
   free(wire);
 }
@@ -57,6 +60,13 @@ int main(void) {
   assert(agent);
   edr_command_bind_config(&agent->cfg);
   const char *base = "https://localhost/api/v1";
+#ifdef _WIN32
+  _putenv_s("EDR_FORENSIC_COLLECTOR","0");
+  _putenv_s("EDR_FORENSIC_COPY_PATHS","0");
+#else
+  setenv("EDR_FORENSIC_COLLECTOR","0",1);
+  setenv("EDR_FORENSIC_COPY_PATHS","0",1);
+#endif
   agent->cfg.command.allow_dangerous = true;
   snprintf(agent->cfg.command.signing_public_key_path, sizeof(agent->cfg.command.signing_public_key_path), "fixture-signing.pub");
   transport(base, "tenant", "ep", "fixture", 1, 1);

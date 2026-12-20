@@ -137,8 +137,25 @@ int edr_command_result_bind_contract(EdrCommandResultAuthorization *a,const uint
     cJSON_Delete(request);
     return -1;
   }
-  const char *kind=file_metadata ? "alert_file_metadata_v1" : !strcmp(a->command_type,"REFRESH_ATTACK_SURFACE")?"attack_surface":
+  /* A batch registry receipt uses the existing RTQ field projection. Never
+   * authorize registry files or arbitrary reg_query details. */
+  int registry = !strcmp(a->command_type, "reg_query") &&
+                 !strncmp(a->command_id, "cmd_registry_query_", sizeof("cmd_registry_query_")-1);
+  if (registry) {
+    const char *key = result_text(request, "key");
+    double recursive;
+    cJSON *filter = cJSON_CreateObject();
+    int valid = cJSON_GetArraySize(request) == 2 && *key && strlen(key) <= 519 &&
+                !strpbrk(key, "\r\n") && result_integer(request, "recursive", 0, 1, &recursive) &&
+                filter && cJSON_AddStringToObject(filter, "registry_path", key) &&
+                cJSON_AddStringToObject(filter, "registry_mode", recursive ? "subtree" : "exact");
+    cJSON_Delete(request);
+    if (!valid) { cJSON_Delete(filter); return -1; }
+    request = filter;
+  }
+  const char *kind=registry ? "batch_registry" : file_metadata ? "alert_file_metadata_v1" : !strcmp(a->command_type,"REFRESH_ATTACK_SURFACE")?"attack_surface":
       !strcmp(a->command_type,"rtq_execute")?"rtq":
+      !strcmp(a->command_type,"eventlog_view") && !strncmp(a->command_id,"cmd_eventlog_query_",sizeof("cmd_eventlog_query_")-1)?"status":
       edr_is_private_window_command(a->command_type)?a->command_type:
       result_member(a->command_type,"rtq_query|rtr_list_connections")?"cached_rtq":
       !strcmp(a->command_type,"rtr_process_tree") && !strcmp(result_text(request,"view"),"parent_context")?"parent_context":
@@ -785,6 +802,9 @@ int edr_command_result_project_detail(const EdrCommandResultAuthorization *a,con
   else if(status==1 && !strcmp(type,"shell_open") && !strcmp(kind,"shell_stream"))projected=result_shell_open(body,a,exit_code);
   else if(!strcmp(type,"shell_stream") && !strcmp(kind,"shell_stream"))projected=result_shell(body,contract,a,1);
   else if(!strcmp(type,"rtr_shell") && !strcmp(kind,"shell_output") && body && cJSON_HasObjectItem(body,"output"))projected=result_shell(body,contract,a,0);
+  else if(status==1 && !strcmp(type,"reg_query") && !strcmp(a->command_type,type) &&
+          !strncmp(a->command_id,"cmd_registry_query_",sizeof("cmd_registry_query_")-1) &&
+          !strcmp(kind,"batch_registry"))projected=result_query(body,contract,a,0);
   else if(status==1 && !strcmp(type,"rtq_execute") && !strcmp(kind,"rtq"))projected=result_query(body,contract,a,0);
   else if(status==1 && edr_is_private_window_command(type)) {
     const char *wire=inner ? wrapper_raw->valuestring : detail;

@@ -122,6 +122,22 @@ static void file_status_receipt(void) {
 
 static void typed_owner_tests(void) {
   file_status_receipt();
+  const char *event_request = "{\"channel\":\"Application\",\"max_events\":1}";
+  typed_owner_case("cmd_eventlog_query_fixture","eventlog_view",event_request,
+      "{\"events\":[\"UNRELATED-TEXT\"]}",1);
+  typed_owner_case("unscoped-events","eventlog_view",event_request,"{}",0);
+  const char *exact = "{\"key\":\"HKCU\\\\Software\\\\Fixture\",\"recursive\":0}";
+  const char *tree = "{\"key\":\"HKCU\\\\Software\\\\Fixture\",\"recursive\":1}";
+  const char *local = "{\"results\":[{\"type\":\"registry\",\"key\":\"HKCU\\\\Software\\\\Fixture\","
+                      "\"value\":\"Test\",\"data\":\"marker\",\"extra\":\"UNRELATED-TEXT\"}]}";
+  const char *child = "{\"results\":[{\"type\":\"registry\",\"key\":\"HKCU\\\\Software\\\\Fixture\\\\Child\",\"value\":\"Test\"}]}";
+  const char *other = "{\"results\":[{\"type\":\"registry\",\"key\":\"HKCU\\\\Software\\\\Fixture2\",\"value\":\"Test\"}]}";
+  typed_owner_case("cmd_registry_query_exact","reg_query",exact,local,1);
+  typed_owner_case("cmd_registry_query_not_recursive","reg_query",exact,child,0);
+  typed_owner_case("cmd_registry_query_child","reg_query",tree,child,1);
+  typed_owner_case("cmd_registry_query_sibling","reg_query",tree,other,0);
+  typed_owner_case("cmd_registry_query_untyped","reg_query",exact,"{\"values\":[]}",0);
+  typed_owner_case("unscoped-registry","reg_query",exact,local,0);
 #define ALERT_REF "402e762a0305870c312b3a6c3dc08a462455d009aca4dcd856fda50dae3e0264"
 #define ALERT_REQUEST "{\"alert_ref\":\"" ALERT_REF "\"}"
 #define BASELINE_HEADER "{\"schema\":\"edr.local_baseline.snapshot.v1\",\"status\":\"ok\",\"state\":\"WARMING_UP\""
