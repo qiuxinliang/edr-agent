@@ -274,10 +274,11 @@ static int result_typed(const char *type,const char *command_id,const cJSON *bod
     if(strcmp(schema,"edr.local_baseline.snapshot.v1"))return -1;
     if(!typed_enum(body,"status","ok|uninitialized",0))return -1;
     if(!typed_enum(body,"state","WARMING_UP|ADAPTIVE_ACTIVE|BENIGN_DRIFT_ADAPTING|FROZEN_SUSPICIOUS_DRIFT",0))return -1;
+    if(!typed_enum(body,"drift_reason","none|adwin+pht|adwin_hoeffding_cut|page_hinkley|recovered",1))return -1;
     cJSON *obj=typed_fields(body,
-        "schema|status|state|cohort|peak_process",
+        "schema|status|state|cohort|peak_process|drift_reason",
         "engine_bytes|evaluated_count|benign_evaluated_count|alert_evaluated_count|staging_admitted_count|matured_count|rollback_count|weight_restores|weight_gaps|checkpoint_saves|anomaly_count",
-        "sidecar_open|warmup_ready|last_drift_triggered");
+        "sidecar_open|warmup_ready|last_drift_triggered|sidecar_encrypted");
     if(!obj)return -1;
     if(!typed_real(obj,body,"last_total_score",10.0) ||
         !typed_real(obj,body,"last_hst_score",10.0) ||
@@ -287,6 +288,9 @@ static int result_typed(const char *type,const char *command_id,const cJSON *bod
         !typed_real(obj,body,"peak_hst_score",10.0) ||
         !typed_real(obj,body,"peak_markov_score",10.0) ||
         !typed_real(obj,body,"peak_cms_score",10.0) ||
+        !typed_real(obj,body,"adwin_delta",10.0) ||
+        !typed_real(obj,body,"adwin_threshold",10.0) ||
+        !typed_real(obj,body,"page_hinkley_stat",100000.0) ||
         !typed_real(obj,body,"peak_event_ns",9e18) ||
         !typed_real(obj,body,"last_event_ns",9e18) ||
         !typed_real(obj,body,"last_checkpoint_ns",9e18)) {

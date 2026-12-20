@@ -934,6 +934,7 @@ static BaselineResetDiag s_rt_reset_diag;
 static uint64_t s_rt_staging_full_count;
 static EdrLocalBaselineAnomaly s_rt_anomalies[EDR_BASELINE_TOP_ANOMALIES_CAP];
 static uint32_t s_rt_anomaly_used = 0u;
+static int s_rt_anomalies_dirty = 0;
 static int s_rt_dirty = 0;
 static int64_t s_rt_last_mature_ns = 0;
 static int64_t s_retry_cutoff_ns, s_retry_alert_ns;
@@ -946,6 +947,174 @@ typedef struct {
 } BaselineSignedChangeEntry;
 static BaselineSignedChangeEntry s_signed_changes[EDR_BASELINE_SIGNED_CHANGE_CAP];
 static uint32_t s_signed_change_head = 0u;
+
+#ifdef EDR_HAVE_SQLITE
+#define EDR_TOP_ANOMALIES_MAGIC 0x45445441u /* 'EDTA' */
+typedef struct {
+  uint32_t magic;
+  uint32_t version;
+  uint32_t count;
+  uint32_t entry_size;
+  uint64_t anomaly_count;
+  int64_t updated_ns;
+} PersistedTopAnomaliesHeader;
+
+static int top_anomaly_valid(const EdrLocalBaselineAnomaly *it) {
+  return it->total_score >= 0.0f && it->total_score <= 1.0f &&
+         it->hst_score >= 0.0f && it->hst_score <= 1.0f &&
+         it->markov_score >= 0.0f && it->markov_score <= 1.0f &&
+         it->cms_score >= 0.0f && it->cms_score <= 1.0f &&
+         it->signer_trusted <= 1u;
+}
+
+static int save_top_anomalies(EdrLocalBaselineSidecar *sc, int64_t now_ns) {
+  if (!sc || !sc->db || s_rt_anomaly_used == 0u || s_rt_anomaly_used > EDR_BASELINE_TOP_ANOMALIES_CAP) {
+    return 0;
+  }
+  if (sc->alert_requires_crypto && !sc->enc_enabled) return -3;
+  size_t entries_bytes = (size_t)s_rt_anomaly_used * sizeof(EdrLocalBaselineAnomaly);
+  size_t raw_len = sizeof(PersistedTopAnomaliesHeader) + entries_bytes + sizeof(uint64_t);
+  uint8_t *raw = (uint8_t *)calloc(1u, raw_len);
+  if (!raw) return -2;
+  PersistedTopAnomaliesHeader hdr;
+  memset(&hdr, 0, sizeof(hdr));
+  hdr.magic = EDR_TOP_ANOMALIES_MAGIC;
+  hdr.version = 1u;
+  hdr.count = s_rt_anomaly_used;
+  hdr.entry_size = (uint32_t)sizeof(EdrLocalBaselineAnomaly);
+  hdr.anomaly_count = s_rt_stats.anomaly_count;
+  hdr.updated_ns = now_ns;
+  memcpy(raw, &hdr, sizeof(hdr));
+  memcpy(raw + sizeof(hdr), s_rt_anomalies, entries_bytes);
+  uint64_t csum = sidecar_fnv1a_64(raw, raw_len - sizeof(uint64_t));
+  memcpy(raw + raw_len - sizeof(uint64_t), &csum, sizeof(uint64_t));
+
+  uint8_t *sealed = NULL;
+  size_t sealed_len = 0u;
+  if (sidecar_seal_blob(sc, raw, raw_len, &sealed, &sealed_len) < 0) {
+    free(raw);
+    return -3;
+  }
+  static const char *kCreateSQL =
+      "CREATE TABLE IF NOT EXISTS baseline_top_anomalies_v1("
+      "id INTEGER PRIMARY KEY CHECK(id=1),"
+      "updated_ns INTEGER NOT NULL,"
+      "payload BLOB NOT NULL);";
+  if (sqlite3_exec(sc->db, kCreateSQL, NULL, NULL, NULL) != SQLITE_OK) {
+    free(sealed);
+    free(raw);
+    return -1;
+  }
+  sqlite3_stmt *stmt = NULL;
+  const char *sql =
+      "INSERT INTO baseline_top_anomalies_v1(id,updated_ns,payload) VALUES(1,?,?) "
+      "ON CONFLICT(id) DO UPDATE SET updated_ns=excluded.updated_ns,payload=excluded.payload;";
+  int rc = sqlite3_prepare_v2(sc->db, sql, -1, &stmt, NULL);
+  if (rc == SQLITE_OK) {
+    int ok = sqlite3_bind_int64(stmt, 1, now_ns) == SQLITE_OK &&
+             sqlite3_bind_blob(stmt, 2, sealed ? (const void *)sealed : (const void *)raw,
+                               sealed ? (int)sealed_len : (int)raw_len, SQLITE_STATIC) == SQLITE_OK &&
+             sqlite3_step(stmt) == SQLITE_DONE;
+    rc = ok ? SQLITE_OK : SQLITE_ERROR;
+  }
+  sqlite3_finalize(stmt);
+  free(sealed);
+  free(raw);
+  return rc == SQLITE_OK ? 0 : -4;
+}
+
+static int load_top_anomalies(EdrLocalBaselineSidecar *sc) {
+  if (!sc || !sc->db || (sc->alert_requires_crypto && !sc->enc_enabled)) return -1;
+  sqlite3_stmt *stmt = NULL;
+  int rc = sqlite3_prepare_v2(
+      sc->db,
+      "SELECT 1 FROM sqlite_master WHERE type='table' AND name='baseline_top_anomalies_v1'",
+      -1, &stmt, NULL);
+  if (rc == SQLITE_OK) rc = sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+  if (rc != SQLITE_ROW) return rc == SQLITE_DONE ? 0 : -1;
+
+  rc = sqlite3_prepare_v2(
+      sc->db, "SELECT updated_ns,payload FROM baseline_top_anomalies_v1 WHERE id=1", -1, &stmt, NULL);
+  if (rc != SQLITE_OK) return -1;
+  rc = sqlite3_step(stmt);
+  if (rc != SQLITE_ROW) {
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE ? 0 : -1;
+  }
+  int64_t col_ns = sqlite3_column_int64(stmt, 0);
+  const void *blob = sqlite3_column_blob(stmt, 1);
+  int blob_len = sqlite3_column_bytes(stmt, 1);
+  int loaded = 0;
+  uint8_t *opened = NULL;
+  size_t raw_len = 0u;
+  const uint8_t *raw = NULL;
+  if (blob && blob_len > 0) {
+    if (sc->enc_enabled) {
+      if (sidecar_open_blob(sc, blob, (size_t)blob_len, &opened, &raw_len) == 0 && opened) {
+        raw = opened;
+      }
+    } else {
+      raw = (const uint8_t *)blob;
+      raw_len = (size_t)blob_len;
+    }
+  }
+  if (raw && raw_len >= sizeof(PersistedTopAnomaliesHeader) + sizeof(uint64_t)) {
+    PersistedTopAnomaliesHeader hdr;
+    memcpy(&hdr, raw, sizeof(hdr));
+    if (hdr.magic == EDR_TOP_ANOMALIES_MAGIC &&
+        hdr.version == 1u &&
+        hdr.count > 0u &&
+        hdr.count <= EDR_BASELINE_TOP_ANOMALIES_CAP &&
+        hdr.entry_size == (uint32_t)sizeof(EdrLocalBaselineAnomaly) &&
+        hdr.updated_ns == col_ns) {
+      size_t entries_bytes = (size_t)hdr.count * sizeof(EdrLocalBaselineAnomaly);
+      size_t expected = sizeof(hdr) + entries_bytes + sizeof(uint64_t);
+      if (raw_len == expected) {
+        uint64_t stored_csum = 0u;
+        memcpy(&stored_csum, raw + expected - sizeof(uint64_t), sizeof(uint64_t));
+        if (stored_csum == sidecar_fnv1a_64(raw, expected - sizeof(uint64_t))) {
+          EdrLocalBaselineAnomaly tmp[EDR_BASELINE_TOP_ANOMALIES_CAP];
+          memset(tmp, 0, sizeof(tmp));
+          memcpy(tmp, raw + sizeof(hdr), entries_bytes);
+          int all_ok = 1;
+          for (uint32_t i = 0u; i < hdr.count; ++i) {
+            tmp[i].parent_proc[sizeof(tmp[i].parent_proc) - 1u] = '\0';
+            tmp[i].child_proc[sizeof(tmp[i].child_proc) - 1u] = '\0';
+            tmp[i].detail[sizeof(tmp[i].detail) - 1u] = '\0';
+            tmp[i].actor_signer[sizeof(tmp[i].actor_signer) - 1u] = '\0';
+            if (!top_anomaly_valid(&tmp[i])) {
+              all_ok = 0;
+              break;
+            }
+          }
+          if (all_ok) {
+            memcpy(s_rt_anomalies, tmp, entries_bytes);
+            s_rt_anomaly_used = hdr.count;
+            s_rt_stats.top_anomaly_count = hdr.count;
+            s_rt_stats.anomaly_count = hdr.anomaly_count >= hdr.count ? hdr.anomaly_count : hdr.count;
+            uint32_t best = 0u;
+            for (uint32_t i = 1u; i < hdr.count; ++i) {
+              if (s_rt_anomalies[i].total_score > s_rt_anomalies[best].total_score) best = i;
+            }
+            s_rt_stats.peak_total_score = s_rt_anomalies[best].total_score;
+            s_rt_stats.peak_hst_score = s_rt_anomalies[best].hst_score;
+            s_rt_stats.peak_markov_score = s_rt_anomalies[best].markov_score;
+            s_rt_stats.peak_cms_score = s_rt_anomalies[best].cms_score;
+            s_rt_stats.peak_event_ns = s_rt_anomalies[best].event_ns;
+            snprintf(s_rt_stats.peak_process, sizeof(s_rt_stats.peak_process), "%s",
+                     s_rt_anomalies[best].child_proc);
+            loaded = 1;
+          }
+        }
+      }
+    }
+  }
+  free(opened);
+  sqlite3_finalize(stmt);
+  return loaded ? 1 : 0;
+}
+#endif
 
 static void ensure_rt_lock(void) {
 #ifdef _WIN32
@@ -1225,6 +1394,7 @@ int edr_local_baseline_runtime_init(const char *evidence_cache_path,
   memset(s_signed_changes, 0, sizeof(s_signed_changes));
   s_signed_change_head = 0u;
   s_rt_anomaly_used = 0u;
+  s_rt_anomalies_dirty = 0;
   s_rt_dirty = 0;
   s_rt_last_mature_ns = 0;
   if (cohort_tag && cohort_tag[0]) {
@@ -1276,6 +1446,12 @@ int edr_local_baseline_runtime_init(const char *evidence_cache_path,
     }
     fprintf(stderr, "[local_baseline] independent sidecar ready (path=%s, engine_bytes=%zu)\n",
             db_path, edr_local_baseline_memory_bytes());
+#ifdef EDR_HAVE_SQLITE
+    if (load_top_anomalies(s_rt_sc) > 0) {
+      fprintf(stderr, "[local_baseline] restored persisted top_anomalies count=%u total=%llu\n",
+              (unsigned)s_rt_anomaly_used, (unsigned long long)s_rt_stats.anomaly_count);
+    }
+#endif
   } else {
     fprintf(stderr, "[local_baseline] in-memory engine active (sidecar unavailable for %s, engine_bytes=%zu)\n",
             db_path, edr_local_baseline_memory_bytes());
@@ -1403,6 +1579,7 @@ static void record_top_anomaly_locked(int64_t ev_ns,
         strcmp(it->parent_proc, pbuf) == 0 &&
         strcmp(it->child_proc, cbuf) == 0) {
       it->hit_count++;
+      s_rt_anomalies_dirty = 1;
       if (out->total_score < it->total_score) return;
       hits = it->hit_count;
       target = i;
@@ -1441,6 +1618,7 @@ static void record_top_anomaly_locked(int64_t ev_ns,
   slot->cms_score = out->cms_score;
   slot->signer_trusted = obs->signer_trusted;
   s_rt_stats.top_anomaly_count = s_rt_anomaly_used;
+  s_rt_anomalies_dirty = 1;
 }
 
 int edr_local_baseline_runtime_evaluate_detail(const EdrBaselineObservation *obs,
@@ -1885,6 +2063,9 @@ size_t edr_local_baseline_runtime_tick(int64_t now_ns) {
 #ifdef EDR_HAVE_SQLITE
         if (archive_weights(now_ns) != 0)
           fprintf(stderr, "[local_baseline] weight archive failed sqlite=%d\n", sqlite3_extended_errcode(s_rt_sc->db));
+        if (s_rt_anomalies_dirty && save_top_anomalies(s_rt_sc, now_ns) == 0) {
+          s_rt_anomalies_dirty = 0;
+        }
 #endif
         if (edr_local_baseline_get_state(s_rt_eng) == EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT) {
           runtime_stats_locked(&frozen);
@@ -2159,6 +2340,11 @@ void edr_local_baseline_runtime_shutdown(void) {
       s_rt_dirty = 0;
     }
   }
+#ifdef EDR_HAVE_SQLITE
+  if (s_rt_sc && s_rt_anomalies_dirty && save_top_anomalies(s_rt_sc, baseline_now_ns()) == 0) {
+    s_rt_anomalies_dirty = 0;
+  }
+#endif
   if (s_rt_sc) {
     edr_baseline_sidecar_close(s_rt_sc);
     s_rt_sc = NULL;
@@ -2173,6 +2359,7 @@ void edr_local_baseline_runtime_shutdown(void) {
   memset(s_signed_changes, 0, sizeof(s_signed_changes));
   s_signed_change_head = 0u;
   s_rt_anomaly_used = 0u;
+  s_rt_anomalies_dirty = 0;
   s_rt_dirty = 0;
   s_rt_last_mature_ns = 0;
   s_retry_alert_ns = s_retry_cutoff_ns = 0;

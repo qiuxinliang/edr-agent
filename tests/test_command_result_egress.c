@@ -110,6 +110,26 @@ static void typed_owner_tests(void) {
   cJSON_Delete(metrics);
   cJSON_Delete(envelope);
   free(weights);
+  typed_owner_case("drift-snap","pull_local_baseline","{}",
+      BASELINE_HEADER ",\"drift_reason\":\"page_hinkley\",\"sidecar_encrypted\":true,\"adwin_delta\":0.38,\"adwin_threshold\":0.72,\"page_hinkley_stat\":2.60}",1);
+  char *drift=persisted_body("drift-snap","pull_local_baseline");
+  cJSON *denv=cJSON_Parse(drift);
+  cJSON *dres=cJSON_GetObjectItemCaseSensitive(denv,"result");
+  const char *dtext=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(dres,"detail_utf8"));
+  CHECK(dtext);
+  cJSON *dmetrics=cJSON_Parse(dtext);
+  CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(dmetrics,"drift_reason")),"page_hinkley"));
+  CHECK(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(dmetrics,"sidecar_encrypted")));
+  CHECK(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(dmetrics,"adwin_delta"))>0.37);
+  CHECK(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(dmetrics,"adwin_threshold"))>0.71);
+  CHECK(cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(dmetrics,"page_hinkley_stat"))>2.59);
+  cJSON_Delete(dmetrics);
+  cJSON_Delete(denv);
+  free(drift);
+  typed_owner_case("drift-bad-reason","pull_local_baseline","{}",
+      BASELINE_HEADER ",\"drift_reason\":\"UNRELATED-TEXT\"}",0);
+  typed_owner_case("drift-bad-pht","pull_local_baseline","{}",
+      BASELINE_HEADER ",\"page_hinkley_stat\":-1}",0);
   typed_owner_case("event-snap","pull_alert_baseline",ALERT_REQUEST,ALERT_SCORE,1);
   char *scoped=persisted_body("event-snap","pull_alert_baseline");
   CHECK(strstr(scoped,ALERT_REF) && strstr(scoped,"1797081400000000001") && strstr(scoped,"hard_prior_shortcircuit"));

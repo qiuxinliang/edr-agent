@@ -687,6 +687,15 @@ int main(void) {
 
   /* 4b. Signed change ledger authorizes bounded drift for 24h and resets on shutdown */
   assert(edr_local_baseline_runtime_init(cache, "signed-change-test") == 0);
+#ifdef EDR_HAVE_SQLITE
+  /* Persisted Top-K anomalies must survive shutdown and reopen cleanly. */
+  memset(snap_anom, 0, sizeof(snap_anom));
+  assert(edr_local_baseline_runtime_snapshot_json(snap_anom, sizeof(snap_anom)) == 0);
+  assert(strstr(snap_anom, "\"parent\":\"pid:4120\"") != NULL);
+  assert(strstr(snap_anom, "\"child\":\"AegisAptTask\"") != NULL);
+  assert(strstr(snap_anom, "ActionCenterDeferralTask-<GUID>") != NULL);
+  assert(strstr(snap_anom, "\"hit_count\":3") != NULL);
+#endif
   int64_t sc_now_ms = 1700000000000LL;
   assert(edr_local_baseline_runtime_has_recent_signed_change(sc_now_ms) == 0);
   edr_local_baseline_runtime_record_signed_change(sc_now_ms, "signed_installer_msi");
