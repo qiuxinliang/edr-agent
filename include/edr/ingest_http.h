@@ -180,6 +180,8 @@ typedef struct {
   unsigned long tls_handshakes_this_minute;
   unsigned long tls_handshake_limit_per_minute;
   unsigned int slo_success_rate_pct;
+  int request_signing_configured;
+  int artifact_upload_transport_ready;
 } EdrIngestHttpRuntime;
 
 void edr_ingest_http_get_runtime(EdrIngestHttpRuntime *out);

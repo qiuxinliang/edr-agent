@@ -121,6 +121,7 @@ static char s_data_plane_compression[32] = "identity";
 /* Accessed only while the HTTP connection lock is held. */
 static int s_http_request_timeout_override_ms;
 static EdrRequestSigningConfig s_request_signing;
+static int s_request_signing_configured;
 static unsigned s_control_sampling_pct;
 static unsigned s_effective_sampling_pct;
 static int s_control_backpressure_enabled;
@@ -1314,10 +1315,20 @@ static void route_note_success(void) {
 void edr_ingest_http_configure_request_signing(const EdrRequestSigningConfig *cfg) {
   runtime_state_lock();
   memset(&s_request_signing, 0, sizeof(s_request_signing));
+  s_request_signing_configured = 0;
   if (cfg) {
     s_request_signing.enabled = cfg->enabled ? 1 : 0;
     snprintf(s_request_signing.key_id, sizeof(s_request_signing.key_id), "%s", cfg->key_id);
     snprintf(s_request_signing.secret, sizeof(s_request_signing.secret), "%s", cfg->secret);
+    if (s_request_signing.enabled && s_request_signing.key_id[0]) {
+      /* Same decoder and bound as the actual request signer. Recompute only
+       * on configuration changes, and retain no second copy of key material. */
+      uint8_t decoded[128];
+      size_t n = 0;
+      s_request_signing_configured =
+          edr_reqsig_secret_decode(s_request_signing.secret, decoded, sizeof(decoded), &n) == 0 && n > 0;
+      for (size_t i = 0; i < sizeof(decoded); ++i) ((volatile uint8_t *)decoded)[i] = 0;
+    }
   }
   runtime_state_unlock();
 }
@@ -1390,6 +1401,7 @@ void edr_ingest_http_configure(const char *rest_base, const char *tenant_id, con
   memset(s_control_qos_dscp, 0, sizeof(s_control_qos_dscp));
   memset(s_control_threshold, 0, sizeof(s_control_threshold));
   memset(&s_request_signing, 0, sizeof(s_request_signing));
+  s_request_signing_configured = 0;
   snprintf(s_data_plane_encoding, sizeof(s_data_plane_encoding), "%s",
            env_str_default("EDR_DATA_PLANE_ENCODING", "protobuf"));
   snprintf(s_data_plane_compression, sizeof(s_data_plane_compression), "%s",
@@ -1688,6 +1700,8 @@ void edr_ingest_http_apply_control_transport_flags(int http2_enabled, int http2_
   runtime_state_unlock();
 }
 
+static int forensic_upload_transport_ready(int require_h2);
+
 void edr_ingest_http_get_runtime(EdrIngestHttpRuntime *out) {
   if (!out) {
     return;
@@ -1708,6 +1722,7 @@ void edr_ingest_http_get_runtime(EdrIngestHttpRuntime *out) {
   out->http_fallback_available = out->configured;
   out->insecure_http = s_insecure_http;
   out->alert_window_transport_ready = alert_window_transport_configured();
+  out->request_signing_configured = s_request_signing_configured;
   out->mtls_configured = (schannel_store_mtls_configured() ||
                           (s_client_cert_file[0] && s_client_key_file[0])) ? 1 : 0;
   out->websocket_ready = stream_lease_valid ? 1 : 0;
@@ -1871,6 +1886,7 @@ void edr_ingest_http_get_runtime(EdrIngestHttpRuntime *out) {
     out->slo_success_rate_pct = total ? (unsigned int)((s_http_ok * 100ul) / total) : 100u;
   }
   runtime_state_unlock();
+  out->artifact_upload_transport_ready = forensic_upload_transport_ready(data_http2_required);
 }
 
 void edr_ingest_http_set_policy_version(const char *policy_version) {
@@ -4195,7 +4211,8 @@ static struct curl_slist *curl_append_signature_headers(struct curl_slist *heade
 static int window_curl_headers_ready(const char *url, const struct curl_slist *headers) {
   if (!strstr(url, "/" EDR_ALERT_WINDOW_RESULT_SUFFIX) &&
       !strstr(url, "/" EDR_ALERT_FILE_METADATA_RESULT_SUFFIX) &&
-      !strstr(url, "/ingest/upload-case-original")) return 1;
+      !strstr(url, "/ingest/upload-case-original") &&
+      !strstr(url, "/ingest/upload-file")) return 1;
   static const char *const keys[] = {"Authorization: Bearer ", "X-EDR-Signature-Version: ", "X-EDR-Key-ID: ",
      "X-EDR-Timestamp-Ms: ", "X-EDR-Nonce: ", "X-EDR-Content-SHA256: ", "X-EDR-Signature: "};
   for (size_t i = 0; i < sizeof(keys)/sizeof(keys[0]); i++) {
@@ -4424,14 +4441,57 @@ static int curl_h2_allowed_for_url(const char *url) {
   return 1;
 }
 
-typedef struct CaseOriginalUploadBody {
+/* Strict uploads must not put even request headers on a downgraded connection.
+ * Older Linux libcurl may still offer HTTP/1.1 with PRIOR_KNOWLEDGE. Only the
+ * OpenSSL build can verify the selected ALPN before the HTTP request. */
+#if defined(__linux__) && defined(EDR_HAVE_OPENSSL_HTTP) && LIBCURL_VERSION_NUM >= 0x075000
+#define EDR_HAVE_UPLOAD_ALPN_CHECK 1
+static int upload_check_h2(void *handle, char *peer, char *local, int port, int local_port) {
+  (void)peer; (void)local; (void)port; (void)local_port;
+  struct curl_tlssessioninfo *tls = NULL;
+  if (curl_easy_getinfo((CURL *)handle, CURLINFO_TLS_SSL_PTR, &tls) != CURLE_OK ||
+      !tls || tls->backend != CURLSSLBACKEND_OPENSSL || !tls->internals)
+    return CURL_PREREQFUNC_ABORT;
+  const unsigned char *protocol = NULL;
+  unsigned int len = 0;
+  SSL_get0_alpn_selected((SSL *)tls->internals, &protocol, &len);
+  return protocol && len == 2 && !memcmp(protocol, "h2", 2) ? CURL_PREREQFUNC_OK : CURL_PREREQFUNC_ABORT;
+}
+#endif
+
+static int forensic_h2_supported(const curl_version_info_data *version) {
+  if (!version) return 0;
+  if (version->version_num >= 0x080a00) return 1;
+#ifdef EDR_HAVE_UPLOAD_ALPN_CHECK
+  return version->version_num >= 0x075000 && version->ssl_version &&
+         !strncmp(version->ssl_version, "OpenSSL/", 8);
+#else
+  return 0;
+#endif
+}
+
+static int require_upload_h2(CURL *curl, const char *url) {
+  const curl_version_info_data *version = curl_version_info(CURLVERSION_NOW);
+  if (version && version->version_num >= 0x080a00)
+    return curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE) == CURLE_OK;
+#ifdef EDR_HAVE_UPLOAD_ALPN_CHECK
+  return str_ends_with_ci(url, "/ingest/upload-file") && forensic_h2_supported(version) &&
+         curl_easy_setopt(curl, CURLOPT_PREREQFUNCTION, upload_check_h2) == CURLE_OK &&
+         curl_easy_setopt(curl, CURLOPT_PREREQDATA, curl) == CURLE_OK;
+#else
+  (void)url;
+  return 0;
+#endif
+}
+
+typedef struct ScopedUploadBody {
   const char *bytes;
   size_t remaining;
   int64_t expires_ms;
-} CaseOriginalUploadBody;
+} ScopedUploadBody;
 
-static size_t curl_read_case_original(char *out, size_t size, size_t count, void *ctx) {
-  CaseOriginalUploadBody *body = ctx;
+static size_t curl_read_scoped_upload(char *out, size_t size, size_t count, void *ctx) {
+  ScopedUploadBody *body = ctx;
   if (unix_ms_now() >= body->expires_ms || (count && size > SIZE_MAX / count))
     return CURL_READFUNC_ABORT;
   size_t take = size * count;
@@ -4444,7 +4504,7 @@ static size_t curl_read_case_original(char *out, size_t size, size_t count, void
 
 static int curl_h2_request(const char *method, const char *url, const char *content_type,
                            const char *body, size_t body_len, char *resp_body,
-                           size_t resp_body_cap, long timeout_s, int64_t case_expiry_ms) {
+                           size_t resp_body_cap, long timeout_s, int64_t upload_expiry_ms) {
   CURL *curl = NULL;
   struct curl_slist *headers = NULL;
   EdrCurlBuffer rb;
@@ -4482,14 +4542,9 @@ static int curl_h2_request(const char *method, const char *url, const char *cont
   }
   curl_apply_common_options(curl, url, headers, timeout_s > 0 ? timeout_s : http_socket_timeout_s());
   curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
-  if (case_expiry_ms) {
-    const curl_version_info_data *version = curl_version_info(CURLVERSION_NOW);
-    int64_t remaining_ms = case_expiry_ms - unix_ms_now();
-    /* libcurl 8.10+ offers only h2 via ALPN for HTTPS with this option.
-     * Never reuse a connection negotiated for a different purpose/version. */
-    if (!version || version->version_num < 0x080a00 || remaining_ms <= 0 ||
-        remaining_ms > 120000 ||
-        curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE) != CURLE_OK ||
+  if (upload_expiry_ms) {
+    int64_t remaining_ms = upload_expiry_ms - unix_ms_now();
+    if (remaining_ms <= 0 || remaining_ms > 120000 || !require_upload_h2(curl, url) ||
         curl_easy_setopt(curl, CURLOPT_FRESH_CONNECT, 1L) != CURLE_OK ||
         curl_easy_setopt(curl, CURLOPT_FORBID_REUSE, 1L) != CURLE_OK ||
         curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, (long)remaining_ms) != CURLE_OK) {
@@ -4500,12 +4555,12 @@ static int curl_h2_request(const char *method, const char *url, const char *cont
   }
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_buffer_cb);
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &rb);
-  CaseOriginalUploadBody exact = {body, body_len, case_expiry_ms};
-  if (case_expiry_ms) {
+  ScopedUploadBody exact = {body, body_len, upload_expiry_ms};
+  if (upload_expiry_ms) {
     if (strcmp(method, "POST") || !body || !body_len ||
         curl_easy_setopt(curl, CURLOPT_POST, 1L) != CURLE_OK ||
         curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body_len) != CURLE_OK ||
-        curl_easy_setopt(curl, CURLOPT_READFUNCTION, curl_read_case_original) != CURLE_OK ||
+        curl_easy_setopt(curl, CURLOPT_READFUNCTION, curl_read_scoped_upload) != CURLE_OK ||
         curl_easy_setopt(curl, CURLOPT_READDATA, &exact) != CURLE_OK) {
       curl_slist_free_all(headers);
       curl_easy_cleanup(curl);
@@ -4524,7 +4579,7 @@ static int curl_h2_request(const char *method, const char *url, const char *cont
       curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body_len);
     }
   }
-  if (!case_expiry_ms) {
+  if (!upload_expiry_ms) {
     int mrc = curl_h2_multi_perform(curl);
     if (mrc != -2) {
       curl_slist_free_all(headers);
@@ -6707,6 +6762,29 @@ static int request_to_suffix_multipart_file(const char *suffix, const char *cont
   return rc;
 }
 
+/* Reuse the signed private transport checks. Certificate-store credentials
+ * cannot be used by the native PEM writer. Never fall back on a failed POST. */
+static int forensic_upload_transport_ready(int require_h2) {
+  runtime_state_lock();
+  int configured = s_tenant[0] && s_request_signing_configured && alert_window_transport_configured();
+  int store = schannel_store_mtls_configured();
+  int pem = s_client_cert_file[0] && s_client_key_file[0];
+  runtime_state_unlock();
+  if (!configured) return 0;
+#ifdef EDR_HAVE_OPENSSL_HTTP
+  if (!require_h2 && !store) return pem;
+#endif
+#ifdef EDR_HAVE_CURL_HTTP2
+  char url[1400];
+  return forensic_h2_supported(curl_version_info(CURLVERSION_NOW)) &&
+      build_suffix_url(url, sizeof(url), "ingest/upload-file") && curl_h2_allowed_for_url(url) &&
+      (curl_ssl_backend_is_schannel() ? store : !store && pem);
+#else
+  (void)require_h2; (void)store; (void)pem;
+  return 0;
+#endif
+}
+
 static int case_original_h2_ready(void) {
 #ifdef EDR_HAVE_CURL_HTTP2
   char url[1400];
@@ -6821,6 +6899,10 @@ int edr_ingest_http_upload_file_multipart_for_command(const char *command_id,
     }
   }
   if(!admission && (strcmp(scope.tenant_id,s_tenant) || strcmp(scope.endpoint_id,s_endpoint)))admission=EDR_EGRESS_REQUEST_DENIED;
+  const int require_h2 = http2_required();
+  const int forensic_h2 = !is_upgrade_log && (require_h2 || schannel_store_mtls_configured());
+  if (!admission && !is_upgrade_log && !forensic_upload_transport_ready(require_h2))
+    admission = EDR_EGRESS_REQUEST_DENIED;
   if(admission) {
     runtime_string_set(s_upload_status,sizeof(s_upload_status),"policy_held");
     return admission;
@@ -6859,9 +6941,9 @@ int edr_ingest_http_upload_file_multipart_for_command(const char *command_id,
     runtime_failure("http upload file seek failed");
     return -1;
   }
-  /* Read once, then hash and send the identical bounded redacted snapshot.
-   * Neither libcurl nor a native retry reopens a mutable source path. */
-  uint8_t *snapshot=malloc(file_len);
+  /* Reserve framing space up front. Hash and send the same bounded snapshot
+   * without reopening a mutable source path or making a second file copy. */
+  uint8_t *snapshot=malloc(file_len + (forensic_h2 ? sizeof(pre) + sizeof(post) : 0u));
   if(!snapshot){fclose(file);return EDR_EGRESS_LOCAL_STATE_FAILURE;}
   int snapshot_ok=fread(snapshot,1u,file_len,file)==file_len && !ferror(file);
   if(fclose(file))snapshot_ok=0;
@@ -6927,7 +7009,7 @@ int edr_ingest_http_upload_file_multipart_for_command(const char *command_id,
   uid = json_escape_alloc(upload_id);
   cid = json_escape_alloc(command_id ? command_id : upload_id);
   eid = json_escape_alloc(s_endpoint);
-  sha = json_escape_alloc(sha256_hex ? sha256_hex : "");
+  sha = json_escape_alloc(actual_sha);
   fname = json_escape_alloc(filename);
   if (!uid || !cid || !eid || !sha || !fname) {
     free(snapshot);
@@ -6940,7 +7022,7 @@ int edr_ingest_http_upload_file_multipart_for_command(const char *command_id,
     free(fname);
     return -1;
   }
-  snprintf(pre, sizeof(pre),
+  int pre_written = snprintf(pre, sizeof(pre),
            "--%s\r\nContent-Disposition: form-data; name=\"command_id\"\r\n\r\n%s\r\n"
            "--%s\r\nContent-Disposition: form-data; name=\"upload_id\"\r\n\r\n%s\r\n"
            "--%s\r\nContent-Disposition: form-data; name=\"endpoint_id\"\r\n\r\n%s\r\n"
@@ -6951,28 +7033,40 @@ int edr_ingest_http_upload_file_multipart_for_command(const char *command_id,
            boundary, cid, boundary, uid, boundary, eid, boundary, sha, boundary, fname, boundary, fname);
   snprintf(post, sizeof(post), "\r\n--%s--\r\n", boundary);
   snprintf(content_type, sizeof(content_type), "multipart/form-data; boundary=%s", boundary);
-  {
-    size_t pre_len = strlen(pre);
-    size_t post_len = strlen(post);
-    if (multipart_body_sha256(snapshot, file_len, pre, pre_len, post, post_len, multipart_sha256) != 0) {
-      free(snapshot);
-      free(uid);
-      free(cid);
-      free(eid);
-      free(sha);
-      free(fname);
-      runtime_string_set(s_upload_status, sizeof(s_upload_status), "failed_read");
-      note_upload_failure();
-      runtime_failure("http upload file hash failed");
-      return -1;
-    }
-  }
   resp[0] = '\0';
-  runtime_string_set(s_upload_status, sizeof(s_upload_status), "uploading_http");
-  rc = request_to_suffix_multipart_file("ingest/upload-file", content_type,
-                                        pre, strlen(pre), snapshot, file_len,
-                                        post, strlen(post), multipart_sha256,
-                                        resp, sizeof(resp));
+  if (pre_written <= 0 || (size_t)pre_written >= sizeof(pre)) {
+    runtime_failure("multipart metadata exceeds capacity");
+    rc = EDR_EGRESS_REQUEST_DENIED;
+  } else if (forensic_h2) {
+    rc = EDR_EGRESS_REQUEST_DENIED;
+#ifdef EDR_HAVE_CURL_HTTP2
+    char url[1400];
+    int64_t now = unix_ms_now();
+    int64_t expiry = scope.execution_expires_unix_ms;
+    const int64_t deadline = now + http_socket_timeout_s() * 1000;
+    if (expiry > deadline) expiry = deadline;
+    if (now > 0 && expiry > now && build_suffix_url(url, sizeof(url), "ingest/upload-file")) {
+      size_t prefix = (size_t)pre_written;
+      size_t total = prefix + file_len + strlen(post);
+      memmove(snapshot + prefix, snapshot, file_len);
+      memcpy(snapshot, pre, prefix);
+      memcpy(snapshot + prefix + file_len, post, strlen(post));
+      runtime_string_set(s_upload_status, sizeof(s_upload_status), "uploading_h2");
+      rc = curl_h2_request("POST", url, content_type, (const char *)snapshot, total,
+                           resp, sizeof(resp), 0, expiry);
+    }
+#endif
+  } else if (multipart_body_sha256(snapshot, file_len, pre, strlen(pre), post, strlen(post),
+                                   multipart_sha256) != 0) {
+    runtime_failure("http upload file hash failed");
+    rc = EDR_EGRESS_LOCAL_STATE_FAILURE;
+  } else {
+    runtime_string_set(s_upload_status, sizeof(s_upload_status), "uploading_http");
+    rc = request_to_suffix_multipart_file("ingest/upload-file", content_type,
+                                         pre, strlen(pre), snapshot, file_len,
+                                         post, strlen(post), multipart_sha256,
+                                         resp, sizeof(resp));
+  }
   if (rc == 0 && !(is_upgrade_log ? upgrade_upload_acked(resp, &scope, out_minio_key, out_minio_key_cap)
                                   : forensic_upload_acked(resp, &scope, out_minio_key, out_minio_key_cap))) {
     runtime_failure("upload application ACK missing or mismatched");rc=EDR_EGRESS_OUTCOME_UNKNOWN;
@@ -6980,7 +7074,7 @@ int edr_ingest_http_upload_file_multipart_for_command(const char *command_id,
   if (rc == 0) {
     note_http_request_success();
     note_upload_success();
-    runtime_string_set(s_upload_status, sizeof(s_upload_status), "ok_http");
+    runtime_string_set(s_upload_status, sizeof(s_upload_status), forensic_h2 ? "ok_h2" : "ok_http");
   } else if (runtime_string_empty(s_last_error)) {
     note_http_request_failure();
     note_upload_failure();

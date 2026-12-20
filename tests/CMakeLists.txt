@@ -2565,6 +2565,15 @@ if(SQLite3_FOUND AND OpenSSL_FOUND)
     $<TARGET_PROPERTY:edr_agent,LINK_LIBRARIES>)
   edr_apply_test_warnings(edr_runtime_test_common)
 
+  if((WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux") AND EDR_WITH_INGEST_HTTPS_OPENSSL)
+    add_executable(test_forensic_upload_capability test_forensic_upload_capability.c
+      ${_runtime_test_pmfe_source})
+    target_link_libraries(test_forensic_upload_capability PRIVATE edr_runtime_test_common)
+    edr_apply_test_warnings(test_forensic_upload_capability)
+    add_test(NAME forensic_upload_capability COMMAND test_forensic_upload_capability)
+    set_tests_properties(forensic_upload_capability PROPERTIES TIMEOUT 20)
+  endif()
+
   add_executable(test_egress_tls_client test_egress_tls_client.c
     ${_runtime_test_agent_source} ${_runtime_test_pmfe_source})
   target_link_libraries(test_egress_tls_client PRIVATE edr_runtime_test_common)

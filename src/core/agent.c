@@ -1857,16 +1857,6 @@ static int edr_agent_capability_manifest_json(const EdrAgent *agent,
   int sqlite_policy = agent && agent->cfg.offline.queue_db_path[0];
   int velo_policy = edr_response_forensic_external_enabled();
   int yara_external_policy = edr_response_yara_external_enabled();
-  /* Multipart remains a separately authorized purpose. Transport readiness
-   * alone must not advertise an upload path the final egress guard denies. */
-  int artifact_upload_configured = 0;
-  const char *artifact_upload_runtime = "disabled";
-  int yara_command_build = yara_build || velo_policy;
-  int yara_command_policy = yara_external_policy ? (velo_policy && artifact_upload_configured)
-                                                  : (yara_build && yara_rules_ready);
-  const char *yara_command_runtime = !yara_command_build ? "unavailable"
-                                     : !yara_command_policy ? "degraded"
-                                     : yara_external_policy ? artifact_upload_runtime : "healthy";
   int memory_command_build = windows_native || velo_policy;
   const char *allow_unsigned = getenv("EDR_COMMAND_ALLOW_UNSIGNED");
   int signing_policy = !(allow_unsigned && allow_unsigned[0] == '1');
@@ -1881,6 +1871,25 @@ static int edr_agent_capability_manifest_json(const EdrAgent *agent,
   const char *signing_runtime = !signing_build ? "unavailable"
                                 : !signing_policy ? "disabled"
                                 : signing_key_configured ? "healthy" : "degraded";
+  /* Only the existing signed, task-scoped forensic purpose is eligible.
+   * Idle describes readiness, never a successful upload or authority to
+   * read a file. The durable task and expiry checks still run per upload. */
+#if defined(EDR_HAVE_OPENSSL_HTTP) || defined(EDR_HAVE_CURL_HTTP2)
+  const int artifact_upload_build = inventory_native && signing_build;
+#else
+  const int artifact_upload_build = 0;
+#endif
+  const int artifact_upload_policy = dangerous_policy && edr_command_dangerous_enabled() && signing_policy;
+  const char *artifact_upload_runtime =
+      !artifact_upload_build ? "unavailable" : !artifact_upload_policy ? "disabled" :
+      !signing_key_configured || !http_rt || !http_rt->artifact_upload_transport_ready
+          ? "unavailable" : "idle";
+  int yara_command_build = yara_build || velo_policy;
+  int yara_command_policy = yara_external_policy ? (velo_policy && artifact_upload_policy)
+                                                  : (yara_build && yara_rules_ready);
+  const char *yara_command_runtime = !yara_command_build ? "unavailable"
+                                     : !yara_command_policy ? "degraded"
+                                     : yara_external_policy ? artifact_upload_runtime : "healthy";
 #ifdef __linux__
   if (signing_build && signing_policy && signing_key_configured &&
       http_rt && http_rt->alert_window_transport_ready) {
@@ -1975,11 +1984,12 @@ static int edr_agent_capability_manifest_json(const EdrAgent *agent,
   edr_shellcode_detector_get_runtime(&shellcode_rt);
   edr_webshell_detector_get_runtime(&webshell_rt);
   snprintf(artifact_upload_capability, sizeof(artifact_upload_capability),
-           "\"artifact_upload\":{\"code_supported\":true,\"build_supported\":true,"
+           "\"artifact_upload\":{\"code_supported\":true,\"build_supported\":%s,"
            "\"policy_enabled\":%s,\"runtime_status\":\"%s\","
            "\"request_signing_configured\":%s,\"upload_status\":\"%s\"},",
-           artifact_upload_configured ? "true" : "false", artifact_upload_runtime,
-           artifact_upload_configured ? "true" : "false",
+           artifact_upload_build ? "true" : "false",
+           artifact_upload_policy ? "true" : "false", artifact_upload_runtime,
+           http_rt && http_rt->request_signing_configured ? "true" : "false",
            http_rt && http_rt->upload_status[0] ? http_rt->upload_status : "unknown");
   snprintf(endpoint_policy_capability, sizeof(endpoint_policy_capability),
            "\"endpoint_policy\":{\"schema\":\"edr.endpoint.policy.v2\","
