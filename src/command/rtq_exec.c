@@ -1875,11 +1875,30 @@ static int split_addr_port(const char *addr, char *ip, size_t ip_cap, int *port)
     return *port > 0;
 }
 
-static void extract_ss_process(const char *tail, char *proc, size_t proc_cap, int *pid) {
-    if (proc && proc_cap > 0) proc[0] = '\0';
-    if (pid) *pid = 0;
-    if (!tail) return;
-
+static void extract_ss_process(const char *tail, char *proc, size_t proc_cap, int *pid, rtq_errors *errs) {
+    /* A shared descriptor can have several owners. The wire row has only
+     * one PID slot, so keep the socket but withhold ambiguous attribution. */
+    const char *p = strstr(tail, "pid=");
+    if (!p) return; /* e.g. netstat -an does not request owner metadata */
+    int owner = 0;
+    do {
+        p += 4;
+        char *end;
+        errno = 0;
+        long value = strtol(p, &end, 10);
+        if (errno || !isdigit((unsigned char)*p) || value <= 0 || value > INT_MAX ||
+            (*end != ',' && *end != ')') || (owner && value != owner)) {
+            owner = 0;
+            break;
+        }
+        owner = (int)value;
+        p = end;
+    } while ((p = strstr(p, "pid=")) != NULL);
+    if (!owner || strlen(tail) == 1023) {
+        rtq_error_append(errs, "network", "field_unavailable", "socket owner could not be determined uniquely", 0);
+        return;
+    }
+    *pid = owner;
     const char *q = strchr(tail, '"');
     if (q && proc && proc_cap > 0) {
         const char *e = strchr(q + 1, '"');
@@ -1890,14 +1909,12 @@ static void extract_ss_process(const char *tail, char *proc, size_t proc_cap, in
             proc[n] = '\0';
         }
     }
-    const char *p = strstr(tail, "pid=");
-    if (p && pid) *pid = atoi(p + 4);
 }
 
 static int append_network_result(rtq_filter *f, const char *proto, const char *state,
                                  const char *local_addr, const char *remote_addr,
                                  const char *tail, char *buf, int cap, int *offset, int *total,
-                                 int *truncated) {
+                                 int *truncated, rtq_errors *errs) {
     char normalized_state[32];
     canonical_network_state(state, normalized_state, sizeof(normalized_state));
     state = normalized_state;
@@ -1923,7 +1940,7 @@ static int append_network_result(rtq_filter *f, const char *proto, const char *s
     char proc[128] = {0};
     int pid = 0;
     split_addr_port(local_addr, local_ip, sizeof(local_ip), &local_port);
-    extract_ss_process(tail, proc, sizeof(proc), &pid);
+    extract_ss_process(tail, proc, sizeof(proc), &pid, errs);
 
     char row[4096];
     int row_offset = 0;
@@ -1978,7 +1995,7 @@ static int scan_ss_network(rtq_filter *f, char *buf, int cap, int *offset, int *
                        proto, state, recvq, sendq, local_addr, remote_addr, tail);
         if (n < 6) continue;
         if (append_network_result(f, proto, state, local_addr, remote_addr, tail, buf, cap,
-                                  offset, total, truncated)) {
+                                  offset, total, truncated, errs)) {
             count++;
         }
     }
@@ -2019,7 +2036,7 @@ static int scan_netstat_network(rtq_filter *f, char *buf, int cap, int *offset, 
         if (n < 5 || (!str_contains_icase(proto, "tcp") && !str_contains_icase(proto, "udp"))) continue;
         if (n < 6) snprintf(state, sizeof(state), "%s", "");
         if (append_network_result(f, proto, state, local_addr, remote_addr, tail, buf, cap,
-                                  offset, total, truncated)) {
+                                  offset, total, truncated, errs)) {
             count++;
         }
     }

@@ -701,6 +701,19 @@ static void process_capacity_tests(void) {
 }
 static void sampler_tests(void) {
   reset_boundaries();
+  ss_fixture =
+    "tcp LISTEN 0 1 127.0.0.1:39071 0.0.0.0:* users:((\"child\",pid=42,fd=3),(\"parent\",pid=41,fd=3))\n"
+    "tcp LISTEN 0 1 127.0.0.1:39072 0.0.0.0:* users:((\"app\",pid=43,fd=3),(\"app\",pid=43,fd=4))\n";
+  cJSON *listen_query = cJSON_CreateObject(); CHECK(listen_query);
+  CHECK(cJSON_AddStringToObject(listen_query, "network_state", "LISTEN"));
+  cJSON *listeners = collect(listen_query);
+  const cJSON *shared = member(listeners, "results")->child;
+  CHECK(integer(listeners, "total") == 2 && integer(shared, "local_port") == 39071);
+  CHECK(!member(shared, "pid") && !member(shared, "process_name"));
+  CHECK(integer(shared->next, "pid") == 43 && has_diagnostic(listeners, "field_unavailable", "warning"));
+  cJSON_Delete(listeners); cJSON_Delete(listen_query);
+
+  reset_boundaries();
   ss_fixture = "tcp ESTAB 0 0 [::1]:44444 [2001:db8::2]:443 users:((\"fixture\",pid=42,fd=3))\n";
   cJSON *request = cJSON_CreateObject(); CHECK(request);
   CHECK(cJSON_AddStringToObject(request, "network_proto", "TCP"));
