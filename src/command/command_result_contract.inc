@@ -98,12 +98,21 @@ static int result_cached_type(const cJSON *request,uint32_t *out) {
   return -1;
 }
 
-/* Exact finite request; aliases and periodic group requests never confer this purpose. */
-static int result_attack_surface_request(const cJSON *r, uint32_t *mask) {
+/* Both scopes require an independently signed finite task. A scheduled
+ * envelope cannot reuse a manual contract or an internal periodic request. */
+static int result_attack_surface_request(const cJSON *r, const char *id, uint32_t *mask) {
   double n;
-  if (!cJSON_IsObject(r) || cJSON_GetArraySize(r)!=4 ||
-      strcmp(result_text(r,"reason"),"manual attack surface refresh") ||
-      strcmp(result_text(r,"scope"),"attack_surface_full_v1") ||
+  if (!cJSON_IsObject(r) || cJSON_GetArraySize(r)!=4 || !id) return 0;
+  const char *reason = "manual attack surface refresh", *scope = "attack_surface_full_v1";
+  if (!strncmp(id, "cmd_asched_", sizeof("cmd_asched_") - 1)) {
+#ifndef __linux__
+    return 0;
+#else
+    reason = "scheduled Linux inventory";
+    scope = "linux_surface_schedule_v1";
+#endif
+  }
+  if (strcmp(result_text(r,"reason"), reason) || strcmp(result_text(r,"scope"), scope) ||
       !result_integer(r,"schema_version",1,1,NULL) ||
       !result_integer(r,"collection_mask",0,511,&n)) return 0;
   if(mask)*mask=(uint32_t)n;
@@ -122,7 +131,7 @@ int edr_command_result_bind_contract(EdrCommandResultAuthorization *a,const uint
       (!payload || !len || len>4096u || !window_wire_valid(payload,len))) return -1;
   cJSON *request=payload && len ? edr_egress_parse_purpose_object(payload,len) : cJSON_CreateObject();
   if(!cJSON_IsObject(request)){cJSON_Delete(request);return -1;}
-  if (!strcmp(a->command_type,"REFRESH_ATTACK_SURFACE") && !result_attack_surface_request(request,NULL)) { cJSON_Delete(request); return -1; }
+  if (!strcmp(a->command_type,"REFRESH_ATTACK_SURFACE") && !result_attack_surface_request(request,a->command_id,NULL)) { cJSON_Delete(request); return -1; }
   int file_metadata = !strcmp(a->command_type, "alert_file_metadata_v1");
   if (file_metadata && (len > 2048 || !file_metadata_request_valid(request))) {
     cJSON_Delete(request);

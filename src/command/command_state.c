@@ -2130,7 +2130,7 @@ int edr_command_state_task_scope(const char *command_id,EdrEgressTaskScope *out)
       !strcmp(a->command_type,"REFRESH_ATTACK_SURFACE") && a->tenant_id[0] && a->endpoint_id[0] &&
       !strcmp(result_text(contract,"schema"),"edr.command.result-purpose.v1") &&
       !strcmp(result_text(contract,"kind"),"attack_surface") &&
-      result_attack_surface_request(payload,&mask) && result_attack_surface_request(request,&frozen_mask) && mask==frozen_mask &&
+      result_attack_surface_request(payload,command_id,&mask) && result_attack_surface_request(request,command_id,&frozen_mask) && mask==frozen_mask &&
       result_integer(contract,"issued_unix_ms",1,9007199254740991.0,&issued_contract) && issued_contract==(double)issued &&
       issued>0 && inbox.meta.deadline_ms>0 && inbox.meta.deadline_ms<=300000u &&
       issued<=INT64_MAX-(int64_t)inbox.meta.deadline_ms && a->expires_unix_ms>0;
@@ -2158,7 +2158,7 @@ int edr_command_state_task_scope(const char *command_id,EdrEgressTaskScope *out)
     if (!valid) {
       fprintf(stderr, "[attack_surface] durable_scope_invalid contract_kind=%d request_valid=%d frozen_valid=%d masks_match=%d issued_match=%d deadline_valid=%d\n",
           !strcmp(result_text(contract,"kind"),"attack_surface"),
-          result_attack_surface_request(payload,NULL), result_attack_surface_request(request,NULL),
+          result_attack_surface_request(payload,command_id,NULL), result_attack_surface_request(request,command_id,NULL),
           mask == frozen_mask, issued_contract == (double)issued,
           inbox.meta.deadline_ms > 0 && inbox.meta.deadline_ms <= 300000u);
     }

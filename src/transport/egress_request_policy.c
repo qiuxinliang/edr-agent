@@ -191,6 +191,7 @@ static const HealthField health_fields[] = {
   N("event_bus.ordinary_reserve_rejected"), N("event_bus.p0_reserve_rejected"),
   N("event_bus.pushed"), N("event_bus.dropped"), N("event_bus.high_water_hits"),
   N("resource.cpu_budget_percent"), N("resource.memory_budget_mb"),
+  {"engine_health.resource.cgroup_cpu_millicores", H_UINT}, N("resource.cgroup_memory_bytes"),
   N("resource.behavior_infer_per_min"), N("resource.pmfe_scans_per_min"),
   N("resource.cpu_percent"), N("resource.cpu_percent_x100"),
   N("resource.cpu_avg_10s_x100"), N("resource.cpu_avg_60s_x100"),
@@ -681,7 +682,7 @@ static int capability_field(const char *path, HealthType *type) {
     "rtq_registry", "rtq_eventlog", "yara_scan", "memory_dump", "targeted_forensic", "targeted_forensic_file",
     "targeted_forensic_process", "targeted_forensic_registry", "targeted_forensic_memory", "agent_update_v1",
     "endpoint_lifecycle_v1", "endpoint_uninstall_attestation_v1", "velociraptor_query", "result_delivery_renewal",
-    "parent_context_query_v1", "listener_summary_v1", "attack_surface_task_v1", "containment_observation_v2",
+    "parent_context_query_v1", "listener_summary_v1", "attack_surface_task_v1", "attack_surface_schedule_v1", "containment_observation_v2",
     EDR_ALERT_WINDOW_COMMAND, EDR_ORDINARY_HISTORY_COMMAND, EDR_P0_SCRIPT_ONLY_CAPABILITY,
     "alert_file_metadata_v1", "collect_case_original_v1"};
   const char *p = NULL;
@@ -714,7 +715,8 @@ static int capability_field(const char *path, HealthType *type) {
          !strcmp(dot, "p0_script_post_v1"))))) {
     *type = H_BOOL; return 1;
   }
-  if (names == commands && (!strcmp(name, "parent_context_query_v1") || !strcmp(name, "listener_summary_v1") || !strcmp(name, "attack_surface_task_v1") || edr_is_private_window_command(name) ||
+  if (names == commands && (!strcmp(name, "parent_context_query_v1") || !strcmp(name, "listener_summary_v1") || !strcmp(name, "attack_surface_task_v1") ||
+      !strcmp(name, "attack_surface_schedule_v1") || edr_is_private_window_command(name) ||
       !strcmp(name, EDR_P0_SCRIPT_ONLY_CAPABILITY) ||
       !strcmp(name, "alert_file_metadata_v1") || !strcmp(name, "collect_case_original_v1") ||
       !strcmp(name, "containment_observation_v2")) &&

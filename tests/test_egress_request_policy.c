@@ -1,3 +1,4 @@
+#include "../src/core/cgroup_limits.h"
 #include "edr/egress_request_policy.h"
 #include "edr/agent_update_manifest.h"
 #include "edr/command_result_json.h"
@@ -684,12 +685,16 @@ static void test_capacity_instance_health_projection(void) {
     assert(cJSON_AddStringToObject(cJSON_GetObjectItemCaseSensitive(health, "monitor"), "profile", profiles[i]));
     cJSON *manifest = cJSON_AddObjectToObject(health, "capability_manifest");
     cJSON *commands = cJSON_AddObjectToObject(manifest, "commands");
+    cJSON *scheduled = cJSON_AddObjectToObject(commands, "attack_surface_schedule_v1");
+    assert(cJSON_AddBoolToObject(scheduled, "code_supported", 1));
     cJSON *surface = cJSON_AddObjectToObject(commands, "attack_surface_task_v1");
     assert(cJSON_AddBoolToObject(surface, "code_supported", 1));
     assert(cJSON_AddBoolToObject(surface, "build_supported", 1));
     assert(cJSON_AddBoolToObject(surface, "policy_enabled", i == 0));
     assert(cJSON_AddStringToObject(surface, "runtime_status", i == 0 ? "idle" : "disabled"));
     cJSON *metrics = cJSON_GetObjectItemCaseSensitive(health, "resource");
+    assert(cJSON_AddNumberToObject(metrics, "cgroup_cpu_millicores", 2000));
+    assert(cJSON_AddNumberToObject(metrics, "cgroup_memory_bytes", 536870912));
     assert(cJSON_AddBoolToObject(metrics, "memory_sample_valid", i == 0));
     assert(cJSON_AddBoolToObject(metrics, "thread_sample_valid", i != 0));
     check_health_routes(root, 1);
@@ -1040,6 +1045,20 @@ static void test_evidence_cache_receipt(void) {
 }
 
 int main(void) {
+#ifdef __linux__
+  char limits[128];
+  edr_cgroup_format_limits(limits, "200000 100000\n", "536870912\n");
+  assert(!strcmp(limits, "\"cgroup_cpu_millicores\":2000,\"cgroup_memory_bytes\":536870912,"));
+  edr_cgroup_format_limits(limits, "50000 100000", "max");
+  assert(!strcmp(limits, "\"cgroup_cpu_millicores\":500,"));
+  edr_cgroup_format_limits(limits, "max 100000", "max");
+  assert(!limits[0]);
+  edr_cgroup_format_limits(limits, "100 0", "23x");
+  assert(!limits[0]);
+  edr_cgroup_format_limits(limits, "999999999999999999999999 12", "-1");
+  assert(!limits[0]);
+#endif
+
   test_evidence_cache_receipt();
   test_exact_original_preflight();
   test_forensic_artifact_preflight();

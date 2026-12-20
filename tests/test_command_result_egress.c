@@ -1330,6 +1330,20 @@ int main(int argc, char **argv) {
   if (surface.issued_at_unix_ms % 1000 == 0) surface.issued_at_unix_ms--;
 
   surface.deadline_ms=300000;
+  const char *scheduled_request="{\"reason\":\"scheduled Linux inventory\",\"schema_version\":1,\"scope\":\"linux_surface_schedule_v1\",\"collection_mask\":511}";
+  EdrSoarCommandMeta scheduled=surface;
+  CHECK(edr_command_result_bind_contract(&scheduled.result_authorization,(const uint8_t*)scheduled_request,strlen(scheduled_request),scheduled.issued_at_unix_ms)!=0);
+  strcpy(scheduled.result_authorization.command_id,"cmd_asched_test");
+  CHECK(edr_command_result_bind_contract(&scheduled.result_authorization,(const uint8_t*)surface_request,strlen(surface_request),scheduled.issued_at_unix_ms)!=0);
+#ifdef __linux__
+  CHECK(edr_command_result_bind_contract(&scheduled.result_authorization,(const uint8_t*)scheduled_request,strlen(scheduled_request),scheduled.issued_at_unix_ms)==0);
+  CHECK(edr_command_state_store_inbox("cmd_asched_test","REFRESH_ATTACK_SURFACE",(const uint8_t*)scheduled_request,strlen(scheduled_request),&scheduled)==0);
+  EdrEgressTaskScope scheduled_scope;
+  CHECK(edr_command_state_task_scope("cmd_asched_test",&scheduled_scope)==0 && scheduled_scope.collection_mask==511);
+  edr_command_state_delete_inbox("cmd_asched_test");
+#else
+  CHECK(edr_command_result_bind_contract(&scheduled.result_authorization,(const uint8_t*)scheduled_request,strlen(scheduled_request),scheduled.issued_at_unix_ms)!=0);
+#endif
   CHECK(edr_command_result_bind_contract(&surface.result_authorization,(const uint8_t*)surface_request,strlen(surface_request),surface.issued_at_unix_ms)==0);
   CHECK(edr_command_state_store_inbox("cmd-surface","REFRESH_ATTACK_SURFACE",(const uint8_t*)surface_request,strlen(surface_request),&surface)==0);
   EdrEgressTaskScope surface_scope;

@@ -15,6 +15,7 @@
 #include "edr/response.h"
 #include "edr/preprocess.h"
 #include "edr/resource.h"
+#include "cgroup_limits.h"
 #include "edr/heartbeat.h"
 #include "edr/edr_log.h"
 #include "edr/periodic_schedule.h"
@@ -1812,7 +1813,7 @@ static int edr_agent_capability_manifest_json(const EdrAgent *agent,
                          (command_enabled_env && command_enabled_env[0] == '1') ||
                          (command_dangerous_env && command_dangerous_env[0] == '1');
   const int response_command_build = windows_native || inventory_native;
-  char response_command_capability[2048];
+  char response_command_capability[2304];
   if (edr_response_capability_manifest_json(response_command_build, dangerous_policy,
                                             response_command_capability,
                                             sizeof(response_command_capability)) < 0) {
@@ -1841,6 +1842,13 @@ static int edr_agent_capability_manifest_json(const EdrAgent *agent,
              "\"attack_surface_task_v1\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":%s,\"runtime_status\":\"%s\"},",
              enabled ? "true" : "false", enabled ? "idle" : "disabled");
   }
+#ifdef __linux__
+  if (agent && agent->cfg.attack_surface.enabled) {
+    size_t used = strlen(response_command_capability);
+    snprintf(response_command_capability + used, sizeof(response_command_capability) - used,
+      "\"attack_surface_schedule_v1\":{\"code_supported\":true,\"build_supported\":true,\"policy_enabled\":true,\"runtime_status\":\"idle\"},");
+  }
+#endif
   const char *lifecycle_enabled_env = getenv("EDR_LIFECYCLE_MAINTENANCE_ENABLED");
   int lifecycle_policy = windows_native && agent && agent->cfg.command.allow_lifecycle_maintenance;
   if (lifecycle_enabled_env && lifecycle_enabled_env[0] == '1') lifecycle_policy = windows_native;
@@ -2599,6 +2607,8 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
     return;
   }
   *last_health_ns = now;
+  char cgroup_limits[128];
+  edr_cgroup_limits_json(cgroup_limits);
 
   EdrEventBusRejections bus_rejected;
   char bus_rejected_json[EDR_EVENT_BUS_REJECTION_TYPES * 80u + 3u];
@@ -3084,7 +3094,7 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
         "\"capacity\":%u,\"critical_reserve\":%u,"
         "\"lane_workers\":{\"critical\":%u,\"interactive\":%u,\"bulk\":%u,\"scan\":%u},"
         "\"queue_rejected\":%llu}},"
-        "\"resource\":{\"cpu_budget_percent\":%u,\"memory_budget_mb\":%u,"
+        "\"resource\":{%s\"cpu_budget_percent\":%u,\"memory_budget_mb\":%u,"
         "\"pmfe_scans_per_min\":%u,"
         "\"cpu_percent\":%u,\"cpu_percent_x100\":%u,"
         "\"cpu_avg_10s_x100\":%u,\"cpu_avg_60s_x100\":%u,"
@@ -3274,7 +3284,7 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
         ceh.lane_worker_count[EDR_COMMAND_LANE_BULK],
         ceh.lane_worker_count[EDR_COMMAND_LANE_SCAN],
         (unsigned long long)ceh.queue_rejected_count,
-        agent->cfg.resource_limit.cpu_limit_percent, agent->cfg.resource_limit.memory_limit_mb,
+        cgroup_limits, agent->cfg.resource_limit.cpu_limit_percent, agent->cfg.resource_limit.memory_limit_mb,
         agent->cfg.resource_limit.pmfe_scans_per_min,
         rs.cpu_percent, rs.cpu_percent_x100, rs.cpu_avg_10s_x100, rs.cpu_avg_60s_x100,
         rs.cpu_max_60s_x100, rs.cpu_p95_60s_x100, rs.cpu_sample_window_ms,
@@ -3801,7 +3811,7 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
       "\"wake_count\":%llu,\"executed_count\":%llu,\"replay_errors\":%llu,"
       "\"queue_rejected\":%llu,\"critical_executed\":%llu,"
       "\"interactive_executed\":%llu,\"bulk_executed\":%llu,\"scan_executed\":%llu}},"
-      "\"resource\":{\"cpu_budget_percent\":%u,\"memory_budget_mb\":%u,"
+      "\"resource\":{%s\"cpu_budget_percent\":%u,\"memory_budget_mb\":%u,"
       "\"ave_infer_per_min\":%u,"
       "\"pmfe_scans_per_min\":%u,\"webshell_scan_mb_per_min\":%u,"
       "\"shellcode_packets_per_sec\":%u,\"low_priority_keep_percent_under_pressure\":%u,"
@@ -4084,7 +4094,7 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
       (unsigned long long)ceh.lane_executed[EDR_COMMAND_LANE_INTERACTIVE],
       (unsigned long long)ceh.lane_executed[EDR_COMMAND_LANE_BULK],
       (unsigned long long)ceh.lane_executed[EDR_COMMAND_LANE_SCAN],
-      agent->cfg.resource_limit.cpu_limit_percent, agent->cfg.resource_limit.memory_limit_mb,
+      cgroup_limits, agent->cfg.resource_limit.cpu_limit_percent, agent->cfg.resource_limit.memory_limit_mb,
       0u,
       agent->cfg.resource_limit.pmfe_scans_per_min,
       agent->cfg.resource_limit.webshell_scan_mb_per_min,
