@@ -2583,6 +2583,14 @@ if(SQLite3_FOUND AND OpenSSL_FOUND)
     ${_runtime_test_agent_source} ${_runtime_test_pmfe_source})
   target_link_libraries(test_alert_window_signed_replay PRIVATE edr_runtime_test_common)
   edr_apply_test_warnings(test_alert_window_signed_replay)
+  # The signed process replay uses synthetic XML and the real storage path.
+  # Exercise it on system SQLite too, independent of the optional rule writer.
+  if((WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux") AND EDR_WITH_INGEST_HTTPS_OPENSSL)
+    add_test(NAME signed_process_script_replay COMMAND ${Python3_EXECUTABLE} -B -c
+      "import os,subprocess,sys,tempfile; d=tempfile.TemporaryDirectory(); subprocess.run([sys.argv[1], '--history-v2-process-post'],cwd=d.name,env={k:v for k,v in os.environ.items() if not k.startswith('EDR_')},check=True)"
+      $<TARGET_FILE:test_alert_window_signed_replay>)
+    set_tests_properties(signed_process_script_replay PROPERTIES TIMEOUT 30)
+  endif()
   if(EDR_WITH_SQLCIPHER)
     add_executable(test_sqlcipher_provider test_sqlcipher_provider.c)
     target_link_libraries(test_sqlcipher_provider PRIVATE SQLite3::SQLite3)

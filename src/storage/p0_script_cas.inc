@@ -58,21 +58,23 @@ static int p0_cas_generation_budget(const EdrBehaviorRecord *r) {
       "CROSS JOIN p0_script_evidence e ON e.candidate_id=p.candidate_id " \
       "WHERE p.endpoint_id=?1 AND p.tenant_id=?2 AND p.pid=?3 AND p.process_start_key=?4 " \
       "AND p.process_creation_filetime_100ns=?5 GROUP BY 1,2) "
+  /* SQLite before 3.39 rejects HAVING without GROUP BY. A mismatched
+   * reference count must still yield no integer budget, never zero bytes. */
   const char *sql =
       (have_cas && have_post) ?
-          P0_CAS_SCOPE "SELECT sum(refs.n+coalesce(32+length(c.body),0)+coalesce(32+length(pc.body),0)) "
+          P0_CAS_SCOPE "SELECT CASE WHEN count(refs.k)=count(c.key_id) AND count(refs.pk)=count(pc.key_id) "
+          "THEN sum(refs.n+coalesce(32+length(c.body),0)+coalesce(32+length(pc.body),0)) END "
           "FROM refs LEFT JOIN p0_script_cas c ON c.key_id=refs.k "
-          "LEFT JOIN p0_script_post_cas pc ON pc.key_id=refs.pk "
-          "HAVING count(refs.k)=count(c.key_id) AND count(refs.pk)=count(pc.key_id)" :
+          "LEFT JOIN p0_script_post_cas pc ON pc.key_id=refs.pk" :
       have_cas ?
-          P0_CAS_SCOPE "SELECT sum(refs.n+coalesce(32+length(c.body),0)) "
-          "FROM refs LEFT JOIN p0_script_cas c ON c.key_id=refs.k "
-          "HAVING count(refs.k)=count(c.key_id) AND count(refs.pk)=0" :
+          P0_CAS_SCOPE "SELECT CASE WHEN count(refs.k)=count(c.key_id) AND count(refs.pk)=0 "
+          "THEN sum(refs.n+coalesce(32+length(c.body),0)) END "
+          "FROM refs LEFT JOIN p0_script_cas c ON c.key_id=refs.k" :
       have_post ?
-          P0_CAS_SCOPE "SELECT sum(refs.n+coalesce(32+length(pc.body),0)) "
-          "FROM refs LEFT JOIN p0_script_post_cas pc ON pc.key_id=refs.pk "
-          "HAVING count(refs.k)=0 AND count(refs.pk)=count(pc.key_id)" :
-          P0_CAS_SCOPE "SELECT sum(n) FROM refs HAVING count(k)=0 AND count(pk)=0";
+          P0_CAS_SCOPE "SELECT CASE WHEN count(refs.k)=0 AND count(refs.pk)=count(pc.key_id) "
+          "THEN sum(refs.n+coalesce(32+length(pc.body),0)) END "
+          "FROM refs LEFT JOIN p0_script_post_cas pc ON pc.key_id=refs.pk" :
+          P0_CAS_SCOPE "SELECT CASE WHEN count(k)=0 AND count(pk)=0 THEN sum(n) END FROM refs";
 #undef P0_CAS_SCOPE
   sqlite3_stmt *st = NULL;
   char start[32], birth[32];

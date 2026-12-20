@@ -48,6 +48,12 @@ static void control_ack_mark_pending_snapshot_stale(void);
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <winreg.h>
+#ifdef EDR_HAVE_CURL_HTTP2
+#ifndef SECURITY_WIN32
+#define SECURITY_WIN32
+#endif
+#include <sspi.h>
+#endif
 #else
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -4441,28 +4447,45 @@ static int curl_h2_allowed_for_url(const char *url) {
   return 1;
 }
 
-/* Strict uploads must not put even request headers on a downgraded connection.
- * Older Linux libcurl may still offer HTTP/1.1 with PRIOR_KNOWLEDGE. Only the
- * OpenSSL build can verify the selected ALPN before the HTTP request. */
-#if defined(__linux__) && defined(EDR_HAVE_OPENSSL_HTTP) && LIBCURL_VERSION_NUM >= 0x075000
+/* Validate the negotiated protocol before sending any scoped upload data.
+ * Schannel may send the HTTP/2 preface without ALPN under PRIOR_KNOWLEDGE.
+ * Older Linux curl may offer HTTP/1.1 even with that option. */
+#if LIBCURL_VERSION_NUM >= 0x075000 && \
+    ((defined(__linux__) && defined(EDR_HAVE_OPENSSL_HTTP)) || \
+     (defined(_WIN32) && defined(SECPKG_ATTR_APPLICATION_PROTOCOL)))
 #define EDR_HAVE_UPLOAD_ALPN_CHECK 1
 static int upload_check_h2(void *handle, char *peer, char *local, int port, int local_port) {
   (void)peer; (void)local; (void)port; (void)local_port;
   struct curl_tlssessioninfo *tls = NULL;
   if (curl_easy_getinfo((CURL *)handle, CURLINFO_TLS_SSL_PTR, &tls) != CURLE_OK ||
-      !tls || tls->backend != CURLSSLBACKEND_OPENSSL || !tls->internals)
+      !tls || !tls->internals) return CURL_PREREQFUNC_ABORT;
+#ifdef _WIN32
+  SecPkgContext_ApplicationProtocol selected = {0};
+  if (tls->backend != CURLSSLBACKEND_SCHANNEL ||
+      QueryContextAttributesW((CtxtHandle *)tls->internals, SECPKG_ATTR_APPLICATION_PROTOCOL,
+                              &selected) != SEC_E_OK ||
+      selected.ProtoNegoStatus != SecApplicationProtocolNegotiationStatus_Success ||
+      selected.ProtoNegoExt != SecApplicationProtocolNegotiationExt_ALPN)
     return CURL_PREREQFUNC_ABORT;
+  const unsigned char *protocol = selected.ProtocolId;
+  unsigned int len = selected.ProtocolIdSize;
+#else
+  if (tls->backend != CURLSSLBACKEND_OPENSSL) return CURL_PREREQFUNC_ABORT;
   const unsigned char *protocol = NULL;
   unsigned int len = 0;
   SSL_get0_alpn_selected((SSL *)tls->internals, &protocol, &len);
+#endif
   return protocol && len == 2 && !memcmp(protocol, "h2", 2) ? CURL_PREREQFUNC_OK : CURL_PREREQFUNC_ABORT;
 }
 #endif
 
 static int forensic_h2_supported(const curl_version_info_data *version) {
   if (!version) return 0;
+#if defined(_WIN32) && !defined(EDR_HAVE_UPLOAD_ALPN_CHECK)
+  if (curl_ssl_backend_is_schannel()) return 0;
+#endif
   if (version->version_num >= 0x080a00) return 1;
-#ifdef EDR_HAVE_UPLOAD_ALPN_CHECK
+#if defined(__linux__) && defined(EDR_HAVE_UPLOAD_ALPN_CHECK)
   return version->version_num >= 0x075000 && version->ssl_version &&
          !strncmp(version->ssl_version, "OpenSSL/", 8);
 #else
@@ -4472,14 +4495,20 @@ static int forensic_h2_supported(const curl_version_info_data *version) {
 
 static int require_upload_h2(CURL *curl, const char *url) {
   const curl_version_info_data *version = curl_version_info(CURLVERSION_NOW);
-  if (version && version->version_num >= 0x080a00)
-    return curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE) == CURLE_OK;
+  if (!forensic_h2_supported(version)) return 0;
+  if (version->version_num >= 0x080a00) {
+    /* Keep the h2-only offer. Schannel must also confirm that the peer
+     * selected it, even when the peer omitted ALPN altogether. */
+    if (curl_easy_setopt(curl, CURLOPT_HTTP_VERSION,
+                         (long)CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE) != CURLE_OK) return 0;
+    if (!curl_ssl_backend_is_schannel()) return 1;
+  } else if (!str_ends_with_ci(url, "/ingest/upload-file")) {
+    return 0;
+  }
 #ifdef EDR_HAVE_UPLOAD_ALPN_CHECK
-  return str_ends_with_ci(url, "/ingest/upload-file") && forensic_h2_supported(version) &&
-         curl_easy_setopt(curl, CURLOPT_PREREQFUNCTION, upload_check_h2) == CURLE_OK &&
+  return curl_easy_setopt(curl, CURLOPT_PREREQFUNCTION, upload_check_h2) == CURLE_OK &&
          curl_easy_setopt(curl, CURLOPT_PREREQDATA, curl) == CURLE_OK;
 #else
-  (void)url;
   return 0;
 #endif
 }
@@ -6789,7 +6818,7 @@ static int case_original_h2_ready(void) {
 #ifdef EDR_HAVE_CURL_HTTP2
   char url[1400];
   const curl_version_info_data *version = curl_version_info(CURLVERSION_NOW);
-  return version && version->version_num >= 0x080a00 &&
+  return forensic_h2_supported(version) && version->version_num >= 0x080a00 &&
       build_suffix_url(url, sizeof(url), "ingest/upload-case-original") &&
       curl_h2_allowed_for_url(url) &&
       (curl_ssl_backend_is_schannel() ? schannel_store_mtls_configured()

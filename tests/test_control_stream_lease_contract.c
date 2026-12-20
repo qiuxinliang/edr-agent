@@ -45,6 +45,20 @@ static unsigned count_occurrences(const char *haystack, const char *needle) {
   return count;
 }
 
+/* The control stream must negotiate via ALPN. Only the scoped upload
+ * helper may request h2 exclusively. Match the option across line breaks. */
+static int prior_knowledge_is_upload_only(const char *source) {
+  const char *option = "CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE";
+  const char *begin = strstr(source, "static int require_upload_h2(");
+  const char *end = begin ? strstr(begin, "\n}") : NULL;
+  const char *use = strstr(source, option);
+  const char *check = begin ? strstr(begin, "CURLOPT_PREREQFUNCTION, upload_check_h2") : NULL;
+  return begin && end && use && begin < use && use < end &&
+         count_occurrences(source, option) == 1 && check && check < end &&
+         contains(source, "SECPKG_ATTR_APPLICATION_PROTOCOL") &&
+         contains(source, "SecApplicationProtocolNegotiationExt_ALPN");
+}
+
 int main(void) {
   const char *root = getenv("EDR_SOURCE_DIR");
   if (!root || !root[0]) root = ".";
@@ -84,7 +98,7 @@ int main(void) {
       contains(source, "ctx.require_h2 = 1") &&
       contains(source, "CURLOPT_HEADERFUNCTION, curl_stream_header_cb") &&
       contains(source, "CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_2TLS") &&
-      !contains(source, "CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE") &&
+      prior_knowledge_is_upload_only(source) &&
       contains(cmake, "resources/FDSensor.rc") &&
       contains(cmake, "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/resources/FDSensor.manifest") &&
       contains(manifest, "{4f476546-937d-4f00-9c1b-e235127d47f6}") &&
