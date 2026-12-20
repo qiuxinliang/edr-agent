@@ -437,7 +437,10 @@ static int adwin_and_pht_check_drift(EdrLocalBaselineEngine *eng, double z) {
   eng->last_adwin_delta = max_diff;
   eng->adwin_threshold = best_cut;
 
-  int pht_hit = (eng->pht_n >= 20u && pht_stat > 2.5) ? 1 : 0;
+  /* Require sustained positive shift (40 obs, stat > 4.0) so a short burst
+   * of ~15 newly-seen signed benign processes post-warmup does not falsely
+   * freeze learning, while hard-IOA bursts still trip within ~6 events once active. */
+  int pht_hit = (eng->pht_n >= 40u && pht_stat > 4.0) ? 1 : 0;
   if (adwin_hit && pht_hit) {
     snprintf(eng->last_drift_reason, sizeof(eng->last_drift_reason), "%s", "adwin+pht");
   } else if (adwin_hit) {

@@ -1900,11 +1900,17 @@ size_t edr_local_baseline_runtime_tick(int64_t now_ns) {
     int64_t elapsed = frozen.frozen_since_ns > 0 && frozen.last_event_ns > frozen.frozen_since_ns
                           ? frozen.last_event_ns - frozen.frozen_since_ns : 0;
     fprintf(stderr, "[local_baseline][frozen] streak=%u elapsed_event_s=%lld "
+                    "matured=%llu drift=%s(pht=%.2f,adwin=%.2f/%.2f) "
                     "reset_hard_ioa=%llu "
                     "reset_untrusted=%llu(nopath=%llu,rev=%llu,unsig=%llu,pend=%llu,last=%s/t%u/r%u) "
                     "reset_score=%llu(tot=%llu,hst=%llu,heur=%llu,last=%s/t%u/h=%.2f/s=%.2f/tot=%.2f) "
                     "reset_alert=%llu\n",
             (unsigned)frozen.frozen_clean_streak, (long long)(elapsed / 1000000000LL),
+            (unsigned long long)frozen.matured_count,
+            frozen.last_drift_reason[0] ? frozen.last_drift_reason : "none",
+            (double)frozen.last_pht_stat,
+            (double)frozen.last_adwin_delta,
+            (double)frozen.adwin_threshold,
             (unsigned long long)frozen.reset_hard_ioa,
             (unsigned long long)frozen.reset_untrusted,
             (unsigned long long)reset_diag.untrusted_missing_path,

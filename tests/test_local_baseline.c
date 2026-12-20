@@ -402,6 +402,55 @@ static void test_cold_start_frozen_recovery(void) {
   edr_local_baseline_destroy(eng);
 }
 
+static void test_pht_benign_burst_vs_attack_drift(void) {
+  EdrLocalBaselineEngine *eng = edr_local_baseline_create(77);
+  assert(eng != NULL);
+  int64_t t0 = 1768000000LL * 1000000000LL;
+  EdrBaselineObservation obs;
+  EdrBaselineVerdict v;
+
+  /* Warm up past 512 matured samples with repeated benign signed traffic. */
+  for (int i = 0; i < 560; i++) {
+    memset(&obs, 0, sizeof(obs));
+    obs.event_ns = t0 + (int64_t)i * 1000000LL;
+    obs.parent_family_hash = 0x1001ULL;
+    obs.child_family_hash = 0x2001ULL + (uint64_t)(i % 4);
+    obs.cms_keys[EDR_CMS_CH_PROCESS_PATH] = obs.child_family_hash;
+    obs.cms_present[EDR_CMS_CH_PROCESS_PATH] = 1u;
+    obs.signer_trusted = 1u;
+    obs.static_heur_score = 0.03f;
+    edr_local_baseline_evaluate(eng, &obs, &v);
+  }
+  assert(edr_local_baseline_matured_samples(eng) >= 512u);
+  assert(edr_local_baseline_get_state(eng) == EDR_BASELINE_STATE_ADAPTIVE_ACTIVE);
+
+  /* A short burst of 15 unseen signed benign processes (~0.39) must not freeze. */
+  for (int i = 0; i < 15; i++) {
+    memset(&obs, 0, sizeof(obs));
+    obs.event_ns = t0 + 1000LL * 1000000000LL + (int64_t)i * 1000000LL;
+    obs.parent_family_hash = 0x33330000ULL + (uint64_t)i;
+    obs.child_family_hash = 0x44440000ULL + (uint64_t)i;
+    obs.cms_keys[EDR_CMS_CH_PROCESS_PATH] = obs.child_family_hash;
+    obs.cms_present[EDR_CMS_CH_PROCESS_PATH] = 1u;
+    obs.signer_trusted = 1u;
+    obs.static_heur_score = 0.03f;
+    edr_local_baseline_evaluate(eng, &obs, &v);
+  }
+  assert(edr_local_baseline_get_state(eng) == EDR_BASELINE_STATE_ADAPTIVE_ACTIVE);
+
+  /* Sustained hard_ioa burst must still trip drift and freeze learning. */
+  for (int i = 0; i < 15; i++) {
+    memset(&obs, 0, sizeof(obs));
+    obs.event_ns = t0 + 2000LL * 1000000000LL + (int64_t)i * 1000000LL;
+    obs.signer_trusted = 1u;
+    obs.hard_ioa_score = 0.85f;
+    edr_local_baseline_evaluate(eng, &obs, &v);
+  }
+  assert(edr_local_baseline_get_state(eng) == EDR_BASELINE_STATE_FROZEN_SUSPICIOUS_DRIFT);
+
+  edr_local_baseline_destroy(eng);
+}
+
 static void test_process_entities_and_launch_counts(void) {
   EdrBehaviorRecord r = {0};
   EdrBaselineObservation o = {0};
@@ -572,6 +621,7 @@ int main(void) {
   test_bootstrap_once_and_staging_capacity();
   test_steady_state_staging_and_missing_parent_markov();
   test_cold_start_frozen_recovery();
+  test_pht_benign_burst_vs_attack_drift();
   printf("test_local_baseline: ALL PASS\n");
   return 0;
 }
