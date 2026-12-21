@@ -633,6 +633,11 @@ static int edr_agent_run_main(const char *config) {
                 epath ? epath : "", st.last_error[0] ? st.last_error : "unknown");
       }
     }
+#if defined(__linux__) && defined(EDR_HAVE_SQLITE)
+    else if (ac) {
+      edr_local_evidence_bind_resolver(ac->agent.tenant_id, ac->agent.endpoint_id);
+    }
+#endif
     {
       EdrEvidenceCacheStatus b_st;
       edr_local_evidence_cache_get_status(&b_st);

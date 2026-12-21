@@ -347,6 +347,9 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
                                               uint32_t recent_hours,
                                               uint32_t selected_hours);
 void edr_local_evidence_cache_close(void);
+#if defined(__linux__) && defined(EDR_HAVE_SQLITE)
+void edr_local_evidence_bind_resolver(const char *tenant, const char *endpoint);
+#endif
 
 /* Existing bounded artifacts partition owns immutable original/result wire,
  * exact endpoint/tenant/process-generation and the scan lifecycle. All saves

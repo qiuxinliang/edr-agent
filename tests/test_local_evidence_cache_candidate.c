@@ -57,6 +57,9 @@ static void test_unsetenv(const char *name) { assert(unsetenv(name) == 0); }
 #if defined(EDR_HAVE_SQLITE)
 #include <sqlite3.h>
 #include "../src/storage/evidence_context_store.h"
+#ifdef __linux__
+#include "../src/storage/local_resolver_log.h"
+#endif
 #ifdef EDR_RETENTION_SYNC_ATTRIBUTION
 #define RETENTION_SYNC_PROBE_IMPLEMENTATION
 #include "retention_sync_probe.h"
@@ -9109,6 +9112,113 @@ static void *authorized_query_pin_holder(void *unused) {
 #endif
   (void)unused; edr_local_evidence_cache_test_hold_mutex(200u); return 0;
 }
+
+#if defined(__linux__)
+static void test_scoped_resolver_lines(void) {
+  char domain[254];
+  int64_t timestamp;
+  struct tm tm = {.tm_year=126, .tm_mon=11, .tm_mday=21, .tm_hour=9, .tm_min=15, .tm_sec=59, .tm_isdst=-1};
+  time_t now = mktime(&tm);
+  assert(now > 0);
+  assert(resolver_query_line("Dec 21 09:15:58 dnsmasq[75]: query[A] lab.example.test from 127.0.0.1",
+                             now, domain, &timestamp));
+  assert(!strcmp(domain,"lab.example.test") && timestamp == ((int64_t)now-1)*INT64_C(1000000000));
+  assert(resolver_query_line("Dec 21 09:15:59 dnsmasq[77]: query[AAAA] ipv6.example.test from ::1",
+                             now, domain, &timestamp));
+  const char *invalid[] = {
+    "Dec 21 09:15:58 dnsmasq[75]: reply sample is 127.0.0.1",
+    "Dec 21 09:15:58 dnsmasq[75]: forwarded sample to 127.0.0.1",
+    "Dec 21 09:15:58 dnsmasq[75]: query[A] sample from 192.0.2.4",
+    "Dec 21 09:15:58 dnsmasq[75]: query[A] sample from 127.0.0.1 extra",
+    "Dec 21 09:15:58 dnsmasq[75]: query[A] sample..test from 127.0.0.1",
+    "Dec 21 09:15:58 other[75]: query[A] bad.test from 127.0.0.1",
+    "Dec 21 09:16:00 dnsmasq[75]: query[A] future from 127.0.0.1",
+    "Dec 32 09:15:58 dnsmasq[75]: query[A] invalid from ::1",
+  };
+  for (size_t i=0; i<sizeof(invalid)/sizeof(invalid[0]); ++i)
+    assert(!resolver_query_line(invalid[i],now,domain,&timestamp));
+}
+
+static void test_scoped_inotify_file_recall(void) {
+  const int64_t now=INT64_C(1700000000612000000);
+  char path[512], queue_path[512], out[12000];
+  EdrSoarCommandMeta meta={0};
+  meta.issued_at_unix_ms=now/1000000LL; meta.deadline_ms=60000;
+  EdrCommandResultAuthorization *a=&meta.result_authorization;
+  snprintf(a->command_id,sizeof(a->command_id),"files");
+  snprintf(a->command_type,sizeof(a->command_type),"rtq_query");
+  snprintf(a->tenant_id,sizeof(a->tenant_id),"retention-tenant");
+  snprintf(a->endpoint_id,sizeof(a->endpoint_id),"retention-endpoint");
+  a->expires_unix_ms=meta.issued_at_unix_ms+86400000LL;
+  snprintf(a->content_contract,sizeof(a->content_contract),
+      "{\"schema\":\"edr.command.result-purpose.v1\",\"kind\":\"cached_rtq\",\"max_bytes\":16383,\"max_rows\":50,\"window_s\":600,\"issued_unix_ms\":%lld,\"event_type\":11,\"request\":{\"event_type\":\"file\",\"time_window_s\":600,\"limit\":50}}",(long long)meta.issued_at_unix_ms);
+  assert(make_test_sqlite_path(path,sizeof(path))==0);
+  assert(make_test_sqlite_path(queue_path,sizeof(queue_path))==0);
+  edr_storage_queue_configure(16,1); assert(edr_storage_queue_open(queue_path)==EDR_OK);
+  edr_local_evidence_cache_test_set_now_unix_ns(now);
+  assert(edr_local_evidence_cache_open_with_policy(path,16,1,4)==0);
+  EdrEventSlot slot={0};
+  slot.timestamp_ns=now-1000000; slot.type=EDR_EVENT_FILE_WRITE;
+  slot.priority=1;slot.is_linux_inotify_object=1;
+  slot.size=(uint32_t)snprintf((char *)slot.data,sizeof(slot.data),"ETW1\nprov=inotify\nfile=/tmp/marks/receipt-probe.txt\n");
+  EdrBehaviorRecord r;
+  edr_behavior_from_slot(&slot,&r);
+  assert(r.pid==0 && r.is_linux_inotify_object && !strcmp(r.file_path,"/tmp/marks/receipt-probe.txt"));
+  snprintf(r.tenant_id,sizeof(r.tenant_id),"%s",a->tenant_id);
+  snprintf(r.endpoint_id,sizeof(r.endpoint_id),"%s",a->endpoint_id);
+  EdrEvidenceCacheStatus before,after;
+  edr_local_evidence_cache_get_status(&before);
+  edr_local_evidence_cache_record_behavior(&r);
+  edr_local_evidence_cache_get_status(&after);
+  assert(edr_local_evidence_cache_query_authorized_json("files",&meta,out,sizeof(out))==0);
+  assert(after.hot_ring_events==before.hot_ring_events+1 && after.ring_events==before.ring_events);
+  cJSON *root=cJSON_Parse(out), *rows=cJSON_GetObjectItemCaseSensitive(root,"rows");
+  assert(cJSON_GetArraySize(rows)==1);
+  cJSON *row=cJSON_GetArrayItem(rows,0);
+  assert(!strcmp(cJSON_GetObjectItemCaseSensitive(row,"file_path")->valuestring,r.file_path));
+  assert(!cJSON_HasObjectItem(row,"pid") && !cJSON_HasObjectItem(row,"ppid"));
+  assert(!cJSON_GetObjectItemCaseSensitive(row,"process_name")->valuestring[0]);
+  assert(!cJSON_HasObjectItem(row,"cmdline") && !cJSON_HasObjectItem(row,"dns_query"));
+  assert(!strcmp(cJSON_GetObjectItemCaseSensitive(row,"source_completeness")->valuestring,"NOT_EVALUABLE"));
+  cJSON_Delete(root);
+  /* Other scopes, identity filters and expired observations must not match. */
+  EdrCommandResultAuthorization original=*a;
+  snprintf(a->tenant_id,sizeof(a->tenant_id),"other-tenant");
+  assert(!edr_local_evidence_cache_query_authorized_json("files",&meta,out,sizeof(out)) && !strstr(out,"receipt-probe"));
+  *a=original;
+  snprintf(a->endpoint_id,sizeof(a->endpoint_id),"other-endpoint");
+  assert(!edr_local_evidence_cache_query_authorized_json("files",&meta,out,sizeof(out)) && !strstr(out,"receipt-probe"));
+  *a=original;
+  const char *filters[]={"{\"event_type\":\"file\",\"pid\":42}","{\"event_type\":\"dns\"}","{}","{\"event_type\":\"file\",\"file_path\":\"unrelated\"}"};
+  for (size_t i=0;i<sizeof(filters)/sizeof(filters[0]);++i) {
+    snprintf(a->content_contract,sizeof(a->content_contract),
+        "{\"schema\":\"edr.command.result-purpose.v1\",\"kind\":\"cached_rtq\",\"max_bytes\":16383,\"max_rows\":50,\"window_s\":600,\"issued_unix_ms\":%lld,\"event_type\":%d,\"request\":%s}",
+        (long long)meta.issued_at_unix_ms,i==1?22:11,filters[i]);
+    assert(!edr_local_evidence_cache_query_authorized_json("files",&meta,out,sizeof(out)) && !strstr(out,"receipt-probe"));
+  }
+  *a=original;
+  r.event_time_ns=now-INT64_C(601000000000);
+  snprintf(r.file_path,sizeof(r.file_path),"/tmp/stale.txt");
+  edr_local_evidence_cache_record_behavior(&r);
+  r.event_time_ns=now-INT64_C(10000);
+  snprintf(r.file_path,sizeof(r.file_path),"/tmp/too-long-%0300d.txt",1);
+  edr_local_evidence_cache_record_behavior(&r);
+  r.is_linux_inotify_object=0;
+  snprintf(r.file_path,sizeof(r.file_path),"/tmp/not-observed.txt");
+  edr_local_evidence_cache_record_behavior(&r);
+  assert(!edr_local_evidence_cache_query_authorized_json("files",&meta,out,sizeof(out)));
+  assert(!strstr(out,"stale.txt") && !strstr(out,"too-long") && !strstr(out,"not-observed.txt"));
+  assert(strstr(out,"receipt-probe.txt") && strstr(out,"\"partial\":true"));
+  assert(edr_local_evidence_cache_query_authorized_json("files",&meta,out,512)<0);
+  assert(strstr(out,"budget"));
+  edr_local_evidence_cache_close();
+  assert(!edr_local_evidence_cache_open_with_policy(path,16,1,4));
+  assert(!edr_local_evidence_cache_query_authorized_json("files",&meta,out,sizeof(out)) && !strstr(out,"receipt-probe"));
+  edr_local_evidence_cache_close(); cleanup_test_sqlite_path(path);edr_storage_queue_close();cleanup_test_sqlite_path(queue_path);
+  edr_local_evidence_cache_test_set_now_unix_ns(0);
+}
+#endif
+
 
 static void test_authorized_query_scope_and_absence(void) {
   const int64_t now=INT64_C(1700000000612000000);
@@ -23251,6 +23361,10 @@ int main(int argc, char **argv) {
     test_retention_value_benchmark(); return 0;
   }
   if (argc == 2 && strcmp(argv[1], "--value-retention") == 0) {
+#if defined(__linux__)
+    test_scoped_resolver_lines();
+    test_scoped_inotify_file_recall();
+#endif
     test_selected_window_and_command_fact_dependencies();
     test_authorized_query_scope_and_absence();
     test_physical_floor_rejects_evidence_copy();

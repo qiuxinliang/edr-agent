@@ -146,6 +146,7 @@ typedef struct {
   uint8_t used;
   uint8_t registry_name_observation;
   uint8_t runtime_write; /* Only used by the optional pre-context buffer. */
+  uint8_t inotify_write; /* Object-only hot-ring entry, never a writer identity. */
   int64_t event_time_ns;
   uint32_t type;
   uint32_t pid;
@@ -10054,7 +10055,41 @@ static void ordinary_history_record_locked(const EdrBehaviorRecord *r, int64_t t
 static void evidence_crypto_anchor_close_locked(void);
 #endif
 
+#if defined(__linux__) && defined(EDR_HAVE_SQLITE)
+#include "local_resolver_log.h"
+static LocalResolverScope s_resolver;
+
+void edr_local_evidence_bind_resolver(const char *tenant, const char *endpoint) {
+  const char *path = getenv("EDR_RTR_DNSMASQ_LOG");
+  evidence_cache_lock();
+  memset(&s_resolver, 0, sizeof(s_resolver));
+  if (!path || !*path) { evidence_cache_unlock(); return; }
+  if (strcmp(path, "/var/log/dnsmasq.log") || !tenant || !*tenant || !endpoint || !*endpoint ||
+      !strcasecmp(tenant, "auto") || !strcasecmp(endpoint, "auto") ||
+      strlen(tenant) >= sizeof(s_resolver.tenant) || strlen(endpoint) >= sizeof(s_resolver.endpoint)) {
+    evidence_cache_unlock();
+    fprintf(stderr, "[rtr] local resolver scope or log location invalid\n");
+    return;
+  }
+  struct stat info;
+  int fd = resolver_log_open(&info);
+  s_resolver.enabled = 1;
+  copy_s(s_resolver.tenant, sizeof(s_resolver.tenant), tenant);
+  copy_s(s_resolver.endpoint, sizeof(s_resolver.endpoint), endpoint);
+  if (fd >= 0) {
+    resolver_start_at_end(&s_resolver, &info);
+    close(fd);
+  } else {
+    fprintf(stderr, "[rtr] dedicated resolver log not available or untrusted\n");
+  }
+  evidence_cache_unlock();
+}
+#endif
+
 static int evidence_cache_close_locked(void) {
+#if defined(__linux__) && defined(EDR_HAVE_SQLITE)
+  memset(&s_resolver, 0, sizeof(s_resolver));
+#endif
   optional_pre_clear();
   process_flood_reset_locked();
 #ifdef EDR_PENDING_OWNER
@@ -13815,6 +13850,19 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
   if (!store_candidate && !store_context) {
     if (!extra) {
       context_ring_capture(r);
+#if defined(__linux__)
+      /* Inotify cannot name a writer. Only the existing hot-only slot may
+       * supplement a scoped files query, never a durable candidate or an
+       * optional pre-context observation. Do not accept a clipped scope. */
+      if (r->is_linux_inotify_object && r->type == EDR_EVENT_FILE_WRITE &&
+          r->event_time_ns > 0 && !r->pid && !r->ppid && !r->process_name[0] &&
+          !r->exe_path[0] && !r->cmdline[0] && !r->process_start_key &&
+          !r->process_creation_filetime_100ns && r->file_path[0] == '/') {
+        RingSlot *slot = &s_context_ring[(s_context_ring_pos - 1u) % EDR_EVIDENCE_CONTEXT_RING_SLOTS];
+        slot->inotify_write = !strcmp(r->tenant_id, slot->tenant_id) &&
+                              !strcmp(r->endpoint_id, slot->endpoint_id);
+      }
+#endif
 #if defined(EDR_HAVE_SQLITE)
       p0_script_delay_stage_locked(r);
 #endif
@@ -15538,6 +15586,82 @@ done:
 
 #endif
 
+#if defined(__linux__) && defined(EDR_HAVE_SQLITE)
+/* Both supplementary sources describe objects, not process actors.
+ * Charge the actual projected JSON, within the existing signed budget. */
+static int append_object_row(const RtqFilter *filter, const char *source, int64_t ts,
+                             const char *path, const char *domain, cJSON *rows,
+                             size_t envelope, size_t *bytes) {
+  const char *fields[16] = {filter->endpoint_id, "", "", "", path, domain, "", "", "", "",
+                            "", "", "", "NOT_EVALUABLE", "", ""};
+  cJSON *row = authorized_query_row(filter, source, ts, filter->type, 0, 0, fields);
+  if (!row) return -1;
+  cJSON_DeleteItemFromObjectCaseSensitive(row, "pid");
+  cJSON_DeleteItemFromObjectCaseSensitive(row, "ppid");
+  char *encoded = cJSON_PrintUnformatted(row);
+  if (!encoded) { cJSON_Delete(row); return -1; }
+  size_t len = strlen(encoded) + 1;
+  cJSON_free(encoded);
+  if (*bytes > envelope || len > envelope - *bytes) { cJSON_Delete(row); return 0; }
+  if (!cJSON_AddItemToArray(rows, row)) { cJSON_Delete(row); return -1; }
+  *bytes += len;
+  return 1;
+}
+
+/* Bounded supplement for an explicit DNS query. Only complete records from
+ * this registration are eligible. Do not mix with a native DNS result. */
+static int resolver_query_rows(const EdrCommandResultAuthorization *a, const RtqFilter *f,
+                               EvidenceQueryDeadline *deadline, cJSON *rows, size_t envelope,
+                               size_t *bytes, unsigned *scanned, unsigned *returned, int *partial) {
+  if (!s_resolver.enabled || strcmp(s_resolver.tenant, a->tenant_id) ||
+      strcmp(s_resolver.endpoint, a->endpoint_id)) return 0;
+  struct stat st;
+  int fd = resolver_log_open(&st);
+  if (fd < 0) { *partial = 1; return 0; }
+  if (!s_resolver.since || s_resolver.inode != st.st_ino || s_resolver.device != st.st_dev || st.st_size < s_resolver.start) {
+    resolver_start_at_end(&s_resolver, &st);
+    close(fd); *partial = 1; return 0;
+  }
+  enum { MAX_TAIL = 65536 };
+  off_t start = s_resolver.start;
+  if (st.st_size - start > MAX_TAIL) { start = st.st_size - MAX_TAIL; *partial = 1; }
+  size_t n = (size_t)(st.st_size-start);
+  if (!n) { close(fd); return 0; }
+  char *buf = malloc(n+1);
+  if (!buf) { close(fd); return -1; }
+  /* An EOF saved at bind time and a bounded tail can both split a line. */
+  char previous = 0;
+  int boundary = start == 0 || (pread(fd, &previous, 1, start-1) == 1 && previous == '\n');
+  ssize_t got = pread(fd, buf, n, start);
+  close(fd);
+  if (got != (ssize_t)n) { free(buf); *partial = 1; return 0; }
+  int rc = 0;
+  time_t now = time(NULL);
+  if (buf[n-1] != '\n') *partial = 1;
+  while (n && buf[n-1] != '\n') --n;
+  while (n) {
+    if (authorized_query_interrupted(deadline)) { rc = -2; break; }
+    size_t end = --n;
+    buf[end] = '\0';
+    while (n && buf[n-1] != '\n') --n;
+    if (!n && !boundary) { *partial = 1; break; }
+    ++*scanned;
+    if (end-n > 512 || memchr(buf+n, 0, end-n)) { *partial = 1; continue; }
+    int64_t ts;
+    char domain[254];
+    if (!resolver_query_line(buf+n, now, domain, &ts) ||
+        ts/INT64_C(1000000000) < s_resolver.since || ts < f->from_ns || ts > f->until_ns) continue;
+    if (*returned >= f->limit) { *partial = 1; break; }
+    int added = append_object_row(f, "dnsmasq", ts, "", domain, rows, envelope, bytes);
+    if (added < 0) { rc = -1; break; }
+    if (!added) { *partial = 1; rc = 1; break; }
+    ++*returned;
+  }
+  free(buf);
+  return rc;
+}
+#endif
+
 int edr_local_evidence_cache_query_authorized_json(const char *command_id,
     const EdrSoarCommandMeta *meta, char *out, size_t cap) {
   if (!out || cap < 256u) return -1;
@@ -15575,6 +15699,18 @@ int edr_local_evidence_cache_query_authorized_json(const char *command_id,
       strlen(a->endpoint_id) >= sizeof(filter.endpoint_id)) {
     cJSON_free(request_json); cJSON_Delete(contract); return -1;
   }
+#if defined(__linux__) && defined(EDR_HAVE_SQLITE)
+  int64_t event_type;
+  int include_dns = filter.has_type && filter.type == EDR_EVENT_NET_DNS_QUERY &&
+      !filter.pid && !filter.has_process_start_key && !filter.has_process_creation_filetime_100ns &&
+      !filter.process_name_contains[0] && !filter.process_path_contains[0] && !filter.cmdline_contains[0] &&
+      !filter.file_path_contains[0] && !filter.file_sha256[0] && !filter.file_ext[0] &&
+      !filter.remote_ip[0] && !filter.remote_port && !filter.registry_key_contains[0] &&
+      authorized_query_number(contract, "event_type", EDR_EVENT_NET_DNS_QUERY, EDR_EVENT_NET_DNS_QUERY, &event_type);
+  int include_inotify = filter.has_type && filter.type == EDR_EVENT_FILE_WRITE &&
+      !filter.file_sha256[0] &&
+      authorized_query_number(contract, "event_type", EDR_EVENT_FILE_WRITE, EDR_EVENT_FILE_WRITE, &event_type);
+#endif
   cJSON_free(request_json); cJSON_Delete(contract);
   if (filter.file_sha256[0] && (filter.pid || filter.has_process_start_key || filter.has_process_creation_filetime_100ns ||
       filter.process_name_contains[0] || filter.process_path_contains[0] || filter.cmdline_contains[0] ||
@@ -15592,7 +15728,7 @@ int edr_local_evidence_cache_query_authorized_json(const char *command_id,
     atomic_fetch_add_explicit(&s_query_pin_exhausted,1u,memory_order_relaxed);
     copy_s(out, cap, "evidence query pin capacity exhausted"); return -2;
   }
-  int rc = -1, partial = 0, matched = 0;
+  int rc = -1, partial = 0, matched = 0, missing_dns = 0;
   unsigned scanned = 0, returned = 0;
   size_t encoded_bytes = 1536u; /* bounded recall manifest, metadata and separators */
   cJSON *result = cJSON_CreateObject(), *rows = result ? cJSON_AddArrayToObject(result, "rows") : NULL;
@@ -15621,6 +15757,9 @@ int edr_local_evidence_cache_query_authorized_json(const char *command_id,
       ++scanned;
       if (!rtq_match_common(&filter, r->type, r->pid, r->event_time_ns, r->endpoint_id, r->process_name, "", "", r->file_path,
           r->net_dst, r->net_dport, "", r->generation.process_start_key, r->generation.creation_filetime_100ns)) continue;
+      /* Compact ring slots do not carry a DNS name. Leave the row budget
+       * for the sources that retain it. */
+      if (filter.has_type && filter.type == EDR_EVENT_NET_DNS_QUERY) { missing_dns = 1; continue; }
       char start[32], creation[32], port[16];
       sqlite_u64_decimal(r->generation.process_start_key, start); sqlite_u64_decimal(r->generation.creation_filetime_100ns, creation);
       snprintf(port, sizeof(port), "%u", r->net_dport);
@@ -15749,10 +15888,39 @@ int edr_local_evidence_cache_query_authorized_json(const char *command_id,
     }
     if(queue_result>0) partial=1;
   }
+#ifdef __linux__
+  if (include_dns && !matched) {
+    int result_code = resolver_query_rows(a, &filter, &deadline, rows, envelope, &encoded_bytes, &scanned, &returned, &partial);
+    if (result_code == -2) { copy_s(out, cap, "evidence query deadline reached"); goto finish; }
+    if (result_code < 0) goto allocation_failed;
+    if (returned || result_code == 1) matched = 1;
+  }
+  if (include_inotify) {
+    for (uint32_t i = 0; i < EDR_EVIDENCE_CONTEXT_RING_SLOTS; ++i) {
+      const RingSlot *r = &s_context_ring[(s_context_ring_pos - 1u - i) % EDR_EVIDENCE_CONTEXT_RING_SLOTS];
+      if (!r->used || !r->inotify_write || strcmp(r->tenant_id, a->tenant_id) ||
+          strcmp(r->endpoint_id, a->endpoint_id)) continue;
+      ++scanned;
+      if (authorized_query_interrupted(&deadline)) { copy_s(out, cap, "evidence query deadline reached"); goto finish; }
+      if (!rtq_match_common(&filter, r->type, 0, r->event_time_ns, r->endpoint_id, "", "", "",
+                            r->file_path, "", 0, "", 0, 0) || !path_ext_matches(r->file_path, filter.file_ext)) continue;
+      if (source_field_list_has(r->source_truncated_fields, "source.file_path") ||
+          source_field_list_has(r->source_truncated_fields, "file_path")) { partial = 1; continue; }
+      if (returned >= filter.limit) { partial = 1; break; }
+      matched = 1;
+      int added = append_object_row(&filter, "ring", r->event_time_ns, r->file_path, "",
+                                    rows, envelope, &encoded_bytes);
+      if (added < 0) goto allocation_failed;
+      if (!added) { partial = 1; break; }
+      ++returned;
+    }
+  }
+#endif
 #else
   (void)from_ns; (void)until_ns; (void)scanned; (void)encoded_bytes;
   copy_s(out, cap, "evidence query storage unavailable"); goto finish;
 #endif
+  if (missing_dns) partial = 1;
   if (matched && !returned) { copy_s(out, cap, "evidence query result byte budget exhausted"); goto finish; }
   const char *reason = matched ? "available" :
       until_ns < now_unix_ns()-(int64_t)s_status.selected_retention_hours*3600LL*1000000000LL ?
