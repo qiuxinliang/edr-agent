@@ -40,8 +40,9 @@ class Receiver(http.server.BaseHTTPRequestHandler):
         assert monitor["interval_s"] == 120
         type(self).health_profiles.append(monitor["profile"])
         cache = data["engine_health"]["evidence_cache"]
-        assert set(cache) == {"pressure_active"}
-        assert type(cache["pressure_active"]) is bool
+        expected = {"pressure_active", "capacity_pressure"} if monitor["profile"] == "diagnostic" else {"pressure_active"}
+        assert set(cache) == expected
+        assert all(type(cache[k]) is bool for k in expected)
         type(self).evidence_pressure.append(cache["pressure_active"])
         self.send_response(200)
         reply = b'{"data":{"accepted":true}}'
