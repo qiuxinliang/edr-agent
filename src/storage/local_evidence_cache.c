@@ -406,6 +406,7 @@ static CandidateDedupeSlot s_candidate_dedupe[EDR_EVIDENCE_CANDIDATE_DEDUP_SLOTS
 #define EDR_EVIDENCE_FILE_WRITE_FOLD_SLOTS 64u
 typedef struct {
   uint8_t used;
+  uint32_t event_type;
   uint32_t pid;
   uint64_t process_start_key;
   uint64_t process_creation_filetime_100ns;
@@ -11998,7 +11999,7 @@ static int file_write_candidate_fold_eligible(const EdrBehaviorRecord *r,
                                               EvidenceContextFacts *facts,
                                               char *reason_out, size_t reason_cap) {
   if (reason_out && reason_cap > 0u) reason_out[0] = '\0';
-  if (!r || r->type != EDR_EVENT_FILE_WRITE) return 0;
+  if (!r || (r->type != EDR_EVENT_FILE_WRITE && r->type != EDR_EVENT_FILE_READ)) return 0;
   if (r->pid == 0u || r->process_start_key == 0u ||
       r->process_creation_filetime_100ns == 0u ||
       !r->endpoint_id[0] || !r->tenant_id[0]) {
@@ -12041,7 +12042,8 @@ static int file_write_candidate_fold_match_locked(const EdrBehaviorRecord *r,
         strcmp(s->candidate_id, candidate_id) == 0) {
       return 0;
     }
-    if (s->pid != r->pid ||
+    if (s->event_type != (uint32_t)r->type ||
+        s->pid != r->pid ||
         s->process_start_key != r->process_start_key ||
         s->process_creation_filetime_100ns != r->process_creation_filetime_100ns ||
         s->file_key != file_key ||
@@ -12078,6 +12080,7 @@ static void file_write_candidate_fold_admit_locked(const EdrBehaviorRecord *r,
       continue;
     }
     if (s->used &&
+        s->event_type == (uint32_t)r->type &&
         s->pid == r->pid &&
         s->process_start_key == r->process_start_key &&
         s->process_creation_filetime_100ns == r->process_creation_filetime_100ns &&
@@ -12095,6 +12098,7 @@ static void file_write_candidate_fold_admit_locked(const EdrBehaviorRecord *r,
   }
   memset(target, 0, sizeof(*target));
   target->used = 1u;
+  target->event_type = (uint32_t)r->type;
   target->pid = r->pid;
   target->process_start_key = r->process_start_key;
   target->process_creation_filetime_100ns = r->process_creation_filetime_100ns;
@@ -14515,6 +14519,7 @@ void edr_local_evidence_cache_get_status(EdrEvidenceCacheStatus *out) {
 #endif
   /* This is health degradation, not the ingestion throttle predicate. An
    * opened protected legacy store can remain readable while over capacity. */
+  st.capacity_pressure = capacity_pressure ? 1u : 0u;
   st.pressure_active = (!st.db_open || evidence_cache_pressure_active() ||
                         capacity_pressure) ? 1u : 0u;
   *out = st;
@@ -17453,7 +17458,7 @@ void edr_local_evidence_cache_status_json(char *out, size_t cap) {
            "\"process_cache\":{\"hits\":%llu,\"misses\":%llu,\"evictions\":%llu,\"used\":%u,\"capacity\":%u},"
            "\"identity\":{\"observations_total\":%llu,\"none\":%llu,\"hits\":%llu,\"misses\":%llu,\"enrich_attempts\":%llu,\"upgrades\":%llu,\"stale_rejects\":%llu,\"generation_unknown_rejects\":%llu,\"generation_mismatch_rejects\":%llu,\"generation_unknown_update_rejects\":%llu,\"generation_mismatch_update_rejects\":%llu,\"generation_resets\":%llu,\"late_generation_rejects\":%llu,\"target_4688\":%llu,\"creator_fallback\":%llu,\"token_sid\":%llu},"
            "\"db_budget_dropped\":%llu,\"p0_script_budget_dropped\":%llu,\"process_flood_dropped\":%llu,\"pressure_dropped\":%llu,"
-           "\"pressure_active\":%s,\"lock_observability\":{\"histogram\":\"log2_ns_64\",\"samples\":%llu,\"wait_total_ns\":%llu,\"wait_max_ns\":%llu,\"wait_p95_ns\":%llu,\"wait_p99_ns\":%llu,\"hold_total_ns\":%llu,\"hold_max_ns\":%llu,\"hold_p95_ns\":%llu,\"hold_p99_ns\":%llu},\"ordinary_coalesced\":%llu,"
+           "\"pressure_active\":%s,\"capacity_pressure\":%s,\"lock_observability\":{\"histogram\":\"log2_ns_64\",\"samples\":%llu,\"wait_total_ns\":%llu,\"wait_max_ns\":%llu,\"wait_p95_ns\":%llu,\"wait_p99_ns\":%llu,\"hold_total_ns\":%llu,\"hold_max_ns\":%llu,\"hold_p95_ns\":%llu,\"hold_p99_ns\":%llu},\"ordinary_coalesced\":%llu,"
            "\"aggregate_slots_used\":%u,\"static_bytes\":%llu,"
            "\"capacity\":{\"process_slots\":%u,\"ring_events\":%u,"
            "\"hot_ring_events\":%u,\"context_windows\":%u,\"metrics\":%u,"
@@ -17518,6 +17523,7 @@ void edr_local_evidence_cache_status_json(char *out, size_t cap) {
            (unsigned long long)st.process_flood_dropped,
            (unsigned long long)st.pressure_dropped,
            st.pressure_active ? "true" : "false",
+           st.capacity_pressure ? "true" : "false",
            (unsigned long long)st.mutex_lock_samples,
            (unsigned long long)st.mutex_wait_total_ns,
            (unsigned long long)st.mutex_wait_max_ns,

@@ -253,6 +253,7 @@ typedef struct {
   /* Health-only snapshot: durable store unavailable or resource throttle active.
    * Ingestion admission uses its own predicate, not this field. */
   uint32_t pressure_active;
+  uint32_t capacity_pressure;
   /* Completed module-mutex samples for this process. Wait/hold percentiles
    * are conservative upper bounds from a fixed 64-bucket log2(ns)
    * histogram; every percentile is 0 when there are no completed samples. */

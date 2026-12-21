@@ -2796,10 +2796,12 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
   edr_command_get_delivery_health(&cdh);
   edr_command_executor_get_health(&ceh);
   edr_local_evidence_cache_get_status(&evidence_status);
+  static uint64_t s_health_diag_log_tick = 0u;
+  int emit_health_diag_log = ((s_health_diag_log_tick++ % 10u) == 0u);
   /* Report the writer's own committed byte count, not just the requested
    * mode or file reservation. Keep the remote health contract unchanged. */
   if (evidence_status.ordinary_history_engine_error[0] ||
-      !strcmp(evidence_status.ordinary_history_engine, "dual")) {
+      (emit_health_diag_log && !strcmp(evidence_status.ordinary_history_engine, "dual"))) {
     fprintf(stderr, "[ordinary-history] engine=%.15s open=%d idle=%d segments=%u "
                     "reserved_bytes=%llu committed_bytes=%llu error=%.63s\n",
             evidence_status.ordinary_history_engine,
@@ -2809,7 +2811,7 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
             (unsigned long long)evidence_status.ordinary_history_segment_used,
             evidence_status.ordinary_history_engine_error[0] ? evidence_status.ordinary_history_engine_error : "none");
   }
-  if (evidence_status.db_open && evidence_status.mutex_lock_samples > 0u) {
+  if (emit_health_diag_log && evidence_status.db_open && evidence_status.mutex_lock_samples > 0u) {
     fprintf(stderr,
             "[evidence-cache] lock_observability samples=%llu wait_p95_ns=%llu wait_p99_ns=%llu "
             "wait_max_ns=%llu hold_p95_ns=%llu hold_p99_ns=%llu hold_max_ns=%llu "
@@ -3018,7 +3020,9 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
   if (edr_correlation_enabled()) {
     char corr_json[512];
     if (edr_correlation_status_json(corr_json, sizeof(corr_json)) > 0) {
-      fprintf(stderr, "[correlation] %s\n", corr_json);
+      if (emit_health_diag_log) {
+        fprintf(stderr, "[correlation] %s\n", corr_json);
+      }
       (void)snprintf(corr_health_json, sizeof(corr_health_json), ",\"correlation\":%s", corr_json);
     }
   }

@@ -14,7 +14,7 @@ static inline int edr_evidence_cache_health_json(const EdrEvidenceCacheStatus *s
   out[0] = '\0';
   if (!st || !accounting || !context_sources) return -1;
   int written = snprintf(out, cap,
-        "{\"db_open\":%s,\"storage_format\":%u,\"utilization_bps\":%u,"
+        "{\"db_open\":%s,\"capacity_pressure\":%s,\"storage_format\":%u,\"utilization_bps\":%u,"
         "\"accounting_generation\":%llu,\"candidate_requests\":%llu,\"candidate_reused\":%llu,"
         "\"candidate_admitted\":%llu,\"candidate_rejected\":%llu,"
         "\"context_facts_written\":%llu,\"context_refs_written\":%llu,"
@@ -30,7 +30,8 @@ static inline int edr_evidence_cache_health_json(const EdrEvidenceCacheStatus *s
         "\"context_window_evictions\":%llu,"
         "\"context_window_nominal_ended_replacements\":%llu,"
         "\"context_window_protected_replacements\":%llu,\"context_ref_write_sources\":%s,\"accounting\":%s}",
-        st->db_open ? "true" : "false", st->storage_format, st->db_utilization_bps,
+        st->db_open ? "true" : "false", st->capacity_pressure ? "true" : "false",
+        st->storage_format, st->db_utilization_bps,
         (unsigned long long)st->accounting_generation,
         (unsigned long long)st->candidate_requests,
         (unsigned long long)st->candidate_reused,
