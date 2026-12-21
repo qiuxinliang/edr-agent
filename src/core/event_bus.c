@@ -53,6 +53,10 @@ typedef struct {
 struct EdrEventBus {
   EdrEventBusCell *cells;
   uint32_t cap;
+  uint32_t configured;
+  /* Indices of spill entries in the same FIFO, in enqueue order. */
+  uint32_t spill[EDR_EVENT_BUS_FILE_SPILL_SLOTS];
+  uint32_t spill_head, spill_count;
   uint32_t head;
   uint32_t tail;
   uint32_t count;
@@ -69,25 +73,38 @@ struct EdrEventBus {
   int mu_inited;
 };
 
-EdrEventBus *edr_event_bus_create(uint32_t slot_count) {
-  if (slot_count == 0u) {
+static EdrEventBus *create_windows_bus(uint32_t slot_count, uint32_t spill) {
+  if (slot_count == 0u || slot_count > UINT32_MAX - spill) {
     return NULL;
   }
   EdrEventBus *bus = (EdrEventBus *)calloc(1, sizeof(EdrEventBus));
   if (!bus) {
     return NULL;
   }
-  bus->cells = (EdrEventBusCell *)calloc(slot_count, sizeof(EdrEventBusCell));
+  bus->cells = (EdrEventBusCell *)calloc(slot_count + spill, sizeof(EdrEventBusCell));
   if (!bus->cells) {
     free(bus);
     return NULL;
   }
-  bus->cap = slot_count;
+  bus->configured = slot_count;
+  bus->cap = slot_count + spill;
   bus->p0_reserved = edr_event_bus_p0_reserve_for_capacity(slot_count);
   InitializeCriticalSection(&bus->mu);
   InitializeConditionVariable(&bus->nonempty);
   bus->mu_inited = 1;
   return bus;
+}
+
+EdrEventBus *edr_event_bus_create(uint32_t slot_count) {
+  return create_windows_bus(slot_count, 0);
+}
+
+EdrEventBus *edr_event_bus_create_windows_collector(uint32_t configured_slots) {
+  return create_windows_bus(configured_slots, EDR_EVENT_BUS_FILE_SPILL_SLOTS);
+}
+
+uint32_t edr_event_bus_configured_capacity(const EdrEventBus *bus) {
+  return bus ? bus->configured : 0u;
 }
 
 void edr_event_bus_destroy(EdrEventBus *bus) {
@@ -101,20 +118,17 @@ void edr_event_bus_destroy(EdrEventBus *bus) {
   free(bus);
 }
 
-bool edr_event_bus_try_push(EdrEventBus *bus, const EdrEventSlot *slot) {
+static bool windows_try_push(EdrEventBus *bus, const EdrEventSlot *slot, bool *used_spill) {
+  if (used_spill) *used_spill = false;
   if (!bus || !slot || !bus->mu_inited) {
     return false;
   }
   EnterCriticalSection(&bus->mu);
-  if (!slot->p0_critical &&
-      bus->normal_count >= bus->cap - bus->p0_reserved) {
-    bus->dropped++;
-    bus->ordinary_reserve_rejected++;
-    bus->rejected.ordinary[rejection_type(slot)]++;
-    LeaveCriticalSection(&bus->mu);
-    return false;
-  }
-  if (bus->count >= bus->cap) {
+  const int full = bus->count - bus->spill_count >= bus->configured ||
+      (!slot->p0_critical && bus->normal_count >= bus->configured - bus->p0_reserved);
+  const int spill = full && used_spill && slot->type == EDR_EVENT_FILE_WRITE &&
+      !slot->p0_critical && bus->spill_count < bus->cap - bus->configured;
+  if (full && !spill) {
     bus->dropped++;
     if (slot->p0_critical) {
       bus->p0_reserve_rejected++;
@@ -127,14 +141,19 @@ bool edr_event_bus_try_push(EdrEventBus *bus, const EdrEventSlot *slot) {
     return false;
   }
   int was_empty = bus->count == 0u;
+  if (spill) {
+    bus->spill[(bus->spill_head + bus->spill_count) % EDR_EVENT_BUS_FILE_SPILL_SLOTS] = bus->tail;
+    ++bus->spill_count;
+    *used_spill = true;
+  }
   memcpy(&bus->cells[bus->tail].data, slot, sizeof(EdrEventSlot));
   bus->tail = (bus->tail + 1u) % bus->cap;
   bus->count++;
-  if (!slot->p0_critical) {
+  if (!slot->p0_critical && !spill) {
     bus->normal_count++;
   }
   bus->pushed++;
-  if ((uint64_t)bus->count * 100u >= (uint64_t)bus->cap * 80u) {
+  if ((uint64_t)bus->count * 100u >= (uint64_t)bus->configured * 80u) {
     bus->high_water_hits++;
   }
   if (was_empty) {
@@ -142,6 +161,14 @@ bool edr_event_bus_try_push(EdrEventBus *bus, const EdrEventSlot *slot) {
   }
   LeaveCriticalSection(&bus->mu);
   return true;
+}
+
+bool edr_event_bus_try_push(EdrEventBus *bus, const EdrEventSlot *slot) {
+  return windows_try_push(bus, slot, NULL);
+}
+
+bool edr_event_bus_publish_file(EdrEventBus *bus, const EdrEventSlot *slot, bool *used_spill) {
+  return windows_try_push(bus, slot, used_spill);
 }
 
 bool edr_event_bus_try_pop(EdrEventBus *bus, EdrEventSlot *out_slot) {
@@ -154,11 +181,14 @@ bool edr_event_bus_try_pop(EdrEventBus *bus, EdrEventSlot *out_slot) {
     return false;
   }
   memcpy(out_slot, &bus->cells[bus->head].data, sizeof(EdrEventSlot));
-  bus->head = (bus->head + 1u) % bus->cap;
-  bus->count--;
-  if (!out_slot->p0_critical && bus->normal_count > 0u) {
+  if (bus->spill_count && bus->spill[bus->spill_head] == bus->head) {
+    bus->spill_head = (bus->spill_head + 1u) % EDR_EVENT_BUS_FILE_SPILL_SLOTS;
+    --bus->spill_count;
+  } else if (!out_slot->p0_critical && bus->normal_count > 0u) {
     bus->normal_count--;
   }
+  bus->head = (bus->head + 1u) % bus->cap;
+  bus->count--;
   LeaveCriticalSection(&bus->mu);
   return true;
 }

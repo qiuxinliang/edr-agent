@@ -1679,8 +1679,11 @@ EdrError edr_agent_init(EdrAgent *agent, const char *config_path) {
       edr_agent_register_ave_behavior_callbacks(agent);
     }
   }
-  agent->event_bus =
-      edr_event_bus_create(agent->cfg.collection.max_event_queue_size);
+#ifdef _WIN32
+  agent->event_bus = edr_event_bus_create_windows_collector(agent->cfg.collection.max_event_queue_size);
+#else
+  agent->event_bus = edr_event_bus_create(agent->cfg.collection.max_event_queue_size);
+#endif
   if (!agent->event_bus) {
     AVE_Shutdown();
     edr_resource_shutdown();

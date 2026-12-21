@@ -294,7 +294,12 @@ void edr_self_protect_poll(void) {
   }
 
   if (s_bus && s_cfg && s_cfg->self_protect.event_bus_pressure_warn_pct > 0u) {
+#ifdef _WIN32
+    /* Spill space must not postpone an existing pressure warning. */
+    uint32_t cap = edr_event_bus_configured_capacity(s_bus);
+#else
     uint32_t cap = edr_event_bus_capacity(s_bus);
+#endif
     if (cap > 0u) {
       uint32_t used = edr_event_bus_used_approx(s_bus);
       unsigned pct = (unsigned)(100u * used / cap);

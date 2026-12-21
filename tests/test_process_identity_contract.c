@@ -159,7 +159,7 @@ int main(void) {
   char *admission = slice_between(collector,
                                   "static int edr_collector_should_admit_slot(EdrEventSlot *slot,\n"
                                   "                                          EdrSensorInterestEvent *network_interest,\n"
-                                  "                                          EdrNetworkAdmissionTrace *trace) {",
+                                  "                                          EdrNetworkAdmissionTrace *trace, int *important_write) {",
                                   "static void edr_collector_decode_mapped_event(");
   char *decode = slice_between(collector,
                                "static void edr_collector_decode_mapped_event(PEVENT_RECORD event_record,",
@@ -358,7 +358,11 @@ int main(void) {
                          "engine health must use the cache health serializer");
   ok &= require_contains(agent, "\\\"p0_acceptance\\\":{\\\"evidence_cache\\\":%s}",
                          "basic health must attach the cache health block");
-  ok &= require_contains(cache_health, "\\\"db_open\\\":%s,\\\"storage_format\\\":%u,\\\"utilization_bps\\\":%u",
+  ok &= require_contains(cache_health, "st->db_open ? \"true\" : \"false\", st->capacity_pressure ? \"true\" : \"false\",",
+                         "basic health must bind open and pressure to their original fields");
+  ok &= require_contains(cache_health, "st->storage_format, st->db_utilization_bps,",
+                         "basic health must bind storage format and cache utilization");
+  ok &= require_contains(cache_health, "\\\"db_open\\\":%s,\\\"capacity_pressure\\\":%s,\\\"storage_format\\\":%u,\\\"utilization_bps\\\":%u",
                          "basic health must expose evidence-cache utilization");
   ok &= require_contains(cache_health, "\\\"maintenance\\\":{\\\"state\\\":%u,\\\"pending\\\":%s,\\\"runs\\\":%llu",
                          "basic health must expose evidence-cache maintenance counters");

@@ -96,6 +96,27 @@ static atomic_uint_fast64_t s_worker_completed_loops;
 static atomic_uint_fast64_t s_worker_completed_slots;
 
 static EdrEventBus *s_bus;
+#ifdef _WIN32
+/* Publish a bus only while the worker owns it. Never wait for a query on
+ * the collector or the cache lock; shutdown only joins a short snapshot. */
+static SRWLOCK s_progress_lock = SRWLOCK_INIT;
+static EdrEventBus *s_progress_bus;
+static uint64_t s_progress_run;
+
+int edr_preprocess_file_progress(EdrFileQueryProgress *out) {
+  if (!out || !TryAcquireSRWLockShared(&s_progress_lock)) return 0;
+  EdrEventBusSnapshot bus;
+  int active = s_progress_bus && !atomic_load(&s_preprocess_exited);
+  int ok = active && edr_event_bus_try_snapshot(s_progress_bus, &bus);
+  if (ok) {
+    out->run = s_progress_run;
+    out->pushed = bus.pushed;
+    out->completed = atomic_load_explicit(&s_worker_completed_slots, memory_order_acquire);
+  }
+  ReleaseSRWLockShared(&s_progress_lock);
+  return ok ? 1 : active ? 0 : -1;
+}
+#endif
 static unsigned s_telemetry_sampling_pct = 100u;
 static uint64_t s_sampling_dropped;
 static uint64_t s_sampling_kept;
@@ -2348,7 +2369,7 @@ static void *preprocess_main(void *arg) {
       atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_SLOT, memory_order_relaxed);
       process_one_slot(&slot);
       if (pmfe_recovery_input(slot.type)) pmfe_idle_ns = 0u;
-      atomic_fetch_add_explicit(&s_worker_completed_slots, 1u, memory_order_relaxed);
+      atomic_fetch_add_explicit(&s_worker_completed_slots, 1u, memory_order_release);
       if(edr_p0_rule_source_only_stop_group_failed()) goto source_unconfirmed;
       atomic_store_explicit(&s_worker_phase, PREPROCESS_PHASE_PENDING_CREATE, memory_order_relaxed);
       process_pending_process_creates();
@@ -2663,6 +2684,12 @@ EdrError edr_preprocess_start(EdrEventBus *bus, const EdrConfig *cfg) {
     return EDR_ERR_INTERNAL;
   }
 #endif
+#ifdef _WIN32
+  AcquireSRWLockExclusive(&s_progress_lock);
+  ++s_progress_run;
+  s_progress_bus = bus;
+  ReleaseSRWLockExclusive(&s_progress_lock);
+#endif
   s_preprocess_active = 1;
   return EDR_OK;
 }
@@ -2694,6 +2721,9 @@ int edr_preprocess_stop(void) {
   edr_local_evidence_cache_set_process_flood_callback(NULL, NULL);
   edr_local_evidence_cache_set_conditional_suppression_matcher(NULL);
 #ifdef _WIN32
+  AcquireSRWLockExclusive(&s_progress_lock);
+  s_progress_bus = NULL;
+  ReleaseSRWLockExclusive(&s_progress_lock);
   const unsigned phase_before = atomic_load_explicit(&s_worker_phase, memory_order_relaxed);
   const uint64_t loops_before = atomic_load_explicit(&s_worker_completed_loops, memory_order_relaxed);
   const uint64_t slots_before = atomic_load_explicit(&s_worker_completed_slots, memory_order_relaxed);

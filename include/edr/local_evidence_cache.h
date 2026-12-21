@@ -684,6 +684,12 @@ int edr_local_evidence_cache_context_ref_write_sources_json_from_status(
  */
 int edr_local_evidence_cache_query_json(const char *payload_json, char *out, size_t cap);
 struct EdrSoarCommandMeta;
+/* Only the live workbench supplies a wait function. It runs once, after
+ * scope verification and before locking. Positive means incomplete. */
+typedef int (*EdrFileQueryWait)(const char *command_id, int64_t cutoff_ms, int64_t expires_ms);
+int edr_local_evidence_cache_query_live_json(const char *command_id,
+    const struct EdrSoarCommandMeta *meta, char *out, size_t cap, EdrFileQueryWait wait);
+
 /* Existing signed rtq_query consumer only. Reads its frozen result purpose,
  * checks execution expiry and exact scope, and never accepts a caller-supplied
  * replacement request. The bounded synchronous export holds the cache owner. */

@@ -24,6 +24,14 @@ void edr_event_bus_rejection_snapshot(EdrEventBus *bus, EdrEventBusRejections *o
 
 EdrEventBus *edr_event_bus_create(uint32_t slot_count);
 void edr_event_bus_destroy(EdrEventBus *bus);
+#ifdef _WIN32
+/* The Windows collector adds eight spill slots for admitted important file
+ * writes. The configured capacity and P0 quota still govern ordinary pushes. */
+#define EDR_EVENT_BUS_FILE_SPILL_SLOTS 8u
+EdrEventBus *edr_event_bus_create_windows_collector(uint32_t configured_slots);
+uint32_t edr_event_bus_configured_capacity(const EdrEventBus *bus);
+bool edr_event_bus_publish_file(EdrEventBus *bus, const EdrEventSlot *slot, bool *used_spill);
+#endif
 
 /**
  * Nonblocking push.  Slots marked `p0_critical` use the logical P0 reserve;
@@ -57,7 +65,7 @@ uint32_t edr_event_bus_try_pop_many(EdrEventBus *bus, EdrEventSlot *out_slots, u
 uint32_t edr_event_bus_capacity(const EdrEventBus *bus);
 uint32_t edr_event_bus_used_approx(EdrEventBus *bus);
 
-/* Watchdog and stop diagnostics only. Windows uses one non-waiting try-lock;
+/* Read-only diagnostics and Windows workbench FIFO progress. Windows uses one non-waiting try-lock;
  * POSIX reads existing relaxed atomics and is approximate across fields.
  * False means unavailable (including lock busy), never an empty queue.
  * On false, out is untouched. This does not seal or alter admission. */

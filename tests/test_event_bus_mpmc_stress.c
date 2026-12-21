@@ -503,7 +503,74 @@ static int run_mpmc(uint32_t duration_ms, int nprod, uint32_t cap) {
   return 0;
 }
 
+#ifdef _WIN32
+static int test_file_spill(void) {
+  EdrEventBus *bus = edr_event_bus_create_windows_collector(256u);
+  EdrEventSlot normal = {0}, critical = {0}, received;
+  bool spill = false;
+  normal.type = EDR_EVENT_FILE_WRITE;
+  normal.priority = 1u;
+  critical.type = EDR_EVENT_FILE_READ;
+  critical.p0_critical = 1u;
+  if (!bus || edr_event_bus_capacity(bus) != 264u ||
+      edr_event_bus_configured_capacity(bus) != 256u ||
+      edr_event_bus_p0_reserved_slots(bus) != 16u) goto fail;
+  for (unsigned i=0; i<240; ++i) {
+    normal.timestamp_ns = i;
+    if (!edr_event_bus_publish_file(bus, &normal, &spill) || spill) goto fail;
+  }
+  if (edr_event_bus_try_push(bus,&normal)) goto fail;
+  for (unsigned i=240; i<248; ++i) {
+    normal.timestamp_ns = i;
+    if (!edr_event_bus_publish_file(bus,&normal,&spill) || !spill) goto fail;
+  }
+  if (edr_event_bus_publish_file(bus,&normal,&spill) || spill) goto fail;
+  for (unsigned i=248; i<264; ++i) {
+    critical.timestamp_ns = i;
+    if (!edr_event_bus_try_push(bus,&critical)) goto fail;
+  }
+  if (edr_event_bus_try_push(bus,&critical) || edr_event_bus_used_approx(bus)!=264u) goto fail;
+  for (unsigned i=0; i<240; ++i) {
+    if (!edr_event_bus_try_pop(bus,&received) || received.timestamp_ns != i) goto fail;
+    normal.timestamp_ns = i+264u;
+    if (!edr_event_bus_try_push(bus,&normal)) goto fail;
+  }
+  if (edr_event_bus_publish_file(bus,&normal,&spill)) goto fail;
+  for (unsigned i=240; i<248; ++i) {
+    if (!edr_event_bus_try_pop(bus,&received) || received.timestamp_ns!=i ||
+        received.p0_critical || received.priority!=1u) goto fail;
+    normal.timestamp_ns = i+264u;
+    if (!edr_event_bus_publish_file(bus,&normal,&spill) || !spill) goto fail;
+  }
+  for (unsigned i=248; i<512; ++i)
+    if (!edr_event_bus_try_pop(bus,&received) || received.timestamp_ns!=i ||
+        (received.p0_critical!=0) != (i<264)) goto fail;
+  EdrEventBusSnapshot progress;
+  if (!edr_event_bus_try_snapshot(bus,&progress) || progress.pushed!=512 ||
+      progress.used || progress.dropped!=4 || progress.ordinary_rejected!=3 ||
+      progress.p0_rejected!=1) goto fail;
+  edr_event_bus_destroy(bus);
+  bus = edr_event_bus_create_windows_collector(256u);
+  if (!bus) goto fail;
+  for (unsigned i=0; i<256; ++i) if (!edr_event_bus_try_push(bus,&critical)) goto fail;
+  if (edr_event_bus_publish_file(bus,&critical,&spill) || spill ||
+      !edr_event_bus_publish_file(bus,&normal,&spill) || !spill) goto fail;
+  normal.type = EDR_EVENT_FILE_READ;
+  if (edr_event_bus_publish_file(bus,&normal,&spill) || spill) goto fail;
+  edr_event_bus_destroy(bus);
+  puts("file spill: original quotas, FIFO wrap, drain and reset passed");
+  return 0;
+fail:
+  fprintf(stderr,"Windows event bus overflow reservation failed\\n");
+  if (bus) edr_event_bus_destroy(bus);
+  return 1;
+}
+#endif
+
 int main(int argc, char **argv) {
+#ifdef _WIN32
+  if (test_file_spill()) return 1;
+#endif
   if (test_slot_envelope()) {
     fprintf(stderr, "ETW slot size, atomic append or payload round trip failed\n");
     return 1;

@@ -21249,6 +21249,203 @@ static void test_window_entry_order_and_recovery(int enforce) {
 
 #include "retained_context_recall_cases.h"
 #if defined(EDR_HAVE_SQLITE)
+static void test_committed_pre_files(void) {
+  const int64_t base=INT64_C(1793100000000000000), now=base+INT64_C(50000000000);
+  char path[640],queue_path[640],out[16384];
+  assert(!make_test_sqlite_path(path,sizeof(path)));
+  assert(!make_test_sqlite_path(queue_path,sizeof(queue_path)));
+  edr_storage_queue_configure(16,24);
+  assert(edr_storage_queue_open(queue_path)==EDR_OK);
+  edr_pt_cache_init();
+  edr_local_evidence_cache_test_set_now_unix_ns(base);
+  assert(!edr_local_evidence_cache_open(path,16,24));
+  EdrBehaviorRecord owner,wr;
+  init_window_replacement_candidate(&owner,0,base);
+  edr_local_evidence_cache_record_behavior(&owner);
+  wr=owner;
+  wr.type=EDR_EVENT_FILE_WRITE;
+  wr.net_dport=0;
+  wr.net_dst[0]=wr.detection_context[0]=0;
+  for (unsigned i=0;i<13;++i) {
+    wr.event_time_ns=base+i+1;
+    snprintf(wr.event_id,sizeof(wr.event_id),"two-windows-%u",i);
+    snprintf(wr.file_path,sizeof(wr.file_path),"C:\\UserData\\proof-%u.txt",i);
+    assert(!edr_local_evidence_cache_is_candidate(&wr));
+    edr_local_evidence_cache_record_behavior(&wr);
+  }
+  snprintf(owner.event_id,sizeof(owner.event_id),"second-owner");
+  snprintf(owner.net_dst,sizeof(owner.net_dst),"192.0.2.47");
+  owner.event_time_ns+=1000000;
+  edr_local_evidence_cache_record_behavior(&owner);
+  edr_local_evidence_cache_test_set_now_unix_ns(now);
+  EdrSoarCommandMeta meta;
+  retained_recall_contract(&meta,&owner,now,"{\"event_type\":\"file\",\"limit\":50}",50);
+  const char *cmd=meta.result_authorization.command_id;
+  assert(!edr_local_evidence_cache_query_authorized_json(cmd,&meta,out,sizeof(out)));
+  EdrEvidenceCacheStatus status;
+  edr_local_evidence_cache_get_status(&status);
+  fprintf(stderr,"cache static=%llu db=%llu wal=%llu\n",(unsigned long long)status.static_bytes,
+          (unsigned long long)status.db_bytes,(unsigned long long)status.wal_bytes);
+  fprintf(stderr,"50s pre=%d post=%d ring=%d all=%d\n",retained_recall_rows(out,"context_pre"),
+          retained_recall_rows(out,"context_post"),retained_recall_rows(out,"ring"),retained_recall_rows(out,NULL));
+  assert(retained_recall_rows(out,"context_post")==13 && retained_recall_rows(out,NULL)==13);
+  assert(!strstr(out,"two-windows-"));
+  retained_recall_export("EDR_RECALL_FILES_PRE",&meta,out);
+  /* Keep the owner ID, item positions and projected actions identical,
+   * but change the frozen source. The previous proof must be unusable. */
+  sqlite3 *db=NULL;
+  assert(sqlite3_open(path,&db)==SQLITE_OK);
+  compact_exec(db,"UPDATE artifacts SET manifest_json=replace(manifest_json,'second-owner','edited-owner') "
+                  "WHERE artifact_type='p0_context_bundle' AND instr(manifest_json,'second-owner')>0;");
+  assert(sqlite3_changes(db)==1);
+  assert(!edr_local_evidence_cache_query_authorized_json(cmd,&meta,out,sizeof(out)));
+  assert(retained_recall_rows(out,"context_post")==13 && retained_recall_rows(out,"context_pre")==13);
+  compact_exec(db,"UPDATE artifacts SET manifest_json=replace(manifest_json,'edited-owner','second-owner') "
+                  "WHERE artifact_type='p0_context_bundle' AND instr(manifest_json,'edited-owner')>0;");
+  assert(sqlite3_close(db)==SQLITE_OK);
+  assert(!edr_local_evidence_cache_query_authorized_json(cmd,&meta,out,sizeof(out)));
+  assert(retained_recall_rows(out,NULL)==13);
+  edr_local_evidence_cache_close();
+  assert(!edr_local_evidence_cache_open(path,16,24));
+  assert(!edr_local_evidence_cache_query_authorized_json(cmd,&meta,out,sizeof(out)));
+  fprintf(stderr,"50s reopened pre=%d post=%d ring=%d all=%d\n",retained_recall_rows(out,"context_pre"),
+          retained_recall_rows(out,"context_post"),retained_recall_rows(out,"ring"),retained_recall_rows(out,NULL));
+  assert(retained_recall_rows(out,"context_post")==13 && retained_recall_rows(out,"context_pre")==13);
+  edr_local_evidence_cache_close();
+  edr_pt_cache_shutdown();
+  edr_storage_queue_close();
+  cleanup_test_sqlite_path(path);
+  cleanup_test_sqlite_path(queue_path);
+  edr_local_evidence_cache_test_set_now_unix_ns(0);
+}
+
+static void test_files_source_identity(void) {
+  test_committed_pre_files();
+  const int64_t now = INT64_C(1793100000000000000);
+  char path[640], queue_path[640], out[16384];
+  assert(!make_test_sqlite_path(path, sizeof(path)));
+  assert(!make_test_sqlite_path(queue_path, sizeof(queue_path)));
+  edr_storage_queue_configure(16,24);
+  assert(edr_storage_queue_open(queue_path) == EDR_OK);
+  edr_pt_cache_init();
+  edr_local_evidence_cache_test_set_now_unix_ns(now);
+  assert(!edr_local_evidence_cache_open(path,16,24));
+  EdrBehaviorRecord owner, wr;
+  init_window_replacement_candidate(&owner,0,now-INT64_C(10000000));
+  edr_local_evidence_cache_record_behavior(&owner);
+  wr = owner;
+  wr.type = EDR_EVENT_FILE_WRITE;
+  wr.net_dst[0] = 0;
+  wr.net_dport = 0;
+  wr.event_time_ns = now - 1;
+  snprintf(wr.process_generation_source,sizeof(wr.process_generation_source),"kernel_payload_live_telemetry");
+  snprintf(wr.detection_context,sizeof(wr.detection_context),"{\"priority\":\"P1\"}");
+  snprintf(wr.file_path,sizeof(wr.file_path),"C:\\UserData\\probe\\target.txt");
+  snprintf(wr.exe_path,sizeof(wr.exe_path),"C:\\UserData\\probe\\writer.exe");
+  snprintf(wr.cmdline,sizeof(wr.cmdline),"private-not-requested");
+  snprintf(wr.event_id,sizeof(wr.event_id),"one-record");
+  assert(edr_local_evidence_cache_is_candidate(&wr));
+  edr_local_evidence_cache_record_behavior(&wr);
+  EdrSoarCommandMeta meta;
+  retained_recall_contract(&meta,&wr,now,"{\"event_type\":\"file\",\"limit\":50}",50);
+  const char *cmd = meta.result_authorization.command_id;
+  assert(!edr_local_evidence_cache_query_authorized_json(cmd,&meta,out,sizeof(out)));
+  fprintf(stderr,"source identity ring=%d p0=%d post=%d pre=%d all=%d bytes=%zu\n",
+      retained_recall_rows(out,"ring"),retained_recall_rows(out,"p0_candidates"),
+      retained_recall_rows(out,"context_post"),retained_recall_rows(out,"context_pre"),
+      retained_recall_rows(out,NULL),strlen(out));
+  assert(retained_recall_rows(out,NULL)==1 && retained_recall_rows(out,"p0_candidates")==1);
+  assert(strstr(out,"writer.exe") && strstr(out,"context_window_state"));
+  assert(!strstr(out,"private-not-requested") && !strstr(out,"one-record"));
+
+  retained_recall_export("EDR_RECALL_FILES_IDENTITY",&meta,out);
+  retained_recall_contract(&meta,&wr,now,"{\"event_type\":\"file\",\"limit\":1}",1);
+  assert(!edr_local_evidence_cache_query_authorized_json(cmd,&meta,out,sizeof(out)));
+  assert(retained_recall_rows(out,"p0_candidates")==1 && strstr(out,"writer.exe"));
+  retained_recall_contract(&meta,&wr,now,"{\"event_type\":\"file\",\"limit\":50}",50);
+  meta.result_authorization.tenant_id[0]='x';
+  assert(!edr_local_evidence_cache_query_authorized_json(cmd,&meta,out,sizeof(out)));
+  assert(!retained_recall_rows(out,NULL) && !strstr(out,"target.txt"));
+  retained_recall_contract(&meta,&wr,now,"{\"event_type\":\"file\",\"limit\":50}",50);
+  meta.result_authorization.endpoint_id[0]='x';
+  assert(!edr_local_evidence_cache_query_authorized_json(cmd,&meta,out,sizeof(out)));
+  assert(!retained_recall_rows(out,NULL) && !strstr(out,"target.txt"));
+  retained_recall_contract(&meta,&wr,now,"{\"event_type\":\"file\",\"limit\":50}",50);
+
+  /* Divergent retained projections with the same ID must stay visible.
+   * The first time delta disappears if compared using cJSON's double. */
+  sqlite3 *db = NULL;
+  assert(sqlite3_open(path,&db)==SQLITE_OK);
+  const char *variants[] = {
+      "UPDATE p0_candidates SET event_time_ns=event_time_ns-1 WHERE type=11;",
+      "UPDATE p0_candidates SET event_time_ns=event_time_ns+1,process_start_key='97001' WHERE type=11;",
+      "UPDATE p0_candidates SET process_start_key='97000',ppid=3 WHERE type=11;",
+      "UPDATE p0_candidates SET ppid=0,source_truncated_fields='source.file_path' WHERE type=11;"
+  };
+  for (unsigned i=0;i<sizeof(variants)/sizeof(variants[0]);++i) {
+    compact_exec(db,variants[i]);
+    assert(!edr_local_evidence_cache_query_authorized_json(cmd,&meta,out,sizeof(out)));
+    assert(retained_recall_rows(out,NULL)==2 && retained_recall_rows(out,"context_post")==1);
+  }
+  compact_exec(db,"UPDATE p0_candidates SET source_truncated_fields='' WHERE type=11;");
+  compact_exec(db,"CREATE TEMP TABLE prior AS SELECT candidate_id FROM p0_candidates WHERE type=11;"
+                  "UPDATE p0_candidates SET candidate_id='p0-ep-window-replacement-e-'||lower(hex(zeroblob(32))) WHERE type=11;");
+  assert(!edr_local_evidence_cache_query_authorized_json(cmd,&meta,out,sizeof(out)));
+  assert(retained_recall_rows(out,NULL)==2 && retained_recall_rows(out,"context_post")==1);
+  compact_exec(db,"UPDATE p0_candidates SET candidate_id=(SELECT candidate_id FROM prior) WHERE type=11;");
+  assert(sqlite3_close(db)==SQLITE_OK);
+  assert(!edr_local_evidence_cache_query_authorized_json(cmd,&meta,out,2080));
+  assert(retained_recall_rows(out,NULL)==1 && !retained_recall_rows(out,"p0_candidates"));
+  assert(strstr(out,"\"partial\":true"));
+  /* A distinct write with precisely the same visible fields is independent.
+   * The first write is also in the second owner's pre-context. */
+  snprintf(wr.event_id,sizeof(wr.event_id),"second-record");
+  edr_local_evidence_cache_record_behavior(&wr);
+  assert(!edr_local_evidence_cache_query_authorized_json(cmd,&meta,out,sizeof(out)));
+  assert(retained_recall_rows(out,"p0_candidates")==2 && retained_recall_rows(out,"context_pre")==0);
+  assert(retained_recall_rows(out,NULL)==2);
+  edr_local_evidence_cache_close();
+  assert(!edr_local_evidence_cache_open(path,16,24));
+  EdrEvidenceCacheStatus status;
+  edr_local_evidence_cache_get_status(&status);
+  assert(!status.ring_events);
+  assert(!edr_local_evidence_cache_query_authorized_json(cmd,&meta,out,sizeof(out)));
+  assert(retained_recall_rows(out,NULL)==3 && !retained_recall_rows(out,"ring"));
+
+  /* Repeated ingestion creates independent ring captures. The same
+   * candidate and post fact can consume at most one of those captures. */
+  for (unsigned i=0;i<2;++i)
+    edr_local_evidence_cache_record_behavior(&wr);
+  assert(!edr_local_evidence_cache_query_authorized_json(cmd,&meta,out,sizeof(out)));
+  edr_local_evidence_cache_get_status(&status);
+  assert(status.ring_events == 2 && !status.ring_evictions);
+  assert(retained_recall_rows(out,"ring")==1 && retained_recall_rows(out,NULL)==4);
+  /* Fill the remaining ring slots with an unrelated tenant, then write an
+   * event with no ID into a slot previously occupied by the known writer. */
+  EdrBehaviorRecord filler;
+  init_window_replacement_candidate(&filler,150,now-5000000);
+  snprintf(filler.tenant_id,sizeof(filler.tenant_id),"out-of-scope");
+  for (unsigned i=0;i<status.ring_capacity-2;++i)
+    edr_local_evidence_cache_record_behavior(&filler);
+  edr_local_evidence_cache_get_status(&status);
+  assert(status.ring_events == status.ring_capacity && !status.ring_evictions);
+  wr.event_id[0]=0;
+  edr_local_evidence_cache_record_behavior(&wr);
+  edr_local_evidence_cache_record_behavior(&filler);
+  edr_local_evidence_cache_get_status(&status);
+  assert(status.ring_evictions==2);
+  assert(!edr_local_evidence_cache_query_authorized_json(cmd,&meta,out,sizeof(out)));
+  assert(retained_recall_rows(out,"ring")==1 && retained_recall_rows(out,"p0_candidates")==3);
+  assert(!strstr(out,"out-of-scope"));
+  edr_local_evidence_cache_close();
+  edr_pt_cache_shutdown();
+  edr_storage_queue_close();
+  cleanup_test_sqlite_path(path);
+  cleanup_test_sqlite_path(queue_path);
+  edr_local_evidence_cache_test_set_now_unix_ns(0);
+}
+
+
 static void test_repeated_hot_file_promotion(void) {
   const int64_t now = INT64_C(1793100000002000000);
   char path[640], queue_path[640], out[16384];
@@ -21366,6 +21563,166 @@ static void test_scoped_files_newest_first(void) {
 #include "alert_window_recall_cases.h"
 #include "alert_window_contention_cases.h"
 #if defined(EDR_HAVE_SQLITE)
+static int live_file_ready(const char *id, int64_t cutoff_ms, int64_t expires_ms) {
+  (void)id;
+  assert(cutoff_ms < expires_ms);
+  return 0;
+}
+
+static void test_workbench_file_reserve(void) {
+  EdrWindowsEventFilterConfig policy = {0};
+  policy.enabled = 1;
+  edr_windows_event_policy_configure(&policy);
+  const int64_t now = INT64_C(1793100000000000000);
+  char path[640], queue_path[640], out[16384];
+  assert(!make_test_sqlite_path(path, sizeof(path)));
+  assert(!make_test_sqlite_path(queue_path, sizeof(queue_path)));
+  edr_storage_queue_configure(16,24);
+  assert(edr_storage_queue_open(queue_path) == EDR_OK);
+  edr_pt_cache_init();
+  edr_local_evidence_cache_test_set_now_unix_ns(now);
+  assert(!edr_local_evidence_cache_open(path,16,24));
+
+  EdrBehaviorRecord r;
+  for (int i=0; i<8; ++i) {
+    init_window_replacement_candidate(&r,i+1,now-(54-i)*INT64_C(1000000000));
+    r.type = EDR_EVENT_FILE_WRITE;
+    r.net_dport = 0; r.net_dst[0] = 0;
+    snprintf(r.file_path,sizeof(r.file_path),i < 5 ? "C:\\UserData\\wwwroot\\retained-%d.txt" : "C:\\UserData\\background-%d.txt",i);
+    snprintf(r.detection_context,sizeof(r.detection_context),"{\"priority\":\"P1\"}");
+    assert(edr_local_evidence_cache_is_candidate(&r));
+    edr_local_evidence_cache_record_behavior(&r);
+  }
+  init_window_replacement_candidate(&r,0,now-INT64_C(1000000000));
+  edr_local_evidence_cache_record_behavior(&r);
+  r.type = EDR_EVENT_FILE_WRITE;
+  r.net_dport = 0; r.net_dst[0] = r.detection_context[0] = 0;
+  for (int i=0; i<64; ++i) {
+    r.event_time_ns = now-(64-i)*INT64_C(1000000);
+    snprintf(r.event_id,sizeof(r.event_id),"fresh-%d",i);
+    snprintf(r.file_path,sizeof(r.file_path),"C:\\UserData\\recent-%d.txt",i);
+    assert(!edr_local_evidence_cache_is_candidate(&r));
+    edr_local_evidence_cache_record_behavior(&r);
+  }
+  EdrSoarCommandMeta meta;
+  const char *preset = "{\"event_type\":\"file\",\"limit\":50,\"time_window_s\":600}";
+  retained_recall_contract(&meta,&r,now,preset,50);
+  const char *id = "cmd_wbr_file_reserve";
+  snprintf(meta.result_authorization.command_id,sizeof(meta.result_authorization.command_id),"%s",id);
+  assert(!edr_local_evidence_cache_query_authorized_json(id,&meta,out,sizeof(out)));
+  assert(strstr(out,"recent-63.txt") && !strstr(out,"retained-"));
+  assert(!edr_local_evidence_cache_query_live_json(id,&meta,out,sizeof(out),live_file_ready));
+  cJSON *root = cJSON_Parse(out);
+  assert(root && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root,"partial")));
+  const cJSON *rows = cJSON_GetObjectItemCaseSensitive(root,"rows");
+  int n = cJSON_GetArraySize(rows);
+  fprintf(stderr,"file reserve rows=%d candidates=%d bytes=%zu\n", n, retained_recall_rows(out,"p0_candidates"),strlen(out));
+  assert(n>3 && n<=50 && retained_recall_rows(out,"p0_candidates")==3);
+  assert(strstr(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(rows->child,"file_path")),"recent-63.txt"));
+  double last = (double)now;
+  const cJSON *row;
+  cJSON_ArrayForEach(row,rows) {
+    double ts = cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(row,"event_time_ns"));
+    assert(ts>0 && ts<=last);
+    last=ts;
+  }
+  assert(strstr(out,"retained-2.txt") && strstr(out,"retained-3.txt") && strstr(out,"retained-4.txt"));
+  assert(!strstr(out,"retained-0.txt") && !strstr(out,"retained-1.txt") && !strstr(out,"background-"));
+  cJSON_Delete(root);
+  retained_recall_export("EDR_RECALL_FILES_RESERVE",&meta,out);
+  assert(!edr_local_evidence_cache_query_live_json(id,&meta,out,2200,live_file_ready));
+  assert(strstr(out,"recent-63.txt") && !strstr(out,"retained-"));
+  retained_recall_contract(&meta,&r,now,
+      "{\"event_type\":\"file\",\"limit\":50,\"time_window_s\":600,\"file_path_contains\":\"UserData\"}",50);
+  snprintf(meta.result_authorization.command_id,sizeof(meta.result_authorization.command_id),"%s",id);
+  assert(!edr_local_evidence_cache_query_live_json(id,&meta,out,sizeof(out),live_file_ready));
+  assert(strstr(out,"recent-63.txt") && !strstr(out,"retained-"));
+  edr_local_evidence_cache_close();
+  edr_pt_cache_shutdown();
+  edr_storage_queue_close();
+  cleanup_test_sqlite_path(path); cleanup_test_sqlite_path(queue_path);
+  edr_local_evidence_cache_test_set_now_unix_ns(0);
+  edr_windows_event_policy_configure(NULL);
+}
+
+static int live_file_wait_mode;
+static int live_file_wait_calls;
+static const int64_t live_file_clock = INT64_C(1793100000000000000);
+
+static int simulate_file_progress(const char *id, int64_t cutoff_ms, int64_t expires_ms) {
+  assert(!strcmp(id, "cmd_wbr_file_progress"));
+  assert(cutoff_ms == live_file_clock/1000000 && expires_ms == cutoff_ms+60000);
+  ++live_file_wait_calls;
+  if (live_file_wait_mode == 2) {
+    edr_local_evidence_cache_test_set_now_unix_ns(expires_ms*1000000);
+    return 0;
+  }
+  if (live_file_wait_mode != 0) return live_file_wait_mode;
+  /* These two rows arrive during the wait. Only the first predates
+   * the query. The hook must run outside the cache lock. */
+  EdrBehaviorRecord file;
+  for (unsigned i = 0; i < 2; ++i) {
+    init_window_replacement_candidate(&file,i,live_file_clock+(i?2000000:-2000000));
+    file.type = EDR_EVENT_FILE_WRITE;
+    file.net_dport = 0;
+    file.net_dst[0] = 0;
+    snprintf(file.detection_context,sizeof(file.detection_context),"{\"priority\":\"P1\"}");
+    snprintf(file.file_path,sizeof(file.file_path),"C:\\UserData\\%s.txt",i?"new-traffic":"late-arrival");
+    edr_local_evidence_cache_record_behavior(&file);
+  }
+  return 0;
+}
+
+static void test_live_file_progress(void) {
+  char path[640], queue_path[640], out[16384];
+  assert(!make_test_sqlite_path(path,sizeof(path)));
+  assert(!make_test_sqlite_path(queue_path,sizeof(queue_path)));
+  edr_storage_queue_configure(16,24);
+  assert(edr_storage_queue_open(queue_path)==EDR_OK);
+  edr_pt_cache_init();
+  edr_local_evidence_cache_test_set_now_unix_ns(live_file_clock);
+  assert(!edr_local_evidence_cache_open(path,16,24));
+  EdrBehaviorRecord owner;
+  init_window_replacement_candidate(&owner,0,live_file_clock);
+  EdrSoarCommandMeta meta;
+  retained_recall_contract(&meta,&owner,live_file_clock,"{\"event_type\":\"file\",\"limit\":50}",50);
+  const char *id = "cmd_wbr_file_progress";
+  assert(edr_local_evidence_cache_query_live_json(id,&meta,out,sizeof(out),simulate_file_progress)<0);
+  assert(!live_file_wait_calls);
+  snprintf(meta.result_authorization.command_id,sizeof(meta.result_authorization.command_id),"%s",id);
+  assert(!edr_local_evidence_cache_query_live_json(id,&meta,out,sizeof(out),simulate_file_progress));
+  assert(live_file_wait_calls==1 && strstr(out,"late-arrival") && !strstr(out,"new-traffic"));
+  live_file_wait_mode = 1;
+  assert(!edr_local_evidence_cache_query_live_json(id,&meta,out,sizeof(out),simulate_file_progress));
+  assert(strstr(out,"\"partial\":true") && strstr(out,"late-arrival"));
+  live_file_wait_mode = -1;
+  assert(edr_local_evidence_cache_query_live_json(id,&meta,out,sizeof(out),simulate_file_progress)<0);
+  assert(!strstr(out,"late-arrival"));
+  live_file_wait_mode = 2;
+  assert(edr_local_evidence_cache_query_live_json(id,&meta,out,sizeof(out),simulate_file_progress)<0);
+  assert(!strstr(out,"late-arrival") && live_file_wait_calls==4);
+  assert(edr_local_evidence_cache_query_live_json(id,&meta,out,sizeof(out),simulate_file_progress)<0);
+  assert(live_file_wait_calls==4);
+  edr_local_evidence_cache_close();
+  edr_pt_cache_shutdown();
+  edr_storage_queue_close();
+  cleanup_test_sqlite_path(path);
+  cleanup_test_sqlite_path(queue_path);
+  edr_local_evidence_cache_test_set_now_unix_ns(0);
+}
+
+static void live_contention_step(int after_read, void *opaque) {
+  AlertWindowContention *ctx = opaque;
+  assert(!after_read);
+  ++ctx->retries;
+  s_test_monotonic_ns += 5000000u;
+  if (ctx->mode == WINDOW_SHORT && ctx->retries == 6) window_release_holder(ctx);
+  if (ctx->mode == WINDOW_EXPIRES && ctx->retries == 3) {
+    window_release_holder(ctx);
+    edr_local_evidence_cache_test_set_now_unix_ns(ctx->expiry_ms * INT64_C(1000000));
+  }
+}
+
 static void test_files_query_contention(void) {
   char path[640], queue_path[640], out[12000];
   const int64_t now=INT64_C(1793100000000000000);
@@ -21412,6 +21769,32 @@ static void test_files_query_contention(void) {
       assert(ctx.retries==(modes[i]==WINDOW_RETRY_LIMIT?2u:modes[i]==WINDOW_SHORT_REMAINING?0u:1u));
     }
     assert(after.query_pin_exhausted==before.query_pin_exhausted+(rc==-2));
+  }
+  /* Only the signed live workbench preset gets the longer pin budget. */
+  const WindowContentionCase live_modes[] = {WINDOW_SHORT, WINDOW_RETRY_LIMIT, WINDOW_EXPIRES, WINDOW_SHORT_REMAINING};
+  for (unsigned i=0; i<sizeof(live_modes)/sizeof(live_modes[0]); ++i) {
+    edr_local_evidence_cache_test_set_now_unix_ns(now);
+    s_test_monotonic_ns = UINT64_C(1000000000);
+    EdrSoarCommandMeta meta;
+    retained_recall_contract(&meta,&sample,now,"{\"event_type\":\"file\",\"limit\":50,\"time_window_s\":600}",50);
+    const char *id = "cmd_wbr_pin";
+    snprintf(meta.result_authorization.command_id,sizeof(meta.result_authorization.command_id),"%s",id);
+    if (live_modes[i]==WINDOW_SHORT_REMAINING) meta.deadline_ms=4;
+    AlertWindowContention ctx = {.mode=live_modes[i],.expiry_ms=meta.result_authorization.expires_unix_ms};
+    atomic_init(&ctx.locked,0); atomic_init(&ctx.release,0);
+    ctx.thread=evidence_cache_test_start_thread(window_contention_holder,&ctx);
+    uint64_t start=soak_monotonic_ns();
+    while (!atomic_load(&ctx.locked)) {
+      assert(soak_monotonic_ns()-start<UINT64_C(5000000000));
+      window_contention_pause();
+    }
+    edr_local_evidence_cache_test_alert_window_steps(live_contention_step,&ctx);
+    int rc = edr_local_evidence_cache_query_live_json(id,&meta,out,sizeof(out),live_file_ready);
+    edr_local_evidence_cache_test_alert_window_steps(NULL,NULL);
+    window_release_holder(&ctx);
+    if (ctx.mode==WINDOW_SHORT) assert(!rc && ctx.retries==6 && strstr(out,"pin-test.txt"));
+    else if (ctx.mode==WINDOW_EXPIRES) assert(rc==-1 && ctx.retries==3 && strstr(out,"expired"));
+    else assert(rc==-2 && ctx.retries==(ctx.mode==WINDOW_SHORT_REMAINING?0u:100u));
   }
   edr_local_evidence_cache_close(); edr_storage_queue_close();
   cleanup_test_sqlite_path(path); cleanup_test_sqlite_path(queue_path);
@@ -23258,7 +23641,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (argc == 2 && !strcmp(argv[1], "--alert-window-contention")) {
-    test_alert_window_contention(); test_files_query_contention(); return 0;
+    test_alert_window_contention(); test_files_query_contention(); test_live_file_progress(); test_workbench_file_reserve(); return 0;
   }
 #if defined(_WIN32)
   if (argc == 2 && !strcmp(argv[1], "--alert-window-live-contention")) {
@@ -23283,7 +23666,7 @@ int main(int argc, char **argv) {
 #if defined(EDR_HAVE_SQLITE)
   if(argc==2 && (!strcmp(argv[1],"--retained-context-recall") || !strcmp(argv[1],"--retained-context-probe"))) {
     int enforce=!strcmp(argv[1],"--retained-context-recall");
-    if (enforce) { test_scoped_files_newest_first(); test_repeated_hot_file_promotion(); }
+    if (enforce) { test_files_source_identity(); test_scoped_files_newest_first(); test_repeated_hot_file_promotion(); }
     test_retained_context_recall(enforce);
     if(enforce) {
       test_retained_context_unknown_actor(); test_retained_context_adjacent_ns(0); test_retained_context_adjacent_ns(1);

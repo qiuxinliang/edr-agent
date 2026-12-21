@@ -43,6 +43,15 @@ EdrError edr_preprocess_start(struct EdrEventBus *bus, const EdrConfig *cfg);
  * A 0 result retains resources and forbids restart/owner teardown. */
 int edr_preprocess_stop(void);
 
+#ifdef _WIN32
+/* Read-only progress of the Windows FIFO consumer. A busy snapshot never
+ * means an empty queue. Counters are valid only in the returned run. */
+typedef struct {
+  uint64_t run, pushed, completed;
+} EdrFileQueryProgress;
+int edr_preprocess_file_progress(EdrFileQueryProgress *out);
+#endif
+
 /** 运行中更新预处理参数（当前：去重/限流）；不涉及批次缓冲重建。 */
 void edr_preprocess_apply_config(const EdrConfig *cfg);
 void edr_preprocess_apply_sampling_pct(uint32_t pct);

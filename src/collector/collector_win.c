@@ -463,7 +463,7 @@ static EdrEtwSemanticCacheEntry s_etw_semantic_cache[EDR_ETW_SEMANTIC_CACHE_SIZE
 
 static int edr_collector_should_admit_slot(EdrEventSlot *slot,
                                           EdrSensorInterestEvent *network_interest,
-                                          EdrNetworkAdmissionTrace *trace);
+                                          EdrNetworkAdmissionTrace *trace, int *important_write);
 static int edr_collector_file_event_type(EdrEventType t);
 static int edr_collector_registry_event_type(EdrEventType t);
 static void edr_collector_decode_mapped_event(PEVENT_RECORD event_record, EdrEventType ty,
@@ -1408,7 +1408,7 @@ static int edr_push_slot_after_policy(EdrEventSlot *slot, const char *debug_tag)
         (slot->type == EDR_EVENT_SCRIPT_WMI && slot->priority == 0u && slot->p0_critical))) {
     slot->priority = edr_priority_from_utf8_payload(slot->data, slot->size);
   }
-  if (!edr_collector_should_admit_slot(slot, NULL, NULL)) {
+  if (!edr_collector_should_admit_slot(slot, NULL, NULL, NULL)) {
     edr_collector_note_drop(EDR_COLLECTOR_DROP_SLOT_ADMISSION);
     return 0;
   }
@@ -4835,7 +4835,7 @@ static int edr_collector_network_writeback_actor(EdrEventSlot *slot,
 
 static int edr_collector_should_admit_slot(EdrEventSlot *slot,
                                           EdrSensorInterestEvent *network_interest,
-                                          EdrNetworkAdmissionTrace *trace) {
+                                          EdrNetworkAdmissionTrace *trace, int *important_write) {
   EdrBehaviorRecord br;
   int network_actor_bound = 0;
   if (!slot) {
@@ -4939,6 +4939,13 @@ static int edr_collector_should_admit_slot(EdrEventSlot *slot,
   }
   if (edr_collector_file_event_type(slot->type) ||
       edr_collector_registry_event_type(slot->type)) {
+    /* Classify the decoded write before early admission returns. Queue
+     * pressure can change before publication; only the FIFO checks space. */
+    if (important_write && slot->type == EDR_EVENT_FILE_WRITE && br.file_path[0]) {
+      EdrWindowsEventPolicy policy;
+      edr_windows_event_policy_evaluate(&br, &policy);
+      *important_write = policy.applies && (policy.high_value || policy.suspicious);
+    }
     /* Admission observation is bounded and cannot emit a detection or action.
      * The authoritative counter remains preprocess-owned after exact actor
      * validation; the internal sample crosses only the in-process queue. */
@@ -5456,8 +5463,9 @@ static void edr_collector_decode_mapped_event(PEVENT_RECORD event_record, EdrEve
   EdrNetworkAdmissionTrace network_trace;
   if (is_network) edr_network_trace_prepare(&network_trace, event_record, &slot,
                                           have_network_interest ? &interest_event : NULL);
+  int important_write = 0;
   if (!edr_collector_should_admit_slot(&slot, have_network_interest ? &interest_event : NULL,
-                                       is_network ? &network_trace : NULL)) {
+                                       is_network ? &network_trace : NULL, &important_write)) {
     if (is_network) edr_network_trace_finish(&network_trace);
     edr_collector_note_drop(EDR_COLLECTOR_DROP_SLOT_ADMISSION);
     return;
@@ -5472,11 +5480,13 @@ static void edr_collector_decode_mapped_event(PEVENT_RECORD event_record, EdrEve
   }
 
   if (measure) stage_start = edr_monotonic_ns();
-  int published = edr_event_bus_try_push(s_bus, &slot);
+  bool spill = false;
+  int published = important_write && !slot.p0_critical
+      ? edr_event_bus_publish_file(s_bus, &slot, &spill) : edr_event_bus_try_push(s_bus, &slot);
   if (measure) edr_collector_measure(stage_start, &s_health.etw_read_publish_samples,
                                     &s_health.etw_read_publish_ns);
   if (have_interest) edr_validation_trace_interest(&interest_event, (int64_t)timestamp_ns,
-      "event_bus", published ? "published" : "rejected");
+      "event_bus", spill ? "published_file_spill" : published ? "published" : "rejected");
   if (!published) {
     uint64_t bus_drop_count = (uint64_t)InterlockedIncrement64(
         (volatile LONG64 *)&s_health.queue_dropped);

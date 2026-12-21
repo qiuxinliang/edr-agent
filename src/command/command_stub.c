@@ -4081,6 +4081,54 @@ static void do_forensic(const char *cmd_id, const uint8_t *pl, size_t len, const
   }
 }
 
+#ifdef _WIN32
+/* Allow one configured ETW flush interval before sampling the FIFO.
+ * If the consumer was behind, include arrivals during catch-up once:
+ * ETW decoding can publish an older write after the first sample.
+ * Never chase a continuously growing queue or move the query cutoff. */
+static int wait_for_file_observations(const char *id, int64_t cutoff_ms, int64_t expires_ms) {
+  const uint64_t start = command_monotonic_ms();
+  uint64_t goal = 0, run = 0, first = 0;
+  EdrFileQueryProgress progress = {0};
+  int sampled = 0, behind = 1;
+  for (unsigned step = 0; step < 750; ++step) {
+    if (edr_command_cancel_requested(id)) return -1;
+    struct timespec wall;
+    if (timespec_get(&wall, TIME_UTC) != TIME_UTC) break;
+    int64_t now = (int64_t)wall.tv_sec * 1000 + wall.tv_nsec / 1000000;
+    uint64_t elapsed = command_monotonic_ms() - start;
+    if (now < cutoff_ms || expires_ms - now <= 1500 || elapsed >= 15000u) break;
+    int status = edr_preprocess_file_progress(&progress);
+    if (status < 0 || (status && run && run != progress.run)) break;
+    if (status) {
+      if (!run) {
+        run = progress.run;
+        first = progress.completed;
+      }
+      if (!sampled && elapsed >= 1000u) {
+        goal = progress.pushed;
+        sampled = 1;
+      }
+      if (sampled == 1 && progress.completed >= goal && progress.completed < progress.pushed) {
+        goal = progress.pushed;
+        sampled = 2;
+      }
+      if (sampled && progress.completed >= goal) {
+        behind = 0;
+        break;
+      }
+    }
+    Sleep(20);
+  }
+  char note[192];
+  snprintf(note, sizeof(note), "rtq files progress first=%llu target=%llu completed=%llu elapsed_ms=%llu partial=%d samples=%d",
+           (unsigned long long)first, (unsigned long long)goal, (unsigned long long)progress.completed,
+           (unsigned long long)(command_monotonic_ms() - start), behind, sampled);
+  audit_both(id, note);
+  return behind;
+}
+#endif
+
 static void do_rtq_query(const char *cmd_id, const uint8_t *pl, size_t len, const EdrSoarCommandMeta *sm) {
   if (!edr_command_rtq_readonly_enabled()) {
     s_rejected++;
@@ -4099,7 +4147,11 @@ static void do_rtq_query(const char *cmd_id, const uint8_t *pl, size_t len, cons
     if (!parse_json_int_field((const uint8_t *)contract, strlen(contract), "event_type", &type) &&
         type == EDR_EVENT_FILE_WRITE) cap = sizeof(detail);
   }
-  if (edr_local_evidence_cache_query_authorized_json(cmd_id, sm, detail, cap) != 0) {
+  EdrFileQueryWait wait = NULL;
+#ifdef _WIN32
+  wait = wait_for_file_observations;
+#endif
+  if (edr_local_evidence_cache_query_live_json(cmd_id, sm, detail, cap, wait) != 0) {
     s_exec_fail++;
     /* Preserve the first failure locally without logging request/row text
      * or changing the signed failure receipt. */
