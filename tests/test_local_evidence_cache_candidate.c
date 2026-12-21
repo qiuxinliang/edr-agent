@@ -9115,6 +9115,10 @@ static void *authorized_query_pin_holder(void *unused) {
 
 #if defined(__linux__)
 static void test_scoped_resolver_lines(void) {
+  assert(resolver_log_policy(NULL) == 1);
+  assert(resolver_log_policy("/var/log/dnsmasq.log") == 1);
+  assert(resolver_log_policy("") == 0 && resolver_log_policy("off") == 0);
+  assert(resolver_log_policy("/var/log/syslog") < 0);
   char domain[254];
   int64_t timestamp;
   struct tm tm = {.tm_year=126, .tm_mon=11, .tm_mday=21, .tm_hour=9, .tm_min=15, .tm_sec=59, .tm_isdst=-1};
@@ -21244,9 +21248,178 @@ static void test_window_entry_order_and_recovery(int enforce) {
 #endif
 
 #include "retained_context_recall_cases.h"
+#if defined(EDR_HAVE_SQLITE)
+static void test_repeated_hot_file_promotion(void) {
+  const int64_t now = INT64_C(1793100000002000000);
+  char path[640], queue_path[640], out[16384];
+  assert(make_test_sqlite_path(path, sizeof(path)) == 0);
+  assert(make_test_sqlite_path(queue_path, sizeof(queue_path)) == 0);
+  edr_storage_queue_configure(16, 24);
+  assert(edr_storage_queue_open(queue_path) == EDR_OK);
+  edr_pt_cache_init();
+  edr_local_evidence_cache_test_set_now_unix_ns(now);
+  assert(edr_local_evidence_cache_open(path, 16, 24) == 0);
+
+  EdrBehaviorRecord owner, event;
+  init_window_replacement_candidate(&owner, 0, now - 1000000);
+  event = owner;
+  event.type = EDR_EVENT_FILE_WRITE;
+  event.net_dport = 0;
+  event.net_dst[0] = event.detection_context[0] = '\0';
+  snprintf(event.file_path, sizeof(event.file_path), "C:\\UserData\\repeated.txt");
+  for (int i = 0; i < 2; ++i) {
+    /* Straddle the one-minute ingestion coalescing boundary by one ns.
+     * Both writes have the same writer, path and projected double. */
+    event.event_time_ns = now - 2000001 + i;
+    snprintf(event.event_id, sizeof(event.event_id), "write-%d", i);
+    assert(!edr_local_evidence_cache_is_candidate(&event));
+    edr_local_evidence_cache_record_behavior(&event);
+  }
+  for (int i = 0; i < 4; ++i) {
+    snprintf(owner.event_id, sizeof(owner.event_id), "promoter-%d", i);
+    snprintf(owner.net_dst, sizeof(owner.net_dst), "192.0.2.%d", 40+i);
+    owner.event_time_ns += 100000;
+    edr_local_evidence_cache_record_behavior(&owner);
+  }
+  EdrSoarCommandMeta meta;
+  retained_recall_contract(&meta, &owner, now, "{\"event_type\":\"file\",\"limit\":50}", 50);
+  assert(!edr_local_evidence_cache_query_authorized_json(meta.result_authorization.command_id, &meta, out, sizeof(out)));
+  fprintf(stderr,"promoted=%d all=%d\n",retained_recall_rows(out,"ring"),retained_recall_rows(out,NULL));
+  assert(retained_recall_rows(out, "ring") == 2);
+  edr_local_evidence_cache_close();
+  edr_pt_cache_shutdown();
+  edr_storage_queue_close();
+  cleanup_test_sqlite_path(path);
+  cleanup_test_sqlite_path(queue_path);
+  edr_local_evidence_cache_test_set_now_unix_ns(0);
+}
+
+static void test_scoped_files_newest_first(void) {
+  const int64_t now=INT64_C(1793100000000000000);
+  char path[640],queue_path[640],out[12000];
+  EdrBehaviorRecord r;
+  assert(make_test_sqlite_path(path,sizeof(path))==0);
+  assert(make_test_sqlite_path(queue_path,sizeof(queue_path))==0);
+  edr_storage_queue_configure(16,24);assert(edr_storage_queue_open(queue_path)==EDR_OK);
+  edr_pt_cache_init();edr_local_evidence_cache_test_set_now_unix_ns(now);
+  assert(edr_local_evidence_cache_open(path,16,24)==0);
+  for(unsigned i=0;i<64;i++) {
+    init_window_replacement_candidate(&r,i,now-i*INT64_C(1000000));
+    r.type=EDR_EVENT_FILE_WRITE; r.net_dst[0]=0; r.net_dport=0;
+    snprintf(r.detection_context,sizeof(r.detection_context),"{\"priority\":\"P1\"}");
+    snprintf(r.file_path,sizeof(r.file_path),"C:\\UserData\\RTRProbe\\run-48\\%s-%03u.txt",i?"previous-marker":"fresh-marker",i);
+    snprintf(r.cmdline,sizeof(r.cmdline),"not-requested-command");
+    assert(edr_local_evidence_cache_is_candidate(&r));
+    edr_local_evidence_cache_record_behavior(&r);
+    if(i==0){
+      edr_local_evidence_cache_close();
+      assert(edr_local_evidence_cache_open(path,16,24)==0);
+    }
+  }
+  EdrSoarCommandMeta meta;
+  retained_recall_contract(&meta,&r,now,"{\"event_type\":\"file\",\"limit\":50,\"time_window_s\":600}",50);
+  assert(!edr_local_evidence_cache_query_authorized_json(meta.result_authorization.command_id,&meta,out,sizeof(out)));
+  cJSON *result=cJSON_Parse(out);assert(result);
+  cJSON *rows=cJSON_GetObjectItemCaseSensitive(result,"rows");
+  int count=cJSON_GetArraySize(rows);
+  assert(count>0&&count<=50&&cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(result,"partial")));
+  assert(strlen(out)<sizeof(out)&&!strstr(out,"not-requested-command"));
+  const char *first=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(rows->child,"file_path"));
+  fprintf(stderr,"fresh_query row_count=%d bytes=%lu first=%s fresh_present=%d\n",count,(unsigned long)strlen(out),first,strstr(out,"fresh-marker")!=NULL);
+  assert(first && strstr(first,"fresh-marker"));
+  double last=(double)now;
+  const cJSON *row;
+  cJSON_ArrayForEach(row,rows){
+    double ts=cJSON_GetNumberValue(cJSON_GetObjectItemCaseSensitive(row,"event_time_ns"));
+    assert(ts>0&&ts<=last); last=ts;
+  }
+  cJSON_Delete(result);
+  char full[16384];
+  assert(!edr_local_evidence_cache_query_authorized_json(meta.result_authorization.command_id,&meta,full,sizeof(full)));
+  assert(retained_recall_rows(full,NULL)>count && strlen(full)>sizeof(out) && strlen(full)<sizeof(full));
+  /* A bare result can fit even when the terminal wrapper would be held.
+   * Leave room for an actual workbench task ID and the other status fields. */
+  cJSON *wrapped = cJSON_CreateObject();
+  assert(wrapped && cJSON_AddStringToObject(wrapped, "raw_detail", full));
+  char *wire = cJSON_PrintUnformatted(wrapped);
+  assert(wire && strlen(wire) + 256u < sizeof(full));
+  fprintf(stderr, "files_full rows=%d raw=%zu quoted=%zu\n",
+          retained_recall_rows(full,NULL), strlen(full), strlen(wire));
+  cJSON_free(wire);
+  cJSON_Delete(wrapped);
+  retained_recall_export("EDR_RECALL_FILES_FULL",&meta,full);
+  retained_recall_contract(&meta,&r,now,"{\"event_type\":\"file\",\"limit\":1}",1);
+  assert(!edr_local_evidence_cache_query_authorized_json(meta.result_authorization.command_id,&meta,out,sizeof(out)));
+  assert(retained_recall_rows(out,NULL)==1 && strstr(out,"fresh-marker") && strstr(out,"\"partial\":true"));
+  assert(edr_local_evidence_cache_query_authorized_json(meta.result_authorization.command_id,&meta,out,512)<0);
+  assert(strstr(out,"byte budget") && !strstr(out,"marker"));
+  snprintf(meta.result_authorization.tenant_id,sizeof(meta.result_authorization.tenant_id),"unrelated");
+  assert(!edr_local_evidence_cache_query_authorized_json(meta.result_authorization.command_id,&meta,out,sizeof(out)));
+  assert(!retained_recall_rows(out,NULL) && !strstr(out,"marker"));
+  edr_local_evidence_cache_close();edr_pt_cache_shutdown();edr_storage_queue_close();
+  cleanup_test_sqlite_path(path);cleanup_test_sqlite_path(queue_path);
+  edr_local_evidence_cache_test_set_now_unix_ns(0);
+}
+#endif
+
 #include "window_recovery_budget_cases.h"
 #include "alert_window_recall_cases.h"
 #include "alert_window_contention_cases.h"
+#if defined(EDR_HAVE_SQLITE)
+static void test_files_query_contention(void) {
+  char path[640], queue_path[640], out[12000];
+  const int64_t now=INT64_C(1793100000000000000);
+  assert(make_test_sqlite_path(path,sizeof(path))==0);
+  assert(make_test_sqlite_path(queue_path,sizeof(queue_path))==0);
+  edr_storage_queue_configure(16,24); assert(edr_storage_queue_open(queue_path)==EDR_OK);
+  edr_local_evidence_cache_test_set_now_unix_ns(now);
+  assert(edr_local_evidence_cache_open(path,16,24)==0);
+  EdrBehaviorRecord sample;
+  init_window_replacement_candidate(&sample,0,now-1000000);
+  sample.type=EDR_EVENT_FILE_WRITE; sample.net_dport=0; sample.net_dst[0]=0;
+  snprintf(sample.detection_context,sizeof(sample.detection_context),"{\"priority\":\"P1\"}");
+  snprintf(sample.file_path,sizeof(sample.file_path),"C:\\UserData\\pin-test.txt");
+  edr_local_evidence_cache_record_behavior(&sample);
+  const WindowContentionCase modes[]={WINDOW_SHORT,WINDOW_RETRY_LIMIT,WINDOW_SCHEDULER_DELAY,
+                                      WINDOW_SHORT_REMAINING,WINDOW_EXPIRES};
+  for (unsigned i=0; i<sizeof(modes)/sizeof(modes[0]); ++i) {
+    edr_local_evidence_cache_test_set_now_unix_ns(now);
+    s_test_monotonic_ns=UINT64_C(1000000000);
+    EdrSoarCommandMeta meta;
+    retained_recall_contract(&meta,&sample,now,"{\"event_type\":\"file\",\"limit\":50,\"time_window_s\":600}",50);
+    if (modes[i]==WINDOW_SHORT_REMAINING) meta.deadline_ms=4;
+    AlertWindowContention ctx={.mode=modes[i],.expiry_ms=meta.result_authorization.expires_unix_ms};
+    atomic_init(&ctx.locked,0); atomic_init(&ctx.release,0);
+    EdrEvidenceCacheStatus before,after;
+    edr_local_evidence_cache_get_status(&before);
+    ctx.thread=evidence_cache_test_start_thread(window_contention_holder,&ctx);
+    uint64_t start=soak_monotonic_ns();
+    while(!atomic_load(&ctx.locked)) {
+      assert(soak_monotonic_ns()-start<UINT64_C(5000000000));
+      window_contention_pause();
+    }
+    edr_local_evidence_cache_test_alert_window_steps(window_contention_step,&ctx);
+    int rc=edr_local_evidence_cache_query_authorized_json(meta.result_authorization.command_id,&meta,out,sizeof(out));
+    edr_local_evidence_cache_test_alert_window_steps(NULL,NULL);
+    window_release_holder(&ctx);
+    edr_local_evidence_cache_get_status(&after);
+    if(modes[i]==WINDOW_SHORT) {
+      assert(!rc && ctx.retries==1 && strstr(out,"pin-test.txt"));
+    } else if(modes[i]==WINDOW_EXPIRES) {
+      assert(rc==-1 && ctx.retries==1 && strstr(out,"expired"));
+    } else {
+      assert(rc==-2 && strstr(out,"pin capacity exhausted"));
+      assert(ctx.retries==(modes[i]==WINDOW_RETRY_LIMIT?2u:modes[i]==WINDOW_SHORT_REMAINING?0u:1u));
+    }
+    assert(after.query_pin_exhausted==before.query_pin_exhausted+(rc==-2));
+  }
+  edr_local_evidence_cache_close(); edr_storage_queue_close();
+  cleanup_test_sqlite_path(path); cleanup_test_sqlite_path(queue_path);
+  edr_local_evidence_cache_test_set_now_unix_ns(0);
+  s_test_monotonic_ns=UINT64_C(1000000000);
+}
+#endif
+
 #include "alert_window_live_contention_cases.h"
 #include "alert_window_pre_page_cases.h"
 #include "owner_manifest_frame_cases.h"
@@ -23085,7 +23258,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (argc == 2 && !strcmp(argv[1], "--alert-window-contention")) {
-    test_alert_window_contention(); return 0;
+    test_alert_window_contention(); test_files_query_contention(); return 0;
   }
 #if defined(_WIN32)
   if (argc == 2 && !strcmp(argv[1], "--alert-window-live-contention")) {
@@ -23110,6 +23283,7 @@ int main(int argc, char **argv) {
 #if defined(EDR_HAVE_SQLITE)
   if(argc==2 && (!strcmp(argv[1],"--retained-context-recall") || !strcmp(argv[1],"--retained-context-probe"))) {
     int enforce=!strcmp(argv[1],"--retained-context-recall");
+    if (enforce) { test_scoped_files_newest_first(); test_repeated_hot_file_promotion(); }
     test_retained_context_recall(enforce);
     if(enforce) {
       test_retained_context_unknown_actor(); test_retained_context_adjacent_ns(0); test_retained_context_adjacent_ns(1);

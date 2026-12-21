@@ -1485,6 +1485,7 @@ typedef enum IsolationStatusMode {
   IsolationStatusActionProof,
   IsolationStatusLegacyQuery,
   IsolationStatusLinuxObservation,
+  IsolationStatusLinuxWorkbench,
 } IsolationStatusMode;
 
 static int isolate_run_status(char *evidence, size_t evidence_cap, IsolationStatusMode mode) {
@@ -1493,7 +1494,7 @@ static int isolate_run_status(char *evidence, size_t evidence_cap, IsolationStat
   const char *hook = getenv("EDR_ISOLATE_STATUS_HOOK");
   char script[1024], stamp[512], outpath[700], cmd[1800];
 #ifdef __linux__
-  const int linux_observe = mode == IsolationStatusLinuxObservation;
+  const int linux_observe = mode == IsolationStatusLinuxObservation || mode == IsolationStatusLinuxWorkbench;
   if (linux_observe) {
     if (isolate_resolve_linux_observer(script, sizeof(script)) != 0) return -2;
   } else
@@ -1518,8 +1519,8 @@ static int isolate_run_status(char *evidence, size_t evidence_cap, IsolationStat
 #elif defined(__linux__)
     if (linux_observe) {
       if (strchr(outpath, '\'')) { remove(outpath); return -1; }
-      formatted = snprintf(cmd, sizeof(cmd), "/usr/bin/timeout -k 1s 25s /bin/bash '%s' observe > '%s' 2>&1",
-                           script, outpath);
+      formatted = snprintf(cmd, sizeof(cmd), "EDR_RTR_VERIFY_REMOVAL=%d /usr/bin/timeout -k 1s 25s /bin/bash '%s' observe > '%s' 2>&1",
+                           mode == IsolationStatusLinuxWorkbench, script, outpath);
     } else {
       formatted = snprintf(cmd, sizeof(cmd), "/bin/bash \"%s\" status > \"%s\" 2>&1", script, outpath);
     }
@@ -4088,10 +4089,33 @@ static void do_rtq_query(const char *cmd_id, const uint8_t *pl, size_t len, cons
     return;
   }
   (void)pl; (void)len; /* Only the already verified frozen purpose owns this query. */
-  char detail[12000];
-  if (edr_local_evidence_cache_query_authorized_json(cmd_id, sm, detail, sizeof(detail)) != 0) {
+  /* Only signed file queries budget the extra escaping of raw_detail.
+   * Preserve the producer ceiling for all other cached queries. */
+  char detail[EDR_COMMAND_STATE_DETAIL_CAP];
+  size_t cap = 12000u;
+  long type;
+  if (sm && memchr(sm->result_authorization.content_contract, 0, sizeof(sm->result_authorization.content_contract))) {
+    const char *contract = sm->result_authorization.content_contract;
+    if (!parse_json_int_field((const uint8_t *)contract, strlen(contract), "event_type", &type) &&
+        type == EDR_EVENT_FILE_WRITE) cap = sizeof(detail);
+  }
+  if (edr_local_evidence_cache_query_authorized_json(cmd_id, sm, detail, cap) != 0) {
     s_exec_fail++;
-    audit_both(cmd_id, "rtq_query: scoped query rejected or unavailable");
+    /* Preserve the first failure locally without logging request/row text
+     * or changing the signed failure receipt. */
+    static const char *const causes[] = {
+      "evidence query authorization invalid", "evidence query authorization expired",
+      "evidence query pin capacity exhausted", "evidence query queue pin unavailable or exhausted",
+      "evidence query snapshot busy", "evidence query snapshot prepare failed",
+      "evidence query storage unavailable", "evidence query queue integrity or storage failure",
+      "evidence query deadline reached", "evidence query result byte budget exhausted",
+      "evidence query retained context storage failure", "evidence query pre-context integrity failed",
+      "evidence query post-context hash or identity invalid"
+    };
+    const char *cause = "rtq_query: scoped query rejected or unavailable";
+    for (size_t i = 0; i < sizeof(causes)/sizeof(causes[0]); ++i)
+      if (!strcmp(detail, causes[i])) { cause = causes[i]; break; }
+    audit_both(cmd_id, cause);
     soar_emit(cmd_id, sm, EdrCmdExecFailed, 2, detail);
     return;
   }
@@ -6830,8 +6854,14 @@ void edr_command_execute_received_envelope(const char *command_id, const char *c
       do_restore_host(id, sm);
       return;
     case EDR_COMMAND_KIND_ISOLATE_STATUS:
-      do_isolate_status(id, sm, !strcmp(command_type, "containment_observation_v2")
-        ? IsolationStatusLinuxObservation : IsolationStatusLegacyQuery);
+      /* Automated containment probes accept current state only. Restrict the
+       * extra read-only checkpoint check to signed workbench requests. */
+      if (!strcmp(command_type, "containment_observation_v2")) {
+        do_isolate_status(id, sm, !strncmp(id, "cmd_wbr_", 8)
+          ? IsolationStatusLinuxWorkbench : IsolationStatusLinuxObservation);
+      } else {
+        do_isolate_status(id, sm, IsolationStatusLegacyQuery);
+      }
       return;
     case EDR_COMMAND_KIND_KILL_PROCESS: {
       EdrCommandExecutionStatus status = edr_command_kill_process(id, payload, payload_len, sm);

@@ -147,6 +147,7 @@ typedef struct {
   uint8_t registry_name_observation;
   uint8_t runtime_write; /* Only used by the optional pre-context buffer. */
   uint8_t inotify_write; /* Object-only hot-ring entry, never a writer identity. */
+  uint32_t capture_seq; /* In-memory only. Promotions copy the original slot. */
   int64_t event_time_ns;
   uint32_t type;
   uint32_t pid;
@@ -2308,6 +2309,9 @@ static int ring_record_to(RingSlot *ring, uint32_t slots, uint32_t *pos,
   int evicted = s->used ? 1 : 0;
   memset(s, 0, sizeof(*s));
   s->used = 1u;
+  /* ring_record immediately follows context_ring_capture under the same
+   * cache lock. Neither an event ID nor a PID is inferred from this tag. */
+  if (ring == s_context_ring || ring == s_ring) s->capture_seq = s_context_ring_pos;
   s->registry_name_observation = r->registry_name_observation;
   s->event_time_ns = record_time_ns(r);
   s->type = (uint32_t)r->type;
@@ -10063,8 +10067,9 @@ void edr_local_evidence_bind_resolver(const char *tenant, const char *endpoint) 
   const char *path = getenv("EDR_RTR_DNSMASQ_LOG");
   evidence_cache_lock();
   memset(&s_resolver, 0, sizeof(s_resolver));
-  if (!path || !*path) { evidence_cache_unlock(); return; }
-  if (strcmp(path, "/var/log/dnsmasq.log") || !tenant || !*tenant || !endpoint || !*endpoint ||
+  int policy = resolver_log_policy(path);
+  if (!policy) { evidence_cache_unlock(); return; }
+  if (policy < 0 || !tenant || !*tenant || !endpoint || !*endpoint ||
       !strcasecmp(tenant, "auto") || !strcasecmp(endpoint, "auto") ||
       strlen(tenant) >= sizeof(s_resolver.tenant) || strlen(endpoint) >= sizeof(s_resolver.endpoint)) {
     evidence_cache_unlock();
@@ -10073,13 +10078,16 @@ void edr_local_evidence_bind_resolver(const char *tenant, const char *endpoint) 
   }
   struct stat info;
   int fd = resolver_log_open(&info);
+  /* Absence at startup is ordinary on hosts without dnsmasq. Do not
+   * advertise a partial scan or start reading a later unrelated file. */
+  if (fd < 0 && !path) { evidence_cache_unlock(); return; }
   s_resolver.enabled = 1;
   copy_s(s_resolver.tenant, sizeof(s_resolver.tenant), tenant);
   copy_s(s_resolver.endpoint, sizeof(s_resolver.endpoint), endpoint);
   if (fd >= 0) {
     resolver_start_at_end(&s_resolver, &info);
     close(fd);
-  } else {
+  } else if (path) {
     fprintf(stderr, "[rtr] dedicated resolver log not available or untrusted\n");
   }
   evidence_cache_unlock();
@@ -15167,11 +15175,25 @@ failed:
 
 #if defined(EDR_HAVE_SQLITE)
 typedef struct { int64_t expires_ms; uint64_t until_mono_ns; } EvidenceQueryDeadline;
+static int evidence_query_acquire_lock(uint64_t started_mono_ns, const EvidenceQueryDeadline *deadline);
 static int authorized_query_interrupted(void *arg) {
   const EvidenceQueryDeadline *deadline = (const EvidenceQueryDeadline *)arg;
   return alert_window_now_ms() >= deadline->expires_ms ||
          edr_monotonic_ns() >= deadline->until_mono_ns;
 }
+
+/* File writes arrive in a different order from their event timestamps:
+ * a window can promote prior observations into the ring after a newer write.
+ * Keep exact integer sort keys until selection, within the existing row and
+ * serialized-byte caps. Pre-context digests identify repeated bundle items. */
+typedef struct {
+  int64_t ts;
+  size_t bytes;
+  cJSON *row;
+  unsigned char pre_digest[32];
+  const RingSlot *slot;
+  int pre;
+} RecentFileRow;
 
 typedef struct {
   const RtqFilter *filter;
@@ -15181,7 +15203,72 @@ typedef struct {
   unsigned *returned;
   int *matched,*partial;
   const char *error;
+  RecentFileRow *recent;
+  int64_t omitted_at;
 } EvidenceQueueQuery;
+
+/* Merge the already-authorized projections from all bounded stores. Once
+ * any row is omitted, older rows cannot fill its place and make the result
+ * look continuous. Equal times keep source order, never merge by PID/path.
+ * Takes ownership of row, including on failure. */
+static int select_recent_file(EvidenceQueueQuery *q, cJSON *row,
+                              int64_t ts, const unsigned char *pre_digest, const RingSlot *slot) {
+  if (!row) goto failed;
+  *q->matched = 1;
+  unsigned n = *q->returned;
+  /* One hot slot can be promoted to the result ring by many alerts.
+   * Never collapse different captures or independent durable sources. */
+  if (slot && slot->capture_seq) {
+    for (unsigned i=0; i<n; ++i) {
+      const RingSlot *other = q->recent[i].slot;
+      if (other && other->capture_seq == slot->capture_seq && !memcmp(other,slot,sizeof(*slot))) {
+        cJSON_Delete(row);
+        return 1;
+      }
+    }
+  }
+  if (ts <= q->omitted_at || (n == q->filter->limit && ts <= q->recent[n-1].ts)) {
+    *q->partial = 1;
+    cJSON_Delete(row);
+    return 1;
+  }
+  char *encoded = cJSON_PrintUnformatted(row);
+  if (!encoded) goto failed;
+  /* The terminal stores JSON as a quoted raw_detail string before
+   * projection. Include the extra escaping of Windows paths and keys.
+   * Unformatted JSON cannot contain unescaped control bytes. */
+  size_t bytes = 1u;
+  for (const char *p = encoded; *p; ++p)
+    bytes += (*p == '"' || *p == '\\') ? 2u : 1u;
+  cJSON_free(encoded);
+  unsigned pos = n;
+  while (pos && q->recent[pos-1].ts < ts) --pos;
+  while (n > pos && (n >= q->filter->limit || *q->encoded_bytes > q->envelope ||
+                     bytes > q->envelope - *q->encoded_bytes)) {
+    RecentFileRow *old = &q->recent[--n];
+    *q->encoded_bytes -= old->bytes;
+    q->omitted_at = old->ts;
+    cJSON_Delete(old->row);
+    *q->partial = 1;
+  }
+  *q->returned = n;
+  if (*q->encoded_bytes > q->envelope || bytes > q->envelope - *q->encoded_bytes) {
+    q->omitted_at = ts;
+    *q->partial = 1;
+    cJSON_Delete(row);
+    return 1;
+  }
+  memmove(q->recent+pos+1, q->recent+pos, (n-pos)*sizeof(*q->recent));
+  q->recent[pos] = (RecentFileRow){.ts=ts, .bytes=bytes, .row=row, .slot=slot, .pre=pre_digest!=NULL};
+  if (pre_digest) memcpy(q->recent[pos].pre_digest,pre_digest,32);
+  *q->encoded_bytes += bytes;
+  *q->returned = n+1u;
+  return 1;
+failed:
+  cJSON_Delete(row);
+  q->error = "evidence query file projection allocation failed";
+  return -1;
+}
 
 static int authorized_queue_cancel(void *opaque) {
   EvidenceQueueQuery *q=opaque;
@@ -15291,6 +15378,10 @@ static int authorized_queue_visit(const char *event_id,const EdrStorageQueueLoca
   const char *fields[16]={event->endpoint_id,event->process_name,event->exe_path,event->cmdline,file,dns,ip,reg,value,op,
       start,creation,event->process_generation_source,event->source_completeness,event->truncated_fields,port_text};
   row=authorized_query_row(f,"event_queue",event->event_time_ns,(uint32_t)event->type,event->pid,event->ppid,fields);
+  if(q->recent) {
+    result=select_recent_file(q,row,event->event_time_ns,NULL,NULL);
+    row=NULL;goto done;
+  }
   if(!row || !(encoded=cJSON_PrintUnformatted(row))) goto allocation_failed;
   *q->matched=1;
   size_t bytes=strlen(encoded)+1u;
@@ -15361,7 +15452,8 @@ static int authorized_context_timestamp(sqlite3_stmt *st, int column, int64_t *o
 }
 
 static int authorized_context_row(EvidenceQueueQuery *q, const cJSON *event,
-    const char *endpoint, int pre, int64_t ts) {
+    const char *endpoint, const unsigned char *pre_digest, int64_t ts) {
+  int pre = pre_digest != NULL;
   const RtqFilter *f = q->filter;
   int64_t type, pid, ppid, port = 0;
   uint64_t start = 0, birth = 0;
@@ -15420,6 +15512,7 @@ static int authorized_context_row(EvidenceQueueQuery *q, const cJSON *event,
     cJSON_DeleteItemFromObjectCaseSensitive(row, "event_time_ns");
     if (!manifest_add_i64(row, "event_time_ns", ts)) { cJSON_Delete(row); row=NULL; }
   }
+  if (q->recent) return select_recent_file(q,row,ts,pre_digest,NULL);
   char *encoded = row ? cJSON_PrintUnformatted(row) : NULL;
   if (!encoded) { cJSON_Delete(row); q->error = "evidence query context allocation failed"; return -1; }
   size_t bytes = strlen(encoded)+1u; cJSON_free(encoded); *q->matched = 1;
@@ -15477,7 +15570,7 @@ static int authorized_retained_context(EvidenceQueueQuery *q,
     if (!schema || strcmp(schema, "p0_post_context_event.v1")) { cJSON_Delete(event); goto integrity; }
     int64_t ts;
     if (!authorized_context_timestamp(st, 3, &ts)) { cJSON_Delete(event); goto integrity; }
-    rc = authorized_context_row(q, event, authorization->endpoint_id, 0, ts); cJSON_Delete(event);
+    rc = authorized_context_row(q, event, authorization->endpoint_id, NULL, ts); cJSON_Delete(event);
     if (rc <= 0) goto done;
   }
   if (step != SQLITE_DONE) goto storage;
@@ -15499,8 +15592,11 @@ static int authorized_retained_context(EvidenceQueueQuery *q,
   /* At most the signed output row limit of returned pre-event identities.
    * Whole retained objects are deduplicated; independent post occurrences are
    * never collapsed merely because their projected fields look alike. */
-  seen = calloc(q->filter->limit, 32u); unsigned seen_count = 0;
-  if (!seen) { q->error = "evidence query context allocation failed"; goto done; }
+  unsigned seen_count = 0;
+  if (!q->recent) {
+    seen = calloc(q->filter->limit, 32u);
+    if (!seen) { q->error = "evidence query context allocation failed"; goto done; }
+  }
   while ((step = sqlite3_step(st)) == SQLITE_ROW) {
     if (examined++ >= scan_limit) { *q->partial = 1; rc = 0; break; }
     ++*scanned;
@@ -15551,12 +15647,17 @@ static int authorized_retained_context(EvidenceQueueQuery *q,
       }
       EdrSha256Ctx hash; edr_sha256_init(&hash); edr_sha256_update(&hash,(const uint8_t *)item_raw,(size_t)item_bytes); edr_sha256_final(&hash,digest);
       int duplicate = 0;
-      for (unsigned i=0; i<seen_count; ++i) if (!memcmp(digest,seen[i],32u)) { duplicate=1; break; }
+      if (q->recent) {
+        for (unsigned i=0; i<*q->returned; ++i)
+          if (q->recent[i].pre && !memcmp(digest,q->recent[i].pre_digest,32u)) { duplicate=1; break; }
+      } else {
+        for (unsigned i=0; i<seen_count; ++i) if (!memcmp(digest,seen[i],32u)) { duplicate=1; break; }
+      }
       if (duplicate) { cJSON_Delete(item); continue; }
       unsigned before = *q->returned;
-      rc = authorized_context_row(q, item, authorization->endpoint_id, 1, ts);
+      rc = authorized_context_row(q, item, authorization->endpoint_id, digest, ts);
       cJSON_Delete(item);
-      if (*q->returned > before && seen_count<q->filter->limit) memcpy(seen[seen_count++],digest,32u);
+      if (seen && *q->returned > before && seen_count<q->filter->limit) memcpy(seen[seen_count++],digest,32u);
       if (rc<=0) break;
     }
     sqlite3_finalize(items);
@@ -15724,7 +15825,38 @@ int edr_local_evidence_cache_query_authorized_json(const char *command_id,
   /* Match the frozen request's clock, not a later execution wall clock. */
   filter.from_ns = from_ns; filter.until_ns = until_ns;
   size_t envelope = cap-1u < (size_t)max_bytes ? cap-1u : (size_t)max_bytes;
-  if (!evidence_cache_try_query_lock()) {
+  int acquired;
+#if defined(EDR_HAVE_SQLITE)
+  EvidenceQueryDeadline deadline = {meta->issued_at_unix_ms+meta->deadline_ms, 0};
+  if (deadline.expires_ms > a->expires_unix_ms) deadline.expires_ms = a->expires_unix_ms;
+  uint64_t mono = edr_monotonic_ns(), remaining = (uint64_t)(deadline.expires_ms-now_ms)*1000000ULL;
+  deadline.until_mono_ns = UINT64_MAX-mono < remaining ? UINT64_MAX : mono+remaining;
+#if defined(_WIN32) || defined(EDR_LOCAL_EVIDENCE_CACHE_TESTING)
+  /* A Windows file burst can briefly hold the cache mutex. Wait only for
+   * that pin, before opening a snapshot, within the original signed lease. */
+  if (filter.has_type && filter.type == EDR_EVENT_FILE_WRITE && !filter.file_sha256[0] &&
+      !filter.file_ext[0]
+#ifndef _WIN32
+      && s_test_alert_window_step
+#endif
+     ) {
+    if (!mono || mono > UINT64_MAX - 20000000ULL) {
+      copy_s(out, cap, "evidence query deadline reached"); return -1;
+    }
+    int rc = evidence_query_acquire_lock(mono, &deadline);
+    acquired = rc == 0;
+    if (rc == EDR_PARENT_CONTEXT_ERROR_EXPIRED ||
+        (acquired && (alert_window_now_ms() < issued || authorized_query_interrupted(&deadline)))) {
+      if (acquired) evidence_cache_unlock();
+      copy_s(out, cap, "evidence query authorization expired"); return -1;
+    }
+  } else
+#endif
+#endif
+  {
+    acquired = evidence_cache_try_query_lock();
+  }
+  if (!acquired) {
     atomic_fetch_add_explicit(&s_query_pin_exhausted,1u,memory_order_relaxed);
     copy_s(out, cap, "evidence query pin capacity exhausted"); return -2;
   }
@@ -15736,11 +15868,13 @@ int edr_local_evidence_cache_query_authorized_json(const char *command_id,
   sqlite3_stmt *st = NULL;
   EdrBehaviorRecord *command_identity = NULL;
   int transaction = 0;
-  EvidenceQueryDeadline deadline = {meta->issued_at_unix_ms+meta->deadline_ms, 0};
-  if (deadline.expires_ms > a->expires_unix_ms) deadline.expires_ms = a->expires_unix_ms;
-  uint64_t mono = edr_monotonic_ns(), remaining = (uint64_t)(deadline.expires_ms-now_ms)*1000000ULL;
-  deadline.until_mono_ns = UINT64_MAX-mono < remaining ? UINT64_MAX : mono+remaining;
+  EvidenceQueueQuery context = {&filter,&deadline,rows,envelope,&encoded_bytes,&returned,&matched,&partial,NULL,NULL,0};
   if (!s_db || !rows) { copy_s(out, cap, "evidence query storage unavailable"); goto finish; }
+  if (filter.has_type && filter.type == EDR_EVENT_FILE_WRITE &&
+      !filter.file_sha256[0] && !filter.file_ext[0]) {
+    context.recent = calloc(filter.limit,sizeof(*context.recent));
+    if (!context.recent) goto allocation_failed;
+  }
   if (filter.cmdline_contains[0]) {
     command_identity = calloc(1, sizeof(*command_identity));
     if (!command_identity) goto allocation_failed;
@@ -15751,7 +15885,7 @@ int edr_local_evidence_cache_query_authorized_json(const char *command_id,
   if (exec_sql("BEGIN;") != 0) { copy_s(out, cap, "evidence query snapshot busy"); goto finish; }
   transaction = 1;
   if (!filter.file_sha256[0]) {
-    for (unsigned i = 0; i < EDR_EVIDENCE_RING_SLOTS && returned < filter.limit; ++i) {
+    for (unsigned i = 0; i < EDR_EVIDENCE_RING_SLOTS && (context.recent || returned < filter.limit); ++i) {
       const RingSlot *r = &s_ring[(s_ring_pos+EDR_EVIDENCE_RING_SLOTS-1u-i)%EDR_EVIDENCE_RING_SLOTS];
       if (!r->used || strcmp(r->tenant_id, a->tenant_id) || strcmp(r->endpoint_id, a->endpoint_id)) continue;
       ++scanned;
@@ -15767,6 +15901,10 @@ int edr_local_evidence_cache_query_authorized_json(const char *command_id,
           start, creation, r->process_generation_source, r->source_completeness, r->source_truncated_fields, port};
       cJSON *row = authorized_query_row(&filter, "ring", r->event_time_ns, r->type, r->pid, r->ppid, fields);
       if (!row) goto allocation_failed;
+      if (context.recent) {
+        if (select_recent_file(&context,row,r->event_time_ns,NULL,r)<0) goto allocation_failed;
+        continue;
+      }
       matched = 1;
       char *encoded = cJSON_PrintUnformatted(row);
       if (!encoded) { cJSON_Delete(row); goto allocation_failed; }
@@ -15796,7 +15934,7 @@ int edr_local_evidence_cache_query_authorized_json(const char *command_id,
     copy_s(out, cap, "evidence query snapshot prepare failed"); goto finish;
   }
   int step = SQLITE_DONE;
-  while (returned < filter.limit && (step = sqlite3_step(st)) == SQLITE_ROW) {
+  while ((context.recent || returned < filter.limit) && (step = sqlite3_step(st)) == SQLITE_ROW) {
     ++scanned;
     cJSON *row = NULL;
     if (filter.file_sha256[0]) {
@@ -15841,6 +15979,10 @@ int edr_local_evidence_cache_query_authorized_json(const char *command_id,
           !cJSON_AddStringToObject(row, "context_window_gap_reason", window_gap)) {
         cJSON_Delete(row); copy_s(out, cap, "evidence query window metadata invalid"); goto finish;
       }
+      if (context.recent) {
+        if (select_recent_file(&context,row,ts,NULL,NULL)<0) goto allocation_failed;
+        continue;
+      }
     }
     matched = 1;
     char *encoded = cJSON_PrintUnformatted(row);
@@ -15855,9 +15997,7 @@ int edr_local_evidence_cache_query_authorized_json(const char *command_id,
   if (step != SQLITE_DONE && step != SQLITE_ROW) { copy_s(out, cap, "evidence query snapshot failed or deadline reached"); goto finish; }
   if (returned == filter.limit || scanned >= filter.limit*20u+100u) partial = 1;
   sqlite3_finalize(st); st = NULL;
-  if (!filter.file_sha256[0] && returned < filter.limit && !partial) {
-    EvidenceQueueQuery context = {&filter, &deadline, rows, envelope, &encoded_bytes,
-        &returned, &matched, &partial, NULL};
+  if (!filter.file_sha256[0] && (context.recent || (returned < filter.limit && !partial))) {
     if (authorized_retained_context(&context, a, &scanned) < 0) {
       copy_s(out, cap, context.error ? context.error : "evidence query retained context failed"); goto finish;
     }
@@ -15865,7 +16005,7 @@ int edr_local_evidence_cache_query_authorized_json(const char *command_id,
   if (authorized_query_interrupted(&deadline)) { copy_s(out, cap, "evidence query deadline reached"); goto finish; }
   if (exec_sql("COMMIT;") != 0) { copy_s(out, cap, "evidence query snapshot close failed"); goto finish; }
   transaction = 0;
-  if(!filter.file_sha256[0] && returned<filter.limit) {
+  if(!filter.file_sha256[0] && (context.recent || returned<filter.limit)) {
     EdrStorageQueueLocalQuery query={0};
     query.tenant_id=a->tenant_id; query.endpoint_id=a->endpoint_id;
     query.from_ns=from_ns; query.until_ns=until_ns; query.has_type=filter.has_type;
@@ -15875,7 +16015,6 @@ int edr_local_evidence_cache_query_authorized_json(const char *command_id,
     query.process_start_key=filter.process_start_key; query.process_creation_filetime_100ns=filter.process_creation_filetime_100ns;
     query.max_rows=1000; query.max_scan=filter.limit*20u+100u;
     query.max_payload_bytes=4u*EDR_EVIDENCE_MANIFEST_MAX_BYTES; query.until_mono_ns=deadline.until_mono_ns;
-    EvidenceQueueQuery context={&filter,&deadline,rows,envelope,&encoded_bytes,&returned,&matched,&partial,NULL};
     EdrStorageQueueLocalQueryStats query_stats={0};
     int queue_result=edr_storage_queue_query_local_snapshot(&query,authorized_queue_visit,authorized_queue_cancel,&context,&query_stats);
     scanned+=query_stats.scanned;
@@ -15887,6 +16026,14 @@ int edr_local_evidence_cache_query_authorized_json(const char *command_id,
       goto finish;
     }
     if(queue_result>0) partial=1;
+  }
+  if (context.recent) {
+    for (unsigned i=0; i<returned; ++i) {
+      if (!cJSON_AddItemToArray(rows,context.recent[i].row)) goto allocation_failed;
+      context.recent[i].row=NULL;
+    }
+    free(context.recent);
+    context.recent=NULL;
   }
 #ifdef __linux__
   if (include_dns && !matched) {
@@ -15945,6 +16092,10 @@ finish:
   if (s_db) sqlite3_progress_handler(s_db, 0, NULL, NULL);
   if (transaction) sqlite_rollback_silent();
   free(command_identity);
+  if (context.recent) {
+    for (unsigned i=0; i<returned; ++i) cJSON_Delete(context.recent[i].row);
+    free(context.recent);
+  }
 #endif
   cJSON_Delete(result);
   evidence_cache_unlock();
@@ -16700,38 +16851,42 @@ static void alert_window_retry_pause(void) {
 #endif
 }
 
-static int alert_window_acquire_lock(const AlertWindowRead *read) {
+static int evidence_query_acquire_lock(uint64_t started_mono_ns, const EvidenceQueryDeadline *deadline) {
   if (evidence_cache_try_query_lock()) return 0;
-  const uint64_t retry_until = read->started_mono_ns + 20000000ULL;
+  const uint64_t retry_until = started_mono_ns + 20000000ULL;
   const uint64_t wait_started = evidence_cache_clock_ns();
   /* Collection maintenance cooperates within a 20 ms elapsed-time budget
    * measured on a monotonic clock. Bound retry count independently. */
   for (unsigned retry = 0; retry < 2; ++retry) {
     uint64_t now = alert_window_clock_ns();
-    if (alert_window_now_ms() >= read->deadline.expires_ms) return EDR_PARENT_CONTEXT_ERROR_EXPIRED;
-    if (now < read->started_mono_ns ||
-        now >= read->deadline.until_mono_ns || read->deadline.until_mono_ns - now < 5000000ULL ||
+    if (alert_window_now_ms() >= deadline->expires_ms) return EDR_PARENT_CONTEXT_ERROR_EXPIRED;
+    if (now < started_mono_ns ||
+        now >= deadline->until_mono_ns || deadline->until_mono_ns - now < 5000000ULL ||
         now >= retry_until || retry_until - now < 5000000ULL)
       return EDR_PARENT_CONTEXT_ERROR_BUSY;
     alert_window_retry_pause();
     now = alert_window_clock_ns();
-    if (alert_window_now_ms() >= read->deadline.expires_ms) return EDR_PARENT_CONTEXT_ERROR_EXPIRED;
-    if (now < read->started_mono_ns || now >= read->deadline.until_mono_ns || now >= retry_until)
+    if (alert_window_now_ms() >= deadline->expires_ms) return EDR_PARENT_CONTEXT_ERROR_EXPIRED;
+    if (now < started_mono_ns || now >= deadline->until_mono_ns || now >= retry_until)
       return EDR_PARENT_CONTEXT_ERROR_BUSY;
     if (evidence_cache_try_query_lock()) {
       s_evidence_cache_lock_tls.wait_ns =
           evidence_cache_elapsed_ns(wait_started, s_evidence_cache_lock_tls.acquired_ns);
       /* The scheduler may pause this thread between the check and try. */
       now = alert_window_clock_ns();
-      if (now < read->started_mono_ns || now >= retry_until) {
+      if (now < started_mono_ns || now >= retry_until) {
         evidence_cache_unlock();
-        return alert_window_now_ms() >= read->deadline.expires_ms
+        return alert_window_now_ms() >= deadline->expires_ms
             ? EDR_PARENT_CONTEXT_ERROR_EXPIRED : EDR_PARENT_CONTEXT_ERROR_BUSY;
       }
       return 0;
     }
   }
   return EDR_PARENT_CONTEXT_ERROR_BUSY;
+}
+
+static int alert_window_acquire_lock(const AlertWindowRead *read) {
+  return evidence_query_acquire_lock(read->started_mono_ns, &read->deadline);
 }
 #endif
 

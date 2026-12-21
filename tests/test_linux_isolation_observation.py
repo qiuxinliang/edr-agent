@@ -89,13 +89,13 @@ else:
     env.update(CASE_ROOT=str(root), PATH=str(tools), EDR_ISOLATE_STATE_PATH=str(state))
     bash = shutil.which("bash")
 
-    def check(expected, **overrides):
+    def check(expected, restored=False, **overrides):
         before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in (state, lock) if p.is_file()}
         proof = subprocess.run([bash, str(SCRIPT), "observe"], env=dict(env, **overrides),
                                text=True, capture_output=True, check=True, timeout=5)
         actual = json.loads(proof.stdout)
         assert actual["schema"] == "edr.isolation.observation.v2", actual
-        assert actual["state"] == expected and actual["restoration_verified"] is False, actual
+        assert actual["state"] == expected and actual["restoration_verified"] is restored, actual
         assert not (root / "unexpected-write").exists(), "observer tried to modify the firewall"
         for path, receipt in before.items():
             assert (path.read_bytes(), path.stat().st_mtime_ns) == receipt, path
@@ -104,6 +104,8 @@ else:
     for backend in ("iptables", "ip6tables"):
         (root / backend).write_text(ADMIN_RULES)
     check("normal")
+    workbench = {"EDR_RTR_VERIFY_REMOVAL": "1"}
+    check("normal", **workbench)
     assert not state.parent.exists(), "audit-only check created isolation state"
     check("unknown", FAIL_TOOL="ip6tables")
     check("unknown", FAIL_TOOL="nft")
@@ -125,6 +127,21 @@ else:
     check("unknown")  # Unfinished state with missing rules.
     state.write_text(nft_baseline + "phase=restored\n")
     check("normal")
+
+    check("normal", **workbench)  # No verified application before removal.
+    recovered = nft_baseline + "ports=443\naddresses=192.0.2.1\n" + (
+        f"rules_sha256={hashlib.sha256(NFT_ISOLATED.encode()).hexdigest()}\nphase=restored\n")
+    state.write_text(recovered)
+    check("normal")  # Automatic state probe never confirms historical recovery.
+    check("normal", restored=True, **workbench)
+    check("unknown", FAIL_TOOL="ip6tables", **workbench)
+    (root / "nft").write_text(NFT_ISOLATED)
+    check("unknown", **workbench)
+    (root / "nft").write_text("")
+    state.write_text(recovered + "owner=fake\n")
+    check("normal", **workbench)
+    state.write_text(recovered.replace("table=edr_isolate", "table=other"))
+    check("unknown", **workbench)
 
     ipt_baseline = "version=3\nengine=iptables_owned\nprefix=EDR_ISOLATE\n"
     for backend in ("iptables", "ip6tables"):
@@ -148,5 +165,14 @@ else:
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
         check("unknown")
     check("isolated")
+    for backend in ("iptables", "ip6tables"):
+        (root / backend).write_text(ADMIN_RULES)
+        for direction in ("IN", "OUT"):
+            ipt_baseline += f"restore_pending={backend}_EDR_ISOLATE_{direction}\n"
+    state.write_text(ipt_baseline + "phase=restored\n")
+    check("normal", restored=True, **workbench)
+    check("normal")
+    state.write_text(ipt_baseline.replace("restore_pending=iptables_EDR_ISOLATE_OUT\n", "") + "phase=restored\n")
+    check("normal", **workbench)
 
 print("PASS: Linux observation detects complete, missing, conflicting and partial firewall evidence without changes")

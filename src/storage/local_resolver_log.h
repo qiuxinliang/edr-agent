@@ -1,4 +1,4 @@
-/* Local dnsmasq file logging is opt-in. Never use a remote-supplied path.
+/* Only an existing, locally administered dedicated log is eligible. Never enable logging.
  * A snapshot belongs only to this cache lifetime and this agent identity. */
 #pragma once
 
@@ -20,6 +20,13 @@ typedef struct {
   int enabled;
 } LocalResolverScope;
 
+/* An unset variable discovers the standard log. An explicit empty value
+ * or "off" disables discovery. No value ever supplies a path to openat. */
+static inline int resolver_log_policy(const char *setting) {
+  if (!setting || !strcmp(setting, "/var/log/dnsmasq.log")) return 1;
+  if (!*setting || !strcasecmp(setting, "off")) return 0;
+  return -1;
+}
 
 static inline int resolver_log_open(struct stat *info) {
   const char *parts[] = {"/var", "log", "dnsmasq.log"};

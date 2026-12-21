@@ -9,7 +9,7 @@ if [[ ${1:-} == observe ]]; then
  umask 077
 
  report() {
-  printf '{"schema":"edr.isolation.observation.v2","state":"%s","restoration_verified":false,"reason":"%s"}\n' "$1" "$2"
+  printf '{"schema":"edr.isolation.observation.v2","state":"%s","restoration_verified":%s,"reason":"%s"}\n' "$1" "${3:-false}" "$2"
  }
  unknown() { report unknown os_state_unverified; exit 0; }
 
@@ -162,6 +162,27 @@ if [[ ${1:-} == observe ]]; then
   first=$(awk -v builtin="$builtin" '$1=="-A" && $2==builtin { print; exit }' "$work/$tool") || return 1
   [[ ${actual%% *} = "$expected" && $first = "-A $builtin -j $chain_name" ]]
  }
+ # A restored phase may also be written after an interrupted apply.
+ # Require proof of a complete baseline in addition to the live checks
+ # for absent product rules across all three firewall views.
+ removal_recorded() {
+  local tool name digest
+  case $engine in
+   nftables)
+    [[ $(field owner) =~ ^[.a-zA-Z0-9_-]+$ && $(field rules_sha256) =~ ^[a-f0-9]{64}$ &&
+       $(field ports) =~ ^[0-9]+(,[0-9]+)*$ && $(field addresses) =~ ^[0-9a-fA-F.:/]+(,[0-9a-fA-F.:/]+)*$ &&
+       -z $(field restore_pending) ]] ;;
+   iptables_owned)
+    for tool in iptables ip6tables; do
+     for name in "$input" "$output"; do
+      digest=$(field "${tool}_${name}") || return 1
+      [[ $digest =~ ^[a-f0-9]{64}$ ]] && grep -Fxq "restore_pending=${tool}_${name}" "$state" || return 1
+     done
+    done
+    [[ $(grep -c '^restore_pending=' "$state") = 4 ]] ;;
+  esac
+ }
+ restored=false
  verified=normal
  if [[ $native = 1 ]]; then
   [[ $compat = 0 && $markers4 = 0 && $markers6 = 0 && $engine = nftables && -z $phase && $(field version) = 2 && $(field table) = "$table" ]] || unknown
@@ -193,13 +214,14 @@ if [[ ${1:-} == observe ]]; then
    iptables_owned) [[ $(field version) = 3 && $(field prefix) = "$chain" ]] || unknown ;;
    *) unknown ;;
   esac
+  if [[ ${EDR_RTR_VERIFY_REMOVAL:-0} = 1 ]] && removal_recorded; then restored=true; fi
  fi
  if [[ $locked = 1 ]]; then
   [[ $state.lock -ef /proc/$$/fd/9 ]] || unknown
  else
   [[ ! -e $state.lock && ! -L $state.lock && ! -e $state && ! -L $state ]] || unknown
  fi
- report "$verified" ""
+ report "$verified" "" "$restored"
  exit 0
 fi
 
