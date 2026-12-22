@@ -35,6 +35,7 @@
 #include "edr/collector.h"
 #include "collector_health_json.h"
 #include "etw_loss.h"
+#include "agent_storage_footprint.h"
 #include "evidence_cache_health_json.h"
 #include "queue_retention_health_json.h"
 #include "edr/command.h"
@@ -2947,7 +2948,9 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
   if (!evidence_path || !evidence_path[0]) evidence_path = agent->cfg.offline.evidence_cache_path;
   if (evidence_status.path[0]) evidence_path = evidence_status.path;
   int evidence_volume_rc = edr_storage_physical_admit(evidence_path, 0, 0, &evidence_volume);
-  char storage_protection_json[1536];
+  EdrAgentStorageFootprint agent_footprint;
+  edr_agent_storage_footprint_get(&agent->cfg, edr_monotonic_ns() / 1000000ULL, 0, &agent_footprint);
+  char storage_protection_json[2048];
   snprintf(storage_protection_json, sizeof(storage_protection_json),
       "{\"directory_hard_limit\":false,\"policy_restart_required\":%s,\"min_free_bytes\":%llu,"
       "\"queue_probe_ok\":%s,\"queue_space_available\":%s,\"queue_available_bytes\":%llu,"
@@ -2956,7 +2959,10 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
       "\"new_record_bytes\":%llu,\"legacy_bytes\":%llu,\"reserved_bytes\":%llu,"
       "\"protected_floor_bytes\":%llu,\"reserved_owner_count\":%llu,\"update_headroom_bytes\":%llu,"
       "\"record_count\":%llu,\"reserved_record_slots\":%llu,"
-      "\"admission_rejected\":%llu,\"persistence_failed\":%llu}}",
+      "\"admission_rejected\":%llu,\"persistence_failed\":%llu},"
+      "\"agent_footprint\":{\"evidence_bytes\":%llu,\"queue_bytes\":%llu,"
+      "\"logs_bytes\":%llu,\"program_data_other_bytes\":%llu,"
+      "\"total_bytes\":%llu,\"truncated\":%s}}",
       (agent->storage_startup_policy.owner_budget_mb != agent->cfg.offline.command_state_owner_budget_mb ||
        agent->storage_startup_policy.min_free_mb != agent->cfg.offline.storage_min_free_mb ||
        agent->storage_startup_policy.selected_hours != agent->cfg.offline.evidence_cache_selected_retention_hours)
@@ -2977,7 +2983,13 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
       (unsigned long long)owner_capacity.record_count,
       (unsigned long long)owner_capacity.reserved_record_slots,
       (unsigned long long)owner_capacity.admission_rejected,
-      (unsigned long long)owner_capacity.persistence_failed);
+      (unsigned long long)owner_capacity.persistence_failed,
+      (unsigned long long)agent_footprint.evidence_bytes,
+      (unsigned long long)agent_footprint.queue_bytes,
+      (unsigned long long)agent_footprint.logs_bytes,
+      (unsigned long long)agent_footprint.program_data_other_bytes,
+      (unsigned long long)agent_footprint.total_bytes,
+      agent_footprint.truncated ? "true" : "false");
   char queue_retention_json[2048];
   if (edr_queue_retention_health_json(&queue_capacity_metrics, queue_retention_json,
                                       sizeof(queue_retention_json)) != 0)

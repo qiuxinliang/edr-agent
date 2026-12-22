@@ -20,6 +20,8 @@ static const EdrCommandAlias k_commands[] = {
             EDR_COMMAND_PAYLOAD_OBJECT),
     COMMAND("local_baseline_snapshot", EDR_COMMAND_KIND_PULL_LOCAL_BASELINE, "pull_local_baseline", 0,
             EDR_COMMAND_PAYLOAD_NONE_OR_OBJECT),
+    COMMAND("pull_evidence_cache_profile", EDR_COMMAND_KIND_PULL_EVIDENCE_CACHE_PROFILE,
+            "pull_evidence_cache_profile", 0, EDR_COMMAND_PAYLOAD_NONE_OR_OBJECT),
     COMMAND("echo", EDR_COMMAND_KIND_ECHO, "echo", 0, EDR_COMMAND_PAYLOAD_OBJECT),
     COMMAND("telemetry_profile_update", EDR_COMMAND_KIND_TELEMETRY_PROFILE_UPDATE,
             "telemetry_profile_update", 0, EDR_COMMAND_PAYLOAD_OBJECT),

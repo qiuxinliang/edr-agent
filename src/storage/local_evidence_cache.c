@@ -26,7 +26,36 @@
 #include "../preprocess/baseline_context.h"
 
 #include "cJSON.h"
+#include "evidence_heavy_hitter.h"
 #include "registry_transition_json.h"
+
+static EdrHeavyHitterTable s_heavy_hitters;
+
+static const char *hh_best_path(const EdrBehaviorRecord *r) {
+  if (!r) return "";
+  if (r->file_path[0]) return r->file_path;
+  if (r->reg_key_path[0]) return r->reg_key_path;
+  if (r->exe_path[0]) return r->exe_path;
+  if (r->dns_query[0]) return r->dns_query;
+  if (r->net_dst[0]) return r->net_dst;
+  return "";
+}
+
+static uint64_t hh_candidate_est_bytes(const EdrBehaviorRecord *r,
+                                       const char *normalized_command,
+                                       const char *script_path) {
+  uint64_t est = 128u;
+  if (r) {
+    est += (uint64_t)strlen(r->process_name) + (uint64_t)strlen(r->exe_path) +
+           (uint64_t)strlen(r->cmdline) + (uint64_t)strlen(r->file_path) +
+           (uint64_t)strlen(r->dns_query) + (uint64_t)strlen(r->net_dst) +
+           (uint64_t)strlen(r->reg_key_path) + (uint64_t)strlen(r->reg_value_name) +
+           (uint64_t)strlen(r->detection_context);
+  }
+  if (normalized_command) est += (uint64_t)strlen(normalized_command);
+  if (script_path) est += (uint64_t)strlen(script_path);
+  return est;
+}
 
 #include <ctype.h>
 #include <errno.h>
@@ -6854,6 +6883,8 @@ static int sqlite_record_context_artifacts(const EdrBehaviorRecord *r,
       goto rollback;
     }
     cache_stmt_release(st);
+    edr_hh_record(&s_heavy_hitters, r->process_name, hh_best_path(r), r->type, 0u,
+                  (uint64_t)strlen(prepared->manifest_template) + 64u);
   }
   EdrContextWriter writer;
   if (edr_context_writer_open(&s_context_store, &writer, 0) != 0) {
@@ -7442,6 +7473,8 @@ static int sqlite_record_alert_parent_context(const EdrBehaviorRecord *r,
     sqlite3_bind_int64(fact_st, 5, written); sqlite3_bind_int64(fact_st, 6, written);
     if (sqlite3_step(fact_st) != SQLITE_DONE) goto done;
     cache_stmt_release(fact_st); fact_st = NULL;
+    edr_hh_record(&s_heavy_hitters, r->process_name, hh_best_path(r), r->type, 0u,
+                  (uint64_t)strlen(json) + 64u);
   }
   candidate_json = context_candidate_id_json(candidate_id);
   EdrContextWriter writer;
@@ -7958,6 +7991,11 @@ static int sqlite_record_candidate(const EdrBehaviorRecord *r, const char *candi
       goto candidate_write_failed;
     }
     cache_stmt_release(st);
+    if (!candidate_existing) {
+      edr_hh_record(&s_heavy_hitters, r ? r->process_name : "", hh_best_path(r),
+                    r ? r->type : 0u, (uint32_t)(value_class > 0 ? value_class : 0),
+                    hh_candidate_est_bytes(r, normalized_command, script_path));
+    }
     if (upsert_file_sqlite(r) != 0 || upsert_network_sqlite(r) != 0 ||
         upsert_registry_sqlite(r) != 0) goto candidate_write_failed;
     char *manifest = NULL;
@@ -10208,6 +10246,7 @@ static int evidence_cache_close_locked(void) {
 #endif
   optional_pre_clear();
   process_flood_reset_locked();
+  edr_hh_reset(&s_heavy_hitters, edr_monotonic_ns() / 1000000u);
 #ifdef EDR_PENDING_OWNER
   s_pending_owner_count = 0;
 #endif
@@ -10568,6 +10607,7 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
   memset(s_script_fold, 0, sizeof(s_script_fold));
   s_script_fold_next = 0u;
   memset(s_ordinary_agg, 0, sizeof(s_ordinary_agg));
+  edr_hh_reset(&s_heavy_hitters, edr_monotonic_ns() / 1000000u);
   memset(s_dns_resolutions, 0, sizeof(s_dns_resolutions));
   s_dns_resolution_next = 0u;
   s_ring_pos = 0;
@@ -14694,6 +14734,19 @@ void edr_local_evidence_cache_get_status(EdrEvidenceCacheStatus *out) {
   st.capacity_pressure = capacity_pressure ? 1u : 0u;
   st.pressure_active = (!st.db_open || evidence_cache_pressure_active() ||
                         capacity_pressure) ? 1u : 0u;
+  {
+    EdrHeavyHitterSummary hh_sum;
+    uint64_t max_bytes = (uint64_t)st.max_db_mb * 1024ULL * 1024ULL;
+    edr_hh_summarize(&s_heavy_hitters, edr_monotonic_ns() / 1000000u,
+                     st.physical_bytes, max_bytes, &hh_sum);
+    st.hh_tracked_slots = hh_sum.tracked_slots;
+    st.hh_session_bytes = hh_sum.session_bytes;
+    st.hh_session_active_ms = hh_sum.session_active_ms;
+    st.hh_ingest_bytes_per_active_hour = hh_sum.ingest_bytes_per_active_hour;
+    st.hh_fill_eta_hours = hh_sum.fill_eta_hours;
+    st.hh_top1_share_bps = hh_sum.top1_share_bps;
+    st.hh_top5_share_bps = hh_sum.top5_share_bps;
+  }
   *out = st;
   evidence_cache_unlock();
 }
@@ -18295,4 +18348,118 @@ int edr_local_evidence_cache_context_ref_write_sources_json(char *out, size_t ca
   }
   edr_local_evidence_cache_get_status(&st);
   return edr_local_evidence_cache_context_ref_write_sources_json_from_status(&st, out, cap);
+}
+
+int edr_local_evidence_cache_profile_json(uint64_t fp_evidence, uint64_t fp_queue,
+                                          uint64_t fp_logs, uint64_t fp_progdata_other,
+                                          uint64_t fp_total, int fp_truncated,
+                                          char *out, size_t cap) {
+  if (!out || cap == 0u) return -1;
+  out[0] = '\0';
+
+  EdrEvidenceCacheStatus st;
+  EdrHeavyHitterSlot top[EDR_HH_MAX_TOP_K];
+  EdrHeavyHitterSummary hh_sum;
+  size_t top_n = 0u;
+  uint64_t total_session_bytes = 0u;
+
+  evidence_cache_lock();
+  st = s_status;
+#if defined(EDR_HAVE_SQLITE)
+  refresh_db_size_status();
+  st.db_bytes = s_status.db_bytes;
+  st.wal_bytes = s_status.wal_bytes;
+  st.shm_bytes = s_status.shm_bytes;
+  st.physical_bytes = s_status.physical_bytes;
+  st.db_utilization_bps = utilization_bps(st.db_bytes + st.wal_bytes,
+                                          (uint64_t)st.max_db_mb * 1024ULL * 1024ULL);
+  refresh_candidate_inventory_status(&st);
+#endif
+  uint64_t max_bytes = (uint64_t)st.max_db_mb * 1024ULL * 1024ULL;
+  edr_hh_summarize(&s_heavy_hitters, edr_monotonic_ns() / 1000000u,
+                   st.physical_bytes, max_bytes, &hh_sum);
+  top_n = edr_hh_top_k(&s_heavy_hitters, top, EDR_HH_MAX_TOP_K);
+  total_session_bytes = s_heavy_hitters.total_bytes;
+  evidence_cache_unlock();
+
+  /* Format strictly outside the cache lock with integer-only counters. */
+  cJSON *root = cJSON_CreateObject();
+  cJSON *fp_obj = cJSON_CreateObject();
+  cJSON *arr = cJSON_CreateArray();
+  if (!root || !fp_obj || !arr) {
+    cJSON_Delete(root);
+    cJSON_Delete(fp_obj);
+    cJSON_Delete(arr);
+    return -1;
+  }
+
+  int ok = cJSON_AddStringToObject(root, "schema", "edr.evidence_cache.profile.v1") != NULL &&
+           cJSON_AddStringToObject(root, "status", st.db_open ? "ok" : "closed") != NULL &&
+           cJSON_AddStringToObject(root, "window_scope", "process_session") != NULL &&
+           cJSON_AddNumberToObject(root, "session_active_ms", (double)hh_sum.session_active_ms) != NULL &&
+           cJSON_AddNumberToObject(root, "session_bytes", (double)hh_sum.session_bytes) != NULL &&
+           cJSON_AddNumberToObject(root, "tracked_slots", (double)hh_sum.tracked_slots) != NULL &&
+           cJSON_AddNumberToObject(root, "ingest_bytes_per_active_hour", (double)hh_sum.ingest_bytes_per_active_hour) != NULL &&
+           cJSON_AddNumberToObject(root, "fill_eta_hours", (double)hh_sum.fill_eta_hours) != NULL &&
+           cJSON_AddNumberToObject(root, "top1_share_bps", (double)hh_sum.top1_share_bps) != NULL &&
+           cJSON_AddNumberToObject(root, "top5_share_bps", (double)hh_sum.top5_share_bps) != NULL &&
+           cJSON_AddNumberToObject(root, "db_bytes", (double)st.db_bytes) != NULL &&
+           cJSON_AddNumberToObject(root, "wal_bytes", (double)st.wal_bytes) != NULL &&
+           cJSON_AddNumberToObject(root, "shm_bytes", (double)st.shm_bytes) != NULL &&
+           cJSON_AddNumberToObject(root, "physical_bytes", (double)st.physical_bytes) != NULL &&
+           cJSON_AddNumberToObject(root, "max_db_mb", (double)st.max_db_mb) != NULL &&
+           cJSON_AddNumberToObject(root, "utilization_bps", (double)st.db_utilization_bps) != NULL &&
+           cJSON_AddNumberToObject(root, "p0_candidate_rows", (double)st.p0_candidate_rows) != NULL &&
+           cJSON_AddNumberToObject(root, "context_facts_written", (double)st.context_facts_written) != NULL &&
+           cJSON_AddNumberToObject(root, "ordinary_history_reserved_bytes", (double)st.ordinary_history_segment_bytes) != NULL &&
+           cJSON_AddNumberToObject(root, "ordinary_history_committed_bytes", (double)st.ordinary_history_segment_used) != NULL;
+
+  ok = ok &&
+       cJSON_AddNumberToObject(fp_obj, "evidence_bytes", (double)fp_evidence) != NULL &&
+       cJSON_AddNumberToObject(fp_obj, "queue_bytes", (double)fp_queue) != NULL &&
+       cJSON_AddNumberToObject(fp_obj, "logs_bytes", (double)fp_logs) != NULL &&
+       cJSON_AddNumberToObject(fp_obj, "program_data_other_bytes", (double)fp_progdata_other) != NULL &&
+       cJSON_AddNumberToObject(fp_obj, "total_bytes", (double)fp_total) != NULL &&
+       cJSON_AddBoolToObject(fp_obj, "truncated", fp_truncated != 0) != NULL &&
+       cJSON_AddItemToObject(root, "storage_footprint", fp_obj) != NULL;
+  if (!ok) {
+    cJSON_Delete(root);
+    cJSON_Delete(fp_obj);
+    cJSON_Delete(arr);
+    return -1;
+  }
+  fp_obj = NULL;
+
+  for (size_t i = 0u; i < top_n && ok; ++i) {
+    cJSON *item = cJSON_CreateObject();
+    if (!item) { ok = 0; break; }
+    uint32_t share = edr_hh_share_bps(top[i].bytes, total_session_bytes);
+    ok = cJSON_AddStringToObject(item, "process_name", top[i].process_name) != NULL &&
+         cJSON_AddStringToObject(item, "path_template", top[i].path_template) != NULL &&
+         cJSON_AddNumberToObject(item, "event_type", (double)top[i].event_type) != NULL &&
+         cJSON_AddNumberToObject(item, "value_class", (double)top[i].value_class) != NULL &&
+         cJSON_AddNumberToObject(item, "bytes", (double)top[i].bytes) != NULL &&
+         cJSON_AddNumberToObject(item, "rows", (double)top[i].rows) != NULL &&
+         cJSON_AddNumberToObject(item, "share_bps", (double)share) != NULL &&
+         cJSON_AddItemToArray(arr, item) != NULL;
+    if (!ok) cJSON_Delete(item);
+  }
+  if (!ok || !cJSON_AddItemToObject(root, "heavy_hitters", arr)) {
+    cJSON_Delete(root);
+    cJSON_Delete(arr);
+    return -1;
+  }
+  arr = NULL;
+
+  char *printed = cJSON_PrintUnformatted(root);
+  cJSON_Delete(root);
+  if (!printed) return -1;
+  size_t len = strlen(printed);
+  int rc = -1;
+  if (len < cap && len <= 16383u) {
+    memcpy(out, printed, len + 1u);
+    rc = 0;
+  }
+  cJSON_free(printed);
+  return rc;
 }

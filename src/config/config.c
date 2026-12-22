@@ -2524,8 +2524,8 @@ void edr_config_apply_defaults(EdrConfig *cfg) {
 #else
   snprintf(cfg->logging.log_dir, sizeof(cfg->logging.log_dir), "%s", "/var/log/edr");
 #endif
-  cfg->logging.max_log_size_mb = 100u;
-  cfg->logging.max_log_files = 10u;
+  cfg->logging.max_log_size_mb = 50u;
+  cfg->logging.max_log_files = 3u;
 
   cfg->shellcode_detector.enabled = false;
   cfg->shellcode_detector.windivert_priority = -1000;

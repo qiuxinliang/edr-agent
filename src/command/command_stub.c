@@ -32,6 +32,7 @@
 #include "edr/ave.h"
 #include "edr/ave_sdk.h"
 #include "edr/local_baseline_sidecar.h"
+#include "../core/agent_storage_footprint.h"
 #include "edr/config.h"
 #include "edr/error.h"
 #include "edr/egress_request_policy.h"
@@ -48,6 +49,7 @@
 #include "edr/process_inspect.h"
 #include "edr/process_generation.h"
 #include "edr/resource.h"
+#include "edr/time_util.h"
 #include "edr/transport_v2.h"
 #include "edr/self_protect.h"
 #include "edr/sha256.h"
@@ -1130,6 +1132,29 @@ static void do_pull_local_baseline(const char *cmd_id, const EdrSoarCommandMeta 
     soar_emit(cmd_id, sm, EdrCmdExecOk, 0, detail);
   } else {
     s_exec_fail++;
+    audit_both(cmd_id, detail);
+    soar_emit(cmd_id, sm, EdrCmdExecFailed, 1, detail);
+  }
+}
+
+static void do_pull_evidence_cache_profile(const char *cmd_id, const EdrSoarCommandMeta *sm) {
+  char detail[12288];
+  EdrAgentStorageFootprint fp;
+  memset(&fp, 0, sizeof(fp));
+  const EdrConfig *cfg = edr_command_get_config();
+  edr_agent_storage_footprint_get(cfg, edr_monotonic_ns() / 1000000ULL, 0, &fp);
+  int rc = edr_local_evidence_cache_profile_json(
+      fp.evidence_bytes, fp.queue_bytes, fp.logs_bytes,
+      fp.program_data_other_bytes, fp.total_bytes, fp.truncated,
+      detail, sizeof(detail));
+  s_handled++;
+  if (rc == 0) {
+    s_exec_ok++;
+    audit_both(cmd_id, "evidence cache profile queried");
+    soar_emit(cmd_id, sm, EdrCmdExecOk, 0, detail);
+  } else {
+    s_exec_fail++;
+    snprintf(detail, sizeof(detail), "evidence cache profile unavailable");
     audit_both(cmd_id, detail);
     soar_emit(cmd_id, sm, EdrCmdExecFailed, 1, detail);
   }
@@ -7176,6 +7201,9 @@ void edr_command_execute_received_envelope(const char *command_id, const char *c
       return;
     case EDR_COMMAND_KIND_PULL_LOCAL_BASELINE:
       do_pull_local_baseline(id, sm);
+      return;
+    case EDR_COMMAND_KIND_PULL_EVIDENCE_CACHE_PROFILE:
+      do_pull_evidence_cache_profile(id, sm);
       return;
     case EDR_COMMAND_KIND_PULL_ALERT_BASELINE:
       do_pull_alert_baseline(id, payload, payload_len, sm);

@@ -570,6 +570,9 @@ static void test_capacity_health_producer_and_projection(void) {
   st.context_facts_written = 31; st.context_refs_written = 62;
   st.wal_bytes = 4096; st.shm_bytes = 32768; st.maintenance_state = 2;
   st.maintenance_pending = 1; st.db_capacity_evicted = 11;
+  st.hh_tracked_slots = 12; st.hh_session_bytes = 65536;
+  st.hh_session_active_ms = 120000; st.hh_ingest_bytes_per_active_hour = 1966080;
+  st.hh_fill_eta_hours = 48; st.hh_top1_share_bps = 4500; st.hh_top5_share_bps = 8200;
   snprintf(st.path, sizeof(st.path), "PRIVATE_PATH");
   const char *accounting = "{\"scope\":\"current_process\",\"local_retention\":{\"recent_hours\":72,\"selected_hours\":72},\"private_fact\":\"PRIVATE_FACT\"}";
   char cache[EDR_EVIDENCE_HEALTH_JSON_BYTES], exact[EDR_EVIDENCE_HEALTH_JSON_BYTES];
@@ -584,7 +587,9 @@ static void test_capacity_health_producer_and_projection(void) {
   for (unsigned diagnostic = 0; diagnostic < 2; ++diagnostic) {
     char body[EDR_EVIDENCE_HEALTH_JSON_BYTES + 1024u], reason[128];
     int n = snprintf(body, sizeof(body), "{\"endpoint_id\":\"ep\",\"agent_version\":\"test\",\"policy_version\":\"p\","
-        "\"engine_health\":{\"monitor\":{\"profile\":\"%s\"},\"p0_acceptance\":{\"evidence_cache\":%s}}}",
+        "\"engine_health\":{\"monitor\":{\"profile\":\"%s\"},"
+        "\"storage_protection\":{\"agent_footprint\":{\"evidence_bytes\":1000,\"queue_bytes\":200,\"logs_bytes\":300,\"program_data_other_bytes\":50,\"total_bytes\":1550,\"truncated\":false}},"
+        "\"p0_acceptance\":{\"evidence_cache\":%s}}}",
         diagnostic ? "diagnostic" : "basic", cache);
     assert(n > 0 && (size_t)n < sizeof(body));
     char *wire = edr_egress_health_project(body, reason, sizeof(reason)); assert(wire);
@@ -603,6 +608,16 @@ static void test_capacity_health_producer_and_projection(void) {
     cJSON *maintenance = cJSON_GetObjectItemCaseSensitive(value, "maintenance");
     assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(maintenance, "pending")));
     assert(cJSON_GetObjectItemCaseSensitive(maintenance, "capacity_evicted")->valuedouble == 11);
+    cJSON *hh = cJSON_GetObjectItemCaseSensitive(value, "heavy_hitter");
+    assert(hh && cJSON_GetObjectItemCaseSensitive(hh, "tracked_slots")->valuedouble == 12);
+    assert(cJSON_GetObjectItemCaseSensitive(hh, "ingest_bytes_per_active_hour")->valuedouble == 1966080);
+    assert(cJSON_GetObjectItemCaseSensitive(hh, "fill_eta_hours")->valuedouble == 48);
+    assert(cJSON_GetObjectItemCaseSensitive(hh, "top1_share_bps")->valuedouble == 4500);
+    assert(cJSON_GetObjectItemCaseSensitive(hh, "top5_share_bps")->valuedouble == 8200);
+    cJSON *fp = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(
+        cJSON_GetObjectItemCaseSensitive(root, "engine_health"), "storage_protection"), "agent_footprint");
+    assert(fp && cJSON_GetObjectItemCaseSensitive(fp, "total_bytes")->valuedouble == 1550);
+    assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(fp, "truncated")));
     check_health_routes(root, 1);
     cJSON_Delete(root); free(wire);
   }

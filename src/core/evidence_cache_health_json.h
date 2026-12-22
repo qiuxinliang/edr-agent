@@ -29,7 +29,10 @@ static inline int edr_evidence_cache_health_json(const EdrEvidenceCacheStatus *s
         "\"retention_evicted\":%llu,\"capacity_evicted\":%llu,\"metric_write_failures\":%llu,\"metric_unrecorded\":%llu},"
         "\"context_window_evictions\":%llu,"
         "\"context_window_nominal_ended_replacements\":%llu,"
-        "\"context_window_protected_replacements\":%llu,\"context_ref_write_sources\":%s,\"accounting\":%s}",
+        "\"context_window_protected_replacements\":%llu,\"context_ref_write_sources\":%s,\"accounting\":%s,"
+        "\"heavy_hitter\":{\"tracked_slots\":%u,\"session_bytes\":%llu,\"session_active_ms\":%llu,"
+        "\"ingest_bytes_per_active_hour\":%llu,\"fill_eta_hours\":%u,"
+        "\"top1_share_bps\":%u,\"top5_share_bps\":%u}}",
         st->db_open ? "true" : "false", st->capacity_pressure ? "true" : "false",
         st->storage_format, st->db_utilization_bps,
         (unsigned long long)st->accounting_generation,
@@ -64,7 +67,14 @@ static inline int edr_evidence_cache_health_json(const EdrEvidenceCacheStatus *s
         (unsigned long long)st->context_window_evictions,
         (unsigned long long)st->context_window_nominal_ended_replacements,
         (unsigned long long)st->context_window_protected_replacements,
-        context_sources, accounting);
+        context_sources, accounting,
+        st->hh_tracked_slots,
+        (unsigned long long)st->hh_session_bytes,
+        (unsigned long long)st->hh_session_active_ms,
+        (unsigned long long)st->hh_ingest_bytes_per_active_hour,
+        st->hh_fill_eta_hours,
+        st->hh_top1_share_bps,
+        st->hh_top5_share_bps);
   if (written < 0 || (size_t)written >= cap) { out[0] = '\0'; return -1; }
   return 0;
 }

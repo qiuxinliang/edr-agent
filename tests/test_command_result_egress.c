@@ -176,6 +176,37 @@ static void typed_owner_tests(void) {
       BASELINE_HEADER ",\"drift_reason\":\"UNRELATED-TEXT\"}",0);
   typed_owner_case("drift-bad-pht","pull_local_baseline","{}",
       BASELINE_HEADER ",\"page_hinkley_stat\":-1}",0);
+#define CACHE_PROFILE_OK \
+  "{\"schema\":\"edr.evidence_cache.profile.v1\",\"status\":\"ok\",\"window_scope\":\"process_session\"," \
+  "\"session_active_ms\":120000,\"session_bytes\":1500,\"tracked_slots\":2," \
+  "\"ingest_bytes_per_active_hour\":45000,\"fill_eta_hours\":100," \
+  "\"top1_share_bps\":6666,\"top5_share_bps\":10000," \
+  "\"db_bytes\":1024,\"wal_bytes\":512,\"shm_bytes\":32768,\"physical_bytes\":34304," \
+  "\"max_db_mb\":512,\"utilization_bps\":1,\"p0_candidate_rows\":5,\"context_facts_written\":3," \
+  "\"ordinary_history_reserved_bytes\":0,\"ordinary_history_committed_bytes\":0," \
+  "\"storage_footprint\":{\"evidence_bytes\":34304,\"queue_bytes\":1000,\"logs_bytes\":2000,\"program_data_other_bytes\":0,\"total_bytes\":37304,\"truncated\":false}," \
+  "\"heavy_hitters\":[{\"process_name\":\"msedge.exe\",\"path_template\":\"C:\\\\Windows\\\\SystemTemp\\\\msedge_chrome_Unpacker_*\\\\a.pak\",\"event_type\":11,\"value_class\":0,\"bytes\":1000,\"rows\":4,\"share_bps\":6666}]}"
+  typed_owner_case("cache-prof-ok","pull_evidence_cache_profile","{}",CACHE_PROFILE_OK,1);
+  char *cp=persisted_body("cache-prof-ok","pull_evidence_cache_profile");
+  CHECK(strstr(cp,"edr.evidence_cache.profile.v1") && strstr(cp,"msedge.exe") && strstr(cp,"process_session"));
+  free(cp);
+  typed_owner_case("cache-prof-unknown-key","pull_evidence_cache_profile","{}",
+      "{\"schema\":\"edr.evidence_cache.profile.v1\",\"status\":\"ok\",\"window_scope\":\"process_session\",\"extra\":1,"
+      "\"storage_footprint\":{\"evidence_bytes\":0,\"queue_bytes\":0,\"logs_bytes\":0,\"program_data_other_bytes\":0,\"total_bytes\":0,\"truncated\":false},\"heavy_hitters\":[]}",0);
+  typed_owner_case("cache-prof-float","pull_evidence_cache_profile","{}",
+      "{\"schema\":\"edr.evidence_cache.profile.v1\",\"status\":\"ok\",\"window_scope\":\"process_session\",\"top1_share_bps\":12.5,"
+      "\"storage_footprint\":{\"evidence_bytes\":0,\"queue_bytes\":0,\"logs_bytes\":0,\"program_data_other_bytes\":0,\"total_bytes\":0,\"truncated\":false},\"heavy_hitters\":[]}",0);
+  typed_owner_case("cache-prof-bad-bps","pull_evidence_cache_profile","{}",
+      "{\"schema\":\"edr.evidence_cache.profile.v1\",\"status\":\"ok\",\"window_scope\":\"process_session\",\"top1_share_bps\":10001,"
+      "\"storage_footprint\":{\"evidence_bytes\":0,\"queue_bytes\":0,\"logs_bytes\":0,\"program_data_other_bytes\":0,\"total_bytes\":0,\"truncated\":false},\"heavy_hitters\":[]}",0);
+  typed_owner_case("cache-prof-item-unknown","pull_evidence_cache_profile","{}",
+      "{\"schema\":\"edr.evidence_cache.profile.v1\",\"status\":\"ok\",\"window_scope\":\"process_session\","
+      "\"storage_footprint\":{\"evidence_bytes\":0,\"queue_bytes\":0,\"logs_bytes\":0,\"program_data_other_bytes\":0,\"total_bytes\":0,\"truncated\":false},"
+      "\"heavy_hitters\":[{\"process_name\":\"a.exe\",\"path_template\":\"x\",\"event_type\":1,\"value_class\":0,\"bytes\":1,\"rows\":1,\"share_bps\":100,\"secret\":1}]}",0);
+  typed_owner_case("cache-prof-ctrl","pull_evidence_cache_profile","{}",
+      "{\"schema\":\"edr.evidence_cache.profile.v1\",\"status\":\"ok\",\"window_scope\":\"process_session\","
+      "\"storage_footprint\":{\"evidence_bytes\":0,\"queue_bytes\":0,\"logs_bytes\":0,\"program_data_other_bytes\":0,\"total_bytes\":0,\"truncated\":false},"
+      "\"heavy_hitters\":[{\"process_name\":\"a\\u0007.exe\",\"path_template\":\"x\",\"event_type\":1,\"value_class\":0,\"bytes\":1,\"rows\":1,\"share_bps\":100}]}",0);
   typed_owner_case("event-snap","pull_alert_baseline",ALERT_REQUEST,ALERT_SCORE,1);
   char *scoped=persisted_body("event-snap","pull_alert_baseline");
   CHECK(strstr(scoped,ALERT_REF) && strstr(scoped,"1797081400000000001") && strstr(scoped,"hard_prior_shortcircuit"));

@@ -297,6 +297,14 @@ typedef struct {
   uint64_t ordinary_history_segment_bytes;
   uint64_t ordinary_history_segment_used;
   uint64_t ordinary_history_unbound_generation_skipped;
+  /* Bounded Space-Saving heavy-hitter summary (process session scope). */
+  uint32_t hh_tracked_slots;
+  uint64_t hh_session_bytes;
+  uint64_t hh_session_active_ms;
+  uint64_t hh_ingest_bytes_per_active_hour;
+  uint32_t hh_fill_eta_hours;
+  uint32_t hh_top1_share_bps;
+  uint32_t hh_top5_share_bps;
 } EdrEvidenceCacheStatus;
 
 /* SQLite readers must use this view for artifact delivery. It preserves the
@@ -674,6 +682,14 @@ int edr_local_evidence_cache_context_ref_write_sources_json(char *out, size_t ca
  * the bytes written or -1 if the supplied buffer is insufficient. */
 int edr_local_evidence_cache_context_ref_write_sources_json_from_status(
     const EdrEvidenceCacheStatus *status, char *out, size_t cap);
+
+/** Serialize schema edr.evidence_cache.profile.v1 (Top-20 heavy hitters +
+ * storage footprint + DB/ordinary-history breakdown). All numeric fields are
+ * non-negative integers. Returns 0 on success, -1 on buffer overflow/error. */
+int edr_local_evidence_cache_profile_json(uint64_t fp_evidence, uint64_t fp_queue,
+                                          uint64_t fp_logs, uint64_t fp_progdata_other,
+                                          uint64_t fp_total, int fp_truncated,
+                                          char *out, size_t cap);
 
 /**
  * RTQ/RTR 轻量查询：payload_json 支持 event_type/type、pid、endpoint_id、

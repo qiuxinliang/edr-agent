@@ -222,7 +222,7 @@ static int result_typed(const char *type,const char *command_id,const cJSON *bod
        !result_integer(body,"mtime",-9007199254740991.0,9007199254740991.0,NULL))return -1;
     *out=typed_fields(body,"path|sha256","size|mtime","");return *out?1:-1;
   }
-  if(!result_member(type,"kill_process|isolate_host|restore_host|isolate_status|pull_local_baseline|pull_alert_baseline|pmfe_scan|yara_scan|collect_forensic|forensic|deep_forensic|forensic_deep|targeted_forensic|forensic_targeted|memory_dump|memdump|velo_query"))return 0;
+  if(!result_member(type,"kill_process|isolate_host|restore_host|isolate_status|pull_local_baseline|pull_alert_baseline|pull_evidence_cache_profile|pmfe_scan|yara_scan|collect_forensic|forensic|deep_forensic|forensic_deep|targeted_forensic|forensic_targeted|memory_dump|memdump|velo_query"))return 0;
   if(!cJSON_IsObject(body))return status==1?-1:0;
   const char *schema=result_text(body,"schema");
   /* OS/queue errors may carry an untyped diagnostic object. Only their finite
@@ -268,6 +268,78 @@ static int result_typed(const char *type,const char *command_id,const cJSON *bod
       return -1;
     }
     *out = obj;
+    return 1;
+  }
+  if(!strcmp(type,"pull_evidence_cache_profile")) {
+    if(status!=1 || exit_code)return -1;
+    if(strcmp(schema,"edr.evidence_cache.profile.v1") ||
+       !typed_enum(body,"status","ok|closed",0) ||
+       strcmp(result_text(body,"window_scope"),"process_session"))return -1;
+    static const char *const k_top_allowed =
+        "schema|status|window_scope|session_active_ms|session_bytes|tracked_slots|"
+        "ingest_bytes_per_active_hour|fill_eta_hours|top1_share_bps|top5_share_bps|"
+        "db_bytes|wal_bytes|shm_bytes|physical_bytes|max_db_mb|utilization_bps|"
+        "p0_candidate_rows|context_facts_written|ordinary_history_reserved_bytes|"
+        "ordinary_history_committed_bytes|storage_footprint|heavy_hitters";
+    for(const cJSON *v=body->child;v;v=v->next) {
+      if(!result_member(v->string,k_top_allowed))return -1;
+    }
+    static const char *const k_top_ints =
+        "session_active_ms|session_bytes|tracked_slots|ingest_bytes_per_active_hour|"
+        "fill_eta_hours|top1_share_bps|top5_share_bps|db_bytes|wal_bytes|shm_bytes|"
+        "physical_bytes|max_db_mb|utilization_bps|p0_candidate_rows|context_facts_written|"
+        "ordinary_history_reserved_bytes|ordinary_history_committed_bytes";
+    cJSON *obj=typed_fields(body,"schema|status|window_scope",k_top_ints,"");
+    if(!obj)return -1;
+    double bps=0;
+    if((cJSON_HasObjectItem(body,"top1_share_bps") && !result_integer(body,"top1_share_bps",0,10000,&bps)) ||
+       (cJSON_HasObjectItem(body,"top5_share_bps") && !result_integer(body,"top5_share_bps",0,10000,&bps))) {
+      cJSON_Delete(obj);return -1;
+    }
+    const cJSON *fp=cJSON_GetObjectItemCaseSensitive(body,"storage_footprint");
+    if(!cJSON_IsObject(fp)) { cJSON_Delete(obj);return -1; }
+    for(const cJSON *v=fp->child;v;v=v->next) {
+      if(!result_member(v->string,"evidence_bytes|queue_bytes|logs_bytes|program_data_other_bytes|total_bytes|truncated")) {
+        cJSON_Delete(obj);return -1;
+      }
+    }
+    if(!cJSON_IsBool(cJSON_GetObjectItemCaseSensitive(fp,"truncated"))) {
+      cJSON_Delete(obj);return -1;
+    }
+    cJSON *fp_out=typed_fields(fp,"","evidence_bytes|queue_bytes|logs_bytes|program_data_other_bytes|total_bytes","truncated");
+    if(!fp_out || !typed_add_object(obj,"storage_footprint",fp_out)) {
+      cJSON_Delete(obj);return -1;
+    }
+    const cJSON *hh=cJSON_GetObjectItemCaseSensitive(body,"heavy_hitters");
+    if(!cJSON_IsArray(hh) || cJSON_GetArraySize(hh)>20) {
+      cJSON_Delete(obj);return -1;
+    }
+    cJSON *arr=cJSON_CreateArray();
+    if(!arr) { cJSON_Delete(obj);return -1; }
+    for(const cJSON *row=hh->child;row;row=row->next) {
+      if(!cJSON_IsObject(row)) { cJSON_Delete(arr);cJSON_Delete(obj);return -1; }
+      for(const cJSON *v=row->child;v;v=v->next) {
+        if(!result_member(v->string,"process_name|path_template|event_type|value_class|bytes|rows|share_bps")) {
+          cJSON_Delete(arr);cJSON_Delete(obj);return -1;
+        }
+      }
+      const char *proc=result_text(row,"process_name");
+      const char *pt=result_text(row,"path_template");
+      if(!typed_text_valid(proc,128) || !typed_text_valid(pt,192) ||
+         !result_integer(row,"event_type",0,255,NULL) ||
+         !result_integer(row,"value_class",0,255,NULL) ||
+         !result_integer(row,"bytes",0,9007199254740991.0,NULL) ||
+         !result_integer(row,"rows",0,9007199254740991.0,NULL) ||
+         !result_integer(row,"share_bps",0,10000,NULL)) {
+        cJSON_Delete(arr);cJSON_Delete(obj);return -1;
+      }
+      cJSON *item=typed_fields(row,"process_name|path_template","event_type|value_class|bytes|rows|share_bps","");
+      if(!item || !cJSON_AddItemToArray(arr,item)) {
+        cJSON_Delete(item);cJSON_Delete(arr);cJSON_Delete(obj);return -1;
+      }
+    }
+    if(!typed_add_object(obj,"heavy_hitters",arr)) { cJSON_Delete(obj);return -1; }
+    *out=obj;
     return 1;
   }
   if(!strcmp(type,"pull_local_baseline")) {

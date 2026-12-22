@@ -239,7 +239,7 @@ static int log_configure(const EdrConfig *cfg) {
   if (!cfg || !cfg->logging.log_dir[0]) return -1;
   uint32_t megabytes = cfg->logging.max_log_size_mb;
   uint32_t files = cfg->logging.max_log_files;
-  if (!megabytes) megabytes = 100u;
+  if (!megabytes) megabytes = 50u;
   if (!files) files = 1u;
   if (files > 100u) files = 100u;
   uint32_t backups = files - 1u;

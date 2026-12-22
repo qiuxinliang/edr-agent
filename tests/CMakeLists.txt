@@ -1632,6 +1632,12 @@ target_link_libraries(test_windows_event_policy PRIVATE Threads::Threads)
 edr_apply_test_warnings(test_windows_event_policy)
 add_test(NAME windows_event_policy COMMAND test_windows_event_policy WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 
+add_executable(test_evidence_heavy_hitter ${CMAKE_CURRENT_SOURCE_DIR}/test_evidence_heavy_hitter.c)
+target_include_directories(test_evidence_heavy_hitter PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(test_evidence_heavy_hitter PRIVATE Threads::Threads)
+edr_apply_test_warnings(test_evidence_heavy_hitter)
+add_test(NAME evidence_heavy_hitter COMMAND test_evidence_heavy_hitter WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+
 add_executable(test_pe_verify ${CMAKE_CURRENT_SOURCE_DIR}/test_pe_verify.c
   ${CMAKE_SOURCE_DIR}/src/command/pe_verify.c)
 target_include_directories(test_pe_verify PRIVATE ${CMAKE_SOURCE_DIR}/include)
