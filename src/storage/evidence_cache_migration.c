@@ -196,6 +196,54 @@ int edr_local_evidence_cache_script_rollback_preflight(const char *path, int tar
   return edr_local_evidence_cache_script_rollback_preflight_with_options(path, target_reads_cas, NULL);
 }
 
+int edr_local_evidence_cache_owner_manifest_rollback_preflight_with_options(
+    const char *path, const EdrOfflineStorageOptions *opts) {
+#if defined(EDR_HAVE_SQLITE)
+  if (!path || !*path) return -1;
+  const char *comp_env = getenv("EDR_EVIDENCE_COMPRESS_OWNER_MANIFESTS");
+  int want_comp = (comp_env && comp_env[0])
+      ? !strcmp(comp_env, "1")
+      : (opts && opts->compress_owner_manifests);
+  if (want_comp) return 1;
+  uint64_t bytes = file_bytes(path);
+  if (bytes == UINT64_MAX) return -1;
+  if (!bytes) {
+    char *wal = sqlite3_mprintf("%s-wal", path);
+    char *journal = sqlite3_mprintf("%s-journal", path);
+    int empty = wal && journal && !file_bytes(wal) && !file_bytes(journal);
+    sqlite3_free(journal);
+    sqlite3_free(wal);
+    return empty ? 0 : -1;
+  }
+  sqlite3 *db = NULL;
+  int result = -1;
+  MigrationDeadline deadline = { migration_clock_ms() + 2000u, NULL, NULL };
+  EdrContextStore store = {0};
+  sqlite3_int64 has_artifacts = 0, present = 0;
+  if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) goto done;
+  sqlite3_progress_handler(db, 1000, interrupted, &deadline);
+  if (sqlite3_busy_timeout(db, 200) != SQLITE_OK ||
+      sqlite3_exec(db, "PRAGMA query_only=ON;BEGIN;", NULL, NULL, NULL) != SQLITE_OK ||
+      edr_context_store_check_format(&store, db) ||
+      scalar(db, "SELECT count(*) FROM main.sqlite_master WHERE type='table' AND "
+                 "name='artifacts' COLLATE NOCASE", &has_artifacts)) goto done;
+  if (has_artifacts) {
+    if (scalar(db, "SELECT EXISTS(SELECT 1 FROM main.artifacts "
+                   "WHERE artifact_type='p0_context_bundle' AND typeof(manifest_json)='blob')",
+               &present)) goto done;
+    if (present) { result = 1; goto done; }
+  }
+  result = 0;
+done:
+  if (interrupted(&deadline)) result = -1;
+  if (db && sqlite3_close(db) != SQLITE_OK) result = -1;
+  return result;
+#else
+  (void)path; (void)opts;
+  return -1;
+#endif
+}
+
 int edr_local_evidence_cache_startup_preflight(const char *path, uint32_t max_db_mb) {
 #if defined(EDR_HAVE_SQLITE)
   if (!path || !path[0]) return -1;

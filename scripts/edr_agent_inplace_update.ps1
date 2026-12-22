@@ -1258,8 +1258,8 @@ function Restore-AgentTaskDefinition {
 }
 
 function Assert-AgentStorageStartup {
-  param([Parameter(Mandatory=$true)][string]$ExecutablePath, [switch]$LegacyBaseline, [switch]$LegacyScripts, [switch]$TargetReadsCas, [switch]$LegacyHistory)
-  if (($LegacyBaseline -and $LegacyScripts) -or ($LegacyHistory -and ($LegacyScripts -or $LegacyBaseline))) { throw 'select one compatibility probe per call' }
+  param([Parameter(Mandatory=$true)][string]$ExecutablePath, [switch]$LegacyBaseline, [switch]$LegacyScripts, [switch]$TargetReadsCas, [switch]$LegacyHistory, [switch]$LegacyOwnerManifest)
+  if (($LegacyBaseline -and $LegacyScripts) -or ($LegacyHistory -and ($LegacyScripts -or $LegacyBaseline)) -or ($LegacyOwnerManifest -and ($LegacyHistory -or $LegacyScripts -or $LegacyBaseline))) { throw 'select one compatibility probe per call' }
   # The restored binary's existing read-only CLI rejects unsupported storage
   # before Agent initialization can replace views. Never repair the cache here.
   $directory = Split-Path -Parent ([IO.Path]::GetFullPath($ExecutablePath))
@@ -1275,7 +1275,8 @@ function Assert-AgentStorageStartup {
     $info.WorkingDirectory = $directory
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
-    $probe = if ($LegacyHistory) { '--history-rollback-preflight' }
+    $probe = if ($LegacyOwnerManifest) { '--owner-manifest-rollback-preflight' }
+             elseif ($LegacyHistory) { '--history-rollback-preflight' }
              elseif ($LegacyScripts -and $TargetReadsCas) { '--p0-post-rollback-preflight' }
              elseif ($LegacyScripts) { '--p0-script-rollback-preflight' }
              elseif ($LegacyBaseline) { '--baseline-rollback-preflight' }
@@ -1285,12 +1286,17 @@ function Assert-AgentStorageStartup {
     if (-not $process.WaitForExit(20000)) {
       $process.Kill()
       if (-not $process.WaitForExit(5000)) { throw 'storage startup preflight termination unconfirmed' }
+      if ($LegacyOwnerManifest) { throw 'Compressed owner manifest preflight timed out. Rollback blocked.' }
       if ($LegacyHistory) { throw 'Ordinary history preflight timed out. Rollback blocked.' }
       if ($LegacyScripts) { throw 'P0 script preflight timed out. Rollback blocked.' }
       if ($LegacyBaseline) { throw 'legacy learning preflight timed out; rollback blocked' }
       throw 'storage startup preflight timed out; runtime remains stopped'
     }
     if ($process.ExitCode -ne 0) {
+      if ($LegacyOwnerManifest) {
+        if ($process.ExitCode -eq 19) { throw 'Rollback blocked. Compressed p0_context_bundle rows require a reader >= 3.2.788.' }
+        throw "Rollback blocked. Compressed p0_context_bundle compatibility could not be verified (exit=$($process.ExitCode))."
+      }
       if ($LegacyHistory) {
         if ($process.ExitCode -eq 17) { throw 'Rollback blocked. Keep the dual-engine reader and preserve the ordinary history index and segments.' }
         throw "Rollback blocked. Ordinary history compatibility could not be verified (exit=$($process.ExitCode))."
@@ -1965,9 +1971,13 @@ try {
   # installed cache even if the writer is no longer enabled in this process.
   $legacyHistoryRollback = $Operation -eq 'rollback' -and (Compare-SemVer $TargetVersion '3.2.802') -lt 0 -and
     (Compare-SemVer $currentIdentity.ProductVersion '3.2.802') -ge 0
+  # Compressed Zstd p0_context_bundle BLOBs require reader >= 3.2.788 (commit 252dbfff).
+  $legacyOwnerManifestRollback = $Operation -eq 'rollback' -and (Compare-SemVer $TargetVersion '3.2.788') -lt 0 -and
+    (Compare-SemVer $currentIdentity.ProductVersion '3.2.836') -ge 0
   if ($legacyLearningRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyBaseline }
   if ($legacyScriptRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyScripts -TargetReadsCas:$scriptTargetReadsCas }
   if ($legacyHistoryRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyHistory }
+  if ($legacyOwnerManifestRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyOwnerManifest }
   $verifiedStatus = if ($Operation -eq 'rollback') { 'rolling_back' } else { 'verified' }
   if ($UpgradeClass -eq 'installer_required') {
     $setupPackage = Get-SetupInstallerFromPackage -PackagePath $RuntimeManifest -DestinationDirectory (Split-Path -Parent $stagedPath) `
@@ -2007,6 +2017,7 @@ try {
     if ($legacyLearningRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyBaseline }
     if ($legacyScriptRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyScripts -TargetReadsCas:$scriptTargetReadsCas }
     if ($legacyHistoryRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyHistory }
+    if ($legacyOwnerManifestRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyOwnerManifest }
     Assert-UpdateStartDeadline -Deadline $DeadlineUnixMs -Provided $updateDeadlineProvided -Recovering $recoveringUpdate
     Add-UpdateEvent -Status 'installing' -Progress 50 -Detail @{ stage = 'full_installer_upgrade'; preserves_identity = $true; preserves_queue = $true; preserves_evidence = $true }
     # Until the write returns, only the on-disk journal can decide whether stop is owed.
@@ -2023,6 +2034,7 @@ try {
       -TaskPath $ScheduledTaskPath -WindowsServiceName $ServiceName -ExecutablePath $currentPath
     if ($legacyScriptRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyScripts -TargetReadsCas:$scriptTargetReadsCas }
     if ($legacyHistoryRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyHistory }
+    if ($legacyOwnerManifestRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyOwnerManifest }
     $installerResult = Invoke-FullInstallerUpgrade -SetupPath $setupPath -Mode $resolvedDeploymentMode -RuntimeBackupPath $fullInstallerBackupPath
     $report['installer_exit_code'] = $installerResult.ExitCode
     $report['installer_log_sha256'] = $installerResult.Evidence.Sha256
@@ -2101,6 +2113,7 @@ try {
   if ($legacyLearningRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyBaseline }
   if ($legacyScriptRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyScripts -TargetReadsCas:$scriptTargetReadsCas }
   if ($legacyHistoryRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyHistory }
+  if ($legacyOwnerManifestRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyOwnerManifest }
   Assert-UpdateStartDeadline -Deadline $DeadlineUnixMs -Provided $updateDeadlineProvided -Recovering $recoveringUpdate
   # Until the write returns, only the on-disk journal can decide whether stop is owed.
   $journalRecoveryUnverified = $true
@@ -2111,6 +2124,7 @@ try {
     -TaskPath $ScheduledTaskPath -WindowsServiceName $ServiceName -ExecutablePath $currentPath
   if ($legacyScriptRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyScripts -TargetReadsCas:$scriptTargetReadsCas }
   if ($legacyHistoryRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyHistory }
+  if ($legacyOwnerManifestRollback) { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyOwnerManifest }
   $report["runtime_preparation"] = "$resolvedDeploymentMode-stopped"
 
   Set-UpdateStage -Stage "replace_runtime"

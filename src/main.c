@@ -953,7 +953,8 @@ int main(int argc, char **argv) {
   int target_reads_cas = argc >= 2 && !strcmp(argv[1], "--p0-post-rollback-preflight");
   int script_rollback = target_reads_cas || (argc >= 2 && !strcmp(argv[1], "--p0-script-rollback-preflight"));
   int history_rollback = argc >= 2 && !strcmp(argv[1], "--history-rollback-preflight");
-  if (history_rollback || script_rollback || (argc >= 2 && !strcmp(argv[1], "--baseline-rollback-preflight"))) {
+  int owner_manifest_rollback = argc >= 2 && !strcmp(argv[1], "--owner-manifest-rollback-preflight");
+  if (owner_manifest_rollback || history_rollback || script_rollback || (argc >= 2 && !strcmp(argv[1], "--baseline-rollback-preflight"))) {
     if (argc != 6 || strcmp(argv[2], "--config") || !argv[3][0] ||
         strcmp(argv[4], "--output") || !argv[5][0]) return 2;
     EdrConfig cfg = {0};
@@ -961,7 +962,7 @@ int main(int argc, char **argv) {
     if (edr_config_load(argv[3], &cfg) == EDR_OK) {
       const char *path = getenv("EDR_EVIDENCE_CACHE_PATH");
       if (!path || !path[0]) path = cfg.offline.evidence_cache_path;
-      if (!script_rollback && !history_rollback) {
+      if (!owner_manifest_rollback && !script_rollback && !history_rollback) {
         /* Keep baseline path consistency across service and updater processes. */
 #ifdef _WIN32
         if (edr_path_is_absolute_win(path))
@@ -977,13 +978,21 @@ int main(int argc, char **argv) {
 #else
         if (path && path[0] == '/')
 #endif
-          rc = history_rollback
+          rc = owner_manifest_rollback
+              ? edr_local_evidence_cache_owner_manifest_rollback_preflight_with_options(
+                    path, &cfg.offline.storage)
+              : history_rollback
               ? history_rollback_preflight(path, &cfg.offline.storage)
               : edr_local_evidence_cache_script_rollback_preflight_with_options(
                     path, target_reads_cas, &cfg.offline.storage);
       }
     }
     edr_config_free_heap(&cfg);
+    if (rc && owner_manifest_rollback) {
+      fprintf(stderr, "rollback blocked: compressed p0_context_bundle %s\n",
+              rc > 0 ? "requires reader >= 3.2.788" : "cannot be verified");
+      return rc > 0 ? 19 : 20;
+    }
     if (rc && history_rollback) {
       fprintf(stderr, "rollback blocked: ordinary history %s\n",
               rc > 0 ? "requires the dual-engine reader" : "cannot be verified");

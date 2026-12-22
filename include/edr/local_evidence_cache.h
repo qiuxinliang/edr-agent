@@ -348,6 +348,12 @@ int edr_local_evidence_cache_script_rollback_preflight(const char *path, int tar
 int edr_local_evidence_cache_script_rollback_preflight_with_options(
     const char *path, int target_reads_cas, const EdrOfflineStorageOptions *opts);
 
+/* Read-only snapshot. Returns 0 iff rollback to < 3.2.788 is safe (compression
+ * disabled and no compressed p0_context_bundle BLOB rows exist), 1 if blocked
+ * (compatible >= 3.2.788 reader required), -1 if verification failed. */
+int edr_local_evidence_cache_owner_manifest_rollback_preflight_with_options(
+    const char *path, const EdrOfflineStorageOptions *opts);
+
 /* Finite, exclusive maintenance operation for the installed updater/operator.
  * The Agent must be stopped and the selected rollback binary must support
  * formats 1 and 2. No collection, retention cleanup, or whole-file replacement

@@ -749,6 +749,7 @@ static struct {
   sqlite3_stmt *upsert_network;
   sqlite3_stmt *upsert_registry;
   sqlite3_stmt *prior_bundle;
+  sqlite3_stmt *prior_decoded_fields;
   sqlite3_stmt *insert_artifact;
   sqlite3_stmt *context_fact_lookup;
   sqlite3_stmt *context_fact_snapshot;
@@ -874,6 +875,7 @@ static void cache_stmts_finalize_all(void) {
       &s_cached_stmts.upsert_network,
       &s_cached_stmts.upsert_registry,
       &s_cached_stmts.prior_bundle,
+      &s_cached_stmts.prior_decoded_fields,
       &s_cached_stmts.insert_artifact,
       &s_cached_stmts.context_fact_lookup,
       &s_cached_stmts.context_fact_snapshot,
@@ -5770,6 +5772,36 @@ static const char *const frozen_context_fields[] = {"context",
 static int authorized_context_timestamp(sqlite3_stmt *st, int column, int64_t *out);
 
 #ifdef EDR_HAVE_ZSTD
+static ZSTD_CCtx *s_owner_zstd_cctx;
+static ZSTD_DCtx *s_owner_zstd_dctx;
+
+static void owner_zstd_free_ctxs_locked(void) {
+  if (s_owner_zstd_cctx) {
+    ZSTD_freeCCtx(s_owner_zstd_cctx);
+    s_owner_zstd_cctx = NULL;
+  }
+  if (s_owner_zstd_dctx) {
+    ZSTD_freeDCtx(s_owner_zstd_dctx);
+    s_owner_zstd_dctx = NULL;
+  }
+}
+
+#ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
+static int s_test_owner_frames;
+void edr_local_evidence_cache_test_set_owner_frames(int enabled) {
+  s_test_owner_frames = enabled != 0;
+}
+#endif
+
+static int owner_manifest_compression_enabled_locked(void) {
+#ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
+  if (s_test_owner_frames) return 1;
+#endif
+  const char *env = getenv("EDR_EVIDENCE_COMPRESS_OWNER_MANIFESTS");
+  if (env && env[0]) return strcmp(env, "1") == 0;
+  return s_storage_opts.compress_owner_manifests ? 1 : 0;
+}
+
 /* The writer has at most 32 event objects, each with fewer than 64 fields.
  * The one variable-shaped subtree is copied from detection_context. A JSON
  * member needs at least five bytes including its separator. Bound work before
@@ -5850,7 +5882,14 @@ static int read_owner_manifest(sqlite3_stmt *st, int column, const char **raw,
     if (plain <= size || plain > EDR_EVIDENCE_MANIFEST_MAX_BYTES) return SQLITE_MISMATCH;
     char *decoded = sqlite3_malloc64(plain + 1u);
     if (!decoded) return SQLITE_NOMEM;
-    size_t result = ZSTD_decompress(decoded, (size_t)plain, frame, size);
+    size_t result;
+    if (!s_owner_zstd_dctx) s_owner_zstd_dctx = ZSTD_createDCtx();
+    if (s_owner_zstd_dctx) {
+      (void)ZSTD_DCtx_reset(s_owner_zstd_dctx, ZSTD_reset_session_only);
+      result = ZSTD_decompressDCtx(s_owner_zstd_dctx, decoded, (size_t)plain, frame, size);
+    } else {
+      result = ZSTD_decompress(decoded, (size_t)plain, frame, size);
+    }
     if (result != plain || !edr_utf8_text_valid(decoded, (size_t)plain) ||
         !owner_frame_structure_bounded(decoded, (size_t)plain)) {
       sqlite3_free(decoded);
@@ -5913,7 +5952,11 @@ static int prior_context_bundle(const char *candidate, const char *endpoint,
     failure = EDR_EVIDENCE_FAILURE_INVALID;
     goto done;
   }
-  if (prior_raw && !scratch && raw && bytes > 0 &&
+  int want_compressed = 0;
+#ifdef EDR_HAVE_ZSTD
+  want_compressed = owner_manifest_compression_enabled_locked();
+#endif
+  if (prior_raw && ((scratch != NULL) == (want_compressed != 0)) && raw && bytes > 0 &&
       memchr(raw, '\0', (size_t)bytes) == NULL &&
       sqlite3_column_type(st, 3) == SQLITE_TEXT &&
       sqlite3_column_type(st, 4) == SQLITE_TEXT) {
@@ -5941,7 +5984,7 @@ static int prior_context_bundle(const char *candidate, const char *endpoint,
     const char *fields = "SELECT json_extract(?1,'$.context'),"
                          FRAME_TIME_JSON("?1", "$.post_until_ns") ","
                          FRAME_TIME_JSON("?1", "$.event_time_ns");
-    if (sqlite3_prepare_v2(s_db, fields, -1, &decoded_fields, NULL) != SQLITE_OK ||
+    if (!(decoded_fields = cache_stmt_get(&s_cached_stmts.prior_decoded_fields, fields)) ||
         sqlite3_bind_text(decoded_fields, 1, raw, bytes, SQLITE_STATIC) != SQLITE_OK ||
         sqlite3_step(decoded_fields) != SQLITE_ROW) goto done;
     if (transfer && !authorized_context_timestamp(decoded_fields, 2, transfer_ns)) {
@@ -6004,7 +6047,7 @@ done:
     s_persistence_failure = sqlite3_errcode(s_db) == SQLITE_NOMEM ? EDR_EVIDENCE_FAILURE_RESOURCE : failure;
     if (prior_raw) { free(*prior_raw); *prior_raw = NULL; }
   }
-  sqlite3_finalize(decoded_fields);
+  cache_stmt_release(decoded_fields);
   sqlite3_free(scratch);
   cache_stmt_release(st);
   return ok;
@@ -6446,31 +6489,37 @@ static int artifact_id_for(const EdrBehaviorRecord *r, const char *candidate_id,
   return artifact_id_with_source(r, candidate_id, artifact_type, NULL, out, out_cap);
 }
 
-#if defined(EDR_LOCAL_EVIDENCE_CACHE_TESTING) && defined(EDR_HAVE_ZSTD)
-/* Exercise the existing checksummed reader at the actual transaction boundary.
- * Do not enable a persistent format change in a shipping build. */
-static int s_test_owner_frames;
-void edr_local_evidence_cache_test_set_owner_frames(int enabled) {
-  s_test_owner_frames = enabled != 0;
-}
-
-static int test_bind_owner_frame(sqlite3_stmt *st, int index, const char *json) {
-  size_t n = json ? strlen(json) : 0;
-  if (!n || n > EDR_EVIDENCE_MANIFEST_MAX_BYTES || !owner_frame_structure_bounded(json, n))
-    return -1;
-  ZSTD_CCtx *ctx = ZSTD_createCCtx();
+#ifdef EDR_HAVE_ZSTD
+/* Compress a single checksummed p0_context_bundle frame at level 1 using the
+ * reusable CCtx under s_mutex. Returns 1 iff a strictly smaller valid frame
+ * was produced; returns 0 so callers fall back cleanly to SQLITE_TEXT. */
+static int try_compress_owner_frame_locked(const char *json, size_t n,
+                                           void **out_frame, size_t *out_len) {
+  *out_frame = NULL;
+  *out_len = 0u;
+  if (!json || n < 512u || n > EDR_EVIDENCE_MANIFEST_MAX_BYTES ||
+      !owner_frame_structure_bounded(json, n)) {
+    return 0;
+  }
+  if (!s_owner_zstd_cctx) s_owner_zstd_cctx = ZSTD_createCCtx();
+  if (!s_owner_zstd_cctx) return 0;
   size_t cap = ZSTD_compressBound(n);
   void *frame = malloc(cap);
-  int rc = -1;
-  if (ctx && frame && !ZSTD_isError(ZSTD_CCtx_setParameter(ctx, ZSTD_c_checksumFlag, 1))) {
-    size_t bytes = ZSTD_compress2(ctx, frame, cap, json, n);
-    if (!ZSTD_isError(bytes) && bytes < n &&
-        sqlite3_bind_blob(st, index, frame, (int)bytes, SQLITE_TRANSIENT) == SQLITE_OK)
-      rc = 0;
+  if (!frame) return 0;
+  int ok = 0;
+  if (!ZSTD_isError(ZSTD_CCtx_reset(s_owner_zstd_cctx, ZSTD_reset_session_only)) &&
+      !ZSTD_isError(ZSTD_CCtx_setParameter(s_owner_zstd_cctx, ZSTD_c_compressionLevel, 1)) &&
+      !ZSTD_isError(ZSTD_CCtx_setParameter(s_owner_zstd_cctx, ZSTD_c_checksumFlag, 1)) &&
+      !ZSTD_isError(ZSTD_CCtx_setPledgedSrcSize(s_owner_zstd_cctx, n))) {
+    size_t bytes = ZSTD_compress2(s_owner_zstd_cctx, frame, cap, json, n);
+    if (!ZSTD_isError(bytes) && bytes >= 10u && bytes < n) {
+      *out_frame = frame;
+      *out_len = bytes;
+      ok = 1;
+    }
   }
-  ZSTD_freeCCtx(ctx);
-  free(frame);
-  return rc;
+  if (!ok) free(frame);
+  return ok;
 }
 #endif
 
@@ -6482,10 +6531,24 @@ static int insert_artifact_sqlite(const EdrBehaviorRecord *r, const char *candid
     return -1;
   }
   s_persistence_failure = EDR_EVIDENCE_FAILURE_STORAGE;
-  if (!sqlite_physical_write_allow(manifest_json ? strlen(manifest_json) : 0u)) return -1;
+  size_t plain_len = manifest_json ? strlen(manifest_json) : 0u;
+  void *compressed_frame = NULL;
+  size_t compressed_len = 0u;
+#ifdef EDR_HAVE_ZSTD
+  if (artifact_type && !strcmp(artifact_type, "p0_context_bundle") &&
+      owner_manifest_compression_enabled_locked()) {
+    (void)try_compress_owner_frame_locked(manifest_json, plain_len,
+                                          &compressed_frame, &compressed_len);
+  }
+#endif
+  if (!sqlite_physical_write_allow(compressed_frame ? compressed_len : plain_len)) {
+    free(compressed_frame);
+    return -1;
+  }
   char artifact_id[384];
   if (artifact_id_for(r, candidate_id, artifact_type, artifact_id,
                       sizeof(artifact_id)) != 0) {
+    free(compressed_frame);
     return -1;
   }
   const char *sql =
@@ -6495,6 +6558,7 @@ static int insert_artifact_sqlite(const EdrBehaviorRecord *r, const char *candid
       "manifest_json=excluded.manifest_json,created_ns=excluded.created_ns;";
   sqlite3_stmt *st = cache_stmt_get(&s_cached_stmts.insert_artifact, sql);
   if (!st) {
+    free(compressed_frame);
     set_error("prepare artifacts failed");
     return -1;
   }
@@ -6505,16 +6569,16 @@ static int insert_artifact_sqlite(const EdrBehaviorRecord *r, const char *candid
   bind_text(st, 5, artifact_type);
   bind_text(st, 6, path);
   bind_text(st, 7, sha256);
-#if defined(EDR_LOCAL_EVIDENCE_CACHE_TESTING) && defined(EDR_HAVE_ZSTD)
-  if (s_test_owner_frames && !strcmp(artifact_type, "p0_context_bundle")) {
-    if (test_bind_owner_frame(st, 8, manifest_json) != 0) {
-      set_error("test owner frame could not be encoded smaller and bound");
+  if (compressed_frame) {
+    if (sqlite3_bind_blob(st, 8, compressed_frame, (int)compressed_len, SQLITE_TRANSIENT) != SQLITE_OK) {
+      free(compressed_frame);
+      set_error("bind compressed owner manifest failed");
       cache_stmt_release(st);
       return -1;
     }
-  } else
-#endif
-  {
+    free(compressed_frame);
+    compressed_frame = NULL;
+  } else {
     bind_text(st, 8, manifest_json);
   }
   sqlite3_bind_int64(st, 9, (sqlite3_int64)now_unix_ns());
@@ -10580,6 +10644,9 @@ static int evidence_cache_close_locked(void) {
   recent_commit_clear_all();
   post_file_dedup_clear_all();
   post_net_dedup_clear_all();
+#ifdef EDR_HAVE_ZSTD
+  owner_zstd_free_ctxs_locked();
+#endif
 #endif
   memset(s_file_write_fold, 0, sizeof(s_file_write_fold));
   s_file_write_fold_next = 0u;

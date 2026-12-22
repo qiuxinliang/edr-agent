@@ -31,10 +31,12 @@ typedef struct {
   bool p0_post_script_cas_configured;
   bool baseline_sidecar_encrypt;
   bool baseline_sidecar_encrypt_configured;
+  bool compress_owner_manifests;
+  bool compress_owner_manifests_configured;
 } EdrOfflineStorageOptions;
 
 #define EDR_OFFLINE_STORAGE_OPTIONS_DEFAULT \
-  {false, false, "", false, false, false, false, false, false, false, false, false}
+  {false, false, "", false, false, false, false, false, false, false, false, false, false, false}
 
 typedef struct {
   EdrEvidenceCachePolicy policy;

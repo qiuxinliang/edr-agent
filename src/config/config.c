@@ -1569,6 +1569,8 @@ static int load_offline(toml_table_t *t, EdrConfig *cfg) {
      &cfg->offline.storage.p0_post_script_cas_configured},
     {"baseline_sidecar_encrypt", &cfg->offline.storage.baseline_sidecar_encrypt,
      &cfg->offline.storage.baseline_sidecar_encrypt_configured},
+    {"evidence_cache_compress_owner_manifests", &cfg->offline.storage.compress_owner_manifests,
+     &cfg->offline.storage.compress_owner_manifests_configured},
   };
   for (size_t i = 0; i < sizeof(bool_fields) / sizeof(bool_fields[0]); ++i) {
     if (!toml_raw_in(t, bool_fields[i].name)) continue;

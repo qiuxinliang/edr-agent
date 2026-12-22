@@ -1042,6 +1042,11 @@ static int edr_agent_write_config_snapshot(const char *path, const EdrConfig *cf
     fprintf(fp, "baseline_sidecar_encrypt = %s\n",
             cfg->offline.storage.baseline_sidecar_encrypt ? "true" : "false");
   }
+  if (cfg->offline.storage.compress_owner_manifests_configured ||
+      cfg->offline.storage.compress_owner_manifests) {
+    fprintf(fp, "evidence_cache_compress_owner_manifests = %s\n",
+            cfg->offline.storage.compress_owner_manifests ? "true" : "false");
+  }
   fprintf(fp, "\n[resource_limit]\n");
   fprintf(fp, "cpu_limit_percent = %u\n", cfg->resource_limit.cpu_limit_percent);
   fprintf(fp, "memory_limit_mb = %u\n", cfg->resource_limit.memory_limit_mb);
