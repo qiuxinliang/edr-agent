@@ -33,7 +33,7 @@
 #define EDR_AR_EWMA_BUCKET_MS        900000ULL
 #define EDR_AR_EWMA_ALPHA_PCT        15ULL
 #define EDR_AR_MAX_STEP_DIV          4u /* 25% */
-#define EDR_AR_PROBE_MAX_CANDIDATES  512u
+#define EDR_AR_PROBE_MAX_CANDIDATES  2048u
 #define EDR_AR_PROBE_DEADLINE_NS     10000000ULL /* 10 ms */
 
 typedef enum {

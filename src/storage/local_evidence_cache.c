@@ -8820,6 +8820,7 @@ finish:
 static int sqlite_probe_reclaimable_class1_bytes(sqlite3_int64 next_cutoff_ns,
                                                  int64_t now_ns, uint64_t mono_ns,
                                                  uint64_t active_ms,
+                                                 uint64_t floor_bytes,
                                                  uint64_t *out_bytes, int *out_timed_out) {
   if (out_bytes) *out_bytes = 0ULL;
   if (out_timed_out) *out_timed_out = 0;
@@ -8925,6 +8926,12 @@ static int sqlite_probe_reclaimable_class1_bytes(sqlite3_int64 next_cutoff_ns,
         *out_bytes = total;
         return 0;
       }
+    }
+    if (floor_bytes > 0ULL && total >= floor_bytes) {
+      sqlite3_finalize(art_st);
+      sqlite3_finalize(st);
+      *out_bytes = total;
+      return 0;
     }
   }
   sqlite3_finalize(art_st);
@@ -9041,9 +9048,10 @@ static int sqlite_maintenance(int defer_reclaim) {
               : s_adaptive_retention.min_hours;
           if (probe_h < s_adaptive_retention.min_hours) probe_h = s_adaptive_retention.min_hours;
           sqlite3_int64 probe_cutoff = maint_now_ns - (int64_t)probe_h * 3600LL * 1000000000LL;
+          uint64_t floor_bytes = edr_ar_bps_of_budget(hard_limit, EDR_AR_MIN_YIELD_BPS);
           (void)sqlite_probe_reclaimable_class1_bytes(
               probe_cutoff, maint_now_ns, maint_mono_ns, retention_clock_now_ms,
-              &reclaimable, &probe_timed_out);
+              floor_bytes, &reclaimable, &probe_timed_out);
         }
       }
       int reset_cursor = 0;
