@@ -1644,6 +1644,45 @@ target_link_libraries(test_adaptive_retention PRIVATE Threads::Threads)
 edr_apply_test_warnings(test_adaptive_retention)
 add_test(NAME adaptive_retention COMMAND test_adaptive_retention WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 
+if(SQLite3_FOUND)
+  add_executable(test_adaptive_retention_replay ${CMAKE_CURRENT_SOURCE_DIR}/test_adaptive_retention_replay.c
+    ${CMAKE_SOURCE_DIR}/src/preprocess/process_generation.c
+    ${CMAKE_SOURCE_DIR}/src/preprocess/detection_decision.c
+    ${CMAKE_SOURCE_DIR}/src/preprocess/detection_profile.c
+    ${CMAKE_SOURCE_DIR}/src/preprocess/behavior_from_slot.c
+    ${CMAKE_SOURCE_DIR}/src/detection/policy_v2.c
+    ${CMAKE_SOURCE_DIR}/src/storage/local_evidence_cache.c
+    ${CMAKE_SOURCE_DIR}/src/storage/queue_sqlite.c
+    ${CMAKE_SOURCE_DIR}/src/transport/report_events_ack.c
+    ${CMAKE_SOURCE_DIR}/src/storage/evidence_context_store.c
+    ${CMAKE_SOURCE_DIR}/src/storage/evidence_cache_migration.c
+    ${CMAKE_SOURCE_DIR}/src/forensic/process_tree_cache.c
+    ${CMAKE_SOURCE_DIR}/src/preprocess/behavior_record.c
+    ${CMAKE_SOURCE_DIR}/src/preprocess/p0_rule_match.c
+    ${CMAKE_SOURCE_DIR}/src/preprocess/windows_event_policy.c
+    ${CMAKE_SOURCE_DIR}/src/preprocess/windows_file_identity.c
+    ${CMAKE_SOURCE_DIR}/src/preprocess/p0_rule_ir_stub.c
+    ${CMAKE_SOURCE_DIR}/src/command/sha256.c
+    ${CMAKE_SOURCE_DIR}/src/serialize/behavior_proto.c
+    ${CMAKE_SOURCE_DIR}/third_party/nanopb/pb_encode.c
+    ${CMAKE_SOURCE_DIR}/third_party/cjson/cJSON.c)
+  target_include_directories(test_adaptive_retention_replay PRIVATE
+    ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party/cjson)
+  if(TARGET SQLite3::SQLite3)
+    target_link_libraries(test_adaptive_retention_replay PRIVATE SQLite3::SQLite3)
+  else()
+    target_link_libraries(test_adaptive_retention_replay PRIVATE SQLite::SQLite3)
+  endif()
+  target_compile_definitions(test_adaptive_retention_replay PRIVATE
+    EDR_HAVE_SQLITE=1 EDR_LOCAL_EVIDENCE_CACHE_TESTING=1 EDR_HAVE_NANOPB=1)
+  if(UNIX)
+    target_link_libraries(test_adaptive_retention_replay PRIVATE Threads::Threads m)
+  endif()
+  target_link_libraries(test_adaptive_retention_replay PRIVATE edr_egress_policy edr_validation_trace)
+  edr_apply_test_warnings(test_adaptive_retention_replay)
+  add_test(NAME adaptive_retention_replay COMMAND test_adaptive_retention_replay WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+endif()
+
 add_executable(test_pe_verify ${CMAKE_CURRENT_SOURCE_DIR}/test_pe_verify.c
   ${CMAKE_SOURCE_DIR}/src/command/pe_verify.c)
 target_include_directories(test_pe_verify PRIVATE ${CMAKE_SOURCE_DIR}/include)

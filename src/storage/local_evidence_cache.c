@@ -1421,6 +1421,7 @@ static int process_flood_take_locked(EdrTelemetryFloodAlert *out) {
 static int64_t s_test_now_unix_ns;
 static int64_t s_test_retention_monotonic_ms = -1;
 static int64_t s_test_retention_after_commit_ms = -1;
+static int64_t s_test_ar_session_active_ms = -1;
 
 void edr_local_evidence_cache_test_set_legacy_context_writes(int enabled) {
   evidence_cache_lock();
@@ -1443,6 +1444,12 @@ void edr_local_evidence_cache_test_set_retention_monotonic_ms(int64_t now_ms) {
 void edr_local_evidence_cache_test_set_retention_after_commit_monotonic_ms(int64_t now_ms) {
   evidence_cache_lock();
   s_test_retention_after_commit_ms = now_ms;
+  evidence_cache_unlock();
+}
+
+void edr_local_evidence_cache_test_set_ar_session_active_ms(int64_t active_ms) {
+  evidence_cache_lock();
+  s_test_ar_session_active_ms = active_ms;
   evidence_cache_unlock();
 }
 #endif
@@ -8819,6 +8826,7 @@ static int sqlite_probe_reclaimable_class1_bytes(sqlite3_int64 next_cutoff_ns,
   if (!s_db || !out_bytes || !out_timed_out) return -1;
   uint64_t deadline = edr_monotonic_ns() + EDR_AR_PROBE_DEADLINE_NS;
   sqlite3_stmt *st = NULL;
+  sqlite3_stmt *art_st = NULL;
   const char *sql =
       "SELECT candidate_id,"
       "COALESCE(length(CAST(candidate_id AS BLOB)),0)+"
@@ -8844,11 +8852,21 @@ static int sqlite_probe_reclaimable_class1_bytes(sqlite3_int64 next_cutoff_ns,
       "AND typeof(context_window_protect_until_active_ms)='integer' "
       "AND context_window_protect_until_active_ms>=0 AND context_window_protect_until_active_ms<=?3 "
       "ORDER BY event_time_ns,candidate_id LIMIT ?4;";
+  /* Exclusive p0_context_bundle artifact lookup via idx_artifacts_candidate_owner.
+   * Shared context_facts and process_command_line rows are deliberately excluded. */
+  const char *art_sql =
+      "SELECT COALESCE(SUM("
+      "COALESCE(length(CAST(artifact_id AS BLOB)),0)+"
+      "COALESCE(length(CAST(path AS BLOB)),0)+"
+      "COALESCE(length(CAST(manifest_json AS BLOB)),0)+64),0) "
+      "FROM artifacts WHERE candidate_id=?1 AND artifact_type='p0_context_bundle';";
   if (sqlite3_prepare_v2(s_db, sql, -1, &st, NULL) != SQLITE_OK ||
       sqlite3_bind_int64(st, 1, next_cutoff_ns) != SQLITE_OK ||
       sqlite3_bind_int64(st, 2, now_ns) != SQLITE_OK ||
       sqlite3_bind_int64(st, 3, (sqlite3_int64)active_ms) != SQLITE_OK ||
-      sqlite3_bind_int(st, 4, (int)EDR_AR_PROBE_MAX_CANDIDATES) != SQLITE_OK) {
+      sqlite3_bind_int(st, 4, (int)EDR_AR_PROBE_MAX_CANDIDATES) != SQLITE_OK ||
+      sqlite3_prepare_v2(s_db, art_sql, -1, &art_st, NULL) != SQLITE_OK) {
+    sqlite3_finalize(art_st);
     sqlite3_finalize(st);
     *out_timed_out = 1;
     return -1;
@@ -8858,6 +8876,7 @@ static int sqlite_probe_reclaimable_class1_bytes(sqlite3_int64 next_cutoff_ns,
   while ((step = sqlite3_step(st)) == SQLITE_ROW) {
     if (edr_monotonic_ns() >= deadline) {
       *out_timed_out = 1;
+      sqlite3_finalize(art_st);
       sqlite3_finalize(st);
       *out_bytes = total;
       return 0;
@@ -8880,7 +8899,35 @@ static int sqlite_probe_reclaimable_class1_bytes(sqlite3_int64 next_cutoff_ns,
       uint64_t add = (uint64_t)row_bytes;
       total = (UINT64_MAX - total < add) ? UINT64_MAX : total + add;
     }
+    if (cid && cid[0]) {
+      int a_step = SQLITE_ERROR;
+      if (sqlite3_bind_text(art_st, 1, cid, -1, SQLITE_STATIC) == SQLITE_OK &&
+          (a_step = sqlite3_step(art_st)) == SQLITE_ROW) {
+        sqlite3_int64 art_bytes = sqlite3_column_int64(art_st, 0);
+        if (art_bytes > 0) {
+          uint64_t add = (uint64_t)art_bytes;
+          total = (UINT64_MAX - total < add) ? UINT64_MAX : total + add;
+        }
+      }
+      sqlite3_reset(art_st);
+      sqlite3_clear_bindings(art_st);
+      if (a_step != SQLITE_ROW && a_step != SQLITE_DONE) {
+        *out_timed_out = 1;
+        sqlite3_finalize(art_st);
+        sqlite3_finalize(st);
+        *out_bytes = total;
+        return -1;
+      }
+      if (edr_monotonic_ns() >= deadline) {
+        *out_timed_out = 1;
+        sqlite3_finalize(art_st);
+        sqlite3_finalize(st);
+        *out_bytes = total;
+        return 0;
+      }
+    }
   }
+  sqlite3_finalize(art_st);
   sqlite3_finalize(st);
   if (step != SQLITE_DONE) {
     *out_timed_out = 1;
@@ -8960,6 +9007,11 @@ static int sqlite_maintenance(int defer_reclaim) {
     uint64_t maint_mono_ms = maint_mono_ns / 1000000ULL;
     uint64_t session_active_ms = (maint_mono_ms >= s_heavy_hitters.session_start_mono_ms)
         ? (maint_mono_ms - s_heavy_hitters.session_start_mono_ms) : 0ULL;
+#ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
+    if (s_test_ar_session_active_ms >= 0) {
+      session_active_ms = (uint64_t)s_test_ar_session_active_ms;
+    }
+#endif
     /* Update EWMA from session heavy-hitter bytes on 15 active-minute buckets. */
     edr_ar_update_ewma(&s_adaptive_retention, session_active_ms, s_heavy_hitters.total_bytes);
     /* Non-blocking passive checkpoint before reading page accounting.
