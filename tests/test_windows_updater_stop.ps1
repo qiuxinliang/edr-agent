@@ -299,7 +299,11 @@ foreach($name in @('Assert-UpdateStartDeadline','Get-UnixTimeMilliseconds')) {
 }
 $DeadlineUnixMs=[UInt64]2;$updateDeadlineProvided=$false;$recoveringUpdate=$false
 function Assert-AgentStorageStartup {
-  param($ExecutablePath,[switch]$LegacyBaseline,[switch]$LegacyScripts,[switch]$TargetReadsCas,[switch]$LegacyHistory)
+  param($ExecutablePath,[switch]$LegacyBaseline,[switch]$LegacyScripts,[switch]$TargetReadsCas,[switch]$LegacyHistory,[switch]$LegacyOwnerManifest)
+  if($LegacyOwnerManifest){
+    if($script:flowCase -eq 'legacy_owner_manifest' -or $script:installStops -gt 0){throw 'fixture_legacy_owner_manifest_incompatible'}
+    return
+  }
   if($LegacyHistory){
     if($script:flowCase -eq 'legacy_history' -or $script:installStops -gt 0){throw 'fixture_legacy_history_incompatible'}
     return
@@ -313,13 +317,14 @@ function Assert-AgentStorageStartup {
 }
 $installerResults=New-Object 'System.Collections.Generic.List[object]'
 foreach($mode in @('scheduled_task','service')){
-  foreach($flowCase in @('success','legacy_learning','legacy_script','late_script','legacy_history','late_history','backup_failure','backup_identity_failure','task_backup_failure','deadline_expired','stop_failure','inventory_failure','interrupted')){
+  foreach($flowCase in @('success','legacy_learning','legacy_script','late_script','legacy_history','late_history','legacy_owner_manifest','late_owner_manifest','backup_failure','backup_identity_failure','task_backup_failure','deadline_expired','stop_failure','inventory_failure','interrupted')){
     if($mode -eq 'service' -and $flowCase -eq 'task_backup_failure'){continue}
     $legacyLearningRollback=$flowCase -eq 'legacy_learning'
     $scriptTargetReadsCas=$false
     $legacyScriptRollback=$flowCase -in @('legacy_script','late_script')
     $legacyHistoryRollback=$flowCase -in @('legacy_history','late_history')
-    $Operation=if($legacyLearningRollback -or $legacyScriptRollback -or $legacyHistoryRollback){'rollback'}else{'upgrade'}
+    $legacyOwnerManifestRollback=$flowCase -in @('legacy_owner_manifest','late_owner_manifest')
+    $Operation=if($legacyLearningRollback -or $legacyScriptRollback -or $legacyHistoryRollback -or $legacyOwnerManifestRollback){'rollback'}else{'upgrade'}
     $script:flowCase=$flowCase;$resolvedDeploymentMode=$mode
     $updateDeadlineProvided=$flowCase -eq 'deadline_expired'
     $script:ownerBusy=$true;$script:backupReady=$false;$script:configCopies=0
@@ -336,9 +341,9 @@ foreach($mode in @('scheduled_task','service')){
       }else{& $installBody}
     }catch{
       $failure=$_.Exception.Message;$failureMessage=$failure;$report.status='failed';$report['error']=$failure
-      if($flowCase -in @('stop_failure','inventory_failure','interrupted','late_script','late_history')){& $rollbackBody}
+      if($flowCase -in @('stop_failure','inventory_failure','interrupted','late_script','late_history','late_owner_manifest')){& $rollbackBody}
     }
-    Check ($script:taskRestores -eq $(if($mode -eq 'scheduled_task' -and $flowCase -in @('inventory_failure','interrupted','late_script','late_history')){1}else{0})) 'only_task_rollback_restores_definition'
+    Check ($script:taskRestores -eq $(if($mode -eq 'scheduled_task' -and $flowCase -in @('inventory_failure','interrupted','late_script','late_history','late_owner_manifest')){1}else{0})) 'only_task_rollback_restores_definition'
     switch($flowCase){
       'success'{Check ($null -eq $failure -and $report.status -ceq 'succeeded' -and $script:installStops -eq 1 -and $script:installerCalls -eq 1 -and $script:healthChecks -eq 1 -and $script:restores -eq 0) ("quiesce_then_inventory_then_health: mode={0}; first_failure={1}" -f $mode,$failure)}
       'legacy_script'{Check ($failure -ceq 'fixture_legacy_script_incompatible' -and -not $journal['stop_intent'] -and -not $fullInstallerStarted -and $script:installStops -eq 0 -and $script:installerCalls -eq 0) 'incompatible_script_keeps_owner_running'}
@@ -349,6 +354,10 @@ foreach($mode in @('scheduled_task','service')){
       'late_history'{Check ($failure -ceq 'fixture_legacy_history_incompatible' -and $journal['stop_intent'] -and $script:installerCalls -eq 0 -and
         $script:installStops -eq 2 -and $script:restores -eq 1 -and $script:starts -eq 1 -and $script:healthChecks -eq 1 -and
         $report.rollback -ceq 'succeeded') 'late_history_restores_verified_owner_without_installer'}
+      'legacy_owner_manifest'{Check ($failure -ceq 'fixture_legacy_owner_manifest_incompatible' -and -not $journal['stop_intent'] -and -not $fullInstallerStarted -and $script:installStops -eq 0 -and $script:installerCalls -eq 0) 'incompatible_owner_manifest_keeps_owner_running'}
+      'late_owner_manifest'{Check ($failure -ceq 'fixture_legacy_owner_manifest_incompatible' -and $journal['stop_intent'] -and $script:installerCalls -eq 0 -and
+        $script:installStops -eq 2 -and $script:restores -eq 1 -and $script:starts -eq 1 -and $script:healthChecks -eq 1 -and
+        $report.rollback -ceq 'succeeded') 'late_owner_manifest_restores_verified_owner_without_installer'}
       'legacy_learning'{Check ($failure -ceq 'fixture_legacy_learning_incompatible' -and -not $journal['stop_intent'] -and -not $fullInstallerStarted -and $script:installStops -eq 0 -and $script:installerCalls -eq 0) 'incompatible_learning_keeps_owner_running'}
       'backup_failure'{Check ($failure -ceq 'fixture_backup_failed' -and $script:installStops -eq 0 -and $script:installerCalls -eq 0 -and $script:restores -eq 0) 'backup_failure_keeps_owner_running'}
       'backup_identity_failure'{Check ($failure -ceq 'fixture_backup_hash_mismatch' -and $script:backupReady -and $script:installStops -eq 0 -and $script:installerCalls -eq 0 -and -not $journal['stop_intent']) 'unverified_backup_keeps_owner_running'}
