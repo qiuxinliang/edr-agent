@@ -2646,10 +2646,18 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
   edr_local_evidence_cache_get_status(&pre_ev);
   (void)edr_collector_get_health(&pre_ch);
   const int pre_degraded = pre_ev.pressure_active || pre_ch.agent_self_fuse_active;
+  const int diagnostic_lease_active = monitor_lease_active &&
+      strcmp(agent->cfg.health_monitor.profile, "diagnostic") == 0;
   const uint32_t effective_interval = edr_health_cadence_effective_interval_s(
-      &agent->health_cadence, (uint32_t)interval, monitor_lease_active,
+      &agent->health_cadence, (uint32_t)interval, diagnostic_lease_active,
       env_override, pre_degraded, backoff_enabled);
   uint64_t now = edr_monotonic_ns();
+  if (agent->health_schedule.next_ns != 0u && *last_health_ns != 0u &&
+      agent->health_schedule.interval_s != effective_interval) {
+    agent->health_schedule.interval_s = effective_interval;
+    agent->health_schedule.next_ns =
+        *last_health_ns + (uint64_t)effective_interval * 1000000000ULL;
+  }
   if (!edr_periodic_schedule_due(&agent->health_schedule, now, effective_interval,
                                  agent->cfg.agent.endpoint_id, "engine_health", 1, force)) {
     return;
