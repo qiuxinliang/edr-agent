@@ -1884,12 +1884,14 @@ static int p0_ir_evidence_purposes(const cJSON *purposes, unsigned schema,
   if (out_fields) *out_fields = 0u;
   if (!purposes) return 1;
   if (schema < 7u || !cJSON_IsArray(purposes) ||
-      cJSON_GetArraySize(purposes) > (schema >= 9u ? 3 : schema >= 8u ? 2 : 1)) return 0;
+      cJSON_GetArraySize(purposes) > (schema >= 11u ? 4 : schema >= 9u ? 3 : schema >= 8u ? 2 : 1)) return 0;
   const cJSON *purpose;
   cJSON_ArrayForEach(purpose, purposes) {
     uint64_t field;
     if (!cJSON_IsString(purpose)) return 0;
     if (!strcmp(purpose->valuestring, "actor_attribution")) field = EDR_EVIDENCE_USER;
+    else if (schema >= 11u && !strcmp(purpose->valuestring, "token_context"))
+      field = EDR_EVIDENCE_TOKEN;
     else if (schema >= 8u && !strcmp(purpose->valuestring, "parent_context"))
       field = EDR_EVIDENCE_PARENT_NAME | EDR_EVIDENCE_PARENT_PATH | EDR_EVIDENCE_PARENT_COMMAND;
     else if (schema >= 10u && !strcmp(purpose->valuestring, "parent_identity") &&
@@ -2405,6 +2407,7 @@ static int p0_ir_load_from_json_text(const char *source_label, const char *data,
         strcmp(kind->valuestring, EDR_P0_RULE_IR_BUNDLE_KIND) != 0 ||
         !cJSON_IsNumber(schema_version) ||
         (schema_version->valuedouble != (double)EDR_P0_RULE_IR_SCHEMA_VERSION &&
+         schema_version->valuedouble != 10.0 &&
          schema_version->valuedouble != 9.0 &&
          schema_version->valuedouble != 8.0 &&
          schema_version->valuedouble != 7.0 &&
@@ -2643,8 +2646,8 @@ static int p0_ir_load_from_json_text(const char *source_label, const char *data,
     }
     const cJSON *purposes=cJSON_GetObjectItemCaseSensitive(jcond,"evidence_purposes");
     if (t.effect==EDR_P0_EFFECT_LOCAL_OBSERVATION && purposes && cJSON_GetArraySize(purposes)) { semantic_ok=0; break; }
-    /* Frozen IR5/6/7/8/9 ownership keeps its original mask. Optional parent and
-     * subject-command evidence are consumer purposes, never predicates. */
+    /* Frozen IR5/6/7/8/9/10 ownership keeps its original mask. Optional parent,
+     * subject-command, and token-context evidence are consumer purposes, never predicates. */
     if (!p0_ir_evidence_purposes(purposes, parsed_schema_version, etbuf, &t.required_evidence_fields)) { semantic_ok=0; break; }
     /* Operation evidence deliberately replaces raw credential-tool commands;
      * an optional consumer purpose cannot reopen that disclosure boundary. */

@@ -710,6 +710,9 @@ static int synthetic_projection_owner(const char *rule,const char *bundle,uint64
   if (strlen(bundle)!=64 || bundle[63]!='1') return 0;
   if (!strcmp(rule,"synthetic-operation")) return mask==EDR_EVIDENCE_OPERATION &&
     !strcmp(operation,"{\"kind\":\"credential_tool_attempt\"}");
+  if (!strcmp(rule,"synthetic-operation-token"))
+    return mask==(EDR_EVIDENCE_OPERATION|EDR_EVIDENCE_USER|EDR_EVIDENCE_PARENT_NAME|EDR_EVIDENCE_TOKEN) &&
+      !strcmp(operation,"{\"kind\":\"credential_tool_attempt\"}");
   if (operation[0]) return 0;
   if (!strcmp(rule,"synthetic-network")) return mask==EDR_EVIDENCE_NETWORK;
   if (!strcmp(rule,"synthetic-parent")) return mask==(EDR_EVIDENCE_NETWORK|EDR_EVIDENCE_PARENT_NAME|EDR_EVIDENCE_PARENT_PATH|EDR_EVIDENCE_PARENT_COMMAND);
@@ -737,6 +740,22 @@ static void operation_without_user_purpose(void) {
   n=immutable_encode(event,wire);assert(!edr_egress_frame_validate(wire,n,NULL,0));
   /* An allowed operation shape does not grant a rule a new purpose. */
   event->required_evidence_fields=EDR_EVIDENCE_OPERATION|EDR_EVIDENCE_PARENT_NAME;
+  n=immutable_encode(event,wire);assert(!edr_egress_frame_validate(wire,n,NULL,0));
+  /* IR11 token_context is accepted on credential_tool_attempt while command stays denied. */
+  make_record(r);r->type=EDR_EVENT_PROCESS_CREATE;make_alert(&a,r);
+  r->required_evidence_fields=EDR_EVIDENCE_OPERATION|EDR_EVIDENCE_USER|EDR_EVIDENCE_PARENT_NAME|EDR_EVIDENCE_TOKEN;
+  strcpy(r->operation_evidence,"{\"kind\":\"credential_tool_attempt\"}");
+  strcpy(r->username,"synthetic-user");strcpy(r->identity_source,"token_query");strcpy(r->identity_quality,"token_sid");
+  strcpy(r->parent_name,"launcher.exe");strcpy(r->integrity_level,"High");r->token_elevation=2u;
+  subject=cJSON_Parse(a.user_subject_json);assert(subject);
+  cJSON_ReplaceItemInObjectCaseSensitive(subject,"rule_id",cJSON_CreateString("synthetic-operation-token"));
+  overwrite_json(a.user_subject_json,sizeof(a.user_subject_json),subject);cJSON_Delete(subject);
+  n=edr_behavior_record_alert_encode_protobuf(r,&a,wire,EDR_EGRESS_FRAME_MAX);
+  assert(n&&edr_egress_frame_validate(wire,n,NULL,0));
+  free(event);event=decode_frame(wire,n);
+  assert(event->has_process_context&&event->process_context.has_integrity_level&&!strcmp(event->process_context.integrity_level,"High"));
+  assert(event->process_context.has_token_elevation&&event->process_context.token_elevation==2u);
+  event->required_evidence_fields|=EDR_EVIDENCE_COMMAND;
   n=immutable_encode(event,wire);assert(!edr_egress_frame_validate(wire,n,NULL,0));
   free(event);free(wire);free(r);
 }

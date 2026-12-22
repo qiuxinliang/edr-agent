@@ -52,6 +52,7 @@ static uint64_t consumer_expected_fields(const cJSON *bundle,const char *id,uint
    bit=2u;field=EDR_EVIDENCE_PARENT_NAME|EDR_EVIDENCE_PARENT_PATH|EDR_EVIDENCE_PARENT_COMMAND;
   } else if(!strcmp(item->valuestring,"subject_command")){bit=4u;field=EDR_EVIDENCE_COMMAND;}
   else if(!strcmp(item->valuestring,"parent_identity")){bit=8u;field=EDR_EVIDENCE_PARENT_NAME;}
+  else if(!strcmp(item->valuestring,"token_context")){bit=16u;field=EDR_EVIDENCE_TOKEN;}
   if(!bit || (seen&bit))fprintf(stderr,"consumer purpose requires review: rule=%s purpose=%.64s\n",id,item->valuestring);
   assert(bit && !(seen&bit));seen|=bit;fields|=field;
  }
@@ -348,6 +349,84 @@ static void parent_identity_purpose_contract(const char *base) {
  }
  puts("IR7/8/9 frozen actor masks unchanged; only IR10 accepts explicit name-only purpose; archive bytes survive restart");
 }
+static void token_context_purpose_contract(const char *base) {
+ for(unsigned schema=7;schema<=11;schema++) for(unsigned tok=0;tok<2;tok++) {
+  char json[1024],sha[65],archive[400];unsigned char *encrypted=NULL;size_t encrypted_size=0;
+  int n=snprintf(json,sizeof(json),
+   "{\"kind\":\"" EDR_P0_RULE_IR_BUNDLE_KIND "\",\"ir_schema_version\":%u,"
+   "\"rules_bundle_version\":\"synthetic-token-context\",\"rule_count\":1,"
+   "\"sensor_interest_manifest_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+   "\"sensor_interest_manifest_hash_mode\":\"raw-json-v1-p0-artifact-sha256-zeroed\","
+   "\"rules\":[{\"effect\":\"security_alert\",\"id\":\"synthetic-token\",\"event_type\":\"process_create\","
+   "\"condition\":{\"process_name_in\":[\"tool.exe\"],\"evidence_purposes\":[\"actor_attribution\"%s]}}]}",schema,
+   tok?",\"token_context\"":"");
+  assert(n>0&&(size_t)n<sizeof(json));
+  assert(edr_sha256_hex((const uint8_t*)json,(size_t)n,sha)==0);
+  assert(edr_p0_encrypt_encrypt_edr1_for_test((const uint8_t*)json,(size_t)n,&encrypted,&encrypted_size)==0);
+  snprintf(archive,sizeof(archive),"%s.purpose-%s.edr1",base,sha);save(archive,encrypted,encrypted_size);
+  assert(edr_p0_rule_ir_validate_candidate_path(archive)==(int)(!tok||schema==11));
+  if(!tok||schema==11) {
+   const uint64_t expected=EDR_EVIDENCE_USER|(tok?EDR_EVIDENCE_TOKEN:0);
+   for(int restart=0;restart<2;restart++) {
+    assert(edr_p0_rule_ir_projection_matches("synthetic-token",sha,expected,"")==1);
+    assert(edr_p0_rule_ir_projection_matches("synthetic-token",sha,expected^EDR_EVIDENCE_TOKEN,"")==0);
+    edr_p0_rule_ir_shutdown();edr_p0_rule_ir_lazy_init();assert(edr_p0_rule_ir_is_ready());
+   }
+  }
+  size_t after_size;unsigned char *after=read_bytes(archive,&after_size);
+  assert(after_size==encrypted_size&&!memcmp(after,encrypted,after_size));free(after);free(encrypted);
+ }
+ /* Verify 4-purpose combination and real protobuf token field projection on IR11. */
+ char json4[1024],sha4[65],archive4[400];unsigned char *enc4=NULL;size_t enc4_size=0;
+ int n4=snprintf(json4,sizeof(json4),
+  "{\"kind\":\"" EDR_P0_RULE_IR_BUNDLE_KIND "\",\"ir_schema_version\":11,"
+  "\"rules_bundle_version\":\"synthetic-token-context-4\",\"rule_count\":1,"
+  "\"sensor_interest_manifest_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\","
+  "\"sensor_interest_manifest_hash_mode\":\"raw-json-v1-p0-artifact-sha256-zeroed\","
+  "\"rules\":[{\"effect\":\"security_alert\",\"id\":\"synthetic-token-4\",\"event_type\":\"process_create\","
+  "\"condition\":{\"process_name_in\":[\"tool.exe\"],\"evidence_purposes\":[\"actor_attribution\",\"parent_context\",\"subject_command\",\"token_context\"]}}]}");
+ assert(n4>0&&(size_t)n4<sizeof(json4));
+ assert(edr_sha256_hex((const uint8_t*)json4,(size_t)n4,sha4)==0);
+ assert(edr_p0_encrypt_encrypt_edr1_for_test((const uint8_t*)json4,(size_t)n4,&enc4,&enc4_size)==0);
+ snprintf(archive4,sizeof(archive4),"%s.purpose-%s.edr1",base,sha4);save(archive4,enc4,enc4_size);
+ assert(edr_p0_rule_ir_validate_candidate_path(archive4)==1);
+ const uint64_t expected4=EDR_EVIDENCE_USER|EDR_EVIDENCE_PARENT_NAME|EDR_EVIDENCE_PARENT_PATH|EDR_EVIDENCE_PARENT_COMMAND|EDR_EVIDENCE_COMMAND|EDR_EVIDENCE_TOKEN;
+ assert(edr_p0_rule_ir_projection_matches("synthetic-token-4",sha4,expected4,"")==1);
+ free(enc4);
+ /* Real protobuf encode + egress validate with and without EDR_EVIDENCE_TOKEN. */
+ EdrBehaviorRecord *r=calloc(1,sizeof(*r));edr_v1_BehaviorEvent *ev=calloc(1,sizeof(*ev));
+ uint8_t *wire=malloc(EDR_EGRESS_FRAME_MAX);assert(r&&ev&&wire);
+ edr_egress_set_rule_projection_validator(retained_projection_owner,NULL);
+ for(unsigned grant=0;grant<2;grant++) {
+  edr_behavior_record_init(r);r->type=EDR_EVENT_PROCESS_CREATE;r->pid=42;r->ppid=21;
+  r->parent_pid_state=EDR_PARENT_PID_KNOWN;r->process_start_key=456;r->process_creation_filetime_100ns=789;
+  r->event_time_ns=1700000000000000000LL;strcpy(r->event_id,"token-context-fixture");
+  strcpy(r->endpoint_id,"fixture-endpoint");strcpy(r->tenant_id,"fixture-tenant");
+  strcpy(r->process_name,"tool.exe");strcpy(r->exe_path,"C:\\Tools\\tool.exe");
+  strcpy(r->integrity_level,"High");r->token_elevation=2u;
+  r->evidence_projection_version=EDR_EVIDENCE_PROJECTION_VERSION;
+  r->required_evidence_fields=grant?expected4:(expected4&~EDR_EVIDENCE_TOKEN);
+  AVEBehaviorAlert a={0};a.pid=r->pid;a.timestamp_ns=r->event_time_ns;a.anomaly_score=.7f;
+  snprintf(a.user_subject_json,sizeof(a.user_subject_json),
+   "{\"subject_type\":\"edr_dynamic_rule\",\"rule_id\":\"synthetic-token-4\",\"rules_bundle_version\":\"synthetic-token-context-4\","
+   "\"rules_bundle_sha256\":\"%s\",\"context\":{\"pid\":42,\"event_type\":%d,\"source_event_id\":\"token-context-fixture\","
+   "\"endpoint_id\":\"fixture-endpoint\",\"tenant_id\":\"fixture-tenant\"}}",sha4,(int)r->type);
+  size_t n=edr_behavior_record_alert_encode_protobuf(r,&a,wire,EDR_EGRESS_FRAME_MAX);assert(n);
+  if(grant)assert(edr_egress_frame_validate(wire,n,NULL,0));
+  else assert(!edr_egress_frame_validate(wire,n,NULL,0));
+  pb_istream_t in=pb_istream_from_buffer(wire,n);memset(ev,0,sizeof(*ev));
+  assert(pb_decode(&in,edr_v1_BehaviorEvent_fields,ev));
+  if(grant) {
+   assert(ev->has_process_context&&ev->process_context.has_integrity_level&&!strcmp(ev->process_context.integrity_level,"High"));
+   assert(ev->process_context.has_token_elevation&&ev->process_context.token_elevation==2u);
+  } else {
+   assert(!ev->process_context.has_integrity_level&&!ev->process_context.integrity_level[0]);
+   assert(!ev->process_context.has_token_elevation&&ev->process_context.token_elevation==0u);
+  }
+ }
+ edr_egress_set_rule_projection_validator(NULL,NULL);free(r);free(ev);free(wire);
+ puts("IR7..10 reject token_context; IR11 accepts token_context and 4-purpose combination; protobuf preserves/strips integrity_level and token_elevation");
+}
 int main(void){
  static const struct {const char *id;unsigned schema;int retired;const char *rule;} corpus[]={
 #include "../src/preprocess/p0_retired_purpose_vectors.inc"
@@ -376,6 +455,7 @@ int main(void){
  parent_purpose_contract(base,plain,plain_size);
  subject_command_purpose_contract(base);
  parent_identity_purpose_contract(base);
+ token_context_purpose_contract(base);
  EdrP0RuleIrMatch historical=match;historical.required_evidence_fields&=~EDR_EVIDENCE_PARENT_NAME;
  legacy_purpose_contract(base,plain,plain_size,&historical);
  dump_purpose_contract(base,plain,plain_size,&historical);

@@ -449,7 +449,24 @@ static int subject_command_purpose(void) {
   {"file_write","{\"file_path_regex_any\":[\"test\"],\"evidence_purposes\":[\"subject_command\"]}"},
   {"registry_set","{\"registry_path_regex_any\":[\"test\"],\"evidence_purposes\":[\"subject_command\"]}"}};
  for(unsigned i=0;i<sizeof(other)/sizeof(other[0]);i++)if(!rejected_candidate(9,other[i].event,other[i].condition))return 0;
- puts("IR9 subject command: optional evidence does not change matching; IR7/8, other events, observations, operations and duplicate purposes reject");return 1;
+  puts("IR9 subject command: optional evidence does not change matching; IR7/8, other events, observations, operations and duplicate purposes reject");return 1;
+}
+static int token_context_purpose(void) {
+ const char *cond4="{\"process_name_in\":[\"tool.exe\"],\"evidence_purposes\":[\"actor_attribution\",\"parent_context\",\"subject_command\",\"token_context\"]}";
+ if(!load_rule("process_create",cond4))return 0;
+ EdrBehaviorRecord r;record_init(&r,EDR_EVENT_PROCESS_CREATE);strcpy(r.process_name,"tool.exe");
+ EdrP0RuleIrEvaluation eval;if(!edr_p0_rule_ir_evaluate_record(&r,NULL,&eval)||eval.match_count!=1)return 0;
+ EdrP0RuleIrMatch m;
+ const uint64_t expected=EDR_EVIDENCE_USER|EDR_EVIDENCE_PARENT_NAME|EDR_EVIDENCE_PARENT_PATH|EDR_EVIDENCE_PARENT_COMMAND|EDR_EVIDENCE_COMMAND|EDR_EVIDENCE_TOKEN;
+ int ok=edr_p0_rule_ir_evaluation_get_match(&eval,0,&m)&&m.required_evidence_fields==expected;
+ edr_p0_rule_ir_evaluation_free(&eval);if(!ok)return 0;
+ for(unsigned schema=7;schema<=10;schema++)if(!rejected_candidate(schema,"process_create",cond4))return 0;
+ if(!write_bundle_effect(11,"process_create",cond4,"local_observation")||edr_p0_rule_ir_validate_candidate_path(s_path))return 0;
+ const char *bad[]={
+  "{\"evidence_purposes\":[\"token_context\"]}",
+  "{\"process_name_in\":[\"tool.exe\"],\"evidence_purposes\":[\"token_context\",\"token_context\"]}"};
+ for(unsigned i=0;i<sizeof(bad)/sizeof(bad[0]);i++)if(!rejected_candidate(11,"process_create",bad[i]))return 0;
+ puts("IR11 token context: 4-purpose combination accepted; IR7..10, observations, sole-condition and duplicate purposes reject");return 1;
 }
 static int linux_actor_command_contract(void) {
 #ifdef __linux__
@@ -543,7 +560,7 @@ static int linux_fork_creator_contract(void) {
 int main(void) {
   int okay = create_fixture() && name_exclusions() && empty_and_path_exclusions() &&
              network_positive_path_quality() && unknown_source_quality_exclusions() &&
-             script_exclusions_require_observed_names() && file_process_paths() && candidate_contract() && parent_predicate_states() && evidence_purposes() && subject_command_purpose() && linux_actor_command_contract() &&
+             script_exclusions_require_observed_names() && file_process_paths() && candidate_contract() && parent_predicate_states() && evidence_purposes() && subject_command_purpose() && token_context_purpose() && linux_actor_command_contract() &&
              linux_fork_creator_contract();
   edr_p0_rule_ir_shutdown();
   if (s_path[0]) remove(s_path);

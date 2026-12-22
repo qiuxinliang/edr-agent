@@ -16,13 +16,14 @@
  * header and exports these literals, so a backend provenance record cannot
  * name a parser schema, capacity, or source grammar that this binary does
  * not actually compile. */
-/* v10 adds name-only parent identity for process-bound security alerts without
- * changing predicates. IR7/8/9 retain their original purpose semantics for upgrades;
- * IR5/6 are read only for frozen purpose authority, never activated. */
-#define EDR_P0_MATCHER_SOURCE_SCHEMA "edr.dynamic-rules.source.v10"
-#define EDR_P0_MATCHER_RULE_SCHEMA "edr_p0_rule_bundle_ir_v1@10"
+/* v11 adds optional token_context (integrity_level/token_elevation) for
+ * security alerts without changing predicates. IR7/8/9/10 retain their original
+ * purpose semantics for upgrades; IR5/6 are read only for frozen purpose
+ * authority, never activated. */
+#define EDR_P0_MATCHER_SOURCE_SCHEMA "edr.dynamic-rules.source.v11"
+#define EDR_P0_MATCHER_RULE_SCHEMA "edr_p0_rule_bundle_ir_v1@11"
 #define EDR_P0_RULE_IR_BUNDLE_KIND "edr_p0_rule_bundle_ir_v1"
-#define EDR_P0_RULE_IR_SCHEMA_VERSION 10u
+#define EDR_P0_RULE_IR_SCHEMA_VERSION 11u
 #define EDR_P0_RULE_IR_MAX_RULES 256u
 
 typedef struct {
