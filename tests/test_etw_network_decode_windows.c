@@ -311,6 +311,11 @@ bool edr_event_bus_try_push(EdrEventBus *target, const EdrEventSlot *slot) {
   ++bus.published;
   return true;
 }
+
+bool edr_event_bus_publish_file(EdrEventBus *target, const EdrEventSlot *slot, bool *used_spill) {
+  if (used_spill) *used_spill = false;
+  return edr_event_bus_try_push(target, slot);
+}
 HANDLE WINAPI edr_network_test_open_process(DWORD access, BOOL inherit, DWORD pid) {
   if (use_real_process_io) return OpenProcess(access, inherit, pid);
   assert(access == (PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE) && !inherit && pid == actor_pid);

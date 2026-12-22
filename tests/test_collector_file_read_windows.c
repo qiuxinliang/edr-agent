@@ -48,6 +48,11 @@ bool edr_event_bus_try_push(EdrEventBus *target, const EdrEventSlot *slot) {
   return true;
 }
 
+bool edr_event_bus_publish_file(EdrEventBus *target, const EdrEventSlot *slot, bool *used_spill) {
+  if (used_spill) *used_spill = false;
+  return edr_event_bus_try_push(target, slot);
+}
+
 void edr_collector_file_io_test_before_binding(EdrEventSlot *slot) {
   if (binding_space == SIZE_MAX) return;
   assert(slot->type == EDR_EVENT_FILE_READ || slot->type == EDR_EVENT_FILE_WRITE ||
