@@ -133,6 +133,11 @@ def run(agent):
         check(0, toml_clean, flag="--baseline-rollback-preflight")
         check(13, toml_clean, flag="--baseline-rollback-preflight", extra_offline="baseline_sidecar_encrypt = true\n")
         check(14, "relative.db", flag="--baseline-rollback-preflight")
+        check(19, toml_clean, flag="--owner-manifest-rollback-preflight")
+        check(0, toml_clean, flag="--owner-manifest-rollback-preflight",
+              extra_offline="evidence_cache_compress_owner_manifests = false\n")
+        check(0, toml_clean, flag="--owner-manifest-rollback-preflight",
+              EDR_EVIDENCE_COMPRESS_OWNER_MANIFESTS="0")
 
         # Baseline preflight adversarial cases: alert-only EDRBENC1, .key.dpapi, orphan -wal.
         bl_db = root / "local_baseline.db"

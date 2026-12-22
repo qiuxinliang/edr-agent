@@ -1043,7 +1043,7 @@ static int edr_agent_write_config_snapshot(const char *path, const EdrConfig *cf
             cfg->offline.storage.baseline_sidecar_encrypt ? "true" : "false");
   }
   if (cfg->offline.storage.compress_owner_manifests_configured ||
-      cfg->offline.storage.compress_owner_manifests) {
+      !cfg->offline.storage.compress_owner_manifests) {
     fprintf(fp, "evidence_cache_compress_owner_manifests = %s\n",
             cfg->offline.storage.compress_owner_manifests ? "true" : "false");
   }

@@ -38,6 +38,12 @@ public class PublicStorageProbe {
   public static int Main(string[] a) {
     if(a.Length!=5 || a[1]!="--config" || a[3]!="--output")return 2;
     string mode=File.ReadAllText(a[2]);
+    if(a[0]=="--owner-manifest-rollback-preflight"){
+      if(mode=="compressed")return 19;
+      if(mode=="unreadable")return 20;
+      if(mode=="missing")return 0;
+      File.WriteAllText(a[4],mode=="plain"?"0":"1");return 0;
+    }
     if(a[0]=="--history-rollback-preflight"){
       if(mode=="dual")return 17;
       if(mode=="unreadable")return 18;
@@ -82,6 +88,13 @@ public static class StorageFixtureClock {
   }
 }
 '@
+  foreach ($fixtureInput in @('compressed','unreadable','missing','bad','plain')) {
+    [IO.File]::WriteAllText($config,$fixtureInput)
+    $caught=$false
+    try { Assert-AgentStorageStartup -ExecutablePath $currentPath -LegacyOwnerManifest }
+    catch { $caught=$true }
+    Check ($caught -eq ($fixtureInput -ne 'plain')) ('owner_manifest_'+$fixtureInput)
+  }
   foreach ($fixtureInput in @('dual','unreadable','missing','bad','plain')) {
     [IO.File]::WriteAllText($config,$fixtureInput)
     $caught=$false

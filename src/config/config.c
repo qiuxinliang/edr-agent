@@ -2546,6 +2546,9 @@ void edr_config_apply_defaults(EdrConfig *cfg) {
   {
     const EdrOfflineStorageOptions storage_defaults = EDR_OFFLINE_STORAGE_OPTIONS_DEFAULT;
     cfg->offline.storage = storage_defaults;
+    /* Default-ON for shipping Agents (readers >= 3.2.788); explicit TOML false
+     * or EDR_EVIDENCE_COMPRESS_OWNER_MANIFESTS=0 opts out. */
+    cfg->offline.storage.compress_owner_manifests = true;
   }
 
   cfg->resource_limit.cpu_limit_percent = 1u;
