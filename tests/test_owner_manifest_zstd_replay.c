@@ -445,6 +445,113 @@ int main(void) {
   assert(edr_local_evidence_cache_owner_manifest_rollback_preflight_with_options(corrupt_db, &opts_off) == -1);
   cleanup_temp_db(corrupt_db);
 
+  /* Post-context manifest_template_json compaction & strict reader contract:
+   * - File-write omits inapplicable empty/zero fields while keeping required keys.
+   * - Undecoded-destination network event keeps remote_ip="" and remote_port=0.
+   * (Script type=40 empty quality preservation is covered by Windows CI p0_script tests.) */
+  {
+    char db_cf[512];
+    assert(make_temp_db(db_cf, sizeof(db_cf)) == 0);
+    int64_t base_ns = INT64_C(1797900000000000000);
+    edr_local_evidence_cache_apply_storage_options(&opts_off);
+    assert(edr_local_evidence_cache_open(db_cf, 512u, 72u) == 0);
+    edr_local_evidence_cache_test_set_now_unix_ns(base_ns);
+    EdrBehaviorRecord *rec = calloc(1, sizeof(*rec));
+    assert(rec != NULL);
+    /* Admit candidate 0 so post-context events attach to it. */
+    fill_behavior(rec, 0u, base_ns);
+    assert(edr_local_evidence_cache_is_candidate(rec));
+    edr_local_evidence_cache_record_behavior(rec);
+
+    /* 1. Post-context file write with empty quality/parent/net/reg/dns fields. */
+    memset(rec, 0, sizeof(*rec));
+    rec->type = EDR_EVENT_FILE_WRITE;
+    rec->pid = 1000u;
+    rec->ppid = 400u;
+    rec->process_start_key = UINT64_C(900000);
+    rec->process_creation_filetime_100ns = UINT64_C(134000000000000000);
+    rec->event_time_ns = base_ns + INT64_C(1000000000);
+    snprintf(rec->tenant_id, sizeof(rec->tenant_id), "demo-tenant");
+    snprintf(rec->endpoint_id, sizeof(rec->endpoint_id), "ep-zstd-replay");
+    snprintf(rec->event_id, sizeof(rec->event_id), "evt-post-fw-1");
+    snprintf(rec->process_name, sizeof(rec->process_name), "powershell.exe");
+    snprintf(rec->file_path, sizeof(rec->file_path), "C:\\Temp\\note.txt");
+    edr_local_evidence_cache_record_behavior(rec);
+
+    /* 2. Post-context undecoded-destination network event (empty dst, port 0). */
+    memset(rec, 0, sizeof(*rec));
+    rec->type = EDR_EVENT_NET_CONNECT;
+    rec->pid = 1000u;
+    rec->ppid = 400u;
+    rec->process_start_key = UINT64_C(900000);
+    rec->process_creation_filetime_100ns = UINT64_C(134000000000000000);
+    rec->event_time_ns = base_ns + INT64_C(2000000000);
+    snprintf(rec->tenant_id, sizeof(rec->tenant_id), "demo-tenant");
+    snprintf(rec->endpoint_id, sizeof(rec->endpoint_id), "ep-zstd-replay");
+    snprintf(rec->event_id, sizeof(rec->event_id), "evt-post-net-empty");
+    snprintf(rec->process_name, sizeof(rec->process_name), "powershell.exe");
+    edr_local_evidence_cache_record_behavior(rec);
+
+    sqlite3 *cdb = NULL;
+    assert(sqlite3_open(db_cf, &cdb) == SQLITE_OK);
+    sqlite3_stmt *cst = NULL;
+    assert(sqlite3_prepare_v2(cdb,
+        "SELECT json_extract(manifest_template_json,'$.source_event_id'), manifest_template_json "
+        "FROM context_facts;", -1, &cst, NULL) == SQLITE_OK);
+    int saw_fw = 0, saw_net = 0;
+    while (sqlite3_step(cst) == SQLITE_ROW) {
+      const char *eid = (const char *)sqlite3_column_text(cst, 0);
+      const char *mj = (const char *)sqlite3_column_text(cst, 1);
+      assert(eid && mj && strstr(mj, "\"candidate_id\":null") != NULL);
+      if (strcmp(eid, "evt-post-fw-1") == 0) {
+        saw_fw = 1;
+        assert(!strstr(mj, "\"dns_query\""));
+        assert(!strstr(mj, "\"remote_ip\""));
+        assert(!strstr(mj, "\"remote_port\""));
+        assert(!strstr(mj, "\"registry_key\""));
+        assert(!strstr(mj, "\"registry_value\""));
+        assert(!strstr(mj, "\"registry_op\""));
+        assert(!strstr(mj, "\"parent_process_start_key\""));
+        assert(!strstr(mj, "\"source_completeness\""));
+        assert(!strstr(mj, "\"source_truncated_fields\""));
+        assert(strstr(mj, "\"process_start_key\"") != NULL);
+        assert(strstr(mj, "\"process_creation_filetime_100ns\"") != NULL);
+        printf("[CF_COMPACT fw] bytes=%zu\n", strlen(mj));
+      } else if (strcmp(eid, "evt-post-net-empty") == 0) {
+        saw_net = 1;
+        assert(strstr(mj, "\"remote_ip\":\"\"") != NULL);
+        assert(strstr(mj, "\"remote_port\":0") != NULL);
+        printf("[CF_COMPACT net_empty] bytes=%zu\n", strlen(mj));
+      }
+    }
+    sqlite3_finalize(cst);
+    assert(saw_fw == 1 && saw_net == 1);
+
+    /* Ensure alert window query accepts undecoded-destination network row cleanly. */
+    EdrAlertWindowQuery q;
+    memset(&q, 0, sizeof(q));
+    q.tenant_id = "demo-tenant";
+    q.endpoint_id = "ep-zstd-replay";
+    q.alert_id = "evt-zstd-0000";
+    q.source_event_id = "evt-zstd-0000";
+    q.source_time_ns = base_ns;
+    q.pid = 1000u;
+    q.process_start_key = UINT64_C(900000);
+    q.process_creation_filetime_100ns = UINT64_C(134000000000000000);
+    q.kind = "network";
+    q.from_ns = base_ns - INT64_C(60000000000);
+    q.until_ns = base_ns + INT64_C(60000000000);
+    q.limit = 20u;
+    q.max_bytes = 8192u;
+    q.expires_unix_ms = (base_ns / INT64_C(1000000)) + INT64_C(60000);
+    char wout[16384];
+    assert(edr_local_evidence_cache_query_alert_window_json(&q, wout, sizeof(wout)) == 0);
+    sqlite3_close(cdb);
+    free(rec);
+    edr_local_evidence_cache_close();
+    cleanup_temp_db(db_cf);
+  }
+
   cleanup_temp_db(db_text);
   cleanup_temp_db(db_zstd);
   printf("test_owner_manifest_zstd_replay PASS\n");

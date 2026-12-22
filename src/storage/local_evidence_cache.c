@@ -6322,6 +6322,11 @@ static int build_post_context_manifest_template_json(const EdrBehaviorRecord *r,
   generation_known = record_process_generation(r, &generation);
   parent_generation_known = record_parent_snapshot(r, &parent_snapshot);
   generation_source = generation_known ? record_process_generation_source(r) : "";
+  int include_network = is_network_event_type((uint32_t)r->type) ||
+                        r->net_dst[0] || r->net_dport != 0u;
+  int include_registry = is_registry_event_type((uint32_t)r->type) ||
+                         r->reg_key_path[0] || r->reg_value_name[0] || r->reg_op[0];
+  int script_event = r->type == EDR_EVENT_SCRIPT_POWERSHELL;
   s_persistence_failure = EDR_EVIDENCE_FAILURE_UNCLASSIFIED;
   root = manifest_create_object();
   if (!root) {
@@ -6329,6 +6334,11 @@ static int build_post_context_manifest_template_json(const EdrBehaviorRecord *r,
     manifest_rejected("context manifest allocation failed");
     return -1;
   }
+  /* Omit inapplicable empty/zero optional fields (matching pre-context items)
+   * while preserving strict reader contracts on >= 3.2.788: always keep
+   * schema, candidate_id:null, identity/generation keys, ppid/parent_pid_state,
+   * script quality fields on type=40, remote_ip/port on network events, and
+   * registry fields (incl. default-name observation) on registry events. */
   ok = root &&
        manifest_add_text(root, "schema", "p0_post_context_event.v1") &&
        manifest_linux_transfer(root, linux_memory_transfer(r)) &&
@@ -6343,25 +6353,31 @@ static int build_post_context_manifest_template_json(const EdrBehaviorRecord *r,
                              generation_known ? generation.process_start_key : 0u) &&
        manifest_add_u64_text(root, "process_creation_filetime_100ns",
                              generation_known ? generation.creation_filetime_100ns : 0u) &&
-       manifest_add_text(root, "process_generation_source", generation_source) &&
-       manifest_add_u64_text(root, "parent_process_start_key",
-                             parent_generation_known ? parent_snapshot.process_start_key : 0u) &&
-       manifest_add_u64_text(root, "parent_creation_filetime_100ns",
-                             parent_generation_known ? parent_snapshot.creation_filetime_100ns : 0u) &&
-       manifest_add_text(root, "parent_process_generation_source",
-                          parent_generation_known ? record_parent_generation_source(r) : "") &&
-       manifest_add_text(root, "parent_process_name", parent_generation_known ? parent_snapshot.process_name : "") &&
-       manifest_add_text(root, "parent_exe_path", parent_generation_known ? parent_snapshot.exe_path : "") &&
-       manifest_add_text(root, "source_completeness", quality) &&
-       manifest_add_text(root, "source_truncated_fields", r->source_truncated_fields) &&
+       (!generation_source[0] ||
+        manifest_add_text(root, "process_generation_source", generation_source)) &&
+       (!parent_generation_known ||
+        (manifest_add_u64_text(root, "parent_process_start_key",
+                               parent_snapshot.process_start_key) &&
+         manifest_add_u64_text(root, "parent_creation_filetime_100ns",
+                               parent_snapshot.creation_filetime_100ns) &&
+         manifest_add_text(root, "parent_process_generation_source",
+                           record_parent_generation_source(r)) &&
+         manifest_add_text(root, "parent_process_name", parent_snapshot.process_name) &&
+         manifest_add_text(root, "parent_exe_path", parent_snapshot.exe_path))) &&
+       ((!script_event && !quality[0]) ||
+        manifest_add_text(root, "source_completeness", quality)) &&
+       ((!script_event && !r->source_truncated_fields[0]) ||
+        manifest_add_text(root, "source_truncated_fields", r->source_truncated_fields)) &&
        manifest_add_text(root, "process_name", r->process_name) &&
        manifest_add_text(root, "path", path) &&
-       manifest_add_text(root, "dns_query", r->dns_query) &&
-       manifest_add_text(root, "remote_ip", r->net_dst) &&
-       manifest_add_u64(root, "remote_port", r->net_dport) &&
-       manifest_add_text(root, "registry_key", r->reg_key_path) &&
-       manifest_registry_value(root, r->type, r->reg_value_name, r->registry_name_observation) &&
-       manifest_add_text(root, "registry_op", r->reg_op);
+       (!r->dns_query[0] || manifest_add_text(root, "dns_query", r->dns_query)) &&
+       (!include_network ||
+        (manifest_add_text(root, "remote_ip", r->net_dst) &&
+         manifest_add_u64(root, "remote_port", r->net_dport))) &&
+       (!include_registry ||
+        (manifest_add_text(root, "registry_key", r->reg_key_path) &&
+         manifest_registry_value(root, r->type, r->reg_value_name, r->registry_name_observation) &&
+         manifest_add_text(root, "registry_op", r->reg_op)));
   if (!ok) {
     manifest_rejected("post-context manifest allocation or UTF-8 validation failed");
   } else {
