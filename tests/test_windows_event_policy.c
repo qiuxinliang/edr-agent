@@ -473,6 +473,49 @@ static void test_edge_update_temp_staging_is_not_emitted(void) {
   assert(strstr(p.reason, "microsoft_edge_update_temp_staging") != NULL);
 }
 
+static void test_msedge_systemtemp_unpack_noise_keeps_executables(void) {
+  static const char *const noisy_paths[] = {
+      "C:\\Windows\\SystemTemp\\msedge_chrome_Unpacker_BeginUnzipping8556_1490194627\\manifest.json",
+      "C:\\Windows\\SystemTemp\\msedge_chrome_Unpacker_BeginUnzipping8556_1490194627\\edge_hub_apps_maxima",
+      "C:\\Windows\\SystemTemp\\scoped_dir620_341170478\\Default\\Storage\\ext\\ihmafllikibpmigkcoadcmckbfhib\\data.tmp",
+  };
+  for (size_t i = 0u; i < sizeof(noisy_paths) / sizeof(noisy_paths[0]); ++i) {
+    EdrBehaviorRecord r;
+    EdrWindowsEventPolicy p;
+    init_record(&r, EDR_EVENT_FILE_WRITE);
+    snprintf(r.process_name, sizeof(r.process_name), "msedge.exe");
+    snprintf(r.file_path, sizeof(r.file_path), "%s", noisy_paths[i]);
+    edr_windows_event_policy_apply(&r);
+    edr_windows_event_policy_evaluate(&r, &p);
+    assert(p.applies && p.noisy && !p.high_value && !p.should_emit && !p.should_persist);
+    assert(r.priority == 2u);
+    assert(strstr(p.reason, "msedge_systemtemp_unpack_noise") != NULL);
+  }
+  static const char *const kept_paths[] = {
+      "C:\\Windows\\SystemTemp\\msedge_chrome_Unpacker_BeginUnzipping8556_1490194627\\payload.exe",
+      "C:\\Windows\\SystemTemp\\msedge_chrome_Unpacker_BeginUnzipping8556_1490194627\\helper.dll",
+      "C:\\Windows\\SystemTemp\\msedge_chrome_Unpacker_BeginUnzipping8556_1490194627\\auto_open_controller.js",
+      "C:\\Windows\\SystemTemp\\scoped_dir620_341170478\\stage.ps1",
+  };
+  for (size_t i = 0u; i < sizeof(kept_paths) / sizeof(kept_paths[0]); ++i) {
+    EdrBehaviorRecord r;
+    EdrWindowsEventPolicy p;
+    init_record(&r, EDR_EVENT_FILE_WRITE);
+    snprintf(r.process_name, sizeof(r.process_name), "msedge.exe");
+    snprintf(r.file_path, sizeof(r.file_path), "%s", kept_paths[i]);
+    edr_windows_event_policy_evaluate(&r, &p);
+    assert(!p.noisy || strstr(p.reason, "msedge_systemtemp_unpack_noise") == NULL);
+  }
+  EdrBehaviorRecord other;
+  EdrWindowsEventPolicy op;
+  init_record(&other, EDR_EVENT_FILE_WRITE);
+  snprintf(other.process_name, sizeof(other.process_name), "powershell.exe");
+  snprintf(other.file_path, sizeof(other.file_path),
+           "C:\\Windows\\SystemTemp\\scoped_dir620_341170478\\data.json");
+  edr_windows_event_policy_evaluate(&other, &op);
+  assert(strstr(op.reason, "msedge_systemtemp_unpack_noise") == NULL);
+}
+
 static void test_windows_update_umdf_mui_is_not_emitted(void) {
   EdrBehaviorRecord r;
   EdrWindowsEventPolicy p;
@@ -1346,6 +1389,7 @@ int main(void) {
   test_systemprofile_cryptnet_content_is_not_emitted();
   test_windowsapps_webexperience_assets_are_not_webshell_signal();
   test_edge_update_temp_staging_is_not_emitted();
+  test_msedge_systemtemp_unpack_noise_keeps_executables();
   test_windows_update_umdf_mui_is_not_emitted();
   test_windowsapps_language_pack_is_not_emitted();
   test_driver_ads_enumeration_is_not_emitted();

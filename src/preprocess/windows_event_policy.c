@@ -1074,6 +1074,11 @@ static int match_builtin_system_file_noise(const EdrBehaviorRecord *r, const cha
                                            int include_late_rules,
                                            const char **out_reason, const char **out_tag) {
   static const char *const system_driver_exts[] = {".sys", ".sys.mui"};
+  static const char *const edge_temp_keep_exts[] = {
+      ".exe", ".dll", ".scr", ".com", ".msi", ".cpl", ".ocx", ".sys",
+      ".ps1", ".psm1", ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse",
+      ".wsf", ".hta", ".sct", ".php", ".phtml", ".asp", ".aspx", ".jsp",
+  };
   const char *reason = NULL;
   const char *tag = NULL;
   if (!r || !path || !path[0]) {
@@ -1112,6 +1117,13 @@ static int match_builtin_system_file_noise(const EdrBehaviorRecord *r, const cha
               has_ci_path(r->cmdline, "\\program files (x86)\\microsoft\\temp\\euf"))) {
     reason = "microsoft_edge_update_temp_staging";
     tag = "noise_edge_update";
+  } else if (process_name_is(r, "msedge.exe") &&
+             (has_ci_path(path, "\\windows\\systemtemp\\msedge_chrome_unpacker_") ||
+              has_ci_path(path, "\\windows\\systemtemp\\scoped_dir")) &&
+             !any_ends(path, edge_temp_keep_exts,
+                       sizeof(edge_temp_keep_exts) / sizeof(edge_temp_keep_exts[0]))) {
+    reason = "msedge_systemtemp_unpack_noise";
+    tag = "noise_edge_temp";
   } else if (process_name_is(r, "mousocoreworker.exe") &&
              has_ci_path(path, "\\windows\\system32\\drivers\\umdf\\") &&
              has_ci_path(path, ".dll.mui")) {
