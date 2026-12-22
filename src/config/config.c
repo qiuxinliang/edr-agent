@@ -1503,7 +1503,10 @@ static int load_offline(toml_table_t *t, EdrConfig *cfg) {
   struct { const char *name; uint32_t *value; uint32_t max; } fields[] = {
     {"evidence_cache_selected_retention_hours", &cfg->offline.evidence_cache_selected_retention_hours, 87600u},
     {"command_state_owner_budget_mb", &cfg->offline.command_state_owner_budget_mb, 1048576u},
-    {"storage_min_free_mb", &cfg->offline.storage_min_free_mb, 1048576u}
+    {"storage_min_free_mb", &cfg->offline.storage_min_free_mb, 1048576u},
+    {"evidence_cache_adaptive_retention_min_hours", &cfg->offline.evidence_cache_adaptive_retention_min_hours, 720u},
+    {"evidence_cache_adaptive_retention_max_hours", &cfg->offline.evidence_cache_adaptive_retention_max_hours, 720u},
+    {"evidence_cache_adaptive_target_utilization_bps", &cfg->offline.evidence_cache_adaptive_target_utilization_bps, 10000u}
   };
   for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
     if (!toml_raw_in(t, fields[i].name)) continue;
@@ -1514,10 +1517,42 @@ static int load_offline(toml_table_t *t, EdrConfig *cfg) {
     }
     *fields[i].value = (uint32_t)d.u.i;
   }
+  if (toml_raw_in(t, "evidence_cache_adaptive_retention_enabled")) {
+    toml_datum_t d = toml_bool_in(t, "evidence_cache_adaptive_retention_enabled");
+    if (!d.ok) {
+      fprintf(stderr, "invalid offline.evidence_cache_adaptive_retention_enabled (expected bool)\n");
+      return -1;
+    }
+    cfg->offline.evidence_cache_adaptive_retention_enabled = d.u.b != 0;
+  }
   if (cfg->offline.evidence_cache_selected_retention_hours &&
       cfg->offline.evidence_cache_selected_retention_hours < cfg->offline.evidence_cache_retention_hours) {
     fprintf(stderr, "offline.evidence_cache_selected_retention_hours must cover the recent window\n");
     return -1;
+  }
+  if (cfg->offline.evidence_cache_adaptive_retention_enabled) {
+    uint32_t selected = cfg->offline.evidence_cache_selected_retention_hours
+        ? cfg->offline.evidence_cache_selected_retention_hours
+        : (cfg->offline.retention_hours ? cfg->offline.retention_hours : cfg->offline.evidence_cache_retention_hours);
+    if (selected < cfg->offline.evidence_cache_retention_hours) {
+      selected = cfg->offline.evidence_cache_retention_hours;
+    }
+    uint32_t ar_min = cfg->offline.evidence_cache_adaptive_retention_min_hours;
+    uint32_t ar_max = cfg->offline.evidence_cache_adaptive_retention_max_hours
+        ? cfg->offline.evidence_cache_adaptive_retention_max_hours
+        : cfg->offline.evidence_cache_retention_hours;
+    uint32_t ar_target = cfg->offline.evidence_cache_adaptive_target_utilization_bps
+        ? cfg->offline.evidence_cache_adaptive_target_utilization_bps : 6000u;
+    if (ar_min < 24u || ar_min > ar_max || ar_max > selected) {
+      fprintf(stderr, "invalid offline adaptive retention bounds (expected 24 <= min(%u) <= max(%u) <= selected(%u))\n",
+              ar_min, ar_max, selected);
+      return -1;
+    }
+    if (ar_target < 4000u || ar_target > 7500u) {
+      fprintf(stderr, "invalid offline.evidence_cache_adaptive_target_utilization_bps (expected 4000..7500)\n");
+      return -1;
+    }
+    cfg->offline.evidence_cache_adaptive_target_utilization_bps = ar_target;
   }
   struct {
     const char *name;
@@ -2502,6 +2537,10 @@ void edr_config_apply_defaults(EdrConfig *cfg) {
   cfg->offline.evidence_cache_selected_retention_hours = 0u;
   cfg->offline.command_state_owner_budget_mb = 0u;
   cfg->offline.storage_min_free_mb = 0u;
+  cfg->offline.evidence_cache_adaptive_retention_enabled = false;
+  cfg->offline.evidence_cache_adaptive_retention_min_hours = 24u;
+  cfg->offline.evidence_cache_adaptive_retention_max_hours = 0u;
+  cfg->offline.evidence_cache_adaptive_target_utilization_bps = 6000u;
   {
     const EdrOfflineStorageOptions storage_defaults = EDR_OFFLINE_STORAGE_OPTIONS_DEFAULT;
     cfg->offline.storage = storage_defaults;

@@ -32,7 +32,11 @@ static inline int edr_evidence_cache_health_json(const EdrEvidenceCacheStatus *s
         "\"context_window_protected_replacements\":%llu,\"context_ref_write_sources\":%s,\"accounting\":%s,"
         "\"heavy_hitter\":{\"tracked_slots\":%u,\"session_bytes\":%llu,\"session_active_ms\":%llu,"
         "\"ingest_bytes_per_active_hour\":%llu,\"fill_eta_hours\":%u,"
-        "\"top1_share_bps\":%u,\"top5_share_bps\":%u}}",
+        "\"top1_share_bps\":%u,\"top5_share_bps\":%u},"
+        "\"adaptive_retention\":{\"enabled\":%s,\"effective_recent_hours\":%u,\"min_hours\":%u,"
+        "\"max_hours\":%u,\"net_live_bytes\":%llu,\"freelist_bytes\":%llu,"
+        "\"reclaimable_bytes\":%llu,\"ewma_ingest_bph\":%llu,"
+        "\"last_action\":\"%s\",\"last_reason\":\"%s\"}}",
         st->db_open ? "true" : "false", st->capacity_pressure ? "true" : "false",
         st->storage_format, st->db_utilization_bps,
         (unsigned long long)st->accounting_generation,
@@ -74,7 +78,17 @@ static inline int edr_evidence_cache_health_json(const EdrEvidenceCacheStatus *s
         (unsigned long long)st->hh_ingest_bytes_per_active_hour,
         st->hh_fill_eta_hours,
         st->hh_top1_share_bps,
-        st->hh_top5_share_bps);
+        st->hh_top5_share_bps,
+        st->ar_enabled ? "true" : "false",
+        st->ar_effective_recent_hours,
+        st->ar_min_hours,
+        st->ar_max_hours,
+        (unsigned long long)st->ar_net_live_bytes,
+        (unsigned long long)st->ar_freelist_bytes,
+        (unsigned long long)st->ar_reclaimable_bytes,
+        (unsigned long long)st->ar_ewma_ingest_bph,
+        st->ar_last_action[0] ? st->ar_last_action : "none",
+        st->ar_last_reason[0] ? st->ar_last_reason : "disabled");
   if (written < 0 || (size_t)written >= cap) { out[0] = '\0'; return -1; }
   return 0;
 }

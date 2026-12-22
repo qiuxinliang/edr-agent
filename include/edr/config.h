@@ -218,6 +218,12 @@ typedef struct EdrConfig {
     /* Independent owner budget and volume free-space floor; 0 derives safely. */
     uint32_t command_state_owner_budget_mb;
     uint32_t storage_min_free_mb;
+    /* Budget-driven adaptive retention for class=1 candidates (default off).
+     * Kept under [offline] to preserve strict 5-field EvidenceCacheContractV1. */
+    bool evidence_cache_adaptive_retention_enabled;
+    uint32_t evidence_cache_adaptive_retention_min_hours;
+    uint32_t evidence_cache_adaptive_retention_max_hours;
+    uint32_t evidence_cache_adaptive_target_utilization_bps;
     /* Opt-in local cache & sidecar storage modes. Defaults remain legacy. */
     EdrOfflineStorageOptions storage;
   } offline;

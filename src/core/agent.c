@@ -1003,6 +1003,15 @@ static int edr_agent_write_config_snapshot(const char *path, const EdrConfig *cf
   fprintf(fp, "evidence_cache_selected_retention_hours = %u\n", cfg->offline.evidence_cache_selected_retention_hours);
   fprintf(fp, "command_state_owner_budget_mb = %u\n", cfg->offline.command_state_owner_budget_mb);
   fprintf(fp, "storage_min_free_mb = %u\n", cfg->offline.storage_min_free_mb);
+  if (cfg->offline.evidence_cache_adaptive_retention_enabled) {
+    fprintf(fp, "evidence_cache_adaptive_retention_enabled = true\n");
+    fprintf(fp, "evidence_cache_adaptive_retention_min_hours = %u\n",
+            cfg->offline.evidence_cache_adaptive_retention_min_hours);
+    fprintf(fp, "evidence_cache_adaptive_retention_max_hours = %u\n",
+            cfg->offline.evidence_cache_adaptive_retention_max_hours);
+    fprintf(fp, "evidence_cache_adaptive_target_utilization_bps = %u\n",
+            cfg->offline.evidence_cache_adaptive_target_utilization_bps);
+  }
   if (cfg->offline.storage.ordinary_history_configured || cfg->offline.storage.ordinary_history) {
     fprintf(fp, "ordinary_history = %s\n", cfg->offline.storage.ordinary_history ? "true" : "false");
   }
@@ -1673,6 +1682,11 @@ EdrError edr_agent_init(EdrAgent *agent, const char *config_path) {
   edr_adaptive_collection_configure(&agent->cfg);
   edr_agent_apply_event_filter_config(&agent->cfg);
   edr_local_evidence_cache_apply_policy(&agent->cfg.evidence_cache);
+  edr_local_evidence_cache_configure_adaptive_retention(
+      agent->cfg.offline.evidence_cache_adaptive_retention_enabled ? 1 : 0,
+      agent->cfg.offline.evidence_cache_adaptive_retention_min_hours,
+      agent->cfg.offline.evidence_cache_adaptive_retention_max_hours,
+      agent->cfg.offline.evidence_cache_adaptive_target_utilization_bps);
   edr_resource_init(&agent->cfg);
   {
     int ar = AVE_InitFromEdrConfig(&agent->cfg);
@@ -4468,6 +4482,11 @@ static void edr_agent_poll_config_reload(EdrAgent *agent, uint64_t *last_reload_
       agent->applied_remote_config_hash[0] = '\0';
       edr_local_evidence_cache_apply_policy(&agent->cfg.evidence_cache);
     }
+    edr_local_evidence_cache_configure_adaptive_retention(
+        agent->cfg.offline.evidence_cache_adaptive_retention_enabled ? 1 : 0,
+        agent->cfg.offline.evidence_cache_adaptive_retention_min_hours,
+        agent->cfg.offline.evidence_cache_adaptive_retention_max_hours,
+        agent->cfg.offline.evidence_cache_adaptive_target_utilization_bps);
     edr_resource_reconfigure(&agent->cfg);
     edr_self_protect_apply_config(&agent->cfg);
     agent->asurf_last_post_ns = 0;

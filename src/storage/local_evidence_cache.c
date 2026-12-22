@@ -26,10 +26,13 @@
 #include "../preprocess/baseline_context.h"
 
 #include "cJSON.h"
+#include "adaptive_retention.h"
 #include "evidence_heavy_hitter.h"
 #include "registry_transition_json.h"
 
 static EdrHeavyHitterTable s_heavy_hitters;
+static EdrAdaptiveRetentionConfig s_ar_cfg;
+static EdrAdaptiveRetentionState s_adaptive_retention;
 
 static const char *hh_best_path(const EdrBehaviorRecord *r) {
   if (!r) return "";
@@ -8807,6 +8810,109 @@ finish:
   return result;
 }
 
+static int sqlite_probe_reclaimable_class1_bytes(sqlite3_int64 next_cutoff_ns,
+                                                 int64_t now_ns, uint64_t mono_ns,
+                                                 uint64_t active_ms,
+                                                 uint64_t *out_bytes, int *out_timed_out) {
+  if (out_bytes) *out_bytes = 0ULL;
+  if (out_timed_out) *out_timed_out = 0;
+  if (!s_db || !out_bytes || !out_timed_out) return -1;
+  uint64_t deadline = edr_monotonic_ns() + EDR_AR_PROBE_DEADLINE_NS;
+  sqlite3_stmt *st = NULL;
+  const char *sql =
+      "SELECT candidate_id,"
+      "COALESCE(length(CAST(candidate_id AS BLOB)),0)+"
+      "COALESCE(length(CAST(endpoint_id AS BLOB)),0)+"
+      "COALESCE(length(CAST(process_name AS BLOB)),0)+"
+      "COALESCE(length(CAST(exe_path AS BLOB)),0)+"
+      "COALESCE(length(CAST(cmdline AS BLOB)),0)+"
+      "COALESCE(length(CAST(file_path AS BLOB)),0)+"
+      "COALESCE(length(CAST(dns_query AS BLOB)),0)+"
+      "COALESCE(length(CAST(net_dst AS BLOB)),0)+"
+      "COALESCE(length(CAST(reg_key_path AS BLOB)),0)+"
+      "COALESCE(length(CAST(reg_value_name AS BLOB)),0)+"
+      "COALESCE(length(CAST(detection_context AS BLOB)),0)+"
+      "COALESCE(length(CAST(normalized_command AS BLOB)),0)+"
+      "COALESCE(length(CAST(script_path AS BLOB)),0)+256 "
+      "FROM p0_candidates "
+      "WHERE retention_policy_version=1 AND retention_value_class=1 "
+      "AND event_time_ns>0 AND event_time_ns<?1 AND created_ns>0 AND created_ns<?1 "
+      "AND local_retention_state IN('retained','retirement_eligible') "
+      "AND (local_retention_state='retirement_eligible' OR (context_post_until_ns>0 AND context_post_until_ns<?2)) "
+      "AND typeof(alert_context_protect_until_active_ms)='integer' "
+      "AND alert_context_protect_until_active_ms>=0 AND alert_context_protect_until_active_ms<=?3 "
+      "AND typeof(context_window_protect_until_active_ms)='integer' "
+      "AND context_window_protect_until_active_ms>=0 AND context_window_protect_until_active_ms<=?3 "
+      "ORDER BY event_time_ns,candidate_id LIMIT ?4;";
+  if (sqlite3_prepare_v2(s_db, sql, -1, &st, NULL) != SQLITE_OK ||
+      sqlite3_bind_int64(st, 1, next_cutoff_ns) != SQLITE_OK ||
+      sqlite3_bind_int64(st, 2, now_ns) != SQLITE_OK ||
+      sqlite3_bind_int64(st, 3, (sqlite3_int64)active_ms) != SQLITE_OK ||
+      sqlite3_bind_int(st, 4, (int)EDR_AR_PROBE_MAX_CANDIDATES) != SQLITE_OK) {
+    sqlite3_finalize(st);
+    *out_timed_out = 1;
+    return -1;
+  }
+  uint64_t total = 0ULL;
+  int step;
+  while ((step = sqlite3_step(st)) == SQLITE_ROW) {
+    if (edr_monotonic_ns() >= deadline) {
+      *out_timed_out = 1;
+      sqlite3_finalize(st);
+      *out_bytes = total;
+      return 0;
+    }
+    const char *cid = (const char *)sqlite3_column_text(st, 0);
+    int protected_win = 0;
+    if (cid && cid[0]) {
+      for (unsigned i = 0; i < EDR_EVIDENCE_CONTEXT_WINDOWS; ++i) {
+        const ContextWindowSlot *w = &s_context_windows[i];
+        if (!w->pid || context_window_nominally_ended(w, now_ns, mono_ns)) continue;
+        if (strcmp(w->candidate_id, cid) == 0) {
+          protected_win = 1;
+          break;
+        }
+      }
+    }
+    if (protected_win) continue;
+    sqlite3_int64 row_bytes = sqlite3_column_int64(st, 1);
+    if (row_bytes > 0) {
+      uint64_t add = (uint64_t)row_bytes;
+      total = (UINT64_MAX - total < add) ? UINT64_MAX : total + add;
+    }
+  }
+  sqlite3_finalize(st);
+  if (step != SQLITE_DONE) {
+    *out_timed_out = 1;
+    return -1;
+  }
+  *out_bytes = total;
+  return 0;
+}
+
+static int sqlite_net_live_bytes_locked(uint64_t *out_net_live, uint64_t *out_freelist) {
+  if (!s_db || !out_net_live || !out_freelist) return -1;
+  sqlite3_stmt *st = NULL;
+  if (sqlite3_prepare_v2(s_db,
+      "SELECT page_count,freelist_count,page_size "
+      "FROM pragma_page_count,pragma_freelist_count,pragma_page_size;",
+      -1, &st, NULL) != SQLITE_OK || sqlite3_step(st) != SQLITE_ROW) {
+    sqlite3_finalize(st);
+    return -1;
+  }
+  sqlite3_int64 pages = sqlite3_column_int64(st, 0);
+  sqlite3_int64 free_pages = sqlite3_column_int64(st, 1);
+  sqlite3_int64 page_size = sqlite3_column_int64(st, 2);
+  sqlite3_finalize(st);
+  if (pages < 0 || free_pages < 0 || pages < free_pages || page_size <= 0 ||
+      (uint64_t)pages > UINT64_MAX / (uint64_t)page_size) {
+    return -1;
+  }
+  *out_net_live = (uint64_t)(pages - free_pages) * (uint64_t)page_size;
+  *out_freelist = (uint64_t)free_pages * (uint64_t)page_size;
+  return 0;
+}
+
 static int sqlite_maintenance(int defer_reclaim) {
   if (!s_db) { set_error("maintenance database unavailable"); return -1; }
   /* Admission keeps its existing ten-second failure gate; a completed scan
@@ -8845,8 +8951,60 @@ static int sqlite_maintenance(int defer_reclaim) {
   }
   result = sqlite_flush_metrics_slice(0,&slice);
   if (result != 0) goto failed;
-  sqlite3_int64 cutoff = now_unix_ns() - (int64_t)s_status.retention_hours * 3600LL * 1000000000LL;
+  int64_t maint_now_ns = now_unix_ns();
+  uint64_t maint_mono_ns = edr_monotonic_ns();
+  sqlite3_int64 cutoff = maint_now_ns - (int64_t)s_status.retention_hours * 3600LL * 1000000000LL;
+  sqlite3_int64 candidate_cutoff = cutoff;
   sqlite3_int64 cutoff_minute = (cutoff / 1000000000LL) / 60LL;
+  if (s_adaptive_retention.cfg.enabled) {
+    uint64_t maint_mono_ms = maint_mono_ns / 1000000ULL;
+    uint64_t session_active_ms = (maint_mono_ms >= s_heavy_hitters.session_start_mono_ms)
+        ? (maint_mono_ms - s_heavy_hitters.session_start_mono_ms) : 0ULL;
+    /* Update EWMA from session heavy-hitter bytes on 15 active-minute buckets. */
+    edr_ar_update_ewma(&s_adaptive_retention, session_active_ms, s_heavy_hitters.total_bytes);
+    /* Non-blocking passive checkpoint before reading page accounting.
+     * Note: pragma_page_count ALREADY includes uncheckpointed WAL logical pages;
+     * do NOT add wal_bytes on top of net_live_bytes. */
+    if (s_status.wal_bytes > 0ULL && !sqlite_maintenance_yield(&slice)) {
+      (void)sqlite3_wal_checkpoint_v2(s_db, NULL, SQLITE_CHECKPOINT_PASSIVE, NULL, NULL);
+    }
+    uint64_t net_live = 0ULL, freelist = 0ULL;
+    if (sqlite_net_live_bytes_locked(&net_live, &freelist) == 0) {
+      int probe_ran = 0, probe_timed_out = 0;
+      uint64_t reclaimable = 0ULL;
+      if (edr_ar_needs_reclaim_probe(&s_adaptive_retention, session_active_ms, net_live, hard_limit)) {
+        probe_ran = 1;
+        if (!s_retention_clock.valid) {
+          probe_timed_out = 1;
+        } else {
+          uint64_t ret_mono = retention_monotonic_ms();
+          uint64_t elapsed = (ret_mono && ret_mono >= s_retention_clock.anchor_ms)
+              ? (ret_mono - s_retention_clock.anchor_ms) : 0ULL;
+          uint64_t retention_clock_now_ms = (elapsed <= UINT64_MAX - s_retention_clock.base_ms)
+              ? (s_retention_clock.base_ms + elapsed) : UINT64_MAX;
+          uint32_t step = s_adaptive_retention.effective_recent_hours / EDR_AR_MAX_STEP_DIV;
+          if (step == 0u) step = 1u;
+          uint32_t probe_h = s_adaptive_retention.effective_recent_hours > step
+              ? s_adaptive_retention.effective_recent_hours - step
+              : s_adaptive_retention.min_hours;
+          if (probe_h < s_adaptive_retention.min_hours) probe_h = s_adaptive_retention.min_hours;
+          sqlite3_int64 probe_cutoff = maint_now_ns - (int64_t)probe_h * 3600LL * 1000000000LL;
+          (void)sqlite_probe_reclaimable_class1_bytes(
+              probe_cutoff, maint_now_ns, maint_mono_ns, retention_clock_now_ms,
+              &reclaimable, &probe_timed_out);
+        }
+      }
+      int reset_cursor = 0;
+      uint32_t eff_h = edr_ar_evaluate(&s_adaptive_retention, session_active_ms, net_live, freelist,
+                                       hard_limit, probe_ran, probe_timed_out,
+                                       reclaimable, &reset_cursor);
+      if (reset_cursor) {
+        /* Reset non-pressure cursor so newly eligible class=1 rows aren't skipped. */
+        memset(&s_retirement_cursor[0], 0, sizeof(s_retirement_cursor[0]));
+      }
+      candidate_cutoff = maint_now_ns - (int64_t)eff_h * 3600LL * 1000000000LL;
+    }
+  }
   unsigned retired = 0u;
   /* Rotate the starting stage after every slice so a large candidate backlog
    * cannot starve reconstructible copies or shared-command reclamation. */
@@ -8881,7 +9039,7 @@ static int sqlite_maintenance(int defer_reclaim) {
         if (!pressure) s_maintenance_pressure_pending=0;
       }
       int complete = 0;
-      if (sqlite_retire_candidate_groups(pressure,cutoff,&retired,&slice,&complete,1,proof_next_poll)!=0) goto failed;
+      if (sqlite_retire_candidate_groups(pressure,candidate_cutoff,&retired,&slice,&complete,1,proof_next_poll)!=0) goto failed;
       if (pressure) pressure_range_exhausted = complete;
     } else if(stage==6) {
       if (sqlite_retire_command_facts(cutoff,&slice)!=0) goto failed;
@@ -8909,7 +9067,7 @@ static int sqlite_maintenance(int defer_reclaim) {
       int over=sqlite_live_size_over_limit(target);
       if(over<0) goto failed;
       if(!over) { s_maintenance_pressure_pending=0; break; }
-      if(sqlite_retire_candidate_groups(1,cutoff,&retired,&slice,&pressure_range_exhausted,0,proof_next_poll)!=0) goto failed;
+      if(sqlite_retire_candidate_groups(1,candidate_cutoff,&retired,&slice,&pressure_range_exhausted,0,proof_next_poll)!=0) goto failed;
       if(!retired && !s_retirement_cursor[1].time) break;
     }
     if (!sqlite_maintenance_yield(&slice) && sqlite_maintenance_checkpoint(SQLITE_CHECKPOINT_TRUNCATE)!=0) goto failed;
@@ -10247,6 +10405,7 @@ static int evidence_cache_close_locked(void) {
   optional_pre_clear();
   process_flood_reset_locked();
   edr_hh_reset(&s_heavy_hitters, edr_monotonic_ns() / 1000000u);
+  edr_ar_reset(&s_adaptive_retention, &s_ar_cfg, s_status.retention_hours, s_status.selected_retention_hours);
 #ifdef EDR_PENDING_OWNER
   s_pending_owner_count = 0;
 #endif
@@ -10623,6 +10782,7 @@ int edr_local_evidence_cache_open_with_policy(const char *path, uint32_t max_db_
   s_status.retention_hours = retention_hours ? retention_hours : 24u;
   s_status.selected_retention_hours = selected_hours >= s_status.retention_hours
       ? selected_hours : s_status.retention_hours;
+  edr_ar_reset(&s_adaptive_retention, &s_ar_cfg, s_status.retention_hours, s_status.selected_retention_hours);
   copy_s(s_status.path, sizeof(s_status.path), (path && path[0]) ? path : "local_evidence_cache.db");
 
 #if defined(EDR_HAVE_SQLITE)
@@ -14747,6 +14907,19 @@ void edr_local_evidence_cache_get_status(EdrEvidenceCacheStatus *out) {
     st.hh_top1_share_bps = hh_sum.top1_share_bps;
     st.hh_top5_share_bps = hh_sum.top5_share_bps;
   }
+  st.ar_enabled = s_adaptive_retention.cfg.enabled ? 1u : 0u;
+  st.ar_effective_recent_hours = s_adaptive_retention.effective_recent_hours
+      ? s_adaptive_retention.effective_recent_hours : st.retention_hours;
+  st.ar_min_hours = s_adaptive_retention.min_hours;
+  st.ar_max_hours = s_adaptive_retention.max_hours;
+  st.ar_net_live_bytes = s_adaptive_retention.last_net_live_bytes;
+  st.ar_freelist_bytes = s_adaptive_retention.last_freelist_bytes;
+  st.ar_reclaimable_bytes = s_adaptive_retention.last_reclaimable_bytes;
+  st.ar_ewma_ingest_bph = s_adaptive_retention.ewma_ingest_bph;
+  copy_s(st.ar_last_action, sizeof(st.ar_last_action),
+         edr_ar_action_str((uint32_t)s_adaptive_retention.last_action));
+  copy_s(st.ar_last_reason, sizeof(st.ar_last_reason),
+         edr_ar_reason_str((uint32_t)s_adaptive_retention.last_reason));
   *out = st;
   evidence_cache_unlock();
 }
@@ -18103,6 +18276,25 @@ int edr_local_evidence_cache_accounting_json(const EdrEvidenceCacheStatus *st, c
       (unsigned long long)st->retention_parent_protections,(unsigned long long)st->retention_floor_held);
   if (written < 0 || (size_t)written >= cap) { out[0] = '\0'; return -1; }
   return 0;
+}
+
+void edr_local_evidence_cache_configure_adaptive_retention(int enabled, uint32_t min_hours,
+                                                           uint32_t max_hours,
+                                                           uint32_t target_utilization_bps) {
+  evidence_cache_lock();
+  EdrAdaptiveRetentionConfig next = {0};
+  next.enabled = enabled ? 1u : 0u;
+  next.min_hours = min_hours;
+  next.max_hours = max_hours;
+  next.target_utilization_bps = target_utilization_bps;
+  if (memcmp(&s_ar_cfg, &next, sizeof(next)) != 0) {
+    s_ar_cfg = next;
+    edr_ar_reset(&s_adaptive_retention, &s_ar_cfg,
+                 s_status.retention_hours ? s_status.retention_hours : 24u,
+                 s_status.selected_retention_hours ? s_status.selected_retention_hours
+                     : (s_status.retention_hours ? s_status.retention_hours : 24u));
+  }
+  evidence_cache_unlock();
 }
 
 void edr_local_evidence_cache_apply_policy(const EdrEvidenceCachePolicy *policy) {

@@ -23,6 +23,9 @@
 /* Bound at startup and only after successful acceptance of a policy. */
 void edr_local_evidence_cache_apply_policy(const EdrEvidenceCachePolicy *policy);
 void edr_local_evidence_cache_apply_storage_options(const EdrOfflineStorageOptions *opts);
+void edr_local_evidence_cache_configure_adaptive_retention(int enabled, uint32_t min_hours,
+                                                           uint32_t max_hours,
+                                                           uint32_t target_utilization_bps);
 EdrEvidenceCachePolicyReceipt edr_local_evidence_cache_policy_receipt(void);
 
 /* Disjoint decisions for ordinary inputs that did not request durable storage. */
@@ -305,6 +308,17 @@ typedef struct {
   uint32_t hh_fill_eta_hours;
   uint32_t hh_top1_share_bps;
   uint32_t hh_top5_share_bps;
+  /* Budget-driven adaptive retention telemetry (closed-enum strings). */
+  uint32_t ar_enabled;
+  uint32_t ar_effective_recent_hours;
+  uint32_t ar_min_hours;
+  uint32_t ar_max_hours;
+  uint64_t ar_net_live_bytes;
+  uint64_t ar_freelist_bytes;
+  uint64_t ar_reclaimable_bytes;
+  uint64_t ar_ewma_ingest_bph;
+  char ar_last_action[32];
+  char ar_last_reason[32];
 } EdrEvidenceCacheStatus;
 
 /* SQLite readers must use this view for artifact delivery. It preserves the

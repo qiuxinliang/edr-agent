@@ -573,6 +573,11 @@ static void test_capacity_health_producer_and_projection(void) {
   st.hh_tracked_slots = 12; st.hh_session_bytes = 65536;
   st.hh_session_active_ms = 120000; st.hh_ingest_bytes_per_active_hour = 1966080;
   st.hh_fill_eta_hours = 48; st.hh_top1_share_bps = 4500; st.hh_top5_share_bps = 8200;
+  st.ar_enabled = 1; st.ar_effective_recent_hours = 54; st.ar_min_hours = 24; st.ar_max_hours = 72;
+  st.ar_net_live_bytes = 80000; st.ar_freelist_bytes = 4096;
+  st.ar_reclaimable_bytes = 12000; st.ar_ewma_ingest_bph = 1048576;
+  snprintf(st.ar_last_action, sizeof(st.ar_last_action), "tighten");
+  snprintf(st.ar_last_reason, sizeof(st.ar_last_reason), "high_utilization_tighten");
   snprintf(st.path, sizeof(st.path), "PRIVATE_PATH");
   const char *accounting = "{\"scope\":\"current_process\",\"local_retention\":{\"recent_hours\":72,\"selected_hours\":72},\"private_fact\":\"PRIVATE_FACT\"}";
   char cache[EDR_EVIDENCE_HEALTH_JSON_BYTES], exact[EDR_EVIDENCE_HEALTH_JSON_BYTES];
@@ -614,6 +619,22 @@ static void test_capacity_health_producer_and_projection(void) {
     assert(cJSON_GetObjectItemCaseSensitive(hh, "fill_eta_hours")->valuedouble == 48);
     assert(cJSON_GetObjectItemCaseSensitive(hh, "top1_share_bps")->valuedouble == 4500);
     assert(cJSON_GetObjectItemCaseSensitive(hh, "top5_share_bps")->valuedouble == 8200);
+    cJSON *ar = cJSON_GetObjectItemCaseSensitive(value, "adaptive_retention");
+    assert(ar && cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(ar, "enabled")));
+    assert(cJSON_GetObjectItemCaseSensitive(ar, "effective_recent_hours")->valuedouble == 54);
+    assert(cJSON_GetObjectItemCaseSensitive(ar, "net_live_bytes")->valuedouble == 80000);
+    assert(cJSON_GetObjectItemCaseSensitive(ar, "freelist_bytes")->valuedouble == 4096);
+    assert(strcmp(cJSON_GetObjectItemCaseSensitive(ar, "last_action")->valuestring, "tighten") == 0);
+    assert(strcmp(cJSON_GetObjectItemCaseSensitive(ar, "last_reason")->valuestring, "high_utilization_tighten") == 0);
+    /* Free-text enum values on adaptive_retention must be rejected. */
+    {
+      const char *bad_action = "{\"endpoint_id\":\"ep\",\"agent_version\":\"test\",\"policy_version\":\"p\","
+          "\"engine_health\":{\"p0_acceptance\":{\"evidence_cache\":{\"adaptive_retention\":{\"last_action\":\"FREE_TEXT_PATH\"}}}}}";
+      const char *bad_reason = "{\"endpoint_id\":\"ep\",\"agent_version\":\"test\",\"policy_version\":\"p\","
+          "\"engine_health\":{\"p0_acceptance\":{\"evidence_cache\":{\"adaptive_retention\":{\"last_reason\":\"ARBITRARY_ERROR\"}}}}}";
+      assert(check("POST", "ingest/engine-health", bad_action) != 0);
+      assert(check("POST", "ingest/engine-health", bad_reason) != 0);
+    }
     cJSON *fp = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(
         cJSON_GetObjectItemCaseSensitive(root, "engine_health"), "storage_protection"), "agent_footprint");
     assert(fp && cJSON_GetObjectItemCaseSensitive(fp, "total_bytes")->valuedouble == 1550);

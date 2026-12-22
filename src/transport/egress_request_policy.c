@@ -130,7 +130,8 @@ int edr_egress_upload_preflight(const char *command_id, const char *upload_id,
 typedef enum { H_NUMBER, H_BOOL, H_TOKEN, H_STATUS, H_MTLS_STATUS, H_REASON, H_PROFILE,
   H_PROTOCOL, H_UINT, H_UPDATE_PROTOCOL, H_UPDATE_SOURCE, H_UPDATE_VERSION,
   H_SHA256, H_UPDATE_ERROR, H_INSTALLER_REASON, H_ACCOUNTING_SCOPE, H_LINUX_WRITER_STATE, H_LINUX_WRITER_CAUSE,
-  H_MANAGED_BAIT_STATUS, H_MANAGED_BAIT_MUTATION, H_MANAGED_BAIT_LOCATIONS } HealthType;
+  H_MANAGED_BAIT_STATUS, H_MANAGED_BAIT_MUTATION, H_MANAGED_BAIT_LOCATIONS,
+  H_ADAPTIVE_ACTION, H_ADAPTIVE_REASON } HealthType;
 typedef struct { const char *path; HealthType type; } HealthField;
 #define N(p) {"engine_health." p, H_NUMBER}
 #define B(p) {"engine_health." p, H_BOOL}
@@ -294,6 +295,16 @@ static const HealthField health_fields[] = {
   N("p0_acceptance.evidence_cache.heavy_hitter.fill_eta_hours"),
   N("p0_acceptance.evidence_cache.heavy_hitter.top1_share_bps"),
   N("p0_acceptance.evidence_cache.heavy_hitter.top5_share_bps"),
+  B("p0_acceptance.evidence_cache.adaptive_retention.enabled"),
+  N("p0_acceptance.evidence_cache.adaptive_retention.effective_recent_hours"),
+  N("p0_acceptance.evidence_cache.adaptive_retention.min_hours"),
+  N("p0_acceptance.evidence_cache.adaptive_retention.max_hours"),
+  N("p0_acceptance.evidence_cache.adaptive_retention.net_live_bytes"),
+  N("p0_acceptance.evidence_cache.adaptive_retention.freelist_bytes"),
+  N("p0_acceptance.evidence_cache.adaptive_retention.reclaimable_bytes"),
+  N("p0_acceptance.evidence_cache.adaptive_retention.ewma_ingest_bph"),
+  {"engine_health.p0_acceptance.evidence_cache.adaptive_retention.last_action", H_ADAPTIVE_ACTION},
+  {"engine_health.p0_acceptance.evidence_cache.adaptive_retention.last_reason", H_ADAPTIVE_REASON},
   B("p0_acceptance.offline_queue.accounting_available"), N("p0_acceptance.offline_queue.utilization_bps"),
   N("p0_acceptance.offline_queue.used_bytes"), N("p0_acceptance.offline_queue.max_bytes"),
   N("p0_acceptance.offline_queue.pending_rows"), N("p0_acceptance.offline_queue.p0_source_only_rejected"),
@@ -647,6 +658,22 @@ static int valid_value(const cJSON *v, HealthType type) {
     return listed(v->valuestring, states, sizeof(states) / sizeof(states[0]));
   }
   if (type == H_ACCOUNTING_SCOPE) return !strcmp(v->valuestring, "current_process");
+  if (type == H_ADAPTIVE_ACTION) {
+    static const char *const actions[] = {
+      "none", "tighten", "relax", "skipped_low_yield",
+      "skipped_cooldown", "skipped_probe_timeout", "skipped_cold_start"
+    };
+    return listed(v->valuestring, actions, sizeof(actions) / sizeof(actions[0]));
+  }
+  if (type == H_ADAPTIVE_REASON) {
+    static const char *const reasons[] = {
+      "disabled", "cold_start", "within_hysteresis_band",
+      "high_utilization_tighten", "low_utilization_relax",
+      "reclaimable_below_floor", "cooldown_active",
+      "probe_timeout", "at_min_floor", "at_max_ceiling"
+    };
+    return listed(v->valuestring, reasons, sizeof(reasons) / sizeof(reasons[0]));
+  }
   if (type == H_PROTOCOL) return !strcmp(v->valuestring, "h2") ||
       !strcmp(v->valuestring, "http/1.1") || !strcmp(v->valuestring, "");
   if (type == H_SHA256) {
