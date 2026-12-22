@@ -1770,7 +1770,7 @@ static DWORD WINAPI edr_registry_watch_thread_main(void *arg) {
       if (RegEnumKeyExA(users, i, sid, &sid_len, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) {
         break;
       }
-      if (strncmp(sid, "S-1-5-", 6u) != 0 || strstr(sid, "_Classes") != NULL) {
+      if ((strcmp(sid, ".DEFAULT") != 0 && strncmp(sid, "S-1-5-", 6u) != 0) || strstr(sid, "_Classes") != NULL) {
         continue;
       }
       char subkey[768];

@@ -1249,7 +1249,7 @@ function Enable-RegistryValueAuditing {
   }
   foreach ($profile in @(Get-ChildItem -LiteralPath "Registry::HKEY_USERS" -ErrorAction SilentlyContinue)) {
     $sid = [string]$profile.PSChildName
-    if ($sid -notmatch '^S-1-5-' -or $sid -like '*_Classes') { continue }
+    if (($sid -ne '.DEFAULT' -and $sid -notmatch '^S-1-5-') -or $sid -like '*_Classes') { continue }
     $paths.Add("Registry::HKEY_USERS\$sid\Software\Microsoft\Windows\CurrentVersion\Run") | Out-Null
     $paths.Add("Registry::HKEY_USERS\$sid\Software\Microsoft\Windows\CurrentVersion\RunOnce") | Out-Null
   }
