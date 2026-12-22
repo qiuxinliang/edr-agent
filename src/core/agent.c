@@ -19,6 +19,7 @@
 #include "cgroup_limits.h"
 #include "edr/heartbeat.h"
 #include "edr/edr_log.h"
+#include "health_cadence.h"
 #include "edr/periodic_schedule.h"
 #include "edr/self_protect.h"
 #include "edr/watchdog.h"
@@ -724,6 +725,7 @@ struct EdrAgent {
   /** 本进程已成功应用的可信远程策略身份；用于消除相同策略轮询的重复副作用。 */
   EdrPeriodicSchedule heartbeat_schedule;
   EdrPeriodicSchedule health_schedule;
+  EdrHealthCadenceState health_cadence;
   EdrPeriodicSchedule maintenance_schedule[4];
   EdrPeriodicSchedule attack_surface_schedule[4];
   char applied_rules_hash[65];
@@ -2626,15 +2628,29 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
   if (interval < 30 || interval > 3600) {
     interval = 60;
   }
+  int env_override = 0;
   const char *iv = getenv("EDR_ENGINE_HEALTH_INTERVAL_S");
   if (iv && iv[0]) {
     int v = atoi(iv);
     if (v >= 30 && v <= 3600) {
       interval = v;
+      env_override = 1;
     }
   }
+  const char *bo = getenv("EDR_ENGINE_HEALTH_STEADY_BACKOFF");
+  const int backoff_enabled = !(bo && strcmp(bo, "0") == 0);
+  EdrEvidenceCacheStatus pre_ev;
+  EdrCollectorHealth pre_ch;
+  memset(&pre_ev, 0, sizeof(pre_ev));
+  memset(&pre_ch, 0, sizeof(pre_ch));
+  edr_local_evidence_cache_get_status(&pre_ev);
+  (void)edr_collector_get_health(&pre_ch);
+  const int pre_degraded = pre_ev.pressure_active || pre_ch.agent_self_fuse_active;
+  const uint32_t effective_interval = edr_health_cadence_effective_interval_s(
+      &agent->health_cadence, (uint32_t)interval, monitor_lease_active,
+      env_override, pre_degraded, backoff_enabled);
   uint64_t now = edr_monotonic_ns();
-  if (!edr_periodic_schedule_due(&agent->health_schedule, now, (uint32_t)interval,
+  if (!edr_periodic_schedule_due(&agent->health_schedule, now, effective_interval,
                                  agent->cfg.agent.endpoint_id, "engine_health", 1, force)) {
     return;
   }
@@ -3494,11 +3510,24 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
         corr_health_json);
     if (n_basic > 0 && (size_t)n_basic < sizeof(body_basic)) {
       int health_rc = edr_ingest_http_post_engine_health_json(body_basic);
-      fprintf(stderr, "[engine-health] post %s profile=basic http2_enabled=%d negotiated=%s protocol=%s\n",
-              health_rc == 0 ? "ok" : "failed", http_rt.http2_enabled ? 1 : 0,
+      uint64_t cadence_sig = edr_health_cadence_fnv1a_init();
+      cadence_sig = edr_health_cadence_fnv1a_str(
+          cadence_sig, runtime_policy_ver[0] ? runtime_policy_ver : (rules_ver[0] ? rules_ver : "local"));
+      cadence_sig = edr_health_cadence_fnv1a_str(cadence_sig, rules_ver);
+      cadence_sig = edr_health_cadence_fnv1a_u64(cadence_sig, (uint64_t)(evidence_status.pressure_active != 0));
+      cadence_sig = edr_health_cadence_fnv1a_u64(cadence_sig, (uint64_t)(ch.agent_self_fuse_active != 0));
+      cadence_sig = edr_health_cadence_fnv1a_u64(cadence_sig, (uint64_t)(ch.adaptive_collection_active != 0));
+      cadence_sig = edr_health_cadence_fnv1a_u64(cadence_sig, (uint64_t)(http_rt.http2_negotiated != 0));
+      cadence_sig = edr_health_cadence_fnv1a_u64(cadence_sig, (uint64_t)(edr_storage_queue_pending_count() > 0u));
+      edr_health_cadence_observe(&agent->health_cadence, cadence_sig, health_rc == 0,
+                                 evidence_status.pressure_active || ch.agent_self_fuse_active);
+      fprintf(stderr, "[engine-health] post %s profile=basic interval_s=%u effective_s=%u stable=%u http2_enabled=%d negotiated=%s protocol=%s\n",
+              health_rc == 0 ? "ok" : "failed", (unsigned)interval, (unsigned)effective_interval,
+              (unsigned)agent->health_cadence.stable_streak, http_rt.http2_enabled ? 1 : 0,
               http_rt.http2_negotiated ? "true" : "false",
               http_negotiated_protocol[0] ? http_negotiated_protocol : "unknown");
     } else {
+      edr_health_cadence_reset(&agent->health_cadence);
       char capability_only[18432];
       int n_capability_only = snprintf(
           capability_only, sizeof(capability_only),
@@ -4422,6 +4451,7 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
       evidence_health_json, evidence_json, corr_health_json, p0_health_json);
   if (n > 0 && (size_t)n < sizeof(body)) {
     int health_rc = edr_ingest_http_post_engine_health_json(body);
+    edr_health_cadence_reset(&agent->health_cadence);
     fprintf(stderr, "[engine-health] post %s profile=diagnostic http2_enabled=%d negotiated=%s protocol=%s\n",
             health_rc == 0 ? "ok" : "failed", http_rt.http2_enabled ? 1 : 0,
             http_rt.http2_negotiated ? "true" : "false",

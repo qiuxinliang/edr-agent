@@ -5116,5 +5116,81 @@ int main(void) {
       (void)remove(qvac_path);
     }
   }
+  {
+    /* Legacy auto_vacuum=0 DB with >=4 MiB freelist auto-migrates to INCREMENTAL
+     * and shrinks; EDR_QUEUE_MIGRATE_INCREMENTAL_VACUUM=0 explicitly opts out. */
+    char leg_path[256];
+    char opt_path[256];
+    snprintf(leg_path, sizeof(leg_path), "edr-storage-queue-legacy-vac-%ld.db", (long)TEST_PID);
+    snprintf(opt_path, sizeof(opt_path), "edr-storage-queue-legacy-optout-%ld.db", (long)TEST_PID);
+    const char *paths[2] = {leg_path, opt_path};
+    for (int i = 0; i < 2; ++i) {
+      (void)remove(paths[i]);
+      sqlite3 *ldb = NULL;
+      assert(sqlite3_open(paths[i], &ldb) == SQLITE_OK);
+      assert(sqlite3_exec(ldb, "PRAGMA auto_vacuum=NONE; CREATE TABLE pad(id INTEGER PRIMARY KEY, b BLOB);",
+                          NULL, NULL, NULL) == SQLITE_OK);
+      sqlite3_stmt *ist = NULL;
+      assert(sqlite3_prepare_v2(ldb, "INSERT INTO pad(b) VALUES(zeroblob(65536));", -1, &ist, NULL) == SQLITE_OK);
+      for (int k = 0; k < 80; ++k) { /* ~5 MiB */
+        assert(sqlite3_step(ist) == SQLITE_DONE);
+        sqlite3_reset(ist);
+      }
+      sqlite3_finalize(ist);
+      assert(sqlite3_exec(ldb, "DELETE FROM pad;", NULL, NULL, NULL) == SQLITE_OK);
+      sqlite3_close(ldb);
+    }
+#ifdef _WIN32
+    _putenv_s("EDR_QUEUE_MIGRATE_INCREMENTAL_VACUUM", "0");
+#else
+    setenv("EDR_QUEUE_MIGRATE_INCREMENTAL_VACUUM", "0", 1);
+#endif
+    assert(edr_storage_queue_open(opt_path) == EDR_OK);
+    {
+      sqlite3 *chk = NULL;
+      sqlite3_stmt *st = NULL;
+      assert(sqlite3_open(opt_path, &chk) == SQLITE_OK);
+      assert(sqlite3_prepare_v2(chk, "PRAGMA auto_vacuum;", -1, &st, NULL) == SQLITE_OK);
+      assert(sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0) == 0);
+      sqlite3_finalize(st);
+      sqlite3_close(chk);
+    }
+    edr_storage_queue_close();
+#ifdef _WIN32
+    _putenv_s("EDR_QUEUE_MIGRATE_INCREMENTAL_VACUUM", "");
+#else
+    unsetenv("EDR_QUEUE_MIGRATE_INCREMENTAL_VACUUM");
+#endif
+    long sz_before = 0, sz_after = 0;
+    {
+      FILE *fb = fopen(leg_path, "rb");
+      assert(fb != NULL);
+      assert(fseek(fb, 0, SEEK_END) == 0);
+      sz_before = ftell(fb);
+      fclose(fb);
+    }
+    assert(edr_storage_queue_open(leg_path) == EDR_OK);
+    {
+      sqlite3 *chk = NULL;
+      sqlite3_stmt *st = NULL;
+      assert(sqlite3_open(leg_path, &chk) == SQLITE_OK);
+      assert(sqlite3_prepare_v2(chk, "PRAGMA auto_vacuum;", -1, &st, NULL) == SQLITE_OK);
+      assert(sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0) == 2);
+      sqlite3_finalize(st);
+      sqlite3_close(chk);
+    }
+    edr_storage_queue_close();
+    {
+      FILE *fa = fopen(leg_path, "rb");
+      assert(fa != NULL);
+      assert(fseek(fa, 0, SEEK_END) == 0);
+      sz_after = ftell(fa);
+      fclose(fa);
+    }
+    assert(sz_before > 4L * 1024L * 1024L);
+    assert(sz_after > 0 && sz_after < sz_before);
+    (void)remove(leg_path);
+    (void)remove(opt_path);
+  }
   return 0;
 }

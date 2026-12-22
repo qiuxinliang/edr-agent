@@ -1644,6 +1644,11 @@ target_link_libraries(test_adaptive_retention PRIVATE Threads::Threads)
 edr_apply_test_warnings(test_adaptive_retention)
 add_test(NAME adaptive_retention COMMAND test_adaptive_retention WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 
+add_executable(test_health_cadence ${CMAKE_CURRENT_SOURCE_DIR}/test_health_cadence.c)
+target_include_directories(test_health_cadence PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src/core)
+edr_apply_test_warnings(test_health_cadence)
+add_test(NAME health_cadence COMMAND test_health_cadence WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+
 if(SQLite3_FOUND)
   add_executable(test_adaptive_retention_replay ${CMAKE_CURRENT_SOURCE_DIR}/test_adaptive_retention_replay.c
     ${CMAKE_SOURCE_DIR}/src/preprocess/process_generation.c

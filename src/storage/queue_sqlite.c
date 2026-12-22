@@ -1748,9 +1748,17 @@ static void cleanup_expired_rows(void) {
   terminal_journal_refresh_locked();
   (void)queue_local_retention_slice_locked();
   if (sqlite3_get_autocommit(s_db) &&
-      queue_pragma_i64_locked("PRAGMA auto_vacuum;") == 2 &&
-      queue_pragma_i64_locked("PRAGMA freelist_count;") >= 64) {
-    (void)exec_simple(s_db, "PRAGMA incremental_vacuum(64);");
+      queue_pragma_i64_locked("PRAGMA auto_vacuum;") == 2) {
+    sqlite3_int64 free_pages = queue_pragma_i64_locked("PRAGMA freelist_count;");
+    if (free_pages >= 256) {
+      if (exec_simple(s_db, "PRAGMA incremental_vacuum(256);") == SQLITE_OK) {
+        (void)sqlite3_wal_checkpoint_v2(s_db, NULL, SQLITE_CHECKPOINT_PASSIVE, NULL, NULL);
+      }
+    } else if (free_pages >= 64) {
+      if (exec_simple(s_db, "PRAGMA incremental_vacuum(64);") == SQLITE_OK) {
+        (void)sqlite3_wal_checkpoint_v2(s_db, NULL, SQLITE_CHECKPOINT_PASSIVE, NULL, NULL);
+      }
+    }
   }
 }
 
@@ -4326,18 +4334,35 @@ EdrError edr_storage_queue_open(const char *path) {
       (void)exec_simple(s_db, "PRAGMA auto_vacuum=INCREMENTAL;");
     } else if (init_pages > 0 && init_vacuum == 0) {
       const char *mig = getenv("EDR_QUEUE_MIGRATE_INCREMENTAL_VACUUM");
-      if (mig && strcmp(mig, "1") == 0) {
+      const int opt_out = (mig && strcmp(mig, "0") == 0);
+      const int forced = (mig && strcmp(mig, "1") == 0);
+      if (!opt_out) {
         sqlite3_int64 pg_sz = queue_pragma_i64_locked("PRAGMA page_size;");
+        sqlite3_int64 freelist_pages = queue_pragma_i64_locked("PRAGMA freelist_count;");
         uint64_t db_bytes = (pg_sz > 0) ? (uint64_t)init_pages * (uint64_t)pg_sz : 0ULL;
-        if (db_bytes > 0ULL && queue_physical_admit_locked(db_bytes + 65536ULL, 0)) {
-          if (exec_simple(s_db, "PRAGMA auto_vacuum=INCREMENTAL;") == SQLITE_OK &&
-              exec_simple(s_db, "VACUUM;") == SQLITE_OK) {
-            (void)sqlite3_wal_checkpoint_v2(s_db, NULL, SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL);
+        uint64_t freelist_bytes =
+            (pg_sz > 0 && freelist_pages > 0) ? (uint64_t)freelist_pages * (uint64_t)pg_sz : 0ULL;
+        const int auto_trigger =
+            (freelist_bytes >= 4ULL * 1024ULL * 1024ULL) ||
+            (db_bytes >= 16ULL * 1024ULL * 1024ULL && freelist_pages > 0 &&
+             freelist_pages * 4 >= init_pages);
+        if (forced || auto_trigger) {
+          if (db_bytes > 0ULL && queue_physical_admit_locked(db_bytes + 65536ULL, 0)) {
+            if (exec_simple(s_db, "PRAGMA auto_vacuum=INCREMENTAL;") == SQLITE_OK &&
+                exec_simple(s_db, "VACUUM;") == SQLITE_OK) {
+              (void)sqlite3_wal_checkpoint_v2(s_db, NULL, SQLITE_CHECKPOINT_TRUNCATE, NULL, NULL);
+              sqlite3_int64 after_pages = queue_pragma_i64_locked("PRAGMA page_count;");
+              sqlite3_int64 after_free = queue_pragma_i64_locked("PRAGMA freelist_count;");
+              fprintf(stderr,
+                      "[queue] incremental vacuum migration ok: pages=%lld->%lld freelist=%lld->%lld\n",
+                      (long long)init_pages, (long long)after_pages,
+                      (long long)freelist_pages, (long long)after_free);
+            } else {
+              fprintf(stderr, "[queue] incremental vacuum migration failed; preserving existing database\n");
+            }
           } else {
-            fprintf(stderr, "[queue] incremental vacuum migration failed; preserving existing database\n");
+            fprintf(stderr, "[queue] incremental vacuum migration skipped: insufficient physical headroom\n");
           }
-        } else {
-          fprintf(stderr, "[queue] incremental vacuum migration skipped: insufficient physical headroom\n");
         }
       }
     }
