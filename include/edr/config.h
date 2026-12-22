@@ -93,6 +93,7 @@ typedef struct EdrConfig {
     char temp_xml_patterns[1024];
     char agent_internal_patterns[1024];
     char low_value_noise_dirs[1024];
+    char low_value_process_path_rules[2048];
     char low_value_registry_keys[1024];
     char noise_exclude_paths[1024];
     char noise_exclude_processes[1024];

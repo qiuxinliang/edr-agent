@@ -874,6 +874,9 @@ static void load_event_filter(toml_table_t *t, EdrConfig *cfg) {
   take_string(toml_string_in(t, "low_value_noise_dirs"),
               cfg->event_filter.low_value_noise_dirs,
               sizeof(cfg->event_filter.low_value_noise_dirs));
+  take_string(toml_string_in(t, "low_value_process_path_rules"),
+              cfg->event_filter.low_value_process_path_rules,
+              sizeof(cfg->event_filter.low_value_process_path_rules));
   take_string(toml_string_in(t, "low_value_registry_keys"),
               cfg->event_filter.low_value_registry_keys,
               sizeof(cfg->event_filter.low_value_registry_keys));
@@ -2417,6 +2420,7 @@ void edr_config_apply_defaults(EdrConfig *cfg) {
            "\\edr_forensic\\, /edr_forensic/, cmd_forensic_, auto-forensic_, "
            "forensic_bundle, source=agent_internal");
   cfg->event_filter.low_value_noise_dirs[0] = '\0';
+  cfg->event_filter.low_value_process_path_rules[0] = '\0';
   cfg->event_filter.low_value_registry_keys[0] = '\0';
   cfg->event_filter.noise_exclude_paths[0] = '\0';
   cfg->event_filter.noise_exclude_processes[0] = '\0';
@@ -3529,6 +3533,7 @@ static const PolicyField policy_fields[] = {
   POLICY_FIELD("event_filter", "temp_xml_patterns", event_filter.temp_xml_patterns, STRING),
   POLICY_FIELD("event_filter", "agent_internal_patterns", event_filter.agent_internal_patterns, STRING),
   POLICY_FIELD("event_filter", "low_value_noise_dirs", event_filter.low_value_noise_dirs, STRING),
+  POLICY_FIELD("event_filter", "low_value_process_path_rules", event_filter.low_value_process_path_rules, STRING),
   POLICY_FIELD("event_filter", "builtin_windows_noise", event_filter.builtin_windows_noise, BOOL),
   POLICY_FIELD("event_filter", "builtin_registry_noise", event_filter.builtin_registry_noise, BOOL),
   POLICY_FIELD("event_filter", "powershell_startup_cache_noise", event_filter.powershell_startup_cache_noise, BOOL),

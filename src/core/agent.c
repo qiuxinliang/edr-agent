@@ -1495,6 +1495,8 @@ static void edr_agent_apply_event_filter_config(const EdrConfig *cfg) {
            cfg->event_filter.agent_internal_patterns);
   snprintf(fc.low_value_noise_dirs, sizeof(fc.low_value_noise_dirs), "%s",
            cfg->event_filter.low_value_noise_dirs);
+  snprintf(fc.low_value_process_path_rules, sizeof(fc.low_value_process_path_rules), "%s",
+           cfg->event_filter.low_value_process_path_rules);
   snprintf(fc.low_value_registry_keys, sizeof(fc.low_value_registry_keys), "%s",
            cfg->event_filter.low_value_registry_keys);
   snprintf(fc.noise_exclude_paths, sizeof(fc.noise_exclude_paths), "%s",

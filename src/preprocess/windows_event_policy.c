@@ -59,6 +59,7 @@ static EdrWindowsEventFilterConfig g_event_filter_cfg = {
     .temp_xml_patterns = "",
     .agent_internal_patterns = "",
     .low_value_noise_dirs = "",
+    .low_value_process_path_rules = "",
     .low_value_registry_keys = "",
     .noise_exclude_paths = "",
     .noise_exclude_processes = "",
@@ -120,6 +121,9 @@ void edr_windows_event_policy_configure(const EdrWindowsEventFilterConfig *cfg) 
     snprintf(g_event_filter_cfg.low_value_noise_dirs,
              sizeof(g_event_filter_cfg.low_value_noise_dirs), "%s",
              cfg->low_value_noise_dirs);
+    snprintf(g_event_filter_cfg.low_value_process_path_rules,
+             sizeof(g_event_filter_cfg.low_value_process_path_rules), "%s",
+             cfg->low_value_process_path_rules);
     snprintf(g_event_filter_cfg.low_value_registry_keys,
              sizeof(g_event_filter_cfg.low_value_registry_keys), "%s",
              cfg->low_value_registry_keys);
@@ -153,6 +157,7 @@ void edr_windows_event_policy_configure(const EdrWindowsEventFilterConfig *cfg) 
              "\\edr_forensic\\, /edr_forensic/, cmd_forensic_, auto-forensic_, "
              "forensic_bundle, source=agent_internal");
     g_event_filter_cfg.low_value_noise_dirs[0] = '\0';
+    g_event_filter_cfg.low_value_process_path_rules[0] = '\0';
     g_event_filter_cfg.low_value_registry_keys[0] = '\0';
     g_event_filter_cfg.noise_exclude_paths[0] = '\0';
     g_event_filter_cfg.noise_exclude_processes[0] = '\0';
@@ -431,6 +436,221 @@ static int list_contains_valid_noise_dir_ci(const char *hay, const char *list) {
     if (valid_low_value_noise_dir_token(token, norm, sizeof(norm)) &&
         has_ci_path(hay, norm)) {
       return 1;
+    }
+  }
+  return 0;
+}
+
+static int pp_str_eq_ci(const char *a, const char *b) {
+  if (!a || !b) return 0;
+  while (*a && *b) {
+    if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+    ++a;
+    ++b;
+  }
+  return *a == '\0' && *b == '\0';
+}
+
+/* Iterative O(N) single-segment glob match: '*' matches 0..N non-separator chars
+ * and NEVER crosses '\'. Zero recursion, zero backtracking. */
+static int match_segment_glob_ci(const char *pat, size_t plen, const char *str, size_t slen) {
+  size_t pi = 0u, si = 0u;
+  size_t star_p = (size_t)-1, star_s = 0u;
+  while (si < slen) {
+    if (pi < plen && pat[pi] == '*') {
+      star_p = pi++;
+      star_s = si;
+    } else if (pi < plen && tolower((unsigned char)pat[pi]) == tolower((unsigned char)str[si])) {
+      ++pi;
+      ++si;
+    } else if (star_p != (size_t)-1) {
+      pi = star_p + 1u;
+      si = ++star_s;
+    } else {
+      return 0;
+    }
+  }
+  while (pi < plen && pat[pi] == '*') ++pi;
+  return pi == plen;
+}
+
+static uint64_t event_filter_now_unix_ms(const EdrBehaviorRecord *r) {
+  time_t now_s = time(NULL);
+  if (now_s > 0) return (uint64_t)now_s * 1000ULL;
+  if (r && r->event_time_ns > 0) return (uint64_t)r->event_time_ns / 1000000ULL;
+  return 0u;
+}
+
+static int parse_rule_expiry_ms(const char *s, uint64_t *out) {
+  uint64_t val = 0u;
+  if (!s || !s[0] || !out) return 0;
+  for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+    if (*p < '0' || *p > '9') return 0;
+    uint64_t d = (uint64_t)(*p - '0');
+    if (val > (UINT64_MAX - d) / 10u) return 0;
+    val = val * 10u + d;
+  }
+  if (val == 0u) return 0;
+  *out = val;
+  return 1;
+}
+
+static int norm_backslash_lower(const char *src, char *dst, size_t cap) {
+  size_t o = 0u;
+  if (!src || !dst || cap == 0u) return 0;
+  for (size_t i = 0u; src[i]; ++i) {
+    unsigned char c = (unsigned char)src[i];
+    if (c == '/') c = '\\';
+    else c = (unsigned char)tolower(c);
+    if (o + 1u >= cap) return 0;
+    dst[o++] = (char)c;
+  }
+  dst[o] = '\0';
+  return 1;
+}
+
+static int split_path_segments(char *buf, const char **segs, size_t max_segs, size_t *out_count) {
+  size_t n = 0u;
+  char *p = buf;
+  while (*p) {
+    while (*p == '\\') ++p;
+    if (!*p) break;
+    if (n >= max_segs) return 0;
+    segs[n++] = p;
+    while (*p && *p != '\\') ++p;
+    if (*p == '\\') *p++ = '\0';
+  }
+  *out_count = n;
+  return 1;
+}
+
+/* Format: comma/semicolon-separated entries "process_name|path_pattern[|expires_unix_ms]".
+ * Enforces >=2 literal segments, >=10 literal chars, no broad root wildcards,
+ * single-segment non-backtracking '*', and fail-safe TTL expiry. */
+static int match_configured_process_path_rules_ci(const EdrBehaviorRecord *r,
+                                                  const char *path,
+                                                  const char *rules_csv) {
+  if (!r || !path || !path[0] || !rules_csv || !rules_csv[0] || !r->process_name[0]) {
+    return 0;
+  }
+  const char *rec_proc = r->process_name;
+  for (const char *p = rec_proc; *p; ++p) {
+    if (*p == '\\' || *p == '/') rec_proc = p + 1;
+  }
+  char path_buf[512];
+  if (!norm_backslash_lower(path, path_buf, sizeof(path_buf))) return 0;
+  const char *path_segs[32];
+  size_t path_seg_count = 0u;
+  if (!split_path_segments(path_buf, path_segs, 32u, &path_seg_count) || path_seg_count == 0u) {
+    return 0;
+  }
+  uint64_t now_ms = event_filter_now_unix_ms(r);
+
+  const char *cur = rules_csv;
+  while (*cur) {
+    while (*cur == ' ' || *cur == '\t' || *cur == ',' || *cur == ';') ++cur;
+    if (!*cur) break;
+    const char *start = cur;
+    while (*cur && *cur != ',' && *cur != ';') ++cur;
+    const char *end = cur;
+    while (end > start && (end[-1] == ' ' || end[-1] == '\t')) --end;
+    size_t elen = (size_t)(end - start);
+    if (elen == 0u || elen >= 384u) continue;
+    char entry[384];
+    memcpy(entry, start, elen);
+    entry[elen] = '\0';
+
+    char *bar1 = strchr(entry, '|');
+    if (!bar1) continue;
+    *bar1++ = '\0';
+    char *bar2 = strchr(bar1, '|');
+    char *exp_str = NULL;
+    if (bar2) {
+      *bar2++ = '\0';
+      if (strchr(bar2, '|')) continue; /* reject extra fields */
+      exp_str = bar2;
+    }
+
+    char *proc = entry;
+    while (*proc == ' ' || *proc == '\t') ++proc;
+    size_t prlen = strlen(proc);
+    while (prlen > 0u && (proc[prlen - 1u] == ' ' || proc[prlen - 1u] == '\t')) proc[--prlen] = '\0';
+    if (!prlen || strpbrk(proc, "*?\\/") != NULL) continue;
+    if (!pp_str_eq_ci(proc, rec_proc)) continue;
+
+    if (exp_str) {
+      while (*exp_str == ' ' || *exp_str == '\t') ++exp_str;
+      size_t xlen = strlen(exp_str);
+      while (xlen > 0u && (exp_str[xlen - 1u] == ' ' || exp_str[xlen - 1u] == '\t')) exp_str[--xlen] = '\0';
+      uint64_t exp_ms = 0u;
+      if (!parse_rule_expiry_ms(exp_str, &exp_ms)) continue;
+      if (now_ms > 0u && now_ms > exp_ms) continue; /* fail-safe retain after expiry */
+    }
+
+    char *raw_pat = bar1;
+    while (*raw_pat == ' ' || *raw_pat == '\t') ++raw_pat;
+    size_t ptlen = strlen(raw_pat);
+    while (ptlen > 0u && (raw_pat[ptlen - 1u] == ' ' || raw_pat[ptlen - 1u] == '\t')) raw_pat[--ptlen] = '\0';
+    if (!ptlen || strchr(raw_pat, '?') != NULL) continue;
+
+    int dir_prefix_match = (ptlen > 0u && (raw_pat[ptlen - 1u] == '\\' || raw_pat[ptlen - 1u] == '/'));
+    char pat_buf[320];
+    if (!norm_backslash_lower(raw_pat, pat_buf, sizeof(pat_buf))) continue;
+    const char *pat_segs[16];
+    size_t pat_seg_count = 0u;
+    if (!split_path_segments(pat_buf, pat_segs, 16u, &pat_seg_count) || pat_seg_count < 2u) {
+      continue;
+    }
+
+    /* Strip leading drive segment like "c:" for broad-root checks & validation. */
+    size_t lit_segs = 0u;
+    size_t lit_chars = 0u;
+    for (size_t i = 0u; i < pat_seg_count; ++i) {
+      const char *sg = pat_segs[i];
+      if (i == 0u && strlen(sg) == 2u && isalpha((unsigned char)sg[0]) && sg[1] == ':') continue;
+      size_t seg_lits = 0u;
+      for (const char *c = sg; *c; ++c) {
+        if (*c != '*') { ++seg_lits; ++lit_chars; }
+      }
+      if (seg_lits > 0u) ++lit_segs;
+    }
+    if (lit_segs < 2u || lit_chars < 10u) continue;
+
+    /* Reject bare trailing wildcard under well-known broad OS roots. */
+    if (strcmp(pat_segs[pat_seg_count - 1u], "*") == 0) {
+      static const char *const k_broad_roots[] = {
+          "windows\\system32", "windows\\syswow64", "windows\\temp", "windows\\systemtemp",
+          "users", "programdata", "program files", "program files (x86)"
+      };
+      char prefix[256] = "";
+      size_t off = 0u;
+      size_t start_seg = (strlen(pat_segs[0]) == 2u && isalpha((unsigned char)pat_segs[0][0]) &&
+                          pat_segs[0][1] == ':') ? 1u : 0u;
+      for (size_t i = start_seg; i + 1u < pat_seg_count; ++i) {
+        int wn = snprintf(prefix + off, sizeof(prefix) - off, "%s%s",
+                          off ? "\\" : "", pat_segs[i]);
+        if (wn <= 0 || (size_t)wn >= sizeof(prefix) - off) break;
+        off += (size_t)wn;
+      }
+      int is_broad = 0;
+      for (size_t k = 0u; k < sizeof(k_broad_roots) / sizeof(k_broad_roots[0]); ++k) {
+        if (strcmp(prefix, k_broad_roots[k]) == 0) { is_broad = 1; break; }
+      }
+      if (is_broad) continue;
+    }
+
+    if (pat_seg_count > path_seg_count) continue;
+    size_t start_pos = dir_prefix_match ? 0u : (path_seg_count - pat_seg_count);
+    for (size_t pos = start_pos; pos + pat_seg_count <= path_seg_count; ++pos) {
+      int matched = 1;
+      for (size_t k = 0u; k < pat_seg_count; ++k) {
+        if (!match_segment_glob_ci(pat_segs[k], strlen(pat_segs[k]),
+                                   path_segs[pos + k], strlen(path_segs[pos + k]))) {
+          matched = 0;
+          break;
+        }
+      }
+      if (matched) return 1;
     }
   }
   return 0;
@@ -1325,6 +1545,11 @@ static void classify_file(const EdrBehaviorRecord *r,
       list_contains_valid_noise_dir_ci(path, cfg->low_value_noise_dirs)) {
     mark_noisy(p, "configured_low_value_noise_dir", "noise_path");
   }
+  if (!p->high_value && !p->suspicious && !protected_noise_guard && !excluded && cfg && r &&
+      r->priority != 0 &&
+      match_configured_process_path_rules_ci(r, path, cfg->low_value_process_path_rules)) {
+    mark_noisy(p, "configured_low_value_process_path", "noise_path");
+  }
   if (!p->high_value && builtin_win && !excluded &&
       match_builtin_system_file_noise(r, path, 1, &sys_reason, &sys_tag) &&
       strcmp(sys_reason, "windowsapps_language_or_sourcemap_noise") == 0) {
@@ -1480,7 +1705,8 @@ void edr_windows_event_policy_evaluate(const EdrBehaviorRecord *r,
 static int is_configured_noise_dir_with_cfg(const EdrBehaviorRecord *r,
                                             const EdrWindowsEventFilterConfig *cfg,
                                             int pmfe_positive) {
-  if (!r || !cfg || !cfg->enabled || !cfg->low_value_noise_dirs[0] ||
+  if (!r || !cfg || !cfg->enabled ||
+      (!cfg->low_value_noise_dirs[0] && !cfg->low_value_process_path_rules[0]) ||
       !is_file_event(r->type)) {
     return 0;
   }
@@ -1497,7 +1723,8 @@ static int is_configured_noise_dir_with_cfg(const EdrBehaviorRecord *r,
   if (!pol.applies || !pol.noisy || pol.high_value || pol.suspicious) {
     return 0;
   }
-  return list_contains_valid_noise_dir_ci(path, cfg->low_value_noise_dirs);
+  return list_contains_valid_noise_dir_ci(path, cfg->low_value_noise_dirs) ||
+         match_configured_process_path_rules_ci(r, path, cfg->low_value_process_path_rules);
 }
 
 static int is_builtin_system_file_noise_with_cfg(const EdrBehaviorRecord *r,
@@ -1691,6 +1918,7 @@ static void record_event_filter_decision(const EdrBehaviorRecord *r,
     g_event_filter_temp_xml++;
   } else if (has_ci_path(p->reason, "known_windows_noise_path") ||
              has_ci_path(p->reason, "configured_low_value_noise_dir") ||
+             has_ci_path(p->reason, "configured_low_value_process_path") ||
              has_ci_path(p->reason, "windowsapps_language_or_sourcemap_noise") ||
              has_ci_path(p->reason, "known_windows_driver_enumeration")) {
     g_event_filter_windows_noise_path++;

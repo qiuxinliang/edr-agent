@@ -1364,6 +1364,115 @@ static void test_builtin_toggles_registry_keys_and_exclusions(void) {
   edr_windows_event_policy_configure(NULL);
 }
 
+static void test_configured_process_path_rules_guardrails(void) {
+  EdrWindowsEventFilterConfig cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.enabled = 1u;
+  cfg.agent_internal_forensic = 1u;
+  cfg.low_value_file_process = 1u;
+  cfg.low_value_file_suffix = 1u;
+  cfg.temp_xml = 1u;
+  snprintf(cfg.version, sizeof(cfg.version), "agent-event-filter-v1");
+  snprintf(cfg.low_value_process_path_rules, sizeof(cfg.low_value_process_path_rules),
+           "qemu-ga.exe|\\programdata\\qemu-ga\\qga.state|4102444800000,"
+           "vendor.exe|\\programdata\\vendor\\unpack_*|4102444800000,"
+           "expired.exe|\\programdata\\expired\\state.dat|1000,"
+           "svchost.exe|\\windows\\system32\\*,"
+           "svchost.exe|\\users\\*,"
+           "*|\\programdata\\foo\\bar.dat,"
+           "short.exe|\\a\\b");
+  snprintf(cfg.noise_exclude_processes, sizeof(cfg.noise_exclude_processes), "excluded.exe");
+  edr_windows_event_policy_configure(&cfg);
+
+  EdrBehaviorRecord r;
+  EdrWindowsEventPolicy p;
+
+  /* 1. Valid exact process+path rule with future TTL */
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  snprintf(r.process_name, sizeof(r.process_name), "qemu-ga.exe");
+  snprintf(r.file_path, sizeof(r.file_path), "C:\\ProgramData\\qemu-ga\\qga.state");
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(p.noisy && !p.high_value && !p.should_persist);
+  assert(strcmp(p.reason, "configured_low_value_process_path") == 0);
+  EdrWindowsCacheFileFlags flags;
+  edr_windows_event_policy_inspect_cache_file_ex(&r, 0, &flags);
+  assert(flags.configured_noise_dir == 1u);
+
+  /* 2. Single-segment wildcard matches within segment, never crosses backslash */
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  snprintf(r.process_name, sizeof(r.process_name), "vendor.exe");
+  snprintf(r.file_path, sizeof(r.file_path), "C:\\ProgramData\\vendor\\unpack_12345");
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(p.noisy && strcmp(p.reason, "configured_low_value_process_path") == 0);
+
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  snprintf(r.process_name, sizeof(r.process_name), "vendor.exe");
+  snprintf(r.file_path, sizeof(r.file_path), "C:\\ProgramData\\vendor\\unpack_12345\\nested.dat");
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(!p.noisy);
+
+  /* 3. Protected extensions & credentials strictly preserved */
+  static const char *const kept[] = {
+      "C:\\ProgramData\\vendor\\unpack_evil.exe",
+      "C:\\ProgramData\\vendor\\unpack_evil.dll",
+      "C:\\ProgramData\\vendor\\unpack_evil.ps1",
+      "C:\\ProgramData\\vendor\\unpack_evil.js",
+  };
+  for (size_t i = 0u; i < sizeof(kept) / sizeof(kept[0]); ++i) {
+    init_record(&r, EDR_EVENT_FILE_WRITE);
+    snprintf(r.process_name, sizeof(r.process_name), "vendor.exe");
+    snprintf(r.file_path, sizeof(r.file_path), "%s", kept[i]);
+    edr_windows_event_policy_evaluate(&r, &p);
+    assert(!p.noisy);
+  }
+
+  /* 4. Broad roots, wildcard process, and short literal rejected */
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  snprintf(r.process_name, sizeof(r.process_name), "svchost.exe");
+  snprintf(r.file_path, sizeof(r.file_path), "C:\\Windows\\System32\\config.dat");
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(strcmp(p.reason, "configured_low_value_process_path") != 0);
+
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  snprintf(r.process_name, sizeof(r.process_name), "other.exe");
+  snprintf(r.file_path, sizeof(r.file_path), "C:\\ProgramData\\foo\\bar.dat");
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(!p.noisy);
+
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  snprintf(r.process_name, sizeof(r.process_name), "short.exe");
+  snprintf(r.file_path, sizeof(r.file_path), "C:\\a\\b");
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(strcmp(p.reason, "configured_low_value_process_path") != 0);
+
+  /* 5. Expired TTL fails safe (retains evidence) */
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  snprintf(r.process_name, sizeof(r.process_name), "expired.exe");
+  snprintf(r.file_path, sizeof(r.file_path), "C:\\ProgramData\\expired\\state.dat");
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(!p.noisy);
+
+  /* 6. Priority 0 and pmfe_positive override suppression */
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  r.priority = 0u;
+  snprintf(r.process_name, sizeof(r.process_name), "qemu-ga.exe");
+  snprintf(r.file_path, sizeof(r.file_path), "C:\\ProgramData\\qemu-ga\\qga.state");
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(!p.noisy);
+  r.priority = 2u;
+  edr_windows_event_policy_inspect_cache_file_ex(&r, 1, &flags);
+  assert(flags.configured_noise_dir == 0u);
+
+  /* Non-matching process unaffected */
+  init_record(&r, EDR_EVENT_FILE_WRITE);
+  snprintf(r.process_name, sizeof(r.process_name), "notepad.exe");
+  snprintf(r.file_path, sizeof(r.file_path), "C:\\ProgramData\\qemu-ga\\qga.state");
+  edr_windows_event_policy_evaluate(&r, &p);
+  assert(!p.noisy);
+
+  edr_windows_event_policy_configure(NULL);
+}
+
 int main(void) {
   edr_windows_event_policy_configure(NULL);
   test_registry_hive_path_boundary();
@@ -1411,6 +1520,7 @@ int main(void) {
   test_configured_noise_dir_helper_and_concurrency();
   test_zero_init_cfg_preserves_builtin_filters();
   test_builtin_toggles_registry_keys_and_exclusions();
+  test_configured_process_path_rules_guardrails();
   puts("windows_event_policy ok");
   return 0;
 }
