@@ -10,7 +10,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
 
 /* Minimal runtime stubs matching test_local_evidence_cache_candidate.c. */
 bool edr_resource_preprocess_throttle_active(void) { return false; }
@@ -27,6 +34,20 @@ int edr_transport_v2_report_events(const char *id, const uint8_t *header, size_t
 }
 
 static int make_temp_db(char *out, size_t cap) {
+#if defined(_WIN32)
+  char temp[MAX_PATH];
+  char file[MAX_PATH];
+  DWORD temp_len = GetTempPathA((DWORD)sizeof(temp), temp);
+  if (!out || cap == 0u || !temp_len || temp_len >= sizeof(temp) ||
+      !GetTempFileNameA(temp, "edr", 0u, file)) {
+    return -1;
+  }
+  if ((size_t)snprintf(out, cap, "%s", file) >= cap) {
+    (void)remove(file);
+    return -1;
+  }
+  return 0;
+#else
   char pattern[] = "/tmp/edr-ar-replay-XXXXXX";
   int fd = mkstemp(pattern);
   if (fd < 0) return -1;
@@ -36,6 +57,7 @@ static int make_temp_db(char *out, size_t cap) {
     return -1;
   }
   return 0;
+#endif
 }
 
 static void cleanup_temp_db(const char *db) {
