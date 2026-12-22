@@ -1314,6 +1314,7 @@ function Assert-AgentStorageStartup {
     if ($file.Length -lt 1 -or $file.Length -gt 16 -or
         ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'storage startup preflight output invalid' }
     $raw = [IO.File]::ReadAllText($output)
+    if ($LegacyOwnerManifest -and $raw -cne '0') { throw 'compressed owner manifest preflight receipt invalid' }
     if ($LegacyHistory -and $raw -cne '0') { throw 'ordinary history preflight receipt invalid' }
     if ($LegacyScripts -and $raw -cne '0') { throw 'P0 script preflight receipt invalid' }
     if ($LegacyBaseline -and $raw -cne '0') { throw 'legacy learning preflight receipt invalid' }
