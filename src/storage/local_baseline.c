@@ -491,8 +491,17 @@ void edr_local_baseline_evaluate_with_delay(EdrLocalBaselineEngine *eng,
      * blocked. Before warmup (<512 matured samples), uniform HST (~0.3533),
      * unseen Markov (~0.4605) and CMS (1.0) fuse to ~0.5148 even when
      * static_heur <= 0.03, so enforce total_score >= 0.50 only post-warmup. */
+    int skip_recovery_update = 0;
     if (obs->hard_ioa_score > 0.0f) out->recovery_reset = EDR_BASELINE_RESET_HARD_IOA;
-    else if (!obs->signer_trusted) out->recovery_reset = EDR_BASELINE_RESET_UNTRUSTED;
+    else if (!obs->signer_trusted) {
+      if (obs->untrusted_reason == EDR_BASELINE_UNTRUSTED_PENDING_OR_PATH) {
+        /* Signature check is still pending; do not credit recovery OR wipe the
+         * already-accumulated clean streak on benign async-verification lag. */
+        skip_recovery_update = 1;
+      } else {
+        out->recovery_reset = EDR_BASELINE_RESET_UNTRUSTED;
+      }
+    }
     else {
       uint8_t score_mask = 0u;
       if (eng->matured_samples >= 512u && out->total_score >= 0.50f) score_mask |= EDR_BASELINE_SCORE_REASON_TOTAL;
@@ -503,7 +512,9 @@ void edr_local_baseline_evaluate_with_delay(EdrLocalBaselineEngine *eng,
         out->reset_score_reason = score_mask;
       }
     }
-    if (out->recovery_reset != EDR_BASELINE_RESET_NONE) {
+    if (skip_recovery_update) {
+      /* Preserve frozen_clean_streak and frozen_since_ns unchanged. */
+    } else if (out->recovery_reset != EDR_BASELINE_RESET_NONE) {
       eng->frozen_clean_streak = 0u;
       eng->frozen_since_ns = obs->event_ns;
     } else {

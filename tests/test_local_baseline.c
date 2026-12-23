@@ -357,9 +357,27 @@ static void test_cold_start_frozen_recovery(void) {
   memset(&obs, 0, sizeof(obs));
   obs.event_ns = t0 + 1200LL * 1000000000LL;
   obs.signer_trusted = 0u;
+  obs.untrusted_reason = EDR_BASELINE_UNTRUSTED_EXPLICIT_UNSIGNED;
   obs.static_heur_score = 0.03f;
   edr_local_baseline_evaluate(eng, &obs, &v);
   assert(v.recovery_reset == EDR_BASELINE_RESET_UNTRUSTED);
+
+  /* Pending async signature check must neither advance nor reset clean streak. */
+  memset(&obs, 0, sizeof(obs));
+  obs.event_ns = t0 + 1250LL * 1000000000LL;
+  obs.signer_trusted = 1u;
+  obs.static_heur_score = 0.03f;
+  edr_local_baseline_evaluate(eng, &obs, &v);
+  uint32_t streak_before_pending = edr_local_baseline_frozen_streak(eng, NULL);
+  assert(streak_before_pending == 1u);
+  memset(&obs, 0, sizeof(obs));
+  obs.event_ns = t0 + 1260LL * 1000000000LL;
+  obs.signer_trusted = 0u;
+  obs.untrusted_reason = EDR_BASELINE_UNTRUSTED_PENDING_OR_PATH;
+  obs.static_heur_score = 0.03f;
+  edr_local_baseline_evaluate(eng, &obs, &v);
+  assert(v.recovery_reset == EDR_BASELINE_RESET_NONE);
+  assert(edr_local_baseline_frozen_streak(eng, NULL) == streak_before_pending);
 
   memset(&obs, 0, sizeof(obs));
   obs.event_ns = t0 + 1300LL * 1000000000LL;
