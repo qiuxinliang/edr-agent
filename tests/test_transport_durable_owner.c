@@ -30,6 +30,7 @@ void edr_ingest_http_configure(const char *a, const char *b, const char *c,
 void edr_ingest_http_configure_transport_options(int a,int b,int c,int d,int e,
  const char *f,const char *g) {(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;}
 void edr_ingest_http_configure_control_transport_options(int a,int b,int c) {(void)a;(void)b;(void)c;}
+void edr_ingest_http_seed_routes_csv(const char *csv, const char *primary, int allow_insecure) {(void)csv;(void)primary;(void)allow_insecure;}
 void edr_ingest_http_configure_request_signing(const EdrRequestSigningConfig *c) {(void)c;}
 void edr_ingest_http_set_policy_version(const char *p) {(void)p;}
 void edr_ingest_http_start_command_poll(void) {}
