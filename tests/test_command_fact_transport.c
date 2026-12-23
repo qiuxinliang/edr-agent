@@ -593,7 +593,7 @@ int main(int argc, char **argv) {
     assert(decoded->evidence_projection_version == EDR_EVIDENCE_PROJECTION_VERSION);
     assert(decoded->required_evidence_fields == (EDR_EVIDENCE_COMMAND |
         EDR_EVIDENCE_USER | EDR_EVIDENCE_PARENT_NAME | EDR_EVIDENCE_PARENT_PATH |
-        EDR_EVIDENCE_PARENT_COMMAND));
+        EDR_EVIDENCE_PARENT_COMMAND | EDR_EVIDENCE_TOKEN));
     assert(!strcmp(decoded->process_context.parent_cmdline, command));
     assert(!decoded->behavior_alert.cmdline[0]);
 #else
