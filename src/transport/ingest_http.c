@@ -1282,16 +1282,28 @@ static int route_failover_next(const char *reason) {
     runtime_state_unlock();
     return 0;
   }
+  int was_circuit_open;
   s_route_active = (s_route_active + 1) % s_route_count;
   route_apply_active();
   s_route_failures = 0;
   s_route_last_failover_mono_ms = now;
   s_route_failover_count++;
   s_control_hello_ok = 0;
+  /* Clear the previous route's open circuit so the newly selected route is probed
+   * immediately instead of waiting out EDR_HTTP_CIRCUIT_OPEN_S (default 60s).
+   * s_route_failover_cooldown_ms still bounds route switching frequency. */
+  was_circuit_open = s_circuit_open ? 1 : 0;
+  s_circuit_open = 0;
+  s_circuit_until_mono_ms = 0;
+  s_circuit_reason[0] = '\0';
+  s_consecutive_failures = 0;
   route_active = s_route_active;
   route_count = s_route_count;
   snprintf(rest, sizeof(rest), "%s", s_rest);
   runtime_state_unlock();
+  if (was_circuit_open) {
+    apply_effective_preprocess_sampling();
+  }
   http_lock();
   http_conn_close_locked();
   http_unlock();
