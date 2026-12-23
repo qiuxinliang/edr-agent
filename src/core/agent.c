@@ -1560,13 +1560,12 @@ void edr_agent_destroy(EdrAgent *agent) {
   free(agent);
 }
 
-/* 取证采集器按需下载:若未显式配置 manifest 地址,则从平台 REST base 自动推导,
- * 使 velo 按需下载在 bundled/非 bundled/手动部署下都自动生效(无需安装器塞 env)。
- * rest_base_url 形如 http://host:port/api/v1 →
- *   <base>/agent/forensic-collector/manifest?kind=velociraptor&os=<os>&arch=<arch>
- * os/arch 取编译期常量(agent 二进制架构即宿主架构)。已显式设置 env 时不覆盖。 */
+/* 取证采集器按需下载环境初始化：
+ * - 导出 agent 配置的 ca_cert 到 EDR_FORENSIC_CA_CERT 供 curl --cacert 使用，避免私有 CA 校验失败。
+ * - 不再把 EDR_FORENSIC_COLLECTOR_MANIFEST_URL / EDR_FORENSIC_ADAPTER_MANIFEST_URL 冻结在
+ *   启动时的 rest_base_url 上；未显式配置 env 时由 deep_collector.c 的 dc_effective_manifest_url()
+ *   实时读取 edr_ingest_http_get_rest_base()，从而自动跟随路由故障切换后的活跃节点。 */
 static void edr_agent_derive_forensic_manifest_env(const EdrConfig *cfg) {
-  /* velo 与 适配器 各自独立推导：任一已显式设置则跳过该项，不互相短路。 */
   if (!cfg) {
     return;
   }
@@ -1579,58 +1578,6 @@ static void edr_agent_derive_forensic_manifest_env(const EdrConfig *cfg) {
 #else
     setenv("EDR_FORENSIC_CA_CERT", cfg->server.ca_cert, 1);
 #endif
-  }
-  const char *velo_env = getenv("EDR_FORENSIC_COLLECTOR_MANIFEST_URL");
-  const char *adapter_env = getenv("EDR_FORENSIC_ADAPTER_MANIFEST_URL");
-  int need_velo = !(velo_env && velo_env[0]);
-  int need_adapter = !(adapter_env && adapter_env[0]);
-  if (!need_velo && !need_adapter) {
-    return;
-  }
-  const char *base = cfg->platform.rest_base_url;
-  if (!base || !base[0]) {
-    return;
-  }
-#if defined(_WIN32)
-  const char *os_str = "windows";
-#elif defined(__APPLE__)
-  const char *os_str = "darwin";
-#else
-  const char *os_str = "linux";
-#endif
-#if defined(_M_ARM64) || defined(__aarch64__) || defined(_M_ARM)
-  const char *arch_str = "arm64";
-#else
-  const char *arch_str = "amd64";
-#endif
-  char trimmed[512];
-  snprintf(trimmed, sizeof(trimmed), "%s", base);
-  size_t n = strlen(trimmed);
-  while (n > 0 && trimmed[n - 1] == '/') {
-    trimmed[--n] = '\0';
-  }
-  char url[768];
-  if (need_velo) {
-    snprintf(url, sizeof(url),
-             "%s/agent/forensic-collector/manifest?kind=velociraptor&os=%s&arch=%s",
-             trimmed, os_str, arch_str);
-#if defined(_WIN32)
-    _putenv_s("EDR_FORENSIC_COLLECTOR_MANIFEST_URL", url);
-#else
-    setenv("EDR_FORENSIC_COLLECTOR_MANIFEST_URL", url, 1);
-#endif
-    fprintf(stderr, "[forensic] velo manifest auto-derived: %s\n", url);
-  }
-  if (need_adapter) {
-    snprintf(url, sizeof(url),
-             "%s/agent/forensic-collector/manifest?kind=adapter&os=%s&arch=%s",
-             trimmed, os_str, arch_str);
-#if defined(_WIN32)
-    _putenv_s("EDR_FORENSIC_ADAPTER_MANIFEST_URL", url);
-#else
-    setenv("EDR_FORENSIC_ADAPTER_MANIFEST_URL", url, 1);
-#endif
-    fprintf(stderr, "[forensic] adapter manifest auto-derived: %s\n", url);
   }
 }
 
@@ -2518,6 +2465,7 @@ static void edr_agent_config_recovery_json(const EdrAgent *agent, char *out, siz
 
 static void edr_agent_poll_heartbeat(EdrAgent *agent, uint64_t *last_heartbeat_ns) {
   int interval = 60;
+  int env_override = 0;
   const char *iv;
   uint64_t now;
   if (!agent || !last_heartbeat_ns || !edr_ingest_http_configured()) {
@@ -2528,7 +2476,16 @@ static void edr_agent_poll_heartbeat(EdrAgent *agent, uint64_t *last_heartbeat_n
     int v = atoi(iv);
     if (v >= 30 && v <= 600) {
       interval = v;
+      env_override = 1;
     }
+  }
+  /* Only relax standalone REST heartbeat into [5m, 30m] while the HTTP/2
+   * control stream lease is valid and keeping backend last_seen fresh; fall
+   * back immediately to 60s otherwise so OfflineAfter (240s) is never tripped. */
+  if (!env_override && edr_ingest_http_control_stream_active()) {
+    uint64_t seed = edr_health_cadence_fnv1a_str(
+        edr_health_cadence_fnv1a_init(), agent->cfg.agent.endpoint_id);
+    interval = (int)edr_health_cadence_jittered_steady_s(seed);
   }
   now = edr_monotonic_ns();
   if (!edr_periodic_schedule_due(&agent->heartbeat_schedule, now, (uint32_t)interval,
@@ -2657,9 +2614,11 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
   const int pre_degraded = pre_ev.pressure_active || pre_ch.agent_self_fuse_active;
   const int diagnostic_lease_active = monitor_lease_active &&
       strcmp(agent->cfg.health_monitor.profile, "diagnostic") == 0;
-  const uint32_t effective_interval = edr_health_cadence_effective_interval_s(
+  const uint64_t health_seed = edr_health_cadence_fnv1a_str(
+      edr_health_cadence_fnv1a_init(), agent->cfg.agent.endpoint_id);
+  const uint32_t effective_interval = edr_health_cadence_effective_interval_jittered_s(
       &agent->health_cadence, (uint32_t)interval, diagnostic_lease_active,
-      env_override, pre_degraded, backoff_enabled);
+      env_override, pre_degraded, backoff_enabled, health_seed);
   uint64_t now = edr_monotonic_ns();
   if (agent->health_schedule.next_ns != 0u && *last_health_ns != 0u &&
       agent->health_schedule.interval_s != effective_interval) {

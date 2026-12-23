@@ -293,6 +293,8 @@ int edr_ingest_http_get_agent_update_url_to_file(const char *command_id,
 
 /** 发送轻量在线心跳；独立于详细健康监控开关。 */
 int edr_ingest_http_post_heartbeat(void);
+/** Returns 1 when the persistent HTTP/2 control stream lease is currently valid. */
+int edr_ingest_http_control_stream_active(void);
 
 /** 上报指令执行结果；与服务端 command result manifest 语义一致。 */
 int edr_ingest_http_post_command_result(const char *command_id,

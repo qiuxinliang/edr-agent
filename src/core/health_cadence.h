@@ -66,6 +66,28 @@ static inline uint32_t edr_health_cadence_effective_interval_s(
   return backed_off < base_interval_s ? base_interval_s : backed_off;
 }
 
+/* Deterministic per-endpoint randomized steady-state interval in [300s, 1800s] (5-30 min)
+ * so fleet-wide health/redundant-heartbeat traffic spreads smoothly without thundering herds. */
+static inline uint32_t edr_health_cadence_jittered_steady_s(uint64_t endpoint_seed) {
+  return 300u + (uint32_t)(endpoint_seed % 1501u);
+}
+
+static inline uint32_t edr_health_cadence_effective_interval_jittered_s(
+    const EdrHealthCadenceState *st,
+    uint32_t base_interval_s,
+    int monitor_lease_active,
+    int env_override,
+    int degraded_or_pressure,
+    int backoff_enabled,
+    uint64_t endpoint_seed) {
+  if (!backoff_enabled || monitor_lease_active || env_override || degraded_or_pressure ||
+      !st || !st->initialized || st->last_post_failed || st->stable_streak < 2u) {
+    return base_interval_s;
+  }
+  uint32_t target = edr_health_cadence_jittered_steady_s(endpoint_seed);
+  return target < base_interval_s ? base_interval_s : target;
+}
+
 static inline void edr_health_cadence_reset(EdrHealthCadenceState *st) {
   if (!st) {
     return;

@@ -1068,14 +1068,45 @@ static int edr_attack_surface_execute_impl(const char *command_id, const uint8_t
     snprintf(detail, detail_cap, "partial_snapshot_projection_failed");
     return 3;
   }
+  /* Hash the projected content before adding volatile commandId/groupTTLSeconds
+   * so scheduled refreshes skip redundant HTTP uploads when nothing changed. */
+  uint64_t content_hash = UINT64_C(14695981039346656037);
+  {
+    char *hash_json = cJSON_PrintUnformatted(projected);
+    if (hash_json) {
+      for (const char *p = hash_json; *p; ++p) {
+        content_hash ^= (uint64_t)(unsigned char)*p;
+        content_hash *= UINT64_C(1099511628211);
+      }
+      free(hash_json);
+    }
+  }
+  uint32_t intervals[4];
+  edr_attack_surface_periodic_intervals(cfg, intervals);
+  const int allow_hash_skip = (!command_id || !command_id[0] ||
+                               strncmp(command_id, "auto-", 5u) == 0 ||
+                               strncmp(command_id, "sched-", 6u) == 0);
+  const uint64_t refresh_max_ms = (uint64_t)(intervals[0] ? intervals[0] : 21600u) * 1000ULL;
+  static struct { int mode; int valid; uint64_t hash; uint64_t uploaded_ms; } s_asurf_dedup[8];
+  size_t dedup_slot = (size_t)mode % 8u;
+  uint64_t now_dedup_ms = asurf_monotonic_ms();
+  if (allow_hash_skip && s_asurf_dedup[dedup_slot].valid &&
+      s_asurf_dedup[dedup_slot].mode == (int)mode &&
+      s_asurf_dedup[dedup_slot].hash == content_hash &&
+      now_dedup_ms >= s_asurf_dedup[dedup_slot].uploaded_ms &&
+      (now_dedup_ms - s_asurf_dedup[dedup_slot].uploaded_ms) < refresh_max_ms) {
+    cJSON_Delete(projected);
+    free(body);
+    snprintf(detail, detail_cap, "skipped_unchanged_hash mode=%s hash=%016llx",
+             edr_asurf_mode_name(mode), (unsigned long long)content_hash);
+    return 0;
+  }
   cJSON *group_ttl = cJSON_AddObjectToObject(projected, "groupTTLSeconds");
   if (!group_ttl) {
     cJSON_Delete(projected); free(body);
     snprintf(detail, detail_cap, "group_ttl_serialization_failed");
     return 3;
   }
-  uint32_t intervals[4];
-  edr_attack_surface_periodic_intervals(cfg, intervals);
   uint32_t full_s = intervals[0];
   uint32_t periods[] = {intervals[1], intervals[2], intervals[3], intervals[1]};
   const char *groups[] = {"listeners", "inventory", "policy", "egress"};
@@ -1135,6 +1166,10 @@ static int edr_attack_surface_execute_impl(const char *command_id, const uint8_t
     return 3;
   }
   uint64_t uploaded_ms = asurf_monotonic_ms();
+  s_asurf_dedup[dedup_slot].mode = (int)mode;
+  s_asurf_dedup[dedup_slot].valid = 1;
+  s_asurf_dedup[dedup_slot].hash = content_hash;
+  s_asurf_dedup[dedup_slot].uploaded_ms = uploaded_ms;
   snprintf(detail, detail_cap,
            "uploaded_http_ok mode=%s listeners_ms=%llu snapshot_ms=%llu upload_ms=%llu total_ms=%llu",
            edr_asurf_mode_name(mode),

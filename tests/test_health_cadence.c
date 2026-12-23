@@ -72,6 +72,18 @@ int main(void) {
   edr_health_cadence_reset(&st);
   assert(edr_health_cadence_effective_interval_s(&st, 60u, 0, 0, 0, 1) == 60u);
 
+  /* Jittered steady-state backoff stays within [300s, 1800s] (5-30 min) and spreads by seed. */
+  uint32_t j0 = edr_health_cadence_jittered_steady_s(0u);
+  uint32_t j1 = edr_health_cadence_jittered_steady_s(777u);
+  uint32_t j2 = edr_health_cadence_jittered_steady_s(1500u);
+  assert(j0 == 300u && j2 == 1800u && j1 >= 300u && j1 <= 1800u && j1 != j0);
+  assert(edr_health_cadence_effective_interval_jittered_s(&st, 60u, 0, 0, 0, 1, 777u) == 60u);
+  edr_health_cadence_observe(&st, sig_b, 1, 0);
+  edr_health_cadence_observe(&st, sig_b, 1, 0);
+  assert(edr_health_cadence_effective_interval_jittered_s(&st, 60u, 0, 0, 0, 1, 777u) == j1);
+  assert(edr_health_cadence_effective_interval_jittered_s(&st, 60u, 1, 0, 0, 1, 777u) == 60u);
+  assert(edr_health_cadence_effective_interval_jittered_s(&st, 60u, 0, 0, 1, 1, 777u) == 60u);
+
   printf("test_health_cadence PASS\n");
   return 0;
 }

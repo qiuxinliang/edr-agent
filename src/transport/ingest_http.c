@@ -6186,6 +6186,10 @@ int edr_ingest_http_post_engine_health_json(const char *body_json) {
   return 0;
 }
 
+int edr_ingest_http_control_stream_active(void) {
+  return control_stream_ready_lease_valid();
+}
+
 int edr_ingest_http_post_heartbeat(void) {
   char *endpoint = NULL;
   char *agent = NULL;
