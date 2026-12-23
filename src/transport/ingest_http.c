@@ -4417,11 +4417,17 @@ static int curl_note_http_version(CURL *curl) {
     if (version == CURL_HTTP_VERSION_2_0) {
       return note_negotiated_protocol_name("h2", 0);
     }
+    if (version == CURL_HTTP_VERSION_1_0 || version == CURL_HTTP_VERSION_1_1) {
+      return note_negotiated_protocol_name("http/1.1", 0);
+    }
+    /* version == 0 means no HTTP response/protocol was negotiated (e.g. connect or
+     * read timeout); do not record a spurious ALPN downgrade to http/1.1. */
+    return 0;
   }
 #else
   (void)curl;
 #endif
-  return note_negotiated_protocol_name("http/1.1", 0);
+  return 0;
 }
 
 static int curl_h2_allowed_for_url(const char *url) {
@@ -4940,7 +4946,15 @@ static int native_request_ex(const char *method, const char *url, const char *co
     }
     if (h2rc != -2) {
       if (http2_required_for_url(url)) {
-        runtime_failure("HTTP/2 required but h2 request failed");
+        char reason[320];
+        runtime_state_lock();
+        if (s_http2_last_error[0]) {
+          snprintf(reason, sizeof(reason), "HTTP/2 required: %s", s_http2_last_error);
+        } else {
+          snprintf(reason, sizeof(reason), "%s", "HTTP/2 required but h2 request failed");
+        }
+        runtime_state_unlock();
+        runtime_failure(reason);
         return -1;
       }
     }
