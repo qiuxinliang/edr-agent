@@ -5210,6 +5210,57 @@ static void route_apply_csv(const char *csv, const char *primary) {
   runtime_state_unlock();
 }
 
+static int route_url_is_loopback_http(const char *url) {
+  if (!url) return 0;
+  return strncmp(url, "http://127.0.0.1", 16) == 0 ||
+         strncmp(url, "http://localhost", 16) == 0 ||
+         strncmp(url, "http://[::1]", 12) == 0;
+}
+
+void edr_ingest_http_seed_routes_csv(const char *csv, const char *primary, int allow_insecure) {
+  char filtered[4096];
+  char buf[4096];
+  size_t out_len = 0;
+  char *start;
+  char *p;
+  if (!csv || !csv[0]) {
+    return;
+  }
+  runtime_state_lock();
+  if (s_relay_url[0]) {
+    runtime_state_unlock();
+    return;
+  }
+  runtime_state_unlock();
+  filtered[0] = '\0';
+  snprintf(buf, sizeof(buf), "%s", csv);
+  start = buf;
+  for (p = buf;; p++) {
+    if (*p == ',' || *p == '\0') {
+      char saved = *p;
+      char *end;
+      *p = '\0';
+      while (*start && isspace((unsigned char)*start)) start++;
+      end = start + strlen(start);
+      while (end > start && isspace((unsigned char)*(end - 1))) *(--end) = '\0';
+      if (start[0] &&
+          (strncmp(start, "https://", 8) == 0 ||
+           (strncmp(start, "http://", 7) == 0 && (allow_insecure || route_url_is_loopback_http(start))))) {
+        int n = snprintf(filtered + out_len, sizeof(filtered) - out_len, "%s%s",
+                         out_len > 0 ? "," : "", start);
+        if (n > 0 && (size_t)n < sizeof(filtered) - out_len) {
+          out_len += (size_t)n;
+        }
+      }
+      if (saved == '\0') break;
+      start = p + 1;
+    }
+  }
+  if (filtered[0]) {
+    route_apply_csv(filtered, primary);
+  }
+}
+
 static int edr_ingest_http_refresh_route_profile(int force) {
   char suffix[512];
   char resp[32768];

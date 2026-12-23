@@ -124,6 +124,9 @@ int edr_transport_init_from_config(const struct EdrConfig *cfg) {
       cfg->platform.proxy_mode,
       cfg->platform.proxy_url,
       cfg->platform.relay_url);
+  if (cfg->platform.base_urls_csv[0]) {
+    edr_ingest_http_seed_routes_csv(cfg->platform.base_urls_csv, rest_base, allow_insecure_env);
+  }
   {
     EdrRequestSigningConfig reqsig;
     memset(&reqsig, 0, sizeof(reqsig));

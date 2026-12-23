@@ -37,6 +37,7 @@ void edr_ingest_http_configure_transport_options(int http2_enabled, int http2_re
 void edr_ingest_http_configure_control_transport_options(int http2_enabled, int http2_required,
                                                          int http1_fallback);
 void edr_ingest_http_configure_request_signing(const EdrRequestSigningConfig *cfg);
+void edr_ingest_http_seed_routes_csv(const char *csv, const char *primary, int allow_insecure);
 
 int edr_ingest_http_configured(void);
 

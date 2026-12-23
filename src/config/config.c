@@ -2835,6 +2835,8 @@ static void load_platform(toml_table_t *t, EdrConfig *cfg) {
   int control_http1_fallback_set = 0;
   take_string(toml_string_in(t, "rest_base_url"), cfg->platform.rest_base_url,
               sizeof(cfg->platform.rest_base_url));
+  take_string(toml_string_in(t, "base_urls_csv"), cfg->platform.base_urls_csv,
+              sizeof(cfg->platform.base_urls_csv));
   take_string(toml_string_in(t, "rest_user_id"), cfg->platform.rest_user_id,
               sizeof(cfg->platform.rest_user_id));
   take_string(toml_string_in(t, "rest_bearer_token"), cfg->platform.rest_bearer_token,

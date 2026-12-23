@@ -297,6 +297,7 @@ typedef struct EdrConfig {
    */
   struct {
     char rest_base_url[512];
+    char base_urls_csv[2048];
     char rest_user_id[128];
     char rest_bearer_token[512];
     /** HTTPS/TLS transport v2: HTTP/2 is the default, HTTP/1.1 remains an explicit fallback unless required. */

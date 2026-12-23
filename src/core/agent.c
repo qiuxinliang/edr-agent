@@ -932,6 +932,9 @@ static int edr_agent_write_config_snapshot(const char *path, const EdrConfig *cf
   edr_agent_write_toml_string(fp, "tenant_id", cfg->agent.tenant_id);
   fprintf(fp, "\n[platform]\n");
   edr_agent_write_toml_string(fp, "rest_base_url", cfg->platform.rest_base_url);
+  if (cfg->platform.base_urls_csv[0]) {
+    edr_agent_write_toml_string(fp, "base_urls_csv", cfg->platform.base_urls_csv);
+  }
   edr_agent_write_toml_string(fp, "relay_url", cfg->platform.relay_url);
   edr_agent_write_toml_string(fp, "proxy_mode", cfg->platform.proxy_mode);
   edr_agent_write_toml_string(fp, "proxy_url", cfg->platform.proxy_url);
@@ -1272,6 +1275,7 @@ static int edr_agent_extract_scalar_from_broken_toml(const char *path, EdrConfig
     EDR_REC_STR("agent", "endpoint_id", cfg->agent.endpoint_id)
     EDR_REC_STR("agent", "tenant_id", cfg->agent.tenant_id)
     EDR_REC_STR("platform", "rest_base_url", cfg->platform.rest_base_url)
+    EDR_REC_STR("platform", "base_urls_csv", cfg->platform.base_urls_csv)
     EDR_REC_STR("platform", "relay_url", cfg->platform.relay_url)
     EDR_REC_STR("platform", "proxy_mode", cfg->platform.proxy_mode)
     EDR_REC_STR("platform", "proxy_url", cfg->platform.proxy_url)
