@@ -8,6 +8,12 @@
 #include <string.h>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
 #include <windows.h>
 #include <lm.h>
 #include <dsgetdc.h>
@@ -16,7 +22,11 @@
 #include <intrin.h>
 #endif
 #elif defined(__linux__)
+#include <arpa/inet.h>
 #include <dirent.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <sys/statvfs.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 #else
@@ -513,6 +523,123 @@ static void hp_collect_win(EdrHostProfileSnap *o) {
       NetApiBufferFree(dc_info);
     }
   }
+
+  /* Extended: Fixed logical disks */
+  {
+    wchar_t drives[512];
+    DWORD dlen = GetLogicalDriveStringsW((DWORD)(sizeof(drives) / sizeof(drives[0]) - 1), drives);
+    for (wchar_t *d = drives; dlen > 0 && *d && o->disk_count < EDR_HP_MAX_DISKS; d += wcslen(d) + 1) {
+      if (GetDriveTypeW(d) != DRIVE_FIXED) continue;
+      ULARGE_INTEGER free_avail, total_bytes, total_free;
+      if (!GetDiskFreeSpaceExW(d, &free_avail, &total_bytes, &total_free) || total_bytes.QuadPart == 0) continue;
+      EdrHostDiskSnap *dk = &o->disks[o->disk_count++];
+      hp_utf8_wide(d, dk->mount, sizeof(dk->mount));
+      wchar_t fs_name[64];
+      fs_name[0] = L'\0';
+      if (GetVolumeInformationW(d, NULL, 0, NULL, NULL, NULL, fs_name, (DWORD)(sizeof(fs_name) / sizeof(fs_name[0])))) {
+        hp_utf8_wide(fs_name, dk->fs_type, sizeof(dk->fs_type));
+      }
+      dk->total_mb = (uint64_t)(total_bytes.QuadPart / (1024ULL * 1024ULL));
+      dk->free_mb = (uint64_t)(total_free.QuadPart / (1024ULL * 1024ULL));
+      if (dk->total_mb > 0 && dk->free_mb <= dk->total_mb) {
+        dk->used_percent = (double)(dk->total_mb - dk->free_mb) * 100.0 / (double)dk->total_mb;
+      }
+      snprintf(dk->smart_health, sizeof(dk->smart_health), "%s", "unsupported");
+    }
+  }
+
+  /* Extended: Network interfaces */
+  {
+    ULONG buf_sz = 16384;
+    PIP_ADAPTER_ADDRESSES addrs = (PIP_ADAPTER_ADDRESSES)malloc(buf_sz);
+    if (addrs) {
+      ULONG rc = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_ANYCAST, NULL, addrs, &buf_sz);
+      if (rc == ERROR_BUFFER_OVERFLOW) {
+        free(addrs);
+        addrs = (PIP_ADAPTER_ADDRESSES)malloc(buf_sz);
+        if (addrs) {
+          rc = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_ANYCAST, NULL, addrs, &buf_sz);
+        }
+      }
+      if (addrs && rc == NO_ERROR) {
+        for (PIP_ADAPTER_ADDRESSES a = addrs; a && o->nic_count < EDR_HP_MAX_NICS; a = a->Next) {
+          if (a->IfType == IF_TYPE_SOFTWARE_LOOPBACK || a->IfType == IF_TYPE_TUNNEL) continue;
+          EdrHostNicSnap *nic = &o->nics[o->nic_count++];
+          if (a->FriendlyName) hp_utf8_wide(a->FriendlyName, nic->name, sizeof(nic->name));
+          if (a->PhysicalAddressLength == 6) {
+            snprintf(nic->mac, sizeof(nic->mac), "%02X:%02X:%02X:%02X:%02X:%02X",
+                     a->PhysicalAddress[0], a->PhysicalAddress[1], a->PhysicalAddress[2],
+                     a->PhysicalAddress[3], a->PhysicalAddress[4], a->PhysicalAddress[5]);
+          }
+          nic->up = (a->OperStatus == IfOperStatusUp) ? 1 : 0;
+          if (a->TransmitLinkSpeed > 0 && a->TransmitLinkSpeed != (ULONG64)-1) {
+            nic->link_speed_mbps = (uint64_t)(a->TransmitLinkSpeed / 1000000ULL);
+          }
+          for (PIP_ADAPTER_UNICAST_ADDRESS u = a->FirstUnicastAddress; u; u = u->Next) {
+            if (!u->Address.lpSockaddr) continue;
+            if (u->Address.lpSockaddr->sa_family == AF_INET && !nic->ipv4[0]) {
+              struct sockaddr_in *s4 = (struct sockaddr_in *)u->Address.lpSockaddr;
+              inet_ntop(AF_INET, &s4->sin_addr, nic->ipv4, (socklen_t)sizeof(nic->ipv4));
+            } else if (u->Address.lpSockaddr->sa_family == AF_INET6 && !nic->ipv6[0]) {
+              struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)u->Address.lpSockaddr;
+              inet_ntop(AF_INET6, &s6->sin6_addr, nic->ipv6, (socklen_t)sizeof(nic->ipv6));
+            }
+          }
+          for (PIP_ADAPTER_GATEWAY_ADDRESS_LH g = a->FirstGatewayAddress; g; g = g->Next) {
+            if (!g->Address.lpSockaddr) continue;
+            if (g->Address.lpSockaddr->sa_family == AF_INET && !nic->gateway[0]) {
+              struct sockaddr_in *g4 = (struct sockaddr_in *)g->Address.lpSockaddr;
+              inet_ntop(AF_INET, &g4->sin_addr, nic->gateway, (socklen_t)sizeof(nic->gateway));
+            }
+          }
+        }
+      }
+      if (addrs) free(addrs);
+    }
+  }
+
+  /* Extended: Pending reboot & CBS KB packages (registry-only, zero PowerShell) */
+  {
+    HKEY rk = NULL;
+    int pending = 0;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\RebootPending", 0, KEY_READ, &rk) == ERROR_SUCCESS) {
+      pending = 1;
+      RegCloseKey(rk);
+    }
+    if (!pending && RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Auto Update\\RebootRequired", 0, KEY_READ, &rk) == ERROR_SUCCESS) {
+      pending = 1;
+      RegCloseKey(rk);
+    }
+    o->pending_reboot_known = 1;
+    o->pending_reboot = pending;
+
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\Packages", 0, KEY_READ, &rk) == ERROR_SUCCESS) {
+      DWORD idx = 0;
+      wchar_t name_buf[512];
+      while (o->hotfix_count < EDR_HP_MAX_HOTFIXES) {
+        DWORD nlen = (DWORD)(sizeof(name_buf) / sizeof(name_buf[0]));
+        if (RegEnumKeyExW(rk, idx++, name_buf, &nlen, NULL, NULL, NULL, NULL) != ERROR_SUCCESS) break;
+        char utf8[512];
+        hp_utf8_wide(name_buf, utf8, sizeof(utf8));
+        const char *kb = strstr(utf8, "KB");
+        if (!kb) continue;
+        size_t kl = 2;
+        while (isdigit((unsigned char)kb[kl]) && kl < 24) kl++;
+        if (kl < 7) continue;
+        char kbid[32];
+        snprintf(kbid, sizeof(kbid), "%.*s", (int)kl, kb);
+        int dup = 0;
+        for (size_t i = 0; i < o->hotfix_count; i++) {
+          if (strcmp(o->hotfixes[i].id, kbid) == 0) { dup = 1; break; }
+        }
+        if (dup) continue;
+        EdrHostHotfixSnap *hf = &o->hotfixes[o->hotfix_count++];
+        snprintf(hf->id, sizeof(hf->id), "%s", kbid);
+        snprintf(hf->description, sizeof(hf->description), "%s", "CBS Package");
+      }
+      RegCloseKey(rk);
+    }
+  }
 }
 
 #elif defined(__linux__)
@@ -679,6 +806,108 @@ static void hp_collect_linux(EdrHostProfileSnap *o) {
   }
 
   hp_collect_linux_domain(o);
+
+  /* Extended: Mounted real filesystems */
+  {
+    FILE *mf = fopen("/proc/mounts", "r");
+    if (mf) {
+      char line[1024];
+      while (fgets(line, sizeof(line), mf) && o->disk_count < EDR_HP_MAX_DISKS) {
+        char dev[256], mnt[256], fst[64];
+        if (sscanf(line, "%255s %255s %63s", dev, mnt, fst) != 3) continue;
+        if (strncmp(dev, "/dev/", 5) != 0) continue;
+        if (strcmp(fst, "squashfs") == 0 || strcmp(fst, "tmpfs") == 0 || strcmp(fst, "devtmpfs") == 0 ||
+            strcmp(fst, "overlay") == 0 || strcmp(fst, "iso9660") == 0) continue;
+        int dup = 0;
+        for (size_t i = 0; i < o->disk_count; i++) {
+          if (strcmp(o->disks[i].mount, mnt) == 0) { dup = 1; break; }
+        }
+        if (dup) continue;
+        struct statvfs st;
+        if (statvfs(mnt, &st) != 0 || st.f_blocks == 0) continue;
+        EdrHostDiskSnap *dk = &o->disks[o->disk_count++];
+        snprintf(dk->mount, sizeof(dk->mount), "%s", mnt);
+        snprintf(dk->device, sizeof(dk->device), "%s", dev);
+        snprintf(dk->fs_type, sizeof(dk->fs_type), "%s", fst);
+        uint64_t total_bytes = (uint64_t)st.f_blocks * (uint64_t)st.f_frsize;
+        uint64_t free_bytes = (uint64_t)st.f_bavail * (uint64_t)st.f_frsize;
+        dk->total_mb = total_bytes / (1024ULL * 1024ULL);
+        dk->free_mb = free_bytes / (1024ULL * 1024ULL);
+        if (dk->total_mb > 0 && dk->free_mb <= dk->total_mb) {
+          dk->used_percent = (double)(dk->total_mb - dk->free_mb) * 100.0 / (double)dk->total_mb;
+        }
+        snprintf(dk->smart_health, sizeof(dk->smart_health), "%s", "unsupported");
+      }
+      fclose(mf);
+    }
+  }
+
+  /* Extended: Network interfaces + default route gateway */
+  {
+    char default_gw[48], default_if[64];
+    default_gw[0] = '\0';
+    default_if[0] = '\0';
+    FILE *rf = fopen("/proc/net/route", "r");
+    if (rf) {
+      char rline[512];
+      if (fgets(rline, sizeof(rline), rf)) {
+        while (fgets(rline, sizeof(rline), rf)) {
+          char ifn[64];
+          unsigned long dest = 0, gw = 0;
+          if (sscanf(rline, "%63s %lx %lx", ifn, &dest, &gw) == 3 && dest == 0 && gw != 0) {
+            struct in_addr ina;
+            ina.s_addr = (in_addr_t)gw;
+            inet_ntop(AF_INET, &ina, default_gw, (socklen_t)sizeof(default_gw));
+            snprintf(default_if, sizeof(default_if), "%s", ifn);
+            break;
+          }
+        }
+      }
+      fclose(rf);
+    }
+    struct ifaddrs *ifa = NULL;
+    if (getifaddrs(&ifa) == 0 && ifa) {
+      for (struct ifaddrs *it = ifa; it; it = it->ifa_next) {
+        if (!it->ifa_name || strcmp(it->ifa_name, "lo") == 0) continue;
+        size_t pos = o->nic_count;
+        for (size_t i = 0; i < o->nic_count; i++) {
+          if (strcmp(o->nics[i].name, it->ifa_name) == 0) { pos = i; break; }
+        }
+        if (pos == o->nic_count) {
+          if (o->nic_count >= EDR_HP_MAX_NICS) continue;
+          EdrHostNicSnap *nic = &o->nics[o->nic_count++];
+          snprintf(nic->name, sizeof(nic->name), "%s", it->ifa_name);
+          nic->up = (it->ifa_flags & IFF_UP) && (it->ifa_flags & IFF_RUNNING) ? 1 : 0;
+          char spath[160], sbuf[64];
+          snprintf(spath, sizeof(spath), "/sys/class/net/%s/address", it->ifa_name);
+          if (hp_read_file(spath, sbuf, sizeof(sbuf)) == 0) {
+            hp_trim_both(sbuf);
+            snprintf(nic->mac, sizeof(nic->mac), "%s", sbuf);
+          }
+          snprintf(spath, sizeof(spath), "/sys/class/net/%s/speed", it->ifa_name);
+          if (hp_read_file(spath, sbuf, sizeof(sbuf)) == 0) {
+            long spd = strtol(sbuf, NULL, 10);
+            if (spd > 0) nic->link_speed_mbps = (uint64_t)spd;
+          }
+          if (default_if[0] && strcmp(default_if, it->ifa_name) == 0 && default_gw[0]) {
+            snprintf(nic->gateway, sizeof(nic->gateway), "%s", default_gw);
+          }
+        }
+        if (it->ifa_addr && it->ifa_addr->sa_family == AF_INET && !o->nics[pos].ipv4[0]) {
+          struct sockaddr_in *s4 = (struct sockaddr_in *)it->ifa_addr;
+          inet_ntop(AF_INET, &s4->sin_addr, o->nics[pos].ipv4, (socklen_t)sizeof(o->nics[pos].ipv4));
+        } else if (it->ifa_addr && it->ifa_addr->sa_family == AF_INET6 && !o->nics[pos].ipv6[0]) {
+          struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)it->ifa_addr;
+          inet_ntop(AF_INET6, &s6->sin6_addr, o->nics[pos].ipv6, (socklen_t)sizeof(o->nics[pos].ipv6));
+        }
+      }
+      freeifaddrs(ifa);
+    }
+  }
+
+  /* Extended: Pending reboot flag */
+  o->pending_reboot_known = 1;
+  o->pending_reboot = (access("/var/run/reboot-required", F_OK) == 0) ? 1 : 0;
 }
 
 #else
@@ -748,5 +977,51 @@ void edr_host_profile_write_json(FILE *f, const EdrHostProfileSnap *s) {
   fprintf(f, ",\"dcName\":"); hp_json_escape(f, s->dc_name);
   fprintf(f, ",\"isDomainController\":%s", s->is_domain_controller ? "true" : "false");
   fprintf(f, ",\"source\":"); hp_json_escape(f, s->domain_source);
-  fprintf(f, "}}");
+  fprintf(f, "}");
+  if (s->disk_count > 0) {
+    fprintf(f, ",\"disks\":[");
+    for (size_t i = 0; i < s->disk_count; i++) {
+      const EdrHostDiskSnap *dk = &s->disks[i];
+      if (i > 0) fputc(',', f);
+      fprintf(f, "{\"mount\":"); hp_json_escape(f, dk->mount);
+      if (dk->device[0]) { fprintf(f, ",\"device\":"); hp_json_escape(f, dk->device); }
+      if (dk->fs_type[0]) { fprintf(f, ",\"fsType\":"); hp_json_escape(f, dk->fs_type); }
+      fprintf(f, ",\"totalMb\":%llu,\"freeMb\":%llu,\"usedPercent\":%.1f",
+              (unsigned long long)dk->total_mb, (unsigned long long)dk->free_mb, dk->used_percent);
+      if (dk->smart_health[0]) { fprintf(f, ",\"smartHealth\":"); hp_json_escape(f, dk->smart_health); }
+      fputc('}', f);
+    }
+    fputc(']', f);
+  }
+  if (s->nic_count > 0) {
+    fprintf(f, ",\"networkInterfaces\":[");
+    for (size_t i = 0; i < s->nic_count; i++) {
+      const EdrHostNicSnap *nic = &s->nics[i];
+      if (i > 0) fputc(',', f);
+      fprintf(f, "{\"name\":"); hp_json_escape(f, nic->name);
+      if (nic->mac[0]) { fprintf(f, ",\"mac\":"); hp_json_escape(f, nic->mac); }
+      if (nic->ipv4[0]) { fprintf(f, ",\"ipv4\":"); hp_json_escape(f, nic->ipv4); }
+      if (nic->ipv6[0]) { fprintf(f, ",\"ipv6\":"); hp_json_escape(f, nic->ipv6); }
+      if (nic->gateway[0]) { fprintf(f, ",\"gateway\":"); hp_json_escape(f, nic->gateway); }
+      if (nic->link_speed_mbps > 0) fprintf(f, ",\"linkSpeedMbps\":%llu", (unsigned long long)nic->link_speed_mbps);
+      fprintf(f, ",\"up\":%s}", nic->up ? "true" : "false");
+    }
+    fputc(']', f);
+  }
+  if (s->hotfix_count > 0) {
+    fprintf(f, ",\"hotfixes\":[");
+    for (size_t i = 0; i < s->hotfix_count; i++) {
+      const EdrHostHotfixSnap *hf = &s->hotfixes[i];
+      if (i > 0) fputc(',', f);
+      fprintf(f, "{\"id\":"); hp_json_escape(f, hf->id);
+      if (hf->description[0]) { fprintf(f, ",\"description\":"); hp_json_escape(f, hf->description); }
+      if (hf->installed_on[0]) { fprintf(f, ",\"installedOn\":"); hp_json_escape(f, hf->installed_on); }
+      fputc('}', f);
+    }
+    fputc(']', f);
+  }
+  if (s->pending_reboot_known) {
+    fprintf(f, ",\"pendingReboot\":%s", s->pending_reboot ? "true" : "false");
+  }
+  fputc('}', f);
 }

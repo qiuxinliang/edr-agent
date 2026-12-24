@@ -9,6 +9,36 @@
 extern "C" {
 #endif
 
+#define EDR_HP_MAX_DISKS 16
+#define EDR_HP_MAX_NICS 16
+#define EDR_HP_MAX_HOTFIXES 32
+
+typedef struct {
+  char mount[128];
+  char device[128];
+  char fs_type[32];
+  uint64_t total_mb;
+  uint64_t free_mb;
+  double used_percent;
+  char smart_health[24]; /* healthy | warning | failing | unsupported */
+} EdrHostDiskSnap;
+
+typedef struct {
+  char name[64];
+  char mac[24];
+  char ipv4[48];
+  char ipv6[64];
+  char gateway[48];
+  uint64_t link_speed_mbps;
+  int up;
+} EdrHostNicSnap;
+
+typedef struct {
+  char id[32];
+  char description[96];
+  char installed_on[32];
+} EdrHostHotfixSnap;
+
 typedef struct {
   /* OS */
   char os_family[24];
@@ -46,6 +76,16 @@ typedef struct {
   char dc_name[192];
   int is_domain_controller;
   char domain_source[32]; /* netapi | sssd | krb5 | none */
+
+  /* Extended inventory (optional for older readers) */
+  EdrHostDiskSnap disks[EDR_HP_MAX_DISKS];
+  size_t disk_count;
+  EdrHostNicSnap nics[EDR_HP_MAX_NICS];
+  size_t nic_count;
+  EdrHostHotfixSnap hotfixes[EDR_HP_MAX_HOTFIXES];
+  size_t hotfix_count;
+  int pending_reboot_known;
+  int pending_reboot;
 } EdrHostProfileSnap;
 
 void edr_host_profile_snap_collect(EdrHostProfileSnap *out);
