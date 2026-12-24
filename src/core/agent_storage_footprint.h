@@ -186,6 +186,38 @@ static inline void edr_footprint_dir_bytes(const char *dir, const char *const *e
               &entries, max_entries, out_bytes, out_truncated);
 }
 
+static inline uint64_t edr_fp_file_bytes_nosym(const char *path) {
+  if (!path || !path[0]) return 0u;
+#ifdef _WIN32
+  wchar_t wpath[1024];
+  if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wpath, 1024)) return 0u;
+  WIN32_FILE_ATTRIBUTE_DATA fad;
+  if (!GetFileAttributesExW(wpath, GetFileExInfoStandard, &fad)) return 0u;
+  if (fad.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) return 0u;
+  return ((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow;
+#else
+  struct stat st;
+  if (lstat(path, &st) != 0) return 0u;
+  if (!S_ISREG(st.st_mode) || st.st_size <= 0) return 0u;
+  return (uint64_t)st.st_size;
+#endif
+}
+
+/* Sums a SQLite DB file and its sidecars (-wal, -shm, -journal, .lock). */
+static inline uint64_t edr_fp_db_family_bytes(const char *db_path) {
+  static const char *const kSuffixes[] = { "", "-wal", "-shm", "-journal", ".lock" };
+  if (!db_path || !db_path[0]) return 0u;
+  uint64_t total = 0u;
+  for (size_t i = 0u; i < sizeof(kSuffixes) / sizeof(kSuffixes[0]); ++i) {
+    char p[1024];
+    int n = snprintf(p, sizeof(p), "%s%s", db_path, kSuffixes[i]);
+    if (n > 0 && (size_t)n < sizeof(p)) {
+      total += edr_fp_file_bytes_nosym(p);
+    }
+  }
+  return total;
+}
+
 static inline void edr_agent_storage_footprint_get(const EdrConfig *cfg, uint64_t now_mono_ms,
                                                    int force_refresh,
                                                    EdrAgentStorageFootprint *out) {
@@ -225,21 +257,39 @@ static inline void edr_agent_storage_footprint_get(const EdrConfig *cfg, uint64_
     char ev_dir[512], q_dir[512], logs_dir[512];
     const char *ev_path = getenv("EDR_EVIDENCE_CACHE_PATH");
     if (!ev_path || !ev_path[0]) ev_path = cfg->offline.evidence_cache_path;
+    const char *q_path = cfg->offline.queue_db_path;
     edr_fp_parent_dir(ev_path, ev_dir, sizeof(ev_dir));
-    edr_fp_parent_dir(cfg->offline.queue_db_path, q_dir, sizeof(q_dir));
+    edr_fp_parent_dir(q_path, q_dir, sizeof(q_dir));
     strncpy(logs_dir, cfg->logging.log_dir, sizeof(logs_dir) - 1u);
     logs_dir[sizeof(logs_dir) - 1u] = '\0';
 
     uint8_t trunc = 0u;
-    edr_footprint_dir_bytes(ev_dir, NULL, 0u, EDR_FOOTPRINT_MAX_DEPTH,
-                            EDR_FOOTPRINT_MAX_ENTRIES, &fp.evidence_bytes, &trunc);
-    fp.truncated |= trunc;
+    const int shared_ev_q_dir = (ev_dir[0] && q_dir[0] && edr_fp_path_eq(ev_dir, q_dir));
+    if (shared_ev_q_dir) {
+      /* Flat layout (e.g. Linux /var/lib/edr): attribute SQLite families directly
+       * and exclude logs_dir so logs are never double-counted into evidence_bytes. */
+      fp.evidence_bytes = edr_fp_db_family_bytes(ev_path);
+      fp.queue_bytes = edr_fp_db_family_bytes(q_path);
 
-    const char *q_excl[1] = { ev_dir };
-    if (q_dir[0] && !edr_fp_path_eq(q_dir, ev_dir)) {
-      edr_footprint_dir_bytes(q_dir, q_excl, 1u, EDR_FOOTPRINT_MAX_DEPTH,
-                              EDR_FOOTPRINT_MAX_ENTRIES, &fp.queue_bytes, &trunc);
+      uint64_t shared_dir_bytes = 0u;
+      const char *ev_excl[1] = { logs_dir };
+      edr_footprint_dir_bytes(ev_dir, ev_excl, 1u, EDR_FOOTPRINT_MAX_DEPTH,
+                              EDR_FOOTPRINT_MAX_ENTRIES, &shared_dir_bytes, &trunc);
       fp.truncated |= trunc;
+      uint64_t attributed = fp.evidence_bytes + fp.queue_bytes;
+      fp.program_data_other_bytes = shared_dir_bytes > attributed ? (shared_dir_bytes - attributed) : 0u;
+    } else {
+      const char *ev_excl[2] = { q_dir, logs_dir };
+      edr_footprint_dir_bytes(ev_dir, ev_excl, 2u, EDR_FOOTPRINT_MAX_DEPTH,
+                              EDR_FOOTPRINT_MAX_ENTRIES, &fp.evidence_bytes, &trunc);
+      fp.truncated |= trunc;
+
+      const char *q_excl[2] = { ev_dir, logs_dir };
+      if (q_dir[0]) {
+        edr_footprint_dir_bytes(q_dir, q_excl, 2u, EDR_FOOTPRINT_MAX_DEPTH,
+                                EDR_FOOTPRINT_MAX_ENTRIES, &fp.queue_bytes, &trunc);
+        fp.truncated |= trunc;
+      }
     }
 
     const char *l_excl[2] = { ev_dir, q_dir };
@@ -259,12 +309,12 @@ static inline void edr_agent_storage_footprint_get(const EdrConfig *cfg, uint64_
     }
     const char *pd_excl[3] = { ev_dir, q_dir, logs_dir };
     if (!edr_fp_is_excluded(pd_dir, pd_excl, 3u)) {
+      uint64_t pd_other = 0u;
       edr_footprint_dir_bytes(pd_dir, pd_excl, 3u, EDR_FOOTPRINT_MAX_DEPTH,
-                              EDR_FOOTPRINT_MAX_ENTRIES, &fp.program_data_other_bytes, &trunc);
+                              EDR_FOOTPRINT_MAX_ENTRIES, &pd_other, &trunc);
+      fp.program_data_other_bytes += pd_other;
       fp.truncated |= trunc;
     }
-#else
-    fp.program_data_other_bytes = 0u;
 #endif
   }
 

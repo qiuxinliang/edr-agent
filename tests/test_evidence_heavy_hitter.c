@@ -139,6 +139,63 @@ static void test_footprint_exclusion_and_symlink(void) {
   rmdir(sub);
   rmdir(root);
 }
+
+static void write_bytes_file(const char *path, size_t n) {
+  FILE *f = fopen(path, "wb");
+  assert(f != NULL);
+  for (size_t i = 0; i < n; ++i) assert(fputc('X', f) != EOF);
+  fclose(f);
+}
+
+static void test_footprint_flat_linux_layout_no_double_count(void) {
+  char root[] = "/tmp/edr-fp-flat-XXXXXX";
+  assert(mkdtemp(root) != NULL);
+
+  char logs_dir[512], ev_db[600], ev_wal[600], q_db[600], q_wal[600], other[600], logf[600];
+  snprintf(logs_dir, sizeof(logs_dir), "%s/logs", root);
+  assert(mkdir(logs_dir, 0700) == 0);
+  snprintf(ev_db, sizeof(ev_db), "%s/evidence.db", root);
+  snprintf(ev_wal, sizeof(ev_wal), "%s/evidence.db-wal", root);
+  snprintf(q_db, sizeof(q_db), "%s/queue.db", root);
+  snprintf(q_wal, sizeof(q_wal), "%s/queue.db-wal", root);
+  snprintf(other, sizeof(other), "%s/local_baseline.db", root);
+  snprintf(logf, sizeof(logf), "%s/agent.log", logs_dir);
+
+  write_bytes_file(ev_db, 100);
+  write_bytes_file(ev_wal, 20);
+  write_bytes_file(q_db, 40);
+  write_bytes_file(q_wal, 10);
+  write_bytes_file(other, 30);
+  write_bytes_file(logf, 500);
+
+  EdrConfig cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  snprintf(cfg.offline.evidence_cache_path, sizeof(cfg.offline.evidence_cache_path), "%s", ev_db);
+  snprintf(cfg.offline.queue_db_path, sizeof(cfg.offline.queue_db_path), "%s", q_db);
+  snprintf(cfg.logging.log_dir, sizeof(cfg.logging.log_dir), "%s", logs_dir);
+
+  const char *prev_env = getenv("EDR_EVIDENCE_CACHE_PATH");
+  unsetenv("EDR_EVIDENCE_CACHE_PATH");
+  EdrAgentStorageFootprint fp;
+  edr_agent_storage_footprint_get(&cfg, 1000u, 1, &fp);
+  if (prev_env) setenv("EDR_EVIDENCE_CACHE_PATH", prev_env, 1);
+
+  assert(fp.evidence_bytes == 120u);
+  assert(fp.queue_bytes == 50u);
+  assert(fp.logs_bytes == 500u);
+  assert(fp.program_data_other_bytes == 30u);
+  assert(fp.total_bytes == 700u);
+  assert(fp.truncated == 0u);
+
+  unlink(logf);
+  unlink(other);
+  unlink(q_wal);
+  unlink(q_db);
+  unlink(ev_wal);
+  unlink(ev_db);
+  rmdir(logs_dir);
+  rmdir(root);
+}
 #endif
 
 int main(void) {
@@ -146,6 +203,7 @@ int main(void) {
   test_space_saving_and_summary();
 #ifndef _WIN32
   test_footprint_exclusion_and_symlink();
+  test_footprint_flat_linux_layout_no_double_count();
 #endif
   puts("evidence_heavy_hitter ok");
   return 0;
