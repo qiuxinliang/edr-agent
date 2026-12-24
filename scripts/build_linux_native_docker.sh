@@ -14,6 +14,7 @@
 #   EDR_PCRE2_VCPKG_ROOT    Agent 锁定 baseline 的干净 vcpkg checkout；生产
 #                           matcher 仅从该源码构建，不能使用 apt 的 PCRE2
 #   EDR_RUN_CTEST           设为 1 时在构建后执行 ctest；测试失败会使构建失败
+#   EDR_AGENT_VERSION       可选；非空时通过 -DEDR_AGENT_VERSION_STRING 透传给 CMake
 #   http_proxy / https_proxy  传入容器（宿主机已设时自动 -e）
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -66,6 +67,7 @@ if [[ -n "${HTTPS_PROXY:-}" ]]; then PROXY_ARGS+=(-e "HTTPS_PROXY=${HTTPS_PROXY}
 "$ENGINE" run --rm \
   ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} \
   -e "EDR_RUN_CTEST=${EDR_RUN_CTEST:-0}" \
+  -e "EDR_AGENT_VERSION=${EDR_AGENT_VERSION:-}" \
   ${EXTRA} \
   -v "$ROOT:/work:ro" \
   -v "$BUILD_DIR:/build" \
@@ -126,6 +128,11 @@ if [[ "${EDR_RUN_CTEST:-0}" == "1" ]]; then
   BUILD_TESTS=ON
 fi
 
+CMAKE_VERSION_ARGS=()
+if [[ -n "${EDR_AGENT_VERSION:-}" ]]; then
+  CMAKE_VERSION_ARGS+=("-DEDR_AGENT_VERSION_STRING=${EDR_AGENT_VERSION}")
+fi
+
 cmake -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DEDR_WITH_LINUX_FILE_WRITE=ON \
   -DEDR_REQUIRE_PCRE2=ON \
@@ -134,6 +141,7 @@ cmake -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   "-DEDR_BUILD_TESTS=$BUILD_TESTS" \
   "-DEDR_PCRE2_PRODUCER_TARGET=$PCRE2_TARGET" \
   "-DEDR_PCRE2_VCPKG_ROOT=/tmp/edr-pcre2-vcpkg" \
+  ${CMAKE_VERSION_ARGS[@]+"${CMAKE_VERSION_ARGS[@]}"} \
   -S /work 2>&1 | tee /build/configure.log
 if [[ "${EDR_RUN_CTEST:-0}" == "1" ]]; then
   # Build the default target graph so every registered CTest executable exists.
