@@ -418,10 +418,48 @@ static int edr_windows_install(const EdrWindowsInstallOptions *opt) {
     return 0;
   }
 
+  char worker_exe[MAX_PATH];
+  if (edr_win_find_packaged_file(worker_exe, sizeof(worker_exe), exe_dir,
+                                 "FDSecurityInstallerWorker.exe")) {
+    cmd[0] = '\0';
+    if (!edr_win_cmd_append_arg(cmd, sizeof(cmd), worker_exe) ||
+        !edr_win_append_named_arg(cmd, sizeof(cmd), "--stage", "install-service") ||
+        !edr_win_append_named_arg(cmd, sizeof(cmd), "--install-dir", install_dir) ||
+        !edr_win_append_named_arg(cmd, sizeof(cmd), "--exe", exe_path) ||
+        !edr_win_append_named_arg(cmd, sizeof(cmd), "--config", output) ||
+        !edr_win_append_named_arg(cmd, sizeof(cmd), "--service-name", g_service_name)) {
+      fprintf(stderr, "[install] native installer worker command line too long\n");
+      return 1;
+    }
+    if (opt->enable_response_actions &&
+        !edr_win_cmd_append_arg(cmd, sizeof(cmd), "--enable-response-actions")) {
+      return 1;
+    }
+    fprintf(stderr, "[install] installing Windows service %s via native worker\n", g_service_name);
+    rc = edr_win_run_and_wait(cmd, exe_dir);
+    if (rc != 0) {
+      fprintf(stderr, "[install] FDSecurityInstallerWorker.exe install-service failed: %d\n", rc);
+      return rc;
+    }
+    cmd[0] = '\0';
+    if (!edr_win_cmd_append_arg(cmd, sizeof(cmd), worker_exe) ||
+        !edr_win_append_named_arg(cmd, sizeof(cmd), "--stage", "start-service") ||
+        !edr_win_append_named_arg(cmd, sizeof(cmd), "--install-dir", install_dir) ||
+        !edr_win_append_named_arg(cmd, sizeof(cmd), "--service-name", g_service_name)) {
+      fprintf(stderr, "[install] native start-service command line too long\n");
+      return 1;
+    }
+    rc = edr_win_run_and_wait(cmd, exe_dir);
+    if (rc != 0) {
+      fprintf(stderr, "[install] FDSecurityInstallerWorker.exe start-service failed: %d\n", rc);
+    }
+    return rc;
+  }
+
   if (!edr_win_find_packaged_file(service_script, sizeof(service_script), exe_dir,
                                   "windows_service_install.ps1")) {
     fprintf(stderr,
-            "[install] windows_service_install.ps1 not found beside FDSensor.exe or under scripts\\\n");
+            "[install] neither FDSecurityInstallerWorker.exe nor windows_service_install.ps1 found beside FDSensor.exe\n");
     return 1;
   }
   cmd[0] = '\0';

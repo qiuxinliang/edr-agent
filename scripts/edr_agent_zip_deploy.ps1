@@ -154,9 +154,77 @@ if ($RuntimeMode -eq "service") { $args += "--install-service" }
 if ($RuntimeMode -eq "autorun") { $args += "--install-autorun" }
 if ($EnableResponseActions) { $args += "--enable-response-actions" }
 
+function ConvertTo-Win32QuotedArg {
+  param([AllowEmptyString()][string]$Value)
+  if ($null -eq $Value -or $Value.Length -eq 0) {
+    return '""'
+  }
+  if ($Value -notmatch '[\s"]') {
+    return $Value
+  }
+  $sb = New-Object System.Text.StringBuilder
+  [void]$sb.Append('"')
+  $backslashes = 0
+  foreach ($ch in $Value.ToCharArray()) {
+    if ($ch -eq '\') {
+      $backslashes++
+    } elseif ($ch -eq '"') {
+      [void]$sb.Append('\', $backslashes * 2 + 1)
+      [void]$sb.Append('"')
+      $backslashes = 0
+    } else {
+      if ($backslashes -gt 0) {
+        [void]$sb.Append('\', $backslashes)
+        $backslashes = 0
+      }
+      [void]$sb.Append($ch)
+    }
+  }
+  if ($backslashes -gt 0) {
+    [void]$sb.Append('\', $backslashes * 2)
+  }
+  [void]$sb.Append('"')
+  return $sb.ToString()
+}
+
+function Invoke-NativeExe {
+  param(
+    [Parameter(Mandatory = $true)]
+    [string]$FilePath,
+    [string[]]$Arguments = @(),
+    [string]$WorkingDirectory = ""
+  )
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $FilePath
+  $psi.Arguments = (($Arguments | ForEach-Object { ConvertTo-Win32QuotedArg $_ }) -join ' ')
+  $psi.UseShellExecute = $false
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $psi.CreateNoWindow = $true
+  if ($WorkingDirectory -and (Test-Path -LiteralPath $WorkingDirectory)) {
+    $psi.WorkingDirectory = $WorkingDirectory
+  }
+  $proc = New-Object System.Diagnostics.Process
+  $proc.StartInfo = $psi
+  try {
+    if (-not $proc.Start()) {
+      throw "Failed to start process: $FilePath"
+    }
+    $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+    $stderrTask = $proc.StandardError.ReadToEndAsync()
+    $proc.WaitForExit()
+    $stdout = $stdoutTask.GetAwaiter().GetResult()
+    $stderr = $stderrTask.GetAwaiter().GetResult()
+    if ($stdout) { Write-Host $stdout.TrimEnd("`r", "`n") }
+    if ($stderr) { Write-Host $stderr.TrimEnd("`r", "`n") }
+    return [int]$proc.ExitCode
+  } finally {
+    $proc.Dispose()
+  }
+}
+
 Write-Host "Running FDSensor.exe --install (token redacted)"
-& $exe @args
-$rc = $LASTEXITCODE
+$rc = Invoke-NativeExe -FilePath $exe -Arguments $args -WorkingDirectory $InstallDir
 Write-DeployReport -InstallDir $InstallDir -Report ([ordered]@{
   created_at = (Get-Date).ToUniversalTime().ToString("o")
   api_base = $ApiBase

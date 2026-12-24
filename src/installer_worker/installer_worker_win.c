@@ -1014,7 +1014,7 @@ static int stage_validate_config(const wchar_t *install_dir, const wchar_t *exe_
 
 static int stage_install_service(const wchar_t *install_dir, const wchar_t *exe_path, const wchar_t *config_path,
                                  const wchar_t *service_name, const wchar_t *display_name,
-                                 const wchar_t *log_path) {
+                                 int enable_response_actions, const wchar_t *log_path) {
   append_log_utf8(log_path, L"stage=install-service begin");
   if (!file_exists(exe_path)) {
     log_msg(log_path, L"exe_missing path=", exe_path);
@@ -1028,6 +1028,10 @@ static int stage_install_service(const wchar_t *install_dir, const wchar_t *exe_
   int acl_rc = stage_harden_acl(install_dir, log_path);
   if (acl_rc != 0) return acl_rc;
   set_runtime_env(install_dir, config_path, log_path);
+  if (enable_response_actions) {
+    set_machine_env(L"EDR_CMD_ENABLED", L"1", log_path);
+    broadcast_env_changed();
+  }
   delete_service_by_name(L"EdrAgent", log_path);
 
   wchar_t qexe[MAX_PATH * 2], qcfg[MAX_PATH * 2], qsvc[256], bin_path[4096];
@@ -1686,7 +1690,8 @@ int main(void) {
   } else if (_wcsicmp(stage, L"harden-acl") == 0) {
     rc = stage_harden_acl(install_dir, log_path);
   } else if (_wcsicmp(stage, L"install-service") == 0) {
-    rc = stage_install_service(install_dir, exe_path, config_path, svc, display, log_path);
+    rc = stage_install_service(install_dir, exe_path, config_path, svc, display,
+                               has_flag(argc, argv, L"--enable-response-actions"), log_path);
   } else if (_wcsicmp(stage, L"install-autorun") == 0) {
     rc = stage_install_autorun(install_dir, exe_path, config_path, log_path);
   } else if (_wcsicmp(stage, L"start-autorun") == 0) {

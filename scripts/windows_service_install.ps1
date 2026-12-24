@@ -51,13 +51,95 @@ function Remove-MachineEnv([string]$Name) {
   [Environment]::SetEnvironmentVariable($Name, $null, "Machine")
 }
 
+function ConvertTo-Win32QuotedArg {
+  param([AllowEmptyString()][string]$Value)
+  if ($null -eq $Value -or $Value.Length -eq 0) {
+    return '""'
+  }
+  if ($Value -notmatch '[\s"]') {
+    return $Value
+  }
+  $sb = New-Object System.Text.StringBuilder
+  [void]$sb.Append('"')
+  $backslashes = 0
+  foreach ($ch in $Value.ToCharArray()) {
+    if ($ch -eq '\') {
+      $backslashes++
+    } elseif ($ch -eq '"') {
+      [void]$sb.Append('\', $backslashes * 2 + 1)
+      [void]$sb.Append('"')
+      $backslashes = 0
+    } else {
+      if ($backslashes -gt 0) {
+        [void]$sb.Append('\', $backslashes)
+        $backslashes = 0
+      }
+      [void]$sb.Append($ch)
+    }
+  }
+  if ($backslashes -gt 0) {
+    [void]$sb.Append('\', $backslashes * 2)
+  }
+  [void]$sb.Append('"')
+  return $sb.ToString()
+}
+
+function Invoke-NativeExe {
+  param(
+    [Parameter(Mandatory = $true)]
+    [string]$FilePath,
+    [string[]]$Arguments = @(),
+    [string]$WorkingDirectory = ""
+  )
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $FilePath
+  $psi.Arguments = (($Arguments | ForEach-Object { ConvertTo-Win32QuotedArg $_ }) -join ' ')
+  $psi.UseShellExecute = $false
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $psi.CreateNoWindow = $true
+  if ($WorkingDirectory -and (Test-Path -LiteralPath $WorkingDirectory)) {
+    $psi.WorkingDirectory = $WorkingDirectory
+  }
+  $proc = New-Object System.Diagnostics.Process
+  $proc.StartInfo = $psi
+  try {
+    if (-not $proc.Start()) {
+      throw "Failed to start process: $FilePath"
+    }
+    $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+    $stderrTask = $proc.StandardError.ReadToEndAsync()
+    $proc.WaitForExit()
+    $stdout = $stdoutTask.GetAwaiter().GetResult()
+    $stderr = $stderrTask.GetAwaiter().GetResult()
+    if ($stdout) { Write-Host $stdout.TrimEnd("`r", "`n") }
+    if ($stderr) { Write-Host $stderr.TrimEnd("`r", "`n") }
+    return [int]$proc.ExitCode
+  } finally {
+    $proc.Dispose()
+  }
+}
+
+function Find-InstallerWorkerExe {
+  $candidates = @(
+    (Join-Path $InstallDir "FDSecurityInstallerWorker.exe"),
+    (Join-Path $PSScriptRoot "FDSecurityInstallerWorker.exe"),
+    (Join-Path (Split-Path -Parent $ExePath) "FDSecurityInstallerWorker.exe")
+  )
+  foreach ($c in $candidates) {
+    if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) {
+      return $c
+    }
+  }
+  return ""
+}
+
 function Invoke-ServiceControl {
   param(
     [Parameter(Mandatory = $true)]
     [string[]]$Arguments
   )
-  & sc.exe @Arguments | Out-Host
-  $exitCode = $LASTEXITCODE
+  $exitCode = Invoke-NativeExe -FilePath "sc.exe" -Arguments $Arguments
   if ($exitCode -ne 0) {
     throw "sc.exe $($Arguments[0]) failed with exit code $exitCode"
   }
@@ -208,6 +290,45 @@ function Install-AgentService {
   }
 
   Invoke-AgentPreflight
+
+  $workerExe = Find-InstallerWorkerExe
+  if ($workerExe -and ($Account -ieq "LocalSystem" -or -not $Account)) {
+    Write-Host "Using native installer worker for service install: $workerExe"
+    if ($PlatformBaseUrl) {
+      $base = $PlatformBaseUrl.TrimEnd('/')
+      $arch = Get-FDWindowsArch
+      Set-MachineEnv "EDR_FORENSIC_ADAPTER_MANIFEST_URL" "$base/api/v1/agent/forensic-collector/manifest?kind=adapter&os=windows&arch=$arch"
+      Set-MachineEnv "EDR_FORENSIC_COLLECTOR_MANIFEST_URL" "$base/api/v1/agent/forensic-collector/manifest?kind=velociraptor&os=windows&arch=$arch"
+    }
+    $workerArgs = @(
+      "--stage", "install-service",
+      "--install-dir", $InstallDir,
+      "--exe", $ExePath,
+      "--config", $ConfigPath,
+      "--service-name", $ServiceName,
+      "--display-name", $DisplayName
+    )
+    if ($EnableResponseActions) {
+      $workerArgs += "--enable-response-actions"
+    }
+    $workerRc = Invoke-NativeExe -FilePath $workerExe -Arguments $workerArgs -WorkingDirectory $InstallDir
+    if ($workerRc -ne 0) {
+      throw "FDSecurityInstallerWorker.exe install-service failed with exit code $workerRc"
+    }
+    if (-not $NoStart) {
+      $startRc = Invoke-NativeExe -FilePath $workerExe -Arguments @(
+        "--stage", "start-service",
+        "--install-dir", $InstallDir,
+        "--service-name", $ServiceName
+      ) -WorkingDirectory $InstallDir
+      if ($startRc -ne 0) {
+        throw "FDSecurityInstallerWorker.exe start-service failed with exit code $startRc"
+      }
+    }
+    Get-Service -Name $ServiceName
+    return
+  }
+
   Set-AgentAcl
 
   $hook = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$InstallDir\windows_isolate_host.ps1`" -Action Enable"
