@@ -218,6 +218,26 @@ static inline uint64_t edr_fp_db_family_bytes(const char *db_path) {
   return total;
 }
 
+static inline void edr_fp_canonical_dir(const char *path, char *out, size_t cap) {
+  if (!out || cap == 0u) return;
+  out[0] = '\0';
+  if (!path || !path[0]) return;
+#ifndef _WIN32
+  char resolved[1024];
+  if (realpath(path, resolved) != NULL) {
+    size_t n = strlen(resolved);
+    if (n >= cap) n = cap - 1u;
+    memcpy(out, resolved, n);
+    out[n] = '\0';
+    return;
+  }
+#endif
+  size_t n = strlen(path);
+  if (n >= cap) n = cap - 1u;
+  memcpy(out, path, n);
+  out[n] = '\0';
+}
+
 static inline void edr_agent_storage_footprint_get(const EdrConfig *cfg, uint64_t now_mono_ms,
                                                    int force_refresh,
                                                    EdrAgentStorageFootprint *out) {
@@ -254,14 +274,17 @@ static inline void edr_agent_storage_footprint_get(const EdrConfig *cfg, uint64_
   EdrAgentStorageFootprint fp;
   memset(&fp, 0, sizeof(fp));
   if (cfg) {
+    char ev_dir_raw[512], q_dir_raw[512];
     char ev_dir[512], q_dir[512], logs_dir[512];
     const char *ev_path = getenv("EDR_EVIDENCE_CACHE_PATH");
     if (!ev_path || !ev_path[0]) ev_path = cfg->offline.evidence_cache_path;
-    const char *q_path = cfg->offline.queue_db_path;
-    edr_fp_parent_dir(ev_path, ev_dir, sizeof(ev_dir));
-    edr_fp_parent_dir(q_path, q_dir, sizeof(q_dir));
-    strncpy(logs_dir, cfg->logging.log_dir, sizeof(logs_dir) - 1u);
-    logs_dir[sizeof(logs_dir) - 1u] = '\0';
+    const char *q_path = getenv("EDR_QUEUE_PATH");
+    if (!q_path || !q_path[0]) q_path = cfg->offline.queue_db_path;
+    edr_fp_parent_dir(ev_path, ev_dir_raw, sizeof(ev_dir_raw));
+    edr_fp_parent_dir(q_path, q_dir_raw, sizeof(q_dir_raw));
+    edr_fp_canonical_dir(ev_dir_raw, ev_dir, sizeof(ev_dir));
+    edr_fp_canonical_dir(q_dir_raw, q_dir, sizeof(q_dir));
+    edr_fp_canonical_dir(cfg->logging.log_dir, logs_dir, sizeof(logs_dir));
 
     uint8_t trunc = 0u;
     const int shared_ev_q_dir = (ev_dir[0] && q_dir[0] && edr_fp_path_eq(ev_dir, q_dir));

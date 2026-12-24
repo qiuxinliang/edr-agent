@@ -151,9 +151,11 @@ static void test_footprint_flat_linux_layout_no_double_count(void) {
   char root[] = "/tmp/edr-fp-flat-XXXXXX";
   assert(mkdtemp(root) != NULL);
 
-  char logs_dir[512], ev_db[600], ev_wal[600], q_db[600], q_wal[600], other[600], logf[600];
+  char logs_dir[512], logs_link[512], ev_db[600], ev_wal[600], q_db[600], q_wal[600], other[600], logf[600];
   snprintf(logs_dir, sizeof(logs_dir), "%s/logs", root);
   assert(mkdir(logs_dir, 0700) == 0);
+  snprintf(logs_link, sizeof(logs_link), "%s/logs-link", root);
+  assert(symlink(logs_dir, logs_link) == 0);
   snprintf(ev_db, sizeof(ev_db), "%s/evidence.db", root);
   snprintf(ev_wal, sizeof(ev_wal), "%s/evidence.db-wal", root);
   snprintf(q_db, sizeof(q_db), "%s/queue.db", root);
@@ -170,15 +172,18 @@ static void test_footprint_flat_linux_layout_no_double_count(void) {
 
   EdrConfig cfg;
   memset(&cfg, 0, sizeof(cfg));
-  snprintf(cfg.offline.evidence_cache_path, sizeof(cfg.offline.evidence_cache_path), "%s", ev_db);
-  snprintf(cfg.offline.queue_db_path, sizeof(cfg.offline.queue_db_path), "%s", q_db);
-  snprintf(cfg.logging.log_dir, sizeof(cfg.logging.log_dir), "%s", logs_dir);
+  snprintf(cfg.offline.evidence_cache_path, sizeof(cfg.offline.evidence_cache_path), "%s", "edr_ev.db");
+  snprintf(cfg.offline.queue_db_path, sizeof(cfg.offline.queue_db_path), "%s", "edr_queue.db");
+  snprintf(cfg.logging.log_dir, sizeof(cfg.logging.log_dir), "%s", logs_link);
 
-  const char *prev_env = getenv("EDR_EVIDENCE_CACHE_PATH");
-  unsetenv("EDR_EVIDENCE_CACHE_PATH");
+  const char *prev_ev_env = getenv("EDR_EVIDENCE_CACHE_PATH");
+  const char *prev_q_env = getenv("EDR_QUEUE_PATH");
+  setenv("EDR_EVIDENCE_CACHE_PATH", ev_db, 1);
+  setenv("EDR_QUEUE_PATH", q_db, 1);
   EdrAgentStorageFootprint fp;
   edr_agent_storage_footprint_get(&cfg, 1000u, 1, &fp);
-  if (prev_env) setenv("EDR_EVIDENCE_CACHE_PATH", prev_env, 1);
+  if (prev_ev_env) setenv("EDR_EVIDENCE_CACHE_PATH", prev_ev_env, 1); else unsetenv("EDR_EVIDENCE_CACHE_PATH");
+  if (prev_q_env) setenv("EDR_QUEUE_PATH", prev_q_env, 1); else unsetenv("EDR_QUEUE_PATH");
 
   assert(fp.evidence_bytes == 120u);
   assert(fp.queue_bytes == 50u);
@@ -187,6 +192,7 @@ static void test_footprint_flat_linux_layout_no_double_count(void) {
   assert(fp.total_bytes == 700u);
   assert(fp.truncated == 0u);
 
+  unlink(logs_link);
   unlink(logf);
   unlink(other);
   unlink(q_wal);
