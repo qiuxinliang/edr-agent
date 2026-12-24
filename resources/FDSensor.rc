@@ -25,13 +25,15 @@ BEGIN
   BEGIN
     BLOCK "040904B0"
     BEGIN
-      VALUE "CompanyName", "FDSecurity\0"
-      VALUE "FileDescription", "FDSecurity Endpoint Agent\0"
+      VALUE "CompanyName", "Shenzhen Funde Artificial Intelligence Co., Ltd.\0"
+      VALUE "FileDescription", "FDSecurity Endpoint Sensor\0"
       VALUE "FileVersion", EDR_VERSION_STRING "\0"
       VALUE "InternalName", "FDSensor\0"
+      VALUE "LegalCopyright", "Copyright (C) 2026 Shenzhen Funde Artificial Intelligence Co., Ltd. All rights reserved.\0"
       VALUE "OriginalFilename", "FDSensor.exe\0"
-      VALUE "ProductName", "FDSecurity Agent\0"
+      VALUE "ProductName", "FDSecurity Endpoint Agent\0"
       VALUE "ProductVersion", EDR_VERSION_STRING "\0"
+      VALUE "Comments", "Endpoint threat detection, telemetry, and policy enforcement agent.\0"
     END
   END
   BLOCK "VarFileInfo"

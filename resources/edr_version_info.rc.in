@@ -1,0 +1,29 @@
+#include <winver.h>
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION @EDR_VI_MAJOR@,@EDR_VI_MINOR@,@EDR_VI_PATCH@,0
+ PRODUCTVERSION @EDR_VI_MAJOR@,@EDR_VI_MINOR@,@EDR_VI_PATCH@,0
+ FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Shenzhen Funde Artificial Intelligence Co., Ltd.\0"
+      VALUE "FileDescription", "@EDR_VI_DESCRIPTION@\0"
+      VALUE "FileVersion", "@EDR_VI_VERSION_STR@\0"
+      VALUE "InternalName", "@EDR_VI_INTERNAL_NAME@\0"
+      VALUE "LegalCopyright", "Copyright (C) 2026 Shenzhen Funde Artificial Intelligence Co., Ltd. All rights reserved.\0"
+      VALUE "OriginalFilename", "@EDR_VI_ORIGINAL_FILENAME@\0"
+      VALUE "ProductName", "FDSecurity Endpoint Agent\0"
+      VALUE "ProductVersion", "@EDR_VI_VERSION_STR@\0"
+      VALUE "Comments", "@EDR_VI_COMMENTS@\0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END

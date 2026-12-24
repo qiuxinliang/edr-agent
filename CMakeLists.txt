@@ -802,8 +802,27 @@ if(WIN32)
 endif()
 
 if(WIN32)
+  function(edr_attach_version_info target_name internal_name original_filename description comments)
+    set(EDR_VI_MAJOR "${PROJECT_VERSION_MAJOR}")
+    set(EDR_VI_MINOR "${PROJECT_VERSION_MINOR}")
+    set(EDR_VI_PATCH "${PROJECT_VERSION_PATCH}")
+    set(EDR_VI_VERSION_STR "${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}.${PROJECT_VERSION_PATCH}.0")
+    set(EDR_VI_INTERNAL_NAME "${internal_name}")
+    set(EDR_VI_ORIGINAL_FILENAME "${original_filename}")
+    set(EDR_VI_DESCRIPTION "${description}")
+    set(EDR_VI_COMMENTS "${comments}")
+    set(_rc_out "${CMAKE_CURRENT_BINARY_DIR}/version_info_${target_name}.rc")
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/resources/edr_version_info.rc.in" "${_rc_out}" @ONLY)
+    target_sources("${target_name}" PRIVATE "${_rc_out}")
+  endfunction()
+
   add_executable(fd_installer_worker src/installer_worker/installer_worker_win.c)
   set_target_properties(fd_installer_worker PROPERTIES OUTPUT_NAME "FDSecurityInstallerWorker")
+  edr_attach_version_info(fd_installer_worker
+    "FDSecurityInstallerWorker"
+    "FDSecurityInstallerWorker.exe"
+    "FDSecurity Installer Worker"
+    "Native Windows service and lifecycle helper for FDSecurity Endpoint Agent.")
   target_compile_definitions(fd_installer_worker PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS
     "EDR_AGENT_VERSION_STRING=\"${EDR_AGENT_VERSION_STRING}\"")
   target_sources(fd_installer_worker PRIVATE src/platform/windows_spawn_lock.c)
@@ -819,6 +838,11 @@ if(WIN32)
 
   add_executable(fd_headless_uninstaller WIN32 src/installer_worker/headless_uninstaller_win.c)
   set_target_properties(fd_headless_uninstaller PROPERTIES OUTPUT_NAME "uninstall")
+  edr_attach_version_info(fd_headless_uninstaller
+    "uninstall"
+    "uninstall.exe"
+    "FDSecurity Agent Uninstaller"
+    "Headless uninstaller and cleanup utility for FDSecurity Endpoint Agent.")
   target_compile_definitions(fd_headless_uninstaller PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
   target_sources(fd_headless_uninstaller PRIVATE src/platform/windows_handoff.c)
   target_sources(fd_headless_uninstaller PRIVATE src/platform/windows_native_manifest.c)
@@ -852,6 +876,13 @@ endif()
 if(EDR_WITH_FORENSIC_COLLECTOR)
   add_executable(forensic_collector tools/forensic_collector/main.c)
   set_target_properties(forensic_collector PROPERTIES OUTPUT_NAME "forensic_collector_builtin")
+  if(WIN32)
+    edr_attach_version_info(forensic_collector
+      "forensic_collector_builtin"
+      "forensic_collector_builtin.exe"
+      "FDSecurity Built-in Forensic Collector"
+      "Built-in forensic artifact collection helper for FDSecurity Endpoint Agent.")
+  endif()
   if(MSVC)
     target_compile_definitions(forensic_collector PRIVATE _CRT_SECURE_NO_WARNINGS)
   endif()
