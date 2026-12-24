@@ -4499,10 +4499,13 @@ static void edr_agent_poll_config_reload(EdrAgent *agent, uint64_t *last_reload_
     memset(agent->attack_surface_schedule, 0, sizeof(agent->attack_surface_schedule));
     {
       const char *post_reload = getenv("EDR_ATTACK_SURFACE_POST_ON_CONFIG_RELOAD");
-      if (post_reload && post_reload[0] == '1' && agent->cfg.attack_surface.enabled &&
+      if ((!agent->asurf_enrolled_posted || (post_reload && post_reload[0] == '1')) &&
+          agent->cfg.attack_surface.enabled &&
           agent->cfg.agent.endpoint_id[0] && strcmp(agent->cfg.agent.endpoint_id, "auto") != 0) {
-        edr_agent_queue_attack_surface("config_reload", now);
-        fprintf(stderr, "[attack_surface] config_reload snapshot queued\n");
+        const char *reason = agent->asurf_enrolled_posted ? "config_reload" : "policy_enable_initial";
+        edr_agent_queue_attack_surface(reason, now);
+        agent->asurf_enrolled_posted = 1;
+        fprintf(stderr, "[attack_surface] %s snapshot queued\n", reason);
       }
     }
     {
@@ -5517,10 +5520,13 @@ static void edr_agent_poll_remote_config(EdrAgent *agent, uint64_t *last_remote_
   edr_agent_clear_remote_config_failure();
   {
     const char *post_reload = getenv("EDR_ATTACK_SURFACE_POST_ON_CONFIG_RELOAD");
-    if (post_reload && post_reload[0] == '1' && agent->cfg.attack_surface.enabled &&
+    if ((!agent->asurf_enrolled_posted || (post_reload && post_reload[0] == '1')) &&
+        agent->cfg.attack_surface.enabled &&
         agent->cfg.agent.endpoint_id[0] && strcmp(agent->cfg.agent.endpoint_id, "auto") != 0) {
-      edr_agent_queue_attack_surface("remote_config_reload", now);
-      fprintf(stderr, "[attack_surface] remote config_reload snapshot queued\n");
+      const char *reason = agent->asurf_enrolled_posted ? "remote_config_reload" : "policy_enable_initial";
+      edr_agent_queue_attack_surface(reason, now);
+      agent->asurf_enrolled_posted = 1;
+      fprintf(stderr, "[attack_surface] %s snapshot queued\n", reason);
     }
   }
   {
