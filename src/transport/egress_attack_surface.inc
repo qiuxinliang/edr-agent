@@ -80,6 +80,20 @@ static int as_policy(const cJSON *o,int enabled) {
     } else return 0;
   }return 1;
 }
+static int as_disk_row(const cJSON *row) {
+  if (!cJSON_IsObject(row)) return 0;
+  const cJSON *v;
+  cJSON_ArrayForEach(v, row) {
+    if (as_member(v->string, "mount|device|fsType|smartHealth")) {
+      if (!as_string(v)) return 0;
+    } else if (as_member(v->string, "totalMb|freeMb")) {
+      if (!as_number(v)) return 0;
+    } else if (!strcmp(v->string, "usedPercent")) {
+      if (!cJSON_IsNumber(v) || !isfinite(v->valuedouble) || v->valuedouble < 0 || v->valuedouble > 100.0) return 0;
+    } else return 0;
+  }
+  return 1;
+}
 static int as_host_profile(const cJSON *o) {
   if (!cJSON_IsObject(o)) return 0;
   const cJSON *v;
@@ -90,6 +104,24 @@ static int as_host_profile(const cJSON *o) {
       if (!as_fields(v, "cpuModel|vendor|productModel|chassisType|virtualization", "cpuCores|cpuLogical|memoryTotalMb", "hasBattery|isVirtual|isContainer", "", "")) return 0;
     } else if (!strcmp(v->string, "domain")) {
       if (!as_fields(v, "joinType|domainName|forestName|dcName|source", "", "joined|isDomainController", "", "")) return 0;
+    } else if (!strcmp(v->string, "disks")) {
+      if (!cJSON_IsArray(v) || cJSON_GetArraySize(v) > 32) return 0;
+      const cJSON *row;
+      cJSON_ArrayForEach(row, v) if (!as_disk_row(row)) return 0;
+    } else if (!strcmp(v->string, "networkInterfaces")) {
+      if (!cJSON_IsArray(v) || cJSON_GetArraySize(v) > 32) return 0;
+      const cJSON *row;
+      cJSON_ArrayForEach(row, v) {
+        if (!as_fields(row, "name|mac|ipv4|ipv6|gateway", "linkSpeedMbps", "up", "", "")) return 0;
+      }
+    } else if (!strcmp(v->string, "hotfixes")) {
+      if (!cJSON_IsArray(v) || cJSON_GetArraySize(v) > 64) return 0;
+      const cJSON *row;
+      cJSON_ArrayForEach(row, v) {
+        if (!as_fields(row, "id|description|installedOn", "", "", "", "")) return 0;
+      }
+    } else if (!strcmp(v->string, "pendingReboot")) {
+      if (!cJSON_IsBool(v)) return 0;
     } else return 0;
   }
   return 1;
