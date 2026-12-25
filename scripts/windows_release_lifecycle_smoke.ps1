@@ -54,14 +54,26 @@ function Get-Publisher {
   param([string]$Path)
   $signature = Get-AuthenticodeSignature -LiteralPath $Path
   if ($signature.Status -eq [System.Management.Automation.SignatureStatus]::Valid -and $signature.SignerCertificate) {
+    [byte[]]$rawSubject = $signature.SignerCertificate.SubjectName.RawData
+    if (-not $rawSubject -or $rawSubject.Length -eq 0) {
+      throw "signed publisher subject DER is missing: $Path"
+    }
+    $hasher = [Security.Cryptography.SHA256]::Create()
+    try {
+      $subjectDerSha256 = ([BitConverter]::ToString($hasher.ComputeHash($rawSubject))).Replace('-', '').ToLowerInvariant()
+    } finally {
+      $hasher.Dispose()
+    }
     return @{
       Thumbprint = ($signature.SignerCertificate.Thumbprint -replace '\s','').ToUpperInvariant()
       Subject = $signature.SignerCertificate.Subject
+      SubjectDerSha256 = $subjectDerSha256
     }
   }
   return @{
     Thumbprint = "SHA256_ONLY_UNSIGNED"
     Subject = "Unsigned release; SHA-256 integrity only"
+    SubjectDerSha256 = ""
   }
 }
 
@@ -228,27 +240,32 @@ function Invoke-VersionTransition {
   $transitionId = [Guid]::NewGuid().ToString("N")
   $issued = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
   $deadline = $issued + 900000
-  & $UpdateScript `
-    -InstallDir $installDir `
-    -StagedBinary $staged `
-    -ExpectedSha256 ((Get-FileHash -LiteralPath $Candidate -Algorithm SHA256).Hash) `
-    -TargetVersion $Version `
-    -ExpectedArchitecture $expectedUpdateArchitecture `
-    -TrustedPublisherThumbprint $publisher.Thumbprint `
-    -TrustedPublisherSubject $publisher.Subject `
-    -DeploymentMode service `
-    -ServiceName $serviceName `
-    -CommandId ("ci-{0}-{1}-{2}" -f $Operation, $Version, $transitionId) `
-    -TaskId $transitionId `
-    -Operation $Operation `
-    -ArtifactId $ArtifactID `
-    -UpgradeClass binary_hot `
-    -IssuedAtUnixMs $issued `
-    -DeadlineUnixMs $deadline `
-    -HealthObserveMs 1000 `
-    -DrainDelaySeconds 0 `
-    -StartupTimeoutSeconds 45 `
-    -StopTimeoutSeconds $(if ($Operation -eq 'upgrade') { 90 } else { 30 })
+  $updateParams = @{
+    InstallDir = $installDir
+    StagedBinary = $staged
+    ExpectedSha256 = (Get-FileHash -LiteralPath $Candidate -Algorithm SHA256).Hash
+    TargetVersion = $Version
+    ExpectedArchitecture = $expectedUpdateArchitecture
+    TrustedPublisherThumbprint = $publisher.Thumbprint
+    TrustedPublisherSubject = $publisher.Subject
+    DeploymentMode = 'service'
+    ServiceName = $serviceName
+    CommandId = ("ci-{0}-{1}-{2}" -f $Operation, $Version, $transitionId)
+    TaskId = $transitionId
+    Operation = $Operation
+    ArtifactId = $ArtifactID
+    UpgradeClass = 'binary_hot'
+    IssuedAtUnixMs = $issued
+    DeadlineUnixMs = $deadline
+    HealthObserveMs = 1000
+    DrainDelaySeconds = 0
+    StartupTimeoutSeconds = 45
+    StopTimeoutSeconds = 300
+  }
+  if ($publisher.SubjectDerSha256) {
+    $updateParams.TrustedPublisherSubjectDerSha256 = $publisher.SubjectDerSha256
+  }
+  & $UpdateScript @updateParams
   if ($LASTEXITCODE -ne 0) {
     throw "$Operation script failed with exit code $LASTEXITCODE"
   }

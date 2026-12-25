@@ -485,6 +485,15 @@ class WindowsLifecycleWorkflowTests(unittest.TestCase):
             owner.index("  Invoke-BaselineUpdaterUpgrade $upgradeBinding"),
         )
 
+    def test_runtime_lifecycle_smoke_uses_product_stop_budget_and_subject_der(self):
+        smoke = (ROOT / 'scripts/windows_release_lifecycle_smoke.ps1').read_text(encoding='utf-8')
+        self.assertIn('StopTimeoutSeconds = 300', smoke)
+        self.assertNotIn("if ($Operation -eq 'upgrade') { 90 } else { 30 }", smoke)
+        self.assertIn('SubjectDerSha256 = $subjectDerSha256', smoke)
+        self.assertIn('if ($publisher.SubjectDerSha256)', smoke)
+        self.assertIn('$updateParams.TrustedPublisherSubjectDerSha256 = $publisher.SubjectDerSha256', smoke)
+        self.assertIn('& $UpdateScript @updateParams', smoke)
+
 
 if __name__ == '__main__':
     unittest.main()

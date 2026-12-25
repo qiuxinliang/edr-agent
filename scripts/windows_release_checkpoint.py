@@ -162,6 +162,16 @@ def baseline_rejection(info, target_version, *, package_scope="full"):
                      (not isinstance(asset_digest, str) or
                       not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", asset_digest)))):
                 return f"release asset {name} has incomplete immutable metadata"
+    if package_scope == "headless":
+        if any(isinstance(asset.get("name"), str) and asset["name"].endswith(".p7s") for asset in assets):
+            return "headless scope requires an unsigned published baseline"
+        for raw_marker in MARKER.findall(info.get("body") or ""):
+            try:
+                provenance = json.loads(raw_marker)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(provenance, dict) and provenance.get("mode") != "unsigned":
+                return "headless scope requires an unsigned published baseline"
     return None
 
 

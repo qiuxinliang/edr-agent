@@ -1227,6 +1227,27 @@ class HeadlessReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             cp.select_baseline([info],SOURCE['tag'],package_scope='headless')
 
+    def test_headless_baseline_selection_skips_signed_releases(self):
+        def full_release(tag, *, mode='unsigned', with_p7s=False):
+            assets=[]
+            for arch in ('amd64','arm64'):
+                suffixes=('exe.zip','setup.exe','FDSensor.exe','artifact-manifest.json')
+                if with_p7s:
+                    suffixes+=('artifact-manifest.json.p7s',)
+                for suffix in suffixes:
+                    assets.append(dict(id=len(assets)+1,name=f'edr-agent-{tag}-windows-{arch}-{suffix}',
+                        size=1,url='https://api.github.com/synthetic',digest='sha256:'+'a'*64))
+            body='<!-- edr-release-source:'+json.dumps(dict(mode=mode,tag=tag))+' -->'
+            return dict(tag_name=tag,draft=False,prerelease=False,body=body,assets=assets)
+
+        signed=full_release('win_3.2.853',mode='usb',with_p7s=True)
+        unsigned=full_release('win_3.2.788',mode='unsigned',with_p7s=False)
+        releases=[unsigned,signed]
+        self.assertEqual(cp.select_baseline(releases,'win_3.2.854',package_scope='full')['tag'],'win_3.2.853')
+        self.assertEqual(cp.select_baseline(releases,'win_3.2.854',package_scope='headless')['tag'],'win_3.2.788')
+        with self.assertRaisesRegex(ValueError,'unsigned published baseline'):
+            cp.select_baseline(releases,'win_3.2.854','win_3.2.853',package_scope='headless')
+
 
 class LifecycleUpgradeInputTests(unittest.TestCase):
     def setUp(self):
