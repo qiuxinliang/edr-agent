@@ -16227,18 +16227,45 @@ static int authorized_retained_context(EvidenceQueueQuery *q,
     const EdrCommandResultAuthorization *authorization, unsigned *scanned) {
   char *owner_scratch = NULL;
   sqlite3_stmt *st = NULL;
+  sqlite3_stmt *ref_st[3] = {NULL, NULL, NULL};
   unsigned char (*seen)[32] = NULL;
   unsigned examined = 0, scan_limit = q->filter->limit*20u+100u;
   int rc = -1, step = SQLITE_DONE;
+  /* Query context_facts alone and probe each backing reference table via
+   * explicit CROSS JOIN lookups so SQLite uses indexes instead of scanning
+   * the 3-way UNION ALL view context_reference_projection per fact row. */
   const char *post_sql =
       "SELECT f.fact_id,f.manifest_template_json,"
-      "(SELECT r.artifact_id FROM context_reference_projection r JOIN p0_candidates p "
-      "ON p.candidate_id=r.candidate_id WHERE r.fact_id=f.fact_id AND p.endpoint_id=?1 "
-      "AND p.tenant_id=?2 AND p.local_retention_state='retained' AND r.upload_status='local_manifest' "
-      "AND instr(r.artifact_id,':post_context:')>0 LIMIT 1), "
       "CASE WHEN json_valid(f.manifest_template_json) THEN json_extract(f.manifest_template_json,'$.event_time_ns','$.event_time_ns') END "
       "FROM context_facts f WHERE f.endpoint_id=?1 AND f.tenant_id=?2 "
       "ORDER BY f.updated_ns DESC LIMIT ?3;";
+  static const char *const ref_sqls[3] = {
+      "SELECT r.artifact_id FROM candidate_context_refs r "
+      "CROSS JOIN p0_candidates p ON p.candidate_id=r.candidate_id "
+      "WHERE r.fact_id=?1 AND p.endpoint_id=?2 AND p.tenant_id=?3 "
+      "AND p.local_retention_state='retained' AND r.upload_status='local_manifest' "
+      "AND instr(r.artifact_id,':post_context:')>0 LIMIT 1;",
+      "SELECT COALESCE(r.artifact_override,c.candidate_id||':post_context:'||lower(hex(r.source_identity))) "
+      "FROM context_fact_keys fk "
+      "CROSS JOIN compact_context_refs r ON r.fact_key=fk.id "
+      "CROSS JOIN context_candidates c ON c.id=r.candidate_key "
+      "CROSS JOIN p0_candidates p ON p.candidate_id=c.candidate_id "
+      "WHERE fk.fact_id=?1 AND p.endpoint_id=?2 AND p.tenant_id=?3 "
+      "AND p.local_retention_state='retained' AND r.upload_status='local_manifest' "
+      "AND instr(COALESCE(r.artifact_override,c.candidate_id||':post_context:'||lower(hex(r.source_identity))),':post_context:')>0 LIMIT 1;",
+      "SELECT c.candidate_id||':post_context:'||lower(hex(g.source_identity)) "
+      "FROM context_fact_keys fk "
+      "CROSS JOIN compact_context_owner_ranges g ON g.fact_key=fk.id "
+      "CROSS JOIN context_candidates c ON c.id>=g.first_candidate_key AND c.id<=g.last_candidate_key "
+      "CROSS JOIN p0_candidates p ON p.candidate_id=c.candidate_id "
+      "WHERE fk.fact_id=?1 AND p.endpoint_id=?2 AND p.tenant_id=?3 "
+      "AND p.local_retention_state='retained' "
+      "AND g.first_candidate_key BETWEEN c.id-255 AND c.id LIMIT 1;"
+  };
+  int ref_count = s_context_store.format >= 3 ? 3 : s_context_store.format >= 1 ? 2 : 1;
+  for (int i = 0; i < ref_count; ++i) {
+    if (sqlite3_prepare_v2(s_db, ref_sqls[i], -1, &ref_st[i], NULL) != SQLITE_OK) goto storage;
+  }
   if (sqlite3_prepare_v2(s_db, post_sql, -1, &st, NULL) != SQLITE_OK ||
       sqlite3_bind_text(st, 1, authorization->endpoint_id, -1, SQLITE_TRANSIENT) != SQLITE_OK ||
       sqlite3_bind_text(st, 2, authorization->tenant_id, -1, SQLITE_TRANSIENT) != SQLITE_OK ||
@@ -16246,29 +16273,50 @@ static int authorized_retained_context(EvidenceQueueQuery *q,
   while ((step = sqlite3_step(st)) == SQLITE_ROW) {
     ++examined; ++*scanned;
     if (authorized_query_interrupted(q->deadline)) goto deadline;
-    const char *artifact = (const char *)sqlite3_column_text(st, 2);
-    if (!artifact) continue; /* Orphan/retired/pre/parent facts are not post events. */
-    int artifact_bytes = sqlite3_column_bytes(st, 2);
+    const char *id = (const char *)sqlite3_column_text(st, 0);
+    int id_bytes = sqlite3_column_bytes(st, 0);
+    const char *artifact = NULL;
+    int artifact_bytes = 0, hit_ref = -1;
+    if (id && id_bytes > 0) {
+      for (int i = 0; i < ref_count; ++i) {
+        sqlite3_reset(ref_st[i]);
+        sqlite3_clear_bindings(ref_st[i]);
+        if (sqlite3_bind_text(ref_st[i], 1, id, id_bytes, SQLITE_TRANSIENT) != SQLITE_OK ||
+            sqlite3_bind_text(ref_st[i], 2, authorization->endpoint_id, -1, SQLITE_TRANSIENT) != SQLITE_OK ||
+            sqlite3_bind_text(ref_st[i], 3, authorization->tenant_id, -1, SQLITE_TRANSIENT) != SQLITE_OK) goto storage;
+        int rstep = sqlite3_step(ref_st[i]);
+        if (rstep == SQLITE_ROW) {
+          artifact = (const char *)sqlite3_column_text(ref_st[i], 0);
+          artifact_bytes = sqlite3_column_bytes(ref_st[i], 0);
+          hit_ref = i;
+          break;
+        }
+        if (rstep != SQLITE_DONE) goto storage;
+      }
+    }
+    if (hit_ref < 0 || !artifact) continue; /* Orphan/retired/pre/parent facts are not post events. */
     if (artifact_bytes <= 0 || memchr(artifact, 0, (size_t)artifact_bytes)) goto integrity;
     const char *identity = legacy_context_source_identity(artifact);
-    const char *id = (const char *)sqlite3_column_text(st, 0);
     const char *raw = (const char *)sqlite3_column_text(st, 1);
     int bytes = sqlite3_column_bytes(st, 1); char expected[65];
     cJSON *event = NULL;
-    if (!identity || !id || sqlite3_column_bytes(st, 0) != 64 || !raw || bytes <= 0 ||
+    int bad = !identity || !id || id_bytes != 64 || !raw || bytes <= 0 ||
         bytes > (int)EDR_EVIDENCE_MANIFEST_MAX_BYTES || memchr(raw, 0, (size_t)bytes) ||
         context_fact_id_for_identity(authorization->endpoint_id, authorization->tenant_id,
           identity, raw, expected) || strcmp(id, expected) ||
-        !(event = edr_egress_parse_purpose_object(raw, (size_t)bytes))) goto integrity;
+        !(event = edr_egress_parse_purpose_object(raw, (size_t)bytes));
+    sqlite3_reset(ref_st[hit_ref]);
+    if (bad) goto integrity;
     const char *schema = authorized_context_text(event, "schema");
     if (!schema || strcmp(schema, "p0_post_context_event.v1")) { cJSON_Delete(event); goto integrity; }
     int64_t ts;
-    if (!authorized_context_timestamp(st, 3, &ts)) { cJSON_Delete(event); goto integrity; }
+    if (!authorized_context_timestamp(st, 2, &ts)) { cJSON_Delete(event); goto integrity; }
     rc = authorized_context_row(q, event, authorization->endpoint_id, NULL, ts, authorization->tenant_id, NULL); cJSON_Delete(event);
     if (rc <= 0) goto done;
   }
   if (step != SQLITE_DONE) goto storage;
   sqlite3_finalize(st); st = NULL;
+  for (int i = 0; i < 3; ++i) { sqlite3_finalize(ref_st[i]); ref_st[i] = NULL; }
   if (examined == scan_limit) { *q->partial = 1; return 0; }
   const char *pre_sql =
       "SELECT a.candidate_id,a.manifest_json FROM p0_candidates p "
@@ -16394,6 +16442,7 @@ done:
   sqlite3_free(owner_scratch);
   free(seen);
   sqlite3_finalize(st);
+  for (int i = 0; i < 3; ++i) sqlite3_finalize(ref_st[i]);
   return q->error ? -1 : rc;
 }
 
@@ -16565,30 +16614,37 @@ int edr_local_evidence_cache_query_live_json(const char *command_id,
     mono = edr_monotonic_ns();
   }
 #if defined(_WIN32) || defined(EDR_LOCAL_EVIDENCE_CACHE_TESTING)
-  /* A Windows file burst can briefly hold the cache mutex. Wait only for
-   * that pin, before opening a snapshot, within the original signed lease. */
-  if (filter.has_type && filter.type == EDR_EVENT_FILE_WRITE && !filter.file_sha256[0] &&
-      !filter.file_ext[0]
+  /* A Windows file burst or background writer can briefly hold the cache mutex.
+   * Reuse the bounded retry (500ms for live files, 20ms for other rtq_query)
+   * before opening a snapshot, within the original signed lease. */
+  {
+    int file_preset = filter.has_type && filter.type == EDR_EVENT_FILE_WRITE &&
+        !filter.file_sha256[0] && !filter.file_ext[0]
 #ifndef _WIN32
-      && s_test_alert_window_step
+        && s_test_alert_window_step
 #endif
-     ) {
+        ;
     if (!mono || mono > UINT64_MAX - 500000000ULL) {
       copy_s(out, cap, "evidence query deadline reached"); return -1;
     }
-    int rc = evidence_query_acquire_lock(mono, &deadline, live_files && unfiltered_file_preset(&filter));
+    int rc = evidence_query_acquire_lock(mono, &deadline, file_preset && live_files && unfiltered_file_preset(&filter));
     acquired = rc == 0;
     if (rc == EDR_PARENT_CONTEXT_ERROR_EXPIRED ||
         (acquired && (alert_window_now_ms() < issued || authorized_query_interrupted(&deadline)))) {
       if (acquired) evidence_cache_unlock();
       copy_s(out, cap, "evidence query authorization expired"); return -1;
     }
-  } else
-#endif
-#endif
+  }
+#else
   {
     acquired = evidence_cache_try_query_lock();
   }
+#endif
+#else
+  {
+    acquired = evidence_cache_try_query_lock();
+  }
+#endif
   if (!acquired) {
     atomic_fetch_add_explicit(&s_query_pin_exhausted,1u,memory_order_relaxed);
     copy_s(out, cap, "evidence query pin capacity exhausted"); return -2;

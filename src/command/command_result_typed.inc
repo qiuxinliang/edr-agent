@@ -345,6 +345,10 @@ static int result_typed(const char *type,const char *command_id,const cJSON *bod
   if(!strcmp(type,"pull_local_baseline")) {
     if(strcmp(schema,"edr.local_baseline.snapshot.v1"))return -1;
     if(!typed_enum(body,"status","ok|uninitialized",0))return -1;
+    if(!strcmp(result_text(body,"status"),"uninitialized")) {
+      *out=typed_fields(body,"schema|status","","");
+      return *out?1:-1;
+    }
     if(!typed_enum(body,"state","WARMING_UP|ADAPTIVE_ACTIVE|BENIGN_DRIFT_ADAPTING|FROZEN_SUSPICIOUS_DRIFT",0))return -1;
     if(!typed_enum(body,"drift_reason","none|adwin+pht|adwin_hoeffding_cut|page_hinkley|recovered",1))return -1;
     cJSON *obj=typed_fields(body,

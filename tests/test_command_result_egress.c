@@ -144,6 +144,20 @@ static void typed_owner_tests(void) {
 #define ALERT_HEADER "{\"schema\":\"edr.local_baseline.alert.v1\",\"status\":\"ok\",\"top_anomalies\":[{\"detail\":\"UNRELATED-TEXT\"}]"
 #define ALERT_SCORE ALERT_HEADER ",\"alert_evaluation\":{\"ref\":\"" ALERT_REF "\",\"status\":\"found\",\"event_ns\":\"1797081400000000001\",\"state\":\"ADAPTIVE_ACTIVE\",\"cms_score\":0,\"total_score\":0.9,\"hst_score\":0.2,\"markov_score\":0.1,\"hard_ioa_score\":0.9,\"static_heur_score\":0.03,\"hard_prior_shortcircuit\":true,\"drift_triggered\":false,\"detail\":\"UNRELATED-TEXT\"}}"
   typed_owner_case("host-snap","pull_local_baseline","{}",BASELINE_HEADER "}",1);
+  typed_owner_case("uninit-snap","pull_local_baseline","{}","{\"schema\":\"edr.local_baseline.snapshot.v1\",\"status\":\"uninitialized\"}",1);
+  char *uninit=persisted_body("uninit-snap","pull_local_baseline");
+  cJSON *uenv=cJSON_Parse(uninit);
+  cJSON *ures=cJSON_GetObjectItemCaseSensitive(uenv,"result");
+  const char *utext=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(ures,"detail_utf8"));
+  CHECK(utext);
+  cJSON *umetrics=cJSON_Parse(utext);
+  CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(umetrics,"schema")),"edr.local_baseline.snapshot.v1"));
+  CHECK(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(umetrics,"status")),"uninitialized"));
+  CHECK(cJSON_GetArraySize(umetrics)==2);
+  cJSON_Delete(umetrics);
+  cJSON_Delete(uenv);
+  free(uninit);
+  typed_owner_case("uninit-bad-status","pull_local_baseline","{}","{\"schema\":\"edr.local_baseline.snapshot.v1\",\"status\":\"unknown\"}",0);
   typed_owner_case("weight-snap","pull_local_baseline","{}",BASELINE_HEADER ",\"weight_restores\":1,\"weight_gaps\":0}",1);
   char *weights=persisted_body("weight-snap","pull_local_baseline");
   cJSON *envelope=cJSON_Parse(weights);
