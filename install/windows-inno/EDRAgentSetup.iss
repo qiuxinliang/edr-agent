@@ -207,20 +207,28 @@ end;
 
 function JsonEscape(const S: string): string;
 var
-  I, L: Integer;
-  Ch, BS, QU: string;
+  I, L, C: Integer;
+  Ch, BS, QU, Hex: string;
 begin
   BS := '\';
   QU := '"';
+  Hex := '0123456789abcdef';
   Result := QU;
   L := Length(S);
   for I := 1 to L do
   begin
     Ch := Copy(S, I, 1);
+    C := Ord(S[I]);
     if Ch = BS then
       Result := Result + BS + BS
     else if Ch = QU then
       Result := Result + BS + QU
+    else if (C < 32) or (C > 126) then
+      Result := Result + BS + 'u'
+        + Hex[((C shr 12) and $F) + 1]
+        + Hex[((C shr 8) and $F) + 1]
+        + Hex[((C shr 4) and $F) + 1]
+        + Hex[(C and $F) + 1]
     else
       Result := Result + Ch;
   end;

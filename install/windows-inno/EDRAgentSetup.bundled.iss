@@ -390,22 +390,39 @@ begin
   Result := True;
 end;
 
+function EdrPsSq(const S: string): string;
+var
+  V: string;
+begin
+  V := S;
+  StringChange(V, '''', '''''');
+  Result := '''' + V + '''';
+end;
+
 function JsonEscape(const S: string): string;
 var
-  I, L: Integer;
-  Ch, BS, QU: string;
+  I, L, C: Integer;
+  Ch, BS, QU, Hex: string;
 begin
   BS := '\';
   QU := '"';
+  Hex := '0123456789abcdef';
   Result := QU;
   L := Length(S);
   for I := 1 to L do
   begin
     Ch := Copy(S, I, 1);
+    C := Ord(S[I]);
     if Ch = BS then
       Result := Result + BS + BS
     else if Ch = QU then
       Result := Result + BS + QU
+    else if (C < 32) or (C > 126) then
+      Result := Result + BS + 'u'
+        + Hex[((C shr 12) and $F) + 1]
+        + Hex[((C shr 8) and $F) + 1]
+        + Hex[((C shr 4) and $F) + 1]
+        + Hex[(C and $F) + 1]
     else
       Result := Result + Ch;
   end;
@@ -427,8 +444,7 @@ begin
       Log('SaveEnrollParamsFileIfNeeded: failed to read params file ' + EdrCmdParamsFile);
       Exit;
     end;
-    Json := JsonFromFile;
-    Result := SaveStringToUTF8File(Path, Json, False);
+    Result := SaveStringToFile(Path, JsonFromFile, False);
     if not Result then
       Log('SaveEnrollParamsFileIfNeeded: failed to copy params file to ' + Path);
     Exit;
@@ -475,7 +491,7 @@ begin
     + Chr(34) + 'health_report' + Chr(34) + ':' + JsonEscape(ExpandConstant('{commonappdata}\FDSecurity\setup-ui\agent-diagnostics\install_health_report.json'))
     + Chr(125);
 
-  Result := SaveStringToUTF8File(Path, Json, False);
+  Result := SaveStringToFile(Path, Json, False);
   if not Result then
     Log('SaveEnrollParamsFileIfNeeded: failed to write ' + Path);
 end;
@@ -650,15 +666,6 @@ end;
 function EdrPowerShellPath: string;
 begin
   Result := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
-end;
-
-function EdrPsSq(const S: string): string;
-var
-  V: string;
-begin
-  V := S;
-  StringChange(V, '''', '''''');
-  Result := '''' + V + '''';
 end;
 
 function EdrCmdQuote(const S: string): string;
