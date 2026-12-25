@@ -5127,6 +5127,46 @@ static int edr_agent_apply_remote_policy(EdrAgent *agent, const EdrConfig *remot
                remote->local_baseline.trusted_publishers);
     }
   }
+  if (edr_agent_toml_has_section(tmp, "offline")) {
+    int ar_touched = 0;
+    if (edr_agent_toml_section_has_key(tmp, "offline", "evidence_cache_adaptive_retention_enabled")) {
+      agent->cfg.offline.evidence_cache_adaptive_retention_enabled =
+          remote->offline.evidence_cache_adaptive_retention_enabled;
+      ar_touched = 1;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "offline", "evidence_cache_adaptive_retention_min_hours")) {
+      agent->cfg.offline.evidence_cache_adaptive_retention_min_hours =
+          remote->offline.evidence_cache_adaptive_retention_min_hours;
+      ar_touched = 1;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "offline", "evidence_cache_adaptive_retention_max_hours")) {
+      agent->cfg.offline.evidence_cache_adaptive_retention_max_hours =
+          remote->offline.evidence_cache_adaptive_retention_max_hours;
+      ar_touched = 1;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "offline", "evidence_cache_adaptive_target_utilization_bps")) {
+      agent->cfg.offline.evidence_cache_adaptive_target_utilization_bps =
+          remote->offline.evidence_cache_adaptive_target_utilization_bps;
+      ar_touched = 1;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "offline", "ordinary_history")) {
+      agent->cfg.offline.storage.ordinary_history = remote->offline.storage.ordinary_history;
+      agent->cfg.offline.storage.ordinary_history_configured = true;
+    }
+    if (edr_agent_toml_section_has_key(tmp, "offline", "ordinary_history_engine")) {
+      snprintf(agent->cfg.offline.storage.ordinary_history_engine,
+               sizeof(agent->cfg.offline.storage.ordinary_history_engine), "%s",
+               remote->offline.storage.ordinary_history_engine);
+      agent->cfg.offline.storage.ordinary_history_engine_configured = true;
+    }
+    if (ar_touched) {
+      edr_local_evidence_cache_configure_adaptive_retention(
+          agent->cfg.offline.evidence_cache_adaptive_retention_enabled ? 1 : 0,
+          agent->cfg.offline.evidence_cache_adaptive_retention_min_hours,
+          agent->cfg.offline.evidence_cache_adaptive_retention_max_hours,
+          agent->cfg.offline.evidence_cache_adaptive_target_utilization_bps);
+    }
+  }
   if (pmfe_was_enabled != (agent->cfg.detection.pmfe_mode != 0 &&
                            agent->cfg.resource_limit.pmfe_scans_per_min > 0u)) {
     changed |= EDR_REMOTE_POLICY_PMFE_LIFECYCLE_CHANGED;

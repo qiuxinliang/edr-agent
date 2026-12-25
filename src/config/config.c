@@ -3745,6 +3745,12 @@ static const PolicyField policy_fields[] = {
   POLICY_FIELD("local_baseline", "rollback_hours", local_baseline.rollback_hours, U32),
   POLICY_FIELD("local_baseline", "maintenance_until_unix_ms", local_baseline.maintenance_until_unix_ms, I64),
   POLICY_FIELD("local_baseline", "trusted_publishers", local_baseline.trusted_publishers, STRING),
+  POLICY_FIELD("offline", "evidence_cache_adaptive_retention_enabled", offline.evidence_cache_adaptive_retention_enabled, BOOL),
+  POLICY_FIELD("offline", "evidence_cache_adaptive_retention_min_hours", offline.evidence_cache_adaptive_retention_min_hours, U32),
+  POLICY_FIELD("offline", "evidence_cache_adaptive_retention_max_hours", offline.evidence_cache_adaptive_retention_max_hours, U32),
+  POLICY_FIELD("offline", "evidence_cache_adaptive_target_utilization_bps", offline.evidence_cache_adaptive_target_utilization_bps, U32),
+  POLICY_FIELD("offline", "ordinary_history", offline.storage.ordinary_history, BOOL),
+  POLICY_FIELD("offline", "ordinary_history_engine", offline.storage.ordinary_history_engine, STRING),
 };
 #undef POLICY_FIELD
 
@@ -3935,6 +3941,19 @@ static int policy_table(FILE *out, toml_table_t *table, const char *section,
     /* Do not turn the legacy env-only correlation configuration into an
      * explicit disabled policy unless a remote/local policy configured it. */
     if (!strcmp(section, "correlation") && !cfg->correlation.configured) continue;
+    /* Do not emit empty/zero offline.ordinary_history_engine or max_hours
+     * which would fail strict TOML parsing on reload. */
+    if (!strcmp(section, "offline")) {
+      if (!strcmp(field->key, "ordinary_history_engine") &&
+          !cfg->offline.storage.ordinary_history_engine[0]) continue;
+      if (!strcmp(field->key, "ordinary_history") &&
+          !cfg->offline.storage.ordinary_history_configured &&
+          !cfg->offline.storage.ordinary_history) continue;
+      if (!strcmp(field->key, "evidence_cache_adaptive_retention_max_hours") &&
+          cfg->offline.evidence_cache_adaptive_retention_max_hours == 0u) continue;
+      if (!strcmp(field->key, "evidence_cache_adaptive_target_utilization_bps") &&
+          cfg->offline.evidence_cache_adaptive_target_utilization_bps == 0u) continue;
+    }
     if (inlined && written++) fputs(", ", out);
     policy_key(out, field->key); fputs(" = ", out);
     if (policy_value(out, field, cfg)) return -1;
@@ -4179,6 +4198,10 @@ int edr_config_save_effective_policy(const char *source, const char *path, const
     for (prev = 0; prev < n; ++prev) if (!strcmp(section, policy_fields[prev].section)) break;
     if (prev != n || (!strcmp(section, "correlation") && !cfg->correlation.configured)) continue;
     if (!strcmp(section, "evidence_cache") && !cfg->evidence_cache.configured) continue;
+    if (!strcmp(section, "offline") &&
+        !cfg->offline.evidence_cache_adaptive_retention_enabled &&
+        !cfg->offline.storage.ordinary_history_configured &&
+        !cfg->offline.storage.ordinary_history_engine_configured) continue;
     if (!strcmp(section, "linux_collectors") && cfg->linux_collectors.inotify < 0 &&
         cfg->linux_collectors.auditd < 0 && cfg->linux_collectors.ebpf < 0) continue;
     fprintf(out, "\n[%s]\n", section);
