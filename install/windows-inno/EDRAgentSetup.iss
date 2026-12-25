@@ -99,7 +99,7 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDi
 
 [Run]
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\edr_install_wizard_enroll.ps1"" ""{tmp}\edr_wizard_enroll.json"" ""{app}\agent.toml"""; StatusMsg: "Registering with platform..."; Flags: waituntilterminated; Check: EnrollParamsFileExists
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -Command ""$app='{app}'; $cfg=Join-Path $app 'agent.toml'; $ex=Join-Path $app 'agent.toml.example'; if (-not (Test-Path -LiteralPath $cfg)) {{ if (Test-Path -LiteralPath $ex) {{ Copy-Item -LiteralPath $ex -Destination $cfg -Force }} else {{ throw 'agent.toml was not generated and agent.toml.example is missing' }} }}; if (-not (Test-Path -LiteralPath $cfg)) {{ throw 'agent.toml was not generated' }}; $takeown=Get-Command 'takeown.exe' -ErrorAction SilentlyContinue; if($takeown){{try{{& $takeown.Source /F $cfg /A | Out-Null}}catch{{}}}}; $icacls=Get-Command 'icacls.exe' -ErrorAction SilentlyContinue; if($icacls){{try{{& $icacls.Source $cfg /inheritance:r /grant:r '*S-1-5-18:F' /grant:r '*S-1-5-32-544:F' /C /Q | Out-Null}}catch{{}}}}; $raw=[System.IO.File]::ReadAllText($cfg); if([string]::IsNullOrWhiteSpace($raw)) {{ throw 'agent.toml is empty' }}; if($icacls){{try{{& $icacls.Source $cfg /inheritance:r /grant:r '*S-1-5-18:F' /grant:r '*S-1-5-32-544:F' /C /Q | Out-Null}}catch{{}}}}"""; StatusMsg: "Ensuring agent.toml..."; Flags: runhidden waituntilterminated
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "{code:EnsureTomlPsParameters}"; StatusMsg: "Ensuring agent.toml..."; Flags: runhidden waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--config ""{app}\agent.toml"""; WorkingDir: "{app}"; Description: "Start FDSecurity now (console window; skip if startup task is enabled)"; Flags: postinstall nowait skipifsilent; Check: ShouldPostinstallStartExe
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "{code:AutorunInstallPsParameters}"; StatusMsg: "Configuring startup task..."; Flags: waituntilterminated; Check: ShouldInstallAutorun
 
@@ -260,6 +260,30 @@ begin
     Log('SaveEnrollParamsFileIfNeeded: failed to write ' + Path);
 end;
 
+function EdrPsSq(const S: string): string;
+var
+  Esc: string;
+begin
+  Esc := S;
+  StringChangeEx(Esc, '''', '''''', True);
+  Result := '''' + Esc + '''';
+end;
+
+function EnsureTomlPsParameters(Param: string): string;
+begin
+  Result := '-NoProfile -ExecutionPolicy Bypass -Command "'
+    + '$app=' + EdrPsSq(ExpandConstant('{app}')) + ';'
+    + ' $cfg=Join-Path $app ''agent.toml'';'
+    + ' $ex=Join-Path $app ''agent.toml.example'';'
+    + ' if (-not (Test-Path -LiteralPath $cfg)) { if (Test-Path -LiteralPath $ex) { Copy-Item -LiteralPath $ex -Destination $cfg -Force } else { throw ''agent.toml was not generated and agent.toml.example is missing'' } };'
+    + ' if (-not (Test-Path -LiteralPath $cfg)) { throw ''agent.toml was not generated'' };'
+    + ' $takeown=Get-Command ''takeown.exe'' -ErrorAction SilentlyContinue; if($takeown){try{& $takeown.Source /F $cfg /A | Out-Null}catch{}};'
+    + ' $icacls=Get-Command ''icacls.exe'' -ErrorAction SilentlyContinue; if($icacls){try{& $icacls.Source $cfg /inheritance:r /grant:r ''*S-1-5-18:F'' /grant:r ''*S-1-5-32-544:F'' /C /Q | Out-Null}catch{}};'
+    + ' $raw=[System.IO.File]::ReadAllText($cfg); if([string]::IsNullOrWhiteSpace($raw)) { throw ''agent.toml is empty'' };'
+    + ' if($icacls){try{& $icacls.Source $cfg /inheritance:r /grant:r ''*S-1-5-18:F'' /grant:r ''*S-1-5-32-544:F'' /C /Q | Out-Null}catch{}}'
+    + '"';
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): string;
 var
   Code: Integer;
@@ -268,7 +292,7 @@ begin
   Result := '';
   SaveEnrollParamsFileIfNeeded;
   Cmd := '-NoProfile -ExecutionPolicy Bypass -Command "'
-    + '$d=''' + ExpandConstant('{app}') + ''';'
+    + '$d=' + EdrPsSq(ExpandConstant('{app}')) + ';'
     + 'Stop-Service -Name ''FDSecurityAgent'' -Force -ErrorAction SilentlyContinue;'
     + 'Stop-Service -Name ''EdrAgent'' -Force -ErrorAction SilentlyContinue;'
     + 'Stop-Process -Name FDSensor -Force -ErrorAction SilentlyContinue;'

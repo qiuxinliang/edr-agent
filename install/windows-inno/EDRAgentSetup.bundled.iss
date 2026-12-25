@@ -532,7 +532,7 @@ begin
     Exit;
   SaveEnrollParamsFileIfNeeded;
   Cmd := '-NoProfile -ExecutionPolicy Bypass -Command "'
-    + '$d=''' + AppDir + ''';'
+    + '$d=' + EdrPsSq(AppDir) + ';'
     + 'Stop-ScheduledTask -TaskName ''{#MyServiceName}'' -ErrorAction SilentlyContinue;'
     + 'Stop-ScheduledTask -TaskName ''{#MyLegacyServiceName}'' -ErrorAction SilentlyContinue;'
     + 'try { $lp = Get-CimInstance Win32_Process -Filter \"Name = ''powershell.exe'' OR Name = ''pwsh.exe''\" -ErrorAction Stop | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and $_.CommandLine.IndexOf(''FDSensorTaskLaunch.ps1'', [System.StringComparison]::OrdinalIgnoreCase) -ge 0 }; foreach ($p in @($lp)) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue } } catch {};'
@@ -1050,7 +1050,7 @@ end;
 function EdrEnsureTomlPsParameters: string;
 begin
   Result := '-NoProfile -ExecutionPolicy Bypass -Command "'
-    + '$app=''' + ExpandConstant('{app}') + ''';'
+    + '$app=' + EdrPsSq(ExpandConstant('{app}')) + ';'
     + '$cfg=Join-Path $app ''agent.toml'';'
     + 'if(-not (Test-Path -LiteralPath $cfg)){throw ''agent.toml was not generated''};'
     + '$takeown=Get-Command ''takeown.exe'' -ErrorAction SilentlyContinue;'

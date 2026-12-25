@@ -489,7 +489,7 @@ namespace FDSecurity {
         try {
           if (Test-Path -LiteralPath $launcher) {
             try {
-              [IO.File]::Replace($tmp, $launcher, $null)
+              [IO.File]::Replace($tmp, $launcher, [NullString]::Value)
             } catch [System.IO.IOException] {
               throw
             } catch {

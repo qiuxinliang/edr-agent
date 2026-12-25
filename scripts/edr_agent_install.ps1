@@ -1364,7 +1364,9 @@ function Install-AgentAutorun {
   if ($HardenAcl) {
     $autorunArgs += "-HardenAcl"
   }
-  Invoke-Checked -Exe "powershell.exe" -ArgList $autorunArgs
+  $psExe = Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0\powershell.exe"
+  if (-not (Test-Path -LiteralPath $psExe)) { $psExe = "powershell.exe" }
+  Invoke-Checked -Exe $psExe -ArgList $autorunArgs
   Write-Host "Installed FDSecurityAgent startup task"
 }
 
@@ -1793,7 +1795,7 @@ function Ensure-CngAgentCSR {
   }
   $inf = New-CngCertreqInfText -SubjectCN $safeCN -ProviderName $ProviderName `
     -KeyName $safeKeyName -UseExistingKeySet ([bool]$KeyName)
-  [System.IO.File]::WriteAllText(([System.IO.Path]::GetFullPath($infPath)), $inf)
+  [System.IO.File]::WriteAllText(([System.IO.Path]::GetFullPath($infPath)), $inf, [System.Text.Encoding]::Unicode)
   # A generated name is owned by this transaction. An explicitly supplied
   # name remains caller-owned even when certreq is the compatibility path.
   if (-not $KeyName -and [System.Security.Cryptography.CngKey]::Exists(
