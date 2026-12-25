@@ -5182,7 +5182,13 @@ static int request_to_suffix_ex(const char *method, const char *suffix, const ch
   fprintf(stderr, "[ingest-http] request failed method=%s suffix=%s rc=%d err=%s resp=%.240s\n",
           method ? method : "-", suffix ? suffix : "-", rc, last_error[0] ? last_error : "-",
           out_body && out_body[0] ? out_body : "-");
-  if (rc == -1 && route_note_failure(last_error[0] ? last_error : "request_failed") &&
+  /* A slow or gateway-dropped fallback long-poll must not tear down a healthy
+   * active control stream by rotating routes. */
+  int skip_route_failover =
+      suffix && strncmp(suffix, "ingest/poll-commands", 20) == 0 &&
+      runtime_int_get(&s_stream_ready) != 0;
+  if (rc == -1 && !skip_route_failover &&
+      route_note_failure(last_error[0] ? last_error : "request_failed") &&
       method && strcmp(method, "GET") == 0) {
     if (out_body && out_cap > 0u) out_body[0] = '\0';
     if (!build_suffix_url(url, sizeof(url), suffix)) {
