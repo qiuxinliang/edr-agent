@@ -3701,6 +3701,17 @@ if ($ConfigureSensorPolicy) {
 
 if ($InstallAutorun) {
   Install-AgentAutorun
+} elseif ((Get-EnrollOs) -eq "windows") {
+  $existingTask = Get-ScheduledTask -TaskName "FDSecurityAgent" -ErrorAction SilentlyContinue
+  $runningAgents = @(Get-Process -Name "FDSensor", "edr_agent" -ErrorAction SilentlyContinue)
+  if ($existingTask -and ($existingTask.State -eq "Running" -or $runningAgents.Count -gt 0)) {
+    Write-Host "Restarting existing FDSecurityAgent task to apply new enrollment config..."
+    try { Stop-ScheduledTask -TaskName "FDSecurityAgent" -ErrorAction SilentlyContinue } catch {}
+    Start-Sleep -Seconds 1
+    Get-Process -Name "FDSensor", "edr_agent" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 1
+    Start-ScheduledTask -TaskName "FDSecurityAgent" -ErrorAction SilentlyContinue
+  }
 }
 $script:EDR_INSTALL_TRANSACTION_COMMITTED = $true
 $script:EDR_INSTALL_TRANSACTION_ACTIVE = $false

@@ -48,6 +48,22 @@ static void control_ack_mark_pending_snapshot_stale(void);
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <winreg.h>
+#include <wincrypt.h>
+#ifdef X509_NAME
+#undef X509_NAME
+#endif
+#ifdef X509_CERT_PAIR
+#undef X509_CERT_PAIR
+#endif
+#ifdef X509_EXTENSIONS
+#undef X509_EXTENSIONS
+#endif
+#ifdef OCSP_REQUEST
+#undef OCSP_REQUEST
+#endif
+#ifdef OCSP_RESPONSE
+#undef OCSP_RESPONSE
+#endif
 #ifdef EDR_HAVE_CURL_HTTP2
 #ifndef SECURITY_WIN32
 #define SECURITY_WIN32
@@ -69,6 +85,7 @@ static void control_ack_mark_pending_snapshot_stale(void);
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/rand.h>
+#include <openssl/x509.h>
 #endif
 
 #ifdef EDR_HAVE_CURL_HTTP2
@@ -3509,10 +3526,49 @@ static SSL_CTX *new_https_ctx(void) {
         SSL_CTX_free(ctx);
         return NULL;
       }
-    } else if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
-      runtime_failure_openssl("https default ca load failed");
-      SSL_CTX_free(ctx);
-      return NULL;
+    } else {
+#ifdef _WIN32
+      int loaded = 0;
+      X509_STORE *store = SSL_CTX_get_cert_store(ctx);
+      if (store) {
+        static const DWORD kStoreLocations[2] = {
+          CERT_SYSTEM_STORE_LOCAL_MACHINE,
+          CERT_SYSTEM_STORE_CURRENT_USER
+        };
+        for (size_t i = 0; i < 2; ++i) {
+          HCERTSTORE win_store = CertOpenStore(
+              CERT_STORE_PROV_SYSTEM_W, 0, 0, kStoreLocations[i], L"ROOT");
+          if (!win_store) continue;
+          PCCERT_CONTEXT cert_ctx = NULL;
+          while ((cert_ctx = CertEnumCertificatesInStore(win_store, cert_ctx)) != NULL) {
+            const unsigned char *p = cert_ctx->pbCertEncoded;
+            X509 *x509 = d2i_X509(NULL, &p, (long)cert_ctx->cbCertEncoded);
+            if (!x509) continue;
+            if (X509_STORE_add_cert(store, x509) == 1) {
+              loaded++;
+            } else {
+              unsigned long err = ERR_peek_last_error();
+              if (ERR_GET_REASON(err) == X509_R_CERT_ALREADY_IN_HASH_TABLE) {
+                ERR_clear_error();
+              }
+            }
+            X509_free(x509);
+          }
+          CertCloseStore(win_store, 0);
+        }
+      }
+      if (loaded == 0 && SSL_CTX_set_default_verify_paths(ctx) != 1) {
+        runtime_failure_openssl("https default ca load failed");
+        SSL_CTX_free(ctx);
+        return NULL;
+      }
+#else
+      if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
+        runtime_failure_openssl("https default ca load failed");
+        SSL_CTX_free(ctx);
+        return NULL;
+      }
+#endif
     }
   }
   if (s_client_cert_file[0] && s_client_key_file[0]) {
