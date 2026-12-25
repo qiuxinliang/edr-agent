@@ -27,6 +27,7 @@ trap cleanup EXIT HUP INT TERM
 # directory and are removed only after the child has exited.
 EDR_QUEUE_PATH="$work_dir/queue.db" \
 EDR_EVIDENCE_CACHE_PATH="$work_dir/evidence.db" \
+EDR_COMMAND_STATE_DIR="$work_dir/command-state" \
   "$AGENT" &
 pid=$!
 sleep 1

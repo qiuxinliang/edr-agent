@@ -182,8 +182,9 @@ int main(void) {
   }
   if (contains(agent, "edr_attack_surface_execute(") ||
       !contains(agent, "edr_agent_queue_attack_surface(\"agent_start\"") ||
-      !contains(agent, "edr_agent_queue_attack_surface(\"config_reload\"") ||
-      !contains(agent, "edr_agent_queue_attack_surface(\"remote_config_reload\"")) {
+      !contains(agent, "agent->asurf_enrolled_posted ? \"config_reload\" : \"policy_enable_initial\"") ||
+      !contains(agent, "agent->asurf_enrolled_posted ? \"remote_config_reload\" : \"policy_enable_initial\"") ||
+      !contains(agent, "edr_agent_queue_attack_surface(reason, now)")) {
     fprintf(stderr, "agent main/config loops must queue attack-surface collection\n");
     free(branch);
     free(command);

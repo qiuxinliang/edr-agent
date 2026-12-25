@@ -316,7 +316,7 @@ int main(void) {
       "p0_bind_process_generation(&br)",
       "proven unrelated FileReads must be excluded before live actor failure can latch P0");
   ok &= require_order_in_function(
-      preprocess, "static void process_one_slot(", "static DWORD WINAPI preprocess_main(",
+      preprocess, "static void process_slot_contents(", "static void process_one_slot(",
       "if (br.collector_evidence_gate[0])", "\"verified_path_miss\"",
       "path filtering must never discard an existing collector failure assertion");
   ok &= require_contains(preprocess, "edr_p0_rule_source_only_capability_healthy_for_event(EDR_EVENT_FILE_READ",
@@ -446,8 +446,10 @@ int main(void) {
   ok &= require_contains(collector,
                          "edr_p0_rule_ir_file_read_path_may_match(canonical_path, NULL)",
                          "NameCreate must classify protected bindings from the active path projection");
-  ok &= require_contains(collector, "edr_collector_file_key_cache_alloc_locked(int critical)",
+  ok &= require_contains(collector, "edr_collector_file_key_cache_alloc_locked(",
                          "FileKey allocation must distinguish protected and ordinary bindings");
+  ok &= require_contains(collector, "int critical, uint64_t event_ns)",
+                         "FileKey allocation signature must include critical flag and event timestamp");
   ok &= require_contains(collector, "s_health.file_read_critical_binding_capacity_exhausted++",
                          "a full protected FileKey range must be observable rather than evicted");
   ok &= require_contains(collector, "if (critical) {\n    s_health.file_read_critical_binding_capacity_exhausted++",

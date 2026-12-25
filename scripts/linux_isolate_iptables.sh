@@ -115,7 +115,7 @@ case "$ACTION" in
      else
       for proto in udp tcp;do plan_rule "$tool" "$chain" -p "$proto" -m "$proto" --dport 53 -j ACCEPT;done
      fi
-     local -a mgmt_match=()
+     mgmt_match=()
      if [[ ${EDR_ISOLATE_AGENT_UID:-} =~ ^[0-9]+$ ]];then
       mgmt_match+=(-m owner --uid-owner "$EDR_ISOLATE_AGENT_UID")
      fi
@@ -126,7 +126,7 @@ case "$ACTION" in
      for addr in "${addrs[@]}";do
       if [[ $tool = ip6tables && $addr != *:* || $tool = iptables && $addr = *:* ]];then continue;fi
       [[ $addr = */* ]] || { if [[ $addr = *:* ]];then addr=$addr/128;else addr=$addr/32;fi; }
-      for port in "${ports[@]}";do plan_rule "$tool" "$chain" -d "$addr" -p tcp -m tcp --dport "$port" "${mgmt_match[@]}" -j ACCEPT;done
+      for port in "${ports[@]}";do plan_rule "$tool" "$chain" -d "$addr" -p tcp -m tcp --dport "$port" ${mgmt_match[@]+"${mgmt_match[@]}"} -j ACCEPT;done
      done
     fi
     plan_rule "$tool" "$chain" -j DROP
