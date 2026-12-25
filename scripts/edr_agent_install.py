@@ -18,8 +18,6 @@
   python3 edr_agent_install.py [--output PATH] [--dry-run] [--generate-only]
 """
 
-from __future__ import annotations
-
 import argparse
 import hashlib
 import json
@@ -35,7 +33,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 _ENROLL_SECRET_FIELDS = {
@@ -107,7 +105,7 @@ def _redact_enroll_payload(raw: str) -> str:
     return json.dumps(obj, ensure_ascii=False)
 
 
-def _normalize_api_base(raw: str) -> tuple[str, str, str]:
+def _normalize_api_base(raw: str) -> Tuple[str, str, str]:
     value = (raw or "").strip().rstrip("/")
     parsed = urllib.parse.urlsplit(value)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
@@ -364,8 +362,13 @@ def enroll(api_base: str, token: str, agent_version: str, csr_pem: str, *, opene
         headers={"Content-Type": "application/json"},
     )
     ctx = None
-    if opener is None and os.environ.get("EDR_INSECURE_TLS") == "1":
-        ctx = ssl._create_unverified_context()
+    if opener is None:
+        if os.environ.get("EDR_INSECURE_TLS") == "1":
+            ctx = ssl._create_unverified_context()
+        else:
+            ca_env = os.environ.get("EDR_CA_CERT", "").strip()
+            if ca_env and os.path.isfile(ca_env):
+                ctx = ssl.create_default_context(cafile=ca_env)
     try:
         opened = urllib.request.urlopen(req, timeout=120, context=ctx) if opener is None else opener.open(req, timeout=120)
         with opened as resp:
@@ -405,7 +408,7 @@ def enroll(api_base: str, token: str, agent_version: str, csr_pem: str, *, opene
         sys.exit(1)
 
 
-def _default_cert_paths() -> tuple[str, str, str]:
+def _default_cert_paths() -> Tuple[str, str, str]:
     if sys.platform.lower().startswith("win"):
         base = r"C:\Program Files\FDSecurity\certs"
     else:
@@ -421,7 +424,7 @@ def _default_csr_path(key_path: str) -> str:
     return os.environ.get("EDR_CLIENT_CSR", os.path.join(os.path.dirname(os.path.abspath(key_path)), "client.csr.pem"))
 
 
-def _run_checked(args: list[str], *, timeout=None) -> None:
+def _run_checked(args: List[str], *, timeout=None) -> None:
     try:
         subprocess.run(args, check=True, timeout=timeout)
     except FileNotFoundError:
@@ -642,7 +645,7 @@ def _secure_staged_file_windows(path: Path) -> None:
 
 def _stage_validated_config(
     path: str, text: str, allow_missing_agent: bool = False, *, validator: Optional[Path] = None
-) -> tuple[Path, Path, Optional[Path]]:
+) -> Tuple[Path, Path, Optional[Path]]:
     target = Path(path).expanduser().resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, staged_name = tempfile.mkstemp(prefix=f".{target.name}.config-test-", suffix=".tmp", dir=target.parent)
@@ -910,11 +913,14 @@ def _managed_receipt(path: Path, receipt: dict) -> None:
             os.fsync(target.fileno())
         os.replace(staged, path)
     finally:
-        staged.unlink(missing_ok=True)
+        try:
+            staged.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def _managed_openssl(*args: str) -> bytes:
-    result = subprocess.run(["openssl", *args], capture_output=True, timeout=30)
+    result = subprocess.run(["openssl", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
     if result.returncode:
         raise _ManagedBootstrapError("managed enrollment OpenSSL certificate validation failed")
     return result.stdout
@@ -1120,6 +1126,9 @@ def main() -> None:
         or os.environ.get("EDR_CLIENT_CERT")
         or os.environ.get("EDR_CLIENT_KEY")
     )
+    explicit_server_ca = bool(os.environ.get("EDR_CA_CERT", "").strip() and os.path.isfile(ca_path))
+    client_issuer_ca_path = os.path.join(os.path.dirname(os.path.abspath(cert_path)), "client-issuer-ca.pem")
+    effective_ca_path = ca_path if explicit_server_ca else ""
     effective_key_path = key_path if use_cert_paths and key_provider == "pem" else ""
     cert_store = r"LocalMachine\My" if key_provider in {"cng", "tpm"} else ""
     cert_thumbprint = _pem_thumbprint_sha1(out["client_cert"]) if out["client_cert"] else ""
@@ -1129,7 +1138,7 @@ def main() -> None:
         out["tenant_id"],
         out["rest_base"],
         out.get("rest_bearer_token", ""),
-        ca_path if use_cert_paths else "",
+        effective_ca_path,
         cert_path if use_cert_paths else "",
         effective_key_path,
         key_provider,
@@ -1155,7 +1164,7 @@ def main() -> None:
         validated_by = _install_enrollment_config(
             path,
             text,
-            ca_path,
+            client_issuer_ca_path,
             out["ca_cert"],
             cert_path,
             out["client_cert"],

@@ -241,6 +241,73 @@ class ManagedBootstrapTest(unittest.TestCase):
             text,
         )
 
+    def test_installer_source_is_python_36_compatible(self):
+        import re
+
+        src = (SOURCE / "scripts/edr_agent_install.py").read_text(encoding="utf-8")
+        self.assertNotIn("from __future__ import annotations", src)
+        self.assertNotIn("missing_ok=", src)
+        self.assertNotIn("capture_output=", src)
+        self.assertIsNone(re.search(r"\b(?:list|tuple|dict|set)\[", src))
+
+    def test_standalone_enroll_loads_edr_ca_cert_for_https(self):
+        ca_file = self.root / "server-ca.pem"
+        ca_file.write_text("dummy-ca", encoding="utf-8")
+        fake_ctx = object()
+
+        class _FakeResp:
+            status = 201
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, *args):
+                return json.dumps({"code": "OK", "data": self.payload}).encode("utf-8")
+
+        _FakeResp.payload = dict(self.response)
+        with mock.patch.dict(os.environ, {"EDR_CA_CERT": str(ca_file)}, clear=False), \
+                mock.patch.object(installer.ssl, "create_default_context", return_value=fake_ctx) as mk_ctx, \
+                mock.patch.object(installer.urllib.request, "urlopen", return_value=_FakeResp()) as urlopen:
+            os.environ.pop("EDR_INSECURE_TLS", None)
+            REAL_ENROLL("https://platform.example", "tok", "3.2.642", "csr-pem")
+        mk_ctx.assert_called_once_with(cafile=str(ca_file))
+        self.assertIs(urlopen.call_args[1]["context"], fake_ctx)
+
+    def test_standalone_main_splits_client_issuer_ca_from_server_ca(self):
+        ca_file = self.root / "server-ca.pem"
+        cert_file = self.root / "client.pem"
+        key_file = self.root / "client-key.pem"
+        ca_file.write_text("platform-server-ca", encoding="utf-8")
+        captured = {}
+
+        def fake_install(path, text, ca_path, ca_text, c_path, c_text, provider, allow_missing_agent=False):
+            captured["text"] = text
+            captured["ca_path"] = ca_path
+            captured["ca_text"] = ca_text
+            return Path("/fixture/edr_agent")
+
+        env = {
+            "EDR_API_BASE": "https://platform.example",
+            "EDR_ENROLL_TOKEN": "fixture-enroll-secret",
+            "EDR_CA_CERT": str(ca_file),
+            "EDR_CLIENT_CERT": str(cert_file),
+            "EDR_CLIENT_KEY": str(key_file),
+        }
+        argv = ["edr_agent_install.py", "--output", str(self.root / "agent.toml")]
+        with mock.patch.dict(os.environ, env, clear=False), \
+                mock.patch.object(installer.sys, "argv", argv), \
+                mock.patch.object(installer, "enroll", return_value=dict(self.response)), \
+                mock.patch.object(installer, "_install_enrollment_config", side_effect=fake_install):
+            installer.main()
+
+        self.assertEqual(str(self.root / "client-issuer-ca.pem"), captured["ca_path"])
+        self.assertEqual("fixture-ca", captured["ca_text"])
+        self.assertEqual("platform-server-ca", ca_file.read_text(encoding="utf-8"))
+        self.assertIn(f'ca_cert              = "{ca_file}"', captured["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

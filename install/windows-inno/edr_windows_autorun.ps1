@@ -638,6 +638,18 @@ $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnB
 Write-AutorunStage 'register_task'
 Register-ScheduledTask -TaskName $TaskName -Action $sta -Trigger $trg -Principal $prc -Settings $set -Force | Out-Null
 Unregister-ScheduledTask -TaskName $LegacyTaskName -Confirm:$false -ErrorAction SilentlyContinue
+# Ensure mutual exclusion with Windows Service mode so reboot cannot launch dual Agents.
+foreach ($svcName in @($TaskName, $LegacyTaskName)) {
+  try {
+    $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+    if ($svc) {
+      if ($svc.Status -ne "Stopped") {
+        Stop-Service -Name $svcName -Force -ErrorAction SilentlyContinue
+      }
+      & sc.exe delete $svcName 2>$null | Out-Null
+    }
+  } catch {}
+}
 if (-not $NoStart) {
   Start-ScheduledTask -TaskName $TaskName
 }

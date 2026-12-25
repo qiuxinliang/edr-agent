@@ -1105,6 +1105,23 @@ static int stage_install_service(const wchar_t *install_dir, const wchar_t *exe_
 
   CloseServiceHandle(svc);
   CloseServiceHandle(scm);
+  /* Ensure mutual exclusion with Scheduled Task mode so reboot cannot start dual Agents. */
+  {
+    wchar_t schtasks[MAX_PATH * 2], ps[MAX_PATH * 2];
+    system_exe_path(schtasks, sizeof(schtasks) / sizeof(schtasks[0]), L"schtasks.exe");
+    (void)run_process_wait(schtasks, L"/End /TN \"FDSecurityAgent\"", install_dir, log_path, 30000);
+    (void)run_process_wait(schtasks, L"/End /TN \"EdrAgent\"", install_dir, log_path, 30000);
+    (void)run_process_wait(schtasks, L"/Delete /F /TN \"FDSecurityAgent\"", install_dir, log_path, 30000);
+    (void)run_process_wait(schtasks, L"/Delete /F /TN \"EdrAgent\"", install_dir, log_path, 30000);
+    windows_powershell_path(ps, sizeof(ps) / sizeof(ps[0]));
+    (void)run_process_wait(
+        ps,
+        L"-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \""
+        L"try { Get-CimInstance Win32_Process -Filter 'Name=''powershell.exe'' OR Name=''pwsh.exe''' -ErrorAction Stop | "
+        L"Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and $_.CommandLine.IndexOf('FDSensorTaskLaunch.ps1',[System.StringComparison]::OrdinalIgnoreCase) -ge 0 } | "
+        L"ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } } catch {}\"",
+        install_dir, log_path, 15000);
+  }
   append_log_utf8(log_path, L"stage=install-service ok");
   return 0;
 }
@@ -1139,6 +1156,9 @@ static int stage_install_autorun(const wchar_t *install_dir, const wchar_t *exe_
   args[(sizeof(args) / sizeof(args[0])) - 1] = 0;
   int rc = run_process_wait(powershell, args, install_dir, log_path, 120000);
   if (rc != 0) return 43;
+  /* Ensure mutual exclusion with Windows Service mode so reboot cannot start dual Agents. */
+  delete_service_by_name(DEFAULT_SERVICE_NAME, log_path);
+  delete_service_by_name(L"EdrAgent", log_path);
   append_log_utf8(log_path, L"stage=install-autorun ok");
   return 0;
 }

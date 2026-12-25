@@ -198,7 +198,7 @@ begin
   T := EdrCmdToken;
   if ((A <> '') and (T = '')) or ((A = '') and (T <> '')) then
   begin
-    MsgBox('EDR: provide both API base and enroll token (/EDR_API_BASE= + /EDR_ENROLL_TOKEN= or /API= + /TOK=), or omit both.', mbError, MB_OK);
+    SuppressibleMsgBox('EDR: provide both API base and enroll token (/EDR_API_BASE= + /EDR_ENROLL_TOKEN= or /API= + /TOK=), or omit both.', mbError, MB_OK, IDOK);
     Result := False;
     Exit;
   end;

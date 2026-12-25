@@ -343,13 +343,13 @@ begin
   EdrLoadCmdlineEnroll;
   if EdrCmdUpgradeExisting and EdrCmdRepairBaseline then
   begin
-    MsgBox('EDR: choose either existing-install upgrade or baseline repair, not both.', mbError, MB_OK);
+    SuppressibleMsgBox('EDR: choose either existing-install upgrade or baseline repair, not both.', mbError, MB_OK, IDOK);
     Result := False;
     Exit;
   end;
   if EdrCmdRepairBaseline and (EdrCmdRepairBackupDir = '') then
   begin
-    MsgBox('EDR: baseline repair requires /EDR_REPAIR_BACKUP_DIR with the immutable updater backup.', mbError, MB_OK);
+    SuppressibleMsgBox('EDR: baseline repair requires /EDR_REPAIR_BACKUP_DIR with the immutable updater backup.', mbError, MB_OK, IDOK);
     Result := False;
     Exit;
   end;
@@ -357,7 +357,7 @@ begin
   begin
     if EdrHasCmdlineEnroll then
     begin
-      MsgBox('EDR: existing-install upgrade or repair preserves endpoint identity and must not include enrollment parameters.', mbError, MB_OK);
+      SuppressibleMsgBox('EDR: existing-install upgrade or repair preserves endpoint identity and must not include enrollment parameters.', mbError, MB_OK, IDOK);
       Result := False;
       Exit;
     end;
@@ -368,13 +368,13 @@ begin
   begin
     if (A <> '') or (T <> '') then
     begin
-      MsgBox('EDR: use either /EDR_ENROLL_PARAMS_FILE or /EDR_API_BASE + /EDR_ENROLL_TOKEN, not both.', mbError, MB_OK);
+      SuppressibleMsgBox('EDR: use either /EDR_ENROLL_PARAMS_FILE or /EDR_API_BASE + /EDR_ENROLL_TOKEN, not both.', mbError, MB_OK, IDOK);
       Result := False;
       Exit;
     end;
     if not FileExists(EdrCmdParamsFile) then
     begin
-      MsgBox('EDR: enroll params file not found: ' + EdrCmdParamsFile, mbError, MB_OK);
+      SuppressibleMsgBox('EDR: enroll params file not found: ' + EdrCmdParamsFile, mbError, MB_OK, IDOK);
       Result := False;
       Exit;
     end;
@@ -383,7 +383,7 @@ begin
   end;
   if ((A <> '') and (T = '')) or ((A = '') and (T <> '')) then
   begin
-    MsgBox('EDR: provide both API base and enroll token (/EDR_API_BASE= + /EDR_ENROLL_TOKEN= or /API= + /TOK=), or omit both.', mbError, MB_OK);
+    SuppressibleMsgBox('EDR: provide both API base and enroll token (/EDR_API_BASE= + /EDR_ENROLL_TOKEN= or /API= + /TOK=), or omit both.', mbError, MB_OK, IDOK);
     Result := False;
     Exit;
   end;
@@ -533,10 +533,15 @@ begin
   SaveEnrollParamsFileIfNeeded;
   Cmd := '-NoProfile -ExecutionPolicy Bypass -Command "'
     + '$d=''' + AppDir + ''';'
+    + 'Stop-ScheduledTask -TaskName ''{#MyServiceName}'' -ErrorAction SilentlyContinue;'
+    + 'Stop-ScheduledTask -TaskName ''{#MyLegacyServiceName}'' -ErrorAction SilentlyContinue;'
+    + 'try { $lp = Get-CimInstance Win32_Process -Filter \"Name = ''powershell.exe'' OR Name = ''pwsh.exe''\" -ErrorAction Stop | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and $_.CommandLine.IndexOf(''FDSensorTaskLaunch.ps1'', [System.StringComparison]::OrdinalIgnoreCase) -ge 0 }; foreach ($p in @($lp)) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue } } catch {};'
     + 'Stop-Service -Name ''{#MyServiceName}'' -Force -ErrorAction SilentlyContinue;'
     + 'Stop-Service -Name ''{#MyLegacyServiceName}'' -Force -ErrorAction SilentlyContinue;'
     + 'Stop-Process -Name ''FDSensor'' -Force -ErrorAction SilentlyContinue;'
     + 'Stop-Process -Name ''{#MyLegacyProcessName}'' -Force -ErrorAction SilentlyContinue;'
+    + '$dl=[DateTime]::UtcNow.AddSeconds(5);'
+    + 'while([DateTime]::UtcNow -lt $dl){ if(-not (Get-Process -Name ''FDSensor'',''{#MyLegacyProcessName}'' -ErrorAction SilentlyContinue)){ break }; Start-Sleep -Milliseconds 200 };'
     + 'Remove-Item -LiteralPath (Join-Path $d ''FDSensor.pid'') -Force -ErrorAction SilentlyContinue;'
     + 'Remove-Item -LiteralPath (Join-Path $d ''edr_agent.pid'') -Force -ErrorAction SilentlyContinue;'
     + '"';

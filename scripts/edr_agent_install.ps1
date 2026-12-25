@@ -120,6 +120,13 @@ if ((Get-EnrollOs) -eq "windows" -and $InstallDir) {
   if (-not $env:EDR_CLIENT_KEY) { $ClientKeyPath = Join-Path $InstallDir "certs\client-key.pem" }
   if (-not $env:EDR_CLIENT_CSR) { $ClientCsrPath = Join-Path $InstallDir "certs\client.csr.pem" }
 }
+$ClientIssuerCaPath = if ((Get-EnrollOs) -eq "windows" -and $InstallDir) {
+  Join-Path $InstallDir "certs\client-issuer-ca.pem"
+} elseif ($CaCertPath) {
+  Join-Path (Split-Path -Parent $CaCertPath) "client-issuer-ca.pem"
+} else {
+  ""
+}
 
 # Headless packages may carry a signed Bootstrap CA under certs/. Discover it
 # automatically so scripted installs get the same TLS trust as Setup UI.
@@ -660,11 +667,19 @@ function Repair-RuntimeFileAcls {
   if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return }
   $icacls = Get-Command "icacls.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
   if (-not $icacls) { throw "icacls.exe not found" }
-  foreach ($item in @(Get-ChildItem -LiteralPath $Path -File -Force -Recurse -ErrorAction SilentlyContinue)) {
-    try { & takeown.exe /F $item.FullName /A 2>$null | Out-Null } catch {}
-    & $icacls.Source $item.FullName /inheritance:r /grant:r "*S-1-5-18:F" /grant:r "*S-1-5-32-544:F" /C /Q | Out-Null
+  # Establish the private parent before resetting descendants. One native tree
+  # operation avoids per-file process storms and gives existing and future files
+  # the same SYSTEM/Administrators-only policy without following symlinks.
+  $acl = [Security.AccessControl.DirectorySecurity]::new()
+  $acl.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)',
+    [Security.AccessControl.AccessControlSections]::Access)
+  Set-Acl -LiteralPath $Path -AclObject $acl -ErrorAction Stop
+  $hasChildren = $false
+  foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($Path)) { $hasChildren = $true; break }
+  if ($hasChildren) {
+    & $icacls.Source (Join-Path $Path '*') /reset /T /L /C /Q | Out-Null
     if ($LASTEXITCODE -ne 0) {
-      throw "file ACL repair failed with exit code $LASTEXITCODE path=$($item.FullName)"
+      throw "file ACL repair failed with exit code $LASTEXITCODE path=$Path"
     }
   }
 }
@@ -689,11 +704,6 @@ function Repair-InstallRuntimeAcls {
       if (-not (Test-Path -LiteralPath $path)) {
         New-Item -ItemType Directory -Path $path -Force | Out-Null
       }
-      try { & takeown.exe /F $path /A /R /D Y 2>$null | Out-Null } catch {}
-      & $icacls.Source $path /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" /grant:r "*S-1-5-32-544:(OI)(CI)F" /T /C /Q | Out-Null
-      if ($LASTEXITCODE -ne 0) {
-        throw "directory ACL repair failed with exit code $LASTEXITCODE path=$path"
-      }
       Repair-RuntimeFileAcls -Path $path
     } catch {
       Write-Warning ("failed to harden runtime path ACL: " + $path + " " + $_.Exception.Message)
@@ -711,9 +721,11 @@ function Repair-InstallRuntimeAcls {
     } catch {}
   }
 
+  # Only grant Users:RX on top-level install artifacts and edr_config\*; never
+  # recurse into evidence/logs/diagnostics/upload_outbox/state/certs/queue.
   foreach ($publicPattern in @("*.exe", "*.dll", "*.ps1", "*.json", "*.enc", "*.example", "*.txt", "edr_config\*")) {
     try {
-      Get-ChildItem -Path (Join-Path $InstallRoot $publicPattern) -Force -Recurse -ErrorAction SilentlyContinue |
+      Get-ChildItem -Path (Join-Path $InstallRoot $publicPattern) -File -Force -ErrorAction SilentlyContinue |
         ForEach-Object {
           try { & $icacls.Source $_.FullName /grant:r "*S-1-5-18:F" /grant:r "*S-1-5-32-544:F" /grant:r "*S-1-5-32-545:RX" /C /Q | Out-Null } catch {}
           try { Unblock-File -LiteralPath $_.FullName -ErrorAction SilentlyContinue } catch {}
@@ -1134,7 +1146,7 @@ function Assert-WindowsInstallCompatibility {
       $failures.Add("certreq.exe is required because native CNG CSR or certificate binding capability is unavailable") | Out-Null
     }
   }
-  if ($TrustCa -and (-not $CaCertPath -or -not (Test-Path -LiteralPath $CaCertPath -PathType Leaf))) {
+  if ($TrustCa -and (-not $CaCertPath -or (-not $EnrollToken -and -not (Test-Path -LiteralPath $CaCertPath -PathType Leaf)))) {
     $failures.Add(("TrustCa was requested but the CA file is missing: {0}" -f $CaCertPath)) | Out-Null
   }
   $failure = ($failures -join " | ")
@@ -2573,9 +2585,20 @@ $rest = if ($d.rest_base_url) { ([string]$d.rest_base_url).TrimEnd("/") } else {
 $agentApiBase = if ($RelayUrl -and $RelayUrl.Trim()) { $RelayUrl.Trim().TrimEnd("/") } else { $rest }
 $serverIssuedCert = ($d.ca_cert -and $d.client_cert)
 $bootstrapCaAvailable = [bool]($BootstrapCaCertPath -and (Test-Path -LiteralPath $BootstrapCaCertPath))
+$explicitServerCaEnv = [bool]($env:EDR_CA_CERT -and $CaCertPath -and (Test-Path -LiteralPath $CaCertPath -PathType Leaf))
 $useCertPaths = [bool]($serverIssuedCert -or $bootstrapCaAvailable -or $env:EDR_CA_CERT -or $env:EDR_CLIENT_CERT -or $env:EDR_CLIENT_KEY)
 $UseNativeWindowsStore = ((Get-EnrollOs) -eq "windows" -and ($effectiveKeyProvider -eq "cng" -or ($effectiveKeyProvider -eq "tpm" -and -not $TpmKeyUri)))
-$EffectiveCaCertPath = if ($useCertPaths) { $CaCertPath } else { "" }
+if ($bootstrapCaAvailable -or $explicitServerCaEnv) {
+  $EffectiveCaCertPath = $CaCertPath
+} elseif ((Get-EnrollOs) -eq "windows") {
+  # Leave [server].ca_cert empty on Windows unless an explicit HTTPS server CA is
+  # supplied so OpenSSL/Schannel trust the Windows ROOT store (covering public CAs,
+  # AD CS roots, and any mTLS issuing CA installed into LocalMachine\Root) instead
+  # of pinning HTTPS verification solely to the internal client-issuer CA.
+  $EffectiveCaCertPath = ""
+} else {
+  $EffectiveCaCertPath = if ($serverIssuedCert) { $ClientIssuerCaPath } elseif ($useCertPaths) { $CaCertPath } else { "" }
+}
 $EffectiveClientCertPath = if ($useCertPaths -and -not $UseNativeWindowsStore) { $ClientCertPath } else { "" }
 $EffectiveClientKeyPath = if ($useCertPaths -and $effectiveKeyProvider -eq "pem") { $ClientKeyPath } else { "" }
 $EffectiveCertStore = if ($UseNativeWindowsStore) { "LocalMachine\MY" } else { "" }
@@ -3617,19 +3640,21 @@ if ($d.ca_cert -or $d.client_cert) {
   if (-not ($d.ca_cert -and $d.client_cert)) {
     Write-Error "enroll response returned an incomplete mTLS certificate bundle"
   }
-  Write-PemNoBom -Path $CaCertPath -Text $d.ca_cert
+  $issuedCaTarget = if ($ClientIssuerCaPath) { $ClientIssuerCaPath } else { $CaCertPath }
+  Write-PemNoBom -Path $issuedCaTarget -Text $d.ca_cert
   Write-PemNoBom -Path $ClientCertPath -Text $d.client_cert
   # certreq validates the issued chain against LocalMachine\Root. The enrollment
-  # CA may be trusted automatically only when its response arrived over bootstrap-verified HTTPS.
+  # CA may be trusted automatically only when its response arrived over verified HTTPS
+  # (either bootstrap-pinned CA/leaf or OS-trusted HTTPS root) without EDR_INSECURE_TLS=1.
   $enrollmentTransportAuthenticated = $false
   try {
     $enrollmentUri = [System.Uri]$uri
-    $enrollmentTransportAuthenticated = ($script:EDR_BOOTSTRAP_TLS_VALIDATION_ENABLED -and $enrollmentUri.Scheme -eq "https" -and $env:EDR_INSECURE_TLS -ne "1")
+    $enrollmentTransportAuthenticated = ($enrollmentUri.Scheme -eq "https" -and $env:EDR_INSECURE_TLS -ne "1")
   } catch {
   }
   $shouldInstallEnrollmentCaTrust = [bool]$TrustCa -or ($UseNativeWindowsStore -and $enrollmentTransportAuthenticated)
   if ($shouldInstallEnrollmentCaTrust) {
-    Install-BootstrapCaTrust -Path $CaCertPath
+    Install-BootstrapCaTrust -Path $issuedCaTarget
   } elseif ($UseNativeWindowsStore) {
     throw "Windows certificate-store acceptance requires a trusted issuing CA; use verified HTTPS bootstrap or set -TrustCa explicitly"
   }
@@ -3644,8 +3669,12 @@ if ($d.ca_cert -or $d.client_cert) {
 if ($d.client_key) {
   Write-Warning "enroll response included deprecated client_key; ignoring it because the endpoint private key is generated locally"
 }
-if (-not $d.ca_cert -and $bootstrapCaAvailable) {
-  Write-PemNoBom -Path $CaCertPath -Text ([System.IO.File]::ReadAllText(([System.IO.Path]::GetFullPath($BootstrapCaCertPath))))
+if ($bootstrapCaAvailable) {
+  $bootstrapFull = [System.IO.Path]::GetFullPath($BootstrapCaCertPath)
+  $serverCaFull = [System.IO.Path]::GetFullPath($CaCertPath)
+  if (-not [string]::Equals($bootstrapFull, $serverCaFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+    Write-PemNoBom -Path $CaCertPath -Text ([System.IO.File]::ReadAllText($bootstrapFull))
+  }
 }
 Write-PemNoBom -Path $TomlSigningPublicKeyPath -Text $CommandSigningPublicKeyPEM
 $writtenCommandSigningPublicKeyPEM = [System.IO.File]::ReadAllText(

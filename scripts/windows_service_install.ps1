@@ -378,6 +378,15 @@ function Install-AgentService {
       "actions=", "restart/60000/restart/60000",
       "reset=", "86400"
     )
+    foreach ($taskName in @($ServiceName, "EdrAgent")) {
+      try { Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue } catch {}
+      try { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue } catch {}
+    }
+    try {
+      $launchers = Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe' OR Name = 'pwsh.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and $_.CommandLine.IndexOf("FDSensorTaskLaunch.ps1", [System.StringComparison]::OrdinalIgnoreCase) -ge 0 }
+      foreach ($p in @($launchers)) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+    } catch {}
     if (-not $NoStart) {
       Start-Service -Name $ServiceName
     }
@@ -401,6 +410,15 @@ function Install-AgentService {
     "actions=", "restart/60000/restart/60000",
     "reset=", "86400"
   )
+  foreach ($taskName in @($ServiceName, "EdrAgent")) {
+    try { Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue } catch {}
+    try { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue } catch {}
+  }
+  try {
+    $launchers = Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe' OR Name = 'pwsh.exe'" -ErrorAction SilentlyContinue |
+      Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and $_.CommandLine.IndexOf("FDSensorTaskLaunch.ps1", [System.StringComparison]::OrdinalIgnoreCase) -ge 0 }
+    foreach ($p in @($launchers)) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+  } catch {}
   if (-not $NoStart) {
     Start-Service -Name $ServiceName
   }
