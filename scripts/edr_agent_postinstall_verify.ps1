@@ -364,10 +364,24 @@ $checks.Add((New-Check -Name "tenant_id" -Status $tenantStatus -Message $tenantM
 $checks.Add((New-Check -Name "rest_base_url" -Status $restStatus -Message $restMessage)) | Out-Null
 $checks.Add((New-Check -Name "proxy_config" -Status "ok" -Message (Format-ProxySummary -Mode $proxyMode -Url $proxyUrl))) | Out-Null
 
+function Set-VerifyTlsCompatibility {
+  try {
+    $release = (Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full" -Name "Release" -ErrorAction SilentlyContinue).Release
+    if ($null -eq $release -or [int]$release -lt 461808 -or -not [Enum]::IsDefined([Net.SecurityProtocolType], "SystemDefault")) {
+      [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
+    } else {
+      [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::SystemDefault
+    }
+  } catch {
+    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
+  }
+}
+
 $policyStatus = "skipped"
 $policyMessage = "runtime_policy_url missing"
 $policyVersion = ""
 if ($runtimePolicyUrl) {
+  Set-VerifyTlsCompatibility
   $policyCheck = Invoke-AgentPolicyVerification -Path $ConfigPath -Url $runtimePolicyUrl -RestBaseUrl $restBase -RelayUrl (Read-TomlString -Path $ConfigPath -Key "relay_url" -Section "platform") -EndpointId $endpointId -TenantId $tenantId -TimeoutSec $PolicyTimeoutSec -ProxyOptions $webRequestProxyOptions
   $policyStatus = $policyCheck.status
   $policyMessage = $policyCheck.message

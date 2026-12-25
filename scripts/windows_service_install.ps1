@@ -221,27 +221,27 @@ function Set-AgentAcl {
   Ensure-Dir (Join-Path $DataDir "isolation")
   Ensure-Dir (Join-Path $DataDir "certs")
 
-  & icacls.exe $InstallDir /grant "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "Users:(OI)(CI)RX" /C | Out-Host
+  & icacls.exe $InstallDir /grant "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" /C | Out-Host
 
   foreach ($runtimeDir in @("logs", "queue", "evidence", "forensic", "isolation", "certs")) {
     $path = Join-Path $DataDir $runtimeDir
     if (Test-Path -LiteralPath $path) {
-      & icacls.exe $path /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" /T /C | Out-Host
+      & icacls.exe $path /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /T /C | Out-Host
     }
   }
   if ($Account -match "LocalService") {
-    & icacls.exe $DataDir /grant "NT AUTHORITY\LOCAL SERVICE:(OI)(CI)M" /T | Out-Host
+    & icacls.exe $DataDir /grant "*S-1-5-19:(OI)(CI)M" /T | Out-Host
   } elseif ($Account -match "NetworkService") {
-    & icacls.exe $DataDir /grant "NT AUTHORITY\NETWORK SERVICE:(OI)(CI)M" /T | Out-Host
+    & icacls.exe $DataDir /grant "*S-1-5-20:(OI)(CI)M" /T | Out-Host
   }
 
   foreach ($uninstaller in @(
-    @{ Name = "unins000.exe"; Grant = "Users:RX" },
-    @{ Name = "unins000.dat"; Grant = "Users:R" }
+    @{ Name = "unins000.exe"; Grant = "*S-1-5-32-545:RX" },
+    @{ Name = "unins000.dat"; Grant = "*S-1-5-32-545:R" }
   )) {
     $path = Join-Path $InstallDir $uninstaller.Name
     if (Test-Path -LiteralPath $path) {
-      & icacls.exe $path /grant:r "SYSTEM:F" "Administrators:F" $uninstaller.Grant /C | Out-Host
+      & icacls.exe $path /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" $uninstaller.Grant /C | Out-Host
     }
   }
 }
@@ -347,8 +347,19 @@ function Install-AgentService {
   # 按需下载:agent 经平台「固定地址」manifest 分别刷新 Go adapter 与 Velociraptor。
   # 默认开启;manifest 地址由 -PlatformBaseUrl 推导(留空则仅用安装包内置/手动部署件)。
   Set-MachineEnv "EDR_FORENSIC_COLLECTOR_AUTOFETCH" "1"
-  if ($PlatformBaseUrl) {
-    $base = $PlatformBaseUrl.TrimEnd('/')
+  $effectivePlatformBase = $PlatformBaseUrl
+  if (-not $effectivePlatformBase -and $ConfigPath -and (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
+    try {
+      $cfgText = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8
+      $mRest = [regex]::Match($cfgText, '(?m)^\s*rest_base_url\s*=\s*"([^"]+)"')
+      if ($mRest.Success) { $effectivePlatformBase = $mRest.Groups[1].Value.Trim() }
+    } catch {}
+  }
+  if ($effectivePlatformBase) {
+    $base = $effectivePlatformBase.TrimEnd('/')
+    if ($base -match '(?i)/api/v1$') {
+      $base = $base.Substring(0, $base.Length - 7)
+    }
     $arch = Get-FDWindowsArch
     Set-MachineEnv "EDR_FORENSIC_ADAPTER_MANIFEST_URL" "$base/api/v1/agent/forensic-collector/manifest?kind=adapter&os=windows&arch=$arch"
     Set-MachineEnv "EDR_FORENSIC_COLLECTOR_MANIFEST_URL" "$base/api/v1/agent/forensic-collector/manifest?kind=velociraptor&os=windows&arch=$arch"

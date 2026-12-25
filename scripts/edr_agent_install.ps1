@@ -1357,6 +1357,10 @@ function Install-AgentAutorun {
     return
   }
   $autorunArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $autorun, "-Action", "Install")
+  $targetInstallDir = if ($InstallDirForToml) { $InstallDirForToml } else { $InstallDir }
+  if ($targetInstallDir) {
+    $autorunArgs += @("-InstallDir", $targetInstallDir)
+  }
   if ($HardenAcl) {
     $autorunArgs += "-HardenAcl"
   }
@@ -1382,6 +1386,10 @@ function Install-HeadlessUninstaller {
     Copy-Item -LiteralPath $exeSource -Destination $exeDestination -Force
   }
   try { Unblock-File -LiteralPath $exeDestination -ErrorAction SilentlyContinue } catch {}
+
+  if (Test-Path -LiteralPath (Join-Path $installRootFull "unins000.exe") -PathType Leaf) {
+    return
+  }
 
   try {
     $uninstallKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\FDSecurityAgentHeadless"
@@ -3229,9 +3237,20 @@ function Merge-EnrollIntoAgentTomlExample {
       },
       1
     )
+    $yaraDir = Escape-Toml (Join-Path $installRoot "rules\forensic")
+    $merged = [regex]::Replace(
+      $merged,
+      '(?m)^(\s*forensic_yara_rules_dir\s*=\s*")[^"]*(")',
+      {
+        param($m)
+        $m.Groups[1].Value + $yaraDir + $m.Groups[2].Value
+      },
+      1
+    )
   }
-  if (($ConfigSigningKeyID -or $ConfigSigningPublicKeyPEM -or $ConfigSignatureRequired) -and $merged -notmatch '(?m)^\s*\[config_signing\]\s*$') {
-    $merged += "`n[config_signing]`n"
+  if ($ConfigSigningKeyID -or $ConfigSigningPublicKeyPEM -or $ConfigSignatureRequired) {
+    $merged = [regex]::Replace($merged, '(?ms)^\s*\[config_signing\]\s*$.*?(?=^\s*\[|\z)', '')
+    $merged = $merged.TrimEnd() + "`n`n[config_signing]`n"
     $merged += ('signature_required = {0}' -f (Format-TomlBool $ConfigSignatureRequired)) + "`n"
     if ($ConfigSigningKeyID) {
       $merged += ('signing_key_id = "{0}"' -f (Escape-Toml $ConfigSigningKeyID)) + "`n"
@@ -3240,11 +3259,19 @@ function Merge-EnrollIntoAgentTomlExample {
       $merged += ('public_key_pem = "{0}"' -f (Escape-Toml (Format-TomlInlinePem $ConfigSigningPublicKeyPEM))) + "`n"
     }
   }
-  if ($merged -notmatch '(?m)^\s*\[platform\.request_signing\]\s*$') {
-    $merged += "`n[platform.request_signing]`n"
-    $merged += ('enabled = {0}' -f (Format-TomlBool $RequestSigningEnabled)) + "`n"
-    $merged += ('key_id = "{0}"' -f (Escape-Toml $RequestSigningKeyID)) + "`n"
-    $merged += ('secret = "{0}"' -f (Escape-Toml $RequestSigningSecret)) + "`n"
+  $merged = [regex]::Replace($merged, '(?ms)^\s*\[platform\.request_signing\]\s*$.*?(?=^\s*\[|\z)', '')
+  $merged = $merged.TrimEnd() + "`n`n[platform.request_signing]`n"
+  $merged += ('enabled = {0}' -f (Format-TomlBool $RequestSigningEnabled)) + "`n"
+  $merged += ('key_id = "{0}"' -f (Escape-Toml $RequestSigningKeyID)) + "`n"
+  $merged += ('secret = "{0}"' -f (Escape-Toml $RequestSigningSecret)) + "`n"
+  if ($merged -notmatch '(?m)^\s*\[remote\]\s*$') {
+    $merged += "`n[remote]`n"
+    $merged += ('rules_url            = "{0}"' -f (Escape-Toml $RulesURL)) + "`n"
+    $merged += ('p0_bundle_url        = "{0}"' -f (Escape-Toml $P0BundleURL)) + "`n"
+    $merged += ('sensor_interest_url  = "{0}"' -f (Escape-Toml $SensorInterestURL)) + "`n"
+    $merged += ('runtime_policy_url   = "{0}"' -f (Escape-Toml $RuntimePolicyURL)) + "`n"
+    $merged += ('version_url          = "{0}"' -f (Escape-Toml $VersionURL)) + "`n"
+    $merged += ('download_url         = "{0}"' -f (Escape-Toml $DownloadURL)) + "`n"
   }
   if ($merged -notmatch '(?m)^\s*\[health_monitor\]\s*$') {
     $merged += "`n[health_monitor]`n"

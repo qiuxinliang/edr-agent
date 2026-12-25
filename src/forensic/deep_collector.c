@@ -1067,7 +1067,29 @@ static int dc_resolve_verify(const char *spec_bin, const char *platform_default,
   snprintf(out_path, cap, "%s", bin ? bin : "");
 
   if (fixed_local_binary) {
-    if (!spec_bin || !spec_bin[0] || !dc_file_nonempty(out_path)) {
+    if (!spec_bin || !spec_bin[0]) {
+      if (detail) {
+        snprintf(detail, detail_cap, "fixed local collector missing: %.300s", out_path);
+      }
+      return EDR_DC_ERR_DOWNLOAD;
+    }
+    if (!dc_file_nonempty(out_path)) {
+#ifndef _WIN32
+      if (!strchr(spec_bin, '/') && !strchr(spec_bin, '\\')) {
+        static const char *const kPrefixes[] = {
+            "collector",
+            "/usr/local/lib/edr-agent/collector",
+        };
+        for (size_t i = 0; i < sizeof(kPrefixes) / sizeof(kPrefixes[0]); ++i) {
+          char candidate[1024];
+          int n = snprintf(candidate, sizeof(candidate), "%s/%s", kPrefixes[i], spec_bin);
+          if (n > 0 && (size_t)n < sizeof(candidate) && dc_file_nonempty(candidate)) {
+            snprintf(out_path, cap, "%s", candidate);
+            return EDR_DC_OK;
+          }
+        }
+      }
+#endif
       if (detail) {
         snprintf(detail, detail_cap, "fixed local collector missing: %.300s", out_path);
       }

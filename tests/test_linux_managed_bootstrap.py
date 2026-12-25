@@ -308,6 +308,35 @@ class ManagedBootstrapTest(unittest.TestCase):
         self.assertEqual("platform-server-ca", ca_file.read_text(encoding="utf-8"))
         self.assertIn(f'ca_cert              = "{ca_file}"', captured["text"])
 
+    def test_replace_staged_config_strips_world_read_bit(self):
+        if os.name == "nt":
+            self.skipTest("POSIX mode bits only")
+        target = self.root / "world-readable.toml"
+        staged = self.root / "staged.toml"
+        target.write_text("old", encoding="utf-8")
+        target.chmod(0o644)
+        staged.write_text("new", encoding="utf-8")
+        staged.chmod(0o600)
+        installer._replace_staged_config(target, staged)
+        self.assertEqual(0o640, target.stat().st_mode & 0o777)
+
+        target.chmod(0o640)
+        staged.write_text("new2", encoding="utf-8")
+        staged.chmod(0o600)
+        installer._replace_staged_config(target, staged)
+        self.assertEqual(0o640, target.stat().st_mode & 0o777)
+
+    def test_default_cert_paths_follow_output_dir_on_posix(self):
+        if os.name == "nt":
+            self.skipTest("POSIX default cert dir contract")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for key in ("EDR_CA_CERT", "EDR_CLIENT_CERT", "EDR_CLIENT_KEY"):
+                os.environ.pop(key, None)
+            ca_path, cert_path, key_path = installer._default_cert_paths("/etc/edr-agent/agent.toml")
+        self.assertEqual("/etc/edr-agent/certs/ca.pem", ca_path)
+        self.assertEqual("/etc/edr-agent/certs/client.pem", cert_path)
+        self.assertEqual("/etc/edr-agent/certs/client-key.pem", key_path)
+
 
 if __name__ == "__main__":
     unittest.main()

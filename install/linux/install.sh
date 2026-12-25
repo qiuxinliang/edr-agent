@@ -436,7 +436,7 @@ elif [[ $# == 0 ]]; then
   install -m 0755 -d "$(dirname "$INSTALL_BIN")" "$ETC_DIR"
   install -m 0755 "$BIN_SRC" "$INSTALL_BIN"
   if [[ ! -f "$CONFIG" ]]; then
-    install -m 0644 "$EXAMPLE" "$CONFIG"
+    install -m 0600 "$EXAMPLE" "$CONFIG"
   fi
 else
   echo "usage: $0 [--collector-assets <installed-agent> <config>]" >&2
@@ -522,15 +522,63 @@ if [[ "${EDR_ENABLE_STRONG_LINUX:-0}" == "1" ]]; then
     trap - EXIT
   fi
   if (( audit )); then
+    if command -v auditctl >/dev/null 2>&1; then
+      audit_state=$(auditctl -s 2>/dev/null || true)
+      if printf '%s\n' "$audit_state" | grep -Eq '^enabled[[:space:]]+2([[:space:]]|$)'; then
+        echo "auditd 规则处于不可变模式 (enabled 2)，请先解除或通过重启流程更新 /etc/audit/rules.d/edr-agent.rules。" >&2
+        exit 1
+      fi
+    fi
     install -m 0755 -d /etc/audit/rules.d
     rules=$(mktemp /etc/audit/rules.d/.edr-agent.XXXXXX)
-    trap 'rm -f -- "$rules"' EXIT
-    cat "${ROOT}/edr-agent.rules" > "$rules"
+    rules_bak=""
+    cleanup_audit_rules() {
+      rm -f -- "$rules"
+      if [[ -n "$rules_bak" ]]; then rm -f -- "$rules_bak"; fi
+    }
+    trap cleanup_audit_rules EXIT
+    krel=$(uname -r 2>/dev/null || echo "0.0")
+    kmaj=${krel%%.*}
+    krest=${krel#*.}
+    kmin=${krest%%.*}
+    kmin=${kmin%%-*}
+    has_execveat=1
+    if [[ "$kmaj" =~ ^[0-9]+$ && "$kmin" =~ ^[0-9]+$ ]]; then
+      if (( kmaj < 3 || (kmaj == 3 && kmin < 19) )); then
+        has_execveat=0
+      fi
+    fi
+    while IFS= read -r rline || [[ -n "$rline" ]]; do
+      if [[ "$has_execveat" == 0 && "$rline" == *execveat* ]]; then
+        rline=$(printf '%s' "$rline" | sed -E 's/,execveat\b//g; s/\bexecveat,//g; s/-S execveat([[:space:]]|$)//g')
+      fi
+      if [[ ! -d /etc/cron.d && "$rline" =~ ^-w[[:space:]]+/etc/cron\.d/?([[:space:]]|$) ]]; then
+        continue
+      fi
+      printf '%s\n' "$rline" >> "$rules"
+    done < "${ROOT}/edr-agent.rules"
     asset_audit_rules >> "$rules"
     chmod 0640 "$rules"
-    mv -f -- "$rules" /etc/audit/rules.d/edr-agent.rules
+    target_rules="/etc/audit/rules.d/edr-agent.rules"
+    had_target_rules=0
+    if [[ -f "$target_rules" ]]; then
+      rules_bak=$(mktemp /etc/audit/rules.d/.edr-agent.bak.XXXXXX)
+      cp -p "$target_rules" "$rules_bak"
+      had_target_rules=1
+    fi
+    mv -f -- "$rules" "$target_rules"
+    if ! augenrules --load; then
+      if [[ "$had_target_rules" == 1 && -n "$rules_bak" && -f "$rules_bak" ]]; then
+        mv -f -- "$rules_bak" "$target_rules"
+        rules_bak=""
+      else
+        rm -f -- "$target_rules"
+      fi
+      echo "auditd 规则加载失败，已回滚 $target_rules。" >&2
+      exit 1
+    fi
+    cleanup_audit_rules
     trap - EXIT
-    augenrules --load
   fi
   if (( ebpf )); then
     systemctl daemon-reload

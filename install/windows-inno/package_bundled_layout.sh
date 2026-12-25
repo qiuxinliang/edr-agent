@@ -111,6 +111,29 @@ shopt -u nullglob
 if [[ "$DLL_COUNT" -lt 1 ]]; then
   echo "Warning: no .dll next to FDSensor.exe; Windows runtime will not start if FDSensor.exe is dynamically linked." >&2
 fi
+if [[ -f "$STAGE_DIR/native-package-integrity.json" ]]; then
+  cp -a "$STAGE_DIR/native-package-integrity.json" "$OUT_DIR/"
+elif command -v python3 >/dev/null 2>&1; then
+  python3 - "$OUT_DIR" <<'PY'
+import hashlib, json, pathlib, sys
+out_dir = pathlib.Path(sys.argv[1])
+names = []
+for fixed in ("FDSecurityInstallerWorker.exe", "uninstall.exe"):
+    if (out_dir / fixed).is_file():
+        names.append(fixed)
+for p in sorted(out_dir.iterdir()):
+    if p.is_file() and p.suffix.lower() == ".dll":
+        names.append(p.name)
+files = []
+for name in names:
+    digest = hashlib.sha256((out_dir / name).read_bytes()).hexdigest()
+    files.append({"name": name, "sha256": digest})
+(out_dir / "native-package-integrity.json").write_text(
+    json.dumps({"schema": "edr.windows.native-package-integrity.v1", "files": files}, indent=2) + "\n",
+    encoding="utf-8",
+)
+PY
+fi
 require_yara_runtime_dlls_in_dir "$OUT_DIR" "bundled payload output"
 mkdir -p "$OUT_DIR/licenses"
 if [[ "$ARCH" == "amd64" ]]; then

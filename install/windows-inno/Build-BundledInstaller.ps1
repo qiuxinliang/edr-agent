@@ -359,6 +359,31 @@ if (-not (Test-Path -LiteralPath $Inno)) {
     throw "Inno Setup compiler not found: $Inno. Install Inno Setup 6 or pass -Inno to ISCC.exe"
 }
 
+$integrityManifest = Join-Path $BinDir "native-package-integrity.json"
+if (-not (Test-Path -LiteralPath $integrityManifest -PathType Leaf)) {
+    $integrityNames = @()
+    foreach ($fixed in @("FDSecurityInstallerWorker.exe", "uninstall.exe")) {
+        if (Test-Path -LiteralPath (Join-Path $BinDir $fixed) -PathType Leaf) {
+            $integrityNames += $fixed
+        }
+    }
+    $integrityNames += @(Get-ChildItem -LiteralPath $BinDir -Filter "*.dll" -File -ErrorAction Stop |
+        Sort-Object Name |
+        ForEach-Object { $_.Name })
+    $integrityFiles = @()
+    foreach ($name in $integrityNames) {
+        $hash = (Get-FileHash -LiteralPath (Join-Path $BinDir $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+        $integrityFiles += [ordered]@{ name = $name; sha256 = $hash }
+    }
+    $manifestJson = ([ordered]@{
+        schema = "edr.windows.native-package-integrity.v1"
+        files = $integrityFiles
+    } | ConvertTo-Json -Depth 4)
+    $utf8NoBom = New-Object System.Text.UTF8Encoding -ArgumentList $false
+    [System.IO.File]::WriteAllText($integrityManifest, $manifestJson + "`n", $utf8NoBom)
+    Write-Host "Generated native-package-integrity.json ($($integrityFiles.Count) files)"
+}
+
 # ISCC: paths with spaces need /DNAME="C:\a b"
 if ($BinDir -match "\s") { $binDef = '/DEDR_BIN_DIR="' + $BinDir + '"' } else { $binDef = "/DEDR_BIN_DIR=$BinDir" }
 $archDefs = @("/DEDR_TARGET_ARCH=$TargetArch")

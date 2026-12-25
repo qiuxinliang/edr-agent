@@ -1325,6 +1325,17 @@ static int stage_uninstall_runtime(const wchar_t *install_dir, const wchar_t *lo
   run_process_wait(schtasks, L"/Delete /F /TN \"EdrAgent\"", install_dir, log_path, 30000);
   remove_client_certificate_from_store(install_dir, log_path, cert_store, cert_thumbprint);
   clear_runtime_env(log_path);
+  {
+    LSTATUS del_rc = RegDeleteTreeW(
+        HKEY_LOCAL_MACHINE,
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\FDSecurityAgentHeadless");
+    if (del_rc != ERROR_SUCCESS && del_rc != ERROR_FILE_NOT_FOUND) {
+      wchar_t line[256];
+      _snwprintf(line, sizeof(line) / sizeof(line[0]), L"headless_uninstall_reg_cleanup_warning rc=%ld", (long)del_rc);
+      line[(sizeof(line) / sizeof(line[0])) - 1] = 0;
+      append_log_utf8(log_path, line);
+    }
+  }
   append_log_utf8(log_path, L"stage=uninstall-runtime ok");
   return 0;
 }

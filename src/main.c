@@ -881,9 +881,11 @@ static int edr_agent_config_test_main(const char *config) {
     return 1;
   }
 #ifdef __linux__
-  printf("linux_collection inotify=%d auditd=%d ebpf=%d\n", cfg.collection.etw_enabled,
-         cfg.collection.etw_enabled && cfg.collection.auditd_enabled,
-         cfg.collection.etw_enabled && cfg.collection.ebpf_enabled);
+  unsigned collector_mask = edr_config_linux_collector_mask(&cfg);
+  printf("linux_collection inotify=%d auditd=%d ebpf=%d\n",
+         (collector_mask & EDR_LINUX_COLLECT_INOTIFY) ? 1 : 0,
+         (collector_mask & EDR_LINUX_COLLECT_AUDITD) ? 1 : 0,
+         (collector_mask & EDR_LINUX_COLLECT_EBPF) ? 1 : 0);
 #endif
   edr_config_free_heap(&cfg);
   fprintf(stderr, "config test ok\n");

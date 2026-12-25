@@ -408,9 +408,11 @@ def enroll(api_base: str, token: str, agent_version: str, csr_pem: str, *, opene
         sys.exit(1)
 
 
-def _default_cert_paths() -> Tuple[str, str, str]:
+def _default_cert_paths(output_path: Optional[str] = None) -> Tuple[str, str, str]:
     if sys.platform.lower().startswith("win"):
         base = r"C:\Program Files\FDSecurity\certs"
+    elif output_path:
+        base = os.path.join(os.path.dirname(os.path.abspath(output_path)), "certs")
     else:
         base = os.path.abspath("certs")
     return (
@@ -529,6 +531,8 @@ def _ensure_csr(key_path: str, csr_path: str, provider: str, *, timeout=None) ->
         os.makedirs(csr_parent, exist_ok=True)
     if not os.path.exists(key_path):
         _run_checked(["openssl", "genrsa", "-out", key_path, "3072"], timeout=timeout)
+        if os.name != "nt":
+            os.chmod(key_path, 0o600)
     cn = _hostname().replace("/", "-").replace("\\", "-") or "edr-agent"
     _run_checked(["openssl", "req", "-new", "-key", key_path, "-out", csr_path, "-subj", f"/CN={cn}"], timeout=timeout)
     with open(csr_path, "r", encoding="utf-8") as f:
@@ -750,7 +754,8 @@ def _replace_staged_config(target: Path, staged: Path) -> None:
         _replace_file_windows(target, staged)
         return
     if os.name != "nt" and target.exists():
-        os.chmod(staged, target.stat().st_mode & 0o777)
+        # Preserve at most owner rw + group r; strip world-readable/writable bits.
+        os.chmod(staged, target.stat().st_mode & 0o640)
     os.replace(staged, target)
 
 
@@ -1114,7 +1119,7 @@ def main() -> None:
 
     av = _resolve_agent_version(args.output)
     print(f"Resolved agent_version={av}")
-    ca_path, cert_path, key_path = _default_cert_paths()
+    ca_path, cert_path, key_path = _default_cert_paths(args.output)
     csr_path = _default_csr_path(key_path)
     key_provider = _normalize_key_provider()
     csr_pem = _ensure_csr(key_path, csr_path, key_provider)

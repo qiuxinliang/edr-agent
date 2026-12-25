@@ -161,3 +161,11 @@ scan_queue_capacity = 256
 
 [webshell_detector]
 enabled              = false
+
+[remote]
+rules_url            = ""
+p0_bundle_url        = ""
+sensor_interest_url  = ""
+runtime_policy_url   = ""
+version_url          = ""
+download_url         = ""

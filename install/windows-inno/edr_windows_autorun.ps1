@@ -11,6 +11,7 @@ param(
   [Parameter(Mandatory = $true)]
   [ValidateSet("Install", "Remove")]
   [string]$Action,
+  [string]$InstallDir = "",
   [switch]$HardenAcl,
   [switch]$NoStart
 )
@@ -18,7 +19,7 @@ param(
 $ErrorActionPreference = "Stop"
 $TaskName = "FDSecurityAgent"
 $LegacyTaskName = "EdrAgent"
-$instDir = $PSScriptRoot
+$instDir = if ($InstallDir) { [System.IO.Path]::GetFullPath($InstallDir) } else { $PSScriptRoot }
 
 function Get-LauncherProcessIds {
   $launcherTag = "FDSensorTaskLaunch.ps1"

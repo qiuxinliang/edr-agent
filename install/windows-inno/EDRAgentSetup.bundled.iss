@@ -428,7 +428,7 @@ begin
       Exit;
     end;
     Json := JsonFromFile;
-    Result := SaveStringToFile(Path, Json, False);
+    Result := SaveStringToUTF8File(Path, Json, False);
     if not Result then
       Log('SaveEnrollParamsFileIfNeeded: failed to copy params file to ' + Path);
     Exit;
@@ -475,7 +475,7 @@ begin
     + Chr(34) + 'health_report' + Chr(34) + ':' + JsonEscape(ExpandConstant('{commonappdata}\FDSecurity\setup-ui\agent-diagnostics\install_health_report.json'))
     + Chr(125);
 
-  Result := SaveStringToFile(Path, Json, False);
+  Result := SaveStringToUTF8File(Path, Json, False);
   if not Result then
     Log('SaveEnrollParamsFileIfNeeded: failed to write ' + Path);
 end;
