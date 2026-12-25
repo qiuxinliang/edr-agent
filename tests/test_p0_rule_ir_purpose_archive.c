@@ -150,6 +150,56 @@ static size_t current_consumer_projection_contract(const unsigned char *plain,si
  assert(historical_size);
  return historical_size;
 }
+static int json_nonempty_array(const cJSON *obj, const char *key) {
+ const cJSON *v = cJSON_GetObjectItemCaseSensitive(obj, key);
+ return cJSON_IsArray(v) && cJSON_GetArraySize(v) > 0;
+}
+static uint64_t legacy_ir56_expected_fields(const unsigned char *plain, size_t size, const char *rule_id) {
+ cJSON *bundle = cJSON_ParseWithLength((const char *)plain, size);
+ assert(bundle);
+ const cJSON *rules = cJSON_GetObjectItemCaseSensitive(bundle, "rules"), *rule = NULL, *item;
+ assert(cJSON_IsArray(rules));
+ cJSON_ArrayForEach(item, rules) {
+  const cJSON *id = cJSON_GetObjectItemCaseSensitive(item, "id");
+  if (cJSON_IsString(id) && !strcmp(id->valuestring, rule_id)) { assert(!rule); rule = item; }
+ }
+ assert(rule);
+ const cJSON *et = cJSON_GetObjectItemCaseSensitive(rule, "event_type");
+ const cJSON *cond = cJSON_GetObjectItemCaseSensitive(rule, "condition");
+ assert(cJSON_IsString(et) && cJSON_IsObject(cond));
+ uint64_t fields = EDR_EVIDENCE_USER;
+ if (json_nonempty_array(cond, "command_regex_any") || json_nonempty_array(cond, "command_regex_all"))
+  fields |= EDR_EVIDENCE_COMMAND;
+ if (json_nonempty_array(cond, "parent_name_in") || json_nonempty_array(cond, "parent_name_not_in") ||
+     json_nonempty_array(cond, "parent_name_regex_any") || json_nonempty_array(cond, "parent_name_not_regex_any"))
+  fields |= EDR_EVIDENCE_PARENT_NAME;
+ const cJSON *depth = cJSON_GetObjectItemCaseSensitive(cond, "process_chain_depth_gt");
+ if (cJSON_IsNumber(depth) && (int)depth->valuedouble > 0)
+  fields |= EDR_EVIDENCE_CHAIN_DEPTH;
+ if (!strcmp(et->valuestring, "file_read") || !strcmp(et->valuestring, "file_write"))
+  fields |= EDR_EVIDENCE_FILE;
+ if (!strcmp(et->valuestring, "network_connect")) {
+  fields |= EDR_EVIDENCE_NETWORK;
+  if (json_nonempty_array(cond, "file_path_regex_any") || json_nonempty_array(cond, "file_path_not_regex_any"))
+   fields |= EDR_EVIDENCE_NETWORK_AUX;
+ }
+ if (!strcmp(et->valuestring, "registry_set")) {
+  fields |= EDR_EVIDENCE_REGISTRY;
+  const cJSON *rdword = cJSON_GetObjectItemCaseSensitive(cond, "registry_value_dword_in");
+  if (json_nonempty_array(cond, "registry_value_data_in") ||
+      (cJSON_IsArray(rdword) && cJSON_GetArraySize(rdword) > 0) || cJSON_IsNumber(rdword))
+   fields |= EDR_EVIDENCE_REGISTRY_DATA;
+ }
+ if (strstr(et->valuestring, "script")) {
+  fields &= ~(uint64_t)EDR_EVIDENCE_COMMAND;
+  fields |= EDR_EVIDENCE_SCRIPT;
+ }
+ const cJSON *op = cJSON_GetObjectItemCaseSensitive(cond, "operation");
+ if (cJSON_IsString(op) && op->valuestring && op->valuestring[0])
+  fields |= EDR_EVIDENCE_OPERATION;
+ cJSON_Delete(bundle);
+ return fields;
+}
 static void legacy_purpose_contract(const char *base,const unsigned char *plain,size_t size,
                                     const EdrP0RuleIrMatch *valid) {
  cJSON *j=cJSON_ParseWithLength((const char*)plain,size);assert(j);
@@ -456,7 +506,8 @@ int main(void){
  subject_command_purpose_contract(base);
  parent_identity_purpose_contract(base);
  token_context_purpose_contract(base);
- EdrP0RuleIrMatch historical=match;historical.required_evidence_fields&=~EDR_EVIDENCE_PARENT_NAME;
+ EdrP0RuleIrMatch historical=match;
+ historical.required_evidence_fields=legacy_ir56_expected_fields(plain,plain_size,match.rule_id);
  legacy_purpose_contract(base,plain,plain_size,&historical);
  dump_purpose_contract(base,plain,plain_size,&historical);
  cookie_purpose_contract(base,plain,plain_size,&match);

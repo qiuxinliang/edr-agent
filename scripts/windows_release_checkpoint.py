@@ -35,6 +35,19 @@ P0_TEST_INPUT_FILES = ("p0_rule_bundle_ir_v1.json", "p0_rule_bundle_ir_v1.json.e
 P0_TEST_MATRIX_FILE = "p0_validation_matrix_data.inc"
 
 
+def _read_max_p0_ir_schema_version():
+    header = Path(__file__).resolve().parent.parent / "include" / "edr" / "p0_rule_ir.h"
+    match = re.search(r"^\s*#define\s+EDR_P0_RULE_IR_SCHEMA_VERSION\s+(\d+)u?\b",
+                      header.read_text(encoding="utf-8"), re.M)
+    if match is None:
+        raise RuntimeError(f"EDR_P0_RULE_IR_SCHEMA_VERSION missing from {header}")
+    return int(match.group(1))
+
+
+MAX_P0_IR_SCHEMA_VERSION = _read_max_p0_ir_schema_version()
+SUPPORTED_P0_IR_SCHEMAS = tuple(range(7, MAX_P0_IR_SCHEMA_VERSION + 1))
+
+
 def windows_release_version(tag):
     match = re.fullmatch(r"win_(\d+)\.(\d+)\.(\d+)", tag) if isinstance(tag, str) else None
     if match is None:
@@ -296,7 +309,7 @@ def verify_p0_test_inputs(directory, ref, expected_sha="", *, matrix=None):
     if not isinstance(ir, dict) or not isinstance(sensor, dict):
         raise ValueError("Private P0 test input JSON must contain objects")
     count = ir.get("rule_count")
-    if (ir.get("kind") != "edr_p0_rule_bundle_ir_v1" or ir.get("ir_schema_version") not in (7, 8, 9, 10, 11) or
+    if (ir.get("kind") != "edr_p0_rule_bundle_ir_v1" or ir.get("ir_schema_version") not in SUPPORTED_P0_IR_SCHEMAS or
             type(count) is not int or count <= 0 or not isinstance(ir.get("rules"), list) or
             len(ir["rules"]) != count or sensor.get("kind") != "edr_sensor_interest_manifest" or
             sensor.get("p0_artifact_rule_count") != count or
