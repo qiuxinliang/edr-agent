@@ -802,6 +802,124 @@ static void test_offline_storage_options_config_and_validation(void) {
   remove(path);
 }
 
+static void test_remote_policy_table_merge_and_security_boundaries(void) {
+  const char *local_path = "edr_test_merge_local.toml";
+  const char *hot_path = "edr_test_merge_hot.toml";
+  const char *restart_path = "edr_test_merge_restart.toml";
+  const char *saved_path = "edr_test_merge_saved.toml";
+
+  FILE *f = fopen(local_path, "wb");
+  assert(f != NULL);
+  fputs("[agent]\nendpoint_id = \"ep-merge\"\n"
+        "[offline]\n"
+        "queue_db_path = \"/safe/local/queue.db\"\n"
+        "evidence_cache_path = \"/safe/local/evidence.db\"\n"
+        "evidence_cache_max_size_mb = 512\n"
+        "evidence_cache_retention_hours = 72\n"
+        "[logging]\n"
+        "log_dir = \"/safe/local/logs\"\n"
+        "max_log_size_mb = 50\n"
+        "max_log_files = 3\n", f);
+  fclose(f);
+
+  EdrConfig dst = {0};
+  assert(edr_config_load(local_path, &dst) == EDR_OK);
+
+  /* HOT-only remote policy including hostile local path overrides. */
+  f = fopen(hot_path, "wb");
+  assert(f != NULL);
+  fputs("[offline]\n"
+        "queue_db_path = \"/evil/queue.db\"\n"
+        "evidence_cache_path = \"/evil/evidence.db\"\n"
+        "evidence_cache_adaptive_retention_enabled = true\n"
+        "evidence_cache_adaptive_retention_min_hours = 24\n"
+        "evidence_cache_adaptive_retention_max_hours = 72\n"
+        "evidence_cache_adaptive_target_utilization_bps = 6500\n"
+        "process_flood_per_min = 5000\n"
+        "[logging]\n"
+        "log_dir = \"/evil/logs\"\n"
+        "level = \"warn\"\n"
+        "[net_fanout]\n"
+        "enabled = true\n"
+        "window_s = 90\n"
+        "distinct_ip_threshold = 40\n"
+        "ports = \"445,3389\"\n"
+        "[health_monitor]\n"
+        "steady_backoff_enabled = false\n"
+        "heartbeat_interval_s = 120\n", f);
+  fclose(f);
+
+  EdrConfig hot = {0};
+  assert(edr_config_load(hot_path, &hot) == EDR_OK);
+  int restart_req = -1;
+  unsigned mask = edr_config_merge_remote_fields(&dst, &hot, hot_path, &restart_req);
+  assert(restart_req == 0);
+  assert((mask & EDR_CONFIG_MERGE_OFFLINE_ADAPTIVE) != 0u);
+  assert((mask & EDR_CONFIG_MERGE_OFFLINE_FLOOD) != 0u);
+  assert((mask & EDR_CONFIG_MERGE_LOGGING) != 0u);
+  assert((mask & EDR_CONFIG_MERGE_NET_FANOUT) != 0u);
+  assert((mask & EDR_CONFIG_MERGE_HEALTH_MONITOR) != 0u);
+  /* Hard security boundary: local paths MUST NOT be overwritten. */
+  assert(strcmp(dst.offline.queue_db_path, "/safe/local/queue.db") == 0);
+  assert(strcmp(dst.offline.evidence_cache_path, "/safe/local/evidence.db") == 0);
+  assert(strcmp(dst.logging.log_dir, "/safe/local/logs") == 0);
+  assert(dst.offline.evidence_cache_adaptive_retention_enabled == true);
+  assert(dst.offline.evidence_cache_adaptive_target_utilization_bps == 6500u);
+  assert(dst.offline.process_flood_per_min == 5000u);
+  assert(strcmp(dst.logging.level, "warn") == 0);
+  assert(dst.net_fanout.enabled == true && dst.net_fanout.window_s == 90u);
+  assert(dst.net_fanout.distinct_ip_threshold == 40u && strcmp(dst.net_fanout.ports, "445,3389") == 0);
+  assert(dst.health_monitor.steady_backoff_enabled == false);
+  assert(dst.health_monitor.heartbeat_interval_s == 120u);
+
+  /* Restart-required remote policy flips restart_req = 1. */
+  f = fopen(restart_path, "wb");
+  assert(f != NULL);
+  fputs("[offline]\n"
+        "evidence_cache_max_size_mb = 1024\n"
+        "ordinary_history = true\n"
+        "ordinary_history_engine = \"dual\"\n"
+        "evidence_field_encrypt = true\n"
+        "[logging]\n"
+        "max_log_size_mb = 20\n"
+        "max_log_files = 5\n", f);
+  fclose(f);
+  EdrConfig rst = {0};
+  assert(edr_config_load(restart_path, &rst) == EDR_OK);
+  restart_req = 0;
+  edr_config_merge_remote_fields(&dst, &rst, restart_path, &restart_req);
+  assert(restart_req == 1);
+  assert(dst.offline.evidence_cache_max_size_mb == 1024u);
+  assert(dst.offline.storage.ordinary_history_configured && dst.offline.storage.ordinary_history);
+  assert(dst.offline.storage.ordinary_history_engine_configured &&
+         strcmp(dst.offline.storage.ordinary_history_engine, "dual") == 0);
+  assert(dst.offline.storage.evidence_field_encrypt_configured && dst.offline.storage.evidence_field_encrypt);
+  assert(dst.logging.max_log_size_mb == 20u && dst.logging.max_log_files == 5u);
+
+  /* Save & reload round-trip preserves all merged fields and original local paths. */
+  assert(edr_config_save_effective_policy(local_path, saved_path, &dst) == 0);
+  EdrConfig reloaded = {0};
+  assert(edr_config_load(saved_path, &reloaded) == EDR_OK);
+  assert(strcmp(reloaded.offline.queue_db_path, "/safe/local/queue.db") == 0);
+  assert(strcmp(reloaded.logging.log_dir, "/safe/local/logs") == 0);
+  assert(reloaded.offline.process_flood_per_min == 5000u);
+  assert(reloaded.offline.evidence_cache_max_size_mb == 1024u);
+  assert(reloaded.offline.storage.evidence_field_encrypt == true);
+  assert(reloaded.logging.max_log_size_mb == 20u && reloaded.logging.max_log_files == 5u);
+  assert(reloaded.net_fanout.enabled == true && strcmp(reloaded.net_fanout.ports, "445,3389") == 0);
+  assert(reloaded.health_monitor.steady_backoff_enabled == false);
+  assert(reloaded.health_monitor.heartbeat_interval_s == 120u);
+
+  edr_config_free_heap(&reloaded);
+  edr_config_free_heap(&rst);
+  edr_config_free_heap(&hot);
+  edr_config_free_heap(&dst);
+  remove(saved_path);
+  remove(restart_path);
+  remove(hot_path);
+  remove(local_path);
+}
+
 int main(void) {
   const char *fn = "edr_test_cfg_fp.toml";
   FILE *f = fopen(fn, "wb");
@@ -835,6 +953,7 @@ int main(void) {
   test_legacy_windows_path_escape_compatibility();
   test_remote_preprocessing_rules_replace_only_rule_section();
   test_offline_storage_options_config_and_validation();
+  test_remote_policy_table_merge_and_security_boundaries();
   puts("config_fp ok");
   return 0;
 }

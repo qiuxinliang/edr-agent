@@ -735,6 +735,7 @@ struct EdrAgent {
   char applied_remote_config_hash[65];
   char applied_remote_config_sequence[32];
   int applied_remote_config_status_reported;
+  int policy_restart_required;
   uint64_t remote_config_unchanged_count;
   uint64_t remote_config_last_unchanged_log_ns;
   EdrManagedRansomBait managed_bait;
@@ -1017,6 +1018,9 @@ static int edr_agent_write_config_snapshot(const char *path, const EdrConfig *cf
     fprintf(fp, "evidence_cache_adaptive_target_utilization_bps = %u\n",
             cfg->offline.evidence_cache_adaptive_target_utilization_bps);
   }
+  if (cfg->offline.process_flood_per_min != 2000u) {
+    fprintf(fp, "process_flood_per_min = %u\n", cfg->offline.process_flood_per_min);
+  }
   if (cfg->offline.storage.ordinary_history_configured || cfg->offline.storage.ordinary_history) {
     fprintf(fp, "ordinary_history = %s\n", cfg->offline.storage.ordinary_history ? "true" : "false");
   }
@@ -1060,6 +1064,12 @@ static int edr_agent_write_config_snapshot(const char *path, const EdrConfig *cf
   fprintf(fp, "interval_s = %u\n", cfg->health_monitor.interval_s);
   fprintf(fp, "expires_at_unix_ms = %llu\n", (unsigned long long)cfg->health_monitor.expires_at_unix_ms);
   edr_agent_write_toml_string(fp, "request_id", cfg->health_monitor.request_id);
+  if (!cfg->health_monitor.steady_backoff_enabled) {
+    fprintf(fp, "steady_backoff_enabled = false\n");
+  }
+  if (cfg->health_monitor.heartbeat_interval_s != 60u) {
+    fprintf(fp, "heartbeat_interval_s = %u\n", cfg->health_monitor.heartbeat_interval_s);
+  }
   fprintf(fp, "\n[command]\n");
   fprintf(fp, "allow_dangerous = %s\n", cfg->command.allow_dangerous ? "true" : "false");
   fprintf(fp, "allow_rtq_readonly = %s\n", cfg->command.allow_rtq_readonly ? "true" : "false");
@@ -1645,6 +1655,7 @@ EdrError edr_agent_init(EdrAgent *agent, const char *config_path) {
       agent->cfg.offline.evidence_cache_adaptive_retention_min_hours,
       agent->cfg.offline.evidence_cache_adaptive_retention_max_hours,
       agent->cfg.offline.evidence_cache_adaptive_target_utilization_bps);
+  edr_local_evidence_cache_set_process_flood_limit(agent->cfg.offline.process_flood_per_min);
   edr_resource_init(&agent->cfg);
   {
     int ar = AVE_InitFromEdrConfig(&agent->cfg);
@@ -2465,11 +2476,17 @@ static void edr_agent_config_recovery_json(const EdrAgent *agent, char *out, siz
 
 static void edr_agent_poll_heartbeat(EdrAgent *agent, uint64_t *last_heartbeat_ns) {
   int interval = 60;
+  int policy_non_default = 0;
   int env_override = 0;
   const char *iv;
   uint64_t now;
   if (!agent || !last_heartbeat_ns || !edr_ingest_http_configured()) {
     return;
+  }
+  if (agent->cfg.health_monitor.heartbeat_interval_s >= 30u &&
+      agent->cfg.health_monitor.heartbeat_interval_s <= 600u) {
+    interval = (int)agent->cfg.health_monitor.heartbeat_interval_s;
+    policy_non_default = (interval != 60);
   }
   iv = getenv("EDR_AGENT_HEARTBEAT_INTERVAL_S");
   if (iv && iv[0]) {
@@ -2482,7 +2499,9 @@ static void edr_agent_poll_heartbeat(EdrAgent *agent, uint64_t *last_heartbeat_n
   /* Only relax standalone REST heartbeat into [5m, 30m] while the HTTP/2
    * control stream lease is valid and keeping backend last_seen fresh; fall
    * back immediately to 60s otherwise so OfflineAfter (240s) is never tripped. */
-  if (!env_override && edr_ingest_http_control_stream_active()) {
+  if (!env_override && !policy_non_default &&
+      agent->cfg.health_monitor.steady_backoff_enabled &&
+      edr_ingest_http_control_stream_active()) {
     uint64_t seed = edr_health_cadence_fnv1a_str(
         edr_health_cadence_fnv1a_init(), agent->cfg.agent.endpoint_id);
     interval = (int)edr_health_cadence_jittered_steady_s(seed);
@@ -2604,7 +2623,9 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
     }
   }
   const char *bo = getenv("EDR_ENGINE_HEALTH_STEADY_BACKOFF");
-  const int backoff_enabled = !(bo && strcmp(bo, "0") == 0);
+  const int backoff_enabled = (bo && bo[0])
+      ? (strcmp(bo, "0") != 0)
+      : (agent->cfg.health_monitor.steady_backoff_enabled ? 1 : 0);
   EdrEvidenceCacheStatus pre_ev;
   EdrCollectorHealth pre_ch;
   memset(&pre_ev, 0, sizeof(pre_ev));
@@ -2971,7 +2992,8 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
       "\"agent_footprint\":{\"evidence_bytes\":%llu,\"queue_bytes\":%llu,"
       "\"logs_bytes\":%llu,\"program_data_other_bytes\":%llu,"
       "\"total_bytes\":%llu,\"truncated\":%s}}",
-      (agent->storage_startup_policy.owner_budget_mb != agent->cfg.offline.command_state_owner_budget_mb ||
+      (agent->policy_restart_required ||
+       agent->storage_startup_policy.owner_budget_mb != agent->cfg.offline.command_state_owner_budget_mb ||
        agent->storage_startup_policy.min_free_mb != agent->cfg.offline.storage_min_free_mb ||
        agent->storage_startup_policy.selected_hours != agent->cfg.offline.evidence_cache_selected_retention_hours)
           ? "true" : "false",
@@ -4493,6 +4515,7 @@ static void edr_agent_poll_config_reload(EdrAgent *agent, uint64_t *last_reload_
         agent->cfg.offline.evidence_cache_adaptive_retention_min_hours,
         agent->cfg.offline.evidence_cache_adaptive_retention_max_hours,
         agent->cfg.offline.evidence_cache_adaptive_target_utilization_bps);
+    edr_local_evidence_cache_set_process_flood_limit(agent->cfg.offline.process_flood_per_min);
     edr_resource_reconfigure(&agent->cfg);
     edr_self_protect_apply_config(&agent->cfg);
     agent->asurf_last_post_ns = 0;
@@ -4806,6 +4829,7 @@ static int edr_agent_apply_remote_policy(EdrAgent *agent, const EdrConfig *remot
       changed |= EDR_REMOTE_POLICY_COLLECTION_CHANGED;
     }
     if (agent->cfg.collection.max_event_queue_size != remote->collection.max_event_queue_size) {
+      agent->policy_restart_required = 1;
       fprintf(stderr, "[config] remote max_event_queue_size changed; applies after agent restart\n");
     }
     agent->cfg.collection.etw_enabled = remote->collection.etw_enabled;
@@ -5127,49 +5151,21 @@ static int edr_agent_apply_remote_policy(EdrAgent *agent, const EdrConfig *remot
                remote->local_baseline.trusted_publishers);
     }
   }
-  if (edr_agent_toml_has_section(tmp, "offline")) {
-    int ar_touched = 0;
-    if (edr_agent_toml_section_has_key(tmp, "offline", "evidence_cache_adaptive_retention_enabled")) {
-      agent->cfg.offline.evidence_cache_adaptive_retention_enabled =
-          remote->offline.evidence_cache_adaptive_retention_enabled;
-      ar_touched = 1;
+  {
+    int merge_restart_req = 0;
+    unsigned merge_mask = edr_config_merge_remote_fields(&agent->cfg, remote, tmp, &merge_restart_req);
+    if (merge_restart_req) {
+      agent->policy_restart_required = 1;
     }
-    if (edr_agent_toml_section_has_key(tmp, "offline", "evidence_cache_adaptive_retention_min_hours")) {
-      agent->cfg.offline.evidence_cache_adaptive_retention_min_hours =
-          remote->offline.evidence_cache_adaptive_retention_min_hours;
-      ar_touched = 1;
-    }
-    if (edr_agent_toml_section_has_key(tmp, "offline", "evidence_cache_adaptive_retention_max_hours")) {
-      agent->cfg.offline.evidence_cache_adaptive_retention_max_hours =
-          remote->offline.evidence_cache_adaptive_retention_max_hours;
-      ar_touched = 1;
-    }
-    if (edr_agent_toml_section_has_key(tmp, "offline", "evidence_cache_adaptive_target_utilization_bps")) {
-      agent->cfg.offline.evidence_cache_adaptive_target_utilization_bps =
-          remote->offline.evidence_cache_adaptive_target_utilization_bps;
-      ar_touched = 1;
-    }
-    if (edr_agent_toml_section_has_key(tmp, "offline", "ordinary_history")) {
-      agent->cfg.offline.storage.ordinary_history = remote->offline.storage.ordinary_history;
-      agent->cfg.offline.storage.ordinary_history_configured = true;
-    }
-    if (edr_agent_toml_section_has_key(tmp, "offline", "ordinary_history_engine")) {
-      snprintf(agent->cfg.offline.storage.ordinary_history_engine,
-               sizeof(agent->cfg.offline.storage.ordinary_history_engine), "%s",
-               remote->offline.storage.ordinary_history_engine);
-      agent->cfg.offline.storage.ordinary_history_engine_configured = true;
-    }
-    if (edr_agent_toml_section_has_key(tmp, "offline", "evidence_field_encrypt")) {
-      agent->cfg.offline.storage.evidence_field_encrypt =
-          remote->offline.storage.evidence_field_encrypt;
-      agent->cfg.offline.storage.evidence_field_encrypt_configured = true;
-    }
-    if (ar_touched) {
+    if ((merge_mask & EDR_CONFIG_MERGE_OFFLINE_ADAPTIVE) != 0u) {
       edr_local_evidence_cache_configure_adaptive_retention(
           agent->cfg.offline.evidence_cache_adaptive_retention_enabled ? 1 : 0,
           agent->cfg.offline.evidence_cache_adaptive_retention_min_hours,
           agent->cfg.offline.evidence_cache_adaptive_retention_max_hours,
           agent->cfg.offline.evidence_cache_adaptive_target_utilization_bps);
+    }
+    if ((merge_mask & EDR_CONFIG_MERGE_OFFLINE_FLOOD) != 0u) {
+      edr_local_evidence_cache_set_process_flood_limit(agent->cfg.offline.process_flood_per_min);
     }
   }
   if (pmfe_was_enabled != (agent->cfg.detection.pmfe_mode != 0 &&
@@ -5245,7 +5241,8 @@ static int edr_agent_ack_remote_config(EdrAgent *agent, const EdrAgentConfigHead
       EDR_AGENT_VERSION_STRING, headers->policy_version,
       headers->config_hash, headers->sequence, headers->nonce,
       headers->signature, headers->signing_key_id, 1, "",
-      headers->policy_version, headers->config_hash, "applied", 0,
+      headers->policy_version, headers->config_hash, "applied",
+      agent->policy_restart_required ? 1 : 0,
       agent->cfg.evidence_cache.configured ? &receipt : NULL);
 }
 

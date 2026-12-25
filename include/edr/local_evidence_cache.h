@@ -799,6 +799,7 @@ typedef void (*EdrTelemetryFloodCallback)(const EdrTelemetryFloodAlert *alert, v
 typedef int (*EdrConditionalSuppressionMatcherFn)(const EdrBehaviorRecord *r);
 
 void edr_local_evidence_cache_set_process_flood_callback(EdrTelemetryFloodCallback cb, void *user);
+void edr_local_evidence_cache_set_process_flood_limit(uint32_t threshold_per_min);
 /** Register or clear a read-only Tier-2 conditional suppression matcher used to
  * demote suppressed routine file/registry candidates out of p0_candidates. */
 void edr_local_evidence_cache_set_conditional_suppression_matcher(

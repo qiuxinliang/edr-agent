@@ -224,6 +224,8 @@ typedef struct EdrConfig {
     uint32_t evidence_cache_adaptive_retention_min_hours;
     uint32_t evidence_cache_adaptive_retention_max_hours;
     uint32_t evidence_cache_adaptive_target_utilization_bps;
+    /* Per-process per-minute ordinary telemetry flood threshold (0 disables). */
+    uint32_t process_flood_per_min;
     /* Opt-in local cache & sidecar storage modes. Defaults remain legacy. */
     EdrOfflineStorageOptions storage;
   } offline;
@@ -245,6 +247,8 @@ typedef struct EdrConfig {
     uint32_t interval_s;
     uint64_t expires_at_unix_ms;
     char request_id[128];
+    bool steady_backoff_enabled;
+    uint32_t heartbeat_interval_s;
   } health_monitor;
 
   struct {
@@ -602,6 +606,21 @@ EdrError edr_config_reload_if_modified(const char *path, EdrConfig *cfg, time_t 
  * temporary file, checked writes and flush. Runtime secrets are never copied. */
 int edr_config_save_effective_policy(const char *source, const char *path, const EdrConfig *cfg);
 int edr_config_atomic_copy(const char *source, const char *path);
+
+/** Merge remote-allowed fields present in remote_toml_path from remote into dst.
+ * Local paths, certs, and signing settings are never modified.
+ * Sets *out_restart_required = 1 if any RESTART_REQUIRED field changed value.
+ * Returns bitmask of touched sections (0 on invalid input or no change). */
+enum {
+  EDR_CONFIG_MERGE_OFFLINE_ADAPTIVE = 1u << 0,
+  EDR_CONFIG_MERGE_OFFLINE_FLOOD    = 1u << 1,
+  EDR_CONFIG_MERGE_LOGGING          = 1u << 2,
+  EDR_CONFIG_MERGE_NET_FANOUT       = 1u << 3,
+  EDR_CONFIG_MERGE_HEALTH_MONITOR   = 1u << 4,
+};
+unsigned edr_config_merge_remote_fields(EdrConfig *dst, const EdrConfig *remote,
+                                        const char *remote_toml_path,
+                                        int *out_restart_required);
 
 /** 配置文件内容 FNV-1a 指纹（十六进制，至少 17 字节缓冲）；不可读时 out_hex[0]='\0' */
 /** Environment may require signing, but never disable a local signing requirement. */

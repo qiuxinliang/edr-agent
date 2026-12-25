@@ -1350,12 +1350,18 @@ static uint32_t s_process_flood_pending_head;
 static uint32_t s_process_flood_pending_count;
 static EdrTelemetryFloodCallback s_process_flood_cb = NULL;
 static void *s_process_flood_user = NULL;
+static _Atomic uint32_t s_cfg_process_flood_per_min = 2000u;
 
 void edr_local_evidence_cache_set_process_flood_callback(EdrTelemetryFloodCallback cb, void *user) {
   evidence_cache_lock();
   s_process_flood_cb = cb;
   s_process_flood_user = cb ? user : NULL;
   evidence_cache_unlock();
+}
+
+void edr_local_evidence_cache_set_process_flood_limit(uint32_t threshold_per_min) {
+  if (threshold_per_min > 100000u) threshold_per_min = 100000u;
+  atomic_store_explicit(&s_cfg_process_flood_per_min, threshold_per_min, memory_order_release);
 }
 
 static _Atomic(EdrConditionalSuppressionMatcherFn) s_conditional_suppression_matcher = NULL;
@@ -14168,7 +14174,9 @@ void edr_local_evidence_cache_record_behavior(const EdrBehaviorRecord *r) {
   if (!store_candidate && context_candidate_count == 0u && !gen_elevated &&
       !evidence_is_high_signal_record(r, 0) &&
       (!low_value_file_noise || runtime_write_preview)) {
-    uint32_t flood_limit = env_u32_clamped("EDR_EVIDENCE_PROCESS_FLOOD_PER_MIN", 2000u, 0u, 100000u);
+    uint32_t flood_limit = env_u32_clamped("EDR_EVIDENCE_PROCESS_FLOOD_PER_MIN",
+                                           atomic_load_explicit(&s_cfg_process_flood_per_min, memory_order_acquire),
+                                           0u, 100000u);
 #ifdef EDR_LOCAL_EVIDENCE_CACHE_TESTING
     flood_limit = env_u32_clamped("EDR_TEST_PROCESS_FLOOD_PER_MIN", flood_limit, 0u, 100000u);
 #endif

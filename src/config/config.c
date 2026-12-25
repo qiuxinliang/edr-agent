@@ -1506,7 +1506,8 @@ static int load_offline(toml_table_t *t, EdrConfig *cfg) {
     {"storage_min_free_mb", &cfg->offline.storage_min_free_mb, 1048576u},
     {"evidence_cache_adaptive_retention_min_hours", &cfg->offline.evidence_cache_adaptive_retention_min_hours, 720u},
     {"evidence_cache_adaptive_retention_max_hours", &cfg->offline.evidence_cache_adaptive_retention_max_hours, 720u},
-    {"evidence_cache_adaptive_target_utilization_bps", &cfg->offline.evidence_cache_adaptive_target_utilization_bps, 10000u}
+    {"evidence_cache_adaptive_target_utilization_bps", &cfg->offline.evidence_cache_adaptive_target_utilization_bps, 10000u},
+    {"process_flood_per_min", &cfg->offline.process_flood_per_min, 100000u}
   };
   for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
     if (!toml_raw_in(t, fields[i].name)) continue;
@@ -1670,6 +1671,20 @@ static void load_health_monitor(toml_table_t *t, EdrConfig *cfg) {
   }
   take_string(toml_string_in(t, "request_id"), cfg->health_monitor.request_id,
               sizeof(cfg->health_monitor.request_id));
+  {
+    toml_datum_t d = toml_bool_in(t, "steady_backoff_enabled");
+    if (d.ok) {
+      cfg->health_monitor.steady_backoff_enabled = d.u.b != 0;
+    }
+  }
+  {
+    toml_datum_t d = toml_int_in(t, "heartbeat_interval_s");
+    if (d.ok && d.u.i >= 30 && d.u.i <= 600) {
+      cfg->health_monitor.heartbeat_interval_s = (uint32_t)d.u.i;
+    } else if (d.ok) {
+      cfg->health_monitor.heartbeat_interval_s = 60u;
+    }
+  }
 }
 
 static void load_logging(toml_table_t *t, EdrConfig *cfg) {
@@ -2543,6 +2558,7 @@ void edr_config_apply_defaults(EdrConfig *cfg) {
   cfg->offline.evidence_cache_adaptive_retention_min_hours = 24u;
   cfg->offline.evidence_cache_adaptive_retention_max_hours = 0u;
   cfg->offline.evidence_cache_adaptive_target_utilization_bps = 6000u;
+  cfg->offline.process_flood_per_min = 2000u;
   {
     const EdrOfflineStorageOptions storage_defaults = EDR_OFFLINE_STORAGE_OPTIONS_DEFAULT;
     cfg->offline.storage = storage_defaults;
@@ -2564,6 +2580,8 @@ void edr_config_apply_defaults(EdrConfig *cfg) {
   cfg->health_monitor.interval_s = 60u;
   cfg->health_monitor.expires_at_unix_ms = 0u;
   cfg->health_monitor.request_id[0] = '\0';
+  cfg->health_monitor.steady_backoff_enabled = true;
+  cfg->health_monitor.heartbeat_interval_s = 60u;
 
   snprintf(cfg->logging.level, sizeof(cfg->logging.level), "%s", "info");
 #ifdef _WIN32
@@ -3530,8 +3548,26 @@ void edr_config_fingerprint(const char *path, char *out_hex, size_t cap) {
  * from the parsed local source, never copied from environment-derived state. */
 typedef enum { POLICY_BOOL, POLICY_OPTIONAL_BOOL, POLICY_STRING, POLICY_INT, POLICY_I64, POLICY_U32, POLICY_U64,
                POLICY_DOUBLE, POLICY_MODE, POLICY_PORTS, POLICY_SUPPRESSION } PolicyValueKind;
-typedef struct { const char *section, *key; size_t offset; PolicyValueKind kind; } PolicyField;
-#define POLICY_FIELD(section, key, member, kind) {section, key, offsetof(EdrConfig, member), POLICY_##kind}
+enum {
+  POLICY_FLAG_NONE             = 0u,
+  POLICY_FLAG_REMOTE_TABLE     = 1u << 0,
+  POLICY_FLAG_RESTART_REQUIRED = 1u << 1,
+};
+typedef struct {
+  const char *section;
+  const char *key;
+  size_t offset;
+  size_t size;
+  PolicyValueKind kind;
+  unsigned flags;
+  size_t configured_offset;
+} PolicyField;
+#define POLICY_FIELD(section, key, member, kind) \
+  {section, key, offsetof(EdrConfig, member), sizeof(((EdrConfig *)0)->member), POLICY_##kind, POLICY_FLAG_NONE, 0u}
+#define POLICY_FIELD_REMOTE(section, key, member, kind, flags) \
+  {section, key, offsetof(EdrConfig, member), sizeof(((EdrConfig *)0)->member), POLICY_##kind, (flags), 0u}
+#define POLICY_FIELD_REMOTE_CFG(section, key, member, kind, flags, cfg_member) \
+  {section, key, offsetof(EdrConfig, member), sizeof(((EdrConfig *)0)->member), POLICY_##kind, (flags), offsetof(EdrConfig, cfg_member)}
 static const PolicyField policy_fields[] = {
   POLICY_FIELD("applied_remote_policy", "version", applied_remote_policy.version, STRING),
   POLICY_FIELD("applied_remote_policy", "hash", applied_remote_policy.hash, STRING),
@@ -3648,6 +3684,8 @@ static const PolicyField policy_fields[] = {
   POLICY_FIELD("health_monitor", "interval_s", health_monitor.interval_s, U32),
   POLICY_FIELD("health_monitor", "expires_at_unix_ms", health_monitor.expires_at_unix_ms, U64),
   POLICY_FIELD("health_monitor", "request_id", health_monitor.request_id, STRING),
+  POLICY_FIELD_REMOTE("health_monitor", "steady_backoff_enabled", health_monitor.steady_backoff_enabled, BOOL, POLICY_FLAG_REMOTE_TABLE),
+  POLICY_FIELD_REMOTE("health_monitor", "heartbeat_interval_s", health_monitor.heartbeat_interval_s, U32, POLICY_FLAG_REMOTE_TABLE),
   POLICY_FIELD("command", "allow_dangerous", command.allow_dangerous, BOOL),
   POLICY_FIELD("command", "allow_rtq_readonly", command.allow_rtq_readonly, BOOL),
   POLICY_FIELD("command", "allow_lifecycle_maintenance", command.allow_lifecycle_maintenance, BOOL),
@@ -3745,15 +3783,36 @@ static const PolicyField policy_fields[] = {
   POLICY_FIELD("local_baseline", "rollback_hours", local_baseline.rollback_hours, U32),
   POLICY_FIELD("local_baseline", "maintenance_until_unix_ms", local_baseline.maintenance_until_unix_ms, I64),
   POLICY_FIELD("local_baseline", "trusted_publishers", local_baseline.trusted_publishers, STRING),
-  POLICY_FIELD("offline", "evidence_cache_adaptive_retention_enabled", offline.evidence_cache_adaptive_retention_enabled, BOOL),
-  POLICY_FIELD("offline", "evidence_cache_adaptive_retention_min_hours", offline.evidence_cache_adaptive_retention_min_hours, U32),
-  POLICY_FIELD("offline", "evidence_cache_adaptive_retention_max_hours", offline.evidence_cache_adaptive_retention_max_hours, U32),
-  POLICY_FIELD("offline", "evidence_cache_adaptive_target_utilization_bps", offline.evidence_cache_adaptive_target_utilization_bps, U32),
-  POLICY_FIELD("offline", "ordinary_history", offline.storage.ordinary_history, BOOL),
-  POLICY_FIELD("offline", "ordinary_history_engine", offline.storage.ordinary_history_engine, STRING),
-  POLICY_FIELD("offline", "evidence_field_encrypt", offline.storage.evidence_field_encrypt, BOOL),
+  POLICY_FIELD_REMOTE("offline", "max_queue_size_mb", offline.max_queue_size_mb, U32, POLICY_FLAG_REMOTE_TABLE | POLICY_FLAG_RESTART_REQUIRED),
+  POLICY_FIELD_REMOTE("offline", "retention_hours", offline.retention_hours, U32, POLICY_FLAG_REMOTE_TABLE | POLICY_FLAG_RESTART_REQUIRED),
+  POLICY_FIELD_REMOTE("offline", "evidence_cache_max_size_mb", offline.evidence_cache_max_size_mb, U32, POLICY_FLAG_REMOTE_TABLE | POLICY_FLAG_RESTART_REQUIRED),
+  POLICY_FIELD_REMOTE("offline", "evidence_cache_retention_hours", offline.evidence_cache_retention_hours, U32, POLICY_FLAG_REMOTE_TABLE | POLICY_FLAG_RESTART_REQUIRED),
+  POLICY_FIELD_REMOTE("offline", "evidence_cache_selected_retention_hours", offline.evidence_cache_selected_retention_hours, U32, POLICY_FLAG_REMOTE_TABLE | POLICY_FLAG_RESTART_REQUIRED),
+  POLICY_FIELD_REMOTE("offline", "command_state_owner_budget_mb", offline.command_state_owner_budget_mb, U32, POLICY_FLAG_REMOTE_TABLE | POLICY_FLAG_RESTART_REQUIRED),
+  POLICY_FIELD_REMOTE("offline", "storage_min_free_mb", offline.storage_min_free_mb, U32, POLICY_FLAG_REMOTE_TABLE | POLICY_FLAG_RESTART_REQUIRED),
+  POLICY_FIELD_REMOTE("offline", "evidence_cache_adaptive_retention_enabled", offline.evidence_cache_adaptive_retention_enabled, BOOL, POLICY_FLAG_REMOTE_TABLE),
+  POLICY_FIELD_REMOTE("offline", "evidence_cache_adaptive_retention_min_hours", offline.evidence_cache_adaptive_retention_min_hours, U32, POLICY_FLAG_REMOTE_TABLE),
+  POLICY_FIELD_REMOTE("offline", "evidence_cache_adaptive_retention_max_hours", offline.evidence_cache_adaptive_retention_max_hours, U32, POLICY_FLAG_REMOTE_TABLE),
+  POLICY_FIELD_REMOTE("offline", "evidence_cache_adaptive_target_utilization_bps", offline.evidence_cache_adaptive_target_utilization_bps, U32, POLICY_FLAG_REMOTE_TABLE),
+  POLICY_FIELD_REMOTE("offline", "process_flood_per_min", offline.process_flood_per_min, U32, POLICY_FLAG_REMOTE_TABLE),
+  POLICY_FIELD_REMOTE_CFG("offline", "ordinary_history", offline.storage.ordinary_history, BOOL, POLICY_FLAG_REMOTE_TABLE | POLICY_FLAG_RESTART_REQUIRED, offline.storage.ordinary_history_configured),
+  POLICY_FIELD_REMOTE_CFG("offline", "ordinary_history_engine", offline.storage.ordinary_history_engine, STRING, POLICY_FLAG_REMOTE_TABLE | POLICY_FLAG_RESTART_REQUIRED, offline.storage.ordinary_history_engine_configured),
+  POLICY_FIELD_REMOTE_CFG("offline", "evidence_owner_ranges", offline.storage.evidence_owner_ranges, BOOL, POLICY_FLAG_REMOTE_TABLE | POLICY_FLAG_RESTART_REQUIRED, offline.storage.evidence_owner_ranges_configured),
+  POLICY_FIELD_REMOTE_CFG("offline", "evidence_field_encrypt", offline.storage.evidence_field_encrypt, BOOL, POLICY_FLAG_REMOTE_TABLE | POLICY_FLAG_RESTART_REQUIRED, offline.storage.evidence_field_encrypt_configured),
+  POLICY_FIELD_REMOTE_CFG("offline", "p0_post_script_cas", offline.storage.p0_post_script_cas, BOOL, POLICY_FLAG_REMOTE_TABLE | POLICY_FLAG_RESTART_REQUIRED, offline.storage.p0_post_script_cas_configured),
+  POLICY_FIELD_REMOTE_CFG("offline", "baseline_sidecar_encrypt", offline.storage.baseline_sidecar_encrypt, BOOL, POLICY_FLAG_REMOTE_TABLE | POLICY_FLAG_RESTART_REQUIRED, offline.storage.baseline_sidecar_encrypt_configured),
+  POLICY_FIELD_REMOTE_CFG("offline", "evidence_cache_compress_owner_manifests", offline.storage.compress_owner_manifests, BOOL, POLICY_FLAG_REMOTE_TABLE | POLICY_FLAG_RESTART_REQUIRED, offline.storage.compress_owner_manifests_configured),
+  POLICY_FIELD_REMOTE("logging", "level", logging.level, STRING, POLICY_FLAG_REMOTE_TABLE),
+  POLICY_FIELD_REMOTE("logging", "max_log_size_mb", logging.max_log_size_mb, U32, POLICY_FLAG_REMOTE_TABLE | POLICY_FLAG_RESTART_REQUIRED),
+  POLICY_FIELD_REMOTE("logging", "max_log_files", logging.max_log_files, U32, POLICY_FLAG_REMOTE_TABLE | POLICY_FLAG_RESTART_REQUIRED),
+  POLICY_FIELD_REMOTE("net_fanout", "enabled", net_fanout.enabled, BOOL, POLICY_FLAG_REMOTE_TABLE),
+  POLICY_FIELD_REMOTE("net_fanout", "window_s", net_fanout.window_s, U32, POLICY_FLAG_REMOTE_TABLE),
+  POLICY_FIELD_REMOTE("net_fanout", "distinct_ip_threshold", net_fanout.distinct_ip_threshold, U32, POLICY_FLAG_REMOTE_TABLE),
+  POLICY_FIELD_REMOTE("net_fanout", "ports", net_fanout.ports, STRING, POLICY_FLAG_REMOTE_TABLE),
 };
 #undef POLICY_FIELD
+#undef POLICY_FIELD_REMOTE
+#undef POLICY_FIELD_REMOTE_CFG
 
 static void policy_string(FILE *out, const char *value) {
   const unsigned char *p = (const unsigned char *)value;
@@ -3942,8 +4001,8 @@ static int policy_table(FILE *out, toml_table_t *table, const char *section,
     /* Do not turn the legacy env-only correlation configuration into an
      * explicit disabled policy unless a remote/local policy configured it. */
     if (!strcmp(section, "correlation") && !cfg->correlation.configured) continue;
-    /* Do not emit empty/zero offline.ordinary_history_engine or max_hours
-     * which would fail strict TOML parsing on reload. */
+    /* Do not emit empty/zero offline.ordinary_history_engine or optional
+     * unconfigured flags which would fail strict TOML parsing or pollute files. */
     if (!strcmp(section, "offline")) {
       if (!strcmp(field->key, "ordinary_history_engine") &&
           !cfg->offline.storage.ordinary_history_engine[0]) continue;
@@ -3953,10 +4012,36 @@ static int policy_table(FILE *out, toml_table_t *table, const char *section,
       if (!strcmp(field->key, "evidence_field_encrypt") &&
           !cfg->offline.storage.evidence_field_encrypt_configured &&
           !cfg->offline.storage.evidence_field_encrypt) continue;
+      if (!strcmp(field->key, "evidence_owner_ranges") &&
+          !cfg->offline.storage.evidence_owner_ranges_configured &&
+          !cfg->offline.storage.evidence_owner_ranges) continue;
+      if (!strcmp(field->key, "p0_post_script_cas") &&
+          !cfg->offline.storage.p0_post_script_cas_configured &&
+          !cfg->offline.storage.p0_post_script_cas) continue;
+      if (!strcmp(field->key, "baseline_sidecar_encrypt") &&
+          !cfg->offline.storage.baseline_sidecar_encrypt_configured &&
+          !cfg->offline.storage.baseline_sidecar_encrypt) continue;
+      if (!strcmp(field->key, "evidence_cache_compress_owner_manifests") &&
+          !cfg->offline.storage.compress_owner_manifests_configured &&
+          cfg->offline.storage.compress_owner_manifests) continue;
       if (!strcmp(field->key, "evidence_cache_adaptive_retention_max_hours") &&
           cfg->offline.evidence_cache_adaptive_retention_max_hours == 0u) continue;
       if (!strcmp(field->key, "evidence_cache_adaptive_target_utilization_bps") &&
           cfg->offline.evidence_cache_adaptive_target_utilization_bps == 0u) continue;
+      if (!strcmp(field->key, "evidence_cache_selected_retention_hours") &&
+          cfg->offline.evidence_cache_selected_retention_hours == 0u) continue;
+      if (!strcmp(field->key, "command_state_owner_budget_mb") &&
+          cfg->offline.command_state_owner_budget_mb == 0u) continue;
+      if (!strcmp(field->key, "storage_min_free_mb") &&
+          cfg->offline.storage_min_free_mb == 0u) continue;
+      if (!strcmp(field->key, "process_flood_per_min") &&
+          cfg->offline.process_flood_per_min == 2000u) continue;
+    }
+    if (!strcmp(section, "health_monitor")) {
+      if (!strcmp(field->key, "steady_backoff_enabled") &&
+          cfg->health_monitor.steady_backoff_enabled) continue;
+      if (!strcmp(field->key, "heartbeat_interval_s") &&
+          cfg->health_monitor.heartbeat_interval_s == 60u) continue;
     }
     if (inlined && written++) fputs(", ", out);
     policy_key(out, field->key); fputs(" = ", out);
@@ -4204,9 +4289,24 @@ int edr_config_save_effective_policy(const char *source, const char *path, const
     if (!strcmp(section, "evidence_cache") && !cfg->evidence_cache.configured) continue;
     if (!strcmp(section, "offline") &&
         !cfg->offline.evidence_cache_adaptive_retention_enabled &&
+        cfg->offline.process_flood_per_min == 2000u &&
         !cfg->offline.storage.ordinary_history_configured &&
         !cfg->offline.storage.ordinary_history_engine_configured &&
-        !cfg->offline.storage.evidence_field_encrypt_configured) continue;
+        !cfg->offline.storage.evidence_owner_ranges_configured &&
+        !cfg->offline.storage.evidence_field_encrypt_configured &&
+        !cfg->offline.storage.p0_post_script_cas_configured &&
+        !cfg->offline.storage.baseline_sidecar_encrypt_configured &&
+        !cfg->offline.storage.compress_owner_manifests_configured &&
+        cfg->offline.evidence_cache_selected_retention_hours == 0u &&
+        cfg->offline.command_state_owner_budget_mb == 0u &&
+        cfg->offline.storage_min_free_mb == 0u) continue;
+    if (!strcmp(section, "logging") &&
+        (!cfg->logging.level[0] || !strcmp(cfg->logging.level, "info")) &&
+        cfg->logging.max_log_size_mb == 50u &&
+        cfg->logging.max_log_files == 3u) continue;
+    if (!strcmp(section, "net_fanout") &&
+        !cfg->net_fanout.enabled &&
+        !cfg->net_fanout.ports[0]) continue;
     if (!strcmp(section, "linux_collectors") && cfg->linux_collectors.inotify < 0 &&
         cfg->linux_collectors.auditd < 0 && cfg->linux_collectors.ebpf < 0) continue;
     fprintf(out, "\n[%s]\n", section);
@@ -4222,6 +4322,82 @@ int edr_config_save_effective_policy(const char *source, const char *path, const
     else toml_free(root);
   }
   return edr_config_atomic_finish(out, tmp, path, failed);
+}
+
+static int policy_field_copy(EdrConfig *dst, const EdrConfig *src, const PolicyField *f) {
+  void *dp = (char *)dst + f->offset;
+  const void *sp = (const char *)src + f->offset;
+  int diff = 0;
+  switch (f->kind) {
+    case POLICY_BOOL:
+      if (*(bool *)dp != *(const bool *)sp) { *(bool *)dp = *(const bool *)sp; diff = 1; }
+      break;
+    case POLICY_INT:
+      if (*(int *)dp != *(const int *)sp) { *(int *)dp = *(const int *)sp; diff = 1; }
+      break;
+    case POLICY_I64:
+      if (*(int64_t *)dp != *(const int64_t *)sp) { *(int64_t *)dp = *(const int64_t *)sp; diff = 1; }
+      break;
+    case POLICY_U32:
+      if (*(uint32_t *)dp != *(const uint32_t *)sp) { *(uint32_t *)dp = *(const uint32_t *)sp; diff = 1; }
+      break;
+    case POLICY_U64:
+      if (*(uint64_t *)dp != *(const uint64_t *)sp) { *(uint64_t *)dp = *(const uint64_t *)sp; diff = 1; }
+      break;
+    case POLICY_DOUBLE:
+      if (*(double *)dp != *(const double *)sp) { *(double *)dp = *(const double *)sp; diff = 1; }
+      break;
+    case POLICY_STRING:
+      if (f->size > 0u && strncmp((const char *)dp, (const char *)sp, f->size) != 0) {
+        snprintf((char *)dp, f->size, "%s", (const char *)sp);
+        diff = 1;
+      }
+      break;
+    default:
+      break;
+  }
+  if (f->configured_offset != 0u) {
+    bool *cfg_flag = (bool *)((char *)dst + f->configured_offset);
+    if (!*cfg_flag) *cfg_flag = true;
+  }
+  return diff;
+}
+
+unsigned edr_config_merge_remote_fields(EdrConfig *dst, const EdrConfig *remote,
+                                        const char *remote_toml_path,
+                                        int *out_restart_required) {
+  char error[256];
+  toml_table_t *root;
+  unsigned mask = 0u;
+  if (out_restart_required) *out_restart_required = 0;
+  if (!dst || !remote || !remote_toml_path || !remote_toml_path[0]) return 0u;
+  root = edr_config_parse_file_compat(remote_toml_path, error, sizeof(error));
+  if (!root) return 0u;
+  for (size_t n = 0; n < sizeof(policy_fields) / sizeof(policy_fields[0]); ++n) {
+    const PolicyField *f = &policy_fields[n];
+    if (!(f->flags & POLICY_FLAG_REMOTE_TABLE)) continue;
+    toml_table_t *tbl = toml_table_in(root, f->section);
+    if (!tbl || !toml_key_exists(tbl, f->key)) continue;
+    int changed = policy_field_copy(dst, remote, f);
+    if (changed && (f->flags & POLICY_FLAG_RESTART_REQUIRED) && out_restart_required) {
+      *out_restart_required = 1;
+    }
+    if (!strcmp(f->section, "offline")) {
+      if (!strcmp(f->key, "process_flood_per_min")) {
+        mask |= EDR_CONFIG_MERGE_OFFLINE_FLOOD;
+      } else if (strncmp(f->key, "evidence_cache_adaptive_", 24) == 0) {
+        mask |= EDR_CONFIG_MERGE_OFFLINE_ADAPTIVE;
+      }
+    } else if (!strcmp(f->section, "logging")) {
+      mask |= EDR_CONFIG_MERGE_LOGGING;
+    } else if (!strcmp(f->section, "net_fanout")) {
+      mask |= EDR_CONFIG_MERGE_NET_FANOUT;
+    } else if (!strcmp(f->section, "health_monitor")) {
+      mask |= EDR_CONFIG_MERGE_HEALTH_MONITOR;
+    }
+  }
+  toml_free(root);
+  return mask;
 }
 
 int edr_config_signature_required(const EdrConfig *cfg) {
