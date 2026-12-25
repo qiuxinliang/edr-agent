@@ -223,12 +223,13 @@ static inline void edr_fp_canonical_dir(const char *path, char *out, size_t cap)
   out[0] = '\0';
   if (!path || !path[0]) return;
 #ifndef _WIN32
-  char resolved[1024];
-  if (realpath(path, resolved) != NULL) {
+  char *resolved = realpath(path, NULL);
+  if (resolved != NULL) {
     size_t n = strlen(resolved);
     if (n >= cap) n = cap - 1u;
     memcpy(out, resolved, n);
     out[n] = '\0';
+    free(resolved);
     return;
   }
 #endif
