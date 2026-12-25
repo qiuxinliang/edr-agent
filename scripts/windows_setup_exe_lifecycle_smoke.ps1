@@ -981,11 +981,25 @@ try {
     $status = 'maintenance_observation_only'
     return
   }
-  if ($validationRebuild) {
+  $require32788MaintenanceStop = $validationRebuild -or (
+    $env:GITHUB_ACTIONS -ceq 'true' -and -not $SignedPublisherValidation -and
+    $RuntimeMode -ceq 'service' -and $BaselineVersion -ceq '3.2.788'
+  )
+  if ($require32788MaintenanceStop) {
     # The legacy updater can time out after its own backup even after an
     # idle watchdog sample. Verify a maintenance stop before starting it.
     $script:LastLifecycleStage = 'maintenance-before-original-updater'
-    $offset = (Get-Item -LiteralPath (Join-Path $InstallDir 'logs\agent.log')).Length
+    if (-not (Get-Command Invoke-LifecycleMaintenanceDrainObservation -ErrorAction SilentlyContinue)) {
+      . (Join-Path $PSScriptRoot 'Observe-LifecycleMaintenanceDrain.ps1')
+    }
+    $agentLogPath = Join-Path $InstallDir 'logs\agent.log'
+    for ($logWait = 0; $logWait -lt 30 -and -not (Test-Path -LiteralPath $agentLogPath -PathType Leaf); $logWait++) {
+      Start-Sleep -Milliseconds 500
+    }
+    if (-not (Test-Path -LiteralPath $agentLogPath -PathType Leaf)) {
+      throw "Baseline Agent log unavailable for maintenance stop observation: $agentLogPath"
+    }
+    $offset = (Get-Item -LiteralPath $agentLogPath).Length
     Invoke-LifecycleMaintenanceDrainObservation $BaselineVersion $upgradeBinding.baseline_updater_sha256 `
       $env:EDR_LIFECYCLE_OBSERVED_BASELINE_SHA256 -LeaveStopped -LogOffset $offset -ReceiptName 'before-original-updater'
     $stop = Get-Content -LiteralPath (Join-Path $EvidenceDir 'before-original-updater.json') -Raw | ConvertFrom-Json

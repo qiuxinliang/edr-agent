@@ -1457,6 +1457,24 @@ static int stage_write_health_summary(const wchar_t *install_dir, const wchar_t 
   if (!ok || !MoveFileExW(temporary, report_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
     DeleteFileW(temporary); append_log_utf8(log_path, L"health_report_write_failed"); return 51;
   }
+  if (strcmp(status, "ok") == 0) {
+    wchar_t unins_path[MAX_PATH * 2];
+    join_path(unins_path, sizeof(unins_path) / sizeof(unins_path[0]), install_dir, L"unins000.exe");
+    DWORD unins_attrs = GetFileAttributesW(unins_path);
+    if (unins_attrs != INVALID_FILE_ATTRIBUTES && !(unins_attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+      LSTATUS del_rc = RegDeleteTreeW(
+          HKEY_LOCAL_MACHINE,
+          L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\FDSecurityAgentHeadless");
+      if (del_rc == ERROR_SUCCESS) {
+        append_log_utf8(log_path, L"headless_uninstall_reg_cleaned_for_inno=1");
+      } else if (del_rc != ERROR_FILE_NOT_FOUND) {
+        wchar_t line[256];
+        _snwprintf(line, sizeof(line) / sizeof(line[0]), L"headless_uninstall_reg_cleanup_warning rc=%ld", (long)del_rc);
+        line[(sizeof(line) / sizeof(line[0])) - 1] = 0;
+        append_log_utf8(log_path, line);
+      }
+    }
+  }
   append_log_utf8(log_path, strcmp(status, "ok") == 0 ? L"stage=write-health-summary ok" :
                                                        L"stage=write-health-summary not_healthy");
   return strcmp(status, "ok") == 0 ? 0 : strcmp(status, "unknown") == 0 ? 53 : 52;

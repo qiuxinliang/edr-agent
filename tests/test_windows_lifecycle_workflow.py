@@ -462,6 +462,29 @@ class WindowsLifecycleWorkflowTests(unittest.TestCase):
         invoke = step(signed, 'Execute signed migration upgrade timeout rollback and uninstall')
         self.assertIn("StorageToolsInput=(Join-Path $PWD 'storage-tools-input.json')", invoke)
 
+    def test_32788_baseline_requires_verified_maintenance_stop_before_old_updater(self):
+        setup = step(self.text, SETUP_STEP)
+        for required in (
+            "$env:BASELINE_VERSION -ceq '3.2.788' -and -not $env:EDR_LIFECYCLE_OBSERVED_BASELINE_SHA256",
+            "release-metadata\\baseline-stage.json",
+            "packages\\baseline\\FDSensor.exe",
+            "throw '3.2.788 maintenance stop requires verified baseline binary SHA-256'",
+        ):
+            self.assertIn(required, setup)
+        self.assertLess(
+            setup.index("packages\\baseline\\FDSensor.exe"),
+            setup.index("& .\\scripts\\windows_setup_exe_lifecycle_smoke.ps1 @lifecycleParams"),
+        )
+        owner = (ROOT / 'scripts/windows_setup_exe_lifecycle_smoke.ps1').read_text(encoding='utf-8')
+        self.assertIn("$BaselineVersion -ceq '3.2.788'", owner)
+        self.assertIn("Observe-LifecycleMaintenanceDrain.ps1", owner)
+        self.assertIn("-LeaveStopped -LogOffset $offset -ReceiptName 'before-original-updater'", owner)
+        self.assertIn("original stop contract and process exit confirmed; no remote upgrade claim", owner)
+        self.assertLess(
+            owner.index("if ($require32788MaintenanceStop)"),
+            owner.index("  Invoke-BaselineUpdaterUpgrade $upgradeBinding"),
+        )
+
 
 if __name__ == '__main__':
     unittest.main()
