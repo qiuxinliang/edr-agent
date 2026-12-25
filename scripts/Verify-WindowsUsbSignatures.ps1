@@ -40,10 +40,20 @@ function Assert-ExchangeCms([string]$Content, [string]$Signature, [string]$Thumb
     if ($cms.SignerInfos.Count -ne 1 -or $cms.SignerInfos[0].Certificate.Thumbprint -ne $Thumbprint -or
         $cms.SignerInfos[0].DigestAlgorithm.Value -ne '2.16.840.1.101.3.4.2.1') { throw 'Returned CMS publisher/digest mismatch' }
 }
+function Assert-ValidSignedInstaller([string]$Signed, [string]$Thumbprint) {
+    if (-not (Test-Path -LiteralPath $Signed -PathType Leaf)) { throw 'Signed installer executable is missing' }
+    $sig = Get-AuthenticodeSignature -LiteralPath $Signed
+    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Thumbprint -ne $Thumbprint -or -not $sig.TimeStamperCertificate) {
+        throw 'Returned installer EXE does not have the pinned publisher and valid timestamp'
+    }
+}
 # The caller first verifies/extracts both complete bundles with windows_usb_bundle.py.
-$names=@('FDSensor.exe','FDSecurityInstallerWorker.exe','uninstall.exe','collector/forensic_collector_builtin.exe','edr_agent_setup.exe')
+$names=@('FDSensor.exe','FDSecurityInstallerWorker.exe','uninstall.exe','collector/forensic_collector_builtin.exe')
 if(Test-Path (Join-Path $Original 'runtime/collector/forensic_collector.exe')) { $names += 'collector/forensic_collector.exe' }
 foreach($name in $names) { Assert-SignedExecutable (Join-Path $Original "runtime/$name") (Join-Path $Signed "runtime/$name") $Thumbprint }
+# edr_agent_setup.exe is rebuilt by Inno Setup from the newly signed native binaries,
+# so its PE bytes cannot equal the unsigned CI build's setup EXE.
+Assert-ValidSignedInstaller (Join-Path $Signed 'runtime/edr_agent_setup.exe') $Thumbprint
 Assert-ExchangeCms (Join-Path $Signed 'runtime/full-installer-manifest.json') (Join-Path $Signed 'runtime/full-installer-manifest.p7s') $Thumbprint
 $manifest=@(Get-ChildItem -LiteralPath (Join-Path $Signed 'assets') -Filter '*artifact-manifest.json' -File)
 if($manifest.Count -ne 1) { throw 'Expected one final artifact manifest' }
