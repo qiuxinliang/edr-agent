@@ -3751,6 +3751,7 @@ static const PolicyField policy_fields[] = {
   POLICY_FIELD("offline", "evidence_cache_adaptive_target_utilization_bps", offline.evidence_cache_adaptive_target_utilization_bps, U32),
   POLICY_FIELD("offline", "ordinary_history", offline.storage.ordinary_history, BOOL),
   POLICY_FIELD("offline", "ordinary_history_engine", offline.storage.ordinary_history_engine, STRING),
+  POLICY_FIELD("offline", "evidence_field_encrypt", offline.storage.evidence_field_encrypt, BOOL),
 };
 #undef POLICY_FIELD
 
@@ -3949,6 +3950,9 @@ static int policy_table(FILE *out, toml_table_t *table, const char *section,
       if (!strcmp(field->key, "ordinary_history") &&
           !cfg->offline.storage.ordinary_history_configured &&
           !cfg->offline.storage.ordinary_history) continue;
+      if (!strcmp(field->key, "evidence_field_encrypt") &&
+          !cfg->offline.storage.evidence_field_encrypt_configured &&
+          !cfg->offline.storage.evidence_field_encrypt) continue;
       if (!strcmp(field->key, "evidence_cache_adaptive_retention_max_hours") &&
           cfg->offline.evidence_cache_adaptive_retention_max_hours == 0u) continue;
       if (!strcmp(field->key, "evidence_cache_adaptive_target_utilization_bps") &&
@@ -4201,7 +4205,8 @@ int edr_config_save_effective_policy(const char *source, const char *path, const
     if (!strcmp(section, "offline") &&
         !cfg->offline.evidence_cache_adaptive_retention_enabled &&
         !cfg->offline.storage.ordinary_history_configured &&
-        !cfg->offline.storage.ordinary_history_engine_configured) continue;
+        !cfg->offline.storage.ordinary_history_engine_configured &&
+        !cfg->offline.storage.evidence_field_encrypt_configured) continue;
     if (!strcmp(section, "linux_collectors") && cfg->linux_collectors.inotify < 0 &&
         cfg->linux_collectors.auditd < 0 && cfg->linux_collectors.ebpf < 0) continue;
     fprintf(out, "\n[%s]\n", section);

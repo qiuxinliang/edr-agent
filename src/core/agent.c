@@ -5159,6 +5159,11 @@ static int edr_agent_apply_remote_policy(EdrAgent *agent, const EdrConfig *remot
                remote->offline.storage.ordinary_history_engine);
       agent->cfg.offline.storage.ordinary_history_engine_configured = true;
     }
+    if (edr_agent_toml_section_has_key(tmp, "offline", "evidence_field_encrypt")) {
+      agent->cfg.offline.storage.evidence_field_encrypt =
+          remote->offline.storage.evidence_field_encrypt;
+      agent->cfg.offline.storage.evidence_field_encrypt_configured = true;
+    }
     if (ar_touched) {
       edr_local_evidence_cache_configure_adaptive_retention(
           agent->cfg.offline.evidence_cache_adaptive_retention_enabled ? 1 : 0,
