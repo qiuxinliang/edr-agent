@@ -99,7 +99,7 @@ class PrivateP0InputTests(unittest.TestCase):
         ir, sensor = json.loads(ir_path.read_bytes()), json.loads(sensor_path.read_bytes())
         raw = lambda value: (json.dumps(value, sort_keys=True, indent=2) + "\n").encode()
         key = envelope.hkdf_sha256(envelope.HKDF_SALT, envelope.SEED, envelope.HKDF_INFO, envelope.KEY_LEN)
-        for schema in (7, 8, 9, 10, 11):
+        for schema in (7, 8, 9, 10, 11, 12):
             with self.subTest(schema=schema):
                 ir["ir_schema_version"] = schema
                 plain = raw(ir)
@@ -112,7 +112,7 @@ class PrivateP0InputTests(unittest.TestCase):
                                 "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
                                 "commit", "-qm", "synthetic schema input"], check=True)
                 ref = subprocess.check_output(["git", "-C", str(self.directory), "rev-parse", "HEAD"], text=True).strip()
-                if schema == 11:
+                if schema == 12:
                     with self.assertRaises(ValueError):
                         cp.verify_p0_test_inputs(self.directory, ref)
                 else:
