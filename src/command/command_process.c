@@ -309,7 +309,7 @@ void edr_isolate_auto_from_ransom_alarm(const EdrBehaviorRecord *record) {
    * a live PID lookup that could silently bind to a replacement process. */
   uint64_t identity = creation ? creation : (uint64_t)record->event_time_ns;
   char id[128], payload[128];
-  if (auto_terminate_enabled()) {
+  if (auto_terminate_enabled() && record->pid > 4u) {
     snprintf(id, sizeof(id), "auto-ransom-%u-%llu-terminate", (unsigned)record->pid, (unsigned long long)identity);
     snprintf(meta.idempotency_key, sizeof(meta.idempotency_key), "%s", id);
     snprintf(meta.playbook_step_id, sizeof(meta.playbook_step_id), "%s", "terminate");

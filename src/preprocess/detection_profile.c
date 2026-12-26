@@ -331,7 +331,8 @@ void edr_detection_trigger_evaluate(const EdrBehaviorRecord *r, const EdrDetecti
       add_reason(out->reason, sizeof(out->reason), "semantic_behavior_high_signal");
     } else if (d->confidence >= 0.70f &&
                (has_ci(d->reason, "byovd_vulnerable_driver_service") ||
-                has_ci(d->reason, "wfp_filter_tamper_blinding"))) {
+                has_ci(d->reason, "wfp_filter_tamper_blinding") ||
+                has_ci(d->reason, "remote_smb_ransomware_encryption"))) {
       out->pmfe_scan = 1u;
       out->targeted_files = 1u;
       add_reason(out->reason, sizeof(out->reason), "ransom_precursor_tamper_pmfe");

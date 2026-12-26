@@ -4,6 +4,7 @@
 #include "edr/process_generation.h"
 #include "cJSON.h"
 #include "../src/collector/security_registry_slot.h"
+#include "../src/collector/security_event_xml.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -22,7 +23,8 @@ static void test_unsetenv(const char *k) { unsetenv(k); }
 #endif
 
 static unsigned ransom_response_calls;
-void edr_isolate_auto_from_ransom_alarm(const EdrBehaviorRecord *record) { assert(record); ransom_response_calls++; }
+static uint32_t last_ransom_response_pid;
+void edr_isolate_auto_from_ransom_alarm(const EdrBehaviorRecord *record) { assert(record); ransom_response_calls++; last_ransom_response_pid = record->pid; }
 
 static void fill_slot(EdrEventSlot *slot, EdrEventType type, const char *text) {
   memset(slot, 0, sizeof(*slot));
@@ -2001,6 +2003,194 @@ static void test_ransom_resized_inplace_and_replace_encrypt(void) {
   remove_fixture_directory(dir);
 }
 
+static void test_remote_smb_5140_5145_and_pid4_correlation(void) {
+  /* Case 1: Event 5140/5145 XML parsing and noise filtering. */
+  const char *xml_5140 =
+      "<Event><System><EventID>5140</EventID></System><EventData>"
+      "<Data Name='SubjectUserName'>alice</Data>"
+      "<Data Name='SubjectDomainName'>CORP</Data>"
+      "<Data Name='SubjectUserSid'>S-1-5-21-100-200</Data>"
+      "<Data Name='SubjectLogonId'>0x1234</Data>"
+      "<Data Name='IpAddress'>10.20.30.40</Data>"
+      "<Data Name='ShareName'>\\\\*\\Finance</Data>"
+      "<Data Name='ShareLocalPath'>\\??\\D:\\Finance</Data>"
+      "</EventData></Event>";
+  EdrEventSlot slot;
+  assert(edr_security_build_smb_share_slot(xml_5140, 5140u, 1779338400000000000ULL, &slot) == 0);
+  assert(slot.type == EDR_EVENT_FILE_CREATE);
+  assert(strstr((const char *)slot.data, "file=D:\\Finance\n") != NULL);
+  assert(strstr((const char *)slot.data, "smb_remote_ip=10.20.30.40") != NULL);
+
+  const char *xml_ipc =
+      "<Event><EventData><Data Name='IpAddress'>10.20.30.40</Data>"
+      "<Data Name='ShareName'>\\\\*\\IPC$</Data></EventData></Event>";
+  assert(edr_security_build_smb_share_slot(xml_ipc, 5140u, 100ULL, &slot) == -1);
+  const char *xml_loopback =
+      "<Event><EventData><Data Name='IpAddress'>127.0.0.1</Data>"
+      "<Data Name='ShareName'>\\\\*\\Finance</Data></EventData></Event>";
+  assert(edr_security_build_smb_share_slot(xml_loopback, 5140u, 100ULL, &slot) == -1);
+
+  const char *xml_5145_ro =
+      "<Event><EventData><Data Name='IpAddress'>10.20.30.40</Data>"
+      "<Data Name='ShareName'>\\\\*\\Finance</Data>"
+      "<Data Name='ShareLocalPath'>\\??\\D:\\Finance</Data>"
+      "<Data Name='RelativeTargetName'>doc01.docx</Data>"
+      "<Data Name='AccessList'>%%4416 ReadData</Data>"
+      "<Data Name='AccessMask'>0x1</Data></EventData></Event>";
+  assert(edr_security_build_smb_share_slot(xml_5145_ro, 5145u, 100ULL, &slot) == -1);
+
+  const char *xml_5145_rw =
+      "<Event><EventData><Data Name='IpAddress'>10.20.30.40</Data>"
+      "<Data Name='ShareName'>\\\\*\\Finance</Data>"
+      "<Data Name='ShareLocalPath'>\\??\\D:\\Finance</Data>"
+      "<Data Name='RelativeTargetName'>doc01.docx.akira</Data>"
+      "<Data Name='AccessList'>%%4417 WriteData</Data>"
+      "<Data Name='AccessMask'>0x2</Data></EventData></Event>";
+  assert(edr_security_build_smb_share_slot(xml_5145_rw, 5145u, 100ULL, &slot) == 0);
+  assert(slot.type == EDR_EVENT_FILE_WRITE);
+  assert(strstr((const char *)slot.data, "file=D:\\Finance\\doc01.docx.akira\n") != NULL);
+
+  /* Case 2: Event 5145 direct high-entropy burst confirms REMOTE_SMB_ENCRYPTION. */
+  char dir[512];
+  create_fixture_directory(dir, sizeof(dir));
+  {
+    unsigned before = ransom_response_calls;
+    int confirmed = 0;
+    for (unsigned i = 0; i < 20; ++i) {
+      char path[768], rel[128], xml[2048];
+      EdrBehaviorRecord r;
+      EdrDetectionDecision d;
+      snprintf(rel, sizeof(rel), "smb5145-%02u.bin", i);
+      snprintf(path, sizeof(path), "%s/%s", dir, rel);
+      write_high_entropy_fixture(path);
+      snprintf(xml, sizeof(xml),
+               "<Event><EventData>"
+               "<Data Name='SubjectUserName'>attacker</Data>"
+               "<Data Name='IpAddress'>10.20.30.40</Data>"
+               "<Data Name='ShareName'>\\\\*\\Finance</Data>"
+               "<Data Name='ShareLocalPath'>\\??\\%s</Data>"
+               "<Data Name='RelativeTargetName'>%s</Data>"
+               "<Data Name='AccessList'>%%4417 WriteData</Data>"
+               "<Data Name='AccessMask'>0x2</Data>"
+               "</EventData></Event>", dir, rel);
+      uint64_t ts = 1779338500000000000ULL + (uint64_t)i * 1000000000ULL;
+      assert(edr_security_build_smb_share_slot(xml, 5145u, ts, &slot) == 0);
+      eval_slot(&slot, &r, &d);
+      if (strstr(r.script_snippet, "ransomware_kind=REMOTE_SMB_ENCRYPTION")) {
+        assert(strstr(r.script_snippet, "remote_smb_ransom=1") != NULL);
+        assert(strstr(r.script_snippet, "smb_remote_ip=10.20.30.40") != NULL);
+        assert(strstr(d.reason, "remote_smb_ransomware_encryption") != NULL);
+        assert(d.confidence >= 0.90f);
+        confirmed++;
+      }
+    }
+    assert(confirmed == 1);
+    assert(ransom_response_calls == before + 1u);
+    assert(last_ransom_response_pid == 0u);
+    for (unsigned i = 0; i < 20; ++i) {
+      char path[768];
+      snprintf(path, sizeof(path), "%s/smb5145-%02u.bin", dir, i);
+      assert(remove(path) == 0);
+    }
+  }
+
+  /* Case 3: Event 5140 session + PID 4 (System) kernel write correlation. */
+  char payroll_dir[512];
+  create_fixture_directory(payroll_dir, sizeof(payroll_dir));
+  {
+    char xml[1600];
+    EdrBehaviorRecord r;
+    EdrDetectionDecision d;
+    uint64_t base_ts = 1779338600000000000ULL;
+    snprintf(xml, sizeof(xml),
+             "<Event><EventData>"
+             "<Data Name='SubjectUserName'>svc_backup</Data>"
+             "<Data Name='IpAddress'>10.20.30.55</Data>"
+             "<Data Name='ShareName'>\\\\*\\Payroll</Data>"
+             "<Data Name='ShareLocalPath'>\\??\\%s</Data>"
+             "</EventData></Event>", payroll_dir);
+    assert(edr_security_build_smb_share_slot(xml, 5140u, base_ts, &slot) == 0);
+    eval_slot(&slot, &r, &d);
+    assert(strstr(r.script_snippet, "ransomware_kind=REMOTE_SMB_ENCRYPTION") == NULL);
+
+    unsigned before = ransom_response_calls;
+    int confirmed = 0;
+    for (unsigned i = 0; i < 20; ++i) {
+      char path[768], payload[1200];
+      snprintf(path, sizeof(path), "%s/pay-%02u.bin", payroll_dir, i);
+      write_high_entropy_fixture(path);
+      snprintf(payload, sizeof(payload),
+               "ETW1\nprov=kfile\npid=4\nfile=%s\n", path);
+      fill_slot(&slot, EDR_EVENT_FILE_WRITE, payload);
+      slot.timestamp_ns = base_ts + (uint64_t)(i + 1u) * 1000000000ULL;
+      eval_slot(&slot, &r, &d);
+      if (strstr(r.script_snippet, "ransomware_kind=REMOTE_SMB_ENCRYPTION")) {
+        assert(strstr(r.script_snippet, "smb_remote_ip=10.20.30.55") != NULL);
+        assert(strstr(r.script_snippet, "smb_share=\\\\*\\Payroll") != NULL);
+        confirmed++;
+      }
+    }
+    assert(confirmed == 1);
+    assert(ransom_response_calls == before + 1u);
+    assert(last_ransom_response_pid == 0u);
+    for (unsigned i = 0; i < 20; ++i) {
+      char path[768];
+      snprintf(path, sizeof(path), "%s/pay-%02u.bin", payroll_dir, i);
+      assert(remove(path) == 0);
+    }
+  }
+
+  /* Case 4: Multiple active SMB clients on same share reports smb_remote_ip=multiple. */
+  char shared_dir[512];
+  create_fixture_directory(shared_dir, sizeof(shared_dir));
+  {
+    char xml[1600];
+    EdrBehaviorRecord r;
+    EdrDetectionDecision d;
+    uint64_t base_ts = 1779338700000000000ULL;
+    const char *ips[2] = {"10.20.30.61", "10.20.30.62"};
+    for (int k = 0; k < 2; ++k) {
+      snprintf(xml, sizeof(xml),
+               "<Event><EventData>"
+               "<Data Name='SubjectUserName'>user%d</Data>"
+               "<Data Name='IpAddress'>%s</Data>"
+               "<Data Name='ShareName'>\\\\*\\Shared</Data>"
+               "<Data Name='ShareLocalPath'>\\??\\%s</Data>"
+               "</EventData></Event>", k, ips[k], shared_dir);
+      assert(edr_security_build_smb_share_slot(xml, 5140u, base_ts + (uint64_t)k, &slot) == 0);
+      eval_slot(&slot, &r, &d);
+    }
+    unsigned before = ransom_response_calls;
+    int confirmed = 0;
+    for (unsigned i = 0; i < 20; ++i) {
+      char path[768], payload[1200];
+      snprintf(path, sizeof(path), "%s/shr-%02u.bin", shared_dir, i);
+      write_high_entropy_fixture(path);
+      snprintf(payload, sizeof(payload),
+               "ETW1\nprov=kfile\npid=4\nfile=%s\n", path);
+      fill_slot(&slot, EDR_EVENT_FILE_WRITE, payload);
+      slot.timestamp_ns = base_ts + (uint64_t)(i + 2u) * 1000000000ULL;
+      eval_slot(&slot, &r, &d);
+      if (strstr(r.script_snippet, "ransomware_kind=REMOTE_SMB_ENCRYPTION")) {
+        assert(strstr(r.script_snippet, "smb_remote_ip=multiple") != NULL);
+        confirmed++;
+      }
+    }
+    assert(confirmed == 1);
+    assert(ransom_response_calls == before + 1u);
+    assert(last_ransom_response_pid == 0u);
+    for (unsigned i = 0; i < 20; ++i) {
+      char path[768];
+      snprintf(path, sizeof(path), "%s/shr-%02u.bin", shared_dir, i);
+      assert(remove(path) == 0);
+    }
+  }
+
+  remove_fixture_directory(dir);
+  remove_fixture_directory(payroll_dir);
+  remove_fixture_directory(shared_dir);
+}
+
 int main(void) {
   test_linux_syscall_evidence_keeps_unknown_distinct();
   test_ransom_admission_snapshot_is_internal_only();
@@ -2049,6 +2239,7 @@ int main(void) {
   test_ransom_admission_semantic_burst_budget();
   test_p0_admission_promotion_decoupling();
   test_ransom_resized_inplace_and_replace_encrypt();
+  test_remote_smb_5140_5145_and_pid4_correlation();
   puts("detection_sensor_bridge ok");
   return 0;
 }

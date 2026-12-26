@@ -918,8 +918,20 @@ static int has_high_content_entropy_indicator(const EdrBehaviorRecord *r) {
   return ent >= 7.20 && sample >= 512.0;
 }
 
+static int has_remote_smb_ransom_indicator(const EdrBehaviorRecord *r) {
+  if (!r) {
+    return 0;
+  }
+  const char *s = r->script_snippet[0] ? r->script_snippet : r->cmdline;
+  return has_ci(s, "remote_smb_ransom=1") ||
+         has_ci(s, "ransomware_kind=REMOTE_SMB_ENCRYPTION");
+}
+
 static int has_ransom_burst_indicator(const EdrBehaviorRecord *r) {
   const char *s = r->script_snippet[0] ? r->script_snippet : r->cmdline;
+  if (has_remote_smb_ransom_indicator(r)) {
+    return 1;
+  }
   if (edr_policy_v2_ransomware_enabled("honey") && has_ransom_canary_indicator(r)) {
     return 1;
   }
@@ -1827,6 +1839,9 @@ static void build_recommended_forensics(ContextWriter *w, const EdrBehaviorRecor
   }
   if (has_ransom_burst_indicator(r)) {
     ADD_ACTION("ransom_activity");
+  }
+  if (has_remote_smb_ransom_indicator(r)) {
+    ADD_ACTION("smb_session_review");
   }
   if (has_ransom_recovery_tamper_indicator(r)) {
     ADD_ACTION("recovery_tamper_evidence");
@@ -2887,6 +2902,7 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
   int tls_anomaly = has_tls_anomaly_indicator(r);
   int wfp_5447_tamper = has_wfp_5447_tamper_indicator(r);
   int ransom_canary = has_ransom_canary_indicator(r);
+  int remote_smb_ransom = has_remote_smb_ransom_indicator(r);
   int ransom_burst = has_ransom_burst_indicator(r);
   int ransom_counter_allowlisted = has_ransom_counter_allowlist_indicator(r);
   int ransom_note = has_ransom_note_indicator(r);
@@ -2960,6 +2976,12 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
     add_reason(out->reason, sizeof(out->reason), "lolbin");
   }
 
+  if (remote_smb_ransom) {
+    if (score < 0.90f) {
+      score = 0.90f;
+    }
+    add_reason(out->reason, sizeof(out->reason), "remote_smb_ransomware_encryption");
+  }
   if (byovd_driver) {
     if (score < 0.86f) {
       score = 0.86f;
@@ -3106,7 +3128,7 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
     }
   }
 
-  if (fp_feedback && !script_ws_padding && !wfp_5447_tamper && !cred && !ransom && !ransom_burst && !ransom_note && !security_kill && !exfil && !inject && !persistence && !silverfox && !byovd_driver &&
+  if (fp_feedback && !script_ws_padding && !wfp_5447_tamper && !cred && !ransom && !ransom_burst && !remote_smb_ransom && !ransom_note && !security_kill && !exfil && !inject && !persistence && !silverfox && !byovd_driver &&
       r->type != EDR_EVENT_PROTOCOL_SHELLCODE && r->type != EDR_EVENT_WEBSHELL_DETECTED &&
       r->type != EDR_EVENT_PMFE_SCAN_RESULT && r->type != EDR_EVENT_LOG_CLEARED &&
       r->type != EDR_EVENT_DEFENDER_ALERT) {
@@ -3114,7 +3136,7 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
     score -= remote ? 0.16f : 0.24f;
     add_reason(out->reason, sizeof(out->reason), "false_positive_feedback_policy");
   }
-  if (mgmt && !remote && !script && !script_ws_padding && !wfp_5447_tamper && !byovd_driver) {
+  if (mgmt && !remote && !script && !script_ws_padding && !wfp_5447_tamper && !byovd_driver && !remote_smb_ransom) {
     set_suppression(out, score, "management_tool_noise", "EDR_DETECTION_POLICY_VERSION");
     score -= 0.22f;
     add_reason(out->reason, sizeof(out->reason), "management_tool_noise");

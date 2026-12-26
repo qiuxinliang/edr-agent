@@ -38,6 +38,7 @@ asset_audit_rules() {
       printf '%s\n' "-w $path -p rwa -k edr_credentials"
     fi
   done
+  local -a emitted_data_dirs=()
   if [[ -n "${EDR_AUDIT_DATA_DIRS:-}" ]]; then
     [[ "$EDR_AUDIT_DATA_DIRS" =~ ^/[a-zA-Z0-9._/-]+(:/[a-zA-Z0-9._/-]+)*$ ]] ||
       { echo "EDR_AUDIT_DATA_DIRS 需要冒号分隔的绝对目录" >&2; return 1; }
@@ -46,6 +47,22 @@ asset_audit_rules() {
       [[ -d "$path" && "$path" != / && "$(readlink -f -- "$path")" == "$path" ]] ||
         { echo "无效的业务审计目录 $path" >&2; return 1; }
       printf '%s\n' "-w $path -p wa -k edr_business_data"
+      emitted_data_dirs+=("$path")
+    done
+  fi
+  if [[ "${EDR_AUDIT_AUTODETECT_DATA_MOUNTS:-0}" == "1" ]]; then
+    local existing seen
+    for path in /data /srv /var/backups; do
+      if [[ -d "$path" && "$(readlink -f -- "$path")" == "$path" ]]; then
+        seen=0
+        for existing in "${emitted_data_dirs[@]+"${emitted_data_dirs[@]}"}"; do
+          if [[ "$existing" == "$path" ]]; then seen=1; break; fi
+        done
+        if (( ! seen )); then
+          printf '%s\n' "-w $path -p wa -k edr_business_data"
+          emitted_data_dirs+=("$path")
+        fi
+      fi
     done
   fi
 }

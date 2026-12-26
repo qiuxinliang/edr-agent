@@ -1012,6 +1012,37 @@ static int stage_validate_config(const wchar_t *install_dir, const wchar_t *exe_
   return rc;
 }
 
+static void register_safeboot_service_keys(const wchar_t *service_name, const wchar_t *log_path) {
+  static const wchar_t *const modes[] = {L"Minimal", L"Network"};
+  static const wchar_t value[] = L"Service";
+  if (!service_name || !service_name[0]) return;
+  for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
+    wchar_t subkey[512];
+    int n = _snwprintf(subkey, sizeof(subkey) / sizeof(subkey[0]),
+                       L"SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\%ls\\%ls",
+                       modes[i], service_name);
+    if (n <= 0 || (size_t)n >= sizeof(subkey) / sizeof(subkey[0])) continue;
+    HKEY key = NULL;
+    LONG rc = RegCreateKeyExW(HKEY_LOCAL_MACHINE, subkey, 0, NULL, REG_OPTION_NON_VOLATILE,
+                              KEY_SET_VALUE, NULL, &key, NULL);
+    if (rc == ERROR_SUCCESS && key) {
+      LONG set_rc = RegSetValueExW(key, NULL, 0, REG_SZ, (const BYTE *)value,
+                                   (DWORD)(sizeof(value)));
+      RegCloseKey(key);
+      if (set_rc == ERROR_SUCCESS) {
+        append_log_utf8(log_path, L"safeboot_registered");
+        continue;
+      }
+      rc = set_rc;
+    }
+    wchar_t line[512];
+    _snwprintf(line, sizeof(line) / sizeof(line[0]),
+               L"safeboot_register_warning mode=%ls rc=%ld", modes[i], (long)rc);
+    line[(sizeof(line) / sizeof(line[0])) - 1] = 0;
+    append_log_utf8(log_path, line);
+  }
+}
+
 static int stage_install_service(const wchar_t *install_dir, const wchar_t *exe_path, const wchar_t *config_path,
                                  const wchar_t *service_name, const wchar_t *display_name,
                                  int enable_response_actions, const wchar_t *log_path) {
@@ -1105,6 +1136,7 @@ static int stage_install_service(const wchar_t *install_dir, const wchar_t *exe_
 
   CloseServiceHandle(svc);
   CloseServiceHandle(scm);
+  register_safeboot_service_keys(service_name, log_path);
   /* Ensure mutual exclusion with Scheduled Task mode so reboot cannot start dual Agents. */
   {
     wchar_t schtasks[MAX_PATH * 2], ps[MAX_PATH * 2];

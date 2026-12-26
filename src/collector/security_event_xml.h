@@ -311,6 +311,21 @@ typedef struct {
 } EdrSecurityWfp5447Event;
 
 typedef struct {
+  uint32_t event_id;
+  char subject_username[256];
+  char subject_domain[256];
+  char subject_user_sid[256];
+  char subject_logon_id[64];
+  char ip_address[64];
+  char share_name[256];
+  char share_local_path[512];
+  char relative_target_name[512];
+  char access_list[256];
+  char access_mask[64];
+  uint8_t truncated;
+} EdrSecuritySmbShareEvent;
+
+typedef struct {
   char subject_username[256];
   char subject_domain[256];
   char subject_logon_id[64];
@@ -909,6 +924,209 @@ static inline int edr_security_build_wfp_5447_slot(
   edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "filter_name", ev.filter_name, &ev.truncated);
   edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "layer_name", ev.layer_name, &ev.truncated);
   edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "callout_name", ev.callout_name, &ev.truncated);
+  if (script_buf[0] && edr_collector_slot_append_kv(slot, "script", script_buf) != EDR_SLOT_KV_APPENDED)
+    ev.truncated = 1u;
+  if (ev.truncated) (void)edr_collector_slot_append_kv(slot, "source_truncated", "1");
+  return 0;
+}
+
+static inline unsigned char edr_smb_fold_ascii(unsigned char c) {
+  if (c >= 'A' && c <= 'Z') return (unsigned char)(c + ('a' - 'A'));
+  return c;
+}
+
+static inline int edr_smb_contains_ci(const char *hay, const char *needle) {
+  if (!hay || !needle || !needle[0]) return 0;
+  for (; *hay; ++hay) {
+    const char *a = hay;
+    const char *b = needle;
+    while (*a && *b &&
+           edr_smb_fold_ascii((unsigned char)*a) == edr_smb_fold_ascii((unsigned char)*b)) {
+      ++a;
+      ++b;
+    }
+    if (!*b) return 1;
+  }
+  return 0;
+}
+
+static inline int edr_security_smb_is_loopback_ip(const char *ip) {
+  if (!ip || !ip[0] || (ip[0] == '-' && ip[1] == '\0')) return 1;
+  if (strcmp(ip, "::1") == 0 || strcmp(ip, "127.0.0.1") == 0) return 1;
+  if (strncmp(ip, "127.", 4) == 0) return 1;
+  if (strlen(ip) >= 11u &&
+      edr_smb_contains_ci(ip, "::ffff:127.") &&
+      (strncmp(ip, "::", 2) == 0)) {
+    return 1;
+  }
+  return 0;
+}
+
+static inline int edr_security_smb_is_ipc_share(const char *share) {
+  if (!share || !share[0]) return 0;
+  size_t len = strlen(share);
+  if (len < 4u) return 0;
+  const char *tail = share + len - 4u;
+  if (tail != share && tail[-1] != '\\' && tail[-1] != '/') return 0;
+  return edr_smb_fold_ascii((unsigned char)tail[0]) == 'i' &&
+         edr_smb_fold_ascii((unsigned char)tail[1]) == 'p' &&
+         edr_smb_fold_ascii((unsigned char)tail[2]) == 'c' &&
+         tail[3] == '$';
+}
+
+static inline int edr_security_smb_has_write_or_delete_access(
+    const char *access_list, const char *access_mask, int *delete_only_out) {
+  int has_write = 0;
+  int has_delete = 0;
+  if (delete_only_out) *delete_only_out = 0;
+  if (access_list && access_list[0]) {
+    if (edr_smb_contains_ci(access_list, "writedata") ||
+        edr_smb_contains_ci(access_list, "appenddata") ||
+        strstr(access_list, "%%4417") != NULL ||
+        strstr(access_list, "%%4418") != NULL) {
+      has_write = 1;
+    }
+    if (edr_smb_contains_ci(access_list, "delete") ||
+        strstr(access_list, "%%1537") != NULL) {
+      has_delete = 1;
+    }
+  }
+  if (access_mask && access_mask[0]) {
+    char *end = NULL;
+    unsigned long mask = strtoul(access_mask, &end, 0);
+    if (end && end != access_mask && *end == '\0') {
+      if ((mask & (0x2ul | 0x4ul)) != 0ul) has_write = 1;
+      if ((mask & 0x10000ul) != 0ul) has_delete = 1;
+    }
+  }
+  if (delete_only_out) *delete_only_out = (has_delete && !has_write) ? 1 : 0;
+  return (has_write || has_delete) ? 1 : 0;
+}
+
+static inline int edr_security_smb_normalize_local_path(
+    const char *share_local, const char *relative, char *out, size_t cap) {
+  if (!out || cap < 2u) return 0;
+  out[0] = '\0';
+  const char *base = share_local ? share_local : "";
+  if (strncmp(base, "\\??\\", 4) == 0) base += 4;
+  char sep = (base[0] == '/') ? '/' : '\\';
+  size_t blen = strlen(base);
+  while (blen > 0u && (base[blen - 1u] == '\\' || base[blen - 1u] == '/')) {
+    --blen;
+  }
+  if (blen == 0u || blen + 1u >= cap) return 0;
+  for (size_t i = 0; i < blen; ++i) {
+    out[i] = (base[i] == '/' || base[i] == '\\') ? sep : base[i];
+  }
+  size_t used = blen;
+  if (relative && relative[0] && !(relative[0] == '-' && relative[1] == '\0')) {
+    while (*relative == '\\' || *relative == '/') ++relative;
+    size_t rlen = strlen(relative);
+    if (rlen > 0u) {
+      if (used + 1u + rlen >= cap) {
+        out[0] = '\0';
+        return 0;
+      }
+      out[used++] = sep;
+      for (size_t i = 0; i < rlen; ++i) {
+        out[used++] = (relative[i] == '/' || relative[i] == '\\') ? sep : relative[i];
+      }
+    }
+  }
+  out[used] = '\0';
+  return used > 0u ? 1 : 0;
+}
+
+static inline int edr_security_parse_smb_share(
+    const char *xml, uint32_t event_id, EdrSecuritySmbShareEvent *out) {
+  if (!xml || !out || (event_id != 5140u && event_id != 5145u)) return -1;
+  memset(out, 0, sizeof(*out));
+  out->event_id = event_id;
+  if (edr_security_xml_get_data_or_tag(xml, "SubjectUserName", out->subject_username,
+                                       sizeof(out->subject_username), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_or_tag(xml, "SubjectDomainName", out->subject_domain,
+                                       sizeof(out->subject_domain), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_or_tag(xml, "SubjectUserSid", out->subject_user_sid,
+                                       sizeof(out->subject_user_sid), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_or_tag(xml, "SubjectLogonId", out->subject_logon_id,
+                                       sizeof(out->subject_logon_id), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_or_tag(xml, "IpAddress", out->ip_address,
+                                       sizeof(out->ip_address), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_or_tag(xml, "ShareName", out->share_name,
+                                       sizeof(out->share_name), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_or_tag(xml, "ShareLocalPath", out->share_local_path,
+                                       sizeof(out->share_local_path), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (event_id == 5145u) {
+    if (edr_security_xml_get_data_or_tag(xml, "RelativeTargetName", out->relative_target_name,
+                                         sizeof(out->relative_target_name), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+      out->truncated = 1u;
+    if (edr_security_xml_get_data_or_tag(xml, "AccessList", out->access_list,
+                                         sizeof(out->access_list), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+      out->truncated = 1u;
+    if (edr_security_xml_get_data_or_tag(xml, "AccessMask", out->access_mask,
+                                         sizeof(out->access_mask), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+      out->truncated = 1u;
+  }
+  if (!out->ip_address[0] || !out->share_name[0]) return -1;
+  return 0;
+}
+
+static inline int edr_security_build_smb_share_slot(
+    const char *xml, uint32_t event_id, uint64_t timestamp_ns, EdrEventSlot *slot) {
+  EdrSecuritySmbShareEvent ev;
+  if (!slot || edr_security_parse_smb_share(xml, event_id, &ev) != 0) return -1;
+  if (edr_security_smb_is_loopback_ip(ev.ip_address) ||
+      edr_security_smb_is_ipc_share(ev.share_name)) {
+    return -1;
+  }
+  int delete_only = 0;
+  if (event_id == 5145u &&
+      !edr_security_smb_has_write_or_delete_access(ev.access_list, ev.access_mask, &delete_only)) {
+    return -1;
+  }
+  char local_path[1024] = "";
+  (void)edr_security_smb_normalize_local_path(
+      ev.share_local_path, event_id == 5145u ? ev.relative_target_name : "",
+      local_path, sizeof(local_path));
+  memset(slot, 0, sizeof(*slot));
+  slot->timestamp_ns = timestamp_ns;
+  slot->type = (event_id == 5140u) ? EDR_EVENT_FILE_CREATE
+             : (delete_only ? EDR_EVENT_FILE_DELETE : EDR_EVENT_FILE_WRITE);
+  slot->priority = 1u;
+  (void)snprintf((char *)slot->data, sizeof(slot->data),
+                 "ETW1\nprov=sec\neid=%u\nop=0\n", (unsigned)event_id);
+  slot->size = (uint32_t)strlen((const char *)slot->data);
+  const char *source = (event_id == 5140u) ? "eventlog_smb_5140" : "eventlog_smb_5145";
+  (void)edr_collector_slot_append_kv(slot, "source", source);
+  if (local_path[0]) {
+    if (edr_collector_slot_append_kv(slot, "file", local_path) != EDR_SLOT_KV_APPENDED)
+      ev.truncated = 1u;
+  }
+  (void)edr_collector_slot_append_kv(slot, "src", ev.ip_address);
+  if (ev.subject_username[0]) (void)edr_collector_slot_append_kv(slot, "user", ev.subject_username);
+  if (ev.subject_user_sid[0]) (void)edr_collector_slot_append_kv(slot, "user_sid", ev.subject_user_sid);
+  if (ev.subject_logon_id[0]) (void)edr_collector_slot_append_kv(slot, "logon_id", ev.subject_logon_id);
+  char eid_buf[16];
+  (void)snprintf(eid_buf, sizeof(eid_buf), "%u", (unsigned)event_id);
+  char script_buf[2048] = "";
+  size_t off = 0u;
+  edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "source", source, &ev.truncated);
+  edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "event_id", eid_buf, &ev.truncated);
+  edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "smb_remote_ip", ev.ip_address, &ev.truncated);
+  edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "smb_share", ev.share_name, &ev.truncated);
+  edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "smb_local_path", local_path, &ev.truncated);
+  edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "smb_user", ev.subject_username, &ev.truncated);
+  const char *access = ev.access_mask[0] ? ev.access_mask : ev.access_list;
+  if (access[0]) {
+    edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "smb_access", access, &ev.truncated);
+  }
   if (script_buf[0] && edr_collector_slot_append_kv(slot, "script", script_buf) != EDR_SLOT_KV_APPENDED)
     ev.truncated = 1u;
   if (ev.truncated) (void)edr_collector_slot_append_kv(slot, "source_truncated", "1");

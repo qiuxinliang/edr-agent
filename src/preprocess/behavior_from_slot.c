@@ -112,6 +112,37 @@ static RansomAdmissionBucket g_ransom_admission_buckets[RANSOM_ADMISSION_BUCKETS
 static RansomNoteBucket g_ransom_note_buckets[RANSOM_NOTE_BUCKETS];
 static atomic_flag g_ransom_admission_lock = ATOMIC_FLAG_INIT;
 
+#define RANSOM_SMB_SESSIONS 64u
+#define RANSOM_SMB_BUCKETS 64u
+#define RANSOM_SMB_FILES 256u
+
+typedef struct {
+  char remote_ip[64];
+  char share_name[128];
+  char local_prefix[256];
+  char user[128];
+  int64_t last_seen_ns;
+} RansomSmbSession;
+
+typedef struct {
+  char remote_ip[64];
+  char share_name[128];
+  char user[128];
+  int64_t window_start_ns;
+  uint32_t file_events;
+  uint32_t unique_files;
+  uint32_t high_entropy_files;
+  uint32_t note_count;
+  uint8_t dir_count;
+  char dirs[RANSOM_COUNTER_DIRS][128];
+  uint8_t emitted_level;
+  uint64_t file_hashes[RANSOM_SMB_FILES];
+  uint8_t file_high_entropy[RANSOM_SMB_FILES];
+} RansomSmbBucket;
+
+static RansomSmbSession g_ransom_smb_sessions[RANSOM_SMB_SESSIONS];
+static RansomSmbBucket g_ransom_smb_buckets[RANSOM_SMB_BUCKETS];
+
 static int detail_token_value(const char *text, const char *key, char *out, size_t cap);
 
 static int identity_value_present(const char *s) {
@@ -1103,6 +1134,210 @@ int edr_behavior_file_activity_priority(EdrBehaviorRecord *r) {
   return 1;
 }
 
+static int ransom_smb_path_matches_prefix(const char *path, const char *prefix) {
+  if (!path || !path[0] || !prefix || !prefix[0]) {
+    return 0;
+  }
+  size_t plen = strlen(prefix);
+  while (plen > 0u && (prefix[plen - 1u] == '\\' || prefix[plen - 1u] == '/')) {
+    plen--;
+  }
+  if (plen == 0u) {
+    return 0;
+  }
+  for (size_t i = 0; i < plen; ++i) {
+    if (!path[i] || fold_ascii(path[i]) != fold_ascii(prefix[i])) {
+      return 0;
+    }
+  }
+  return path[plen] == '\0' || path[plen] == '\\' || path[plen] == '/';
+}
+
+static void ransom_smb_session_upsert(const char *ip, const char *share,
+                                      const char *local_prefix, const char *user,
+                                      int64_t now_ns) {
+  if (!ip || !ip[0] || !share || !share[0] || !local_prefix || !local_prefix[0]) {
+    return;
+  }
+  RansomSmbSession *empty = NULL;
+  RansomSmbSession *oldest = &g_ransom_smb_sessions[0];
+  for (size_t i = 0; i < RANSOM_SMB_SESSIONS; ++i) {
+    RansomSmbSession *s = &g_ransom_smb_sessions[i];
+    if (s->remote_ip[0] && ransom_ci_equal(s->remote_ip, ip) &&
+        ransom_ci_equal(s->share_name, share)) {
+      snprintf(s->local_prefix, sizeof(s->local_prefix), "%s", local_prefix);
+      if (user && user[0]) snprintf(s->user, sizeof(s->user), "%s", user);
+      s->last_seen_ns = now_ns;
+      return;
+    }
+    if (!s->remote_ip[0] && !empty) empty = s;
+    if (s->last_seen_ns < oldest->last_seen_ns) oldest = s;
+  }
+  RansomSmbSession *s = empty ? empty : oldest;
+  memset(s, 0, sizeof(*s));
+  snprintf(s->remote_ip, sizeof(s->remote_ip), "%s", ip);
+  snprintf(s->share_name, sizeof(s->share_name), "%s", share);
+  snprintf(s->local_prefix, sizeof(s->local_prefix), "%s", local_prefix);
+  snprintf(s->user, sizeof(s->user), "%s", user ? user : "");
+  s->last_seen_ns = now_ns;
+}
+
+static int ransom_smb_session_lookup_for_path(const char *path, int64_t now_ns,
+                                              int64_t window_ns,
+                                              char *out_ip, size_t ip_cap,
+                                              char *out_share, size_t share_cap,
+                                              char *out_user, size_t user_cap) {
+  out_ip[0] = '\0';
+  out_share[0] = '\0';
+  out_user[0] = '\0';
+  int found = 0;
+  int multiple = 0;
+  for (size_t i = 0; i < RANSOM_SMB_SESSIONS; ++i) {
+    const RansomSmbSession *s = &g_ransom_smb_sessions[i];
+    if (!s->remote_ip[0] || now_ns < s->last_seen_ns || now_ns - s->last_seen_ns > window_ns) {
+      continue;
+    }
+    if (!ransom_smb_path_matches_prefix(path, s->local_prefix)) {
+      continue;
+    }
+    if (!found) {
+      found = 1;
+      snprintf(out_ip, ip_cap, "%s", s->remote_ip);
+      snprintf(out_share, share_cap, "%s", s->share_name);
+      snprintf(out_user, user_cap, "%s", s->user);
+    } else if (!ransom_ci_equal(out_ip, s->remote_ip)) {
+      multiple = 1;
+    }
+  }
+  if (!found) {
+    return 0;
+  }
+  if (multiple) {
+    snprintf(out_ip, ip_cap, "%s", "multiple");
+    snprintf(out_user, user_cap, "%s", "multiple");
+  }
+  return 1;
+}
+
+static RansomSmbBucket *ransom_smb_bucket_for(const char *ip, const char *share,
+                                              const char *user, int64_t now_ns,
+                                              int64_t window_ns) {
+  RansomSmbBucket *empty = NULL;
+  RansomSmbBucket *oldest = &g_ransom_smb_buckets[0];
+  for (size_t i = 0; i < RANSOM_SMB_BUCKETS; ++i) {
+    RansomSmbBucket *b = &g_ransom_smb_buckets[i];
+    if (b->remote_ip[0] && ransom_ci_equal(b->remote_ip, ip) &&
+        ransom_ci_equal(b->share_name, share)) {
+      if (b->window_start_ns <= 0 || now_ns < b->window_start_ns ||
+          now_ns - b->window_start_ns > window_ns) {
+        memset(b, 0, sizeof(*b));
+        snprintf(b->remote_ip, sizeof(b->remote_ip), "%s", ip);
+        snprintf(b->share_name, sizeof(b->share_name), "%s", share);
+        snprintf(b->user, sizeof(b->user), "%s", user ? user : "");
+        b->window_start_ns = now_ns;
+      }
+      return b;
+    }
+    if (!b->remote_ip[0] && !empty) empty = b;
+    if (b->window_start_ns < oldest->window_start_ns) oldest = b;
+  }
+  RansomSmbBucket *b = empty ? empty : oldest;
+  memset(b, 0, sizeof(*b));
+  snprintf(b->remote_ip, sizeof(b->remote_ip), "%s", ip);
+  snprintf(b->share_name, sizeof(b->share_name), "%s", share);
+  snprintf(b->user, sizeof(b->user), "%s", user ? user : "");
+  b->window_start_ns = now_ns;
+  return b;
+}
+
+static void ransom_smb_dir_add(RansomSmbBucket *b, const char *dir) {
+  if (!b || !dir || !dir[0]) return;
+  char compact[128];
+  size_t n = 0u;
+  while (*dir && n + 1u < sizeof(compact)) compact[n++] = fold_ascii(*dir++);
+  compact[n] = '\0';
+  for (uint8_t i = 0; i < b->dir_count; ++i) {
+    if (strcmp(b->dirs[i], compact) == 0) return;
+  }
+  if (b->dir_count < RANSOM_COUNTER_DIRS) {
+    snprintf(b->dirs[b->dir_count++], sizeof(b->dirs[0]), "%s", compact);
+  }
+}
+
+static void ransom_handle_remote_smb_activity(EdrBehaviorRecord *r,
+                                              const char *remote_ip,
+                                              const char *share_name,
+                                              const char *user,
+                                              int64_t now_ns,
+                                              int64_t window_ns) {
+  int honey_enabled = edr_policy_v2_ransomware_enabled("honey");
+  int canary = honey_enabled && is_ransom_canary_path(r->file_path);
+  RansomSmbBucket *b = ransom_smb_bucket_for(remote_ip, share_name, user, now_ns, window_ns);
+  char dir[256];
+  dirname_c(r->file_path, dir, sizeof(dir));
+  if (b->file_events < UINT32_MAX) b->file_events++;
+  uint64_t fid = ransom_path_identity(r->file_path);
+  int slot_idx = -1;
+  for (size_t i = 0; i < RANSOM_SMB_FILES; ++i) {
+    size_t idx = (fid + i) % RANSOM_SMB_FILES;
+    if (b->file_hashes[idx] == fid) {
+      slot_idx = (int)idx;
+      break;
+    }
+    if (b->file_hashes[idx] == 0u) {
+      b->file_hashes[idx] = fid;
+      slot_idx = (int)idx;
+      b->unique_files++;
+      ransom_smb_dir_add(b, dir);
+      if (is_ransom_note_like_path(r->file_path)) {
+        b->note_count++;
+      }
+      break;
+    }
+  }
+  if (r->type != EDR_EVENT_FILE_DELETE && slot_idx >= 0 && !b->file_high_entropy[slot_idx]) {
+    EdrRansomContentSample sample;
+    if (file_content_entropy_sample(r->file_path, &sample)) {
+      float max_ent = 0.0f;
+      for (unsigned ri = 0; ri < sample.region_count; ++ri) {
+        if (sample.entropy[ri] > max_ent) max_ent = sample.entropy[ri];
+      }
+      if (max_ent >= 7.20f) {
+        b->file_high_entropy[slot_idx] = 1u;
+        b->high_entropy_files++;
+      }
+    }
+  }
+  int confirm_files = env_int_clamped("EDR_RANSOM_RATE_CONFIRM_FILES", 200, 20, 2000);
+  int confirmed = canary || b->high_entropy_files >= 20u ||
+                  (b->note_count >= 2u && b->unique_files >= 8u) ||
+                  (int)b->unique_files >= confirm_files;
+  int suspicious = b->unique_files >= 20u || b->high_entropy_files >= 8u || b->note_count >= 2u;
+  uint8_t level = confirmed ? 2u : (suspicious ? 1u : 0u);
+  if (level > b->emitted_level) {
+    b->emitted_level = level;
+    r->priority = 0u;
+    append_record_kv(r,
+                     "remote_smb_ransom=1 smb_remote_ip=%s smb_share=%s smb_user=%s "
+                     "ransom_counter=1 ransom_counter_level=%u ransom_counter_transition=1 "
+                     "unique_file_count=%u high_entropy_file_count=%u dir_burst=%u "
+                     "confirmation_basis=%s ransomware_kind=%s ransomware_severity=%u",
+                     remote_ip, share_name, (user && user[0]) ? user : "-",
+                     (unsigned)level, b->unique_files, b->high_entropy_files,
+                     (unsigned)b->dir_count,
+                     canary ? "canary_mutation" : (confirmed ? "content_change" : "none"),
+                     confirmed ? "REMOTE_SMB_ENCRYPTION" : "ENCRYPTION_SUSPECTED",
+                     confirmed ? 4u : 3u);
+    if (confirmed) {
+      /* Never pass System (PID 4) to kill_process on remote SMB encryption. */
+      EdrBehaviorRecord iso = *r;
+      iso.pid = 0u;
+      iso.process_creation_filetime_100ns = 0u;
+      edr_isolate_auto_from_ransom_alarm(&iso);
+    }
+  }
+}
+
 void edr_behavior_enrich_file_activity(EdrBehaviorRecord *r) {
   int mass_write_enabled = edr_policy_v2_ransomware_enabled("mass_write");
   int honey_enabled = edr_policy_v2_ransomware_enabled("honey");
@@ -1111,6 +1346,44 @@ void edr_behavior_enrich_file_activity(EdrBehaviorRecord *r) {
   }
   if (r->file_activity_enriched) return;
   r->file_activity_enriched = 1u;
+  {
+    const char *env = getenv("EDR_RANSOM_COUNTER_WINDOW_S");
+    long window_s = env && env[0] ? strtol(env, NULL, 10) : 60L;
+    if (window_s <= 0L) window_s = 60L;
+    if (window_s > 600L) window_s = 600L;
+    int64_t now_ns = r->event_time_ns > 0 ? r->event_time_ns : 1;
+    int64_t window_ns = (int64_t)window_s * 1000000000LL;
+    char smb_ip[64] = "", smb_share[128] = "", smb_user[128] = "";
+    if (has_ci_ascii(r->script_snippet, "source=eventlog_smb_5140")) {
+      (void)detail_token_value(r->script_snippet, "smb_remote_ip", smb_ip, sizeof(smb_ip));
+      (void)detail_token_value(r->script_snippet, "smb_share", smb_share, sizeof(smb_share));
+      (void)detail_token_value(r->script_snippet, "smb_user", smb_user, sizeof(smb_user));
+      ransom_smb_session_upsert(smb_ip, smb_share, r->file_path, smb_user, now_ns);
+      append_record_kv(r, "ransom_operation_context=1");
+      return;
+    }
+    if (has_ci_ascii(r->script_snippet, "source=eventlog_smb_5145")) {
+      if (mass_write_enabled || honey_enabled) {
+        (void)detail_token_value(r->script_snippet, "smb_remote_ip", smb_ip, sizeof(smb_ip));
+        (void)detail_token_value(r->script_snippet, "smb_share", smb_share, sizeof(smb_share));
+        (void)detail_token_value(r->script_snippet, "smb_user", smb_user, sizeof(smb_user));
+        if (smb_ip[0] && smb_share[0]) {
+          ransom_handle_remote_smb_activity(r, smb_ip, smb_share, smb_user, now_ns, window_ns);
+        }
+      }
+      return;
+    }
+    if (r->kernel_file_activity && r->pid == 4u &&
+        (r->type == EDR_EVENT_FILE_WRITE || r->type == EDR_EVENT_FILE_RENAME) &&
+        (mass_write_enabled || honey_enabled) &&
+        ransom_smb_session_lookup_for_path(r->file_path, now_ns, window_ns,
+                                           smb_ip, sizeof(smb_ip),
+                                           smb_share, sizeof(smb_share),
+                                           smb_user, sizeof(smb_user))) {
+      ransom_handle_remote_smb_activity(r, smb_ip, smb_share, smb_user, now_ns, window_ns);
+      return;
+    }
+  }
   if (r->kernel_file_activity &&
       (!r->file_actor_generation_validated || !r->pid || !r->process_start_key ||
        !r->process_creation_filetime_100ns || !r->exe_path[0])) {

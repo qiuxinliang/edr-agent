@@ -280,6 +280,35 @@ function Get-FDWindowsArch {
   }
 }
 
+function Register-AgentSafeBoot([string]$Name) {
+  foreach ($mode in @("Minimal", "Network")) {
+    $regPath = "HKLM:\SYSTEM\CurrentControlSet\Control\SafeBoot\$mode\$Name"
+    try {
+      if (-not (Test-Path -LiteralPath $regPath)) {
+        New-Item -Path $regPath -Force -ErrorAction Stop | Out-Null
+      }
+      Set-Item -LiteralPath $regPath -Value "Service" -ErrorAction Stop
+      Write-Host "SafeBoot registered: $mode\$Name"
+    } catch {
+      Write-Warning ("SafeBoot registration warning ($mode\$Name): " + $_.Exception.Message)
+    }
+  }
+}
+
+function Unregister-AgentSafeBoot([string]$Name) {
+  foreach ($mode in @("Minimal", "Network")) {
+    $regPath = "HKLM:\SYSTEM\CurrentControlSet\Control\SafeBoot\$mode\$Name"
+    try {
+      if (Test-Path -LiteralPath $regPath) {
+        Remove-Item -LiteralPath $regPath -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Host "SafeBoot removed: $mode\$Name"
+      }
+    } catch {
+      Write-Warning ("SafeBoot removal warning ($mode\$Name): " + $_.Exception.Message)
+    }
+  }
+}
+
 function Install-AgentService {
   Assert-Admin
   if (-not (Test-Path -LiteralPath $ExePath)) {
@@ -389,6 +418,7 @@ function Install-AgentService {
       "actions=", "restart/60000/restart/60000",
       "reset=", "86400"
     )
+    Register-AgentSafeBoot $ServiceName
     foreach ($taskName in @($ServiceName, "EdrAgent")) {
       try { Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue } catch {}
       try { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue } catch {}
@@ -421,6 +451,7 @@ function Install-AgentService {
     "actions=", "restart/60000/restart/60000",
     "reset=", "86400"
   )
+  Register-AgentSafeBoot $ServiceName
   foreach ($taskName in @($ServiceName, "EdrAgent")) {
     try { Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue } catch {}
     try { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue } catch {}
@@ -447,6 +478,7 @@ function Uninstall-AgentService {
       }
       Invoke-ServiceControl -Arguments @("delete", $name)
     }
+    Unregister-AgentSafeBoot $name
   }
   Invoke-AgentEtwUninstallCleanup
   foreach ($procName in @("FDSensor", "edr_agent")) {

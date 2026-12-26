@@ -2246,6 +2246,18 @@ static int edr_native_finalizer(int argc, wchar_t **argv) {
     failure_stage = service_removal.stage;
     goto recovery;
   }
+  {
+    static const wchar_t *const safeboot_modes[] = {L"Minimal", L"Network"};
+    for (size_t sbi = 0; sbi < sizeof(safeboot_modes) / sizeof(safeboot_modes[0]); ++sbi) {
+      wchar_t subkey[512];
+      int sbn = _snwprintf(subkey, sizeof(subkey) / sizeof(subkey[0]),
+                           L"SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\%ls\\%ls",
+                           safeboot_modes[sbi], service_name);
+      if (sbn > 0 && (size_t)sbn < sizeof(subkey) / sizeof(subkey[0])) {
+        (void)RegDeleteKeyW(HKEY_LOCAL_MACHINE, subkey);
+      }
+    }
+  }
   failure_stage = "stop-sensor";
   result = edr_native_stop_sensor(install_dir, service_removal.pid, 0);
   if (result != ERROR_SUCCESS) goto cleanup;
