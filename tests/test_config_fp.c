@@ -910,6 +910,42 @@ static void test_remote_policy_table_merge_and_security_boundaries(void) {
   assert(reloaded.health_monitor.steady_backoff_enabled == false);
   assert(reloaded.health_monitor.heartbeat_interval_s == 120u);
 
+  /* Omit default ransomware_auto_contain_mode = "off" when absent so pre-3.2.859
+   * updaters keep byte-identical agent.toml hashes during online OTA upgrades. */
+  {
+    const char *compat_src = "/tmp/edr_cfg_compat_src.toml";
+    const char *compat_off = "/tmp/edr_cfg_compat_off.toml";
+    const char *compat_on = "/tmp/edr_cfg_compat_on.toml";
+    FILE *cf = fopen(compat_src, "w");
+    assert(cf != NULL);
+    fputs("[policy_v2]\nransomware_behavior = true\n", cf);
+    fclose(cf);
+    EdrConfig ccfg = {0};
+    assert(edr_config_load(compat_src, &ccfg) == EDR_OK);
+    assert(edr_config_save_effective_policy(compat_src, compat_off, &ccfg) == 0);
+    FILE *rf = fopen(compat_off, "r");
+    assert(rf != NULL);
+    char buf[4096];
+    size_t got = fread(buf, 1, sizeof(buf) - 1, rf);
+    fclose(rf);
+    buf[got] = '\0';
+    assert(strstr(buf, "ransomware_auto_contain_mode") == NULL);
+
+    snprintf(ccfg.policy_v2.ransomware_auto_contain_mode,
+             sizeof(ccfg.policy_v2.ransomware_auto_contain_mode), "%s", "kill_tree");
+    assert(edr_config_save_effective_policy(compat_src, compat_on, &ccfg) == 0);
+    rf = fopen(compat_on, "r");
+    assert(rf != NULL);
+    got = fread(buf, 1, sizeof(buf) - 1, rf);
+    fclose(rf);
+    buf[got] = '\0';
+    assert(strstr(buf, "ransomware_auto_contain_mode = \"kill_tree\"") != NULL);
+    edr_config_free_heap(&ccfg);
+    remove(compat_src);
+    remove(compat_off);
+    remove(compat_on);
+  }
+
   edr_config_free_heap(&reloaded);
   edr_config_free_heap(&rst);
   edr_config_free_heap(&hot);

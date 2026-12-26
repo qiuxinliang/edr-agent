@@ -4057,6 +4057,12 @@ static int policy_table(FILE *out, toml_table_t *table, const char *section,
       if (!strcmp(field->key, "heartbeat_interval_s") &&
           cfg->health_monitor.heartbeat_interval_s == 60u) continue;
     }
+    if (!strcmp(section, "policy_v2") &&
+        !strcmp(field->key, "ransomware_auto_contain_mode") &&
+        strcmp(cfg->policy_v2.ransomware_auto_contain_mode, "kill_tree") != 0 &&
+        strcmp(cfg->policy_v2.ransomware_auto_contain_mode, "kill_tree_isolate") != 0) {
+      continue;
+    }
     if (inlined && written++) fputs(", ", out);
     policy_key(out, field->key); fputs(" = ", out);
     if (policy_value(out, field, cfg)) return -1;

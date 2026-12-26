@@ -222,12 +222,12 @@ static int result_typed(const char *type,const char *command_id,const cJSON *bod
        !result_integer(body,"mtime",-9007199254740991.0,9007199254740991.0,NULL))return -1;
     *out=typed_fields(body,"path|sha256","size|mtime","");return *out?1:-1;
   }
-  if(!result_member(type,"kill_process|isolate_host|restore_host|isolate_status|pull_local_baseline|pull_alert_baseline|pull_evidence_cache_profile|pmfe_scan|yara_scan|collect_forensic|forensic|deep_forensic|forensic_deep|targeted_forensic|forensic_targeted|memory_dump|memdump|velo_query"))return 0;
+  if(!result_member(type,"kill_process|kill_process_tree|isolate_host|restore_host|isolate_status|pull_local_baseline|pull_alert_baseline|pull_evidence_cache_profile|pmfe_scan|yara_scan|collect_forensic|forensic|deep_forensic|forensic_deep|targeted_forensic|forensic_targeted|memory_dump|memdump|velo_query"))return 0;
   if(!cJSON_IsObject(body))return status==1?-1:0;
   const char *schema=result_text(body,"schema");
   /* OS/queue errors may carry an untyped diagnostic object. Only their finite
    * failure status may leave the endpoint; no error prose is authorized. */
-  if(status!=1 && !*schema && result_member(type,"kill_process|isolate_host|restore_host|isolate_status"))return 0;
+  if(status!=1 && !*schema && result_member(type,"kill_process|kill_process_tree|isolate_host|restore_host|isolate_status"))return 0;
   if(!strcmp(type,"kill_process")) {
     if(strcmp(schema,"edr.process_response.v1")||strcmp(result_text(body,"action"),"kill_process"))return -1;
     const char *reason=result_text(body,"reason"),*creation=result_text(body,"process_creation_filetime_100ns");double pid,want;
@@ -238,6 +238,24 @@ static int result_typed(const char *type,const char *command_id,const cJSON *bod
     if(cJSON_IsTrue(verified)!=(status==1&&exit_code==0&&!strcmp(reason,"process_exit_verified")))return -1;
     if(status==1&&(!cJSON_IsTrue(verified)||!pid||!strcmp(creation,"0")))return -1;
     *out=typed_fields(body,"schema|action|process_creation_filetime_100ns|reason","pid","enforcement_verified");return *out?1:-1;
+  }
+  if(!strcmp(type,"kill_process_tree")) {
+    if(strcmp(schema,"edr.process_tree_response.v1")||strcmp(result_text(body,"action"),"kill_process_tree"))return -1;
+    const char *reason=result_text(body,"reason"),*creation=result_text(body,"process_creation_filetime_100ns");
+    double root_pid,killed,failed,skipped,want;
+    const char *reasons="process_tree_exit_verified|process_exit_verified|observed_process_identity_required|policy_disabled|protected_or_disallowed_process|cancelled_during_tree_termination|cancelled_before_execution|process_already_gone|process_generation_mismatch|invalid_or_self_process_target|protected_process_target|verified_termination_unsupported_platform|process_termination_unverified|process_open_failed|process_identity_query_failed|process_protection_query_failed|process_terminate_failed|process_exit_wait_failed|process_exit_timeout";
+    const cJSON *verified=cJSON_GetObjectItemCaseSensitive(body,"enforcement_verified");
+    if(!result_member(reason,reasons)||!cJSON_IsBool(verified)||!typed_decimal(creation)||
+       !result_integer(body,"root_pid",0,2147483647,&root_pid)||
+       !result_integer(body,"killed_count",0,64,&killed)||
+       !result_integer(body,"failed_count",0,64,&failed)||
+       !result_integer(body,"skipped_count",0,64,&skipped))return -1;
+    if(strcmp(reason,"observed_process_identity_required") &&
+       (!result_integer(request,"pid",1,2147483647,&want)||root_pid!=want||
+        strcmp(creation,result_text(request,"process_creation_filetime_100ns"))))return -1;
+    if(cJSON_IsTrue(verified)!=(status==1&&exit_code==0&&!strcmp(reason,"process_tree_exit_verified")&&killed>0&&failed==0))return -1;
+    if(status==1&&(!cJSON_IsTrue(verified)||!root_pid||!strcmp(creation,"0")))return -1;
+    *out=typed_fields(body,"schema|action|process_creation_filetime_100ns|reason","root_pid|killed_count|failed_count|skipped_count","enforcement_verified");return *out?1:-1;
   }
   if(result_member(type,"isolate_host|restore_host|isolate_status")) {
     if(!strcmp(schema,"edr.isolation.status.v1")) {

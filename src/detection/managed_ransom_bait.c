@@ -442,6 +442,87 @@ static size_t discover_linux_data_mount_dirs(char dirs[][512], size_t max_dirs) 
 }
 #endif
 
+#ifdef _WIN32
+static int win_contains_ci(const char *hay, const char *needle) {
+  if (!hay || !needle || !needle[0]) return 0;
+  size_t nlen = strlen(needle);
+  for (const char *p = hay; *p; ++p) {
+    size_t i = 0u;
+    while (i < nlen && p[i] &&
+           tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+      i++;
+    }
+    if (i == nlen) return 1;
+  }
+  return 0;
+}
+
+static int win_is_service_profile(const char *up) {
+  if (!up || !up[0]) return 1;
+  return win_contains_ci(up, "\\systemprofile") ||
+         win_contains_ci(up, "\\localservice") ||
+         win_contains_ci(up, "\\networkservice") ||
+         win_contains_ci(up, "\\system32\\config\\");
+}
+
+static int win_is_dir_no_reparse(const char *path) {
+  if (!path || !path[0]) return 0;
+  DWORD attrs = GetFileAttributesA(path);
+  return attrs != INVALID_FILE_ATTRIBUTES &&
+         (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+         (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+}
+
+static int win_skip_user_dir(const char *name) {
+  static const char *const k_skip[] = {
+      ".", "..", "Public", "Default", "Default User", "All Users", "DefaultAppPool",
+  };
+  for (size_t i = 0u; i < sizeof(k_skip) / sizeof(k_skip[0]); ++i) {
+    if (_stricmp(name, k_skip[i]) == 0) return 1;
+  }
+  return 0;
+}
+
+static int win_discover_interactive_user_root(char *out, size_t out_cap) {
+  if (!out || out_cap == 0u) return 0;
+  out[0] = '\0';
+  const char *sysdrive = getenv("SystemDrive");
+  char users_root[64];
+  if (sysdrive && sysdrive[0] && sysdrive[1] == ':' && sysdrive[2] == '\0') {
+    snprintf(users_root, sizeof(users_root), "%s\\Users", sysdrive);
+  } else {
+    snprintf(users_root, sizeof(users_root), "C:\\Users");
+  }
+  if (!win_is_dir_no_reparse(users_root)) return 0;
+  char pattern[128];
+  snprintf(pattern, sizeof(pattern), "%s\\*", users_root);
+  WIN32_FIND_DATAA fd;
+  HANDLE h = FindFirstFileA(pattern, &fd);
+  if (h == INVALID_HANDLE_VALUE) return 0;
+  char best[512] = {0};
+  do {
+    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) continue;
+    if (win_skip_user_dir(fd.cFileName)) continue;
+    char cand[512], cand_desk[560], cand_docs[560];
+    int n = snprintf(cand, sizeof(cand), "%s\\%s", users_root, fd.cFileName);
+    if (n <= 0 || (size_t)n >= sizeof(cand)) continue;
+    snprintf(cand_desk, sizeof(cand_desk), "%s\\Desktop", cand);
+    snprintf(cand_docs, sizeof(cand_docs), "%s\\Documents", cand);
+    int desk_ok = win_is_dir_no_reparse(cand_desk) && dir_is_writable(cand_desk);
+    int docs_ok = win_is_dir_no_reparse(cand_docs) && dir_is_writable(cand_docs);
+    if (!desk_ok && !docs_ok) continue;
+    if (!best[0] || _stricmp(cand, best) < 0) {
+      snprintf(best, sizeof(best), "%s", cand);
+    }
+  } while (FindNextFileA(h, &fd));
+  FindClose(h);
+  if (!best[0]) return 0;
+  snprintf(out, out_cap, "%s", best);
+  return 1;
+}
+#endif
+
 int edr_managed_bait_auto_discover_mapping(char *out, size_t out_cap) {
   if (!out || out_cap == 0u) return 0;
   out[0] = '\0';
@@ -450,21 +531,44 @@ int edr_managed_bait_auto_discover_mapping(char *out, size_t out_cap) {
     const char *dir;
     const char *filename;
   };
-  char desktop_dir[512] = {0}, docs_dir[512] = {0}, proj_dir[512] = {0}, pub_dir[512] = {0};
+  char desktop_dir[560] = {0}, docs_dir[560] = {0}, proj_dir[560] = {0}, pub_dir[560] = {0};
 #ifdef _WIN32
+  char resolved_user[512] = {0};
   const char *up = getenv("USERPROFILE");
   const char *pub = getenv("PUBLIC");
-  if (up && up[0]) {
-    snprintf(desktop_dir, sizeof(desktop_dir), "%s\\Desktop", up);
-    snprintf(docs_dir, sizeof(docs_dir), "%s\\Documents", up);
-    snprintf(proj_dir, sizeof(proj_dir), "%s\\Projects", up);
+  const char *user_root = NULL;
+  if (!win_is_service_profile(up)) {
+    user_root = up;
+  } else if (win_discover_interactive_user_root(resolved_user, sizeof(resolved_user))) {
+    user_root = resolved_user;
+  }
+  if (user_root && user_root[0]) {
+    int n1 = snprintf(desktop_dir, sizeof(desktop_dir), "%s\\Desktop", user_root);
+    int n2 = snprintf(docs_dir, sizeof(docs_dir), "%s\\Documents", user_root);
+    int n3 = snprintf(proj_dir, sizeof(proj_dir), "%s\\Projects", user_root);
+    if (n1 <= 0 || (size_t)n1 >= sizeof(desktop_dir)) desktop_dir[0] = '\0';
+    if (n2 <= 0 || (size_t)n2 >= sizeof(docs_dir)) docs_dir[0] = '\0';
+    if (n3 <= 0 || (size_t)n3 >= sizeof(proj_dir)) proj_dir[0] = '\0';
   }
   if (pub && pub[0]) {
-    snprintf(pub_dir, sizeof(pub_dir), "%s\\Documents", pub);
+    int np = snprintf(pub_dir, sizeof(pub_dir), "%s\\Documents", pub);
+    if (np <= 0 || (size_t)np >= sizeof(pub_dir)) pub_dir[0] = '\0';
   } else {
     snprintf(pub_dir, sizeof(pub_dir), "C:\\Users\\Public\\Documents");
   }
   const char sep = '\\';
+  const char *office_proj_dir = (proj_dir[0] && win_is_dir_no_reparse(proj_dir) && dir_is_writable(proj_dir))
+      ? proj_dir
+      : desktop_dir;
+  struct Candidate list[6] = {
+      {"desktop", desktop_dir, "!00_Finance_Summary.xlsx"},
+      {"docs", docs_dir, "!00_Contract_Archive.docx"},
+      {"projects", proj_dir, "!00_Audit_Report.pdf"},
+      {"public", pub_dir, "!00_Shared_Ledger.xlsx"},
+      {"office-documents", docs_dir, "!00_Contract_Archive.docx"},
+      {"office-projects", office_proj_dir, "!00_Audit_Report.pdf"},
+  };
+  const size_t list_len = 6u;
 #else
   const char *home = getenv("HOME");
   if (home && home[0]) {
@@ -474,17 +578,22 @@ int edr_managed_bait_auto_discover_mapping(char *out, size_t out_cap) {
   snprintf(proj_dir, sizeof(proj_dir), "/srv");
   snprintf(pub_dir, sizeof(pub_dir), "/var/backups");
   const char sep = '/';
-#endif
   struct Candidate list[4] = {
       {"desktop", desktop_dir, "!00_Finance_Summary.xlsx"},
       {"docs", docs_dir, "!00_Contract_Archive.docx"},
       {"projects", proj_dir, "!00_Audit_Report.pdf"},
       {"public", pub_dir, "!00_Shared_Ledger.xlsx"},
   };
+  const size_t list_len = 4u;
+#endif
   size_t pos = 0u;
   int count = 0;
-  for (size_t i = 0u; i < 4u; ++i) {
+  for (size_t i = 0u; i < list_len; ++i) {
+#ifdef _WIN32
+    if (!win_is_dir_no_reparse(list[i].dir) || !dir_is_writable(list[i].dir)) continue;
+#else
     if (!dir_is_writable(list[i].dir)) continue;
+#endif
     int n = snprintf(out + pos, out_cap - pos, "%s%s=%s%c%s",
                      pos ? ";" : "", list[i].id, list[i].dir, sep, list[i].filename);
     if (n <= 0 || pos + (size_t)n >= out_cap) break;

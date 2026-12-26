@@ -393,6 +393,27 @@ static void local_ransom_purpose_tests(void) {
     if(i==1)CHECK(strstr(body,"command_failed") && !strstr(body,"UNRELATED"));
     CHECK(r->report_pending);free(body);
   }
+  /* Local kill_process_tree grant & typed edr.process_tree_response.v1 projection. */
+  {
+    const char *tid="auto-ransom-7001-134170000000000456-terminate";
+    const char *treq="{\"pid\":7001,\"process_creation_filetime_100ns\":\"134170000000000456\"}";
+    const char *tdetail="{\"schema\":\"edr.process_tree_response.v1\",\"action\":\"kill_process_tree\",\"root_pid\":7001,\"process_creation_filetime_100ns\":\"134170000000000456\",\"killed_count\":3,\"failed_count\":0,\"skipped_count\":0,\"reason\":\"process_tree_exit_verified\",\"enforcement_verified\":true}";
+    EdrSoarCommandMeta tm=local_ransom_meta(tid,"terminate");
+    CHECK(edr_command_result_bind_local_ransom(&tm,tid,"kill_process_tree",(const uint8_t*)treq,strlen(treq),"tenant","ep")==0);
+    CHECK(edr_command_state_store_inbox(tid,"kill_process_tree",(const uint8_t*)treq,strlen(treq),&tm)==0);
+    CHECK(edr_command_state_begin(tid,"kill_process_tree",&tm,NULL,NULL)==EDR_COMMAND_STATE_BEGIN_READY);
+    CHECK(edr_command_state_finish(tid,"kill_process_tree",&tm,"ok",1,0,tdetail,"",1)==0);
+    CHECK(edr_command_state_begin(tid,"kill_process_tree",NULL,NULL,r)==EDR_COMMAND_STATE_BEGIN_DUP_FINAL);
+    body=local_ransom_wire(r);
+    CHECK(allowed("tenant","ep",body) && !allowed("other","ep",body));
+    CHECK(strstr(body,"edr.process_tree_response.v1") && strstr(body,"process_tree_exit_verified"));
+    CHECK(edr_command_state_mark_reported(r)==0 && !allowed("tenant","ep",body));
+    free(body);
+    /* Verify mismatched enforcement_verified=true with failed_count>0 is rejected. */
+    char bad_out[1024];
+    const char *bad_tdetail="{\"schema\":\"edr.process_tree_response.v1\",\"action\":\"kill_process_tree\",\"root_pid\":7001,\"process_creation_filetime_100ns\":\"134170000000000456\",\"killed_count\":2,\"failed_count\":1,\"skipped_count\":0,\"reason\":\"process_tree_exit_verified\",\"enforcement_verified\":true}";
+    CHECK(edr_command_result_project_detail(&tm.result_authorization,"kill_process_tree",1,0,bad_tdetail,bad_out,sizeof(bad_out))!=0);
+  }
   free(r);
   puts("PASS: scoped local ransomware grant, durable retry, exact wire owner, expiry, failures and ACK preservation");
 }

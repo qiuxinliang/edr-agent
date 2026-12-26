@@ -990,11 +990,11 @@ static int edr_agent_write_config_snapshot(const char *path, const EdrConfig *cf
   fprintf(fp, "ransomware_vss = %s\n", cfg->policy_v2.ransomware_vss ? "true" : "false");
   fprintf(fp, "ransomware_spread = %s\n", cfg->policy_v2.ransomware_spread ? "true" : "false");
   fprintf(fp, "ransomware_honey = %s\n", cfg->policy_v2.ransomware_honey ? "true" : "false");
-  fprintf(fp, "ransomware_auto_contain_mode = \"%s\"\n",
-          (strcmp(cfg->policy_v2.ransomware_auto_contain_mode, "kill_tree") == 0 ||
-           strcmp(cfg->policy_v2.ransomware_auto_contain_mode, "kill_tree_isolate") == 0)
-              ? cfg->policy_v2.ransomware_auto_contain_mode
-              : "off");
+  if (strcmp(cfg->policy_v2.ransomware_auto_contain_mode, "kill_tree") == 0 ||
+      strcmp(cfg->policy_v2.ransomware_auto_contain_mode, "kill_tree_isolate") == 0) {
+    fprintf(fp, "ransomware_auto_contain_mode = \"%s\"\n",
+            cfg->policy_v2.ransomware_auto_contain_mode);
+  }
   fprintf(fp, "ransomware_managed_bait = %s\n", cfg->policy_v2.ransomware_managed_bait ? "true" : "false");
   if (cfg->policy_v2.ransomware_managed_bait_locations[0]) {
     char locations[EDR_BAIT_LOCATIONS_CAP * 2u];

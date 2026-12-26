@@ -161,7 +161,7 @@ int edr_command_result_bind_contract(EdrCommandResultAuthorization *a,const uint
       !strcmp(a->command_type,"rtr_process_tree") && !strcmp(result_text(request,"view"),"parent_context")?"parent_context":
       !strcmp(a->command_type,"shell_open")?"shell_stream":
       !strcmp(a->command_type,"rtr_shell")?"shell_output":
-      result_member(a->command_type,"get_listener_summary_v1|list_modules|host_process_tree|rtr_file_stat|kill_process|isolate_host|restore_host|isolate_status|pull_local_baseline|pull_alert_baseline|pull_evidence_cache_profile|pmfe_scan|yara_scan|collect_forensic|forensic|deep_forensic|targeted_forensic|memory_dump|velo_query")?"typed":
+      result_member(a->command_type,"get_listener_summary_v1|list_modules|host_process_tree|rtr_file_stat|kill_process|kill_process_tree|isolate_host|restore_host|isolate_status|pull_local_baseline|pull_alert_baseline|pull_evidence_cache_profile|pmfe_scan|yara_scan|collect_forensic|forensic|deep_forensic|targeted_forensic|memory_dump|velo_query")?"typed":
       /* The scoped artifact route owns file bytes and location. Only the
        * terminal status is needed for this signed batch receipt. */
       result_member(a->command_type,"noop|echo|telemetry_profile_update|rtr_get_file|put_file|forensic_cancel|rtr_rm_file|quarantine_file|unquarantine_file|shell_open|shell_input|shell_close|update_server_address|result_delivery_renewal|collect_case_original_v1|agent_update|agent_restart_service|agent_offboard|agent_uninstall")?"status":"unsupported";
@@ -225,7 +225,7 @@ int edr_command_result_bind_contract(EdrCommandResultAuthorization *a,const uint
     cJSON *scope=cJSON_CreateObject();
     ok=scope && result_copy_fields(scope,request,
         "scope|path|process_creation_filetime_100ns|region_base|target_path|target_type|artifact|preset|mode|source",
-        "schema_version|pid|max_modules|max_procs|region_size|max_files|max_depth|max_file_mb", "run_yara|extract_region");
+        "schema_version|pid|max_nodes|max_modules|max_procs|region_size|max_files|max_depth|max_file_mb", "run_yara|extract_region");
     if (ok && !strcmp(a->command_type, "pull_alert_baseline")) {
       const char *ref = baseline_alert_ref(request);
       ok = ref && cJSON_AddStringToObject(scope, "alert_ref", ref);
@@ -251,7 +251,7 @@ int edr_command_result_bind_local_ransom(EdrSoarCommandMeta *meta,
       strcmp(meta->initiated_by,"agent_auto") || strcmp(meta->playbook_run_id,"ransom-auto") ||
       strcmp(meta->idempotency_key,id) || meta->issued_at_unix_ms<=0 ||
       meta->issued_at_unix_ms>INT64_MAX-86400000LL)return -1;
-  const char *step=!strcmp(type,"kill_process")?"terminate":!strcmp(type,"isolate_host")?"isolate":NULL;
+  const char *step=(!strcmp(type,"kill_process")||!strcmp(type,"kill_process_tree"))?"terminate":!strcmp(type,"isolate_host")?"isolate":NULL;
   if(!step || strcmp(meta->playbook_step_id,step))return -1;
   const char *event=meta->soar_correlation_id;
   if(strncmp(event,"e-",2u) || strlen(event)>48u)return -1;
@@ -273,7 +273,7 @@ int edr_command_result_bind_local_ransom(EdrSoarCommandMeta *meta,
   cJSON *request=payload && len ? edr_egress_parse_purpose_object(payload,len) : NULL;
   if(!cJSON_IsObject(request)){cJSON_Delete(request);return -1;}
   int valid=!strcmp(type,"isolate_host") ? request->child==NULL : 0;
-  if(!strcmp(type,"kill_process")) {
+  if(!strcmp(type,"kill_process")||!strcmp(type,"kill_process_tree")) {
     double requested_pid;char expected[32];snprintf(expected,sizeof(expected),"%llu",identity);
     const char *birth=result_text(request,"process_creation_filetime_100ns");
     /* Missing identity can authorize a bounded rejection, never a kill. */
