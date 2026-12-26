@@ -495,6 +495,69 @@ class PythonInstallerConfigContractTest(unittest.TestCase):
                 ctrl_pem, "https://fallback.example/api/v1"
             )
 
+    def test_linux_target_emits_auditd_collection_and_validates_with_agent(self):
+        result = self.installer._normalize_enroll_result(
+            _enroll_fixture(), "https://fallback.example/api/v1"
+        )
+        with tempfile.TemporaryDirectory(prefix="edr-python-installer-linux-") as temp_dir:
+            target = Path(temp_dir) / "agent.toml"
+            text = self.installer._emit_toml(
+                result["server_addr"],
+                result["endpoint_id"],
+                result["tenant_id"],
+                result["rest_base"],
+                result["rest_bearer_token"],
+                "",
+                "",
+                "",
+                "pem",
+                "",
+                "",
+                "",
+                "",
+                "",
+                result["request_signing_enabled"],
+                result["request_signing_key_id"],
+                result["request_signing_secret"],
+                temp_dir,
+                target_os="linux",
+            )
+            validated_by = self.installer._write_validated_config(str(target), text)
+            self.assertEqual(self.agent, validated_by)
+            self.assertIn("[collection]", text)
+            self.assertIn("etw_enabled          = true", text)
+            self.assertIn("auditd_enabled       = true", text)
+            self.assertIn('auditd_log_path      = "/var/log/audit/audit.log"', text)
+
+    def test_non_linux_targets_omit_linux_auditd_collection(self):
+        result = self.installer._normalize_enroll_result(
+            _enroll_fixture(), "https://fallback.example/api/v1"
+        )
+        for target_os in ("windows", "darwin"):
+            text = self.installer._emit_toml(
+                result["server_addr"],
+                result["endpoint_id"],
+                result["tenant_id"],
+                result["rest_base"],
+                result["rest_bearer_token"],
+                "",
+                "",
+                "",
+                "pem",
+                "",
+                "",
+                "",
+                "",
+                "",
+                result["request_signing_enabled"],
+                result["request_signing_key_id"],
+                result["request_signing_secret"],
+                "",
+                target_os=target_os,
+            )
+            self.assertNotIn("[collection]", text)
+            self.assertNotIn("auditd_enabled", text)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
