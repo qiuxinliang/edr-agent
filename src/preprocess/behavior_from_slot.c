@@ -1623,10 +1623,9 @@ void edr_behavior_enrich_file_activity(EdrBehaviorRecord *r) {
                     ((int)b->dir_count >= warn_dirs || b->ext_count >= 8u));
   double high_entropy_ratio = b->sampled_files > 0u ? (double)b->high_entropy_events / (double)b->sampled_files : 0.0;
   int content_changed = mutation && content_high && entropy_delta >= 1.5;
-  int replace_confirmed = b->replace_encrypted_files >= 20u &&
-                          ((int)b->unique_files >= confirm_files ||
-                           (int)b->dir_count >= confirm_dirs ||
-                           b->ext_count >= 2u);
+  int replace_confirm_files = env_int_clamped("EDR_RANSOM_REPLACE_CONFIRM_FILES", 20, 5, 500);
+  int replace_confirmed = (int)b->replace_encrypted_files >= replace_confirm_files &&
+                          b->high_entropy_events >= (uint32_t)replace_confirm_files;
   int confirmed = canary || replace_confirmed ||
                   (content_changed && b->content_changed_files >= 20u &&
                    ((int)b->unique_files >= confirm_files || ext_changed || (int)b->dir_count >= confirm_dirs));
@@ -1653,7 +1652,7 @@ void edr_behavior_enrich_file_activity(EdrBehaviorRecord *r) {
                      file_rate, (unsigned)b->ext_count, (unsigned)b->dir_count, entropy_delta,
                      high_entropy_ratio, path_entropy_score(r->file_path), content_entropy, (unsigned)content_sample, content_ok ? 1 : 0,
                      b->file_events, b->unique_files, b->sampled_files, b->content_changed_files,
-                     canary ? "canary_mutation" : (confirmed ? "content_change" : "none"),
+                     canary ? "canary_mutation" : (replace_confirmed ? "replace_create_delete" : (confirmed ? "content_change" : "none")),
                      (unsigned)level, (unsigned)coalesced,
                      content_deferred ? " content_entropy_deferred=1" : "",
                      state_changed ? " ransom_counter_transition=1" : "",
