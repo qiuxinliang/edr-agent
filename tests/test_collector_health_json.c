@@ -111,6 +111,20 @@ static void test_snapshot(int available, int diagnostic) {
   strcpy(health.file_writer.cause, available ? "kernel_hook_unavailable" : "stats_unavailable");
   health.file_writer.dropped_unknown = !available;
   health.file_writer.scope_count = 1;
+  health.linux_capabilities.probed = 1;
+  strcpy(health.linux_capabilities.distro_family, "kylin");
+  strcpy(health.linux_capabilities.lsm_mode, available ? "none" : "kysec_enforcing");
+  strcpy(health.linux_capabilities.recommended_tier, available ? "ebpf_core" : "audit_fanotify");
+  strcpy(health.linux_capabilities.ebpf_degrade_reason, available ? "none" : "bpf_blocked_by_lsm");
+  health.linux_capabilities.btf_vmlinux_available = 1;
+  health.linux_capabilities.bpf_syscall_allowed = available;
+  health.linux_capabilities.bpf_ringbuf_supported = available;
+  health.linux_capabilities.fanotify_supported = 1;
+  health.linux_capabilities.auditd_available = 1;
+  health.linux_capabilities.proc_connector_available = 1;
+  health.linux_capabilities.inotify_available = 1;
+  health.linux_capabilities.kallsyms_readable = 0;
+  health.linux_capabilities.native_ebpf_probe_present = 1;
 #endif
   health.file_write_path_resolved = 17u;
   health.file_write_payload_incomplete = 2u;
@@ -170,6 +184,15 @@ static void test_snapshot(int available, int diagnostic) {
   assert((cJSON_GetObjectItemCaseSensitive(writer, "dropped") != NULL) == available);
   assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(writer, "cause")),
                  available ? "kernel_hook_unavailable" : "stats_unavailable"));
+  const cJSON *caps = cJSON_GetObjectItemCaseSensitive(parsed, "linux_host_capabilities");
+  assert(cJSON_GetArraySize(caps) == 13);
+  assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(caps, "distro_family")), "kylin"));
+  assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(caps, "recommended_tier")),
+                 available ? "ebpf_core" : "audit_fanotify"));
+  assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(caps, "ebpf_degrade_reason")),
+                 available ? "none" : "bpf_blocked_by_lsm"));
+  assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(caps, "btf_available")));
+  assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(caps, "bpf_allowed")) == available);
 #endif
   uint64_t total = reasons(cJSON_GetObjectItemCaseSensitive(parsed, "collector_drop_accounting"),
       available, "collector_rejections", drops, sizeof(drops) / sizeof(drops[0]));

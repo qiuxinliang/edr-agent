@@ -27,6 +27,42 @@ int main(void) {
     return 1;
   }
 
+  /* 1b. Kylin / openEuler / UOS / Anolis domestic distro profiles */
+  memset(&snap, 0, sizeof(snap));
+  snprintf(snap.os_kernel, sizeof(snap.os_kernel), "%s", "6.6.0-72.0.0.76.oe2403sp1.x86_64");
+  const char *kylin =
+      "NAME=\"Kylin Linux Advanced Server\"\n"
+      "ID=kylin\n"
+      "ID_LIKE=\"openeuler rhel\"\n"
+      "VERSION_ID=\"V11\"\n"
+      "PRETTY_NAME=\"Kylin Linux Advanced Server V11 (kf-res02)\"\n";
+  edr_host_profile_parse_os_release(kylin, &snap);
+  if (!assert_eq_str(snap.os_product_type, "server", "kylin productType") ||
+      !assert_eq_str(snap.os_install_type, "kylin", "kylin installType") ||
+      strstr(snap.os_display_name, "6.6.0-72.0.0.76.oe2403sp1.x86_64") == NULL) {
+    return 1;
+  }
+  memset(&snap, 0, sizeof(snap));
+  const char *openeuler =
+      "NAME=\"openEuler\"\nID=openEuler\nVERSION_ID=\"24.03\"\nPRETTY_NAME=\"openEuler 24.03 (LTS-SP1)\"\n";
+  edr_host_profile_parse_os_release(openeuler, &snap);
+  if (!assert_eq_str(snap.os_product_type, "server", "openeuler productType")) return 1;
+  memset(&snap, 0, sizeof(snap));
+  const char *uos_server =
+      "NAME=\"UnionTech OS Server\"\nID=uos\nID_LIKE=\"rhel\"\nPRETTY_NAME=\"UnionTech OS Server 20\"\n";
+  edr_host_profile_parse_os_release(uos_server, &snap);
+  if (!assert_eq_str(snap.os_product_type, "server", "uos server productType")) return 1;
+  memset(&snap, 0, sizeof(snap));
+  const char *uos_desktop =
+      "NAME=\"UnionTech OS Desktop\"\nID=uos\nPRETTY_NAME=\"UnionTech OS Desktop 20 Professional\"\n";
+  edr_host_profile_parse_os_release(uos_desktop, &snap);
+  if (!assert_eq_str(snap.os_product_type, "workstation", "uos desktop productType")) return 1;
+  memset(&snap, 0, sizeof(snap));
+  const char *anolis =
+      "NAME=\"Anolis OS\"\nID=anolis\nVERSION_ID=\"8.8\"\nPRETTY_NAME=\"Anolis OS 8.8\"\n";
+  edr_host_profile_parse_os_release(anolis, &snap);
+  if (!assert_eq_str(snap.os_product_type, "server", "anolis productType")) return 1;
+
   /* 2. Windows 10 -> 11 build normalization + UBR */
   memset(&snap, 0, sizeof(snap));
   edr_host_profile_normalize_win_display(

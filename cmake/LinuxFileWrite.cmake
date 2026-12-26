@@ -54,3 +54,27 @@ edr_apply_common_warnings(edr_linux_file_write)
 add_dependencies(edr_agent edr_linux_file_write edr_linux_file_write_bpf)
 install(TARGETS edr_linux_file_write RUNTIME DESTINATION lib/edr-agent)
 install(FILES "${file_bpf_object}" DESTINATION lib/edr-agent)
+
+# Native libbpf CO-RE core telemetry probe replacing runtime bpftrace.
+set(core_bpf_source "${CMAKE_CURRENT_SOURCE_DIR}/src/collector/linux_ebpf_probe.bpf.c")
+set(core_bpf_shared "${CMAKE_CURRENT_SOURCE_DIR}/src/collector/linux_ebpf_probe_shared.h")
+set(core_bpf_format "${CMAKE_CURRENT_SOURCE_DIR}/src/collector/linux_ebpf_probe_format.h")
+set(core_bpf_object "${CMAKE_CURRENT_BINARY_DIR}/edr-linux-ebpf-probe.bpf.o")
+set(core_bpf_digest "${CMAKE_CURRENT_BINARY_DIR}/linux_ebpf_probe_object_sha.h")
+add_custom_command(OUTPUT "${core_bpf_object}"
+  COMMAND "${EDR_FILE_CLANG}" -target bpf -mcpu=v3 "-D__TARGET_ARCH_${file_bpf_arch}" -O2 -g
+    ${file_bpf_includes} -c "${core_bpf_source}" -o "${core_bpf_object}"
+  DEPENDS "${core_bpf_source}" "${core_bpf_shared}" VERBATIM)
+add_custom_command(OUTPUT "${core_bpf_digest}"
+  COMMAND "${CMAKE_COMMAND}" "-DOBJECT=${core_bpf_object}" "-DOUTPUT=${core_bpf_digest}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/WriteLinuxEbpfProbeDigest.cmake"
+  DEPENDS "${core_bpf_object}" VERBATIM)
+add_custom_target(edr_linux_ebpf_probe_bpf DEPENDS "${core_bpf_object}" "${core_bpf_digest}")
+add_executable(edr_linux_ebpf_probe src/collector/linux_ebpf_probe.c src/command/sha256.c "${core_bpf_digest}")
+add_dependencies(edr_linux_ebpf_probe edr_linux_ebpf_probe_bpf)
+target_include_directories(edr_linux_ebpf_probe PRIVATE include src/collector "${CMAKE_CURRENT_BINARY_DIR}" ${EDR_FILE_BPF_INCLUDE_DIRS})
+target_link_libraries(edr_linux_ebpf_probe PRIVATE "${EDR_FILE_BPF_STATIC}" "${EDR_FILE_SYSTEM_ELF}" "${EDR_FILE_SYSTEM_Z}")
+edr_apply_common_warnings(edr_linux_ebpf_probe)
+add_dependencies(edr_agent edr_linux_ebpf_probe edr_linux_ebpf_probe_bpf)
+install(TARGETS edr_linux_ebpf_probe RUNTIME DESTINATION lib/edr-agent)
+install(FILES "${core_bpf_object}" DESTINATION lib/edr-agent)

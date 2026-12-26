@@ -183,6 +183,69 @@ raise SystemExit(77)
 """)
         self.assertIn({"writer_nonblocking": True}, rows)
 
+    def test_native_core_probe_preferred_without_bpftrace(self):
+        launcher = Path(__file__).resolve().parents[1] / "install/linux/edr-ebpf-trace.sh"
+        with tempfile.TemporaryDirectory(prefix="edr-native-core-") as directory:
+            root = Path(directory)
+            core = root / "edr_linux_ebpf_probe"
+            obj = root / "edr-linux-ebpf-probe.bpf.o"
+            core.write_text(PYTHON_SHEBANG + "import sys\n"
+                "if '--check' in sys.argv: raise SystemExit(0)\n"
+                "print('edr syscall=module_load pid=1 comm_hex=\"696e\"', flush=True)\n")
+            core.chmod(0o755)
+            obj.write_bytes(b"\x7fELF")
+            obj.chmod(0o644)
+            # No bpftrace on PATH at all for --check.
+            empty_bin = root / "empty"
+            empty_bin.mkdir()
+            env = dict(os.environ, PATH=str(empty_bin) + ":/usr/bin:/bin",
+                       EDR_EBPF_CORE_BIN=str(core),
+                       EDR_EBPF_CORE_OBJECT=str(obj),
+                       EDR_EBPF_PROGRAM=str(root / "missing.bt"))
+            res = subprocess.run(["bash", str(launcher), "--check"], env=env, capture_output=True, timeout=10)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            # Runtime emits from native core without bpftrace.
+            fifo = root / "fifo"
+            os.mkfifo(fifo, 0o600)
+            reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+            env["EDR_LINUX_EBPF_TRACE_PIPE_PATH"] = str(fifo)
+            script = launcher.read_text().replace(
+                "WRITER=/usr/local/lib/edr-agent/edr_linux_file_write",
+                "WRITER=" + str(root / "missing-writer"),
+            )
+            (root / "launch").write_text(script)
+            proc = subprocess.Popen(["bash", str(root / "launch")], env=env, start_new_session=True)
+            try:
+                buf, deadline = b"", time.monotonic() + 5
+                while time.monotonic() < deadline and b"syscall=module_load" not in buf:
+                    try:
+                        buf += os.read(reader, 4096)
+                    except BlockingIOError:
+                        time.sleep(0.05)
+                self.assertIn(b"syscall=module_load", buf)
+            finally:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=5)
+                os.close(reader)
+
+    def test_native_core_check_failure_without_bpftrace_fails_closed(self):
+        launcher = Path(__file__).resolve().parents[1] / "install/linux/edr-ebpf-trace.sh"
+        with tempfile.TemporaryDirectory(prefix="edr-native-core-fail-") as directory:
+            root = Path(directory)
+            core = root / "edr_linux_ebpf_probe"
+            obj = root / "edr-linux-ebpf-probe.bpf.o"
+            core.write_text(PYTHON_SHEBANG + "raise SystemExit(77)\n")
+            core.chmod(0o755)
+            obj.write_bytes(b"\x7fELF")
+            obj.chmod(0o644)
+            env = dict(os.environ, PATH="/usr/bin:/bin",
+                       EDR_EBPF_CORE_BIN=str(core),
+                       EDR_EBPF_CORE_OBJECT=str(obj),
+                       EDR_EBPF_PROGRAM=str(root / "missing.bt"))
+            res = subprocess.run(["bash", str(launcher), "--check"], env=env, capture_output=True, timeout=10)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn(b"native CO-RE core probe preflight failed", res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

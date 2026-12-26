@@ -303,7 +303,7 @@ void edr_host_profile_normalize_win_display(
 void edr_host_profile_parse_os_release(const char *content, EdrHostProfileSnap *out) {
   if (!content || !out) return;
   snprintf(out->os_family, sizeof(out->os_family), "%s", "linux");
-  char name[128] = "", id[64] = "", version_id[64] = "", pretty[160] = "", variant_id[64] = "";
+  char name[128] = "", id[64] = "", id_like[128] = "", version_id[64] = "", pretty[160] = "", variant_id[64] = "";
   const char *p = content;
   while (*p) {
     const char *nl = strchr(p, '\n');
@@ -326,6 +326,7 @@ void edr_host_profile_parse_os_release(const char *content, EdrHostProfileSnap *
         }
         if (strcmp(line, "NAME") == 0) snprintf(name, sizeof(name), "%s", val);
         else if (strcmp(line, "ID") == 0) snprintf(id, sizeof(id), "%s", val);
+        else if (strcmp(line, "ID_LIKE") == 0) snprintf(id_like, sizeof(id_like), "%s", val);
         else if (strcmp(line, "VERSION_ID") == 0) snprintf(version_id, sizeof(version_id), "%s", val);
         else if (strcmp(line, "PRETTY_NAME") == 0) snprintf(pretty, sizeof(pretty), "%s", val);
         else if (strcmp(line, "VARIANT_ID") == 0) snprintf(variant_id, sizeof(variant_id), "%s", val);
@@ -343,12 +344,20 @@ void edr_host_profile_parse_os_release(const char *content, EdrHostProfileSnap *
   if (variant_id[0]) snprintf(out->os_edition, sizeof(out->os_edition), "%s", variant_id);
   if (id[0]) snprintf(out->os_install_type, sizeof(out->os_install_type), "%s", id);
 
-  if (hp_contains_ci(variant_id, "server") || hp_contains_ci(pretty, "Server") ||
-      strcmp(id, "centos") == 0 || strcmp(id, "rhel") == 0 || strcmp(id, "rocky") == 0 ||
-      strcmp(id, "almalinux") == 0 || strcmp(id, "alpine") == 0) {
-    snprintf(out->os_product_type, sizeof(out->os_product_type), "%s", "server");
-  } else if (hp_contains_ci(variant_id, "workstation") || hp_contains_ci(pretty, "Desktop")) {
+  if (hp_contains_ci(variant_id, "workstation") || hp_contains_ci(pretty, "Desktop")) {
     snprintf(out->os_product_type, sizeof(out->os_product_type), "%s", "workstation");
+  } else if (hp_contains_ci(variant_id, "server") || hp_contains_ci(pretty, "Server") ||
+             hp_contains_ci(id, "centos") || hp_contains_ci(id, "rhel") ||
+             hp_contains_ci(id, "rocky") || hp_contains_ci(id, "almalinux") ||
+             hp_contains_ci(id, "alpine") || hp_contains_ci(id, "openeuler") ||
+             hp_contains_ci(id, "euleros") || hp_contains_ci(id, "anolis") ||
+             hp_contains_ci(id, "opencloudos") || hp_contains_ci(id, "sles") ||
+             (strlen(id) == 2u && hp_contains_ci(id, "ol")) ||
+             ((hp_contains_ci(id, "kylin") || hp_contains_ci(id, "uos")) &&
+              (hp_contains_ci(id_like, "openeuler") || hp_contains_ci(id_like, "rhel") ||
+               hp_contains_ci(id_like, "fedora") || hp_contains_ci(id_like, "centos") ||
+               hp_contains_ci(pretty, "Advanced") || hp_contains_ci(pretty, "Enterprise")))) {
+    snprintf(out->os_product_type, sizeof(out->os_product_type), "%s", "server");
   }
 
   const char *base_display = pretty[0] ? pretty : out->os_product_name;

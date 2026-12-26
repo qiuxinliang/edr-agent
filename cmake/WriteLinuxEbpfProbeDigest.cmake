@@ -1,0 +1,5 @@
+if(NOT DEFINED OBJECT OR NOT DEFINED OUTPUT)
+  message(FATAL_ERROR "Linux eBPF core probe object and output header are required")
+endif()
+file(SHA256 "${OBJECT}" object_sha)
+file(WRITE "${OUTPUT}" "#define EDR_LINUX_EBPF_PROBE_OBJECT_SHA256 \"${object_sha}\"\n")

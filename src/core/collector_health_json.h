@@ -39,6 +39,29 @@ static inline int edr_collector_health_json(const EdrCollectorHealth *health,
       EDR_COLLECTOR_JSON_APPEND(",\"dropped\":%llu", (unsigned long long)w->dropped);
     EDR_COLLECTOR_JSON_APPEND("},");
   }
+  if (health->linux_capabilities.probed) {
+    const EdrLinuxHostCapabilities *c = &health->linux_capabilities;
+    EDR_COLLECTOR_JSON_APPEND(
+        "\"linux_host_capabilities\":{"
+        "\"distro_family\":\"%s\",\"lsm_mode\":\"%s\","
+        "\"recommended_tier\":\"%s\",\"ebpf_degrade_reason\":\"%s\","
+        "\"btf_available\":%s,\"bpf_allowed\":%s,"
+        "\"bpf_ringbuf_supported\":%s,\"fanotify_supported\":%s,"
+        "\"auditd_available\":%s,\"proc_connector_available\":%s,"
+        "\"inotify_available\":%s,\"kallsyms_readable\":%s,"
+        "\"native_ebpf_probe_present\":%s},",
+        c->distro_family, c->lsm_mode,
+        c->recommended_tier, c->ebpf_degrade_reason,
+        c->btf_vmlinux_available ? "true" : "false",
+        c->bpf_syscall_allowed ? "true" : "false",
+        c->bpf_ringbuf_supported ? "true" : "false",
+        c->fanotify_supported ? "true" : "false",
+        c->auditd_available ? "true" : "false",
+        c->proc_connector_available ? "true" : "false",
+        c->inotify_available ? "true" : "false",
+        c->kallsyms_readable ? "true" : "false",
+        c->native_ebpf_probe_present ? "true" : "false");
+  }
 #endif
   if (health->etw_session_generation) {
     EDR_COLLECTOR_JSON_APPEND(

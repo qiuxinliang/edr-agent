@@ -12,7 +12,7 @@ from unittest import mock
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from package_linux_native import native_members
+from package_linux_native import native_members, package as package_native, relocate_elf
 from prepare_linux_managed_release import EXECUTABLE_MEMBERS, prepare
 import prepare_linux_managed_release as producer
 
@@ -30,7 +30,9 @@ class ManagedLinuxReleaseTest(unittest.TestCase):
     def fixture(self, arch, changes=None):
         machine = {"amd64": 62, "arm64": 183}[arch]
         payloads = {name: b"asset\n" for name in native_members(Path(), Path())}
-        for name in ("edr_agent", "edr_linux_file_write", "collector/forensic_collector_builtin", "edr-linux-file-write.bpf.o"):
+        for name in ("edr_agent", "edr_linux_file_write", "edr_linux_ebpf_probe",
+                     "collector/forensic_collector_builtin", "edr-linux-file-write.bpf.o",
+                     "edr-linux-ebpf-probe.bpf.o"):
             header = bytearray(64)
             header[:6] = b"\x7fELF\x02\x01"
             header[18:20] = (247 if name.endswith(".bpf.o") else machine).to_bytes(2, "little")
@@ -160,6 +162,52 @@ class ManagedLinuxReleaseTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     prepare(native, "arm64", rejected, self.source)
                 self.assertFalse(rejected.exists())
+
+    def test_portable_package_relocates_native_probes_with_both_rpaths(self):
+        build = self.root / "build"
+        build.mkdir()
+        header = bytearray(64)
+        header[:6] = b"\x7fELF\x02\x01"
+        header[18:20] = (62).to_bytes(2, "little")
+        bpf_header = bytearray(64)
+        bpf_header[:6] = b"\x7fELF\x02\x01"
+        bpf_header[18:20] = (247).to_bytes(2, "little")
+        for name in ("edr_agent", "edr_linux_file_write", "edr_linux_ebpf_probe",
+                     "forensic_collector_builtin"):
+            (build / name).write_bytes(bytes(header))
+        for name in ("edr-linux-file-write.bpf.o", "edr-linux-ebpf-probe.bpf.o"):
+            (build / name).write_bytes(bytes(bpf_header))
+        copyright_file = self.root / "libbpf.txt"
+        copyright_file.write_text("license")
+        runtime = self.root / "runtime"
+        (runtime / "bin").mkdir(parents=True)
+        (runtime / "lib/python3.11/encodings").mkdir(parents=True)
+        (runtime / "bin/python3").write_bytes(bytes(header))
+        (runtime / "bin/python3").chmod(0o755)
+        (runtime / "bin/openssl").write_bytes(bytes(header))
+        (runtime / "bin/openssl").chmod(0o755)
+        (runtime / "lib/libelf.so.1").write_bytes(bytes(header))
+        (runtime / "lib/libelf.so.1").chmod(0o755)
+        (runtime / "lib/python3.11/encodings/__init__.py").write_text("# ok\n")
+
+        patchelf_calls = []
+
+        def fake_check_output(cmd, **kwargs):
+            return " (NEEDED) Shared library: [libelf.so.1]\n"
+
+        def fake_run(cmd, **kwargs):
+            patchelf_calls.append(cmd)
+            return mock.Mock(returncode=0)
+
+        with mock.patch("package_linux_native.subprocess.check_output", side_effect=fake_check_output), \
+                mock.patch("package_linux_native.subprocess.run", side_effect=fake_run):
+            archive = package_native(build, "amd64", copyright_file, runtime=runtime)
+        self.assertTrue(archive.is_file())
+        rpaths = {Path(cmd[3]).name: cmd[2] for cmd in patchelf_calls}
+        self.assertEqual(rpaths["edr_linux_file_write"], "$ORIGIN/runtime/lib:$ORIGIN/../../edr-agent/runtime/lib")
+        self.assertEqual(rpaths["edr_linux_ebpf_probe"], "$ORIGIN/runtime/lib:$ORIGIN/../../edr-agent/runtime/lib")
+        self.assertEqual(rpaths["edr_agent"], "$ORIGIN/runtime/lib")
+        self.assertEqual(rpaths["forensic_collector_builtin"], "$ORIGIN/../runtime/lib")
 
 
 if __name__ == "__main__":

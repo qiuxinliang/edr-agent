@@ -67,6 +67,8 @@ def native_members(build: Path, copyright_file: Path) -> dict[str, Path]:
         "edr_agent": build / "edr_agent",
         "edr_linux_file_write": build / "edr_linux_file_write",
         "edr-linux-file-write.bpf.o": build / "edr-linux-file-write.bpf.o",
+        "edr_linux_ebpf_probe": build / "edr_linux_ebpf_probe",
+        "edr-linux-ebpf-probe.bpf.o": build / "edr-linux-ebpf-probe.bpf.o",
         "collector/forensic_collector_builtin": build / "forensic_collector_builtin",
         "licenses/libbpf.txt": copyright_file,
         "agent.toml.example": root / "agent.toml.example",
@@ -81,7 +83,7 @@ def native_members(build: Path, copyright_file: Path) -> dict[str, Path]:
 
 
 def validate_elf(header: bytes, name: str, arch: str) -> None:
-    machine = 247 if name == "edr-linux-file-write.bpf.o" else {"amd64": 62, "arm64": 183}[arch]
+    machine = 247 if name.endswith(".bpf.o") else {"amd64": 62, "arm64": 183}[arch]
     if header[:6] != b"\x7fELF\x02\x01" or int.from_bytes(header[18:20], "little") != machine:
         raise ValueError(f"{name} is not the expected {arch} ELF or BPF object")
 
@@ -103,7 +105,8 @@ def portable_members(runtime: Path) -> dict[str, Path]:
     return members
 
 
-def relocate_elf(source: Path, destination: Path, library_dir: Path, libraries: set[str]) -> Path:
+def relocate_elf(source: Path, destination: Path, library_dir: Path, libraries: set[str],
+                 extra_rpaths: tuple[str, ...] = ()) -> Path:
     elf_info = subprocess.check_output(["readelf", "-dVW", source], text=True, timeout=60)
     for major, minor in re.findall(r"\bGLIBC_([0-9]+)\.([0-9]+)\b", elf_info):
         if (int(major), int(minor)) > (2, 17):
@@ -117,7 +120,8 @@ def relocate_elf(source: Path, destination: Path, library_dir: Path, libraries: 
     destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source, destination)
     relative = Path(os.path.relpath(library_dir, destination.parent)).as_posix()
-    runpath = "$ORIGIN" if relative == "." else f"$ORIGIN/{relative}"
+    primary = "$ORIGIN" if relative == "." else f"$ORIGIN/{relative}"
+    runpath = ":".join((primary, *extra_rpaths))
     subprocess.run(["patchelf", "--set-rpath", runpath, destination], check=True, timeout=60)
     return destination
 
@@ -130,8 +134,9 @@ def package(build: Path, arch: str, copyright_file: Path, runtime: Path | None =
         libraries = {Path(name).name for name in members if name.startswith("runtime/lib/")
                      and name.count("/") == 2 and runtime_member_role(name) == "library"}
 
-    for name in ("edr_agent", "edr_linux_file_write", "collector/forensic_collector_builtin",
-                 "edr-linux-file-write.bpf.o"):
+    for name in ("edr_agent", "edr_linux_file_write", "edr_linux_ebpf_probe",
+                 "collector/forensic_collector_builtin", "edr-linux-file-write.bpf.o",
+                 "edr-linux-ebpf-probe.bpf.o"):
         with members[name].open("rb") as binary:
             validate_elf(binary.read(20), name, arch)
 
@@ -144,11 +149,17 @@ def package(build: Path, arch: str, copyright_file: Path, runtime: Path | None =
                 role = runtime_member_role(name)
                 if not source.is_file() or (role != "data" and not source.stat().st_size):
                     raise ValueError(f"missing Linux release asset: {source}")
-                if runtime is not None and (name in ("edr_agent", "collector/forensic_collector_builtin") or
+                if runtime is not None and (name in ("edr_agent", "edr_linux_file_write",
+                                                     "edr_linux_ebpf_probe",
+                                                     "collector/forensic_collector_builtin") or
                                             role in ("library", "native")):
                     with source.open("rb") as binary:
                         validate_elf(binary.read(20), name, arch)
-                    source = relocate_elf(source, staging / name, staging / "runtime/lib", libraries)
+                    extra = ("$ORIGIN/../../edr-agent/runtime/lib",) if name in (
+                        "edr_linux_file_write", "edr_linux_ebpf_probe"
+                    ) else ()
+                    source = relocate_elf(source, staging / name, staging / "runtime/lib",
+                                          libraries, extra_rpaths=extra)
                 output.write(source, name)
         with zipfile.ZipFile(candidate) as zipped:
             damaged = zipped.testzip()

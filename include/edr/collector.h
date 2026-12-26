@@ -5,6 +5,7 @@
 #define EDR_COLLECTOR_H
 
 #include "edr/linux_file_writer_status.h"
+#include "edr/linux_host_capabilities.h"
 #include "edr/error.h"
 #include "edr/shutdown_progress.h"
 #include <stdint.h>
@@ -105,6 +106,7 @@ typedef struct {
     int ebpf_loaded;
 #ifdef __linux__
     EdrLinuxFileWriterStatus file_writer;
+    EdrLinuxHostCapabilities linux_capabilities;
     int linux_collector_control;
     int inotify_enabled;
     int ebpf_running;

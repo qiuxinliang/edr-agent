@@ -8,7 +8,7 @@
 apt-get install libc6 libssl3 libcurl4 libzstd1 libsqlite3-0 libyara8 libelf1 zlib1g unzip
 ```
 
-强采集沿用已安装 Agent 的策略。启用 auditd 的终端需要发行版的 auditd 服务。启用 eBPF 的终端需要 systemd、与内核 BTF 兼容且支持 `%rh` 的 bpftrace，以及内核允许的探针权限。端侧已随包携带编译完成的写者程序和内核对象。可从 Agent 的 `sensor_health.linux_file_writer` 查看就绪状态、原因和已启用的目录数。
+强采集沿用已安装 Agent 的策略。启用 auditd 的终端需要发行版的 auditd 服务。启用 eBPF 的终端需要 systemd 以及内核允许的探针权限：在提供 `/sys/kernel/btf/vmlinux` 的内核（例如银河麒麟 / openEuler 24.03 SP1 6.6 LTS、Ubuntu 22.04+）上，安装包随附预编译的原生 libbpf CO-RE 探针（`edr_linux_ebpf_probe` + `edr-linux-ebpf-probe.bpf.o`），目标机**无需**安装 `bpftrace`、LLVM 或内核头文件。仅当原生 CO-RE 探针缺失或显式设置 `EDR_EBPF_FORCE_BPFTRACE=1` 时，才回退到依赖宿主机 `bpftrace`（兼容内核 BTF 且支持 `%rh`）的 `edr-linux.bt` 路径。端侧已随包携带编译完成的写者程序和内核对象。可从 Agent 的 `sensor_health.linux_file_writer` 和 `sensor_health.linux_host_capabilities` 查看就绪状态、推荐采集档位和降级原因。
 
 离线系统需预先提供这些发行版运行库及 `unzip`（安装包解压），不能依赖安装时联网补齐。强采集安装预检还使用 coreutils 的 `timeout`。
 

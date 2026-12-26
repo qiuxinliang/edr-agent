@@ -399,6 +399,11 @@ if { [[ -e "${ROOT}/edr_linux_file_write" ]] && [[ ! -f "${ROOT}/edr-linux-file-
   echo "incomplete native Linux file writer assets" >&2
   exit 1
 fi
+if { [[ -e "${ROOT}/edr_linux_ebpf_probe" ]] && [[ ! -f "${ROOT}/edr-linux-ebpf-probe.bpf.o" ]]; } ||
+   { [[ -e "${ROOT}/edr-linux-ebpf-probe.bpf.o" ]] && [[ ! -f "${ROOT}/edr_linux_ebpf_probe" ]]; }; then
+  echo "incomplete native Linux eBPF core probe assets" >&2
+  exit 1
+fi
 
 # Read-only candidate preflight, also consumed by the platform .run before copy.
 ebpf_preflight_validated=0
@@ -409,8 +414,19 @@ strong_preflight() {
   case "$report" in
     'linux_collection inotify=1 auditd=1 ebpf=0') return 0 ;;
     'linux_collection inotify=1 auditd=1 ebpf=1'|'linux_collection inotify=1 auditd=0 ebpf=1')
-      [[ -f "${ROOT}/edr-ebpf-trace.sh" && -f "${ROOT}/edr-linux.bt" ]] || { echo "missing candidate Linux probe assets" >&2; return 1; }
-      EDR_EBPF_PROGRAM="${ROOT}/edr-linux.bt" bash "${ROOT}/edr-ebpf-trace.sh" --check || return
+      local has_native_core=0
+      if [[ -f "${ROOT}/edr_linux_ebpf_probe" && -f "${ROOT}/edr-linux-ebpf-probe.bpf.o" ]]; then
+        has_native_core=1
+      fi
+      [[ -f "${ROOT}/edr-ebpf-trace.sh" && ( "$has_native_core" == 1 || -f "${ROOT}/edr-linux.bt" ) ]] || { echo "missing candidate Linux probe assets" >&2; return 1; }
+      if [[ "$has_native_core" == 1 ]]; then
+        EDR_EBPF_CORE_BIN="${ROOT}/edr_linux_ebpf_probe" \
+        EDR_EBPF_CORE_OBJECT="${ROOT}/edr-linux-ebpf-probe.bpf.o" \
+        EDR_EBPF_PROGRAM="${ROOT}/edr-linux.bt" \
+        bash "${ROOT}/edr-ebpf-trace.sh" --check || return
+      else
+        EDR_EBPF_PROGRAM="${ROOT}/edr-linux.bt" bash "${ROOT}/edr-ebpf-trace.sh" --check || return
+      fi
       ebpf_preflight_validated=1 ;;
     *) echo "strong collection configuration is not enabled" >&2; return 1 ;;
   esac
@@ -486,6 +502,10 @@ if [[ "$preserve_ebpf_assets" == 0 && -f "${ROOT}/edr_linux_file_write" && -f "$
   install -m 0755 "${ROOT}/edr_linux_file_write" "${LIB_DIR}/edr_linux_file_write"
   install -m 0644 "${ROOT}/edr-linux-file-write.bpf.o" "${LIB_DIR}/edr-linux-file-write.bpf.o"
 fi
+if [[ "$preserve_ebpf_assets" == 0 && -f "${ROOT}/edr_linux_ebpf_probe" && -f "${ROOT}/edr-linux-ebpf-probe.bpf.o" ]]; then
+  install -m 0755 "${ROOT}/edr_linux_ebpf_probe" "${LIB_DIR}/edr_linux_ebpf_probe"
+  install -m 0644 "${ROOT}/edr-linux-ebpf-probe.bpf.o" "${LIB_DIR}/edr-linux-ebpf-probe.bpf.o"
+fi
 for asset in forensic_collector forensic_collector_builtin velociraptor; do
   if [[ -f "${ROOT}/collector/${asset}" ]]; then
     install -m 0755 "${ROOT}/collector/${asset}" "${COLLECTOR_DIR}/${asset}"
@@ -518,9 +538,13 @@ if [[ "${EDR_ENABLE_STRONG_LINUX:-0}" == "1" ]]; then
   fi
   if (( ebpf )); then
     command -v systemctl >/dev/null || { echo "eBPF 数据源需要 systemd" >&2; exit 1; }
-    for asset in edr-ebpf-trace.sh edr-linux.bt edr-agent-ebpf.service; do
+    for asset in edr-ebpf-trace.sh edr-agent-ebpf.service; do
       [[ -f "${ROOT}/${asset}" ]] || { echo "eBPF 数据源缺少 $asset" >&2; exit 1; }
     done
+    if ! { [[ -f "${ROOT}/edr_linux_ebpf_probe" && -f "${ROOT}/edr-linux-ebpf-probe.bpf.o" ]] || [[ -f "${ROOT}/edr-linux.bt" ]]; }; then
+      echo "eBPF 数据源缺少原生 CO-RE 探针 (edr_linux_ebpf_probe + edr-linux-ebpf-probe.bpf.o) 或 edr-linux.bt" >&2
+      exit 1
+    fi
     # The early candidate preflight owns compilation before asset mutation.
     :
   fi

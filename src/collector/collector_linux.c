@@ -129,6 +129,7 @@ static uint64_t linux_boot_epoch(void) {
 }
 
 static EdrCollectorHealth s_health;
+static EdrLinuxHostCapabilities s_host_caps;
 
 typedef struct {
   const char *name;
@@ -1948,6 +1949,7 @@ EdrError edr_collector_apply_linux_policy(EdrEventBus *bus, const EdrConfig *cfg
     s_bus = bus;
     s_boot_epoch_s = linux_boot_epoch();
     memset(&s_health, 0, sizeof(s_health));
+    edr_linux_capabilities_probe(&s_host_caps);
     atomic_store(&s_dropped, 0);
     s_started = 1;
   } else if (s_bus != bus) {
@@ -2042,6 +2044,7 @@ int edr_collector_get_health(EdrCollectorHealth *out_health) {
   *out_health = s_health;
   pthread_mutex_unlock(&s_health_lock);
   out_health->collector_dropped = atomic_load(&s_dropped);
+  out_health->linux_capabilities = s_host_caps;
   out_health->linux_collector_control = 1;
   out_health->inotify_enabled = (s_sources & EDR_LINUX_COLLECT_INOTIFY) != 0;
   out_health->inotify_events = out_health->inotify_enabled ? atomic_load(&s_inotify_events) : 0;

@@ -896,6 +896,19 @@ if(UNIX)
   edr_apply_test_warnings(test_host_profile_collect)
   add_test(NAME host_profile_collect COMMAND test_host_profile_collect)
 
+  add_executable(test_linux_ebpf_probe_format
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_linux_ebpf_probe_format.c)
+  target_include_directories(test_linux_ebpf_probe_format PRIVATE ${CMAKE_SOURCE_DIR}/include)
+  edr_apply_test_warnings(test_linux_ebpf_probe_format)
+  add_test(NAME linux_ebpf_probe_format COMMAND test_linux_ebpf_probe_format)
+
+  add_executable(test_linux_host_capabilities
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_linux_host_capabilities.c
+    ${CMAKE_SOURCE_DIR}/src/collector/linux_host_capabilities.c)
+  target_include_directories(test_linux_host_capabilities PRIVATE ${CMAKE_SOURCE_DIR}/include)
+  edr_apply_test_warnings(test_linux_host_capabilities)
+  add_test(NAME linux_host_capabilities COMMAND test_linux_host_capabilities)
+
   add_executable(test_credential_exposure_collect
     ${CMAKE_CURRENT_SOURCE_DIR}/test_credential_exposure_collect.c
     ${CMAKE_SOURCE_DIR}/src/attack_surface/credential_exposure_collect.c)
