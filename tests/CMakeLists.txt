@@ -180,8 +180,20 @@ add_executable(test_managed_ransom_bait
   ${CMAKE_SOURCE_DIR}/src/forensic/forensic_path.c
   ${CMAKE_SOURCE_DIR}/src/command/sha256.c)
 target_include_directories(test_managed_ransom_bait PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(test_managed_ransom_bait PRIVATE Threads::Threads)
 edr_apply_test_warnings(test_managed_ransom_bait)
 add_test(NAME managed_ransom_bait COMMAND test_managed_ransom_bait)
+
+add_executable(test_loldrivers_db
+  ${CMAKE_CURRENT_SOURCE_DIR}/test_loldrivers_db.c
+  ${CMAKE_SOURCE_DIR}/src/detection/loldrivers_db.c
+  ${CMAKE_SOURCE_DIR}/src/command/sha256.c
+  ${CMAKE_SOURCE_DIR}/third_party/cjson/cJSON.c)
+target_include_directories(test_loldrivers_db PRIVATE
+  ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party/cjson)
+target_link_libraries(test_loldrivers_db PRIVATE Threads::Threads)
+edr_apply_test_warnings(test_loldrivers_db)
+add_test(NAME loldrivers_db COMMAND test_loldrivers_db)
 
 add_executable(test_response_forensic_paths
   ${CMAKE_CURRENT_SOURCE_DIR}/test_response_forensic_paths.c
@@ -1457,9 +1469,16 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EDR_WITH_LINUX_COLLECTOR)
 endif()
 
 foreach(target test_detection_decision test_detection_regression test_detection_sensor_bridge)
-  target_sources(${target} PRIVATE ${CMAKE_SOURCE_DIR}/third_party/cjson/cJSON.c)
+  target_sources(${target} PRIVATE
+    ${CMAKE_SOURCE_DIR}/third_party/cjson/cJSON.c
+    ${CMAKE_SOURCE_DIR}/src/detection/loldrivers_db.c
+    ${CMAKE_SOURCE_DIR}/src/command/sha256.c)
   target_include_directories(${target} PRIVATE ${CMAKE_SOURCE_DIR}/third_party/cjson)
+  target_link_libraries(${target} PRIVATE Threads::Threads)
 endforeach()
+target_sources(test_detection_sensor_bridge PRIVATE
+  ${CMAKE_SOURCE_DIR}/src/detection/managed_ransom_bait.c
+  ${CMAKE_SOURCE_DIR}/src/forensic/forensic_path.c)
 
 if(EDR_PCRE2_AVAILABLE)
   add_executable(test_p0_candidate_replay

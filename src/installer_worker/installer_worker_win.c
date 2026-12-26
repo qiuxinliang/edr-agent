@@ -481,10 +481,99 @@ static void delete_glob(const wchar_t *pattern, const wchar_t *log_path) {
   FindClose(h);
 }
 
+static const wchar_t *const EDR_SERVICE_HARDENED_SDDL =
+    L"D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCLCSWRPLOCRRC;;;BA)"
+    L"(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
+static const wchar_t *const EDR_SERVICE_MAINTENANCE_SDDL =
+    L"D:(A;;GA;;;SY)(A;;GA;;;BA)";
+
+static void enable_take_ownership_privilege(void) {
+  HANDLE token = NULL;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) {
+    return;
+  }
+  TOKEN_PRIVILEGES tp;
+  ZeroMemory(&tp, sizeof(tp));
+  if (LookupPrivilegeValueW(NULL, L"SeTakeOwnershipPrivilege", &tp.Privileges[0].Luid)) {
+    tp.PrivilegeCount = 1;
+    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    AdjustTokenPrivileges(token, FALSE, &tp, sizeof(tp), NULL, NULL);
+  }
+  CloseHandle(token);
+}
+
+static void apply_service_sddl(SC_HANDLE svc, const wchar_t *sddl, const wchar_t *label,
+                               const wchar_t *log_path) {
+  PSECURITY_DESCRIPTOR sd = NULL;
+  if (!svc || !sddl) return;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, NULL)) {
+    wchar_t line[256];
+    _snwprintf(line, sizeof(line) / sizeof(line[0]), L"service_dacl_convert_failed stage=%ls gle=%lu",
+               label, GetLastError());
+    line[(sizeof(line) / sizeof(line[0])) - 1] = 0;
+    append_log_utf8(log_path, line);
+    return;
+  }
+  if (!SetServiceObjectSecurity(svc, DACL_SECURITY_INFORMATION, sd)) {
+    wchar_t line[256];
+    _snwprintf(line, sizeof(line) / sizeof(line[0]), L"service_dacl_set_warning stage=%ls gle=%lu",
+               label, GetLastError());
+    line[(sizeof(line) / sizeof(line[0])) - 1] = 0;
+    append_log_utf8(log_path, line);
+  } else {
+    wchar_t line[256];
+    _snwprintf(line, sizeof(line) / sizeof(line[0]), L"service_dacl_applied stage=%ls", label);
+    line[(sizeof(line) / sizeof(line[0])) - 1] = 0;
+    append_log_utf8(log_path, line);
+  }
+  LocalFree(sd);
+}
+
+static void harden_service_dacl(SC_HANDLE scm, const wchar_t *service_name, const wchar_t *log_path) {
+  if (!scm || !service_name || !service_name[0]) return;
+  SC_HANDLE svc = OpenServiceW(scm, service_name, WRITE_DAC | READ_CONTROL);
+  if (!svc) {
+    wchar_t line[256];
+    _snwprintf(line, sizeof(line) / sizeof(line[0]), L"service_dacl_open_warning gle=%lu", GetLastError());
+    line[(sizeof(line) / sizeof(line[0])) - 1] = 0;
+    append_log_utf8(log_path, line);
+    return;
+  }
+  apply_service_sddl(svc, EDR_SERVICE_HARDENED_SDDL, L"harden", log_path);
+  CloseServiceHandle(svc);
+}
+
+static void unlock_service_dacl_for_maintenance(SC_HANDLE scm, const wchar_t *service_name,
+                                                const wchar_t *log_path) {
+  if (!scm || !service_name || !service_name[0]) return;
+  enable_take_ownership_privilege();
+  SC_HANDLE svc = OpenServiceW(scm, service_name, WRITE_OWNER);
+  if (svc) {
+    BYTE admin_sid[SECURITY_MAX_SID_SIZE];
+    DWORD sid_size = sizeof(admin_sid);
+    SECURITY_DESCRIPTOR owner_sd;
+    if (CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, admin_sid, &sid_size) &&
+        InitializeSecurityDescriptor(&owner_sd, SECURITY_DESCRIPTOR_REVISION) &&
+        SetSecurityDescriptorOwner(&owner_sd, admin_sid, FALSE)) {
+      (void)SetServiceObjectSecurity(svc, OWNER_SECURITY_INFORMATION, &owner_sd);
+    }
+    CloseServiceHandle(svc);
+  }
+  svc = OpenServiceW(scm, service_name, WRITE_DAC);
+  if (svc) {
+    apply_service_sddl(svc, EDR_SERVICE_MAINTENANCE_SDDL, L"unlock", log_path);
+    CloseServiceHandle(svc);
+  }
+}
+
 static int stop_service_by_name(const wchar_t *service_name, const wchar_t *log_path) {
   SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
   if (!scm) return 0;
   SC_HANDLE svc = OpenServiceW(scm, service_name, SERVICE_STOP | SERVICE_QUERY_STATUS);
+  if (!svc && GetLastError() == ERROR_ACCESS_DENIED) {
+    unlock_service_dacl_for_maintenance(scm, service_name, log_path);
+    svc = OpenServiceW(scm, service_name, SERVICE_STOP | SERVICE_QUERY_STATUS);
+  }
   if (!svc) {
     CloseServiceHandle(scm);
     return 0;
@@ -602,6 +691,10 @@ static void delete_service_by_name(const wchar_t *service_name, const wchar_t *l
   SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
   if (!scm) return;
   SC_HANDLE svc = OpenServiceW(scm, service_name, DELETE | SERVICE_STOP | SERVICE_QUERY_STATUS);
+  if (!svc && GetLastError() == ERROR_ACCESS_DENIED) {
+    unlock_service_dacl_for_maintenance(scm, service_name, log_path);
+    svc = OpenServiceW(scm, service_name, DELETE | SERVICE_STOP | SERVICE_QUERY_STATUS);
+  }
   if (!svc) {
     CloseServiceHandle(scm);
     return;
@@ -1102,6 +1195,10 @@ static int stage_install_service(const wchar_t *install_dir, const wchar_t *exe_
   }
 
   SC_HANDLE svc = OpenServiceW(scm, service_name, SERVICE_ALL_ACCESS);
+  if (!svc && GetLastError() == ERROR_ACCESS_DENIED) {
+    unlock_service_dacl_for_maintenance(scm, service_name, log_path);
+    svc = OpenServiceW(scm, service_name, SERVICE_ALL_ACCESS);
+  }
   if (svc) {
     if (!ChangeServiceConfigW(svc, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, bin_path,
                               NULL, NULL, NULL, NULL, NULL, display_name)) {
@@ -1156,6 +1253,7 @@ static int stage_install_service(const wchar_t *install_dir, const wchar_t *exe_
     return 35;
   }
 
+  harden_service_dacl(scm, service_name, log_path);
   CloseServiceHandle(svc);
   CloseServiceHandle(scm);
   register_safeboot_service_keys(service_name, log_path);

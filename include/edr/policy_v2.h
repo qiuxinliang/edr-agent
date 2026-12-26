@@ -20,6 +20,7 @@ int edr_policy_v2_alert_allowed(const char *triggered_tactics, const char *subje
 int edr_policy_v2_mode_for_category(const char *category);
 int edr_policy_v2_mode_for_alert(const char *triggered_tactics, const char *subject_json);
 int edr_policy_v2_ransomware_enabled(const char *control);
+const char *edr_policy_v2_ransomware_auto_contain_mode(void);
 
 #ifdef __cplusplus
 }

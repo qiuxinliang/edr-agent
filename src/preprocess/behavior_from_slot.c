@@ -2,6 +2,7 @@
 
 #include "edr/command.h"
 #include "edr/linux_security_observation.h"
+#include "edr/managed_ransom_bait.h"
 #include "edr/policy_v2.h"
 #include "edr/p0_source_only_contract.h"
 #include "edr/windows_event_policy.h"
@@ -931,7 +932,8 @@ static int is_ransom_canary_path(const char *path) {
 #else
   const int case_sensitive = 0;
 #endif
-  return policy_exact_value_match("EDR_RANSOM_CANARY_PATH", "EDR_RANSOM_CANARY_PATH_FILE", path,
+  return edr_managed_bait_is_active_canary_path(path) ||
+         policy_exact_value_match("EDR_RANSOM_CANARY_PATH", "EDR_RANSOM_CANARY_PATH_FILE", path,
                                   case_sensitive) ||
          policy_exact_value_match("EDR_RANSOM_CANARY_TOKENS", "EDR_RANSOM_CANARY_TOKENS_FILE", path,
                                   case_sensitive);

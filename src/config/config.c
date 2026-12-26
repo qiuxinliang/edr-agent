@@ -1335,6 +1335,17 @@ static void load_policy_v2(toml_table_t *t, EdrConfig *cfg) {
     /* Invalid input must not fall back to placing the legacy single bait. */
     strcpy(cfg->policy_v2.ransomware_managed_bait_locations, "-");
   }
+  toml_datum_t contain = toml_string_in(t, "ransomware_auto_contain_mode");
+  if (contain.ok) {
+    if (strcmp(contain.u.s, "kill_tree") == 0 || strcmp(contain.u.s, "kill_tree_isolate") == 0) {
+      snprintf(cfg->policy_v2.ransomware_auto_contain_mode,
+               sizeof(cfg->policy_v2.ransomware_auto_contain_mode), "%s", contain.u.s);
+    } else {
+      snprintf(cfg->policy_v2.ransomware_auto_contain_mode,
+               sizeof(cfg->policy_v2.ransomware_auto_contain_mode), "%s", "off");
+    }
+    free(contain.u.s);
+  }
   policy_bool_value(t, "ransomware_forensic", &cfg->policy_v2.ransomware_forensic);
 }
 
@@ -2507,6 +2518,8 @@ void edr_config_apply_defaults(EdrConfig *cfg) {
   cfg->policy_v2.ransomware_spread = true;
   cfg->policy_v2.ransomware_honey = true;
   cfg->policy_v2.ransomware_managed_bait = false;
+  snprintf(cfg->policy_v2.ransomware_auto_contain_mode,
+           sizeof(cfg->policy_v2.ransomware_auto_contain_mode), "%s", "off");
   cfg->policy_v2.ransomware_forensic = true;
 
   cfg->ave.enabled = true;
@@ -3649,6 +3662,7 @@ static const PolicyField policy_fields[] = {
   POLICY_FIELD("policy_v2", "ransomware_managed_bait", policy_v2.ransomware_managed_bait, BOOL),
   POLICY_FIELD("policy_v2", "ransomware_managed_bait_locations", policy_v2.ransomware_managed_bait_locations, STRING),
   POLICY_FIELD("policy_v2", "ransomware_managed_bait_interval_s", policy_v2.ransomware_managed_bait_interval_s, U32),
+  POLICY_FIELD("policy_v2", "ransomware_auto_contain_mode", policy_v2.ransomware_auto_contain_mode, STRING),
   POLICY_FIELD("policy_v2", "ransomware_forensic", policy_v2.ransomware_forensic, BOOL),
   POLICY_FIELD("webshell_detector", "roots", webshell_detector.roots, STRING),
   POLICY_FIELD("webshell_detector", "upload_webshell_files", webshell_detector.upload_webshell_files, BOOL),

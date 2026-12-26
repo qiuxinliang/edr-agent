@@ -2240,6 +2240,53 @@ static int edr_native_finalizer(int argc, wchar_t **argv) {
     result = ERROR_ACCESS_DENIED;
     goto recovery;
   }
+  /* Authorized maintenance uninstall: unlock hardened service DACL only if
+   * standard SCM access is denied (e.g. non-SYSTEM administrator runner). */
+  {
+    SC_HANDLE scm_probe = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (scm_probe) {
+      SC_HANDLE svc_probe = OpenServiceW(scm_probe, service_name,
+                                         SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | SERVICE_STOP | SERVICE_CHANGE_CONFIG | DELETE);
+      if (svc_probe) {
+        CloseServiceHandle(svc_probe);
+      } else if (GetLastError() == ERROR_ACCESS_DENIED) {
+        HANDLE token = NULL;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) {
+          TOKEN_PRIVILEGES tp;
+          ZeroMemory(&tp, sizeof(tp));
+          if (LookupPrivilegeValueW(NULL, L"SeTakeOwnershipPrivilege", &tp.Privileges[0].Luid)) {
+            tp.PrivilegeCount = 1;
+            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            AdjustTokenPrivileges(token, FALSE, &tp, sizeof(tp), NULL, NULL);
+          }
+          CloseHandle(token);
+        }
+        SC_HANDLE own_svc = OpenServiceW(scm_probe, service_name, WRITE_OWNER);
+        if (own_svc) {
+          BYTE admin_sid[SECURITY_MAX_SID_SIZE];
+          DWORD sid_size = sizeof(admin_sid);
+          SECURITY_DESCRIPTOR owner_sd;
+          if (CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, admin_sid, &sid_size) &&
+              InitializeSecurityDescriptor(&owner_sd, SECURITY_DESCRIPTOR_REVISION) &&
+              SetSecurityDescriptorOwner(&owner_sd, admin_sid, FALSE)) {
+            (void)SetServiceObjectSecurity(own_svc, OWNER_SECURITY_INFORMATION, &owner_sd);
+          }
+          CloseServiceHandle(own_svc);
+        }
+        SC_HANDLE dac_svc = OpenServiceW(scm_probe, service_name, WRITE_DAC);
+        if (dac_svc) {
+          PSECURITY_DESCRIPTOR msd = NULL;
+          if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                  L"D:(A;;GA;;;SY)(A;;GA;;;BA)", SDDL_REVISION_1, &msd, NULL)) {
+            (void)SetServiceObjectSecurity(dac_svc, DACL_SECURITY_INFORMATION, msd);
+            LocalFree(msd);
+          }
+          CloseServiceHandle(dac_svc);
+        }
+      }
+      CloseServiceHandle(scm_probe);
+    }
+  }
   result = (int)edr_native_stop_delete_service(service_name, install_dir,
                                                &service_removal, edr_native_stop_sensor);
   if (result != ERROR_SUCCESS) {

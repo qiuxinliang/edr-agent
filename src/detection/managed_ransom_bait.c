@@ -2,8 +2,10 @@
 #include "edr/forensic_path.h"
 #include "edr/sha256.h"
 
+#include <ctype.h>
 #include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 
@@ -11,12 +13,408 @@
 #include <windows.h>
 #include <io.h>
 #else
+#include <pthread.h>
 #include <unistd.h>
 #endif
+
+#define EDR_BAIT_RICH_MIN_BYTES 65536u
 
 /* Stable contents permit recovery after creation but before the receipt was
  * committed. The file contains no host identity, user data, or executable code. */
 static const char bait_contents[] = "Office supplies\nPaper, envelopes, folders\n";
+
+/* ---- Thread-safe active Canary path registry ---- */
+static char g_active_canary_paths[EDR_BAIT_LOCATIONS_MAX][1024];
+static size_t g_active_canary_count = 0u;
+#ifdef _WIN32
+static INIT_ONCE g_canary_lock_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_canary_lock;
+static BOOL CALLBACK canary_lock_init_cb(PINIT_ONCE o, PVOID p, PVOID *c) {
+  (void)o; (void)p; (void)c;
+  InitializeCriticalSection(&g_canary_lock);
+  return TRUE;
+}
+static void canary_lock(void) {
+  InitOnceExecuteOnce(&g_canary_lock_once, canary_lock_init_cb, NULL, NULL);
+  EnterCriticalSection(&g_canary_lock);
+}
+static void canary_unlock(void) { LeaveCriticalSection(&g_canary_lock); }
+#else
+static pthread_mutex_t g_canary_lock = PTHREAD_MUTEX_INITIALIZER;
+static void canary_lock(void) { (void)pthread_mutex_lock(&g_canary_lock); }
+static void canary_unlock(void) { (void)pthread_mutex_unlock(&g_canary_lock); }
+#endif
+
+void edr_managed_bait_register_canary_paths(const char *const *paths, size_t count) {
+  canary_lock();
+  g_active_canary_count = 0u;
+  for (size_t i = 0u; i < count && g_active_canary_count < EDR_BAIT_LOCATIONS_MAX; ++i) {
+    if (!paths || !paths[i] || !paths[i][0]) continue;
+    size_t len = strlen(paths[i]);
+    if (len >= sizeof(g_active_canary_paths[0])) continue;
+    memcpy(g_active_canary_paths[g_active_canary_count], paths[i], len + 1u);
+    g_active_canary_count++;
+  }
+  canary_unlock();
+}
+
+int edr_managed_bait_is_active_canary_path(const char *path) {
+  if (!path || !path[0]) return 0;
+  int found = 0;
+  canary_lock();
+  for (size_t i = 0u; i < g_active_canary_count; ++i) {
+#ifdef _WIN32
+    if (_stricmp(g_active_canary_paths[i], path) == 0) { found = 1; break; }
+#else
+    if (strcmp(g_active_canary_paths[i], path) == 0) { found = 1; break; }
+#endif
+  }
+  canary_unlock();
+  return found;
+}
+
+/* ---- Deterministic >=64KB rich document templates (.pdf / .docx / .xlsx) ---- */
+static uint32_t bait_crc32(const uint8_t *data, size_t len) {
+  uint32_t crc = 0xffffffffu;
+  for (size_t i = 0u; i < len; ++i) {
+    crc ^= data[i];
+    for (int b = 0; b < 8; ++b) {
+      crc = (crc & 1u) ? ((crc >> 1) ^ 0xedb88320u) : (crc >> 1);
+    }
+  }
+  return ~crc;
+}
+
+static void put_le16(uint8_t *p, uint16_t v) {
+  p[0] = (uint8_t)(v & 0xffu);
+  p[1] = (uint8_t)((v >> 8) & 0xffu);
+}
+
+static void put_le32(uint8_t *p, uint32_t v) {
+  p[0] = (uint8_t)(v & 0xffu);
+  p[1] = (uint8_t)((v >> 8) & 0xffu);
+  p[2] = (uint8_t)((v >> 16) & 0xffu);
+  p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static int buf_append(uint8_t **buf, size_t *len, size_t *cap, const void *src, size_t n) {
+  if (*len + n > *cap) {
+    size_t next = (*cap ? *cap : 8192u) * 2u;
+    while (next < *len + n) next *= 2u;
+    uint8_t *p = (uint8_t *)realloc(*buf, next);
+    if (!p) return -1;
+    *buf = p;
+    *cap = next;
+  }
+  if (n > 0u) memcpy(*buf + *len, src, n);
+  *len += n;
+  return 0;
+}
+
+static int buf_append_str(uint8_t **buf, size_t *len, size_t *cap, const char *s) {
+  return buf_append(buf, len, cap, s, strlen(s));
+}
+
+typedef struct {
+  const char *name;
+  const uint8_t *data;
+  size_t len;
+  uint32_t crc;
+  uint32_t offset;
+} ZipEntry;
+
+static int build_stored_zip(const ZipEntry *entries, size_t count,
+                            uint8_t **out_buf, size_t *out_len) {
+  uint8_t *buf = NULL;
+  size_t len = 0u, cap = 0u;
+  uint32_t offsets[8];
+  uint32_t crcs[8];
+  if (count > 8u) return -1;
+  for (size_t i = 0u; i < count; ++i) {
+    uint8_t lh[30];
+    size_t nlen = strlen(entries[i].name);
+    offsets[i] = (uint32_t)len;
+    crcs[i] = bait_crc32(entries[i].data, entries[i].len);
+    memset(lh, 0, sizeof(lh));
+    put_le32(lh + 0, 0x04034b50u);
+    put_le16(lh + 4, 20u);
+    put_le32(lh + 14, crcs[i]);
+    put_le32(lh + 18, (uint32_t)entries[i].len);
+    put_le32(lh + 22, (uint32_t)entries[i].len);
+    put_le16(lh + 26, (uint16_t)nlen);
+    if (buf_append(&buf, &len, &cap, lh, sizeof(lh)) != 0 ||
+        buf_append(&buf, &len, &cap, entries[i].name, nlen) != 0 ||
+        buf_append(&buf, &len, &cap, entries[i].data, entries[i].len) != 0) {
+      free(buf);
+      return -1;
+    }
+  }
+  uint32_t cd_offset = (uint32_t)len;
+  for (size_t i = 0u; i < count; ++i) {
+    uint8_t ch[46];
+    size_t nlen = strlen(entries[i].name);
+    memset(ch, 0, sizeof(ch));
+    put_le32(ch + 0, 0x02014b50u);
+    put_le16(ch + 4, 20u);
+    put_le16(ch + 6, 20u);
+    put_le32(ch + 16, crcs[i]);
+    put_le32(ch + 20, (uint32_t)entries[i].len);
+    put_le32(ch + 24, (uint32_t)entries[i].len);
+    put_le16(ch + 28, (uint16_t)nlen);
+    put_le32(ch + 42, offsets[i]);
+    if (buf_append(&buf, &len, &cap, ch, sizeof(ch)) != 0 ||
+        buf_append(&buf, &len, &cap, entries[i].name, nlen) != 0) {
+      free(buf);
+      return -1;
+    }
+  }
+  uint32_t cd_size = (uint32_t)len - cd_offset;
+  uint8_t eocd[22];
+  memset(eocd, 0, sizeof(eocd));
+  put_le32(eocd + 0, 0x06054b50u);
+  put_le16(eocd + 8, (uint16_t)count);
+  put_le16(eocd + 10, (uint16_t)count);
+  put_le32(eocd + 12, cd_size);
+  put_le32(eocd + 16, cd_offset);
+  if (buf_append(&buf, &len, &cap, eocd, sizeof(eocd)) != 0) {
+    free(buf);
+    return -1;
+  }
+  *out_buf = buf;
+  *out_len = len;
+  return 0;
+}
+
+static int ext_is_ci(const char *path, const char *ext) {
+  if (!path || !ext) return 0;
+  size_t plen = strlen(path), elen = strlen(ext);
+  if (plen < elen) return 0;
+  const char *s = path + plen - elen;
+  for (size_t i = 0u; i < elen; ++i) {
+    if (tolower((unsigned char)s[i]) != tolower((unsigned char)ext[i])) return 0;
+  }
+  return 1;
+}
+
+static int build_padded_xml_body(const char *head, const char *tail, uint8_t **out, size_t *out_len) {
+  uint8_t *buf = NULL;
+  size_t len = 0u, cap = 0u;
+  static const char row[] =
+      "Quarterly Archive Entry: Budget Reconciliation / Vendor Ledger / Office Operations\n";
+  if (buf_append_str(&buf, &len, &cap, head) != 0 ||
+      buf_append_str(&buf, &len, &cap, "<!--\n") != 0) {
+    free(buf);
+    return -1;
+  }
+  while (len < EDR_BAIT_RICH_MIN_BYTES + 2048u) {
+    if (buf_append_str(&buf, &len, &cap, row) != 0) {
+      free(buf);
+      return -1;
+    }
+  }
+  if (buf_append_str(&buf, &len, &cap, "-->\n") != 0 ||
+      buf_append_str(&buf, &len, &cap, tail) != 0) {
+    free(buf);
+    return -1;
+  }
+  *out = buf;
+  *out_len = len;
+  return 0;
+}
+
+static int build_pdf_template(uint8_t **out_buf, size_t *out_len) {
+  uint8_t *buf = NULL;
+  size_t len = 0u, cap = 0u;
+  size_t off[6] = {0};
+  const char *stream = "BT /F1 12 Tf 72 720 Td (Annual Finance Summary - Office Archive) Tj ET\n";
+  char obj4_hdr[128];
+  snprintf(obj4_hdr, sizeof(obj4_hdr), "4 0 obj\n<< /Length %zu >>\nstream\n", strlen(stream));
+
+  if (buf_append_str(&buf, &len, &cap, "%PDF-1.4\n") != 0) goto fail;
+  off[1] = len;
+  if (buf_append_str(&buf, &len, &cap, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n") != 0) goto fail;
+  off[2] = len;
+  if (buf_append_str(&buf, &len, &cap, "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n") != 0) goto fail;
+  off[3] = len;
+  if (buf_append_str(&buf, &len, &cap,
+                     "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                     "/Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>\nendobj\n") != 0) goto fail;
+  off[4] = len;
+  if (buf_append_str(&buf, &len, &cap, obj4_hdr) != 0 ||
+      buf_append_str(&buf, &len, &cap, stream) != 0 ||
+      buf_append_str(&buf, &len, &cap, "endstream\nendobj\n") != 0) goto fail;
+  off[5] = len;
+  if (buf_append_str(&buf, &len, &cap,
+                     "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n") != 0) goto fail;
+  static const char pad_line[] =
+      "% Office Archive Ledger Row - Standard Quarterly Reconciliation Record\n";
+  while (len < EDR_BAIT_RICH_MIN_BYTES + 2048u) {
+    if (buf_append_str(&buf, &len, &cap, pad_line) != 0) goto fail;
+  }
+  size_t xref_off = len;
+  char xref[512];
+  int xn = snprintf(xref, sizeof(xref),
+                    "xref\n0 6\n"
+                    "0000000000 65535 f \n"
+                    "%010zu 00000 n \n"
+                    "%010zu 00000 n \n"
+                    "%010zu 00000 n \n"
+                    "%010zu 00000 n \n"
+                    "%010zu 00000 n \n"
+                    "trailer\n<< /Size 6 /Root 1 0 R >>\n"
+                    "startxref\n%zu\n%%%%EOF\n",
+                    off[1], off[2], off[3], off[4], off[5], xref_off);
+  if (xn <= 0 || buf_append(&buf, &len, &cap, xref, (size_t)xn) != 0) goto fail;
+  *out_buf = buf;
+  *out_len = len;
+  return 0;
+fail:
+  free(buf);
+  return -1;
+}
+
+int edr_managed_bait_build_template(const char *path, uint8_t **out_buf, size_t *out_len) {
+  if (!out_buf || !out_len) return -1;
+  *out_buf = NULL;
+  *out_len = 0u;
+  if (ext_is_ci(path, ".pdf")) {
+    return build_pdf_template(out_buf, out_len);
+  }
+  if (ext_is_ci(path, ".docx")) {
+    static const char ct[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+        "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+        "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+        "<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>"
+        "</Types>";
+    static const char rels[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+        "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>"
+        "</Relationships>";
+    uint8_t *doc = NULL;
+    size_t doc_len = 0u;
+    if (build_padded_xml_body(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+            "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+            "<w:body><w:p><w:r><w:t>Contract Archive Summary</w:t></w:r></w:p>",
+            "</w:body></w:document>", &doc, &doc_len) != 0) return -1;
+    ZipEntry entries[3] = {
+        {"[Content_Types].xml", (const uint8_t *)ct, sizeof(ct) - 1u, 0, 0},
+        {"_rels/.rels", (const uint8_t *)rels, sizeof(rels) - 1u, 0, 0},
+        {"word/document.xml", doc, doc_len, 0, 0},
+    };
+    int rc = build_stored_zip(entries, 3u, out_buf, out_len);
+    free(doc);
+    return rc;
+  }
+  if (ext_is_ci(path, ".xlsx")) {
+    static const char ct[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+        "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+        "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+        "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>"
+        "<Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
+        "</Types>";
+    static const char rels[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+        "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>"
+        "</Relationships>";
+    static const char wb[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+        "<sheets><sheet name=\"Summary\" sheetId=\"1\" r:id=\"rId1\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"/></sheets>"
+        "</workbook>";
+    uint8_t *sh = NULL;
+    size_t sh_len = 0u;
+    if (build_padded_xml_body(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+            "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+            "<sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>Finance Summary</t></is></c></row></sheetData>",
+            "</worksheet>", &sh, &sh_len) != 0) return -1;
+    ZipEntry entries[4] = {
+        {"[Content_Types].xml", (const uint8_t *)ct, sizeof(ct) - 1u, 0, 0},
+        {"_rels/.rels", (const uint8_t *)rels, sizeof(rels) - 1u, 0, 0},
+        {"xl/workbook.xml", (const uint8_t *)wb, sizeof(wb) - 1u, 0, 0},
+        {"xl/worksheets/sheet1.xml", sh, sh_len, 0, 0},
+    };
+    int rc = build_stored_zip(entries, 4u, out_buf, out_len);
+    free(sh);
+    return rc;
+  }
+  uint8_t *legacy = (uint8_t *)malloc(sizeof(bait_contents) - 1u);
+  if (!legacy) return -1;
+  memcpy(legacy, bait_contents, sizeof(bait_contents) - 1u);
+  *out_buf = legacy;
+  *out_len = sizeof(bait_contents) - 1u;
+  return 0;
+}
+
+static int dir_is_writable(const char *dir) {
+  if (!dir || !dir[0]) return 0;
+#ifdef _WIN32
+  DWORD attr = GetFileAttributesA(dir);
+  return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+#else
+  struct stat st;
+  return stat(dir, &st) == 0 && S_ISDIR(st.st_mode) && access(dir, W_OK) == 0;
+#endif
+}
+
+int edr_managed_bait_auto_discover_mapping(char *out, size_t out_cap) {
+  if (!out || out_cap == 0u) return 0;
+  out[0] = '\0';
+  struct Candidate {
+    const char *id;
+    const char *dir;
+    const char *filename;
+  };
+  char desktop_dir[512] = {0}, docs_dir[512] = {0}, proj_dir[512] = {0}, pub_dir[512] = {0};
+#ifdef _WIN32
+  const char *up = getenv("USERPROFILE");
+  const char *pub = getenv("PUBLIC");
+  if (up && up[0]) {
+    snprintf(desktop_dir, sizeof(desktop_dir), "%s\\Desktop", up);
+    snprintf(docs_dir, sizeof(docs_dir), "%s\\Documents", up);
+    snprintf(proj_dir, sizeof(proj_dir), "%s\\Projects", up);
+  }
+  if (pub && pub[0]) {
+    snprintf(pub_dir, sizeof(pub_dir), "%s\\Documents", pub);
+  } else {
+    snprintf(pub_dir, sizeof(pub_dir), "C:\\Users\\Public\\Documents");
+  }
+  const char sep = '\\';
+#else
+  const char *home = getenv("HOME");
+  if (home && home[0]) {
+    snprintf(desktop_dir, sizeof(desktop_dir), "%s/Desktop", home);
+    snprintf(docs_dir, sizeof(docs_dir), "%s/Documents", home);
+  }
+  snprintf(proj_dir, sizeof(proj_dir), "/srv");
+  snprintf(pub_dir, sizeof(pub_dir), "/var/backups");
+  const char sep = '/';
+#endif
+  struct Candidate list[4] = {
+      {"desktop", desktop_dir, "!00_Finance_Summary.xlsx"},
+      {"docs", docs_dir, "!00_Contract_Archive.docx"},
+      {"projects", proj_dir, "!00_Audit_Report.pdf"},
+      {"public", pub_dir, "!00_Shared_Ledger.xlsx"},
+  };
+  size_t pos = 0u;
+  int count = 0;
+  for (size_t i = 0u; i < 4u; ++i) {
+    if (!dir_is_writable(list[i].dir)) continue;
+    int n = snprintf(out + pos, out_cap - pos, "%s%s=%s%c%s",
+                     pos ? ";" : "", list[i].id, list[i].dir, sep, list[i].filename);
+    if (n <= 0 || pos + (size_t)n >= out_cap) break;
+    pos += (size_t)n;
+    count++;
+  }
+  return count;
+}
 
 typedef struct {
   char bait_id[65];
@@ -118,18 +516,33 @@ static int fingerprint_file(FILE *file, char id[65]) {
   return edr_sha256_hex((const uint8_t *)identity, sizeof(identity), id);
 }
 
-static int inspect_bait(EdrForensicPath *target, char *file_id) {
+static int inspect_bait(EdrForensicPath *target, const uint8_t *expected, size_t expected_len,
+                        char *file_id) {
   uint64_t bytes;
   int rc = edr_forensic_path_size(target, &bytes);
   if (rc != 0) return rc == 1 ? BAIT_MISSING : -1;
-  if (!file_id && bytes != sizeof(bait_contents) - 1u) return BAIT_MODIFIED;
+  if (!file_id && bytes != expected_len) return BAIT_MODIFIED;
   FILE *file = edr_forensic_path_file(target, "rb");
   if (!file) return -1;
-  char data[sizeof(bait_contents)];
-  size_t n = fread(data, 1, sizeof(data), file);
+  int matches = (bytes == expected_len);
+  size_t offset = 0u;
+  uint8_t chunk[4096];
+  while (offset < expected_len && matches) {
+    size_t want = expected_len - offset;
+    if (want > sizeof(chunk)) want = sizeof(chunk);
+    size_t got = fread(chunk, 1, want, file);
+    if (got != want || memcmp(chunk, expected + offset, want) != 0) {
+      matches = 0;
+    }
+    offset += got;
+  }
+  if (matches) {
+    uint8_t extra;
+    if (fread(&extra, 1, 1, file) != 0) matches = 0;
+  }
   int ok = !ferror(file) && (!file_id || fingerprint_file(file, file_id) == 0);
   if (fclose(file) != 0 || !ok) return -1;
-  return n == sizeof(bait_contents) - 1u && !memcmp(data, bait_contents, n) ? BAIT_INTACT : BAIT_MODIFIED;
+  return matches ? BAIT_INTACT : BAIT_MODIFIED;
 }
 
 static const char *mutation_name(unsigned mutation) {
@@ -178,19 +591,25 @@ static void check_bait(EdrManagedRansomBait *result, const char *path, const cha
   if (state_rc < 0) goto done;
   int new_location = state_rc == 1 || strcmp(id, state.bait_id) != 0;
   result->status = "check_unavailable";
+  uint8_t *expected_buf = NULL;
+  size_t expected_len = 0u;
+  if (edr_managed_bait_build_template(target_path, &expected_buf, &expected_len) != 0) goto done;
   char file_id[65] = "";
-  int observed = inspect_bait(target, track_identity ? file_id : NULL);
-  if (observed < 0) goto done;
+  int observed = inspect_bait(target, expected_buf, expected_len, track_identity ? file_id : NULL);
+  if (observed < 0) { free(expected_buf); goto done; }
   if (new_location) {
     result->status = "location_conflict";
-    if (observed == BAIT_MODIFIED) goto done;
+    if (observed == BAIT_MODIFIED) { free(expected_buf); goto done; }
     if (observed == BAIT_MISSING) {
       result->status = "create_failed";
       FILE *file = edr_forensic_path_file(target, "wbx");
-      if (!file || !finish_write(file, fwrite(bait_contents, 1, sizeof(bait_contents) - 1, file) ==
-                                 sizeof(bait_contents) - 1) ||
+      if (!file || !finish_write(file, fwrite(expected_buf, 1, expected_len, file) ==
+                                 expected_len) ||
           edr_forensic_path_sync_parent(target) != 0 ||
-          inspect_bait(target, track_identity ? file_id : NULL) != BAIT_INTACT) goto done;
+          inspect_bait(target, expected_buf, expected_len, track_identity ? file_id : NULL) != BAIT_INTACT) {
+        free(expected_buf);
+        goto done;
+      }
       observed = BAIT_INTACT;
     }
     memset(&state, 0, sizeof(state));
@@ -199,6 +618,7 @@ static void check_bait(EdrManagedRansomBait *result, const char *path, const cha
   } else if (track_identity && observed != BAIT_MISSING && strcmp(file_id, state.file_id) != 0) {
     observed = BAIT_REPLACED;
   }
+  free(expected_buf);
   int changed = state.active_mutation != (unsigned)observed;
   if (changed && observed != BAIT_INTACT) {
     state.last_mutation = (unsigned)observed;
@@ -291,6 +711,11 @@ size_t edr_managed_bait_locations_check(EdrManagedBaitLocation results[EDR_BAIT_
       results[i].bait = (EdrManagedRansomBait){.status = valid ? "state_unavailable" : "invalid_location",
                                              .last_mutation = "", .checked_at_ms = now_ms};
       continue;
+    }
+    if (valid && paths[i][0]) {
+      snprintf(results[i].resolved_path, sizeof(results[i].resolved_path), "%s", paths[i]);
+    } else {
+      results[i].resolved_path[0] = '\0';
     }
     check_bait(&results[i].bait, paths[i], state_path, tenant_id, endpoint_id, now_ms, 1);
   }

@@ -192,6 +192,41 @@ int main(void) {
   assert(strcmp(report.status, "state_unavailable") == 0 && fopen(bait, "rb") == NULL);
   assert(remove(state) == 0 && remove(conflict) == 0);
   test_locations(root);
+  /* Rich >=64KB document templates (.pdf / .docx / .xlsx) and real-time Canary registry. */
+  {
+    const char *exts[] = {"/tmp/!00_test.pdf", "/tmp/!00_test.docx", "/tmp/!00_test.xlsx"};
+    for (size_t i = 0; i < 3; ++i) {
+      uint8_t *buf = NULL;
+      size_t len = 0;
+      assert(edr_managed_bait_build_template(exts[i], &buf, &len) == 0);
+      assert(buf != NULL && len >= 65536u);
+      if (i == 0) {
+        assert(memcmp(buf, "%PDF-1.4\n", 9) == 0);
+        assert(strstr((const char *)buf + len - 16, "%%EOF") != NULL);
+      } else {
+        assert(buf[0] == 'P' && buf[1] == 'K' && buf[2] == 3 && buf[3] == 4);
+      }
+      free(buf);
+    }
+    uint8_t *legacy = NULL;
+    size_t legacy_len = 0;
+    assert(edr_managed_bait_build_template("/tmp/legacy.txt", &legacy, &legacy_len) == 0);
+    assert(legacy_len == 42u);
+    free(legacy);
+
+    const char *reg_paths[] = {"/tmp/!00_Finance_Summary.xlsx"};
+    edr_managed_bait_register_canary_paths(reg_paths, 1);
+    assert(edr_managed_bait_is_active_canary_path("/tmp/!00_Finance_Summary.xlsx") == 1);
+    assert(edr_managed_bait_is_active_canary_path("/tmp/other.xlsx") == 0);
+    edr_managed_bait_register_canary_paths(NULL, 0);
+    assert(edr_managed_bait_is_active_canary_path("/tmp/!00_Finance_Summary.xlsx") == 0);
+
+    char auto_map[2048] = {0};
+    int discovered = edr_managed_bait_auto_discover_mapping(auto_map, sizeof(auto_map));
+    if (discovered > 0) {
+      assert(strstr(auto_map, "!00_") != NULL);
+    }
+  }
   assert(rmdir(root) == 0);
   puts("PASS: single and multiple placements, real file changes, same-byte replacement, backup read, durable receipts");
   puts("PASS: localized filename and bounded check cadence");

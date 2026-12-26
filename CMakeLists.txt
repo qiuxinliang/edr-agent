@@ -522,6 +522,7 @@ set(EDR_AGENT_SOURCES
   src/preprocess/adaptive_collection.c
   src/preprocess/dedup.c
   src/preprocess/detection_decision.c
+  src/detection/loldrivers_db.c
   src/preprocess/detection_profile.c
   src/preprocess/enrich_parent_info.c
   src/preprocess/emit_rules.c

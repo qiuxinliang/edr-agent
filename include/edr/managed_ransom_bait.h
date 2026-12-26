@@ -40,8 +40,24 @@ typedef struct {
 
 typedef struct {
   char id[EDR_BAIT_LOCATION_ID_MAX + 1u];
+  char resolved_path[1024];
   EdrManagedRansomBait bait;
 } EdrManagedBaitLocation;
+
+/* Build deterministic local auto-placement mapping (e.g. !00_Finance_Summary.xlsx)
+ * for existing writable desktop/docs/projects/public directories when the local
+ * administrator has not overridden EDR_MANAGED_RANSOM_BAIT_LOCATIONS. */
+int edr_managed_bait_auto_discover_mapping(char *out, size_t out_cap);
+
+/* Thread-safe runtime registry exposing deployed managed bait paths to the
+ * real-time Canary detector in behavior_from_slot.c. */
+void edr_managed_bait_register_canary_paths(const char *const *paths, size_t count);
+int edr_managed_bait_is_active_canary_path(const char *path);
+
+/* Build the deterministic expected template bytes for a target path extension:
+ * valid >=64KB .docx / .xlsx / .pdf templates, or legacy plain-text otherwise.
+ * Caller frees *out_buf. Returns 0 on success. */
+int edr_managed_bait_build_template(const char *path, uint8_t **out_buf, size_t *out_len);
 
 /* The path is an endpoint administrator's local setting. The signed policy
  * can enable the check, but never supplies a filesystem path or file contents. */
@@ -50,7 +66,8 @@ void edr_managed_ransom_bait_check(EdrManagedRansomBait *result, const char *pat
                                  const char *endpoint_id, uint64_t now_ms);
 
 /* The signed selection contains only opaque IDs. The path mapping comes from
- * the local service environment and receipts use the private state directory. */
+ * the local service environment (or safe auto-discovery) and receipts use the
+ * private state directory. */
 size_t edr_managed_bait_locations_check(EdrManagedBaitLocation results[EDR_BAIT_LOCATIONS_MAX],
                                        const char *selection, const char *local_mapping,
                                        const char *state_prefix,

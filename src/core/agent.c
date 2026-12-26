@@ -989,6 +989,11 @@ static int edr_agent_write_config_snapshot(const char *path, const EdrConfig *cf
   fprintf(fp, "ransomware_vss = %s\n", cfg->policy_v2.ransomware_vss ? "true" : "false");
   fprintf(fp, "ransomware_spread = %s\n", cfg->policy_v2.ransomware_spread ? "true" : "false");
   fprintf(fp, "ransomware_honey = %s\n", cfg->policy_v2.ransomware_honey ? "true" : "false");
+  fprintf(fp, "ransomware_auto_contain_mode = \"%s\"\n",
+          (strcmp(cfg->policy_v2.ransomware_auto_contain_mode, "kill_tree") == 0 ||
+           strcmp(cfg->policy_v2.ransomware_auto_contain_mode, "kill_tree_isolate") == 0)
+              ? cfg->policy_v2.ransomware_auto_contain_mode
+              : "off");
   fprintf(fp, "ransomware_managed_bait = %s\n", cfg->policy_v2.ransomware_managed_bait ? "true" : "false");
   if (cfg->policy_v2.ransomware_managed_bait_locations[0]) {
     char locations[EDR_BAIT_LOCATIONS_CAP * 2u];
@@ -2177,6 +2182,7 @@ static void edr_agent_poll_managed_bait(EdrAgent *agent) {
     agent->managed_bait = (EdrManagedRansomBait){.status = inactive, .last_mutation = ""};
     agent->managed_bait_location_count = 0;
     agent->managed_bait_last_check_ns = 0;
+    edr_managed_bait_register_canary_paths(NULL, 0u);
     snprintf(agent->managed_bait_policy_hash, sizeof(agent->managed_bait_policy_hash), "%s", hash);
     return;
   }
@@ -2189,6 +2195,7 @@ static void edr_agent_poll_managed_bait(EdrAgent *agent) {
   const char *selection = agent->cfg.policy_v2.ransomware_managed_bait_locations;
   if (selection[0]) {
     edr_agent_state_file_path(agent->config_path, "managed-ransom-bait", state_path, sizeof(state_path));
+    char auto_mapping[2048] = {0};
 #ifdef _WIN32
     const wchar_t *wide_mapping = _wgetenv(L"EDR_MANAGED_RANSOM_BAIT_LOCATIONS");
     char *utf8_mapping = wide_mapping ? edr_agent_managed_bait_mapping_utf8(wide_mapping) : NULL;
@@ -2196,9 +2203,28 @@ static void edr_agent_poll_managed_bait(EdrAgent *agent) {
 #else
     const char *mapping = getenv("EDR_MANAGED_RANSOM_BAIT_LOCATIONS");
 #endif
+    if (!mapping || !mapping[0]) {
+      if (edr_managed_bait_auto_discover_mapping(auto_mapping, sizeof(auto_mapping)) > 0) {
+        mapping = auto_mapping;
+      }
+    }
     agent->managed_bait_location_count = edr_managed_bait_locations_check(
         agent->managed_bait_locations, selection, mapping, state_path,
         agent->cfg.agent.tenant_id, agent->cfg.agent.endpoint_id, wall_ms);
+    {
+      const char *active_paths[EDR_BAIT_LOCATIONS_MAX];
+      size_t active_n = 0u;
+      for (size_t i = 0u; i < agent->managed_bait_location_count; ++i) {
+        if (agent->managed_bait_locations[i].resolved_path[0] &&
+            (strcmp(agent->managed_bait_locations[i].bait.status, "monitoring") == 0 ||
+             strcmp(agent->managed_bait_locations[i].bait.status, "modified") == 0 ||
+             strcmp(agent->managed_bait_locations[i].bait.status, "missing") == 0 ||
+             strcmp(agent->managed_bait_locations[i].bait.status, "replaced") == 0)) {
+          active_paths[active_n++] = agent->managed_bait_locations[i].resolved_path;
+        }
+      }
+      edr_managed_bait_register_canary_paths(active_paths, active_n);
+    }
 #ifdef _WIN32
     free(utf8_mapping);
 #endif
@@ -2208,9 +2234,15 @@ static void edr_agent_poll_managed_bait(EdrAgent *agent) {
         .last_mutation = "", .checked_at_ms = wall_ms};
   } else {
     agent->managed_bait_location_count = 0;
+    const char *single_path = getenv("EDR_MANAGED_RANSOM_BAIT_PATH");
     edr_agent_state_file_path(agent->config_path, "managed-ransom-bait.v1", state_path, sizeof(state_path));
-    edr_managed_ransom_bait_check(&agent->managed_bait, getenv("EDR_MANAGED_RANSOM_BAIT_PATH"), state_path,
+    edr_managed_ransom_bait_check(&agent->managed_bait, single_path, state_path,
                                 agent->cfg.agent.tenant_id, agent->cfg.agent.endpoint_id, wall_ms);
+    if (single_path && single_path[0] && strcmp(agent->managed_bait.status, "monitoring") == 0) {
+      edr_managed_bait_register_canary_paths(&single_path, 1u);
+    } else {
+      edr_managed_bait_register_canary_paths(NULL, 0u);
+    }
   }
   snprintf(agent->managed_bait_policy_hash, sizeof(agent->managed_bait_policy_hash), "%s", hash);
 #else

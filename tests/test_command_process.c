@@ -22,8 +22,10 @@ static int cancelled, cancel_during_os;
 static char ids[8][128], types[8][64], payloads[8][256];
 static EdrSoarCommandMeta metas[8];
 static int impact_mode = EDR_POLICY_MODE_ALERT;
+static const char *auto_contain_mode = "off";
 
 int edr_policy_v2_mode_for_category(const char *category) { (void)category; return impact_mode; }
+const char *edr_policy_v2_ransomware_auto_contain_mode(void) { return auto_contain_mode; }
 int edr_process_terminate_checked(uint32_t pid, uint64_t expected, uint32_t timeout, char *reason, size_t cap) {
   assert(pid == 7000u && expected == creation && timeout == 5000u);
   os_calls++;

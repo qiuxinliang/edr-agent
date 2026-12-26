@@ -280,6 +280,28 @@ function Get-FDWindowsArch {
   }
 }
 
+$Script:EdrServiceHardenedSddl = "D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCLCSWRPLOCRRC;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)"
+$Script:EdrServiceMaintenanceSddl = "D:(A;;GA;;;SY)(A;;GA;;;BA)"
+
+function Harden-AgentServiceDacl([string]$Name) {
+  try {
+    & sc.exe sdset $Name $Script:EdrServiceHardenedSddl | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+      Write-Host "Service DACL hardened: $Name"
+    } else {
+      Write-Warning ("Service DACL harden warning ($Name): exit=$LASTEXITCODE")
+    }
+  } catch {
+    Write-Warning ("Service DACL harden warning ($Name): " + $_.Exception.Message)
+  }
+}
+
+function Unlock-AgentServiceDaclForMaintenance([string]$Name) {
+  try {
+    & sc.exe sdset $Name $Script:EdrServiceMaintenanceSddl | Out-Null
+  } catch {}
+}
+
 function Register-AgentSafeBoot([string]$Name) {
   foreach ($mode in @("Minimal", "Network")) {
     $regPath = "HKLM:\SYSTEM\CurrentControlSet\Control\SafeBoot\$mode\$Name"
@@ -405,6 +427,7 @@ function Install-AgentService {
   $existing = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
   if ($existing) {
     Write-Host "Service $ServiceName already exists; refreshing configuration"
+    Unlock-AgentServiceDaclForMaintenance $ServiceName
     Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
     Invoke-ServiceControl -Arguments @(
       "config", $ServiceName,
@@ -418,6 +441,7 @@ function Install-AgentService {
       "actions=", "restart/60000/restart/60000",
       "reset=", "86400"
     )
+    Harden-AgentServiceDacl $ServiceName
     Register-AgentSafeBoot $ServiceName
     foreach ($taskName in @($ServiceName, "EdrAgent")) {
       try { Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue } catch {}
@@ -451,6 +475,7 @@ function Install-AgentService {
     "actions=", "restart/60000/restart/60000",
     "reset=", "86400"
   )
+  Harden-AgentServiceDacl $ServiceName
   Register-AgentSafeBoot $ServiceName
   foreach ($taskName in @($ServiceName, "EdrAgent")) {
     try { Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue } catch {}
@@ -472,6 +497,7 @@ function Uninstall-AgentService {
   foreach ($name in @($ServiceName, "EdrAgent")) {
     $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
     if ($svc) {
+      Unlock-AgentServiceDaclForMaintenance $name
       if ($svc.Status -ne "Stopped") {
         Stop-Service -Name $name -Force -ErrorAction SilentlyContinue
         Start-Sleep -Seconds 2

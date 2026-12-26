@@ -12,12 +12,25 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <tlhelp32.h>
+#elif defined(__linux__)
+#include <dirent.h>
 #endif
 
-int edr_ransom_auto_response_enabled(void) {
+static int auto_contain_is_kill_tree(void) {
+  const char *m = edr_policy_v2_ransomware_auto_contain_mode();
+  return m && (strcmp(m, "kill_tree") == 0 || strcmp(m, "kill_tree_isolate") == 0);
+}
+
+static int auto_contain_is_isolate(void) {
   const char *value = getenv("EDR_RANSOM_AUTO_ISOLATE");
+  const char *m = edr_policy_v2_ransomware_auto_contain_mode();
   return (value && strcmp(value, "1") == 0) ||
+         (m && strcmp(m, "kill_tree_isolate") == 0) ||
          edr_policy_v2_mode_for_category("impact") == EDR_POLICY_MODE_BLOCK;
+}
+
+int edr_ransom_auto_response_enabled(void) {
+  return auto_contain_is_isolate() || auto_contain_is_kill_tree();
 }
 
 static int auto_terminate_enabled(void) {
@@ -157,6 +170,67 @@ static size_t discover_windows_tree(uint32_t root_pid, uint64_t root_creation,
   }
   return count;
 }
+#elif defined(__linux__)
+static size_t discover_linux_tree(uint32_t root_pid, uint64_t root_creation,
+                                  EdrProcessTreeNodeSpec *nodes, size_t count, size_t max_nodes) {
+  DIR *dir = opendir("/proc");
+  if (!dir) return count;
+  typedef struct {
+    uint32_t pid;
+    uint32_t ppid;
+    uint64_t creation;
+  } ProcEntry;
+  ProcEntry entries[512];
+  size_t n_entries = 0u;
+  struct dirent *de;
+  while ((de = readdir(dir)) != NULL && n_entries < 512u) {
+    char *end = NULL;
+    long p = strtol(de->d_name, &end, 10);
+    if (!end || *end != '\0' || p <= 1L) continue;
+    char stat_path[64];
+    snprintf(stat_path, sizeof(stat_path), "/proc/%ld/stat", p);
+    FILE *fp = fopen(stat_path, "r");
+    if (!fp) continue;
+    char buf[512];
+    size_t got = fread(buf, 1, sizeof(buf) - 1u, fp);
+    fclose(fp);
+    if (got == 0u) continue;
+    buf[got] = '\0';
+    char *rp = strrchr(buf, ')');
+    if (!rp || rp[1] != ' ') continue;
+    char *tok = rp + 2;
+    /* field 3 = state, 4 = ppid, 22 = starttime */
+    unsigned field = 3u;
+    uint32_t ppid = 0u;
+    uint64_t starttime = 0u;
+    char *save = NULL;
+    for (char *part = strtok_r(tok, " ", &save); part && field <= 22u;
+         part = strtok_r(NULL, " ", &save), field++) {
+      if (field == 4u) ppid = (uint32_t)strtoul(part, NULL, 10);
+      else if (field == 22u) starttime = strtoull(part, NULL, 10);
+    }
+    if (ppid > 0u) {
+      entries[n_entries].pid = (uint32_t)p;
+      entries[n_entries].ppid = ppid;
+      entries[n_entries].creation = starttime;
+      n_entries++;
+    }
+  }
+  closedir(dir);
+
+  size_t scan_idx = 0u;
+  while (scan_idx < count && count < max_nodes) {
+    uint32_t cur_pid = nodes[scan_idx].pid;
+    uint64_t cur_ctime = nodes[scan_idx].process_creation_filetime_100ns;
+    for (size_t i = 0u; i < n_entries && count < max_nodes; i++) {
+      if (entries[i].ppid == cur_pid && entries[i].creation >= cur_ctime && entries[i].creation >= root_creation) {
+        count = append_tree_node_unique(nodes, count, max_nodes, entries[i].pid, entries[i].creation);
+      }
+    }
+    scan_idx++;
+  }
+  return count;
+}
 #endif
 
 static EdrCommandExecutionStatus tree_result(const char *id, const EdrSoarCommandMeta *meta,
@@ -234,6 +308,14 @@ EdrCommandExecutionStatus edr_command_kill_process_tree(const char *id,
     return tree_result(id, meta, root_pid, root_creation, 0u, 0u, 0u,
                        EdrCmdExecRejected, 1, "policy_disabled");
   }
+  {
+    int automatic = meta && strcmp(meta->initiated_by, "agent_auto") == 0 &&
+        id && strncmp(id, "auto-ransom-", 12u) == 0;
+    if (automatic && !auto_contain_is_kill_tree()) {
+      return tree_result(id, meta, root_pid, root_creation, 0u, 0u, 0u,
+                         EdrCmdExecRejected, 1, "policy_disabled");
+    }
+  }
   if (root_pid <= 4u || !edr_command_kill_pid_allowed((long)root_pid)) {
     return tree_result(id, meta, root_pid, root_creation, 0u, 0u, 1u,
                        EdrCmdExecRejected, 7, "protected_or_disallowed_process");
@@ -250,6 +332,10 @@ EdrCommandExecutionStatus edr_command_kill_process_tree(const char *id,
 #ifdef _WIN32
   else {
     node_count = discover_windows_tree(root_pid, root_creation, nodes, node_count, max_nodes);
+  }
+#elif defined(__linux__)
+  else {
+    node_count = discover_linux_tree(root_pid, root_creation, nodes, node_count, max_nodes);
   }
 #endif
 
@@ -309,7 +395,14 @@ void edr_isolate_auto_from_ransom_alarm(const EdrBehaviorRecord *record) {
    * a live PID lookup that could silently bind to a replacement process. */
   uint64_t identity = creation ? creation : (uint64_t)record->event_time_ns;
   char id[128], payload[128];
-  if (auto_terminate_enabled() && record->pid > 4u) {
+  if (auto_contain_is_kill_tree() && record->pid > 4u) {
+    snprintf(id, sizeof(id), "auto-ransom-%u-%llu-terminate", (unsigned)record->pid, (unsigned long long)identity);
+    snprintf(meta.idempotency_key, sizeof(meta.idempotency_key), "%s", id);
+    snprintf(meta.playbook_step_id, sizeof(meta.playbook_step_id), "%s", "terminate");
+    snprintf(payload, sizeof(payload), "{\"pid\":%u,\"process_creation_filetime_100ns\":\"%llu\"}",
+        (unsigned)record->pid, (unsigned long long)creation);
+    edr_command_on_internal_envelope(id, "kill_process_tree", (const uint8_t *)payload, strlen(payload), &meta);
+  } else if (auto_terminate_enabled() && record->pid > 4u) {
     snprintf(id, sizeof(id), "auto-ransom-%u-%llu-terminate", (unsigned)record->pid, (unsigned long long)identity);
     snprintf(meta.idempotency_key, sizeof(meta.idempotency_key), "%s", id);
     snprintf(meta.playbook_step_id, sizeof(meta.playbook_step_id), "%s", "terminate");
@@ -319,8 +412,10 @@ void edr_isolate_auto_from_ransom_alarm(const EdrBehaviorRecord *record) {
         (unsigned)record->pid, (unsigned long long)creation);
     edr_command_on_internal_envelope(id, "kill_process", (const uint8_t *)payload, strlen(payload), &meta);
   }
-  snprintf(id, sizeof(id), "auto-ransom-%u-%llu-isolate", (unsigned)record->pid, (unsigned long long)identity);
-  snprintf(meta.idempotency_key, sizeof(meta.idempotency_key), "%s", id);
-  snprintf(meta.playbook_step_id, sizeof(meta.playbook_step_id), "%s", "isolate");
-  edr_command_on_internal_envelope(id, "isolate_host", (const uint8_t *)"{}", 2u, &meta);
+  if (auto_contain_is_isolate()) {
+    snprintf(id, sizeof(id), "auto-ransom-%u-%llu-isolate", (unsigned)record->pid, (unsigned long long)identity);
+    snprintf(meta.idempotency_key, sizeof(meta.idempotency_key), "%s", id);
+    snprintf(meta.playbook_step_id, sizeof(meta.playbook_step_id), "%s", "isolate");
+    edr_command_on_internal_envelope(id, "isolate_host", (const uint8_t *)"{}", 2u, &meta);
+  }
 }

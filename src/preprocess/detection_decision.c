@@ -7,6 +7,7 @@
 
 #include "edr/detection_decision.h"
 #include "edr/detection_profile.h"
+#include "edr/loldrivers_db.h"
 #include "edr/policy_v2.h"
 #include "cJSON.h"
 
@@ -704,22 +705,31 @@ static int has_byovd_service_driver_indicator(const EdrBehaviorRecord *r) {
   if (!r || (r->type != EDR_EVENT_SERVICE_CREATE && r->type != EDR_EVENT_DRIVER_LOAD)) {
     return 0;
   }
-  static const char *const known_drivers[] = {
-      "rwdrv.sys", "hlpdrv.sys", "poisonx.sys", "throttlestop.sys", "k7rkscan.sys",
-      "bdapiutil.sys", "ene.sys", "eneio64.sys", "tfsysmon.sys", "rtcore64.sys",
-      "dbutil_2_3.sys", "gdrv.sys", "iqvw64e.sys", "aswarpot.sys", "mhyprot2.sys",
-      "procexp152.sys", "truesight.sys", "amsdk.sys", "wamsdk.sys", "wsftprm.sys",
-      "nseckrnl.sys", "gamedriverx64.sys", "viragt64.sys", "zam64.sys", "zamguard.sys",
-      "kavg.sys", "atszio.sys", "winio.sys", "speedfan.sys", "asrdrv.sys", "procexp15",
-  };
-  const char *fields[] = {r->file_path, r->process_name, r->cmdline, r->script_snippet};
+  char drv_sha256[80] = {0};
+  char drv_signer[256] = {0};
+  char match_basis[32] = {0};
+  if (r->operation_evidence[0]) {
+    (void)detail_value(r->operation_evidence, "sha256", drv_sha256, sizeof(drv_sha256));
+    (void)detail_value(r->operation_evidence, "signer", drv_signer, sizeof(drv_signer));
+  }
+  if (!drv_sha256[0] && r->script_snippet[0]) {
+    (void)detail_value(r->script_snippet, "sha256", drv_sha256, sizeof(drv_sha256));
+  }
+  if (!drv_signer[0] && r->script_snippet[0]) {
+    (void)detail_value(r->script_snippet, "signer", drv_signer, sizeof(drv_signer));
+  }
+  if (edr_loldrivers_match_record(drv_sha256, r->file_path, drv_signer, match_basis, sizeof(match_basis))) {
+    return 1;
+  }
+  const char *fields[] = {r->process_name, r->cmdline, r->script_snippet};
   for (size_t fi = 0; fi < sizeof(fields) / sizeof(fields[0]); fi++) {
     const char *s = fields[fi];
     if (!s || !s[0]) continue;
-    for (size_t di = 0; di < sizeof(known_drivers) / sizeof(known_drivers[0]); di++) {
-      if (has_ci(s, known_drivers[di])) {
-        return 1;
-      }
+    if (edr_loldrivers_match_text(s, match_basis, sizeof(match_basis))) {
+      return 1;
+    }
+    if (has_ci(s, "procexp15")) {
+      return 1;
     }
   }
   int is_kernel_driver = (r->type == EDR_EVENT_DRIVER_LOAD);

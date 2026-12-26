@@ -24,6 +24,7 @@ static volatile int s_ransomware_vss = 1;
 static volatile int s_ransomware_spread = 1;
 static volatile int s_ransomware_honey = 1;
 static volatile int s_ransomware_forensic = 1;
+static char s_ransomware_auto_contain_mode[32] = "off";
 
 static int contains_ci(const char *haystack, const char *needle) {
   size_t n;
@@ -75,6 +76,12 @@ void edr_policy_v2_configure(const EdrConfig *cfg) {
   s_ransomware_spread = cfg->policy_v2.ransomware_spread ? 1 : 0;
   s_ransomware_honey = cfg->policy_v2.ransomware_honey ? 1 : 0;
   s_ransomware_forensic = cfg->policy_v2.ransomware_forensic ? 1 : 0;
+  if (strcmp(cfg->policy_v2.ransomware_auto_contain_mode, "kill_tree") == 0 ||
+      strcmp(cfg->policy_v2.ransomware_auto_contain_mode, "kill_tree_isolate") == 0) {
+    strcpy(s_ransomware_auto_contain_mode, cfg->policy_v2.ransomware_auto_contain_mode);
+  } else {
+    strcpy(s_ransomware_auto_contain_mode, "off");
+  }
 }
 
 int edr_policy_v2_apply_remote(EdrConfig *current, const EdrConfig *remote) {
@@ -110,4 +117,8 @@ int edr_policy_v2_ransomware_enabled(const char *control) {
   if (strcmp(control, "honey") == 0) return s_ransomware_honey;
   if (strcmp(control, "forensic") == 0) return s_ransomware_forensic;
   return 0;
+}
+
+const char *edr_policy_v2_ransomware_auto_contain_mode(void) {
+  return s_ransomware_auto_contain_mode;
 }
