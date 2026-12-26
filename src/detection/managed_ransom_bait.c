@@ -13,6 +13,7 @@
 #include <windows.h>
 #include <io.h>
 #else
+#include <fcntl.h>
 #include <pthread.h>
 #include <unistd.h>
 #endif
@@ -364,6 +365,83 @@ static int dir_is_writable(const char *dir) {
 #endif
 }
 
+#ifndef _WIN32
+static int linux_scope_safe_for_bait(const char *dir) {
+  if (!dir || dir[0] != '/' || dir[1] == '\0') return 0;
+  size_t n = strlen(dir);
+  if (n >= 512u || dir[n - 1u] == '/' || strstr(dir, "//") || strstr(dir, "/./") || strstr(dir, "/../"))
+    return 0;
+  if (n >= 3u && strcmp(dir + n - 3u, "/..") == 0) return 0;
+  static const char *const k_excluded[] = {
+      "/proc", "/sys", "/dev", "/run", "/etc", "/boot", "/usr", "/bin", "/sbin",
+      "/lib", "/lib64", "/var/lib/mysql", "/var/lib/postgresql", "/var/lib/clickhouse",
+      "/var/lib/kafka", "/var/lib/neo4j", "/var/lib/minio", "/var/lib/docker",
+      "/var/lib/containerd",
+  };
+  for (size_t i = 0u; i < sizeof(k_excluded) / sizeof(k_excluded[0]); ++i) {
+    size_t elen = strlen(k_excluded[i]);
+    if (strcmp(dir, k_excluded[i]) == 0 ||
+        (strncmp(dir, k_excluded[i], elen) == 0 && dir[elen] == '/')) {
+      return 0;
+    }
+  }
+  struct stat st;
+  if (lstat(dir, &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) return 0;
+  return access(dir, W_OK) == 0;
+}
+
+static size_t discover_linux_data_mount_dirs(char dirs[][512], size_t max_dirs) {
+  size_t count = 0u;
+  if (!dirs || max_dirs == 0u) return 0u;
+  const char *env_scopes = getenv("EDR_EBPF_WRITER_SCOPES");
+  const int has_override = (env_scopes && env_scopes[0] != '\0');
+  const char *scopes_path = has_override ? env_scopes : "/etc/edr-agent/file-write.scopes";
+  int fd = open(scopes_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd >= 0) {
+    struct stat st;
+    int trusted = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+                  (st.st_mode & (S_IWGRP | S_IWOTH)) == 0 &&
+                  (st.st_uid == 0 || (has_override && st.st_uid == geteuid())) &&
+                  st.st_size > 0 && st.st_size <= 8192;
+    if (trusted) {
+      char buf[8193];
+      ssize_t got = read(fd, buf, (size_t)st.st_size);
+      close(fd);
+      if (got > 0 && memchr(buf, 0, (size_t)got) == NULL) {
+        buf[got] = '\0';
+        char *save = NULL;
+        for (char *line = strtok_r(buf, "\n", &save); line && count < max_dirs;
+             line = strtok_r(NULL, "\n", &save)) {
+          size_t len = strlen(line);
+          while (len > 0 && (line[len - 1u] == '\r' || line[len - 1u] == ' ' || line[len - 1u] == '\t')) {
+            line[--len] = '\0';
+          }
+          if (!linux_scope_safe_for_bait(line)) continue;
+          int dup = 0;
+          for (size_t i = 0u; i < count; ++i) {
+            if (strcmp(dirs[i], line) == 0) { dup = 1; break; }
+          }
+          if (!dup) snprintf(dirs[count++], 512u, "%s", line);
+        }
+        if (count > 0u) return count;
+      }
+    } else {
+      close(fd);
+    }
+  }
+  static const char *const k_fallbacks[] = {
+      "/data", "/data1", "/data2", "/data3", "/data4",
+      "/data5", "/data6", "/data7", "/data8", "/data9",
+  };
+  for (size_t i = 0u; i < sizeof(k_fallbacks) / sizeof(k_fallbacks[0]) && count < max_dirs; ++i) {
+    if (linux_scope_safe_for_bait(k_fallbacks[i])) {
+      snprintf(dirs[count++], 512u, "%s", k_fallbacks[i]);
+    }
+  }
+  return count;
+}
+#endif
+
 int edr_managed_bait_auto_discover_mapping(char *out, size_t out_cap) {
   if (!out || out_cap == 0u) return 0;
   out[0] = '\0';
@@ -605,6 +683,9 @@ static void check_bait(EdrManagedRansomBait *result, const char *path, const cha
       FILE *file = edr_forensic_path_file(target, "wbx");
       if (!file || !finish_write(file, fwrite(expected_buf, 1, expected_len, file) ==
                                  expected_len) ||
+#ifndef _WIN32
+          (chmod(target_path, 0644) != 0 && 0) ||
+#endif
           edr_forensic_path_sync_parent(target) != 0 ||
           inspect_bait(target, expected_buf, expected_len, track_identity ? file_id : NULL) != BAIT_INTACT) {
         free(expected_buf);
@@ -700,10 +781,75 @@ size_t edr_managed_bait_locations_check(EdrManagedBaitLocation results[EDR_BAIT_
                                        const char *selection, const char *local_mapping,
                                        const char *state_prefix,
                                        const char *tenant_id, const char *endpoint_id, uint64_t now_ms) {
-  const size_t count = parse_selection(results, selection);
+  size_t count = parse_selection(results, selection);
   if (!count) return 0;
   char paths[EDR_BAIT_LOCATIONS_MAX][1024] = {{0}};
   const int valid = selected_paths(local_mapping, results, count, paths);
+#ifndef _WIN32
+  if (valid) {
+    int dm_idx = -1;
+    for (size_t i = 0; i < count; ++i) {
+      if (strcmp(results[i].id, "data_mounts") == 0 && !paths[i][0]) {
+        dm_idx = (int)i;
+        break;
+      }
+    }
+    if (dm_idx >= 0) {
+      static const char *const k_names[4] = {
+          "!00_Finance_Summary.xlsx",
+          "!00_Contract_Archive.docx",
+          "!00_Audit_Report.pdf",
+          "!00_Shared_Ledger.xlsx",
+      };
+      char covered_dirs[EDR_BAIT_LOCATIONS_MAX][512];
+      size_t covered_n = 0u;
+      for (size_t i = 0; i < count; ++i) {
+        if (!paths[i][0]) continue;
+        const char *sl = strrchr(paths[i], '/');
+        if (sl && sl > paths[i] && (size_t)(sl - paths[i]) < sizeof(covered_dirs[0])) {
+          size_t dlen = (size_t)(sl - paths[i]);
+          memcpy(covered_dirs[covered_n], paths[i], dlen);
+          covered_dirs[covered_n++][dlen] = '\0';
+        }
+      }
+      char auto_dirs[EDR_BAIT_LOCATIONS_MAX][512];
+      size_t auto_n = discover_linux_data_mount_dirs(auto_dirs, EDR_BAIT_LOCATIONS_MAX);
+      char new_ids[EDR_BAIT_LOCATIONS_MAX][EDR_BAIT_LOCATION_ID_MAX + 1u];
+      char new_paths[EDR_BAIT_LOCATIONS_MAX][1024];
+      size_t new_n = 0u;
+      for (size_t i = 0; i < count; ++i) {
+        if ((int)i == dm_idx) continue;
+        snprintf(new_ids[new_n], sizeof(new_ids[new_n]), "%s", results[i].id);
+        snprintf(new_paths[new_n], sizeof(new_paths[new_n]), "%s", paths[i]);
+        new_n++;
+      }
+      size_t added = 0u;
+      for (size_t d = 0; d < auto_n && new_n < EDR_BAIT_LOCATIONS_MAX; ++d) {
+        int dup = 0;
+        for (size_t c = 0; c < covered_n; ++c) {
+          if (strcmp(covered_dirs[c], auto_dirs[d]) == 0) { dup = 1; break; }
+        }
+        if (dup) continue;
+        snprintf(new_ids[new_n], sizeof(new_ids[new_n]), "data_mount_%zu", added);
+        int pn = snprintf(new_paths[new_n], sizeof(new_paths[new_n]), "%s/%s",
+                          auto_dirs[d], k_names[added % 4u]);
+        if (pn > 0 && (size_t)pn < sizeof(new_paths[new_n])) {
+          new_n++;
+          added++;
+        }
+      }
+      if (added > 0u) {
+        memset(results, 0, sizeof(EdrManagedBaitLocation) * EDR_BAIT_LOCATIONS_MAX);
+        memset(paths, 0, sizeof(paths));
+        count = new_n;
+        for (size_t i = 0; i < count; ++i) {
+          snprintf(results[i].id, sizeof(results[i].id), "%s", new_ids[i]);
+          snprintf(paths[i], sizeof(paths[i]), "%s", new_paths[i]);
+        }
+      }
+    }
+  }
+#endif
   for (size_t i = 0; i < count; ++i) {
     char state_path[1024];
     int len = snprintf(state_path, sizeof(state_path), "%s.%s.v2", state_prefix, results[i].id);
@@ -720,4 +866,53 @@ size_t edr_managed_bait_locations_check(EdrManagedBaitLocation results[EDR_BAIT_
     check_bait(&results[i].bait, paths[i], state_path, tenant_id, endpoint_id, now_ms, 1);
   }
   return count;
+}
+
+size_t edr_managed_bait_cleanup_locations(const EdrManagedBaitLocation *locations,
+                                          size_t count,
+                                          const char *state_prefix,
+                                          const char *tenant_id,
+                                          const char *endpoint_id) {
+  if (!locations || !count || !state_prefix || !state_prefix[0] || !tenant_id || !endpoint_id) return 0u;
+  size_t cleaned = 0u;
+  for (size_t i = 0u; i < count; ++i) {
+    if (!locations[i].id[0] || !locations[i].resolved_path[0]) continue;
+    char state_path[1024];
+    int slen = snprintf(state_path, sizeof(state_path), "%s.%s.v2", state_prefix, locations[i].id);
+    if (slen <= 0 || (size_t)slen >= sizeof(state_path)) continue;
+    EdrForensicPath *target = NULL, *receipt = NULL;
+    if (!local_absolute_path(locations[i].resolved_path) ||
+        edr_forensic_path_acquire(locations[i].resolved_path, 0, &target) != 0) {
+      continue;
+    }
+    if (edr_forensic_path_acquire(state_path, 0, &receipt) != 0) {
+      edr_forensic_path_release(target);
+      continue;
+    }
+    const char *target_path = edr_forensic_path_text(target);
+    char expected_id[65], identity[1400];
+    int id_len = snprintf(identity, sizeof(identity), "%s%c%s%c%s", tenant_id, 0, endpoint_id, 0, target_path);
+    BaitState state = {0};
+    uint8_t *expected_buf = NULL;
+    size_t expected_len = 0u;
+    char live_file_id[65] = "";
+    if (id_len > 0 && (size_t)id_len < sizeof(identity) &&
+        edr_sha256_hex((const uint8_t *)identity, (size_t)id_len, expected_id) == 0 &&
+        read_state(receipt, &state, 1) == 0 &&
+        strcmp(expected_id, state.bait_id) == 0 &&
+        edr_managed_bait_build_template(target_path, &expected_buf, &expected_len) == 0) {
+      int observed = inspect_bait(target, expected_buf, expected_len, live_file_id);
+      if (observed == BAIT_INTACT && strcmp(live_file_id, state.file_id) == 0) {
+        if (edr_forensic_path_remove_temp(target) == 0) {
+          (void)edr_forensic_path_remove_temp(receipt);
+          (void)edr_forensic_path_sync_parent(target);
+          cleaned++;
+        }
+      }
+    }
+    free(expected_buf);
+    edr_forensic_path_release(receipt);
+    edr_forensic_path_release(target);
+  }
+  return cleaned;
 }

@@ -4,8 +4,8 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define EDR_BAIT_LOCATIONS_MAX 4u
-#define EDR_BAIT_LOCAL_MAPPINGS_MAX 16u
+#define EDR_BAIT_LOCATIONS_MAX 16u
+#define EDR_BAIT_LOCAL_MAPPINGS_MAX 32u
 #define EDR_BAIT_LOCATION_ID_MAX 32u
 #define EDR_BAIT_LOCATIONS_CAP (EDR_BAIT_LOCATIONS_MAX * (EDR_BAIT_LOCATION_ID_MAX + 1u))
 #define EDR_BAIT_INTERVAL_MIN_S 5u
@@ -72,5 +72,14 @@ size_t edr_managed_bait_locations_check(EdrManagedBaitLocation results[EDR_BAIT_
                                        const char *selection, const char *local_mapping,
                                        const char *state_prefix,
                                        const char *tenant_id, const char *endpoint_id, uint64_t now_ms);
+
+/* Safely remove intact self-owned bait files and their .v2 state receipts
+ * when ransomware_managed_bait is disabled. Modified/replaced files are
+ * never deleted (preserving forensic evidence and user files). */
+size_t edr_managed_bait_cleanup_locations(const EdrManagedBaitLocation *locations,
+                                          size_t count,
+                                          const char *state_prefix,
+                                          const char *tenant_id,
+                                          const char *endpoint_id);
 
 #endif

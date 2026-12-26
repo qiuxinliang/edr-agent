@@ -18,6 +18,11 @@
 #include <stdatomic.h>
 #include <string.h>
 #include <time.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 #ifndef ATOMIC_VAR_INIT
 #define ATOMIC_VAR_INIT(value) (value)
@@ -1445,6 +1450,15 @@ void edr_behavior_enrich_file_activity(EdrBehaviorRecord *r) {
   int old_canary = !canary && honey_enabled && rename_qualified && r->type == EDR_EVENT_FILE_RENAME &&
       is_ransom_canary_path(r->file_old_path);
   canary |= old_canary;
+#ifdef _WIN32
+  if (canary && r->pid > 0u && r->pid == (uint32_t)GetCurrentProcessId()) {
+    canary = 0;
+  }
+#else
+  if (canary && r->pid > 0u && r->pid == (uint32_t)getpid()) {
+    canary = 0;
+  }
+#endif
   if (canary) {
     const char *target = old_canary ? r->file_old_path : r->file_path;
     if (r->linux_audit_mutation && r->pid && target[0] == '/' &&

@@ -2212,6 +2212,13 @@ static void edr_agent_poll_managed_bait(EdrAgent *agent) {
            strcmp(agent->cfg.agent.endpoint_id, "auto") == 0)
     inactive = "policy_pending";
   if (inactive) {
+    if (strcmp(inactive, "disabled") == 0 && agent->managed_bait_location_count > 0 && agent->config_path) {
+      char cleanup_state[1024];
+      edr_agent_state_file_path(agent->config_path, "managed-ransom-bait", cleanup_state, sizeof(cleanup_state));
+      (void)edr_managed_bait_cleanup_locations(agent->managed_bait_locations, agent->managed_bait_location_count,
+                                               cleanup_state, agent->cfg.agent.tenant_id,
+                                               agent->cfg.agent.endpoint_id);
+    }
     agent->managed_bait = (EdrManagedRansomBait){.status = inactive, .last_mutation = ""};
     agent->managed_bait_location_count = 0;
     agent->managed_bait_last_check_ns = 0;

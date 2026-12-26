@@ -227,6 +227,65 @@ int main(void) {
       assert(strstr(auto_map, "!00_") != NULL);
     }
   }
+#ifndef _WIN32
+  /* Linux data_mounts expansion from file-write.scopes + DB dir exclusion + safe cleanup. */
+  {
+    char dm_root[800], d1[840], d2[840], d3[840], ddup[840], state_dir[840], state_prefix[880], scopes_file[840], proj_map[1024];
+    snprintf(dm_root, sizeof(dm_root), "%s/dm_test", root);
+    snprintf(d1, sizeof(d1), "%s/data1", dm_root);
+    snprintf(d2, sizeof(d2), "%s/data2", dm_root);
+    snprintf(d3, sizeof(d3), "%s/data3", dm_root);
+    snprintf(ddup, sizeof(ddup), "%s/srv", dm_root);
+    snprintf(state_dir, sizeof(state_dir), "%s/state", dm_root);
+    snprintf(state_prefix, sizeof(state_prefix), "%s/bait", state_dir);
+    snprintf(scopes_file, sizeof(scopes_file), "%s/file-write.scopes", dm_root);
+    assert(test_mkdir(dm_root) == 0 && test_mkdir(d1) == 0 && test_mkdir(d2) == 0 &&
+           test_mkdir(d3) == 0 && test_mkdir(ddup) == 0 && test_mkdir(state_dir) == 0);
+    FILE *sf = fopen(scopes_file, "wb");
+    assert(sf);
+    fprintf(sf, "%s\n%s\n%s\n%s\n/var/lib/mysql\n", d1, d2, d3, ddup);
+    fclose(sf);
+    assert(chmod(scopes_file, 0600) == 0);
+    assert(setenv("EDR_EBPF_WRITER_SCOPES", scopes_file, 1) == 0);
+    snprintf(proj_map, sizeof(proj_map), "projects=%s/!00_Audit_Report.pdf", ddup);
+    EdrManagedBaitLocation locs[EDR_BAIT_LOCATIONS_MAX];
+    memset(locs, 0, sizeof(locs));
+    size_t n = edr_managed_bait_locations_check(locs, "projects,data_mounts", proj_map,
+                                                state_prefix, "t1", "ep1", 50000);
+    /* Expect 1 explicit projects + 3 expanded data_mount_0..2 (ddup skipped, /var/lib/mysql excluded). */
+    assert(n == 4u);
+    const char *active[EDR_BAIT_LOCATIONS_MAX];
+    for (size_t i = 0; i < n; ++i) {
+      assert(strcmp(locs[i].bait.status, "monitoring") == 0);
+      assert(strstr(locs[i].resolved_path, "!00_") != NULL);
+      assert(strstr(locs[i].resolved_path, "/var/lib/mysql") == NULL);
+      active[i] = locs[i].resolved_path;
+    }
+    edr_managed_bait_register_canary_paths(active, n);
+    assert(edr_managed_bait_is_active_canary_path(locs[1].resolved_path) == 1);
+    assert(edr_managed_bait_is_active_canary_path(locs[2].resolved_path) == 1);
+    assert(edr_managed_bait_is_active_canary_path(locs[3].resolved_path) == 1);
+    edr_managed_bait_register_canary_paths(NULL, 0);
+
+    /* Tamper data_mount_0; cleanup must remove the 3 intact baits and preserve the modified one. */
+    write_contents(locs[1].resolved_path, "tampered by simulated ransomware");
+    size_t cleaned = edr_managed_bait_cleanup_locations(locs, n, state_prefix, "t1", "ep1");
+    assert(cleaned == 3u);
+    assert(access(locs[1].resolved_path, F_OK) == 0);
+    assert(access(locs[0].resolved_path, F_OK) != 0);
+    assert(access(locs[2].resolved_path, F_OK) != 0);
+    assert(access(locs[3].resolved_path, F_OK) != 0);
+    assert(remove(locs[1].resolved_path) == 0);
+    char tampered_state[1024];
+    snprintf(tampered_state, sizeof(tampered_state), "%s.%s.v2", state_prefix, locs[1].id);
+    assert(remove(tampered_state) == 0);
+    assert(remove(scopes_file) == 0);
+    assert(rmdir(state_dir) == 0 && rmdir(d1) == 0 && rmdir(d2) == 0 &&
+           rmdir(d3) == 0 && rmdir(ddup) == 0 && rmdir(dm_root) == 0);
+    unsetenv("EDR_EBPF_WRITER_SCOPES");
+    puts("PASS: Linux data_mounts expansion, DB exclusion, and safe policy-off cleanup");
+  }
+#endif
   assert(rmdir(root) == 0);
   puts("PASS: single and multiple placements, real file changes, same-byte replacement, backup read, durable receipts");
   puts("PASS: localized filename and bounded check cadence");
