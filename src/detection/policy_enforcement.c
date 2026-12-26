@@ -1,12 +1,20 @@
 #include "edr/policy_enforcement.h"
 
+#include "edr/command.h"
+#include "edr/linux_mount_policy.h"
 #include "edr/p0_source_only_contract.h"
 #include "edr/policy_v2.h"
 #include "edr/windows_file_identity.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__)
+#include <dirent.h>
+#include <signal.h>
+#include <unistd.h>
+#endif
 
 #ifdef EDR_P0_DIRECT_EMIT_TESTING
 static EdrPolicyEnforcementTestExecuteHook s_test_execute_hook;
@@ -243,6 +251,101 @@ void edr_policy_enforcement_execute(const EdrBehaviorRecord *record,
   CloseHandle(process);
   result->succeeded = 1;
   snprintf(result->message, sizeof(result->message), "%s", "process terminated");
+#elif defined(__linux__)
+  if (record->pid <= 1u || (pid_t)record->pid == getpid()) {
+    snprintf(result->message, sizeof(result->message), "%s", "event has no terminable process");
+    return;
+  }
+  if (edr_linux_protected_process_name(record->process_name) ||
+      edr_linux_protected_process_name(record->exe_path)) {
+    snprintf(result->action, sizeof(result->action), "%s", "protected");
+    snprintf(result->message, sizeof(result->message), "%s", "protected process denied");
+    return;
+  }
+  const char *expected_path = record->image_path_canonical[0]
+                                  ? record->image_path_canonical
+                                  : record->exe_path;
+  if ((!record->process_start_key && !record->process_creation_filetime_100ns) || !expected_path[0]) {
+    snprintf(result->action, sizeof(result->action), "%s", "identity_unavailable");
+    snprintf(result->message, sizeof(result->message), "%s", "process generation and exe path are required");
+    return;
+  }
+  char stat_path[64], exe_link[64], live_exe[512];
+  snprintf(stat_path, sizeof(stat_path), "/proc/%u/stat", (unsigned)record->pid);
+  FILE *sf = fopen(stat_path, "r");
+  if (!sf) {
+    snprintf(result->action, sizeof(result->action), "%s", "process_already_gone");
+    snprintf(result->message, sizeof(result->message), "%s", "target process no longer exists");
+    return;
+  }
+  char sbuf[512];
+  size_t sgot = fread(sbuf, 1, sizeof(sbuf) - 1u, sf);
+  fclose(sf);
+  sbuf[sgot] = '\0';
+  uint64_t live_ticks = 0u;
+  char *rp = strrchr(sbuf, ')');
+  if (rp && rp[1] == ' ') {
+    unsigned field = 3u;
+    char *save = NULL;
+    for (char *tok = strtok_r(rp + 2, " ", &save); tok && field <= 22u;
+         tok = strtok_r(NULL, " ", &save), field++) {
+      if (field == 22u) live_ticks = strtoull(tok, NULL, 10);
+    }
+  }
+  if (!live_ticks) {
+    snprintf(result->action, sizeof(result->action), "%s", "generation_unavailable");
+    snprintf(result->message, sizeof(result->message), "%s", "could not read live /proc starttime");
+    return;
+  }
+  if (record->process_start_key > 0u && record->process_start_key < 1000000000ULL &&
+      live_ticks != record->process_start_key) {
+    snprintf(result->action, sizeof(result->action), "%s", "generation_mismatch");
+    snprintf(result->message, sizeof(result->message), "%s", "live starttime does not match event");
+    return;
+  }
+  snprintf(exe_link, sizeof(exe_link), "/proc/%u/exe", (unsigned)record->pid);
+  ssize_t elen = readlink(exe_link, live_exe, sizeof(live_exe) - 1u);
+  if (elen <= 0) {
+    snprintf(result->action, sizeof(result->action), "%s", "identity_unavailable");
+    snprintf(result->message, sizeof(result->message), "%s", "could not verify live /proc/exe");
+    return;
+  }
+  live_exe[elen] = '\0';
+  const char *del_suffix = " (deleted)";
+  size_t dlen = strlen(del_suffix);
+  if ((size_t)elen > dlen && strcmp(live_exe + elen - dlen, del_suffix) == 0) {
+    live_exe[elen - dlen] = '\0';
+  }
+  if (strcmp(live_exe, expected_path) != 0) {
+    snprintf(result->action, sizeof(result->action), "%s", "identity_mismatch");
+    snprintf(result->message, sizeof(result->message), "%s", "live exe path does not match event");
+    return;
+  }
+  result->attempted = 1;
+  snprintf(result->action, sizeof(result->action), "%s", "terminate_process");
+  if (kill((pid_t)record->pid, SIGKILL) != 0) {
+    result->error_code = (uint32_t)errno;
+    snprintf(result->message, sizeof(result->message), "kill failed: errno=%d", errno);
+    return;
+  }
+  int exited = 0;
+  for (int i = 0; i < 30; ++i) {
+    if (kill((pid_t)record->pid, 0) == -1 && errno == ESRCH) {
+      exited = 1;
+      break;
+    }
+    usleep(50000);
+  }
+  if (!exited) {
+    snprintf(result->action, sizeof(result->action), "%s", "terminate_unconfirmed");
+    snprintf(result->message, sizeof(result->message), "%s", "process exit was not confirmed");
+    return;
+  }
+  result->succeeded = 1;
+  snprintf(result->message, sizeof(result->message), "%s", "process terminated");
+  if (strcmp(edr_policy_v2_ransomware_auto_contain_mode(), "kill_tree_isolate") == 0) {
+    edr_isolate_auto_from_ransom_alarm(record);
+  }
 #else
   (void)record;
   snprintf(result->action, sizeof(result->action), "%s", "unsupported_platform");

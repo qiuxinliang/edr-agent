@@ -216,6 +216,12 @@ target_include_directories(test_outbound_exfil_tracker PRIVATE ${CMAKE_SOURCE_DI
 edr_apply_test_warnings(test_outbound_exfil_tracker)
 add_test(NAME outbound_exfil_tracker COMMAND test_outbound_exfil_tracker)
 
+add_executable(test_policy_enforcement_linux
+  ${CMAKE_CURRENT_SOURCE_DIR}/test_policy_enforcement_linux.c)
+target_include_directories(test_policy_enforcement_linux PRIVATE ${CMAKE_SOURCE_DIR}/include)
+edr_apply_test_warnings(test_policy_enforcement_linux)
+add_test(NAME policy_enforcement_linux COMMAND test_policy_enforcement_linux)
+
 add_executable(test_response_forensic_paths
   ${CMAKE_CURRENT_SOURCE_DIR}/test_response_forensic_paths.c
   ${CMAKE_SOURCE_DIR}/src/response/response_utils.c

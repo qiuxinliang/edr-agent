@@ -550,6 +550,32 @@ fi
 if [[ "$preserve_ebpf_assets" == 0 && -f "${ROOT}/edr_linux_fanotify_writer" ]]; then
   install -m 0755 "${ROOT}/edr_linux_fanotify_writer" "${LIB_DIR}/edr_linux_fanotify_writer"
 fi
+if [[ "${EDR_AUDIT_AUTODETECT_DATA_MOUNTS:-0}" == "1" || -n "${EDR_AUDIT_DATA_DIRS:-}" ]]; then
+  install -m 0755 -d "${ETC_DIR}"
+  scopes_tmp="$(mktemp "${ETC_DIR}/file_write_scopes.txt.XXXXXX")"
+  : > "$scopes_tmp"
+  if [[ -n "${EDR_AUDIT_DATA_DIRS:-}" ]]; then
+    IFS=: read -ra _fw_dirs <<< "$EDR_AUDIT_DATA_DIRS"
+    for _p in "${_fw_dirs[@]}"; do
+      if [[ -d "$_p" && "$_p" != / && "$(readlink -f -- "$_p")" == "$_p" ]]; then
+        printf '%s\n' "$_p" >> "$scopes_tmp"
+      fi
+    done
+  fi
+  if [[ "${EDR_AUDIT_AUTODETECT_DATA_MOUNTS:-0}" == "1" ]]; then
+    for _p in /data /srv /var/backups /var/lib/mysql /var/lib/postgresql; do
+      if [[ -d "$_p" && "$(readlink -f -- "$_p")" == "$_p" ]]; then
+        grep -qxF "$_p" "$scopes_tmp" || printf '%s\n' "$_p" >> "$scopes_tmp"
+      fi
+    done
+  fi
+  if [[ -s "$scopes_tmp" ]]; then
+    chmod 0644 "$scopes_tmp"
+    mv "$scopes_tmp" "${ETC_DIR}/file_write_scopes.txt"
+  else
+    rm -f "$scopes_tmp"
+  fi
+fi
 for asset in forensic_collector forensic_collector_builtin velociraptor; do
   if [[ -f "${ROOT}/collector/${asset}" ]]; then
     install -m 0755 "${ROOT}/collector/${asset}" "${COLLECTOR_DIR}/${asset}"
