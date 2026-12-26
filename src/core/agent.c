@@ -1993,7 +1993,7 @@ static int edr_agent_capability_manifest_json(const EdrAgent *agent,
            windows_native ? "healthy" : "unavailable",
            agent && agent->cfg.policy_v2.ransomware_behavior ? "true" : "false",
            agent && agent->cfg.policy_v2.ransomware_mass_write ? "true" : "false",
-           windows_native && agent && agent->cfg.policy_v2.ransomware_vss ? "true" : "false",
+           inventory_native && agent && agent->cfg.policy_v2.ransomware_vss ? "true" : "false",
            agent && agent->cfg.policy_v2.ransomware_spread ? "true" : "false",
            agent && agent->cfg.policy_v2.ransomware_honey ? "true" : "false",
            agent && agent->cfg.policy_v2.ransomware_forensic ? "true" : "false",
@@ -2441,6 +2441,101 @@ static void edr_agent_linux_collectors_json(const EdrAgent *agent, const EdrColl
       (unsigned long long)health->ebpf_session_events, ebpf_reason);
   if (n < 0 || (size_t)n >= capacity) out[0] = '\0';
 }
+
+static int edr_audit_dir_safe(const char *p) {
+  if (!p || p[0] != '/' || p[1] == '\0') return 0;
+  for (const unsigned char *s = (const unsigned char *)p; *s; ++s) {
+    if (!((*s >= 'A' && *s <= 'Z') || (*s >= 'a' && *s <= 'z') ||
+          (*s >= '0' && *s <= '9') || *s == '.' || *s == '_' || *s == '-' || *s == '/')) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static void edr_linux_business_data_audit_fragment(char *out, size_t cap) {
+  static const char *const rule_files[] = {
+      "/etc/audit/rules.d/edr-agent.rules",
+      "/etc/audit/rules.d/52-edr-file-coverage.rules",
+  };
+  char dirs[8][128];
+  size_t count = 0u;
+  if (!out || cap == 0u) return;
+  out[0] = '\0';
+  for (size_t fi = 0u; fi < sizeof(rule_files) / sizeof(rule_files[0]); ++fi) {
+    FILE *fp = fopen(rule_files[fi], "r");
+    if (!fp) continue;
+    size_t read_total = 0u;
+    char line[512];
+    while (read_total < 65536u && fgets(line, sizeof(line), fp) != NULL) {
+      read_total += strlen(line);
+      char path[128], perm[16], key[64];
+      if (sscanf(line, " -w %127s -p %15s -k %63s", path, perm, key) != 3) continue;
+      if (strcmp(key, "edr_business_data") != 0) continue;
+      if (!edr_audit_dir_safe(path)) continue;
+      int dup = 0;
+      for (size_t j = 0u; j < count; ++j) {
+        if (strcmp(dirs[j], path) == 0) { dup = 1; break; }
+      }
+      if (!dup && count < 8u) {
+        snprintf(dirs[count++], sizeof(dirs[0]), "%s", path);
+      }
+    }
+    fclose(fp);
+  }
+  size_t pos = 0u;
+  int n = snprintf(out, cap, "\"business_data_audit_dirs\":\"");
+  if (n < 0 || (size_t)n >= cap) { out[0] = '\0'; return; }
+  pos = (size_t)n;
+  if (count == 0u) {
+    n = snprintf(out + pos, cap - pos, "none");
+    if (n < 0 || pos + (size_t)n >= cap) { out[0] = '\0'; return; }
+    pos += (size_t)n;
+  } else {
+    for (size_t i = 0u; i < count; ++i) {
+      n = snprintf(out + pos, cap - pos, "%s%s", i ? "," : "", dirs[i]);
+      if (n < 0 || pos + (size_t)n >= cap) { out[0] = '\0'; return; }
+      pos += (size_t)n;
+    }
+  }
+  n = snprintf(out + pos, cap - pos, "\",");
+  if (n < 0 || pos + (size_t)n >= cap) out[0] = '\0';
+}
+#endif
+
+#ifdef _WIN32
+typedef struct {
+  GUID AuditSubCategoryGuid;
+  ULONG AuditingInformation;
+  GUID AuditCategoryGuid;
+} EdrAuditPolicyInfo;
+
+typedef BOOLEAN (WINAPI *EdrAuditQuerySystemPolicyFn)(const GUID *, ULONG, EdrAuditPolicyInfo **);
+typedef VOID (WINAPI *EdrAuditFreeFn)(PVOID);
+
+static void edr_windows_smb_share_audit_fragment(char *out, size_t cap) {
+  static const GUID k_file_share = {
+      0x0CCE9224u, 0x69AEu, 0x11D9u, {0xBEu, 0xD3u, 0x50u, 0x50u, 0x54u, 0x50u, 0x30u, 0x30u}};
+  static const GUID k_detailed_file_share = {
+      0x0CCE9244u, 0x69AEu, 0x11D9u, {0xBEu, 0xD3u, 0x50u, 0x50u, 0x54u, 0x50u, 0x30u, 0x30u}};
+  if (!out || cap == 0u) return;
+  out[0] = '\0';
+  HMODULE adv = GetModuleHandleW(L"advapi32.dll");
+  if (!adv) return;
+  EdrAuditQuerySystemPolicyFn query_fn =
+      (EdrAuditQuerySystemPolicyFn)(void *)GetProcAddress(adv, "AuditQuerySystemPolicy");
+  EdrAuditFreeFn free_fn =
+      (EdrAuditFreeFn)(void *)GetProcAddress(adv, "AuditFree");
+  if (!query_fn || !free_fn) return;
+  const GUID guids[2] = {k_file_share, k_detailed_file_share};
+  EdrAuditPolicyInfo *info = NULL;
+  if (!query_fn(guids, 2u, &info) || !info) return;
+  int enabled = (((info[0].AuditingInformation & 0x1u) != 0u) ||
+                 ((info[1].AuditingInformation & 0x1u) != 0u)) ? 1 : 0;
+  free_fn(info);
+  int n = snprintf(out, cap, "\"smb_share_audit_enabled\":%s,", enabled ? "true" : "false");
+  if (n < 0 || (size_t)n >= cap) out[0] = '\0';
+}
 #endif
 
 static void edr_agent_config_recovery_json(const EdrAgent *agent, char *out, size_t cap) {
@@ -2818,9 +2913,16 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
   char collector_health_json[4096];
 #ifdef __linux__
   char linux_collectors_json[1152];
+  char ransom_audit_fragment[1088];
   edr_agent_linux_collectors_json(agent, &ch, linux_collectors_json, sizeof(linux_collectors_json));
+  edr_linux_business_data_audit_fragment(ransom_audit_fragment, sizeof(ransom_audit_fragment));
+#elif defined(_WIN32)
+  const char linux_collectors_json[] = "";
+  char ransom_audit_fragment[64];
+  edr_windows_smb_share_audit_fragment(ransom_audit_fragment, sizeof(ransom_audit_fragment));
 #else
   const char linux_collectors_json[] = "";
+  const char ransom_audit_fragment[] = "";
 #endif
   edr_parent_enrichment_get_metrics(&parent_metrics);
   edr_pt_cache_get_metrics(&process_cache_metrics);
@@ -3194,7 +3296,7 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
         "\"deferred_storage_failures\":%llu,\"deferred_retry_degraded\":%s}},"
         "\"storage_protection\":%s,\"queue_local_retention\":%s,"
         "\"p0_offline_queue_capacity\":{\"delivery\":{\"selected\":%llu,\"sent\":%llu,\"acked\":%llu,\"requeued\":%llu,\"failed\":%llu,\"resource_deferred\":%llu,\"receipt_failures\":%llu}},"
-        "\"sensor_health\":{%s\"etw_or_inotify_enabled\":%s,"
+        "\"sensor_health\":{%s%s\"etw_or_inotify_enabled\":%s,"
         "\"powershell_visible\":%s,\"amsi_visible\":%s,"
         "\"security_audit_visible\":%s,\"auditd_enabled\":%s,\"auditd_running\":%s,\"auditd_events\":%llu,\"ebpf_enabled\":%s,\"ebpf_loaded\":%s,\"ebpf_events\":%llu,\"collector_thread_id\":%u,"
         "\"etw_callbacks\":{\"total\":%llu,\"process\":%llu,\"file\":%llu,"
@@ -3408,7 +3510,7 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
         (unsigned long long)queue_capacity_metrics.delivery_failed,
         (unsigned long long)queue_capacity_metrics.delivery_resource_deferred,
         (unsigned long long)queue_capacity_metrics.delivery_receipt_failures,
-        linux_collectors_json, ch.etw_or_inotify_enabled ? "true" : "false", ch.powershell_visible ? "true" : "false",
+        linux_collectors_json, ransom_audit_fragment, ch.etw_or_inotify_enabled ? "true" : "false", ch.powershell_visible ? "true" : "false",
         ch.amsi_visible ? "true" : "false", ch.security_audit_visible ? "true" : "false",
         ch.auditd_enabled ? "true" : "false", ch.auditd_running ? "true" : "false",
         (unsigned long long)ch.auditd_events,
@@ -3914,7 +4016,7 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
       "\"last_degrade_reason\":\"%s\"},"
       "\"suppression_policy\":{\"source\":\"%s\",\"policy_version\":\"%s\","
       "\"rollback_version\":\"%s\",\"audit_id\":\"%s\"},"
-      "\"sensor_health\":{%s\"etw_or_inotify_enabled\":%s,\"powershell_visible\":%s,"
+      "\"sensor_health\":{%s%s\"etw_or_inotify_enabled\":%s,\"powershell_visible\":%s,"
       "\"amsi_visible\":%s,\"security_audit_visible\":%s,"
       "\"security_subscription_ready\":%s,\"security_4688_received\":%llu,"
       "\"security_4657_received\":%llu,"
@@ -4201,7 +4303,7 @@ static void edr_agent_poll_engine_health(EdrAgent *agent, uint64_t *last_health_
       rules_ver, agent->cfg.preprocessing.rules_count,
       rs.throttle_active ? "resource_throttle" : "",
       det_policy_source, det_policy_version, det_policy_rollback, det_policy_audit,
-      linux_collectors_json, ch.etw_or_inotify_enabled ? "true" : "false", ch.powershell_visible ? "true" : "false",
+      linux_collectors_json, ransom_audit_fragment, ch.etw_or_inotify_enabled ? "true" : "false", ch.powershell_visible ? "true" : "false",
       ch.amsi_visible ? "true" : "false", ch.security_audit_visible ? "true" : "false",
       ch.security_subscription_ready ? "true" : "false",
       (unsigned long long)ch.security_4688_received,

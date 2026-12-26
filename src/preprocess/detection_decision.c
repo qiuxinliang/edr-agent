@@ -467,6 +467,9 @@ static int has_credential_dump_indicator(const EdrBehaviorRecord *r) {
 static int eq_ci_exact(const char *a, const char *b);
 
 static int has_ransom_recovery_tamper_indicator(const EdrBehaviorRecord *r) {
+  if (!edr_policy_v2_ransomware_enabled("vss")) {
+    return 0;
+  }
   const char *s = r->cmdline[0] ? r->cmdline : r->script_snippet;
   const char *n = r->process_name[0] ? r->process_name : base_name(r->exe_path);
   int vss_delete = has_ci(n, "vssadmin.exe") && has_ci(s, "delete") && has_ci(s, "shadows");
@@ -919,7 +922,7 @@ static int has_high_content_entropy_indicator(const EdrBehaviorRecord *r) {
 }
 
 static int has_remote_smb_ransom_indicator(const EdrBehaviorRecord *r) {
-  if (!r) {
+  if (!r || !edr_policy_v2_ransomware_enabled("spread")) {
     return 0;
   }
   const char *s = r->script_snippet[0] ? r->script_snippet : r->cmdline;
@@ -929,7 +932,7 @@ static int has_remote_smb_ransom_indicator(const EdrBehaviorRecord *r) {
 
 static int has_ransom_burst_indicator(const EdrBehaviorRecord *r) {
   const char *s = r->script_snippet[0] ? r->script_snippet : r->cmdline;
-  if (has_remote_smb_ransom_indicator(r)) {
+  if (edr_policy_v2_ransomware_enabled("spread") && has_remote_smb_ransom_indicator(r)) {
     return 1;
   }
   if (edr_policy_v2_ransomware_enabled("honey") && has_ransom_canary_indicator(r)) {
@@ -964,7 +967,7 @@ static int has_ransom_burst_indicator(const EdrBehaviorRecord *r) {
   if (ext_changed && high_content_entropy) {
     return 1;
   }
-  if (recovery && (file_rate >= 20.0 || ext_burst >= 8.0 || dir_burst >= 2.0)) {
+  if (shadow && (file_rate >= 20.0 || ext_burst >= 8.0 || dir_burst >= 2.0)) {
     return 1;
   }
   return (mass && (extension || entropy || spread || shadow || counter)) ||
@@ -2908,7 +2911,7 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
   int mgmt = is_management_tool(r);
   int allow = allowlisted_path(r);
   int cred = has_credential_dump_indicator(r);
-  int ransom = has_ransom_recovery_tamper_indicator(r);
+  int ransom = edr_policy_v2_ransomware_enabled("vss") && has_ransom_recovery_tamper_indicator(r);
   int exfil = has_exfil_indicator(r);
   int inject = is_injection_event(r);
   int script_sensor = has_script_sensor_indicator(r);
@@ -2916,7 +2919,7 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
   int tls_anomaly = has_tls_anomaly_indicator(r);
   int wfp_5447_tamper = has_wfp_5447_tamper_indicator(r);
   int ransom_canary = has_ransom_canary_indicator(r);
-  int remote_smb_ransom = has_remote_smb_ransom_indicator(r);
+  int remote_smb_ransom = edr_policy_v2_ransomware_enabled("spread") && has_remote_smb_ransom_indicator(r);
   int ransom_burst = has_ransom_burst_indicator(r);
   int ransom_counter_allowlisted = has_ransom_counter_allowlist_indicator(r);
   int ransom_note = has_ransom_note_indicator(r);

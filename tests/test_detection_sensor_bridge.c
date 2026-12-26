@@ -1,5 +1,6 @@
 #include "edr/behavior_from_slot.h"
 #include "edr/detection_decision.h"
+#include "edr/policy_v2.h"
 #include "edr/windows_event_policy.h"
 #include "edr/process_generation.h"
 #include "cJSON.h"
@@ -2184,6 +2185,49 @@ static void test_remote_smb_5140_5145_and_pid4_correlation(void) {
       snprintf(path, sizeof(path), "%s/shr-%02u.bin", shared_dir, i);
       assert(remove(path) == 0);
     }
+  }
+
+  /* Case 5: Disabling ransomware_spread suppresses non-canary 5145 burst confirmation. */
+  {
+    EdrConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.policy_v2.ransomware_behavior = true;
+    cfg.policy_v2.ransomware_mass_write = true;
+    cfg.policy_v2.ransomware_vss = true;
+    cfg.policy_v2.ransomware_spread = false;
+    cfg.policy_v2.ransomware_honey = true;
+    cfg.policy_v2.ransomware_forensic = true;
+    edr_policy_v2_configure(&cfg);
+
+    unsigned before = ransom_response_calls;
+    for (unsigned i = 0; i < 20; ++i) {
+      char path[768], rel[128], xml[2048];
+      EdrBehaviorRecord r;
+      EdrDetectionDecision d;
+      snprintf(rel, sizeof(rel), "smb5145-off-%02u.bin", i);
+      snprintf(path, sizeof(path), "%s/%s", dir, rel);
+      write_high_entropy_fixture(path);
+      snprintf(xml, sizeof(xml),
+               "<Event><EventData>"
+               "<Data Name='SubjectUserName'>attacker</Data>"
+               "<Data Name='IpAddress'>10.20.30.99</Data>"
+               "<Data Name='ShareName'>\\\\*\\Finance</Data>"
+               "<Data Name='ShareLocalPath'>\\??\\%s</Data>"
+               "<Data Name='RelativeTargetName'>%s</Data>"
+               "<Data Name='AccessList'>%%4417 WriteData</Data>"
+               "<Data Name='AccessMask'>0x2</Data>"
+               "</EventData></Event>", dir, rel);
+      uint64_t ts = 1779338900000000000ULL + (uint64_t)i * 1000000000ULL;
+      assert(edr_security_build_smb_share_slot(xml, 5145u, ts, &slot) == 0);
+      eval_slot(&slot, &r, &d);
+      assert(strstr(r.script_snippet, "ransomware_kind=REMOTE_SMB_ENCRYPTION") == NULL);
+      assert(strstr(d.reason, "remote_smb_ransomware_encryption") == NULL);
+      assert(remove(path) == 0);
+    }
+    assert(ransom_response_calls == before);
+
+    cfg.policy_v2.ransomware_spread = true;
+    edr_policy_v2_configure(&cfg);
   }
 
   remove_fixture_directory(dir);

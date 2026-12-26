@@ -1,4 +1,6 @@
 #include "edr/detection_decision.h"
+#include "edr/detection_profile.h"
+#include "edr/policy_v2.h"
 #include "cJSON.h"
 
 #include <assert.h>
@@ -1404,9 +1406,81 @@ static void test_ransom_p1_precursor_and_hypervisor_heuristics(void) {
   assert(d.persistence_change == 1u);
 }
 
+static void init_default_ransom_policy(EdrConfig *cfg) {
+  memset(cfg, 0, sizeof(*cfg));
+  cfg->policy_v2.ransomware_behavior = true;
+  cfg->policy_v2.ransomware_mass_write = true;
+  cfg->policy_v2.ransomware_vss = true;
+  cfg->policy_v2.ransomware_spread = true;
+  cfg->policy_v2.ransomware_honey = true;
+  cfg->policy_v2.ransomware_forensic = true;
+}
+
+static void test_ransom_policy_v2_gating(void) {
+  EdrConfig cfg;
+  EdrBehaviorRecord r;
+  EdrDetectionDecision d;
+  EdrDetectionTrigger p;
+
+  init_default_ransom_policy(&cfg);
+
+  /* Disable vss: recovery tamper indicator must not fire ransomware tamper scoring. */
+  cfg.policy_v2.ransomware_vss = false;
+  edr_policy_v2_configure(&cfg);
+  init(&r);
+  snprintf(r.process_name, sizeof(r.process_name), "vssadmin.exe");
+  snprintf(r.cmdline, sizeof(r.cmdline), "vssadmin delete shadows /all /quiet");
+  edr_detection_decision_evaluate(&r, &d);
+  assert(strstr(r.detection_context, "\"ransom_recovery_tamper\":false") != NULL);
+
+  cfg.policy_v2.ransomware_vss = true;
+  edr_policy_v2_configure(&cfg);
+  init(&r);
+  snprintf(r.process_name, sizeof(r.process_name), "vssadmin.exe");
+  snprintf(r.cmdline, sizeof(r.cmdline), "vssadmin delete shadows /all /quiet");
+  edr_detection_decision_evaluate(&r, &d);
+  assert(strstr(r.detection_context, "\"ransom_recovery_tamper\":true") != NULL);
+
+  /* Disable spread: remote SMB ransomware scoring must be suppressed. */
+  cfg.policy_v2.ransomware_spread = false;
+  edr_policy_v2_configure(&cfg);
+  init(&r);
+  r.type = EDR_EVENT_FILE_WRITE;
+  snprintf(r.script_snippet, sizeof(r.script_snippet),
+           "remote_smb_ransom=1 ransomware_kind=REMOTE_SMB_ENCRYPTION smb_remote_ip=10.20.30.40");
+  edr_detection_decision_evaluate(&r, &d);
+  assert(strstr(d.reason, "remote_smb_ransomware_encryption") == NULL);
+
+  cfg.policy_v2.ransomware_spread = true;
+  edr_policy_v2_configure(&cfg);
+  init(&r);
+  r.type = EDR_EVENT_FILE_WRITE;
+  snprintf(r.script_snippet, sizeof(r.script_snippet),
+           "remote_smb_ransom=1 ransomware_kind=REMOTE_SMB_ENCRYPTION smb_remote_ip=10.20.30.40");
+  edr_detection_decision_evaluate(&r, &d);
+  assert(strstr(d.reason, "remote_smb_ransomware_encryption") != NULL);
+
+  /* Disable forensic: auto-PMFE precursor trigger must be suppressed. */
+  cfg.policy_v2.ransomware_forensic = false;
+  edr_policy_v2_configure(&cfg);
+  edr_detection_trigger_evaluate(&r, &d, &p);
+  assert(strstr(p.reason, "ransom_precursor_tamper_pmfe") == NULL);
+
+  cfg.policy_v2.ransomware_forensic = true;
+  edr_policy_v2_configure(&cfg);
+  edr_detection_trigger_evaluate(&r, &d, &p);
+  assert(p.pmfe_scan == 1u);
+  assert(strstr(p.reason, "ransom_precursor_tamper_pmfe") != NULL);
+
+  /* Restore defaults for subsequent tests. */
+  init_default_ransom_policy(&cfg);
+  edr_policy_v2_configure(&cfg);
+}
+
 int main(void) {
   test_ransom_p0_hardening_heuristics();
   test_ransom_p1_precursor_and_hypervisor_heuristics();
+  test_ransom_policy_v2_gating();
   test_missing_write_target_never_inherits_writer();
   test_script_whitespace_padding_evasion_scoring();
   test_wfp_5447_tamper_and_semipublic_pmfe_signals();

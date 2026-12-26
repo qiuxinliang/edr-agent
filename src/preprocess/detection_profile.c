@@ -1,6 +1,7 @@
 #include "edr/detection_profile.h"
 
 #include "edr/detection_decision.h"
+#include "edr/policy_v2.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -329,7 +330,7 @@ void edr_detection_trigger_evaluate(const EdrBehaviorRecord *r, const EdrDetecti
     } else if (d->confidence >= 0.55f && has_ransom_or_webshell_semantic_pattern(r)) {
       out->pmfe_scan = 1u;
       add_reason(out->reason, sizeof(out->reason), "semantic_behavior_high_signal");
-    } else if (d->confidence >= 0.70f &&
+    } else if (edr_policy_v2_ransomware_enabled("forensic") && d->confidence >= 0.70f &&
                (has_ci(d->reason, "byovd_vulnerable_driver_service") ||
                 has_ci(d->reason, "wfp_filter_tamper_blinding") ||
                 has_ci(d->reason, "remote_smb_ransomware_encryption"))) {

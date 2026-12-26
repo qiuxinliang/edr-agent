@@ -1271,7 +1271,12 @@ static void ransom_handle_remote_smb_activity(EdrBehaviorRecord *r,
                                               int64_t now_ns,
                                               int64_t window_ns) {
   int honey_enabled = edr_policy_v2_ransomware_enabled("honey");
+  int spread_enabled = edr_policy_v2_ransomware_enabled("spread");
+  int mass_write_enabled = edr_policy_v2_ransomware_enabled("mass_write");
   int canary = honey_enabled && is_ransom_canary_path(r->file_path);
+  if (!spread_enabled && !canary) {
+    return;
+  }
   RansomSmbBucket *b = ransom_smb_bucket_for(remote_ip, share_name, user, now_ns, window_ns);
   char dir[256];
   dirname_c(r->file_path, dir, sizeof(dir));
@@ -1309,10 +1314,13 @@ static void ransom_handle_remote_smb_activity(EdrBehaviorRecord *r,
     }
   }
   int confirm_files = env_int_clamped("EDR_RANSOM_RATE_CONFIRM_FILES", 200, 20, 2000);
-  int confirmed = canary || b->high_entropy_files >= 20u ||
-                  (b->note_count >= 2u && b->unique_files >= 8u) ||
-                  (int)b->unique_files >= confirm_files;
-  int suspicious = b->unique_files >= 20u || b->high_entropy_files >= 8u || b->note_count >= 2u;
+  int burst_allowed = spread_enabled && mass_write_enabled;
+  int confirmed = canary || (burst_allowed &&
+                  (b->high_entropy_files >= 20u ||
+                   (b->note_count >= 2u && b->unique_files >= 8u) ||
+                   (int)b->unique_files >= confirm_files));
+  int suspicious = burst_allowed &&
+                   (b->unique_files >= 20u || b->high_entropy_files >= 8u || b->note_count >= 2u);
   uint8_t level = confirmed ? 2u : (suspicious ? 1u : 0u);
   if (level > b->emitted_level) {
     b->emitted_level = level;
@@ -1341,6 +1349,7 @@ static void ransom_handle_remote_smb_activity(EdrBehaviorRecord *r,
 void edr_behavior_enrich_file_activity(EdrBehaviorRecord *r) {
   int mass_write_enabled = edr_policy_v2_ransomware_enabled("mass_write");
   int honey_enabled = edr_policy_v2_ransomware_enabled("honey");
+  int spread_enabled = edr_policy_v2_ransomware_enabled("spread");
   if (!r || !is_file_activity_event(r->type) || !r->file_path[0]) {
     return;
   }
@@ -1363,7 +1372,7 @@ void edr_behavior_enrich_file_activity(EdrBehaviorRecord *r) {
       return;
     }
     if (has_ci_ascii(r->script_snippet, "source=eventlog_smb_5145")) {
-      if (mass_write_enabled || honey_enabled) {
+      if ((spread_enabled && mass_write_enabled) || honey_enabled) {
         (void)detail_token_value(r->script_snippet, "smb_remote_ip", smb_ip, sizeof(smb_ip));
         (void)detail_token_value(r->script_snippet, "smb_share", smb_share, sizeof(smb_share));
         (void)detail_token_value(r->script_snippet, "smb_user", smb_user, sizeof(smb_user));
@@ -1375,7 +1384,7 @@ void edr_behavior_enrich_file_activity(EdrBehaviorRecord *r) {
     }
     if (r->kernel_file_activity && r->pid == 4u &&
         (r->type == EDR_EVENT_FILE_WRITE || r->type == EDR_EVENT_FILE_RENAME) &&
-        (mass_write_enabled || honey_enabled) &&
+        ((spread_enabled && mass_write_enabled) || honey_enabled) &&
         ransom_smb_session_lookup_for_path(r->file_path, now_ns, window_ns,
                                            smb_ip, sizeof(smb_ip),
                                            smb_share, sizeof(smb_share),
