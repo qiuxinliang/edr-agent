@@ -314,4 +314,18 @@ fi
 if [[ "$VERIFY_STUB" != "1" && -n "$RELEASE_DIR" ]]; then
   python3 "$ROOT/scripts/prepare_linux_managed_release.py" \
     "$BUILD_DIR/edr-agent-linux-${ARCH}.zip" "$ARCH" "$RELEASE_DIR"
+
+  if [[ "${EDR_SIGN_VIA_UTM:-0}" == "1" ]]; then
+    RESOLVED_VERSION="${AGENT_VERSION}"
+    if [[ -z "$RESOLVED_VERSION" ]]; then
+      RESOLVED_VERSION="$(python3 -c 'import re, sys; from pathlib import Path; m = re.search(r"project\(edr_agent\s+VERSION\s+(\d+\.\d+\.\d+)\b", Path(sys.argv[1]).read_text(encoding="utf-8")); assert m; print(m[1])' "$ROOT/CMakeLists.txt")"
+    fi
+    RELEASE_PARENT="$(dirname "$RELEASE_DIR")"
+    SIGNED_OUT="${EDR_SIGNED_RELEASE_DIR:-${RELEASE_DIR}-signed}"
+    python3 "$ROOT/scripts/sign_linux_release_via_utm.py" \
+      --input-root "$RELEASE_PARENT" \
+      --output-root "$SIGNED_OUT" \
+      --version "$RESOLVED_VERSION" \
+      --arch "$ARCH"
+  fi
 fi
