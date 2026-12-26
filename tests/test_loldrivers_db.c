@@ -4,7 +4,13 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <io.h>
+#define unlink _unlink
+#else
 #include <unistd.h>
+#endif
 
 int main(void) {
   char basis[32] = {0};
@@ -32,7 +38,17 @@ int main(void) {
                                      "Microsoft Windows", basis, sizeof(basis)) == 0);
 
   /* 5. On-disk temp file hashing + dynamic JSON reload */
-  const char *bin_path = "/tmp/test_loldrv_sample.sys";
+  char bin_path[512];
+  char json_path[512];
+#ifdef _WIN32
+  char tmp_dir[384] = {0};
+  assert(GetTempPathA(sizeof(tmp_dir), tmp_dir) > 0u);
+  snprintf(bin_path, sizeof(bin_path), "%stest_loldrv_sample.sys", tmp_dir);
+  snprintf(json_path, sizeof(json_path), "%stest_loldrv_catalog.json", tmp_dir);
+#else
+  snprintf(bin_path, sizeof(bin_path), "/tmp/test_loldrv_sample.sys");
+  snprintf(json_path, sizeof(json_path), "/tmp/test_loldrv_catalog.json");
+#endif
   const char *payload = "SYNTHETIC-TEST-DRIVER-BYTES";
   FILE *fp = fopen(bin_path, "wb");
   assert(fp != NULL);
@@ -42,7 +58,6 @@ int main(void) {
   char hex[65];
   assert(edr_sha256_hex((const uint8_t *)payload, strlen(payload), hex) == 0);
 
-  const char *json_path = "/tmp/test_loldrv_catalog.json";
   FILE *jf = fopen(json_path, "wb");
   assert(jf != NULL);
   fprintf(jf,

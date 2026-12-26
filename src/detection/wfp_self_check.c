@@ -45,7 +45,7 @@ int edr_wfp_filter_is_third_party_self_block(int is_block_action,
 /* Minimal ABI-compatible WFP definitions for dynamic fwpuclnt.dll loading
  * so builds never depend on newer MinGW SDK fwpmu.h header revisions. */
 #define EDR_FWP_ACTION_BLOCK 0x00001001u
-#define EDR_FWP_BYTE_BLOB_TYPE 5u
+#define EDR_FWP_BYTE_BLOB_TYPE 12u
 #define EDR_FWPM_CONDITION_ALE_APP_ID_GUID {0xd78e1e87, 0x8644, 0x4ea5, {0x94, 0x37, 0xd8, 0x09, 0xec, 0xef, 0xc9, 0x71}}
 #define EDR_FWPM_LAYER_ALE_AUTH_CONNECT_V4_GUID {0xc38d57d1, 0x05a7, 0x4c33, {0x90, 0x4f, 0x7f, 0xbc, 0xee, 0xe6, 0x0e, 0x82}}
 #define EDR_FWPM_LAYER_ALE_AUTH_CONNECT_V6_GUID {0x4a72393b, 0x319f, 0x44bc, {0x84, 0xc3, 0xba, 0x54, 0xdc, 0xb3, 0xb6, 0xb4}}
