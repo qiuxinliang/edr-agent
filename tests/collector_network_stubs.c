@@ -25,6 +25,8 @@ void edr_ave_etw_feed_from_event(EVENT_RECORD *record, EdrEventType type,
   else assert(type == EDR_EVENT_NET_CONNECT && ip);
 }
 int edr_policy_v2_ransomware_enabled(const char *control) { abort(); }
+int edr_policy_v2_mode_for_category(const char *category) { abort(); }
+const char *edr_policy_v2_ransomware_auto_contain_mode(void) { abort(); }
 void edr_isolate_auto_from_ransom_alarm(const EdrBehaviorRecord *record) { abort(); }
 void edr_pmfe_on_process_lifecycle_hint(void) { abort(); }
 #ifndef EDR_EVENTLOG_CALLBACK_TEST

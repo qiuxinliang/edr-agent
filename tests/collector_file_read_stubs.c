@@ -44,6 +44,8 @@ void edr_ave_etw_feed_from_event(EVENT_RECORD *record, EdrEventType type,
 /* An unexpected side effect or entry into another event family is a test
  * failure, not a successful mock operation. abort also works with NDEBUG. */
 int edr_policy_v2_ransomware_enabled(const char *control) { assert(control); return 0; }
+int edr_policy_v2_mode_for_category(const char *category) { (void)category; return EDR_POLICY_MODE_OFF; }
+const char *edr_policy_v2_ransomware_auto_contain_mode(void) { return "off"; }
 void edr_isolate_auto_from_ransom_alarm(const EdrBehaviorRecord *record) { abort(); }
 int edr_p0_rule_ir_br_matches_any(const EdrBehaviorRecord *record) {
   assert(record && (record->type == EDR_EVENT_FILE_WRITE || record->type == EDR_EVENT_FILE_CREATE ||
