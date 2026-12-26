@@ -19,6 +19,14 @@
 #include <bpf/bpf_tracing.h>
 #include <linux/bpf.h>
 #include <linux/ptrace.h>
+enum { EDR_BPF_MAP_TYPE_RINGBUF = 27 };
+#ifndef __NR_pwritev2
+#if defined(__TARGET_ARCH_x86)
+#define __NR_pwritev2 328
+#elif defined(__TARGET_ARCH_arm64)
+#define __NR_pwritev2 287
+#endif
+#endif
 #ifndef EDR_WRITER_PENDING_MAX
 #define EDR_WRITER_PENDING_MAX 4096
 #endif
@@ -214,7 +222,7 @@ struct {
   __type(value, struct control);
 } config SEC(".maps");
 struct {
-  __uint(type, BPF_MAP_TYPE_RINGBUF);
+  __uint(type, EDR_BPF_MAP_TYPE_RINGBUF);
   __uint(max_entries, 1024 * 1024);
 } events SEC(".maps");
 static __always_inline __u32 global_seq(__u64 address, __u32 offset) {

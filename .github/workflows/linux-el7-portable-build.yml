@@ -21,9 +21,17 @@ permissions:
   contents: read
 
 jobs:
-  el7-amd64:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+  el7-portable:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
     steps:
       - name: Checkout edr-agent
         uses: actions/checkout@v4
@@ -33,6 +41,7 @@ jobs:
           bash -n install/linux/install.sh
           bash -n install/linux/edr-ebpf-trace.sh
           bash -n scripts/build_linux_el7_portable_docker.sh
+          python3 -m py_compile scripts/assemble_el7_portable_runtime.py scripts/package_linux_native.py scripts/prepare_linux_managed_release.py
           gcc -std=c11 -D_GNU_SOURCE -Iinclude -Isrc/collector \
             tests/test_linux_fanotify_writer_format.c -o /tmp/test_linux_fanotify_writer_format
           /tmp/test_linux_fanotify_writer_format
@@ -41,33 +50,35 @@ jobs:
       - name: Build EL7 glibc 2.17 verification artifact
         if: inputs.mode == 'verify_stub'
         env:
+          EDR_EL7_ARCH: ${{ matrix.arch }}
           EDR_EL7_VERIFY_STUB: "1"
-          EDR_EL7_BUILD_DIR: ${{ runner.temp }}/edr-el7-build
+          EDR_EL7_BUILD_DIR: ${{ runner.temp }}/edr-el7-build-${{ matrix.arch }}
           EDR_AGENT_VERSION: ${{ inputs.agent_version }}
         run: ./scripts/build_linux_el7_portable_docker.sh
 
-      - name: Validate production portable inputs
-        if: inputs.mode == 'production'
+      - name: Bootstrap locked vcpkg for production build
+        if: inputs.mode == 'production' && env.EDR_PCRE2_VCPKG_ROOT == ''
         run: |
-          if [[ -z "${EDR_PCRE2_VCPKG_ROOT:-}" || -z "${EDR_EL7_PORTABLE_RUNTIME:-}" ]]; then
-            echo "Production EL7 portable build requires EDR_PCRE2_VCPKG_ROOT and EDR_EL7_PORTABLE_RUNTIME on the runner." >&2
-            exit 1
-          fi
+          ./scripts/bootstrap_pinned_vcpkg.sh --vcpkg-root "${RUNNER_TEMP}/vcpkg"
+          echo "EDR_PCRE2_VCPKG_ROOT=${RUNNER_TEMP}/vcpkg" >> "$GITHUB_ENV"
 
       - name: Build EL7 glibc 2.17 production portable package
         if: inputs.mode == 'production'
         env:
+          EDR_EL7_ARCH: ${{ matrix.arch }}
           EDR_EL7_VERIFY_STUB: "0"
-          EDR_EL7_BUILD_DIR: ${{ runner.temp }}/edr-el7-build
+          EDR_EL7_BUILD_DIR: ${{ runner.temp }}/edr-el7-build-${{ matrix.arch }}
+          EDR_RELEASE_DIR: ${{ runner.temp }}/edr-el7-release-${{ matrix.arch }}
           EDR_AGENT_VERSION: ${{ inputs.agent_version }}
         run: ./scripts/build_linux_el7_portable_docker.sh
 
       - name: Upload EL7 build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: edr-agent-linux-el7-amd64-${{ inputs.mode }}
+          name: edr-agent-linux-el7-${{ matrix.arch }}-${{ inputs.mode }}
           path: |
-            ${{ runner.temp }}/edr-el7-build/edr-agent-el7-verify-amd64.tar.gz
-            ${{ runner.temp }}/edr-el7-build/edr-agent-linux-amd64.zip
+            ${{ runner.temp }}/edr-el7-build-${{ matrix.arch }}/edr-agent-el7-verify-${{ matrix.arch }}.tar.gz
+            ${{ runner.temp }}/edr-el7-build-${{ matrix.arch }}/edr-agent-linux-${{ matrix.arch }}.zip
+            ${{ runner.temp }}/edr-el7-release-${{ matrix.arch }}/**
           if-no-files-found: error
           retention-days: 14

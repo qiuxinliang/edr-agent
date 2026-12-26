@@ -9,6 +9,7 @@
 #include <bpf/bpf_core_read.h>
 #include <bpf/bpf_helpers.h>
 #include <linux/bpf.h>
+enum { EDR_BPF_MAP_TYPE_RINGBUF = 27 };
 
 #define CORE __attribute__((preserve_access_index))
 #define EDR_BPF_PROG_LOAD 5
@@ -116,7 +117,7 @@ struct {
 } scratch SEC(".maps");
 
 struct {
-  __uint(type, BPF_MAP_TYPE_RINGBUF);
+  __uint(type, EDR_BPF_MAP_TYPE_RINGBUF);
   __uint(max_entries, 1024 * 1024);
 } events SEC(".maps");
 

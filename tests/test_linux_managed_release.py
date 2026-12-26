@@ -209,8 +209,8 @@ class ManagedLinuxReleaseTest(unittest.TestCase):
         self.assertEqual(rpaths["edr_linux_file_write"], "$ORIGIN/runtime/lib:$ORIGIN/../../edr-agent/runtime/lib")
         self.assertEqual(rpaths["edr_linux_ebpf_probe"], "$ORIGIN/runtime/lib:$ORIGIN/../../edr-agent/runtime/lib")
         self.assertEqual(rpaths["edr_linux_fanotify_writer"], "$ORIGIN/runtime/lib:$ORIGIN/../../edr-agent/runtime/lib")
-        self.assertEqual(rpaths["edr_agent"], "$ORIGIN/runtime/lib")
-        self.assertEqual(rpaths["forensic_collector_builtin"], "$ORIGIN/../runtime/lib")
+        self.assertEqual(rpaths["edr_agent"], "$ORIGIN/runtime/lib:$ORIGIN/../edr-agent/runtime/lib")
+        self.assertEqual(rpaths["forensic_collector_builtin"], "$ORIGIN/../runtime/lib:$ORIGIN/../../../edr-agent/runtime/lib")
 
 
 if __name__ == "__main__":

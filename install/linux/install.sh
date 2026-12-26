@@ -513,6 +513,71 @@ elif [[ $# == 0 ]]; then
     exit 1
   fi
   install -m 0755 -d "$(dirname "$INSTALL_BIN")" "$ETC_DIR"
+  if [[ -d "${ROOT}/runtime/lib" ]]; then
+    install_portable_runtime() {
+      local src_root="$1" dst_root="$2" _rt_stage _rt_backup=""
+      _copy_runtime_tree() {
+        local sdir="$1" ddir="$2" entry base
+        local _ng=0 _dg=0
+        shopt -q nullglob && _ng=1
+        shopt -q dotglob && _dg=1
+        shopt -s nullglob dotglob
+        mkdir -p -- "$ddir"
+        chmod 0755 "$ddir"
+        for entry in "$sdir"/*; do
+          base="${entry##*/}"
+          if [[ -L "$entry" ]]; then
+            echo "便携运行时包含非法符号链接: $entry" >&2
+            (( _ng )) || shopt -u nullglob
+            (( _dg )) || shopt -u dotglob
+            return 1
+          elif [[ -d "$entry" ]]; then
+            _copy_runtime_tree "$entry" "$ddir/$base" || {
+              (( _ng )) || shopt -u nullglob
+              (( _dg )) || shopt -u dotglob
+              return 1
+            }
+          elif [[ -f "$entry" ]]; then
+            install -m 0644 -- "$entry" "$ddir/$base" || {
+              (( _ng )) || shopt -u nullglob
+              (( _dg )) || shopt -u dotglob
+              return 1
+            }
+            if [[ -x "$entry" || "$sdir" == "${src_root}/bin" || "$base" == *.so || "$base" == *.so.* ]]; then
+              chmod 0755 "$ddir/$base"
+            fi
+          fi
+        done
+        (( _ng )) || shopt -u nullglob
+        (( _dg )) || shopt -u dotglob
+      }
+      install -m 0755 -d /usr/local/edr-agent
+      _rt_stage=$(mktemp -d /usr/local/edr-agent/.runtime.stage.XXXXXX)
+      _rt_cleanup() {
+        if [[ -n "${_rt_stage:-}" && -e "$_rt_stage" ]]; then rm -rf -- "$_rt_stage"; fi
+        if [[ -n "${_rt_backup:-}" && -e "$_rt_backup" ]]; then rm -rf -- "$_rt_backup"; fi
+      }
+      trap _rt_cleanup RETURN
+      _copy_runtime_tree "$src_root" "$_rt_stage" || return 1
+      if [[ -e "$dst_root" || -L "$dst_root" ]]; then
+        _rt_backup="/usr/local/edr-agent/.runtime.bak.$$"
+        mv -- "$dst_root" "$_rt_backup" || return 1
+      fi
+      if ! mv -- "$_rt_stage" "$dst_root"; then
+        if [[ -n "$_rt_backup" && -e "$_rt_backup" ]]; then
+          mv -- "$_rt_backup" "$dst_root" || true
+          _rt_backup=""
+        fi
+        return 1
+      fi
+      _rt_stage=""
+      if [[ -n "$_rt_backup" && -e "$_rt_backup" ]]; then
+        rm -rf -- "$_rt_backup"
+        _rt_backup=""
+      fi
+    }
+    install_portable_runtime "${ROOT}/runtime" /usr/local/edr-agent/runtime
+  fi
   install -m 0755 "$BIN_SRC" "$INSTALL_BIN"
   if [[ ! -f "$CONFIG" ]]; then
     install -m 0600 "$EXAMPLE" "$CONFIG"

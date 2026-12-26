@@ -1,4 +1,6 @@
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "edr/linux_btf_resolver.h"
 #include "edr/linux_file_writer_status.h"
 #include "edr/sha256.h"
@@ -14,8 +16,27 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <linux/magic.h>
+#if defined(__has_include) && __has_include(<linux/nsfs.h>)
 #include <linux/nsfs.h>
+#endif
+#if defined(__has_include) && __has_include(<linux/openat2.h>)
 #include <linux/openat2.h>
+#else
+struct open_how {
+  uint64_t flags;
+  uint64_t mode;
+  uint64_t resolve;
+};
+#ifndef RESOLVE_NO_MAGICLINKS
+#define RESOLVE_NO_MAGICLINKS 0x02
+#endif
+#ifndef RESOLVE_NO_SYMLINKS
+#define RESOLVE_NO_SYMLINKS 0x04
+#endif
+#ifndef RESOLVE_IN_ROOT
+#define RESOLVE_IN_ROOT 0x10
+#endif
+#endif
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
@@ -25,6 +46,15 @@
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
+#ifndef SYS_openat2
+#define SYS_openat2 437
+#endif
+#ifndef NSFS_MAGIC
+#define NSFS_MAGIC 0x6e736673
+#endif
+#ifndef NS_GET_NSTYPE
+#define NS_GET_NSTYPE _IO(0xb7, 0x03)
+#endif
 #include <sys/sysmacros.h>
 #include <sys/utsname.h>
 #include <time.h>

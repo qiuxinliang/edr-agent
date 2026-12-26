@@ -158,9 +158,14 @@ def package(build: Path, arch: str, copyright_file: Path, runtime: Path | None =
                                             role in ("library", "native")):
                     with source.open("rb") as binary:
                         validate_elf(binary.read(20), name, arch)
-                    extra = ("$ORIGIN/../../edr-agent/runtime/lib",) if name in (
-                        "edr_linux_file_write", "edr_linux_ebpf_probe", "edr_linux_fanotify_writer"
-                    ) else ()
+                    if name == "edr_agent":
+                        extra = ("$ORIGIN/../edr-agent/runtime/lib",)
+                    elif name in ("edr_linux_file_write", "edr_linux_ebpf_probe", "edr_linux_fanotify_writer"):
+                        extra = ("$ORIGIN/../../edr-agent/runtime/lib",)
+                    elif name == "collector/forensic_collector_builtin":
+                        extra = ("$ORIGIN/../../../edr-agent/runtime/lib",)
+                    else:
+                        extra = ()
                     source = relocate_elf(source, staging / name, staging / "runtime/lib",
                                           libraries, extra_rpaths=extra)
                 output.write(source, name)

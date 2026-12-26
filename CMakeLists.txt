@@ -412,13 +412,18 @@ option(EDR_REQUIRE_CURL_HTTP2
   "Fail configure when EDR_WITH_HTTP2_CURL=ON but curl headers do not expose HTTP/2 support"
   OFF)
 if(EDR_WITH_HTTP2_CURL)
+  include(CMakePushCheckState)
   include(CheckCSourceCompiles)
-  set(CMAKE_REQUIRED_INCLUDES ${CURL_INCLUDE_DIRS})
+  cmake_push_check_state(RESET)
+  set(_edr_curl_check_includes ${CURL_INCLUDE_DIRS})
   if(TARGET CURL::libcurl)
-    set(CMAKE_REQUIRED_LIBRARIES CURL::libcurl)
-  else()
-    set(CMAKE_REQUIRED_LIBRARIES ${CURL_LIBRARIES})
+    get_target_property(_edr_curl_iface_inc CURL::libcurl INTERFACE_INCLUDE_DIRECTORIES)
+    if(_edr_curl_iface_inc)
+      list(APPEND _edr_curl_check_includes ${_edr_curl_iface_inc})
+    endif()
   endif()
+  set(CMAKE_REQUIRED_INCLUDES ${_edr_curl_check_includes})
+  set(CMAKE_REQUIRED_LIBRARIES "")
   check_c_source_compiles("
     #include <curl/curl.h>
     #ifndef CURL_VERSION_HTTP2
@@ -426,6 +431,7 @@ if(EDR_WITH_HTTP2_CURL)
     #endif
     int main(void) { return 0; }
   " EDR_CURL_HEADERS_EXPOSE_HTTP2)
+  cmake_pop_check_state()
   if(EDR_REQUIRE_CURL_HTTP2 AND NOT EDR_CURL_HEADERS_EXPOSE_HTTP2)
     message(FATAL_ERROR "EDR_REQUIRE_CURL_HTTP2=ON but curl headers do not expose CURL_VERSION_HTTP2; install libcurl built with nghttp2")
   endif()

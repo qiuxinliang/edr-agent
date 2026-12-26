@@ -1,0 +1,124 @@
+# EL7 (glibc 2.17) dual-arch production builder for edr-agent.
+#
+# Stage 1 extracts a musl-linked clang-18 (with BPF target) strictly as a
+# build-time bytecode compiler for *.bpf.c -> *.bpf.o. All userspace ELF
+# binaries (and the native builder ninja) are compiled by manylinux2014's
+# EL7 GCC 10 targeting GLIBC <= 2.17.
+ARG ARCH_TAG=x86_64
+ARG BASE_IMAGE=quay.io/pypa/manylinux2014_${ARCH_TAG}:latest
+ARG BPF_CLANG_IMAGE=alpine:3.20
+
+FROM ${BPF_CLANG_IMAGE} AS bpf-clang
+RUN apk add --no-cache clang18 llvm18-libs && \
+    mkdir -p /opt/bpf-clang/bin /opt/bpf-clang/lib && \
+    cp -L /usr/bin/clang-18 /opt/bpf-clang/bin/clang-18 && \
+    cp -L /lib/ld-musl-*.so.1 /opt/bpf-clang/lib/ && \
+    for lib in $(ldd /usr/bin/clang-18 | awk '/=> \//{print $3}'); do \
+      cp -L "$lib" /opt/bpf-clang/lib/; \
+    done && \
+    if [ -d /usr/lib/clang/18/include ]; then \
+      mkdir -p /opt/bpf-clang/lib/clang/18 && \
+      cp -rL /usr/lib/clang/18/include /opt/bpf-clang/lib/clang/18/include; \
+    fi && \
+    chmod 0755 /opt/bpf-clang/bin/clang-18 /opt/bpf-clang/lib/*.so*
+
+FROM ${BASE_IMAGE} AS stage-1
+ARG ARCH_TAG=x86_64
+
+# Retry yum cleanly; fall back from vault.centos.org (occasional 403) to Aliyun vault mirrors.
+RUN set -euo pipefail; \
+    PKGS="audit-libs-devel audit-libs-static libcap-ng-devel elfutils-libelf-devel zlib-devel perl perl-IPC-Cmd perl-Data-Dumper perl-Digest-SHA autoconf automake libtool bison flex gettext zip unzip tar git pkgconfig"; \
+    installed=0; \
+    for attempt in 1 2 3 4 5; do \
+      if [ "${attempt}" -eq 2 ]; then \
+        echo "Switching CentOS 7 yum repos from vault.centos.org to mirrors.aliyun.com..." >&2; \
+        for f in /etc/yum.repos.d/*.repo; do \
+          [ -f "$f" ] || continue; \
+          sed -i -E \
+            -e 's#https?://vault\.centos\.org/altarch/(\$releasever|7\.9\.2009|7)#https://mirrors.aliyun.com/centos-altarch/7.9.2009#g' \
+            -e 's#https?://vault\.centos\.org/centos/(\$releasever|7\.9\.2009|7)#https://mirrors.aliyun.com/centos-vault/7.9.2009#g' \
+            -e 's#https?://vault\.centos\.org/(\$releasever|7\.9\.2009|7)#https://mirrors.aliyun.com/centos-vault/7.9.2009#g' \
+            "$f"; \
+        done; \
+        yum clean all || true; \
+      fi; \
+      if yum install -y ${PKGS}; then installed=1; break; fi; \
+      echo "yum install failed, retry ${attempt}/5 in 8s..." >&2; \
+      sleep 8; \
+    done; \
+    test "${installed}" -eq 1; \
+    rpm -q audit-libs-devel audit-libs-static libcap-ng-devel elfutils-libelf-devel zlib-devel zip flex; \
+    yum clean all
+
+COPY --from=bpf-clang /opt/bpf-clang /opt/bpf-clang
+RUN printf '%s\n' \
+      '#!/usr/bin/env bash' \
+      'set -euo pipefail' \
+      'LOADER=(/opt/bpf-clang/lib/ld-musl-*.so.1)' \
+      'exec "${LOADER[0]}" --library-path /opt/bpf-clang/lib /opt/bpf-clang/bin/clang-18 -resource-dir /opt/bpf-clang/lib/clang/18 "$@"' \
+      > /usr/local/bin/clang-18 && \
+    chmod 0755 /usr/local/bin/clang-18 && \
+    clang-18 -dumpversion && \
+    clang-18 -print-targets | grep -qw bpf
+
+# Build upstream GNU-glibc Ninja v1.13.2 (CentOS 7 libstdc++ lacks GLIBCXX_3.4.20+
+# for vcpkg prebuilt ninja, and musl getopt rejects `ninja install -v`).
+RUN set -euo pipefail; \
+    curl -fsSL https://github.com/ninja-build/ninja/archive/refs/tags/v1.13.2.tar.gz -o /tmp/ninja.tar.gz; \
+    tar -xzf /tmp/ninja.tar.gz -C /tmp; \
+    cmake -B /tmp/ninja-build -S /tmp/ninja-1.13.2 -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF; \
+    cmake --build /tmp/ninja-build -j"$(nproc)"; \
+    install -m 0755 /tmp/ninja-build/ninja /usr/local/bin/ninja; \
+    rm -rf /tmp/ninja.tar.gz /tmp/ninja-1.13.2 /tmp/ninja-build; \
+    ninja --version | grep -q '^1\.13\.2$'; \
+    ninja_out="$(ninja -C /tmp install -v 2>&1 || true)"; \
+    ! printf '%s\n' "${ninja_out}" | grep -q "unknown target '-v'"; \
+    if [ -x /opt/python/cp310-cp310/bin/python3 ] && [ ! -e /usr/local/bin/python3 ]; then \
+      ln -sf /opt/python/cp310-cp310/bin/python3 /usr/local/bin/python3; \
+    fi; \
+    cmake --version; \
+    python3 --version; \
+    git --version; \
+    echo "EL7 portable builder ready for ${ARCH_TAG}"
+
+# OpenSSL 3.6.x Configure requires perl-Time-Piece (and other perl-core modules on EL7).
+RUN set -euo pipefail; \
+    yum install -y perl-core && \
+    perl -MTime::Piece -e 'print "perl Time::Piece OK\n"' && \
+    yum clean all
+
+# Install GNU autoconf-archive (absent from CentOS 7 Base repos) and gettext-devel (autopoint) for vcpkg elfutils/yara.
+RUN set -euo pipefail; \
+    yum install -y gettext-devel; \
+    yum clean all; \
+    curl -fsSL https://ftpmirror.gnu.org/gnu/autoconf-archive/autoconf-archive-2023.02.20.tar.xz -o /tmp/autoconf-archive.tar.xz; \
+    tar -xJf /tmp/autoconf-archive.tar.xz -C /tmp; \
+    acdir="$(aclocal --print-ac-dir)"; \
+    mkdir -p "${acdir}" /usr/share/aclocal; \
+    cp /tmp/autoconf-archive-2023.02.20/m4/*.m4 "${acdir}/"; \
+    cp /tmp/autoconf-archive-2023.02.20/m4/*.m4 /usr/share/aclocal/; \
+    rm -rf /tmp/autoconf-archive.tar.xz /tmp/autoconf-archive-2023.02.20; \
+    command -v autopoint; \
+    command -v libtoolize; \
+    echo "autoconf-archive installed into ${acdir}"
+
+# Build GNU Make 4.4.1 (elfutils 0.195 po/Makefile uses `!=`, unsupported in EL7 make 3.82).
+RUN set -euo pipefail; \
+    curl -fsSL https://ftpmirror.gnu.org/gnu/make/make-4.4.1.tar.gz -o /tmp/make.tar.gz; \
+    tar -xzf /tmp/make.tar.gz -C /tmp; \
+    mkdir -p /tmp/make-build; \
+    cd /tmp/make-build; \
+    /tmp/make-4.4.1/configure --prefix=/usr/local --disable-nls; \
+    make -j"$(nproc)"; \
+    make install; \
+    cd /; \
+    rm -rf /tmp/make.tar.gz /tmp/make-4.4.1 /tmp/make-build; \
+    /usr/local/bin/make --version | head -n 1 | grep -q 'GNU Make 4\.4\.1'
+
+# Ensure /usr/bin/make also resolves to GNU Make 4.4.1 when vcpkg resets PATH.
+RUN set -euo pipefail; \
+    if [ -e /usr/bin/make ] && [ ! -e /usr/bin/make.el7 ]; then \
+      mv /usr/bin/make /usr/bin/make.el7; \
+    fi; \
+    ln -sf /usr/local/bin/make /usr/bin/make; \
+    /usr/bin/make --version | head -n 1 | grep -q 'GNU Make 4\.4\.1'
