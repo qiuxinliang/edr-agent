@@ -576,7 +576,29 @@ static int start_service_by_name(const wchar_t *service_name, const wchar_t *log
 }
 
 
+static void unregister_safeboot_service_keys(const wchar_t *service_name, const wchar_t *log_path) {
+  static const wchar_t *const modes[] = {L"Minimal", L"Network"};
+  if (!service_name || !service_name[0]) return;
+  for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
+    wchar_t subkey[512];
+    int n = _snwprintf(subkey, sizeof(subkey) / sizeof(subkey[0]),
+                       L"SYSTEM\\CurrentControlSet\\Control\\SafeBoot\\%ls\\%ls",
+                       modes[i], service_name);
+    if (n <= 0 || (size_t)n >= sizeof(subkey) / sizeof(subkey[0])) continue;
+    LSTATUS rc = RegDeleteTreeW(HKEY_LOCAL_MACHINE, subkey);
+    if (rc == ERROR_SUCCESS) {
+      append_log_utf8(log_path, L"safeboot_removed");
+    } else if (rc != ERROR_FILE_NOT_FOUND && rc != ERROR_PATH_NOT_FOUND) {
+      wchar_t line[256];
+      _snwprintf(line, sizeof(line) / sizeof(line[0]), L"safeboot_remove_warning rc=%ld", (long)rc);
+      line[(sizeof(line) / sizeof(line[0])) - 1] = 0;
+      append_log_utf8(log_path, line);
+    }
+  }
+}
+
 static void delete_service_by_name(const wchar_t *service_name, const wchar_t *log_path) {
+  unregister_safeboot_service_keys(service_name, log_path);
   SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
   if (!scm) return;
   SC_HANDLE svc = OpenServiceW(scm, service_name, DELETE | SERVICE_STOP | SERVICE_QUERY_STATUS);

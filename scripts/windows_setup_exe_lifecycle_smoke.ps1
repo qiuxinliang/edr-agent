@@ -302,6 +302,28 @@ function Assert-InstalledRuntime(
   $null=Get-LifecycleRuntimeOwner
   Add-Evidence $Stage "verified" "version=$actualVersion mode=$RuntimeMode owner=running process=running"
 }
+function Assert-SafeBootState([string] $Stage, [bool] $ExpectedPresent) {
+  if ($RuntimeMode -cne 'service') { return }
+  foreach ($mode in @('Minimal', 'Network')) {
+    $regPath = "HKLM:\SYSTEM\CurrentControlSet\Control\SafeBoot\$mode\$ServiceName"
+    $exists = Test-Path -LiteralPath $regPath
+    if ($ExpectedPresent) {
+      if (-not $exists) {
+        throw "$Stage expected SafeBoot registry key to exist: $regPath"
+      }
+      $val = (Get-Item -LiteralPath $regPath).GetValue('')
+      if ($val -cne 'Service') {
+        throw "$Stage SafeBoot key $regPath default value mismatch: '$val'"
+      }
+    } else {
+      if ($exists) {
+        throw "$Stage expected SafeBoot registry key to be removed: $regPath"
+      }
+    }
+  }
+  Add-Evidence $Stage 'safeboot_verified' "expected_present=$ExpectedPresent"
+}
+
 function Invoke-UninstallerAndAssertCleanup([string] $Stage) {
   $uninstaller = Join-Path $InstallDir "unins000.exe"
   $uninstallLog = Join-Path $EvidenceDir ($Stage + ".setup.log")
@@ -930,7 +952,9 @@ try {
   # not hide whether the candidate can install and uninstall on a clean host.
   Invoke-Installer $TargetSetupExe "install-target-fresh" $false
   Assert-InstalledRuntime $TargetVersion "install-target-fresh" $true $true
+  Assert-SafeBootState "install-target-fresh" $true
   Invoke-UninstallerAndAssertCleanup "uninstall-target-fresh"
+  Assert-SafeBootState "uninstall-target-fresh" $false
 
   # Start with the immutable old Setup and the updater materialized by that
   # actual old Agent. Keep the separate direct-Setup path below unchanged.
@@ -1037,6 +1061,7 @@ try {
     Add-Evidence 'candidate-installer-timeout' 'verified' 'original Setup timed out; Job empty; runtime/config/owner/uninstall identity restored; queue/evidence marker bytes preserved'
   }
   Invoke-UninstallerAndAssertCleanup 'uninstall-old-updater-target'
+  Assert-SafeBootState 'uninstall-old-updater-target' $false
 
   # Then verify the cross-version compatibility path using a baseline that is
   # freshly installed and validated in this same native-runner job.
@@ -1052,6 +1077,7 @@ try {
   }
   Invoke-Installer $TargetSetupExe "upgrade-target" $true
   Assert-InstalledRuntime $TargetVersion "upgrade-target" $true $true
+  Assert-SafeBootState "upgrade-target" $true
   if ($SignedPublisherValidation) {
     Assert-LifecyclePreservationSnapshot $rollbackSnapshot 'signed-setup-upgrade'
     Test-LifecycleStorageReadback $rollbackStorage 'setup-target'
@@ -1061,6 +1087,7 @@ try {
   if ($SkipSetupRollback) {
     Add-Evidence "rollback-baseline" "skipped" "legacy baseline predates the immutable full-Setup rollback contract; native runtime rollback remains mandatory"
     Invoke-UninstallerAndAssertCleanup "uninstall-after-upgrade"
+    Assert-SafeBootState "uninstall-after-upgrade" $false
   } else {
     Invoke-Installer $BaselineSetupExe "rollback-baseline" $true
     Assert-InstalledRuntime $BaselineVersion "rollback-baseline"
