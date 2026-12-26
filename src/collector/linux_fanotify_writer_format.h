@@ -127,6 +127,38 @@ static inline int edr_fanotify_format_write_event(uint32_t pid, uint64_t start_n
   return n;
 }
 
+static inline int edr_fanotify_format_exited_write_event(uint32_t pid,
+                                                         uint64_t event_boot_ns,
+                                                         uint64_t bytes,
+                                                         uint64_t dev,
+                                                         uint64_t inode,
+                                                         const char *path,
+                                                         char *out,
+                                                         size_t cap) {
+  if (!out || !cap || !pid || pid > (uint32_t)INT_MAX || !event_boot_ns ||
+      !bytes || bytes > (uint64_t)INT_MAX || !inode ||
+      !edr_fanotify_canonical_path(path)) {
+    return -1;
+  }
+  char path_hex[EDR_FANOTIFY_PATH_MAX * 2u + 1u];
+  if (edr_fanotify_hex_cstr(path, EDR_FANOTIFY_PATH_MAX, path_hex, sizeof(path_hex)) != 0) {
+    return -1;
+  }
+  int n = snprintf(
+      out, cap,
+      "{\"schema\":\"edr.linux.file_write.exited.v1\",\"pid\":%" PRIu32
+      ",\"tid\":%" PRIu32 ",\"event_boot_ns\":\"%" PRIu64
+      "\",\"bytes\":%" PRIu64 ",\"operation\":\"write\",\"dev\":\"%" PRIu64
+      "\",\"inode\":\"%" PRIu64 "\",\"path_hex\":\"%s\","
+      "\"identity_state\":\"exited\",\"complete\":true}\n",
+      pid, pid, event_boot_ns, bytes, dev, inode, path_hex);
+  if (n <= 0 || (size_t)n >= cap) {
+    out[0] = '\0';
+    return -1;
+  }
+  return n;
+}
+
 static inline int edr_fanotify_format_status(const char *state, const char *cause,
                                              uint64_t events, uint64_t dropped,
                                              int dropped_unknown, unsigned scope_count,

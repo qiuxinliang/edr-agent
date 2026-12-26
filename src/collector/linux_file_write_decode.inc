@@ -92,6 +92,44 @@ static int writer_event_slot(const cJSON *object, EdrEventSlot *slot) {
   return 1;
 }
 
+static int writer_exited_event_slot(const cJSON *object, EdrEventSlot *slot) {
+  uint64_t pid, tid, bytes, event, dev, inode;
+  char path[256];
+  const char *op = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(object, "operation"));
+  const char *id_state = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(object, "identity_state"));
+  if (cJSON_GetArraySize(object) != 11 ||
+      !cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(object, "complete")) ||
+      !op || (strcmp(op, "write") && strcmp(op, "writev")) ||
+      !id_state || strcmp(id_state, "exited") != 0 ||
+      !writer_count(object, "pid", INT_MAX, &pid) || !pid ||
+      !writer_count(object, "tid", INT_MAX, &tid) || tid != pid ||
+      !writer_count(object, "bytes", INT_MAX, &bytes) || !bytes ||
+      !writer_decimal(object, "event_boot_ns", &event) || !event ||
+      !writer_decimal(object, "dev", &dev) || !writer_decimal(object, "inode", &inode) || !inode ||
+      !writer_hex_text(object, "path_hex", path, sizeof(path)) || path[0] != '/' ||
+      path[strlen(path) - 1] == '/' || strstr(path, "//") || strstr(path, "/./") || strstr(path, "/../"))
+    return 0;
+
+  const char *leaf = strrchr(path, '/') + 1;
+  if (!strcmp(leaf, ".") || !strcmp(leaf, "..")) return 0;
+  uint64_t now = writer_boot_time_ns(), realtime = edr_realtime_ns();
+  if (!s_boot_epoch_s || event > now || now - event > realtime) return 0;
+  slot->type = EDR_EVENT_FILE_WRITE;
+  slot->timestamp_ns = realtime - (now - event);
+  slot->linux_child_start_ns = 0; /* Explicitly unverified: never bind PID-reuse kills. */
+  slot->linux_boot_epoch_s = s_boot_epoch_s;
+  int n = snprintf((char *)slot->data, sizeof(slot->data),
+      "ETW1\nprov=ebpf\nsensor=fanotify\nsyscall_name=%s\nsyscall_result=%" PRIu64
+      "\nsyscall_success=true\npid=%" PRIu64 "\nlinux_exe_basename=<exited>\n"
+      "linux_writer_identity=exited\nfile=%s\nlinux_file_dev=%" PRIu64
+      "\nlinux_file_inode=%" PRIu64 "\nlinux_writer_tid=%" PRIu64
+      "\nlinux_event_boot_ns=%" PRIu64 "\n",
+      op, bytes, pid, path, dev, inode, tid, event);
+  if (n <= 0 || (size_t)n >= sizeof(slot->data)) return 0;
+  slot->size = (uint32_t)n;
+  return 1;
+}
+
 static pthread_mutex_t s_writer_lock = PTHREAD_MUTEX_INITIALIZER;
 static EdrLinuxFileWriterStatus s_writer_status;
 static uint64_t s_writer_status_ns;
@@ -170,7 +208,9 @@ static void push_writer_message(const char *line, int trusted_fifo) {
   EdrEventSlot slot = {0};
   if (schema && !strcmp(schema, "edr.linux.file_write.status.v1")) {
     if (!writer_status_update(object)) atomic_fetch_add(&s_dropped, 1u);
-  } else if (schema && !strcmp(schema, "edr.linux.file_write.v1") && writer_event_slot(object, &slot)) {
+  } else if (schema &&
+             ((!strcmp(schema, "edr.linux.file_write.v1") && writer_event_slot(object, &slot)) ||
+              (!strcmp(schema, "edr.linux.file_write.exited.v1") && writer_exited_event_slot(object, &slot)))) {
     if (edr_event_bus_try_push(s_bus, &slot)) {
       pthread_mutex_lock(&s_health_lock);
       s_health.ebpf_session_events++;

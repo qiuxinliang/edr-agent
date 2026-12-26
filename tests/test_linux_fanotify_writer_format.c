@@ -46,6 +46,18 @@ int main(void) {
   assert(strstr(line, "\"dropped\":null") != NULL);
   assert(edr_fanotify_format_status("ready", "ok", 0, 0, 1, 2, line, sizeof(line)) == -1);
 
+  assert(edr_fanotify_format_exited_write_event(
+             4242u, 2000000ULL, 512ULL, 8388625ULL, 98765ULL, "/data1/a.bin", line, sizeof(line)) > 0);
+  assert(strstr(line, "\"schema\":\"edr.linux.file_write.exited.v1\"") != NULL);
+  assert(strstr(line, "\"pid\":4242,\"tid\":4242") != NULL);
+  assert(strstr(line, "\"identity_state\":\"exited\",\"complete\":true}\n") != NULL);
+  assert(edr_fanotify_format_exited_write_event(
+             0u, 2000000ULL, 512ULL, 8388625ULL, 98765ULL, "/data1/a.bin", line, sizeof(line)) == -1);
+  assert(edr_fanotify_format_exited_write_event(
+             4242u, 0ULL, 512ULL, 8388625ULL, 98765ULL, "/data1/a.bin", line, sizeof(line)) == -1);
+  assert(edr_fanotify_format_exited_write_event(
+             4242u, 2000000ULL, 512ULL, 8388625ULL, 98765ULL, "../bad", line, sizeof(line)) == -1);
+
   puts("PASS test_linux_fanotify_writer_format");
   return 0;
 }

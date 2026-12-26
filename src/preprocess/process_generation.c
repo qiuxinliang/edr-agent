@@ -1,5 +1,12 @@
 #include "edr/process_generation.h"
 #include "edr/parent_pid.h"
+#if defined(__linux__)
+#include "edr/linux_mount_policy.h"
+#include <errno.h>
+#include <signal.h>
+#include <time.h>
+#include <unistd.h>
+#endif
 
 #include <limits.h>
 #include <stddef.h>
@@ -405,11 +412,150 @@ char *edr_process_command_line_query_alloc(void *handle, char *reason, size_t ca
 
 int edr_process_terminate_checked(uint32_t pid, uint64_t expected_creation_filetime,
                                   uint32_t timeout_ms, char *reason, size_t reason_cap) {
+#if defined(__linux__)
+  if (pid <= 1u || (pid_t)pid == getpid()) {
+    set_reason(reason, reason_cap, "invalid_or_self_process_target");
+    return 0;
+  }
+  if (!expected_creation_filetime) {
+    set_reason(reason, reason_cap, "observed_process_identity_required");
+    return 0;
+  }
+  char stat_path[64];
+  snprintf(stat_path, sizeof(stat_path), "/proc/%u/stat", (unsigned)pid);
+  FILE *sf = fopen(stat_path, "r");
+  if (!sf) {
+    set_reason(reason, reason_cap,
+               (errno == ENOENT || errno == ESRCH) ? "process_already_gone" : "proc_stat_open_failed");
+    return 0;
+  }
+  char sbuf[1024];
+  size_t sgot = fread(sbuf, 1, sizeof(sbuf) - 1u, sf);
+  fclose(sf);
+  if (sgot == 0u) {
+    set_reason(reason, reason_cap, "proc_stat_read_failed");
+    return 0;
+  }
+  sbuf[sgot] = '\0';
+  const char *lp = strchr(sbuf, '(');
+  const char *rp = strrchr(sbuf, ')');
+  if (!lp || !rp || rp <= lp || rp[1] != ' ') {
+    set_reason(reason, reason_cap, "proc_stat_parse_failed");
+    return 0;
+  }
+  if (rp[2] == 'Z' || rp[2] == 'X') {
+    set_reason(reason, reason_cap, "process_already_gone");
+    return 0;
+  }
+  char comm[256] = {0};
+  size_t clen = (size_t)(rp - lp - 1);
+  if (clen >= sizeof(comm)) clen = sizeof(comm) - 1u;
+  memcpy(comm, lp + 1, clen);
+  comm[clen] = '\0';
+  if (edr_linux_protected_process_name(comm)) {
+    set_reason(reason, reason_cap, "protected_process_target");
+    return 0;
+  }
+  char exe_link[64], live_exe[512];
+  snprintf(exe_link, sizeof(exe_link), "/proc/%u/exe", (unsigned)pid);
+  ssize_t elen = readlink(exe_link, live_exe, sizeof(live_exe) - 1u);
+  if (elen > 0) {
+    live_exe[elen] = '\0';
+    const char *del = " (deleted)";
+    size_t dlen = strlen(del);
+    if ((size_t)elen > dlen && strcmp(live_exe + elen - dlen, del) == 0) {
+      live_exe[elen - dlen] = '\0';
+    }
+    if (edr_linux_protected_process_name(live_exe)) {
+      set_reason(reason, reason_cap, "protected_process_target");
+      return 0;
+    }
+  }
+  uint64_t live_ticks = 0u;
+  unsigned field = 3u;
+  char *save = NULL;
+  for (char *tok = strtok_r((char *)rp + 2, " ", &save); tok && field <= 22u;
+       tok = strtok_r(NULL, " ", &save), field++) {
+    if (field == 22u) live_ticks = strtoull(tok, NULL, 10);
+  }
+  long clk_tck = sysconf(_SC_CLK_TCK);
+  if (!live_ticks || clk_tck <= 0) {
+    set_reason(reason, reason_cap, "proc_starttime_unavailable");
+    return 0;
+  }
+  uint64_t btime_s = 0u;
+  FILE *bf = fopen("/proc/stat", "r");
+  if (bf) {
+    char bline[256];
+    while (fgets(bline, sizeof(bline), bf) != NULL) {
+      if (strncmp(bline, "btime ", 6) == 0) {
+        btime_s = strtoull(bline + 6, NULL, 10);
+        break;
+      }
+    }
+    fclose(bf);
+  }
+  uint64_t live_start_ns = (live_ticks / (uint64_t)clk_tck) * UINT64_C(1000000000) +
+                           ((live_ticks % (uint64_t)clk_tck) * UINT64_C(1000000000)) / (uint64_t)clk_tck;
+  uint64_t one_tick_ns = UINT64_C(1000000000) / (uint64_t)clk_tck;
+  int gen_ok = 0;
+  if (expected_creation_filetime >= UINT64_C(116444736000000000)) {
+    if (btime_s > 0u) {
+      uint64_t live_ft = (btime_s + UINT64_C(11644473600)) * UINT64_C(10000000) + live_start_ns / 100u;
+      uint64_t diff = expected_creation_filetime > live_ft
+                          ? expected_creation_filetime - live_ft
+                          : live_ft - expected_creation_filetime;
+      if (diff <= UINT64_C(20000000)) gen_ok = 1;
+    }
+  } else if (expected_creation_filetime >= UINT64_C(1000000000)) {
+    uint64_t diff = expected_creation_filetime > live_start_ns
+                        ? expected_creation_filetime - live_start_ns
+                        : live_start_ns - expected_creation_filetime;
+    if (diff <= one_tick_ns) gen_ok = 1;
+  } else {
+    if (expected_creation_filetime == live_ticks) gen_ok = 1;
+  }
+  if (!gen_ok) {
+    set_reason(reason, reason_cap, "process_generation_mismatch");
+    return 0;
+  }
+  if (kill((pid_t)pid, SIGKILL) != 0) {
+    set_reason(reason, reason_cap, errno == ESRCH ? "process_already_gone" : "kill_failed");
+    return 0;
+  }
+  uint32_t wait_ms = timeout_ms;
+  if (wait_ms < 50u) wait_ms = 50u;
+  if (wait_ms > 10000u) wait_ms = 10000u;
+  for (uint32_t elapsed = 0u; elapsed < wait_ms; elapsed += 5u) {
+    if (kill((pid_t)pid, 0) == -1 && errno == ESRCH) {
+      set_reason(reason, reason_cap, "process_exit_verified");
+      return 1;
+    }
+    FILE *zf = fopen(stat_path, "r");
+    if (!zf) {
+      set_reason(reason, reason_cap, "process_exit_verified");
+      return 1;
+    }
+    char zbuf[256];
+    size_t zgot = fread(zbuf, 1, sizeof(zbuf) - 1u, zf);
+    fclose(zf);
+    zbuf[zgot] = '\0';
+    const char *zrp = strrchr(zbuf, ')');
+    if (zrp && zrp[1] == ' ' && (zrp[2] == 'Z' || zrp[2] == 'X')) {
+      set_reason(reason, reason_cap, "process_exit_verified");
+      return 1;
+    }
+    usleep(5000);
+  }
+  set_reason(reason, reason_cap, "process_exit_timeout");
+  return 0;
+#else
   (void)pid; (void)expected_creation_filetime; (void)timeout_ms;
   /* No safe process-object binding is implemented by this Windows identity
    * module on other platforms. Never degrade a signed target to PID-only kill. */
   set_reason(reason, reason_cap, "verified_termination_unsupported_platform");
   return 0;
+#endif
 }
 
 int edr_process_generation_query_live(void *native_process_handle,

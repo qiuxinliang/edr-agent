@@ -1,0 +1,73 @@
+name: Linux EL7 Portable Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Build mode (verify_stub for glibc 2.17 verification, production for locked vcpkg portable release)
+        required: true
+        default: verify_stub
+        type: choice
+        options:
+          - verify_stub
+          - production
+      agent_version:
+        description: Optional explicit EDR_AGENT_VERSION_STRING
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  el7-amd64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout edr-agent
+        uses: actions/checkout@v4
+
+      - name: Syntax and unit checks for Linux fanotify and launcher
+        run: |
+          bash -n install/linux/install.sh
+          bash -n install/linux/edr-ebpf-trace.sh
+          bash -n scripts/build_linux_el7_portable_docker.sh
+          gcc -std=c11 -D_GNU_SOURCE -Iinclude -Isrc/collector \
+            tests/test_linux_fanotify_writer_format.c -o /tmp/test_linux_fanotify_writer_format
+          /tmp/test_linux_fanotify_writer_format
+          sudo python3 -m unittest tests/test_linux_file_writer_launcher.py tests/test_linux_managed_release.py -v
+
+      - name: Build EL7 glibc 2.17 verification artifact
+        if: inputs.mode == 'verify_stub'
+        env:
+          EDR_EL7_VERIFY_STUB: "1"
+          EDR_EL7_BUILD_DIR: ${{ runner.temp }}/edr-el7-build
+          EDR_AGENT_VERSION: ${{ inputs.agent_version }}
+        run: ./scripts/build_linux_el7_portable_docker.sh
+
+      - name: Validate production portable inputs
+        if: inputs.mode == 'production'
+        run: |
+          if [[ -z "${EDR_PCRE2_VCPKG_ROOT:-}" || -z "${EDR_EL7_PORTABLE_RUNTIME:-}" ]]; then
+            echo "Production EL7 portable build requires EDR_PCRE2_VCPKG_ROOT and EDR_EL7_PORTABLE_RUNTIME on the runner." >&2
+            exit 1
+          fi
+
+      - name: Build EL7 glibc 2.17 production portable package
+        if: inputs.mode == 'production'
+        env:
+          EDR_EL7_VERIFY_STUB: "0"
+          EDR_EL7_BUILD_DIR: ${{ runner.temp }}/edr-el7-build
+          EDR_AGENT_VERSION: ${{ inputs.agent_version }}
+        run: ./scripts/build_linux_el7_portable_docker.sh
+
+      - name: Upload EL7 build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: edr-agent-linux-el7-amd64-${{ inputs.mode }}
+          path: |
+            ${{ runner.temp }}/edr-el7-build/edr-agent-el7-verify-amd64.tar.gz
+            ${{ runner.temp }}/edr-el7-build/edr-agent-linux-amd64.zip
+          if-no-files-found: error
+          retention-days: 14

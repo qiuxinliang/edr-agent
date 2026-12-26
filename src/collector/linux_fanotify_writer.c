@@ -150,16 +150,24 @@ static int mark_unique_mounts(struct fan_session *s) {
 }
 
 static int read_writer_identity(pid_t pid, long clk_tck, uint64_t *start_ns_out,
-                                char *exe_base, size_t exe_cap) {
+                                char *exe_base, size_t exe_cap, int *exited_out) {
+  if (exited_out) *exited_out = 0;
   if (pid <= 0 || clk_tck <= 0) return -1;
   char spath[64];
   snprintf(spath, sizeof(spath), "/proc/%d/stat", (int)pid);
   int fd = open(spath, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return -1;
+  if (fd < 0) {
+    if (exited_out && (errno == ENOENT || errno == ESRCH)) *exited_out = 1;
+    return -1;
+  }
   char sbuf[1024];
   ssize_t n = read(fd, sbuf, sizeof(sbuf) - 1u);
+  int read_err = errno;
   close(fd);
-  if (n <= 0) return -1;
+  if (n <= 0) {
+    if (exited_out && n < 0 && (read_err == ENOENT || read_err == ESRCH)) *exited_out = 1;
+    return -1;
+  }
   sbuf[n] = '\0';
   uint64_t ticks = 0;
   if (edr_fanotify_parse_proc_stat_starttime(sbuf, &ticks) != 0) return -1;
@@ -170,7 +178,10 @@ static int read_writer_identity(pid_t pid, long clk_tck, uint64_t *start_ns_out,
   char epath[64], target[PATH_MAX];
   snprintf(epath, sizeof(epath), "/proc/%d/exe", (int)pid);
   ssize_t el = readlink(epath, target, sizeof(target) - 1u);
-  if (el <= 0) return -1;
+  if (el <= 0) {
+    if (exited_out && el < 0 && (errno == ENOENT || errno == ESRCH)) *exited_out = 1;
+    return -1;
+  }
   target[el] = '\0';
   const char *slash = strrchr(target, '/');
   const char *base = slash ? slash + 1 : target;
@@ -204,24 +215,36 @@ static void handle_fan_event(struct fan_session *s, const struct fanotify_event_
     return;
   }
 
-  uint64_t start_ns = 0;
-  char exe_base[EDR_FANOTIFY_EXE_MAX];
-  if (read_writer_identity(meta->pid, s->clk_tck, &start_ns, exe_base, sizeof(exe_base)) != 0) {
-    s->dropped++;
-    return;
-  }
   uint64_t now = boot_ns();
   uint64_t dev = kernel_dev(st.st_dev);
   uint64_t bytes = (uint64_t)st.st_size;
   if (bytes > (uint64_t)INT_MAX) bytes = (uint64_t)INT_MAX;
-  if (!now || !dev || now < start_ns) {
+  if (!now || !dev) {
     s->dropped++;
     return;
   }
+
+  uint64_t start_ns = 0;
+  char exe_base[EDR_FANOTIFY_EXE_MAX];
+  int exited = 0;
   char line[2048];
-  int len = edr_fanotify_format_write_event((uint32_t)meta->pid, start_ns, now, bytes,
-                                            dev, (uint64_t)st.st_ino, path, exe_base,
-                                            line, sizeof(line));
+  int len = -1;
+  if (read_writer_identity(meta->pid, s->clk_tck, &start_ns, exe_base, sizeof(exe_base), &exited) == 0) {
+    if (now < start_ns) {
+      s->dropped++;
+      return;
+    }
+    len = edr_fanotify_format_write_event((uint32_t)meta->pid, start_ns, now, bytes,
+                                          dev, (uint64_t)st.st_ino, path, exe_base,
+                                          line, sizeof(line));
+  } else if (exited) {
+    len = edr_fanotify_format_exited_write_event((uint32_t)meta->pid, now, bytes,
+                                                 dev, (uint64_t)st.st_ino, path,
+                                                 line, sizeof(line));
+  } else {
+    s->dropped++;
+    return;
+  }
   if (len <= 0 || write_line(s, line, (size_t)len) != 0) {
     s->dropped++;
   } else {

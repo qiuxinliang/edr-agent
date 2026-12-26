@@ -14,6 +14,7 @@
 #include <tlhelp32.h>
 #elif defined(__linux__)
 #include <dirent.h>
+#include <unistd.h>
 #endif
 
 static int auto_contain_is_kill_tree(void) {
@@ -171,10 +172,43 @@ static size_t discover_windows_tree(uint32_t root_pid, uint64_t root_creation,
   return count;
 }
 #elif defined(__linux__)
+static uint64_t linux_read_btime_s(void) {
+  FILE *fp = fopen("/proc/stat", "r");
+  if (!fp) return 0u;
+  char line[256];
+  uint64_t btime = 0u;
+  while (fgets(line, sizeof(line), fp) != NULL) {
+    if (strncmp(line, "btime ", 6) == 0) {
+      btime = strtoull(line + 6, NULL, 10);
+      break;
+    }
+  }
+  fclose(fp);
+  return btime;
+}
+
+static uint64_t linux_convert_starttime(uint64_t ticks, long clk_tck,
+                                        uint64_t btime_s, uint64_t ref_unit) {
+  if (!ticks) return 0u;
+  if (ref_unit >= UINT64_C(116444736000000000) && clk_tck > 0 && btime_s > 0u) {
+    uint64_t start_ns = (ticks / (uint64_t)clk_tck) * UINT64_C(1000000000) +
+                        ((ticks % (uint64_t)clk_tck) * UINT64_C(1000000000)) / (uint64_t)clk_tck;
+    return (btime_s + UINT64_C(11644473600)) * UINT64_C(10000000) + start_ns / 100u;
+  }
+  if (ref_unit >= UINT64_C(1000000000) && clk_tck > 0) {
+    return (ticks / (uint64_t)clk_tck) * UINT64_C(1000000000) +
+           ((ticks % (uint64_t)clk_tck) * UINT64_C(1000000000)) / (uint64_t)clk_tck;
+  }
+  return ticks;
+}
+
 static size_t discover_linux_tree(uint32_t root_pid, uint64_t root_creation,
                                   EdrProcessTreeNodeSpec *nodes, size_t count, size_t max_nodes) {
   DIR *dir = opendir("/proc");
   if (!dir) return count;
+  long clk_tck = sysconf(_SC_CLK_TCK);
+  uint64_t btime_s = linux_read_btime_s();
+  uint64_t tol = (root_creation >= UINT64_C(116444736000000000)) ? UINT64_C(20000000) : 0u;
   typedef struct {
     uint32_t pid;
     uint32_t ppid;
@@ -212,7 +246,7 @@ static size_t discover_linux_tree(uint32_t root_pid, uint64_t root_creation,
     if (ppid > 0u) {
       entries[n_entries].pid = (uint32_t)p;
       entries[n_entries].ppid = ppid;
-      entries[n_entries].creation = starttime;
+      entries[n_entries].creation = linux_convert_starttime(starttime, clk_tck, btime_s, root_creation);
       n_entries++;
     }
   }
@@ -223,7 +257,9 @@ static size_t discover_linux_tree(uint32_t root_pid, uint64_t root_creation,
     uint32_t cur_pid = nodes[scan_idx].pid;
     uint64_t cur_ctime = nodes[scan_idx].process_creation_filetime_100ns;
     for (size_t i = 0u; i < n_entries && count < max_nodes; i++) {
-      if (entries[i].ppid == cur_pid && entries[i].creation >= cur_ctime && entries[i].creation >= root_creation) {
+      if (entries[i].ppid == cur_pid &&
+          entries[i].creation + tol >= cur_ctime &&
+          entries[i].creation + tol >= root_creation) {
         count = append_tree_node_unique(nodes, count, max_nodes, entries[i].pid, entries[i].creation);
       }
     }
