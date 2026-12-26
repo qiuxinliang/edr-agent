@@ -485,7 +485,8 @@ static const wchar_t *const EDR_SERVICE_HARDENED_SDDL =
     L"D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCLCSWRPLOCRRC;;;BA)"
     L"(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
 static const wchar_t *const EDR_SERVICE_MAINTENANCE_SDDL =
-    L"D:(A;;GA;;;SY)(A;;GA;;;BA)";
+    L"D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)"
+    L"(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
 
 static void enable_take_ownership_privilege(void) {
   HANDLE token = NULL;
@@ -527,6 +528,15 @@ static void apply_service_sddl(SC_HANDLE svc, const wchar_t *sddl, const wchar_t
     append_log_utf8(log_path, line);
   }
   LocalFree(sd);
+}
+
+static int service_dacl_hardening_requested(void) {
+  wchar_t raw[32];
+  DWORD n = GetEnvironmentVariableW(L"EDR_HARDEN_SERVICE_DACL", raw,
+                                    (DWORD)(sizeof(raw) / sizeof(raw[0])));
+  if (n == 0 || n >= (DWORD)(sizeof(raw) / sizeof(raw[0]))) return 0;
+  return _wcsicmp(raw, L"1") == 0 || _wcsicmp(raw, L"true") == 0 ||
+         _wcsicmp(raw, L"yes") == 0 || _wcsicmp(raw, L"on") == 0;
 }
 
 static void harden_service_dacl(SC_HANDLE scm, const wchar_t *service_name, const wchar_t *log_path) {
@@ -1253,7 +1263,15 @@ static int stage_install_service(const wchar_t *install_dir, const wchar_t *exe_
     return 35;
   }
 
-  harden_service_dacl(scm, service_name, log_path);
+  /* Keep default SCM service DACL while pre-3.2.858 rollback baselines
+   * (without maintenance unlock) remain supported. Opt in via
+   * EDR_HARDEN_SERVICE_DACL=1; flip default only after the minimum
+   * supported rollback baseline includes unlock_service_dacl_for_maintenance. */
+  if (service_dacl_hardening_requested()) {
+    harden_service_dacl(scm, service_name, log_path);
+  } else {
+    append_log_utf8(log_path, L"service_dacl_harden_skipped reason=rollback_compat_default_off");
+  }
   CloseServiceHandle(svc);
   CloseServiceHandle(scm);
   register_safeboot_service_keys(service_name, log_path);

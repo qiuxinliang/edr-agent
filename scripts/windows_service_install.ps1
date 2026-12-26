@@ -23,7 +23,8 @@ param(
   [switch]$KeepOfflineQueue,
   [switch]$KeepEvidenceCache,
   [switch]$NoStart,
-  [switch]$EnableResponseActions
+  [switch]$EnableResponseActions,
+  [switch]$HardenServiceDacl
 )
 
 $ErrorActionPreference = "Stop"
@@ -281,7 +282,15 @@ function Get-FDWindowsArch {
 }
 
 $Script:EdrServiceHardenedSddl = "D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCLCSWRPLOCRRC;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)"
-$Script:EdrServiceMaintenanceSddl = "D:(A;;GA;;;SY)(A;;GA;;;BA)"
+$Script:EdrServiceMaintenanceSddl = "D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)"
+
+function Test-ServiceDaclHardeningRequested {
+  if ($HardenServiceDacl) { return $true }
+  if ($env:EDR_HARDEN_SERVICE_DACL -and $env:EDR_HARDEN_SERVICE_DACL.Trim() -match '^(?i:1|true|yes|on)$') {
+    return $true
+  }
+  return $false
+}
 
 function Harden-AgentServiceDacl([string]$Name) {
   try {
@@ -441,7 +450,11 @@ function Install-AgentService {
       "actions=", "restart/60000/restart/60000",
       "reset=", "86400"
     )
-    Harden-AgentServiceDacl $ServiceName
+    if (Test-ServiceDaclHardeningRequested) {
+      Harden-AgentServiceDacl $ServiceName
+    } else {
+      Write-Host "Service DACL hardening skipped (rollback_compat_default_off): $ServiceName"
+    }
     Register-AgentSafeBoot $ServiceName
     foreach ($taskName in @($ServiceName, "EdrAgent")) {
       try { Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue } catch {}
@@ -475,7 +488,11 @@ function Install-AgentService {
     "actions=", "restart/60000/restart/60000",
     "reset=", "86400"
   )
-  Harden-AgentServiceDacl $ServiceName
+  if (Test-ServiceDaclHardeningRequested) {
+    Harden-AgentServiceDacl $ServiceName
+  } else {
+    Write-Host "Service DACL hardening skipped (rollback_compat_default_off): $ServiceName"
+  }
   Register-AgentSafeBoot $ServiceName
   foreach ($taskName in @($ServiceName, "EdrAgent")) {
     try { Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue } catch {}
