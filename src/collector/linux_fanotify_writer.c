@@ -17,6 +17,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/fanotify.h>
+#ifndef FAN_MARK_FILESYSTEM
+#define FAN_MARK_FILESYSTEM 0x00000100
+#endif
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <time.h>
@@ -128,10 +131,18 @@ static int mark_unique_mounts(struct fan_session *s) {
       if (s->marked_devs[j] == st.st_dev) { seen = 1; break; }
     }
     if (seen) continue;
-    if (fanotify_mark(s->fan_fd, FAN_MARK_ADD | FAN_MARK_MOUNT,
+    /* Prefer superblock-wide FAN_MARK_FILESYSTEM (Linux 4.20+) so host writes
+     * remain visible across systemd private mount namespaces (ProtectSystem=strict,
+     * PrivateTmp=true). Fall back to FAN_MARK_MOUNT on older 4.19 kernels or
+     * filesystems rejecting filesystem marks. */
+    if (fanotify_mark(s->fan_fd, FAN_MARK_ADD | FAN_MARK_FILESYSTEM,
                       FAN_CLOSE_WRITE, AT_FDCWD, s->scopes[i]) != 0) {
-      s->partial = 1;
-      continue;
+      if ((errno != EINVAL && errno != EOPNOTSUPP && errno != ENOSYS) ||
+          fanotify_mark(s->fan_fd, FAN_MARK_ADD | FAN_MARK_MOUNT,
+                        FAN_CLOSE_WRITE, AT_FDCWD, s->scopes[i]) != 0) {
+        s->partial = 1;
+        continue;
+      }
     }
     s->marked_devs[s->marked_count++] = st.st_dev;
   }
