@@ -98,6 +98,11 @@ jobs:
             if (-not (Test-Path -LiteralPath (Join-Path $inputs $name) -PathType Leaf)) { throw "Missing canonical P0 integration test input: $name" }
           }
           "EDR_BACKEND_CONFIG_DIR=$inputs" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $matrixPath = Join-Path $inputs 'p0_validation_matrix_data.inc'
+          if (Test-Path -LiteralPath $matrixPath -PathType Leaf) {
+            $matrixSha = (Get-FileHash -LiteralPath $matrixPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            "EDR_P0_TEST_MATRIX_SHA256=$matrixSha" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
       - name: Validate release scripts with Windows PowerShell 5.1
         if: ${{ !inputs.retention_cost_diagnostic_only }}
         shell: powershell
@@ -314,6 +319,7 @@ jobs:
             -DEDR_WITH_YARA=ON `
             -DEDR_REQUIRE_YARA=ON `
             "-DEDR_P0_TEST_CONFIG_DIR=$env:EDR_BACKEND_CONFIG_DIR" `
+            "-DEDR_P0_TEST_MATRIX_SHA256=$env:EDR_P0_TEST_MATRIX_SHA256" `
             -DEDR_BUILD_TESTS=ON
           if (-not $?) { throw "cmake configure failed" }
 
