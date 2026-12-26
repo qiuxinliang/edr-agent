@@ -468,15 +468,23 @@ static int has_ransom_recovery_tamper_indicator(const EdrBehaviorRecord *r) {
   const char *s = r->cmdline[0] ? r->cmdline : r->script_snippet;
   const char *n = r->process_name[0] ? r->process_name : base_name(r->exe_path);
   int vss_delete = has_ci(n, "vssadmin.exe") && has_ci(s, "delete") && has_ci(s, "shadows");
+  int vss_resize = (has_ci(n, "vssadmin.exe") || has_ci(s, "vssadmin")) &&
+                   has_ci(s, "resize") && has_ci(s, "shadowstorage");
   int wmic_shadow_delete = has_ci(s, "wmic") && has_ci(s, "shadowcopy") && has_ci(s, "delete");
   int wbadmin_delete = has_ci(n, "wbadmin.exe") && has_ci(s, "delete") &&
                        (has_ci(s, "catalog") || has_ci(s, "backup") || has_ci(s, "systemstatebackup"));
+  int diskshadow_del = has_ci(n, "diskshadow.exe") &&
+                       (has_ci(s, "delete") || has_ci(s, "/s") || has_ci(s, "-s"));
+  int fsutil_usn_del = has_ci(n, "fsutil.exe") && has_ci(s, "usn") && has_ci(s, "deletejournal");
   int bcdedit_recovery = has_ci(n, "bcdedit.exe") &&
                          ((has_ci(s, "recoveryenabled") && has_ci(s, " no")) ||
                           (has_ci(s, "bootstatuspolicy") && has_ci(s, "ignoreallfailures")));
+  int bcdedit_safeboot = (has_ci(n, "bcdedit.exe") && has_ci(s, "safeboot")) ||
+                         has_ci(s, "safeboot minimal") || has_ci(s, "safeboot network");
   int wevtutil_clear = has_ci(n, "wevtutil.exe") &&
                        (has_ci(s, " cl ") || has_ci(s, " clear-log") || has_ci(s, "clearlog"));
-  return vss_delete || wmic_shadow_delete || wbadmin_delete || bcdedit_recovery || wevtutil_clear ||
+  return vss_delete || vss_resize || wmic_shadow_delete || wbadmin_delete || diskshadow_del ||
+         fsutil_usn_del || bcdedit_recovery || bcdedit_safeboot || wevtutil_clear ||
          has_ci(s, "shadowcopy delete") || has_ci(s, "delete shadows") || has_ci(s, "recoveryenabled no") ||
          has_ci(s, "delete catalog") || has_ci(s, "clear-log");
 }
@@ -596,7 +604,71 @@ static int security_product_target_count(const EdrBehaviorRecord *r) {
   return count;
 }
 
+static int detail_value(const char *text, const char *key, char *out, size_t cap);
+static int eq_ci_exact(const char *a, const char *b);
+
+static int is_ident_char_ci(unsigned char c) {
+  return isalnum(c) || c == '_' || c == '-';
+}
+
+static int contains_token_ci(const char *hay, const char *needle) {
+  if (!hay || !needle || !needle[0]) {
+    return 0;
+  }
+  size_t nlen = strlen(needle);
+  for (const char *p = hay; *p; p++) {
+    if (p != hay && is_ident_char_ci((unsigned char)p[-1])) {
+      continue;
+    }
+    size_t i = 0;
+    while (i < nlen && p[i] &&
+           tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+      i++;
+    }
+    if (i == nlen && (p[i] == '\0' || !is_ident_char_ci((unsigned char)p[i]))) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int targets_own_edr_agent(const EdrBehaviorRecord *r) {
+  if (!r) {
+    return 0;
+  }
+  const char *s = r->cmdline[0] ? r->cmdline : r->script_snippet;
+  const char *n = r->process_name[0] ? r->process_name : base_name(r->exe_path);
+  int verb = has_ci(n, "taskkill.exe") || has_ci(n, "tskill.exe") ||
+             eq_ci_exact(n, "kill") || eq_ci_exact(n, "pkill") ||
+             has_ci(s, "taskkill") || has_ci(s, "tskill") ||
+             has_ci(s, "stop-process") || has_ci(s, "stop-service") ||
+             has_ci(s, "kill -processname") ||
+             contains_token_ci(s, "pkill") ||
+             ((has_ci(n, "wmic.exe") || has_ci(s, "wmic")) && has_ci(s, "terminate")) ||
+             ((has_ci(n, "sc.exe") || has_ci(s, "sc ") || has_ci(s, "sc.exe ")) &&
+              (has_ci(s, "stop") || has_ci(s, "config") || has_ci(s, "delete"))) ||
+             ((has_ci(n, "net.exe") || has_ci(n, "net1.exe") || has_ci(s, "net ") || has_ci(s, "net1 ")) &&
+              has_ci(s, "stop")) ||
+             ((has_ci(n, "systemctl") || has_ci(s, "systemctl")) &&
+              (has_ci(s, "stop") || has_ci(s, "disable")));
+  if (!verb) {
+    return 0;
+  }
+  static const char *const self_targets[] = {
+      "fdsecurityagent", "fdsensor.exe", "fdsensor", "edr_agent", "edr-agent",
+  };
+  for (size_t i = 0; i < sizeof(self_targets) / sizeof(self_targets[0]); i++) {
+    if (contains_token_ci(s, self_targets[i])) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 static int has_security_product_kill_indicator(const EdrBehaviorRecord *r) {
+  if (targets_own_edr_agent(r)) {
+    return 1;
+  }
   const char *env = getenv("EDR_RANSOM_SECURITY_KILL_MIN_TARGETS");
   long min_targets = env && env[0] ? strtol(env, NULL, 10) : 3L;
   if (min_targets < 1L) {
@@ -606,6 +678,50 @@ static int has_security_product_kill_indicator(const EdrBehaviorRecord *r) {
     min_targets = 10L;
   }
   return security_product_target_count(r) >= (int)min_targets;
+}
+
+static int has_byovd_service_driver_indicator(const EdrBehaviorRecord *r) {
+  if (!r || (r->type != EDR_EVENT_SERVICE_CREATE && r->type != EDR_EVENT_DRIVER_LOAD)) {
+    return 0;
+  }
+  static const char *const known_drivers[] = {
+      "rwdrv.sys", "hlpdrv.sys", "poisonx.sys", "throttlestop.sys", "k7rkscan.sys",
+      "bdapiutil.sys", "ene.sys", "eneio64.sys", "tfsysmon.sys", "rtcore64.sys",
+      "dbutil_2_3.sys", "gdrv.sys", "iqvw64e.sys", "aswarpot.sys", "mhyprot2.sys",
+      "procexp152.sys", "truesight.sys", "amsdk.sys", "wamsdk.sys", "wsftprm.sys",
+      "nseckrnl.sys", "gamedriverx64.sys", "viragt64.sys", "zam64.sys", "zamguard.sys",
+      "kavg.sys", "atszio.sys", "winio.sys", "speedfan.sys", "asrdrv.sys", "procexp15",
+  };
+  const char *fields[] = {r->file_path, r->process_name, r->cmdline, r->script_snippet};
+  for (size_t fi = 0; fi < sizeof(fields) / sizeof(fields[0]); fi++) {
+    const char *s = fields[fi];
+    if (!s || !s[0]) continue;
+    for (size_t di = 0; di < sizeof(known_drivers) / sizeof(known_drivers[0]); di++) {
+      if (has_ci(s, known_drivers[di])) {
+        return 1;
+      }
+    }
+  }
+  int is_kernel_driver = (r->type == EDR_EVENT_DRIVER_LOAD);
+  if (!is_kernel_driver && r->operation_evidence[0]) {
+    char svc_type[64];
+    if (detail_value(r->operation_evidence, "service_type", svc_type, sizeof(svc_type))) {
+      is_kernel_driver = has_ci(svc_type, "kernel") || strcmp(svc_type, "1") == 0 ||
+                         eq_ci_exact(svc_type, "0x1") || eq_ci_exact(svc_type, "0x00000001");
+    }
+  }
+  if (is_kernel_driver && has_ci(r->file_path, ".sys")) {
+    static const char *const staging_paths[] = {
+        "\\users\\", "\\temp\\", "\\tmp\\", "\\appdata\\",
+        "\\programdata\\", "\\public\\", "\\downloads\\", "\\perflogs\\",
+    };
+    for (size_t pi = 0; pi < sizeof(staging_paths) / sizeof(staging_paths[0]); pi++) {
+      if (has_ci(r->file_path, staging_paths[pi])) {
+        return 1;
+      }
+    }
+  }
+  return 0;
 }
 
 static int has_exfil_indicator(const EdrBehaviorRecord *r) {
@@ -1699,6 +1815,8 @@ static void build_recommended_forensics(ContextWriter *w, const EdrBehaviorRecor
   if (has_silverfox_indicator(r)) {
     ADD_ACTION("driver_inventory");
     ADD_ACTION("silverfox_artifact_review");
+  } else if (has_byovd_service_driver_indicator(r)) {
+    ADD_ACTION("driver_inventory");
   }
 #undef ADD_ACTION
 }
@@ -2696,10 +2814,10 @@ static int conditional_suppression_signals_clear(const EdrBehaviorRecord *r,
                                                  int ransom_note,
                                                  int security_kill, int exfil,
                                                  int inject, int persistence,
-                                                 int silverfox) {
+                                                 int silverfox, int byovd_driver) {
   return r && !script_ws_padding && !wfp_5447_tamper && !cred && !ransom &&
          !ransom_canary && !ransom_burst && !ransom_note && !security_kill &&
-         !exfil && !inject && !persistence && !silverfox &&
+         !exfil && !inject && !persistence && !silverfox && !byovd_driver &&
          !r->cert_revoked_ancestor &&
          r->type != EDR_EVENT_PROTOCOL_SHELLCODE &&
          r->type != EDR_EVENT_WEBSHELL_DETECTED &&
@@ -2743,6 +2861,7 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
   int webshell_semantic = has_webshell_semantic_indicator(r);
   int persistence = has_persistence_change_indicator(r);
   int silverfox = has_silverfox_indicator(r);
+  int byovd_driver = has_byovd_service_driver_indicator(r);
   int rmm_policy = rmm_enterprise_policy_match(r);
   int fp_feedback = false_positive_feedback_match(r);
   int64_t now_ns = record_time_or_seq(r);
@@ -2806,6 +2925,12 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
     add_reason(out->reason, sizeof(out->reason), "lolbin");
   }
 
+  if (byovd_driver) {
+    if (score < 0.86f) {
+      score = 0.86f;
+    }
+    add_reason(out->reason, sizeof(out->reason), "byovd_vulnerable_driver_service");
+  }
   if (remote) {
     score += 0.22f;
     add_reason(out->reason, sizeof(out->reason), "remote_indicator");
@@ -2946,7 +3071,7 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
     }
   }
 
-  if (fp_feedback && !script_ws_padding && !wfp_5447_tamper && !cred && !ransom && !ransom_burst && !ransom_note && !security_kill && !exfil && !inject && !persistence && !silverfox &&
+  if (fp_feedback && !script_ws_padding && !wfp_5447_tamper && !cred && !ransom && !ransom_burst && !ransom_note && !security_kill && !exfil && !inject && !persistence && !silverfox && !byovd_driver &&
       r->type != EDR_EVENT_PROTOCOL_SHELLCODE && r->type != EDR_EVENT_WEBSHELL_DETECTED &&
       r->type != EDR_EVENT_PMFE_SCAN_RESULT && r->type != EDR_EVENT_LOG_CLEARED &&
       r->type != EDR_EVENT_DEFENDER_ALERT) {
@@ -2954,19 +3079,19 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
     score -= remote ? 0.16f : 0.24f;
     add_reason(out->reason, sizeof(out->reason), "false_positive_feedback_policy");
   }
-  if (mgmt && !remote && !script && !script_ws_padding && !wfp_5447_tamper) {
+  if (mgmt && !remote && !script && !script_ws_padding && !wfp_5447_tamper && !byovd_driver) {
     set_suppression(out, score, "management_tool_noise", "EDR_DETECTION_POLICY_VERSION");
     score -= 0.22f;
     add_reason(out->reason, sizeof(out->reason), "management_tool_noise");
   }
   if (mgmt && rmm_policy && !script && !script_ws_padding && !wfp_5447_tamper && !parent && !cred && !ransom && !ransom_burst && !ransom_note && !security_kill && !exfil && !inject &&
-      !silverfox &&
+      !silverfox && !byovd_driver &&
       !r->cert_revoked_ancestor) {
     set_suppression(out, score, "rmm_enterprise_allowlist_policy", "EDR_DETECTION_RMM_POLICY_VERSION");
     score -= remote ? 0.18f : 0.28f;
     add_reason(out->reason, sizeof(out->reason), "rmm_enterprise_allowlist_policy");
   }
-  if (allow && !remote && !script && !script_ws_padding && !wfp_5447_tamper && !parent && !silverfox && !ransom_canary && !ransom_burst &&
+  if (allow && !remote && !script && !script_ws_padding && !wfp_5447_tamper && !parent && !silverfox && !byovd_driver && !ransom_canary && !ransom_burst &&
       !ransom_note && !security_kill && r->type != EDR_EVENT_PROTOCOL_SHELLCODE &&
       r->type != EDR_EVENT_WEBSHELL_DETECTED && r->type != EDR_EVENT_LOG_CLEARED &&
       r->type != EDR_EVENT_DEFENDER_ALERT) {
@@ -2980,7 +3105,8 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
                                             wfp_5447_tamper, cred, ransom,
                                             ransom_canary, ransom_burst,
                                             ransom_note, security_kill, exfil,
-                                            inject, persistence, silverfox)) {
+                                            inject, persistence, silverfox,
+                                            byovd_driver)) {
     char cond_reason[96] = "";
     int cond_action = 0;
     if (conditional_suppression_match(r, cond_reason, sizeof(cond_reason), &cond_action)) {
@@ -3084,7 +3210,7 @@ int edr_detection_decision_matches_conditional_suppression(
           has_ransom_canary_indicator(r), ransom_burst, ransom_note,
           has_security_product_kill_indicator(r), has_exfil_indicator(r),
           is_injection_event(r), has_persistence_change_indicator(r),
-          has_silverfox_indicator(r))) {
+          has_silverfox_indicator(r), has_byovd_service_driver_indicator(r))) {
     return 0;
   }
   return conditional_suppression_match(r, reason_out, reason_cap, drop_out);

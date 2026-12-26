@@ -1818,6 +1818,189 @@ static void test_p0_admission_promotion_decoupling(void) {
   assert(edr_windows_settingbackup_has_high_signal(&r) == 1);
 }
 
+static void write_sized_entropy_fixture(const char *path, unsigned size, unsigned high_prefix_bytes,
+                                        unsigned high_tail_bytes) {
+  FILE *f = fopen(path, "wb");
+  assert(f != NULL);
+  for (unsigned i = 0; i < size; ++i) {
+    int high = (i < high_prefix_bytes) ||
+               (high_tail_bytes > 0u && i >= size - high_tail_bytes);
+    assert(fputc(high ? (int)(i & 255u) : 'a', f) != EOF);
+  }
+  assert(fclose(f) == 0);
+}
+
+static void test_ransom_resized_inplace_and_replace_encrypt(void) {
+  char dir[512];
+  create_fixture_directory(dir, sizeof(dir));
+  test_setenv("EDR_RANSOM_CONTENT_ENTROPY_ALWAYS", "1");
+  test_setenv("EDR_RANSOM_RATE_CONFIRM_FILES", "20");
+
+  /* Case A: Multi-region resized overwrite (262144 -> 262656 bytes, body encrypted + 512B footer). */
+  {
+    unsigned before = ransom_response_calls;
+    int confirmations = 0;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+      for (unsigned i = 0; i < 20; ++i) {
+        char path[768], payload[1200];
+        EdrEventSlot slot;
+        EdrBehaviorRecord r;
+        EdrDetectionDecision d;
+        snprintf(path, sizeof(path), "%s/rszA-%02u.bin", dir, i);
+        write_sized_entropy_fixture(path, pass ? 262656u : 262144u, pass ? 262656u : 0u, 0u);
+        snprintf(payload, sizeof(payload),
+                 "ETW1\nprov=kfile\npid=59700\nprocess_start_key=9700\n"
+                 "img=C:\\Tools\\fixture.exe\nfile=%s\n", path);
+        fill_slot(&slot, EDR_EVENT_FILE_WRITE, payload);
+        slot.timestamp_ns += (int64_t)(pass * 20u + i) * 1000000000LL;
+        eval_slot(&slot, &r, &d);
+        if (strstr(r.detection_context, "\"kind\":\"ENCRYPTION_CONFIRMED\"")) {
+          assert(pass == 1u);
+          assert(strstr(r.detection_context, "\"confirmation_basis\":\"content_change\""));
+          confirmations++;
+        }
+      }
+    }
+    assert(confirmations > 0);
+    assert(ransom_response_calls == before + 1u);
+    for (unsigned i = 0; i < 20; ++i) {
+      char path[768];
+      snprintf(path, sizeof(path), "%s/rszA-%02u.bin", dir, i);
+      assert(remove(path) == 0);
+    }
+  }
+
+  /* Case B: Small-file (<=8KB) resized overwrite (4096 -> 4608 bytes, +12.5% growth). */
+  {
+    unsigned before = ransom_response_calls;
+    int confirmations = 0;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+      for (unsigned i = 0; i < 20; ++i) {
+        char path[768], payload[1200];
+        EdrEventSlot slot;
+        EdrBehaviorRecord r;
+        EdrDetectionDecision d;
+        snprintf(path, sizeof(path), "%s/rszB-%02u.bin", dir, i);
+        write_sized_entropy_fixture(path, pass ? 4608u : 4096u, pass ? 4608u : 0u, 0u);
+        snprintf(payload, sizeof(payload),
+                 "ETW1\nprov=kfile\npid=59701\nprocess_start_key=9701\n"
+                 "img=C:\\Tools\\fixture.exe\nfile=%s\n", path);
+        fill_slot(&slot, EDR_EVENT_FILE_WRITE, payload);
+        slot.timestamp_ns += (int64_t)(pass * 20u + i) * 1000000000LL;
+        eval_slot(&slot, &r, &d);
+        if (strstr(r.detection_context, "\"kind\":\"ENCRYPTION_CONFIRMED\"")) {
+          assert(pass == 1u);
+          confirmations++;
+        }
+      }
+    }
+    assert(confirmations > 0);
+    assert(ransom_response_calls == before + 1u);
+    for (unsigned i = 0; i < 20; ++i) {
+      char path[768];
+      snprintf(path, sizeof(path), "%s/rszB-%02u.bin", dir, i);
+      assert(remove(path) == 0);
+    }
+  }
+
+  /* Case C (negative): Small-file large append (>25% growth, 1024 -> 4096 bytes) must not confirm. */
+  {
+    unsigned before = ransom_response_calls;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+      for (unsigned i = 0; i < 20; ++i) {
+        char path[768], payload[1200];
+        EdrEventSlot slot;
+        EdrBehaviorRecord r;
+        EdrDetectionDecision d;
+        snprintf(path, sizeof(path), "%s/rszC-%02u.bin", dir, i);
+        write_sized_entropy_fixture(path, pass ? 4096u : 1024u, 0u, pass ? 3072u : 0u);
+        snprintf(payload, sizeof(payload),
+                 "ETW1\nprov=kfile\npid=59702\nprocess_start_key=9702\n"
+                 "img=C:\\Tools\\fixture.exe\nfile=%s\n", path);
+        fill_slot(&slot, EDR_EVENT_FILE_WRITE, payload);
+        slot.timestamp_ns += (int64_t)(pass * 20u + i) * 1000000000LL;
+        eval_slot(&slot, &r, &d);
+        assert(strstr(r.detection_context, "\"kind\":\"ENCRYPTION_CONFIRMED\"") == NULL);
+      }
+    }
+    assert(ransom_response_calls == before);
+    for (unsigned i = 0; i < 20; ++i) {
+      char path[768];
+      snprintf(path, sizeof(path), "%s/rszC-%02u.bin", dir, i);
+      assert(remove(path) == 0);
+    }
+  }
+
+  /* Case D: Replace-encrypt (write doc%02d.docx.akira high-entropy + delete doc%02d.docx). */
+  {
+    unsigned before = ransom_response_calls;
+    int confirmations = 0;
+    for (unsigned i = 0; i < 20; ++i) {
+      char enc_path[768], orig_path[768], payload[1200];
+      EdrEventSlot slot;
+      EdrBehaviorRecord r;
+      EdrDetectionDecision d;
+      snprintf(orig_path, sizeof(orig_path), "%s/doc%02u.docx", dir, i);
+      snprintf(enc_path, sizeof(enc_path), "%s/doc%02u.docx.akira", dir, i);
+      write_high_entropy_fixture(enc_path);
+      snprintf(payload, sizeof(payload),
+               "ETW1\nprov=kfile\npid=59703\nprocess_start_key=9703\n"
+               "img=C:\\Tools\\fixture.exe\nfile=%s\n", enc_path);
+      fill_slot(&slot, EDR_EVENT_FILE_WRITE, payload);
+      slot.timestamp_ns += (int64_t)(i * 2u) * 1000000000LL;
+      eval_slot(&slot, &r, &d);
+
+      snprintf(payload, sizeof(payload),
+               "ETW1\nprov=kfile\npid=59703\nprocess_start_key=9703\n"
+               "img=C:\\Tools\\fixture.exe\nfile=%s\n", orig_path);
+      fill_slot(&slot, EDR_EVENT_FILE_DELETE, payload);
+      slot.timestamp_ns += (int64_t)(i * 2u + 1u) * 1000000000LL;
+      eval_slot(&slot, &r, &d);
+      if (strstr(r.detection_context, "\"kind\":\"ENCRYPTION_CONFIRMED\"")) {
+        confirmations++;
+      }
+    }
+    assert(confirmations > 0);
+    assert(ransom_response_calls == before + 1u);
+    for (unsigned i = 0; i < 20; ++i) {
+      char enc_path[768];
+      snprintf(enc_path, sizeof(enc_path), "%s/doc%02u.docx.akira", dir, i);
+      assert(remove(enc_path) == 0);
+    }
+  }
+
+  /* Case E (negative): Same-path temp write + delete must not confirm. */
+  {
+    unsigned before = ransom_response_calls;
+    for (unsigned i = 0; i < 20; ++i) {
+      char tmp_path[768], payload[1200];
+      EdrEventSlot slot;
+      EdrBehaviorRecord r;
+      EdrDetectionDecision d;
+      snprintf(tmp_path, sizeof(tmp_path), "%s/tmp%02u.bin", dir, i);
+      write_high_entropy_fixture(tmp_path);
+      snprintf(payload, sizeof(payload),
+               "ETW1\nprov=kfile\npid=59704\nprocess_start_key=9704\n"
+               "img=C:\\Tools\\fixture.exe\nfile=%s\n", tmp_path);
+      fill_slot(&slot, EDR_EVENT_FILE_WRITE, payload);
+      slot.timestamp_ns += (int64_t)(i * 2u) * 1000000000LL;
+      eval_slot(&slot, &r, &d);
+      assert(strstr(r.detection_context, "\"kind\":\"ENCRYPTION_CONFIRMED\"") == NULL);
+
+      assert(remove(tmp_path) == 0);
+      fill_slot(&slot, EDR_EVENT_FILE_DELETE, payload);
+      slot.timestamp_ns += (int64_t)(i * 2u + 1u) * 1000000000LL;
+      eval_slot(&slot, &r, &d);
+      assert(strstr(r.detection_context, "\"kind\":\"ENCRYPTION_CONFIRMED\"") == NULL);
+    }
+    assert(ransom_response_calls == before);
+  }
+
+  test_unsetenv("EDR_RANSOM_CONTENT_ENTROPY_ALWAYS");
+  test_unsetenv("EDR_RANSOM_RATE_CONFIRM_FILES");
+  remove_fixture_directory(dir);
+}
+
 int main(void) {
   test_linux_syscall_evidence_keeps_unknown_distinct();
   test_ransom_admission_snapshot_is_internal_only();
@@ -1865,6 +2048,7 @@ int main(void) {
   test_settingbackup_noise_and_security_boundaries();
   test_ransom_admission_semantic_burst_budget();
   test_p0_admission_promotion_decoupling();
+  test_ransom_resized_inplace_and_replace_encrypt();
   puts("detection_sensor_bridge ok");
   return 0;
 }

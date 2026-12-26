@@ -1242,7 +1242,95 @@ static void test_wfp_5447_tamper_and_semipublic_pmfe_signals(void) {
   assert(strstr(r.detection_context, "\"sensitive_handle_hits\":3") != NULL);
 }
 
+static void test_ransom_p0_hardening_heuristics(void) {
+  EdrBehaviorRecord r;
+  EdrDetectionDecision d;
+
+  /* 1. Safe Mode, VSS resize, diskshadow, and fsutil USN delete trigger recovery tamper. */
+  const struct {
+    const char *proc;
+    const char *cmd;
+  } recovery_cases[] = {
+      {"bcdedit.exe", "bcdedit.exe /set {default} safeboot network"},
+      {"vssadmin.exe", "vssadmin.exe resize shadowstorage /for=C: /on=C: /maxsize=401MB"},
+      {"diskshadow.exe", "diskshadow.exe /s C:\\temp\\del.txt"},
+      {"fsutil.exe", "fsutil.exe usn deletejournal /d C:"},
+  };
+  for (size_t i = 0; i < sizeof(recovery_cases) / sizeof(recovery_cases[0]); ++i) {
+    init(&r);
+    snprintf(r.process_name, sizeof(r.process_name), "%s", recovery_cases[i].proc);
+    snprintf(r.cmdline, sizeof(r.cmdline), "%s", recovery_cases[i].cmd);
+    edr_detection_decision_evaluate(&r, &d);
+    assert(strstr(r.detection_context, "\"ransom_recovery_tamper\":true") != NULL);
+    cJSON *root = parse_context(&r);
+    cJSON *signals = context_object(root, "signals", NULL);
+    cJSON *chain_score = cJSON_GetObjectItemCaseSensitive(signals, "ransom_chain_score");
+    assert(cJSON_IsNumber(chain_score) && chain_score->valueint >= 40);
+    cJSON_Delete(root);
+  }
+
+  /* 2. Single-target termination/stop of our own agent triggers security_product_kill. */
+  const struct {
+    const char *proc;
+    const char *cmd;
+    int expect_kill;
+  } self_cases[] = {
+      {"sc.exe", "sc.exe stop FDSecurityAgent", 1},
+      {"taskkill.exe", "taskkill.exe /F /IM FDSensor.exe", 1},
+      {"taskkill.exe", "taskkill.exe /F /IM notepad.exe", 0},
+      {"powershell.exe", "powershell.exe -NoProfile -File C:\\Program Files\\FDSecurity\\FDSensorTaskLaunch.ps1", 0},
+      {"taskkill.exe", "taskkill.exe /F /IM FDSensorHelper.exe", 0},
+  };
+  for (size_t i = 0; i < sizeof(self_cases) / sizeof(self_cases[0]); ++i) {
+    init(&r);
+    snprintf(r.process_name, sizeof(r.process_name), "%s", self_cases[i].proc);
+    snprintf(r.cmdline, sizeof(r.cmdline), "%s", self_cases[i].cmd);
+    edr_detection_decision_evaluate(&r, &d);
+    const char *needle = self_cases[i].expect_kill
+        ? "\"security_product_kill\":true"
+        : "\"security_product_kill\":false";
+    assert(strstr(r.detection_context, needle) != NULL);
+  }
+
+  /* 3. Event 7045/4697 BYOVD known driver and staging-path kernel driver detection. */
+  init(&r);
+  r.type = EDR_EVENT_SERVICE_CREATE;
+  snprintf(r.process_name, sizeof(r.process_name), "%s", "RwDrvSvc");
+  snprintf(r.file_path, sizeof(r.file_path), "%s", "C:\\Windows\\Temp\\rwdrv.sys");
+  snprintf(r.operation_evidence, sizeof(r.operation_evidence), "%s", "prov=sys service_type=kernel");
+  edr_detection_decision_evaluate(&r, &d);
+  assert(strcmp(d.selection_action, "emit_alert") == 0);
+  assert(d.confidence >= 0.86f);
+  assert(strstr(d.reason, "byovd_vulnerable_driver_service") != NULL);
+
+  init(&r);
+  r.type = EDR_EVENT_SERVICE_CREATE;
+  snprintf(r.process_name, sizeof(r.process_name), "%s", "CustomDrv");
+  snprintf(r.file_path, sizeof(r.file_path), "%s", "C:\\Users\\Public\\custom_drv.sys");
+  snprintf(r.operation_evidence, sizeof(r.operation_evidence), "%s", "prov=sec service_type=0x1");
+  edr_detection_decision_evaluate(&r, &d);
+  assert(strcmp(d.selection_action, "emit_alert") == 0);
+  assert(strstr(d.reason, "byovd_vulnerable_driver_service") != NULL);
+
+  init(&r);
+  r.type = EDR_EVENT_SERVICE_CREATE;
+  snprintf(r.process_name, sizeof(r.process_name), "%s", "Tcpip");
+  snprintf(r.file_path, sizeof(r.file_path), "%s", "C:\\Windows\\System32\\drivers\\tcpip.sys");
+  snprintf(r.operation_evidence, sizeof(r.operation_evidence), "%s", "prov=sys service_type=kernel");
+  edr_detection_decision_evaluate(&r, &d);
+  assert(strstr(d.reason, "byovd_vulnerable_driver_service") == NULL);
+
+  init(&r);
+  r.type = EDR_EVENT_SERVICE_CREATE;
+  snprintf(r.process_name, sizeof(r.process_name), "%s", "MyAppSvc");
+  snprintf(r.file_path, sizeof(r.file_path), "%s", "C:\\Users\\Public\\my_app.exe");
+  snprintf(r.operation_evidence, sizeof(r.operation_evidence), "%s", "prov=sec service_type=0x10");
+  edr_detection_decision_evaluate(&r, &d);
+  assert(strstr(d.reason, "byovd_vulnerable_driver_service") == NULL);
+}
+
 int main(void) {
+  test_ransom_p0_hardening_heuristics();
   test_missing_write_target_never_inherits_writer();
   test_script_whitespace_padding_evasion_scoring();
   test_wfp_5447_tamper_and_semipublic_pmfe_signals();

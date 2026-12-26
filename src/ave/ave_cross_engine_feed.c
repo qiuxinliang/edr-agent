@@ -352,7 +352,10 @@ void edr_ave_cross_engine_feed_from_record(const EdrBehaviorRecord *br) {
   int ransom_ext = edr_policy_v2_ransomware_enabled("mass_write") && path_has_ransom_ext(br->file_path);
   int shadow_delete = edr_policy_v2_ransomware_enabled("vss") &&
                       ((ace_str_has_ci(br->cmdline, "vssadmin") && ace_str_has_ci(br->cmdline, "delete") && ace_str_has_ci(br->cmdline, "shadows")) ||
-                      (ace_str_has_ci(br->cmdline, "wmic") && ace_str_has_ci(br->cmdline, "shadowcopy") && ace_str_has_ci(br->cmdline, "delete")));
+                      (ace_str_has_ci(br->cmdline, "vssadmin") && ace_str_has_ci(br->cmdline, "resize") && ace_str_has_ci(br->cmdline, "shadowstorage")) ||
+                      (ace_str_has_ci(br->cmdline, "wmic") && ace_str_has_ci(br->cmdline, "shadowcopy") && ace_str_has_ci(br->cmdline, "delete")) ||
+                      (ace_str_has_ci(br->cmdline, "bcdedit") && ace_str_has_ci(br->cmdline, "safeboot")) ||
+                      (ace_str_has_ci(br->cmdline, "diskshadow") && (ace_str_has_ci(br->cmdline, "delete") || ace_str_has_ci(br->cmdline, "/s"))));
   int cert_anom = br->cert_revoked_ancestor ? 1 : 0;
   int high_signal = record_is_high_signal(br, script_score, ransom_ext, shadow_delete, cert_anom);
   int q = ave_record_input_quality(br, avt, high_signal);

@@ -27,6 +27,7 @@ static atomic_uint_fast64_t g_event_boot_nonce = ATOMIC_VAR_INIT(0);
 #define RANSOM_COUNTER_EXTS 24u
 #define RANSOM_COUNTER_DIRS 16u
 #define RANSOM_COUNTER_FILES 2048u
+#define RANSOM_COUNTER_DELETES 256u
 #define RANSOM_ADMISSION_BUCKETS 128u
 #define RANSOM_ADMISSION_FILES 256u
 #define RANSOM_ADMISSION_SAMPLE_FILES 64u
@@ -40,6 +41,7 @@ static atomic_uint_fast64_t g_event_boot_nonce = ATOMIC_VAR_INIT(0);
 
 typedef struct {
   uint64_t identity;
+  uint64_t stem_identity;
   uint16_t alias_index;
   int64_t last_sample_ns;
   EdrRansomContentSample baseline;
@@ -47,6 +49,7 @@ typedef struct {
   uint8_t counted;
   uint8_t content_changed;
   uint8_t high_entropy;
+  uint8_t replace_counted;
 } RansomFileObservation;
 
 typedef struct {
@@ -60,6 +63,7 @@ typedef struct {
   uint32_t sampled_files;
   uint32_t content_changed_files;
   uint32_t high_entropy_events;
+  uint32_t replace_encrypted_files;
   char exts[RANSOM_COUNTER_EXTS][16];
   char dirs[RANSOM_COUNTER_DIRS][128];
   uint8_t ext_count;
@@ -67,6 +71,9 @@ typedef struct {
   uint8_t emitted_level;
   int64_t last_signal_ns;
   uint32_t coalesced_events;
+  uint64_t deleted_identities[RANSOM_COUNTER_DELETES];
+  uint64_t deleted_stems[RANSOM_COUNTER_DELETES];
+  uint16_t deleted_head;
   RansomFileObservation files[RANSOM_COUNTER_FILES];
 } RansomCounterBucket;
 
@@ -639,6 +646,46 @@ static uint64_t ransom_path_identity(const char *path) {
   return hash ? hash : 1u;
 }
 
+static uint64_t ransom_path_stem_identity(const char *path) {
+  if (!path || !path[0]) {
+    return 0u;
+  }
+  const char *base = basename_c(path);
+  const char *dot = strrchr(base, '.');
+  if (!dot || dot <= base) {
+    return 0u;
+  }
+  size_t len = (size_t)(dot - path);
+  if (len == 0u || len >= EDR_BR_STR_LONG) {
+    return 0u;
+  }
+  char buf[EDR_BR_STR_LONG];
+  memcpy(buf, path, len);
+  buf[len] = '\0';
+  return ransom_path_identity(buf);
+}
+
+static int ransom_match_deleted_for_file(RansomCounterBucket *b, RansomFileObservation *f) {
+  if (!b || !f || !f->high_entropy || f->replace_counted || f->stem_identity == 0u) {
+    return 0;
+  }
+  for (size_t k = 0; k < RANSOM_COUNTER_DELETES; ++k) {
+    uint64_t del_id = b->deleted_identities[k];
+    uint64_t del_stem = b->deleted_stems[k];
+    if (del_id != 0u && del_id != f->identity &&
+        (del_id == f->stem_identity || (del_stem != 0u && del_stem == f->stem_identity))) {
+      f->replace_counted = 1;
+      b->replace_encrypted_files++;
+      if (!f->content_changed) {
+        f->content_changed = 1;
+        b->content_changed_files++;
+      }
+      return 1;
+    }
+  }
+  return 0;
+}
+
 static void ransom_admission_lock(void) {
   while (atomic_flag_test_and_set_explicit(&g_ransom_admission_lock, memory_order_acquire)) {
   }
@@ -1137,13 +1184,36 @@ void edr_behavior_enrich_file_activity(EdrBehaviorRecord *r) {
     append_record_kv(r, "ransom_note_count=%u%s", nb->note_count,
                      note_burst ? " ransom_note_burst=1" : "");
   }
-  if (r->type == EDR_EVENT_FILE_DELETE && !canary) {
-    append_record_kv(r, "ransom_operation_context=1");
-    return;
-  }
   RansomCounterBucket *b = ransom_bucket_for(r, dir, now_ns, window_ns);
-  RansomFileObservation *file = ransom_file_observation(b, r);
-  if (!file && !canary) {
+  int replace_matched = 0;
+  if (r->type == EDR_EVENT_FILE_DELETE && !canary) {
+    uint64_t del_id = ransom_path_identity(r->file_path);
+    uint64_t del_stem = ransom_path_stem_identity(r->file_path);
+    b->deleted_identities[b->deleted_head] = del_id;
+    b->deleted_stems[b->deleted_head] = del_stem;
+    b->deleted_head = (uint16_t)((b->deleted_head + 1u) % RANSOM_COUNTER_DELETES);
+    for (size_t i = 0; i < RANSOM_COUNTER_FILES; ++i) {
+      RansomFileObservation *f = &b->files[i];
+      if (f->identity != 0u && f->identity != del_id && f->high_entropy && !f->replace_counted &&
+          f->stem_identity != 0u &&
+          (f->stem_identity == del_id || (del_stem != 0u && f->stem_identity == del_stem))) {
+        f->replace_counted = 1;
+        b->replace_encrypted_files++;
+        if (!f->content_changed) {
+          f->content_changed = 1;
+          b->content_changed_files++;
+        }
+        replace_matched = 1;
+      }
+    }
+    if (!replace_matched) {
+      append_record_kv(r, "ransom_operation_context=1");
+      return;
+    }
+  }
+  RansomFileObservation *file = (r->type == EDR_EVENT_FILE_DELETE && !canary)
+      ? NULL : ransom_file_observation(b, r);
+  if (!file && !canary && !replace_matched) {
     append_record_kv(r, "ransom_tracking_saturated=1");
     return;
   }
@@ -1151,6 +1221,9 @@ void edr_behavior_enrich_file_activity(EdrBehaviorRecord *r) {
   size_t content_sample = 0u;
   if (mutation) {
     if (b->file_events < UINT32_MAX) b->file_events++;
+    if (file && !file->stem_identity) {
+      file->stem_identity = ransom_path_stem_identity(r->file_path);
+    }
     if (file && !file->counted) {
       file->counted = 1;
       b->unique_files++;
@@ -1181,20 +1254,47 @@ void edr_behavior_enrich_file_activity(EdrBehaviorRecord *r) {
   if (content_ok) {
     int comparable = file->sampled && sample.file_bytes == file->baseline.file_bytes &&
         sample.region_bytes == file->baseline.region_bytes && sample.region_count == file->baseline.region_count;
+    int resized_prefix_comparable = file->sampled && !comparable &&
+        ((sample.region_count == EDR_RANSOM_CONTENT_REGIONS &&
+          file->baseline.region_count == EDR_RANSOM_CONTENT_REGIONS &&
+          sample.region_bytes == file->baseline.region_bytes) ||
+         (sample.region_count == 1u && file->baseline.region_count == 1u &&
+          sample.file_bytes > file->baseline.file_bytes &&
+          (sample.file_bytes - file->baseline.file_bytes) * 4u <= file->baseline.file_bytes));
     unsigned selected = 0u;
-    for (unsigned i = 0; i < sample.region_count; ++i) {
-      double delta = comparable ? sample.entropy[i] - file->baseline.entropy[i] : 0.0;
-      if ((sample.entropy[i] >= 7.20f && delta > entropy_delta) ||
-          (entropy_delta == 0.0 && sample.entropy[i] > sample.entropy[selected])) {
-        selected = i;
-        if (sample.entropy[i] >= 7.20f && delta > entropy_delta) entropy_delta = delta;
+    if (comparable) {
+      for (unsigned i = 0; i < sample.region_count; ++i) {
+        double delta = sample.entropy[i] - file->baseline.entropy[i];
+        if ((sample.entropy[i] >= 7.20f && delta > entropy_delta) ||
+            (entropy_delta == 0.0 && sample.entropy[i] > sample.entropy[selected])) {
+          selected = i;
+          if (sample.entropy[i] >= 7.20f && delta > entropy_delta) entropy_delta = delta;
+        }
+      }
+    } else if (resized_prefix_comparable) {
+      double delta = sample.entropy[0] - file->baseline.entropy[0];
+      if (sample.entropy[0] >= 7.20f && delta > entropy_delta) {
+        entropy_delta = delta;
+        selected = 0u;
+      } else {
+        for (unsigned i = 0; i < sample.region_count; ++i) {
+          if (sample.entropy[i] > sample.entropy[selected]) {
+            selected = i;
+          }
+        }
+      }
+    } else {
+      for (unsigned i = 0; i < sample.region_count; ++i) {
+        if (sample.entropy[i] > sample.entropy[selected]) {
+          selected = i;
+        }
       }
     }
     content_entropy = sample.entropy[selected];
     content_sample = sample.region_bytes;
     if (!file->sampled) { file->sampled = 1; b->sampled_files++; }
-    /* Never compare different offsets/lengths, including resize or budget changes. */
-    if (!comparable) file->baseline = sample;
+    /* Preserve an existing comparable baseline across body+footer resizes. */
+    if (!comparable && !resized_prefix_comparable) file->baseline = sample;
     if (content_entropy >= 7.20 && !file->high_entropy) {
       file->high_entropy = 1;
       b->high_entropy_events++;
@@ -1204,8 +1304,11 @@ void edr_behavior_enrich_file_activity(EdrBehaviorRecord *r) {
       b->content_changed_files++;
     }
   }
+  if (mutation && file && ransom_match_deleted_for_file(b, file)) {
+    replace_matched = 1;
+  }
   int content_high = content_ok && content_entropy >= 7.20 && content_sample >= 512u;
-  if (!mutation && !canary) {
+  if (!mutation && !canary && !replace_matched) {
     append_record_kv(r, "ransom_operation_context=1");
     return;
   }
@@ -1227,7 +1330,11 @@ void edr_behavior_enrich_file_activity(EdrBehaviorRecord *r) {
                     ((int)b->dir_count >= warn_dirs || b->ext_count >= 8u));
   double high_entropy_ratio = b->sampled_files > 0u ? (double)b->high_entropy_events / (double)b->sampled_files : 0.0;
   int content_changed = mutation && content_high && entropy_delta >= 1.5;
-  int confirmed = canary ||
+  int replace_confirmed = b->replace_encrypted_files >= 20u &&
+                          ((int)b->unique_files >= confirm_files ||
+                           (int)b->dir_count >= confirm_dirs ||
+                           b->ext_count >= 2u);
+  int confirmed = canary || replace_confirmed ||
                   (content_changed && b->content_changed_files >= 20u &&
                    ((int)b->unique_files >= confirm_files || ext_changed || (int)b->dir_count >= confirm_dirs));
   uint8_t level = confirmed ? 2u : (suspicious ? 1u : 0u);
@@ -2980,15 +3087,16 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
     if (ef.service_name[0] && !r->process_name[0]) {
       snprintf(r->process_name, sizeof(r->process_name), "%s", ef.service_name);
     }
-    if ((ef.logon_type[0] || ef.service_name[0] || ef.task_op[0] ||
+    if ((ef.logon_type[0] || ef.service_name[0] || ef.service_type[0] || ef.task_op[0] ||
          ef.dns_qtype[0] || ef.dns_rcode[0] || ef.dns_answers[0]) && !r->operation_evidence[0]) {
       snprintf(r->operation_evidence, sizeof(r->operation_evidence),
-               "prov=%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s",
+               "prov=%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s",
                ef.prov[0] ? ef.prov : "-",
                ef.logon_type[0] ? " logon_type=" : "", ef.logon_type,
                ef.task_op[0] ? " task_op=" : "", ef.task_op,
                ef.task_instance_id[0] ? " instance=" : "", ef.task_instance_id,
                ef.task_content_sha256[0] ? " xml_sha256=" : "", ef.task_content_sha256,
+               ef.service_type[0] ? " service_type=" : "", ef.service_type,
                ef.start_type[0] ? " start_type=" : "", ef.start_type,
                ef.dns_qtype[0] ? " dns_qtype=" : "", ef.dns_qtype,
                ef.dns_rcode[0] ? " dns_rcode=" : "", ef.dns_rcode,
