@@ -802,6 +802,38 @@ if ! command -v ss >/dev/null 2>&1; then
   echo "提示: 缺少 iproute2 (ss)，实时 Linux 网络 RTQ 将自动回退原生 /proc/net 采样（或 netstat），其他能力不受影响。" >&2
 fi
 
+if [[ "${EDR_INSTALL_SYSTEMD_SERVICE:-0}" == "1" ]] && [[ -d /etc/systemd/system || -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
+  install -m 0700 -d /var/lib/edr /var/log/edr-agent
+  _edr_ca_line=""
+  for _edr_ca in /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/certs/ca-certificates.crt /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem /etc/ssl/cert.pem; do
+    if [[ -f "$_edr_ca" && -r "$_edr_ca" ]]; then
+      _edr_ca_line="Environment=\"SSL_CERT_FILE=${_edr_ca}\""
+      break
+    fi
+  done
+  cat >/etc/systemd/system/edr-agent.service <<UNITEOF
+[Unit]
+Description=EDR Agent
+After=network-online.target auditd.service edr-agent-ebpf.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/var/lib/edr
+${_edr_ca_line}
+ExecStart=${INSTALL_BIN} --config ${CONFIG}
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+UNITEOF
+  chmod 0644 /etc/systemd/system/edr-agent.service
+  systemctl daemon-reload
+  systemctl enable --now edr-agent.service
+fi
+
 echo "安装完成: ${INSTALL_BIN}"
 echo "注册/写全 agent.toml 见仓库 docs/AGENT_INSTALLER.md；启动示例: ${INSTALL_BIN} --config $CONFIG"
 echo "如需强采集，先按 profiles/linux_detection_strong.toml 配置采集项，再设置 EDR_ENABLE_STRONG_LINUX=1 安装数据源。"
