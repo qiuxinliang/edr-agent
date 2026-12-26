@@ -171,8 +171,8 @@ core_pid=$!
 run_writer_with_fallback() {
   local rc=77
   if trusted_exec "$WRITER"; then
-    "$WRITER" --object "$WRITER_OBJECT" --scopes "$WRITER_SCOPES" ${btf_args[@]+"${btf_args[@]}"}
-    rc=$?
+    rc=0
+    "$WRITER" --object "$WRITER_OBJECT" --scopes "$WRITER_SCOPES" ${btf_args[@]+"${btf_args[@]}"} || rc=$?
     if [[ "$rc" != 77 ]]; then
       exit "$rc"
     fi

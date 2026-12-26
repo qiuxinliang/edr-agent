@@ -1,4 +1,6 @@
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "edr/linux_btf_resolver.h"
 #include "edr/sha256.h"
 #include "linux_ebpf_probe_format.h"

@@ -4,7 +4,9 @@
  * JSONL FIFO protocol consumed by linux_file_write_decode.inc when the primary
  * eBPF writer is unsupported (e.g. separate /var or /data mounts, older 4.19
  * kernels, missing kallsyms, or LSM policies blocking BPF). */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "linux_fanotify_writer_format.h"
 
 #include <errno.h>

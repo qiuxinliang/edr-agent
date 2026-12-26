@@ -76,7 +76,9 @@ static int as_policy(const cJSON *o,int enabled) {
       if(!as_fields(v,"defaultInbound|defaultOutbound","inboundAllowRules|inboundBlockRules|outboundAllowRules|outboundBlockRules","firewallEnabled","","firewallEnabled|defaultInbound|defaultOutbound|inboundAllowRules|inboundBlockRules|outboundAllowRules|outboundBlockRules"))return 0;
       /* highRiskAllowPorts is a bounded integer array, validated separately below. */
     } else if(!strcmp(v->string,"osSecurity")) {
-      if(!as_fields(v,"osPatchLevel","","uacEnabled|depEnabled|aslrEnabled|smbSigningEnabled|smbv1Enabled|rdpNlaEnabled|powershellConstrained|secureBootEnabled","","uacEnabled|depEnabled|aslrEnabled|smbSigningEnabled|smbv1Enabled|rdpNlaEnabled|powershellConstrained|secureBootEnabled|osPatchLevel"))return 0;
+      if(!as_fields(v,"osPatchLevel|lsmMode","","uacEnabled|depEnabled|aslrEnabled|smbSigningEnabled|smbv1Enabled|rdpNlaEnabled|powershellConstrained|secureBootEnabled","","uacEnabled|depEnabled|aslrEnabled|smbSigningEnabled|smbv1Enabled|rdpNlaEnabled|powershellConstrained|secureBootEnabled|osPatchLevel"))return 0;
+      const cJSON *lsm=cJSON_GetObjectItemCaseSensitive(v,"lsmMode");
+      if(lsm && (!cJSON_IsString(lsm)||!edr_linux_lsm_mode_valid(lsm->valuestring)))return 0;
     } else return 0;
   }return 1;
 }

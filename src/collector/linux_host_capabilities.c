@@ -260,16 +260,21 @@ void edr_linux_capabilities_classify(EdrLinuxHostCapabilities *caps) {
 
 #ifdef __linux__
 
-static int cap_read_text(const char *path, char *buf, size_t cap) {
+static int cap_read_text_flags(const char *path, char *buf, size_t cap, int allow_symlink) {
   if (!path || !buf || cap < 2u) return -1;
   buf[0] = '\0';
-  int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  int flags = O_RDONLY | O_CLOEXEC | (allow_symlink ? 0 : O_NOFOLLOW);
+  int fd = open(path, flags);
   if (fd < 0) return -1;
   ssize_t n = read(fd, buf, cap - 1u);
   close(fd);
   if (n <= 0) return -1;
   buf[n] = '\0';
   return 0;
+}
+
+static int cap_read_text(const char *path, char *buf, size_t cap) {
+  return cap_read_text_flags(path, buf, cap, 0);
 }
 
 static int probe_kallsyms_readable(void) {
@@ -335,7 +340,9 @@ void edr_linux_capabilities_probe(EdrLinuxHostCapabilities *out) {
   }
 
   char osrel[4096];
-  if (cap_read_text("/etc/os-release", osrel, sizeof(osrel)) == 0) {
+  /* /etc/os-release is a standard symlink to ../usr/lib/os-release on Ubuntu/openEuler/Kylin. */
+  if (cap_read_text_flags("/etc/os-release", osrel, sizeof(osrel), 1) == 0 ||
+      cap_read_text_flags("/usr/lib/os-release", osrel, sizeof(osrel), 1) == 0) {
     edr_linux_capabilities_parse_os_family(osrel, out->distro_family, sizeof(out->distro_family));
   }
 

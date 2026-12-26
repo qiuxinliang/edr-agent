@@ -230,7 +230,9 @@ static __always_inline void read_exe_basename(struct task_struct *t, __u32 *len_
   *len_out = len;
   if (len == 0 || len >= dst_cap)
     return;
-  __u32 copy_len = len & (dst_cap - 1u);
+  __u32 copy_len = len;
+  asm volatile("" : "+r"(copy_len));
+  copy_len &= (dst_cap - 1u);
   if (copy_len == 0 || copy_len >= dst_cap)
     return;
   if (bpf_probe_read_kernel(dst, copy_len, name))
@@ -304,7 +306,7 @@ int tp_exec(void *ctx) {
       asm volatile("" : "+r"(capture));
       if (capture > EDR_PROBE_ARGV_MAX)
         capture = EDR_PROBE_ARGV_MAX;
-      if (!bpf_probe_read_user(ev->argv, capture, (const void *)arg_start))
+      if (capture > 0 && !bpf_probe_read_user(ev->argv, capture, (const void *)arg_start))
         ev->argv_captured = capture;
     }
   }
@@ -333,6 +335,9 @@ int tp_enter_connect(struct edr_tp_sys_enter_args *ctx) {
   if (addrlen < 2 || addrlen > 128)
     return 0;
   __u32 copy_len = addrlen > EDR_PROBE_SOCKADDR_MAX ? EDR_PROBE_SOCKADDR_MAX : (__u32)addrlen;
+  asm volatile("" : "+r"(copy_len));
+  if (copy_len < 2 || copy_len > EDR_PROBE_SOCKADDR_MAX)
+    return 0;
   struct edr_sockaddr_pending pend = {0};
   pend.len = copy_len;
   if (bpf_probe_read_user(pend.data, copy_len, (const void *)ctx->arg1))
