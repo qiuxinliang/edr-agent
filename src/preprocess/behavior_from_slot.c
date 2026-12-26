@@ -1273,6 +1273,14 @@ static void ransom_smb_dir_add(RansomSmbBucket *b, const char *dir) {
   }
 }
 
+static int ransom_auto_response_enabled_local(void) {
+  const char *auto_iso = getenv("EDR_RANSOM_AUTO_ISOLATE");
+  const char *mode = edr_policy_v2_ransomware_auto_contain_mode();
+  return (auto_iso && strcmp(auto_iso, "1") == 0) ||
+         (mode && (strcmp(mode, "kill_tree") == 0 || strcmp(mode, "kill_tree_isolate") == 0)) ||
+         edr_policy_v2_mode_for_category("impact") == EDR_POLICY_MODE_BLOCK;
+}
+
 static void ransom_handle_remote_smb_activity(EdrBehaviorRecord *r,
                                               const char *remote_ip,
                                               const char *share_name,
@@ -1346,7 +1354,7 @@ static void ransom_handle_remote_smb_activity(EdrBehaviorRecord *r,
                      confirmed ? "REMOTE_SMB_ENCRYPTION" : "ENCRYPTION_SUSPECTED",
                      confirmed ? 4u : 3u);
     if (confirmed) {
-      if (edr_ransom_auto_response_enabled() && edr_smb_validate_remote_ip(remote_ip, NULL)) {
+      if (ransom_auto_response_enabled_local() && edr_smb_validate_remote_ip(remote_ip, NULL)) {
         EdrSmbContainmentResult smb_res;
         (void)edr_smb_contain_remote_ip(remote_ip, r->event_id, NULL, &smb_res);
         append_record_kv(r, "smb_ip_blocked=%d smb_session_closed=%d smb_contain_reason=%s",

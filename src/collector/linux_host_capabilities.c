@@ -41,11 +41,18 @@ static int cap_token_eq(const char *list, const char *delim, const char *target)
   if (!list || !list[0] || !target || !target[0]) return 0;
   char buf[512];
   snprintf(buf, sizeof(buf), "%s", list);
-  char *save = NULL;
-  for (char *tok = strtok_r(buf, delim, &save); tok; tok = strtok_r(NULL, delim, &save)) {
-    cap_trim(tok);
-    cap_lower(tok);
-    if (strcmp(tok, target) == 0) return 1;
+  char *p = buf;
+  while (*p) {
+    p += strspn(p, delim);
+    if (!*p) break;
+    size_t tlen = strcspn(p, delim);
+    char saved = p[tlen];
+    p[tlen] = '\0';
+    cap_trim(p);
+    cap_lower(p);
+    if (strcmp(p, target) == 0) return 1;
+    p += tlen;
+    if (saved != '\0') p++;
   }
   return 0;
 }

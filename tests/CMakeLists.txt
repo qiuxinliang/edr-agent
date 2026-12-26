@@ -3632,3 +3632,47 @@ foreach(_win_ps_test IN ITEMS
     set_property(TEST ${_win_ps_test} APPEND PROPERTY RESOURCE_LOCK windows_ps_host)
   endif()
 endforeach()
+
+# Shared dependencies for standalone tests that compile behavior_from_slot.c or
+# detection_decision.c directly (instead of linking the full Agent runtime).
+add_library(edr_test_ransom_behavior_deps STATIC
+  ${CMAKE_SOURCE_DIR}/src/detection/managed_ransom_bait.c
+  ${CMAKE_SOURCE_DIR}/src/detection/outbound_exfil_tracker.c
+  ${CMAKE_SOURCE_DIR}/src/response/smb_containment.c
+  ${CMAKE_SOURCE_DIR}/src/forensic/forensic_path.c
+  ${CMAKE_SOURCE_DIR}/src/command/sha256.c)
+target_include_directories(edr_test_ransom_behavior_deps PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(edr_test_ransom_behavior_deps PRIVATE Threads::Threads)
+if(WIN32)
+  target_link_libraries(edr_test_ransom_behavior_deps PRIVATE advapi32 ws2_32)
+endif()
+edr_apply_test_warnings(edr_test_ransom_behavior_deps)
+
+add_library(edr_test_loldrivers_deps STATIC
+  ${CMAKE_SOURCE_DIR}/src/detection/loldrivers_db.c
+  ${CMAKE_SOURCE_DIR}/src/command/sha256.c
+  ${CMAKE_SOURCE_DIR}/third_party/cjson/cJSON.c)
+target_include_directories(edr_test_loldrivers_deps PRIVATE
+  ${CMAKE_SOURCE_DIR}/include
+  ${CMAKE_SOURCE_DIR}/third_party/cjson)
+target_link_libraries(edr_test_loldrivers_deps PRIVATE Threads::Threads)
+edr_apply_test_warnings(edr_test_loldrivers_deps)
+
+get_property(_all_dir_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+foreach(_t IN LISTS _all_dir_targets)
+  get_target_property(_t_type ${_t} TYPE)
+  if(NOT _t_type STREQUAL "EXECUTABLE")
+    continue()
+  endif()
+  get_target_property(_t_srcs ${_t} SOURCES)
+  if(NOT _t_srcs)
+    continue()
+  endif()
+  string(JOIN ";" _t_srcs_str ${_t_srcs})
+  if(_t_srcs_str MATCHES "behavior_from_slot\\.c")
+    target_link_libraries(${_t} PRIVATE edr_test_ransom_behavior_deps)
+  endif()
+  if(_t_srcs_str MATCHES "detection_decision\\.c" OR _t_srcs_str MATCHES "edr_test_detection_common")
+    target_link_libraries(${_t} PRIVATE edr_test_loldrivers_deps)
+  endif()
+endforeach()
