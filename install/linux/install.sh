@@ -51,9 +51,14 @@ asset_audit_rules() {
     done
   fi
   if [[ "${EDR_AUDIT_AUTODETECT_DATA_MOUNTS:-0}" == "1" ]]; then
-    local existing seen
-    for path in /data /srv /var/backups; do
-      if [[ -d "$path" && "$(readlink -f -- "$path")" == "$path" ]]; then
+    local existing seen _ng_was=0
+    local -a _auto_data_paths
+    shopt -q nullglob && _ng_was=1
+    shopt -s nullglob
+    _auto_data_paths=(/data /data[0-9]* /srv /var/backups)
+    (( _ng_was )) || shopt -u nullglob
+    for path in "${_auto_data_paths[@]+"${_auto_data_paths[@]}"}"; do
+      if [[ -d "$path" && ! -L "$path" && "$(readlink -f -- "$path")" == "$path" ]]; then
         seen=0
         for existing in "${emitted_data_dirs[@]+"${emitted_data_dirs[@]}"}"; do
           if [[ "$existing" == "$path" ]]; then seen=1; break; fi
@@ -573,8 +578,14 @@ write_file_write_scopes() {
     done
   fi
   if [[ "${EDR_AUDIT_AUTODETECT_DATA_MOUNTS:-0}" == "1" ]]; then
-    for _p in /data /srv /var/backups /var/lib/mysql /var/lib/postgresql; do
-      if [[ -d "$_p" && "$(readlink -f -- "$_p")" == "$_p" ]]; then
+    local _ng_was=0
+    local -a _auto_scope_paths
+    shopt -q nullglob && _ng_was=1
+    shopt -s nullglob
+    _auto_scope_paths=(/data /data[0-9]* /srv /var/backups /var/lib/mysql /var/lib/postgresql)
+    (( _ng_was )) || shopt -u nullglob
+    for _p in "${_auto_scope_paths[@]+"${_auto_scope_paths[@]}"}"; do
+      if [[ -d "$_p" && ! -L "$_p" && "$(readlink -f -- "$_p")" == "$_p" ]]; then
         grep -qxF "$_p" "$scopes_tmp" || printf '%s\n' "$_p" >> "$scopes_tmp"
       fi
     done
@@ -602,6 +613,22 @@ fi
 if [[ "$preserve_ebpf_assets" == 0 && -f "${ROOT}/edr-agent-ebpf.service" ]]; then
   if [[ -d /etc/systemd/system ]] || command -v systemctl >/dev/null 2>&1; then
     install -D -m 0644 "${ROOT}/edr-agent-ebpf.service" /etc/systemd/system/edr-agent-ebpf.service
+    _ebpf_krel=$(uname -r 2>/dev/null || echo "0.0")
+    _ebpf_kmaj=${_ebpf_krel%%.*}
+    _ebpf_krest=${_ebpf_krel#*.}
+    _ebpf_kmin=${_ebpf_krest%%.*}
+    _ebpf_kmin=${_ebpf_kmin%%-*}
+    if [[ "$_ebpf_kmaj" =~ ^[0-9]+$ && "$_ebpf_kmin" =~ ^[0-9]+$ ]] &&
+       (( _ebpf_kmaj < 4 || (_ebpf_kmaj == 4 && _ebpf_kmin < 20) )); then
+      install -d -m 0755 /etc/systemd/system/edr-agent-ebpf.service.d
+      cat >/etc/systemd/system/edr-agent-ebpf.service.d/10-fanotify-mount-ns.conf <<'DROPIN'
+[Service]
+ProtectSystem=false
+ProtectHome=false
+PrivateTmp=false
+DROPIN
+      chmod 0644 /etc/systemd/system/edr-agent-ebpf.service.d/10-fanotify-mount-ns.conf
+    fi
   fi
 fi
 if [[ -f "$STRONG_PROFILE" ]]; then

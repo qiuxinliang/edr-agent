@@ -289,6 +289,109 @@ raise SystemExit(77)
                 proc.wait(timeout=5)
                 os.close(reader)
 
+    def test_fanotify_only_when_native_core_exits_unsupported(self):
+        launcher = Path(__file__).resolve().parents[1] / "install/linux/edr-ebpf-trace.sh"
+        with tempfile.TemporaryDirectory(prefix="edr-fanotify-core77-") as directory:
+            root = Path(directory)
+            core = root / "edr_linux_ebpf_probe"
+            obj = root / "edr-linux-ebpf-probe.bpf.o"
+            writer = root / "edr_linux_file_write"
+            fan = root / "edr_linux_fanotify_writer"
+            scopes = root / "file-write.scopes"
+            core.write_text(PYTHON_SHEBANG + "raise SystemExit(77)\n")
+            core.chmod(0o755)
+            obj.write_bytes(b"\x7fELF")
+            obj.chmod(0o644)
+            writer.write_text(PYTHON_SHEBANG + "raise SystemExit(77)\n")
+            writer.chmod(0o755)
+            fan.write_text(
+                PYTHON_SHEBANG
+                + "import time\n"
+                + 'print(\'{"schema":"edr.linux.file_write.status.v1","state":"ready","cause":"ok","events":0,"dropped":0,"scope_count":1}\', flush=True)\n'
+                + "time.sleep(20)\n"
+            )
+            fan.chmod(0o755)
+            scopes.write_text("/data1\n")
+            scopes.chmod(0o600)
+            fifo = root / "fifo"
+            os.mkfifo(fifo, 0o600)
+            reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+            script = launcher.read_text().replace(
+                "WRITER=/usr/local/lib/edr-agent/edr_linux_file_write",
+                "WRITER=" + str(writer),
+            )
+            (root / "launch").write_text(script)
+            env = dict(os.environ,
+                       EDR_EBPF_CORE_BIN=str(core),
+                       EDR_EBPF_CORE_OBJECT=str(obj),
+                       EDR_EBPF_FANOTIFY_WRITER=str(fan),
+                       EDR_EBPF_WRITER_SCOPES=str(scopes),
+                       EDR_LINUX_EBPF_TRACE_PIPE_PATH=str(fifo))
+            proc = subprocess.Popen(["bash", str(root / "launch")], env=env, start_new_session=True)
+            try:
+                buf, deadline = b"", time.monotonic() + 5
+                while time.monotonic() < deadline and b'"state":"ready"' not in buf:
+                    try:
+                        buf += os.read(reader, 4096)
+                    except BlockingIOError:
+                        time.sleep(0.05)
+                self.assertIn(b'"state":"ready"', buf)
+                time.sleep(0.5)
+                self.assertIsNone(proc.poll(), "launcher exited instead of keeping fanotify writer alive")
+            finally:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=5)
+                os.close(reader)
+
+    def test_fanotify_only_without_core_or_bpftrace(self):
+        launcher = Path(__file__).resolve().parents[1] / "install/linux/edr-ebpf-trace.sh"
+        with tempfile.TemporaryDirectory(prefix="edr-fanotify-only-") as directory:
+            root = Path(directory)
+            empty_bin = root / "empty"
+            empty_bin.mkdir()
+            fan = root / "edr_linux_fanotify_writer"
+            scopes = root / "file-write.scopes"
+            fan.write_text(
+                PYTHON_SHEBANG
+                + "import time\n"
+                + 'print(\'{"schema":"edr.linux.file_write.status.v1","state":"ready","cause":"ok","events":0,"dropped":0,"scope_count":1}\', flush=True)\n'
+                + "time.sleep(20)\n"
+            )
+            fan.chmod(0o755)
+            scopes.write_text("/data1\n")
+            scopes.chmod(0o600)
+            fifo = root / "fifo"
+            os.mkfifo(fifo, 0o600)
+            reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+            script = launcher.read_text().replace(
+                "WRITER=/usr/local/lib/edr-agent/edr_linux_file_write",
+                "WRITER=" + str(root / "missing-writer"),
+            )
+            (root / "launch").write_text(script)
+            env = dict(os.environ,
+                       PATH=str(empty_bin) + ":/usr/bin:/bin",
+                       EDR_EBPF_CORE_BIN=str(root / "missing-core"),
+                       EDR_EBPF_CORE_OBJECT=str(root / "missing.bpf.o"),
+                       EDR_EBPF_PROGRAM=str(root / "missing.bt"),
+                       EDR_EBPF_FANOTIFY_WRITER=str(fan),
+                       EDR_EBPF_WRITER_SCOPES=str(scopes),
+                       EDR_LINUX_EBPF_TRACE_PIPE_PATH=str(fifo))
+            proc = subprocess.Popen(["bash", str(root / "launch")], env=env, start_new_session=True)
+            try:
+                buf, deadline = b"", time.monotonic() + 5
+                while time.monotonic() < deadline and b'"state":"ready"' not in buf:
+                    try:
+                        buf += os.read(reader, 4096)
+                    except BlockingIOError:
+                        time.sleep(0.05)
+                self.assertIn(b'"state":"ready"', buf)
+                time.sleep(0.5)
+                self.assertIsNone(proc.poll(), "launcher exited instead of keeping fanotify writer alive")
+            finally:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=5)
+                os.close(reader)
+
 
 if __name__ == "__main__":
     unittest.main()

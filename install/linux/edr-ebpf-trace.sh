@@ -8,7 +8,7 @@ CORE_OBJECT="${EDR_EBPF_CORE_OBJECT:-/usr/local/lib/edr-agent/edr-linux-ebpf-pro
 WRITER=/usr/local/lib/edr-agent/edr_linux_file_write
 WRITER_OBJECT=/usr/local/lib/edr-agent/edr-linux-file-write.bpf.o
 FANOTIFY_WRITER="${EDR_EBPF_FANOTIFY_WRITER:-/usr/local/lib/edr-agent/edr_linux_fanotify_writer}"
-WRITER_SCOPES=/etc/edr-agent/file-write.scopes
+WRITER_SCOPES="${EDR_EBPF_WRITER_SCOPES:-/etc/edr-agent/file-write.scopes}"
 
 if [[ "$(id -u)" -ne 0 ]]; then
   echo "edr eBPF loader must run as root" >&2
@@ -24,6 +24,10 @@ trusted_file() {
 
 trusted_exec() {
   trusted_file "$1" && [[ -x "$1" ]]
+}
+
+fanotify_fallback_ready() {
+  trusted_exec "$FANOTIFY_WRITER" && trusted_file "$WRITER_SCOPES"
 }
 
 BTF_FILE=""
@@ -53,6 +57,7 @@ native_core_available() {
 }
 
 use_native_core=0
+core_mode=normal
 if native_core_available; then
   use_native_core=1
 fi
@@ -76,14 +81,19 @@ if [[ "${1:-}" == "--check" && "$use_native_core" == 1 ]]; then
 fi
 
 if [[ "$use_native_core" == 0 ]]; then
-  if ! command -v bpftrace >/dev/null 2>&1; then
+  if [[ "${1:-}" != "--check" ]] && fanotify_fallback_ready &&
+     { ! command -v bpftrace >/dev/null 2>&1 || [[ ! -f "$PROGRAM" ]]; }; then
+    core_mode=fanotify_only
+  elif ! command -v bpftrace >/dev/null 2>&1; then
     echo "bpftrace is required when native CO-RE probe ($CORE_NATIVE) is unavailable" >&2
     exit 1
-  fi
-  if [[ ! -f "$PROGRAM" ]]; then
+  elif [[ ! -f "$PROGRAM" ]]; then
     echo "missing bpftrace program: $PROGRAM" >&2
     exit 1
   fi
+fi
+
+if [[ "$use_native_core" == 0 && "$core_mode" != "fanotify_only" ]]; then
 
   # Some bpftrace releases include the four-byte buffer header in this limit.
   # Each of the two exec argument chunks needs 64 usable bytes.
@@ -168,12 +178,6 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 0' TERM INT
-if [[ "$use_native_core" == 1 ]]; then
-  "$CORE_NATIVE" --object "$CORE_OBJECT" ${btf_args[@]+"${btf_args[@]}"} >&3 &
-else
-  bpftrace -B line "$PROGRAM" >&3 &
-fi
-core_pid=$!
 run_writer_with_fallback() {
   local rc=77
   if trusted_exec "$WRITER"; then
@@ -191,6 +195,22 @@ run_writer_with_fallback() {
   fi
   exit "$rc"
 }
+if [[ "$core_mode" == "fanotify_only" ]]; then
+  run_writer_with_fallback >"$PIPE" 3>&- &
+  writer_pid=$!
+  set +e
+  wait "$writer_pid"
+  writer_result=$?
+  set -e
+  writer_pid=
+  exit "$writer_result"
+fi
+if [[ "$use_native_core" == 1 ]]; then
+  "$CORE_NATIVE" --object "$CORE_OBJECT" ${btf_args[@]+"${btf_args[@]}"} >&3 &
+else
+  bpftrace -B line "$PROGRAM" >&3 &
+fi
+core_pid=$!
 # Require a root-owned executable before launching a privileged optional child.
 # Fall back automatically to the multi-mountpoint fanotify writer when eBPF is unsupported.
 run_writer_with_fallback >"$PIPE" 3>&- &
@@ -201,4 +221,12 @@ wait "$core_pid"
 core_result=$?
 set -e
 core_pid=
+if [[ "$core_result" == 77 ]] && fanotify_fallback_ready && kill -0 "$writer_pid" 2>/dev/null; then
+  set +e
+  wait "$writer_pid"
+  writer_result=$?
+  set -e
+  writer_pid=
+  exit "$writer_result"
+fi
 exit "$core_result"
