@@ -117,6 +117,22 @@ class ManagedLinuxReleaseTest(unittest.TestCase):
             with self.subTest(index=index), self.assertRaises(ValueError):
                 prepare(self.fixture("amd64", bad_runtime), "amd64", self.root / f"bad-{index}", self.source)
 
+    def test_explicit_version_override_and_validation(self):
+        native = self.fixture("amd64")
+        output = self.root / "override"
+        manifest = prepare(native, "amd64", output, self.source, version="3.2.854")
+        self.assertEqual("3.2.854", manifest["version"])
+        raw, archive = manifest["artifacts"]
+        self.assertEqual("edr-agent-linux-amd64-3.2.854.zip", archive["name"])
+        self.assertEqual("3.2.854", raw["version"])
+        self.assertEqual("3.2.854", raw["update"]["internal_version"])
+        self.assertEqual("3.2.854", raw["update"]["min_current_version"])
+        self.assertEqual("3.2.854", raw["update"]["max_current_version"])
+        self.assertTrue((output / "edr-agent-linux-amd64-3.2.854.zip").is_file())
+        for bad_version in ("3.2.854-bad", "not-a-version"):
+            with self.subTest(bad_version=bad_version), self.assertRaisesRegex(ValueError, "X.Y.Z"):
+                prepare(native, "amd64", self.root / f"bad-{bad_version}", self.source, version=bad_version)
+
     def test_rejects_path_symlink_nonexecutable_and_tenant_config(self):
         cases = (
             (lambda data, modes: data.update({"../outside": b"x"}), "exactly"),

@@ -7,6 +7,8 @@ release-signing process to generate the signed envelope (format/status/signer
 identity) and sign those final manifest bytes before submission.
 """
 
+from __future__ import annotations
+
 import argparse
 import copy
 import hashlib
@@ -45,8 +47,18 @@ def source_version(source: Path) -> str:
     return match[1]
 
 
-def prepare(native_zip: Path, arch: str, output: Path, source: Path) -> dict:
-    version = source_version(source)
+def prepare(
+    native_zip: Path,
+    arch: str,
+    output: Path,
+    source: Path,
+    version: str | None = None,
+) -> dict:
+    if version:
+        if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+            raise ValueError(f"version must match X.Y.Z: {version!r}")
+    else:
+        version = source_version(source)
     if arch not in ("amd64", "arm64"):
         raise ValueError("arch must be amd64 or arm64")
     if output.exists():
@@ -148,9 +160,11 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("--source", type=Path, default=Path(__file__).resolve().parents[1],
                         help="source snapshot used to build the native ZIP")
+    parser.add_argument("--version", default=None,
+                        help="override release version (X.Y.Z); defaults to CMakeLists.txt")
     args = parser.parse_args()
     try:
-        result = prepare(args.native_zip, args.arch, args.output, args.source)
+        result = prepare(args.native_zip, args.arch, args.output, args.source, version=args.version)
     except (OSError, ValueError, zipfile.BadZipFile, RuntimeError) as error:
         parser.exit(1, f"Linux managed release rejected: {error}\n")
     print(json.dumps(dict(version=result["version"], platform="linux", arch=args.arch,

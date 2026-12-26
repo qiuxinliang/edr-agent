@@ -312,8 +312,13 @@ fi
 '
 
 if [[ "$VERIFY_STUB" != "1" && -n "$RELEASE_DIR" ]]; then
+  PREP_VERSION_ARGS=()
+  if [[ -n "$AGENT_VERSION" ]]; then
+    PREP_VERSION_ARGS+=(--version "$AGENT_VERSION")
+  fi
   python3 "$ROOT/scripts/prepare_linux_managed_release.py" \
-    "$BUILD_DIR/edr-agent-linux-${ARCH}.zip" "$ARCH" "$RELEASE_DIR"
+    "$BUILD_DIR/edr-agent-linux-${ARCH}.zip" "$ARCH" "$RELEASE_DIR" \
+    "${PREP_VERSION_ARGS[@]+"${PREP_VERSION_ARGS[@]}"}"
 
   if [[ "${EDR_SIGN_VIA_UTM:-0}" == "1" ]]; then
     RESOLVED_VERSION="${AGENT_VERSION}"
