@@ -464,6 +464,8 @@ static int has_credential_dump_indicator(const EdrBehaviorRecord *r) {
          has_ci(s, "nanodump") || has_ci(s, "procdump");
 }
 
+static int eq_ci_exact(const char *a, const char *b);
+
 static int has_ransom_recovery_tamper_indicator(const EdrBehaviorRecord *r) {
   const char *s = r->cmdline[0] ? r->cmdline : r->script_snippet;
   const char *n = r->process_name[0] ? r->process_name : base_name(r->exe_path);
@@ -483,8 +485,24 @@ static int has_ransom_recovery_tamper_indicator(const EdrBehaviorRecord *r) {
                          has_ci(s, "safeboot minimal") || has_ci(s, "safeboot network");
   int wevtutil_clear = has_ci(n, "wevtutil.exe") &&
                        (has_ci(s, " cl ") || has_ci(s, " clear-log") || has_ci(s, "clearlog"));
+  int esxcli_kill = (has_ci(n, "esxcli") || has_ci(s, "esxcli")) &&
+                    has_ci(s, "vm") && has_ci(s, "kill");
+  int vim_cmd_off = (has_ci(n, "vim-cmd") || has_ci(s, "vim-cmd")) &&
+                    has_ci(s, "power.off");
+  int virsh_kill = (has_ci(n, "virsh") || has_ci(s, "virsh")) &&
+                   (has_ci(s, "destroy") || has_ci(s, "undefine") || has_ci(s, "snapshot-delete"));
+  int qm_kill = (eq_ci_exact(n, "qm") || has_ci(s, "qm ")) &&
+                (has_ci(s, "stop") || has_ci(s, "destroy"));
+  int linux_backup_wipe =
+      ((has_ci(n, "restic") || has_ci(s, "restic")) &&
+       (has_ci(s, "forget") || has_ci(s, "prune"))) ||
+      ((has_ci(n, "borg") || has_ci(s, "borg ")) && has_ci(s, "delete")) ||
+      ((eq_ci_exact(n, "rm") || has_ci(s, "rm ")) &&
+       (has_ci(s, "-rf") || has_ci(s, "-fr")) &&
+       (has_ci(s, "/var/backups") || has_ci(s, "/backup") || has_ci(s, "vzdump")));
   return vss_delete || vss_resize || wmic_shadow_delete || wbadmin_delete || diskshadow_del ||
          fsutil_usn_del || bcdedit_recovery || bcdedit_safeboot || wevtutil_clear ||
+         esxcli_kill || vim_cmd_off || virsh_kill || qm_kill || linux_backup_wipe ||
          has_ci(s, "shadowcopy delete") || has_ci(s, "delete shadows") || has_ci(s, "recoveryenabled no") ||
          has_ci(s, "delete catalog") || has_ci(s, "clear-log");
 }
@@ -605,7 +623,6 @@ static int security_product_target_count(const EdrBehaviorRecord *r) {
 }
 
 static int detail_value(const char *text, const char *key, char *out, size_t cap);
-static int eq_ci_exact(const char *a, const char *b);
 
 static int is_ident_char_ci(unsigned char c) {
   return isalnum(c) || c == '_' || c == '-';
@@ -839,6 +856,20 @@ static int has_persistence_change_indicator(const EdrBehaviorRecord *r) {
       (r->type == EDR_EVENT_SCRIPT_WMI &&
        (has_ci(cmd, "source=eventlog_wmi_5861") || has_ci(cmd, "consumer=")))) {
     return 1;
+  }
+  if (r->type == EDR_EVENT_FILE_WRITE || r->type == EDR_EVENT_FILE_CREATE ||
+      r->type == EDR_EVENT_FILE_RENAME) {
+    if (has_ci(r->file_path, "\\sysvol\\") && has_ci(r->file_path, "\\policies\\")) {
+      static const char *const gpo_artifacts[] = {
+          "scheduledtasks.xml", "groups.xml", "scripts.ini", "psscripts.ini",
+          "gpttmpl.inf", ".ps1", ".bat", ".cmd", ".vbs", ".exe", ".msi",
+      };
+      for (size_t i = 0; i < sizeof(gpo_artifacts) / sizeof(gpo_artifacts[0]); i++) {
+        if (has_ci(r->file_path, gpo_artifacts[i])) {
+          return 1;
+        }
+      }
+    }
   }
   if (r->type == EDR_EVENT_REG_CREATE_KEY || r->type == EDR_EVENT_REG_SET_VALUE) {
     if (has_ci(key, "\\currentversion\\run") || has_ci(key, "\\currentversion\\runonce") ||
@@ -1904,6 +1935,9 @@ static void build_detection_context_full(EdrBehaviorRecord *r, const EdrDetectio
   int ransom_note = has_ransom_note_indicator(r);
   int ransom_note_burst = has_ransom_note_burst_indicator(r);
   int security_kill = has_security_product_kill_indicator(r);
+  int wfp_5447_tamper = has_wfp_5447_tamper_indicator(r);
+  int byovd_driver = has_byovd_service_driver_indicator(r);
+  int tamper_kill = security_kill || wfp_5447_tamper || byovd_driver;
   int webshell_semantic = has_webshell_semantic_indicator(r);
   int persistence = has_persistence_change_indicator(r);
   int silverfox = has_silverfox_indicator(r);
@@ -1917,7 +1951,7 @@ static void build_detection_context_full(EdrBehaviorRecord *r, const EdrDetectio
   int chain_candidate_score = ransom_chain_candidate_threshold();
   int chain_p0_score = ransom_chain_p0_threshold();
   EdrRansomChainSignal ransom_chain =
-      ransom_chain_signal(r, ctx, parent_ctx, ransom_recovery, ransom_burst, ransom_note, ransom_note_burst, security_kill,
+      ransom_chain_signal(r, ctx, parent_ctx, ransom_recovery, ransom_burst, ransom_note, ransom_note_burst, tamper_kill,
                           d->has_remote ? 1 : 0, has_lolbin_script_indicator(r), script_sensor,
                           has_exfil_indicator(r));
   char note_count_buf[32];
@@ -2870,8 +2904,9 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
   const EdrProcessContextSlot *parent_ctx = NULL;
   int chain_candidate_score = ransom_chain_candidate_threshold();
   int chain_p0_score = ransom_chain_p0_threshold();
+  int tamper_kill = security_kill || wfp_5447_tamper || byovd_driver;
   EdrRansomChainSignal ransom_chain =
-      ransom_chain_signal(r, ctx, parent_ctx, ransom, ransom_burst, ransom_note, ransom_note_burst, security_kill, remote,
+      ransom_chain_signal(r, ctx, parent_ctx, ransom, ransom_burst, ransom_note, ransom_note_burst, tamper_kill, remote,
                           script, script_sensor, exfil);
   int context_correlated = 0;
   if (decision_suppress_ransom_file_signal(r)) {
@@ -3184,7 +3219,7 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
     r->priority = 2u;
   }
   process_context_update(r, now_ns, remote, script_sensor, tls_anomaly, ransom_burst, ransom, ransom_note,
-                         security_kill, webshell_semantic, cred, inject, persistence);
+                         tamper_kill, webshell_semantic, cred, inject, persistence);
 }
 
 void edr_detection_decision_evaluate(EdrBehaviorRecord *r, EdrDetectionDecision *out) {

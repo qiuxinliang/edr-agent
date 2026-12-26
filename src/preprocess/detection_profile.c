@@ -88,12 +88,51 @@ static int has_ransom_or_webshell_semantic_pattern(const EdrBehaviorRecord *r) {
                has_ci(s, "ast_tokens=") || has_ci(s, "token_features="));
 }
 
+static int is_ident_char_profile(unsigned char c) {
+  return isalnum(c) || c == '_' || c == '-';
+}
+
+static int has_token_ci_profile(const char *hay, const char *needle) {
+  if (!hay || !needle || !needle[0]) {
+    return 0;
+  }
+  size_t nlen = strlen(needle);
+  for (const char *p = hay; *p; p++) {
+    if (p != hay && is_ident_char_profile((unsigned char)p[-1])) {
+      continue;
+    }
+    size_t i = 0;
+    while (i < nlen && p[i] &&
+           tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+      i++;
+    }
+    if (i == nlen && (p[i] == '\0' || !is_ident_char_profile((unsigned char)p[i]))) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 static int has_security_product_kill_pattern(const EdrBehaviorRecord *r) {
   const char *s = r && r->cmdline[0] ? r->cmdline : (r ? r->script_snippet : "");
   const char *n = r ? (r->process_name[0] ? r->process_name : r->exe_path) : "";
-  if (!(has_ci(n, "taskkill.exe") || has_ci(n, "tskill.exe") || has_ci(n, "wmic.exe") ||
-        has_ci(n, "powershell.exe") || has_ci(s, "taskkill") || has_ci(s, "tskill") ||
-        (has_ci(s, "wmic") && has_ci(s, "terminate")) || has_ci(s, "stop-process"))) {
+  int kill_verb = has_ci(n, "taskkill.exe") || has_ci(n, "tskill.exe") ||
+                  has_ci(s, "taskkill") || has_ci(s, "tskill") ||
+                  ((has_ci(n, "wmic.exe") || has_ci(s, "wmic")) && has_ci(s, "terminate")) ||
+                  has_ci(s, "stop-process");
+  int svc_stop = ((has_ci(n, "sc.exe") || has_ci(s, "sc ") || has_ci(s, "sc.exe ")) &&
+                  (has_ci(s, "stop") || has_ci(s, "config") || has_ci(s, "delete"))) ||
+                 ((has_ci(n, "net.exe") || has_ci(n, "net1.exe") || has_ci(s, "net ") || has_ci(s, "net1 ")) &&
+                  has_ci(s, "stop")) ||
+                 has_ci(s, "stop-service");
+  if ((kill_verb || svc_stop) &&
+      (has_token_ci_profile(s, "fdsecurityagent") ||
+       has_token_ci_profile(s, "fdsensor") ||
+       has_token_ci_profile(s, "edr_agent") ||
+       has_token_ci_profile(s, "edr-agent"))) {
+    return 1;
+  }
+  if (!kill_verb) {
     return 0;
   }
   return has_ci(s, "msmpeng.exe") || has_ci(s, "windefend") || has_ci(s, "sense.exe") ||
@@ -290,6 +329,12 @@ void edr_detection_trigger_evaluate(const EdrBehaviorRecord *r, const EdrDetecti
     } else if (d->confidence >= 0.55f && has_ransom_or_webshell_semantic_pattern(r)) {
       out->pmfe_scan = 1u;
       add_reason(out->reason, sizeof(out->reason), "semantic_behavior_high_signal");
+    } else if (d->confidence >= 0.70f &&
+               (has_ci(d->reason, "byovd_vulnerable_driver_service") ||
+                has_ci(d->reason, "wfp_filter_tamper_blinding"))) {
+      out->pmfe_scan = 1u;
+      out->targeted_files = 1u;
+      add_reason(out->reason, sizeof(out->reason), "ransom_precursor_tamper_pmfe");
     } else if (d->confidence >= 0.55f && has_security_product_kill_pattern(r)) {
       out->targeted_files = 1u;
       add_reason(out->reason, sizeof(out->reason), "security_product_termination_review");

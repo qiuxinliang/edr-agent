@@ -1329,8 +1329,84 @@ static void test_ransom_p0_hardening_heuristics(void) {
   assert(strstr(d.reason, "byovd_vulnerable_driver_service") == NULL);
 }
 
+static void test_ransom_p1_precursor_and_hypervisor_heuristics(void) {
+  EdrBehaviorRecord r;
+  EdrDetectionDecision d;
+  cJSON *root, *signals, *chain_score;
+
+  /* 1. BYOVD Event 7045 feeds ransom_chain_score >= 35 and triggers auto-PMFE. */
+  init(&r);
+  r.type = EDR_EVENT_SERVICE_CREATE;
+  snprintf(r.process_name, sizeof(r.process_name), "%s", "RwDrvSvc");
+  snprintf(r.file_path, sizeof(r.file_path), "%s", "C:\\Windows\\Temp\\rwdrv.sys");
+  snprintf(r.operation_evidence, sizeof(r.operation_evidence), "%s", "prov=sys service_type=kernel");
+  edr_detection_decision_evaluate(&r, &d);
+  assert(d.trigger_pmfe_scan == 1u);
+  assert(strstr(d.trigger_reason, "ransom_precursor_tamper_pmfe") != NULL);
+  root = parse_context(&r);
+  signals = context_object(root, "signals", NULL);
+  chain_score = cJSON_GetObjectItemCaseSensitive(signals, "ransom_chain_score");
+  assert(cJSON_IsNumber(chain_score) && chain_score->valueint >= 35);
+  cJSON_Delete(root);
+
+  /* 2. WFP 5447 tamper feeds ransom_chain_score >= 35 and triggers auto-PMFE. */
+  init(&r);
+  r.type = EDR_EVENT_FIREWALL_RULE_CHANGE;
+  snprintf(r.script_snippet, sizeof(r.script_snippet), "%s",
+           "source=eventlog_wfp_5447 event_id=5447 action=delete");
+  edr_detection_decision_evaluate(&r, &d);
+  assert(d.trigger_pmfe_scan == 1u);
+  assert(strstr(d.trigger_reason, "ransom_precursor_tamper_pmfe") != NULL);
+  root = parse_context(&r);
+  signals = context_object(root, "signals", NULL);
+  chain_score = cJSON_GetObjectItemCaseSensitive(signals, "ransom_chain_score");
+  assert(cJSON_IsNumber(chain_score) && chain_score->valueint >= 35);
+  cJSON_Delete(root);
+
+  /* 3. Linux/Hypervisor VM kill and backup wipe trigger recovery tamper. */
+  const struct {
+    const char *proc;
+    const char *cmd;
+    int expect_tamper;
+  } hv_cases[] = {
+      {"esxcli", "esxcli vm process kill --type=force --world-id=1234", 1},
+      {"vim-cmd", "vim-cmd vmsvc/power.off 12", 1},
+      {"virsh", "virsh destroy prod-db", 1},
+      {"qm", "qm stop 101", 1},
+      {"restic", "restic forget --keep-last 1 --prune", 1},
+      {"rm", "rm -rf /var/backups/db", 1},
+      {"virsh", "virsh list --all", 0},
+      {"rm", "rm -rf /tmp/build-cache", 0},
+  };
+  for (size_t i = 0; i < sizeof(hv_cases) / sizeof(hv_cases[0]); ++i) {
+    init(&r);
+    snprintf(r.process_name, sizeof(r.process_name), "%s", hv_cases[i].proc);
+    snprintf(r.cmdline, sizeof(r.cmdline), "%s", hv_cases[i].cmd);
+    edr_detection_decision_evaluate(&r, &d);
+    if (hv_cases[i].expect_tamper) {
+      assert(strstr(r.detection_context, "\"ransom_recovery_tamper\":true") != NULL);
+      root = parse_context(&r);
+      signals = context_object(root, "signals", NULL);
+      chain_score = cJSON_GetObjectItemCaseSensitive(signals, "ransom_chain_score");
+      assert(cJSON_IsNumber(chain_score) && chain_score->valueint >= 40);
+      cJSON_Delete(root);
+    } else {
+      assert(strstr(r.detection_context, "\"ransom_recovery_tamper\":false") != NULL);
+    }
+  }
+
+  /* 4. GPO/SYSVOL staging write triggers persistence_change. */
+  init(&r);
+  r.type = EDR_EVENT_FILE_WRITE;
+  snprintf(r.file_path, sizeof(r.file_path), "%s",
+           "C:\\Windows\\SYSVOL\\domain\\Policies\\{31B2F340}\\Machine\\Preferences\\ScheduledTasks\\ScheduledTasks.xml");
+  edr_detection_decision_evaluate(&r, &d);
+  assert(d.persistence_change == 1u);
+}
+
 int main(void) {
   test_ransom_p0_hardening_heuristics();
+  test_ransom_p1_precursor_and_hypervisor_heuristics();
   test_missing_write_target_never_inherits_writer();
   test_script_whitespace_padding_evasion_scoring();
   test_wfp_5447_tamper_and_semipublic_pmfe_signals();
