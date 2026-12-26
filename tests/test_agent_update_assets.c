@@ -1142,7 +1142,8 @@ int main(void) {
   snprintf(path, sizeof(path), "%s/scripts/windows_release_lifecycle_smoke.ps1", root);
   char *lifecycle_smoke = read_file(path);
   require_true(lifecycle_smoke != NULL, "read Windows release lifecycle smoke test");
-  contains(lifecycle_smoke, "-UpgradeClass binary_hot", "binary-only lifecycle smoke explicitly selects the no-package update path");
+  contains(lifecycle_smoke, "UpgradeClass = 'binary_hot'", "binary-only lifecycle smoke explicitly selects the no-package update path");
+  contains(lifecycle_smoke, "& $UpdateScript @updateParams", "binary-only lifecycle smoke invokes the updater with splatted arguments");
   contains(lifecycle_smoke, "ValidateSet(\"amd64\", \"arm64\")",
            "lifecycle smoke requires an explicit native architecture");
   contains(lifecycle_smoke, "$expectedUpdateArchitecture",
@@ -1151,12 +1152,14 @@ int main(void) {
                "each version transition creates exactly one transition identity");
   contains_before(lifecycle_smoke, "$transitionId = [Guid]::NewGuid().ToString(\"N\")", "& $UpdateScript",
                   "transition identity is generated before launching the updater");
-  contains(lifecycle_smoke, "-TaskId $transitionId",
+  contains(lifecycle_smoke, "TaskId = $transitionId",
            "TaskId reuses the transition identity for the updater journal");
-  contains(lifecycle_smoke, "-CommandId (\"ci-{0}-{1}-{2}\" -f $Operation, $Version, $transitionId)",
+  contains(lifecycle_smoke, "CommandId = (\"ci-{0}-{1}-{2}\" -f $Operation, $Version, $transitionId)",
            "CommandId includes operation version and the same transition identity");
   require_true(!strstr(lifecycle_smoke, "-CommandId (\"ci-{0}-{1}\" -f $Operation, $Version)") &&
-                   !strstr(lifecycle_smoke, "-TaskId ([Guid]::NewGuid().ToString(\"N\"))"),
+                   !strstr(lifecycle_smoke, "CommandId = (\"ci-{0}-{1}\" -f $Operation, $Version)") &&
+                   !strstr(lifecycle_smoke, "-TaskId ([Guid]::NewGuid().ToString(\"N\"))") &&
+                   !strstr(lifecycle_smoke, "TaskId = ([Guid]::NewGuid().ToString(\"N\"))"),
                "lifecycle does not reuse a fixed command identity or generate an inline unrelated TaskId");
   contains(lifecycle_smoke, "Wait-EmbeddedUpdaterMaterialized", "lifecycle verifies updater extraction from the installed target binary");
   contains(lifecycle_smoke, "embedded updater hash mismatch", "lifecycle binds the materialized updater to the target release hash");
@@ -1246,7 +1249,7 @@ int main(void) {
                     "terminal observation never converts a query failure into successful absence");
   contains(lifecycle_smoke, "native finalizer failure: stage=$($receipt.Stage)",
            "lifecycle reports finalizer stage error and failure path immediately");
-  contains_before(lifecycle_smoke, "Write-UninstallDiagnostics -Reason", "} finally {",
+  contains_before(lifecycle_smoke, "Write-UninstallDiagnostics -Reason", "\n} finally {",
                   "uninstall diagnostics are captured before finally cleanup");
   contains(lifecycle_smoke, "uninstall-install-root-residual.json",
            "failure diagnostics inventory residual install-root metadata");
