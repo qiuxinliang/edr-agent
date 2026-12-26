@@ -334,6 +334,20 @@ void edr_policy_enforcement_execute(const EdrBehaviorRecord *record,
       exited = 1;
       break;
     }
+    FILE *zf = fopen(stat_path, "r");
+    if (!zf) {
+      exited = 1;
+      break;
+    }
+    char zbuf[256];
+    size_t zgot = fread(zbuf, 1, sizeof(zbuf) - 1u, zf);
+    fclose(zf);
+    zbuf[zgot] = '\0';
+    char *zrp = strrchr(zbuf, ')');
+    if (zrp && zrp[1] == ' ' && (zrp[2] == 'Z' || zrp[2] == 'X')) {
+      exited = 1;
+      break;
+    }
     usleep(50000);
   }
   if (!exited) {
