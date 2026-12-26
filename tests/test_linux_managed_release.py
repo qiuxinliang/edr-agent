@@ -31,6 +31,7 @@ class ManagedLinuxReleaseTest(unittest.TestCase):
         machine = {"amd64": 62, "arm64": 183}[arch]
         payloads = {name: b"asset\n" for name in native_members(Path(), Path())}
         for name in ("edr_agent", "edr_linux_file_write", "edr_linux_ebpf_probe",
+                     "edr_linux_fanotify_writer",
                      "collector/forensic_collector_builtin", "edr-linux-file-write.bpf.o",
                      "edr-linux-ebpf-probe.bpf.o"):
             header = bytearray(64)
@@ -173,6 +174,7 @@ class ManagedLinuxReleaseTest(unittest.TestCase):
         bpf_header[:6] = b"\x7fELF\x02\x01"
         bpf_header[18:20] = (247).to_bytes(2, "little")
         for name in ("edr_agent", "edr_linux_file_write", "edr_linux_ebpf_probe",
+                     "edr_linux_fanotify_writer",
                      "forensic_collector_builtin"):
             (build / name).write_bytes(bytes(header))
         for name in ("edr-linux-file-write.bpf.o", "edr-linux-ebpf-probe.bpf.o"):
@@ -206,6 +208,7 @@ class ManagedLinuxReleaseTest(unittest.TestCase):
         rpaths = {Path(cmd[3]).name: cmd[2] for cmd in patchelf_calls}
         self.assertEqual(rpaths["edr_linux_file_write"], "$ORIGIN/runtime/lib:$ORIGIN/../../edr-agent/runtime/lib")
         self.assertEqual(rpaths["edr_linux_ebpf_probe"], "$ORIGIN/runtime/lib:$ORIGIN/../../edr-agent/runtime/lib")
+        self.assertEqual(rpaths["edr_linux_fanotify_writer"], "$ORIGIN/runtime/lib:$ORIGIN/../../edr-agent/runtime/lib")
         self.assertEqual(rpaths["edr_agent"], "$ORIGIN/runtime/lib")
         self.assertEqual(rpaths["forensic_collector_builtin"], "$ORIGIN/../runtime/lib")
 

@@ -84,6 +84,19 @@ int main(void) {
     return 1;
   }
 
+  /* 8. OpenSSH 9.8+ sshd-session Invalid user standalone failure */
+  const char *s_invalid =
+      "Dec 26 13:10:00 kf-res02 sshd-session[8821]: Invalid user testuser from 10.9.8.7 port 52222";
+  if (edr_linux_parse_sshd_log_line(s_invalid, &out) != 0 ||
+      out.event_type != EDR_EVENT_AUTH_FAILED ||
+      strcmp(out.user, "testuser") != 0 ||
+      strcmp(out.src_ip, "10.9.8.7") != 0 ||
+      strcmp(out.method, "invalid_user") != 0 ||
+      strcmp(out.exe, "/usr/libexec/openssh/sshd-session") != 0) {
+    fprintf(stderr, "FAIL sshd-session invalid user\n");
+    return 1;
+  }
+
   printf("PASS test_linux_auth_parse\n");
   return 0;
 }

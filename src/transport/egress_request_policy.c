@@ -131,7 +131,7 @@ int edr_egress_upload_preflight(const char *command_id, const char *upload_id,
 typedef enum { H_NUMBER, H_BOOL, H_TOKEN, H_STATUS, H_MTLS_STATUS, H_REASON, H_PROFILE,
   H_PROTOCOL, H_UINT, H_UPDATE_PROTOCOL, H_UPDATE_SOURCE, H_UPDATE_VERSION,
   H_SHA256, H_UPDATE_ERROR, H_INSTALLER_REASON, H_ACCOUNTING_SCOPE, H_LINUX_WRITER_STATE, H_LINUX_WRITER_CAUSE,
-  H_LINUX_DISTRO_FAMILY, H_LINUX_LSM_MODE, H_LINUX_REC_TIER, H_LINUX_EBPF_DEGRADE,
+  H_LINUX_DISTRO_FAMILY, H_LINUX_LSM_MODE, H_LINUX_BTF_SOURCE, H_LINUX_REC_TIER, H_LINUX_EBPF_DEGRADE,
   H_MANAGED_BAIT_STATUS, H_MANAGED_BAIT_MUTATION, H_MANAGED_BAIT_LOCATIONS,
   H_ADAPTIVE_ACTION, H_ADAPTIVE_REASON } HealthType;
 typedef struct { const char *path; HealthType type; } HealthField;
@@ -425,6 +425,7 @@ static const HealthField health_fields[] = {
   N("sensor_health.linux_file_writer.scope_count"),
   {"engine_health.sensor_health.linux_host_capabilities.distro_family", H_LINUX_DISTRO_FAMILY},
   {"engine_health.sensor_health.linux_host_capabilities.lsm_mode", H_LINUX_LSM_MODE},
+  {"engine_health.sensor_health.linux_host_capabilities.btf_source", H_LINUX_BTF_SOURCE},
   {"engine_health.sensor_health.linux_host_capabilities.recommended_tier", H_LINUX_REC_TIER},
   {"engine_health.sensor_health.linux_host_capabilities.ebpf_degrade_reason", H_LINUX_EBPF_DEGRADE},
   B("sensor_health.linux_host_capabilities.btf_available"),
@@ -624,6 +625,7 @@ static int valid_value(const cJSON *v, HealthType type) {
   if (type == H_LINUX_WRITER_CAUSE) return edr_linux_writer_health_cause(cJSON_GetStringValue(v));
   if (type == H_LINUX_DISTRO_FAMILY) return edr_linux_distro_family_valid(cJSON_GetStringValue(v));
   if (type == H_LINUX_LSM_MODE) return edr_linux_lsm_mode_valid(cJSON_GetStringValue(v));
+  if (type == H_LINUX_BTF_SOURCE) return edr_linux_btf_source_valid(cJSON_GetStringValue(v));
   if (type == H_LINUX_REC_TIER) return edr_linux_recommended_tier_valid(cJSON_GetStringValue(v));
   if (type == H_LINUX_EBPF_DEGRADE) return edr_linux_ebpf_degrade_reason_valid(cJSON_GetStringValue(v));
   if (type == H_MANAGED_BAIT_LOCATIONS) {

@@ -114,6 +114,7 @@ static void test_snapshot(int available, int diagnostic) {
   health.linux_capabilities.probed = 1;
   strcpy(health.linux_capabilities.distro_family, "kylin");
   strcpy(health.linux_capabilities.lsm_mode, available ? "none" : "kysec_enforcing");
+  strcpy(health.linux_capabilities.btf_source, available ? "vmlinux" : "custom_btf");
   strcpy(health.linux_capabilities.recommended_tier, available ? "ebpf_core" : "audit_fanotify");
   strcpy(health.linux_capabilities.ebpf_degrade_reason, available ? "none" : "bpf_blocked_by_lsm");
   health.linux_capabilities.btf_vmlinux_available = 1;
@@ -185,8 +186,10 @@ static void test_snapshot(int available, int diagnostic) {
   assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(writer, "cause")),
                  available ? "kernel_hook_unavailable" : "stats_unavailable"));
   const cJSON *caps = cJSON_GetObjectItemCaseSensitive(parsed, "linux_host_capabilities");
-  assert(cJSON_GetArraySize(caps) == 13);
+  assert(cJSON_GetArraySize(caps) == 14);
   assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(caps, "distro_family")), "kylin"));
+  assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(caps, "btf_source")),
+                 available ? "vmlinux" : "custom_btf"));
   assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(caps, "recommended_tier")),
                  available ? "ebpf_core" : "audit_fanotify"));
   assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(caps, "ebpf_degrade_reason")),

@@ -44,6 +44,7 @@ static inline int edr_collector_health_json(const EdrCollectorHealth *health,
     EDR_COLLECTOR_JSON_APPEND(
         "\"linux_host_capabilities\":{"
         "\"distro_family\":\"%s\",\"lsm_mode\":\"%s\","
+        "\"btf_source\":\"%s\","
         "\"recommended_tier\":\"%s\",\"ebpf_degrade_reason\":\"%s\","
         "\"btf_available\":%s,\"bpf_allowed\":%s,"
         "\"bpf_ringbuf_supported\":%s,\"fanotify_supported\":%s,"
@@ -51,6 +52,7 @@ static inline int edr_collector_health_json(const EdrCollectorHealth *health,
         "\"inotify_available\":%s,\"kallsyms_readable\":%s,"
         "\"native_ebpf_probe_present\":%s},",
         c->distro_family, c->lsm_mode,
+        c->btf_source[0] ? c->btf_source : (c->btf_vmlinux_available ? "vmlinux" : "none"),
         c->recommended_tier, c->ebpf_degrade_reason,
         c->btf_vmlinux_available ? "true" : "false",
         c->bpf_syscall_allowed ? "true" : "false",

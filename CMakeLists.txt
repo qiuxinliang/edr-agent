@@ -625,6 +625,8 @@ set(EDR_AGENT_SOURCES
   src/attack_surface/security_policy_collect.c
   src/attack_surface/host_profile_collect.c
   src/attack_surface/credential_exposure_collect.c
+  src/collector/linux_btf_resolver.c
+  src/collector/linux_host_capabilities.c
   src/self_protect/self_protect.c
   src/self_protect/heartbeat.c
   src/self_protect/watchdog.c
@@ -695,7 +697,12 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EDR_WITH_LINUX_COLLECTOR)
   find_library(EDR_AUPARSE_ARCHIVE libauparse.a REQUIRED)
   find_library(EDR_AUDIT_ARCHIVE libaudit.a REQUIRED)
   find_library(EDR_CAPNG_ARCHIVE libcap-ng.a REQUIRED)
-  list(APPEND EDR_AGENT_SOURCES src/collector/collector_linux.c src/collector/linux_audit_process.c src/collector/linux_host_capabilities.c)
+  list(APPEND EDR_AGENT_SOURCES src/collector/collector_linux.c src/collector/linux_audit_process.c)
+  add_executable(edr_linux_fanotify_writer src/collector/linux_fanotify_writer.c)
+  target_include_directories(edr_linux_fanotify_writer PRIVATE include src/collector)
+  edr_apply_common_warnings(edr_linux_fanotify_writer)
+  add_dependencies(edr_agent edr_linux_fanotify_writer)
+  install(TARGETS edr_linux_fanotify_writer RUNTIME DESTINATION lib/edr-agent)
 else()
   list(APPEND EDR_AGENT_SOURCES src/collector/collector_stub.c)
 endif()

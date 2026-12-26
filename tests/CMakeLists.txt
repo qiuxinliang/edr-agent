@@ -338,7 +338,9 @@ if(NOT WIN32)
     ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_egress.c
     ${CMAKE_SOURCE_DIR}/src/attack_surface/security_policy_collect.c
     ${CMAKE_SOURCE_DIR}/src/attack_surface/host_profile_collect.c
-    ${CMAKE_SOURCE_DIR}/src/attack_surface/credential_exposure_collect.c)
+    ${CMAKE_SOURCE_DIR}/src/attack_surface/credential_exposure_collect.c
+    ${CMAKE_SOURCE_DIR}/src/collector/linux_btf_resolver.c
+    ${CMAKE_SOURCE_DIR}/src/collector/linux_host_capabilities.c)
   target_link_libraries(test_attack_surface_task PRIVATE edr_egress_policy Threads::Threads)
   edr_apply_test_warnings(test_attack_surface_task)
   add_test(NAME attack_surface_signed_task COMMAND test_attack_surface_task)
@@ -883,6 +885,8 @@ if(UNIX)
   add_executable(test_security_policy_linux
     ${CMAKE_CURRENT_SOURCE_DIR}/test_security_policy_linux.c
     ${CMAKE_SOURCE_DIR}/src/attack_surface/attack_surface_linux.c
+    ${CMAKE_SOURCE_DIR}/src/collector/linux_btf_resolver.c
+    ${CMAKE_SOURCE_DIR}/src/collector/linux_host_capabilities.c
     ${CMAKE_SOURCE_DIR}/third_party/cjson/cJSON.c)
   target_include_directories(test_security_policy_linux PRIVATE
     ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party/cjson)
@@ -904,10 +908,30 @@ if(UNIX)
 
   add_executable(test_linux_host_capabilities
     ${CMAKE_CURRENT_SOURCE_DIR}/test_linux_host_capabilities.c
+    ${CMAKE_SOURCE_DIR}/src/collector/linux_btf_resolver.c
     ${CMAKE_SOURCE_DIR}/src/collector/linux_host_capabilities.c)
   target_include_directories(test_linux_host_capabilities PRIVATE ${CMAKE_SOURCE_DIR}/include)
   edr_apply_test_warnings(test_linux_host_capabilities)
   add_test(NAME linux_host_capabilities COMMAND test_linux_host_capabilities)
+
+  add_executable(test_linux_btf_resolver
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_linux_btf_resolver.c
+    ${CMAKE_SOURCE_DIR}/src/collector/linux_btf_resolver.c)
+  target_include_directories(test_linux_btf_resolver PRIVATE ${CMAKE_SOURCE_DIR}/include)
+  edr_apply_test_warnings(test_linux_btf_resolver)
+  add_test(NAME linux_btf_resolver COMMAND test_linux_btf_resolver)
+
+  add_executable(test_linux_fanotify_writer_format
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_linux_fanotify_writer_format.c)
+  target_include_directories(test_linux_fanotify_writer_format PRIVATE ${CMAKE_SOURCE_DIR}/include)
+  edr_apply_test_warnings(test_linux_fanotify_writer_format)
+  add_test(NAME linux_fanotify_writer_format COMMAND test_linux_fanotify_writer_format)
+
+  add_executable(test_linux_proc_net_parse
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_linux_proc_net_parse.c)
+  target_include_directories(test_linux_proc_net_parse PRIVATE ${CMAKE_SOURCE_DIR}/include)
+  edr_apply_test_warnings(test_linux_proc_net_parse)
+  add_test(NAME linux_proc_net_parse COMMAND test_linux_proc_net_parse)
 
   add_executable(test_credential_exposure_collect
     ${CMAKE_CURRENT_SOURCE_DIR}/test_credential_exposure_collect.c

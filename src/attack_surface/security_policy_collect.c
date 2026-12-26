@@ -510,6 +510,7 @@ static void collect_impl(const EdrConfig *cfg, EdrSecurityPolicySnap *o) {
 #elif defined(__linux__)
 #include "attack_surface_linux.h"
 #include "cJSON.h"
+#include "edr/linux_host_capabilities.h"
 
 static int read_small_file(const char *path, char *buf, size_t cap) {
   FILE *fp = fopen(path, "rb");
@@ -679,6 +680,35 @@ static void collect_linux_os(EdrSecurityPolicySnap *o) {
       snprintf(o->os_patch, sizeof(o->os_patch), "kernel %s", un);
     }
   }
+  char lsm_list[256] = {0}, tmp[64] = {0}, kysec[128] = {0};
+  int selinux_enforce = -1, apparmor_enabled = 0;
+  (void)read_small_file("/sys/kernel/security/lsm", lsm_list, sizeof(lsm_list));
+  if (read_small_file("/sys/fs/selinux/enforce", tmp, sizeof(tmp)) == 0) {
+    if (tmp[0] == '0') selinux_enforce = 0;
+    else if (tmp[0] == '1') selinux_enforce = 1;
+  }
+  if (read_small_file("/sys/module/apparmor/parameters/enabled", tmp, sizeof(tmp)) == 0) {
+    if (tmp[0] == 'Y' || tmp[0] == 'y' || tmp[0] == '1') apparmor_enabled = 1;
+  }
+  if (read_small_file("/sys/kernel/security/kysec/status", kysec, sizeof(kysec)) != 0) {
+    char conf[512];
+    if (read_small_file("/etc/kysec/kysec.conf", conf, sizeof(conf)) == 0) {
+      char *save = NULL;
+      for (char *ln = strtok_r(conf, "\n", &save); ln; ln = strtok_r(NULL, "\n", &save)) {
+        while (*ln == ' ' || *ln == '\t') ln++;
+        if (strncasecmp(ln, "mode=", 5) == 0 || strncasecmp(ln, "kysec=", 6) == 0) {
+          const char *eq = strchr(ln, '=');
+          if (eq && eq[1]) {
+            snprintf(kysec, sizeof(kysec), "%s", eq + 1);
+            trim_crlf(kysec);
+            break;
+          }
+        }
+      }
+    }
+  }
+  edr_linux_capabilities_parse_lsm(lsm_list, selinux_enforce, apparmor_enabled,
+                                   kysec, o->os_lsm_mode, sizeof(o->os_lsm_mode));
 }
 
 static void collect_impl(const EdrConfig *cfg, EdrSecurityPolicySnap *o) {
@@ -788,6 +818,10 @@ void edr_security_policy_snap_write_policy_object(FILE *f, const struct EdrConfi
     json_escape_str_fp(f, s->os_patch);
   } else {
     fprintf(f, "null");
+  }
+  if (s->os_lsm_mode[0]) {
+    fprintf(f, ",\"lsmMode\":");
+    json_escape_str_fp(f, s->os_lsm_mode);
   }
   fprintf(f, "}}");
 }

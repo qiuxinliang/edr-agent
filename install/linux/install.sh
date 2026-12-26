@@ -203,9 +203,13 @@ manage_audit_source() (
     key=edr_net_connect; file="$dir/50-edr-network-connect.rules"; label=network
     calls=connect; filters=(exit=0 exit=-115)
   else
-    if [[ "$mode" == enable ]] && ! { [[ "$(uname -m)" == x86_64 ]] &&
-        grep -Eq '^CentOS Linux release 7\.9([. ]|$)' /etc/centos-release 2>/dev/null; }; then
-      echo "managed process birth source requires CentOS 7.9 x86_64" >&2; exit 1
+    if [[ "$mode" == enable ]]; then
+      if [[ "${EDR_ALLOW_CAPABILITY_BIRTH_AUDIT:-0}" == "1" ]]; then
+        case "$(uname -m)" in x86_64|aarch64) ;; *) echo "unsupported native process birth audit ABI" >&2; exit 1 ;; esac
+      elif ! { [[ "$(uname -m)" == x86_64 ]] &&
+          grep -Eq '^CentOS Linux release 7\.9([. ]|$)' /etc/centos-release 2>/dev/null; }; then
+        echo "managed process birth source requires CentOS 7.9 x86_64" >&2; exit 1
+      fi
     fi
     key=edr_proc_fork; file="$dir/51-edr-process-fork.rules"; label="process birth"
     calls=clone,fork,vfork; filters=(success=1)
@@ -381,6 +385,43 @@ if [[ "${1:-}" == --network-audit || "${1:-}" == --process-birth-audit ]]; then
   exit $?
 fi
 
+if [[ "${1:-}" == --probe-capabilities ]]; then
+  probe_bin="$BIN_SRC"
+  [[ -x "$probe_bin" ]] || probe_bin="$INSTALL_BIN"
+  if [[ -x "$probe_bin" ]]; then
+    exec "$probe_bin" --probe-capabilities
+  fi
+  echo "no executable edr_agent found for --probe-capabilities" >&2
+  exit 1
+fi
+
+install_btf_file() {
+  local src="$1" release="${2:-$(uname -r)}" btf_dir="${EDR_BTF_DIR:-/etc/edr-agent/btf}"
+  [[ -f "$src" && ! -L "$src" ]] || { echo "BTF source must be a regular file: $src" >&2; exit 1; }
+  [[ -n "$release" && "${#release}" -le 128 && "$release" =~ ^[A-Za-z0-9._+-]+$ && "$release" != *..* ]] ||
+    { echo "invalid kernel release name for BTF installation: $release" >&2; exit 1; }
+  local magic size
+  size=$(wc -c < "$src" | tr -d ' ')
+  [[ "$size" =~ ^[0-9]+$ && "$size" -ge 24 ]] || { echo "BTF file is too small or unreadable: $src" >&2; exit 1; }
+  magic=$(od -An -tx1 -N2 "$src" | tr -d ' \n')
+  [[ "$magic" == "9feb" || "$magic" == "eb9f" ]] || { echo "invalid BTF magic bytes ($magic): $src" >&2; exit 1; }
+  install -m 0755 -d "$btf_dir"
+  local tmp
+  tmp=$(mktemp "$btf_dir/.btf.XXXXXX")
+  trap 'rm -f -- "$tmp"' EXIT
+  cp -- "$src" "$tmp"
+  chmod 0644 "$tmp"
+  mv -f -- "$tmp" "$btf_dir/${release}.btf"
+  trap - EXIT
+  printf 'installed BTF %s/%s.btf\n' "$btf_dir" "$release"
+}
+
+if [[ "${1:-}" == --install-btf ]]; then
+  [[ $# == 2 || $# == 3 ]] || { echo "usage: install.sh --install-btf <btf-file> [<kernel-release>]" >&2; exit 2; }
+  install_btf_file "$2" "${3:-}"
+  exit $?
+fi
+
 # Previous Linux isolation scripts did not record ownership of kernel rules.
 # Keep their installed recovery code available until that isolation is lifted.
 recovery_state="${EDR_ISOLATE_STATE_PATH:-/var/lib/fdsecurity/isolation/state}"
@@ -505,6 +546,9 @@ fi
 if [[ "$preserve_ebpf_assets" == 0 && -f "${ROOT}/edr_linux_ebpf_probe" && -f "${ROOT}/edr-linux-ebpf-probe.bpf.o" ]]; then
   install -m 0755 "${ROOT}/edr_linux_ebpf_probe" "${LIB_DIR}/edr_linux_ebpf_probe"
   install -m 0644 "${ROOT}/edr-linux-ebpf-probe.bpf.o" "${LIB_DIR}/edr-linux-ebpf-probe.bpf.o"
+fi
+if [[ "$preserve_ebpf_assets" == 0 && -f "${ROOT}/edr_linux_fanotify_writer" ]]; then
+  install -m 0755 "${ROOT}/edr_linux_fanotify_writer" "${LIB_DIR}/edr_linux_fanotify_writer"
 fi
 for asset in forensic_collector forensic_collector_builtin velociraptor; do
   if [[ -f "${ROOT}/collector/${asset}" ]]; then

@@ -69,6 +69,7 @@ def native_members(build: Path, copyright_file: Path) -> dict[str, Path]:
         "edr-linux-file-write.bpf.o": build / "edr-linux-file-write.bpf.o",
         "edr_linux_ebpf_probe": build / "edr_linux_ebpf_probe",
         "edr-linux-ebpf-probe.bpf.o": build / "edr-linux-ebpf-probe.bpf.o",
+        "edr_linux_fanotify_writer": build / "edr_linux_fanotify_writer",
         "collector/forensic_collector_builtin": build / "forensic_collector_builtin",
         "licenses/libbpf.txt": copyright_file,
         "agent.toml.example": root / "agent.toml.example",
@@ -135,6 +136,7 @@ def package(build: Path, arch: str, copyright_file: Path, runtime: Path | None =
                      and name.count("/") == 2 and runtime_member_role(name) == "library"}
 
     for name in ("edr_agent", "edr_linux_file_write", "edr_linux_ebpf_probe",
+                 "edr_linux_fanotify_writer",
                  "collector/forensic_collector_builtin", "edr-linux-file-write.bpf.o",
                  "edr-linux-ebpf-probe.bpf.o"):
         with members[name].open("rb") as binary:
@@ -151,12 +153,13 @@ def package(build: Path, arch: str, copyright_file: Path, runtime: Path | None =
                     raise ValueError(f"missing Linux release asset: {source}")
                 if runtime is not None and (name in ("edr_agent", "edr_linux_file_write",
                                                      "edr_linux_ebpf_probe",
+                                                     "edr_linux_fanotify_writer",
                                                      "collector/forensic_collector_builtin") or
                                             role in ("library", "native")):
                     with source.open("rb") as binary:
                         validate_elf(binary.read(20), name, arch)
                     extra = ("$ORIGIN/../../edr-agent/runtime/lib",) if name in (
-                        "edr_linux_file_write", "edr_linux_ebpf_probe"
+                        "edr_linux_file_write", "edr_linux_ebpf_probe", "edr_linux_fanotify_writer"
                     ) else ()
                     source = relocate_elf(source, staging / name, staging / "runtime/lib",
                                           libraries, extra_rpaths=extra)

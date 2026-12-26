@@ -39,6 +39,7 @@
 #include "edr/rtq_contract.h"
 #include "edr/sha256.h"
 #include "edr/shell_exec.h"
+#include "linux_proc_net_parse.h"
 
 #define RTQ_MAX_RESULTS    500
 /* Command results are durably replayed through EdrCommandStateRecord.detail.
@@ -2044,20 +2045,140 @@ static int scan_netstat_network(rtq_filter *f, char *buf, int cap, int *offset, 
     return count;
 }
 
+#ifdef __linux__
+typedef struct {
+    unsigned long inode;
+    int pid; /* -1 means ambiguous/shared across multiple PIDs */
+    char comm[64];
+} proc_net_inode_owner;
+
+static void read_pid_comm_short(int pid, char *out, size_t cap) {
+    out[0] = '\0';
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/comm", pid);
+    FILE *fp = fopen(path, "r");
+    if (!fp) return;
+    if (fgets(out, (int)cap, fp)) {
+        size_t n = strlen(out);
+        while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r')) out[--n] = '\0';
+    }
+    fclose(fp);
+}
+
+static size_t collect_proc_socket_owners(proc_net_inode_owner *table, size_t cap) {
+    size_t count = 0;
+    DIR *proc = opendir("/proc");
+    if (!proc) return 0;
+    struct dirent *de;
+    while ((de = readdir(proc)) != NULL) {
+        if (!isdigit((unsigned char)de->d_name[0])) continue;
+        int pid = atoi(de->d_name);
+        if (pid <= 0) continue;
+        char fddir[64];
+        snprintf(fddir, sizeof(fddir), "/proc/%d/fd", pid);
+        DIR *fdp = opendir(fddir);
+        if (!fdp) continue;
+        struct dirent *fe;
+        while ((fe = readdir(fdp)) != NULL) {
+            if (fe->d_name[0] == '.') continue;
+            char linkpath[320], target[128];
+            snprintf(linkpath, sizeof(linkpath), "%s/%s", fddir, fe->d_name);
+            ssize_t tl = readlink(linkpath, target, sizeof(target) - 1u);
+            if (tl <= 8 || strncmp(target, "socket:[", 8) != 0) continue;
+            target[tl] = '\0';
+            unsigned long inode = strtoul(target + 8, NULL, 10);
+            if (!inode) continue;
+            size_t idx = count;
+            for (size_t i = 0; i < count; i++) {
+                if (table[i].inode == inode) { idx = i; break; }
+            }
+            if (idx < count) {
+                if (table[idx].pid != pid) table[idx].pid = -1;
+            } else if (count < cap) {
+                table[count].inode = inode;
+                table[count].pid = pid;
+                read_pid_comm_short(pid, table[count].comm, sizeof(table[count].comm));
+                count++;
+            }
+        }
+        closedir(fdp);
+    }
+    closedir(proc);
+    return count;
+}
+
+static int scan_proc_net_network(rtq_filter *f, char *buf, int cap, int *offset, int *total,
+                                 int *sampler_ok, int *truncated, rtq_errors *errs) {
+    if (sampler_ok) *sampler_ok = 0;
+    static const struct { const char *path; const char *proto; int ipv6; } tables[] = {
+        {"/proc/net/tcp", "tcp", 0},
+        {"/proc/net/tcp6", "tcp6", 1},
+        {"/proc/net/udp", "udp", 0},
+        {"/proc/net/udp6", "udp6", 1},
+    };
+    proc_net_inode_owner *owners = (proc_net_inode_owner *)calloc(4096u, sizeof(*owners));
+    size_t owner_count = owners ? collect_proc_socket_owners(owners, 4096u) : 0;
+    int opened = 0, count = 0;
+    char line[512];
+    for (size_t t = 0; t < sizeof(tables) / sizeof(tables[0]) && !rtq_cancelled(f) && !*truncated; t++) {
+        FILE *fp = fopen(tables[t].path, "r");
+        if (!fp) continue;
+        opened++;
+        if (!fgets(line, sizeof(line), fp)) { fclose(fp); continue; }
+        while (fgets(line, sizeof(line), fp) && !rtq_cancelled(f) && !*truncated) {
+            EdrLinuxProcNetEntry ent;
+            if (edr_linux_proc_net_parse_line(line, tables[t].proto, tables[t].ipv6, &ent) != 0) continue;
+            char local_addr[128], remote_addr[128], tail[256] = {0};
+            if (tables[t].ipv6) {
+                snprintf(local_addr, sizeof(local_addr), "[%s]:%d", ent.local_ip, ent.local_port);
+                snprintf(remote_addr, sizeof(remote_addr), "[%s]:%d", ent.remote_ip, ent.remote_port);
+            } else {
+                snprintf(local_addr, sizeof(local_addr), "%s:%d", ent.local_ip, ent.local_port);
+                snprintf(remote_addr, sizeof(remote_addr), "%s:%d", ent.remote_ip, ent.remote_port);
+            }
+            if (ent.inode && owners) {
+                for (size_t i = 0; i < owner_count; i++) {
+                    if (owners[i].inode == ent.inode && owners[i].pid > 0) {
+                        snprintf(tail, sizeof(tail), "users:((\"%s\",pid=%d,fd=0))",
+                                 owners[i].comm[0] ? owners[i].comm : "unknown", owners[i].pid);
+                        break;
+                    }
+                }
+            }
+            if (append_network_result(f, ent.proto, ent.state, local_addr, remote_addr,
+                                      tail, buf, cap, offset, total, truncated, errs)) {
+                count++;
+            }
+        }
+        fclose(fp);
+    }
+    free(owners);
+    if (opened > 0 && sampler_ok) *sampler_ok = 1;
+    return count;
+}
+#endif
+
 static int match_network(rtq_filter *f, char *buf, int cap, int *offset, int *total,
                          rtq_errors *errs, int *truncated) {
     int ss_ok = 0;
+    int proc_ok = 0;
     int netstat_ok = 0;
     char ss_err[768] = {0};
     char netstat_err[768] = {0};
     int count = scan_ss_network(f, buf, cap, offset, total, &ss_ok, ss_err, sizeof(ss_err),
                                 truncated, errs);
     if (ss_ok) return count;
+#ifdef __linux__
+    count = scan_proc_net_network(f, buf, cap, offset, total, &proc_ok, truncated, errs);
+    if (proc_ok) return count;
+#else
+    (void)proc_ok;
+#endif
     count = scan_netstat_network(f, buf, cap, offset, total, &netstat_ok, netstat_err,
                                  sizeof(netstat_err), truncated, errs);
     if (!netstat_ok) {
         char msg[1600];
-        snprintf(msg, sizeof(msg), "all network samplers failed; install iproute2 (ss) for live Linux network RTQ; ss=%s; netstat=%s",
+        snprintf(msg, sizeof(msg), "all network samplers failed; ss=%s; netstat=%s",
                  ss_err[0] ? ss_err : "not attempted/empty error",
                  netstat_err[0] ? netstat_err : "not attempted/empty error");
         rtq_error_append(errs, "network", "sampler_failed", msg, 1);

@@ -8,7 +8,15 @@
 apt-get install libc6 libssl3 libcurl4 libzstd1 libsqlite3-0 libyara8 libelf1 zlib1g unzip
 ```
 
-强采集沿用已安装 Agent 的策略。启用 auditd 的终端需要发行版的 auditd 服务。启用 eBPF 的终端需要 systemd 以及内核允许的探针权限：在提供 `/sys/kernel/btf/vmlinux` 的内核（例如银河麒麟 / openEuler 24.03 SP1 6.6 LTS、Ubuntu 22.04+）上，安装包随附预编译的原生 libbpf CO-RE 探针（`edr_linux_ebpf_probe` + `edr-linux-ebpf-probe.bpf.o`），目标机**无需**安装 `bpftrace`、LLVM 或内核头文件。仅当原生 CO-RE 探针缺失或显式设置 `EDR_EBPF_FORCE_BPFTRACE=1` 时，才回退到依赖宿主机 `bpftrace`（兼容内核 BTF 且支持 `%rh`）的 `edr-linux.bt` 路径。端侧已随包携带编译完成的写者程序和内核对象。可从 Agent 的 `sensor_health.linux_file_writer` 和 `sensor_health.linux_host_capabilities` 查看就绪状态、推荐采集档位和降级原因。
+强采集沿用已安装 Agent 的策略。启用 auditd 的终端需要发行版的 auditd 服务。启用 eBPF 的终端需要 systemd 以及内核允许的探针权限：在提供 `/sys/kernel/btf/vmlinux` 的内核（例如银河麒麟 / openEuler 24.03 SP1 6.6 LTS、Ubuntu 22.04+）上，安装包随附预编译的原生 libbpf CO-RE 探针（`edr_linux_ebpf_probe` + `edr-linux-ebpf-probe.bpf.o`），目标机**无需**安装 `bpftrace`、LLVM 或内核头文件。仅当原生 CO-RE 探针缺失或显式设置 `EDR_EBPF_FORCE_BPFTRACE=1` 时，才回退到依赖宿主机 `bpftrace`（兼容内核 BTF 且支持 `%rh`）的 `edr-linux.bt` 路径。端侧已随包携带编译完成的写者程序和内核对象。可从 Agent 的 `sensor_health.linux_file_writer` 和 `sensor_health.linux_host_capabilities`（或运行 `edr_agent --probe-capabilities` / `install.sh --probe-capabilities`）查看就绪状态、`btf_source`、LSM/KYSEC 状态、推荐采集档位和降级原因。
+
+### 自适应降级与外置 BTF（第二、三阶段）
+
+- **外置裁剪 BTF（BTFHub-min 模式）**：对于未内置 `/sys/kernel/btf/vmlinux` 的定制内核（如部分 4.19 / 5.4 国产内核），可使用 `sudo bash install.sh --install-btf <file.btf> [kernel-release]`（或设置 `EDR_LINUX_BTF_PATH`）将校验后的 BTF 安装到 `/etc/edr-agent/btf/<uname -r>.btf`；`edr_linux_ebpf_probe`、`edr_linux_file_write` 与 `edr-ebpf-trace.sh` 会自动按 `vmlinux -> EDR_LINUX_BTF_PATH -> /etc/edr-agent/btf -> /usr/local/lib/edr-agent/btf` 解析。
+- **多挂载点文件写者回退（`edr_linux_fanotify_writer`）**：当 `edr_linux_file_write` 因独立挂载点（如 `/var`、`/data`）、缺少 `kallsyms` 或 LSM 禁 BPF 返回退出码 77 时，`edr-ebpf-trace.sh` 会自动切换至基于 `fanotify` 的零 BPF 多挂载点写者程序，输出相同的 `edr.linux.file_write.v1` / `status.v1` FIFO 协议。
+- **原生 `/proc/net` RTQ 与 `journald` SSH 日志回退**：实时网络查询在缺少 `ss` 时自动回退原生 `/proc/net/{tcp,tcp6,udp,udp6}`（含 PID 归属，共享套接字不误归属）；认证采集在缺少 `/var/log/auth.log` 与 `/var/log/secure` 时自动回退至 `journalctl -f -u sshd -u ssh` 并兼容 OpenSSH 9.8+ `sshd-session`。
+- **能力驱动的进程创建者审计**：`install.sh --process-birth-audit enable` 默认维持 CentOS 7.9 x86_64 准入；在已完成内核验证的其他 `x86_64`/`aarch64` 主机上，可显式设置 `EDR_ALLOW_CAPABILITY_BIRTH_AUDIT=1` 启用。
+- **跨发行版/架构适配矩阵**：统一支持 `x86_64` 与 `arm64` 上的银河麒麟（`kylin`）、openEuler（`openeuler`）、统信 UOS（`uos` Server/Desktop）、龙蜥（`anolis`）、RHEL/CentOS/Rocky 与 Debian/Ubuntu；安全基线 `osSecurity.lsmMode` 上报 SELinux / AppArmor / KYSEC 状态，RPM/DPKG 资产采集缓冲区上限提升至 1 MiB。
 
 离线系统需预先提供这些发行版运行库及 `unzip`（安装包解压），不能依赖安装时联网补齐。强采集安装预检还使用 coreutils 的 `timeout`。
 

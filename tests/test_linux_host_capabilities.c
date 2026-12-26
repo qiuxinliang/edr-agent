@@ -119,6 +119,15 @@ static void test_classify_matrix(void) {
   c.native_ebpf_probe_present = 0;
   edr_linux_capabilities_classify(&c);
   assert(strcmp(c.ebpf_degrade_reason, "probe_asset_missing") == 0);
+  assert(strcmp(c.btf_source, "vmlinux") == 0);
+
+  /* External custom_btf enables ebpf_core when kernel lacks built-in vmlinux BTF. */
+  c.native_ebpf_probe_present = 1;
+  strcpy(c.btf_source, "custom_btf");
+  edr_linux_capabilities_classify(&c);
+  assert(strcmp(c.btf_source, "custom_btf") == 0);
+  assert(strcmp(c.ebpf_degrade_reason, "none") == 0);
+  assert(strcmp(c.recommended_tier, "ebpf_core") == 0);
 }
 
 int main(void) {

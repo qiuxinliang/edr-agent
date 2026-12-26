@@ -5,7 +5,7 @@
 #include <fcntl.h>
 #include <limits.h>
 
-#define AS_LINUX_INVENTORY_BYTES (256u * 1024u)
+#define AS_LINUX_INVENTORY_BYTES (1024u * 1024u)
 
 typedef struct {
   const char *name;

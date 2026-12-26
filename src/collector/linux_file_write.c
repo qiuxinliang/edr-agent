@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "edr/linux_btf_resolver.h"
 #include "edr/linux_file_writer_status.h"
 #include "edr/sha256.h"
 #include "linux_file_write_shared.h"
@@ -25,6 +26,7 @@
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
+#include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -415,8 +417,8 @@ static int scopes_same(struct session *s) {
   free(info);
   return same;
 }
-static int sequence_offset(void) {
-  struct btf *b = btf__parse("/sys/kernel/btf/vmlinux", NULL);
+static int sequence_offset(const char *btf_path) {
+  struct btf *b = btf__parse(btf_path ? btf_path : "/sys/kernel/btf/vmlinux", NULL);
   if (libbpf_get_error(b))
     return -1;
   int id = btf__find_by_name_kind(b, "seqlock_t", BTF_KIND_TYPEDEF),
@@ -607,11 +609,11 @@ static void cleanup(struct session *s) {
     close(s->reference.proc);
 }
 static int usage(void) {
-  fputs("usage: edr_linux_file_write --object PATH --scopes PATH [--check]\n", stderr);
+  fputs("usage: edr_linux_file_write --object PATH --scopes PATH [--btf PATH] [--check]\n", stderr);
   return 2;
 }
 int main(int argc, char **argv) {
-  const char *object = NULL, *scopes = NULL;
+  const char *object = NULL, *scopes = NULL, *btf_override = NULL;
   struct session s = {0};
   s.config_fd = s.stats_fd = -1;
   s.reference.proc = s.reference.one = s.reference.root = s.reference.ns = -1;
@@ -622,13 +624,16 @@ int main(int argc, char **argv) {
       s.check = 1;
       continue;
     }
-    if ((!strcmp(argv[i], "--object") || !strcmp(argv[i], "--scopes")) &&
+    if ((!strcmp(argv[i], "--object") || !strcmp(argv[i], "--scopes") ||
+         !strcmp(argv[i], "--btf")) &&
         i + 1 < argc) {
       const char *key = argv[i++];
       if (!strcmp(key, "--object") && !object)
         object = argv[i];
       else if (!strcmp(key, "--scopes") && !scopes)
         scopes = argv[i];
+      else if (!strcmp(key, "--btf") && !btf_override)
+        btf_override = argv[i];
       else
         return usage();
     } else
@@ -677,7 +682,27 @@ int main(int argc, char **argv) {
     rc = fail(&s, "scope_unavailable");
     goto done;
   }
-  int sequence = sequence_offset();
+  char resolved_btf[512] = {0};
+  char btf_source[16] = {0};
+  if (btf_override) {
+    if (!edr_linux_btf_file_valid(btf_override, 1)) {
+      rc = fail(&s, "kernel_btf_unavailable");
+      goto done;
+    }
+    snprintf(resolved_btf, sizeof(resolved_btf), "%s", btf_override);
+    snprintf(btf_source, sizeof(btf_source), "%s", "custom_btf");
+  } else {
+    struct utsname uts;
+    memset(&uts, 0, sizeof(uts));
+    (void)uname(&uts);
+    if (edr_linux_btf_resolve(uts.release, getenv("EDR_LINUX_BTF_PATH"),
+                              resolved_btf, sizeof(resolved_btf),
+                              btf_source, sizeof(btf_source)) != 0) {
+      rc = fail(&s, "kernel_btf_unavailable");
+      goto done;
+    }
+  }
+  int sequence = sequence_offset(resolved_btf);
   if (sequence < 0) {
     rc = fail(&s, "kernel_btf_unavailable");
     goto done;
@@ -695,7 +720,11 @@ int main(int argc, char **argv) {
   s.control.mnt_id = s.reference.mount;
   s.control.scope_count = s.count;
   s.control.check_only = s.check;
-  s.object = bpf_object__open_mem(bytes, size, NULL);
+  LIBBPF_OPTS(bpf_object_open_opts, open_opts);
+  if (strcmp(btf_source, "custom_btf") == 0) {
+    open_opts.btf_custom_path = resolved_btf;
+  }
+  s.object = bpf_object__open_mem(bytes, size, &open_opts);
   if (libbpf_get_error(s.object)) {
     s.object = NULL;
     rc = fail(&s, "load_failed");

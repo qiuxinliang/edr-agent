@@ -743,7 +743,9 @@ static void hp_collect_linux(EdrHostProfileSnap *o) {
       char *nl = strchr(p, '\n');
       if (nl) *nl = '\0';
       if (strncmp(p, "processor", 9) == 0) procs++;
-      else if (!o->cpu_model[0] && (strncmp(p, "model name", 10) == 0 || strncmp(p, "Model", 5) == 0)) {
+      else if (!o->cpu_model[0] &&
+               (strncmp(p, "model name", 10) == 0 || strncmp(p, "Model", 5) == 0 ||
+                strncmp(p, "Hardware", 8) == 0)) {
         char *col = strchr(p, ':');
         if (col) {
           col++;

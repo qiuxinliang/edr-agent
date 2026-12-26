@@ -24,9 +24,11 @@ MAX_PACKAGE_BYTES = 256 * 1024 * 1024
 MAX_MEMBER_BYTES = 128 * 1024 * 1024
 MAX_EXPANDED_BYTES = 512 * 1024 * 1024
 ELF_MEMBERS = ("edr_agent", "edr_linux_file_write", "edr_linux_ebpf_probe",
+               "edr_linux_fanotify_writer",
                "collector/forensic_collector_builtin",
                "edr-linux-file-write.bpf.o", "edr-linux-ebpf-probe.bpf.o")
 EXECUTABLE_MEMBERS = ("edr_agent", "edr_linux_file_write", "edr_linux_ebpf_probe",
+                      "edr_linux_fanotify_writer",
                       "collector/forensic_collector_builtin",
                       "install.sh", "linux_isolate_host.sh", "linux_isolate_iptables.sh")
 

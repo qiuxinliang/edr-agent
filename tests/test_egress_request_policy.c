@@ -858,7 +858,7 @@ static void test_storage_health_is_numeric_and_bounded(void) {
 }
 
 static void test_linux_sensor_projection(void) {
-  const char *body = "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p\",\"engine_health\":{\"sensor_health\":{\"auditd_enabled\":true,\"auditd_running\":false,\"auditd_events\":7,\"ebpf_enabled\":true,\"ebpf_loaded\":false,\"ebpf_events\":0,\"ebpf_last_error\":\"private detail\",\"linux_file_writer\":{\"state\":\"degraded\",\"cause\":\"status_stale\",\"scope_count\":1,\"events\":8,\"dropped\":2,\"file_path\":\"/private/forbidden\"},\"linux_host_capabilities\":{\"distro_family\":\"kylin\",\"lsm_mode\":\"kysec_enforcing\",\"recommended_tier\":\"audit_fanotify\",\"ebpf_degrade_reason\":\"bpf_blocked_by_lsm\",\"btf_available\":true,\"bpf_allowed\":false,\"bpf_ringbuf_supported\":false,\"fanotify_supported\":true,\"auditd_available\":true,\"proc_connector_available\":true,\"inotify_available\":true,\"kallsyms_readable\":false,\"native_ebpf_probe_present\":true,\"extra_private\":\"drop_me\"}}}}";
+  const char *body = "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p\",\"engine_health\":{\"sensor_health\":{\"auditd_enabled\":true,\"auditd_running\":false,\"auditd_events\":7,\"ebpf_enabled\":true,\"ebpf_loaded\":false,\"ebpf_events\":0,\"ebpf_last_error\":\"private detail\",\"linux_file_writer\":{\"state\":\"degraded\",\"cause\":\"status_stale\",\"scope_count\":1,\"events\":8,\"dropped\":2,\"file_path\":\"/private/forbidden\"},\"linux_host_capabilities\":{\"distro_family\":\"kylin\",\"lsm_mode\":\"kysec_enforcing\",\"btf_source\":\"custom_btf\",\"recommended_tier\":\"audit_fanotify\",\"ebpf_degrade_reason\":\"bpf_blocked_by_lsm\",\"btf_available\":true,\"bpf_allowed\":false,\"bpf_ringbuf_supported\":false,\"fanotify_supported\":true,\"auditd_available\":true,\"proc_connector_available\":true,\"inotify_available\":true,\"kallsyms_readable\":false,\"native_ebpf_probe_present\":true,\"extra_private\":\"drop_me\"}}}}";
   char reason[128];
   char *wire = edr_egress_health_project(body, reason, sizeof(reason));
   assert(wire);
@@ -870,9 +870,10 @@ static void test_linux_sensor_projection(void) {
   assert(!strstr(wire, "/private/forbidden"));
   assert(!strstr(wire, "drop_me"));
   cJSON *caps = cJSON_GetObjectItemCaseSensitive(sensor, "linux_host_capabilities");
-  assert(cJSON_GetArraySize(caps) == 13);
+  assert(cJSON_GetArraySize(caps) == 14);
   assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(caps, "distro_family")), "kylin"));
   assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(caps, "lsm_mode")), "kysec_enforcing"));
+  assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(caps, "btf_source")), "custom_btf"));
   assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(caps, "recommended_tier")), "audit_fanotify"));
   assert(!strcmp(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(caps, "ebpf_degrade_reason")), "bpf_blocked_by_lsm"));
   assert(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(caps, "btf_available")));
@@ -890,6 +891,8 @@ static void test_linux_sensor_projection(void) {
   /* Invalid closed-vocabulary enum values must be rejected. */
   const char *bad_enum = "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p\",\"engine_health\":{\"sensor_health\":{\"linux_host_capabilities\":{\"distro_family\":\"invalid_distro\",\"recommended_tier\":\"ebpf_core\"}}}}";
   assert(check("POST", "ingest/engine-health", bad_enum) != 0);
+  const char *bad_btf = "{\"endpoint_id\":\"ep\",\"agent_version\":\"v1\",\"policy_version\":\"p\",\"engine_health\":{\"sensor_health\":{\"linux_host_capabilities\":{\"btf_source\":\"arbitrary_path\"}}}}";
+  assert(check("POST", "ingest/engine-health", bad_btf) != 0);
 }
 static void test_readonly_capability_projection(const char *capability) {
   char advertised[1024];

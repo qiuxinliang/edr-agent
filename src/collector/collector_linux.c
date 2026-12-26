@@ -114,6 +114,7 @@ static uint64_t s_boot_epoch_s;
 static pthread_t s_auth_thread;
 static int s_auth_thread_valid;
 static FILE *s_auth_fp;
+static pid_t s_auth_journal_pid = -1;
 static char s_auth_path[PATH_MAX];
 
 static uint64_t linux_boot_epoch(void) {
@@ -1854,9 +1855,24 @@ static void *auth_thread_main(void *arg) {
   (void)arg;
   struct stat prev_st;
   memset(&prev_st, 0, sizeof(prev_st));
-  if (s_auth_fp) (void)fstat(fileno(s_auth_fp), &prev_st);
+  if (s_auth_fp && s_auth_journal_pid < 0) (void)fstat(fileno(s_auth_fp), &prev_st);
   char line[1024];
   while (!atomic_load(&s_stop_auth)) {
+    if (s_auth_journal_pid > 0) {
+      if (s_auth_fp && fgets(line, sizeof(line), s_auth_fp) != NULL) {
+        EdrLinuxAuthParsed parsed;
+        if (edr_linux_parse_sshd_log_line(line, &parsed) == 0) {
+          push_linux_auth_event(&parsed);
+        }
+        continue;
+      }
+      if (s_auth_fp) {
+        if (feof(s_auth_fp)) break;
+        clearerr(s_auth_fp);
+      }
+      usleep(300000);
+      continue;
+    }
     if (!s_auth_fp) {
       int fd = open_auth_log_file(s_auth_path);
       if (fd >= 0) {
@@ -1904,6 +1920,45 @@ static void *auth_thread_main(void *arg) {
   return NULL;
 }
 
+static int start_auth_journald_reader(void) {
+  const char *jctl = access("/usr/bin/journalctl", X_OK) == 0 ? "/usr/bin/journalctl"
+                   : access("/bin/journalctl", X_OK) == 0 ? "/bin/journalctl" : NULL;
+  if (!jctl) return -1;
+  int pfd[2];
+  if (pipe2(pfd, O_CLOEXEC) != 0) return -1;
+  posix_spawn_file_actions_t actions;
+  posix_spawn_file_actions_init(&actions);
+  posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+  posix_spawn_file_actions_adddup2(&actions, pfd[1], STDOUT_FILENO);
+  posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+  posix_spawn_file_actions_addclose(&actions, pfd[0]);
+  posix_spawn_file_actions_addclose(&actions, pfd[1]);
+  char *argv[] = {(char *)jctl, "-f", "-n", "0", "-o", "short", "--no-pager",
+                  "-u", "sshd", "-u", "ssh", NULL};
+  extern char **environ;
+  pid_t child = -1;
+  int rc = posix_spawn(&child, jctl, &actions, NULL, argv, environ);
+  posix_spawn_file_actions_destroy(&actions);
+  close(pfd[1]);
+  if (rc != 0 || child <= 0) {
+    close(pfd[0]);
+    return -1;
+  }
+  int flags = fcntl(pfd[0], F_GETFL);
+  if (flags >= 0) (void)fcntl(pfd[0], F_SETFL, flags | O_NONBLOCK);
+  FILE *fp = fdopen(pfd[0], "r");
+  if (!fp) {
+    kill(child, SIGTERM);
+    (void)waitpid(child, NULL, 0);
+    close(pfd[0]);
+    return -1;
+  }
+  s_auth_journal_pid = child;
+  s_auth_fp = fp;
+  snprintf(s_auth_path, sizeof(s_auth_path), "%s", "journald");
+  return 0;
+}
+
 static void start_auth_tail(void) {
   if (s_auth_thread_valid) return;
   const char *env_path = getenv("EDR_LINUX_AUTH_LOG");
@@ -1911,7 +1966,21 @@ static void start_auth_tail(void) {
   if (!cand) {
     if (access("/var/log/auth.log", R_OK) == 0) cand = "/var/log/auth.log";
     else if (access("/var/log/secure", R_OK) == 0) cand = "/var/log/secure";
-    else return;
+    else {
+      if (start_auth_journald_reader() != 0) return;
+      atomic_store(&s_stop_auth, 0);
+      if (pthread_create(&s_auth_thread, NULL, auth_thread_main, NULL) == 0) {
+        s_auth_thread_valid = 1;
+      } else {
+        if (s_auth_fp) { fclose(s_auth_fp); s_auth_fp = NULL; }
+        if (s_auth_journal_pid > 0) {
+          kill(s_auth_journal_pid, SIGTERM);
+          (void)waitpid(s_auth_journal_pid, NULL, 0);
+          s_auth_journal_pid = -1;
+        }
+      }
+      return;
+    }
   }
   snprintf(s_auth_path, sizeof(s_auth_path), "%s", cand);
   int fd = open_auth_log_file(s_auth_path);
@@ -1931,9 +2000,16 @@ static void start_auth_tail(void) {
 
 static int stop_auth_tail(void) {
   atomic_store(&s_stop_auth, 1);
+  if (s_auth_journal_pid > 0) {
+    kill(s_auth_journal_pid, SIGTERM);
+  }
   if (s_auth_thread_valid) {
     if (pthread_join(s_auth_thread, NULL) != 0) return 0;
     s_auth_thread_valid = 0;
+  }
+  if (s_auth_journal_pid > 0) {
+    (void)waitpid(s_auth_journal_pid, NULL, 0);
+    s_auth_journal_pid = -1;
   }
   if (s_auth_fp) {
     fclose(s_auth_fp);

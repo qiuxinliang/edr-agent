@@ -44,6 +44,7 @@ typedef struct {
   int os_secure_boot_known;
   int os_secure_boot;
   char os_patch[160];
+  char os_lsm_mode[32];
 
   /** Windows：入站 Allow 且 LocalPort 命中高危列表的端口摘要（如 `445/tcp`），最多 16 条 */
   int sp_hr_allow_ports_count;

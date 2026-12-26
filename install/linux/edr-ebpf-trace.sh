@@ -7,6 +7,7 @@ CORE_NATIVE="${EDR_EBPF_CORE_BIN:-/usr/local/lib/edr-agent/edr_linux_ebpf_probe}
 CORE_OBJECT="${EDR_EBPF_CORE_OBJECT:-/usr/local/lib/edr-agent/edr-linux-ebpf-probe.bpf.o}"
 WRITER=/usr/local/lib/edr-agent/edr_linux_file_write
 WRITER_OBJECT=/usr/local/lib/edr-agent/edr-linux-file-write.bpf.o
+FANOTIFY_WRITER="${EDR_EBPF_FANOTIFY_WRITER:-/usr/local/lib/edr-agent/edr_linux_fanotify_writer}"
 WRITER_SCOPES=/etc/edr-agent/file-write.scopes
 
 if [[ "$(id -u)" -ne 0 ]]; then
@@ -14,9 +15,34 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
+trusted_exec() {
+  local bin="$1"
+  [[ -f "$bin" && ! -L "$bin" && -x "$bin" && "$(stat -c %u "$bin")" == 0 && -z "$(find "$bin" -prune -perm /022 -print)" ]]
+}
+
+BTF_FILE=""
+btf_args=()
+resolve_btf_file() {
+  if [[ -r /sys/kernel/btf/vmlinux ]]; then
+    return 0
+  fi
+  local krel cand
+  krel=$(uname -r 2>/dev/null || true)
+  for cand in "${EDR_LINUX_BTF_PATH:-}" \
+              ${krel:+"/etc/edr-agent/btf/${krel}.btf"} \
+              ${krel:+"/usr/local/lib/edr-agent/btf/${krel}.btf"}; do
+    [[ -n "$cand" && -f "$cand" && ! -L "$cand" && "$(stat -c %u "$cand")" == 0 && -z "$(find "$cand" -prune -perm /022 -print)" ]] || continue
+    BTF_FILE="$cand"
+    btf_args=(--btf "$BTF_FILE")
+    return 0
+  done
+  return 0
+}
+resolve_btf_file
+
 native_core_available() {
   [[ "${EDR_EBPF_FORCE_BPFTRACE:-0}" != "1" ]] &&
-  [[ -f "$CORE_NATIVE" && ! -L "$CORE_NATIVE" && -x "$CORE_NATIVE" && "$(stat -c %u "$CORE_NATIVE")" == 0 && -z "$(find "$CORE_NATIVE" -prune -perm /022 -print)" ]] &&
+  trusted_exec "$CORE_NATIVE" &&
   [[ -f "$CORE_OBJECT" && ! -L "$CORE_OBJECT" && "$(stat -c %u "$CORE_OBJECT")" == 0 && -z "$(find "$CORE_OBJECT" -prune -perm /022 -print)" ]]
 }
 
@@ -26,7 +52,7 @@ if native_core_available; then
 fi
 
 if [[ "${1:-}" == "--check" && "$use_native_core" == 1 ]]; then
-  check_cmd=("$CORE_NATIVE" --object "$CORE_OBJECT" --check)
+  check_cmd=("$CORE_NATIVE" --object "$CORE_OBJECT" ${btf_args[@]+"${btf_args[@]}"} --check)
   if command -v timeout >/dev/null 2>&1; then
     check_cmd=(timeout --kill-after=5s 30s "${check_cmd[@]}")
   fi
@@ -137,18 +163,32 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 0' TERM INT
 if [[ "$use_native_core" == 1 ]]; then
-  "$CORE_NATIVE" --object "$CORE_OBJECT" >&3 &
+  "$CORE_NATIVE" --object "$CORE_OBJECT" ${btf_args[@]+"${btf_args[@]}"} >&3 &
 else
   bpftrace -B line "$PROGRAM" >&3 &
 fi
 core_pid=$!
+run_writer_with_fallback() {
+  local rc=77
+  if trusted_exec "$WRITER"; then
+    "$WRITER" --object "$WRITER_OBJECT" --scopes "$WRITER_SCOPES" ${btf_args[@]+"${btf_args[@]}"}
+    rc=$?
+    if [[ "$rc" != 77 ]]; then
+      exit "$rc"
+    fi
+  fi
+  if trusted_exec "$FANOTIFY_WRITER"; then
+    exec "$FANOTIFY_WRITER" --scopes "$WRITER_SCOPES"
+  fi
+  if ! trusted_exec "$WRITER"; then
+    printf '%s\n' '{"schema":"edr.linux.file_write.status.v1","state":"unsupported","cause":"helper_missing","events":0,"dropped":null,"scope_count":0}'
+  fi
+  exit "$rc"
+}
 # Require a root-owned executable before launching a privileged optional child.
-if [[ -f "$WRITER" && ! -L "$WRITER" && -x "$WRITER" && "$(stat -c %u "$WRITER")" == 0 && -z "$(find "$WRITER" -prune -perm /022 -print)" ]]; then
-  "$WRITER" --object "$WRITER_OBJECT" --scopes "$WRITER_SCOPES" >"$PIPE" 3>&- &
-  writer_pid=$!
-else
-  printf '%s\n' '{"schema":"edr.linux.file_write.status.v1","state":"unsupported","cause":"helper_missing","events":0,"dropped":null,"scope_count":0}' >&3
-fi
+# Fall back automatically to the multi-mountpoint fanotify writer when eBPF is unsupported.
+run_writer_with_fallback >"$PIPE" 3>&- &
+writer_pid=$!
 # The native helper's terminal status remains visible; it cannot take down core.
 set +e
 wait "$core_pid"

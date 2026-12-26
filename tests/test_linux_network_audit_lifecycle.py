@@ -238,6 +238,29 @@ class Lifecycle(unittest.TestCase):
         self.other.write_text("-a always,exit -F arch=b64 -S fork -F success=0 -k operator_failures\n")
         self.birth("enable");self.birth("disable")
 
+    def test_capability_opt_in_birth_audit_and_btf_install(self):
+        self.release.write_text("Kylin Linux Advanced Server V11\n")
+        self.birth("enable", False)
+        self.birth("enable", True, EDR_ALLOW_CAPABILITY_BIRTH_AUDIT="1", TEST_ARCH="aarch64")
+        self.birth("disable", True)
+        # Valid BTF install succeeds; bad magic or traversal release name fails.
+        btf_dir = self.audit.parent / "btf"
+        good_btf = self.audit.parent / "good.btf"
+        good_btf.write_bytes(b"\x9f\xeb\x01\x00" + b"\x00" * 20)
+        env = dict(self.env, EDR_BTF_DIR=str(btf_dir))
+        res = subprocess.run(["bash", str(self.install), "--install-btf", str(good_btf),
+                              "6.6.0-72.0.0.76.oe2403sp1.x86_64"], env=env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue((btf_dir / "6.6.0-72.0.0.76.oe2403sp1.x86_64.btf").is_file())
+        bad_rel = subprocess.run(["bash", str(self.install), "--install-btf", str(good_btf), "../evil"],
+                                 env=env, capture_output=True, text=True)
+        self.assertNotEqual(bad_rel.returncode, 0)
+        bad_btf = self.audit.parent / "bad.btf"
+        bad_btf.write_bytes(b"not a btf file at all 123456")
+        bad_res = subprocess.run(["bash", str(self.install), "--install-btf", str(bad_btf), "6.6.0"],
+                                 env=env, capture_output=True, text=True)
+        self.assertNotEqual(bad_res.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

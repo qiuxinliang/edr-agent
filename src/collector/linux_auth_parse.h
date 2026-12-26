@@ -112,7 +112,8 @@ static inline int edr_linux_parse_sshd_log_line(const char *line, EdrLinuxAuthPa
   if (!strstr(line, "sshd")) return -1;
   memset(out, 0, sizeof(*out));
   out->src_port = 22u;
-  snprintf(out->exe, sizeof(out->exe), "%s", "/usr/sbin/sshd");
+  snprintf(out->exe, sizeof(out->exe), "%s",
+           strstr(line, "sshd-session") ? "/usr/libexec/openssh/sshd-session" : "/usr/sbin/sshd");
 
   const char *p = NULL;
   if ((p = strstr(line, "Failed password for ")) != NULL ||
@@ -153,6 +154,23 @@ static inline int edr_linux_parse_sshd_log_line(const char *line, EdrLinuxAuthPa
     out->event_type = EDR_EVENT_AUTH_LOGIN;
     snprintf(out->kind, sizeof(out->kind), "%s", "ssh_login");
     snprintf(out->outcome, sizeof(out->outcome), "%s", "success");
+    return 0;
+  }
+
+  if ((p = strstr(line, "Invalid user ")) != NULL) {
+    const char *u = p + strlen("Invalid user ");
+    const char *from = strstr(u, " from ");
+    if (!from || from <= u) return -1;
+    la_copy_tok(u, (size_t)(from - u), out->user, sizeof(out->user));
+    from += 6;
+    const char *ip_end = from;
+    while (*ip_end && !isspace((unsigned char)*ip_end)) ip_end++;
+    la_copy_tok(from, (size_t)(ip_end - from), out->src_ip, sizeof(out->src_ip));
+    if (!la_valid_ip_token(out->src_ip)) return -1;
+    out->event_type = EDR_EVENT_AUTH_FAILED;
+    snprintf(out->kind, sizeof(out->kind), "%s", "ssh_failure");
+    snprintf(out->outcome, sizeof(out->outcome), "%s", "failed");
+    snprintf(out->method, sizeof(out->method), "%s", "invalid_user");
     return 0;
   }
 

@@ -1,6 +1,7 @@
 #ifndef EDR_LINUX_HOST_CAPABILITIES_H
 #define EDR_LINUX_HOST_CAPABILITIES_H
 
+#include "edr/linux_btf_resolver.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -25,6 +26,7 @@ typedef struct {
   unsigned kernel_minor;
   char distro_family[24];
   char lsm_mode[24];
+  char btf_source[16];
   char recommended_tier[24];
   char ebpf_degrade_reason[32];
 } EdrLinuxHostCapabilities;

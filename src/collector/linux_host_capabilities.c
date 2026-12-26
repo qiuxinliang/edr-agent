@@ -222,6 +222,10 @@ void edr_linux_capabilities_classify(EdrLinuxHostCapabilities *caps) {
   if (!edr_linux_lsm_mode_valid(caps->lsm_mode)) {
     snprintf(caps->lsm_mode, sizeof(caps->lsm_mode), "%s", "unknown");
   }
+  if (!edr_linux_btf_source_valid(caps->btf_source)) {
+    snprintf(caps->btf_source, sizeof(caps->btf_source), "%s",
+             caps->btf_vmlinux_available ? "vmlinux" : "none");
+  }
 
   /* Strictly classify from probed kernel/LSM/capability facts, never distro name. */
   const char *reason = "none";
@@ -325,6 +329,7 @@ void edr_linux_capabilities_probe(EdrLinuxHostCapabilities *out) {
   out->is_root = (geteuid() == 0);
 
   struct utsname uts;
+  memset(&uts, 0, sizeof(uts));
   if (uname(&uts) == 0) {
     (void)edr_linux_capabilities_parse_kernel_release(uts.release, &out->kernel_major, &out->kernel_minor);
   }
@@ -364,7 +369,11 @@ void edr_linux_capabilities_probe(EdrLinuxHostCapabilities *out) {
   edr_linux_capabilities_parse_lsm(lsm_list, selinux_enforce, apparmor_enabled,
                                    kysec_status, out->lsm_mode, sizeof(out->lsm_mode));
 
-  out->btf_vmlinux_available = (access("/sys/kernel/btf/vmlinux", R_OK) == 0);
+  char btf_path[512];
+  out->btf_vmlinux_available =
+      (edr_linux_btf_resolve(uts.release, getenv("EDR_LINUX_BTF_PATH"),
+                             btf_path, sizeof(btf_path),
+                             out->btf_source, sizeof(out->btf_source)) == 0);
   out->kallsyms_readable = probe_kallsyms_readable();
   out->auditd_available = (access("/var/log/audit/audit.log", R_OK) == 0);
   out->native_ebpf_probe_present =

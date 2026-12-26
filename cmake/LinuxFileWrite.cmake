@@ -41,7 +41,7 @@ add_custom_command(OUTPUT "${file_bpf_digest}"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/WriteLinuxFileWriteDigest.cmake"
   DEPENDS "${file_bpf_object}" VERBATIM)
 add_custom_target(edr_linux_file_write_bpf DEPENDS "${file_bpf_object}" "${file_bpf_digest}")
-add_executable(edr_linux_file_write src/collector/linux_file_write.c src/command/sha256.c "${file_bpf_digest}")
+add_executable(edr_linux_file_write src/collector/linux_file_write.c src/collector/linux_btf_resolver.c src/command/sha256.c "${file_bpf_digest}")
 add_dependencies(edr_linux_file_write edr_linux_file_write_bpf)
 target_include_directories(edr_linux_file_write PRIVATE include src/collector "${CMAKE_CURRENT_BINARY_DIR}" ${EDR_FILE_BPF_INCLUDE_DIRS})
 # Only the locked libbpf archive is static. Its existing distro dependencies
@@ -70,7 +70,7 @@ add_custom_command(OUTPUT "${core_bpf_digest}"
     -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/WriteLinuxEbpfProbeDigest.cmake"
   DEPENDS "${core_bpf_object}" VERBATIM)
 add_custom_target(edr_linux_ebpf_probe_bpf DEPENDS "${core_bpf_object}" "${core_bpf_digest}")
-add_executable(edr_linux_ebpf_probe src/collector/linux_ebpf_probe.c src/command/sha256.c "${core_bpf_digest}")
+add_executable(edr_linux_ebpf_probe src/collector/linux_ebpf_probe.c src/collector/linux_btf_resolver.c src/command/sha256.c "${core_bpf_digest}")
 add_dependencies(edr_linux_ebpf_probe edr_linux_ebpf_probe_bpf)
 target_include_directories(edr_linux_ebpf_probe PRIVATE include src/collector "${CMAKE_CURRENT_BINARY_DIR}" ${EDR_FILE_BPF_INCLUDE_DIRS})
 target_link_libraries(edr_linux_ebpf_probe PRIVATE "${EDR_FILE_BPF_STATIC}" "${EDR_FILE_SYSTEM_ELF}" "${EDR_FILE_SYSTEM_Z}")

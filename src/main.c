@@ -26,6 +26,7 @@
 #include "edr/time_util.h"
 #include "edr/ave_sdk.h"
 #include "edr/collector.h"
+#include "edr/linux_host_capabilities.h"
 #include "edr/config.h"
 #include "edr/dedup.h"
 #include "edr/event_batch.h"
@@ -493,6 +494,7 @@ static int edr_windows_install(const EdrWindowsInstallOptions *opt) {
 
 static void print_usage(const char *argv0) {
   fprintf(stderr, "       %s --evidence-cache-format-capabilities\n", argv0);
+  fprintf(stderr, "       %s --probe-capabilities\n", argv0);
   fprintf(stderr, "       %s --storage-space-preflight (--config <path>|--defaults) --output <new file>\n", argv0);
   fprintf(stderr, "       %s --history-rollback-preflight --config <path> --output <new file>\n", argv0);
 #ifdef _WIN32
@@ -1084,6 +1086,36 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[i], "--etw-uninstall-cleanup") == 0) {
       edr_collector_stop_orphan_etw_session();
+      return 0;
+    }
+    if (strcmp(argv[i], "--probe-capabilities") == 0) {
+#ifdef __linux__
+      EdrLinuxHostCapabilities caps;
+      edr_linux_capabilities_probe(&caps);
+      printf("{\"supported\":true,\"distro_family\":\"%s\",\"lsm_mode\":\"%s\","
+             "\"btf_source\":\"%s\",\"recommended_tier\":\"%s\","
+             "\"ebpf_degrade_reason\":\"%s\","
+             "\"kernel_major\":%u,\"kernel_minor\":%u,"
+             "\"btf_available\":%s,\"bpf_allowed\":%s,"
+             "\"bpf_ringbuf_supported\":%s,\"fanotify_supported\":%s,"
+             "\"auditd_available\":%s,\"proc_connector_available\":%s,"
+             "\"inotify_available\":%s,\"kallsyms_readable\":%s,"
+             "\"native_ebpf_probe_present\":%s}\n",
+             caps.distro_family, caps.lsm_mode, caps.btf_source,
+             caps.recommended_tier, caps.ebpf_degrade_reason,
+             caps.kernel_major, caps.kernel_minor,
+             caps.btf_vmlinux_available ? "true" : "false",
+             caps.bpf_syscall_allowed ? "true" : "false",
+             caps.bpf_ringbuf_supported ? "true" : "false",
+             caps.fanotify_supported ? "true" : "false",
+             caps.auditd_available ? "true" : "false",
+             caps.proc_connector_available ? "true" : "false",
+             caps.inotify_available ? "true" : "false",
+             caps.kallsyms_readable ? "true" : "false",
+             caps.native_ebpf_probe_present ? "true" : "false");
+#else
+      puts("{\"supported\":false,\"platform\":\"non_linux\"}");
+#endif
       return 0;
     }
     if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {

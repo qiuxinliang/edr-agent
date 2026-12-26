@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "edr/linux_btf_resolver.h"
 #include "edr/sha256.h"
 #include "linux_ebpf_probe_format.h"
 #include "linux_ebpf_probe_shared.h"
@@ -15,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 #define OBJECT_MAX (4u * 1024u * 1024u)
@@ -221,15 +223,30 @@ int main(int argc, char **argv) {
     goto done;
   }
 
-  const char *active_btf = btf_path ? btf_path : "/sys/kernel/btf/vmlinux";
-  if (access(active_btf, R_OK) != 0) {
-    rc = fail_probe("kernel_btf_unavailable");
-    goto done;
+  char resolved_btf[512] = {0};
+  char btf_source[16] = {0};
+  if (btf_path) {
+    if (!edr_linux_btf_file_valid(btf_path, 1)) {
+      rc = fail_probe("kernel_btf_unavailable");
+      goto done;
+    }
+    snprintf(resolved_btf, sizeof(resolved_btf), "%s", btf_path);
+    snprintf(btf_source, sizeof(btf_source), "%s", "custom_btf");
+  } else {
+    struct utsname uts;
+    memset(&uts, 0, sizeof(uts));
+    (void)uname(&uts);
+    if (edr_linux_btf_resolve(uts.release, getenv("EDR_LINUX_BTF_PATH"),
+                              resolved_btf, sizeof(resolved_btf),
+                              btf_source, sizeof(btf_source)) != 0) {
+      rc = fail_probe("kernel_btf_unavailable");
+      goto done;
+    }
   }
 
   LIBBPF_OPTS(bpf_object_open_opts, open_opts);
-  if (btf_path) {
-    open_opts.btf_custom_path = btf_path;
+  if (strcmp(btf_source, "custom_btf") == 0) {
+    open_opts.btf_custom_path = resolved_btf;
   }
   s.object = bpf_object__open_mem(bytes, byte_len, &open_opts);
   if (libbpf_get_error(s.object)) {
