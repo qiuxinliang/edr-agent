@@ -57,6 +57,7 @@
 #include "edr/p0_rule_ir.h"
 #include "edr/policy_v2.h"
 #include "edr/managed_ransom_bait.h"
+#include "edr/wfp_self_check.h"
 #include "edr/pmfe.h"
 #include "edr/storage_queue.h"
 #include "edr/storage_physical_guard.h"
@@ -2168,6 +2169,38 @@ static char *edr_agent_managed_bait_mapping_utf8(const wchar_t *mapping) {
 }
 #endif
 
+static void edr_agent_poll_wfp_self_check(EdrAgent *agent) {
+#ifdef _WIN32
+  static uint64_t s_last_wfp_check_ns = 0u;
+  if (!agent || !edr_policy_v2_ransomware_enabled("behavior")) return;
+  uint64_t now = edr_monotonic_ns();
+  if (s_last_wfp_check_ns != 0u && now - s_last_wfp_check_ns < 30000000000ULL) return;
+  s_last_wfp_check_ns = now;
+  const char *env_rec = getenv("EDR_WFP_AUTO_RECOVER");
+  int auto_recover = (!env_rec || strcmp(env_rec, "0") != 0) ? 1 : 0;
+  EdrWfpSelfCheckReport rep;
+  if (edr_wfp_self_check_scan(auto_recover, &rep) > 0 && agent->event_bus) {
+    fprintf(stderr, "[wfp] wfp_self_block_detected blocked=%u removed=%u layers=%u\n",
+            (unsigned)rep.blocked_count, (unsigned)rep.removed_count,
+            (unsigned)rep.scanned_layers);
+    EdrEventSlot slot;
+    memset(&slot, 0, sizeof(slot));
+    slot.timestamp_ns = (uint64_t)time(NULL) * 1000000000ULL;
+    slot.type = EDR_EVENT_FIREWALL_RULE_CHANGE;
+    slot.priority = 0u;
+    slot.p0_critical = 1u;
+    (void)snprintf((char *)slot.data, sizeof(slot.data),
+                   "ETW1\nprov=wfp\nop=0\nsource=wfp_self_check\n"
+                   "script=wfp_self_block_detected=1 blocked_count=%u removed_count=%u\n",
+                   (unsigned)rep.blocked_count, (unsigned)rep.removed_count);
+    slot.size = (uint32_t)strlen((const char *)slot.data);
+    (void)edr_event_bus_try_push(agent->event_bus, &slot);
+  }
+#else
+  (void)agent;
+#endif
+}
+
 static void edr_agent_poll_managed_bait(EdrAgent *agent) {
 #if defined(_WIN32) || defined(__linux__)
   const char *hash = agent->cfg.applied_remote_policy.hash;
@@ -2365,6 +2398,7 @@ EdrError edr_agent_run(EdrAgent *agent, const EdrShutdownObserver *shutdown_obse
         }
         EDR_AGENT_TIMED_POLL(EDR_AGENT_POLL_ATTACK_SURFACE, edr_agent_poll_attack_surface(agent));
         edr_agent_poll_managed_bait(agent);
+        edr_agent_poll_wfp_self_check(agent);
         edr_agent_poll_heartbeat(agent, &last_heartbeat_ns);
         EDR_AGENT_TIMED_POLL(EDR_AGENT_POLL_ENGINE_HEALTH,
                              edr_agent_poll_engine_health(agent, &last_health_ns, last_health_ns == 0u));

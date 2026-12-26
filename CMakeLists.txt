@@ -523,6 +523,9 @@ set(EDR_AGENT_SOURCES
   src/preprocess/dedup.c
   src/preprocess/detection_decision.c
   src/detection/loldrivers_db.c
+  src/detection/wfp_self_check.c
+  src/detection/outbound_exfil_tracker.c
+  src/response/smb_containment.c
   src/preprocess/detection_profile.c
   src/preprocess/enrich_parent_info.c
   src/preprocess/emit_rules.c

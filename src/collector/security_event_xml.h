@@ -930,6 +930,96 @@ static inline int edr_security_build_wfp_5447_slot(
   return 0;
 }
 
+typedef struct {
+  char application[512];
+  char dest_ip[64];
+  char dest_port[16];
+  char filter_rtid[32];
+  char process_id[32];
+  uint8_t truncated;
+} EdrSecurityWfp5157Event;
+
+static inline int edr_security_text_contains_ci(const char *hay, const char *needle) {
+  if (!hay || !needle || !needle[0]) return 0;
+  size_t nlen = strlen(needle);
+  for (const char *p = hay; *p; p++) {
+    size_t i = 0u;
+    while (i < nlen && p[i]) {
+      unsigned char a = (unsigned char)p[i];
+      unsigned char b = (unsigned char)needle[i];
+      if (a >= 'A' && a <= 'Z') a = (unsigned char)(a + ('a' - 'A'));
+      if (b >= 'A' && b <= 'Z') b = (unsigned char)(b + ('a' - 'A'));
+      if (a != b) break;
+      i++;
+    }
+    if (i == nlen) return 1;
+  }
+  return 0;
+}
+
+static inline int edr_security_parse_wfp_5157(const char *xml, EdrSecurityWfp5157Event *out) {
+  if (!xml || !out) return -1;
+  memset(out, 0, sizeof(*out));
+  if (edr_security_xml_get_data_or_tag(xml, "Application", out->application,
+                                       sizeof(out->application), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  /* Strict self-filter: only emit 5157 when our own Agent binary was blocked. */
+  if (!edr_security_text_contains_ci(out->application, "fdsensor.exe") &&
+      !edr_security_text_contains_ci(out->application, "edr_agent.exe")) {
+    return -1;
+  }
+  if (edr_security_xml_get_data_or_tag(xml, "DestAddress", out->dest_ip,
+                                       sizeof(out->dest_ip), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_or_tag(xml, "DestPort", out->dest_port,
+                                       sizeof(out->dest_port), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_or_tag(xml, "FilterRTID", out->filter_rtid,
+                                       sizeof(out->filter_rtid), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  if (edr_security_xml_get_data_or_tag(xml, "ProcessID", out->process_id,
+                                       sizeof(out->process_id), 1) == EDR_SECURITY_XML_TEXT_TRUNCATED)
+    out->truncated = 1u;
+  return 0;
+}
+
+static inline int edr_security_build_wfp_5157_slot(
+    const char *xml, uint64_t timestamp_ns, EdrEventSlot *slot) {
+  EdrSecurityWfp5157Event ev;
+  if (!slot || edr_security_parse_wfp_5157(xml, &ev) != 0) return -1;
+  memset(slot, 0, sizeof(*slot));
+  slot->timestamp_ns = timestamp_ns;
+  slot->type = EDR_EVENT_FIREWALL_RULE_CHANGE;
+  slot->priority = 0u;
+  slot->p0_critical = 1u;
+  uint32_t parsed_pid_u32 = 0u;
+  if (ev.process_id[0]) {
+    char *end = NULL;
+    unsigned long parsed_pid = strtoul(ev.process_id, &end, 0);
+    if (end && *end == '\0' && parsed_pid > 0ul && parsed_pid <= UINT32_MAX) {
+      parsed_pid_u32 = (uint32_t)parsed_pid;
+    }
+  }
+  if (parsed_pid_u32 > 0u) {
+    (void)snprintf((char *)slot->data, sizeof(slot->data),
+                   "ETW1\nprov=sec\npid=%u\neid=5157\nop=0\n", parsed_pid_u32);
+  } else {
+    (void)snprintf((char *)slot->data, sizeof(slot->data), "ETW1\nprov=sec\neid=5157\nop=0\n");
+  }
+  slot->size = (uint32_t)strlen((const char *)slot->data);
+  (void)edr_collector_slot_append_kv(slot, "source", "eventlog_wfp_5157");
+  if (ev.application[0]) (void)edr_collector_slot_append_kv(slot, "path", ev.application);
+  char script_buf[1024] = "";
+  size_t off = 0u;
+  edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "event_id", "5157", &ev.truncated);
+  edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "application", ev.application, &ev.truncated);
+  edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "dest_ip", ev.dest_ip, &ev.truncated);
+  edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "dest_port", ev.dest_port, &ev.truncated);
+  edr_security_event_append_kv_text(script_buf, sizeof(script_buf), &off, "filter_rtid", ev.filter_rtid, &ev.truncated);
+  if (script_buf[0]) (void)edr_collector_slot_append_kv(slot, "script", script_buf);
+  return 0;
+}
+
 static inline unsigned char edr_smb_fold_ascii(unsigned char c) {
   if (c >= 'A' && c <= 'Z') return (unsigned char)(c + ('a' - 'A'));
   return c;

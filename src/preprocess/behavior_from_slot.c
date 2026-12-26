@@ -3,7 +3,9 @@
 #include "edr/command.h"
 #include "edr/linux_security_observation.h"
 #include "edr/managed_ransom_bait.h"
+#include "edr/outbound_exfil_tracker.h"
 #include "edr/policy_v2.h"
+#include "edr/smb_containment.h"
 #include "edr/p0_source_only_contract.h"
 #include "edr/windows_event_policy.h"
 
@@ -1339,6 +1341,13 @@ static void ransom_handle_remote_smb_activity(EdrBehaviorRecord *r,
                      confirmed ? "REMOTE_SMB_ENCRYPTION" : "ENCRYPTION_SUSPECTED",
                      confirmed ? 4u : 3u);
     if (confirmed) {
+      if (edr_ransom_auto_response_enabled() && edr_smb_validate_remote_ip(remote_ip, NULL)) {
+        EdrSmbContainmentResult smb_res;
+        (void)edr_smb_contain_remote_ip(remote_ip, r->event_id, NULL, &smb_res);
+        append_record_kv(r, "smb_ip_blocked=%d smb_session_closed=%d smb_contain_reason=%s",
+                         smb_res.ip_blocked, smb_res.session_closed,
+                         smb_res.reason[0] ? smb_res.reason : "unknown");
+      }
       /* Never pass System (PID 4) to kill_process on remote SMB encryption. */
       EdrBehaviorRecord iso = *r;
       iso.pid = 0u;
@@ -3599,5 +3608,22 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
     (void)copy_text_exact(r->process_generation_source, sizeof(r->process_generation_source), "linux_task_start_boottime");
   }
 #endif
+  if (r->type == EDR_EVENT_NET_CONNECT && r->pid > 0u && r->net_dst[0]) {
+    char bytes_buf[32] = "";
+    if (detail_token_value(r->script_snippet, "bytes_sent", bytes_buf, sizeof(bytes_buf)) ||
+        detail_token_value(r->script_snippet, "out_bytes", bytes_buf, sizeof(bytes_buf))) {
+      unsigned long long bytes_val = strtoull(bytes_buf, NULL, 10);
+      uint64_t win_total = 0u;
+      uint64_t ts_ns = (uint64_t)(r->event_time_ns > 0 ? r->event_time_ns : 1);
+      if (bytes_val > 0ULL &&
+          edr_outbound_exfil_record(r->pid, r->process_start_key,
+                                    r->exe_path[0] ? r->exe_path : r->process_name,
+                                    r->net_dst, (uint64_t)bytes_val, ts_ns, &win_total)) {
+        r->priority = 0u;
+        append_record_kv(r, "mass_outbound_exfil=1 exfil_bytes=%llu exfil_dst_ip=%s",
+                         (unsigned long long)win_total, r->net_dst);
+      }
+    }
+  }
   apply_mitre_hints(r);
 }

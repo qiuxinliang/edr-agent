@@ -25,6 +25,7 @@ static void test_unsetenv(const char *k) { unsetenv(k); }
 
 static unsigned ransom_response_calls;
 static uint32_t last_ransom_response_pid;
+int edr_ransom_auto_response_enabled(void) { return 0; }
 void edr_isolate_auto_from_ransom_alarm(const EdrBehaviorRecord *record) { assert(record); ransom_response_calls++; last_ransom_response_pid = record->pid; }
 
 static void fill_slot(EdrEventSlot *slot, EdrEventType type, const char *text) {

@@ -558,7 +558,10 @@ static int has_wfp_5447_tamper_indicator(const EdrBehaviorRecord *r) {
     return 0;
   }
   return has_ci(r->script_snippet, "source=eventlog_wfp_5447") ||
-         has_ci(r->script_snippet, "event_id=5447");
+         has_ci(r->script_snippet, "event_id=5447") ||
+         has_ci(r->script_snippet, "source=eventlog_wfp_5157") ||
+         has_ci(r->script_snippet, "event_id=5157") ||
+         has_ci(r->script_snippet, "wfp_self_block_detected=1");
 }
 
 static int token_list_match_count_ci(const char *list, const char *value) {
@@ -755,6 +758,9 @@ static int has_byovd_service_driver_indicator(const EdrBehaviorRecord *r) {
 }
 
 static int has_exfil_indicator(const EdrBehaviorRecord *r) {
+  if (r && has_ci(r->script_snippet, "mass_outbound_exfil=1")) {
+    return 1;
+  }
   const char *s = r->cmdline[0] ? r->cmdline : r->script_snippet;
   const char *n = r->process_name[0] ? r->process_name : base_name(r->exe_path);
   return has_ci(s, "compress-archive") || has_ci(n, "rar.exe") || has_ci(n, "winrar.exe") ||
@@ -3089,8 +3095,13 @@ void edr_detection_decision_evaluate_after_p0(EdrBehaviorRecord *r,
     add_reason(out->reason, sizeof(out->reason), "ransom_kill_chain_candidate");
   }
   if (exfil) {
-    score += 0.16f;
-    add_reason(out->reason, sizeof(out->reason), "exfil_staging_or_upload");
+    if (has_ci(r->script_snippet, "mass_outbound_exfil=1")) {
+      if (score < 0.85f) score = 0.85f;
+      add_reason(out->reason, sizeof(out->reason), "mass_outbound_exfil");
+    } else {
+      score += 0.16f;
+      add_reason(out->reason, sizeof(out->reason), "exfil_staging_or_upload");
+    }
   }
   if (silverfox) {
     score += 0.46f;

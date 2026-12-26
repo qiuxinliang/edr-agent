@@ -195,6 +195,27 @@ target_link_libraries(test_loldrivers_db PRIVATE Threads::Threads)
 edr_apply_test_warnings(test_loldrivers_db)
 add_test(NAME loldrivers_db COMMAND test_loldrivers_db)
 
+add_executable(test_wfp_self_check
+  ${CMAKE_CURRENT_SOURCE_DIR}/test_wfp_self_check.c
+  ${CMAKE_SOURCE_DIR}/src/detection/wfp_self_check.c)
+target_include_directories(test_wfp_self_check PRIVATE ${CMAKE_SOURCE_DIR}/include)
+edr_apply_test_warnings(test_wfp_self_check)
+add_test(NAME wfp_self_check COMMAND test_wfp_self_check)
+
+add_executable(test_smb_containment
+  ${CMAKE_CURRENT_SOURCE_DIR}/test_smb_containment.c
+  ${CMAKE_SOURCE_DIR}/src/response/smb_containment.c)
+target_include_directories(test_smb_containment PRIVATE ${CMAKE_SOURCE_DIR}/include)
+edr_apply_test_warnings(test_smb_containment)
+add_test(NAME smb_containment COMMAND test_smb_containment)
+
+add_executable(test_outbound_exfil_tracker
+  ${CMAKE_CURRENT_SOURCE_DIR}/test_outbound_exfil_tracker.c
+  ${CMAKE_SOURCE_DIR}/src/detection/outbound_exfil_tracker.c)
+target_include_directories(test_outbound_exfil_tracker PRIVATE ${CMAKE_SOURCE_DIR}/include)
+edr_apply_test_warnings(test_outbound_exfil_tracker)
+add_test(NAME outbound_exfil_tracker COMMAND test_outbound_exfil_tracker)
+
 add_executable(test_response_forensic_paths
   ${CMAKE_CURRENT_SOURCE_DIR}/test_response_forensic_paths.c
   ${CMAKE_SOURCE_DIR}/src/response/response_utils.c
@@ -1478,7 +1499,9 @@ foreach(target test_detection_decision test_detection_regression test_detection_
 endforeach()
 target_sources(test_detection_sensor_bridge PRIVATE
   ${CMAKE_SOURCE_DIR}/src/detection/managed_ransom_bait.c
-  ${CMAKE_SOURCE_DIR}/src/forensic/forensic_path.c)
+  ${CMAKE_SOURCE_DIR}/src/forensic/forensic_path.c
+  ${CMAKE_SOURCE_DIR}/src/response/smb_containment.c
+  ${CMAKE_SOURCE_DIR}/src/detection/outbound_exfil_tracker.c)
 
 if(EDR_PCRE2_AVAILABLE)
   add_executable(test_p0_candidate_replay
