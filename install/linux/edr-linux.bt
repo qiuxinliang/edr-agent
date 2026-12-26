@@ -24,17 +24,25 @@ tracepoint:sched:sched_process_exec
   $actor = $t->mm->exe_file->f_path.dentry->d_name;
   $actor_count = $actor.len < 64 ? $actor.len : 0;
   $n = $t->mm->arg_end - $t->mm->arg_start;
-  // Keep the bpftrace stack bounded. The consumer checks argv_len and the
-  // trailing NUL before using the two chunks as a complete command.
+  // Keep the bpftrace stack bounded while capturing up to 256 bytes of argv.
+  // The consumer checks argv_len and the trailing NUL before using the chunks.
   $first = $n > 64 ? 64 : $n;
   $second = $n > 128 ? 64 : ($n > 64 ? $n - 64 : 0);
+  $third = $n > 192 ? 64 : ($n > 128 ? $n - 128 : 0);
+  $fourth = $n > 256 ? 64 : ($n > 192 ? $n - 192 : 0);
+  $mnt_ns = ($t->nsproxy && $t->nsproxy->mnt_ns) ? $t->nsproxy->mnt_ns->ns.inum : 0;
+  $pid_ns = ($t->nsproxy && $t->nsproxy->pid_ns_for_children) ? $t->nsproxy->pid_ns_for_children->ns.inum : 0;
   // The tracepoint filename is not the executable image (notably for scripts).
   // Keep its legacy field empty instead of allocating an untrusted extra buffer.
-  printf("edr syscall=execve success=yes pid=%d ppid=%d start_ns=%llu parent_start_ns=%llu ancestry_depth=%u ancestry_complete=%u parent_hex=\"%rh\" exe_hex=\"\" actor_len=%u actor_hex=\"%rh\" argv_len=%lu argv_hex=\"%rh%rh\"\n",
+  printf("edr syscall=execve success=yes pid=%d ppid=%d start_ns=%llu parent_start_ns=%llu ancestry_depth=%u ancestry_complete=%u cgroup_id=%llu mnt_ns=%u pid_ns=%u parent_hex=\"%rh\" exe_hex=\"\" actor_len=%u actor_hex=\"%rh\" argv_len=%lu argv_hex=\"%rh%rh%rh%rh\"\n",
          pid, $parent->tgid, $t->group_leader->start_boottime, $parent->start_boottime, $depth, $depth_complete,
+         cgroup, $mnt_ns, $pid_ns,
          buf(str($parent_addr, 16), 16),
-         $actor.len, buf($actor.name, $actor_count), $n, buf(uptr($t->mm->arg_start), $first),
-         buf(uptr($t->mm->arg_start + 64), $second));
+         $actor.len, buf($actor.name, $actor_count), $n,
+         buf(uptr($t->mm->arg_start), $first),
+         buf(uptr($t->mm->arg_start + 64), $second),
+         buf(uptr($t->mm->arg_start + 128), $third),
+         buf(uptr($t->mm->arg_start + 192), $fourth));
 }
 
 // Snapshot sockaddr while it belongs to the caller. Pair the return value
@@ -98,6 +106,41 @@ tracepoint:syscalls:sys_exit_memfd_create
   delete(@memfd_name[tid]);
 }
 
+tracepoint:syscalls:sys_enter_bpf
+{
+  // Filter strictly on BPF_PROG_LOAD (cmd == 5) to avoid flooding on map ops.
+  if (args->cmd == 5) {
+    @bpf_prog_pending[tid] = 1;
+  }
+}
+
+tracepoint:syscalls:sys_exit_bpf
+/@bpf_prog_pending[tid]/
+{
+  $t = (struct task_struct *)curtask;
+  $mnt_ns = ($t->nsproxy && $t->nsproxy->mnt_ns) ? $t->nsproxy->mnt_ns->ns.inum : 0;
+  $pid_ns = ($t->nsproxy && $t->nsproxy->pid_ns_for_children) ? $t->nsproxy->pid_ns_for_children->ns.inum : 0;
+  printf("edr syscall=bpf pid=%d exit=%ld comm_hex=\"%rh\" cgroup_id=%llu mnt_ns=%u pid_ns=%u\n",
+         pid, args->ret, buf($t->comm, 16), cgroup, $mnt_ns, $pid_ns);
+  delete(@bpf_prog_pending[tid]);
+}
+
+tracepoint:syscalls:sys_enter_io_uring_setup
+{
+  @iouring_pending[tid] = 1;
+}
+
+tracepoint:syscalls:sys_exit_io_uring_setup
+/@iouring_pending[tid]/
+{
+  $t = (struct task_struct *)curtask;
+  $mnt_ns = ($t->nsproxy && $t->nsproxy->mnt_ns) ? $t->nsproxy->mnt_ns->ns.inum : 0;
+  $pid_ns = ($t->nsproxy && $t->nsproxy->pid_ns_for_children) ? $t->nsproxy->pid_ns_for_children->ns.inum : 0;
+  printf("edr syscall=io_uring_setup pid=%d exit=%ld comm_hex=\"%rh\" cgroup_id=%llu mnt_ns=%u pid_ns=%u\n",
+         pid, args->ret, buf($t->comm, 16), cgroup, $mnt_ns, $pid_ns);
+  delete(@iouring_pending[tid]);
+}
+
 // Exit cleanup prevents an interrupted thread from leaving a stale pair for
 // a reused TID. Each syscall exit also deletes its own bounded map entries.
 tracepoint:sched:sched_process_exit
@@ -108,6 +151,8 @@ tracepoint:sched:sched_process_exit
   delete(@writev_pending[tid]);
   delete(@memfd_pending[tid]);
   delete(@memfd_name[tid]);
+  delete(@bpf_prog_pending[tid]);
+  delete(@iouring_pending[tid]);
 }
 
 tracepoint:syscalls:sys_enter_init_module,

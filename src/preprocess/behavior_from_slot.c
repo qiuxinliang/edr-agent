@@ -1664,6 +1664,10 @@ typedef struct {
   char prov[48];
 #ifdef __linux__
   char linux_observation[EDR_LINUX_OBSERVATION_CAP];
+  uint64_t linux_cgroup_id;
+  uint32_t linux_mnt_ns;
+  uint32_t linux_pid_ns;
+  uint8_t linux_in_container;
 #endif
   char syscall_name[64];
   char syscall_sensor[16];
@@ -2367,6 +2371,26 @@ static void apply_kv(Etw1Fields *f, const char *key, const char *val) {
 #ifdef __linux__
   } else if (strcmp(key, "linux_observation") == 0) {
     (void)copy_text_exact(f->linux_observation, sizeof(f->linux_observation), val);
+  } else if (strcmp(key, "cgroup_id") == 0) {
+    char *end = NULL;
+    errno = 0;
+    unsigned long long cg = strtoull(val, &end, 10);
+    if (val[0] && val[0] != '-' && end && *end == '\0' && errno != ERANGE)
+      f->linux_cgroup_id = (uint64_t)cg;
+  } else if (strcmp(key, "mnt_ns") == 0) {
+    char *end = NULL;
+    errno = 0;
+    unsigned long long ns = strtoull(val, &end, 10);
+    if (val[0] && val[0] != '-' && end && *end == '\0' && errno != ERANGE && ns <= UINT32_MAX)
+      f->linux_mnt_ns = (uint32_t)ns;
+  } else if (strcmp(key, "pid_ns") == 0) {
+    char *end = NULL;
+    errno = 0;
+    unsigned long long ns = strtoull(val, &end, 10);
+    if (val[0] && val[0] != '-' && end && *end == '\0' && errno != ERANGE && ns <= UINT32_MAX)
+      f->linux_pid_ns = (uint32_t)ns;
+  } else if (strcmp(key, "in_container") == 0) {
+    if (strcmp(val, "1") == 0 || strcmp(val, "true") == 0) f->linux_in_container = 1u;
 #endif
   } else if (strcmp(key, "syscall_name") == 0) {
     (void)copy_text_exact(f->syscall_name, sizeof(f->syscall_name), val);
@@ -2961,6 +2985,10 @@ void edr_behavior_from_slot(const EdrEventSlot *slot, EdrBehaviorRecord *r) {
       }
     }
 #ifdef __linux__
+    r->linux_cgroup_id = ef.linux_cgroup_id;
+    r->linux_mnt_ns = ef.linux_mnt_ns;
+    r->linux_pid_ns = ef.linux_pid_ns;
+    r->linux_in_container = ef.linux_in_container;
     if (!strcmp(r->syscall_sensor, "auditd") && r->syscall_result_known && r->syscall_result >= 0 &&
         r->syscall_success_known && r->syscall_success) {
       r->linux_audit_mutation = slot->linux_audit_mutation;

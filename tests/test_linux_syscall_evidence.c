@@ -1001,6 +1001,67 @@ static void check_audit_ssh_sessions(void) {
   s_boot_epoch_s = previous_boot;
 }
 
+static void check_bpf_iouring_and_long_argv(void) {
+  EdrBehaviorRecord rec;
+  EdrDetectionDecision dec;
+  cJSON *ctx, *ev_type, *engine, *sc;
+
+  /* bpf(BPF_PROG_LOAD) success -> reportable driver_load with container metadata */
+  push_ebpf_trace_event("edr syscall=bpf pid=501 exit=7 comm_hex=\"627066\" cgroup_id=12345 mnt_ns=4026532200 pid_ns=4026532201", 1);
+  edr_behavior_from_slot(&captured, &rec);
+  assert(rec.type == EDR_EVENT_DRIVER_LOAD);
+  assert(strcmp(rec.syscall_name, "bpf") == 0);
+  assert(rec.syscall_success_known && rec.syscall_success && rec.syscall_result_known && rec.syscall_result == 7);
+  assert(rec.linux_cgroup_id == 12345ULL && rec.linux_mnt_ns == 4026532200U && rec.linux_pid_ns == 4026532201U);
+  assert(edr_behavior_linux_syscall_reportable(&rec));
+  edr_detection_decision_evaluate(&rec, &dec);
+  ctx = cJSON_Parse(rec.detection_context);
+  assert(ctx);
+  ev_type = cJSON_GetObjectItemCaseSensitive(ctx, "event_type");
+  assert(cJSON_IsString(ev_type) && strcmp(ev_type->valuestring, "driver_load") == 0);
+  engine = cJSON_GetObjectItemCaseSensitive(ctx, "engine_evidence");
+  sc = cJSON_GetObjectItemCaseSensitive(engine, "linux_syscall");
+  assert(cJSON_IsObject(sc));
+  assert(cJSON_GetObjectItemCaseSensitive(sc, "cgroup_id")->valuedouble == 12345.0);
+  assert(cJSON_GetObjectItemCaseSensitive(sc, "mnt_ns")->valuedouble == 4026532200.0);
+  assert(cJSON_GetObjectItemCaseSensitive(sc, "pid_ns")->valuedouble == 4026532201.0);
+  cJSON_Delete(ctx);
+
+  /* bpf(BPF_PROG_LOAD) failure -> NOT reportable */
+  push_ebpf_trace_event("edr syscall=bpf pid=501 exit=-1 comm_hex=\"627066\"", 1);
+  edr_behavior_from_slot(&captured, &rec);
+  assert(rec.type == EDR_EVENT_DRIVER_LOAD && !edr_behavior_linux_syscall_reportable(&rec));
+
+  /* io_uring_setup success -> reportable process_inject */
+  push_ebpf_trace_event("edr syscall=io_uring_setup pid=501 exit=5 comm_hex=\"72696e67\"", 1);
+  edr_behavior_from_slot(&captured, &rec);
+  assert(rec.type == EDR_EVENT_PROCESS_INJECT);
+  assert(strcmp(rec.syscall_name, "io_uring_setup") == 0);
+  assert(rec.syscall_success_known && rec.syscall_success && rec.syscall_result == 5);
+  assert(edr_behavior_linux_syscall_reportable(&rec));
+  assert(!edr_behavior_is_injection_evidence(&rec));
+
+  /* io_uring_setup failure -> NOT reportable */
+  push_ebpf_trace_event("edr syscall=io_uring_setup pid=501 exit=-1 comm_hex=\"72696e67\"", 1);
+  edr_behavior_from_slot(&captured, &rec);
+  assert(rec.type == EDR_EVENT_PROCESS_INJECT && !edr_behavior_linux_syscall_reportable(&rec));
+
+  /* execve with 200-byte argv preserved without source.cmdline truncation */
+  char hex[401];
+  for (int i = 0; i < 199; i++) {
+    hex[i * 2] = '6';
+    hex[i * 2 + 1] = '1'; /* 'a' */
+  }
+  hex[398] = '0';
+  hex[399] = '0'; /* NUL terminator */
+  hex[400] = '\0';
+  char line[600];
+  snprintf(line, sizeof(line), "edr syscall=execve pid=42 actor_len=2 actor_hex=\"7368\" argv_len=200 argv_hex=\"%s\"", hex);
+  push_ebpf_trace_event(line, 1);
+  assert(strstr((char *)captured.data, "source_truncated_fields=source.cmdline") == NULL);
+  assert(strstr((char *)captured.data, "cmd=aaaa") != NULL);
+}
+
 int main(void) {
 
   EdrCollectorHealth reported;
@@ -1070,6 +1131,7 @@ int main(void) {
   check_linux_chain();
   test_exec_depth();
   check_audit_ssh_sessions();
+  check_bpf_iouring_and_long_argv();
   puts("linux_syscall_evidence ok");
   return 0;
 }

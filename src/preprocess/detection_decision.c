@@ -2553,6 +2553,20 @@ static void build_detection_context_full(EdrBehaviorRecord *r, const EdrDetectio
     if (r->syscall_target_pid) {
       json_cat(&writer, ",\"target_pid\":%u", r->syscall_target_pid);
     }
+#ifdef __linux__
+    if (r->linux_cgroup_id) {
+      json_cat(&writer, ",\"cgroup_id\":%llu", (unsigned long long)r->linux_cgroup_id);
+    }
+    if (r->linux_mnt_ns) {
+      json_cat(&writer, ",\"mnt_ns\":%u", r->linux_mnt_ns);
+    }
+    if (r->linux_pid_ns) {
+      json_cat(&writer, ",\"pid_ns\":%u", r->linux_pid_ns);
+    }
+    if (r->linux_in_container) {
+      json_cat(&writer, ",\"in_container\":true");
+    }
+#endif
     json_cat(&writer, "},");
   }
   json_cat(&writer, "\"pmfe_snapshot\":");

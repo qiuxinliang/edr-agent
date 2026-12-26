@@ -251,6 +251,12 @@ typedef struct {
     EdrFileWriteRequest file_write_request;
 #endif
   };
+#ifdef __linux__
+  uint64_t linux_cgroup_id;
+  uint32_t linux_mnt_ns;
+  uint32_t linux_pid_ns;
+  uint8_t linux_in_container;
+#endif
 } EdrBehaviorRecord;
 #if defined(_WIN64) && !defined(__cplusplus)
 _Static_assert(sizeof(EdrBehaviorRecord) == 82856u, "behavior record memory budget");

@@ -161,6 +161,8 @@ static const LinuxAuditSyscallMap kAuditSyscalls[] = {
     {"process_vm_readv", 310, 270, EDR_EVENT_PROCESS_INJECT},
     {"process_vm_writev", 311, 271, EDR_EVENT_PROCESS_INJECT},
     {"memfd_create", 319, 279, EDR_EVENT_PROCESS_INJECT},
+    {"io_uring_setup", 425, 425, EDR_EVENT_PROCESS_INJECT},
+    {"bpf", 321, 280, EDR_EVENT_DRIVER_LOAD},
     {"init_module", 175, 105, EDR_EVENT_DRIVER_LOAD},
     {"finit_module", 313, 273, EDR_EVENT_DRIVER_LOAD},
     {"delete_module", 176, 106, EDR_EVENT_DRIVER_LOAD},
@@ -389,7 +391,7 @@ static int linux_command_text_follows(const char *arg) {
 
 static int ebpf_exec_args(const char *line, char *buf, size_t cap) {
   if (!audit_field(line, "argv_len=")) return 1;
-  unsigned char args[193];
+  unsigned char args[513];
   int count = ebpf_bytes(line, "argv_hex=", args, sizeof(args) - 1u);
   if (count <= 0 || count != audit_long_field(line, "argv_len=", -1) || args[count - 1] != 0)
     return audit_append_field(buf, cap, "source_truncated_fields", "source.cmdline");
@@ -402,6 +404,40 @@ static int ebpf_exec_args(const char *line, char *buf, size_t cap) {
     command_text = linux_command_text_follows(arg);
   }
   return audit_append_field(buf, cap, "cmd", command);
+}
+
+static _Atomic int s_host_ns_init;
+static _Atomic uint32_t s_host_mnt_ns;
+static _Atomic uint32_t s_host_pid_ns;
+
+static void ensure_host_ns_inodes(void) {
+  if (atomic_load_explicit(&s_host_ns_init, memory_order_acquire)) return;
+  struct stat st;
+  if (stat("/proc/1/ns/mnt", &st) == 0 && st.st_ino > 0 && st.st_ino <= UINT32_MAX)
+    atomic_store_explicit(&s_host_mnt_ns, (uint32_t)st.st_ino, memory_order_relaxed);
+  if (stat("/proc/1/ns/pid", &st) == 0 && st.st_ino > 0 && st.st_ino <= UINT32_MAX)
+    atomic_store_explicit(&s_host_pid_ns, (uint32_t)st.st_ino, memory_order_relaxed);
+  atomic_store_explicit(&s_host_ns_init, 1, memory_order_release);
+}
+
+static int ebpf_append_container_context(const char *line, char *buf, size_t cap) {
+  if (!audit_copy_optional(line, "cgroup_id=", "cgroup_id", buf, cap) ||
+      !audit_copy_optional(line, "mnt_ns=", "mnt_ns", buf, cap) ||
+      !audit_copy_optional(line, "pid_ns=", "pid_ns", buf, cap)) {
+    return 0;
+  }
+  long mnt_ns = audit_long_field(line, "mnt_ns=", 0);
+  long pid_ns = audit_long_field(line, "pid_ns=", 0);
+  if (mnt_ns > 0 || pid_ns > 0) {
+    ensure_host_ns_inodes();
+    uint32_t host_mnt = atomic_load_explicit(&s_host_mnt_ns, memory_order_relaxed);
+    uint32_t host_pid = atomic_load_explicit(&s_host_pid_ns, memory_order_relaxed);
+    if ((mnt_ns > 0 && host_mnt > 0 && (uint64_t)mnt_ns != host_mnt) ||
+        (pid_ns > 0 && host_pid > 0 && (uint64_t)pid_ns != host_pid)) {
+      return audit_append_field(buf, cap, "in_container", "1");
+    }
+  }
+  return 1;
 }
 
 /* Only the managed producer snapshots d_name on the observed task's
@@ -1005,6 +1041,12 @@ static void push_ebpf_trace_event(const char *line, int trusted_fifo) {
   } else if (strcmp(syscall, "memfd_create") == 0) {
     type = EDR_EVENT_PROCESS_INJECT;
     op = "memfd_create";
+  } else if (strcmp(syscall, "io_uring_setup") == 0) {
+    type = EDR_EVENT_PROCESS_INJECT;
+    op = "io_uring_setup";
+  } else if (strcmp(syscall, "bpf") == 0) {
+    type = EDR_EVENT_DRIVER_LOAD;
+    op = "bpf";
   } else if (strcmp(syscall, "module_load") == 0) {
     type = EDR_EVENT_DRIVER_LOAD;
     op = "module_load";
@@ -1064,6 +1106,7 @@ static void push_ebpf_trace_event(const char *line, int trusted_fifo) {
       !audit_copy_optional(line, "dport=", "dpt", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
       !audit_copy_optional(line, "target_pid=", "target_pid", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
       !ebpf_copy_text(line, "name_hex=", "name=", "memfd_name", (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
+      !ebpf_append_container_context(line, (char *)slot.data, EDR_MAX_EVENT_PAYLOAD) ||
       (env_truthy("EDR_LINUX_INCLUDE_RAW_EBPF") &&
        !audit_append_raw_prefix((char *)slot.data, EDR_MAX_EVENT_PAYLOAD, line, 1100u))) {
     atomic_fetch_add(&s_dropped, 1u);

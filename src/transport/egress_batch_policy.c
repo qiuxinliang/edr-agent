@@ -300,7 +300,8 @@ static const JsonField ioc_fields[]={E("type",16,"ip|domain|sha256"),S("value",2
   E("source",32,"endpoint_ioc"),END};
 static const JsonField standalone_actor_fields[]={U("pid"),END};
 static const JsonField linux_syscall_fields[]={S("name",64),S("sensor",64),B("success"),
-  S("result",24),U("target_pid"),END};
+  S("result",24),U("target_pid"),{"cgroup_id",JS_U64,0,NULL,NULL},
+  U("mnt_ns"),U("pid_ns"),B("in_container"),END};
 static const JsonField pmfe_signal_fields[]={U("stomp_suspicious"),U("mz_hits"),U("elf_hits"),
   U("dns_hits"),F("dns_best"),F("ave_max_score"),{"entropy_max",JS_ENTROPY,0,NULL,NULL},
   U("regions_scanned"),U("private_exec"),U("memfd_exec"),U("deleted_exec"),U("thread_start_matches"),

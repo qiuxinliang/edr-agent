@@ -119,9 +119,11 @@ int edr_linux_syscall_reportable(EdrEventType type, const char *name,
                                  int64_t result, uint32_t actor, uint32_t target) {
   if (!actor || !name) return 0;
   if (type == EDR_EVENT_DRIVER_LOAD)
-    return result == 0 && (!strcmp(name, "init_module") || !strcmp(name, "finit_module"));
+    return (result == 0 && (!strcmp(name, "init_module") || !strcmp(name, "finit_module"))) ||
+           (!strcmp(name, "bpf") && result >= 0 && result <= INT32_MAX);
   if (type != EDR_EVENT_PROCESS_INJECT) return 0;
-  if (!strcmp(name, "memfd_create")) return result >= 0 && result <= INT32_MAX;
+  if (!strcmp(name, "memfd_create") || !strcmp(name, "io_uring_setup"))
+    return result >= 0 && result <= INT32_MAX;
   return result > 0 && target && target != actor &&
          (!strcmp(name, "process_vm_readv") || !strcmp(name, "process_vm_writev"));
 }
