@@ -550,15 +550,25 @@ fi
 if [[ "$preserve_ebpf_assets" == 0 && -f "${ROOT}/edr_linux_fanotify_writer" ]]; then
   install -m 0755 "${ROOT}/edr_linux_fanotify_writer" "${LIB_DIR}/edr_linux_fanotify_writer"
 fi
-if [[ "${EDR_AUDIT_AUTODETECT_DATA_MOUNTS:-0}" == "1" || -n "${EDR_AUDIT_DATA_DIRS:-}" ]]; then
-  install -m 0755 -d "${ETC_DIR}"
-  scopes_tmp="$(mktemp "${ETC_DIR}/file_write_scopes.txt.XXXXXX")"
+write_file_write_scopes() {
+  local include_web_roots="$1" allow_empty="$2" scopes_tmp _p
+  local -a _fw_dirs
+  install -d -m 0755 "${ETC_DIR}"
+  scopes_tmp=$(mktemp "${ETC_DIR}/.file-write.scopes.XXXXXX")
+  trap 'rm -f -- "$scopes_tmp"' RETURN
   : > "$scopes_tmp"
+  if [[ "$include_web_roots" == "1" ]]; then
+    for _p in "${web_roots[@]}"; do
+      if [[ -d "$_p" ]]; then
+        grep -qxF "$_p" "$scopes_tmp" || printf '%s\n' "$_p" >> "$scopes_tmp"
+      fi
+    done
+  fi
   if [[ -n "${EDR_AUDIT_DATA_DIRS:-}" ]]; then
     IFS=: read -ra _fw_dirs <<< "$EDR_AUDIT_DATA_DIRS"
     for _p in "${_fw_dirs[@]}"; do
       if [[ -d "$_p" && "$_p" != / && "$(readlink -f -- "$_p")" == "$_p" ]]; then
-        printf '%s\n' "$_p" >> "$scopes_tmp"
+        grep -qxF "$_p" "$scopes_tmp" || printf '%s\n' "$_p" >> "$scopes_tmp"
       fi
     done
   fi
@@ -569,12 +579,17 @@ if [[ "${EDR_AUDIT_AUTODETECT_DATA_MOUNTS:-0}" == "1" || -n "${EDR_AUDIT_DATA_DI
       fi
     done
   fi
-  if [[ -s "$scopes_tmp" ]]; then
-    chmod 0644 "$scopes_tmp"
-    mv "$scopes_tmp" "${ETC_DIR}/file_write_scopes.txt"
+  if [[ "$allow_empty" == "1" || -s "$scopes_tmp" ]]; then
+    chmod 0600 "$scopes_tmp"
+    mv -f -- "$scopes_tmp" "${ETC_DIR}/file-write.scopes"
   else
-    rm -f "$scopes_tmp"
+    rm -f -- "$scopes_tmp"
   fi
+  trap - RETURN
+}
+
+if [[ "${EDR_AUDIT_AUTODETECT_DATA_MOUNTS:-0}" == "1" || -n "${EDR_AUDIT_DATA_DIRS:-}" ]]; then
+  write_file_write_scopes 0 0
 fi
 for asset in forensic_collector forensic_collector_builtin velociraptor; do
   if [[ -f "${ROOT}/collector/${asset}" ]]; then
@@ -585,7 +600,9 @@ if [[ "$preserve_ebpf_assets" == 0 && -f "${ROOT}/edr-linux.bt" ]]; then
   chmod 0644 "${LIB_DIR}/edr-linux.bt"
 fi
 if [[ "$preserve_ebpf_assets" == 0 && -f "${ROOT}/edr-agent-ebpf.service" ]]; then
-  install -m 0644 "${ROOT}/edr-agent-ebpf.service" /etc/systemd/system/edr-agent-ebpf.service
+  if [[ -d /etc/systemd/system ]] || command -v systemctl >/dev/null 2>&1; then
+    install -D -m 0644 "${ROOT}/edr-agent-ebpf.service" /etc/systemd/system/edr-agent-ebpf.service
+  fi
 fi
 if [[ -f "$STRONG_PROFILE" ]]; then
   install -m 0755 -d "${ETC_DIR}/profiles"
@@ -619,18 +636,10 @@ if [[ "${EDR_ENABLE_STRONG_LINUX:-0}" == "1" ]]; then
     :
   fi
   if (( ebpf )); then
-    # Reuse the existing selected Web roots. The native loader independently
-    # verifies each path in PID1's namespace and reports unsupported mounts.
-    install -d -m 0755 "$ETC_DIR"
-    writer_scopes=$(mktemp "${ETC_DIR}/.file-write.scopes.XXXXXX")
-    trap 'rm -f -- "$writer_scopes"' EXIT
-    for path in "${web_roots[@]}"; do
-      [[ -d "$path" ]] || continue
-      printf '%s\n' "$path" >> "$writer_scopes"
-    done
-    chmod 0600 "$writer_scopes"
-    mv -f -- "$writer_scopes" "${ETC_DIR}/file-write.scopes"
-    trap - EXIT
+    # Reuse the existing selected Web roots (plus any configured data mounts).
+    # The native loader independently verifies each path in PID1's namespace
+    # and reports unsupported mounts.
+    write_file_write_scopes 1 1
   fi
   if (( audit )); then
     if command -v auditctl >/dev/null 2>&1; then
@@ -698,7 +707,7 @@ if [[ "${EDR_ENABLE_STRONG_LINUX:-0}" == "1" ]]; then
 fi
 
 if ! command -v ss >/dev/null 2>&1; then
-  echo "提示: 实时 Linux 网络 RTQ 需要 iproute2 (ss)；将尝试 netstat，两者均缺失时该查询返回采样失败，其他能力不受影响。" >&2
+  echo "提示: 缺少 iproute2 (ss)，实时 Linux 网络 RTQ 将自动回退原生 /proc/net 采样（或 netstat），其他能力不受影响。" >&2
 fi
 
 echo "安装完成: ${INSTALL_BIN}"

@@ -15,9 +15,15 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
+trusted_file() {
+  local path="$1" mode
+  [[ -n "$path" && -f "$path" && ! -L "$path" && "$(stat -c %u "$path")" == 0 ]] || return 1
+  mode=$(stat -c %a "$path") || return 1
+  [[ "$mode" =~ ^[0-7]+$ && $((8#$mode & 0022)) == 0 ]]
+}
+
 trusted_exec() {
-  local bin="$1"
-  [[ -f "$bin" && ! -L "$bin" && -x "$bin" && "$(stat -c %u "$bin")" == 0 && -z "$(find "$bin" -prune -perm /022 -print)" ]]
+  trusted_file "$1" && [[ -x "$1" ]]
 }
 
 BTF_FILE=""
@@ -31,7 +37,7 @@ resolve_btf_file() {
   for cand in "${EDR_LINUX_BTF_PATH:-}" \
               ${krel:+"/etc/edr-agent/btf/${krel}.btf"} \
               ${krel:+"/usr/local/lib/edr-agent/btf/${krel}.btf"}; do
-    [[ -n "$cand" && -f "$cand" && ! -L "$cand" && "$(stat -c %u "$cand")" == 0 && -z "$(find "$cand" -prune -perm /022 -print)" ]] || continue
+    trusted_file "$cand" || continue
     BTF_FILE="$cand"
     btf_args=(--btf "$BTF_FILE")
     return 0
@@ -43,7 +49,7 @@ resolve_btf_file
 native_core_available() {
   [[ "${EDR_EBPF_FORCE_BPFTRACE:-0}" != "1" ]] &&
   trusted_exec "$CORE_NATIVE" &&
-  [[ -f "$CORE_OBJECT" && ! -L "$CORE_OBJECT" && "$(stat -c %u "$CORE_OBJECT")" == 0 && -z "$(find "$CORE_OBJECT" -prune -perm /022 -print)" ]]
+  trusted_file "$CORE_OBJECT"
 }
 
 use_native_core=0
